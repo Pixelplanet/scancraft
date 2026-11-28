@@ -29,11 +29,53 @@ pub struct RunOptions {
     /// Not the app: isolate every pass by the generator's labels (drop the table and clutter,
     /// keep everything else), so the meshers are measured on a perfect isolation.
     pub truth_isolation: bool,
+    /// Not the app: with `truth_isolation`, also drop the laser strays by their label.
+    pub drop_strays: bool,
+    /// Not the app: scan the scene again in memory with every pass fault removed (depth bias,
+    /// offset, pose error), so the meshers see passes that agree.
+    pub fault_free: bool,
+    /// Reconstruct's support radius in point spacings (the app's "detail"); `None` = the app's.
+    pub detail: Option<f32>,
 }
 
 impl Default for RunOptions {
     fn default() -> Self {
-        RunOptions { align_check: true, solid: true, whole_scene: false, truth_isolation: false }
+        RunOptions { align_check: true, solid: true, whole_scene: false, truth_isolation: false, drop_strays: false, fault_free: false, detail: None }
+    }
+}
+
+impl RunOptions {
+    /// Options from command-line flags (`--no-align`, `--no-solid`, `--whole-scene`,
+    /// `--truth-isolation`, `--drop-strays`, `--fault-free`, `--clean-input` = the last three
+    /// together, `--detail X`).
+    pub fn from_args(args: &[String]) -> Self {
+        let has = |f: &str| args.iter().any(|a| a == f);
+        let clean = has("--clean-input");
+        let detail = args.iter().position(|a| a == "--detail").and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok());
+        RunOptions {
+            align_check: !has("--no-align"),
+            solid: !has("--no-solid"),
+            whole_scene: has("--whole-scene"),
+            truth_isolation: clean || has("--truth-isolation"),
+            drop_strays: clean || has("--drop-strays"),
+            fault_free: clean || has("--fault-free"),
+            detail,
+        }
+    }
+
+    /// The flags that give these options back through [`from_args`](Self::from_args).
+    pub fn to_args(&self) -> Vec<String> {
+        let mut v = Vec::new();
+        for (on, flag) in [(!self.align_check, "--no-align"), (!self.solid, "--no-solid"), (self.whole_scene, "--whole-scene"), (self.truth_isolation, "--truth-isolation"), (self.drop_strays, "--drop-strays"), (self.fault_free, "--fault-free")] {
+            if on {
+                v.push(flag.to_string());
+            }
+        }
+        if let Some(d) = self.detail {
+            v.push("--detail".into());
+            v.push(d.to_string());
+        }
+        v
     }
 }
 
@@ -137,7 +179,7 @@ pub fn run_scene(truth: &Truth, passes: &[PassData], reference: &Mesh, import: S
         .map(|p| match (&p.labels, options.truth_isolation) {
             (Some(l), true) => {
                 // The labels choose the points; the support plane is the app's (Make Solid uses it).
-                let object: Vec<bool> = l.iter().map(|v| *v != crate::write::LABEL_TABLE).collect();
+                let object: Vec<bool> = l.iter().map(|v| *v != crate::write::LABEL_TABLE && !(options.drop_strays && *v == LABEL_STRAY)).collect();
                 let kept = object.iter().filter(|o| **o).count();
                 let support = app::isolate(&p.points).support;
                 app::Isolation { object, support, kept, fallback: false, seconds: 0.0 }
@@ -217,7 +259,7 @@ pub fn run_scene(truth: &Truth, passes: &[PassData], reference: &Mesh, import: S
     // Reconstruct.
     let markers = app::listed_markers(&placed);
     let t = Instant::now();
-    let rec = app::reconstruct(&merged, &markers);
+    let rec = app::reconstruct_with_detail(&merged, &markers, options.detail.unwrap_or(app::defaults::MESH_SMOOTHNESS));
     res.reconstruct = Stage { seconds: t.elapsed().as_secs_f64(), peak_mb: sampler.mark() };
     res.strays.after_prepare = inside_count(truth, rec.prepared.points.iter().map(|p| Vec3::from(p.position)));
     let pr = &rec.prepare;
@@ -285,7 +327,17 @@ pub fn run_scene(truth: &Truth, passes: &[PassData], reference: &Mesh, import: S
 pub fn run_scene_dir(scene_dir: &Path, options: &RunOptions) -> Result<(SceneResult, Truth, Option<Outputs>), String> {
     let truth = Truth::load(scene_dir).map_err(|e| format!("{}: {e}", scene_dir.display()))?;
     let t = Instant::now();
-    let passes = app::load_passes(scene_dir, &truth)?;
+    let passes = if options.fault_free {
+        let mut scene = crate::scenes::build(&truth.scene, &Default::default()).ok_or_else(|| format!("no scene {} in the catalogue", truth.scene))?;
+        for p in &mut scene.passes {
+            p.depth_bias_mm = 0.0;
+            p.offset_mm = [0.0; 3];
+            p.pose_error = crate::sdf::Rigid::IDENTITY;
+        }
+        app::scan_in_memory(&scene)
+    } else {
+        app::load_passes(scene_dir, &truth)?
+    };
     let import = Stage { seconds: t.elapsed().as_secs_f64(), peak_mb: crate::memory::working_set_mb().unwrap_or(0.0).round() };
     let file = truth.reference_mesh.as_ref().map(|m| m.file.clone()).unwrap_or_else(|| crate::write::REFERENCE_MESH_FILE.into());
     let reference = scancraft_io::import_scan(scene_dir.join(&file)).map_err(|e| e.to_string())?.to_mesh().ok_or("the reference mesh has no faces")?;

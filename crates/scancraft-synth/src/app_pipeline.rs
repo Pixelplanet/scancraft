@@ -348,7 +348,13 @@ pub struct Reconstructed {
 
 /// `Tool::Reconstruct` on `input` (the merged model) with the listed `markers`.
 pub fn reconstruct(input: &PointCloud, markers: &[Marker]) -> Reconstructed {
-    let config = SurfaceConfig { cell_mm: defaults::MC_CELL_MM, detail: defaults::MESH_SMOOTHNESS, ..Default::default() };
+    reconstruct_with_detail(input, markers, defaults::MESH_SMOOTHNESS)
+}
+
+/// [`reconstruct`] with another support radius (`detail`, in point spacings; the app's is
+/// [`defaults::MESH_SMOOTHNESS`]).
+pub fn reconstruct_with_detail(input: &PointCloud, markers: &[Marker], detail: f32) -> Reconstructed {
+    let config = SurfaceConfig { cell_mm: defaults::MC_CELL_MM, detail, ..Default::default() };
     let keep = defaults::SMOOTH_KEEP_EDGES.clamp(0.0, 1.0);
     let smoother = FeatureSmoother { iterations: defaults::MESH_AUTO_SMOOTH, sigma_normal: 1.2 + (0.22 - 1.2) * keep, ..Default::default() };
     let prepare = PrepareConfig { suppress_artefacts: true, remove_markers: true, ..Default::default() };
