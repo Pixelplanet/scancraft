@@ -94,7 +94,7 @@ pub fn central(app: &mut ScanCraftApp, root: &mut egui::Ui) {
                 frame.points.push(PointLayer { generation: s.layer.generation, points: Arc::clone(&s.layer.gpu), overlay: false });
             }
         } else if isolating {
-            frame.point_shading = PointShading::Vertex;
+            // What goes is tinted red over the normal colours, as in every Clean preview.
             if let Some(o) = &app.object_picking {
                 frame.points.push(PointLayer { generation: o.generation | 1 << 60, points: Arc::clone(&o.layer), overlay: false });
             }
@@ -119,9 +119,18 @@ pub fn central(app: &mut ScanCraftApp, root: &mut egui::Ui) {
                 }
             }
         } else {
+            // A Clean tool's removal preview (or the automatic isolation's) replaces the passes it
+            // was made for.
+            app.refresh_proposal();
             for p in app.passes.iter().filter(|p| p.layer.visible && p.layer.len() > 0 && !previewed.contains(&p.id)) {
-                frame.points.push(PointLayer { generation: p.layer.generation, points: Arc::clone(&p.layer.gpu), overlay: false });
+                let (generation, points) = app.proposal_layer(crate::model::CleanTarget::Pass(p.id), p.layer.generation).unwrap_or_else(|| (p.layer.generation, Arc::clone(&p.layer.gpu)));
+                frame.points.push(PointLayer { generation, points, overlay: false });
             }
+        }
+        let proposing = !isolating && !colour_passes && !exclusive && app.shown_proposal().is_some_and(|p| p.removed() > 0 || !p.parts.is_empty());
+        if proposing || isolating {
+            let c = t.error;
+            frame.removal_colour = Some([c.r() as f32 / 255.0, c.g() as f32 / 255.0, c.b() as f32 / 255.0]);
         }
         if !isolating && !ai_has_preview && !exclusive {
             if let Some(a) = &app.align_preview {
@@ -131,7 +140,11 @@ pub fn central(app: &mut ScanCraftApp, root: &mut egui::Ui) {
                 frame.points.push(PointLayer { generation: layer.generation, points: Arc::clone(&layer.gpu), overlay: false });
             }
             if let Some(m) = app.merged.as_ref().filter(|m| m.layer.visible && m.layer.len() > 0) {
-                let (generation, points) = if colour_passes { (m.layer.generation | 1 << 62, Arc::clone(&m.tinted)) } else { (m.layer.generation, Arc::clone(&m.layer.gpu)) };
+                let (generation, points) = if colour_passes {
+                    (m.layer.generation | 1 << 62, Arc::clone(&m.tinted))
+                } else {
+                    app.proposal_layer(crate::model::CleanTarget::Merged, m.layer.generation).unwrap_or_else(|| (m.layer.generation, Arc::clone(&m.layer.gpu)))
+                };
                 frame.points.push(PointLayer { generation, points, overlay: false });
             }
         }
@@ -199,8 +212,9 @@ pub fn central(app: &mut ScanCraftApp, root: &mut egui::Ui) {
             });
         } else {
             ui.painter().add(frame.into_shape(view));
-            // A drag that starts on a Plane Cut handle moves the plane, not the camera.
-            let handled = plane_tool && plane_cut_handles(app, ui, &response, view);
+            // A drag that starts on a Plane Cut or Crop Box handle moves it, not the camera.
+            let crop_tool = app.tool == Some(crate::model::Tool::Crop);
+            let handled = (plane_tool && plane_cut_handles(app, ui, &response, view)) || (crop_tool && crop_box_handles(app, ui, &response, view));
             if !handled {
                 camera_input(app, ui, &response, view);
             }
@@ -287,6 +301,10 @@ pub fn central(app: &mut ScanCraftApp, root: &mut egui::Ui) {
             (None, Capture::Starting) => Some((t.agent_busy, "Starting capture…".to_string())),
             (None, Capture::Stopping) => Some((t.agent_busy, "Stopping…".to_string())),
             (None, Capture::Idle) if app.previewing => Some((t.agent_ok, "Live preview".to_string())),
+            // Clean with no tool open: what the automatic isolation leaves out is red.
+            (None, Capture::Idle) if app.tool.is_none() => app.shown_proposal().filter(|p| p.spec == crate::removal::Spec::AutoIsolation && p.removed() > 0).map(|p| {
+                (t.error, format!("Red: Merge will leave these out · {} points", crate::model::thousands(p.removed())))
+            }),
             _ => None,
         };
         if let Some((dot, text)) = pill {
@@ -646,6 +664,79 @@ fn plane_cut_handles(app: &mut ScanCraftApp, ui: &egui::Ui, response: &egui::Res
         if let Some(icon) = icon {
             ui.ctx().set_cursor_icon(icon);
         }
+    }
+    false
+}
+
+/// The Crop Box in the view: its edges, and a handle on each face that drags that face along its
+/// axis (what lies outside is tinted red by the removal preview). Returns whether a drag is on a
+/// handle (the camera then stays).
+fn crop_box_handles(app: &mut ScanCraftApp, ui: &egui::Ui, response: &egui::Response, view: Rect) -> bool {
+    let t = Tokens::get();
+    let vp = app.camera.view_projection();
+    let (lo, hi) = (glam::Vec3::from(app.settings.crop_min), glam::Vec3::from(app.settings.crop_max));
+    let screen = |p: glam::Vec3| project(&vp, view, p).map(|(s, _)| s);
+    let corner = |i: usize| glam::Vec3::new(if i & 1 == 0 { lo.x } else { hi.x }, if i & 2 == 0 { lo.y } else { hi.y }, if i & 4 == 0 { lo.z } else { hi.z });
+    let painter = ui.painter();
+    let stroke = egui::Stroke::new(1.5, t.accent);
+    for i in 0..8usize {
+        for bit in [1usize, 2, 4] {
+            if i & bit == 0 {
+                if let (Some(a), Some(b)) = (screen(corner(i)), screen(corner(i | bit))) {
+                    painter.line_segment([a, b], stroke);
+                }
+            }
+        }
+    }
+    // Face handles: (axis, max side), at the face centres.
+    let centre = (lo + hi) * 0.5;
+    let faces: Vec<(usize, bool, glam::Vec3)> = (0..3)
+        .flat_map(|axis| {
+            [false, true].into_iter().map(move |max| {
+                let mut c = centre;
+                c[axis] = if max { hi[axis] } else { lo[axis] };
+                (axis, max, c)
+            })
+        })
+        .collect();
+    let names = ["X", "Y", "Z"];
+    for (axis, max, c) in &faces {
+        if let Some(p) = screen(*c) {
+            painter.circle(p, 5.0, t.accent, egui::Stroke::new(1.0, egui::Color32::WHITE));
+            painter.text(p + egui::vec2(8.0, -8.0), egui::Align2::LEFT_BOTTOM, format!("{}{}", if *max { "+" } else { "-" }, names[*axis]), egui::FontId::proportional(11.0), t.accent);
+        }
+    }
+    let hit = |p: egui::Pos2| -> Option<usize> {
+        faces.iter().enumerate().filter_map(|(i, (_, _, c))| screen(*c).map(|s| (i, s.distance(p)))).filter(|(_, d)| *d <= 10.0).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(i, _)| i)
+    };
+    let id = ui.id().with("crop_box_drag");
+    let mut drag: Option<usize> = ui.ctx().data(|d| d.get_temp(id)).flatten();
+    if response.drag_started_by(egui::PointerButton::Primary) && app.busy.is_none() {
+        drag = ui.input(|i| i.pointer.press_origin()).and_then(hit);
+    }
+    if let Some(face) = drag {
+        let (axis, max, c) = faces[face];
+        if response.dragged() {
+            let d = response.drag_delta();
+            let length = (hi[axis] - lo[axis]).abs().max(10.0) * 0.25;
+            let mut dir = glam::Vec3::ZERO;
+            dir[axis] = 1.0;
+            let distance = (app.camera.eye - app.camera.target).length();
+            let mm_per_px = 2.0 * distance * (app.camera.fov_y_rad * 0.5).tan() / view.height().max(1.0);
+            let along = match (screen(c), screen(c + dir * length)) {
+                (Some(a), Some(b)) => crate::plane_cut::along_screen(glam::Vec2::new(d.x, d.y), glam::Vec2::new(b.x - a.x, b.y - a.y), length),
+                _ => None,
+            }
+            .unwrap_or(-d.y * mm_per_px);
+            app.move_crop_face(axis, max, along);
+        }
+        let released = response.drag_stopped() || !ui.input(|i| i.pointer.primary_down());
+        ui.ctx().data_mut(|d| d.insert_temp(id, if released { None } else { Some(face) }));
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        return true;
+    }
+    if response.hovered() && response.hover_pos().and_then(hit).is_some() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
     }
     false
 }

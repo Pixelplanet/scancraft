@@ -13,13 +13,18 @@
 //!   `scaletrue:<pair index>:<mm>`,
 //!   `addproject:<dir>`, `metres` (the toast's metres-to-mm conversion),
 //!   `wholescene:<on|off>`, `fit`, `wait:<frames>`, `tool:<name>` (connectip, planecut (or
-//!   plane), outliers, crop, downsample, isolate, reconstruct, smooth, decimate, fillholes,
+//!   plane), outliers, strays, crop, downsample, isolate, reconstruct, smooth, decimate, fillholes,
 //!   makesolid, save, export, pairs, datums, scale), `closetool`, `toolapply` (the open tool's
 //!   primary action),
 //!   Plane Cut: `planefind` (Find Table), `planeoffset:<mm>`, `planetilt:<x deg>,<y deg>`,
 //!   `planeflip`, `planemargin:<mm>`, `planeisolate:<on|off>`, `planepick:<x>,<y>,<z>` (a
 //!   project-frame point, snaps the plane to the surface there), `chooseobject` (the toast's
 //!   Choose Object), `removeplane` (Plane Cut at the table found, in one step);
+//!   Clean previews (steps wait until the preview is counted): `sor:<k>,<sigma>` (Remove
+//!   Outliers), `strayslaser:<on|off>` (Remove Strays: laser-line passes only), `voxel:<mm>`,
+//!   `cropbox:<min x>,<min y>,<min z>,<max x>,<max y>,<max z>`, `cropface:<x|y|z>,<min|max>,<mm>`
+//!   (moves one face as its handle does), `resetcleaning` (the shown passes), `strays` (Remove
+//!   Strays on the shown passes, in one step);
 //!   `size:<w>,<h>` (window inner size in points),
 //!   `rename:<project name>`, `askquit` (the unsaved-changes quit question),
 //!   `drag:<x>,<y>,<dx>,<dy>` (a left-button drag in points, injected as egui input so it works
@@ -222,7 +227,9 @@ impl Script {
         // Steps wait for jobs; during a capture only `wait`, `shot` and `stop` run.
         let capturing = !matches!(app.capture, Capture::Idle);
         let next = self.steps.front().map(|s| s.split(':').next().unwrap_or("").to_string()).unwrap_or_default();
-        if !self.pending_input.is_empty() || app.busy.is_some() || (capturing && !matches!(next.as_str(), "wait" | "shot" | "stop" | "drag")) {
+        // A Clean preview being counted holds the steps too, so a screenshot shows its tint.
+        app.refresh_proposal();
+        if !self.pending_input.is_empty() || app.busy.is_some() || app.proposal_pending() || (capturing && !matches!(next.as_str(), "wait" | "shot" | "stop" | "drag")) {
             return;
         }
         let Some(step) = self.steps.pop_front() else { return };
@@ -254,6 +261,7 @@ impl Script {
                     "connectip" => Some(Tool::ConnectIp),
                     "plane" | "planecut" => Some(Tool::PlaneCut),
                     "outliers" => Some(Tool::Outliers),
+                    "strays" => Some(Tool::Strays),
                     "crop" => Some(Tool::Crop),
                     "downsample" => Some(Tool::Downsample),
                     "isolate" => Some(Tool::IsolateObject),
@@ -502,6 +510,45 @@ impl Script {
                 app.stage = Stage::Clean;
                 app.run_tool(Tool::Outliers);
             }
+            "strays" => {
+                app.stage = Stage::Clean;
+                app.run_tool(Tool::Strays);
+            }
+            "sor" => {
+                let v: Vec<f32> = arg.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+                if let [k, sigma] = v[..] {
+                    app.settings.sor_neighbors = (k as usize).clamp(4, 48);
+                    app.settings.sor_std_dev = sigma.clamp(0.5, 5.0);
+                }
+            }
+            "strayslaser" => app.settings.strays_laser_only = arg != "off",
+            "voxel" => {
+                if let Ok(mm) = arg.parse::<f32>() {
+                    app.settings.voxel_mm = mm.clamp(0.2, 5.0);
+                }
+            }
+            "cropbox" => {
+                let v: Vec<f32> = arg.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+                if let [a, b, c, d, e, f] = v[..] {
+                    app.settings.crop_min = [a.min(d), b.min(e), c.min(f)];
+                    app.settings.crop_max = [a.max(d), b.max(e), c.max(f)];
+                }
+            }
+            "cropface" => {
+                let parts: Vec<&str> = arg.split(',').map(str::trim).collect();
+                if let [axis, side, mm] = parts[..] {
+                    let axis = match axis {
+                        "x" => Some(0),
+                        "y" => Some(1),
+                        "z" => Some(2),
+                        _ => None,
+                    };
+                    if let (Some(axis), Ok(mm)) = (axis, mm.parse::<f32>()) {
+                        app.move_crop_face(axis, side == "max", mm);
+                    }
+                }
+            }
+            "resetcleaning" => app.reset_cleaning(),
             "tab" => {
                 if let Ok(i) = arg.parse() {
                     app.switch_tab(i);

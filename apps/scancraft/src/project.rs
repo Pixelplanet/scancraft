@@ -154,6 +154,11 @@ pub struct PassMeta {
     /// Its Plane Cut (pass frame): what was below the plane is gone, and object isolation
     /// takes the plane as the table. Reset Cleaning forgets it.
     pub table_cut: Option<scancraft_fusion::KnownTable>,
+    /// The user set the pass's object in Clean (Plane Cut with its isolation, Isolate Object, AI
+    /// Segment, Crop): Align, Merge and Make Solid take the pass as it is instead of isolating
+    /// its object again. Saved as the pass field `object_set`; older projects have none (the
+    /// object is isolated automatically, as before). Reset Cleaning clears it.
+    pub object_set: bool,
 }
 
 impl PassMeta {
@@ -170,6 +175,7 @@ impl PassMeta {
             origin: PassOrigin::Captured,
             capture: None,
             table_cut: None,
+            object_set: false,
         }
     }
 
@@ -778,7 +784,7 @@ pub fn save_carrying(dir: &Path, project: &StoredProject, previous: Option<&Path
             keyframes: files::keyframes_path(p.id),
             raw_recording: p.meta.raw_recording.clone(),
             table_cut: p.meta.table_cut.as_ref().map(table_cut_record),
-            other: Default::default(),
+            other: object_set_field(p.meta.object_set),
         })
         .collect();
     for p in &project.passes {
@@ -892,6 +898,9 @@ pub fn load(path: &Path) -> Result<StoredProject, String> {
                 // Optional (passes captured before capture records existed have none).
                 capture: crate::capture::read(dir, record.id).map(|c| std::sync::Arc::new(std::sync::Mutex::new(c))),
                 table_cut: record.table_cut.as_ref().and_then(known_table),
+                // Only for a cleaned pass: a field an older version carried over after it reset
+                // the cleaning means nothing.
+                object_set: edit.is_some() && record.other.get(OBJECT_SET_FIELD).and_then(|v| v.as_bool()).unwrap_or(false),
             },
             keyframes: kfs.into_iter().map(from_record).collect(),
             surface,
@@ -913,6 +922,19 @@ pub fn load(path: &Path) -> Result<StoredProject, String> {
 }
 
 /// A Plane Cut as the project file keeps it.
+/// The pass field that says the user set the pass's object ([`PassMeta::object_set`]). Kept in
+/// the record's unknown fields (`scancraft-io` does not know it).
+pub const OBJECT_SET_FIELD: &str = "object_set";
+
+/// The pass record's own fields for `object_set`. Written also when `false`: saving over a
+/// project file carries a field the new record lacks over from the old file
+/// (`carry_unknown_fields`), which would bring back a flag Reset Cleaning cleared.
+fn object_set_field(object_set: bool) -> serde_json::Map<String, serde_json::Value> {
+    let mut m = serde_json::Map::new();
+    m.insert(OBJECT_SET_FIELD.to_string(), serde_json::Value::Bool(object_set));
+    m
+}
+
 fn table_cut_record(t: &scancraft_fusion::KnownTable) -> files::TableCutRecord {
     files::TableCutRecord { normal: t.plane.normal.to_array(), d: -t.plane.normal.dot(t.plane.point), margin_mm: t.margin_mm, centre: t.centre.to_array() }
 }

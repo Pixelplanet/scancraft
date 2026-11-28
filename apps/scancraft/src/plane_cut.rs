@@ -816,7 +816,12 @@ impl ScanCraftApp {
                     CleanTarget::Merged => merged = Some(cloud),
                 }
             }
+            // The isolation the user saw decided the object of these passes: Merge, Align and
+            // Make Solid take them as they are (undoing this step gives the cut alone back, whose
+            // object is again isolated on its table).
+            let ids: Vec<u32> = passes.iter().map(|(id, _)| *id).collect();
             self.apply_cleaned(passes, merged);
+            self.mark_object_set(&ids);
         }
         self.plane_cut = None;
         self.tool = None;

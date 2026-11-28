@@ -391,6 +391,7 @@ pub fn listed_markers(input: SolidInput) -> Result<Vec<scancraft_mesh::solid::ma
 /// A pass read from a project (opened or added), shown by `layer`.
 fn loaded_pass(lp: LoadedPass, layer: CloudLayer) -> ScanPass {
     let table_cut = lp.stored.meta.table_cut;
+    let mask = isolation::cache_with(lp.stored.mask, table_cut, lp.stored.meta.object_set);
     ScanPass {
         id: lp.stored.id,
         name: lp.stored.name,
@@ -400,7 +401,7 @@ fn loaded_pass(lp: LoadedPass, layer: CloudLayer) -> ScanPass {
         keyframes: lp.keyframes,
         meta: lp.stored.meta,
         tinted: None,
-        mask: isolation::cache_with(lp.stored.mask, table_cut),
+        mask,
         surface: lp.stored.surface,
         edit: lp.stored.edit,
         rgb_keyframes: lp.stored.rgb_keyframes,
@@ -627,7 +628,7 @@ impl ScanCraftApp {
         }
         let mask = isolation::cached(&pass.mask);
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        (pass.layer.generation, pass.layer.len(), mask.as_ref().map(|m| (m.key, m.object.len()))).hash(&mut h);
+        (pass.layer.generation, pass.layer.len(), mask.as_ref().map(|m| (m.key, m.object.len())), pass.meta.object_set).hash(&mut h);
         pass.edit.as_ref().map(Arc::as_ptr).hash(&mut h);
         pass.surface.as_ref().map(Arc::as_ptr).hash(&mut h);
         for m in &pass.markers {
@@ -648,10 +649,12 @@ impl ScanCraftApp {
         let on_scan = on(markers_on_surface(&pass.markers, surfels.iter().map(|s| (s.0, s.1))));
         // The object as Make Solid isolates it, if it has been isolated for these surfels.
         let fingerprint = || isolation::fingerprint(surfels.iter().map(|s| s.0));
-        let on_object = mask.filter(|m| m.object.len() == surfels.len() && m.key == fingerprint()).map(|m| {
+        // A pass whose object the user set is all object.
+        let on_object = if pass.meta.object_set { Some(on_scan.clone()) } else { None };
+        let on_object = on_object.or_else(|| mask.filter(|m| m.object.len() == surfels.len() && m.key == fingerprint()).map(|m| {
             let kept = surfels.iter().zip(&m.object).filter(|(_, o)| **o).map(|(s, _)| (s.0, s.1));
             on(markers_on_surface(&pass.markers, kept))
-        });
+        }));
         let u = Arc::new(MarkerUse { key, on_scan, on_object });
         cache.insert(pass.id, Arc::clone(&u));
         Some(u)
@@ -1053,13 +1056,7 @@ impl ScanCraftApp {
             .map(|p| (p.id, p.meta.transform, p.meta.weight, p.source(), p.mask.clone()))
             .collect();
         // Imported scans have no scan settings: the captured passes set the pitch.
-        let pitch = self
-            .passes
-            .iter()
-            .filter(|p| p.meta.included && p.meta.alignment.is_placed() && !p.is_fixed())
-            .map(|p| p.meta.scan_config.accuracy.point_pitch_mm())
-            .reduce(f32::min)
-            .unwrap_or_else(|| scancraft_driver::ScanConfig::default().accuracy.point_pitch_mm());
+        let pitch = self.merge_pitch_mm();
         let skipped = self.passes.iter().filter(|p| p.meta.included && !p.meta.alignment.is_placed()).count();
         let config = MergeConfig { pitch_mm: pitch, outliers: self.settings.merge_outliers.then_some((12, self.settings.merge_sigma)), ..MergeConfig::default() };
         let whole_scene = self.settings.whole_scene;
@@ -2089,7 +2086,7 @@ impl ScanCraftApp {
             centre: t.centre * factor,
             ..t
         });
-        p.mask = isolation::cache_after_cut(p.meta.table_cut);
+        p.mask = isolation::cache_for(p.meta.table_cut, p.meta.object_set);
         p.tinted = None;
         self.merged = None;
         self.invalidate_derived(&format!("{name} was scaled"));

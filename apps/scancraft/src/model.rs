@@ -55,6 +55,8 @@ pub enum Tool {
     /// into pieces and Isolate Object keeps the part.
     PlaneCut,
     Outliers,
+    /// Delete the laser-line strays behind the surface, on each shown pass's own points.
+    Strays,
     Downsample,
     Crop,
     /// Keep the object: click a cluster to keep it, shift-click one to leave it out.
@@ -91,6 +93,7 @@ impl Tool {
             Tool::ConnectIp => "Connect by IP",
             Tool::PlaneCut => "Plane Cut",
             Tool::Outliers => "Remove Outliers",
+            Tool::Strays => "Remove Strays",
             Tool::Downsample => "Downsample",
             Tool::Crop => "Crop Box",
             Tool::IsolateObject => "Isolate Object",
@@ -111,6 +114,7 @@ impl Tool {
             Tool::ConnectIp => "web",
             Tool::PlaneCut => "plane",
             Tool::Outliers => "filter",
+            Tool::Strays => "section",
             Tool::Downsample => "snap",
             Tool::Crop => "box",
             Tool::IsolateObject => "body",
@@ -132,7 +136,7 @@ impl Tool {
         match self {
             Tool::ConnectIp | Tool::SaveProject => Stage::Connect,
             Tool::PointPairs(_) | Tool::Datums | Tool::Scale(_) => Stage::Align,
-            Tool::PlaneCut | Tool::Outliers | Tool::Downsample | Tool::Crop | Tool::IsolateObject | Tool::AiSegment => Stage::Clean,
+            Tool::PlaneCut | Tool::Outliers | Tool::Strays | Tool::Downsample | Tool::Crop | Tool::IsolateObject | Tool::AiSegment => Stage::Clean,
             Tool::Reconstruct | Tool::Smooth | Tool::Decimate | Tool::FillHoles | Tool::MakeSolid => Stage::Mesh,
             Tool::Export(_) => Stage::Export,
         }
@@ -184,7 +188,7 @@ pub enum Node {
 }
 
 /// Something the Clean tools work on: a pass, or the merged model.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CleanTarget {
     Pass(u32),
     Merged,
@@ -532,7 +536,9 @@ pub struct AlignCheck {
 pub enum JobResult {
     /// Clean results: each cleaned pass's new surface (pass frame) and the merged model's new
     /// cloud, for whichever was cleaned.
-    Cleaned { passes: Vec<(u32, PointCloud)>, merged: Option<PointCloud>, message: String },
+    /// `decides_object`: the tool decided what the object is (Crop), so the changed passes are
+    /// marked "object set by you".
+    Cleaned { passes: Vec<(u32, PointCloud)>, merged: Option<PointCloud>, message: String, decides_object: bool },
     NoChange(String),
     Mesh { mesh: Mesh, analysis: MeshAnalysis, message: String },
     Exported(String),

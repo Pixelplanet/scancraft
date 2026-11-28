@@ -9,6 +9,10 @@
 //! A pass cut by Plane Cut keeps its cut with the cache ([`MaskSlot::table`]): its table is then
 //! known, and the object is chosen among the pieces that stood on it
 //! (`scancraft_fusion::segment_on_table`) instead of searching for a table again.
+//!
+//! A pass whose object the user has set in Clean (Plane Cut with its isolation, Isolate Object,
+//! AI Segment, Crop: [`MaskSlot::object_set`]) is not isolated again: every surfel is the object,
+//! so Align, Merge and Make Solid take the pass as the user left it.
 
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, LockResult, Mutex, MutexGuard, TryLockResult};
@@ -132,6 +136,9 @@ pub struct MaskSlot {
     mask: Mutex<Option<Arc<ObjectMask>>>,
     /// The pass's table cut: isolation takes it as the known table.
     pub table: Option<KnownTable>,
+    /// The user set the pass's object in Clean (`PassMeta::object_set`): the whole pass is the
+    /// object and nothing is segmented.
+    pub object_set: bool,
 }
 
 impl MaskSlot {
@@ -148,14 +155,20 @@ impl MaskSlot {
 pub type MaskCache = Arc<MaskSlot>;
 
 /// A cache holding `mask` (a pass opened with its saved object labels) for a pass cut by
-/// `table`.
-pub fn cache_with(mask: Option<Arc<ObjectMask>>, table: Option<KnownTable>) -> MaskCache {
-    Arc::new(MaskSlot { mask: Mutex::new(mask), table })
+/// `table`, whose object the user set (`object_set`) or not.
+pub fn cache_with(mask: Option<Arc<ObjectMask>>, table: Option<KnownTable>, object_set: bool) -> MaskCache {
+    Arc::new(MaskSlot { mask: Mutex::new(mask), table, object_set })
 }
 
-/// An empty cache for a pass cut by `table` (`None`: not cut).
+/// An empty cache for a pass cut by `table` (`None`: not cut), whose object the user set or not.
+pub fn cache_for(table: Option<KnownTable>, object_set: bool) -> MaskCache {
+    cache_with(None, table, object_set)
+}
+
+/// An empty cache for a pass cut by `table` (`None`: not cut) whose object is found
+/// automatically.
 pub fn cache_after_cut(table: Option<KnownTable>) -> MaskCache {
-    cache_with(None, table)
+    cache_for(table, false)
 }
 
 pub fn new_cache() -> MaskCache {
@@ -226,10 +239,15 @@ fn from_segmentation(key: u64, seg: &Segmentation) -> ObjectMask {
 }
 
 /// The mask for `points` from `cache`, segmenting (and caching) when the cached one was made for
-/// other surfels.
+/// other surfels. A pass whose object the user set keeps every surfel (with its cut table as
+/// the support plane) and is never segmented.
 pub fn mask_for(cache: &MaskCache, points: &[Oriented]) -> Arc<ObjectMask> {
     let table = cache.table.as_ref();
     let key = mask_key(points.iter().map(|p| p.0), table);
+    if cache.object_set {
+        let support = table.map(|t| Plane::through(t.plane.point, t.plane.normal));
+        return Arc::new(ObjectMask { key, object: vec![true; points.len()], support, kept: points.len(), fallback: false });
+    }
     if let Some(m) = cache.lock().ok().and_then(|c| c.clone()).filter(|m| m.key == key && m.object.len() == points.len()) {
         return m;
     }
@@ -267,7 +285,7 @@ pub struct ObjectPicking {
     pub picks: Picks,
     /// Labels for `input` from the last segmentation, and the picks it was made for.
     pub result: Option<(Arc<Segmentation>, Picks)>,
-    /// `input` coloured by label (or plain before the first result), and its generation.
+    /// `input` with what goes marked (plain before the first result), and its generation.
     pub layer: Arc<Vec<GpuPoint>>,
     pub generation: u64,
     /// Points that can be clicked: a spread subset of `input`.
@@ -279,14 +297,11 @@ pub struct ObjectPicking {
     pub table: Option<KnownTable>,
 }
 
-/// Object, support and other colours of the Isolate Object preview.
-pub const LABEL_COLOURS: [[u8; 3]; 3] = [[120, 200, 110], [125, 130, 142], [215, 90, 80]];
-
 impl ObjectPicking {
     pub fn new(input: PointCloud, generation: u64, target: crate::model::CleanTarget, table: Option<KnownTable>) -> Self {
         let stride = (input.len() / 200_000).max(1);
         let targets = input.points.iter().step_by(stride).map(|p| Vec3::from(p.position)).collect();
-        let layer = Arc::new(crate::model::tinted_points(&input, LABEL_COLOURS[0]));
+        let layer = Arc::new(scancraft_render::gpu_points(&input));
         ObjectPicking { input: Arc::new(input), picks: Vec::new(), result: None, layer, generation, targets: Arc::new(targets), target, table }
     }
 
@@ -335,26 +350,11 @@ pub fn segment_with_seeds(cloud: &PointCloud, seeds: &Seeds, table: Option<&Know
     }
 }
 
-/// GPU points coloured by label with a fixed light baked in.
+/// The Isolate Object preview: `cloud` in its own colours with everything but the object (the
+/// table and what is left out) marked as deleted, so the view tints it red as every Clean
+/// preview does.
 pub fn labelled_points(cloud: &PointCloud, labels: &[SegmentLabel]) -> Vec<GpuPoint> {
-    let light = Vec3::new(-0.35, -0.75, 0.55).normalize();
-    cloud
-        .points
-        .iter()
-        .zip(labels)
-        .map(|(p, label)| {
-            let colour = match label {
-                SegmentLabel::Object => LABEL_COLOURS[0],
-                SegmentLabel::Support => LABEL_COLOURS[1],
-                SegmentLabel::Other => LABEL_COLOURS[2],
-            };
-            let k = 0.35 + 0.65 * Vec3::from(p.normal).dot(light).abs();
-            let c = |v: u8| (v as f32 * k).min(255.0) as u8;
-            let mut g = GpuPoint::from_point(p);
-            g.color = [c(colour[0]), c(colour[1]), c(colour[2]), 255];
-            g
-        })
-        .collect()
+    cloud.points.iter().zip(labels).map(|(p, label)| GpuPoint::from_point(p).marked(*label != SegmentLabel::Object)).collect()
 }
 
 #[cfg(test)]
@@ -447,6 +447,10 @@ mod tests {
         let object = picking.object().expect("object");
         assert!(object.points.iter().all(|p| p.position[2] > -1.0 && p.position[0].abs() < 25.0));
         assert_eq!(picking.layer.len(), picking.input.len());
+        // Everything but the object is marked as deleted (drawn red).
+        let (seg, _) = picking.result.as_ref().unwrap();
+        let marked = picking.layer.iter().filter(|g| g.is_marked()).count();
+        assert_eq!(marked, picking.input.len() - seg.count(SegmentLabel::Object));
     }
 
     #[test]
