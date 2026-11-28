@@ -14,7 +14,9 @@ use scancraft_core::{Mesh, PointCloud};
 
 use crate::camera::Camera;
 
-/// One point on the GPU: position, packed normal, colour (gamma space). 20 bytes.
+/// One point on the GPU: position, packed normal, colour (gamma space). 20 bytes. The normal's
+/// fourth byte is the removal mark ([`GpuPoint::REMOVED`]): a Clean tool's preview sets it on
+/// the points it would delete, and the shader tints those with [`SceneFrame::removal_colour`].
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub struct GpuPoint {
@@ -27,6 +29,20 @@ impl GpuPoint {
     pub fn from_point(p: &scancraft_core::Point3D) -> Self {
         let n = |v: f32| (v.clamp(-1.0, 1.0) * 127.0).round() as i8;
         GpuPoint { position: p.position, normal: [n(p.normal[0]), n(p.normal[1]), n(p.normal[2]), 0], color: [p.color.r, p.color.g, p.color.b, 255] }
+    }
+
+    /// The value of `normal[3]` that marks a point a Clean preview would delete.
+    pub const REMOVED: i8 = 127;
+
+    /// The point marked as deleted (`true`) or kept by a Clean preview.
+    pub fn marked(mut self, removed: bool) -> Self {
+        self.normal[3] = if removed { Self::REMOVED } else { 0 };
+        self
+    }
+
+    /// Marked as deleted by a Clean preview.
+    pub fn is_marked(&self) -> bool {
+        self.normal[3] == Self::REMOVED
     }
 }
 
@@ -208,7 +224,7 @@ struct Uniforms {
     edge: [f32; 4],
     /// Plane Cut: (n, d), n towards the kept side.
     cut: [f32; 4],
-    /// (margin, near band, enabled, 0).
+    /// (margin, near band, cut enabled, removal marks shown).
     cut_style: [f32; 4],
     /// Colour of deleted points, and of kept points within the near band (gamma space).
     cut_colour: [f32; 4],
@@ -261,6 +277,9 @@ pub struct SceneFrame {
     pub grid: Option<GridSpec>,
     /// Plane Cut's plane and tint.
     pub cut: Option<CutView>,
+    /// Points marked [`GpuPoint::REMOVED`] are tinted with this colour (gamma space); `None`
+    /// draws them like the others.
+    pub removal_colour: Option<[f32; 3]>,
 }
 
 impl SceneFrame {
@@ -279,6 +298,7 @@ impl SceneFrame {
             mesh: None,
             grid: None,
             cut: None,
+            removal_colour: None,
         }
     }
 
@@ -472,8 +492,17 @@ impl SceneRenderer {
             body: [frame.body[0], frame.body[1], frame.body[2], 1.0],
             edge: frame.edge,
             cut: frame.cut.map_or([0.0; 4], |c| [c.normal[0], c.normal[1], c.normal[2], c.d]),
-            cut_style: frame.cut.map_or([0.0; 4], |c| [c.margin, c.near_band, 1.0, 0.0]),
-            cut_colour: frame.cut.map_or([0.0; 4], |c| [c.delete_colour[0], c.delete_colour[1], c.delete_colour[2], 0.0]),
+            cut_style: {
+                let mut s = frame.cut.map_or([0.0; 4], |c| [c.margin, c.near_band, 1.0, 0.0]);
+                s[3] = if frame.removal_colour.is_some() { 1.0 } else { 0.0 };
+                s
+            },
+            // Plane Cut's delete colour, else the removal marks' (one tint for both).
+            cut_colour: match (frame.cut, frame.removal_colour) {
+                (Some(c), _) => [c.delete_colour[0], c.delete_colour[1], c.delete_colour[2], 0.0],
+                (None, Some(c)) => [c[0], c[1], c[2], 0.0],
+                (None, None) => [0.0; 4],
+            },
             cut_near: frame.cut.map_or([0.0; 4], |c| [c.near_colour[0], c.near_colour[1], c.near_colour[2], 0.0]),
         };
         queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
@@ -644,6 +673,10 @@ mod tests {
         let p = Point3D::new([1.0, 2.0, 3.0]).with_normal([0.0, 0.0, 1.0]);
         let g = GpuPoint::from_point(&p);
         assert_eq!(g.normal, [0, 0, 127, 0]);
+        assert!(!g.is_marked());
+        let m = g.marked(true);
+        assert!(m.is_marked() && m.normal[..3] == g.normal[..3], "the mark leaves the normal alone");
+        assert_eq!(m.marked(false), g);
         assert_eq!(std::mem::size_of::<GpuPoint>(), 20);
         assert_eq!(std::mem::size_of::<GpuVertex>(), 28);
     }
@@ -666,6 +699,12 @@ mod tests {
         let (fill, outline) = c.vertices();
         assert_eq!((fill.len(), outline.len()), (6, 8));
         assert_eq!(outline[7].position, c.quad[0]);
+    }
+
+    #[test]
+    fn the_shader_parses_and_validates() {
+        let module = naga::front::wgsl::parse_str(include_str!("scene.wgsl")).expect("scene.wgsl parses");
+        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all()).validate(&module).expect("scene.wgsl validates");
     }
 
     #[test]

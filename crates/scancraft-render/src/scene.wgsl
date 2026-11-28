@@ -14,9 +14,10 @@ struct Uniforms {
     edge: vec4<f32>,
     // Plane Cut: (n, d), n towards the kept side; a point is deleted when n . p + d < margin.
     cut: vec4<f32>,
-    // x: margin, y: near band, z: 1 when a cut is shown, w: unused.
+    // x: margin, y: near band, z: 1 when a cut is shown, w: 1 when removal marks are shown.
     cut_style: vec4<f32>,
-    // Colour of deleted points, and of kept points just above the margin.
+    // Colour of deleted points (Plane Cut's or the removal marks'), and of kept points just
+    // above the margin.
     cut_colour: vec4<f32>,
     cut_near: vec4<f32>,
 };
@@ -92,6 +93,10 @@ fn vs_points(@builtin(vertex_index) vi: u32, p: PointIn) -> PointOut {
         } else if (h < u.cut_style.x + u.cut_style.y) {
             color = mix(color, u.cut_near.rgb, 0.35);
         }
+    }
+    // A Clean preview's removal mark (the normal's fourth byte): what it would delete in red.
+    if (u.cut_style.w > 0.5 && p.normal.w > 0.5) {
+        color = mix(color, u.cut_colour.rgb, 0.8);
     }
     out.color = color;
     return out;

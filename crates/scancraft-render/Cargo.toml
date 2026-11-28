@@ -14,3 +14,7 @@ glam.workspace = true
 bytemuck.workspace = true
 thiserror.workspace = true
 log.workspace = true
+
+[dev-dependencies]
+# Parses and validates scene.wgsl in the tests (the shader is otherwise only compiled on a GPU).
+naga = { version = "30.0.1", features = ["wgsl-in"] }
