@@ -139,8 +139,14 @@ mod tests {
 
     #[test]
     fn a_project_path_opens_and_the_flags_keep_working() {
-        let cli = parse(&args(&[r"C:\Scans\Bracket\Bracket.scancraft"]));
-        assert_eq!(cli.project, Some(PathBuf::from(r"C:\Scans\Bracket\Bracket.scancraft")));
+        // An absolute project path passes through unchanged (a drive path on Windows, a rooted one elsewhere).
+        #[cfg(windows)]
+        let absolute = PathBuf::from(r"C:\Scans\Bracket\Bracket.scancraft");
+        #[cfg(not(windows))]
+        let absolute = PathBuf::from("/scans/bracket/Bracket.scancraft");
+        assert!(absolute.is_absolute());
+        let cli = parse(&args(&[absolute.to_str().unwrap()]));
+        assert_eq!(cli.project, Some(absolute));
         assert_eq!(cli.start, StartConnection::None);
         assert!(cli.single_instance());
 
@@ -158,8 +164,13 @@ mod tests {
         let cli = parse(&args(&["--replay", "rec.bin", "cam.yaml", "--mock"]));
         assert_eq!(cli.start, StartConnection::Replay("rec.bin".into(), "cam.yaml".into()), "a replay wins over the simulator");
 
-        let cli = parse(&args(&["--open", r"D:\old project", "--frobnicate", "extra"]));
-        assert_eq!(cli.project, Some(PathBuf::from(r"D:\old project")));
+        #[cfg(windows)]
+        let old_project = PathBuf::from(r"D:\old project");
+        #[cfg(not(windows))]
+        let old_project = PathBuf::from("/old project");
+        assert!(old_project.is_absolute());
+        let cli = parse(&args(&["--open", old_project.to_str().unwrap(), "--frobnicate", "extra"]));
+        assert_eq!(cli.project, Some(old_project));
         assert_eq!(cli.unknown, vec!["--frobnicate".to_string(), "extra".to_string()]);
 
         // What a second start that hands over does not apply, as given.

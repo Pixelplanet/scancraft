@@ -405,7 +405,8 @@ pub fn compare(live: &[TrackRow], replayed: &[TrackRow]) -> PoseComparison {
             continue;
         }
         let d = (glam::Vec3::from(l.translation) - glam::Vec3::from(r.translation)).length();
-        let a = glam::Quat::from_array(l.rotation).normalize().angle_between(glam::Quat::from_array(r.rotation).normalize()).to_degrees();
+        // Not `Quat::angle_between`: its f32 acos cannot resolve below ~0.03 deg (identical poses read 0.0396).
+        let a = scancraft_align::rotation_angle(glam::Quat::from_array(l.rotation).normalize(), glam::Quat::from_array(r.rotation).normalize()).to_degrees();
         c.frames += 1;
         c.max_translation_mm = c.max_translation_mm.max(d);
         c.max_rotation_deg = c.max_rotation_deg.max(a);
