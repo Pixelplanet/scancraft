@@ -206,6 +206,41 @@ struct Uniforms {
     ramp: [f32; 4],
     body: [f32; 4],
     edge: [f32; 4],
+    /// Plane Cut: (n, d), n towards the kept side.
+    cut: [f32; 4],
+    /// (margin, near band, enabled, 0).
+    cut_style: [f32; 4],
+    /// Colour of deleted points, and of kept points within the near band (gamma space).
+    cut_colour: [f32; 4],
+    cut_near: [f32; 4],
+}
+
+/// Plane Cut in the view: the points it deletes (n . p + d < margin, n towards the kept side)
+/// tinted with `delete_colour`, those just above the margin (within `near_band`) with
+/// `near_colour`, and the plane drawn as a translucent quad with an outline over the points.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CutView {
+    pub normal: [f32; 3],
+    pub d: f32,
+    pub margin: f32,
+    pub near_band: f32,
+    pub delete_colour: [f32; 3],
+    pub near_colour: [f32; 3],
+    /// The plane's corners, in order round the quad.
+    pub quad: [[f32; 3]; 4],
+    /// Fill and outline colours (gamma space, straight alpha).
+    pub fill: [u8; 4],
+    pub outline: [u8; 4],
+}
+
+impl CutView {
+    /// Two triangles for the fill, four lines for the outline.
+    fn vertices(&self) -> (Vec<GridVertex>, Vec<GridVertex>) {
+        let v = |i: usize, color: [u8; 4]| GridVertex { position: self.quad[i], color };
+        let fill = [0, 1, 2, 0, 2, 3].iter().map(|&i| v(i, self.fill)).collect();
+        let outline = (0..4).flat_map(|i| [v(i, self.outline), v((i + 1) % 4, self.outline)]).collect();
+        (fill, outline)
+    }
 }
 
 /// Everything one frame of the viewport needs. Built by the app and handed to egui as a paint
@@ -224,6 +259,8 @@ pub struct SceneFrame {
     pub points: Vec<PointLayer>,
     pub mesh: Option<MeshLayer>,
     pub grid: Option<GridSpec>,
+    /// Plane Cut's plane and tint.
+    pub cut: Option<CutView>,
 }
 
 impl SceneFrame {
@@ -241,6 +278,7 @@ impl SceneFrame {
             points: Vec::new(),
             mesh: None,
             grid: None,
+            cut: None,
         }
     }
 
@@ -299,6 +337,8 @@ pub struct SceneRenderer {
     mesh_pipeline: wgpu::RenderPipeline,
     edges_pipeline: wgpu::RenderPipeline,
     grid_pipeline: wgpu::RenderPipeline,
+    /// Plane Cut's translucent quad (the grid shaders on triangles).
+    plane_pipeline: wgpu::RenderPipeline,
     point_slots: Vec<PointSlot>,
     mesh_generation: u64,
     mesh_vertices: Option<wgpu::Buffer>,
@@ -306,6 +346,8 @@ pub struct SceneRenderer {
     mesh_edges: Option<(wgpu::Buffer, u32)>,
     grid_spec: Option<GridSpec>,
     grid: Option<(wgpu::Buffer, u32)>,
+    /// This frame's cut plane: fill triangles and outline lines.
+    cut: Option<((wgpu::Buffer, u32), (wgpu::Buffer, u32))>,
     // What to draw this frame (set in prepare).
     draw_points: Vec<(usize, bool)>,
     draw_faces: bool,
@@ -395,7 +437,8 @@ impl SceneRenderer {
         let overlay_pipeline = make("scancraft_points_overlay", "vs_points_overlay", "fs_points", &[Some(point_layout)], wgpu::PrimitiveTopology::TriangleList, true, None);
         let mesh_pipeline = make("scancraft_mesh", "vs_mesh", "fs_mesh", &[Some(mesh_layout.clone())], wgpu::PrimitiveTopology::TriangleList, true, None);
         let edges_pipeline = make("scancraft_edges", "vs_edges", "fs_edges", &[Some(mesh_layout)], wgpu::PrimitiveTopology::LineList, false, Some(premultiplied));
-        let grid_pipeline = make("scancraft_grid", "vs_grid", "fs_grid", &[Some(grid_layout)], wgpu::PrimitiveTopology::LineList, false, Some(premultiplied));
+        let grid_pipeline = make("scancraft_grid", "vs_grid", "fs_grid", &[Some(grid_layout.clone())], wgpu::PrimitiveTopology::LineList, false, Some(premultiplied));
+        let plane_pipeline = make("scancraft_cut_plane", "vs_grid", "fs_grid", &[Some(grid_layout)], wgpu::PrimitiveTopology::TriangleList, false, Some(premultiplied));
         SceneRenderer {
             uniform_buffer,
             bind_group,
@@ -404,6 +447,7 @@ impl SceneRenderer {
             mesh_pipeline,
             edges_pipeline,
             grid_pipeline,
+            plane_pipeline,
             point_slots: Vec::new(),
             mesh_generation: u64::MAX,
             mesh_vertices: None,
@@ -411,6 +455,7 @@ impl SceneRenderer {
             mesh_edges: None,
             grid_spec: None,
             grid: None,
+            cut: None,
             draw_points: Vec::new(),
             draw_faces: false,
             draw_edges: false,
@@ -426,6 +471,10 @@ impl SceneRenderer {
             ramp: [frame.height_range[0], frame.height_range[1], frame.mesh_shading as u32 as f32, 0.0],
             body: [frame.body[0], frame.body[1], frame.body[2], 1.0],
             edge: frame.edge,
+            cut: frame.cut.map_or([0.0; 4], |c| [c.normal[0], c.normal[1], c.normal[2], c.d]),
+            cut_style: frame.cut.map_or([0.0; 4], |c| [c.margin, c.near_band, 1.0, 0.0]),
+            cut_colour: frame.cut.map_or([0.0; 4], |c| [c.delete_colour[0], c.delete_colour[1], c.delete_colour[2], 0.0]),
+            cut_near: frame.cut.map_or([0.0; 4], |c| [c.near_colour[0], c.near_colour[1], c.near_colour[2], 0.0]),
         };
         queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
 
@@ -482,6 +531,13 @@ impl SceneRenderer {
             }
             self.draw_grid = self.grid.is_some();
         }
+
+        self.cut = frame.cut.map(|c| {
+            use wgpu::util::DeviceExt;
+            let (fill, outline) = c.vertices();
+            let buffer = |label: &str, v: &[GridVertex]| device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents: bytemuck::cast_slice(v), usage: wgpu::BufferUsages::VERTEX });
+            ((buffer("scancraft_cut_fill", &fill), fill.len() as u32), (buffer("scancraft_cut_outline", &outline), outline.len() as u32))
+        });
     }
 
     fn paint_frame(&self, render_pass: &mut wgpu::RenderPass<'static>) {
@@ -518,6 +574,16 @@ impl SceneRenderer {
                 render_pass.set_vertex_buffer(0, buffer.slice(..(slot.len * std::mem::size_of::<GpuPoint>()) as u64));
                 render_pass.draw(0..6, 0..slot.len as u32);
             }
+        }
+        // The cut plane over the points (depth-tested, not written): points below it show
+        // through the fill.
+        if let Some(((fill, n_fill), (outline, n_outline))) = &self.cut {
+            render_pass.set_pipeline(&self.plane_pipeline);
+            render_pass.set_vertex_buffer(0, fill.slice(..));
+            render_pass.draw(0..*n_fill, 0..1);
+            render_pass.set_pipeline(&self.grid_pipeline);
+            render_pass.set_vertex_buffer(0, outline.slice(..));
+            render_pass.draw(0..*n_outline, 0..1);
         }
     }
 }
@@ -580,6 +646,26 @@ mod tests {
         assert_eq!(g.normal, [0, 0, 127, 0]);
         assert_eq!(std::mem::size_of::<GpuPoint>(), 20);
         assert_eq!(std::mem::size_of::<GpuVertex>(), 28);
+    }
+
+    #[test]
+    fn uniforms_stay_16_byte_aligned_and_the_cut_quad_is_two_triangles() {
+        assert_eq!(std::mem::size_of::<Uniforms>() % 16, 0);
+        assert_eq!(std::mem::size_of::<Uniforms>(), 64 + 9 * 16);
+        let c = CutView {
+            normal: [0.0, 0.0, 1.0],
+            d: 0.0,
+            margin: 0.5,
+            near_band: 1.0,
+            delete_colour: [1.0, 0.0, 0.0],
+            near_colour: [1.0, 0.7, 0.0],
+            quad: [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]],
+            fill: [10, 20, 30, 46],
+            outline: [10, 20, 30, 255],
+        };
+        let (fill, outline) = c.vertices();
+        assert_eq!((fill.len(), outline.len()), (6, 8));
+        assert_eq!(outline[7].position, c.quad[0]);
     }
 
     #[test]

@@ -51,7 +51,9 @@ impl Stage {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tool {
     ConnectIp,
-    RemovePlane,
+    /// Place a plane and delete everything below it (the table); what stood on it comes apart
+    /// into pieces and Isolate Object keeps the part.
+    PlaneCut,
     Outliers,
     Downsample,
     Crop,
@@ -87,7 +89,7 @@ impl Tool {
             Tool::PointPairs(_) => "Point Pairs",
             Tool::SaveProject => "Save Project",
             Tool::ConnectIp => "Connect by IP",
-            Tool::RemovePlane => "Remove Plane",
+            Tool::PlaneCut => "Plane Cut",
             Tool::Outliers => "Remove Outliers",
             Tool::Downsample => "Downsample",
             Tool::Crop => "Crop Box",
@@ -107,7 +109,7 @@ impl Tool {
     pub fn icon(self) -> &'static str {
         match self {
             Tool::ConnectIp => "web",
-            Tool::RemovePlane => "plane",
+            Tool::PlaneCut => "plane",
             Tool::Outliers => "filter",
             Tool::Downsample => "snap",
             Tool::Crop => "box",
@@ -130,7 +132,7 @@ impl Tool {
         match self {
             Tool::ConnectIp | Tool::SaveProject => Stage::Connect,
             Tool::PointPairs(_) | Tool::Datums | Tool::Scale(_) => Stage::Align,
-            Tool::RemovePlane | Tool::Outliers | Tool::Downsample | Tool::Crop | Tool::IsolateObject | Tool::AiSegment => Stage::Clean,
+            Tool::PlaneCut | Tool::Outliers | Tool::Downsample | Tool::Crop | Tool::IsolateObject | Tool::AiSegment => Stage::Clean,
             Tool::Reconstruct | Tool::Smooth | Tool::Decimate | Tool::FillHoles | Tool::MakeSolid => Stage::Mesh,
             Tool::Export(_) => Stage::Export,
         }
@@ -362,12 +364,14 @@ pub struct MergedLayer {
     /// Passes it was made from.
     pub passes: Vec<u32>,
     pub summary: String,
+    /// Its Plane Cut (project frame), if it was cut: Isolate Object then knows the table.
+    pub table_cut: Option<scancraft_fusion::KnownTable>,
 }
 
 impl MergedLayer {
     pub fn new(cloud: PointCloud, generation: u64, passes: Vec<u32>, summary: String) -> Self {
         let tinted = Arc::new(tinted_points(&cloud, [205, 210, 218]));
-        MergedLayer { layer: CloudLayer::new(cloud, generation), tinted, passes, summary }
+        MergedLayer { layer: CloudLayer::new(cloud, generation), tinted, passes, summary, table_cut: None }
     }
 }
 
@@ -545,6 +549,12 @@ pub enum JobResult {
     Refined(Box<RefineOutcome>),
     /// The Isolate Object tool's segmentation, and the picks it was made for.
     Isolated { segmentation: Arc<scancraft_fusion::Segmentation>, picks: crate::isolation::Picks },
+    /// Plane Cut found where its plane starts.
+    PlaneCutReady(Box<crate::plane_cut::PlaneStart>),
+    /// Plane Cut's result: each cut target's surface (own frame) and the cut (own frame), then
+    /// the object Isolate Object kept of each (the second undo step), and the target the toast's
+    /// Choose Object reopens (one target shown).
+    PlaneCut { cut: Vec<(CleanTarget, PointCloud, scancraft_fusion::KnownTable)>, isolated: Vec<(CleanTarget, PointCloud)>, message: String, choose: Option<CleanTarget> },
     /// Initial single-keyframe SAM 2.1 mask (preview + score) before propagating across all keyframes.
     AiPrompted {
         pass: u32,
@@ -593,6 +603,8 @@ pub struct OpenedProject {
     pub next_pass_id: u32,
     pub passes: Vec<crate::project::LoadedPass>,
     pub merged: Option<(PointCloud, Vec<u32>)>,
+    /// The merged model's Plane Cut (project frame).
+    pub merged_table_cut: Option<scancraft_fusion::KnownTable>,
     pub cleaned: Option<PointCloud>,
     pub mesh: Option<(Mesh, MeshAnalysis)>,
     pub settings: serde_json::Value,

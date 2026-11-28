@@ -366,3 +366,30 @@ fn the_reference_mesh_passes_its_own_probes() {
     }
     assert!(report.probes_passed as f64 >= 0.9 * report.probes as f64, "{} of {}", report.probes_passed, report.probes);
 }
+
+#[test]
+fn plane_cut_keeps_the_flat_plate_the_import_isolation_misses() {
+    // The perforated grille lies on a table with clutter: the import isolation takes the marker
+    // block (the plate is "plane-like"); after the app's Plane Cut the plate is the object, also
+    // with its marker block 4 mm nearer (1.8 mm from the plate).
+    use crate::app_pipeline::{isolate, isolate_after_cut, plane_cut, scan_in_memory};
+    for shift in [0.0, -4.0] {
+        let mut s = scene("perforated_grille", 2.0);
+        scenes::shift_marker_block(&mut s, shift);
+        let pass = &scan_in_memory(&s)[0];
+        let labels = pass.labels.as_ref().unwrap();
+        let part = |i: usize| labels[i] <= 1;
+        let total = (0..labels.len()).filter(|&i| part(i)).count();
+        let before = isolate(&pass.points);
+        let before_kept = (0..labels.len()).filter(|&i| part(i) && before.object[i]).count();
+        // (With the block 4 mm nearer the import isolation joins block and plate.)
+        assert!(shift != 0.0 || before_kept < total / 10, "the import isolation keeps the plate now: {before_kept} of {total}");
+        let cut = plane_cut(&pass.points, 0.5);
+        assert!(cut.fit.is_some_and(|f| f.plane.normal.z > 0.9999 && (f.plane.point.z + 2.0).abs() < 0.05), "{:?}", cut.fit);
+        let (after, _) = isolate_after_cut(&pass.points, &cut);
+        let above = (0..labels.len()).filter(|&i| part(i) && cut.kept[i]).count();
+        let kept = (0..labels.len()).filter(|&i| part(i) && after.object[i]).count();
+        let clutter = (0..labels.len()).filter(|&i| labels[i] == 2 && after.object[i]).count();
+        assert!(kept as f64 >= 0.97 * above as f64 && clutter == 0, "shift {shift}: {kept} of {above} part points, {clutter} table and clutter points");
+    }
+}

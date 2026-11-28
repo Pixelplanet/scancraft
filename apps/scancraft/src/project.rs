@@ -151,6 +151,9 @@ pub struct PassMeta {
     /// How the pass was captured: capture record, tracking log, calibration files
     /// (`crate::capture`). Shared with the scan worker while capturing.
     pub capture: Option<crate::capture::SharedCapture>,
+    /// Its Plane Cut (pass frame): what was below the plane is gone, and object isolation
+    /// takes the plane as the table. Reset Cleaning forgets it.
+    pub table_cut: Option<scancraft_fusion::KnownTable>,
 }
 
 impl PassMeta {
@@ -166,6 +169,7 @@ impl PassMeta {
             raw_recording: None,
             origin: PassOrigin::Captured,
             capture: None,
+            table_cut: None,
         }
     }
 
@@ -470,6 +474,8 @@ pub struct StoredProject {
     pub next_pass_id: u32,
     pub passes: Vec<StoredPass>,
     pub merged: Option<(PointCloud, Vec<u32>)>,
+    /// The merged model's Plane Cut (project frame).
+    pub merged_table_cut: Option<scancraft_fusion::KnownTable>,
     /// Only read, from projects saved before cleaning became per pass: one cleaned cloud of
     /// all passes. Never written.
     pub cleaned: Option<PointCloud>,
@@ -771,6 +777,7 @@ pub fn save_carrying(dir: &Path, project: &StoredProject, previous: Option<&Path
             },
             keyframes: files::keyframes_path(p.id),
             raw_recording: p.meta.raw_recording.clone(),
+            table_cut: p.meta.table_cut.as_ref().map(table_cut_record),
             other: Default::default(),
         })
         .collect();
@@ -836,6 +843,7 @@ pub fn save_carrying(dir: &Path, project: &StoredProject, previous: Option<&Path
         outputs,
         settings: project.settings.clone(),
         notes: project.notes.clone(),
+        merged_table_cut: project.merged_table_cut.as_ref().map(table_cut_record),
         other: Default::default(),
     };
     let keyframes: Vec<(u32, Vec<KeyframeRecord>)> = project.passes.iter().map(|p| (p.id, p.keyframes.iter().map(to_record).collect())).collect();
@@ -883,6 +891,7 @@ pub fn load(path: &Path) -> Result<StoredProject, String> {
                 origin,
                 // Optional (passes captured before capture records existed have none).
                 capture: crate::capture::read(dir, record.id).map(|c| std::sync::Arc::new(std::sync::Mutex::new(c))),
+                table_cut: record.table_cut.as_ref().and_then(known_table),
             },
             keyframes: kfs.into_iter().map(from_record).collect(),
             surface,
@@ -899,7 +908,25 @@ pub fn load(path: &Path) -> Result<StoredProject, String> {
     let merged = output("merged").and_then(|o| cloud(o).map(|c| (c, o.passes.clone())));
     let cleaned = output("cleaned").and_then(cloud);
     let mesh = output("mesh").and_then(|o| files::resolve(dir, &o.file).ok()).and_then(|f| scancraft_io::load_ply(f).ok()).and_then(|(_, m)| m);
-    Ok(StoredProject { name: file.name, reference: file.reference_pass, next_pass_id: file.next_pass_id, passes, merged, cleaned, mesh, settings: file.settings, notes: file.notes })
+    let merged_table_cut = file.merged_table_cut.as_ref().and_then(known_table);
+    Ok(StoredProject { name: file.name, reference: file.reference_pass, next_pass_id: file.next_pass_id, passes, merged, merged_table_cut, cleaned, mesh, settings: file.settings, notes: file.notes })
+}
+
+/// A Plane Cut as the project file keeps it.
+fn table_cut_record(t: &scancraft_fusion::KnownTable) -> files::TableCutRecord {
+    files::TableCutRecord { normal: t.plane.normal.to_array(), d: -t.plane.normal.dot(t.plane.point), margin_mm: t.margin_mm, centre: t.centre.to_array() }
+}
+
+/// A saved Plane Cut; `None` for a broken one (no usable normal).
+fn known_table(r: &files::TableCutRecord) -> Option<scancraft_fusion::KnownTable> {
+    let normal = Vec3::from_array(r.normal).try_normalize()?;
+    let centre = Vec3::from_array(r.centre);
+    if !(r.d.is_finite() && r.margin_mm.is_finite() && centre.is_finite()) {
+        return None;
+    }
+    // The plane's point: the centre dropped onto the plane.
+    let point = centre - normal * (normal.dot(centre) + r.d);
+    Some(scancraft_fusion::KnownTable { plane: scancraft_fusion::SupportPlane { point, normal }, margin_mm: r.margin_mm, centre })
 }
 
 /// A loaded pass with its tracker rebuilt and its surface placed in the project frame.
@@ -971,6 +998,7 @@ mod tests {
                 StoredPass { id: 2, name: "Flipped".into(), frames: 20, visible: false, meta: aligned.clone(), keyframes: keyframes.clone(), surface: None, edit: None, rgb_keyframes: Vec::new(), mask: None, markers: Vec::new() },
             ],
             merged: Some((merged, vec![1])),
+            merged_table_cut: None,
             cleaned: None,
             mesh: None,
             settings: serde_json::json!({ "min_mm": 150.0 }),
@@ -1056,6 +1084,7 @@ mod tests {
                 StoredPass { id: 2, name: "shell.ply".into(), frames: 0, visible: true, meta: imported.clone(), keyframes: Vec::new(), surface: Some(Arc::clone(&s)), edit: None, rgb_keyframes: Vec::new(), mask: None, markers: Vec::new() },
             ],
             merged: None,
+            merged_table_cut: None,
             cleaned: None,
             mesh: None,
             settings: serde_json::json!({}),
@@ -1106,6 +1135,7 @@ mod tests {
             next_pass_id: 2,
             passes: vec![StoredPass { id: 1, name: "shell.ply".into(), frames: 0, visible: true, meta, keyframes: Vec::new(), surface: Some(Arc::clone(&s)), edit: Some(Arc::clone(&edit)), rgb_keyframes: Vec::new(), mask: None, markers: Vec::new() }],
             merged: None,
+            merged_table_cut: None,
             cleaned: None,
             mesh: None,
             settings: serde_json::json!({}),
@@ -1167,6 +1197,7 @@ mod tests {
             next_pass_id: 3,
             passes: vec![pass(1, reference, None), pass(2, aligned, Some(Arc::new(mask.clone())))],
             merged: None,
+            merged_table_cut: None,
             cleaned: None,
             mesh: None,
             settings: serde_json::json!({}),
@@ -1214,6 +1245,7 @@ mod tests {
             next_pass_id: 3,
             passes: vec![pass(1, vec![revo, tracked]), pass(2, Vec::new())],
             merged: None,
+            merged_table_cut: None,
             cleaned: None,
             mesh: None,
             settings: serde_json::json!({}),
@@ -1273,6 +1305,7 @@ mod tests {
             next_pass_id: 2,
             passes: vec![StoredPass { id: 1, name: "Pass 1".into(), frames: 1, visible: true, meta, keyframes: Vec::new(), surface: None, edit: None, rgb_keyframes: Vec::new(), mask: None, markers: Vec::new() }],
             merged: None,
+            merged_table_cut: None,
             cleaned: None,
             mesh: None,
             settings: serde_json::json!({}),
@@ -1327,6 +1360,7 @@ mod tests {
                 markers: Vec::new(),
             }],
             merged: None,
+            merged_table_cut: None,
             cleaned: None,
             mesh: None,
             settings: serde_json::json!({}),

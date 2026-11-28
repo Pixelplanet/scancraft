@@ -79,13 +79,50 @@ pub fn cell_components<const D: usize>(occupancy: &HashMap<[i32; D], usize>, rea
 
 /// Standard deviations (mm) of the points along their principal axes, largest first.
 pub fn principal_spread(points: impl Iterator<Item = Vec3> + Clone) -> [f32; 3] {
+    match covariance(points) {
+        Some(m) => symmetric_eigenvalues(m).map(|v| v.max(0.0).sqrt() as f32),
+        None => [0.0; 3],
+    }
+}
+
+/// The points' principal axes: standard deviations (mm, largest first) and the unit axis of
+/// each (any sign). `None` for no points.
+pub fn principal_axes(points: impl Iterator<Item = Vec3> + Clone) -> Option<([f32; 3], [Vec3; 3])> {
+    let m = covariance(points)?;
+    let values = symmetric_eigenvalues(m);
+    // The axis whose eigenvalue stands furthest from the middle one is well defined; the next
+    // one is made orthogonal to it (two equal eigenvalues leave any orthogonal pair).
+    let orthogonal = |v: Vec3, to: Vec3| (v - to * v.dot(to)).try_normalize().unwrap_or_else(|| to.any_orthonormal_vector());
+    let axes = if values[1] - values[2] >= values[0] - values[1] {
+        let thin = eigenvector(m, values[2]);
+        let long = orthogonal(eigenvector(m, values[0]), thin);
+        [long, thin.cross(long), thin]
+    } else {
+        let long = eigenvector(m, values[0]);
+        let thin = orthogonal(eigenvector(m, values[2]), long);
+        [long, thin.cross(long), thin]
+    };
+    Some((values.map(|v| v.max(0.0).sqrt() as f32), axes))
+}
+
+/// Unit eigenvector of the symmetric matrix `a` for eigenvalue `l`: the largest cross product of
+/// two rows of a - l I.
+fn eigenvector(a: [[f64; 3]; 3], l: f64) -> Vec3 {
+    let r = |i: usize| DVec3::new(a[i][0] - if i == 0 { l } else { 0.0 }, a[i][1] - if i == 1 { l } else { 0.0 }, a[i][2] - if i == 2 { l } else { 0.0 });
+    let candidates = [r(0).cross(r(1)), r(0).cross(r(2)), r(1).cross(r(2))];
+    let best = candidates.into_iter().max_by(|x, y| x.length_squared().total_cmp(&y.length_squared())).unwrap_or(DVec3::Z);
+    best.try_normalize().unwrap_or(DVec3::Z).as_vec3()
+}
+
+/// Covariance of the points about their centroid; `None` for none.
+fn covariance(points: impl Iterator<Item = Vec3> + Clone) -> Option<[[f64; 3]; 3]> {
     let (mut sum, mut n) = (DVec3::ZERO, 0usize);
     for p in points.clone() {
         sum += p.as_dvec3();
         n += 1;
     }
     if n == 0 {
-        return [0.0; 3];
+        return None;
     }
     let c = sum / n as f64;
     let mut m = [[0.0f64; 3]; 3];
@@ -102,7 +139,7 @@ pub fn principal_spread(points: impl Iterator<Item = Vec3> + Clone) -> [f32; 3] 
             *v /= n as f64;
         }
     }
-    symmetric_eigenvalues(m).map(|v| v.max(0.0).sqrt() as f32)
+    Some(m)
 }
 
 /// Eigenvalues of a symmetric 3x3 matrix, largest first (closed form).
@@ -181,5 +218,23 @@ mod tests {
         assert!((sd[0] - 5.766).abs() < 0.01, "{sd:?}"); // sqrt((20^2 - 1) / 12)
         assert!((sd[1] - 1.436).abs() < 0.01, "{sd:?}");
         assert!(sd[2] < 1e-3, "{sd:?}");
+    }
+
+    #[test]
+    fn axes_of_a_tilted_slab() {
+        // 40 x 20 x 2 mm slab, turned: the thinnest axis is its normal.
+        let r = glam::Quat::from_axis_angle(Vec3::new(0.3, -0.5, 0.8).normalize(), 0.9);
+        let pts: Vec<Vec3> = (0..40).flat_map(|i| (0..20).flat_map(move |j| (0..3).map(move |k| Vec3::new(i as f32, j as f32, k as f32)))).map(|p| r * p).collect();
+        let (sd, axes) = principal_axes(pts.iter().copied()).unwrap();
+        assert!(sd[0] > sd[1] && sd[1] > sd[2], "{sd:?}");
+        assert!(axes[2].dot(r * Vec3::Z).abs() > 0.999, "{axes:?}");
+        assert!(axes[0].dot(r * Vec3::X).abs() > 0.999, "{axes:?}");
+        for a in axes {
+            assert!((a.length() - 1.0).abs() < 1e-4);
+        }
+        // Repeated eigenvalues still give an orthonormal set.
+        let cube: Vec<Vec3> = (0..4).flat_map(|i| (0..4).flat_map(move |j| (0..4).map(move |k| Vec3::new(i as f32, j as f32, k as f32)))).collect();
+        let (_, axes) = principal_axes(cube.iter().copied()).unwrap();
+        assert!(axes[0].dot(axes[1]).abs() < 1e-3 && axes[0].dot(axes[2]).abs() < 1e-3 && axes[1].dot(axes[2]).abs() < 1e-3, "{axes:?}");
     }
 }

@@ -12,6 +12,13 @@ struct Uniforms {
     body: vec4<f32>,
     // Edge colour.
     edge: vec4<f32>,
+    // Plane Cut: (n, d), n towards the kept side; a point is deleted when n . p + d < margin.
+    cut: vec4<f32>,
+    // x: margin, y: near band, z: 1 when a cut is shown, w: unused.
+    cut_style: vec4<f32>,
+    // Colour of deleted points, and of kept points just above the margin.
+    cut_colour: vec4<f32>,
+    cut_near: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -76,6 +83,15 @@ fn vs_points(@builtin(vertex_index) vi: u32, p: PointIn) -> PointOut {
         color = height_ramp(p.position.z) * headlight(p.normal.xyz, p.position);
     } else if (mode == 3u) {
         color = normalize(p.normal.xyz + vec3<f32>(1e-5)) * 0.5 + vec3<f32>(0.5);
+    }
+    // Plane Cut: what the cut deletes in red, what it keeps just above the margin in amber.
+    if (u.cut_style.z > 0.5) {
+        let h = dot(u.cut.xyz, p.position) + u.cut.w;
+        if (h < u.cut_style.x) {
+            color = mix(color, u.cut_colour.rgb, 0.8);
+        } else if (h < u.cut_style.x + u.cut_style.y) {
+            color = mix(color, u.cut_near.rgb, 0.35);
+        }
     }
     out.color = color;
     return out;

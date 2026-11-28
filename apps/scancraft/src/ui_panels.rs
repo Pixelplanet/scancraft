@@ -578,6 +578,7 @@ pub fn properties(app: &mut ScanCraftApp, ctx: &egui::Context, bounds: Rect) -> 
                     let few_pairs = matches!(tool, Tool::PointPairs(_)) && app.picked_pairs().len() < 3;
                     let scale_why = if matches!(tool, Tool::Scale(_)) { app.scale_apply_blocked() } else { None };
                     let no_ai_object = tool == Tool::AiSegment && app.ai_picking.as_ref().is_none_or(|a| a.kept_count() == 0);
+                    let plane_why = if tool == Tool::PlaneCut { app.plane_apply_blocked() } else { None };
                     let label = match tool {
                         Tool::ConnectIp => "Connect",
                         Tool::Export(_) => "Export",
@@ -587,13 +588,14 @@ pub fn properties(app: &mut ScanCraftApp, ctx: &egui::Context, bounds: Rect) -> 
                         _ => "Apply",
                     };
                     kit::Actions {
-                        primary: Some((label, blocked.is_none() && !bad_ip && !few_pairs && !no_ai_object && pairs_err.is_none() && datum_why.is_none() && scale_why.is_none())),
+                        primary: Some((label, blocked.is_none() && !bad_ip && !few_pairs && !no_ai_object && pairs_err.is_none() && datum_why.is_none() && scale_why.is_none() && plane_why.is_none())),
                         primary_tip: blocked
                             .or(bad_ip.then_some("Enter a valid address"))
                             .or(few_pairs.then_some("Pick at least 3 pairs"))
                             .or(pairs_err.as_deref())
                             .or(datum_why.as_deref())
                             .or(scale_why)
+                            .or(plane_why)
                             .or(no_ai_object.then_some("Click a keyframe and run Propagate all first")),
                         cancel: Some("Cancel"),
                         ..Default::default()
@@ -698,11 +700,7 @@ fn tool_body(app: &mut ScanCraftApp, ui: &mut egui::Ui, tool: Tool) {
             });
             kit::note(ui, "The scanner joins the network from its own Wi-Fi settings; its address is shown by your router.");
         }
-        Tool::RemovePlane => {
-            kit::row(ui, "Input", |ui| kit::value_field(ui, &format!("{source} · {input} points"), true));
-            kit::slider_row(ui, "Tolerance", &mut s.plane_tolerance_mm, 0.5..=6.0, 1, "mm");
-            kit::note(ui, "Finds the largest flat surface (a turntable or table) and removes it and everything below it.");
-        }
+        Tool::PlaneCut => plane_cut_form(app, ui),
         Tool::Outliers => {
             kit::row(ui, "Input", |ui| kit::value_field(ui, &format!("{source} · {input} points"), true));
             kit::slider_row(ui, "Neighbours", &mut s.sor_neighbors, 4..=48, 0, "");
@@ -1049,6 +1047,82 @@ fn isolate_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     ui.add_space(t.space_4);
     if kit::wide_button(ui, "Undo Last Pick", Button::Normal, can_undo).clicked() {
         app.undo_object_pick();
+    }
+}
+
+/// The Plane Cut card: where the plane starts, how it is moved and turned, what it deletes.
+fn plane_cut_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
+    use crate::plane_cut::{OFFSET_LIMIT_MM, TILT_LIMIT_DEG};
+    let t = Tokens::get();
+    let input = format!("{} · {} points", app.clean_targets_label(), thousands(app.clean_len()));
+    kit::row(ui, "Input", |ui| kit::value_field(ui, &input, true));
+    let busy = app.busy.is_some();
+    let Some(state) = app.plane_cut.as_ref() else {
+        ui.add_space(t.space_4);
+        kit::status_line(ui, "Finding the table…", t.text_dim);
+        return;
+    };
+    let source = state.source;
+    let start = match (source, state.fit_rms_mm) {
+        (crate::plane_cut::PlaneSource::Table | crate::plane_cut::PlaneSource::Lowest, Some(rms)) => format!("{} ({rms:.2} mm RMS)", source.label()),
+        _ => source.label().to_string(),
+    };
+    let (mut offset, mut tilt_u, mut tilt_v, mut flipped, mut picking) = (state.offset_mm, state.tilt_u_deg, state.tilt_v_deg, state.flipped, state.picking);
+    let different = state.different_tables();
+    kit::row(ui, "Start", |ui| kit::value_text(ui, &start, false));
+    let why_busy = "Another operation is running";
+    let mut find = false;
+    kit::row(ui, "", |ui| {
+        find = kit::button(ui, "Find Table", Button::Normal, !busy).on_hover_text(if busy { why_busy } else { "Fit the plane to the table again" }).clicked();
+    });
+    ui.add_enabled_ui(!busy, |ui| {
+        kit::checkbox(ui, "Pick surface in the view", &mut picking).on_hover_text("Click a flat spot in the view to put the plane on it").on_disabled_hover_text(why_busy);
+    });
+    let offset_tip = "Moves the plane along its normal; + deletes more. Arrow keys 0.1 mm, Shift 1 mm";
+    kit::row(ui, "Offset", |ui| ui.add(egui::DragValue::new(&mut offset).speed(0.05).range(-OFFSET_LIMIT_MM..=OFFSET_LIMIT_MM).fixed_decimals(2).suffix(" mm"))).on_hover_text(offset_tip);
+    let tilt_tip = "Turns the plane about its own axes";
+    kit::row(ui, "Tilt X", |ui| ui.add(egui::DragValue::new(&mut tilt_u).speed(0.05).range(-TILT_LIMIT_DEG..=TILT_LIMIT_DEG).fixed_decimals(2).suffix(" °"))).on_hover_text(tilt_tip);
+    kit::row(ui, "Tilt Y", |ui| ui.add(egui::DragValue::new(&mut tilt_v).speed(0.05).range(-TILT_LIMIT_DEG..=TILT_LIMIT_DEG).fixed_decimals(2).suffix(" °"))).on_hover_text(tilt_tip);
+    let margin_before = app.settings.plane_margin_mm;
+    kit::slider_row(ui, "Margin", &mut app.settings.plane_margin_mm, 0.0..=3.0, 1, "mm").on_hover_text("Also deletes this much above the plane, so what stood on the table comes apart from it");
+    kit::checkbox(ui, "Flip", &mut flipped).on_hover_text("Delete what is above the plane instead");
+    kit::checkbox(ui, "Then isolate the object", &mut app.settings.plane_isolate).on_hover_text("Keeps the largest piece near the middle; marker blocks and other objects go");
+    let mut changed = (app.settings.plane_margin_mm - margin_before).abs() > 0.0;
+    if let Some(s) = app.plane_cut.as_mut() {
+        if flipped != s.flipped {
+            s.flip();
+            changed = true;
+        } else if offset != s.offset_mm || tilt_u != s.tilt_u_deg || tilt_v != s.tilt_v_deg {
+            (s.offset_mm, s.tilt_u_deg, s.tilt_v_deg) = (offset, tilt_u, tilt_v);
+            changed = true;
+        }
+        s.picking = picking && !busy;
+    }
+    if changed {
+        app.refresh_plane_count();
+    }
+    if let Some((removed, total, estimated)) = app.plane_counts() {
+        let text = format!("{}{} of {} points", if estimated { "≈ " } else { "" }, compact(removed), compact(total));
+        kit::row(ui, "Deletes", |ui| kit::status_line(ui, &text, t.error));
+    }
+    if different {
+        kit::status_line(ui, "The shown passes stand on different tables. Show one pass at a time.", t.warning);
+    } else if source == crate::plane_cut::PlaneSource::Grid {
+        kit::status_line(ui, "No table found: the plane starts at the grid", t.warning);
+    }
+    ui.add_space(t.space_4);
+    kit::note(ui, "Red points are deleted. Drag the arrow to move the plane, the rings to tilt it.");
+    if find {
+        app.plane_find_table();
+    }
+}
+
+/// A point count in short form: 1 234, 12.3 k, 1.2 M.
+fn compact(n: usize) -> String {
+    match n {
+        0..=9_999 => thousands(n),
+        10_000..=999_999 => format!("{:.1} k", n as f64 / 1e3),
+        _ => format!("{:.1} M", n as f64 / 1e6),
     }
 }
 

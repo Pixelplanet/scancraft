@@ -92,7 +92,7 @@ pub struct ScalePicking {
 /// Points loaded from a file without normals carry [0, 0, 1] everywhere (a saved merged.ply
 /// has none): auto-orient's evidence, the datum fits' normal gates and lit shading all need
 /// real ones, so estimate them then. An in-session merge keeps its own.
-fn with_real_normals(mut points: Vec<Point3D>) -> Vec<Point3D> {
+pub(crate) fn with_real_normals(mut points: Vec<Point3D>) -> Vec<Point3D> {
     let missing = points.iter().filter(|p| p.normal == [0.0, 0.0, 1.0] || p.normal == [0.0; 3]).count();
     if points.is_empty() || missing * 20 <= points.len() * 19 {
         return points;
@@ -228,11 +228,13 @@ impl ScanCraftApp {
         }
         let merged = self.merged.as_ref().map(|m| {
             let cloud = PointCloud::from_points(project::place(m.layer.cloud.points.clone(), &t));
-            (cloud, m.layer.visible, m.passes.clone(), m.summary.clone())
+            (cloud, m.layer.visible, m.passes.clone(), m.summary.clone(), m.table_cut)
         });
-        if let Some((cloud, visible, passes, summary)) = merged {
+        if let Some((cloud, visible, passes, summary, table_cut)) = merged {
             let mut layer = MergedLayer::new(cloud, self.generation(), passes, summary);
             layer.layer.visible = visible;
+            // Its Plane Cut moves with it (the passes keep theirs in their own frames).
+            layer.table_cut = table_cut.map(|c| crate::plane_cut::table_into_project(&c, &t));
             self.merged = Some(layer);
         }
         let mesh = self.mesh.as_ref().map(|m| {
@@ -255,6 +257,7 @@ impl ScanCraftApp {
         self.picking = None;
         self.datum_picking = None;
         self.scale_picking = None;
+        self.close_plane_cut();
         if self.object_picking.take().is_some() && self.tool == Some(Tool::IsolateObject) {
             self.tool = None;
         }

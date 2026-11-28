@@ -207,6 +207,7 @@ struct SaveInput {
     reference: Option<u32>,
     next_pass_id: u32,
     merged: Option<(PointCloud, Vec<u32>)>,
+    merged_table_cut: Option<scancraft_fusion::KnownTable>,
     mesh: Option<scancraft_core::Mesh>,
     settings: serde_json::Value,
     notes: String,
@@ -227,7 +228,7 @@ impl SaveInput {
             let Ok(t) = tracker.lock() else { return Err("A pass's tracker is unavailable".into()) };
             stored.push(StoredPass { id, name: pass_name, frames, visible, meta, keyframes: t.keyframes().iter().map(scancraft_slam::Keyframe::to_data).collect(), surface, edit, rgb_keyframes, mask, markers });
         }
-        Ok(StoredProject { name, reference: self.reference, next_pass_id: self.next_pass_id, passes: stored, merged: self.merged, cleaned: None, mesh: self.mesh, settings: self.settings, notes: self.notes })
+        Ok(StoredProject { name, reference: self.reference, next_pass_id: self.next_pass_id, passes: stored, merged: self.merged, merged_table_cut: self.merged_table_cut, cleaned: None, mesh: self.mesh, settings: self.settings, notes: self.notes })
     }
 }
 
@@ -327,6 +328,7 @@ fn read_opened(dir: &std::path::Path) -> Result<OpenedProject, String> {
         next_pass_id: stored.next_pass_id,
         passes,
         merged: stored.merged,
+        merged_table_cut: stored.merged_table_cut,
         cleaned: stored.cleaned,
         mesh,
         settings: stored.settings,
@@ -388,6 +390,7 @@ pub fn listed_markers(input: SolidInput) -> Result<Vec<scancraft_mesh::solid::ma
 
 /// A pass read from a project (opened or added), shown by `layer`.
 fn loaded_pass(lp: LoadedPass, layer: CloudLayer) -> ScanPass {
+    let table_cut = lp.stored.meta.table_cut;
     ScanPass {
         id: lp.stored.id,
         name: lp.stored.name,
@@ -397,7 +400,7 @@ fn loaded_pass(lp: LoadedPass, layer: CloudLayer) -> ScanPass {
         keyframes: lp.keyframes,
         meta: lp.stored.meta,
         tinted: None,
-        mask: isolation::cache_with(lp.stored.mask),
+        mask: isolation::cache_with(lp.stored.mask, table_cut),
         surface: lp.stored.surface,
         edit: lp.stored.edit,
         rgb_keyframes: lp.stored.rgb_keyframes,
@@ -544,6 +547,8 @@ impl ScanCraftApp {
     /// Moves a pass to a new project <- pass transform (its layer follows).
     pub(super) fn place_pass(&mut self, id: u32, transform: Transform, alignment: AlignState) {
         let g = self.generation();
+        // An open Plane Cut was placed on the passes where they were.
+        self.close_plane_cut();
         let Some(p) = self.passes.iter_mut().find(|p| p.id == id) else { return };
         let delta = scancraft_align::compose(&transform, &p.meta.transform.inverse());
         let visible = p.layer.visible;
@@ -1132,6 +1137,7 @@ impl ScanCraftApp {
             reference: self.reference_pass(),
             next_pass_id: self.next_pass_id,
             merged: self.merged.as_ref().map(|m| ((*m.layer.cloud).clone(), m.passes.clone())),
+            merged_table_cut: self.merged.as_ref().and_then(|m| m.table_cut),
             mesh: self.mesh.as_ref().map(|m| (*m.mesh).clone()),
             settings: serde_json::json!({
                 "min_mm": self.settings.min_mm,
@@ -1162,7 +1168,8 @@ impl ScanCraftApp {
         let s = &self.settings;
         serde_json::json!({
             "point_budget": s.point_budget,
-            "plane_tolerance_mm": s.plane_tolerance_mm,
+            "plane_margin_mm": s.plane_margin_mm,
+            "plane_isolate": s.plane_isolate,
             "sor_neighbors": s.sor_neighbors,
             "sor_std_dev": s.sor_std_dev,
             "voxel_mm": s.voxel_mm,
@@ -1779,6 +1786,7 @@ impl ScanCraftApp {
         self.picking = None;
         self.object_picking = None;
         self.ai_picking = None;
+        self.plane_cut = None;
         self.highlight = None;
         self.passes.clear();
         // The open project's results are replaced, not invalidated, by the opened ones.
@@ -1812,9 +1820,12 @@ impl ScanCraftApp {
             (Some((cloud, passes)), None) => Some((cloud, passes, "Opened with the project".to_string())),
             (None, None) => None,
         };
+        let merged_table_cut = opened.merged_table_cut;
         self.merged = merged.map(|(cloud, passes, summary)| {
             let g = self.generation();
-            MergedLayer::new(cloud, g, passes, summary)
+            let mut layer = MergedLayer::new(cloud, g, passes, summary);
+            layer.table_cut = merged_table_cut;
+            layer
         });
         self.mesh = opened.mesh.map(|(m, a)| {
             let g = self.generation();
@@ -2072,7 +2083,13 @@ impl ScanCraftApp {
         p.layer = CloudLayer::new(PointCloud::from_points(project::place(shown, &p.meta.transform)), g);
         p.layer.visible = visible;
         p.surface = Some(surface);
-        p.mask = isolation::new_cache();
+        // A Plane Cut is scaled with the surface (its margin stays what it was in mm).
+        p.meta.table_cut = p.meta.table_cut.map(|t| scancraft_fusion::KnownTable {
+            plane: scancraft_fusion::SupportPlane { point: t.plane.point * factor, normal: t.plane.normal },
+            centre: t.centre * factor,
+            ..t
+        });
+        p.mask = isolation::cache_after_cut(p.meta.table_cut);
         p.tinted = None;
         self.merged = None;
         self.invalidate_derived(&format!("{name} was scaled"));

@@ -170,11 +170,13 @@ fn write_project(out_dir: &Path) -> Result<(), String> {
             start: "moved".to_string(),
             keyframes: keyframes_path(PASS_ID),
             raw_recording: None,
+            table_cut: None,
             other: Default::default(),
         }],
         outputs: Vec::new(),
         settings: serde_json::json!({}),
         notes: String::new(),
+        merged_table_cut: None,
         other: Default::default(),
     };
 

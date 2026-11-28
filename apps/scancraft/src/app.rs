@@ -11,7 +11,7 @@ use scancraft_core::{BoundingBox, PointCloud, Transform};
 use scancraft_driver::mock::MockDriver;
 use scancraft_driver::{DeviceParam, DeviceTransport, DiscoveredDevice, DriverRegistry, ModeSupport, ScanConfig};
 use scancraft_driver_revopoint::RevopointDriver;
-use scancraft_fusion::{PlaneFilterMode, RansacPlaneFilter, RoiCropFilter, StatisticalOutlierFilter, VoxelFilter};
+use scancraft_fusion::{RoiCropFilter, StatisticalOutlierFilter, VoxelFilter};
 use scancraft_mesh::Mesher;
 use scancraft_render::{Camera, CameraPreset, MeshShading, PointShading};
 use scancraft_slam::TrackingStatus;
@@ -26,6 +26,7 @@ use crate::worker::{self, WorkerConfig};
 
 #[path = "app_orient.rs"]
 mod orient_ops;
+pub(crate) use orient_ops::with_real_normals;
 #[path = "app_project.rs"]
 mod project_ops;
 #[path = "app_tabs.rs"]
@@ -104,7 +105,10 @@ pub struct Settings {
     pub min_mm: f32,
     pub max_mm: f32,
     pub point_budget: usize,
-    pub plane_tolerance_mm: f32,
+    /// Plane Cut: also delete this much above the plane (so what stood on the table comes apart
+    /// from it), and run Isolate Object on the cut passes.
+    pub plane_margin_mm: f32,
+    pub plane_isolate: bool,
     pub sor_neighbors: usize,
     pub sor_std_dev: f32,
     pub voxel_mm: f32,
@@ -158,7 +162,8 @@ impl Default for Settings {
             min_mm: 150.0,
             max_mm: 450.0,
             point_budget: 3_000_000,
-            plane_tolerance_mm: 2.0,
+            plane_margin_mm: 0.5,
+            plane_isolate: true,
             sor_neighbors: 16,
             sor_std_dev: 1.2,
             voxel_mm: 0.8,
@@ -306,12 +311,15 @@ const CAPTURE_FILES_EVERY: Duration = Duration::from_secs(30);
 pub enum ToastAction {
     /// The imported pass looks like it is in metres: scale it to mm.
     MetresToMm(u32),
+    /// After Plane Cut: undo the isolation and open Isolate Object on the cut pass.
+    ChooseObject(CleanTarget),
 }
 
 impl ToastAction {
     pub fn label(self) -> &'static str {
         match self {
             ToastAction::MetresToMm(_) => "Convert to mm",
+            ToastAction::ChooseObject(_) => "Choose Object",
         }
     }
 }
@@ -431,6 +439,8 @@ pub struct ScanCraftApp {
     pub scale_picking: Option<ScalePicking>,
     /// The Isolate Object tool's picks and result.
     pub object_picking: Option<ObjectPicking>,
+    /// The Plane Cut tool's plane while its card is open (`None` while the table is searched).
+    pub plane_cut: Option<crate::plane_cut::PlaneCutState>,
     /// The AI Segment tool's interactive SAM 2.1 picking/propagation state.
     pub ai_picking: Option<crate::ai_segment::AiPicking>,
     /// Optional AI Pack runtime, installation status, and consent modal flag.
@@ -606,6 +616,7 @@ impl ScanCraftApp {
             datum_picking: None,
             scale_picking: None,
             object_picking: None,
+            plane_cut: None,
             ai_picking: None,
             ai_engine,
             ai_status,
@@ -733,6 +744,7 @@ impl ScanCraftApp {
         let note = self.toast_note.take();
         match action {
             ToastAction::MetresToMm(id) => self.scale_pass(id, 1000.0),
+            ToastAction::ChooseObject(target) => self.choose_object_after_cut(target),
         }
         if let Some(note) = note {
             self.say(Tone::Warning, format!("{} · {note}", self.status));
@@ -766,6 +778,7 @@ impl ScanCraftApp {
         if self.ai_picking.take().is_some() && self.tool == Some(Tool::AiSegment) {
             self.tool = None;
         }
+        self.close_plane_cut();
         if matches!(self.selection, Some(Node::Mesh)) {
             self.selection = None;
         }
@@ -1678,6 +1691,14 @@ impl ScanCraftApp {
         self.clean_targets().iter().map(|t| self.target_cloud(*t).map_or(0, |c| c.len())).sum()
     }
 
+    /// A clean target's points as shown (project frame), shared.
+    pub fn target_cloud_arc(&self, target: CleanTarget) -> Option<Arc<PointCloud>> {
+        match target {
+            CleanTarget::Pass(id) => self.passes.iter().find(|p| p.id == id).map(|p| Arc::clone(&p.layer.cloud)),
+            CleanTarget::Merged => self.merged.as_ref().map(|m| Arc::clone(&m.layer.cloud)),
+        }
+    }
+
     /// A clean target's points as shown (project frame).
     pub fn target_cloud(&self, target: CleanTarget) -> Option<&PointCloud> {
         match target {
@@ -1719,7 +1740,7 @@ impl ScanCraftApp {
     }
 
     /// The project as it is now, for the undo history. Cheap: layers are shared, not copied.
-    fn snapshot(&self, label: &str) -> Snapshot {
+    pub(crate) fn snapshot(&self, label: &str) -> Snapshot {
         Snapshot {
             merged: self.merged.clone(),
             mesh: self.mesh.clone(),
@@ -1756,6 +1777,20 @@ impl ScanCraftApp {
         self.history.trim(&live);
     }
 
+    /// Records the project as it is now as the state before `label` (a step done right after
+    /// another one, such as Plane Cut's isolation).
+    pub(crate) fn record_step(&mut self, label: &str) {
+        self.record(self.snapshot(label));
+    }
+
+    /// Closes the Plane Cut card if it is open: its plane and counts were made for the points as
+    /// they were.
+    pub(crate) fn close_plane_cut(&mut self) {
+        if self.plane_cut.take().is_some() && self.tool == Some(Tool::PlaneCut) {
+            self.tool = None;
+        }
+    }
+
     /// Puts a snapshot's project back. Its layers come back as they were (same points, same GPU
     /// copy); only what is shown or hidden stays as it is now.
     fn restore(&mut self, s: Snapshot) {
@@ -1765,7 +1800,8 @@ impl ScanCraftApp {
         self.ai_picking = None;
         self.datum_picking = None;
         self.scale_picking = None;
-        if matches!(self.tool, Some(Tool::IsolateObject | Tool::AiSegment | Tool::Datums | Tool::Scale(_))) {
+        self.plane_cut = None;
+        if matches!(self.tool, Some(Tool::IsolateObject | Tool::AiSegment | Tool::Datums | Tool::Scale(_) | Tool::PlaneCut)) {
             self.tool = None;
         }
         let merged_visible = self.merged.as_ref().is_none_or(|m| m.layer.visible);
@@ -2061,7 +2097,7 @@ impl ScanCraftApp {
                 }
             }
             _ if self.capture != Capture::Idle => Some("Stop the capture first"),
-            Tool::RemovePlane | Tool::Outliers | Tool::Downsample | Tool::Crop => {
+            Tool::PlaneCut | Tool::Outliers | Tool::Downsample | Tool::Crop => {
                 if !self.has_geometry() {
                     Some("No points to work on: scan or import first")
                 } else if self.clean_len() == 0 {
@@ -2119,6 +2155,9 @@ impl ScanCraftApp {
         if tool == Tool::IsolateObject && !self.start_object_picking() {
             return;
         }
+        if tool == Tool::PlaneCut && !self.start_plane_cut() {
+            return;
+        }
         if tool == Tool::AiSegment && !self.start_ai_picking() {
             return;
         }
@@ -2138,6 +2177,9 @@ impl ScanCraftApp {
         }
         if tool != Tool::Datums && !tool.is_file() {
             self.datum_picking = None;
+        }
+        if tool != Tool::PlaneCut && !tool.is_file() {
+            self.plane_cut = None;
         }
         if !matches!(tool, Tool::Scale(_)) && !tool.is_file() {
             self.scale_picking = None;
@@ -2165,6 +2207,7 @@ impl ScanCraftApp {
         self.ai_picking = None;
         self.datum_picking = None;
         self.scale_picking = None;
+        self.plane_cut = None;
     }
 
     pub fn set_export_format(&mut self, format: ExportFormat) {
@@ -2174,7 +2217,7 @@ impl ScanCraftApp {
         self.settings.export_path = format!("{}.{}", stem.display(), format.extension());
     }
 
-    fn spawn_job(&mut self, label: &str, job: impl FnOnce() -> JobResult + Send + 'static) {
+    pub(crate) fn spawn_job(&mut self, label: &str, job: impl FnOnce() -> JobResult + Send + 'static) {
         if self.busy.is_some() {
             return;
         }
@@ -2188,7 +2231,7 @@ impl ScanCraftApp {
 
     /// [`spawn_job`](Self::spawn_job) for a job that changes geometry: the state before it goes
     /// on the undo stack once the job succeeds, and is dropped if it fails or changes nothing.
-    fn spawn_undoable(&mut self, label: &str, undo_label: &str, job: impl FnOnce() -> JobResult + Send + 'static) {
+    pub(crate) fn spawn_undoable(&mut self, label: &str, undo_label: &str, job: impl FnOnce() -> JobResult + Send + 'static) {
         if self.busy.is_some() {
             return;
         }
@@ -2198,7 +2241,7 @@ impl ScanCraftApp {
 
     /// Whether a job result changed geometry (its undo snapshot is kept).
     fn changes_geometry(result: &JobResult) -> bool {
-        matches!(result, JobResult::Cleaned { .. } | JobResult::Mesh { .. } | JobResult::Merged { .. } | JobResult::Imported(_) | JobResult::AddedProject { .. })
+        matches!(result, JobResult::Cleaned { .. } | JobResult::PlaneCut { .. } | JobResult::Mesh { .. } | JobResult::Merged { .. } | JobResult::Imported(_) | JobResult::AddedProject { .. })
     }
 
     /// Runs a Clean filter on each shown pass and on the shown merged model, each on its own
@@ -2285,7 +2328,7 @@ impl ScanCraftApp {
     /// Results made from the old surfaces go (the caller has pushed the undo snapshot that still
     /// holds them): the merged model when a pass it was made from changed, and the mesh in any
     /// case (it was made from the passes or from the merged model before this cleaning).
-    fn apply_cleaned(&mut self, passes: Vec<(u32, PointCloud)>, merged: Option<PointCloud>) {
+    pub(crate) fn apply_cleaned(&mut self, passes: Vec<(u32, PointCloud)>, merged: Option<PointCloud>) {
         let changed: Vec<u32> = passes.iter().map(|(id, _)| *id).collect();
         self.invalidate_after_cleaning(&changed, "Cleaning changed the scans");
         for (id, own) in passes {
@@ -2295,8 +2338,9 @@ impl ScanCraftApp {
             p.layer = CloudLayer::new(PointCloud::from_points(project::place(own.points.clone(), &p.meta.transform)), g);
             p.layer.visible = visible;
             p.edit = Some(Arc::new(own));
-            // Object isolation and the tinted copy were made from the old surface.
-            p.mask = isolation::new_cache();
+            // Object isolation and the tinted copy were made from the old surface; a Plane Cut
+            // still holds (what it removed stays removed).
+            p.mask = isolation::cache_after_cut(p.meta.table_cut);
             p.tinted = None;
         }
         if let Some(cloud) = merged {
@@ -2305,6 +2349,7 @@ impl ScanCraftApp {
                 let visible = m.layer.visible;
                 let mut layer = MergedLayer::new(cloud, g, m.passes, m.summary);
                 layer.layer.visible = visible;
+                layer.table_cut = m.table_cut;
                 self.merged = Some(layer);
             }
         }
@@ -2379,6 +2424,7 @@ impl ScanCraftApp {
                 continue;
             }
             self.passes[i].edit = None;
+            self.passes[i].meta.table_cut = None;
             let own = match self.passes[i].source() {
                 PassSource::Fixed(s) => s.points.clone(),
                 PassSource::Tracked(t) => match t.lock() {
@@ -2432,8 +2478,13 @@ impl ScanCraftApp {
         if input.is_empty() {
             return false;
         }
+        // A cut target is isolated on its own table (placed into the project frame).
+        let table = match target {
+            CleanTarget::Pass(id) => self.passes.iter().find(|p| p.id == id).and_then(|p| p.meta.table_cut.map(|t| crate::plane_cut::table_into_project(&t, &p.meta.transform))),
+            CleanTarget::Merged => self.merged.as_ref().and_then(|m| m.table_cut),
+        };
         let g = self.preview_generation();
-        self.object_picking = Some(ObjectPicking::new(input, g, target));
+        self.object_picking = Some(ObjectPicking::new(input, g, target, table));
         self.segment_picks();
         true
     }
@@ -2722,9 +2773,9 @@ impl ScanCraftApp {
         if o.current() || self.busy.is_some() {
             return;
         }
-        let (input, seeds, picks) = (Arc::clone(&o.input), o.seeds(), o.picks.clone());
+        let (input, seeds, picks, table) = (Arc::clone(&o.input), o.seeds(), o.picks.clone(), o.table);
         self.spawn_job("Finding the object", move || {
-            let segmentation = Arc::new(isolation::segment_with_seeds(&input, &seeds));
+            let segmentation = Arc::new(isolation::segment_with_seeds(&input, &seeds, table.as_ref()));
             JobResult::Isolated { segmentation, picks }
         });
     }
@@ -2788,12 +2839,9 @@ impl ScanCraftApp {
                 self.commit_ai_segment();
                 return;
             }
-            Tool::RemovePlane => {
-                let tolerance = s.plane_tolerance_mm;
-                self.spawn_clean("Removing the dominant plane", "Remove Plane", "plane", move |c| {
-                    let (cleaned, plane) = RansacPlaneFilter::new(tolerance, 150, PlaneFilterMode::ClipBelow).filter(c);
-                    plane.map(|_| cleaned)
-                });
+            Tool::PlaneCut => {
+                self.run_plane_cut();
+                self.plane_cut = None;
             }
             Tool::Outliers => {
                 let (k, sd) = (s.sor_neighbors, s.sor_std_dev);
@@ -3062,6 +3110,8 @@ impl ScanCraftApp {
                     self.apply_cleaned(passes, merged);
                     self.say(Tone::Success, message);
                 }
+                JobResult::PlaneCut { cut, isolated, message, choose } => self.finish_plane_cut(cut, isolated, message, choose),
+                JobResult::PlaneCutReady(start) => self.plane_cut_ready(*start),
                 JobResult::NoChange(message) => self.say(Tone::Warning, message),
                 JobResult::Mesh { mesh, analysis, message } => {
                     let g = self.generation();
@@ -3375,7 +3425,7 @@ mod tests {
     use super::*;
     use crate::alignment::{EdgeChange, RefineOutcome};
     use crate::project::PassMarker;
-    use glam::Vec3;
+    use glam::{Vec2, Vec3};
     use scancraft_align::{Alignment, Quality};
     use scancraft_core::{Mesh, Point3D};
 
@@ -3492,7 +3542,7 @@ mod tests {
         let mut app = with_results();
         let input = app.working_cloud();
         let g = app.generation();
-        app.object_picking = Some(ObjectPicking::new(input, g, CleanTarget::Merged));
+        app.object_picking = Some(ObjectPicking::new(input, g, CleanTarget::Merged, None));
         app.tool = Some(Tool::IsolateObject);
         app.invalidate_derived("Pass 2 was aligned");
         assert!(app.object_picking.is_none() && app.tool.is_none(), "the tool worked on the old cloud");
@@ -3729,7 +3779,8 @@ mod tests {
         // Work on scan 1 only.
         app.passes[1].layer.visible = false;
         assert_eq!(app.clean_targets(), vec![CleanTarget::Pass(1)]);
-        app.run_tool(Tool::RemovePlane);
+        app.settings.plane_isolate = false;
+        app.run_tool(Tool::PlaneCut);
         finish_job(&mut app);
         let first = app.passes[0].layer.len();
         assert!(app.passes[0].is_cleaned() && first < total, "the table of scan 1 was removed ({first} of {total})");
@@ -3738,7 +3789,8 @@ mod tests {
         // Now scan 2 only: scan 1 keeps its cleaning, scan 2 loses its own (tilted) table.
         app.passes[0].layer.visible = false;
         app.passes[1].layer.visible = true;
-        app.run_tool(Tool::RemovePlane);
+        app.settings.plane_isolate = false;
+        app.run_tool(Tool::PlaneCut);
         finish_job(&mut app);
         assert_eq!(app.passes[0].layer.len(), first, "scan 1 was cleaned again while hidden");
         let second = app.passes[1].layer.len();
@@ -3777,7 +3829,8 @@ mod tests {
         let mut app = merged_and_meshed();
         app.merged.as_mut().unwrap().layer.visible = false;
         app.passes[1].layer.visible = false;
-        app.run_tool(Tool::RemovePlane);
+        app.settings.plane_isolate = false;
+        app.run_tool(Tool::PlaneCut);
         finish_job(&mut app);
         assert!(app.passes[0].is_cleaned());
         assert!(app.merged.is_none() && app.mesh.is_none(), "results made before the cleaning are still there");
@@ -3801,7 +3854,8 @@ mod tests {
             p.layer.visible = false;
         }
         assert_eq!(app.clean_targets(), vec![CleanTarget::Merged]);
-        app.run_tool(Tool::RemovePlane);
+        app.settings.plane_isolate = false;
+        app.run_tool(Tool::PlaneCut);
         finish_job(&mut app);
         let m = app.merged.as_ref().expect("the cleaned merged model stays");
         assert!(m.layer.len() < table_and_block().len());
@@ -3814,7 +3868,8 @@ mod tests {
         app.merged.as_mut().unwrap().passes = vec![2];
         app.merged.as_mut().unwrap().layer.visible = false;
         app.passes[1].layer.visible = false;
-        app.run_tool(Tool::RemovePlane);
+        app.settings.plane_isolate = false;
+        app.run_tool(Tool::PlaneCut);
         finish_job(&mut app);
         assert!(app.merged.is_some(), "the merged model does not contain the cleaned pass");
     }
@@ -3917,7 +3972,8 @@ mod tests {
         add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
         add_fixed_pass(&mut app, 2, table_and_block(), Transform::default());
         app.passes[1].layer.visible = false;
-        app.run_tool(Tool::RemovePlane);
+        app.settings.plane_isolate = false;
+        app.run_tool(Tool::PlaneCut);
         finish_job(&mut app);
         assert!(app.passes[0].is_cleaned());
         // The step holds the old cloud of pass 1 and shares pass 2 with the live project.
@@ -3936,7 +3992,8 @@ mod tests {
         let mut app = app();
         let total = table_and_block().len();
         add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
-        app.run_tool(Tool::RemovePlane);
+        app.settings.plane_isolate = false;
+        app.run_tool(Tool::PlaneCut);
         finish_job(&mut app);
         let after_plane = app.passes[0].layer.len();
         app.settings.voxel_mm = 3.0;
@@ -4470,14 +4527,393 @@ mod tests {
         assert_eq!(app.passes[0].meta.transform, oriented[0]);
     }
 
+    // ------------------------------------------------------------------ Plane Cut
+
+    /// A z = 0 table (2 mm grid, normals up) with an 80 x 60 x 2 mm plate lying on it (0.5 mm
+    /// grid), a 30 x 30 x 20 mm marker block `gap` mm beside the plate's +x edge and a can (R 25,
+    /// 60 mm high) at the other end. The table is not scanned under the three.
+    fn plate_with_clutter(gap: f32) -> Vec<Point3D> {
+        let mut points = Vec::new();
+        let mut add = |p: Vec3, n: Vec3| points.push(Point3D::new(p.to_array()).with_normal(n.to_array()));
+        let block = (40.0 + gap, 40.0 + gap + 30.0, -15.0f32, 15.0f32);
+        let can = Vec3::new(-90.0, 30.0, 0.0);
+        let under = |x: f32, y: f32| {
+            (x.abs() <= 40.0 && y.abs() <= 30.0) || ((block.0..=block.1).contains(&x) && (block.2..=block.3).contains(&y)) || Vec2::new(x - can.x, y - can.y).length() <= 25.0
+        };
+        for i in 0..=150 {
+            for j in 0..=120 {
+                let (x, y) = (-150.0 + 2.0 * i as f32, -120.0 + 2.0 * j as f32);
+                if !under(x, y) {
+                    add(Vec3::new(x, y, 0.0), Vec3::Z);
+                }
+            }
+        }
+        // The plate: top, and its edges (1 mm rows).
+        for i in 0..=160 {
+            for j in 0..=120 {
+                add(Vec3::new(-40.0 + 0.5 * i as f32, -30.0 + 0.5 * j as f32, 2.0), Vec3::Z);
+            }
+        }
+        for k in 0..=4 {
+            let z = 0.5 * k as f32;
+            for i in 0..=160 {
+                let x = -40.0 + 0.5 * i as f32;
+                add(Vec3::new(x, -30.0, z), -Vec3::Y);
+                add(Vec3::new(x, 30.0, z), Vec3::Y);
+            }
+            for j in 0..=120 {
+                let y = -30.0 + 0.5 * j as f32;
+                add(Vec3::new(-40.0, y, z), -Vec3::X);
+                add(Vec3::new(40.0, y, z), Vec3::X);
+            }
+        }
+        // The marker block (1 mm grid).
+        for a in 0..=30 {
+            for b in 0..=30 {
+                add(Vec3::new(block.0 + a as f32, block.2 + b as f32, 20.0), Vec3::Z);
+            }
+            for c in 0..=20 {
+                let (s, z) = (a as f32, c as f32);
+                add(Vec3::new(block.0 + s, block.2, z), -Vec3::Y);
+                add(Vec3::new(block.0 + s, block.3, z), Vec3::Y);
+                add(Vec3::new(block.0, block.2 + s, z), -Vec3::X);
+                add(Vec3::new(block.1, block.2 + s, z), Vec3::X);
+            }
+        }
+        // The can (1 mm steps round and up), and its lid.
+        for k in 0..157 {
+            let a = k as f32 / 157.0 * std::f32::consts::TAU;
+            let n = Vec3::new(a.cos(), a.sin(), 0.0);
+            for z in 0..=60 {
+                add(can + n * 25.0 + Vec3::Z * z as f32, n);
+            }
+        }
+        for i in -25..=25 {
+            for j in -25..=25 {
+                if ((i * i + j * j) as f32) < 625.0 {
+                    add(can + Vec3::new(i as f32, j as f32, 60.0), Vec3::Z);
+                }
+            }
+        }
+        points
+    }
+
+    fn on_plate(p: &Point3D) -> bool {
+        p.position[0].abs() <= 40.01 && p.position[1].abs() <= 30.01 && p.position[2] <= 2.01
+    }
+
+    /// Opens Plane Cut and waits for the table search.
+    fn open_plane_cut(app: &mut ScanCraftApp) {
+        app.open_tool(Tool::PlaneCut);
+        assert_eq!(app.tool, Some(Tool::PlaneCut));
+        finish_job(app);
+        assert!(app.plane_cut.is_some(), "{}", app.status);
+    }
+
+    #[test]
+    fn plane_cut_starts_on_the_table() {
+        let mut app = app();
+        add_fixed_pass(&mut app, 1, plate_with_clutter(4.0), Transform::default());
+        app.settings.plane_isolate = false;
+        open_plane_cut(&mut app);
+        let s = app.plane_cut.as_ref().unwrap();
+        assert_eq!(s.source, crate::plane_cut::PlaneSource::Table, "the table under the plate, not the plate's top");
+        assert!(s.normal().dot(Vec3::Z) > 0.9999, "{}", s.normal());
+        let (n, d) = s.plane();
+        assert!((n.dot(Vec3::new(10.0, 20.0, 0.0)) + d).abs() < 0.01, "on z = 0");
+        assert_eq!((s.offset_mm, s.tilt_u_deg, s.tilt_v_deg, s.flipped), (0.0, 0.0, 0.0, false));
+        assert!(app.status.starts_with("Table found"), "{}", app.status);
+        // The count is the table (and nothing of the plate, 2 mm up).
+        let total = app.passes[0].layer.len();
+        let table = app.passes[0].layer.cloud.points.iter().filter(|p| p.position[2] < 0.5).count();
+        assert_eq!(app.plane_counts(), Some((table, total, false)));
+        assert!(app.plane_apply_blocked().is_none());
+        app.run_tool(Tool::PlaneCut);
+        finish_job(&mut app);
+        let own = app.passes[0].edit.as_ref().expect("cut");
+        assert!(own.points.iter().all(|p| p.position[2] >= 0.5 - 1e-4), "only what is above the margin is left");
+        assert_eq!(own.len(), total - table);
+        assert_eq!(app.history.undo_label(), Some("Plane Cut"));
+        assert!(app.passes[0].meta.table_cut.is_some_and(|t| t.margin_mm == 0.5 && t.plane.normal.dot(Vec3::Z) > 0.9999));
+        assert!(app.plane_cut.is_none() && app.tool.is_none());
+        assert!(app.status.contains("points below the plane removed"), "{}", app.status);
+    }
+
+    #[test]
+    fn offset_tilt_and_flip_move_the_cut() {
+        let mut app = app();
+        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+        app.settings.plane_isolate = false;
+        open_plane_cut(&mut app);
+        let points = app.passes[0].layer.cloud.points.clone();
+        let reference = |app: &ScanCraftApp| {
+            let (n, d) = app.plane_cut.as_ref().unwrap().plane();
+            let margin = app.settings.plane_margin_mm;
+            points.iter().filter(|p| n.dot(Vec3::from(p.position)) + d < margin).count()
+        };
+        // Raised by 5 mm: the table and the block's lowest 5.5 mm.
+        app.nudge_plane(5.0);
+        assert_eq!(app.plane_counts().map(|c| c.0), Some(reference(&app)));
+        let below = points.iter().filter(|p| p.position[2] < 5.5).count();
+        assert_eq!(reference(&app), below);
+        // Dragging the +u ring tilts it; the count follows the plane.
+        app.plane_cut.as_mut().unwrap().drag_handle(crate::plane_cut::Handle::TiltU, 4.0);
+        app.refresh_plane_count();
+        assert_eq!(app.plane_counts().map(|c| c.0), Some(reference(&app)));
+        assert!(app.plane_cut.as_ref().unwrap().tilt_v_deg.abs() > 0.5);
+        // The estimate while dragging is close to the exact count (the sample is every point here).
+        app.plane_cut.as_mut().unwrap().drag = Some(crate::plane_cut::Handle::TiltU);
+        let (est, _, estimated) = app.plane_counts().unwrap();
+        assert!(estimated && est.abs_diff(reference(&app)) <= 1);
+        app.plane_cut.as_mut().unwrap().drag = None;
+        // Flipped at z = 20: the block's upper half goes, the table stays.
+        {
+            let s = app.plane_cut.as_mut().unwrap();
+            s.tilt_u_deg = 0.0;
+            s.tilt_v_deg = 0.0;
+            s.offset_mm = 20.0;
+            s.flip();
+        }
+        app.refresh_plane_count();
+        let above = points.iter().filter(|p| p.position[2] > 19.5).count();
+        assert_eq!(app.plane_counts().map(|c| c.0), Some(above));
+        assert_eq!(reference(&app), above);
+        // Flipped at the table: everything goes, which Apply refuses.
+        app.plane_cut.as_mut().unwrap().offset_mm = 0.0;
+        app.refresh_plane_count();
+        assert!(app.plane_apply_blocked().is_some_and(|w| w.contains("Everything")));
+        app.plane_cut.as_mut().unwrap().flip();
+        app.nudge_plane(-10.0);
+        assert!(app.plane_apply_blocked().is_some_and(|w| w.contains("Nothing")));
+        // Back at 20 mm flipped, applied: what is left is the table and the block's lower part.
+        {
+            let s = app.plane_cut.as_mut().unwrap();
+            s.offset_mm = 20.0;
+            s.flip();
+        }
+        app.refresh_plane_count();
+        app.run_tool(Tool::PlaneCut);
+        finish_job(&mut app);
+        let own = app.passes[0].edit.as_ref().unwrap();
+        assert_eq!(own.len(), points.len() - above);
+        assert!(own.points.iter().all(|p| p.position[2] <= 19.5 + 1e-4));
+        let cut = app.passes[0].meta.table_cut.unwrap();
+        assert!(cut.plane.normal.dot(-Vec3::Z) > 0.9999, "the kept side is below");
+    }
+
+    #[test]
+    fn plane_cut_then_isolate_keeps_the_flat_plate() {
+        for gap in [4.0, 8.0, 2.0] {
+            let mut app = app();
+            let points = plate_with_clutter(gap);
+            let plate_above = points.iter().filter(|p| on_plate(p) && p.position[2] >= 0.5).count();
+            add_fixed_pass(&mut app, 1, points.clone(), Transform::default());
+            open_plane_cut(&mut app);
+            app.run_tool(Tool::PlaneCut);
+            finish_job(&mut app);
+            let own = app.passes[0].edit.as_ref().expect("cut and isolated");
+            assert!(own.points.iter().all(on_plate), "gap {gap}: only the plate is kept");
+            assert!(own.len() as f32 >= 0.98 * plate_above as f32, "gap {gap}: {} of {plate_above} plate points", own.len());
+            assert_eq!(app.history.undo_label(), Some("Isolate Object"));
+            assert!(app.current_toast().is_some_and(|t| t.contains("Isolate Object kept")), "{:?}", app.current_toast());
+            assert_eq!(app.toast_action, Some(ToastAction::ChooseObject(CleanTarget::Pass(1))));
+            // The isolation the rest of the app uses (alignment, merge) agrees.
+            let surfels = app.passes[0].source().pass_cloud().unwrap();
+            let mask = isolation::mask_for(&app.passes[0].mask, &surfels.points);
+            assert!(!mask.fallback && mask.kept == own.len(), "gap {gap}: {} of {}", mask.kept, own.len());
+            assert!(mask.support.is_some_and(|s| s.normal.dot(Vec3::Z) > 0.9999));
+        }
+        // What the old Remove Plane and the isolation did with it: the flat plate was never the
+        // object.
+        let cloud = PointCloud::from_points(plate_with_clutter(4.0));
+        let (cut, _) = scancraft_fusion::RansacPlaneFilter::new(2.0, 150, scancraft_fusion::PlaneFilterMode::ClipBelow).filter(&cloud);
+        let old = scancraft_fusion::isolate_object(&cut, &scancraft_fusion::SegmentConfig::default(), None, None);
+        let plate = old.points.iter().filter(|p| on_plate(p)).count();
+        assert!(plate * 10 < old.len().max(1), "the old way kept {plate} plate points of {}", old.len());
+    }
+
+    #[test]
+    fn undo_takes_back_isolation_then_the_cut() {
+        let mut app = app();
+        let total = plate_with_clutter(4.0).len();
+        add_fixed_pass(&mut app, 1, plate_with_clutter(4.0), Transform::default());
+        open_plane_cut(&mut app);
+        app.run_tool(Tool::PlaneCut);
+        finish_job(&mut app);
+        let isolated = app.passes[0].layer.len();
+        let labels: Vec<String> = app.history.timeline().iter().map(|s| s.label.clone()).collect();
+        assert_eq!(labels, vec!["Plane Cut".to_string(), "Isolate Object".to_string()]);
+        app.undo();
+        let cut = app.passes[0].layer.len();
+        assert!(cut > isolated && cut < total, "{isolated} < {cut} < {total}");
+        assert!(app.passes[0].meta.table_cut.is_some(), "the cut is still there");
+        assert!(app.passes[0].mask.table.is_some(), "and isolation still knows it");
+        app.undo();
+        assert!(!app.passes[0].is_cleaned() && app.passes[0].layer.len() == total);
+        assert!(app.passes[0].meta.table_cut.is_none() && app.passes[0].mask.table.is_none());
+        app.redo();
+        app.redo();
+        assert_eq!(app.passes[0].layer.len(), isolated);
+    }
+
+    #[test]
+    fn reset_cleaning_clears_the_table_cut() {
+        let mut app = app();
+        add_fixed_pass(&mut app, 1, plate_with_clutter(4.0), Transform::default());
+        open_plane_cut(&mut app);
+        app.run_tool(Tool::PlaneCut);
+        finish_job(&mut app);
+        assert!(app.passes[0].meta.table_cut.is_some());
+        app.reset_cleaning();
+        assert!(!app.passes[0].is_cleaned());
+        assert!(app.passes[0].meta.table_cut.is_none() && app.passes[0].mask.table.is_none());
+        app.undo();
+        assert!(app.passes[0].meta.table_cut.is_some(), "Undo brings the cut back with the cleaning");
+    }
+
+    #[test]
+    fn the_cut_is_saved_and_isolation_uses_it() {
+        let dir = temp_dir("plane-cut");
+        let mut app = app();
+        // Placed somewhere else in the project: the cut is kept in the pass's frame.
+        let t = scancraft_align::rigid(glam::Quat::from_rotation_z(0.5), Vec3::new(30.0, -20.0, 5.0));
+        add_fixed_pass(&mut app, 1, plate_with_clutter(4.0), t);
+        app.settings.plane_isolate = false;
+        open_plane_cut(&mut app);
+        app.run_tool(Tool::PlaneCut);
+        finish_job(&mut app);
+        let cut = app.passes[0].meta.table_cut.expect("cut");
+        assert!(cut.plane.normal.dot(Vec3::Z) > 0.9999 && cut.plane.height_of(Vec3::ZERO).abs() < 0.01, "pass frame: {cut:?}");
+        let project = dir.join("project");
+        app.save_project(project.clone());
+        finish_job(&mut app);
+        release(&mut app);
+        let mut reopened = self::app();
+        reopened.open_project(project);
+        finish_job(&mut reopened);
+        let p = &reopened.passes[0];
+        let loaded = p.meta.table_cut.expect("the cut was saved");
+        assert!((loaded.plane.normal - cut.plane.normal).length() < 1e-5 && loaded.plane.height_of(cut.plane.point).abs() < 1e-3 && (loaded.centre - cut.centre).length() < 1e-3);
+        assert_eq!(loaded.margin_mm, cut.margin_mm);
+        assert!(p.mask.table.is_some(), "isolation of the opened pass knows its table");
+        let surfels = p.source().pass_cloud().unwrap();
+        let mask = isolation::mask_for(&p.mask, &surfels.points);
+        let support = mask.support.expect("the cut is the support");
+        assert!(support.normal.dot(Vec3::Z) > 0.9999 && support.distance(Vec3::ZERO).abs() < 0.01);
+        let kept: Vec<Point3D> = mask.keep(p.edit.as_ref().unwrap().points.iter().copied());
+        assert!(!kept.is_empty() && kept.iter().all(on_plate), "the plate is the object");
+        // Isolate Object on the opened pass works on the same table (placed into the project frame).
+        reopened.open_tool(Tool::IsolateObject);
+        finish_job(&mut reopened);
+        let o = reopened.object_picking.as_ref().expect("isolating");
+        assert!(o.table.is_some_and(|tb| tb.plane.normal.dot(t.rotation * Vec3::Z) > 0.9999));
+        let object = o.object().expect("an object");
+        let inv = t.inverse().to_mat4();
+        assert!(object.points.iter().all(|q| on_plate(&Point3D::new(inv.transform_point3(Vec3::from(q.position)).to_array()))));
+        release(&mut reopened);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pick_surface_snaps_to_the_block_top() {
+        let mut app = app();
+        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+        open_plane_cut(&mut app);
+        app.plane_cut.as_mut().unwrap().picking = true;
+        app.plane_pick(Vec3::new(3.0, 2.0, 40.0));
+        let s = app.plane_cut.as_ref().unwrap();
+        assert_eq!(s.source, crate::plane_cut::PlaneSource::Picked);
+        assert!(!s.picking, "one pick, then the toggle is off");
+        let (n, d) = s.plane();
+        assert!(n.dot(Vec3::Z) > 0.999 && (n.dot(Vec3::new(0.0, 0.0, 40.0)) + d).abs() < 0.05, "{n} {d}");
+        assert!(app.status.contains("picked surface"), "{}", app.status);
+        // Off any flat spot: nothing changes, and the status says why.
+        app.plane_pick(Vec3::new(500.0, 500.0, 500.0));
+        assert!(app.status.contains("No flat spot"), "{}", app.status);
+        assert_eq!(app.plane_cut.as_ref().unwrap().source, crate::plane_cut::PlaneSource::Picked);
+    }
+
+    #[test]
+    fn different_tables_warn() {
+        let mut app = app();
+        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+        // The same scan 5 mm higher: on another table.
+        add_fixed_pass(&mut app, 2, table_and_block(), scancraft_align::rigid(glam::Quat::IDENTITY, Vec3::new(0.0, 0.0, 5.0)));
+        open_plane_cut(&mut app);
+        assert!(app.plane_cut.as_ref().unwrap().different_tables());
+        assert!(app.plane_apply_blocked().is_none(), "a warning only");
+        app.close_tool();
+        assert!(app.plane_cut.is_none());
+        // Tilted by 1 degree and 0.5 mm up: the same table.
+        app.passes[1].layer.visible = false;
+        let g = app.generation();
+        let t = scancraft_align::rigid(glam::Quat::from_rotation_x(1f32.to_radians()), Vec3::new(0.0, 0.0, 0.5));
+        app.passes[1].meta.transform = t;
+        app.passes[1].layer = CloudLayer::new(PointCloud::from_points(project::place(table_and_block(), &t)), g);
+        open_plane_cut(&mut app);
+        assert!(!app.plane_cut.as_ref().unwrap().different_tables());
+    }
+
+    #[test]
+    fn choose_object_reopens_isolate_on_the_cut_pass() {
+        let mut app = app();
+        add_fixed_pass(&mut app, 1, plate_with_clutter(4.0), Transform::default());
+        open_plane_cut(&mut app);
+        app.run_tool(Tool::PlaneCut);
+        finish_job(&mut app);
+        let cut_len = {
+            let labels: Vec<String> = app.history.timeline().iter().map(|s| s.label.clone()).collect();
+            assert_eq!(labels.len(), 2);
+            app.passes[0].layer.len()
+        };
+        app.run_toast_action();
+        assert_eq!(app.history.undo_label(), Some("Plane Cut"), "the isolation was taken back");
+        assert!(app.passes[0].layer.len() > cut_len, "the whole cut pass is back");
+        assert_eq!(app.tool, Some(Tool::IsolateObject));
+        finish_job(&mut app);
+        let o = app.object_picking.as_ref().expect("Isolate Object is open");
+        assert!(o.table.is_some(), "on the cut table");
+        assert!(o.object().is_some_and(|c| c.points.iter().all(on_plate)), "it starts on the plate");
+        // A click on the can keeps the can instead.
+        app.add_object_pick(Vec3::new(-90.0, 30.0, 60.0), true);
+        finish_job(&mut app);
+        let can = app.object_picking.as_ref().unwrap().object().unwrap();
+        assert!(can.points.iter().all(|p| Vec2::new(p.position[0] + 90.0, p.position[1] - 30.0).length() <= 25.5), "the can");
+        app.run_tool(Tool::IsolateObject);
+        assert_eq!(app.history.undo_label(), Some("Isolate Object"));
+        assert!(app.passes[0].meta.table_cut.is_some(), "the cut stays");
+    }
+
+    #[test]
+    fn plane_cut_works_on_the_merged_model_and_moves_with_the_frame() {
+        let mut app = merged_and_meshed();
+        for p in &mut app.passes {
+            p.layer.visible = false;
+        }
+        app.settings.plane_isolate = false;
+        open_plane_cut(&mut app);
+        assert!(app.plane_cut.as_ref().unwrap().per_target.len() == 1);
+        app.run_tool(Tool::PlaneCut);
+        finish_job(&mut app);
+        let m = app.merged.as_ref().expect("the cut merged model stays");
+        assert!(m.layer.len() < table_and_block().len());
+        assert!(m.table_cut.is_some() && app.mesh.is_none());
+        // Moving the project frame moves the merged model's cut with it.
+        let t = scancraft_align::rigid(glam::Quat::from_rotation_y(0.3), Vec3::new(0.0, 0.0, 10.0));
+        app.move_project_frame(t, "Move");
+        let moved = app.merged.as_ref().unwrap().table_cut.unwrap();
+        assert!(moved.plane.normal.dot(t.rotation * Vec3::Z) > 0.9999);
+        assert!(moved.plane.height_of(t.translation).abs() < 0.01);
+    }
+
     #[test]
     fn nothing_shown_means_nothing_to_clean() {
         let mut app = app();
         add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
         app.passes[0].layer.visible = false;
-        assert!(app.tool_blocked(Tool::RemovePlane).is_some_and(|why| why.contains("show")));
+        assert!(app.tool_blocked(Tool::PlaneCut).is_some_and(|why| why.contains("show")));
         add_fixed_pass(&mut app, 2, table_and_block(), Transform::default());
-        assert!(app.tool_blocked(Tool::RemovePlane).is_none());
+        assert!(app.tool_blocked(Tool::PlaneCut).is_none());
         app.passes[0].layer.visible = true;
         assert!(app.isolate_blocked().is_some_and(|why| why.contains("only")), "isolate works on one scan at a time");
     }
@@ -4689,6 +5125,7 @@ mod tests {
             next_pass_id: 2,
             passes: vec![pass],
             merged: None,
+            merged_table_cut: None,
             cleaned: None,
             mesh: None,
             settings: serde_json::json!({}),
@@ -4762,6 +5199,7 @@ mod tests {
                 next_pass_id: 2,
                 passes: vec![pass],
                 merged: None,
+                merged_table_cut: None,
                 cleaned: None,
                 mesh: None,
                 settings: serde_json::json!({}),

@@ -82,6 +82,10 @@ pub struct ProjectFile {
     /// the Save card. Older versions keep it as an unknown field.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub notes: String,
+    /// The merged model's Plane Cut (project frame), if it was cut. Older versions keep it as an
+    /// unknown field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merged_table_cut: Option<TableCutRecord>,
     /// Fields this version does not know (written by a later one), kept as they are: a save
     /// writes them back ([`save_project`]).
     #[serde(flatten)]
@@ -115,6 +119,10 @@ pub struct PassRecord {
     /// Raw sensor recording, if one was kept (relative or absolute).
     #[serde(default)]
     pub raw_recording: Option<String>,
+    /// The pass's Plane Cut (pass frame): what was below it is gone, and object isolation takes
+    /// it as the table. Older versions keep it as an unknown field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table_cut: Option<TableCutRecord>,
     /// Fields of the pass this version does not know, kept as they are (see
     /// [`ProjectFile::other`]).
     #[serde(flatten)]
@@ -123,6 +131,17 @@ pub struct PassRecord {
 
 fn yes() -> bool {
     true
+}
+
+/// A Plane Cut as saved: everything with `normal . p + d < margin_mm` was deleted; `centre` is
+/// the footprint centre of the scan before the cut (isolation prefers pieces near it).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct TableCutRecord {
+    /// Unit normal towards the kept side.
+    pub normal: [f32; 3],
+    pub d: f32,
+    pub margin_mm: f32,
+    pub centre: [f32; 3],
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -716,6 +735,7 @@ mod tests {
             start: "moved".into(),
             keyframes: keyframes_path(id),
             raw_recording: None,
+            table_cut: None,
             other: Default::default(),
         };
         let project = ProjectFile {
@@ -727,6 +747,7 @@ mod tests {
             outputs: vec![OutputRecord { kind: "merged".into(), file: "outputs/merged.ply".into(), points: 42, passes: vec![1, 2] }],
             settings: serde_json::json!({ "min_mm": 150.0 }),
             notes: String::new(),
+            merged_table_cut: None,
             other: Default::default(),
         };
         let kfs = vec![(1, vec![keyframe(0, 10), keyframe(1, 0)]), (2, vec![keyframe(5, 100)]), (3, Vec::new())];
@@ -761,11 +782,13 @@ mod tests {
                 start: "moved".into(),
                 keyframes: keyframes_path(1),
                 raw_recording: None,
+                table_cut: None,
                 other: Default::default(),
             }],
             outputs: Vec::new(),
             settings: serde_json::json!({}),
             notes: String::new(),
+            merged_table_cut: None,
             other: Default::default(),
         }
     }

@@ -232,6 +232,28 @@ fn table_with_clutter(scene: &mut Scene, pass: usize, top: f64, up: f64) {
     }
 }
 
+/// Moves the marker block of every table (`table_with_clutter`) by `dx` mm along x, with the
+/// stickers on its top: negative moves it towards the part (its near face is 5.8 mm from the
+/// part's bounds). For checking that isolation does not depend on where the clutter stands.
+/// Returns how many blocks were moved.
+pub fn shift_marker_block(scene: &mut Scene, dx: f64) -> usize {
+    let mut moved = 0;
+    for (k, pass) in scene.passes.iter_mut().enumerate() {
+        let Some(Shape::Union { parts }) = pass.table.as_mut() else { continue };
+        let Some(Shape::Box { center, half, .. }) = parts.get_mut(1) else { continue };
+        let (c, h) = (*center, *half);
+        center[0] += dx;
+        moved += 1;
+        for s in scene.stickers.iter_mut().filter(|s| s.on_table_of_pass == Some(k)) {
+            let on_top = (s.center[0] - c[0]).abs() <= h[0] && (s.center[1] - c[1]).abs() <= h[1] && (s.center[2] - c[2]).abs() > 0.5 * h[2];
+            if on_top {
+                s.center[0] += dx;
+            }
+        }
+    }
+    moved
+}
+
 /// Rotation by `degrees` about `axis` through `centre`, then `shift` (part frame): an
 /// alignment's residual error.
 fn tilt(axis: [f64; 3], degrees: f64, centre: DVec3, shift: [f64; 3]) -> Rigid {

@@ -19,6 +19,7 @@ mod imports;
 mod isolation;
 mod logfile;
 mod model;
+mod plane_cut;
 mod project;
 mod replay;
 mod scan_modes;
@@ -89,6 +90,17 @@ impl ScanCraft {
                 app.display_menu = false;
             } else {
                 app.close_tool();
+            }
+        }
+        // Plane Cut: the arrow keys move the plane (Shift: 1 mm steps).
+        if app.tool == Some(crate::model::Tool::PlaneCut) && app.plane_cut.is_some() {
+            let (up, down, shift) = ctx.input(|i| (i.key_pressed(egui::Key::ArrowUp), i.key_pressed(egui::Key::ArrowDown), i.modifiers.shift));
+            let step = if shift { 1.0 } else { 0.1 };
+            if up {
+                app.nudge_plane(step);
+            }
+            if down {
+                app.nudge_plane(-step);
             }
         }
     }

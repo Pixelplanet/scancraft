@@ -8,6 +8,8 @@
 //! | --- | --- |
 //! | import a PLY and its `marker_framework.mkf` | `apps/scancraft/src/imports.rs::read_scan`, `markers_beside`; `project.rs::PassMarker::from_revo` |
 //! | object isolation (`whole_scene: false`) | `isolation.rs::segment`, `from_segmentation` (200 points / 5 %) |
+//! | Plane Cut at its automatic placement ([`plane_cut`]) | `plane_cut.rs::find_start` (`find_table`, up +Z, 400 k sample), `keep_above` |
+//! | isolation after the cut ([`isolate_after_cut`]) | `isolation.rs::segment` with a table (`segment_on_table`), `from_segmentation` |
 //! | an imported pass's surfels (count 2) | `project.rs::PassSource::surfels`, `FIXED_OBSERVATIONS` |
 //! | listed markers on the surface | `app_project.rs::markers_on_surface`, `placed_markers` (3 mm, radius >= 2 mm) |
 //! | Merge | `app_project.rs::merge_passes` (pitch 0.5 mm of `AccuracyPreset::Standard`, outliers 12 / 3.0) |
@@ -24,7 +26,7 @@ use std::time::Instant;
 use glam::{DVec3, Quat, Vec3};
 use scancraft_align::{MergeConfig, MergeInput, MergeResult, Oriented, PassCloud, Plane};
 use scancraft_core::{Mesh, Point3D, PointCloud, Transform};
-use scancraft_fusion::{segment_object, SegmentConfig, SegmentLabel};
+use scancraft_fusion::{find_table, segment_object, segment_on_table_with_margin, KnownTable, SegmentConfig, SegmentLabel, TableFit};
 use scancraft_mesh::solid::markers::{Marker, MarkerSource};
 use scancraft_mesh::{FeatureSmoother, Mesher, PrepareConfig, PrepareReport, Solid, SolidConfig, SolidPoint, SurfaceConfig};
 
@@ -168,6 +170,61 @@ pub fn isolate(points: &[Point3D]) -> Isolation {
         return Isolation { object: vec![true; points.len()], support: None, kept: points.len(), fallback: true, seconds };
     }
     Isolation { object, support: seg.support.map(|s| Plane::through(s.point, s.normal)), kept, fallback: false, seconds }
+}
+
+/// The automatic Plane Cut of a pass shown at the identity (an imported, unplaced pass).
+#[derive(Debug, Clone)]
+pub struct PlaneCut {
+    /// The table found, `None` when there was none (the plane then starts at the grid).
+    pub fit: Option<TableFit>,
+    /// The cut as it is remembered: plane, margin, footprint centre.
+    pub table: KnownTable,
+    /// Per point: above the cut (kept).
+    pub kept: Vec<bool>,
+    pub seconds: f64,
+}
+
+/// `plane_cut.rs::SAMPLE_POINTS`: points the table search looks at.
+pub const PLANE_CUT_SAMPLE: usize = 400_000;
+
+/// The app's Plane Cut with its automatic placement and `margin_mm` (`plane_cut.rs::find_start`
+/// and `keep_above`): the table found with an up hint of +Z on a stride sample, else the grid
+/// (z = lowest point, normal +Z); every point below `margin_mm` above it goes.
+pub fn plane_cut(points: &[Point3D], margin_mm: f32) -> PlaneCut {
+    let t0 = Instant::now();
+    let stride = (points.len() / PLANE_CUT_SAMPLE).max(1);
+    let sample: Vec<&Point3D> = points.iter().step_by(stride).collect();
+    let positions: Vec<Vec3> = sample.iter().map(|p| Vec3::from(p.position)).collect();
+    let normals: Vec<Vec3> = sample.iter().map(|p| Vec3::from(p.normal).normalize_or_zero()).collect();
+    let fit = find_table(&positions, Some(&normals), &SegmentConfig::default(), Some(Vec3::Z));
+    let plane = fit.map(|f| f.plane).unwrap_or_else(|| {
+        let low = positions.iter().filter(|p| p.is_finite()).map(|p| p.z).fold(f32::INFINITY, f32::min);
+        let c = positions.iter().filter(|p| p.is_finite()).sum::<Vec3>() / positions.len().max(1) as f32;
+        scancraft_fusion::SupportPlane { point: Vec3::new(c.x, c.y, low), normal: Vec3::Z }
+    });
+    let table = KnownTable::around(plane, margin_mm, positions.iter().copied());
+    let kept = points.iter().map(|p| table.plane.height_of(Vec3::from(p.position)) >= margin_mm).collect();
+    PlaneCut { fit, table, kept, seconds: t0.elapsed().as_secs_f64() }
+}
+
+/// Isolation of what the cut kept (`isolation.rs::segment` with the pass's table cut), as a mask
+/// over all of the pass's points: the cut's object, or (fallback) everything the cut kept.
+/// Also the winner's score over the runner-up's.
+pub fn isolate_after_cut(points: &[Point3D], cut: &PlaneCut) -> (Isolation, f32) {
+    let t0 = Instant::now();
+    let index: Vec<usize> = (0..points.len()).filter(|&i| cut.kept[i]).collect();
+    let positions: Vec<Vec3> = index.iter().map(|&i| Vec3::from(points[i].position)).collect();
+    let normals: Vec<Vec3> = index.iter().map(|&i| Vec3::from(points[i].normal).normalize_or_zero()).collect();
+    let (seg, margin) = segment_on_table_with_margin(&positions, Some(&normals), &SegmentConfig::default(), None, &cut.table);
+    let kept = seg.labels.iter().filter(|l| **l == SegmentLabel::Object).count();
+    let mut object = vec![false; points.len()];
+    let fallback = kept < defaults::MIN_OBJECT_POINTS || (kept as f32) < defaults::MIN_OBJECT_SHARE * index.len() as f32;
+    for (k, &i) in index.iter().enumerate() {
+        object[i] = fallback || seg.labels[k] == SegmentLabel::Object;
+    }
+    let kept = object.iter().filter(|o| **o).count();
+    let support = Some(Plane::through(cut.table.plane.point, cut.table.plane.normal));
+    (Isolation { object, support, kept, fallback, seconds: t0.elapsed().as_secs_f64() }, margin)
 }
 
 /// A pass placed in the project: its object surfels (pass frame), pose and markers.

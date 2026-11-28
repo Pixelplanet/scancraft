@@ -12,9 +12,14 @@
 //!   `datumtol:<mm>` (the datum fit tolerance),
 //!   `scaletrue:<pair index>:<mm>`,
 //!   `addproject:<dir>`, `metres` (the toast's metres-to-mm conversion),
-//!   `wholescene:<on|off>`, `fit`, `wait:<frames>`, `tool:<name>` (connectip, plane, outliers,
-//!   crop, downsample, isolate, reconstruct, smooth, decimate, fillholes, makesolid, save,
-//!   export, pairs, datums, scale), `closetool`, `toolapply` (the open tool's primary action),
+//!   `wholescene:<on|off>`, `fit`, `wait:<frames>`, `tool:<name>` (connectip, planecut (or
+//!   plane), outliers, crop, downsample, isolate, reconstruct, smooth, decimate, fillholes,
+//!   makesolid, save, export, pairs, datums, scale), `closetool`, `toolapply` (the open tool's
+//!   primary action),
+//!   Plane Cut: `planefind` (Find Table), `planeoffset:<mm>`, `planetilt:<x deg>,<y deg>`,
+//!   `planeflip`, `planemargin:<mm>`, `planeisolate:<on|off>`, `planepick:<x>,<y>,<z>` (a
+//!   project-frame point, snaps the plane to the surface there), `chooseobject` (the toast's
+//!   Choose Object), `removeplane` (Plane Cut at the table found, in one step);
 //!   `size:<w>,<h>` (window inner size in points),
 //!   `rename:<project name>`, `askquit` (the unsaved-changes quit question),
 //!   `drag:<x>,<y>,<dx>,<dy>` (a left-button drag in points, injected as egui input so it works
@@ -116,6 +121,7 @@ pub fn write_demo_project(dir: &Path) -> Result<(), String> {
             StoredPass { id: 2, name: "Pass 2 (flipped)".into(), frames: 14, visible: true, meta: second, keyframes: keyframes(&flipped, &b_views, 2), surface: None, edit: None, rgb_keyframes: demo_rgb_keyframes(&flipped, &b_views), mask: None, markers: Vec::new() },
         ],
         merged: None,
+        merged_table_cut: None,
         cleaned: None,
         mesh: None,
         settings: serde_json::json!({}),
@@ -145,9 +151,13 @@ impl Script {
                     last.push_str(&part);
                 }
                 Some(last)
-                    if (last.starts_with("size:") || last.starts_with("rclick:") || last.starts_with("hover:"))
+                    if (last.starts_with("size:") || last.starts_with("rclick:") || last.starts_with("hover:") || last.starts_with("planetilt:"))
                         && !last.contains(',') =>
                 {
+                    last.push(',');
+                    last.push_str(&part);
+                }
+                Some(last) if last.starts_with("planepick:") && last.matches(',').count() < 2 => {
                     last.push(',');
                     last.push_str(&part);
                 }
@@ -242,7 +252,7 @@ impl Script {
             "tool" => {
                 let tool = match arg {
                     "connectip" => Some(Tool::ConnectIp),
-                    "plane" => Some(Tool::RemovePlane),
+                    "plane" | "planecut" => Some(Tool::PlaneCut),
                     "outliers" => Some(Tool::Outliers),
                     "crop" => Some(Tool::Crop),
                     "downsample" => Some(Tool::Downsample),
@@ -446,7 +456,47 @@ impl Script {
             "undo" => app.undo(),
             "removeplane" => {
                 app.stage = Stage::Clean;
-                app.run_tool(Tool::RemovePlane);
+                app.run_tool(Tool::PlaneCut);
+            }
+            "planefind" => app.plane_find_table(),
+            "planeoffset" => {
+                if let (Ok(mm), Some(s)) = (arg.parse::<f32>(), app.plane_cut.as_mut()) {
+                    s.offset_mm = mm.clamp(-crate::plane_cut::OFFSET_LIMIT_MM, crate::plane_cut::OFFSET_LIMIT_MM);
+                    app.refresh_plane_count();
+                }
+            }
+            "planetilt" => {
+                let v: Vec<f32> = arg.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+                if let (2, Some(s)) = (v.len(), app.plane_cut.as_mut()) {
+                    let lim = crate::plane_cut::TILT_LIMIT_DEG;
+                    s.tilt_u_deg = v[0].clamp(-lim, lim);
+                    s.tilt_v_deg = v[1].clamp(-lim, lim);
+                    app.refresh_plane_count();
+                }
+            }
+            "planeflip" => {
+                if let Some(s) = app.plane_cut.as_mut() {
+                    s.flip();
+                    app.refresh_plane_count();
+                }
+            }
+            "planemargin" => {
+                if let Ok(mm) = arg.parse::<f32>() {
+                    app.settings.plane_margin_mm = mm.clamp(0.0, 3.0);
+                    app.refresh_plane_count();
+                }
+            }
+            "planeisolate" => app.settings.plane_isolate = arg != "off",
+            "planepick" => {
+                let v: Vec<f32> = arg.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+                if v.len() == 3 {
+                    app.plane_pick(Vec3::new(v[0], v[1], v[2]));
+                }
+            }
+            "chooseobject" => {
+                if matches!(app.toast_action, Some(crate::app::ToastAction::ChooseObject(_))) {
+                    app.run_toast_action();
+                }
             }
             "outliers" => {
                 app.stage = Stage::Clean;

@@ -498,3 +498,12 @@ laser model are not built.
   metric errors fixed (slot-wall "beads", knurl sign, relief base, stray counts, blind pilots,
   hole caps, pass-offset bias). Results and the ranked mesher failures: `docs/open-issues.md`
   §2.5; the app's isolation fails on plates lying on a table with clutter.
+- 2026-11-28 (branch `agent/clean-plane`) — Clean stage **Plane Cut** replaces Remove Plane
+  (`apps/scancraft/src/plane_cut.rs`): the plane starts on the table (`scancraft_fusion::find_table`,
+  lowest flat surface when the largest plane is a plate's top), is moved / tilted / flipped with
+  viewport handles, the card or the arrow keys, snaps to a clicked flat spot, tints what it deletes
+  red on the GPU (`CutView` in `scancraft-render`), deletes up to a 0.5 mm margin above it, and is
+  remembered per pass (`PassMeta.table_cut`, pass frame, saved). Isolate Object then runs on the
+  pieces that stood on that table (`segment_on_table`) as a second undo step, Choose Object in the
+  toast. Headless check `crates/scancraft-synth/examples/synth_plane_cut.rs`: all 16 checked passes
+  keep the part with no clutter (open-issues §2.5 follow-up). GUI not opened yet.

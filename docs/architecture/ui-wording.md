@@ -42,6 +42,7 @@ A disabled button, ribbon button or menu entry always says why in its tooltip.
 | **Delete** | Removing an item from the project (undoable). | Delete Pass, Delete Merged Model, Delete Mesh |
 | **Discard** | Throwing away something that is not kept yet, or leaving a frame out. | Discard Changes (closing a tab), Discard Frame / Restore Frame |
 | **Reset** | Going back to the original state of something that stays. | Reset Cleaning, Reset Alignment, Reset (camera preset) |
+| **Plane Cut** | Delete what is below a plane you place (the table or turntable); what stood on it comes apart into separate pieces. | Plane Cut, Find Table, "Red points are deleted" |
 | **Clear All** | Deleting every pass and result at once. | |
 | **Accept / Reject** | Deciding on a proposal the app previews (Align Pass, Align All, Refine All). | not "Discard" |
 | **Apply / Cancel** | A tool card that changes points or the mesh. Apply runs the tool with the settings shown. | not "OK" |

@@ -34,6 +34,7 @@ pub struct ProjectTab {
     datum_picking: Option<DatumPicking>,
     scale_picking: Option<ScalePicking>,
     object_picking: Option<ObjectPicking>,
+    plane_cut: Option<crate::plane_cut::PlaneCutState>,
     ai_picking: Option<AiPicking>,
     highlight: Option<Highlight>,
     selection: Option<Node>,
@@ -69,6 +70,7 @@ impl ProjectTab {
             datum_picking: None,
             scale_picking: None,
             object_picking: None,
+            plane_cut: None,
             ai_picking: None,
             highlight: None,
             selection: None,
@@ -123,6 +125,7 @@ impl ScanCraftApp {
         swap(&mut self.datum_picking, &mut tab.datum_picking);
         swap(&mut self.scale_picking, &mut tab.scale_picking);
         swap(&mut self.object_picking, &mut tab.object_picking);
+        swap(&mut self.plane_cut, &mut tab.plane_cut);
         swap(&mut self.ai_picking, &mut tab.ai_picking);
         swap(&mut self.highlight, &mut tab.highlight);
         swap(&mut self.selection, &mut tab.selection);

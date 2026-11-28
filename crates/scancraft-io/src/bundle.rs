@@ -858,6 +858,7 @@ pub(crate) mod tests {
             start: "moved".into(),
             keyframes: keyframes_path(id),
             raw_recording: raw.map(str::to_string),
+            table_cut: None,
             other: Default::default(),
         }
     }
@@ -875,6 +876,7 @@ pub(crate) mod tests {
             outputs: Vec::new(),
             settings: serde_json::json!({}),
             notes: String::new(),
+            merged_table_cut: None,
             other: Default::default(),
         };
         let file = project::save_project(dir, &project, &[(1, vec![keyframe(0, 50)]), (2, vec![keyframe(1, 80), keyframe(2, 10)])]).unwrap();

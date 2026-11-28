@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use eframe::egui::{self, Margin, Rect, Sense, pos2, vec2};
-use scancraft_render::{CameraPreset, GridSpec, MeshLayer as GpuMeshLayer, MeshShading, PointLayer, PointShading, SceneFrame};
+use scancraft_render::{CameraPreset, CutView, GridSpec, MeshLayer as GpuMeshLayer, MeshShading, PointLayer, PointShading, SceneFrame};
 use scancraft_ui::kit::{self, Cards, NavButton, NavKind, Surface, TriadPick};
 use scancraft_ui::{Tokens, fonts};
 
@@ -151,7 +151,25 @@ pub fn central(app: &mut ScanCraftApp, root: &mut egui::Ui) {
         if let Some((generation, points)) = marker_map_layer(app, &t) {
             frame.points.push(PointLayer { generation, points, overlay: true });
         }
-        if let Some(m) = app.mesh.as_ref().filter(|m| m.visible && !isolating && !exclusive) {
+        // Plane Cut: the plane over the points, and what it deletes tinted (it goes stale on
+        // Apply, so the mesh is not shown meanwhile).
+        let plane_tool = app.tool == Some(crate::model::Tool::PlaneCut);
+        if let Some(s) = app.plane_cut.as_ref().filter(|_| plane_tool) {
+            let (n, d) = s.plane();
+            let c = |c: egui::Color32| [c.r() as f32 / 255.0, c.g() as f32 / 255.0, c.b() as f32 / 255.0];
+            frame.cut = Some(CutView {
+                normal: n.to_array(),
+                d,
+                margin: app.settings.plane_margin_mm,
+                near_band: crate::plane_cut::NEAR_BAND_MM,
+                delete_colour: c(t.error),
+                near_colour: c(t.warning),
+                quad: s.quad().map(|p| p.to_array()),
+                fill: rgba(t.accent, 46),
+                outline: rgba(t.accent, 210),
+            });
+        }
+        if let Some(m) = app.mesh.as_ref().filter(|m| m.visible && !isolating && !exclusive && !plane_tool) {
             frame.mesh = Some(GpuMeshLayer { generation: m.generation, mesh: Arc::clone(&m.gpu), faces: true, edges: app.show_edges });
         }
         if app.show_grid {
@@ -181,7 +199,11 @@ pub fn central(app: &mut ScanCraftApp, root: &mut egui::Ui) {
             });
         } else {
             ui.painter().add(frame.into_shape(view));
-            camera_input(app, ui, &response, view);
+            // A drag that starts on a Plane Cut handle moves the plane, not the camera.
+            let handled = plane_tool && plane_cut_handles(app, ui, &response, view);
+            if !handled {
+                camera_input(app, ui, &response, view);
+            }
             if isolating {
                 object_picks(app, ui, &response, view);
             }
@@ -510,6 +532,116 @@ fn scale_picks(app: &mut ScanCraftApp, ui: &egui::Ui, response: &egui::Response,
     if response.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
     }
+}
+
+/// Plane Cut's handles over the view: a disc at the pivot with an arrow along the normal (moves
+/// the plane) and two rings at the plane's edges (tilt it). A drag that starts within 10 px of a
+/// handle moves it (returns true: the camera stays); with Pick Surface on, a click puts the
+/// plane on the surface under the cursor.
+fn plane_cut_handles(app: &mut ScanCraftApp, ui: &egui::Ui, response: &egui::Response, view: Rect) -> bool {
+    use crate::plane_cut::Handle;
+    let t = Tokens::get();
+    let vp = app.camera.view_projection();
+    let Some(state) = app.plane_cut.as_ref() else { return false };
+    let h = state.handles();
+    let screen = |p: glam::Vec3| project(&vp, view, p).map(|(s, _)| s);
+    let painter = ui.painter();
+    let (pivot, tip, ring_u, ring_v) = (screen(h.pivot), screen(h.tip), screen(h.ring_u), screen(h.ring_v));
+    let stroke = egui::Stroke::new(2.0, t.accent);
+    if let (Some(a), Some(b)) = (pivot, tip) {
+        painter.line_segment([a, b], stroke);
+        let dir = (b - a).normalized();
+        if dir.is_finite() {
+            let side = egui::vec2(-dir.y, dir.x) * 5.0;
+            painter.add(egui::Shape::convex_polygon(vec![b + dir * 4.0, b - dir * 7.0 + side, b - dir * 7.0 - side], t.accent, egui::Stroke::NONE));
+        }
+    }
+    if let Some(a) = pivot {
+        painter.circle(a, 5.0, t.accent, egui::Stroke::new(1.5, egui::Color32::WHITE));
+    }
+    for r in [ring_u, ring_v].into_iter().flatten() {
+        painter.circle_stroke(r, 7.0, egui::Stroke::new(2.5, t.accent));
+    }
+    let near_segment = |p: egui::Pos2, a: egui::Pos2, b: egui::Pos2| {
+        let ab = b - a;
+        let k = ((p - a).dot(ab) / ab.length_sq().max(1e-6)).clamp(0.0, 1.0);
+        p.distance(a + ab * k)
+    };
+    let hit = |p: egui::Pos2| -> Option<Handle> {
+        let mut best: Option<(f32, Handle)> = None;
+        let mut consider = |d: f32, handle: Handle| {
+            if d <= 10.0 && best.is_none_or(|(d0, _)| d < d0) {
+                best = Some((d, handle));
+            }
+        };
+        if let (Some(a), Some(b)) = (pivot, tip) {
+            consider(near_segment(p, a, b), Handle::Offset);
+        }
+        if let Some(r) = ring_u {
+            consider((p.distance(r) - 7.0).abs().min(p.distance(r)), Handle::TiltU);
+        }
+        if let Some(r) = ring_v {
+            consider((p.distance(r) - 7.0).abs().min(p.distance(r)), Handle::TiltV);
+        }
+        best.map(|(_, h)| h)
+    };
+    let picking = state.picking;
+    let mut drag = state.drag;
+    if response.drag_started_by(egui::PointerButton::Primary) && app.busy.is_none() {
+        drag = ui.input(|i| i.pointer.press_origin()).and_then(hit);
+    }
+    if let Some(handle) = drag {
+        if response.dragged() {
+            let d = response.drag_delta();
+            let distance = (app.camera.eye - app.camera.target).length();
+            let mm_per_px = 2.0 * distance * (app.camera.fov_y_rad * 0.5).tan() / view.height().max(1.0);
+            let from = match handle {
+                Handle::Offset => h.pivot,
+                Handle::TiltU => h.ring_u,
+                Handle::TiltV => h.ring_v,
+            };
+            let along = match (screen(from), screen(from + h.normal * h.arrow_mm)) {
+                (Some(a), Some(b)) => crate::plane_cut::along_screen(glam::Vec2::new(d.x, d.y), glam::Vec2::new(b.x - a.x, b.y - a.y), h.arrow_mm),
+                _ => None,
+            }
+            // Looking along the normal: up moves the plane up.
+            .unwrap_or(-d.y * mm_per_px);
+            if let Some(s) = app.plane_cut.as_mut() {
+                s.drag = Some(handle);
+                s.drag_handle(handle, along);
+            }
+        }
+        let released = response.drag_stopped() || !ui.input(|i| i.pointer.primary_down());
+        if released {
+            if let Some(s) = app.plane_cut.as_mut() {
+                s.drag = None;
+            }
+            app.refresh_plane_count();
+        }
+        ui.ctx().set_cursor_icon(if handle == Handle::Offset { egui::CursorIcon::ResizeVertical } else { egui::CursorIcon::Grabbing });
+        return true;
+    }
+    if picking && response.clicked() && app.busy.is_none() {
+        if let (Some(pos), Some(s)) = (response.interact_pointer_pos(), app.plane_cut.as_ref()) {
+            let targets = Arc::clone(&s.targets);
+            if let Some(p) = pick_point(targets.iter().filter_map(|&p| project(&vp, view, p).map(|(s, d)| (s, d, p))), pos) {
+                app.plane_pick(p);
+            }
+        }
+    }
+    if response.hovered() {
+        let over = response.hover_pos().and_then(hit);
+        let icon = match over {
+            Some(Handle::Offset) => Some(egui::CursorIcon::ResizeVertical),
+            Some(_) => Some(egui::CursorIcon::Grab),
+            None if picking => Some(egui::CursorIcon::Crosshair),
+            None => None,
+        };
+        if let Some(icon) = icon {
+            ui.ctx().set_cursor_icon(icon);
+        }
+    }
+    false
 }
 
 /// Projects `p` into `rect` with `vp`; returns the screen position and view depth.

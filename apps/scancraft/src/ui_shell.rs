@@ -696,6 +696,14 @@ fn ribbon_groups(app: &ScanCraftApp) -> Vec<RibbonGroup<'static>> {
                 label: "Filter",
                 buttons: vec![
                     rb(
+                        "plane",
+                        "plane",
+                        "Plane Cut",
+                        app.tool_blocked(Tool::PlaneCut).filter(|_| !pressed(Tool::PlaneCut)),
+                        pressed(Tool::PlaneCut),
+                        "Place a plane and delete everything below it: the table or turntable. What stood on it comes apart into separate pieces.",
+                    ),
+                    rb(
                         "isolate",
                         "body",
                         "Isolate Object",
@@ -711,7 +719,6 @@ fn ribbon_groups(app: &ScanCraftApp) -> Vec<RibbonGroup<'static>> {
                         pressed(Tool::AiSegment),
                         "Click an RGB keyframe to segment the object across all keyframes with SAM 2.1",
                     ),
-                    rb("plane", "plane", "Remove Plane", app.tool_blocked(Tool::RemovePlane), pressed(Tool::RemovePlane), "Remove the turntable or table plane (RANSAC)"),
                     rb("outliers", "filter", "Outliers", app.tool_blocked(Tool::Outliers), pressed(Tool::Outliers), "Remove isolated points (statistical outlier removal)"),
                     rb("crop", "box", "Crop Box", app.tool_blocked(Tool::Crop), pressed(Tool::Crop), "Keep only the points inside a box"),
                     rb("downsample", "snap", "Downsample", app.tool_blocked(Tool::Downsample), pressed(Tool::Downsample), "Merge points into a voxel grid"),
@@ -860,7 +867,13 @@ pub fn ribbon(app: &mut ScanCraftApp, ui: &mut egui::Ui, rect: Rect) {
                 app.open_tool(Tool::AiSegment);
             }
         }
-        "plane" => app.open_tool(Tool::RemovePlane),
+        "plane" => {
+            if app.tool == Some(Tool::PlaneCut) {
+                app.close_tool();
+            } else {
+                app.open_tool(Tool::PlaneCut);
+            }
+        }
         "outliers" => app.open_tool(Tool::Outliers),
         "crop" => app.open_tool(Tool::Crop),
         "downsample" => app.open_tool(Tool::Downsample),

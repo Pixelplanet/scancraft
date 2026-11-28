@@ -5,14 +5,18 @@
 //! scene. A pass's isolation is computed the first time it is needed and cached with a
 //! fingerprint of the surfels it was made for, so a pass that gains or loses frames is isolated
 //! again while an unchanged one is not.
+//!
+//! A pass cut by Plane Cut keeps its cut with the cache ([`MaskSlot::table`]): its table is then
+//! known, and the object is chosen among the pieces that stood on it
+//! (`scancraft_fusion::segment_on_table`) instead of searching for a table again.
 
 use std::hash::{Hash, Hasher};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LockResult, Mutex, MutexGuard, TryLockResult};
 
 use glam::Vec3;
 use scancraft_align::{Oriented, PassCloud, Plane};
 use scancraft_core::{Point3D, PointCloud};
-use scancraft_fusion::{segment_object, SegmentConfig, SegmentLabel, Seeds, Segmentation};
+use scancraft_fusion::{segment_object, segment_on_table_with_margin, KnownTable, SegmentConfig, SegmentLabel, Seeds, Segmentation};
 use scancraft_render::GpuPoint;
 
 /// Below this many object points the isolation is taken to have failed and the whole scene is
@@ -122,16 +126,57 @@ impl ObjectMask {
     }
 }
 
-/// A cache holding `mask` (a pass opened with its saved object labels).
-pub fn cache_with(mask: Option<Arc<ObjectMask>>) -> MaskCache {
-    Arc::new(Mutex::new(mask))
+/// One pass's cached isolation and the Plane Cut it was cut by (pass frame), if any.
+#[derive(Debug, Default)]
+pub struct MaskSlot {
+    mask: Mutex<Option<Arc<ObjectMask>>>,
+    /// The pass's table cut: isolation takes it as the known table.
+    pub table: Option<KnownTable>,
+}
+
+impl MaskSlot {
+    pub fn lock(&self) -> LockResult<MutexGuard<'_, Option<Arc<ObjectMask>>>> {
+        self.mask.lock()
+    }
+
+    pub fn try_lock(&self) -> TryLockResult<MutexGuard<'_, Option<Arc<ObjectMask>>>> {
+        self.mask.try_lock()
+    }
 }
 
 /// One pass's cached isolation, shared with the background jobs that need it.
-pub type MaskCache = Arc<Mutex<Option<Arc<ObjectMask>>>>;
+pub type MaskCache = Arc<MaskSlot>;
+
+/// A cache holding `mask` (a pass opened with its saved object labels) for a pass cut by
+/// `table`.
+pub fn cache_with(mask: Option<Arc<ObjectMask>>, table: Option<KnownTable>) -> MaskCache {
+    Arc::new(MaskSlot { mask: Mutex::new(mask), table })
+}
+
+/// An empty cache for a pass cut by `table` (`None`: not cut).
+pub fn cache_after_cut(table: Option<KnownTable>) -> MaskCache {
+    cache_with(None, table)
+}
 
 pub fn new_cache() -> MaskCache {
-    Arc::new(Mutex::new(None))
+    cache_after_cut(None)
+}
+
+/// The fingerprint a mask is kept under: the surfels' and, for a cut pass, the cut's (an uncut
+/// pass's key is the surfels' fingerprint alone, as saved by older versions).
+fn mask_key(positions: impl Iterator<Item = Vec3>, table: Option<&KnownTable>) -> u64 {
+    let key = fingerprint(positions);
+    match table {
+        None => key,
+        Some(t) => {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            key.hash(&mut h);
+            for v in t.plane.point.to_array().into_iter().chain(t.plane.normal.to_array()).chain(t.centre.to_array()).chain([t.margin_mm]) {
+                v.to_bits().hash(&mut h);
+            }
+            h.finish()
+        }
+    }
 }
 
 /// A fingerprint of surfel positions: equal for the same model, different (almost surely) once
@@ -147,14 +192,27 @@ pub fn fingerprint(positions: impl Iterator<Item = Vec3>) -> u64 {
     h.finish()
 }
 
-/// Segments `points` (a pass's surfels, its own frame) into object and the rest.
-pub fn segment(points: &[Oriented]) -> ObjectMask {
+/// Segments `points` (a pass's surfels, its own frame) into object and the rest; with `table`
+/// (the pass's Plane Cut) on the pieces that stood on that table.
+pub fn segment(points: &[Oriented], table: Option<&KnownTable>) -> ObjectMask {
+    segment_with_margin(points, table).0
+}
+
+/// [`segment`], and for a cut pass the winner's score over the runner-up's (infinite when there
+/// was nothing else, or no cut): below [`UNSURE_MARGIN`] the choice is not sure.
+pub fn segment_with_margin(points: &[Oriented], table: Option<&KnownTable>) -> (ObjectMask, f32) {
     let positions: Vec<Vec3> = points.iter().map(|p| p.0).collect();
     let normals: Vec<Vec3> = points.iter().map(|p| p.1).collect();
-    let key = fingerprint(positions.iter().copied());
-    let seg = segment_object(&positions, Some(&normals), &SegmentConfig::default(), None, None);
-    from_segmentation(key, &seg)
+    let key = mask_key(positions.iter().copied(), table);
+    let (seg, margin) = match table {
+        Some(t) => segment_on_table_with_margin(&positions, Some(&normals), &SegmentConfig::default(), None, t),
+        None => (segment_object(&positions, Some(&normals), &SegmentConfig::default(), None, None), f32::INFINITY),
+    };
+    (from_segmentation(key, &seg), margin)
 }
+
+/// The best piece's score must beat the next one's by this factor for the choice to be sure.
+pub const UNSURE_MARGIN: f32 = 1.5;
 
 /// The mask of a segmentation, or [`ObjectMask::everything`] when it found no usable object.
 fn from_segmentation(key: u64, seg: &Segmentation) -> ObjectMask {
@@ -170,11 +228,12 @@ fn from_segmentation(key: u64, seg: &Segmentation) -> ObjectMask {
 /// The mask for `points` from `cache`, segmenting (and caching) when the cached one was made for
 /// other surfels.
 pub fn mask_for(cache: &MaskCache, points: &[Oriented]) -> Arc<ObjectMask> {
-    let key = fingerprint(points.iter().map(|p| p.0));
+    let table = cache.table.as_ref();
+    let key = mask_key(points.iter().map(|p| p.0), table);
     if let Some(m) = cache.lock().ok().and_then(|c| c.clone()).filter(|m| m.key == key && m.object.len() == points.len()) {
         return m;
     }
-    let mask = Arc::new(segment(points));
+    let mask = Arc::new(segment(points, table));
     if let Ok(mut c) = cache.lock() {
         *c = Some(Arc::clone(&mask));
     }
@@ -215,17 +274,20 @@ pub struct ObjectPicking {
     pub targets: Arc<Vec<Vec3>>,
     /// The pass or merged model `input` is, which the kept object replaces.
     pub target: crate::model::CleanTarget,
+    /// Its Plane Cut in the frame of `input` (project frame), if it was cut: the object is then
+    /// chosen among the pieces that stood on that table.
+    pub table: Option<KnownTable>,
 }
 
 /// Object, support and other colours of the Isolate Object preview.
 pub const LABEL_COLOURS: [[u8; 3]; 3] = [[120, 200, 110], [125, 130, 142], [215, 90, 80]];
 
 impl ObjectPicking {
-    pub fn new(input: PointCloud, generation: u64, target: crate::model::CleanTarget) -> Self {
+    pub fn new(input: PointCloud, generation: u64, target: crate::model::CleanTarget, table: Option<KnownTable>) -> Self {
         let stride = (input.len() / 200_000).max(1);
         let targets = input.points.iter().step_by(stride).map(|p| Vec3::from(p.position)).collect();
         let layer = Arc::new(crate::model::tinted_points(&input, LABEL_COLOURS[0]));
-        ObjectPicking { input: Arc::new(input), picks: Vec::new(), result: None, layer, generation, targets: Arc::new(targets), target }
+        ObjectPicking { input: Arc::new(input), picks: Vec::new(), result: None, layer, generation, targets: Arc::new(targets), target, table }
     }
 
     pub fn seeds(&self) -> Seeds {
@@ -260,10 +322,17 @@ impl ObjectPicking {
     }
 }
 
-/// Segments `cloud` with the user's seeds (the Isolate Object tool's job).
-pub fn segment_with_seeds(cloud: &PointCloud, seeds: &Seeds) -> Segmentation {
+/// Segments `cloud` with the user's seeds (the Isolate Object tool's job); with `table` (the
+/// cloud's Plane Cut, same frame) on the pieces that stood on it.
+pub fn segment_with_seeds(cloud: &PointCloud, seeds: &Seeds, table: Option<&KnownTable>) -> Segmentation {
     let seeds = (!seeds.positive.is_empty() || !seeds.negative.is_empty()).then_some(seeds);
-    scancraft_fusion::segment_cloud(cloud, &SegmentConfig::default(), seeds, None)
+    match table {
+        Some(t) => {
+            let points: Vec<Vec3> = cloud.points.iter().map(|p| Vec3::from(p.position)).collect();
+            scancraft_fusion::segment_on_table(&points, None, &SegmentConfig::default(), seeds, t)
+        }
+        None => scancraft_fusion::segment_cloud(cloud, &SegmentConfig::default(), seeds, None),
+    }
 }
 
 /// GPU points coloured by label with a fixed light baked in.
@@ -322,7 +391,7 @@ mod tests {
     #[test]
     fn isolation_drops_the_table_and_keeps_its_plane() {
         let points = scene();
-        let mask = segment(&points);
+        let mask = segment(&points, None);
         assert!(!mask.fallback);
         let table = points.iter().zip(&mask.object).filter(|((p, _), o)| **o && (p.x.abs() > 25.0 || p.y.abs() > 25.0)).count();
         assert_eq!(table, 0, "table points kept as object");
@@ -359,20 +428,20 @@ mod tests {
         assert!(all.support.is_none() && cached(&cache).is_none(), "the whole scene needs no isolation");
         // A few scattered points: no object to tell apart, so all are kept.
         let sparse: Vec<Oriented> = (0..50).map(|i| (Vec3::new(i as f32 * 37.0, 0.0, 0.0), Vec3::Z)).collect();
-        let mask = segment(&sparse);
+        let mask = segment(&sparse, None);
         assert!(mask.fallback && mask.kept == sparse.len());
     }
 
     #[test]
     fn picks_become_seeds_and_results_follow_them() {
         let cloud = PointCloud::from_points(scene().into_iter().map(|(p, n)| Point3D::new(p.to_array()).with_normal(n.to_array())).collect());
-        let mut picking = ObjectPicking::new(cloud, 1, crate::model::CleanTarget::Merged);
+        let mut picking = ObjectPicking::new(cloud, 1, crate::model::CleanTarget::Merged, None);
         picking.picks.push((Vec3::new(0.0, 0.0, 40.0), true));
         picking.picks.push((Vec3::new(90.0, 90.0, 0.0), false));
         let seeds = picking.seeds();
         assert_eq!((seeds.positive.len(), seeds.negative.len()), (1, 1));
         assert!(!picking.current());
-        let seg = segment_with_seeds(&picking.input, &seeds);
+        let seg = segment_with_seeds(&picking.input, &seeds, None);
         picking.set_result(Arc::new(seg), picking.picks.clone(), 2);
         assert!(picking.current());
         let object = picking.object().expect("object");
@@ -381,16 +450,46 @@ mod tests {
     }
 
     #[test]
+    fn a_cut_pass_is_isolated_on_its_table_and_keyed_by_its_cut() {
+        // The box of `scene` with the table cut away at 0.5 mm, and a flat 60 x 40 x 2 plate
+        // lying on the table beside it: on its own table the plate is a piece like any other.
+        let mut points: Vec<Oriented> = scene().into_iter().filter(|(p, _)| p.z >= 0.5).collect();
+        for i in 0..=120 {
+            for j in 0..=80 {
+                points.push((Vec3::new(30.0 + i as f32 * 0.5, -20.0 + j as f32 * 0.5, 2.0), Vec3::Z));
+            }
+        }
+        let table = KnownTable { plane: scancraft_fusion::SupportPlane { point: Vec3::ZERO, normal: Vec3::Z }, margin_mm: 0.5, centre: Vec3::ZERO };
+        let cut = cache_after_cut(Some(table));
+        let mask = mask_for(&cut, &points);
+        assert!(!mask.fallback);
+        let on_box = points.iter().zip(&mask.object).filter(|((p, _), o)| **o && p.x.abs() <= 21.0).count();
+        assert!(on_box > 5000 && mask.kept == on_box, "the box nearest the centre is kept: {on_box} of {}", mask.kept);
+        assert!(mask.support.is_some_and(|s| s.normal.dot(Vec3::Z) > 0.999 && s.distance(Vec3::ZERO).abs() < 1e-4));
+        // The same surfels uncut have another key: the cut is part of what a mask is made for.
+        let uncut = new_cache();
+        let other = mask_for(&uncut, &points);
+        assert_ne!(other.key, mask.key);
+        assert!(Arc::ptr_eq(&mask_for(&cut, &points), &mask), "cached for the cut");
+        // A seed on the plate picks it.
+        let cloud = PointCloud::from_points(points.iter().map(|(p, n)| Point3D::new(p.to_array()).with_normal(n.to_array())).collect());
+        let seeds = Seeds { positive: vec![Vec3::new(60.0, 0.0, 2.0)], negative: Vec::new() };
+        let seg = segment_with_seeds(&cloud, &seeds, Some(&table));
+        let plate = seg.select(&cloud.points, SegmentLabel::Object);
+        assert!(plate.len() > 9000 && plate.iter().all(|p| p.position[0] >= 29.0), "{}", plate.len());
+    }
+
+    #[test]
     fn a_result_for_other_picks_of_the_same_count_is_stale() {
         let cloud = PointCloud::from_points(scene().into_iter().map(|(p, n)| Point3D::new(p.to_array()).with_normal(n.to_array())).collect());
-        let mut picking = ObjectPicking::new(cloud, 1, crate::model::CleanTarget::Merged);
+        let mut picking = ObjectPicking::new(cloud, 1, crate::model::CleanTarget::Merged, None);
         let (a, b, c, d) = (Vec3::new(0.0, 0.0, 40.0), Vec3::new(90.0, 90.0, 0.0), Vec3::new(-90.0, 90.0, 0.0), Vec3::new(90.0, -90.0, 0.0));
         picking.picks = vec![(a, true), (b, false), (c, false)];
         let made_for = picking.picks.clone();
         // While that segmentation runs, A is removed and D added: three picks again.
         picking.picks.remove(0);
         picking.picks.push((d, false));
-        let seg = segment_with_seeds(&picking.input, &picking.seeds());
+        let seg = segment_with_seeds(&picking.input, &picking.seeds(), None);
         picking.set_result(Arc::new(seg), made_for, 2);
         assert!(!picking.current(), "a result for [A, B, C] is not current for [B, C, D]");
     }
