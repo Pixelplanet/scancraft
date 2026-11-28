@@ -92,15 +92,15 @@ impl ScanCraft {
                 app.close_tool();
             }
         }
-        // Plane Cut: the arrow keys move the plane (Shift: 1 mm steps).
+        // Plane Cut: the Up and Down arrow keys move the plane up and down (Shift: 1 mm steps).
         if app.tool == Some(crate::model::Tool::PlaneCut) && app.plane_cut.is_some() {
             let (up, down, shift) = ctx.input(|i| (i.key_pressed(egui::Key::ArrowUp), i.key_pressed(egui::Key::ArrowDown), i.modifiers.shift));
             let step = if shift { 1.0 } else { 0.1 };
             if up {
-                app.nudge_plane(step);
+                app.raise_plane(step);
             }
             if down {
-                app.nudge_plane(-step);
+                app.raise_plane(-step);
             }
         }
     }

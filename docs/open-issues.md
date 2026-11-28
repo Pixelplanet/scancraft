@@ -546,6 +546,38 @@ Results: `E:\Claude\eval\synth\results.txt` (app isolation), `E:\Claude\eval\syn
 - Images: `img\perforated_grille__overview.png`, `img\relief_fine__overview.png`,
   `img\box_edges__overview_tilted.png`, `img\flat_vents__slot-6.png` (table inside the slot).
 
+**What Plane Cut fixes (2026-11-28, branch `agent/clean-plane`; tool and rules in
+[architecture/clean-step.md](architecture/clean-step.md) §3).** The table is cut by a plane the
+user sees and can move, the cut is kept with the pass, and isolation then chooses among the
+pieces that stood on that table: a plate lying flat may be the object, objects standing on the
+table never join it, so the choice no longer depends on where the clutter stands. Passes as
+imported (`synth_plane_cut`, `E:\Claude\eval\clean-plane\synth-final\results.txt`), part points
+kept (of all part points), then table and clutter points kept:
+
+| Pass | Import isolation | Old Remove Plane + isolation | Plane Cut 0.5 mm + isolation |
+| --- | --- | --- | --- |
+| `perforated_grille` top / bottom | 0 of 27 446 / 27 506, 5 648 / 5 641 | 0, 4 099 / 4 106 | 25 844 / 25 918, 0 |
+| `relief_fine` | 0 of 72 215, 14 434 (the can) | 0, 12 582 | 71 043, 0 |
+| `plate_screws_bosses_ribs` top / bottom | 0 of 32 476, 5 719 / 42 621 of 42 641, 11 574 | 0, 4 255 / 0, 5 082 | 32 376 / 42 032, 0 |
+| `flat_vents` top / bottom | everything (84 500 / 84 969 table) | 0, 4 765 / 4 920 | 46 804 / 48 312, 0 |
+| `flat_markers` | everything (76 957 table) | 0, 4 989 | 36 008, 0 |
+| `box_edges` upright / turned over | 34 999 / 33 805, 9 465 / 9 236 | 33 579 / 33 001, 7 474 / 7 049 | 34 768 / 33 703, 0 |
+| `cylinder_r15_markers` | 21 095, 8 865 | 20 952, 7 344 | 21 034, 0 |
+| `cup_rim_partial` | 63 048, 941 | 61 366, 0 | 62 486, 0 |
+| `shell_on_rim` | 66 179, 10 915 | 63 756, 8 339 | 65 414, 0 |
+| grille, marker block 4 mm nearer (1.8 mm from the plate) | 27 159, 12 880 (block joined) | 0, 4 099 | 25 628, 0 |
+| real S3 inside scan (no labels: points kept) | 335 321 | – | 333 953 (99.6 % of the import's object) |
+
+All 16 checked passes pass (part >= 98 % of the part above margin + 0.1 mm, no clutter piece,
+the same choice at 0.3 / 0.5 / 1.0 mm and with the block moved 4 mm either way, table fit within
+0.006 mm and 0.02°); every other pass with a table also keeps only the part. The part points
+missing are the lowest rows within the margin (0.3-5.8 %). Make Solid (pieces / genus):
+`box_edges` 5 / 11 -> 1 / 0, `flat_vents` 5 / 75 -> 1 / 5, `perforated_grille` 1 / 0 -> 1 / 141,
+`cylinder_r15_markers` 5 / 3 -> 1 / 0, all as the truth. Still open: the table pieces at the
+contact and the plate under the ball come from the automatic isolation of passes that were not
+cut (§2.6, item 1); a scan with no table whose base is a plate (`ball_r15_marker_holes`) has the
+plate taken as the table.
+
 **Mesher failures to work on, ranked (label isolation, `truth_iso\`).**
 
 1. **Sticker sites with an empty halo (S2's pattern) are left partly open by Reconstruct.** It
@@ -618,49 +650,43 @@ merge's resampling to the preparation (it removes 3-15 % of what it receives); t
 were never measured; the hole probes could not see caps; "pass offset handled" ignored a shared
 bias.
 
-**Follow-up (2026-11-28, branch `agent/clean-plane`): Plane Cut in the Clean stage.** The
-automatic Remove Plane became **Plane Cut**: a plane that starts on the table found in the shown
-passes (`scancraft_fusion::find_table`, which also takes the lowest flat surface when the largest
-plane is the top of a flat part), can be moved, tilted, flipped or snapped to a clicked flat
-spot, shows what it deletes in red (GPU tint, amber for what is kept within 1 mm above the
-margin) and deletes everything up to 0.5 mm above it (margin 0-3 mm). The cut is kept with each
-pass (pass frame, saved in the project file) and Isolate Object then runs on the pieces that stood
-on that table (`segment_on_table`: pieces are points linked within 1.5 mm, a plate lying flat may
-be the object, the largest piece near the scan's centre wins, pieces standing on the table are
-never joined to it). It runs right after the cut by default, as its own undo step, with Choose
-Object in the toast. Headless check on library calls, passes as imported
-(`crates/scancraft-synth/examples/synth_plane_cut.rs`, `E:\Claude\eval\plane-cut\results.txt`),
-part points kept (of all) and table + clutter points kept:
+**Follow-up (2026-11-28, branch `agent/clean-plane`): Plane Cut in the Clean stage**, the
+numbers are under problem 1 above, the tool in [architecture/clean-step.md](architecture/clean-step.md).
+A review of the first version found and fixed: the table normal turned down on a turntable with
+the desk and its wall in view (Apply deleted the part); a disc or board under the object lost to
+the table below it (it stayed attached to the object); pieces of one part split by a scan gap were
+never joined when one dipped within 1 mm of the cut (S3 kept 191 647 of 335 321 points, "not
+sure"); a flipped, tilted or grid cut was saved as the pass's table (Merge then kept the whole
+table); the card went stale when passes were shown or hidden (count, "different tables" warning,
+Apply check) and stuck on "Finding the table…" after Find Table with nothing shown; Flip gave
+the wrong directions and the Up key moved a flipped plane down; the arrow sat over the part and
+took orbit drags; a failed pick turned Pick Surface off; Choose Object undid the isolation before
+refusing; "Tilt X" / "Tilt Y" were not the X and Y axes.
 
-| Pass | Import isolation today | Old Remove Plane + isolation | Plane Cut 0.5 mm + isolation |
-| --- | --- | --- | --- |
-| `perforated_grille` top | 0 of 27 446, 5 648 clutter | 0, 4 099 | 25 844 (1 602 part points within the margin go), 0 |
-| `perforated_grille` bottom | 0 of 27 506, 5 641 | 0, 4 106 | 25 918, 0 |
-| `relief_fine` | 0 of 72 215, 14 434 | 0, 12 582 | 71 043, 0 |
-| `plate_screws_bosses_ribs` top | 0 of 32 476, 5 719 | 0, 4 255 | 32 376, 0 |
-| `plate_screws_bosses_ribs` bottom | 42 621 of 42 641, 11 574 | 0, 5 082 | 42 032, 0 |
-| `flat_vents` top / bottom | everything (84 500 / 84 969 table) | 0, 4 765 / 4 920 | 46 804 / 48 312, 0 |
-| `flat_markers` | everything (76 957 table) | 0, 4 989 | 36 008, 0 |
-| `box_edges` upright / turned over | 34 999 / 33 805, 9 465 / 9 236 | 33 579 / 33 001, 7 474 / 7 049 | 34 768 / 33 703, 0 |
-| `cup_rim_partial` | 63 048, 941 | 61 366, 0 | 62 472, 0 |
-| `shell_on_rim` | 66 179, 10 915 | 63 756, 8 339 | 65 404, 0 |
-| `perforated_grille`, block 4 mm nearer (1.8 mm from the plate) | 27 159, 12 880 (joined) | 0, 4 099 | 25 628, 0 |
+### 2.6 The Clean step: what is still open (audit 2026-11-28)
 
-All 16 checked passes meet the criteria (part >= 98 % of the part above margin + 0.1 mm, table
-and clutter <= 0.2 % with no clutter piece, the same choice at 0.3 / 0.5 / 1.0 mm and with the
-block moved 4 mm either way, table fit within 0.006 mm and 0.02° where the pass has no depth
-bias; a pass scanned 0.05-0.15 mm too deep has its table found that much lower). Every other pass
-with a table also keeps only the part (domes, balls, cylinders, saddle, fins, the shell's inside
-pass). Make Solid with all passes at their true poses (pieces / genus): `box_edges` 5 / 11 -> 1 / 0
-(truth 1 / 0), `flat_vents` 5 / 75 -> 1 / 5 (truth 1 / 5), `perforated_grille` (nothing) -> 1 / 141
-(truth 1 / 141), `cylinder_r15_markers` 5 / 3 -> 1 / 0, `saddle_markers` 3 / 1 -> 1 / 0,
-`shell_on_rim` 3 / 2 -> 1 / 2. Cut and isolation take 0.04-0.23 s per pass. Not handled: a scan
-without a table whose base is a plate (`ball_r15_marker_holes`): the plate is taken as the table
-and the red tint shows it would be deleted (the user moves the plane or does not apply the cut);
-a pass without any table starts at the grid and only loses its lowest 0.5 mm. The import
-isolation (`segment_object`) is unchanged; a later step could use the same "flat on the table"
-rule there. Not yet seen on screen: the plane, its handles and the tint (no GUI runs while the
-scanner was in use).
+From the read-only Clean audit (`E:\Claude\eval\clean-plane\audit\`); details, numbers and the
+order to build in: [architecture/clean-step.md](architecture/clean-step.md) §4.
+
+1. **Automatic isolation cuts passes that are already clean** (high). `mask_for` segments every
+   pass not cut by Plane Cut again at Align, Merge and Make Solid: on passes holding only the
+   part it keeps 12.6 % of `thin_fins`, 16.8 % of `plate_screws_bosses_ribs` pass 2, 22-23 % of
+   `ball_r15`, 42.9 % of `grazing_cylinder_r30`, 74 % of `dome_density_steps`, 85.7 % of
+   `dome_r60_noise_010`. Fix: the object choice of any Clean tool is final for that pass, and the
+   automatic mask of the others is shown in Clean before Merge uses it (P1).
+2. **Only Plane Cut and Isolate Object show what they delete** (medium). Remove Outliers, Crop
+   Box and Downsample apply blind; the Crop box is not drawn (P0, P8).
+3. **Remove Outliers damages edges** (medium): 7.6-11.1 % of part points, 85-99 % of rim and edge
+   points, but 3-16 % of the strays. Default to the merge's 12 / 3 σ with a preview (P8).
+4. **Laser strays are only filtered on the merged model** (medium), where Reconstruct keeps 96 %.
+   Per pass, Make Solid's `drop_behind_strays` finds 94 % (plate) and 79 % (shell) for 0.8 % and
+   1.5 % of part points (P4).
+5. **Misregistered overlaps go into Merge unseen** (medium): a per-pass offset map measures the
+   synthetic offset (-0.126 mm) and tilt (0.240°) well; nothing shows or fixes them before Merge
+   (P5).
+6. **Plane Cut limits** (low): with the desk larger than the turntable top the plane starts on the
+   desk; a plate part carrying something more than 10 mm tall is taken as a board; the plane's
+   position is not on the undo stack; nothing of the tool has been seen on screen yet.
 
 ## 3. Found by the user in the app
 

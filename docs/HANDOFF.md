@@ -10,6 +10,24 @@ The public repository starts from one squashed commit; the commit-by-commit hist
 
 ## 1. Where things stand
 
+**Update 2026-11-28, evening (branch `agent/clean-plane`, not merged): Plane Cut in the Clean
+stage, reviewed.** Remove Plane is replaced by **Plane Cut**: a plane that starts on the table found
+in the shown passes (`scancraft_fusion::find_table`), shown with what it deletes in red, moved with
+an arrow at the plane's corner, tilted with two rings marked X and Y, flipped or put on a clicked
+flat spot, and deleting up to a 0.5 mm margin above it. Isolate Object then chooses among the
+pieces that stood on that table (`segment_on_table`), and the cut is saved with the pass when the
+plane is a table, so Merge, Align and Make Solid use the same choice. On the synthetic scenes all
+16 checked passes keep the part with no table or clutter (the grille, `relief_fine`, the plates and
+`flat_*` kept 0 % or everything before); on the real S3 scan it keeps 99.6 % of the import
+isolation's object. The review fixes cover turntables (normal turned down, disc under the object),
+parts split by a scan gap, non-table cuts saved as the table, the card going stale when passes are
+shown or hidden, Flip wording and keys, the arrow over the part, Pick Surface and Choose Object.
+**Not seen on screen yet** (no GUI while the scanner was in use): open Plane Cut on a real
+turntable scan and check the arrow, rings, tint and counts. What the Clean step is for, its tools
+and the ranked list of what to build next (first: stop the automatic isolation from cutting
+passes the user already cleaned): [architecture/clean-step.md](architecture/clean-step.md);
+numbers in [open-issues.md](open-issues.md) §2.5 problem 1 and §2.6.
+
 **Update 2026-11-28, later (branch `agent/integration`, merged into `main`): review fixes of the capture records.**
 No recording is written over or deleted without asking any more: a new recording never replaces
 a file with data and a pass folder left by a crash keeps its id; Continue Pass waits for the

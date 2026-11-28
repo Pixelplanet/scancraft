@@ -551,10 +551,11 @@ pub enum JobResult {
     Isolated { segmentation: Arc<scancraft_fusion::Segmentation>, picks: crate::isolation::Picks },
     /// Plane Cut found where its plane starts.
     PlaneCutReady(Box<crate::plane_cut::PlaneStart>),
-    /// Plane Cut's result: each cut target's surface (own frame) and the cut (own frame), then
+    /// Plane Cut's result: each cut target's surface (own frame) and the table the cut left
+    /// (own frame; `None` when the plane was no table), then
     /// the object Isolate Object kept of each (the second undo step), and the target the toast's
     /// Choose Object reopens (one target shown).
-    PlaneCut { cut: Vec<(CleanTarget, PointCloud, scancraft_fusion::KnownTable)>, isolated: Vec<(CleanTarget, PointCloud)>, message: String, choose: Option<CleanTarget> },
+    PlaneCut { cut: Vec<(CleanTarget, PointCloud, Option<scancraft_fusion::KnownTable>)>, isolated: Vec<(CleanTarget, PointCloud)>, message: String, choose: Option<CleanTarget> },
     /// Initial single-keyframe SAM 2.1 mask (preview + score) before propagating across all keyframes.
     AiPrompted {
         pass: u32,

@@ -507,3 +507,15 @@ laser model are not built.
   pieces that stood on that table (`segment_on_table`) as a second undo step, Choose Object in the
   toast. Headless check `crates/scancraft-synth/examples/synth_plane_cut.rs`: all 16 checked passes
   keep the part with no clutter (open-issues §2.5 follow-up). GUI not opened yet.
+- 2026-11-28 (branch `agent/clean-plane`, review fixes) — `find_table` keeps the up hint's side
+  (else the side with more points over the plane), counts points below only under the plane
+  unless the plane is curved, and keeps a board or turntable top when something 10 mm tall stands
+  on it; after the cut only pieces with points at the cut stand on the table, other fragments
+  join within 2 mm (S3: 191 647 -> 333 953 of 335 321). A cut is saved as the pass's table only
+  when it is one (not flipped, tilted, moved down or at the grid). The card follows the shown
+  passes (table searched again, a placed plane kept), Flip-aware messages, Up/Down keys move the
+  plane up/down, arrow at the quad corner nearest the camera, rings labelled with their axis,
+  Tilt X/Y from the world axes, Pick Surface stays on after a miss, Choose Object checks what is
+  shown before it undoes. `synth_plane_cut --real <ply>`. New `docs/architecture/clean-step.md`
+  (Clean tools, Plane Cut rules, ranked audit proposals), open-issues §2.6. Workspace 594 tests.
+  GUI still not opened.

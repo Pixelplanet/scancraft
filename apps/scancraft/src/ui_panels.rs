@@ -1059,7 +1059,8 @@ fn plane_cut_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     let busy = app.busy.is_some();
     let Some(state) = app.plane_cut.as_ref() else {
         ui.add_space(t.space_4);
-        kit::status_line(ui, "Finding the table…", t.text_dim);
+        let text = if busy || app.clean_len() > 0 { "Finding the table…" } else { "Nothing shown: show the passes to work on" };
+        kit::status_line(ui, text, t.text_dim);
         return;
     };
     let source = state.source;
@@ -1067,7 +1068,8 @@ fn plane_cut_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
         (crate::plane_cut::PlaneSource::Table | crate::plane_cut::PlaneSource::Lowest, Some(rms)) => format!("{} ({rms:.2} mm RMS)", source.label()),
         _ => source.label().to_string(),
     };
-    let (mut offset, mut tilt_u, mut tilt_v, mut flipped, mut picking) = (state.offset_mm, state.tilt_u_deg, state.tilt_v_deg, state.flipped, state.picking);
+    let (mut offset, mut tilt_x, mut tilt_y, mut flipped, mut picking) = (state.offset_mm, state.tilt_x_deg, state.tilt_y_deg, state.flipped, state.picking);
+    let (edge_x, edge_y) = (crate::plane_cut::Basis::axis_name(state.base.u), crate::plane_cut::Basis::axis_name(state.base.v));
     let different = state.different_tables();
     kit::row(ui, "Start", |ui| kit::value_text(ui, &start, false));
     let why_busy = "Another operation is running";
@@ -1078,11 +1080,11 @@ fn plane_cut_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     ui.add_enabled_ui(!busy, |ui| {
         kit::checkbox(ui, "Pick surface in the view", &mut picking).on_hover_text("Click a flat spot in the view to put the plane on it").on_disabled_hover_text(why_busy);
     });
-    let offset_tip = "Moves the plane along its normal; + deletes more. Arrow keys 0.1 mm, Shift 1 mm";
+    let offset_tip = "Moves the plane along the arrow; + deletes more. Up and Down arrow keys move it 0.1 mm, with Shift 1 mm";
     kit::row(ui, "Offset", |ui| ui.add(egui::DragValue::new(&mut offset).speed(0.05).range(-OFFSET_LIMIT_MM..=OFFSET_LIMIT_MM).fixed_decimals(2).suffix(" mm"))).on_hover_text(offset_tip);
-    let tilt_tip = "Turns the plane about its own axes";
-    kit::row(ui, "Tilt X", |ui| ui.add(egui::DragValue::new(&mut tilt_u).speed(0.05).range(-TILT_LIMIT_DEG..=TILT_LIMIT_DEG).fixed_decimals(2).suffix(" °"))).on_hover_text(tilt_tip);
-    kit::row(ui, "Tilt Y", |ui| ui.add(egui::DragValue::new(&mut tilt_v).speed(0.05).range(-TILT_LIMIT_DEG..=TILT_LIMIT_DEG).fixed_decimals(2).suffix(" °"))).on_hover_text(tilt_tip);
+    let tilt = |edge: &str| format!("Raises the plane's +{edge} edge, where the ring marked {edge} is");
+    kit::row(ui, &format!("Tilt {edge_x}"), |ui| ui.add(egui::DragValue::new(&mut tilt_x).speed(0.05).range(-TILT_LIMIT_DEG..=TILT_LIMIT_DEG).fixed_decimals(2).suffix(" °"))).on_hover_text(tilt(&edge_x));
+    kit::row(ui, &format!("Tilt {edge_y}"), |ui| ui.add(egui::DragValue::new(&mut tilt_y).speed(0.05).range(-TILT_LIMIT_DEG..=TILT_LIMIT_DEG).fixed_decimals(2).suffix(" °"))).on_hover_text(tilt(&edge_y));
     let margin_before = app.settings.plane_margin_mm;
     kit::slider_row(ui, "Margin", &mut app.settings.plane_margin_mm, 0.0..=3.0, 1, "mm").on_hover_text("Also deletes this much above the plane, so what stood on the table comes apart from it");
     kit::checkbox(ui, "Flip", &mut flipped).on_hover_text("Delete what is above the plane instead");
@@ -1092,8 +1094,8 @@ fn plane_cut_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
         if flipped != s.flipped {
             s.flip();
             changed = true;
-        } else if offset != s.offset_mm || tilt_u != s.tilt_u_deg || tilt_v != s.tilt_v_deg {
-            (s.offset_mm, s.tilt_u_deg, s.tilt_v_deg) = (offset, tilt_u, tilt_v);
+        } else if offset != s.offset_mm || tilt_x != s.tilt_x_deg || tilt_y != s.tilt_y_deg {
+            (s.offset_mm, s.tilt_x_deg, s.tilt_y_deg) = (offset, tilt_x, tilt_y);
             changed = true;
         }
         s.picking = picking && !busy;

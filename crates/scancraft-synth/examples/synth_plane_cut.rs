@@ -3,7 +3,11 @@
 //!
 //! ```text
 //! cargo run --release -p scancraft-synth --example synth_plane_cut -- <data dir> <out dir> [filter] [--solid] [--margins 0.3,0.5,1.0] [--no-shift]
+//! cargo run --release -p scancraft-synth --example synth_plane_cut -- --real <scan.ply>...
 //! ```
+//!
+//! `--real` runs Before A and After (0.5 mm) on real scans (PLY with normals, no labels) and
+//! prints the points each keeps and how much of Before A's object After keeps.
 //!
 //! For every pass with a table (and, for reference, every other pass) it reports three ways of
 //! cleaning, all as the app runs them on an imported, unplaced pass (`app_pipeline.rs`):
@@ -42,6 +46,12 @@ const SCENES_WITH_TABLE_CHECKED: [&str; 8] = ["perforated_grille", "relief_fine"
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--real") {
+        for path in args.iter().filter(|a| !a.starts_with("--")) {
+            real_scan(Path::new(path));
+        }
+        return;
+    }
     let positional: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
     let (Some(data), Some(out)) = (positional.first(), positional.get(1)) else {
         eprintln!("usage: synth_plane_cut <data dir> <out dir> [filter] [--solid] [--margins 0.3,0.5,1.0] [--no-shift]");
@@ -443,4 +453,28 @@ fn verdicts(rows: &[Value], margins: &[f32]) -> String {
     }
     s.push_str(&format!("  {ok} of {all} passes pass\n"));
     s
+}
+
+/// `--real`: Before A and After (0.5 mm) on a real scan, against each other.
+fn real_scan(path: &Path) {
+    let cloud = match scancraft_io::load_ply(path) {
+        Ok((c, _)) => c,
+        Err(e) => {
+            eprintln!("{}: {e}", path.display());
+            return;
+        }
+    };
+    let points = &cloud.points;
+    let before = app_pipeline::isolate(points);
+    let cut = app_pipeline::plane_cut(points, 0.5);
+    let (after, sure) = app_pipeline::isolate_after_cut(points, &cut);
+    let both = before.object.iter().zip(&after.object).filter(|(a, b)| **a && **b).count();
+    let removed = cut.kept.iter().filter(|k| !**k).count();
+    println!("{}: {} points", path.display(), points.len());
+    println!("    Before A        kept {:>8} (fallback {})", before.kept, before.fallback);
+    match cut.fit {
+        Some(f) => println!("    Plane Cut       {:?} normal {:.4} {:.4} {:.4}, {} inliers, {:.3} mm RMS: deletes {removed}", f.source, f.plane.normal.x, f.plane.normal.y, f.plane.normal.z, f.inliers, f.rms_mm),
+        None => println!("    Plane Cut       grid (no table): deletes {removed}"),
+    }
+    println!("    After 0.5 mm    kept {:>8} (fallback {}, margin {sure:.2}); of Before A's object {both} ({:.1} %)", after.kept, after.fallback, 100.0 * both as f64 / before.kept.max(1) as f64);
 }

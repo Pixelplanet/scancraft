@@ -269,8 +269,10 @@ allows). `perforated_grille` is also scanned in memory with its marker block 4 m
 with a table of `perforated_grille`, `relief_fine`, `flat_vents`, `plate_screws_bosses_ribs`,
 `box_edges`, `flat_markers`, `cup_rim_partial`, `shell_on_rim` and the shifted grille: part kept
 >= 98 % of the part above margin + 0.1 mm, table and clutter <= 0.2 % with no clutter piece, the
-same choice for every margin, table fit within 0.05 mm and 0.1°. Results 2026-11-28:
-`E:\Claude\eval\plane-cut\results.txt` (all 16 passes pass; `docs/open-issues.md` §2.5).
+same choice for every margin, table fit within 0.05 mm and 0.1°. Results 2026-11-28 (after the
+review fixes): `E:\Claude\eval\clean-plane\synth-final\results.txt` (all 16 passes pass;
+`docs/open-issues.md` §2.5). `--real <scan.ply>...` runs the import isolation and Plane Cut on
+real scans (no labels) and prints what each keeps (S3: 335 321 and 333 953 points).
 
 ## Findings (2026-11-28, second run)
 

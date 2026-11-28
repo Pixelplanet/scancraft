@@ -250,8 +250,11 @@ pub fn footprint_centre(plane: &SupportPlane, points: impl Iterator<Item = Vec3>
 
 /// Points this far below a table plane count against it being a table...
 const BELOW_TABLE_MM: f32 = 2.0;
-/// ...at most this share of the points may lie that far below...
+/// ...at most this share of the points may lie that far below (more only beside a flat plane,
+/// within `FLAT_RMS_MM` of it, with at most `MAX_UNDER_TABLE` under it)...
 const MAX_BELOW_TABLE: f32 = 0.25;
+const FLAT_RMS_MM: f32 = 0.3;
+const MAX_UNDER_TABLE: f32 = 0.05;
 /// ...at least this share of the search sample must be on it...
 const MIN_TABLE_SHARE: f32 = 0.10;
 /// ...and at least this share of the points must stand more than 2 mm above it.
@@ -271,11 +274,13 @@ const DENSE_POINTS: usize = 400_000;
 /// Finds the table (or turntable) a scan stands on: step 1 of [`segment_object`] made public,
 /// plus "the lowest dominant plane". The largest plane is searched for; with `up_hint` planes
 /// facing it are preferred unless one twice as large faces elsewhere. When a flat surface lies
-/// more than 1.5 mm below that plane and reaches under it, the plane was the top of a flat part
-/// lying on the table, and the lowest such surface is taken. `None` when the plane is no table:
-/// too small, much of the scan below it, nothing standing on it, or covered by what is above it
-/// (a face of an object scanned without its table). The normal points to the side holding more
-/// points.
+/// more than 1.5 mm below that plane and reaches under it, and nothing tall (10 mm) stands on
+/// the plane, the plane was the top of a flat part lying on the table, and the lowest such
+/// surface is taken; with something standing on it the plane is a board or a turntable and
+/// stays. `None` when the plane is no table: too small, much of the scan below it (under its own
+/// footprint), nothing standing on it, or covered by what is above it (a face of an object
+/// scanned without its table). The normal points along `up_hint` when the plane faces it, else
+/// to the side holding more points over the plane.
 pub fn find_table(points: &[Vec3], normals: Option<&[Vec3]>, cfg: &SegmentConfig, up_hint: Option<Vec3>) -> Option<TableFit> {
     let normals = normals.filter(|n| n.len() == points.len());
     let picked = subsample(points, cfg.plane_sample_mm);
@@ -309,16 +314,36 @@ pub fn find_table(points: &[Vec3], normals: Option<&[Vec3]>, cfg: &SegmentConfig
     let dense: Vec<(Vec3, Vec3)> = (0..points.len()).step_by(stride).filter(|&i| usable(points[i])).map(|i| (points[i], normals.map_or(Vec3::ZERO, |n| n[i]))).collect();
     let on = |plane: &Plane| on_plane(&dense, *plane);
     let mut plane = refine_facing(&dense, refine_plane(&sample, found.plane, &[2.0, 1.5, 1.2]).unwrap_or(found.plane));
-    let off = |plane: &Plane, side: f32| dense.iter().filter(|(p, _)| plane.distance(*p) * side > 5.0).count();
-    if off(&plane, -1.0) > off(&plane, 1.0) {
+    // Which side is up: the hint's when the plane faces it, else the side holding more points
+    // over the plane's own footprint (a desk or a turntable wall beside the plane says nothing
+    // about what stands on it).
+    let toward_up = up_hint.and_then(|u| u.try_normalize()).filter(|u| plane.normal.dot(*u).abs() >= cfg.min_up);
+    let flip = match toward_up {
+        Some(u) => plane.normal.dot(u) < 0.0,
+        None => {
+            let footprint = Footprint::new(&plane, on(&plane), cfg.silhouette_cell_mm);
+            let over = |side: f32, inside: bool| dense.iter().filter(|(p, _)| plane.distance(*p) * side > 5.0 && (!inside || footprint.covers_inside(*p, 2))).count();
+            let (above, below) = (over(1.0, true), over(-1.0, true));
+            if above + below >= (dense.len() / 100).max(50) { below > above } else { over(-1.0, false) > over(1.0, false) }
+        }
+    };
+    if flip {
         plane = Plane { normal: -plane.normal, d: -plane.d };
     }
 
     // The lowest dominant plane: a flat surface well below the one found, holding a fair share
     // of its inliers and reaching under its middle (a table round a part, not a slab beside it).
+    // Not when something tall stands on the plane found: then it is a board or a turntable under
+    // the object, not a flat part lying on the table.
     let mut source = TableSource::Table;
     let first: Vec<Vec3> = on(&plane).collect();
-    if let Some(middle) = (!first.is_empty()).then(|| first.iter().sum::<Vec3>() / first.len() as f32) {
+    let first_footprint = Footprint::new(&plane, first.iter().copied(), cfg.silhouette_cell_mm);
+    let standing = dense.iter().filter(|(p, _)| plane.distance(*p) > STANDING_MM && first_footprint.covers_inside(*p, 1)).count();
+    let supports = standing >= STANDING_MIN_POINTS && standing as f32 >= STANDING_SHARE * first.len() as f32;
+    if supports {
+        log::debug!("find_table: {standing} points stand on the plane found: it is the support");
+    }
+    if let Some(middle) = (!first.is_empty() && !supports).then(|| first.iter().sum::<Vec3>() / first.len() as f32) {
         let bin = 0.5f32;
         let bins = (LOWER_DEPTH_MM / bin) as usize;
         let mut histogram = vec![0usize; bins];
@@ -358,13 +383,21 @@ pub fn find_table(points: &[Vec3], normals: Option<&[Vec3]>, cfg: &SegmentConfig
         }
     }
 
-    // Is it a table?
+    // Is it a table? Much of the scan below it says no, unless the plane is flat and those
+    // points lie beside it, not under it: the desk round a turntable and the turntable's side
+    // wall are below its top, too. (A curved surface's best plane is not flat: its 1 mm band
+    // holds points spread across it.)
     let n = dense.len().max(1) as f32;
+    let near: Vec<Vec3> = on(&plane).collect();
+    let rms = if near.is_empty() { 0.0 } else { (near.iter().map(|p| plane.distance(*p).powi(2)).sum::<f32>() / near.len() as f32).sqrt() };
+    let footprint = Footprint::new(&plane, near.iter().copied(), cfg.silhouette_cell_mm);
     let below = dense.iter().filter(|(p, _)| plane.distance(*p) < -BELOW_TABLE_MM).count();
+    let under = dense.iter().filter(|(p, _)| plane.distance(*p) < -BELOW_TABLE_MM && footprint.covers_inside(*p, 2)).count();
+    let below_ok = below as f32 <= MAX_BELOW_TABLE * n || (rms <= FLAT_RMS_MM && under as f32 <= MAX_UNDER_TABLE * n);
     let above = dense.iter().filter(|(p, _)| plane.distance(*p) > BELOW_TABLE_MM).count();
     let on_sample = sample.iter().filter(|p| plane.abs_distance(**p) <= cfg.ransac_inlier_mm).count();
-    if (on_sample as f32) < MIN_TABLE_SHARE * sample.len() as f32 || below as f32 > MAX_BELOW_TABLE * n || (above as f32) < MIN_ABOVE_TABLE * n {
-        log::debug!("find_table: no table ({on_sample} of {} sample points on the plane, {below} below, {above} above)", sample.len());
+    if (on_sample as f32) < MIN_TABLE_SHARE * sample.len() as f32 || !below_ok || (above as f32) < MIN_ABOVE_TABLE * n {
+        log::debug!("find_table: no table ({on_sample} of {} sample points on the plane, {below} below ({under} under it), {above} above, {rms:.2} mm RMS)", sample.len());
         return None;
     }
     // A table reaches beyond what stands on it.
@@ -380,10 +413,44 @@ pub fn find_table(points: &[Vec3], normals: Option<&[Vec3]>, cfg: &SegmentConfig
         return None;
     }
 
-    let near: Vec<Vec3> = on(&plane).collect();
     let centre = if near.is_empty() { -plane.normal * plane.d } else { near.iter().sum::<Vec3>() / near.len() as f32 };
-    let rms = if near.is_empty() { 0.0 } else { (near.iter().map(|p| plane.distance(*p).powi(2)).sum::<f32>() / near.len() as f32).sqrt() };
     Some(TableFit { plane: SupportPlane { point: centre - plane.normal * plane.distance(centre), normal: plane.normal }, inliers: near.len(), source, rms_mm: rms })
+}
+
+/// What stands more than this above a plane...
+const STANDING_MM: f32 = 10.0;
+/// ...over its footprint, at least this many points and this share of the plane's inliers, makes
+/// the plane a support (a board, a turntable) rather than the top of a flat part.
+const STANDING_MIN_POINTS: usize = 200;
+const STANDING_SHARE: f32 = 0.05;
+
+/// The cells a plane's inliers cover (grown by one cell, enclosed regions filled: what stands on
+/// the plane hides part of it), seen along its normal.
+struct Footprint {
+    u: Vec3,
+    v: Vec3,
+    cell: f32,
+    cells: HashSet<[i32; 2]>,
+}
+
+impl Footprint {
+    fn new(plane: &Plane, inliers: impl Iterator<Item = Vec3>, cell: f32) -> Self {
+        let u = plane.normal.any_orthonormal_vector();
+        let v = plane.normal.cross(u);
+        let mut f = Footprint { u, v, cell, cells: HashSet::new() };
+        f.cells = filled_silhouette(inliers.map(|p| f.key(p)).collect());
+        f
+    }
+
+    fn key(&self, p: Vec3) -> [i32; 2] {
+        [(self.u.dot(p) / self.cell).floor() as i32, (self.v.dot(p) / self.cell).floor() as i32]
+    }
+
+    /// Over the footprint at least `depth` cells in from its edge.
+    fn covers_inside(&self, p: Vec3, depth: i32) -> bool {
+        let k = self.key(p);
+        (-depth..=depth).all(|dx| (-depth..=depth).all(|dy| self.cells.contains(&[k[0] + dx, k[1] + dy])))
+    }
 }
 
 /// Whether a point with normal `n` (zero: unknown) faces `plane`.
@@ -657,9 +724,14 @@ const LYING_FLAT_COS: f32 = 0.906;
 /// ...and its lowest point is at most this far above the cut (a plate lying on the table, or
 /// standing on bosses or ribs the scanner does not see from above).
 const LYING_REACH_MM: f32 = 12.0;
-/// After a cut a piece whose lowest point is within this of the cut stands on the table: it is
-/// another object and is never joined to the chosen one, however close.
+/// After a cut a piece with points within this of the cut, at least `RESTING_POINTS` and
+/// `RESTING_SHARE` of its points, stands on the table: it is another object (a marker block, a
+/// can) and is never joined to the chosen one, however close. A piece that only dips to the
+/// cut at a few points (a part resting on a contour, split from the rest by a scan gap) is a
+/// fragment and joins within `cut_join_gap_mm`.
 const RESTING_MM: f32 = 1.0;
+const RESTING_POINTS: usize = 20;
+const RESTING_SHARE: f32 = 0.002;
 /// A seed picks the piece of the nearest point within this distance.
 const SEED_REACH_MM: f32 = 3.0;
 
@@ -685,6 +757,10 @@ fn choose_on_table(points: &[Vec3], above: &[usize], cfg: &SegmentConfig, seeds:
     chosen.dedup();
 
     let lowest = |c: usize| members[c].iter().map(|&i| table.plane.height_of(points[i])).fold(f32::INFINITY, f32::min);
+    let resting = |c: usize| {
+        let foot = members[c].iter().filter(|&&i| table.plane.height_of(points[i]) < table.margin_mm + RESTING_MM).count();
+        foot >= RESTING_POINTS && foot as f32 >= RESTING_SHARE * members[c].len() as f32
+    };
     // Plane-like (a marker board, a wall patch) is no object, unless it lies flat on the table.
     let plane_like = |c: usize| {
         let Some((sd, axes)) = principal_axes(members[c].iter().map(|&i| points[i])) else { return true };
@@ -692,34 +768,34 @@ fn choose_on_table(points: &[Vec3], above: &[usize], cfg: &SegmentConfig, seeds:
         let lying = axes[2].dot(table.plane.normal).abs() >= LYING_FLAT_COS && lowest(c) <= table.margin_mm + LYING_REACH_MM;
         thin && !lying
     };
-    let mut margin = f32::INFINITY;
+    let mut ranked: Vec<(f32, usize)> = Vec::new();
     if chosen.is_empty() {
         let score = table_score(points, &members, table);
-        let mut ranked: Vec<(f32, usize)> =
-            (0..sizes.len()).filter(|&c| sizes[c] >= cfg.min_object_points && !negative.contains(&c) && !plane_like(c)).map(|c| (score(c), c)).collect();
+        ranked = (0..sizes.len()).filter(|&c| sizes[c] >= cfg.min_object_points && !negative.contains(&c) && !plane_like(c)).map(|c| (score(c), c)).collect();
         ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-        if let Some(&(best, c)) = ranked.first() {
-            chosen.push(c);
-            if let Some(&(second, _)) = ranked.get(1) {
-                margin = best / second.max(1e-6);
-            }
-        }
+        chosen.extend(ranked.first().map(|r| r.1));
     }
     if chosen.is_empty() {
-        return Chosen { object: Vec::new(), margin };
+        return Chosen { object: Vec::new(), margin: f32::INFINITY };
     }
 
-    // Fragments (not standing on the table) close to the object join it.
+    // Fragments (not standing on the table) close to the object join it, flat ones too (a face
+    // of the part split off by a scan gap: what stands on the table never joins).
     let gap = cfg.cut_join_gap_mm;
     if gap > 0.0 {
         let object = PointGrid::new(points, chosen.iter().flat_map(|&c| members[c].iter().copied()), gap);
         let joined: Vec<usize> = (0..sizes.len())
             .filter(|c| !chosen.contains(c) && !negative.contains(c))
-            .filter(|&c| lowest(c) > table.margin_mm + RESTING_MM && !plane_like(c))
+            .filter(|&c| !resting(c))
             .filter(|&c| members[c].iter().any(|&i| object.nearest(points, points[i], gap).is_some()))
             .collect();
         chosen.extend(joined);
     }
+    // How sure: the winner against the best piece left out (a piece that joined it is no rival).
+    let margin = match (ranked.first(), ranked.iter().find(|r| !chosen.contains(&r.1))) {
+        (Some(&(best, _)), Some(&(second, _))) => best / second.max(1e-6),
+        _ => f32::INFINITY,
+    };
     let mut object: Vec<usize> = chosen.iter().flat_map(|&c| members[c].iter().copied()).collect();
     object.sort_unstable();
     Chosen { object, margin }
@@ -1164,10 +1240,16 @@ mod tests {
         let under = |p: Vec3| p.x.abs() <= 100.0 && p.y.abs() <= 75.0;
         big.rect(Part::Table, Vec3::new(-120.0, -95.0, 0.0), Vec3::X * 240.0, Vec3::Y * 190.0, 1.0, &mut rng, under);
         big.rect(Part::Object, Vec3::new(-100.0, -75.0, 3.0), Vec3::X * 200.0, Vec3::Y * 150.0, 1.0, &mut rng, |_| false);
-        big.block(Part::Clutter, Vec3::new(-20.0, -20.0, 3.0), Vec3::new(40.0, 40.0, 25.0), 1.0, &mut rng);
+        // A low pad on the plate (relief, a boss) does not make it a board.
+        big.block(Part::Object, Vec3::new(-20.0, -20.0, 3.0), Vec3::new(40.0, 40.0, 4.0), 1.0, &mut rng);
         let fit = find_table(&big.points, Some(&big.normals), &SegmentConfig::default(), Some(Vec3::Z)).expect("table");
         assert_eq!(fit.source, TableSource::Lowest, "{fit:?}");
         assert!(fit.plane.normal.dot(Vec3::Z) > 0.9999 && fit.plane.height_of(Vec3::ZERO).abs() < 0.05, "{fit:?}");
+        // With a 25 mm block standing on it the plate is a board under an object: its top stays.
+        big.block(Part::Clutter, Vec3::new(-20.0, -20.0, 7.0), Vec3::new(40.0, 40.0, 21.0), 1.0, &mut rng);
+        let fit = find_table(&big.points, Some(&big.normals), &SegmentConfig::default(), Some(Vec3::Z)).expect("board");
+        assert_eq!(fit.source, TableSource::Table, "{fit:?}");
+        assert!(fit.plane.normal.dot(Vec3::Z) > 0.9999 && fit.plane.height_of(Vec3::new(0.0, 0.0, 3.0)).abs() < 0.05, "{fit:?}");
         // In any frame and without normals.
         let r = Quat::from_axis_angle(Vec3::new(0.2, 0.9, -0.3).normalize(), 2.4);
         let turned = cut_scene(44.0).transformed(r, Vec3::new(50.0, 300.0, -20.0));
@@ -1229,6 +1311,138 @@ mod tests {
         let seeds = Seeds { positive: vec![Vec3::new(-90.0, -25.0, 30.0)], negative: Vec::new() };
         let seg = segment_on_table(&s.points, None, &SegmentConfig::default(), Some(&seeds), &table);
         assert!(s.kept(&seg, Part::Clutter) > 0.98 && s.kept(&seg, Part::Object) == 0.0);
+    }
+
+    /// Points every `step` mm on the ring r0..=r1 round (cx, cy) at height z, normal +Z; with
+    /// `front` only the half y < cy (what a scanner in front sees of a desk).
+    #[allow(clippy::too_many_arguments)]
+    fn ring(s: &mut Scene, part: Part, c: Vec2, r0: f32, r1: f32, z: f32, step: f32, front: bool, skip: impl Fn(Vec3) -> bool) {
+        let n = (r1 / step).ceil() as i32;
+        for i in -n..=n {
+            for j in -n..=n {
+                let q = Vec2::new(i as f32, j as f32) * step;
+                let p = Vec3::new(c.x + q.x, c.y + q.y, z);
+                if (r0..=r1).contains(&q.length()) && (!front || q.y < 0.0) && !skip(p) {
+                    s.add(part, p, Vec3::Z);
+                }
+            }
+        }
+    }
+
+    /// The side of a cylinder of radius `r` round (cx, cy) from `z0` to `z1`, normals out,
+    /// about `step` mm apart; with `front` only the half y < cy.
+    #[allow(clippy::too_many_arguments)]
+    fn side(s: &mut Scene, part: Part, c: Vec2, r: f32, z0: f32, z1: f32, step: f32, front: bool) {
+        let around = (std::f32::consts::TAU * r / step).ceil() as usize;
+        let up = ((z1 - z0) / step).ceil() as usize;
+        for k in 0..around {
+            let a = k as f32 / around as f32 * std::f32::consts::TAU;
+            let n = Vec3::new(a.cos(), a.sin(), 0.0);
+            if front && n.y >= 0.0 {
+                continue;
+            }
+            for h in 0..=up {
+                s.add(part, Vec3::new(c.x, c.y, 0.0) + n * r + Vec3::Z * (z0 + (z1 - z0) * h as f32 / up as f32), n);
+            }
+        }
+    }
+
+    /// A turntable (radius `tr`, top at z = 30) on a desk (z = 0), seen from the front: the front
+    /// half of its side wall and of the desk out to `desk`; a cylinder (radius `r`, `h` high)
+    /// stands in its middle.
+    fn turntable(tr: f32, desk: f32, r: f32, h: f32) -> Scene {
+        let mut s = Scene::default();
+        let o = Vec2::ZERO;
+        ring(&mut s, Part::Table, o, tr, desk, 0.0, 1.0, true, |_| false);
+        side(&mut s, Part::Board, o, tr, 0.0, 30.0, 1.0, true);
+        ring(&mut s, Part::Board, o, 0.0, tr, 30.0, 1.0, false, |p| p.truncate().length() < r);
+        side(&mut s, Part::Object, o, r, 30.0, 30.0 + h, 1.0, false);
+        ring(&mut s, Part::Object, o, 0.0, r, 30.0 + h, 1.0, false, |_| false);
+        s
+    }
+
+    /// What the cut keeps of `part` (share of its points above the margin) after isolation.
+    fn kept_after_cut(s: &Scene, fit: &TableFit, part: Part) -> f32 {
+        let table = KnownTable::around(fit.plane, 0.5, s.points.iter().copied());
+        let seg = segment_on_table(&s.points, Some(&s.normals), &SegmentConfig::default(), None, &table);
+        let above = |p: &Vec3| table.plane.height_of(*p) >= 0.5;
+        let total = s.parts.iter().zip(&s.points).filter(|(q, p)| **q == part && above(p)).count();
+        let kept = s.parts.iter().zip(&seg.labels).filter(|(q, l)| **q == part && **l == SegmentLabel::Object).count();
+        kept as f32 / total.max(1) as f32
+    }
+
+    #[test]
+    fn a_turntable_top_stays_up_with_the_desk_and_its_wall_in_view() {
+        // The desk and the turntable's wall below its top outnumber the object on it; the up hint
+        // (and the points over the turntable) still say which way is up.
+        for (tr, desk, r, h) in [(60.0, 90.0, 20.0, 40.0), (100.0, 130.0, 25.0, 50.0), (100.0, 130.0, 40.0, 80.0)] {
+            let s = turntable(tr, desk, r, h);
+            let below = s.parts.iter().filter(|p| **p == Part::Table).count() + s.points.iter().zip(&s.parts).filter(|(p, q)| **q == Part::Board && p.z < 25.0).count();
+            let above = s.parts.iter().filter(|p| **p == Part::Object).count();
+            if r < 30.0 {
+                assert!(below > above, "the scene has more points below the turntable top ({below}) than above ({above})");
+            }
+            for hint in [Some(Vec3::Z), None] {
+                let fit = find_table(&s.points, Some(&s.normals), &SegmentConfig::default(), hint).unwrap_or_else(|| panic!("tr {tr}, hint {hint:?}: no table"));
+                assert!(fit.plane.normal.dot(Vec3::Z) > 0.999 && fit.plane.height_of(Vec3::new(0.0, 0.0, 30.0)).abs() < 0.05, "tr {tr}, hint {hint:?}: {fit:?}");
+                assert_eq!(fit.source, TableSource::Table);
+                assert!(kept_after_cut(&s, &fit, Part::Object) >= 0.98, "tr {tr}: the object is kept");
+                assert_eq!(kept_after_cut(&s, &fit, Part::Board), 0.0, "tr {tr}: the turntable goes");
+            }
+        }
+    }
+
+    #[test]
+    fn a_board_or_turntable_under_the_object_is_the_table() {
+        // A disc (R 100, top at h) on the table with only a 20 mm ring of table round it, and a
+        // 40 mm box standing on the disc: the disc's top is the table, not the table below it.
+        for h in [2.0f32, 3.0, 6.0, 25.0] {
+            let mut rng = Lcg(17);
+            let mut s = Scene::default();
+            ring(&mut s, Part::Table, Vec2::ZERO, 100.5, 120.0, 0.0, 1.0, false, |_| false);
+            side(&mut s, Part::Board, Vec2::ZERO, 100.0, 0.0, h, 1.0, false);
+            let under_box = |p: Vec3| (-20.0..=20.0).contains(&p.x) && (-20.0..=20.0).contains(&p.y);
+            ring(&mut s, Part::Board, Vec2::ZERO, 0.0, 100.0, h, 1.0, false, under_box);
+            s.block(Part::Object, Vec3::new(-20.0, -20.0, h), Vec3::splat(40.0), 1.0, &mut rng);
+            let fit = find_table(&s.points, Some(&s.normals), &SegmentConfig::default(), Some(Vec3::Z)).unwrap_or_else(|| panic!("h {h}: no table"));
+            assert_eq!(fit.source, TableSource::Table, "h {h}: {fit:?}");
+            assert!(fit.plane.normal.dot(Vec3::Z) > 0.999 && fit.plane.height_of(Vec3::new(0.0, 0.0, h)).abs() < 0.1, "h {h}: {fit:?}");
+            assert!(kept_after_cut(&s, &fit, Part::Object) >= 0.98, "h {h}: the box is kept");
+            assert_eq!(kept_after_cut(&s, &fit, Part::Board), 0.0, "h {h}: the disc goes");
+            assert_eq!(kept_after_cut(&s, &fit, Part::Table), 0.0, "h {h}: the table goes");
+        }
+    }
+
+    #[test]
+    fn after_a_cut_a_part_split_by_a_scan_gap_stays_whole() {
+        // A box (60 x 10 x 40 mm) on the table and a curved sheet hanging from 1.8 mm beyond its
+        // back top edge down to a tip 1.2 mm above the table: one part with a scan gap wider than
+        // the link distance; the sheet's tip dips to the cut at a single point. A marker block
+        // stands 1.95 mm in front of the box: another object.
+        let mut rng = Lcg(31);
+        let mut s = Scene::default();
+        let block_y = -1.95;
+        let under = |p: Vec3| ((-15.0..=15.0).contains(&p.x) && (block_y - 30.0..=block_y).contains(&p.y)) || ((0.0..=10.0).contains(&p.y) && p.x.abs() <= 30.0);
+        s.rect(Part::Table, Vec3::new(-100.0, -100.0, 0.0), Vec3::X * 200.0, Vec3::Y * 200.0, 2.0, &mut rng, under);
+        s.block(Part::Object, Vec3::new(-30.0, 0.0, 0.0), Vec3::new(60.0, 10.0, 40.0), 1.0, &mut rng);
+        // The sheet: a quarter cylinder (R 38.8 about the x axis through y = 11.8, z = 1.2),
+        // narrowing from 60 mm at the top to a tip at the bottom.
+        let (axis, r) = (Vec3::new(0.0, 11.8, 1.2), 38.8f32);
+        let rows = (std::f32::consts::FRAC_PI_2 * r / 0.5) as usize;
+        for k in 0..=rows {
+            let t = k as f32 / rows as f32;
+            let a = t * std::f32::consts::FRAC_PI_2;
+            let normal = Vec3::new(0.0, a.sin(), a.cos());
+            let half = 30.0 * (1.0 - t);
+            for i in 0..=((2.0 * half / 0.5) as usize) {
+                s.add(Part::Base, axis + normal * r + Vec3::X * (-half + 0.5 * i as f32), normal);
+            }
+        }
+        s.block(Part::Marker, Vec3::new(-15.0, block_y - 30.0, 0.0), Vec3::new(30.0, 30.0, 20.0), 1.0, &mut rng);
+        let fit = find_table(&s.points, Some(&s.normals), &SegmentConfig::default(), Some(Vec3::Z)).expect("table");
+        assert!(kept_after_cut(&s, &fit, Part::Object) >= 0.98, "the box is kept: {}", kept_after_cut(&s, &fit, Part::Object));
+        assert!(kept_after_cut(&s, &fit, Part::Base) >= 0.98, "the hanging sheet joins it: {}", kept_after_cut(&s, &fit, Part::Base));
+        assert_eq!(kept_after_cut(&s, &fit, Part::Marker), 0.0, "the block standing 1.95 mm away stays apart");
     }
 
     #[test]

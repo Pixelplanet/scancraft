@@ -534,21 +534,24 @@ fn scale_picks(app: &mut ScanCraftApp, ui: &egui::Ui, response: &egui::Response,
     }
 }
 
-/// Plane Cut's handles over the view: a disc at the pivot with an arrow along the normal (moves
-/// the plane) and two rings at the plane's edges (tilt it). A drag that starts within 10 px of a
-/// handle moves it (returns true: the camera stays); with Pick Surface on, a click puts the
-/// plane on the surface under the cursor.
+/// Plane Cut's handles over the view: an arrow along the normal at the plane's corner nearest
+/// the camera, off the part (moves the plane), two rings at the plane's edges marked with their
+/// axis (tilt it) and a small disc at the pivot they turn about. A drag that starts within 10 px
+/// of the arrow or a ring moves it (returns true: the camera stays); with Pick Surface on, a
+/// click puts the plane on the surface under the cursor.
 fn plane_cut_handles(app: &mut ScanCraftApp, ui: &egui::Ui, response: &egui::Response, view: Rect) -> bool {
     use crate::plane_cut::Handle;
     let t = Tokens::get();
     let vp = app.camera.view_projection();
     let Some(state) = app.plane_cut.as_ref() else { return false };
-    let h = state.handles();
+    let h = state.handles_seen_from(Some(app.camera.eye));
+    let (edge_u, edge_v) = (crate::plane_cut::Basis::axis_name(state.base.u), crate::plane_cut::Basis::axis_name(state.base.v));
     let screen = |p: glam::Vec3| project(&vp, view, p).map(|(s, _)| s);
     let painter = ui.painter();
-    let (pivot, tip, ring_u, ring_v) = (screen(h.pivot), screen(h.tip), screen(h.ring_u), screen(h.ring_v));
+    let (pivot, base, tip, ring_u, ring_v) = (screen(h.pivot), screen(h.arrow_base), screen(h.tip), screen(h.ring_u), screen(h.ring_v));
     let stroke = egui::Stroke::new(2.0, t.accent);
-    if let (Some(a), Some(b)) = (pivot, tip) {
+    if let (Some(a), Some(b)) = (base, tip) {
+        painter.circle_filled(a, 3.0, t.accent);
         painter.line_segment([a, b], stroke);
         let dir = (b - a).normalized();
         if dir.is_finite() {
@@ -557,10 +560,13 @@ fn plane_cut_handles(app: &mut ScanCraftApp, ui: &egui::Ui, response: &egui::Res
         }
     }
     if let Some(a) = pivot {
-        painter.circle(a, 5.0, t.accent, egui::Stroke::new(1.5, egui::Color32::WHITE));
+        painter.circle(a, 3.0, t.accent, egui::Stroke::new(1.0, egui::Color32::WHITE));
     }
-    for r in [ring_u, ring_v].into_iter().flatten() {
-        painter.circle_stroke(r, 7.0, egui::Stroke::new(2.5, t.accent));
+    for (r, name) in [(ring_u, &edge_u), (ring_v, &edge_v)] {
+        if let Some(r) = r {
+            painter.circle_stroke(r, 7.0, egui::Stroke::new(2.5, t.accent));
+            painter.text(r + egui::vec2(10.0, -10.0), egui::Align2::LEFT_BOTTOM, name, egui::FontId::proportional(12.0), t.accent);
+        }
     }
     let near_segment = |p: egui::Pos2, a: egui::Pos2, b: egui::Pos2| {
         let ab = b - a;
@@ -574,7 +580,7 @@ fn plane_cut_handles(app: &mut ScanCraftApp, ui: &egui::Ui, response: &egui::Res
                 best = Some((d, handle));
             }
         };
-        if let (Some(a), Some(b)) = (pivot, tip) {
+        if let (Some(a), Some(b)) = (base, tip) {
             consider(near_segment(p, a, b), Handle::Offset);
         }
         if let Some(r) = ring_u {
@@ -596,7 +602,7 @@ fn plane_cut_handles(app: &mut ScanCraftApp, ui: &egui::Ui, response: &egui::Res
             let distance = (app.camera.eye - app.camera.target).length();
             let mm_per_px = 2.0 * distance * (app.camera.fov_y_rad * 0.5).tan() / view.height().max(1.0);
             let from = match handle {
-                Handle::Offset => h.pivot,
+                Handle::Offset => h.arrow_base,
                 Handle::TiltU => h.ring_u,
                 Handle::TiltV => h.ring_v,
             };

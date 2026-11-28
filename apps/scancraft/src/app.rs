@@ -441,6 +441,8 @@ pub struct ScanCraftApp {
     pub object_picking: Option<ObjectPicking>,
     /// The Plane Cut tool's plane while its card is open (`None` while the table is searched).
     pub plane_cut: Option<crate::plane_cut::PlaneCutState>,
+    /// The shown targets the last "Finding the table" job was started for.
+    pub plane_cut_started: Option<Vec<CleanTarget>>,
     /// The AI Segment tool's interactive SAM 2.1 picking/propagation state.
     pub ai_picking: Option<crate::ai_segment::AiPicking>,
     /// Optional AI Pack runtime, installation status, and consent modal flag.
@@ -617,6 +619,7 @@ impl ScanCraftApp {
             scale_picking: None,
             object_picking: None,
             plane_cut: None,
+            plane_cut_started: None,
             ai_picking: None,
             ai_engine,
             ai_status,
@@ -3242,6 +3245,7 @@ impl ScanCraftApp {
                 }
             }
         }
+        self.follow_plane_cut_targets();
     }
 
     // ------------------------------------------------------------------ view
@@ -4621,7 +4625,7 @@ mod tests {
         assert!(s.normal().dot(Vec3::Z) > 0.9999, "{}", s.normal());
         let (n, d) = s.plane();
         assert!((n.dot(Vec3::new(10.0, 20.0, 0.0)) + d).abs() < 0.01, "on z = 0");
-        assert_eq!((s.offset_mm, s.tilt_u_deg, s.tilt_v_deg, s.flipped), (0.0, 0.0, 0.0, false));
+        assert_eq!((s.offset_mm, s.tilt_x_deg, s.tilt_y_deg, s.flipped), (0.0, 0.0, 0.0, false));
         assert!(app.status.starts_with("Table found"), "{}", app.status);
         // The count is the table (and nothing of the plate, 2 mm up).
         let total = app.passes[0].layer.len();
@@ -4652,7 +4656,7 @@ mod tests {
             points.iter().filter(|p| n.dot(Vec3::from(p.position)) + d < margin).count()
         };
         // Raised by 5 mm: the table and the block's lowest 5.5 mm.
-        app.nudge_plane(5.0);
+        app.raise_plane(5.0);
         assert_eq!(app.plane_counts().map(|c| c.0), Some(reference(&app)));
         let below = points.iter().filter(|p| p.position[2] < 5.5).count();
         assert_eq!(reference(&app), below);
@@ -4660,7 +4664,7 @@ mod tests {
         app.plane_cut.as_mut().unwrap().drag_handle(crate::plane_cut::Handle::TiltU, 4.0);
         app.refresh_plane_count();
         assert_eq!(app.plane_counts().map(|c| c.0), Some(reference(&app)));
-        assert!(app.plane_cut.as_ref().unwrap().tilt_v_deg.abs() > 0.5);
+        assert!(app.plane_cut.as_ref().unwrap().tilt_x_deg.abs() > 0.5, "the ring on the +X edge sets Tilt X");
         // The estimate while dragging is close to the exact count (the sample is every point here).
         app.plane_cut.as_mut().unwrap().drag = Some(crate::plane_cut::Handle::TiltU);
         let (est, _, estimated) = app.plane_counts().unwrap();
@@ -4669,8 +4673,8 @@ mod tests {
         // Flipped at z = 20: the block's upper half goes, the table stays.
         {
             let s = app.plane_cut.as_mut().unwrap();
-            s.tilt_u_deg = 0.0;
-            s.tilt_v_deg = 0.0;
+            s.tilt_x_deg = 0.0;
+            s.tilt_y_deg = 0.0;
             s.offset_mm = 20.0;
             s.flip();
         }
@@ -4683,7 +4687,7 @@ mod tests {
         app.refresh_plane_count();
         assert!(app.plane_apply_blocked().is_some_and(|w| w.contains("Everything")));
         app.plane_cut.as_mut().unwrap().flip();
-        app.nudge_plane(-10.0);
+        app.raise_plane(-10.0);
         assert!(app.plane_apply_blocked().is_some_and(|w| w.contains("Nothing")));
         // Back at 20 mm flipped, applied: what is left is the table and the block's lower part.
         {
@@ -4697,8 +4701,152 @@ mod tests {
         let own = app.passes[0].edit.as_ref().unwrap();
         assert_eq!(own.len(), points.len() - above);
         assert!(own.points.iter().all(|p| p.position[2] <= 19.5 + 1e-4));
-        let cut = app.passes[0].meta.table_cut.unwrap();
-        assert!(cut.plane.normal.dot(-Vec3::Z) > 0.9999, "the kept side is below");
+        assert!(app.status.contains("points above the plane removed"), "{}", app.status);
+        assert!(app.passes[0].meta.table_cut.is_none(), "a flipped plane is no table");
+    }
+
+    #[test]
+    fn a_cut_that_is_no_table_is_not_kept_as_the_table() {
+        let mut app = app();
+        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+        app.settings.plane_isolate = false;
+        // Flipped at z = 15: the block's top goes, the table stays. Merge, Align and Make Solid
+        // (the pass's isolation) still leave the table out.
+        open_plane_cut(&mut app);
+        {
+            let s = app.plane_cut.as_mut().unwrap();
+            s.offset_mm = 15.0;
+            s.flip();
+        }
+        app.refresh_plane_count();
+        app.run_tool(Tool::PlaneCut);
+        finish_job(&mut app);
+        assert!(app.passes[0].meta.table_cut.is_none() && app.passes[0].mask.table.is_none(), "the flipped plane is not the pass's table");
+        let surfels = app.passes[0].source().pass_cloud().unwrap();
+        let table = surfels.points.iter().filter(|(p, _)| p.z < 0.5).count();
+        let mask = isolation::mask_for(&app.passes[0].mask, &surfels.points);
+        let kept_table = surfels.points.iter().zip(&mask.object).filter(|((p, _), o)| **o && p.z < 0.5).count();
+        assert!(table > 5000 && !mask.fallback && kept_table * 20 < table, "{kept_table} table points kept of {table}");
+        // A cut on the table first, then a flipped one: the table cut stays.
+        app.reset_cleaning();
+        open_plane_cut(&mut app);
+        app.run_tool(Tool::PlaneCut);
+        finish_job(&mut app);
+        let first = app.passes[0].meta.table_cut.expect("the table cut");
+        open_plane_cut(&mut app);
+        {
+            let s = app.plane_cut.as_mut().unwrap();
+            s.offset_mm = 30.0;
+            s.flip();
+        }
+        app.refresh_plane_count();
+        app.run_tool(Tool::PlaneCut);
+        finish_job(&mut app);
+        assert_eq!(app.passes[0].meta.table_cut, Some(first), "the flipped cut keeps the table the first cut left");
+        // A tilted plane and a grid start are no table either; a picked surface is one.
+        app.reset_cleaning();
+        open_plane_cut(&mut app);
+        let s = app.plane_cut.as_mut().unwrap();
+        s.tilt_x_deg = 2.0;
+        assert!(s.table_cut(0.5).is_none());
+        s.tilt_x_deg = 0.0;
+        s.source = crate::plane_cut::PlaneSource::Grid;
+        assert!(s.table_cut(0.5).is_none());
+        s.source = crate::plane_cut::PlaneSource::Picked;
+        assert!(s.table_cut(0.5).is_some());
+    }
+
+    #[test]
+    fn the_card_follows_the_shown_passes() {
+        let mut app = app();
+        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+        // The same scan 100 mm higher: another table.
+        add_fixed_pass(&mut app, 2, table_and_block(), scancraft_align::rigid(glam::Quat::IDENTITY, Vec3::new(0.0, 0.0, 100.0)));
+        open_plane_cut(&mut app);
+        assert!(app.plane_cut.as_ref().unwrap().different_tables());
+        // Hidden as the warning says: the table is looked for again on pass 1 alone.
+        app.passes[1].layer.visible = false;
+        assert_eq!(app.plane_apply_blocked(), Some("Finding the table…"), "the count was for both passes");
+        app.poll_jobs();
+        assert!(app.busy.is_some(), "the table search runs again");
+        finish_job(&mut app);
+        let s = app.plane_cut.as_ref().unwrap();
+        assert_eq!(s.shown, vec![CleanTarget::Pass(1)]);
+        assert!(!s.different_tables(), "the warning is gone");
+        let (n, d) = s.plane();
+        assert!(n.dot(Vec3::Z) > 0.9999 && d.abs() < 0.05, "on pass 1's table: {n} {d}");
+        let pass1 = app.passes[0].layer.len();
+        let table = app.passes[0].layer.cloud.points.iter().filter(|p| p.position[2] < 0.5).count();
+        assert_eq!(app.plane_counts(), Some((table, pass1, false)), "the count is pass 1's");
+        assert!(app.plane_apply_blocked().is_none());
+        // A plane the user moved stays where it is when another pass is shown.
+        app.raise_plane(2.0);
+        app.passes[1].layer.visible = true;
+        app.poll_jobs();
+        finish_job(&mut app);
+        let s = app.plane_cut.as_ref().unwrap();
+        assert_eq!(s.shown.len(), 2);
+        assert_eq!(s.offset_mm, 2.0);
+        assert!(s.different_tables());
+        assert!(app.status.contains("stays where you put it"), "{}", app.status);
+        assert_eq!(app.plane_counts().map(|c| c.1), Some(2 * pass1), "both passes counted");
+    }
+
+    #[test]
+    fn find_table_with_nothing_shown_keeps_the_card() {
+        let mut app = app();
+        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+        open_plane_cut(&mut app);
+        app.passes[0].layer.visible = false;
+        app.poll_jobs();
+        assert!(app.busy.is_none(), "nothing shown: no search");
+        app.plane_find_table();
+        assert!(app.plane_cut.is_some() && app.busy.is_none(), "the card keeps its plane");
+        assert!(app.status.contains("Nothing shown"), "{}", app.status);
+        assert!(app.plane_apply_blocked().is_some_and(|w| w.contains("Nothing shown")));
+        app.passes[0].layer.visible = true;
+        app.poll_jobs();
+        assert!(app.busy.is_none() && app.plane_apply_blocked().is_none(), "shown again, the card works as before");
+    }
+
+    #[test]
+    fn flipped_the_messages_and_keys_follow_the_deleted_side() {
+        let mut app = app();
+        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+        app.settings.plane_isolate = false;
+        open_plane_cut(&mut app);
+        app.plane_cut.as_mut().unwrap().flip();
+        app.refresh_plane_count();
+        assert_eq!(app.plane_apply_blocked(), Some("Everything is above the plane: move it up"));
+        // Up moves the plane up whichever side is deleted.
+        app.raise_plane(5.0);
+        let s = app.plane_cut.as_ref().unwrap();
+        assert!((s.pivot().z - 5.0).abs() < 1e-4, "{}", s.pivot());
+        app.raise_plane(40.0);
+        assert_eq!(app.plane_apply_blocked(), Some("Nothing is above the plane: move it down"));
+        app.raise_plane(-25.0);
+        assert!(app.plane_apply_blocked().is_none());
+        app.run_tool(Tool::PlaneCut);
+        finish_job(&mut app);
+        assert!(app.status.contains("points above the plane removed"), "{}", app.status);
+    }
+
+    #[test]
+    fn choose_object_needs_the_cut_pass_alone_before_it_undoes() {
+        let mut app = app();
+        add_fixed_pass(&mut app, 1, plate_with_clutter(4.0), Transform::default());
+        add_fixed_pass(&mut app, 2, table_and_block(), scancraft_align::rigid(glam::Quat::IDENTITY, Vec3::new(400.0, 0.0, 0.0)));
+        app.passes[1].layer.visible = false;
+        open_plane_cut(&mut app);
+        app.run_tool(Tool::PlaneCut);
+        finish_job(&mut app);
+        let isolated = app.passes[0].layer.len();
+        app.passes[1].layer.visible = true;
+        app.run_toast_action();
+        assert_eq!(app.history.undo_label(), Some("Isolate Object"), "the isolation is not taken back");
+        assert_eq!(app.passes[0].layer.len(), isolated);
+        assert_ne!(app.tool, Some(Tool::IsolateObject));
+        assert!(app.status.contains("Show only the cut pass"), "{}", app.status);
     }
 
     #[test]
@@ -4820,6 +4968,10 @@ mod tests {
         add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
         open_plane_cut(&mut app);
         app.plane_cut.as_mut().unwrap().picking = true;
+        // Off any flat spot first: Pick Surface stays on for the next click.
+        app.plane_pick(Vec3::new(500.0, 500.0, 500.0));
+        assert!(app.status.contains("No flat spot"), "{}", app.status);
+        assert!(app.plane_cut.as_ref().unwrap().picking, "a failed pick leaves Pick Surface on");
         app.plane_pick(Vec3::new(3.0, 2.0, 40.0));
         let s = app.plane_cut.as_ref().unwrap();
         assert_eq!(s.source, crate::plane_cut::PlaneSource::Picked);

@@ -469,8 +469,8 @@ impl Script {
                 let v: Vec<f32> = arg.split(',').filter_map(|x| x.trim().parse().ok()).collect();
                 if let (2, Some(s)) = (v.len(), app.plane_cut.as_mut()) {
                     let lim = crate::plane_cut::TILT_LIMIT_DEG;
-                    s.tilt_u_deg = v[0].clamp(-lim, lim);
-                    s.tilt_v_deg = v[1].clamp(-lim, lim);
+                    s.tilt_x_deg = v[0].clamp(-lim, lim);
+                    s.tilt_y_deg = v[1].clamp(-lim, lim);
                     app.refresh_plane_count();
                 }
             }
