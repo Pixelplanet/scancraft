@@ -569,6 +569,142 @@ fn round_open_edges(vertices: &mut [Point3D], tris: &[[u32; 3]], max_move: f32) 
     }
 }
 
+/// The RIMLS surface of an oriented point set on its own, for projecting another mesh's vertices
+/// onto the data (Make Solid: the Poisson solve blurs the normal field, which pulls the walls of
+/// small holes and slots into the opening and rounds relief; its measured vertices are put back
+/// onto this surface). Normals are re-fitted and smoothed as in [`reconstruct`]; the points are
+/// taken as clean (no outlier passes).
+pub(crate) struct DataSurface {
+    grid: PointGrid,
+    pub(crate) spacing: f32,
+    pub(crate) h: f32,
+}
+
+impl DataSurface {
+    /// `detail`: support radius in point spacings, at least `min_h` mm.
+    pub(crate) fn new(points: &[(Vec3, Vec3)], detail: f32, min_h: f32) -> Option<Self> {
+        let pts: Vec<(Vec3, Vec3, f32)> = points.iter().filter(|(p, n)| p.is_finite() && n.is_finite() && n.length() > 1e-3).map(|&(p, n)| (p, n.normalize(), 1.0)).collect();
+        if pts.len() < 10 {
+            return None;
+        }
+        let probe_cell = {
+            let (mn, mx) = pts.iter().fold((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)), |(a, b), e| (a.min(e.0), b.max(e.0)));
+            let e = mx - mn;
+            ((2.0 * (e.x * e.y + e.y * e.z + e.z * e.x)) / pts.len() as f32).sqrt().max(1e-3) * 4.0
+        };
+        let spacing = point_spacing(&PointGrid::new(pts.clone(), probe_cell));
+        let h = (detail * spacing).max(min_h).max(1e-3);
+        let mut grid = PointGrid::new(pts, h);
+        refit_normals(&mut grid, 2.5 * spacing);
+        smooth_normals(&mut grid, h * 0.75);
+        Some(DataSurface { grid, spacing, h })
+    }
+
+    fn field(&self) -> Field<'_> {
+        Field { grid: &self.grid, h: self.h, sigma_r: 0.5 * self.h, sigma_n: 0.8, iterations: 3, tangential: f32::MAX, side_vote: self.spacing }
+    }
+
+    /// `x` moved onto the surface along the field gradient (`steps` Newton steps), or `None` where
+    /// the surface is not defined, the move would exceed `max_move`, the surface there faces away
+    /// from `normal` by more than about 60° (another sheet), or the points round the result scatter
+    /// off it by more than `max_rms` (RMS, mm): there the data is noisier than the solve.
+    pub(crate) fn project(&self, x: Vec3, normal: Vec3, steps: usize, max_move: f32, max_rms: f32) -> Option<Vec3> {
+        let field = self.field();
+        let mut y = x;
+        for _ in 0..steps.max(1) {
+            let (f, g) = field.eval(y, false)?;
+            let gl2 = g.length_squared();
+            if gl2 < 1e-8 {
+                return None;
+            }
+            if normal != Vec3::ZERO && g.dot(normal) < 0.5 * gl2.sqrt() * normal.length() {
+                return None;
+            }
+            y -= g * (f / gl2);
+        }
+        if y.distance(x) > max_move {
+            return None;
+        }
+        (self.scatter(y, normal) <= max_rms).then_some(y)
+    }
+
+    /// Weighted RMS residual (mm) of the same-facing points within the support radius of `x`
+    /// about a quadric height field over the tangent plane at `x` (`normal`), weighted as the
+    /// field weighs them: the noise of the data there, without its curvature (a 1.5 mm bore is
+    /// curved, not noisy). 0 with too few points for the fit.
+    fn scatter(&self, x: Vec3, normal: Vec3) -> f32 {
+        let g = &self.grid;
+        let h2 = self.h * self.h;
+        let n = normal.normalize_or_zero();
+        if n == Vec3::ZERO {
+            return f32::MAX;
+        }
+        let (eu, ev) = n.any_orthonormal_pair();
+        let mut ata = [[0f64; 6]; 6];
+        let mut atb = [0f64; 6];
+        let mut rows: Vec<([f64; 6], f64, f64)> = Vec::new();
+        g.around(x, self.h, |i| {
+            let d = g.p[i] - x;
+            let d2 = d.length_squared();
+            if d2 < h2 && g.n[i].dot(n) > 0.5 {
+                let t = 1.0 - d2 / h2;
+                let w = (t * t * t * t) as f64;
+                let (u, v, z) = (d.dot(eu) as f64, d.dot(ev) as f64, d.dot(n) as f64);
+                rows.push(([u * u, u * v, v * v, u, v, 1.0], z, w));
+            }
+        });
+        // Too few points to tell noise from shape (a sparse bore wall): no evidence against it.
+        if rows.len() < 7 {
+            return 0.0;
+        }
+        for (a, z, w) in &rows {
+            for r in 0..6 {
+                atb[r] += w * a[r] * z;
+                for c in 0..6 {
+                    ata[r][c] += w * a[r] * a[c];
+                }
+            }
+        }
+        // Tikhonov term for the curvature coefficients so a thin strip of points stays solvable.
+        for (r, row) in ata.iter_mut().enumerate().take(3) {
+            row[r] += 1e-6 * h2 as f64 * h2 as f64;
+        }
+        let Some(c) = solve6(ata, atb) else { return 0.0 };
+        let (mut se, mut sw) = (0f64, 0f64);
+        for (a, z, w) in &rows {
+            let fit: f64 = a.iter().zip(&c).map(|(x, y)| x * y).sum();
+            se += w * (z - fit).powi(2);
+            sw += w;
+        }
+        (se / sw.max(1e-12)).sqrt() as f32
+    }
+}
+
+/// Solves the 6 x 6 system `a x = b` (Gaussian elimination with partial pivoting).
+fn solve6(mut a: [[f64; 6]; 6], mut b: [f64; 6]) -> Option<[f64; 6]> {
+    for col in 0..6 {
+        let piv = (col..6).max_by(|&i, &j| a[i][col].abs().total_cmp(&a[j][col].abs()))?;
+        if a[piv][col].abs() < 1e-14 {
+            return None;
+        }
+        a.swap(col, piv);
+        b.swap(col, piv);
+        for r in col + 1..6 {
+            let f = a[r][col] / a[col][col];
+            for c in col..6 {
+                a[r][c] -= f * a[col][c];
+            }
+            b[r] -= f * b[col];
+        }
+    }
+    let mut x = [0f64; 6];
+    for r in (0..6).rev() {
+        let s: f64 = (r + 1..6).map(|c| a[r][c] * x[c]).sum();
+        x[r] = (b[r] - s) / a[r][r];
+    }
+    Some(x)
+}
+
 /// Reconstructs a welded triangle mesh from an oriented point cloud (see the module docs).
 /// Points without a usable normal are ignored; `confidence` (observation count) weights them.
 pub fn reconstruct(cloud: &PointCloud, config: &SurfaceConfig) -> (Mesh, SurfaceStats) {
