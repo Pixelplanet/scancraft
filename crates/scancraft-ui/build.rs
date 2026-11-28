@@ -2,7 +2,9 @@
 use std::{env, fs, path::Path};
 
 fn main() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/icons");
+    // Read at run time: a compile-time env!() bakes in the folder the build script was first built in,
+    // which breaks when worktrees share one target dir.
+    let root = Path::new(&env::var("CARGO_MANIFEST_DIR").unwrap()).join("assets/icons");
     println!("cargo:rerun-if-changed={}", root.display());
     let mut entries = Vec::new();
     for dir in ["model", "flat"] {
