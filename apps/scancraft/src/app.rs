@@ -27,7 +27,7 @@ use crate::worker::{self, WorkerConfig};
 mod orient_ops;
 pub(crate) use orient_ops::with_real_normals;
 #[path = "app_project.rs"]
-mod project_ops;
+pub(crate) mod project_ops;
 #[path = "app_tabs.rs"]
 mod tab_ops;
 pub use orient_ops::{DatumKind, DatumPicking, OrientPreview, ScalePicking};

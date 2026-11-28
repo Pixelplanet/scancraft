@@ -248,8 +248,16 @@ pub fn outlier_flags(points: &[Vec3], k: usize, sigma: f32) -> Vec<bool> {
     mean.into_iter().map(|m| m > limit).collect()
 }
 
+/// A point Make Solid's test takes for a stray is kept when its own normal stands more than this
+/// across the sheet in front of it. Strays are measured from the same view as the surface in
+/// front, so their normals face it or the opposite way (0-20° on the synthetic laser scenes);
+/// the surface points the test takes on a part's edges have that sheet beside them, the other
+/// face of the edge, at 70-90° (`clean_eval_p4_strays`).
+pub const STRAY_FACING_DEG: f32 = 30.0;
+
 /// Per point of `cloud`: a laser stray behind the surface (Make Solid's test on this surface
-/// alone). Points without a usable normal are kept and take no part in the test.
+/// alone, then the facing guard [`STRAY_FACING_DEG`]). Points without a usable normal are kept and
+/// take no part in the test.
 pub fn stray_flags(cloud: &PointCloud) -> Vec<bool> {
     let usable: Vec<usize> = (0..cloud.len())
         .filter(|&i| {
@@ -259,12 +267,46 @@ pub fn stray_flags(cloud: &PointCloud) -> Vec<bool> {
         })
         .collect();
     let oriented: Vec<(Vec3, Vec3)> = usable.iter().map(|&i| (Vec3::from(cloud.points[i].position), Vec3::from(cloud.points[i].normal).normalize())).collect();
-    let stray = scancraft_mesh::solid::behind_strays(&oriented, STRAY_RADIUS_MM, STRAY_MIN_MM, STRAY_MAX_MM);
+    let mut stray = scancraft_mesh::solid::behind_strays(&oriented, STRAY_RADIUS_MM, STRAY_MIN_MM, STRAY_MAX_MM);
+    keep_across_points(&oriented, &mut stray);
     let mut flags = vec![false; cloud.len()];
     for (k, &i) in usable.iter().enumerate() {
         flags[i] = stray[k];
     }
     flags
+}
+
+/// The facing guard: un-flags every flagged point whose normal stands more than
+/// [`STRAY_FACING_DEG`] across the sheet in front of it, measured as the test measures it (the
+/// mean normal of the points 0.4-1.6 mm in front along their own normals, within 2 mm across).
+fn keep_across_points(points: &[(Vec3, Vec3)], stray: &mut [bool]) {
+    let flagged: Vec<usize> = (0..points.len()).filter(|&i| stray[i]).collect();
+    if flagged.is_empty() {
+        return;
+    }
+    let index = scancraft_align::cloud::Index::new(points.iter().map(|p| p.0).collect());
+    let reach = (STRAY_RADIUS_MM * STRAY_RADIUS_MM + STRAY_MAX_MM * STRAY_MAX_MM).sqrt();
+    let cos = STRAY_FACING_DEG.to_radians().cos();
+    let across: Vec<usize> = flagged
+        .par_iter()
+        .copied()
+        .filter(|&i| {
+            let (p, n) = points[i];
+            let mut f = Vec3::ZERO;
+            for j in index.within(p, reach) {
+                let (q, m) = points[j];
+                let d = q - p;
+                let h = d.dot(m);
+                if j != i && (STRAY_MIN_MM..=STRAY_MAX_MM).contains(&h) && (d - m * h).length_squared() <= STRAY_RADIUS_MM * STRAY_RADIUS_MM {
+                    f += m;
+                }
+            }
+            f.normalize_or_zero().dot(n).abs() < cos
+        })
+        .collect();
+    for i in across {
+        stray[i] = false;
+    }
 }
 
 /// Decides one target: its part, or why the tool leaves it alone.
@@ -422,6 +464,24 @@ pub(crate) mod tests {
         let strays = truth.iter().filter(|t| **t).count();
         assert!(found as f32 >= 0.9 * strays as f32, "{found} of {strays} strays found");
         assert_eq!(wrong, 0, "plate points taken for strays");
+    }
+
+    #[test]
+    fn a_point_standing_across_the_sheet_in_front_is_no_stray() {
+        // The plate of `plate_with_strays` and, 0.8 mm under it, a short line of points whose
+        // normals run along the plate (+X): Make Solid's test alone takes them (they lie behind a
+        // denser sheet with an empty gap), but strays face the sheet; these are a part's edge.
+        let (cloud, _) = plate_with_strays();
+        let mut points: Vec<Point3D> = cloud.points.iter().filter(|p| p.position[2] == 0.0).copied().collect();
+        let plate = points.len();
+        for i in 0..8 {
+            points.push(Point3D::new([20.0 + i as f32 * 0.5, 30.0, -0.8]).with_normal([1.0, 0.0, 0.0]));
+        }
+        let oriented: Vec<(Vec3, Vec3)> = points.iter().map(|p| (Vec3::from(p.position), Vec3::from(p.normal))).collect();
+        let raw = scancraft_mesh::solid::behind_strays(&oriented, STRAY_RADIUS_MM, STRAY_MIN_MM, STRAY_MAX_MM);
+        assert!(raw[plate..].iter().filter(|f| **f).count() >= 6, "the test alone takes the line");
+        let flags = stray_flags(&PointCloud::from_points(points));
+        assert_eq!(flags.iter().filter(|f| **f).count(), 0, "the facing guard keeps it");
     }
 
     #[test]

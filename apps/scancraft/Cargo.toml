@@ -34,3 +34,7 @@ wgpu.workspace = true
 tokio.workspace = true
 log.workspace = true
 env_logger.workspace = true
+
+[dev-dependencies]
+# The Clean stage's measurements on the synthetic scenes (ignored tests in `clean_eval.rs`).
+scancraft-synth = { path = "../../crates/scancraft-synth" }

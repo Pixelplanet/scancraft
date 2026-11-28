@@ -175,9 +175,10 @@ impl ScanCraftApp {
     /// while it is computed.
     pub fn proposal_summary(&self, tool: Tool) -> Option<String> {
         let spec = self.tool_spec(tool)?;
-        match self.current_proposal(&spec) {
+        let key = removal::key(&spec, &self.proposal_inputs(&spec));
+        match self.proposal.as_ref().filter(|p| p.key == key) {
             Some(p) => Some(p.summary()),
-            None => self.proposal_failed.as_ref().map(|(_, e)| e.clone()).or(Some("Counting…".to_string())),
+            None => Some(self.proposal_failed.as_ref().filter(|(k, _)| *k == key).map_or_else(|| "Counting…".to_string(), |(_, e)| e.clone())),
         }
     }
 

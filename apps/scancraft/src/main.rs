@@ -10,6 +10,8 @@ mod ai_segment;
 mod alignment;
 #[cfg(test)]
 mod build_info;
+#[cfg(test)]
+mod clean_eval;
 mod capture;
 mod app;
 mod app_clean;

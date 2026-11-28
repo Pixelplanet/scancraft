@@ -346,7 +346,7 @@ fn discard_quietly(dir: &std::path::Path) {
 
 /// A pass's surface as Make Solid and Reconstruct's marker removal take it: its object only unless
 /// `whole_scene`.
-fn solid_surfels(source: &PassSource, mask: &MaskCache, whole_scene: bool) -> Result<Vec<(Vec3, Vec3, u32)>, String> {
+pub(crate) fn solid_surfels(source: &PassSource, mask: &MaskCache, whole_scene: bool) -> Result<Vec<(Vec3, Vec3, u32)>, String> {
     let surfels = source.surfels()?;
     if whole_scene {
         return Ok(surfels);
