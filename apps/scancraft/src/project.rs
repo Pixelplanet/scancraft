@@ -784,7 +784,7 @@ pub fn save_carrying(dir: &Path, project: &StoredProject, previous: Option<&Path
             keyframes: files::keyframes_path(p.id),
             raw_recording: p.meta.raw_recording.clone(),
             table_cut: p.meta.table_cut.as_ref().map(table_cut_record),
-            other: object_set_field(p.meta.object_set),
+            other: object_set_fields(p.meta.object_set, p.edit.as_deref()),
         })
         .collect();
     for p in &project.passes {
@@ -898,9 +898,10 @@ pub fn load(path: &Path) -> Result<StoredProject, String> {
                 // Optional (passes captured before capture records existed have none).
                 capture: crate::capture::read(dir, record.id).map(|c| std::sync::Arc::new(std::sync::Mutex::new(c))),
                 table_cut: record.table_cut.as_ref().and_then(known_table),
-                // Only for a cleaned pass: a field an older version carried over after it reset
-                // the cleaning means nothing.
-                object_set: edit.is_some() && record.other.get(OBJECT_SET_FIELD).and_then(|v| v.as_bool()).unwrap_or(false),
+                // Only for the cleaned surface it was set on: an older version keeps the fields
+                // when it resets or cleans the pass again, and they then mean nothing.
+                object_set: record.other.get(OBJECT_SET_FIELD).and_then(|v| v.as_bool()).unwrap_or(false)
+                    && edit.as_deref().is_some_and(|e| record.other.get(OBJECT_SET_SURFACE_FIELD).and_then(|v| v.as_str()) == Some(surface_fingerprint(e).as_str())),
             },
             keyframes: kfs.into_iter().map(from_record).collect(),
             surface,
@@ -926,12 +927,24 @@ pub fn load(path: &Path) -> Result<StoredProject, String> {
 /// the record's unknown fields (`scancraft-io` does not know it).
 pub const OBJECT_SET_FIELD: &str = "object_set";
 
+/// ...and the fingerprint of the cleaned surface it was set for (hex): an older version that
+/// resets or cleans the pass again carries both fields over unchanged, and the flag then no
+/// longer matches the surface.
+pub const OBJECT_SET_SURFACE_FIELD: &str = "object_set_surface";
+
+/// The fingerprint of a cleaned surface's positions, as saved with `object_set`.
+fn surface_fingerprint(edit: &PointCloud) -> String {
+    format!("{:016x}", crate::isolation::fingerprint(edit.points.iter().map(|p| Vec3::from(p.position))))
+}
+
 /// The pass record's own fields for `object_set`. Written also when `false`: saving over a
 /// project file carries a field the new record lacks over from the old file
 /// (`carry_unknown_fields`), which would bring back a flag Reset Cleaning cleared.
-fn object_set_field(object_set: bool) -> serde_json::Map<String, serde_json::Value> {
+fn object_set_fields(object_set: bool, edit: Option<&PointCloud>) -> serde_json::Map<String, serde_json::Value> {
     let mut m = serde_json::Map::new();
-    m.insert(OBJECT_SET_FIELD.to_string(), serde_json::Value::Bool(object_set));
+    let set = object_set && edit.is_some();
+    m.insert(OBJECT_SET_FIELD.to_string(), serde_json::Value::Bool(set));
+    m.insert(OBJECT_SET_SURFACE_FIELD.to_string(), serde_json::Value::String(edit.filter(|_| set).map(surface_fingerprint).unwrap_or_default()));
     m
 }
 

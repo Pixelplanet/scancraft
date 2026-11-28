@@ -191,6 +191,7 @@ fn clean_eval_p4_strays() {
     let Some(data) = data_dir() else { return };
     let mut text = String::from("P4: Remove Strays per pass (Make Solid's behind_strays on the pass's own points)\n");
     text.push_str(&format!("{:<20} {:>4} {:<16} {:>18} {:>22} {:>16}\n", "scene", "pass", "input", "strays removed", "part points removed", "table removed"));
+    let mut checks: Vec<((String, f64, f64), f64, f64)> = Vec::new();
     for dir in scenes(&data, &["flat_laser_strays".to_string(), "shell_two_pass".to_string()]) {
         let name = dir.file_name().unwrap().to_string_lossy().to_string();
         let truth = Truth::load(&dir).expect("truth");
@@ -205,6 +206,11 @@ fn clean_eval_p4_strays() {
                 let (strays, strays_rm) = (count(&|l| l == 3, false), count(&|l| l == 3, true));
                 let (part, part_rm) = (count(&|l| is_part(l), false), count(&|l| is_part(l), true));
                 let (table, table_rm) = (count(&|l| l == 2, false), count(&|l| l == 2, true));
+                // Limits for the passes the brief names (as imported).
+                if input == "as imported" && strays > 0 {
+                    let limits = if name == "flat_laser_strays" { (90.0, 0.2) } else { (60.0, 0.5) };
+                    checks.push(((format!("{name} pass {}", p.id), pct(strays_rm, strays), pct(part_rm, part)), limits.0, limits.1));
+                }
                 text.push_str(&format!(
                     "{:<20} {:>4} {:<16} {:>6} of {:>5} {:>4.0} % {:>6} of {:>6} {:>5.2} % {:>6} of {:>6}\n",
                     name,
@@ -398,4 +404,7 @@ fn clean_eval_p4_strays() {
     }
     println!("{text}");
     write_out("p4_strays.txt", &text);
+    for (pass, strays_min, part_max) in checks {
+        assert!(pass.1 >= strays_min && pass.2 <= part_max, "{}: {} % of the strays for {} % of the part (limits {strays_min} % / {part_max} %)", pass.0, pass.1, pass.2);
+    }
 }

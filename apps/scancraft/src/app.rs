@@ -2378,6 +2378,8 @@ impl ScanCraftApp {
             self.passes[i].edit = None;
             self.passes[i].meta.table_cut = None;
             self.passes[i].meta.object_set = false;
+            // The cache follows the flags at once (also when the surface cannot be read below).
+            self.passes[i].mask = isolation::new_cache();
             let own = match self.passes[i].source() {
                 PassSource::Fixed(s) => s.points.clone(),
                 PassSource::Tracked(t) => match t.lock() {
@@ -7166,14 +7168,38 @@ mod tests {
         let text = std::fs::read_to_string(&file).unwrap();
         let mut json: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(json["passes"][0]["object_set"], serde_json::Value::Bool(true));
+        let stale_fingerprint = json["passes"][0]["object_set_surface"].as_str().expect("fingerprint").to_string();
+        assert_eq!(stale_fingerprint.len(), 16);
         assert_eq!(json["passes"][1]["object_set"], serde_json::Value::Bool(false), "written also when false");
         json["passes"][1]["object_set"] = serde_json::Value::Bool(true);
+        json["passes"][1]["object_set_surface"] = json["passes"][0]["object_set_surface"].clone();
         std::fs::write(&file, serde_json::to_string_pretty(&json).unwrap()).unwrap();
         let mut again = self::app();
-        again.open_project(project);
+        again.open_project(project.clone());
         finish_job(&mut again);
         assert!(!again.passes[1].meta.object_set, "pass 2 is not cleaned");
+        assert!(again.passes[0].meta.object_set);
+        // An older version that cleaned pass 1 again (the table back, then Downsample) keeps the
+        // fields: they were set for another surface and mean nothing.
+        again.reset_cleaning_of(&[1]);
+        again.settings.voxel_mm = 3.0;
+        again.open_tool(Tool::Downsample);
+        again.run_tool(Tool::Downsample);
+        finish_job(&mut again);
+        assert!(again.passes[0].is_cleaned() && !again.passes[0].meta.object_set, "{}", again.status);
+        again.save_project(project.clone());
+        finish_job(&mut again);
         release(&mut again);
+        let mut json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(json["passes"][0]["object_set"], serde_json::Value::Bool(false));
+        json["passes"][0]["object_set"] = serde_json::Value::Bool(true);
+        json["passes"][0]["object_set_surface"] = serde_json::Value::String(stale_fingerprint.clone());
+        std::fs::write(&file, serde_json::to_string_pretty(&json).unwrap()).unwrap();
+        let mut last = self::app();
+        last.open_project(project);
+        finish_job(&mut last);
+        assert!(!last.passes[0].meta.object_set, "a flag for another cleaned surface is ignored");
+        release(&mut last);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -7230,6 +7256,14 @@ mod tests {
         // A face never passes the opposite one.
         app.move_crop_face(0, false, 10_000.0);
         assert_eq!(app.settings.crop_min[0], app.settings.crop_max[0] - 1.0);
+        // A box beyond the card's ±2000 mm (site coordinates) moves without a panic.
+        app.settings.crop_min[0] = 2500.0;
+        app.settings.crop_max[0] = 2600.0;
+        app.move_crop_face(0, true, 10.0);
+        app.move_crop_face(0, false, -10.0);
+        assert_eq!((app.settings.crop_min[0], app.settings.crop_max[0]), (2490.0, 2610.0));
+        app.move_crop_face(0, true, -500.0);
+        assert_eq!(app.settings.crop_max[0], 2491.0);
         // Downsample warns when coarser than Merge's pitch.
         app.settings.voxel_mm = 0.2;
         assert!(app.downsample_warning().is_none());
@@ -7242,10 +7276,14 @@ mod tests {
         let mut app = app();
         let (cloud, truth) = crate::removal::tests::plate_with_strays();
         add_fixed_pass(&mut app, 1, cloud.points.clone(), Transform::default());
-        // An imported scan says nothing of its light source: only with the box off.
+        // An imported scan says nothing of its light source: it is taken (laser scans are
+        // imported too); a pass captured in full-field mode is not.
+        assert!(app.tool_blocked(Tool::Strays).is_none());
+        app.passes[0].surface = None;
         assert_eq!(app.tool_blocked(Tool::Strays), Some("No shown pass was scanned with laser lines: turn off Laser-line passes only"));
         app.passes[0].meta.scan_config.light = scancraft_driver::LightSource::CrossLines;
         assert!(app.tool_blocked(Tool::Strays).is_none());
+        app.passes[0].surface = Some(Arc::new(cloud.clone()));
         let p = open_and_count(&mut app, Tool::Strays);
         let strays = truth.iter().filter(|t| **t).count();
         assert!(p.removed() as f32 >= 0.9 * strays as f32 && p.removed() <= strays, "{} of {strays}", p.removed());
@@ -7253,9 +7291,10 @@ mod tests {
         finish_job(&mut app);
         assert_eq!(app.passes[0].layer.len(), cloud.len() - p.removed(), "{}", app.status);
         assert!(app.passes[0].layer.cloud.points.iter().filter(|q| q.position[2] < -0.5).count() <= strays - p.removed());
-        // A full-field pass beside it is listed as left alone.
+        // A pass captured in full-field mode beside it is listed as left alone.
         app.undo();
         add_fixed_pass(&mut app, 2, cloud.points.clone(), Transform::default());
+        app.passes[1].edit = app.passes[1].surface.take();
         let p = open_and_count(&mut app, Tool::Strays);
         assert_eq!(p.parts.len(), 1);
         assert_eq!(p.skipped, vec!["Scan 2 (not scanned with laser lines)".to_string()]);

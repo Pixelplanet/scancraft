@@ -17,6 +17,12 @@ pub fn draws_laser_lines(light: LightSource) -> bool {
     matches!(light, LightSource::SingleLine | LightSource::CrossLines | LightSource::ParallelLines)
 }
 
+/// Whether Remove Strays' "Laser-line passes only" takes `p`: captured with laser lines, or an
+/// imported scan (its mode is not known; laser scans from other software are imported too).
+pub fn may_have_laser_strays(p: &crate::model::ScanPass) -> bool {
+    p.is_fixed() || draws_laser_lines(p.meta.scan_config.light)
+}
+
 impl ScanCraftApp {
     /// The spec of a Clean tool with the current settings.
     pub fn tool_spec(&self, tool: Tool) -> Option<Spec> {
@@ -56,7 +62,7 @@ impl ScanCraftApp {
                     if matches!(spec, Spec::AutoIsolation) && p.meta.object_set {
                         return None;
                     }
-                    let skip = (matches!(spec, Spec::Strays) && laser_only && !draws_laser_lines(p.meta.scan_config.light)).then_some("not scanned with laser lines");
+                    let skip = (matches!(spec, Spec::Strays) && laser_only && !may_have_laser_strays(p)).then_some("not scanned with laser lines");
                     Some(Input {
                         target: t,
                         name: p.name.clone(),
@@ -105,7 +111,12 @@ impl ScanCraftApp {
                     }
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => return,
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.proposal_job = None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    // The job ended without an answer (a panic): not started again for this key.
+                    if let Some((key, _)) = self.proposal_job.take() {
+                        self.proposal_failed = Some((key, "The preview could not be computed".to_string()));
+                    }
+                }
             }
         }
         // Background jobs may hold the sources (a tracker being rebuilt): wait for them.
@@ -225,10 +236,11 @@ impl ScanCraftApp {
     /// least 1 mm deep.
     pub fn move_crop_face(&mut self, axis: usize, max: bool, mm: f32) {
         let s = &mut self.settings;
+        // No upper limit here: a box from the shown points may lie beyond the card's ±2000 mm.
         if max {
-            s.crop_max[axis] = (s.crop_max[axis] + mm).clamp(s.crop_min[axis] + 1.0, 2000.0);
+            s.crop_max[axis] = (s.crop_max[axis] + mm).max(s.crop_min[axis] + 1.0);
         } else {
-            s.crop_min[axis] = (s.crop_min[axis] + mm).clamp(-2000.0, s.crop_max[axis] - 1.0);
+            s.crop_min[axis] = (s.crop_min[axis] + mm).min(s.crop_max[axis] - 1.0);
         }
     }
 
@@ -242,7 +254,7 @@ impl ScanCraftApp {
         if shown.is_empty() {
             return Some(if self.clean_len() > 0 { "Works on passes: show the passes to clean" } else { "Nothing shown: show the passes to clean" });
         }
-        if self.settings.strays_laser_only && !shown.iter().any(|p| draws_laser_lines(p.meta.scan_config.light)) {
+        if self.settings.strays_laser_only && !shown.iter().any(|p| may_have_laser_strays(p)) {
             return Some("No shown pass was scanned with laser lines: turn off Laser-line passes only");
         }
         None

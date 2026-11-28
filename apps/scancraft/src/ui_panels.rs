@@ -717,7 +717,7 @@ fn tool_body(app: &mut ScanCraftApp, ui: &mut egui::Ui, tool: Tool) {
             let s = &mut app.settings;
             kit::row(ui, "Input", |ui| kit::value_field(ui, &shown, true));
             kit::checkbox(ui, "Laser-line passes only", &mut s.strays_laser_only).on_hover_text(
-                "Only passes scanned with laser lines carry these strays. Turn off for imported scans of a laser-line scanner; on a full-field pass the test can take the second face of a thin wall.",
+                "Only passes scanned with laser lines carry these strays; imported scans are taken too (their mode is not known). Turn off to run on full-field passes as well.",
             );
             proposal_rows(app, ui, tool);
             kit::note_with_tip(
