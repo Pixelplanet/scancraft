@@ -31,6 +31,7 @@ pub(crate) mod grid;
 mod holes;
 pub mod markers;
 mod poisson;
+pub mod sites;
 pub(crate) mod sitefit;
 use sitefit as markers_fill;
 pub(crate) mod prep;
@@ -41,6 +42,7 @@ mod tests;
 pub use holes::HoleConfig;
 pub use markers::{DetectConfig, FairOutcome, Marker, MarkerConfig, MarkerOutcome, MarkerSource};
 pub use prep::CompletionConfig;
+pub use sites::{marker_sites, ListedMarker};
 pub use topo::{ComponentStats, TopologyStats};
 
 use glam::Vec3;
