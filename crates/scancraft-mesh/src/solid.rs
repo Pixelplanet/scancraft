@@ -40,7 +40,7 @@ mod tests;
 
 pub use holes::HoleConfig;
 pub use markers::{DetectConfig, FairOutcome, Marker, MarkerConfig, MarkerOutcome, MarkerSource};
-pub use prep::CompletionConfig;
+pub use prep::{behind_strays, CompletionConfig};
 pub use topo::{ComponentStats, TopologyStats};
 
 use glam::Vec3;

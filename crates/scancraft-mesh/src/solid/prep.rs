@@ -354,6 +354,24 @@ pub fn drop_behind_strays(pts: &mut Vec<WorkPoint>, radius: f32, min_mm: f32, ma
     before - pts.len()
 }
 
+/// [`drop_behind_strays`] for callers outside the crate (the Clean stage's Remove Strays): the
+/// oriented points of one scan in, per point whether it is a laser stray out. The same test with
+/// the same numbers; points come in as measured points of one scan.
+pub fn behind_strays(points: &[(Vec3, Vec3)], radius: f32, min_mm: f32, max_mm: f32) -> Vec<bool> {
+    // The index of each point rides in `area` (not read by the test) as a bit pattern.
+    let mut pts: Vec<WorkPoint> = points
+        .iter()
+        .enumerate()
+        .map(|(i, (p, n))| WorkPoint { p: *p, n: n.normalize_or_zero(), scan: 0, kind: PointKind::Measured, area: f32::from_bits(i as u32) })
+        .collect();
+    drop_behind_strays(&mut pts, radius, min_mm, max_mm);
+    let mut stray = vec![true; points.len()];
+    for w in &pts {
+        stray[w.area.to_bits() as usize] = false;
+    }
+    stray
+}
+
 /// Whether the layer through `p` (point `i`), behind the surface facing `f` in front of it, is a
 /// face of its own: the other face of a thin wall (a rib, a plate, the wall of a boss) that the
 /// scan sees from both sides. Such a face passes every test of [`drop_behind_strays`] whenever it
