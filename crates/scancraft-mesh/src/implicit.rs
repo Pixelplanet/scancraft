@@ -211,7 +211,7 @@ impl Field<'_> {
     /// that behind the sheet's surface, and one of them sees `x` within [`FREE_SPACE_CONE`] of its
     /// normal. Then the sheet ends before `x` and its extrapolation over the opening is wrong.
     ///
-    /// The sheet's own points must stop more than half a spacing short of `x` along the sheet
+    /// The sheet's own points must stop more than a quarter spacing short of `x` along the sheet
     /// (over an opening, past an edge), not lie beside it (inside a fin, under a scanned face).
     /// Not counted: the wall of a concave corner (it rises in front of the floor, not behind
     /// it); the far wall of a hole seen from the web beside it (not among the nearest points: the
@@ -252,7 +252,7 @@ impl Field<'_> {
         });
         // Over an opening or past an edge the sheet's points stop short of `x`; inside a wall
         // (a fin, under a scanned face) they lie right beside it.
-        let off = 0.5 * self.side_vote;
+        let off = 0.25 * self.side_vote;
         if nearest == f32::MAX || off_sheet < off * off {
             return None;
         }
