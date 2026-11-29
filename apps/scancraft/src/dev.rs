@@ -162,7 +162,15 @@ impl Script {
                     last.push(',');
                     last.push_str(&part);
                 }
-                Some(last) if last.starts_with("planepick:") && last.matches(',').count() < 2 => {
+                Some(last) if last.starts_with("sor:") && !last.contains(',') => {
+                    last.push(',');
+                    last.push_str(&part);
+                }
+                Some(last) if last.starts_with("cropbox:") && last.matches(',').count() < 5 => {
+                    last.push(',');
+                    last.push_str(&part);
+                }
+                Some(last) if (last.starts_with("planepick:") || last.starts_with("cropface:")) && last.matches(',').count() < 2 => {
                     last.push(',');
                     last.push_str(&part);
                 }
@@ -566,5 +574,17 @@ impl Script {
             }
             other => eprintln!("auto: unknown step {other}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Script;
+
+    #[test]
+    fn steps_with_comma_arguments_stay_whole() {
+        let s = Script::new("size:1600,1000,cropface:z,max,3,sor:12,3,cropbox:-1,-2,-3,4,5,6,planepick:1,2,3,drag:1,2,3,4,wait:5");
+        let steps: Vec<&str> = s.steps.iter().map(String::as_str).collect();
+        assert_eq!(steps, ["size:1600,1000", "cropface:z,max,3", "sor:12,3", "cropbox:-1,-2,-3,4,5,6", "planepick:1,2,3", "drag:1,2,3,4", "wait:5"]);
     }
 }
