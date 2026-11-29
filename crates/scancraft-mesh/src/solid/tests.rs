@@ -1705,3 +1705,167 @@ fn fairing_at_a_rim_site_does_not_fold_the_rolled_edge_inside_the_cut() {
     eprintln!("rolled edge in the cut: {:?} / {:?}: worst dihedral inside the cut {after:.1} deg (before {before:.1}, the surface's own {truth:.1})", rem.outcomes[0].fill, fair[0]);
     assert!(after < truth + 8.0, "fairing folded the rolled edge: dihedral {after:.1} deg (surface {truth:.1})");
 }
+
+/// A full sphere of radius `r` (Fibonacci lattice, `spacing` mm apart) with a sticker's disc, 0.4 mm
+/// proud and flat to 4.3 mm, in direction `axis`; returns the points, the sticker as a marker (as
+/// listed: its centre on the sphere) and the number of points that make up the disc.
+fn ball_with_sticker(r: f32, spacing: f32, axis: Vec3) -> (Vec<SolidPoint>, Marker) {
+    let n = (4.0 * PI * r * r / (spacing * spacing)) as usize;
+    let golden = PI * (3.0 - 5f32.sqrt());
+    let mut v = Vec::new();
+    for i in 0..n {
+        let y = 1.0 - 2.0 * (i as f32 + 0.5) / n as f32;
+        let rad = (1.0 - y * y).sqrt();
+        let th = golden * i as f32;
+        let d = Vec3::new(rad * th.cos(), y, rad * th.sin());
+        let arc = d.angle_between(axis) * r;
+        let lift = if arc < 4.3 { 0.4 } else if arc < 5.6 { 0.4 * (5.6 - arc) / 1.3 } else { 0.0 };
+        v.push(SolidPoint { position: d * (r + lift), normal: d, scan: 1 });
+    }
+    let marker = Marker { id: "M".into(), center: axis * r, normal: axis, scan: Some(1), source: MarkerSource::List, radius_mm: 3.0, score: 0.0 };
+    (v, marker)
+}
+
+#[test]
+fn a_sticker_on_a_15_mm_ball_is_filled_on_the_sphere() {
+    // The sheet falls away 1.5 mm at the cut's edge (6.5 mm) and 6.6 mm at the end of the annulus
+    // (12.5 mm): windows taken round the tangent plane lost the annulus.
+    let axis = dir(40.0, 20.0);
+    let (pts, m) = ball_with_sticker(15.0, 0.5, axis);
+    let res = remove_markers(&pts, &[m], &MarkerConfig::default(), None);
+    let o = &res.outcomes[0];
+    assert!(o.fill.starts_with("quadric"), "{o:?}");
+    let fill: Vec<Vec3> = res.samples.iter().filter(|s| s.kind == PointKind::MarkerFill).map(|s| s.position).collect();
+    assert!(fill.len() > 400, "fill points {}", fill.len());
+    let worst = fill.iter().map(|p| (p.length() - 15.0).abs()).fold(0f32, f32::max);
+    assert!(worst < 0.03, "the fill leaves the sphere by {worst} mm ({o:?})");
+    // The disc is gone: nothing measured stands 0.2 mm off the sphere within the cut.
+    let left = res.samples.iter().filter(|s| s.kind == PointKind::Measured && (s.position.length() - 15.0) > 0.2).count();
+    assert_eq!(left, 0, "{left} sticker points left");
+}
+
+#[test]
+fn the_coarse_sheet_follows_a_ball_and_is_flat_on_a_plate() {
+    let axis = dir(40.0, 20.0);
+    let (pts, m) = ball_with_sticker(15.0, 0.5, axis);
+    let mk = Marker { normal: axis, ..m };
+    let f = markers::SiteFrame::new(&mk, &MarkerConfig::default());
+    let cand = pts.iter().map(|p| (p.position, p.normal));
+    let sheet = markers::Sheet::fit(&f, cand);
+    for r in [6.0f32, 9.0, 12.0] {
+        for a in [0.0f32, 1.3, 3.1, 4.7] {
+            let (u, v) = (r * a.cos(), r * a.sin());
+            let expect = -(15.0 - (225.0 - r * r).sqrt());
+            let got = sheet.height(u, v);
+            assert!((got - expect).abs() < 0.15, "r {r} angle {a}: sheet {got}, sphere {expect}");
+        }
+    }
+    // A flat plate gives the plane (zero everywhere).
+    let plate: Vec<(Vec3, Vec3)> = (-40..=40).flat_map(|i| (-40..=40).map(move |j| (Vec3::new(i as f32 * 0.4, j as f32 * 0.4, 0.0), Vec3::Z))).collect();
+    let mk = Marker { id: "P".into(), center: Vec3::ZERO, normal: Vec3::Z, scan: None, source: MarkerSource::List, radius_mm: 3.0, score: 0.0 };
+    let f = markers::SiteFrame::new(&mk, &MarkerConfig::default());
+    let sheet = markers::Sheet::fit(&f, plate.into_iter());
+    assert_eq!(sheet.height(10.0, 3.0), 0.0);
+}
+
+#[test]
+fn the_conic_fit_is_exact_on_a_wide_ring_of_a_ball() {
+    // Heights of a sphere of R 15 (the sheet falls away from the tangent plane) over 5.8 .. rmax.
+    for rmax in [9.0f64, 11.0, 13.0] {
+        let mut s = Vec::new();
+        let mut r = 5.8;
+        while r <= rmax {
+            for k in 0..60 {
+                let a = k as f64 * std::f64::consts::TAU / 60.0 + r;
+                s.push((r * a.cos(), r * a.sin(), -(15.0 - (225.0 - r * r).sqrt())));
+            }
+            r += 0.3;
+        }
+        let keep = vec![true; s.len()];
+        let q = Quadric::fit_conic(&s, &keep).unwrap();
+        let worst = s.iter().map(|&(u, v, h)| (q.eval(u, v) - h).abs()).fold(0.0, f64::max);
+        assert!(worst < 0.01, "ring to {rmax}: worst {worst}, kappa {}", q.0[10]);
+    }
+}
+
+/// A plate z = `amp` sin(1.1 x) (a rough ring round any site) on a 0.4 mm grid; the raised disc of a
+/// sticker at the origin (flat to 4.3 mm, ramp to 5.6, 0.4 mm proud) with `hole` mm cut out of its
+/// middle.
+fn textured_plate_with_sticker(amp: f32, hole: f32) -> (Vec<SolidPoint>, Marker) {
+    let mut pts = Vec::new();
+    for i in -45..=45 {
+        for j in -45..=45 {
+            let (x, y) = (i as f32 * 0.4 + 0.03 * (j % 3) as f32, j as f32 * 0.4 + 0.02 * (i % 5) as f32);
+            let r = x.hypot(y);
+            if r < hole {
+                continue;
+            }
+            let lift = if r < 4.3 { 0.4 } else if r < 5.6 { 0.4 * (5.6 - r) / 1.3 } else { 0.0 };
+            let z = amp * (1.1 * x).sin() + lift;
+            let slope = amp * 1.1 * (1.1 * x).cos();
+            pts.push(SolidPoint { position: Vec3::new(x, y, z), normal: Vec3::new(-slope, 0.0, 1.0).normalize(), scan: 1 });
+        }
+    }
+    let marker = Marker { id: "M".into(), center: Vec3::new(0.0, 0.0, 0.4), normal: Vec3::Z, scan: Some(1), source: MarkerSource::List, radius_mm: 3.0, score: 0.0 };
+    (pts, marker)
+}
+
+#[test]
+fn a_sticker_without_its_dot_and_a_rough_ring_is_still_cut() {
+    // The dot (r < 4.5) is missing but the sticker's raised ring is there: not a cut-out, so the
+    // rough-ring rule for cut-outs (left to the hole filler) does not apply and the site is cut and
+    // filled, as before that rule existed.
+    let (pts, m) = textured_plate_with_sticker(0.22, 4.5);
+    let res = remove_markers(&pts, &[m], &MarkerConfig::default(), None);
+    let o = &res.outcomes[0];
+    assert!(o.annulus_rms_mm > 0.12, "the test needs a rough ring: {o:?}");
+    assert!(o.fill.starts_with("quadric") && o.cut_points > 100, "{o:?}");
+    // The same ring with a true cut-out (nothing proud, hole 5.5 mm) is left to the hole filler.
+    let (pts, m) = textured_plate_with_sticker(0.22, 5.5);
+    let pts: Vec<SolidPoint> = pts.into_iter().filter(|p| p.position.truncate().length() >= 5.5).collect();
+    let res = remove_markers(&pts, &[Marker { center: Vec3::ZERO, ..m }], &MarkerConfig::default(), None);
+    let o = &res.outcomes[0];
+    assert!(o.fill.starts_with("implicit: cut-out"), "{o:?}");
+}
+
+#[test]
+fn an_empty_halo_on_a_curved_sheet_is_filled_to_its_edge() {
+    // Sphere R 60, a sticker (0.4 mm proud disc) with the scan empty from 6.5 to 11.5 mm round it
+    // (3 % of the points kept): the reference ring of the halo test lies 1.0-1.7 mm off the tangent
+    // plane at 12.5-15.5 mm, outside the old 1.5 mm window, so the cut was never widened over the
+    // halo and the mesher was left to bridge it.
+    let axis = dir(25.0, 40.0);
+    let r = 60.0f32;
+    let spacing = 0.5f32;
+    let n = (4.0 * PI * r * r / (spacing * spacing)) as usize;
+    let golden = PI * (3.0 - 5f32.sqrt());
+    let mut pts = Vec::new();
+    for i in 0..n {
+        let y = 1.0 - 2.0 * (i as f32 + 0.5) / n as f32;
+        let rad = (1.0 - y * y).sqrt();
+        let th = golden * i as f32;
+        let d = Vec3::new(rad * th.cos(), y, rad * th.sin());
+        let arc = d.angle_between(axis) * r;
+        if arc > 40.0 {
+            continue;
+        }
+        if arc > 6.5 && arc < 11.5 && i % 33 != 0 {
+            continue;
+        }
+        let lift = if arc < 4.3 { 0.4 } else if arc < 5.6 { 0.4 * (5.6 - arc) / 1.3 } else { 0.0 };
+        pts.push(SolidPoint { position: d * (r + lift), normal: d, scan: 1 });
+    }
+    let m = Marker { id: "M".into(), center: axis * r, normal: axis, scan: Some(1), source: MarkerSource::List, radius_mm: 3.0, score: 0.0 };
+    let res = remove_markers(&pts, &[m], &MarkerConfig::default(), None);
+    let o = &res.outcomes[0];
+    assert!(o.fill.starts_with("quadric"), "{o:?}");
+    let in_halo = |p: &Vec3| {
+        let arc = p.normalize().angle_between(axis) * r;
+        arc > 7.0 && arc < 10.5
+    };
+    let fill: Vec<Vec3> = res.samples.iter().filter(|s| s.kind == PointKind::MarkerFill).map(|s| s.position).collect();
+    let halo = fill.iter().filter(|p| in_halo(p)).count();
+    assert!(halo > 300, "the fill reaches only {halo} points into the halo ({o:?})");
+    let worst = fill.iter().map(|p| (p.length() - r).abs()).fold(0f32, f32::max);
+    assert!(worst < 0.03, "the fill leaves the sphere by {worst} mm");
+}

@@ -257,8 +257,22 @@ pub fn place(passes: &[PassData], isolations: &[Isolation], poses: &[Transform],
         .collect()
 }
 
-/// `app_project.rs::markers_on_surface`.
+/// `app_project.rs::markers_on_surface` as it will be once the app calls
+/// [`scancraft_mesh::solid::marker_sites`] (until then the app has the 3 mm rule only, see
+/// `docs/reports/2026-11-29-marker-sites.md`): a listed
+/// marker is a site when a point lies within 3 mm of it or it sits in a round cut-out of about a
+/// sticker's size (Revo's Fused export). `OLD_THREE_MM_RULE=1` in the environment gives the app's
+/// earlier rule (3 mm only) for before / after runs.
 pub fn markers_on_surface(map: &[PassMarker], surfels: impl Iterator<Item = (Vec3, Vec3)>) -> Vec<Option<Vec3>> {
+    let listed: Vec<scancraft_mesh::solid::ListedMarker> = map.iter().map(|m| scancraft_mesh::solid::ListedMarker { centre: m.centre, normal: m.normal, radius_mm: m.radius_mm }).collect();
+    if std::env::var_os("OLD_THREE_MM_RULE").is_some() {
+        return markers_within_3mm(map, surfels);
+    }
+    scancraft_mesh::solid::marker_sites(&listed, surfels)
+}
+
+/// The app's rule before cut-outs were recognised (kept for before / after runs).
+fn markers_within_3mm(map: &[PassMarker], surfels: impl Iterator<Item = (Vec3, Vec3)>) -> Vec<Option<Vec3>> {
     use std::collections::HashMap;
     let r = defaults::MARKER_ON_SURFACE_MM;
     let cell = |p: Vec3| (p / r).floor().as_ivec3();
