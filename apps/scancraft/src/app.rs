@@ -4302,6 +4302,45 @@ mod tests {
         assert_eq!(app.passes[1].meta.transform.translation, shown.translation);
     }
 
+    /// The two halves of a bare plate (nothing tells the half-turned placement from the right
+    /// one) as passes 1 (reference) and 2 (not aligned), in the order Align All needs.
+    fn app_with_two_bare_plate_halves() -> ScanCraftApp {
+        let mut app = app();
+        let own = scancraft_align::rigid(glam::Quat::from_rotation_z(70f32.to_radians()), Vec3::new(12.0, -30.0, 0.0));
+        let m = own.to_mat4();
+        let points = |v: Vec<(Vec3, Vec3)>| -> Vec<Point3D> { v.into_iter().map(|(p, n)| Point3D::new(p.to_array()).with_normal(n.to_array())).collect() };
+        add_fixed_pass(&mut app, 1, points(bare_plate(|x| x <= 20.0, 3)), Transform::default());
+        add_fixed_pass(&mut app, 2, points(bare_plate(|x| x >= -20.0, 4).into_iter().map(|(p, n)| (m.transform_point3(p), own.rotation * n)).collect()), Transform::default());
+        app.passes[1].meta.alignment = AlignState::Unaligned;
+        app.settings.whole_scene = true;
+        app
+    }
+
+    #[test]
+    fn align_all_of_two_halves_of_a_bare_plate_flags_the_pass_and_does_not_call_it_good() {
+        let mut app = app_with_two_bare_plate_halves();
+        app.align_all();
+        wait_for_jobs(&mut app, Duration::from_secs(120));
+        let preview = app.poses_preview.as_ref().unwrap_or_else(|| panic!("no proposal: {}", app.status));
+        let crate::app::Proposal::AlignAll(outcome) = &preview.proposal else { panic!("not an Align All proposal") };
+        let moved: Vec<_> = outcome.moved().collect();
+        assert_eq!(moved.len(), 1, "pass 2 is placed at all: {} / {:?}", app.status, outcome.edges);
+        let p = moved[0];
+        let a = p.ambiguity.unwrap_or_else(|| panic!("the placed pass is flagged: {p:?} / {:?}", outcome.edges));
+        assert!(a.ratio >= 0.7 && a.pair == (1, 2), "{a:?}");
+        // The pair carries it too, and neither shows as Good.
+        let pair = outcome.edges.iter().find(|e| e.ambiguity.is_some()).expect("the pair is flagged");
+        assert_ne!(pair.shown_verdict(), Some(Verdict::Good));
+        eprintln!("raw verdict {:?}, shown {:?}, status: {}", p.quality.map(|q| q.verdict()), p.shown_verdict(), app.status);
+        assert_ne!(p.shown_verdict(), Some(Verdict::Good), "{:?}", p.quality);
+        assert_ne!(app.tone, Tone::Success, "{}", app.status);
+        assert!(app.status.contains("another placement fits almost as well"), "{}", app.status);
+        // Accepting keeps the warning.
+        app.accept_poses();
+        assert_ne!(app.tone, Tone::Success, "{}", app.status);
+        assert!(app.status.contains("another placement fits almost as well for"), "{}", app.status);
+    }
+
     #[test]
     fn a_metres_scan_with_a_broken_marker_file_still_says_it_has_no_markers() {
         let dir = temp_dir("metres-broken-mkf");

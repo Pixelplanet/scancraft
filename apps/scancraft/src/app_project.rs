@@ -761,11 +761,13 @@ impl ScanCraftApp {
         let poses: Vec<(u32, Transform)> = outcome.moved().filter_map(|p| p.pose.map(|t| (p.id, t))).collect();
         let placed = poses.len();
         let unconnected: Vec<String> = outcome.unconnected().map(|p| self.pass_name(p.id)).collect();
-        let worst = outcome.moved().filter_map(|p| p.quality).map(|q| q.verdict()).max_by_key(|v| match v {
+        // An ambiguous placement is never Good, so it never makes the result a Success.
+        let worst = outcome.moved().filter_map(|p| p.shown_verdict()).max_by_key(|v| match v {
             scancraft_align::Verdict::Good => 0,
             scancraft_align::Verdict::Fair => 1,
             scancraft_align::Verdict::Poor => 2,
         });
+        let ambiguous: Vec<String> = outcome.ambiguous().map(|p| self.pass_name(p.id)).collect();
         let seconds = outcome.seconds;
         if placed == 0 {
             self.say(Tone::Error, format!("Align All found no pass it could place ({:.0} s) · try point pairs", seconds));
@@ -779,8 +781,11 @@ impl ScanCraftApp {
         if !unconnected.is_empty() {
             message.push_str(&format!(" · could not place {}", unconnected.join(", ")));
         }
+        if !ambiguous.is_empty() {
+            message.push_str(&format!(" · another placement fits almost as well for {}", ambiguous.join(", ")));
+        }
         message.push_str(" · check the report, then Accept");
-        let tone = if unconnected.is_empty() && worst == Some(scancraft_align::Verdict::Good) { Tone::Success } else { Tone::Warning };
+        let tone = if unconnected.is_empty() && ambiguous.is_empty() && worst == Some(scancraft_align::Verdict::Good) { Tone::Success } else { Tone::Warning };
         self.say(tone, message);
     }
 
@@ -807,6 +812,10 @@ impl ScanCraftApp {
                     .collect(),
             ),
         };
+        let ambiguous: Vec<String> = match &preview.proposal {
+            Proposal::AlignAll(o) => o.ambiguous().map(|p| self.pass_name(p.id)).collect(),
+            Proposal::Refine(_) => Vec::new(),
+        };
         self.record(self.snapshot(label));
         let n = placements.len();
         for (id, pose, state) in placements {
@@ -818,6 +827,7 @@ impl ScanCraftApp {
         match (&preview.proposal, next) {
             (Proposal::Refine(_), _) => self.say(Tone::Success, format!("Refined {n} pass{}. Next: Merge", if n == 1 { "" } else { "es" })),
             (_, Some(name)) => self.say(Tone::Warning, format!("Placed {n} pass{}; {name} is still not aligned (try point pairs)", if n == 1 { "" } else { "es" })),
+            (_, None) if !ambiguous.is_empty() => self.say(Tone::Warning, format!("Placed {n} pass{}; another placement fits almost as well for {} · check them before Merge", if n == 1 { "" } else { "es" }, ambiguous.join(", "))),
             (_, None) => self.say(Tone::Success, format!("Placed {n} pass{}. Next: Merge", if n == 1 { "" } else { "es" })),
         }
     }
