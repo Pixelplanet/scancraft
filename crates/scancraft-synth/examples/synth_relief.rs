@@ -191,7 +191,7 @@ fn mesh_relief(truth: &Truth, samples: &TruthSamples, mesh: &Mesh) -> Value {
     let mut out = Map::new();
     for f in &e.features {
         let mut m = Map::new();
-        for k in ["height_kept", "height_kept_worst", "tops_missing", "edge_dist_median_mm", "rounding_radius_median_mm", "edge_bead_max_mm", "top_relief_std_mm"] {
+        for k in ["height_kept", "height_kept_worst", "tops_missing", "edge_dist_median_mm", "rounding_radius_median_mm", "edge_bead_max_mm", "top_relief_std_mm", "diameter_mid_mm", "width_mid_mm", "open"] {
             if let Some(v) = f.metrics.get(k) {
                 m.insert(k.into(), v.clone());
             }
