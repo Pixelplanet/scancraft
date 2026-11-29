@@ -103,10 +103,19 @@ pub struct SurfaceConfig {
     /// laser strays behind a surface ([`stacked_layers`]). The relief
     /// field runs over the input normals (smoothed among similar ones, [`PointGrid::nr`]), not the
     /// refitted ones, whose plane fit straddles the relief's levels.
+    ///
+    /// Off, whatever the value, when `outlier_sigma` is 0 (the noise it needs is measured by the
+    /// outlier pass), when that pass finds no noise (a noiseless cloud or one of 100 points or
+    /// fewer), and where the kernel `relief_kernel × h` holds fewer than 3 points (a spacing below
+    /// about `0.5 × cell`, where `h` has its floor of `1.5 × cell`: denser data than the app's
+    /// merge). The absolute lengths ([`STACK_GAP`], [`RELIEF_SPREAD_MIN`]) are tuned to the Revo
+    /// laser-stray lattice and a 0.5 mm merge.
     pub relief_kernel: f32,
-    /// Times every edge whose midpoint lies more than [`REFINE_TOLERANCE`] off the surface, between
-    /// vertex normals more than [`REFINE_ANGLE_DEG`] apart, is split, the new vertex put onto the
-    /// surface ([`refine_curved_edges`]). Marching cubes at 0.7 mm put a 0.8 mm stroke, a 0.5 mm
+    /// Times every edge whose midpoint lies more than [`REFINE_TOLERANCE`] cells off the surface,
+    /// between vertex normals more than [`REFINE_ANGLE_DEG`] apart, is split, the new vertex put onto
+    /// the surface ([`refine_curved_edges`]); only if it ends within [`REFINE_ON_SURFACE`] × that of
+    /// the field (a vertex the arc limit stopped short of the surface is not placed). Growth is capped at [`REFINE_MAX_GROWTH`]
+    /// times the triangles. Marching cubes at 0.7 mm put a 0.8 mm stroke, a 0.5 mm
     /// fillet or a step's concave corner on one or two chords; the app's feature smoother then
     /// treats the chord's tilted faces as noise and flattens them (synthetic `box_edges`, after the
     /// smoothing: the 0.5 mm fillet's radius 1.13 -> 0.60 mm, the step's bead 0.39 -> 0.04 mm). Flat
@@ -139,15 +148,23 @@ impl Default for SurfaceConfig {
 const RELIEF_SPREAD_NOISE: f32 = 3.0;
 /// ... and at least this much (mm), for the smaller kernel to take over (fully at twice that).
 const RELIEF_SPREAD_MIN: f32 = 0.02;
+/// The relief field is looked at only where the plain field is within this many kernel radii of 0.
+const RELIEF_NEAR: f32 = 0.35;
 /// [`PointGrid::nr`]: the input normals are smoothed over this many spacings.
 const RELIEF_NORMAL_RADIUS: f32 = 1.5;
 /// Points facing within this cosine of the field's gradient count as layers of one surface in the
 /// relief test (about 14°): a smooth curved surface's points within `h` face further apart than
 /// that, the top and the floor of relief face the same way.
 const LAYER_FACING: f32 = 0.97;
-/// [`SurfaceConfig::refine_levels`]: an edge is split when its midpoint lies more than this (mm)
-/// off the surface ...
-const REFINE_TOLERANCE: f32 = 0.02;
+/// [`SurfaceConfig::refine_levels`]: an edge is split when its midpoint lies more than this many
+/// cells off the surface (0.02 mm at the app's 0.7 mm cell) ...
+const REFINE_TOLERANCE: f32 = 0.03;
+/// The new vertex must end within this many times the split tolerance of the zero level set (0.06 mm
+/// at 0.7 mm): the arc limit can stop the Newton steps short of it.
+const REFINE_ON_SURFACE: f32 = 3.0;
+/// A level of refinement is not run when the triangles would grow beyond this factor of the
+/// marching-cubes mesh (a part full of sub-3 mm radii).
+const REFINE_MAX_GROWTH: f32 = 4.0;
 /// ... and its end normals are more than this many degrees apart (noise on a flat area tilts them
 /// by a few degrees; a 0.7 mm edge on a sphere of R 15 by 2.7°).
 const REFINE_ANGLE_DEG: f32 = 15.0;
@@ -561,7 +578,9 @@ impl<'a> Field<'a> {
                 break;
             }
         }
-        if self.fine_h > 0.0 && h > 1.01 * self.fine_h {
+        // Far from the surface (corners a cell or more away) only the sign and a weight matter, and
+        // the relief changes the value by at most its height: skip the second look there.
+        if self.fine_h > 0.0 && h > 1.01 * self.fine_h && f.abs() < RELIEF_NEAR * h {
             // Relief: the points facing like the surface here stand in layers (a stroke's top and
             // the plate round it). Their spread about their mean offset decides how far the field
             // over the smaller kernel takes over; the same side of a thin wall is kept.
@@ -1275,9 +1294,13 @@ pub fn reconstruct(cloud: &PointCloud, config: &SurfaceConfig) -> (Mesh, Surface
     let mut vertices = vertices;
     round_open_edges(&mut vertices, &tris, 0.6 * c);
     let mut tris = tris;
+    let original = tris.len();
     for _ in 0..config.refine_levels {
         let before = tris.len();
-        tris = refine_curved_edges(&mut vertices, &tris, &field, REFINE_TOLERANCE, REFINE_ANGLE_DEG.to_radians().cos());
+        if before as f32 > REFINE_MAX_GROWTH / 2.0 * original as f32 {
+            break;
+        }
+        tris = refine_curved_edges(&mut vertices, &tris, &field, REFINE_TOLERANCE * c, REFINE_ANGLE_DEG.to_radians().cos());
         if tris.len() == before {
             break;
         }
@@ -1410,17 +1433,29 @@ fn refine_curved_edges(vertices: &mut Vec<Point3D>, tris: &[[u32; 3]], field: &F
             let half = 0.5 * pa.distance(pb);
             let limit = (REFINE_ARC * half * (0.25 * na.dot(nb).clamp(-1.0, 1.0).acos()).tan()).min(half);
             let mut y = m;
-            let mut normal = Vec3::ZERO;
             for _ in 0..3 {
                 let (f, g) = field.eval(y, false)?;
                 let gl2 = g.length_squared();
                 if gl2 < 1e-8 {
                     return None;
                 }
-                normal = g / gl2.sqrt();
                 y = m + (y - g * (f / gl2) - m).clamp_length_max(limit);
             }
-            (normal.dot(na + nb) > 0.0 && y.distance(m) > tol).then_some((y, normal))
+            // The vertex must end on the surface: the last update has not been evaluated yet, and
+            // a vertex the arc limit stopped short of the zero level set lies neither on the chord
+            // nor on the field (measured: on bore walls, pilot recesses and louvres it widened the
+            // openings by 0.1-0.5 mm and capped a louvre; with this check they are back at the old
+            // widths).
+            let (f, g) = field.eval(y, false)?;
+            let gl = g.length();
+            if gl < 1e-4 || (f / gl).abs() > REFINE_ON_SURFACE * tol {
+                return None;
+            }
+            let normal = g / gl;
+            if normal.dot(na + nb) <= 0.0 || y.distance(m) <= tol {
+                return None;
+            }
+            Some((y, normal))
         })
         .collect();
     let color = vertices.first().map_or(ColorRgba::new(210, 215, 225, 255), |v| v.color);
@@ -1527,6 +1562,8 @@ fn field_points(cloud: &PointCloud, config: &SurfaceConfig, stats: &mut SurfaceS
         // For the outlier pass's second look with the relief field.
         grid.stacked = stacked_layers(&grid, spacing);
     }
+    // The relief test compares with the larger of the noise and the typical layer spread (below).
+    let typical_before = if config.relief_kernel > 0.0 && config.outlier_sigma > 0.0 { typical_layer_spread(&grid, h) } else { 0.0 };
     if config.outlier_sigma > 0.0 {
         let probe = Field { grid: &grid, h, sigma_r: 0.5 * h, sigma_n: 0.8, iterations: config.robust_iterations, tangential: f32::MAX, side_vote: spacing, free_space_test: false, round_convex: false, fine_h: 0.0, fine_spread: 0.0 };
         let mut offs: Vec<f32> = grid.p.par_iter().enumerate().map(|(i, &p)| probe.eval_excluding(p, false, i).map_or(f32::MAX, |(f, _)| f.abs())).collect();
@@ -1542,7 +1579,7 @@ fn field_points(cloud: &PointCloud, config: &SurfaceConfig, stats: &mut SurfaceS
             // again with the relief field, it is on its surface. A point off on its own (a stray,
             // a glint) has no layer of its own around it and stays off.
             if config.relief_kernel > 0.0 {
-                let fine = Field { fine_h: config.relief_kernel * h, fine_spread: relief_spread(noise), ..probe };
+                let fine = Field { fine_h: config.relief_kernel * h, fine_spread: relief_spread(noise.max(typical_before)), ..probe };
                 offs = offs.par_iter().enumerate().map(|(i, &o)| if o > limit && o < f32::MAX { fine.eval_excluding(grid.p[i], false, i).map_or(o, |(f, _)| f.abs()) } else { o }).collect();
             }
             let removed = offs.iter().filter(|&&o| o > limit).count();

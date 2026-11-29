@@ -550,7 +550,7 @@ fn reconstruct_keeps_relief_narrower_than_the_support_radius() {
     // Before (eabc025, app defaults): strokes 52 % of their height raw, 31 % after the app's
     // smoothing, groove 3 % / 1 %. The plain field puts the top of a stroke 0.8 mm wide at the mean
     // of the stroke and the plate within the 1.8 mm kernel, the refit normals lose the step, and
-    // 0.7 mm triangles cannot hold a 0.6 mm groove. Now: strokes 111 % / 83 %, groove 41 % / 29 %
+    // 0.7 mm triangles cannot hold a 0.6 mm groove. Now: strokes 111 % / 81 %, groove 44 % / 38 %
     // (the edge refinement alone gives the groove 65 % / 50 % but the strokes only 52 % / 35 %).
     // The bumps (curved, not layered: the relief kernel does not take over) stay at 41 % / 21 %
     // and are not asserted.
@@ -593,26 +593,29 @@ fn step_cloud() -> PointCloud {
 /// How far the mesh cuts the convex edge of [`step_cloud`] off and fills its concave edge (mm):
 /// where each edge's bisector (into the material at the convex edge, out into the free corner at
 /// the concave one) crosses the mesh, at y = -5.5, -4.5, ..., 5.5; medians.
+/// Parameters t along `d` from `o` where the line crosses a triangle of the mesh (Möller-Trumbore).
+fn mesh_crossings(mesh: &Mesh, o: Vec3, d: Vec3) -> Vec<f32> {
+    mesh.triangles
+        .iter()
+        .filter_map(|t| {
+            let [a, b, c] = t.indices.map(|i| Vec3::from_array(mesh.vertices[i as usize].position));
+            let (e1, e2) = (b - a, c - a);
+            let p = d.cross(e2);
+            let det = e1.dot(p);
+            if det.abs() < 1e-9 {
+                return None;
+            }
+            let s = o - a;
+            let u = s.dot(p) / det;
+            let q = s.cross(e1);
+            let v = d.dot(q) / det;
+            (u >= 0.0 && v >= 0.0 && u + v <= 1.0).then(|| e2.dot(q) / det)
+        })
+        .collect()
+}
+
 fn step_edge_offsets(mesh: &Mesh) -> (f32, f32) {
-    let tris: Vec<[Vec3; 3]> = mesh.triangles.iter().map(|t| t.indices.map(|i| Vec3::from_array(mesh.vertices[i as usize].position))).collect();
-    // Möller-Trumbore: t along `d` from `o` where the line crosses a triangle.
-    let crossings = |o: Vec3, d: Vec3| -> Vec<f32> {
-        tris.iter()
-            .filter_map(|[a, b, c]| {
-                let (e1, e2) = (*b - *a, *c - *a);
-                let p = d.cross(e2);
-                let det = e1.dot(p);
-                if det.abs() < 1e-9 {
-                    return None;
-                }
-                let s = o - *a;
-                let u = s.dot(p) / det;
-                let q = s.cross(e1);
-                let v = d.dot(q) / det;
-                (u >= 0.0 && v >= 0.0 && u + v <= 1.0).then(|| e2.dot(q) / det)
-            })
-            .collect()
-    };
+    let crossings = |o: Vec3, d: Vec3| mesh_crossings(mesh, o, d);
     let offset = |corner: Vec2, dir: Vec2| {
         let d = Vec3::new(dir.x, 0.0, dir.y);
         let mut per: Vec<f32> = (-6..6)
@@ -630,7 +633,7 @@ fn step_edge_offsets(mesh: &Mesh) -> (f32, f32) {
 #[test]
 fn reconstruct_keeps_edges_sharp_through_the_smoothing() {
     // Before (eabc025, app defaults): the convex edge cut 0.49 mm deep raw and 0.53 mm after the
-    // app's smoothing, the concave one filled 0.34 / 0.35 mm (now 0.15 / 0.17 and 0.12 / 0.12).
+    // app's smoothing, the concave one filled 0.34 / 0.35 mm (now 0.20 / 0.20 and 0.12 / 0.12).
     // Marching cubes put each edge on one chord of a 0.7 mm cell and the smoother rounds the
     // chord's faces further; the edge refinement puts vertices onto the field along the edge.
     let (mut mesh, _) = crate::implicit::reconstruct(&step_cloud(), &SurfaceConfig::default());
@@ -662,4 +665,116 @@ fn relief_kernel_and_edge_refinement_leave_noisy_smooth_surfaces_alone() {
     eprintln!("{} -> {} triangles ({:.2} % more), vertices moved up to {moved:.4} mm", old.triangles.len(), new.triangles.len(), 100.0 * added);
     assert!(added < 0.01, "a noisy dome was refined: {} -> {} triangles", old.triangles.len(), new.triangles.len());
     assert!(moved < 0.01, "the relief kernel moved a noisy dome's vertices by {moved} mm");
+}
+
+/// A 2 mm plate (top and bottom face on a jittered 0.5 mm grid, noise 0.02 mm) with a through bore of
+/// R 1.6 mm round the origin whose wall is scanned as 5 rings of points (0.5 mm round, normals
+/// towards the axis), the way a bore comes out of a merged scan.
+fn bore_plate() -> PointCloud {
+    let mut v = Vec::new();
+    let s = 0.5f32;
+    for i in -30..=30 {
+        for j in -30..=30 {
+            let (x, y) = ((i as f32 + 0.4 * hash(i, j, 71)) * s, (j as f32 + 0.4 * hash(i, j, 72)) * s);
+            if x.hypot(y) > 1.62 && x.abs() < 14.0 && y.abs() < 14.0 {
+                v.push(oriented(Vec3::new(x, y, 0.02 * hash(i, j, 73)), Vec3::Z));
+                v.push(oriented(Vec3::new(x, y, -2.0 + 0.02 * hash(i, j, 74)), -Vec3::Z));
+            }
+        }
+    }
+    for k in 0..5 {
+        for a in 0..20 {
+            let ang = (a as f32 + 0.3 * hash(a, k, 75)) * std::f32::consts::TAU / 20.0;
+            let r = 1.6 + 0.02 * hash(a, k, 76);
+            v.push(oriented(Vec3::new(r * ang.cos(), r * ang.sin(), -0.2 - 0.4 * k as f32 + 0.1 * hash(a, k, 77)), -Vec3::new(ang.cos(), ang.sin(), 0.0)));
+        }
+    }
+    PointCloud::from_points(v)
+}
+
+/// The bore's diameter at mid-depth along x and y (mm), mean: the distance between the nearest
+/// crossings of the mesh either side of the axis.
+fn bore_diameter(mesh: &Mesh) -> f32 {
+    let along = |d: Vec3| {
+        let c = mesh_crossings(mesh, Vec3::new(0.0, 0.0, -1.0), d);
+        let pos = c.iter().copied().filter(|t| *t > 0.0).fold(f32::MAX, f32::min);
+        let neg = c.iter().copied().filter(|t| *t < 0.0).fold(f32::MIN, f32::max);
+        pos - neg
+    };
+    0.5 * (along(Vec3::X) + along(Vec3::Y))
+}
+
+#[test]
+fn edge_refinement_does_not_widen_a_bore() {
+    // Guard, not a reproduction: on the synthetic grille, pilot recesses and louvres the first
+    // refinement widened the openings by 0.1-0.5 mm (vertices the arc limit stopped short of the
+    // zero set, see `refined_vertices_lie_on_the_field`); this clean bore does not show it (it
+    // passes on 906696d too). It keeps the refinement from changing a bore's width.
+    let cloud = bore_plate();
+    let smoother = crate::FeatureSmoother { iterations: 4, sigma_normal: 0.5144, ..Default::default() };
+    let width = |levels: usize| {
+        let (mut mesh, _) = crate::implicit::reconstruct(&cloud, &SurfaceConfig { refine_levels: levels, ..Default::default() });
+        let raw = bore_diameter(&mesh);
+        smoother.smooth(&mut mesh);
+        (raw, bore_diameter(&mesh), mesh.triangles.len())
+    };
+    let (plain, refined) = (width(0), width(2));
+    eprintln!("bore diameter (true 3.2): raw / smoothed, triangles: no refinement {plain:?}, refined {refined:?}");
+    assert!((refined.1 - plain.1).abs() < 0.05, "refinement moved the bore from {} to {} mm", plain.1, refined.1);
+    assert!((refined.1 - 3.2).abs() < 0.25, "bore {} mm for 3.2", refined.1);
+}
+
+/// Largest and 99th percentile distance (mm) of the mesh's vertices from the field's zero set
+/// (`|f| / |grad f|` at the vertex), for the field over `cloud`.
+fn vertex_distances_from_the_field(cloud: &PointCloud, config: &SurfaceConfig) -> (f32, f32) {
+    let (mesh, _) = crate::implicit::reconstruct(cloud, config);
+    let mut d: Vec<f32> = with_field(cloud, config, |field| {
+        mesh.vertices
+            .iter()
+            .filter_map(|v| field.eval(Vec3::from_array(v.position), false))
+            .map(|(f, g)| (f / g.length().max(1e-6)).abs())
+            .collect()
+    });
+    d.sort_by(f32::total_cmp);
+    (d.last().copied().unwrap_or(0.0), d[d.len() * 99 / 100])
+}
+
+#[test]
+fn refined_vertices_lie_on_the_field() {
+    // A vertex the arc limit stopped short of the zero set lies neither on the chord nor on the
+    // surface (it widened bores by 0.1-0.5 mm on the synthetic grille). The 99th percentile of the
+    // vertices' distance from the field before this check (906696d): step 0.089 mm, bore plate
+    // 0.048, fine relief 0.072; now 0.048 (the unrefined mesh's own), 0.012, 0.030. The maxima are
+    // marching-cubes vertices at edges and do not change.
+    for (name, cloud) in [("step", step_cloud()), ("bore plate", bore_plate()), ("fine relief", fine_relief_cloud())] {
+        let plain = vertex_distances_from_the_field(&cloud, &SurfaceConfig { refine_levels: 0, ..Default::default() });
+        let refined = vertex_distances_from_the_field(&cloud, &SurfaceConfig::default());
+        eprintln!("{name}: vertices off the field (max, p99) mm: without refinement {plain:?}, refined {refined:?}");
+        assert!(refined.1 < plain.1.max(0.02) + 0.02, "{name}: 99 % of the refined mesh's vertices lie within {} mm of the field (unrefined mesh: {})", refined.1, plain.1);
+    }
+}
+
+#[test]
+fn stacked_layers_marks_stray_sheets_and_not_relief() {
+    // The relief field must stay off where a sheet of points lies 0.5-1.6 mm right behind another
+    // one facing the same way (laser strays, ghost layers), and on where relief's levels (0.3-0.4 mm
+    // apart, side by side) are.
+    let mark = |cloud: &PointCloud| {
+        let pts: Vec<(Vec3, Vec3, f32)> = cloud.points.iter().map(|p| (Vec3::from_array(p.position), Vec3::from_array(p.normal).normalize(), 1.0)).collect();
+        let grid = PointGrid::new(pts, 2.0);
+        let stacked = stacked_layers(&grid, 0.6);
+        stacked.iter().filter(|s| **s).count() as f32 / stacked.len() as f32
+    };
+    // The relief plate: nothing stacked (a few edge points at most).
+    let relief = mark(&fine_relief_cloud());
+    // The same plate with a second, equally dense sheet 0.8 mm behind it.
+    let mut doubled = fine_relief_cloud();
+    let behind: Vec<_> = doubled.points.iter().map(|p| scancraft_core::Point3D { position: [p.position[0], p.position[1], p.position[2] - 0.8], ..p.clone() }).collect();
+    for p in behind {
+        doubled.push(p);
+    }
+    let both = mark(&doubled);
+    eprintln!("stacked share: relief plate {relief:.3}, with a sheet 0.8 mm behind {both:.3}");
+    assert!(relief < 0.03, "relief marked as stacked layers: {relief}");
+    assert!(both > 0.9, "a sheet 0.8 mm behind another is not marked: {both}");
 }

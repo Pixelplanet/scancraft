@@ -20,7 +20,7 @@
 //!
 //! Variants (`--variants`, default all): `app` (the app's path, raw and smoothed), `merge=P`
 //! (Merge pitch P mm, then the app's path), `noprep` (the merged points straight into the mesher),
-//! `cell=C`, `detail=D`, `outlier=S` (the mesher's `outlier_sigma`; 0 also skips its layer
+//! `cell=C`, `detail=D`, `refine=N` (`refine_levels`), `relief=K` (`relief_kernel`; 0 = off), `outlier=S` (the mesher's `outlier_sigma`; 0 also skips its layer
 //! filter), `norefit`, `normalpasses=N`, `smooth=N` (smoother iterations).
 //!
 //! Writes `<out dir>/<scene>/relief.json` when an out dir is given.
@@ -153,6 +153,14 @@ fn run(dir: &std::path::Path, variants: &[String]) -> Value {
                 stages.insert(format!("{v} prepared"), point_relief(&truth, &oriented(&p)));
                 mesh_stage(v, &p, &config, None, &mut stages, &mut info);
             }
+            ("refine", Some(n)) => {
+                config.refine_levels = n as usize;
+                mesh_stage(v, &prepared, &config, None, &mut stages, &mut info)
+            }
+            ("relief", Some(k)) => {
+                config.relief_kernel = k;
+                mesh_stage(v, &prepared, &config, None, &mut stages, &mut info)
+            }
             ("noprep", _) => mesh_stage(v, &merged, &config, None, &mut stages, &mut info),
             ("cell", Some(c)) => {
                 config.cell_mm = c;
@@ -191,7 +199,7 @@ fn mesh_relief(truth: &Truth, samples: &TruthSamples, mesh: &Mesh) -> Value {
     let mut out = Map::new();
     for f in &e.features {
         let mut m = Map::new();
-        for k in ["height_kept", "height_kept_worst", "tops_missing", "edge_dist_median_mm", "rounding_radius_median_mm", "edge_bead_max_mm", "top_relief_std_mm", "diameter_mid_mm", "width_mid_mm", "open"] {
+        for k in ["height_kept", "height_kept_worst", "tops_missing", "edge_dist_median_mm", "rounding_radius_median_mm", "edge_bead_max_mm", "top_relief_std_mm", "diameter_mid_mm", "width_mid_mm", "open", "pilot_mm", "depth_kept"] {
             if let Some(v) = f.metrics.get(k) {
                 m.insert(k.into(), v.clone());
             }
