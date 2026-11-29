@@ -11,23 +11,16 @@
 //! evaluation), so a change to the mesher can be checked in seconds. Topology does not depend on
 //! the marker fairing that follows in the app, so the loop counts are the app's.
 //!
-//! A loop of the mesh is a **pinhole** when the true surface crosses its middle (a line through
-//! its centroid along the loop's normal meets the part within the loop's radius, at least 1 mm:
-//! marching cubes leaves the rim of a pinhole up to a cell off the surface) and that place
-//! was measured (merged points within 0.7 mm). Pinholes are on an **edge** when the true normals
-//! within 1 mm of the crossing differ by more than 25° (convex and concave edges, rims, relief
-//! flanks), else on a **face**. A loop whose middle the true surface does not cross is an
-//! **opening** (a hole through the part, an open rim, the outline of a one-sided scan); one
-//! whose crossing was not measured is **unmeasured**. `pin_mm` sums the pinholes' perimeters (a
-//! few long open stretches and many small holes can have the same count). With `--csv` every loop goes to
+//! The kinds (edge / face pinholes, openings, unmeasured) are those of [`scancraft_synth::loops`].
+//! `pin_mm` sums the pinholes' perimeters (a few long open stretches and many small holes can have
+//! the same count). With `--csv` every loop goes to
 //! `<eval dir>/<scene>/loops.csv` (kind, perimeter, edges, centroid, crossing, normal spread).
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use glam::{DVec3, Vec3};
-use scancraft_core::{Mesh, PointCloud};
-use scancraft_synth::sdf::project_to_surface;
+use glam::Vec3;
+use scancraft_core::PointCloud;
+use scancraft_synth::loops::{boundary_loops, centroid, classify, PointHash};
 use scancraft_synth::write::Truth;
 
 #[derive(Default, Clone, Copy)]
@@ -116,117 +109,3 @@ fn read_cloud(path: &Path) -> Option<PointCloud> {
     scancraft_io::import_scan(path).ok().map(|s| s.to_point_cloud())
 }
 
-/// Points hashed by cell for "any point within `r`".
-struct PointHash {
-    r: f32,
-    cells: HashMap<(i32, i32, i32), Vec<Vec3>>,
-}
-
-impl PointHash {
-    fn new(points: &[Vec3], r: f32) -> Self {
-        let mut cells: HashMap<(i32, i32, i32), Vec<Vec3>> = HashMap::new();
-        for p in points {
-            let k = (*p / r).floor().as_ivec3();
-            cells.entry((k.x, k.y, k.z)).or_default().push(*p);
-        }
-        PointHash { r, cells }
-    }
-
-    fn count_within(&self, x: Vec3) -> usize {
-        let k = (x / self.r).floor().as_ivec3();
-        let mut n = 0;
-        for dz in -1..=1 {
-            for dy in -1..=1 {
-                for dx in -1..=1 {
-                    if let Some(v) = self.cells.get(&(k.x + dx, k.y + dy, k.z + dz)) {
-                        n += v.iter().filter(|p| p.distance_squared(x) < self.r * self.r).count();
-                    }
-                }
-            }
-        }
-        n
-    }
-}
-
-/// Boundary loops as vertex positions (edges used by one triangle, chained head to tail; a
-/// vertex where two loops touch is followed along the first free edge).
-fn boundary_loops(mesh: &Mesh) -> Vec<Vec<Vec3>> {
-    let mut count: HashMap<(u32, u32), u32> = HashMap::new();
-    for t in &mesh.triangles {
-        let i = t.indices;
-        for k in 0..3 {
-            let (a, b) = (i[k], i[(k + 1) % 3]);
-            *count.entry((a.min(b), a.max(b))).or_default() += 1;
-        }
-    }
-    let mut next: HashMap<u32, Vec<u32>> = HashMap::new();
-    for t in &mesh.triangles {
-        let i = t.indices;
-        for k in 0..3 {
-            let (a, b) = (i[k], i[(k + 1) % 3]);
-            if count[&(a.min(b), a.max(b))] == 1 {
-                next.entry(a).or_default().push(b);
-            }
-        }
-    }
-    let pos = |i: u32| Vec3::from(mesh.vertices[i as usize].position);
-    let mut loops = Vec::new();
-    let starts: Vec<u32> = next.keys().copied().collect();
-    for s in starts {
-        while next.get(&s).is_some_and(|v| !v.is_empty()) {
-            let mut l = vec![pos(s)];
-            let mut a = s;
-            loop {
-                let Some(b) = next.get_mut(&a).and_then(|v| v.pop()) else { break };
-                if b == s {
-                    break;
-                }
-                l.push(pos(b));
-                a = b;
-                if l.len() > 1_000_000 {
-                    break;
-                }
-            }
-            loops.push(l);
-        }
-    }
-    loops
-}
-
-fn centroid(l: &[Vec3]) -> Vec3 {
-    l.iter().copied().sum::<Vec3>() / l.len() as f32
-}
-
-/// (kind, where the true surface crosses the loop's middle, spread of the true normals there).
-fn classify(truth: &Truth, near: &PointHash, l: &[Vec3]) -> (&'static str, Vec3, f32) {
-    let c = centroid(l);
-    let radius = l.iter().map(|p| p.distance(c)).fold(0.0f32, f32::max).max(0.35);
-    let mut area = Vec3::ZERO;
-    for i in 0..l.len() {
-        area += (l[i] - c).cross(l[(i + 1) % l.len()] - c);
-    }
-    let sdf = |p: DVec3| truth.part.sdf(p);
-    let cd = c.as_dvec3();
-    let dir = if area.length() > 1e-6 { area.normalize().as_dvec3() } else { truth.part.normal(project_to_surface(sdf, cd)) };
-    let r = radius.max(1.0) as f64;
-    let roots = scancraft_synth::eval::truth_roots(truth, cd, dir, -r, r);
-    let Some(t) = roots.iter().copied().min_by(|a, b| a.abs().total_cmp(&b.abs())) else { return ("opening", c, 0.0) };
-    let q = cd + dir * t;
-    if near.count_within(q.as_vec3()) < 3 {
-        return ("unmeasured", q.as_vec3(), 0.0);
-    }
-    // Normal spread of the true surface within 1 mm of q.
-    let nq = truth.part.normal(q);
-    let (u, v) = nq.any_orthonormal_pair();
-    let mut spread = 0.0f64;
-    for k in 0..12 {
-        let a = k as f64 / 12.0 * std::f64::consts::TAU;
-        for rr in [0.5, 1.0] {
-            let p = project_to_surface(sdf, q + (u * a.cos() + v * a.sin()) * rr);
-            if p.distance(q) < 1.5 {
-                spread = spread.max(truth.part.normal(p).dot(nq).clamp(-1.0, 1.0).acos().to_degrees());
-            }
-        }
-    }
-    (if spread > 25.0 { "edge" } else { "face" }, q.as_vec3(), spread as f32)
-}

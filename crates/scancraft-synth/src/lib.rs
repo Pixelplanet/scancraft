@@ -14,6 +14,7 @@
 
 pub mod app_pipeline;
 pub mod eval;
+pub mod loops;
 pub mod memory;
 pub mod mkf;
 pub mod realism;
