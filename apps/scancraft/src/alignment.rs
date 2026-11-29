@@ -31,6 +31,15 @@ pub fn checked_verdict(quality: &Quality, check: Option<&AlignCheck>) -> Verdict
     }
 }
 
+/// The verdict of placement `index` of a result: an alternative (index > 0) is a guess however
+/// good it looks, so it is at most Fair, whether or not the search flagged an ambiguity.
+pub fn placement_verdict(quality: &Quality, check: Option<&AlignCheck>, index: usize) -> Verdict {
+    match checked_verdict(quality, check) {
+        Verdict::Good if index > 0 => Verdict::Fair,
+        v => v,
+    }
+}
+
 /// Most placements the preview offers to step through.
 pub const MAX_PLACEMENTS: usize = 8;
 
@@ -469,6 +478,10 @@ mod tests {
         assert_eq!(checked_verdict(&good, Some(&check(good, false))), Verdict::Fair);
         let under_table = Quality { below_support: 0.3, ..good };
         assert_eq!(checked_verdict(&good, Some(&check(under_table, true))), Verdict::Poor);
+        // An alternative placement is a guess even when nothing flagged an ambiguity.
+        assert_eq!(placement_verdict(&good, Some(&check(good, true)), 0), Verdict::Good);
+        assert_eq!(placement_verdict(&good, Some(&check(good, true)), 1), Verdict::Fair);
+        assert_eq!(placement_verdict(&under_table, Some(&check(under_table, true)), 1), Verdict::Poor);
     }
 
     #[test]

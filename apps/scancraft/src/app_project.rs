@@ -596,6 +596,8 @@ impl ScanCraftApp {
         for m in &pass.markers {
             m.centre.to_array().map(f32::to_bits).hash(&mut h);
             m.normal.map(|n| n.to_array().map(f32::to_bits)).hash(&mut h);
+            // marker_sites rejects stickers by radius.
+            m.radius_mm.map(f32::to_bits).hash(&mut h);
         }
         let key = h.finish();
         let mut cache = self.marker_use.lock().ok()?;
@@ -923,7 +925,7 @@ impl ScanCraftApp {
         let (pass, index) = (preview.pass, index % preview.placements.len());
         let (n, placement) = (preview.placements.len(), preview.placements[index]);
         let Some(layer) = self.placed_layer(pass, &placement.alignment.transform) else { return };
-        let verdict = alignment::checked_verdict(&placement.alignment.quality, Some(&placement.check));
+        let verdict = alignment::placement_verdict(&placement.alignment.quality, Some(&placement.check), index);
         if let Some(p) = self.align_preview.as_mut() {
             p.alignment = placement.alignment;
             p.check = Some(placement.check);
@@ -931,8 +933,9 @@ impl ScanCraftApp {
             p.layer = layer;
         }
         let tone = if verdict == scancraft_align::Verdict::Good { Tone::Success } else { Tone::Warning };
-        let which = if index == 0 { "the best placement".to_string() } else { format!("alternative {index}") };
-        self.say(tone, format!("Placement {} of {n}: {which} ({:.0} % of the best fit's score; {}) · check it, then Accept", index + 1, placement.score_ratio * 100.0, alignment::placement_how(placement.symmetry)));
+        let which = if index == 0 { "best".to_string() } else { format!("{:.0} %", placement.score_ratio * 100.0) };
+        let note = if index == 0 { "" } else { " · an alternative, not a confident result" };
+        self.say(tone, format!("Placement {} of {n} · {which} ({}){note} · check it, then Accept", index + 1, alignment::placement_how(placement.symmetry)));
     }
 
     /// The next placement of the proposed alignment, after the last the best again.

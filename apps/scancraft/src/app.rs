@@ -4247,7 +4247,7 @@ mod tests {
         assert_eq!(p.alignment.transform.translation, poses[1].translation);
         assert_eq!(p.check.unwrap().agreeing, 4, "the check of the shown placement");
         assert_eq!(first_point(&app), at(&poses[1]), "the preview moved");
-        assert!(app.status.contains("Placement 2 of 3") && app.status.contains("alternative 1"), "{}", app.status);
+        assert!(app.status.contains("Placement 2 of 3") && app.status.contains("alternative"), "{}", app.status);
         assert_eq!(app.tone, Tone::Warning);
         app.next_placement();
         assert_eq!(app.align_preview.as_ref().unwrap().shown, 2);

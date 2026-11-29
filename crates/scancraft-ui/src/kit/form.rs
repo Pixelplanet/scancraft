@@ -315,10 +315,17 @@ fn button_at(ui: &mut Ui, rect: Rect, label: &str, kind: Button, enabled: bool) 
     response
 }
 
+/// The width [`button`] takes for `label`: the text plus the face's own inset on both sides
+/// (`paint_button` ellipsises into the rect shrunk by `space_8`, so the padding must be that).
+pub fn button_width(ui: &Ui, label: &str) -> f32 {
+    let t = Tokens::get();
+    (label_width(ui, label) + 2.0 * t.space_8).max(t.space_24 * 2.5)
+}
+
 /// The kit button (`button_widget`).
 pub fn button(ui: &mut Ui, label: &str, kind: Button, enabled: bool) -> Response {
     let t = Tokens::get();
-    let width = (label_width(ui, label) + 2.0 * ui.spacing().button_padding.x).max(t.space_24 * 2.5);
+    let width = button_width(ui, label);
     let (rect, _) = ui.allocate_exact_size(vec2(width, t.form_button_height), Sense::hover());
     button_at(ui, rect, label, kind, enabled)
 }

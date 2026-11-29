@@ -1572,7 +1572,7 @@ fn align_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
         let name = app.passes.iter().find(|p| p.id == preview.pass).map(|p| p.name.clone()).unwrap_or_default();
         let q = preview.alignment.quality;
         let check = preview.check;
-        let verdict = alignment::checked_verdict(&q, check.as_ref());
+        let verdict = alignment::placement_verdict(&q, check.as_ref(), preview.shown);
         let method = preview.method.label();
         kit::section_heading(ui, "Proposed alignment");
         kit::row(ui, "Pass", |ui| kit::value_text(ui, &name, false));
@@ -1585,7 +1585,18 @@ fn align_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                 None => "Not found the other way".to_string(),
             };
             kit::row(ui, "Both ways", |ui| kit::value_text(ui, &both, !c.consistent));
-            kit::row(ui, "Runs", |ui| kit::value_text(ui, &format!("{} of {} agree", c.agreeing, c.runs), true));
+            let symmetry = (preview.placements.len() > 1).then(|| preview.placements[preview.shown.min(preview.placements.len() - 1)].symmetry).flatten();
+            if symmetry.is_some() {
+                // Feature runs do not produce this placement, so "0 of 6 agree" would read as a failure.
+                kit::row(ui, "Found by", |ui| kit::value_text(ui, "Symmetry search", false)).on_hover_text(format!(
+                    "This placement comes from the symmetry search, not from the feature runs ({} of {} runs agree with it): {}.",
+                    c.agreeing,
+                    c.runs,
+                    alignment::placement_how(symmetry)
+                ));
+            } else {
+                kit::row(ui, "Runs", |ui| kit::value_text(ui, &format!("{} of {} agree", c.agreeing, c.runs), true));
+            }
             if c.reverse.contradicted() {
                 kit::status_line(ui, "Seen from the other pass this fit contradicts what was measured.", t.error);
             }
@@ -1607,9 +1618,9 @@ fn align_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
         let mut step = false;
         if preview.placements.len() > 1 {
             let shown = &preview.placements[preview.shown.min(preview.placements.len() - 1)];
-            let n = preview.placements.len() - 1;
-            let which = if preview.shown == 0 { format!("Best of {} placements", n + 1) } else { format!("Alternative {} of {n} · {:.0} %", preview.shown, shown.score_ratio * 100.0) };
-            kit::row(ui, "Placement", |ui| kit::value_text(ui, &which, false)).on_hover_text(format!("{}: {}. The percentage is its score over the best placement's.", if preview.shown == 0 { "Best placement" } else { "Alternative" }, alignment::placement_how(shown.symmetry)));
+            let n = preview.placements.len();
+            let which = if preview.shown == 0 { format!("{} of {n} · best", preview.shown + 1) } else { format!("{} of {n} · {:.0} %", preview.shown + 1, shown.score_ratio * 100.0) };
+            kit::row(ui, "Placement", |ui| kit::value_text(ui, &which, false)).on_hover_text(format!("{}: {}. The percentage is its score over the best placement's; an alternative is never shown as Good.", if preview.shown == 0 { "Best placement" } else { "Alternative placement" }, alignment::placement_how(shown.symmetry)));
             step = kit::wide_button(ui, "Next Placement", Button::Normal, true).on_hover_text("Show the next placement the search found; after the last the best one is shown again. Accept takes the one shown.").clicked();
         }
         ui.add_space(t.space_4);

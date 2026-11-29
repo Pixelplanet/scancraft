@@ -282,13 +282,15 @@ pub struct SceneFrame {
     pub removal_colour: Option<[f32; 3]>,
     /// How far (mm) a marked point is pulled towards the eye for the second, marks-only pass, so
     /// a point that lies up to this far behind the visible surface still shows as a red dot on
-    /// top of it (see [`REMOVAL_SEE_THROUGH_MM`]).
+    /// top of it (see [`REMOVAL_SEE_THROUGH_MM`]). `0` (the default) switches the pass off: marks
+    /// are only a tint in the normal points pass, with normal depth testing. Use it only for
+    /// previews whose marks lie behind a surface (Remove Strays): a thin part would otherwise be
+    /// painted over by the table under it.
     pub removal_see_through_mm: f32,
 }
 
-/// Default for [`SceneFrame::removal_see_through_mm`]: Remove Strays marks points 0.4-1.6 mm
-/// behind the surface; the table behind a part (far more) stays hidden by the part.
-pub const REMOVAL_SEE_THROUGH_MM: f32 = 3.0;
+/// The see-through lift for Remove Strays, which marks points 0.4-1.6 mm behind the surface.
+pub const REMOVAL_SEE_THROUGH_MM: f32 = 2.0;
 
 impl SceneFrame {
     pub fn new(camera: &Camera, viewport_px: [f32; 2]) -> Self {
@@ -307,7 +309,7 @@ impl SceneFrame {
             grid: None,
             cut: None,
             removal_colour: None,
-            removal_see_through_mm: REMOVAL_SEE_THROUGH_MM,
+            removal_see_through_mm: 0.0,
         }
     }
 
@@ -322,11 +324,13 @@ struct PointSlot {
     len: usize,
     capacity: usize,
     buffer: Option<wgpu::Buffer>,
+    /// Some point of the layer carries a removal mark (the marks pass skips the others).
+    has_marks: bool,
 }
 
 impl PointSlot {
     fn new() -> Self {
-        PointSlot { generation: u64::MAX, len: 0, capacity: 0, buffer: None }
+        PointSlot { generation: u64::MAX, len: 0, capacity: 0, buffer: None, has_marks: false }
     }
 
     fn sync(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, layer: &PointLayer) {
@@ -334,10 +338,12 @@ impl PointSlot {
         let n = layer.points.len();
         let incremental = layer.generation == self.generation && n >= self.len && n <= self.capacity && self.buffer.is_some();
         if incremental {
+            self.has_marks |= layer.points[self.len.min(n)..n].iter().any(GpuPoint::is_marked);
             if n > self.len {
                 queue.write_buffer(self.buffer.as_ref().unwrap(), (self.len * size) as u64, bytemuck::cast_slice(&layer.points[self.len..n]));
             }
         } else {
+            self.has_marks = layer.points.iter().any(GpuPoint::is_marked);
             let capacity = (n.max(4096) * 3 / 2).next_power_of_two();
             if capacity > self.capacity || self.buffer.is_none() || capacity < self.capacity / 4 {
                 self.buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
@@ -507,7 +513,7 @@ impl SceneRenderer {
             self.point_slots.push(PointSlot::new());
         }
         self.draw_points.clear();
-        self.draw_marks = frame.removal_colour.is_some();
+        self.draw_marks = marks_pass_wanted(frame);
         for (i, layer) in frame.points.iter().enumerate() {
             self.point_slots[i].sync(device, queue, layer);
             if self.point_slots[i].len > 0 {
@@ -607,7 +613,7 @@ impl SceneRenderer {
             render_pass.set_pipeline(&self.marked_pipeline);
             for &(i, _) in self.draw_points.iter().filter(|(_, o)| !o) {
                 let slot = &self.point_slots[i];
-                if let Some(buffer) = &slot.buffer {
+                if let (Some(buffer), true) = (&slot.buffer, slot.has_marks) {
                     render_pass.set_vertex_buffer(0, buffer.slice(..(slot.len * std::mem::size_of::<GpuPoint>()) as u64));
                     render_pass.draw(0..6, 0..slot.len as u32);
                 }
@@ -624,6 +630,11 @@ impl SceneRenderer {
             render_pass.draw(0..*n_outline, 0..1);
         }
     }
+}
+
+/// Whether the see-through marks pass runs: marks shown and a lift asked for.
+fn marks_pass_wanted(frame: &SceneFrame) -> bool {
+    frame.removal_colour.is_some() && frame.removal_see_through_mm > 0.0
 }
 
 /// The shader's uniforms for `frame`.
@@ -765,7 +776,7 @@ mod tests {
         let cam = Camera::default();
         let mut frame = SceneFrame::new(&cam, [800.0, 600.0]);
         let u = frame_uniforms(&frame);
-        assert_eq!((u.cut_style[3], u.ramp[3]), (0.0, REMOVAL_SEE_THROUGH_MM), "no marks without a removal colour");
+        assert_eq!((u.cut_style[3], u.ramp[3]), (0.0, 0.0), "no marks and no lift by default");
         assert!(frame.removal_colour.is_none());
         frame.removal_colour = Some([0.9, 0.2, 0.2]);
         frame.removal_see_through_mm = 2.5;
@@ -776,6 +787,38 @@ mod tests {
         assert_eq!(frame_uniforms(&frame).ramp[3], 0.0, "never pushes points away from the eye");
         // The ramp's other fields are where the height shading reads them.
         assert_eq!(frame_uniforms(&frame).ramp[..2], frame.height_range);
+    }
+
+    /// CPU mirror of `vs_points_marked`'s position: clip-space depth (z / w) of the point pulled
+    /// `lift` mm towards the eye.
+    fn lifted_depth(view_proj: glam::Mat4, eye: glam::Vec3, p: glam::Vec3, lift: f32) -> f32 {
+        let lifted = p + (eye - p).normalize() * lift;
+        let c = view_proj * lifted.extend(1.0);
+        c.z / c.w
+    }
+
+    #[test]
+    fn the_marked_lift_moves_a_point_towards_the_eye_and_is_off_unless_asked() {
+        let cam = Camera::default();
+        let frame = SceneFrame::new(&cam, [800.0, 600.0]);
+        let target = cam.target;
+        let eye = frame.eye;
+        let p = target;
+        let lift = REMOVAL_SEE_THROUGH_MM;
+        let plain = lifted_depth(frame.view_proj, eye, p, 0.0);
+        let lifted = lifted_depth(frame.view_proj, eye, p, lift);
+        assert!(lifted < plain, "lifted depth {lifted} must be nearer than {plain}");
+        // The shader reads the lift from the uniform: off by default, so no point moves.
+        assert_eq!(frame_uniforms(&frame).ramp[3], 0.0);
+        let mut f = frame;
+        f.removal_see_through_mm = lift;
+        assert_eq!(frame_uniforms(&f).ramp[3], lift);
+        // The marks pass runs only with marks shown and a lift above zero.
+        assert!(!marks_pass_wanted(&f), "a lift without marks");
+        f.removal_colour = Some([1.0, 0.0, 0.0]);
+        assert!(marks_pass_wanted(&f));
+        f.removal_see_through_mm = 0.0;
+        assert!(!marks_pass_wanted(&f), "marks without a lift are the plain tint");
     }
 
     #[test]

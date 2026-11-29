@@ -4,4 +4,4 @@ pub mod camera;
 pub mod scene;
 
 pub use camera::{Camera, CameraPreset};
-pub use scene::{CutView, GpuMesh, GpuPoint, GpuVertex, GridSpec, MeshLayer, MeshShading, PointLayer, PointShading, SceneFrame, SceneRenderer, gpu_points, install};
+pub use scene::{CutView, GpuMesh, GpuPoint, GpuVertex, GridSpec, MeshLayer, MeshShading, PointLayer, PointShading, SceneFrame, SceneRenderer, REMOVAL_SEE_THROUGH_MM, gpu_points, install};

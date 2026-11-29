@@ -131,6 +131,11 @@ pub fn central(app: &mut ScanCraftApp, root: &mut egui::Ui) {
         if proposing || isolating {
             let c = t.error;
             frame.removal_colour = Some([c.r() as f32 / 255.0, c.g() as f32 / 255.0, c.b() as f32 / 255.0]);
+            // Only Remove Strays marks points that lie behind the visible surface; every other
+            // preview (Isolate Object's table under a thin part, Crop, Downsample, Outliers) is
+            // a plain tint with normal depth, or a thin part would be painted over by its table.
+            let strays = proposing && app.shown_proposal().is_some_and(|p| matches!(p.spec, crate::removal::Spec::Strays));
+            frame.removal_see_through_mm = if strays { scancraft_render::REMOVAL_SEE_THROUGH_MM } else { 0.0 };
         }
         if !isolating && !ai_has_preview && !exclusive {
             if let Some(a) = &app.align_preview {
@@ -390,13 +395,6 @@ fn camera_input(app: &mut ScanCraftApp, ui: &egui::Ui, response: &egui::Response
 /// Widest a toast's message gets before it wraps (points).
 const TOAST_MESSAGE_WIDTH: f32 = 520.0;
 
-/// The width a kit button with `label` takes (`kit::button`).
-fn toast_button_width(ui: &egui::Ui, label: &str) -> f32 {
-    let t = Tokens::get();
-    let text = ui.painter().layout_no_wrap(label.to_string(), egui::FontId::proportional(t.font_label), t.form_ink).size().x;
-    (text + 2.0 * ui.spacing().button_padding.x).max(t.space_24 * 2.5)
-}
-
 /// The toast under the ribbon: its message on top (wrapped at [`TOAST_MESSAGE_WIDTH`]), and below
 /// it, right-aligned, the choice it offers, Undo and a close button. The buttons never share a row
 /// with the message, so a long message cannot push them over one another; the toast is as wide as
@@ -412,7 +410,7 @@ fn toast(app: &mut ScanCraftApp, ctx: &egui::Context, top_centre: egui::Pos2) {
         kit::frame(Surface::Toast).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
             let galley = ui.painter().layout(message.clone(), egui::FontId::proportional(t.font_body), t.text, TOAST_MESSAGE_WIDTH);
             let gap = ui.spacing().item_spacing.x;
-            let buttons = action.map_or(0.0, |a| toast_button_width(ui, a.label()) + gap) + toast_button_width(ui, "Undo") + gap + t.form_close_size;
+            let buttons = action.map_or(0.0, |a| kit::button_width(ui, a.label()) + gap) + kit::button_width(ui, "Undo") + gap + t.form_close_size;
             let width = galley.size().x.ceil().max(buttons.ceil()).min(TOAST_MESSAGE_WIDTH.max(buttons.ceil()));
             ui.set_width(width);
             ui.add(egui::Label::new(egui::RichText::new(&message).size(t.font_body).color(t.text)).wrap());
