@@ -91,15 +91,16 @@ pub struct SurfaceConfig {
     /// scanned wall) is not bridged any further than without the setting.
     pub sparse_faces: bool,
     /// Keep relief narrower than the support radius: where the points within `h` that face like
-    /// the surface stand in layers spread wider than [`RELIEF_SPREAD_NOISE`] noise deviations
-    /// (at least [`RELIEF_SPREAD_MIN`] mm; the noise is measured in the outlier pass), the field is
+    /// the surface stand in layers spread wider than [`RELIEF_SPREAD_NOISE`] times the surface's own
+    /// roughness ([`PointGrid::noise`]; at least [`RELIEF_SPREAD_MIN`] mm), the field is
     /// blended towards the field over a kernel of `relief_kernel × h`, fully at twice that
     /// spread. The outlier pass measures a point beyond its limit again with that field before it
     /// drops it. 0 = off. A raised stroke 0.8 mm wide covers less than half of a 2 mm kernel, so
     /// the plain field puts its top at the mean of the stroke and the plate around it, and the
     /// outlier pass dropped the floors of engravings. Noise and a smooth curved surface do not
     /// stand in layers (only points facing within ~14° of the gradient are compared, and the
-    /// spread must stand clearly above the noise), so the wide kernel stays on them. The relief
+    /// spread must stand clearly above the roughness), so the wide kernel stays on them; nor do
+    /// laser strays behind a surface ([`stacked_layers`]). The relief
     /// field runs over the input normals (smoothed among similar ones, [`PointGrid::nr`]), not the
     /// refitted ones, whose plane fit straddles the relief's levels.
     pub relief_kernel: f32,
@@ -107,8 +108,8 @@ pub struct SurfaceConfig {
     /// vertex normals more than [`REFINE_ANGLE_DEG`] apart, is split, the new vertex put onto the
     /// surface ([`refine_curved_edges`]). Marching cubes at 0.7 mm put a 0.8 mm stroke, a 0.5 mm
     /// fillet or a step's concave corner on one or two chords; the app's feature smoother then
-    /// treats the chord's tilted faces as noise and flattens them (on the synthetic relief plate:
-    /// the stroke tops 89 % of their height raw, 68 % smoothed, against 61 / 42 % without). Flat
+    /// treats the chord's tilted faces as noise and flattens them (synthetic `box_edges`, after the
+    /// smoothing: the 0.5 mm fillet's radius 1.13 -> 0.60 mm, the step's bead 0.39 -> 0.04 mm). Flat
     /// and gently curved areas keep their triangles. 0 = off.
     pub refine_levels: usize,
 }
@@ -134,7 +135,7 @@ impl Default for SurfaceConfig {
     }
 }
 
-/// [`SurfaceConfig::relief_kernel`]: the layers must spread this many noise deviations ...
+/// [`SurfaceConfig::relief_kernel`]: the layers must spread this many times [`PointGrid::noise`] ...
 const RELIEF_SPREAD_NOISE: f32 = 3.0;
 /// ... and at least this much (mm), for the smaller kernel to take over (fully at twice that).
 const RELIEF_SPREAD_MIN: f32 = 0.02;
