@@ -182,8 +182,10 @@ struct PointGrid {
     /// Per-point tangential limit (mm) of the field's "near the sampled surface" test, at least
     /// [`Field::tangential`]; empty = that one for every point ([`local_tangential`]).
     tan: Vec<f32>,
-    /// Noise deviation of the points about the field (mm), measured in the outlier pass; 0 = not
-    /// measured (then [`SurfaceConfig::relief_kernel`] is off).
+    /// What the relief test compares layer spreads with (mm): the larger of the points' noise
+    /// deviation about the field (outlier pass) and the median layer spread over the cloud
+    /// ([`typical_layer_spread`]: correlated noise, hatching and curvature, which the first does
+    /// not see); 0 = not measured (then [`SurfaceConfig::relief_kernel`] is off).
     noise: f32,
     /// Per point: another layer of points facing the same way lies right in front of or behind
     /// it ([`stacked_layers`]); empty = none marked. The relief field stays off there.
@@ -563,32 +565,7 @@ impl<'a> Field<'a> {
             // the plate round it). Their spread about their mean offset decides how far the field
             // over the smaller kernel takes over; the same side of a thin wall is kept.
             let gn = grad.normalize_or_zero();
-            let (mut sw, mut s1, mut s2) = (0.0f32, 0.0f32, 0.0f32);
-            let mut stacked = false;
-            for &i in idx.as_slice() {
-                let i = i as usize;
-                let n = normals[i];
-                if n.dot(gn) < LAYER_FACING {
-                    continue;
-                }
-                let d = x - g.p[i];
-                let t = 1.0 - d.length_squared() * inv_h2;
-                if t <= 0.0 {
-                    continue;
-                }
-                if g.stacked.get(i).copied().unwrap_or(false) {
-                    stacked = true;
-                    break;
-                }
-                let w = g.w[i] * t * t * t * t;
-                let fx = d.dot(n);
-                sw += w;
-                s1 += w * fx;
-                s2 += w * fx * fx;
-            }
-            if sw > 1e-12 && !stacked {
-                let mean = s1 / sw;
-                let spread = (s2 / sw - mean * mean).max(0.0).sqrt();
+            if let Some(spread) = layer_spread(g, x, gn, h, idx.as_slice().iter().map(|&i| i as usize), normals) {
                 let blend = (spread / self.fine_spread - 1.0).clamp(0.0, 1.0);
                 if blend > 0.0 {
                     // Over the relief normals in place of the sharp ones (the blended field of
@@ -1339,7 +1316,64 @@ fn stacked_layers(grid: &PointGrid, spacing: f32) -> Vec<bool> {
 /// Layers this far apart (mm) count as stacked ([`stacked_layers`]).
 const STACK_GAP: (f32, f32) = (0.5, 1.6);
 
-/// [`Field::fine_spread`] for points with noise deviation `noise` (mm).
+/// The weighted spread (mm) of the plane offsets `(x - p)·n` of the points `candidates` within `h`
+/// of `x` that face within [`LAYER_FACING`] of `gn`: the layers of relief stand apart, the points
+/// of a plain or gently curved surface agree. `None` without such points or where one of them is
+/// marked as stacked ([`stacked_layers`]).
+fn layer_spread(g: &PointGrid, x: Vec3, gn: Vec3, h: f32, candidates: impl Iterator<Item = usize>, normals: &[Vec3]) -> Option<f32> {
+    let inv_h2 = 1.0 / (h * h);
+    let (mut sw, mut s1, mut s2) = (0.0f32, 0.0f32, 0.0f32);
+    for i in candidates {
+        let n = normals[i];
+        if n.dot(gn) < LAYER_FACING {
+            continue;
+        }
+        let d = x - g.p[i];
+        let t = 1.0 - d.length_squared() * inv_h2;
+        if t <= 0.0 {
+            continue;
+        }
+        if g.stacked.get(i).copied().unwrap_or(false) {
+            return None;
+        }
+        let w = g.w[i] * t * t * t * t;
+        let fx = d.dot(n);
+        sw += w;
+        s1 += w * fx;
+        s2 += w * fx * fx;
+    }
+    (sw > 1e-12).then(|| {
+        let mean = s1 / sw;
+        (s2 / sw - mean * mean).max(0.0).sqrt()
+    })
+}
+
+/// The median [`layer_spread`] at the cloud's own points (up to 20 000 of them, each with its own
+/// normal): how far the layers of this surface spread where it has no relief. On the synthetic
+/// domes with 0.05 / 0.1 mm noise it is twice the noise deviation the outlier pass measures
+/// (correlated noise: a point's neighbours share most of its offset), and the relief test fired
+/// at a third of all evaluations there; on the relief plate it is about the noise deviation.
+fn typical_layer_spread(grid: &PointGrid, h: f32) -> f32 {
+    let step = grid.p.len().div_ceil(20_000).max(1);
+    let mut v: Vec<f32> = (0..grid.p.len())
+        .into_par_iter()
+        .step_by(step)
+        .filter_map(|i| {
+            let x = grid.p[i];
+            let mut near = Vec::new();
+            grid.around(x, h, |j| near.push(j));
+            layer_spread(grid, x, grid.n[i], h, near.into_iter(), &grid.n)
+        })
+        .collect();
+    if v.is_empty() {
+        return 0.0;
+    }
+    let mid = v.len() / 2;
+    v.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
+    v[mid]
+}
+
+/// [`Field::fine_spread`] for the comparison scale `noise` (mm, [`PointGrid::noise`]).
 fn relief_spread(noise: f32) -> f32 {
     (RELIEF_SPREAD_NOISE * noise).max(RELIEF_SPREAD_MIN)
 }
@@ -1520,6 +1554,7 @@ fn field_points(cloud: &PointCloud, config: &SurfaceConfig, stats: &mut SurfaceS
     grid.noise = noise;
     if config.relief_kernel > 0.0 && noise > 0.0 {
         grid.stacked = stacked_layers(&grid, spacing);
+        grid.noise = noise.max(typical_layer_spread(&grid, h));
     }
     if config.round_convex_edges {
         let mut nb = grid.nt.clone();
