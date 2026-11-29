@@ -2,7 +2,7 @@
 """Per-site report of the marker-site features of a synth_eval run (open share, centre error, ring,
 probe passes), for Reconstruct and Make Solid, and the same for two runs side by side.
 
-    python3 -I marker_sites.py <eval dir> [<eval dir 2>] [--scenes a,b,c] [--markdown]
+    python3 -I marker_sites.py <eval dir> [<eval dir 2>] [--scenes=a,b,c] [--failing]  (--failing: only the sites that fail in the last dir)
 
 Kinds counted as marker sites: `marker_site` (raw sticker) and `marker_hole` (Revo's Fused export).
 A site "fails" when the eval's own checks fail it (`fails` not empty or probes missing); "open" is
@@ -76,6 +76,7 @@ def main():
         if a.startswith("--scenes="):
             scenes = a.split("=", 1)[1].split(",")
     dirs = args
+    only_failing = "--failing" in sys.argv
     for mesh in ("reconstruct", "solid"):
         print(f"\n=== {mesh} ===")
         totals = [[] for _ in dirs]
@@ -88,11 +89,15 @@ def main():
                 lines.append(rows)
             if not any(lines):
                 continue
+            if only_failing and all(r["ok"] for r in lines[-1]):
+                continue
             print(f"\n{scene}")
             ids = [r["id"] for r in max(lines, key=len)]
             head = "  site        " + "   ".join(f"[{os.path.basename(d.rstrip('/'))}] open  centre  ring  probes" for d in dirs)
             print(head)
             for sid in ids:
+                if only_failing and next((r["ok"] for r in lines[-1] if r["id"] == sid), True):
+                    continue
                 cells = []
                 for rows in lines:
                     r = next((r for r in rows if r["id"] == sid), None)

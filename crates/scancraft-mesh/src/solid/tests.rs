@@ -1743,3 +1743,47 @@ fn a_sticker_on_a_15_mm_ball_is_filled_on_the_sphere() {
     let left = res.samples.iter().filter(|s| s.kind == PointKind::Measured && (s.position.length() - 15.0) > 0.2).count();
     assert_eq!(left, 0, "{left} sticker points left");
 }
+
+#[test]
+fn the_coarse_sheet_follows_a_ball_and_is_flat_on_a_plate() {
+    let axis = dir(40.0, 20.0);
+    let (pts, m) = ball_with_sticker(15.0, 0.5, axis);
+    let mk = Marker { normal: axis, ..m };
+    let f = markers::SiteFrame::new(&mk, &MarkerConfig::default());
+    let cand = pts.iter().map(|p| (p.position, p.normal));
+    let sheet = markers::Sheet::fit(&f, cand);
+    for r in [6.0f32, 9.0, 12.0] {
+        for a in [0.0f32, 1.3, 3.1, 4.7] {
+            let (u, v) = (r * a.cos(), r * a.sin());
+            let expect = -(15.0 - (225.0 - r * r).sqrt());
+            let got = sheet.height(u, v);
+            assert!((got - expect).abs() < 0.15, "r {r} angle {a}: sheet {got}, sphere {expect}");
+        }
+    }
+    // A flat plate gives the plane (zero everywhere).
+    let plate: Vec<(Vec3, Vec3)> = (-40..=40).flat_map(|i| (-40..=40).map(move |j| (Vec3::new(i as f32 * 0.4, j as f32 * 0.4, 0.0), Vec3::Z))).collect();
+    let mk = Marker { id: "P".into(), center: Vec3::ZERO, normal: Vec3::Z, scan: None, source: MarkerSource::List, radius_mm: 3.0, score: 0.0 };
+    let f = markers::SiteFrame::new(&mk, &MarkerConfig::default());
+    let sheet = markers::Sheet::fit(&f, plate.into_iter());
+    assert_eq!(sheet.height(10.0, 3.0), 0.0);
+}
+
+#[test]
+fn the_conic_fit_is_exact_on_a_wide_ring_of_a_ball() {
+    // Heights of a sphere of R 15 (the sheet falls away from the tangent plane) over 5.8 .. rmax.
+    for rmax in [9.0f64, 11.0, 13.0] {
+        let mut s = Vec::new();
+        let mut r = 5.8;
+        while r <= rmax {
+            for k in 0..60 {
+                let a = k as f64 * std::f64::consts::TAU / 60.0 + r;
+                s.push((r * a.cos(), r * a.sin(), -(15.0 - (225.0 - r * r).sqrt())));
+            }
+            r += 0.3;
+        }
+        let keep = vec![true; s.len()];
+        let q = Quadric::fit_conic(&s, &keep).unwrap();
+        let worst = s.iter().map(|&(u, v, h)| (q.eval(u, v) - h).abs()).fold(0.0, f64::max);
+        assert!(worst < 0.01, "ring to {rmax}: worst {worst}, kappa {}", q.0[10]);
+    }
+}
