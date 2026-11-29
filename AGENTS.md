@@ -539,3 +539,23 @@ laser model are not built.
     search, `RobustAlignment::{alternatives, ambiguity}`, Check Overlap library
     (`overlap.rs`). 2 of 7 flipped two-pass scenes fixed, 3 more flagged; the app shows neither.
   Fix on the way: `--auto` steps with comma arguments. Windows workspace tests 647 passed.
+- 2026-11-29 (later; integration branch `agent/day-integration`) — Follow-ups to the overnight jobs,
+  two agent-pool jobs plus local checks, each reviewed by a fresh agent and fixed:
+  - **App** (`docs/reports/2026-11-29-app-followups.md`): `markers_on_surface` calls
+    `scancraft_mesh::solid::marker_sites`; Remove Strays draws its marks 2 mm towards the eye so
+    strays behind the surface show (other Clean previews plain); Plane Cut toast laid out on two
+    rows and closed by any undo/redo; kit buttons sized to their label; Align card shows
+    "Ambiguous", steps through placements ("Placement 2 of 8 · 75 %", `--auto` `altnext`,
+    `alt:<n>`), alternatives never "Good", "Found by: Symmetry search". Screenshots checked.
+  - **Reconstruct edge holes** (`docs/reports/2026-11-29-mesh-edge-holes.md`):
+    `SurfaceConfig::round_convex_edges` (corner = max of the sharp and blended fields) and
+    `sparse_faces` (corners between sparse points of one sheet count as known). Boundary loops over
+    30 synthetic scenes 747 → 546 (`cbdf027`: 982), widths and Make Solid unchanged; cup rim 82 → 68
+    and two-pass shell 120 → 113 miss their targets; thin convex features slightly rounder.
+    New `synth_loops` example (loop classification against the truth).
+  - **Stray facing guard** on the three real Revo scans: the stored-normal guard (30°) kept 47 % of
+    S3's real laser strays (Make Solid genus 11 → 19). Replaced by a guard on the plane of the
+    point's own layer (PCA without the sheet in front, 20°, only for sheet-like layers) inside
+    `drop_behind_strays`: S3 strays kept 4 %, wrongly flagged surface kept 88 %; the app's own
+    guard removed. Measurements outside the repo (`E:\Claude\eval\stray-guard`).
+

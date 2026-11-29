@@ -690,28 +690,29 @@ order to build in: [architecture/clean-step.md](architecture/clean-step.md) §4.
 
 ### 2.7 After the overnight jobs of 2026-11-29
 
-Reports: `docs/reports/2026-11-29-{clean-step,mesh-holes,marker-sites,align}.md`.
+Reports: `docs/reports/2026-11-29-{clean-step,mesh-holes,marker-sites,align}.md`; follow-ups the same
+day: `2026-11-29-app-followups.md`, `2026-11-29-mesh-edge-holes.md`.
 
-1. **Reconstruct leaves new tiny holes along convex edges, plate rims and relief edges**
-   (regression of the holes/slots change, medium). Boundary loops (`synth_eval --truth-isolation`):
-   `cup_rim_partial` 34 → 85, `flat_markers` 9 → 15, `relief_fine` 9 → 16, `shell_two_pass`
-   110 → 127. Cause: the narrower 60° normal refit (`implicit.rs`, `REFIT_FACING`), not the
-   free-space test. Restricting the refit to wall points loses the slot widths again. Idea: decide
-   the refit neighbourhood by whether the sheet is bounded on both sides by opposite faces (a bore).
-2. **App still uses the old 3 mm marker rule** (medium): `app_project.rs::markers_on_surface`
-   should call `scancraft_mesh::solid::marker_sites`, otherwise Revo Fused cut-outs stay open.
-3. **Alignment ambiguity is not shown** (medium): `RobustAlignment::{ambiguity, alternatives}`;
-   a half-turned symmetric result looks confident in the Align stage. Above 0.05 mm noise most
-   symmetric plates come out ambiguous.
-4. **Remove Strays' red preview is hidden** (low): the strays sit ~1 mm under the surface.
-5. **Plane Cut toast** (low): "Choose Object" and "Undo" overlap; the toast stays after Undo.
-6. **Facing guard only in the app** (medium): Make Solid / Reconstruct still drop edge points to
-   the unguarded stray test (1 299 part points on `shell_two_pass` pass 2); moving the guard into
-   `drop_behind_strays` (branch `tok/wf`) needs a check on the real lattice strays first.
+1. **Reconstruct edge pinholes** (regression of the holes/slots change) — mostly fixed: boundary
+   loops over 30 scenes 747 → 546 (before the holes change 982). Still open: `cup_rim_partial`
+   68 loops (was 34 before the holes change: sparse rim top, corners within noise above it) and
+   `shell_two_pass` 113 (110). Thin convex features are slightly rounder (thin_fins fin-1 edge
+   distance 0.256 → 0.393 mm; `round_convex_edges: false` restores the old field). Thresholds tuned
+   on synthetic data only; not run on the real Revo scans yet.
+2. ~~App still uses the old 3 mm marker rule~~ — done (app follow-ups).
+3. ~~Alignment ambiguity is not shown~~ — done for Align Pass. Align All cannot show it per pass:
+   `scancraft_align::GraphEdge` carries no ambiguity yet.
+4. ~~Remove Strays' red preview is hidden~~ — done (marks drawn 2 mm towards the eye; strays deeper
+   than that stay hidden).
+5. ~~Plane Cut toast~~ — done ("stays after Undo" was not reproduced; likely causes fixed).
+6. ~~Facing guard only in the app~~ — replaced by the layer-plane guard in `drop_behind_strays`
+   (real-scan check). Open: boss B of the shell loses ~0.15 mm height in Make Solid with every
+   guard variant; `plate_screws_bosses_ribs` flags 42 part points (stored-normal guard: 23).
 7. Smaller open points of the reports: Make Solid caps screw-boss pilots; Make Solid slots
    ~0.1 mm wide on the vent plate; ridge beside a marker site (`saddle_markers` M4); passes with
    the object set but no Plane Cut lose Align's table veto; marker cut-out thresholds and the
-   meshers' thresholds are tuned on synthetic data only.
+   meshers' thresholds are tuned on synthetic data only; Isolate Object keeps only the boss of
+   `plate_screws_bosses_ribs` lying on a table (§2.5).
 
 ## 3. Found by the user in the app
 

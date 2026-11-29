@@ -10,6 +10,13 @@ The public repository starts from one squashed commit; the commit-by-commit hist
 
 ## 1. Where things stand
 
+**Update 2026-11-29, later (follow-ups, branch `agent/day-integration`):** the app now uses the new
+marker rule, shows Remove Strays' marks through the surface, lays out the Plane Cut toast cleanly
+and shows an ambiguous alignment with its alternative placements
+([report](reports/2026-11-29-app-followups.md)); Reconstruct's new edge pinholes are mostly gone
+([report](reports/2026-11-29-mesh-edge-holes.md)); the laser-stray test keeps edge points by the
+plane of their own layer, checked on the real Revo scans. Remaining items: open-issues §2.7.
+
 **Update 2026-11-29 (agent-pool overnight jobs, merged into `main`): Clean step, holes, marker
 sites, alignment.** Four reports in [reports/](reports/): [Clean step](reports/2026-11-29-clean-step.md)
 (an object chosen in Clean is final; every Clean tool shows what it deletes in red; Remove Strays
