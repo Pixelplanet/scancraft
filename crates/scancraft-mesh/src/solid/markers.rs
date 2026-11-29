@@ -240,17 +240,14 @@ impl Quadric {
     pub(crate) fn fit_conic(s: &[(f64, f64, f64)], keep: &[bool]) -> Option<Quadric> {
         let quad = Self::fit_once::<6>(s, keep)?;
         let rq = rms_of(s, keep, &quad);
-        let mut q = quad;
-        for _ in 0..6 {
-            let k = q.kappa_max();
-            if !(k > 1e-6) {
-                return Some(quad);
-            }
-            let prev = Quadric({
-                let mut c = q.0;
-                c[10] = k;
-                c
-            });
+        let k0 = quad.kappa_max();
+        if !(k0 > 1e-6) {
+            return Some(quad);
+        }
+        // One linear fit with the conic factor of `prev` (its Q and κ).
+        let step = |prev: &Quadric, kappa: f64| -> Option<Quadric> {
+            let mut p = *prev;
+            p.0[10] = kappa;
             let mut a = [[0f64; 6]; 6];
             let mut b = [0f64; 6];
             let mut n = 0usize;
@@ -258,7 +255,7 @@ impl Quadric {
                 if !kk {
                     continue;
                 }
-                let g = prev.conic(prev.0[3] * u * u + prev.0[4] * u * v + prev.0[5] * v * v).0;
+                let g = p.conic(p.0[3] * u * u + p.0[4] * u * v + p.0[5] * v * v).0;
                 let f = [1.0, u, v, g * u * u, g * u * v, g * v * v];
                 for i in 0..6 {
                     b[i] += f[i] * z;
@@ -269,7 +266,7 @@ impl Quadric {
                 n += 1;
             }
             if n < 12 {
-                return Some(quad);
+                return None;
             }
             for (i, row) in a.iter_mut().enumerate() {
                 row[i] += 1e-9 * (1.0 + row[i]);
@@ -277,8 +274,39 @@ impl Quadric {
             let x = solve(a, b)?;
             let mut c = [0f64; 11];
             c[..6].copy_from_slice(&x);
-            c[10] = k;
-            q = Quadric(c);
+            c[10] = kappa;
+            Some(Quadric(c))
+        };
+        // The quadric of a wide ring over-states the curvature (a sphere's sag is r²/(R + sqrt(R² −
+        // r²)), more than r²/2R), and a fixed point started from its κ can overshoot into the
+        // clamp of the conic factor. Start from the κ in 0 .. κ_quadric that fits best with κ held.
+        let mut best: Option<(f64, Quadric)> = None;
+        for j in 1..=12 {
+            let kappa = k0 * j as f64 / 12.0;
+            let mut q = quad;
+            for _ in 0..4 {
+                match step(&q, kappa) {
+                    Some(n) => q = n,
+                    None => break,
+                }
+            }
+            q.0[10] = kappa;
+            let e = rms_of(s, keep, &q);
+            if e.is_finite() && best.as_ref().is_none_or(|b| e < b.0) {
+                best = Some((e, q));
+            }
+        }
+        // Then the fixed point of κ = the largest principal curvature of Q (exact on a sphere).
+        let mut q = best.map_or(quad, |b| b.1);
+        for _ in 0..6 {
+            let k = q.kappa_max();
+            if !(k > 1e-6) {
+                return Some(quad);
+            }
+            match step(&q, k) {
+                Some(n) => q = n,
+                None => return Some(quad),
+            }
         }
         let k = q.kappa_max();
         q.0[10] = k;
@@ -512,7 +540,7 @@ fn sheet_normal(
 
 /// Local frame of a site.
 #[derive(Clone, Copy)]
-struct SiteFrame {
+pub(crate) struct SiteFrame {
     c: Vec3,
     n: Vec3,
     eu: Vec3,
@@ -550,6 +578,83 @@ impl SiteFrame {
     #[inline]
     fn world_dir(&self, nl: DVec3) -> Vec3 {
         (self.eu * nl.x as f32 + self.ev * nl.y as f32 + self.n * nl.z as f32).normalize()
+    }
+}
+
+/// Where the sheet round a site lies above its tangent plane, coarsely (a robust conic of the sheet
+/// facing the site, [`Sheet::fit`]). Every height window of the marker code (the cut, the annulus,
+/// the widening, the fairing) is taken round this, not round the plane: on a surface of radius R
+/// the sheet lies r²/2R off the plane at distance r (1.3 mm at 12.5 mm on R 60, 5 mm on R 15), and
+/// a window of 1.5–2 mm round the plane lost the far side of the annulus and its occupancy on
+/// anything but a flat part. `None`: flat enough (below [`SHEET_MIN_SAG_MM`] anywhere within the
+/// reach), or too few points to say, which is the plane.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Sheet(Option<Quadric>);
+
+/// The sheet is the plane when it stays within this of it out to [`SHEET_REACH_MM`].
+const SHEET_MIN_SAG_MM: f64 = 0.4;
+/// Distance from the site the coarse sheet is fitted and trusted to (mm).
+const SHEET_REACH_MM: f32 = 16.5;
+/// Samples of the coarse fit nearer than this to the axis are not used (the sticker's disc and its
+/// ramp are no sheet).
+const SHEET_MIN_RADIUS_MM: f32 = 5.8;
+
+impl Sheet {
+    const FLAT: Sheet = Sheet(None);
+
+    /// Height of the sheet above the tangent plane at (u, v).
+    #[inline]
+    pub(crate) fn height(&self, u: f32, v: f32) -> f32 {
+        self.0.map_or(0.0, |q| q.eval(u as f64, v as f64) as f32)
+    }
+
+    /// The coarse sheet of `f`'s site from candidate points (position, normal), in three steps that
+    /// grow the window with the fit: 6–9 mm round the plane (|h| < 3.5), 6–13 mm within 1 mm of the
+    /// fit, 6–16.5 mm within 0.6 mm of it.
+    pub(crate) fn fit(f: &SiteFrame, candidates: impl Iterator<Item = (Vec3, Vec3)>) -> Sheet {
+        let r_min = SHEET_MIN_RADIUS_MM.min(f.rc - 0.5);
+        let all: Vec<(f64, f64, f64, f32)> = candidates
+            .filter(|(_, n)| n.dot(f.n) >= 0.5)
+            .map(|(p, _)| {
+                let (u, v, h) = f.local(p);
+                (u as f64, v as f64, h as f64, u.hypot(v))
+            })
+            .filter(|s| s.3 >= r_min && s.3 <= SHEET_REACH_MM)
+            .collect();
+        let mut q: Option<Quadric> = None;
+        // An empty halo leaves few points near the site: the first window reaches out until it has some.
+        let first = [9.0f32, 13.0, SHEET_REACH_MM].into_iter().find(|&r| all.iter().filter(|s| s.3 <= r && s.2.abs() < 3.5).count() >= 40);
+        let Some(first) = first else { return Sheet::FLAT };
+        for (reach, tol) in [(first, 3.5f64), (first.max(13.0), 1.0), (SHEET_REACH_MM, 0.6)] {
+            let sel: Vec<(f64, f64, f64)> = all
+                .iter()
+                .filter(|s| s.3 <= reach && (s.2 - q.map_or(0.0, |q| q.eval(s.0, s.1))).abs() < tol)
+                .map(|s| (s.0, s.1, s.2))
+                .collect();
+            if sel.len() < 40 {
+                return Sheet::FLAT;
+            }
+            let Some((fit, rms, kept)) = Quadric::fit_robust(&sel) else { return Sheet::FLAT };
+            let keep = vec![true; sel.len()];
+            let conic = Quadric::fit_conic(&sel, &keep).filter(|c| rms_of(&sel, &keep, c) <= 1.2 * rms_of(&sel, &keep, &fit) + 1e-3);
+            if rms > 0.25 || (kept as f64) < 0.5 * sel.len() as f64 {
+                return Sheet::FLAT;
+            }
+            q = Some(conic.unwrap_or(fit));
+        }
+        let q = q.expect("three steps ran");
+        // Flat enough (also guards against a runaway extrapolation): the plane.
+        let worst = (0..24)
+            .flat_map(|k| (1..=8).map(move |j| (k, j)))
+            .map(|(k, j)| {
+                let (a, r) = (k as f64 * std::f64::consts::TAU / 24.0, j as f64 * SHEET_REACH_MM as f64 / 8.0);
+                q.eval(r * a.cos(), r * a.sin()).abs()
+            })
+            .fold(0.0, f64::max);
+        if worst < SHEET_MIN_SAG_MM || worst > 12.0 {
+            return Sheet::FLAT;
+        }
+        Sheet(Some(q))
     }
 }
 
@@ -675,7 +780,20 @@ pub(crate) fn cut_and_fill(pts: &mut Vec<WorkPoint>, markers: &[Marker], prm: &M
     let grid = PointGrid::new(&pos, 2.0);
     let frames: Vec<SiteFrame> = markers.iter().map(|m| SiteFrame::new(m, prm)).collect();
 
-    let cuts: Vec<Vec<u32>> = frames.par_iter().map(|f| site_cut(f, pts, &pos, &grid, prm)).collect();
+    let sheets: Vec<Sheet> = frames
+        .par_iter()
+        .map(|f| {
+            let mut c = Vec::new();
+            grid.for_each_within(&pos, f.c, SHEET_REACH_MM + 0.5, |i, _| {
+                let p = &pts[i as usize];
+                if p.kind == PointKind::Measured {
+                    c.push((p.p, p.n));
+                }
+            });
+            Sheet::fit(f, c.into_iter())
+        })
+        .collect();
+    let cuts: Vec<Vec<u32>> = frames.par_iter().zip(sheets.par_iter()).map(|(f, sh)| site_cut(f, sh, pts, &pos, &grid, prm)).collect();
     let mut in_cut = vec![false; pts.len()];
     for c in &cuts {
         for &i in c {
@@ -689,7 +807,8 @@ pub(crate) fn cut_and_fill(pts: &mut Vec<WorkPoint>, markers: &[Marker], prm: &M
         .par_iter()
         .zip(frames.par_iter())
         .zip(cuts.par_iter())
-        .map(|((m, f), cut)| site_fit(m, f, cut.len(), pts, &pos, &grid, &in_cut, prm))
+        .zip(sheets.par_iter())
+        .map(|(((m, f), cut), sh)| site_fit(m, f, sh, cut.len(), pts, &pos, &grid, &in_cut, prm))
         .collect();
 
     // A site not covered all round lies at a rim or an edge, and its cut can reach over the surface
@@ -812,7 +931,7 @@ pub(crate) fn cut_and_fill(pts: &mut Vec<WorkPoint>, markers: &[Marker], prm: &M
 /// Points of a site's cut: every scan's points close to the marker's sheet whatever their normal
 /// (the disc edge and the dark ring carry wild normals); further out along the axis only points
 /// facing like the sheet, so the opposite wall one thickness away is never cut.
-fn site_cut(f: &SiteFrame, pts: &[WorkPoint], pos: &[Vec3], grid: &PointGrid, prm: &MarkerConfig) -> Vec<u32> {
+fn site_cut(f: &SiteFrame, sheet: &Sheet, pts: &[WorkPoint], pos: &[Vec3], grid: &PointGrid, prm: &MarkerConfig) -> Vec<u32> {
     let hc = prm.cut_height_mm;
     let mut cut = Vec::new();
     grid.for_each_within(pos, f.c, (f.rc * f.rc + hc * hc).sqrt(), |i, _| {
@@ -821,6 +940,7 @@ fn site_cut(f: &SiteFrame, pts: &[WorkPoint], pos: &[Vec3], grid: &PointGrid, pr
             return;
         }
         let (u, v, h) = f.local(p.p);
+        let h = h - sheet.height(u, v);
         let facing = p.n.dot(f.n) >= 0.5;
         if u * u + v * v < f.rc * f.rc && (h.abs() < hc.min(1.3) || (facing && h.abs() < hc)) {
             cut.push(i);
@@ -876,6 +996,7 @@ struct SiteFitOut {
 fn site_fit(
     m: &Marker,
     f: &SiteFrame,
+    sheet: &Sheet,
     cut_points: usize,
     pts: &[WorkPoint],
     pos: &[Vec3],
@@ -896,7 +1017,7 @@ fn site_fit(
         }
         let (u, v, h) = f.local(p.p);
         let r = (u * u + v * v).sqrt();
-        if r >= f.rc && r < f.r_out && h.abs() < 2.0 {
+        if r >= f.rc && r < f.r_out && (h - sheet.height(u, v)).abs() < 2.0 {
             // A neighbour's cut is surface all the same (coverage), but its sticker is not fitted.
             let s = (((v.atan2(u) + std::f32::consts::PI) / (std::f32::consts::TAU / 8.0)) as usize).min(7);
             sector_count[s] += 1;
@@ -1030,14 +1151,24 @@ pub(crate) fn widen_over_sparse_rings(pts: &[WorkPoint], sites: &mut [Marker], p
         let nb = ((r_ref1 - r0) / BIN).ceil() as usize;
         let cells: Vec<usize> = (0..nb).map(|k| ((std::f32::consts::TAU * (r0 + (k as f32 + 0.5) * BIN) / ARC).ceil() as usize).max(8)).collect();
         let mut occ: Vec<Vec<bool>> = cells.iter().map(|&c| vec![false; c]).collect();
-        grid.for_each_within(&pos, f.c, (r_ref1 * r_ref1 + 2.25).sqrt(), |i, _| {
+        let sheet = {
+            let mut c = Vec::new();
+            grid.for_each_within(&pos, f.c, SHEET_REACH_MM + 0.5, |i, _| {
+                let p = &pts[i as usize];
+                if p.kind == PointKind::Measured {
+                    c.push((p.p, p.n));
+                }
+            });
+            Sheet::fit(&f, c.into_iter())
+        };
+        grid.for_each_within(&pos, f.c, (r_ref1 * r_ref1 + 2.25).sqrt().max(SHEET_REACH_MM), |i, _| {
             let p = &pts[i as usize];
             if p.kind != PointKind::Measured || p.n.dot(f.n) < 0.5 {
                 return;
             }
             let (u, v, h) = f.local(p.p);
             let r = (u * u + v * v).sqrt();
-            if h.abs() < 1.5 && r >= r0 && r < r_ref1 {
+            if (h - sheet.height(u, v)).abs() < 1.5 && r >= r0 && r < r_ref1 {
                 let k = (((r - r0) / BIN) as usize).min(nb - 1);
                 let a = ((v.atan2(u) + std::f32::consts::PI) / std::f32::consts::TAU * cells[k] as f32) as usize;
                 occ[k][a.min(cells[k] - 1)] = true;
@@ -1216,6 +1347,11 @@ fn fair_one(
         })
     };
     let (rc, r_out) = (f.rc, f.r_out);
+    let sheet = {
+        let mut c = Vec::new();
+        grid.for_each_within(pos, f.c, SHEET_REACH_MM + 0.5, |i, _| c.push((pos[i as usize], vnormal[i as usize])));
+        Sheet::fit(f, c.into_iter())
+    };
     let mut ann: Vec<RingSample> = Vec::new();
     let mut cand: Vec<u32> = Vec::new();
     let mut sector_count = [0u32; 8];
@@ -1226,7 +1362,7 @@ fn fair_one(
             return;
         }
         let (u, v, h) = f.local(p);
-        if h.abs() > 2.0 {
+        if (h - sheet.height(u, v)).abs() > 2.0 {
             return;
         }
         let r = (u * u + v * v).sqrt();

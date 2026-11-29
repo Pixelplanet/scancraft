@@ -1705,3 +1705,41 @@ fn fairing_at_a_rim_site_does_not_fold_the_rolled_edge_inside_the_cut() {
     eprintln!("rolled edge in the cut: {:?} / {:?}: worst dihedral inside the cut {after:.1} deg (before {before:.1}, the surface's own {truth:.1})", rem.outcomes[0].fill, fair[0]);
     assert!(after < truth + 8.0, "fairing folded the rolled edge: dihedral {after:.1} deg (surface {truth:.1})");
 }
+
+/// A full sphere of radius `r` (Fibonacci lattice, `spacing` mm apart) with a sticker's disc, 0.4 mm
+/// proud and flat to 4.3 mm, in direction `axis`; returns the points, the sticker as a marker (as
+/// listed: its centre on the sphere) and the number of points that make up the disc.
+fn ball_with_sticker(r: f32, spacing: f32, axis: Vec3) -> (Vec<SolidPoint>, Marker) {
+    let n = (4.0 * PI * r * r / (spacing * spacing)) as usize;
+    let golden = PI * (3.0 - 5f32.sqrt());
+    let mut v = Vec::new();
+    for i in 0..n {
+        let y = 1.0 - 2.0 * (i as f32 + 0.5) / n as f32;
+        let rad = (1.0 - y * y).sqrt();
+        let th = golden * i as f32;
+        let d = Vec3::new(rad * th.cos(), y, rad * th.sin());
+        let arc = d.angle_between(axis) * r;
+        let lift = if arc < 4.3 { 0.4 } else if arc < 5.6 { 0.4 * (5.6 - arc) / 1.3 } else { 0.0 };
+        v.push(SolidPoint { position: d * (r + lift), normal: d, scan: 1 });
+    }
+    let marker = Marker { id: "M".into(), center: axis * r, normal: axis, scan: Some(1), source: MarkerSource::List, radius_mm: 3.0, score: 0.0 };
+    (v, marker)
+}
+
+#[test]
+fn a_sticker_on_a_15_mm_ball_is_filled_on_the_sphere() {
+    // The sheet falls away 1.5 mm at the cut's edge (6.5 mm) and 6.6 mm at the end of the annulus
+    // (12.5 mm): windows taken round the tangent plane lost the annulus.
+    let axis = dir(40.0, 20.0);
+    let (pts, m) = ball_with_sticker(15.0, 0.5, axis);
+    let res = remove_markers(&pts, &[m], &MarkerConfig::default(), None);
+    let o = &res.outcomes[0];
+    assert!(o.fill.starts_with("quadric"), "{o:?}");
+    let fill: Vec<Vec3> = res.samples.iter().filter(|s| s.kind == PointKind::MarkerFill).map(|s| s.position).collect();
+    assert!(fill.len() > 400, "fill points {}", fill.len());
+    let worst = fill.iter().map(|p| (p.length() - 15.0).abs()).fold(0f32, f32::max);
+    assert!(worst < 0.03, "the fill leaves the sphere by {worst} mm ({o:?})");
+    // The disc is gone: nothing measured stands 0.2 mm off the sphere within the cut.
+    let left = res.samples.iter().filter(|s| s.kind == PointKind::Measured && (s.position.length() - 15.0) > 0.2).count();
+    assert_eq!(left, 0, "{left} sticker points left");
+}
