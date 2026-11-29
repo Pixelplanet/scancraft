@@ -47,9 +47,9 @@ const SLIDE_TOLERANCE_MM: f32 = 0.12;
 /// Local maxima of the slide search handed on per starting pose.
 const SLIDE_KEEP: usize = 3;
 /// Largest shift the slide search tries, in cells, along each direction.
-const SLIDE_MAX_CELLS: i32 = 120;
+const SLIDE_MAX_CELLS: i32 = 90;
 /// Cells of the moved map compared per shift (an even subset when it has more).
-const SLIDE_CELL_BUDGET: usize = 3000;
+const SLIDE_CELL_BUDGET: usize = 1500;
 
 /// A height map over the dominant surface: the mean height along the normal per cell.
 struct HeightMap {
@@ -117,7 +117,7 @@ pub fn slide_search(src: &[Oriented], tgt: &[Oriented], start: &Transform, n1: V
     };
     let (tb, mb) = (bounds(&target), bounds(&moved));
     let extent = (tb.1 - tb.0).max(tb.3 - tb.2).max(mb.1 - mb.0).max(mb.3 - mb.2);
-    let cell = (extent / 120.0).max(1.0);
+    let cell = (extent / 90.0).max(1.0);
     let raster = |pts: &[Vec3], b: (f32, f32, f32, f32)| {
         let mut map = HeightMap::new(cell, b.0, b.2, ((b.1 - b.0) / cell) as usize + 1, ((b.3 - b.2) / cell) as usize + 1);
         for p in pts {

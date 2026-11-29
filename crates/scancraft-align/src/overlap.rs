@@ -681,7 +681,11 @@ pub fn propose_correction(passes: &[OverlapPass], config: &OverlapConfig) -> Cor
     let remeasure = |poses: &[Transform]| -> (Vec<Transform>, f32, f32) {
         let moved: Vec<OverlapPass> = passes.iter().zip(poses).map(|(p, t)| OverlapPass { pose: *t, ..*p }).collect();
         let s = surfaces(&moved, config);
-        let (rms, med) = residual_stats(&all_samples(&s, config));
+        let after = all_samples(&s, config);
+        let (rms, med) = residual_stats(&after);
+        // A correction that lowers the residual by moving the passes apart (fewer samples within
+        // the gate) is no correction: it keeps its residual at the old one then.
+        let rms = if (after.len() as f32) < 0.8 * samples.len() as f32 { f32::INFINITY } else { rms };
         (poses.to_vec(), rms, med)
     };
     let finish = |mut t: Vec<[f64; 6]>| {

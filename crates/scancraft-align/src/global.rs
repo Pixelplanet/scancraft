@@ -283,9 +283,11 @@ pub fn align_robust(source: &PassCloud, target: &PassCloud, config: &RobustConfi
         })
         .collect();
     // One fine tolerance for all results of this pair (placements that fit worse than the best
-    // one show it as conflicts instead of widening their own tolerance), then the ranking.
+    // one show it as conflicts instead of widening their own tolerance), set by the feature
+    // results alone so that a lucky alternative over a thin strip cannot tighten it for the rest;
+    // then the ranking.
+    let tolerance = FineMatch::shared_tolerance(candidates.iter().map(|c| &c.fine));
     let settle = |c: &mut Vec<Candidate>| {
-        let tolerance = FineMatch::shared_tolerance(c.iter().map(|c| &c.fine));
         for k in c.iter_mut() {
             k.fine = k.fine.at(tolerance);
             k.reverse_fine = k.reverse_fine.at(tolerance);
@@ -342,13 +344,21 @@ pub fn align_robust(source: &PassCloud, target: &PassCloud, config: &RobustConfi
         // inverted), so that it can be checked the way feature results are.
         let twins: Vec<Candidate> = forward
             .par_iter()
+            .filter(|_| config.both_directions)
             .map(|c| {
                 let back = align(&tgt_thin, &source_plane, c.alignment.transform.inverse(), &gates, 8);
                 let twin = if back.inliers > 0 { back.pose.inverse() } else { c.alignment.transform };
                 evaluate(twin, c.symmetry.unwrap_or(Symmetry::Slide), true)
             })
             .filter(|c| c.verdict() != Verdict::Poor)
-            .collect();
+            .collect::<Vec<_>>()
+            .into_iter()
+            .fold(Vec::<Candidate>::new(), |mut kept, c| {
+                if kept.iter().all(|k| !same(&k.alignment.transform, &c.alignment.transform, &probe)) {
+                    kept.push(c);
+                }
+                kept
+            });
         let extra: Vec<Candidate> = forward.into_iter().chain(twins).collect();
         candidates.extend(extra);
         settle(&mut candidates);
