@@ -756,6 +756,20 @@ impl ScanCraftApp {
         self.toast.as_ref().filter(|(_, at)| at.elapsed().as_secs_f32() < seconds).map(|(m, _)| m.as_str())
     }
 
+    /// Closes the toast and drops the choice it offered.
+    pub fn dismiss_toast(&mut self) {
+        self.toast = None;
+        self.toast_action = None;
+        self.toast_note = None;
+    }
+
+    /// The toast's Undo: undoes the last step and closes the toast (its message and choice
+    /// belong to the state before the undo; the status line says what was undone).
+    pub fn undo_from_toast(&mut self) {
+        self.undo();
+        self.dismiss_toast();
+    }
+
     /// Runs the toast's choice and closes it.
     pub fn run_toast_action(&mut self) {
         let Some(action) = self.toast_action.take() else { return };
@@ -1813,6 +1827,9 @@ impl ScanCraftApp {
     /// Puts a snapshot's project back. Its layers come back as they were (same points, same GPU
     /// copy); only what is shown or hidden stays as it is now.
     fn restore(&mut self, s: Snapshot) {
+        // Any move through the history (Undo of a toast, Ctrl+Z, the timeline) outdates a toast:
+        // its message and its choice (Choose Object, metres → mm) describe the state left.
+        self.dismiss_toast();
         self.clear_previews();
         self.picking = None;
         self.object_picking = None;
@@ -4983,6 +5000,35 @@ mod tests {
         app.passes[1].layer = CloudLayer::new(PointCloud::from_points(project::place(table_and_block(), &t)), g);
         open_plane_cut(&mut app);
         assert!(!app.plane_cut.as_ref().unwrap().different_tables());
+    }
+
+    #[test]
+    fn undo_in_the_plane_cut_toast_closes_it_and_takes_back_the_isolation_only() {
+        for via_toast in [true, false] {
+            let mut app = app();
+            add_fixed_pass(&mut app, 1, plate_with_clutter(4.0), Transform::default());
+            open_plane_cut(&mut app);
+            app.run_tool(Tool::PlaneCut);
+            finish_job(&mut app);
+            assert!(app.current_toast().is_some_and(|t| t.contains("Isolate Object kept")));
+            assert_eq!(app.toast_action, Some(ToastAction::ChooseObject(CleanTarget::Pass(1))));
+            assert_eq!(app.history.undo_label(), Some("Isolate Object"));
+            if via_toast {
+                app.undo_from_toast();
+            } else {
+                // Ctrl+Z, the History panel: the toast describes a state that is gone either way.
+                app.undo();
+            }
+            assert_eq!(app.history.undo_label(), Some("Plane Cut"), "only the isolation is taken back");
+            assert!(app.current_toast().is_none(), "via_toast {via_toast}: {:?}", app.current_toast());
+            assert!(app.toast_action.is_none(), "no stale Choose Object");
+            assert!(app.status.starts_with("Undid"), "{}", app.status);
+        }
+        // Closing the toast drops its choice too.
+        let mut app = app();
+        app.show_choice_toast("Pass looks like metres", ToastAction::MetresToMm(1));
+        app.dismiss_toast();
+        assert!(app.current_toast().is_none() && app.toast_action.is_none());
     }
 
     #[test]

@@ -387,7 +387,20 @@ fn camera_input(app: &mut ScanCraftApp, ui: &egui::Ui, response: &egui::Response
     }
 }
 
-/// The toast under the ribbon: its message, Undo and a close button.
+/// Widest a toast's message gets before it wraps (points).
+const TOAST_MESSAGE_WIDTH: f32 = 520.0;
+
+/// The width a kit button with `label` takes (`kit::button`).
+fn toast_button_width(ui: &egui::Ui, label: &str) -> f32 {
+    let t = Tokens::get();
+    let text = ui.painter().layout_no_wrap(label.to_string(), egui::FontId::proportional(t.font_label), t.form_ink).size().x;
+    (text + 2.0 * ui.spacing().button_padding.x).max(t.space_24 * 2.5)
+}
+
+/// The toast under the ribbon: its message on top (wrapped at [`TOAST_MESSAGE_WIDTH`]), and below
+/// it, right-aligned, the choice it offers, Undo and a close button. The buttons never share a row
+/// with the message, so a long message cannot push them over one another; the toast is as wide as
+/// the message or the buttons need, whichever is more.
 fn toast(app: &mut ScanCraftApp, ctx: &egui::Context, top_centre: egui::Pos2) {
     let Some(message) = app.current_toast().map(str::to_string) else { return };
     let t = Tokens::get();
@@ -397,19 +410,24 @@ fn toast(app: &mut ScanCraftApp, ctx: &egui::Context, top_centre: egui::Pos2) {
     let action = app.toast_action;
     egui::Area::new(egui::Id::new("toast")).pivot(egui::Align2::CENTER_TOP).fixed_pos(top_centre).order(egui::Order::Foreground).show(ctx, |ui| {
         kit::frame(Surface::Toast).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.set_max_width(520.0);
-                ui.add(egui::Label::new(egui::RichText::new(&message).size(t.font_body).color(t.text)).wrap());
-                if let Some(a) = action {
-                    if kit::button(ui, a.label(), kit::Button::Normal, app.can_edit()).clicked() {
-                        act = true;
-                    }
+            let galley = ui.painter().layout(message.clone(), egui::FontId::proportional(t.font_body), t.text, TOAST_MESSAGE_WIDTH);
+            let gap = ui.spacing().item_spacing.x;
+            let buttons = action.map_or(0.0, |a| toast_button_width(ui, a.label()) + gap) + toast_button_width(ui, "Undo") + gap + t.form_close_size;
+            let width = galley.size().x.ceil().max(buttons.ceil()).min(TOAST_MESSAGE_WIDTH.max(buttons.ceil()));
+            ui.set_width(width);
+            ui.add(egui::Label::new(egui::RichText::new(&message).size(t.font_body).color(t.text)).wrap());
+            ui.add_space(6.0);
+            ui.allocate_ui_with_layout(egui::vec2(width, t.form_button_height), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if kit::close_button(ui, "Dismiss").clicked() {
+                    close = true;
                 }
                 if kit::button(ui, "Undo", kit::Button::Normal, app.history.can_undo() && app.can_edit()).clicked() {
                     undo = true;
                 }
-                if kit::close_button(ui, "Dismiss").clicked() {
-                    close = true;
+                if let Some(a) = action {
+                    if kit::button(ui, a.label(), kit::Button::Normal, app.can_edit()).clicked() {
+                        act = true;
+                    }
                 }
             });
         });
@@ -418,11 +436,10 @@ fn toast(app: &mut ScanCraftApp, ctx: &egui::Context, top_centre: egui::Pos2) {
         app.run_toast_action();
     }
     if undo {
-        app.undo();
+        app.undo_from_toast();
     }
-    if undo || close {
-        app.toast = None;
-        app.toast_action = None;
+    if close {
+        app.dismiss_toast();
     }
     ctx.request_repaint_after(std::time::Duration::from_millis(250));
 }
