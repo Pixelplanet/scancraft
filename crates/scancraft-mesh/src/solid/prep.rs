@@ -266,7 +266,6 @@ impl ThicknessMap {
 /// see the other face of the edge as a sheet in front stand at 70-94 degrees (measured on the
 /// synthetic scenes with labels, `crates/scancraft-synth/examples/stray_measure.rs`).
 pub const STRAY_FACING_DEG: f32 = 30.0;
-const STRAY_FACING_COS: f32 = 0.866_025_4; // cos(30 deg)
 
 /// Drops laser-line strays behind a surface (cross-line laser scans): lines of points about a
 /// millimetre *behind* the surface the same scan sees in front of them, inside the wall, with an
@@ -283,6 +282,13 @@ const STRAY_FACING_COS: f32 = 0.866_025_4; // cos(30 deg)
 /// face of a thin wall seen from both sides lies behind nearly all of the face in front, not in
 /// lines, and stays too ([`behind_layer_is_a_face`]), however much sparser it is sampled.
 pub fn drop_behind_strays(pts: &mut Vec<WorkPoint>, radius: f32, min_mm: f32, max_mm: f32) -> usize {
+    drop_behind_strays_facing(pts, radius, min_mm, max_mm, STRAY_FACING_DEG.to_radians().cos())
+}
+
+/// [`drop_behind_strays`] with the facing guard's cosine given: a point stays when
+/// `|n . f| < facing_cos`. `0.0` switches the guard off (the test as it was before the guard,
+/// which the unit tests use to show what the guard changes).
+pub(super) fn drop_behind_strays_facing(pts: &mut Vec<WorkPoint>, radius: f32, min_mm: f32, max_mm: f32, facing_cos: f32) -> usize {
     let pos: Vec<Vec3> = pts.iter().map(|p| p.p).collect();
     let grid = PointGrid::new(&pos, radius.max(0.5));
     let reach = (radius * radius + max_mm * max_mm).sqrt();
@@ -318,7 +324,7 @@ pub fn drop_behind_strays(pts: &mut Vec<WorkPoint>, radius: f32, min_mm: f32, ma
             // 70-90 degrees; it is part of the surface and stays. (Points without a normal take
             // no part in the guard.)
             let n = p.n.normalize_or_zero();
-            if f != Vec3::ZERO && n != Vec3::ZERO && f.dot(n).abs() < STRAY_FACING_COS {
+            if f != Vec3::ZERO && n != Vec3::ZERO && f.dot(n).abs() < facing_cos {
                 return false;
             }
             let h = hs / k as f32;
@@ -377,13 +383,21 @@ pub fn drop_behind_strays(pts: &mut Vec<WorkPoint>, radius: f32, min_mm: f32, ma
 /// oriented points of one scan in, per point whether it is a laser stray out. The same test with
 /// the same numbers; points come in as measured points of one scan.
 pub fn behind_strays(points: &[(Vec3, Vec3)], radius: f32, min_mm: f32, max_mm: f32) -> Vec<bool> {
+    behind_strays_facing(points, radius, min_mm, max_mm, Some(STRAY_FACING_DEG))
+}
+
+/// [`behind_strays`] with the facing guard's angle given (`None`: no guard, the test as it was
+/// before [`STRAY_FACING_DEG`]). For measuring tools; callers use [`behind_strays`].
+#[doc(hidden)]
+pub fn behind_strays_facing(points: &[(Vec3, Vec3)], radius: f32, min_mm: f32, max_mm: f32, facing_deg: Option<f32>) -> Vec<bool> {
+    let facing_cos = facing_deg.map_or(0.0, |d| d.to_radians().cos());
     // The index of each point rides in `area` (not read by the test) as a bit pattern.
     let mut pts: Vec<WorkPoint> = points
         .iter()
         .enumerate()
         .map(|(i, (p, n))| WorkPoint { p: *p, n: n.normalize_or_zero(), scan: 0, kind: PointKind::Measured, area: f32::from_bits(i as u32) })
         .collect();
-    drop_behind_strays(&mut pts, radius, min_mm, max_mm);
+    drop_behind_strays_facing(&mut pts, radius, min_mm, max_mm, facing_cos);
     let mut stray = vec![true; points.len()];
     for w in &pts {
         stray[w.area.to_bits() as usize] = false;

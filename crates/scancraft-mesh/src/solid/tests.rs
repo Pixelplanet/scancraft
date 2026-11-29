@@ -974,9 +974,10 @@ fn edge_points_with_blended_normals_stay_but_strays_behind_a_face_go() {
         }
     }
     // A convex edge: the top face (z = 0) with its last row 1.1 mm short of the edge at x = 60,
-    // the side face reaching 0.9 mm above the top (the edge pixels). Normals within 0.7 mm of the
-    // edge are blended 30 degrees across it.
-    let blend = |a: Vec3, b: Vec3| (a * 0.5 + b * 0.5).normalize();
+    // the side face reaching 0.9 mm above the top (the edge pixels). The normals of the last
+    // 0.7 mm of the top are blended 30 degrees towards the side: they stand 60 degrees across
+    // the side face, which is the "sheet in front" of the last row (the measured edge points of
+    // the synthetic scenes stand at 70-94 degrees).
     let mut edge = Vec::new();
     for j in 0..=26 {
         let y = j as f32 * 0.3;
@@ -989,9 +990,7 @@ fn edge_points_with_blended_normals_stay_but_strays_behind_a_face_go() {
             edge.push(w(Vec3::new(x + 0.03 * e(), y, 0.02 * e()), n));
         }
         for d in -3..=15 {
-            let z = -(d as f32) * 0.3;
-            let n = if z > -0.7 { blend(Vec3::X, Vec3::Z) } else { Vec3::X };
-            edge.push(w(Vec3::new(60.0, y, z), n));
+            edge.push(w(Vec3::new(60.0, y, -(d as f32) * 0.3), Vec3::X));
         }
     }
     let edge_row = |p: &WorkPoint| p.p.x > 58.8 && p.p.x < 59.0 && p.p.y > 1.0 && p.p.y < 7.0;
@@ -1000,6 +999,12 @@ fn edge_points_with_blended_normals_stay_but_strays_behind_a_face_go() {
     let mut pts = face;
     pts.extend(edge);
     pts.extend(strays);
+    // Premise: without the facing guard (the test as it was) the edge row goes, so the test below
+    // is about the guard and nothing else.
+    let mut unguarded = pts.clone();
+    prep::drop_behind_strays_facing(&mut unguarded, 2.0, 0.4, 1.6, 0.0);
+    let lost = n_row - unguarded.iter().filter(|p| edge_row(p)).count();
+    assert!(lost == n_row, "only {lost} of {n_row} edge points go without the guard: the edge does not mimic the failure");
     let dropped = prep::drop_behind_strays(&mut pts, 2.0, 0.4, 1.6);
     let row_left = pts.iter().filter(|p| edge_row(p)).count();
     let strays_left = pts.iter().filter(|p| p.p.z < -0.4 && p.p.x < 45.0).count();
