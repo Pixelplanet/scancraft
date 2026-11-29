@@ -218,3 +218,183 @@ SCANCRAFT_PREPARED=$HOME/eval/final/flat_markers/prepared.ply SCANCRAFT_DIAG_OUT
 cargo test --release -p scancraft-mesh -p scancraft-synth   # mesh 111 passed / 3 ignored
 cargo test --release --workspace                            # 649 passed, 0 failed, 21 ignored
 ```
+
+## Review (second run, 2026-11-29)
+
+A fresh reviewer read the diff and raised six findings. Each was tested before it was changed.
+"prev" = the state of §3 above (`bcf4f29`), "now" = this run (`aca1bcc` and the tests/report
+after it). Same 30 scenes, `synth_eval --truth-isolation --no-align`, Reconstruct and Make Solid;
+the design experiments below re-meshed the saved `prepared.ply` clouds (`synth_loops --remesh`,
+total boundary loops of the 30 scenes) or ran `synth_eval --no-solid`, with temporary switches that
+are not in the code.
+
+### Summary of the outcome
+
+| | cbdf027 | main | prev (§3) | **now** |
+| --- | --- | --- | --- | --- |
+| Reconstruct probes, 12 brief scenes | 789 | 908 | 914 | **914** / 1134 |
+| Reconstruct probes, other 18 scenes | 732 | 1132 | 1136 | **1136** / 1361 |
+| boundary loops, all 30 scenes | 982 | 747 | 463 | **546** |
+| pinhole loops (edge + face) | 594 | 543 | 305 | **376** |
+| summed pinhole perimeter, mm | 6 234 | 3 665 | 2 464 | **2 778** |
+| mesh made up where nothing was measured ("unseen"), mm² | 6 529 | 11 362 | 11 414 | **11 447** |
+| mean edge distance over the 41 edge features, mm | | 0.277 | 0.271 | **0.268** |
+| Reconstruct seconds, 30 scenes | 16.4 | 20.3 | 22.2 | **21.5** |
+| Make Solid | | | identical to main | **identical to main** (2151 probes, genus, watertight, rms on all 30) |
+
+Per scene (loops, main → prev → now): box_edges 8 → 0 → 6, flat_markers 15 → 5 → 4, relief_fine
+15 → 4 → 5, shell_two_pass 120 → 106 → 113, cup_rim_partial 82 → 48 → 68, flat_vents 56 → 7 → 22,
+thin_fins 56 → 41 → 37. No scene has more loops than main. **The review's fixes cost about 80 of
+the 284 loops the first version had gained** (cup 48 → 68, shell 106 → 113, box 0 → 6): the
+targets `flat_markers`, `relief_fine`, `box_edges` still hold (4, 5, 6 against 9, 9, 18);
+`shell_two_pass` is 113 against a target of 110 (main 120), `cup_rim_partial` 68 against 34
+(main 82). The extra loops are where the first version's looser rules invented sheet at borders
+and edges (finding 2, 3); the unseen area measured above grew by only 85 mm² (0.7 %) with the
+looser rules, so the invented sheet was small, but it was real and cannot be defended in a
+module that promises "no invented sheets".
+
+### 1. Edge unit test is loose: confirmed
+
+`3 * wrong <= 2 * wrong_off` let a regression from 40 % to 65 % wrong pass. Measured ratios
+(corners wrong with the settings on / with the sharp field alone, 4 samplings): 81/133, 133/208,
+50/82, 101/162 (0.56-0.63). Now: absolute bounds 90 / 147 / 56 / 111 (about 10 % above) and
+`10 * wrong <= 7 * wrong_off`. Both fail for main's code path (both settings off: wrong == wrong_off,
+checked by flipping the defaults).
+
+### 2. `sparse_faces` can bridge real gaps: confirmed (small), fixed
+
+New test `sparse_faces_do_not_bridge_gaps_in_a_dense_sheet`: a flat sheet (pitch 0.5, no wall)
+with two fragments 1.2 / 1.6 / 2.0 / 2.6 / 3.4 mm apart, round holes of 1.5 / 2 / 3 mm and slots of
+1.5 / 2.5 mm; corners probed over the gap at z = 0, ±0.5; known corners with the setting on must not
+exceed the number with it off. The previous code failed it for the three narrowest strips: 873 vs
+865 of 915, 1191 vs 1167 of 1281, 1093 vs 1081 of 1647 (+0.9 %, +1.9 %, +0.7 %); holes and slots
+were already identical to main (the common limit bridges up to about 2 mm anyway; the free-space
+test only sees scanned walls). Two causes, both from the local limit: (a) the pitch came from the
+neighbour count in a disc, so every border point (half the neighbours) looked twice as sparse;
+(b) the jitter of a dense grid alone puts some points above the common limit (1.5 × the
+spacing × 1.2 > 1.3 cells). Fix: the pitch is the distance to the third same-facing neighbour
+relative to the middle fifth of that figure over the cloud (on a straight border it is still the
+pitch), and only points 1.6 times coarser than typical are sparse (`SPARSE_RATIO`; 1.4 still let
+the 2 mm strip pass +12). The test passes (all gaps equal to main). It fails on `bcf4f29`.
+The border test now states the actual rule: a sparse sheet is continued 1.5 of its pitches past its
+border points (1.2 mm past a 1.4 mm-pitch strip: 10 of 17 corners known; 2.8 mm past it: none).
+
+### 3. Opposite-sides test across tangent planes: confirmed, replaced
+
+Two points either side of an edge (or on opposite faces of a curved surface) give
+`a·b < 0` for corners that are not between them, and `between` was cut at the first 64 points in
+grid order. Now the points must belong to one sheet (blended normals within `SAME_SHEET` = cos 0.8,
+37°) and **two of them suffice**: the opposite-sides requirement is gone, so no common-plane
+projection is needed, and the list stops growing as soon as a pair is found (the 64 cap can only
+bite when 64 candidates all differ in orientation). New test
+`two_sparse_points_make_a_corner_known_only_on_one_sheet` (two points 1.8 mm away, limits 2.0 mm,
+common 1.0 mm: normals 0° and 17° apart known; 45° and 90° apart not; fails with `SAME_SHEET` off).
+What it costs and why this rule (total loops of the 30 scenes, blended normals unsmoothed, one
+setting changed at a time):
+
+| pitch / pairs | loops | cup | shell_two_pass | box_edges | flat_vents |
+| --- | --- | --- | --- | --- | --- |
+| no `sparse_faces` | 640 | 79 | 128 | 7 | 39 |
+| prev: disc-count pitch, any pair with a·b < 0 | 450 | 44 | 99 | 0 | 14 |
+| third-neighbour pitch (all points), a·b < 0 | 504 | 57 | 111 | 2 | 22 |
+| + sparse only at ratio 1.6 | 557 | 63 | 113 | 7 | 27 |
+| + same sheet, offsets in the common plane, > 120° apart | 604 | 78 | 121 | 7 | 33 |
+| + same sheet, offsets in the common plane, > 90° apart | 586 | 73 | 115 | 7 | 31 |
+| **same sheet, any two (now)** | 541 | 64 | 111 | 7 | 22 |
+| any pair, no normals test, any angle (not usable: bridges across edges) | 477 | 45 | 99 | 6 | 18 |
+
+The opposite-sides requirement alone cost 45-65 loops (a corner a pitch past the border of a
+sparse rim has points on one side only), so the pair rule is "two points of one sheet" and the extension
+past a border is documented (above) instead of forbidden.
+
+### 4. `max(sharp, blended)` erodes convex rims: confirmed; the proposed cause is not the one
+
+Edge distance (median distance of the mesh from the true edge, mm; the eval's `edge_dist_median`)
+and the probes of the edge features, main / prev / now:
+
+| feature | main | prev | now |
+| --- | --- | --- | --- |
+| thin_fins fin-0.6 | 0.409 (1/5) | 0.609 (1/5) | 0.486 (1/5) |
+| thin_fins fin-1 | 0.256 (4/5) | 0.398 (3/5) | 0.393 (4/5) |
+| thin_fins fin-1.5 / 2.5 | 0.065 / 0.085 (4/5, 5/5) | 0.077 / 0.116 (4/5, 4/5) | 0.077 / 0.114 (4/5, 4/5) |
+| cup_rim_partial rim | 0.198 (9/16) | 0.275 (8/16) | 0.264 (8/16) |
+| cylinder_r15_markers | 0.171 (6/7) | 0.259 (5/7) | 0.257 (5/7) |
+| box_edges sharp / fillet-0.5 / chamfer-2 | 0.227 / 0.256 / 0.185 | 0.258 / 0.262 / 0.185 | 0.258 / 0.262 / 0.185 |
+| shell_on_rim rim | 0.021 | 0.021 | 0.021 |
+| dome_density_steps rim | 0.361 | 0.124 | 0.026 |
+| **mean of the 41 edge features** | 0.277 | 0.271 | **0.268** |
+
+So thin convex features (1 mm fins, curved ridges, the partly scanned rim) do come out rounder
+(+0.06 to +0.14 mm); lips elsewhere close and the mean improves. Probes: thin_fins 14 → 13
+(fin-2.5 5 → 4; it was 14 → 12). The reviewer's hypothesis, that the vertex projection does not
+converge in two steps, is **refuted**: four projection steps give the same numbers (mean 0.221 vs
+0.220, fin-1 0.393 vs 0.393, cup 0.268 vs 0.264). The rounding is in the grid: a corner just under
+a narrow top that the blended field puts outside flips, and the cell moves down by up to one cell;
+the projection restores the vertex position on the face, not the edge. Tried to limit it (all with
+the new sparse rule, loops / probes / mean edge distance / fin-1):
+- apply the blended field only where the sheet's own points are further than 0.5 or 0.75 spacings
+  from the corner (a "gate"): loops 558 / 575, probes 910 / 911, edge 0.215 / 0.211, fin-1 0.458 /
+  0.469 (cylinder and cup rims recover, thin fins get worse, relief_fine 5 → 6 / 10 loops);
+- take only the sign of the blended field (a small fixed value instead of its value): edge 0.230
+  against 0.234 (previous sparse rule), fin-1 0.372 against 0.398: hardly a change;
+- apply it only within a quarter / half / one spacing of the sharp surface: relief pit 0.39 mm;
+- no smoothing of the blended normals (below): fin-1 0.335, cup 0.2, but the relief test fails.
+None is better on both counts; the default stays at the plain maximum and the limitation is
+documented at `Field::rounded`. Users who want sharp thin fins can set `round_convex_edges: false`
+(loops go back to main's, edge distances to main's).
+
+### 5. `nt` changes meaning with `round_convex_edges`: confirmed, separated
+
+`field_points` smoothed `nt` (the blended normals) when the setting was on, and `nt` is also the
+tangential test's normal, so which corners are known shifted independently of the maximum. Measured
+effects on all 30 scenes (previous sparse rule; loops / probes (brief+other) / mean edge distance of
+the 12 sensitive features / fin-0.6, fin-1):
+
+| config | loops | probes | edge | fins |
+| --- | --- | --- | --- | --- |
+| main | 747 | 908 + 1132 | 0.211 | 0.409, 0.256 |
+| `nt` smoothed only (no maximum, no sparse) | 771 | 909 + 1132 | 0.208 | 0.409, 0.324 |
+| sparse only (`nt` smoothed) | 565 | 909 + 1132 | 0.195 | 0.404, 0.324 |
+| maximum only (`nt` smoothed, no sparse) | 652 | 913 + 1136 | 0.250 | 0.609, 0.398 |
+| both, `nt` smoothed (prev) | 463 | 914 + 1136 | 0.234 | 0.609, 0.398 |
+| both, `nt` unsmoothed | 450 | 916 + 1136 | 0.208 | 0.440, 0.335 |
+
+So smoothing costs edge sharpness and nothing else, but the relief test (pit after smoothing)
+needs the smoothed blended field (0.197 mm with it, 0.2105 without, limit 0.2). Fix: a separate
+array `PointGrid::nb` (smoothed copy, used by `Field::rounded` only) and `nt` back to what it is on
+main. New test `which_corners_are_known_does_not_depend_on_round_convex_edges` (38 475 corners
+round the sparse-sided plate: the known set is identical with the setting on and off). With the new
+sparse rule: `nt` and `nb` smoothed 539 loops / edge 0.231 / fins 0.597, 0.398; both raw 541 /
+0.201 / 0.423, 0.335 (relief test fails); **only `nb` smoothed (now) 546 / 0.220 / 0.486, 0.393**.
+Documented at `SurfaceConfig::round_convex_edges`.
+
+### 6. Cost: partly
+
+`Field::rounded` now returns the sharp value without the second field evaluation where the sharp
+field is more than 0.35 kernel radii (about a cell) outside. Output identical in every metric
+(probes, loops, rms, edge numbers; the vertices differ in the last float digits), 22.5 → 21.7 s for
+the 30 scenes (-4 %); thresholds 0.2 and 0.35 gave the same. Total Reconstruct time now 21.5 s
+against main's 20.3 s (+6 %; prev +9 %). Skipping corners *inside* is not possible: the blended
+field flips them at narrow ridges (relief pit 0.39 mm with a depth limit).
+
+### Opening widths, now against main
+
+holes-1.5 1.406 mm, open 96/99 (main 1.397, open 95/99); holes-3 3.108 (3.099); louvres 2.135
+(2.093, +0.042); flat_vents slots 1.535 / 2.023 / 3.041 / 4.046 / 5.992 (1.517 / 2.040 / 3.036 /
+4.003 / 5.989); plate screw holes 3.358 / 3.311 / 4.608 / 4.726 (3.330 / 3.292 / 4.627 / 4.626:
+hole-4 +0.10 as before); shell screw_hole-2 3.327 (3.292); shell_on_rim 3.227 / 3.024 (3.223 /
+3.037). Pilots: plate boss-1 2.900 (2.959), boss-2 2.618 (2.585), boss-3 2.849 (2.813); shell
+boss-2 2.823 (2.531; 0/4 probes passed in both, one extra surface in both). The grille's
+widening of the first version (1.420) is gone: the blended normals are no longer smoothed into
+the tangential test.
+
+### New and changed tests
+
+- `implicit_tests::corners_just_past_a_convex_edge_are_outside` (tightened, 1).
+- `implicit_tests::sparse_faces_do_not_bridge_gaps_in_a_dense_sheet` (2; fails on `bcf4f29`).
+- `implicit_tests::sparse_faces_are_meshed_between_their_points_and_a_pitch_past_their_border` (2;
+  85 of 85 corners over a 1.4 mm-pitch strip known, 14 without the setting).
+- `implicit_tests::two_sparse_points_make_a_corner_known_only_on_one_sheet` (3).
+- `implicit_tests::which_corners_are_known_does_not_depend_on_round_convex_edges` (5).
+- `loops::tests::reconstruct_leaves_no_pinholes_along_convex_edges` limits now 5 / 3 / 3 / 56 for
+  box_edges / flat_markers / relief_fine / cup_rim_partial (main 6 / 12 / 10 / 64; fails on main).
