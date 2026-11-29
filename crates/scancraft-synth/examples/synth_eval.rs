@@ -126,7 +126,7 @@ fn table(results: &[SceneResult]) -> String {
             .iter()
             .map(|a| match (&a.error, a.rotation_error_deg, a.translation_rms_mm) {
                 (Some(e), _, _) => format!("P{}: failed ({})", a.pass, e.chars().take(30).collect::<String>()),
-                (_, Some(d), Some(t)) => format!("P{}: {d:.2}/{t:.2}", a.pass),
+                (_, Some(d), Some(t)) => format!("P{}: {d:.2}/{t:.2}{}", a.pass, a.ambiguity_ratio.map_or(String::new(), |r| format!(" ambiguous {r:.2}"))),
                 _ => format!("P{}: ?", a.pass),
             })
             .collect();

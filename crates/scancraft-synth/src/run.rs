@@ -64,6 +64,10 @@ pub struct AlignCheck {
     pub truth: Option<([f32; 4], [f32; 3])>,
     pub seconds: f64,
     pub error: Option<String>,
+    /// Another placement scored this fraction of the chosen one's (`RobustAlignment::ambiguity`);
+    /// `None`: the choice was clear.
+    #[serde(default)]
+    pub ambiguity_ratio: Option<f32>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -177,10 +181,11 @@ pub fn run_scene(truth: &Truth, passes: &[PassData], reference: &Mesh, import: S
             let t = Instant::now();
             let mut moving = pl.clone();
             moving.transform = Transform::default();
-            let r = app::auto_align(&moving, &placed[0]);
+            let r = app::auto_align_full(&moving, &placed[0]).map(|r| (r.transform(), r.best.alignment.quality.rmse_mm, r.ambiguity.map(|a| a.ratio)));
             let mut check = AlignCheck { pass: passes[i].id, seconds: t.elapsed().as_secs_f64(), ..Default::default() };
             match r {
-                Ok((found, rmse)) => {
+                Ok((found, rmse, ambiguity)) => {
+                    check.ambiguity_ratio = ambiguity;
                     let truth_t = poses[i];
                     let dq = found.rotation * truth_t.rotation.inverse();
                     check.rotation_error_deg = Some((dq.angle_between(glam::Quat::IDENTITY).to_degrees() as f64 * 1000.0).round() / 1000.0);

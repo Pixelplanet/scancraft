@@ -597,6 +597,39 @@ fn solve_twists(samples: &[Sample], free: &[Option<usize>], surfaces: &[Surface]
     Some(to_twists(&x))
 }
 
+/// Translation directions the measured normals hardly see: a share of the samples' normals below
+/// [`WEAK_SHARE`] along them. A translation along such a direction would move every sample by
+/// next to nothing in the measured sense and is not informed by the data (a shell seen only by
+/// its vertical walls says nothing about moving vertically).
+const WEAK_SHARE: f64 = 0.02;
+
+/// `twists` without their translation along directions the samples' normals hardly see.
+fn drop_unseen_translation(samples: &[Sample], twists: &mut [[f64; 6]]) {
+    if samples.is_empty() {
+        return;
+    }
+    let mut m = [[0.0f64; 3]; 3];
+    for s in samples {
+        let n = s.normal.as_dvec3().to_array();
+        for a in 0..3 {
+            for b in 0..3 {
+                m[a][b] += n[a] * n[b] / samples.len() as f64;
+            }
+        }
+    }
+    let (values, vectors) = crate::eigen::jacobi(m);
+    for tw in twists.iter_mut() {
+        for k in 0..3 {
+            if values[k] < WEAK_SHARE {
+                let axis = DVec3::new(vectors[0][k], vectors[1][k], vectors[2][k]);
+                let t = DVec3::new(tw[3], tw[4], tw[5]);
+                let t = t - axis * t.dot(axis);
+                (tw[3], tw[4], tw[5]) = (t.x, t.y, t.z);
+            }
+        }
+    }
+}
+
 fn apply_twists(passes: &[OverlapPass], twists: &[[f64; 6]], c0: Vec3) -> Vec<Transform> {
     passes
         .iter()
@@ -651,8 +684,12 @@ pub fn propose_correction(passes: &[OverlapPass], config: &OverlapConfig) -> Cor
         let (rms, med) = residual_stats(&all_samples(&s, config));
         (poses.to_vec(), rms, med)
     };
-    let shift = solve_twists(&samples, &free, &surf, c0, &[3, 4, 5], config).map(|t| remeasure(&apply_twists(passes, &t, c0)));
-    let refine = solve_twists(&samples, &free, &surf, c0, &[0, 1, 2, 3, 4, 5], config).map(|t| remeasure(&apply_twists(passes, &t, c0)));
+    let finish = |mut t: Vec<[f64; 6]>| {
+        drop_unseen_translation(&samples, &mut t);
+        remeasure(&apply_twists(passes, &t, c0))
+    };
+    let shift = solve_twists(&samples, &free, &surf, c0, &[3, 4, 5], config).map(finish);
+    let refine = solve_twists(&samples, &free, &surf, c0, &[0, 1, 2, 3, 4, 5], config).map(finish);
     let mut chosen: Option<(CorrectionKind, Vec<Transform>, f32, f32)> = None;
     if let Some((poses, rms, med)) = shift {
         proposal.shift_rms_mm = rms;
