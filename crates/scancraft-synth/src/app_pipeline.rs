@@ -407,8 +407,13 @@ pub fn make_solid(placed: &[Placed]) -> Result<Solid, String> {
 /// Auto Align of pass `moving` against the reference pass `reference` placed at `reference_pose`
 /// (`align_auto` with one placed pass: the project model keeps that pass's table plane).
 pub fn auto_align(moving: &Placed, reference: &Placed) -> Result<(Transform, f32), String> {
+    let r = auto_align_full(moving, reference)?;
+    Ok((r.transform(), r.best.alignment.quality.rmse_mm))
+}
+
+/// [`auto_align`] with everything `align_robust` reports (candidates, ambiguity).
+pub fn auto_align_full(moving: &Placed, reference: &Placed) -> Result<scancraft_align::RobustAlignment, String> {
     let cloud = |p: &Placed| PassCloud { points: p.surfels.iter().map(|s| (s.0, s.1)).collect::<Vec<Oriented>>(), views: Vec::new(), support: p.support };
     let target = scancraft_align::quality::moved(&cloud(reference), &reference.transform);
-    let r = scancraft_align::align_robust(&cloud(moving), &target, &scancraft_align::RobustConfig::default()).map_err(|e| e.to_string())?;
-    Ok((r.transform(), r.best.alignment.quality.rmse_mm))
+    scancraft_align::align_robust(&cloud(moving), &target, &scancraft_align::RobustConfig::default()).map_err(|e| e.to_string())
 }

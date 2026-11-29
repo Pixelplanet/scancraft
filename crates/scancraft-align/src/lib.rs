@@ -20,6 +20,8 @@
 //! - [`refine::refine_global`]: pairwise ICP between overlapping passes + pose-graph optimisation;
 //! - [`refine::refine_shell`]: fine ICP that also pulls the inside of a wall onto the outside at
 //!   the wall thickness, which it estimates;
+//! - [`overlap::check_overlap`]: per pair of placed passes the signed offset of their surfaces,
+//!   median and plane fit per facing group (shift, tilt), and [`overlap::propose_correction`];
 //! - [`quality::evaluate`]: how plausible any candidate transform is: same-side overlap and RMS,
 //!   wall thickness and piercing where an inside meets an outside scan, visibility consistency,
 //!   support-plane (table) violations and how freely the fit could slide.
@@ -41,6 +43,7 @@ pub mod horn;
 pub mod markers;
 pub mod merge;
 pub mod orient;
+pub mod overlap;
 pub mod pairs;
 pub mod quality;
 pub mod refine;
@@ -58,6 +61,7 @@ pub use markers::{align_markers, Marker, MarkerAlignment, MarkerPlacement};
 pub use merge::{merge, MergeConfig, MergeInput, MergeResult};
 pub use horn::{fit_pairs, PairFit, PairSpread};
 pub use orient::{auto_orient, rim_report, AutoOrient, FaceDirection, OrientConfig, Rim, RimReport, UpSource};
+pub use overlap::{check_overlap, point_offsets, propose_correction, Correction, CorrectionKind, CorrectionProposal, FaceGroup, OverlapConfig, OverlapPass, OverlapReport, PairOverlap};
 pub use pairs::align_point_pairs;
 pub use quality::{evaluate, Quality, Shell, Verdict};
 pub use refine::{refine_global, refine_shell, RefineConfig, RefineEdge, RefineInput, RefineResult, ShellConfig, ShellFit};
