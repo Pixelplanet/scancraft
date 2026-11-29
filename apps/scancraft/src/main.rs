@@ -10,8 +10,11 @@ mod ai_segment;
 mod alignment;
 #[cfg(test)]
 mod build_info;
+#[cfg(test)]
+mod clean_eval;
 mod capture;
 mod app;
+mod app_clean;
 mod cli;
 mod dev;
 mod file_picker;
@@ -20,6 +23,7 @@ mod isolation;
 mod logfile;
 mod model;
 mod plane_cut;
+mod removal;
 mod project;
 mod replay;
 mod scan_modes;

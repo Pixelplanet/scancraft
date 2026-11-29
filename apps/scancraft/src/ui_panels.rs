@@ -579,6 +579,7 @@ pub fn properties(app: &mut ScanCraftApp, ctx: &egui::Context, bounds: Rect) -> 
                     let scale_why = if matches!(tool, Tool::Scale(_)) { app.scale_apply_blocked() } else { None };
                     let no_ai_object = tool == Tool::AiSegment && app.ai_picking.as_ref().is_none_or(|a| a.kept_count() == 0);
                     let plane_why = if tool == Tool::PlaneCut { app.plane_apply_blocked() } else { None };
+                    let proposal_why = app.proposal_apply_blocked(tool);
                     let label = match tool {
                         Tool::ConnectIp => "Connect",
                         Tool::Export(_) => "Export",
@@ -588,7 +589,7 @@ pub fn properties(app: &mut ScanCraftApp, ctx: &egui::Context, bounds: Rect) -> 
                         _ => "Apply",
                     };
                     kit::Actions {
-                        primary: Some((label, blocked.is_none() && !bad_ip && !few_pairs && !no_ai_object && pairs_err.is_none() && datum_why.is_none() && scale_why.is_none() && plane_why.is_none())),
+                        primary: Some((label, blocked.is_none() && !bad_ip && !few_pairs && !no_ai_object && pairs_err.is_none() && datum_why.is_none() && scale_why.is_none() && plane_why.is_none() && proposal_why.is_none())),
                         primary_tip: blocked
                             .or(bad_ip.then_some("Enter a valid address"))
                             .or(few_pairs.then_some("Pick at least 3 pairs"))
@@ -596,6 +597,7 @@ pub fn properties(app: &mut ScanCraftApp, ctx: &egui::Context, bounds: Rect) -> 
                             .or(datum_why.as_deref())
                             .or(scale_why)
                             .or(plane_why)
+                            .or(proposal_why)
                             .or(no_ai_object.then_some("Click a keyframe and run Propagate all first")),
                         cancel: Some("Cancel"),
                         ..Default::default()
@@ -702,17 +704,44 @@ fn tool_body(app: &mut ScanCraftApp, ui: &mut egui::Ui, tool: Tool) {
         }
         Tool::PlaneCut => plane_cut_form(app, ui),
         Tool::Outliers => {
-            kit::row(ui, "Input", |ui| kit::value_field(ui, &format!("{source} · {input} points"), true));
-            kit::slider_row(ui, "Neighbours", &mut s.sor_neighbors, 4..=48, 0, "");
-            kit::slider_row(ui, "Threshold", &mut s.sor_std_dev, 0.5..=3.0, 2, "σ");
-            kit::note(ui, "Removes points whose mean distance to their neighbours is far above the average.");
+            let shown = format!("{} · {} points", app.clean_targets_label(), thousands(app.clean_len()));
+            let s = &mut app.settings;
+            kit::row(ui, "Input", |ui| kit::value_field(ui, &shown, true));
+            kit::slider_row(ui, "Neighbours", &mut s.sor_neighbors, 4..=48, 0, "").on_hover_text("Each point's mean distance to this many nearest points is compared with the rest of the surface. Merge uses 12.");
+            kit::slider_row(ui, "Threshold", &mut s.sor_std_dev, 0.5..=5.0, 1, "σ").on_hover_text("Deletes points whose mean distance is this many standard deviations above the average. Merge uses 3; low values eat open edges and hole rims.");
+            proposal_rows(app, ui, tool);
+            kit::note(ui, "Red points are deleted: far from their neighbours compared with the rest of the surface.");
+        }
+        Tool::Strays => {
+            let shown = format!("{} · {} points", app.clean_targets_label(), thousands(app.clean_len()));
+            let s = &mut app.settings;
+            kit::row(ui, "Input", |ui| kit::value_field(ui, &shown, true));
+            kit::checkbox(ui, "Laser-line passes only", &mut s.strays_laser_only).on_hover_text(
+                "Only passes scanned with laser lines carry these strays; imported scans are taken too (their mode is not known). Turn off to run on full-field passes as well.",
+            );
+            proposal_rows(app, ui, tool);
+            kit::note_with_tip(
+                ui,
+                "Red points are deleted: lines of points about a millimetre behind the surface the same pass sees.",
+                "Make Solid's laser-stray test, run on each shown pass's own points: at least 6 points of the pass 0.4-1.6 mm in front within 2 mm across, an empty gap between, and not a face of its own.",
+            );
         }
         Tool::Downsample => {
-            kit::row(ui, "Input", |ui| kit::value_field(ui, &format!("{source} · {input} points"), true));
+            let shown = format!("{} · {} points", app.clean_targets_label(), thousands(app.clean_len()));
+            let warning = app.downsample_warning();
+            let s = &mut app.settings;
+            kit::row(ui, "Input", |ui| kit::value_field(ui, &shown, true));
             kit::slider_row(ui, "Voxel size", &mut s.voxel_mm, 0.2..=5.0, 1, "mm");
+            proposal_rows(app, ui, tool);
+            if let Some(w) = warning {
+                kit::status_line(ui, &w, t.warning);
+            }
+            kit::note(ui, "Averages the points in each voxel. Merge resamples on its own; this only makes the pass smaller.");
         }
         Tool::Crop => {
-            kit::row(ui, "Input", |ui| kit::value_field(ui, &format!("{source} · {input} points"), true));
+            let shown = format!("{} · {} points", app.clean_targets_label(), thousands(app.clean_len()));
+            let s = &mut app.settings;
+            kit::row(ui, "Input", |ui| kit::value_field(ui, &shown, true));
             kit::section_heading(ui, "Minimum");
             for (i, axis) in ["X", "Y", "Z"].iter().enumerate() {
                 kit::row(ui, axis, |ui| {
@@ -725,7 +754,8 @@ fn tool_body(app: &mut ScanCraftApp, ui: &mut egui::Ui, tool: Tool) {
                     ui.add(egui::DragValue::new(&mut s.crop_max[i]).speed(1.0).suffix(" mm").range(-2000.0..=2000.0));
                 });
             }
-            kit::note(ui, "Starts at the bounds of the visible geometry. Scanner coordinates: +Y points away from the scanner, +Z up.");
+            proposal_rows(app, ui, tool);
+            kit::note_with_tip(ui, "Drag the dots on the box faces; red points are outside and are deleted.", "The box starts at the bounds of the shown points (project frame). Crop decides the object: Merge, Align and Make Solid then take the pass as it is.");
         }
         Tool::Reconstruct => {
             kit::row(ui, "Input", |ui| kit::value_field(ui, &format!("{source} · {input} points"), true));
@@ -1009,6 +1039,25 @@ fn pairs_form(app: &mut ScanCraftApp, ui: &mut egui::Ui, id: u32) {
 }
 
 /// The Isolate Object card: the result so far and the picks.
+/// A Clean preview's count ("Deletes 12.3 k of 94 k points", summed over the shown passes) and
+/// the shown targets the tool leaves alone.
+fn proposal_rows(app: &ScanCraftApp, ui: &mut egui::Ui, tool: Tool) {
+    let t = Tokens::get();
+    let Some(summary) = app.proposal_summary(tool) else { return };
+    let counting = summary == "Counting…";
+    kit::row(ui, "Preview", |ui| kit::value_text(ui, &summary, counting));
+    if let Some(p) = app.tool_spec(tool).and_then(|s| app.current_proposal(&s)) {
+        if p.parts.len() > 1 {
+            let per: Vec<String> = p.parts.iter().map(|part| format!("{} {}", part.name, thousands(part.removed))).collect();
+            kit::row(ui, "Per pass", |ui| kit::value_text(ui, &per.join(" · "), true));
+        }
+        if !p.skipped.is_empty() {
+            kit::status_line(ui, &format!("Left as it is: {}", p.skipped.join(", ")), t.text_dim);
+        }
+    }
+    ui.add_space(t.space_4);
+}
+
 fn isolate_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get();
     let source = app.working_source();
@@ -1016,7 +1065,7 @@ fn isolate_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     kit::row(ui, "Input", |ui| kit::value_field(ui, &format!("{source} · {} points", thousands(o.input.len())), true));
     let (object, table) = match &o.result {
         Some((seg, _)) => (
-            format!("{} points", thousands(seg.count(scancraft_fusion::SegmentLabel::Object))),
+            format!("{} points · deletes {}", thousands(seg.count(scancraft_fusion::SegmentLabel::Object)), thousands(o.input.len() - seg.count(scancraft_fusion::SegmentLabel::Object))),
             if seg.support.is_some() { format!("found · {} points", thousands(seg.count(scancraft_fusion::SegmentLabel::Support))) } else { "none found".to_string() },
         ),
         None => ("…".to_string(), "…".to_string()),
@@ -1024,7 +1073,7 @@ fn isolate_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     kit::row(ui, "Object", |ui| kit::value_text(ui, &object, !o.current()));
     kit::row(ui, "Table", |ui| kit::value_text(ui, &table, !o.current()));
     ui.add_space(t.space_4);
-    kit::note(ui, "Green is kept, grey is the table, red is left out. Click a cluster in the view to keep it; Shift+click one to leave it out.");
+    kit::note(ui, "Red points are deleted: the table and what is left out. Click a cluster in the view to keep it; Shift+click one to leave it out.");
     ui.add_space(t.space_6);
     let mut remove = None;
     if o.picks.is_empty() {
@@ -1709,7 +1758,9 @@ fn selection_section(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
             if let AlignState::Aligned { quality: Some(q), .. } = p.meta.alignment {
                 quality_rows(ui, &q, q.verdict());
             }
-            if let Some(m) = crate::isolation::cached(&p.mask) {
+            if p.meta.object_set {
+                kit::row(ui, "Object", |ui| kit::value_text(ui, "Set by you: Merge takes the pass as it is", false));
+            } else if let Some(m) = crate::isolation::cached(&p.mask) {
                 let text = if m.fallback {
                     "whole pass (no object told apart)".to_string()
                 } else {

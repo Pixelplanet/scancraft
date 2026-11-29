@@ -134,6 +134,10 @@ impl ScanCraftApp {
         swap(&mut self.camera, &mut tab.camera);
         swap(&mut self.framed_radius, &mut tab.framed_radius);
         swap(&mut self.settings.project_path, &mut tab.project_path);
+        // The removal preview was made for the other project's passes: computed again.
+        self.proposal = None;
+        self.proposal_job = None;
+        self.proposal_failed = None;
     }
 
     /// Parks the active project in its slot (`tabs[active_tab]`, which holds an empty

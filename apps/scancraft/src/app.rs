@@ -7,11 +7,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, TextureHandle, TextureOptions};
-use scancraft_core::{BoundingBox, PointCloud, Transform};
+use scancraft_core::{BoundingBox, PointCloud};
 use scancraft_driver::mock::MockDriver;
 use scancraft_driver::{DeviceParam, DeviceTransport, DiscoveredDevice, DriverRegistry, ModeSupport, ScanConfig};
 use scancraft_driver_revopoint::RevopointDriver;
-use scancraft_fusion::{RoiCropFilter, StatisticalOutlierFilter, VoxelFilter};
 use scancraft_mesh::Mesher;
 use scancraft_render::{Camera, CameraPreset, MeshShading, PointShading};
 use scancraft_slam::TrackingStatus;
@@ -28,7 +27,7 @@ use crate::worker::{self, WorkerConfig};
 mod orient_ops;
 pub(crate) use orient_ops::with_real_normals;
 #[path = "app_project.rs"]
-mod project_ops;
+pub(crate) mod project_ops;
 #[path = "app_tabs.rs"]
 mod tab_ops;
 pub use orient_ops::{DatumKind, DatumPicking, OrientPreview, ScalePicking};
@@ -109,8 +108,11 @@ pub struct Settings {
     /// from it), and run Isolate Object on the cut passes.
     pub plane_margin_mm: f32,
     pub plane_isolate: bool,
+    /// Remove Outliers: neighbours and threshold (standard deviations), Merge's by default.
     pub sor_neighbors: usize,
     pub sor_std_dev: f32,
+    /// Remove Strays: only on passes scanned with laser lines (the others have none).
+    pub strays_laser_only: bool,
     pub voxel_mm: f32,
     pub crop_min: [f32; 3],
     pub crop_max: [f32; 3],
@@ -164,8 +166,11 @@ impl Default for Settings {
             point_budget: 3_000_000,
             plane_margin_mm: 0.5,
             plane_isolate: true,
-            sor_neighbors: 16,
-            sor_std_dev: 1.2,
+            // Merge's statistical outlier step (12 neighbours, 3 sigma): the old 16 / 1.2 dropped
+            // 85-99 % of the points on open edges and hole rims.
+            sor_neighbors: 12,
+            sor_std_dev: 3.0,
+            strays_laser_only: true,
             voxel_mm: 0.8,
             crop_min: [-150.0, 100.0, -150.0],
             crop_max: [150.0, 450.0, 150.0],
@@ -443,6 +448,14 @@ pub struct ScanCraftApp {
     pub plane_cut: Option<crate::plane_cut::PlaneCutState>,
     /// The shown targets the last "Finding the table" job was started for.
     pub plane_cut_started: Option<Vec<CleanTarget>>,
+    /// The open Clean tool's removal preview (or, with no tool open, what the automatic object
+    /// isolation leaves out), the newest computed; see `crate::removal`.
+    pub proposal: Option<Arc<crate::removal::Proposal>>,
+    /// The proposal being computed: its key and where the result arrives.
+    pub(crate) proposal_job: Option<(u64, std::sync::mpsc::Receiver<Result<crate::removal::Proposal, String>>)>,
+    /// The key of a proposal that could not be computed, and why (not tried again until the key
+    /// changes).
+    pub proposal_failed: Option<(u64, String)>,
     /// The AI Segment tool's interactive SAM 2.1 picking/propagation state.
     pub ai_picking: Option<crate::ai_segment::AiPicking>,
     /// Optional AI Pack runtime, installation status, and consent modal flag.
@@ -620,6 +633,9 @@ impl ScanCraftApp {
             object_picking: None,
             plane_cut: None,
             plane_cut_started: None,
+            proposal: None,
+            proposal_job: None,
+            proposal_failed: None,
             ai_picking: None,
             ai_engine,
             ai_status,
@@ -2100,6 +2116,7 @@ impl ScanCraftApp {
                 }
             }
             _ if self.capture != Capture::Idle => Some("Stop the capture first"),
+            Tool::Strays => self.strays_blocked(),
             Tool::PlaneCut | Tool::Outliers | Tool::Downsample | Tool::Crop => {
                 if !self.has_geometry() {
                     Some("No points to work on: scan or import first")
@@ -2247,84 +2264,6 @@ impl ScanCraftApp {
         matches!(result, JobResult::Cleaned { .. } | JobResult::PlaneCut { .. } | JobResult::Mesh { .. } | JobResult::Merged { .. } | JobResult::Imported(_) | JobResult::AddedProject { .. })
     }
 
-    /// Runs a Clean filter on each shown pass and on the shown merged model, each on its own
-    /// (undoable). `filter` gets the points in the project frame (so a crop box means the same for
-    /// every pass) and returns `None` when it finds nothing to do. `noun` names what is removed in
-    /// the message ("plane points removed").
-    fn spawn_clean(&mut self, label: &str, undo_label: &str, noun: &'static str, filter: impl Fn(&PointCloud) -> Option<PointCloud> + Send + Sync + 'static) {
-        let targets = self.clean_targets();
-        if targets.is_empty() {
-            self.say(Tone::Warning, "Nothing shown to clean: show the passes to work on");
-            return;
-        }
-        // (target, name, surface to clean in its own frame, project <- own frame)
-        enum Input {
-            Pass(u32, String, PassSource, Transform),
-            Merged(PointCloud),
-        }
-        let inputs: Vec<Input> = targets
-            .iter()
-            .filter_map(|t| match *t {
-                CleanTarget::Pass(id) => self.passes.iter().find(|p| p.id == id).map(|p| Input::Pass(id, p.name.clone(), p.source(), p.meta.transform)),
-                CleanTarget::Merged => self.merged.as_ref().map(|m| Input::Merged((*m.layer.cloud).clone())),
-            })
-            .collect();
-        self.spawn_undoable(label, undo_label, move || {
-            use rayon::prelude::*;
-            // (name, before, after or None when unchanged, result in the target's own frame)
-            let results: Vec<Result<(CleanTarget, String, usize, Option<PointCloud>), String>> = inputs
-                .into_par_iter()
-                .map(|input| match input {
-                    Input::Pass(id, name, source, t) => {
-                        let own = source.editable()?;
-                        let placed = PointCloud::from_points(project::place(own.points, &t));
-                        let before = placed.len();
-                        let out = filter(&placed).filter(|c| c.len() != before).map(|c| PointCloud::from_points(project::place(c.points, &t.inverse())));
-                        Ok((CleanTarget::Pass(id), name, before, out))
-                    }
-                    Input::Merged(cloud) => {
-                        let before = cloud.len();
-                        Ok((CleanTarget::Merged, "Merged model".to_string(), before, filter(&cloud).filter(|c| c.len() != before)))
-                    }
-                })
-                .collect();
-            let mut passes = Vec::new();
-            let mut merged = None;
-            let (mut changed, mut unchanged) = (Vec::new(), Vec::new());
-            let (mut before_total, mut after_total) = (0usize, 0usize);
-            for r in results {
-                let (target, name, before, out) = match r {
-                    Ok(r) => r,
-                    Err(e) => return JobResult::Failed(e),
-                };
-                match out {
-                    Some(cloud) => {
-                        before_total += before;
-                        after_total += cloud.len();
-                        changed.push(name);
-                        match target {
-                            CleanTarget::Pass(id) => passes.push((id, cloud)),
-                            CleanTarget::Merged => merged = Some(cloud),
-                        }
-                    }
-                    None => unchanged.push(name),
-                }
-            }
-            if changed.is_empty() {
-                return JobResult::NoChange(format!("Nothing {noun} in {}", unchanged.join(", ")));
-            }
-            let mut message = if after_total <= before_total {
-                format!("{}: {} {noun} points removed ({} → {})", changed.join(", "), thousands(before_total - after_total), thousands(before_total), thousands(after_total))
-            } else {
-                format!("{}: {} → {} points", changed.join(", "), thousands(before_total), thousands(after_total))
-            };
-            if !unchanged.is_empty() {
-                message.push_str(&format!(" · nothing {noun} in {}", unchanged.join(", ")));
-            }
-            JobResult::Cleaned { passes, merged, message }
-        });
-    }
-
     /// Puts Clean results in place: each pass gets its cleaned surface, the merged model its new
     /// cloud. Shown and hidden stay as they were.
     ///
@@ -2342,8 +2281,8 @@ impl ScanCraftApp {
             p.layer.visible = visible;
             p.edit = Some(Arc::new(own));
             // Object isolation and the tinted copy were made from the old surface; a Plane Cut
-            // still holds (what it removed stays removed).
-            p.mask = isolation::cache_after_cut(p.meta.table_cut);
+            // still holds (what it removed stays removed), and so does an object the user set.
+            p.mask = isolation::cache_for(p.meta.table_cut, p.meta.object_set);
             p.tinted = None;
         }
         if let Some(cloud) = merged {
@@ -2355,6 +2294,16 @@ impl ScanCraftApp {
                 layer.table_cut = m.table_cut;
                 self.merged = Some(layer);
             }
+        }
+    }
+
+    /// Marks `ids` as passes whose object the user set in Clean ([`PassMeta::object_set`]):
+    /// Align, Merge and Make Solid take them as they are from now on, without isolating their
+    /// object again. Call after `apply_cleaned` (it is part of the same undo step).
+    pub(crate) fn mark_object_set(&mut self, ids: &[u32]) {
+        for p in self.passes.iter_mut().filter(|p| ids.contains(&p.id) && !p.meta.object_set) {
+            p.meta.object_set = true;
+            p.mask = isolation::cache_for(p.meta.table_cut, true);
         }
     }
 
@@ -2428,6 +2377,9 @@ impl ScanCraftApp {
             }
             self.passes[i].edit = None;
             self.passes[i].meta.table_cut = None;
+            self.passes[i].meta.object_set = false;
+            // The cache follows the flags at once (also when the surface cannot be read below).
+            self.passes[i].mask = isolation::new_cache();
             let own = match self.passes[i].source() {
                 PassSource::Fixed(s) => s.points.clone(),
                 PassSource::Tracked(t) => match t.lock() {
@@ -2756,6 +2708,7 @@ impl ScanCraftApp {
         self.history.push(self.snapshot("AI segment object"));
         let msg = format!("AI Segment: kept {} of {} points", thousands(kept.len()), thousands(total));
         self.apply_cleaned(vec![(pass, kept)], None);
+        self.mark_object_set(&[pass]);
         self.say(Tone::Success, msg);
         self.ai_picking = None;
         self.tool = None;
@@ -2798,6 +2751,7 @@ impl ScanCraftApp {
                 let Some(t) = self.passes.iter().find(|p| p.id == id).map(|p| p.meta.transform) else { return };
                 let own = PointCloud::from_points(project::place(object.points, &t.inverse()));
                 self.apply_cleaned(vec![(id, own)], None);
+                self.mark_object_set(&[id]);
             }
             CleanTarget::Merged => self.apply_cleaned(Vec::new(), Some(object)),
         }
@@ -2846,17 +2800,10 @@ impl ScanCraftApp {
                 self.run_plane_cut();
                 self.plane_cut = None;
             }
-            Tool::Outliers => {
-                let (k, sd) = (s.sor_neighbors, s.sor_std_dev);
-                self.spawn_clean("Removing outliers", "Remove Outliers", "outlier", move |c| Some(StatisticalOutlierFilter::new(k, sd).filter(c)));
-            }
-            Tool::Downsample => {
-                let voxel = s.voxel_mm;
-                self.spawn_clean("Downsampling", "Downsample", "merged", move |c| Some(VoxelFilter::new(voxel).filter(c)));
-            }
-            Tool::Crop => {
-                let bbox = BoundingBox::from_arrays(s.crop_min, s.crop_max);
-                self.spawn_clean("Cropping", "Crop", "cropped", move |c| Some(RoiCropFilter::new(bbox).filter(c)));
+            Tool::Outliers | Tool::Strays | Tool::Downsample | Tool::Crop => {
+                if let Some(spec) = self.tool_spec(tool) {
+                    self.apply_proposal(spec);
+                }
             }
             Tool::Reconstruct => {
                 let input = self.working_cloud();
@@ -3109,8 +3056,12 @@ impl ScanCraftApp {
                 self.record(snapshot);
             }
             match result {
-                JobResult::Cleaned { passes, merged, message } => {
+                JobResult::Cleaned { passes, merged, message, decides_object } => {
+                    let ids: Vec<u32> = passes.iter().map(|(id, _)| *id).collect();
                     self.apply_cleaned(passes, merged);
+                    if decides_object {
+                        self.mark_object_set(&ids);
+                    }
                     self.say(Tone::Success, message);
                 }
                 JobResult::PlaneCut { cut, isolated, message, choose } => self.finish_plane_cut(cut, isolated, message, choose),
@@ -3431,7 +3382,7 @@ mod tests {
     use crate::project::PassMarker;
     use glam::{Vec2, Vec3};
     use scancraft_align::{Alignment, Quality};
-    use scancraft_core::{Mesh, Point3D};
+    use scancraft_core::{Mesh, Point3D, Transform};
 
     fn app() -> ScanCraftApp {
         let rt = Arc::new(Runtime::new().unwrap());
@@ -7104,5 +7055,283 @@ mod tests {
         assert!(err.contains("added from Bracket, pass 1"), "{err}");
         release(&mut app);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ------------------------------------------------------------ Clean: object set, previews
+
+    /// `table_and_block` and ten points far off it (what Crop leaves out).
+    fn scene_with_far_points() -> Vec<Point3D> {
+        let mut points = table_and_block();
+        points.extend((0..10).map(|i| Point3D::new([500.0 + i as f32, 0.0, 0.0]).with_normal([0.0, 0.0, 1.0])));
+        points
+    }
+
+    /// The points Align, Merge and Make Solid take of pass `i` (its object unless whole scene).
+    fn isolated_len(app: &ScanCraftApp, i: usize) -> usize {
+        let p = &app.passes[i];
+        isolation::pass_input(p.source().pass_cloud().unwrap(), &p.mask, false).points.len()
+    }
+
+    fn open_and_count(app: &mut ScanCraftApp, tool: Tool) -> Arc<crate::removal::Proposal> {
+        app.open_tool(tool);
+        assert_eq!(app.tool, Some(tool));
+        assert!(app.wait_for_proposal(Duration::from_secs(60)), "the preview was not counted");
+        let spec = app.tool_spec(tool).unwrap();
+        app.current_proposal(&spec).expect("a current preview")
+    }
+
+    #[test]
+    fn a_pass_whose_object_you_set_keeps_all_its_points_through_merge() {
+        let mut app = app();
+        add_fixed_pass(&mut app, 1, scene_with_far_points(), Transform::default());
+        let all = table_and_block().len();
+        // As imported, the automatic isolation keeps the block and drops the table.
+        assert!(isolated_len(&app, 0) < all / 2, "{} of {all}", isolated_len(&app, 0));
+        // Crop decides the object: everything inside the box is the part, table or not.
+        app.open_tool(Tool::Crop);
+        app.settings.crop_min = [-150.0, -150.0, -10.0];
+        app.settings.crop_max = [150.0, 150.0, 60.0];
+        app.run_tool(Tool::Crop);
+        finish_job(&mut app);
+        assert_eq!(app.passes[0].layer.len(), all, "{}", app.status);
+        assert!(app.passes[0].meta.object_set && app.passes[0].mask.object_set);
+        assert_eq!(isolated_len(&app, 0), all, "Align, Merge and Make Solid take the pass as it is");
+        app.merge_passes();
+        finish_job(&mut app);
+        let merged = app.merged.as_ref().expect("merged");
+        let b = merged.layer.cloud.bbox;
+        assert!(b.max.x - b.min.x > 150.0, "the table went into the merge: {b:?}");
+        // Undo takes the flag back with the cleaning; Reset Cleaning clears it.
+        app.undo();
+        app.undo();
+        assert!(!app.passes[0].meta.object_set && isolated_len(&app, 0) < all / 2);
+        app.redo();
+        assert!(app.passes[0].meta.object_set);
+        app.reset_cleaning_of(&[1]);
+        assert!(!app.passes[0].meta.object_set && !app.passes[0].mask.object_set);
+        assert!(isolated_len(&app, 0) < all / 2, "after Reset Cleaning the object is found automatically again");
+    }
+
+    #[test]
+    fn isolate_object_and_a_cut_with_isolation_set_the_object_but_a_bare_cut_does_not() {
+        let mut app = app();
+        add_fixed_pass(&mut app, 1, plate_with_clutter(4.0), Transform::default());
+        app.settings.plane_isolate = false;
+        open_plane_cut(&mut app);
+        app.run_tool(Tool::PlaneCut);
+        finish_job(&mut app);
+        assert!(app.passes[0].is_cleaned() && !app.passes[0].meta.object_set, "a cut alone leaves the object to the isolation on its table");
+        app.undo();
+        app.settings.plane_isolate = true;
+        open_plane_cut(&mut app);
+        app.run_tool(Tool::PlaneCut);
+        finish_job(&mut app);
+        assert!(app.passes[0].meta.object_set, "{}", app.status);
+        assert_eq!(isolated_len(&app, 0), app.passes[0].layer.len());
+        // Undoing the isolation step leaves the cut, whose object is isolated again.
+        assert_eq!(app.history.undo_label(), Some("Isolate Object"));
+        app.undo();
+        assert!(app.passes[0].is_cleaned() && !app.passes[0].meta.object_set);
+        // Isolate Object's Apply sets it.
+        app.open_tool(Tool::IsolateObject);
+        finish_job(&mut app);
+        app.run_tool(Tool::IsolateObject);
+        assert!(app.passes[0].meta.object_set, "{}", app.status);
+    }
+
+    #[test]
+    fn object_set_is_saved_and_an_uncleaned_pass_never_has_it() {
+        let dir = temp_dir("object-set");
+        let mut app = app();
+        add_fixed_pass(&mut app, 1, scene_with_far_points(), Transform::default());
+        add_fixed_pass(&mut app, 2, table_and_block(), Transform::default());
+        app.passes[1].layer.visible = false;
+        app.open_tool(Tool::Crop);
+        app.settings.crop_min = [-150.0, -150.0, -10.0];
+        app.settings.crop_max = [150.0, 150.0, 60.0];
+        app.run_tool(Tool::Crop);
+        finish_job(&mut app);
+        let project = dir.join("project");
+        app.save_project(project.clone());
+        finish_job(&mut app);
+        release(&mut app);
+        let mut reopened = self::app();
+        reopened.open_project(project.clone());
+        finish_job(&mut reopened);
+        assert!(reopened.passes[0].meta.object_set && reopened.passes[0].mask.object_set);
+        assert!(!reopened.passes[1].meta.object_set);
+        assert_eq!(isolated_len(&reopened, 0), reopened.passes[0].layer.len());
+        // A flag left in the file for a pass that is not cleaned (an older version reset it and
+        // carried the field over) means nothing.
+        release(&mut reopened);
+        let file = std::fs::read_dir(&project).unwrap().flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|e| e == "scancraft")).expect("project file");
+        let text = std::fs::read_to_string(&file).unwrap();
+        let mut json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(json["passes"][0]["object_set"], serde_json::Value::Bool(true));
+        let stale_fingerprint = json["passes"][0]["object_set_surface"].as_str().expect("fingerprint").to_string();
+        assert_eq!(stale_fingerprint.len(), 16);
+        assert_eq!(json["passes"][1]["object_set"], serde_json::Value::Bool(false), "written also when false");
+        json["passes"][1]["object_set"] = serde_json::Value::Bool(true);
+        json["passes"][1]["object_set_surface"] = json["passes"][0]["object_set_surface"].clone();
+        std::fs::write(&file, serde_json::to_string_pretty(&json).unwrap()).unwrap();
+        let mut again = self::app();
+        again.open_project(project.clone());
+        finish_job(&mut again);
+        assert!(!again.passes[1].meta.object_set, "pass 2 is not cleaned");
+        assert!(again.passes[0].meta.object_set);
+        // An older version that cleaned pass 1 again (the table back, then Downsample) keeps the
+        // fields: they were set for another surface and mean nothing.
+        again.reset_cleaning_of(&[1]);
+        again.settings.voxel_mm = 3.0;
+        again.open_tool(Tool::Downsample);
+        again.run_tool(Tool::Downsample);
+        finish_job(&mut again);
+        assert!(again.passes[0].is_cleaned() && !again.passes[0].meta.object_set, "{}", again.status);
+        again.save_project(project.clone());
+        finish_job(&mut again);
+        release(&mut again);
+        let mut json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(json["passes"][0]["object_set"], serde_json::Value::Bool(false));
+        json["passes"][0]["object_set"] = serde_json::Value::Bool(true);
+        json["passes"][0]["object_set_surface"] = serde_json::Value::String(stale_fingerprint.clone());
+        std::fs::write(&file, serde_json::to_string_pretty(&json).unwrap()).unwrap();
+        let mut last = self::app();
+        last.open_project(project);
+        finish_job(&mut last);
+        assert!(!last.passes[0].meta.object_set, "a flag for another cleaned surface is ignored");
+        release(&mut last);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remove_outliers_previews_what_apply_deletes_summed_over_the_shown_passes() {
+        let mut app = app();
+        add_fixed_pass(&mut app, 1, scene_with_far_points(), Transform::default());
+        let moved = scancraft_align::rigid(glam::Quat::from_rotation_x(0.4), glam::Vec3::new(300.0, 0.0, 50.0));
+        add_fixed_pass(&mut app, 2, scene_with_far_points(), moved);
+        assert_eq!((app.settings.sor_neighbors, app.settings.sor_std_dev), (12, 3.0), "Merge's settings by default");
+        let p = open_and_count(&mut app, Tool::Outliers);
+        assert_eq!(p.parts.len(), 2);
+        for part in &p.parts {
+            assert_eq!(part.removed, 10, "the ten far points of {} and nothing of the table's edge", part.name);
+            assert_eq!(part.layer.iter().filter(|g| g.is_marked()).count(), 10);
+        }
+        assert_eq!(p.summary(), format!("Deletes 20 of {} points", thousands(2 * scene_with_far_points().len())));
+        // The view draws the preview instead of the passes.
+        let g = app.passes[0].layer.generation;
+        assert!(app.proposal_layer(CleanTarget::Pass(1), g).is_some());
+        app.run_tool(Tool::Outliers);
+        finish_job(&mut app);
+        assert!(app.passes.iter().all(|p| p.layer.len() == table_and_block().len()), "{}", app.status);
+        assert!(app.passes.iter().all(|p| !p.meta.object_set), "Remove Outliers does not decide the object");
+        assert!(app.proposal_layer(CleanTarget::Pass(1), g).is_none(), "the old preview is not drawn over the cleaned pass");
+        app.undo();
+        assert!(app.passes.iter().all(|p| p.layer.len() == scene_with_far_points().len()));
+        // A setting that deletes nothing turns Apply off.
+        app.settings.sor_std_dev = 5.0;
+        app.passes[0].layer.visible = false;
+        app.passes[1].layer.visible = false;
+        add_fixed_pass(&mut app, 3, table_and_block(), Transform::default());
+        let p = open_and_count(&mut app, Tool::Outliers);
+        assert_eq!(p.removed(), 0);
+        assert_eq!(app.proposal_apply_blocked(Tool::Outliers), Some("Nothing to delete at these settings"));
+    }
+
+    #[test]
+    fn the_preview_follows_its_settings_and_crop_handles_move_the_box() {
+        let mut app = app();
+        add_fixed_pass(&mut app, 1, scene_with_far_points(), Transform::default());
+        app.open_tool(Tool::Crop);
+        app.settings.crop_min = [-150.0, -150.0, -10.0];
+        app.settings.crop_max = [150.0, 150.0, 60.0];
+        assert!(app.wait_for_proposal(Duration::from_secs(30)));
+        assert_eq!(app.proposal_summary(Tool::Crop).unwrap(), format!("Deletes 10 of {} points", thousands(scene_with_far_points().len())));
+        // Moving the top face below the block's top deletes its top too.
+        app.move_crop_face(2, true, -30.0);
+        assert_eq!(app.settings.crop_max[2], 30.0);
+        assert_eq!(app.proposal_summary(Tool::Crop).as_deref(), Some("Counting…"), "a stale count is not shown as current");
+        assert!(app.wait_for_proposal(Duration::from_secs(30)));
+        let p = app.current_proposal(&app.tool_spec(Tool::Crop).unwrap()).unwrap();
+        assert!(p.removed() > 10 + 41 * 41, "{}", p.removed());
+        // A face never passes the opposite one.
+        app.move_crop_face(0, false, 10_000.0);
+        assert_eq!(app.settings.crop_min[0], app.settings.crop_max[0] - 1.0);
+        // A box beyond the card's ±2000 mm (site coordinates) moves without a panic.
+        app.settings.crop_min[0] = 2500.0;
+        app.settings.crop_max[0] = 2600.0;
+        app.move_crop_face(0, true, 10.0);
+        app.move_crop_face(0, false, -10.0);
+        assert_eq!((app.settings.crop_min[0], app.settings.crop_max[0]), (2490.0, 2610.0));
+        app.move_crop_face(0, true, -500.0);
+        assert_eq!(app.settings.crop_max[0], 2491.0);
+        // Downsample warns when coarser than Merge's pitch.
+        app.settings.voxel_mm = 0.2;
+        assert!(app.downsample_warning().is_none());
+        app.settings.voxel_mm = 0.8;
+        assert!(app.downsample_warning().is_some_and(|w| w.contains("Merge")));
+    }
+
+    #[test]
+    fn remove_strays_works_on_laser_passes_and_leaves_the_merged_model_alone() {
+        let mut app = app();
+        let (cloud, truth) = crate::removal::tests::plate_with_strays();
+        add_fixed_pass(&mut app, 1, cloud.points.clone(), Transform::default());
+        // An imported scan says nothing of its light source: it is taken (laser scans are
+        // imported too); a pass captured in full-field mode is not.
+        assert!(app.tool_blocked(Tool::Strays).is_none());
+        app.passes[0].surface = None;
+        assert_eq!(app.tool_blocked(Tool::Strays), Some("No shown pass was scanned with laser lines: turn off Laser-line passes only"));
+        app.passes[0].meta.scan_config.light = scancraft_driver::LightSource::CrossLines;
+        assert!(app.tool_blocked(Tool::Strays).is_none());
+        app.passes[0].surface = Some(Arc::new(cloud.clone()));
+        let p = open_and_count(&mut app, Tool::Strays);
+        let strays = truth.iter().filter(|t| **t).count();
+        assert!(p.removed() as f32 >= 0.9 * strays as f32 && p.removed() <= strays, "{} of {strays}", p.removed());
+        app.run_tool(Tool::Strays);
+        finish_job(&mut app);
+        assert_eq!(app.passes[0].layer.len(), cloud.len() - p.removed(), "{}", app.status);
+        assert!(app.passes[0].layer.cloud.points.iter().filter(|q| q.position[2] < -0.5).count() <= strays - p.removed());
+        // A pass captured in full-field mode beside it is listed as left alone.
+        app.undo();
+        add_fixed_pass(&mut app, 2, cloud.points.clone(), Transform::default());
+        app.passes[1].edit = app.passes[1].surface.take();
+        let p = open_and_count(&mut app, Tool::Strays);
+        assert_eq!(p.parts.len(), 1);
+        assert_eq!(p.skipped, vec!["Scan 2 (not scanned with laser lines)".to_string()]);
+        app.settings.strays_laser_only = false;
+        assert!(app.wait_for_proposal(Duration::from_secs(60)));
+        let p = app.current_proposal(&crate::removal::Spec::Strays).unwrap();
+        assert_eq!(p.parts.len(), 2);
+    }
+
+    #[test]
+    fn clean_shows_what_the_automatic_isolation_leaves_out_of_merge() {
+        let mut app = app();
+        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+        add_fixed_pass(&mut app, 2, scene_with_far_points(), Transform::default());
+        app.stage = Stage::Clean;
+        assert_eq!(app.wanted_spec(), Some(crate::removal::Spec::AutoIsolation));
+        assert!(app.wait_for_proposal(Duration::from_secs(60)));
+        let p = app.shown_proposal().expect("the automatic isolation's preview");
+        assert_eq!(p.parts.len(), 2);
+        let left_out = |app: &ScanCraftApp, i: usize| app.passes[i].layer.len() - isolated_len(app, i);
+        assert_eq!(p.part(CleanTarget::Pass(1)).unwrap().removed, left_out(&app, 0), "what Merge leaves out, exactly");
+        assert!(left_out(&app, 0) > 1000);
+        // A pass whose object is set has nothing left out, so it is not in the preview.
+        app.passes[0].layer.visible = false;
+        app.open_tool(Tool::Crop);
+        app.settings.crop_min = [-150.0, -150.0, -10.0];
+        app.settings.crop_max = [150.0, 150.0, 60.0];
+        app.run_tool(Tool::Crop);
+        finish_job(&mut app);
+        assert!(app.tool.is_none() && app.passes[1].meta.object_set);
+        app.passes[0].layer.visible = true;
+        assert!(app.wait_for_proposal(Duration::from_secs(60)));
+        let p = app.shown_proposal().unwrap();
+        assert_eq!(p.parts.iter().map(|p| p.target).collect::<Vec<_>>(), vec![CleanTarget::Pass(1)]);
+        // Whole scene: nothing is left out, nothing is shown.
+        app.settings.whole_scene = true;
+        app.refresh_proposal();
+        assert!(app.shown_proposal().is_none());
     }
 }

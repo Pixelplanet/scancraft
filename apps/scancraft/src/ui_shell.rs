@@ -719,7 +719,8 @@ fn ribbon_groups(app: &ScanCraftApp) -> Vec<RibbonGroup<'static>> {
                         pressed(Tool::AiSegment),
                         "Click an RGB keyframe to segment the object across all keyframes with SAM 2.1",
                     ),
-                    rb("outliers", "filter", "Outliers", app.tool_blocked(Tool::Outliers), pressed(Tool::Outliers), "Remove isolated points (statistical outlier removal)"),
+                    rb("outliers", "filter", "Outliers", app.tool_blocked(Tool::Outliers), pressed(Tool::Outliers), "Delete points far from their neighbours (Merge's statistical outlier test)"),
+                    rb("strays", "section", "Remove Strays", app.tool_blocked(Tool::Strays).filter(|_| !pressed(Tool::Strays)), pressed(Tool::Strays), "Delete the laser-line strays just behind the surface, on each shown pass"),
                     rb("crop", "box", "Crop Box", app.tool_blocked(Tool::Crop), pressed(Tool::Crop), "Keep only the points inside a box"),
                     rb("downsample", "snap", "Downsample", app.tool_blocked(Tool::Downsample), pressed(Tool::Downsample), "Merge points into a voxel grid"),
                 ],
@@ -875,6 +876,7 @@ pub fn ribbon(app: &mut ScanCraftApp, ui: &mut egui::Ui, rect: Rect) {
             }
         }
         "outliers" => app.open_tool(Tool::Outliers),
+        "strays" => app.open_tool(Tool::Strays),
         "crop" => app.open_tool(Tool::Crop),
         "downsample" => app.open_tool(Tool::Downsample),
         "revert" => app.reset_cleaning(),
