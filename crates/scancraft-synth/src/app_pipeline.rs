@@ -397,6 +397,20 @@ pub fn reconstruct_with_detail(input: &PointCloud, markers: &[Marker], detail: f
     }
 }
 
+/// Reconstruct's mesher and smoothing on an already prepared cloud (`Reconstructed::prepared`):
+/// the app's mesh without the marker-site fairing (which moves vertices only, so the topology is
+/// the app's).
+pub fn mesh_prepared(cloud: &PointCloud, detail: f32) -> Mesh {
+    let config = SurfaceConfig { cell_mm: defaults::MC_CELL_MM, detail, ..Default::default() };
+    let keep = defaults::SMOOTH_KEEP_EDGES.clamp(0.0, 1.0);
+    let smoother = FeatureSmoother { iterations: defaults::MESH_AUTO_SMOOTH, sigma_normal: 1.2 + (0.22 - 1.2) * keep, ..Default::default() };
+    let (mut mesh, _) = Mesher::reconstruct_with_stats(cloud, &config);
+    if !mesh.triangles.is_empty() {
+        smoother.smooth(&mut mesh);
+    }
+    mesh
+}
+
 /// Make Solid with the default settings (`SolidJob::from_settings`, `make_solid`, `solid_points`).
 pub fn make_solid(placed: &[Placed]) -> Result<Solid, String> {
     let config = SolidConfig { cell_mm: defaults::SOLID_CELL_MM, detect: Some(Default::default()), ..Default::default() };

@@ -96,7 +96,7 @@ pub(crate) fn axis_open(mesh: &Mesh, c: Vec3, half_len: f32) -> bool {
     crossings(mesh, c, Vec3::Z).iter().all(|s| s.abs() > half_len)
 }
 
-fn mid_diameters(mesh: &Mesh, holes: &[(f32, f32)], t: f32) -> Vec<f32> {
+pub(crate) fn mid_diameters(mesh: &Mesh, holes: &[(f32, f32)], t: f32) -> Vec<f32> {
     holes
         .iter()
         .flat_map(|&(x, y)| {
@@ -194,7 +194,7 @@ fn through_slots_keep_their_width_at_mid_thickness() {
 }
 
 /// Points as a cloud for Reconstruct (observation count 2, as an imported pass).
-fn cloud_of(pts: &[SolidPoint]) -> scancraft_core::PointCloud {
+pub(crate) fn cloud_of(pts: &[SolidPoint]) -> scancraft_core::PointCloud {
     scancraft_core::PointCloud::from_points(
         pts.iter().map(|p| scancraft_core::Point3D { position: p.position.to_array(), normal: p.normal.to_array(), color: scancraft_core::ColorRgba::GRAY, confidence: 2.0 }).collect(),
     )

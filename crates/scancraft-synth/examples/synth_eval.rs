@@ -14,7 +14,8 @@
 //! Each scene runs in a child process of its own (so its peak memory is its own and a crash
 //! does not stop the rest). Per scene `<out>/<scene>/` gets `eval.json` (everything measured),
 //! `reconstruct.ply` and `solid.ply` (vertex property `dev` = signed distance to the true part)
-//! and `merged.ply` (the merged points, with `dev`). The run writes `<out>/results.json` and a
+//! `merged.ply` (the merged points, with `dev`) and `prepared.ply` (Reconstruct's input after its
+//! prepare step, with normals and observation counts). The run writes `<out>/results.json` and a
 //! table `<out>/results.txt`. Renders: `scripts/render_features.py <data dir> <out dir>`.
 
 use std::path::{Path, PathBuf};
@@ -95,6 +96,8 @@ fn one(dir: &Path, out: &Path, options: &RunOptions) {
             write_dev_mesh(&out.join("solid.ply"), s, &truth).expect("write solid.ply");
         }
         write_dev_points(&out.join("merged.ply"), &o.merged, &truth).expect("write merged.ply");
+        // Reconstruct's own input, for re-meshing without the pipeline (`synth_loops --remesh`).
+        scancraft_io::save_ply_binary(&o.prepared, out.join("prepared.ply")).expect("write prepared.ply");
     }
     std::fs::write(out.join("eval.json"), serde_json::to_string_pretty(&res).unwrap()).unwrap();
 }

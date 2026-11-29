@@ -343,14 +343,14 @@ fn relief_stroke(x: f32, y: f32) -> (f32, f32, f32) {
 }
 
 /// Height of the relief at (x, y): flat tops, flanks 0.3 mm wide.
-fn relief_height(x: f32, y: f32) -> f32 {
+pub(crate) fn relief_height(x: f32, y: f32) -> f32 {
     let (d, half, h) = relief_stroke(x, y);
     h * ((half + 0.3 - d) / 0.3).clamp(0.0, 1.0)
 }
 
 /// The relief sampled like a scan from above: 0.5 mm spacing with lateral jitter, ±0.05 mm
 /// height noise, normals 10° off.
-fn relief_cloud() -> PointCloud {
+pub(crate) fn relief_cloud() -> PointCloud {
     let mut c = PointCloud::new();
     for i in 0..=84usize {
         for j in 0..=60usize {
@@ -370,7 +370,7 @@ fn relief_cloud() -> PointCloud {
 
 /// What a mesh of [`relief_cloud`] looks like, in numbers.
 #[derive(Debug)]
-struct ReliefReport {
+pub(crate) struct ReliefReport {
     /// Open edges away from the border of the patch: holes.
     inner_open_edges: usize,
     /// Mean height on the flat top of each stroke as a fraction of its true height (worst one).
@@ -382,7 +382,7 @@ struct ReliefReport {
     plain_rms: f32,
 }
 
-fn relief_report(mesh: &Mesh) -> ReliefReport {
+pub(crate) fn relief_report(mesh: &Mesh) -> ReliefReport {
     let inside = |p: [f32; 3]| p[0] > 2.5 && p[0] < 39.5 && p[1] > 2.5 && p[1] < 27.5;
     let inner_open_edges = open_edges(mesh).into_iter().filter(|&(a, b)| inside(mesh.vertices[a as usize].position) && inside(mesh.vertices[b as usize].position)).count();
     let mut tops: std::collections::HashMap<u32, (f32, u32)> = std::collections::HashMap::new();
