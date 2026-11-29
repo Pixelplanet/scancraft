@@ -18,7 +18,7 @@
 //!    point never take part, so the two sides of a thin wall stay apart.
 //! 3. Corners far from every point along the surface stay unknown, so open scans give open
 //!    patches (filled later on request by [`crate::holes`]) instead of invented sheets ("far" is
-//!    1.5 spacings, or 1.5 local pitches between the points of a sparsely scanned face). Corners
+//!    1.5 spacings, or 1.5 local pitches round the points of a clearly sparser face). Corners
 //!    further than `h` from every point but beside the surface get a wider kernel: left
 //!    unknown they would punch holes into steps and relief. Past a convex edge a corner is
 //!    outside when the field over the sharp normals or the one over the blended normals says so
@@ -70,13 +70,19 @@ pub struct SurfaceConfig {
     /// Close convex edges: a grid corner is outside when the field over the sharp normals or the
     /// field over the blended normals says so ([`Field::rounded`]). Without it a face beside a
     /// sparsely scanned side face is continued past the edge and the mesh gets pinholes along
-    /// plate rims, box edges and the tops of thin walls.
+    /// plate rims, box edges and the tops of thin walls. The blended field uses its own smoothed
+    /// copy of the blended normals (`PointGrid::nb`); the normals of the tangential test
+    /// (`PointGrid::nt`) are not changed by this setting, so which corners are *known* does not
+    /// depend on it (only their values, and so the surface, do).
     pub round_convex_edges: bool,
     /// Mesh sparsely sampled faces: a corner further from the points along their tangent planes
-    /// than the common limit (1.5 spacings) is still known where it lies within 1.5 local pitches
-    /// of points on opposite sides of it along the surface (the narrow top of a thin wall scanned
-    /// at a grazing angle). Past the border of a scan the points lie on one side only and the
-    /// common limit stands.
+    /// than the common limit (1.5 spacings) is still known where two points of one sheet (blended
+    /// normals within about 37°) that are *clearly* sparser than the rest of the cloud (their third
+    /// neighbour 1.6 times further than typical: the narrow top of a thin wall scanned at a grazing
+    /// angle) lie within 1.5 of their own pitches, at most twice the common limit. A sparse sheet
+    /// is thus continued 1.5 of its pitches past its border points, as a dense one is 1.5 of its
+    /// spacings; a gap in a dense sheet (borders of scan fragments, holes and slots without a
+    /// scanned wall) is not bridged any further than without the setting.
     pub sparse_faces: bool,
 }
 
@@ -109,6 +115,9 @@ struct PointGrid {
     /// fitted over every neighbour facing the same half-space, so they blend across edges, where
     /// `n` stays sharp ([`refit_normals`]). The same as `n` until the refit.
     nt: Vec<Vec3>,
+    /// The blended normals smoothed like `n` (bilateral in normal space), for the blended field of
+    /// [`Field::rounded`]; empty = `nt`. Separate from `nt`, which the tangential test keeps.
+    nb: Vec<Vec3>,
     /// Per-point tangential limit (mm) of the field's "near the sampled surface" test, at least
     /// [`Field::tangential`]; empty = that one for every point ([`local_tangential`]).
     tan: Vec<f32>,
@@ -139,7 +148,7 @@ impl PointGrid {
         let n = keyed.iter().map(|(_, e)| e.1).collect();
         let w = keyed.iter().map(|(_, e)| e.2).collect();
         let nt = keyed.iter().map(|(_, e)| e.3).collect();
-        PointGrid { cell, p, n, w, nt, tan: Vec::new(), ranges }
+        PointGrid { cell, p, n, w, nt, nb: Vec::new(), tan: Vec::new(), ranges }
     }
 
     /// The points whose `keep` flag is set, in a new grid of side `cell`.
@@ -184,7 +193,7 @@ struct Field<'a> {
     /// ([`Field::free_space`]).
     free_space_test: bool,
     /// At corners, take the larger of the field over the sharp normals and the field over the
-    /// blended ones ([`PointGrid::nt`], [`Field::rounded`]). Vertices are still projected onto the
+    /// blended ones ([`PointGrid::nb`], [`Field::rounded`]). Vertices are still projected onto the
     /// field over the sharp normals, which keeps the edges sharp.
     round_convex: bool,
 }
@@ -232,11 +241,22 @@ impl<'a> Field<'a> {
     /// the wall into the opening (inside, a smaller value), and the sharp field's value stays.
     /// So a corner is outside when either field says so; at a concave edge the blended field
     /// fills the corner (smaller again) and the sharp edge stays as well.
+    ///
+    /// The price: where the blended surface lies below the sharp one on a narrow convex feature
+    /// (a thin fin's top, a rim, a curved ridge) the corner flips outside and the edge comes out
+    /// rounder by up to a cell before the vertices are projected back onto the sharp field (two
+    /// steps, at most 0.9 cell). Measured on the synthetic scenes (docs/reports/2026-11-29-mesh-
+    /// edge-holes.md): the edge distance of a 1 mm fin's top 0.26 -> 0.39 mm, of a cylinder R 15
+    /// 0.17 -> 0.26 mm, of the partly scanned cup's rim 0.20 -> 0.26 mm; the mean over the 41
+    /// edge features improves 0.277 -> 0.268 mm (lips closed, fewer pinholes).
     fn rounded(&self, x: Vec3, h: f32, sharp: (f32, Vec3)) -> (f32, Vec3) {
-        if !self.round_convex {
+        // A corner clearly outside (more than about a cell from the surface) stays so, and the
+        // marching cubes only use its sign and an interpolation weight: skip the second field.
+        if !self.round_convex || sharp.0 > ROUNDED_SKIP * h {
             return sharp;
         }
-        match self.eval_with(x, false, usize::MAX, h, None, &self.grid.nt) {
+        let nb = if self.grid.nb.is_empty() { &self.grid.nt } else { &self.grid.nb };
+        match self.eval_with(x, false, usize::MAX, h, None, nb) {
             Some(blended) if blended.0 > sharp.0 => blended,
             _ => sharp,
         }
@@ -361,9 +381,9 @@ impl<'a> Field<'a> {
         // Which side of a thin wall `x` belongs to: the nearest point's.
         let mut nearest = (f32::MAX, Vec3::ZERO);
         let mut tangential_ok = false;
-        // Offsets along the surface to the points within their own (local) limit, for corners
-        // beyond the common one.
-        let mut between: Vec<Vec3> = Vec::new();
+        // Blended normals of the points within their own (local) limit but beyond the common one
+        // ([`local_tangential`]).
+        let mut beyond: Vec<Vec3> = Vec::new();
         let mut idx: smallvec_like::Buf = smallvec_like::Buf::new();
         g.around(x, h, |i| {
             let d = x - g.p[i];
@@ -377,18 +397,14 @@ impl<'a> Field<'a> {
                     let s = d.dot(g.nt[i]);
                     let lateral2 = d2 - s * s;
                     tangential_ok = lateral2 <= self.tangential * self.tangential;
-                    if !tangential_ok && !g.tan.is_empty() && lateral2 <= g.tan[i] * g.tan[i] && between.len() < 64 {
-                        between.push(d - g.nt[i] * s);
+                    if !tangential_ok && !g.tan.is_empty() && lateral2 <= g.tan[i] * g.tan[i] && beyond.len() < BEYOND_MAX {
+                        // Two such points of one sheet make the corner known.
+                        tangential_ok = beyond.iter().any(|n| n.dot(g.nt[i]) >= SAME_SHEET);
+                        beyond.push(g.nt[i]);
                     }
                 }
             }
         });
-        if check_tangential && !tangential_ok {
-            // A sparsely sampled face (the narrow top of a thin wall) is still sampled where the
-            // corner's foot has such points on opposite sides; past the border of a scan they all
-            // lie on one side and the common limit stands.
-            tangential_ok = between.iter().enumerate().any(|(k, a)| between[k + 1..].iter().any(|b| a.dot(*b) < 0.0));
-        }
         if idx.len() < 3 || (check_tangential && !tangential_ok) {
             return None;
         }
@@ -536,23 +552,61 @@ fn point_spacing(grid: &PointGrid) -> f32 {
     central_mean(&mut d).clamp(nearest, 2.0 * nearest)
 }
 
-/// Per-point tangential limits: 1.5 times the local sampling pitch round each point (from the
-/// same-facing points within four spacings, as in [`point_spacing`]), at least `base` and at most
-/// `2 × base`.
+/// Points of the sparse sheets kept per corner (a corner has a handful: only the points between
+/// the common limit and their own larger one).
+const BEYOND_MAX: usize = 64;
+
+/// Two blended normals belong to one sheet when they are this close (cosine, about 37°): the
+/// points either side of an edge, or on the far side of a curved surface, do not make a corner
+/// known together.
+const SAME_SHEET: f32 = 0.8;
+
+/// [`Field::rounded`] keeps the sharp value of a corner further outside than this many kernel radii.
+const ROUNDED_SKIP: f32 = 0.35;
+
+/// A point is sparsely sampled when its third neighbour is this many times further than typical.
+const SPARSE_RATIO: f32 = 1.6;
+
+/// Per-point tangential limits: 1.5 times the local sampling pitch round each point, at least
+/// `base` and at most `2 × base`.
+///
+/// The pitch is read from the distance to the third nearest same-facing point, relative to the
+/// middle fifth of the same figure over the cloud (which is what `spacing` stands for). Not from
+/// the number of neighbours in a disc: a point on the border of a scan or beside a gap has half
+/// of them, and would come out twice as sparse exactly where a limit larger than the common one
+/// bridges a gap; on a straight border the third nearest neighbour is still at the pitch.
 fn local_tangential(grid: &PointGrid, spacing: f32, base: f32) -> Vec<f32> {
     let r = 4.0 * spacing;
-    (0..grid.p.len())
+    let third: Vec<f32> = (0..grid.p.len())
         .into_par_iter()
         .map(|i| {
             let (x, n) = (grid.p[i], grid.n[i]);
-            let mut count = 0u32;
+            let mut best = [f32::MAX; 3];
             grid.around(x, r, |j| {
-                if grid.p[j].distance_squared(x) < r * r && grid.n[j].dot(n) > 0.5 {
-                    count += 1;
+                let d2 = grid.p[j].distance_squared(x);
+                if j != i && d2 < r * r && d2 > 1e-10 && grid.n[j].dot(n) > 0.5 {
+                    // Keep the three smallest, in order.
+                    if d2 < best[2] {
+                        best[2] = d2;
+                        best.sort_by(|a, b| a.total_cmp(b));
+                    }
                 }
             });
-            let pitch = (std::f32::consts::PI * r * r / count.max(1) as f32).sqrt();
-            (1.5 * pitch).clamp(base, 2.0 * base)
+            best[2].sqrt().min(r)
+        })
+        .collect();
+    let mut sample: Vec<f32> = third.iter().copied().step_by(third.len().div_ceil(SPACING_SAMPLES).max(1)).collect();
+    if sample.is_empty() {
+        return Vec::new();
+    }
+    let reference = central_mean(&mut sample).max(1e-6);
+    third
+        .iter()
+        .map(|d| {
+            let ratio = d / reference;
+            // The third neighbour of a jittered grid is at 0.8-1.3 pitches; only a clearly coarser
+            // sampling than the rest of the cloud counts as sparse.
+            if ratio < SPARSE_RATIO { base } else { (1.5 * spacing * ratio).clamp(base, 2.0 * base) }
         })
         .collect()
 }
@@ -777,17 +831,11 @@ const WALL_SHEET_MIN: u32 = 2;
 /// Smooths normals with neighbours of similar orientation (bilateral in normal space), keeping
 /// creases: a neighbour across an edge (normals > ~40° apart) barely counts.
 fn smooth_normals(grid: &mut PointGrid, radius: f32) {
-    grid.n = smoothed(grid, &grid.n, radius);
-}
-
-/// [`smooth_normals`] for the blended normals ([`PointGrid::nt`]), which the field rounds
-/// convex edges with ([`Field::round_convex`]).
-fn smooth_tangent_normals(grid: &mut PointGrid, radius: f32) {
-    grid.nt = smoothed(grid, &grid.nt, radius);
+    grid.n = smoothed_from(grid, &grid.n, radius);
 }
 
 /// `normals` (one per grid point) smoothed bilaterally over `radius` (see [`smooth_normals`]).
-fn smoothed(grid: &PointGrid, normals: &[Vec3], radius: f32) -> Vec<Vec3> {
+fn smoothed_from(grid: &PointGrid, normals: &[Vec3], radius: f32) -> Vec<Vec3> {
     let r2 = radius * radius;
     (0..grid.p.len())
         .into_par_iter()
@@ -1003,10 +1051,7 @@ fn solve6(mut a: [[f64; 6]; 6], mut b: [f64; 6]) -> Option<[f64; 6]> {
 /// Points without a usable normal are ignored; `confidence` (observation count) weights them.
 pub fn reconstruct(cloud: &PointCloud, config: &SurfaceConfig) -> (Mesh, SurfaceStats) {
     let mut stats = SurfaceStats { input_points: cloud.len(), ..Default::default() };
-    let Some((mut grid, spacing, h)) = field_points(cloud, config, &mut stats) else { return (Mesh::new(), stats) };
-    if config.sparse_faces {
-        grid.tan = local_tangential(&grid, spacing, Field::for_reconstruct(&grid, spacing, h, config).tangential);
-    }
+    let Some((grid, spacing, h)) = field_points(cloud, config, &mut stats) else { return (Mesh::new(), stats) };
     let field = Field::for_reconstruct(&grid, spacing, h, config);
     let lookup = corner_values(&field, config.cell_mm, spacing, &mut stats);
     let c = config.cell_mm;
@@ -1177,9 +1222,6 @@ fn field_points(cloud: &PointCloud, config: &SurfaceConfig, stats: &mut SurfaceS
     }
     for _ in 0..config.normal_passes {
         smooth_normals(&mut grid, h * 0.75);
-        if config.round_convex_edges {
-            smooth_tangent_normals(&mut grid, h * 0.75);
-        }
     }
     // Points far off the surface their neighbours agree on (dark ink, glints: scattered depth)
     // fold the mesh into small tunnels; drop them and refit.
@@ -1198,6 +1240,16 @@ fn field_points(cloud: &PointCloud, config: &SurfaceConfig, stats: &mut SurfaceS
                 grid = grid.subset(|i| offs[i] <= limit, h);
             }
         }
+    }
+    if config.round_convex_edges {
+        let mut nb = grid.nt.clone();
+        for _ in 0..config.normal_passes {
+            nb = smoothed_from(&grid, &nb, h * 0.75);
+        }
+        grid.nb = nb;
+    }
+    if config.sparse_faces {
+        grid.tan = local_tangential(&grid, spacing, Field::for_reconstruct(&grid, spacing, h, config).tangential);
     }
     Some((grid, spacing, h))
 }
