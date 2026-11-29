@@ -1,4 +1,5 @@
-//! Make Solid on through holes and slots: openings the scan saw keep their width.
+//! Make Solid and Reconstruct on through holes and slots: openings the scan saw stay open and
+//! keep their width.
 
 use super::*;
 use glam::Vec3;
@@ -13,7 +14,7 @@ fn hash(i: i32, j: i32, k: i32) -> f32 {
 /// `holes` (xy), sampled like a scan: top face (scan 1), bottom face (scan 2) on jittered grids of
 /// pitch `s`, and the bore walls (normals into the hole, from both scans) at about half that
 /// density, as the synthetic scanner sees them through the hole.
-pub(super) fn plate_with_holes(half: f32, t: f32, r: f32, holes: &[(f32, f32)], s: f32) -> Vec<SolidPoint> {
+pub(crate) fn plate_with_holes(half: f32, t: f32, r: f32, holes: &[(f32, f32)], s: f32) -> Vec<SolidPoint> {
     let mut v = Vec::new();
     let n = (2.0 * half / s) as i32;
     let in_hole = |x: f32, y: f32| holes.iter().any(|&(hx, hy)| (x - hx).hypot(y - hy) < r);
@@ -58,7 +59,7 @@ pub(super) fn plate_with_holes(half: f32, t: f32, r: f32, holes: &[(f32, f32)], 
 }
 
 /// Ray-triangle crossings of the line `o + s d`, as the parameters `s`.
-pub(super) fn crossings(mesh: &Mesh, o: Vec3, d: Vec3) -> Vec<f32> {
+pub(crate) fn crossings(mesh: &Mesh, o: Vec3, d: Vec3) -> Vec<f32> {
     let mut out = Vec::new();
     for t in &mesh.triangles {
         let [a, b, c] = t.indices.map(|i| Vec3::from_array(mesh.vertices[i as usize].position));
@@ -83,7 +84,7 @@ pub(super) fn crossings(mesh: &Mesh, o: Vec3, d: Vec3) -> Vec<f32> {
 
 /// Diameter of the opening round `c` along `d` (unit, across the axis): the crossings nearest to
 /// `c` on either side.
-pub(super) fn width_across(mesh: &Mesh, c: Vec3, d: Vec3) -> Option<f32> {
+pub(crate) fn width_across(mesh: &Mesh, c: Vec3, d: Vec3) -> Option<f32> {
     let x = crossings(mesh, c, d);
     let pos = x.iter().copied().filter(|s| *s > 0.0).fold(f32::MAX, f32::min);
     let neg = x.iter().copied().filter(|s| *s < 0.0).fold(f32::MIN, f32::max);
@@ -91,7 +92,7 @@ pub(super) fn width_across(mesh: &Mesh, c: Vec3, d: Vec3) -> Option<f32> {
 }
 
 /// Whether the axis line through `c` (along z, over `half_len` either side) meets the mesh.
-pub(super) fn axis_open(mesh: &Mesh, c: Vec3, half_len: f32) -> bool {
+pub(crate) fn axis_open(mesh: &Mesh, c: Vec3, half_len: f32) -> bool {
     crossings(mesh, c, Vec3::Z).iter().all(|s| s.abs() > half_len)
 }
 
@@ -125,14 +126,15 @@ fn round_holes_through_a_plate_keep_their_diameter_at_mid_thickness() {
 }
 
 /// A plate 2 `half` wide, `t` thick, with straight through slots (round ends) of width `w`, 14 mm
-/// long, along y at x = `xs`, sampled like [`plate_with_holes`].
-fn plate_with_slots(half: f32, t: f32, w: f32, xs: &[f32], s: f32) -> Vec<SolidPoint> {
+/// long, along y at x = `xs`, sampled like [`plate_with_holes`] (the walls a little denser).
+pub(crate) fn plate_with_slots(half: f32, t: f32, w: f32, xs: &[f32], s: f32) -> Vec<SolidPoint> {
     let r = w / 2.0;
     let len = 14.0f32;
     let dist = |x: f32, y: f32, cx: f32| (x - cx).hypot((y.abs() - (len / 2.0 - r)).max(0.0));
     let mut v: Vec<SolidPoint> = plate_with_holes(half, t, 0.0, &[], s);
     v.retain(|p| p.normal.z.abs() < 0.5 || xs.iter().all(|&cx| dist(p.position.x, p.position.y, cx) >= r));
-    let wall_s = s * std::f32::consts::SQRT_2;
+    // The walls about 3/4 as dense as the faces (the merged grille: 1.7 against 2.2 points/mm²).
+    let wall_s = s * 1.15;
     let rows = ((t / wall_s).ceil() as i32).max(2);
     for (k, &cx) in xs.iter().enumerate() {
         // Walls: the two long sides and the round ends, normals into the slot.
@@ -184,5 +186,113 @@ fn through_slots_keep_their_width_at_mid_thickness() {
         eprintln!("slot {w:.1} mm: mid-thickness widths {:?}, mean {mean:.3}; {open} of {} stations open", widths.iter().map(|v| (v * 100.0).round() / 100.0).collect::<Vec<_>>(), widths.len());
         assert_eq!(open, widths.len(), "slot {w} mm capped");
         assert!((mean - w).abs() < 0.12, "slot {w} mm is {mean:.3} mm wide at mid-thickness");
+    }
+}
+
+/// Points as a cloud for Reconstruct (observation count 2, as an imported pass).
+fn cloud_of(pts: &[SolidPoint]) -> scancraft_core::PointCloud {
+    scancraft_core::PointCloud::from_points(
+        pts.iter().map(|p| scancraft_core::Point3D { position: p.position.to_array(), normal: p.normal.to_array(), color: scancraft_core::ColorRgba::GRAY, confidence: 2.0 }).collect(),
+    )
+}
+
+#[test]
+fn reconstruct_keeps_holes_with_scanned_bores_open() {
+    // Holes of 1.5 and 3 mm through a 2 mm plate at the merged model's pitch (~0.65 mm), the bores
+    // scanned. On the synthetic grille Reconstruct closed 93 of 99 holes of 1.5 mm (0.52 mm where
+    // open) and 6 of 36 of 3 mm: its layer filter dropped the bore walls as a sparse layer between
+    // the faces, and the faces were then extrapolated across. The face around the hole must stay.
+    let t = 2.0;
+    for r in [0.75f32, 1.5] {
+        let holes = [(-6.0, -6.0), (6.0, -6.0), (-6.0, 6.0), (6.0, 6.0)];
+        let pts = plate_with_holes(12.0, t, r, &holes, 0.65);
+        let (mesh, stats) = crate::implicit::reconstruct(&cloud_of(&pts), &crate::SurfaceConfig::default());
+        let open = holes.iter().filter(|&&(x, y)| axis_open(&mesh, Vec3::new(x, y, -t / 2.0), t / 2.0 + 0.3)).count();
+        let d = mid_diameters(&mesh, &holes, t);
+        let measured: Vec<f32> = d.iter().copied().filter(|v| *v > 0.0).collect();
+        let mean = measured.iter().sum::<f32>() / measured.len().max(1) as f32;
+        // The top face between the holes is still there.
+        let face = [(0.0f32, 0.0f32), (0.0, -6.0), (-6.0, 0.0)].iter().filter(|&&(x, y)| crossings(&mesh, Vec3::new(x, y, 1.0), -Vec3::Z).iter().any(|s| (s - 1.0).abs() < 0.15)).count();
+        eprintln!("hole {:.1} mm: {open} of 4 open, mid-thickness diameter {mean:.3} ({} measured), face kept at {face} of 3; {stats:?}", 2.0 * r, measured.len());
+        assert_eq!(open, holes.len(), "hole {} mm closed", 2.0 * r);
+        assert!(measured.len() >= 10 && (mean - 2.0 * r).abs() < 0.2, "hole {} mm: {mean:.3} mm wide at mid-thickness ({} of 12 measured)", 2.0 * r, measured.len());
+        assert_eq!(face, 3, "the face between the holes is gone");
+    }
+}
+
+#[test]
+fn reconstruct_keeps_slots_open_at_their_width() {
+    // Slots of 1.5 and 3 mm through a 3 mm plate (the vent plate's 1.5 mm slot came out 1.10 mm
+    // wide and closed at 3 of 5 stations). A regression guard: this synthetic case passes with
+    // the old mesher too (its walls are dense enough for the layer filter); the hole test above
+    // is the one the old mesher fails. Not covered: the same slots through a 2 mm plate with
+    // these walls (only 3 rows of wall points) still close at some stations.
+    let t = 3.0;
+    for w in [1.5f32, 3.0] {
+        let xs = [-6.0, 6.0];
+        // Off the marching-cubes grid planes (0.7 mm): a face exactly on one gives corner values
+        // of about 0 there, which is not what a scan does.
+        let lift = Vec3::new(0.0, 0.0, 0.23);
+        let mut pts = plate_with_slots(14.0, t, w, &xs, 0.65);
+        for p in &mut pts {
+            p.position += lift;
+        }
+        let (mesh, _) = crate::implicit::reconstruct(&cloud_of(&pts), &crate::SurfaceConfig::default());
+        let (mut widths, mut open) = (Vec::new(), 0);
+        for &x in &xs {
+            for y in [-3.0f32, 0.0, 3.0] {
+                let c = Vec3::new(x, y, -t / 2.0) + lift;
+                if let Some(v) = width_across(&mesh, c, Vec3::X) {
+                    widths.push(v);
+                }
+                open += usize::from(axis_open(&mesh, c, t / 2.0 + 0.3));
+            }
+        }
+        let mean = widths.iter().sum::<f32>() / widths.len().max(1) as f32;
+        eprintln!("slot {w:.1} mm: {open} of 6 open, mid-thickness widths {:?}", widths.iter().map(|v| (v * 100.0).round() / 100.0).collect::<Vec<_>>());
+        assert_eq!(open, 6, "slot {w} mm closed");
+        assert!(widths.len() >= 5 && (mean - w).abs() < 0.2, "slot {w} mm: {mean:.3} mm wide ({} of 6 measured)", widths.len());
+    }
+}
+
+#[test]
+fn reconstruct_free_space_does_not_cut_a_concave_corner() {
+    // A floor (z = 0) with a wall rising from it at x = 0 (facing +x) and a step down at x = 8
+    // (a convex edge, its side face scanned): the free-space test turns corners in front of a
+    // wall that stands behind the sheet to outside. The wall of a concave corner stands in front
+    // of the floor and must not count, or the floor beside it would get holes.
+    let s = 0.65;
+    let mut pts = Vec::new();
+    for i in 0..=40 {
+        for j in 0..=40 {
+            let (x, y) = (0.2 + i as f32 * s * 0.3 + 0.1 * hash(i, j, 1), -10.0 + j as f32 * s * 0.75 + 0.1 * hash(i, j, 2));
+            if x < 8.0 {
+                pts.push(SolidPoint { position: Vec3::new(x, y, 0.0), normal: Vec3::Z, scan: 1 });
+            }
+        }
+    }
+    for k in 0..=12 {
+        for j in 0..=40 {
+            let y = -10.0 + j as f32 * s * 0.75;
+            // The wall up from the floor (concave corner at its foot).
+            pts.push(SolidPoint { position: Vec3::new(0.0, y, 0.1 + k as f32 * 0.4), normal: Vec3::X, scan: 1 });
+            // The side face down from the step (convex edge at its top).
+            pts.push(SolidPoint { position: Vec3::new(8.0, y, -0.1 - k as f32 * 0.4), normal: Vec3::X, scan: 1 });
+        }
+    }
+    let cloud = cloud_of(&pts);
+    let run = |free_space: bool| crate::implicit::reconstruct(&cloud, &crate::SurfaceConfig { free_space, ..Default::default() }).0;
+    for (name, mesh) in [("off", run(false)), ("on", run(true))] {
+        // The floor along the concave corner: present at every station 0.4-1.2 mm from the wall.
+        let mut missing = 0;
+        for y in [-6.0f32, -3.0, 0.0, 3.0, 6.0] {
+            for x in [0.4f32, 0.8, 1.2] {
+                if !crossings(&mesh, Vec3::new(x, y, 1.0), -Vec3::Z).iter().any(|t| (t - 1.0).abs() < 0.15) {
+                    missing += 1;
+                }
+            }
+        }
+        eprintln!("free space {name}: floor missing at {missing} of 15 stations beside the concave corner");
+        assert_eq!(missing, 0, "free space {name}: holes in the floor beside the wall");
     }
 }

@@ -38,7 +38,7 @@ pub mod topo;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
-mod tests_openings;
+pub(crate) mod tests_openings;
 
 pub use holes::HoleConfig;
 pub use markers::{DetectConfig, FairOutcome, Marker, MarkerConfig, MarkerOutcome, MarkerSource};

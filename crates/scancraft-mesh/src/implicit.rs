@@ -59,11 +59,16 @@ pub struct SurfaceConfig {
     pub min_component_triangles: usize,
     /// Connected pieces smaller than this fraction of the largest are discarded.
     pub min_component_fraction: f32,
+    /// Keep openings whose walls were scanned open: a grid corner the field puts inside a sheet
+    /// but that lies in front of the points of a wall standing behind that sheet (a bore, the
+    /// side face past a convex edge) is outside ([`Field::free_space`]). Without it the sheet's
+    /// surface is extrapolated across every opening narrower than about the support radius.
+    pub free_space: bool,
 }
 
 impl Default for SurfaceConfig {
     fn default() -> Self {
-        SurfaceConfig { cell_mm: 0.7, detail: 3.0, robust_iterations: 3, projection_steps: 2, refit_normals: true, normal_passes: 1, outlier_sigma: 4.0, min_component_triangles: 24, min_component_fraction: 0.002 }
+        SurfaceConfig { cell_mm: 0.7, detail: 3.0, robust_iterations: 3, projection_steps: 2, refit_normals: true, normal_passes: 1, outlier_sigma: 4.0, min_component_triangles: 24, min_component_fraction: 0.002, free_space: true }
     }
 }
 
@@ -86,13 +91,22 @@ struct PointGrid {
     p: Vec<Vec3>,
     n: Vec<Vec3>,
     w: Vec<f32>,
+    /// Normals for the "near the sampled surface" test of the field (`Field::tangential`):
+    /// fitted over every neighbour facing the same half-space, so they blend across edges, where
+    /// `n` stays sharp ([`refit_normals`]). The same as `n` until the refit.
+    nt: Vec<Vec3>,
     /// Cell -> range into the arrays.
     ranges: HashMap<IVec3, (u32, u32)>,
 }
 
 impl PointGrid {
     fn new(points: Vec<(Vec3, Vec3, f32)>, cell: f32) -> Self {
-        let mut keyed: Vec<(IVec3, (Vec3, Vec3, f32))> = points.into_par_iter().map(|e| ((e.0 / cell).floor().as_ivec3(), e)).collect();
+        Self::with_tangent_normals(points.into_iter().map(|(p, n, w)| (p, n, w, n)).collect(), cell)
+    }
+
+    /// Points with their tangent-test normals ([`PointGrid::nt`]).
+    fn with_tangent_normals(points: Vec<(Vec3, Vec3, f32, Vec3)>, cell: f32) -> Self {
+        let mut keyed: Vec<(IVec3, (Vec3, Vec3, f32, Vec3))> = points.into_par_iter().map(|e| ((e.0 / cell).floor().as_ivec3(), e)).collect();
         keyed.par_sort_unstable_by_key(|(k, _)| (k.x, k.y, k.z));
         let mut ranges = HashMap::new();
         let mut s = 0;
@@ -107,7 +121,13 @@ impl PointGrid {
         let p = keyed.iter().map(|(_, e)| e.0).collect();
         let n = keyed.iter().map(|(_, e)| e.1).collect();
         let w = keyed.iter().map(|(_, e)| e.2).collect();
-        PointGrid { cell, p, n, w, ranges }
+        let nt = keyed.iter().map(|(_, e)| e.3).collect();
+        PointGrid { cell, p, n, w, nt, ranges }
+    }
+
+    /// The points whose `keep` flag is set, in a new grid of side `cell`.
+    fn subset(&self, keep: impl Fn(usize) -> bool, cell: f32) -> Self {
+        Self::with_tangent_normals((0..self.p.len()).filter(|&i| keep(i)).map(|i| (self.p[i], self.n[i], self.w[i], self.nt[i])).collect(), cell)
     }
 
     /// Calls `f(index)` for every point in the cells overlapping the cube of half-side `r`.
@@ -143,6 +163,9 @@ struct Field<'a> {
     /// The side of a thin wall is the common normal of the points within this distance beyond
     /// the nearest one.
     side_vote: f32,
+    /// Check corners inside a sheet against the free space in front of cross-facing points
+    /// ([`Field::free_space`]).
+    free_space_test: bool,
 }
 
 impl Field<'_> {
@@ -157,7 +180,7 @@ impl Field<'_> {
     /// own normal for the side test) would pull the measured offset of a stray point towards 0,
     /// the more so the further off it is.
     fn eval_excluding(&self, x: Vec3, check_tangential: bool, skip: usize) -> Option<(f32, Vec3)> {
-        self.eval_within(x, check_tangential, skip, self.h)
+        self.eval_within(x, check_tangential, skip, self.h, None)
     }
 
     /// The field at a grid corner. A cell the surface crosses has corners up to √3 cells from
@@ -165,11 +188,75 @@ impl Field<'_> {
     /// and its top) further than that from every point: beyond the support radius. Such a corner
     /// only has to tell marching cubes which side it is on, so it is evaluated with a wider
     /// kernel instead of being left unknown, which would cut a hole into the surface.
+    ///
+    /// A corner the field puts inside a sheet is checked against the free space in front of the
+    /// points facing across it ([`Self::free_space`]): there it takes the value of those points'
+    /// surface, so the sheet's extrapolation does not cap a hole whose bore was scanned.
     fn eval_corner(&self, x: Vec3) -> Option<(f32, Vec3)> {
-        [1.0, 1.5, 2.25].iter().find_map(|s| self.eval_within(x, true, usize::MAX, self.h * s))
+        let (f, g) = [1.0, 1.5, 2.25].iter().find_map(|s| self.eval_within(x, true, usize::MAX, self.h * s, None))?;
+        if f >= 0.0 || !self.free_space_test {
+            return Some((f, g));
+        }
+        let Some(wall) = self.free_space(x, f, g) else { return Some((f, g)) };
+        // Outside, at about its distance from the wall that sees it.
+        let fw = self.eval_within(x, false, usize::MAX, self.h, Some(wall)).map_or(0.0, |(fw, _)| fw);
+        Some((fw.max(0.05 * self.h), wall))
     }
 
-    fn eval_within(&self, x: Vec3, check_tangential: bool, skip: usize, h: f32) -> Option<(f32, Vec3)> {
+    /// Whether the corner `x`, which the field (`f` < 0, gradient `g`) puts inside the sheet it
+    /// belongs to, lies in the free space in front of points facing across that sheet that stand
+    /// behind its surface (the bore of a hole through it, the side face beyond a convex edge):
+    /// among the points about as near as the nearest one, at least two facing across the sheet
+    /// have `x` more than `0.25 × spacing` in front of their tangent plane while lying more than
+    /// that behind the sheet's surface, and one of them sees `x` within [`FREE_SPACE_CONE`] of its
+    /// normal. Then the sheet ends before `x` and its extrapolation over the opening is wrong.
+    /// The wall of a concave corner rises in front of the floor and never counts; the far wall of
+    /// a hole seen from the web beside it is not among the nearest points (the near wall is, and
+    /// `x` is behind it). Returns the mean normal of those points.
+    fn free_space(&self, x: Vec3, f: f32, g: Vec3) -> Option<Vec3> {
+        let gl = g.length();
+        if gl < 1e-6 {
+            return None;
+        }
+        let s = g / gl;
+        // Foot point on the sheet's surface.
+        let q = x - s * (f / gl);
+        let grid = self.grid;
+        let h2 = self.h * self.h;
+        let mut nearest = f32::MAX;
+        grid.around(x, self.h, |i| {
+            let d2 = (x - grid.p[i]).length_squared();
+            if d2 < h2 {
+                nearest = nearest.min(d2);
+            }
+        });
+        if nearest == f32::MAX {
+            return None;
+        }
+        let reach = nearest.sqrt() + self.side_vote;
+        let margin = 0.25 * self.side_vote;
+        let (mut seen, mut count, mut sum) = (0u32, 0u32, Vec3::ZERO);
+        grid.around(x, reach, |i| {
+            let p = grid.p[i];
+            let n = grid.n[i];
+            let d = x - p;
+            if d.length_squared() > reach * reach || n.dot(s).abs() >= 0.5 {
+                return;
+            }
+            let a = d.dot(n);
+            if a <= margin || (p - q).dot(s) >= -margin {
+                return;
+            }
+            count += 1;
+            sum += n;
+            if (d - n * a).length() < FREE_SPACE_CONE * a {
+                seen += 1;
+            }
+        });
+        (seen >= 1 && count >= 2).then(|| sum.normalize_or_zero()).filter(|n| *n != Vec3::ZERO)
+    }
+
+    fn eval_within(&self, x: Vec3, check_tangential: bool, skip: usize, h: f32, forced_side: Option<Vec3>) -> Option<(f32, Vec3)> {
         let h2 = h * h;
         let g = self.grid;
         // Which side of a thin wall `x` belongs to: the nearest point's.
@@ -185,7 +272,7 @@ impl Field<'_> {
                     nearest = (d2, g.n[i]);
                 }
                 if check_tangential {
-                    let s = d.dot(g.n[i]);
+                    let s = d.dot(g.nt[i]);
                     tangential_min = tangential_min.min((d2 - s * s).max(0.0));
                 }
             }
@@ -199,7 +286,9 @@ impl Field<'_> {
         // decide together when they agree; between the faces of a thin wall they do not, and
         // the nearest point decides alone.
         let mut side = nearest.1;
-        {
+        if let Some(fs) = forced_side {
+            side = fs;
+        } else {
             let reach = nearest.0.sqrt() + self.side_vote;
             let (mut sum, mut count) = (Vec3::ZERO, 0u32);
             for &i in idx.as_slice() {
@@ -381,7 +470,7 @@ fn nearest_neighbour_distance(grid: &PointGrid, step: usize) -> f32 {
 /// normal.
 fn refit_normals(grid: &mut PointGrid, radius: f32) {
     let r2 = radius * radius;
-    let new: Vec<Vec3> = (0..grid.p.len())
+    let new: Vec<(Vec3, Vec3)> = (0..grid.p.len())
         .into_par_iter()
         .map(|i| {
             let x = grid.p[i];
@@ -397,36 +486,54 @@ fn refit_normals(grid: &mut PointGrid, radius: f32) {
             });
             let own = grid.n[i];
             let n0 = if vote.dot(own) < 0.0 && vote.length() > 1.0 { vote.normalize() } else { own };
-            let (mut sw, mut sp) = (0.0f32, Vec3::ZERO);
-            let mut near: smallvec_like::Buf = smallvec_like::Buf::new();
-            grid.around(x, radius, |j| {
-                let d2 = grid.p[j].distance_squared(x);
-                if d2 < r2 && grid.n[j].dot(n0) > 0.0 {
-                    near.push(j as u32);
-                    let w = (1.0 - d2 / r2).powi(2);
-                    sw += w;
-                    sp += grid.p[j] * w;
+            // Two fits: over every neighbour facing the same half-space (blends across edges:
+            // the tangent test's normal) and over those facing within 60° (the field's normal).
+            // The wide one tilts the wall of a narrow bore or slot towards the face it meets (25-45°
+            // on the synthetic grille), and the field then puts the wall up to 0.25 mm into the
+            // opening.
+            let fit = |min_dot: f32| {
+                let (mut sw, mut sp, mut k) = (0.0f32, Vec3::ZERO, 0usize);
+                grid.around(x, radius, |j| {
+                    let d2 = grid.p[j].distance_squared(x);
+                    if d2 < r2 && grid.n[j].dot(n0) > min_dot {
+                        let w = (1.0 - d2 / r2).powi(2);
+                        sw += w;
+                        sp += grid.p[j] * w;
+                        k += 1;
+                    }
+                });
+                if k < 6 || sw <= 0.0 {
+                    return n0;
                 }
-            });
-            if near.len() < 6 || sw <= 0.0 {
-                return n0;
-            }
-            let c = sp / sw;
-            let mut cov = glam::Mat3::ZERO;
-            for &j in near.as_slice() {
-                let d = grid.p[j as usize] - c;
-                let w = (1.0 - grid.p[j as usize].distance_squared(x) / r2).powi(2);
-                cov += glam::Mat3::from_cols(d * (d.x * w), d * (d.y * w), d * (d.z * w));
-            }
-            let n = crate::normals::compute_normal_from_covariance(cov);
-            if !n.is_finite() || n == Vec3::ZERO {
-                return n0;
-            }
-            if n.dot(n0) < 0.0 { -n } else { n }
+                let c = sp / sw;
+                let mut cov = glam::Mat3::ZERO;
+                grid.around(x, radius, |j| {
+                    let d2 = grid.p[j].distance_squared(x);
+                    if d2 < r2 && grid.n[j].dot(n0) > min_dot {
+                        let d = grid.p[j] - c;
+                        let w = (1.0 - d2 / r2).powi(2);
+                        cov += glam::Mat3::from_cols(d * (d.x * w), d * (d.y * w), d * (d.z * w));
+                    }
+                });
+                let n = crate::normals::compute_normal_from_covariance(cov);
+                if !n.is_finite() || n == Vec3::ZERO {
+                    return n0;
+                }
+                if n.dot(n0) < 0.0 { -n } else { n }
+            };
+            (fit(REFIT_FACING), fit(0.0))
         })
         .collect();
-    grid.n = new;
+    grid.n = new.iter().map(|e| e.0).collect();
+    grid.nt = new.iter().map(|e| e.1).collect();
 }
+
+/// A cross-facing point sees a corner of [`Field::free_space`] when the corner's offset across its
+/// normal is at most this many times its distance in front (about 70°).
+const FREE_SPACE_CONE: f32 = 3.0;
+
+/// Neighbours facing within this cosine of a point's normal take part in its refit.
+const REFIT_FACING: f32 = 0.5;
 
 /// Marks the points of a sparse layer stacked on a denser one. Dark ink, glints and edges of
 /// depth frames leave thin scatters of points a millimetre in front of or behind the surface,
@@ -461,8 +568,16 @@ fn dense_layers(grid: &PointGrid, radius: f32, reach: f32, spacing: f32) -> Vec<
                     });
                     axis = sum.normalize_or(n);
                 }
+                // A point facing across the stacking axis on a sheet of its own (the wall of a
+                // bore or slot, the side face of a step, seen between the faces it joins) is no
+                // layer of that stack: it stays when enough neighbours share its plane and facing.
+                // A stray's normal is tilted at random and its neighbours do not agree.
+                if n.dot(axis).abs() < 0.5 && wall_sheet(grid, &keep, i, radius, spacing) {
+                    return true;
+                }
                 // What is stacked in front of (0) and behind (1) the point: count and summed
-                // offset along the surface.
+                // offset along the surface. Only sheets facing along the axis are layers; the
+                // points of a wall between two faces are not.
                 let (mut own, mut other) = (0u32, [(0u32, Vec3::ZERO); 2]);
                 grid.around(x, reach, |j| {
                     if !keep[j] {
@@ -478,7 +593,7 @@ fn dense_layers(grid: &PointGrid, radius: f32, reach: f32, spacing: f32) -> Vec<
                     // facing the same way.
                     if s.abs() < (0.4 * spacing).max(0.5 * lateral2.max(0.0).sqrt()) && grid.n[j].dot(n) > 0.3 {
                         own += 1;
-                    } else if s.abs() > 0.6 * spacing {
+                    } else if s.abs() > 0.6 * spacing && grid.n[j].dot(axis).abs() >= 0.5 {
                         let o = &mut other[(s < 0.0) as usize];
                         o.0 += 1;
                         o.1 += d - axis * s;
@@ -498,6 +613,27 @@ fn dense_layers(grid: &PointGrid, radius: f32, reach: f32, spacing: f32) -> Vec<
     }
     keep
 }
+
+/// Whether point `i` lies on a sheet of its own: at least [`WALL_SHEET_MIN`] kept neighbours
+/// within `radius` facing within ~50° of it and within `0.5 × spacing` of its tangent plane (a
+/// bore of 1.5 mm curves away by 0.1 mm over a millimetre).
+fn wall_sheet(grid: &PointGrid, keep: &[bool], i: usize, radius: f32, spacing: f32) -> bool {
+    let (x, n) = (grid.p[i], grid.n[i]);
+    let mut count = 0u32;
+    grid.around(x, radius, |j| {
+        if j == i || !keep[j] {
+            return;
+        }
+        let d = grid.p[j] - x;
+        if d.length_squared() < radius * radius && grid.n[j].dot(n) > 0.6 && d.dot(n).abs() < 0.5 * spacing {
+            count += 1;
+        }
+    });
+    count >= WALL_SHEET_MIN
+}
+
+/// Neighbours a wall point needs on its own sheet ([`wall_sheet`]).
+const WALL_SHEET_MIN: u32 = 2;
 
 /// Smooths normals with neighbours of similar orientation (bilateral in normal space), keeping
 /// creases: a neighbour across an edge (normals > ~40° apart) barely counts.
@@ -601,7 +737,7 @@ impl DataSurface {
     }
 
     fn field(&self) -> Field<'_> {
-        Field { grid: &self.grid, h: self.h, sigma_r: 0.5 * self.h, sigma_n: 0.8, iterations: 3, tangential: f32::MAX, side_vote: self.spacing }
+        Field { grid: &self.grid, h: self.h, sigma_r: 0.5 * self.h, sigma_n: 0.8, iterations: 3, tangential: f32::MAX, side_vote: self.spacing, free_space_test: false }
     }
 
     /// `x` moved onto the surface along the field gradient (`steps` Newton steps), or `None` where
@@ -755,7 +891,7 @@ pub fn reconstruct(cloud: &PointCloud, config: &SurfaceConfig) -> (Mesh, Surface
     // Points far off the surface their neighbours agree on (dark ink, glints: scattered depth)
     // fold the mesh into small tunnels; drop them and refit.
     if config.outlier_sigma > 0.0 {
-        let probe = Field { grid: &grid, h, sigma_r: 0.5 * h, sigma_n: 0.8, iterations: config.robust_iterations, tangential: f32::MAX, side_vote: spacing };
+        let probe = Field { grid: &grid, h, sigma_r: 0.5 * h, sigma_n: 0.8, iterations: config.robust_iterations, tangential: f32::MAX, side_vote: spacing, free_space_test: false };
         let offs: Vec<f32> = grid.p.par_iter().enumerate().map(|(i, &p)| probe.eval_excluding(p, false, i).map_or(f32::MAX, |(f, _)| f.abs())).collect();
         let mut sorted: Vec<f32> = offs.iter().copied().filter(|v| v.is_finite() && *v < f32::MAX).collect();
         if sorted.len() > 100 {
@@ -763,11 +899,10 @@ pub fn reconstruct(cloud: &PointCloud, config: &SurfaceConfig) -> (Mesh, Surface
             sorted.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
             // 1.4826 × median |offset| estimates the standard deviation of the noise.
             let limit = (config.outlier_sigma * 1.4826 * sorted[mid]).max(0.25 * spacing);
-            let keep: Vec<(Vec3, Vec3, f32)> = (0..grid.p.len()).filter(|&i| offs[i] <= limit).map(|i| (grid.p[i], grid.n[i], grid.w[i])).collect();
-            let removed = grid.p.len() - keep.len();
+            let removed = offs.iter().filter(|&&o| o > limit).count();
             stats.removed_outliers += removed;
             if removed > 0 {
-                grid = PointGrid::new(keep, h);
+                grid = grid.subset(|i| offs[i] <= limit, h);
             }
         }
     }
@@ -779,6 +914,7 @@ pub fn reconstruct(cloud: &PointCloud, config: &SurfaceConfig) -> (Mesh, Surface
         iterations: config.robust_iterations,
         tangential: (1.5 * spacing).max(1.3 * config.cell_mm),
         side_vote: spacing,
+        free_space_test: config.free_space,
     };
 
     // ---- corners to evaluate: around every point, within the band a crossing cell can need.
@@ -798,7 +934,6 @@ pub fn reconstruct(cloud: &PointCloud, config: &SurfaceConfig) -> (Mesh, Surface
     let values: Vec<f32> = corners.par_iter().map(|k| field.eval_corner(k.as_vec3() * c).map_or(f32::NAN, |(f, _)| f)).collect();
     stats.known_corners = values.iter().filter(|v| !v.is_nan()).count();
     let lookup: HashMap<IVec3, f32> = corners.into_iter().zip(values).filter(|(_, v)| !v.is_nan()).collect();
-
     // ---- marching cubes over cells whose 8 corners are all known.
     let cells: Vec<IVec3> = {
         let mut v: Vec<IVec3> = lookup.keys().copied().collect();
