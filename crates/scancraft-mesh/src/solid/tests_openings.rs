@@ -122,6 +122,10 @@ fn round_holes_through_a_plate_keep_their_diameter_at_mid_thickness() {
         eprintln!("hole {:.2} mm: mid-thickness diameters {:?}, mean {mean:.3}; {open} of 4 open", 2.0 * r, d.iter().map(|v| (v * 100.0).round() / 100.0).collect::<Vec<_>>());
         assert_eq!(open, holes.len(), "hole {} mm capped", 2.0 * r);
         assert!((mean - 2.0 * r).abs() < 0.12, "hole {} mm is {mean:.3} mm wide at mid-thickness", 2.0 * r);
+        // Single stations still come out up to 0.4 mm narrow on the 1.5 mm holes (the old code:
+        // down to 1.04); a bound that catches a cap or a collapse.
+        let worst = d.iter().map(|v| (v - 2.0 * r).abs()).fold(0.0f32, f32::max);
+        assert!(worst < 0.45, "hole {} mm: a station is {worst:.3} mm off", 2.0 * r);
     }
 }
 
@@ -216,6 +220,11 @@ fn reconstruct_keeps_holes_with_scanned_bores_open() {
         eprintln!("hole {:.1} mm: {open} of 4 open, mid-thickness diameter {mean:.3} ({} measured), face kept at {face} of 3; {stats:?}", 2.0 * r, measured.len());
         assert_eq!(open, holes.len(), "hole {} mm closed", 2.0 * r);
         assert!(measured.len() >= 10 && (mean - 2.0 * r).abs() < 0.2, "hole {} mm: {mean:.3} mm wide at mid-thickness ({} of 12 measured)", 2.0 * r, measured.len());
+        // Single stations of the 1.5 mm holes still spread by up to ±0.5 mm (ovals at 2 grid cells
+        // across); a bound that catches a cap or a collapse.
+        let worst = measured.iter().map(|v| (v - 2.0 * r).abs()).fold(0.0f32, f32::max);
+        eprintln!("  worst station {worst:.3} mm off");
+        assert!(worst < 0.6, "hole {} mm: a station is {worst:.3} mm off", 2.0 * r);
         assert_eq!(face, 3, "the face between the holes is gone");
     }
 }
@@ -294,5 +303,70 @@ fn reconstruct_free_space_does_not_cut_a_concave_corner() {
         }
         eprintln!("free space {name}: floor missing at {missing} of 15 stations beside the concave corner");
         assert_eq!(missing, 0, "free space {name}: holes in the floor beside the wall");
+    }
+}
+
+/// A fin of thickness `t`, 6 mm high, standing on a floor scanned on both sides of it (z = 0),
+/// faces and top scanned, pitch 0.65 mm, lifted off the marching-cubes grid planes by 0.23 mm.
+fn fin_on_floor(t: f32) -> scancraft_core::PointCloud {
+    let s = 0.65f32;
+    let (lift, ht) = (0.23f32, t / 2.0);
+    let mut pts = Vec::new();
+    let mut push = |p: Vec3, n: Vec3| pts.push(SolidPoint { position: p + Vec3::Z * lift, normal: n, scan: 1 });
+    let n = (16.0 / s) as i32;
+    for i in 0..=n {
+        for j in 0..=n {
+            let (x, y) = (-8.0 + (i as f32 + 0.6 * hash(i, j, 1)) * s, -8.0 + (j as f32 + 0.6 * hash(i, j, 2)) * s);
+            if x.abs() > ht {
+                push(Vec3::new(x, y, 0.01 * hash(i, j, 3)), Vec3::Z);
+            }
+        }
+    }
+    let rows = (6.0 / s) as i32;
+    for k in 0..=rows {
+        for j in 0..=n {
+            let y = -8.0 + (j as f32 + 0.3 * hash(k, j, 4)) * s;
+            let z = 0.05 + (k as f32 + 0.3 * hash(k, j, 5)) * (5.9 / rows as f32);
+            push(Vec3::new(ht, y, z), Vec3::X);
+            push(Vec3::new(-ht, y, z), -Vec3::X);
+        }
+    }
+    let tn = ((t / s).ceil() as i32).max(1);
+    for k in 0..=tn {
+        for j in 0..=n {
+            push(Vec3::new(-ht + t * k as f32 / tn as f32, -8.0 + j as f32 * s, 6.0), Vec3::Z);
+        }
+    }
+    cloud_of(&pts)
+}
+
+#[test]
+fn reconstruct_free_space_leaves_a_fin_on_a_floor_solid() {
+    // Inside a thin fin standing on a floor, the floor beyond the fin's other face faces across
+    // the fin's sheet and lies behind it: it must not count as free space in front of a corner
+    // inside the fin (the review found a cavity at the foot of 0.6-1.5 mm fins: 22-31 of 35 probes
+    // wrong with the test on, 4-11 with it off).
+    for t in [0.6f32, 1.0, 1.5] {
+        let cloud = fin_on_floor(t);
+        let wrong = |free_space: bool| {
+            let (mesh, _) = crate::implicit::reconstruct(&cloud, &crate::SurfaceConfig { free_space, ..Default::default() });
+            let lift = 0.23;
+            let mut bad = 0;
+            for y in [-5.0f32, -3.0, -1.0, 0.0, 1.0, 3.0, 5.0] {
+                // Nothing inside the fin along its middle plane.
+                let inner = crossings(&mesh, Vec3::new(0.0, y, 10.0 + lift), -Vec3::Z).iter().map(|s| 10.0 - s).filter(|z| *z > 0.05 && *z < 5.5).count();
+                bad += usize::from(inner > 0);
+                // Across the foot: the two faces and nothing else.
+                for z in [0.2f32, 0.4, 0.7, 1.0] {
+                    let xs: Vec<f32> = crossings(&mesh, Vec3::new(-4.0, y, z + lift), Vec3::X).iter().map(|s| s - 4.0).filter(|x| x.abs() < 2.0).collect();
+                    let ok = xs.len() == 2 && (xs[0] + t / 2.0).abs() < 0.2 && (xs[1] - t / 2.0).abs() < 0.2;
+                    bad += usize::from(!ok);
+                }
+            }
+            bad
+        };
+        let (off, on) = (wrong(false), wrong(true));
+        eprintln!("fin {t} mm: {off} of 35 probes wrong with the free-space test off, {on} with it on");
+        assert!(on <= off, "fin {t} mm: the free-space test makes it worse ({off} -> {on} of 35 wrong)");
     }
 }

@@ -210,9 +210,14 @@ impl Field<'_> {
     /// have `x` more than `0.25 × spacing` in front of their tangent plane while lying more than
     /// that behind the sheet's surface, and one of them sees `x` within [`FREE_SPACE_CONE`] of its
     /// normal. Then the sheet ends before `x` and its extrapolation over the opening is wrong.
-    /// The wall of a concave corner rises in front of the floor and never counts; the far wall of
-    /// a hole seen from the web beside it is not among the nearest points (the near wall is, and
-    /// `x` is behind it). Returns the mean normal of those points.
+    ///
+    /// The sheet's own points must stop more than half a spacing short of `x` along the sheet
+    /// (over an opening, past an edge), not lie beside it (inside a fin, under a scanned face).
+    /// Not counted: the wall of a concave corner (it rises in front of the floor, not behind
+    /// it); the far wall of a hole seen from the web beside it (not among the nearest points: the
+    /// near wall is, and `x` is behind that); and, when `x` lies inside a thin wall (behind the
+    /// wall's opposite face too), anything beyond that opposite face (the floor on the other side
+    /// of a fin: its free space ends at the fin). Returns the normal of the nearest counted point.
     fn free_space(&self, x: Vec3, f: f32, g: Vec3) -> Option<Vec3> {
         let gl = g.length();
         if gl < 1e-6 {
@@ -224,36 +229,64 @@ impl Field<'_> {
         let grid = self.grid;
         let h2 = self.h * self.h;
         let mut nearest = f32::MAX;
+        // The opposite face of a thin wall `x` is inside of: the nearest opposite-facing point
+        // with `x` behind it.
+        let mut opposite: Option<(f32, Vec3, Vec3)> = None;
+        // How far `x` lies off the sheet's own points, along the sheet.
+        let mut off_sheet = f32::MAX;
         grid.around(x, self.h, |i| {
-            let d2 = (x - grid.p[i]).length_squared();
-            if d2 < h2 {
-                nearest = nearest.min(d2);
+            let d = x - grid.p[i];
+            let d2 = d.length_squared();
+            if d2 >= h2 {
+                return;
+            }
+            nearest = nearest.min(d2);
+            let n = grid.n[i];
+            if n.dot(s) > 0.5 {
+                let along = d.dot(s);
+                off_sheet = off_sheet.min(d2 - along * along);
+            }
+            if n.dot(s) < -0.5 && d.dot(n) < 0.0 && opposite.is_none_or(|o| d2 < o.0) {
+                opposite = Some((d2, grid.p[i], n));
             }
         });
-        if nearest == f32::MAX {
+        // Over an opening or past an edge the sheet's points stop short of `x`; inside a wall
+        // (a fin, under a scanned face) they lie right beside it.
+        let off = 0.5 * self.side_vote;
+        if nearest == f32::MAX || off_sheet < off * off {
             return None;
         }
         let reach = nearest.sqrt() + self.side_vote;
         let margin = 0.25 * self.side_vote;
-        let (mut seen, mut count, mut sum) = (0u32, 0u32, Vec3::ZERO);
+        let (mut seen, mut count, mut best) = (0u32, 0u32, (f32::MAX, Vec3::ZERO));
         grid.around(x, reach, |i| {
             let p = grid.p[i];
             let n = grid.n[i];
             let d = x - p;
-            if d.length_squared() > reach * reach || n.dot(s).abs() >= 0.5 {
+            let d2 = d.length_squared();
+            if d2 > reach * reach || n.dot(s).abs() >= 0.5 {
                 return;
             }
             let a = d.dot(n);
             if a <= margin || (p - q).dot(s) >= -margin {
                 return;
             }
+            // Inside a thin wall only what lies clearly between its faces counts (the floor
+            // hugging the foot of a fin on its other side does not).
+            if let Some((_, b, nb)) = opposite {
+                if (p - b).dot(nb) > -margin {
+                    return;
+                }
+            }
             count += 1;
-            sum += n;
             if (d - n * a).length() < FREE_SPACE_CONE * a {
                 seen += 1;
             }
+            if d2 < best.0 {
+                best = (d2, n);
+            }
         });
-        (seen >= 1 && count >= 2).then(|| sum.normalize_or_zero()).filter(|n| *n != Vec3::ZERO)
+        (seen >= 1 && count >= 2).then_some(best.1)
     }
 
     fn eval_within(&self, x: Vec3, check_tangential: bool, skip: usize, h: f32, forced_side: Option<Vec3>) -> Option<(f32, Vec3)> {
@@ -491,30 +524,36 @@ fn refit_normals(grid: &mut PointGrid, radius: f32) {
             // The wide one tilts the wall of a narrow bore or slot towards the face it meets (25-45°
             // on the synthetic grille), and the field then puts the wall up to 0.25 mm into the
             // opening.
+            let mut near: smallvec_like::Buf = smallvec_like::Buf::new();
+            grid.around(x, radius, |j| {
+                if grid.p[j].distance_squared(x) < r2 && grid.n[j].dot(n0) > 0.0 {
+                    near.push(j as u32);
+                }
+            });
             let fit = |min_dot: f32| {
                 let (mut sw, mut sp, mut k) = (0.0f32, Vec3::ZERO, 0usize);
-                grid.around(x, radius, |j| {
-                    let d2 = grid.p[j].distance_squared(x);
-                    if d2 < r2 && grid.n[j].dot(n0) > min_dot {
-                        let w = (1.0 - d2 / r2).powi(2);
+                for &j in near.as_slice() {
+                    let j = j as usize;
+                    if grid.n[j].dot(n0) > min_dot {
+                        let w = (1.0 - grid.p[j].distance_squared(x) / r2).powi(2);
                         sw += w;
                         sp += grid.p[j] * w;
                         k += 1;
                     }
-                });
+                }
                 if k < 6 || sw <= 0.0 {
                     return n0;
                 }
                 let c = sp / sw;
                 let mut cov = glam::Mat3::ZERO;
-                grid.around(x, radius, |j| {
-                    let d2 = grid.p[j].distance_squared(x);
-                    if d2 < r2 && grid.n[j].dot(n0) > min_dot {
+                for &j in near.as_slice() {
+                    let j = j as usize;
+                    if grid.n[j].dot(n0) > min_dot {
                         let d = grid.p[j] - c;
-                        let w = (1.0 - d2 / r2).powi(2);
+                        let w = (1.0 - grid.p[j].distance_squared(x) / r2).powi(2);
                         cov += glam::Mat3::from_cols(d * (d.x * w), d * (d.y * w), d * (d.z * w));
                     }
-                });
+                }
                 let n = crate::normals::compute_normal_from_covariance(cov);
                 if !n.is_finite() || n == Vec3::ZERO {
                     return n0;
@@ -740,11 +779,12 @@ impl DataSurface {
         Field { grid: &self.grid, h: self.h, sigma_r: 0.5 * self.h, sigma_n: 0.8, iterations: 3, tangential: f32::MAX, side_vote: self.spacing, free_space_test: false }
     }
 
-    /// `x` moved onto the surface along the field gradient (`steps` Newton steps), or `None` where
-    /// the surface is not defined, the move would exceed `max_move`, the surface there faces away
-    /// from `normal` by more than about 60° (another sheet), or the points round the result scatter
-    /// off it by more than `max_rms` (RMS, mm): there the data is noisier than the solve.
-    pub(crate) fn project(&self, x: Vec3, normal: Vec3, steps: usize, max_move: f32, max_rms: f32) -> Option<Vec3> {
+    /// `x` moved onto the surface along the field gradient (`steps` Newton steps), with the
+    /// scatter of the data there ([`Self::scatter`], mm); `None` where the surface is not defined,
+    /// the move would exceed `max_move`, the surface there faces away from `normal` by more than
+    /// about 60° (another sheet), or the data scatters by more than `max_rms` (noisier than the
+    /// solve).
+    pub(crate) fn project(&self, x: Vec3, normal: Vec3, steps: usize, max_move: f32, max_rms: f32) -> Option<(Vec3, f32)> {
         let field = self.field();
         let mut y = x;
         for _ in 0..steps.max(1) {
@@ -761,7 +801,8 @@ impl DataSurface {
         if y.distance(x) > max_move {
             return None;
         }
-        (self.scatter(y, normal) <= max_rms).then_some(y)
+        let rms = self.scatter(y, normal);
+        (rms <= max_rms).then_some((y, rms))
     }
 
     /// Weighted RMS residual (mm) of the same-facing points within the support radius of `x`
@@ -776,9 +817,11 @@ impl DataSurface {
             return f32::MAX;
         }
         let (eu, ev) = n.any_orthonormal_pair();
+        // Weighted normal equations of the fit z = c · (u², uv, v², u, v, 1), and Σ w z²: the
+        // residual follows from them without keeping the rows.
         let mut ata = [[0f64; 6]; 6];
         let mut atb = [0f64; 6];
-        let mut rows: Vec<([f64; 6], f64, f64)> = Vec::new();
+        let (mut zz, mut sw, mut rows) = (0f64, 0f64, 0usize);
         g.around(x, self.h, |i| {
             let d = g.p[i] - x;
             let d2 = d.length_squared();
@@ -786,33 +829,38 @@ impl DataSurface {
                 let t = 1.0 - d2 / h2;
                 let w = (t * t * t * t) as f64;
                 let (u, v, z) = (d.dot(eu) as f64, d.dot(ev) as f64, d.dot(n) as f64);
-                rows.push(([u * u, u * v, v * v, u, v, 1.0], z, w));
+                let a = [u * u, u * v, v * v, u, v, 1.0];
+                for r in 0..6 {
+                    atb[r] += w * a[r] * z;
+                    for c in 0..6 {
+                        ata[r][c] += w * a[r] * a[c];
+                    }
+                }
+                zz += w * z * z;
+                sw += w;
+                rows += 1;
             }
         });
         // Too few points to tell noise from shape (a sparse bore wall): no evidence against it.
-        if rows.len() < 7 {
+        if rows < 7 || sw <= 0.0 {
             return 0.0;
         }
-        for (a, z, w) in &rows {
-            for r in 0..6 {
-                atb[r] += w * a[r] * z;
-                for c in 0..6 {
-                    ata[r][c] += w * a[r] * a[c];
-                }
+        // A small Tikhonov term on every coefficient so a strip of points along one direction stays
+        // solvable (its residual is then taken as it comes).
+        let mut reg = ata;
+        for (r, row) in reg.iter_mut().enumerate() {
+            row[r] += 1e-9 * (1.0 + ata[r][r]);
+        }
+        let Some(c) = solve6(reg, atb) else { return 0.0 };
+        // Σ w (z - a·c)² = Σ w z² - 2 c·(Aᵀ W z) + cᵀ (Aᵀ W A) c.
+        let mut quad = 0f64;
+        for r in 0..6 {
+            for k in 0..6 {
+                quad += c[r] * ata[r][k] * c[k];
             }
         }
-        // Tikhonov term for the curvature coefficients so a thin strip of points stays solvable.
-        for (r, row) in ata.iter_mut().enumerate().take(3) {
-            row[r] += 1e-6 * h2 as f64 * h2 as f64;
-        }
-        let Some(c) = solve6(ata, atb) else { return 0.0 };
-        let (mut se, mut sw) = (0f64, 0f64);
-        for (a, z, w) in &rows {
-            let fit: f64 = a.iter().zip(&c).map(|(x, y)| x * y).sum();
-            se += w * (z - fit).powi(2);
-            sw += w;
-        }
-        (se / sw.max(1e-12)).sqrt() as f32
+        let lin: f64 = c.iter().zip(&atb).map(|(a, b)| a * b).sum();
+        ((zz - 2.0 * lin + quad).max(0.0) / sw).sqrt() as f32
     }
 }
 
@@ -1098,3 +1146,4 @@ mod spacing_tests {
         assert!((0.4..0.5).contains(&all), "spacing {all}");
     }
 }
+

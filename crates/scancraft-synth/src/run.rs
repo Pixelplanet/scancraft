@@ -32,7 +32,9 @@ pub struct RunOptions {
     /// Not the app: with `truth_isolation`, also drop the laser strays by their label.
     pub drop_strays: bool,
     /// Not the app: scan the scene again in memory with every pass fault removed (depth bias,
-    /// offset, pose error), so the meshers see passes that agree.
+    /// offset, pose error), so the meshers see passes that agree. The scene comes from the
+    /// current catalogue (`scenes::build`, default options) by the name in `truth.json`: it
+    /// matches the data on disk only when both come from the same code.
     pub fault_free: bool,
     /// Reconstruct's support radius in point spacings (the app's "detail"); `None` = the app's.
     pub detail: Option<f32>,
@@ -46,17 +48,24 @@ impl Default for RunOptions {
 
 impl RunOptions {
     /// Options from command-line flags (`--no-align`, `--no-solid`, `--whole-scene`,
-    /// `--truth-isolation`, `--drop-strays`, `--fault-free`, `--clean-input` = the last three
-    /// together, `--detail X`).
+    /// `--truth-isolation`, `--drop-strays` (implies `--truth-isolation`), `--fault-free`,
+    /// `--clean-input` = the last three together, `--detail X`).
     pub fn from_args(args: &[String]) -> Self {
         let has = |f: &str| args.iter().any(|a| a == f);
         let clean = has("--clean-input");
-        let detail = args.iter().position(|a| a == "--detail").and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok());
+        let detail = args.iter().position(|a| a == "--detail").map(|i| match args.get(i + 1).and_then(|v| v.parse::<f32>().ok()).filter(|d| *d > 0.0) {
+            Some(d) => d,
+            None => {
+                eprintln!("--detail needs a positive number");
+                std::process::exit(2)
+            }
+        });
         RunOptions {
             align_check: !has("--no-align"),
             solid: !has("--no-solid"),
             whole_scene: has("--whole-scene"),
-            truth_isolation: clean || has("--truth-isolation"),
+            // Dropping strays by label needs the labels' isolation.
+            truth_isolation: clean || has("--truth-isolation") || has("--drop-strays"),
             drop_strays: clean || has("--drop-strays"),
             fault_free: clean || has("--fault-free"),
             detail,
