@@ -367,9 +367,9 @@ mod tests {
     fn one_direction_only_is_not_counted_as_inconsistent() {
         let good = Quality { overlap: 0.4, rmse_mm: 0.3, visibility_conflict: 0.01, inliers: 5000, slide_mm: 2.0, ..Quality::NONE };
         assert_eq!(good.verdict(), Verdict::Good);
-        let best = crate::global::Candidate { alignment: crate::Alignment { transform: Transform::default(), quality: good }, reverse: good, voxel_mm: 4.0, reversed: false };
+        let best = crate::global::Candidate { alignment: crate::Alignment { transform: Transform::default(), quality: good }, reverse: good, voxel_mm: 4.0, reversed: false, fine: crate::quality::FineMatch::NONE, reverse_fine: crate::quality::FineMatch::NONE, symmetry: None };
         // What align_robust returns when only one direction was run.
-        let found = || Ok(RobustAlignment { best, candidates: vec![best], agreement: None, consistent: false, agreeing: 1 });
+        let found = || Ok(RobustAlignment { best, candidates: vec![best], agreement: None, consistent: false, agreeing: 1, ambiguity: None });
         let one_way = GraphConfig { robust: RobustConfig { both_directions: false, ..Default::default() }, ..Default::default() };
         assert_eq!(GraphEdge::new(0, 1, found(), &one_way).state, EdgeState::Kept);
         // Both directions run and the other one found nothing: not confirmed.

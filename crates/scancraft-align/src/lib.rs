@@ -48,6 +48,7 @@ pub mod pairs;
 pub mod quality;
 pub mod refine;
 pub mod scale;
+pub mod symmetry;
 pub mod synthetic;
 
 use glam::{Quat, Vec3};
@@ -55,7 +56,7 @@ use scancraft_core::Transform;
 
 pub use datum::{datum_frame, AxisDatum, DatumError, DatumFrame, Datums, PlaneDatum, WorldAxis, WorldPlane};
 pub use fit::{Fit, FitConfig, Primitive, Surface};
-pub use global::{align_global, align_robust, Candidate, GlobalConfig, RobustAlignment, RobustConfig};
+pub use global::{align_global, align_robust, Ambiguity, Candidate, GlobalConfig, RobustAlignment, RobustConfig};
 pub use graph::{align_all, ComposedEdge, CycleCheck, EdgeState, GraphConfig, GraphEdge, GraphResult, Rejection};
 pub use markers::{align_markers, Marker, MarkerAlignment, MarkerPlacement};
 pub use merge::{merge, MergeConfig, MergeInput, MergeResult};
@@ -63,7 +64,8 @@ pub use horn::{fit_pairs, PairFit, PairSpread};
 pub use orient::{auto_orient, rim_report, AutoOrient, FaceDirection, OrientConfig, Rim, RimReport, UpSource};
 pub use overlap::{check_overlap, point_offsets, propose_correction, Correction, CorrectionKind, CorrectionProposal, FaceGroup, OverlapConfig, OverlapPass, OverlapReport, PairOverlap};
 pub use pairs::align_point_pairs;
-pub use quality::{evaluate, Quality, Shell, Verdict};
+pub use quality::{evaluate, fine_match, FineMatch, Quality, Shell, Verdict};
+pub use symmetry::Symmetry;
 pub use refine::{refine_global, refine_shell, RefineConfig, RefineEdge, RefineInput, RefineResult, ShellConfig, ShellFit};
 pub use scale::{scale_from_lengths, ScaleEstimate};
 

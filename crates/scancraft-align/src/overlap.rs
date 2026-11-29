@@ -227,7 +227,7 @@ fn mad_sigma(values: &[f32], centre: f32) -> f32 {
 
 /// Groups of nearly parallel directions: greedy, the most populated cone (half angle
 /// `half_angle_deg`, centre refined as the members' mean) first; groups below `min_count` end it.
-fn facing_groups(normals: &[Vec3], half_angle_deg: f32, min_count: usize) -> Vec<Vec<usize>> {
+pub(crate) fn facing_groups(normals: &[Vec3], half_angle_deg: f32, min_count: usize) -> Vec<Vec<usize>> {
     let cos = half_angle_deg.to_radians().cos();
     let mut left: Vec<usize> = (0..normals.len()).collect();
     let mut groups = Vec::new();
