@@ -97,56 +97,18 @@ pub enum SolidInput {
     Cloud(PointCloud),
 }
 
-/// A listed marker lies on a pass's surface when one of its points is closer than this (mm).
-pub const MARKER_ON_SURFACE_MM: f32 = 3.0;
-
-/// A listed marker with a known radius below this (mm) is not a sticker: Revo Scan lists ~1 mm
-/// entries on bracket edges and screw bosses (stickers are ~3 mm, see
-/// `docs/protocol/revo-marker-framework.md`). Cutting those would erase real geometry.
-pub const MIN_STICKER_RADIUS_MM: f32 = 2.0;
-
-/// For each marker of `map` (pass frame), the normal Make Solid uses for it, or `None` when it
-/// does not lie on `surfels` (no point within [`MARKER_ON_SURFACE_MM`]; Revo lists markers on
-/// parts it cut from the preview), its centre is not finite or it is too small for a sticker
-/// ([`MIN_STICKER_RADIUS_MM`]). The normal is the listed one
-/// (Revo's marker file has it), else the sum of the surface normals around it (the solid's marker
-/// stage selects the sticker's points by it, then refines it).
+/// For each marker of `map` (pass frame), the normal Make Solid / Reconstruct use for it, or `None`
+/// when it is no marker site: its centre is not finite, it is too small for a sticker (Revo lists
+/// ~1 mm entries on bracket edges and screw bosses), or it lies neither on `surfels` nor in a
+/// round sticker-sized cut-out of the sheet (Revo lists markers on parts it cut from the preview).
+/// The decision is `scancraft_mesh::solid::marker_sites`; the normal is the listed one (Revo's
+/// marker file has it), else the sum of the surface normals around it.
 pub fn markers_on_surface(map: &[PassMarker], surfels: impl Iterator<Item = (Vec3, Vec3)>) -> Vec<Option<Vec3>> {
-    use std::collections::HashMap;
-    let r = MARKER_ON_SURFACE_MM;
-    let cell = |p: Vec3| (p / r).floor().as_ivec3();
-    // Each marker in the cells around its own, so one lookup per point finds every marker that
-    // can be within `r`.
-    let mut cells: HashMap<glam::IVec3, Vec<usize>> = HashMap::new();
-    let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
-    for (k, m) in map.iter().enumerate().filter(|(_, m)| m.centre.is_finite()) {
-        let c = cell(m.centre);
-        for d in (-1..=1).flat_map(|x| (-1..=1).flat_map(move |y| (-1..=1).map(move |z| glam::IVec3::new(x, y, z)))) {
-            cells.entry(c + d).or_default().push(k);
-        }
-        lo = lo.min(m.centre - r);
-        hi = hi.max(m.centre + r);
-    }
-    let mut near = vec![false; map.len()];
-    let mut normal_sum = vec![Vec3::ZERO; map.len()];
-    if !cells.is_empty() {
-        for (p, n) in surfels.filter(|(p, _)| p.cmpge(lo).all() && p.cmple(hi).all()) {
-            for &k in cells.get(&cell(p)).into_iter().flatten() {
-                if p.distance_squared(map[k].centre) < r * r {
-                    near[k] = true;
-                    normal_sum[k] += n;
-                }
-            }
-        }
-    }
-    map.iter()
-        .zip(near.into_iter().zip(normal_sum))
-        .map(|(m, (near, sum))| {
-            let n = m.normal.unwrap_or(sum);
-            let sticker = m.radius_mm.is_none_or(|r| !(r > 0.0 && r < MIN_STICKER_RADIUS_MM));
-            (near && sticker && m.centre.is_finite() && n.is_finite() && n.length() > 1e-3).then_some(n)
-        })
-        .collect()
+    let listed: Vec<scancraft_mesh::solid::ListedMarker> = map
+        .iter()
+        .map(|m| scancraft_mesh::solid::ListedMarker { centre: m.centre, normal: m.normal, radius_mm: m.radius_mm })
+        .collect();
+    scancraft_mesh::solid::marker_sites(&listed, surfels)
 }
 
 /// Which of a pass's markers Make Solid would use, for the interface (see

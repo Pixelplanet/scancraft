@@ -4089,6 +4089,34 @@ mod tests {
     }
 
     #[test]
+    fn markers_on_surface_accepts_a_sticker_sized_cutout_and_rejects_other_holes() {
+        // A plate z = 0 with a 5.5 mm round hole at the origin (Revo's Fused export cuts its
+        // stickers out): nothing within 3 mm of the listed centre, so the old 3 mm rule dropped it.
+        let plate = |hole: f32| -> Vec<(glam::Vec3, glam::Vec3)> {
+            let mut v = Vec::new();
+            for i in -35..=35 {
+                for j in -35..=35 {
+                    let (x, y) = (i as f32 * 0.4 + 0.07 * ((j % 3) as f32), j as f32 * 0.4 + 0.05 * ((i % 4) as f32));
+                    if x.hypot(y) >= hole {
+                        v.push((glam::Vec3::new(x, y, 0.0), glam::Vec3::Z));
+                    }
+                }
+            }
+            v
+        };
+        let marker = |radius: Option<f32>| PassMarker { centre: glam::Vec3::ZERO, normal: Some(glam::Vec3::Z), radius_mm: radius, matched: false };
+        let cutout = plate(5.5);
+        // The old rule: no point within 3 mm.
+        assert!(!cutout.iter().any(|(p, _)| p.length_squared() < 9.0));
+        let got = project_ops::markers_on_surface(&[marker(Some(3.0))], cutout.iter().copied());
+        assert_eq!(got, vec![Some(glam::Vec3::Z)], "a listed marker over a sticker-sized cut-out is a site");
+        // A big hole is no sticker's, a small marker is no sticker, a missing plate is no cut-out.
+        assert_eq!(project_ops::markers_on_surface(&[marker(Some(3.0))], plate(9.0).into_iter()), vec![None]);
+        assert_eq!(project_ops::markers_on_surface(&[marker(Some(1.0))], cutout.iter().copied()), vec![None]);
+        assert_eq!(project_ops::markers_on_surface(&[marker(Some(3.0))], std::iter::empty()), vec![None]);
+    }
+
+    #[test]
     fn a_metres_scan_with_a_broken_marker_file_still_says_it_has_no_markers() {
         let dir = temp_dir("metres-broken-mkf");
         let scan = write_scan(&dir);
