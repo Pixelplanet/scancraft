@@ -3,12 +3,13 @@
 //! the truth, without meshing: fast enough to iterate on alignment.
 //!
 //! ```text
-//! cargo run --release -p scancraft-synth --example synth_align -- <data dir> [filter] [--candidates] [--truth] [--truth-isolation]
+//! cargo run --release -p scancraft-synth --example synth_align -- <data dir> [filter] [--candidates] [--detail] [--truth] [--truth-isolation]
 //! ```
 //!
 //! Per pass: rotation error (deg), RMS translation error over the pass's points (mm), the
 //! verdict, whether the result is flagged ambiguous, the seconds. `--candidates` lists every
-//! candidate with its own error against the truth and its score.
+//! candidate with its own error against the truth and its score; `--detail` adds the contact, the
+//! wall measures and the fine-match factors of each.
 
 use std::path::PathBuf;
 use std::time::Instant;
@@ -27,6 +28,7 @@ fn main() {
     let list = args.iter().any(|a| a == "--candidates");
     let truth_iso = args.iter().any(|a| a == "--truth-isolation");
     let truth_q = args.iter().any(|a| a == "--truth");
+    let detail = args.iter().any(|a| a == "--detail");
     let mut scenes: Vec<PathBuf> = std::fs::read_dir(data).expect("read the data dir").flatten().map(|e| e.path()).filter(|p| p.join("truth.json").is_file()).collect();
     scenes.sort();
     let (mut flips, mut checked, mut ambiguous) = (0, 0, 0);
@@ -100,10 +102,15 @@ fn main() {
                         println!("      fine: found {:?}\n            truth-refined {:?}", fine(&r.transform()), fine(&t.transform));
                         println!("      truth refined: err {rr:.3} deg {rt:.3} mm, score {:.3}, {:?}", t.quality.score(), t.quality);
                     }
-                    if list {
+                    if list || detail {
                         for c in r.candidates.iter().chain(&r.alternatives) {
                             let (cr, ct) = err(&c.alignment.transform);
                             println!("      voxel {:>5.2} rev {:5} score {:.3} {:>9} err {cr:7.3} deg {ct:8.3} mm  conflict {:.3}/{:.3} {:?} ov {:.3} rmse {:.3}", c.voxel_mm, c.reversed, c.score(), c.verdict().label(), c.fine.conflict, c.reverse_fine.conflict, c.symmetry, c.alignment.quality.overlap, c.alignment.quality.rmse_mm);
+                            if detail {
+                                let q = &c.alignment.quality;
+                                let shell = q.shell.map_or("no shell".to_string(), |w| format!("shell pairs {} frac {:.3} offset {:.2} iqr {:.2} pierce {:.3} wall {}", w.pairs, w.fraction, w.offset_mm, w.iqr_mm, w.piercing, q.wall().is_some()));
+                                println!("          contact {:.3} q-score {:.3} fine x{:.3}/{:.3} grazing x{:.3}/{:.3} (conflict {:.3}/{:.3}) score {:.3} score-grazing {:.3} | {shell}", q.contact(), q.score(), c.fine.factor(), c.reverse_fine.factor(), c.fine_grazing.factor(), c.reverse_fine_grazing.factor(), c.fine_grazing.conflict, c.reverse_fine_grazing.conflict, c.score(), c.score_grazing());
+                            }
                         }
                     }
                 }
