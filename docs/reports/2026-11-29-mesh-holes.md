@@ -220,5 +220,6 @@ cargo run --release -p scancraft-synth --example synth_eval -- $HOME/synth $HOME
 # Make Solid's samples of one scene (for looking at what the solve gets near a feature)
 cargo run --release -p scancraft-synth --example synth_solid_samples -- $HOME/synth/perforated_grille out.ply
 cargo test --release -p scancraft-mesh -p scancraft-synth   # mesh 96 passed, synth 27 passed / 3 ignored
+cargo test --release --workspace                            # 600 passed, 0 failed, 16 ignored
 ```
 The unit tests of this work are in `crates/scancraft-mesh/src/solid/tests_openings.rs`.
