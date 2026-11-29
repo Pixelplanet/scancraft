@@ -43,7 +43,7 @@ pub(crate) mod tests_openings;
 
 pub use holes::HoleConfig;
 pub use markers::{DetectConfig, FairOutcome, Marker, MarkerConfig, MarkerOutcome, MarkerSource};
-pub use prep::{behind_strays, CompletionConfig};
+pub use prep::{behind_strays, CompletionConfig, STRAY_FACING_DEG};
 pub use sites::{marker_sites, ListedMarker};
 pub use topo::{ComponentStats, TopologyStats};
 

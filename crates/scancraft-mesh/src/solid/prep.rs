@@ -260,6 +260,14 @@ impl ThicknessMap {
     }
 }
 
+/// A point [`drop_behind_strays`] takes for a stray is kept when its own normal stands more than
+/// this many degrees across the sheet in front of it (cosine below). Laser strays face that sheet
+/// within 0-20 degrees (or the opposite way); the edge points whose blended normals made the test
+/// see the other face of the edge as a sheet in front stand at 70-94 degrees (measured on the
+/// synthetic scenes with labels, `crates/scancraft-synth/examples/stray_measure.rs`).
+pub const STRAY_FACING_DEG: f32 = 30.0;
+const STRAY_FACING_COS: f32 = 0.866_025_4; // cos(30 deg)
+
 /// Drops laser-line strays behind a surface (cross-line laser scans): lines of points about a
 /// millimetre *behind* the surface the same scan sees in front of them, inside the wall, with an
 /// empty gap between. A point goes when at least 6 points of its own scan lie `min_mm`..`max_mm`
@@ -268,7 +276,9 @@ impl ThicknessMap {
 /// times as many as in its own layer there (seen from the surface the strays are a sheet in front
 /// too, but a sparser one: lines), and no point of its scan lies in the gap: within 0.6 mm of the line from it towards
 /// that surface, 0.25 mm from it up to 0.2 mm short of the surface. Along a line the strays are as
-/// dense as the surface, so density tests miss them. Points behind a face near a convex edge
+/// dense as the surface, so density tests miss them. A point whose own normal stands more than
+/// [`STRAY_FACING_DEG`] across the sheet in front of it stays (an edge point with a blended
+/// normal: the sheet in front is the other face of the edge). Points behind a face near a convex edge
 /// (the other face of the edge) have their own face running through that gap and stay. The other
 /// face of a thin wall seen from both sides lies behind nearly all of the face in front, not in
 /// lines, and stays too ([`behind_layer_is_a_face`]), however much sparser it is sampled.
@@ -302,6 +312,15 @@ pub fn drop_behind_strays(pts: &mut Vec<WorkPoint>, radius: f32, min_mm: f32, ma
                 return false;
             }
             let f = f.normalize_or_zero();
+            // Facing guard: a stray is measured from the same view as the surface in front of it,
+            // so its normal faces that sheet or the opposite way. An edge point whose normal is
+            // blended across the edge sees "the sheet in front" in the other face of the edge, at
+            // 70-90 degrees; it is part of the surface and stays. (Points without a normal take
+            // no part in the guard.)
+            let n = p.n.normalize_or_zero();
+            if f != Vec3::ZERO && n != Vec3::ZERO && f.dot(n).abs() < STRAY_FACING_COS {
+                return false;
+            }
             let h = hs / k as f32;
             let (t0, t1) = (0.25f32, h - 0.2);
             // The surface lies all round above it, not off to one side (the top of a step beside
