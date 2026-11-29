@@ -6,7 +6,8 @@ struct Uniforms {
     eye: vec4<f32>,
     // x, y: viewport size in pixels; z: point size in pixels; w: point shading mode.
     viewport: vec4<f32>,
-    // x: low z, y: high z of the height ramp; z: mesh shading mode; w: unused.
+    // x: low z, y: high z of the height ramp; z: mesh shading mode; w: how far (mm) the removal marks
+    // are pulled towards the eye.
     ramp: vec4<f32>,
     // Body colour (gamma space) for lit shading.
     body: vec4<f32>,
@@ -108,6 +109,36 @@ fn fs_points(in: PointOut) -> @location(0) vec4<f32> {
         discard;
     }
     return vec4<f32>(in.color, 1.0);
+}
+
+// ---------------------------------------------------------------- removal marks
+
+// A Clean preview's marked points drawn again after the normal points, larger, fully opaque and
+// pulled towards the eye (`u.ramp.w` mm along the ray to it), so a point that sits a little behind
+// the visible surface (a stray) still shows as a red dot on top. Unmarked points collapse to
+// nothing: the vertices of all six corners coincide, so no fragment is produced.
+@vertex
+fn vs_points_marked(@builtin(vertex_index) vi: u32, p: PointIn) -> PointOut {
+    var corners = array<vec2<f32>, 6>(
+        vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(1.0, 1.0),
+        vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, 1.0), vec2<f32>(-1.0, 1.0)
+    );
+    var out: PointOut;
+    out.corner = vec2<f32>(0.0, 0.0);
+    out.color = u.cut_colour.rgb;
+    if (u.cut_style.w < 0.5 || p.normal.w < 0.5) {
+        out.clip = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+        return out;
+    }
+    let to_eye = normalize(u.eye.xyz - p.position);
+    let lifted = p.position + to_eye * u.ramp.w;
+    let clip = u.view_proj * vec4<f32>(lifted, 1.0);
+    let corner = corners[vi];
+    let size = u.viewport.z * 1.5 + 1.0;
+    let offset = corner * size / u.viewport.xy * clip.w;
+    out.clip = vec4<f32>(clip.xy + offset, clip.z, clip.w);
+    out.corner = corner;
+    return out;
 }
 
 // ---------------------------------------------------------------- mesh
