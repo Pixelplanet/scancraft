@@ -142,7 +142,7 @@ fn free_space_trace() {
         let x = k.as_vec3() * c;
         let plain = field.eval_within(x, true, usize::MAX, h, None);
         let corner = field.eval_corner(x);
-        let blended = field.eval_with(x, false, usize::MAX, h, None, &grid.nt);
+        let blended = field.eval_with(x, false, usize::MAX, h, None, if grid.nb.is_empty() { &grid.nt } else { &grid.nb });
         eprintln!("corner {x:?}: field {plain:?} blended {blended:?} corner {corner:?}");
         let Some((f, g)) = plain else { continue };
         let s = g.normalize();
@@ -196,7 +196,7 @@ fn corner_fields_dump() {
         .filter_map(|k| {
             let x = k.as_vec3() * c;
             let (hh, sharp) = [1.0, 1.5, 2.25].iter().find_map(|s| field.eval_within(x, true, usize::MAX, h * s, None).map(|r| (h * s, r)))?;
-            let blended = field.eval_with(x, false, usize::MAX, hh, None, &grid.nt).map_or(f32::NAN, |b| b.0);
+            let blended = field.eval_with(x, false, usize::MAX, hh, None, if grid.nb.is_empty() { &grid.nt } else { &grid.nb }).map_or(f32::NAN, |b| b.0);
             let fin = field.eval_corner(x).map_or(f32::NAN, |b| b.0);
             Some(format!("{:.3},{:.3},{:.3},{:.4},{:.4},{:.4}", x.x, x.y, x.z, sharp.0, blended, fin))
         })
@@ -253,10 +253,7 @@ fn plate_sparse_sides(half: f32, t: f32, s: f32, side: f32, lift: Vec3) -> Point
 /// Reconstruct's field over a cloud, for evaluating single corners.
 fn with_field<R>(cloud: &PointCloud, config: &SurfaceConfig, f: impl FnOnce(&Field) -> R) -> R {
     let mut stats = SurfaceStats::default();
-    let (mut grid, spacing, h) = field_points(cloud, config, &mut stats).expect("points");
-    if config.sparse_faces {
-        grid.tan = local_tangential(&grid, spacing, Field::for_reconstruct(&grid, spacing, h, config).tangential);
-    }
+    let (grid, spacing, h) = field_points(cloud, config, &mut stats).expect("points");
     let field = Field::for_reconstruct(&grid, spacing, h, config);
     f(&field)
 }
@@ -291,15 +288,17 @@ fn corners_just_past_a_convex_edge_are_outside() {
     // main's code of 2026-11-29) the top face is continued past the rim: 82-208 of the 320
     // corners 0.4 mm outside it come out inside, and the mesh gets a lip with an open end there
     // (pinholes along plate rims, box edges and relief flanks in the synthetic scenes). With the
-    // blended field as well 50-132 (2026-11-29); the rest are where the blended normals barely
-    // turn (few side points within the refit radius).
-    for (top, side) in [(0.5f32, 0.7f32), (0.5, 0.9), (0.65, 0.9), (0.45, 0.65)] {
+    // blended field as well 50-133 (2026-11-29, a ratio of 0.56-0.63; the rest are where the
+    // blended normals barely turn: few side points within the refit radius). The bounds pin that
+    // (about 10 % above what is measured) and a ratio of 0.70.
+    for (top, side, bound) in [(0.5f32, 0.7f32, 90usize), (0.5, 0.9, 147), (0.65, 0.9, 56), (0.45, 0.65, 111)] {
         let cloud = plate_sparse_sides(12.0, 4.0, top, side, Vec3::ZERO);
         let off = SurfaceConfig { round_convex_edges: false, sparse_faces: false, ..Default::default() };
         let (wrong_off, _, n) = corners_past_the_rim(&cloud, &off);
         let (wrong, unknown, _) = corners_past_the_rim(&cloud, &SurfaceConfig::default());
         eprintln!("top pitch {top}, side pitch {side}: {wrong} of {n} corners past the rim inside ({wrong_off} with the sharp field alone), {unknown} unknown");
-        assert!(3 * wrong <= 2 * wrong_off, "top {top} side {side}: {wrong} of {n} corners past the rim inside ({wrong_off} before)");
+        assert!(wrong <= bound, "top {top} side {side}: {wrong} of {n} corners past the rim inside (at most {bound})");
+        assert!(10 * wrong <= 7 * wrong_off, "top {top} side {side}: {wrong} of {n} corners past the rim inside ({wrong_off} before)");
     }
 }
 
@@ -321,33 +320,158 @@ fn dense_and_sparse_plane() -> PointCloud {
 }
 
 #[test]
-fn sparse_faces_are_meshed_between_their_points_but_not_past_their_border() {
+fn sparse_faces_are_meshed_between_their_points_and_a_pitch_past_their_border() {
     // The narrow top of a thin wall seen at a grazing angle is sampled at a coarser pitch than
     // the rest (the synthetic cup's rim): a corner 0.5 mm above it in the middle between four of
     // its points is ~1 mm from each along the surface, beyond the common limit (1.5 spacings of
-    // the dense part), so it was unknown and the rim got pinholes. Past the strip's border, where
-    // the points lie on one side only, a corner as far out must stay unknown.
+    // the dense part), so it was unknown and the rim got pinholes. Such a sheet is continued
+    // 1.5 of its own pitches past its border points (as the dense one 1.5 of its spacings), and
+    // not further.
     let cloud = dense_and_sparse_plane();
     let count = |config: &SurfaceConfig| {
         with_field(&cloud, config, |field| {
-            let mut between = 0;
-            let mut beyond = 0;
+            let (mut between, mut near, mut far) = (0, 0, 0);
             for j in 2..19 {
                 let y = -15.0 + 1.4 * j as f32 + 0.7;
                 for i in 1..6 {
                     between += usize::from(field.eval_corner(Vec3::new(5.0 + 1.4 * i as f32 + 0.7, y, 0.5)).is_some());
                 }
-                beyond += usize::from(field.eval_corner(Vec3::new(15.0 + 1.2, y, 0.5)).is_some());
+                near += usize::from(field.eval_corner(Vec3::new(15.0 + 1.2, y, 0.5)).is_some());
+                far += usize::from(field.eval_corner(Vec3::new(15.0 + 2.8, y, 0.5)).is_some());
             }
-            (between, beyond)
+            (between, near, far)
         })
     };
-    let (between_off, beyond_off) = count(&SurfaceConfig { sparse_faces: false, ..Default::default() });
-    let (between, beyond) = count(&SurfaceConfig::default());
-    eprintln!("corners known between the sparse points: {between} of 85 ({between_off} without sparse_faces); past the border: {beyond} of 17 ({beyond_off})");
-    // (84 of 85 on 2026-11-29; 14 without the setting.)
-    assert!(between >= 80, "{between} of 85 corners over the sparse face known");
-    assert_eq!(beyond, beyond_off, "the sparse face is continued past its border");
-    assert!(between_off < 85, "the case does not need sparse_faces any more");
+    let off = count(&SurfaceConfig { sparse_faces: false, ..Default::default() });
+    let on = count(&SurfaceConfig::default());
+    eprintln!("corners known between the sparse points: {} of 85 ({} without sparse_faces); 1.2 mm past the border: {} of 17 ({}); 2.8 mm past it: {} of 17 ({})", on.0, off.0, on.1, off.1, on.2, off.2);
+    assert!(on.0 >= 80, "{} of 85 corners over the sparse face known", on.0);
+    assert!(off.0 < 20, "the case does not need sparse_faces any more");
+    assert_eq!((off.1, off.2), (0, 0));
+    assert_eq!(on.2, 0, "the sparse face is continued 2.8 mm past its border");
 }
 
+/// A flat sheet at z = 0 (normals up, a few degrees off), jittered grid of pitch `s` over
+/// `[-half, half]²`, with the points of the area where `gap(x, y)` holds left out. No wall, no
+/// other face: nothing tells the mesher what is in the gap.
+fn sheet_with_gap(half: f32, s: f32, gap: impl Fn(f32, f32) -> bool) -> PointCloud {
+    let mut v = Vec::new();
+    let n = (2.0 * half / s) as i32;
+    for i in 0..=n {
+        for j in 0..=n {
+            let (x, y) = (-half + (i as f32 + 0.6 * hash(i, j, 41)) * s, -half + (j as f32 + 0.6 * hash(i, j, 42)) * s);
+            if x.abs() < half && y.abs() < half && !gap(x, y) {
+                v.push(oriented(Vec3::new(x, y, 0.01 * hash(i, j, 43)), Vec3::Z));
+            }
+        }
+    }
+    PointCloud::from_points(v)
+}
+
+/// How many of the probe corners (a lattice over the area where `gap` holds, at z = 0 and ±0.5)
+/// the field knows (a corner the field knows is meshed over: the gap is bridged there).
+fn known_in_gap(cloud: &PointCloud, config: &SurfaceConfig, gap: impl Fn(f32, f32) -> bool) -> (usize, usize) {
+    with_field(cloud, config, |field| {
+        let (mut known, mut n) = (0, 0);
+        for i in -30..=30 {
+            for j in -30..=30 {
+                let (x, y) = (0.2 * i as f32, 0.2 * j as f32);
+                if !gap(x, y) {
+                    continue;
+                }
+                for z in [0.0f32, 0.5, -0.5] {
+                    n += 1;
+                    known += usize::from(field.eval_corner(Vec3::new(x, y, z)).is_some());
+                }
+            }
+        }
+        (known, n)
+    })
+}
+
+#[test]
+fn sparse_faces_do_not_bridge_gaps_in_a_dense_sheet() {
+    // Two scan fragments 1.2-3.4 mm apart, round holes of 1.5-3 mm and slots of 1.5-2.5 mm in a
+    // dense sheet (pitch 0.5), with no scanned wall: the border points of a gap have half the
+    // neighbours of the rest, which must not make the sheet "sparse" and the gap known. Whatever
+    // the common limit bridges (about 2 mm) is the same with `sparse_faces` off; nothing more.
+    type Gap = Box<dyn Fn(f32, f32) -> bool>;
+    let mut cases: Vec<(String, Gap)> = Vec::new();
+    for w in [1.2f32, 1.6, 2.0, 2.6, 3.4] {
+        cases.push((format!("strip {w} mm"), Box::new(move |x, _| x.abs() < 0.5 * w)));
+    }
+    for r in [0.75f32, 1.0, 1.5] {
+        cases.push((format!("round hole {} mm", 2.0 * r), Box::new(move |x, y| x.hypot(y) < r)));
+    }
+    for w in [1.5f32, 2.5] {
+        cases.push((format!("slot {w} mm"), Box::new(move |x, y| x.abs() < 0.5 * w && y.abs() < 3.0)));
+    }
+    let mut worse = Vec::new();
+    for (name, gap) in cases {
+        let cloud = sheet_with_gap(8.0, 0.5, &gap);
+        let (off, n) = known_in_gap(&cloud, &SurfaceConfig { sparse_faces: false, ..Default::default() }, &gap);
+        let (on, _) = known_in_gap(&cloud, &SurfaceConfig::default(), &gap);
+        eprintln!("{name}: {on} of {n} gap corners known ({off} with sparse_faces off)");
+        if on > off {
+            worse.push(format!("{name}: {on} against {off} of {n}"));
+        }
+    }
+    assert!(worse.is_empty(), "sparse_faces bridges gaps that stay open without it: {worse:?}");
+}
+
+/// The field over six hand-placed points whose limits are set by hand: a corner at the origin,
+/// two points `a`, `b` 1.8 mm away along the surface (beyond the common limit of 1.0 mm, within
+/// their own 2.0 mm) with normals `na`, `nb`, and four that keep the neighbour count up and stay
+/// within the common limit of nothing (limit = common). Whether the field knows the corner.
+fn corner_known_between_two_sparse_points(na: Vec3, nb: Vec3) -> bool {
+    let sparse = |p: Vec3, n: Vec3| (p, n, 1.0f32, n);
+    let dense = |p: Vec3| (p, Vec3::Z, 1.0f32, Vec3::Z);
+    let mut points = vec![sparse(Vec3::new(1.8, 0.0, 0.0), na), sparse(Vec3::new(-1.8, 0.0, 0.0), nb)];
+    points.extend([dense(Vec3::new(0.0, 2.5, 0.1)), dense(Vec3::new(0.0, -2.5, 0.1)), dense(Vec3::new(0.3, 2.6, -0.1)), dense(Vec3::new(0.3, -2.6, -0.1))]);
+    let mut grid = PointGrid::with_tangent_normals(points, 3.0);
+    // Limits by position (the grid sorts its points): 2.0 for the two sparse ones, 1.0 for the rest.
+    grid.tan = grid.p.iter().map(|p| if p.x.abs() > 1.0 && p.y.abs() < 1.0 { 2.0 } else { 1.0 }).collect();
+    let field = Field { grid: &grid, h: 3.0, sigma_r: 1.5, sigma_n: 0.8, iterations: 3, tangential: 1.0, side_vote: 0.7, free_space_test: false, round_convex: false };
+    field.eval_within(Vec3::ZERO, true, usize::MAX, 3.0, None).is_some()
+}
+
+#[test]
+fn two_sparse_points_make_a_corner_known_only_on_one_sheet() {
+    // Finding 3 of the review: points either side of an edge (or on the far side of a curved
+    // surface) have normals that differ a lot, and must not make a corner known together.
+    let (z, x) = (Vec3::Z, Vec3::Y);
+    assert!(corner_known_between_two_sparse_points(z, z), "two sparse points of one sheet");
+    assert!(corner_known_between_two_sparse_points(z, (z + 0.3 * x).normalize()), "17° apart is one sheet");
+    assert!(corner_known_between_two_sparse_points(z, z), "again");
+    assert!(!corner_known_between_two_sparse_points(z, x), "a top and a side face (90° apart)");
+    assert!(!corner_known_between_two_sparse_points(z, (z + x).normalize()), "45° apart");
+}
+
+#[test]
+fn which_corners_are_known_does_not_depend_on_round_convex_edges() {
+    // `round_convex_edges` changes the values of corners (the blended field), not which ones are
+    // known: the tangential test keeps the unsmoothed blended normals (`PointGrid::nt`); the
+    // smoothed copy the setting adds (`PointGrid::nb`) is used by the blended field only. A
+    // corner lattice round the plate with sparse sides (rim, side faces, corners, free space).
+    let cloud = plate_sparse_sides(12.0, 4.0, 0.5, 0.9, Vec3::ZERO);
+    let known = |round: bool| {
+        let config = SurfaceConfig { round_convex_edges: round, sparse_faces: false, ..Default::default() };
+        with_field(&cloud, &config, |field| {
+            let mut set = Vec::new();
+            for i in -22..=22 {
+                for j in -22..=22 {
+                    for k in -12..=6 {
+                        let x = Vec3::new(0.7 * i as f32, 0.7 * j as f32, 0.7 * k as f32);
+                        set.push(field.eval_corner(x).is_some());
+                    }
+                }
+            }
+            set
+        })
+    };
+    let (off, on) = (known(false), known(true));
+    let known_count = off.iter().filter(|k| **k).count();
+    eprintln!("{known_count} of {} corners known without round_convex_edges, {} with", off.len(), on.iter().filter(|k| **k).count());
+    assert!(known_count > 1000);
+    assert!(off == on, "round_convex_edges changes which corners are known");
+}
