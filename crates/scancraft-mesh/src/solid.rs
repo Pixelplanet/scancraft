@@ -38,6 +38,8 @@ pub(crate) mod prep;
 pub mod topo;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) mod tests_openings;
 
 pub use holes::HoleConfig;
 pub use markers::{DetectConfig, FairOutcome, Marker, MarkerConfig, MarkerOutcome, MarkerSource};
@@ -200,6 +202,24 @@ pub struct SolidConfig {
     pub smooth_surface: usize,
     /// Crease-keeping scale of that smoothing (the app's "keep edges" 0.7).
     pub smooth_surface_sigma: f32,
+    /// Put the measured vertices back onto the data after that smoothing: onto the RIMLS surface
+    /// ([`crate::implicit`]) of the cleaned measured samples, with this support radius in point
+    /// spacings (0 = off). The solve's smoothed normal field pulls concave walls into small
+    /// openings (a 1.5 mm hole through a 2 mm plate came out 1.0-1.15 mm wide at mid-thickness,
+    /// 3 mm holes 2.72, screw holes 3.2 -> 2.96) and rounds edges and relief; the data does not.
+    /// The marker fairing runs afterwards and puts the sites onto their fills.
+    pub project_detail: f32,
+    /// Largest move of a vertex by that projection (mm); further moves are left alone (another
+    /// sheet, a gap the solve spanned).
+    pub project_max_mm: f32,
+    /// Width of the band beyond a marker site's cut over which the projection fades in (mm; 0 =
+    /// the sites are not treated apart, the default). Inside the cut the fairing decides either
+    /// way. Without a fade the fairing meets a more accurate ring, and every site scene of the
+    /// synthetic set comes out as good or better (12 scenes: 914 against 870 of 1134 probes with
+    /// a 2 mm fade, which left the R 15 cylinder's sites 0.06-0.10 mm low). The cost: on exact
+    /// data the projected ring and the faired fill meet with up to 1° slope change on a bump or
+    /// a ridge (the fill quadric is not the data there).
+    pub project_site_fade_mm: f32,
     pub completion: bool,
     pub completion_cfg: CompletionConfig,
     /// Fill enclosed holes of a sheet (then complete the opposite face behind them).
@@ -257,6 +277,9 @@ impl Default for SolidConfig {
             rough_layer_ratio: 0.4,
             smooth_surface: 4,
             smooth_surface_sigma: 0.5144,
+            project_detail: 3.0,
+            project_max_mm: 0.5,
+            project_site_fade_mm: 0.0,
             completion: true,
             completion_cfg: CompletionConfig::default(),
             hole_fill: Some(HoleConfig::default()),
@@ -319,6 +342,8 @@ pub struct SolidReport {
     pub sliver_collapses: usize,
     /// Measured vertices projected onto the sharp scans' points.
     pub refined_vertices: usize,
+    /// Measured vertices put back onto the data after the smoothing ([`SolidConfig::project_detail`]).
+    pub projected_vertices: usize,
     pub sites_faired: usize,
     /// (self-intersecting pairs, folded edges) before and after the local repair.
     pub defects_before: (usize, usize),
@@ -440,6 +465,7 @@ impl SolidReport {
         kv(&mut s, "dropped_voids", self.dropped_voids.to_string());
         kv(&mut s, "sliver_collapses", self.sliver_collapses.to_string());
         kv(&mut s, "refined_vertices", self.refined_vertices.to_string());
+        kv(&mut s, "projected_vertices", self.projected_vertices.to_string());
         kv(&mut s, "sites_faired", self.sites_faired.to_string());
         kv(&mut s, "self_intersections_before", self.defects_before.0.to_string());
         kv(&mut s, "folded_edges_before", self.defects_before.1.to_string());
@@ -668,7 +694,7 @@ fn vertex_origins(pos: &[Vec3], samples: &[WorkPoint], radius: f32) -> Vec<Verte
 /// `max_mm`. This removes the grid terracing the narrow normal kernel leaves and brings edges back
 /// towards the data; where normals vary (edges, corners) too few points agree and the vertex stays.
 /// Returns the number of vertices moved.
-fn refine_to_data(pos: &mut [Vec3], vn: &[Vec3], origin: &[VertexOrigin], data: &[WorkPoint], radius: f32, max_mm: f32) -> usize {
+fn refine_to_data(pos: &mut [Vec3], vn: &[Vec3], origin: &[VertexOrigin], data: &[WorkPoint], radius: f32, max_mm: f32, moved: &mut [bool]) -> usize {
     if data.is_empty() {
         return 0;
     }
@@ -719,7 +745,61 @@ fn refine_to_data(pos: &mut [Vec3], vn: &[Vec3], origin: &[VertexOrigin], data: 
         })
         .collect();
     let mut count = 0;
-    for (p, m) in pos.iter_mut().zip(moves) {
+    for ((p, m), flag) in pos.iter_mut().zip(moves).zip(moved.iter_mut()) {
+        if let Some(q) = m {
+            *p = q;
+            *flag = true;
+            count += 1;
+        }
+    }
+    count
+}
+
+/// [`project_to_data`] leaves a vertex where the data round it scatters more than this (RMS, mm).
+const PROJECT_MAX_SCATTER_MM: f32 = 0.1;
+/// Floor of the local noise [`project_to_data`] compares a move with (mm).
+const PROJECT_MIN_NOISE_MM: f32 = 0.005;
+
+/// Moves the measured vertices onto the RIMLS surface of the measured samples where the solve is
+/// off it by more than the data's noise ([`SolidConfig::project_detail`]). Returns the number
+/// moved.
+/// `skip`: vertices left as they are (put onto the sharp scans' points already).
+fn project_to_data(pos: &mut [Vec3], tris: &[[u32; 3]], origin: &[VertexOrigin], pts: &[WorkPoint], sites: &[Marker], skip: &[bool], cfg: &SolidConfig) -> usize {
+    // Measured samples only: marker fill is a guess the fairing puts the sites onto anyway.
+    let data: Vec<(Vec3, Vec3)> = pts.iter().filter(|p| p.kind == PointKind::Measured).map(|p| (p.p, p.n)).collect();
+    // At least the solve's own resolution: a finer surface would follow the noise.
+    let Some(surface) = crate::implicit::DataSurface::new(&data, cfg.project_detail, 2.0 * cfg.cell_mm) else { return 0 };
+    // Round a marker site the move can fade in from the edge of the cut (`project_site_fade_mm`).
+    // A sticker left in the data (a site too rough to cut) is not brought back: its ring is rough
+    // and the scatter test leaves it as the solve smoothed it, for the fairing.
+    let sites: Vec<(Vec3, f32)> = if cfg.project_site_fade_mm > 0.0 { sites.iter().map(|m| (m.center, markers::cut_radius(m, &cfg.markers))).collect() } else { Vec::new() };
+    let vn = vertex_normals(pos, tris);
+    let moved: Vec<Option<Vec3>> = (0..pos.len())
+        .into_par_iter()
+        .map(|i| {
+            if origin[i] != VertexOrigin::Measured || vn[i] == Vec3::ZERO {
+                return None;
+            }
+            let fade = sites.iter().map(|&(c, rc)| ((c.distance(pos[i]) - rc) / cfg.project_site_fade_mm.max(1e-3)).clamp(0.0, 1.0)).fold(1.0f32, f32::min);
+            if fade <= 0.0 {
+                return None;
+            }
+            if skip[i] {
+                return None;
+            }
+            let (q, rms) = surface.project(pos[i], vn[i], 2, cfg.project_max_mm, PROJECT_MAX_SCATTER_MM)?;
+            // Only where the solve is off by more than the data's own noise: a smaller difference
+            // is that noise (following it would put the scanner's grain back on plain areas), a
+            // larger one the solve's bias (0.1-0.25 mm at a bore). The move fades in from one to
+            // two times the local scatter.
+            let noise = rms.max(PROJECT_MIN_NOISE_MM);
+            let sig = ((q.distance(pos[i]) - noise) / noise).clamp(0.0, 1.0);
+            let w = fade * fade * (3.0 - 2.0 * fade) * sig * sig * (3.0 - 2.0 * sig);
+            (w > 0.0).then(|| pos[i] + (q - pos[i]) * w)
+        })
+        .collect();
+    let mut count = 0;
+    for (p, m) in pos.iter_mut().zip(moved) {
         if let Some(q) = m {
             *p = q;
             count += 1;
@@ -868,15 +948,19 @@ pub fn build_solid(input: &[SolidPoint], markers: &[Marker], cfg: &SolidConfig) 
     lap(&mut rep, "extract");
 
     let mut origin = vertex_origins(&pos, &pts, cfg.origin_radius_mm);
+    let mut refined = vec![false; pos.len()];
     if cfg.refine_radius_mm > 0.0 && !cfg.sharp_scans.is_empty() {
         let data: Vec<WorkPoint> =
             pts.iter().filter(|p| p.kind == PointKind::Measured && cfg.sharp_scans.contains(&p.scan)).copied().collect();
         let vn = vertex_normals(&pos, &tris);
-        rep.refined_vertices = refine_to_data(&mut pos, &vn, &origin, &data, cfg.refine_radius_mm, 0.15);
+        rep.refined_vertices = refine_to_data(&mut pos, &vn, &origin, &data, cfg.refine_radius_mm, 0.15, &mut refined);
     }
     if cfg.smooth_surface > 0 {
         let sm = crate::FeatureSmoother { iterations: cfg.smooth_surface, sigma_normal: cfg.smooth_surface_sigma, ..Default::default() };
         sm.smooth_positions(&mut pos, &tris);
+    }
+    if cfg.project_detail > 0.0 && cfg.project_max_mm > 0.0 {
+        rep.projected_vertices = project_to_data(&mut pos, &tris, &origin, &pts, &sites, &refined, cfg);
     }
     let mut outcomes = std::mem::take(&mut rep.marker_outcomes);
     if cfg.markers.fair_mesh && !sites.is_empty() {

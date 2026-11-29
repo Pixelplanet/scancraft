@@ -1238,7 +1238,10 @@ fn make_solid_fills_a_marker_site_with_the_surface_curvature() {
     let mut failed = Vec::new();
     for (name, f, tol, fr_ok) in [("sphere R60", sphere60 as Surface, 0.015f32, (0.9, 1.1)), ("ridge", ridge as Surface, 0.02, (0.9, 1.1)), ("bump", bump as Surface, 0.03, (0.75, 1.25))] {
         let pts = plate_with_sticker(f);
-        let res = build_solid(&pts, &[site_at_origin()], &SolidConfig { cell_mm: 0.4, detect: None, ..Default::default() });
+        // The fill and fairing on their own (the projection onto the data sharpens the mesh round
+        // the site, which this relative kink measure would count against the site:
+        // `tests_openings::projection_onto_the_data_leaves_marker_sites_as_good`).
+        let res = build_solid(&pts, &[site_at_origin()], &SolidConfig { cell_mm: 0.4, detect: None, project_detail: 0.0, ..Default::default() });
         let o = &res.report.marker_outcomes[0];
         assert!(o.fill.starts_with("quadric") && o.fair.as_ref().is_some_and(|f| f.status == "faired"), "{name}: {o:?}");
         let (worst, _) = site_errors(&res.mesh, &f, 0.0, 6.4);
@@ -1252,6 +1255,32 @@ fn make_solid_fills_a_marker_site_with_the_surface_curvature() {
         }
     }
     assert!(failed.is_empty(), "{failed:#?}");
+}
+
+#[test]
+fn projection_onto_the_data_leaves_marker_sites_as_good() {
+    // Make Solid puts its measured vertices back onto the data after the smoothing where the
+    // solve is off it by more than the data's noise (`SolidConfig::project_detail`), up to each
+    // marker site's cut. Round a filled site that must not cost accuracy: the fill inside the cut
+    // and the mesh further out may not get worse than with the projection off, nor the faces
+    // across the cut (where the projected ring meets the faired fill) by more than 1 mrad unless
+    // they stay below the 20 mrad the unprojected mesh has round the sphere's site.
+    for (name, f) in [("sphere R60", sphere60 as Surface), ("ridge", ridge as Surface), ("bump", bump as Surface)] {
+        let pts = plate_with_sticker(f);
+        let run = |project_detail: f32| build_solid(&pts, &[site_at_origin()], &SolidConfig { cell_mm: 0.4, detect: None, project_detail, ..Default::default() });
+        let (off, on) = (run(0.0), run(SolidConfig::default().project_detail));
+        assert!(on.report.projected_vertices > 0 && off.report.projected_vertices == 0, "{name}: projection did not run as set");
+        let (inner_off, _) = site_errors(&off.mesh, &f, 0.0, 6.4);
+        let (inner_on, _) = site_errors(&on.mesh, &f, 0.0, 6.4);
+        let (_, cut_off) = site_errors(&off.mesh, &f, 5.0, 8.0);
+        let (_, cut_on) = site_errors(&on.mesh, &f, 5.0, 8.0);
+        let (_, far_off) = site_errors(&off.mesh, &f, 9.0, 12.0);
+        let (_, far_on) = site_errors(&on.mesh, &f, 9.0, 12.0);
+        eprintln!("{name}: fill worst {inner_off:.4} -> {inner_on:.4} mm; normal error p99 across the cut {cut_off:.1} -> {cut_on:.1} mrad, further out {far_off:.1} -> {far_on:.1}");
+        assert!(inner_on <= inner_off + 0.002, "{name}: fill {inner_off} -> {inner_on} mm");
+        assert!(far_on <= far_off + 0.5, "{name}: faces further out {far_off} -> {far_on} mrad");
+        assert!(cut_on <= cut_off + 1.0 || cut_on < 20.0, "{name}: faces across the cut {cut_off} -> {cut_on} mrad");
+    }
 }
 
 #[test]

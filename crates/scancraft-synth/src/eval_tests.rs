@@ -112,7 +112,7 @@ fn mini_plate() -> Scene {
 
 #[test]
 fn mini_plate_markers_flush_slot_open() {
-    let res = run(&mini_plate(), &RunOptions { align_check: false, solid: true, whole_scene: false, truth_isolation: false });
+    let res = run(&mini_plate(), &RunOptions { align_check: false, solid: true, whole_scene: false, truth_isolation: false, ..Default::default() });
     print(&res);
     assert!(res.error.is_none(), "{:?}", res.error);
     // A plate on its own has no table: isolation keeps everything.
@@ -151,7 +151,7 @@ fn mini_plate_markers_flush_slot_open() {
 /// from its centre.
 #[test]
 fn cut_out_marker_sites_are_filled() {
-    let res = run(&mini_plate(), &RunOptions { align_check: false, solid: true, whole_scene: false, truth_isolation: false });
+    let res = run(&mini_plate(), &RunOptions { align_check: false, solid: true, whole_scene: false, truth_isolation: false, ..Default::default() });
     print(&res);
     assert_eq!(res.passes[0].markers_on_surface, 2, "a listed cut-out marker is dropped");
     for m in &res.evals {
@@ -178,7 +178,7 @@ fn mini_dome() -> Scene {
 
 #[test]
 fn mini_dome_marker_sites_follow_the_curvature() {
-    let res = run(&mini_dome(), &RunOptions { align_check: false, solid: true, whole_scene: false, truth_isolation: false });
+    let res = run(&mini_dome(), &RunOptions { align_check: false, solid: true, whole_scene: false, truth_isolation: false, ..Default::default() });
     print(&res);
     assert!(res.error.is_none(), "{:?}", res.error);
     // Reconstruct: the kept sticker; Make Solid: both sites (the cut-out one by hole filling).
@@ -229,7 +229,7 @@ const MINI_PREP_KEEP_PCT: usize = 99;
 /// resampling thins the strays with everything else).
 #[test]
 fn mini_strays_do_not_get_worse() {
-    let res = run(&mini_strays(), &RunOptions { align_check: false, solid: true, whole_scene: false, truth_isolation: false });
+    let res = run(&mini_strays(), &RunOptions { align_check: false, solid: true, whole_scene: false, truth_isolation: false, ..Default::default() });
     print(&res);
     assert!(res.strays.input > 200, "the scene has strays: {:?}", res.strays);
     assert!(res.strays.after_merge <= res.strays.input, "{:?}", res.strays);
@@ -254,7 +254,7 @@ fn mini_strays_do_not_get_worse() {
 #[test]
 #[ignore = "known failure: laser strays (see the doc comment)"]
 fn known_failure_strays_are_dropped() {
-    let res = run(&mini_strays(), &RunOptions { align_check: false, solid: true, whole_scene: false, truth_isolation: false });
+    let res = run(&mini_strays(), &RunOptions { align_check: false, solid: true, whole_scene: false, truth_isolation: false, ..Default::default() });
     print(&res);
     assert!(res.strays.after_prepare * 20 <= res.strays.after_merge, "Reconstruct's preparation keeps strays: {:?}", res.strays);
     for m in &res.evals {
@@ -319,7 +319,7 @@ fn synth_catalogue() {
     let mut problems = Vec::new();
     for &(name, max_rec, max_solid, min_rec_probes, min_solid_probes) in CATALOGUE_LIMITS.iter().filter(|l| l.0.contains(filter.as_str())) {
         let dir: &Path = &data.join(name);
-        let (res, _, _) = run_scene_dir(dir, &RunOptions { align_check: false, solid: true, whole_scene: false, truth_isolation: true }).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let (res, _, _) = run_scene_dir(dir, &RunOptions { align_check: false, solid: true, whole_scene: false, truth_isolation: true, ..Default::default() }).unwrap_or_else(|e| panic!("{name}: {e}"));
         let rec = res.eval("reconstruct").expect("Reconstruct ran");
         let solid = res.eval("solid").expect("Make Solid ran");
         let fails = |m: &MeshEval| m.features.iter().filter(|f| !f.fails.is_empty()).map(|f| format!("{} ({})", f.id, f.fails.join("; "))).collect::<Vec<_>>();

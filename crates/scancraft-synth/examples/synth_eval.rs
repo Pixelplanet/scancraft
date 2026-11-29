@@ -3,8 +3,13 @@
 //! Reconstruct, Make Solid) and measures both meshes against the truth.
 //!
 //! ```text
-//! cargo run --release -p scancraft-synth --example synth_eval -- <data dir> <out dir> [filter] [--no-align] [--no-solid] [--whole-scene] [--truth-isolation]
+//! cargo run --release -p scancraft-synth --example synth_eval -- <data dir> <out dir> [filter[,filter...]] [--no-align] [--no-solid] [--whole-scene] [--truth-isolation] [--drop-strays] [--fault-free] [--clean-input] [--detail X]
 //! ```
+//!
+//! Not the app (to measure the meshers alone): `--truth-isolation` drops the table and clutter by
+//! the generator's labels, `--drop-strays` also the laser strays, `--fault-free` scans the scene
+//! again in memory without its pass faults (depth bias, offset, pose error), `--clean-input` is
+//! all three; `--detail X` sets Reconstruct's support radius in point spacings (app: 3).
 //!
 //! Each scene runs in a child process of its own (so its peak memory is its own and a crash
 //! does not stop the rest). Per scene `<out>/<scene>/` gets `eval.json` (everything measured),
@@ -22,13 +27,14 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("--one") {
         let (Some(dir), Some(out)) = (args.get(1), args.get(2)) else { std::process::exit(2) };
-        let options = RunOptions { align_check: !args.iter().any(|a| a == "--no-align"), solid: !args.iter().any(|a| a == "--no-solid"), whole_scene: args.iter().any(|a| a == "--whole-scene"), truth_isolation: args.iter().any(|a| a == "--truth-isolation") };
+        let options = RunOptions::from_args(&args);
         one(Path::new(dir), Path::new(out), &options);
         return;
     }
-    let positional: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
+    // `--detail` takes a value.
+    let positional: Vec<&String> = args.iter().enumerate().filter(|(i, a)| !a.starts_with("--") && (*i == 0 || args[*i - 1] != "--detail")).map(|(_, a)| a).collect();
     let (Some(data), Some(out)) = (positional.first(), positional.get(1)) else {
-        eprintln!("usage: synth_eval <data dir> <out dir> [filter] [--no-align] [--no-solid] [--whole-scene] [--truth-isolation]");
+        eprintln!("usage: synth_eval <data dir> <out dir> [filter[,filter...]] [--no-align] [--no-solid] [--whole-scene] [--truth-isolation] [--drop-strays] [--fault-free] [--clean-input] [--detail X]");
         std::process::exit(2);
     };
     let filter = positional.get(2).map(|s| s.as_str()).unwrap_or("");
@@ -43,9 +49,11 @@ fn main() {
             scenes.sort_by_key(|p| names.iter().position(|n| p.file_name().is_some_and(|f| f.to_string_lossy() == *n)).unwrap_or(usize::MAX));
         }
     }
-    let scenes: Vec<PathBuf> = scenes.into_iter().filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().contains(filter))).collect();
+    // Comma-separated: a scene runs when its name contains any of them.
+    let filters: Vec<&str> = filter.split(',').collect();
+    let scenes: Vec<PathBuf> = scenes.into_iter().filter(|p| p.file_name().is_some_and(|n| filters.iter().any(|f| n.to_string_lossy().contains(f)))).collect();
     let exe = std::env::current_exe().expect("own path");
-    let passthrough: Vec<&String> = args.iter().filter(|a| *a == "--no-align" || *a == "--no-solid" || *a == "--whole-scene" || *a == "--truth-isolation").collect();
+    let passthrough = RunOptions::from_args(&args).to_args();
     let mut results = Vec::new();
     for dir in &scenes {
         let name = dir.file_name().unwrap().to_string_lossy().to_string();
