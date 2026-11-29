@@ -688,6 +688,31 @@ order to build in: [architecture/clean-step.md](architecture/clean-step.md) §4.
    desk; a plate part carrying something more than 10 mm tall is taken as a board; the plane's
    position is not on the undo stack; nothing of the tool has been seen on screen yet.
 
+### 2.7 After the overnight jobs of 2026-11-29
+
+Reports: `docs/reports/2026-11-29-{clean-step,mesh-holes,marker-sites,align}.md`.
+
+1. **Reconstruct leaves new tiny holes along convex edges, plate rims and relief edges**
+   (regression of the holes/slots change, medium). Boundary loops (`synth_eval --truth-isolation`):
+   `cup_rim_partial` 34 → 85, `flat_markers` 9 → 15, `relief_fine` 9 → 16, `shell_two_pass`
+   110 → 127. Cause: the narrower 60° normal refit (`implicit.rs`, `REFIT_FACING`), not the
+   free-space test. Restricting the refit to wall points loses the slot widths again. Idea: decide
+   the refit neighbourhood by whether the sheet is bounded on both sides by opposite faces (a bore).
+2. **App still uses the old 3 mm marker rule** (medium): `app_project.rs::markers_on_surface`
+   should call `scancraft_mesh::solid::marker_sites`, otherwise Revo Fused cut-outs stay open.
+3. **Alignment ambiguity is not shown** (medium): `RobustAlignment::{ambiguity, alternatives}`;
+   a half-turned symmetric result looks confident in the Align stage. Above 0.05 mm noise most
+   symmetric plates come out ambiguous.
+4. **Remove Strays' red preview is hidden** (low): the strays sit ~1 mm under the surface.
+5. **Plane Cut toast** (low): "Choose Object" and "Undo" overlap; the toast stays after Undo.
+6. **Facing guard only in the app** (medium): Make Solid / Reconstruct still drop edge points to
+   the unguarded stray test (1 299 part points on `shell_two_pass` pass 2); moving the guard into
+   `drop_behind_strays` (branch `tok/wf`) needs a check on the real lattice strays first.
+7. Smaller open points of the reports: Make Solid caps screw-boss pilots; Make Solid slots
+   ~0.1 mm wide on the vent plate; ridge beside a marker site (`saddle_markers` M4); passes with
+   the object set but no Plane Cut lose Align's table veto; marker cut-out thresholds and the
+   meshers' thresholds are tuned on synthetic data only.
+
 ## 3. Found by the user in the app
 
 ### 3.1 New Project throws away the open project without asking

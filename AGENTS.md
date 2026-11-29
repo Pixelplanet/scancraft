@@ -519,3 +519,23 @@ laser model are not built.
   shown before it undoes. `synth_plane_cut --real <ply>`. New `docs/architecture/clean-step.md`
   (Clean tools, Plane Cut rules, ranked audit proposals), open-issues §2.6. Workspace 594 tests.
   GUI still not opened.
+- 2026-11-29 (agent pool, overnight; integration branch `agent/night-integration`) — Four
+  remote jobs merged, each with its own report in `docs/reports/2026-11-29-*.md`:
+  - **Clean step** (`clean-step.md`): P1 "object set by you" (`PassMeta::object_set`, saved with a
+    surface fingerprint; `mask_for` keeps the whole pass), P0 one red removal preview for every
+    Clean tool (`removal.rs`, `GpuPoint::marked`), P4 Remove Strays per pass (Make Solid's
+    `behind_strays` plus a 30° facing guard, app only), P8 Remove Outliers = Merge's 12 / 3 σ,
+    Downsample warning, Crop Box drawn with face handles. New `--auto` steps `tool:strays`,
+    `strays`, `sor:`, `strayslaser:`, `voxel:`, `cropbox:`, `cropface:`, `resetcleaning`.
+  - **Mesh holes** (`mesh-holes.md`): Make Solid projects vertices back onto the data
+    (`SolidConfig::project_*`); Reconstruct keeps bore walls (`dense_layers`/`wall_sheet`), 60°
+    normal refit, `SurfaceConfig::free_space`. 1.5 mm grille holes 0.52 → 1.40 mm (Reconstruct),
+    1.00 → 1.48 mm (Make Solid). **Regression:** new tiny holes along convex edges and rims in
+    Reconstruct (open-issues §2.7).
+  - **Marker sites** (`marker-sites.md`): `scancraft_mesh::solid::marker_sites` (also cut-outs of
+    Revo's Fused export), curved-sheet windows, conic curvature search. Reconstruct sites passing
+    53 → 96 of 119. The app still uses the old 3 mm rule.
+  - **Alignment** (`align.md`): fine-match conflicts in the score, symmetric alternatives and slide
+    search, `RobustAlignment::{alternatives, ambiguity}`, Check Overlap library
+    (`overlap.rs`). 2 of 7 flipped two-pass scenes fixed, 3 more flagged; the app shows neither.
+  Fix on the way: `--auto` steps with comma arguments. Windows workspace tests 647 passed.

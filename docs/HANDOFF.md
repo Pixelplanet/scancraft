@@ -10,6 +10,18 @@ The public repository starts from one squashed commit; the commit-by-commit hist
 
 ## 1. Where things stand
 
+**Update 2026-11-29 (agent-pool overnight jobs, merged into `main`): Clean step, holes, marker
+sites, alignment.** Four reports in [reports/](reports/): [Clean step](reports/2026-11-29-clean-step.md)
+(an object chosen in Clean is final; every Clean tool shows what it deletes in red; Remove Strays
+per pass; Remove Outliers uses Merge's 12 / 3 σ; Crop Box drawn with handles),
+[holes and slots](reports/2026-11-29-mesh-holes.md) (both meshers keep small holes and slots open at
+their width; Reconstruct now leaves small new holes along convex edges and rims, open-issues §2.7),
+[marker sites](reports/2026-11-29-marker-sites.md) (halo sites on curved parts and Revo Fused
+cut-outs filled; the app still has to call `marker_sites`), [alignment](reports/2026-11-29-align.md)
+(symmetric parts: alternatives and an ambiguity flag the app does not show yet; Check Overlap
+library). Nothing of it has been seen on screen or run on the real Revo scans. Follow-ups:
+open-issues §2.7.
+
 **Update 2026-11-28, evening (branch `agent/clean-plane`, not merged): Plane Cut in the Clean
 stage, reviewed.** Remove Plane is replaced by **Plane Cut**: a plane that starts on the table found
 in the shown passes (`scancraft_fusion::find_table`), shown with what it deletes in red, moved with
