@@ -123,3 +123,12 @@ one marker-rule effect (cut-outs of Revo's Fused export now count) is measured i
   points: untested on a real GPU); if it shows up, a per-layer "has marks" flag would skip layers
   without any.
 * The lift of 3 mm is a constant; strays further behind the surface than that stay hidden.
+
+## Review fixes
+
+1. Isolate Object's red table bled through thin parts - confirmed (plate 4 mm: ribs and relief were buried under a solid red slab). The see-through lift is now off by default (`SceneFrame::removal_see_through_mm = 0`, marks pass skipped) and only Remove Strays asks for it (2 mm, `REMOVAL_SEE_THROUGH_MM`). Isolate Object, auto-isolation, Crop, Downsample and Outliers draw the plain tint with normal depth (Outliers decided: its points are isolated, not hidden behind a surface).
+2. An alternative placement could show Good - confirmed. `alignment::placement_verdict(quality, check, index)` caps index > 0 at Fair; used by the card and the status line, which now says "an alternative, not a confident result".
+3. Shader tests - confirmed weak. Added a CPU mirror of the marked-vertex lift (lifted depth nearer than plain) and `marks_pass_wanted` tests for the switch. Also fixed the existing shader-source test failing on CRLF checkouts.
+4. Nits: (a) layers without marked points are skipped in the marks pass (`PointSlot::has_marks`, set on upload); (b) `toast_button_width` removed, `kit::button_width` is shared; (c) `marker_use` key includes `radius_mm`.
+5. Screenshot nits: (a) the cause was `kit::button` sizing its face with `button_padding` (4 px) while painting into a `space_8` inset, so every kit button was 8 px too narrow; fixed in `button_width`. (b) One scheme: "Placement 2 of 8 . 75 %" / "1 of 8 . best" in card and status. (c) A placement from the symmetry search shows "Found by: Symmetry search" with a tooltip instead of "Runs 0 of 6 agree".
+

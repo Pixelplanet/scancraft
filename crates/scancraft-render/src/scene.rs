@@ -760,7 +760,8 @@ mod tests {
         assert!(stages.contains(&("fs_points", naga::ShaderStage::Fragment)));
         // It reads the removal switch, the mark and the lift: the uniform struct must still have
         // the fields the Rust side fills (a renamed or dropped one fails the shader test above).
-        let src = include_str!("scene.wgsl");
+        let src = include_str!("scene.wgsl").replace("\r\n", "\n");
+        let src = src.as_str();
         let marked = &src[src.find("fn vs_points_marked").unwrap()..];
         let marked = &marked[..marked.find("\n}\n").unwrap()];
         for needed in ["u.cut_style.w", "p.normal.w", "u.ramp.w", "u.cut_colour"] {
