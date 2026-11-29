@@ -166,6 +166,8 @@ impl SceneResult {
 /// Meshes and clouds of a run, in the part frame.
 pub struct Outputs {
     pub merged: PointCloud,
+    /// Reconstruct's input after the prepare step (what the mesher itself sees).
+    pub prepared: PointCloud,
     pub reconstruct: Mesh,
     pub solid: Option<Mesh>,
 }
@@ -334,7 +336,7 @@ pub fn run_scene(truth: &Truth, passes: &[PassData], reference: &Mesh, import: S
     sampler.mark();
     res.peak_mb = crate::memory::peak_working_set_mb().map(|m| m.round());
     res.seconds = t_all.elapsed().as_secs_f64();
-    (res, Some(Outputs { merged, reconstruct: rec.mesh, solid }))
+    (res, Some(Outputs { merged, prepared: rec.prepared, reconstruct: rec.mesh, solid }))
 }
 
 /// Imports a generated scene folder and runs it.
