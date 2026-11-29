@@ -698,7 +698,12 @@ day: `2026-11-29-app-followups.md`, `2026-11-29-mesh-edge-holes.md`.
    68 loops (was 34 before the holes change: sparse rim top, corners within noise above it) and
    `shell_two_pass` 113 (110). Thin convex features are slightly rounder (thin_fins fin-1 edge
    distance 0.256 → 0.393 mm; `round_convex_edges: false` restores the old field). Thresholds tuned
-   on synthetic data only; not run on the real Revo scans yet.
+   on synthetic data only. On the three real Revo scans (app path, part only): loops 139 → 124,
+   rim pinholes 60 → 47, surfaces, markers and run time unchanged; openings split up along the
+   sparsely scanned edge near x 114 / y 95 (6 → 16 loops); convex edges 0.01-0.03 mm rounder (up to
+   0.6 mm at a few rim and rib spots); boss B recess 0.57 → 0.47 mm (raw 2.1 mm). The app's
+   Reconstruct shows lattice relief 0.040 / 0.174 mm (std / p99) where `mesh_project` gives 0.004
+   (already before; isolated, sparser merge).
 2. ~~App still uses the old 3 mm marker rule~~ — done (app follow-ups).
 3. ~~Alignment ambiguity is not shown~~ — done for Align Pass. Align All cannot show it per pass:
    `scancraft_align::GraphEdge` carries no ambiguity yet.
