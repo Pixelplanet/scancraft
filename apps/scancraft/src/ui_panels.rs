@@ -1589,9 +1589,28 @@ fn align_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
             if c.reverse.contradicted() {
                 kit::status_line(ui, "Seen from the other pass this fit contradicts what was measured.", t.error);
             }
+            if let Some(a) = c.ambiguity {
+                // The headline says what is wrong; the tooltip what to do about it.
+                let rival_rms = if a.rival.quality.rmse_mm.is_finite() { format!(", RMS {:.2} mm", a.rival.quality.rmse_mm) } else { String::new() };
+                let tip = format!(
+                    "The part looks the same from more than one side (a plate, a box, a repeated pattern), so the best placement is a guess between them. \
+                     The strongest rival is {:.0}° and {:.0} mm away{rival_rms}. Step through the placements and check each in the view. \
+                     Markers or a table cue (a pass scanned on the same table) decide it; Point Pairs places the pass by hand.",
+                    a.agreement.rotation_deg, a.agreement.offset_mm
+                );
+                ui.scope(|ui| kit::status_line(ui, &format!("Ambiguous · another placement fits almost as well ({:.0} %)", a.ratio * 100.0), t.warning)).response.on_hover_text(tip);
+            }
             if !c.object_only {
                 kit::note(ui, "Aligned with the whole scene (table included).");
             }
+        }
+        let mut step = false;
+        if preview.placements.len() > 1 {
+            let shown = &preview.placements[preview.shown.min(preview.placements.len() - 1)];
+            let n = preview.placements.len() - 1;
+            let which = if preview.shown == 0 { format!("Best of {} placements", n + 1) } else { format!("Alternative {} of {n} · {:.0} %", preview.shown, shown.score_ratio * 100.0) };
+            kit::row(ui, "Placement", |ui| kit::value_text(ui, &which, false)).on_hover_text(format!("{}: {}. The percentage is its score over the best placement's.", if preview.shown == 0 { "Best placement" } else { "Alternative" }, alignment::placement_how(shown.symmetry)));
+            step = kit::wide_button(ui, "Next Placement", Button::Normal, true).on_hover_text("Show the next placement the search found; after the last the best one is shown again. Accept takes the one shown.").clicked();
         }
         ui.add_space(t.space_4);
         match verdict {
@@ -1612,6 +1631,9 @@ fn align_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                     "Little overlap, it puts surface where the scanner saw through, below the table or through the other surface.",
                 );
             }
+        }
+        if step {
+            app.next_placement();
         }
         return;
     }

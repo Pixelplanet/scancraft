@@ -685,17 +685,13 @@ impl ScanCraftApp {
             };
             match scancraft_align::align_robust(&source, &target, &scancraft_align::RobustConfig::default()) {
                 Ok(r) => {
-                    let check = AlignCheck {
-                        reverse: r.best.reverse,
-                        agreement: r.agreement,
-                        consistent: r.consistent,
-                        runs: r.candidates.len(),
-                        agreeing: r.agreeing,
-                        object_only: !whole_scene,
+                    let placements = alignment::placements(&r, &source.points, !whole_scene);
+                    let (alignment, check) = (placements[0].alignment, placements[0].check);
+                    let how = match check.ambiguity {
+                        Some(a) => format!("Found a placement for {name} in {:.1} s, but another fits almost as well ({:.0} %) · step through the placements, check each, then Accept", t0.elapsed().as_secs_f32(), a.ratio * 100.0),
+                        None => format!("Found a placement for {name} in {:.1} s · check it, then Accept", t0.elapsed().as_secs_f32()),
                     };
-                    let alignment = Alignment { transform: r.transform(), quality: r.best.alignment.quality };
-                    let message = format!("Found a placement for {name} in {:.1} s · check it, then Accept", t0.elapsed().as_secs_f32());
-                    JobResult::Aligned { pass: id, method: AlignMethod::Auto, alignment, check: Some(check), message }
+                    JobResult::Aligned { pass: id, method: AlignMethod::Auto, alignment, check: Some(check), placements, message: how }
                 }
                 Err(e) => JobResult::Failed(format!("Could not align {name}: {e}. Try point pairs.")),
             }
@@ -887,21 +883,28 @@ impl ScanCraftApp {
                 Err(e) => return JobResult::Failed(e),
             };
             match scancraft_align::align_point_pairs(&source, &target, &pairs, fine) {
-                Ok(alignment) => JobResult::Aligned { pass: id, method: AlignMethod::PointPairs, alignment, check: None, message: format!("Placed {name} from {} point pairs · check it, then Accept", pairs.len()) },
+                Ok(alignment) => JobResult::Aligned { pass: id, method: AlignMethod::PointPairs, alignment, check: None, placements: Vec::new(), message: format!("Placed {name} from {} point pairs · check it, then Accept", pairs.len()) },
                 Err(e) => JobResult::Failed(format!("Could not align {name}: {e}")),
             }
         });
     }
 
-    pub(super) fn show_preview(&mut self, pass: u32, method: AlignMethod, alignment: Alignment, check: Option<AlignCheck>, message: String) {
+    /// `pass` moved by the project <- pass `transform`, in its colour, as a preview layer.
+    fn placed_layer(&mut self, pass: u32, transform: &Transform) -> Option<CloudLayer> {
         let g = self.preview_generation();
         let colour = self.pass_colour(pass);
-        let Some(p) = self.passes.iter().find(|p| p.id == pass) else { return };
-        let delta = scancraft_align::compose(&alignment.transform, &p.meta.transform.inverse());
-        let cloud = PointCloud::from_points(project::place(p.layer.cloud.points.clone(), &delta));
-        let mut layer = CloudLayer::new(cloud, g);
+        let p = self.passes.iter().find(|p| p.id == pass)?;
+        let delta = scancraft_align::compose(transform, &p.meta.transform.inverse());
+        let mut layer = CloudLayer::new(PointCloud::from_points(project::place(p.layer.cloud.points.clone(), &delta)), g);
         layer.gpu = Arc::new(tinted_points(&layer.cloud, colour));
-        self.align_preview = Some(AlignPreview { pass, method, alignment, check, layer });
+        Some(layer)
+    }
+
+    pub(super) fn show_preview(&mut self, pass: u32, method: AlignMethod, alignment: Alignment, check: Option<AlignCheck>, placements: Vec<AlignOption>, message: String) {
+        let Some(layer) = self.placed_layer(pass, &alignment.transform) else { return };
+        // Stepping needs somewhere to step to.
+        let placements = if placements.len() > 1 { placements } else { Vec::new() };
+        self.align_preview = Some(AlignPreview { pass, method, alignment, check, placements, shown: 0, layer });
         self.picking = None;
         if matches!(self.tool, Some(Tool::PointPairs(_))) {
             self.tool = None;
@@ -912,6 +915,31 @@ impl ScanCraftApp {
             _ => Tone::Warning,
         };
         self.say(tone, message);
+    }
+
+    /// Shows placement `index` of the proposed alignment (wrapping round); Accept then takes it.
+    pub fn show_placement(&mut self, index: usize) {
+        let Some(preview) = self.align_preview.as_ref().filter(|p| p.placements.len() > 1) else { return };
+        let (pass, index) = (preview.pass, index % preview.placements.len());
+        let (n, placement) = (preview.placements.len(), preview.placements[index]);
+        let Some(layer) = self.placed_layer(pass, &placement.alignment.transform) else { return };
+        let verdict = alignment::checked_verdict(&placement.alignment.quality, Some(&placement.check));
+        if let Some(p) = self.align_preview.as_mut() {
+            p.alignment = placement.alignment;
+            p.check = Some(placement.check);
+            p.shown = index;
+            p.layer = layer;
+        }
+        let tone = if verdict == scancraft_align::Verdict::Good { Tone::Success } else { Tone::Warning };
+        let which = if index == 0 { "the best placement".to_string() } else { format!("alternative {index}") };
+        self.say(tone, format!("Placement {} of {n}: {which} ({:.0} % of the best fit's score; {}) · check it, then Accept", index + 1, placement.score_ratio * 100.0, alignment::placement_how(placement.symmetry)));
+    }
+
+    /// The next placement of the proposed alignment, after the last the best again.
+    pub fn next_placement(&mut self) {
+        if let Some(shown) = self.align_preview.as_ref().map(|p| p.shown) {
+            self.show_placement(shown + 1);
+        }
     }
 
     pub fn accept_preview(&mut self) {
