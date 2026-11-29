@@ -101,7 +101,7 @@ fn main() {
                         println!("      truth refined: err {rr:.3} deg {rt:.3} mm, score {:.3}, {:?}", t.quality.score(), t.quality);
                     }
                     if list {
-                        for c in &r.candidates {
+                        for c in r.candidates.iter().chain(&r.alternatives) {
                             let (cr, ct) = err(&c.alignment.transform);
                             println!("      voxel {:>5.2} rev {:5} score {:.3} {:>9} err {cr:7.3} deg {ct:8.3} mm  conflict {:.3}/{:.3} {:?} ov {:.3} rmse {:.3}", c.voxel_mm, c.reversed, c.score(), c.verdict().label(), c.fine.conflict, c.reverse_fine.conflict, c.symmetry, c.alignment.quality.overlap, c.alignment.quality.rmse_mm);
                         }

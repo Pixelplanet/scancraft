@@ -689,6 +689,56 @@ mod tests {
         }
     }
 
+    /// A flat sheet 60 x 60 mm at about 4 points per mm2 with 0.4 mm discs at `bumps`.
+    fn sheet(bumps: &[(f32, f32)], seed: u64) -> Vec<Oriented> {
+        let mut rng = crate::cloud::Rng::new(seed);
+        (0..14_400)
+            .map(|_| {
+                let (x, y) = (rng.unit() * 60.0, rng.unit() * 60.0);
+                let proud = bumps.iter().any(|&(bx, by)| (x - bx).hypot(y - by) < 5.0);
+                (Vec3::new(x, y, if proud { 0.4 } else { 0.0 } + 0.02 * rng.normal()), Vec3::Z)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn fine_match_counts_stickers_on_bare_surface_as_conflicts() {
+        let bumps = [(15.0, 15.0), (40.0, 20.0), (25.0, 45.0)];
+        let target = sheet(&bumps, 1);
+        let index = Index::new(target.iter().map(|p| p.0).collect());
+        let same = fine_match(&sheet(&bumps, 2), &target, &index, &Transform::default(), 1.5);
+        // The same sheet with its stickers elsewhere: they land on bare surface and vice versa.
+        let moved = fine_match(&sheet(&[(30.0, 10.0), (10.0, 40.0), (45.0, 45.0)], 3), &target, &index, &Transform::default(), 1.5);
+        eprintln!("same {same:?}\nmoved stickers {moved:?}");
+        assert!(same.conflict < 0.01 && same.factor() > 0.95, "{same:?}");
+        // Six discs of 78 mm2 each are 13 % of the sheet; every pair of a sticker over bare surface
+        // (or the reverse) disagrees by 0.4 mm.
+        assert!(moved.conflict > 0.08 && moved.factor() < 0.4, "{moved:?}");
+        // Their plain RMS stays small: the overlap and rmse alone would not tell them apart.
+        let plain = |m: &FineMatch| m.noise_mm;
+        assert!(plain(&moved) < 0.06, "{moved:?}");
+    }
+
+    #[test]
+    fn a_shared_tolerance_makes_a_looser_fit_show_its_conflicts() {
+        let target = sheet(&[], 4);
+        let index = Index::new(target.iter().map(|p| p.0).collect());
+        let tight = fine_match(&sheet(&[], 5), &target, &index, &Transform::default(), 1.5);
+        // 0.3 mm of noise on every point: its own tolerance (three noise levels) widens with it.
+        let mut rng = crate::cloud::Rng::new(6);
+        let rough: Vec<Oriented> = sheet(&[], 7).into_iter().map(|(p, n)| (p + Vec3::Z * 0.25 * rng.normal(), n)).collect();
+        let loose = fine_match(&rough, &target, &index, &Transform::default(), 1.5);
+        eprintln!("tight {tight:?}\nloose {loose:?}");
+        assert!(loose.conflict < 0.05, "judged by its own noise it conflicts with little: {loose:?}");
+        let shared = FineMatch::shared_tolerance([&tight, &loose].into_iter());
+        assert!(shared < loose.tolerance_mm, "shared {shared}, own {}", loose.tolerance_mm);
+        let (t, l) = (tight.at(shared), loose.at(shared));
+        assert!(t.conflict < 0.01 && l.conflict > 0.3, "{t:?} {l:?}");
+        assert!(l.factor() < 0.1 && t.factor() > 0.95);
+        // Too few pairs: no verdict either way.
+        assert_eq!(FineMatch { pairs: 20, conflict: 0.9, ..FineMatch::NONE }.factor(), 1.0);
+    }
+
     #[test]
     fn plane_moves_with_its_frame() {
         let plane = Plane::through(Vec3::new(1.0, 2.0, 3.0), Vec3::new(0.0, 0.0, 2.0));

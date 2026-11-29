@@ -47,7 +47,9 @@ const SLIDE_TOLERANCE_MM: f32 = 0.12;
 /// Local maxima of the slide search handed on per starting pose.
 const SLIDE_KEEP: usize = 3;
 /// Largest shift the slide search tries, in cells, along each direction.
-const SLIDE_MAX_CELLS: i32 = 160;
+const SLIDE_MAX_CELLS: i32 = 120;
+/// Cells of the moved map compared per shift (an even subset when it has more).
+const SLIDE_CELL_BUDGET: usize = 3000;
 
 /// A height map over the dominant surface: the mean height along the normal per cell.
 struct HeightMap {
@@ -115,7 +117,7 @@ pub fn slide_search(src: &[Oriented], tgt: &[Oriented], start: &Transform, n1: V
     };
     let (tb, mb) = (bounds(&target), bounds(&moved));
     let extent = (tb.1 - tb.0).max(tb.3 - tb.2).max(mb.1 - mb.0).max(mb.3 - mb.2);
-    let cell = (extent / 250.0).max(1.0);
+    let cell = (extent / 120.0).max(1.0);
     let raster = |pts: &[Vec3], b: (f32, f32, f32, f32)| {
         let mut map = HeightMap::new(cell, b.0, b.2, ((b.1 - b.0) / cell) as usize + 1, ((b.3 - b.2) / cell) as usize + 1);
         for p in pts {
@@ -124,7 +126,8 @@ pub fn slide_search(src: &[Oriented], tgt: &[Oriented], start: &Transform, n1: V
         map
     };
     let (tmap, mmap) = (raster(&target, tb), raster(&moved, mb));
-    let cells = mmap.cells();
+    let all_cells = mmap.cells();
+    let cells: Vec<(i32, i32, f32)> = all_cells.iter().step_by((all_cells.len() / SLIDE_CELL_BUDGET).max(1)).copied().collect();
     if cells.len() < 100 {
         return Vec::new();
     }
@@ -289,6 +292,37 @@ mod tests {
         // A flip turns the plate over: its normal now points down.
         let (flip, _) = alts.iter().find(|a| matches!(a.1, Symmetry::Flip { .. })).unwrap();
         assert!((flip.rotation * Vec3::Z).z < -0.99);
+    }
+
+    /// A flat sheet with 0.4 mm discs, `keep` choosing the part in x.
+    fn sheet(keep: impl Fn(f32) -> bool, seed: u64) -> Vec<Oriented> {
+        const DISCS: [(f32, f32); 5] = [(-30.0, 15.0), (-8.0, -20.0), (6.0, 12.0), (24.0, -10.0), (35.0, 25.0)];
+        let mut rng = crate::cloud::Rng::new(seed);
+        (0..40_000)
+            .filter_map(|_| {
+                let (x, y) = (-50.0 + rng.unit() * 100.0, -40.0 + rng.unit() * 80.0);
+                let proud = DISCS.iter().any(|&(dx, dy)| (x - dx).hypot(y - dy) < 5.0);
+                keep(x).then(|| (Vec3::new(x, y, if proud { 0.4 } else { 0.0 } + 0.02 * rng.normal()), Vec3::Z))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_slide_search_finds_where_the_stickers_agree() {
+        // Two halves of a sheet that overlap over 40 mm; the second is placed 25 mm and 8 mm off.
+        let left = sheet(|x| x <= 20.0, 1);
+        let right = sheet(|x| x >= -20.0, 2);
+        let start = rigid(Quat::IDENTITY, Vec3::new(-25.0, 8.0, 0.0));
+        let found = slide_search(&right, &left, &start, Vec3::Z);
+        assert!(!found.is_empty());
+        let off = |t: &Transform| t.translation.truncate().length();
+        eprintln!("{:?}", found.iter().map(off).collect::<Vec<_>>());
+        // The best one puts the sheet back (translation about zero).
+        assert!(off(&found[0]) < 1.5, "best slide leaves {} mm", off(&found[0]));
+        assert!(found[0].translation.z.abs() < 0.1, "{}", found[0].translation.z);
+        // The plain overlap alone (no stickers) would not fix it: a bare sheet gives no peak
+        // better than the others, and the result of a search is never more than the budget.
+        assert!(found.len() <= SLIDE_KEEP);
     }
 
     #[test]

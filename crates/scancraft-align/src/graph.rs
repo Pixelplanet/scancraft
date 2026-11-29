@@ -369,7 +369,7 @@ mod tests {
         assert_eq!(good.verdict(), Verdict::Good);
         let best = crate::global::Candidate { alignment: crate::Alignment { transform: Transform::default(), quality: good }, reverse: good, voxel_mm: 4.0, reversed: false, fine: crate::quality::FineMatch::NONE, reverse_fine: crate::quality::FineMatch::NONE, symmetry: None };
         // What align_robust returns when only one direction was run.
-        let found = || Ok(RobustAlignment { best, candidates: vec![best], agreement: None, consistent: false, agreeing: 1, ambiguity: None });
+        let found = || Ok(RobustAlignment { best, candidates: vec![best], alternatives: Vec::new(), agreement: None, consistent: false, agreeing: 1, ambiguity: None });
         let one_way = GraphConfig { robust: RobustConfig { both_directions: false, ..Default::default() }, ..Default::default() };
         assert_eq!(GraphEdge::new(0, 1, found(), &one_way).state, EdgeState::Kept);
         // Both directions run and the other one found nothing: not confirmed.

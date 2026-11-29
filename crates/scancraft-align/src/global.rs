@@ -183,16 +183,20 @@ impl Candidate {
 /// The result of [`align_robust`].
 #[derive(Debug, Clone)]
 pub struct RobustAlignment {
-    /// The best candidate (= `candidates[0]`).
+    /// The best result of `candidates` and `alternatives` together: `candidates[0]`, or the first
+    /// of `alternatives` when a symmetric alternative scores better than every feature result.
     pub best: Candidate,
-    /// Every run's result, best first (non-Poor before Poor, then by [`Candidate::score`]).
+    /// Every feature run's result, best first (non-Poor before Poor, then by [`Candidate::score`]).
     pub candidates: Vec<Candidate>,
+    /// The symmetric alternatives of the best feature result that do not contradict the data
+    /// ([`crate::symmetry`]), each forward and once the other way round, best first.
+    pub alternatives: Vec<Candidate>,
     /// The best candidate against the closest one found in the other direction; `None` when no
     /// run in the other direction succeeded.
     pub agreement: Option<Agreement>,
     /// `agreement` is within the configured limits: aligning either way gives the same fit.
     pub consistent: bool,
-    /// Candidates (the best one included) within the limits of the best one.
+    /// Feature results (`candidates`) within the limits of the best one.
     pub agreeing: usize,
     /// Another placement that explains the data nearly as well, when there is one: the best
     /// result is then a guess between them, however good it looks. `None`: the best result is
@@ -298,12 +302,23 @@ pub fn align_robust(source: &PassCloud, target: &PassCloud, config: &RobustConfi
         let target_plane = PlaneTarget::new(tgt.iter().map(|p| p.0).collect(), tgt.iter().map(|p| p.1).collect());
         let gates = [3.0 * grid, 2.0 * grid, 1.2 * grid];
         let proposals = alternates(&src, &tgt, &tgt_index, &candidates[0].alignment.transform, qconfig.gate_mm);
-        let extra: Vec<Candidate> = proposals
+        let source_plane = PlaneTarget::new(src.iter().map(|p| p.0).collect(), src.iter().map(|p| p.1).collect());
+        // The refinement of each proposal needs far fewer points than the scoring.
+        let thin = |pts: &[Oriented]| -> Vec<Oriented> { pts.iter().step_by((pts.len() / 12_000).max(1)).copied().collect() };
+        let (src_thin, tgt_thin) = (thin(&src), thin(&tgt));
+        // A proposal that leaves (almost) nothing of the moved pass near the target is not refined.
+        let near_sq = (4.0 * grid).powi(2);
+        let probe_pts: Vec<Vec3> = src_thin.iter().step_by((src_thin.len() / 1500).max(1)).map(|p| p.0).collect();
+        let refined: Vec<(Transform, Symmetry)> = proposals
             .par_iter()
+            .filter(|(start, _)| {
+                let m = start.to_mat4();
+                let near = probe_pts.iter().filter(|p| tgt_index.nearest(m.transform_point3(**p)).is_some_and(|(d, _)| d <= near_sq)).count();
+                near as f32 >= 0.05 * probe_pts.len() as f32
+            })
             .map(|&(start, what)| {
-                let r = align(&src, &target_plane, start, &gates, 8);
-                let transform = if r.inliers > 0 { r.pose } else { start };
-                (transform, what)
+                let r = align(&src_thin, &target_plane, start, &gates, 8);
+                (if r.inliers > 0 { r.pose } else { start }, what)
             })
             .collect::<Vec<_>>()
             .into_iter()
@@ -313,27 +328,38 @@ pub fn align_robust(source: &PassCloud, target: &PassCloud, config: &RobustConfi
                     kept.push((t, what));
                 }
                 kept
-            })
-            .par_iter()
-            .map(|&(transform, what)| {
-                let forward = evaluate_sampled(&src, &tgt, &tgt_index, source, target, &transform, qconfig);
-                let reverse = evaluate_sampled(&tgt, &src, &src_index, target, source, &transform.inverse(), qconfig);
-                let fine = fine_match(&src, &tgt, &tgt_index, &transform, qconfig.gate_mm);
-                let reverse_fine = fine_match(&tgt, &src, &src_index, &transform.inverse(), qconfig.gate_mm);
-                Candidate { alignment: Alignment { transform, quality: forward }, reverse, voxel_mm: grid, reversed: false, fine, reverse_fine, symmetry: Some(what) }
-            })
-            .collect();
+            });
+        let evaluate = |transform: Transform, what: Symmetry, reversed: bool| -> Candidate {
+            let forward = evaluate_sampled(&src, &tgt, &tgt_index, source, target, &transform, qconfig);
+            let reverse = evaluate_sampled(&tgt, &src, &src_index, target, source, &transform.inverse(), qconfig);
+            let fine = fine_match(&src, &tgt, &tgt_index, &transform, qconfig.gate_mm);
+            let reverse_fine = fine_match(&tgt, &src, &src_index, &transform.inverse(), qconfig.gate_mm);
+            Candidate { alignment: Alignment { transform, quality: forward }, reverse, voxel_mm: grid, reversed, fine, reverse_fine, symmetry: Some(what) }
+        };
         // Alternatives that contradict the data are of no interest.
-        candidates.extend(extra.into_iter().filter(|c| c.verdict() != Verdict::Poor));
+        let forward: Vec<Candidate> = refined.par_iter().map(|&(t, what)| evaluate(t, what, false)).filter(|c| c.verdict() != Verdict::Poor).collect();
+        // Each survivor once more the other way round (target moved onto the source, then
+        // inverted), so that it can be checked the way feature results are.
+        let twins: Vec<Candidate> = forward
+            .par_iter()
+            .map(|c| {
+                let back = align(&tgt_thin, &source_plane, c.alignment.transform.inverse(), &gates, 8);
+                let twin = if back.inliers > 0 { back.pose.inverse() } else { c.alignment.transform };
+                evaluate(twin, c.symmetry.unwrap_or(Symmetry::Slide), true)
+            })
+            .filter(|c| c.verdict() != Verdict::Poor)
+            .collect();
+        let extra: Vec<Candidate> = forward.into_iter().chain(twins).collect();
+        candidates.extend(extra);
         settle(&mut candidates);
     }
 
     let best = candidates[0];
     let probe = crate::probe(&src, 2000);
     let agreement_with = |c: &Candidate| Agreement::between(&best.alignment.transform, &c.alignment.transform, &probe);
-    let agreement = candidates.iter().filter(|c| c.symmetry.is_none() && c.reversed != best.reversed).map(agreement_with).min_by(|a, b| a.offset_mm.total_cmp(&b.offset_mm));
+    let agreement = candidates.iter().filter(|c| c.reversed != best.reversed).map(agreement_with).min_by(|a, b| a.offset_mm.total_cmp(&b.offset_mm));
     let within = |a: &Agreement| a.within(config.max_rotation_deg, config.max_offset_mm);
-    let agreeing = candidates.iter().filter(|c| within(&agreement_with(c))).count();
+    let agreeing = candidates.iter().filter(|c| c.symmetry.is_none() && within(&agreement_with(c))).count();
     let consistent = agreement.as_ref().is_some_and(within);
     // The strongest rival: a distinct pose of a result that is not Poor.
     let ambiguity = if config.symmetry {
@@ -348,7 +374,8 @@ pub fn align_robust(source: &PassCloud, target: &PassCloud, config: &RobustConfi
         None
     };
     log::debug!("robust alignment: {} results, best {:?} (voxel {:.2}, reversed {}), agreement {agreement:?}", candidates.len(), best.verdict(), best.voxel_mm, best.reversed);
-    Ok(RobustAlignment { best, candidates, agreement, consistent, agreeing, ambiguity })
+    let (alternatives, candidates): (Vec<Candidate>, Vec<Candidate>) = candidates.into_iter().partition(|c| c.symmetry.is_some());
+    Ok(RobustAlignment { best, candidates, alternatives, agreement, consistent, agreeing, ambiguity })
 }
 
 /// RANSAC over feature correspondences; returns the best distinct hypotheses, best first.
@@ -500,7 +527,7 @@ mod tests {
         eprintln!("robust: {:?}, agreement {:?}, {} agreeing", t0.elapsed(), found.agreement, found.agreeing);
         let (rot, disp) = errors(&found.transform(), &truth, &b.points.iter().map(|p| p.0).collect::<Vec<_>>());
         assert!(rot < 0.3 && disp < 0.6, "rot {rot:.3} deg, disp {disp:.3} mm");
-        assert_eq!(found.candidates.iter().filter(|c| c.symmetry.is_none()).count(), 6);
+        assert_eq!(found.candidates.len(), 6);
         assert!(found.consistent && found.agreeing >= 4, "{:?}, {} agreeing", found.agreement, found.agreeing);
         assert_eq!(found.verdict(), crate::Verdict::Good);
         // Ranked: scores fall along the list (within one verdict class).
