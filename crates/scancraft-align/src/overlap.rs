@@ -64,7 +64,7 @@ pub struct OverlapConfig {
 
 impl Default for OverlapConfig {
     fn default() -> Self {
-        OverlapConfig { sample_mm: 0.5, gate_mm: 1.0, min_normal_cos: 0.9, min_neighbours: 3, group_deg: 25.0, min_group_samples: 200, damping: 1e-3, refine_gain: 0.2 }
+        OverlapConfig { sample_mm: 0.5, gate_mm: 1.0, min_normal_cos: 0.9, min_neighbours: 3, group_deg: 25.0, min_group_samples: 200, damping: 1e-2, refine_gain: 0.2 }
     }
 }
 
@@ -268,6 +268,9 @@ fn tangents(n: Vec3) -> [Vec3; 2] {
     [e1, n.cross(e1)]
 }
 
+/// RMS width below which an overlap strip gives no slope across it, mm.
+const THIN_STRIP_MM: f32 = 3.0;
+
 /// Plane fit `value = shift + gu * u + gv * v` over `(u, v, value)`, Huber-weighted. Returns
 /// (shift, gu, gv, robust rms).
 fn fit_plane(samples: &[(f32, f32, f32)]) -> Option<(f32, f32, f32, f32)> {
@@ -312,31 +315,46 @@ fn face_group(samples: &[Sample], members: &[usize], pass: usize, config: &Overl
         return None;
     }
     let centre = members.iter().map(|&i| samples[i].pos).sum::<Vec3>() / members.len() as f32;
-    let tangent = tangents(normal);
+    let mut tangent = tangents(normal);
+    // A narrow strip (the 4 mm edge of a plate) cannot give a slope across its width: its
+    // principal directions decide, and the slope across a strip thinner than
+    // `THIN_STRIP_MM` (RMS) is taken as zero.
+    let coords: Vec<(f32, f32)> = members.iter().map(|&i| (samples[i].pos - centre).dot(tangent[0])).zip(members.iter().map(|&i| (samples[i].pos - centre).dot(tangent[1]))).collect();
+    let (suu, svv, suv) = coords.iter().fold((0.0f32, 0.0f32, 0.0f32), |(a, b, c), &(u, v)| (a + u * u, b + v * v, c + u * v));
+    let n = coords.len() as f32;
+    let (suu, svv, suv) = (suu / n, svv / n, suv / n);
+    let angle = 0.5 * (2.0 * suv).atan2(suu - svv);
+    let major = tangent[0] * angle.cos() + tangent[1] * angle.sin();
+    tangent = [major, normal.cross(major)];
+    let half = 0.5 * (suu + svv);
+    let spread = (0.25 * (suu - svv) * (suu - svv) + suv * suv).sqrt();
+    let (sigma_major, sigma_minor) = ((half + spread).max(0.0).sqrt(), (half - spread).max(0.0).sqrt());
+    let strip = sigma_minor < THIN_STRIP_MM;
     let rows: Vec<(f32, f32, f32)> = members
         .iter()
         .map(|&i| {
             let d = samples[i].pos - centre;
-            (d.dot(tangent[0]), d.dot(tangent[1]), pass_over_against(&samples[i], pass))
+            (d.dot(tangent[0]), if strip { 0.0 } else { d.dot(tangent[1]) }, pass_over_against(&samples[i], pass))
         })
         .collect();
     let (shift, gu, gv, rms) = fit_plane(&rows)?;
+    let (gu, gv) = (gu, if strip { 0.0 } else { gv });
     let mut values: Vec<f32> = rows.iter().map(|r| r.2).collect();
     let med = median(&mut values);
-    let spread = mad_sigma(&values, med);
-    let extent = (rows.iter().map(|r| r.0 * r.0 + r.1 * r.1).sum::<f32>() / rows.len() as f32).sqrt();
+    let spread_mm = mad_sigma(&values, med);
+    let extent = (sigma_major * sigma_major + sigma_minor * sigma_minor).sqrt();
     let g = tangent[0] * gu + tangent[1] * gv;
     let tilt = g.length().atan();
     let tilt_axis = if g.length() > 1e-9 { (g.cross(normal) / g.length()).normalize_or_zero() } else { Vec3::ZERO };
     // Samples are correlated over about a gate: count one per gate area.
     let n_eff = (members.len() as f32 * (config.sample_mm / config.gate_mm).powi(2)).max(4.0);
-    let tilt_sigma = (rms / (extent.max(1e-3) * n_eff.sqrt())).atan();
+    let tilt_sigma = (rms / (sigma_major.max(1e-3) * n_eff.sqrt())).atan();
     Some(FaceGroup {
         normal,
         centre,
         samples: members.len(),
         median_mm: med,
-        spread_mm: spread,
+        spread_mm,
         shift_mm: shift,
         gradient: [gu, gv],
         tangent,
@@ -705,6 +723,29 @@ mod tests {
         // The tilt axis lies in the plane, across the slope (about y).
         assert!(g.tilt_axis.dot(Vec3::Z).abs() < 0.02 && g.tilt_axis.dot(Vec3::Y).abs() > 0.99, "axis {}", g.tilt_axis);
         assert!(g.rms_mm < 0.03, "rms {}", g.rms_mm);
+    }
+
+    #[test]
+    fn a_narrow_strip_gives_no_slope_across_its_width() {
+        // The 4 mm edge of a plate: a vertical wall 60 mm long, 4 mm tall, facing +y, with a 0.1 mm
+        // depth step along its height in pass B (a rounded edge), none along its length.
+        let wall = |x0: f32, x1: f32, seed: u64, step: f32| -> Vec<Oriented> {
+            let mut rng = Rng::new(seed);
+            (0..((x1 - x0) * 4.0 * 4.0) as usize)
+                .map(|_| {
+                    let (x, z) = (x0 + rng.unit() * (x1 - x0), -4.0 * rng.unit());
+                    (Vec3::new(x, step * (z / 4.0), z), Vec3::Y)
+                })
+                .collect()
+        };
+        let a = wall(-60.0, 20.0, 21, 0.0);
+        let b = wall(-20.0, 60.0, 22, 0.1);
+        let report = check_overlap(&[pass(&a, Transform::default(), true), pass(&b, Transform::default(), false)], &OverlapConfig::default());
+        let g = &report.pair(0, 1).expect("the walls overlap").groups[0];
+        eprintln!("{g:?}");
+        // Along the strip there is no slope; across it (1 deg of tilt on 4 mm would be 0.07 mm) none is claimed.
+        assert!(g.tilt_deg < 0.05, "tilt {} deg on a strip", g.tilt_deg);
+        assert!(g.extent_mm > 10.0 && g.samples > 500, "{g:?}");
     }
 
     #[test]
