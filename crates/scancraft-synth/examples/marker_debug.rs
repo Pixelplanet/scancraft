@@ -34,7 +34,9 @@ fn main() {
     let markers = app::listed_markers(&placed);
     println!("{} merged points, {} listed markers kept of {}", merged.len(), markers.len(), passes.iter().map(|p| p.markers.len()).sum::<usize>());
     let cfg = scancraft_mesh::PrepareConfig::default();
-    let (_, rep) = scancraft_mesh::prepare_points(&merged, &markers, &cfg);
+    let (prepared, rep) = scancraft_mesh::prepare_points(&merged, &markers, &cfg);
+    // The fill points are the last ones of the prepared cloud (no point had an unusable normal).
+    let fills: Vec<Vec3> = prepared.points[prepared.len() - rep.marker_fill_points..].iter().map(|p| Vec3::from(p.position)).collect();
     for (s, o) in rep.marker_sites.iter().zip(&rep.marker_outcomes) {
         if !s.id.contains(filter) {
             continue;
@@ -50,6 +52,11 @@ fn main() {
             o.annulus_rms_mm,
             o.fill
         );
+        let dev = |lo: f32, hi: f32| {
+            let d: Vec<f64> = fills.iter().filter(|p| (p.distance(s.center)) >= lo && p.distance(s.center) < hi).map(|p| truth.part.sdf(p.as_dvec3())).collect();
+            if d.is_empty() { "-".to_string() } else { format!("{:+.3} (max {:.3}, n {})", d.iter().sum::<f64>() / d.len() as f64, d.iter().fold(0f64, |m, x| m.max(x.abs())), d.len()) }
+        };
+        println!("               fill dev from truth: r<2 {} | 2-5 {} | 5-cut {}", dev(0.0, 2.0), dev(2.0, 5.0), dev(5.0, 12.0));
         // radial occupancy of the merged cloud round the site (points within 1.5 mm of its plane)
         let c = s.center;
         let n = s.normal;

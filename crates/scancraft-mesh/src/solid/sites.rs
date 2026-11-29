@@ -172,7 +172,7 @@ pub fn cutout_normal(m: &ListedMarker, around: &[(Vec3, Vec3)]) -> Option<Vec3> 
         return None;
     }
     // No wall round the rim (a bore through a plate, a boss): in the band just outside the hole's
-    // edge, points facing across the sheet's normal are few (the far face of a wall faces away
+    // edge, points facing across the sheet's normal towards the axis are few (the far face of a wall faces away
     // from it and is not one).
     let (mut wall, mut band) = (0u32, 0u32);
     for (p, pn) in around {
@@ -181,7 +181,9 @@ pub fn cutout_normal(m: &ListedMarker, around: &[(Vec3, Vec3)]) -> Option<Vec3> 
         let s = (((d.dot(ev).atan2(d.dot(eu)) + std::f32::consts::PI) / (std::f32::consts::TAU / CUTOUT_SECTORS as f32)) as usize).min(CUTOUT_SECTORS - 1);
         if covered[s] && r >= radii[s][1] - 1.0 && r < radii[s][1] + 1.5 {
             band += 1;
-            if pn.dot(n).abs() < 0.5 {
+            // A bore's wall faces the axis; the end face of a plate beyond the hole faces away.
+            let radial = (d - n * d.dot(n)).normalize_or_zero();
+            if pn.dot(n).abs() < 0.5 && pn.dot(radial) < -0.3 {
                 wall += 1;
             }
         }
@@ -297,8 +299,14 @@ mod tests {
 
     #[test]
     fn a_cutout_near_the_end_of_the_sheet_is_a_site() {
-        // The sheet ends 8 mm from the centre on one side: 10 or more of 16 directions remain.
-        let pts: Vec<_> = plate(5.5, 14.0).into_iter().filter(|(p, _)| p.x < 8.0).collect();
+        // The sheet ends 8 mm from the centre on one side (10 or more of 16 directions remain);
+        // its end face stands there, facing away from the hole.
+        let mut pts: Vec<_> = plate(5.5, 14.0).into_iter().filter(|(p, _)| p.x < 8.0).collect();
+        for j in -30..=30 {
+            for d in 0..8 {
+                pts.push((Vec3::new(8.0, j as f32 * 0.4, -0.4 * d as f32), Vec3::X));
+            }
+        }
         assert!(marker_sites(&[listed(Some(Vec3::Z), Some(3.0))], pts.into_iter())[0].is_some());
     }
 }

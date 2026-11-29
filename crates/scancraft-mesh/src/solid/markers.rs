@@ -622,6 +622,17 @@ const SHEET_MIN_RADIUS_MM: f32 = 5.8;
 /// R 15 tilts 56° by 12.5 mm.
 const SHEET_MIN_FACING: f32 = 0.35;
 
+/// Largest |height| of a fitted sheet within [`SHEET_TRUST_MM`] of the site (mm).
+fn sag_within_trust(q: &Quadric) -> f64 {
+    (0..24)
+        .flat_map(|k| (1..=8).map(move |j| (k, j)))
+        .map(|(k, j)| {
+            let (a, r) = (k as f64 * std::f64::consts::TAU / 24.0, j as f64 * SHEET_TRUST_MM / 8.0);
+            q.eval(r * a.cos(), r * a.sin()).abs()
+        })
+        .fold(0.0, f64::max)
+}
+
 impl Sheet {
     const FLAT: Sheet = Sheet(None);
 
@@ -662,7 +673,7 @@ impl Sheet {
         // An empty halo leaves few points near the site: the first window reaches out until it has some.
         let first = [9.0f32, 13.0, SHEET_REACH_MM].into_iter().find(|&r| all.iter().filter(|s| s.3 <= r && s.2.abs() < 3.5).count() >= 40);
         let Some(first) = first else { return Sheet::FLAT };
-        for (reach, tol) in [(first, 3.5f64), (first.max(11.0), 1.0), (first.max(13.0), 0.8), (first.max(15.0), 0.7), (SHEET_REACH_MM, 0.6)] {
+        for (step_no, (reach, tol)) in [(first, 3.5f64), (first.max(11.0), 1.0), (first.max(13.0), 0.8), (first.max(15.0), 0.7), (SHEET_REACH_MM, 0.6)].into_iter().enumerate() {
             let sel: Vec<(f64, f64, f64)> = all
                 .iter()
                 .filter(|s| s.3 <= reach && (s.2 - q.map_or(0.0, |q| q.eval(s.0, s.1))).abs() < tol)
@@ -677,20 +688,16 @@ impl Sheet {
             if rms > 0.25 || (kept as f64) < 0.5 * sel.len() as f64 {
                 return Sheet::FLAT;
             }
-            if std::env::var_os("SHEET_DEBUG").is_some() {
-                eprintln!("sheet {:?} stage reach {reach} tol {tol}: {} samples, rms {rms:.4}, kept {kept}, conic {:?}, quad {:?}", f.c, sel.len(), conic.map(|c| (c.0[0], c.0[3], c.0[5], c.0[10])), (fit.0[0], fit.0[3], fit.0[5]));
+            let cur = conic.unwrap_or(fit);
+            // A sheet that is plane to within the limit after the second window is the plane (the
+            // later windows only refine a curve).
+            if step_no == 1 && sag_within_trust(&cur) < 0.5 * SHEET_MIN_SAG_MM {
+                return Sheet::FLAT;
             }
-            q = Some(conic.unwrap_or(fit));
+            q = Some(cur);
         }
         let q = q.expect("the steps ran");
-        // Flat enough (also guards against a runaway extrapolation): the plane.
-        let worst = (0..24)
-            .flat_map(|k| (1..=8).map(move |j| (k, j)))
-            .map(|(k, j)| {
-                let (a, r) = (k as f64 * std::f64::consts::TAU / 24.0, j as f64 * SHEET_TRUST_MM / 8.0);
-                q.eval(r * a.cos(), r * a.sin()).abs()
-            })
-            .fold(0.0, f64::max);
+        let worst = sag_within_trust(&q);
         if worst < SHEET_MIN_SAG_MM || worst > 12.0 || !worst.is_finite() {
             return Sheet::FLAT;
         }
@@ -852,7 +859,14 @@ pub(crate) fn cut_and_fill(pts: &mut Vec<WorkPoint>, markers: &[Marker], prm: &M
         .zip(frames.par_iter())
         .zip(cuts.par_iter())
         .zip(sheets.par_iter())
-        .map(|(((m, f), cut), sh)| site_fit(m, f, sh, cut.len(), pts, &pos, &grid, &in_cut, prm))
+        .map(|(((m, f), cut), sh)| {
+            // A cut-out (Revo's Fused export) has nothing of a sticker in it: no cut point within 4.5 mm.
+            let cutout = !cut.iter().any(|&i| {
+                let (u, v, _) = f.local(pts[i as usize].p);
+                u * u + v * v < CUTOUT_CORE_MM * CUTOUT_CORE_MM
+            });
+            site_fit(m, f, sh, cut.len(), cutout, pts, &pos, &grid, &in_cut, prm)
+        })
         .collect();
 
     // A site not covered all round lies at a rim or an edge, and its cut can reach over the surface
@@ -993,6 +1007,12 @@ fn site_cut(f: &SiteFrame, sheet: &Sheet, pts: &[WorkPoint], pos: &[Vec3], grid:
     cut
 }
 
+/// A site with no cut point within this of its centre (mm) is a cut-out (Revo's Fused export cuts
+/// 5.5 mm), not a sticker.
+const CUTOUT_CORE_MM: f32 = 4.5;
+/// A cut-out whose annulus RMS exceeds this many times `fit_rms_max_mm` is not filled.
+const CUTOUT_ROUGH_FACTOR: f64 = 1.2;
+
 /// Directions (sectors of the annulus) a partly covered site's patch is limited to.
 const FINE_SECTORS: usize = 24;
 
@@ -1042,6 +1062,7 @@ fn site_fit(
     f: &SiteFrame,
     sheet: &Sheet,
     cut_points: usize,
+    cutout: bool,
     pts: &[WorkPoint],
     pos: &[Vec3],
     grid: &PointGrid,
@@ -1117,6 +1138,15 @@ fn site_fit(
     out.annulus_rms_mm = rms as f32;
     if rms > prm.fill_rms_limit_mm as f64 {
         return unfillable(out, format!("annulus RMS {:.3} mm", rms));
+    }
+    // A cut-out whose ring is far from a plain sheet (a crease or a rib within the ring, a thin ring
+    // of points): the fit extrapolated over the hole can be wrong by a millimetre (1.4 mm on a ball
+    // next to its base plate), and there is no sticker to remove, so the hole is left to the solve
+    // and the hole filler, which carry the ring in.
+    if cutout && rms > CUTOUT_ROUGH_FACTOR * prm.fit_rms_max_mm as f64 {
+        out.fill = format!("implicit: cut-out with a rough ring ({:.3} mm)", rms);
+        out.cut_points = 0;
+        return done(out, None, false);
     }
     out.fill = match (rms > prm.fit_rms_max_mm as f64, sectors < 8) {
         (false, false) => "quadric".into(),
