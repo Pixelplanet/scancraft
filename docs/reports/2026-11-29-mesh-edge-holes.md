@@ -215,5 +215,6 @@ cargo run --release -p scancraft-synth --example synth_loops -- $HOME/synth $HOM
 # where a mesh's boundary comes from (cells with an unknown corner, and why)
 SCANCRAFT_PREPARED=$HOME/eval/final/flat_markers/prepared.ply SCANCRAFT_DIAG_OUT=cells.csv \
   cargo test --release -p scancraft-mesh --lib boundary_cells_diagnostic -- --ignored --nocapture
-cargo test --release -p scancraft-mesh -p scancraft-synth
+cargo test --release -p scancraft-mesh -p scancraft-synth   # mesh 111 passed / 3 ignored
+cargo test --release --workspace                            # 649 passed, 0 failed, 21 ignored
 ```
