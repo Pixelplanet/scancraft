@@ -165,10 +165,17 @@ Make Solid 175.8 -> 214.8 s (the coarse sheet and the curvature search; flat sit
    guarded further; the Make Solid detector (`detect_at`) has its own `bore_wall` rule.
 10. *Runtime* (both): measured, +47 % Reconstruct, +22 % Make Solid on the synthetic scenes; not
     optimised further.
-11. *Tests that only fail to compile on old code* (regression review): `the_coarse_sheet_follows_a_ball...`
-    is a unit test of new code; the behaviour tests are `a_sticker_on_a_15_mm_ball_is_filled_on_the_sphere`,
-    `cut_out_marker_sites_are_filled`, `the_conic_fit_is_exact_on_a_wide_ring_of_a_ball`, see the
-    result file for the old-code runs.
+11. *Tests that cannot fail on old code* (regression review): checked by copying the behaviour tests into a
+    worktree of the base commit and running them there:
+
+    | Test | Old code |
+    | --- | --- |
+    | `eval_tests::cut_out_marker_sites_are_filled` (un-ignored) | fails (`OLD_THREE_MM_RULE=1`, and the old app rule) |
+    | `an_empty_halo_on_a_curved_sheet_is_filled_to_its_edge` | **fails** (0 fill points in the halo) |
+    | `the_conic_fit_is_exact_on_a_wide_ring_of_a_ball` | **fails** (worst 0.041 mm at the ring to 11 mm; 0.30 mm at 13 mm before the golden-section step) |
+    | `a_sticker_without_its_dot_and_a_rough_ring_is_still_cut` | fails in its second half (a cut-out with a rough ring was filled) |
+    | `a_sticker_on_a_15_mm_ball_is_filled_on_the_sphere` | **passes** on old code: a guard against the wide-ring conic failure when the cut widens, not a discriminating test |
+    | `solid::sites::tests::*`, `the_coarse_sheet_follows_a_ball...` | new API, do not exist on old code |
 
 ## Rerun
 

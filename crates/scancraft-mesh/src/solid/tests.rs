@@ -1827,3 +1827,45 @@ fn a_sticker_without_its_dot_and_a_rough_ring_is_still_cut() {
     let o = &res.outcomes[0];
     assert!(o.fill.starts_with("implicit: cut-out"), "{o:?}");
 }
+
+#[test]
+fn an_empty_halo_on_a_curved_sheet_is_filled_to_its_edge() {
+    // Sphere R 60, a sticker (0.4 mm proud disc) with the scan empty from 6.5 to 11.5 mm round it
+    // (3 % of the points kept): the reference ring of the halo test lies 1.0-1.7 mm off the tangent
+    // plane at 12.5-15.5 mm, outside the old 1.5 mm window, so the cut was never widened over the
+    // halo and the mesher was left to bridge it.
+    let axis = dir(25.0, 40.0);
+    let r = 60.0f32;
+    let spacing = 0.5f32;
+    let n = (4.0 * PI * r * r / (spacing * spacing)) as usize;
+    let golden = PI * (3.0 - 5f32.sqrt());
+    let mut pts = Vec::new();
+    for i in 0..n {
+        let y = 1.0 - 2.0 * (i as f32 + 0.5) / n as f32;
+        let rad = (1.0 - y * y).sqrt();
+        let th = golden * i as f32;
+        let d = Vec3::new(rad * th.cos(), y, rad * th.sin());
+        let arc = d.angle_between(axis) * r;
+        if arc > 40.0 {
+            continue;
+        }
+        if arc > 6.5 && arc < 11.5 && i % 33 != 0 {
+            continue;
+        }
+        let lift = if arc < 4.3 { 0.4 } else if arc < 5.6 { 0.4 * (5.6 - arc) / 1.3 } else { 0.0 };
+        pts.push(SolidPoint { position: d * (r + lift), normal: d, scan: 1 });
+    }
+    let m = Marker { id: "M".into(), center: axis * r, normal: axis, scan: Some(1), source: MarkerSource::List, radius_mm: 3.0, score: 0.0 };
+    let res = remove_markers(&pts, &[m], &MarkerConfig::default(), None);
+    let o = &res.outcomes[0];
+    assert!(o.fill.starts_with("quadric"), "{o:?}");
+    let in_halo = |p: &Vec3| {
+        let arc = p.normalize().angle_between(axis) * r;
+        arc > 7.0 && arc < 10.5
+    };
+    let fill: Vec<Vec3> = res.samples.iter().filter(|s| s.kind == PointKind::MarkerFill).map(|s| s.position).collect();
+    let halo = fill.iter().filter(|p| in_halo(p)).count();
+    assert!(halo > 300, "the fill reaches only {halo} points into the halo ({o:?})");
+    let worst = fill.iter().map(|p| (p.length() - r).abs()).fold(0f32, f32::max);
+    assert!(worst < 0.03, "the fill leaves the sphere by {worst} mm");
+}
