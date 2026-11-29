@@ -4317,7 +4317,7 @@ mod tests {
     }
 
     #[test]
-    fn align_all_of_two_halves_of_a_bare_plate_flags_the_pass_and_does_not_call_it_good() {
+    fn align_all_of_two_halves_of_a_bare_plate_flags_the_pass_steps_to_its_rival_and_accept_takes_it() {
         let mut app = app_with_two_bare_plate_halves();
         app.align_all();
         wait_for_jobs(&mut app, Duration::from_secs(120));
@@ -4335,8 +4335,25 @@ mod tests {
         assert_ne!(p.shown_verdict(), Some(Verdict::Good), "{:?}", p.quality);
         assert_ne!(app.tone, Tone::Success, "{}", app.status);
         assert!(app.status.contains("another placement fits almost as well"), "{}", app.status);
-        // Accepting keeps the warning.
+        // The pair's rival can be stepped to: the pass moves, nothing measured it there, Accept takes it.
+        let measured = p.pose.unwrap();
+        assert!(p.rival.is_some(), "the flagged pair offers its rival: {p:?}");
+        let first_point = |app: &ScanCraftApp| app.poses_preview.as_ref().unwrap().layers.iter().find(|(id, _)| *id == 2).unwrap().1.cloud.points[0].position;
+        let shown_before = first_point(&app);
+        app.switch_align_all_placement(2);
+        let (rival_pose, ratio) = {
+            let crate::app::Proposal::AlignAll(o) = &app.poses_preview.as_ref().unwrap().proposal else { unreachable!() };
+            let p = o.moved().next().unwrap();
+            assert!(p.rival.unwrap().chosen && p.moved_from_measured() && p.shown_verdict().is_none());
+            (p.pose.unwrap(), p.rival.unwrap().ratio)
+        };
+        assert!(rival_pose.rotation.angle_between(measured.rotation) > 0.5 || (rival_pose.translation - measured.translation).length() > 2.0, "the rival is another placement");
+        assert_ne!(first_point(&app), shown_before, "the preview moved");
+        assert!(app.status.contains("placement 2 of 2") && app.status.contains(&format!("{:.0} %", ratio * 100.0)), "{}", app.status);
+        assert_eq!(app.tone, Tone::Warning);
+        // Accepting takes the placement shown and keeps the warning.
         app.accept_poses();
+        assert!((app.passes[1].meta.transform.translation - rival_pose.translation).length() < 1e-4);
         assert_ne!(app.tone, Tone::Success, "{}", app.status);
         assert!(app.status.contains("another placement fits almost as well for"), "{}", app.status);
     }
@@ -4393,37 +4410,6 @@ mod tests {
         assert_eq!(back.iter().map(|m| m.0).collect::<Vec<_>>(), vec![2, 3]);
         assert_eq!(outcome.placements.iter().map(|p| p.pose).collect::<Vec<_>>(), before);
         assert!(outcome.placements.iter().all(|p| !p.moved_from_measured()));
-    }
-
-    #[test]
-    fn align_all_of_two_halves_of_a_bare_plate_steps_to_the_rival_and_accept_takes_it() {
-        let mut app = app_with_two_bare_plate_halves();
-        app.align_all();
-        wait_for_jobs(&mut app, Duration::from_secs(120));
-        let measured = {
-            let preview = app.poses_preview.as_ref().unwrap_or_else(|| panic!("no proposal: {}", app.status));
-            let crate::app::Proposal::AlignAll(o) = &preview.proposal else { panic!("not an Align All proposal") };
-            let p = o.moved().next().expect("pass 2 is placed");
-            assert!(p.rival.is_some(), "the flagged pair offers its rival: {p:?}");
-            p.pose.unwrap()
-        };
-        let first_point = |app: &ScanCraftApp| app.poses_preview.as_ref().unwrap().layers.iter().find(|(id, _)| *id == 2).unwrap().1.cloud.points[0].position;
-        let shown_before = first_point(&app);
-        app.switch_align_all_placement(2);
-        let (rival_pose, ratio) = {
-            let crate::app::Proposal::AlignAll(o) = &app.poses_preview.as_ref().unwrap().proposal else { unreachable!() };
-            let p = o.moved().next().unwrap();
-            assert!(p.rival.unwrap().chosen && p.moved_from_measured() && p.shown_verdict().is_none());
-            (p.pose.unwrap(), p.rival.unwrap().ratio)
-        };
-        assert!(rival_pose.rotation.angle_between(measured.rotation) > 0.5 || (rival_pose.translation - measured.translation).length() > 2.0, "the rival is another placement");
-        assert_ne!(first_point(&app), shown_before, "the preview moved");
-        assert!(app.status.contains("placement 2 of 2") && app.status.contains(&format!("{:.0} %", ratio * 100.0)), "{}", app.status);
-        assert_eq!(app.tone, Tone::Warning);
-        // Accept takes the placement shown.
-        app.accept_poses();
-        assert!((app.passes[1].meta.transform.translation - rival_pose.translation).length() < 1e-4);
-        assert!(app.status.contains("another placement fits almost as well"), "{}", app.status);
     }
 
     #[test]
