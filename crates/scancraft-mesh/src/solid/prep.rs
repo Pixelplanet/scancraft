@@ -262,9 +262,9 @@ impl ThicknessMap {
 
 /// A point [`drop_behind_strays`] takes for a stray is kept when the plane of its own layer
 /// ([`layer_normal`]) stands more than this many degrees across the sheet in front of it (cosine
-/// below). On the Revo scans 90 % of S3's real strays (the laser lattice) face that sheet within 20
-/// degrees this way, and 93 % of the surface points the unguarded test takes stand beyond 20
-/// (20-60 degrees); edge points of the synthetic scenes stand at 70-90 degrees.
+/// below). On the Revo scans 96 % of S3's real strays (the laser lattice) stay flagged this way and
+/// 89 % of the surface points the unguarded test takes there are kept (they stand 20-60 degrees
+/// across); edge points of the synthetic scenes stand at 70-90 degrees.
 pub const STRAY_FACING_DEG: f32 = 20.0;
 
 /// Drops laser-line strays behind a surface (cross-line laser scans): lines of points about a
@@ -381,12 +381,12 @@ pub(super) fn drop_behind_strays_facing(pts: &mut Vec<WorkPoint>, radius: f32, m
 
 /// The plane of the layer through `p` with the sheet in front of it (direction `f`)
 /// left out: the smallest principal axis of the points of its scan within `radius` that lie no
-/// more than 0.3 mm in front of it along `f`. `None` with fewer than 5 such points (the guard then
-/// takes no part). Not the stored normal: on the Revo scans (S3's laser lattice; strays and surface
+/// more than 0.3 mm in front of it along `f`. `None` with fewer than 5 such points or a layer
+/// that is a line rather than a sheet ([`LAYER_MIN_SPREAD_MM`]); the guard then takes no part. Not the stored normal: on the Revo scans (S3's laser lattice; strays and surface
 /// told apart by the other scans, S2 covering the lattice area cleanly) the stored normals of the
 /// strays stand anywhere from 0 to 90 degrees across `f` (47 % beyond 30), the layer normals of
-/// 90 % of them within 20; the surface points the test takes stand 20-60 degrees across with the
-/// layer normal (93 % beyond 20). Measured in `E:/Claude/eval/stray-guard` (not in the repository).
+/// most of them within 20; the surface points the test takes stand 20-60 degrees across with the
+/// layer normal. Measured in `E:/Claude/eval/stray-guard` (not in the repository).
 fn layer_normal(p: &WorkPoint, f: Vec3, pts: &[WorkPoint], pos: &[Vec3], grid: &PointGrid, radius: f32) -> Option<Vec3> {
     let (mut s, mut ss, mut k) = (Vec3::ZERO, glam::Mat3::ZERO, 0usize);
     grid.for_each_within(pos, p.p, radius, |j, _| {
@@ -406,8 +406,20 @@ fn layer_normal(p: &WorkPoint, f: Vec3, pts: &[WorkPoint], pos: &[Vec3], grid: &
     }
     let m = s / k as f32;
     let cov = ss * (1.0 / k as f32) - glam::Mat3::from_cols(m * m.x, m * m.y, m * m.z);
-    Some(crate::normals::compute_normal_from_covariance(cov))
+    let n = crate::normals::compute_normal_from_covariance(cov);
+    // A plane needs a layer that spreads both ways: across a line (a thin stray line, or one the
+    // earlier clean-up thinned) the smallest axis turns anywhere about the line.
+    let (u, v) = n.any_orthonormal_pair();
+    let (a, b, c) = (u.dot(cov * u), u.dot(cov * v), v.dot(cov * v));
+    let mid = 0.5 * (a + c) - (0.25 * (a - c) * (a - c) + b * b).sqrt();
+    (mid >= LAYER_MIN_SPREAD_MM * LAYER_MIN_SPREAD_MM).then_some(n)
 }
+
+/// [`layer_normal`] gives a plane only when its layer spreads at least this far (mm, standard
+/// deviation) along its second axis: a band about 1 mm wide or more. On S3 of the Revo scans this
+/// lets the guard keep 4 % of the strays instead of 11 % (thin lines), and 89 % of the surface
+/// points instead of 94 %.
+const LAYER_MIN_SPREAD_MM: f32 = 0.3;
 
 /// [`drop_behind_strays`] for callers outside the crate (the Clean stage's Remove Strays): the
 /// oriented points of one scan in, per point whether it is a laser stray out. The same test with
