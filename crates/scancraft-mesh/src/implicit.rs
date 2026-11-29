@@ -21,8 +21,8 @@
 //!    1.5 spacings, or 1.5 local pitches between the points of a sparsely scanned face). Corners
 //!    further than `h` from every point but beside the surface get a wider kernel: left
 //!    unknown they would punch holes into steps and relief. Past a convex edge a corner is
-//!    outside when the field over the sharp normals, the field over the blended ones or the face
-//!    beyond the edge says so (no lip of the denser face's plane with an open end).
+//!    outside when the field over the sharp normals or the one over the blended normals says so
+//!    (no lip of the denser face's plane with an open end).
 //! 4. Marching cubes on the known cells, welded by grid edge.
 //! 5. Every vertex is projected onto the implicit surface along its gradient, which removes the
 //!    cell-sized faceting of marching cubes; the vertex normal is the field gradient there.
@@ -67,11 +67,10 @@ pub struct SurfaceConfig {
     /// side face past a convex edge) is outside ([`Field::free_space`]). Without it the sheet's
     /// surface is extrapolated across every opening narrower than about the support radius.
     pub free_space: bool,
-    /// Close convex edges: a grid corner is outside when the field over the sharp normals, the
-    /// field over the blended normals ([`Field::rounded`]) or the face beyond the edge
-    /// ([`Field::past_convex_edge`]) says so. Without it a face beside a sparsely scanned side face
-    /// is continued past the edge and the mesh gets pinholes along plate rims, box edges and the
-    /// tops of thin walls.
+    /// Close convex edges: a grid corner is outside when the field over the sharp normals or the
+    /// field over the blended normals says so ([`Field::rounded`]). Without it a face beside a
+    /// sparsely scanned side face is continued past the edge and the mesh gets pinholes along
+    /// plate rims, box edges and the tops of thin walls.
     pub round_convex_edges: bool,
     /// Mesh sparsely sampled faces: a corner further from the points along their tangent planes
     /// than the common limit (1.5 spacings) is still known where it lies within 1.5 local pitches
@@ -185,9 +184,8 @@ struct Field<'a> {
     /// ([`Field::free_space`]).
     free_space_test: bool,
     /// At corners, take the larger of the field over the sharp normals and the field over the
-    /// blended ones ([`PointGrid::nt`], [`Field::rounded`]), and check corners right past a convex
-    /// edge against the face beyond it ([`Field::past_convex_edge`]). Vertices are still projected
-    /// onto the field over the sharp normals, which keeps the edges sharp.
+    /// blended ones ([`PointGrid::nt`], [`Field::rounded`]). Vertices are still projected onto the
+    /// field over the sharp normals, which keeps the edges sharp.
     round_convex: bool,
 }
 
@@ -259,9 +257,7 @@ impl<'a> Field<'a> {
         if fr >= 0.0 || !self.free_space_test {
             return Some((fr, gr));
         }
-        let Some(wall) = self.free_space(x, f, g) else {
-            return Some(if self.round_convex { self.past_convex_edge(x, f, g).filter(|e| e.0 > 0.0).unwrap_or((fr, gr)) } else { (fr, gr) });
-        };
+        let Some(wall) = self.free_space(x, f, g) else { return Some((fr, gr)) };
         // Outside, at about its distance from the wall that sees it.
         let fw = self.eval_within(x, false, usize::MAX, self.h, Some(wall)).map_or(0.0, |(fw, _)| fw);
         Some((fw.max(0.05 * self.h), wall))
@@ -351,80 +347,6 @@ impl<'a> Field<'a> {
             }
         });
         (seen >= 1 && count >= 2).then_some(best.1)
-    }
-
-    /// The side of a convex edge a corner `x` is on, where the field (`f` < 0, gradient `g`) puts
-    /// it inside the sheet it belongs to: the mean offset of `x` in front of the tangent planes of
-    /// the points facing across that sheet that stand behind its surface (the face beyond the
-    /// edge), weighted by distance, with the mean of their normals; `None` without such points or
-    /// where the sheet's own points reach `x` (within a quarter spacing along the sheet).
-    ///
-    /// A softer form of [`Self::free_space`] for corners right at the edge: the top of a thin
-    /// wall (a cup's rim, 2.5 mm wide) is scanned sparsely, a corner a tenth of a millimetre
-    /// above it has the wall's points within the side vote's reach and not the rim's, and the
-    /// wall's surface continued upwards puts it 0.3 mm inside. Free space wants it clearly in
-    /// front of the rim's points and the wall's points clearly short of it; neither holds a tenth
-    /// of a millimetre past the edge, and the corner above is unknown, so the cell between gets
-    /// no surface. Here the rim's points decide by how far `x` is in front of them, which is
-    /// about 0 on the edge and grows past it, so the value stays continuous. Inside the material
-    /// beside the edge `x` is behind those points (negative, the sheet's value stays); inside a
-    /// thin wall the points beyond its opposite face do not count, as in [`Self::free_space`].
-    fn past_convex_edge(&self, x: Vec3, f: f32, g: Vec3) -> Option<(f32, Vec3)> {
-        let gl = g.length();
-        if gl < 1e-6 || f < -0.5 * self.side_vote {
-            return None;
-        }
-        let s = g / gl;
-        let q = x - s * (f / gl);
-        let grid = self.grid;
-        let h2 = self.h * self.h;
-        let (mut nearest, mut off_sheet) = (f32::MAX, f32::MAX);
-        let mut opposite: Option<(f32, Vec3, Vec3)> = None;
-        grid.around(x, self.h, |i| {
-            let d = x - grid.p[i];
-            let d2 = d.length_squared();
-            if d2 >= h2 {
-                return;
-            }
-            nearest = nearest.min(d2);
-            let n = grid.n[i];
-            if n.dot(s) > 0.5 {
-                let along = d.dot(s);
-                off_sheet = off_sheet.min(d2 - along * along);
-            }
-            if n.dot(s) < -0.5 && d.dot(n) < 0.0 && opposite.is_none_or(|o| d2 < o.0) {
-                opposite = Some((d2, grid.p[i], n));
-            }
-        });
-        let margin = 0.25 * self.side_vote;
-        // Past the edge the sheet's own points stop short of `x`; under a scanned face (a stray
-        // behind it facing sideways) they lie right beside it.
-        if nearest == f32::MAX || off_sheet < margin * margin {
-            return None;
-        }
-        let reach = nearest.sqrt() + self.side_vote;
-        let (mut sw, mut sa, mut sn, mut count) = (0.0f32, 0.0f32, Vec3::ZERO, 0u32);
-        grid.around(x, reach, |i| {
-            let p = grid.p[i];
-            let n = grid.n[i];
-            let d = x - p;
-            let d2 = d.length_squared();
-            if d2 > reach * reach || n.dot(s).abs() >= 0.5 || (p - q).dot(s) >= -margin {
-                return;
-            }
-            if let Some((_, b, nb)) = opposite {
-                if (p - b).dot(nb) > -margin {
-                    return;
-                }
-            }
-            let t = 1.0 - d2 / (reach * reach);
-            let w = t * t;
-            sw += w;
-            sa += w * d.dot(n);
-            sn += w * n;
-            count += 1;
-        });
-        (count >= 1 && sw > 0.0).then(|| (sa / sw, sn.normalize_or(s)))
     }
 
     fn eval_within(&self, x: Vec3, check_tangential: bool, skip: usize, h: f32, forced_side: Option<Vec3>) -> Option<(f32, Vec3)> {
