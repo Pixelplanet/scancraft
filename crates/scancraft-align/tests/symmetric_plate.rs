@@ -15,10 +15,6 @@ use scancraft_core::Transform;
 const ALL_STICKERS: [(f32, f32); 6] = [(-31.0, 22.0), (-12.0, -18.0), (6.0, 9.0), (18.0, -27.0), (33.0, 14.0), (41.0, -30.0)];
 
 /// The plate's points inside `keep` (plate frame): the top with the stickers, and the four edges.
-fn plate(keep: impl Fn(f32) -> bool, seed: u64) -> Vec<Oriented> {
-    plate_with(keep, seed, &ALL_STICKERS)
-}
-
 fn plate_with(keep: impl Fn(f32) -> bool, seed: u64, stickers: &[(f32, f32)]) -> Vec<Oriented> {
     plate_noisy(keep, seed, stickers, NOISE_MM, STICKER_MM)
 }

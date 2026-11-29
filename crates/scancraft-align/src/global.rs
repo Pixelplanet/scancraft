@@ -297,7 +297,15 @@ pub fn align_robust(source: &PassCloud, target: &PassCloud, config: &RobustConfi
     settle(&mut candidates);
 
     // The best result's symmetric alternatives, refined and scored like any other result.
-    if config.symmetry {
+    // Only a result that could be one of several is worth probing: a pass lying (almost) wholly on
+    // the other, one that leaves fine disagreement, a flat overlap that lets it slide, or one that is
+    // not clearly Good. A clean partial overlap with every feature run agreeing is not.
+    let suspicious = {
+        let best = &candidates[0];
+        let q = &best.alignment.quality;
+        best.fine.conflict >= 0.015 || q.overlap >= 0.9 || q.sliding() || best.verdict() != Verdict::Good || candidates.iter().filter(|c| Agreement::between(&best.alignment.transform, &c.alignment.transform, &crate::probe(&src, 500)).within(config.max_rotation_deg, config.max_offset_mm)).count() * 2 < candidates.len()
+    };
+    if config.symmetry && suspicious {
         // The same placement, as far as a result list is concerned.
         let same = |a: &Transform, b: &Transform, probe: &[Vec3]| Agreement::between(a, b, probe).within(1.5, 2.0);
         let probe = crate::probe(&src, 2000);
