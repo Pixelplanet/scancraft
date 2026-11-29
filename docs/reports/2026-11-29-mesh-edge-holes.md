@@ -398,3 +398,8 @@ the tangential test.
 - `implicit_tests::which_corners_are_known_does_not_depend_on_round_convex_edges` (5).
 - `loops::tests::reconstruct_leaves_no_pinholes_along_convex_edges` limits now 5 / 3 / 3 / 56 for
   box_edges / flat_markers / relief_fine / cup_rim_partial (main 6 / 12 / 10 / 64; fails on main).
+
+### Test counts
+
+`cargo test --release -p scancraft-mesh`: 113 passed, 0 failed, 3 ignored (diagnostics).
+`cargo test --release --workspace` at the end: 652 passed, 0 failed, 21 ignored. No new warnings.
