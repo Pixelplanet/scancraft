@@ -789,6 +789,36 @@ impl ScanCraftApp {
         self.say(tone, message);
     }
 
+    /// Shows the other placement of pass `id` in the Align All proposal: its rival when the best
+    /// is shown, the best again after it. The passes that hang from it move with it; Accept takes
+    /// what is shown. Nothing happens for a pass without a rival.
+    pub fn switch_align_all_placement(&mut self, id: u32) {
+        let Some(mut preview) = self.poses_preview.take() else { return };
+        let Proposal::AlignAll(outcome) = &mut preview.proposal else {
+            self.poses_preview = Some(preview);
+            return;
+        };
+        let Some(moved) = outcome.switch(id) else {
+            self.poses_preview = Some(preview);
+            return;
+        };
+        let rival = outcome.placements.iter().find(|p| p.id == id).and_then(|p| p.rival);
+        let followers: Vec<String> = moved.iter().filter(|(m, _)| *m != id).map(|(m, _)| self.pass_name(*m)).collect();
+        for (pid, layer) in self.preview_layers(&moved) {
+            match preview.layers.iter_mut().find(|(l, _)| *l == pid) {
+                Some(entry) => entry.1 = layer,
+                None => preview.layers.push((pid, layer)),
+            }
+        }
+        self.poses_preview = Some(preview);
+        let name = self.pass_name(id);
+        let follows = if followers.is_empty() { String::new() } else { format!(" · {} follow{} it", followers.join(", "), if followers.len() == 1 { "s" } else { "" }) };
+        match rival {
+            Some(r) if r.chosen => self.say(Tone::Warning, format!("{name}: placement 2 of 2 · an alternative ({:.0} %), not a confident result{follows} · check it, then Accept", r.ratio * 100.0)),
+            _ => self.say(Tone::Warning, format!("{name}: the best placement again, placement 1 of 2{follows} · check it, then Accept")),
+        }
+    }
+
     /// Accepts the proposed Align All or Refine All placements (undoable).
     pub fn accept_poses(&mut self) {
         let Some(preview) = self.poses_preview.take() else { return };

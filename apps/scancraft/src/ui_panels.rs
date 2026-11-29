@@ -1497,6 +1497,7 @@ fn ambiguity_tip(app: &ScanCraftApp, a: &alignment::PairAmbiguity) -> String {
 fn poses_preview_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get();
     let Some(preview) = &app.poses_preview else { return };
+    let mut switch: Option<u32> = None;
     match &preview.proposal {
         Proposal::AlignAll(o) => {
             kit::section_heading(ui, "Align All");
@@ -1522,6 +1523,14 @@ fn poses_preview_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                 if let Some(a) = p.ambiguity {
                     let tip = ambiguity_tip(app, &a);
                     ui.scope(|ui| kit::status_line(ui, &format!("Ambiguous · another placement fits almost as well ({:.0} %)", a.ratio * 100.0), t.warning)).response.on_hover_text(tip);
+                }
+                // Its own pair has a rival: step to it (the passes hanging from this one move along).
+                if let Some(r) = p.rival {
+                    let which = if r.chosen { format!("2 of 2 · {:.0} %", r.ratio * 100.0) } else { "1 of 2 · best".to_string() };
+                    kit::row(ui, "Placement", |ui| kit::value_text(ui, &which, false)).on_hover_text("The placement of this pass against the pass it was placed from. The percentage is the rival's score over the best placement's; the rival is never shown as Good.");
+                    if kit::wide_button(ui, "Next Placement", Button::Normal, true).on_hover_text("Show the other placement of this pass; the passes placed through it move along. Accept takes what is shown.").clicked() {
+                        switch = Some(p.id);
+                    }
                 }
             }
             let unplaced: Vec<String> = o.placements.iter().filter(|p| !p.reference && p.pose.is_none()).map(|p| pass_name(app, p.id)).collect();
@@ -1587,6 +1596,9 @@ fn poses_preview_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                 }
             });
         }
+    }
+    if let Some(id) = switch {
+        app.switch_align_all_placement(id);
     }
 }
 
