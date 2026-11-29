@@ -249,8 +249,8 @@ pub fn outlier_flags(points: &[Vec3], k: usize, sigma: f32) -> Vec<bool> {
 }
 
 /// Per point of `cloud`: a laser stray behind the surface (Make Solid's test on this surface
-/// alone, with its facing guard `scancraft_mesh::solid::STRAY_FACING_DEG`). Points without a usable normal are kept and
-/// take no part in the test.
+/// alone, with its facing guard [`scancraft_mesh::solid::STRAY_FACING_DEG`]). Points without a
+/// usable normal are kept and take no part in the test.
 pub fn stray_flags(cloud: &PointCloud) -> Vec<bool> {
     let usable: Vec<usize> = (0..cloud.len())
         .filter(|&i| {
