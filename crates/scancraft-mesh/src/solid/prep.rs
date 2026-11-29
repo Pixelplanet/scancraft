@@ -260,12 +260,12 @@ impl ThicknessMap {
     }
 }
 
-/// A point [`drop_behind_strays`] takes for a stray is kept when its own normal stands more than
-/// this many degrees across the sheet in front of it (cosine below). Laser strays face that sheet
-/// within 0-20 degrees (or the opposite way); the edge points whose blended normals made the test
-/// see the other face of the edge as a sheet in front stand at 70-94 degrees (measured on the
-/// synthetic scenes with labels, `crates/scancraft-synth/examples/stray_measure.rs`).
-pub const STRAY_FACING_DEG: f32 = 30.0;
+/// A point [`drop_behind_strays`] takes for a stray is kept when the plane of its own layer
+/// ([`layer_normal`]) stands more than this many degrees across the sheet in front of it (cosine
+/// below). On the Revo scans 90 % of S3's real strays (the laser lattice) face that sheet within 20
+/// degrees this way, and 93 % of the surface points the unguarded test takes stand beyond 20
+/// (20-60 degrees); edge points of the synthetic scenes stand at 70-90 degrees.
+pub const STRAY_FACING_DEG: f32 = 20.0;
 
 /// Drops laser-line strays behind a surface (cross-line laser scans): lines of points about a
 /// millimetre *behind* the surface the same scan sees in front of them, inside the wall, with an
@@ -275,9 +275,10 @@ pub const STRAY_FACING_DEG: f32 = 30.0;
 /// times as many as in its own layer there (seen from the surface the strays are a sheet in front
 /// too, but a sparser one: lines), and no point of its scan lies in the gap: within 0.6 mm of the line from it towards
 /// that surface, 0.25 mm from it up to 0.2 mm short of the surface. Along a line the strays are as
-/// dense as the surface, so density tests miss them. A point whose own normal stands more than
-/// [`STRAY_FACING_DEG`] across the sheet in front of it stays (an edge point with a blended
-/// normal: the sheet in front is the other face of the edge). Points behind a face near a convex edge
+/// dense as the surface, so density tests miss them. A point whose own layer stands more than
+/// [`STRAY_FACING_DEG`] across the sheet in front of it stays (an edge point: the sheet in front is
+/// the other face of the edge; or a surface point whose sheet in front is the same surface seen
+/// through tilted normals). Points behind a face near a convex edge
 /// (the other face of the edge) have their own face running through that gap and stay. The other
 /// face of a thin wall seen from both sides lies behind nearly all of the face in front, not in
 /// lines, and stays too ([`behind_layer_is_a_face`]), however much sparser it is sampled.
@@ -286,7 +287,7 @@ pub fn drop_behind_strays(pts: &mut Vec<WorkPoint>, radius: f32, min_mm: f32, ma
 }
 
 /// [`drop_behind_strays`] with the facing guard's cosine given: a point stays when
-/// `|n . f| < facing_cos`. `0.0` switches the guard off (the test as it was before the guard,
+/// `|n . f| < facing_cos`, `n` the plane of its layer ([`layer_normal`]). `0.0` switches the guard off (the test as it was before the guard,
 /// which the unit tests use to show what the guard changes).
 pub(super) fn drop_behind_strays_facing(pts: &mut Vec<WorkPoint>, radius: f32, min_mm: f32, max_mm: f32, facing_cos: f32) -> usize {
     let pos: Vec<Vec3> = pts.iter().map(|p| p.p).collect();
@@ -318,15 +319,6 @@ pub(super) fn drop_behind_strays_facing(pts: &mut Vec<WorkPoint>, radius: f32, m
                 return false;
             }
             let f = f.normalize_or_zero();
-            // Facing guard: a stray is measured from the same view as the surface in front of it,
-            // so its normal faces that sheet or the opposite way. An edge point whose normal is
-            // blended across the edge sees "the sheet in front" in the other face of the edge, at
-            // 70-90 degrees; it is part of the surface and stays. (Points without a normal take
-            // no part in the guard.)
-            let n = p.n.normalize_or_zero();
-            if f != Vec3::ZERO && n != Vec3::ZERO && f.dot(n).abs() < facing_cos {
-                return false;
-            }
             let h = hs / k as f32;
             let (t0, t1) = (0.25f32, h - 0.2);
             // The surface lies all round above it, not off to one side (the top of a step beside
@@ -366,7 +358,15 @@ pub(super) fn drop_behind_strays_facing(pts: &mut Vec<WorkPoint>, radius: f32, m
                     blocked += 1;
                 }
             });
-            blocked <= 1 && !behind_layer_is_a_face(p, i, f, &pts[..], &pos, &grid, min_mm, max_mm, radius)
+            // Facing guard (last, it is the dearest test): a stray layer lies parallel to the
+            // surface in front of it, so the plane of its own layer faces that sheet. A surface
+            // point whose "sheet in front" is the other face of an edge, or the same surface seen
+            // through tilted normals (S3's grazing band on the Revo part: there the sheet in front
+            // lies on the surface too, f 20-60 degrees off the true normal), has its own layer
+            // standing across `f` and stays. The plane of the layer, not the stored normal
+            // ([`layer_normal`]).
+            let across = facing_cos > 0.0 && layer_normal(p, f, &pts[..], &pos, &grid, radius).is_some_and(|n| f.dot(n).abs() < facing_cos);
+            blocked <= 1 && !behind_layer_is_a_face(p, i, f, &pts[..], &pos, &grid, min_mm, max_mm, radius) && !across
         })
         .collect();
     let before = pts.len();
@@ -377,6 +377,36 @@ pub(super) fn drop_behind_strays_facing(pts: &mut Vec<WorkPoint>, radius: f32, m
         r
     });
     before - pts.len()
+}
+
+/// The plane of the layer through `p` with the sheet in front of it (direction `f`)
+/// left out: the smallest principal axis of the points of its scan within `radius` that lie no
+/// more than 0.3 mm in front of it along `f`. `None` with fewer than 5 such points (the guard then
+/// takes no part). Not the stored normal: on the Revo scans (S3's laser lattice; strays and surface
+/// told apart by the other scans, S2 covering the lattice area cleanly) the stored normals of the
+/// strays stand anywhere from 0 to 90 degrees across `f` (47 % beyond 30), the layer normals of
+/// 90 % of them within 20; the surface points the test takes stand 20-60 degrees across with the
+/// layer normal (93 % beyond 20). Measured in `E:/Claude/eval/stray-guard` (not in the repository).
+fn layer_normal(p: &WorkPoint, f: Vec3, pts: &[WorkPoint], pos: &[Vec3], grid: &PointGrid, radius: f32) -> Option<Vec3> {
+    let (mut s, mut ss, mut k) = (Vec3::ZERO, glam::Mat3::ZERO, 0usize);
+    grid.for_each_within(pos, p.p, radius, |j, _| {
+        let q = &pts[j as usize];
+        if q.scan != p.scan || q.kind != PointKind::Measured {
+            return;
+        }
+        let d = q.p - p.p;
+        if d.dot(f) <= 0.3 {
+            s += d;
+            ss += glam::Mat3::from_cols(d * d.x, d * d.y, d * d.z);
+            k += 1;
+        }
+    });
+    if k < 5 {
+        return None;
+    }
+    let m = s / k as f32;
+    let cov = ss * (1.0 / k as f32) - glam::Mat3::from_cols(m * m.x, m * m.y, m * m.z);
+    Some(crate::normals::compute_normal_from_covariance(cov))
 }
 
 /// [`drop_behind_strays`] for callers outside the crate (the Clean stage's Remove Strays): the

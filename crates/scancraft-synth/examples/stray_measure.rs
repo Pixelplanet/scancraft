@@ -8,8 +8,7 @@
 //! Every pass is isolated by its labels (table dropped, as `synth_eval --truth-isolation`), then
 //! `scancraft_mesh::solid::behind_strays_facing` runs on it with Make Solid's numbers
 //! (2.0, 0.4, 1.6): without the facing guard (the test as it was before the guard, "before"),
-//! with the library's 30 degrees ("after") and with 40 degrees (how much room the threshold
-//! has). Then, for the points the unguarded test flags, the angle between the point's normal and
+//! with the library's 20 degrees and with 30 degrees (how much room the threshold has). Then, for the points the unguarded test flags, the angle between the point's normal and
 //! the sheet in front of it, as a histogram per label.
 
 use std::path::Path;
@@ -66,7 +65,7 @@ fn main() {
                 .collect();
             let lab: Vec<u8> = keep.iter().filter(|&&i| Vec3::from(p.points[i].normal).length() > 1e-3).map(|&i| labels[i]).collect();
             let strays_in = lab.iter().filter(|l| **l == 3).count();
-            let rows: [(Option<f32>, &str); 3] = [(None, "no guard (before)"), (Some(30.0), "guard 30 (after)"), (Some(40.0), "guard 40")];
+            let rows: [(Option<f32>, &str); 3] = [(None, "no guard (before)"), (Some(20.0), "guard 20 (library)"), (Some(30.0), "guard 30")];
             let mut unguarded = Vec::new();
             for (row, (deg, name)) in rows.iter().enumerate() {
                 let flags = scancraft_mesh::solid::behind_strays_facing(&pts, 2.0, 0.4, 1.6, *deg);
@@ -92,7 +91,7 @@ fn main() {
             }
         }
         for (row, c) in tot.iter().enumerate() {
-            let name = ["no guard (before)", "guard 30 (after)", "guard 40"][row];
+            let name = ["no guard (before)", "guard 20 (library)", "guard 30"][row];
             println!("{:<20} {:>4} {:>8} {:>8} | {:>8} {:>8} {:>8} {:>8}  {}", scene, "all", "", "", c.iter().sum::<usize>(), c[0], c[1], c[3], name);
         }
         println!("{scene}: facing angle of the points the unguarded test flags (all passes), by label; buckets of 10 degrees, last two: 60+, no sheet");
