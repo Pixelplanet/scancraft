@@ -6,10 +6,10 @@
 //! transforms; results come back keyed by pass id.
 
 use scancraft_align::quality::{moved, QualityConfig};
-use scancraft_align::{compose, evaluate, Agreement, EdgeState, GraphConfig, PassCloud, Quality, RefineConfig, RefineInput, Rejection, Verdict};
+use scancraft_align::{compose, evaluate, Agreement, Candidate, EdgeState, GraphConfig, PassCloud, Quality, RefineConfig, RefineInput, Rejection, RobustAlignment, RobustConfig, Verdict};
 use scancraft_core::Transform;
 
-use crate::model::AlignCheck;
+use crate::model::{AlignAmbiguity, AlignCheck, AlignOption};
 
 /// Grid the before/after and per-pass qualities are measured on, mm.
 const MEASURE_SAMPLE_MM: f32 = 1.5;
@@ -25,7 +25,69 @@ pub fn checked_verdict(quality: &Quality, check: Option<&AlignCheck>) -> Verdict
     match check {
         Some(c) if c.reverse.contradicted() => Verdict::Poor,
         Some(c) if c.agreement.is_some() && !c.consistent && verdict == Verdict::Good => Verdict::Fair,
+        // Another placement fits almost as well: whichever is shown is a guess, never "Good".
+        Some(c) if c.ambiguity.is_some() && verdict == Verdict::Good => Verdict::Fair,
         _ => verdict,
+    }
+}
+
+/// Most placements the preview offers to step through.
+pub const MAX_PLACEMENTS: usize = 8;
+
+/// Two placements closer than this (degrees, mm RMS) are one placement in the list.
+const SAME_PLACEMENT: (f32, f32) = (1.5, 2.0);
+
+/// The placements of a [`RobustAlignment`] to step through: the best first, then the feature
+/// runs and symmetric alternatives that are not Poor and lie at another pose, best score first (at
+/// most [`MAX_PLACEMENTS`]). Each carries its own check: its reverse view, how many feature runs
+/// agree with *it* (the library's `agreeing` counts them for the best only), the agreement with the
+/// closest result found the other way round, and the result's [`AlignAmbiguity`].
+pub fn placements(r: &RobustAlignment, source: &[scancraft_align::Oriented], object_only: bool) -> Vec<AlignOption> {
+    let limits = RobustConfig::default();
+    let probe = scancraft_align::probe(source, 1000);
+    let all: Vec<&Candidate> = r.candidates.iter().chain(&r.alternatives).collect();
+    let within = |a: &Agreement| a.within(limits.max_rotation_deg, limits.max_offset_mm);
+    let between = |a: &Candidate, b: &Candidate| Agreement::between(&a.alignment.transform, &b.alignment.transform, &probe);
+    let ambiguity = r.ambiguity.map(|a| AlignAmbiguity { ratio: a.ratio, rival: a.rival.alignment, agreement: a.agreement });
+    let best_score = r.best.score().max(1e-6);
+    let mut kept: Vec<&Candidate> = vec![&r.best];
+    let mut others: Vec<&Candidate> = all.iter().copied().filter(|c| c.verdict() != Verdict::Poor).collect();
+    others.sort_by(|a, b| b.score().total_cmp(&a.score()));
+    for c in others {
+        if kept.len() >= MAX_PLACEMENTS {
+            break;
+        }
+        if kept.iter().all(|k| !between(k, c).within(SAME_PLACEMENT.0, SAME_PLACEMENT.1)) {
+            kept.push(c);
+        }
+    }
+    kept.into_iter()
+        .enumerate()
+        .map(|(i, c)| {
+            // The library's own numbers for the best, the same measures for the others.
+            let (agreement, consistent, agreeing) = if i == 0 {
+                (r.agreement, r.consistent, r.agreeing)
+            } else {
+                let agreement = all.iter().filter(|o| o.reversed != c.reversed).map(|o| between(c, o)).min_by(|a, b| a.offset_mm.total_cmp(&b.offset_mm));
+                let agreeing = r.candidates.iter().filter(|o| within(&between(c, o))).count();
+                (agreement, agreement.as_ref().is_some_and(within), agreeing)
+            };
+            let check = AlignCheck { reverse: c.reverse, agreement, consistent, runs: r.candidates.len(), agreeing, object_only, ambiguity };
+            AlignOption { alignment: c.alignment, check, score_ratio: c.score() / best_score, symmetry: c.symmetry }
+        })
+        .collect()
+}
+
+/// A few words on how a placement was found, for the card's tooltip.
+pub fn placement_how(symmetry: Option<scancraft_align::Symmetry>) -> &'static str {
+    use scancraft_align::Symmetry;
+    match symmetry {
+        None => "found by matching surface features",
+        Some(Symmetry::Spin { .. }) => "the pass spun about the surface normal",
+        Some(Symmetry::Flip { .. }) => "the pass turned over about an axis in its surface",
+        Some(Symmetry::SecondAxis) => "the pass turned half way round about the part's second axis",
+        Some(Symmetry::Slide) => "the pass slid along the surface to where the fine detail agrees",
+        Some(Symmetry::SpinSlide { .. }) => "the pass spun, then slid along the surface",
     }
 }
 
@@ -400,6 +462,7 @@ mod tests {
             runs: 6,
             agreeing: 3,
             object_only: true,
+            ambiguity: None,
         };
         assert_eq!(checked_verdict(&good, None), Verdict::Good);
         assert_eq!(checked_verdict(&good, Some(&check(good, true))), Verdict::Good);

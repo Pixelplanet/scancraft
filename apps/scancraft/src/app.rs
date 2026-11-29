@@ -289,6 +289,10 @@ pub struct AlignPreview {
     pub alignment: scancraft_align::Alignment,
     /// For automatic alignment: the reverse view and whether both directions agree.
     pub check: Option<AlignCheck>,
+    /// The placements to step through (best first); empty when there is only the one.
+    pub placements: Vec<AlignOption>,
+    /// Which of `placements` is shown (and would be accepted).
+    pub shown: usize,
     /// The pass placed by the candidate, in its colour.
     pub layer: CloudLayer,
 }
@@ -754,6 +758,20 @@ impl ScanCraftApp {
     pub fn current_toast(&self) -> Option<&str> {
         let seconds = if self.toast_action.is_some() { CHOICE_TOAST_SECONDS } else { TOAST_SECONDS };
         self.toast.as_ref().filter(|(_, at)| at.elapsed().as_secs_f32() < seconds).map(|(m, _)| m.as_str())
+    }
+
+    /// Closes the toast and drops the choice it offered.
+    pub fn dismiss_toast(&mut self) {
+        self.toast = None;
+        self.toast_action = None;
+        self.toast_note = None;
+    }
+
+    /// The toast's Undo: undoes the last step and closes the toast (its message and choice
+    /// belong to the state before the undo; the status line says what was undone).
+    pub fn undo_from_toast(&mut self) {
+        self.undo();
+        self.dismiss_toast();
     }
 
     /// Runs the toast's choice and closes it.
@@ -1813,6 +1831,9 @@ impl ScanCraftApp {
     /// Puts a snapshot's project back. Its layers come back as they were (same points, same GPU
     /// copy); only what is shown or hidden stays as it is now.
     fn restore(&mut self, s: Snapshot) {
+        // Any move through the history (Undo of a toast, Ctrl+Z, the timeline) outdates a toast:
+        // its message and its choice (Choose Object, metres → mm) describe the state left.
+        self.dismiss_toast();
         self.clear_previews();
         self.picking = None;
         self.object_picking = None;
@@ -3092,7 +3113,7 @@ impl ScanCraftApp {
                     }
                     self.say(Tone::Success, message);
                 }
-                JobResult::Aligned { pass, method, alignment, check, message } => self.show_preview(pass, method, alignment, check, message),
+                JobResult::Aligned { pass, method, alignment, check, placements, message } => self.show_preview(pass, method, alignment, check, placements, message),
                 JobResult::Oriented(result, source) => self.show_orient(*result, source),
                 JobResult::AlignedAll(outcome) => self.show_align_all(*outcome),
                 JobResult::Refined(outcome) => self.show_refinement(*outcome),
@@ -3378,10 +3399,10 @@ impl ScanCraftApp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::alignment::{EdgeChange, RefineOutcome};
+    use crate::alignment::{self, EdgeChange, RefineOutcome};
     use crate::project::PassMarker;
     use glam::{Vec2, Vec3};
-    use scancraft_align::{Alignment, Quality};
+    use scancraft_align::{Alignment, Quality, Verdict};
     use scancraft_core::{Mesh, Point3D, Transform};
 
     fn app() -> ScanCraftApp {
@@ -3482,7 +3503,7 @@ mod tests {
         let g = app.generation();
         let quality = Quality { overlap: 0.5, rmse_mm: 0.2, visibility_conflict: 0.0, inliers: 1000, ..Quality::NONE };
         let transform = scancraft_align::rigid(glam::Quat::from_rotation_z(0.3), glam::Vec3::new(5.0, 0.0, 0.0));
-        app.align_preview = Some(AlignPreview { pass: 2, method: AlignMethod::Auto, alignment: Alignment { transform, quality }, check: None, layer: CloudLayer::new(PointCloud::new(), g) });
+        app.align_preview = Some(AlignPreview { pass: 2, method: AlignMethod::Auto, alignment: Alignment { transform, quality }, check: None, placements: Vec::new(), shown: 0, layer: CloudLayer::new(PointCloud::new(), g) });
         app.accept_preview();
         assert!(app.mesh.is_none(), "the mesh was made before the pass moved");
         assert!(app.working_source() == "Scan passes");
@@ -4086,6 +4107,199 @@ mod tests {
         assert_eq!(got.iter().map(Option::is_some).collect::<Vec<_>>(), expected);
         assert_eq!(expected, vec![true, true, false, true, false, true, false, false]);
         assert!(got[0].unwrap().normalize().dot(glam::Vec3::Z) > 0.999);
+    }
+
+    #[test]
+    fn markers_on_surface_accepts_a_sticker_sized_cutout_and_rejects_other_holes() {
+        // A plate z = 0 with a 5.5 mm round hole at the origin (Revo's Fused export cuts its
+        // stickers out): nothing within 3 mm of the listed centre, so the old 3 mm rule dropped it.
+        let plate = |hole: f32| -> Vec<(glam::Vec3, glam::Vec3)> {
+            let mut v = Vec::new();
+            for i in -35..=35 {
+                for j in -35..=35 {
+                    let (x, y) = (i as f32 * 0.4 + 0.07 * ((j % 3) as f32), j as f32 * 0.4 + 0.05 * ((i % 4) as f32));
+                    if x.hypot(y) >= hole {
+                        v.push((glam::Vec3::new(x, y, 0.0), glam::Vec3::Z));
+                    }
+                }
+            }
+            v
+        };
+        let marker = |radius: Option<f32>| PassMarker { centre: glam::Vec3::ZERO, normal: Some(glam::Vec3::Z), radius_mm: radius, matched: false };
+        let cutout = plate(5.5);
+        // The old rule: no point within 3 mm.
+        assert!(!cutout.iter().any(|(p, _)| p.length_squared() < 9.0));
+        let got = project_ops::markers_on_surface(&[marker(Some(3.0))], cutout.iter().copied());
+        assert_eq!(got, vec![Some(glam::Vec3::Z)], "a listed marker over a sticker-sized cut-out is a site");
+        // A big hole is no sticker's, a small marker is no sticker, a missing plate is no cut-out.
+        assert_eq!(project_ops::markers_on_surface(&[marker(Some(3.0))], plate(9.0).into_iter()), vec![None]);
+        assert_eq!(project_ops::markers_on_surface(&[marker(Some(1.0))], cutout.iter().copied()), vec![None]);
+        assert_eq!(project_ops::markers_on_surface(&[marker(Some(3.0))], std::iter::empty()), vec![None]);
+    }
+
+    /// A 100 x 80 mm plate with 4 mm edges (a symmetric outline, no stickers: nothing tells a
+    /// half-turned placement of its second half from the right one) in the plate frame.
+    fn bare_plate(keep: impl Fn(f32) -> bool, seed: u64) -> Vec<(Vec3, Vec3)> {
+        let mut rng = scancraft_align::cloud::Rng::new(seed);
+        let mut out = Vec::new();
+        for _ in 0..(100.0 * 80.0 / 0.16) as usize {
+            let (x, y) = (-50.0 + rng.unit() * 100.0, -40.0 + rng.unit() * 80.0);
+            if keep(x) {
+                out.push((Vec3::new(x, y, 0.02 * rng.normal()), Vec3::Z));
+            }
+        }
+        for _ in 0..1500 {
+            let (t, z) = (rng.unit(), -4.0 * rng.unit());
+            for (p, n) in [
+                (Vec3::new(-50.0 + 100.0 * t, -40.0, z), -Vec3::Y),
+                (Vec3::new(-50.0 + 100.0 * t, 40.0, z), Vec3::Y),
+                (Vec3::new(-50.0, -40.0 + 80.0 * t, z), -Vec3::X),
+                (Vec3::new(50.0, -40.0 + 80.0 * t, z), Vec3::X),
+            ] {
+                if keep(p.x) {
+                    out.push((p, n));
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_symmetric_pair_gives_an_align_check_with_the_ambiguity_and_its_placements() {
+        let left = scancraft_align::PassCloud { points: bare_plate(|x| x <= 20.0, 3), ..Default::default() };
+        let own = scancraft_align::rigid(glam::Quat::from_rotation_z(70f32.to_radians()), Vec3::new(12.0, -30.0, 0.0));
+        let m = own.to_mat4();
+        let right = scancraft_align::PassCloud { points: bare_plate(|x| x >= -20.0, 4).into_iter().map(|(p, n)| (m.transform_point3(p), own.rotation * n)).collect(), ..Default::default() };
+        let r = scancraft_align::align_robust(&right, &left, &scancraft_align::RobustConfig::default()).expect("aligned");
+        assert!(r.ambiguous(), "the premise: the library flags this pair ({:?})", r.verdict());
+        let options = alignment::placements(&r, &right.points, true);
+        assert!(options.len() >= 2 && options.len() <= alignment::MAX_PLACEMENTS, "{} placements", options.len());
+        // The best first, with the flag, and never a plain Good.
+        assert_eq!(options[0].alignment.transform.translation, r.transform().translation);
+        assert_eq!(options[0].score_ratio, 1.0);
+        let amb = options[0].check.ambiguity.expect("the check carries the ambiguity");
+        assert!(amb.ratio >= 0.7 && amb.ratio <= 1.5, "{}", amb.ratio);
+        assert_ne!(alignment::checked_verdict(&options[0].alignment.quality, Some(&options[0].check)), Verdict::Good);
+        // Every placement carries it, is a distinct pose, is not Poor and has its own run count.
+        let probe = scancraft_align::probe(&right.points, 1000);
+        for (i, o) in options.iter().enumerate() {
+            assert!(o.check.ambiguity.is_some());
+            let direct = r.candidates.iter().filter(|c| scancraft_align::Agreement::between(&o.alignment.transform, &c.alignment.transform, &probe).within(3.0, 5.0)).count();
+            assert_eq!(o.check.agreeing, direct, "placement {i}: agreeing counts the feature runs near *it*");
+            assert!(o.check.agreeing <= o.check.runs);
+            for q in &options[..i] {
+                assert!(!scancraft_align::Agreement::between(&o.alignment.transform, &q.alignment.transform, &probe).within(1.5, 2.0), "placement {i} repeats an earlier one");
+            }
+        }
+        assert_eq!(options[0].check.agreeing, r.agreeing, "the best keeps the library's own numbers");
+        // The rival is among the placements.
+        assert!(options.iter().skip(1).any(|o| scancraft_align::Agreement::between(&o.alignment.transform, &amb.rival.transform, &probe).within(3.0, 5.0)), "the rival is offered");
+    }
+
+    #[test]
+    fn a_clear_result_has_no_ambiguity_flag_and_keeps_good() {
+        let q = Quality { overlap: 0.4, rmse_mm: 0.3, visibility_conflict: 0.01, inliers: 5000, slide_mm: 2.0, ..Quality::NONE };
+        let check = |ambiguity| AlignCheck { reverse: q, agreement: None, consistent: false, runs: 3, agreeing: 3, object_only: true, ambiguity };
+        assert_eq!(alignment::checked_verdict(&q, Some(&check(None))), Verdict::Good);
+        let rival = crate::model::AlignAmbiguity { ratio: 0.87, rival: Alignment { transform: Transform::default(), quality: q }, agreement: scancraft_align::Agreement { rotation_deg: 180.0, offset_mm: 40.0 } };
+        assert_eq!(alignment::checked_verdict(&q, Some(&check(Some(rival)))), Verdict::Fair);
+    }
+
+    /// An open alignment proposal for pass 2 (pass 1 is the reference) with three placements.
+    fn app_with_placements() -> (ScanCraftApp, Vec<Transform>) {
+        let mut app = app();
+        let plate: Vec<Point3D> = bare_plate(|_| true, 5).into_iter().map(|(p, n)| Point3D::new(p.to_array()).with_normal(n.to_array())).collect();
+        add_fixed_pass(&mut app, 1, plate.clone(), Transform::default());
+        add_fixed_pass(&mut app, 2, plate, Transform::default());
+        app.passes[1].meta.alignment = AlignState::Unaligned;
+        let poses = vec![rt(glam::Quat::IDENTITY, Vec3::ZERO), rt(glam::Quat::from_rotation_z(std::f32::consts::PI), Vec3::new(5.0, 0.0, 0.0)), rt(glam::Quat::from_rotation_x(std::f32::consts::PI), Vec3::new(0.0, 0.0, -4.0))];
+        let q = |rms: f32| Quality { overlap: 0.5, rmse_mm: rms, visibility_conflict: 0.01, inliers: 5000, slide_mm: 2.0, ..Quality::NONE };
+        let amb = crate::model::AlignAmbiguity { ratio: 0.9, rival: Alignment { transform: poses[1], quality: q(0.3) }, agreement: scancraft_align::Agreement { rotation_deg: 180.0, offset_mm: 40.0 } };
+        let options: Vec<AlignOption> = poses
+            .iter()
+            .enumerate()
+            .map(|(i, t)| AlignOption {
+                alignment: Alignment { transform: *t, quality: q(0.3 + 0.1 * i as f32) },
+                check: AlignCheck { reverse: q(0.3), agreement: None, consistent: false, runs: 6, agreeing: 6 - 2 * i, object_only: true, ambiguity: Some(amb) },
+                score_ratio: 1.0 - 0.1 * i as f32,
+                symmetry: (i > 0).then_some(scancraft_align::Symmetry::SecondAxis),
+            })
+            .collect();
+        app.show_preview(2, AlignMethod::Auto, options[0].alignment, Some(options[0].check), options, "found".into());
+        (app, poses)
+    }
+
+    #[test]
+    fn stepping_through_the_placements_updates_the_preview_and_accept_takes_the_shown_one() {
+        let (mut app, poses) = app_with_placements();
+        let first_point = |app: &ScanCraftApp| app.align_preview.as_ref().unwrap().layer.cloud.points[0].position;
+        let own = app.passes[1].layer.cloud.points[0].position;
+        let at = |t: &Transform| t.to_mat4().transform_point3(Vec3::from(own)).to_array();
+        {
+            let p = app.align_preview.as_ref().unwrap();
+            assert_eq!((p.shown, p.placements.len()), (0, 3));
+            assert!(p.check.unwrap().ambiguity.is_some());
+        }
+        assert_eq!(first_point(&app), at(&poses[0]));
+        app.next_placement();
+        let p = app.align_preview.as_ref().unwrap();
+        assert_eq!(p.shown, 1);
+        assert_eq!(p.alignment.transform.translation, poses[1].translation);
+        assert_eq!(p.check.unwrap().agreeing, 4, "the check of the shown placement");
+        assert_eq!(first_point(&app), at(&poses[1]), "the preview moved");
+        assert!(app.status.contains("Placement 2 of 3") && app.status.contains("alternative 1"), "{}", app.status);
+        assert_eq!(app.tone, Tone::Warning);
+        app.next_placement();
+        assert_eq!(app.align_preview.as_ref().unwrap().shown, 2);
+        // Back to the best after the last, then on to the second and accept it.
+        app.next_placement();
+        assert_eq!(app.align_preview.as_ref().unwrap().shown, 0);
+        app.next_placement();
+        app.accept_preview();
+        assert!(app.align_preview.is_none());
+        let pass = &app.passes[1];
+        assert_eq!(pass.meta.transform.translation, poses[1].translation);
+        assert!(pass.meta.transform.rotation.angle_between(poses[1].rotation) < 1e-4);
+        assert!(matches!(pass.meta.alignment, AlignState::Aligned { method: AlignMethod::Auto, quality: Some(q) } if (q.rmse_mm - 0.4).abs() < 1e-6), "{:?}", pass.meta.alignment);
+        assert_eq!(app.history.undo_label(), Some("Align Scan 2"));
+    }
+
+    #[test]
+    fn a_single_placement_or_point_pairs_have_nothing_to_step_through() {
+        let (mut app, _) = app_with_placements();
+        let p = app.align_preview.take().unwrap();
+        app.show_preview(2, AlignMethod::PointPairs, p.alignment, None, Vec::new(), "placed".into());
+        app.next_placement();
+        let p = app.align_preview.as_ref().unwrap();
+        assert!((p.shown, p.placements.len()) == (0, 0) && p.check.is_none());
+    }
+
+    #[test]
+    fn auto_align_of_two_halves_of_a_bare_plate_offers_placements_to_step_through() {
+        let mut app = app();
+        let own = scancraft_align::rigid(glam::Quat::from_rotation_z(70f32.to_radians()), Vec3::new(12.0, -30.0, 0.0));
+        let m = own.to_mat4();
+        let points = |v: Vec<(Vec3, Vec3)>| -> Vec<Point3D> { v.into_iter().map(|(p, n)| Point3D::new(p.to_array()).with_normal(n.to_array())).collect() };
+        add_fixed_pass(&mut app, 1, points(bare_plate(|x| x <= 20.0, 3)), Transform::default());
+        add_fixed_pass(&mut app, 2, points(bare_plate(|x| x >= -20.0, 4).into_iter().map(|(p, n)| (m.transform_point3(p), own.rotation * n)).collect()), Transform::default());
+        app.passes[1].meta.alignment = AlignState::Unaligned;
+        app.settings.whole_scene = true;
+        app.align_auto(2);
+        let t0 = Instant::now();
+        while app.busy.is_some() && t0.elapsed() < Duration::from_secs(120) {
+            app.poll_jobs();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let preview = app.align_preview.as_ref().unwrap_or_else(|| panic!("no proposal: {}", app.status));
+        let check = preview.check.expect("an automatic alignment has a check");
+        assert!(check.ambiguity.is_some() && preview.placements.len() > 1, "{} placements, {}", preview.placements.len(), app.status);
+        assert!(app.status.contains("another fits almost as well"), "{}", app.status);
+        assert_ne!(alignment::checked_verdict(&preview.alignment.quality, Some(&check)), Verdict::Good);
+        app.next_placement();
+        assert_eq!(app.align_preview.as_ref().unwrap().shown, 1);
+        let shown = app.align_preview.as_ref().unwrap().alignment.transform;
+        app.accept_preview();
+        assert_eq!(app.passes[1].meta.transform.translation, shown.translation);
     }
 
     #[test]
@@ -4958,6 +5172,35 @@ mod tests {
     }
 
     #[test]
+    fn undo_in_the_plane_cut_toast_closes_it_and_takes_back_the_isolation_only() {
+        for via_toast in [true, false] {
+            let mut app = app();
+            add_fixed_pass(&mut app, 1, plate_with_clutter(4.0), Transform::default());
+            open_plane_cut(&mut app);
+            app.run_tool(Tool::PlaneCut);
+            finish_job(&mut app);
+            assert!(app.current_toast().is_some_and(|t| t.contains("Isolate Object kept")));
+            assert_eq!(app.toast_action, Some(ToastAction::ChooseObject(CleanTarget::Pass(1))));
+            assert_eq!(app.history.undo_label(), Some("Isolate Object"));
+            if via_toast {
+                app.undo_from_toast();
+            } else {
+                // Ctrl+Z, the History panel: the toast describes a state that is gone either way.
+                app.undo();
+            }
+            assert_eq!(app.history.undo_label(), Some("Plane Cut"), "only the isolation is taken back");
+            assert!(app.current_toast().is_none(), "via_toast {via_toast}: {:?}", app.current_toast());
+            assert!(app.toast_action.is_none(), "no stale Choose Object");
+            assert!(app.status.starts_with("Undid"), "{}", app.status);
+        }
+        // Closing the toast drops its choice too.
+        let mut app = app();
+        app.show_choice_toast("Pass looks like metres", ToastAction::MetresToMm(1));
+        app.dismiss_toast();
+        assert!(app.current_toast().is_none() && app.toast_action.is_none());
+    }
+
+    #[test]
     fn choose_object_reopens_isolate_on_the_cut_pass() {
         let mut app = app();
         add_fixed_pass(&mut app, 1, plate_with_clutter(4.0), Transform::default());
@@ -5478,6 +5721,8 @@ mod tests {
             method: AlignMethod::Auto,
             alignment: Alignment { transform: Transform::default(), quality: Quality::NONE },
             check: None,
+            placements: Vec::new(),
+            shown: 0,
             layer: CloudLayer::new(PointCloud::new(), g),
         });
         assert_eq!(app.orient_blocked(), Some("Accept or reject the proposed alignment first"));

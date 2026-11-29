@@ -530,6 +530,34 @@ pub struct AlignCheck {
     pub agreeing: usize,
     /// The table and loose fragments were left out.
     pub object_only: bool,
+    /// Another placement that fits almost as well as the best one: then this one is a guess
+    /// between them, however good it looks (the same value on every [`AlignOption`] of a result).
+    pub ambiguity: Option<AlignAmbiguity>,
+}
+
+/// The strongest rival of the best placement (`scancraft_align::Ambiguity`, without the cloud).
+#[derive(Debug, Clone, Copy)]
+pub struct AlignAmbiguity {
+    /// The rival's ranking score over the best placement's (0.7 and up is ambiguous).
+    pub ratio: f32,
+    /// The rival placement and its measures.
+    pub rival: scancraft_align::Alignment,
+    /// How far the rival lies from the best placement.
+    pub agreement: scancraft_align::Agreement,
+}
+
+/// One placement `align_robust` offered for a pass: the best result, a feature run that found
+/// another pose, or a symmetric alternative (the pass turned over, spun, slid). The preview steps
+/// through them; Accept takes the shown one.
+#[derive(Debug, Clone, Copy)]
+pub struct AlignOption {
+    pub alignment: scancraft_align::Alignment,
+    /// The check of this placement (its reverse view, its runs, the shared ambiguity).
+    pub check: AlignCheck,
+    /// Ranking score over the best placement's (1.0 for the best).
+    pub score_ratio: f32,
+    /// How it was found: `None` by the feature search, else the symmetric alternative.
+    pub symmetry: Option<scancraft_align::Symmetry>,
 }
 
 /// Results of background geometry jobs.
@@ -546,7 +574,8 @@ pub enum JobResult {
     /// A pass's model rebuilt from its kept keyframes (in the pass's own frame).
     Rebuilt { pass: u32, points: Vec<Point3D>, keyframes: Vec<KeyframeInfo>, message: String },
     /// A candidate alignment for a pass, to preview before accepting.
-    Aligned { pass: u32, method: AlignMethod, alignment: scancraft_align::Alignment, check: Option<AlignCheck>, message: String },
+    /// `placements` are the placements to step through, the shown one first (empty for point pairs).
+    Aligned { pass: u32, method: AlignMethod, alignment: scancraft_align::Alignment, check: Option<AlignCheck>, placements: Vec<AlignOption>, message: String },
     /// A candidate orientation for the whole project, and what it was found on.
     Oriented(Box<scancraft_align::AutoOrient>, &'static str),
     /// Placements for all passes (Align All), to preview before accepting.

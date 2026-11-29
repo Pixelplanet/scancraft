@@ -280,7 +280,15 @@ pub struct SceneFrame {
     /// Points marked [`GpuPoint::REMOVED`] are tinted with this colour (gamma space); `None`
     /// draws them like the others.
     pub removal_colour: Option<[f32; 3]>,
+    /// How far (mm) a marked point is pulled towards the eye for the second, marks-only pass, so
+    /// a point that lies up to this far behind the visible surface still shows as a red dot on
+    /// top of it (see [`REMOVAL_SEE_THROUGH_MM`]).
+    pub removal_see_through_mm: f32,
 }
+
+/// Default for [`SceneFrame::removal_see_through_mm`]: Remove Strays marks points 0.4-1.6 mm
+/// behind the surface; the table behind a part (far more) stays hidden by the part.
+pub const REMOVAL_SEE_THROUGH_MM: f32 = 3.0;
 
 impl SceneFrame {
     pub fn new(camera: &Camera, viewport_px: [f32; 2]) -> Self {
@@ -299,6 +307,7 @@ impl SceneFrame {
             grid: None,
             cut: None,
             removal_colour: None,
+            removal_see_through_mm: REMOVAL_SEE_THROUGH_MM,
         }
     }
 
@@ -354,6 +363,8 @@ pub struct SceneRenderer {
     bind_group: wgpu::BindGroup,
     points_pipeline: wgpu::RenderPipeline,
     overlay_pipeline: wgpu::RenderPipeline,
+    /// The removal marks again, on top of the surface (see `vs_points_marked`).
+    marked_pipeline: wgpu::RenderPipeline,
     mesh_pipeline: wgpu::RenderPipeline,
     edges_pipeline: wgpu::RenderPipeline,
     grid_pipeline: wgpu::RenderPipeline,
@@ -373,6 +384,8 @@ pub struct SceneRenderer {
     draw_faces: bool,
     draw_edges: bool,
     draw_grid: bool,
+    /// Draw the marks-only pass (a removal colour is set).
+    draw_marks: bool,
 }
 
 impl SceneRenderer {
@@ -454,6 +467,7 @@ impl SceneRenderer {
         let mesh_layout = wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<GpuVertex>() as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &mesh_attrs };
         let grid_layout = wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<GridVertex>() as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &grid_attrs };
         let points_pipeline = make("scancraft_points", "vs_points", "fs_points", &[Some(point_layout.clone())], wgpu::PrimitiveTopology::TriangleList, true, None);
+        let marked_pipeline = make("scancraft_points_marked", "vs_points_marked", "fs_points", &[Some(point_layout.clone())], wgpu::PrimitiveTopology::TriangleList, false, None);
         let overlay_pipeline = make("scancraft_points_overlay", "vs_points_overlay", "fs_points", &[Some(point_layout)], wgpu::PrimitiveTopology::TriangleList, true, None);
         let mesh_pipeline = make("scancraft_mesh", "vs_mesh", "fs_mesh", &[Some(mesh_layout.clone())], wgpu::PrimitiveTopology::TriangleList, true, None);
         let edges_pipeline = make("scancraft_edges", "vs_edges", "fs_edges", &[Some(mesh_layout)], wgpu::PrimitiveTopology::LineList, false, Some(premultiplied));
@@ -464,6 +478,7 @@ impl SceneRenderer {
             bind_group,
             points_pipeline,
             overlay_pipeline,
+            marked_pipeline,
             mesh_pipeline,
             edges_pipeline,
             grid_pipeline,
@@ -480,37 +495,19 @@ impl SceneRenderer {
             draw_faces: false,
             draw_edges: false,
             draw_grid: false,
+            draw_marks: false,
         }
     }
 
     fn prepare_frame(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, frame: &SceneFrame) {
-        let uniforms = Uniforms {
-            view_proj: frame.view_proj.to_cols_array_2d(),
-            eye: [frame.eye.x, frame.eye.y, frame.eye.z, 1.0],
-            viewport: [frame.viewport_px[0].max(1.0), frame.viewport_px[1].max(1.0), frame.point_size_px, frame.point_shading as u32 as f32],
-            ramp: [frame.height_range[0], frame.height_range[1], frame.mesh_shading as u32 as f32, 0.0],
-            body: [frame.body[0], frame.body[1], frame.body[2], 1.0],
-            edge: frame.edge,
-            cut: frame.cut.map_or([0.0; 4], |c| [c.normal[0], c.normal[1], c.normal[2], c.d]),
-            cut_style: {
-                let mut s = frame.cut.map_or([0.0; 4], |c| [c.margin, c.near_band, 1.0, 0.0]);
-                s[3] = if frame.removal_colour.is_some() { 1.0 } else { 0.0 };
-                s
-            },
-            // Plane Cut's delete colour, else the removal marks' (one tint for both).
-            cut_colour: match (frame.cut, frame.removal_colour) {
-                (Some(c), _) => [c.delete_colour[0], c.delete_colour[1], c.delete_colour[2], 0.0],
-                (None, Some(c)) => [c[0], c[1], c[2], 0.0],
-                (None, None) => [0.0; 4],
-            },
-            cut_near: frame.cut.map_or([0.0; 4], |c| [c.near_colour[0], c.near_colour[1], c.near_colour[2], 0.0]),
-        };
+        let uniforms = frame_uniforms(frame);
         queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
 
         while self.point_slots.len() < frame.points.len() {
             self.point_slots.push(PointSlot::new());
         }
         self.draw_points.clear();
+        self.draw_marks = frame.removal_colour.is_some();
         for (i, layer) in frame.points.iter().enumerate() {
             self.point_slots[i].sync(device, queue, layer);
             if self.point_slots[i].len > 0 {
@@ -604,6 +601,18 @@ impl SceneRenderer {
                 render_pass.draw(0..6, 0..slot.len as u32);
             }
         }
+        // A Clean preview's marked points again, over the surface they may hide behind (the
+        // shader drops the unmarked ones).
+        if self.draw_marks {
+            render_pass.set_pipeline(&self.marked_pipeline);
+            for &(i, _) in self.draw_points.iter().filter(|(_, o)| !o) {
+                let slot = &self.point_slots[i];
+                if let Some(buffer) = &slot.buffer {
+                    render_pass.set_vertex_buffer(0, buffer.slice(..(slot.len * std::mem::size_of::<GpuPoint>()) as u64));
+                    render_pass.draw(0..6, 0..slot.len as u32);
+                }
+            }
+        }
         // The cut plane over the points (depth-tested, not written): points below it show
         // through the fill.
         if let Some(((fill, n_fill), (outline, n_outline))) = &self.cut {
@@ -614,6 +623,31 @@ impl SceneRenderer {
             render_pass.set_vertex_buffer(0, outline.slice(..));
             render_pass.draw(0..*n_outline, 0..1);
         }
+    }
+}
+
+/// The shader's uniforms for `frame`.
+fn frame_uniforms(frame: &SceneFrame) -> Uniforms {
+    Uniforms {
+        view_proj: frame.view_proj.to_cols_array_2d(),
+        eye: [frame.eye.x, frame.eye.y, frame.eye.z, 1.0],
+        viewport: [frame.viewport_px[0].max(1.0), frame.viewport_px[1].max(1.0), frame.point_size_px, frame.point_shading as u32 as f32],
+        ramp: [frame.height_range[0], frame.height_range[1], frame.mesh_shading as u32 as f32, frame.removal_see_through_mm.max(0.0)],
+        body: [frame.body[0], frame.body[1], frame.body[2], 1.0],
+        edge: frame.edge,
+        cut: frame.cut.map_or([0.0; 4], |c| [c.normal[0], c.normal[1], c.normal[2], c.d]),
+        cut_style: {
+            let mut s = frame.cut.map_or([0.0; 4], |c| [c.margin, c.near_band, 1.0, 0.0]);
+            s[3] = if frame.removal_colour.is_some() { 1.0 } else { 0.0 };
+            s
+        },
+        // Plane Cut's delete colour, else the removal marks' (one tint for both).
+        cut_colour: match (frame.cut, frame.removal_colour) {
+            (Some(c), _) => [c.delete_colour[0], c.delete_colour[1], c.delete_colour[2], 0.0],
+            (None, Some(c)) => [c[0], c[1], c[2], 0.0],
+            (None, None) => [0.0; 4],
+        },
+        cut_near: frame.cut.map_or([0.0; 4], |c| [c.near_colour[0], c.near_colour[1], c.near_colour[2], 0.0]),
     }
 }
 
@@ -705,6 +739,43 @@ mod tests {
     fn the_shader_parses_and_validates() {
         let module = naga::front::wgsl::parse_str(include_str!("scene.wgsl")).expect("scene.wgsl parses");
         naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all()).validate(&module).expect("scene.wgsl validates");
+    }
+
+    #[test]
+    fn the_marks_pass_is_a_vertex_stage_that_pairs_with_the_point_fragment_stage() {
+        let module = naga::front::wgsl::parse_str(include_str!("scene.wgsl")).unwrap();
+        let stages: Vec<(&str, naga::ShaderStage)> = module.entry_points.iter().map(|e| (e.name.as_str(), e.stage)).collect();
+        assert!(stages.contains(&("vs_points_marked", naga::ShaderStage::Vertex)), "{stages:?}");
+        assert!(stages.contains(&("fs_points", naga::ShaderStage::Fragment)));
+        // It reads the removal switch, the mark and the lift: the uniform struct must still have
+        // the fields the Rust side fills (a renamed or dropped one fails the shader test above).
+        let src = include_str!("scene.wgsl");
+        let marked = &src[src.find("fn vs_points_marked").unwrap()..];
+        let marked = &marked[..marked.find("\n}\n").unwrap()];
+        for needed in ["u.cut_style.w", "p.normal.w", "u.ramp.w", "u.cut_colour"] {
+            assert!(marked.contains(needed), "{needed}");
+        }
+        // The points pass is not touched by the marks (unmarked points render as before).
+        let plain = &src[src.find("fn vs_points(").unwrap()..src.find("---- removal marks").unwrap()];
+        assert!(!plain.contains("u.ramp.w"));
+    }
+
+    #[test]
+    fn the_see_through_lift_and_the_marks_switch_reach_the_uniforms() {
+        let cam = Camera::default();
+        let mut frame = SceneFrame::new(&cam, [800.0, 600.0]);
+        let u = frame_uniforms(&frame);
+        assert_eq!((u.cut_style[3], u.ramp[3]), (0.0, REMOVAL_SEE_THROUGH_MM), "no marks without a removal colour");
+        assert!(frame.removal_colour.is_none());
+        frame.removal_colour = Some([0.9, 0.2, 0.2]);
+        frame.removal_see_through_mm = 2.5;
+        let u = frame_uniforms(&frame);
+        assert_eq!((u.cut_style[3], u.ramp[3]), (1.0, 2.5));
+        assert_eq!(u.cut_colour[..3], [0.9, 0.2, 0.2]);
+        frame.removal_see_through_mm = -1.0;
+        assert_eq!(frame_uniforms(&frame).ramp[3], 0.0, "never pushes points away from the eye");
+        // The ramp's other fields are where the height shading reads them.
+        assert_eq!(frame_uniforms(&frame).ramp[..2], frame.height_range);
     }
 
     #[test]

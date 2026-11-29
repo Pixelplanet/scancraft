@@ -5,8 +5,10 @@
 //! - `--open <dir>` opens a project at start;
 //! - `--auto <steps>` runs comma-separated steps once the app is idle: `stage:<name>`,
 //!   `select:<pass>`, `selectnode:<merged|mesh|device>`, `start`, `stop`, `same`, `moved`,
-//!   `align`, `alignall`, `accept` (the open proposal: one pass, Align All, Refine All or
-//!   Auto Orient), `pairs`, `refine`, `isolate`, `keep`, `merge`, `save:<dir>`,
+//!   `align`, `alignall`, `altnext` (the next placement of the open Align Pass proposal, after the
+//!   last the best again), `alt:<n>` (placement n: 0 = the best, 1.. the alternatives; no-op when
+//!   the proposal offers none; wraps round), `accept` (the open proposal, with the placement shown: one pass,
+//!   Align All, Refine All or Auto Orient), `pairs`, `refine`, `isolate`, `keep`, `merge`, `save:<dir>`,
 //!   `import:<scan file>`, `autoorient`, `rejectorient`, `datumkind:<plane|axis|point>`,
 //!   `datumonto:<plane|axis>:<xy|yz|zx|x|y|z>`, `datumflip:<plane|axis>` (toggles),
 //!   `datumtol:<mm>` (the datum fit tolerance),
@@ -317,6 +319,12 @@ impl Script {
                 }
             }
             "alignall" => app.align_all(),
+            "altnext" => app.next_placement(),
+            "alt" => {
+                if let Ok(n) = arg.parse::<usize>() {
+                    app.show_placement(n);
+                }
+            }
             "accept" => {
                 if app.poses_preview.is_some() {
                     app.accept_poses();
