@@ -1510,6 +1510,8 @@ fn poses_preview_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                     (false, None, _) => ("could not be placed".to_string(), t.error),
                     (false, Some(_), q) => {
                         let from = p.parent.map(|id| format!(" · from {}", pass_name(app, id))).unwrap_or_default();
+                        // A rival placement is shown for this pass or one it hangs from: nothing measured it here.
+                        let q = if p.moved_from_measured() { None } else { q };
                         match q {
                             Some(q) => {
                                 let verdict = alignment::placed_verdict(&q, p.ambiguity.is_some());
@@ -1527,7 +1529,7 @@ fn poses_preview_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                 // Its own pair has a rival: step to it (the passes hanging from this one move along).
                 if let Some(r) = p.rival {
                     let which = if r.chosen { format!("2 of 2 · {:.0} %", r.ratio * 100.0) } else { "1 of 2 · best".to_string() };
-                    kit::row(ui, "Placement", |ui| kit::value_text(ui, &which, false)).on_hover_text("The placement of this pass against the pass it was placed from. The percentage is the rival's score over the best placement's; the rival is never shown as Good.");
+                    kit::row(ui, "Placement", |ui| kit::value_text(ui, &which, false)).on_hover_text("The placement of this pass against the pass it was placed from. The percentage is the rival's score over the best placement's (judged the way the Ambiguous line is); the rival is never shown as Good.");
                     if kit::wide_button(ui, "Next Placement", Button::Normal, true).on_hover_text("Show the other placement of this pass; the passes placed through it move along. Accept takes what is shown.").clicked() {
                         switch = Some(p.id);
                     }
@@ -1541,7 +1543,7 @@ fn poses_preview_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
             kit::section(ui, "align_all_pairs", "Pairs", true, |ui| {
                 for e in &o.edges {
                     let pair = format!("{} ↔ {}", pass_name(app, e.from), pass_name(app, e.to));
-                    let fit = e.quality.map(|q| format!(" · {}", quality_summary(&q))).unwrap_or_default();
+                    let fit = e.quality.map(|q| format!(" · {}", quality_summary_as(&q, e.shown_verdict().unwrap_or(q.verdict())))).unwrap_or_default();
                     let (text, colour) = match &e.kind {
                         // A pair with a rival is a guess: never the green of a clear one.
                         EdgeKind::Placed => (format!("{pair}: measured, places a pass{fit}"), if e.ambiguity.is_some() { t.warning } else { t.agent_ok }),

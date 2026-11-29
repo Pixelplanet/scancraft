@@ -3,7 +3,7 @@
 //! face 3 mm below the top pass's (a wall), while its mirror image, the bottom face laid onto the
 //! top face, overlaps far more and differs only in where the stickers sit. The true placement
 //! ranks below the mirror image (the wall is weaker evidence than overlap), so the result has to
-//! say that it is a guess. This guards that: a placement that is wrong must be flagged. (On this
+//! say that it is a guess. This test records that behaviour; it does not guard the grazing-aware rival test (the unit test `rival_ratio` in `global.rs` and the `synth_align` numbers of the report do). (On this
 //! hand-built plate the symmetric alternatives flagged it before the grazing-aware rival test as
 //! well; the synthetic scenes of `synth_align` that the new rule changes are in
 //! `docs/reports/2026-11-29-align-all.md`.)

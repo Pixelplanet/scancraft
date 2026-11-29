@@ -4354,6 +4354,7 @@ mod tests {
         // Accepting takes the placement shown and keeps the warning.
         app.accept_poses();
         assert!((app.passes[1].meta.transform.translation - rival_pose.translation).length() < 1e-4);
+        assert!(matches!(app.passes[1].meta.alignment, AlignState::Aligned { quality: None, .. }), "a pass at a rival placement keeps no quality that was measured elsewhere: {:?}", app.passes[1].meta.alignment);
         assert_ne!(app.tone, Tone::Success, "{}", app.status);
         assert!(app.status.contains("another placement fits almost as well for"), "{}", app.status);
     }

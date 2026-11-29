@@ -829,7 +829,7 @@ impl ScanCraftApp {
         let (label, placements): (&str, Vec<(u32, Transform, AlignState)>) = match &preview.proposal {
             Proposal::AlignAll(o) => (
                 "Align All",
-                o.moved().filter_map(|p| p.pose.map(|t| (p.id, t, AlignState::Aligned { method: AlignMethod::AllPasses, quality: p.quality }))).collect(),
+                o.moved().filter_map(|p| p.pose.map(|t| (p.id, t, AlignState::Aligned { method: AlignMethod::AllPasses, quality: if p.moved_from_measured() { None } else { p.quality } }))).collect(),
             ),
             Proposal::Refine(r) => (
                 "Refine All",
