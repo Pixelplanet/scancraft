@@ -52,6 +52,10 @@ sharp field; signs checked against the exact cup); it gave 5 long open stretches
 | `5872064` | `scancraft_synth::loops` (the classifier as a library module) and the test `reconstruct_leaves_no_pinholes_along_convex_edges`. |
 | `c98128a` | Dropped a third part, `Field::past_convex_edge` (a softer free-space check: flip a corner right past an edge when the face beyond sees it in front): it closed some more rim holes (cup 48 → 42, two-pass shell 106 → 99 loops, +2 probes) but flipped corners inside the material beside curved bores: shell screw holes 3.29 → 3.45 and 3.04 → 3.56 mm (true 3.2). |
 
+Side effect: with `round_convex_edges` on, the blended normals are smoothed like the field normals,
+and the tangential test (which uses them) sees smoothed normals again, as in cbdf027 (main used the
+unsmoothed ones).
+
 Make Solid's `DataSurface` (projection onto the data) uses neither setting: Make Solid is
 unchanged (identical probes, rms, genus and watertightness on all 30 scenes).
 
