@@ -6947,6 +6947,7 @@ dependencies = [
  "scancraft-fusion",
  "scancraft-io",
  "scancraft-slam",
+ "serde_json",
  "thiserror 2.0.21",
 ]
 

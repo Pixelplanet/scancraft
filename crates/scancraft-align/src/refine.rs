@@ -501,7 +501,7 @@ impl ShellSystem {
 }
 
 /// Gaussian elimination with partial pivoting on a dense `dim` x `dim` system.
-fn solve(mut a: Vec<f64>, mut b: Vec<f64>, dim: usize) -> Option<Vec<f64>> {
+pub(crate) fn solve(mut a: Vec<f64>, mut b: Vec<f64>, dim: usize) -> Option<Vec<f64>> {
     for col in 0..dim {
         let pivot = (col..dim).max_by(|&i, &j| a[i * dim + col].abs().total_cmp(&a[j * dim + col].abs()))?;
         if a[pivot * dim + col].abs() < 1e-14 {

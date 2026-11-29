@@ -294,6 +294,91 @@ pub fn evaluate_sampled(src: &[Oriented], tgt: &[Oriented], index: &Index, sourc
     }
 }
 
+/// How finely the moved source agrees with the target where both are measured.
+///
+/// [`Quality::rmse_mm`] and the overlap hide the difference between two placements that overlap
+/// equally (a flat part turned half way round, a part turned over onto itself): the 0.4 mm
+/// stickers, ribs or slots of one pass land on bare surface of the other and are inliers of a
+/// 1.5 mm gate all the same. Here every overlapping pair whose point-to-plane residual exceeds a
+/// tolerance of a few noise levels is a *conflict*: both passes measured the surface at the same
+/// place, facing the same way, and disagree.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FineMatch {
+    /// Overlapping sample pairs (same-facing neighbour within the gate).
+    pub pairs: usize,
+    /// 1.4826 times the median absolute residual of those pairs: the noise the placement leaves, mm.
+    pub noise_mm: f32,
+    /// Residuals beyond this are conflicts, mm: [`FINE_FLOOR_MM`] or [`FINE_NOISE_FACTOR`] noise
+    /// levels of the placement itself until [`FineMatch::at`] sets a tolerance shared by several.
+    pub tolerance_mm: f32,
+    /// Fraction of the pairs in conflict.
+    pub conflict: f32,
+    /// Fraction of the pairs beyond each of [`FINE_LADDER_MM`].
+    pub ladder: [f32; FINE_LADDER_MM.len()],
+}
+
+/// The smallest tolerance of [`FineMatch`], mm (twice the scanner's correlated noise at its worst).
+pub const FINE_FLOOR_MM: f32 = 0.1;
+/// Tolerance in noise levels of the placement itself.
+pub const FINE_NOISE_FACTOR: f32 = 3.0;
+/// The tolerances [`FineMatch::ladder`] is measured at, mm.
+pub const FINE_LADDER_MM: [f32; 10] = [0.08, 0.1, 0.12, 0.15, 0.2, 0.25, 0.3, 0.4, 0.55, 0.8];
+
+impl FineMatch {
+    pub const NONE: FineMatch = FineMatch { pairs: 0, noise_mm: 0.0, tolerance_mm: FINE_FLOOR_MM, conflict: 0.0, ladder: [0.0; FINE_LADDER_MM.len()] };
+
+    /// A factor in 0..=1 for [`Quality::score`]-like rankings: 1 without conflicts, one half at
+    /// 5 % conflicts. Too few pairs to judge: 1.
+    pub fn factor(&self) -> f32 {
+        if self.pairs < 100 {
+            return 1.0;
+        }
+        1.0 / (1.0 + (self.conflict / 0.05).powi(2))
+    }
+
+    /// The tolerance several placements of the same pair share: the larger of
+    /// [`FINE_FLOOR_MM`] and [`FINE_NOISE_FACTOR`] times the smallest noise any of them leaves
+    /// (among those with at least 500 pairs; any of them, else). Placements that fit worse than
+    /// the best one then show it as conflicts instead of widening their own tolerance.
+    pub fn shared_tolerance<'a>(matches: impl Iterator<Item = &'a FineMatch> + Clone) -> f32 {
+        let least = |min_pairs: usize| matches.clone().filter(|m| m.pairs >= min_pairs).map(|m| m.noise_mm).fold(f32::INFINITY, f32::min);
+        let noise = if least(500).is_finite() { least(500) } else { least(1) };
+        if noise.is_finite() { FINE_FLOOR_MM.max(FINE_NOISE_FACTOR * noise) } else { FINE_FLOOR_MM }
+    }
+
+    /// The same measurement at the tolerance `tolerance_mm` (rounded up to a step of the ladder).
+    pub fn at(&self, tolerance_mm: f32) -> FineMatch {
+        let step = FINE_LADDER_MM.iter().position(|&t| t >= tolerance_mm - 1e-6).unwrap_or(FINE_LADDER_MM.len() - 1);
+        FineMatch { tolerance_mm: FINE_LADDER_MM[step], conflict: self.ladder[step], ..*self }
+    }
+}
+
+/// [`FineMatch`] of `transform` (target <- source) on already subsampled surfaces: same-facing
+/// neighbours within `gate_mm`, compared point to plane. (The two faces of a wall are not
+/// compared: the wall's thickness varies with the part, which is no disagreement.)
+pub fn fine_match(src: &[Oriented], tgt: &[Oriented], index: &Index, transform: &Transform, gate_mm: f32) -> FineMatch {
+    let m = transform.to_mat4();
+    let gate_sq = gate_mm * gate_mm;
+    let mut residuals: Vec<f32> = src
+        .par_iter()
+        .filter_map(|&(p, n)| {
+            let pw = m.transform_point3(p);
+            let nw = transform.rotation * n;
+            let (d, i) = index.nearest(pw)?;
+            let (q, nt) = tgt[i];
+            (d <= gate_sq && nw.dot(nt) > 0.5).then(|| nt.dot(pw - q).abs())
+        })
+        .collect();
+    if residuals.is_empty() {
+        return FineMatch::NONE;
+    }
+    residuals.sort_by(f32::total_cmp);
+    let noise = 1.4826 * residuals[residuals.len() / 2];
+    let beyond = |tolerance: f32| (residuals.len() - residuals.partition_point(|&r| r <= tolerance)) as f32 / residuals.len() as f32;
+    let ladder = FINE_LADDER_MM.map(beyond);
+    FineMatch { pairs: residuals.len(), noise_mm: noise, ladder, ..FineMatch::NONE }.at(FINE_FLOOR_MM.max(FINE_NOISE_FACTOR * noise))
+}
+
 /// Median, interquartile range and piercing fraction of the shell offsets (sorted in place);
 /// `None` below 20 pairs.
 fn shell_stats(offsets: &mut [f32], samples: usize, pierce_mm: f32) -> Option<Shell> {
@@ -602,6 +687,56 @@ mod tests {
         for (i, v) in ev.iter().enumerate() {
             assert!((v - (i + 1) as f64).abs() < 1e-9, "{ev:?}");
         }
+    }
+
+    /// A flat sheet 60 x 60 mm at about 4 points per mm2 with 0.4 mm discs at `bumps`.
+    fn sheet(bumps: &[(f32, f32)], seed: u64) -> Vec<Oriented> {
+        let mut rng = crate::cloud::Rng::new(seed);
+        (0..14_400)
+            .map(|_| {
+                let (x, y) = (rng.unit() * 60.0, rng.unit() * 60.0);
+                let proud = bumps.iter().any(|&(bx, by)| (x - bx).hypot(y - by) < 5.0);
+                (Vec3::new(x, y, if proud { 0.4 } else { 0.0 } + 0.02 * rng.normal()), Vec3::Z)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn fine_match_counts_stickers_on_bare_surface_as_conflicts() {
+        let bumps = [(15.0, 15.0), (40.0, 20.0), (25.0, 45.0)];
+        let target = sheet(&bumps, 1);
+        let index = Index::new(target.iter().map(|p| p.0).collect());
+        let same = fine_match(&sheet(&bumps, 2), &target, &index, &Transform::default(), 1.5);
+        // The same sheet with its stickers elsewhere: they land on bare surface and vice versa.
+        let moved = fine_match(&sheet(&[(30.0, 10.0), (10.0, 40.0), (45.0, 45.0)], 3), &target, &index, &Transform::default(), 1.5);
+        eprintln!("same {same:?}\nmoved stickers {moved:?}");
+        assert!(same.conflict < 0.01 && same.factor() > 0.95, "{same:?}");
+        // Six discs of 78 mm2 each are 13 % of the sheet; every pair of a sticker over bare surface
+        // (or the reverse) disagrees by 0.4 mm.
+        assert!(moved.conflict > 0.08 && moved.factor() < 0.4, "{moved:?}");
+        // Their plain RMS stays small: the overlap and rmse alone would not tell them apart.
+        let plain = |m: &FineMatch| m.noise_mm;
+        assert!(plain(&moved) < 0.06, "{moved:?}");
+    }
+
+    #[test]
+    fn a_shared_tolerance_makes_a_looser_fit_show_its_conflicts() {
+        let target = sheet(&[], 4);
+        let index = Index::new(target.iter().map(|p| p.0).collect());
+        let tight = fine_match(&sheet(&[], 5), &target, &index, &Transform::default(), 1.5);
+        // 0.3 mm of noise on every point: its own tolerance (three noise levels) widens with it.
+        let mut rng = crate::cloud::Rng::new(6);
+        let rough: Vec<Oriented> = sheet(&[], 7).into_iter().map(|(p, n)| (p + Vec3::Z * 0.25 * rng.normal(), n)).collect();
+        let loose = fine_match(&rough, &target, &index, &Transform::default(), 1.5);
+        eprintln!("tight {tight:?}\nloose {loose:?}");
+        assert!(loose.conflict < 0.05, "judged by its own noise it conflicts with little: {loose:?}");
+        let shared = FineMatch::shared_tolerance([&tight, &loose].into_iter());
+        assert!(shared < loose.tolerance_mm, "shared {shared}, own {}", loose.tolerance_mm);
+        let (t, l) = (tight.at(shared), loose.at(shared));
+        assert!(t.conflict < 0.01 && l.conflict > 0.3, "{t:?} {l:?}");
+        assert!(l.factor() < 0.1 && t.factor() > 0.95);
+        // Too few pairs: no verdict either way.
+        assert_eq!(FineMatch { pairs: 20, conflict: 0.9, ..FineMatch::NONE }.factor(), 1.0);
     }
 
     #[test]

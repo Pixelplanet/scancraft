@@ -19,3 +19,5 @@ scancraft-io.workspace = true
 scancraft-fusion.workspace = true
 image.workspace = true
 env_logger.workspace = true
+# examples/check_overlap.rs: reads a synthetic scene's truth.json.
+serde_json.workspace = true
