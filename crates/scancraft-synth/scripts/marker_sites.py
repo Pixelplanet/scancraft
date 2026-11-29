@@ -2,7 +2,7 @@
 """Per-site report of the marker-site features of a synth_eval run (open share, centre error, ring,
 probe passes), for Reconstruct and Make Solid, and the same for two runs side by side.
 
-    python3 -I marker_sites.py <eval dir> [<eval dir 2>] [--scenes=a,b,c] [--failing]  (--failing: only the sites that fail in the last dir)
+    python3 -I marker_sites.py <eval dir> [<eval dir 2>] [--scenes=a,b,c] [--failing] [--data=<scene dir>]  (--failing: only the sites that fail in the last dir; --data adds totals by kind of site)
 
 Kinds counted as marker sites: `marker_site` (raw sticker) and `marker_hole` (Revo's Fused export).
 A site "fails" when the eval's own checks fail it (`fails` not empty or probes missing); "open" is
@@ -69,6 +69,54 @@ def summary(rows):
     )
 
 
+def categories(data, scene):
+    """site id -> 'cutout' | 'halo' | 'thin' | 'plain' from the scene's truth.json (curved scenes only)."""
+    try:
+        t = json.load(open(os.path.join(data, scene, "truth.json")))
+    except OSError:
+        return {}
+    out = {}
+    for s in t["stickers"]:
+        s = s.get("sticker", s)
+        if s.get("on_table_of_pass") is not None:
+            continue
+        if s.get("cut_radius"):
+            out[s["id"]] = "cutout"
+        elif s.get("halo_radius", 0) > 0:
+            out[s["id"]] = "halo"
+        elif s.get("ring_keep", 1) <= 0.3:
+            out[s["id"]] = "thin"
+        else:
+            out[s["id"]] = "plain"
+    return out
+
+
+def by_category(dirs, data, scenes, mesh):
+    flat = ("flat_", "plate_", "shell_")
+    print(f"\n--- {mesh} by kind of site (curved scenes: all but flat_*, plate_*, shell_*; pass = eval's own checks) ---")
+    for kind in ("cutout", "halo", "thin", "plain"):
+        for curved in (True, False):
+            line = []
+            for d in dirs:
+                rows = []
+                for scene in scenes:
+                    if scene.startswith(flat) == curved:
+                        continue
+                    ev = load(d, scene)
+                    cat = categories(data, scene)
+                    if ev:
+                        rows += [row(f) for f in sites(ev, mesh) if cat.get(f["id"]) == kind]
+                if rows:
+                    n = len(rows)
+                    ok = sum(r["ok"] for r in rows)
+                    op = sum((r["open"] or 0) > 0.02 for r in rows)
+                    cen = [abs(r["centre"]) for r in rows if r["centre"] is not None]
+                    off = sum(c > 0.05 for c in cen)
+                    line.append(f"[{os.path.basename(d.rstrip('/'))}] {ok}/{n} pass, {op} open, {off} centre>0.05, median |centre| {fmt(statistics.median(cen) if cen else None)}")
+            if line:
+                print(f"  {kind:7} {'curved' if curved else 'flat  '}: " + " | ".join(line))
+
+
 def main():
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     scenes = DEFAULT
@@ -77,6 +125,7 @@ def main():
             scenes = a.split("=", 1)[1].split(",")
     dirs = args
     only_failing = "--failing" in sys.argv
+    data = next((a.split("=", 1)[1] for a in sys.argv[1:] if a.startswith("--data=")), None)
     for mesh in ("reconstruct", "solid"):
         print(f"\n=== {mesh} ===")
         totals = [[] for _ in dirs]
@@ -106,6 +155,8 @@ def main():
         print()
         for d, t in zip(dirs, totals):
             print(f"TOTAL [{os.path.basename(d.rstrip('/'))}] {summary(t)}")
+        if data:
+            by_category(dirs, data, scenes, mesh)
 
 
 main()

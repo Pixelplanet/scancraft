@@ -257,7 +257,9 @@ pub fn place(passes: &[PassData], isolations: &[Isolation], poses: &[Transform],
         .collect()
 }
 
-/// `app_project.rs::markers_on_surface`, which calls [`scancraft_mesh::solid::marker_sites`]: a listed
+/// `app_project.rs::markers_on_surface` as it will be once the app calls
+/// [`scancraft_mesh::solid::marker_sites`] (until then the app has the 3 mm rule only, see
+/// `docs/reports/2026-11-29-marker-sites.md`): a listed
 /// marker is a site when a point lies within 3 mm of it or it sits in a round cut-out of about a
 /// sticker's size (Revo's Fused export). `OLD_THREE_MM_RULE=1` in the environment gives the app's
 /// earlier rule (3 mm only) for before / after runs.

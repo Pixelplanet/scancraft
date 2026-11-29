@@ -1787,3 +1787,43 @@ fn the_conic_fit_is_exact_on_a_wide_ring_of_a_ball() {
         assert!(worst < 0.01, "ring to {rmax}: worst {worst}, kappa {}", q.0[10]);
     }
 }
+
+/// A plate z = `amp` sin(1.1 x) (a rough ring round any site) on a 0.4 mm grid; the raised disc of a
+/// sticker at the origin (flat to 4.3 mm, ramp to 5.6, 0.4 mm proud) with `hole` mm cut out of its
+/// middle.
+fn textured_plate_with_sticker(amp: f32, hole: f32) -> (Vec<SolidPoint>, Marker) {
+    let mut pts = Vec::new();
+    for i in -45..=45 {
+        for j in -45..=45 {
+            let (x, y) = (i as f32 * 0.4 + 0.03 * (j % 3) as f32, j as f32 * 0.4 + 0.02 * (i % 5) as f32);
+            let r = x.hypot(y);
+            if r < hole {
+                continue;
+            }
+            let lift = if r < 4.3 { 0.4 } else if r < 5.6 { 0.4 * (5.6 - r) / 1.3 } else { 0.0 };
+            let z = amp * (1.1 * x).sin() + lift;
+            let slope = amp * 1.1 * (1.1 * x).cos();
+            pts.push(SolidPoint { position: Vec3::new(x, y, z), normal: Vec3::new(-slope, 0.0, 1.0).normalize(), scan: 1 });
+        }
+    }
+    let marker = Marker { id: "M".into(), center: Vec3::new(0.0, 0.0, 0.4), normal: Vec3::Z, scan: Some(1), source: MarkerSource::List, radius_mm: 3.0, score: 0.0 };
+    (pts, marker)
+}
+
+#[test]
+fn a_sticker_without_its_dot_and_a_rough_ring_is_still_cut() {
+    // The dot (r < 4.5) is missing but the sticker's raised ring is there: not a cut-out, so the
+    // rough-ring rule for cut-outs (left to the hole filler) does not apply and the site is cut and
+    // filled, as before that rule existed.
+    let (pts, m) = textured_plate_with_sticker(0.22, 4.5);
+    let res = remove_markers(&pts, &[m], &MarkerConfig::default(), None);
+    let o = &res.outcomes[0];
+    assert!(o.annulus_rms_mm > 0.12, "the test needs a rough ring: {o:?}");
+    assert!(o.fill.starts_with("quadric") && o.cut_points > 100, "{o:?}");
+    // The same ring with a true cut-out (nothing proud, hole 5.5 mm) is left to the hole filler.
+    let (pts, m) = textured_plate_with_sticker(0.22, 5.5);
+    let pts: Vec<SolidPoint> = pts.into_iter().filter(|p| p.position.truncate().length() >= 5.5).collect();
+    let res = remove_markers(&pts, &[Marker { center: Vec3::ZERO, ..m }], &MarkerConfig::default(), None);
+    let o = &res.outcomes[0];
+    assert!(o.fill.starts_with("implicit: cut-out"), "{o:?}");
+}

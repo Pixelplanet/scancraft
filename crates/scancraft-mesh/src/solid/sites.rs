@@ -26,6 +26,8 @@ pub const MARKER_ON_SURFACE_MM: f32 = 3.0;
 /// A listed marker with a known radius below this (mm) is not a sticker.
 pub const MIN_STICKER_RADIUS_MM: f32 = 2.0;
 
+/// The nearest points beyond the hole that give the sheet's direction.
+const CUTOUT_RIM_POINTS: usize = 120;
 /// Radius of the neighbourhood searched for a cut-out (mm).
 const CUTOUT_REACH_MM: f32 = 10.0;
 /// A cut-out's hole radius (mean over the directions) must lie in this range (mm): Revo's Fused
@@ -59,7 +61,8 @@ pub struct ListedMarker {
 /// of the surface normals around it, else (a cut-out) the sum of the normals of its rim.
 ///
 /// `surfels` are the surface points (position, unit normal) of the pass's kept surface in the
-/// markers' frame; one pass over them. Replaces the app's `markers_on_surface`.
+/// markers' frame; one pass over them. Meant to replace the app's `markers_on_surface` (the app
+/// calls its own 3 mm rule until it is switched over: see docs/reports/2026-11-29-marker-sites.md).
 pub fn marker_sites(map: &[ListedMarker], surfels: impl Iterator<Item = (Vec3, Vec3)>) -> Vec<Option<Vec3>> {
     let reach = CUTOUT_REACH_MM;
     let cell = |p: Vec3| (p / reach).floor().as_ivec3();
@@ -82,10 +85,13 @@ pub fn marker_sites(map: &[ListedMarker], surfels: impl Iterator<Item = (Vec3, V
             for &k in cells.get(&cell(p)).into_iter().flatten() {
                 let d2 = p.distance_squared(map[k].centre);
                 if d2 < reach * reach {
-                    around[k].push((p, n));
                     if d2 < MARKER_ON_SURFACE_MM * MARKER_ON_SURFACE_MM {
                         near[k] = true;
                         normal_sum[k] += n;
+                        // A marker with a point within 3 mm needs no look at its surroundings.
+                        around[k] = Vec::new();
+                    } else if !near[k] {
+                        around[k].push((p, n));
                     }
                 }
             }
@@ -114,8 +120,15 @@ pub fn cutout_normal(m: &ListedMarker, around: &[(Vec3, Vec3)]) -> Option<Vec3> 
     if around.len() < 6 * CUTOUT_SECTORS {
         return None;
     }
-    // The sheet's direction: the listed normal, else the rim's own.
-    let rim_sum: Vec3 = around.iter().filter(|(p, _)| p.distance(m.centre) > CUTOUT_RADIUS_MM.0).map(|(_, n)| *n).sum();
+    // The sheet's direction: the listed normal, else the rim's own. The rim is the nearest points
+    // beyond the hole (on a thin part the far face lies a little further, with the opposite normal).
+    let mut rim: Vec<(f32, Vec3)> = around.iter().map(|(p, n)| (p.distance(m.centre), *n)).filter(|(d, _)| *d > CUTOUT_RADIUS_MM.0).collect();
+    let near = rim.len().min(CUTOUT_RIM_POINTS);
+    if near == 0 {
+        return None;
+    }
+    rim.select_nth_unstable_by(near - 1, |a, b| a.0.total_cmp(&b.0));
+    let rim_sum: Vec3 = rim[..near].iter().map(|(_, n)| *n).sum();
     let listed = m.normal.map(Vec3::normalize_or_zero).filter(|n| *n != Vec3::ZERO);
     let n = match listed {
         // The sign comes from the data (a list's normal may point into the part).
@@ -139,8 +152,9 @@ pub fn cutout_normal(m: &ListedMarker, around: &[(Vec3, Vec3)]) -> Option<Vec3> 
         let d = *p - m.centre;
         let (u, v, h) = (d.dot(eu), d.dot(ev), d.dot(n));
         let r = u.hypot(v);
-        if r < CUTOUT_CLEAR_MM && h.abs() < 2.0 {
-            // Anything standing in the hole: not a cut-out.
+        if r < CUTOUT_CLEAR_MM && h.abs() < 2.0 && pn.dot(n) > -0.5 {
+            // Anything standing in the hole (the far face of a thin part, facing away, is not): not
+            // a cut-out.
             return None;
         }
         if pn.dot(n) < 0.5 {
@@ -308,5 +322,17 @@ mod tests {
             }
         }
         assert!(marker_sites(&[listed(Some(Vec3::Z), Some(3.0))], pts.into_iter())[0].is_some());
+    }
+
+    #[test]
+    fn a_cutout_in_a_thin_part_with_its_far_face_scanned_is_a_site() {
+        // A 1 mm sheet scanned from both sides: the far face (normal down) lies under the hole,
+        // inside the clear zone, and under the rim, with the same area as the rim.
+        let mut pts = plate(5.5, 14.0);
+        pts.extend(plate(0.0, 14.0).into_iter().map(|(p, _)| (p - Vec3::Z, -Vec3::Z)));
+        // With the listed normal (Revo's list has one; without it, or with it pointing into the part,
+        // the far face under the hole is the nearer surface and wins the sign).
+        let n = marker_sites(&[listed(Some(Vec3::Z), Some(3.0))], pts.iter().copied())[0];
+        assert!(n.is_some_and(|n| n.dot(Vec3::Z) > 0.99), "{n:?}");
     }
 }
