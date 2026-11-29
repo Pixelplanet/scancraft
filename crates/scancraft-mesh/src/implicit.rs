@@ -99,7 +99,9 @@ pub struct SurfaceConfig {
     /// the plain field puts its top at the mean of the stroke and the plate around it, and the
     /// outlier pass dropped the floors of engravings. Noise and a smooth curved surface do not
     /// stand in layers (only points facing within ~14° of the gradient are compared, and the
-    /// spread must stand clearly above the noise), so the wide kernel stays on them.
+    /// spread must stand clearly above the noise), so the wide kernel stays on them. The relief
+    /// field runs over the input normals (smoothed among similar ones, [`PointGrid::nr`]), not the
+    /// refitted ones, whose plane fit straddles the relief's levels.
     pub relief_kernel: f32,
     /// Times every edge whose midpoint lies more than [`REFINE_TOLERANCE`] off the surface, between
     /// vertex normals more than [`REFINE_ANGLE_DEG`] apart, is split, the new vertex put onto the
@@ -136,6 +138,8 @@ impl Default for SurfaceConfig {
 const RELIEF_SPREAD_NOISE: f32 = 3.0;
 /// ... and at least this much (mm), for the smaller kernel to take over (fully at twice that).
 const RELIEF_SPREAD_MIN: f32 = 0.02;
+/// [`PointGrid::nr`]: the input normals are smoothed over this many spacings.
+const RELIEF_NORMAL_RADIUS: f32 = 1.5;
 /// Points facing within this cosine of the field's gradient count as layers of one surface in the
 /// relief test (about 14°): a smooth curved surface's points within `h` face further apart than
 /// that, the top and the floor of relief face the same way.
@@ -184,6 +188,9 @@ struct PointGrid {
     /// Per point: another layer of points facing the same way lies right in front of or behind
     /// it ([`stacked_layers`]); empty = none marked. The relief field stays off there.
     stacked: Vec<bool>,
+    /// Normals of the relief field ([`SurfaceConfig::relief_kernel`]): the input normals before
+    /// the refit, smoothed bilaterally over [`RELIEF_NORMAL_RADIUS`] spacings; empty = `n`.
+    nr: Vec<Vec3>,
     /// Cell -> range into the arrays.
     ranges: HashMap<IVec3, (u32, u32)>,
 }
@@ -211,12 +218,18 @@ impl PointGrid {
         let n = keyed.iter().map(|(_, e)| e.1).collect();
         let w = keyed.iter().map(|(_, e)| e.2).collect();
         let nt = keyed.iter().map(|(_, e)| e.3).collect();
-        PointGrid { cell, p, n, w, nt, nb: Vec::new(), tan: Vec::new(), noise: 0.0, stacked: Vec::new(), ranges }
+        PointGrid { cell, p, n, w, nt, nb: Vec::new(), tan: Vec::new(), noise: 0.0, stacked: Vec::new(), nr: Vec::new(), ranges }
     }
 
     /// The points whose `keep` flag is set, in a new grid of side `cell`.
     fn subset(&self, keep: impl Fn(usize) -> bool, cell: f32) -> Self {
-        Self::with_tangent_normals((0..self.p.len()).filter(|&i| keep(i)).map(|i| (self.p[i], self.n[i], self.w[i], self.nt[i])).collect(), cell)
+        let mut g = Self::with_tangent_normals((0..self.p.len()).filter(|&i| keep(i)).map(|i| (self.p[i], self.n[i], self.w[i], self.nt[i])).collect(), cell);
+        if !self.nr.is_empty() {
+            // The new grid is sorted by cell: carry the relief normals over by position.
+            let by_position: HashMap<[u32; 3], Vec3> = (0..self.p.len()).filter(|&i| keep(i)).map(|i| (self.p[i].to_array().map(f32::to_bits), self.nr[i])).collect();
+            g.nr = g.p.iter().zip(&g.n).map(|(p, n)| by_position.get(&p.to_array().map(f32::to_bits)).copied().unwrap_or(*n)).collect();
+        }
+        g
     }
 
     /// Calls `f(index)` for every point in the cells overlapping the cube of half-side `r`.
@@ -578,7 +591,10 @@ impl<'a> Field<'a> {
                 let spread = (s2 / sw - mean * mean).max(0.0).sqrt();
                 let blend = (spread / self.fine_spread - 1.0).clamp(0.0, 1.0);
                 if blend > 0.0 {
-                    if let Some((ff, fg)) = self.eval_with(x, false, skip, self.fine_h, Some(side), normals) {
+                    // Over the relief normals in place of the sharp ones (the blended field of
+                    // `rounded` keeps its own).
+                    let fine_normals = if !g.nr.is_empty() && std::ptr::eq(normals.as_ptr(), g.n.as_ptr()) { &g.nr[..] } else { normals };
+                    if let Some((ff, fg)) = self.eval_with(x, false, skip, self.fine_h, Some(side), fine_normals) {
                         f += blend * (ff - f);
                         grad += blend * (fg - grad);
                     }
@@ -1455,6 +1471,13 @@ fn field_points(cloud: &PointCloud, config: &SurfaceConfig, stats: &mut SurfaceS
         if stats.removed_outliers > 0 {
             grid = PointGrid::new(kept, h);
         }
+    }
+    if config.relief_kernel > 0.0 && config.outlier_sigma > 0.0 {
+        // The refit fits a plane over 2.5 spacings, which straddles the levels of relief narrower
+        // than that and tilts the normals at a stroke's edges towards the plate; the input normals
+        // keep the step (30-50° at the edges of the synthetic strokes). Smoothed only among similar
+        // ones, they keep it and lose most of their noise.
+        grid.nr = smoothed_from(&grid, &grid.n, RELIEF_NORMAL_RADIUS * spacing);
     }
     if config.refit_normals {
         refit_normals(&mut grid, 2.5 * spacing);
