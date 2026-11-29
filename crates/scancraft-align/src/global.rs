@@ -12,7 +12,7 @@ use scancraft_slam::point_to_plane::{align, PlaneTarget};
 
 use crate::cloud::{downsample, downsample_to, extent, Index, Rng};
 use crate::features::{correspondences, fpfh};
-use crate::quality::{dominant_direction, evaluate_sampled, fine_match, fine_match_grazing, FineMatch, QualityConfig};
+use crate::quality::{dominant_direction, evaluate_sampled, fine_match_both, FineMatch, QualityConfig};
 use crate::symmetry::{alternates, Symmetry};
 use crate::{rigid, Agreement, AlignError, Alignment, Oriented, PassCloud, Quality, Verdict};
 
@@ -166,7 +166,7 @@ pub struct Candidate {
     pub fine: FineMatch,
     /// The same, target moved onto the source by the inverse.
     pub reverse_fine: FineMatch,
-    /// [`Candidate::fine`] judged at the grazing-aware tolerance ([`fine_match_grazing`]).
+    /// [`Candidate::fine`] judged at the grazing-aware tolerance ([`crate::quality::fine_match_grazing`]).
     pub fine_grazing: FineMatch,
     /// The same, target moved onto the source by the inverse.
     pub reverse_fine_grazing: FineMatch,
@@ -318,10 +318,8 @@ pub fn align_robust(source: &PassCloud, target: &PassCloud, config: &RobustConfi
         .map(|&(voxel_mm, reversed, transform)| {
             let forward = evaluate_sampled(&src, &tgt, &tgt_index, source, target, &transform, qconfig);
             let reverse = evaluate_sampled(&tgt, &src, &src_index, target, source, &transform.inverse(), qconfig);
-            let fine = fine_match(&src, &tgt, &tgt_index, &transform, qconfig.gate_mm);
-            let reverse_fine = fine_match(&tgt, &src, &src_index, &transform.inverse(), qconfig.gate_mm);
-            let fine_grazing = fine_match_grazing(&src, &tgt, &tgt_index, &transform, qconfig.gate_mm, tgt_view);
-            let reverse_fine_grazing = fine_match_grazing(&tgt, &src, &src_index, &transform.inverse(), qconfig.gate_mm, src_view);
+            let (fine, fine_grazing) = fine_match_both(&src, &tgt, &tgt_index, &transform, qconfig.gate_mm, tgt_view);
+            let (reverse_fine, reverse_fine_grazing) = fine_match_both(&tgt, &src, &src_index, &transform.inverse(), qconfig.gate_mm, src_view);
             Candidate { alignment: Alignment { transform, quality: forward }, reverse, voxel_mm, reversed, fine, reverse_fine, fine_grazing, reverse_fine_grazing, symmetry: None }
         })
         .collect();
@@ -387,10 +385,8 @@ pub fn align_robust(source: &PassCloud, target: &PassCloud, config: &RobustConfi
         let evaluate = |transform: Transform, what: Symmetry, reversed: bool| -> Candidate {
             let forward = evaluate_sampled(&src, &tgt, &tgt_index, source, target, &transform, qconfig);
             let reverse = evaluate_sampled(&tgt, &src, &src_index, target, source, &transform.inverse(), qconfig);
-            let fine = fine_match(&src, &tgt, &tgt_index, &transform, qconfig.gate_mm);
-            let reverse_fine = fine_match(&tgt, &src, &src_index, &transform.inverse(), qconfig.gate_mm);
-            let fine_grazing = fine_match_grazing(&src, &tgt, &tgt_index, &transform, qconfig.gate_mm, tgt_view);
-            let reverse_fine_grazing = fine_match_grazing(&tgt, &src, &src_index, &transform.inverse(), qconfig.gate_mm, src_view);
+            let (fine, fine_grazing) = fine_match_both(&src, &tgt, &tgt_index, &transform, qconfig.gate_mm, tgt_view);
+            let (reverse_fine, reverse_fine_grazing) = fine_match_both(&tgt, &src, &src_index, &transform.inverse(), qconfig.gate_mm, src_view);
             Candidate { alignment: Alignment { transform, quality: forward }, reverse, voxel_mm: grid, reversed, fine, reverse_fine, fine_grazing, reverse_fine_grazing, symmetry: Some(what) }
         };
         // Alternatives that contradict the data are of no interest.

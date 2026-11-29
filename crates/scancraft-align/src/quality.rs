@@ -382,6 +382,11 @@ pub fn dominant_direction(points: &[Oriented]) -> Option<Vec3> {
 /// `1 / max(|n . view|, 1 / GRAZING_FACTOR_MAX)`, `n` the target normal and `view` the direction
 /// the target mostly faces ([`dominant_direction`]); `None`: one tolerance for all pairs.
 pub fn fine_match_grazing(src: &[Oriented], tgt: &[Oriented], index: &Index, transform: &Transform, gate_mm: f32, view: Option<Vec3>) -> FineMatch {
+    fine_match_both(src, tgt, index, transform, gate_mm, view).1
+}
+
+/// [`fine_match`] and [`fine_match_grazing`] from one pass over the pairs: (plain, grazing-aware).
+pub fn fine_match_both(src: &[Oriented], tgt: &[Oriented], index: &Index, transform: &Transform, gate_mm: f32, view: Option<Vec3>) -> (FineMatch, FineMatch) {
     let m = transform.to_mat4();
     let gate_sq = gate_mm * gate_mm;
     // (residual, tolerance factor of the pair)
@@ -399,14 +404,17 @@ pub fn fine_match_grazing(src: &[Oriented], tgt: &[Oriented], index: &Index, tra
         })
         .collect();
     if pairs.is_empty() {
-        return FineMatch::NONE;
+        return (FineMatch::NONE, FineMatch::NONE);
     }
     let mut residuals: Vec<f32> = pairs.iter().map(|p| p.0).collect();
     residuals.sort_by(f32::total_cmp);
     let noise = 1.4826 * residuals[residuals.len() / 2];
-    let beyond = |tolerance: f32| pairs.iter().filter(|&&(r, factor)| r > tolerance * factor).count() as f32 / pairs.len() as f32;
-    let ladder = FINE_LADDER_MM.map(beyond);
-    FineMatch { pairs: pairs.len(), noise_mm: noise, ladder, ..FineMatch::NONE }.at(FINE_FLOOR_MM.max(FINE_NOISE_FACTOR * noise))
+    let n = pairs.len() as f32;
+    let plain = FINE_LADDER_MM.map(|t| (residuals.len() - residuals.partition_point(|&r| r <= t)) as f32 / n);
+    let grazing = FINE_LADDER_MM.map(|t| pairs.iter().filter(|&&(r, factor)| r > t * factor).count() as f32 / n);
+    let tolerance = FINE_FLOOR_MM.max(FINE_NOISE_FACTOR * noise);
+    let make = |ladder| FineMatch { pairs: pairs.len(), noise_mm: noise, ladder, ..FineMatch::NONE }.at(tolerance);
+    (make(plain), make(grazing))
 }
 
 /// Median, interquartile range and piercing fraction of the shell offsets (sorted in place);
