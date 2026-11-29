@@ -948,6 +948,150 @@ fn dropout_in_a_thin_one_sided_wall_gives_no_tunnel() {
 }
 
 #[test]
+fn edge_points_with_blended_normals_stay_but_strays_behind_a_face_go() {
+    // Strays behind a face face the sheet in front of them (0-20 degrees; the test's own premise:
+    // the same view). The last row of a face at a convex edge (a grazing view leaves the rest of
+    // the face near the edge unsampled) has the *other* face of the edge as its "sheet in front",
+    // 0.4-1.6 mm away with nothing between: it passes every other test, but its normal, blended
+    // across the edge, stands 60-90 degrees across that sheet. It is part of the surface.
+    let w = |p: Vec3, n: Vec3| WorkPoint { p, n, scan: 1, kind: PointKind::Measured, area: 0.0 };
+    let mut k = 0u32;
+    let mut e = || {
+        k = k.wrapping_mul(1664525).wrapping_add(1013904223);
+        ((k >> 8) as f32 / (1u32 << 24) as f32 - 0.5) * 2.0
+    };
+    // A face seen from in front, laser lines 0.8 mm behind it (2 mm wide, 9 mm apart).
+    let mut face = Vec::new();
+    let mut strays = Vec::new();
+    for i in 0..80 {
+        for j in 0..60 {
+            let (x, y) = (i as f32 * 0.5, j as f32 * 0.5);
+            face.push(w(Vec3::new(x + 0.1 * e(), y + 0.1 * e(), 0.03 * e()), Vec3::Z));
+            if (x + 0.03 * (y - 15.0).powi(2)).rem_euclid(9.0) < 2.0 && x > 3.0 && x < 37.0 && y > 3.0 && y < 27.0 {
+                let n = if i % 6 == 0 { Vec3::Z } else { -Vec3::Z };
+                strays.push(w(Vec3::new(x + 0.2 + 0.1 * e(), y + 0.2 + 0.1 * e(), -0.8 + 0.12 * e()), n));
+            }
+        }
+    }
+    // A convex edge: the top face (z = 0) with its last row 1.1 mm short of the edge at x = 60,
+    // the side face reaching 0.9 mm above the top (the edge pixels). The normals of the last
+    // 0.7 mm of the top are blended 30 degrees towards the side: they stand 60 degrees across
+    // the side face, which is the "sheet in front" of the last row (the measured edge points of
+    // the synthetic scenes stand at 70-94 degrees).
+    let mut edge = Vec::new();
+    for j in 0..=26 {
+        let y = j as f32 * 0.3;
+        for i in 0..=30 {
+            let x = 49.9 + i as f32 * 0.3;
+            if x > 58.95 {
+                continue;
+            }
+            let n = if x > 58.3 { Vec3::new(0.5, 0.0, 0.866).normalize() } else { Vec3::Z };
+            edge.push(w(Vec3::new(x + 0.03 * e(), y, 0.02 * e()), n));
+        }
+        for d in -3..=15 {
+            edge.push(w(Vec3::new(60.0, y, -(d as f32) * 0.3), Vec3::X));
+        }
+    }
+    let edge_row = |p: &WorkPoint| p.p.x > 58.8 && p.p.x < 59.0 && p.p.y > 1.0 && p.p.y < 7.0;
+    let (n_row, n_strays) = (edge.iter().filter(|p| edge_row(p)).count(), strays.len());
+    assert!(n_row >= 15);
+    let mut pts = face;
+    pts.extend(edge);
+    pts.extend(strays);
+    // Premise: without the facing guard (the test as it was) the edge row goes, so the test below
+    // is about the guard and nothing else.
+    let mut unguarded = pts.clone();
+    prep::drop_behind_strays_facing(&mut unguarded, 2.0, 0.4, 1.6, 0.0);
+    let lost = n_row - unguarded.iter().filter(|p| edge_row(p)).count();
+    assert!(lost == n_row, "only {lost} of {n_row} edge points go without the guard: the edge does not mimic the failure");
+    let dropped = prep::drop_behind_strays(&mut pts, 2.0, 0.4, 1.6);
+    let row_left = pts.iter().filter(|p| edge_row(p)).count();
+    let strays_left = pts.iter().filter(|p| p.p.z < -0.4 && p.p.x < 45.0).count();
+    assert_eq!(row_left, n_row, "{} of {n_row} edge points dropped ({dropped} dropped in all)", n_row - row_left);
+    assert!(strays_left * 20 <= n_strays, "{strays_left} of {n_strays} strays left ({dropped} dropped)");
+    // The same through the public wrapper (what Remove Strays calls).
+    let oriented: Vec<(Vec3, Vec3)> = pts.iter().map(|p| (p.p, p.n)).collect();
+    assert_eq!(prep::behind_strays(&oriented, 2.0, 0.4, 1.6).iter().filter(|s| **s).count(), 0, "the survivors are no strays");
+}
+
+/// A face (z = 0, normals +Z, 0.5 mm grid with jitter) and the given stray points behind it.
+fn face_with_strays(strays: Vec<WorkPoint>) -> Vec<WorkPoint> {
+    let mut k = 7u32;
+    let mut e = || {
+        k = k.wrapping_mul(1664525).wrapping_add(1013904223);
+        ((k >> 8) as f32 / (1u32 << 24) as f32 - 0.5) * 2.0
+    };
+    let mut pts = Vec::new();
+    for i in 0..80 {
+        for j in 0..60 {
+            let p = Vec3::new(i as f32 * 0.5 + 0.1 * e(), j as f32 * 0.5 + 0.1 * e(), 0.03 * e());
+            pts.push(WorkPoint { p, n: Vec3::Z, scan: 1, kind: PointKind::Measured, area: 0.0 });
+        }
+    }
+    pts.extend(strays);
+    pts
+}
+
+#[test]
+fn strays_with_stored_normals_across_the_sheet_still_go() {
+    // Laser strays 0.8 mm behind a face (2 mm wide lines, 9 mm apart) whose *stored* normals stand
+    // 30-80 degrees off the sheet normal, as on the Revo scans (S3's lattice: 47 % beyond 30
+    // degrees). A guard on the stored normal at 30 degrees keeps most of them; the guard on the
+    // plane of the layer does not look at the stored normal and drops them.
+    let mut k = 99u32;
+    let mut e = || {
+        k = k.wrapping_mul(1664525).wrapping_add(1013904223);
+        ((k >> 8) as f32 / (1u32 << 24) as f32 - 0.5) * 2.0
+    };
+    let mut strays = Vec::new();
+    for i in 0..80 {
+        for j in 0..60 {
+            let (x, y) = (i as f32 * 0.5, j as f32 * 0.5);
+            if (x + 0.03 * (y - 15.0).powi(2)).rem_euclid(9.0) < 2.0 && x > 3.0 && x < 37.0 && y > 3.0 && y < 27.0 {
+                let (tilt, az) = ((55.0 + 25.0 * e()).to_radians(), std::f32::consts::PI * e());
+                let n = Vec3::new(tilt.sin() * az.cos(), tilt.sin() * az.sin(), tilt.cos());
+                strays.push(WorkPoint { p: Vec3::new(x + 0.2 + 0.1 * e(), y + 0.2 + 0.1 * e(), -0.8 + 0.12 * e()), n, scan: 1, kind: PointKind::Measured, area: 0.0 });
+            }
+        }
+    }
+    let n_strays = strays.len();
+    // What a stored-normal guard at 30 degrees would keep.
+    let kept_by_stored = strays.iter().filter(|s| s.n.dot(Vec3::Z).abs() < 30f32.to_radians().cos()).count();
+    assert!(n_strays > 200 && kept_by_stored * 10 >= n_strays * 9, "a stored-normal guard keeps {kept_by_stored} of {n_strays}: the strays do not mimic the failure");
+    let mut pts = face_with_strays(strays);
+    let n_face = pts.len() - n_strays;
+    let dropped = prep::drop_behind_strays(&mut pts, 2.0, 0.4, 1.6);
+    assert!(dropped * 20 >= n_strays * 19, "only {dropped} of {n_strays} strays dropped");
+    assert!(pts.len() >= n_face, "the face lost {} points", n_face - pts.len().min(n_face));
+}
+
+#[test]
+fn stray_lines_too_thin_for_a_plane_and_lone_strays_fall_back_to_the_plain_test() {
+    // The guard needs a layer that is a sheet (second-axis spread >= LAYER_MIN_SPREAD_MM) with at
+    // least 5 points; otherwise it takes no part and the plain test decides, which drops these.
+    let mut k = 5u32;
+    let mut e = || {
+        k = k.wrapping_mul(1664525).wrapping_add(1013904223);
+        ((k >> 8) as f32 / (1u32 << 24) as f32 - 0.5) * 2.0
+    };
+    let stray = |p: Vec3| WorkPoint { p, n: Vec3::X, scan: 1, kind: PointKind::Measured, area: 0.0 };
+    // A single line of points, 0.1 mm wide, 0.8 mm behind the face.
+    let line: Vec<WorkPoint> = (0..60).map(|i| stray(Vec3::new(10.0 + i as f32 * 0.3, 15.0 + 0.05 * e(), -0.8 + 0.03 * e()))).collect();
+    // Three lone points, well apart from each other (fewer than 5 in their layer).
+    let lone: Vec<WorkPoint> = [(8.0, 8.0), (20.0, 22.0), (30.0, 6.0)].iter().map(|&(x, y)| stray(Vec3::new(x, y, -0.8))).collect();
+    for (name, strays) in [("line", line), ("lone points", lone)] {
+        let n = strays.len();
+        let mut unguarded = face_with_strays(strays.clone());
+        let off = prep::drop_behind_strays_facing(&mut unguarded, 2.0, 0.4, 1.6, 0.0);
+        assert!(off * 10 >= n * 9, "{name}: the plain test drops only {off} of {n}: no premise");
+        let mut guarded = face_with_strays(strays);
+        let on = prep::drop_behind_strays(&mut guarded, 2.0, 0.4, 1.6);
+        assert_eq!(on, off, "{name}: the guard must fall back to the plain test");
+    }
+}
+
+#[test]
 fn thin_wall_seen_from_both_sides_is_no_laser_stray() {
     // A plate 0.8-1.5 mm thick seen from both sides by one scan, one face sampled more sparsely
     // (a grazing view): its faces are 0.4-1.6 mm apart with nothing between, like a stray layer

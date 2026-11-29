@@ -260,19 +260,41 @@ impl ThicknessMap {
     }
 }
 
+/// A point [`drop_behind_strays`] takes for a stray is kept when the plane of its own layer
+/// ([`layer_normal`]) stands more than this many degrees across the sheet in front of it (cosine
+/// below). On the Revo scans 96 % of S3's real strays (the laser lattice) stay flagged this way and
+/// 89 % of the surface points the unguarded test takes there are kept (they stand 20-60 degrees
+/// across); edge points of the synthetic scenes stand at 70-90 degrees.
+pub const STRAY_FACING_DEG: f32 = 20.0;
+
 /// Drops laser-line strays behind a surface (cross-line laser scans): lines of points about a
 /// millimetre *behind* the surface the same scan sees in front of them, inside the wall, with an
-/// empty gap between. A point goes when at least 6 points of its own scan lie `min_mm`..`max_mm`
-/// in front of it, measured along their own normals, within `radius` across and centred over it
-/// (the surface it is behind; the top of a step beside a floor point is off to one side), 1.3
-/// times as many as in its own layer there (seen from the surface the strays are a sheet in front
-/// too, but a sparser one: lines), and no point of its scan lies in the gap: within 0.6 mm of the line from it towards
-/// that surface, 0.25 mm from it up to 0.2 mm short of the surface. Along a line the strays are as
-/// dense as the surface, so density tests miss them. Points behind a face near a convex edge
-/// (the other face of the edge) have their own face running through that gap and stay. The other
-/// face of a thin wall seen from both sides lies behind nearly all of the face in front, not in
-/// lines, and stays too ([`behind_layer_is_a_face`]), however much sparser it is sampled.
+/// empty gap between. Along a line the strays are as dense as the surface, so density tests miss
+/// them. A point goes when
+/// - at least 6 points of its own scan lie `min_mm`..`max_mm` in front of it, measured along their
+///   own normals, within `radius` across and centred over it (the surface it is behind; the top of
+///   a step beside a floor point is off to one side);
+/// - they are 1.3 times as many as in its own layer there (seen from the surface the strays are a
+///   sheet in front too, but a sparser one: lines);
+/// - no point of its scan lies in the gap: within 0.6 mm of the line from it towards that
+///   surface, 0.25 mm from it up to 0.2 mm short of the surface.
+///
+/// It stays when
+/// - the plane of its own layer stands more than [`STRAY_FACING_DEG`] across the sheet in front of
+///   it (an edge point: the sheet in front is the other face of the edge, whose own face runs
+///   through the gap; or a surface point whose sheet in front is the same surface seen through
+///   tilted normals);
+/// - the layer behind the sheet is the other face of a thin wall seen from both sides: it lies
+///   behind nearly all of the face in front, not in lines, however much sparser it is sampled
+///   ([`behind_layer_is_a_face`]).
 pub fn drop_behind_strays(pts: &mut Vec<WorkPoint>, radius: f32, min_mm: f32, max_mm: f32) -> usize {
+    drop_behind_strays_facing(pts, radius, min_mm, max_mm, STRAY_FACING_DEG.to_radians().cos())
+}
+
+/// [`drop_behind_strays`] with the facing guard's cosine given: a point stays when
+/// `|n . f| < facing_cos`, `n` the plane of its layer ([`layer_normal`]). `0.0` switches the guard
+/// off (the test as it was before the guard, which the unit tests use to show what it changes).
+pub(super) fn drop_behind_strays_facing(pts: &mut Vec<WorkPoint>, radius: f32, min_mm: f32, max_mm: f32, facing_cos: f32) -> usize {
     let pos: Vec<Vec3> = pts.iter().map(|p| p.p).collect();
     let grid = PointGrid::new(&pos, radius.max(0.5));
     let reach = (radius * radius + max_mm * max_mm).sqrt();
@@ -341,7 +363,17 @@ pub fn drop_behind_strays(pts: &mut Vec<WorkPoint>, radius: f32, min_mm: f32, ma
                     blocked += 1;
                 }
             });
-            blocked <= 1 && !behind_layer_is_a_face(p, i, f, &pts[..], &pos, &grid, min_mm, max_mm, radius)
+            if blocked > 1 || behind_layer_is_a_face(p, i, f, &pts[..], &pos, &grid, min_mm, max_mm, radius) {
+                return false;
+            }
+            // Facing guard (last, it is the dearest test): a stray layer lies parallel to the
+            // surface in front of it, so the plane of its own layer faces that sheet. A surface
+            // point whose "sheet in front" is the other face of an edge, or the same surface seen
+            // through tilted normals (S3's grazing band on the Revo part: there the sheet in front
+            // lies on the surface too, f 20-60 degrees off the true normal), has its own layer
+            // standing across `f` and stays. The plane of the layer, not the stored normal
+            // ([`layer_normal`]).
+            !(facing_cos > 0.0 && layer_normal(p, f, &pts[..], &pos, &grid, (radius, min_mm, max_mm)).is_some_and(|n| f.dot(n).abs() < facing_cos))
         })
         .collect();
     let before = pts.len();
@@ -354,17 +386,90 @@ pub fn drop_behind_strays(pts: &mut Vec<WorkPoint>, radius: f32, min_mm: f32, ma
     before - pts.len()
 }
 
+/// The plane of the layer through `p` with the sheet in front of it (direction `f`) left out:
+/// the smallest principal axis of the points of its scan within `radius` that are not part of
+/// that sheet (the points [`drop_behind_strays`] counted as it: `min_mm..max_mm` in front along
+/// their own normals) and lie from [`LAYER_BACK_MM`] behind to [`LAYER_FRONT_MM`] in front of `p`
+/// along `f` (its own layer, not the far face of a thin wall or deeper layers). `None` with fewer than 5 such points or a layer that
+/// is a line rather than a sheet ([`LAYER_MIN_SPREAD_MM`]); the guard then takes no part.
+/// `range` is `(radius, min_mm, max_mm)` of the test.
+///
+/// Not the stored normal: on the Revo scans (S3's laser lattice; strays and surface told apart by
+/// the other scans, S2 covering the lattice area cleanly) the stored normals of the strays stand
+/// anywhere from 0 to 90 degrees across `f` (47 % beyond 30), the layer normals of most of them
+/// within 20; the surface points the test takes stand 20-60 degrees across with the layer normal.
+/// Measured in `E:/Claude/eval/stray-guard` (not in the repository).
+fn layer_normal(p: &WorkPoint, f: Vec3, pts: &[WorkPoint], pos: &[Vec3], grid: &PointGrid, range: (f32, f32, f32)) -> Option<Vec3> {
+    let (radius, min_mm, max_mm) = range;
+    let (mut s, mut ss, mut k) = (Vec3::ZERO, glam::Mat3::ZERO, 0usize);
+    grid.for_each_within(pos, p.p, radius, |j, _| {
+        let q = &pts[j as usize];
+        if q.scan != p.scan || q.kind != PointKind::Measured {
+            return;
+        }
+        let d = q.p - p.p;
+        let h = d.dot(q.n);
+        if h >= min_mm && h <= max_mm && (d - q.n * h).length_squared() <= radius * radius {
+            return;
+        }
+        let t = d.dot(f);
+        if (-LAYER_BACK_MM..=LAYER_FRONT_MM).contains(&t) {
+            s += d;
+            ss += glam::Mat3::from_cols(d * d.x, d * d.y, d * d.z);
+            k += 1;
+        }
+    });
+    if k < 5 {
+        return None;
+    }
+    let m = s / k as f32;
+    let cov = ss * (1.0 / k as f32) - glam::Mat3::from_cols(m * m.x, m * m.y, m * m.z);
+    let n = crate::normals::compute_normal_from_covariance(cov);
+    // A plane needs a layer that spreads both ways: across a line (a thin stray line, or one the
+    // earlier clean-up thinned) the smallest axis turns anywhere about the line.
+    let (u, v) = n.any_orthonormal_pair();
+    let (a, b, c) = (u.dot(cov * u), u.dot(cov * v), v.dot(cov * v));
+    let mid = 0.5 * (a + c) - (0.25 * (a - c) * (a - c) + b * b).sqrt();
+    (mid >= LAYER_MIN_SPREAD_MM * LAYER_MIN_SPREAD_MM).then_some(n)
+}
+
+/// How far in front of `p` along `f` (mm) the points of its own layer may lie for [`layer_normal`]
+/// (the sheet in front is left out by its own definition; this catches what that misses).
+const LAYER_FRONT_MM: f32 = 0.3;
+
+/// How far behind `p` along `f` (mm) they may lie: the test's `radius`, so the far face of a thin
+/// wall and deeper layers stay out. A tighter band (1 mm) costs surface points the guard keeps
+/// (89 % -> 83 % on S3), a band round the point only (0.3 mm) turns a tilted layer into a line
+/// and the guard never acts (13 %).
+const LAYER_BACK_MM: f32 = 2.0;
+
+/// [`layer_normal`] gives a plane only when its layer spreads at least this far (mm, standard
+/// deviation) along its second axis: a uniform band 1 mm wide has a standard deviation of 0.29 mm,
+/// so this asks for a band of about 1.04 mm or more. On S3 of the Revo scans this lets the guard
+/// keep 4 % of the strays instead of 11 % (thin lines), and 89 % of the surface points instead of
+/// 94 %.
+const LAYER_MIN_SPREAD_MM: f32 = 0.3;
+
 /// [`drop_behind_strays`] for callers outside the crate (the Clean stage's Remove Strays): the
 /// oriented points of one scan in, per point whether it is a laser stray out. The same test with
 /// the same numbers; points come in as measured points of one scan.
 pub fn behind_strays(points: &[(Vec3, Vec3)], radius: f32, min_mm: f32, max_mm: f32) -> Vec<bool> {
+    behind_strays_facing(points, radius, min_mm, max_mm, Some(STRAY_FACING_DEG))
+}
+
+/// [`behind_strays`] with the facing guard's angle given (`None`: no guard, the test as it was
+/// before [`STRAY_FACING_DEG`]). For measuring tools; callers use [`behind_strays`].
+#[doc(hidden)]
+pub fn behind_strays_facing(points: &[(Vec3, Vec3)], radius: f32, min_mm: f32, max_mm: f32, facing_deg: Option<f32>) -> Vec<bool> {
+    // Clamped to 1..89 degrees: 0 or less would keep every point, 90 or more would never keep one.
+    let facing_cos = facing_deg.map_or(0.0, |d| d.clamp(1.0, 89.0).to_radians().cos());
     // The index of each point rides in `area` (not read by the test) as a bit pattern.
     let mut pts: Vec<WorkPoint> = points
         .iter()
         .enumerate()
         .map(|(i, (p, n))| WorkPoint { p: *p, n: n.normalize_or_zero(), scan: 0, kind: PointKind::Measured, area: f32::from_bits(i as u32) })
         .collect();
-    drop_behind_strays(&mut pts, radius, min_mm, max_mm);
+    drop_behind_strays_facing(&mut pts, radius, min_mm, max_mm, facing_cos);
     let mut stray = vec![true; points.len()];
     for w in &pts {
         stray[w.area.to_bits() as usize] = false;
