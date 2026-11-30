@@ -1,0 +1,156 @@
+# Shared test data
+
+Real scans that tests and tools need on every machine, including the Linux sandboxes of the agent
+pool. They are **GitHub release assets, not files in git**: [`sets.txt`](sets.txt) lists each set
+with its SHA-256, size and download URL, and [`tools/testdata/fetch.sh`](../tools/testdata/fetch.sh)
+downloads, checks and unpacks them. Never commit the data (PLY, `.mkf`, archives) to the
+repository.
+
+## Sets
+
+### `revo-shell-v1`
+
+Three Revo Scan 6 scans (Revopoint POP 4) of one thin plastic shell part, about
+400 × 310 × 140 mm with a wall of about 3 mm. Its top is smooth: every bump on it in a mesh is a
+marker sticker site or a cross-line laser artefact. Release `testdata-revo-shell-v1`
+(pre-release), asset `scancraft-testdata-revo-shell-v1.tar.gz`, 46.5 MB.
+
+| Folder | What | Files |
+| --- | --- | --- |
+| `S1` | outside of the part, no table | `raw_preview.ply` (292 742 points), `fused_0.34mm.ply` (Revo's Fused export, 622 043), `marker_framework.mkf` (69 markers) |
+| `S2` | inside, on a table with marker blocks; shares no surface with S1 | `raw_preview.ply` (683 528), `fused_0.41mm.ply` (262 034), `marker_framework.mkf` (67) |
+| `S3` | inside, on a table with marker blocks | `raw_preview.ply` (642 638), `marker_framework.mkf` (72) |
+| `truth` | verified pair transforms (checked by the marker stickers and the 3.1 mm wall) | `results.csv`, `composed_S2_S1.txt`, `composed_S1_S2.txt` |
+
+Also in the set: `README.md` and `list.txt`, the `key = path` list for `SCANCRAFT_ALIGN_DATA`
+(paths relative to it). PLY files are binary little-endian with float `x y z nx ny nz` in mm,
+each scan in its own frame; a fused cloud is in the frame of its scan's `raw_preview.ply`.
+`marker_framework.mkf` is Revo's marker list in that frame
+([format](../docs/protocol/revo-marker-framework.md)). The tests and notes call the scans S1, S2,
+S3 (`docs/architecture/merge-and-ai.md` §3, `docs/open-issues.md` §2.3–2.8).
+
+## Fetching
+
+```bash
+tools/testdata/fetch.sh                      # every set, into $SCANCRAFT_TESTDATA or ~/scancraft-testdata
+tools/testdata/fetch.sh --dest /data/td revo-shell-v1
+tools/testdata/fetch.sh --list               # the sets, their size and whether they are fetched
+```
+
+Runs in bash 3.2 or later: Linux, macOS and Git Bash on Windows (from PowerShell run it through
+Git Bash, e.g. `& "C:\Program Files\Git\bin\bash.exe" tools/testdata/fetch.sh`). Needs curl or
+wget, sha256sum or shasum, and tar. Each set lands in `<dest>/<set>`. A set already fetched with
+the manifest's SHA-256 (the file `.fetched-sha256` in its folder) is skipped, so the script can
+run at the start of every job. A download that does not match the manifest is deleted and the
+script fails; an interrupted run leaves at most hidden `.<set>.*` leftovers, which the next run
+removes, never a folder that looks complete. It ends with the set folders and, for
+`revo-shell-v1`, the line to use (in Git Bash the path is printed in the `E:/...` form Windows
+programs read):
+
+```text
+revo-shell-v1: /home/me/scancraft-testdata/revo-shell-v1
+SCANCRAFT_ALIGN_DATA=/home/me/scancraft-testdata/revo-shell-v1/list.txt
+```
+
+Without the script: download the asset from the URL in `sets.txt`, compare `sha256sum` with the
+manifest and unpack it anywhere (`tar -xzf`; in Git Bash give the archive as a relative path or
+add `--force-local`, since GNU tar reads `E:/...` as a remote host).
+
+## What uses `revo-shell-v1`
+
+Set the variable first (bash; in PowerShell `$env:SCANCRAFT_ALIGN_DATA = "E:/.../list.txt"`):
+
+```bash
+export SCANCRAFT_ALIGN_DATA=$HOME/scancraft-testdata/revo-shell-v1/list.txt
+D=$(dirname "$SCANCRAFT_ALIGN_DATA")         # the set folder, for the tools below
+```
+
+Use release builds; the tests are ignored by default and skip themselves when the variable is
+not set. Times are from the development PC.
+
+**Alignment regression** (`crates/scancraft-align/tests/real_data.rs`, four tests: Align All of
+S1–S3 with each scan as the reference, the fused clouds, whole scene; judged against Revo's marker
+fit and the wall; about a minute per test, 256 s for all four):
+
+```bash
+cargo test -p scancraft-align --release --test real_data -- --ignored --nocapture --test-threads=1
+```
+
+**Make Solid end to end through the app** (`make_solid_of_the_revo_scans_end_to_end` in
+`apps/scancraft/src/app.rs`: Import Scan with Revo's markers, Align All, Make Solid, Save, Open;
+writes `solid.ply`, the reports and `project/` to `SCANCRAFT_SOLID_OUT`; 99 s, one component,
+genus 10 on 2026-11-30):
+
+```bash
+SCANCRAFT_SOLID_OUT=/tmp/solid cargo test -p scancraft --release make_solid_of_the_revo_scans -- --ignored --nocapture
+```
+
+**Import of real files** (`crates/scancraft-io/tests/real_scans.rs`: every PLY under a folder,
+with stored and with estimated normals):
+
+```bash
+SCANCRAFT_IMPORT_DATA=$D cargo test -p scancraft-io --release --test real_scans -- --ignored --nocapture
+```
+
+**Example tools** that take scan paths (outputs go to a folder outside the repository):
+
+```bash
+# Align All + merge as the app does, compared with the verified transforms (order S1 S2 S3; ~1 min)
+cargo run --release -p scancraft-align --example merge_ply -- out/merge \
+  $D/S1/raw_preview.ply $D/S2/raw_preview.ply $D/S3/raw_preview.ply --truth $D/truth
+# Watertight solid of merge_ply's result (~30 s); SCAN_COLOURS maps merge_ply's scan colours to
+# scans 1-3 (solid_ply's default colours are not merge_ply's)
+SCAN_COLOURS="200,200,200=1;70,130,230=2;240,140,40=3" \
+  cargo run --release -p scancraft-mesh --example solid_ply -- out/merge/merged_by_scan.ply out/solid
+# Auto Orient and rim report on any cloud (e.g. the merged model)
+cargo run --release -p scancraft-align --example orient_ply -- out/merge/merged.ply
+# Pairwise global alignment with views per pair (--prep part drops the table and marker blocks);
+# S1<->S2 comes out Poor: they share no surface
+cargo run --release -p scancraft-align --example align_ply -- out/align \
+  $D/S1/raw_preview.ply $D/S2/raw_preview.ply $D/S3/raw_preview.ply --prep part
+# Object isolation (segment_object) on the inside scans
+cargo run --release -p scancraft-fusion --example segment_ply -- out/segment $D/S2/raw_preview.ply $D/S3/raw_preview.ply
+# Import isolation vs. Plane Cut on a scan with a table
+cargo run --release -p scancraft-synth --example synth_plane_cut -- --real $D/S3/raw_preview.ply
+# Scanner realism numbers (density, normals, noise, marker rings); uses the .mkf beside the PLY
+cargo run --release -p scancraft-synth --example synth_realism -- $D/S1/raw_preview.ply --rings
+# Make Solid's laser-stray test on one scan (S3 has the laser lattice), flagged points as CSV
+cargo run --release -p scancraft-mesh --example stray_dump -- $D/S3/raw_preview.ply out/s3_strays.csv
+```
+
+In the app, Import Scan on the three `raw_preview.ply` files brings Revo's markers along from
+the `marker_framework.mkf` beside each file. `mesh_project` reads only the old `project.json`
+project folders, so it does not open the `project/` the Make Solid test writes.
+
+## Rules for sets
+
+- **A published set is never replaced.** Not the asset, not the files in it. A change (more scans,
+  a fixed file) is a new set with a new name (`revo-shell-v2`) and a new release; tests move to it
+  in a commit, so an old commit still fetches the data it was tested with.
+- Only data the owner agreed to publish: no personal data, no serial numbers, no raw scanner
+  recordings with network details.
+- The download URLs live only in `sets.txt`. If the data move to another repository, change the
+  URLs there.
+
+## Publishing a new set
+
+1. Put the files in one folder named like the set, with a `README.md` (what each file is, units,
+   frames) and, if tests read it through a list, a `list.txt` with paths relative to it.
+2. Pack it with that folder as the only top entry, and note SHA-256 and size:
+
+   ```bash
+   tar -czf scancraft-testdata-<set>.tar.gz <set>
+   sha256sum scancraft-testdata-<set>.tar.gz; wc -c < scancraft-testdata-<set>.tar.gz
+   ```
+
+3. Publish it as a pre-release whose tag is `testdata-<set>` (so it never becomes the app's
+   latest release):
+
+   ```bash
+   gh release create testdata-<set> scancraft-testdata-<set>.tar.gz --repo Pixelplanet/scancraft \
+     --prerelease --title "Test data: <set>" --notes-file notes.md
+   ```
+
+4. Add a line `<set> <sha256> <bytes> <url>` to `sets.txt`, describe the set above, and check
+   it with `tools/testdata/fetch.sh --dest <empty folder> <set>`. If its folder needs a printed
+   variable like `SCANCRAFT_ALIGN_DATA`, add it to the last loop of `fetch.sh`.
