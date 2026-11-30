@@ -559,3 +559,14 @@ laser model are not built.
     `drop_behind_strays`: S3 strays kept 4 %, wrongly flagged surface kept 88 %; the app's own
     guard removed. Measurements outside the repo (`E:\Claude\eval\stray-guard`).
 
+- 2026-11-29/30 — First **server-side chains** on the agent pool (`ap chain start`, files outside the
+  repo in `E:\Claude\eval\chains\`): smoke chain, then four chains of build (large) → code review
+  (small) [+ measurement re-check (large)] → fix as a followup in the build's sandbox → re-review if
+  a high finding. All steps ran and were skipped as their conditions said; every review found real
+  problems; the measurement re-check caught wrong opening widths in relief. 8.1 h for all four,
+  about a third of it queueing (pool findings sent to the pool's maintainer). Checked locally on
+  the real Revo scans and in the app (`E:\Claude\eval\chains-check\`): **relief** (Reconstruct keeps
+  fine relief) and **align-all** (ambiguity per pass in Align All) merged; **solid-tilt** (Make Solid
+  genus 10 → 22 on the real shell) and **clean-iso** (false "not sure" on S2) stay on their
+  branches for fix chains. Details and open points: `docs/open-issues.md` §2.8. Workspace tests on
+  all four merged: 703 passed, 0 failed, 22 ignored.

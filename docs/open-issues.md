@@ -719,6 +719,47 @@ day: `2026-11-29-app-followups.md`, `2026-11-29-mesh-edge-holes.md`.
    meshers' thresholds are tuned on synthetic data only; Isolate Object keeps only the boss of
    `plate_screws_bosses_ribs` lying on a table (§2.5).
 
+### 2.8 After the server-side chains of 2026-11-29
+
+Four agent-pool chains (build → code review [+ measurement re-check] → fix → re-review), reports
+`docs/reports/2026-11-29-{solid-tilt,relief,align-all,clean-isolation}.md`. Checked locally on
+2026-11-30 on the three real Revo scans and in the app (numbers and images outside the repo:
+`E:\Claude\eval\chains-check\`). **relief** and **align-all** are merged; **solid-tilt**
+(`agent/j-20261129-142319-e95d`) and **clean-iso** (`agent/j-20261129-142359-4348`) are not.
+
+1. **Reconstruct fine relief (merged).** Synthetic: emboss / engraving kept 42 / 21 % → 97 / 85 %,
+   boundary loops 546 → 547. Real shell, app path: the laser lattice does not come back (window
+   0.014 / 0.039 mm outside one existing pit, unchanged), boss B recess 0.47 → 2.07 mm (raw 2.1),
+   roughness weighted by edge length 1.31° → 1.36° (unweighted 1.41° → 1.86°: the new edge
+   refinement adds short edges). Open: boss B comes out 0.2-0.3 mm too tall (2.85 → 3.09 mm, raw
+   2.78) with a new terrace ring; rim loops under 2 mm 56 → 61 (`mesh_project` part loops
+   121 → 138); the S1-M36 sticker opening edge is jagged; `mesh_project`'s inner plain window
+   creased (mean dihedral 0.67° → 1.00°); triangles +6.6 %; synthetic `shell_on_rim` hole 1
+   3.227 → 3.369 mm (truth 3.2), beads at rims 8 → 12 features. `refine_levels` (default 2)
+   should be judged on its own.
+2. **Align All ambiguity (merged).** Real scans: poses, verdicts and merge identical, no pass
+   flagged. Open (seen on screen): after Accept of an ambiguous placement the pass shows green
+   "Aligned … Good" and a green dot, and the ambiguity is not saved (`AlignState`); Align Pass does
+   the same on `eabc025`. The pass row clips "· from <pass>" (`kit::row` fixed height). Align All
+   that places nothing (box_edges, shell_two_pass, perforated_grille) only gives a red status
+   line, no card with the rejected pairs. On the turned-over plates neither offered placement is
+   right, so Next Placement switches between two wrong poses (Align All keeps one rival per pass).
+   Wording: "check them" for one pass, sub-line indent.
+3. **Make Solid tilt between passes (not merged).** The fit is right on the overlaps (inside scans:
+   marker distance 0.39 → 0.10 mm, overlap RMS 0.089 → 0.032 / 0.098 → 0.049 mm), but the real solid's
+   genus goes 10 → 22 and 11 self-intersections / 4 folded edges stay after repair. S2 barely
+   overlaps the anchor S1 (12-65 samples), so its tilt is fitted against S3 and carried ~125 mm out,
+   where S2 against S1 gets four times worse (0.056 → 0.224 mm). Needed: check the pairs that were
+   not fitted, cap by the effect on them, and find which handles come from tilt vs depth bias
+   (`equalise_tilt` off). The app does not pass its reference pass as the anchor yet.
+4. **Automatic isolation (not merged).** Real raw scans: masks identical to `main`, part whole. But
+   S2 gets a false `Unsure::OnlyThePlane` (27 % kept < 30 %, other 1.3 % < 2 %, although 72 % of S2
+   is a real table), and its Keep Whole Pass would put the table into Merge (library proxy: S2 then
+   unconnected in Align All). On the synthetic part-only `perforated_grille` Merge now drops 72 % of
+   the part unless Keep Whole Pass is clicked. Rework `unsure_support`
+   (`scancraft-fusion/src/segment.rs` ~282-290): comparing other against kept only silences S2
+   because of its clutter. Wording: lower-case "not sure:", the Object row says "on a table".
+
 ## 3. Found by the user in the app
 
 ### 3.1 New Project throws away the open project without asking
