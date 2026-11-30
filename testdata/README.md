@@ -20,7 +20,7 @@ marker sticker site or a cross-line laser artefact. Release `testdata-revo-shell
 | `S1` | outside of the part, no table | `raw_preview.ply` (292 742 points), `fused_0.34mm.ply` (Revo's Fused export, 622 043), `marker_framework.mkf` (69 markers) |
 | `S2` | inside, on a table with marker blocks; shares no surface with S1 | `raw_preview.ply` (683 528), `fused_0.41mm.ply` (262 034), `marker_framework.mkf` (67) |
 | `S3` | inside, on a table with marker blocks | `raw_preview.ply` (642 638), `marker_framework.mkf` (72) |
-| `truth` | verified pair transforms (checked by the marker stickers and the 3.1 mm wall) | `results.csv`, `composed_S2_S1.txt`, `composed_S1_S2.txt` |
+| `truth` | older reference transforms, not ground truth (see below) | `results.csv`, `composed_S2_S1.txt`, `composed_S1_S2.txt` |
 
 Also in the set: `README.md` and `list.txt`, the `key = path` list for `SCANCRAFT_ALIGN_DATA`
 (paths relative to it). PLY files are binary little-endian with float `x y z nx ny nz` in mm,
@@ -28,6 +28,16 @@ each scan in its own frame; a fused cloud is in the frame of its scan's `raw_pre
 `marker_framework.mkf` is Revo's marker list in that frame
 ([format](../docs/protocol/revo-marker-framework.md)). The tests and notes call the scans S1, S2,
 S3 (`docs/architecture/merge-and-ai.md` §3, `docs/open-issues.md` §2.3–2.8).
+
+**`truth/` is not ground truth.** There is none for these scans; Revo's markers (`.mkf`) are the
+better reference. `truth/` holds the older transforms that `merge_ply --truth` and the fallback of
+`real_data.rs` (scans without markers) use: the `S3->S1` row of `results.csv` and
+`composed_S2_S1.txt` (S2 chained through S3). They are about 1.1° / 2–2.5 mm off the marker fit.
+`composed_S1_S2.txt` is the chain the other way round; it is not the exact inverse (about 3° and
+19 mm apart), and no code reads it. The other rows of `results.csv` are raw pairwise `align_ply`
+results; `S1->S2` and `S2->S1` have the verdict Poor and are wrong placements (the two scans
+share no surface). The set's own `README.md` still calls the folder "verified"; a published set
+is never changed, so this page carries the correction.
 
 ## Fetching
 
@@ -99,7 +109,7 @@ SCANCRAFT_IMPORT_DATA=$D cargo test -p scancraft-io --release --test real_scans 
 **Example tools** that take scan paths (outputs go to a folder outside the repository):
 
 ```bash
-# Align All + merge as the app does, compared with the verified transforms (order S1 S2 S3; ~1 min)
+# Align All + merge as the app does, compared with the older transforms in truth/ (order S1 S2 S3; ~1 min)
 cargo run --release -p scancraft-align --example merge_ply -- out/merge \
   $D/S1/raw_preview.ply $D/S2/raw_preview.ply $D/S3/raw_preview.ply --truth $D/truth
 # Watertight solid of merge_ply's result (~30 s); SCAN_COLOURS maps merge_ply's scan colours to

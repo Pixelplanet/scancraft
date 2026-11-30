@@ -35,8 +35,9 @@ the order of work. Implementation status is tracked at the end.
 Data: three Revo Scan 6 projects of a plastic shell part (principal extents about
 307 × 237 × 113 mm, wall about 3.0–3.1 mm). Scan 1 shows the outside, scans 2 and 3 the inside. Revo Scan had trouble aligning
 them. The scans are not in git; since 2026-11-30 they are the published test set
-`revo-shell-v1` (with Revo's marker files and the verified transforms), fetched with
-`tools/testdata/fetch.sh` ([testdata/README.md](../../testdata/README.md)).
+`revo-shell-v1` (with Revo's marker files and the older "verified" transforms, which are not
+ground truth: see below), fetched with `tools/testdata/fetch.sh`
+([testdata/README.md](../../testdata/README.md)).
 
 Findings (each pair checked independently from the geometry; there is no ground truth):
 
