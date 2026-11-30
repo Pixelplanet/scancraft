@@ -570,3 +570,12 @@ laser model are not built.
   genus 10 → 22 on the real shell) and **clean-iso** (false "not sure" on S2) stay on their
   branches for fix chains. Details and open points: `docs/open-issues.md` §2.8. Workspace tests on
   all four merged: 703 passed, 0 failed, 22 ignored.
+- 2026-11-30 (original PC, branch `agent/align-ui`, local workflow) — Align UI faults from the
+  2026-11-30 screen check: an accepted ambiguous / alternative placement (Align All and Align
+  Pass) stays a guess (`project.rs::PlacementDoubt`, optional pass field `placement_doubt` with
+  the pose it holds for; never Good, amber dot / rows, "Placed by a guess" line, warning status
+  lines incl. Refine All), Align All that places nothing keeps its report (Accept disabled with a
+  reason, Close), pass rows readable (`kit::item_heading`, `kit::status_row`,
+  `kit::row_with_response`), wording. Implemented, reviewed by three lenses with a skeptic per
+  finding (12 of 13 fixed), two GUI rounds on synthetic scenes (screenshots outside the repo:
+  `E:\Claude\eval\align-ui\shots`). App tests 185 passed. Left open: open-issues 2.8 item 2.
