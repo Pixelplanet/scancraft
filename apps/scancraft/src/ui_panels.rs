@@ -12,10 +12,12 @@ use crate::scan_modes::{self, OptionState};
 use crate::file_picker::PickPurpose;
 use crate::model::{ExportFormat, Node, Quality, Stage, Tool, thousands};
 
-/// Status-dot colour of a pass's alignment.
-fn align_colour(state: AlignState, t: &Tokens) -> egui::Color32 {
+/// Status-dot colour of a pass's alignment: a placement in doubt (ambiguous, or an alternative
+/// accepted) is a warning, never the green of a confident one.
+pub(crate) fn align_colour(state: AlignState, t: &Tokens) -> egui::Color32 {
     match state {
         AlignState::Reference => t.accent,
+        AlignState::Aligned { doubt: Some(_), .. } => t.warning,
         AlignState::Aligned { .. } => t.agent_ok,
         AlignState::Unaligned => t.warning,
         AlignState::Locating => t.agent_busy,
@@ -28,6 +30,19 @@ fn verdict_colour(v: scancraft_align::Verdict, t: &Tokens) -> egui::Color32 {
         scancraft_align::Verdict::Fair => t.warning,
         scancraft_align::Verdict::Poor => t.error,
     }
+}
+
+/// The tooltip of a selected pass's "Ambiguous" line: what it means and how to decide it.
+fn doubt_tip(d: crate::project::PlacementDoubt) -> String {
+    let what = if d.alternative {
+        "An alternative to the best placement was accepted for this pass (or for a pass it was placed through): a guess, however well it fits."
+    } else {
+        "The part looks the same from more than one side (a plate, a box, a repeated pattern): another placement fits almost as well, so this one is a guess."
+    };
+    format!(
+        "{what} Check it in the view before Merge. If it is wrong, Align Pass on this pass steps through the placements (Next Placement), or Point Pairs places it by hand. \
+         Accepting Point Pairs or an Align Pass result that is not ambiguous clears this warning; Refine keeps it."
+    )
 }
 
 /// Quality read-outs of an alignment, under `verdict` (the quality's own, or one the caller
@@ -609,7 +624,10 @@ pub fn properties(app: &mut ScanCraftApp, ctx: &egui::Context, bounds: Rect) -> 
                         ..Default::default()
                     }
                 } else {
-                    kit::Actions { primary: Some(("Accept", app.can_edit())), primary_tip: app.edit_blocked(), cancel: Some("Reject"), ..Default::default() }
+                    // Align All that placed nothing is a report: nothing to accept, Close it.
+                    let blocked = if app.poses_preview.is_some() { app.accept_poses_blocked() } else { app.edit_blocked() };
+                    let nothing = app.poses_preview.is_some() && app.can_edit() && blocked.is_some();
+                    kit::Actions { primary: Some(("Accept", blocked.is_none())), primary_tip: blocked, cancel: Some(if nothing { "Close" } else { "Reject" }), ..Default::default() }
                 };
                 let rule = ui.cursor().top();
                 t.secondary_hline(ui.painter(), ui.max_rect().x_range(), rule, t.dialog_rule);
@@ -1703,6 +1721,13 @@ fn align_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     if !unaligned.is_empty() {
         kit::row(ui, "To align", |ui| kit::value_text(ui, &unaligned.join(", "), false));
     }
+    let guesses: Vec<String> = app.passes.iter().filter(|p| p.meta.alignment.doubt().is_some()).map(|p| p.name.clone()).collect();
+    if !guesses.is_empty() {
+        let (passes, it) = if guesses.len() == 1 { ("this pass", "it") } else { ("these passes", "them") };
+        ui.scope(|ui| kit::status_line(ui, &format!("Placed by a guess: {} · check {it} before Merge", guesses.join(", ")), t.warning))
+            .response
+            .on_hover_text(format!("Another placement fits almost as well for {passes}, or an alternative placement was accepted. Select a pass for details; Point Pairs or a clear Align Pass result decides it."));
+    }
     ui.add_space(t.space_4);
     if app.passes.len() < 2 {
         kit::note(ui, "Capture another pass (flip the object, or keep it in place and choose Same position) to align it here.");
@@ -1834,9 +1859,17 @@ fn selection_section(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                 capture_rows(app, ui, p);
             }
             let t = Tokens::get();
-            kit::row(ui, "Alignment", |ui| kit::status_line(ui, &p.meta.alignment.label(), align_colour(p.meta.alignment, &t)));
-            if let AlignState::Aligned { quality: Some(q), .. } = p.meta.alignment {
-                quality_rows(ui, &q, q.verdict());
+            kit::status_row(ui, "Alignment", &p.meta.alignment.label(), align_colour(p.meta.alignment, &t));
+            match (p.meta.alignment, p.meta.alignment.verdict()) {
+                (AlignState::Aligned { quality: Some(q), .. }, Some(v)) => quality_rows(ui, &q, v),
+                // A rival accepted in Align All: nothing measured the pass where it is.
+                (_, Some(v)) => {
+                    kit::status_row(ui, "Verdict", &format!("{} · not measured at this placement", v.label()), verdict_colour(v, &t));
+                }
+                _ => {}
+            }
+            if let Some(d) = p.meta.alignment.doubt() {
+                ui.scope(|ui| kit::status_line(ui, &d.headline(), t.warning)).response.on_hover_text(doubt_tip(d));
             }
             if p.meta.object_set {
                 kit::row(ui, "Object", |ui| kit::value_text(ui, "Set by you: Merge takes the pass as it is", false));

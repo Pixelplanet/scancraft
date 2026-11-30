@@ -62,11 +62,45 @@ impl AlignMethod {
     }
 }
 
+/// Why an accepted placement is a guess rather than a confident result: the search found
+/// another placement that fits almost as well, or an alternative to the best placement was
+/// accepted (for the pass, or for a pass it was placed through). The pass's verdict is then never
+/// Good, and the pass shows in the warning colour until the user decides: Point Pairs, an Align
+/// Pass result that is not ambiguous, or Make Reference. Refining keeps it (refining does not
+/// decide between symmetric placements).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlacementDoubt {
+    /// With the best placement accepted: the strongest rival's score over the best's (0.7 and up
+    /// is ambiguous). With an alternative accepted: the alternative's score over the best's.
+    /// `None` when it was not measured.
+    pub ratio: Option<f32>,
+    /// An alternative to the best placement was accepted.
+    pub alternative: bool,
+}
+
+impl PlacementDoubt {
+    /// A few words for the alignment label.
+    pub fn label(self) -> &'static str {
+        if self.alternative { "alternative placement" } else { "ambiguous" }
+    }
+
+    /// The headline of the "Ambiguous" line.
+    pub fn headline(self) -> String {
+        let pct = |r: f32| format!(" ({:.0} %)", r * 100.0);
+        if self.alternative {
+            format!("Alternative placement{} · not a confident result", self.ratio.map(|r| format!(" ({:.0} % of the best)", r * 100.0)).unwrap_or_default())
+        } else {
+            format!("Ambiguous · another placement fits almost as well{}", self.ratio.map(pct).unwrap_or_default())
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum AlignState {
     /// Defines the project frame.
     Reference,
-    Aligned { method: AlignMethod, quality: Option<Quality> },
+    /// `doubt`: the accepted placement is a guess ([`PlacementDoubt`]); `None` for a confident one.
+    Aligned { method: AlignMethod, quality: Option<Quality>, doubt: Option<PlacementDoubt> },
     /// In its own frame; needs aligning.
     Unaligned,
     /// A same-position pass still locating itself in the project model while capturing.
@@ -79,9 +113,34 @@ impl AlignState {
         matches!(self, AlignState::Reference | AlignState::Aligned { .. })
     }
 
+    /// Placed with nothing in doubt.
+    pub fn aligned(method: AlignMethod, quality: Option<Quality>) -> Self {
+        AlignState::Aligned { method, quality, doubt: None }
+    }
+
+    /// The doubt over an aligned pass's placement.
+    pub fn doubt(self) -> Option<PlacementDoubt> {
+        match self {
+            AlignState::Aligned { doubt, .. } => doubt,
+            _ => None,
+        }
+    }
+
+    /// The verdict shown for an aligned pass: its quality's, never Good when its placement is in
+    /// doubt (`alignment::placed_verdict`), and Uncertain for a doubtful placement nothing
+    /// measured (a rival accepted in Align All). `None` when there is nothing to judge.
+    pub fn verdict(self) -> Option<scancraft_align::Verdict> {
+        match self {
+            AlignState::Aligned { quality: Some(q), doubt, .. } => Some(crate::alignment::placed_verdict(&q, doubt.is_some())),
+            AlignState::Aligned { quality: None, doubt: Some(_), .. } => Some(scancraft_align::Verdict::Fair),
+            _ => None,
+        }
+    }
+
     pub fn label(self) -> String {
         match self {
             AlignState::Reference => "Reference".into(),
+            AlignState::Aligned { method, doubt: Some(d), .. } => format!("Aligned · {} · {}", method.label().to_lowercase(), d.label()),
             AlignState::Aligned { method, .. } => format!("Aligned · {}", method.label().to_lowercase()),
             AlignState::Unaligned => "Not aligned".into(),
             AlignState::Locating => "Locating in the project…".into(),
@@ -523,7 +582,7 @@ fn from_record(r: KeyframeRecord) -> KeyframeData {
 fn alignment_record(a: AlignState) -> AlignmentRecord {
     match a {
         AlignState::Reference => AlignmentRecord { status: "reference".into(), method: Some("reference".into()), ..Default::default() },
-        AlignState::Aligned { method, quality } => {
+        AlignState::Aligned { method, quality, .. } => {
             let finite = |v: f32| v.is_finite().then_some(v);
             let mut r = AlignmentRecord { status: "aligned".into(), method: Some(method.key().into()), ..Default::default() };
             if let Some(q) = quality {
@@ -556,7 +615,7 @@ fn alignment_state(r: &AlignmentRecord) -> AlignState {
                 slide_mm: r.slide_mm.unwrap_or(if r.inliers.is_some() { f32::INFINITY } else { 0.0 }),
                 shell: r.shell.map(|s| scancraft_align::quality::Shell { pairs: s.pairs as usize, fraction: s.fraction, offset_mm: s.offset_mm, iqr_mm: s.iqr_mm, piercing: s.piercing }),
             });
-            AlignState::Aligned { method: AlignMethod::from_key(r.method.as_deref().unwrap_or("auto")), quality }
+            AlignState::aligned(AlignMethod::from_key(r.method.as_deref().unwrap_or("auto")), quality)
         }
         _ => AlignState::Unaligned,
     }
@@ -784,7 +843,11 @@ pub fn save_carrying(dir: &Path, project: &StoredProject, previous: Option<&Path
             keyframes: files::keyframes_path(p.id),
             raw_recording: p.meta.raw_recording.clone(),
             table_cut: p.meta.table_cut.as_ref().map(table_cut_record),
-            other: object_set_fields(p.meta.object_set, p.edit.as_deref()),
+            other: {
+                let mut other = object_set_fields(p.meta.object_set, p.edit.as_deref());
+                other.insert(PLACEMENT_DOUBT_FIELD.to_string(), placement_doubt_value(p.meta.alignment, &p.meta.transform));
+                other
+            },
         })
         .collect();
     for p in &project.passes {
@@ -889,7 +952,7 @@ pub fn load(path: &Path) -> Result<StoredProject, String> {
                 scan_config,
                 device,
                 transform: record.transform,
-                alignment: alignment_state(&record.alignment),
+                alignment: with_doubt(alignment_state(&record.alignment), record),
                 weight: record.weight,
                 included: record.included,
                 start: if record.start == "same_position" { PassStart::SamePosition } else { PassStart::Moved },
@@ -931,6 +994,39 @@ pub const OBJECT_SET_FIELD: &str = "object_set";
 /// resets or cleans the pass again carries both fields over unchanged, and the flag then no
 /// longer matches the surface.
 pub const OBJECT_SET_SURFACE_FIELD: &str = "object_set_surface";
+
+/// The pass field that keeps a [`PlacementDoubt`] (in the record's unknown fields, which
+/// `scancraft-io` does not know): `{"ratio": 0.98 | null, "alternative": false, "pose": [tx, ty,
+/// tz, qx, qy, qz, qw]}`, or `null` for a confident placement. Written also as `null`: saving over
+/// a project file carries a field the new record lacks over from the old file
+/// (`carry_unknown_fields`), which would bring back a doubt the user has since resolved.
+pub const PLACEMENT_DOUBT_FIELD: &str = "placement_doubt";
+
+/// Farthest an opened pass may be from the pose its doubt was saved with (mm, and the same
+/// number as a quaternion component).
+const DOUBT_POSE_TOLERANCE: f32 = 1e-3;
+
+/// The pass field for the doubt over `alignment` at `pose` ([`PLACEMENT_DOUBT_FIELD`]).
+fn placement_doubt_value(alignment: AlignState, pose: &Transform) -> serde_json::Value {
+    let Some(d) = alignment.doubt() else { return serde_json::Value::Null };
+    let (t, q) = (pose.translation, pose.rotation);
+    serde_json::json!({ "ratio": d.ratio, "alternative": d.alternative, "pose": [t.x, t.y, t.z, q.x, q.y, q.z, q.w] })
+}
+
+/// `state` with the doubt saved in `record`. An older version keeps the field as it is when it
+/// aligns the pass again, so the doubt only counts while the pass is aligned at the pose it was
+/// saved with; anything else (no field, `null`, a broken one) reads as a confident placement.
+fn with_doubt(state: AlignState, record: &PassRecord) -> AlignState {
+    let AlignState::Aligned { method, quality, .. } = state else { return state };
+    let doubt = record.other.get(PLACEMENT_DOUBT_FIELD).and_then(|v| {
+        let pose: Vec<f32> = v.get("pose")?.as_array()?.iter().map(|x| x.as_f64().map(|x| x as f32)).collect::<Option<_>>()?;
+        let (t, q) = (record.transform.translation, record.transform.rotation);
+        let now = [t.x, t.y, t.z, q.x, q.y, q.z, q.w];
+        let same = pose.len() == 7 && pose.iter().zip(now).all(|(a, b)| (a - b).abs() <= DOUBT_POSE_TOLERANCE * b.abs().max(1.0));
+        same.then(|| PlacementDoubt { ratio: v.get("ratio").and_then(|r| r.as_f64()).map(|r| r as f32), alternative: v.get("alternative").and_then(|a| a.as_bool()).unwrap_or(false) })
+    });
+    AlignState::Aligned { method, quality, doubt }
+}
 
 /// The fingerprint of a cleaned surface's positions, as saved with `object_set`.
 fn surface_fingerprint(edit: &PointCloud) -> String {
@@ -1017,7 +1113,7 @@ mod tests {
         tracker.set_discarded(first, true);
         let mut aligned = PassMeta::new(ScanConfig::default(), None, PassStart::Moved);
         aligned.transform = scancraft_align::rigid(Quat::from_rotation_x(2.0), Vec3::new(1.0, 2.0, 3.0));
-        aligned.alignment = AlignState::Aligned { method: AlignMethod::AllPasses, quality: Some(Quality { overlap: 0.4, rmse_mm: 0.2, visibility_conflict: 0.01, inliers: 1000, ..Quality::NONE }) };
+        aligned.alignment = AlignState::aligned(AlignMethod::AllPasses, Some(Quality { overlap: 0.4, rmse_mm: 0.2, visibility_conflict: 0.01, inliers: 1000, ..Quality::NONE }));
         aligned.weight = 3.0;
         aligned.included = false;
         let mut reference = PassMeta::new(ScanConfig::default(), None, PassStart::Moved);
@@ -1108,7 +1204,7 @@ mod tests {
         reference.origin = PassOrigin::Project { source: "Bracket".into() };
         let mut imported = PassMeta::imported("shell.ply".into());
         imported.transform = scancraft_align::rigid(Quat::from_rotation_y(0.7), Vec3::new(-4.0, 5.0, 6.0));
-        imported.alignment = AlignState::Aligned { method: AlignMethod::AllPasses, quality: None };
+        imported.alignment = AlignState::aligned(AlignMethod::AllPasses, None);
         let s = surface();
         let project = StoredProject {
             name: "Imports".into(),
@@ -1193,6 +1289,74 @@ mod tests {
     }
 
     #[test]
+    fn a_placement_doubt_round_trips_and_only_counts_at_the_pose_it_was_saved_with() {
+        let dir = std::env::temp_dir().join(format!("scancraft-app-doubt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut reference = PassMeta::imported("a.ply".into());
+        reference.alignment = AlignState::Reference;
+        let doubt = PlacementDoubt { ratio: Some(0.84), alternative: true };
+        let mut guess = PassMeta::imported("b.ply".into());
+        guess.transform = Transform { rotation: Quat::from_rotation_z(2.0), translation: Vec3::new(12.5, -30.25, 4.0), scale: Vec3::ONE };
+        guess.alignment = AlignState::Aligned { method: AlignMethod::AllPasses, quality: None, doubt: Some(doubt) };
+        let mut sure = PassMeta::imported("c.ply".into());
+        sure.alignment = AlignState::aligned(AlignMethod::Auto, None);
+        let s = surface();
+        let pass = |id: u32, meta: PassMeta| StoredPass {
+            id,
+            name: format!("p{id}"),
+            frames: 0,
+            visible: true,
+            meta,
+            keyframes: Vec::new(),
+            surface: Some(Arc::clone(&s)),
+            edit: None,
+            rgb_keyframes: Vec::new(),
+            mask: None,
+            markers: Vec::new(),
+        };
+        let mut project = StoredProject {
+            name: "Doubt".into(),
+            reference: Some(1),
+            next_pass_id: 4,
+            passes: vec![pass(1, reference), pass(2, guess), pass(3, sure)],
+            merged: None,
+            merged_table_cut: None,
+            cleaned: None,
+            mesh: None,
+            settings: serde_json::json!({}),
+            notes: String::new(),
+        };
+        save(&dir, &project).unwrap();
+        let loaded = load(&dir).unwrap();
+        assert_eq!(loaded.passes[1].meta.alignment.doubt(), Some(doubt), "{:?}", loaded.passes[1].meta.alignment);
+        assert_eq!(loaded.passes[2].meta.alignment.doubt(), None);
+        assert_eq!(loaded.passes[0].meta.alignment, AlignState::Reference);
+        // Old projects have no field: a confident placement, as before.
+        let file = files::locate(&dir).unwrap().file;
+        let edit = |f: &dyn Fn(&mut serde_json::Value)| {
+            let mut json: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+            f(&mut json["passes"][1]);
+            std::fs::write(&file, serde_json::to_vec_pretty(&json).unwrap()).unwrap();
+        };
+        edit(&|p| {
+            p.as_object_mut().unwrap().remove(PLACEMENT_DOUBT_FIELD);
+        });
+        assert_eq!(load(&dir).unwrap().passes[1].meta.alignment.doubt(), None, "no field");
+        // An older version that moved the pass (aligned it again) keeps the field as it was:
+        // it no longer counts.
+        save(&dir, &project).unwrap();
+        edit(&|p| p["transform"]["translation"][0] = serde_json::json!(13.5));
+        assert_eq!(load(&dir).unwrap().passes[1].meta.alignment.doubt(), None, "the pass was moved since");
+        // A resolved doubt is written as null, so saving over the file never brings it back.
+        project.passes[1].meta.alignment = AlignState::aligned(AlignMethod::PointPairs, None);
+        save(&dir, &project).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert!(json["passes"][1][PLACEMENT_DOUBT_FIELD].is_null(), "{}", json["passes"][1]);
+        assert_eq!(load(&dir).unwrap().passes[1].meta.alignment.doubt(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn alignment_quality_and_object_labels_round_trip() {
         let dir = std::env::temp_dir().join(format!("scancraft-app-quality-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1208,7 +1372,7 @@ mod tests {
             slide_mm: 1.7,
         };
         let mut aligned = PassMeta::imported("b.ply".into());
-        aligned.alignment = AlignState::Aligned { method: AlignMethod::AllPasses, quality: Some(quality) };
+        aligned.alignment = AlignState::aligned(AlignMethod::AllPasses, Some(quality));
         let s = surface();
         let object: Vec<bool> = (0..s.len()).map(|i| i % 3 != 0).collect();
         let kept = object.iter().filter(|o| **o).count();
@@ -1324,7 +1488,7 @@ mod tests {
         assert_eq!((q.overlap, q.rmse_mm, q.inliers, q.slide_mm), (0.5, 0.2, 1000, 0.0), "missing fields read as not measured");
         assert!(q.shell.is_none());
         // And the new fields are not written for a pass without quality.
-        let json = serde_json::to_string(&alignment_record(AlignState::Aligned { method: AlignMethod::Auto, quality: None })).unwrap();
+        let json = serde_json::to_string(&alignment_record(AlignState::aligned(AlignMethod::Auto, None))).unwrap();
         assert!(!json.contains("shell") && !json.contains("inliers"), "{json}");
     }
 
