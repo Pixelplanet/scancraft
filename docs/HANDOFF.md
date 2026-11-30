@@ -14,9 +14,13 @@ The public repository starts from one squashed commit; the commit-by-commit hist
 keeps fine relief (emboss / engraving 42 / 21 % → 97 / 85 % on the synthetic scenes; on the real
 shell the laser lattice stays suppressed and boss B's recess is right;
 [report](reports/2026-11-29-relief.md)) and Align All shows per pass when another placement fits
-almost as well ([report](reports/2026-11-29-align-all.md)). Not merged: Make Solid's tilt
-correction between passes (real solid genus 10 → 22) and the new automatic isolation (false "not
-sure" on a real raw pass); both wait for fix chains. Open points: open-issues §2.8.
+almost as well ([report](reports/2026-11-29-align-all.md)). Later the same day: the new automatic
+isolation is merged after its fix chain (no false "not sure" on the real scans;
+[report](reports/2026-11-30-fix-clean-iso.md)); an accepted ambiguous placement stays marked as a
+guess; the real Revo scans are a published test set (`testdata/README.md`). Not merged: Make
+Solid's tilt correction between passes (after its fix chain it refuses every correction on the
+real scans and loses `main`'s offset shift, genus 10 → 17; next round waits for the pool's
+DeepSeek integration). Open points: open-issues §2.8.
 
 **Update 2026-11-29, later (follow-ups, branch `agent/day-integration`):** the app now uses the new
 marker rule, shows Remove Strays' marks through the surface, lays out the Plane Cut toast cleanly

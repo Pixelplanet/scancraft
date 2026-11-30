@@ -764,13 +764,27 @@ Four agent-pool chains (build → code review [+ measurement re-check] → fix �
    where S2 against S1 gets four times worse (0.056 → 0.224 mm). Needed: check the pairs that were
    not fitted, cap by the effect on them, and find which handles come from tilt vs depth bias
    (`equalise_tilt` off). The app does not pass its reference pass as the anchor yet.
-4. **Automatic isolation (not merged).** Real raw scans: masks identical to `main`, part whole. But
-   S2 gets a false `Unsure::OnlyThePlane` (27 % kept < 30 %, other 1.3 % < 2 %, although 72 % of S2
-   is a real table), and its Keep Whole Pass would put the table into Merge (library proxy: S2 then
-   unconnected in Align All). On the synthetic part-only `perforated_grille` Merge now drops 72 % of
-   the part unless Keep Whole Pass is clicked. Rework `unsure_support`
-   (`scancraft-fusion/src/segment.rs` ~282-290): comparing other against kept only silences S2
-   because of its clutter. Wording: lower-case "not sure:", the Object row says "on a table".
+   **Fix chain 2026-11-30 (`agent/j-20261130-105657-11a1`, head 4df7550, not merged):** checks every
+   pair (also ones not fitted) after each round, lever-arm limit, new scene `shell_three_pass`
+   (genus 3 -> 2 there). On the real scans it refuses every correction: S2 is "left alone"
+   (each try pushed its offset to S1 at (82, 54, 467) from 0.14 to > 0.3 mm), S3 is a
+   "misalignment" (translation 0.41 mm > `max_mm` 0.4). So nothing is applied, while `main`
+   shifts S3 by -0.152 mm along its normals: genus 10 -> 17, wall median 3.018 -> 3.078 mm.
+   Next round (waits for the pool's DeepSeek integration): when the full correction is refused,
+   fall back to `main`'s offset-only shift, so the real scans are never worse than `main`
+   (accept: genus <= 10 with S3's shift applied); the real scans are now in the pool
+   (`testdata/README.md`).
+4. **Automatic isolation (merged 2026-11-30 as one squash commit, fix chain
+   `agent/j-20261130-105702-4f8b`).** `OnlyThePlane` no longer depends on clutter: a plane keeping
+   < 30 % is unsure only when its band lies mostly under the kept piece's convex hull
+   (`PlaneEvidence::outside_share`, line 0.75); unsure `OnlyThePlane` / `PlateEdge` with < 50 % kept
+   keeps the whole pass by default (`whole_by_default`). Real raw scans: S2 no longer flagged
+   (outside share 0.915), S1-S3 masks byte-identical to before. Synthetic: `perforated_grille`
+   part-only pass goes into Merge whole, 0 of 33 raw passes flagged, Plane Cut 16 of 16. Open: the
+   thresholds (0.75, 30 %, 50 %) come from synthetic scenes plus S1-S3; one small feature or one
+   thin rib on a large plate is taken as a part on a table (the red preview shows the cut); raw
+   passes of plates lying on a table keep the table; `PlateEdge` with the whole-pass default is only
+   unit-tested; report `docs/reports/2026-11-30-fix-clean-iso.md`.
 
 ## 3. Found by the user in the app
 

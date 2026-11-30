@@ -595,3 +595,11 @@ laser model are not built.
   (what uses the set, exact commands). Fresh fetch + the 4 real_data tests pass (same marker numbers
   as from the original files); script tested in Git Bash and two Linux containers. A published set
   is never replaced; the user may move test data to its own repository later (one URL to change).
+- 2026-11-30 (fix chains on the agent pool, checked on the original PC) — Two fix chains (build ->
+  code review + measurement re-check -> fix in the build's sandbox -> re-review if high). Every
+  step started within 1 min. **clean-iso** merged as one squash commit (its branch history holds
+  118 MB of generated scenes committed by mistake): see open-issues 2.8 item 4; on the real scans
+  S2's false "not sure" is gone and the masks are unchanged. **solid-tilt** not merged: on the real
+  scans its pair checks refuse every correction and lose `main`'s S3 offset shift (genus 10 -> 17);
+  next round waits for the pool's DeepSeek integration (open-issues 2.8 item 3). Real-scan checks
+  ran locally on the published test set (`revo-shell-v1`).
