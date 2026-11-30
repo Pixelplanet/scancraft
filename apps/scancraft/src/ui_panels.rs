@@ -1501,15 +1501,34 @@ fn pass_name(app: &ScanCraftApp, id: u32) -> String {
 }
 
 /// The tooltip of an "Ambiguous" line in the Align All report: what is wrong and what to do.
-fn ambiguity_tip(app: &ScanCraftApp, a: &alignment::PairAmbiguity) -> String {
+/// `step` names where the card's Next Placement button for this rival is ("below", "under
+/// Scan 2"); without one, Align Pass is the way to step through the placements.
+fn ambiguity_tip(app: &ScanCraftApp, a: &alignment::PairAmbiguity, step: Option<&str>) -> String {
     let rival = a.agreement.map(|g| format!(" The strongest rival is {:.0}° and {:.0} mm away.", g.rotation_deg, g.offset_mm)).unwrap_or_default();
+    let how = match step {
+        Some(at) => format!("Next Placement {at} shows the other placement (the passes placed through it move along), and Accept takes what is shown"),
+        None => "Align Pass steps through the placements of one pass".to_string(),
+    };
     format!(
         "The part looks the same from more than one side (a plate, a box, a repeated pattern), so the placement through {} ↔ {} is a guess between them.{rival} \
-         Markers or a table cue (a pass scanned on the same table) decide it; Align Pass steps through the placements of one pass, and Point Pairs places it by hand.",
+         Markers or a table cue (a pass scanned on the same table) decide it. {how}; Point Pairs places a pass by hand.",
         pass_name(app, a.pair.0),
         pass_name(app, a.pair.1)
     )
 }
+
+/// The pass of `pair` that was placed from the other one and has its rival to step to (its
+/// Next Placement button is in the card).
+fn rival_owner(o: &alignment::AlignAllOutcome, pair: (u32, u32)) -> Option<&alignment::Placement> {
+    o.placements.iter().find(|p| p.rival.is_some() && ((p.id, p.parent) == (pair.0, Some(pair.1)) || (p.id, p.parent) == (pair.1, Some(pair.0))))
+}
+
+/// Lines that belong to the line above: indented by the width of a status line's dot.
+fn indented<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let t = Tokens::get();
+    egui::Frame::NONE.inner_margin(Margin { left: t.space_14 as i8, ..Margin::ZERO }).show(ui, add).inner
+}
+
 
 /// Align All or Refine All waiting for a decision: per pass and per pair, then Accept / Reject.
 fn poses_preview_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
@@ -1539,24 +1558,34 @@ fn poses_preview_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                         }
                     }
                 };
-                kit::row(ui, &name, |ui| kit::status_line(ui, &text, colour));
+                // The whole verdict and "from <pass>" stay readable: the row grows when it wraps.
+                kit::status_row(ui, &name, &text, colour);
                 if let Some(a) = p.ambiguity {
-                    let tip = ambiguity_tip(app, &a);
-                    ui.scope(|ui| kit::status_line(ui, &format!("Ambiguous · another placement fits almost as well ({:.0} %)", a.ratio * 100.0), t.warning)).response.on_hover_text(tip);
+                    let step = if p.rival.is_some() { Some("below".to_string()) } else { rival_owner(o, a.pair).map(|q| format!("under {}", pass_name(app, q.id))) };
+                    let tip = ambiguity_tip(app, &a, step.as_deref());
+                    indented(ui, |ui| ui.scope(|ui| kit::status_line(ui, &format!("Ambiguous · another placement fits almost as well ({:.0} %)", a.ratio * 100.0), t.warning)).response.on_hover_text(tip));
                 }
-                // Its own pair has a rival: step to it (the passes hanging from this one move along).
+                // Its own pair has a rival: step to it (the passes hanging from this one move
+                // along). Indented under its pass, so it never reads as the next pass's.
                 if let Some(r) = p.rival {
                     let which = if r.chosen { format!("2 of 2 · {:.0} %", r.ratio * 100.0) } else { "1 of 2 · best".to_string() };
-                    kit::row(ui, "Placement", |ui| kit::value_text(ui, &which, false)).on_hover_text("The placement of this pass against the pass it was placed from. The percentage is the rival's score over the best placement's (judged the way the Ambiguous line is); the rival is never shown as Good.");
-                    if kit::wide_button(ui, "Next Placement", Button::Normal, true).on_hover_text("Show the other placement of this pass; the passes placed through it move along. Accept takes what is shown.").clicked() {
-                        switch = Some(p.id);
-                    }
+                    let parent = p.parent.map(|id| pass_name(app, id)).unwrap_or_else(|| "the pass it was placed from".to_string());
+                    indented(ui, |ui| {
+                        kit::row_with_response(ui, "Placement", |ui| kit::value_text(ui, &which, false)).1.on_hover_text(format!(
+                            "The placement of {name} against {parent}. The percentage is the rival's score over the best placement's (judged the way the Ambiguous line is); the rival is never shown as Good."
+                        ));
+                        if kit::wide_button(ui, "Next Placement", Button::Normal, true).on_hover_text(format!("Show the other placement of {name}; the passes placed through it move along. Accept takes what is shown.")).clicked() {
+                            switch = Some(p.id);
+                        }
+                    });
                 }
             }
             let unplaced: Vec<String> = o.placements.iter().filter(|p| !p.reference && p.pose.is_none()).map(|p| pass_name(app, p.id)).collect();
-            if !unplaced.is_empty() {
+            if o.moved().next().is_none() {
+                kit::status_line(ui, "No pass could be placed, so there is nothing to accept: the pairs below say why. Try Align Pass on each pass, or Point Pairs.", t.error);
+            } else if !unplaced.is_empty() {
                 let it = if unplaced.len() == 1 { "it" } else { "them" };
-                kit::status_line(ui, &format!("{} could not be placed: after Accept, use Point Pairs for {it}.", unplaced.join(", ")), t.warning);
+                kit::status_line(ui, &format!("{} could not be placed: after Accept, use Align Pass or Point Pairs for {it}.", unplaced.join(", ")), t.warning);
             }
             kit::section(ui, "align_all_pairs", "Pairs", true, |ui| {
                 for e in &o.edges {
@@ -1574,15 +1603,20 @@ fn poses_preview_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                     };
                     kit::status_line(ui, &text, colour);
                     if let Some(a) = e.ambiguity {
-                        let tip = ambiguity_tip(app, &a);
+                        let step = rival_owner(o, a.pair).map(|q| format!("under {}", pass_name(app, q.id)));
+                        let tip = ambiguity_tip(app, &a, step.as_deref());
                         let text = match e.kind {
-                            EdgeKind::Composed { .. } => format!("    Ambiguous · placed through a pair with a rival ({:.0} %)", a.ratio * 100.0),
-                            _ => format!("    Ambiguous · another placement fits almost as well ({:.0} %)", a.ratio * 100.0),
+                            EdgeKind::Composed { .. } => format!("Ambiguous · placed through a pair with a rival ({:.0} %)", a.ratio * 100.0),
+                            _ => format!("Ambiguous · another placement fits almost as well ({:.0} %)", a.ratio * 100.0),
                         };
-                        ui.scope(|ui| kit::status_line(ui, &text, t.warning)).response.on_hover_text(tip);
+                        indented(ui, |ui| ui.scope(|ui| kit::status_line(ui, &text, t.warning)).response.on_hover_text(tip));
+                    }
+                    // Next Placement showed the pair's rival: the fit above is the best one's.
+                    if let Some(r) = rival_owner(o, (e.from, e.to)).and_then(|q| q.rival).filter(|r| r.chosen && matches!(e.kind, EdgeKind::Placed)) {
+                        indented(ui, |ui| kit::status_line(ui, &format!("Shown: the other placement ({:.0} %), not measured · the fit above is the best one's", r.ratio * 100.0), t.warning));
                     }
                     if let Some(a) = e.agreement.filter(|_| matches!(e.kind, EdgeKind::Placed | EdgeKind::Confirmed)) {
-                        kit::note(ui, &format!("    the other way round: {:.1}°, {:.1} mm apart", a.rotation_deg, a.offset_mm));
+                        indented(ui, |ui| kit::note(ui, &format!("The other way round: {:.1}°, {:.1} mm apart", a.rotation_deg, a.offset_mm)));
                     }
                 }
                 if let Some(r) = o.refine {
