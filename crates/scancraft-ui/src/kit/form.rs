@@ -725,16 +725,22 @@ mod tests {
     fn a_status_row_grows_to_its_wrapped_text_and_a_short_one_keeps_the_row_height() {
         let t = Tokens::get();
         let long = "Uncertain · RMS 0.31 mm · from a pass with a long name that has to wrap onto further lines";
-        let (_, (short, wrapped, plain)) = run(|ui| {
+        let (_, (short, wrapped, lines, text_height, plain)) = run(|ui| {
             ui.set_width(260.0);
             let short = status_row(ui, "Scan 2", "Good", t.agent_ok).rect;
             let wrapped = status_row(ui, "Scan 2", long, t.warning).rect;
-            let plain = sized_row(ui, "Scan 2", t.control_height, |ui| ui.min_rect());
-            (short, wrapped, plain)
+            // The same text laid out at the row's text width (the label column, gap and dot off).
+            let wrap = 260.0 - t.form_label_width - t.space_8 - t.space_14;
+            let galley = ui.painter().layout(long.to_string(), egui::FontId::proportional(t.font_body), t.warning, wrap);
+            // kit::row with the same long status line: the whole row's rect, not its control's.
+            let plain = row_with_response(ui, "Scan 2", |ui| status_line(ui, long, t.warning)).1.rect;
+            (short, wrapped, galley.rows.len(), galley.size().y, plain)
         });
         assert_eq!(short.height(), t.control_height, "one line: a row like any other");
-        assert!(wrapped.height() > 2.0 * t.font_body, "the long text wraps and the row grows: {wrapped:?}");
-        assert!(plain.height() <= t.control_height + 0.5, "kit::row is unchanged");
+        assert!(lines >= 3, "the test text wraps onto several lines: {lines}");
+        assert!(wrapped.height() >= text_height, "the row holds every wrapped line: {wrapped:?} for {text_height}");
+        assert!(wrapped.height() > short.height() + t.font_body, "the row grows past one control height: {wrapped:?}");
+        assert_eq!(plain.height(), t.control_height, "kit::row keeps one control height (and clips), as before");
     }
 
     #[test]
