@@ -77,7 +77,13 @@ Set the variable first (bash; in PowerShell `$env:SCANCRAFT_ALIGN_DATA = "E:/...
 ```bash
 export SCANCRAFT_ALIGN_DATA=$HOME/scancraft-testdata/revo-shell-v1/list.txt
 D=$(dirname "$SCANCRAFT_ALIGN_DATA")         # the set folder, for the tools below
+OUT=${SCANCRAFT_EVAL:-$HOME/scancraft-eval}  # where the tools below write, outside the repository
+mkdir -p "$OUT"
 ```
+
+On Windows set `SCANCRAFT_EVAL` first, to a folder on a drive with room rather than `C:` (on the
+development PC `E:/Claude/eval`; AGENTS.md: test output stays out of the repository and off small
+system drives).
 
 Use release builds; the tests are ignored by default and skip themselves when the variable is
 not set. Times are from the development PC.
@@ -96,7 +102,7 @@ writes `solid.ply`, the reports and `project/` to `SCANCRAFT_SOLID_OUT`; 99 s, o
 genus 10 on 2026-11-30):
 
 ```bash
-SCANCRAFT_SOLID_OUT=/tmp/solid cargo test -p scancraft --release make_solid_of_the_revo_scans -- --ignored --nocapture
+SCANCRAFT_SOLID_OUT=$OUT/solid-e2e cargo test -p scancraft --release make_solid_of_the_revo_scans -- --ignored --nocapture
 ```
 
 **Import of real files** (`crates/scancraft-io/tests/real_scans.rs`: every PLY under a folder,
@@ -106,30 +112,30 @@ with stored and with estimated normals):
 SCANCRAFT_IMPORT_DATA=$D cargo test -p scancraft-io --release --test real_scans -- --ignored --nocapture
 ```
 
-**Example tools** that take scan paths (outputs go to a folder outside the repository):
+**Example tools** that take scan paths (outputs go to `$OUT`, outside the repository):
 
 ```bash
 # Align All + merge as the app does, compared with the older transforms in truth/ (order S1 S2 S3; ~1 min)
-cargo run --release -p scancraft-align --example merge_ply -- out/merge \
+cargo run --release -p scancraft-align --example merge_ply -- $OUT/merge \
   $D/S1/raw_preview.ply $D/S2/raw_preview.ply $D/S3/raw_preview.ply --truth $D/truth
 # Watertight solid of merge_ply's result (~30 s); SCAN_COLOURS maps merge_ply's scan colours to
 # scans 1-3 (solid_ply's default colours are not merge_ply's)
 SCAN_COLOURS="200,200,200=1;70,130,230=2;240,140,40=3" \
-  cargo run --release -p scancraft-mesh --example solid_ply -- out/merge/merged_by_scan.ply out/solid
+  cargo run --release -p scancraft-mesh --example solid_ply -- $OUT/merge/merged_by_scan.ply $OUT/solid
 # Auto Orient and rim report on any cloud (e.g. the merged model)
-cargo run --release -p scancraft-align --example orient_ply -- out/merge/merged.ply
+cargo run --release -p scancraft-align --example orient_ply -- $OUT/merge/merged.ply
 # Pairwise global alignment with views per pair (--prep part drops the table and marker blocks);
 # S1<->S2 comes out Poor: they share no surface
-cargo run --release -p scancraft-align --example align_ply -- out/align \
+cargo run --release -p scancraft-align --example align_ply -- $OUT/align \
   $D/S1/raw_preview.ply $D/S2/raw_preview.ply $D/S3/raw_preview.ply --prep part
 # Object isolation (segment_object) on the inside scans
-cargo run --release -p scancraft-fusion --example segment_ply -- out/segment $D/S2/raw_preview.ply $D/S3/raw_preview.ply
+cargo run --release -p scancraft-fusion --example segment_ply -- $OUT/segment $D/S2/raw_preview.ply $D/S3/raw_preview.ply
 # Import isolation vs. Plane Cut on a scan with a table
 cargo run --release -p scancraft-synth --example synth_plane_cut -- --real $D/S3/raw_preview.ply
 # Scanner realism numbers (density, normals, noise, marker rings); uses the .mkf beside the PLY
 cargo run --release -p scancraft-synth --example synth_realism -- $D/S1/raw_preview.ply --rings
 # Make Solid's laser-stray test on one scan (S3 has the laser lattice), flagged points as CSV
-cargo run --release -p scancraft-mesh --example stray_dump -- $D/S3/raw_preview.ply out/s3_strays.csv
+cargo run --release -p scancraft-mesh --example stray_dump -- $D/S3/raw_preview.ply $OUT/s3_strays.csv
 ```
 
 In the app, Import Scan on the three `raw_preview.ply` files brings Revo's markers along from
