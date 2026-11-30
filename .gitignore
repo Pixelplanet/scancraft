@@ -24,3 +24,6 @@ target/
 Projects/
 # Tool output dropped in the repository root by mistake (testdata/README.md writes to $OUT)
 /out/
+
+# A mistyped option once became an output folder of generated scenes
+/--*/

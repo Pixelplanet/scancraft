@@ -69,6 +69,9 @@ const BUILDERS: &[(&str, Builder)] = &[
     ("relief_fine", relief_fine),
     ("plate_screws_bosses_ribs", plate_screws_bosses_ribs),
     ("thin_fins", thin_fins),
+    ("dome_bare_table", dome_bare_table),
+    ("cylinder_r15_bare_table", cylinder_r15_bare_table),
+    ("flat_plate_bare_table", flat_plate_bare_table),
 ];
 
 // ---------------------------------------------------------------------------------------------
@@ -230,6 +233,17 @@ fn table_with_clutter(scene: &mut Scene, pass: usize, top: f64, up: f64) {
     for (x, y) in [(lo.x - 16.0, c.y - 6.0), (hi.x + 16.0, hi.y + 4.0), (c.x + 8.0, lo.y - 18.0), (c.x - 10.0, hi.y + 18.0)] {
         add(d3(x, y, top), scene);
     }
+}
+
+/// A table and nothing else: a slab seen round the part, no marker block, can, box or table
+/// stickers (what a real pass of a part alone on an empty desk holds). `top` and `up` as for
+/// [`table_with_clutter`].
+fn bare_table(scene: &mut Scene, pass: usize, top: f64, up: f64) {
+    let (lo, hi) = (v3(scene.bounds[0]), v3(scene.bounds[1]));
+    let c = 0.5 * (lo + hi);
+    let m = crate::scan::TABLE_MARGIN_MM;
+    let half = [0.5 * (hi.x - lo.x) + m + 2.0, 0.5 * (hi.y - lo.y) + m + 2.0, 2.5];
+    scene.passes[pass].table = Some(Shape::Box { center: [c.x, c.y, top - up * 2.5], half, round: 0.0 });
 }
 
 /// Moves the marker block of every table (`table_with_clutter`) by `dx` mm along x, with the
@@ -1383,5 +1397,34 @@ fn thin_fins(name: &str) -> Scene {
         ));
     }
     s.truth_cell_mm = 0.2;
+    s
+}
+
+// ---------------------------------------------------------------------------------------------
+// Parts alone on a bare table (automatic isolation must not call the table a part's own face)
+
+fn dome_bare_table(name: &str) -> Scene {
+    let mut s = dome_base(
+        name,
+        "Dome R 60 standing on its rim on a bare table: no marker block, can, box or table stickers, only the slab (about 70 % of the pass's points, the part about 28 %). Automatic isolation must keep the dome and not call the table 'not sure'.",
+        &["rounded", "table", "bare_table"],
+    );
+    raw_rings(&mut s.stickers);
+    bare_table(&mut s, 0, 0.0, 1.0);
+    s
+}
+
+fn cylinder_r15_bare_table(name: &str) -> Scene {
+    let mut s = cylinder_r15(name, false);
+    s.description = "Cylinder R 15, 90 mm long, lying on its side on a bare table (slab only, no clutter, no table stickers): the table is over 70 % of the pass. Automatic isolation must keep the cylinder and not call the table 'not sure'.".into();
+    s.tags = vec!["rounded".into(), "table".into(), "bare_table".into()];
+    s.stickers.retain(|st| st.on_table_of_pass.is_none());
+    bare_table(&mut s, 0, 0.0, 1.0);
+    s
+}
+
+fn flat_plate_bare_table(name: &str) -> Scene {
+    let mut s = flat_base(name, "Plain plate 100 x 80 x 4 mm lying on a bare table (slab only, no clutter): the plate is a flat piece lying on the table, the table about 60 % of the pass.", &["flat", "table", "bare_table"]);
+    bare_table(&mut s, 0, -4.0, 1.0);
     s
 }

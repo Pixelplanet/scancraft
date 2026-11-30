@@ -123,6 +123,7 @@ fn clean_eval_p1_object_set() {
     };
     let mut text = String::from("P1: passes cleaned to the part only (labels), what Align/Merge/Make Solid take of them\n");
     text.push_str(&format!("{:<28} {:>4} {:>8} {:>18} {:>18} {:>10} | merged: {:>8} {:>8} {:>8}\n", "scene", "pass", "part", "merge in (auto)", "solid in (auto)", "set", "auto", "set", "whole"));
+    text.push_str("(unsure: the automatic isolation says it is not sure, shown in Clean; fallback: no object told apart, everything kept)\n");
     let mut failures = Vec::new();
     for dir in scenes(&data, &wanted) {
         let name = dir.file_name().unwrap().to_string_lossy().to_string();
@@ -138,17 +139,22 @@ fn clean_eval_p1_object_set() {
             if m_set != part || s_set != part {
                 failures.push(format!("{name} pass {}: object set keeps {m_set} / {s_set} of {part}", i + 1));
             }
-            rows.push((i + 1, part, m_auto, s_auto, m_set));
+            let flag = match isolation::cached(&auto.passes[i].mask) {
+                Some(m) if m.fallback => "fallback".to_string(),
+                Some(m) => m.unsure.map_or(String::new(), |u| format!("unsure ({u:?})")),
+                None => String::new(),
+            };
+            rows.push((i + 1, part, m_auto, s_auto, m_set, flag));
         }
         let (mut auto, mut set) = (auto, set);
         let merged_auto = merged_points(&mut auto);
         let merged_set = merged_points(&mut set);
         set.settings.whole_scene = true;
         let merged_whole = merged_points(&mut set);
-        for (k, (pass, part, m_auto, s_auto, m_set)) in rows.into_iter().enumerate() {
+        for (k, (pass, part, m_auto, s_auto, m_set, flag)) in rows.into_iter().enumerate() {
             let merged = if k == 0 { format!("{merged_auto:>8} {merged_set:>8} {merged_whole:>8}") } else { String::new() };
             text.push_str(&format!(
-                "{:<28} {:>4} {:>8} {:>9} {:>6.1} % {:>9} {:>6.1} % {:>10} | merged: {merged}\n",
+                "{:<28} {:>4} {:>8} {:>9} {:>6.1} % {:>9} {:>6.1} % {:>10} | merged: {merged} {flag}\n",
                 if k == 0 { name.as_str() } else { "" },
                 pass,
                 part,

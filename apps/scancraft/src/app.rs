@@ -7996,6 +7996,8 @@ mod tests {
         assert_eq!(p.parts.len(), 2);
         let left_out = |app: &ScanCraftApp, i: usize| app.passes[i].layer.len() - isolated_len(app, i);
         assert_eq!(p.part(CleanTarget::Pass(1)).unwrap().removed, left_out(&app, 0), "what Merge leaves out, exactly");
+        let (pill, unsure) = app.auto_isolation_pill().expect("the pill");
+        assert!(!unsure && !pill.contains("not sure"), "a table with clutter is a sure choice: {pill}");
         assert!(left_out(&app, 0) > 1000);
         // A pass whose object is set has nothing left out, so it is not in the preview.
         app.passes[0].layer.visible = false;
@@ -8013,5 +8015,150 @@ mod tests {
         app.settings.whole_scene = true;
         app.refresh_proposal();
         assert!(app.shown_proposal().is_none());
+    }
+    /// An 80 x 80 x 3 mm plate (top at z = 3) with an H of 6 mm high ribs on it, no table; with
+    /// `sides` the plate's four side faces show under its edge (a scan from all round).
+    fn plate_with_ribs(sides: bool) -> Vec<Point3D> {
+        let mut points = Vec::new();
+        let mut add = |p: [f32; 3], n: [f32; 3]| points.push(Point3D::new(p).with_normal(n));
+        for i in 0..=80 {
+            for j in 0..=80 {
+                add([i as f32, j as f32, 3.0], [0.0, 0.0, 1.0]);
+            }
+        }
+        if sides {
+            for i in 0..=80 {
+                for z in 0..=3 {
+                    let (a, z) = (i as f32, z as f32);
+                    add([a, 0.0, z], [0.0, -1.0, 0.0]);
+                    add([a, 80.0, z], [0.0, 1.0, 0.0]);
+                    add([0.0, a, z], [-1.0, 0.0, 0.0]);
+                    add([80.0, a, z], [1.0, 0.0, 0.0]);
+                }
+            }
+        }
+        for ([x0, y0], [dx, dy]) in [([20.0, 25.0], [4.0, 30.0]), ([56.0, 25.0], [4.0, 30.0]), ([24.0, 38.0], [32.0, 4.0])] {
+            for a in 0..=(dx * 1.0) as i32 {
+                for b in 0..=(dy * 1.0) as i32 {
+                    let (x, y) = (x0 + a as f32 * 1.0, y0 + b as f32 * 1.0);
+                    add([x, y, 9.0], [0.0, 0.0, 1.0]);
+                }
+            }
+            for h in 0..=6 {
+                let z = 3.0 + h as f32 * 1.0;
+                for a in 0..=(dx * 1.0) as i32 {
+                    add([x0 + a as f32 * 1.0, y0, z], [0.0, -1.0, 0.0]);
+                    add([x0 + a as f32 * 1.0, y0 + dy, z], [0.0, 1.0, 0.0]);
+                }
+                for b in 0..=(dy * 1.0) as i32 {
+                    add([x0, y0 + b as f32 * 1.0, z], [-1.0, 0.0, 0.0]);
+                    add([x0 + dx, y0 + b as f32 * 1.0, z], [1.0, 0.0, 0.0]);
+                }
+            }
+        }
+        points
+    }
+
+    #[test]
+    fn the_automatic_isolation_does_not_cut_a_clean_pass_of_a_plate() {
+        // A pass that holds only the part: a plate with ribs, its sides showing. The largest
+        // plane is the plate's top, but a wall shows under its edge: not a table. Before, only the
+        // ribs (about a third of the pass) were kept, silently, at Align, Merge and Make Solid.
+        let mut app = app();
+        let points = plate_with_ribs(true);
+        let all = points.len();
+        add_fixed_pass(&mut app, 1, points, Transform::default());
+        assert_eq!(isolated_len(&app, 0), all, "the whole pass is the object");
+        let m = isolation::cached(&app.passes[0].mask).expect("cached");
+        assert!(!m.fallback && m.unsure.is_none() && m.support.is_none());
+        // The mask is cached for the unchanged pass.
+        let again = isolation::mask_for(&app.passes[0].mask, &app.passes[0].source().pass_cloud().unwrap().points);
+        assert!(Arc::ptr_eq(&m, &again));
+    }
+
+    #[test]
+    fn a_part_alone_on_a_bare_table_is_a_sure_choice_in_clean() {
+        // The ribs of the plate above standing on a table that reaches 30 mm beyond the plate and
+        // 110 mm across: no marker block, no can, nothing but the table (about 94 % of the pass;
+        // the part is 6 %, just over the 5 % below which the app takes everything). Before,
+        // "only a plane is left out" fired (nothing else was left out) and the Object row offered
+        // to keep the whole pass, table included.
+        let mut app = app();
+        let mut points = plate_with_ribs(false);
+        for i in -30..=110 {
+            for j in -30..=110 {
+                if !(0..=80).contains(&i) || !(0..=80).contains(&j) {
+                    points.push(Point3D::new([i as f32, j as f32, 3.0]).with_normal([0.0, 0.0, 1.0]));
+                }
+            }
+        }
+        let all = points.len();
+        add_fixed_pass(&mut app, 1, points, Transform::default());
+        app.stage = Stage::Clean;
+        assert!(app.wait_for_proposal(Duration::from_secs(60)));
+        let m = isolation::cached(&app.passes[0].mask).expect("cached");
+        assert!(m.unsure.is_none(), "{:?}", m.unsure);
+        assert!(m.support.is_some() && m.kept < all / 4, "{} of {all}, the ribs only", m.kept);
+        assert!(app.unsure_isolations().is_empty());
+        let (pill, unsure) = app.auto_isolation_pill().expect("the pill");
+        assert!(!unsure && pill.starts_with("Red: Merge will leave these out") && !pill.contains("not sure"), "{pill}");
+        assert!(isolation::describe(&m).ends_with("· on a table"), "{}", isolation::describe(&m));
+        assert!(isolation::unsure_note(&m).is_none());
+    }
+
+    #[test]
+    fn clean_shows_an_unsure_isolation_and_keep_whole_pass_sets_the_object() {
+        // The same plate scanned from above: no side shows, nothing but the plane is left out, and
+        // the plane hardly reaches beyond the ribs. It cannot be told from a table with ribs on
+        // it, so the mask says it is not sure; and since the plane would take most of the pass,
+        // the default is the whole pass (before: only the ribs, a quarter of it, went into Merge).
+        let dir = temp_dir("unsure-isolation");
+        let mut app = app();
+        let points = plate_with_ribs(false);
+        let all = points.len();
+        add_fixed_pass(&mut app, 1, points, Transform::default());
+        app.stage = Stage::Clean;
+        assert_eq!(app.wanted_spec(), Some(crate::removal::Spec::AutoIsolation));
+        assert!(app.wait_for_proposal(Duration::from_secs(60)));
+        assert_eq!(app.shown_proposal().expect("preview").removed(), 0, "nothing is left out of a doubtful pass");
+        assert_eq!(isolated_len(&app, 0), all, "Merge takes the whole pass");
+        let unsure = app.unsure_isolations();
+        assert_eq!(unsure.len(), 1, "{unsure:?}");
+        assert_eq!((unsure[0].0, unsure[0].2), (1, scancraft_fusion::Unsure::OnlyThePlane));
+        let m = isolation::cached(&app.passes[0].mask).unwrap();
+        assert_eq!(m.unsure, Some(scancraft_fusion::Unsure::OnlyThePlane));
+        assert!(m.support.is_none() && !m.fallback && m.kept == all, "whole by default, no table plane for Align");
+        // What Clean shows: the pill says which pass, the Object row and its note what is kept.
+        let (pill, is_unsure) = app.auto_isolation_pill().expect("the pill");
+        assert!(is_unsure && pill == "Merge takes the whole pass · not sure for Scan 1", "{pill}");
+        assert_eq!(isolation::describe(&m), "Whole pass (not sure of a table)");
+        let note = isolation::unsure_note(&m).expect("a note");
+        assert!(note.starts_with("Not sure there is a table") && note.ends_with("Merge takes the whole pass"), "{note}");
+
+        // Keep Whole Pass: one undo step; the pass becomes cleaned with its object set.
+        app.keep_whole_pass(1);
+        finish_job(&mut app);
+        assert!(app.passes[0].meta.object_set && app.passes[0].is_cleaned(), "{}", app.status);
+        assert_eq!(app.passes[0].layer.len(), all);
+        assert_eq!(isolated_len(&app, 0), all, "Merge takes every point");
+        assert!(app.unsure_isolations().is_empty());
+        assert!(app.auto_isolation_pill().is_none_or(|(p, unsure)| !unsure && !p.contains("not sure")));
+        assert_eq!(app.history.undo_label(), Some("Keep Whole Pass"));
+
+        // It is saved and comes back with the object set.
+        let project = dir.join("project");
+        app.save_project(project.clone());
+        finish_job(&mut app);
+        release(&mut app);
+        let mut reopened = self::app();
+        reopened.open_project(project);
+        finish_job(&mut reopened);
+        assert!(reopened.passes[0].meta.object_set && reopened.passes[0].mask.object_set);
+        assert_eq!(isolated_len(&reopened, 0), all);
+
+        // Undo gives the unsure choice back.
+        app.undo();
+        assert!(!app.passes[0].meta.object_set && !app.passes[0].is_cleaned());
+        assert_eq!(app.unsure_isolations().len(), 1);
     }
 }

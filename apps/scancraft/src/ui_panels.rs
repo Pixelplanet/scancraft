@@ -1887,6 +1887,7 @@ fn selection_section(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     let mut scale = None;
     let mut scale_tool = None;
     let mut reset = None;
+    let mut keep_whole = None;
     kit::section(ui, "selection", title, true, |ui| match node {
         Node::Pass(id) => {
             let Some(p) = app.passes.iter().find(|p| p.id == id) else { return };
@@ -1940,12 +1941,17 @@ fn selection_section(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
             if p.meta.object_set {
                 kit::row(ui, "Object", |ui| kit::value_text(ui, "Set by you: Merge takes the pass as it is", false));
             } else if let Some(m) = crate::isolation::cached(&p.mask) {
-                let text = if m.fallback {
-                    "whole pass (no object told apart)".to_string()
-                } else {
-                    format!("{} of {} points{}", thousands(m.kept), thousands(m.object.len()), if m.support.is_some() { " · on a table" } else { "" })
-                };
-                kit::row(ui, "Object", |ui| kit::value_text(ui, &text, true));
+                let text = crate::isolation::describe(&m);
+                // The row is one line: the full text is in its tooltip.
+                kit::row(ui, "Object", |ui| kit::value_text(ui, &text, true).on_hover_text(&text));
+                // The choice may be wrong: say why, and let the user keep the pass as it is.
+                if let Some(note) = crate::isolation::unsure_note(&m).filter(|_| !m.fallback) {
+                    kit::status_line(ui, note, Tokens::get().warning);
+                    let why = app.edit_blocked();
+                    if kit::wide_button(ui, "Keep Whole Pass", Button::Normal, why.is_none()).on_hover_text(why.unwrap_or("The pass holds only the object: Merge takes every point")).clicked() {
+                        keep_whole = Some(id);
+                    }
+                }
             }
             kit::row(ui, "Cleaning", |ui| kit::value_text(ui, if p.is_cleaned() { "Cleaned" } else { "As scanned" }, !p.is_cleaned()));
             let why = app.edit_blocked();
@@ -1997,6 +2003,9 @@ fn selection_section(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     }
     if let Some(id) = scale_tool {
         app.open_tool(Tool::Scale(id));
+    }
+    if let Some(id) = keep_whole {
+        app.keep_whole_pass(id);
     }
     if let Some(id) = reset {
         app.reset_cleaning_of(&[id]);

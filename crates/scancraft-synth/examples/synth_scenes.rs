@@ -25,6 +25,15 @@ fn main() {
             "--scale" => scale = args.next().and_then(|v| v.parse().ok()).expect("--scale needs a number"),
             "--no-mesh" => mesh = false,
             "--list" => list = true,
+            "-h" | "--help" => {
+                println!("usage: synth_scenes <out dir> [name filter] [--scale S] [--no-mesh]\n       synth_scenes --list [name filter]");
+                return;
+            }
+            // An option that is not known is no folder name (`--hepl` once made a folder of that name).
+            _ if a.starts_with('-') => {
+                eprintln!("unknown option '{a}'; usage: synth_scenes <out dir> [name filter] [--scale S] [--no-mesh] [--list]");
+                std::process::exit(2);
+            }
             _ if out.is_none() => out = Some(PathBuf::from(a)),
             _ => filter = a,
         }

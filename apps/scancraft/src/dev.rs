@@ -27,7 +27,8 @@
 //!   Outliers), `strayslaser:<on|off>` (Remove Strays: laser-line passes only), `voxel:<mm>`,
 //!   `cropbox:<min x>,<min y>,<min z>,<max x>,<max y>,<max z>`, `cropface:<x|y|z>,<min|max>,<mm>`
 //!   (moves one face as its handle does), `resetcleaning` (the shown passes), `strays` (Remove
-//!   Strays on the shown passes, in one step);
+//!   Strays on the shown passes, in one step), `keepwhole:<pass id>` (Keep Whole Pass of an
+//!   automatic isolation that is not sure);
 //!   `size:<w>,<h>` (window inner size in points),
 //!   `rename:<project name>`, `askquit` (the unsaved-changes quit question),
 //!   `drag:<x>,<y>,<dx>,<dy>` (a left-button drag in points, injected as egui input so it works
@@ -571,6 +572,11 @@ impl Script {
                 }
             }
             "resetcleaning" => app.reset_cleaning(),
+            "keepwhole" => {
+                if let Ok(id) = arg.parse() {
+                    app.keep_whole_pass(id);
+                }
+            }
             "tab" => {
                 if let Ok(i) = arg.parse() {
                     app.switch_tab(i);

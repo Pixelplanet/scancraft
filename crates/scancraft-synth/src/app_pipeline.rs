@@ -26,7 +26,7 @@ use std::time::Instant;
 use glam::{DVec3, Quat, Vec3};
 use scancraft_align::{MergeConfig, MergeInput, MergeResult, Oriented, PassCloud, Plane};
 use scancraft_core::{Mesh, Point3D, PointCloud, Transform};
-use scancraft_fusion::{find_table, segment_object, segment_on_table_with_margin, KnownTable, SegmentConfig, SegmentLabel, TableFit};
+use scancraft_fusion::{find_table, segment_object_checked, segment_on_table_with_margin, KnownTable, SegmentConfig, SegmentLabel, TableFit, Unsure};
 use scancraft_mesh::solid::markers::{Marker, MarkerSource};
 use scancraft_mesh::{FeatureSmoother, Mesher, PrepareConfig, PrepareReport, Solid, SolidConfig, SolidPoint, SurfaceConfig};
 
@@ -159,17 +159,28 @@ pub struct Isolation {
 
 /// Isolates a pass's object as the app does on import (`isolation::segment`).
 pub fn isolate(points: &[Point3D]) -> Isolation {
+    isolate_checked(points).0
+}
+
+/// [`isolate`], and whether the choice is unsure (`isolation.rs::ObjectMask::unsure`; `None` when
+/// everything is kept because no object could be told apart).
+pub fn isolate_checked(points: &[Point3D]) -> (Isolation, Option<Unsure>) {
     let t0 = Instant::now();
     let positions: Vec<Vec3> = points.iter().map(|p| Vec3::from(p.position)).collect();
     let normals: Vec<Vec3> = points.iter().map(|p| Vec3::from(p.normal).normalize_or_zero()).collect();
-    let seg = segment_object(&positions, Some(&normals), &SegmentConfig::default(), None, None);
+    let checked = segment_object_checked(&positions, Some(&normals), &SegmentConfig::default(), None, None);
+    let seg = checked.segmentation;
     let object: Vec<bool> = seg.labels.iter().map(|l| *l == SegmentLabel::Object).collect();
     let kept = object.iter().filter(|o| **o).count();
     let seconds = t0.elapsed().as_secs_f64();
     if kept < defaults::MIN_OBJECT_POINTS || (kept as f32) < defaults::MIN_OBJECT_SHARE * object.len() as f32 {
-        return Isolation { object: vec![true; points.len()], support: None, kept: points.len(), fallback: true, seconds };
+        return (Isolation { object: vec![true; points.len()], support: None, kept: points.len(), fallback: true, seconds }, None);
     }
-    Isolation { object, support: seg.support.map(|s| Plane::through(s.point, s.normal)), kept, fallback: false, seconds }
+    // `isolation.rs::from_segmentation`: a doubtful plane that would take most of the pass keeps it whole.
+    if scancraft_fusion::whole_by_default(checked.unsure, kept, object.len()) {
+        return (Isolation { object: vec![true; points.len()], support: None, kept: points.len(), fallback: false, seconds }, checked.unsure);
+    }
+    (Isolation { object, support: seg.support.map(|s| Plane::through(s.point, s.normal)), kept, fallback: false, seconds }, checked.unsure)
 }
 
 /// The automatic Plane Cut of a pass shown at the identity (an imported, unplaced pass).

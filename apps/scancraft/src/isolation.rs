@@ -10,6 +10,10 @@
 //! known, and the object is chosen among the pieces that stood on it
 //! (`scancraft_fusion::segment_on_table`) instead of searching for a table again.
 //!
+//! The choice can be marked unsure ([`ObjectMask::unsure`]: the plane taken for a table may be a
+//! face of the part, or another piece was nearly as good): Clean shows it (the pill over the view,
+//! the "Object" row, a Keep Whole Pass button) before Merge uses the mask.
+//!
 //! A pass whose object the user has set in Clean (Plane Cut with its isolation, Isolate Object,
 //! AI Segment, Crop: [`MaskSlot::object_set`]) is not isolated again: every surfel is the object,
 //! so Align, Merge and Make Solid take the pass as the user left it.
@@ -20,7 +24,7 @@ use std::sync::{Arc, LockResult, Mutex, MutexGuard, TryLockResult};
 use glam::Vec3;
 use scancraft_align::{Oriented, PassCloud, Plane};
 use scancraft_core::{Point3D, PointCloud};
-use scancraft_fusion::{segment_object, segment_on_table_with_margin, KnownTable, SegmentConfig, SegmentLabel, Seeds, Segmentation};
+use scancraft_fusion::{segment_object_checked, segment_on_table_with_margin, KnownTable, SegmentConfig, SegmentLabel, Seeds, Segmentation, Unsure};
 use scancraft_render::GpuPoint;
 
 /// Below this many object points the isolation is taken to have failed and the whole scene is
@@ -42,12 +46,17 @@ pub struct ObjectMask {
     pub kept: usize,
     /// No object could be told apart: every surfel is kept.
     pub fallback: bool,
+    /// Set when the automatic choice may be wrong: the plane taken for a table may be a face of
+    /// the part, or another piece was nearly as good a choice (`scancraft_fusion::Unsure`). Clean
+    /// says so before Merge uses the mask. Never set for a pass cut by Plane Cut (its choice has
+    /// its own margin, [`UNSURE_MARGIN`]) or for a pass whose object the user set.
+    pub unsure: Option<Unsure>,
 }
 
 impl ObjectMask {
     /// Keeps everything (nothing to tell apart).
     pub fn everything(key: u64, len: usize) -> Self {
-        ObjectMask { key, object: vec![true; len], support: None, kept: len, fallback: true }
+        ObjectMask { key, object: vec![true; len], support: None, kept: len, fallback: true, unsure: None }
     }
 
     /// The items whose surfel is part of the object (`items` in surfel order).
@@ -64,11 +73,17 @@ impl ObjectMask {
 
 /// Saved object labels: "SCOB", format version, then the mask (see [`ObjectMask::to_bytes`]).
 const MASK_MAGIC: &[u8; 4] = b"SCOB";
-const MASK_VERSION: u32 = 1;
+/// Version 2 adds the unsure state. Masks of version 1 were made by the isolation that cut passes
+/// holding only the part (plates, domes, cylinders): they are not read, so such a pass is
+/// isolated again by the current rules. Version 3: what "unsure" and "kept whole" mean changed
+/// (a bare table is no longer unsure, an unsure plane that would cut most of a pass keeps the
+/// whole pass), so masks of version 2 are computed again.
+const MASK_VERSION: u32 = 3;
 
 impl ObjectMask {
     /// The mask as stored in a project (`pass-<id>/object.bin`): magic, version, fingerprint,
-    /// point count, fallback flag, table plane (flag, normal, d), then one bit per surfel.
+    /// point count, fallback flag, table plane (flag, normal, d), unsure state (0 none, 1 plate
+/// edge, 2 only the plane, 3 close call, 4 lying flat), then one bit per surfel.
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut b = Vec::with_capacity(48 + self.object.len() / 8);
         b.extend_from_slice(MASK_MAGIC);
@@ -88,6 +103,13 @@ impl ObjectMask {
                 b.extend_from_slice(&[0u8; 16]);
             }
         }
+        b.push(match self.unsure {
+            None => 0,
+            Some(Unsure::PlateEdge) => 1,
+            Some(Unsure::OnlyThePlane) => 2,
+            Some(Unsure::CloseCall) => 3,
+            Some(Unsure::LyingFlat) => 4,
+        });
         let mut byte = 0u8;
         for (i, o) in self.object.iter().enumerate() {
             if *o {
@@ -120,13 +142,21 @@ impl ObjectMask {
             0 => None,
             _ => Some(Plane { normal: Vec3::new(f32_at(26)?, f32_at(30)?, f32_at(34)?), d: f32_at(38)? }),
         };
-        let bits = b.get(42..)?;
+        let unsure = match *b.get(42)? {
+            0 => None,
+            1 => Some(Unsure::PlateEdge),
+            2 => Some(Unsure::OnlyThePlane),
+            3 => Some(Unsure::CloseCall),
+            4 => Some(Unsure::LyingFlat),
+            _ => return None,
+        };
+        let bits = b.get(43..)?;
         if bits.len() != len.div_ceil(8) {
             return None;
         }
         let object: Vec<bool> = (0..len).map(|i| bits[i / 8] & (1 << (i % 8)) != 0).collect();
         let kept = object.iter().filter(|o| **o).count();
-        Some(ObjectMask { key, object, support, kept, fallback })
+        Some(ObjectMask { key, object, support, kept, fallback, unsure })
     }
 }
 
@@ -217,25 +247,72 @@ pub fn segment_with_margin(points: &[Oriented], table: Option<&KnownTable>) -> (
     let positions: Vec<Vec3> = points.iter().map(|p| p.0).collect();
     let normals: Vec<Vec3> = points.iter().map(|p| p.1).collect();
     let key = mask_key(positions.iter().copied(), table);
-    let (seg, margin) = match table {
-        Some(t) => segment_on_table_with_margin(&positions, Some(&normals), &SegmentConfig::default(), None, t),
-        None => (segment_object(&positions, Some(&normals), &SegmentConfig::default(), None, None), f32::INFINITY),
-    };
-    (from_segmentation(key, &seg), margin)
+    match table {
+        Some(t) => {
+            let (seg, margin) = segment_on_table_with_margin(&positions, Some(&normals), &SegmentConfig::default(), None, t);
+            (from_segmentation(key, &seg, None), margin)
+        }
+        None => {
+            let checked = segment_object_checked(&positions, Some(&normals), &SegmentConfig::default(), None, None);
+            (from_segmentation(key, &checked.segmentation, checked.unsure), f32::INFINITY)
+        }
+    }
 }
 
 /// The best piece's score must beat the next one's by this factor for the choice to be sure.
 pub const UNSURE_MARGIN: f32 = 1.5;
 
+/// The "Object" row of a pass in Clean: what the automatic isolation keeps. A doubtful choice
+/// never says "on a table" (its note says the plane may not be one).
+pub fn describe(m: &ObjectMask) -> String {
+    if m.fallback {
+        "Whole pass (no object told apart)".to_string()
+    } else if m.unsure.is_some() && m.kept == m.object.len() {
+        "Whole pass (not sure of a table)".to_string()
+    } else {
+        format!(
+            "{} of {} points{}",
+            crate::model::thousands(m.kept),
+            crate::model::thousands(m.object.len()),
+            if m.support.is_some() && m.unsure.is_none() { " · on a table" } else { "" }
+        )
+    }
+}
+
+/// What an unsure isolation tells the user (Clean's Object row). `whole`: the pass is kept whole
+/// ([`scancraft_fusion::whole_by_default`]), so the note says what Merge takes.
+pub fn unsure_text(u: Unsure, whole: bool) -> &'static str {
+    match (u, whole) {
+        (Unsure::PlateEdge, true) => "Not sure there is a table: a plate's side shows under the plane. Merge takes the whole pass",
+        (Unsure::PlateEdge, false) => "Not sure: the plane taken for a table may be a plate (its side shows)",
+        (Unsure::OnlyThePlane, true) => "Not sure there is a table: only a plane stands apart, it may be the part's own base. Merge takes the whole pass",
+        // Not reached by the default (an unsure plane keeping under half the pass keeps all of it),
+        // kept for a mask that was cut by hand.
+        (Unsure::OnlyThePlane, false) => "Not sure: only a plane is left out, it may be the part's own base",
+        (Unsure::CloseCall, _) => "Not sure: another piece was nearly as good a choice",
+        (Unsure::LyingFlat, _) => "Not sure: a flat piece lying on the table was taken (a mat beside the part looks the same)",
+    }
+}
+
+/// [`unsure_text`] for `m`.
+pub fn unsure_note(m: &ObjectMask) -> Option<&'static str> {
+    m.unsure.map(|u| unsure_text(u, m.kept == m.object.len()))
+}
+
 /// The mask of a segmentation, or [`ObjectMask::everything`] when it found no usable object.
-fn from_segmentation(key: u64, seg: &Segmentation) -> ObjectMask {
+/// `unsure` is how the segmentation judged itself.
+fn from_segmentation(key: u64, seg: &Segmentation, unsure: Option<Unsure>) -> ObjectMask {
     let object: Vec<bool> = seg.labels.iter().map(|l| *l == SegmentLabel::Object).collect();
     let kept = object.iter().filter(|o| **o).count();
     if kept < MIN_OBJECT_POINTS || (kept as f32) < MIN_OBJECT_SHARE * object.len() as f32 {
         return ObjectMask::everything(key, object.len());
     }
+    // A doubtful plane that would take most of the pass: keep it whole and say so (Clean).
+    if scancraft_fusion::whole_by_default(unsure, kept, object.len()) {
+        return ObjectMask { key, object: vec![true; object.len()], support: None, kept: object.len(), fallback: false, unsure };
+    }
     let support = seg.support.map(|s| Plane::through(s.point, s.normal));
-    ObjectMask { key, object, support, kept, fallback: false }
+    ObjectMask { key, object, support, kept, fallback: false, unsure }
 }
 
 /// The mask for `points` from `cache`, segmenting (and caching) when the cached one was made for
@@ -246,7 +323,7 @@ pub fn mask_for(cache: &MaskCache, points: &[Oriented]) -> Arc<ObjectMask> {
     let key = mask_key(points.iter().map(|p| p.0), table);
     if cache.object_set {
         let support = table.map(|t| Plane::through(t.plane.point, t.plane.normal));
-        return Arc::new(ObjectMask { key, object: vec![true; points.len()], support, kept: points.len(), fallback: false });
+        return Arc::new(ObjectMask { key, object: vec![true; points.len()], support, kept: points.len(), fallback: false, unsure: None });
     }
     if let Some(m) = cache.lock().ok().and_then(|c| c.clone()).filter(|m| m.key == key && m.object.len() == points.len()) {
         return m;
@@ -481,6 +558,80 @@ mod tests {
         let seg = segment_with_seeds(&cloud, &seeds, Some(&table));
         let plate = seg.select(&cloud.points, SegmentLabel::Object);
         assert!(plate.len() > 9000 && plate.iter().all(|p| p.position[0] >= 29.0), "{}", plate.len());
+    }
+
+    #[test]
+    fn a_mask_is_saved_with_its_unsure_state_and_an_old_one_is_computed_again() {
+        let object: Vec<bool> = (0..37).map(|i| i % 4 != 0).collect();
+        let kept = object.iter().filter(|o| **o).count();
+        for unsure in [None, Some(Unsure::PlateEdge), Some(Unsure::OnlyThePlane), Some(Unsure::CloseCall), Some(Unsure::LyingFlat)] {
+            let mask = ObjectMask { key: 99, object: object.clone(), support: Some(Plane::through(Vec3::ZERO, Vec3::Z)), kept, fallback: false, unsure };
+            assert_eq!(ObjectMask::from_bytes(&mask.to_bytes()), Some(mask));
+        }
+        // Version 1 (before the unsure state; made by the isolation that cut clean plates).
+        let mut old = ObjectMask::everything(5, 20).to_bytes();
+        old[4..8].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(ObjectMask::from_bytes(&old), None);
+        // Version 2 (the first clean-iso build: a bare table flagged, a doubtful plane cut).
+        old[4..8].copy_from_slice(&2u32.to_le_bytes());
+        assert_eq!(ObjectMask::from_bytes(&old), None);
+    }
+
+    #[test]
+    fn a_pass_of_domes_and_plates_alone_is_not_cut_and_a_table_still_is() {
+        // The table scene of `isolation_drops_the_table_and_keeps_its_plane` stays isolated (and
+        // is not unsure: it holds a table, not only a plane to leave out).
+        let mask = segment(&scene(), None);
+        assert!(mask.support.is_some() && !mask.fallback);
+    }
+
+    #[test]
+    fn isolate_object_without_a_click_takes_a_flat_plate_lying_on_the_table() {
+        // The tool's first guess on an uncut pass (no picks): the plate on the table, not the
+        // marker block beside it (a plate lying flat is "plane-like", which used to rule it out).
+        let mut points: Vec<Oriented> = Vec::new();
+        for i in 0..=200 {
+            for j in 0..=140 {
+                let (x, y) = (-100.0 + i as f32, -70.0 + j as f32);
+                let under_plate = x.abs() <= 45.0 && y.abs() <= 30.0;
+                let under_block = (60.0..=80.0).contains(&x) && y.abs() <= 10.0;
+                if !under_plate && !under_block {
+                    points.push((Vec3::new(x, y, 0.0), Vec3::Z));
+                }
+            }
+        }
+        let plate_start = points.len();
+        for i in 0..=90 {
+            for j in 0..=60 {
+                points.push((Vec3::new(-45.0 + i as f32, -30.0 + j as f32, 3.0), Vec3::Z));
+            }
+            for z in 0..=3 {
+                points.push((Vec3::new(-45.0 + i as f32, -30.0, z as f32), -Vec3::Y));
+                points.push((Vec3::new(-45.0 + i as f32, 30.0, z as f32), Vec3::Y));
+            }
+        }
+        let plate_end = points.len();
+        for a in 0..=20 {
+            for b in 0..=12 {
+                let (u, v) = (60.0 + a as f32, b as f32);
+                points.push((Vec3::new(u, -10.0, v), -Vec3::Y));
+                points.push((Vec3::new(u, 10.0, v), Vec3::Y));
+                points.push((Vec3::new(60.0, -10.0 + a as f32, v), -Vec3::X));
+                points.push((Vec3::new(80.0, -10.0 + a as f32, v), Vec3::X));
+                points.push((Vec3::new(u, -10.0 + a as f32, 12.0), Vec3::Z));
+            }
+        }
+        let cloud = PointCloud::from_points(points.iter().map(|(p, n)| Point3D::new(p.to_array()).with_normal(n.to_array())).collect());
+        let seg = segment_with_seeds(&cloud, &Seeds::default(), None);
+        let kept_plate = (plate_start..plate_end).filter(|&i| seg.labels[i] == SegmentLabel::Object).count();
+        assert!(kept_plate as f32 >= 0.98 * (plate_end - plate_start) as f32, "plate kept {kept_plate} of {}", plate_end - plate_start);
+        // (A ring of table a cell wide round the plate's foot comes back with it, as always.)
+        let table_kept = seg.labels[..plate_start].iter().filter(|l| **l == SegmentLabel::Object).count();
+        assert!(table_kept * 100 <= plate_start, "table kept {table_kept} of {plate_start}");
+        assert_eq!(seg.labels[plate_end..].iter().filter(|l| **l == SegmentLabel::Object).count(), 0, "marker block kept");
+        // The same through the mask Merge reads.
+        let mask = segment(&points, None);
+        assert!(!mask.fallback && mask.kept >= kept_plate && mask.support.is_some());
     }
 
     #[test]

@@ -1384,7 +1384,7 @@ mod tests {
         let s = surface();
         let object: Vec<bool> = (0..s.len()).map(|i| i % 3 != 0).collect();
         let kept = object.iter().filter(|o| **o).count();
-        let mask = crate::isolation::ObjectMask { key: 0xDEAD_BEEF_1234, object, support: Some(scancraft_align::Plane::through(Vec3::new(0.0, 0.0, -1.0), Vec3::Z)), kept, fallback: false };
+        let mask = crate::isolation::ObjectMask { key: 0xDEAD_BEEF_1234, object, support: Some(scancraft_align::Plane::through(Vec3::new(0.0, 0.0, -1.0), Vec3::Z)), kept, fallback: false, unsure: None };
         let pass = |id: u32, meta: PassMeta, mask: Option<Arc<crate::isolation::ObjectMask>>| StoredPass {
             id,
             name: format!("p{id}"),

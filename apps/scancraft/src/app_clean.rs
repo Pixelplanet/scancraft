@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use scancraft_driver::LightSource;
 
 use crate::app::{Capture, ScanCraftApp, Tone};
+use crate::isolation;
 use crate::model::{CleanTarget, JobResult, Stage, Tool};
 use crate::removal::{self, Input, Proposal, Source, Spec};
 
@@ -229,6 +230,59 @@ impl ScanCraftApp {
                 Ok((passes, merged, message)) => JobResult::Cleaned { passes, merged, message, decides_object },
                 Err(why) => JobResult::NoChange(why),
             }
+        });
+    }
+
+    /// The shown passes whose automatic isolation is not sure (it leaves points out, or keeps the
+    /// whole pass because a doubtful plane would have taken most of it): (id, name, why). Read
+    /// from the cached masks only (what Clean's preview computed).
+    pub fn unsure_isolations(&self) -> Vec<(u32, String, scancraft_fusion::Unsure)> {
+        self.passes
+            .iter()
+            .filter(|p| p.layer.visible && p.layer.len() > 0 && !p.meta.object_set)
+            .filter_map(|p| {
+                let m = isolation::cached(&p.mask)?;
+                (!m.fallback).then_some(()).and(m.unsure).map(|u| (p.id, p.name.clone(), u))
+            })
+            .collect()
+    }
+
+    /// The pill over the Clean view while the automatic isolation's preview shows: what Merge
+    /// will leave out (or that it takes the whole pass), and whether any shown pass's choice is
+    /// not sure (second value: it is).
+    pub fn auto_isolation_pill(&self) -> Option<(String, bool)> {
+        let removed = self.shown_proposal().filter(|p| p.spec == Spec::AutoIsolation)?.removed();
+        let unsure = self.unsure_isolations();
+        if removed == 0 && unsure.is_empty() {
+            return None;
+        }
+        let text = if removed > 0 { format!("Red: Merge will leave these out · {} points", crate::model::thousands(removed)) } else { "Merge takes the whole pass".to_string() };
+        Some(match unsure.as_slice() {
+            [] => (text, false),
+            [(_, name, _)] => (format!("{text} · not sure for {name}"), true),
+            more => (format!("{text} · not sure for {} passes", more.len()), true),
+        })
+    }
+
+    /// Keep Whole Pass: the user says pass `id` holds only the object. Its own points become its
+    /// cleaned surface and the object is set (`PassMeta::object_set`), so Align, Merge and Make
+    /// Solid take every point (one undo step; it is saved with the project like any set object).
+    pub fn keep_whole_pass(&mut self, id: u32) {
+        if let Some(why) = self.edit_blocked() {
+            self.say(Tone::Warning, why);
+            return;
+        }
+        let Some(p) = self.passes.iter().find(|p| p.id == id) else { return };
+        if p.meta.object_set {
+            return;
+        }
+        let (source, name) = (p.source(), p.name.clone());
+        self.spawn_undoable("Keeping the pass", "Keep Whole Pass", move || match source.editable() {
+            Ok(own) => {
+                let message = format!("{name}: kept whole, {} points. Merge takes it as it is", crate::model::thousands(own.len()));
+                JobResult::Cleaned { passes: vec![(id, own)], merged: None, message, decides_object: true }
+            }
+            Err(e) => JobResult::Failed(e),
         });
     }
 

@@ -307,9 +307,8 @@ pub fn central(app: &mut ScanCraftApp, root: &mut egui::Ui) {
             (None, Capture::Stopping) => Some((t.agent_busy, "Stopping…".to_string())),
             (None, Capture::Idle) if app.previewing => Some((t.agent_ok, "Live preview".to_string())),
             // Clean with no tool open: what the automatic isolation leaves out is red.
-            (None, Capture::Idle) if app.tool.is_none() => app.shown_proposal().filter(|p| p.spec == crate::removal::Spec::AutoIsolation && p.removed() > 0).map(|p| {
-                (t.error, format!("Red: Merge will leave these out · {} points", crate::model::thousands(p.removed())))
-            }),
+            // A choice that may be wrong says so (Merge would use it as it is).
+            (None, Capture::Idle) if app.tool.is_none() => app.auto_isolation_pill().map(|(text, unsure)| (if unsure { t.warning } else { t.error }, text)),
             _ => None,
         };
         if let Some((dot, text)) = pill {

@@ -15,7 +15,16 @@
 //! 6. A support plane extends beyond the object and has (almost) nothing below it. If hardly any
 //!    band points lie outside the object's silhouette, or many points lie below the plane, the
 //!    plane is a face of the object (for example an already isolated scan): steps 3 to 5 run
-//!    again without a plane.
+//!    again without a plane. So does a plane that is not flat (its band is spread over the whole
+//!    band: a tangent or chord of a dome, cylinder or ball) or that has a wall under its
+//!    boundary (the side of a plate whose face it is): [`segment_object_checked`].
+//! 7. [`segment_object_checked`] also says when the plane taken for a table may still be the part's
+//!    own face ([`Unsure`]): a plate's side shows under the plane, or the part is under a third
+//!    of the pass and the plane does not reach beyond the part's convex hull. The app can show
+//!    it before the choice is used.
+//!
+//! In step 4 a flat piece lying on the support plane (a plate on the table) can be the object, as
+//! it can after a Plane Cut ([`segment_on_table`]).
 
 use crate::cluster::{cell_components, principal_axes, principal_spread, usable, voxel_key};
 use crate::plane::{fit_plane_lsq, ransac_plane, refine_plane, NormalOrientation, Plane, PlaneSearch};
@@ -152,27 +161,166 @@ impl Segmentation {
 /// rough "up" direction in the points' frame. Without an object found no point is labelled
 /// object.
 pub fn segment_object(points: &[Vec3], normals: Option<&[Vec3]>, cfg: &SegmentConfig, seeds: Option<&Seeds>, up_hint: Option<Vec3>) -> Segmentation {
+    segment_object_checked(points, normals, cfg, seeds, up_hint).segmentation
+}
+
+/// What [`segment_object_checked`] found out about the plane it tried first.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct PlaneEvidence {
+    /// Points within the band round the plane.
+    pub band_points: usize,
+    /// ...of them outside the silhouette of what stands on it.
+    pub band_outside: usize,
+    /// ...of them outside the convex hull of what stands on it (a part with features spread over
+    /// a plate has the plate inside its hull; a table reaches beyond it).
+    pub band_outside_hull: usize,
+    /// Points below the band.
+    pub below_points: usize,
+    /// Share of the band points within 0.5 mm of the plane (a curved part's chord band is
+    /// spread over the whole band, a table is not).
+    pub flat_share: f32,
+    /// Share of the band's outer boundary with a wall under it (a plate's side, which a table
+    /// has not).
+    pub walled: f32,
+    /// Boundary cells of the band region (what `walled` is a share of).
+    pub boundary_cells: usize,
+    /// The plane tried.
+    pub plane: Option<SupportPlane>,
+}
+
+impl PlaneEvidence {
+    /// Share of the band outside the convex hull of what stands on the plane: near 1 for a table
+    /// (it reaches far beyond the object), low for the face of a plate or base (the band lies
+    /// under the part, whose features are spread over it). The hull, not the silhouette: sparse
+    /// bosses at the corners of a plate leave most of its face outside their silhouette.
+    pub fn outside_share(&self) -> f32 {
+        self.band_outside_hull as f32 / self.band_points.max(1) as f32
+    }
+}
+
+/// Why [`segment_object_checked`] could not be sure it took the right plane for a table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unsure {
+    /// The plane's boundary has a wall under it on a good part of its length: the plane may be the
+    /// face of a plate, not a table.
+    PlateEdge,
+    /// The plane's band lies mostly under the kept piece's convex hull (it does not reach beyond
+    /// the part) and the part is under a third of the pass: a plate or base with no table
+    /// under it looks the same as a table.
+    OnlyThePlane,
+    /// Another piece was nearly as good a choice for the object (without seeds): a clean part
+    /// of several pieces, or a second object on the table.
+    CloseCall,
+    /// A flat piece lying on the table was taken for the object (a plate), and a piece that is not
+    /// flat was left out: a mat or board beside the part looks the same.
+    LyingFlat,
+}
+
+/// Result of [`segment_object_checked`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct Checked {
+    pub segmentation: Segmentation,
+    /// Evidence of the plane tried first, if one was found.
+    pub plane: Option<PlaneEvidence>,
+    /// Set when the plane taken as a support may be a face of the object.
+    pub unsure: Option<Unsure>,
+}
+
+/// A support plane is flat: at least this share of its band lies within one slice of `FLAT_SLICE_MM`. A
+/// chord or tangent band of a curved part (dome, cylinder, ball) is spread over the whole band.
+pub const MIN_FLAT_SHARE: f32 = 0.6;
+/// A plane whose band boundary is walled on at least this share of its length (and has at least
+/// `MIN_WALL_CELLS` boundary cells) is the face of a plate (a plate's side shows under its
+/// edge), not a table...
+pub const MAX_WALLED: f32 = 0.5;
+pub const MIN_WALL_CELLS: usize = 8;
+/// ...and from this share on the plane is taken for a table, but marked unsure.
+pub const UNSURE_WALLED: f32 = 0.4;
+/// The best piece must beat the best piece left out by this factor in size for the choice to be
+/// sure (a size ratio; the app's `isolation::UNSURE_MARGIN` is a score ratio after a cut).
+const CLOSE_CALL_SIZE_RATIO: f32 = 1.5;
+/// A flat piece lying on the support plane is taken as the object (a plate on the table), but
+/// marked unsure when a piece that is not flat and not part of it has at least this share of its
+/// size: it may be the part, and the flat piece a mat or board beside it.
+const LYING_RIVAL_SHARE: f32 = 0.2;
+/// Taking nothing but a plane away from a pass is unsure when it keeps less than this share...
+pub const UNSURE_KEPT_SHARE: f32 = 0.3;
+/// ...unless the plane is a table: a table reaches far beyond what stands on it, so at least this
+/// share of its band lies outside the convex hull of the kept piece (measured on the 33 synthetic
+/// scenes, where the part is under 30 %: tables 0.84 where they are seen only 28 mm round the
+/// part, 0.93 and more beside a dome, a real table more; the face of a plate or base 0.39 for the
+/// perforated grille, 0 for features spread over the plate: it lies under the part and hardly
+/// extends beyond it; tables of passes that keep 30 % or more are 0.67-0.76 and not asked).
+/// Clutter on the table is no evidence: a part alone on an empty desk has none.
+pub const TABLE_OUTSIDE_SHARE: f32 = 0.75;
+/// With an unsure plane (`Unsure::OnlyThePlane`, `Unsure::PlateEdge`) that keeps less than this
+/// share of the pass, the default is the whole pass ([`whole_by_default`]): cutting away most of
+/// a pass on a doubtful plane loses the part when the plane is the part's own face.
+pub const WHOLE_BELOW_SHARE: f32 = 0.5;
+
+/// Whether the safe default for an unsure choice is to keep the whole pass: the plane taken for a
+/// table may be the part's own face (`OnlyThePlane`, `PlateEdge`) and most of the pass would go.
+/// Keeping too much costs the user one cut (Plane Cut, Isolate Object); losing the part costs the
+/// scan. The other doubts (`CloseCall`, `LyingFlat`) already took the larger choice.
+pub fn whole_by_default(unsure: Option<Unsure>, kept: usize, total: usize) -> bool {
+    matches!(unsure, Some(Unsure::OnlyThePlane | Unsure::PlateEdge)) && (kept as f32) < WHOLE_BELOW_SHARE * total as f32
+}
+
+/// [`segment_object`], and how sure it is: a plane is taken for a support only when it is flat,
+/// reaches beyond what stands on it, has little below it and no wall under its edge. Passes
+/// that hold only the object (already cleaned, a Revo Fused export) have no such plane and are
+/// kept whole; where the plane may still be a plate (`Unsure`), the labels are the same as with
+/// a table but the result says so.
+pub fn segment_object_checked(points: &[Vec3], normals: Option<&[Vec3]>, cfg: &SegmentConfig, seeds: Option<&Seeds>, up_hint: Option<Vec3>) -> Checked {
     let none = Seeds::default();
     let seeds = seeds.unwrap_or(&none);
     let normals = normals.filter(|n| n.len() == points.len());
     let up = up_hint.and_then(|u| u.try_normalize());
+    let mut evidence = None;
     if let Some(plane) = find_support(points, normals, cfg, up, seeds) {
         let split = split(points, normals, cfg, seeds, Some(plane));
         let outside = split.band_outside as f32;
+        let e = PlaneEvidence { band_points: split.band_points, band_outside: split.band_outside, band_outside_hull: split.band_outside_hull, below_points: split.below_points, flat_share: split.flat_share, walled: split.walled, boundary_cells: split.boundary_cells, plane: Some(plane) };
+        evidence = Some(e);
+        // Seeds are the user's say on what the object is: the plane is then judged as before
+        // (a table with its edge showing still is one), only the automatic choice is conservative.
+        let seeded = !seeds.positive.is_empty() || !seeds.negative.is_empty();
+        let walled = !seeded && e.boundary_cells >= MIN_WALL_CELLS && e.walled >= MAX_WALLED;
+        let curved = !seeded && e.flat_share < MIN_FLAT_SHARE;
         if split.band_outside >= cfg.min_support_points
             && outside >= cfg.min_support_share * split.band_points as f32
             && split.below_points as f32 <= cfg.max_below_share * outside
+            && !curved
+            && !walled
         {
-            return split.segmentation;
+            let unsure = unsure_support(&split.segmentation, &e)
+                .or(split.flat_rival.then_some(Unsure::LyingFlat))
+                .or((split.margin < CLOSE_CALL_SIZE_RATIO).then_some(Unsure::CloseCall));
+            return Checked { segmentation: split.segmentation, plane: evidence, unsure };
         }
         log::debug!(
-            "segment: plane is not a support ({} band points, {} outside the object, {} below)",
+            "segment: plane is not a support ({} band points, {} outside the object, {} below, flat {:.2}, walled {:.2})",
             split.band_points,
             split.band_outside,
-            split.below_points
+            split.below_points,
+            e.flat_share,
+            e.walled
         );
     }
-    split(points, normals, cfg, seeds, None).segmentation
+    let whole = split(points, normals, cfg, seeds, None);
+    let unsure = (whole.margin < CLOSE_CALL_SIZE_RATIO).then_some(Unsure::CloseCall);
+    Checked { segmentation: whole.segmentation, plane: evidence, unsure }
+}
+
+/// Whether taking `seg`'s plane for a table is unsure (see [`Unsure`]).
+fn unsure_support(seg: &Segmentation, e: &PlaneEvidence) -> Option<Unsure> {
+    if e.boundary_cells >= MIN_WALL_CELLS && e.walled >= UNSURE_WALLED {
+        return Some(Unsure::PlateEdge);
+    }
+    seg.support?;
+    let total = seg.labels.len().max(1) as f32;
+    let kept = seg.count(SegmentLabel::Object) as f32;
+    (kept < UNSURE_KEPT_SHARE * total && e.outside_share() < TABLE_OUTSIDE_SHARE).then_some(Unsure::OnlyThePlane)
 }
 
 /// [`segment_object`] on a point cloud, using its normals when they are set.
@@ -560,14 +708,45 @@ struct Split {
     band_points: usize,
     /// Band points outside the object's silhouette.
     band_outside: usize,
+    /// Band points outside the convex hull of the object.
+    band_outside_hull: usize,
     /// Points below the band.
     below_points: usize,
+    flat_share: f32,
+    walled: f32,
+    boundary_cells: usize,
+    /// The chosen object's size over the best piece left out (infinite with seeds, or none left).
+    margin: f32,
+    /// A flat piece lying on the plane was chosen and a piece that is not flat was left out.
+    flat_rival: bool,
 }
+
+/// A plane is flat when this share of its band lies within a slice of this width (the slice may
+/// sit anywhere in the band: the fitted plane is a little off the surface when other points
+/// are in the band).
+const FLAT_SLICE_MM: f32 = 0.625;
+
+/// The largest share of `heights` (all within `band` of the plane) in one slice of
+/// [`FLAT_SLICE_MM`].
+fn flat_share_of(heights: impl Iterator<Item = f32>, band: f32) -> f32 {
+    const BINS: usize = 24;
+    let mut hist = [0usize; BINS];
+    let mut n = 0usize;
+    for h in heights {
+        hist[(((h + band) / (2.0 * band) * BINS as f32) as usize).min(BINS - 1)] += 1;
+        n += 1;
+    }
+    let width = ((FLAT_SLICE_MM / (2.0 * band) * BINS as f32).round() as usize).clamp(1, BINS);
+    let best = (0..=BINS - width).map(|k| hist[k..k + width].iter().sum::<usize>()).max().unwrap_or(0);
+    best as f32 / n.max(1) as f32
+}
+/// Walls under a band's boundary are looked for this far below the band.
+const WALL_DEPTH_MM: f32 = 12.0;
 
 /// Steps 2 to 5 for one plane (or none).
 fn split(points: &[Vec3], normals: Option<&[Vec3]>, cfg: &SegmentConfig, seeds: &Seeds, plane: Option<SupportPlane>) -> Split {
     let mut labels = vec![SegmentLabel::Other; points.len()];
-    let (mut above, mut band, mut below_points) = (Vec::new(), Vec::new(), 0);
+    let (mut above, mut band, mut below_points, mut below_near) = (Vec::new(), Vec::new(), 0, Vec::new());
     for (i, p) in points.iter().enumerate().filter(|(_, p)| usable(**p)) {
         let h = plane.map_or(f32::INFINITY, |pl| pl.height_of(*p));
         if h > cfg.plane_band_mm {
@@ -576,15 +755,18 @@ fn split(points: &[Vec3], normals: Option<&[Vec3]>, cfg: &SegmentConfig, seeds: 
             band.push(i);
         } else {
             below_points += 1;
+            if h >= -WALL_DEPTH_MM {
+                below_near.push(i);
+            }
         }
     }
 
-    let object = choose_object(points, &above, cfg, seeds);
+    let (object, margin, flat_rival) = choose_object(points, &above, cfg, seeds, plane.as_ref());
     for &i in &object {
         labels[i] = SegmentLabel::Object;
     }
 
-    let mut band_outside = 0;
+    let (mut band_outside, mut band_outside_hull, mut flat_share, mut walled, mut boundary_cells) = (0, 0, 0.0, 0.0, 0);
     if let Some(pl) = plane {
         let u = pl.normal.any_orthonormal_vector();
         let v = pl.normal.cross(u);
@@ -594,6 +776,7 @@ fn split(points: &[Vec3], normals: Option<&[Vec3]>, cfg: &SegmentConfig, seeds: 
         let low = object.iter().filter(|&&i| pl.height_of(points[i]) <= cfg.base_reach_mm);
         let grounded = fill_pinholes(low.map(|&i| key(points[i], fc)).collect());
         let silhouette = filled_silhouette(object.iter().map(|&i| key(points[i], cfg.silhouette_cell_mm)).collect());
+        let hull = convex_hull_2d(object.iter().map(|&i| (u.dot(points[i]), v.dot(points[i]))).collect());
         for &i in &band {
             let k = key(points[i], fc);
             let facing_down = normals.is_some_and(|n| n[i].dot(pl.normal) <= -0.5);
@@ -605,9 +788,61 @@ fn split(points: &[Vec3], normals: Option<&[Vec3]>, cfg: &SegmentConfig, seeds: 
             if !silhouette.contains(&key(points[i], cfg.silhouette_cell_mm)) {
                 band_outside += 1;
             }
+            if !inside_hull(&hull, (u.dot(points[i]), v.dot(points[i])), cfg.silhouette_cell_mm) {
+                band_outside_hull += 1;
+            }
         }
+        flat_share = flat_share_of(band.iter().map(|&i| pl.height_of(points[i])), cfg.plane_band_mm);
+        let cell = cfg.silhouette_cell_mm;
+        let region: HashSet<[i32; 2]> = band.iter().map(|&i| key(points[i], cell)).collect();
+        let wall: HashSet<[i32; 2]> = below_near.iter().map(|&i| key(points[i], cell)).collect();
+        let around = |c: [i32; 2]| (-1..=1).flat_map(move |dx| (-1..=1).map(move |dy| [c[0] + dx, c[1] + dy]));
+        let boundary: Vec<[i32; 2]> = region.iter().copied().filter(|&c| around(c).any(|n| !region.contains(&n) && !silhouette.contains(&n))).collect();
+        boundary_cells = boundary.len();
+        walled = boundary.iter().filter(|&&c| around(c).any(|n| wall.contains(&n))).count() as f32 / boundary.len().max(1) as f32;
     }
-    Split { segmentation: Segmentation { labels, support: plane }, band_points: band.len(), band_outside, below_points }
+    Split { segmentation: Segmentation { labels, support: plane }, band_points: band.len(), band_outside, band_outside_hull, below_points, flat_share, walled, boundary_cells, margin, flat_rival }
+}
+
+/// Convex hull of 2D points (counter-clockwise, Andrew's monotone chain); fewer than 3 points give
+/// them back.
+fn convex_hull_2d(mut p: Vec<(f32, f32)>) -> Vec<(f32, f32)> {
+    p.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    p.dedup();
+    if p.len() < 3 {
+        return p;
+    }
+    let cross = |o: (f32, f32), a: (f32, f32), b: (f32, f32)| (a.0 - o.0) * (b.1 - o.1) - (a.1 - o.1) * (b.0 - o.0);
+    let mut h: Vec<(f32, f32)> = Vec::with_capacity(p.len());
+    for pass in 0..2 {
+        let start = h.len();
+        let it: Box<dyn Iterator<Item = &(f32, f32)>> = if pass == 0 { Box::new(p.iter()) } else { Box::new(p.iter().rev()) };
+        for &q in it {
+            while h.len() >= start + 2 && cross(h[h.len() - 2], h[h.len() - 1], q) <= 0.0 {
+                h.pop();
+            }
+            h.push(q);
+        }
+        h.pop();
+    }
+    h
+}
+
+/// Whether `q` lies inside the convex `hull` (counter-clockwise) or within `slack` of its edges
+/// (one silhouette cell: the points are sampled, not exact).
+fn inside_hull(hull: &[(f32, f32)], q: (f32, f32), slack: f32) -> bool {
+    match hull.len() {
+        0 => false,
+        1 => (q.0 - hull[0].0).hypot(q.1 - hull[0].1) <= slack,
+        _ => (0..hull.len()).all(|k| {
+            let (a, b) = (hull[k], hull[(k + 1) % hull.len()]);
+            let (ex, ey) = (b.0 - a.0, b.1 - a.1);
+            let len = ex.hypot(ey).max(1e-6);
+            // Signed distance to the left of the edge; a 2-point hull is a segment, both sides count.
+            let d = (ex * (q.1 - a.1) - ey * (q.0 - a.0)) / len;
+            if hull.len() == 2 { d.abs() <= slack } else { d >= -slack }
+        }),
+    }
 }
 
 /// The occupied cells grown by one cell, with every region they enclose filled.
@@ -657,8 +892,10 @@ struct Chosen {
     margin: f32,
 }
 
-/// Steps 3 and 4: indices (into `points`) of the object among the `above` points.
-fn choose_object(points: &[Vec3], above: &[usize], cfg: &SegmentConfig, seeds: &Seeds) -> Vec<usize> {
+/// Steps 3 and 4: indices (into `points`) of the object among the `above` points, and how clearly
+/// it beat the best piece left out (its size over that piece's; infinite with seeds). With a
+/// support `plane`, a flat piece lying on it (a plate, a flat part on the table) may be the object.
+fn choose_object(points: &[Vec3], above: &[usize], cfg: &SegmentConfig, seeds: &Seeds, plane: Option<&SupportPlane>) -> (Vec<usize>, f32, bool) {
     let cell = cfg.cluster_voxel_mm;
     let mut occupancy: HashMap<[i32; 3], usize> = HashMap::new();
     for &i in above {
@@ -683,19 +920,32 @@ fn choose_object(points: &[Vec3], above: &[usize], cfg: &SegmentConfig, seeds: &
         let sd = principal_spread(members[c].iter().map(|&i| points[i]));
         sd[2] < (cfg.plane_like_ratio * sd[0]).max(cfg.plane_like_mm)
     };
+    // A flat piece lying on the support plane is a plate or a flat part, not a marker board or a
+    // wall patch (those stand off the plane or on edge).
+    let lying_flat = |c: usize| {
+        let Some(pl) = plane else { return false };
+        let Some((_, axes)) = principal_axes(members[c].iter().map(|&i| points[i])) else { return false };
+        let lowest = members[c].iter().map(|&i| pl.height_of(points[i])).fold(f32::INFINITY, f32::min);
+        if axes[2].dot(pl.normal).abs() < LYING_FLAT_COS || lowest > LYING_REACH_MM {
+            return false;
+        }
+        // A plate is filled when seen along the normal; a ring of wall seen from the side (the
+        // edge of a plate whose face is the plane) is not.
+        let (u, v) = (pl.normal.any_orthonormal_vector(), pl.normal.cross(pl.normal.any_orthonormal_vector()));
+        let cell = cfg.silhouette_cell_mm;
+        let occupied: HashSet<[i32; 2]> = members[c].iter().map(|&i| [(u.dot(points[i]) / cell).floor() as i32, (v.dot(points[i]) / cell).floor() as i32]).collect();
+        let filled = filled_silhouette(occupied.clone());
+        occupied.len() as f32 >= LYING_FILL * filled.len() as f32
+    };
+    let candidate = |c: usize| comps.sizes[c] >= cfg.min_object_points && !negative.contains(&c) && (!plane_like(c) || lying_flat(c));
+    let mut ranked: Vec<usize> = Vec::new();
     if chosen.is_empty() {
-        let mut order: Vec<usize> = (0..comps.sizes.len()).collect();
-        order.sort_by_key(|&c| (std::cmp::Reverse(comps.sizes[c]), c));
-        chosen.extend(
-            order
-                .into_iter()
-                .take_while(|&c| comps.sizes[c] >= cfg.min_object_points)
-                .filter(|c| !negative.contains(c))
-                .find(|&c| !plane_like(c)),
-        );
+        ranked = (0..comps.sizes.len()).filter(|&c| candidate(c)).collect();
+        ranked.sort_by_key(|&c| (std::cmp::Reverse(comps.sizes[c]), c));
+        chosen.extend(ranked.first().copied());
     }
     if chosen.is_empty() {
-        return Vec::new();
+        return (Vec::new(), f32::INFINITY, false);
     }
 
     // Join nearby components: first on a coarse grid of the gap size, then cell by cell.
@@ -715,7 +965,18 @@ fn choose_object(points: &[Vec3], above: &[usize], cfg: &SegmentConfig, seeds: &
             .collect();
         chosen.extend(joined);
     }
-    chosen.iter().flat_map(|&c| members[c].iter().copied()).collect()
+    let margin = match (ranked.first(), ranked.iter().find(|c| !chosen.contains(c))) {
+        (Some(&best), Some(&second)) => comps.sizes[best] as f32 / comps.sizes[second].max(1) as f32,
+        _ => f32::INFINITY,
+    };
+    // A flat piece taken as the object, with a piece that is not flat left out beside it.
+    let flat_rival = match ranked.first() {
+        Some(&best) if plane_like(best) => {
+            ranked.iter().any(|&c| !chosen.contains(&c) && !plane_like(c) && comps.sizes[c] as f32 >= LYING_RIVAL_SHARE * comps.sizes[best] as f32)
+        }
+        _ => false,
+    };
+    (chosen.iter().flat_map(|&c| members[c].iter().copied()).collect(), margin, flat_rival)
 }
 
 /// A piece lies flat on the table when its thinnest axis is within 25 degrees of the table
@@ -724,6 +985,8 @@ const LYING_FLAT_COS: f32 = 0.906;
 /// ...and its lowest point is at most this far above the cut (a plate lying on the table, or
 /// standing on bosses or ribs the scanner does not see from above).
 const LYING_REACH_MM: f32 = 12.0;
+/// ...and ([`choose_object`]) it covers at least this share of its filled footprint.
+const LYING_FILL: f32 = 0.5;
 /// After a cut a piece with points within this of the cut, at least `RESTING_POINTS` and
 /// `RESTING_SHARE` of its points, stands on the table: it is another object (a marker block, a
 /// can) and is never joined to the chosen one, however close. A piece that only dips to the
@@ -1443,6 +1706,391 @@ mod tests {
         assert!(kept_after_cut(&s, &fit, Part::Object) >= 0.98, "the box is kept: {}", kept_after_cut(&s, &fit, Part::Object));
         assert!(kept_after_cut(&s, &fit, Part::Base) >= 0.98, "the hanging sheet joins it: {}", kept_after_cut(&s, &fit, Part::Base));
         assert_eq!(kept_after_cut(&s, &fit, Part::Marker), 0.0, "the block standing 1.95 mm away stays apart");
+    }
+
+    /// An 80 x 80 x 3 mm plate (top at z = 3) with an H of 6 mm high ribs on it; `sides` lists
+    /// which of its four side faces were scanned (a scan from above often sees none). No table.
+    fn plate_with_bosses(sides: [bool; 4]) -> Scene {
+        let mut rng = Lcg(41);
+        let mut s = Scene::default();
+        s.rect(Part::Base, Vec3::new(0.0, 0.0, 3.0), Vec3::X * 80.0, Vec3::Y * 80.0, 1.0, &mut rng, |_| false);
+        let (x, y, z) = (Vec3::X * 80.0, Vec3::Y * 80.0, Vec3::Z * 3.0);
+        for (k, (o, a)) in [(Vec3::ZERO, x), (Vec3::new(0.0, 80.0, 0.0), x), (Vec3::ZERO, y), (Vec3::new(80.0, 0.0, 0.0), y)].into_iter().enumerate() {
+            if sides[k] {
+                s.rect(Part::Base, o, a, z, 1.0, &mut rng, |_| false);
+            }
+        }
+        // An H of ribs: two long ones joined by a cross rib (one piece).
+        for (c, size) in [(Vec3::new(20.0, 25.0, 3.0), Vec3::new(4.0, 30.0, 6.0)), (Vec3::new(56.0, 25.0, 3.0), Vec3::new(4.0, 30.0, 6.0)), (Vec3::new(24.0, 38.0, 3.0), Vec3::new(32.0, 4.0, 6.0))] {
+            s.block(Part::Object, c, size, 1.2, &mut rng);
+        }
+        s
+    }
+
+    fn kept_all(s: &Scene, seg: &Segmentation) -> f32 {
+        seg.count(SegmentLabel::Object) as f32 / s.points.len() as f32
+    }
+
+    #[test]
+    fn a_plate_with_bosses_and_no_table_is_kept_whole() {
+        // Its top is the largest plane, but the plate's sides show under its edge: a face of the
+        // part, not a table. Before, only the bosses (about a fifth) were kept.
+        let s = plate_with_bosses([true; 4]);
+        let c = segment_object_checked(&s.points, Some(&s.normals), &SegmentConfig::default(), None, None);
+        assert!(kept_all(&s, &c.segmentation) >= 0.98, "kept {}", kept_all(&s, &c.segmentation));
+        assert!(c.segmentation.support.is_none());
+        assert!(c.plane.is_some_and(|e| e.walled >= MAX_WALLED && e.boundary_cells >= MIN_WALL_CELLS), "{:?}", c.plane);
+        // Turned over (its underside up, the bosses facing up from a plane): the same.
+        let flipped = plate_with_bosses([true; 4]).transformed(Quat::from_rotation_x(2.1), Vec3::new(5.0, -20.0, 80.0));
+        let c = segment_object_checked(&flipped.points, Some(&flipped.normals), &SegmentConfig::default(), None, None);
+        assert!(kept_all(&flipped, &c.segmentation) >= 0.98, "turned: kept {}", kept_all(&flipped, &c.segmentation));
+    }
+
+    #[test]
+    fn a_plate_whose_sides_are_not_seen_is_unsure_not_silently_cut() {
+        // Scanned from above: no wall under the plate's edge, nothing but the plane to leave out.
+        // It cannot be told from a table with four boxes on it, so it is marked.
+        let s = plate_with_bosses([false; 4]);
+        let c = segment_object_checked(&s.points, Some(&s.normals), &SegmentConfig::default(), None, None);
+        assert!(c.segmentation.support.is_some(), "taken for a table");
+        assert_eq!(c.unsure, Some(Unsure::OnlyThePlane), "{:?}", c.plane);
+        // With clutter standing about (a marker block, a can) the table is believed.
+        let table = scene();
+        let c = segment_object_checked(&table.points, Some(&table.normals), &SegmentConfig::default(), None, Some(Vec3::Z));
+        assert_eq!(c.unsure, None);
+        assert!(c.segmentation.support.is_some());
+        // A wall under about 45 % of the edge (one side and most of another) is mixed evidence:
+        // the plane stays a support, marked unsure.
+        let mut part = plate_with_bosses([true, false, true, false]);
+        let keep: Vec<bool> = part.points.iter().map(|p| !(p.x < 0.5 && p.y > 62.0 && p.z < 3.0)).collect();
+        let mut k = keep.iter();
+        part.points.retain(|_| *k.next().unwrap());
+        let mut k = keep.iter();
+        part.normals.retain(|_| *k.next().unwrap());
+        let mut k = keep.iter();
+        part.parts.retain(|_| *k.next().unwrap());
+        let c = segment_object_checked(&part.points, Some(&part.normals), &SegmentConfig::default(), None, None);
+        let e = c.plane.expect("plane");
+        assert!(e.walled >= UNSURE_WALLED && e.walled < MAX_WALLED, "{e:?}");
+        assert!(c.segmentation.support.is_some());
+        assert_eq!(c.unsure, Some(Unsure::PlateEdge));
+    }
+
+    /// A half ellipsoid 80 x 60 x 50 mm (a third of the points are kept, as in `scene()`) on a bare
+    /// table, `table` mm across (square, 1 mm grid, hidden under the dome), and nothing else:
+    /// no marker block, can or wall. With `table` = 300 it is about 70 % of the points.
+    fn dome_on_bare_table(table: f32) -> Scene {
+        let mut rng = Lcg(5);
+        let mut s = Scene::default();
+        let (rx, ry, rz) = (80.0f32, 60.0f32, 50.0f32);
+        let under_dome = |p: Vec3| (p.x / rx).powi(2) + (p.y / ry).powi(2) < 1.0;
+        s.rect(Part::Table, Vec3::new(-0.5 * table, -0.5 * table, 0.0), Vec3::X * table, Vec3::Y * table, 1.0, &mut rng, under_dome);
+        for i in 0..200 {
+            let theta = (i as f32 + 0.5) / 200.0 * std::f32::consts::FRAC_PI_2;
+            for j in 0..400 {
+                let phi = j as f32 / 400.0 * std::f32::consts::TAU;
+                let dir = Vec3::new(theta.sin() * phi.cos(), theta.sin() * phi.sin(), theta.cos());
+                let n = Vec3::new(dir.x / rx, dir.y / ry, dir.z / rz).normalize();
+                if (i * 400 + j) % 3 == 0 {
+                    s.add(Part::Object, Vec3::new(rx * dir.x, ry * dir.y, rz * dir.z) + n * 0.2 * rng.next(), n);
+                }
+            }
+        }
+        s
+    }
+
+    #[test]
+    fn a_part_alone_on_a_bare_table_is_not_unsure() {
+        // The raw pass of a real part on an empty desk: the table is about 70 % of the points, the
+        // part about 27 %, nothing else. Before, "only a plane is left out" fired on it (the check
+        // counted what else was left out, and a bare table has nothing else), and Clean offered to
+        // keep the whole pass, table included.
+        let s = dome_on_bare_table(300.0);
+        let table_share = s.parts.iter().filter(|p| **p == Part::Table).count() as f32 / s.points.len() as f32;
+        assert!((0.6..0.8).contains(&table_share), "the table is {table_share} of the pass");
+        for up in [None, Some(Vec3::Z)] {
+            let c = segment_object_checked(&s.points, Some(&s.normals), &SegmentConfig::default(), None, up);
+            assert!(s.kept(&c.segmentation, Part::Object) >= 0.98, "dome kept {}", s.kept(&c.segmentation, Part::Object));
+            assert!(s.kept(&c.segmentation, Part::Table) <= 0.01, "table kept {}", s.kept(&c.segmentation, Part::Table));
+            assert!(kept_all(&s, &c.segmentation) < UNSURE_KEPT_SHARE, "the part is under the share that used to be checked");
+            let e = c.plane.expect("the plane");
+            assert!(e.outside_share() >= TABLE_OUTSIDE_SHARE, "outside {:?}", e);
+            assert_eq!(c.unsure, None, "{e:?}");
+        }
+        // A narrower table (a third of the width round the dome) is still a table.
+        let c = segment_object_checked(&dome_on_bare_table(220.0).points, None, &SegmentConfig::default(), None, None);
+        assert_eq!(c.unsure, None, "{:?}", c.plane);
+    }
+
+    #[test]
+    fn the_same_ribs_on_a_plate_without_a_table_stay_unsure() {
+        // The pair of the test above: ribs 40 mm across on a plate that hardly reaches beyond
+        // them (outside share 0.68) are doubtful; the same ribs on a 240 mm table are not.
+        let plate = plate_with_bosses([false; 4]);
+        let c = segment_object_checked(&plate.points, Some(&plate.normals), &SegmentConfig::default(), None, None);
+        assert_eq!(c.unsure, Some(Unsure::OnlyThePlane), "{:?}", c.plane);
+        assert!(c.plane.is_some_and(|e| e.outside_share() < TABLE_OUTSIDE_SHARE));
+        let mut rng = Lcg(3);
+        let mut on_table = plate_with_bosses([false; 4]);
+        on_table.parts.iter_mut().for_each(|p| if *p == Part::Base { *p = Part::Table });
+        on_table.rect(Part::Table, Vec3::new(-80.0, -80.0, 3.0), Vec3::X * 240.0, Vec3::Y * 240.0, 1.0, &mut rng, |p| (0.0..=80.0).contains(&p.x) && (0.0..=80.0).contains(&p.y));
+        let c = segment_object_checked(&on_table.points, Some(&on_table.normals), &SegmentConfig::default(), None, None);
+        assert!(on_table.kept(&c.segmentation, Part::Object) >= 0.98);
+        assert_eq!(c.unsure, None, "{:?}", c.plane);
+    }
+
+    /// A 400 x 400 x 3 mm plate (top at z = 3) with a Z of 4 x 6 mm ribs (along two edges and the
+    /// diagonal between them): one piece that covers under a fifth of the face (its silhouette
+    /// included) but spreads over all of it, as a bracket's stiffening web does. No table.
+    fn plate_with_web() -> Scene {
+        let mut rng = Lcg(23);
+        let mut s = Scene::default();
+        s.rect(Part::Base, Vec3::new(0.0, 0.0, 3.0), Vec3::X * 400.0, Vec3::Y * 400.0, 1.5, &mut rng, |_| false);
+        for k in 0..100 {
+            let t = 4.0 * k as f32;
+            s.block(Part::Object, Vec3::new(t, 396.0, 3.0), Vec3::new(4.0, 4.0, 6.0), 1.5, &mut rng);
+            s.block(Part::Object, Vec3::new(t, 0.0, 3.0), Vec3::new(4.0, 4.0, 6.0), 1.5, &mut rng);
+            s.block(Part::Object, Vec3::new(396.0 - t, t, 3.0), Vec3::new(4.0, 4.0, 6.0), 1.5, &mut rng);
+        }
+        s
+    }
+
+    #[test]
+    fn a_web_spread_over_a_plate_keeps_it_unsure_and_the_same_web_on_a_table_does_not() {
+        // The web covers little of the face, so most of the band lies outside its silhouette (the
+        // old measure said "table" and the plate was cut to the web without a flag); its hull is
+        // the whole plate. The same part on a 1100 mm table reaches far beyond the hull.
+        let plate = plate_with_web();
+        let c = segment_object_checked(&plate.points, Some(&plate.normals), &SegmentConfig::default(), None, None);
+        let e = c.plane.expect("the plane");
+        assert!(e.band_outside as f32 / e.band_points as f32 >= TABLE_OUTSIDE_SHARE, "the silhouette alone would call it a table: {e:?}");
+        assert!(e.outside_share() < TABLE_OUTSIDE_SHARE, "hull: {e:?}");
+        assert!(plate.kept(&c.segmentation, Part::Object) >= 0.98 && c.segmentation.support.is_some());
+        assert_eq!(c.unsure, Some(Unsure::OnlyThePlane), "{e:?}");
+        let mut rng = Lcg(3);
+        let mut on_table = plate_with_web();
+        on_table.parts.iter_mut().for_each(|p| if *p == Part::Base { *p = Part::Table });
+        on_table.rect(Part::Table, Vec3::new(-350.0, -350.0, 3.0), Vec3::X * 1100.0, Vec3::Y * 1100.0, 1.5, &mut rng, |p| (0.0..=400.0).contains(&p.x) && (0.0..=400.0).contains(&p.y));
+        let c = segment_object_checked(&on_table.points, Some(&on_table.normals), &SegmentConfig::default(), None, None);
+        assert!(on_table.kept(&c.segmentation, Part::Object) >= 0.98);
+        assert_eq!(c.unsure, None, "{:?}", c.plane);
+    }
+
+    #[test]
+    fn the_table_decision_follows_the_hull_share_near_the_line() {
+        // The dome on tables of growing width: the outside share grows through the line and the
+        // verdict flips exactly where it crosses (a boundary test, so a change of the rule or of
+        // the measure shows).
+        let mut last = None;
+        let mut flips = 0;
+        for table in [170.0f32, 190.0, 210.0, 230.0, 250.0, 300.0] {
+            let s = dome_on_bare_table(table);
+            let c = segment_object_checked(&s.points, Some(&s.normals), &SegmentConfig::default(), None, None);
+            let e = c.plane.expect("the plane");
+            let kept = kept_all(&s, &c.segmentation);
+            let unsure = c.unsure == Some(Unsure::OnlyThePlane);
+            assert_eq!(unsure, kept < UNSURE_KEPT_SHARE && e.outside_share() < TABLE_OUTSIDE_SHARE, "table {table}: kept {kept}, {e:?}");
+            if last.is_some_and(|l| l != unsure) {
+                flips += 1;
+            }
+            last = Some(unsure);
+        }
+        assert!(flips <= 1, "one flip at most, from unsure (narrow) to sure (wide)");
+        assert_eq!(last, Some(false), "the 300 mm table is sure");
+    }
+
+    #[test]
+    fn an_unsure_plane_that_would_take_most_of_the_pass_keeps_the_whole_pass_by_default() {
+        assert!(whole_by_default(Some(Unsure::OnlyThePlane), 7_594, 27_446));
+        assert!(whole_by_default(Some(Unsure::PlateEdge), 40, 100));
+        assert!(!whole_by_default(Some(Unsure::PlateEdge), 60, 100), "most of the pass is kept anyway");
+        // The other doubts already took the larger choice.
+        assert!(!whole_by_default(Some(Unsure::CloseCall), 10, 100));
+        assert!(!whole_by_default(Some(Unsure::LyingFlat), 10, 100));
+        assert!(!whole_by_default(None, 10, 100));
+    }
+
+    /// A spherical cap (radius 60, 20 mm high, so a base 90 mm across) seen from above as a point
+    /// cloud: `spacing(p)` mm apart at p (0.15 at the finest), noise `noise` mm along the normal.
+    fn dome(spacing: impl Fn(Vec3) -> f32, noise: f32) -> Scene {
+        let mut rng = Lcg(77);
+        let mut s = Scene::default();
+        let (r, h) = (60.0f32, 20.0f32);
+        let top = Vec3::new(0.0, 0.0, r - h);
+        let max_polar = ((r - h) / r).acos();
+        let rings = (r * max_polar / 0.15) as usize;
+        for i in 0..rings {
+            let polar = (i as f32 + 0.5) / rings as f32 * max_polar;
+            let ring_len = std::f32::consts::TAU * r * polar.sin();
+            let n_ring = (ring_len / 0.15).max(1.0) as usize;
+            for j in 0..n_ring {
+                let az = j as f32 / n_ring as f32 * std::f32::consts::TAU;
+                let n = Vec3::new(polar.sin() * az.cos(), polar.sin() * az.sin(), polar.cos());
+                let p = n * r - top;
+                // Thin out by the local spacing (a deterministic pick, 0.25 mm is the finest).
+                let keep = (0.15 / spacing(p)).powi(2);
+                if (rng.next() * 0.5 + 0.5) < keep {
+                    s.add(Part::Object, p + n * noise * rng.next(), n);
+                }
+            }
+        }
+        s
+    }
+
+    // A regression guard only: it also passes on the old code (RANSAC takes the ring round this dome,
+    // which "below" rejects). The tangent-plane failure is `a_dome_flank_scanned_alone_is_kept_whole`.
+    #[test]
+    fn a_dome_alone_is_kept_whole_whatever_its_density_and_noise() {
+        // A chord or tangent plane of a curved part holds a band spread over its whole height:
+        // no table. Before, the plane found round the dome's top took a quarter of it as support.
+        // Dense on one flank (a density step, as where passes of other density were fused): the
+        // best plane is then a tangent patch there, not the ring round the dome.
+        let steps = |p: Vec3| if p.x < -15.0 { 0.15 } else if p.x > 15.0 { 0.8 } else { 0.5 };
+        for (name, s) in [("density steps", dome(steps, 0.025)), ("noise 0.1", dome(|_| 0.4, 0.1)), ("plain", dome(|_| 0.4, 0.025)), ("dense flank", dome(|p| if (p - Vec3::new(-26.0, 19.0, 10.0)).length() < 14.0 { 0.1 } else { 0.5 }, 0.025))] {
+            for hint in [None, Some(Vec3::Z)] {
+                let c = segment_object_checked(&s.points, Some(&s.normals), &SegmentConfig::default(), None, hint);
+                let seg = c.segmentation;
+                assert!(kept_all(&s, &seg) >= 0.98, "{name} {hint:?}: kept {}", kept_all(&s, &seg));
+            }
+        }
+    }
+
+    #[test]
+    fn a_dome_flank_scanned_alone_is_kept_whole() {
+        // The side of a dome (sphere R 60, polar angle 25 to 50 degrees, 100 degrees of azimuth),
+        // as seen from one side: its best plane is a band tangent to it, whose band lies on the
+        // outline of the part. Not a table; before, the plane took the middle of the flank.
+        let mut rng = Lcg(13);
+        let mut s = Scene::default();
+        let r = 60.0f32;
+        for i in 0..170 {
+            let polar = (25.0 + 25.0 * (i as f32 + 0.5) / 170.0).to_radians();
+            let n_ring = (r * polar.sin() * 100.0f32.to_radians() / 0.4) as usize;
+            for j in 0..n_ring {
+                let az = (-50.0 + 100.0 * (j as f32 + 0.5) / n_ring as f32).to_radians();
+                let n = Vec3::new(polar.sin() * az.cos(), polar.sin() * az.sin(), polar.cos());
+                s.add(Part::Object, n * r + n * 0.05 * rng.next(), n);
+            }
+        }
+        for hint in [None, Some(Vec3::Z)] {
+            let c = segment_object_checked(&s.points, Some(&s.normals), &SegmentConfig::default(), None, hint);
+            assert!(kept_all(&s, &c.segmentation) >= 0.98, "{hint:?}: kept {}", kept_all(&s, &c.segmentation));
+        }
+    }
+
+    #[test]
+    fn a_cylinder_lying_alone_is_kept_whole() {
+        // R 30, 100 mm long, the top seen from above up to 82 degrees, the flanks thinning out,
+        // with the point spacing changing along its length (0.5 / 0.8 / 1.3 mm). Its best plane
+        // is a band of its flank, spread over the whole band: no table. Before, a third of the
+        // pass was taken for the object only.
+        for (name, spacing) in [("plain", [0.5f32, 0.5, 0.5]), ("density steps", [0.5, 0.8, 1.3])] {
+            let mut rng = Lcg(5);
+            let mut s = Scene::default();
+            for i in 0..160 {
+                let a = (i as f32 + 0.5) / 160.0 * 164.0f32.to_radians() - 82.0f32.to_radians();
+                let n = Vec3::new(0.0, a.sin(), a.cos());
+                for part in 0..3 {
+                    let (x0, x1) = (-50.0 + 100.0 * part as f32 / 3.0, -50.0 + 100.0 * (part + 1) as f32 / 3.0);
+                    let per_row = ((x1 - x0) / spacing[part] * a.cos().max(0.2)) as usize;
+                    for j in 0..per_row {
+                        let x = x0 + (x1 - x0) * (j as f32 + 0.5) / per_row as f32;
+                        s.add(Part::Object, Vec3::new(x, 0.0, 30.0) + n * 30.0 + n * 0.1 * rng.next(), n);
+                    }
+                }
+            }
+            let seg = segment_object(&s.points, Some(&s.normals), &SegmentConfig::default(), None, None);
+            assert!(kept_all(&s, &seg) >= 0.98, "{name}: kept {}", kept_all(&s, &seg));
+        }
+    }
+
+    #[test]
+    fn a_flat_plate_lying_on_the_table_is_the_object() {
+        // A 90 x 60 x 3 mm plate (its top and sides scanned) on a table, a can and a marker block
+        // beside it. The plate is thinner than a plane-like piece may be, but lies flat on the
+        // table: it is the object, as it is after a Plane Cut. Before, the can was chosen.
+        let mut rng = Lcg(23);
+        let mut s = Scene::default();
+        let can = Vec3::new(-90.0, -50.0, 0.0);
+        let under = move |p: Vec3| (p.x.abs() <= 45.0 && p.y.abs() <= 30.0) || (p - can).truncate().length() <= 18.0 || ((70.0..=90.0).contains(&p.x) && p.y.abs() <= 10.0);
+        s.rect(Part::Table, Vec3::new(-150.0, -100.0, 0.0), Vec3::X * 300.0, Vec3::Y * 200.0, 2.0, &mut rng, under);
+        s.rect(Part::Object, Vec3::new(-45.0, -30.0, 3.0), Vec3::X * 90.0, Vec3::Y * 60.0, 0.7, &mut rng, |_| false);
+        for (o, a) in [(Vec3::new(-45.0, -30.0, 0.0), Vec3::X * 90.0), (Vec3::new(-45.0, 30.0, 0.0), Vec3::X * 90.0), (Vec3::new(-45.0, -30.0, 0.0), Vec3::Y * 60.0), (Vec3::new(45.0, -30.0, 0.0), Vec3::Y * 60.0)] {
+            s.rect(Part::Object, o, a, Vec3::Z * 3.0, 0.7, &mut rng, |_| false);
+        }
+        for k in 0..114 {
+            let a = k as f32 / 114.0 * std::f32::consts::TAU;
+            let n = Vec3::new(a.cos(), a.sin(), 0.0);
+            for z in 0..=12 {
+                s.add(Part::Clutter, can + n * 18.0 + Vec3::Z * z as f32, n);
+            }
+        }
+        s.block(Part::Marker, Vec3::new(70.0, -10.0, 0.0), Vec3::new(20.0, 20.0, 12.0), 1.0, &mut rng);
+        let c = segment_object_checked(&s.points, Some(&s.normals), &SegmentConfig::default(), None, Some(Vec3::Z));
+        assert!(c.segmentation.support.is_some(), "the table is found");
+        assert!(s.kept(&c.segmentation, Part::Object) >= 0.98, "plate kept {}", s.kept(&c.segmentation, Part::Object));
+        for part in [Part::Table, Part::Clutter, Part::Marker] {
+            assert!(s.kept(&c.segmentation, part) <= 0.01, "{part:?} kept {}", s.kept(&c.segmentation, part));
+        }
+        // The can is small beside the plate: a sure choice.
+        assert_eq!(c.unsure, None, "the plate is clearly the largest piece");
+        // A marker board standing on edge (not lying) is never taken for a plate.
+        let mut with_board = plate_free(&s);
+        with_board.rect(Part::Board, Vec3::new(-100.0, 45.0, 0.0), Vec3::X * 200.0, Vec3::Z * 60.0, 0.7, &mut rng, |_| false);
+        let c = segment_object_checked(&with_board.points, Some(&with_board.normals), &SegmentConfig::default(), None, Some(Vec3::Z));
+        assert_eq!(with_board.kept(&c.segmentation, Part::Board), 0.0);
+    }
+
+    /// A copy of `s`.
+    fn plate_free(s: &Scene) -> Scene {
+        Scene { points: s.points.clone(), normals: s.normals.clone(), parts: s.parts.clone() }
+    }
+
+    #[test]
+    fn a_flat_mat_beside_the_part_is_taken_but_marked_unsure() {
+        // A 120 x 100 x 4 mm mat (top and sides scanned) and a 40 mm box 25 mm away from it, on a
+        // table. The mat lies flat on the table and is the larger piece, so it is taken; the box
+        // (two thirds of its size, not flat) could be the part, so the choice says it is not sure.
+        let mut rng = Lcg(29);
+        let mut s = Scene::default();
+        let under = |p: Vec3| (p.x.abs() <= 60.0 && p.y.abs() <= 50.0) || ((85.0..=125.0).contains(&p.x) && p.y.abs() <= 20.0);
+        s.rect(Part::Table, Vec3::new(-160.0, -110.0, 0.0), Vec3::X * 320.0, Vec3::Y * 220.0, 2.0, &mut rng, under);
+        s.rect(Part::Object, Vec3::new(-60.0, -50.0, 4.0), Vec3::X * 120.0, Vec3::Y * 100.0, 0.7, &mut rng, |_| false);
+        for (o, a) in [(Vec3::new(-60.0, -50.0, 0.0), Vec3::X * 120.0), (Vec3::new(-60.0, 50.0, 0.0), Vec3::X * 120.0), (Vec3::new(-60.0, -50.0, 0.0), Vec3::Y * 100.0), (Vec3::new(60.0, -50.0, 0.0), Vec3::Y * 100.0)] {
+            s.rect(Part::Object, o, a, Vec3::Z * 4.0, 0.7, &mut rng, |_| false);
+        }
+        s.block(Part::Marker, Vec3::new(85.0, -20.0, 0.0), Vec3::new(40.0, 40.0, 40.0), 0.7, &mut rng);
+        let c = segment_object_checked(&s.points, Some(&s.normals), &SegmentConfig::default(), None, Some(Vec3::Z));
+        assert!(c.segmentation.support.is_some(), "the table is found");
+        assert!(s.kept(&c.segmentation, Part::Object) >= 0.98, "the mat is the larger piece");
+        assert_eq!(c.unsure, Some(Unsure::LyingFlat));
+        // A click on the box decides: nothing is unsure about it.
+        let seeds = Seeds { positive: vec![Vec3::new(105.0, -20.0, 40.0)], negative: Vec::new() };
+        let c = segment_object_checked(&s.points, Some(&s.normals), &SegmentConfig::default(), Some(&seeds), Some(Vec3::Z));
+        assert!(s.kept(&c.segmentation, Part::Marker) >= 0.98 && s.kept(&c.segmentation, Part::Object) == 0.0);
+    }
+
+    #[test]
+    fn a_click_keeps_a_table_whose_edge_shows_as_a_table() {
+        // A 200 x 200 mm slab (its 5 mm sides scanned all round) with a box on it: without a click
+        // the walled plane may be a plate and is not cut; with a click on the box the user has said
+        // what the object is, and the slab is the support as it always was.
+        let mut rng = Lcg(31);
+        let mut s = Scene::default();
+        let under = |p: Vec3| p.x.abs() <= 15.0 && p.y.abs() <= 15.0;
+        s.rect(Part::Table, Vec3::new(-100.0, -100.0, 0.0), Vec3::X * 200.0, Vec3::Y * 200.0, 1.5, &mut rng, under);
+        for (o, a) in [(Vec3::new(-100.0, -100.0, -5.0), Vec3::X * 200.0), (Vec3::new(-100.0, 100.0, -5.0), Vec3::X * 200.0), (Vec3::new(-100.0, -100.0, -5.0), Vec3::Y * 200.0), (Vec3::new(100.0, -100.0, -5.0), Vec3::Y * 200.0)] {
+            s.rect(Part::Table, o, a, Vec3::Z * 5.0, 1.0, &mut rng, |_| false);
+        }
+        s.block(Part::Object, Vec3::new(-15.0, -15.0, 0.0), Vec3::new(30.0, 30.0, 30.0), 1.0, &mut rng);
+        let cfg = SegmentConfig::default();
+        let auto = segment_object_checked(&s.points, Some(&s.normals), &cfg, None, Some(Vec3::Z));
+        assert!(auto.segmentation.support.is_none(), "walled: {:?}", auto.plane);
+        let seeds = Seeds { positive: vec![Vec3::new(0.0, -15.0, 15.0)], negative: Vec::new() };
+        let seeded = segment_object_checked(&s.points, Some(&s.normals), &cfg, Some(&seeds), Some(Vec3::Z));
+        assert!(seeded.segmentation.support.is_some(), "{:?}", seeded.plane);
+        assert!(s.kept(&seeded.segmentation, Part::Object) >= 0.98);
+        assert!(s.kept(&seeded.segmentation, Part::Table) <= 0.01, "table kept {}", s.kept(&seeded.segmentation, Part::Table));
     }
 
     #[test]
