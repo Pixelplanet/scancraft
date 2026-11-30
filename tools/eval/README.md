@@ -12,7 +12,7 @@ Revo scans (`tools/testdata/fetch.sh`, 46.5 MB) are fetched/generated once per m
 ## A pass
 
 ```bash
-tools/eval/run.sh --out "$HOME/eval/mine" --full --real        # ~15 min, see the timings below
+tools/eval/run.sh --out "$HOME/eval/mine" --full --real        # about 4-6 min, see the timings below
 tools/eval/compare.py "$HOME/eval/base" "$HOME/eval/mine"      # a markdown table of what differs
 ```
 
@@ -83,9 +83,16 @@ same job count: use `--jobs 1` when the question is speed. For correctness numbe
 is fine, and `--jobs auto` (the default) is what a chain should use.
 
 `--jobs auto` sizes N from the CPUs and the free memory: a scene's process peaks at about
-600 MB (measured with `/usr/bin/time -v` on the 32-scene set; the heaviest is `shell_two_pass`
+600 MB (measured with `/usr/bin/time -v` on the 33-scene set; the heaviest is `shell_two_pass`
 at 414 MB), 1 GB is kept free, so a 6-CPU / 14 GB sandbox runs 6 scenes at once and a 6-CPU /
 4 GB one 5. On a machine without `/proc/meminfo` (Windows) the count is the CPU count.
+
+The gains are modest because a scene is itself multi-threaded (Rayon): on the 6-CPU / 14 GB
+sandbox of 2026-11-30 the 33 scenes took 311 s with `--jobs 1` and 238 s with `--jobs auto`
+(1.3×), and five heavy scenes 67 s / 59 s / 50 s / 49 s at 1 / 2 / 3 / 6 jobs — the machine is
+already about 5/6 busy with one scene. `RAYON_NUM_THREADS` below the scene count does not help
+(1 thread each at 6 jobs: 81 s). `synth_plane_cut` (13 s) and `synth_isolation` (3 s) for the
+whole set are too short to be worth more processes.
 
 ## A baseline once per chain
 
