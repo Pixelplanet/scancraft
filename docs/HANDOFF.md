@@ -10,6 +10,14 @@ The public repository starts from one squashed commit; the commit-by-commit hist
 
 ## 1. Where things stand
 
+**Update 2026-11-30 (server-side agent-pool chains, checked on the real Revo scans):** Reconstruct
+keeps fine relief (emboss / engraving 42 / 21 % → 97 / 85 % on the synthetic scenes; on the real
+shell the laser lattice stays suppressed and boss B's recess is right;
+[report](reports/2026-11-29-relief.md)) and Align All shows per pass when another placement fits
+almost as well ([report](reports/2026-11-29-align-all.md)). Not merged: Make Solid's tilt
+correction between passes (real solid genus 10 → 22) and the new automatic isolation (false "not
+sure" on a real raw pass); both wait for fix chains. Open points: open-issues §2.8.
+
 **Update 2026-11-29, later (follow-ups, branch `agent/day-integration`):** the app now uses the new
 marker rule, shows Remove Strays' marks through the surface, lays out the Plane Cut toast cleanly
 and shows an ambiguous alignment with its alternative placements
