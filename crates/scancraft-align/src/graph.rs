@@ -12,7 +12,7 @@
 use rayon::prelude::*;
 use scancraft_core::Transform;
 
-use crate::global::{align_robust, RobustAlignment, RobustConfig};
+use crate::global::{align_robust, Ambiguity, RobustAlignment, RobustConfig};
 use crate::quality::QualityConfig;
 use crate::{compose, evaluate, probe, Agreement, AlignError, PassCloud, Quality, Verdict};
 
@@ -84,6 +84,9 @@ pub struct GraphEdge {
     /// Best result against the closest one found the other way round.
     pub agreement: Option<Agreement>,
     pub consistent: bool,
+    /// Another placement of the pair that explains the data nearly as well as this one
+    /// ([`RobustAlignment::ambiguity`]); the edge is then a guess between them.
+    pub ambiguity: Option<Ambiguity>,
     pub state: EdgeState,
 }
 
@@ -102,6 +105,7 @@ impl GraphEdge {
                 score: 0.0,
                 agreement: None,
                 consistent: false,
+                ambiguity: None,
                 state: EdgeState::Rejected(Rejection::Failed(e)),
             },
             Ok(r) => {
@@ -123,6 +127,7 @@ impl GraphEdge {
                     score: r.best.score(),
                     agreement: r.agreement,
                     consistent: r.consistent,
+                    ambiguity: r.ambiguity,
                     state,
                 }
             }
@@ -139,9 +144,10 @@ impl GraphEdge {
         (self.from == a && self.to == b) || (self.from == b && self.to == a)
     }
 
-    /// Tree order: Good before Uncertain, then by score.
-    fn priority(&self) -> (u8, f32) {
-        (u8::from(self.verdict == Verdict::Good), self.score)
+    /// Tree order: Good before Uncertain, a clear edge before an ambiguous one of the same
+    /// verdict, then by score.
+    fn priority(&self) -> (u8, u8, f32) {
+        (u8::from(self.verdict == Verdict::Good), u8::from(self.ambiguity.is_none()), self.score)
     }
 
     /// `other <- pass` along this edge, `pass` being one of its ends.
@@ -162,6 +168,18 @@ pub struct ComposedEdge {
     pub path: Vec<usize>,
     /// How the composed fit looks (`from` moved onto `to`); `None` when not scored.
     pub quality: Option<Quality>,
+    /// The most ambiguous edge on the way (see [`GraphResult::ambiguous`]).
+    pub ambiguity: Option<PathAmbiguity>,
+}
+
+/// An ambiguous edge a placement depends on: the pose of every pass beyond it in the tree is a
+/// guess between its rivals.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PathAmbiguity {
+    /// The ambiguous edge (index into [`GraphResult::edges`]).
+    pub edge: usize,
+    /// Its rival's score over the edge's own ([`Ambiguity::ratio`]); the largest on the path.
+    pub ratio: f32,
 }
 
 /// One cycle check: a kept edge outside the tree against the tree's path between its passes.
@@ -193,12 +211,21 @@ pub struct GraphResult {
     pub cycles: Vec<CycleCheck>,
     /// Passes that could not be connected to the reference.
     pub unconnected: Vec<usize>,
+    /// Per pass: the most ambiguous tree edge on its way to the reference, so a pass placed
+    /// through an ambiguous edge inherits the flag (`None`: every edge on the way is clear, and
+    /// for the reference and unconnected passes).
+    pub ambiguous: Vec<Option<PathAmbiguity>>,
 }
 
 impl GraphResult {
     /// Every pass has a transform to the reference.
     pub fn connected(&self) -> bool {
         self.unconnected.is_empty()
+    }
+
+    /// The pass's placement is a guess between rivals (see [`GraphResult::ambiguous`]).
+    pub fn is_ambiguous(&self, pass: usize) -> bool {
+        self.ambiguous.get(pass).is_some_and(|a| a.is_some())
     }
 
     /// The edge between `a` and `b`, if that pair was measured.
@@ -246,6 +273,14 @@ impl Tree {
             tree.links[child] = Some((parent, k));
         }
         tree
+    }
+
+    /// The most ambiguous edge among `edge_ids` (tree edges of `edges`), if any is.
+    fn ambiguity_of(edges: &[GraphEdge], edge_ids: impl IntoIterator<Item = usize>) -> Option<PathAmbiguity> {
+        edge_ids
+            .into_iter()
+            .filter_map(|k| edges[k].ambiguity.map(|a| PathAmbiguity { edge: k, ratio: a.ratio }))
+            .max_by(|a, b| a.ratio.total_cmp(&b.ratio))
     }
 
     /// `b <- a` through the tree (both connected).
@@ -332,12 +367,25 @@ pub fn solve_graph(passes: &[PassCloud], reference: usize, mut edges: Vec<GraphE
         .map(|&(i, j)| {
             let transform = tree.relative(i, j);
             let quality = (config.composed_sample_mm > 0.0).then(|| evaluate(&passes[i], &passes[j], &transform, QualityConfig::for_sample(config.composed_sample_mm)));
-            ComposedEdge { from: i, to: j, transform, path: tree.path(i, j).0, quality }
+            let (path, on_path) = tree.path(i, j);
+            ComposedEdge { from: i, to: j, transform, path, quality, ambiguity: Tree::ambiguity_of(&edges, on_path) }
         })
         .collect();
     let unconnected = (0..n).filter(|&k| tree.poses[k].is_none()).collect();
     let parents = tree.links.iter().map(|l| l.map(|(p, _)| p)).collect();
-    GraphResult { reference, poses: tree.poses, parents, edges, composed, cycles, unconnected }
+    // Each pass inherits the flag of every ambiguous edge between it and the reference.
+    let ambiguous = (0..n)
+        .map(|k| {
+            let mut ids = Vec::new();
+            let mut at = k;
+            while let Some((parent, edge)) = tree.links[at] {
+                ids.push(edge);
+                at = parent;
+            }
+            Tree::ambiguity_of(&edges, ids)
+        })
+        .collect();
+    GraphResult { reference, poses: tree.poses, parents, edges, composed, cycles, unconnected, ambiguous }
 }
 
 #[cfg(test)]
@@ -359,6 +407,7 @@ mod tests {
             score,
             agreement: None,
             consistent: true,
+            ambiguity: None,
             state: EdgeState::Kept,
         }
     }
@@ -367,13 +416,91 @@ mod tests {
     fn one_direction_only_is_not_counted_as_inconsistent() {
         let good = Quality { overlap: 0.4, rmse_mm: 0.3, visibility_conflict: 0.01, inliers: 5000, slide_mm: 2.0, ..Quality::NONE };
         assert_eq!(good.verdict(), Verdict::Good);
-        let best = crate::global::Candidate { alignment: crate::Alignment { transform: Transform::default(), quality: good }, reverse: good, voxel_mm: 4.0, reversed: false, fine: crate::quality::FineMatch::NONE, reverse_fine: crate::quality::FineMatch::NONE, symmetry: None };
+        let best = crate::global::Candidate { alignment: crate::Alignment { transform: Transform::default(), quality: good }, reverse: good, voxel_mm: 4.0, reversed: false, fine: crate::quality::FineMatch::NONE, reverse_fine: crate::quality::FineMatch::NONE, fine_grazing: crate::quality::FineMatch::NONE, reverse_fine_grazing: crate::quality::FineMatch::NONE, symmetry: None };
         // What align_robust returns when only one direction was run.
         let found = || Ok(RobustAlignment { best, candidates: vec![best], alternatives: Vec::new(), agreement: None, consistent: false, agreeing: 1, ambiguity: None });
         let one_way = GraphConfig { robust: RobustConfig { both_directions: false, ..Default::default() }, ..Default::default() };
         assert_eq!(GraphEdge::new(0, 1, found(), &one_way).state, EdgeState::Kept);
         // Both directions run and the other one found nothing: not confirmed.
         assert_eq!(GraphEdge::new(0, 1, found(), &GraphConfig::default()).state, EdgeState::Rejected(Rejection::Inconsistent));
+    }
+
+    /// What `align_robust` returns for a pair whose best fit is `transform` (target <- source),
+    /// with `rival` set when another placement fits almost as well (the ratio of its score).
+    fn robust_result(transform: Transform, rival: Option<f32>) -> Result<RobustAlignment, AlignError> {
+        let good = Quality { overlap: 0.4, rmse_mm: 0.3, visibility_conflict: 0.01, inliers: 5000, slide_mm: 2.0, ..Quality::NONE };
+        let candidate = |transform| crate::global::Candidate { alignment: crate::Alignment { transform, quality: good }, reverse: good, voxel_mm: 4.0, reversed: false, fine: crate::quality::FineMatch::NONE, reverse_fine: crate::quality::FineMatch::NONE, fine_grazing: crate::quality::FineMatch::NONE, reverse_fine_grazing: crate::quality::FineMatch::NONE, symmetry: None };
+        let best = candidate(transform);
+        let ambiguity = rival.map(|ratio| crate::global::Ambiguity { rival: candidate(compose(&rigid(Quat::from_rotation_x(std::f32::consts::PI), Vec3::ZERO), &transform)), ratio, agreement: Agreement { rotation_deg: 180.0, offset_mm: 40.0 } });
+        let found = RobustAlignment { best, candidates: vec![best], alternatives: Vec::new(), agreement: None, consistent: false, agreeing: 1, ambiguity };
+        Ok(found)
+    }
+
+    fn one_way() -> GraphConfig {
+        GraphConfig { robust: RobustConfig { both_directions: false, ..Default::default() }, ..Default::default() }
+    }
+
+    /// Passes 0 (reference), 1, 2 and 3 in a chain 0-1-2 and a branch 0-3. Only the edge 0-1 is
+    /// ambiguous: passes 1 and 2 are placed through it and inherit the flag (the strongest on
+    /// their way), the pass on the clear branch does not.
+    #[test]
+    fn a_pass_placed_through_an_ambiguous_edge_is_ambiguous() {
+        let cloud = PassCloud { points: synthetic::object(4.0), ..Default::default() };
+        let passes = vec![cloud; 4];
+        let truth: Vec<Transform> = (0..4).map(|k| rigid(Quat::from_rotation_z(0.5 * k as f32), Vec3::new(30.0 * k as f32, -5.0, 2.0 * k as f32))).collect();
+        let rel = |a: usize, b: usize| compose(&truth[b].inverse(), &truth[a]);
+        let config = one_way();
+        let edges = vec![
+            GraphEdge::new(0, 1, robust_result(rel(0, 1), Some(0.85)), &config),
+            GraphEdge::new(1, 2, robust_result(rel(1, 2), Some(0.75)), &config),
+            GraphEdge::new(0, 3, robust_result(rel(0, 3), None), &config),
+        ];
+        assert_eq!(edges[0].ambiguity.map(|a| a.ratio), Some(0.85));
+        assert!(edges[2].ambiguity.is_none());
+        let result = solve_graph(&passes, 0, edges, &config);
+        assert!(result.connected());
+        assert!(!result.is_ambiguous(0), "the reference is nobody's guess");
+        assert!(result.is_ambiguous(1));
+        assert!(result.is_ambiguous(2), "placed through the ambiguous 0-1 and 1-2");
+        assert!(!result.is_ambiguous(3), "its own branch is clear");
+        // The strongest ambiguity on the way is reported, with the edge it comes from.
+        let a2 = result.ambiguous[2].expect("flagged");
+        assert_eq!(a2.ratio, 0.85);
+        assert!(result.edges[a2.edge].joins(0, 1));
+        assert_eq!(result.ambiguous[1].map(|a| a.ratio), Some(0.85));
+        // Pairs composed through the ambiguous edges carry the flag.
+        let c13 = result.composed.iter().find(|c| (c.from, c.to) == (1, 3)).expect("composed 1-3");
+        assert_eq!(c13.ambiguity.map(|a| a.ratio), Some(0.85));
+        let c23 = result.composed.iter().find(|c| (c.from, c.to) == (2, 3)).expect("composed 2-3");
+        assert_eq!(c23.ambiguity.map(|a| a.ratio), Some(0.85));
+        let c02 = result.composed.iter().find(|c| (c.from, c.to) == (0, 2)).expect("composed 0-2");
+        assert_eq!(c02.ambiguity.map(|a| a.ratio), Some(0.85));
+    }
+
+    /// An ambiguous edge that scores best does not place a pass when a clear edge of the same
+    /// verdict reaches it: the pass is then not a guess.
+    #[test]
+    fn a_clear_edge_places_a_pass_before_an_ambiguous_one_of_the_same_verdict() {
+        let cloud = PassCloud { points: synthetic::object(4.0), ..Default::default() };
+        let passes = vec![cloud; 3];
+        let truth: Vec<Transform> = (0..3).map(|k| rigid(Quat::from_rotation_z(0.5 * k as f32), Vec3::new(30.0 * k as f32, -5.0, 2.0 * k as f32))).collect();
+        let rel = |a: usize, b: usize| compose(&truth[b].inverse(), &truth[a]);
+        let config = one_way();
+        let mut edges = vec![
+            GraphEdge::new(0, 1, robust_result(rel(0, 1), Some(0.9)), &config),
+            GraphEdge::new(0, 2, robust_result(rel(0, 2), None), &config),
+            GraphEdge::new(1, 2, robust_result(rel(1, 2), None), &config),
+        ];
+        // The ambiguous edge has the best score of the three.
+        edges[0].score = 0.9;
+        edges[1].score = 0.5;
+        edges[2].score = 0.5;
+        let result = solve_graph(&passes, 0, edges, &config);
+        assert!(result.connected());
+        assert_eq!(result.parents[1], Some(2), "{:?}", result.parents);
+        assert!(!result.is_ambiguous(1) && !result.is_ambiguous(2));
+        // The ambiguous edge is still measured and kept, outside the tree.
+        assert_eq!(result.edge(0, 1).map(|e| e.state.clone()), Some(EdgeState::Kept));
     }
 
     #[test]

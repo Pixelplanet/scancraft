@@ -357,26 +357,64 @@ impl FineMatch {
 /// neighbours within `gate_mm`, compared point to plane. (The two faces of a wall are not
 /// compared: the wall's thickness varies with the part, which is no disagreement.)
 pub fn fine_match(src: &[Oriented], tgt: &[Oriented], index: &Index, transform: &Transform, gate_mm: f32) -> FineMatch {
+    fine_match_grazing(src, tgt, index, transform, gate_mm, None)
+}
+
+/// The tolerance of a pair on a surface seen at a grazing angle grows up to this factor.
+pub const GRAZING_FACTOR_MAX: f32 = 2.0;
+
+/// The direction most surfaces of `points` face (the largest cone of normals, 25 degrees), `None`
+/// without a clear one. A scanner works from roughly that side, so it is also the direction the
+/// scan is least noisy along.
+pub fn dominant_direction(points: &[Oriented]) -> Option<Vec3> {
+    let normals: Vec<Vec3> = points.iter().step_by((points.len() / 4000).max(1)).map(|p| p.1).collect();
+    let group = crate::overlap::facing_groups(&normals, 25.0, (normals.len() / 20).max(50)).into_iter().next()?;
+    let axis: Vec3 = group.iter().map(|&i| normals[i]).sum();
+    let axis = axis.normalize_or_zero();
+    (axis != Vec3::ZERO).then_some(axis)
+}
+
+/// [`fine_match`] that is more tolerant of pairs on walls seen at a grazing angle. The accuracy of
+/// a structured-light or stereo scanner falls with the angle between the surface and the viewing
+/// direction: side walls, slot walls and plate edges scatter more between two scans than faces
+/// do, however well the placement is right, and a plate turned over onto its other face has
+/// nothing *but* such pairs in common. The tolerance of a pair is the shared one times
+/// `1 / max(|n . view|, 1 / GRAZING_FACTOR_MAX)`, `n` the target normal and `view` the direction
+/// the target mostly faces ([`dominant_direction`]); `None`: one tolerance for all pairs.
+pub fn fine_match_grazing(src: &[Oriented], tgt: &[Oriented], index: &Index, transform: &Transform, gate_mm: f32, view: Option<Vec3>) -> FineMatch {
+    fine_match_both(src, tgt, index, transform, gate_mm, view).1
+}
+
+/// [`fine_match`] and [`fine_match_grazing`] from one pass over the pairs: (plain, grazing-aware).
+pub fn fine_match_both(src: &[Oriented], tgt: &[Oriented], index: &Index, transform: &Transform, gate_mm: f32, view: Option<Vec3>) -> (FineMatch, FineMatch) {
     let m = transform.to_mat4();
     let gate_sq = gate_mm * gate_mm;
-    let mut residuals: Vec<f32> = src
+    // (residual, tolerance factor of the pair)
+    let pairs: Vec<(f32, f32)> = src
         .par_iter()
         .filter_map(|&(p, n)| {
             let pw = m.transform_point3(p);
             let nw = transform.rotation * n;
             let (d, i) = index.nearest(pw)?;
             let (q, nt) = tgt[i];
-            (d <= gate_sq && nw.dot(nt) > 0.5).then(|| nt.dot(pw - q).abs())
+            (d <= gate_sq && nw.dot(nt) > 0.5).then(|| {
+                let factor = view.map_or(1.0, |v| 1.0 / nt.dot(v).abs().max(1.0 / GRAZING_FACTOR_MAX));
+                (nt.dot(pw - q).abs(), factor)
+            })
         })
         .collect();
-    if residuals.is_empty() {
-        return FineMatch::NONE;
+    if pairs.is_empty() {
+        return (FineMatch::NONE, FineMatch::NONE);
     }
+    let mut residuals: Vec<f32> = pairs.iter().map(|p| p.0).collect();
     residuals.sort_by(f32::total_cmp);
     let noise = 1.4826 * residuals[residuals.len() / 2];
-    let beyond = |tolerance: f32| (residuals.len() - residuals.partition_point(|&r| r <= tolerance)) as f32 / residuals.len() as f32;
-    let ladder = FINE_LADDER_MM.map(beyond);
-    FineMatch { pairs: residuals.len(), noise_mm: noise, ladder, ..FineMatch::NONE }.at(FINE_FLOOR_MM.max(FINE_NOISE_FACTOR * noise))
+    let n = pairs.len() as f32;
+    let plain = FINE_LADDER_MM.map(|t| (residuals.len() - residuals.partition_point(|&r| r <= t)) as f32 / n);
+    let grazing = FINE_LADDER_MM.map(|t| pairs.iter().filter(|&&(r, factor)| r > t * factor).count() as f32 / n);
+    let tolerance = FINE_FLOOR_MM.max(FINE_NOISE_FACTOR * noise);
+    let make = |ladder| FineMatch { pairs: pairs.len(), noise_mm: noise, ladder, ..FineMatch::NONE }.at(tolerance);
+    (make(plain), make(grazing))
 }
 
 /// Median, interquartile range and piercing fraction of the shell offsets (sorted in place);
@@ -558,6 +596,50 @@ mod tests {
     use crate::synthetic::{self, SHELL_AXES};
     use crate::{rigid, Plane};
     use glam::Quat;
+
+    /// A 40 x 40 mm face (normal +z, exact) and a 40 x 4 mm wall (normal +x) on a 1 mm grid, and the
+    /// same moved by `wall_shift` mm along x on the wall only.
+    fn face_and_wall(wall_shift: f32) -> (Vec<Oriented>, Vec<Oriented>) {
+        let mut target: Vec<Oriented> = Vec::new();
+        let mut source: Vec<Oriented> = Vec::new();
+        for i in 0..40 {
+            for j in 0..40 {
+                let p = Vec3::new(i as f32, j as f32, 0.0);
+                target.push((p, Vec3::Z));
+                source.push((p, Vec3::Z));
+            }
+            for z in 0..4 {
+                target.push((Vec3::new(40.0, i as f32, -(z as f32)), Vec3::X));
+                source.push((Vec3::new(40.0 + wall_shift, i as f32, -(z as f32)), Vec3::X));
+            }
+        }
+        (source, target)
+    }
+
+    #[test]
+    fn a_wall_seen_at_a_grazing_angle_is_judged_at_a_looser_tolerance_than_a_face() {
+        let (source, target) = face_and_wall(0.15);
+        let index = Index::new(target.iter().map(|p| p.0).collect());
+        let plain = fine_match(&source, &target, &index, &Transform::default(), 1.5);
+        let view = dominant_direction(&target);
+        assert!(view.is_some_and(|v| v.dot(Vec3::Z).abs() > 0.99), "{view:?}");
+        let grazing = fine_match_grazing(&source, &target, &index, &Transform::default(), 1.5, view);
+        // The faces agree exactly, the wall is 0.15 mm off: 160 of 1760 pairs. Beyond the 0.1 mm
+        // tolerance of the plain match, within the doubled one for a wall along the view.
+        assert!(plain.conflict > 0.08 && plain.conflict < 0.1, "{plain:?}");
+        assert!(grazing.conflict < 0.001, "{grazing:?}");
+        // The same wall 0.3 mm off is a conflict either way, and so are faces that disagree.
+        let (source, target) = face_and_wall(0.3);
+        let index = Index::new(target.iter().map(|p| p.0).collect());
+        let grazing = fine_match_grazing(&source, &target, &index, &Transform::default(), 1.5, view);
+        assert!(grazing.conflict > 0.08, "{grazing:?}");
+        // Faces 0.15 mm off over a tenth of the area keep the strict tolerance.
+        let lifted: Vec<Oriented> = source.iter().map(|&(p, n)| (if n == Vec3::Z && p.x < 4.0 { p + Vec3::Z * 0.15 } else { p }, n)).collect();
+        let (_, target) = face_and_wall(0.0);
+        let index = Index::new(target.iter().map(|p| p.0).collect());
+        let grazing = fine_match_grazing(&lifted, &target, &index, &Transform::default(), 1.5, view);
+        assert!(grazing.conflict > 0.08, "faces keep the strict tolerance: {grazing:?}");
+    }
 
     const WALL: f32 = 3.0;
 

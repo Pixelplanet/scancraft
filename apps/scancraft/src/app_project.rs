@@ -761,11 +761,13 @@ impl ScanCraftApp {
         let poses: Vec<(u32, Transform)> = outcome.moved().filter_map(|p| p.pose.map(|t| (p.id, t))).collect();
         let placed = poses.len();
         let unconnected: Vec<String> = outcome.unconnected().map(|p| self.pass_name(p.id)).collect();
-        let worst = outcome.moved().filter_map(|p| p.quality).map(|q| q.verdict()).max_by_key(|v| match v {
+        // An ambiguous placement is never Good, so it never makes the result a Success.
+        let worst = outcome.moved().filter_map(|p| p.shown_verdict()).max_by_key(|v| match v {
             scancraft_align::Verdict::Good => 0,
             scancraft_align::Verdict::Fair => 1,
             scancraft_align::Verdict::Poor => 2,
         });
+        let ambiguous: Vec<String> = outcome.ambiguous().map(|p| self.pass_name(p.id)).collect();
         let seconds = outcome.seconds;
         if placed == 0 {
             self.say(Tone::Error, format!("Align All found no pass it could place ({:.0} s) · try point pairs", seconds));
@@ -779,9 +781,42 @@ impl ScanCraftApp {
         if !unconnected.is_empty() {
             message.push_str(&format!(" · could not place {}", unconnected.join(", ")));
         }
+        if !ambiguous.is_empty() {
+            message.push_str(&format!(" · another placement fits almost as well for {}", ambiguous.join(", ")));
+        }
         message.push_str(" · check the report, then Accept");
-        let tone = if unconnected.is_empty() && worst == Some(scancraft_align::Verdict::Good) { Tone::Success } else { Tone::Warning };
+        let tone = if unconnected.is_empty() && ambiguous.is_empty() && worst == Some(scancraft_align::Verdict::Good) { Tone::Success } else { Tone::Warning };
         self.say(tone, message);
+    }
+
+    /// Shows the other placement of pass `id` in the Align All proposal: its rival when the best
+    /// is shown, the best again after it. The passes that hang from it move with it; Accept takes
+    /// what is shown. Nothing happens for a pass without a rival.
+    pub fn switch_align_all_placement(&mut self, id: u32) {
+        let Some(mut preview) = self.poses_preview.take() else { return };
+        let Proposal::AlignAll(outcome) = &mut preview.proposal else {
+            self.poses_preview = Some(preview);
+            return;
+        };
+        let Some(moved) = outcome.switch(id) else {
+            self.poses_preview = Some(preview);
+            return;
+        };
+        let rival = outcome.placements.iter().find(|p| p.id == id).and_then(|p| p.rival);
+        let followers: Vec<String> = moved.iter().filter(|(m, _)| *m != id).map(|(m, _)| self.pass_name(*m)).collect();
+        for (pid, layer) in self.preview_layers(&moved) {
+            match preview.layers.iter_mut().find(|(l, _)| *l == pid) {
+                Some(entry) => entry.1 = layer,
+                None => preview.layers.push((pid, layer)),
+            }
+        }
+        self.poses_preview = Some(preview);
+        let name = self.pass_name(id);
+        let follows = if followers.is_empty() { String::new() } else { format!(" · {} follow{} it", followers.join(", "), if followers.len() == 1 { "s" } else { "" }) };
+        match rival {
+            Some(r) if r.chosen => self.say(Tone::Warning, format!("{name}: placement 2 of 2 · an alternative ({:.0} %), not a confident result{follows} · check it, then Accept", r.ratio * 100.0)),
+            _ => self.say(Tone::Warning, format!("{name}: the best placement again, placement 1 of 2{follows} · check it, then Accept")),
+        }
     }
 
     /// Accepts the proposed Align All or Refine All placements (undoable).
@@ -794,7 +829,7 @@ impl ScanCraftApp {
         let (label, placements): (&str, Vec<(u32, Transform, AlignState)>) = match &preview.proposal {
             Proposal::AlignAll(o) => (
                 "Align All",
-                o.moved().filter_map(|p| p.pose.map(|t| (p.id, t, AlignState::Aligned { method: AlignMethod::AllPasses, quality: p.quality }))).collect(),
+                o.moved().filter_map(|p| p.pose.map(|t| (p.id, t, AlignState::Aligned { method: AlignMethod::AllPasses, quality: if p.moved_from_measured() { None } else { p.quality } }))).collect(),
             ),
             Proposal::Refine(r) => (
                 "Refine All",
@@ -807,6 +842,10 @@ impl ScanCraftApp {
                     .collect(),
             ),
         };
+        let ambiguous: Vec<String> = match &preview.proposal {
+            Proposal::AlignAll(o) => o.ambiguous().map(|p| self.pass_name(p.id)).collect(),
+            Proposal::Refine(_) => Vec::new(),
+        };
         self.record(self.snapshot(label));
         let n = placements.len();
         for (id, pose, state) in placements {
@@ -818,6 +857,7 @@ impl ScanCraftApp {
         match (&preview.proposal, next) {
             (Proposal::Refine(_), _) => self.say(Tone::Success, format!("Refined {n} pass{}. Next: Merge", if n == 1 { "" } else { "es" })),
             (_, Some(name)) => self.say(Tone::Warning, format!("Placed {n} pass{}; {name} is still not aligned (try point pairs)", if n == 1 { "" } else { "es" })),
+            (_, None) if !ambiguous.is_empty() => self.say(Tone::Warning, format!("Placed {n} pass{}; another placement fits almost as well for {} · check them before Merge", if n == 1 { "" } else { "es" }, ambiguous.join(", "))),
             (_, None) => self.say(Tone::Success, format!("Placed {n} pass{}. Next: Merge", if n == 1 { "" } else { "es" })),
         }
     }

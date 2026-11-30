@@ -7,7 +7,8 @@
 //!   `select:<pass>`, `selectnode:<merged|mesh|device>`, `start`, `stop`, `same`, `moved`,
 //!   `align`, `alignall`, `altnext` (the next placement of the open Align Pass proposal, after the
 //!   last the best again), `alt:<n>` (placement n: 0 = the best, 1.. the alternatives; no-op when
-//!   the proposal offers none; wraps round), `accept` (the open proposal, with the placement shown: one pass,
+//!   the proposal offers none; wraps round), `allswitch:<pass id>` (the other placement of a pass in
+//!   the open Align All proposal, its rival or the best again; no-op without a rival), `accept` (the open proposal, with the placement shown: one pass,
 //!   Align All, Refine All or Auto Orient), `pairs`, `refine`, `isolate`, `keep`, `merge`, `save:<dir>`,
 //!   `import:<scan file>`, `autoorient`, `rejectorient`, `datumkind:<plane|axis|point>`,
 //!   `datumonto:<plane|axis>:<xy|yz|zx|x|y|z>`, `datumflip:<plane|axis>` (toggles),
@@ -320,6 +321,11 @@ impl Script {
             }
             "alignall" => app.align_all(),
             "altnext" => app.next_placement(),
+            "allswitch" => {
+                if let Ok(id) = arg.parse() {
+                    app.switch_align_all_placement(id);
+                }
+            }
             "alt" => {
                 if let Ok(n) = arg.parse::<usize>() {
                     app.show_placement(n);

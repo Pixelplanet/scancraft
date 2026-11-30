@@ -40,6 +40,16 @@ pub fn placement_verdict(quality: &Quality, check: Option<&AlignCheck>, index: u
     }
 }
 
+/// The verdict shown for a pass that Align All placed: its own, but never Good when it was placed
+/// through an ambiguous pair (another placement fits almost as well, so it is a guess; the rule of
+/// [`checked_verdict`], which has no [`AlignCheck`] to read here).
+pub fn placed_verdict(quality: &Quality, ambiguous: bool) -> Verdict {
+    match quality.verdict() {
+        Verdict::Good if ambiguous => Verdict::Fair,
+        v => v,
+    }
+}
+
 /// Most placements the preview offers to step through.
 pub const MAX_PLACEMENTS: usize = 8;
 
@@ -304,6 +314,27 @@ pub struct EdgeReport {
     pub verdict: Option<Verdict>,
     /// Aligning the pair the other way round, against the result.
     pub agreement: Option<Agreement>,
+    /// Another placement of the pair fits almost as well: the pair's own, or for a composed pair
+    /// the strongest on the way.
+    pub ambiguity: Option<PairAmbiguity>,
+}
+
+/// How ambiguous a pair, or the placement of a pass, is.
+#[derive(Debug, Clone, Copy)]
+pub struct PairAmbiguity {
+    /// The rival's score over the best placement's (0.7 and up is ambiguous).
+    pub ratio: f32,
+    /// How far the rival lies from the placement (`None` for a composed pair).
+    pub agreement: Option<Agreement>,
+    /// The pair (pass ids) the rival belongs to: for a placement, the pair it was placed through.
+    pub pair: (u32, u32),
+}
+
+impl EdgeReport {
+    /// The verdict to show: never Good for an ambiguous pair.
+    pub fn shown_verdict(&self) -> Option<Verdict> {
+        self.verdict.map(|v| if v == Verdict::Good && self.ambiguity.is_some() { Verdict::Fair } else { v })
+    }
 }
 
 /// Where Align All puts one pass.
@@ -317,6 +348,42 @@ pub struct Placement {
     /// The pass it was placed from.
     pub parent: Option<u32>,
     pub reference: bool,
+    /// The pass was placed through a pair with a rival (its own pair with the parent, or one
+    /// further up the tree): its place is a guess between them, however well it fits.
+    pub ambiguity: Option<PairAmbiguity>,
+    /// Where the graph (and the joint refinement) put the pass; `pose` differs once a rival
+    /// placement is shown for it or a pass it hangs from.
+    pub measured_pose: Option<Transform>,
+    /// The strongest rival of the pass's own pair with its parent (`None` when that pair is clear,
+    /// or the ambiguity comes from further up the tree).
+    pub rival: Option<Rival>,
+}
+
+/// The rival placement of a pass against its parent, to step to ([`AlignAllOutcome::switch`]).
+#[derive(Debug, Clone, Copy)]
+pub struct Rival {
+    /// parent <- pass, as the rival has it.
+    pub relative: Transform,
+    /// The rival's score over the best placement's.
+    pub ratio: f32,
+    /// The rival is shown instead of the best placement.
+    pub chosen: bool,
+}
+
+impl Placement {
+    /// The verdict to show for the pass: its quality's, never Good when it is ambiguous.
+    pub fn shown_verdict(&self) -> Option<Verdict> {
+        if self.moved_from_measured() {
+            return None;
+        }
+        self.quality.map(|q| placed_verdict(&q, self.ambiguity.is_some()))
+    }
+
+    /// A rival placement of this pass or of a pass it hangs from is shown: nothing measured the
+    /// pass where it is now.
+    pub fn moved_from_measured(&self) -> bool {
+        self.pose != self.measured_pose
+    }
 }
 
 /// The result of Align All, to preview before it is accepted.
@@ -346,6 +413,64 @@ impl AlignAllOutcome {
     pub fn unconnected(&self) -> impl Iterator<Item = &Placement> {
         self.placements.iter().filter(|p| p.pose.is_none())
     }
+
+    /// Shows the other placement of pass `id` against its parent: the rival when the best is
+    /// shown, the best again after it. The pass and every pass that hangs from it move together;
+    /// the rest keep their places. A pass that moved is no longer measured (`quality` is stale and
+    /// the verdict is withheld, see [`Placement::shown_verdict`]). Returns the passes that moved
+    /// with their new poses, or `None` when `id` has no rival.
+    pub fn switch(&mut self, id: u32) -> Option<Vec<(u32, Transform)>> {
+        let at = self.placements.iter().position(|p| p.id == id && p.rival.is_some() && p.measured_pose.is_some() && p.parent.is_some())?;
+        if let Some(r) = self.placements[at].rival.as_mut() {
+            r.chosen = !r.chosen;
+        }
+        let before: Vec<Option<Transform>> = self.placements.iter().map(|p| p.pose).collect();
+        self.reposition();
+        let moved: Vec<(u32, Transform)> = self.placements.iter().zip(&before).filter_map(|(p, old)| (p.pose != *old).then(|| p.pose.map(|t| (p.id, t))).flatten()).collect();
+        Some(moved)
+    }
+
+    /// The poses from the measured ones and the placements shown: a pass with its rival shown is
+    /// its parent's pose composed with the rival's, every other pass keeps its measured pose
+    /// relative to its parent.
+    fn reposition(&mut self) {
+        let n = self.placements.len();
+        let parents: Vec<Option<usize>> = self.placements.iter().map(|p| p.parent.and_then(|id| self.placements.iter().position(|q| q.id == id))).collect();
+        // Parents first: by depth in the tree.
+        let depth = |mut k: usize| {
+            let mut d = 0;
+            while let Some(parent) = parents[k] {
+                k = parent;
+                d += 1;
+                if d > n {
+                    break;
+                }
+            }
+            d
+        };
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_by_key(|&k| depth(k));
+        // A pass has moved when its own rival is shown or a pass it hangs from has moved.
+        let mut moved = vec![false; n];
+        for k in order {
+            let (Some(measured), Some(parent)) = (self.placements[k].measured_pose, parents[k]) else { continue };
+            let (Some(parent_measured), Some(parent_pose)) = (self.placements[parent].measured_pose, self.placements[parent].pose) else { continue };
+            let own = self.placements[k].rival.filter(|r| r.chosen);
+            moved[k] = own.is_some() || moved[parent];
+            let pose = match own {
+                Some(r) => compose(&parent_pose, &r.relative),
+                // As measured relative to the parent, carried along if the parent moved.
+                None if moved[parent] => compose(&parent_pose, &compose(&parent_measured.inverse(), &measured)),
+                None => measured,
+            };
+            self.placements[k].pose = Some(pose);
+        }
+    }
+
+    /// Placed passes whose place is a guess between rivals.
+    pub fn ambiguous(&self) -> impl Iterator<Item = &Placement> {
+        self.moved().filter(|p| p.ambiguity.is_some())
+    }
 }
 
 /// Aligns all passes at once: every pair measured, a spanning tree from the reference, missing
@@ -359,7 +484,7 @@ pub fn align_all_passes(inputs: &[PassInput], config: &GraphConfig) -> AlignAllO
     let t0 = std::time::Instant::now();
     let Some(reference) = inputs.iter().position(|p| p.reference) else {
         log::warn!("align all: the reference pass is not among the {} inputs", inputs.len());
-        let placements = inputs.iter().map(|p| Placement { id: p.id, pose: None, quality: None, parent: None, reference: false }).collect();
+        let placements = inputs.iter().map(|p| Placement { id: p.id, pose: None, quality: None, parent: None, reference: false, ambiguity: None, measured_pose: None, rival: None }).collect();
         return AlignAllOutcome { placements, edges: Vec::new(), refine: None, seconds: t0.elapsed().as_secs_f32() };
     };
     let clouds: Vec<PassCloud> = inputs.iter().map(|p| p.cloud.clone()).collect();
@@ -399,6 +524,18 @@ pub fn align_all_passes(inputs: &[PassInput], config: &GraphConfig) -> AlignAllO
             quality: qualities.iter().find(|(q, _)| *q == p.id).map(|(_, q)| *q),
             parent: graph.parents[k].map(id),
             reference: k == reference,
+            ambiguity: graph.ambiguous[k].map(|a| {
+                let e = &graph.edges[a.edge];
+                PairAmbiguity { ratio: a.ratio, agreement: e.ambiguity.map(|x| x.agreement), pair: (id(e.from), id(e.to)) }
+            }),
+            measured_pose: poses[k],
+            // The rival of the pass's own pair with its parent, as parent <- pass.
+            rival: graph.parents[k].and_then(|parent| {
+                let e = graph.edges.iter().find(|e| e.joins(k, parent) && e.state == EdgeState::Tree)?;
+                let a = e.ambiguity?;
+                let rival = a.rival.alignment.transform;
+                Some(Rival { relative: if e.from == k { rival } else { rival.inverse() }, ratio: a.ratio, chosen: false })
+            }),
         })
         .collect();
     let mut edges: Vec<EdgeReport> = graph
@@ -412,12 +549,17 @@ pub fn align_all_passes(inputs: &[PassInput], config: &GraphConfig) -> AlignAllO
                 EdgeState::Rejected(r) => EdgeKind::Rejected(rejection_label(r)),
             };
             let found = e.transform.is_some();
-            EdgeReport { from: id(e.from), to: id(e.to), kind, quality: found.then_some(e.quality), verdict: found.then_some(e.verdict), agreement: e.agreement }
+            let ambiguity = e.ambiguity.map(|a| PairAmbiguity { ratio: a.ratio, agreement: Some(a.agreement), pair: (id(e.from), id(e.to)) });
+            EdgeReport { from: id(e.from), to: id(e.to), kind, quality: found.then_some(e.quality), verdict: found.then_some(e.verdict), agreement: e.agreement, ambiguity }
         })
         .collect();
     for c in &graph.composed {
         let via = c.path.iter().map(|&k| id(k)).collect();
-        let report = EdgeReport { from: id(c.from), to: id(c.to), kind: EdgeKind::Composed { via }, quality: c.quality, verdict: c.quality.map(|q| q.verdict()), agreement: None };
+        let ambiguity = c.ambiguity.map(|a| {
+            let e = &graph.edges[a.edge];
+            PairAmbiguity { ratio: a.ratio, agreement: None, pair: (id(e.from), id(e.to)) }
+        });
+        let report = EdgeReport { from: id(c.from), to: id(c.to), kind: EdgeKind::Composed { via }, quality: c.quality, verdict: c.quality.map(|q| q.verdict()), agreement: None, ambiguity };
         // A composed pair replaces the report of its rejected direct measurement.
         match edges.iter_mut().find(|e| (e.from, e.to) == (report.from, report.to) || (e.from, e.to) == (report.to, report.from)) {
             Some(e) if matches!(e.kind, EdgeKind::Rejected(_)) => {

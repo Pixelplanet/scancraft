@@ -280,18 +280,19 @@ fn transform_csv(t: &Transform) -> String {
 
 /// `edges.csv`: measured pairs (with their state in the graph) and composed pairs.
 fn edges_csv(scans: &[Scan], graph: &GraphResult) -> String {
-    let mut s = format!("kind,from,to,state,verdict,score,consistent,agree_rot_deg,agree_offset_mm,path,{QUALITY_HEAD},{}\n", QUALITY_HEAD.split(',').map(|h| format!("rev_{h}")).collect::<Vec<_>>().join(","));
+    let mut s = format!("kind,from,to,state,verdict,score,consistent,ambiguity_ratio,agree_rot_deg,agree_offset_mm,path,{QUALITY_HEAD},{}\n", QUALITY_HEAD.split(',').map(|h| format!("rev_{h}")).collect::<Vec<_>>().join(","));
     for e in &graph.edges {
         let (rot, off) = e.agreement.map_or((String::new(), String::new()), |a| (format!("{:.3}", a.rotation_deg), format!("{:.3}", a.offset_mm)));
         let _ = writeln!(
             s,
-            "measured,{},{},{:?},{},{:.4},{},{rot},{off},,{},{}",
+            "measured,{},{},{:?},{},{:.4},{},{},{rot},{off},,{},{}",
             scans[e.from].name,
             scans[e.to].name,
             e.state,
             e.verdict.label(),
             e.score,
             e.consistent,
+            e.ambiguity.map_or(String::new(), |a| format!("{:.3}", a.ratio)),
             quality_csv(&e.quality),
             quality_csv(&e.reverse)
         );
@@ -299,19 +300,22 @@ fn edges_csv(scans: &[Scan], graph: &GraphResult) -> String {
     for c in &graph.composed {
         let path: Vec<&str> = c.path.iter().map(|&k| scans[k].name.as_str()).collect();
         let q = c.quality.map_or(",".repeat(QUALITY_HEAD.matches(',').count()), |q| quality_csv(&q));
-        let _ = writeln!(s, "composed,{},{},composed,,,,,,{},{q},", scans[c.from].name, scans[c.to].name, path.join(" "));
+        let amb = c.ambiguity.map_or(String::new(), |a| format!("{:.3}", a.ratio));
+        let _ = writeln!(s, "composed,{},{},composed,,,,{amb},,,{},{q},", scans[c.from].name, scans[c.to].name, path.join(" "));
     }
     s
 }
 
 /// `transforms.csv`: reference <- scan from the graph and as used.
 fn transforms_csv(scans: &[Scan], outcome: &Outcome) -> String {
-    let mut s = String::from("scan,file,points,stage,qx,qy,qz,qw,tx,ty,tz,m00,m01,m02,m03,m10,m11,m12,m13,m20,m21,m22,m23,m30,m31,m32,m33\n");
+    let mut s = String::from("scan,file,points,stage,ambiguity_ratio,qx,qy,qz,qw,tx,ty,tz,m00,m01,m02,m03,m10,m11,m12,m13,m20,m21,m22,m23,m30,m31,m32,m33\n");
     for (stage, poses) in [("graph", &outcome.graph_poses), ("final", &outcome.poses)] {
         for (k, scan) in scans.iter().enumerate() {
             let file = scan.path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
             let t = poses[k].map_or(String::new(), |t| transform_csv(&t));
-            let _ = writeln!(s, "{},{file},{},{stage},{t}", scan.name, scan.pass.points.len());
+            // A pass placed through an ambiguous edge of the graph inherits the flag.
+            let amb = if stage == "graph" { outcome.graph.ambiguous[k].map_or(String::new(), |a| format!("{:.3}", a.ratio)) } else { String::new() };
+            let _ = writeln!(s, "{},{file},{},{stage},{amb},{t}", scan.name, scan.pass.points.len());
         }
     }
     s
@@ -345,7 +349,8 @@ pub fn report(scans: &[Scan], outcome: &Outcome, options: &Options, truth: Optio
     let g = &outcome.graph;
     let _ = writeln!(s, "\nalign_all, reference {}: {:.1} s", name(g.reference), outcome.align_s);
     for e in &g.edges {
-        let _ = writeln!(s, "edge {}->{}: {:?}, {}, score {:.4}, consistent {}, agreement {:?}", name(e.from), name(e.to), e.state, e.verdict.label(), e.score, e.consistent, e.agreement);
+        let amb = e.ambiguity.map_or(String::new(), |a| format!(", AMBIGUOUS (rival {:.0} % as good, {:.1} deg / {:.1} mm away)", a.ratio * 100.0, a.agreement.rotation_deg, a.agreement.offset_mm));
+        let _ = writeln!(s, "edge {}->{}: {:?}, {}, score {:.4}, consistent {}, agreement {:?}{amb}", name(e.from), name(e.to), e.state, e.verdict.label(), e.score, e.consistent, e.agreement);
         let _ = writeln!(s, "    forward: {}", quality_text(&e.quality));
         let _ = writeln!(s, "    reverse: {}", quality_text(&e.reverse));
     }
@@ -356,6 +361,12 @@ pub fn report(scans: &[Scan], outcome: &Outcome, options: &Options, truth: Optio
     for c in &g.cycles {
         let path: Vec<&str> = c.passes.iter().map(|&k| name(k)).collect();
         let _ = writeln!(s, "cycle {}: {:.2} deg / {:.2} mm, closed {}", path.join("-"), c.residual.rotation_deg, c.residual.offset_mm, c.closed);
+    }
+    for (k, a) in g.ambiguous.iter().enumerate() {
+        if let Some(a) = a {
+            let e = &g.edges[a.edge];
+            let _ = writeln!(s, "pass {} is ambiguous: placed through edge {}->{} ({:.0} %)", name(k), name(e.from), name(e.to), a.ratio * 100.0);
+        }
     }
     if !g.unconnected.is_empty() {
         let names: Vec<&str> = g.unconnected.iter().map(|&k| name(k)).collect();

@@ -4302,6 +4302,117 @@ mod tests {
         assert_eq!(app.passes[1].meta.transform.translation, shown.translation);
     }
 
+    /// The two halves of a bare plate (nothing tells the half-turned placement from the right
+    /// one) as passes 1 (reference) and 2 (not aligned), in the order Align All needs.
+    fn app_with_two_bare_plate_halves() -> ScanCraftApp {
+        let mut app = app();
+        let own = scancraft_align::rigid(glam::Quat::from_rotation_z(70f32.to_radians()), Vec3::new(12.0, -30.0, 0.0));
+        let m = own.to_mat4();
+        let points = |v: Vec<(Vec3, Vec3)>| -> Vec<Point3D> { v.into_iter().map(|(p, n)| Point3D::new(p.to_array()).with_normal(n.to_array())).collect() };
+        add_fixed_pass(&mut app, 1, points(bare_plate(|x| x <= 20.0, 3)), Transform::default());
+        add_fixed_pass(&mut app, 2, points(bare_plate(|x| x >= -20.0, 4).into_iter().map(|(p, n)| (m.transform_point3(p), own.rotation * n)).collect()), Transform::default());
+        app.passes[1].meta.alignment = AlignState::Unaligned;
+        app.settings.whole_scene = true;
+        app
+    }
+
+    #[test]
+    fn align_all_of_two_halves_of_a_bare_plate_flags_the_pass_steps_to_its_rival_and_accept_takes_it() {
+        let mut app = app_with_two_bare_plate_halves();
+        app.align_all();
+        wait_for_jobs(&mut app, Duration::from_secs(120));
+        let preview = app.poses_preview.as_ref().unwrap_or_else(|| panic!("no proposal: {}", app.status));
+        let crate::app::Proposal::AlignAll(outcome) = &preview.proposal else { panic!("not an Align All proposal") };
+        let moved: Vec<_> = outcome.moved().collect();
+        assert_eq!(moved.len(), 1, "pass 2 is placed at all: {} / {:?}", app.status, outcome.edges);
+        let p = moved[0];
+        let a = p.ambiguity.unwrap_or_else(|| panic!("the placed pass is flagged: {p:?} / {:?}", outcome.edges));
+        assert!(a.ratio >= 0.7 && a.pair == (1, 2), "{a:?}");
+        // The pair carries it too, and neither shows as Good.
+        let pair = outcome.edges.iter().find(|e| e.ambiguity.is_some()).expect("the pair is flagged");
+        assert_ne!(pair.shown_verdict(), Some(Verdict::Good));
+        eprintln!("raw verdict {:?}, shown {:?}, status: {}", p.quality.map(|q| q.verdict()), p.shown_verdict(), app.status);
+        assert_ne!(p.shown_verdict(), Some(Verdict::Good), "{:?}", p.quality);
+        assert_ne!(app.tone, Tone::Success, "{}", app.status);
+        assert!(app.status.contains("another placement fits almost as well"), "{}", app.status);
+        // The pair's rival can be stepped to: the pass moves, nothing measured it there, Accept takes it.
+        let measured = p.pose.unwrap();
+        assert!(p.rival.is_some(), "the flagged pair offers its rival: {p:?}");
+        let first_point = |app: &ScanCraftApp| app.poses_preview.as_ref().unwrap().layers.iter().find(|(id, _)| *id == 2).unwrap().1.cloud.points[0].position;
+        let shown_before = first_point(&app);
+        app.switch_align_all_placement(2);
+        let (rival_pose, ratio) = {
+            let crate::app::Proposal::AlignAll(o) = &app.poses_preview.as_ref().unwrap().proposal else { unreachable!() };
+            let p = o.moved().next().unwrap();
+            assert!(p.rival.unwrap().chosen && p.moved_from_measured() && p.shown_verdict().is_none());
+            (p.pose.unwrap(), p.rival.unwrap().ratio)
+        };
+        assert!(rival_pose.rotation.angle_between(measured.rotation) > 0.5 || (rival_pose.translation - measured.translation).length() > 2.0, "the rival is another placement");
+        assert_ne!(first_point(&app), shown_before, "the preview moved");
+        assert!(app.status.contains("placement 2 of 2") && app.status.contains(&format!("{:.0} %", ratio * 100.0)), "{}", app.status);
+        assert_eq!(app.tone, Tone::Warning);
+        // Accepting takes the placement shown and keeps the warning.
+        app.accept_poses();
+        assert!((app.passes[1].meta.transform.translation - rival_pose.translation).length() < 1e-4);
+        assert!(matches!(app.passes[1].meta.alignment, AlignState::Aligned { quality: None, .. }), "a pass at a rival placement keeps no quality that was measured elsewhere: {:?}", app.passes[1].meta.alignment);
+        assert_ne!(app.tone, Tone::Success, "{}", app.status);
+        assert!(app.status.contains("another placement fits almost as well for"), "{}", app.status);
+    }
+
+    /// A hand-made Align All proposal: pass 1 the reference, 2 placed from it with a rival
+    /// placement, 3 placed from 2, 4 from the reference, and 5 not connected.
+    fn outcome_with_a_rival() -> alignment::AlignAllOutcome {
+        let t = |x: f32, deg: f32| rt(glam::Quat::from_rotation_z(deg.to_radians()), Vec3::new(x, 0.0, 0.0));
+        let placement = |id: u32, pose: Option<Transform>, parent: Option<u32>, rival: Option<Transform>| alignment::Placement {
+            id,
+            pose,
+            quality: None,
+            parent,
+            reference: id == 1,
+            ambiguity: None,
+            measured_pose: pose,
+            rival: rival.map(|relative| alignment::Rival { relative, ratio: 0.9, chosen: false }),
+        };
+        alignment::AlignAllOutcome {
+            placements: vec![
+                placement(1, Some(Transform::default()), None, None),
+                placement(2, Some(t(10.0, 0.0)), Some(1), Some(t(40.0, 180.0))),
+                placement(3, Some(scancraft_align::compose(&t(10.0, 0.0), &t(0.0, 30.0))), Some(2), None),
+                placement(4, Some(t(-20.0, 90.0)), Some(1), None),
+                placement(5, None, None, None),
+            ],
+            edges: Vec::new(),
+            refine: None,
+            seconds: 0.0,
+        }
+    }
+
+    #[test]
+    fn switching_a_pass_to_its_rival_moves_the_passes_that_hang_from_it_and_switching_back_restores_them() {
+        let mut outcome = outcome_with_a_rival();
+        let before: Vec<Option<Transform>> = outcome.placements.iter().map(|p| p.pose).collect();
+        assert!(outcome.switch(4).is_none() && outcome.switch(1).is_none() && outcome.switch(5).is_none(), "no rival, nothing to switch");
+        assert_eq!(outcome.placements.iter().map(|p| p.pose).collect::<Vec<_>>(), before);
+        let moved = outcome.switch(2).expect("pass 2 has a rival");
+        assert_eq!(moved.iter().map(|m| m.0).collect::<Vec<_>>(), vec![2, 3], "pass 2 and the pass that hangs from it, not the reference or pass 4");
+        let (p2, p3) = (outcome.placements[1].clone(), outcome.placements[2].clone());
+        // Pass 2 is at its parent's pose composed with the rival; pass 3 keeps its place relative to pass 2.
+        let rival = scancraft_align::compose(&Transform::default(), &rt(glam::Quat::from_rotation_z(std::f32::consts::PI), Vec3::new(40.0, 0.0, 0.0)));
+        assert!((p2.pose.unwrap().translation - rival.translation).length() < 1e-4);
+        let rel_before = scancraft_align::compose(&before[1].unwrap().inverse(), &before[2].unwrap());
+        let rel_after = scancraft_align::compose(&p2.pose.unwrap().inverse(), &p3.pose.unwrap());
+        assert!((rel_before.translation - rel_after.translation).length() < 1e-4 && rel_before.rotation.angle_between(rel_after.rotation) < 1e-4);
+        assert_eq!(outcome.placements[0].pose, before[0]);
+        assert_eq!(outcome.placements[3].pose, before[3]);
+        assert!(p2.moved_from_measured() && p3.moved_from_measured() && !outcome.placements[3].moved_from_measured());
+        assert!(p2.shown_verdict().is_none(), "nothing measured the pass where it is now");
+        // Back to the best: exactly the measured poses.
+        let back = outcome.switch(2).expect("again");
+        assert_eq!(back.iter().map(|m| m.0).collect::<Vec<_>>(), vec![2, 3]);
+        assert_eq!(outcome.placements.iter().map(|p| p.pose).collect::<Vec<_>>(), before);
+        assert!(outcome.placements.iter().all(|p| !p.moved_from_measured()));
+    }
+
     #[test]
     fn a_metres_scan_with_a_broken_marker_file_still_says_it_has_no_markers() {
         let dir = temp_dir("metres-broken-mkf");

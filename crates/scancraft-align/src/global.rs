@@ -12,7 +12,7 @@ use scancraft_slam::point_to_plane::{align, PlaneTarget};
 
 use crate::cloud::{downsample, downsample_to, extent, Index, Rng};
 use crate::features::{correspondences, fpfh};
-use crate::quality::{evaluate_sampled, fine_match, FineMatch, QualityConfig};
+use crate::quality::{dominant_direction, evaluate_sampled, fine_match_both, FineMatch, QualityConfig};
 use crate::symmetry::{alternates, Symmetry};
 use crate::{rigid, Agreement, AlignError, Alignment, Oriented, PassCloud, Quality, Verdict};
 
@@ -146,6 +146,11 @@ impl Default for RobustConfig {
     }
 }
 
+/// [`Candidate::agrees_in_detail`]: at least this many overlapping sample pairs...
+const CLEAN_MIN_PAIRS: usize = 1000;
+/// ...of which at most this share is in conflict.
+const CLEAN_MAX_CONFLICT: f32 = 0.02;
+
 /// One result of [`align_robust`].
 #[derive(Debug, Clone, Copy)]
 pub struct Candidate {
@@ -161,6 +166,10 @@ pub struct Candidate {
     pub fine: FineMatch,
     /// The same, target moved onto the source by the inverse.
     pub reverse_fine: FineMatch,
+    /// [`Candidate::fine`] judged at the grazing-aware tolerance ([`crate::quality::fine_match_grazing`]).
+    pub fine_grazing: FineMatch,
+    /// The same, target moved onto the source by the inverse.
+    pub reverse_fine_grazing: FineMatch,
     /// Proposed as a symmetric alternative of the best result instead of found by features.
     pub symmetry: Option<Symmetry>,
 }
@@ -172,6 +181,22 @@ impl Candidate {
     /// pass on bare surface of the other) ranks below one that overlaps less and agrees.
     pub fn score(&self) -> f32 {
         (self.alignment.quality.score().max(0.0) * self.reverse.score().max(0.0)).sqrt() * (self.fine.factor() * self.reverse_fine.factor()).sqrt()
+    }
+
+    /// [`Candidate::score`] with the fine match judged at the grazing-aware tolerance
+    /// ([`crate::quality::fine_match_grazing`]): walls seen at a grazing angle scatter more between
+    /// two scans, so they count as conflicts less readily. Used by the ambiguity test only; the
+    /// ranking stays on `score`.
+    pub fn score_grazing(&self) -> f32 {
+        (self.alignment.quality.score().max(0.0) * self.reverse.score().max(0.0)).sqrt() * (self.fine_grazing.factor() * self.reverse_fine_grazing.factor()).sqrt()
+    }
+
+    /// The placement agrees with the other pass in fine detail over a large part of both, without
+    /// conflicts (judged at the grazing-aware tolerance): the stickers, screws and ribs that both
+    /// passes saw lie on each other. Nothing else can then be a rival that the stickers do not
+    /// rule out.
+    pub fn agrees_in_detail(&self) -> bool {
+        [&self.fine_grazing, &self.reverse_fine_grazing].iter().all(|f| f.pairs >= CLEAN_MIN_PAIRS && f.conflict <= CLEAN_MAX_CONFLICT)
     }
 
     /// The forward verdict, Poor when the reverse view contradicts the data.
@@ -230,6 +255,20 @@ impl RobustAlignment {
     }
 }
 
+/// How strong a rival `c` is against the `best` result: its score over the best one's, and when
+/// the best result's fine detail does not agree with the other pass (so that nothing rules the
+/// rival out), also its [`Candidate::score_grazing`] over the best's (at most 1). A plate turned
+/// over onto its other face has only walls seen at a grazing angle in common with the other pass:
+/// the plain ranking holds their scatter against it, which is no reason to dismiss it as a rival.
+/// The ranking itself is not changed by this.
+pub fn rival_ratio(best: &Candidate, c: &Candidate) -> f32 {
+    let plain = c.score() / best.score().max(1e-6);
+    if best.agrees_in_detail() {
+        return plain;
+    }
+    plain.max((c.score_grazing() / best.score_grazing().max(1e-6)).min(1.0))
+}
+
 /// [`align_global`] for every feature grid of `config` in both directions (in parallel), every
 /// result scored on one shared fine grid both ways and ranked; reports whether the best result
 /// is also found the other way round.
@@ -272,14 +311,16 @@ pub fn align_robust(source: &PassCloud, target: &PassCloud, config: &RobustConfi
     let src_index = Index::new(src.iter().map(|p| p.0).collect());
     let tgt_index = Index::new(tgt.iter().map(|p| p.0).collect());
     let qconfig = QualityConfig::for_sample(grid.max(1.0));
+    // The direction each pass mostly faces: walls seen at a grazing angle scatter more.
+    let (src_view, tgt_view) = (dominant_direction(&src), dominant_direction(&tgt));
     let mut candidates: Vec<Candidate> = found
         .par_iter()
         .map(|&(voxel_mm, reversed, transform)| {
             let forward = evaluate_sampled(&src, &tgt, &tgt_index, source, target, &transform, qconfig);
             let reverse = evaluate_sampled(&tgt, &src, &src_index, target, source, &transform.inverse(), qconfig);
-            let fine = fine_match(&src, &tgt, &tgt_index, &transform, qconfig.gate_mm);
-            let reverse_fine = fine_match(&tgt, &src, &src_index, &transform.inverse(), qconfig.gate_mm);
-            Candidate { alignment: Alignment { transform, quality: forward }, reverse, voxel_mm, reversed, fine, reverse_fine, symmetry: None }
+            let (fine, fine_grazing) = fine_match_both(&src, &tgt, &tgt_index, &transform, qconfig.gate_mm, tgt_view);
+            let (reverse_fine, reverse_fine_grazing) = fine_match_both(&tgt, &src, &src_index, &transform.inverse(), qconfig.gate_mm, src_view);
+            Candidate { alignment: Alignment { transform, quality: forward }, reverse, voxel_mm, reversed, fine, reverse_fine, fine_grazing, reverse_fine_grazing, symmetry: None }
         })
         .collect();
     // One fine tolerance for all results of this pair (placements that fit worse than the best
@@ -291,6 +332,8 @@ pub fn align_robust(source: &PassCloud, target: &PassCloud, config: &RobustConfi
         for k in c.iter_mut() {
             k.fine = k.fine.at(tolerance);
             k.reverse_fine = k.reverse_fine.at(tolerance);
+            k.fine_grazing = k.fine_grazing.at(tolerance);
+            k.reverse_fine_grazing = k.reverse_fine_grazing.at(tolerance);
         }
         c.sort_by(|a, b| (b.verdict() != Verdict::Poor).cmp(&(a.verdict() != Verdict::Poor)).then(b.score().total_cmp(&a.score())));
     };
@@ -342,9 +385,9 @@ pub fn align_robust(source: &PassCloud, target: &PassCloud, config: &RobustConfi
         let evaluate = |transform: Transform, what: Symmetry, reversed: bool| -> Candidate {
             let forward = evaluate_sampled(&src, &tgt, &tgt_index, source, target, &transform, qconfig);
             let reverse = evaluate_sampled(&tgt, &src, &src_index, target, source, &transform.inverse(), qconfig);
-            let fine = fine_match(&src, &tgt, &tgt_index, &transform, qconfig.gate_mm);
-            let reverse_fine = fine_match(&tgt, &src, &src_index, &transform.inverse(), qconfig.gate_mm);
-            Candidate { alignment: Alignment { transform, quality: forward }, reverse, voxel_mm: grid, reversed, fine, reverse_fine, symmetry: Some(what) }
+            let (fine, fine_grazing) = fine_match_both(&src, &tgt, &tgt_index, &transform, qconfig.gate_mm, tgt_view);
+            let (reverse_fine, reverse_fine_grazing) = fine_match_both(&tgt, &src, &src_index, &transform.inverse(), qconfig.gate_mm, src_view);
+            Candidate { alignment: Alignment { transform, quality: forward }, reverse, voxel_mm: grid, reversed, fine, reverse_fine, fine_grazing, reverse_fine_grazing, symmetry: Some(what) }
         };
         // Alternatives that contradict the data are of no interest.
         let forward: Vec<Candidate> = refined.par_iter().map(|&(t, what)| evaluate(t, what, false)).filter(|c| c.verdict() != Verdict::Poor).collect();
@@ -384,7 +427,7 @@ pub fn align_robust(source: &PassCloud, target: &PassCloud, config: &RobustConfi
         candidates
             .iter()
             .filter(|c| c.verdict() != Verdict::Poor && !within(&agreement_with(c)))
-            .map(|c| (c, c.score() / best.score().max(1e-6)))
+            .map(|c| (c, rival_ratio(&best, c)))
             .filter(|(_, ratio)| *ratio >= config.ambiguity_ratio)
             .max_by(|a, b| a.1.total_cmp(&b.1))
             .map(|(c, ratio)| Ambiguity { rival: *c, ratio, agreement: agreement_with(c) })
@@ -457,6 +500,46 @@ mod tests {
     use super::*;
     use crate::synthetic;
     use glam::Quat;
+
+    /// A result whose scores are `quality`'s, with the plain and the grazing-aware fine matches
+    /// given as (pairs, conflict).
+    fn candidate(plain: (usize, f32), grazing: (usize, f32)) -> Candidate {
+        let q = Quality { overlap: 0.5, rmse_mm: 0.1, visibility_conflict: 0.0, inliers: 5000, slide_mm: 2.0, ..Quality::NONE };
+        let fine = |(pairs, conflict): (usize, f32)| FineMatch { pairs, conflict, ..FineMatch::NONE };
+        Candidate {
+            alignment: Alignment { transform: Transform::default(), quality: q },
+            reverse: q,
+            voxel_mm: 1.0,
+            reversed: false,
+            fine: fine(plain),
+            reverse_fine: fine(plain),
+            fine_grazing: fine(grazing),
+            reverse_fine_grazing: fine(grazing),
+            symmetry: None,
+        }
+    }
+
+    /// The plain ranking holds the scatter of walls seen at a grazing angle against a rival; when
+    /// the best result does not agree with the other pass in fine detail, the rival is also
+    /// judged without that, and then it counts. A best result that agrees (the stickers lie on
+    /// each other) is not rivalled by it.
+    #[test]
+    fn a_rival_the_grazing_tolerance_clears_counts_unless_the_best_agrees_in_detail() {
+        let rival = candidate((2000, 0.13), (2000, 0.01));
+        // The best has stickers that do not agree (6 % conflicts either way).
+        let uncertain_best = candidate((10_000, 0.06), (10_000, 0.06));
+        assert!(!uncertain_best.agrees_in_detail());
+        let plain = rival.score() / uncertain_best.score();
+        assert!(plain < 0.5, "the premise: the plain ranking dismisses the rival ({plain:.2})");
+        assert!(rival_ratio(&uncertain_best, &rival) >= RobustConfig::default().ambiguity_ratio, "{}", rival_ratio(&uncertain_best, &rival));
+        // The best agrees: the rival stays dismissed.
+        let clean_best = candidate((10_000, 0.004), (10_000, 0.004));
+        assert!(clean_best.agrees_in_detail());
+        assert_eq!(rival_ratio(&clean_best, &rival), rival.score() / clean_best.score());
+        assert!(rival_ratio(&clean_best, &rival) < 0.5);
+        // Too few pairs to call anything agreement.
+        assert!(!candidate((300, 0.0), (300, 0.0)).agrees_in_detail());
+    }
 
     fn object_pose(rot: Quat, t: Vec3) -> Transform {
         rigid(rot, t)
