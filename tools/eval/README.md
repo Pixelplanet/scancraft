@@ -1,0 +1,125 @@
+# Evaluation runs (`tools/eval`)
+
+One evaluation pass of a commit, written as numbers that another run can be compared with:
+[`run.sh`](run.sh) runs the synthetic scenes and (with `--real`) the Revo scans, and
+[`compare.py`](compare.py) prints what differs between two passes. Made for the agent pool, where
+a build job otherwise rebuilds and re-evaluates the same base commit several times.
+
+Everything is outside the repository: point `--out` at a folder on a drive with room (`$HOME/...`
+in a sandbox). The scenes (`$SCANCRAFT_SYNTH_DATA`, default `$HOME/synth`, about 360 MB) and the
+Revo scans (`tools/testdata/fetch.sh`, 46.5 MB) are fetched/generated once per machine.
+
+## A pass
+
+```bash
+tools/eval/run.sh --out "$HOME/eval/mine" --full --real        # ~15 min, see the timings below
+tools/eval/compare.py "$HOME/eval/base" "$HOME/eval/mine"      # a markdown table of what differs
+```
+
+`run.sh` must run inside the worktree of the commit to measure: it uses that worktree's code and
+records its commit. Options:
+
+| Option | |
+| --- | --- |
+| `--out DIR` | where the pass writes (required) |
+| `--full` | every synthetic scene (default) |
+| `--quick` | the multi-pass scenes plus `--scenes` (for iterating while working) |
+| `--real` | also Make Solid end to end on the published Revo scans |
+| `--real-align` | also the four `scancraft-align` `real_data` tests (implies `--real`) |
+| `--jobs N\|auto` | scenes evaluated at once (default `auto`); `1` for comparable timings |
+| `--scenes LIST` | comma-separated parts of scene names (as `synth_eval`'s positional filter) |
+
+What it runs, all in release builds into `$CARGO_TARGET_DIR` (default `$HOME/target`; it builds
+only the synth examples and, with `--real`, the app test binary):
+
+1. `synth_eval --truth-isolation --no-align` — the scenes through the app's pipeline (Merge,
+   Reconstruct, Make Solid), measured against the truth;
+2. `synth_plane_cut` — Plane Cut and isolation on the passes as imported;
+3. `synth_isolation` — the automatic object isolation on part-only and raw passes;
+4. with `--real`: the app's `make_solid_of_the_revo_scans_end_to_end` on `revo-shell-v1`;
+5. with `--real-align`: the four `real_data` tests (`crates/scancraft-align/tests/real_data.rs`).
+
+Outputs in `DIR`:
+
+| File | |
+| --- | --- |
+| `commit.txt` | commit, branch, dirty flag, UTC time, mode, job count, wall seconds per tool |
+| `summary.json` | the compact numbers `compare.py` reads (per scene and real-scan metric) |
+| `synth_eval.txt`, `plane_cut.txt`, `isolation.txt`, `real_solid.txt`, `real_align.txt` | each tool's own text output |
+| `synth_eval/`, `plane_cut/`, `isolation/`, `real/` | the tools' full outputs (`results.json`, meshes, reports) |
+| `build.txt`, `fetch.txt` | build and test-data fetch logs |
+
+`summary.json` holds, per synthetic scene: topology (components, genus, watertight, boundary
+loops), probes passed, the failed features by id, and the mesh errors; Plane Cut: per pass the
+kept part / table points, the choice, the fit and the tool's verdict count; isolation: the
+per-pass kept share and "unsure" flags; real scans: genus, components, self-intersections and
+folded edges before/after the repair, wall median, `scan_shifts`, `scan_corrections`,
+`scan_pairs` (the last two when the commit reports them), the alignment placements and the
+reopens.
+
+## Comparing
+
+```bash
+tools/eval/compare.py A B [C]          # A/B/C: run folders or summary.json files
+```
+
+A markdown table of every number that differs, per scene and metric; one line says how many
+numbers were compared. Timings are left out (`*.seconds`, `*_seconds`, `*_s`, `*_mb`): they
+differ between runs of the same code. Exit code 0 when nothing but timings differs, 1 when
+something does — usable in a check. A third run adds a column (C is the run under judgement).
+
+Two runs of the same commit must compare clean; if they do not, the evaluation is not
+deterministic enough to judge a change by, and that is worth a look before anything else.
+
+The raw tool outputs compare the same way, field by field, ignoring times and the job count:
+`python tools/eval/same_results.py A/synth_eval/results.json B/synth_eval/results.json` (this is
+what proves `--jobs 1` and `--jobs auto` measure the same things).
+
+## Timings
+
+`--jobs N` runs N scenes at once (each still its own process). The times in the results
+(`solid.seconds`, `peak_mb`, `seconds` in `commit.txt`) are only comparable between runs with the
+same job count: use `--jobs 1` when the question is speed. For correctness numbers any job count
+is fine, and `--jobs auto` (the default) is what a chain should use.
+
+`--jobs auto` sizes N from the CPUs and the free memory: a scene's process peaks at about
+600 MB (measured with `/usr/bin/time -v` on the 32-scene set; the heaviest is `shell_two_pass`
+at 414 MB), 1 GB is kept free, so a 6-CPU / 14 GB sandbox runs 6 scenes at once and a 6-CPU /
+4 GB one 5. On a machine without `/proc/meminfo` (Windows) the count is the CPU count.
+
+## A baseline once per chain
+
+The base commit is evaluated once and its summary is published, so build and reviewer steps do
+not rebuild it themselves (a reviewer still re-measures the *build*).
+
+```bash
+# 1. On a worktree of the base commit (read-only is fine):
+git worktree add ../eval-base <base-commit>
+( cd ../eval-base && tools/eval/run.sh --out "$HOME/eval/base-<sha>" --full --real --jobs auto )
+
+# 2. Publish only the summary and the small text outputs on a branch of its own (5 MB / 20 MB
+#    commit guard: this is a few hundred KB):
+git checkout -b eval-baseline/<chain>
+mkdir -p "eval-baseline/<sha>"
+cp "$HOME/eval/base-<sha>"/{commit.txt,summary.json,synth_eval.txt,plane_cut.txt,isolation.txt,real_solid.txt,real_align.txt} "eval-baseline/<sha>/" 2>/dev/null
+git add "eval-baseline/<sha>" && git commit -m "eval baseline <sha>" && git push -u origin eval-baseline/<chain>
+
+# 3. In the build/review step, read it instead of re-running the base:
+git fetch origin eval-baseline/<chain>
+git show "FETCH_HEAD:eval-baseline/<sha>/summary.json" > "$HOME/eval/base.json"
+tools/eval/compare.py "$HOME/eval/base.json" "$HOME/eval/build/summary.json"
+```
+
+A baseline is not replaced: a new chain (or a base that moved) gets a new branch/folder.
+
+## The lean way to iterate
+
+1. While working, `--quick` with only the scenes the change touches:
+   `tools/eval/run.sh --out "$HOME/eval/iter" --quick --scenes <scene,...>` (a couple of
+   minutes), compared with `tools/eval/compare.py <baseline> "$HOME/eval/iter"`.
+2. Once, at the end: `--full --real`, compared with the baseline. Regressions on the real scans
+   count more than synthetic ones; look at those rows first.
+3. Then one `cargo test --release --workspace`; after a failure, run only the failed tests
+   (`cargo test --release -p <crate> <test name> -- --exact`) until they pass, and only then the
+   workspace again.
+4. Report the numbers with the commit they were measured on (`commit.txt` in each run folder).
