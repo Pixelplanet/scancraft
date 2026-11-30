@@ -43,7 +43,11 @@ wget, sha256sum or shasum, and tar. Each set lands in `<dest>/<set>`. A set alre
 the manifest's SHA-256 (the file `.fetched-sha256` in its folder) is skipped, so the script can
 run at the start of every job. A download that does not match the manifest is deleted and the
 script fails; an interrupted run leaves at most hidden `.<set>.*` leftovers, which the next run
-removes, never a folder that looks complete. It ends with the set folders and, for
+removes, never a folder that looks complete. Runs into the same destination take turns (lock
+folder `.<set>.lock`): a second run waits for the first (up to 10 minutes) and skips the set if
+the first one fetched it. Only a
+run killed outright (`kill -9`, power loss) leaves the lock behind; the waiting run names it, and
+it can be deleted when no fetch is running. It ends with the set folders and, for
 `revo-shell-v1`, the line to use (in Git Bash the path is printed in the `E:/...` form Windows
 programs read):
 

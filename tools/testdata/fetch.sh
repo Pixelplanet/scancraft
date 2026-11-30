@@ -124,11 +124,12 @@ if [ "$list_only" -eq 1 ]; then
     exit 0
 fi
 
-# Leftovers of the set being fetched; removed again on any exit.
-partial="" tmp=""
+# Leftovers of the set being fetched and its lock; removed again on any exit.
+partial="" tmp="" lock=""
 cleanup() {
     [ -z "$partial" ] || rm -f "$partial"
     [ -z "$tmp" ] || rm -rf "$tmp"
+    [ -z "$lock" ] || rmdir "$lock"
 }
 trap cleanup EXIT
 trap 'exit 130' INT
@@ -139,18 +140,46 @@ command -v sha256sum > /dev/null 2>&1 || command -v shasum > /dev/null 2>&1 || d
 command -v tar > /dev/null 2>&1 || die "needs tar"
 mkdir -p "$dest"
 dest=$(cd "$dest" && pwd) # absolute: tests run in their crate's folder
+
+needs_fetch() { # index -> true when the set must be downloaded
+    case "$(state_of "$1")" in
+        fetched)
+            echo "${names[$1]}: already fetched in $(shown "$dest/${names[$1]}")"
+            return 1
+            ;;
+        different)
+            die "$(shown "$dest/${names[$1]}") exists but is not ${names[$1]} with SHA-256 ${hashes[$1]}; move or delete it and run again"
+            ;;
+    esac
+}
+
+# Takes the lock folder of a set (mkdir is atomic), so two runs into one destination never delete
+# each other's download. Waits up to 10 minutes for another run to finish.
+take_lock() { # name
+    local waited=0
+    until mkdir "$dest/.$1.lock" 2> /dev/null; do
+        [ -d "$dest/.$1.lock" ] || die "cannot create $(shown "$dest/.$1.lock")"
+        if [ "$waited" -eq 0 ]; then
+            echo "$1: another fetch into $(shown "$dest") is running; waiting for it" \
+                "(if none is, delete $(shown "$dest/.$1.lock"))"
+        fi
+        [ "$waited" -lt 600 ] || die "$1: gave up waiting for $(shown "$dest/.$1.lock") after 10 minutes"
+        sleep 2
+        waited=$((waited + 2))
+    done
+    lock="$dest/.$1.lock"
+}
+
 for i in "${selected[@]}"; do
     name="${names[$i]}" hash="${hashes[$i]}" size="${sizes[$i]}" url="${urls[$i]}"
     folder="$dest/$name"
-    case "$(state_of "$i")" in
-        fetched)
-            echo "$name: already fetched in $(shown "$folder")"
-            continue
-            ;;
-        different)
-            die "$(shown "$folder") exists but is not $name with SHA-256 $hash; move or delete it and run again"
-            ;;
-    esac
+    needs_fetch "$i" || continue
+    take_lock "$name"
+    if ! needs_fetch "$i"; then # another run fetched it while this one waited
+        rmdir "$lock"
+        lock=""
+        continue
+    fi
 
     # Leftovers of an interrupted run (they never look like a set: dot names).
     rm -rf "$dest/.$name.tar.gz.part" "$dest/.$name.tmp."*
@@ -176,7 +205,8 @@ for i in "${selected[@]}"; do
     echo "$hash" > "$tmp/$name/$marker_name"
     mv "$tmp/$name" "$folder"
     rm -rf "$tmp" "$partial"
-    tmp="" partial=""
+    rmdir "$lock"
+    tmp="" partial="" lock=""
     echo "$name: unpacked into $(shown "$folder")"
 done
 
