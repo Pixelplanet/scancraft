@@ -4813,6 +4813,8 @@ mod tests {
     /// The `S1`, `S2`, `S3` scans of `SCANCRAFT_ALIGN_DATA` (the list of
     /// `crates/scancraft-align/tests/real_data.rs`: `key = path` lines, or a folder with
     /// `S1.ply` ...). Revo's `marker_framework.mkf` beside each scan comes in through the import.
+    /// The scans are the published test set `revo-shell-v1` (`testdata/README.md`), fetched with
+    /// `tools/testdata/fetch.sh`; its `list.txt` is the list to name.
     fn revo_scans(root: &std::path::Path) -> Vec<std::path::PathBuf> {
         let keys = ["S1", "S2", "S3"];
         if root.is_dir() {
@@ -4905,9 +4907,12 @@ mod tests {
     /// Make Solid of the three Revo Scan scans of the thin shell part, end to end through the app
     /// (Import Scan with Revo's markers, Align All, Accept, Make Solid with the default settings,
     /// Save, Open). Writes `solid.ply`, `solid_report.json` (the solid's own report), `app_report.json`
-    /// and the project folder `project/` to `SCANCRAFT_SOLID_OUT`. Release build, one test:
+    /// and the project folder `project/` to `SCANCRAFT_SOLID_OUT`. The scans are the published test
+    /// set `revo-shell-v1` (`testdata/README.md`); `tools/testdata/fetch.sh` fetches it and prints
+    /// the `SCANCRAFT_ALIGN_DATA` line. Release build, one test:
     ///
     /// ```text
+    /// tools/testdata/fetch.sh revo-shell-v1
     /// SCANCRAFT_ALIGN_DATA=<list> SCANCRAFT_SOLID_OUT=<folder> cargo test -p scancraft --release make_solid_of_the_revo_scans -- --ignored --nocapture
     /// ```
     #[test]

@@ -115,6 +115,13 @@ rea xrefs <address> --binary "E:\Revopoint\Revo Scan 6\3DCamera.dll"
   `recordings\<date>-<name>`, `captures`, `build`; the notes refer to those paths). Streams are
   several MB per second: on 2026-11-01 test scans filled a whole drive. Delete recordings that are
   no longer needed. Point `CARGO_TARGET_DIR` at a drive with room (a full build is several GB).
+- **Shared test sets are release assets, never git files.** Data that every machine and pool
+  sandbox needs (so far `revo-shell-v1`, the three Revo scans of the shell part) is published as
+  a GitHub release asset, listed in `testdata/sets.txt` and fetched with
+  `tools/testdata/fetch.sh` (checks the SHA-256, prints the `SCANCRAFT_ALIGN_DATA` line). A
+  published set is never replaced: a change is a new set name. How to use and publish one:
+  `testdata/README.md`. Personal recordings, captures and evaluation output still stay out of git
+  and off GitHub.
 - **Scanner safety rules** (one client at a time, never kill a streaming process, how to recover a
   hung media server): `docs/HANDOFF.md` section 3. They are mandatory.
 - **Public repository.** No device serial numbers, user names, e-mail addresses, Wi-Fi
@@ -579,3 +586,12 @@ laser model are not built.
   `kit::row_with_response`), wording. Implemented, reviewed by three lenses with a skeptic per
   finding (12 of 13 fixed), two GUI rounds on synthetic scenes (screenshots outside the repo:
   `E:\Claude\eval\align-ui\shots`). App tests 185 passed. Left open: open-issues 2.8 item 2.
+- 2026-11-30 (original PC, branch `agent/testdata`, local workflow) — The user agreed to publish
+  the three Revo shell scans as shared test data so pool jobs can run the real-scan checks (only GUI
+  checks stay local). GitHub pre-release `testdata-revo-shell-v1` holds one archive (46.5 MB, not in
+  git) with S1-S3 `raw_preview.ply`, Revo's markers, the fused clouds, older reference transforms
+  and `list.txt` for `SCANCRAFT_ALIGN_DATA`; `tools/testdata/fetch.sh` (manifest
+  `testdata/sets.txt`, SHA-256 check, lock, never a half-unpacked set) and `testdata/README.md`
+  (what uses the set, exact commands). Fresh fetch + the 4 real_data tests pass (same marker numbers
+  as from the original files); script tested in Git Bash and two Linux containers. A published set
+  is never replaced; the user may move test data to its own repository later (one URL to change).

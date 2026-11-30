@@ -18,7 +18,10 @@
 //!   about 1.1 degrees / 2-2.5 mm off the marker fit, `docs/architecture/merge-and-ai.md` §3).
 //! - **Wall**: the inside scans 2.8..3.3 mm behind the outside with less than 1 % poking through.
 //!
-//! The scans are not in the repository. Point `SCANCRAFT_ALIGN_DATA` at either
+//! The scans are not in git: they are the published test set `revo-shell-v1` (a release asset,
+//! see `testdata/README.md`). `tools/testdata/fetch.sh` downloads and checks it and prints the
+//! `SCANCRAFT_ALIGN_DATA=<dest>/revo-shell-v1/list.txt` line to use. Point `SCANCRAFT_ALIGN_DATA`
+//! at either
 //! - a folder with `S1.ply`, `S2.ply`, `S3.ply` (Revo's `raw_preview.ply` of each project),
 //!   optionally `S1_fused.ply`, `S2_fused.ply` (Revo's `pointclouds/Fused*.ply`) and marker files
 //!   `<scan>_markers.mkf` (`S1_markers.mkf`, ..., `S1_fused_markers.mkf`), or
@@ -33,6 +36,7 @@
 //! at a time (each aligns three scans in about a minute):
 //!
 //! ```text
+//! tools/testdata/fetch.sh revo-shell-v1
 //! SCANCRAFT_ALIGN_DATA=<folder or list> cargo test -p scancraft-align --release --test real_data -- --ignored --nocapture --test-threads=1
 //! ```
 

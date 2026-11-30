@@ -1,0 +1,10 @@
+# ScanCraft's shared test data sets. The data are GitHub release assets, not files in git; fetch
+# them with tools/testdata/fetch.sh (what is in each set: testdata/README.md).
+#
+# One line per set: name, SHA-256 of the archive, size in bytes, download URL. The archive is a
+# .tar.gz with one top folder named like the set. A published set is never replaced: a change is
+# a new set with a new name (revo-shell-v2, ...). If the data move to another repository, only
+# the URLs here change.
+#
+# name         sha256                                                            bytes     url
+revo-shell-v1  c71302363df3e5c76f7a9abc6fb54dc1804561efc60cb4d406563db3c895cb8f  46519939  https://github.com/Pixelplanet/scancraft/releases/download/testdata-revo-shell-v1/scancraft-testdata-revo-shell-v1.tar.gz

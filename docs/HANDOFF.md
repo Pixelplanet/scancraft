@@ -274,6 +274,17 @@ needed. Other switches: `SCANCRAFT_EXPERIMENTAL_MODES=1` (start modes marked not
 `SCANCRAFT_LASER_PLANES=<file>` (use / write this plane file), `SCANCRAFT_FMT_FIRST=1` (the old,
 wrong format order; only to reproduce the Hybrid hang).
 
+### Real-scan test data
+
+The three Revo Scan scans of the shell part that the alignment, Clean and meshing notes measure
+on (S1 outside, S2 and S3 inside) are the published test set `revo-shell-v1`: a GitHub release
+asset, not a file in git. `tools/testdata/fetch.sh` downloads it (46.5 MB), checks the SHA-256
+and prints the `SCANCRAFT_ALIGN_DATA=<dest>/revo-shell-v1/list.txt` line for the ignored
+real-data tests (`crates/scancraft-align/tests/real_data.rs`, the app's
+`make_solid_of_the_revo_scans_end_to_end`). It runs in Git Bash on Windows and in the Linux pool
+sandboxes. Commands for the tests and the example tools, and how to publish a new set:
+[testdata/README.md](../testdata/README.md).
+
 ### Replaying a pass
 
 ```text
@@ -340,7 +351,9 @@ in the next section: only Full-field recordings can be replayed through the pipe
   (protocol/prior-art.md).
 - `mode_check` computes the geometry twice per frame, so its ms/frame is about double the app's.
 - Test data paths in the notes (`E:\Claude\…`) are from the original PC. Use any folder outside
-  the repository; nothing in the code depends on that path.
+  the repository; nothing in the code depends on that path. The Revo shell scans those notes
+  name are the test set `revo-shell-v1` (§4, "Real-scan test data"); other recordings and
+  evaluation output named there exist only on that PC.
 - The Python client under `client/`, `scripts/`, `tests/` is an early reference client from the
   first protocol work. It predates all of the above and is not maintained.
 
