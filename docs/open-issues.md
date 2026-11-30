@@ -738,13 +738,25 @@ Four agent-pool chains (build → code review [+ measurement re-check] → fix �
    3.227 → 3.369 mm (truth 3.2), beads at rims 8 → 12 features. `refine_levels` (default 2)
    should be judged on its own.
 2. **Align All ambiguity (merged).** Real scans: poses, verdicts and merge identical, no pass
-   flagged. Open (seen on screen): after Accept of an ambiguous placement the pass shows green
-   "Aligned … Good" and a green dot, and the ambiguity is not saved (`AlignState`); Align Pass does
-   the same on `eabc025`. The pass row clips "· from <pass>" (`kit::row` fixed height). Align All
-   that places nothing (box_edges, shell_two_pass, perforated_grille) only gives a red status
-   line, no card with the rejected pairs. On the turned-over plates neither offered placement is
-   right, so Next Placement switches between two wrong poses (Align All keeps one rival per pass).
-   Wording: "check them" for one pass, sub-line indent.
+   flagged. The UI faults seen on screen are fixed by `agent/align-ui` (2026-11-30, local,
+   merged): an accepted ambiguous or alternative placement stays a guess (`PlacementDoubt` on
+   `AlignState::Aligned`, saved as the optional pass field `placement_doubt` with its pose; verdict
+   never Good, amber dot and rows, "Placed by a guess" line; Point Pairs, a clear Align Pass result
+   or Make Reference decide it, Refine All keeps it), for Align All and Align Pass; Align All that
+   places nothing keeps its card with the rejected pairs; pass names on their own line
+   (`kit::item_heading`, `kit::status_row`); wording. Still open:
+   - an accepted Align Pass result that the reverse check contradicted (Poor) or whose directions
+     disagree reads by its fit alone after Accept (the check is not saved; pre-existing);
+   - with three passes a pass row's "Ambiguous (100 %)" (worst pair on its route) can sit next to
+     its own "Placement · 77 %"; "Alternative placement (100 % of the best)" reads oddly; a
+     rejected pair still shows an amber Ambiguous sub-line; "rejected, not connected to the
+     reference" for a pair that may fit well; the amber dot is the same for "Not aligned" and a
+     guess; Selected pass "Size" is measured in project axes;
+   - align library: on the turned-over plates neither offered placement is right (the plate's
+     98 % rival hardly overlaps), so Next Placement switches between two wrong poses (Align All
+     keeps one rival per pass, Align Pass up to 8); Align Pass 81 % vs Align All 84 % for the
+     same pair; on `main` flat_vents at default isolation places nothing in Align All (the
+     clean-iso branch placed it at 84 %): re-check after clean-iso.
 3. **Make Solid tilt between passes (not merged).** The fit is right on the overlaps (inside scans:
    marker distance 0.39 → 0.10 mm, overlap RMS 0.089 → 0.032 / 0.098 → 0.049 mm), but the real solid's
    genus goes 10 → 22 and 11 self-intersections / 4 folded edges stay after repair. S2 barely

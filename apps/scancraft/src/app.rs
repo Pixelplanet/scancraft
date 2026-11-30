@@ -3539,7 +3539,7 @@ mod tests {
     #[test]
     fn a_new_merge_replaces_the_mesh() {
         let mut app = with_results();
-        app.passes[1].meta.alignment = AlignState::Aligned { method: AlignMethod::Auto, quality: None };
+        app.passes[1].meta.alignment = AlignState::aligned(AlignMethod::Auto, None);
         app.spawn_undoable("Merging passes", "merge", || JobResult::Merged {
             cloud: PointCloud::from_points(vec![Point3D::new([0.0, 0.0, 0.0])]),
             passes: vec![1, 2],
@@ -3575,7 +3575,7 @@ mod tests {
     #[test]
     fn a_refinement_is_previewed_and_a_worse_one_rejected() {
         let mut app = with_results();
-        app.passes[1].meta.alignment = AlignState::Aligned { method: AlignMethod::Auto, quality: None };
+        app.passes[1].meta.alignment = AlignState::aligned(AlignMethod::Auto, None);
         let q = |rmse: f32| Quality { overlap: 0.5, rmse_mm: rmse, visibility_conflict: 0.0, inliers: 1000, ..Quality::NONE };
         let moved = scancraft_align::rigid(glam::Quat::IDENTITY, glam::Vec3::new(0.0, 1.0, 0.0));
         let outcome = |before: f32, after: f32| RefineOutcome {
@@ -3592,7 +3592,7 @@ mod tests {
         app.accept_poses();
         assert!(app.poses_preview.is_none());
         assert_eq!(app.passes[1].meta.transform, moved);
-        assert!(matches!(app.passes[1].meta.alignment, AlignState::Aligned { method: AlignMethod::Refined, quality: Some(r) } if r.rmse_mm == 0.3));
+        assert!(matches!(app.passes[1].meta.alignment, AlignState::Aligned { method: AlignMethod::Refined, quality: Some(r), .. } if r.rmse_mm == 0.3));
         assert!(app.mesh.is_none());
         app.undo();
         assert_eq!(app.passes[1].meta.transform, Transform::default());
@@ -3701,7 +3701,7 @@ mod tests {
         let surface = Arc::new(PointCloud::from_points(points));
         let mut meta = PassMeta::imported(format!("scan{id}.ply"));
         meta.transform = transform;
-        meta.alignment = if id == 1 { AlignState::Reference } else { AlignState::Aligned { method: AlignMethod::Auto, quality: None } };
+        meta.alignment = if id == 1 { AlignState::Reference } else { AlignState::aligned(AlignMethod::Auto, None) };
         app.passes.push(ScanPass {
             id,
             name: format!("Scan {id}"),
@@ -4260,7 +4260,7 @@ mod tests {
         let pass = &app.passes[1];
         assert_eq!(pass.meta.transform.translation, poses[1].translation);
         assert!(pass.meta.transform.rotation.angle_between(poses[1].rotation) < 1e-4);
-        assert!(matches!(pass.meta.alignment, AlignState::Aligned { method: AlignMethod::Auto, quality: Some(q) } if (q.rmse_mm - 0.4).abs() < 1e-6), "{:?}", pass.meta.alignment);
+        assert!(matches!(pass.meta.alignment, AlignState::Aligned { method: AlignMethod::Auto, quality: Some(q), .. } if (q.rmse_mm - 0.4).abs() < 1e-6), "{:?}", pass.meta.alignment);
         assert_eq!(app.history.undo_label(), Some("Align Scan 2"));
     }
 
@@ -4356,7 +4356,11 @@ mod tests {
         assert!((app.passes[1].meta.transform.translation - rival_pose.translation).length() < 1e-4);
         assert!(matches!(app.passes[1].meta.alignment, AlignState::Aligned { quality: None, .. }), "a pass at a rival placement keeps no quality that was measured elsewhere: {:?}", app.passes[1].meta.alignment);
         assert_ne!(app.tone, Tone::Success, "{}", app.status);
-        assert!(app.status.contains("another placement fits almost as well for"), "{}", app.status);
+        assert!(app.status.contains("Scan 2 is at an alternative placement · check it before Merge"), "{}", app.status);
+        // ...and the pass remembers that its place is a guess: Uncertain, not Good.
+        let state = app.passes[1].meta.alignment;
+        assert_eq!(state.doubt().map(|d| d.alternative), Some(true), "{state:?}");
+        assert_eq!(state.verdict(), Some(Verdict::Fair));
     }
 
     /// A hand-made Align All proposal: pass 1 the reference, 2 placed from it with a rival
@@ -4411,6 +4415,321 @@ mod tests {
         assert_eq!(back.iter().map(|m| m.0).collect::<Vec<_>>(), vec![2, 3]);
         assert_eq!(outcome.placements.iter().map(|p| p.pose).collect::<Vec<_>>(), before);
         assert!(outcome.placements.iter().all(|p| !p.moved_from_measured()));
+    }
+
+    /// A fit that is Good on its own.
+    fn good_fit() -> Quality {
+        Quality { overlap: 0.5, rmse_mm: 0.3, visibility_conflict: 0.01, inliers: 5000, slide_mm: 2.0, ..Quality::NONE }
+    }
+
+    /// [`outcome_with_a_rival`] as measured: every placed pass with a Good fit; pass 2 placed
+    /// through the ambiguous pair 1-2 (98 %), and pass 3, which hangs from it, too.
+    fn ambiguous_outcome() -> alignment::AlignAllOutcome {
+        let mut o = outcome_with_a_rival();
+        for p in &mut o.placements {
+            if p.pose.is_some() && !p.reference {
+                p.quality = Some(good_fit());
+            }
+            if p.id == 2 || p.id == 3 {
+                p.ambiguity = Some(alignment::PairAmbiguity { ratio: 0.98, agreement: None, pair: (1, 2) });
+            }
+            if let Some(r) = p.rival.as_mut() {
+                r.ratio = 0.98;
+            }
+        }
+        o
+    }
+
+    /// Passes 1 (reference) to 5 (not aligned), as [`outcome_with_a_rival`] needs them.
+    fn app_for_outcome() -> ScanCraftApp {
+        let mut app = app();
+        add_pass(&mut app, 1, AlignState::Reference);
+        for id in 2..=5 {
+            add_pass(&mut app, id, AlignState::Unaligned);
+        }
+        app
+    }
+
+    fn propose(app: &mut ScanCraftApp, outcome: alignment::AlignAllOutcome) {
+        app.poses_preview = Some(crate::app::PosesPreview { proposal: crate::app::Proposal::AlignAll(Box::new(outcome)), layers: Vec::new() });
+    }
+
+    fn pass_state(app: &ScanCraftApp, id: u32) -> AlignState {
+        app.passes.iter().find(|p| p.id == id).unwrap().meta.alignment
+    }
+
+    /// The browser dot's colour of pass `id`.
+    fn dot(app: &ScanCraftApp, id: u32) -> egui::Color32 {
+        crate::ui_panels::align_colour(pass_state(app, id), &scancraft_ui::Tokens::get())
+    }
+
+    #[test]
+    fn accepting_an_ambiguous_align_all_placement_remembers_it_and_never_shows_good() {
+        let mut app = app_for_outcome();
+        let t = scancraft_ui::Tokens::get();
+        propose(&mut app, ambiguous_outcome());
+        app.accept_poses();
+        let state = pass_state(&app, 2);
+        assert_eq!(state.doubt(), Some(crate::project::PlacementDoubt { ratio: Some(0.98), alternative: false }), "{state:?}");
+        assert_eq!(state.verdict(), Some(Verdict::Fair), "a Good fit placed through an ambiguous pair is Uncertain");
+        assert!(state.label().contains("ambiguous"), "{}", state.label());
+        assert_ne!(dot(&app, 2), t.agent_ok, "not the green of a confident placement");
+        assert_eq!(dot(&app, 2), t.warning);
+        // Pass 4 was placed through a clear pair: Good, green, nothing in doubt.
+        assert_eq!(pass_state(&app, 4).doubt(), None);
+        assert_eq!(pass_state(&app, 4).verdict(), Some(Verdict::Good));
+        assert_eq!(dot(&app, 4), t.agent_ok);
+        // The status names the ambiguous passes and the one still to place.
+        assert_eq!(app.tone, Tone::Warning, "{}", app.status);
+        assert!(app.status.contains("Pass 5 is still not aligned"), "the unaligned pass is named: {}", app.status);
+        assert!(app.status.contains("another placement fits almost as well for Pass 2, Pass 3 · check them before Merge"), "{}", app.status);
+        // Kept through undo / redo and a move of the project frame.
+        app.undo();
+        assert_eq!(pass_state(&app, 2), AlignState::Unaligned);
+        app.redo();
+        assert!(pass_state(&app, 2).doubt().is_some());
+        app.move_project_frame(rt(glam::Quat::from_rotation_z(0.3), Vec3::new(5.0, 0.0, 0.0)), "Move");
+        assert_eq!(pass_state(&app, 2).doubt(), Some(crate::project::PlacementDoubt { ratio: Some(0.98), alternative: false }));
+    }
+
+    #[test]
+    fn one_ambiguous_pass_is_checked_as_it_not_them() {
+        let mut app = app_for_outcome();
+        let mut o = ambiguous_outcome();
+        // Only pass 2 is a guess, and every pass is placed.
+        o.placements.retain(|p| p.id != 3 && p.id != 5);
+        app.passes.retain(|p| p.id != 3 && p.id != 5);
+        propose(&mut app, o);
+        app.accept_poses();
+        assert_eq!(app.tone, Tone::Warning);
+        assert!(app.status.ends_with("another placement fits almost as well for Pass 2 · check it before Merge"), "{}", app.status);
+    }
+
+    #[test]
+    fn an_accepted_align_all_rival_is_uncertain_not_measured_and_its_followers_are_in_doubt_too() {
+        let mut app = app_for_outcome();
+        propose(&mut app, ambiguous_outcome());
+        app.switch_align_all_placement(2);
+        assert!(app.status.contains("placement 2 of 2"), "{}", app.status);
+        app.switch_align_all_placement(2);
+        assert!(app.status.contains("back to placement 1 of 2, the best") && !app.status.contains("again"), "says it once: {}", app.status);
+        app.switch_align_all_placement(2);
+        app.accept_poses();
+        let state = pass_state(&app, 2);
+        assert!(matches!(state, AlignState::Aligned { quality: None, .. }), "nothing measured it there: {state:?}");
+        assert_eq!(state.doubt(), Some(crate::project::PlacementDoubt { ratio: Some(0.98), alternative: true }));
+        assert_eq!(state.verdict(), Some(Verdict::Fair), "an explicit Uncertain, not no verdict");
+        assert!(state.label().contains("alternative placement"), "{}", state.label());
+        assert!(!state.label_without_doubt().contains("alternative"), "Selected pass says it once, on the doubt's own line: {}", state.label_without_doubt());
+        assert_eq!(dot(&app, 2), scancraft_ui::Tokens::get().warning);
+        // Pass 3 moved along with it.
+        assert_eq!(pass_state(&app, 3).doubt().map(|d| d.alternative), Some(true));
+        assert_eq!(pass_state(&app, 3).verdict(), Some(Verdict::Fair));
+        // The status words an alternative as one, not as "fits almost as well".
+        assert_eq!(app.tone, Tone::Warning);
+        assert!(app.status.contains("Pass 2, Pass 3 are at alternative placements · check them before Merge"), "{}", app.status);
+        assert!(!app.status.contains("almost as well"), "{}", app.status);
+    }
+
+    #[test]
+    fn a_pass_moved_along_with_a_chosen_rival_takes_that_rivals_percentage() {
+        let mut app = app_for_outcome();
+        let mut o = ambiguous_outcome();
+        for p in &mut o.placements {
+            // Pass 2's rival scores 75 % of the best; pass 3 hangs from it through a pair at 85 %
+            // (its strongest ambiguity on the way to the reference).
+            if let Some(r) = p.rival.as_mut() {
+                r.ratio = 0.75;
+            }
+            if p.id == 3 {
+                p.ambiguity = Some(alignment::PairAmbiguity { ratio: 0.85, agreement: None, pair: (2, 3) });
+            }
+        }
+        propose(&mut app, o);
+        app.switch_align_all_placement(2);
+        app.accept_poses();
+        assert_eq!(pass_state(&app, 2).doubt(), Some(crate::project::PlacementDoubt { ratio: Some(0.75), alternative: true }));
+        assert_eq!(pass_state(&app, 3).doubt(), Some(crate::project::PlacementDoubt { ratio: Some(0.75), alternative: true }), "the alternative that moved it, not the 85 % pair");
+    }
+
+    #[test]
+    fn the_ambiguous_tip_names_the_next_placement_button_of_the_pair_it_is_about() {
+        let mut o = ambiguous_outcome();
+        // Pass 3 also has a rival of its own pair 2-3, but its ambiguity is pair 1-2 (stronger).
+        o.placements[2].rival = Some(alignment::Rival { relative: Transform::default(), ratio: 0.75, chosen: false });
+        let a2 = o.placements[1].ambiguity.unwrap();
+        let a3 = o.placements[2].ambiguity.unwrap();
+        assert_eq!(crate::ui_panels::ambiguity_step_owner(&o, &a2), Some(2), "pass 2's own pair: the button below it");
+        assert_eq!(crate::ui_panels::ambiguity_step_owner(&o, &a3), Some(2), "pair 1-2 is stepped under pass 2, not below pass 3");
+        // Pass 3's own pair, when that is the one it reports.
+        let own = alignment::PairAmbiguity { ratio: 0.9, agreement: None, pair: (2, 3) };
+        assert_eq!(crate::ui_panels::ambiguity_step_owner(&o, &own), Some(3));
+        // A pair no button steps.
+        let none = alignment::PairAmbiguity { ratio: 0.9, agreement: None, pair: (1, 4) };
+        assert_eq!(crate::ui_panels::ambiguity_step_owner(&o, &none), None);
+    }
+
+    #[test]
+    fn a_clear_align_pass_result_with_guesses_left_elsewhere_says_check_them_not_success() {
+        let mut app = app_for_outcome();
+        propose(&mut app, ambiguous_outcome());
+        app.accept_poses();
+        // Pass 5 is the last unaligned one; Point Pairs places it.
+        let fit = Alignment { transform: rt(glam::Quat::IDENTITY, Vec3::new(1.0, 0.0, 0.0)), quality: good_fit() };
+        app.show_preview(5, AlignMethod::PointPairs, fit, None, Vec::new(), "placed".into());
+        app.accept_preview();
+        assert_eq!(pass_state(&app, 5).doubt(), None);
+        assert_eq!(app.tone, Tone::Warning, "{}", app.status);
+        assert_eq!(app.status, "Aligned Pass 5; another placement fits almost as well for Pass 2, Pass 3 · check them before Merge");
+    }
+
+    #[test]
+    fn align_pass_accept_of_an_ambiguous_best_or_an_alternative_warns_and_remembers_it() {
+        let (mut app, _) = app_with_placements();
+        let t = scancraft_ui::Tokens::get();
+        // The best, with a rival at 90 %.
+        app.accept_preview();
+        let state = pass_state(&app, 2);
+        assert_eq!(state.doubt(), Some(crate::project::PlacementDoubt { ratio: Some(0.9), alternative: false }), "{state:?}");
+        assert_eq!(state.verdict(), Some(Verdict::Fair));
+        assert_ne!(dot(&app, 2), t.agent_ok);
+        assert_eq!(app.tone, Tone::Warning, "{}", app.status);
+        assert!(app.status.contains("another placement fits almost as well (90 %) · check it before Merge"), "{}", app.status);
+        assert!(!app.status.contains("All passes are aligned"), "{}", app.status);
+        // An alternative (placement 3 of 3, 80 % of the best).
+        let (mut app, _) = app_with_placements();
+        app.show_placement(2);
+        app.accept_preview();
+        let state = pass_state(&app, 2);
+        assert_eq!(state.doubt().map(|d| d.alternative), Some(true), "{state:?}");
+        assert!((state.doubt().unwrap().ratio.unwrap() - 0.8).abs() < 1e-5);
+        assert_ne!(state.verdict(), Some(Verdict::Good));
+        assert_eq!(app.tone, Tone::Warning);
+        assert!(app.status.contains("alternative placement (80 % of the best), not a confident result · check it before Merge"), "{}", app.status);
+    }
+
+    #[test]
+    fn point_pairs_a_clear_align_pass_result_and_make_reference_decide_a_doubtful_placement_and_refine_keeps_it() {
+        let ambiguous = |app: &mut ScanCraftApp| {
+            let doubt = Some(crate::project::PlacementDoubt { ratio: Some(0.95), alternative: false });
+            if let Some(p) = app.passes.iter_mut().find(|p| p.id == 2) {
+                p.meta.alignment = AlignState::Aligned { method: AlignMethod::AllPasses, quality: Some(good_fit()), doubt };
+            }
+        };
+        let fit = Alignment { transform: rt(glam::Quat::IDENTITY, Vec3::new(1.0, 0.0, 0.0)), quality: good_fit() };
+        // Point Pairs.
+        let (mut app, _) = app_with_placements();
+        app.align_preview = None;
+        ambiguous(&mut app);
+        app.show_preview(2, AlignMethod::PointPairs, fit, None, Vec::new(), "placed".into());
+        app.accept_preview();
+        assert_eq!(pass_state(&app, 2).doubt(), None);
+        assert_eq!(pass_state(&app, 2).verdict(), Some(Verdict::Good));
+        assert_eq!(dot(&app, 2), scancraft_ui::Tokens::get().agent_ok);
+        assert_eq!(app.tone, Tone::Success, "{}", app.status);
+        // Align Pass with a clear best.
+        ambiguous(&mut app);
+        let clear = AlignCheck { reverse: good_fit(), agreement: None, consistent: false, runs: 6, agreeing: 6, object_only: true, ambiguity: None };
+        app.show_preview(2, AlignMethod::Auto, fit, Some(clear), Vec::new(), "found".into());
+        app.accept_preview();
+        assert_eq!(pass_state(&app, 2).doubt(), None);
+        // Refine All keeps it (refining does not decide between symmetric placements).
+        ambiguous(&mut app);
+        let refined = alignment::RefineOutcome { poses: vec![(2, fit.transform)], edges: Vec::new(), qualities: vec![(2, good_fit())], seconds: 0.0 };
+        app.poses_preview = Some(crate::app::PosesPreview { proposal: crate::app::Proposal::Refine(Box::new(refined)), layers: Vec::new() });
+        // The preview already shows the verdict the pass gets on Accept: a Good fit of a guess is not Good.
+        let shown = crate::ui_panels::refined_verdict(&app, 2, &good_fit());
+        assert_eq!(shown, Verdict::Fair, "the Refine All preview never shows a guess as Good");
+        assert_eq!(crate::ui_panels::refined_verdict(&app, 1, &good_fit()), Verdict::Good, "a pass with nothing in doubt is judged by its fit");
+        app.accept_poses();
+        let state = pass_state(&app, 2);
+        assert!(matches!(state, AlignState::Aligned { method: AlignMethod::Refined, .. }), "{state:?}");
+        assert!(state.doubt().is_some() && state.verdict() == Some(Verdict::Fair), "{state:?}");
+        assert_eq!(state.verdict(), Some(shown), "preview and Selected pass agree");
+        // ...and the status does not send the user on to Merge in the success colour.
+        assert_eq!(app.tone, Tone::Warning, "{}", app.status);
+        assert_eq!(app.status, "Refined 1 pass; another placement fits almost as well for Scan 2 · check it before Merge");
+        // Make Reference: the reference is no guess.
+        app.set_reference(2);
+        assert_eq!(pass_state(&app, 2), AlignState::Reference);
+        assert_eq!(pass_state(&app, 1).doubt(), None, "the old reference is placed with nothing in doubt");
+    }
+
+    #[test]
+    fn a_doubtful_placement_survives_save_and_reopen() {
+        let dir = temp_dir("placement-doubt");
+        let (mut app, _) = app_with_placements();
+        app.show_placement(1);
+        app.accept_preview();
+        let before = pass_state(&app, 2);
+        assert!(before.doubt().is_some());
+        let project = dir.join("project");
+        app.save_project(project.clone());
+        finish_job(&mut app);
+        release(&mut app);
+        let mut reopened = self::app();
+        reopened.open_project(project);
+        finish_job(&mut reopened);
+        assert_eq!(reopened.passes.len(), 2, "{}", reopened.status);
+        let after = pass_state(&reopened, 2);
+        assert_eq!(after.doubt(), before.doubt(), "{after:?}");
+        assert_eq!(after.verdict(), before.verdict());
+        assert_eq!(dot(&reopened, 2), scancraft_ui::Tokens::get().warning);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_align_all_card_shows_each_pass_name_whole_on_a_line_of_its_own() {
+        // Passes named alike differ only at the end, which a label column cut off: every row
+        // read "plate_screws_bos...". The card is drawn headless at its usual width.
+        let mut app = app_for_outcome();
+        for p in &mut app.passes {
+            p.name = format!("plate_screws_bosses_ribs-pass-{}", p.id);
+        }
+        app.passes[2].name = "plate_screws_bosses_ribs-pass-2 (2)".into();
+        propose(&mut app, ambiguous_outcome());
+        let width = 300.0;
+        let ctx = egui::Context::default();
+        scancraft_ui::fonts::install(&ctx);
+        ctx.enable_accesskit();
+        let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width + 40.0, 3000.0))), ..Default::default() };
+        let out = ctx.run_ui(input, |ui| {
+            ui.set_width(width);
+            scancraft_ui::kit::scope(ui, |ui| crate::ui_panels::poses_preview_body(&mut app, ui));
+        });
+        let update = out.platform_output.accesskit_update.expect("AccessKit is on");
+        let lines: Vec<(String, f64)> = update.nodes.iter().filter_map(|(_, n)| Some((n.value()?.to_string(), n.bounds()?.width()))).collect();
+        for p in &app.passes {
+            let line = lines.iter().find(|(text, _)| *text == p.name).unwrap_or_else(|| panic!("no line with the whole name {:?}: {lines:?}", p.name));
+            assert!(line.1 >= f64::from(width) - 1.0, "{:?} has the card's full width, not a label column: {}", p.name, line.1);
+        }
+    }
+
+    #[test]
+    fn align_all_that_places_nothing_keeps_its_report_with_nothing_to_accept() {
+        let mut app = app_for_outcome();
+        let mut o = outcome_with_a_rival();
+        for p in &mut o.placements {
+            if !p.reference {
+                (p.pose, p.measured_pose, p.parent, p.rival) = (None, None, None, None);
+            }
+        }
+        o.edges = vec![alignment::EdgeReport { from: 2, to: 1, kind: alignment::EdgeKind::Rejected("poor fit".into()), quality: None, verdict: None, agreement: None, ambiguity: None }];
+        app.show_align_all(o);
+        assert!(app.poses_preview.is_some(), "the report with the rejected pairs stays up");
+        assert_eq!(app.stage, Stage::Align);
+        assert_eq!(app.tone, Tone::Error);
+        assert!(app.status.contains("Align Pass") && app.status.contains("Point Pairs"), "says what to try: {}", app.status);
+        assert!(app.accept_poses_blocked().is_some_and(|why| why.contains("nothing to accept")));
+        // Accept does nothing; Reject closes the report.
+        app.accept_poses();
+        assert!(app.poses_preview.is_some() && app.history.undo_label().is_none());
+        assert!(app.passes.iter().filter(|p| p.id != 1).all(|p| p.meta.alignment == AlignState::Unaligned));
+        app.reject_poses();
+        assert!(app.poses_preview.is_none());
+        // Closing an empty report rejects no proposal and keeps what to try.
+        assert!(!app.status.contains("Rejected"), "{}", app.status);
+        assert!(app.status.contains("Align Pass") && app.status.contains("Point Pairs"), "{}", app.status);
     }
 
     #[test]
@@ -5753,7 +6072,7 @@ mod tests {
     fn moving_the_project_frame_moves_everything_placed_and_undoes() {
         let mut app = app();
         add_pass(&mut app, 1, AlignState::Reference);
-        add_pass(&mut app, 2, AlignState::Aligned { method: AlignMethod::Auto, quality: None });
+        add_pass(&mut app, 2, AlignState::aligned(AlignMethod::Auto, None));
         add_pass(&mut app, 3, AlignState::Unaligned);
         // Pass 2 has a non-identity transform; its layer is placed by it as alignments leave it.
         let t2 = rt(glam::Quat::from_rotation_y(0.4), Vec3::new(1.0, 2.0, 3.0));

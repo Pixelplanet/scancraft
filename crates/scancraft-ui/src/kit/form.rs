@@ -49,23 +49,86 @@ pub fn row<R>(ui: &mut Ui, text: &str, control: impl FnOnce(&mut Ui) -> R) -> R 
 
 /// [`row`] at a given height.
 pub fn sized_row<R>(ui: &mut Ui, text: &str, height: f32, control: impl FnOnce(&mut Ui) -> R) -> R {
+    sized_row_with_response(ui, text, height, control).0
+}
+
+/// [`row`] that also returns the response of the whole row (label and control), so a tooltip
+/// shows over the label too, not only over the control.
+pub fn row_with_response<R>(ui: &mut Ui, text: &str, control: impl FnOnce(&mut Ui) -> R) -> (R, Response) {
+    sized_row_with_response(ui, text, Tokens::get().control_height, control)
+}
+
+/// The label column's width for `text` in a row `width` wide: 70 pt, or wider for a longer label,
+/// at most 45 % of the row; 0 without a label.
+fn label_column(ui: &Ui, text: &str, width: f32) -> f32 {
+    let t = Tokens::get();
+    if text.is_empty() {
+        return 0.0;
+    }
+    let natural = ui.painter().layout_no_wrap(text.to_string(), egui::FontId::proportional(t.font_label), t.dialog_label).size().x.ceil();
+    natural.max(t.form_label_width).min(width * 0.45)
+}
+
+fn sized_row_with_response<R>(ui: &mut Ui, text: &str, height: f32, control: impl FnOnce(&mut Ui) -> R) -> (R, Response) {
     let t = Tokens::get();
     let width = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
-    let natural = ui.painter().layout_no_wrap(text.to_string(), egui::FontId::proportional(t.font_label), t.dialog_label).size().x.ceil();
-    let label_width = if text.is_empty() { 0.0 } else { natural.max(t.form_label_width).min(width * 0.45) };
+    let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+    let label_width = label_column(ui, text, width);
     let label_rect = Rect::from_min_size(rect.min, vec2(label_width, rect.height()));
     if !text.is_empty() {
         paint_text(ui.painter(), label_rect, text, egui::FontId::proportional(t.font_label), t.dialog_label);
     }
     let gap = if text.is_empty() { 0.0 } else { t.space_8 };
     let control_rect = Rect::from_min_max(pos2((label_rect.right() + gap).min(rect.right()), rect.top()), rect.max);
-    ui.scope_builder(egui::UiBuilder::new().id_salt(text).max_rect(control_rect).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
-        ui.set_clip_rect(ui.clip_rect().intersect(control_rect.expand(2.0)));
-        ui.spacing_mut().text_edit_width = control_rect.width();
-        control(ui)
-    })
-    .inner
+    let inner = ui
+        .scope_builder(egui::UiBuilder::new().id_salt(text).max_rect(control_rect).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
+            ui.set_clip_rect(ui.clip_rect().intersect(control_rect.expand(2.0)));
+            ui.spacing_mut().text_edit_width = control_rect.width();
+            control(ui)
+        })
+        .inner;
+    (inner, response)
+}
+
+/// A labelled row whose value is a [`status_line`] (dot and coloured text) that wraps: the row
+/// grows to the wrapped text, where [`row`] keeps one control height and clips the lines after
+/// the first. The label sits level with the first line. Returns the whole row's response, for a
+/// tooltip over label and text.
+pub fn status_row(ui: &mut Ui, text: &str, value: &str, color: egui::Color32) -> Response {
+    let t = Tokens::get();
+    let width = ui.available_width();
+    let label_width = label_column(ui, text, width);
+    let gap = if text.is_empty() { 0.0 } else { t.space_8 };
+    let left = label_width + gap;
+    let wrap = (width - left - t.space_14).max(10.0);
+    let galley = ui.painter().layout(value.to_string(), egui::FontId::proportional(t.font_body), color, wrap);
+    let line = galley.rows.first().map_or(t.font_body, |r| r.size.y);
+    // The first line is centred in a control-high band, like a one-line row.
+    let pad = ((t.control_height - line) / 2.0).max(0.0);
+    let height = (galley.size().y + 2.0 * pad).max(t.control_height);
+    let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+    if !text.is_empty() {
+        let label_rect = Rect::from_min_size(rect.min, vec2(label_width, t.control_height));
+        paint_text(ui.painter(), label_rect, text, egui::FontId::proportional(t.font_label), t.dialog_label);
+    }
+    let x = (rect.left() + left).min(rect.right());
+    let top = rect.top() + pad;
+    ui.painter().circle_filled(pos2(x + t.space_4, top + line / 2.0 + 1.0), t.space_3, color);
+    ui.painter().galley(pos2(x + t.space_14, top), galley, color);
+    response
+}
+
+/// The name of an item in a report list (a pass in the Align All card) on a full-width line of
+/// its own, in the form ink: it wraps instead of being cut, so long names that differ only at the
+/// end stay apart. Its details go under it, indented. Returns the line's response, for a tooltip.
+pub fn item_heading(ui: &mut Ui, text: &str) -> Response {
+    let t = Tokens::get();
+    let width = ui.available_width();
+    let galley = ui.painter().layout(text.to_string(), egui::FontId::proportional(t.font_label), t.form_ink, width.max(10.0));
+    let (rect, response) = ui.allocate_exact_size(vec2(width, galley.size().y.max(t.space_16)), Sense::hover());
+    ui.painter().galley(rect.min, galley, t.form_ink);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, text));
+    response
 }
 
 /// Upper-case semibold caption (`section_heading`).
@@ -669,6 +732,57 @@ mod tests {
         let destructive = r.destructive.unwrap();
         assert_eq!(cancel.rect.right(), primary.rect.left() - t.space_6);
         assert!(destructive.rect.right() <= cancel.rect.left() - t.space_6 + 0.01, "destructive overlapped cancel");
+    }
+
+    #[test]
+    fn a_status_row_grows_to_its_wrapped_text_and_a_short_one_keeps_the_row_height() {
+        let t = Tokens::get();
+        let long = "Uncertain · RMS 0.31 mm · from a pass with a long name that has to wrap onto further lines";
+        let (_, (short, wrapped, lines, text_height, plain)) = run(|ui| {
+            ui.set_width(260.0);
+            let short = status_row(ui, "Scan 2", "Good", t.agent_ok).rect;
+            let wrapped = status_row(ui, "Scan 2", long, t.warning).rect;
+            // The same text laid out at the row's text width (the label column, gap and dot off).
+            let wrap = 260.0 - t.form_label_width - t.space_8 - t.space_14;
+            let galley = ui.painter().layout(long.to_string(), egui::FontId::proportional(t.font_body), t.warning, wrap);
+            // kit::row with the same long status line: the whole row's rect, not its control's.
+            let plain = row_with_response(ui, "Scan 2", |ui| status_line(ui, long, t.warning)).1.rect;
+            (short, wrapped, galley.rows.len(), galley.size().y, plain)
+        });
+        assert_eq!(short.height(), t.control_height, "one line: a row like any other");
+        assert!(lines >= 3, "the test text wraps onto several lines: {lines}");
+        assert!(wrapped.height() >= text_height, "the row holds every wrapped line: {wrapped:?} for {text_height}");
+        assert!(wrapped.height() > short.height() + t.font_body, "the row grows past one control height: {wrapped:?}");
+        assert_eq!(plain.height(), t.control_height, "kit::row keeps one control height (and clips), as before");
+    }
+
+    #[test]
+    fn an_item_heading_wraps_a_long_name_instead_of_cutting_it() {
+        let t = Tokens::get();
+        let long = "plate_screws_bosses_ribs-pass-2 (2) with a few more words so that it has to wrap";
+        let (_, (short, wrapped, text_height)) = run(|ui| {
+            ui.set_width(200.0);
+            let short = item_heading(ui, "Scan 2").rect;
+            let wrapped = item_heading(ui, long).rect;
+            let galley = ui.painter().layout(long.to_string(), egui::FontId::proportional(t.font_label), t.form_ink, 200.0);
+            (short, wrapped, galley.size().y)
+        });
+        assert_eq!(short.width(), 200.0, "the name has the full width, no label column");
+        assert!(text_height > t.font_label * 2.0, "the test name wraps: {text_height}");
+        assert!(wrapped.height() >= text_height, "every wrapped line has room: {wrapped:?} for {text_height}");
+    }
+
+    #[test]
+    fn row_with_response_covers_the_label_too() {
+        let t = Tokens::get();
+        let (_, (row, control)) = run(|ui| {
+            ui.set_width(260.0);
+            let (control, row) = row_with_response(ui, "Placement", |ui| value_text(ui, "1 of 2 · best", false).rect);
+            (row.rect, control)
+        });
+        assert_eq!(row.height(), t.control_height);
+        assert!(row.left() < control.left() - t.form_label_width + 1.0, "the response starts at the label: {row:?} / {control:?}");
+        assert!(row.right() >= control.right() - 0.5);
     }
 
     #[test]

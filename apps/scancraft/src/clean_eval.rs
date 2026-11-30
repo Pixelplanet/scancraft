@@ -62,7 +62,7 @@ fn app_with(passes: &[PassData], keep: impl Fn(u8) -> bool, object_set: bool) ->
         let transform = app_pipeline::to_transform(&p.pass_to_part);
         let mut meta = PassMeta::imported(format!("{}.ply", p.name));
         meta.transform = transform;
-        meta.alignment = if i == 0 { AlignState::Reference } else { AlignState::Aligned { method: AlignMethod::Auto, quality: None } };
+        meta.alignment = if i == 0 { AlignState::Reference } else { AlignState::aligned(AlignMethod::Auto, None) };
         meta.object_set = object_set;
         let edit = Arc::new(PointCloud::from_points(kept.clone()));
         app.passes.push(ScanPass {
