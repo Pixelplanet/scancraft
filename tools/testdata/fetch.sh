@@ -43,8 +43,9 @@ done
 [ -f "$manifest" ] || die "manifest not found: $manifest"
 names=() hashes=() sizes=() urls=()
 while read -r name hash size url extra || [ -n "${name:-}" ]; do
+    # In a CRLF manifest (Windows checkout or editor) the CR sits on the line's last field.
+    name="${name%$'\r'}" hash="${hash%$'\r'}" size="${size%$'\r'}" url="${url%$'\r'}" extra="${extra%$'\r'}"
     case "${name:-#}" in "#"*) continue ;; esac
-    url="${url%$'\r'}" extra="${extra%$'\r'}"
     case "$name" in *[!A-Za-z0-9._-]*) hash="bad" ;; esac
     case "$hash" in *[!0-9a-f]* | "") hash="bad" ;; esac
     [ ${#hash} -eq 64 ] && [ -n "$url" ] && [ -z "${extra:-}" ] && [ -n "${size##*[!0-9]*}" ] ||

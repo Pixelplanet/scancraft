@@ -1,2 +1,4 @@
 # Shell scripts keep LF line endings on every platform (Git Bash cannot run them with CRLF).
 *.sh text eol=lf
+# The test data manifest is read by fetch.sh; keep it LF too (the script also accepts CRLF).
+testdata/sets.txt text eol=lf
