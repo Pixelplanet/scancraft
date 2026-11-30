@@ -118,6 +118,19 @@ pub fn status_row(ui: &mut Ui, text: &str, value: &str, color: egui::Color32) ->
     response
 }
 
+/// The name of an item in a report list (a pass in the Align All card) on a full-width line of
+/// its own, in the form ink: it wraps instead of being cut, so long names that differ only at the
+/// end stay apart. Its details go under it, indented. Returns the line's response, for a tooltip.
+pub fn item_heading(ui: &mut Ui, text: &str) -> Response {
+    let t = Tokens::get();
+    let width = ui.available_width();
+    let galley = ui.painter().layout(text.to_string(), egui::FontId::proportional(t.font_label), t.form_ink, width.max(10.0));
+    let (rect, response) = ui.allocate_exact_size(vec2(width, galley.size().y.max(t.space_16)), Sense::hover());
+    ui.painter().galley(rect.min, galley, t.form_ink);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, text));
+    response
+}
+
 /// Upper-case semibold caption (`section_heading`).
 pub fn section_heading(ui: &mut Ui, title: &str) {
     let t = Tokens::get();
@@ -741,6 +754,22 @@ mod tests {
         assert!(wrapped.height() >= text_height, "the row holds every wrapped line: {wrapped:?} for {text_height}");
         assert!(wrapped.height() > short.height() + t.font_body, "the row grows past one control height: {wrapped:?}");
         assert_eq!(plain.height(), t.control_height, "kit::row keeps one control height (and clips), as before");
+    }
+
+    #[test]
+    fn an_item_heading_wraps_a_long_name_instead_of_cutting_it() {
+        let t = Tokens::get();
+        let long = "plate_screws_bosses_ribs-pass-2 (2) with a few more words so that it has to wrap";
+        let (_, (short, wrapped, text_height)) = run(|ui| {
+            ui.set_width(200.0);
+            let short = item_heading(ui, "Scan 2").rect;
+            let wrapped = item_heading(ui, long).rect;
+            let galley = ui.painter().layout(long.to_string(), egui::FontId::proportional(t.font_label), t.form_ink, 200.0);
+            (short, wrapped, galley.size().y)
+        });
+        assert_eq!(short.width(), 200.0, "the name has the full width, no label column");
+        assert!(text_height > t.font_label * 2.0, "the test name wraps: {text_height}");
+        assert!(wrapped.height() >= text_height, "every wrapped line has room: {wrapped:?} for {text_height}");
     }
 
     #[test]
