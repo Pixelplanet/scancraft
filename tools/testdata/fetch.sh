@@ -84,15 +84,16 @@ sha256_of() { # file (read from stdin: sha256sum escapes some file names in its 
     fi
 }
 
+# A connection that goes silent mid-download is aborted (under 10 kB/s for 60 s) and retried,
+# instead of hanging until a job's run limit.
 download() { # url file
     if command -v curl > /dev/null 2>&1; then
-        if [ -t 2 ]; then
-            curl -fL --retry 3 --progress-bar -o "$2" "$1"
-        else
-            curl -fL --retry 3 -sS -o "$2" "$1"
-        fi
+        local show=-sS
+        [ ! -t 2 ] || show=--progress-bar
+        curl -fL --retry 3 --retry-delay 2 --connect-timeout 30 --speed-limit 10000 --speed-time 60 \
+            "$show" -o "$2" "$1"
     else
-        wget --tries=3 -q -O "$2" "$1"
+        wget --tries=3 --timeout=60 -q -O "$2" "$1"
     fi
 }
 
