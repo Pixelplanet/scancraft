@@ -1541,7 +1541,7 @@ fn indented<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
 
 
 /// Align All or Refine All waiting for a decision: per pass and per pair, then Accept / Reject.
-fn poses_preview_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
+pub(crate) fn poses_preview_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get();
     let Some(preview) = &app.poses_preview else { return };
     let mut switch: Option<u32> = None;
@@ -1555,8 +1555,11 @@ fn poses_preview_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
             };
             kit::note(ui, note);
             ui.add_space(t.space_4);
-            for p in &o.placements {
+            for (i, p) in o.placements.iter().enumerate() {
                 let name = pass_name(app, p.id);
+                if i > 0 {
+                    ui.add_space(t.space_4);
+                }
                 let (text, colour) = match (p.reference, p.pose, p.quality) {
                     (true, _, _) => ("reference".to_string(), t.accent),
                     (false, None, _) => ("could not be placed".to_string(), t.error),
@@ -1573,28 +1576,31 @@ fn poses_preview_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                         }
                     }
                 };
-                // The whole verdict and "from <pass>" stay readable: the row grows when it wraps.
-                kit::status_row(ui, &name, &text, colour);
-                if let Some(a) = p.ambiguity {
-                    // "below" only when the ambiguous pair is this pass's own (its button is right here).
-                    let step = ambiguity_step_owner(o, &a).map(|owner| if owner == p.id { "below".to_string() } else { format!("under {}", pass_name(app, owner)) });
-                    let tip = ambiguity_tip(app, &a, step.as_deref());
-                    indented(ui, |ui| ui.scope(|ui| kit::status_line(ui, &format!("Ambiguous · another placement fits almost as well ({:.0} %)", a.ratio * 100.0), t.warning)).response.on_hover_text(tip));
-                }
-                // Its own pair has a rival: step to it (the passes hanging from this one move
-                // along). Indented under its pass, so it never reads as the next pass's.
-                if let Some(r) = p.rival {
-                    let which = if r.chosen { format!("2 of 2 · {:.0} %", r.ratio * 100.0) } else { "1 of 2 · best".to_string() };
-                    let parent = p.parent.map(|id| pass_name(app, id)).unwrap_or_else(|| "the pass it was placed from".to_string());
-                    indented(ui, |ui| {
+                // The pass name on a full-width line of its own (passes named alike differ only
+                // at the end, which a label column cuts off); everything about the pass goes under
+                // it, indented, so the verdict, the Ambiguous line and the Placement controls never
+                // read as the next pass's, and the verdict wraps across the card's width.
+                kit::item_heading(ui, &name);
+                indented(ui, |ui| {
+                    kit::status_line(ui, &text, colour);
+                    if let Some(a) = p.ambiguity {
+                        // "below" only when the ambiguous pair is this pass's own (its button is right here).
+                        let step = ambiguity_step_owner(o, &a).map(|owner| if owner == p.id { "below".to_string() } else { format!("under {}", pass_name(app, owner)) });
+                        let tip = ambiguity_tip(app, &a, step.as_deref());
+                        ui.scope(|ui| kit::status_line(ui, &format!("Ambiguous · another placement fits almost as well ({:.0} %)", a.ratio * 100.0), t.warning)).response.on_hover_text(tip);
+                    }
+                    // Its own pair has a rival: step to it (the passes hanging from this one move along).
+                    if let Some(r) = p.rival {
+                        let which = if r.chosen { format!("2 of 2 · {:.0} %", r.ratio * 100.0) } else { "1 of 2 · best".to_string() };
+                        let parent = p.parent.map(|id| pass_name(app, id)).unwrap_or_else(|| "the pass it was placed from".to_string());
                         kit::row_with_response(ui, "Placement", |ui| kit::value_text(ui, &which, false)).1.on_hover_text(format!(
                             "The placement of {name} against {parent}. The percentage is the rival's score over the best placement's (judged the way the Ambiguous line is); the rival is never shown as Good."
                         ));
                         if kit::wide_button(ui, "Next Placement", Button::Normal, true).on_hover_text(format!("Show the other placement of {name}; the passes placed through it move along. Accept takes what is shown.")).clicked() {
                             switch = Some(p.id);
                         }
-                    });
-                }
+                    }
+                });
             }
             let unplaced: Vec<String> = o.placements.iter().filter(|p| !p.reference && p.pose.is_none()).map(|p| pass_name(app, p.id)).collect();
             if o.moved().next().is_none() {
@@ -1664,10 +1670,14 @@ fn poses_preview_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                 for (id, q) in &r.qualities {
                     // A guess stays a guess after refining: the verdict the pass gets on Accept.
                     let v = refined_verdict(app, *id, q);
-                    kit::status_row(ui, &pass_name(app, *id), &quality_summary_as(q, v), verdict_colour(v, &t));
-                    if let Some(d) = app.passes.iter().find(|p| p.id == *id).and_then(|p| p.meta.alignment.doubt()) {
-                        indented(ui, |ui| ui.scope(|ui| kit::status_line(ui, &d.headline(), t.warning)).response.on_hover_text(doubt_tip(d)));
-                    }
+                    // Like the Align All rows: the full name on its own line, the verdict under it.
+                    kit::item_heading(ui, &pass_name(app, *id));
+                    indented(ui, |ui| {
+                        kit::status_line(ui, &quality_summary_as(q, v), verdict_colour(v, &t));
+                        if let Some(d) = app.passes.iter().find(|p| p.id == *id).and_then(|p| p.meta.alignment.doubt()) {
+                            ui.scope(|ui| kit::status_line(ui, &d.headline(), t.warning)).response.on_hover_text(doubt_tip(d));
+                        }
+                    });
                 }
             });
         }

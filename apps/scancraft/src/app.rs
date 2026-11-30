@@ -4679,6 +4679,33 @@ mod tests {
     }
 
     #[test]
+    fn the_align_all_card_shows_each_pass_name_whole_on_a_line_of_its_own() {
+        // Passes named alike differ only at the end, which a label column cut off: every row
+        // read "plate_screws_bos...". The card is drawn headless at its usual width.
+        let mut app = app_for_outcome();
+        for p in &mut app.passes {
+            p.name = format!("plate_screws_bosses_ribs-pass-{}", p.id);
+        }
+        app.passes[2].name = "plate_screws_bosses_ribs-pass-2 (2)".into();
+        propose(&mut app, ambiguous_outcome());
+        let width = 300.0;
+        let ctx = egui::Context::default();
+        scancraft_ui::fonts::install(&ctx);
+        ctx.enable_accesskit();
+        let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width + 40.0, 3000.0))), ..Default::default() };
+        let out = ctx.run_ui(input, |ui| {
+            ui.set_width(width);
+            scancraft_ui::kit::scope(ui, |ui| crate::ui_panels::poses_preview_body(&mut app, ui));
+        });
+        let update = out.platform_output.accesskit_update.expect("AccessKit is on");
+        let lines: Vec<(String, f64)> = update.nodes.iter().filter_map(|(_, n)| Some((n.value()?.to_string(), n.bounds()?.width()))).collect();
+        for p in &app.passes {
+            let line = lines.iter().find(|(text, _)| *text == p.name).unwrap_or_else(|| panic!("no line with the whole name {:?}: {lines:?}", p.name));
+            assert!(line.1 >= f64::from(width) - 1.0, "{:?} has the card's full width, not a label column: {}", p.name, line.1);
+        }
+    }
+
+    #[test]
     fn align_all_that_places_nothing_keeps_its_report_with_nothing_to_accept() {
         let mut app = app_for_outcome();
         let mut o = outcome_with_a_rival();
