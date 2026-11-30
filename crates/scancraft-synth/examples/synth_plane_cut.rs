@@ -52,12 +52,14 @@ fn main() {
         }
         return;
     }
-    let positional: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
+    // `--margins` takes a value (which is not a positional argument).
+    let positional: Vec<&String> = args.iter().enumerate().filter(|(i, a)| !a.starts_with("--") && (*i == 0 || args[*i - 1] != "--margins")).map(|(_, a)| a).collect();
     let (Some(data), Some(out)) = (positional.first(), positional.get(1)) else {
-        eprintln!("usage: synth_plane_cut <data dir> <out dir> [filter] [--solid] [--margins 0.3,0.5,1.0] [--no-shift]");
+        eprintln!("usage: synth_plane_cut <data dir> <out dir> [filter[,filter...]] [--solid] [--margins 0.3,0.5,1.0] [--no-shift]");
         std::process::exit(2);
     };
-    let filter = positional.get(2).map(|s| s.as_str()).filter(|s| !s.contains(',')).unwrap_or("");
+    // Comma-separated: a scene runs when its name contains any of the parts (`--quick`'s list).
+    let filters: Vec<&str> = positional.get(2).map(|s| s.as_str()).unwrap_or("").split(',').filter(|f| !f.is_empty()).collect();
     let solid = args.iter().any(|a| a == "--solid");
     let shift = !args.iter().any(|a| a == "--no-shift");
     let margins: Vec<f32> = args
@@ -70,7 +72,7 @@ fn main() {
     std::fs::create_dir_all(&out).expect("create the out dir");
     let mut scenes: Vec<PathBuf> = std::fs::read_dir(&data).expect("read the data dir").flatten().map(|e| e.path()).filter(|p| p.join("truth.json").is_file()).collect();
     scenes.sort();
-    let scenes: Vec<PathBuf> = scenes.into_iter().filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().contains(filter))).collect();
+    let scenes: Vec<PathBuf> = scenes.into_iter().filter(|p| filters.is_empty() || p.file_name().is_some_and(|n| filters.iter().any(|f| n.to_string_lossy().contains(f)))).collect();
 
     let mut rows: Vec<Value> = Vec::new();
     let mut text = String::new();
@@ -109,7 +111,7 @@ fn main() {
         println!("{name}: {} passes", passes.len());
         rows.extend(scene_rows);
     }
-    if shift && "perforated_grille".contains(filter) {
+    if shift && filters.iter().any(|f| "perforated_grille".contains(f)) {
         for dx in [-4.0, 4.0] {
             let Some(mut scene) = scancraft_synth::scenes::build("perforated_grille", &Default::default()) else { break };
             let moved = scancraft_synth::scenes::shift_marker_block(&mut scene, dx);
