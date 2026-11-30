@@ -379,14 +379,30 @@ fn sample(points: &[scancraft_core::Point3D], max: usize, colour: [u8; 3], to_fr
 }
 
 /// The doubt over a pass Align All placed: it was placed through a pair with a rival, or a rival
-/// placement is shown for it or for a pass it hangs from ([`PlacementDoubt`]).
-fn align_all_doubt(p: &crate::alignment::Placement) -> Option<PlacementDoubt> {
+/// placement is shown for it or for a pass it hangs from ([`PlacementDoubt`]). For an
+/// alternative the ratio is the chosen rival's (the pass's own, or that of the pass it moved
+/// along with), not the strongest ambiguity on its way to the reference.
+fn align_all_doubt(o: &AlignAllOutcome, p: &crate::alignment::Placement) -> Option<PlacementDoubt> {
     let alternative = p.moved_from_measured();
     if p.ambiguity.is_none() && !alternative {
         return None;
     }
-    let own = p.rival.filter(|r| r.chosen).map(|r| r.ratio);
-    Some(PlacementDoubt { ratio: own.or(p.ambiguity.map(|a| a.ratio)), alternative })
+    if !alternative {
+        return Some(PlacementDoubt { ratio: p.ambiguity.map(|a| a.ratio), alternative });
+    }
+    // Up the tree to the pass whose rival was chosen (bounded: the tree has no cycles, but a
+    // malformed outcome must not hang the app).
+    let mut at = Some(p);
+    let mut ratio = None;
+    for _ in 0..=o.placements.len() {
+        let Some(q) = at else { break };
+        if let Some(r) = q.rival.filter(|r| r.chosen) {
+            ratio = Some(r.ratio);
+            break;
+        }
+        at = q.parent.and_then(|id| o.placements.iter().find(|x| x.id == id));
+    }
+    Some(PlacementDoubt { ratio, alternative })
 }
 
 /// The doubt over the placement an Align Pass preview would accept: an alternative to the best
@@ -868,7 +884,7 @@ impl ScanCraftApp {
                 o.moved()
                     .filter_map(|p| {
                         let quality = if p.moved_from_measured() { None } else { p.quality };
-                        p.pose.map(|t| (p.id, t, AlignState::Aligned { method: AlignMethod::AllPasses, quality, doubt: align_all_doubt(p) }))
+                        p.pose.map(|t| (p.id, t, AlignState::Aligned { method: AlignMethod::AllPasses, quality, doubt: align_all_doubt(o, p) }))
                     })
                     .collect(),
             ),
@@ -885,10 +901,6 @@ impl ScanCraftApp {
                     .collect(),
             ),
         };
-        let ambiguous: Vec<String> = match &preview.proposal {
-            Proposal::AlignAll(_) => placements.iter().filter(|(_, _, s)| s.doubt().is_some()).map(|(id, _, _)| self.pass_name(*id)).collect(),
-            Proposal::Refine(_) => Vec::new(),
-        };
         self.record(self.snapshot(label));
         let n = placements.len();
         for (id, pose, state) in placements {
@@ -898,8 +910,12 @@ impl ScanCraftApp {
         self.invalidate_derived("The alignment changed");
         let unaligned: Vec<String> = self.passes.iter().filter(|p| p.meta.alignment == AlignState::Unaligned).map(|p| p.name.clone()).collect();
         let passes = format!("{n} pass{}", if n == 1 { "" } else { "es" });
+        // Refining keeps a guess: the status says so rather than sending the user on to Merge.
         if matches!(preview.proposal, Proposal::Refine(_)) {
-            self.say(Tone::Success, format!("Refined {passes}. Next: Merge"));
+            match self.guesses_status() {
+                Some(guesses) => self.say(Tone::Warning, format!("Refined {passes}; {guesses}")),
+                None => self.say(Tone::Success, format!("Refined {passes}. Next: Merge")),
+            }
             return;
         }
         // Both what is still to place and what is a guess: neither hides the other.
@@ -908,10 +924,7 @@ impl ScanCraftApp {
             let (is, it) = if unaligned.len() == 1 { ("is", "it") } else { ("are", "them") };
             warnings.push(format!("{} {is} still not aligned (try Align Pass or Point Pairs for {it})", unaligned.join(", ")));
         }
-        if !ambiguous.is_empty() {
-            let it = if ambiguous.len() == 1 { "it" } else { "them" };
-            warnings.push(format!("another placement fits almost as well for {} · check {it} before Merge", ambiguous.join(", ")));
-        }
+        warnings.extend(self.guesses_status());
         if warnings.is_empty() {
             self.say(Tone::Success, format!("Placed {passes}. Next: Merge"));
         } else {
@@ -919,9 +932,35 @@ impl ScanCraftApp {
         }
     }
 
+    /// The placed passes that are still a guess, for a status line: the ambiguous ones and those at
+    /// an alternative placement named apart, then "check it / them before Merge". `None` when
+    /// nothing is in doubt.
+    pub(super) fn guesses_status(&self) -> Option<String> {
+        let names = |alternative: bool| -> Vec<String> {
+            self.passes.iter().filter(|p| p.meta.alignment.doubt().is_some_and(|d| d.alternative == alternative)).map(|p| p.name.clone()).collect()
+        };
+        let (ambiguous, alternatives) = (names(false), names(true));
+        let mut parts = Vec::new();
+        if !ambiguous.is_empty() {
+            parts.push(format!("another placement fits almost as well for {}", ambiguous.join(", ")));
+        }
+        if !alternatives.is_empty() {
+            let is = if alternatives.len() == 1 { "is at an alternative placement" } else { "are at alternative placements" };
+            parts.push(format!("{} {is}", alternatives.join(", ")));
+        }
+        if parts.is_empty() {
+            return None;
+        }
+        let it = if ambiguous.len() + alternatives.len() == 1 { "it" } else { "them" };
+        Some(format!("{} · check {it} before Merge", parts.join("; ")))
+    }
+
     pub fn reject_poses(&mut self) {
-        if self.poses_preview.take().is_some() {
-            self.say(Tone::Normal, "Rejected the proposed alignment; the passes are unchanged");
+        let Some(preview) = self.poses_preview.take() else { return };
+        match &preview.proposal {
+            // An empty report proposed nothing: closing it keeps what to try next.
+            Proposal::AlignAll(o) if o.moved().next().is_none() => self.say(Tone::Normal, "Closed the Align All report · try Align Pass on each pass, or Point Pairs"),
+            _ => self.say(Tone::Normal, "Rejected the proposed alignment; the passes are unchanged"),
         }
     }
 
@@ -1068,7 +1107,11 @@ impl ScanCraftApp {
                 self.say(Tone::Warning, format!("{what} · check it before Merge{then}"));
             }
             (None, Some(n)) => self.say(Tone::Success, format!("Aligned {name}. Next: {n}")),
-            (None, None) => self.say(Tone::Success, format!("Aligned {name}. All passes are aligned: Refine, then Merge")),
+            // Every pass is placed, but others may still be guesses: check those before Merge.
+            (None, None) => match self.guesses_status() {
+                Some(guesses) => self.say(Tone::Warning, format!("Aligned {name}; {guesses}")),
+                None => self.say(Tone::Success, format!("Aligned {name}. All passes are aligned: Refine All, then Merge")),
+            },
         }
     }
 

@@ -41,7 +41,7 @@ fn doubt_tip(d: crate::project::PlacementDoubt) -> String {
     };
     format!(
         "{what} Check it in the view before Merge. If it is wrong, Align Pass on this pass steps through the placements (Next Placement), or Point Pairs places it by hand. \
-         Accepting Point Pairs or an Align Pass result that is not ambiguous clears this warning; Refine keeps it."
+         Accepting Point Pairs or an Align Pass result that is not ambiguous clears this warning; Refine All keeps it."
     )
 }
 
@@ -67,13 +67,8 @@ fn quality_rows(ui: &mut egui::Ui, q: &scancraft_align::Quality, verdict: scancr
     }
 }
 
-/// One line on a fit: verdict, then the measure that matters (wall or RMS).
-fn quality_summary(q: &scancraft_align::Quality) -> String {
-    quality_summary_as(q, q.verdict())
-}
-
-/// [`quality_summary`] under `verdict`, one the caller checked further (an ambiguous placement is
-/// never Good).
+/// One line on a fit under `verdict` (the fit's own, or one the caller checked further: an
+/// ambiguous placement is never Good), then the measure that matters (wall or RMS).
 fn quality_summary_as(q: &scancraft_align::Quality, verdict: scancraft_align::Verdict) -> String {
     let mut parts = vec![verdict.label().to_string()];
     if let Some(w) = q.wall() {
@@ -1523,6 +1518,21 @@ fn rival_owner(o: &alignment::AlignAllOutcome, pair: (u32, u32)) -> Option<&alig
     o.placements.iter().find(|p| p.rival.is_some() && ((p.id, p.parent) == (pair.0, Some(pair.1)) || (p.id, p.parent) == (pair.1, Some(pair.0))))
 }
 
+/// The pass whose Next Placement button in the Align All card decides `a`, the ambiguity `p` was
+/// placed through: `p` itself when it is the pass's own pair with its parent, else the pass of
+/// that pair further up the tree. `None` when no button in the card steps that pair.
+pub(crate) fn ambiguity_step_owner(o: &alignment::AlignAllOutcome, a: &alignment::PairAmbiguity) -> Option<u32> {
+    rival_owner(o, a.pair).map(|q| q.id)
+}
+
+/// The verdict the Refine All preview shows for a refined pass: the new fit's, never Good while
+/// the pass's placement is still a guess (Refine All keeps the doubt, so this is the verdict the
+/// pass has after Accept).
+pub(crate) fn refined_verdict(app: &ScanCraftApp, id: u32, q: &scancraft_align::Quality) -> scancraft_align::Verdict {
+    let doubt = app.passes.iter().find(|p| p.id == id).and_then(|p| p.meta.alignment.doubt());
+    alignment::placed_verdict(q, doubt.is_some())
+}
+
 /// Lines that belong to the line above: indented by the width of a status line's dot.
 fn indented<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     let t = Tokens::get();
@@ -1538,7 +1548,12 @@ fn poses_preview_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     match &preview.proposal {
         Proposal::AlignAll(o) => {
             kit::section_heading(ui, "Align All");
-            kit::note(ui, "Every pass was aligned against every other; the passes are shown in their colours where they would go.");
+            let note = if o.moved().next().is_none() {
+                "Every pass was aligned against every other; none could be placed."
+            } else {
+                "Every pass was aligned against every other; the passes are shown in their colours where they would go."
+            };
+            kit::note(ui, note);
             ui.add_space(t.space_4);
             for p in &o.placements {
                 let name = pass_name(app, p.id);
@@ -1561,7 +1576,8 @@ fn poses_preview_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                 // The whole verdict and "from <pass>" stay readable: the row grows when it wraps.
                 kit::status_row(ui, &name, &text, colour);
                 if let Some(a) = p.ambiguity {
-                    let step = if p.rival.is_some() { Some("below".to_string()) } else { rival_owner(o, a.pair).map(|q| format!("under {}", pass_name(app, q.id))) };
+                    // "below" only when the ambiguous pair is this pass's own (its button is right here).
+                    let step = ambiguity_step_owner(o, &a).map(|owner| if owner == p.id { "below".to_string() } else { format!("under {}", pass_name(app, owner)) });
                     let tip = ambiguity_tip(app, &a, step.as_deref());
                     indented(ui, |ui| ui.scope(|ui| kit::status_line(ui, &format!("Ambiguous · another placement fits almost as well ({:.0} %)", a.ratio * 100.0), t.warning)).response.on_hover_text(tip));
                 }
@@ -1646,7 +1662,12 @@ fn poses_preview_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
             });
             kit::section(ui, "refine_passes", "Passes after", true, |ui| {
                 for (id, q) in &r.qualities {
-                    kit::row(ui, &pass_name(app, *id), |ui| kit::status_line(ui, &quality_summary(q), verdict_colour(q.verdict(), &t)));
+                    // A guess stays a guess after refining: the verdict the pass gets on Accept.
+                    let v = refined_verdict(app, *id, q);
+                    kit::status_row(ui, &pass_name(app, *id), &quality_summary_as(q, v), verdict_colour(v, &t));
+                    if let Some(d) = app.passes.iter().find(|p| p.id == *id).and_then(|p| p.meta.alignment.doubt()) {
+                        indented(ui, |ui| ui.scope(|ui| kit::status_line(ui, &d.headline(), t.warning)).response.on_hover_text(doubt_tip(d)));
+                    }
                 }
             });
         }
@@ -1893,7 +1914,8 @@ fn selection_section(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                 capture_rows(app, ui, p);
             }
             let t = Tokens::get();
-            kit::status_row(ui, "Alignment", &p.meta.alignment.label(), align_colour(p.meta.alignment, &t));
+            // The doubt has its own line below: the label does not say it twice.
+            kit::status_row(ui, "Alignment", &p.meta.alignment.label_without_doubt(), align_colour(p.meta.alignment, &t));
             match (p.meta.alignment, p.meta.alignment.verdict()) {
                 (AlignState::Aligned { quality: Some(q), .. }, Some(v)) => quality_rows(ui, &q, v),
                 // A rival accepted in Align All: nothing measured the pass where it is.

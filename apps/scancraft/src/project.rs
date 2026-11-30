@@ -137,6 +137,14 @@ impl AlignState {
         }
     }
 
+    /// [`label`](Self::label) without the doubt's words, where the doubt has a line of its own.
+    pub fn label_without_doubt(self) -> String {
+        match self {
+            AlignState::Aligned { method, quality, doubt: Some(_) } => AlignState::Aligned { method, quality, doubt: None }.label(),
+            other => other.label(),
+        }
+    }
+
     pub fn label(self) -> String {
         match self {
             AlignState::Reference => "Reference".into(),
