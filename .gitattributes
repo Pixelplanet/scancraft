@@ -1,0 +1,2 @@
+# Shell scripts keep LF line endings on every platform (Git Bash cannot run them with CRLF).
+*.sh text eol=lf
