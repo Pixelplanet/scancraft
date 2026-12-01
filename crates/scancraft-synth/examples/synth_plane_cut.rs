@@ -471,6 +471,7 @@ fn real_scan(path: &Path) {
     let cut = app_pipeline::plane_cut(points, 0.5);
     let (after, sure) = app_pipeline::isolate_after_cut(points, &cut);
     let both = before.object.iter().zip(&after.object).filter(|(a, b)| **a && **b).count();
+    let extra = after.kept.saturating_sub(both);
     let removed = cut.kept.iter().filter(|k| !**k).count();
     println!("{}: {} points", path.display(), points.len());
     println!("    Before A        kept {:>8} (fallback {})", before.kept, before.fallback);
@@ -478,5 +479,5 @@ fn real_scan(path: &Path) {
         Some(f) => println!("    Plane Cut       {:?} normal {:.4} {:.4} {:.4}, {} inliers, {:.3} mm RMS: deletes {removed}", f.source, f.plane.normal.x, f.plane.normal.y, f.plane.normal.z, f.inliers, f.rms_mm),
         None => println!("    Plane Cut       grid (no table): deletes {removed}"),
     }
-    println!("    After 0.5 mm    kept {:>8} (fallback {}, margin {sure:.2}); of Before A's object {both} ({:.1} %)", after.kept, after.fallback, 100.0 * both as f64 / before.kept.max(1) as f64);
+    println!("    After 0.5 mm    kept {:>8} (fallback {}, margin {sure:.2}); of Before A's object {both} ({:.1} %), {extra} beyond Before A", after.kept, after.fallback, 100.0 * both as f64 / before.kept.max(1) as f64);
 }
