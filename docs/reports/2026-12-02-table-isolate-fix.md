@@ -33,9 +33,9 @@ only when the closest pair is above the band", with the extra `reaches_down` gua
 fragment that touches the band beside the object's foot cannot sneak in through its upper part.
 
 Test: `segment::tests::after_a_cut_upper_fragments_join_across_sparse_gaps_while_clutter_stays_out`
-now also plants a 3 mm tall speckle 5 mm from the box's +X wall with its lowest point exactly on
-the cut band (placed against a probe table fit, so the boundary does not depend on float
-rounding). The upper shell chain still joins.
+now also plants a 3 mm tall speckle 5 mm from the box's +X wall with its lowest point 0.2 mm
+below the cut band, so `reaches_down` and not a float comparison keeps it out. The upper shell
+chain still joins.
 
 `segment::tests::floating_clutter_over_a_low_part_uses_the_tight_gap` is the discriminating
 case: a 60 x 60 x 1.4 mm plate on the table (its top below the band, like a marker block's foam)
@@ -48,8 +48,10 @@ stays out because the chosen side of the closest pair is below the band.
 - Negative-seed pieces now feed the guard too, unconditionally: pieces next to a user-marked
   "not this" piece no longer attach to the object.
 - A resting piece is a blocker only when it is a real object: at least `min_object_points`
-  (200) and not a thin sheet (`principal_axes` smallest spread, same rule as `plane_like`), so
-  a 25-point table remnant between the object and a fragment no longer blocks the fragment.
+  (200) and not a flat sheet lying at the cut (thin in the `plane_like` sense *and* lying flat
+  there), so a 25-point table remnant or a larger sheet of table residue between the object and
+  a fragment no longer blocks the fragment. A thin piece standing on the table (the edge of a
+  plate, a bracket) is a real object and still guards (second-review fix; see below).
 
 Tests:
 - `segment::tests::a_negative_seed_piece_guards_fragments_near_it`: fails on `0290e05`
@@ -141,16 +143,73 @@ S2 is still at 100.0 % of its object (limit 99.9 %), S3 at 99.9 % (limit 99.6 %)
 
 - "Above the band" is strict (`> margin + RESTING_MM`); a point exactly on the band counts as
   reaching down, which is what keeps the reviewer's `z = 1.5` speckle out.
-- The speckle added to the existing test sits exactly on the band; with the probe-based
-  placement it is also kept out on `0290e05` (the base code compares with `<` and float
-  rounding puts it just below), so that particular assertion is not itself a regression test.
-  The low-part and guard tests are.
+- The speckle added to the existing test now sits 0.2 mm below the band (second-review fix), so
+  the assertion no longer depends on 1-ulp rounding; it is still kept out on `0290e05` (the base
+  code's `<` holds), so it is not itself a regression test. The low-part and guard tests are.
+- The band is a hard 1.0 mm threshold: a fragment whose lowest point is only 0.1 mm above
+  `margin + RESTING_MM`, 5 mm from the object's foot, still gets the wide gap. Accepted; the
+  alternative (a sloped distance test) needs a real-data case to tune against.
+- A small fragment that stays entirely above the band and within `join_gap_mm` of an above-band
+  chosen point still joins (pinned by
+  `a_speckle_clearly_above_the_band_still_joins_across_the_wide_gap`); see the floating-clutter
+  point above.
+- A thin flat object lying at the cut (a gasket, a sheet) does not guard fragments, because it
+  cannot be told from table residue by shape alone; a thin standing object and every non-thin
+  resting object do.
 - Floating clutter that stays entirely above the band and within `join_gap_mm` of a chosen
   point that is also above the band still joins (e.g. a marker block standing on foam beside a
   tall wall). Neither the per-pair rule the review proposed nor this one can tell it from the
   shell without shape/size evidence; it remains open.
 - Not run through the GUI app (`apps/scancraft` untouched); isolation is used by the app through
   the same `segment_on_table` call.
+
+## Review fixes (second review)
+
+A read-only review of `0290e05..6528f66` found three low-severity items. Verdicts:
+
+### 1. LOW, the Clutter 4 test did not test what it claims — fixed
+
+The speckle's lowest point sat at `band ± 1e-6`, so whether `reaches_down` fired depended on
+1-ulp rounding, and the report's "does not depend on float rounding" was wrong. It is now placed
+0.2 mm below the band (`band_above_anchor - 0.2`), so the reach-down path is what keeps it out.
+The above-band case the review asked for is a separate, clearly-above-the-band test that is
+expected to join (`a_speckle_clearly_above_the_band_still_joins_across_the_wide_gap`), pinning
+the known limit instead of hiding it. The sentence about float rounding is gone. The reviewer's
+related point (a fragment 0.1 mm above the band still gets the wide gap) is documented above.
+
+### 2. LOW, thin resting pieces no longer guarded — fixed (rule refined), test added
+
+Checked against the code: true. The `!is_thin` exclusion dropped *every* thin resting piece,
+including a thin plate standing on the table, which is a real object. The exclusion is now only
+for a thin piece that also *lies flat* at the cut (`thin(c) && lying(c)`, the same `lying` rule
+`plane_like` uses), i.e. a sheet indistinguishable from table residue. A thin standing plate
+guards again.
+
+Test: `a_flat_table_sheet_at_the_cut_does_not_guard_but_a_thin_standing_plate_does`. With the
+run-1 rule it fails (`the fragment next to the thin standing plate stays out: left 1.0`); with
+the refined rule both halves hold. A flat thin piece lying at the cut still does not guard — it
+cannot be told from table residue without more evidence; noted above.
+
+### 3. LOW, the 27-cell coarse expansion ran per point — fixed
+
+Checked against the code: true. `ProximityGrid` now keeps a `raw` `VoxelSet`; the 27 coarse
+neighbours are expanded once per distinct coarse cell instead of once per point. The coarse set
+is identical, so behaviour is unchanged; only the hash work drops (dozens of points per cell on a
+surface scan).
+
+Also updated the stale doc comments on `join_gap_mm` / `cut_join_gap_mm` (they still described
+the old "above the cut" rule).
+
+### Verification after the second review
+
+- `cargo test --release -p scancraft-fusion`: **51 passed, 0 failed** (49 + 2 new tests).
+- `cargo test --release -p scancraft-synth`: **31 passed, 0 failed, 2 ignored**.
+- `synth_plane_cut` on the 34 generated scenes (47 passes x 3 margins = 141 rows, field-by-field
+  `results.json` compare, timings excluded): **0 differences** against both `base-plane-cut`
+  (`0290e05`) and `new-plane-cut` (run 1's branch); 16 of 16 checked passes pass.
+- `synth_plane_cut --real` on S1/S2/S3: identical to run 1 — S1 291 857 (99.7 %), S2 185 472
+  (184 625 of 184 632, 847 beyond, margin inf), S3 335 152 (335 140, 12 beyond).
+- `cargo build --release -p scancraft-fusion --examples`: no warnings.
 
 ## How to rerun
 
