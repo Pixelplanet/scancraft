@@ -1991,6 +1991,7 @@ impl ScanCraftApp {
         // The open project's results are replaced, not invalidated, by the opened ones.
         self.merged = None;
         self.mesh = None;
+        self.solid_offsets = None;
         let n = opened.passes.len();
         for mut lp in opened.passes {
             let g = self.generation();

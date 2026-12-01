@@ -2213,6 +2213,7 @@ impl ScanCraftApp {
         }
         self.record(self.snapshot("Delete Mesh"));
         self.mesh = None;
+        self.solid_offsets = None;
         if self.selection == Some(Node::Mesh) {
             self.selection = None;
         }
@@ -2230,6 +2231,7 @@ impl ScanCraftApp {
         self.object_picking = None;
         self.merged = None;
         self.mesh = None;
+        self.solid_offsets = None;
         self.selection = None;
         self.framed_radius = 0.0;
         self.say(Tone::Normal, "Cleared all scan data");
@@ -4308,6 +4310,23 @@ mod tests {
         let message = solid_message(&report, &analysis, &names);
         assert!(message.starts_with("Solid of"), "{message}");
         assert!(message.ends_with(&text.join(" · ")), "{message}");
+    }
+
+    #[test]
+    fn make_solid_offset_summary_follows_its_tab() {
+        let mut app = app();
+        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+        let line = |text: &str| SolidOffsetLine { label: "Scan 1".into(), text: text.into(), tip: None, problem: false };
+        app.solid_offsets = Some(vec![line("moved 0.10 mm along its surface")]);
+        app.new_tab();
+        assert!(app.solid_offsets.is_none(), "a new tab shows no other tab's summary");
+        app.solid_offsets = Some(vec![line("moved 0.20 mm along its surface")]);
+        app.switch_tab(0);
+        let text = app.solid_offsets.as_ref().and_then(|l| l.first()).map(|l| l.text.as_str());
+        assert_eq!(text, Some("moved 0.10 mm along its surface"));
+        app.switch_tab(1);
+        let text = app.solid_offsets.as_ref().and_then(|l| l.first()).map(|l| l.text.as_str());
+        assert_eq!(text, Some("moved 0.20 mm along its surface"));
     }
 
     #[test]

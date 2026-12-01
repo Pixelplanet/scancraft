@@ -22,7 +22,9 @@ Branch `agent/j-20261201-083005-4190`, base `main` @ `3832c2a` (2026-12-01). App
      correction, and how it agrees after.
    Notes about a correction that was merely below the tolerance are left out, and the section is
    absent when nothing was corrected (one pass, or offsets off). The lines live in
-   `ScanCraftApp::solid_offsets`; undo, a new Make Solid run and any other mesh tool clear them.
+   `ScanCraftApp::solid_offsets`; undo, a new Make Solid run, any other mesh tool, deleting the
+   mesh, Clear All and opening another project clear them, and they are parked/restored with
+   their tab like the mesh.
 3. **Merge names the passes it takes whole because isolation is not sure.** The merge job records
    each pass whose automatic mask is `unsure` and keeps every point (`ObjectMask::unsure` with
    `kept == all`, exactly what Clean's pill calls "Merge takes the whole pass"), and appends
@@ -35,7 +37,8 @@ Branch `agent/j-20261201-083005-4190`, base `main` @ `3832c2a` (2026-12-01). App
 | --- | --- |
 | `make_solid_anchors_the_offsets_on_the_reference_pass` | anchor = reference pass wherever it sits; `None` without a reference; single pass |
 | `make_solid_offset_summary_names_passes_and_keeps_the_reasons_in_tooltips` | the exact sentences for a correction, a refused, a reduced and a replaced correction, the worst pair, tooltips, and that a below-tolerance note is dropped |
-| `make_solid_offset_summary_is_empty_without_a_correction` | no section for a single pass / offsets off; a refusal alone still shows |
+| `make_solid_offset_summary_is_empty_without_a_correction` | no section for a single pass / offsets off; a refusal alone still shows; reduced-then-left-alone reads as refused |
+| `make_solid_offset_summary_follows_its_tab` | the summary is parked and restored with its project tab |
 | `merge_names_the_passes_it_takes_whole_because_isolation_is_not_sure` | the real Merge job on the doubtful plate scene names the pass; the singular/plural note wording |
 | `make_solid_of_the_revo_scans_end_to_end` (ignored, real scans) | still genus 10, 1 component, 0/0 after repair, wall 3.018 mm; `anchor_scan == Some(1)` (S1 is the first imported pass, the reference); prints the summary |
 
