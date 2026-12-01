@@ -13,6 +13,7 @@ documents disagree, the one higher in this list wins.
 | [open-issues.md](open-issues.md) | Open bugs (review of the per-pass cleaning / meshing work), old vs new mesher measurements, user-requested UI features (project tabs, button placement, history timeline) |
 | [architecture/scan-modes.md](architecture/scan-modes.md) | Every scan mode and tracking mode, which combine, measured status of each, open items |
 | [protocol/device-internals.md](protocol/device-internals.md) | Ground truth about the POP 4: control interface as a shell and its encoding rules, the DSP log, DSP reload on format change, the start order, the DSP's own name for every message, firmware v5.3.99 changes |
+| [architecture/usb-transport.md](architecture/usb-transport.md) | POP 4 over USB: what Windows and published notes show, the plan (Media Foundation + UVC extension unit), phases and test rules. Plan only |
 | [architecture/scan-sessions.md](architecture/scan-sessions.md) | Projects, passes, alignment: the application's data model |
 | [architecture/splatting.md](architecture/splatting.md) | Gaussian-splat output |
 | [architecture/merge-and-ai.md](architecture/merge-and-ai.md) | Merging scans and AI object segmentation: decisions, Revo's approach, alignment test on real scans, plan |
