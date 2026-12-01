@@ -452,6 +452,17 @@ impl Connection {
     }
 }
 
+/// Why a scan worker ended (`DeviceEvent::ScanWorkerEnded`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkerEndReason {
+    /// The frame channel closed: the scanner stopped sending frames (a device error, a dropped
+    /// connection, a wedged stream).
+    StreamEnded,
+    /// The worker stopped for a reason of its own (a poisoned tracker lock, a panicking worker,
+    /// a scan mode it could not build, the interface dropping its updates).
+    Failed,
+}
+
 /// Messages from device tasks.
 pub enum DeviceEvent {
     DiscoveryFinished(Vec<DiscoveredDevice>),
@@ -462,6 +473,10 @@ pub enum DeviceEvent {
     ScanStarted(mpsc::Receiver<SensorFrame>, ScanConfig, Box<CaptureStart>),
     ScanFailed(String),
     ScanStopped,
+    /// The pass's scan worker of capture session `segment` has ended (after logging every frame
+    /// it processed), and why. A stop's event can arrive after the next capture started: the
+    /// session tells the two apart.
+    ScanWorkerEnded { pass: u32, segment: usize, reason: WorkerEndReason },
     Paused(bool),
     ParameterFailed(String),
     Disconnected,
@@ -849,6 +864,11 @@ pub fn union_bbox<'a>(boxes: impl IntoIterator<Item = &'a BoundingBox>) -> Optio
     out
 }
 
+/// A point count with a singular or plural noun: "1 point", "12,345 points".
+pub fn point_count(n: usize) -> String {
+    format!("{} point{}", thousands(n), if n == 1 { "" } else { "s" })
+}
+
 /// Group digits in thousands: 12345 -> "12,345".
 pub fn thousands(n: usize) -> String {
     let s = n.to_string();
@@ -872,6 +892,14 @@ mod tests {
         assert_eq!(thousands(999), "999");
         assert_eq!(thousands(1000), "1,000");
         assert_eq!(thousands(1234567), "1,234,567");
+    }
+
+    #[test]
+    fn point_count_is_singular_only_for_one() {
+        assert_eq!(point_count(0), "0 points");
+        assert_eq!(point_count(1), "1 point");
+        assert_eq!(point_count(2), "2 points");
+        assert_eq!(point_count(12345), "12,345 points");
     }
 
     #[test]
