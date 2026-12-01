@@ -1,0 +1,81 @@
+# Windows builds of ScanCraft.
+# - push to dev:   tests + release build; the zip and installer are kept as workflow artifacts.
+# - push to main:  the same; main only receives tested merges from dev, so its artifacts are the
+#                  release candidates.
+# - tag v*:        the same, plus a GitHub release with the zip and installer attached.
+# - manual run:    "Run workflow" on any branch (workflow_dispatch).
+name: Windows build
+
+on:
+  push:
+    branches: [dev, main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 150
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: '0'
+      CARGO_BUILD_JOBS: '3'   # thin LTO + one codegen unit: over 3 GB per rustc
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust toolchain (rust-toolchain.toml)
+        shell: pwsh
+        run: |
+          rustup show active-toolchain
+          rustc --version
+
+      - name: Cache cargo registry and build output
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            . -> target/release-dist
+
+      - name: Inno Setup
+        shell: pwsh
+        run: |
+          $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }
+          if (-not (Test-Path $iscc)) { throw "Inno Setup not found at $iscc" }
+          "ISCC=$iscc" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Tests
+        shell: pwsh
+        run: cargo test --release --workspace
+
+      - name: Release build (zip + installer)
+        shell: pwsh
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File packaging/windows/build_release.ps1 `
+            -Out dist -TargetDir target/release-dist -Iscc $env:ISCC
+          Get-ChildItem dist | Format-Table Name, Length
+
+      - name: Keep the zip and installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: scancraft-windows-${{ github.ref_name }}-${{ github.sha }}
+          path: |
+            dist/*.zip
+            dist/*.exe
+          if-no-files-found: error
+
+      - name: GitHub release (tags only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/*.zip
+            dist/*.exe
+          prerelease: true

@@ -98,11 +98,15 @@ rea xrefs <address> --binary "E:\Revopoint\Revo Scan 6\3DCamera.dll"
 - **Several agents work in parallel. Each one works in its own git worktree on its own branch,
   never in the shared checkout** (others' uncommitted changes show up there and get mixed into
   commits). Start with
-  `git fetch origin && git worktree add ../scancraft-<task> -b agent/<task> origin/main`, work
+  `git fetch origin && git worktree add ../scancraft-<task> -b agent/<task> origin/dev`, work
   and build only there, with its own `CARGO_TARGET_DIR` (e.g. `../scancraft-target-<task>`).
-  Finish by rebasing on `origin/main`, running the tests of what you touched, and pushing
-  `agent/<task>`; merge into `main` only when the user says so. Remove the worktree afterwards
+  Finish by rebasing on `origin/dev`, running the tests of what you touched, and pushing
+  `agent/<task>`; merge into `dev` only when the user says so. Remove the worktree afterwards
   (`git worktree remove`). Commit author: `Pixelplanet <Pixelplanet@users.noreply.github.com>`.
+- **Branches:** `dev` collects finished, reviewed work. `main` only receives `dev` after it has
+  been tested (tests, a local or CI build, a look at the app), with the user's OK. Every push to
+  `dev` or `main` runs `.github/workflows/windows.yml` on GitHub (workspace tests + zip and
+  installer as workflow artifacts); a tag `v*` also publishes a GitHub release with them.
 - Analyze only software and hardware we own or are authorized to examine;
   purpose is interoperability and research (see REA's `DISCLAIMER.md`).
 - Record evidence (file offset, function address, capture frame number) for
