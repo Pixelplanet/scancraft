@@ -46,12 +46,14 @@ Tool time on the 6-CPU / 13 GB sandbox, 33 scenes, `--truth-isolation --no-align
 | step | before (serial, `--jobs 1`) | after (`--jobs auto` = 6) |
 | --- | --- | --- |
 | `synth_eval` | 192 s | 166 s |
-| `synth_plane_cut` | 14 s | 14 s |
-| `synth_isolation` | 2 s | 2 s |
+| `synth_plane_cut` | 13 s | 13 s |
+| `synth_isolation` | 3 s | 3 s |
 | Make Solid end to end on the Revo scans (`--real`) | 135 s | 135 s |
 | **tool time of one pass** | **343 s** | **317 s** |
 
-(`synth_eval` measured back to back on the same commit with warm caches: 192/191 s vs 166/166 s;
+(These are the standalone tool times; the `run.sh --full --real` pass below measured Plane Cut at
+14 s and isolation at 2 s, the same within noise. `synth_eval` measured back to back on the same
+commit with warm caches: 192/191 s vs 166/166 s;
 the first, cold runs of the session took 311 vs 238 s, 1.31x.) `tools/eval/run.sh --full --real`
 end to end, with the builds up to date: **406 s** (synth_eval 171 s — its difference to 166 is
 noise —, Plane Cut 14, isolation 2, Make Solid test 135, plus the fetch and the build check).
