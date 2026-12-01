@@ -87,6 +87,9 @@ cargo test --release -p scancraft-fusion -p scancraft-synth
   -p scancraft-synth --examples`).
 - The three new tests were also run against the base commit in a separate worktree: all three
   fail there for the reasons quoted above.
+- `cargo test --release --workspace --no-fail-fast`: **779 passed, 0 failed, 22 ignored**.
+  (The first attempt with `-j6` died in the `scancraft-splat` `train_gpu` build, `sccache`
+  terminated by signal 9 on the heavy thin-LTO link; rerunning with `-j2` built and passed.)
 
 ### Synthetic Plane Cut (`synth_plane_cut` on the generated scenes, 34 scenes)
 
