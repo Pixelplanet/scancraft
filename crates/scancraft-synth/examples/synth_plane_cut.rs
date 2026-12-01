@@ -72,7 +72,7 @@ fn main() {
     std::fs::create_dir_all(&out).expect("create the out dir");
     let mut scenes: Vec<PathBuf> = std::fs::read_dir(&data).expect("read the data dir").flatten().map(|e| e.path()).filter(|p| p.join("truth.json").is_file()).collect();
     scenes.sort();
-    let scenes: Vec<PathBuf> = scenes.into_iter().filter(|p| filters.is_empty() || p.file_name().is_some_and(|n| filters.iter().any(|f| n.to_string_lossy().contains(f)))).collect();
+    let scenes: Vec<PathBuf> = scenes.into_iter().filter(|p| p.file_name().is_some_and(|n| scancraft_synth::scenes::matches_filter(&n.to_string_lossy(), &filters))).collect();
 
     let mut rows: Vec<Value> = Vec::new();
     let mut text = String::new();
@@ -111,7 +111,7 @@ fn main() {
         println!("{name}: {} passes", passes.len());
         rows.extend(scene_rows);
     }
-    if shift && filters.iter().any(|f| "perforated_grille".contains(f)) {
+    if shift && scancraft_synth::scenes::matches_filter("perforated_grille", &filters) {
         for dx in [-4.0, 4.0] {
             let Some(mut scene) = scancraft_synth::scenes::build("perforated_grille", &Default::default()) else { break };
             let moved = scancraft_synth::scenes::shift_marker_block(&mut scene, dx);

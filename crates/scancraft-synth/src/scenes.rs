@@ -36,6 +36,12 @@ pub fn build_matching(filter: &str, options: &Options) -> Vec<Scene> {
     BUILDERS.iter().filter(|(n, _)| n.contains(filter)).map(|(n, f)| finish(f(n), options)).collect()
 }
 
+/// Whether the scene `name` is selected by a comma-split command-line filter: every scene when
+/// `filters` is empty, otherwise the names that contain any part.
+pub fn matches_filter(name: &str, filters: &[&str]) -> bool {
+    filters.is_empty() || filters.iter().any(|f| name.contains(f))
+}
+
 type Builder = fn(&str) -> Scene;
 
 const BUILDERS: &[(&str, Builder)] = &[
