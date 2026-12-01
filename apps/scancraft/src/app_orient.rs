@@ -252,8 +252,21 @@ impl ScanCraftApp {
             self.mesh = Some(layer);
         }
         self.holes = None;
+        // The kept-open places are in the project frame and move with it (otherwise Make Solid
+        // would cut the old coordinates).
+        let m = t.to_mat4();
+        self.solid_keep = self
+            .solid_keep
+            .iter()
+            .map(|s| crate::model::SolidKeepSite {
+                centre: m.transform_point3(Vec3::from_array(s.centre)).to_array(),
+                normal: (t.rotation * Vec3::from_array(s.normal)).normalize_or_zero().to_array(),
+                radius_mm: s.radius_mm,
+            })
+            .collect();
         // Picking state in the old frame no longer holds (as invalidate_results does for the
         // Isolate Object and AI Segment tools).
+        self.solid_picking = None;
         self.picking = None;
         self.datum_picking = None;
         self.scale_picking = None;
@@ -269,6 +282,10 @@ impl ScanCraftApp {
         }
         self.framed_radius = 0.0;
         self.fit_view();
+        // The click targets were copies of the old points: read them again where they are now.
+        if self.tool == Some(Tool::MakeSolid) {
+            self.start_solid_picking();
+        }
     }
 
     // ------------------------------------------------------------------ Auto Orient

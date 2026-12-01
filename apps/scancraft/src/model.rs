@@ -787,6 +787,9 @@ pub struct Snapshot {
     pub merged: Option<MergedLayer>,
     pub mesh: Option<MeshLayer>,
     pub passes: Vec<PassSnapshot>,
+    /// The places Make Solid keeps open: they are in the project frame, so a step that moves
+    /// that frame (or scales the points under them) must put the old ones back on undo.
+    pub solid_keep: Vec<SolidKeepSite>,
     /// The action that leads from this state to the next one, and when it was done.
     pub label: String,
     pub at: std::time::SystemTime,
@@ -801,6 +804,7 @@ impl Default for Snapshot {
             merged: None,
             mesh: None,
             passes: Vec::new(),
+            solid_keep: Vec::new(),
             label: String::new(),
             at: std::time::SystemTime::UNIX_EPOCH,
             #[cfg(test)]

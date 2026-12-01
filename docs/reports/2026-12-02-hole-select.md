@@ -141,6 +141,62 @@ identical `dev` replay of the dump shows.
   2 623 838 triangles. No dev evaluation of the synthetic scenes was run (the chain had no
   baseline step).
 
+## Review fixes (run 2, 2026-12-01)
+
+The chain's code reviewer found 7 problems (0 high, 3 medium, 4 low), all in the app wiring of
+the kept-open places. Each was checked against the code first; verdicts:
+
+1. **medium, fixed.** Auto Orient / Datums / Scale called `move_project_frame`/`scale_pass`, which
+   moved the passes, merged model and mesh but left `solid_keep` where it was and kept the old
+   `solid_picking` points. `move_project_frame` now moves every site (centre through the frame
+   transform, normal by its rotation) and re-reads the click targets; `scale_pass` clears the
+   sites (a scaled pass moves the points under them; the toast says how many) and clears the
+   picking. `Snapshot` now holds `solid_keep`, so Undo of either step puts the sites back with the
+   old frame/points (before, the sites were never in the history at all).
+   Tests: `kept_open_places_move_with_the_project_frame_and_come_back_on_undo`,
+   `scaling_a_pass_clears_the_kept_open_places_and_undo_brings_them_back`.
+2. **medium, fixed.** `swap_project` swapped `solid_keep` and `tool` but not `solid_picking` (app
+   level), so a tab with Make Solid open clicked on the other project's points. The swap drops the
+   copy and `start_solid_picking()` reads the new tab's own points when its tool is Make Solid.
+   Test: `swapping_tabs_rebuilds_the_make_solid_click_targets` (two tabs, both with Make Solid
+   open, back and forth). The same copy is now also dropped whenever the points change
+   (`invalidate_results`, Clear Session) and is re-read on the next click in the view when it is
+   missing, so cleaning or re-aligning with the card open cannot mark a place on stale points.
+3. **medium, fixed.** The status appended " · N place(s) kept open" from the number of sites asked
+   for. It now uses `report.keep_open_cut_nodes`: with no band node cut it says " · no place could
+   be cut open: the marks are outside the solid". (The count still cannot tell one unusable site
+   from another when at least one other site cut; that needs per-site counts from the solver.)
+   Test: `a_stale_kept_open_mark_reports_that_it_could_not_cut` (a mark 80 mm off the part).
+4. **low, fixed.** A plain click on the Make Solid card's points always added a site; over solid
+   surface the measured "free radius" is the point spacing, clamped to 1 mm, so a stray click cut
+   a silent 1 mm bore. With no Opening radius set, a click whose free radius is below
+   max(2 × point spacing, 1 mm) is now refused with "No hole found here: set an Opening radius to
+   mark one"; with a radius set it still marks. The card's slider also snaps a value in (0, 1) mm
+   to 1 mm instead of showing 0.4 while the site gets 1.000. Fixing this exposed that
+   `scancraft_mesh::solid::free_radius_mm` returned `None` for a click that landed exactly on a
+   scanned point (`best > 1e-3` rejected the point itself instead of skipping it); it now skips
+   points within 1 µm of the click and reads the next one, with a unit test.
+   Tests: `a_click_on_solid_surface_marks_nothing_without_a_radius`,
+   `free_radius_skips_the_point_the_click_landed_on`.
+5. **low, fixed.** Marking or removing a site did not bump `next_generation`, so a project whose
+   only change was the marks looked saved and closing it dropped them without the Save question.
+   Both now call `generation()`. Test: `marking_a_kept_open_place_is_an_unsaved_change`.
+6. **low, not a problem (refuted).** The message "No hole is marked to fill…" with an empty hole
+   list is unreachable through the tool: Fill Holes is blocked with "The mesh has no holes" when
+   `analysis.open_edges == 0` (`app.rs`, `tool_blocked`), and `run_tool` returns on any blocked
+   tool before the job; `HoleFiller::find_holes` returns no loop only when there are no boundary
+   half-edges, which is what `open_edges == 0` means. The job now distinguishes the case anyway
+   ("The mesh has no holes") as a cheap guard.
+7. **low, fixed.** `keeping_every_hole_fills_nothing` asserted "no toast or empty timeline", which
+   passes if either holds; it now compares the timeline length before and after. The dead
+   `pts.clear()` and its comment in `free_radius_reads_a_holes_radius_from_its_points` are gone
+   (and `mut` on `pts`). The round-trip tests stay; the new tests above cover findings 1–3 and 5.
+
+Re-run after the fixes: `cargo test --release -p scancraft -- kept`, `-- swapping_tabs`,
+`-- a_click_on_solid_surface`, `-- scaling_a_pass_clears`; the whole app suite; the mesh library
+suite (see "Verification" in the job's result file). The report file keeps its `2026-12-02` name
+(the job was started late on 2026-12-01) so existing links stay valid.
+
 ## How to rerun
 
 ```text
@@ -171,8 +227,10 @@ SCANCRAFT_ALIGN_DATA=$HOME/testdata/revo-shell-v1/list.txt SCANCRAFT_SOLID_OUT=$
 * The radius estimated from the points is the *visible* gap in the merged scans: at the bracket
   hole S3 has points 1.7 mm from the centre, so the estimate is 1.7 mm although the screw hole is
   ~2.6 mm. The card's Opening radius overrides it.
-* Kept sites live in the project frame; cleaning, re-aligning or moving the project afterwards
-  does not move them.
+* Kept sites live in the project frame. Auto Orient / Datums move them with the frame, Scale
+  from Lengths on a pass clears them (Undo restores), but cleaning or re-aligning a single pass
+  afterwards still leaves the sites where they were; a site that no longer meets the solid is
+  refused loudly by the status line (finding 3 above), not silently "kept open".
 * Not opened in a window (no display in the sandbox): the card layout, the rings and the hole
   outlines are checked only by the app's headless tests and by compiling the viewport code.
 

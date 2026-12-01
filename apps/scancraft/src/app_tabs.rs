@@ -146,6 +146,12 @@ impl ScanCraftApp {
         self.proposal = None;
         self.proposal_job = None;
         self.proposal_failed = None;
+        // The keep-open click targets are a copy of the other project's points; Make Solid, if
+        // this tab has it open, reads the points of its own project.
+        self.solid_picking = None;
+        if self.tool == Some(crate::model::Tool::MakeSolid) {
+            self.start_solid_picking();
+        }
     }
 
     /// Parks the active project in its slot (`tabs[active_tab]`, which holds an empty

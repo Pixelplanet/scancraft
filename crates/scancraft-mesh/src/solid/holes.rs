@@ -145,6 +145,7 @@ pub(crate) fn cut_keep_open(chi: &mut [f32], grid: &poisson::BandGrid, sites: &[
 /// the sheet, in the plane perpendicular to `normal`, lies from it. That is about the free radius
 /// of a hole whose middle the user clicked; `slab_mm` is how far points may lie off the plane to
 /// count as the sheet, and a nearest point beyond `max_mm` (a click in a wide gap) gives `None`.
+/// A point at `centre` itself (a click that landed on one) is skipped, so the next one is read.
 pub fn free_radius_mm(points: &[(Vec3, Vec3)], centre: Vec3, normal: Vec3, slab_mm: f32, max_mm: f32) -> Option<f32> {
     let n = normal.normalize_or_zero();
     if n == Vec3::ZERO || !centre.is_finite() {
@@ -158,9 +159,12 @@ pub fn free_radius_mm(points: &[(Vec3, Vec3)], centre: Vec3, normal: Vec3, slab_
             continue;
         }
         let r = (d - n * t).length();
-        best = best.min(r);
+        // The point the click landed on is not a gap: measure to the next one.
+        if r > 1e-3 {
+            best = best.min(r);
+        }
     }
-    (best.is_finite() && best > 1e-3 && best <= max_mm).then_some(best)
+    (best.is_finite() && best <= max_mm).then_some(best)
 }
 
 /// A kept-open site from a click at `centre` (on the surface, project frame) on a cloud of

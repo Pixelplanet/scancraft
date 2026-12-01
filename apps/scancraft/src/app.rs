@@ -1024,6 +1024,9 @@ impl ScanCraftApp {
         }
         self.mesh = None;
         self.solid_offsets = None;
+        // Make Solid's click targets are a copy of the points as they were: read again (the
+        // viewport does it on the next click when the card is open).
+        self.solid_picking = None;
         // An open Isolate Object / AI Segment tool works on a copy of the old points, placed as they were.
         if self.object_picking.take().is_some() && self.tool == Some(Tool::IsolateObject) {
             self.tool = None;
@@ -2059,6 +2062,7 @@ impl ScanCraftApp {
                     markers: p.markers.clone(),
                 })
                 .collect(),
+            solid_keep: self.solid_keep.clone(),
             label: label.to_string(),
             at: std::time::SystemTime::now(),
             #[cfg(test)]
@@ -2101,7 +2105,11 @@ impl ScanCraftApp {
         self.datum_picking = None;
         self.scale_picking = None;
         self.plane_cut = None;
+        self.solid_picking = None;
         self.solid_offsets = None;
+        // The kept-open places belong to the restored state (an orientation step moves them
+        // with the frame).
+        self.solid_keep = s.solid_keep;
         if matches!(self.tool, Some(Tool::IsolateObject | Tool::AiSegment | Tool::Datums | Tool::Scale(_) | Tool::PlaneCut)) {
             self.tool = None;
         }
@@ -2435,6 +2443,7 @@ impl ScanCraftApp {
         self.merged = None;
         self.mesh = None;
         self.solid_offsets = None;
+        self.solid_picking = None;
         self.solid_keep.clear();
         self.selection = None;
         self.framed_radius = 0.0;
@@ -2939,8 +2948,9 @@ impl ScanCraftApp {
     /// the sheet's plane (so a click into a hole's middle gives its middle, not the rim point the
     /// cursor happened to be nearest to), `surface` the scanned point picked there and `normal`
     /// its normal. The sheet normal is refined from the points round `surface`; the radius is
-    /// the card's, or the free radius of the scanned hole round `centre`, kept to 1–12 mm
-    /// (a click on solid surface gives a 1 mm opening rather than nothing).
+    /// the card's, or the free radius of the scanned hole round `centre`, kept to 1–12 mm. With
+    /// no radius set, a click on solid surface (no gap wider than the point spacing) is refused
+    /// rather than cutting a silent 1 mm bore.
     pub fn add_keep_open_site(&mut self, centre: glam::Vec3, surface: glam::Vec3, normal: glam::Vec3) {
         let mut n = normal.normalize_or_zero();
         if n == glam::Vec3::ZERO || !centre.is_finite() {
@@ -2964,16 +2974,37 @@ impl ScanCraftApp {
         let radius = if self.settings.solid_keep_radius_mm > 0.0 {
             self.settings.solid_keep_radius_mm.clamp(1.0, 12.0)
         } else {
-            let free = points.as_ref().and_then(|p| scancraft_mesh::solid::free_radius_mm(p, centre, n, 0.8, 12.0));
-            free.unwrap_or(2.5).clamp(1.0, 12.0)
+            let Some(points) = &points else {
+                self.say(Tone::Warning, "Click on the scanned surface to mark an opening");
+                return;
+            };
+            let Some(free) = scancraft_mesh::solid::free_radius_mm(points, centre, n, 0.8, 12.0) else {
+                self.say(Tone::Warning, "Nothing to mark here: click on the scanned surface");
+                return;
+            };
+            // Over solid surface the "free radius" is just the spacing of the scan's points;
+            // cutting that would bore a silent 1 mm hole through the wall. The spacing is read
+            // at the scan point nearest the click (a click into a hole is away from every point).
+            let anchor = points.iter().min_by(|a, b| a.0.distance(surface).total_cmp(&b.0.distance(surface))).map(|p| p.0);
+            let pitch = anchor
+                .map(|a| points.iter().map(|(q, _)| q.distance(a)).filter(|d| *d > 0.05).fold(f32::MAX, f32::min))
+                .unwrap_or(f32::MAX);
+            if !pitch.is_finite() || free < (2.0 * pitch).max(1.0) {
+                self.say(Tone::Warning, "No hole found here: set an Opening radius to mark one");
+                return;
+            }
+            free.clamp(1.0, 12.0)
         };
         self.solid_keep.push(crate::model::SolidKeepSite { centre: centre.to_array(), normal: n.to_array(), radius_mm: radius });
+        // The places are saved with the project: marking one is an unsaved change.
+        let _ = self.generation();
     }
 
     /// Takes the place at `i` back.
     pub fn remove_keep_open_site(&mut self, i: usize) {
         if i < self.solid_keep.len() {
             self.solid_keep.remove(i);
+            let _ = self.generation();
         }
     }
 
@@ -3380,11 +3411,19 @@ impl ScanCraftApp {
                 let chosen: Vec<usize> = self.holes.as_ref().map(|h| h.chosen()).unwrap_or_default();
                 let filler = scancraft_mesh::HoleFiller::new(max_mm, keep_largest);
                 let planned = chosen.len();
+                // Distinguishes "nothing chosen" from a mesh that has no holes to choose.
+                let no_holes = self.holes.as_ref().is_some_and(|h| h.holes.is_empty());
                 // The message says the border stays open when the largest opening is not chosen.
                 let border_kept = keep_largest && planned > 0 && !chosen.contains(&0);
                 self.spawn_undoable("Filling holes", "Fill Holes", move || {
                     if planned == 0 {
-                        return JobResult::NoChange(if mesh.triangles.is_empty() { "No mesh to fill".into() } else { "No hole is marked to fill: click a hole in the view, or Fill all".into() });
+                        return JobResult::NoChange(if mesh.triangles.is_empty() {
+                            "No mesh to fill".into()
+                        } else if no_holes {
+                            "The mesh has no holes".into()
+                        } else {
+                            "No hole is marked to fill: click a hole in the view, or Fill all".into()
+                        });
                     }
                     let report = filler.fill_indices(&mut mesh, &chosen);
                     if report.filled == 0 {
@@ -3410,7 +3449,13 @@ impl ScanCraftApp {
                         let analysis = Mesher::analyze(&solid.mesh);
                         let mut message = solid_message(&solid.report, &analysis, &names);
                         if asked > 0 {
-                            message.push_str(&format!(" · {} kept open", if asked == 1 { "1 place".to_string() } else { format!("{asked} places") }));
+                            // Only say it was kept open when the cut actually reached the band:
+                            // a stale mark (an orientation after the mark was set) cuts nothing.
+                            if solid.report.keep_open_cut_nodes > 0 {
+                                message.push_str(&format!(" · {} kept open", if asked == 1 { "1 place".to_string() } else { format!("{asked} places") }));
+                            } else {
+                                message.push_str(" · no place could be cut open: the marks are outside the solid");
+                            }
                         }
                         let offsets = solid_offset_lines(&solid.report, &names);
                         JobResult::Mesh { mesh: solid.mesh, analysis, message, offsets: (!offsets.is_empty()).then_some(offsets) }
@@ -4351,6 +4396,98 @@ mod tests {
         assert!(app.solid_keep.is_empty());
     }
 
+    #[test]
+    fn kept_open_places_move_with_the_project_frame_and_come_back_on_undo() {
+        let mut app = app();
+        add_fixed_pass(&mut app, 1, plate_with_dark_hole(), Transform::default());
+        app.open_tool(Tool::MakeSolid);
+        app.settings.solid_keep_radius_mm = 2.0;
+        app.add_keep_open_site(Vec3::new(1.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0), Vec3::X);
+        assert_eq!(app.solid_keep.len(), 1);
+        let t = rt(glam::Quat::from_rotation_z(std::f32::consts::FRAC_PI_2), Vec3::new(10.0, 0.0, 0.0));
+        app.move_project_frame(t, "Move");
+        // The mark is in the project frame: it turns and moves with the passes and the mesh.
+        let site = app.solid_keep.first().expect("the mark moved with the frame");
+        assert!(Vec3::from_array(site.centre).distance(Vec3::new(10.0, 1.0, 0.0)) < 1e-3, "centre {:?}", site.centre);
+        assert!(Vec3::from_array(site.normal).distance(Vec3::new(0.0, 1.0, 0.0)) < 1e-3, "normal {:?}", site.normal);
+        assert_eq!(site.radius_mm, 2.0);
+        // The click targets were a copy of the old points: they were read again, at the new place.
+        assert!(app.solid_picking.is_some(), "Make Solid is still open and can be clicked");
+        // Undo puts the frame and the mark back together.
+        app.undo();
+        let site = app.solid_keep.first().expect("undo brings the mark back");
+        assert_eq!(site.centre, [1.0, 0.0, 0.0]);
+        assert_eq!(site.normal, [1.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn a_stale_kept_open_mark_reports_that_it_could_not_cut() {
+        let mut app = app();
+        add_fixed_pass(&mut app, 1, plate_with_dark_hole(), Transform::default());
+        app.settings.whole_scene = true;
+        app.settings.solid_cell_mm = 0.5;
+        // A mark left far from the part (an orientation after the mark was set): nothing cut.
+        app.solid_keep.push(crate::model::SolidKeepSite { centre: [50.0, 50.0, 50.0], normal: [0.0, 0.0, 1.0], radius_mm: 2.0 });
+        app.run_tool(Tool::MakeSolid);
+        finish_job(&mut app);
+        assert!(app.mesh.as_ref().is_some_and(|m| m.analysis.is_watertight), "{}", app.status);
+        assert!(app.status.contains("no place could be cut open"), "{}", app.status);
+        assert!(!app.status.contains("kept open"), "the status must not claim a cut: {}", app.status);
+    }
+
+    #[test]
+    fn a_click_on_solid_surface_marks_nothing_without_a_radius() {
+        let mut app = app();
+        add_fixed_pass(&mut app, 1, plate_with_dark_hole(), Transform::default());
+        app.open_tool(Tool::MakeSolid);
+        let points: Vec<(Vec3, Vec3)> = app.solid_picking.as_ref().expect("click targets").points.as_ref().clone();
+        let (plate, plate_n) = points.iter().copied().find(|(q, _)| q.z.abs() < 1e-4 && q.x.hypot(q.y) > 8.0).expect("a point on the plate");
+        // No radius set: the click would cut a silent 1 mm bore, so no place is marked.
+        app.settings.solid_keep_radius_mm = 0.0;
+        app.add_keep_open_site(plate, plate, plate_n);
+        assert!(app.solid_keep.is_empty(), "{:?} · {}", app.solid_keep, app.status);
+        assert!(app.status.contains("No hole found here"), "{}", app.status);
+        // A click into the scanned hole does mark it (the gap is wider than the point spacing).
+        let (rim, rim_n) = points.iter().copied().min_by(|a, b| a.0.length().total_cmp(&b.0.length())).expect("a rim point");
+        app.add_keep_open_site(Vec3::ZERO, rim, rim_n);
+        assert_eq!(app.solid_keep.len(), 1, "{}", app.status);
+        assert!((app.solid_keep[0].radius_mm - 2.5).abs() < 0.8, "estimated radius {}", app.solid_keep[0].radius_mm);
+        // With a radius set, a click on solid surface marks an opening of that radius.
+        app.settings.solid_keep_radius_mm = 2.0;
+        app.add_keep_open_site(plate, plate, plate_n);
+        assert_eq!(app.solid_keep.len(), 2);
+        assert_eq!(app.solid_keep[1].radius_mm, 2.0);
+    }
+
+    #[test]
+    fn marking_a_kept_open_place_is_an_unsaved_change() {
+        let mut app = app();
+        add_fixed_pass(&mut app, 1, plate_with_dark_hole(), Transform::default());
+        app.open_tool(Tool::MakeSolid);
+        app.settings.solid_keep_radius_mm = 2.0;
+        app.project.saved_generation = app.next_generation;
+        assert!(!app.dirty());
+        app.add_keep_open_site(Vec3::new(1.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0), Vec3::Z);
+        assert_eq!(app.solid_keep.len(), 1);
+        assert!(app.dirty(), "marking a place must ask to save on close");
+        app.project.saved_generation = app.next_generation;
+        assert!(!app.dirty());
+        app.remove_keep_open_site(0);
+        assert!(app.dirty(), "removing one must ask too");
+    }
+
+    #[test]
+    fn scaling_a_pass_clears_the_kept_open_places_and_undo_brings_them_back() {
+        let mut app = app();
+        add_fixed_pass(&mut app, 1, plate_with_dark_hole(), Transform::default());
+        app.solid_keep.push(crate::model::SolidKeepSite { centre: [1.0, 0.0, 0.0], normal: [0.0, 0.0, 1.0], radius_mm: 2.0 });
+        app.scale_pass(1, 1000.0);
+        assert!(app.solid_keep.is_empty(), "a scaled pass moves the marks off the solid");
+        assert!(app.status.contains("cleared 1 kept-open place"), "{}", app.status);
+        app.undo();
+        assert_eq!(app.solid_keep.len(), 1, "undo restores the marks with the points");
+    }
+
     fn mesh_job() -> JobResult {
         let mesh = Mesh::default();
         let analysis = Mesher::analyze(&mesh);
@@ -4401,11 +4538,12 @@ mod tests {
         app.keep_all_holes();
         assert_eq!(app.holes.as_ref().unwrap().split(), (0, 3));
         let before = app.mesh.as_ref().unwrap().mesh.triangles.len();
+        let steps = app.history.timeline().len();
         app.run_tool(Tool::FillHoles);
         finish_job(&mut app);
         assert_eq!(app.mesh.as_ref().unwrap().mesh.triangles.len(), before, "no triangles added");
         assert!(app.status.contains("No hole is marked to fill"), "{}", app.status);
-        assert!(app.current_toast().is_none() || app.history.timeline().is_empty(), "nothing to undo");
+        assert_eq!(app.history.timeline().len(), steps, "nothing to undo");
     }
 
     #[test]
@@ -6176,6 +6314,24 @@ mod tests {
         reopened.switch_tab(0);
         assert_eq!(reopened.solid_keep.len(), 2);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn swapping_tabs_rebuilds_the_make_solid_click_targets() {
+        let mut app = app();
+        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+        app.open_tool(Tool::MakeSolid);
+        let first = app.solid_picking.as_ref().expect("click targets").points[0].0;
+        // Another project in a new tab, with Make Solid open there too.
+        app.new_tab();
+        add_fixed_pass(&mut app, 1, plate_with_dark_hole(), Transform::default());
+        app.open_tool(Tool::MakeSolid);
+        let second = app.solid_picking.as_ref().expect("click targets").points[0].0;
+        assert!(first.distance(second) > 1.0, "the targets are this tab's points, not the other tab's");
+        // Back to the first tab: its own points again, not the second tab's copy.
+        app.switch_tab(0);
+        let back = app.solid_picking.as_ref().expect("Make Solid is still open in this tab").points[0].0;
+        assert!(back.distance(first) < 1e-3, "the click targets belong to the tab's own project");
     }
 
     #[test]

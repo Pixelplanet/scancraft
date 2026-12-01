@@ -1258,8 +1258,12 @@ fn solid_keep_section(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     let n = app.solid_keep.len();
     kit::row(ui, "Keep open", |ui| kit::value_text(ui, &format!("{n} place{}", if n == 1 { "" } else { "s" }), false));
     kit::slider_row(ui, "Opening radius", &mut app.settings.solid_keep_radius_mm, 0.0..=10.0, 1, "mm").on_hover_text(
-        "Radius of an opening you mark. At 0 it is measured from the scanned hole round the click (the gap in the points), which suits a screw hole.",
+        "Radius of an opening you mark. At 0 it is measured from the scanned hole round the click (the gap in the points), which suits a screw hole. The smallest opening is 1 mm across.",
     );
+    // A radius under 1 mm would silently be raised to 1 when the place is marked.
+    if app.settings.solid_keep_radius_mm > 0.0 && app.settings.solid_keep_radius_mm < 1.0 {
+        app.settings.solid_keep_radius_mm = 1.0;
+    }
     let mut remove = None;
     if n > 0 {
         ui.add_space(t.space_4);

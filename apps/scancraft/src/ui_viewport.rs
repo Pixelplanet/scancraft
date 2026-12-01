@@ -567,6 +567,11 @@ fn solid_keep_picks(app: &mut ScanCraftApp, ui: &egui::Ui, response: &egui::Resp
     let t = Tokens::get();
     let vp = app.camera.view_projection();
     if response.clicked() && app.busy.is_none() {
+        // The targets are dropped when the points change (alignment, cleaning, a tab switch):
+        // read them again so a click never marks a place on stale geometry.
+        if app.solid_picking.is_none() {
+            app.start_solid_picking();
+        }
         if let (Some(pos), Some(p)) = (response.interact_pointer_pos(), app.solid_picking.as_ref()) {
             let mut best: Option<(f32, glam::Vec3, glam::Vec3)> = None;
             for (q, n) in p.points.iter().step_by(p.stride) {

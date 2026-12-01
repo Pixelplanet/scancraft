@@ -2366,10 +2366,16 @@ impl ScanCraftApp {
         p.mask = isolation::cache_for(p.meta.table_cut, p.meta.object_set);
         p.tinted = None;
         self.merged = None;
+        // The kept-open places sat on the points as they were: they would cut the solid at the
+        // old size. (The snapshot taken above holds them, so Undo brings them back.)
+        let cleared = self.solid_keep.len();
+        self.solid_keep.clear();
+        self.solid_picking = None;
         self.invalidate_derived(&format!("{name} was scaled"));
         self.framed_radius = 0.0;
         self.fit_view();
         let note = if factor == 1000.0 { " (metres to mm)" } else { "" };
-        self.say(Tone::Success, format!("Scaled {name} by {factor}{note}"));
+        let cleared = if cleared > 0 { format!("; cleared {cleared} kept-open place{}", if cleared == 1 { "" } else { "s" }) } else { String::new() };
+        self.say(Tone::Success, format!("Scaled {name} by {factor}{note}{cleared}"));
     }
 }
