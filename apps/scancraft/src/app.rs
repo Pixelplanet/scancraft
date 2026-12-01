@@ -315,7 +315,7 @@ fn offset_skip_kind(why: &str) -> Option<(OffsetSkip, &'static str)> {
 /// correction (the full reason for a tooltip), and the worst pair agreement before -> after.
 /// Empty when the offsets were not equalised (one pass, or offsets off).
 pub(crate) fn solid_offset_lines(r: &scancraft_mesh::SolidReport, names: &[(u8, String)]) -> Vec<SolidOffsetLine> {
-    let name = |scan: u8| names.iter().find(|(s, _)| *s == scan).map(|(_, n)| n.clone()).unwrap_or_else(|| format!("Scan {scan}"));
+    let name = |scan: u8| names.iter().find(|(s, _)| *s == scan).map(|(_, n)| n.clone()).unwrap_or_else(|| format!("Pass {scan}"));
     let mut lines = Vec::new();
     for c in &r.scan_corrections {
         let shift = c.mean_shift_mm.abs();
@@ -4310,6 +4310,19 @@ mod tests {
         let message = solid_message(&report, &analysis, &names);
         assert!(message.starts_with("Solid of"), "{message}");
         assert!(message.ends_with(&text.join(" · ")), "{message}");
+    }
+
+    #[test]
+    fn make_solid_offset_summary_reads_the_reports_skip_reasons() {
+        // The report's free-text reasons (its own `is_refusal` prefixes): a note about a
+        // correction below the tolerance is not shown, everything the user must know is.
+        assert_eq!(offset_skip_kind("correction of 0.001 mm RMS is below 0.01 mm"), None);
+        assert_eq!(offset_skip_kind("fitted tilt is small; the rest, 0.003 mm RMS, is below 0.01 mm"), None);
+        assert_eq!(offset_skip_kind("no direction of the motion is fixed by the overlap").unwrap().0, OffsetSkip::Refused);
+        assert_eq!(offset_skip_kind("misalignment, not a bias: fitted 2.00 deg").unwrap().0, OffsetSkip::Refused);
+        assert_eq!(offset_skip_kind("the correction would take ... (limit +0.08 mm): tilt halved").unwrap().0, OffsetSkip::Reduced);
+        assert_eq!(offset_skip_kind("the correction would take ... (limit +0.08 mm): left alone").unwrap().0, OffsetSkip::Refused);
+        assert_eq!(offset_skip_kind("no full correction was kept (see above): ... (the offset-only rule)").unwrap().0, OffsetSkip::Replaced);
     }
 
     #[test]
