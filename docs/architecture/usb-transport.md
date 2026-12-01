@@ -1,6 +1,8 @@
 # POP 4 over USB: plan (2026-12-01)
 
-Status: **plan, nothing built.** ScanCraft finds the POP 4 only over the network today
+Status: **phase 0 done (go)**: the read-only probe found both cameras, the extension unit and
+the file channel on Windows' own drivers, and read the calibration over USB
+(`docs/protocol/captures/2026-12-01-usb-probe.md`). No streaming yet. ScanCraft finds the POP 4 only over the network today
 (`discovery.rs`, UDP `{intent:0}` to port 8080); `RevopointDriver::connect` refuses
 `DeviceTransport::Usb` (`driver.rs:46`). A scanner plugged in by USB is therefore never listed.
 Tags as elsewhere: [C] confirmed (with evidence), [S] stated by a published source, not checked by
@@ -92,7 +94,7 @@ What does not carry over 1:1 and needs its own answer:
 Each phase ends with a short note in `docs/protocol/captures/` (evidence: commands, frame
 numbers, timings) and a go / no-go.
 
-0. **Read-only probe** (`examples/usb_probe.rs`, no streaming, scanner left as it was).
+0. **Read-only probe** (`examples/usb_probe.rs`, no streaming, scanner left as it was). **Done 2026-12-01**, see the capture note; Wi-Fi byte comparison still open.
    Find the device by VID/PID; list both cameras' media types (confirm the Y16 sizes on Windows);
    find the XU node; read selector 6 (firmware); read `camparam.yaml` through the file channel
    and compare it byte for byte with the Wi-Fi download (`Control::download`). Also read, via
@@ -139,4 +141,6 @@ never persistently (nothing written under `/data`).
   `rk_preisp` form?
 - Does the depth camera honour the same mode registers (`0x3001`, `0xb04`, `0x707`, ...) when
   streaming over UVC, and are the frame rates (1.5–7.4 fps reported) good enough for handheld use?
-- Can the RGB and depth cameras stream at the same time on one USB 2.0 link (bandwidth)?
+- Can the RGB and depth cameras stream at the same time? The scanner needs USB 3.1 or later
+  (user, 2026-12-01; here on a USB4 port) and offers formats beyond USB 2.0's bandwidth, so it
+  should; to be measured in phase 1.
