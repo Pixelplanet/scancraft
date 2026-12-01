@@ -104,6 +104,8 @@ Filename: "{app}\scancraft.exe"; Description: "Start ScanCraft"; Flags: nowait p
 const
   // The per-user install of the 0.3.0 setup (IExpress + install.ps1).
   OldKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\ScanCraft';
+  // This setup's own Apps entry (AppId + '_is1'), in HKCU or HKLM.
+  InnoKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{8E93F3BA-9825-421A-999D-D4720BAAE22B}_is1';
 
 var
   OldDir: String;
@@ -172,6 +174,31 @@ begin
       exit;
     end;
     Log('Old ScanCraft install removed');
+  end;
+  // This setup for the other kind of user: one installation only. All users (administrator):
+  // the current user's own installation is removed first. Current user: an installation for
+  // all users needs an administrator to remove it, so Setup stops and says so.
+  if IsAdminInstallMode() then begin
+    if RegQueryStringValue(HKCU, InnoKey, 'QuietUninstallString', Uninstall)
+        or RegQueryStringValue(HKCU, InnoKey, 'UninstallString', Uninstall) then begin
+      Log('Removing the per-user ScanCraft installation first: ' + Uninstall);
+      Exec(ExpandConstant('{cmd}'), '/c "' + Uninstall + ' /VERYSILENT /SUPPRESSMSGBOXES /NORESTART"',
+        ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, Code);
+      // The uninstaller hands over to a copy of itself and returns at once: wait for it.
+      I := 0;
+      while RegKeyExists(HKCU, InnoKey) and (I < 120) do begin
+        Sleep(250);
+        I := I + 1;
+      end;
+      if RegKeyExists(HKCU, InnoKey) then begin
+        Result := 'ScanCraft is also installed for your user only. Remove it under Settings > Apps first, then run Setup again.';
+        exit;
+      end;
+    end;
+  end else if RegKeyExists(HKLM, InnoKey) then begin
+    Result := 'ScanCraft is installed for all users on this computer. Run Setup again and choose "Install for all users", ' +
+      'or remove that installation under Settings > Apps first (needs administrator rights).';
+    exit;
   end;
   // An old Apps entry whose folder is gone: remove the entry only.
   if RegQueryStringValue(HKCU, OldKey, 'UninstallString', Uninstall) and (Pos('uninstall.ps1', Lowercase(Uninstall)) > 0)
