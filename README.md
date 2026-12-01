@@ -14,9 +14,11 @@ scene; scanning with a moving scanner is only partly tested. See
 **Prebuilt (Windows x64):** from the
 [Releases page](https://github.com/Pixelplanet/scancraft/releases), either
 
-- `ScanCraft-Setup-<version>.exe` — installs for the current user (no administrator rights) to
-  `%LOCALAPPDATA%\Programs\ScanCraft`, with Start menu entries and an uninstaller under
-  *Settings → Apps*. The program is not code-signed, so Windows may ask for confirmation
+- `ScanCraft-Setup-<version>.exe` — a classic installer: choose the folder, install for yourself
+  (default, no administrator rights, `%LOCALAPPDATA%\Programs\ScanCraft`) or for all users
+  (Program Files), the Start menu folder, a desktop shortcut and the file types; uninstall under
+  *Settings → Apps* (projects, recordings and settings are kept). It replaces an install made by
+  the 0.3.0 setup. The program is not code-signed, so Windows may ask for confirmation
   (*More info → Run anyway*); or
 - the portable zip — unpack it anywhere and start `scancraft.exe`.
 
@@ -33,8 +35,13 @@ scene; scanning with a moving scanner is only partly tested. See
   Save As…).
 - `scancraft.exe --connect <scanner ip>` — connect to a known address at start.
 - `scancraft.exe --mock` — a built-in simulated scanner, to try the app without hardware.
-- `ScanCraft (record).bat` — as the first, and every scan's raw stream is written to a
-  `recordings` folder next to the program for later analysis (large: up to several MB per second).
+- `ScanCraft (record).bat` (Start menu: *ScanCraft (record raw streams)*) — as the first, and the
+  raw stream of every scan whose project does not record it itself is written to
+  `%LOCALAPPDATA%\ScanCraft\recordings` for later analysis (large: up to several MB per second).
+  Set `SCANCRAFT_RECORD_DIR` to record elsewhere.
+- The command-line modes (`--replay-pass`, `--demo-project`) print into the terminal they were
+  started from, although the program opens no console window of its own. Its log is in
+  `%LOCALAPPDATA%\ScanCraft\logs`.
 
 The zip also contains the command-line check tools (`mode_check.exe`, `stream_probe.exe`,
 `live_scan.exe`); see [docs/HANDOFF.md](docs/HANDOFF.md).
@@ -48,7 +55,9 @@ cargo run --release -p scancraft
 
 The first build takes a while (the Gaussian-splat trainer pulls in a GPU compute stack).
 `cargo test --workspace` runs the tests; none of them needs a scanner. To build the installer and
-the portable zip yourself (Windows, uses the built-in IExpress):
+the portable zip yourself (Windows; the installer needs [Inno Setup 6](https://jrsoftware.org/isinfo.php),
+without it the script falls back to the old per-user IExpress installer and says so). The icon is
+`packaging/icons/scancraft.png` / `.ico` (see the README there to replace it):
 
 ```
 powershell -ExecutionPolicy Bypass -File packaging\windows\build_release.ps1 -Out <folder>

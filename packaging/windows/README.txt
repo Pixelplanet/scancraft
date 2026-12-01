@@ -2,9 +2,17 @@ ScanCraft @VERSION@ (build of @DATE@) - Windows x64
 https://github.com/Pixelplanet/scancraft
 
 INSTALLING
-  ScanCraft-Setup-@VERSION@.exe   Installs for the current user (no administrator rights) to
-                                  %LOCALAPPDATA%\Programs\ScanCraft, with Start menu entries
-                                  and an uninstaller under Settings > Apps.
+  ScanCraft-Setup-@VERSION@.exe   Classic installer. Choose the folder, install for yourself
+                                  (default, no administrator rights:
+                                  %LOCALAPPDATA%\Programs\ScanCraft) or for all users
+                                  (Program Files, needs administrator rights), the Start menu
+                                  folder, a desktop shortcut and the file types (.scancraft,
+                                  .scancraftz). Uninstall under Settings > Apps; projects,
+                                  recordings and settings (%LOCALAPPDATA%\ScanCraft) are kept.
+                                  An install made by the 0.3.0 setup is removed first (its
+                                  "recordings" folder is kept).
+                                  Silent: /VERYSILENT /CURRENTUSER [/DIR=<folder>]
+                                  [/TASKS="desktopicon,assoc"]
   Portable zip                    Unpack anywhere and start scancraft.exe; nothing is installed.
   Windows may warn that the publisher is unknown (the program is not code-signed):
   "More info" > "Run anyway".
@@ -21,12 +29,17 @@ STARTING
   scancraft.exe --replay-pass <project> <pass id>
                                     Replays a scanned pass from its raw recording (no
                                     window) and compares the poses with the live run.
-  "ScanCraft (record).bat"          As scancraft.exe, and when the project's own
-                                    recording is switched off, the raw stream of every
-                                    scan goes to the "recordings" folder next to it.
+  "ScanCraft (record).bat"          As scancraft.exe (Start menu: "ScanCraft (record raw
+                                    streams)"), and when the project's own recording is
+                                    switched off, the raw stream of every scan goes to
+                                    %LOCALAPPDATA%\ScanCraft\recordings (or to the folder in
+                                    SCANCRAFT_RECORD_DIR, when set).
+  ScanCraft opens no console window. The command-line modes (--replay-pass,
+  --demo-project) print into the terminal they are started from. PowerShell and cmd do
+  not wait for it: add "| more" (or "> file.txt") to wait for the end. The log is in %LOCALAPPDATA%\ScanCraft\logs.
 
 RAW RECORDINGS
-  Every scan with a real scanner is recorded into the project (pass-<n>aw.bin,
+  Every scan with a real scanner is recorded into the project (pass-<n>\raw.bin,
   raw_rgb.bin, with capture.json, tracking.csv and the calibration), about 6-8 MB
   per second. Switch: "Record raw streams of real scanners" in the Save Project
   card. It needs 2 GB free to start and stops below 1 GB (scanning goes on).
