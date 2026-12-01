@@ -170,7 +170,7 @@ SCANCRAFT_ALIGN_DATA=$HOME/testdata/revo-shell-v1/list.txt SCANCRAFT_SOLID_OUT=$
 
 ## Changes in this branch
 
-Six commits on `agent/j-20261201-202350-71ca` over `dev` `e4224aa`:
+Seven commits on `agent/j-20261201-202350-71ca` over `dev` `e4224aa`:
 
 * `62bde9d` mesh: `HoleFiller::fill_indices` / `fill_where`; `solid::KeepOpenSite`,
   `SolidConfig::keep_open`, `cut_keep_open`, the hole-fill skip, report fields; tests.
@@ -183,6 +183,7 @@ Six commits on `agent/j-20261201-202350-71ca` over `dev` `e4224aa`:
 * `0bfd45f` hole size labels in the view, `--auto` steps, the estimate's normal fallback,
   measurements and open problems in this report.
 * `893b426` the picker falls back to the working cloud when no pass is placed.
+* `48eda30` this report's workspace and evaluation results.
 
 Not touched: `AGENTS.md`, `docs/HANDOFF.md`, `docs/open-issues.md`,
 `docs/architecture/clean-step.md`; the Save dialog, the top bar / AI files, the Connect stage, the
