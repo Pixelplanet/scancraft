@@ -125,6 +125,62 @@ begin
   end;
 end;
 
+// Removes an old-setup install whose scancraft.exe is gone (deleted by hand, quarantined): its
+// uninstall.ps1 refuses to run then, so its Apps entry would stay for good. Does what that
+// script does, without asking: shortcuts, file types, Apps entry and program files; the
+// recordings folder and %LOCALAPPDATA%\ScanCraft are kept.
+procedure RemoveBrokenOldInstall();
+var
+  Find: TFindRec;
+  Path, Value: String;
+begin
+  DelTree(ExpandConstant('{userprograms}\ScanCraft'), True, True, True);
+  DeleteFile(ExpandConstant('{userdesktop}\ScanCraft.lnk'));
+  RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Classes\ScanCraft.Project');
+  RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Classes\ScanCraft.Bundle');
+  if RegQueryStringValue(HKCU, 'Software\Classes\.scancraft', '', Value) and (Value = 'ScanCraft.Project') then
+    RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Classes\.scancraft');
+  if RegQueryStringValue(HKCU, 'Software\Classes\.scancraftz', '', Value) and (Value = 'ScanCraft.Bundle') then
+    RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Classes\.scancraftz');
+  RegDeleteKeyIncludingSubkeys(HKCU, OldKey);
+  if FindFirst(OldDir + '\*', Find) then begin
+    try
+      repeat
+        Path := OldDir + '\' + Find.Name;
+        if (Find.Name = '.') or (Find.Name = '..') or (CompareText(Find.Name, 'recordings') = 0) then
+          continue;
+        if Find.Attributes and FILE_ATTRIBUTE_DIRECTORY <> 0 then
+          DelTree(Path, True, True, True)
+        else
+          DeleteFile(Path);
+      until not FindNext(Find);
+    finally
+      FindClose(Find);
+    end;
+  end;
+  RemoveDir(OldDir);
+end;
+
+// True when the user who started Setup has this HKCU key. After elevating with another
+// account's credentials, HKCU and {localappdata} here belong to that administrator account.
+function OriginalUserHasKey(const Key: String): Boolean;
+var
+  Code: Integer;
+begin
+  Result := ExecAsOriginalUser(ExpandConstant('{sys}\reg.exe'), 'query "HKCU\' + Key + '"', '',
+    SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0);
+end;
+
+// True when the user who started Setup still has a folder made by the old setup.
+function OriginalUserHasOldFolder(): Boolean;
+var
+  Code: Integer;
+begin
+  Result := ExecAsOriginalUser(ExpandConstant('{cmd}'),
+    '/c if exist "%LOCALAPPDATA%\Programs\ScanCraft\uninstall.ps1" (exit 0) else (exit 1)', '',
+    SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0);
+end;
+
 function InitializeSetup(): Boolean;
 begin
   OldDir := FindOldInstall();
@@ -155,19 +211,24 @@ begin
   Result := '';
   if OldDir <> '' then begin
     Uninstall := OldDir + '\uninstall.ps1';
-    Log('Removing the old ScanCraft install: ' + Uninstall);
-    if not Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
-        '-NoProfile -ExecutionPolicy Bypass -File "' + Uninstall + '" -Quiet',
-        ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, Code) then
-      Code := -1;
-    Log('Old uninstaller exit code: ' + IntToStr(Code));
-    // It deletes itself (and the folder, if empty) a moment after it ends.
-    I := 0;
-    while FileExists(Uninstall) and (I < 40) do begin
-      Sleep(250);
-      I := I + 1;
+    if not FileExists(OldDir + '\scancraft.exe') then begin
+      Log('The old ScanCraft install has no scancraft.exe; removing what is left of it: ' + OldDir);
+      RemoveBrokenOldInstall();
+    end else begin
+      Log('Removing the old ScanCraft install: ' + Uninstall);
+      if not Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+          '-NoProfile -ExecutionPolicy Bypass -File "' + Uninstall + '" -Quiet',
+          ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, Code) then
+        Code := -1;
+      Log('Old uninstaller exit code: ' + IntToStr(Code));
+      // It deletes itself (and the folder, if empty) a moment after it ends.
+      I := 0;
+      while FileExists(Uninstall) and (I < 40) do begin
+        Sleep(250);
+        I := I + 1;
+      end;
+      Sleep(1000);
     end;
-    Sleep(1000);
     if FileExists(OldDir + '\scancraft.exe') or RegKeyExists(HKCU, OldKey) then begin
       Result := 'The earlier ScanCraft installation in ' + OldDir + ' could not be removed. ' +
         'Close ScanCraft (stop any scan first) and run Setup again, or remove ScanCraft under Settings > Apps first.';
@@ -205,5 +266,13 @@ begin
       and (FindOldInstall() = '') then begin
     Log('Removing the stale Apps entry of the old ScanCraft setup');
     RegDeleteKeyIncludingSubkeys(HKCU, OldKey);
+  end;
+  // All users, elevated with another account's credentials: the checks above saw that account's
+  // HKCU. An installation of the user who started Setup cannot be removed from here.
+  if IsAdminInstallMode() and (OriginalUserHasKey(InnoKey) or OriginalUserHasKey(OldKey) or OriginalUserHasOldFolder()) then begin
+    Log('The user who started Setup has a per-user ScanCraft installation');
+    Result := 'ScanCraft is installed for the user who started Setup (for that user only). Run Setup again and choose ' +
+      '"Install for me only" to update that installation, or remove it under Settings > Apps first, signed in as that user.';
+    exit;
   end;
 end;
