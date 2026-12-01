@@ -70,9 +70,21 @@ Closing the stream makes the device send `0x483` (stop trigger) itself (DSP log)
 - **Y16 640×2560 (Hybrid):** two frames, then nothing, while the device was in format 2 (the Wi-Fi
   Hybrid hang had the same look when the format / display type order was wrong). Untested with
   format 5 and display type 10 set first.
-- **Accuracy:** no flat target in range, so the plane RMS check (~0.2 mm over Wi-Fi) is still open.
 
-## 5. Probe problems found and fixed
+## 5. Accuracy over USB [C]
+Full-field HD with the General preset (`0x707 250 500`), `tools/usb/full_field.sh`, 45 frames at
+12.4 fps; the scene was a spray can and a bottle about 267 mm away (no flat target), frames 20–44.
+
+| Measure (`tools/usb/`) | Result | Compare |
+| --- | --- | --- |
+| `cylinder_fit.py` on the can (columns 270–410, 58 000 px per frame) | **RMS 0.19 mm** (0.182–0.19 per frame), diameter 66.65 mm (66.64–66.69 over 25 frames), axis tilt 3.2° | Wi-Fi table plane 0.205 mm (2026-11-01) |
+| `plane_rms.py` local RMS (16×16 px cells) | 0.177 mm median | Wi-Fi same method ~0.2 mm |
+| `plane_rms.py` whole-plane RMS | 0.52 mm: **not a valid figure here**, the "plane" is a strip down the curved can | — |
+
+So depth over USB is as good as over Wi-Fi on this evidence, at twice the frame rate. Not checked:
+the can's real diameter (a caliper reading would check the scale), a flat target, other presets.
+
+## 6. Probe problems found and fixed
 - A `ReadSample` blocked on a silent device does not return after `IMFMediaSource::Shutdown`; the first
   version then waited for it forever (the 640×2560 run; ended with `Stop-Process` with the user's
   go-ahead; the scanner kept working). The probe now leaves such a thread to process exit and releases

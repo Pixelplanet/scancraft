@@ -5,8 +5,8 @@ Status: **phase 0 done (go); phase 1 mostly done (go)**, 2026-12-01.
   the file channel work on Windows' own drivers; the calibration reads over USB.
 - Phase 1 (`docs/protocol/captures/2026-12-01-usb-streams.md`): selector 7 is a root shell, the
   scanner's own `zx_cmd.cgi` runs from it (so the whole Wi-Fi control API works over USB), and
-  Full-field HD gives on-device depth over UVC at ~12.7 fps. Open: colour (no frames yet), Hybrid
-  640×2560 (stalls), the plane RMS check.
+  Full-field HD gives on-device depth over UVC at ~12.7 fps with Wi-Fi accuracy (cylinder fit on a
+  can 0.19 mm RMS). Open: colour (no frames yet), Hybrid 640×2560 (stalls), a flat-target check.
 
 ScanCraft finds the POP 4 only over the network today
 (`discovery.rs`, UDP `{intent:0}` to port 8080); `RevopointDriver::connect` refuses
@@ -116,8 +116,8 @@ numbers, timings) and a go / no-go.
    Decide: device depth over USB, or host stereo (`scancraft-stereo` / `scancraft-hybrid`
    already do VCSEL and Hybrid on the host, so host stereo is not new work).
    *Exit:* one decoded depth frame over USB with plane RMS on the table comparable to Wi-Fi
-   (~0.2 mm). **2026-12-01:** device depth over USB confirmed (Full-field, 12.7 fps); plane RMS not
-   measured yet (needs a flat target 250–500 mm away); colour and Hybrid open.
+   (~0.2 mm). **2026-12-01:** device depth over USB confirmed (Full-field, 12.7 fps); accuracy 0.19 mm RMS
+   on a cylinder (can) and 0.18 mm local RMS, flat target not measured; colour and Hybrid open.
 2. **Link refactor** (no behaviour change): introduce `Link`, move the Wi-Fi code behind it,
    all driver tests and `mode_check` unchanged. Can run on the agent pool (no scanner needed).
 3. **USB link + discovery.** `RevopointDriver::discover` also lists `2207:110C` devices
@@ -154,7 +154,7 @@ Still open:
 - Why the colour camera sends no frames (try with a depth stream running; compare Revo Scan's USB
   start, e.g. with its SDK log).
 - Hybrid 640×2560 with format 5 / display type 10 set first; Cross Lines 2560×1024; VCSEL.
-- Plane RMS over USB against Wi-Fi on the same target.
+- Flat-target plane RMS over USB against Wi-Fi on the same target (a can gave 0.19 mm).
 - Can the RGB and depth cameras stream at the same time? The scanner needs USB 3.1 or later
   (user, 2026-12-01; here on a USB4 port) and offers formats beyond USB 2.0's bandwidth, so it
   should.
