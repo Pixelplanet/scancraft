@@ -6,7 +6,7 @@ use scancraft_segment::PostprocessConfig;
 use scancraft_ui::kit::{self, Button, Surface};
 use scancraft_ui::Tokens;
 
-use crate::ai_pack::{ESTIMATED_MODELS_MB, ESTIMATED_RUNTIME_MB};
+use crate::ai_pack::{DOWNLOAD_SENTENCE, ESTIMATED_MODELS_MB, ESTIMATED_RUNTIME_MB, PURPOSE_SENTENCE};
 use crate::ai_segment::ImagePick;
 use crate::app::{Capture, ScanCraftApp};
 use crate::file_picker::PickPurpose;
@@ -46,7 +46,7 @@ pub fn ai_pack_modal(app: &mut ScanCraftApp, ctx: &egui::Context) {
         .show(ctx, |ui| {
             kit::scope(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("AI Object Segmentation Pack (SAM 2.1 + DirectML)").size(15.0).strong().color(t.text));
+                    ui.label(egui::RichText::new("AI Object Segmentation (SAM 2.1 + DirectML)").size(15.0).strong().color(t.text));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if kit::close_button(ui, "Close").clicked() {
                             close = true;
@@ -54,11 +54,20 @@ pub fn ai_pack_modal(app: &mut ScanCraftApp, ctx: &egui::Context) {
                     });
                 });
                 ui.add_space(t.space_8);
+                kit::note(ui, PURPOSE_SENTENCE);
+                kit::note(ui, DOWNLOAD_SENTENCE);
+                if app.ai_startup_download {
+                    ui.add_space(t.space_4);
+                    kit::status_line(ui, "Downloading the models you asked the installer for…", t.agent_busy);
+                }
+                ui.add_space(t.space_8);
 
                 kit::frame(Surface::Panel).inner_margin(Margin::same(t.space_8 as i8)).show(ui, |ui| {
                     kit::row(ui, "Status", |ui| {
                         let msg = if status.ready {
                             format!("Installed ({:.0} MB)", status.total_mb())
+                        } else if busy {
+                            "Downloading…".to_string()
                         } else {
                             "Not installed".to_string()
                         };
@@ -93,7 +102,7 @@ pub fn ai_pack_modal(app: &mut ScanCraftApp, ctx: &egui::Context) {
                 ui.add_space(t.space_8);
                 kit::note(
                     ui,
-                    "Before downloading (~380 MB total from Hugging Face & NuGet, verified by SHA-256), please review the bundled third-party terms:",
+                    "Before downloading (about 380 MB from Hugging Face & NuGet, verified by SHA-256), please review the bundled third-party terms:",
                 );
                 ui.add_space(t.space_4);
                 kit::frame(Surface::Panel).inner_margin(Margin::same(t.space_8 as i8)).show(ui, |ui| {
@@ -107,7 +116,7 @@ pub fn ai_pack_modal(app: &mut ScanCraftApp, ctx: &egui::Context) {
                     let can_dl = !busy && !status.ready;
                     if kit::button(
                         ui,
-                        if busy { "Working…" } else if status.ready { "Installed" } else { "Accept & Download (~380 MB)" },
+                        if busy { "Working…" } else if status.ready { "Installed" } else { "Download AI Models (~380 MB)" },
                         Button::Primary,
                         can_dl,
                     )
@@ -233,9 +242,9 @@ pub fn ai_segment_panes(
 pub fn ai_segment_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get();
     if !app.ai_status.ready {
-        kit::status_line(ui, "AI Pack is not installed", t.warning);
-        kit::note(ui, "Download or install the SAM 2.1 + ONNX Runtime pack to run AI segmentation.");
-        if kit::wide_button(ui, "Configure AI Pack…", Button::Primary, true).clicked() {
+        kit::status_line(ui, "The AI models are not installed", t.warning);
+        kit::note(ui, &format!("{PURPOSE_SENTENCE} {DOWNLOAD_SENTENCE}"));
+        if kit::wide_button(ui, "Install AI models…", Button::Primary, app.busy.is_none() && app.capture == Capture::Idle).clicked() {
             app.ai_pack_modal = true;
         }
         return;
@@ -325,8 +334,8 @@ pub fn scan_live_ai_controls(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get();
     kit::section(ui, "live_ai", "AI Mask (Experimental)", false, |ui| {
         if !app.ai_status.ready {
-            kit::note(ui, "AI Pack required for live SAM 2.1 colour segmentation.");
-            if kit::wide_button(ui, "Setup AI Pack…", Button::Normal, app.capture == Capture::Idle).clicked() {
+            kit::note(ui, &format!("The AI models are not installed. {PURPOSE_SENTENCE} {DOWNLOAD_SENTENCE}"));
+            if kit::wide_button(ui, "Install AI models…", Button::Normal, app.capture == Capture::Idle).clicked() {
                 app.ai_pack_modal = true;
             }
             return;
