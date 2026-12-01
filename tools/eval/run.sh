@@ -67,6 +67,9 @@ SYNTH="${SCANCRAFT_SYNTH_DATA:-$HOME/synth}"
 TESTDATA="${SCANCRAFT_TESTDATA:-$HOME/scancraft-testdata}"
 mkdir -p "$OUT" || die "cannot create $OUT"
 OUT=$(cd "$OUT" && pwd)
+case "$OUT" in
+    "$ROOT"/*) echo "run.sh: warning: $OUT is inside the repository; evaluation output belongs outside it and off small system drives (AGENTS.md)" >&2 ;;
+esac
 TOOLS="$ROOT/tools/eval"
 BIN="$CARGO_TARGET_DIR/release/examples"
 
