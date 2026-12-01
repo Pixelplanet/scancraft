@@ -43,7 +43,7 @@ pub(crate) mod tests_openings;
 #[cfg(test)]
 mod tests_offsets;
 
-pub use holes::HoleConfig;
+pub use holes::{HoleConfig, KeepOpenSite};
 pub use markers::{DetectConfig, FairOutcome, Marker, MarkerConfig, MarkerOutcome, MarkerSource};
 pub use prep::{behind_strays, behind_strays_facing, CompletionConfig, PairOffset, ScanCorrection, STRAY_FACING_DEG};
 pub use sites::{marker_sites, ListedMarker};
@@ -245,6 +245,10 @@ pub struct SolidConfig {
     pub completion_cfg: CompletionConfig,
     /// Fill enclosed holes of a sheet (then complete the opposite face behind them).
     pub hole_fill: Option<HoleConfig>,
+    /// Places the user marked to stay open: the hole filler skips them and the solved indicator
+    /// is cut back out through the wall at each (a round bore of the site's radius). Empty: no
+    /// change (the default).
+    pub keep_open: Vec<KeepOpenSite>,
     pub markers: MarkerConfig,
     /// Run the detectors (in addition to the given marker list).
     pub detect: Option<DetectConfig>,
@@ -310,6 +314,7 @@ impl Default for SolidConfig {
             completion: true,
             completion_cfg: CompletionConfig::default(),
             hole_fill: Some(HoleConfig::default()),
+            keep_open: Vec::new(),
             markers: MarkerConfig::default(),
             detect: Some(DetectConfig::default()),
             detect_dedupe_mm: 9.0,
@@ -362,6 +367,10 @@ pub struct SolidReport {
     /// Separate hole patches (see [`HoleFilling::holes`]).
     pub holes_filled: usize,
     pub hole_fill_points: usize,
+    /// Kept-open sites: the hole fill points dropped because they lie in one, and the solved
+    /// nodes cut back to χ = 0 (0 without kept sites).
+    pub keep_open_skipped_fill: usize,
+    pub keep_open_cut_nodes: usize,
     pub completion_points_2: usize,
     pub samples: usize,
     pub band_blocks: usize,
@@ -533,6 +542,11 @@ impl SolidReport {
         kv(&mut s, "holes_filled", self.holes_filled.to_string());
         kv(&mut s, "hole_fill_points", self.hole_fill_points.to_string());
         kv(&mut s, "completion_points_2", self.completion_points_2.to_string());
+        // Only with kept-open sites, so a run without them writes the same report as before.
+        if self.keep_open_cut_nodes > 0 || self.keep_open_skipped_fill > 0 {
+            kv(&mut s, "keep_open_skipped_fill", self.keep_open_skipped_fill.to_string());
+            kv(&mut s, "keep_open_cut_nodes", self.keep_open_cut_nodes.to_string());
+        }
         kv(&mut s, "samples", self.samples.to_string());
         kv(&mut s, "band_blocks", self.band_blocks.to_string());
         kv(&mut s, "unknowns", self.unknowns.to_string());
@@ -1027,7 +1041,15 @@ pub fn build_solid(input: &[SolidPoint], markers: &[Marker], cfg: &SolidConfig) 
     }
     lap(&mut rep, "completion");
     if let Some(hp) = &cfg.hole_fill {
-        let (fill, holes) = holes::fill_holes(&pts, hp);
+        let (mut fill, holes) = holes::fill_holes(&pts, hp);
+        if !cfg.keep_open.is_empty() {
+            // A kept site is not patched: its fill points would only tell the solve to close the
+            // wall again where the user wants an opening.
+            let reach = cfg.wall_mm.unwrap_or(rep.wall_median_mm).max(0.5) + holes::KEEP_OPEN_REACH_MM;
+            let before = fill.len();
+            fill.retain(|p| !holes::inside_keep_open(&cfg.keep_open, p.p, reach, 0.5));
+            rep.keep_open_skipped_fill = before - fill.len();
+        }
         rep.holes_filled = holes;
         rep.hole_fill_points = fill.len();
         pts.extend(fill);
@@ -1071,8 +1093,14 @@ pub fn build_solid(input: &[SolidPoint], markers: &[Marker], cfg: &SolidConfig) 
         coarse_start: cfg.coarse_start,
         smooth: [cfg.smooth_sharp, cfg.smooth_measured.max(cfg.smooth_sharp), cfg.smooth_soft.max(cfg.smooth_measured).max(cfg.smooth_sharp)],
     };
-    let sol = poisson::solve(&pts, &conf, &class, &pp);
+    let mut sol = poisson::solve(&pts, &conf, &class, &pp);
     drop(class);
+    if !cfg.keep_open.is_empty() {
+        // Keep the user's marked openings through the wall: without bore-wall points the solve
+        // closes them, so they are cut back out of the indicator (the extraction makes the bore
+        // wall and stays closed).
+        rep.keep_open_cut_nodes = holes::cut_keep_open(&mut sol.chi, &sol.grid, &cfg.keep_open, cfg.wall_mm.unwrap_or(rep.wall_median_mm));
+    }
     rep.band_blocks = sol.grid.blocks.len();
     rep.unknowns = sol.grid.len();
     rep.cg_iterations = sol.iterations;

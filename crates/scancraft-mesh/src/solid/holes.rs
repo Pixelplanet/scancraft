@@ -23,6 +23,7 @@
 //! the opposite face behind them.
 
 use super::grid::{cell_key, FxMap, PointGrid};
+use super::poisson;
 use super::markers::{chamfer_dt, tangent_frame, Quadric};
 use super::{PointKind, WorkPoint};
 use glam::{DVec3, Vec3};
@@ -65,6 +66,79 @@ impl Default for HoleConfig {
             keep_through_holes: true,
         }
     }
+}
+
+/// A place the user marked to stay open in the solid: a round opening through the wall at
+/// `centre` (on the scanned surface), along the surface `normal` (out of the material).
+///
+/// The solve closes a small hole through a thin wall whose bore wall was never scanned (see
+/// `docs/reports/2026-12-01-solid-holes.md`), and the hole filler patches it like a dropout. A
+/// kept site is skipped by the filler and then cut back out of the solved indicator, so the
+/// extraction leaves a clean round bore through the wall (watertight by construction) at about
+/// [`KeepOpenSite::radius_mm`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct KeepOpenSite {
+    pub centre: Vec3,
+    pub normal: Vec3,
+    pub radius_mm: f32,
+}
+
+impl KeepOpenSite {
+    /// The unit axis and radius, or `None` for a site without a usable one (not finite, no
+    /// normal, radius not above zero).
+    fn axis(&self) -> Option<(Vec3, f32)> {
+        let n = self.normal.normalize_or_zero();
+        (self.centre.is_finite() && n != Vec3::ZERO && self.radius_mm.is_finite() && self.radius_mm > 0.0)
+            .then_some((n, self.radius_mm))
+    }
+
+    /// (distance from the axis, distance along it from the centre) in mm.
+    fn radial_axial(&self, p: Vec3) -> Option<(f32, f32)> {
+        let (n, _) = self.axis()?;
+        let d = p - self.centre;
+        let t = d.dot(n);
+        Some(((d - n * t).length(), t))
+    }
+}
+
+/// How far a kept site is cut past the wall in both directions: the wall thickness plus this
+/// (mm). Both directions, so a site on the far face or a normal that points the other way still
+/// goes through the wall.
+pub(crate) const KEEP_OPEN_REACH_MM: f32 = 1.5;
+
+/// Whether `p` lies in the cylinder a kept site cuts: within `radius_mm + margin` of its axis and
+/// within `half_len_mm` of its centre along it.
+pub(crate) fn inside_keep_open(sites: &[KeepOpenSite], p: Vec3, half_len_mm: f32, margin_mm: f32) -> bool {
+    sites.iter().any(|s| s.radial_axial(p).is_some_and(|(r, t)| r <= s.radius_mm + margin_mm && t.abs() <= half_len_mm))
+}
+
+/// Cuts the kept sites through the solved indicator: every node of the band inside a site's
+/// cylinder is set to χ = 0, so the iso-surface extraction leaves a round bore through the wall
+/// (the surface stays closed: the envelope of zeros does the same as no material). `wall_mm` is
+/// the wall thickness the cut reaches past (`KEEP_OPEN_REACH_MM` beyond it). Returns the number
+/// of nodes cut.
+pub(crate) fn cut_keep_open(chi: &mut [f32], grid: &poisson::BandGrid, sites: &[KeepOpenSite], wall_mm: f32) -> usize {
+    let usable: Vec<&KeepOpenSite> = sites.iter().filter(|s| s.axis().is_some()).collect();
+    if usable.is_empty() {
+        return 0;
+    }
+    let half = wall_mm.max(0.5) + KEEP_OPEN_REACH_MM;
+    let mut cut = 0;
+    for (bi, b) in grid.blocks.iter().enumerate() {
+        for l in 0..poisson::BV {
+            let i = bi * poisson::BV + l;
+            if chi[i] <= 0.0 {
+                continue;
+            }
+            let g = *b * poisson::B + glam::IVec3::new((l % 8) as i32, ((l / 8) % 8) as i32, (l / 64) as i32);
+            let p = grid.origin + g.as_vec3() * grid.h;
+            if usable.iter().any(|s| s.radial_axial(p).is_some_and(|(r, t)| r <= s.radius_mm && t.abs() <= half)) {
+                chi[i] = 0.0;
+                cut += 1;
+            }
+        }
+    }
+    cut
 }
 
 const PX: f64 = 0.5;

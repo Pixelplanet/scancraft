@@ -129,14 +129,25 @@ impl HoleFiller {
     /// `keep_largest` is set). New vertices take the mean colour and confidence of their hole's
     /// boundary; normals are updated for the new and the boundary vertices only.
     pub fn fill(&self, mesh: &mut Mesh) -> FillReport {
+        self.fill_where(mesh, |i, h| {
+            !(self.keep_largest && i == 0) && h.perimeter_mm <= self.max_perimeter_mm
+        })
+    }
+
+    /// Fills only the holes with the given indices, in the order of [`HoleFiller::find_holes`]
+    /// (the hole picker of the app: the user chooses which holes close and which stay open).
+    /// Indices past the end are ignored. `skipped` counts every hole not filled, as in
+    /// [`HoleFiller::fill`].
+    pub fn fill_indices(&self, mesh: &mut Mesh, chosen: &[usize]) -> FillReport {
+        let chosen: FxSet<usize> = chosen.iter().copied().collect();
+        self.fill_where(mesh, |i, _| chosen.contains(&i))
+    }
+
+    /// [`HoleFiller::fill`] with the decision per hole (in [`HoleFiller::find_holes`] order).
+    fn fill_where(&self, mesh: &mut Mesh, keep: impl Fn(usize, &HoleInfo) -> bool) -> FillReport {
         let vt = VertexTris::build(mesh);
         let holes = find_holes_with(mesh, &vt);
-        let selected: Vec<&HoleInfo> = holes
-            .iter()
-            .enumerate()
-            .filter(|(i, h)| !(self.keep_largest && *i == 0) && h.perimeter_mm <= self.max_perimeter_mm)
-            .map(|(_, h)| h)
-            .collect();
+        let selected: Vec<&HoleInfo> = holes.iter().enumerate().filter(|(i, h)| keep(*i, h)).map(|(_, h)| h).collect();
         let mut report = FillReport { skipped: holes.len() - selected.len(), ..Default::default() };
 
         let none = FxMap::default();
@@ -1705,6 +1716,43 @@ mod tests {
         // Roughly the density of the removed cap.
         let removed = orig_tris - before;
         assert!(rep.added_triangles > removed / 3 && rep.added_triangles < removed * 3, "{rep:?} vs {removed}");
+    }
+
+    #[test]
+    fn only_the_chosen_holes_are_filled() {
+        // The hole picker: the user chooses the holes (not only a size limit), so filling must
+        // leave the others exactly as they were.
+        let r = 50.0;
+        let mut base = icosphere(r, 5);
+        cut(&mut base, Vec3::X * r, 4.0);
+        cut(&mut base, Vec3::Y * r, 8.0);
+        cut(&mut base, Vec3::Z * r, 20.0);
+        let holes = HoleFiller::find_holes(&base);
+        assert_eq!(holes.len(), 3);
+        let (small, big) = (&holes[2], &holes[0]);
+        let before = base.triangles.len();
+
+        // The middle hole only, although the size limit would also have filled the small one.
+        let mut m = base.clone();
+        let rep = HoleFiller::new(f32::INFINITY, false).fill_indices(&mut m, &[1]);
+        assert_eq!((rep.filled, rep.skipped), (1, 2), "{rep:?}");
+        let left = HoleFiller::find_holes(&m);
+        assert_eq!(left.len(), 2, "{left:?}");
+        assert!((left[0].perimeter_mm - big.perimeter_mm).abs() < 0.5, "{left:?}");
+        assert!((left[1].perimeter_mm - small.perimeter_mm).abs() < 0.5, "{left:?}");
+        assert!(rep.added_triangles > 0 && m.triangles.len() == before + rep.added_triangles);
+        assert_valid(&m);
+
+        // Nothing chosen: every hole stays, no triangles added.
+        let mut m = base.clone();
+        let rep = HoleFiller::default().fill_indices(&mut m, &[]);
+        assert_eq!((rep.filled, rep.skipped, rep.added_triangles), (0, 3, 0), "{rep:?}");
+        assert_eq!(m.triangles.len(), before);
+
+        // An index past the end is ignored (not a panic).
+        let mut m = base.clone();
+        let rep = HoleFiller::default().fill_indices(&mut m, &[9]);
+        assert_eq!((rep.filled, rep.skipped), (0, 3), "{rep:?}");
     }
 
     #[test]

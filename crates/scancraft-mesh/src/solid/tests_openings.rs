@@ -370,3 +370,78 @@ fn reconstruct_free_space_leaves_a_fin_on_a_floor_solid() {
         assert!(on <= off, "fin {t} mm: the free-space test makes it worse ({off} -> {on} of 35 wrong)");
     }
 }
+
+/// A plate with one hole whose bore wall the scanner never saw (a dark screw hole): the faces
+/// with a clean round gap, the bore absent. This is the bracket-tab case of
+/// `docs/reports/2026-12-01-solid-holes.md`: the solve closes the gap on its own, so a kept-open
+/// site has to cut it back out.
+fn plate_with_unseen_bore(half: f32, t: f32, r: f32, at: (f32, f32), s: f32) -> Vec<SolidPoint> {
+    let mut pts = plate_with_holes(half, t, r, &[at], s);
+    pts.retain(|p| p.normal.z.abs() > 0.5);
+    pts
+}
+
+#[test]
+fn a_kept_site_cuts_a_round_opening_through_the_wall() {
+    // A 5 mm hole through a 3 mm wall on a 0.6 mm scan grid: the solve closes it without bore
+    // points (measured in `scratch` runs over radii, pitches and thicknesses; a 2 mm wall of this
+    // density leaves the same hole open on its own).
+    let t = 3.0;
+    let r = 2.5;
+    let at = (0.0f32, 0.0f32);
+    let c = Vec3::new(at.0, at.1, -t / 2.0);
+    let pts = plate_with_unseen_bore(12.0, t, r, at, 0.6);
+
+    // Without a kept site the solve closes the hole (the reported behaviour: the scan shows a
+    // screw hole, the solid has none).
+    let closed = build_solid(&pts, &[], &SolidConfig::default());
+    assert_eq!(closed.report.keep_open_cut_nodes, 0);
+    assert!(closed.report.topology.watertight, "{:?}", closed.report.topology);
+    assert!(crossings(&closed.mesh, c, Vec3::Z).iter().any(|x| x.abs() < t / 2.0 + 0.5), "expected the solve to close the hole without a kept site");
+
+    // The user marks the hole (centre on the top face, normal out of the material).
+    let site = KeepOpenSite { centre: Vec3::new(at.0, at.1, 0.0), normal: Vec3::Z, radius_mm: r };
+    let cfg = SolidConfig { keep_open: vec![site], ..Default::default() };
+    let res = build_solid(&pts, &[], &cfg);
+    let topo = &res.report.topology;
+    eprintln!(
+        "kept site: {} components, watertight {}, genus {}, cut nodes {}, skipped fill {}, widths {:?} {:?}",
+        topo.components.len(),
+        topo.watertight,
+        topo.genus_total(),
+        res.report.keep_open_cut_nodes,
+        res.report.keep_open_skipped_fill,
+        width_across(&res.mesh, c, Vec3::X),
+        width_across(&res.mesh, c, Vec3::Y),
+    );
+    assert!(res.report.keep_open_cut_nodes > 0, "nothing was cut");
+    assert_eq!(topo.components.len(), 1, "the cut split the solid");
+    assert!(topo.watertight, "the cut left the solid open: {:?}", topo);
+    assert!(topo.manifold, "{topo:?}");
+    assert_eq!(topo.genus_total(), closed.report.topology.genus_total() + 1, "one through hole is one handle");
+    assert!(axis_open(&res.mesh, c, t / 2.0 + 0.5), "the axis is blocked");
+    for d in [Vec3::X, Vec3::Y, Vec3::new(1.0, 1.0, 0.0).normalize()] {
+        let w = width_across(&res.mesh, c, d).expect("bore wall across the opening");
+        assert!((w - 2.0 * r).abs() < 0.5, "opening {w:.2} mm across (marked radius {r} mm)");
+    }
+    let (se, folds) = res.report.defects_after;
+    assert_eq!((se, folds), (0, 0), "the cut made self-intersections {se} or folds {folds}");
+}
+
+#[test]
+fn kept_sites_that_are_unusable_change_nothing() {
+    // A site with no normal or no radius is ignored rather than cutting randomly.
+    let t = 2.0;
+    let pts = plate_with_unseen_bore(10.0, t, 2.0, (0.0, 0.0), 0.6);
+    let base = build_solid(&pts, &[], &SolidConfig::default());
+    let bad = [
+        KeepOpenSite { centre: Vec3::ZERO, normal: Vec3::ZERO, radius_mm: 2.0 },
+        KeepOpenSite { centre: Vec3::ZERO, normal: Vec3::Z, radius_mm: 0.0 },
+        KeepOpenSite { centre: Vec3::new(f32::NAN, 0.0, 0.0), normal: Vec3::Z, radius_mm: 2.0 },
+    ];
+    let res = build_solid(&pts, &[], &SolidConfig { keep_open: bad.to_vec(), ..Default::default() });
+    assert_eq!(res.report.keep_open_cut_nodes, 0);
+    assert_eq!(res.mesh.vertices.len(), base.mesh.vertices.len());
+    assert_eq!(res.mesh.triangles.len(), base.mesh.triangles.len());
+}
+
