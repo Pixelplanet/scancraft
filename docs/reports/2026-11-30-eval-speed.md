@@ -98,6 +98,46 @@ Known failures and their causes:
 The capture race shows only when the last frame happens to be processed after the stop's file
 write; the structural fix is what makes it go away, and the 5 loaded runs below are the proof.
 
+## Review fixes (2026-12-01)
+
+The code review of this branch found four problems. All four hold; each is fixed and checked.
+Verdicts:
+
+1. **Fixed (medium): `synth_plane_cut` without a filter dropped the two `perforated_grille` shift
+   scenarios.** The comma-split filter list is empty when no filter is given, and `any` on an empty
+   list is false (the old single filter was `""`, and `"perforated_grille".contains("")` is true).
+   `scancraft_synth::scenes::matches_filter` now owns the rule ("an empty list selects every
+   scene") and both the scene loop and the shift check use it; unit test
+   `an_empty_scene_filter_selects_every_scene`. On the whole scene set without a filter: before
+   "12 of 12 passes" and no `block ±4 mm` rows, after "16 of 16 passes" with the four rows back;
+   with `flat_vents` as the filter still 0 shift rows.
+2. **Fixed (low): `crates/scancraft-synth/README.md` said `--jobs auto` "is several times faster".**
+   It is 1.15-1.3x in the measurements; the line now says "modestly faster (about 1.2-1.3x:
+   192 -> 166 s warm, 311 -> 238 s cold on the 6-CPU sandbox)".
+3. **Fixed (low): `run.sh --quick` silently ran a full pass labelled quick** when `summary.py
+   scenes` failed or listed no multi-pass scene (`FILTER` stayed empty, `commit.txt` still said
+   `mode=quick`). With no `--scenes` it now exits 2 (`--quick found no multi-pass scenes in
+   ...; use --full`); with `--scenes` it warns and runs those. Checked with an `index.json` of
+   `{}`: exit 2 and no `commit.txt`, and the `--scenes flat_vents` case warns and completes.
+4. **Fixed (low): a relative `--out` was resolved against the repository root**, because `run.sh`
+   `cd`s there before `mkdir -p "$OUT"`. `--out` is now created and made absolute before entering
+   the worktree. Run from `crates/` with `--out ../rel-out`: new script wrote
+   `repo/rel-out-new`, the old one (HEAD version) `workspace/rel-out-old`.
+
+Re-run after the fixes (6 CPUs). `synth_eval --jobs 1` vs `--jobs auto`, 33 scenes: 186 s vs
+166 s, `same_results.py` still "identical except times and the job count". `cargo test --release
+--workspace -j6` with `stress --cpu 6 --vm 1 --vm-bytes 2G` running: 714 passed, 0 failed,
+22 ignored (713 + the new test). `run.sh --quick`: 76 s, `compare.py` against the earlier quick
+pass says "No compared number differs (730 numbers compared; 10 timing/memory values are not
+compared)". `run.sh --full --real` (486 s, including a rebuild of the app test binary this time):
+against the earlier full pass (31f895f, 406 s) exactly 90 of 2285 compared numbers differ — the 88
+fields of the four recovered `perforated_grille, block ±4 mm` passes and `plane_cut.verdict.all` /
+`.ok` (12 -> 16); every other number, including the real-scan rows, is identical. Plane Cut takes
+30 s instead of 14 s because it now runs the four extra in-memory scenarios.
+
+The fixes touch an example, the scene catalogue's filter helper, the synth README and `run.sh`;
+no evaluation logic changed.
+
 ## Open problems
 
 - The speed-up is 1.3×, not 6×: a scene already uses Rayon across most cores, so the sandbox was
