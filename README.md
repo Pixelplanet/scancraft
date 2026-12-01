@@ -39,8 +39,9 @@ scene; scanning with a moving scanner is only partly tested. See
 The zip also contains the command-line check tools (`mode_check.exe`, `stream_probe.exe`,
 `live_scan.exe`); see [docs/HANDOFF.md](docs/HANDOFF.md).
 
-**From source:** install [Rust](https://rustup.rs) (stable, MSVC toolchain with the Visual Studio
-C++ build tools), then
+**From source:** install [Rust](https://rustup.rs) (MSVC toolchain with the Visual Studio C++
+build tools; the toolchain is pinned in `rust-toolchain.toml` and rustup installs it
+automatically), then
 
 ```
 cargo run --release -p scancraft
