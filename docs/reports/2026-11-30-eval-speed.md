@@ -112,8 +112,9 @@ Verdicts:
    "12 of 12 passes" and no `block ±4 mm` rows, after "16 of 16 passes" with the four rows back;
    with `flat_vents` as the filter still 0 shift rows.
 2. **Fixed (low): `crates/scancraft-synth/README.md` said `--jobs auto` "is several times faster".**
-   It is 1.15-1.3x in the measurements; the line now says "modestly faster (about 1.2-1.3x:
-   192 -> 166 s warm, 311 -> 238 s cold on the 6-CPU sandbox)".
+   It is 1.1-1.3x in the measurements (192 -> 166 s warm, 311 -> 238 s cold; 186 -> 166 s in the
+   re-run); the line now says "modestly faster (about 1.1-1.3x: 192 -> 166 s warm, 311 -> 238 s
+   cold on the 6-CPU sandbox)".
 3. **Fixed (low): `run.sh --quick` silently ran a full pass labelled quick** when `summary.py
    scenes` failed or listed no multi-pass scene (`FILTER` stayed empty, `commit.txt` still said
    `mode=quick`). With no `--scenes` it now exits 2 (`--quick found no multi-pass scenes in

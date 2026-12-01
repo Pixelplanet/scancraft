@@ -46,7 +46,7 @@ cargo run --release -p scancraft-synth --example synth_realism -- E:\Claude\test
 cargo run --release -p scancraft-synth --example synth_realism -- "<Revo project>\raw_preview.ply" --rings
 
 # Evaluate every scene the way the app runs it (about 5 min one at a time; --jobs auto runs N
-# scenes at once and is modestly faster (about 1.2-1.3x: 192 -> 166 s warm, 311 -> 238 s cold on
+# scenes at once and is modestly faster (about 1.1-1.3x: 192 -> 166 s warm, 311 -> 238 s cold on
 # the 6-CPU sandbox), but its times are then not comparable to --jobs 1),
 # then render. A whole evaluation pass of a commit, with a summary to compare runs, is
 # tools/eval/run.sh (tools/eval/README.md).
