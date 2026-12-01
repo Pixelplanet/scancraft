@@ -23,6 +23,7 @@ pub struct ProjectTab {
     next_pass_id: u32,
     merged: Option<MergedLayer>,
     mesh: Option<MeshLayer>,
+    solid_offsets: Option<Vec<SolidOffsetLine>>,
     holes: Option<HolePreview>,
     history: History,
     pub project: ProjectInfo,
@@ -59,6 +60,7 @@ impl ProjectTab {
             next_pass_id: 1,
             merged: None,
             mesh: None,
+            solid_offsets: None,
             holes: None,
             history: History::default(),
             project: ProjectInfo { name, ..ProjectInfo::default() },
@@ -114,6 +116,7 @@ impl ScanCraftApp {
         swap(&mut self.next_pass_id, &mut tab.next_pass_id);
         swap(&mut self.merged, &mut tab.merged);
         swap(&mut self.mesh, &mut tab.mesh);
+        swap(&mut self.solid_offsets, &mut tab.solid_offsets);
         swap(&mut self.holes, &mut tab.holes);
         swap(&mut self.history, &mut tab.history);
         swap(&mut self.project, &mut tab.project);

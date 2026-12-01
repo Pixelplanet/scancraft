@@ -36,6 +36,7 @@ A disabled button, ribbon button or menu entry always says why in its tooltip.
 | **Mesh** | The triangle surface from Reconstruct or Make Solid. | "model", "surface" as a noun for the result |
 | **Project** | Everything in one tab; on disk a project folder (`<name>.scancraft` + pass data) or a bundle (one `.scancraftz` file). | "session" |
 | **Datum** | A plane, axis or point picked on the model that the project is oriented by ("Onto XY (floor)", "Flip"). | |
+| **Offset correction** (Make Solid) | The small moves Make Solid fits to the passes so they agree where they overlap; the reference pass never moves. Shown in the tool card's "Offsets" section and in the status line. | "shift", "align" |
 
 | Verb | Use for | Examples |
 | --- | --- | --- |
@@ -71,3 +72,13 @@ Fixed phrases for why something is disabled:
 - What a single setting does goes into that setting's tooltip.
 - Do not write "undoable" in notes: every edit is.
 - Values carry their unit; a size says what is measured ("mm rim" for the length around a hole).
+- Make Solid's offset summary says what it did with each pass in one line: "Scan 3 moved 0.15 mm
+  along its surface". A correction it did not apply is one short line — "correction refused",
+  "correction reduced to fit the other passes" or "correction replaced by an offset-only
+  correction" — with the full reason in its tooltip; a further refusal after the pass already
+  moved says "further correction refused". "Worst pair: … mm RMS" is the pair of passes that
+  agreed worst before → after. The card lists every line; the status line shows the problems
+  first, at most four, and "… and N more in the Make Solid card". Nothing is shown when no
+  correction ran (one pass, or offsets off).
+- Merge says which passes it took whole because isolation is not sure: "Scan 1 taken whole
+  (isolation not sure: check it in Clean)" — the same passes Clean marks "not sure".

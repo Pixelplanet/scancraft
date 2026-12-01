@@ -834,6 +834,17 @@ fn tool_body(app: &mut ScanCraftApp, ui: &mut egui::Ui, tool: Tool) {
                 "Builds a closed, watertight solid of a thin-walled part and replaces the mesh. Takes longer than Reconstruct.",
                 "Both faces of the wall, the rim between them, enclosed holes filled and the unscanned side of the wall completed at the measured thickness. For printing or CAD.",
             );
+            if let Some(lines) = &app.solid_offsets {
+                let t = Tokens::get();
+                ui.add_space(t.space_6);
+                kit::section_heading(ui, "Offsets");
+                for line in lines {
+                    let row = kit::status_row(ui, &line.label, &line.text, if line.problem { t.warning } else { t.form_success });
+                    if let Some(tip) = &line.tip {
+                        row.on_hover_text(tip);
+                    }
+                }
+            }
         }
         Tool::Decimate => {
             let tris = app.mesh.as_ref().map(|m| m.analysis.triangle_count);
