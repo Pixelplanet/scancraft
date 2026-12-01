@@ -195,8 +195,9 @@ the kept-open places. Each was checked against the code first; verdicts:
 Re-run after the fixes: `cargo test --release -p scancraft -- kept`, `-- swapping_tabs`,
 `-- a_click_on_solid_surface`, `-- scaling_a_pass_clears`; the whole app suite (253 passed, 6
 ignored); the mesh library suite (150 passed, 3 ignored); and the real-scan e2e with
-`SCANCRAFT_KEEP_OPEN=39.5,29.7,521.4` (passed, watertight, 2 624 292 triangles — the same
-kept-open solid as the automatic-radius row of the table above). The report file keeps its
+`SCANCRAFT_KEEP_OPEN=39.5,29.7,521.4` (passed: watertight, manifold, 1 component, genus 11,
+2 624 292 triangles, `keep_open_cut_nodes` 1 290, 68 fill points skipped — the same kept-open
+solid as the automatic-radius row of the table above). The report file keeps its
 `2026-12-02` name (the job was started late on 2026-12-01) so existing links stay valid.
 
 ## How to rerun
