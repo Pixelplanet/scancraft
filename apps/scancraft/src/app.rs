@@ -141,6 +141,10 @@ pub struct Settings {
     pub decimate_ratio: f32,
     pub export_path: String,
     pub export_format: ExportFormat,
+    /// The user picked the format / typed the file name in this session: the defaults (a mesh
+    /// format once a mesh exists, the project's name) no longer apply.
+    pub export_format_chosen: bool,
+    pub export_path_chosen: bool,
     pub ip: String,
     /// Folder for Save / Open Project.
     pub project_path: String,
@@ -189,6 +193,8 @@ impl Default for Settings {
             decimate_ratio: 0.5,
             export_path: "scan.ply".to_string(),
             export_format: ExportFormat::PlyCloud,
+            export_format_chosen: false,
+            export_path_chosen: false,
             ip: String::new(),
             project_path: default_project_path(),
             merge_outliers: true,
@@ -268,6 +274,11 @@ pub(crate) fn solid_message(r: &scancraft_mesh::SolidReport, analysis: &scancraf
         if r.marker_sites.len() == 1 { "" } else { "s" },
         if analysis.is_watertight { "watertight" } else { "not watertight: check the open edges" }
     )
+}
+
+/// `Documents/ScanCraft`, where exports and projects go unless a folder is given.
+fn documents_dir() -> std::path::PathBuf {
+    std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).map(|h| std::path::Path::new(&h).join("Documents").join("ScanCraft")).unwrap_or_else(|_| std::path::PathBuf::from("."))
 }
 
 fn default_project_path() -> String {
@@ -1905,9 +1916,26 @@ impl ScanCraftApp {
             _ => {}
         }
         self.highlight = None;
+        self.show_something();
         // Several passes may need their frames restored: one job, one pass after the other.
         if !resync.is_empty() {
             self.spawn_frames_job(resync);
+        }
+    }
+
+    /// After a restore: when nothing is shown any more (undoing a mesh hid the merged model and
+    /// the passes when the mesh appeared), the merged model comes back, or the passes without one.
+    fn show_something(&mut self) {
+        let shown = self.mesh.as_ref().is_some_and(|m| m.visible) || self.merged.as_ref().is_some_and(|m| m.layer.visible) || self.passes.iter().any(|p| p.layer.visible);
+        if shown {
+            return;
+        }
+        if let Some(m) = &mut self.merged {
+            m.layer.visible = true;
+        } else {
+            for p in &mut self.passes {
+                p.layer.visible = true;
+            }
         }
     }
 
@@ -2201,6 +2229,8 @@ impl ScanCraftApp {
 
     pub fn open_tool(&mut self, tool: Tool) {
         if let Tool::Export(format) = tool {
+            // A ribbon button or menu entry is a choice of its own.
+            self.settings.export_format_chosen = true;
             self.set_export_format(format);
         }
         if tool == Tool::Crop {
@@ -2274,9 +2304,51 @@ impl ScanCraftApp {
 
     pub fn set_export_format(&mut self, format: ExportFormat) {
         self.settings.export_format = format;
+        if !self.settings.export_path_chosen {
+            self.settings.export_path = self.export_default_name(format);
+            return;
+        }
         let path = std::path::Path::new(&self.settings.export_path);
         let stem = path.with_extension("");
         self.settings.export_path = format!("{}.{}", stem.display(), format.extension());
+    }
+
+    /// The project's name as a file name, with the extension of `format`.
+    pub fn export_default_name(&self, format: ExportFormat) -> String {
+        let stem: String = self.project.name.trim().chars().map(|c| if "<>:\"/\\|?*".contains(c) || c.is_control() { '_' } else { c }).collect();
+        let stem = stem.trim_matches(|c: char| c == '.' || c == ' ');
+        format!("{}.{}", if stem.is_empty() { "scan" } else { stem }, format.extension())
+    }
+
+    /// Where a relative export file name goes: the saved project's folder (next to a bundle),
+    /// else `Documents/ScanCraft`.
+    pub fn export_dir(&self) -> std::path::PathBuf {
+        match &self.project.path {
+            Some(p) if p.is_dir() => p.clone(),
+            Some(p) => p.parent().map(std::path::Path::to_path_buf).unwrap_or_else(documents_dir),
+            None => documents_dir(),
+        }
+    }
+
+    /// The absolute file the Export card writes.
+    pub fn export_target(&self) -> std::path::PathBuf {
+        let typed = self.settings.export_path.trim().trim_matches('"');
+        let path = std::path::Path::new(typed);
+        if path.is_absolute() { path.to_path_buf() } else { self.export_dir().join(path) }
+    }
+
+    /// Defaults of the Export card while the user has not chosen: once a mesh exists the format
+    /// is a mesh format (STL, for printing), and the file is named after the project.
+    pub fn refresh_export_defaults(&mut self) {
+        if !self.settings.export_format_chosen && !self.settings.export_format.needs_mesh() && self.mesh.is_some() {
+            self.set_export_format(ExportFormat::StlMesh);
+            if self.tool.is_some_and(|t| matches!(t, Tool::Export(_))) {
+                self.tool = Some(Tool::Export(ExportFormat::StlMesh));
+            }
+        }
+        if !self.settings.export_path_chosen {
+            self.settings.export_path = self.export_default_name(self.settings.export_format);
+        }
     }
 
     pub(crate) fn spawn_job(&mut self, label: &str, job: impl FnOnce() -> JobResult + Send + 'static) {
@@ -2952,14 +3024,19 @@ impl ScanCraftApp {
                 });
             }
             Tool::Export(format) => {
-                let path = s.export_path.trim().to_string();
-                if path.is_empty() {
+                if s.export_path.trim().is_empty() {
                     self.say(Tone::Error, "Enter a file name");
                     return;
                 }
+                let path = self.export_target().display().to_string();
                 let cloud = (!format.needs_mesh()).then(|| self.working_cloud());
                 let mesh = self.mesh.as_ref().map(|m| (*m.mesh).clone());
                 self.spawn_job("Exporting", move || {
+                    if let Some(dir) = std::path::Path::new(&path).parent() {
+                        if let Err(e) = std::fs::create_dir_all(dir) {
+                            return JobResult::Failed(format!("Export failed: {} cannot be created: {e}", dir.display()));
+                        }
+                    }
                     let result = match (format, &cloud, &mesh) {
                         (ExportFormat::PlyCloud, Some(c), _) => scancraft_io::save_ply_binary(c, &path).map(|_| format!("Exported {} points to {path}", thousands(c.len()))),
                         (ExportFormat::PlyMesh, _, Some(m)) => scancraft_io::save_mesh_ply_binary(m, &path).map(|_| format!("Exported mesh to {path}")),
@@ -2995,12 +3072,7 @@ impl ScanCraftApp {
             P::WorkRoot => self.prefs.work_root().display().to_string(),
             P::AiPackFolder => crate::ai_pack::effective_models_dir().parent().map(|d| d.display().to_string()).unwrap_or_default(),
             P::ExportFile => {
-                let path = std::path::Path::new(self.settings.export_path.trim());
-                if path.is_absolute() {
-                    path.display().to_string()
-                } else {
-                    std::env::current_dir().map(|d| d.join(path).display().to_string()).unwrap_or_default()
-                }
+                self.export_target().display().to_string()
             }
         };
         self.picker.open(ctx, purpose, &hint);
@@ -3063,6 +3135,8 @@ impl ScanCraftApp {
                     }
                 }
                 self.settings.export_path = first.display().to_string();
+                self.settings.export_path_chosen = true;
+                self.settings.export_format_chosen = true;
             }
         }
     }
@@ -3521,6 +3595,104 @@ mod tests {
         assert!(mesh.analysis.signed_volume_mm3 > 5_000.0, "{:?}", mesh.analysis);
         app.undo();
         assert!(app.mesh.is_none());
+    }
+
+    fn mesh_job() -> JobResult {
+        let mesh = Mesh::default();
+        let analysis = Mesher::analyze(&mesh);
+        JobResult::Mesh { mesh, analysis, message: "Meshed".into() }
+    }
+
+    #[test]
+    fn undoing_a_mesh_shows_the_merged_model_again() {
+        let mut app = app();
+        add_pass(&mut app, 1, AlignState::Reference);
+        let g = app.generation();
+        app.merged = Some(MergedLayer::new(PointCloud::from_points(vec![Point3D::new([0.0; 3])]), g, vec![1], "Merged".into()));
+        app.spawn_undoable("Meshing", "Make Solid", mesh_job);
+        finish_job(&mut app);
+        assert!(app.mesh.is_some() && !app.merged.as_ref().unwrap().layer.visible, "the mesh hides the merged model");
+        app.undo();
+        assert!(app.mesh.is_none());
+        assert!(app.merged.as_ref().unwrap().layer.visible, "nothing else is shown, so the merged model is");
+    }
+
+    #[test]
+    fn undoing_a_mesh_without_a_merged_model_shows_the_passes() {
+        let mut app = app();
+        add_pass(&mut app, 1, AlignState::Reference);
+        add_pass(&mut app, 2, AlignState::Unaligned);
+        app.spawn_undoable("Meshing", "Make Solid", mesh_job);
+        finish_job(&mut app);
+        assert!(app.passes.iter().all(|p| !p.layer.visible));
+        app.undo();
+        assert!(app.passes.iter().all(|p| p.layer.visible));
+    }
+
+    #[test]
+    fn export_opens_on_a_mesh_format_once_a_mesh_exists_unless_the_user_chose() {
+        let mut app = with_results();
+        assert_eq!(app.settings.export_format, ExportFormat::PlyCloud);
+        app.refresh_export_defaults();
+        assert_eq!(app.settings.export_format, ExportFormat::StlMesh);
+        assert!(app.settings.export_path.ends_with(".stl"), "{}", app.settings.export_path);
+
+        // A point format picked on purpose stays.
+        let mut app = with_results();
+        app.open_tool(Tool::Export(ExportFormat::PlyCloud));
+        app.refresh_export_defaults();
+        assert_eq!(app.settings.export_format, ExportFormat::PlyCloud);
+
+        // No mesh: nothing changes.
+        let mut plain = ScanCraftApp::new(Arc::new(Runtime::new().unwrap()), StartConnection::None);
+        add_pass(&mut plain, 1, AlignState::Reference);
+        plain.refresh_export_defaults();
+        assert_eq!(plain.settings.export_format, ExportFormat::PlyCloud);
+    }
+
+    #[test]
+    fn a_relative_export_file_goes_to_the_project_folder_and_is_named_after_the_project() {
+        let dir = std::env::temp_dir().join(format!("scancraft-export-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = with_results();
+        app.project.name = "Shell part: v2".into();
+        app.project.path = Some(dir.clone());
+        app.refresh_export_defaults();
+        app.set_export_format(ExportFormat::StlMesh);
+        assert_eq!(app.settings.export_path, "Shell part_ v2.stl");
+        assert_eq!(app.export_target(), dir.join("Shell part_ v2.stl"));
+        app.settings.export_path = "sub/out.obj".into();
+        app.settings.export_path_chosen = true;
+        assert_eq!(app.export_target(), dir.join("sub/out.obj"));
+        // An absolute path is left alone.
+        let abs = dir.join("elsewhere.stl");
+        app.settings.export_path = abs.display().to_string();
+        assert_eq!(app.export_target(), abs);
+        // Exporting writes there and the message names the absolute file.
+        app.settings.export_path = "sub/out.stl".into();
+        app.run_tool(Tool::Export(ExportFormat::StlMesh));
+        finish_job(&mut app);
+        let written = dir.join("sub").join("out.stl");
+        assert!(written.exists(), "{}", app.status);
+        assert!(app.status.contains(&app.export_target().display().to_string()), "{}", app.status);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unsaved_project_exports_into_documents_scancraft() {
+        let mut app = app();
+        app.refresh_export_defaults();
+        assert!(app.project.path.is_none());
+        let target = app.export_target();
+        assert!(target.is_absolute());
+        assert!(target.ends_with(std::path::Path::new("ScanCraft").join("Untitled project.ply")), "{target:?}");
+    }
+
+    #[test]
+    fn the_window_title_names_the_version() {
+        assert_eq!(crate::capture::window_title(), format!("ScanCraft {}", env!("CARGO_PKG_VERSION")));
+        assert_eq!(env!("CARGO_PKG_VERSION"), "0.3.0");
     }
 
     #[test]

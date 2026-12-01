@@ -1205,7 +1205,11 @@ fn path_field(app: &mut ScanCraftApp, ui: &mut egui::Ui, purpose: PickPurpose) {
             PickPurpose::ExportFile => &mut app.settings.export_path,
             _ => &mut app.settings.project_path,
         };
-        ui.add(egui::TextEdit::singleline(text).desired_width((ui.available_width() - button.rect.width() - ui.spacing().item_spacing.x).max(40.0)));
+        // The button is already placed: what is left of the row is the text box's.
+        let edited = ui.add(egui::TextEdit::singleline(text).desired_width(ui.available_width().max(40.0))).changed();
+        if edited && purpose == PickPurpose::ExportFile {
+            app.settings.export_path_chosen = true;
+        }
         if button.clicked() {
             app.pick(&ui.ctx().clone(), purpose);
         }
@@ -1245,11 +1249,13 @@ fn fill_holes_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
 }
 
 fn export_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
+    app.refresh_export_defaults();
     let labels: Vec<&str> = ExportFormat::ALL.iter().map(|f| f.label()).collect();
     let enabled: Vec<bool> = ExportFormat::ALL.iter().map(|f| app.tool_blocked(Tool::Export(*f)).is_none()).collect();
     let mut index = ExportFormat::ALL.iter().position(|f| *f == app.settings.export_format).unwrap_or(0);
     kit::row(ui, "Format", |ui| {
         if kit::dropdown(ui, "export_format", &mut index, &labels, &enabled) {
+            app.settings.export_format_chosen = true;
             app.set_export_format(ExportFormat::ALL[index]);
             if app.tool.is_some_and(|t| matches!(t, Tool::Export(_))) {
                 app.tool = Some(Tool::Export(ExportFormat::ALL[index]));
@@ -1263,9 +1269,10 @@ fn export_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
         format!("{} · {} points", app.working_source(), thousands(app.working_len()))
     };
     kit::row(ui, "Source", |ui| kit::value_field(ui, &source, true));
-    let path = std::path::Path::new(&app.settings.export_path);
-    let full = if path.is_absolute() { path.to_path_buf() } else { std::env::current_dir().map(|d| d.join(path)).unwrap_or_else(|_| path.to_path_buf()) };
-    kit::note(ui, &format!("Saves to {}", full.display()));
+    if app.mesh.is_some() && !app.settings.export_format.needs_mesh() {
+        kit::note(ui, "The mesh is not in this export. Choose a mesh format (STL, OBJ, PLY) to export it.");
+    }
+    kit::note(ui, &format!("Saves to {}", app.export_target().display()));
 }
 
 fn stage_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
