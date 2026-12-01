@@ -10,6 +10,7 @@ calibration/
 !tests/*.py
 !tools/sam2/*.py
 !crates/scancraft-synth/scripts/*.py
+!tools/eval/*.py
 3dcamera_exports.txt
 target/
 *.pdb
