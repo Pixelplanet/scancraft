@@ -2685,27 +2685,32 @@ impl ScanCraftApp {
         }
     }
 
-    /// Finds the mesh's holes if the mesh changed, and colours their outlines for the current
-    /// Fill Holes settings (accent: filled, grey: left open).
+    /// Finds the mesh's holes if the mesh changed, lets the size limit set the choice until the
+    /// user picks holes by hand, and colours their outlines (accent: filled, grey: left open).
     pub fn refresh_holes(&mut self) {
         let Some(mesh) = &self.mesh else {
             self.holes = None;
             return;
         };
+        let (max_mm, keep_largest) = (self.settings.fill_max_mm, self.settings.fill_keep_largest);
         if self.holes.as_ref().is_none_or(|h| h.mesh_generation != mesh.generation) {
-            self.holes = Some(HolePreview { mesh_generation: mesh.generation, holes: scancraft_mesh::HoleFiller::find_holes(&mesh.mesh), outline: None });
+            let holes = scancraft_mesh::HoleFiller::find_holes(&mesh.mesh);
+            self.holes = Some(HolePreview::new(mesh.generation, holes, max_mm, keep_largest));
         }
-        let key = (self.settings.fill_max_mm, self.settings.fill_keep_largest);
-        let stale = self.holes.as_ref().is_some_and(|h| h.outline.as_ref().is_none_or(|(k, _)| *k != key));
+        if let Some(h) = self.holes.as_mut() {
+            h.follow_size(max_mm, keep_largest);
+        }
+        let Some(h) = self.holes.as_ref() else { return };
+        let key = (max_mm, keep_largest, h.revision);
+        let stale = h.outline.as_ref().is_none_or(|(k, _)| *k != key);
         if !stale {
             return;
         }
-        let Some(h) = self.holes.as_ref() else { return };
         let fill = scancraft_core::ColorRgba::new(255, 140, 40, 255);
         let open = scancraft_core::ColorRgba::new(140, 145, 155, 255);
         let mut points = Vec::new();
         for (i, hole) in h.holes.iter().enumerate() {
-            let colour = if h.fills(i, key.0, key.1) { fill } else { open };
+            let colour = if h.fills(i) { fill } else { open };
             let n = hole.vertices.len();
             for k in 0..n {
                 let a = glam::Vec3::from(mesh.mesh.vertices[hole.vertices[k] as usize].position);
@@ -2721,6 +2726,27 @@ impl ScanCraftApp {
         let g = self.preview_generation();
         if let Some(h) = self.holes.as_mut() {
             h.outline = Some((key, CloudLayer::new(PointCloud::from_points(points), g)));
+        }
+    }
+
+    /// Fill Holes: fills or keeps hole `i` open (a click on its outline or its row in the card).
+    pub fn toggle_hole(&mut self, i: usize) {
+        if let Some(h) = self.holes.as_mut() {
+            h.toggle(i);
+        }
+    }
+
+    /// Fill Holes: chooses every hole.
+    pub fn fill_all_holes(&mut self) {
+        if let Some(h) = self.holes.as_mut() {
+            h.fill_all();
+        }
+    }
+
+    /// Fill Holes: keeps every hole open.
+    pub fn keep_all_holes(&mut self) {
+        if let Some(h) = self.holes.as_mut() {
+            h.keep_all();
         }
     }
 
@@ -3248,18 +3274,27 @@ impl ScanCraftApp {
             }
             Tool::FillHoles => {
                 let Some(mut mesh) = self.mesh.as_ref().map(|m| (*m.mesh).clone()) else { return };
-                let filler = scancraft_mesh::HoleFiller::new(s.fill_max_mm, s.fill_keep_largest);
                 let (max_mm, keep_largest) = (s.fill_max_mm, s.fill_keep_largest);
+                self.refresh_holes();
+                // The holes the user chose (the size limit sets them until a hole is picked by
+                // hand). Their order is the one the patch code finds in the same mesh.
+                let chosen: Vec<usize> = self.holes.as_ref().map(|h| h.chosen()).unwrap_or_default();
+                let filler = scancraft_mesh::HoleFiller::new(max_mm, keep_largest);
+                let planned = chosen.len();
+                // The message says the border stays open when the largest opening is not chosen.
+                let border_kept = keep_largest && planned > 0 && !chosen.contains(&0);
                 self.spawn_undoable("Filling holes", "Fill Holes", move || {
-                    let planned = scancraft_mesh::HoleFiller::find_holes(&mesh).iter().enumerate().filter(|(i, h)| !(keep_largest && *i == 0) && h.perimeter_mm <= max_mm).count();
-                    let report = filler.fill(&mut mesh);
+                    if planned == 0 {
+                        return JobResult::NoChange(if mesh.triangles.is_empty() { "No mesh to fill".into() } else { "No hole is marked to fill: click a hole in the view, or Fill all".into() });
+                    }
+                    let report = filler.fill_indices(&mut mesh, &chosen);
                     if report.filled == 0 {
-                        return JobResult::NoChange(if planned == 0 { "No hole small enough to fill: raise the maximum size".into() } else { if planned == 1 { "The hole could not be patched".to_string() } else { format!("None of the {planned} holes could be patched") } });
+                        return JobResult::NoChange(if planned == 1 { "The hole could not be patched".to_string() } else { format!("None of the {planned} holes could be patched") });
                     }
                     mesh.recompute_normals();
                     let analysis = Mesher::analyze(&mesh);
                     let left = scancraft_mesh::HoleFiller::find_holes(&mesh).len();
-                    let message = fill_holes_message(report.filled, planned.saturating_sub(report.filled), report.added_triangles, left, analysis.is_watertight, keep_largest);
+                    let message = fill_holes_message(report.filled, planned.saturating_sub(report.filled), report.added_triangles, left, analysis.is_watertight, border_kept);
                     JobResult::Mesh { mesh, analysis, message, offsets: None }
                 });
             }
@@ -4026,6 +4061,41 @@ mod tests {
         assert!(app.busy.is_none(), "the job did not finish in {JOB_LIMIT:?}: {}", app.status);
     }
 
+    /// A flat 40 x 40 mm plane (1 mm grid) with two round 5 mm-radius holes, and so three
+    /// boundary loops: the outer border and the two holes.
+    fn plane_with_two_holes() -> Mesh {
+        let n = 40u32;
+        let mut m = Mesh::new();
+        for y in 0..=n {
+            for x in 0..=n {
+                m.add_vertex(Point3D::new([x as f32, y as f32, 0.0]));
+            }
+        }
+        let w = n + 1;
+        for y in 0..n {
+            for x in 0..n {
+                let (cx, cy) = (x as f32 + 0.5, y as f32 + 0.5);
+                if (cx - 10.0).hypot(cy - 20.0) < 5.0 || (cx - 30.0).hypot(cy - 20.0) < 5.0 {
+                    continue;
+                }
+                let i = y * w + x;
+                m.add_triangle(i, i + 1, i + w + 1);
+                m.add_triangle(i, i + w + 1, i + w);
+            }
+        }
+        m
+    }
+
+    /// The app with a mesh that has two round holes and its open border.
+    fn with_holes() -> ScanCraftApp {
+        let mut app = app();
+        let mesh = plane_with_two_holes();
+        let analysis = Mesher::analyze(&mesh);
+        app.mesh = Some(MeshLayer::new(mesh, analysis, app.generation()));
+        app.tool = Some(Tool::FillHoles);
+        app
+    }
+
     /// Both faces of a spherical cap with a 3 mm wall, normals out of the material.
     fn spherical_cap() -> Vec<Point3D> {
         let mut points = Vec::new();
@@ -4079,6 +4149,82 @@ mod tests {
         assert_eq!(fill_holes_message(1, 0, 40, 1, false, true), "Filled 1 hole (+40 triangles) · 1 opening left, including the scan border");
         assert_eq!(fill_holes_message(5, 0, 40, 0, true, false), "Filled 5 holes (+40 triangles) · the mesh is watertight");
         assert_eq!(fill_holes_message(2, 1, 9, 4, false, false), "Filled 2 of 3 holes (+9 triangles) · 1 could not be patched · 4 openings left");
+    }
+
+    #[test]
+    fn fill_holes_closes_only_the_holes_chosen_in_the_view() {
+        let mut app = with_holes();
+        app.settings.fill_max_mm = 1000.0;
+        app.refresh_holes();
+        let h = app.holes.as_ref().expect("holes found");
+        assert_eq!(h.holes.len(), 3, "the border and two holes: {:?}", h.holes.iter().map(|h| h.perimeter_mm).collect::<Vec<_>>());
+        // All chosen at this size limit except the border.
+        assert_eq!(h.chosen(), vec![1, 2]);
+
+        // The user clicks hole 2 to keep it open: only hole 1 is applied.
+        app.toggle_hole(2);
+        assert_eq!(app.holes.as_ref().unwrap().chosen(), vec![1]);
+        app.run_tool(Tool::FillHoles);
+        finish_job(&mut app);
+        let mesh = app.mesh.as_ref().expect("still a mesh");
+        let left = scancraft_mesh::HoleFiller::find_holes(&mesh.mesh);
+        assert_eq!(left.len(), 2, "the border and the kept hole stay open: {:?}", left.iter().map(|h| h.perimeter_mm).collect::<Vec<_>>());
+        assert!(app.status.contains("Filled 1 hole") && app.status.contains("2 openings left"), "{}", app.status);
+        // The hole that was filled is closed: no loop near its centre remains.
+        assert!(left.iter().all(|h| Vec3::from_array(h.centroid).distance(Vec3::new(10.0, 20.0, 0.0)) > 7.0));
+        assert!(left.iter().any(|h| Vec3::from_array(h.centroid).distance(Vec3::new(30.0, 20.0, 0.0)) < 7.0));
+
+        // Undo brings the mesh and the holes back.
+        app.undo();
+        assert_eq!(scancraft_mesh::HoleFiller::find_holes(&app.mesh.as_ref().unwrap().mesh).len(), 3);
+    }
+
+    #[test]
+    fn keeping_every_hole_fills_nothing() {
+        let mut app = with_holes();
+        app.settings.fill_max_mm = 1000.0;
+        app.refresh_holes();
+        app.keep_all_holes();
+        assert_eq!(app.holes.as_ref().unwrap().split(), (0, 3));
+        let before = app.mesh.as_ref().unwrap().mesh.triangles.len();
+        app.run_tool(Tool::FillHoles);
+        finish_job(&mut app);
+        assert_eq!(app.mesh.as_ref().unwrap().mesh.triangles.len(), before, "no triangles added");
+        assert!(app.status.contains("No hole is marked to fill"), "{}", app.status);
+        assert!(app.current_toast().is_none() || app.history.timeline().is_empty(), "nothing to undo");
+    }
+
+    #[test]
+    fn the_size_limit_is_the_starting_choice_until_a_hole_is_picked() {
+        let mut app = with_holes();
+        app.settings.fill_max_mm = 60.0;
+        app.settings.fill_keep_largest = true;
+        app.refresh_holes();
+        assert_eq!(app.holes.as_ref().unwrap().chosen(), vec![1, 2], "both 5 mm holes fit, the border is kept");
+        // The slider moves: the starting choice follows it.
+        app.settings.fill_max_mm = 10.0;
+        app.refresh_holes();
+        assert_eq!(app.holes.as_ref().unwrap().chosen(), Vec::<usize>::new(), "nothing fits 10 mm");
+        // A hole picked by hand holds when the slider moves again.
+        app.toggle_hole(2);
+        app.settings.fill_max_mm = 1000.0;
+        app.refresh_holes();
+        assert_eq!(app.holes.as_ref().unwrap().chosen(), vec![2], "the hand pick stays");
+        // Fill all chooses the border too; Keep all clears the choice.
+        app.fill_all_holes();
+        assert_eq!(app.holes.as_ref().unwrap().chosen(), vec![0, 1, 2]);
+        app.keep_all_holes();
+        assert_eq!(app.holes.as_ref().unwrap().chosen(), Vec::<usize>::new());
+        // The outline is recoloured with the choice (a new layer each time the choice changes).
+        app.refresh_holes();
+        let first = app.holes.as_ref().unwrap().outline.as_ref().map(|(k, _)| *k);
+        app.refresh_holes();
+        let again = app.holes.as_ref().unwrap().outline.as_ref().map(|(k, _)| *k);
+        assert_eq!(first, again, "the outline is not rebuilt without a change");
+        app.toggle_hole(0);
+        app.refresh_holes();
+        let toggled = app.holes.as_ref().unwrap().outline.as_ref().map(|(k, _)| *k);
+        assert_ne!(first, toggled, "a picked hole recolours the outline");
     }
 
     #[test]

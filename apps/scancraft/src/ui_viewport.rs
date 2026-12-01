@@ -234,6 +234,9 @@ pub fn central(app: &mut ScanCraftApp, root: &mut egui::Ui) {
             if scaling {
                 scale_picks(app, ui, &response, view);
             }
+            if app.tool == Some(crate::model::Tool::FillHoles) {
+                fill_hole_picks(app, ui, &response, view);
+            }
         }
 
         // Ribbon cards.
@@ -511,6 +514,34 @@ fn datum_picks(app: &mut ScanCraftApp, ui: &egui::Ui, response: &egui::Response,
     }
     if response.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+    }
+}
+
+/// Fill Holes in the main view: a click on a hole's outline fills it or keeps it open (the
+/// hole picker). The nearest outline vertex within the click radius, front-most first.
+fn fill_hole_picks(app: &mut ScanCraftApp, _ui: &egui::Ui, response: &egui::Response, view: Rect) {
+    if !response.clicked() || app.busy.is_some() {
+        return;
+    }
+    let Some(pos) = response.interact_pointer_pos() else { return };
+    let vp = app.camera.view_projection();
+    let hit = {
+        let (Some(h), Some(mesh)) = (app.holes.as_ref(), app.mesh.as_ref()) else { return };
+        let mut best: Option<(f32, usize)> = None;
+        for (i, hole) in h.holes.iter().enumerate() {
+            for &v in &hole.vertices {
+                let Some(p) = mesh.mesh.vertices.get(v as usize).map(|q| glam::Vec3::from(q.position)) else { continue };
+                if let Some((s, d)) = project(&vp, view, p) {
+                    if s.distance(pos) <= 6.0 && best.is_none_or(|(d0, _)| d < d0) {
+                        best = Some((d, i));
+                    }
+                }
+            }
+        }
+        best.map(|(_, i)| i)
+    };
+    if let Some(i) = hit {
+        app.toggle_hole(i);
     }
 }
 

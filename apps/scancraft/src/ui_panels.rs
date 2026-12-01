@@ -1250,25 +1250,66 @@ pub(crate) fn solid_marker_label(markers: usize, exact: bool) -> String {
     }
 }
 
+/// Fill Holes lists this many holes at most (the largest first); the rest are counted.
+const MAX_HOLE_ROWS: usize = 200;
+
 fn fill_holes_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get();
     app.refresh_holes();
     let s = &mut app.settings;
-    // Slider in boundary length; the holes are listed by it.
-    kit::slider_row(ui, "Max. size", &mut s.fill_max_mm, 5.0..=1000.0, 0, "mm").on_hover_text("Largest hole to fill, measured around its rim (boundary length).");
+    // Slider in boundary length: the starting choice, until holes are picked by hand.
+    kit::slider_row(ui, "Max. size", &mut s.fill_max_mm, 5.0..=1000.0, 0, "mm").on_hover_text("Holes up to this size (measured around their rim) start out chosen. Picking holes by hand replaces the choice.");
     kit::checkbox(ui, "Keep the largest opening", &mut s.fill_keep_largest).on_hover_text("The largest opening is usually the open border of the scan, not a hole.");
     let Some(h) = &app.holes else { return };
-    let (fill, skip) = h.split(app.settings.fill_max_mm, app.settings.fill_keep_largest);
-    kit::row(ui, "To fill", |ui| kit::value_text(ui, &format!("{fill} of {} holes", h.holes.len()), false));
-    kit::row(ui, "Left open", |ui| kit::value_text(ui, &if app.settings.fill_keep_largest && skip > 0 { format!("{skip} · incl. the border") } else { format!("{skip}") }, false));
+    let (fill, skip) = h.split();
+    let n = h.holes.len();
+    kit::row(ui, "To fill", |ui| kit::value_text(ui, &format!("{fill} of {n} hole{}", if n == 1 { "" } else { "s" }), false));
+    let border = app.settings.fill_keep_largest && n > 0 && !h.fills(0);
+    kit::row(ui, "Left open", |ui| kit::value_text(ui, &if border && skip > 0 { format!("{skip} · incl. the border") } else { format!("{skip}") }, false));
     if let Some(big) = h.holes.first() {
         kit::row(ui, "Largest", |ui| kit::value_text(ui, &format!("{:.0} mm rim · {:.0} mm across", big.perimeter_mm, big.diameter_mm), false));
     }
     ui.add_space(t.space_4);
+    let mut fill_all = false;
+    let mut keep_all = false;
+    ui.horizontal(|ui| {
+        if kit::button(ui, "Fill all", Button::Normal, fill < n).clicked() {
+            fill_all = true;
+        }
+        if kit::button(ui, "Keep all", Button::Normal, fill > 0).clicked() {
+            keep_all = true;
+        }
+    });
+    if fill_all {
+        app.fill_all_holes();
+    }
+    if keep_all {
+        app.keep_all_holes();
+    }
+    let mut toggle = None;
+    if n > 0 {
+        egui::ScrollArea::vertical().id_salt("fill_hole_rows").max_height(180.0).show(ui, |ui| {
+            let Some(h) = &app.holes else { return };
+            for (i, hole) in h.holes.iter().enumerate().take(MAX_HOLE_ROWS) {
+                let mut on = h.fills(i);
+                let label = format!("Hole {} · {:.0} mm rim · {:.1} mm across", i + 1, hole.perimeter_mm, hole.diameter_mm);
+                if kit::checkbox(ui, &label, &mut on).clicked() {
+                    toggle = Some(i);
+                }
+            }
+            if n > MAX_HOLE_ROWS {
+                kit::note(ui, &format!("… and {} smaller holes (not listed)", n - MAX_HOLE_ROWS));
+            }
+        });
+    }
+    if let Some(i) = toggle {
+        app.toggle_hole(i);
+    }
+    ui.add_space(t.space_4);
     kit::note_with_tip(
         ui,
-        "Holes to fill are outlined in the view; those left open are grey.",
-        "Each hole is closed with triangles of the surrounding size and shaped to continue the surface around it.",
+        "Click a hole in the view (or its row) to fill it or keep it open.",
+        "Chosen holes are outlined in orange in the view, the others in grey. Each filled hole is closed with triangles of the surrounding size and shaped to continue the surface around it.",
     );
 }
 
