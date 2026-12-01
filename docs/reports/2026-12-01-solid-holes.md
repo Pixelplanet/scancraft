@@ -74,8 +74,9 @@ radius 1.2–1.7 mm; the raw scans' free radius there is 2.62 mm). Its decision 
   (0.55, −0.25, 0.46) 5–6 mm away are a surface at an angle, not the plate's opposite face.
 * `bore_wall_share` = **0.00–0.06**: no measured point in any direction faces the axis at the
   bore's radius, i.e. the drilled wall of the hole was not scanned (the hole is dark).
-* `HOLES=0` on this input: the solid is still closed there (ray probe along the axis: crossings at
-  0.56 and 3.55 mm, free radius 0.00 mm).
+* `HOLES=0` on this input: the solid is still closed there (axis crossings at −0.94 / −3.53 mm,
+  free radius 0.00 mm with `solid_probe`; with completion off as well: −1.54 / −5.04 mm, free radius
+  0.00 mm).
 
 So the 2026-11-26 change (`844fc09`, `both_faces_round`) did not *cause* this: the hole region is
 filled, but even a kept bore becomes a closed pit because the solve has no bore-wall evidence. The
