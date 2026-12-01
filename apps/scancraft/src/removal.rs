@@ -345,14 +345,15 @@ pub fn compute(spec: Spec, inputs: Vec<Input>) -> Result<Proposal, String> {
 }
 
 /// Apply's result from a proposal: (cleaned passes in their own frame, cleaned merged model,
-/// message), or the "nothing to do" message.
-pub fn apply_result(p: &Proposal) -> Result<(Vec<(u32, PointCloud)>, Option<PointCloud>, String), String> {
+/// message), or the "nothing to do" message. `only` applies one target (Accept of an automatic
+/// object choice: the others stay as they are); `None` applies every part.
+pub fn apply_result_for(p: &Proposal, only: Option<CleanTarget>) -> Result<(Vec<(u32, PointCloud)>, Option<PointCloud>, String), String> {
     let (_, _, noun) = p.spec.labels();
     let mut passes = Vec::new();
     let mut merged = None;
     let (mut changed, mut unchanged) = (Vec::new(), Vec::new());
     let (mut before_total, mut after_total) = (0usize, 0usize);
-    for part in &p.parts {
+    for part in p.parts.iter().filter(|part| only.is_none_or(|t| part.target == t)) {
         match part.result() {
             Some(cloud) => {
                 before_total += part.before();
@@ -483,7 +484,7 @@ pub(crate) mod tests {
         let marked = part.layer.iter().filter(|g| g.is_marked()).count();
         assert_eq!(marked, part.removed);
         assert!(part.layer.iter().all(|g| g.is_marked() == (g.position[0] > 30.0)), "marked = outside the box, project frame");
-        let (passes, merged, message) = apply_result(&p).expect("something to crop");
+        let (passes, merged, message) = apply_result_for(&p, None).expect("something to crop");
         assert!(merged.is_none());
         assert_eq!(passes.len(), 1);
         assert_eq!(passes[0].1.len(), cloud.len() - part.removed);
