@@ -94,12 +94,13 @@ pub struct SegmentConfig {
     pub plane_like_mm: f32,
     /// Components (not plane-like) within about this distance join the object; 0 disables.
     pub join_gap_mm: f32,
-    /// [`segment_on_table`]: the join gap after a plane cut. Small, so a marker block a few mm
-    /// from a part lying on the table is not taken with it.
+    /// [`segment_on_table`]: the join gap near the cut plane after a plane cut. Small, so a
+    /// marker block or table speckle near the cut is not taken with the part; non-resting
+    /// fragments well above the cut rejoin transitively within `join_gap_mm`.
     pub cut_join_gap_mm: f32,
     /// [`segment_on_table`]: points closer than this are one piece. A marker block 2 mm from the
     /// part stays apart; a part with scan gaps wider than this falls into pieces (fragments
-    /// rejoin within `cut_join_gap_mm`).
+    /// rejoin within `cut_join_gap_mm` near the cut, or transitively within `join_gap_mm` above).
     pub cut_link_mm: f32,
     /// A plane is a support only with at least this many band points outside the object's
     /// silhouette...
@@ -719,7 +720,8 @@ fn refine_facing(points: &[(Vec3, Vec3)], plane: Plane) -> Plane {
 /// Object isolation after a plane cut (`table`): every point below `table.margin_mm` is
 /// support (no band is given back: the cut took it), and the object is chosen among the pieces
 /// above. A piece lying flat on the table (a plate) may be the object; the largest piece near
-/// the scan's centre wins, and pieces join it only within `cut_join_gap_mm`. Seeds work as in
+/// the scan's centre wins, fragments near the cut join within `cut_join_gap_mm`, and non-resting
+/// fragments above the cut band rejoin transitively within `join_gap_mm`. Seeds work as in
 /// [`segment_object`]. `normals` are not needed (kept for the same call shape).
 pub fn segment_on_table(points: &[Vec3], normals: Option<&[Vec3]>, cfg: &SegmentConfig, seeds: Option<&Seeds>, table: &KnownTable) -> Segmentation {
     segment_on_table_with_margin(points, normals, cfg, seeds, table).0
@@ -1090,8 +1092,9 @@ const SEED_REACH_MM: f32 = 3.0;
 /// Steps 3 and 4 after a plane cut ([`segment_on_table`]). Pieces are points linked within
 /// `cut_link_mm` (not grid cells: two pieces further apart never touch, however they are turned
 /// against the grid). A piece lying flat on the table may be the object; without seeds the best
-/// [`table_score`] wins. Pieces that do not stand on the table (fragments) join it within
-/// `cut_join_gap_mm`.
+/// [`table_score`] wins. Pieces that do not stand on the table (fragments) join transitively:
+/// within `cut_join_gap_mm` near the cut (`height < margin + RESTING_MM`) and within `join_gap_mm`
+/// above that band.
 fn choose_on_table(points: &[Vec3], above: &[usize], cfg: &SegmentConfig, seeds: &Seeds, table: &KnownTable) -> Chosen {
     let link = cfg.cut_link_mm.max(0.05);
     let (label, sizes) = linked_pieces(points, above, link);
@@ -1108,7 +1111,9 @@ fn choose_on_table(points: &[Vec3], above: &[usize], cfg: &SegmentConfig, seeds:
     chosen.sort_unstable();
     chosen.dedup();
 
-    let lowest = |c: usize| members[c].iter().map(|&i| table.plane.height_of(points[i])).fold(f32::INFINITY, f32::min);
+    let lowest_of: Vec<f32> = (0..sizes.len())
+        .map(|c| members[c].iter().map(|&i| table.plane.height_of(points[i])).fold(f32::INFINITY, f32::min))
+        .collect();
     let resting = |c: usize| {
         let foot = members[c].iter().filter(|&&i| table.plane.height_of(points[i]) < table.margin_mm + RESTING_MM).count();
         foot >= RESTING_POINTS && foot as f32 >= RESTING_SHARE * members[c].len() as f32
@@ -1117,7 +1122,7 @@ fn choose_on_table(points: &[Vec3], above: &[usize], cfg: &SegmentConfig, seeds:
     let plane_like = |c: usize| {
         let Some((sd, axes)) = principal_axes(members[c].iter().map(|&i| points[i])) else { return true };
         let thin = sd[2] < (cfg.plane_like_ratio * sd[0]).max(cfg.plane_like_mm);
-        let lying = axes[2].dot(table.plane.normal).abs() >= LYING_FLAT_COS && lowest(c) <= table.margin_mm + LYING_REACH_MM;
+        let lying = axes[2].dot(table.plane.normal).abs() >= LYING_FLAT_COS && lowest_of[c] <= table.margin_mm + LYING_REACH_MM;
         thin && !lying
     };
     let mut ranked: Vec<(f32, usize)> = Vec::new();
@@ -1131,17 +1136,48 @@ fn choose_on_table(points: &[Vec3], above: &[usize], cfg: &SegmentConfig, seeds:
         return Chosen { object: Vec::new(), margin: f32::INFINITY };
     }
 
-    // Fragments (not standing on the table) close to the object join it, flat ones too (a face
-    // of the part split off by a scan gap: what stands on the table never joins).
-    let gap = cfg.cut_join_gap_mm;
-    if gap > 0.0 {
-        let object = PointGrid::new(points, chosen.iter().flat_map(|&c| members[c].iter().copied()), gap);
-        let joined: Vec<usize> = (0..sizes.len())
-            .filter(|c| !chosen.contains(c) && !negative.contains(c))
-            .filter(|&c| !resting(c))
-            .filter(|&c| members[c].iter().any(|&i| object.nearest(points, points[i], gap).is_some()))
+    // Fragments (not standing on the table) rejoin transitively across sparse/thin scan gaps:
+    // keep the tight `cut_join_gap_mm` near the cut plane and allow `join_gap_mm` well above it.
+    let near_gap = cfg.cut_join_gap_mm;
+    if near_gap > 0.0 {
+        let far_gap = if cfg.join_gap_mm > 0.0 { cfg.join_gap_mm.max(near_gap) } else { near_gap };
+        let other_resting_pts: Vec<usize> = (0..sizes.len())
+            .filter(|c| !chosen.contains(c) && resting(*c))
+            .flat_map(|c| members[c].iter().copied())
             .collect();
-        chosen.extend(joined);
+        let other_resting = (!other_resting_pts.is_empty())
+            .then(|| ProximityGrid::new(points, other_resting_pts.into_iter(), far_gap));
+        let mut remaining: Vec<usize> = (0..sizes.len())
+            .filter(|c| !chosen.contains(c) && !negative.contains(c) && !resting(*c))
+            .collect();
+        let mut frontier = chosen.clone();
+        while !frontier.is_empty() && !remaining.is_empty() {
+            let pgrid = ProximityGrid::new(points, frontier.iter().flat_map(|&c| members[c].iter().copied()), far_gap);
+            let mut next_frontier = Vec::new();
+            let mut next_remaining = Vec::with_capacity(remaining.len());
+            for c in remaining {
+                let g = if lowest_of[c] < table.margin_mm + RESTING_MM { near_gap } else { far_gap };
+                let d_chosen = members[c]
+                    .iter()
+                    .filter_map(|&i| pgrid.nearest_dist_within(points, points[i], g))
+                    .fold(f32::INFINITY, f32::min);
+                let joined = d_chosen <= g
+                    && !other_resting
+                        .as_ref()
+                        .is_some_and(|og| members[c].iter().any(|&i| og.has_within(points, points[i], d_chosen)));
+                if joined {
+                    chosen.push(c);
+                    next_frontier.push(c);
+                } else {
+                    next_remaining.push(c);
+                }
+            }
+            if next_frontier.is_empty() {
+                break;
+            }
+            frontier = next_frontier;
+            remaining = next_remaining;
+        }
     }
     // How sure: the winner against the best piece left out (a piece that joined it is no rival).
     let margin = match (ranked.first(), ranked.iter().find(|r| !chosen.contains(&r.1))) {
@@ -1242,6 +1278,85 @@ impl PointGrid {
             }
         }
         best.map(|(_, i)| i)
+    }
+}
+
+/// Two-level voxel grid for fast exact `has_within(..., r)` checks during BFS fragment joining.
+struct ProximityGrid {
+    fine_cell: f32,
+    coarse_cell: f32,
+    coarse: HashSet<[i32; 3]>,
+    fine: HashMap<[i32; 3], Vec<usize>>,
+}
+
+impl ProximityGrid {
+    fn new(points: &[Vec3], indices: impl Iterator<Item = usize>, max_gap: f32) -> Self {
+        let fine_cell = max_gap.min(2.0).max(0.5);
+        let coarse_cell = max_gap.max(0.5);
+        let mut raw_coarse: HashSet<[i32; 3]> = HashSet::new();
+        let mut fine: HashMap<[i32; 3], Vec<usize>> = HashMap::new();
+        for i in indices.filter(|&i| usable(points[i])) {
+            let p = points[i];
+            raw_coarse.insert(voxel_key(p, coarse_cell));
+            fine.entry(voxel_key(p, fine_cell)).or_default().push(i);
+        }
+        let mut coarse = HashSet::with_capacity(raw_coarse.len() * 8);
+        for c in raw_coarse {
+            for dx in -1..=1 {
+                for dy in -1..=1 {
+                    for dz in -1..=1 {
+                        coarse.insert([c[0].saturating_add(dx), c[1].saturating_add(dy), c[2].saturating_add(dz)]);
+                    }
+                }
+            }
+        }
+        ProximityGrid { fine_cell, coarse_cell, coarse, fine }
+    }
+
+    /// Whether any indexed point lies within `r` of `p`.
+    fn has_within(&self, points: &[Vec3], p: Vec3, r: f32) -> bool {
+        self.search_within(points, p, r, true).is_some()
+    }
+
+    /// Distance to the closest indexed point within `r` of `p`, if any.
+    fn nearest_dist_within(&self, points: &[Vec3], p: Vec3, r: f32) -> Option<f32> {
+        self.search_within(points, p, r, false).map(f32::sqrt)
+    }
+
+    fn search_within(&self, points: &[Vec3], p: Vec3, r: f32, any: bool) -> Option<f32> {
+        if !r.is_finite() || r <= 0.0 || !usable(p) || !self.coarse.contains(&voxel_key(p, self.coarse_cell)) {
+            return None;
+        }
+        let r = r.min(self.coarse_cell);
+        let reach = (r / self.fine_cell).ceil() as i32;
+        let c = voxel_key(p, self.fine_cell);
+        let r2 = r * r;
+        let mut best_d2 = f32::INFINITY;
+        let cell_bound2 = (r + 0.867 * self.fine_cell).powi(2);
+        for dx in -reach..=reach {
+            for dy in -reach..=reach {
+                for dz in -reach..=reach {
+                    let nc = [c[0].saturating_add(dx), c[1].saturating_add(dy), c[2].saturating_add(dz)];
+                    let Some(list) = self.fine.get(&nc) else { continue };
+                    let center = Vec3::new(nc[0] as f32 + 0.5, nc[1] as f32 + 0.5, nc[2] as f32 + 0.5) * self.fine_cell;
+                    if p.distance_squared(center) > cell_bound2 {
+                        continue;
+                    }
+                    for &i in list {
+                        let d2 = points[i].distance_squared(p);
+                        if d2 <= r2 {
+                            if any {
+                                return Some(d2);
+                            }
+                            if d2 < best_d2 {
+                                best_d2 = d2;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (best_d2 <= r2).then_some(best_d2)
     }
 }
 
@@ -2010,6 +2125,51 @@ mod tests {
         assert!(kept_after_cut(&s, &fit, Part::Object) >= 0.98, "the box is kept: {}", kept_after_cut(&s, &fit, Part::Object));
         assert!(kept_after_cut(&s, &fit, Part::Base) >= 0.98, "the hanging sheet joins it: {}", kept_after_cut(&s, &fit, Part::Base));
         assert_eq!(kept_after_cut(&s, &fit, Part::Marker), 0.0, "the block standing 1.95 mm away stays apart");
+    }
+
+    #[test]
+    fn after_a_cut_upper_fragments_join_across_sparse_gaps_while_clutter_stays_out() {
+        // Mirror S2's upper-shell structure: main body on the table, upper shell walls connected
+        // transitively across 3.5-5.2 mm sparse gaps well above the cut, plus a resting marker
+        // block 1.95 mm away, a near-cut table speckle 3.0 mm away, and a 10 mm detached ghost.
+        let mut rng = Lcg(37);
+        let mut s = Scene::default();
+        let under = |p: Vec3| ((-30.0..=30.0).contains(&p.x) && (-20.0..=20.0).contains(&p.y)) || ((-10.0..=10.0).contains(&p.x) && (-41.95..=-21.95).contains(&p.y));
+        s.rect(Part::Table, Vec3::new(-120.0, -120.0, 0.0), Vec3::X * 240.0, Vec3::Y * 240.0, 2.0, &mut rng, under);
+        // Main object on the table: 60 x 40 x 35 mm.
+        s.block(Part::Object, Vec3::new(-30.0, -20.0, 0.0), Vec3::new(60.0, 40.0, 35.0), 1.0, &mut rng);
+        // Upper shell fragments well above the table, chained across 4.0 -> 3.5 -> 5.2 mm gaps:
+        s.block(Part::Base, Vec3::new(-15.0, -5.0, 39.0), Vec3::new(30.0, 10.0, 6.0), 1.0, &mut rng);
+        s.block(Part::Base, Vec3::new(-25.0, -5.0, 48.5), Vec3::new(50.0, 10.0, 31.5), 1.0, &mut rng);
+        s.block(Part::Base, Vec3::new(-15.0, -5.0, 85.2), Vec3::new(30.0, 10.0, 19.8), 1.0, &mut rng);
+        // Clutter 1: resting marker block 1.95 mm in front of the box, plus splinters of that block
+        // 1.75 mm off its +X side and 3.0 mm from the box (closer to the marker block than the box).
+        s.block(Part::Marker, Vec3::new(-10.0, -41.95, 0.0), Vec3::new(20.0, 20.0, 20.0), 1.0, &mut rng);
+        for k in 0..3 {
+            s.add(Part::Marker, Vec3::new(11.75, -23.0, 15.0 + 0.2 * k as f32), Vec3::Z);
+        }
+        // Clutter 2: small near-cut speckle 3.0 mm from the box (not resting, but < margin + 1.0 mm).
+        for k in 0..10 {
+            s.add(Part::Noise, Vec3::new(33.0 + 0.2 * k as f32, 0.0, 0.7 + 0.02 * k as f32), Vec3::Z);
+        }
+        // Clutter 3: detached ghost fragment 10 mm above the second upper lobe.
+        s.block(Part::Clutter, Vec3::new(-6.0, -6.0, 115.0), Vec3::splat(12.0), 1.0, &mut rng);
+
+        let fit = find_table(&s.points, Some(&s.normals), &SegmentConfig::default(), Some(Vec3::Z)).expect("table");
+        assert!(kept_after_cut(&s, &fit, Part::Object) >= 0.98);
+        assert!(kept_after_cut(&s, &fit, Part::Base) >= 0.98, "upper fragments joined: {}", kept_after_cut(&s, &fit, Part::Base));
+        for part in [Part::Table, Part::Marker, Part::Noise, Part::Clutter] {
+            assert_eq!(kept_after_cut(&s, &fit, part), 0.0, "{part:?} must stay out");
+        }
+
+        // A negative seed on the bridge blocks the upper fragments behind it from joining.
+        let table = KnownTable::around(fit.plane, 0.5, s.points.iter().copied());
+        let seeds = Seeds { positive: Vec::new(), negative: vec![Vec3::new(0.0, 5.0, 42.0)] };
+        let seg = segment_on_table(&s.points, Some(&s.normals), &SegmentConfig::default(), Some(&seeds), &table);
+        let obj_above = s.parts.iter().zip(&s.points).filter(|(q, p)| **q == Part::Object && table.plane.height_of(**p) >= 0.5).count();
+        let obj_kept = s.parts.iter().zip(&seg.labels).filter(|(q, l)| **q == Part::Object && **l == SegmentLabel::Object).count();
+        assert!(obj_kept as f32 >= 0.98 * obj_above as f32, "{obj_kept} of {obj_above}");
+        assert_eq!(s.kept(&seg, Part::Base), 0.0);
     }
 
     /// An 80 x 80 x 3 mm plate (top at z = 3) with an H of 6 mm high ribs on it; `sides` lists
