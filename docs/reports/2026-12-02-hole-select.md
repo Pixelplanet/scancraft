@@ -193,9 +193,11 @@ the kept-open places. Each was checked against the code first; verdicts:
    (and `mut` on `pts`). The round-trip tests stay; the new tests above cover findings 1–3 and 5.
 
 Re-run after the fixes: `cargo test --release -p scancraft -- kept`, `-- swapping_tabs`,
-`-- a_click_on_solid_surface`, `-- scaling_a_pass_clears`; the whole app suite; the mesh library
-suite (see "Verification" in the job's result file). The report file keeps its `2026-12-02` name
-(the job was started late on 2026-12-01) so existing links stay valid.
+`-- a_click_on_solid_surface`, `-- scaling_a_pass_clears`; the whole app suite (253 passed, 6
+ignored); the mesh library suite (150 passed, 3 ignored); and the real-scan e2e with
+`SCANCRAFT_KEEP_OPEN=39.5,29.7,521.4` (passed, watertight, 2 624 292 triangles — the same
+kept-open solid as the automatic-radius row of the table above). The report file keeps its
+`2026-12-02` name (the job was started late on 2026-12-01) so existing links stay valid.
 
 ## How to rerun
 
@@ -251,8 +253,9 @@ Seven commits on `agent/j-20261201-202350-71ca` over `dev` `e4224aa`:
 * `893b426` the picker falls back to the working cloud when no pass is placed.
 * `48eda30` this report's workspace and evaluation results.
 
-Run 2 (review fixes) adds one commit on top, `dd0673b` "app/mesh: keep kept-open places in step
-with the project (review fixes)": the fixes and verdicts are in "Review fixes" above.
+Run 2 (review fixes) adds two commits on top: `dd0673b` "app/mesh: keep kept-open places in step
+with the project (review fixes)" and a docs commit that records these results. The fixes and
+verdicts are in "Review fixes" above.
 
 Not touched: `AGENTS.md`, `docs/HANDOFF.md`, `docs/open-issues.md`,
 `docs/architecture/clean-step.md`; the Save dialog, the top bar / AI files, the Connect stage, the
