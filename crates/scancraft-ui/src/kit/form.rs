@@ -266,9 +266,10 @@ pub fn checkbox(ui: &mut Ui, label: &str, value: &mut bool) -> Response {
     response
 }
 
-/// The width every slider's value editor reserves: one width per card, so the tracks of all
-/// sliders in a card start and end at the same place. Fits "0000.00 mm" and wider numbers; a
-/// suffix that does not fit widens the editor for that slider alone rather than cutting it.
+/// The width a slider's value editor reserves: at least "0000.00 mm", so the sliders of a card
+/// normally share one editor width and their tracks start and end at the same place. A range or
+/// value wider than that sample widens the editor for that slider alone rather than cutting it
+/// (the card's other sliders keep their width).
 fn slider_editor_width(ui: &Ui, text_width: f32) -> f32 {
     let t = Tokens::get();
     let font = egui::TextStyle::Monospace.resolve(ui.style());
@@ -297,8 +298,8 @@ pub fn slider<T: egui::emath::Numeric>(ui: &mut Ui, value: &mut T, range: std::o
             .fold(0.0, f32::max);
         let editor_width = slider_editor_width(ui, text_width);
         ui.spacing_mut().slider_width = slider_track_width(ui, editor_width);
-        // egui's value editor takes `interact_size` as its minimum: one width for every slider
-        // of the card, so their tracks end at the same place and the value boxes line up.
+        // egui's value editor takes `interact_size` as its minimum: give it the reserved editor
+        // width, so the card's tracks end at the same place and the value boxes line up.
         ui.spacing_mut().interact_size.x = editor_width;
         let suffix = suffix.to_string();
         let mut widget = egui::Slider::new(value, range)
@@ -807,20 +808,20 @@ mod tests {
     }
 
     #[test]
-    fn sliders_with_different_suffixes_get_the_same_track_width() {
+    fn sliders_with_different_suffixes_end_at_the_same_place() {
         // Exposure "20.00 ms" vs Gain "10": the value editor reserves one width for the card,
-        // so both tracks and both value boxes line up.
-        let (_, (with_suffix, without, editor_with, editor_without)) = run(|ui| {
+        // so both tracks and both value boxes line up. Laid out as real sliders, not only the
+        // helpers: the widget must apply the width too.
+        let (_, (a, b)) = run(|ui| {
             ui.set_width(300.0);
-            let font = egui::TextStyle::Monospace.resolve(ui.style());
-            let ink = Tokens::get().form_ink;
-            let width = |s: &str| ui.painter().layout_no_wrap(s.to_string(), font.clone(), ink).size().x.ceil();
-            let with_mm = slider_editor_width(ui, width("20.00 ms"));
-            let plain = slider_editor_width(ui, width("10"));
-            (slider_track_width(ui, with_mm), slider_track_width(ui, plain), with_mm, plain)
+            let mut exposure = 20.0_f32;
+            let mut gain = 10.0_f32;
+            let a = slider(ui, &mut exposure, 0.0..=100.0, 2, "ms");
+            let b = slider(ui, &mut gain, 0.0..=64.0, 2, "");
+            (a.rect, b.rect)
         });
-        assert_eq!(with_suffix, without, "the tracks end at the same place");
-        assert_eq!(editor_with, editor_without, "the value editors are one width");
+        assert!((a.right() - b.right()).abs() < 0.5, "the sliders end at the same place: {a:?} / {b:?}");
+        assert!((a.width() - b.width()).abs() < 0.5, "and are one width: {a:?} / {b:?}");
     }
 
     #[test]
