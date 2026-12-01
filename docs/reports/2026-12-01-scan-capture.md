@@ -109,11 +109,18 @@ rely on the worker's own final write, so they exercise the new path too.
 ## 4. How to rerun
 
 ```bash
-cargo test --release -p scancraft -p scancraft-driver          # app + simulator, all tests
+cargo test --release -p scancraft -p scancraft-driver          # 201 + 1 e2e + 11, 6 ignored
+cargo test --release --workspace                               # 744 passed, 0 failed, 22 ignored
 cargo test --release -p scancraft -- a_stop_keeps_the_frame --nocapture
 cargo test --release -p scancraft -- a_save_started_before --nocapture
 cargo test --release -p scancraft -- a_stream_that_ends_by_itself --nocapture
 ```
+
+Result on the final commit `869c7ab`: 744 passed, 0 failed, 22 ignored for the whole workspace;
+app 201 passed / 0 failed / 6 ignored, driver 11, e2e 1. One earlier full app-suite run under
+load failed the pre-existing `a_continued_pass_of_a_read_only_project_keeps_both_sessions_when_saved_elsewhere`
+(replay `missing > 0`); three later runs (two app suites and the workspace) passed it. Its path
+(raw recordings and replay) is not touched here.
 
 The old-code checks: temporarily disable the worker's final `write_capture_files_now` call, make
 `ScanWorkers::wait` return `true` at once, or disable the `ScanWorkerEnded` branch, and run the
