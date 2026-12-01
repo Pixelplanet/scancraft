@@ -2162,9 +2162,9 @@ impl ScanCraftApp {
     /// again when a later redo brings the mesh back; a plain step reveals without remembering.
     pub(crate) fn reveal_something(&mut self, remember_for_undo: bool) {
         let shown = self.mesh.as_ref().is_some_and(|m| m.visible) || self.merged.as_ref().is_some_and(|m| m.layer.visible) || self.passes.iter().any(|p| p.layer.visible);
-        if !remember_for_undo {
-            self.revealed_by_undo = (false, Vec::new());
-        }
+        // What an earlier reveal showed is hidden again only when a redo brings the mesh back;
+        // from then on this call's answer (or nothing) stands.
+        self.revealed_by_undo = (false, Vec::new());
         if shown {
             return;
         }
@@ -4148,6 +4148,14 @@ mod tests {
         let after = app.marker_points(&app.passes[0]);
         assert_eq!(after, vec![t.transform_point3(glam::Vec3::new(10.0, 0.0, 0.0))]);
         assert_ne!(before, after, "the dot no longer floats at the old pose");
+        // Refine All's preview moves the pass too, and its markers follow the refined pose.
+        app.align_preview = None;
+        let refined = scancraft_align::rigid(glam::Quat::from_rotation_x(0.2), glam::Vec3::new(0.0, 20.0, 0.0));
+        app.poses_preview = Some(PosesPreview {
+            proposal: Proposal::Refine(Box::new(RefineOutcome { poses: vec![(2, refined)], edges: Vec::new(), qualities: Vec::new(), seconds: 0.0 })),
+            layers: Vec::new(),
+        });
+        assert_eq!(app.marker_points(&app.passes[0]), vec![refined.transform_point3(glam::Vec3::new(10.0, 0.0, 0.0))]);
     }
 
     #[test]

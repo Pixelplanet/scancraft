@@ -75,7 +75,7 @@ impl Spec {
             Spec::Strays => ("Removing strays", "Remove Strays", "stray"),
             Spec::Crop { .. } => ("Cropping", "Crop", "cropped"),
             Spec::Downsample { .. } => ("Downsampling", "Downsample", "merged"),
-            Spec::AutoIsolation => ("Finding the objects", "Isolate Object", "left-out"),
+            Spec::AutoIsolation => ("Accepting the object", "Accept Object", "left-out"),
         }
     }
 
