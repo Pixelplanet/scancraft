@@ -1581,6 +1581,9 @@ impl ScanCraftApp {
     }
 
     pub fn poll_device_events(&mut self) {
+        if !self.pending_final.is_empty() {
+            self.refresh_pending_final(None);
+        }
         while let Ok(event) = self.dev_rx.try_recv() {
             match event {
                 DeviceEvent::DiscoveryFinished(devices) => {
@@ -1764,9 +1767,7 @@ impl ScanCraftApp {
                     // media session that only closed on the host side is a wedged scanner.
                     // A worker of an earlier session of the same pass (stopped, continued, its
                     // event still in the queue) is not the running one.
-                    if self.pending_final.remove(&pass) && self.active_pass != Some(pass) {
-                        self.refresh_finished_pass(pass);
-                    }
+                    self.refresh_pending_final(Some(pass));
                     if self.active_pass == Some(pass) && self.active_segment == Some(segment) && matches!(self.capture, Capture::Running | Capture::Paused) {
                         let (points, kept_empty) = self.finish_capture();
                         if let Some(conn) = &self.connection {
@@ -2384,6 +2385,7 @@ impl ScanCraftApp {
         }
         self.record(self.snapshot("Clear Session"));
         self.passes.clear();
+        self.pending_final.clear();
         self.clear_previews();
         self.picking = None;
         self.object_picking = None;
@@ -3740,10 +3742,13 @@ impl ScanCraftApp {
 
     /// The pass takes its points, keyframes and frame count from its tracker and capture record
     /// (what the scan worker has processed so far).
-    fn take_tracker_state(&mut self, id: u32) {
+    /// Returns false when the tracker was busy (a job holds it) and the points were not taken.
+    fn take_tracker_state(&mut self, id: u32) -> bool {
+        let mut locked = false;
         let visible_gen = self.next_generation + 1;
-        let Some(pass) = self.passes.iter_mut().find(|p| p.id == id) else { return };
+        let Some(pass) = self.passes.iter_mut().find(|p| p.id == id) else { return true };
         if let Ok(tracker) = pass.tracker.try_lock() {
+            locked = true;
             let points = project::place(tracker.fused_points(), &pass.meta.transform);
             pass.keyframes = tracker.keyframes().iter().map(KeyframeInfo::of).collect();
             drop(tracker);
@@ -3754,20 +3759,35 @@ impl ScanCraftApp {
         }
         // The frames the worker processed (what capture.json and tracking.csv count), not the
         // updates that carried new points.
-        if let Some(n) = pass.meta.capture.as_ref().and_then(|c| c.lock().ok().map(|l| l.record.total_frames().processed)).filter(|n| *n > 0) {
+        if let Some(n) = pass.meta.capture.as_ref().and_then(|c| c.lock().ok().map(|l| l.record.total_frames().processed)).filter(|n| *n > pass.frames as u64) {
             pass.frames = n as _;
         }
         // Stopped before it found itself in the project model.
         if pass.meta.alignment == AlignState::Locating {
             pass.meta.alignment = AlignState::Unaligned;
         }
+        locked
+    }
+
+    /// Refreshes the stopped passes whose scan worker has ended (`only` limits it to one). A pass
+    /// whose tracker is busy stays listed and is tried again on the next call.
+    fn refresh_pending_final(&mut self, only: Option<u32>) {
+        let ids: Vec<u32> = self.pending_final.iter().copied().filter(|id| only.map_or(true, |o| o == *id)).collect();
+        for id in ids {
+            if self.active_pass == Some(id) {
+                // Continued meanwhile: the new capture owns the pass.
+                self.pending_final.remove(&id);
+            } else if self.scan_workers.running(id) == 0 && self.refresh_finished_pass(id) {
+                self.pending_final.remove(&id);
+            }
+        }
     }
 
     /// The scan worker of a stopped capture has ended: the pass takes the last frame it processed
     /// (Stop snapshots the tracker before that frame is in), and the status line says so.
-    fn refresh_finished_pass(&mut self, id: u32) {
+    fn refresh_finished_pass(&mut self, id: u32) -> bool {
         let before = self.passes.iter().find(|p| p.id == id).map(|p| p.layer.len());
-        self.take_tracker_state(id);
+        let taken = self.take_tracker_state(id);
         let after = self.passes.iter().find(|p| p.id == id).map(|p| p.layer.len());
         self.next_generation += 1;
         if let (Some(b), Some(a)) = (before, after) {
@@ -3775,6 +3795,7 @@ impl ScanCraftApp {
                 self.say(Tone::Normal, format!("Capture stopped · {}", point_count(a)));
             }
         }
+        taken
     }
 
     /// Brings the app back to idle after a capture ended, whether the user stopped it or the
@@ -3802,9 +3823,6 @@ impl ScanCraftApp {
         // (the one it had queued): the pass is refreshed again when it ends.
         if let Some(id) = finished {
             self.take_tracker_state(id);
-            if self.scan_workers.running(id) > 0 {
-                self.pending_final.insert(id);
-            }
         }
         let points = finished.and_then(|id| self.passes.iter().find(|p| p.id == id)).map(|p| p.layer.len()).unwrap_or(0);
         // A pass that caught nothing is not kept, unless it recorded its raw streams: that
@@ -3820,6 +3838,11 @@ impl ScanCraftApp {
             }
         }
         self.passes.retain(|p| p.layer.len() > 0 || Some(p.id) != finished || kept_empty);
+        // A pass set aside as empty (or dropped) takes no late frame: it would be a pass with
+        // points that the merge ignores and nothing placed.
+        if let Some(id) = finished.filter(|id| !kept_empty && self.scan_workers.running(*id) > 0 && self.passes.iter().any(|p| p.id == *id)) {
+            self.pending_final.insert(id);
+        }
         // A capture changes the project (also one that caught no point).
         self.next_generation += 1;
         self.fit_view();
@@ -3862,6 +3885,37 @@ mod tests {
             rgb_keyframes: Vec::new(),
             markers: Vec::new(),
         });
+    }
+
+    #[test]
+    fn a_stopped_pass_waits_for_a_busy_tracker_and_never_lowers_its_frame_count() {
+        let mut app = app();
+        add_pass(&mut app, 1, AlignState::Reference);
+        app.passes[0].frames = 40;
+        app.pending_final.insert(1);
+        let tracker = app.passes[0].tracker.clone();
+        {
+            let _busy = tracker.lock().unwrap();
+            app.refresh_pending_final(None);
+            assert!(app.pending_final.contains(&1), "a busy tracker is tried again");
+        }
+        app.refresh_pending_final(None);
+        assert!(app.pending_final.is_empty(), "taken once the tracker is free");
+        assert_eq!(app.passes[0].frames, 40, "an empty record does not lower the count");
+        // A capture that continues the pass owns it: nothing is taken.
+        app.pending_final.insert(1);
+        app.active_pass = Some(1);
+        app.refresh_pending_final(None);
+        assert!(app.pending_final.is_empty());
+    }
+
+    #[test]
+    fn switching_the_project_forgets_stopped_passes_waiting_for_their_worker() {
+        let mut app = app();
+        app.pending_final.insert(1);
+        let mut tab = ProjectTab::empty(String::new());
+        app.swap_project(&mut tab);
+        assert!(app.pending_final.is_empty());
     }
 
     /// The app with two passes and a mesh.

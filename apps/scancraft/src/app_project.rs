@@ -2015,6 +2015,7 @@ impl ScanCraftApp {
         self.plane_cut = None;
         self.highlight = None;
         self.passes.clear();
+        self.pending_final.clear();
         // The open project's results are replaced, not invalidated, by the opened ones.
         self.merged = None;
         self.mesh = None;

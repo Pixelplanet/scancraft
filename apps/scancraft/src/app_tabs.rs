@@ -110,7 +110,7 @@ pub struct TabLabel {
 
 impl ScanCraftApp {
     /// Swaps the active project's state with `tab`'s.
-    fn swap_project(&mut self, tab: &mut ProjectTab) {
+    pub(crate) fn swap_project(&mut self, tab: &mut ProjectTab) {
         use std::mem::swap;
         swap(&mut self.passes, &mut tab.passes);
         swap(&mut self.next_pass_id, &mut tab.next_pass_id);
@@ -137,6 +137,8 @@ impl ScanCraftApp {
         swap(&mut self.camera, &mut tab.camera);
         swap(&mut self.framed_radius, &mut tab.framed_radius);
         swap(&mut self.settings.project_path, &mut tab.project_path);
+        // A stopped pass waiting for its worker belongs to the project it was captured in.
+        self.pending_final.clear();
         // The removal preview was made for the other project's passes: computed again.
         self.proposal = None;
         self.proposal_job = None;
