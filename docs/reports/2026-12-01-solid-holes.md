@@ -15,17 +15,20 @@ slits without closing real openings, and to keep the synthetic through-holes and
 
 ## Result in one paragraph
 
-**No behaviour change is committed.** The measurements below show that neither symptom is the hole
-filler's doing, and that no change inside `solid/holes.rs` can fix them:
+**No behaviour change is committed.** The measurements below show that:
 
-* With hole filling switched off (`HOLES=0`) the bracket-type hole is **still closed**: the Poisson
-  solve closes a small clear hole through a thin wall when the bore's wall is not in the data.
+* The one bore-shaped opening the filler finds on the part (clear radius 1.2–1.7 mm, raw scans'
+  free radius 2.62 mm) is **closed by the Poisson solve**, not by the filler: it stays closed with
+  hole filling off, with completion off as well, and at every cell size tried (0.3, 0.4, 0.5 mm).
+  Without a bore's wall in the data the solve closes a small clear hole through a thin wall.
 * Genus 10 is mostly there without any hole work: 8 handles with `HOLES=0`, 9 with `COMPLETION=0`,
   9 with `BRIDGE=0`. The hole filler adds 2 handles (bridging 1 of them), completion 1. So
   "slit bridging" cannot lower the genus: the handles are made by the solve from the raw data.
 
-What would work is a different mechanism (synthetic points on the bore's wall, or a finer solve);
-both are described below with the evidence, so the next step can implement one with a target.
+What would work is a different mechanism: synthetic points on a kept bore's wall (so the solve has
+something to follow), and a solve-side repair for the rim handles. Both are described below with
+the evidence. The two bracket holes the user reports were not located independently, so a
+filler-side cause for *those* two cannot be ruled out from this data — see "Not verified".
 
 ## Measurements
 
@@ -40,6 +43,9 @@ triangles, genus 10, so the replay is exact).
 | `HOLES=0` (no hole filling at all) | **8** | 1 | 0 / 0 | bracket-type hole **still closed** |
 | `COMPLETION=0` | **9** | 1 | 43 | |
 | `BRIDGE=0` (bridging off) | **9** | 1 | 87 | bridging adds one handle |
+| `HOLES=0 COMPLETION=0` | 9 | 1 | 0 | bore region still closed (axis crossings −1.54 / −5.04 mm) |
+| `CELL=0.3` (finer solve) | **15** | 1 | 133 | 4.70 M triangles; 208 self-intersections → 8 and 208 folds → 3 after repair; bore still closed → a finer solve is *not* the answer |
+| `CELL=0.5` | 10 | 1 | – | 1.67 M triangles, 17 self-intersections → 0, 50 folds → 0 |
 | rim guard experiment (no completion point within 1.6 mm of a sheet's coverage end) | 10 | 1 | 133 | completion points 48 191 → 46 313; defects fell 53 → 0 self-intersections but **one folded edge left** (baseline 122 → 0): rejected |
 
 Reproduce:
@@ -127,9 +133,14 @@ completion at the sheet's coverage end changed nothing (table above).
 
 ## Not verified
 
-* The bracket hole's identity: the filler's only bore-shaped region is at (39.5, 29.7, 521.4); I
+* The bracket holes' identity: the filler's only bore-shaped region is at (39.5, 29.7, 521.4); I
   found no second such region and no other closed round hole in the solid, but the user's "two
-  brackets" were not located independently (Revo's `r = 1.5 mm` marker entry at
-  (104.4, −43.8, 395.3) sits in empty space in the raw S1 preview, 63 mm from its nearest point, so
-  it is a marker on a block Revo cropped, not a bracket reference).
+  brackets" were not located independently. Revo's small-radius entries (the ones on bracket edges
+  and bosses) in the placed frame are: S1 r 1.5 at (104.4, −43.8, 395.3) (in empty space in the raw
+  S1 preview, 63 mm from its nearest point — a marker on a block Revo cropped), S2 r 1.09 at
+  (85.9, 81.1, 420.3) and S3 r 1.06 / 1.13 at (59.7, 60.0, 465.6) and (145.9, 132.1, 470.7). The
+  solid is closed at all of them (free radius 0.00 mm, `solid_probe`), but none of them sits on an
+  obvious tab and none shows a bore-shaped region in the filler's own log. If the user's holes are
+  elsewhere, the cause could be a filler patch instead; the tooling added here (input dump +
+  `solid_probe`) makes locating them a matter of one free-radius probe per candidate.
 * No window was opened (no display in the sandbox).
