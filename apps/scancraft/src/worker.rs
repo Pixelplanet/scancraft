@@ -19,6 +19,10 @@ use crate::model::{FrameRates, KeyframeInfo, ScanUpdate, SharedTracker};
 /// reaches the pass's tracking log after the stop's capture files are written. A pass's capture
 /// files are therefore only final once its worker has ended: `wait` holds a save back until then,
 /// and the worker writes the files once more when it ends.
+///
+/// Keyed by pass id (one registry per app): a save and a capture never run in different tabs
+/// (switching is held while either runs), and a new pass takes the next free id, so a save never
+/// waits for another tab's pass with the same number.
 #[derive(Default)]
 pub struct ScanWorkers {
     running: Mutex<std::collections::HashMap<u32, usize>>,

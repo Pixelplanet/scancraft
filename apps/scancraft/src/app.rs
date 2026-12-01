@@ -1530,7 +1530,9 @@ impl ScanCraftApp {
                     self.rt.spawn(async move {
                         worker.await;
                         if let Some(capture) = capture_for_end {
-                            write_capture_files_now(&capture, id, false);
+                            // Off the runtime's threads like the other capture writes: the log of a
+                            // long pass is a few MB.
+                            let _ = tokio::task::spawn_blocking(move || write_capture_files_now(&capture, id, false)).await;
                         }
                         workers.end(id);
                         let _ = ended_tx.send(DeviceEvent::ScanWorkerEnded { pass: id, segment }).await;
@@ -8317,27 +8319,34 @@ mod tests {
         let held = tracker.lock().unwrap();
         let before_frame = received(&app);
         pump(&mut app, Duration::from_secs(60), "a frame in the worker's hands", &|a| received(a) > before_frame);
-        let dir = capture_of(&app, id).lock().unwrap().record_root.clone().unwrap();
-        let csv = dir.join(scancraft_io::project::pass_dir(id)).join("tracking.csv");
-        let before = std::fs::metadata(&csv).and_then(|m| m.modified()).ok();
+        let root = capture_of(&app, id).lock().unwrap().record_root.clone().unwrap();
+        let record = root.join(scancraft_io::capture::capture_path(id));
         app.stop_scan();
         pump(&mut app, Duration::from_secs(60), "the capture to stop", &|a| a.capture == Capture::Idle);
-        // The stop's own write lands while the row is still missing.
+        // The stop's own write lands while the row is still missing (`end()` is set before the
+        // write, so the file holding an end time means this write has come).
         let t0 = Instant::now();
-        while std::fs::metadata(&csv).and_then(|m| m.modified()).ok() == before && t0.elapsed() < Duration::from_secs(30) {
+        let ended = |p: &std::path::Path| scancraft_io::capture::read_capture(p).ok().and_then(|r| r.captures.first().and_then(|c| c.ended_utc.clone())).is_some();
+        while !ended(&record) && t0.elapsed() < Duration::from_secs(30) {
             std::thread::sleep(Duration::from_millis(10));
         }
         let at_stop = capture_csv_rows(&app, id);
-        assert!(at_stop == logged(&app, id), "the stop wrote the row early ({at_stop} of {})", logged(&app, id));
+        assert_eq!(at_stop, logged(&app, id), "the stop wrote the row early");
         drop(held);
-        // The worker logs its frame and, when it ends, writes the capture files again.
+        // The worker logs its frame, writes the capture files once more and then ends.
         pump(&mut app, Duration::from_secs(60), "the worker's last row", &|a| logged(a, id) > at_stop);
+        let t0 = Instant::now();
+        while app.scan_workers.running(id) > 0 && t0.elapsed() < Duration::from_secs(60) {
+            app.poll_device_events();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(app.scan_workers.running(id), 0, "the worker did not end");
         let t0 = Instant::now();
         while capture_csv_rows(&app, id) != logged(&app, id) && t0.elapsed() < Duration::from_secs(10) {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(capture_csv_rows(&app, id), logged(&app, id), "the capture files lost the frame the worker had queued");
-        assert_eq!(app.scan_workers.running(id), 0, "the worker did not end");
+        let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
