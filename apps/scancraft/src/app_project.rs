@@ -1474,7 +1474,7 @@ impl ScanCraftApp {
 
     /// A save that did not start: as a failed one, it neither closes the tab it was for nor
     /// quits.
-    fn save_refused(&mut self, message: String) {
+    pub(crate) fn save_refused(&mut self, message: String) {
         self.pending_close = false;
         if self.save_all_queue.take().is_some() {
             self.quit_confirmed = false;

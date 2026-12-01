@@ -272,6 +272,9 @@ impl ScanCraftApp {
         if !removes {
             self.record_step("Accept Object");
             self.mark_object_set(&[id]);
+            // Setting the object is a project change (it is saved with the pass): the close and
+            // quit questions must be able to ask about it.
+            let _ = self.generation();
             self.say(Tone::Success, format!("{name}: object accepted · Merge takes the whole pass as it is"));
             return;
         }
