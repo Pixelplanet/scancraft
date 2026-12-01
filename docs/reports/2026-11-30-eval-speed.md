@@ -40,7 +40,40 @@ Peak memory of a scene process (`/usr/bin/time -v`): `shell_two_pass` 414 MB, `s
 
 ## Before / after of one full evaluation pass
 
-(pending: run.sh --full --real)
+Tool time on the 6-CPU / 13 GB sandbox, 33 scenes, `--truth-isolation --no-align`:
+
+| step | before (serial, `--jobs 1`) | after (`--jobs auto` = 6) |
+| --- | --- | --- |
+| `synth_eval` | 192 s | 166 s |
+| `synth_plane_cut` | 14 s | 14 s |
+| `synth_isolation` | 2 s | 2 s |
+| Make Solid end to end on the Revo scans (`--real`) | 135 s | 135 s |
+| **tool time of one pass** | **343 s** | **317 s** |
+
+(`synth_eval` measured back to back on the same commit with warm caches: 192/191 s vs 166/166 s;
+the first, cold runs of the session took 311 vs 238 s, 1.31x.) `tools/eval/run.sh --full --real`
+end to end, with the builds up to date: **406 s** (synth_eval 171 s — its difference to 166 is
+noise —, Plane Cut 14, isolation 2, Make Solid test 135, plus the fetch and the build check).
+`--quick` (7 multi-pass scenes): 78/80 s. The isolated app tests are quick too: `clean_eval`'s
+two ignored tests take 17.7 s, so they were left alone (P1 is the slow one of the pair).
+
+The bigger saving for a chain is not inside `synth_eval` but around it: one `run.sh --full --real`
+per commit that needs it, a published baseline instead of re-building the base, and `--quick`
+with the affected scenes while working.
+
+## Proofs
+
+```text
+synth_eval --jobs 1 vs --jobs auto, 33 scenes: same_results.py -> "identical except times and
+  the job count" (three pairs: cold and two warm)
+tools/eval/compare.py on two --quick runs of the same commit (31f895f): "No compared number
+  differs (730 numbers compared; 10 timing/run values are not compared)."
+tools/eval/compare.py base vs a detached worktree with one deliberate change (Make Solid cell
+  0.4 -> 0.6 mm, commit 8ef7957, never pushed): "35 of 730 compared numbers differ", every one of
+  them scenes.*.solid.*; Plane Cut and isolation rows identical.
+cargo test --release --workspace 5x with `stress --cpu 6 --vm 1 --vm-bytes 2G` running:
+  713 passed, 0 failed, 22 ignored each; walls 1035, 800, 1115, 652, 812 s.
+```
 
 ## Flaky tests under load
 

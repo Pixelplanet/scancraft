@@ -87,12 +87,13 @@ is fine, and `--jobs auto` (the default) is what a chain should use.
 at 414 MB), 1 GB is kept free, so a 6-CPU / 14 GB sandbox runs 6 scenes at once and a 6-CPU /
 4 GB one 5. On a machine without `/proc/meminfo` (Windows) the count is the CPU count.
 
-The gains are modest because a scene is itself multi-threaded (Rayon): on the 6-CPU / 14 GB
-sandbox of 2026-11-30 the 33 scenes took 311 s with `--jobs 1` and 238 s with `--jobs auto`
-(1.3×), and five heavy scenes 67 s / 59 s / 50 s / 49 s at 1 / 2 / 3 / 6 jobs — the machine is
-already about 5/6 busy with one scene. `RAYON_NUM_THREADS` below the scene count does not help
-(1 thread each at 6 jobs: 81 s). `synth_plane_cut` (13 s) and `synth_isolation` (3 s) for the
-whole set are too short to be worth more processes.
+The gains are modest because a scene is itself multi-threaded (Rayon): on the 6-CPU / 13 GB
+sandbox of 2026-11-30 the 33 scenes took 192 s with `--jobs 1` and 166 s with `--jobs auto` with
+warm caches (311 s vs 238 s cold, 1.3×), and five heavy scenes 67 s / 59 s / 50 s / 49 s at
+1 / 2 / 3 / 6 jobs — the machine is already about 5/6 busy with one scene.
+`RAYON_NUM_THREADS` below the scene count does not help (1 thread each at 6 jobs: 81 s).
+`synth_plane_cut` (14 s) and `synth_isolation` (2 s) for the whole set are too short to be worth
+more processes.
 
 ## A baseline once per chain
 
