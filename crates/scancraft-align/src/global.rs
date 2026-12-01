@@ -216,10 +216,23 @@ pub enum Consistency {
     /// target onto the source, seeded from the best pose's inverse, settled back on the best pose
     /// and its fit is Good seen from both sides: the best pose is a local minimum of both
     /// directions, not just of the one whose feature search was lucky.
+    ///
+    /// This is a local check, so it is only used when the rival check ran too
+    /// ([`RobustConfig::symmetry`]): a symmetric part can be a minimum of both directions at a
+    /// pose that a rival explains nearly as well, and only [`RobustAlignment::ambiguity`] rules
+    /// that out.
     ReverseIcp,
     /// The other direction disagrees (or found nothing) and a seeded reverse ICP did not confirm
     /// the best pose.
     Unconfirmed,
+}
+
+/// Whether the seeded reverse ICP may confirm the best pose. It is a *local* check, so it only
+/// counts when the evidence the decision rests on is there: an unseeded result the other way
+/// round to compare with, the rival check actually run (`symmetry`) and reporting no rival, and a
+/// best pose that is Good on its own.
+fn reverse_icp_may_confirm(config: &RobustConfig, agreement: Option<&Agreement>, ambiguity: Option<&Ambiguity>, verdict: Verdict) -> bool {
+    config.symmetry && agreement.is_some() && ambiguity.is_none() && verdict == Verdict::Good
 }
 
 /// The result of [`align_robust`].
@@ -463,13 +476,15 @@ pub fn align_robust(source: &PassCloud, target: &PassCloud, config: &RobustConfi
     // fine ICP of the target onto the source, seeded from the best pose's inverse, checks the same
     // pose the way the symmetry twins are checked; it has to settle back on it, and the result has
     // to be Good from both sides. An ambiguous pair is not confirmed this way: a rival that
-    // explains the data nearly as well stays a reason not to place the pass on this edge.
+    // explains the data nearly as well stays a reason not to place the pass on this edge. Nor is
+    // any pair when the rival check itself did not run (`symmetry` off): the seeded ICP is local,
+    // and without rivals it cannot tell a distinct symmetric placement from the right one.
     let mut reverse_check = None;
     let consistency = if !config.both_directions {
         Consistency::NotChecked
     } else if agreement.as_ref().is_some_and(within) {
         Consistency::BothDirections
-    } else if agreement.is_some() && ambiguity.is_none() && best.verdict() == Verdict::Good {
+    } else if reverse_icp_may_confirm(config, agreement.as_ref(), ambiguity.as_ref(), best.verdict()) {
         let checked = (|| -> (Agreement, bool) {
             let thin = |pts: &[Oriented]| -> Vec<Oriented> { pts.iter().step_by((pts.len() / 12_000).max(1)).copied().collect() };
             let source_plane = PlaneTarget::new(src.iter().map(|p| p.0).collect(), src.iter().map(|p| p.1).collect());
@@ -609,6 +624,20 @@ mod tests {
         assert!(rival_ratio(&clean_best, &rival) < 0.5);
         // Too few pairs to call anything agreement.
         assert!(!candidate((300, 0.0), (300, 0.0)).agrees_in_detail());
+    }
+
+    /// The seeded reverse ICP only confirms when there is something to compare with, the rival
+    /// check ran and found no rival, and the best pose is Good on its own.
+    #[test]
+    fn the_seeded_reverse_icp_needs_evidence_to_confirm() {
+        let agreement = Agreement { rotation_deg: 0.2, offset_mm: 0.4 };
+        let rival = Ambiguity { rival: candidate((2000, 0.0), (2000, 0.0)), ratio: 0.9, agreement };
+        let on = |symmetry| RobustConfig { symmetry, ..RobustConfig::default() };
+        assert!(reverse_icp_may_confirm(&on(true), Some(&agreement), None, Verdict::Good));
+        assert!(!reverse_icp_may_confirm(&on(false), Some(&agreement), None, Verdict::Good), "the rival check did not run");
+        assert!(!reverse_icp_may_confirm(&on(true), None, None, Verdict::Good), "nothing found the other way round");
+        assert!(!reverse_icp_may_confirm(&on(true), Some(&agreement), Some(&rival), Verdict::Good), "a rival exists");
+        assert!(!reverse_icp_may_confirm(&on(true), Some(&agreement), None, Verdict::Fair), "the pose is not Good");
     }
 
     fn object_pose(rot: Quat, t: Vec3) -> Transform {

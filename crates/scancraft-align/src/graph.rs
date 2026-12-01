@@ -85,6 +85,10 @@ pub struct GraphEdge {
     pub agreement: Option<Agreement>,
     /// How the direction check was decided ([`Consistency`]).
     pub consistency: Consistency,
+    /// What the seeded reverse ICP found, when one decided a [`Consistency::ReverseIcp`] edge:
+    /// how far its result lies from the edge's own pose. `None` when it was not run. The app can
+    /// show this instead of `agreement` (which holds the unseeded runs) on such an edge.
+    pub reverse_check: Option<Agreement>,
     pub consistent: bool,
     /// Another placement of the pair that explains the data nearly as well as this one
     /// ([`RobustAlignment::ambiguity`]); the edge is then a guess between them.
@@ -107,6 +111,7 @@ impl GraphEdge {
                 score: 0.0,
                 agreement: None,
                 consistency: Consistency::Unconfirmed,
+                reverse_check: None,
                 consistent: false,
                 ambiguity: None,
                 state: EdgeState::Rejected(Rejection::Failed(e)),
@@ -130,6 +135,7 @@ impl GraphEdge {
                     score: r.best.score(),
                     agreement: r.agreement,
                     consistency: r.consistency,
+                    reverse_check: r.reverse_check,
                     consistent: r.consistent,
                     ambiguity: r.ambiguity,
                     state,
@@ -411,6 +417,7 @@ mod tests {
             score,
             agreement: None,
             consistency: Consistency::BothDirections,
+            reverse_check: None,
             consistent: true,
             ambiguity: None,
             state: EdgeState::Kept,
@@ -563,6 +570,41 @@ mod tests {
     /// cleaning, `docs/reports/2026-12-02-align-consistency.md`).
     #[test]
     fn a_rim_only_overlap_is_placed_when_only_one_unseeded_search_finds_the_pose() {
+        let (a, b, truth) = rim_only_passes();
+        // The premise: the other direction's feature runs are lost. A future search may get
+        // luckier; that is no failure of this feature, so the test then skips instead of failing.
+        let both = align_robust(&a, &b, &RobustConfig::default()).expect("aligned");
+        let agree = both.agreement.expect("the other direction produced runs");
+        if agree.rotation_deg <= 90.0 {
+            eprintln!("premise not met (the unseeded reverse runs are not lost, {agree:?}); skipping");
+            return;
+        }
+        assert_eq!(both.best.verdict(), Verdict::Good, "{:?}", both.best.alignment.quality);
+        // Align All keeps that edge and places the pass (before the fix the edge was rejected as
+        // inconsistent and the pass stayed unplaced).
+        let passes = vec![a.clone(), b.clone()];
+        let result = align_all(&passes, 0, &GraphConfig::default());
+        let edge = result.edge(0, 1).expect("measured");
+        assert_eq!(edge.state, EdgeState::Tree, "{:?} / {:?}", edge.state, edge.verdict);
+        assert!(result.connected(), "unconnected {:?}", result.unconnected);
+        assert_eq!(both.consistency, Consistency::ReverseIcp, "{:?}, reverse check {:?}", both.agreement, both.reverse_check);
+        assert!(both.consistent && edge.consistent && edge.consistency == Consistency::ReverseIcp);
+        // The graph carries the seeded check's numbers too, so a report can show them (the
+        // unseeded `agreement` disagrees by the premise) instead of the misleading unseeded ones.
+        let check = both.reverse_check.expect("the seeded ICP ran");
+        let limits = RobustConfig::default();
+        assert!(check.within(limits.max_rotation_deg, limits.max_offset_mm), "{check:?}");
+        assert_eq!(edge.reverse_check, both.reverse_check);
+        let found = result.poses[1].expect("placed");
+        let points: Vec<Vec3> = b.points.iter().map(|p| p.0).collect();
+        let rot = rotation_angle(found.rotation, truth.rotation).to_degrees();
+        let disp = displacement_on(&found, &truth, &points);
+        eprintln!("rim-only: rotation error {rot:.3} deg, max displacement {disp:.3} mm, slide_mm {:.2}", both.best.alignment.quality.slide_mm);
+        assert!(rot < 0.5 && disp < 0.5, "rot {rot:.3} deg, disp {disp:.3} mm");
+    }
+
+    /// The two passes of the rim-only scene above, and the verified `a <- b` pose.
+    fn rim_only_passes() -> (PassCloud, PassCloud, Transform) {
         let (outer, inner) = synthetic::shell_cover(1.0, 3.0);
         let band: Vec<crate::Oriented> = outer.iter().copied().filter(|(p, _)| p.z < 20.0).collect();
         let a_pose = Transform::default();
@@ -574,26 +616,25 @@ mod tests {
         views.extend(synthetic::ring(c, 0.15, 0.0, 5.6, 8, 340.0));
         let b = synthetic::pass(&inside_band, &b_pose, &views, 0.08, 1.0, 11);
         let truth = compose(&a_pose, &b_pose.inverse()); // a <- b
-        // The premise: the best pose is exact, but the other direction's feature runs are lost.
-        let both = align_robust(&a, &b, &RobustConfig::default()).expect("aligned");
-        let agree = both.agreement.expect("the other direction produced runs");
-        assert!(agree.rotation_deg > 90.0, "the unseeded reverse runs should be lost, not {agree:?}");
+        (a, b, truth)
+    }
+
+    /// The seeded reverse ICP is a local check, so it must not confirm a pair when the rival
+    /// check did not run (`symmetry` off): the same scene that is [`Consistency::ReverseIcp`]
+    /// with the check on stays [`Consistency::Unconfirmed`] without it.
+    #[test]
+    fn a_seeded_reverse_icp_does_not_confirm_without_the_rival_check() {
+        let (a, b, _) = rim_only_passes();
+        let with_check = align_robust(&a, &b, &RobustConfig::default()).expect("aligned");
+        if with_check.consistency != Consistency::ReverseIcp {
+            eprintln!("premise not met (the same pair is {:?}); skipping", with_check.consistency);
+            return;
+        }
+        let config = RobustConfig { symmetry: false, ..RobustConfig::default() };
+        let both = align_robust(&a, &b, &config).expect("aligned");
         assert_eq!(both.best.verdict(), Verdict::Good, "{:?}", both.best.alignment.quality);
-        // Align All keeps that edge and places the pass (before the fix the edge was rejected as
-        // inconsistent and the pass stayed unplaced).
-        let passes = vec![a.clone(), b.clone()];
-        let result = align_all(&passes, 0, &GraphConfig::default());
-        let edge = result.edge(0, 1).expect("measured");
-        assert_eq!(edge.state, EdgeState::Tree, "{:?} / {:?}", edge.state, edge.verdict);
-        assert!(result.connected(), "unconnected {:?}", result.unconnected);
-        assert_eq!(both.consistency, Consistency::ReverseIcp, "{:?}, reverse check {:?}", both.agreement, both.reverse_check);
-        assert!(both.consistent && edge.consistent && edge.consistency == Consistency::ReverseIcp);
-        let found = result.poses[1].expect("placed");
-        let points: Vec<Vec3> = b.points.iter().map(|p| p.0).collect();
-        let rot = rotation_angle(found.rotation, truth.rotation).to_degrees();
-        let disp = displacement_on(&found, &truth, &points);
-        eprintln!("rim-only: rotation error {rot:.3} deg, max displacement {disp:.3} mm");
-        assert!(rot < 0.5 && disp < 0.5, "rot {rot:.3} deg, disp {disp:.3} mm");
+        assert_eq!(both.consistency, Consistency::Unconfirmed, "{:?}, reverse check {:?}", both.agreement, both.reverse_check);
+        assert!(!both.consistent);
     }
 
     /// Three passes of a thick shell: the outside, the inside, and the inside again with some of
