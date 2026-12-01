@@ -361,13 +361,20 @@ pub struct ScanCraftApp {
     job_tx: mpsc::Sender<JobResult>,
     job_rx: mpsc::Receiver<JobResult>,
     updates: Option<mpsc::Receiver<ScanUpdate>>,
-    /// Test-only: the scan workers this app started that have not ended yet. A capture's worker
-    /// can outlive the device's stop by the frame it had queued (at most one), and the capture
-    /// files written at the stop can miss that frame's row in the tracking log. Tests that save
-    /// right after a stop wait for the worker here and then write the files again
-    /// (`settle_capture`); the counter is only kept in test builds.
-    #[cfg(test)]
-    scan_workers: Arc<std::sync::atomic::AtomicUsize>,
+    /// The scan workers this app started that have not ended yet, by pass. A capture's worker can
+    /// outlive the device's stop by the frame it had queued (at most one), and the capture files
+    /// written at the stop can miss that frame's row in the tracking log. The worker writes the
+    /// pass's capture files once more when it ends, and a save waits for the worker here, so no
+    /// saved project ever loses that row (`worker::ScanWorkers`).
+    pub(crate) scan_workers: Arc<crate::worker::ScanWorkers>,
+    /// Set when Stop is pressed while the capture is still starting. The stop can reach the
+    /// scanner before the start does (both wait for the device lock, in no fixed order); the
+    /// start task stops the stream it just started when the flag is set, so a stop always
+    /// leaves the scanner idle.
+    scan_stop_early: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// The start requests so far: an early-stopped start does not stop the stream of a capture
+    /// that was started after it (a newer request has the device).
+    scan_serial: Arc<std::sync::atomic::AtomicU64>,
 
     // Device.
     pub discovered: Vec<DiscoveredDevice>,
@@ -395,6 +402,9 @@ pub struct ScanCraftApp {
     // Geometry.
     pub passes: Vec<ScanPass>,
     pub active_pass: Option<u32>,
+    /// The capture record session of the running capture (`CaptureLog::begin`): a worker of an
+    /// earlier session of the same pass may end after a new one started.
+    active_segment: Option<usize>,
     next_pass_id: u32,
     next_generation: u64,
     /// Generations of preview layers (see `preview_generation`), far above any geometry one.
@@ -588,8 +598,9 @@ impl ScanCraftApp {
             job_tx,
             job_rx,
             updates: None,
-            #[cfg(test)]
-            scan_workers: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            scan_workers: crate::worker::ScanWorkers::new(),
+            scan_stop_early: None,
+            scan_serial: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             discovered: Vec::new(),
             selected_discovered: 0,
             discovering: false,
@@ -611,6 +622,7 @@ impl ScanCraftApp {
             budget_reached: false,
             passes: Vec::new(),
             active_pass: None,
+            active_segment: None,
             next_pass_id: 1,
             next_generation: 1,
             next_preview: 1 << 56,
@@ -1066,6 +1078,9 @@ impl ScanCraftApp {
             return;
         };
         if self.capture != Capture::Idle {
+            if self.capture == Capture::Stopping {
+                self.say(Tone::Warning, "Wait for the capture to stop, then start again");
+            }
             return;
         }
         let device = conn.device.clone();
@@ -1097,6 +1112,10 @@ impl ScanCraftApp {
             Ok(None) => (None, None, None),
             Err(why) => (None, None, Some(why)),
         };
+        let stop_early = Arc::new(AtomicBool::new(false));
+        self.scan_stop_early = Some(Arc::clone(&stop_early));
+        let serial = self.scan_serial.fetch_add(1, Ordering::SeqCst);
+        let serials = Arc::clone(&self.scan_serial);
         self.rt.spawn(async move {
             let mut dev = device.lock().await;
             let mut target = target;
@@ -1108,6 +1127,15 @@ impl ScanCraftApp {
             }
             match dev.start_scan(&config).await {
                 Ok(rx) => {
+                    // Stopped while starting: the stop reached the scanner first. Stop the
+                    // stream now (the stop task sends ScanStopped either way), unless a newer
+                    // start has been asked for since (its own start takes the scanner).
+                    if stop_early.load(Ordering::SeqCst) {
+                        if serials.load(Ordering::SeqCst) == serial {
+                            let _ = dev.stop_scan().await;
+                        }
+                        return;
+                    }
                     let info = dev.recording_info(&config);
                     let start = Box::new(crate::model::CaptureStart { info, target, pass_dir, not_recorded });
                     let _ = tx.send(DeviceEvent::ScanStarted(rx, config, start)).await;
@@ -1479,6 +1507,7 @@ impl ScanCraftApp {
                     self.live_ai_status = None;
                     // The capture record of the pass: one session per capture.
                     let session = self.begin_capture_record(id, &scan_config, &config, &start, verb == "Continuing");
+                    self.active_segment = session.as_ref().map(|(_, seg)| *seg);
                     // The recording describes itself from the start (calibration, stream layout,
                     // offsets): after a crash it can still be decoded.
                     if let Some((capture, _)) = &session {
@@ -1488,19 +1517,24 @@ impl ScanCraftApp {
                     let (tx, urx) = mpsc::channel(4);
                     self.updates = Some(urx);
                     self.fps.clear();
-                    let worker = worker::scan_worker(rx, tx, config, scan_config, tracker, self.paused_flag.clone(), Arc::clone(&self.live_ai), session);
-                    // Test-only: count the worker while it runs (see the field's comment).
-                    #[cfg(test)]
-                    let worker = {
-                        use std::sync::atomic::Ordering;
-                        let running = Arc::clone(&self.scan_workers);
-                        running.fetch_add(1, Ordering::SeqCst);
-                        async move {
-                            worker.await;
-                            running.fetch_sub(1, Ordering::SeqCst);
+                    let worker = worker::scan_worker(rx, tx, config, scan_config, tracker, self.paused_flag.clone(), Arc::clone(&self.live_ai), session.clone());
+                    // The worker may still log the frame it had queued after the stop wrote the
+                    // pass's capture files: write them once more when it ends, and let a save
+                    // wait for it (`worker::ScanWorkers`). The event tells the app when a stream
+                    // ended without a stop (a device error).
+                    let workers = Arc::clone(&self.scan_workers);
+                    let ended_tx = self.dev_tx.clone();
+                    let segment = session.as_ref().map_or(0, |(_, seg)| *seg);
+                    let capture_for_end = session.map(|(c, _)| c);
+                    workers.begin(id);
+                    self.rt.spawn(async move {
+                        worker.await;
+                        if let Some(capture) = capture_for_end {
+                            write_capture_files_now(&capture, id, false);
                         }
-                    };
-                    self.rt.spawn(worker);
+                        workers.end(id);
+                        let _ = ended_tx.send(DeviceEvent::ScanWorkerEnded { pass: id, segment }).await;
+                    });
                     match &start.not_recorded {
                         Some(why) => self.say(Tone::Warning, format!("{verb} pass {id} · raw streams not recorded: {why}")),
                         None if start.target.is_some() => self.say(Tone::Normal, format!("{verb} pass {id} · recording the raw stream")),
@@ -1516,56 +1550,23 @@ impl ScanCraftApp {
                     self.say(Tone::Error, format!("Capture failed: {e}"));
                 }
                 DeviceEvent::ScanStopped => {
-                    self.capture = Capture::Idle;
-                    self.updates = None;
-                    self.overlay = None;
-                    self.rates = None;
-                    // Nothing is matched once the capture is over.
-                    for m in self.passes.iter_mut().flat_map(|p| p.markers.iter_mut()) {
-                        m.matched = false;
-                    }
-                    self.fps.clear();
-                    self.tracking = None;
-                    let finished = self.active_pass.take();
-                    self.end_capture_record(finished);
-                    // Updates still in flight were dropped with the channel: take the pass's
-                    // model and frame list from its tracker so the two agree.
-                    if let Some(pass) = finished.and_then(|id| self.passes.iter_mut().find(|p| p.id == id)) {
-                        if let Ok(tracker) = pass.tracker.try_lock() {
-                            let points = project::place(tracker.fused_points(), &pass.meta.transform);
-                            pass.keyframes = tracker.keyframes().iter().map(KeyframeInfo::of).collect();
-                            drop(tracker);
-                            let visible = pass.layer.visible;
-                            self.next_generation += 1;
-                            pass.layer = CloudLayer::new(PointCloud::from_points(points), self.next_generation);
-                            pass.layer.visible = visible;
-                        }
-                        // Stopped before it found itself in the project model.
-                        if pass.meta.alignment == AlignState::Locating {
-                            pass.meta.alignment = AlignState::Unaligned;
-                        }
-                    }
-                    let points = finished.and_then(|id| self.passes.iter().find(|p| p.id == id)).map(|p| p.layer.len()).unwrap_or(0);
-                    // A pass that caught nothing is not kept, unless it recorded its raw streams:
-                    // that recording is what re-running the tracking offline needs. It stays as
-                    // an unplaced pass, out of the merge, so the next pass can be the reference.
-                    let recorded = |p: &ScanPass| p.meta.capture.as_ref().and_then(|c| c.lock().ok().map(|l| l.has_raw() && (l.raw_bytes() > 0 || l.recording_stats().iter().any(|s| s.max_queued_bytes.load(Ordering::Relaxed) > 0)))).unwrap_or(false);
-                    let mut kept_empty = false;
-                    if let Some(pass) = finished.and_then(|id| self.passes.iter_mut().find(|p| p.id == id)).filter(|p| p.layer.len() == 0) {
-                        if recorded(pass) {
-                            kept_empty = true;
-                            pass.meta.alignment = AlignState::Unaligned;
-                            pass.meta.included = false;
-                        }
-                    }
-                    self.passes.retain(|p| p.layer.len() > 0 || Some(p.id) != finished || kept_empty);
-                    // A capture changes the project (also one that caught no point).
-                    self.next_generation += 1;
-                    self.fit_view();
+                    let (points, kept_empty) = self.finish_capture();
                     if kept_empty {
                         self.say(Tone::Warning, "Capture stopped · no points; the pass is kept for its raw recording (unplaced, not merged)");
                     } else {
                         self.say(Tone::Normal, format!("Capture stopped · {} points", thousands(points)));
+                    }
+                }
+                DeviceEvent::ScanWorkerEnded { pass, segment } => {
+                    // Every worker ends after a stop (that is how a stop ends it); one that ends
+                    // while its capture still runs means the scanner stopped sending frames
+                    // without a stop (a device error, a dropped connection, a wedged stream).
+                    // A worker of an earlier session of the same pass (stopped, continued, its
+                    // event still in the queue) is not the running one.
+                    if self.active_pass == Some(pass) && self.active_segment == Some(segment) && matches!(self.capture, Capture::Running | Capture::Paused) {
+                        let (points, kept_empty) = self.finish_capture();
+                        let kept = if kept_empty { "no points; the pass is kept for its raw recording".to_string() } else { format!("{} points kept", thousands(points)) };
+                        self.say(Tone::Error, format!("Capture ended: the scanner stopped sending frames ({kept})"));
                     }
                 }
                 DeviceEvent::Paused(paused) => {
@@ -3332,20 +3333,32 @@ pub fn orphaned_captures(roots: &[std::path::PathBuf]) -> Vec<(std::path::PathBu
 /// (`CaptureLog::record_root`), in the background; with `wait`, once the recorders have written
 /// everything out (a capture that just stopped).
 pub(crate) fn write_capture_files(capture: crate::capture::SharedCapture, id: u32, wait: bool) {
+    if !capture_files_wanted(&capture) {
+        return;
+    }
+    std::thread::spawn(move || write_capture_files_now(&capture, id, wait));
+}
+
+/// Whether the pass's capture files have a folder to go to (it recorded raw streams).
+fn capture_files_wanted(capture: &crate::capture::SharedCapture) -> bool {
+    capture.lock().ok().is_some_and(|l| l.has_raw() && l.record_root.as_ref().is_some_and(|d| d.is_dir()))
+}
+
+/// Writes the pass's capture files right here (the scan worker does this when it ends, after the
+/// frame it had queued has been logged).
+pub(crate) fn write_capture_files_now(capture: &crate::capture::SharedCapture, id: u32, wait: bool) {
     let Some(dir) = capture.lock().ok().and_then(|l| l.record_root.clone().filter(|_| l.has_raw())) else { return };
-    std::thread::spawn(move || {
-        if wait {
-            let stats = capture.lock().map(|l| l.recording_stats()).unwrap_or_default();
-            scancraft_driver::recording::wait_finished(&stats, Duration::from_secs(30));
+    if wait {
+        let stats = capture.lock().map(|l| l.recording_stats()).unwrap_or_default();
+        scancraft_driver::recording::wait_finished(&stats, Duration::from_secs(30));
+    }
+    let Ok(mut log) = capture.lock() else { return };
+    // Not into a folder that is gone (the tab was closed and its staging folder removed).
+    if dir.is_dir() {
+        if let Err(e) = crate::capture::write(&dir, id, &mut log) {
+            log::warn!("capture record of pass {id}: {e}");
         }
-        let Ok(mut log) = capture.lock() else { return };
-        // Not into a folder that is gone (the tab was closed and its staging folder removed).
-        if dir.is_dir() {
-            if let Err(e) = crate::capture::write(&dir, id, &mut log) {
-                log::warn!("capture record of pass {id}: {e}");
-            }
-        }
-    });
+    }
 }
 
 /// Removes a closed tab's staging folder (raw streams of a project that was never saved).
@@ -3412,8 +3425,66 @@ impl ScanCraftApp {
         if let Ok(mut l) = capture.lock() {
             l.end();
         }
-        // In the background: the recorders may still be flushing.
+        // In the background: the recorders may still be flushing. The worker writes once more
+        // when it has logged the frame it had queued, so no row is lost.
         write_capture_files(capture, id, true);
+    }
+
+    /// Brings the app back to idle after a capture ended, whether the user stopped it or the
+    /// stream ended by itself (`ScanStopped`, `ScanWorkerEnded`): the pass takes its model and
+    /// frame list from its tracker (updates still in flight were dropped with the channel), an
+    /// empty pass is dropped unless it recorded its raw streams, and the project counts as
+    /// changed. Returns the pass's point count and whether an empty pass was kept for its
+    /// recording; the caller says what happened.
+    fn finish_capture(&mut self) -> (usize, bool) {
+        self.capture = Capture::Idle;
+        self.updates = None;
+        self.overlay = None;
+        self.rates = None;
+        // Nothing is matched once the capture is over.
+        for m in self.passes.iter_mut().flat_map(|p| p.markers.iter_mut()) {
+            m.matched = false;
+        }
+        self.fps.clear();
+        self.tracking = None;
+        let finished = self.active_pass.take();
+        self.active_segment = None;
+        self.end_capture_record(finished);
+        // Updates still in flight were dropped with the channel: take the pass's model and frame
+        // list from its tracker so the two agree.
+        if let Some(pass) = finished.and_then(|id| self.passes.iter_mut().find(|p| p.id == id)) {
+            if let Ok(tracker) = pass.tracker.try_lock() {
+                let points = project::place(tracker.fused_points(), &pass.meta.transform);
+                pass.keyframes = tracker.keyframes().iter().map(KeyframeInfo::of).collect();
+                drop(tracker);
+                let visible = pass.layer.visible;
+                self.next_generation += 1;
+                pass.layer = CloudLayer::new(PointCloud::from_points(points), self.next_generation);
+                pass.layer.visible = visible;
+            }
+            // Stopped before it found itself in the project model.
+            if pass.meta.alignment == AlignState::Locating {
+                pass.meta.alignment = AlignState::Unaligned;
+            }
+        }
+        let points = finished.and_then(|id| self.passes.iter().find(|p| p.id == id)).map(|p| p.layer.len()).unwrap_or(0);
+        // A pass that caught nothing is not kept, unless it recorded its raw streams: that
+        // recording is what re-running the tracking offline needs. It stays as an unplaced pass,
+        // out of the merge, so the next pass can be the reference.
+        let recorded = |p: &ScanPass| p.meta.capture.as_ref().and_then(|c| c.lock().ok().map(|l| l.has_raw() && (l.raw_bytes() > 0 || l.recording_stats().iter().any(|s| s.max_queued_bytes.load(Ordering::Relaxed) > 0)))).unwrap_or(false);
+        let mut kept_empty = false;
+        if let Some(pass) = finished.and_then(|id| self.passes.iter_mut().find(|p| p.id == id)).filter(|p| p.layer.len() == 0) {
+            if recorded(pass) {
+                kept_empty = true;
+                pass.meta.alignment = AlignState::Unaligned;
+                pass.meta.included = false;
+            }
+        }
+        self.passes.retain(|p| p.layer.len() > 0 || Some(p.id) != finished || kept_empty);
+        // A capture changes the project (also one that caught no point).
+        self.next_generation += 1;
+        self.fit_view();
+        (points, kept_empty)
     }
 }
 
@@ -7483,28 +7554,18 @@ mod tests {
         assert!(scancraft_driver::recording::wait_finished(&stats, Duration::from_secs(30)), "the recording of pass {id} is still being written");
     }
 
-    /// Waits until the scan worker of pass `id` has ended, then writes the pass's capture files
-    /// again so they hold every row of the tracking log.
-    ///
-    /// A stop ends the capture from the event loop and writes the files, but the worker is still
-    /// processing the frame it had queued (at most one: the interface channel closes with the
-    /// stop, which ends it after that frame) and logs that frame's row afterwards, so a save
-    /// right after a stop could copy a log one row short of the live one. Waiting for the worker
-    /// makes the log final; writing the files then makes them match it exactly.
+    /// Waits until the scan worker of pass `id` has ended. A stop ends the capture from the event
+    /// loop while the worker is still processing the frame it had queued (at most one: the
+    /// interface channel closes with the stop, which ends it after that frame); the worker logs
+    /// that frame's row and then writes the pass's capture files itself, so when this returns the
+    /// files match the log (the app's own stop write may have come first).
     fn settle_capture(app: &mut ScanCraftApp, id: u32) {
-        use std::sync::atomic::Ordering;
         let t0 = Instant::now();
-        while app.scan_workers.load(Ordering::SeqCst) > 0 && t0.elapsed() < Duration::from_secs(120) {
+        while app.scan_workers.running(id) > 0 && t0.elapsed() < Duration::from_secs(120) {
             app.poll_device_events();
             std::thread::sleep(Duration::from_millis(2));
         }
-        assert_eq!(app.scan_workers.load(Ordering::SeqCst), 0, "a scan worker did not end");
-        let Some(capture) = app.passes.iter().find(|p| p.id == id).and_then(|p| p.meta.capture.clone()) else { return };
-        let Ok(mut log) = capture.lock() else { return };
-        let Some(dir) = log.record_root.clone() else { return };
-        if let Err(e) = crate::capture::write(&dir, id, &mut log) {
-            eprintln!("capture files of pass {id}: {e}");
-        }
+        assert_eq!(app.scan_workers.running(id), 0, "a scan worker did not end");
     }
 
     /// Continues pass `id` for `frames` more processed frames, stopped cleanly.
@@ -8213,4 +8274,363 @@ mod tests {
         assert!(!app.passes[0].meta.object_set && !app.passes[0].is_cleaned());
         assert_eq!(app.unsure_isolations().len(), 1);
     }
+
+    // ------------------------------------------------- scanning stops, continues and captures safely
+
+    /// A recording simulator app with `motion` (period_ms 200: slow enough that the frame
+    /// channel never fills while a test holds the pass's tracker).
+    fn recording_app_motion(dir: &std::path::Path, motion: scancraft_driver::mock::MockMotion) -> ScanCraftApp {
+        let mut app = app();
+        app.prefs.work_root = Some(dir.join("work"));
+        app.record_simulator = true;
+        app.min_free_to_record = (200 << 20, 100 << 20);
+        simulator(&mut app, motion);
+        app
+    }
+
+    fn simulator_device(app: &mut ScanCraftApp, device: scancraft_driver::MockDevice) {
+        app.connect_device(Box::new(device), "mock");
+        pump(app, Duration::from_secs(60), "the simulator", &|a| a.connection.is_some());
+    }
+
+    /// Rows in the pass's `tracking.csv` in its recording folder (no project save needed).
+    fn capture_csv_rows(app: &ScanCraftApp, id: u32) -> usize {
+        let dir = capture_of(app, id).lock().unwrap().record_root.clone().expect("a recording folder");
+        scancraft_io::capture::read_tracking_log(&dir.join(scancraft_io::capture::tracking_log_path(id))).map(|r| r.len()).unwrap_or(0)
+    }
+
+    #[test]
+    fn a_stop_keeps_the_frame_the_worker_had_queued_in_the_capture_files() {
+        // A Stop ends the capture from the event loop, but the worker can still be holding the
+        // frame it had received (at most one): it logs that frame's row after the stop wrote the
+        // capture files. The worker must write them once more when it has logged it.
+        let dir = temp_dir("stop-last-frame");
+        let mut app = recording_app_motion(&dir, scancraft_driver::mock::MockMotion { period_ms: 200, ..Default::default() });
+        app.start_scan();
+        pump(&mut app, Duration::from_secs(60), "the capture to start", &|a| a.capture == Capture::Running && a.active_pass.is_some());
+        let id = app.active_pass.unwrap();
+        pump(&mut app, Duration::from_secs(120), "a few tracked frames", &|a| logged(a, id) >= 3);
+        let received = |app: &ScanCraftApp| capture_of(app, id).lock().unwrap().record.captures[0].frames.received;
+        // Hold the tracker: the worker takes the next frame (the received count moves) but cannot
+        // finish it, so its row is missing when the stop writes the files.
+        let tracker = app.passes.iter().find(|p| p.id == id).unwrap().tracker.clone();
+        let held = tracker.lock().unwrap();
+        let before_frame = received(&app);
+        pump(&mut app, Duration::from_secs(60), "a frame in the worker's hands", &|a| received(a) > before_frame);
+        let dir = capture_of(&app, id).lock().unwrap().record_root.clone().unwrap();
+        let csv = dir.join(scancraft_io::project::pass_dir(id)).join("tracking.csv");
+        let before = std::fs::metadata(&csv).and_then(|m| m.modified()).ok();
+        app.stop_scan();
+        pump(&mut app, Duration::from_secs(60), "the capture to stop", &|a| a.capture == Capture::Idle);
+        // The stop's own write lands while the row is still missing.
+        let t0 = Instant::now();
+        while std::fs::metadata(&csv).and_then(|m| m.modified()).ok() == before && t0.elapsed() < Duration::from_secs(30) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let at_stop = capture_csv_rows(&app, id);
+        assert!(at_stop == logged(&app, id), "the stop wrote the row early ({at_stop} of {})", logged(&app, id));
+        drop(held);
+        // The worker logs its frame and, when it ends, writes the capture files again.
+        pump(&mut app, Duration::from_secs(60), "the worker's last row", &|a| logged(a, id) > at_stop);
+        let t0 = Instant::now();
+        while capture_csv_rows(&app, id) != logged(&app, id) && t0.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(capture_csv_rows(&app, id), logged(&app, id), "the capture files lost the frame the worker had queued");
+        assert_eq!(app.scan_workers.running(id), 0, "the worker did not end");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_save_started_before_the_scan_worker_ended_waits_and_holds_every_row() {
+        // Save is only possible once the capture is Idle, which the stop reaches before its
+        // worker has logged the frame it had queued. The save must wait for the worker.
+        let dir = temp_dir("save-waits-worker");
+        let mut app = recording_app(&dir);
+        let id = capture_pass(&mut app, ScanConfig { color_texture: false, ..ScanConfig::default() }, 10);
+        // Another worker of the pass, as a stop right after the save would leave.
+        app.scan_workers.begin(id);
+        let folder = dir.join("Project");
+        app.save_project(folder.clone());
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_millis(400) {
+            app.poll_jobs();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(app.busy.is_some(), "the save went ahead while a scan worker was still running: {}", app.status);
+        app.scan_workers.end(id);
+        wait_for_jobs(&mut app, Duration::from_secs(60));
+        assert!(!app.busy.is_some(), "{}", app.status);
+        assert_eq!(
+            scancraft_io::capture::read_tracking_log(&folder.join("pass-1/tracking.csv")).unwrap().len(),
+            logged(&app, id),
+            "the saved tracking log misses a row"
+        );
+        release(&mut app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_save_right_after_a_stop_holds_every_logged_frame() {
+        let dir = temp_dir("save-after-stop");
+        let mut app = recording_app(&dir);
+        app.start_scan();
+        pump(&mut app, Duration::from_secs(60), "the capture to start", &|a| a.capture == Capture::Running && a.active_pass.is_some());
+        let id = app.active_pass.unwrap();
+        pump(&mut app, Duration::from_secs(120), "frames", &|a| logged(a, id) >= 20);
+        app.stop_scan();
+        pump(&mut app, Duration::from_secs(60), "the capture to stop", &|a| a.capture == Capture::Idle);
+        // No settle: the save itself has to pick up the final files.
+        let folder = dir.join("Project");
+        app.save_project(folder.clone());
+        wait_for_jobs(&mut app, Duration::from_secs(60));
+        let (rows, processed) = {
+            let capture = capture_of(&app, id);
+            let log = capture.lock().unwrap();
+            (log.rows.len(), log.record.total_frames().processed)
+        };
+        assert_eq!(processed as usize, rows, "the capture record and the tracking log disagree");
+        assert_eq!(scancraft_io::capture::read_tracking_log(&folder.join("pass-1/tracking.csv")).unwrap().len(), rows);
+        release(&mut app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_stop_right_after_start_leaves_the_scanner_idle_and_the_next_capture_works() {
+        let mut app = app();
+        // Fast frames, so some stops land while the capture is still starting.
+        simulator(&mut app, scancraft_driver::mock::MockMotion { period_ms: 20, ..Default::default() });
+        for i in 0..6 {
+            app.start_scan();
+            app.stop_scan();
+            pump(&mut app, Duration::from_secs(60), "the quick stop", &|a| a.capture == Capture::Idle);
+            let t0 = Instant::now();
+            while app.scan_workers.any() && t0.elapsed() < Duration::from_secs(60) {
+                app.poll_device_events();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(!app.scan_workers.any(), "a scan worker was left running after quick stop {i}");
+        }
+        // The stream was really stopped: a normal capture still runs and adds its own pass.
+        let id = capture_pass(&mut app, ScanConfig { color_texture: false, ..ScanConfig::default() }, 5);
+        assert!(logged(&app, id) >= 5, "{}", app.status);
+        assert_eq!(app.capture, Capture::Idle);
+    }
+
+    #[test]
+    fn a_continue_pressed_while_the_capture_is_stopping_is_refused_with_a_clear_reason() {
+        let mut app = app();
+        simulator(&mut app, scancraft_driver::mock::MockMotion { period_ms: 60, ..Default::default() });
+        app.start_scan();
+        pump(&mut app, Duration::from_secs(60), "the capture to start", &|a| a.capture == Capture::Running && a.active_pass.is_some());
+        let id = app.active_pass.unwrap();
+        pump(&mut app, Duration::from_secs(120), "frames", &|a| logged(a, id) >= 5);
+        app.stop_scan();
+        // At once: the capture is still stopping.
+        app.continue_scan(id);
+        assert!(app.status.contains("Wait for the capture to stop"), "{}", app.status);
+        pump(&mut app, Duration::from_secs(60), "the stop", &|a| a.capture == Capture::Idle);
+        assert_eq!(app.passes.len(), 1, "a refused Continue made no pass");
+        // Once stopped, Continue works and adds a second session to the same pass.
+        let before = logged(&app, id);
+        app.continue_scan(id);
+        pump(&mut app, Duration::from_secs(60), "the continued capture", &|a| a.capture == Capture::Running && a.active_pass == Some(id));
+        pump(&mut app, Duration::from_secs(120), "continued frames", &|a| logged(a, id) >= before + 5);
+        app.stop_scan();
+        pump(&mut app, Duration::from_secs(60), "the continued capture to stop", &|a| a.capture == Capture::Idle);
+        settle_capture(&mut app, id);
+        assert_eq!(app.passes.len(), 1);
+        assert_eq!(capture_of(&app, id).lock().unwrap().record.captures.len(), 2, "one record, two sessions");
+    }
+
+    #[test]
+    fn a_save_then_continue_in_the_same_pass_appends_a_session_and_keeps_every_row() {
+        let dir = temp_dir("save-continue");
+        let mut app = recording_app(&dir);
+        let id = capture_pass(&mut app, ScanConfig { color_texture: false, ..ScanConfig::default() }, 15);
+        let folder = dir.join("Project");
+        app.save_project(folder.clone());
+        wait_for_jobs(&mut app, Duration::from_secs(60));
+        let first = logged(&app, id);
+        assert_eq!(scancraft_io::capture::read_tracking_log(&folder.join("pass-1/tracking.csv")).unwrap().len(), first);
+        continue_pass(&mut app, id, 8);
+        assert_eq!(app.passes.len(), 1, "Continue in the same pass made no second pass");
+        {
+            let capture = capture_of(&app, id);
+            let log = capture.lock().unwrap();
+            assert_eq!(log.record.captures.len(), 2);
+            assert!(log.record.captures[1].continued);
+            assert!(log.rows.len() >= first + 8, "{} rows after the first save's {first}", log.rows.len());
+        }
+        // Saving again: the second session and its rows are in the saved copy.
+        app.save_project(folder.clone());
+        wait_for_jobs(&mut app, Duration::from_secs(60));
+        assert_eq!(scancraft_io::capture::read_tracking_log(&folder.join("pass-1/tracking.csv")).unwrap().len(), logged(&app, id));
+        let file = scancraft_io::project::load_project(&folder).unwrap().0;
+        assert_eq!(file.passes.len(), 1);
+        release(&mut app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn several_passes_with_different_settings_are_kept_apart() {
+        let dir = temp_dir("pass-settings");
+        let mut app = recording_app(&dir);
+        app.next_start = crate::project::PassStart::Moved;
+        let feature = capture_pass(&mut app, ScanConfig { color_texture: false, ..ScanConfig::default() }, 8);
+        let colour = capture_pass(&mut app, ScanConfig { color_texture: true, ..ScanConfig::default() }, 8);
+        app.next_start = crate::project::PassStart::Moved;
+        let marker = capture_pass(
+            &mut app,
+            ScanConfig { turntable_mode: scancraft_driver::TurntableMode::TurntableContinuous, tracking: scancraft_driver::TrackingMode::Marker, color_texture: false, ..ScanConfig::default() },
+            20,
+        );
+        assert_eq!((feature, colour, marker), (1, 2, 3), "one pass per capture");
+        assert_eq!(app.passes.len(), 3);
+        for (id, tracking, color) in [
+            (feature, scancraft_driver::TrackingMode::Feature, false),
+            (colour, scancraft_driver::TrackingMode::Feature, true),
+            (marker, scancraft_driver::TrackingMode::Marker, false),
+        ] {
+            let capture = capture_of(&app, id);
+            let log = capture.lock().unwrap();
+            let cfg = &log.record.captures[0].scan_config;
+            assert_eq!(cfg["tracking"], serde_json::json!(tracking), "pass {id}: {cfg}");
+            assert_eq!(cfg["color_texture"], serde_json::json!(color), "pass {id}: {cfg}");
+            assert!(log.rows.len() >= 5, "pass {id}: {} rows", log.rows.len());
+        }
+        // Each pass has its own raw recording.
+        let root = capture_of(&app, feature).lock().unwrap().record_root.clone().unwrap();
+        for id in [feature, colour, marker] {
+            assert!(root.join(scancraft_io::project::pass_dir(id)).join("raw.bin").is_file(), "pass {id} has no recording");
+        }
+        // Saving and opening keeps the three passes and their settings.
+        let folder = dir.join("Project");
+        app.save_project(folder.clone());
+        wait_for_jobs(&mut app, Duration::from_secs(60));
+        release(&mut app);
+        let mut again = self::app();
+        again.open_project(folder.clone());
+        wait_for_jobs(&mut again, Duration::from_secs(60));
+        assert_eq!(again.passes.len(), 3, "{}", again.status);
+        let second = capture_of(&again, 2);
+        let second = second.lock().unwrap();
+        assert_eq!(second.record.captures[0].scan_config["color_texture"], serde_json::json!(true));
+        drop(second);
+        let third = capture_of(&again, 3);
+        let third = third.lock().unwrap();
+        assert_eq!(third.record.captures[0].scan_config["tracking"], serde_json::json!("Marker"));
+        release(&mut again);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_stream_that_ends_by_itself_ends_the_capture_with_an_error_and_keeps_the_pass() {
+        let dir = temp_dir("device-error");
+        let mut app = app();
+        app.prefs.work_root = Some(dir.join("work"));
+        app.record_simulator = true;
+        app.min_free_to_record = (200 << 20, 100 << 20);
+        let device = scancraft_driver::MockDevice::new(DeviceTransport::Virtual { name: "simulated_scanner_0".into() })
+            .with_motion(scancraft_driver::mock::MockMotion { period_ms: 40, ..Default::default() })
+            .with_frame_limit(15);
+        simulator_device(&mut app, device);
+        app.start_scan();
+        pump(&mut app, Duration::from_secs(60), "the capture to start", &|a| a.capture == Capture::Running && a.active_pass.is_some());
+        let id = app.active_pass.unwrap();
+        // The stream ends by itself (no Stop): the app ends the capture instead of waiting.
+        pump(&mut app, Duration::from_secs(60), "the stream to end", &|a| a.capture == Capture::Idle);
+        settle_capture(&mut app, id);
+        assert!(app.status.starts_with("Capture ended: the scanner stopped sending frames"), "{}", app.status);
+        assert!(app.passes.iter().any(|p| p.id == id), "the pass is kept: {}", app.status);
+        assert!(logged(&app, id) > 0);
+        assert!(capture_of(&app, id).lock().unwrap().record.captures[0].ended_utc.is_some(), "the session has an end time");
+        // A save right after it works and holds every row.
+        let folder = dir.join("Project");
+        app.save_project(folder.clone());
+        wait_for_jobs(&mut app, Duration::from_secs(60));
+        assert_eq!(scancraft_io::capture::read_tracking_log(&folder.join("pass-1/tracking.csv")).unwrap().len(), logged(&app, id));
+        // Another capture can follow on the same connection.
+        app.start_scan();
+        pump(&mut app, Duration::from_secs(60), "a capture after the error", &|a| a.capture == Capture::Running);
+        app.stop_scan();
+        pump(&mut app, Duration::from_secs(60), "the second capture to stop", &|a| a.capture == Capture::Idle);
+        release(&mut app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_tab_close_or_quit_while_scanning_does_not_touch_the_running_capture() {
+        let mut app = app();
+        simulator(&mut app, scancraft_driver::mock::MockMotion { period_ms: 60, ..Default::default() });
+        app.start_scan();
+        pump(&mut app, Duration::from_secs(60), "the capture to start", &|a| a.capture == Capture::Running);
+        // Neither closing the tab nor quitting may kill a streaming worker.
+        app.request_close_tab(0);
+        assert!(app.close_prompt.is_none(), "closing was allowed while scanning");
+        assert_eq!(app.capture, Capture::Running, "closing stopped the capture behind the user's back");
+        assert_eq!(app.tabs_held(), Some("Stop the capture first"));
+        app.save_all_then_quit();
+        assert!(!app.close_window && app.save_all_queue.is_none());
+        assert_eq!(app.capture, Capture::Running);
+        assert_eq!(app.scan_workers.running(app.active_pass.unwrap()), 1, "the running capture's worker is still there");
+        // The normal stop path still ends it.
+        app.stop_scan();
+        pump(&mut app, Duration::from_secs(60), "the stop", &|a| a.capture == Capture::Idle);
+        let t0 = Instant::now();
+        while app.scan_workers.any() && t0.elapsed() < Duration::from_secs(60) {
+            app.poll_device_events();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!app.scan_workers.any());
+        assert_eq!(app.tabs_held(), None);
+    }
+
+    #[test]
+    fn a_pass_that_loses_tracking_and_is_continued_after_a_reconnect_tracks_again() {
+        // The scanner is moved far too fast for the tracker: it reports lost frames. Stopping,
+        // repositioning (the simulator reconnects with a normal motion) and Continue on the same
+        // pass makes a second session that locks onto the pass again.
+        let dir = temp_dir("lost-and-found");
+        // Frames 8-20: the scanner is knocked sideways, which the IMU does not see, so the
+        // tracker refuses those frames; it tracks before and can lock on again after them.
+        let mut app = recording_app_motion(&dir, scancraft_driver::mock::MockMotion { period_ms: 60, disturb_frames: Some((8, 20)), ..Default::default() });
+        app.start_scan();
+        pump(&mut app, Duration::from_secs(60), "the capture to start", &|a| a.capture == Capture::Running && a.active_pass.is_some());
+        let id = app.active_pass.unwrap();
+        pump(&mut app, Duration::from_secs(120), "the knocked frames", &|a| logged(a, id) >= 25);
+        {
+            // Lost where the scanner is knocked, and found again later in the same pass.
+            let c = capture_of(&app, id);
+            let log = c.lock().unwrap();
+            let lost_at = log.rows.iter().position(|r| r.state == "lost").expect("a lost frame where the scanner is knocked");
+            assert!(log.rows[lost_at..].iter().any(|r| r.state == "tracking"), "tracking is found again: {:?}", log.rows.iter().map(|r| r.state.as_str()).collect::<Vec<_>>());
+        }
+        app.stop_scan();
+        pump(&mut app, Duration::from_secs(60), "the stop", &|a| a.capture == Capture::Idle);
+        settle_capture(&mut app, id);
+        let first_session_rows = capture_of(&app, id).lock().unwrap().rows.len();
+        simulator_reconnect(&mut app, scancraft_driver::mock::MockMotion { period_ms: 90, ..Default::default() });
+        app.continue_scan(id);
+        pump(&mut app, Duration::from_secs(60), "the continued capture", &|a| a.capture == Capture::Running && a.active_pass == Some(id));
+        pump(&mut app, Duration::from_secs(120), "the continued capture to track again", &|a| {
+            let capture = capture_of(a, id);
+            let log = capture.lock().unwrap();
+            log.rows.iter().skip(first_session_rows).any(|r| r.state == "tracking")
+        });
+        app.stop_scan();
+        pump(&mut app, Duration::from_secs(60), "the continued capture to stop", &|a| a.capture == Capture::Idle);
+        settle_capture(&mut app, id);
+        {
+            let capture = capture_of(&app, id);
+            let log = capture.lock().unwrap();
+            assert_eq!(log.record.captures.len(), 2);
+            assert!(log.rows.iter().skip(first_session_rows).any(|r| r.segment == 1 && r.state == "tracking"), "the continued session tracks");
+        }
+        assert_eq!(app.passes.len(), 1);
+        assert!(app.passes[0].layer.len() > 0, "the pass kept its points");
+        release(&mut app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }

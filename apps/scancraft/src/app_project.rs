@@ -173,14 +173,26 @@ struct SaveInput {
     mesh: Option<scancraft_core::Mesh>,
     settings: serde_json::Value,
     notes: String,
+    /// The scan workers of this tab: a save waits for a stop's worker, which can log one more
+    /// frame after the stop (`crate::worker::ScanWorkers`).
+    scan_workers: Arc<crate::worker::ScanWorkers>,
 }
 
 impl SaveInput {
-    /// Waits (at most `limit`) until the raw recordings of the passes have been written out: a
-    /// capture that just stopped may still be flushing them. `false` when one is still writing.
+    /// Waits (at most `limit`) until the capture files of the passes are final: the scan workers
+    /// that a stop may have left running one more frame have ended (their frame's row is in the
+    /// tracking log by then), and the raw recordings have been written out. `false` when one is
+    /// still writing.
     fn wait_for_recordings(&self, limit: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now().checked_add(limit).unwrap_or_else(std::time::Instant::now);
+        let mut done = true;
+        for (id, _, _, _, meta, ..) in &self.passes {
+            if meta.capture.is_some() {
+                done &= self.scan_workers.wait(*id, deadline.saturating_duration_since(std::time::Instant::now()));
+            }
+        }
         let stats: Vec<_> = self.passes.iter().filter_map(|p| p.4.capture.as_ref()).filter_map(|c| c.lock().ok().map(|l| l.recording_stats())).flatten().collect();
-        scancraft_driver::recording::wait_finished(&stats, limit)
+        done & scancraft_driver::recording::wait_finished(&stats, deadline.saturating_duration_since(std::time::Instant::now()))
     }
 
     /// The project to write, named `name` (runs in the job: it locks the passes' trackers).
@@ -1293,6 +1305,7 @@ impl ScanCraftApp {
                 "saved_by": crate::capture::app_build(),
             }),
             notes: self.project.notes.clone(),
+            scan_workers: Arc::clone(&self.scan_workers),
         }
     }
 

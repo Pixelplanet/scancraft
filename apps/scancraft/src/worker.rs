@@ -14,6 +14,74 @@ use crate::ai_pack::SharedAiEngine;
 use crate::ai_segment::build_overlay_image;
 use crate::model::{FrameRates, KeyframeInfo, ScanUpdate, SharedTracker};
 
+/// The scan workers the app started, by pass. A Stop ends the capture from the event loop while
+/// the worker can still be processing the frame it had queued (at most one), and that frame's row
+/// reaches the pass's tracking log after the stop's capture files are written. A pass's capture
+/// files are therefore only final once its worker has ended: `wait` holds a save back until then,
+/// and the worker writes the files once more when it ends.
+#[derive(Default)]
+pub struct ScanWorkers {
+    running: Mutex<std::collections::HashMap<u32, usize>>,
+    done: std::sync::Condvar,
+}
+
+impl ScanWorkers {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// A worker of pass `pass` has started.
+    pub fn begin(&self, pass: u32) {
+        let mut map = self.running.lock().unwrap_or_else(|e| e.into_inner());
+        *map.entry(pass).or_insert(0) += 1;
+    }
+
+    /// A worker of pass `pass` has ended (and written its capture files).
+    pub fn end(&self, pass: u32) {
+        let mut map = self.running.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = map.get_mut(&pass) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                map.remove(&pass);
+            }
+        }
+        drop(map);
+        self.done.notify_all();
+    }
+
+    /// How many workers of `pass` are still running (tests wait on this).
+    #[cfg(test)]
+    pub fn running(&self, pass: u32) -> usize {
+        self.running.lock().unwrap_or_else(|e| e.into_inner()).get(&pass).copied().unwrap_or(0)
+    }
+
+    /// Whether any pass still has a worker running (tests wait on this).
+    #[cfg(test)]
+    pub fn any(&self) -> bool {
+        !self.running.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    }
+
+    /// Waits until no worker of `pass` runs, at most `limit`; whether none does.
+    pub fn wait(&self, pass: u32, limit: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now().checked_add(limit).unwrap_or_else(std::time::Instant::now);
+        let mut map = self.running.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if map.get(&pass).copied().unwrap_or(0) == 0 {
+                return true;
+            }
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            let (guard, timeout) = self.done.wait_timeout(map, left).unwrap_or_else(|e| e.into_inner());
+            map = guard;
+            if timeout.timed_out() && map.get(&pass).copied().unwrap_or(0) > 0 {
+                return false;
+            }
+        }
+    }
+}
+
 /// Shared control state for optional non-blocking live SAM 2.1 segmentation during capture.
 pub struct LiveAiState {
     pub enabled: AtomicBool,

@@ -462,6 +462,10 @@ pub enum DeviceEvent {
     ScanStarted(mpsc::Receiver<SensorFrame>, ScanConfig, Box<CaptureStart>),
     ScanFailed(String),
     ScanStopped,
+    /// The pass's scan worker of capture session `segment` has ended (after logging every frame
+    /// it processed). A stop's event can arrive after the next capture started: the session tells
+    /// the two apart.
+    ScanWorkerEnded { pass: u32, segment: usize },
     Paused(bool),
     ParameterFailed(String),
     Disconnected,

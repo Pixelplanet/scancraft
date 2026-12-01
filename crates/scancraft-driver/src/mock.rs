@@ -60,6 +60,9 @@ pub struct MockDevice {
     recording: Option<crate::recording::RecordingTarget>,
     recording_files: Vec<std::path::PathBuf>,
     motion: MockMotion,
+    /// Tests: the frame stream ends by itself after this many frames, as a device error does
+    /// (no Stop, the frame channel just closes).
+    fail_after_frames: Option<u64>,
 }
 
 /// One rendered synthetic multi-object view from [`MockDevice::render_synthetic_frame`].
@@ -654,12 +657,16 @@ pub struct MockMotion {
     pub turntable_step_rad: f32,
     /// Time between frames, ms.
     pub period_ms: u64,
+    /// Tests: in these frames (inclusive) the scanner is knocked 90 mm sideways, which the IMU
+    /// does not see: the tracker must refuse those frames. It returns to its normal path after
+    /// them (the scene is still the same, so it can lock onto it again).
+    pub disturb_frames: Option<(u64, u64)>,
 }
 
 impl Default for MockMotion {
     fn default() -> Self {
         // A manual turntable turned by hand: ~18 degrees a second (a turn in 20 s) at 15 fps.
-        Self { orbit_step_rad: ORBIT_STEP_RAD, turntable_step_rad: 1.2f32.to_radians(), period_ms: 66 }
+        Self { orbit_step_rad: ORBIT_STEP_RAD, turntable_step_rad: 1.2f32.to_radians(), period_ms: 66, disturb_frames: None }
     }
 }
 
@@ -729,12 +736,20 @@ impl MockDevice {
             recording: None,
             recording_files: Vec::new(),
             motion: MockMotion::default(),
+            fail_after_frames: None,
         }
     }
 
     /// The simulator with another motion (tests: faster turntables, other frame rates).
     pub fn with_motion(mut self, motion: MockMotion) -> Self {
         self.motion = motion;
+        self
+    }
+
+    /// Tests: the scan's frame stream ends by itself after `frames` frames, without a Stop (a
+    /// device error, a dropped connection, a wedged stream): the frame channel simply closes.
+    pub fn with_frame_limit(mut self, frames: u64) -> Self {
+        self.fail_after_frames = Some(frames);
         self
     }
 
@@ -839,12 +854,16 @@ impl MockDevice {
     /// turntable from a fixed place, with the turntable turning and a static table around it.
     fn scan_view(config: &ScanConfig, motion: &MockMotion, frame_index: u64) -> (CameraRig, SceneState, bool) {
         let step = frame_index.saturating_sub(1) as f32;
-        if config.turntable_mode == crate::types::TurntableMode::HandheldFreeform {
+        let (mut rig, scene, turntable) = if config.turntable_mode == crate::types::TurntableMode::HandheldFreeform {
             (CameraRig::new(640, 512, step * motion.orbit_step_rad), SceneState::default(), false)
         } else {
             let scene = SceneState { angle: step * motion.turntable_step_rad, static_table: true };
             (CameraRig::looking(640, 512, 0.0, TURNTABLE_ELEVATION_DEG, TURNTABLE_DISTANCE_MM), scene, true)
+        };
+        if motion.disturb_frames.is_some_and(|(a, b)| (a..=b).contains(&frame_index)) {
+            rig.sensor_pose.translation.x += 90.0;
         }
+        (rig, scene, turntable)
     }
 
     /// Ground truth of scan frame `frame_index`: the sensor pose in the frame of what is scanned
@@ -1136,6 +1155,7 @@ impl ScannerDevice for MockDevice {
         paused.store(false, Ordering::SeqCst);
         let config = config.clone();
         let motion = self.motion;
+        let fail_after = self.fail_after_frames;
         let emit_color = config.color_texture || config.tracking == crate::modes::TrackingMode::Color;
         // Recording as a real scanner's driver does it: the wire records of every frame sent,
         // through the non-blocking writer.
@@ -1150,6 +1170,10 @@ impl ScannerDevice for MockDevice {
             while streaming.load(Ordering::Relaxed) {
                 ticker.tick().await;
                 frame_idx += 1;
+                // A device error: the stream ends by itself (the frame channel closes).
+                if fail_after.is_some_and(|n| frame_idx > n) {
+                    break;
+                }
                 // Paused like the POP 4: nothing is sent or recorded, the scene keeps moving.
                 if paused.load(Ordering::Relaxed) {
                     continue;
