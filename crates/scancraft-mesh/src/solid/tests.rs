@@ -2042,3 +2042,47 @@ fn an_empty_halo_on_a_curved_sheet_is_filled_to_its_edge() {
     let worst = fill.iter().map(|p| (p.length() - r).abs()).fold(0f32, f32::max);
     assert!(worst < 0.03, "the fill leaves the sphere by {worst} mm");
 }
+
+/// The replay dump (`SCANCRAFT_SOLID_DUMP`) must carry things exactly: every scan id (also ones
+/// beyond the colour table), and "all scans" markers as `None`, not as scan 0 (which would make
+/// the replay cut only scan 0 of that sticker).
+#[test]
+fn solid_input_dump_keeps_scan_ids_and_scanless_markers() {
+    let dir = std::env::temp_dir().join(format!("scancraft-solid-dump-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let input = vec![
+        SolidPoint { position: Vec3::new(1.0, 2.0, 3.0), normal: Vec3::Z, scan: 5 },
+        SolidPoint { position: Vec3::new(4.0, 5.0, 6.0), normal: Vec3::X, scan: 0 },
+    ];
+    let mk = |id: &str, scan: Option<u8>| Marker {
+        id: id.into(),
+        center: Vec3::new(7.0, 8.0, 9.0),
+        normal: Vec3::Z,
+        scan,
+        source: MarkerSource::List,
+        radius_mm: 1.5,
+        score: 0.0,
+    };
+    let markers = [mk("all", None), mk("five", Some(5))];
+    dump_solid_input(&dir, &input, &markers).expect("dump");
+
+    let csv = std::fs::read_to_string(dir.join("markers.csv")).expect("markers.csv");
+    let lines: Vec<&str> = csv.lines().collect();
+    assert_eq!(lines.len(), 3, "{csv}");
+    assert!(lines[1].starts_with("all,,7,"), "a scanless marker must write an empty field: {}", lines[1]);
+    assert!(lines[2].starts_with("five,S5,"), "{}", lines[2]);
+
+    let ply = std::fs::read(dir.join("input.ply")).expect("input.ply");
+    let end = ply.windows(11).position(|w| w == b"end_header\n").expect("header") + 11;
+    assert!(String::from_utf8_lossy(&ply[..end]).contains("property uchar scan"));
+    // Position 3×f32, normal 3×f32, r,g,b then the scan byte: 28 bytes per vertex.
+    assert_eq!(ply[end + 27], 5);
+    assert_eq!(ply[end + 28 + 27], 0);
+
+    // An unwritable target is an error the caller reports, never a panic: a file is in the way
+    // of the folder the dump would create.
+    let blocker = dir.join("blocker");
+    std::fs::write(&blocker, b"x").expect("blocker file");
+    assert!(dump_solid_input(&blocker.join("dump"), &input, &markers).is_err());
+    std::fs::remove_dir_all(&dir).ok();
+}

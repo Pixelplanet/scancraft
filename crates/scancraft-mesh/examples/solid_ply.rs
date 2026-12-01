@@ -3,13 +3,16 @@
 //! cargo run --release -p scancraft-mesh --example solid_ply -- <in.ply> <out_dir>
 //!
 //! Input: binary little-endian PLY with float x,y,z,nx,ny,nz and optional uchar red,green,blue
-//! (the colour gives the scan id, see `SCAN_COLOURS`). Normals point out of the material.
+//! (without an id property the colour gives the scan id, see `SCAN_COLOURS`). An optional uchar
+//! `scan` property (written by `SCANCRAFT_SOLID_DUMP`) is used instead of the colour when present,
+//! so any scan id round-trips. Normals point out of the material.
 //!
 //! Environment (all optional):
 //! * `SCANCRAFT_MESH_MARKERS`: one or more CSV files separated by `;`, each with a header holding
 //!   marker_id, scan, x, y, z, nx, ny, nz and optionally diameter_mm / disc_diam_mm (scan `S2` =
 //!   scan 2 only, `S2+S3` or empty = all scans). Copies of one sticker are merged.
-//! * `SCAN_COLOURS`: `r,g,b=id;r,g,b=id;...` (default: the three merged Revo scans).
+//! * `SCAN_COLOURS`: `r,g,b=id;r,g,b=id;...` (default: the three merged Revo scans). Only used
+//!   when the PLY has no `scan` property; colours not in the table read as scan 0.
 //! * `SCAN_PRIORITY`: scan ids from the most trusted down, e.g. `1` (default: none).
 //! * `SHARP_SCANS`: scans that get the narrow normal kernel, e.g. `1` (default: none).
 //! * `CELL` (mm, 0.4), `BAND` (mm, 3), `SCREEN` (0.3), `CONF_MEASURED` (1), `CONF_SHARP` (3), `SMOOTH_SHARP` (1),
@@ -92,17 +95,23 @@ fn read_ply(path: &str) -> Vec<SolidPoint> {
     let (ox, oy, oz) = (off("x").unwrap(), off("y").unwrap(), off("z").unwrap());
     let (onx, ony, onz) = (off("nx").expect("normals required"), off("ny").unwrap(), off("nz").unwrap());
     let (or, og, ob) = (off("red"), off("green"), off("blue"));
+    let os = off("scan");
     let colours = scan_colours();
     let f = |b: &[u8], o: usize| f32::from_le_bytes(b[o..o + 4].try_into().unwrap());
     (0..count)
         .map(|i| {
             let b = &data[end + i * stride..end + (i + 1) * stride];
-            let scan = match (or, og, ob) {
-                (Some(r), Some(g), Some(bb)) => {
-                    let c = [b[r], b[g], b[bb]];
-                    colours.iter().find(|e| e.0 == c).map_or(0, |e| e.1)
-                }
-                _ => 0,
+            // The `scan` property (written by `SCANCRAFT_SOLID_DUMP`) is exact; a hand-made PLY
+            // without it falls back to the colour table, which only knows the listed ids.
+            let scan = match os {
+                Some(o) => b[o],
+                None => match (or, og, ob) {
+                    (Some(r), Some(g), Some(bb)) => {
+                        let c = [b[r], b[g], b[bb]];
+                        colours.iter().find(|e| e.0 == c).map_or(0, |e| e.1)
+                    }
+                    _ => 0,
+                },
             };
             SolidPoint {
                 position: Vec3::new(f(b, ox), f(b, oy), f(b, oz)),
@@ -263,11 +272,11 @@ fn main() {
     let t0 = Instant::now();
     let pts = read_ply(input);
     let read_s = t0.elapsed().as_secs_f64();
-    let mut per_scan = [0usize; 8];
+    let mut per_scan: std::collections::BTreeMap<u8, usize> = std::collections::BTreeMap::new();
     for p in &pts {
-        per_scan[(p.scan as usize).min(7)] += 1;
+        *per_scan.entry(p.scan).or_default() += 1;
     }
-    println!("read {} points in {:.2} s, per scan {:?}", pts.len(), read_s, &per_scan[..4]);
+    println!("read {} points in {:.2} s, per scan {:?}", pts.len(), read_s, per_scan);
 
     let markers: Vec<Marker> = std::env::var("SCANCRAFT_MESH_MARKERS")
         .map(|v| v.split(';').filter(|p| !p.trim().is_empty()).flat_map(|p| read_markers(p.trim())).collect())

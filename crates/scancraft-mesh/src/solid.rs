@@ -889,8 +889,70 @@ fn project_to_data(pos: &mut [Vec3], tris: &[[u32; 3]], origin: &[VertexOrigin],
     count
 }
 
+/// Writes the solid's input points and markers to `dir` as `input.ply` and `markers.csv` (the
+/// format of `examples/solid_ply.rs`), so a run of the app can be replayed in about a minute
+/// without the app: set `SCANCRAFT_SOLID_DUMP` to a folder, run Make Solid once, then run
+/// `cargo run --release -p scancraft-mesh --example solid_ply -- <dir>/input.ply <out>` with
+/// `SCANCRAFT_MESH_MARKERS=<dir>/markers.csv`. The dump is a diagnostic only; it does not change
+/// the solid.
+///
+/// The `scan` uchar property carries each point's scan id exactly, so replays of projects with
+/// more passes than the four colour slots below keep their scan identity. A marker with no scan
+/// (`None`: it applies to all scans) gets an empty `scan` field, which `solid_ply` reads back as
+/// `None`, not as scan 0.
+fn dump_solid_input(dir: &std::path::Path, input: &[SolidPoint], markers: &[Marker]) -> std::io::Result<()> {
+    use std::io::Write;
+    std::fs::create_dir_all(dir)?;
+    let mut w = std::io::BufWriter::new(std::fs::File::create(dir.join("input.ply"))?);
+    write!(w, "ply\nformat binary_little_endian 1.0\nelement vertex {}\nproperty float x\nproperty float y\nproperty float z\nproperty float nx\nproperty float ny\nproperty float nz\nproperty uchar red\nproperty uchar green\nproperty uchar blue\nproperty uchar scan\nend_header\n", input.len())?;
+    // Colours for a human looking at the dump; the `scan` property is the authoritative id.
+    let col = |s: u8| match s {
+        1 => [110u8, 160, 230],
+        2 => [90, 200, 110],
+        3 => [240, 150, 60],
+        4 => [200, 90, 200],
+        // Other ids stay distinguishable instead of all black.
+        _ => [40u8.wrapping_add(s.wrapping_mul(53)), 90u8.wrapping_add(s.wrapping_mul(97)), 140u8.wrapping_add(s.wrapping_mul(31))],
+    };
+    for p in input {
+        for x in p.position.to_array().iter().chain(&p.normal.to_array()) {
+            w.write_all(&x.to_le_bytes())?;
+        }
+        w.write_all(&col(p.scan))?;
+        w.write_all(&[p.scan])?;
+    }
+    w.flush()?;
+    drop(w);
+    let mut m = std::io::BufWriter::new(std::fs::File::create(dir.join("markers.csv"))?);
+    writeln!(m, "marker_id,scan,x,y,z,nx,ny,nz,diameter_mm")?;
+    for k in markers {
+        writeln!(
+            m,
+            "{},{},{},{},{},{},{},{},{}",
+            k.id,
+            k.scan.map(|s| format!("S{s}")).unwrap_or_default(),
+            k.center.x,
+            k.center.y,
+            k.center.z,
+            k.normal.x,
+            k.normal.y,
+            k.normal.z,
+            2.0 * k.radius_mm
+        )?;
+    }
+    m.flush()?;
+    Ok(())
+}
+
 /// Builds the solid. `markers`: known marker sites (may be empty).
 pub fn build_solid(input: &[SolidPoint], markers: &[Marker], cfg: &SolidConfig) -> Solid {
+    if let Some(dir) = std::env::var_os("SCANCRAFT_SOLID_DUMP") {
+        // A diagnostic must never take the app's Make Solid result down: report a bad path or a
+        // full disk on stderr and carry on.
+        if let Err(e) = dump_solid_input(std::path::Path::new(&dir), input, markers) {
+            eprintln!("SCANCRAFT_SOLID_DUMP: could not write the input dump to {:?}: {e}", std::path::Path::new(&dir));
+        }
+    }
     let mut rep = SolidReport { input_points: input.len(), markers_listed: markers.len(), ..Default::default() };
     let mut clock = Instant::now();
     let mut lap = |rep: &mut SolidReport, name: &str| {
