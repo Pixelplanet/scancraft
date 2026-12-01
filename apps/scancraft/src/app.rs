@@ -4592,6 +4592,51 @@ mod tests {
         assert!(app.passes[2].layer.len() < total, "the table of Scan 3 is cut: {}", app.status);
     }
 
+    /// A vertical plate (two faces at x = +-0.5, y and z from `z0`, normals sideways): a flat
+    /// table finder has nothing to hold on to, so Plane Cut falls back to the grid.
+    fn vertical_plate(z0: f32) -> Vec<Point3D> {
+        let mut points = Vec::new();
+        for face in [-0.5f32, 0.5] {
+            for a in 0..40 {
+                for b in 0..=40 {
+                    points.push(Point3D::new([face, a as f32 - 20.0, z0 + b as f32]).with_normal([face.signum() * -1.0, 0.0, 0.0]));
+                }
+            }
+        }
+        points
+    }
+
+    /// Without a table the Plane Cut plane starts at the lowest point of the pass it works on,
+    /// not of every pass that is shown (`plane_cut.rs`, the card and the Apply fallback): the
+    /// other, 100 mm lower pass must not push it down to its own grid.
+    #[test]
+    fn plane_cut_without_a_table_starts_at_the_grid_of_the_pass_it_works_on() {
+        let mut app = app();
+        let total = vertical_plate(0.0).len();
+        add_fixed_pass(&mut app, 1, vertical_plate(0.0), Transform::default());
+        add_fixed_pass(&mut app, 2, vertical_plate(100.0), Transform::default());
+        for p in &mut app.passes {
+            p.meta.alignment = AlignState::Unaligned;
+        }
+        app.settings.plane_isolate = false;
+        app.selection = Some(Node::Pass(2));
+        assert_eq!(app.plane_targets(), vec![CleanTarget::Pass(2)]);
+        open_plane_cut(&mut app);
+        let s = app.plane_cut.as_ref().expect("a plane");
+        assert_eq!(s.source, crate::plane_cut::PlaneSource::Grid, "a vertical plate has no table");
+        let (n, d) = s.plane();
+        assert!((n.dot(Vec3::Z) - 1.0).abs() < 1e-3, "{n}");
+        assert!((-d - 100.0).abs() < 0.5, "the card starts at z = {:.1}, not at Scan 2's grid 100", -d);
+        // Apply with no card state (scripts, tests) falls back to the same grid: only the lowest
+        // row of Scan 2 goes; Scan 1, 100 mm lower, is not touched.
+        app.plane_cut = None;
+        app.run_tool(Tool::PlaneCut);
+        finish_job(&mut app);
+        assert_eq!(app.passes[0].layer.len(), total, "{}", app.status);
+        assert!(app.passes[1].layer.len() < total, "the grid-cut row of Scan 2 is removed: {}", app.status);
+        assert!(app.passes[1].layer.len() > total - 4 * 41, "only the bottom row, not all: {}", app.status);
+    }
+
     #[test]
     fn isolate_object_on_unaligned_passes_works_on_one_pass_and_the_note_says_which() {
         let mut app = app();

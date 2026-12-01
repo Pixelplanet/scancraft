@@ -510,7 +510,7 @@ impl ScanCraftApp {
             return false;
         }
         self.plane_cut_started = Some(shown);
-        let grid_z = self.data_bbox().map_or(0.0, |b| b.min.z);
+        let grid_z = targets.iter().map(|(_, c)| c.bbox.min.z).reduce(f32::min).unwrap_or(0.0);
         self.spawn_job("Finding the table", move || JobResult::PlaneCutReady(Box::new(start(targets, grid_z, true))));
         true
     }
@@ -725,7 +725,9 @@ impl ScanCraftApp {
             })
             .collect();
         let shown: Vec<Arc<PointCloud>> = targets.iter().filter_map(|t| self.target_cloud_arc(*t)).collect();
-        let grid_z = self.data_bbox().map_or(0.0, |b| b.min.z);
+        // Without a table the plane starts at the grid: the lowest point of the passes the cut
+        // works on, not of everything shown (a hidden or out-of-scope pass must not set it).
+        let grid_z = shown.iter().map(|c| c.bbox.min.z).reduce(f32::min).unwrap_or(0.0);
         let one = targets.len() == 1;
         self.spawn_undoable("Cutting the plane", "Plane Cut", move || {
             let ((n, d), table, flipped) = match plane {
