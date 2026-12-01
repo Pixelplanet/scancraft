@@ -113,6 +113,14 @@ completion at the sheet's coverage end changed nothing (table above).
 * `SolidReport` input dump for replay (`SCANCRAFT_SOLID_DUMP`, `solid.rs::dump_solid_input`):
   writes `input.ply` + `markers.csv` in `solid_ply`'s format. Diagnostic only, no behaviour change;
   it turns a 4-minute app run into a 70-second replay of the exact same input.
+* `examples/solid_probe.rs`: the free radius of an opening in a solid, through the mesh (the
+  repository had no tool for this: see `docs/reports/2026-11-30-fix-solid-tilt-2.md` §128). On the
+  baseline solid, the bore region above gives crossings at −0.79 and −4.10 mm along the axis and a
+  free radius of **0.00 mm**:
+
+  ```text
+  cargo run --release -p scancraft-mesh --example solid_probe -- solid.ply "39.5,29.7,521.4,0.32,0.48,0.65"
+  ```
 * This report. No change to hole filling, completion or the solve: the measurements above say any
   of them would be a guess, and the brief asks for a change only if it is clearly better on the
   real scans.
