@@ -21,6 +21,14 @@ $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 if (-not $Out) { $Out = Join-Path $repo 'target\dist' }
 if (-not $TargetDir) { $TargetDir = Join-Path $repo 'target\release-dist' }
+# Absolute paths: cargo, Compress-Archive and ISCC each resolve relative paths differently (ISCC
+# against the .iss folder), so a relative -Out such as "dist" broke the installer step on CI.
+function Resolve-Absolute([string]$path) {
+    if (-not [System.IO.Path]::IsPathRooted($path)) { $path = Join-Path (Get-Location).Path $path }
+    return [System.IO.Path]::GetFullPath($path)
+}
+$Out = Resolve-Absolute $Out
+$TargetDir = Resolve-Absolute $TargetDir
 $here = $PSScriptRoot
 
 $version = (Select-String -Path (Join-Path $repo 'Cargo.toml') -Pattern '^version\s*=\s*"([^"]+)"' |
