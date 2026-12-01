@@ -116,9 +116,11 @@ fn main() {
     let scenes: Vec<PathBuf> = scenes.into_iter().filter(|p| p.file_name().is_some_and(|n| filters.iter().any(|f| n.to_string_lossy().contains(f)))).collect();
     let exe = std::env::current_exe().expect("own path");
     let passthrough = RunOptions::from_args(&args).to_args();
+    let asked = args.iter().position(|a| a == "--jobs").and_then(|i| args.get(i + 1)).map(String::as_str).unwrap_or("1");
     let jobs = jobs.min(scenes.len()).max(1);
     if jobs > 1 {
-        println!("note: {jobs} scenes at once (--jobs {jobs}); times (seconds, peak memory) are not comparable to a --jobs 1 run");
+        let how = if asked == "auto" { format!("--jobs auto chose {jobs}") } else { format!("--jobs {asked}") };
+        println!("note: {jobs} scenes at once ({how}); times (seconds, peak memory) are not comparable to a --jobs 1 run");
     }
     let mut results = Vec::new();
     if jobs == 1 {

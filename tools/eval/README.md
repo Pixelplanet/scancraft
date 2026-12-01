@@ -107,17 +107,19 @@ git worktree add ../eval-base <base-commit>
 # 2. Publish only the summary and the small text outputs on a branch of its own (5 MB / 20 MB
 #    commit guard: this is a few hundred KB):
 git checkout -b eval-baseline/<chain>
-mkdir -p "eval-baseline/<sha>"
-cp "$HOME/eval/base-<sha>"/{commit.txt,summary.json,synth_eval.txt,plane_cut.txt,isolation.txt,real_solid.txt,real_align.txt} "eval-baseline/<sha>/" 2>/dev/null
-git add "eval-baseline/<sha>" && git commit -m "eval baseline <sha>" && git push -u origin eval-baseline/<chain>
+mkdir -p eval-baseline
+cp "$HOME/eval/base-<sha>"/{commit.txt,summary.json,synth_eval.txt,plane_cut.txt,isolation.txt,real_solid.txt,real_align.txt} eval-baseline/ 2>/dev/null
+git add eval-baseline && git commit -m "eval baseline <base-commit>" && git push -u origin eval-baseline/<chain>
 
 # 3. In the build/review step, read it instead of re-running the base:
 git fetch origin eval-baseline/<chain>
-git show "FETCH_HEAD:eval-baseline/<sha>/summary.json" > "$HOME/eval/base.json"
+git show FETCH_HEAD:eval-baseline/summary.json > "$HOME/eval/base.json"
 tools/eval/compare.py "$HOME/eval/base.json" "$HOME/eval/build/summary.json"
 ```
 
-A baseline is not replaced: a new chain (or a base that moved) gets a new branch/folder.
+One branch per chain, so `eval-baseline/summary.json` is that chain's baseline; `commit.txt` beside
+it names the commit the numbers came from. A baseline is not replaced: a new chain (or a base that
+moved) gets a new branch.
 
 ## The lean way to iterate
 
