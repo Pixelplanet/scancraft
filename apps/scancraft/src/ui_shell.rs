@@ -101,33 +101,21 @@ pub fn app_bar(app: &mut ScanCraftApp, root: &mut egui::Ui) {
         });
         x += 26.0;
         kit::app_bar_separator(ui.painter(), r, x);
-        // The project tabs, as SolidCraft's document tabs: name, a dot while it has unsaved
-        // changes, a close button; the pills on the right limit how wide they may get.
-        project_tabs(app, ui, r, x + 10.0, r.right() - 325.0);
-        // AI Pack status pill (opens the consent / download / local-folder setup dialog).
-        let (ai_dot, ai_text) = if app.ai_status.ready {
-            (t.agent_ok, "AI Ready")
-        } else {
-            (t.text_dim, "AI Pack")
-        };
-        let ai_pill = kit::app_bar_pill(ui, r.right() - 225.0, r, ai_dot, ai_text)
-            .on_hover_text(format!("SAM 2.1 + DirectML AI Pack: {}", app.ai_status.provider_summary));
-        if ai_pill.clicked() {
-            app.refresh_ai_status();
-            app.ai_pack_modal = true;
-        }
-        // Connection pill at the right.
+        // Connection pill at the right, with a widget id of its own: two pills once shared one,
+        // and a click on the scanner pill opened the removed AI pill's dialog. The project tabs
+        // fill the room left of it.
         let (dot, text) = match &app.connection {
             Some(c) => (t.agent_ok, format!("{} connected", c.short_name())),
             None if app.connecting => (t.agent_busy, "Connecting…".to_string()),
             None => (t.text_dim, "No scanner".to_string()),
         };
-        crate::ui_history::timeline(app, ui.ctx(), history_anchor);
-        let pill = kit::app_bar_pill(ui, r.right() - 10.0, r, dot, &text);
+        let pill = ui.push_id("connection_pill", |ui| kit::app_bar_pill(ui, r.right() - 10.0, r, dot, &text)).inner;
         let pill = match &app.connection {
             Some(c) => pill.on_hover_text(format!("{} · {}\nSerial {}\nFirmware {}", c.info.model, c.info.active_transport.description(), c.info.serial_number, c.info.firmware_version)),
             None => pill.on_hover_text("Open the Connect tab to find a scanner"),
         };
+        project_tabs(app, ui, r, x + 10.0, pill.rect.left() - 12.0);
+        crate::ui_history::timeline(app, ui.ctx(), history_anchor);
         if pill.clicked() {
             app.stage = Stage::Connect;
             app.tool = None;
@@ -714,13 +702,27 @@ fn ribbon_groups(app: &ScanCraftApp) -> Vec<RibbonGroup<'static>> {
                         pressed(Tool::IsolateObject),
                         "Keep the object: the table, marker blocks and loose fragments go. Click a cluster to keep it, Shift+click to leave one out",
                     ),
+                    // Always visible and clickable: without the AI models it opens the install
+                    // dialog instead of doing nothing (the tool card offers it too).
                     rb(
                         "ai_segment",
                         "filter",
                         "AI Segment",
-                        app.tool_blocked(Tool::AiSegment).filter(|_| !pressed(Tool::AiSegment)),
+                        if app.ai_status.ready {
+                            app.tool_blocked(Tool::AiSegment).filter(|_| !pressed(Tool::AiSegment))
+                        } else if app.busy.is_some() {
+                            Some("Another operation is running")
+                        } else if app.capture != Capture::Idle {
+                            Some("Stop the capture first")
+                        } else {
+                            None
+                        },
                         pressed(Tool::AiSegment),
-                        "Click an RGB keyframe to segment the object across all keyframes with SAM 2.1",
+                        if app.ai_status.ready {
+                            "Click an RGB keyframe to pick the object to keep across all keyframes with SAM 2.1"
+                        } else {
+                            crate::ai_pack::INSTALL_TOOLTIP
+                        },
                     ),
                     rb("outliers", "filter", "Outliers", app.tool_blocked(Tool::Outliers), pressed(Tool::Outliers), "Delete points far from their neighbours (Merge's statistical outlier test)"),
                     rb("strays", "section", "Remove Strays", app.tool_blocked(Tool::Strays).filter(|_| !pressed(Tool::Strays)), pressed(Tool::Strays), "Delete the laser-line strays just behind the surface, on each shown pass"),
