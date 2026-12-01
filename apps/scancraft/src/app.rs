@@ -492,6 +492,9 @@ pub struct ScanCraftApp {
     pub plane_cut: Option<crate::plane_cut::PlaneCutState>,
     /// The shown targets the last "Finding the table" job was started for.
     pub plane_cut_started: Option<Vec<CleanTarget>>,
+    /// What the last restore showed for want of anything shown (the merged model, or these
+    /// passes), so that a Redo which brings a mesh back hides it again.
+    revealed_by_undo: (bool, Vec<u32>),
     /// The open Clean tool's removal preview (or, with no tool open, what the automatic object
     /// isolation leaves out), the newest computed; see `crate::removal`.
     pub proposal: Option<Arc<crate::removal::Proposal>>,
@@ -679,6 +682,7 @@ impl ScanCraftApp {
             object_picking: None,
             plane_cut: None,
             plane_cut_started: None,
+            revealed_by_undo: (false, Vec::new()),
             proposal: None,
             proposal_job: None,
             proposal_failed: None,
@@ -1903,6 +1907,7 @@ impl ScanCraftApp {
             m.layer.visible = merged_visible;
             m
         });
+        let mesh_appears = self.mesh.is_none() && s.mesh.is_some();
         let mesh_visible = self.mesh.as_ref().is_none_or(|m| m.visible);
         self.mesh = s.mesh.map(|mut m| {
             m.visible = mesh_visible;
@@ -1929,6 +1934,18 @@ impl ScanCraftApp {
                 ScanPass { id: p.id, name: p.name, layer, frames: p.frames, tracker: p.tracker, keyframes: p.keyframes, meta: p.meta, tinted: None, mask: p.mask, surface: p.surface, edit: p.edit, rgb_keyframes: p.rgb_keyframes, markers: p.markers }
             })
             .collect();
+        // A mesh coming back (Redo) hides again what the undo had to show for want of anything else.
+        if mesh_appears {
+            let (merged, passes) = std::mem::take(&mut self.revealed_by_undo);
+            if merged {
+                if let Some(m) = &mut self.merged {
+                    m.layer.visible = false;
+                }
+            }
+            for p in self.passes.iter_mut().filter(|p| passes.contains(&p.id)) {
+                p.layer.visible = false;
+            }
+        }
         // The project changed (for unsaved-changes tracking), though no layer is new.
         let _ = self.generation();
         match self.selection {
@@ -1949,14 +1966,17 @@ impl ScanCraftApp {
     /// the passes when the mesh appeared), the merged model comes back, or the passes without one.
     fn show_something(&mut self) {
         let shown = self.mesh.as_ref().is_some_and(|m| m.visible) || self.merged.as_ref().is_some_and(|m| m.layer.visible) || self.passes.iter().any(|p| p.layer.visible);
+        self.revealed_by_undo = (false, Vec::new());
         if shown {
             return;
         }
         if let Some(m) = &mut self.merged {
             m.layer.visible = true;
+            self.revealed_by_undo.0 = true;
         } else {
             for p in &mut self.passes {
                 p.layer.visible = true;
+                self.revealed_by_undo.1.push(p.id);
             }
         }
     }
@@ -2366,6 +2386,13 @@ impl ScanCraftApp {
             self.set_export_format(ExportFormat::StlMesh);
             if self.tool.is_some_and(|t| matches!(t, Tool::Export(_))) {
                 self.tool = Some(Tool::Export(ExportFormat::StlMesh));
+            }
+        }
+        if !self.settings.export_format_chosen && self.settings.export_format.needs_mesh() && self.mesh.is_none() {
+            // The automatic switch to a mesh format is undone when the mesh is gone.
+            self.set_export_format(ExportFormat::PlyCloud);
+            if self.tool.is_some_and(|t| matches!(t, Tool::Export(_))) {
+                self.tool = Some(Tool::Export(ExportFormat::PlyCloud));
             }
         }
         if !self.settings.export_path_chosen {
@@ -3012,7 +3039,7 @@ impl ScanCraftApp {
                     let planned = scancraft_mesh::HoleFiller::find_holes(&mesh).iter().enumerate().filter(|(i, h)| !(keep_largest && *i == 0) && h.perimeter_mm <= max_mm).count();
                     let report = filler.fill(&mut mesh);
                     if report.filled == 0 {
-                        return JobResult::NoChange(if planned == 0 { "No hole small enough to fill: raise the maximum size".into() } else { format!("None of the {planned} holes could be patched") });
+                        return JobResult::NoChange(if planned == 0 { "No hole small enough to fill: raise the maximum size".into() } else { if planned == 1 { "The hole could not be patched".to_string() } else { format!("None of the {planned} holes could be patched") } });
                     }
                     mesh.recompute_normals();
                     let analysis = Mesher::analyze(&mesh);
@@ -3643,6 +3670,8 @@ mod tests {
         app.undo();
         assert!(app.mesh.is_none());
         assert!(app.merged.as_ref().unwrap().layer.visible, "nothing else is shown, so the merged model is");
+        app.redo();
+        assert!(app.mesh.is_some() && !app.merged.as_ref().unwrap().layer.visible, "redo shows the mesh alone again");
     }
 
     #[test]
@@ -3668,6 +3697,14 @@ mod tests {
         // A point format picked on purpose stays.
         let mut app = with_results();
         app.open_tool(Tool::Export(ExportFormat::PlyCloud));
+        app.refresh_export_defaults();
+        assert_eq!(app.settings.export_format, ExportFormat::PlyCloud);
+
+        // The mesh goes away (Undo): the automatic switch goes back too.
+        let mut app = with_results();
+        app.refresh_export_defaults();
+        assert_eq!(app.settings.export_format, ExportFormat::StlMesh);
+        app.mesh = None;
         app.refresh_export_defaults();
         assert_eq!(app.settings.export_format, ExportFormat::PlyCloud);
 
@@ -3732,8 +3769,7 @@ mod tests {
 
     #[test]
     fn the_window_title_names_the_version() {
-        assert_eq!(crate::capture::window_title(), format!("ScanCraft {}", env!("CARGO_PKG_VERSION")));
-        assert_eq!(env!("CARGO_PKG_VERSION"), "0.3.0");
+        assert_eq!(crate::ui_shell::window_title(), format!("ScanCraft {}", env!("CARGO_PKG_VERSION")));
     }
 
     #[test]
@@ -3998,7 +4034,7 @@ mod tests {
         assert_eq!(app.clean_targets().len(), 3);
         app.selection = Some(Node::Pass(3));
         assert_eq!(app.plane_targets(), vec![CleanTarget::Pass(3)]);
-        assert!(app.plane_scope_note().is_some_and(|n| n.contains("Scan 3")), "{:?}", app.plane_scope_note());
+        assert!(app.plane_scope_note("Plane Cut").is_some_and(|n| n.contains("Scan 3")), "{:?}", app.plane_scope_note("Plane Cut"));
         app.open_tool(Tool::PlaneCut);
         finish_job(&mut app);
         let state = app.plane_cut.as_ref().expect("a plane");
@@ -4009,7 +4045,7 @@ mod tests {
             p.meta.alignment = AlignState::aligned(AlignMethod::Auto, None);
         }
         assert_eq!(app.plane_targets().len(), 3);
-        assert!(app.plane_scope_note().is_none());
+        assert!(app.plane_scope_note("Plane Cut").is_none());
         // Back in different frames: Apply deletes from Scan 3 only.
         for p in &mut app.passes {
             p.meta.alignment = AlignState::Unaligned;
@@ -4022,6 +4058,27 @@ mod tests {
         assert_eq!(app.passes[0].layer.len(), total, "{}", app.status);
         assert_eq!(app.passes[1].layer.len(), total);
         assert!(app.passes[2].layer.len() < total, "the table of Scan 3 is cut: {}", app.status);
+    }
+
+    #[test]
+    fn isolate_object_on_unaligned_passes_works_on_one_pass_and_the_note_says_which() {
+        let mut app = app();
+        for id in 1..=3 {
+            add_fixed_pass(&mut app, id, table_and_block(), Transform::default());
+        }
+        for p in &mut app.passes {
+            p.meta.alignment = AlignState::Unaligned;
+        }
+        app.selection = None;
+        let n = app.plane_scope_note("Isolate Object").expect("a note");
+        assert!(n.contains("Isolate Object works on") && n.contains("first shown pass") && !n.contains("the selected pass"), "{n}");
+        app.selection = Some(Node::Pass(2));
+        let n = app.plane_scope_note("Isolate Object").expect("a note");
+        assert!(n.contains("Scan 2") && n.contains("the selected pass"), "{n}");
+        assert_eq!(app.isolate_targets(), vec![CleanTarget::Pass(2)]);
+        assert!(app.isolate_blocked().is_none());
+        app.open_tool(Tool::IsolateObject);
+        assert!(app.object_picking.is_some(), "picking starts on the selected pass");
     }
 
     #[test]

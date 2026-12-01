@@ -1088,6 +1088,9 @@ fn isolate_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     let source = app.working_source();
     let Some(o) = &app.object_picking else { return };
     kit::row(ui, "Input", |ui| kit::value_field(ui, &format!("{source} · {} points", thousands(o.input.len())), true));
+    if let Some(note) = app.plane_scope_note("Isolate Object") {
+        kit::status_line(ui, &note, t.warning);
+    }
     let (object, table) = match &o.result {
         Some((seg, _)) => (
             format!("{} points · deletes {}", thousands(seg.count(scancraft_fusion::SegmentLabel::Object)), thousands(o.input.len() - seg.count(scancraft_fusion::SegmentLabel::Object))),
@@ -1133,7 +1136,7 @@ fn plane_cut_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     let scope_names = scope.iter().map(|t| app.target_name(*t)).collect::<Vec<_>>().join(", ");
     let input = format!("{} · {} points", if scope.len() > 3 { format!("{} passes", scope.len()) } else { scope_names }, thousands(scope_points));
     kit::row(ui, "Input", |ui| kit::value_field(ui, &input, true));
-    if let Some(note) = app.plane_scope_note() {
+    if let Some(note) = app.plane_scope_note("Plane Cut") {
         kit::status_line(ui, &note, t.warning);
     }
     let busy = app.busy.is_some();

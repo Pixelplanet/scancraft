@@ -520,15 +520,24 @@ impl ScanCraftApp {
     /// frame, e.g. freshly imported scans) have no common table, so the tool works on one of
     /// them: the selected pass when it is shown, else the first shown.
     pub fn plane_targets(&self) -> Vec<CleanTarget> {
+        self.plane_scope().0
+    }
+
+    /// The targets of [`plane_targets`](Self::plane_targets) and whether a single one was chosen
+    /// because it is the selected pass (false: the first shown, nothing usable was selected).
+    fn plane_scope(&self) -> (Vec<CleanTarget>, bool) {
         let shown = self.clean_targets();
         if shown.len() <= 1 || self.shown_in_one_frame(&shown) {
-            return shown;
+            return (shown, false);
         }
         let selected = match self.selection {
             Some(Node::Pass(id)) | Some(Node::Frame(id, _)) => Some(CleanTarget::Pass(id)),
             _ => None,
         };
-        selected.filter(|t| shown.contains(t)).or_else(|| shown.first().copied()).into_iter().collect()
+        match selected.filter(|t| shown.contains(t)) {
+            Some(t) => (vec![t], true),
+            None => (shown.first().copied().into_iter().collect(), false),
+        }
     }
 
     /// Whether the shown targets are all in the project frame (the merged model always is).
@@ -539,13 +548,16 @@ impl ScanCraftApp {
         })
     }
 
-    /// The card's line when Plane Cut works on fewer passes than are shown: which one and why.
-    pub fn plane_scope_note(&self) -> Option<String> {
+    /// The card's line when `tool` ("Plane Cut", "Isolate Object") works on fewer passes than are
+    /// shown: which one and why.
+    pub fn plane_scope_note(&self, tool: &str) -> Option<String> {
         let shown = self.clean_targets();
-        let scope = self.plane_targets();
+        let (scope, selected) = self.plane_scope();
         (scope.len() < shown.len()).then(|| {
             let name = scope.first().map(|t| self.target_name(*t)).unwrap_or_default();
-            format!("Plane Cut works on {name}, the selected pass: the shown passes are not aligned to each other, so they have no common table. Select another pass to cut it.")
+            let which = if selected { "the selected pass" } else { "the first shown pass" };
+            let hint = if selected { "Select another pass to use it." } else { "Select a pass to use it." };
+            format!("{tool} works on {name}, {which}: the shown passes are not aligned to each other, so they have no common frame. {hint}")
         })
     }
 

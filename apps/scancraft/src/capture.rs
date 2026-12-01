@@ -33,11 +33,6 @@ pub fn app_build() -> AppBuild {
     }
 }
 
-/// "ScanCraft 0.3.0", the window title and the status bar.
-pub fn window_title() -> String {
-    format!("ScanCraft {}", env!("CARGO_PKG_VERSION"))
-}
-
 /// `0.3.0 (abc1234)`, for the interface.
 pub fn version_label() -> String {
     let b = app_build();
