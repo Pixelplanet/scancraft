@@ -302,6 +302,31 @@ impl Script {
                 }
             }
             "closetool" => app.close_tool(),
+            // Fill Holes: toggle the nth hole as listed (1 = the largest), or choose all / none.
+            "hole" => {
+                if let Ok(n) = arg.parse::<usize>() {
+                    app.refresh_holes();
+                    app.toggle_hole(n.saturating_sub(1));
+                }
+            }
+            "holeall" => app.fill_all_holes(),
+            "holekeep" => app.keep_all_holes(),
+            // Make Solid: mark a place to keep open, "x,y,z[,radius]" in the project frame (as a
+            // click there with the card's Keep open tool).
+            "keepopen" => {
+                let v: Vec<f32> = arg.split(',').filter_map(|n| n.trim().parse().ok()).collect();
+                if v.len() >= 3 {
+                    let c = glam::Vec3::new(v[0], v[1], v[2]);
+                    if app.solid_picking.is_none() {
+                        app.start_solid_picking();
+                    }
+                    let site = app.solid_picking.as_ref().and_then(|p| scancraft_mesh::solid::keep_open_site(&p.points, c, v.get(3).copied().unwrap_or(0.0)));
+                    match site {
+                        Some(site) => app.solid_keep.push(crate::model::SolidKeepSite { centre: site.centre.to_array(), normal: site.normal.to_array(), radius_mm: site.radius_mm }),
+                        None => eprintln!("auto: no points near {c:?}"),
+                    }
+                }
+            }
             "toolapply" => {
                 if let Some(t) = app.tool {
                     app.run_tool(t);

@@ -165,23 +165,32 @@ pub fn free_radius_mm(points: &[(Vec3, Vec3)], centre: Vec3, normal: Vec3, slab_
 
 /// A kept-open site from a click at `centre` (on the surface, project frame) on a cloud of
 /// oriented points: the sheet's normal round it (mean of the normals of the points within
-/// 2.5 mm) and the opening's radius in mm — `radius_mm` as given, or when 0 the free radius of
+/// 3.5 mm, which for a hole's middle is the rim of the face clicked, as the wall behind is
+/// further away) and the opening's radius in mm — `radius_mm` as given, or when 0 the free radius of
 /// the scanned gap round the centre, kept to 1–12 mm (2.5 when the points there show no gap).
 /// `None` when no point lies within 6 mm of the centre.
 pub fn keep_open_site(points: &[(Vec3, Vec3)], centre: Vec3, radius_mm: f32) -> Option<KeepOpenSite> {
     let mut sum = Vec3::ZERO;
     let mut near = 0usize;
+    let mut nearest: Option<(f32, Vec3)> = None;
     for (p, n) in points {
         let d = (*p - centre).length();
-        if d <= 2.5 {
+        if d <= 3.5 {
             sum += *n;
         }
-        near += usize::from(d <= 6.0);
+        if d <= 6.0 {
+            near += 1;
+            if nearest.is_none_or(|(d0, _)| d < d0) {
+                nearest = Some((d, *n));
+            }
+        }
     }
     if near == 0 {
         return None;
     }
-    let normal = if sum.length() > 1e-3 { sum.normalize() } else { Vec3::Z };
+    // The sheet's normal; where the centre is too far into a gap for a local mean, the nearest
+    // point's own normal.
+    let normal = if sum.length() > 1e-3 { sum.normalize() } else { nearest.map(|(_, n)| n.normalize_or_zero()).unwrap_or(Vec3::ZERO) };
     if normal == Vec3::ZERO {
         return None;
     }

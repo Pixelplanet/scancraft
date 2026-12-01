@@ -57,7 +57,66 @@ them ("Opening 1 · 2.6 mm radius") with Remove buttons, and they are saved with
 
 ## Measurements
 
-(to be filled: synthetic plus the real Revo scans)
+### Synthetic (mesh crate tests)
+
+* `a_kept_site_cuts_a_round_opening_through_the_wall`: a 5 mm hole through a 3 mm wall on a 0.6 mm
+  grid, both faces and sides, the bore wall not scanned. Without a site the solve closes it
+  (genus 0, watertight). With a kept site (centre on the face, radius 2.5 mm) the solid is
+  watertight, manifold, 1 component, genus 1 (one handle more), the opening 5.22 mm and 5.22 mm
+  across (target 5.0), no self-intersections or folds; 2 783 nodes cut, 0 fill points skipped.
+* `kept_sites_that_are_unusable_change_nothing`: a site with no normal, no radius or a NaN centre
+  is ignored and the solid is the same mesh.
+* `free_radius_reads_a_holes_radius_from_its_points`: clicks within 1 mm of the middle read the
+  hole's radius (2.5 ± 0.7) with the points on both faces; over solid plate a point spacing;
+  far from the sheet nothing.
+* `only_the_chosen_holes_are_filled` (holes.rs): 3 holes, only the chosen one is patched, the other
+  two keep their perimeters; nothing chosen adds no triangles; an index past the end is ignored.
+
+App tests (headless, synthetic scenes): `fill_holes_closes_only_the_holes_chosen_in_the_view`,
+`keeping_every_hole_fills_nothing`, `the_size_limit_is_the_starting_choice_until_a_hole_is_picked`,
+`make_solid_keeps_the_places_marked_open` (a 5 mm dark hole through a 3 mm plate: closed without a
+mark, 5 mm across and watertight with one, radius estimated 2.5 mm, status "1 place kept open"),
+`kept_open_places_survive_save_and_reopen`, `a_project_saved_before_kept_open_places_opens_with_none`.
+
+### Real scans (revo-shell-v1, app path and exact replay)
+
+Test data `tools/testdata/fetch.sh --dest $HOME/testdata`; the app e2e
+(`make_solid_of_the_revo_scans_end_to_end`, app defaults, cell 0.4 mm) with
+`SCANCRAFT_SOLID_DUMP` writes the exact Make Solid input (`input.ply` 812 695 points,
+`markers.csv`), and `examples/solid_ply` replays it (the report of `2026-12-01-solid-holes.md`
+shows the replay is exact). Numbers below are from the replay of that one dump, so the two rows
+differ only by the kept site.
+
+| run (this branch, commit `COMMIT`) | genus | components | watertight | vertices | triangles | holes / fill pts | free radius at the hole (solid_probe) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| no kept site | **10** | 1 | yes | 1 311 901 | 2 623 838 | 134 / 8 679 | **0.00 mm** (crossings −0.92, −5.36 mm) |
+| kept site, radius 2.6 mm | **11** | 1 | yes | 1 312 042 | 2 624 124 | 134 / 8 606 (73 skipped) | **2.50 mm** (axis crossings −4.66, −5.17 mm: through the wall) |
+
+* Kept-site run: manifold, self-intersections 48 → 0, folded edges 115 → 0 (baseline 122 → 0), so
+  no defect was added; `keep_open_cut_nodes` 3 000.
+* The no-site replay reproduces the baseline of `2026-12-01-solid-holes.md` exactly (1 311 901
+  vertices, 2 623 838 triangles, genus 10, 134 holes / 8 679 fill points), and comparing the same
+  dump replayed by a `dev` (`e4224aa`) build of `solid_ply` with this branch's build leaves every
+  one of the 735 report values equal except the config text (the new `keep_open: []` field) and
+  the timings: a build without kept sites is unchanged. The code path is unchanged when
+  `keep_open` is empty and the two new report keys are only written when nonzero.
+* Site and normal: centre (39.5, 29.7, 521.4) from the solid-holes report; the sheet normal is the
+  mean of the points within 3.5 mm, (0.287, 0.739, 0.610) — the scans agree on it within the tab.
+* Free radius with the site's radius estimated from the points instead: the merged scans show a gap
+  of 1.69 mm radius at that centre (S3 has points 1.7 mm from it), so the automatic radius is
+  1.69 mm and `solid_probe` reads 1.50 mm free. The user sets the card's Opening radius (2.6 mm
+  here) when the scan's gap is smaller than the hole really is.
+* With the automatic radius (1.70 mm, sheet normal (0.287, 0.739, 0.610), the fixed estimator):
+  genus 11, 1 component, watertight, manifold, 1 312 126 vertices / 2 624 292 triangles, defects
+  49 -> 0 / 119 -> 0, probe 1.50 mm.
+* The app e2e with `SCANCRAFT_KEEP_OPEN=39.5,29.7,521.4` passed end to end: watertight,
+  1 component, genus 11, 1 312 116 vertices / 2 624 272 triangles, probe 1.50 mm (it ran with the
+  2.5 mm normal neighbourhood, before it was widened to 3.5 mm, hence the slightly different
+  numbers from the replay above).
+* Dev comparison: see the bullet on the no-site replay. Command used for the baseline build:
+  `git worktree add /tmp/devbase e4224aa && CARGO_TARGET_DIR=/tmp/target-dev cargo build
+  --release -p scancraft-mesh --example solid_ply` in the worktree, then `solid_ply` on the same
+  `input.ply` with the same `SCANCRAFT_MESH_MARKERS`.
 
 ## How to rerun
 
@@ -82,4 +141,14 @@ SCANCRAFT_ALIGN_DATA=$HOME/testdata/revo-shell-v1/list.txt SCANCRAFT_SOLID_OUT=$
 
 ## Open problems
 
-(to be filled)
+* The Fill Holes "brush" is a click-to-toggle selection (outline or row), not a painted mask.
+  Holes are not labelled in the view beyond the size of the 24 largest; the card lists all.
+* Make Solid's cut is symmetric along the site's normal (wall + 1.5 mm each way); a neighbouring
+  wall within that reach and the opening's radius would be cut too. Not seen on the test scenes.
+* The radius estimated from the points is the *visible* gap in the merged scans: at the bracket
+  hole S3 has points 1.7 mm from the centre, so the estimate is 1.7 mm although the screw hole is
+  ~2.6 mm. The card's Opening radius overrides it.
+* Kept sites live in the project frame; cleaning, re-aligning or moving the project afterwards
+  does not move them.
+* Not opened in a window (no display in the sandbox): the card layout, the rings and the hole
+  outlines are checked only by the app's headless tests and by compiling the viewport code.

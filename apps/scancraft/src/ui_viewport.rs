@@ -522,29 +522,42 @@ fn datum_picks(app: &mut ScanCraftApp, ui: &egui::Ui, response: &egui::Response,
 
 /// Fill Holes in the main view: a click on a hole's outline fills it or keeps it open (the
 /// hole picker). The nearest outline vertex within the click radius, front-most first.
-fn fill_hole_picks(app: &mut ScanCraftApp, _ui: &egui::Ui, response: &egui::Response, view: Rect) {
-    if !response.clicked() || app.busy.is_some() {
-        return;
-    }
-    let Some(pos) = response.interact_pointer_pos() else { return };
+fn fill_hole_picks(app: &mut ScanCraftApp, ui: &egui::Ui, response: &egui::Response, view: Rect) {
     let vp = app.camera.view_projection();
-    let hit = {
-        let (Some(h), Some(mesh)) = (app.holes.as_ref(), app.mesh.as_ref()) else { return };
-        let mut best: Option<(f32, usize)> = None;
-        for (i, hole) in h.holes.iter().enumerate() {
-            for &v in &hole.vertices {
-                let Some(p) = mesh.mesh.vertices.get(v as usize).map(|q| glam::Vec3::from(q.position)) else { continue };
-                if let Some((s, d)) = project(&vp, view, p) {
-                    if s.distance(pos) <= 6.0 && best.is_none_or(|(d0, _)| d < d0) {
-                        best = Some((d, i));
+    if response.clicked() && app.busy.is_none() {
+        if let Some(pos) = response.interact_pointer_pos() {
+            let hit = {
+                let (Some(h), Some(mesh)) = (app.holes.as_ref(), app.mesh.as_ref()) else { return };
+                let mut best: Option<(f32, usize)> = None;
+                for (i, hole) in h.holes.iter().enumerate() {
+                    for &v in &hole.vertices {
+                        let Some(p) = mesh.mesh.vertices.get(v as usize).map(|q| glam::Vec3::from(q.position)) else { continue };
+                        if let Some((s, d)) = project(&vp, view, p) {
+                            if s.distance(pos) <= 6.0 && best.is_none_or(|(d0, _)| d < d0) {
+                                best = Some((d, i));
+                            }
+                        }
                     }
                 }
+                best.map(|(_, i)| i)
+            };
+            if let Some(i) = hit {
+                app.toggle_hole(i);
             }
         }
-        best.map(|(_, i)| i)
-    };
-    if let Some(i) = hit {
-        app.toggle_hole(i);
+    }
+    // The largest holes carry their size, so a label in the card can be found in the view.
+    let Some(h) = app.holes.as_ref() else { return };
+    let t = Tokens::get();
+    let painter = ui.painter();
+    let fill = t.warning;
+    let open = t.text_dim;
+    for (i, hole) in h.holes.iter().enumerate().take(24) {
+        let Some((s, _)) = project(&vp, view, glam::Vec3::from_array(hole.centroid)) else { continue };
+        if !view.contains(s) {
+            continue;
+        }
+        painter.text(s, egui::Align2::CENTER_CENTER, format!("{:.0} mm rim", hole.perimeter_mm), egui::FontId::proportional(11.0), if h.fills(i) { fill } else { open });
     }
 }
 
