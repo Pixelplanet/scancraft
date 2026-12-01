@@ -2078,5 +2078,11 @@ fn solid_input_dump_keeps_scan_ids_and_scanless_markers() {
     // Position 3×f32, normal 3×f32, r,g,b then the scan byte: 28 bytes per vertex.
     assert_eq!(ply[end + 27], 5);
     assert_eq!(ply[end + 28 + 27], 0);
+
+    // An unwritable target is an error the caller reports, never a panic: a file is in the way
+    // of the folder the dump would create.
+    let blocker = dir.join("blocker");
+    std::fs::write(&blocker, b"x").expect("blocker file");
+    assert!(dump_solid_input(&blocker.join("dump"), &input, &markers).is_err());
     std::fs::remove_dir_all(&dir).ok();
 }
