@@ -12,7 +12,7 @@
 use rayon::prelude::*;
 use scancraft_core::Transform;
 
-use crate::global::{align_robust, Ambiguity, RobustAlignment, RobustConfig};
+use crate::global::{align_robust, Ambiguity, Consistency, RobustAlignment, RobustConfig};
 use crate::quality::QualityConfig;
 use crate::{compose, evaluate, probe, Agreement, AlignError, PassCloud, Quality, Verdict};
 
@@ -83,6 +83,8 @@ pub struct GraphEdge {
     pub score: f32,
     /// Best result against the closest one found the other way round.
     pub agreement: Option<Agreement>,
+    /// How the direction check was decided ([`Consistency`]).
+    pub consistency: Consistency,
     pub consistent: bool,
     /// Another placement of the pair that explains the data nearly as well as this one
     /// ([`RobustAlignment::ambiguity`]); the edge is then a guess between them.
@@ -104,6 +106,7 @@ impl GraphEdge {
                 verdict: Verdict::Poor,
                 score: 0.0,
                 agreement: None,
+                consistency: Consistency::Unconfirmed,
                 consistent: false,
                 ambiguity: None,
                 state: EdgeState::Rejected(Rejection::Failed(e)),
@@ -126,6 +129,7 @@ impl GraphEdge {
                     verdict,
                     score: r.best.score(),
                     agreement: r.agreement,
+                    consistency: r.consistency,
                     consistent: r.consistent,
                     ambiguity: r.ambiguity,
                     state,
@@ -392,7 +396,7 @@ pub fn solve_graph(passes: &[PassCloud], reference: usize, mut edges: Vec<GraphE
 mod tests {
     use super::*;
     use crate::synthetic;
-    use crate::{rigid, rotation_angle};
+    use crate::{displacement_on, rigid, rotation_angle};
     use glam::{Quat, Vec3};
 
     /// A measured edge with the given transform and score, kept.
@@ -406,6 +410,7 @@ mod tests {
             verdict: Verdict::Good,
             score,
             agreement: None,
+            consistency: Consistency::BothDirections,
             consistent: true,
             ambiguity: None,
             state: EdgeState::Kept,
@@ -418,7 +423,7 @@ mod tests {
         assert_eq!(good.verdict(), Verdict::Good);
         let best = crate::global::Candidate { alignment: crate::Alignment { transform: Transform::default(), quality: good }, reverse: good, voxel_mm: 4.0, reversed: false, fine: crate::quality::FineMatch::NONE, reverse_fine: crate::quality::FineMatch::NONE, fine_grazing: crate::quality::FineMatch::NONE, reverse_fine_grazing: crate::quality::FineMatch::NONE, symmetry: None };
         // What align_robust returns when only one direction was run.
-        let found = || Ok(RobustAlignment { best, candidates: vec![best], alternatives: Vec::new(), agreement: None, consistent: false, agreeing: 1, ambiguity: None });
+        let found = || Ok(RobustAlignment { best, candidates: vec![best], alternatives: Vec::new(), agreement: None, consistency: Consistency::Unconfirmed, reverse_check: None, consistent: false, agreeing: 1, ambiguity: None });
         let one_way = GraphConfig { robust: RobustConfig { both_directions: false, ..Default::default() }, ..Default::default() };
         assert_eq!(GraphEdge::new(0, 1, found(), &one_way).state, EdgeState::Kept);
         // Both directions run and the other one found nothing: not confirmed.
@@ -432,7 +437,7 @@ mod tests {
         let candidate = |transform| crate::global::Candidate { alignment: crate::Alignment { transform, quality: good }, reverse: good, voxel_mm: 4.0, reversed: false, fine: crate::quality::FineMatch::NONE, reverse_fine: crate::quality::FineMatch::NONE, fine_grazing: crate::quality::FineMatch::NONE, reverse_fine_grazing: crate::quality::FineMatch::NONE, symmetry: None };
         let best = candidate(transform);
         let ambiguity = rival.map(|ratio| crate::global::Ambiguity { rival: candidate(compose(&rigid(Quat::from_rotation_x(std::f32::consts::PI), Vec3::ZERO), &transform)), ratio, agreement: Agreement { rotation_deg: 180.0, offset_mm: 40.0 } });
-        let found = RobustAlignment { best, candidates: vec![best], alternatives: Vec::new(), agreement: None, consistent: false, agreeing: 1, ambiguity };
+        let found = RobustAlignment { best, candidates: vec![best], alternatives: Vec::new(), agreement: None, consistency: Consistency::Unconfirmed, reverse_check: None, consistent: false, agreeing: 1, ambiguity };
         Ok(found)
     }
 
@@ -546,6 +551,50 @@ mod tests {
         assert_eq!((result.composed[0].from, result.composed[0].to), (1, 3));
         assert_eq!(result.composed[0].path.first(), Some(&1));
         assert_eq!(result.composed[0].path.last(), Some(&3));
+    }
+
+    /// The two passes meet only along the rim of a shell cover: one is the outside near the
+    /// flange, the other the whole inside (dome, bosses) plus that band. The unseeded feature
+    /// search from the outside alone is lost — its runs land about 180 degrees off — while the
+    /// search from the inside finds the exact pose. The direction check must not reject that pose
+    /// because of the lost runs: a fine ICP of the other direction seeded from it settles back on
+    /// it and is Good seen both ways ([`Consistency::ReverseIcp`]), so Align All keeps the pair
+    /// instead of leaving the pass unplaced (as on `S3 <-> S1` of the Revo test scans after
+    /// cleaning, `docs/reports/2026-12-02-align-consistency.md`).
+    #[test]
+    fn a_rim_only_overlap_is_placed_when_only_one_unseeded_search_finds_the_pose() {
+        let (outer, inner) = synthetic::shell_cover(1.0, 3.0);
+        let band: Vec<crate::Oriented> = outer.iter().copied().filter(|(p, _)| p.z < 20.0).collect();
+        let a_pose = Transform::default();
+        let a = synthetic::pass(&band, &a_pose, &synthetic::ring(Vec3::ZERO, 0.7, 0.0, 5.6, 8, 340.0), 0.08, 1.0, 10);
+        let b_pose = rigid(Quat::from_rotation_x(std::f32::consts::PI) * Quat::from_rotation_z(0.7), Vec3::new(40.0, -25.0, 60.0));
+        let inside_band: Vec<crate::Oriented> = inner.iter().copied().chain(band.iter().copied()).collect();
+        let c = b_pose.transform_point3(Vec3::ZERO);
+        let mut views = synthetic::ring(c, 1.0, 0.2, 5.8, 8, 340.0);
+        views.extend(synthetic::ring(c, 0.15, 0.0, 5.6, 8, 340.0));
+        let b = synthetic::pass(&inside_band, &b_pose, &views, 0.08, 1.0, 11);
+        let truth = compose(&a_pose, &b_pose.inverse()); // a <- b
+        // The premise: the best pose is exact, but the other direction's feature runs are lost.
+        let both = align_robust(&a, &b, &RobustConfig::default()).expect("aligned");
+        let agree = both.agreement.expect("the other direction produced runs");
+        assert!(agree.rotation_deg > 90.0, "the unseeded reverse runs should be lost, not {agree:?}");
+        assert_eq!(both.best.verdict(), Verdict::Good, "{:?}", both.best.alignment.quality);
+        assert_eq!(both.consistency, Consistency::ReverseIcp, "{:?}, reverse check {:?}", both.agreement, both.reverse_check);
+        assert!(both.consistent);
+        // Align All keeps that edge and places the pass (before the fix the edge was rejected as
+        // inconsistent and the pass stayed unplaced).
+        let passes = vec![a.clone(), b.clone()];
+        let result = align_all(&passes, 0, &GraphConfig::default());
+        let edge = result.edge(0, 1).expect("measured");
+        assert_eq!(edge.state, EdgeState::Tree, "{:?} / {:?}", edge.state, edge.verdict);
+        assert!(edge.consistent && edge.consistency == Consistency::ReverseIcp);
+        assert!(result.connected(), "unconnected {:?}", result.unconnected);
+        let found = result.poses[1].expect("placed");
+        let points: Vec<Vec3> = b.points.iter().map(|p| p.0).collect();
+        let rot = rotation_angle(found.rotation, truth.rotation).to_degrees();
+        let disp = displacement_on(&found, &truth, &points);
+        eprintln!("rim-only: rotation error {rot:.3} deg, max displacement {disp:.3} mm");
+        assert!(rot < 0.5 && disp < 0.5, "rot {rot:.3} deg, disp {disp:.3} mm");
     }
 
     /// Three passes of a thick shell: the outside, the inside, and the inside again with some of

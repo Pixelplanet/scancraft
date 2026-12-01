@@ -21,3 +21,5 @@ image.workspace = true
 env_logger.workspace = true
 # examples/check_overlap.rs: reads a synthetic scene's truth.json.
 serde_json.workspace = true
+# examples/align_consistency.rs: the Clean stage's Remove Strays (`solid::behind_strays`).
+scancraft-mesh.workspace = true

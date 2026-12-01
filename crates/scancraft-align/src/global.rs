@@ -205,6 +205,23 @@ impl Candidate {
     }
 }
 
+/// How the check that both directions agree ([`RobustAlignment::consistent`]) was decided.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Consistency {
+    /// Only one direction was run: nothing was checked.
+    NotChecked,
+    /// The unseeded feature runs of both directions found the same fit.
+    BothDirections,
+    /// The unseeded search the other way round found a different fit (or none), but a fine ICP of
+    /// the target onto the source, seeded from the best pose's inverse, settled back on the best
+    /// pose and its fit is Good seen from both sides: the best pose is a local minimum of both
+    /// directions, not just of the one whose feature search was lucky.
+    ReverseIcp,
+    /// The other direction disagrees and a seeded reverse ICP did not confirm the best pose
+    /// (or confirmed a rival, or there was no other result at all).
+    Unconfirmed,
+}
+
 /// The result of [`align_robust`].
 #[derive(Debug, Clone)]
 pub struct RobustAlignment {
@@ -216,10 +233,16 @@ pub struct RobustAlignment {
     /// The symmetric alternatives of the best feature result that do not contradict the data
     /// ([`crate::symmetry`]), each forward and once the other way round, best first.
     pub alternatives: Vec<Candidate>,
-    /// The best candidate against the closest one found in the other direction; `None` when no
+    /// The best candidate against the closest one found the other direction; `None` when no
     /// run in the other direction succeeded.
     pub agreement: Option<Agreement>,
-    /// `agreement` is within the configured limits: aligning either way gives the same fit.
+    /// How the direction check was decided ([`Consistency`]).
+    pub consistency: Consistency,
+    /// What the reverse fine ICP seeded from the best pose found: how far its result lies from
+    /// the best pose. `None` when it was not run (`NotChecked`, or both directions agreed).
+    pub reverse_check: Option<Agreement>,
+    /// `consistency` confirmed the fit: either the unseeded feature runs of both directions agree,
+    /// or a seeded reverse ICP settled on the best pose with both views Good.
     pub consistent: bool,
     /// Feature results (`candidates`) within the limits of the best one.
     pub agreeing: usize,
@@ -271,7 +294,8 @@ pub fn rival_ratio(best: &Candidate, c: &Candidate) -> f32 {
 
 /// [`align_global`] for every feature grid of `config` in both directions (in parallel), every
 /// result scored on one shared fine grid both ways and ranked; reports whether the best result
-/// is also found the other way round.
+/// is also found the other way round (or, when that unseeded search fails on a narrow overlap,
+/// whether a reverse fine ICP seeded from the best pose confirms it — [`Consistency`]).
 pub fn align_robust(source: &PassCloud, target: &PassCloud, config: &RobustConfig) -> Result<RobustAlignment, AlignError> {
     if source.points.len() < 100 {
         return Err(AlignError::TooFewPoints("moving pass"));
@@ -421,7 +445,6 @@ pub fn align_robust(source: &PassCloud, target: &PassCloud, config: &RobustConfi
     let agreement = candidates.iter().filter(|c| c.reversed != best.reversed).map(agreement_with).min_by(|a, b| a.offset_mm.total_cmp(&b.offset_mm));
     let within = |a: &Agreement| a.within(config.max_rotation_deg, config.max_offset_mm);
     let agreeing = candidates.iter().filter(|c| c.symmetry.is_none() && within(&agreement_with(c))).count();
-    let consistent = agreement.as_ref().is_some_and(within);
     // The strongest rival: a distinct pose of a result that is not Poor.
     let ambiguity = if config.symmetry {
         candidates
@@ -434,9 +457,56 @@ pub fn align_robust(source: &PassCloud, target: &PassCloud, config: &RobustConfi
     } else {
         None
     };
-    log::debug!("robust alignment: {} results, best {:?} (voxel {:.2}, reversed {}), agreement {agreement:?}", candidates.len(), best.verdict(), best.voxel_mm, best.reversed);
+    // Whether aligning the other way round confirms the best pose. The unseeded feature search is
+    // fragile where the two passes meet in a narrow band only (a rim, a stripe): it can settle a
+    // few millimetres off although the best pose is exact, which is no reason to reject it. Then a
+    // fine ICP of the target onto the source, seeded from the best pose's inverse, checks the same
+    // pose the way the symmetry twins are checked; it has to settle back on it, and the result has
+    // to be Good from both sides. An ambiguous pair is not confirmed this way: a rival that
+    // explains the data nearly as well stays a reason not to place the pass on this edge.
+    let mut reverse_check = None;
+    let consistency = if !config.both_directions {
+        Consistency::NotChecked
+    } else if agreement.as_ref().is_some_and(within) {
+        Consistency::BothDirections
+    } else if agreement.is_some() && ambiguity.is_none() && best.verdict() == Verdict::Good {
+        let checked = (|| -> (Agreement, bool) {
+            let thin = |pts: &[Oriented]| -> Vec<Oriented> { pts.iter().step_by((pts.len() / 12_000).max(1)).copied().collect() };
+            let source_plane = PlaneTarget::new(src.iter().map(|p| p.0).collect(), src.iter().map(|p| p.1).collect());
+            let gates = [3.0 * grid, 2.0 * grid, 1.2 * grid];
+            let back = align(&thin(&tgt), &source_plane, best.alignment.transform.inverse(), &gates, 10);
+            if back.inliers == 0 {
+                return (Agreement { rotation_deg: f32::INFINITY, offset_mm: f32::INFINITY }, false);
+            }
+            let twin = back.pose.inverse();
+            let a = Agreement::between(&best.alignment.transform, &twin, &probe);
+            if !within(&a) {
+                return (a, false);
+            }
+            let forward = evaluate_sampled(&src, &tgt, &tgt_index, source, target, &twin, qconfig);
+            let reverse = evaluate_sampled(&tgt, &src, &src_index, target, source, &twin.inverse(), qconfig);
+            (a, forward.verdict() == Verdict::Good && reverse.verdict() == Verdict::Good)
+        })();
+        reverse_check = checked.0.rotation_deg.is_finite().then_some(checked.0);
+        if checked.1 {
+            Consistency::ReverseIcp
+        } else {
+            Consistency::Unconfirmed
+        }
+    } else {
+        Consistency::Unconfirmed
+    };
+    let consistent = matches!(consistency, Consistency::BothDirections | Consistency::ReverseIcp);
+    log::debug!(
+        "robust alignment: {} results, best {:?} (voxel {:.2}, reversed {}), agreement {agreement:?}, consistency {consistency:?} (reverse check {:?})",
+        candidates.len(),
+        best.verdict(),
+        best.voxel_mm,
+        best.reversed,
+        reverse_check
+    );
     let (alternatives, candidates): (Vec<Candidate>, Vec<Candidate>) = candidates.into_iter().partition(|c| c.symmetry.is_some());
-    Ok(RobustAlignment { best, candidates, alternatives, agreement, consistent, agreeing, ambiguity })
+    Ok(RobustAlignment { best, candidates, alternatives, agreement, consistency, reverse_check, consistent, agreeing, ambiguity })
 }
 
 /// RANSAC over feature correspondences; returns the best distinct hypotheses, best first.
