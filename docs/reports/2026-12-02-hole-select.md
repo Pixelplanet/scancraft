@@ -120,6 +120,14 @@ differ only by the kept site.
   --release -p scancraft-mesh --example solid_ply` in the worktree, then `solid_ply` on the same
   `input.ply` with the same `SCANCRAFT_MESH_MARKERS`.
 
+Tests against the old code: the new tests call APIs that do not exist before this branch
+(`fill_indices`, `KeepOpenSite`, `keep_open_site`, `add_keep_open_site`, `HolePreview::chosen`), so
+they cannot run on `dev` as they are; the one behaviour they pin that is expressible on `dev` —
+"a 5 mm hole through a 3 mm wall whose bore was not scanned is closed without a kept site" — is
+asserted inside `a_kept_site_cuts_a_round_opening_through_the_wall` and holds on `dev` (the
+solid-holes report measured it). Nothing on the old code paths changes with no site marked, as the
+identical `dev` replay of the dump shows.
+
 ### Full workspace tests and evaluation
 
 * `cargo test --release --workspace` (`-j3`, commit `893b426` + doc edits): **802 passed, 0 failed,
