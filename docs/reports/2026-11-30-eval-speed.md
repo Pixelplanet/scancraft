@@ -1,6 +1,6 @@
 # Evaluation speed (chain `eval-speed`, 2026-11-30)
 
-Status: in progress.
+Status: done (2026-11-30/12-01).
 
 ## What changed
 
@@ -13,7 +13,8 @@ Status: in progress.
 - `crates/scancraft-synth/examples/synth_plane_cut.rs`: the positional filter takes a
   comma-separated list like `synth_eval`'s (needed for `--quick`), and the `--margins` value is no
   longer picked up as a positional argument.
-- (pending) flaky tests, `tools/eval`, the report's final numbers.
+- flaky tests (see below) and `tools/eval/` (`run.sh`, `compare.py`, `same_results.py`,
+  `README.md`).
 
 ## Measurements (6 CPUs, 13 GB, Linux sandbox; 2026-11-30)
 
