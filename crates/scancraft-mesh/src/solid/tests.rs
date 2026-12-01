@@ -738,10 +738,10 @@ fn scan_offset_is_equalised_and_a_rough_layer_dropped() {
     };
     let mut pts = plane(0.0, 30.0, 0.0, 1, 0.0, 0.0);
     pts.extend(plane(10.0, 30.0, 0.12, 2, 0.1, 0.0));
-    let shifts = prep::equalise_scan_offsets(&mut pts, 0.03, 0.4, 500);
+    let shifts = prep::equalise_scan_offsets(&mut pts, &prep::OffsetConfig::default());
     assert_eq!(shifts.len(), 1, "{shifts:?}");
-    assert_eq!(shifts[0].0, 2);
-    assert!((shifts[0].1 + 0.12).abs() < 0.02, "{shifts:?}");
+    assert_eq!(shifts[0].scan, 2);
+    assert!((shifts[0].mean_shift_mm + 0.12).abs() < 0.02, "{shifts:?}");
     assert!(prep::scan_offsets(&pts).iter().all(|o| o.1.abs() < 0.03), "{:?}", prep::scan_offsets(&pts));
 
     let mut pts = plane(0.0, 30.0, 0.0, 1, 0.0, 0.0);

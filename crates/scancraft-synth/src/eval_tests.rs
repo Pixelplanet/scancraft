@@ -303,6 +303,8 @@ const CATALOGUE_LIMITS: &[(&str, usize, usize, usize, usize)] = &[
     ("saddle_marker_holes", 8, 3, 4, 60),
     ("saddle_markers", 4, 4, 51, 52),
     ("shell_on_rim", 3, 4, 66, 70),
+    // Added 2026-11-30 (chain fix-solid-tilt, with the offset pair check).
+    ("shell_three_pass", 9, 10, 84, 88),
     ("shell_two_pass", 12, 18, 71, 23),
     ("thin_fins", 4, 4, 12, 14),
 ];

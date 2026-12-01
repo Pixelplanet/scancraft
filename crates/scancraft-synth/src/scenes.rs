@@ -64,6 +64,7 @@ const BUILDERS: &[(&str, Builder)] = &[
     ("grazing_cylinder_r30", grazing_cylinder_r30),
     ("shell_two_pass", shell_two_pass),
     ("shell_on_rim", shell_on_rim),
+    ("shell_three_pass", shell_three_pass),
     ("cup_rim_partial", cup_rim_partial),
     ("box_edges", box_edges),
     ("relief_fine", relief_fine),
@@ -1082,6 +1083,62 @@ fn shell_two_pass(name: &str) -> Scene {
         .collect();
     s.features.push(feature("rim", "rim_edge", "The open rim (z = 0) stays sharp and in place on both faces (within 0.2 mm); the shell stays open there.", json!({"z": 0}), probes));
     s.truth_cell_mm = 0.4;
+    s
+}
+
+/// The shell of `shell_two_pass` scanned as the real Revo part was (S1 outside, S2 and S3
+/// inside): pass 1 outside (the anchor), passes 2 and 3 inside, each turned over onto its own
+/// table. The inside passes share the middle of the inside (x -20..20, with the rib and both
+/// bosses near the seams); pass 2 meets the outside pass only along a 2 mm strip of the outer wall
+/// at the rim on one long side, pass 3 along a 6 mm strip on three sides. Both inside passes are
+/// placed with their own residual tilt and depth bias, so a tilt fitted for pass 2 mostly against
+/// pass 3 is carried to where pass 2 meets the outside pass.
+fn shell_three_pass(name: &str) -> Scene {
+    let mut s = shell_two_pass(name);
+    s.description = "The thin-walled shell of shell_two_pass scanned like the real S1-S3: pass 1 outside (no table, the anchor), passes 2 and 3 inside (each on its own table with clutter). The inside passes overlap a lot (x -20..20 of the inside); pass 2 overlaps the outside only along a 2 mm strip of the outer wall at the rim on the y = -40 side, pass 3 along a 6 mm strip on its three sides. Pass 2: 0.12 mm too deep, 0.20° about (0.2, 1, 0) through (-20, 0, 17) + (0.04, -0.06, 0.05) mm; pass 3: 0.09 mm too deep, 0.12° about (1, 0.3, 0) through (20, 0, 17) + (-0.05, 0.03, 0.04) mm. Laser strays and streaks in both inside passes.".into();
+    s.tags = ["shell", "thin_wall", "multi_pass", "three_pass", "offset", "tilt", "rim_overlap", "laser_strays", "streaks", "markers", "screw_holes", "bosses", "ribs", "real_relief", "table"].iter().map(|t| t.to_string()).collect();
+    // The outer shape again (as in shell_two_pass) for the clips: points more than 1.25 mm inside
+    // it are on the inner faces, the bosses and the rib.
+    let outer = Shape::SmoothIntersect {
+        a: Box::new(Shape::Box { center: [0.0, 0.0, 5.0], half: [60.0, 40.0, 30.0], round: 12.0 }),
+        b: Box::new(Shape::Sphere { center: [0.0, 0.0, 35.0 - 150.0], radius: 150.0 }),
+        k: 6.0,
+    };
+    let inner_side = |half: Shape| intersect(vec![Shape::Inset { shape: Box::new(outer.clone()), by: 1.25 }, half]);
+    // The table (from the turned-over part's top at z = 35 up) and the clutter beside the part
+    // stay in the pass.
+    let table_side = Shape::union(vec![
+        Shape::HalfSpace { normal: [0.0, 0.0, -1.0], offset: -34.9 },
+        Shape::subtract(Shape::Box { center: [0.0, 0.0, 0.0], half: [1000.0; 3], round: 0.0 }, vec![Shape::Box { center: [0.0, 0.0, 17.0], half: [61.5, 41.5, 19.0], round: 0.0 }]),
+    ]);
+    let within = |parts: Vec<Shape>| crate::scene::Region::Within { shape: Box::new(Shape::union(parts)) };
+
+    let mut a = s.passes[1].clone();
+    a.name = "inside_a".into();
+    a.depth_bias_mm = 0.12;
+    a.pose_error = tilt([0.2, 1.0, 0.0], 0.20, d3(-20.0, 0.0, 17.0), [0.04, -0.06, 0.05]);
+    a.clip = vec![within(vec![
+        inner_side(Shape::HalfSpace { normal: [1.0, 0.0, 0.0], offset: 20.0 }),
+        // The outer wall at the rim on the y = -40 side, 2 mm high.
+        Shape::Box { center: [-25.0, -45.0, 0.5], half: [45.0, 6.4, 1.5], round: 0.0 },
+        table_side.clone(),
+    ])];
+    let mut b = s.passes[1].clone();
+    b.name = "inside_b".into();
+    b.scan_pose = turned_over(0.0, -20.0, -12.0, 8.0);
+    b.depth_bias_mm = 0.09;
+    b.pose_error = tilt([1.0, 0.3, 0.0], 0.12, d3(20.0, 0.0, 17.0), [-0.05, 0.03, 0.04]);
+    b.strays = Some(strays_window(d3(15.0, -10.0, 30.0), 18.0));
+    b.clip = vec![within(vec![
+        inner_side(Shape::HalfSpace { normal: [-1.0, 0.0, 0.0], offset: 20.0 }),
+        // The outer wall at the rim for x > -20 (three sides), 6 mm high.
+        Shape::Box { center: [25.0, 0.0, 2.5], half: [45.0, 51.0, 3.5], round: 0.0 },
+        table_side,
+    ])];
+    s.passes[1] = a;
+    s.passes.push(b);
+    let top = from_above(&s.part, 0.0, 0.0).z;
+    table_with_clutter(&mut s, 2, top, -1.0);
     s
 }
 

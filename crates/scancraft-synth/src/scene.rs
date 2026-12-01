@@ -162,6 +162,9 @@ pub enum Region {
     Sphere { center: V3, radius: f64 },
     Aabb { min: V3, max: V3 },
     Outside { region: Box<Region> },
+    /// Inside a signed-distance shape (`shape.sdf(p) <= 0`), for clips that follow the part
+    /// (e.g. "the inner surfaces plus a strip along the rim").
+    Within { shape: Box<crate::sdf::Shape> },
 }
 
 impl Region {
@@ -171,6 +174,7 @@ impl Region {
             Region::Sphere { center, radius } => (p - v3(*center)).length() <= *radius,
             Region::Aabb { min, max } => (0..3).all(|i| p[i] >= min[i] && p[i] <= max[i]),
             Region::Outside { region } => !region.contains(p),
+            Region::Within { shape } => shape.sdf(p) <= 0.0,
         }
     }
 }

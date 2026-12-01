@@ -40,10 +40,12 @@ pub mod topo;
 mod tests;
 #[cfg(test)]
 pub(crate) mod tests_openings;
+#[cfg(test)]
+mod tests_offsets;
 
 pub use holes::HoleConfig;
 pub use markers::{DetectConfig, FairOutcome, Marker, MarkerConfig, MarkerOutcome, MarkerSource};
-pub use prep::{behind_strays, behind_strays_facing, CompletionConfig, STRAY_FACING_DEG};
+pub use prep::{behind_strays, behind_strays_facing, CompletionConfig, PairOffset, ScanCorrection, STRAY_FACING_DEG};
 pub use sites::{marker_sites, ListedMarker};
 pub use topo::{ComponentStats, TopologyStats};
 
@@ -189,9 +191,28 @@ pub struct SolidConfig {
     /// Drop laser-line strays: points about a millimetre behind the surface their own scan sees in
     /// front of them, with an empty gap between (`prep::drop_behind_strays`).
     pub laser_strays: bool,
-    /// Move each scan back along its normals by its systematic offset from the other scans where
-    /// they overlap (a depth bias of a pass; see `prep::equalise_scan_offsets`).
+    /// Correct each scan but the anchor by a small rigid motion plus a depth bias, fitted against
+    /// the other scans where they overlap (a depth bias or a tilt of a pass; see
+    /// `prep::equalise_scan_offsets`).
     pub equalise_offsets: bool,
+    /// Fit a rotation (a tilt) as well as an offset. Off: offsets only.
+    pub equalise_tilt: bool,
+    /// Fit a depth bias along each scan's own normals as well as the rigid motion. Off: rigid only
+    /// (the offset-only fallback for refused scans is a depth bias too, so it is off then).
+    pub equalise_bias: bool,
+    /// Check every correction against all pairs of scans and limit how far a tilt is carried
+    /// beyond its overlap (`prep::OffsetConfig::{pair_tolerance_mm, cell_tolerance_mm,
+    /// lever_ratio}`). Off: the corrections as fitted (for comparisons).
+    pub offset_checks: bool,
+    /// A scan whose full correction is refused still gets the old offset-only shift along its
+    /// normals, if the pair check passes it (`prep::OffsetConfig::fallback_offset`).
+    pub offset_fallback: bool,
+    /// Check that shift against the pairs too (`prep::OffsetConfig::fallback_check`).
+    pub offset_fallback_check: bool,
+    /// The reference scan the corrections are fitted towards; it never moves. `None` = the first
+    /// of `scan_priority` (the most trusted scan) that is present, else the lowest scan id (in
+    /// the app the first included, placed pass, until it passes its reference pass).
+    pub anchor_scan: Option<u8>,
     /// Where another scan covers a sheet at most this times as rough, the rougher scan's points
     /// there are dropped (the streaked grazing fringe of an inside scan on the outer face; see
     /// `prep::drop_rough_layers`). 0 disables.
@@ -274,6 +295,12 @@ impl Default for SolidConfig {
             ghost_filter: true,
             laser_strays: true,
             equalise_offsets: true,
+            equalise_tilt: true,
+            equalise_bias: true,
+            offset_checks: true,
+            offset_fallback: true,
+            offset_fallback_check: true,
+            anchor_scan: None,
             rough_layer_ratio: 0.4,
             smooth_surface: 4,
             smooth_surface_sigma: 0.5144,
@@ -310,8 +337,17 @@ pub struct SolidReport {
     pub dropped_covered_layers: usize,
     pub dropped_ghosts: usize,
     pub dropped_laser_strays: usize,
-    /// Shift applied per scan along its normals (mm) by the offset equalisation.
+    /// Mean shift applied per scan along its normals (mm) by the offset equalisation.
     pub scan_shifts: Vec<(u8, f32)>,
+    /// The correction (rotation, translation, depth bias) applied per scan by the equalisation.
+    pub scan_corrections: Vec<ScanCorrection>,
+    /// The scan the equalisation fitted the others towards (it did not move), if there were two.
+    pub anchor_scan: Option<u8>,
+    /// Scans that overlap another scan but were left alone, and corrections that were limited
+    /// (lever-arm limit, pair check), with the reason.
+    pub scan_skips: Vec<(u8, String)>,
+    /// How well each pair of overlapping scans agrees before and after the equalisation.
+    pub scan_pairs: Vec<PairOffset>,
     pub dropped_rough_layers: usize,
     pub wall_median_mm: f32,
     pub wall_measurements: usize,
@@ -387,6 +423,51 @@ impl SolidReport {
         kv(&mut s, "dropped_ghosts", self.dropped_ghosts.to_string());
         kv(&mut s, "dropped_laser_strays", self.dropped_laser_strays.to_string());
         kv(&mut s, "scan_shifts_mm", format!("{{{}}}", self.scan_shifts.iter().map(|(k, v)| format!("\"{k}\": {v:.3}")).collect::<Vec<_>>().join(", ")));
+        kv(
+            &mut s,
+            "scan_corrections",
+            format!(
+                "[{}]",
+                self.scan_corrections
+                    .iter()
+                    .map(|c| {
+                        let (deg, ax) = c.rotation_deg();
+                        let sh = c.shift_at_pivot();
+                        format!(
+                            "{{\"scan\": {}, \"rotation_deg\": {deg:.4}, \"axis\": [{:.3}, {:.3}, {:.3}], \"shift_at_pivot_mm\": [{:.4}, {:.4}, {:.4}], \"bias_mm\": {:.4}, \"pivot\": [{:.2}, {:.2}, {:.2}], \"samples\": {}, \"rms_before_mm\": {:.4}, \"rms_after_mm\": {:.4}, \"observed\": {}}}",
+                            c.scan, ax.x, ax.y, ax.z, sh.x, sh.y, sh.z, c.bias_mm, c.pivot.x, c.pivot.y, c.pivot.z, c.samples, c.rms_before_mm, c.rms_after_mm, c.observed
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        );
+        kv(&mut s, "anchor_scan", self.anchor_scan.map_or("null".to_string(), |a| a.to_string()));
+        kv(&mut s, "scan_skips", format!("[{}]", self.scan_skips.iter().map(|(k, why)| format!("{{\"scan\": {k}, \"why\": \"{}\"}}", esc(why))).collect::<Vec<_>>().join(", ")));
+        kv(
+            &mut s,
+            "scan_pairs",
+            format!(
+                "[{}]",
+                self.scan_pairs
+                    .iter()
+                    .map(|p| format!(
+                        "{{\"a\": {}, \"b\": {}, \"samples_before\": {}, \"mean_before_mm\": {}, \"rms_before_mm\": {}, \"worst_cell_before_mm\": {}, \"samples_after\": {}, \"mean_after_mm\": {}, \"rms_after_mm\": {}, \"worst_cell_after_mm\": {}}}",
+                        p.a,
+                        p.b,
+                        p.samples_before,
+                        num(p.mean_before_mm),
+                        num(p.rms_before_mm),
+                        num(p.worst_cell_before_mm),
+                        p.samples_after,
+                        num(p.mean_after_mm),
+                        num(p.rms_after_mm),
+                        num(p.worst_cell_after_mm)
+                    ))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        );
         kv(&mut s, "dropped_rough_layers", self.dropped_rough_layers.to_string());
         kv(&mut s, "wall_median_mm", format!("{:.3}", self.wall_median_mm));
         kv(&mut s, "wall_measurements", self.wall_measurements.to_string());
@@ -827,8 +908,30 @@ pub fn build_solid(input: &[SolidPoint], markers: &[Marker], cfg: &SolidConfig) 
     if cfg.laser_strays {
         rep.dropped_laser_strays = prep::drop_behind_strays(&mut pts, 2.0, 0.4, 1.6);
     }
+    // Listed markers of a corrected scan move with it (their centres sit on that scan's surface).
+    let moved_markers: Vec<Marker>;
+    let mut markers = markers;
     if cfg.equalise_offsets {
-        rep.scan_shifts = prep::equalise_scan_offsets(&mut pts, 0.03, 0.4, 500);
+        let scans: std::collections::BTreeSet<u8> = pts.iter().map(|p| p.scan).collect();
+        let anchor = prep::resolve_anchor(&scans, cfg.anchor_scan, &cfg.scan_priority);
+        let mut oc = prep::OffsetConfig { anchor, tilt: cfg.equalise_tilt, bias: cfg.equalise_bias, ..Default::default() };
+        if !cfg.offset_checks {
+            (oc.pair_tolerance_mm, oc.cell_tolerance_mm, oc.lever_ratio) = (0.0, 0.0, f32::INFINITY);
+            // The first build's behaviour: the corrections as fitted, no offset-only fallback.
+            oc.fallback_offset = false;
+        }
+        oc.fallback_offset &= cfg.offset_fallback;
+        oc.fallback_check &= cfg.offset_fallback_check;
+        let outcome = prep::equalise_scan_offsets_full(&mut pts, &oc);
+        rep.anchor_scan = outcome.anchor;
+        rep.scan_skips = outcome.skipped;
+        rep.scan_pairs = outcome.pairs;
+        rep.scan_corrections = outcome.corrections;
+        rep.scan_shifts = rep.scan_corrections.iter().map(|c| (c.scan, c.mean_shift_mm)).collect();
+        if !rep.scan_corrections.is_empty() {
+            moved_markers = prep::correct_markers(markers, &rep.scan_corrections);
+            markers = &moved_markers;
+        }
     }
     rep.dropped_covered_layers = prep::drop_covered_layers(&mut pts, &cfg.scan_priority, cfg.layer_radius_mm, cfg.layer_tolerance_mm);
     if cfg.rough_layer_ratio > 0.0 {
