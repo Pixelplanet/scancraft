@@ -2903,12 +2903,23 @@ impl ScanCraftApp {
 
     // ------------------------------------------------------------------ Make Solid kept open
 
-    /// Reads the placed passes' points (project frame, with normals) for the Make Solid card's
-    /// keep-open picker; `None` when there is nothing placed to click on.
+    /// Reads the points Make Solid will get (project frame, with normals) for its card's
+    /// keep-open picker: the placed passes, or when none is placed (an opened project with only
+    /// a merged model) the working cloud. `false` when there is nothing to click on.
     pub fn start_solid_picking(&mut self) -> bool {
         let mut points = Vec::new();
         for p in self.passes.iter().filter(|p| p.meta.included && p.meta.alignment.is_placed()) {
             for q in &p.layer.cloud.points {
+                let (pos, n) = (glam::Vec3::from(q.position), glam::Vec3::from(q.normal));
+                if pos.is_finite() && n.is_finite() && n.length() > 1e-3 {
+                    points.push((pos, n.normalize()));
+                }
+            }
+        }
+        if points.len() < 100 {
+            // No placed pass: `solid_input` takes the working cloud as one scan, so a click
+            // marks a surface of that.
+            for q in &self.working_cloud().points {
                 let (pos, n) = (glam::Vec3::from(q.position), glam::Vec3::from(q.normal));
                 if pos.is_finite() && n.is_finite() && n.length() > 1e-3 {
                     points.push((pos, n.normalize()));
@@ -4280,6 +4291,21 @@ mod tests {
             out.push(e2.dot(q) / det);
         }
         out
+    }
+
+    #[test]
+    fn the_keep_open_picker_falls_back_to_the_merged_model() {
+        // An opened project with only a merged model: Make Solid gets that cloud as one scan, so
+        // a click marks a place on it.
+        let mut app = app();
+        let g = app.generation();
+        app.merged = Some(MergedLayer::new(PointCloud::from_points(table_and_block()), g, vec![], "Merged".into()));
+        assert!(app.start_solid_picking());
+        assert!(app.solid_picking.as_ref().is_some_and(|p| p.points.len() >= 100));
+        // With nothing at all there is nothing to click on.
+        app.merged = None;
+        assert!(!app.start_solid_picking());
+        assert!(app.solid_picking.is_none());
     }
 
     #[test]
