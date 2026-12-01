@@ -625,3 +625,13 @@ laser model are not built.
   0.3.0, opened projects land on a fitting stage) and on the integration branch (counts at Stop =
   saved = reopened = capture record; Offsets in the Mesh card). Workspace 772 passed. UI cleanup
   list for later: open-issues §3.5.
+- 2026-12-01 (afternoon) — Installer for the 0.3.0 test build, after the user's first install: the
+  IExpress setup offered no options, the app had no icon and kept a console window open. Now:
+  Windows release builds have no console (`windows_subsystem`, the command-line modes attach to
+  the parent console), a swappable placeholder icon (`packaging/icons/`, embedded with
+  `winresource`, also the window icon), raw recordings of the record shortcut go to
+  `%LOCALAPPDATA%\ScanCraft\recordings`, and a classic **Inno Setup** installer
+  (`packaging/windows/scancraft.iss`, built by `build_release.ps1`; Inno Setup 6.7.3 on the build
+  PC): folder choice, for me / for all users, shortcuts, file types, Apps entry with uninstaller,
+  upgrade from the old IExpress install. Silent install / upgrade / file-type / uninstall checks on
+  this PC pass.

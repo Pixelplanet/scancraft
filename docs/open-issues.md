@@ -910,6 +910,11 @@ found these (screenshots outside the repo: `E:\Claude\eval\gui-pass\shots`, `E:\
 - Align All lists a composed pair (RMS 0.79 mm) next to "Good" without saying it is composed.
 - History "0.0 MB held"; bundle tab name shortened despite free room; Plane Cut card's last note
   line clipped at 1600x1000.
+- **App icon is a placeholder** (blue cube, `packaging/icons/`): the user provides the real icon;
+  replace `scancraft.png` and `scancraft.ico` there (`make_icon.py` makes the .ico from a PNG).
+- **Setup cannot close a running ScanCraft**: the app does not answer Windows' request to close for
+  an installer (Restart Manager), so the wizard asks the user to close it; a silent setup aborts
+  and rolls back. Fix: handle the close request in the app's quit path (ask to save, then exit).
 - Test only: `a_continued_pass_of_a_read_only_project_keeps_both_sessions_when_saved_elsewhere`
   failed under load twice on 2026-12-01 (replay translation 0.17 mm > 0.05 mm, `missing > 0`),
   passes alone; cause not traced.
