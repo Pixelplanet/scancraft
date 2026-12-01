@@ -23,6 +23,13 @@ pub use shell::UsbShell;
 
 use std::io;
 
+/// A per-process token for the temporary / script / result file names the USB shell writes to
+/// `/tmp`. A name containing it is never read from a file a previous run left behind (a crash, a
+/// timeout, or a reused process id). The files are also removed before use and after.
+pub(crate) fn process_nonce() -> u32 {
+    std::process::id()
+}
+
 /// A blocking view of the camera's UVC extension unit. `selector` is the extension-unit control
 /// id (1/2 = file channel, 7 = shell); `get` returns up to `len` bytes. Async callers wrap calls
 /// in `tokio::task::spawn_blocking`.
@@ -95,18 +102,18 @@ mod tests {
         let shell = UsbShell::with_piece_delay(xu.clone(), std::time::Duration::ZERO);
         let ctl = Control::with_transport(UsbControl::new(shell), "usb");
         assert_eq!(ctl.cgi(&query).await.unwrap(), r#"{"result":0}"#);
-        // The pieces really were appended to the script file.
-        assert!(!xu.read_path("/tmp/.usbcmd.sh").is_empty());
+        // The pieces really were appended to a unique script file.
+        assert!(!xu.read_path(&format!("/tmp/.usbcmd_{}_0.sh", super::process_nonce())).is_empty());
     }
 
     #[tokio::test]
-    async fn a_query_containing_a_single_quote_is_refused() {
-        let (ctl, _) = control(&[]).await;
-        let err = ctl.cgi("cam_type=mipi&set_display_width='640").await.unwrap_err();
-        assert!(matches!(err, DriverError::InvalidParameter(_)));
+    async fn a_query_containing_a_single_quote_round_trips_through_cgi() {
+        let query = "cam_type=mipi&set_display_width='640";
+        let (ctl, _) = control(&[(query, r#"{"result":0}"#)]).await;
+        assert_eq!(ctl.cgi(query).await.unwrap(), r#"{"result":0}"#);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_query_with_no_answer_times_out() {
         let (ctl, _) = control(&[]).await;
         assert!(matches!(ctl.cgi("cam_type=unknown&query").await, Err(DriverError::Timeout)));

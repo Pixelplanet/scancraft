@@ -137,14 +137,16 @@ numbers, timings) and a go / no-go.
      takes control + media; `new_wifi` builds the HTTP ones. `color_stream`'s calibration download
      now goes through `Control::download` instead of reaching into `ctl.http` / `ctl.endpoints`.
    - `src/usb/` (platform independent): `XuChannel` (blocking `get`/`set` on the extension unit),
-     `UsbShell` (run a command short or via `printf %s '…' >> /tmp/.usbcmd.sh` pieces + `sh`,
-     reject NUL; read a file through selectors 1/2 with the 64 MB cap and always-close),
-     `UsbControl` (a `ControlTransport` that runs `cd /vendor/usr/bin; REQUEST_METHOD=GET
-     QUERY_STRING='<q>' ./zx_cmd.cgi > <tmp>` then `mv` to a result name, polls every 50 ms up to
-     10 s, refuses queries containing `'`), and `usb::frames` (`depth_frame_from_uvc` for Y16
-     640×512 / 640×1024 / 1920×512; `uvc_y16_size` maps Full-field `DepthIrPair` 640×512 to
-     640×1024). A fake `XuChannel` emulates the device for the end-to-end tests. The Windows
-     Media Foundation / KS code stays out of scope until phase 3.
+     `UsbShell` (run a command short or via `printf %s '…' >> <script>` pieces + `sh`, each long
+     command in its own script named by a per-process nonce + counter so concurrent commands never
+     clobber each other; reject NUL; read a file through selectors 1/2 with the 64 MB cap and
+     always-close), `UsbControl` (a `ControlTransport` that runs, in one shell command,
+     `rm -f <tmp> <out>; cd /vendor/usr/bin; REQUEST_METHOD=GET QUERY_STRING='<q>' ./zx_cmd.cgi
+     > <tmp>; mv <tmp> <out>` so the answer file only appears once the CGI has finished, then polls
+     every 50 ms up to 10 s; `'` in a query is escaped as `'\''`), and `usb::frames`
+     (`depth_frame_from_uvc` for Y16 640×512 / 640×1024 / 1920×512; `uvc_y16_size` maps Full-field
+     `DepthIrPair` 640×512 to 640×1024). A fake `XuChannel` emulates the device for the end-to-end
+     tests. The Windows Media Foundation / KS code stays out of scope until phase 3.
 3. **USB link + discovery.** `RevopointDriver::discover` also lists `2207:110C` devices
    (`DeviceTransport::Usb`, model from the serial's model code, as for Wi-Fi); `connect` builds
    the USB link; the first working mode is the one phase 1 proved (likely Full-field HD), then

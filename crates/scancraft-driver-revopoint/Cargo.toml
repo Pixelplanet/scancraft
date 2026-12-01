@@ -25,6 +25,9 @@ futures.workspace = true
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
 
 [dev-dependencies]
+# `test-util` enables `#[tokio::test(start_paused = true)]` so the USB timeout tests do not wait
+# the real 10 s poll deadline.
+tokio = { workspace = true, features = ["test-util"] }
 env_logger.workspace = true
 scancraft-slam.workspace = true
 scancraft-pipeline.workspace = true

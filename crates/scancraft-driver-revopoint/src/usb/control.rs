@@ -29,10 +29,16 @@ impl<C: XuChannel + 'static> UsbControl<C> {
         Self { shell: Arc::new(shell), next: AtomicU64::new(0) }
     }
 
-    /// The shell command that runs one CGI query and writes its answer to `out`. The `cd` is what
-    /// the device's CGI expects; the query is single-quoted, so callers must reject `'` first.
-    fn cgi_command(query: &str, out: &str) -> String {
-        format!("cd /vendor/usr/bin; REQUEST_METHOD=GET QUERY_STRING='{query}' ./zx_cmd.cgi > {out}")
+    /// The shell command that runs one CGI query and leaves its finished answer at `out`. The `cd`
+    /// is what the device's CGI expects; the query is single-quoted (a `'` in it is escaped as
+    /// `'\''`). The CGI writes to `tmp`, then `mv` puts the answer into `out` in the same command,
+    /// so `out` only appears once the CGI has finished and is never a partly written file — even
+    /// though the device runs the command asynchronously and returns before it has finished.
+    fn cgi_command(query: &str, tmp: &str, out: &str) -> String {
+        let q = query.replace('\'', "'\\''");
+        format!(
+            "rm -f {tmp} {out}; cd /vendor/usr/bin; REQUEST_METHOD=GET QUERY_STRING='{q}' ./zx_cmd.cgi > {tmp}; mv {tmp} {out}"
+        )
     }
 
     async fn run(&self, cmd: &str) -> Result<(), DriverError> {
@@ -57,22 +63,15 @@ impl<C: XuChannel + 'static> UsbControl<C> {
 #[async_trait]
 impl<C: XuChannel + 'static> ControlTransport for UsbControl<C> {
     async fn cgi_once(&self, query: &str) -> Result<Option<String>, DriverError> {
-        // A single quote cannot be escaped safely inside the single-quoted QUERY_STRING, and the
-        // script-in-pieces method would only move the problem; refuse rather than run a partial
-        // or different command.
-        if query.contains('\'') {
-            return Err(DriverError::InvalidParameter(
-                "a query containing a single quote cannot be quoted for the device shell".into(),
-            ));
-        }
         let id = self.next.fetch_add(1, Ordering::Relaxed);
-        let tmp = format!("/tmp/sc_q_{id}.tmp");
-        let out = format!("/tmp/sc_q_{id}.txt");
+        let tmp = format!("/tmp/sc_q_{}_{}.tmp", super::process_nonce(), id);
+        let out = format!("/tmp/sc_q_{}_{}.txt", super::process_nonce(), id);
 
-        // Write to a temporary name and `mv` it into place so a partly written answer is never
-        // read; the device runs each command asynchronously, so poll for the result.
-        self.run(&Self::cgi_command(query, &tmp)).await?;
-        self.run(&format!("mv {tmp} {out}")).await?;
+        // One shell command: remove any stale files, run the CGI (its stdout to a temporary name),
+        // then `mv` the finished answer into place. The answer file is only created by that `mv`
+        // after the CGI has finished, so a non-empty read is always a complete answer; the device
+        // runs each command asynchronously, so poll for it.
+        self.run(&Self::cgi_command(query, &tmp, &out)).await?;
         let deadline = tokio::time::Instant::now() + CGI_TIMEOUT;
         loop {
             match self.read_file(&out).await {
@@ -123,7 +122,7 @@ mod tests {
         let body = ctl.cgi_once("cam_type=mipi&get_depth_output_fmt").await.unwrap().unwrap();
         assert_eq!(body, r#"{"result":3}"#);
         // The temporary / result files were cleaned up.
-        assert!(xu.read_path("/tmp/sc_q_0.txt").is_empty());
+        assert!(xu.read_path(&format!("/tmp/sc_q_{}_0.txt", crate::usb::process_nonce())).is_empty());
     }
 
     #[tokio::test]
@@ -134,12 +133,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_query_with_a_single_quote_is_refused_before_running_anything() {
+    async fn a_query_containing_a_single_quote_round_trips() {
         let (ctl, xu) = usb().await;
-        let err = ctl.cgi_once("cam_type=mipi&set_display_width='640").await.unwrap_err();
-        assert!(matches!(err, DriverError::InvalidParameter(_)));
-        // Nothing was written to the script or the result file.
-        assert!(xu.read_path("/tmp/.usbcmd.sh").is_empty());
+        let query = "cam_type=mipi&set_display_width='640";
+        xu.set_answer(query, r#"{"result":0}"#);
+        assert_eq!(ctl.cgi_once(query).await.unwrap().unwrap(), r#"{"result":0}"#);
     }
 
     #[tokio::test]
@@ -150,7 +148,7 @@ mod tests {
         assert!(matches!(ctl.download("/data/missing.bin").await, Err(DriverError::Protocol(_))));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_query_with_no_answer_times_out() {
         let (ctl, _) = usb().await;
         assert!(matches!(ctl.cgi_once("cam_type=unknown").await, Err(DriverError::Timeout)));

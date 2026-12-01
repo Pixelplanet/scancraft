@@ -66,8 +66,12 @@ impl RevopointDevice {
         }
         let transport = DeviceTransport::WiFi { ip: ip.to_string(), control_port: 80, data_port: 8871, imu_port: 9999 };
         let (imu_tx, _) = broadcast::channel(256);
-        let imu_task = tokio::spawn(imu_listener(ip.to_string(), imu_tx.clone()));
-        Self::new(ctl, media, sn, transport, firmware, algo_version, imu_tx, Some(imu_task)).await
+        // The IMU listener is started only after the calibration has been downloaded and parsed:
+        // if `new` fails, a listener spawned beforehand would be detached (not aborted) and would
+        // keep its TCP connection to the scanner's IMU port open.
+        let mut device = Self::new(ctl, media, sn, transport, firmware, algo_version, imu_tx, None).await?;
+        device.imu_task = Some(tokio::spawn(imu_listener(ip.to_string(), device.imu_tx.clone())));
+        Ok(device)
     }
 
     /// Shared setup on any link: downloads and parses the calibration through `ctl`, reads the

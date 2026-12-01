@@ -1,8 +1,9 @@
 //! A shell and a file reader over the extension unit's command (selector 7) and file (selectors
 //! 1/2) channels, mirroring `examples/usb_probe.rs::Xu`.
 
-use super::XuChannel;
+use super::{process_nonce, XuChannel};
 use std::io;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -18,6 +19,8 @@ pub struct UsbShell<C: XuChannel> {
     mu: Mutex<()>,
     /// Sleep between the pieces of a long command (the device runs each block asynchronously).
     piece_delay: Duration,
+    /// Distinguishes the script files of concurrent long commands (each command writes its own).
+    next: AtomicU64,
 }
 
 impl<C: XuChannel> UsbShell<C> {
@@ -27,12 +30,12 @@ impl<C: XuChannel> UsbShell<C> {
 
     /// `piece_delay` overrides the sleep between long-command pieces (tests use `Duration::ZERO`).
     pub fn with_piece_delay(channel: C, piece_delay: Duration) -> Self {
-        Self { channel, mu: Mutex::new(()), piece_delay }
+        Self { channel, mu: Mutex::new(()), piece_delay, next: AtomicU64::new(0) }
     }
 
     /// Runs one shell command (ASCII, no NUL). Commands of at most `BLOCK - 1` bytes go straight
-    /// to selector 7; longer ones are written to `/tmp/.usbcmd.sh` in pieces and run with `sh`.
-    /// The device executes each block asynchronously, so this returns before the command finished.
+    /// to selector 7; longer ones are written to a script in pieces and run with `sh`. The device
+    /// executes each block asynchronously, so this returns before the command finished.
     pub fn command(&self, text: &str) -> io::Result<()> {
         if text.contains('\0') {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "command contains a NUL byte"));
@@ -45,11 +48,15 @@ impl<C: XuChannel> UsbShell<C> {
         if text.len() < BLOCK {
             return self.channel.set(7, &pad(text)?);
         }
-        self.command_locked(": > /tmp/.usbcmd.sh")?;
+        // A script file unique to this command: the device runs each block asynchronously, so two
+        // long commands sharing one script would truncate and rewrite it after the first `sh` had
+        // been launched, and the first command would run a mixed or truncated script as root.
+        let script = format!("/tmp/.usbcmd_{}_{}.sh", process_nonce(), self.next.fetch_add(1, Ordering::Relaxed));
+        self.channel.set(7, &pad(&format!(": > {script}"))?)?;
         // Each piece, quote-escaped, must fit one block itself (no recursion).
         const PREFIX: &str = "printf %s '";
-        const SUFFIX: &str = "' >> /tmp/.usbcmd.sh";
-        let room = BLOCK - 1 - PREFIX.len() - SUFFIX.len();
+        let suffix = format!("' >> {script}");
+        let room = BLOCK - 1 - PREFIX.len() - suffix.len();
         let mut piece = String::new();
         let mut pieces = Vec::new();
         for c in text.chars() {
@@ -61,14 +68,14 @@ impl<C: XuChannel> UsbShell<C> {
         }
         pieces.push(piece);
         for p in pieces {
-            let line = format!("{PREFIX}{p}{SUFFIX}");
+            let line = format!("{PREFIX}{p}{suffix}");
             debug_assert!(line.len() < BLOCK);
             self.channel.set(7, &pad(&line)?)?;
             if !self.piece_delay.is_zero() {
                 std::thread::sleep(self.piece_delay);
             }
         }
-        self.command_locked("sh /tmp/.usbcmd.sh")
+        self.channel.set(7, &pad(&format!("sh {script}"))?)
     }
 
     /// Reads a whole device file through the file channel, always closing it (even on error).
@@ -157,8 +164,21 @@ mod tests {
             cmd.push('y');
         }
         shell.command(&cmd).unwrap();
-        // The script was written in pieces and run.
-        assert!(xu.read_path("/tmp/.usbcmd.sh").len() >= cmd.len());
+        // The script was written in pieces to a unique file and run.
+        let script = format!("/tmp/.usbcmd_{}_0.sh", process_nonce());
+        assert!(xu.read_path(&script).len() >= cmd.len());
+    }
+
+    /// The piece writer escapes each `'` as `'\''`; the script must reproduce the command exactly
+    /// so `sh` runs it verbatim (including a single quote inside the argument).
+    #[test]
+    fn a_long_command_with_a_quote_is_reproduced_by_the_script() {
+        let (shell, xu) = shell();
+        let long = "y".repeat(60);
+        let cmd = format!("printf %s 'it'\\''s {long}' > /tmp/quoted.txt");
+        assert!(cmd.len() >= BLOCK, "the command must take the script path");
+        shell.command(&cmd).unwrap();
+        assert_eq!(xu.read_path("/tmp/quoted.txt"), format!("it's {long}").into_bytes());
     }
 
     #[test]
