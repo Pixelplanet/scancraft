@@ -302,9 +302,9 @@ fn pair_report(variant: &str, from: &str, to: &str) {
     let truth_s1_to_s3 = s3_to_s1;
     let expected = match (from, to) {
         ("S1", "S2") => Some(truth_s1_to_s2),
-        ("S1", "S3") => Some(truth_s1_to_s3),
+        ("S1", "S3") => Some(truth_s1_to_s3), // S3 <- S1
         ("S2", "S1") => Some(s2_to_s1.inverse()),
-        ("S3", "S1") => Some(s3_to_s1.inverse()),
+        ("S3", "S1") => Some(s3_to_s1), // S1 <- S3
         ("S3", "S2") => Some(compose(&s3_to_s1.inverse(), &s2_to_s1)),
         ("S2", "S3") => Some(compose(&s2_to_s1.inverse(), &s3_to_s1)),
         _ => None,

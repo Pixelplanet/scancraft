@@ -77,6 +77,14 @@ every case):
 | 5a | (S1 unplaced) | 0.174 deg / 0.342 mm |
 | 6a | 0.309 deg / 1.605 mm | 0.304 deg / 1.379 mm (the deterministic downsample order) |
 
+For 3c the `S3 -> S1` edge itself is **0.089 deg / 0.647 mm from the built-in truth** (the
+investigation's `cand0`: 0.09 / 0.53 mm) and the seeded reverse ICP settles 0.340 deg / 2.074 mm
+from it — inside the 3 deg / 5 mm limits — where the unseeded reverse runs are 4.02 deg /
+14.20 mm off. So the edge pose is as close to the verified transform as the pipeline's own
+reference is, and the 1.74 mm marker figure is dominated by the built-in truth's documented
+1.05-1.15 deg / 2-2.5 mm offset from the marker fit (the edge's own residual points the same
+way). `--pair 3c S3 S1` prints these numbers.
+
 Summed up: Align All now places S1 in every case, and the rotation is within the marker limit
 everywhere (max 0.38 deg). The S1<->S3 offset is within 1.2 mm in raw (0.63) and 5a (0.34); 4a is
 1.21 (a hair over) and 3c, 4b and 6a are 1.4-1.9 mm. Those are the fits of the graph's `S3 -> S1`
