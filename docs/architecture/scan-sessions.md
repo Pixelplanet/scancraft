@@ -208,6 +208,15 @@ used again. Writers flush whenever their queue runs empty; the capture files are
 start of a capture and every 30 s, so a recording survives a crash with what it needs. Staging
 folders of a crashed, never-saved project are offered at the next start.
 
+A Stop reaches `Capture::Idle` before the pass's scan worker has necessarily ended: the worker can
+still be processing the frame it had queued (at most one), and that frame's row reaches
+`tracking.csv` after the stop's own write. The worker therefore writes the pass's capture files
+once more when it ends, and a save waits for the pass's worker (`worker::ScanWorkers`), so a saved
+project never misses a row. A frame stream that ends without a stop (a device error, a dropped
+connection) ends the capture from `DeviceEvent::ScanWorkerEnded` with an error status instead of
+leaving the interface "capturing" over a dead stream; the pass and its capture record are kept as
+after a stop.
+
 The raw files are recorded while scanning (writer thread, queue bounded at 192 MB; a full queue
 drops records and counts them, it never blocks the stream: HANDOFF §3). They go into the project
 folder, a bundle's working folder, or for a project not saved yet a staging folder under the
