@@ -1,0 +1,182 @@
+; ScanCraft installer (Inno Setup 6). Compiled by build_release.ps1:
+;
+;   ISCC.exe /DAppVersion=0.3.0 /DStageDir=<staged release folder> /DOutDir=<output folder>
+;            /DLicenseFile=<combined licence text> packaging\windows\scancraft.iss
+;
+; Per-user install by default (no administrator rights, %LOCALAPPDATA%\Programs\ScanCraft); the
+; wizard also offers an install for all users (Program Files, needs administrator rights).
+; Silent install for the current user:
+;   ScanCraft-Setup-<version>.exe /VERYSILENT /SUPPRESSMSGBOXES /CURRENTUSER [/DIR=<folder>]
+;       [/TASKS="desktopicon,assoc"] [/LOG=<file>]
+; The uninstaller removes the program, its shortcuts and file types and keeps user data: projects,
+; recordings (%LOCALAPPDATA%\ScanCraft\recordings) and settings (%LOCALAPPDATA%\ScanCraft).
+
+#ifndef AppVersion
+  #define AppVersion "0.0.0"
+#endif
+#ifndef StageDir
+  #error StageDir (the staged release folder) is not defined; build with build_release.ps1
+#endif
+#ifndef OutDir
+  #define OutDir SourcePath + "\..\..\target\dist"
+#endif
+#ifndef LicenseFile
+  #define LicenseFile StageDir + "\LICENSE-MIT"
+#endif
+
+[Setup]
+; Never change the AppId: Windows and later setups find the installation by it.
+AppId={{8E93F3BA-9825-421A-999D-D4720BAAE22B}
+AppName=ScanCraft
+AppVersion={#AppVersion}
+AppVerName=ScanCraft {#AppVersion}
+AppPublisher=ScanCraft contributors
+AppPublisherURL=https://github.com/Pixelplanet/scancraft
+AppSupportURL=https://github.com/Pixelplanet/scancraft/issues
+AppUpdatesURL=https://github.com/Pixelplanet/scancraft/releases
+VersionInfoVersion={#AppVersion}
+VersionInfoProductName=ScanCraft
+VersionInfoDescription=ScanCraft Setup
+; {autopf}: %LOCALAPPDATA%\Programs for the current user, Program Files for all users.
+DefaultDirName={autopf}\ScanCraft
+DefaultGroupName=ScanCraft
+AllowNoIcons=yes
+DisableWelcomePage=no
+DisableDirPage=no
+DisableProgramGroupPage=no
+LicenseFile={#LicenseFile}
+PrivilegesRequired=lowest
+PrivilegesRequiredOverridesAllowed=dialog commandline
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+ChangesAssociations=yes
+CloseApplications=yes
+RestartApplications=no
+SetupIconFile={#SourcePath}\..\icons\scancraft.ico
+UninstallDisplayIcon={app}\scancraft.exe
+UninstallDisplayName=ScanCraft
+OutputDir={#OutDir}
+OutputBaseFilename=ScanCraft-Setup-{#AppVersion}
+Compression=lzma2/max
+SolidCompression=yes
+WizardStyle=modern
+
+[Languages]
+Name: "english"; MessagesFile: "compiler:Default.isl"
+
+[Messages]
+FinishedLabel=Setup has installed [name] on your computer.%n%nClose Revo Scan before connecting to a scanner: only one program can use it at a time.%n%nClick Finish to exit Setup.
+
+[Tasks]
+Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+Name: "assoc"; Description: "Open .scancraft projects and .scancraftz bundles with ScanCraft"; GroupDescription: "File types:"
+
+[Files]
+Source: "{#StageDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+
+[Icons]
+Name: "{group}\ScanCraft"; Filename: "{app}\scancraft.exe"; Comment: "Open 3D scanner software"
+Name: "{group}\ScanCraft (simulated scanner)"; Filename: "{app}\scancraft.exe"; Parameters: "--mock"; Comment: "ScanCraft with a built-in simulated scanner"
+Name: "{group}\ScanCraft (record raw streams)"; Filename: "{app}\ScanCraft (record).bat"; IconFilename: "{app}\scancraft.exe"; Comment: "ScanCraft, also saving the raw stream of every scan to %LOCALAPPDATA%\ScanCraft\recordings"
+Name: "{group}\{cm:UninstallProgram,ScanCraft}"; Filename: "{uninstallexe}"
+Name: "{autodesktop}\ScanCraft"; Filename: "{app}\scancraft.exe"; Comment: "Open 3D scanner software"; Tasks: desktopicon
+
+[Registry]
+; File types: HKA is HKCU\Software\Classes for the current user, HKLM for all users. The
+; uninstaller removes the ProgIDs and the extension values that point at them.
+Root: HKA; Subkey: "Software\Classes\.scancraft"; ValueType: string; ValueName: ""; ValueData: "ScanCraft.Project"; Flags: uninsdeletevalue uninsdeletekeyifempty; Tasks: assoc
+Root: HKA; Subkey: "Software\Classes\.scancraft\OpenWithProgids"; ValueType: string; ValueName: "ScanCraft.Project"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty; Tasks: assoc
+Root: HKA; Subkey: "Software\Classes\ScanCraft.Project"; ValueType: string; ValueName: ""; ValueData: "ScanCraft project"; Flags: uninsdeletekey; Tasks: assoc
+Root: HKA; Subkey: "Software\Classes\ScanCraft.Project"; ValueType: string; ValueName: "FriendlyTypeName"; ValueData: "ScanCraft project"; Tasks: assoc
+Root: HKA; Subkey: "Software\Classes\ScanCraft.Project\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: """{app}\scancraft.exe"",0"; Tasks: assoc
+Root: HKA; Subkey: "Software\Classes\ScanCraft.Project\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\scancraft.exe"" ""%1"""; Tasks: assoc
+Root: HKA; Subkey: "Software\Classes\.scancraftz"; ValueType: string; ValueName: ""; ValueData: "ScanCraft.Bundle"; Flags: uninsdeletevalue uninsdeletekeyifempty; Tasks: assoc
+Root: HKA; Subkey: "Software\Classes\.scancraftz\OpenWithProgids"; ValueType: string; ValueName: "ScanCraft.Bundle"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty; Tasks: assoc
+Root: HKA; Subkey: "Software\Classes\ScanCraft.Bundle"; ValueType: string; ValueName: ""; ValueData: "ScanCraft project bundle"; Flags: uninsdeletekey; Tasks: assoc
+Root: HKA; Subkey: "Software\Classes\ScanCraft.Bundle"; ValueType: string; ValueName: "FriendlyTypeName"; ValueData: "ScanCraft project bundle"; Tasks: assoc
+Root: HKA; Subkey: "Software\Classes\ScanCraft.Bundle\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: """{app}\scancraft.exe"",0"; Tasks: assoc
+Root: HKA; Subkey: "Software\Classes\ScanCraft.Bundle\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\scancraft.exe"" ""%1"""; Tasks: assoc
+
+[Run]
+Filename: "{app}\scancraft.exe"; Description: "Start ScanCraft"; Flags: nowait postinstall skipifsilent
+
+[Code]
+const
+  // The per-user install of the 0.3.0 setup (IExpress + install.ps1).
+  OldKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\ScanCraft';
+
+var
+  OldDir: String;
+
+// The folder of an install made by the old setup, or '' when there is none.
+function FindOldInstall(): String;
+var
+  Loc: String;
+begin
+  Result := '';
+  if RegQueryStringValue(HKCU, OldKey, 'InstallLocation', Loc) and FileExists(AddBackslash(Loc) + 'uninstall.ps1') then
+    Result := RemoveBackslashUnlessRoot(Loc)
+  else begin
+    Loc := ExpandConstant('{localappdata}\Programs\ScanCraft');
+    if FileExists(Loc + '\uninstall.ps1') then
+      Result := Loc;
+  end;
+end;
+
+function InitializeSetup(): Boolean;
+begin
+  OldDir := FindOldInstall();
+  if OldDir <> '' then
+    Log('Found an install of the old ScanCraft setup in ' + OldDir);
+  Result := True;
+end;
+
+function UpdateReadyMemo(Space, NewLine, MemoUserInfoInfo, MemoDirInfo, MemoTypeInfo, MemoComponentsInfo, MemoGroupInfo, MemoTasksInfo: String): String;
+begin
+  Result := '';
+  if OldDir <> '' then
+    Result := 'Earlier ScanCraft installation (removed first, its recordings folder is kept):' + NewLine + Space + OldDir + NewLine + NewLine;
+  Result := Result + MemoDirInfo + NewLine + NewLine;
+  if MemoGroupInfo <> '' then
+    Result := Result + MemoGroupInfo + NewLine + NewLine;
+  if MemoTasksInfo <> '' then
+    Result := Result + MemoTasksInfo + NewLine;
+end;
+
+// Removes the old setup's install (its own uninstall.ps1, quietly: recordings and
+// %LOCALAPPDATA%\ScanCraft are kept), so there are never two installs or two Apps entries.
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Code, I: Integer;
+  Uninstall: String;
+begin
+  Result := '';
+  if OldDir <> '' then begin
+    Uninstall := OldDir + '\uninstall.ps1';
+    Log('Removing the old ScanCraft install: ' + Uninstall);
+    if not Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+        '-NoProfile -ExecutionPolicy Bypass -File "' + Uninstall + '" -Quiet',
+        ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, Code) then
+      Code := -1;
+    Log('Old uninstaller exit code: ' + IntToStr(Code));
+    // It deletes itself (and the folder, if empty) a moment after it ends.
+    I := 0;
+    while FileExists(Uninstall) and (I < 40) do begin
+      Sleep(250);
+      I := I + 1;
+    end;
+    Sleep(1000);
+    if FileExists(OldDir + '\scancraft.exe') or RegKeyExists(HKCU, OldKey) then begin
+      Result := 'The earlier ScanCraft installation in ' + OldDir + ' could not be removed. ' +
+        'Close ScanCraft (stop any scan first) and run Setup again, or remove ScanCraft under Settings > Apps first.';
+      exit;
+    end;
+    Log('Old ScanCraft install removed');
+  end;
+  // An old Apps entry whose folder is gone: remove the entry only.
+  if RegQueryStringValue(HKCU, OldKey, 'UninstallString', Uninstall) and (Pos('uninstall.ps1', Lowercase(Uninstall)) > 0)
+      and (FindOldInstall() = '') then begin
+    Log('Removing the stale Apps entry of the old ScanCraft setup');
+    RegDeleteKeyIncludingSubkeys(HKCU, OldKey);
+  end;
+end;
