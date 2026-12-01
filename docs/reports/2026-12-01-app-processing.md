@@ -39,16 +39,24 @@ Branch `agent/j-20261201-083005-4190`, base `main` @ `3832c2a` (2026-12-01). App
 | `make_solid_offset_summary_names_passes_and_keeps_the_reasons_in_tooltips` | the exact sentences for a correction, a refused, a reduced and a replaced correction, the worst pair, tooltips, and that a below-tolerance note is dropped |
 | `make_solid_offset_summary_is_empty_without_a_correction` | no section for a single pass / offsets off; a refusal alone still shows; reduced-then-left-alone reads as refused |
 | `make_solid_offset_summary_follows_its_tab` | the summary is parked and restored with its project tab |
+| `make_solid_offset_summary_reads_the_reports_skip_reasons` | the classifier on the report's own reason strings: below-tolerance notes dropped, reduced/refused/replaced told apart |
 | `merge_names_the_passes_it_takes_whole_because_isolation_is_not_sure` | the real Merge job on the doubtful plate scene names the pass; the singular/plural note wording |
 | `make_solid_of_the_revo_scans_end_to_end` (ignored, real scans) | still genus 10, 1 component, 0/0 after repair, wall 3.018 mm; `anchor_scan == Some(1)` (S1 is the first imported pass, the reference); prints the summary |
 
-The first three tests use new fields/functions, so they cannot compile on the old code; the Merge
-test drives the old job and its assertion fails on old `main` (the phrase was not in the status).
+The anchor and summary tests use new fields/functions, so they cannot compile on the old code; the
+Merge test drives the old job and its assertion fails on old `main` (the phrase was not in the
+status).
+
+Test runs (branch commits `643c86c`..`a36cc4d`):
+
+- `cargo test --release -p scancraft -p scancraft-ui`: app 195 passed, 0 failed, 6 ignored; UI 15
+  passed.
+- `cargo test --release --workspace`: 740 passed, 0 failed, 22 ignored (52 test binaries).
 
 ## Measurements
 
-Real scans (`revo-shell-v1`), commit `643c86c` (plus the `OffsetSkip` ordering fix in the next
-commit; both runs before it gave the same solid):
+Real scans (`revo-shell-v1`), solid at `643c86c`, summary text at `f90b4b0` (the `OffsetSkip`
+ordering fix; the solid was identical in both runs):
 
 ```bash
 bash tools/testdata/fetch.sh --dest $HOME/testdata
