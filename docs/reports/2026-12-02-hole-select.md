@@ -254,9 +254,9 @@ Seven commits on `agent/j-20261201-202350-71ca` over `dev` `e4224aa`:
 * `893b426` the picker falls back to the working cloud when no pass is placed.
 * `48eda30` this report's workspace and evaluation results.
 
-Run 2 (review fixes) adds two commits on top: `dd0673b` "app/mesh: keep kept-open places in step
-with the project (review fixes)" and a docs commit that records these results. The fixes and
-verdicts are in "Review fixes" above.
+Run 2 (review fixes) adds one fix commit on top, `dd0673b` "app/mesh: keep kept-open places in
+step with the project (review fixes)", plus documentation commits that record the verdicts and
+results. The fixes and verdicts are in "Review fixes" above.
 
 Not touched: `AGENTS.md`, `docs/HANDOFF.md`, `docs/open-issues.md`,
 `docs/architecture/clean-step.md`; the Save dialog, the top bar / AI files, the Connect stage, the
