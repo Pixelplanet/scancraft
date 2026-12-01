@@ -840,6 +840,7 @@ fn tool_body(app: &mut ScanCraftApp, ui: &mut egui::Ui, tool: Tool) {
                     kit::checkbox(ui, &format!("Sharp edges from {top}"), &mut s.solid_sharp_top).on_hover_text("Treat the most trusted pass as clean and dense: a narrower kernel keeps its edges sharp. Leave off for noisy scans (thin plates can open slits).");
                 }
             }
+            solid_keep_section(app, ui);
             kit::note_with_tip(
                 ui,
                 "Builds a closed, watertight solid of a thin-walled part and replaces the mesh. Takes longer than Reconstruct.",
@@ -1248,6 +1249,38 @@ pub(crate) fn solid_marker_label(markers: usize, exact: bool) -> String {
         (n, true) => format!("Remove marker stickers ({n} listed on the surface + found)"),
         (n, false) => format!("Remove marker stickers (up to {n} listed on the surface + found)"),
     }
+}
+
+/// Make Solid's kept-open places: the click tool, the radius of a new marker, and the list with
+/// a remove button each.
+fn solid_keep_section(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
+    let t = Tokens::get();
+    let n = app.solid_keep.len();
+    kit::row(ui, "Keep open", |ui| kit::value_text(ui, &format!("{n} place{}", if n == 1 { "" } else { "s" }), false));
+    kit::slider_row(ui, "Opening radius", &mut app.settings.solid_keep_radius_mm, 0.0..=10.0, 1, "mm").on_hover_text(
+        "Radius of an opening you mark. At 0 it is measured from the scanned hole round the click (the gap in the points), which suits a screw hole.",
+    );
+    let mut remove = None;
+    if n > 0 {
+        ui.add_space(t.space_4);
+        for (i, site) in app.solid_keep.iter().enumerate() {
+            ui.horizontal(|ui| {
+                kit::value_text(ui, &format!("Opening {} · {:.1} mm radius", i + 1, site.radius_mm), false);
+                if kit::button(ui, "Remove", Button::Normal, true).clicked() {
+                    remove = Some(i);
+                }
+            });
+        }
+    }
+    if let Some(i) = remove {
+        app.remove_keep_open_site(i);
+    }
+    ui.add_space(t.space_4);
+    kit::note_with_tip(
+        ui,
+        "Click the points in the view where a hole must stay open (a bracket screw hole): Make Solid cuts a round opening through the wall there.",
+        "Without a mark, Make Solid closes a hole it never saw the inside of. A kept opening is cut through the wall at the marked place with the estimated (or your) radius; the solid stays watertight.",
+    );
 }
 
 /// Fill Holes lists this many holes at most (the largest first); the rest are counted.

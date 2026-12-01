@@ -445,3 +445,22 @@ fn kept_sites_that_are_unusable_change_nothing() {
     assert_eq!(res.mesh.triangles.len(), base.mesh.triangles.len());
 }
 
+
+#[test]
+fn free_radius_reads_a_holes_radius_from_its_points() {
+    // A ring of sheet points around a 2.5 mm hole, on both faces: clicked in the middle (where
+    // the mesh closed it), the free radius is the hole's.
+    let (r, t) = (2.5f32, 3.0f32);
+    let mut pts = plate_with_unseen_bore(12.0, t, r, (0.0, 0.0), 0.4);
+    // Clicking anywhere near the middle of the hole, the nearest sheet point is the rim.
+    for c in [Vec3::ZERO, Vec3::new(0.6, -0.4, 0.0)] {
+        let got = free_radius_mm(&pts.iter().map(|p| (p.position, p.normal)).collect::<Vec<_>>(), c, Vec3::Z, 0.8, 12.0).expect("a rim");
+        assert!((got - r).abs() < 0.7, "free radius {got:.2} at {c:?} (hole {r})");
+    }
+    // Over the solid plate it reads a point spacing, and a click far from any sheet gives None.
+    let solid = free_radius_mm(&pts.iter().map(|p| (p.position, p.normal)).collect::<Vec<_>>(), Vec3::new(-8.0, -8.0, 0.0), Vec3::Z, 0.8, 12.0).expect("plate");
+    assert!(solid < 0.8, "free radius over solid plate {solid:.2}");
+    assert_eq!(free_radius_mm(&pts.iter().map(|p| (p.position, p.normal)).collect::<Vec<_>>(), Vec3::new(0.0, 0.0, 40.0), Vec3::Z, 0.8, 12.0), None);
+    // The points of the other face are not in the slab of a click on a 3 mm wall's far side.
+    pts.clear();
+}

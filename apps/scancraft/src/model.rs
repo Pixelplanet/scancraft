@@ -463,6 +463,34 @@ impl HolePreview {
     }
 }
 
+/// A place the user marked to stay open in Make Solid (project frame): a round opening through
+/// the wall at `centre` on the surface, along `normal` (out of the material), of `radius_mm`.
+/// Saved with the project (empty for projects saved before this existed).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SolidKeepSite {
+    pub centre: [f32; 3],
+    pub normal: [f32; 3],
+    pub radius_mm: f32,
+}
+
+impl SolidKeepSite {
+    pub fn to_mesh_site(&self) -> scancraft_mesh::solid::KeepOpenSite {
+        scancraft_mesh::solid::KeepOpenSite {
+            centre: glam::Vec3::from_array(self.centre),
+            normal: glam::Vec3::from_array(self.normal),
+            radius_mm: self.radius_mm,
+        }
+    }
+}
+
+/// What Make Solid's kept-open picker clicks on: the placed passes' points (project frame) with
+/// their normals.
+pub struct SolidPicking {
+    pub points: std::sync::Arc<Vec<(glam::Vec3, glam::Vec3)>>,
+    /// Every `stride`th point is a click target (the rest only feed the radius estimate).
+    pub stride: usize,
+}
+
 /// A reconstructed surface. The mesh and its GPU copy are shared, as in [`CloudLayer`].
 #[derive(Clone)]
 pub struct MeshLayer {

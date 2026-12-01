@@ -237,6 +237,9 @@ pub fn central(app: &mut ScanCraftApp, root: &mut egui::Ui) {
             if app.tool == Some(crate::model::Tool::FillHoles) {
                 fill_hole_picks(app, ui, &response, view);
             }
+            if app.tool == Some(crate::model::Tool::MakeSolid) {
+                solid_keep_picks(app, ui, &response, view);
+            }
         }
 
         // Ribbon cards.
@@ -542,6 +545,53 @@ fn fill_hole_picks(app: &mut ScanCraftApp, _ui: &egui::Ui, response: &egui::Resp
     };
     if let Some(i) = hit {
         app.toggle_hole(i);
+    }
+}
+
+/// Make Solid's keep-open places in the main view: a ring of the opening's radius round each,
+/// and a click on the points marks a new place (the radius comes from the scanned hole).
+fn solid_keep_picks(app: &mut ScanCraftApp, ui: &egui::Ui, response: &egui::Response, view: Rect) {
+    let t = Tokens::get();
+    let vp = app.camera.view_projection();
+    if response.clicked() && app.busy.is_none() {
+        if let (Some(pos), Some(p)) = (response.interact_pointer_pos(), app.solid_picking.as_ref()) {
+            let mut best: Option<(f32, glam::Vec3, glam::Vec3)> = None;
+            for (q, n) in p.points.iter().step_by(p.stride) {
+                if let Some((s, d)) = project(&vp, view, *q) {
+                    if s.distance(pos) <= 6.0 && best.is_none_or(|(d0, ..)| d < d0) {
+                        best = Some((d, *q, *n));
+                    }
+                }
+            }
+            if let Some((_, q, n)) = best {
+                app.add_keep_open_site(q, n);
+            }
+        }
+    }
+    let painter = ui.painter();
+    for site in &app.solid_keep {
+        let c = glam::Vec3::from_array(site.centre);
+        let n = glam::Vec3::from_array(site.normal).normalize_or_zero();
+        if n == glam::Vec3::ZERO {
+            continue;
+        }
+        let u = if n.x.abs() < 0.9 { n.cross(glam::Vec3::X) } else { n.cross(glam::Vec3::Y) }.normalize();
+        let v = n.cross(u);
+        let ring: Option<Vec<egui::Pos2>> = (0..48)
+            .map(|k| {
+                let a = k as f32 / 48.0 * std::f32::consts::TAU;
+                project(&vp, view, c + (u * a.cos() + v * a.sin()) * site.radius_mm).map(|(s, _)| s)
+            })
+            .collect();
+        if let Some(ring) = ring {
+            for k in 0..ring.len() {
+                painter.line_segment([ring[k], ring[(k + 1) % ring.len()]], egui::Stroke::new(2.0, t.accent));
+            }
+        }
+        if let Some((s, _)) = project(&vp, view, c) {
+            painter.circle_filled(s, 2.5, t.accent);
+            painter.text(s + egui::vec2(8.0, -8.0), egui::Align2::LEFT_BOTTOM, format!("{:.1} mm", site.radius_mm), egui::FontId::proportional(11.0), t.accent);
+        }
     }
 }
 

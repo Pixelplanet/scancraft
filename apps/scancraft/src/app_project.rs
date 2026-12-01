@@ -1418,6 +1418,9 @@ impl ScanCraftApp {
             "solid_cell_mm": s.solid_cell_mm,
             "solid_remove_markers": s.solid_remove_markers,
             "solid_sharp_top": s.solid_sharp_top,
+            "solid_keep_open": self.solid_keep.iter().map(|k| serde_json::json!({
+                "centre": k.centre, "normal": k.normal, "radius_mm": k.radius_mm
+            })).collect::<Vec<_>>(),
             "decimate_ratio": s.decimate_ratio,
             "history": self.history_log(),
         })
@@ -2098,6 +2101,25 @@ impl ScanCraftApp {
             self.settings.merge_outliers = v;
         }
         self.settings.whole_scene = opened.settings.get("whole_scene").and_then(|v| v.as_bool()).unwrap_or(false);
+        // Make Solid's kept-open places (absent in projects saved before them: none).
+        self.solid_keep = opened
+            .settings
+            .get("processing")
+            .and_then(|p| p.get("solid_keep_open"))
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|e| {
+                        let v3 = |k: &str| {
+                            let v = e.get(k)?.as_array()?;
+                            Some([v.first()?.as_f64()? as f32, v.get(1)?.as_f64()? as f32, v.get(2)?.as_f64()? as f32])
+                        };
+                        let radius = e.get("radius_mm")?.as_f64()? as f32;
+                        Some(crate::model::SolidKeepSite { centre: v3("centre")?, normal: v3("normal")?, radius_mm: radius })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         let history_before: Vec<serde_json::Value> = opened.settings.get("processing").and_then(|p| p.get("history")).and_then(|h| h.as_array()).cloned().unwrap_or_default();
         // A recovered project holds changes its bundle does not have yet.
         let saved_generation = if opened.recovered { 0 } else { self.next_generation };

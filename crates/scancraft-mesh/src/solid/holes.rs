@@ -141,6 +141,28 @@ pub(crate) fn cut_keep_open(chi: &mut [f32], grid: &poisson::BandGrid, sites: &[
     cut
 }
 
+/// Radius of the free (unscanned) area of a sheet around `centre`: how far the nearest point of
+/// the sheet, in the plane perpendicular to `normal`, lies from it. That is about the free radius
+/// of a hole whose middle the user clicked; `slab_mm` is how far points may lie off the plane to
+/// count as the sheet, and a nearest point beyond `max_mm` (a click in a wide gap) gives `None`.
+pub fn free_radius_mm(points: &[(Vec3, Vec3)], centre: Vec3, normal: Vec3, slab_mm: f32, max_mm: f32) -> Option<f32> {
+    let n = normal.normalize_or_zero();
+    if n == Vec3::ZERO || !centre.is_finite() {
+        return None;
+    }
+    let mut best = f32::MAX;
+    for (p, _) in points {
+        let d = *p - centre;
+        let t = d.dot(n);
+        if t.abs() > slab_mm {
+            continue;
+        }
+        let r = (d - n * t).length();
+        best = best.min(r);
+    }
+    (best.is_finite() && best > 1e-3 && best <= max_mm).then_some(best)
+}
+
 const PX: f64 = 0.5;
 
 /// Returns the fill points (kind `HoleFill`) and the number of separate patches: connected
