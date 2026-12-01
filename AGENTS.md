@@ -614,3 +614,14 @@ laser model are not built.
   shown $2.00 and $1.39 (DeepSeek peak rates) against $10-19 for the Claude-only chains of
   2026-11-30. Local check: tests of mesh / synth / app pass on Windows, `run.sh --quick --real` runs
   in Git Bash (546 s incl. generating the scenes).
+- 2026-12-01 (later; release 0.3.0 for the user's test session) — Two pool chains (DeepSeek flash
+  build/fix, Claude review, about $1 each): **app-processing** (Make Solid anchors on the reference
+  pass; its offset corrections in the status and the Mesh card's Offsets; Merge names passes taken
+  whole because isolation was not sure) and **scan-capture** (capture files written once the scan
+  worker has ended, saves wait for it, device error ends the capture, Stop while starting stops the
+  stream, 13 simulator tests). Local: a GUI pass of the real app found no blockers and six majors,
+  fixed in `agent/gui-fixes` (Plane Cut / Isolate on the selected pass when passes are unaligned,
+  export format and absolute path, Undo of a mesh, Fill Holes counts, Scan card button, version
+  0.3.0, opened projects land on a fitting stage) and on the integration branch (counts at Stop =
+  saved = reopened = capture record; Offsets in the Mesh card). Workspace 772 passed. UI cleanup
+  list for later: open-issues §3.5.

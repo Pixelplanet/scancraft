@@ -19,7 +19,11 @@ isolation is merged after its fix chain (no false "not sure" on the real scans;
 [report](reports/2026-11-30-fix-clean-iso.md)); an accepted ambiguous placement stays marked as a
 guess; the real Revo scans are a published test set (`testdata/README.md`). Make Solid's tilt correction between passes is merged too
 (2026-12-01): on the real scans it gives the same solid as before (its offset-only fallback acts,
-the tilt is refused there). Evaluations: `tools/eval/run.sh` / `compare.py` (`tools/eval/README.md`).
+the tilt is refused there). Evaluations: `tools/eval/run.sh` / `compare.py` (`tools/eval/README.md`). **0.3.0 (2026-12-01)** for the first test
+session with a moving POP 4: capture records complete after Stop (a save waits for the scan
+worker), a device error ends the capture, Plane Cut / Isolate on the selected pass when passes are
+unaligned, Export to the project folder with a mesh format once a mesh exists, Make Solid anchored
+on the reference pass with its corrections in the Mesh card. UI cleanup list: open-issues §3.5.
 Open points: open-issues §2.8.
 
 **Update 2026-11-29, later (follow-ups, branch `agent/day-integration`):** the app now uses the new

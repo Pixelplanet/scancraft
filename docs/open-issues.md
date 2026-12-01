@@ -764,8 +764,8 @@ Four agent-pool chains (build → code review [+ measurement re-check] → fix �
    before (round 1 without the fallback: genus 17; the first build: 22). **Open:** on the real
    part the tilt itself is never applied (S2 refused by the pair check, S3 by the 0.4 mm
    translation cap, its 0.41 mm lying across the overlap); only the offset-only fallback acts there.
-   Synthetic: 5 multi-pass scenes better, none worse; Make Solid about 9 % slower. The app does not
-   pass its reference pass as `anchor_scan` and does not show `scan_skips` / `scan_pairs` yet.
+   Synthetic: 5 multi-pass scenes better, none worse; Make Solid about 9 % slower. Since 2026-12-01 the app
+   passes its reference pass as `anchor_scan` and lists the corrections in the Mesh card (Offsets).
    Reports `docs/reports/2026-11-30-fix-solid-tilt.md`, `2026-11-30-fix-solid-tilt-2.md`.
 4. **Automatic isolation (merged 2026-11-30 as one squash commit, fix chain
    `agent/j-20261130-105702-4f8b`).** `OnlyThePlane` no longer depends on clutter: a plane keeping
@@ -893,6 +893,26 @@ Deferred follow-up to `agent/sam-fast` (after the multi-object test scene in `ag
 - **Pre-capture gating / Live Preview prompting:** `preview_worker` does not accept SAM 2.1 clicks yet, and hitting **Start Capture** starts fusing immediately while `latest_ai` is still `None`, so background points are recorded until the user clicks the object in the Colour inset. Gate recording or allow clicking/locking the object mask in Live Preview first.
 - **Hold on lost mask:** in `worker.rs`, if SAM 2.1 loses tracking or dips below `min_iou`, the worker falls back to passing the unmasked depth frame through instead of holding/skipping fusion for that frame, letting background points leak in.
 - **Discoverability and live controls:** surface the live AI toggle more prominently when enabled, add a **Reset mask** button, and support Shift/right-click **Exclude** points in the live Colour view.
+
+### 3.5 UI cleanup pass (planned after the 2026-12-01 test session)
+
+The user collects on-screen problems while testing the 0.3.0 build; the GUI checks of 2026-12-01
+found these (screenshots outside the repo: `E:\Claude\eval\gui-pass\shots`, `E:\Claude\eval\integ\shots`):
+- **Sliders of one card differ in length and their value boxes do not line up** (camera inset:
+  Exposure / Gain / Near / Far; seen by the user). Cause: `kit::slider`
+  (`crates/scancraft-ui/src/kit/form.rs` ~269) sizes the value editor to the row's own text and gives
+  the slider the rest. Fix in the kit: one shared right-aligned value column per card.
+- Truncated texts: Make Solid's "Remove marker stickers (27 listed on th…", the Export file name
+  field, Selected pass Object / Source rows; the status line after Make Solid is cut off (its full
+  text is in the Mesh card's Offsets and in the status tooltip).
+- A project just scanned and opened again lands on Clean with the whole pass tinted red ("not sure").
+- An unexplained amber dot on a freshly scanned pass; Camera Inset looks active with no scanner.
+- Align All lists a composed pair (RMS 0.79 mm) next to "Good" without saying it is composed.
+- History "0.0 MB held"; bundle tab name shortened despite free room; Plane Cut card's last note
+  line clipped at 1600x1000.
+- Test only: `a_continued_pass_of_a_read_only_project_keeps_both_sessions_when_saved_elsewhere`
+  failed under load twice on 2026-12-01 (replay translation 0.17 mm > 0.05 mm, `missing > 0`),
+  passes alone; cause not traced.
 
 ## 4. Planned for later
 
