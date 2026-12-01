@@ -273,18 +273,36 @@ pub(crate) fn solid_message(r: &scancraft_mesh::SolidReport, analysis: &scancraf
     );
     let lines = solid_offset_lines(r, names);
     if !lines.is_empty() {
+        // The status line is one line on screen: a refusal matters more than a pass that moved,
+        // and the whole list is in the card.
+        let shown = status_offset_lines(&lines);
         message.push_str(" · ");
-        message.push_str(&lines.iter().map(SolidOffsetLine::sentence).collect::<Vec<_>>().join(" · "));
+        message.push_str(&shown.iter().map(|l| l.sentence()).collect::<Vec<_>>().join(" · "));
+        if shown.len() < lines.len() {
+            message.push_str(&format!(" · … and {} more in the Make Solid card", lines.len() - shown.len()));
+        }
     }
     message
 }
 
+/// The lines the status line carries at most; the Make Solid card shows every one.
+const STATUS_OFFSET_LINES: usize = 4;
+
+/// The offset lines for the status line: the problems first (they matter most), then the rest,
+/// at most [`STATUS_OFFSET_LINES`].
+fn status_offset_lines(lines: &[SolidOffsetLine]) -> Vec<&SolidOffsetLine> {
+    let mut shown: Vec<&SolidOffsetLine> = lines.iter().filter(|l| l.problem).collect();
+    shown.extend(lines.iter().filter(|l| !l.problem));
+    shown.truncate(STATUS_OFFSET_LINES);
+    shown
+}
+
 /// What a skip of the offset correction says happened to the scan. Ordered by strength: a scan
 /// that ends up left alone (refused) says so even after a tilt was halved first, and one whose
-/// refused correction was replaced by the offset-only shift says that.
+/// refused correction was replaced by the offset-only correction says that.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum OffsetSkip {
-    /// A tilt halved or dropped, or a pair weighted up, so the correction fits the pairs.
+    /// A tilt halved, dropped or scaled, so the correction fits the pairs.
     Reduced,
     /// The pair check's steps used up, the scan left as it is: no full correction.
     Refused,
@@ -294,21 +312,36 @@ enum OffsetSkip {
 
 /// Which of the report's skip reasons is worth telling the user, and how. Notes about a
 /// correction that was simply below the tolerance (`"correction of 0.001 mm RMS is below 0.01
-/// mm"`) are not.
+/// mm"`, also after a lever-arm note) are not, and neither is a pair refit that changed nothing
+/// but its weight. The pair check and the caps write what they did at the end of the reason.
 fn offset_skip_kind(why: &str) -> Option<(OffsetSkip, &'static str)> {
-    if why.starts_with("no full correction was kept") {
-        Some((OffsetSkip::Replaced, "correction replaced by an offset-only shift"))
-    } else if why.starts_with("the correction would") {
-        if why.contains("left alone") || why.ends_with("no further correction") {
-            Some((OffsetSkip::Refused, "correction refused"))
-        } else {
-            Some((OffsetSkip::Reduced, "correction reduced to fit the other passes"))
-        }
-    } else if why.starts_with("misalignment") || why.starts_with("no direction of the motion") {
-        Some((OffsetSkip::Refused, "correction refused"))
-    } else {
-        None
+    if why.contains(" is below ") {
+        return None;
     }
+    if why.starts_with("no full correction was kept") {
+        return Some((OffsetSkip::Replaced, "correction replaced by an offset-only correction"));
+    }
+    if why.starts_with("misalignment") || why.starts_with("no direction of the motion") {
+        return Some((OffsetSkip::Refused, "correction refused"));
+    }
+    if why.ends_with(": tilt halved") || why.ends_with(": tilt dropped") {
+        return Some((OffsetSkip::Reduced, "correction reduced to fit the other passes"));
+    }
+    if why.ends_with(": left alone") || why.ends_with(": left alone (the check's steps are used up)") || why.ends_with(": no further correction") {
+        return Some((OffsetSkip::Refused, "correction refused"));
+    }
+    if why.ends_with(": refitted with that pair weighted up") {
+        // The fit was only re-weighted, then applied: nothing was reduced.
+        return None;
+    }
+    if why.starts_with("the correction would") && why.contains("tilt scaled to ") {
+        return Some((OffsetSkip::Reduced, "correction reduced to keep its far points in place"));
+    }
+    if why.starts_with("the correction would") && why.ends_with(" mm)") {
+        // The far-point displacement cap (`(limit N mm)`): the correction was refused.
+        return Some((OffsetSkip::Refused, "correction refused"));
+    }
+    None
 }
 
 /// Make Solid's offset summary: one line per corrected pass, one per refused, reduced or replaced
@@ -316,6 +349,7 @@ fn offset_skip_kind(why: &str) -> Option<(OffsetSkip, &'static str)> {
 /// Empty when the offsets were not equalised (one pass, or offsets off).
 pub(crate) fn solid_offset_lines(r: &scancraft_mesh::SolidReport, names: &[(u8, String)]) -> Vec<SolidOffsetLine> {
     let name = |scan: u8| names.iter().find(|(s, _)| *s == scan).map(|(_, n)| n.clone()).unwrap_or_else(|| format!("Pass {scan}"));
+    let corrected: Vec<u8> = r.scan_corrections.iter().map(|c| c.scan).collect();
     let mut lines = Vec::new();
     for c in &r.scan_corrections {
         let shift = c.mean_shift_mm.abs();
@@ -342,11 +376,16 @@ pub(crate) fn solid_offset_lines(r: &scancraft_mesh::SolidReport, names: &[(u8, 
             None => skipped.push((*scan, kind, text, vec![why.clone()])),
         }
     }
-    for (scan, _, text, reasons) in skipped {
+    for (scan, kind, text, reasons) in skipped {
+        // A scan that already moved earlier in the fit and then had a further correction refused
+        // says so: next to its "moved" line, "correction refused" would read as a contradiction.
+        let text = if kind == OffsetSkip::Refused && corrected.contains(&scan) { "further correction refused" } else { text };
         lines.push(SolidOffsetLine { label: name(scan), text: text.to_string(), tip: Some(reasons.join("; ")), problem: true });
     }
     if !lines.is_empty() {
-        if let Some(worst) = r.scan_pairs.iter().filter(|p| p.samples_before > 0).max_by(|a, b| a.rms_before_mm.total_cmp(&b.rms_before_mm)) {
+        // A pair that is no longer observed after the correction (`samples_after == 0`, its RMS
+        // filled in as 0) cannot be shown as having improved to 0 mm.
+        if let Some(worst) = r.scan_pairs.iter().filter(|p| p.samples_before > 0 && p.samples_after > 0).max_by(|a, b| a.rms_before_mm.total_cmp(&b.rms_before_mm)) {
             lines.push(SolidOffsetLine {
                 label: "Worst pair".to_string(),
                 text: format!("{}–{} {:.2} → {:.2} mm RMS", name(worst.a), name(worst.b), worst.rms_before_mm, worst.rms_after_mm),
@@ -3028,7 +3067,8 @@ impl ScanCraftApp {
                 let input = self.solid_input();
                 let names = input.passes_info().1;
                 let job = SolidJob::from_settings(s);
-                self.solid_offsets = None;
+                // The summary belongs to the mesh it was made with: a failed run keeps the old
+                // mesh, so it keeps the old summary; a successful one sets the new one.
                 self.spawn_undoable("Making the solid", "Make Solid", move || match make_solid(input, job) {
                     Ok(solid) => {
                         let analysis = Mesher::analyze(&solid.mesh);
@@ -3586,9 +3626,8 @@ mod tests {
         assert!(app.busy.is_none(), "the job did not finish in {JOB_LIMIT:?}: {}", app.status);
     }
 
-    #[test]
-    fn make_solid_replaces_the_mesh_with_a_closed_solid_and_undo_takes_it_back() {
-        // Both faces of a spherical cap with a 3 mm wall, normals out of the material.
+    /// Both faces of a spherical cap with a 3 mm wall, normals out of the material.
+    fn spherical_cap() -> Vec<Point3D> {
         let mut points = Vec::new();
         for (r, sign) in [(30.0f32, 1.0f32), (27.0, -1.0)] {
             let n = (4.0 * std::f32::consts::PI * r * r / 0.25) as usize;
@@ -3602,6 +3641,12 @@ mod tests {
                 points.push(Point3D { position: (d * r).to_array(), normal: (d * sign).to_array(), ..Point3D::new([0.0; 3]) });
             }
         }
+        points
+    }
+
+    #[test]
+    fn make_solid_replaces_the_mesh_with_a_closed_solid_and_undo_takes_it_back() {
+        let points = spherical_cap();
         let mut app = app();
         // An imported pass: Make Solid reads each placed pass's own surface.
         add_fixed_pass(&mut app, 1, points, Transform::default());
@@ -3620,6 +3665,20 @@ mod tests {
         assert!(mesh.analysis.signed_volume_mm3 > 5_000.0, "{:?}", mesh.analysis);
         app.undo();
         assert!(app.mesh.is_none());
+    }
+
+    #[test]
+    fn a_failed_make_solid_keeps_the_old_mesh_and_its_offset_summary() {
+        // The summary belongs to the mesh it was made with: a run that fails must not take it
+        // away while the old mesh stays.
+        let mut app = with_results();
+        app.solid_offsets = Some(vec![SolidOffsetLine { label: "Scan 1".into(), text: "moved 0.15 mm along its surface".into(), tip: None, problem: false }]);
+        // The passes hold points without normals, so Make Solid fails after it starts.
+        app.run_tool(Tool::MakeSolid);
+        finish_job(&mut app);
+        assert!(app.mesh.is_some(), "the old mesh stays");
+        assert_eq!(app.solid_offsets.as_ref().map(Vec::len), Some(1), "the failed run did not take the old summary away");
+        assert_eq!(app.tone, Tone::Error);
     }
 
     #[test]
@@ -4222,21 +4281,35 @@ mod tests {
     #[test]
     fn make_solid_anchors_the_offsets_on_the_reference_pass() {
         let mut app = app();
+        let cap = spherical_cap();
         // Imported passes: the first one becomes the reference.
-        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
-        add_fixed_pass(&mut app, 2, table_and_block(), Transform::default());
-        assert_eq!(app.solid_input().passes_info(), (Some(1), vec![(1, "Scan 1".into()), (2, "Scan 2".into())]));
+        add_fixed_pass(&mut app, 1, cap.clone(), Transform::default());
+        add_fixed_pass(&mut app, 2, cap.clone(), Transform::default());
+        add_fixed_pass(&mut app, 3, cap, Transform::default());
+        app.settings.whole_scene = true;
+        app.settings.solid_cell_mm = 0.5;
+        assert_eq!(
+            app.solid_input().passes_info(),
+            (Some(1), vec![(1, "Scan 1".into()), (2, "Scan 2".into()), (3, "Scan 3".into())])
+        );
         // The reference is taken wherever it sits in the list (scan ids follow the placed order).
-        app.set_reference(2);
+        app.set_reference(3);
+        assert_eq!(app.solid_input().passes_info().0, Some(3));
+        // An unplaced pass takes no scan id: pass 1 left out, the reference pass 3 is scan 2.
+        app.passes[0].meta.alignment = AlignState::Unaligned;
         assert_eq!(app.solid_input().passes_info().0, Some(2));
+        // The anchor must reach the library, not just `passes_info`.
+        let solid = make_solid(app.solid_input(), SolidJob::from_settings(&app.settings)).expect("Make Solid");
+        assert_eq!(solid.report.anchor_scan, Some(2), "the reference pass (pass 3, scan 2) anchors the offsets");
         // No reference pass set: the library picks the most trusted scan (the lowest id).
         for p in &mut app.passes {
             p.meta.alignment = AlignState::aligned(AlignMethod::Auto, None);
         }
         assert_eq!(app.solid_input().passes_info().0, None);
-        // A single pass has no offsets to equalise at all.
+        // A single pass can still be the reference (the library equalises nothing for it).
         app.passes.truncate(1);
-        assert_eq!(app.solid_input().passes_info(), (None, vec![(1, "Scan 1".into())]));
+        app.set_reference(1);
+        assert_eq!(app.solid_input().passes_info(), (Some(1), vec![(1, "Scan 1".into())]));
     }
 
     /// A correction as the offset equalisation reports one: moved along its normals, turned by
@@ -4283,7 +4356,7 @@ mod tests {
         report.scan_corrections = vec![scan_correction(2, 0.152, 0.0), scan_correction(3, -2.5, 0.12)];
         report.scan_skips = vec![
             (4, "no full correction was kept (see above): the median offset of 0.2 mm along its normals was applied instead (the offset-only rule)".into()),
-            (2, "the correction would take the mean offset to scan 1 over their overlap (centre (1, 2, 3)) from 0.300 to 0.400 mm (limit +0.05 mm): halved the tilt".into()),
+            (2, "the correction would take the mean offset to scan 1 over their overlap (centre (1, 2, 3)) from 0.300 to 0.400 mm (limit +0.05 mm): tilt halved".into()),
             // Not a refusal: a correction simply below the tolerance is not worth a line.
             (3, "correction of 0.001 mm RMS is below 0.01 mm".into()),
         ];
@@ -4295,7 +4368,7 @@ mod tests {
             vec![
                 "Scan 2 moved 0.15 mm along its surface",
                 "Scan 3 moved 2.50 mm along its surface and turned 0.12°",
-                "Scan 4: correction replaced by an offset-only shift",
+                "Scan 4: correction replaced by an offset-only correction",
                 "Scan 2: correction reduced to fit the other passes",
                 "Worst pair: Scan 1–Scan 2 0.30 → 0.12 mm RMS",
             ]
@@ -4303,26 +4376,75 @@ mod tests {
         // Reasons live in the tooltips of the refused/replaced lines; corrections have none.
         assert!(lines[0].tip.is_none() && lines[1].tip.is_none());
         assert!(lines[2].tip.as_deref().is_some_and(|t| t.contains("offset-only rule")));
-        assert!(lines[3].tip.as_deref().is_some_and(|t| t.contains("halved the tilt")));
+        assert!(lines[3].tip.as_deref().is_some_and(|t| t.contains("tilt halved")));
         assert!(lines[2].problem && lines[3].problem && !lines[0].problem && !lines[4].problem);
-        // The status line carries the same summary after the solid's own numbers.
+        // The status line carries the problems first, at most four lines, and says where the rest
+        // is: the worst pair (the last line) does not fit.
         let analysis = Mesher::analyze(&Mesh::default());
         let message = solid_message(&report, &analysis, &names);
         assert!(message.starts_with("Solid of"), "{message}");
-        assert!(message.ends_with(&text.join(" · ")), "{message}");
+        assert!(
+            message.ends_with(
+                "Scan 4: correction replaced by an offset-only correction · Scan 2: correction reduced to fit the other passes · \
+                 Scan 2 moved 0.15 mm along its surface · Scan 3 moved 2.50 mm along its surface and turned 0.12° · \
+                 … and 1 more in the Make Solid card"
+            ),
+            "{message}"
+        );
     }
 
     #[test]
     fn make_solid_offset_summary_reads_the_reports_skip_reasons() {
-        // The report's free-text reasons (its own `is_refusal` prefixes): a note about a
-        // correction below the tolerance is not shown, everything the user must know is.
+        // The report's free-text reasons, word for word as `crates/scancraft-mesh/src/solid/prep.rs`
+        // writes them (the pair check and the caps end in what they did).
         assert_eq!(offset_skip_kind("correction of 0.001 mm RMS is below 0.01 mm"), None);
         assert_eq!(offset_skip_kind("fitted tilt is small; the rest, 0.003 mm RMS, is below 0.01 mm"), None);
+        assert_eq!(
+            offset_skip_kind(
+                "the correction would carry a tilt that moves its overlap by 0.100 mm out to 0.500 mm at the scan's far points \
+                 (lever limit 2 x, 0.200 mm beyond): tilt scaled to 50 %; the rest, 0.003 mm RMS, is below 0.01 mm"
+            ),
+            None
+        );
         assert_eq!(offset_skip_kind("no direction of the motion is fixed by the overlap").unwrap().0, OffsetSkip::Refused);
-        assert_eq!(offset_skip_kind("misalignment, not a bias: fitted 2.00 deg").unwrap().0, OffsetSkip::Refused);
-        assert_eq!(offset_skip_kind("the correction would take ... (limit +0.08 mm): tilt halved").unwrap().0, OffsetSkip::Reduced);
-        assert_eq!(offset_skip_kind("the correction would take ... (limit +0.08 mm): left alone").unwrap().0, OffsetSkip::Refused);
+        assert_eq!(offset_skip_kind("misalignment, not a bias: fitted 2.00 deg, translation 1.00 mm").unwrap().0, OffsetSkip::Refused);
+        assert_eq!(offset_skip_kind("the correction would take the mean offset from 0.140 to 0.320 mm (limit +0.08 mm): tilt halved").unwrap().0, OffsetSkip::Reduced);
+        assert_eq!(offset_skip_kind("the correction would take the mean offset from 0.140 to 0.360 mm (limit +0.08 mm): tilt dropped").unwrap().0, OffsetSkip::Reduced);
+        assert_eq!(offset_skip_kind("the correction would take the mean offset from 0.140 to 0.360 mm (limit +0.08 mm): left alone").unwrap().0, OffsetSkip::Refused);
+        assert_eq!(
+            offset_skip_kind("the correction would take the mean offset from 0.140 to 0.360 mm (limit +0.08 mm): left alone (the check's steps are used up)").unwrap().0,
+            OffsetSkip::Refused
+        );
+        assert_eq!(
+            offset_skip_kind("the correction would take the mean offset from 0.140 to 0.360 mm (limit +0.08 mm): no further correction").unwrap().0,
+            OffsetSkip::Refused
+        );
+        // The fit was only re-weighted (and then applied): nothing was reduced.
+        assert_eq!(
+            offset_skip_kind("the correction would take the mean offset from 0.140 to 0.360 mm (limit +0.08 mm): refitted with that pair weighted up"),
+            None
+        );
+        // A cap refusal is a refusal, not a reduction.
+        assert_eq!(offset_skip_kind("the correction would move the scan's far points by 2.00 mm (limit 1.50 mm)").unwrap().0, OffsetSkip::Refused);
+        // The lever-arm limit scales the tilt down (the correction is applied reduced).
+        assert_eq!(
+            offset_skip_kind(
+                "the correction would carry a tilt that moves its overlap by 0.100 mm out to 0.500 mm at the scan's far points \
+                 (lever limit 2 x, 0.200 mm beyond): tilt scaled to 50 %"
+            )
+            .unwrap()
+            .0,
+            OffsetSkip::Reduced
+        );
         assert_eq!(offset_skip_kind("no full correction was kept (see above): ... (the offset-only rule)").unwrap().0, OffsetSkip::Replaced);
+        // The offset-only fallback itself was refused: the scan stays uncorrected, so the line is
+        // the same "correction refused" (its tooltip collects both reasons).
+        assert_eq!(
+            offset_skip_kind("the offset-only correction of 0.200 mm would take the mean offset to scan 1 over their overlap (centre (1, 2, 3)) from 0.300 to 0.400 mm (limit +0.08 mm): left alone")
+                .unwrap()
+                .0,
+            OffsetSkip::Refused
+        );
     }
 
     #[test]
@@ -4367,6 +4489,62 @@ mod tests {
         assert_eq!(lines[0].text, "correction refused");
         let tip = lines[0].tip.as_deref().unwrap_or_default();
         assert!(tip.contains("tilt halved") && tip.contains("left alone"), "{tip}");
+    }
+
+    #[test]
+    fn make_solid_offset_summary_says_further_correction_refused_after_a_move() {
+        // The pair check can refuse a scan's next correction after an earlier round moved it:
+        // next to "moved 0.15 mm", "correction refused" would read as a contradiction.
+        let names = scan_names();
+        let mut report = scancraft_mesh::SolidReport::default();
+        report.scan_corrections = vec![scan_correction(2, 0.15, 0.0)];
+        report.scan_skips = vec![(2, "the correction would take the mean offset from 0.14 to 0.36 mm (limit +0.08 mm): no further correction".into())];
+        let lines = solid_offset_lines(&report, &names);
+        let text: Vec<&str> = lines.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(text, vec!["moved 0.15 mm along its surface", "further correction refused"]);
+        // A scan that never moved says "correction refused".
+        report.scan_corrections.clear();
+        let lines = solid_offset_lines(&report, &names);
+        assert_eq!(lines[0].text, "correction refused");
+    }
+
+    #[test]
+    fn make_solid_offset_summary_ignores_a_pair_no_longer_observed() {
+        // The library fills (0, 0, 0, 0) for a pair missing from the last stats: it must not be
+        // shown as having improved to 0.00 mm RMS.
+        let names = scan_names();
+        let mut report = scancraft_mesh::SolidReport::default();
+        report.scan_corrections = vec![scan_correction(2, 0.15, 0.0)];
+        let mut gone = scan_pair(1, 2, 0.30, 0.0);
+        gone.samples_after = 0;
+        report.scan_pairs = vec![gone, scan_pair(1, 3, 0.05, 0.03)];
+        let lines = solid_offset_lines(&report, &names);
+        let worst = lines.iter().find(|l| l.label == "Worst pair").expect("a worst pair");
+        assert_eq!(worst.text, "Scan 1–Scan 3 0.05 → 0.03 mm RMS");
+    }
+
+    #[test]
+    fn make_solid_offset_status_stays_short_and_puts_the_problems_first() {
+        let names: Vec<(u8, String)> = (1..=7).map(|s| (s, format!("Scan {s}"))).collect();
+        let mut report = scancraft_mesh::SolidReport::default();
+        report.scan_corrections = (1..=6).map(|s| scan_correction(s, 0.1 * s as f32, 0.0)).collect();
+        report.scan_skips = vec![(7, "misalignment, not a bias: fitted 2.00 deg".into())];
+        let lines = solid_offset_lines(&report, &names);
+        assert_eq!(lines.len(), 7, "six corrections and the refusal");
+        let analysis = Mesher::analyze(&Mesh::default());
+        let message = solid_message(&report, &analysis, &names);
+        assert!(
+            message.ends_with(
+                "Scan 7: correction refused · Scan 1 moved 0.10 mm along its surface · \
+                 Scan 2 moved 0.20 mm along its surface · Scan 3 moved 0.30 mm along its surface · \
+                 … and 3 more in the Make Solid card"
+            ),
+            "{message}"
+        );
+        // A list short enough fits as it is, problems first.
+        report.scan_corrections.truncate(1);
+        let message = solid_message(&report, &analysis, &names);
+        assert!(message.ends_with("Scan 7: correction refused · Scan 1 moved 0.10 mm along its surface"), "{message}");
     }
 
     #[test]
