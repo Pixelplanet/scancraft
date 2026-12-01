@@ -31,6 +31,9 @@ pub enum PickPurpose {
     SaveFolder,
     /// The bundle file Save Project writes (`.scancraftz`).
     SaveBundle,
+    /// Save As for a project that has no place yet, asked from a close or quit question: one
+    /// bundle file, saved as soon as it is picked.
+    SaveProjectAs,
     /// The folder bundles are unpacked into while open (the working-folder root).
     WorkRoot,
     /// The file an export writes.
@@ -123,6 +126,13 @@ impl FilePicker {
                 PickPurpose::SaveFolder => dialog.set_title("Save Project into Folder").pick_folder().into_iter().collect(),
                 PickPurpose::SaveBundle => {
                     let mut dialog = dialog.set_title("Save as Bundle").add_filter("ScanCraft bundle", &["scancraftz"]);
+                    if let Some(name) = &name {
+                        dialog = dialog.set_file_name(name);
+                    }
+                    dialog.save_file().into_iter().collect()
+                }
+                PickPurpose::SaveProjectAs => {
+                    let mut dialog = dialog.set_title("Save Project As").add_filter("ScanCraft bundle", &["scancraftz"]);
                     if let Some(name) = &name {
                         dialog = dialog.set_file_name(name);
                     }

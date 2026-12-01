@@ -1119,12 +1119,15 @@ fn marker_map_layer(app: &ScanCraftApp, t: &Tokens) -> Option<(u64, Arc<Vec<scan
     // where the pass has no points (Revo lists stickers on parts it cut from its preview) are
     // not drawn: Make Solid does not use them either.
     let on_scan = app.marker_use(pass);
-    let map: Vec<([f32; 3], bool)> = pass
+    // A previewed pass is drawn at its candidate pose: its markers go with it.
+    let world = app.marker_points(pass);
+    let map: Vec<(glam::Vec3, bool)> = pass
         .markers
         .iter()
+        .zip(world)
         .enumerate()
         .filter(|(k, _)| on_scan.as_ref().is_none_or(|u| u.on_scan.get(*k).copied().unwrap_or(true)))
-        .map(|(_, m)| (m.centre.to_array(), m.matched))
+        .map(|(_, (m, w))| (w, m.matched))
         .collect();
     if map.is_empty() || !pass.layer.visible {
         return None;
@@ -1133,8 +1136,7 @@ fn marker_map_layer(app: &ScanCraftApp, t: &Tokens) -> Option<(u64, Arc<Vec<scan
     let grey = t.timeline_marker;
     let points: Vec<scancraft_render::GpuPoint> = map
         .iter()
-        .map(|(p, matched)| {
-            let w = pass.meta.transform.transform_point3(glam::Vec3::from(*p));
+        .map(|(w, matched)| {
             let c = if *matched { green } else { grey };
             scancraft_render::GpuPoint { position: w.to_array(), normal: [0, 0, 127, 0], color: [c.r(), c.g(), c.b(), 128] }
         })

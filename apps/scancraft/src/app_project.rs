@@ -666,6 +666,27 @@ impl ScanCraftApp {
         }
     }
 
+    /// The project <- pass transform `pass` is drawn at right now: the candidate an Align Pass,
+    /// Align All or Refine All preview would place it with, else its own pose. Markers and
+    /// anything else belonging to the pass follow the same transform, so they do not float away
+    /// from the previewed points.
+    pub fn shown_transform(&self, pass: u32) -> Option<Transform> {
+        if let Some(a) = self.align_preview.as_ref().filter(|a| a.pass == pass) {
+            return Some(a.alignment.transform);
+        }
+        match &self.poses_preview.as_ref()?.proposal {
+            Proposal::AlignAll(o) => o.placements.iter().find(|p| p.id == pass && !p.reference).and_then(|p| p.pose),
+            Proposal::Refine(o) => o.poses.iter().find(|(id, _)| *id == pass).map(|(_, t)| *t),
+        }
+    }
+
+    /// The marker dots of `pass`, in the project frame, as the view draws them: through the
+    /// preview transform when a preview moves the pass, else its own pose.
+    pub fn marker_points(&self, pass: &ScanPass) -> Vec<glam::Vec3> {
+        let t = self.shown_transform(pass.id).unwrap_or(pass.meta.transform);
+        pass.markers.iter().map(|m| t.transform_point3(m.centre)).collect()
+    }
+
     /// Make Solid's input (see [`SolidInput`]): the included, placed passes, as Merge takes them.
     /// Which of `pass`'s markers lie on its scan and on its isolated object, as Make Solid filters
     /// them ([`markers_on_surface`]). Computed once per content of the pass (its points, markers
