@@ -424,12 +424,16 @@ pub fn status_bar(app: &mut ScanCraftApp, root: &mut egui::Ui) {
         let painter = ui.painter().clone();
         painter.hline(r.x_range(), r.top() + 0.5, t.primary_border(t.border));
         let mut right = r.right() - t.space_6;
+        let before = right;
+        right = kit::status_item(&painter, r, right, None, &crate::capture::window_title(), t.text_dim, false);
+        ui.interact(Rect::from_min_max(pos2(right, r.top()), pos2(before, r.bottom())), ui.id().with("status_version"), egui::Sense::hover())
+            .on_hover_text(format!("Build {}", crate::capture::version_label()));
         let live = app.capture != Capture::Idle || app.previewing;
         let distance = match (live, app.distance_mm) {
             (true, Some(d)) => format!("{d:.0} mm"),
             _ => "—".to_string(),
         };
-        right = kit::status_item(&painter, r, right, None, &format!("Distance {distance}"), t.text_dim, false);
+        right = kit::status_item(&painter, r, right, None, &format!("Distance {distance}"), t.text_dim, true);
         let points = thousands(app.total_points());
         right = kit::status_item(&painter, r, right, None, &format!("{points} points"), t.text_dim, true);
         // Honest rates: frames arriving from the scanner, and (in marker modes) frames that carried
