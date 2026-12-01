@@ -1,8 +1,14 @@
 # POP 4 over USB: plan (2026-12-01)
 
-Status: **phase 0 done (go)**: the read-only probe found both cameras, the extension unit and
-the file channel on Windows' own drivers, and read the calibration over USB
-(`docs/protocol/captures/2026-12-01-usb-probe.md`). No streaming yet. ScanCraft finds the POP 4 only over the network today
+Status: **phase 0 done (go); phase 1 mostly done (go)**, 2026-12-01.
+- Phase 0 (`docs/protocol/captures/2026-12-01-usb-probe.md`): both cameras, the extension unit and
+  the file channel work on Windows' own drivers; the calibration reads over USB.
+- Phase 1 (`docs/protocol/captures/2026-12-01-usb-streams.md`): selector 7 is a root shell, the
+  scanner's own `zx_cmd.cgi` runs from it (so the whole Wi-Fi control API works over USB), and
+  Full-field HD gives on-device depth over UVC at ~12.7 fps. Open: colour (no frames yet), Hybrid
+  640×2560 (stalls), the plane RMS check.
+
+ScanCraft finds the POP 4 only over the network today
 (`discovery.rs`, UDP `{intent:0}` to port 8080); `RevopointDriver::connect` refuses
 `DeviceTransport::Usb` (`driver.rs:46`). A scanner plugged in by USB is therefore never listed.
 Tags as elsewhere: [C] confirmed (with evidence), [S] stated by a published source, not checked by
@@ -79,14 +85,17 @@ trait Link {
 }
 ```
 
-What does not carry over 1:1 and needs its own answer:
-- The CGI's `system_cmd` returns output; selector 7 may be write-only [I]. If so, reads (e.g.
-  `get_sn`, `wait_for_output_fmt`) go `cmd > /tmp/x` then the file channel reads `/tmp/x` [I,
-  to test].
-- Stream format: over Wi-Fi `set_stream_format` picks `output_fmt` / display type and the frame
-  arrives in our framing; over USB the UVC media type is chosen by the host. Which Y16 size
-  matches which device format, and whether `output_fmt 3` (on-device depth) exists over USB, is
-  the main unknown (phase 1).
+After phase 1 the USB link is simpler than first thought [C, streams note]:
+- **Control:** every `zx_cmd.cgi` query runs over USB as
+  `cd /vendor/usr/bin; REQUEST_METHOD=GET QUERY_STRING='<query>' ./zx_cmd.cgi > /tmp/q.txt` through
+  selector 7 (write-only, 59 bytes per block; longer commands via a script written in pieces), with
+  the answer read back through the file channel. So `Control` can keep all its queries and only
+  swap how one query is executed (HTTP GET vs. shell + file read).
+- **Stream format:** opening a UVC type does not select the output format; the start order is the
+  Wi-Fi one (display type, `set_depth_output_fmt`, open the stream, trigger mode, wait for a frame,
+  DSP messages), only step "open `zx_media.cgi`" becomes "open UVC type N". Y16 sizes map onto the
+  device's display layouts (640×1024 = Full-field `depth+ir`, the same bytes as over Wi-Fi without
+  the packet framing / QuickLZ).
 - IMU: off on this firmware anyway (`has_imu` false); no USB path needed now.
 
 ## 3. Phases
@@ -107,7 +116,8 @@ numbers, timings) and a go / no-go.
    Decide: device depth over USB, or host stereo (`scancraft-stereo` / `scancraft-hybrid`
    already do VCSEL and Hybrid on the host, so host stereo is not new work).
    *Exit:* one decoded depth frame over USB with plane RMS on the table comparable to Wi-Fi
-   (~0.2 mm).
+   (~0.2 mm). **2026-12-01:** device depth over USB confirmed (Full-field, 12.7 fps); plane RMS not
+   measured yet (needs a flat target 250–500 mm away); colour and Hybrid open.
 2. **Link refactor** (no behaviour change): introduce `Link`, move the Wi-Fi code behind it,
    all driver tests and `mode_check` unchanged. Can run on the agent pool (no scanner needed).
 3. **USB link + discovery.** `RevopointDriver::discover` also lists `2207:110C` devices
@@ -136,11 +146,15 @@ never persistently (nothing written under `/data`).
 - Recordings and dumps go to the data folder, never into the repository.
 
 ## 6. Open questions
-- Does the POP 4 deliver on-device depth over USB (some Y16 size = z16 + IR)?
-- Is selector 7 write-only, and does it accept `system_cmd`-style shell commands or only the
-  `rk_preisp` form?
-- Does the depth camera honour the same mode registers (`0x3001`, `0xb04`, `0x707`, ...) when
-  streaming over UVC, and are the frame rates (1.5–7.4 fps reported) good enough for handheld use?
+Answered 2026-12-01: on-device depth over USB (yes, Y16 640×1024 in format 3); selector 7 (a
+write-only root shell); mode messages reach the DSP over USB (yes, logged); frame rate (12.7 fps in
+Full-field, faster than Wi-Fi's 6.5).
+
+Still open:
+- Why the colour camera sends no frames (try with a depth stream running; compare Revo Scan's USB
+  start, e.g. with its SDK log).
+- Hybrid 640×2560 with format 5 / display type 10 set first; Cross Lines 2560×1024; VCSEL.
+- Plane RMS over USB against Wi-Fi on the same target.
 - Can the RGB and depth cameras stream at the same time? The scanner needs USB 3.1 or later
   (user, 2026-12-01; here on a USB4 port) and offers formats beyond USB 2.0's bandwidth, so it
-  should; to be measured in phase 1.
+  should.
