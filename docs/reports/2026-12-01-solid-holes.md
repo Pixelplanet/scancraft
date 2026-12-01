@@ -121,8 +121,9 @@ completion at the sheet's coverage end changed nothing (table above).
 * `SolidReport` input dump for replay (`SCANCRAFT_SOLID_DUMP`, `solid.rs::dump_solid_input`):
   writes `input.ply` + `markers.csv` in `solid_ply`'s format. Diagnostic only, no behaviour change;
   it turns a 4-minute app run into a 70-second replay of the exact same input. The `input.ply` also
-  carries a `scan` uchar property, so every scan id survives the replay (the colour table alone
-  only knew ids 1–4), and a marker with `scan: None` is written as an empty `scan` field, which
+  carries a `scan` uchar property, so every scan id survives the replay (the dump's colour slots
+  covered ids 1–4 and the replay's default colour table only 1–3), and a marker with `scan: None`
+  is written as an empty `scan` field, which
   `solid_ply` reads back as `None` rather than as scan 0. A dump that cannot be written (bad path,
   full disk) is reported on stderr and does not stop Make Solid.
 * `examples/solid_probe.rs`: the free radius of an opening in a solid, through the mesh (the
