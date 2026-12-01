@@ -579,16 +579,15 @@ mod tests {
         let agree = both.agreement.expect("the other direction produced runs");
         assert!(agree.rotation_deg > 90.0, "the unseeded reverse runs should be lost, not {agree:?}");
         assert_eq!(both.best.verdict(), Verdict::Good, "{:?}", both.best.alignment.quality);
-        assert_eq!(both.consistency, Consistency::ReverseIcp, "{:?}, reverse check {:?}", both.agreement, both.reverse_check);
-        assert!(both.consistent);
         // Align All keeps that edge and places the pass (before the fix the edge was rejected as
         // inconsistent and the pass stayed unplaced).
         let passes = vec![a.clone(), b.clone()];
         let result = align_all(&passes, 0, &GraphConfig::default());
         let edge = result.edge(0, 1).expect("measured");
         assert_eq!(edge.state, EdgeState::Tree, "{:?} / {:?}", edge.state, edge.verdict);
-        assert!(edge.consistent && edge.consistency == Consistency::ReverseIcp);
         assert!(result.connected(), "unconnected {:?}", result.unconnected);
+        assert_eq!(both.consistency, Consistency::ReverseIcp, "{:?}, reverse check {:?}", both.agreement, both.reverse_check);
+        assert!(both.consistent && edge.consistent && edge.consistency == Consistency::ReverseIcp);
         let found = result.poses[1].expect("placed");
         let points: Vec<Vec3> = b.points.iter().map(|p| p.0).collect();
         let rot = rotation_angle(found.rotation, truth.rotation).to_degrees();
