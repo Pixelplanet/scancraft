@@ -2026,6 +2026,7 @@ impl ScanCraftApp {
     /// The project as it is now, for the undo history. Cheap: layers are shared, not copied.
     pub(crate) fn snapshot(&self, label: &str) -> Snapshot {
         Snapshot {
+            camera: Some(self.camera.clone()),
             merged: self.merged.clone(),
             mesh: self.mesh.clone(),
             passes: self
@@ -2331,14 +2332,22 @@ impl ScanCraftApp {
     }
 
     /// Moves to the state after `done` actions of the timeline (0 = before the first one kept).
-    /// The camera frames what is visible afterwards: a step can sit at a very different place in
-    /// the project, and the old view would land on nothing.
+    /// The view goes back to the one stored with that state, so a jump does not lose the angle
+    /// the work was done at. A step without a stored view (an older snapshot) falls back to
+    /// framing what is visible, since it can sit at a very different place in the project.
     pub fn jump_to_step(&mut self, done: usize) {
         let before = self.history.done_count();
         let delta = done as isize - before as isize;
+        if delta == 0 {
+            return;
+        }
+        let camera = self.history.camera_at(done);
         self.jump_history(delta);
-        if delta != 0 && self.history.done_count() != before {
-            self.fit_view();
+        if self.history.done_count() != before {
+            match camera {
+                Some(camera) => self.camera = camera,
+                None => self.fit_view(),
+            }
         }
     }
 
@@ -3963,6 +3972,37 @@ mod tests {
     }
 
     #[test]
+    fn camera_inset_sliders_share_one_track_length() {
+        let mut app = app();
+        simulator(&mut app, scancraft_driver::mock::MockMotion::default());
+        app.capture = Capture::Idle;
+        let ctx = egui::Context::default();
+        scancraft_ui::fonts::install(&ctx);
+        let t = scancraft_ui::Tokens::get();
+        let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(250.0, 2000.0))), ..Default::default() };
+        let out = ctx.run_ui(input, |ui| {
+            ui.set_width(250.0);
+            scancraft_ui::kit::scope(ui, |ui| crate::ui_panels::camera_controls(&mut app, ui));
+        });
+        let mut widths: Vec<f32> = Vec::new();
+        fn rects(shape: &egui::Shape, t: &scancraft_ui::Tokens, out: &mut Vec<f32>) {
+            match shape {
+                egui::Shape::Rect(r) if r.fill == t.dialog_rule && r.rect.height() <= 6.0 => out.push(r.rect.width()),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| rects(s, t, out)),
+                _ => {}
+            }
+        }
+        for clipped in &out.shapes {
+            rects(&clipped.shape, &t, &mut widths);
+        }
+        assert!(widths.len() >= 4, "the four sliders' tracks: {widths:?}");
+        let first = widths[0];
+        for w in &widths {
+            assert!((w - first).abs() < 0.5, "one track length for the card's sliders: {widths:?}");
+        }
+    }
+
+    #[test]
     fn a_stopped_pass_waits_for_a_busy_tracker_and_never_lowers_its_frame_count() {
         let mut app = app();
         add_pass(&mut app, 1, AlignState::Reference);
@@ -4134,14 +4174,22 @@ mod tests {
     }
 
     #[test]
-    fn a_timeline_jump_frames_what_is_visible_there() {
+    fn a_timeline_jump_restores_its_view_and_frames_the_data_without_one() {
         let mut app = app();
         add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+        let stored = glam::Vec3::new(10.0, 20.0, 30.0);
+        app.camera.target = stored;
         app.record_step("Move the project");
-        // The step before sits at the origin; the camera is far away and would show nothing.
         app.camera.target = glam::Vec3::new(5000.0, 5000.0, 5000.0);
         app.jump_to_step(0);
-        assert!(app.camera.target.distance(glam::Vec3::new(5000.0, 5000.0, 5000.0)) > 1000.0, "the camera moved to the data");
+        assert_eq!(app.camera.target, stored, "the view the step was left with, not a fit");
+        // A step without a stored view still frames what is visible there.
+        app.history = crate::model::History::default();
+        let mut old = app.snapshot("Old step");
+        old.camera = None;
+        app.history.push(old);
+        app.camera.target = glam::Vec3::new(5000.0, 5000.0, 5000.0);
+        app.jump_to_step(0);
         let b = app.data_bbox().expect("the pass is visible");
         assert!(app.camera.target.distance(b.center()) < 1.0, "framed on the visible geometry: {:?} vs {:?}", app.camera.target, b.center());
     }
@@ -9958,5 +10006,103 @@ mod tests {
         assert_eq!(project_ops::whole_unsure_note(&names(&["Scan 1"])).unwrap(), "Scan 1 taken whole (isolation not sure: check it in Clean)");
         assert_eq!(project_ops::whole_unsure_note(&names(&["Scan 1", "Scan 2"])).unwrap(), "Scan 1 and Scan 2 taken whole (isolation not sure: check them in Clean)");
         assert_eq!(project_ops::whole_unsure_note(&names(&["Scan 1", "Scan 2", "Scan 3"])).unwrap(), "Scan 1, Scan 2 and Scan 3 taken whole (isolation not sure: check them in Clean)");
+    }
+
+    #[test]
+    fn the_save_project_form_is_a_modal_and_escape_cancels_it() {
+        let mut app = app();
+        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+        app.open_tool(Tool::SaveProject);
+        app.pending_close = true;
+        let ctx = egui::Context::default();
+        scancraft_ui::fonts::install(&ctx);
+        // No card on the right any more: the form is a centred modal.
+        let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0));
+        assert_eq!(crate::ui_panels::properties(&mut app, &ctx, bounds), egui::Rect::NOTHING, "no card for Save Project");
+        assert_eq!(app.tool, Some(Tool::SaveProject), "the modal is up, not closed by drawing");
+        // A frame with the modal (egui knows its layer only from the next frame), then Esc:
+        // it cancels the modal, and the close it was opened for with it.
+        let frame = |events: Vec<egui::Event>| egui::RawInput { screen_rect: Some(bounds), events, ..Default::default() };
+        let _ = ctx.run_ui(frame(Vec::new()), |ui| {
+            ui.set_width(600.0);
+            crate::ui_panels::save_project_modal(&mut app, &ctx);
+        });
+        assert_eq!(app.tool, Some(Tool::SaveProject), "the first frame shows it");
+        let _ = ctx.run_ui(frame(vec![egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::default() }]), |ui| {
+            ui.set_width(600.0);
+            crate::ui_panels::save_project_modal(&mut app, &ctx);
+        });
+        assert_eq!(app.tool, None, "Esc cancels the Save modal");
+        assert!(!app.pending_close, "and the close waiting for the save");
+    }
+
+    #[test]
+    fn a_timeline_jump_restores_the_view_stored_with_that_step() {
+        let mut app = app();
+        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+        let view = |x: f32| Camera { eye: Vec3::new(x, -300.0, 150.0), target: Vec3::new(10.0, 0.0, 0.0), ..Default::default() };
+        app.camera = view(100.0);
+        app.record_step("Step A");
+        app.camera = view(200.0);
+        app.record_step("Step B");
+        app.camera = view(300.0);
+        // Jumping back and forth goes to the view each state was left with, not a fit.
+        app.jump_to_step(0);
+        assert_eq!(app.camera.eye, view(100.0).eye);
+        assert_eq!(app.camera.target, view(100.0).target);
+        app.jump_to_step(1);
+        assert_eq!(app.camera.eye, view(200.0).eye);
+        app.jump_to_step(2);
+        assert_eq!(app.camera.eye, view(300.0).eye);
+    }
+
+    #[test]
+    fn the_camera_inset_button_is_disabled_until_a_scanner_is_connected() {
+        let mut app = app();
+        app.stage = Stage::Scan;
+        let inset = |app: &ScanCraftApp| {
+            crate::ui_shell::ribbon_groups(app)
+                .into_iter()
+                .flat_map(|g| g.buttons)
+                .find(|b| b.id == "inset")
+                .expect("the Camera Inset button")
+        };
+        let b = inset(&app);
+        assert!(!b.enabled, "no scanner, nothing to show");
+        assert_eq!(b.tip, "Connect a scanner first", "and it says why");
+        simulator(&mut app, scancraft_driver::mock::MockMotion::default());
+        app.stage = Stage::Scan;
+        assert!(inset(&app).enabled, "with a scanner it works");
+    }
+
+    #[test]
+    fn an_align_all_pass_placed_through_a_composed_pair_says_it_is_composed() {
+        let mut app = app_for_outcome();
+        let mut o = outcome_with_a_rival();
+        let q = Quality { overlap: 0.5, rmse_mm: 0.79, inliers: 1000, ..Quality::NONE };
+        o.placements[1].quality = Some(q);
+        o.edges = vec![alignment::EdgeReport {
+            from: 1,
+            to: 2,
+            kind: alignment::EdgeKind::Composed { via: vec![1, 2, 3] },
+            quality: Some(q),
+            verdict: Some(Verdict::Good),
+            agreement: None,
+            ambiguity: None,
+        }];
+        propose(&mut app, o);
+        let ctx = egui::Context::default();
+        scancraft_ui::fonts::install(&ctx);
+        let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(340.0, 3000.0))), ..Default::default() };
+        let out = ctx.run_ui(input, |ui| {
+            ui.set_width(300.0);
+            scancraft_ui::kit::scope(ui, |ui| crate::ui_panels::poses_preview_body(&mut app, ui));
+        });
+        let mut texts = Vec::new();
+        for clipped in &out.shapes {
+            collect_shape_text(&clipped.shape, &mut texts);
+        }
+        let line = texts.iter().find(|t| t.contains("from Pass 1") && t.contains("RMS")).unwrap_or_else(|| panic!("the pass line: {texts:?}"));
+        assert!(line.contains("composed via Pass 1 → Pass 2 → Pass 3"), "a composed fit is not listed as a measured one: {line}");
     }
 }

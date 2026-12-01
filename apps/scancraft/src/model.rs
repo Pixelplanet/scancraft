@@ -702,6 +702,8 @@ pub struct Snapshot {
     /// The action that leads from this state to the next one, and when it was done.
     pub label: String,
     pub at: std::time::SystemTime,
+    /// The view this state was left with: the timeline jumps back to it.
+    pub camera: Option<scancraft_render::Camera>,
     /// Tests only: which state this is.
     #[cfg(test)]
     pub summary_for_test: String,
@@ -715,6 +717,7 @@ impl Default for Snapshot {
             passes: Vec::new(),
             label: String::new(),
             at: std::time::SystemTime::UNIX_EPOCH,
+            camera: None,
             #[cfg(test)]
             summary_for_test: String::new(),
         }
@@ -872,6 +875,21 @@ impl History {
     pub fn done_count(&self) -> usize {
         self.undo.len()
     }
+
+    /// The view stored with the state after `done` steps of the timeline (0 = before the oldest
+    /// step kept), if that state has one. The current state is live, not in the history.
+    pub fn camera_at(&self, done: usize) -> Option<scancraft_render::Camera> {
+        if done < self.undo.len() {
+            self.undo[done].camera.clone()
+        } else {
+            let behind = done - self.undo.len();
+            if behind == 0 {
+                None
+            } else {
+                self.redo.get(self.redo.len().checked_sub(behind)?)?.camera.clone()
+            }
+        }
+    }
 }
 
 /// Merge the bounding boxes of the given clouds.
@@ -1011,6 +1029,22 @@ mod tests {
             h.trim(&[]);
         }
         assert!(h.held_bytes(&[]) <= HISTORY_BUDGET_BYTES, "{} bytes held", h.held_bytes(&[]));
+    #[test]
+    fn the_timeline_keeps_the_view_of_each_state() {
+        let camera = |x: f32| Some(scancraft_render::Camera { eye: glam::Vec3::new(x, 0.0, 0.0), ..Default::default() });
+        let mut h = History::default();
+        h.push(Snapshot { label: "a".into(), camera: camera(10.0), ..Default::default() });
+        h.push(Snapshot { label: "b".into(), camera: camera(20.0), ..Default::default() });
+        assert_eq!(h.camera_at(0).unwrap().eye.x, 10.0);
+        assert_eq!(h.camera_at(1).unwrap().eye.x, 20.0);
+        assert!(h.camera_at(2).is_none(), "the live state is not in the history");
+        // Undone states keep theirs too.
+        h.jump(Snapshot { label: "now".into(), camera: camera(30.0), ..Default::default() }, -2).unwrap();
+        assert_eq!(h.camera_at(1).unwrap().eye.x, 20.0);
+        assert_eq!(h.camera_at(2).unwrap().eye.x, 30.0);
+        assert!(h.camera_at(3).is_none());
+    }
+
         assert_eq!(h.timeline().last().unwrap().label, "huge 4", "the newest step is kept");
         assert!(h.timeline().len() < 5);
     }

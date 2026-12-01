@@ -212,6 +212,7 @@ impl eframe::App for ScanCraft {
         ui_shell::lock_prompt(&mut self.app, &ctx);
         ui_shell::conflict_prompt(&mut self.app, &ctx);
         ui_shell::close_prompt(&mut self.app, &ctx);
+        ui_panels::save_project_modal(&mut self.app, &ctx);
         // Save All on quit has saved everything.
         if std::mem::take(&mut self.app.close_window) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);

@@ -24,6 +24,17 @@ pub(crate) fn align_colour(state: AlignState, t: &Tokens) -> egui::Color32 {
     }
 }
 
+/// What a pass's status dot means (hovering the dot).
+fn align_dot_tip(state: AlignState) -> &'static str {
+    match state {
+        AlignState::Reference => "This pass defines the project frame: it does not move",
+        AlignState::Aligned { doubt: Some(_), .. } => "Aligned, but the placement is a guess: check it before Merge",
+        AlignState::Aligned { .. } => "Aligned: placed relative to the other passes",
+        AlignState::Unaligned => "Not aligned yet: Align Pass or Align All places it",
+        AlignState::Locating => "Locating the pass in the project…",
+    }
+}
+
 fn verdict_colour(v: scancraft_align::Verdict, t: &Tokens) -> egui::Color32 {
     match v {
         scancraft_align::Verdict::Good => t.agent_ok,
@@ -142,6 +153,11 @@ fn tree(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
             selected: sel == Some(Node::Device),
             dim: app.connection.is_none(),
             status: device_status,
+            status_tip: Some(match (&app.connection, app.connecting) {
+                (Some(_), _) => "Connected to the scanner",
+                (None, true) => "Connecting to the scanner…",
+                (None, false) => "No scanner is connected",
+            }),
             count: live,
             tip: Some(&device_tip),
             mark: if sel == Some(Node::Device) { Mark::Here } else { Mark::None },
@@ -216,6 +232,7 @@ fn tree(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                     selected: sel == Some(Node::Pass(p.id)),
                     dim: !p.layer.visible,
                     status: Some(if recording { t.error } else { align_colour(p.meta.alignment, &t) }),
+                    status_tip: Some(if recording { "Capturing into this pass now" } else { align_dot_tip(p.meta.alignment) }),
                     mark: if sel == Some(Node::Pass(p.id)) { Mark::Here } else { branch(frame_selected) },
                     tip: Some(&tip),
                 },
@@ -347,6 +364,7 @@ fn tree(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                         selected: sel == Some(node),
                         dim: k.discarded,
                         status: Some(dot),
+                        status_tip: Some(if k.discarded { "Discarded frame: not fused" } else { quality.label() }),
                         mark: if sel == Some(node) { Mark::Here } else { Mark::None },
                         tip: Some(&tip),
                         ..Default::default()
@@ -537,6 +555,10 @@ fn empty_row_at(ui: &mut egui::Ui, depth: usize, text: &str) {
 /// The properties card: the open tool's parameters, else the stage's settings, then the
 /// selection's facts.
 pub fn properties(app: &mut ScanCraftApp, ctx: &egui::Context, bounds: Rect) -> Rect {
+    // Save Project is a centred modal (save_project_modal), not a card on the right.
+    if app.tool == Some(Tool::SaveProject) {
+        return Rect::NOTHING;
+    }
     let t = Tokens::get();
     let x = bounds.right() - PROPERTIES_WIDTH;
     let max_h = bounds.height().max(80.0);
@@ -573,7 +595,10 @@ pub fn properties(app: &mut ScanCraftApp, ctx: &egui::Context, bounds: Rect) -> 
             let decision = tool.is_none() && app.stage == Stage::Align && (app.poses_preview.is_some() || app.align_preview.is_some() || app.orient_preview.is_some());
             let scan_footer = tool.is_none() && frame.is_none() && app.stage == Stage::Scan;
             let footer_h = if tool.is_some() || decision || scan_footer { t.form_footer_height } else { 0.0 };
-            egui::ScrollArea::vertical().auto_shrink([false, true]).max_height((max_h - t.form_header_height - footer_h - 2.0).max(40.0)).show(ui, |ui| {
+            // With a footer the body takes exactly the room left, so the footer and the last line
+            // of a long form (Plane Cut's note at a small window) stay inside the card and the
+            // body scrolls; without one, a short card still shrinks to its content.
+            egui::ScrollArea::vertical().auto_shrink([false, footer_h == 0.0]).max_height((max_h - t.form_header_height - footer_h - 2.0).max(40.0)).show(ui, |ui| {
                 egui::Frame::NONE.inner_margin(Margin { left: 12, right: 12, top: 8, bottom: 10 }).show(ui, |ui| {
                     kit::scope(ui, |ui| match (tool, frame) {
                         (Some(tool), _) => tool_body(app, ui, tool),
@@ -1012,6 +1037,42 @@ fn save_project_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     });
     ui.add_space(t.space_4);
     kit::note(ui, "Writes one .scancraftz file with the ticked contents (hover an item: what it is needed for). These choices are kept and move to Settings later.");
+}
+
+/// The Save Project modal: the Save card's contents (project folder or bundle, where, and what a
+/// bundle takes) in a centred window, like the close and quit questions. Header ×, a click outside
+/// and Esc cancel (as the card's Cancel did: a close or quit waiting for the save stops too).
+pub fn save_project_modal(app: &mut ScanCraftApp, ctx: &egui::Context) {
+    if app.tool != Some(Tool::SaveProject) {
+        return;
+    }
+    let t = Tokens::get();
+    let blocked = app.tool_blocked(Tool::SaveProject);
+    let actions = kit::Actions { primary: Some(("Save", blocked.is_none())), primary_tip: blocked, cancel: Some("Cancel"), ..Default::default() };
+    let mut choice = None;
+    let max_content = (ctx.input(|i| i.content_rect().height()) * 0.7).max(200.0);
+    let modal = egui::Modal::new(egui::Id::new("save_project_modal")).frame(egui::Frame::NONE.fill(t.dialog_footer).corner_radius(t.radius_xl)).show(ctx, |ui| {
+        ui.set_width(460.0);
+        egui::Frame::NONE.fill(t.dialog_bg).corner_radius(egui::CornerRadius { nw: t.radius_xl, ne: t.radius_xl, sw: 0, se: 0 }).show(ui, |ui| {
+            if kit::dialog_header(ui, Tool::SaveProject.icon(), Tool::SaveProject.title(), true) {
+                choice = Some(kit::Choice::Cancel);
+            }
+            egui::ScrollArea::vertical().max_height(max_content).show(ui, |ui| {
+                egui::Frame::NONE.inner_margin(Margin { left: 12, right: 12, top: 6, bottom: 10 }).show(ui, |ui| kit::scope(ui, |ui| save_project_form(app, ui)));
+            });
+        });
+        if let Some(c) = kit::dialog_footer(ui, &actions).choice {
+            choice = Some(c);
+        }
+    });
+    if modal.should_close() && choice.is_none() {
+        choice = Some(kit::Choice::Cancel);
+    }
+    match choice {
+        Some(kit::Choice::Primary) => app.run_tool(Tool::SaveProject),
+        Some(kit::Choice::Cancel) => app.close_tool(),
+        _ => {}
+    }
 }
 
 /// The point-pair card: the picked pairs and how to pick.
@@ -1601,14 +1662,25 @@ pub(crate) fn poses_preview_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                     (false, None, _) => ("could not be placed".to_string(), t.error),
                     (false, Some(_), q) => {
                         let from = p.parent.map(|id| format!(" · from {}", pass_name(app, id))).unwrap_or_default();
+                        // A pass placed through a pair that was not measured but composed along the
+                        // tree: its RMS says so, or the figure reads as a direct measurement.
+                        let composed = p.parent.and_then(|parent| {
+                            o.edges.iter().find_map(|e| match &e.kind {
+                                EdgeKind::Composed { via } if (e.from, e.to) == (p.id, parent) || (e.from, e.to) == (parent, p.id) => {
+                                    Some(via.iter().map(|id| pass_name(app, *id)).collect::<Vec<_>>().join(" → "))
+                                }
+                                _ => None,
+                            })
+                        });
+                        let composed = composed.map(|via| format!(" · composed via {via}")).unwrap_or_default();
                         // A rival placement is shown for this pass or one it hangs from: nothing measured it here.
                         let q = if p.moved_from_measured() { None } else { q };
                         match q {
                             Some(q) => {
                                 let verdict = alignment::placed_verdict(&q, p.ambiguity.is_some());
-                                (format!("{}{from}", quality_summary_as(&q, verdict)), verdict_colour(verdict, &t))
+                                (format!("{}{from}{composed}", quality_summary_as(&q, verdict)), verdict_colour(verdict, &t))
                             }
-                            None => (format!("placed{from}"), t.warning),
+                            None => (format!("placed{from}{composed}"), t.warning),
                         }
                     }
                 };
@@ -1901,6 +1973,11 @@ fn clean_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
         kit::section_heading(ui, "Object");
         kit::row(ui, "Pass", |ui| kit::value_text(ui, &name, false));
         kit::note(ui, "Merge uses the automatic choice if nothing is pressed.");
+        // A doubtful choice is not painted red (the wording cannot call it an error), so the card
+        // says why the view shows no red.
+        if app.shown_proposal().and_then(|p| p.part(crate::model::CleanTarget::Pass(id))).is_some_and(|part| part.unsure) {
+            kit::note(ui, "Not sure what the object is here, so its points keep the normal colours. Accept the choice, or keep the whole pass.");
+        }
         let why = app.edit_blocked();
         let mut accept = false;
         let mut keep = false;
@@ -1979,7 +2056,9 @@ fn selection_section(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
             let Some(p) = app.passes.iter().find(|p| p.id == id) else { return };
             kit::row(ui, "Name", |ui| kit::value_text(ui, &p.name, false));
             if p.meta.origin.is_imported() {
-                kit::row(ui, "Source", |ui| kit::value_text(ui, &p.meta.origin.label(), false));
+                // The row cuts a long source path: the whole label is in its tooltip.
+                let source = p.meta.origin.label();
+                kit::row(ui, "Source", |ui| kit::value_text(ui, &source, false).on_hover_text(&source));
             }
             kit::row(ui, "Points", |ui| kit::value_text(ui, &thousands(p.layer.len()), false));
             let b = p.layer.cloud.bbox;

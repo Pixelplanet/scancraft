@@ -12,7 +12,7 @@ use crate::app::ScanCraftApp;
 fn ago(at: std::time::SystemTime) -> String {
     let s = std::time::SystemTime::now().duration_since(at).map(|d| d.as_secs()).unwrap_or(0);
     match s {
-        0..=9 => "just now".into(),
+        0..=9 => "now".into(),
         10..=59 => format!("{s} s ago"),
         60..=3599 => format!("{} min ago", s / 60),
         _ => format!("{} h {} min ago", s / 3600, (s % 3600) / 60),
@@ -112,5 +112,31 @@ pub fn timeline(app: &mut ScanCraftApp, ctx: &egui::Context, anchor: egui::Pos2)
 
 fn mib(bytes: usize) -> String {
     let m = bytes as f64 / (1u64 << 20) as f64;
-    if m < 10.0 { format!("{m:.1} MB") } else { format!("{m:.0} MB") }
+    if m == 0.0 {
+        "nothing".to_string()
+    } else if m < 0.1 {
+        "< 0.1 MB".to_string()
+    } else if m < 10.0 {
+        format!("{m:.1} MB")
+    } else {
+        format!("{m:.0} MB")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, SystemTime};
+
+    #[test]
+    fn a_recent_step_says_now_and_tiny_history_memory_is_not_zero_megabytes() {
+        // One wording for the current row and a step just done (was "now" / "just now").
+        assert_eq!(ago(SystemTime::now()), "now");
+        assert_eq!(ago(SystemTime::now() - Duration::from_secs(5)), "now");
+        assert_eq!(ago(SystemTime::now() - Duration::from_secs(30)), "30 s ago");
+        // "0.0 MB held" read as nothing at all; say it is under a tenth (or nothing).
+        assert_eq!(mib(0), "nothing");
+        assert_eq!(mib(12 * 1024), "< 0.1 MB");
+        assert_eq!(mib(200 * 1024), "0.2 MB");
+    }
 }

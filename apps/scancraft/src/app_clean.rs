@@ -299,12 +299,22 @@ impl ScanCraftApp {
     /// will leave out (or that it takes the whole pass), and whether any shown pass's choice is
     /// not sure (second value: it is).
     pub fn auto_isolation_pill(&self) -> Option<(String, bool)> {
-        let removed = self.shown_proposal().filter(|p| p.spec == Spec::AutoIsolation)?.removed();
+        let preview = self.shown_proposal().filter(|p| p.spec == Spec::AutoIsolation)?;
+        let removed = preview.removed();
         let unsure = self.unsure_isolations();
         if removed == 0 && unsure.is_empty() {
             return None;
         }
-        let text = if removed > 0 { format!("Red: Merge will leave these out · {} points", crate::model::thousands(removed)) } else { "Merge takes the whole pass".to_string() };
+        // A pass whose choice is not sure keeps the normal colours (removal.rs): saying "Red"
+        // then would point at points that are not red.
+        let tinted = preview.parts.iter().any(|part| part.changes() && !part.unsure);
+        let text = if removed > 0 && tinted {
+            format!("Red: Merge will leave these out · {} points", crate::model::thousands(removed))
+        } else if removed > 0 {
+            format!("Merge will leave these out · {} points, not tinted: the choice is not sure", crate::model::thousands(removed))
+        } else {
+            "Merge takes the whole pass".to_string()
+        };
         Some(match unsure.as_slice() {
             [] => (text, false),
             [(_, name, _)] => (format!("{text} · not sure for {name}"), true),

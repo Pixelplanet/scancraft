@@ -40,6 +40,8 @@ pub struct Row<'a> {
     pub count: &'a str,
     /// A status dot at the row's end (connection state, a running job).
     pub status: Option<Color32>,
+    /// What the dot means, shown when the pointer is over it; the row's `tip` elsewhere.
+    pub status_tip: Option<&'a str>,
     pub tip: Option<&'a str>,
 }
 
@@ -55,6 +57,51 @@ pub struct RowResp {
     pub hovered: bool,
     /// The row's response (for a context menu).
     pub response: Option<egui::Response>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn collect(shape: &egui::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+            egui::Shape::Vec(v) => v.iter().for_each(|s| collect(s, out)),
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn hovering_a_status_dot_shows_what_the_dot_means() {
+        // The dot at the row's end carries its own tip, not the row's general one.
+        let ctx = egui::Context::default();
+        let input = |pointer: Option<egui::Pos2>| {
+            let mut input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(300.0, 200.0))), ..Default::default() };
+            input.predicted_dt = 0.016;
+            if let Some(p) = pointer {
+                input.events.push(egui::Event::PointerMoved(p));
+            }
+            input
+        };
+        let row = || Row { label: "Scan 1", status: Some(Color32::RED), status_tip: Some("Not aligned yet"), tip: Some("the row tip"), ..Default::default() };
+        // No tooltip delay, and a few frames with the pointer over the dot (right edge): the
+        // first lays the row out, the next ones hover it.
+        ctx.all_styles_mut(|s| s.interaction.tooltip_delay = 0.0);
+        let _ = ctx.run_ui(input(None), |ui| {
+            tree_row(ui, egui::Id::new("t"), &row());
+        });
+        let mut texts = Vec::new();
+        for _ in 0..3 {
+            let out = ctx.run_ui(input(Some(pos2(300.0 - 4.0 - 8.0, 13.0))), |ui| {
+                tree_row(ui, egui::Id::new("t"), &row());
+            });
+            texts.clear();
+            for clipped in &out.shapes {
+                collect(&clipped.shape, &mut texts);
+            }
+        }
+        assert!(texts.iter().any(|t| t.contains("Not aligned yet")), "the dot's tip is shown: {texts:?}");
+    }
 }
 
 pub fn tree_row(ui: &mut egui::Ui, id: egui::Id, row: &Row) -> RowResp {
@@ -114,9 +161,12 @@ pub fn tree_row(ui: &mut egui::Ui, id: egui::Id, row: &Row) -> RowResp {
     let col = if row.selected { t.selected_ink } else if row.dim { t.text_dim } else { t.text };
     let font = if row.selected { crate::fonts::semibold(t.font_label) } else { FontId::proportional(t.font_label) };
     let mut right = r.right() - t.space_4;
+    let mut dot_rect = None;
     if let Some(dot) = row.status {
         right -= t.space_8;
+        let dot_rect_ = Rect::from_center_size(pos2(right, cy), vec2(t.space_16, t.space_16));
         ui.painter().circle_filled(pos2(right, cy), t.space_3 + 0.5, dot);
+        dot_rect = Some(dot_rect_);
         right -= t.space_8;
     }
     if !row.count.is_empty() {
@@ -143,7 +193,10 @@ pub fn tree_row(ui: &mut egui::Ui, id: egui::Id, row: &Row) -> RowResp {
         out.secondary = resp.interact_pointer_pos();
     }
     resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, row.selected, row.label));
-    let resp = match (row.tip, elided) {
+    // Over the dot, say what the dot means; elsewhere the row's own tip.
+    let over_dot = row.status_tip.is_some() && dot_rect.is_some_and(|d| resp.hover_pos().is_some_and(|p| d.contains(p)));
+    let tip = if over_dot { row.status_tip } else { row.tip };
+    let resp = match (tip, elided) {
         (Some(tip), true) => resp.on_hover_text(format!("{}\n{tip}", row.label)),
         (Some(tip), false) => resp.on_hover_text(tip),
         (None, true) => resp.on_hover_text(row.label),

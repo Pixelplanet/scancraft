@@ -135,6 +135,13 @@ pub fn app_bar(app: &mut ScanCraftApp, root: &mut egui::Ui) {
     });
 }
 
+/// The width a tab needs for a name `text_w` wide: its insets, the unsaved dot, the close
+/// button, and the small box in front of a bundle's name (without that room the name was
+/// ellipsised although the tab had space). 96–220 pt.
+fn tab_width(text_w: f32, bundle: bool) -> f32 {
+    (text_w + 12.0 + 12.0 + 18.0 + 6.0 + if bundle { 13.0 } else { 0.0 }).clamp(96.0, 220.0)
+}
+
 /// The tab strip between `left` and `right`: click a tab to switch to it, × to close it (asks
 /// first if it has unsaved changes). A tab keeps its own width (96–220 pt, the name ellipsised);
 /// when they do not all fit, the run of whole tabs around the active one shows and a chevron at
@@ -144,11 +151,11 @@ fn project_tabs(app: &mut ScanCraftApp, ui: &mut egui::Ui, bar: Rect, left: f32,
     let labels = app.tab_labels();
     let blocked = app.tabs_blocked();
     let (gap, close_w, dot_w, pad) = (4.0, 18.0, 12.0, 12.0);
-    let (min_w, max_w, overflow_w) = (96.0, 220.0, 28.0);
+    let overflow_w = 28.0;
     let font = fonts::semibold(t.font_label);
     let widths: Vec<f32> = labels
         .iter()
-        .map(|l| (ui.painter().layout_no_wrap(l.name.clone(), font.clone(), t.app_bar_text).size().x + pad + dot_w + close_w + 6.0).clamp(min_w, max_w))
+        .map(|l| tab_width(ui.painter().layout_no_wrap(l.name.clone(), font.clone(), t.app_bar_text).size().x, l.work_dir.is_some()))
         .collect();
     let room = (right - left).max(0.0);
     let fits = widths.iter().sum::<f32>() + gap * labels.len().saturating_sub(1) as f32 <= room;
@@ -503,7 +510,7 @@ fn rb(id: &'static str, icon: &'static str, label: &'static str, blocked: Option
 
 /// The button groups of the current stage's ribbon, split out of [`ribbon`] so the disabled-tip
 /// rule stays structural (`rb`): enabled == `blocked.is_none()` and the tip is the reason.
-fn ribbon_groups(app: &ScanCraftApp) -> Vec<RibbonGroup<'static>> {
+pub(crate) fn ribbon_groups(app: &ScanCraftApp) -> Vec<RibbonGroup<'static>> {
     let connected = app.connection.is_some();
     let idle = app.capture == Capture::Idle;
     let tool = app.tool;
@@ -610,7 +617,14 @@ fn ribbon_groups(app: &ScanCraftApp) -> Vec<RibbonGroup<'static>> {
                         app.previewing,
                         "Show the camera image without capturing",
                     ),
-                    rb("inset", "inspect", "Camera Inset", None, app.show_inset, "Show the camera image over the view while live"),
+                    rb(
+                        "inset",
+                        "inspect",
+                        "Camera Inset",
+                        (!connected).then_some("Connect a scanner first"),
+                        app.show_inset,
+                        "Show the camera image over the view while live",
+                    ),
                 ],
             },
             RibbonGroup {
@@ -900,4 +914,20 @@ pub fn ribbon(app: &mut ScanCraftApp, ui: &mut egui::Ui, rect: Rect) {
 /// "ScanCraft 0.3.0", the window title and the status bar.
 pub fn window_title() -> String {
     format!("ScanCraft {}", env!("CARGO_PKG_VERSION"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_bundle_tab_reserves_room_for_the_box_before_its_name() {
+        // The bundle box is drawn 13 pt before the name: the tab must reserve it, or the name is
+        // ellipsised although the tab has space (it was).
+        assert_eq!(tab_width(120.0, true), tab_width(120.0, false) + 13.0);
+        assert!(tab_width(120.0, true) >= 120.0 + 12.0 + 13.0 + 12.0 + 18.0 + 6.0);
+        // Tabs still stay within 96–220 pt.
+        assert_eq!(tab_width(500.0, true), 220.0);
+        assert_eq!(tab_width(1.0, true), 96.0);
+    }
 }
