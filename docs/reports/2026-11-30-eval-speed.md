@@ -74,6 +74,12 @@ tools/eval/compare.py base vs a detached worktree with one deliberate change (Ma
   them scenes.*.solid.*; Plane Cut and isolation rows identical.
 cargo test --release --workspace 5x with `stress --cpu 6 --vm 1 --vm-bytes 2G` running:
   713 passed, 0 failed, 22 ignored each; walls 1035, 800, 1115, 652, 812 s.
+cargo test -p scancraft-synth --release eval_tests: 5 passed, 2 ignored, 2.7 s (the two mini_plate
+  tests run together now).
+every_scene_run_gets_its_own_folder against the old tmp_dir helper (temporarily restored):
+  FAILED as it should; with the fix it passes.
+tools/eval/run.sh --quick --real-align: 4 real_data tests passed in 299.7 s (whole pass 679 s,
+  including the app test rebuild); summary.json carries the real-scan rows.
 ```
 
 ## Flaky tests under load
