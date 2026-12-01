@@ -2924,21 +2924,39 @@ impl ScanCraftApp {
         true
     }
 
-    /// Adds a place to keep open, clicked at `point` on the surface there (project frame, with
-    /// the surface normal). The radius is the card's, or the free radius of the scanned hole
-    /// around the point, kept between 1 and 12 mm.
-    pub fn add_keep_open_site(&mut self, point: glam::Vec3, normal: glam::Vec3) {
-        let n = normal.normalize_or_zero();
-        if n == glam::Vec3::ZERO {
+    /// Adds a place to keep open, clicked in the view: `centre` is the point under the cursor on
+    /// the sheet's plane (so a click into a hole's middle gives its middle, not the rim point the
+    /// cursor happened to be nearest to), `surface` the scanned point picked there and `normal`
+    /// its normal. The sheet normal is refined from the points round `surface`; the radius is
+    /// the card's, or the free radius of the scanned hole round `centre`, kept to 1–12 mm
+    /// (a click on solid surface gives a 1 mm opening rather than nothing).
+    pub fn add_keep_open_site(&mut self, centre: glam::Vec3, surface: glam::Vec3, normal: glam::Vec3) {
+        let mut n = normal.normalize_or_zero();
+        if n == glam::Vec3::ZERO || !centre.is_finite() {
             return;
+        }
+        let points = self.solid_picking.as_ref().map(|p| Arc::clone(&p.points));
+        if let Some(points) = &points {
+            // A mean over the picked point's neighbourhood: one rim point's normal can be tilted.
+            let (mut sum, mut w) = (glam::Vec3::ZERO, 0.0);
+            for (q, qn) in points.iter() {
+                let d = (*q - surface).length();
+                if d <= 0.8 {
+                    sum += *qn;
+                    w += 1.0;
+                }
+            }
+            if w >= 2.0 && sum.length() > 1e-3 {
+                n = sum.normalize();
+            }
         }
         let radius = if self.settings.solid_keep_radius_mm > 0.0 {
             self.settings.solid_keep_radius_mm.clamp(1.0, 12.0)
         } else {
-            let free = self.solid_picking.as_ref().and_then(|p| scancraft_mesh::solid::free_radius_mm(&p.points, point, n, 0.8, 12.0));
+            let free = points.as_ref().and_then(|p| scancraft_mesh::solid::free_radius_mm(p, centre, n, 0.8, 12.0));
             free.unwrap_or(2.5).clamp(1.0, 12.0)
         };
-        self.solid_keep.push(crate::model::SolidKeepSite { centre: point.to_array(), normal: n.to_array(), radius_mm: radius });
+        self.solid_keep.push(crate::model::SolidKeepSite { centre: centre.to_array(), normal: n.to_array(), radius_mm: radius });
     }
 
     /// Takes the place at `i` back.
@@ -4284,7 +4302,7 @@ mod tests {
         app.open_tool(Tool::MakeSolid);
         assert!(app.solid_picking.is_some(), "the card's click targets");
         app.settings.solid_keep_radius_mm = 0.0;
-        app.add_keep_open_site(Vec3::new(0.0, 0.0, 0.0), Vec3::Z);
+        app.add_keep_open_site(Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 0.0), Vec3::Z);
         assert!((app.solid_keep[0].radius_mm - 2.5).abs() < 0.8, "estimated radius {} from the scanned hole", app.solid_keep[0].radius_mm);
         app.run_tool(Tool::MakeSolid);
         finish_job(&mut app);
@@ -6524,8 +6542,32 @@ mod tests {
         }
         let peak_after_align = peak_working_set_mb();
 
+        // Places the user marked to keep open in the Make Solid card, e.g.
+        // `SCANCRAFT_KEEP_OPEN=39.5,29.7,521.4[,radius];...` (project frame): the sheet normal
+        // and (without a radius) the free radius of the scanned gap round each are taken as the
+        // card's click does.
+        let mut keep = Vec::new();
+        if let Ok(spec) = std::env::var("SCANCRAFT_KEEP_OPEN") {
+            app.start_solid_picking();
+            let cloud = app.solid_picking.as_ref().map(|p| (*p.points).clone()).unwrap_or_default();
+            for e in spec.split(';').filter(|s| !s.trim().is_empty()) {
+                let v: Vec<f32> = e.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+                if v.len() < 3 {
+                    continue;
+                }
+                let c = Vec3::new(v[0], v[1], v[2]);
+                match scancraft_mesh::solid::keep_open_site(&cloud, c, v.get(3).copied().unwrap_or(0.0)) {
+                    Some(site) => {
+                        eprintln!("keep open: centre {:?} normal {:?} radius {:.2} mm", site.centre, site.normal, site.radius_mm);
+                        app.solid_keep.push(crate::model::SolidKeepSite { centre: site.centre.to_array(), normal: site.normal.to_array(), radius_mm: site.radius_mm });
+                        keep.push(site);
+                    }
+                    None => eprintln!("keep open: no points within 6 mm of {c:?}"),
+                }
+            }
+        }
         // Make Solid with the default settings: the tool's own job, run here so its report is kept.
-        let job = SolidJob::from_settings(&app.settings, Vec::new());
+        let job = SolidJob::from_settings(&app.settings, keep);
         let input = app.solid_input();
         let (anchor_scan, solid_names) = input.passes_info();
         let t = Instant::now();

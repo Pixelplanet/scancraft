@@ -464,3 +464,18 @@ fn free_radius_reads_a_holes_radius_from_its_points() {
     // The points of the other face are not in the slab of a click on a 3 mm wall's far side.
     pts.clear();
 }
+
+#[test]
+fn keep_open_site_from_a_click_gets_the_sheet_normal_and_the_gap_radius() {
+    // The Make Solid card's click: a centre on the (closed) hole's middle, the points round it
+    // give the sheet normal and the free radius of the gap.
+    let (r, t) = (2.5f32, 3.0f32);
+    let pts = plate_with_unseen_bore(12.0, t, r, (0.0, 0.0), 0.4);
+    let cloud: Vec<(Vec3, Vec3)> = pts.iter().map(|p| (p.position, p.normal)).collect();
+    let site = keep_open_site(&cloud, Vec3::ZERO, 0.0).expect("points near the hole");
+    assert!(site.normal.dot(Vec3::Z).abs() > 0.99, "sheet normal {:?}", site.normal);
+    assert!((site.radius_mm - r).abs() < 0.7, "radius {:.2} (hole {r})", site.radius_mm);
+    // A given radius is taken as it is; nothing near the click gives no site.
+    assert_eq!(keep_open_site(&cloud, Vec3::ZERO, 4.0).unwrap().radius_mm, 4.0);
+    assert!(keep_open_site(&cloud, Vec3::new(0.0, 0.0, 60.0), 0.0).is_none());
+}

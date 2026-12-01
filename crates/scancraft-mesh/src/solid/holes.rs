@@ -163,6 +163,36 @@ pub fn free_radius_mm(points: &[(Vec3, Vec3)], centre: Vec3, normal: Vec3, slab_
     (best.is_finite() && best > 1e-3 && best <= max_mm).then_some(best)
 }
 
+/// A kept-open site from a click at `centre` (on the surface, project frame) on a cloud of
+/// oriented points: the sheet's normal round it (mean of the normals of the points within
+/// 2.5 mm) and the opening's radius in mm — `radius_mm` as given, or when 0 the free radius of
+/// the scanned gap round the centre, kept to 1–12 mm (2.5 when the points there show no gap).
+/// `None` when no point lies within 6 mm of the centre.
+pub fn keep_open_site(points: &[(Vec3, Vec3)], centre: Vec3, radius_mm: f32) -> Option<KeepOpenSite> {
+    let mut sum = Vec3::ZERO;
+    let mut near = 0usize;
+    for (p, n) in points {
+        let d = (*p - centre).length();
+        if d <= 2.5 {
+            sum += *n;
+        }
+        near += usize::from(d <= 6.0);
+    }
+    if near == 0 {
+        return None;
+    }
+    let normal = if sum.length() > 1e-3 { sum.normalize() } else { Vec3::Z };
+    if normal == Vec3::ZERO {
+        return None;
+    }
+    let radius = if radius_mm > 0.0 {
+        radius_mm
+    } else {
+        free_radius_mm(points, centre, normal, 0.8, 12.0).unwrap_or(2.5)
+    };
+    Some(KeepOpenSite { centre, normal, radius_mm: radius.clamp(1.0, 12.0) })
+}
+
 const PX: f64 = 0.5;
 
 /// Returns the fill points (kind `HoleFill`) and the number of separate patches: connected

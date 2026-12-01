@@ -564,7 +564,10 @@ fn solid_keep_picks(app: &mut ScanCraftApp, ui: &egui::Ui, response: &egui::Resp
                 }
             }
             if let Some((_, q, n)) = best {
-                app.add_keep_open_site(q, n);
+                // The cursor's point on the sheet's plane: a click into a hole's middle marks the
+                // middle, not the rim point it was nearest to.
+                let centre = ray_plane(&app.camera, view, pos, q, n).unwrap_or(q);
+                app.add_keep_open_site(centre, q, n);
             }
         }
     }
@@ -839,6 +842,25 @@ fn crop_box_handles(app: &mut ScanCraftApp, ui: &egui::Ui, response: &egui::Resp
 }
 
 /// Projects `p` into `rect` with `vp`; returns the screen position and view depth.
+/// Where the cursor ray through `pos` meets the plane through `q` with normal `n` (the camera's
+/// `view_projection` inverse); `None` when the cursor is outside the view or the plane is seen
+/// edge-on.
+fn ray_plane(camera: &scancraft_render::Camera, rect: Rect, pos: egui::Pos2, q: glam::Vec3, n: glam::Vec3) -> Option<glam::Vec3> {
+    let ndc = glam::Vec3::new((pos.x - rect.left()) / rect.width().max(1.0) * 2.0 - 1.0, 1.0 - (pos.y - rect.top()) / rect.height().max(1.0) * 2.0, 0.0);
+    let inv = camera.view_projection().inverse();
+    let (a, b) = (inv * glam::Vec4::new(ndc.x, ndc.y, -1.0, 1.0), inv * glam::Vec4::new(ndc.x, ndc.y, 1.0, 1.0));
+    if a.w.abs() < 1e-6 || b.w.abs() < 1e-6 {
+        return None;
+    }
+    let (a, b) = (a.truncate() / a.w, b.truncate() / b.w);
+    let d = (b - a).normalize_or_zero();
+    let denom = d.dot(n);
+    if denom.abs() < 1e-4 {
+        return None;
+    }
+    Some(a + d * ((q - a).dot(n) / denom))
+}
+
 fn project(vp: &glam::Mat4, rect: Rect, p: glam::Vec3) -> Option<(egui::Pos2, f32)> {
     let c = *vp * p.extend(1.0);
     if c.w <= 1e-3 {

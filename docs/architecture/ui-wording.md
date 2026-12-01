@@ -37,6 +37,8 @@ A disabled button, ribbon button or menu entry always says why in its tooltip.
 | **Project** | Everything in one tab; on disk a project folder (`<name>.scancraft` + pass data) or a bundle (one `.scancraftz` file). | "session" |
 | **Datum** | A plane, axis or point picked on the model that the project is oriented by ("Onto XY (floor)", "Flip"). | |
 | **Offset correction** (Make Solid) | The small moves Make Solid fits to the passes so they agree where they overlap; the reference pass never moves. Shown in the tool card's "Offsets" section and in the status line. | "shift", "align" |
+| **Fill / Keep open** (holes) | Choosing hole by hole whether a hole is closed: Fill Holes' rows and a click on a hole's outline pick Fill or Keep open ("Fill all", "Keep all"); Make Solid's **Keep open** marks a place where an opening must stay (the card lists them as "Opening 3 · 2.6 mm radius"). | "select", "deselect", "patch" for the choice |
+| **Opening** | A hole through the part that stays open, including the one a kept-open mark cuts. Its size is a radius ("Opening 2 · 2.6 mm radius"). | "bore" in the interface |
 
 | Verb | Use for | Examples |
 | --- | --- | --- |
@@ -85,3 +87,8 @@ Fixed phrases for why something is disabled:
   correction ran (one pass, or offsets off).
 - Merge says which passes it took whole because isolation is not sure: "Scan 1 taken whole
   (isolation not sure: check it in Clean)" — the same passes Clean marks "not sure".
+- Fill Holes names its holes by their size in the card, "Hole 4 · 31 mm rim · 5.0 mm across"
+  (rim = boundary length, across = diameter), and its note says how to choose: "Click a hole in
+  the view (or its row) to fill it or keep it open."
+- Make Solid says in the status line how many marked places it kept open ("1 place kept open"),
+  after the hole and marker counts.

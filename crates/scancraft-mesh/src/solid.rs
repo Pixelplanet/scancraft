@@ -43,7 +43,7 @@ pub(crate) mod tests_openings;
 #[cfg(test)]
 mod tests_offsets;
 
-pub use holes::{free_radius_mm, HoleConfig, KeepOpenSite};
+pub use holes::{free_radius_mm, keep_open_site, HoleConfig, KeepOpenSite};
 pub use markers::{DetectConfig, FairOutcome, Marker, MarkerConfig, MarkerOutcome, MarkerSource};
 pub use prep::{behind_strays, behind_strays_facing, CompletionConfig, PairOffset, ScanCorrection, STRAY_FACING_DEG};
 pub use sites::{marker_sites, ListedMarker};
