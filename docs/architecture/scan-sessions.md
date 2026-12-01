@@ -213,9 +213,16 @@ still be processing the frame it had queued (at most one), and that frame's row 
 `tracking.csv` after the stop's own write. The worker therefore writes the pass's capture files
 once more when it ends, and a save waits for the pass's worker (`worker::ScanWorkers`), so a saved
 project never misses a row. A frame stream that ends without a stop (a device error, a dropped
-connection) ends the capture from `DeviceEvent::ScanWorkerEnded` with an error status instead of
-leaving the interface "capturing" over a dead stream; the pass and its capture record are kept as
-after a stop.
+connection) ends the capture from `DeviceEvent::ScanWorkerEnded`, which carries why the worker
+ended (the stream closed, or the worker stopped for a reason of its own such as a poisoned tracker
+lock), with an error status instead of leaving the interface "capturing" over a dead stream. The
+app then tells the scanner to stop too: the last frames can arrive after the worker left, and on
+the POP 4 a media session that only closed on the host side can stay open (HANDOFF §3). The pass
+and its capture record are kept as after a stop. A worker that panics still frees its
+`worker::ScanWorkers` entry and sends the event (a `Drop` guard), so a later save does not wait
+for it and the interface does not stay "capturing". A Stop pressed while a capture is still
+starting also stops the stream that start opens: the stop task can reach the device before the
+start task, and one `ScanStopped` follows either way.
 
 The raw files are recorded while scanning (writer thread, queue bounded at 192 MB; a full queue
 drops records and counts them, it never blocks the stream: HANDOFF §3). They go into the project
