@@ -48,11 +48,15 @@ Branch `agent/j-20261201-083005-4190`, base `main` @ `3832c2a` (2026-12-01). App
 | `merge_names_the_passes_it_takes_whole_because_isolation_is_not_sure` | the real Merge job on the doubtful plate scene names the pass; the singular/plural note wording |
 | `make_solid_of_the_revo_scans_end_to_end` (ignored, real scans) | still genus 10, 1 component, 0/0 after repair, wall 3.018 mm; `anchor_scan == Some(1)` (S1 is the first imported pass, the reference); prints the summary |
 
-The anchor test was checked adversarially: with `config.anchor_scan = input.passes_info().0`
-removed from `make_solid` it fails (`report.anchor_scan == None`). The other new tests assert
-behaviour the old code did not produce by reading (the old classifier returned `Reduced` for a
-re-weighted pair and for a far-point cap, the old Worst pair took `samples_after == 0`, the old
-status line was uncapped, and the old Make Solid branch cleared the summary before the job ran).
+All review-fix tests were checked against the old behaviour: with
+`config.anchor_scan = input.passes_info().0` removed from `make_solid` the anchor test fails
+(`report.anchor_scan == None`); with the old classifier, the old uncapped status line, the old
+Worst-pair filter and the old pre-run `solid_offsets = None` restored,
+`make_solid_offset_summary_names_passes_and_keeps_the_reasons_in_tooltips`,
+`..._reads_the_reports_skip_reasons`, `..._says_further_correction_refused_after_a_move`,
+`..._ignores_a_pair_no_longer_observed` and `..._status_stays_short_and_puts_the_problems_first`
+fail, and `a_failed_make_solid_keeps_the_old_mesh_and_its_offset_summary` fails with the summary
+`None` instead of `Some(1)`.
 
 Test runs:
 
