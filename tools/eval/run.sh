@@ -143,7 +143,8 @@ if [ -x "$BIN/synth_isolation$EXE" ]; then
     "$BIN/synth_isolation$EXE" "$SYNTH" "$OUT/isolation" "$FILTER" > "$OUT/isolation.txt" 2>&1 \
         || note_fail "synth_isolation"
     ISOLATION_SECONDS=$(seconds_since "$T")
-    grep "Lowest part-only" "$OUT/isolation.txt" 2>/dev/null | sed 's/^/   /'
+    # The lowest-share line goes into the tool's file, not its (per-pass) standard output.
+    grep "Lowest part-only" "$OUT/isolation/isolation.txt" 2>/dev/null | sed 's/^/   /'
 fi
 
 # ----------------------------------------------------------------------------- real scans
