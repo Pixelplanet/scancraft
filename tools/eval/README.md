@@ -23,7 +23,7 @@ records its commit. Options:
 | --- | --- |
 | `--out DIR` | where the pass writes (required) |
 | `--full` | every synthetic scene (default) |
-| `--quick` | the multi-pass scenes plus `--scenes` (for iterating while working) |
+| `--quick` | the multi-pass scenes plus `--scenes` (for iterating while working); fails if the scene index lists none and no `--scenes` is given |
 | `--real` | also Make Solid end to end on the published Revo scans |
 | `--real-align` | also the four `scancraft-align` `real_data` tests (implies `--real`) |
 | `--jobs N\|auto` | scenes evaluated at once (default `auto`); `1` for comparable timings |

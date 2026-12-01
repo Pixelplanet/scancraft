@@ -8,7 +8,7 @@
 #
 #   --out DIR      where the outputs go (outside the repository)
 #   --full         every synthetic scene (default)
-#   --quick        the multi-pass scenes plus --scenes (for iterating while working)
+#   --quick        the multi-pass scenes plus --scenes (fails if the index lists none)
 #   --real         also Make Solid end to end on the published Revo scans (tools/testdata/fetch.sh)
 #   --real-align   also the four scancraft-align real_data tests (needs --real's data)
 #   --jobs N|auto  scenes evaluated at once (default: auto); `1` for comparable timings
@@ -60,13 +60,14 @@ if ! command -v cargo >/dev/null 2>&1 && [ -f "$HOME/.cargo/env" ]; then
 fi
 command -v cargo >/dev/null 2>&1 || die "cargo is not on PATH"
 
+# --out is resolved before entering the worktree, so a relative path belongs to the caller.
+mkdir -p "$OUT" || die "cannot create $OUT"
+OUT=$(cd "$OUT" && pwd) || die "cannot resolve $OUT"
 ROOT=$(git rev-parse --show-toplevel 2>/dev/null) || die "run this inside a git worktree"
 cd "$ROOT" || die "cannot enter $ROOT"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/target}"
 SYNTH="${SCANCRAFT_SYNTH_DATA:-$HOME/synth}"
 TESTDATA="${SCANCRAFT_TESTDATA:-$HOME/scancraft-testdata}"
-mkdir -p "$OUT" || die "cannot create $OUT"
-OUT=$(cd "$OUT" && pwd)
 case "$OUT" in
     "$ROOT"/*) echo "run.sh: warning: $OUT is inside the repository; evaluation output belongs outside it and off small system drives (AGENTS.md)" >&2 ;;
 esac
@@ -112,7 +113,15 @@ fi
 # The scenes to run: --quick is the multi-pass scenes plus --scenes; --full is all (or --scenes).
 FILTER=$SCENES
 if [ "$MODE" = "quick" ]; then
-    MULTI=$("$PY" -I "$TOOLS/summary.py" scenes "$SYNTH/index.json" 2>/dev/null)
+    # The multi-pass list decides what --quick runs. Falling back to every scene would turn the
+    # pass into a full one while commit.txt still says mode=quick, so refuse instead.
+    MULTI=$("$PY" -I "$TOOLS/summary.py" scenes "$SYNTH/index.json") || MULTI=""
+    if [ -z "$MULTI" ]; then
+        if [ -z "$SCENES" ]; then
+            die "--quick found no multi-pass scenes in $SYNTH/index.json; use --full to evaluate every scene"
+        fi
+        echo "run.sh: warning: --quick found no multi-pass scenes in $SYNTH/index.json; running only --scenes" >&2
+    fi
     if [ -n "$MULTI" ] && [ -n "$SCENES" ]; then FILTER="$MULTI,$SCENES"
     elif [ -n "$MULTI" ]; then FILTER=$MULTI
     fi
