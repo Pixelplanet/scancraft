@@ -132,7 +132,6 @@ on `flat_two_pass,shell,plate_screws_bosses_ribs`, `--truth-isolation --jobs aut
 Every alignment number, placement and ambiguity flag is identical: no scene is placed worse, the
 turned-over scene's 180 deg placement is still flagged ambiguous (0.75) — that failure is
 pre-existing and is the ambiguity machinery doing its job, not something this change touches.
-Two runs of the after commit gave the same table.
 
 ### 3.2 `run.sh --quick` and the workspace
 
@@ -169,7 +168,7 @@ touched crates.
   there over the three passes). The failure mode and its fix do not depend on it.
 - 6a in the dev run happened to land inside the 5 mm limit (0.65 / 4.63 mm, consistent) whereas
   the investigation saw it both ways: the old `VoxelFilter` order is per process. The fix in
-  `voxel.rs` makes that reproducible; two runs of the probe now give the same downsample.
+  `voxel.rs` makes that reproducible (unit test), so the probe's 6a numbers now repeat.
 
 ## 5. How to rerun
 
