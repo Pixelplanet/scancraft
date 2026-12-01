@@ -36,6 +36,8 @@ A disabled button, ribbon button or menu entry always says why in its tooltip.
 | **Mesh** | The triangle surface from Reconstruct or Make Solid. | "model", "surface" as a noun for the result |
 | **Project** | Everything in one tab; on disk a project folder (`<name>.scancraft` + pass data) or a bundle (one `.scancraftz` file). | "session" |
 | **Datum** | A plane, axis or point picked on the model that the project is oriented by ("Onto XY (floor)", "Flip"). | |
+| **AI Segment** | The Clean tool that picks the object to keep from a pass's colour keyframes with the SAM 2.1 AI models. It is always in the Clean ribbon: without the models installed, clicking it says so and offers **Install AI models…** (the same dialog the tool card shows). | "AI mask" for this post-scan tool |
+| **AI models** (AI object segmentation) | The optional download the feature needs (SAM 2.1 models and the ONNX Runtime/DirectML libraries, about 380 MB once). User-facing text calls it "AI models" and says what it is for: pick the object to keep with one click in Clean and show a live mask while scanning; it runs on this PC and sends nothing anywhere. The Scan stage's experimental live AI mask offers the same install. | "AI Pack" in user-facing text (internal names only), "AI" alone |
 | **Offset correction** (Make Solid) | The small moves Make Solid fits to the passes so they agree where they overlap; the reference pass never moves. Shown in the tool card's "Offsets" section and in the status line. | "shift", "align" |
 
 | Verb | Use for | Examples |
@@ -85,3 +87,9 @@ Fixed phrases for why something is disabled:
   correction ran (one pass, or offsets off).
 - Merge says which passes it took whole because isolation is not sure: "Scan 1 taken whole
   (isolation not sure: check it in Clean)" — the same passes Clean marks "not sure".
+- The AI models are explained wherever they are offered (the AI Segment tool card, the Scan
+  stage's live AI mask, the consent dialog and the installer's "Download the AI models (about
+  380 MB) on first start" task) with the same two sentences: what they do, and that they download
+  about 380 MB once, run on this PC and send nothing anywhere. The installer's checkbox is the
+  consent; the app starts the same verified download on its next start and shows the licence
+  notices in the AI dialog.
