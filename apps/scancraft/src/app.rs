@@ -3903,7 +3903,7 @@ mod tests {
     fn mesh_job() -> JobResult {
         let mesh = Mesh::default();
         let analysis = Mesher::analyze(&mesh);
-        JobResult::Mesh { mesh, analysis, message: "Meshed".into() }
+        JobResult::Mesh { mesh, analysis, message: "Meshed".into(), offsets: None }
     }
 
     #[test]
