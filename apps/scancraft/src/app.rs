@@ -293,6 +293,28 @@ fn default_project_path_for(name: &str) -> String {
         .unwrap_or_else(|_| name.to_string())
 }
 
+/// The Fill Holes result: "Filled 79 of 82 holes (+1,200 triangles) · 3 could not be patched ·
+/// 13 openings left, including the scan border". `failed` holes were tried and their patch
+/// was refused.
+pub(crate) fn fill_holes_message(filled: usize, failed: usize, added_triangles: usize, left: usize, watertight: bool, keep_largest: bool) -> String {
+    let plural = |n: usize, one: &str, many: &str| if n == 1 { one.to_string() } else { many.to_string() };
+    let tried = filled + failed;
+    let mut m = if failed > 0 {
+        format!("Filled {filled} of {tried} holes (+{} triangles)", thousands(added_triangles))
+    } else {
+        format!("Filled {filled} hole{} (+{} triangles)", plural(filled, "", "s"), thousands(added_triangles))
+    };
+    if failed > 0 {
+        m.push_str(&format!(" · {failed} could not be patched"));
+    }
+    if watertight {
+        m.push_str(" · the mesh is watertight");
+    } else if left > 0 {
+        m.push_str(&format!(" · {left} opening{} left{}", plural(left, "", "s"), if keep_largest { ", including the scan border" } else { "" }));
+    }
+    m
+}
+
 /// A candidate alignment shown before it is accepted.
 pub struct AlignPreview {
     pub pass: u32,
@@ -2979,25 +3001,17 @@ impl ScanCraftApp {
             Tool::FillHoles => {
                 let Some(mut mesh) = self.mesh.as_ref().map(|m| (*m.mesh).clone()) else { return };
                 let filler = scancraft_mesh::HoleFiller::new(s.fill_max_mm, s.fill_keep_largest);
+                let (max_mm, keep_largest) = (s.fill_max_mm, s.fill_keep_largest);
                 self.spawn_undoable("Filling holes", "Fill Holes", move || {
+                    let planned = scancraft_mesh::HoleFiller::find_holes(&mesh).iter().enumerate().filter(|(i, h)| !(keep_largest && *i == 0) && h.perimeter_mm <= max_mm).count();
                     let report = filler.fill(&mut mesh);
                     if report.filled == 0 {
-                        return JobResult::NoChange("No hole small enough to fill: raise the maximum size".into());
+                        return JobResult::NoChange(if planned == 0 { "No hole small enough to fill: raise the maximum size".into() } else { format!("None of the {planned} holes could be patched") });
                     }
                     mesh.recompute_normals();
                     let analysis = Mesher::analyze(&mesh);
                     let left = scancraft_mesh::HoleFiller::find_holes(&mesh).len();
-                    let message = format!(
-                        "Filled {} hole{} (+{} triangles){}",
-                        report.filled,
-                        if report.filled == 1 { "" } else { "s" },
-                        thousands(report.added_triangles),
-                        match (left, analysis.is_watertight) {
-                            (_, true) => " · the mesh is watertight".to_string(),
-                            (0, false) => String::new(),
-                            (n, false) => format!(" · {n} opening{} left", if n == 1 { "" } else { "s" }),
-                        }
-                    );
+                    let message = fill_holes_message(report.filled, planned.saturating_sub(report.filled), report.added_triangles, left, analysis.is_watertight, keep_largest);
                     JobResult::Mesh { mesh, analysis, message }
                 });
             }
@@ -3604,6 +3618,14 @@ mod tests {
     }
 
     #[test]
+    fn the_fill_holes_message_counts_failed_patches_and_the_border() {
+        assert_eq!(fill_holes_message(79, 3, 1200, 13, false, true), "Filled 79 of 82 holes (+1,200 triangles) · 3 could not be patched · 13 openings left, including the scan border");
+        assert_eq!(fill_holes_message(1, 0, 40, 1, false, true), "Filled 1 hole (+40 triangles) · 1 opening left, including the scan border");
+        assert_eq!(fill_holes_message(5, 0, 40, 0, true, false), "Filled 5 holes (+40 triangles) · the mesh is watertight");
+        assert_eq!(fill_holes_message(2, 1, 9, 4, false, false), "Filled 2 of 3 holes (+9 triangles) · 1 could not be patched · 4 openings left");
+    }
+
+    #[test]
     fn undoing_a_mesh_shows_the_merged_model_again() {
         let mut app = app();
         add_pass(&mut app, 1, AlignState::Reference);
@@ -3687,6 +3709,19 @@ mod tests {
         let target = app.export_target();
         assert!(target.is_absolute());
         assert!(target.ends_with(std::path::Path::new("ScanCraft").join("Untitled project.ply")), "{target:?}");
+    }
+
+    #[test]
+    fn the_stage_after_opening_fits_the_project() {
+        let mut a = app();
+        assert_eq!(a.stage_for_project(), None);
+        add_pass(&mut a, 1, AlignState::Reference);
+        assert_eq!(a.stage_for_project(), Some(Stage::Clean));
+        add_pass(&mut a, 2, AlignState::aligned(AlignMethod::PointPairs, None));
+        assert_eq!(a.stage_for_project(), Some(Stage::Align));
+        let g = a.generation();
+        a.merged = Some(MergedLayer::new(PointCloud::from_points(vec![Point3D::new([0.0; 3])]), g, vec![1, 2], "Merged".into()));
+        assert_eq!(a.stage_for_project(), Some(Stage::Mesh));
     }
 
     #[test]
@@ -3847,6 +3882,7 @@ mod tests {
         assert_eq!(reopened.passes.len(), 1, "{}", reopened.status);
         assert!(reopened.passes[0].is_fixed());
         assert_eq!(reopened.passes[0].layer.len(), 900);
+        assert_eq!(reopened.stage, Stage::Clean, "an opened project with passes only lands on Clean, not Connect");
         assert!((crate::imports::largest_extent(&reopened.passes[0].layer.cloud) - 203.0).abs() < 0.1);
         // Undo takes back the scaling, then the import.
         app.undo();

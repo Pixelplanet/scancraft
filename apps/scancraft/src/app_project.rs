@@ -1621,6 +1621,20 @@ impl ScanCraftApp {
         }
     }
 
+    /// The stage that fits the open project: Mesh when it has a mesh or a merged model, Align when
+    /// several passes are placed, Clean for passes still to clean; `None` for an empty project.
+    pub(crate) fn stage_for_project(&self) -> Option<Stage> {
+        if self.mesh.is_some() || self.merged.is_some() {
+            Some(Stage::Mesh)
+        } else if self.passes.iter().filter(|p| p.meta.alignment.is_placed()).count() >= 2 {
+            Some(Stage::Align)
+        } else if !self.passes.is_empty() {
+            Some(Stage::Clean)
+        } else {
+            None
+        }
+    }
+
     /// Opens `target` with its lock taken.
     fn open_locked(&mut self, target: OpenTarget, lock: LockFile) {
         // Never silently: a lock taken from an ended ScanCraft (or, after the question, from
@@ -2004,6 +2018,9 @@ impl ScanCraftApp {
         }
         self.selection = None;
         self.tool = None;
+        if let Some(stage) = self.stage_for_project() {
+            self.stage = stage;
+        }
         self.framed_radius = 0.0;
         self.fit_view();
         let passes = format!("{n} pass{}", if n == 1 { "" } else { "es" });
