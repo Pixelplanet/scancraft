@@ -1029,6 +1029,10 @@ mod tests {
             h.trim(&[]);
         }
         assert!(h.held_bytes(&[]) <= HISTORY_BUDGET_BYTES, "{} bytes held", h.held_bytes(&[]));
+        assert_eq!(h.timeline().last().unwrap().label, "huge 4", "the newest step is kept");
+        assert!(h.timeline().len() < 5);
+    }
+
     #[test]
     fn the_timeline_keeps_the_view_of_each_state() {
         let camera = |x: f32| Some(scancraft_render::Camera { eye: glam::Vec3::new(x, 0.0, 0.0), ..Default::default() });
@@ -1043,10 +1047,6 @@ mod tests {
         assert_eq!(h.camera_at(1).unwrap().eye.x, 20.0);
         assert_eq!(h.camera_at(2).unwrap().eye.x, 30.0);
         assert!(h.camera_at(3).is_none());
-    }
-
-        assert_eq!(h.timeline().last().unwrap().label, "huge 4", "the newest step is kept");
-        assert!(h.timeline().len() < 5);
     }
 
     #[test]
