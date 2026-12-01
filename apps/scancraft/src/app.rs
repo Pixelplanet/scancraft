@@ -2887,7 +2887,7 @@ impl ScanCraftApp {
     /// The installer's "Download the AI models (about 380 MB) on first start" task: its checkbox
     /// is the consent, so the download starts at the first start of the app, with the AI dialog
     /// open (its purpose, the licence notices and the progress) and the status line saying so.
-    /// The request is taken away whether or not a download starts; true when one started.
+    /// True when a download started.
     pub fn start_installer_ai_download(&mut self) -> bool {
         self.start_installer_ai_download_in(&crate::ai_pack::startup_download_dirs())
     }
@@ -2895,23 +2895,39 @@ impl ScanCraftApp {
     /// [`start_installer_ai_download`](Self::start_installer_ai_download) reading the request
     /// from `dirs` (the tests use a folder of their own).
     pub fn start_installer_ai_download_in(&mut self, dirs: &[std::path::PathBuf]) -> bool {
-        if !crate::ai_pack::take_startup_download_request_in(dirs) {
+        self.start_installer_ai_download_with(dirs, Self::download_ai_pack)
+    }
+
+    /// The request is answered, and its marker removed, only when a download actually starts or
+    /// when the models are installed already (an upgrade, or a second user of an all-users
+    /// install). A request that finds the app busy, capturing, or with the crash-recovery question
+    /// open stays for the next start. `start` is the real
+    /// [`download_ai_pack`](Self::download_ai_pack); the tests pass a stub so the plumbing is
+    /// checked without touching the network.
+    fn start_installer_ai_download_with(&mut self, dirs: &[std::path::PathBuf], start: impl FnOnce(&mut Self)) -> bool {
+        if crate::ai_pack::startup_download_request_in(dirs).is_none() {
+            return false;
+        }
+        // The crash-recovery question owns the screen first (it is behind the AI dialog's scrim
+        // otherwise); the marker stays, so the next start asks again.
+        if self.recovery.is_some() {
             return false;
         }
         // The status was inspected when the app was built (and after every install job).
-        if self.ai_status.ready || self.busy.is_some() || self.capture != Capture::Idle {
+        if self.ai_status.ready {
+            crate::ai_pack::clear_startup_download_request_in(dirs);
             return false;
         }
-        self.ai_startup_download = true;
-        self.ai_pack_modal = true;
-        #[cfg(test)]
-        {
-            // Tests never touch the network: the job's visible start, as the user sees it.
-            self.busy = Some(crate::ai_pack::DOWNLOAD_JOB_LABEL.to_string());
-            self.say(Tone::Normal, format!("{}…", crate::ai_pack::DOWNLOAD_JOB_LABEL));
+        if self.busy.is_some() || self.capture != Capture::Idle {
+            return false;
         }
-        #[cfg(not(test))]
-        self.download_ai_pack();
+        self.ai_pack_modal = true;
+        start(self);
+        // The dialog says where the download came from; the marker goes away so it runs once.
+        self.ai_startup_download = self.busy.as_deref() == Some(crate::ai_pack::DOWNLOAD_JOB_LABEL);
+        if self.ai_startup_download {
+            crate::ai_pack::clear_startup_download_request_in(dirs);
+        }
         self.ai_startup_download
     }
 
@@ -2966,7 +2982,7 @@ impl ScanCraftApp {
             return None;
         }
         if !self.ai_status.ready {
-            return Some("Install the AI models first (AI Segment → Install AI models…)");
+            return Some("Install the AI models first (AI Segment → Install AI Models…)");
         }
         let targets = self.clean_targets();
         let target = match targets.as_slice() {
@@ -2990,7 +3006,7 @@ impl ScanCraftApp {
         }
         if !self.ai_status.ready {
             // The tool opens without picking: its card says what the models are for and offers
-            // Install AI models… (which opens the consent dialog).
+            // Install AI Models… (which opens the consent dialog).
             return true;
         }
         if let Some(why) = self.ai_segment_blocked() {
@@ -10045,7 +10061,7 @@ mod tests {
     fn the_clean_ribbon_offers_the_ai_models_and_the_button_opens_the_install_card() {
         // Without the models the AI Segment button was disabled, so the feature was not
         // findable. It is always offered now; clicked without the models it opens its card,
-        // which says why and offers Install AI models….
+        // which says why and offers Install AI Models….
         let mut app = app();
         app.stage = Stage::Clean;
         app.ai_status = ai_not_installed();
@@ -10095,20 +10111,20 @@ mod tests {
             collect_shape_text(&clipped.shape, &mut texts);
         }
         let text = texts.join(" | ");
-        assert!(text.contains("Install AI models…"), "the card offers the install: {text}");
+        assert!(text.contains("Install AI Models…"), "the card offers the install: {text}");
         assert!(text.contains("pick the object to keep with one click"), "and says what the models are for: {text}");
         assert!(text.contains("about 380 MB"), "and what it costs to download: {text}");
         let update = out.platform_output.accesskit_update.expect("AccessKit is on");
         let bounds = update
             .nodes
             .iter()
-            .find(|(_, n)| n.label() == Some("Install AI models…"))
+            .find(|(_, n)| n.label() == Some("Install AI Models…"))
             .and_then(|(_, n)| n.bounds())
-            .unwrap_or_else(|| panic!("no Install AI models… button: {:?}", update.nodes.iter().filter_map(|(_, n)| n.label()).collect::<Vec<_>>()));
+            .unwrap_or_else(|| panic!("no Install AI Models… button: {:?}", update.nodes.iter().filter_map(|(_, n)| n.label()).collect::<Vec<_>>()));
         let at = egui::pos2(((bounds.x0 + bounds.x1) / 2.0) as f32, ((bounds.y0 + bounds.y1) / 2.0) as f32);
         run(&mut app, vec![egui::Event::PointerMoved(at), egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() }]);
         run(&mut app, vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }]);
-        assert!(app.ai_pack_modal, "Install AI models… opens the consent dialog");
+        assert!(app.ai_pack_modal, "Install AI Models… opens the consent dialog");
     }
 
     #[test]
@@ -10145,8 +10161,22 @@ mod tests {
             collect_shape_text(&clipped.shape, &mut texts);
         }
         let text = texts.join(" | ");
-        assert!(text.contains("Install AI models…"), "the section offers the install: {text}");
+        assert!(text.contains("Install AI Models…"), "the section offers the install: {text}");
         assert!(text.contains("pick the object to keep with one click"), "and says what the models are for: {text}");
+    }
+
+    /// The real download start without the network: it takes the job slot exactly as
+    /// `download_ai_pack` does, so the plumbing around it is what the test checks.
+    fn stub_ai_download(app: &mut ScanCraftApp) {
+        app.spawn_job(crate::ai_pack::DOWNLOAD_JOB_LABEL, || JobResult::Failed("test download".into()));
+    }
+
+    fn ai_ready() -> crate::ai_pack::AiPackStatus {
+        let mut status = ai_not_installed();
+        status.ready = true;
+        status.models_ready = true;
+        status.runtime_ready = true;
+        status
     }
 
     #[test]
@@ -10157,18 +10187,70 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let dirs = vec![root.clone()];
-        assert!(!app.start_installer_ai_download_in(&dirs), "no request, no download");
+        let marker = root.join(crate::ai_pack::STARTUP_DOWNLOAD_MARKER);
+        assert!(!app.start_installer_ai_download_with(&dirs, stub_ai_download), "no request, no download");
         assert!(app.busy.is_none());
         assert!(!app.ai_pack_modal);
-        std::fs::write(root.join(crate::ai_pack::STARTUP_DOWNLOAD_MARKER), b"").unwrap();
-        assert!(app.start_installer_ai_download_in(&dirs), "the installer's request starts the download");
+        std::fs::write(&marker, b"").unwrap();
+        assert!(app.start_installer_ai_download_with(&dirs, stub_ai_download), "the installer's request starts the download");
         assert_eq!(app.busy.as_deref(), Some(crate::ai_pack::DOWNLOAD_JOB_LABEL));
         assert!(app.ai_startup_download, "the dialog says where the download came from");
         assert!(app.ai_pack_modal, "the dialog shows the licence notices and the progress");
-        assert!(!root.join(crate::ai_pack::STARTUP_DOWNLOAD_MARKER).exists(), "the request is answered once");
+        assert!(!marker.exists(), "the request is answered once");
         app.busy = None;
         app.ai_pack_modal = false;
-        assert!(!app.start_installer_ai_download_in(&dirs), "a second start starts nothing");
+        assert!(!app.start_installer_ai_download_with(&dirs, stub_ai_download), "a second start starts nothing");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_installer_ai_request_that_cannot_start_is_kept_for_the_next_start() {
+        let mut app = app();
+        app.ai_status = ai_not_installed();
+        let root = std::env::temp_dir().join(format!("scancraft-ai-keep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let dirs = vec![root.clone()];
+        let marker = root.join(crate::ai_pack::STARTUP_DOWNLOAD_MARKER);
+        std::fs::write(&marker, b"").unwrap();
+
+        app.busy = Some("Working".to_string());
+        assert!(!app.start_installer_ai_download_with(&dirs, stub_ai_download), "busy: not now");
+        assert!(marker.exists(), "a busy app keeps the request for the next start");
+
+        app.busy = None;
+        app.capture = Capture::Running;
+        assert!(!app.start_installer_ai_download_with(&dirs, stub_ai_download), "capturing: not now");
+        assert!(marker.exists(), "a running capture keeps the request");
+
+        app.capture = Capture::Idle;
+        app.recovery = Some(Vec::new());
+        assert!(!app.start_installer_ai_download_with(&dirs, stub_ai_download), "the recovery question comes first");
+        assert!(marker.exists(), "the crash-recovery question keeps the request");
+
+        app.recovery = None;
+        assert!(app.start_installer_ai_download_with(&dirs, stub_ai_download), "once free, it starts");
+        assert!(app.ai_startup_download);
+        assert!(!marker.exists(), "and answers the request");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_installer_ai_request_with_the_models_installed_is_answered_without_a_download() {
+        // An upgrade, or a second user of an all-users install: nothing to download, and no
+        // dialog either. The marker goes away so it is not asked again.
+        let mut app = app();
+        app.ai_status = ai_ready();
+        let root = std::env::temp_dir().join(format!("scancraft-ai-ready-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let dirs = vec![root.clone()];
+        let marker = root.join(crate::ai_pack::STARTUP_DOWNLOAD_MARKER);
+        std::fs::write(&marker, b"").unwrap();
+        assert!(!app.start_installer_ai_download_with(&dirs, stub_ai_download));
+        assert!(app.busy.is_none(), "no download when the models are installed already");
+        assert!(!app.ai_pack_modal, "and no dialog");
+        assert!(!marker.exists(), "the request is answered");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

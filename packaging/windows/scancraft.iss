@@ -74,7 +74,7 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 Name: "assoc"; Description: "Open .scancraft projects and .scancraftz bundles with ScanCraft"; GroupDescription: "File types:"
 ; Nothing is downloaded by Setup itself: it leaves a marker file and the app runs its own verified
 ; download on its next start (see WriteAiDownloadRequest below).
-Name: "aidownload"; Description: "Download the AI models (about 380 MB) on first start"; GroupDescription: "AI object segmentation: pick the object to keep with one click in Clean; the models run on this PC and send nothing anywhere."; Flags: unchecked
+Name: "aidownload"; Description: "Download the AI models (about 380 MB) on first start"; GroupDescription: "AI object segmentation: pick the object to keep with one click in Clean. The models run on this PC; your scans and images are not uploaded. Uses Microsoft DirectML, which has its own licence and diagnostics notice."; Flags: unchecked
 
 [Files]
 Source: "{#StageDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
@@ -209,7 +209,8 @@ end;
 // The "Download the AI models (about 380 MB) on first start" task. Setup downloads nothing: it
 // leaves an empty marker file (ai-download-requested) and the app answers it on its next start by
 // running its own SHA-256 verified download, with the licence notices on screen. The checkbox is
-// the consent.
+// the consent; its description names the Microsoft DirectML component's own licence and
+// diagnostics notice, so the task does not promise that nothing is sent.
 //  - "Install for me only": the marker goes to this user's %LOCALAPPDATA%\ScanCraft.
 //  - "Install for all users": the marker goes to %PROGRAMDATA%\ScanCraft, so the first start of
 //    any user takes it and that user gets the models in their own %LOCALAPPDATA%; the AI models

@@ -139,7 +139,7 @@ impl FilePicker {
                     dialog.save_file().into_iter().collect()
                 }
                 PickPurpose::WorkRoot => dialog.set_title("Folder for Opened Bundles").pick_folder().into_iter().collect(),
-                PickPurpose::AiPackFolder => dialog.set_title("Select AI Pack Folder (Models or ONNX Runtime)").pick_folder().into_iter().collect(),
+                PickPurpose::AiPackFolder => dialog.set_title("Select AI Models Folder (models or runtime files)").pick_folder().into_iter().collect(),
                 PickPurpose::ExportFile => {
                     let (label, ext) = export_filter(&extension);
                     let mut dialog = dialog.set_title("Export").add_filter(label, ext);

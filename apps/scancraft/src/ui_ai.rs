@@ -244,7 +244,7 @@ pub fn ai_segment_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     if !app.ai_status.ready {
         kit::status_line(ui, "The AI models are not installed", t.warning);
         kit::note(ui, &format!("{PURPOSE_SENTENCE} {DOWNLOAD_SENTENCE}"));
-        if kit::wide_button(ui, "Install AI models…", Button::Primary, app.busy.is_none() && app.capture == Capture::Idle).clicked() {
+        if kit::wide_button(ui, "Install AI Models…", Button::Primary, app.busy.is_none() && app.capture == Capture::Idle).clicked() {
             app.ai_pack_modal = true;
         }
         return;
@@ -341,7 +341,7 @@ pub fn scan_live_ai_controls(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     kit::section(ui, "live_ai", "AI Mask (Experimental)", false, |ui| {
         if !app.ai_status.ready {
             kit::note(ui, &format!("The AI models are not installed. {PURPOSE_SENTENCE} {DOWNLOAD_SENTENCE}"));
-            if kit::wide_button(ui, "Install AI models…", Button::Normal, app.capture == Capture::Idle).clicked() {
+            if kit::wide_button(ui, "Install AI Models…", Button::Normal, app.capture == Capture::Idle).clicked() {
                 app.ai_pack_modal = true;
             }
             return;

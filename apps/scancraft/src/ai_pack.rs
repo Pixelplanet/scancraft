@@ -23,9 +23,12 @@ pub const ESTIMATED_RUNTIME_MB: f32 = 215.0;
 /// and the installer's task all say this.
 pub const PURPOSE_SENTENCE: &str =
     "AI segmentation lets you pick the object to keep with one click in Clean, and can show a live mask of the object while scanning.";
-/// What installing them means for the user: said wherever they are offered.
+/// What installing them means for the user: said wherever they are offered. The download and the
+/// segmentation run locally; the bundled Microsoft DirectML component has its own licence and
+/// diagnostics notice, which the consent dialog shows in full (do not claim "nothing is sent"
+/// while that notice is on the same screen).
 pub const DOWNLOAD_SENTENCE: &str =
-    "It downloads about 380 MB once (SAM 2.1 models and the ONNX Runtime/DirectML libraries), runs on this PC, and sends nothing anywhere.";
+    "It downloads about 380 MB once (SAM 2.1 models and the ONNX Runtime/DirectML libraries) and runs on this PC: your scans and images are not uploaded. The Microsoft DirectML component has its own licence and diagnostics notice.";
 
 /// The label of the download job (the status line shows it while it runs).
 pub const DOWNLOAD_JOB_LABEL: &str = "Downloading AI models";
@@ -33,7 +36,7 @@ pub const DOWNLOAD_JOB_LABEL: &str = "Downloading AI models";
 /// The AI Segment ribbon button's tooltip before the models are installed (one static string:
 /// ribbon tooltips are `&'static str`).
 pub const INSTALL_TOOLTIP: &str =
-    "AI segmentation picks the object to keep with one click in Clean. The AI models are not installed: click to install them (about 380 MB once, runs on this PC, sends nothing anywhere).";
+    "AI segmentation picks the object to keep with one click in Clean. The AI models are not installed: click to install them (about 380 MB once, runs on this PC; your scans and images are not uploaded. The Microsoft DirectML component has its own licence and diagnostics notice).";
 
 /// The marker file the Windows installer writes when "Download the AI models (about 380 MB) on
 /// first start" was ticked (see `packaging/windows/scancraft.iss`). The app takes it away when it
@@ -56,18 +59,21 @@ pub fn startup_download_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-/// Takes the installer's "download the AI models on first start" request, if there is one: true
-/// when a marker was found (and removed, the request is one-time).
-pub fn take_startup_download_request_in(dirs: &[PathBuf]) -> bool {
-    let mut found = false;
+/// The installer's "download the AI models on first start" request, if there is one. The marker is
+/// left in place: the caller only removes it with [`clear_startup_download_request_in`] once the
+/// request is answered (a download started, or the models turned out to be installed already), so
+/// a request that could not be answered yet (the app is busy, a capture runs, the crash-recovery
+/// question is open) is tried again on the next start.
+pub fn startup_download_request_in(dirs: &[PathBuf]) -> Option<PathBuf> {
+    dirs.iter().map(|dir| dir.join(STARTUP_DOWNLOAD_MARKER)).find(|marker| marker.is_file())
+}
+
+/// Removes the installer's request from every folder it may be in (the user's and, for an
+/// install for all users, the machine-wide one).
+pub fn clear_startup_download_request_in(dirs: &[PathBuf]) {
     for dir in dirs {
-        let marker = dir.join(STARTUP_DOWNLOAD_MARKER);
-        if marker.is_file() {
-            found = true;
-            let _ = std::fs::remove_file(&marker);
-        }
+        let _ = std::fs::remove_file(dir.join(STARTUP_DOWNLOAD_MARKER));
     }
-    found
 }
 
 pub const MODEL_DOWNLOAD_FILES: [&str; 6] = [
@@ -703,20 +709,25 @@ mod tests {
     }
 
     #[test]
-    fn the_installer_marker_is_taken_once_from_each_folder() {
+    fn the_installer_marker_is_found_until_the_request_is_cleared() {
         let root = std::env::temp_dir().join(format!("scancraft-ai-flag-{}", std::process::id()));
         let (user, shared) = (root.join("user"), root.join("shared"));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&user).unwrap();
         std::fs::create_dir_all(&shared).unwrap();
         let dirs = vec![user.clone(), shared.clone()];
-        assert!(!take_startup_download_request_in(&dirs), "no marker, no request");
+        assert!(startup_download_request_in(&dirs).is_none(), "no marker, no request");
         std::fs::write(shared.join(STARTUP_DOWNLOAD_MARKER), b"").unwrap();
-        assert!(take_startup_download_request_in(&dirs), "the machine-wide marker of an all-users install counts");
-        assert!(!shared.join(STARTUP_DOWNLOAD_MARKER).exists(), "the request is taken away");
+        assert_eq!(
+            startup_download_request_in(&dirs),
+            Some(shared.join(STARTUP_DOWNLOAD_MARKER)),
+            "the machine-wide marker of an all-users install counts"
+        );
+        assert!(shared.join(STARTUP_DOWNLOAD_MARKER).exists(), "finding it does not answer it");
         std::fs::write(user.join(STARTUP_DOWNLOAD_MARKER), b"").unwrap();
-        assert!(take_startup_download_request_in(&dirs));
-        assert!(!take_startup_download_request_in(&dirs), "a request is answered once");
+        clear_startup_download_request_in(&dirs);
+        assert!(startup_download_request_in(&dirs).is_none(), "clearing removes both markers");
+        assert!(!user.join(STARTUP_DOWNLOAD_MARKER).exists() && !shared.join(STARTUP_DOWNLOAD_MARKER).exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 
