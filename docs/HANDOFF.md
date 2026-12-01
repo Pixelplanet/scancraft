@@ -17,10 +17,10 @@ shell the laser lattice stays suppressed and boss B's recess is right;
 almost as well ([report](reports/2026-11-29-align-all.md)). Later the same day: the new automatic
 isolation is merged after its fix chain (no false "not sure" on the real scans;
 [report](reports/2026-11-30-fix-clean-iso.md)); an accepted ambiguous placement stays marked as a
-guess; the real Revo scans are a published test set (`testdata/README.md`). Not merged: Make
-Solid's tilt correction between passes (after its fix chain it refuses every correction on the
-real scans and loses `main`'s offset shift, genus 10 → 17; next round waits for the pool's
-DeepSeek integration). Open points: open-issues §2.8.
+guess; the real Revo scans are a published test set (`testdata/README.md`). Make Solid's tilt correction between passes is merged too
+(2026-12-01): on the real scans it gives the same solid as before (its offset-only fallback acts,
+the tilt is refused there). Evaluations: `tools/eval/run.sh` / `compare.py` (`tools/eval/README.md`).
+Open points: open-issues §2.8.
 
 **Update 2026-11-29, later (follow-ups, branch `agent/day-integration`):** the app now uses the new
 marker rule, shows Remove Strays' marks through the surface, lays out the Plane Cut toast cleanly

@@ -603,3 +603,14 @@ laser model are not built.
   scans its pair checks refuse every correction and lose `main`'s S3 offset shift (genus 10 -> 17);
   next round waits for the pool's DeepSeek integration (open-issues 2.8 item 3). Real-scan checks
   ran locally on the published test set (`revo-shell-v1`).
+- 2026-12-01 (agent pool overnight, first chains with DeepSeek flash for build / measurement / fix
+  and Claude for reviews; checked on the original PC) — **solid-tilt round 2** merged as one squash
+  commit (its branch had merge commits by `agent-pool`): offset-only fallback when the tilt fit is
+  refused, so the real scans give the same solid as before (genus 10); the tilt itself is refused on
+  the real part (open-issues 2.8 item 3). **eval-speed** merged: `synth_eval --jobs N|auto`
+  (1.1-1.3x, the mesher is already parallel), tests that no longer fail under load (unique synth temp
+  folders, condition waits, a capture-log race), `tools/eval/run.sh` (quick / full / real),
+  `compare.py`, `same_results.py`, baseline once per chain (`tools/eval/README.md`). Chain cost
+  shown $2.00 and $1.39 (DeepSeek peak rates) against $10-19 for the Claude-only chains of
+  2026-11-30. Local check: tests of mesh / synth / app pass on Windows, `run.sh --quick --real` runs
+  in Git Bash (546 s incl. generating the scenes).

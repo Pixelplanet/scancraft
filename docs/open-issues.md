@@ -757,23 +757,16 @@ Four agent-pool chains (build → code review [+ measurement re-check] → fix �
      keeps one rival per pass, Align Pass up to 8); Align Pass 81 % vs Align All 84 % for the
      same pair; on `main` flat_vents at default isolation places nothing in Align All (the
      clean-iso branch placed it at 84 %): re-check after clean-iso.
-3. **Make Solid tilt between passes (not merged).** The fit is right on the overlaps (inside scans:
-   marker distance 0.39 → 0.10 mm, overlap RMS 0.089 → 0.032 / 0.098 → 0.049 mm), but the real solid's
-   genus goes 10 → 22 and 11 self-intersections / 4 folded edges stay after repair. S2 barely
-   overlaps the anchor S1 (12-65 samples), so its tilt is fitted against S3 and carried ~125 mm out,
-   where S2 against S1 gets four times worse (0.056 → 0.224 mm). Needed: check the pairs that were
-   not fitted, cap by the effect on them, and find which handles come from tilt vs depth bias
-   (`equalise_tilt` off). The app does not pass its reference pass as the anchor yet.
-   **Fix chain 2026-11-30 (`agent/j-20261130-105657-11a1`, head 4df7550, not merged):** checks every
-   pair (also ones not fitted) after each round, lever-arm limit, new scene `shell_three_pass`
-   (genus 3 -> 2 there). On the real scans it refuses every correction: S2 is "left alone"
-   (each try pushed its offset to S1 at (82, 54, 467) from 0.14 to > 0.3 mm), S3 is a
-   "misalignment" (translation 0.41 mm > `max_mm` 0.4). So nothing is applied, while `main`
-   shifts S3 by -0.152 mm along its normals: genus 10 -> 17, wall median 3.018 -> 3.078 mm.
-   Next round (waits for the pool's DeepSeek integration): when the full correction is refused,
-   fall back to `main`'s offset-only shift, so the real scans are never worse than `main`
-   (accept: genus <= 10 with S3's shift applied); the real scans are now in the pool
-   (`testdata/README.md`).
+3. **Make Solid tilt between passes (merged 2026-12-01 as one squash commit after two fix chains).**
+   `equalise_offsets` fits tilt and depth bias per scan, checks every pair after each round, limits
+   the lever arm, and falls back to the old offset-only shift when the full correction is refused.
+   Real Revo scans: genus 10, 1 component, 0/0 after repair, wall 3.018 mm, the same solid as
+   before (round 1 without the fallback: genus 17; the first build: 22). **Open:** on the real
+   part the tilt itself is never applied (S2 refused by the pair check, S3 by the 0.4 mm
+   translation cap, its 0.41 mm lying across the overlap); only the offset-only fallback acts there.
+   Synthetic: 5 multi-pass scenes better, none worse; Make Solid about 9 % slower. The app does not
+   pass its reference pass as `anchor_scan` and does not show `scan_skips` / `scan_pairs` yet.
+   Reports `docs/reports/2026-11-30-fix-solid-tilt.md`, `2026-11-30-fix-solid-tilt-2.md`.
 4. **Automatic isolation (merged 2026-11-30 as one squash commit, fix chain
    `agent/j-20261130-105702-4f8b`).** `OnlyThePlane` no longer depends on clutter: a plane keeping
    < 30 % is unsure only when its band lies mostly under the kept piece's convex hull
