@@ -421,14 +421,15 @@ const DENSE_POINTS: usize = 400_000;
 
 /// Finds the table (or turntable) a scan stands on: step 1 of [`segment_object`] made public,
 /// plus "the lowest dominant plane". The largest plane is searched for; with `up_hint` planes
-/// facing it are preferred unless one twice as large faces elsewhere. When a flat surface lies
-/// more than 1.5 mm below that plane and reaches under it, and nothing tall (10 mm) stands on
-/// the plane, the plane was the top of a flat part lying on the table, and the lowest such
-/// surface is taken; with something standing on it the plane is a board or a turntable and
-/// stays. `None` when the plane is no table: too small, much of the scan below it (under its own
-/// footprint), nothing standing on it, or covered by what is above it (a face of an object
-/// scanned without its table). The normal points along `up_hint` when the plane faces it, else
-/// to the side holding more points over the plane.
+/// facing it are preferred unless one twice as large faces elsewhere (and if the preferred plane
+/// is no table, the other candidate is tried too). When a flat surface lies more than 1.5 mm below
+/// that plane and reaches under it, and nothing tall (10 mm) stands on the plane, the plane was
+/// the top of a flat part lying on the table, and the lowest such surface is taken; with something
+/// standing on it the plane is a board or a turntable and stays. `None` when the plane is no table:
+/// too small, much of the scan below it (under its own footprint), nothing standing on it, or
+/// covered by what is above it (a face of an object scanned without its table). The normal points
+/// to the side holding what stands over the plane's own footprint, else along `up_hint` when the
+/// plane faces it, else to the side holding more points over the plane.
 pub fn find_table(points: &[Vec3], normals: Option<&[Vec3]>, cfg: &SegmentConfig, up_hint: Option<Vec3>) -> Option<TableFit> {
     let normals = normals.filter(|n| n.len() == points.len());
     let picked = subsample(points, cfg.plane_sample_mm);
@@ -448,37 +449,122 @@ pub fn find_table(points: &[Vec3], normals: Option<&[Vec3]>, cfg: &SegmentConfig
         };
         ransac_plane(&sample, sample_normals.as_deref(), &s).filter(|c| up.is_none() || c.preferred)
     };
+    let up = up_hint.and_then(|u| u.try_normalize());
     let free = search(None);
-    let hinted = up_hint.and_then(|u| u.try_normalize()).and_then(|u| search(Some(u)));
-    let found = match (hinted, free) {
-        (Some(h), Some(f)) if f.inliers > 2 * h.inliers => f,
-        (Some(h), _) => h,
-        (None, Some(f)) => f,
+    let hinted = up.and_then(|u| search(Some(u)));
+    let mut candidates: Vec<Plane> = match (hinted, free) {
+        (Some(h), Some(f)) if f.inliers > 2 * h.inliers => vec![f.plane, h.plane],
+        (Some(h), Some(f)) => vec![h.plane, f.plane],
+        (Some(h), None) => vec![h.plane],
+        (None, Some(f)) => vec![f.plane],
         (None, None) => return None,
     };
+    let centroid = sample.iter().copied().sum::<Vec3>() / sample.len() as f32;
+    if candidates.len() == 2 && same_plane(candidates[0], candidates[1], centroid) {
+        candidates.pop();
+    }
 
     // Refining and the height histogram work on the points themselves (a stride sample).
     let stride = (points.len() / DENSE_POINTS).max(1);
     let dense: Vec<(Vec3, Vec3)> = (0..points.len()).step_by(stride).filter(|&i| usable(points[i])).map(|i| (points[i], normals.map_or(Vec3::ZERO, |n| n[i]))).collect();
-    let on = |plane: &Plane| on_plane(&dense, *plane);
-    let mut plane = refine_facing(&dense, refine_plane(&sample, found.plane, &[2.0, 1.5, 1.2]).unwrap_or(found.plane));
-    // Which side is up: the hint's when the plane faces it, else the side holding more points
-    // over the plane's own footprint (a desk or a turntable wall beside the plane says nothing
-    // about what stands on it).
-    let toward_up = up_hint.and_then(|u| u.try_normalize()).filter(|u| plane.normal.dot(*u).abs() >= cfg.min_up);
-    let flip = match toward_up {
-        Some(u) => plane.normal.dot(u) < 0.0,
-        None => {
-            let footprint = Footprint::new(&plane, on(&plane), cfg.silhouette_cell_mm);
-            let over = |side: f32, inside: bool| dense.iter().filter(|(p, _)| plane.distance(*p) * side > 5.0 && (!inside || footprint.covers_inside(*p, 2))).count();
-            let (above, below) = (over(1.0, true), over(-1.0, true));
-            if above + below >= (dense.len() / 100).max(50) { below > above } else { over(-1.0, false) > over(1.0, false) }
+    candidates.into_iter().enumerate().find_map(|(idx, candidate)| {
+        let fit = evaluate_table_candidate(candidate, &sample, &dense, cfg, up)?;
+        if idx > 0 && up.is_some_and(|u| fit.plane.normal.dot(u).abs() < cfg.min_up) && fit.source == TableSource::Table && !is_clear_table(&fit.plane, &sample, &dense, cfg) {
+            return None;
         }
+        Some(fit)
+    })
+}
+
+fn negate_plane(plane: Plane) -> Plane {
+    Plane { normal: -plane.normal, d: -plane.d }
+}
+
+fn same_plane(a: Plane, b: Plane, at: Vec3) -> bool {
+    let dot = a.normal.dot(b.normal);
+    dot.abs() > 0.995 && b.abs_distance(at - a.normal * a.distance(at)) < 2.0
+}
+
+/// Refines a RANSAC candidate, chooses which side faces the object, and validates it as a table.
+fn evaluate_table_candidate(candidate: Plane, sample: &[Vec3], dense: &[(Vec3, Vec3)], cfg: &SegmentConfig, up: Option<Vec3>) -> Option<TableFit> {
+    let mut plane = refine_facing(dense, refine_plane(sample, candidate, &[2.0, 1.5, 1.2]).unwrap_or(candidate));
+    // Which side is up: when enough points stand clearly (> 5 mm) inside the plane's own
+    // footprint (a desk or a turntable wall beside the plane says nothing), keep that side even if
+    // the table is tilted past 90 degrees against `up` (requiring > 2:1 when overriding `up`);
+    // otherwise keep `up`'s side when the plane faces it.
+    let toward_up = up.filter(|u| plane.normal.dot(*u).abs() >= cfg.min_up);
+    if let Some(u) = toward_up {
+        if plane.normal.dot(u) < 0.0 {
+            plane = negate_plane(plane);
+        }
+    }
+    let footprint = Footprint::new(&plane, on_plane(dense, plane), cfg.silhouette_cell_mm);
+    let over = |side: f32, inside: bool, min_dist: f32| {
+        dense.iter().filter(|(p, _)| plane.distance(*p) * side > min_dist && (!inside || footprint.covers_inside(*p, 3))).count()
+    };
+    let min_over = (dense.len() / 100).max(50);
+    let (mut above_in, mut below_in) = (over(1.0, true, 5.0), over(-1.0, true, 5.0));
+    if toward_up.is_none() && above_in + below_in < min_over {
+        (above_in, below_in) = (over(1.0, true, cfg.plane_band_mm), over(-1.0, true, cfg.plane_band_mm));
+    }
+    let decided_inside = above_in + below_in >= min_over && (toward_up.is_none() || below_in > 2 * above_in || above_in > 2 * below_in);
+    let flip = if decided_inside {
+        below_in > above_in
+    } else if toward_up.is_some() {
+        false
+    } else {
+        let (a, b) = (over(1.0, false, 5.0), over(-1.0, false, 5.0));
+        if a + b > 0 { b > a } else { over(-1.0, false, cfg.plane_band_mm) > over(1.0, false, cfg.plane_band_mm) }
     };
     if flip {
-        plane = Plane { normal: -plane.normal, d: -plane.d };
+        plane = negate_plane(plane);
     }
 
+    if let Some(fit) = validate_oriented_table(plane, sample, dense, cfg) {
+        return Some(fit);
+    }
+    // If `up` picked the side of a flat plate's top that happens to face away from the table
+    // underneath (no points stood inside its footprint), check the opposite side only for a
+    // lower table surface reaching under it.
+    if toward_up.is_some() && !decided_inside {
+        return validate_oriented_table(negate_plane(plane), sample, dense, cfg).filter(|f| f.source == TableSource::Lowest);
+    }
+    None
+}
+
+/// Extra table-vs-part-face check for a second-candidate fallback that does not face `up_hint`
+/// and is not `TableSource::Lowest`: flat, without a wall under its boundary, and reaching well
+/// beyond the convex hull of what stands on it.
+fn is_clear_table(plane: &SupportPlane, sample: &[Vec3], dense: &[(Vec3, Vec3)], cfg: &SegmentConfig) -> bool {
+    let cell = cfg.silhouette_cell_mm;
+    let u = plane.normal.any_orthonormal_vector();
+    let v = plane.normal.cross(u);
+    let key = |p: Vec3| [(u.dot(p) / cell).floor() as i32, (v.dot(p) / cell).floor() as i32];
+    let band: Vec<Vec3> = sample.iter().copied().filter(|p| plane.height_of(*p).abs() <= cfg.plane_band_mm).collect();
+    if band.is_empty() {
+        return false;
+    }
+    if flat_share_of(band.iter().map(|p| plane.height_of(*p)), cfg.plane_band_mm) < MIN_FLAT_SHARE {
+        return false;
+    }
+    let above: Vec<Vec3> = sample.iter().copied().filter(|p| plane.height_of(*p) > cfg.plane_band_mm).collect();
+    let silhouette = filled_silhouette(above.iter().map(|p| key(*p)).collect());
+    let region: HashSet<[i32; 2]> = band.iter().map(|p| key(*p)).collect();
+    let wall: HashSet<[i32; 2]> = dense.iter().filter(|(p, _)| (-WALL_DEPTH_MM..-cfg.plane_band_mm).contains(&plane.height_of(*p))).map(|(p, _)| key(*p)).collect();
+    let around = |c: [i32; 2]| (-1..=1).flat_map(move |dx| (-1..=1).map(move |dy| [c[0] + dx, c[1] + dy]));
+    let boundary: Vec<[i32; 2]> = region.iter().copied().filter(|&c| around(c).any(|n| !region.contains(&n) && !silhouette.contains(&n))).collect();
+    if boundary.len() >= MIN_WALL_CELLS && (boundary.iter().filter(|&&c| around(c).any(|n| wall.contains(&n))).count() as f32 / boundary.len() as f32) >= MAX_WALLED {
+        return false;
+    }
+    let hull = convex_hull_2d(above.iter().map(|p| (u.dot(*p), v.dot(*p))).collect());
+    let outside_hull = band.iter().filter(|p| !inside_hull(&hull, (u.dot(**p), v.dot(**p)), cell)).count();
+    outside_hull as f32 / band.len() as f32 >= TABLE_OUTSIDE_SHARE
+}
+
+/// Checks an already-oriented candidate plane (including the lower-surface search under a flat
+/// plate) and returns its [`TableFit`] when it passes all table checks.
+fn validate_oriented_table(mut plane: Plane, sample: &[Vec3], dense: &[(Vec3, Vec3)], cfg: &SegmentConfig) -> Option<TableFit> {
+    let on = |pl: &Plane| on_plane(dense, *pl);
     // The lowest dominant plane: a flat surface well below the one found, holding a fair share
     // of its inliers and reaching under its middle (a table round a part, not a slab beside it).
     // Not when something tall stands on the plane found: then it is a board or a turntable under
@@ -495,7 +581,7 @@ pub fn find_table(points: &[Vec3], normals: Option<&[Vec3]>, cfg: &SegmentConfig
         let bin = 0.5f32;
         let bins = (LOWER_DEPTH_MM / bin) as usize;
         let mut histogram = vec![0usize; bins];
-        for (p, n) in &dense {
+        for (p, n) in dense {
             let depth = -plane.distance(*p);
             if depth >= LOWER_GAP_MM - bin && depth < LOWER_DEPTH_MM && facing(*n, &plane) {
                 histogram[((depth / bin) as usize).min(bins - 1)] += 1;
@@ -512,7 +598,7 @@ pub fn find_table(points: &[Vec3], normals: Option<&[Vec3]>, cfg: &SegmentConfig
             if w < need || w < window(k + 1) || w < window(k - 1) {
                 continue;
             }
-            let lower = refine_facing(&dense, Plane { normal: plane.normal, d: plane.d + (k as f32 + 0.5) * bin });
+            let lower = refine_facing(dense, Plane { normal: plane.normal, d: plane.d + (k as f32 + 0.5) * bin });
             if lower.normal.dot(plane.normal) < FACING_COS {
                 continue;
             }
@@ -543,8 +629,11 @@ pub fn find_table(points: &[Vec3], normals: Option<&[Vec3]>, cfg: &SegmentConfig
     let under = dense.iter().filter(|(p, _)| plane.distance(*p) < -BELOW_TABLE_MM && footprint.covers_inside(*p, 2)).count();
     let below_ok = below as f32 <= MAX_BELOW_TABLE * n || (rms <= FLAT_RMS_MM && under as f32 <= MAX_UNDER_TABLE * n);
     let above = dense.iter().filter(|(p, _)| plane.distance(*p) > BELOW_TABLE_MM).count();
+    let above_tall = dense.iter().any(|(p, _)| plane.distance(*p) > 5.0);
+    let above_inside = dense.iter().filter(|(p, _)| plane.distance(*p) > BELOW_TABLE_MM && footprint.covers_inside(*p, 3)).count();
+    let above_ok = (above as f32) >= MIN_ABOVE_TABLE * n && (above_tall || (above_inside as f32) >= MIN_ABOVE_TABLE * n);
     let on_sample = sample.iter().filter(|p| plane.abs_distance(**p) <= cfg.ransac_inlier_mm).count();
-    if (on_sample as f32) < MIN_TABLE_SHARE * sample.len() as f32 || !below_ok || (above as f32) < MIN_ABOVE_TABLE * n {
+    if (on_sample as f32) < MIN_TABLE_SHARE * sample.len() as f32 || !below_ok || !above_ok {
         log::debug!("find_table: no table ({on_sample} of {} sample points on the plane, {below} below ({under} under it), {above} above, {rms:.2} mm RMS)", sample.len());
         return None;
     }
@@ -1534,6 +1623,221 @@ mod tests {
         assert_eq!(find_table(&flat.points, Some(&flat.normals), &SegmentConfig::default(), Some(Vec3::Z)), None);
         // The dome scene's own table is one.
         assert!(find_table(&scene().points, None, &SegmentConfig::default(), None).is_some());
+    }
+
+    #[test]
+    fn find_table_finds_a_tilted_table_whose_normal_opposes_the_up_hint() {
+        let cfg = SegmentConfig::default();
+        let orientations = [
+            ("s2", Vec3::new(-0.25, -0.78, -0.58).normalize()),
+            ("s3", Vec3::new(-0.25, -0.85, -0.46).normalize()),
+            ("upside_down", Vec3::NEG_Z),
+        ];
+        for (label, target_up) in orientations {
+            let r = Quat::from_rotation_arc(Vec3::Z, target_up);
+            let t = Vec3::new(120.0, -40.0, 450.0);
+
+            // Dome + wall + markers + clutter on a table, with +Z as the app's up hint.
+            let dome = scene().transformed(r, t);
+            let fit = find_table(&dome.points, Some(&dome.normals), &cfg, Some(Vec3::Z))
+                .unwrap_or_else(|| panic!("{label} dome: no table"));
+            assert!(fit.plane.normal.dot(target_up) > 0.999, "{label} dome normal {:?}", fit.plane.normal);
+            assert!(fit.plane.height_of(t).abs() < 0.05, "{label} dome offset {}", fit.plane.height_of(t));
+            assert!(kept_after_cut(&dome, &fit, Part::Object) >= 0.98, "{label} dome object");
+            assert_eq!(kept_after_cut(&dome, &fit, Part::Table), 0.0, "{label} dome table");
+            assert_eq!(kept_after_cut(&dome, &fit, Part::Marker), 0.0, "{label} dome marker");
+
+            if label == "s2" {
+                let fit_no_n = find_table(&dome.points, None, &cfg, Some(Vec3::Z)).expect("s2 dome without normals");
+                assert!(fit_no_n.plane.normal.dot(target_up) > 0.999);
+                assert!(kept_after_cut(&dome, &fit_no_n, Part::Object) >= 0.98);
+            }
+
+            // 2 mm flat plate + can + marker block + board on a tilted table.
+            let plate = cut_scene(44.0).transformed(r, t);
+            let fit = find_table(&plate.points, Some(&plate.normals), &cfg, Some(Vec3::Z))
+                .unwrap_or_else(|| panic!("{label} cut_scene: no table"));
+            assert!(fit.plane.normal.dot(target_up) > 0.999, "{label} cut_scene normal {:?}", fit.plane.normal);
+            assert!(fit.plane.height_of(t).abs() < 0.05, "{label} cut_scene offset {}", fit.plane.height_of(t));
+            assert!(kept_after_cut(&plate, &fit, Part::Object) >= 0.98, "{label} cut_scene object");
+            assert_eq!(kept_after_cut(&plate, &fit, Part::Table), 0.0, "{label} cut_scene table");
+            assert_eq!(kept_after_cut(&plate, &fit, Part::Marker), 0.0, "{label} cut_scene marker");
+        }
+
+        // Turntable on a desk rotated to S2's orientation with up hint +Z.
+        let s2_up = Vec3::new(-0.25, -0.78, -0.58).normalize();
+        let r_s2 = Quat::from_rotation_arc(Vec3::Z, s2_up);
+        let t_s2 = Vec3::new(80.0, -30.0, 400.0);
+        let tt = turntable(100.0, 130.0, 25.0, 50.0).transformed(r_s2, t_s2);
+        let fit = find_table(&tt.points, Some(&tt.normals), &cfg, Some(Vec3::Z)).expect("s2 turntable");
+        assert_eq!(fit.source, TableSource::Table);
+        assert!(fit.plane.normal.dot(s2_up) > 0.999, "turntable normal {:?}", fit.plane.normal);
+        assert!(fit.plane.height_of(t_s2 + s2_up * 30.0).abs() < 0.05);
+        assert!(kept_after_cut(&tt, &fit, Part::Object) >= 0.98);
+        assert_eq!(kept_after_cut(&tt, &fit, Part::Board), 0.0);
+
+        // Large plate lying on a smaller table, rotated to S2's orientation (RANSAC hits the plate's top first).
+        let mut rng = Lcg(4);
+        let mut big = Scene::default();
+        let under = |p: Vec3| p.x.abs() <= 100.0 && p.y.abs() <= 75.0;
+        big.rect(Part::Table, Vec3::new(-120.0, -95.0, 0.0), Vec3::X * 240.0, Vec3::Y * 190.0, 1.0, &mut rng, under);
+        big.rect(Part::Object, Vec3::new(-100.0, -75.0, 3.0), Vec3::X * 200.0, Vec3::Y * 150.0, 1.0, &mut rng, |_| false);
+        big.block(Part::Object, Vec3::new(-20.0, -20.0, 3.0), Vec3::new(40.0, 40.0, 4.0), 1.0, &mut rng);
+        let big_s2 = big.transformed(r_s2, t_s2);
+        let fit = find_table(&big_s2.points, Some(&big_s2.normals), &cfg, Some(Vec3::Z)).expect("s2 big plate");
+        assert_eq!(fit.source, TableSource::Lowest, "{fit:?}");
+        assert!(fit.plane.normal.dot(s2_up) > 0.999, "{fit:?}");
+        assert!(fit.plane.height_of(t_s2).abs() < 0.05, "{fit:?}");
+
+        // Tilted table (|n.z| < 0.5) with a smaller non-table plane facing +Z (> half the table's inliers):
+        // the +Z candidate is rejected, and the fallback to the free candidate finds the tilted table.
+        let tilted_up = Vec3::new(0.0, -0.95, 0.312).normalize();
+        let r_tilt = Quat::from_rotation_arc(Vec3::Z, tilted_up);
+        let mut tilted_with_wall = Scene::default();
+        let under_box = |p: Vec3| p.x.abs() <= 40.0 && p.y.abs() <= 40.0;
+        tilted_with_wall.rect(Part::Table, Vec3::new(-110.0, -110.0, 0.0), Vec3::X * 220.0, Vec3::Y * 220.0, 2.0, &mut rng, under_box);
+        tilted_with_wall.block(Part::Object, Vec3::new(-40.0, -40.0, 0.0), Vec3::new(80.0, 80.0, 50.0), 1.5, &mut rng);
+        let mut tilted_with_wall = tilted_with_wall.transformed(r_tilt, Vec3::ZERO);
+        // Add an upright floating plate facing +Z whose points lie below/outside any valid table footprint
+        // and with 0 points above it (not a table), sized > half of the table sample so `free` <= 2 * `hinted`.
+        tilted_with_wall.rect(Part::Board, Vec3::new(-100.0, 80.0, 200.0), Vec3::X * 200.0, Vec3::Y * 160.0, 2.0, &mut rng, |_| false);
+        let picked = subsample(&tilted_with_wall.points, cfg.plane_sample_mm);
+        let sample: Vec<Vec3> = picked.iter().map(|&i| tilted_with_wall.points[i]).collect();
+        let sample_normals: Vec<Vec3> = picked.iter().map(|&i| tilted_with_wall.normals[i]).collect();
+        let hinted = ransac_plane(&sample, Some(&sample_normals), &PlaneSearch {
+            iterations: cfg.ransac_iterations,
+            inlier_mm: cfg.ransac_inlier_mm,
+            normal_cos: cfg.normal_cos,
+            orientation: NormalOrientation::Along(Vec3::Z),
+            prefer: Some((Vec3::Z, cfg.min_up)),
+            ..PlaneSearch::default()
+        }).expect("hinted picks the floating board");
+        let free = ransac_plane(&sample, Some(&sample_normals), &PlaneSearch {
+            iterations: cfg.ransac_iterations,
+            inlier_mm: cfg.ransac_inlier_mm,
+            normal_cos: cfg.normal_cos,
+            ..PlaneSearch::default()
+        }).expect("free picks the tilted table");
+        assert!(hinted.preferred && hinted.plane.normal.dot(Vec3::Z) > 0.99, "{hinted:?}");
+        assert!(free.inliers <= 2 * hinted.inliers, "free {} vs hinted {}", free.inliers, hinted.inliers);
+        let fit = find_table(&tilted_with_wall.points, Some(&tilted_with_wall.normals), &cfg, Some(Vec3::Z))
+            .expect("tilted table found via free fallback");
+        assert_eq!(fit.source, TableSource::Table, "{fit:?}");
+        assert!(fit.plane.normal.dot(tilted_up) > 0.99, "{fit:?}");
+
+        // Upright table with a larger wall (within 2x) still prefers the upright table.
+        let mut upright_wall = Scene::default();
+        upright_wall.rect(Part::Table, Vec3::new(-80.0, -80.0, 0.0), Vec3::X * 160.0, Vec3::Y * 160.0, 2.0, &mut rng, |p| p.x.abs() <= 15.0 && p.y.abs() <= 15.0);
+        upright_wall.block(Part::Object, Vec3::new(-15.0, -15.0, 0.0), Vec3::new(30.0, 30.0, 35.0), 1.0, &mut rng);
+        upright_wall.rect(Part::Wall, Vec3::new(-100.0, 90.0, 0.0), Vec3::X * 200.0, Vec3::Z * 180.0, 2.0, &mut rng, |_| false);
+        let fit = find_table(&upright_wall.points, Some(&upright_wall.normals), &cfg, Some(Vec3::Z)).expect("upright table");
+        assert!(fit.plane.normal.dot(Vec3::Z) > 0.999, "upright table preferred over wall: {fit:?}");
+
+        // No-table scenes (closed box, flat plate, partial 3-sided plate) still return None when tilted.
+        let mut closed_box = Scene::default();
+        closed_box.block(Part::Object, Vec3::ZERO, Vec3::new(80.0, 60.0, 30.0), 1.0, &mut rng);
+        closed_box.rect(Part::Object, Vec3::new(0.0, 60.0, 0.0), Vec3::X * 80.0, -Vec3::Y * 60.0, 1.0, &mut rng, |_| false);
+        assert_eq!(find_table(&closed_box.transformed(r_s2, t_s2).points, None, &cfg, Some(Vec3::Z)), None);
+
+        let mut flat_plate = Scene::default();
+        flat_plate.rect(Part::Object, Vec3::ZERO, Vec3::X * 100.0, Vec3::Y * 80.0, 0.5, &mut rng, |_| false);
+        let flat_s2 = flat_plate.transformed(r_s2, t_s2);
+        assert_eq!(find_table(&flat_s2.points, Some(&flat_s2.normals), &cfg, Some(Vec3::Z)), None);
+
+        // Open 3-sided plate (top + two sides, like a partial scan of a plate with no table).
+        let mut open_plate = Scene::default();
+        open_plate.rect(Part::Object, Vec3::new(-50.0, -40.0, 4.0), Vec3::X * 100.0, Vec3::Y * 80.0, 0.5, &mut rng, |_| false);
+        open_plate.rect(Part::Object, Vec3::new(-50.0, -40.0, 0.0), Vec3::X * 100.0, Vec3::Z * 4.0, 0.5, &mut rng, |_| false);
+        open_plate.rect(Part::Object, Vec3::new(-50.0, -40.0, 0.0), Vec3::Y * 80.0, Vec3::Z * 4.0, 0.5, &mut rng, |_| false);
+        assert_eq!(find_table(&open_plate.points, Some(&open_plate.normals), &cfg, Some(Vec3::Z)), None);
+        let open_s2 = open_plate.transformed(r_s2, t_s2);
+        assert_eq!(find_table(&open_s2.points, Some(&open_s2.normals), &cfg, Some(Vec3::Z)), None);
+    }
+
+    #[test]
+    fn find_table_hint_does_not_flip_on_sub_5mm_points() {
+        // Review item 1: a perforated plate (top at z = 4 mm, holes exposing a 4 mm-below table)
+        // scanned upright with up_hint = +Z. With no points > 5 mm off the plate's top, the 1.5 mm
+        // interior check must not flip the plate's top against the up hint to -Z (which would keep
+        // the table and delete the plate). Instead it keeps +Z and finds the Lowest table at z = 0.
+        let mut rng = Lcg(61);
+        let mut s = Scene::default();
+        let hole = |p: Vec3| ((p.x + 12.0).rem_euclid(32.0) < 10.0) && ((p.y + 12.0).rem_euclid(32.0) < 10.0);
+        // Plate top at z = 4 mm (160 x 140 mm, perforated); table at z = 0 mm visible through the
+        // holes and in a 10 mm border around the plate, sampled coarser so RANSAC hits z = 4 mm first.
+        s.rect(Part::Object, Vec3::new(-80.0, -70.0, 4.0), Vec3::X * 160.0, Vec3::Y * 140.0, 1.0, &mut rng, hole);
+        let under_plate = |p: Vec3| p.x.abs() <= 80.0 && p.y.abs() <= 70.0 && !hole(p);
+        s.rect(Part::Table, Vec3::new(-90.0, -80.0, 0.0), Vec3::X * 180.0, Vec3::Y * 160.0, 1.5, &mut rng, under_plate);
+        let fit = find_table(&s.points, Some(&s.normals), &SegmentConfig::default(), Some(Vec3::Z)).expect("table under perforated plate");
+        assert!(fit.plane.normal.dot(Vec3::Z) > 0.999, "must not flip against up hint: {fit:?}");
+        assert_eq!(fit.source, TableSource::Lowest, "{fit:?}");
+        assert!(fit.plane.height_of(Vec3::ZERO).abs() < 0.2, "{fit:?}");
+    }
+
+    #[test]
+    fn find_table_fallback_rejects_a_ribbed_side_face_without_a_table() {
+        // Review item 2: in a scan without a table, a large ribbed side face (|n.z| < min_up,
+        // f.inliers <= 2 * h.inliers) must not be accepted via the second-candidate fallback after
+        // the +Z candidate is rejected.
+        let mut rng = Lcg(62);
+        let tilted_side = Vec3::new(0.0, -0.93, 0.367).normalize();
+        let r = Quat::from_rotation_arc(Vec3::Z, tilted_side);
+        let mut part = Scene::default();
+        // 140 x 140 x 3 mm ribbed side face with all four side walls (walled, no table).
+        part.rect(Part::Base, Vec3::new(-70.0, -70.0, 3.0), Vec3::X * 140.0, Vec3::Y * 140.0, 1.5, &mut rng, |_| false);
+        let (x, y, z) = (Vec3::X * 140.0, Vec3::Y * 140.0, Vec3::Z * 3.0);
+        for (o, a) in [(Vec3::new(-70.0, -70.0, 0.0), x), (Vec3::new(-70.0, 70.0, 0.0), x), (Vec3::new(-70.0, -70.0, 0.0), y), (Vec3::new(70.0, -70.0, 0.0), y)] {
+            part.rect(Part::Base, o, a, z, 1.0, &mut rng, |_| false);
+        }
+        for (c, size) in [(Vec3::new(-30.0, -25.0, 3.0), Vec3::new(6.0, 50.0, 8.0)), (Vec3::new(24.0, -25.0, 3.0), Vec3::new(6.0, 50.0, 8.0)), (Vec3::new(-24.0, -3.0, 3.0), Vec3::new(48.0, 6.0, 8.0))] {
+            part.block(Part::Object, c, size, 1.2, &mut rng);
+        }
+        let mut s = part.transformed(r, Vec3::ZERO);
+        // A +Z-facing top flange larger than half the ribbed face (on its +normal side, with no
+        // points above it so `hinted` rejects it, leaving `f` as the second-candidate fallback).
+        s.rect(Part::Object, Vec3::new(-60.0, -140.0, 120.0), Vec3::X * 120.0, Vec3::Y * 100.0, 1.5, &mut rng, |_| false);
+        assert_eq!(find_table(&s.points, Some(&s.normals), &SegmentConfig::default(), Some(Vec3::Z)), None);
+    }
+
+    #[test]
+    fn find_table_same_plane_keeps_distinct_nearby_tilted_table() {
+        // Review item 3: two planes ~6.3 degrees apart (dot ~ 0.9939, > 0.98 and < 0.995) passing
+        // through the origin: the +Z-eligible non-table plane (|n.z| = 0.527) and the tilted table
+        // (|n.z| = 0.430) must not be collapsed by `same_plane`.
+        let mut rng = Lcg(63);
+        let table_up = Vec3::new(0.0, -0.903_f32, 0.430).normalize();
+        let r_table = Quat::from_rotation_arc(Vec3::Z, table_up);
+        let mut s = Scene::default();
+        s.rect(Part::Table, Vec3::new(-110.0, -110.0, 0.0), Vec3::X * 220.0, Vec3::Y * 220.0, 2.0, &mut rng, |p| p.x.abs() <= 40.0 && p.y.abs() <= 40.0);
+        s.block(Part::Object, Vec3::new(-40.0, -40.0, 0.0), Vec3::new(80.0, 80.0, 50.0), 1.5, &mut rng);
+        let mut s = s.transformed(r_table, Vec3::ZERO);
+
+        // Non-table floating board through the origin (shifted along its X axis, keeping d = 0),
+        // ~6.3 deg from table_up with |n.z| = 0.527.
+        let board_up = Vec3::new(0.0, -0.850_f32, 0.527).normalize();
+        let r_board = Quat::from_rotation_arc(Vec3::Z, board_up);
+        let mut board = Scene::default();
+        board.rect(Part::Board, Vec3::new(140.0, -80.0, 0.0), Vec3::X * 200.0, Vec3::Y * 160.0, 2.0, &mut rng, |_| false);
+        let board = board.transformed(r_board, Vec3::ZERO);
+        s.points.extend(board.points);
+        s.normals.extend(board.normals);
+        s.parts.extend(board.parts);
+
+        let fit = find_table(&s.points, Some(&s.normals), &SegmentConfig::default(), Some(Vec3::Z)).expect("tilted table not deduplicated away");
+        assert_eq!(fit.source, TableSource::Table, "{fit:?}");
+        assert!(fit.plane.normal.dot(table_up) > 0.99, "{fit:?}");
+
+        // Direct check on `same_plane`: 6.3 deg through origin is distinct (< 0.995), while
+        // 2 deg around a distant centroid (500, 0, 0) is the same plane despite large `d` diff.
+        let p_a = Plane { normal: board_up, d: 0.0 };
+        let p_b = Plane { normal: table_up, d: 0.0 };
+        assert!(!same_plane(p_a, p_b, Vec3::ZERO));
+
+        let c = Vec3::new(500.0, 0.0, 0.0);
+        let tilt2 = Quat::from_rotation_y(2.0_f32.to_radians()) * Vec3::Z;
+        let p_flat = Plane { normal: Vec3::Z, d: 0.0 };
+        let p_tilt = Plane { normal: tilt2, d: -tilt2.dot(c) };
+        assert!(same_plane(p_flat, p_tilt, c));
     }
 
     #[test]
