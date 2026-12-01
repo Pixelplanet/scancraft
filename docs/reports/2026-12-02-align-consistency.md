@@ -193,3 +193,57 @@ SCANCRAFT_ALIGN_DATA=... cargo run -p scancraft-align --release --example align_
 # The regression test, and whether it fails on the old code (in a worktree of dev):
 cargo test --release -p scancraft-align rim_only -- --nocapture
 ```
+
+## 6. Review fixes (run 2, 2026-12-02)
+
+The code review of `e4224aa..a2f32dc` found 4 problems (2 medium, 2 low). Each was checked
+against the code first; what holds was fixed in this job's scope.
+
+1. **medium — the Align Pass card prints the unseeded disagreement next to "Yes".** Real:
+   `AlignCheck.consistent` can now be true through `Consistency::ReverseIcp` while
+   `AlignCheck.agreement` still holds the unseeded runs' `4.0° / 14.2 mm` (`ui_panels.rs` "Both
+   ways" row, `alignment.rs` `placements`). **Not fixed here: the fix is in
+   `apps/scancraft/src/{ui_panels.rs, model.rs, alignment.rs}`, and this job's brief says "Not:
+   the app UI" (the ui-round-2 chain edits the same files; touching them invites conflicts).**
+   To make it a one-file follow-up, `GraphEdge` now carries `reverse_check` (the seeded ICP's
+   `Agreement`) next to `consistency`; the app-side change is to put `consistency` /
+   `reverse_check` into `AlignCheck`/`EdgeReport` (from `e.consistency` / `e.reverse_check`) and
+   print, for a `ReverseIcp` edge, "Yes · confirmed by a reverse refinement, X°, Y mm" from
+   `reverse_check` instead of `agreement`.
+2. **medium — ReverseIcp edges indistinguishable downstream / Good for a sliding pose.**
+   Mostly refuted at the library level: `GraphEdge::consistency` has carried
+   `Consistency::ReverseIcp` since the first commit and `GraphResult::edges` exposes it (the
+   `align_consistency` example prints it); the missing piece is the app's own `EdgeReport`
+   (`apps/scancraft/src/alignment.rs`), again app code. The "over the verification limit" premise
+   mixes the marker fit with the built-in truth: §2 shows the 1.74 mm figure is dominated by the
+   truth's documented 1.05-1.15° / 2-2.5 mm offset from that marker fit, while the edge itself is
+   0.089° / 0.647 mm from the verified transform — capping it to Fair in the library would
+   mislabel a correct pose. Readied the app follow-up (finding 1). The suggested in-scope
+   alternative `!quality.sliding()` was measured: on the synthetic rim-only case `slide_mm` is
+   2.97 mm, far below the 10 mm `sliding()` limit, so it does not guard the case in question and
+   was not added without a real-scan measurement that would justify it.
+3. **low — the seeded reverse ICP needs the rival check, and its negative paths had no test.**
+   Holds in one respect: with `RobustConfig::symmetry == false` the ambiguity check never runs,
+   so `ambiguity.is_none()` was trivially true and the local ICP had no rival protection. It now
+   only confirms when `config.symmetry` is on (`global.rs::reverse_icp_may_confirm`), and tests
+   cover the gate: `the_seeded_reverse_icp_needs_evidence_to_confirm` (no reverse result, rival
+   present, rival check off, best not Good) and
+   `a_seeded_reverse_icp_does_not_confirm_without_the_rival_check` (the rim-only pair is
+   `ReverseIcp` with the check and `Unconfirmed` without). The `back.inliers == 0` branch is
+   defensive (a Good forward pose leaves target points on the source surface); no scene reaches
+   it, so it is untested. The seeded check staying local (verdict + 3°/5 mm) is by design; the
+   rival check is the protection against a globally wrong placement.
+4. **low — brittle test premise and the `scancraft-mesh` dev-dependency.** The premise in
+   `a_rim_only_overlap_is_placed_when_only_one_unseeded_search_finds_the_pose` is now a soft skip
+   (a get-luckier unseeded search prints and returns instead of failing); when it runs, the test
+   still asserts `Consistency::ReverseIcp`, which is the feature's contract under that premise.
+   The dev-dependency is unchanged: `scancraft-mesh` depends on `scancraft-align`, so moving the
+   probe to `crates/scancraft-mesh/examples` touches a crate another chain is editing, and
+   `required-features` cannot gate a dev-dependency (optional dev-dependencies are not allowed,
+   an optional normal dependency would make an align <-> mesh cycle). Known cost: `cargo test -p
+   scancraft-align` compiles the mesher.
+
+Verification of this run: `cargo test --release -p scancraft-align` -> **73 unit tests passed**
+(plus `real_data` 3 passed / 4 ignored, `symmetric_plate` 2 passed / 1 ignored,
+`turned_over_plate` 1 passed / 1 ignored); `cargo check --release -p scancraft` passes, so the
+new `GraphEdge` field does not break the app. No warnings in `scancraft-align`.
