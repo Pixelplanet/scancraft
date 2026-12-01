@@ -571,7 +571,8 @@ pub fn properties(app: &mut ScanCraftApp, ctx: &egui::Context, bounds: Rect) -> 
             }
             // A pending alignment decision gets the footer too (the Accept/Reject rule).
             let decision = tool.is_none() && app.stage == Stage::Align && (app.poses_preview.is_some() || app.align_preview.is_some() || app.orient_preview.is_some());
-            let footer_h = if tool.is_some() || decision { t.form_footer_height } else { 0.0 };
+            let scan_footer = tool.is_none() && frame.is_none() && app.stage == Stage::Scan;
+            let footer_h = if tool.is_some() || decision || scan_footer { t.form_footer_height } else { 0.0 };
             egui::ScrollArea::vertical().auto_shrink([false, true]).max_height((max_h - t.form_header_height - footer_h - 2.0).max(40.0)).show(ui, |ui| {
                 egui::Frame::NONE.inner_margin(Margin { left: 12, right: 12, top: 8, bottom: 10 }).show(ui, |ui| {
                     kit::scope(ui, |ui| match (tool, frame) {
@@ -581,6 +582,11 @@ pub fn properties(app: &mut ScanCraftApp, ctx: &egui::Context, bounds: Rect) -> 
                     });
                 });
             });
+            if scan_footer {
+                let rule = ui.cursor().top();
+                t.secondary_hline(ui.painter(), ui.max_rect().x_range(), rule, t.dialog_rule);
+                egui::Frame::NONE.fill(t.dialog_footer).corner_radius(egui::CornerRadius { nw: 0, ne: 0, sw: t.radius_xl, se: t.radius_xl }).inner_margin(Margin { left: 12, right: 12, top: 8, bottom: 8 }).show(ui, |ui| capture_button(app, ui));
+            }
             if tool.is_some() || decision {
                 let pairs_err = if matches!(tool, Some(Tool::PointPairs(_))) && app.picked_pairs().len() >= 3 {
                     scancraft_align::fit_pairs(&app.picked_pairs()).err().map(|e| e.to_string())
@@ -1093,6 +1099,9 @@ fn isolate_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     let source = app.working_source();
     let Some(o) = &app.object_picking else { return };
     kit::row(ui, "Input", |ui| kit::value_field(ui, &format!("{source} · {} points", thousands(o.input.len())), true));
+    if let Some(note) = app.plane_scope_note("Isolate Object") {
+        kit::status_line(ui, &note, t.warning);
+    }
     let (object, table) = match &o.result {
         Some((seg, _)) => (
             format!("{} points · deletes {}", thousands(seg.count(scancraft_fusion::SegmentLabel::Object)), thousands(o.input.len() - seg.count(scancraft_fusion::SegmentLabel::Object))),
@@ -1133,12 +1142,18 @@ fn isolate_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
 fn plane_cut_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     use crate::plane_cut::{OFFSET_LIMIT_MM, TILT_LIMIT_DEG};
     let t = Tokens::get();
-    let input = format!("{} · {} points", app.clean_targets_label(), thousands(app.clean_len()));
+    let scope = app.plane_targets();
+    let scope_points: usize = scope.iter().map(|t| app.target_cloud(*t).map_or(0, |c| c.len())).sum();
+    let scope_names = scope.iter().map(|t| app.target_name(*t)).collect::<Vec<_>>().join(", ");
+    let input = format!("{} · {} points", if scope.len() > 3 { format!("{} passes", scope.len()) } else { scope_names }, thousands(scope_points));
     kit::row(ui, "Input", |ui| kit::value_field(ui, &input, true));
+    if let Some(note) = app.plane_scope_note("Plane Cut") {
+        kit::status_line(ui, &note, t.warning);
+    }
     let busy = app.busy.is_some();
     let Some(state) = app.plane_cut.as_ref() else {
         ui.add_space(t.space_4);
-        let text = if busy || app.clean_len() > 0 { "Finding the table…" } else { "Nothing shown: show the passes to work on" };
+        let text = if busy || scope_points > 0 { "Finding the table…" } else { "Nothing shown: show the passes to work on" };
         kit::status_line(ui, text, t.text_dim);
         return;
     };
@@ -1216,7 +1231,11 @@ fn path_field(app: &mut ScanCraftApp, ui: &mut egui::Ui, purpose: PickPurpose) {
             PickPurpose::ExportFile => &mut app.settings.export_path,
             _ => &mut app.settings.project_path,
         };
-        ui.add(egui::TextEdit::singleline(text).desired_width((ui.available_width() - button.rect.width() - ui.spacing().item_spacing.x).max(40.0)));
+        // The button is already placed: what is left of the row is the text box's.
+        let edited = ui.add(egui::TextEdit::singleline(text).desired_width(ui.available_width().max(40.0))).changed();
+        if edited && purpose == PickPurpose::ExportFile {
+            app.settings.export_path_chosen = true;
+        }
         if button.clicked() {
             app.pick(&ui.ctx().clone(), purpose);
         }
@@ -1243,7 +1262,7 @@ fn fill_holes_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     let Some(h) = &app.holes else { return };
     let (fill, skip) = h.split(app.settings.fill_max_mm, app.settings.fill_keep_largest);
     kit::row(ui, "To fill", |ui| kit::value_text(ui, &format!("{fill} of {} holes", h.holes.len()), false));
-    kit::row(ui, "Left open", |ui| kit::value_text(ui, &format!("{skip}"), false));
+    kit::row(ui, "Left open", |ui| kit::value_text(ui, &if app.settings.fill_keep_largest && skip > 0 { format!("{skip} · incl. the border") } else { format!("{skip}") }, false));
     if let Some(big) = h.holes.first() {
         kit::row(ui, "Largest", |ui| kit::value_text(ui, &format!("{:.0} mm rim · {:.0} mm across", big.perimeter_mm, big.diameter_mm), false));
     }
@@ -1256,11 +1275,13 @@ fn fill_holes_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
 }
 
 fn export_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
+    app.refresh_export_defaults();
     let labels: Vec<&str> = ExportFormat::ALL.iter().map(|f| f.label()).collect();
     let enabled: Vec<bool> = ExportFormat::ALL.iter().map(|f| app.tool_blocked(Tool::Export(*f)).is_none()).collect();
     let mut index = ExportFormat::ALL.iter().position(|f| *f == app.settings.export_format).unwrap_or(0);
     kit::row(ui, "Format", |ui| {
         if kit::dropdown(ui, "export_format", &mut index, &labels, &enabled) {
+            app.settings.export_format_chosen = true;
             app.set_export_format(ExportFormat::ALL[index]);
             if app.tool.is_some_and(|t| matches!(t, Tool::Export(_))) {
                 app.tool = Some(Tool::Export(ExportFormat::ALL[index]));
@@ -1274,9 +1295,10 @@ fn export_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
         format!("{} · {} points", app.working_source(), thousands(app.working_len()))
     };
     kit::row(ui, "Source", |ui| kit::value_field(ui, &source, true));
-    let path = std::path::Path::new(&app.settings.export_path);
-    let full = if path.is_absolute() { path.to_path_buf() } else { std::env::current_dir().map(|d| d.join(path)).unwrap_or_else(|_| path.to_path_buf()) };
-    kit::note(ui, &format!("Saves to {}", full.display()));
+    if app.mesh.is_some() && !app.settings.export_format.needs_mesh() {
+        kit::note(ui, "The mesh is not in this export. Choose a mesh format (STL, OBJ, PLY) to export it.");
+    }
+    kit::note(ui, &format!("Saves to {}", app.export_target().display()));
 }
 
 fn stage_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
@@ -1375,7 +1397,6 @@ fn connect_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
 fn scan_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get();
     let live = app.capture != Capture::Idle;
-    let connected = app.connection.is_some();
 
     // Scan mode, tracking and object, in Revo Scan's order, as the device offers them.
     let choice = app.mode_choice();
@@ -1389,7 +1410,7 @@ fn scan_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
         app.set_mode_choice(next);
     }
     if app.connection.is_none() {
-        kit::note(ui, "What a scanner offers shows once it is connected.");
+        kit::note(ui, "Connect a scanner to see what it offers and to capture.");
     } else if let Some(reason) = app.mode_blocked() {
         kit::status_line(ui, &reason, t.warning);
     }
@@ -1453,15 +1474,17 @@ fn scan_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
         kit::note(ui, help);
         ui.add_space(t.space_6);
     }
+}
+
+/// Start / Stop Capture: pinned under the Scan Settings card's scroll area, so it never scrolls out.
+fn capture_button(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
+    let connected = app.connection.is_some();
     match app.capture {
         Capture::Idle => {
             let r = kit::wide_button(ui, "Start Capture", Button::Primary, connected);
             let r = if connected { r } else { r.on_hover_text("Connect a scanner first") };
             if r.clicked() {
                 app.start_scan();
-            }
-            if !connected {
-                kit::note(ui, "Connect a scanner to capture.");
             }
         }
         Capture::Running | Capture::Paused | Capture::Starting => {
@@ -1877,6 +1900,9 @@ fn mesh_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     kit::row(ui, "Volume", |ui| kit::value_text(ui, &dash(a.as_ref().filter(|a| a.is_watertight).map(|a| format!("{:.1} cm³", a.volume_mm3 / 1000.0))), a.as_ref().is_none_or(|a| !a.is_watertight)));
     kit::row(ui, "Watertight", |ui| kit::value_text(ui, &dash(a.as_ref().map(|a| if a.is_watertight { "Yes".into() } else { format!("No · {} open edges", thousands(a.open_edges)) })), a.is_none()));
     ui.add_space(t.space_6);
+    if a.as_ref().is_some_and(|a| !a.is_watertight && a.open_edges > 0) {
+        kit::note_with_tip(ui, "Open edges include the border of the scan.", "The outer edge of an open scan counts as open edges. Fill Holes keeps the largest opening (the border) unless you turn that off; Make Solid closes the part.");
+    }
     if a.is_none() {
         kit::note(ui, "Reconstruct builds a surface from the merged model when it is shown, else from the shown passes.");
     }

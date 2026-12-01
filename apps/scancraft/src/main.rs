@@ -235,7 +235,7 @@ fn main() -> eframe::Result<()> {
     let script = cli.auto.as_deref().map(dev::Script::new);
     let rt = Arc::new(Runtime::new().expect("failed to start the async runtime"));
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_title("ScanCraft").with_inner_size([1440.0, 900.0]).with_min_inner_size([1100.0, 680.0]),
+        viewport: egui::ViewportBuilder::default().with_title(ui_shell::window_title()).with_inner_size([1440.0, 900.0]).with_min_inner_size([1100.0, 680.0]),
         depth_buffer: 32,
         ..Default::default()
     };

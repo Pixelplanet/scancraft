@@ -141,6 +141,10 @@ pub struct Settings {
     pub decimate_ratio: f32,
     pub export_path: String,
     pub export_format: ExportFormat,
+    /// The user picked the format / typed the file name in this session: the defaults (a mesh
+    /// format once a mesh exists, the project's name) no longer apply.
+    pub export_format_chosen: bool,
+    pub export_path_chosen: bool,
     pub ip: String,
     /// Folder for Save / Open Project.
     pub project_path: String,
@@ -189,6 +193,8 @@ impl Default for Settings {
             decimate_ratio: 0.5,
             export_path: "scan.ply".to_string(),
             export_format: ExportFormat::PlyCloud,
+            export_format_chosen: false,
+            export_path_chosen: false,
             ip: String::new(),
             project_path: default_project_path(),
             merge_outliers: true,
@@ -397,6 +403,11 @@ pub(crate) fn solid_offset_lines(r: &scancraft_mesh::SolidReport, names: &[(u8, 
     lines
 }
 
+/// `Documents/ScanCraft`, where exports and projects go unless a folder is given.
+fn documents_dir() -> std::path::PathBuf {
+    std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).map(|h| std::path::Path::new(&h).join("Documents").join("ScanCraft")).unwrap_or_else(|_| std::path::PathBuf::from("."))
+}
+
 fn default_project_path() -> String {
     default_project_path_for(&ProjectInfo::default().name)
 }
@@ -407,6 +418,28 @@ fn default_project_path_for(name: &str) -> String {
         .or_else(|_| std::env::var("HOME"))
         .map(|h| std::path::Path::new(&h).join("Documents").join("ScanCraft").join(name).display().to_string())
         .unwrap_or_else(|_| name.to_string())
+}
+
+/// The Fill Holes result: "Filled 79 of 82 holes (+1,200 triangles) · 3 could not be patched ·
+/// 13 openings left, including the scan border". `failed` holes were tried and their patch
+/// was refused.
+pub(crate) fn fill_holes_message(filled: usize, failed: usize, added_triangles: usize, left: usize, watertight: bool, keep_largest: bool) -> String {
+    let plural = |n: usize, one: &str, many: &str| if n == 1 { one.to_string() } else { many.to_string() };
+    let tried = filled + failed;
+    let mut m = if failed > 0 {
+        format!("Filled {filled} of {tried} holes (+{} triangles)", thousands(added_triangles))
+    } else {
+        format!("Filled {filled} hole{} (+{} triangles)", plural(filled, "", "s"), thousands(added_triangles))
+    };
+    if failed > 0 {
+        m.push_str(&format!(" · {failed} could not be patched"));
+    }
+    if watertight {
+        m.push_str(" · the mesh is watertight");
+    } else if left > 0 {
+        m.push_str(&format!(" · {left} opening{} left{}", plural(left, "", "s"), if keep_largest { ", including the scan border" } else { "" }));
+    }
+    m
 }
 
 /// A candidate alignment shown before it is accepted.
@@ -602,6 +635,9 @@ pub struct ScanCraftApp {
     pub plane_cut: Option<crate::plane_cut::PlaneCutState>,
     /// The shown targets the last "Finding the table" job was started for.
     pub plane_cut_started: Option<Vec<CleanTarget>>,
+    /// What the last restore showed for want of anything shown (the merged model, or these
+    /// passes), so that a Redo which brings a mesh back hides it again.
+    revealed_by_undo: (bool, Vec<u32>),
     /// The open Clean tool's removal preview (or, with no tool open, what the automatic object
     /// isolation leaves out), the newest computed; see `crate::removal`.
     pub proposal: Option<Arc<crate::removal::Proposal>>,
@@ -794,6 +830,7 @@ impl ScanCraftApp {
             object_picking: None,
             plane_cut: None,
             plane_cut_started: None,
+            revealed_by_undo: (false, Vec::new()),
             proposal: None,
             proposal_job: None,
             proposal_failed: None,
@@ -2044,6 +2081,7 @@ impl ScanCraftApp {
             m.layer.visible = merged_visible;
             m
         });
+        let mesh_appears = self.mesh.is_none() && s.mesh.is_some();
         let mesh_visible = self.mesh.as_ref().is_none_or(|m| m.visible);
         self.mesh = s.mesh.map(|mut m| {
             m.visible = mesh_visible;
@@ -2070,6 +2108,18 @@ impl ScanCraftApp {
                 ScanPass { id: p.id, name: p.name, layer, frames: p.frames, tracker: p.tracker, keyframes: p.keyframes, meta: p.meta, tinted: None, mask: p.mask, surface: p.surface, edit: p.edit, rgb_keyframes: p.rgb_keyframes, markers: p.markers }
             })
             .collect();
+        // A mesh coming back (Redo) hides again what the undo had to show for want of anything else.
+        if mesh_appears {
+            let (merged, passes) = std::mem::take(&mut self.revealed_by_undo);
+            if merged {
+                if let Some(m) = &mut self.merged {
+                    m.layer.visible = false;
+                }
+            }
+            for p in self.passes.iter_mut().filter(|p| passes.contains(&p.id)) {
+                p.layer.visible = false;
+            }
+        }
         // The project changed (for unsaved-changes tracking), though no layer is new.
         let _ = self.generation();
         match self.selection {
@@ -2079,9 +2129,29 @@ impl ScanCraftApp {
             _ => {}
         }
         self.highlight = None;
+        self.show_something();
         // Several passes may need their frames restored: one job, one pass after the other.
         if !resync.is_empty() {
             self.spawn_frames_job(resync);
+        }
+    }
+
+    /// After a restore: when nothing is shown any more (undoing a mesh hid the merged model and
+    /// the passes when the mesh appeared), the merged model comes back, or the passes without one.
+    fn show_something(&mut self) {
+        let shown = self.mesh.as_ref().is_some_and(|m| m.visible) || self.merged.as_ref().is_some_and(|m| m.layer.visible) || self.passes.iter().any(|p| p.layer.visible);
+        self.revealed_by_undo = (false, Vec::new());
+        if shown {
+            return;
+        }
+        if let Some(m) = &mut self.merged {
+            m.layer.visible = true;
+            self.revealed_by_undo.0 = true;
+        } else {
+            for p in &mut self.passes {
+                p.layer.visible = true;
+                self.revealed_by_undo.1.push(p.id);
+            }
         }
     }
 
@@ -2377,6 +2447,8 @@ impl ScanCraftApp {
 
     pub fn open_tool(&mut self, tool: Tool) {
         if let Tool::Export(format) = tool {
+            // A ribbon button or menu entry is a choice of its own.
+            self.settings.export_format_chosen = true;
             self.set_export_format(format);
         }
         if tool == Tool::Crop {
@@ -2450,9 +2522,58 @@ impl ScanCraftApp {
 
     pub fn set_export_format(&mut self, format: ExportFormat) {
         self.settings.export_format = format;
+        if !self.settings.export_path_chosen {
+            self.settings.export_path = self.export_default_name(format);
+            return;
+        }
         let path = std::path::Path::new(&self.settings.export_path);
         let stem = path.with_extension("");
         self.settings.export_path = format!("{}.{}", stem.display(), format.extension());
+    }
+
+    /// The project's name as a file name, with the extension of `format`.
+    pub fn export_default_name(&self, format: ExportFormat) -> String {
+        let stem: String = self.project.name.trim().chars().map(|c| if "<>:\"/\\|?*".contains(c) || c.is_control() { '_' } else { c }).collect();
+        let stem = stem.trim_matches(|c: char| c == '.' || c == ' ');
+        format!("{}.{}", if stem.is_empty() { "scan" } else { stem }, format.extension())
+    }
+
+    /// Where a relative export file name goes: the saved project's folder (next to a bundle),
+    /// else `Documents/ScanCraft`.
+    pub fn export_dir(&self) -> std::path::PathBuf {
+        match &self.project.path {
+            Some(p) if p.is_dir() => p.clone(),
+            Some(p) => p.parent().map(std::path::Path::to_path_buf).unwrap_or_else(documents_dir),
+            None => documents_dir(),
+        }
+    }
+
+    /// The absolute file the Export card writes.
+    pub fn export_target(&self) -> std::path::PathBuf {
+        let typed = self.settings.export_path.trim().trim_matches('"');
+        let path = std::path::Path::new(typed);
+        if path.is_absolute() { path.to_path_buf() } else { self.export_dir().join(path) }
+    }
+
+    /// Defaults of the Export card while the user has not chosen: once a mesh exists the format
+    /// is a mesh format (STL, for printing), and the file is named after the project.
+    pub fn refresh_export_defaults(&mut self) {
+        if !self.settings.export_format_chosen && !self.settings.export_format.needs_mesh() && self.mesh.is_some() {
+            self.set_export_format(ExportFormat::StlMesh);
+            if self.tool.is_some_and(|t| matches!(t, Tool::Export(_))) {
+                self.tool = Some(Tool::Export(ExportFormat::StlMesh));
+            }
+        }
+        if !self.settings.export_format_chosen && self.settings.export_format.needs_mesh() && self.mesh.is_none() {
+            // The automatic switch to a mesh format is undone when the mesh is gone.
+            self.set_export_format(ExportFormat::PlyCloud);
+            if self.tool.is_some_and(|t| matches!(t, Tool::Export(_))) {
+                self.tool = Some(Tool::Export(ExportFormat::PlyCloud));
+            }
+        }
+        if !self.settings.export_path_chosen {
+            self.settings.export_path = self.export_default_name(self.settings.export_format);
+        }
     }
 
     pub(crate) fn spawn_job(&mut self, label: &str, job: impl FnOnce() -> JobResult + Send + 'static) {
@@ -2630,7 +2751,7 @@ impl ScanCraftApp {
         if self.busy.is_some() || self.isolate_blocked().is_some() {
             return false;
         }
-        let Some(&target) = self.clean_targets().first() else { return false };
+        let Some(&target) = self.isolate_targets().first() else { return false };
         // A pass is isolated from its own surface (with observation counts), placed.
         let input = match target {
             CleanTarget::Pass(id) => {
@@ -2662,12 +2783,18 @@ impl ScanCraftApp {
         true
     }
 
+    /// What Isolate Object works on: the shown pass, or when the shown passes are not aligned to
+    /// each other (no common frame) the selected one, as in Plane Cut.
+    pub fn isolate_targets(&self) -> Vec<CleanTarget> {
+        self.plane_targets()
+    }
+
     /// Why Isolate Object cannot start: it works on one scan (or the merged model) at a time.
     pub fn isolate_blocked(&self) -> Option<&'static str> {
         if self.object_picking.is_some() {
             return None;
         }
-        match self.clean_targets().len() {
+        match self.isolate_targets().len() {
             0 => Some("Nothing shown: show the pass to isolate"),
             1 => None,
             _ => Some("Show only the pass to isolate (hide the others)"),
@@ -3083,25 +3210,17 @@ impl ScanCraftApp {
             Tool::FillHoles => {
                 let Some(mut mesh) = self.mesh.as_ref().map(|m| (*m.mesh).clone()) else { return };
                 let filler = scancraft_mesh::HoleFiller::new(s.fill_max_mm, s.fill_keep_largest);
+                let (max_mm, keep_largest) = (s.fill_max_mm, s.fill_keep_largest);
                 self.spawn_undoable("Filling holes", "Fill Holes", move || {
+                    let planned = scancraft_mesh::HoleFiller::find_holes(&mesh).iter().enumerate().filter(|(i, h)| !(keep_largest && *i == 0) && h.perimeter_mm <= max_mm).count();
                     let report = filler.fill(&mut mesh);
                     if report.filled == 0 {
-                        return JobResult::NoChange("No hole small enough to fill: raise the maximum size".into());
+                        return JobResult::NoChange(if planned == 0 { "No hole small enough to fill: raise the maximum size".into() } else { if planned == 1 { "The hole could not be patched".to_string() } else { format!("None of the {planned} holes could be patched") } });
                     }
                     mesh.recompute_normals();
                     let analysis = Mesher::analyze(&mesh);
                     let left = scancraft_mesh::HoleFiller::find_holes(&mesh).len();
-                    let message = format!(
-                        "Filled {} hole{} (+{} triangles){}",
-                        report.filled,
-                        if report.filled == 1 { "" } else { "s" },
-                        thousands(report.added_triangles),
-                        match (left, analysis.is_watertight) {
-                            (_, true) => " · the mesh is watertight".to_string(),
-                            (0, false) => String::new(),
-                            (n, false) => format!(" · {n} opening{} left", if n == 1 { "" } else { "s" }),
-                        }
-                    );
+                    let message = fill_holes_message(report.filled, planned.saturating_sub(report.filled), report.added_triangles, left, analysis.is_watertight, keep_largest);
                     JobResult::Mesh { mesh, analysis, message, offsets: None }
                 });
             }
@@ -3132,14 +3251,19 @@ impl ScanCraftApp {
                 });
             }
             Tool::Export(format) => {
-                let path = s.export_path.trim().to_string();
-                if path.is_empty() {
+                if s.export_path.trim().is_empty() {
                     self.say(Tone::Error, "Enter a file name");
                     return;
                 }
+                let path = self.export_target().display().to_string();
                 let cloud = (!format.needs_mesh()).then(|| self.working_cloud());
                 let mesh = self.mesh.as_ref().map(|m| (*m.mesh).clone());
                 self.spawn_job("Exporting", move || {
+                    if let Some(dir) = std::path::Path::new(&path).parent() {
+                        if let Err(e) = std::fs::create_dir_all(dir) {
+                            return JobResult::Failed(format!("Export failed: {} cannot be created: {e}", dir.display()));
+                        }
+                    }
                     let result = match (format, &cloud, &mesh) {
                         (ExportFormat::PlyCloud, Some(c), _) => scancraft_io::save_ply_binary(c, &path).map(|_| format!("Exported {} points to {path}", thousands(c.len()))),
                         (ExportFormat::PlyMesh, _, Some(m)) => scancraft_io::save_mesh_ply_binary(m, &path).map(|_| format!("Exported mesh to {path}")),
@@ -3175,12 +3299,7 @@ impl ScanCraftApp {
             P::WorkRoot => self.prefs.work_root().display().to_string(),
             P::AiPackFolder => crate::ai_pack::effective_models_dir().parent().map(|d| d.display().to_string()).unwrap_or_default(),
             P::ExportFile => {
-                let path = std::path::Path::new(self.settings.export_path.trim());
-                if path.is_absolute() {
-                    path.display().to_string()
-                } else {
-                    std::env::current_dir().map(|d| d.join(path).display().to_string()).unwrap_or_default()
-                }
+                self.export_target().display().to_string()
             }
         };
         self.picker.open(ctx, purpose, &hint);
@@ -3243,6 +3362,8 @@ impl ScanCraftApp {
                     }
                 }
                 self.settings.export_path = first.display().to_string();
+                self.settings.export_path_chosen = true;
+                self.settings.export_format_chosen = true;
             }
         }
     }
@@ -3779,6 +3900,134 @@ mod tests {
         assert!(app.mesh.is_none());
     }
 
+    fn mesh_job() -> JobResult {
+        let mesh = Mesh::default();
+        let analysis = Mesher::analyze(&mesh);
+        JobResult::Mesh { mesh, analysis, message: "Meshed".into() }
+    }
+
+    #[test]
+    fn the_fill_holes_message_counts_failed_patches_and_the_border() {
+        assert_eq!(fill_holes_message(79, 3, 1200, 13, false, true), "Filled 79 of 82 holes (+1,200 triangles) · 3 could not be patched · 13 openings left, including the scan border");
+        assert_eq!(fill_holes_message(1, 0, 40, 1, false, true), "Filled 1 hole (+40 triangles) · 1 opening left, including the scan border");
+        assert_eq!(fill_holes_message(5, 0, 40, 0, true, false), "Filled 5 holes (+40 triangles) · the mesh is watertight");
+        assert_eq!(fill_holes_message(2, 1, 9, 4, false, false), "Filled 2 of 3 holes (+9 triangles) · 1 could not be patched · 4 openings left");
+    }
+
+    #[test]
+    fn undoing_a_mesh_shows_the_merged_model_again() {
+        let mut app = app();
+        add_pass(&mut app, 1, AlignState::Reference);
+        let g = app.generation();
+        app.merged = Some(MergedLayer::new(PointCloud::from_points(vec![Point3D::new([0.0; 3])]), g, vec![1], "Merged".into()));
+        app.spawn_undoable("Meshing", "Make Solid", mesh_job);
+        finish_job(&mut app);
+        assert!(app.mesh.is_some() && !app.merged.as_ref().unwrap().layer.visible, "the mesh hides the merged model");
+        app.undo();
+        assert!(app.mesh.is_none());
+        assert!(app.merged.as_ref().unwrap().layer.visible, "nothing else is shown, so the merged model is");
+        app.redo();
+        assert!(app.mesh.is_some() && !app.merged.as_ref().unwrap().layer.visible, "redo shows the mesh alone again");
+    }
+
+    #[test]
+    fn undoing_a_mesh_without_a_merged_model_shows_the_passes() {
+        let mut app = app();
+        add_pass(&mut app, 1, AlignState::Reference);
+        add_pass(&mut app, 2, AlignState::Unaligned);
+        app.spawn_undoable("Meshing", "Make Solid", mesh_job);
+        finish_job(&mut app);
+        assert!(app.passes.iter().all(|p| !p.layer.visible));
+        app.undo();
+        assert!(app.passes.iter().all(|p| p.layer.visible));
+    }
+
+    #[test]
+    fn export_opens_on_a_mesh_format_once_a_mesh_exists_unless_the_user_chose() {
+        let mut app = with_results();
+        assert_eq!(app.settings.export_format, ExportFormat::PlyCloud);
+        app.refresh_export_defaults();
+        assert_eq!(app.settings.export_format, ExportFormat::StlMesh);
+        assert!(app.settings.export_path.ends_with(".stl"), "{}", app.settings.export_path);
+
+        // A point format picked on purpose stays.
+        let mut app = with_results();
+        app.open_tool(Tool::Export(ExportFormat::PlyCloud));
+        app.refresh_export_defaults();
+        assert_eq!(app.settings.export_format, ExportFormat::PlyCloud);
+
+        // The mesh goes away (Undo): the automatic switch goes back too.
+        let mut app = with_results();
+        app.refresh_export_defaults();
+        assert_eq!(app.settings.export_format, ExportFormat::StlMesh);
+        app.mesh = None;
+        app.refresh_export_defaults();
+        assert_eq!(app.settings.export_format, ExportFormat::PlyCloud);
+
+        // No mesh: nothing changes.
+        let mut plain = ScanCraftApp::new(Arc::new(Runtime::new().unwrap()), StartConnection::None);
+        add_pass(&mut plain, 1, AlignState::Reference);
+        plain.refresh_export_defaults();
+        assert_eq!(plain.settings.export_format, ExportFormat::PlyCloud);
+    }
+
+    #[test]
+    fn a_relative_export_file_goes_to_the_project_folder_and_is_named_after_the_project() {
+        let dir = std::env::temp_dir().join(format!("scancraft-export-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = with_results();
+        app.project.name = "Shell part: v2".into();
+        app.project.path = Some(dir.clone());
+        app.refresh_export_defaults();
+        app.set_export_format(ExportFormat::StlMesh);
+        assert_eq!(app.settings.export_path, "Shell part_ v2.stl");
+        assert_eq!(app.export_target(), dir.join("Shell part_ v2.stl"));
+        app.settings.export_path = "sub/out.obj".into();
+        app.settings.export_path_chosen = true;
+        assert_eq!(app.export_target(), dir.join("sub/out.obj"));
+        // An absolute path is left alone.
+        let abs = dir.join("elsewhere.stl");
+        app.settings.export_path = abs.display().to_string();
+        assert_eq!(app.export_target(), abs);
+        // Exporting writes there and the message names the absolute file.
+        app.settings.export_path = "sub/out.stl".into();
+        app.run_tool(Tool::Export(ExportFormat::StlMesh));
+        finish_job(&mut app);
+        let written = dir.join("sub").join("out.stl");
+        assert!(written.exists(), "{}", app.status);
+        assert!(app.status.contains(&app.export_target().display().to_string()), "{}", app.status);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unsaved_project_exports_into_documents_scancraft() {
+        let mut app = app();
+        app.refresh_export_defaults();
+        assert!(app.project.path.is_none());
+        let target = app.export_target();
+        assert!(target.is_absolute());
+        assert!(target.ends_with(std::path::Path::new("ScanCraft").join("Untitled project.ply")), "{target:?}");
+    }
+
+    #[test]
+    fn the_stage_after_opening_fits_the_project() {
+        let mut a = app();
+        assert_eq!(a.stage_for_project(), None);
+        add_pass(&mut a, 1, AlignState::Reference);
+        assert_eq!(a.stage_for_project(), Some(Stage::Clean));
+        add_pass(&mut a, 2, AlignState::aligned(AlignMethod::PointPairs, None));
+        assert_eq!(a.stage_for_project(), Some(Stage::Align));
+        let g = a.generation();
+        a.merged = Some(MergedLayer::new(PointCloud::from_points(vec![Point3D::new([0.0; 3])]), g, vec![1, 2], "Merged".into()));
+        assert_eq!(a.stage_for_project(), Some(Stage::Mesh));
+    }
+
+    #[test]
+    fn the_window_title_names_the_version() {
+        assert_eq!(crate::ui_shell::window_title(), format!("ScanCraft {}", env!("CARGO_PKG_VERSION")));
+    }
+
     #[test]
     fn a_failed_make_solid_keeps_the_old_mesh_and_its_offset_summary() {
         // The summary belongs to the mesh it was made with: a run that fails must not take it
@@ -3945,6 +4194,7 @@ mod tests {
         assert_eq!(reopened.passes.len(), 1, "{}", reopened.status);
         assert!(reopened.passes[0].is_fixed());
         assert_eq!(reopened.passes[0].layer.len(), 900);
+        assert_eq!(reopened.stage, Stage::Clean, "an opened project with passes only lands on Clean, not Connect");
         assert!((crate::imports::largest_extent(&reopened.passes[0].layer.cloud) - 203.0).abs() < 0.1);
         // Undo takes back the scaling, then the import.
         app.undo();
@@ -4037,6 +4287,68 @@ mod tests {
             }
         }
         points
+    }
+
+    #[test]
+    fn plane_cut_on_passes_in_different_frames_works_on_the_selected_pass_with_its_own_table() {
+        let mut app = app();
+        let total = table_and_block().len();
+        let tilt = Transform { rotation: glam::Quat::from_rotation_x(0.35), translation: glam::Vec3::new(0.0, 0.0, 30.0), scale: glam::Vec3::ONE };
+        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+        add_fixed_pass(&mut app, 2, table_and_block(), Transform::default());
+        add_fixed_pass(&mut app, 3, table_and_block(), tilt);
+        for p in &mut app.passes {
+            p.meta.alignment = AlignState::Unaligned;
+        }
+        app.settings.plane_isolate = false;
+        assert_eq!(app.clean_targets().len(), 3);
+        app.selection = Some(Node::Pass(3));
+        assert_eq!(app.plane_targets(), vec![CleanTarget::Pass(3)]);
+        assert!(app.plane_scope_note("Plane Cut").is_some_and(|n| n.contains("Scan 3")), "{:?}", app.plane_scope_note("Plane Cut"));
+        app.open_tool(Tool::PlaneCut);
+        finish_job(&mut app);
+        let state = app.plane_cut.as_ref().expect("a plane");
+        assert_eq!(state.shown, vec![CleanTarget::Pass(3)]);
+        assert_ne!(state.source, crate::plane_cut::PlaneSource::Grid, "Scan 3's own table is found");
+        // Placed in one frame, the same passes are cut together.
+        for p in &mut app.passes {
+            p.meta.alignment = AlignState::aligned(AlignMethod::Auto, None);
+        }
+        assert_eq!(app.plane_targets().len(), 3);
+        assert!(app.plane_scope_note("Plane Cut").is_none());
+        // Back in different frames: Apply deletes from Scan 3 only.
+        for p in &mut app.passes {
+            p.meta.alignment = AlignState::Unaligned;
+        }
+        app.close_tool();
+        app.open_tool(Tool::PlaneCut);
+        finish_job(&mut app);
+        app.run_tool(Tool::PlaneCut);
+        finish_job(&mut app);
+        assert_eq!(app.passes[0].layer.len(), total, "{}", app.status);
+        assert_eq!(app.passes[1].layer.len(), total);
+        assert!(app.passes[2].layer.len() < total, "the table of Scan 3 is cut: {}", app.status);
+    }
+
+    #[test]
+    fn isolate_object_on_unaligned_passes_works_on_one_pass_and_the_note_says_which() {
+        let mut app = app();
+        for id in 1..=3 {
+            add_fixed_pass(&mut app, id, table_and_block(), Transform::default());
+        }
+        for p in &mut app.passes {
+            p.meta.alignment = AlignState::Unaligned;
+        }
+        app.selection = None;
+        let n = app.plane_scope_note("Isolate Object").expect("a note");
+        assert!(n.contains("Isolate Object works on") && n.contains("first shown pass") && !n.contains("the selected pass"), "{n}");
+        app.selection = Some(Node::Pass(2));
+        let n = app.plane_scope_note("Isolate Object").expect("a note");
+        assert!(n.contains("Scan 2") && n.contains("the selected pass"), "{n}");
+        assert_eq!(app.isolate_targets(), vec![CleanTarget::Pass(2)]);
+        assert!(app.isolate_blocked().is_none());
+        app.open_tool(Tool::IsolateObject);
+        assert!(app.object_picking.is_some(), "picking starts on the selected pass");
     }
 
     #[test]

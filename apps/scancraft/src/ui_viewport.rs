@@ -122,7 +122,9 @@ pub fn central(app: &mut ScanCraftApp, root: &mut egui::Ui) {
             // A Clean tool's removal preview (or the automatic isolation's) replaces the passes it
             // was made for.
             app.refresh_proposal();
-            for p in app.passes.iter().filter(|p| p.layer.visible && p.layer.len() > 0 && !previewed.contains(&p.id)) {
+            // Plane Cut on passes that share no frame works on one: the others stay out of the view.
+            let plane_scope = (app.tool == Some(crate::model::Tool::PlaneCut)).then(|| app.plane_targets());
+            for p in app.passes.iter().filter(|p| p.layer.visible && p.layer.len() > 0 && !previewed.contains(&p.id) && plane_scope.as_ref().is_none_or(|s| s.contains(&crate::model::CleanTarget::Pass(p.id)))) {
                 let (generation, points) = app.proposal_layer(crate::model::CleanTarget::Pass(p.id), p.layer.generation).unwrap_or_else(|| (p.layer.generation, Arc::clone(&p.layer.gpu)));
                 frame.points.push(PointLayer { generation, points, overlay: false });
             }
