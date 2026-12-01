@@ -53,8 +53,7 @@ impl ScanWorkers {
         self.done.notify_all();
     }
 
-    /// How many workers of `pass` are still running (tests wait on this).
-    #[cfg(test)]
+    /// How many workers of `pass` are still running.
     pub fn running(&self, pass: u32) -> usize {
         self.running.lock().unwrap_or_else(|e| e.into_inner()).get(&pass).copied().unwrap_or(0)
     }

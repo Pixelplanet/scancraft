@@ -527,6 +527,9 @@ pub struct ScanCraftApp {
     /// pass's capture files once more when it ends, and a save waits for the worker here, so no
     /// saved project ever loses that row (`worker::ScanWorkers`).
     pub(crate) scan_workers: Arc<crate::worker::ScanWorkers>,
+    /// Passes whose capture was stopped while their scan worker still ran: the worker's last
+    /// frame is taken into the pass when it ends (`refresh_finished_pass`).
+    pub(crate) pending_final: std::collections::HashSet<u32>,
     /// Set when Stop is pressed while the capture is still starting. The stop can reach the
     /// scanner before the start does (both wait for the device lock, in no fixed order); the
     /// start task stops the stream it just started when the flag is set, so a stop always
@@ -768,6 +771,7 @@ impl ScanCraftApp {
             job_rx,
             updates: None,
             scan_workers: crate::worker::ScanWorkers::new(),
+            pending_final: Default::default(),
             scan_stop_early: None,
             scan_serial: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             #[cfg(test)]
@@ -1760,6 +1764,9 @@ impl ScanCraftApp {
                     // media session that only closed on the host side is a wedged scanner.
                     // A worker of an earlier session of the same pass (stopped, continued, its
                     // event still in the queue) is not the running one.
+                    if self.pending_final.remove(&pass) && self.active_pass != Some(pass) {
+                        self.refresh_finished_pass(pass);
+                    }
                     if self.active_pass == Some(pass) && self.active_segment == Some(segment) && matches!(self.capture, Capture::Running | Capture::Paused) {
                         let (points, kept_empty) = self.finish_capture();
                         if let Some(conn) = &self.connection {
@@ -3731,6 +3738,45 @@ impl ScanCraftApp {
         write_capture_files(capture, id, true);
     }
 
+    /// The pass takes its points, keyframes and frame count from its tracker and capture record
+    /// (what the scan worker has processed so far).
+    fn take_tracker_state(&mut self, id: u32) {
+        let visible_gen = self.next_generation + 1;
+        let Some(pass) = self.passes.iter_mut().find(|p| p.id == id) else { return };
+        if let Ok(tracker) = pass.tracker.try_lock() {
+            let points = project::place(tracker.fused_points(), &pass.meta.transform);
+            pass.keyframes = tracker.keyframes().iter().map(KeyframeInfo::of).collect();
+            drop(tracker);
+            let visible = pass.layer.visible;
+            pass.layer = CloudLayer::new(PointCloud::from_points(points), visible_gen);
+            pass.layer.visible = visible;
+            self.next_generation = visible_gen;
+        }
+        // The frames the worker processed (what capture.json and tracking.csv count), not the
+        // updates that carried new points.
+        if let Some(n) = pass.meta.capture.as_ref().and_then(|c| c.lock().ok().map(|l| l.record.total_frames().processed)).filter(|n| *n > 0) {
+            pass.frames = n as _;
+        }
+        // Stopped before it found itself in the project model.
+        if pass.meta.alignment == AlignState::Locating {
+            pass.meta.alignment = AlignState::Unaligned;
+        }
+    }
+
+    /// The scan worker of a stopped capture has ended: the pass takes the last frame it processed
+    /// (Stop snapshots the tracker before that frame is in), and the status line says so.
+    fn refresh_finished_pass(&mut self, id: u32) {
+        let before = self.passes.iter().find(|p| p.id == id).map(|p| p.layer.len());
+        self.take_tracker_state(id);
+        let after = self.passes.iter().find(|p| p.id == id).map(|p| p.layer.len());
+        self.next_generation += 1;
+        if let (Some(b), Some(a)) = (before, after) {
+            if a != b && self.status.starts_with("Capture stopped · ") {
+                self.say(Tone::Normal, format!("Capture stopped · {}", point_count(a)));
+            }
+        }
+    }
+
     /// Brings the app back to idle after a capture ended, whether the user stopped it or the
     /// stream ended by itself (`ScanStopped`, `ScanWorkerEnded`): the pass takes its model and
     /// frame list from its tracker (updates still in flight were dropped with the channel), an
@@ -3752,20 +3798,12 @@ impl ScanCraftApp {
         self.active_segment = None;
         self.end_capture_record(finished);
         // Updates still in flight were dropped with the channel: take the pass's model and frame
-        // list from its tracker so the two agree.
-        if let Some(pass) = finished.and_then(|id| self.passes.iter_mut().find(|p| p.id == id)) {
-            if let Ok(tracker) = pass.tracker.try_lock() {
-                let points = project::place(tracker.fused_points(), &pass.meta.transform);
-                pass.keyframes = tracker.keyframes().iter().map(KeyframeInfo::of).collect();
-                drop(tracker);
-                let visible = pass.layer.visible;
-                self.next_generation += 1;
-                pass.layer = CloudLayer::new(PointCloud::from_points(points), self.next_generation);
-                pass.layer.visible = visible;
-            }
-            // Stopped before it found itself in the project model.
-            if pass.meta.alignment == AlignState::Locating {
-                pass.meta.alignment = AlignState::Unaligned;
+        // list from its tracker so the two agree. A worker that still runs logs one more frame
+        // (the one it had queued): the pass is refreshed again when it ends.
+        if let Some(id) = finished {
+            self.take_tracker_state(id);
+            if self.scan_workers.running(id) > 0 {
+                self.pending_final.insert(id);
             }
         }
         let points = finished.and_then(|id| self.passes.iter().find(|p| p.id == id)).map(|p| p.layer.len()).unwrap_or(0);
@@ -5553,6 +5591,45 @@ mod tests {
         assert_eq!(after.verdict(), before.verdict());
         assert_eq!(dot(&reopened, 2), scancraft_ui::Tokens::get().warning);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn collect_shape_text(shape: &egui::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+            egui::Shape::Vec(v) => v.iter().for_each(|s| collect_shape_text(s, out)),
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn the_mesh_card_lists_make_solids_offsets_one_line_each() {
+        let mut app = app();
+        let line = |label: &str, text: &str, tip: Option<&str>| SolidOffsetLine { label: label.into(), text: text.into(), tip: tip.map(Into::into), problem: tip.is_some() };
+        app.solid_offsets = Some(vec![
+            line("S2", "correction refused", Some("the correction would move far points by 2.1 mm (limit 1 mm)")),
+            line("S3", "moved 0.15 mm along its surface", None),
+            line("Worst pair", "S2–S3 0.17 → 0.10 mm RMS", None),
+        ]);
+        let ctx = egui::Context::default();
+        scancraft_ui::fonts::install(&ctx);
+        let shown = |app: &mut ScanCraftApp| -> Vec<String> {
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(340.0, 3000.0))), ..Default::default() };
+            let out = ctx.run_ui(input, |ui| {
+                ui.set_width(300.0);
+                scancraft_ui::kit::scope(ui, |ui| crate::ui_panels::mesh_card_for_test(app, ui));
+            });
+            let mut texts = Vec::new();
+            for clipped in &out.shapes {
+                collect_shape_text(&clipped.shape, &mut texts);
+            }
+            texts
+        };
+        let text = shown(&mut app).join(" | ");
+        for want in ["OFFSETS", "correction refused", "moved 0.15 mm along its surface", "S2–S3 0.17 → 0.10 mm RMS"] {
+            assert!(text.contains(want), "the Mesh card lacks {want:?}: {text}");
+        }
+        app.solid_offsets = None;
+        assert!(!shown(&mut app).join(" | ").contains("OFFSETS"), "no summary, no section");
     }
 
     #[test]
@@ -8228,6 +8305,45 @@ mod tests {
     }
 
     #[test]
+    fn the_counts_shown_at_stop_are_what_is_saved_and_what_reopens() {
+        let dir = temp_dir("stop-counts");
+        let mut app = app();
+        app.prefs.work_root = Some(dir.join("work"));
+        app.record_simulator = true;
+        app.min_free_to_record = (200 << 20, 100 << 20);
+        simulator(&mut app, scancraft_driver::mock::MockMotion { period_ms: 40, ..Default::default() });
+        let id = capture_pass(&mut app, ScanConfig { color_texture: false, ..ScanConfig::default() }, 12);
+        // The worker has ended and the app has taken its last frame: the pass shows what the
+        // tracker holds, counts the frames the worker processed, and the status line says so.
+        let rows = logged(&app, id);
+        let (fused, frames_record) = {
+            let p = app.passes.iter().find(|p| p.id == id).unwrap();
+            (p.tracker.lock().unwrap().fused_points().len(), p.meta.capture.as_ref().unwrap().lock().unwrap().record.total_frames().processed)
+        };
+        let shown = app.passes.iter().find(|p| p.id == id).unwrap();
+        assert_eq!(shown.layer.len(), fused, "the pass shows the tracker's final points");
+        assert_eq!(shown.frames as usize, rows, "frames shown = tracking.csv rows");
+        assert_eq!(frames_record as usize, rows);
+        assert!(app.status.contains(&point_count(fused)), "{} (tracker holds {fused})", app.status);
+        assert!(app.pending_final.is_empty());
+        let (points, frames) = (shown.layer.len(), shown.frames);
+
+        let folder = dir.join("Counts");
+        app.save_project(folder.clone());
+        wait_for_jobs(&mut app, Duration::from_secs(60));
+        let file = scancraft_io::project::load_project(&folder).unwrap().0;
+        assert_eq!(file.passes[0].frames as usize, rows, "the saved frames field = tracking.csv rows");
+        release(&mut app);
+        let mut other = self::app();
+        other.prefs.work_root = Some(dir.join("work"));
+        other.open_project(folder.clone());
+        wait_for_jobs(&mut other, Duration::from_secs(60));
+        assert_eq!((other.passes[0].layer.len(), other.passes[0].frames), (points, frames), "{}", other.status);
+        release(&mut other);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn raw_recording_can_be_turned_off_and_the_simulator_is_not_recorded_by_default() {
         let dir = temp_dir("capture-off");
         let mut app = app();
@@ -8357,7 +8473,7 @@ mod tests {
     /// files match the log (the app's own stop write may have come first).
     fn settle_capture(app: &mut ScanCraftApp, id: u32) {
         let t0 = Instant::now();
-        while app.scan_workers.running(id) > 0 && t0.elapsed() < Duration::from_secs(120) {
+        while (app.scan_workers.running(id) > 0 || app.pending_final.contains(&id)) && t0.elapsed() < Duration::from_secs(120) {
             app.poll_device_events();
             std::thread::sleep(Duration::from_millis(2));
         }

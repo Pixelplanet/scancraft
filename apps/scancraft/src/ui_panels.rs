@@ -840,17 +840,7 @@ fn tool_body(app: &mut ScanCraftApp, ui: &mut egui::Ui, tool: Tool) {
                 "Builds a closed, watertight solid of a thin-walled part and replaces the mesh. Takes longer than Reconstruct.",
                 "Both faces of the wall, the rim between them, enclosed holes filled and the unscanned side of the wall completed at the measured thickness. For printing or CAD.",
             );
-            if let Some(lines) = &app.solid_offsets {
-                let t = Tokens::get();
-                ui.add_space(t.space_6);
-                kit::section_heading(ui, "Offsets");
-                for line in lines {
-                    let row = kit::status_row(ui, &line.label, &line.text, if line.problem { t.warning } else { t.form_success });
-                    if let Some(tip) = &line.tip {
-                        row.on_hover_text(tip);
-                    }
-                }
-            }
+            offsets_section(app, ui);
         }
         Tool::Decimate => {
             let tris = app.mesh.as_ref().map(|m| m.analysis.triangle_count);
@@ -1891,6 +1881,21 @@ fn clean_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     );
 }
 
+/// Make Solid's offset summary, one short line per item with the full reason in a tooltip (the
+/// tool card, and the Mesh card while the mesh is Make Solid's result). Nothing without a summary.
+pub(crate) fn offsets_section(app: &ScanCraftApp, ui: &mut egui::Ui) {
+    let Some(lines) = &app.solid_offsets else { return };
+    let t = Tokens::get();
+    ui.add_space(t.space_6);
+    kit::section_heading(ui, "Offsets");
+    for line in lines {
+        let row = kit::status_row(ui, &line.label, &line.text, if line.problem { t.warning } else { t.form_success });
+        if let Some(tip) = &line.tip {
+            row.on_hover_text(tip);
+        }
+    }
+}
+
 fn mesh_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get();
     let a = app.mesh.as_ref().map(|m| m.analysis.clone());
@@ -1906,6 +1911,7 @@ fn mesh_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     if a.is_none() {
         kit::note(ui, "Reconstruct builds a surface from the merged model when it is shown, else from the shown passes.");
     }
+    offsets_section(app, ui);
 }
 
 /// Facts about the browser selection, below the stage settings.
@@ -2125,4 +2131,9 @@ pub fn camera_controls(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
         }
         let _ = t;
     });
+}
+
+#[cfg(test)]
+pub(crate) fn mesh_card_for_test(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
+    mesh_body(app, ui);
 }
