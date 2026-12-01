@@ -49,9 +49,8 @@ status).
 
 Test runs (branch commits `643c86c`..`a36cc4d`):
 
-- `cargo test --release -p scancraft -p scancraft-ui`: app 195 passed, 0 failed, 6 ignored; UI 15
-  passed.
-- `cargo test --release --workspace`: 740 passed, 0 failed, 22 ignored (52 test binaries).
+- `cargo test --release --workspace`: 740 passed, 0 failed, 22 ignored (52 test binaries); the app
+  crate itself 197 passed, 0 failed, 6 ignored, `scancraft-ui` 15 passed.
 
 ## Measurements
 
