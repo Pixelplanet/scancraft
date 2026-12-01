@@ -21,6 +21,16 @@ pub const FRAME_HEADER_LEN: usize = 128;
 /// Raw depth unit of the POP 4 z16 plane.
 pub const DEPTH_SCALE_MM: f32 = 0.01;
 
+/// One packet as recorded: the media-stream framing `[u32 LE 0x11223344][u32 LE len][packet]`
+/// (what [`PacketParser`] / `RgbPacketParser` read back).
+pub(crate) fn wire_record(packet: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(packet.len() + 8);
+    out.extend_from_slice(&PACKET_MAGIC);
+    out.extend_from_slice(&(packet.len() as u32).to_le_bytes());
+    out.extend_from_slice(packet);
+    out
+}
+
 /// Splits the media stream body into compressed packets. Feed it bytes as they arrive.
 #[derive(Default)]
 pub struct PacketParser {

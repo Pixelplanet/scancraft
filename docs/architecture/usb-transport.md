@@ -1,12 +1,16 @@
 # POP 4 over USB: plan (2026-12-01)
 
-Status: **phase 0 done (go); phase 1 mostly done (go)**, 2026-12-01.
+Status: **phase 0 done (go); phase 1 mostly done (go); phase 2 done (link refactor + USB link
+logic, no scanner needed)**, 2026-12-01.
 - Phase 0 (`docs/protocol/captures/2026-12-01-usb-probe.md`): both cameras, the extension unit and
   the file channel work on Windows' own drivers; the calibration reads over USB.
 - Phase 1 (`docs/protocol/captures/2026-12-01-usb-streams.md`): selector 7 is a root shell, the
   scanner's own `zx_cmd.cgi` runs from it (so the whole Wi-Fi control API works over USB), and
   Full-field HD gives on-device depth over UVC at ~12.7 fps with Wi-Fi accuracy (cylinder fit on a
   can 0.19 mm RMS). Open: colour (no frames yet), Hybrid 640×2560 (stalls), a flat-target check.
+- Phase 2 (this note): the Wi-Fi code is split behind two small traits so the mode logic in
+  `device.rs` / `streams/` is transport-independent, and everything of the USB link that needs no
+  Windows API is implemented and unit-tested. The Windows Media Foundation / KS binding is phase 3.
 
 ScanCraft finds the POP 4 only over the network today
 (`discovery.rs`, UDP `{intent:0}` to port 8080); `RevopointDriver::connect` refuses
@@ -118,8 +122,29 @@ numbers, timings) and a go / no-go.
    *Exit:* one decoded depth frame over USB with plane RMS on the table comparable to Wi-Fi
    (~0.2 mm). **2026-12-01:** device depth over USB confirmed (Full-field, 12.7 fps); accuracy 0.19 mm RMS
    on a cylinder (can) and 0.18 mm local RMS, flat target not measured; colour and Hybrid open.
-2. **Link refactor** (no behaviour change): introduce `Link`, move the Wi-Fi code behind it,
-   all driver tests and `mode_check` unchanged. Can run on the agent pool (no scanner needed).
+2. **Link refactor + USB link logic** (no behaviour change). **Done 2026-12-01** (agent pool, no
+   scanner). The seam of section 2 became two traits rather than one `Link`:
+   - `ControlTransport` (`control.rs`): `cgi_once(query) -> Option<String>` (busy stays `Ok(None)`)
+     and `download(path) -> Vec<u8>`. The reqwest code moved into `HttpControl`; `Control` wraps an
+     `Arc<dyn ControlTransport>` and keeps every public method (`cgi`, `cgi_once`, `cgi_ok`,
+     `download`, `preisp`, `set_stream_format`, `wait_for_output_fmt`, `turn_off_emitters`,
+     `reboot`, transcript) with the same behaviour; `Control::new(ip)` still builds the HTTP one.
+   - `MediaTransport` (`transport.rs`): `open_depth(spec, paused, first_packet, recorder, sink)`
+     and `open_color(camera, sync, paused, recorder)`, both yielding whole `DecodedFrame`s and
+     returning a `JoinHandle` the device aborts. `HttpMedia` keeps the Wi-Fi behaviour (reqwest
+     stream, reconnect loop, `PacketParser`/`FrameDecoder` on a decode thread, `wire_record`
+     recording, latest-slot hand-off, pause flag, first-frame notify). `RevopointDevice::new`
+     takes control + media; `new_wifi` builds the HTTP ones. `color_stream`'s calibration download
+     now goes through `Control::download` instead of reaching into `ctl.http` / `ctl.endpoints`.
+   - `src/usb/` (platform independent): `XuChannel` (blocking `get`/`set` on the extension unit),
+     `UsbShell` (run a command short or via `printf %s '…' >> /tmp/.usbcmd.sh` pieces + `sh`,
+     reject NUL; read a file through selectors 1/2 with the 64 MB cap and always-close),
+     `UsbControl` (a `ControlTransport` that runs `cd /vendor/usr/bin; REQUEST_METHOD=GET
+     QUERY_STRING='<q>' ./zx_cmd.cgi > <tmp>` then `mv` to a result name, polls every 50 ms up to
+     10 s, refuses queries containing `'`), and `usb::frames` (`depth_frame_from_uvc` for Y16
+     640×512 / 640×1024 / 1920×512; `uvc_y16_size` maps Full-field `DepthIrPair` 640×512 to
+     640×1024). A fake `XuChannel` emulates the device for the end-to-end tests. The Windows
+     Media Foundation / KS code stays out of scope until phase 3.
 3. **USB link + discovery.** `RevopointDriver::discover` also lists `2207:110C` devices
    (`DeviceTransport::Usb`, model from the serial's model code, as for Wi-Fi); `connect` builds
    the USB link; the first working mode is the one phase 1 proved (likely Full-field HD), then

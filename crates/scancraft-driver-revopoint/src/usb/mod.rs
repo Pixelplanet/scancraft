@@ -1,0 +1,121 @@
+//! Platform-independent USB link logic (phase 2 of `docs/architecture/usb-transport.md`).
+//!
+//! The POP 4's vendor control over USB is a UVC extension unit with three primitives used here:
+//! selector 7 is a write-only root shell (one NUL-padded ASCII block), and selectors 1/2 form a
+//! read-only file channel (`[0x01, path, NUL]` opens, `[len u32 LE, data]` blocks until `len == 0`
+//! read it, zeros close). The Windows Media Foundation / KS binding that supplies a concrete
+//! [`XuChannel`] is phase 3 and lives on the Windows PC, not here.
+//!
+//! On top of that channel this module builds:
+//! - [`UsbShell`] — run a shell command (short, or via a script written in pieces) and read a file;
+//! - [`UsbControl`] — a [`crate::control::ControlTransport`] that runs every `zx_cmd.cgi` query as
+//!   a shell command and reads the answer back through the file channel;
+//! - [`frames`] — decoding of the unframed UVC Y16 buffers (the same plane bytes as the Wi-Fi
+//!   stream, minus the packet framing and QuickLZ).
+
+mod control;
+pub mod frames;
+mod shell;
+
+pub use control::UsbControl;
+pub use frames::{depth_frame_from_uvc, uvc_y16_size};
+pub use shell::UsbShell;
+
+use std::io;
+
+/// A blocking view of the camera's UVC extension unit. `selector` is the extension-unit control
+/// id (1/2 = file channel, 7 = shell); `get` returns up to `len` bytes. Async callers wrap calls
+/// in `tokio::task::spawn_blocking`.
+pub trait XuChannel: Send + Sync {
+    fn get(&self, selector: u32, len: usize) -> io::Result<Vec<u8>>;
+    fn set(&self, selector: u32, data: &[u8]) -> io::Result<()>;
+}
+
+#[cfg(test)]
+mod fake;
+
+#[cfg(test)]
+mod tests {
+    //! End-to-end tests of the control transport against an emulated device ([`fake::FakeXu`]).
+    //! See `control.rs` for the detailed tests; these cover the full query / download / retry /
+    //! long-command / quoting / timeout story through `Control` itself.
+
+    use super::control::UsbControl;
+    use super::fake::FakeXu;
+    use super::shell::UsbShell;
+    use crate::control::Control;
+    use scancraft_driver::DriverError;
+
+    async fn control(answers: &[(&str, &str)]) -> (Control, FakeXu) {
+        let xu = FakeXu::new();
+        for (q, a) in answers {
+            xu.set_answer(q, a);
+        }
+        let shell = UsbShell::with_piece_delay(xu.clone(), std::time::Duration::ZERO);
+        (Control::with_transport(UsbControl::new(shell), "usb"), xu)
+    }
+
+    #[tokio::test]
+    async fn a_query_returns_the_canned_answer() {
+        let (ctl, _) = control(&[("cam_type=mipi&get_depth_output_fmt", r#"{"result":3}"#)]).await;
+        assert_eq!(ctl.cgi("cam_type=mipi&get_depth_output_fmt").await.unwrap(), r#"{"result":3}"#);
+    }
+
+    #[tokio::test]
+    async fn a_busy_answer_is_retried_until_success() {
+        // The device answers "busy" twice, then the real answer; `cgi` retries transparently.
+        let xu = FakeXu::new();
+        xu.set_answer_sequence("cam_type=mipi&get_depth_output_fmt", &[
+            "503 Service Unavailable ----please wait",
+            "503 Service Unavailable ----please wait",
+            r#"{"result":3}"#,
+        ]);
+        let shell = UsbShell::with_piece_delay(xu.clone(), std::time::Duration::ZERO);
+        let ctl = Control::with_transport(UsbControl::new(shell), "usb");
+        assert_eq!(ctl.cgi("cam_type=mipi&get_depth_output_fmt").await.unwrap(), r#"{"result":3}"#);
+    }
+
+    #[tokio::test]
+    async fn download_reads_a_device_file_and_errors_when_missing() {
+        let (ctl, xu) = control(&[]).await;
+        xu.put_file("/data/camparam/Prgb.bin", &[1, 2, 3, 4]);
+        assert_eq!(ctl.download("/data/camparam/Prgb.bin").await.unwrap(), vec![1, 2, 3, 4]);
+        assert!(matches!(ctl.download("/data/nope.bin").await, Err(DriverError::Protocol(_))));
+    }
+
+    #[tokio::test]
+    async fn a_long_query_goes_through_the_script_in_pieces() {
+        // Longer than 59 bytes, so the shell writes it to a script piece by piece and runs `sh`.
+        let mut query = String::from("cam_type=mipi&set_display_reso=1&&set_display_width=640&&set_display_height=512&&set_display_type=4&&padding=");
+        while query.len() < 140 {
+            query.push('x');
+        }
+        let xu = FakeXu::new();
+        xu.set_answer(&query, r#"{"result":0}"#);
+        let shell = UsbShell::with_piece_delay(xu.clone(), std::time::Duration::ZERO);
+        let ctl = Control::with_transport(UsbControl::new(shell), "usb");
+        assert_eq!(ctl.cgi(&query).await.unwrap(), r#"{"result":0}"#);
+        // The pieces really were appended to the script file.
+        assert!(!xu.read_path("/tmp/.usbcmd.sh").is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_query_containing_a_single_quote_is_refused() {
+        let (ctl, _) = control(&[]).await;
+        let err = ctl.cgi("cam_type=mipi&set_display_width='640").await.unwrap_err();
+        assert!(matches!(err, DriverError::InvalidParameter(_)));
+    }
+
+    #[tokio::test]
+    async fn a_query_with_no_answer_times_out() {
+        let (ctl, _) = control(&[]).await;
+        assert!(matches!(ctl.cgi("cam_type=unknown&query").await, Err(DriverError::Timeout)));
+    }
+
+    #[tokio::test]
+    async fn a_short_command_rejects_nul() {
+        let xu = FakeXu::new();
+        let shell = UsbShell::new(xu);
+        assert!(shell.command("echo a\0b").is_err());
+    }
+}

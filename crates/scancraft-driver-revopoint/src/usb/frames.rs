@@ -1,0 +1,183 @@
+//! Decoding of the unframed UVC buffers the depth camera sends over USB: the same plane bytes as
+//! the Wi-Fi stream (`FrameLayout`), minus the packet framing and QuickLZ (see
+//! `docs/protocol/captures/2026-12-01-usb-streams.md` §2).
+
+use crate::media::{DecodedFrame, FrameLayout, DEPTH_SCALE_MM, FRAME_HEADER_LEN};
+use crate::streams::StreamSpec;
+use scancraft_core::{DepthMap, RgbImage};
+
+/// The UVC Y16 format the depth camera must be opened at for a [`StreamSpec`], or `None` when the
+/// layout is not known over USB yet. Full-field (`DepthIrPair`, 640x512) is the one working case:
+/// its four bytes per pixel (z16 + left IR + right IR) read back as a 640x1024 Y16 buffer.
+pub fn uvc_y16_size(spec: &StreamSpec) -> Option<(u32, u32)> {
+    match (spec.layout, spec.width, spec.height) {
+        (FrameLayout::DepthIrPair, 640, 512) => Some((640, 1024)),
+        _ => None,
+    }
+}
+
+/// Decodes one unframed UVC Y16 buffer into a [`DecodedFrame`]. `width`/`height` are the Y16
+/// frame size the camera was opened at.
+///
+/// - `640x512` = z16 depth only;
+/// - `640x1024` = z16 depth then left IR then right IR (the Full-field `DepthIrPair` planes);
+/// - `1920x512` = z16 depth then four 640x512 u8 IR images (the `depth+ir+p` layout, no mode uses
+///   it yet).
+pub fn depth_frame_from_uvc(width: u32, height: u32, buf: &[u8]) -> Result<DecodedFrame, String> {
+    match (width, height) {
+        (640, 512) => {
+            let px = 640 * 512;
+            if buf.len() != 2 * px {
+                return Err(format!("Y16 640x512 buffer is {} bytes, expected {}", buf.len(), 2 * px));
+            }
+            Ok(DecodedFrame {
+                device_counter: 0,
+                depth: Some(DepthMap::new(640, 512, DEPTH_SCALE_MM, u16_le(&buf[..2 * px]))),
+                ir_left: empty(),
+                ir_right: empty(),
+                imu: None,
+                extra_planes: Vec::new(),
+            })
+        }
+        (640, 1024) => {
+            let px = 640 * 512;
+            if buf.len() != 4 * px {
+                return Err(format!("Y16 640x1024 buffer is {} bytes, expected {}", buf.len(), 4 * px));
+            }
+            let mut z = u16_le(&buf[..2 * px]);
+            // The Wi-Fi decoder blanks the first 128 bytes of the depth plane, where the in-band
+            // `abcd` header sits on that link; do the same so the two links decode identically.
+            z[..FRAME_HEADER_LEN / 2].fill(0);
+            Ok(DecodedFrame {
+                device_counter: 0,
+                depth: Some(DepthMap::new(640, 512, DEPTH_SCALE_MM, z)),
+                ir_left: gray(&buf[2 * px..3 * px]),
+                ir_right: gray(&buf[3 * px..4 * px]),
+                imu: None,
+                extra_planes: Vec::new(),
+            })
+        }
+        (1920, 512) => {
+            let px = 640 * 512;
+            if buf.len() != 6 * px {
+                return Err(format!("Y16 1920x512 buffer is {} bytes, expected {}", buf.len(), 6 * px));
+            }
+            let mut z = u16_le(&buf[..2 * px]);
+            z[..FRAME_HEADER_LEN / 2].fill(0);
+            Ok(DecodedFrame {
+                device_counter: 0,
+                depth: Some(DepthMap::new(640, 512, DEPTH_SCALE_MM, z)),
+                ir_left: gray(&buf[2 * px..3 * px]),
+                ir_right: gray(&buf[3 * px..4 * px]),
+                imu: None,
+                extra_planes: vec![gray(&buf[4 * px..5 * px]), gray(&buf[5 * px..6 * px])],
+            })
+        }
+        _ => Err(format!("unknown UVC Y16 size {width}x{height}")),
+    }
+}
+
+fn u16_le(bytes: &[u8]) -> Vec<u16> {
+    bytes.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect()
+}
+
+fn gray(bytes: &[u8]) -> RgbImage {
+    RgbImage { width: 640, height: 512, channels: 1, data: bytes.to_vec() }
+}
+
+fn empty() -> RgbImage {
+    RgbImage { width: 0, height: 0, channels: 1, data: Vec::new() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::media::decode_planes;
+
+    #[test]
+    fn maps_the_full_field_stream_to_the_640x1024_y16_size() {
+        let spec = StreamSpec {
+            output_fmt: 3,
+            display_type: 4,
+            width: 640,
+            height: 512,
+            media_query: "camera_id=21".into(),
+            layout: FrameLayout::DepthIrPair,
+        };
+        assert_eq!(uvc_y16_size(&spec), Some((640, 1024)));
+
+        // Layouts not known over USB yet map to nothing.
+        let ir_pair = StreamSpec { layout: FrameLayout::IrPair, ..spec.clone() };
+        assert_eq!(uvc_y16_size(&ir_pair), None);
+    }
+
+    /// The 640x1024 UVC buffer must decode exactly as the Wi-Fi `DepthIrPair` decoder does for the
+    /// same planes: build one buffer, wrap those planes the Wi-Fi way (blank in-band header at the
+    /// front), and compare.
+    #[test]
+    fn the_640x1024_case_matches_the_wifi_depth_ir_pair_decoder() {
+        let px = 640 * 512;
+        // z16 with a real pattern (including the first 64 pixels), then IR left = 10, IR right = 20.
+        let mut raw = vec![0u8; 4 * px];
+        for i in 0..px {
+            raw[2 * i..2 * i + 2].copy_from_slice(&(i as u16).to_le_bytes());
+            raw[2 * px + i] = 10;
+            raw[3 * px + i] = 20;
+        }
+
+        let usb = depth_frame_from_uvc(640, 1024, &raw).unwrap();
+
+        // Wrap the Wi-Fi way: the in-band header replaces the first 128 bytes of the depth plane.
+        let mut wrapped = raw.clone();
+        wrapped[..FRAME_HEADER_LEN].fill(0);
+        let wifi = decode_planes(FrameLayout::DepthIrPair, 640, 512, &wrapped).unwrap();
+
+        assert_eq!(usb.device_counter, wifi.device_counter);
+        assert!(usb.imu.is_none() && wifi.imu.is_none());
+        let ud = usb.depth.unwrap();
+        let wd = wifi.depth.unwrap();
+        assert_eq!(ud.data, wd.data, "depth planes match, header pixels blanked on both");
+        // The header region really is blanked (64 depth pixels = 128 bytes).
+        assert!(ud.data[..64].iter().all(|&d| d == 0));
+        assert!(ud.data[64..].iter().any(|&d| d != 0), "the rest of the depth is intact");
+        assert_eq!(usb.ir_left.data, wifi.ir_left.data);
+        assert_eq!(usb.ir_right.data, wifi.ir_right.data);
+        assert!(usb.ir_left.data.iter().all(|&b| b == 10));
+        assert!(usb.ir_right.data.iter().all(|&b| b == 20));
+    }
+
+    #[test]
+    fn decodes_z16_only_and_rejects_unknown_sizes() {
+        let px = 640 * 512;
+        let mut buf = vec![0u8; 2 * px];
+        for i in 0..px {
+            buf[2 * i..2 * i + 2].copy_from_slice(&500u16.to_le_bytes());
+        }
+        let f = depth_frame_from_uvc(640, 512, &buf).unwrap();
+        assert_eq!(f.depth.unwrap().data[px - 1], 500);
+        assert!(f.ir_left.data.is_empty() && f.ir_right.data.is_empty());
+
+        assert!(depth_frame_from_uvc(640, 512, &buf[..buf.len() - 2]).is_err(), "short buffer is an error");
+        assert!(depth_frame_from_uvc(640, 2560, &buf).is_err(), "unknown size is an error");
+    }
+
+    #[test]
+    fn decodes_the_four_ir_image_layout() {
+        let px = 640 * 512;
+        let mut buf = vec![0u8; 6 * px];
+        for i in 0..px {
+            buf[2 * i..2 * i + 2].copy_from_slice(&700u16.to_le_bytes());
+            buf[2 * px + i] = 1;
+            buf[3 * px + i] = 2;
+            buf[4 * px + i] = 3;
+            buf[5 * px + i] = 4;
+        }
+        let f = depth_frame_from_uvc(1920, 512, &buf).unwrap();
+        assert_eq!(f.depth.unwrap().data[px - 1], 700);
+        assert!(f.ir_left.data.iter().all(|&b| b == 1));
+        assert!(f.ir_right.data.iter().all(|&b| b == 2));
+        assert_eq!(f.extra_planes.len(), 2);
+        assert!(f.extra_planes[0].data.iter().all(|&b| b == 3));
+        assert!(f.extra_planes[1].data.iter().all(|&b| b == 4));
+    }
+}
