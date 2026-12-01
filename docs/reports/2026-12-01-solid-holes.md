@@ -40,7 +40,7 @@ triangles, genus 10, so the replay is exact).
 | `HOLES=0` (no hole filling at all) | **8** | 1 | 0 / 0 | bracket-type hole **still closed** |
 | `COMPLETION=0` | **9** | 1 | 43 | |
 | `BRIDGE=0` (bridging off) | **9** | 1 | 87 | bridging adds one handle |
-| rim guard experiment (no completion point within 1.6 mm of a sheet's coverage end) | 10 | 1 | 133 | completion 48 191 → 46 313; folds after repair 93 → **1** (worse): rejected |
+| rim guard experiment (no completion point within 1.6 mm of a sheet's coverage end) | 10 | 1 | 133 | completion points 48 191 → 46 313; defects fell 53 → 0 self-intersections but **one folded edge left** (baseline 122 → 0): rejected |
 
 Reproduce:
 
