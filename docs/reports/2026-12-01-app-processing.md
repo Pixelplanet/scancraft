@@ -44,13 +44,30 @@ test drives the old job and its assertion fails on old `main` (the phrase was no
 
 ## Measurements
 
-To be filled from the real-scan run (commit in `commit.txt` of the run). The real check:
+Real scans (`revo-shell-v1`), commit `643c86c` (plus the `OffsetSkip` ordering fix in the next
+commit; both runs before it gave the same solid):
 
 ```bash
 bash tools/testdata/fetch.sh --dest $HOME/testdata
 SCANCRAFT_ALIGN_DATA=$HOME/testdata/revo-shell-v1/list.txt SCANCRAFT_SOLID_OUT=$HOME/eval/e2e \
   cargo test --release -p scancraft make_solid_of_the_revo_scans_end_to_end -- --ignored --nocapture
 ```
+
+- Solid unchanged: genus 10, 1 component, watertight, 0 non-manifold edges/vertices, self
+  intersections 48 -> 0 and folded edges 122 -> 0 after repair, wall median 3.0185 mm, 2 623 838
+  triangles.
+- `anchor_scan` = `Some(1)` (S1, the first imported pass, is the reference pass; the report's
+  anchor agrees with the app's mapping).
+- The app's summary text for that run:
+
+  ```text
+  Solid of 2,623,838 triangles, wall 3.0 mm · 134 holes filled, 23 markers removed · watertight ·
+  S3 moved 0.15 mm along its surface · S3: correction replaced by an offset-only shift ·
+  S2: correction refused · Worst pair: S2–S3 0.17 → 0.10 mm RMS
+  ```
+
+  (S3's 0.15 mm is the median offset the offset-only fallback applied after its full correction
+  was refused; S2 was left alone after the pair check used up its steps.)
 
 ## Open points
 

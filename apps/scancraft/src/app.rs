@@ -279,13 +279,15 @@ pub(crate) fn solid_message(r: &scancraft_mesh::SolidReport, analysis: &scancraf
     message
 }
 
-/// What a skip of the offset correction says happened to the scan.
+/// What a skip of the offset correction says happened to the scan. Ordered by strength: a scan
+/// that ends up left alone (refused) says so even after a tilt was halved first, and one whose
+/// refused correction was replaced by the offset-only shift says that.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum OffsetSkip {
-    /// Half of the pair check's steps used up, the scan left as it is: no full correction.
-    Refused,
     /// A tilt halved or dropped, or a pair weighted up, so the correction fits the pairs.
     Reduced,
+    /// The pair check's steps used up, the scan left as it is: no full correction.
+    Refused,
     /// The full correction refused, its median offset along the normals applied instead.
     Replaced,
 }
@@ -4322,6 +4324,17 @@ mod tests {
         let lines = solid_offset_lines(&report, &names);
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0].sentence(), "Scan 2: correction refused");
+        // A tilt halved first and then left alone is a refusal, not a reduction.
+        let mut report = scancraft_mesh::SolidReport::default();
+        report.scan_skips = vec![
+            (2, "the correction would take the mean offset from 0.14 to 0.32 mm (limit +0.08 mm): tilt halved".into()),
+            (2, "the correction would take the mean offset from 0.14 to 0.36 mm (limit +0.08 mm): left alone".into()),
+        ];
+        let lines = solid_offset_lines(&report, &names);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text, "correction refused");
+        let tip = lines[0].tip.as_deref().unwrap_or_default();
+        assert!(tip.contains("tilt halved") && tip.contains("left alone"), "{tip}");
     }
 
     #[test]
