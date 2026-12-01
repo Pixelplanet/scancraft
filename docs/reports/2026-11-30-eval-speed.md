@@ -73,7 +73,8 @@ tools/eval/compare.py base vs a detached worktree with one deliberate change (Ma
   0.4 -> 0.6 mm, commit 8ef7957, never pushed): "35 of 730 compared numbers differ", every one of
   them scenes.*.solid.*; Plane Cut and isolation rows identical.
 cargo test --release --workspace 5x with `stress --cpu 6 --vm 1 --vm-bytes 2G` running:
-  713 passed, 0 failed, 22 ignored each; walls 1035, 800, 1115, 652, 812 s.
+  713 passed, 0 failed, 22 ignored each; walls 1035, 800, 1115, 652, 812 s. A sixth run on the
+  final code with the machine idle: 713 passed, 0 failed, 334 s.
 cargo test -p scancraft-synth --release eval_tests: 5 passed, 2 ignored, 2.7 s (the two mini_plate
   tests run together now).
 every_scene_run_gets_its_own_folder against the old tmp_dir helper (temporarily restored):
