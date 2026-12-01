@@ -1,6 +1,10 @@
 //! Embeds the git commit the app is built from, so every capture record names the code that made
 //! it (`src/capture.rs`). `SCANCRAFT_GIT_COMMIT` overrides the commit (builds outside a checkout;
 //! `SCANCRAFT_GIT_DIRTY=1` then says the sources were changed, when git cannot tell).
+//!
+//! On Windows it also embeds the program icon (`packaging/icons/scancraft.ico`, shown by Explorer,
+//! shortcuts and the taskbar) and the version information as a resource (`winresource`, a build
+//! dependency only on Windows hosts; other hosts build without it).
 
 use std::process::Command;
 
@@ -32,4 +36,28 @@ fn main() {
     println!("cargo:rustc-env=SCANCRAFT_GIT_DIRTY={}", if dirty { "1" } else { "0" });
     println!("cargo:rustc-env=SCANCRAFT_BUILD_TARGET={}", std::env::var("TARGET").unwrap_or_default());
     println!("cargo:rustc-env=SCANCRAFT_BUILD_PROFILE={}", std::env::var("PROFILE").unwrap_or_default());
+    windows_resource();
 }
+
+/// The exe's icon and version information. Only when building on Windows for Windows; a missing
+/// resource compiler warns and builds without the icon instead of failing the build.
+#[cfg(windows)]
+fn windows_resource() {
+    const ICON: &str = "../../packaging/icons/scancraft.ico";
+    println!("cargo:rerun-if-changed={ICON}");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        return;
+    }
+    let mut res = winresource::WindowsResource::new();
+    res.set_icon(ICON);
+    res.set("ProductName", "ScanCraft");
+    res.set("FileDescription", "ScanCraft");
+    res.set("CompanyName", "ScanCraft contributors");
+    res.set("LegalCopyright", "MIT or Apache-2.0");
+    if let Err(e) = res.compile() {
+        println!("cargo:warning=scancraft.exe is built without its icon: {e}");
+    }
+}
+
+#[cfg(not(windows))]
+fn windows_resource() {}

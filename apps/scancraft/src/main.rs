@@ -4,6 +4,13 @@
 //! Explorer does); `scancraft --mock` connects the built-in simulated scanner at start;
 //! `scancraft --connect <ip>` connects a network scanner at start. See `cli.rs`. A start while
 //! ScanCraft runs hands its project to the running app and ends (`single_instance.rs`).
+//!
+//! The Windows release build is a GUI program (no console window opens with it). What it prints
+//! still reaches a terminal it was started from: the command-line modes attach to that terminal's
+//! console (`console`), and output redirected to a file or pipe is written there as before.
+
+// Release builds on Windows: no console window next to the app.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod ai_pack;
 mod ai_segment;
@@ -44,6 +51,55 @@ use tokio::runtime::Runtime;
 
 use crate::app::{Capture, ScanCraftApp};
 use crate::model::Stage;
+
+/// The app's window and taskbar icon (the exe's own icon is embedded by `build.rs`). Replace
+/// `packaging/icons/scancraft.png` to change it.
+const ICON_PNG: &[u8] = include_bytes!("../../../packaging/icons/scancraft.png");
+
+/// The terminal a start came from. A GUI program on Windows gets no console, so what it prints
+/// would be lost: the modes that print attach to the console of the terminal that started them
+/// (when there is one; output redirected to a file or pipe needs none and is left alone). A window
+/// start lets go of it again, since closing an attached terminal would end the app with it.
+mod console {
+    /// Attaches to the parent's console when standard output and error go nowhere. True when it
+    /// attached.
+    #[cfg(windows)]
+    pub fn attach() -> bool {
+        use windows_sys::Win32::System::Console::{AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE};
+        // SAFETY: plain Win32 calls without pointers.
+        unsafe {
+            let unset = |h: windows_sys::Win32::Foundation::HANDLE| h.is_null() || h == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+            if !unset(GetStdHandle(STD_OUTPUT_HANDLE)) && !unset(GetStdHandle(STD_ERROR_HANDLE)) {
+                return false;
+            }
+            AttachConsole(ATTACH_PARENT_PROCESS) != 0
+        }
+    }
+
+    /// Lets go of a console `attach` attached to.
+    #[cfg(windows)]
+    pub fn detach() {
+        // SAFETY: plain Win32 call.
+        unsafe {
+            windows_sys::Win32::System::Console::FreeConsole();
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub fn attach() -> bool {
+        false
+    }
+
+    #[cfg(not(windows))]
+    pub fn detach() {}
+}
+
+/// The window icon from the embedded PNG (none if it cannot be decoded).
+fn window_icon() -> Option<egui::IconData> {
+    let img = image::load_from_memory_with_format(ICON_PNG, image::ImageFormat::Png).ok()?.into_rgba8();
+    let (width, height) = img.dimensions();
+    Some(egui::IconData { rgba: img.into_raw(), width, height })
+}
 
 struct ScanCraft {
     app: ScanCraftApp,
@@ -185,6 +241,9 @@ fn main() -> eframe::Result<()> {
     logfile::init();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cli = cli::parse(&args);
+    // Modes that print and end, scripted runs and RUST_LOG: their output belongs in the terminal.
+    let keep_console = cli.replay_pass.is_some() || cli.demo_project.is_some() || cli.auto.is_some() || std::env::var_os("RUST_LOG").is_some();
+    let attached = (keep_console || !cli.unknown.is_empty() || cli.single_instance()) && console::attach();
     for a in &cli.unknown {
         eprintln!("scancraft: ignoring the argument {a}");
     }
@@ -232,10 +291,18 @@ fn main() -> eframe::Result<()> {
     } else {
         None
     };
+    // The window opens: a terminal that started it may close without ending the app.
+    if attached && !keep_console {
+        console::detach();
+    }
     let script = cli.auto.as_deref().map(dev::Script::new);
     let rt = Arc::new(Runtime::new().expect("failed to start the async runtime"));
+    let mut viewport = egui::ViewportBuilder::default().with_title(ui_shell::window_title()).with_inner_size([1440.0, 900.0]).with_min_inner_size([1100.0, 680.0]);
+    if let Some(icon) = window_icon() {
+        viewport = viewport.with_icon(Arc::new(icon));
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_title(ui_shell::window_title()).with_inner_size([1440.0, 900.0]).with_min_inner_size([1100.0, 680.0]),
+        viewport,
         depth_buffer: 32,
         ..Default::default()
     };
