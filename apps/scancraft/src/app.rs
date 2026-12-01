@@ -236,6 +236,9 @@ impl SolidJob {
 /// solid.
 pub(crate) fn make_solid(input: project_ops::SolidInput, job: SolidJob) -> Result<scancraft_mesh::Solid, String> {
     let SolidJob { mut config, remove_markers, sharp_top } = job;
+    // The reference pass never moves in the offset correction; without one the library picks the
+    // most trusted scan.
+    config.anchor_scan = input.passes_info().0;
     let (points, markers, priority) = project_ops::solid_points(input)?;
     if points.len() < 100 {
         return Err("Make Solid needs points with normals: align the passes (or merge them) first".into());
@@ -257,8 +260,8 @@ pub(crate) fn make_solid(input: project_ops::SolidInput, job: SolidJob) -> Resul
 }
 
 /// The status line after Make Solid.
-pub(crate) fn solid_message(r: &scancraft_mesh::SolidReport, analysis: &scancraft_mesh::MeshAnalysis) -> String {
-    format!(
+pub(crate) fn solid_message(r: &scancraft_mesh::SolidReport, analysis: &scancraft_mesh::MeshAnalysis, names: &[(u8, String)]) -> String {
+    let mut message = format!(
         "Solid of {} triangles, wall {:.1} mm · {} hole{} filled, {} marker{} removed · {}",
         thousands(analysis.triangle_count),
         r.wall_median_mm,
@@ -267,7 +270,90 @@ pub(crate) fn solid_message(r: &scancraft_mesh::SolidReport, analysis: &scancraf
         r.marker_sites.len(),
         if r.marker_sites.len() == 1 { "" } else { "s" },
         if analysis.is_watertight { "watertight" } else { "not watertight: check the open edges" }
-    )
+    );
+    let lines = solid_offset_lines(r, names);
+    if !lines.is_empty() {
+        message.push_str(" · ");
+        message.push_str(&lines.iter().map(SolidOffsetLine::sentence).collect::<Vec<_>>().join(" · "));
+    }
+    message
+}
+
+/// What a skip of the offset correction says happened to the scan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum OffsetSkip {
+    /// Half of the pair check's steps used up, the scan left as it is: no full correction.
+    Refused,
+    /// A tilt halved or dropped, or a pair weighted up, so the correction fits the pairs.
+    Reduced,
+    /// The full correction refused, its median offset along the normals applied instead.
+    Replaced,
+}
+
+/// Which of the report's skip reasons is worth telling the user, and how. Notes about a
+/// correction that was simply below the tolerance (`"correction of 0.001 mm RMS is below 0.01
+/// mm"`) are not.
+fn offset_skip_kind(why: &str) -> Option<(OffsetSkip, &'static str)> {
+    if why.starts_with("no full correction was kept") {
+        Some((OffsetSkip::Replaced, "correction replaced by an offset-only shift"))
+    } else if why.starts_with("the correction would") {
+        if why.contains("left alone") || why.ends_with("no further correction") {
+            Some((OffsetSkip::Refused, "correction refused"))
+        } else {
+            Some((OffsetSkip::Reduced, "correction reduced to fit the other passes"))
+        }
+    } else if why.starts_with("misalignment") || why.starts_with("no direction of the motion") {
+        Some((OffsetSkip::Refused, "correction refused"))
+    } else {
+        None
+    }
+}
+
+/// Make Solid's offset summary: one line per corrected pass, one per refused, reduced or replaced
+/// correction (the full reason for a tooltip), and the worst pair agreement before -> after.
+/// Empty when the offsets were not equalised (one pass, or offsets off).
+pub(crate) fn solid_offset_lines(r: &scancraft_mesh::SolidReport, names: &[(u8, String)]) -> Vec<SolidOffsetLine> {
+    let name = |scan: u8| names.iter().find(|(s, _)| *s == scan).map(|(_, n)| n.clone()).unwrap_or_else(|| format!("Scan {scan}"));
+    let mut lines = Vec::new();
+    for c in &r.scan_corrections {
+        let shift = c.mean_shift_mm.abs();
+        let mut text = if shift < 0.005 { "moved less than 0.01 mm along its surface".to_string() } else { format!("moved {shift:.2} mm along its surface") };
+        let (deg, _) = c.rotation_deg();
+        if deg >= 0.05 {
+            text.push_str(&format!(" and turned {deg:.2}°"));
+        }
+        lines.push(SolidOffsetLine { label: name(c.scan), text, tip: None, problem: false });
+    }
+    // Per scan, the strongest outcome and every reason, in the order the scans were first named.
+    let mut skipped: Vec<(u8, OffsetSkip, &'static str, Vec<String>)> = Vec::new();
+    for (scan, why) in &r.scan_skips {
+        let Some((kind, text)) = offset_skip_kind(why) else { continue };
+        match skipped.iter_mut().find(|s| s.0 == *scan) {
+            Some(s) => {
+                // A scan can collect several reasons (a reduced tilt, then a refused pair).
+                if kind > s.1 {
+                    s.1 = kind;
+                    s.2 = text;
+                }
+                s.3.push(why.clone());
+            }
+            None => skipped.push((*scan, kind, text, vec![why.clone()])),
+        }
+    }
+    for (scan, _, text, reasons) in skipped {
+        lines.push(SolidOffsetLine { label: name(scan), text: text.to_string(), tip: Some(reasons.join("; ")), problem: true });
+    }
+    if !lines.is_empty() {
+        if let Some(worst) = r.scan_pairs.iter().filter(|p| p.samples_before > 0).max_by(|a, b| a.rms_before_mm.total_cmp(&b.rms_before_mm)) {
+            lines.push(SolidOffsetLine {
+                label: "Worst pair".to_string(),
+                text: format!("{}–{} {:.2} → {:.2} mm RMS", name(worst.a), name(worst.b), worst.rms_before_mm, worst.rms_after_mm),
+                tip: None,
+                problem: worst.rms_after_mm > worst.rms_before_mm + 0.01,
+            });
+        }
+    }
+    lines
 }
 
 fn default_project_path() -> String {
@@ -401,6 +487,8 @@ pub struct ScanCraftApp {
     next_preview: u64,
     pub merged: Option<MergedLayer>,
     pub mesh: Option<MeshLayer>,
+    /// Make Solid's offset summary, shown in its card until the mesh it made is gone.
+    pub solid_offsets: Option<Vec<SolidOffsetLine>>,
     /// Fill Holes: the current mesh's holes.
     pub holes: Option<HolePreview>,
     /// Open projects; the active one's slot holds a placeholder (its state is in the fields
@@ -633,6 +721,7 @@ impl ScanCraftApp {
             lock_prompt: None,
             save_conflict: None,
             mesh: None,
+            solid_offsets: None,
             history: History::default(),
             settings: Settings::default(),
             project: ProjectInfo::default(),
@@ -817,6 +906,7 @@ impl ScanCraftApp {
             }
         }
         self.mesh = None;
+        self.solid_offsets = None;
         // An open Isolate Object / AI Segment tool works on a copy of the old points, placed as they were.
         if self.object_picking.take().is_some() && self.tool == Some(Tool::IsolateObject) {
             self.tool = None;
@@ -1862,6 +1952,7 @@ impl ScanCraftApp {
         self.datum_picking = None;
         self.scale_picking = None;
         self.plane_cut = None;
+        self.solid_offsets = None;
         if matches!(self.tool, Some(Tool::IsolateObject | Tool::AiSegment | Tool::Datums | Tool::Scale(_) | Tool::PlaneCut)) {
             self.tool = None;
         }
@@ -2891,7 +2982,7 @@ impl ScanCraftApp {
                         },
                         if holes > 0 { format!(" · {holes} openings: Fill Holes closes them") } else { String::new() }
                     );
-                    JobResult::Mesh { message, mesh, analysis }
+                    JobResult::Mesh { message, mesh, analysis, offsets: None }
                 });
             }
             Tool::Smooth => {
@@ -2901,7 +2992,7 @@ impl ScanCraftApp {
                 self.spawn_undoable("Smoothing", "Smooth", move || {
                     sm.smooth(&mut mesh);
                     let analysis = Mesher::analyze(&mesh);
-                    JobResult::Mesh { mesh, analysis, message: format!("Smoothed (strength {it})") }
+                    JobResult::Mesh { mesh, analysis, message: format!("Smoothed (strength {it})"), offsets: None }
                 });
             }
             Tool::FillHoles => {
@@ -2926,17 +3017,20 @@ impl ScanCraftApp {
                             (n, false) => format!(" · {n} opening{} left", if n == 1 { "" } else { "s" }),
                         }
                     );
-                    JobResult::Mesh { mesh, analysis, message }
+                    JobResult::Mesh { mesh, analysis, message, offsets: None }
                 });
             }
             Tool::MakeSolid => {
                 let input = self.solid_input();
+                let names = input.passes_info().1;
                 let job = SolidJob::from_settings(s);
+                self.solid_offsets = None;
                 self.spawn_undoable("Making the solid", "Make Solid", move || match make_solid(input, job) {
                     Ok(solid) => {
                         let analysis = Mesher::analyze(&solid.mesh);
-                        let message = solid_message(&solid.report, &analysis);
-                        JobResult::Mesh { mesh: solid.mesh, analysis, message }
+                        let message = solid_message(&solid.report, &analysis, &names);
+                        let offsets = solid_offset_lines(&solid.report, &names);
+                        JobResult::Mesh { mesh: solid.mesh, analysis, message, offsets: (!offsets.is_empty()).then_some(offsets) }
                     }
                     Err(e) => JobResult::Failed(e),
                 });
@@ -2948,7 +3042,7 @@ impl ScanCraftApp {
                     let before = mesh.triangles.len();
                     let out = Mesher::decimate(&mesh, ratio);
                     let analysis = Mesher::analyze(&out);
-                    JobResult::Mesh { message: format!("Decimated {} → {} triangles", thousands(before), thousands(out.triangles.len())), mesh: out, analysis }
+                    JobResult::Mesh { message: format!("Decimated {} → {} triangles", thousands(before), thousands(out.triangles.len())), mesh: out, analysis, offsets: None }
                 });
             }
             Tool::Export(format) => {
@@ -3109,7 +3203,8 @@ impl ScanCraftApp {
                 JobResult::PlaneCut { cut, isolated, message, choose } => self.finish_plane_cut(cut, isolated, message, choose),
                 JobResult::PlaneCutReady(start) => self.plane_cut_ready(*start),
                 JobResult::NoChange(message) => self.say(Tone::Warning, message),
-                JobResult::Mesh { mesh, analysis, message } => {
+                JobResult::Mesh { mesh, analysis, message, offsets } => {
+                    self.solid_offsets = offsets;
                     let g = self.generation();
                     self.mesh = Some(MeshLayer::new(mesh, analysis, g));
                     if let Some(m) = &mut self.merged {
@@ -4121,6 +4216,115 @@ mod tests {
     }
 
     #[test]
+    fn make_solid_anchors_the_offsets_on_the_reference_pass() {
+        let mut app = app();
+        // Imported passes: the first one becomes the reference.
+        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+        add_fixed_pass(&mut app, 2, table_and_block(), Transform::default());
+        assert_eq!(app.solid_input().passes_info(), (Some(1), vec![(1, "Scan 1".into()), (2, "Scan 2".into())]));
+        // The reference is taken wherever it sits in the list (scan ids follow the placed order).
+        app.set_reference(2);
+        assert_eq!(app.solid_input().passes_info().0, Some(2));
+        // No reference pass set: the library picks the most trusted scan (the lowest id).
+        for p in &mut app.passes {
+            p.meta.alignment = AlignState::aligned(AlignMethod::Auto, None);
+        }
+        assert_eq!(app.solid_input().passes_info().0, None);
+        // A single pass has no offsets to equalise at all.
+        app.passes.truncate(1);
+        assert_eq!(app.solid_input().passes_info(), (None, vec![(1, "Scan 1".into())]));
+    }
+
+    /// A correction as the offset equalisation reports one: moved along its normals, turned by
+    /// `tilt_deg` about X.
+    fn scan_correction(scan: u8, mean_shift_mm: f32, tilt_deg: f32) -> scancraft_mesh::solid::ScanCorrection {
+        scancraft_mesh::solid::ScanCorrection {
+            scan,
+            rotation: glam::Mat3::from_rotation_x(tilt_deg.to_radians()),
+            translation: glam::Vec3::new(0.0, 0.0, mean_shift_mm),
+            bias_mm: 0.0,
+            pivot: glam::Vec3::ZERO,
+            samples: 1000,
+            mean_shift_mm,
+            rms_before_mm: 0.3,
+            rms_after_mm: 0.1,
+            observed: 6,
+        }
+    }
+
+    fn scan_pair(a: u8, b: u8, rms_before_mm: f32, rms_after_mm: f32) -> scancraft_mesh::solid::PairOffset {
+        scancraft_mesh::solid::PairOffset {
+            a,
+            b,
+            samples_before: 1000,
+            mean_before_mm: rms_before_mm,
+            rms_before_mm,
+            samples_after: 1000,
+            mean_after_mm: rms_after_mm,
+            rms_after_mm,
+            worst_cell_before_mm: rms_before_mm,
+            worst_cell_after_mm: rms_after_mm,
+        }
+    }
+
+    fn scan_names() -> Vec<(u8, String)> {
+        (1..=4).map(|s| (s, format!("Scan {s}"))).collect()
+    }
+
+    #[test]
+    fn make_solid_offset_summary_names_passes_and_keeps_the_reasons_in_tooltips() {
+        let names = scan_names();
+        let mut report = scancraft_mesh::SolidReport::default();
+        report.anchor_scan = Some(1);
+        report.scan_corrections = vec![scan_correction(2, 0.152, 0.0), scan_correction(3, -2.5, 0.12)];
+        report.scan_skips = vec![
+            (4, "no full correction was kept (see above): the median offset of 0.2 mm along its normals was applied instead (the offset-only rule)".into()),
+            (2, "the correction would take the mean offset to scan 1 over their overlap (centre (1, 2, 3)) from 0.300 to 0.400 mm (limit +0.05 mm): halved the tilt".into()),
+            // Not a refusal: a correction simply below the tolerance is not worth a line.
+            (3, "correction of 0.001 mm RMS is below 0.01 mm".into()),
+        ];
+        report.scan_pairs = vec![scan_pair(1, 2, 0.30, 0.12), scan_pair(1, 3, 0.05, 0.03)];
+        let lines = solid_offset_lines(&report, &names);
+        let text: Vec<String> = lines.iter().map(SolidOffsetLine::sentence).collect();
+        assert_eq!(
+            text,
+            vec![
+                "Scan 2 moved 0.15 mm along its surface",
+                "Scan 3 moved 2.50 mm along its surface and turned 0.12°",
+                "Scan 4: correction replaced by an offset-only shift",
+                "Scan 2: correction reduced to fit the other passes",
+                "Worst pair: Scan 1–Scan 2 0.30 → 0.12 mm RMS",
+            ]
+        );
+        // Reasons live in the tooltips of the refused/replaced lines; corrections have none.
+        assert!(lines[0].tip.is_none() && lines[1].tip.is_none());
+        assert!(lines[2].tip.as_deref().is_some_and(|t| t.contains("offset-only rule")));
+        assert!(lines[3].tip.as_deref().is_some_and(|t| t.contains("halved the tilt")));
+        assert!(lines[2].problem && lines[3].problem && !lines[0].problem && !lines[4].problem);
+        // The status line carries the same summary after the solid's own numbers.
+        let analysis = Mesher::analyze(&Mesh::default());
+        let message = solid_message(&report, &analysis, &names);
+        assert!(message.starts_with("Solid of"), "{message}");
+        assert!(message.ends_with(&text.join(" · ")), "{message}");
+    }
+
+    #[test]
+    fn make_solid_offset_summary_is_empty_without_a_correction() {
+        let names = scan_names();
+        // One pass, or offsets off: the library reports no corrections and no skips.
+        let report = scancraft_mesh::SolidReport::default();
+        assert!(solid_offset_lines(&report, &names).is_empty());
+        let analysis = Mesher::analyze(&Mesh::default());
+        assert!(!solid_message(&report, &analysis, &names).contains("along its surface"));
+        // A refusal alone is still worth a line, even if nothing moved.
+        let mut report = scancraft_mesh::SolidReport::default();
+        report.scan_skips = vec![(2, "misalignment, not a bias: fitted 2.00 deg".into())];
+        let lines = solid_offset_lines(&report, &names);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].sentence(), "Scan 2: correction refused");
+    }
+
+    #[test]
     fn markers_on_surface_matches_a_brute_force_search() {
         // Points on a 1 mm grid of the plane z = 0, markers at assorted heights and positions.
         let points: Vec<(glam::Vec3, glam::Vec3)> = (0..60 * 60).map(|i| (glam::Vec3::new((i % 60) as f32, (i / 60) as f32, 0.0), glam::Vec3::Z)).collect();
@@ -5005,12 +5209,25 @@ mod tests {
 
         // Make Solid with the default settings: the tool's own job, run here so its report is kept.
         let job = SolidJob::from_settings(&app.settings);
+        let input = app.solid_input();
+        let (anchor_scan, solid_names) = input.passes_info();
         let t = Instant::now();
-        let solid = make_solid(app.solid_input(), job.clone()).expect("Make Solid");
+        let solid = make_solid(input, job.clone()).expect("Make Solid");
         let solid_s = t.elapsed().as_secs_f32();
         let peak_after_solid = peak_working_set_mb();
         let analysis = Mesher::analyze(&solid.mesh);
         let r = &solid.report;
+        let solid_offsets = solid_offset_lines(r, &solid_names);
+        let solid_text = solid_message(r, &analysis, &solid_names);
+        eprintln!(
+            "solid offsets: anchor {:?} (pass {:?}), report anchor {:?}: {}",
+            anchor_scan,
+            anchor_scan.and_then(|s| solid_names.iter().find(|(id, _)| *id == s).map(|(_, n)| n.clone())),
+            r.anchor_scan,
+            solid_offsets.iter().map(SolidOffsetLine::sentence).collect::<Vec<_>>().join(" · ")
+        );
+        assert_eq!(r.anchor_scan, anchor_scan, "Make Solid fitted the scans towards the reference pass");
+        assert_eq!(r.anchor_scan, Some(1), "the first imported pass (Scan 1) is the reference");
         // The panel's count (now that the passes are isolated) is what Make Solid used.
         assert_eq!(app.solid_marker_count(), (r.markers_listed, true), "the Make Solid panel's marker count");
         scancraft_io::save_mesh_ply_binary(&solid.mesh, out.join("solid.ply")).unwrap();
@@ -5024,6 +5241,8 @@ mod tests {
             "wall_median_mm": r.wall_median_mm, "measured_fraction": r.origin_fractions()[0],
             "markers_listed": r.markers_listed, "markers_detected": r.markers_detected.len(), "marker_sites": r.marker_sites.len(),
             "sites_faired": r.sites_faired, "faired": faired, "not_faired": not_faired, "holes_filled": r.holes_filled,
+            "anchor_scan": r.anchor_scan, "scan_corrections": r.scan_corrections.iter().map(|c| (c.scan, c.mean_shift_mm)).collect::<Vec<_>>(),
+            "solid_message": solid_text.clone(), "solid_offsets": solid_offsets.iter().map(SolidOffsetLine::sentence).collect::<Vec<_>>(),
             "solid_seconds": solid_s, "solid_stage_seconds": r.total_seconds(),
         });
         eprintln!("solid: {summary:#}");
@@ -5056,10 +5275,11 @@ mod tests {
         };
 
         // Into the app as the tool's result, then saved and opened again.
-        let message = solid_message(r, &analysis);
+        let message = solid_text.clone();
+        let offsets = (!solid_offsets.is_empty()).then(|| solid_offsets.clone());
         let triangles = solid.mesh.triangles.len();
         let mesh = solid.mesh;
-        app.spawn_undoable("Making the solid", "Make Solid", move || JobResult::Mesh { mesh, analysis, message });
+        app.spawn_undoable("Making the solid", "Make Solid", move || JobResult::Mesh { mesh, analysis, message, offsets });
         wait_for_jobs(&mut app, Duration::from_secs(60));
         assert!(app.mesh.is_some(), "{}", app.status);
         let project_dir = out.join("project");
@@ -8212,5 +8432,25 @@ mod tests {
         app.undo();
         assert!(!app.passes[0].meta.object_set && !app.passes[0].is_cleaned());
         assert_eq!(app.unsure_isolations().len(), 1);
+    }
+
+    #[test]
+    fn merge_names_the_passes_it_takes_whole_because_isolation_is_not_sure() {
+        // The doubtful plate of the Clean test above: nothing but a plane stands apart, so the
+        // automatic isolation keeps the whole pass and says it is not sure.
+        let mut app = app();
+        add_fixed_pass(&mut app, 1, plate_with_ribs(false), Transform::default());
+        app.merge_passes();
+        finish_job(&mut app);
+        let status = app.status.clone();
+        assert!(app.merged.is_some(), "{status}");
+        assert!(status.contains("Scan 1 taken whole (isolation not sure: check it in Clean)"), "{status}");
+        assert!(app.merged.as_ref().is_some_and(|m| m.summary.contains("Scan 1 taken whole")), "the merged model's own summary");
+        // The wording of the note, singular and plural.
+        let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(project_ops::whole_unsure_note(&[]), None);
+        assert_eq!(project_ops::whole_unsure_note(&names(&["Scan 1"])).unwrap(), "Scan 1 taken whole (isolation not sure: check it in Clean)");
+        assert_eq!(project_ops::whole_unsure_note(&names(&["Scan 1", "Scan 2"])).unwrap(), "Scan 1 and Scan 2 taken whole (isolation not sure: check them in Clean)");
+        assert_eq!(project_ops::whole_unsure_note(&names(&["Scan 1", "Scan 2", "Scan 3"])).unwrap(), "Scan 1, Scan 2 and Scan 3 taken whole (isolation not sure: check them in Clean)");
     }
 }

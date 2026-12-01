@@ -85,6 +85,26 @@ fn job_inputs(passes: &[JobPass], whole_scene: bool) -> Result<Vec<PassInput>, S
         .collect()
 }
 
+/// "a", "a and b", "a, b and c" for a status line naming passes.
+pub(crate) fn join_names(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => one.clone(),
+        [a, b] => format!("{a} and {b}"),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+/// The note after Merge naming the passes it takes whole because their automatic isolation is
+/// not sure ("Scan 1 taken whole (isolation not sure: check it in Clean)"); `None` when none is.
+pub(crate) fn whole_unsure_note(names: &[String]) -> Option<String> {
+    if names.is_empty() {
+        return None;
+    }
+    let them = if names.len() == 1 { "it" } else { "them" };
+    Some(format!("{} taken whole (isolation not sure: check {them} in Clean)", join_names(names)))
+}
+
 /// What Make Solid is built from: the placed passes as separate scans (the solid keeps one layer
 /// per surface, from the most trusted pass), or, when no pass is placed (an opened older project
 /// with only a merged model), the working cloud as one scan.
@@ -93,8 +113,24 @@ pub enum SolidInput {
         /// (scan id from 1, project <- pass, surface, isolation, merge weight, marker map in the pass frame)
         passes: Vec<(u8, Transform, PassSource, MaskCache, f32, Vec<PassMarker>)>,
         whole_scene: bool,
+        /// The scan of the project's reference pass, which the offset correction never moves
+        /// (`SolidConfig::anchor_scan`); `None` when no pass is the reference.
+        anchor_scan: Option<u8>,
+        /// (scan id, pass name) of every scan above, for the result summary.
+        names: Vec<(u8, String)>,
     },
     Cloud(PointCloud),
+}
+
+impl SolidInput {
+    /// The project's reference pass as a scan id (`anchor_scan`) and each scan's pass name; both
+    /// empty for a cloud with no passes.
+    pub fn passes_info(&self) -> (Option<u8>, Vec<(u8, String)>) {
+        match self {
+            SolidInput::Passes { anchor_scan, names, .. } => (*anchor_scan, names.clone()),
+            SolidInput::Cloud(_) => (None, Vec::new()),
+        }
+    }
 }
 
 /// For each marker of `map` (pass frame), the normal Make Solid / Reconstruct use for it, or `None`
@@ -139,7 +175,7 @@ pub fn solid_points(input: SolidInput) -> Result<(Vec<scancraft_mesh::SolidPoint
             Vec::new(),
             None,
         )),
-        SolidInput::Passes { passes, whole_scene } => {
+        SolidInput::Passes { passes, whole_scene, .. } => {
             let mut points = Vec::new();
             let mut markers = Vec::new();
             for (scan, t, source, mask, _, map) in &passes {
@@ -342,7 +378,7 @@ fn placed_markers(scan: u8, t: &Transform, map: &[PassMarker], surfels: &[(Vec3,
 /// The listed markers Reconstruct removes: those of [`solid_points`], without building the
 /// points. Runs in the background job.
 pub fn listed_markers(input: SolidInput) -> Result<Vec<scancraft_mesh::solid::markers::Marker>, String> {
-    let SolidInput::Passes { passes, whole_scene } = input else { return Ok(Vec::new()) };
+    let SolidInput::Passes { passes, whole_scene, .. } = input else { return Ok(Vec::new()) };
     let mut markers = Vec::new();
     for (scan, t, source, mask, _, map) in passes.iter().filter(|p| !p.5.is_empty()) {
         markers.extend(placed_markers(*scan, t, map, &solid_surfels(source, mask, whole_scene)?));
@@ -688,14 +724,24 @@ impl ScanCraftApp {
         if placed.is_empty() {
             return SolidInput::Cloud(self.working_cloud());
         }
+        // The reference pass is the one the offset correction must not move; without one the
+        // library picks the most trusted scan (`SolidConfig::anchor_scan`).
+        let reference = self.reference_pass();
+        let mut anchor_scan = None;
+        let mut names = Vec::with_capacity(placed.len());
         let passes = placed
             .iter()
             .enumerate()
             .map(|(i, p)| {
-                ((i + 1).min(255) as u8, p.meta.transform, p.source(), p.mask.clone(), p.meta.weight, p.markers.clone())
+                let scan = (i + 1).min(255) as u8;
+                if Some(p.id) == reference {
+                    anchor_scan = Some(scan);
+                }
+                names.push((scan, p.name.clone()));
+                (scan, p.meta.transform, p.source(), p.mask.clone(), p.meta.weight, p.markers.clone())
             })
             .collect();
-        SolidInput::Passes { passes, whole_scene: self.settings.whole_scene }
+        SolidInput::Passes { passes, whole_scene: self.settings.whole_scene, anchor_scan, names }
     }
 
     pub(crate) fn pass_name(&self, id: u32) -> String {
@@ -1194,11 +1240,11 @@ impl ScanCraftApp {
         if self.merge_blocked().is_some() {
             return;
         }
-        let inputs: Vec<(u32, Transform, f32, PassSource, MaskCache)> = self
+        let inputs: Vec<(u32, String, Transform, f32, PassSource, MaskCache)> = self
             .passes
             .iter()
             .filter(|p| p.meta.included && p.meta.alignment.is_placed())
-            .map(|p| (p.id, p.meta.transform, p.meta.weight, p.source(), p.mask.clone()))
+            .map(|p| (p.id, p.name.clone(), p.meta.transform, p.meta.weight, p.source(), p.mask.clone()))
             .collect();
         // Imported scans have no scan settings: the captured passes set the pitch.
         let pitch = self.merge_pitch_mm();
@@ -1210,7 +1256,10 @@ impl ScanCraftApp {
             let t0 = std::time::Instant::now();
             let mut merge_inputs = Vec::new();
             let mut left_out = 0;
-            for (_, t, weight, source, mask) in &inputs {
+            // Passes the merge takes whole because their automatic isolation is not sure (Clean
+            // says the same before Merge).
+            let mut whole_unsure: Vec<String> = Vec::new();
+            for (_, name, t, weight, source, mask) in &inputs {
                 let surfels = match source.surfels() {
                     Ok(s) => s,
                     Err(e) => return JobResult::Failed(e),
@@ -1220,8 +1269,12 @@ impl ScanCraftApp {
                 } else {
                     let points: Vec<(Vec3, Vec3)> = surfels.iter().map(|s| (s.0, s.1)).collect();
                     let before = surfels.len();
-                    let kept = isolation::mask_for(mask, &points).keep(surfels);
+                    let part = isolation::mask_for(mask, &points);
+                    let kept = part.keep(surfels);
                     left_out += before - kept.len();
+                    if part.unsure.is_some() && part.kept == before {
+                        whole_unsure.push(name.clone());
+                    }
                     kept
                 };
                 let m = t.to_mat4();
@@ -1246,6 +1299,10 @@ impl ScanCraftApp {
             }
             if skipped > 0 {
                 message.push_str(&format!(" · {skipped} unaligned pass{} left out", if skipped == 1 { "" } else { "es" }));
+            }
+            if let Some(note) = whole_unsure_note(&whole_unsure) {
+                message.push_str(" · ");
+                message.push_str(&note);
             }
             JobResult::Merged { cloud: PointCloud::from_points(r.points), passes: inputs.iter().map(|i| i.0).collect(), message }
         });

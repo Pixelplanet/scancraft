@@ -425,6 +425,34 @@ impl MeshLayer {
     }
 }
 
+/// One line of Make Solid's offset summary: what it did with one pass's offset, or how well two
+/// passes agree. Shown in the Make Solid card (label and text) and as one sentence in the status
+/// line.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SolidOffsetLine {
+    /// The pass the line is about (its name), or "Worst pair".
+    pub label: String,
+    /// The short sentence without the label ("moved 0.15 mm along its surface", "correction
+    /// refused", "Scan 1-Scan 2 0.30 -> 0.12 mm RMS").
+    pub text: String,
+    /// The full reason, for a tooltip (a refused, reduced or replaced correction).
+    pub tip: Option<String>,
+    /// The line reports a problem (a warning colour) rather than a correction made.
+    pub problem: bool,
+}
+
+impl SolidOffsetLine {
+    /// The line as the status line says it: "Scan 3 moved 0.15 mm along its surface", "Scan 2:
+    /// correction refused", "Worst pair: Scan 1-Scan 2 0.30 -> 0.12 mm RMS".
+    pub fn sentence(&self) -> String {
+        if self.problem || self.label == "Worst pair" {
+            format!("{}: {}", self.label, self.text)
+        } else {
+            format!("{} {}", self.label, self.text)
+        }
+    }
+}
+
 /// The connected scanner.
 pub struct Connection {
     pub device: SharedDevice,
@@ -568,7 +596,8 @@ pub enum JobResult {
     /// marked "object set by you".
     Cleaned { passes: Vec<(u32, PointCloud)>, merged: Option<PointCloud>, message: String, decides_object: bool },
     NoChange(String),
-    Mesh { mesh: Mesh, analysis: MeshAnalysis, message: String },
+    /// `offsets`: Make Solid's offset summary lines (empty for the other mesh tools).
+    Mesh { mesh: Mesh, analysis: MeshAnalysis, message: String, offsets: Option<Vec<SolidOffsetLine>> },
     Exported(String),
     Failed(String),
     /// A pass's model rebuilt from its kept keyframes (in the pass's own frame).
