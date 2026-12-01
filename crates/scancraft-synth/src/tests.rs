@@ -89,6 +89,19 @@ fn every_scene_is_consistent_with_its_truth() {
     }
 }
 
+/// An empty filter selects every scene: `synth_plane_cut` without a filter (or `run.sh --full`)
+/// must still scan the `perforated_grille` shift scenarios. `"".split(',').filter(non-empty)`
+/// gives an empty list, and `any` on an empty list is false — the old check silently dropped them.
+#[test]
+fn an_empty_scene_filter_selects_every_scene() {
+    assert!(scenes::matches_filter("perforated_grille", &[]));
+    assert!(scenes::matches_filter("perforated_grille", &["perforated_grille"]));
+    assert!(scenes::matches_filter("perforated_grille", &["grille", "flat_vents"]));
+    assert!(scenes::matches_filter("perforated_grille", &["perforated"]));
+    assert!(!scenes::matches_filter("perforated_grille", &["flat_vents"]));
+    assert!(!scenes::matches_filter("perforated_grille", &["perforated_grille_extra"]));
+}
+
 #[test]
 fn stickers_stand_proud_by_their_height_and_are_listed() {
     let mut s = scene("flat_markers", 2.0);

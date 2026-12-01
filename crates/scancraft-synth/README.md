@@ -45,8 +45,12 @@ cargo run --release -p scancraft-synth --example synth_scenes -- --list
 cargo run --release -p scancraft-synth --example synth_realism -- E:\Claude\testdata\synthetic\dome_r60_markers --rings
 cargo run --release -p scancraft-synth --example synth_realism -- "<Revo project>\raw_preview.ply" --rings
 
-# Evaluate every scene the way the app runs it (about 5 min), then render.
-cargo run --release -p scancraft-synth --example synth_eval -- E:\Claude\testdata\synthetic E:\Claude\eval\synth [filter] [--no-align] [--no-solid] [--whole-scene] [--truth-isolation]
+# Evaluate every scene the way the app runs it (about 5 min one at a time; --jobs auto runs N
+# scenes at once and is modestly faster (about 1.1-1.3x: 192 -> 166 s warm, 311 -> 238 s cold on
+# the 6-CPU sandbox), but its times are then not comparable to --jobs 1),
+# then render. A whole evaluation pass of a commit, with a summary to compare runs, is
+# tools/eval/run.sh (tools/eval/README.md).
+cargo run --release -p scancraft-synth --example synth_eval -- E:\Claude\testdata\synthetic E:\Claude\eval\synth [filter] [--no-align] [--no-solid] [--whole-scene] [--truth-isolation] [--jobs N|auto]
 python scripts\overview.py E:\Claude\testdata\synthetic E:\Claude\eval\synth            # overview.png
 python scripts\render_features.py E:\Claude\testdata\synthetic E:\Claude\eval\synth [filter] [--only-failed]
 python scripts\failure_summary.py E:\Claude\eval\synth\results.json                    # failures by kind
@@ -202,10 +206,12 @@ app is a binary crate with a GPU interface, so the pipeline is copied on library
 5. Merge (pitch 0.5 mm, outliers 12 / 3.0), Reconstruct (listed markers on the surface, prepare,
    cell 0.7, detail 3, smoother 4 / 0.7, marker fairing), Make Solid (cell 0.4, markers removed).
 
-Each scene runs in a child process (its own peak memory). Output: `results.txt` (table,
-isolation losses, every failing feature with its reasons and image), `results.json`, and per
-scene `eval.json`, `reconstruct.ply` / `solid.ply` (vertex property `dev` = signed distance to the
-true part) and `merged.ply`. `overview.png` has one row per scene (truth / Reconstruct / Make
+Each scene runs in a child process (its own peak memory). `--jobs N` runs N scenes at once
+(`--jobs auto` chooses from the CPUs and the free memory); results, lines, `results.json` and
+`results.txt` stay in catalogue order, and `results.json` records the job count in `jobs`.
+Output: `results.txt` (table, isolation losses, every failing feature with its reasons and
+image), `results.json`, and per scene `eval.json`, `reconstruct.ply` / `solid.ply` (vertex
+property `dev` = signed distance to the true part) and `merged.ply`. `overview.png` has one row per scene (truth / Reconstruct / Make
 Solid in grazing light and the key numbers); the feature renders
 (`img/<scene>__<feature>.png`, plus `__overview` and `__overview_tilted`) show truth /
 Reconstruct / Make Solid in grazing light and the merged points / Reconstruct / Make Solid

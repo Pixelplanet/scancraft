@@ -85,6 +85,11 @@ On Windows set `SCANCRAFT_EVAL` first, to a folder on a drive with room rather t
 development PC `E:/Claude/eval`; AGENTS.md: test output stays out of the repository and off small
 system drives).
 
+A whole evaluation pass of a commit — the synthetic scenes, Plane Cut, isolation, and with
+`--real` the Make Solid test below — with a `summary.json` to compare runs with, is
+[`tools/eval/run.sh`](../tools/eval/run.sh) (`tools/eval/README.md`). Its `--real` fetches this
+set itself into `$SCANCRAFT_TESTDATA` (default `$HOME/scancraft-testdata`).
+
 Use release builds; the tests are ignored by default and skip themselves when the variable is
 not set. Times are from the development PC.
 

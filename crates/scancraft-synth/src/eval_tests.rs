@@ -26,11 +26,31 @@ use crate::scene::LineFamily;
 use crate::sdf::{Profile2, Shape};
 use crate::write::{generate, Options};
 
+/// A folder for one scene run that no other run of this test process uses.
+///
+/// Two tests of this binary build scenes with the same name (`mini_plate`), and the test
+/// harness runs them on different threads at the same time: a folder keyed by the scene name
+/// and the process id alone was written and removed by both ("Truncated file: PLY … file too
+/// short"). The counter in the name keeps every run's folder to itself.
 fn tmp_dir(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("scancraft-synth-eval-{name}-{}", std::process::id()));
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let d = std::env::temp_dir().join(format!("scancraft-synth-eval-{name}-{}-{n}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     d
+}
+
+/// Two runs of the same scene name get folders of their own (the old folder name was the
+/// same, which two tests building `mini_plate` at once wrote and removed under each other).
+#[test]
+fn every_scene_run_gets_its_own_folder() {
+    let a = tmp_dir("mini_plate");
+    let b = tmp_dir("mini_plate");
+    assert_ne!(a, b, "two runs of one scene share a folder: {a:?}");
+    let _ = std::fs::remove_dir_all(&a);
+    let _ = std::fs::remove_dir_all(&b);
 }
 
 /// Eight views on a ring 48° up plus one from above (as the catalogue's `above`).

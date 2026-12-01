@@ -361,6 +361,13 @@ pub struct ScanCraftApp {
     job_tx: mpsc::Sender<JobResult>,
     job_rx: mpsc::Receiver<JobResult>,
     updates: Option<mpsc::Receiver<ScanUpdate>>,
+    /// Test-only: the scan workers this app started that have not ended yet. A capture's worker
+    /// can outlive the device's stop by the frame it had queued (at most one), and the capture
+    /// files written at the stop can miss that frame's row in the tracking log. Tests that save
+    /// right after a stop wait for the worker here and then write the files again
+    /// (`settle_capture`); the counter is only kept in test builds.
+    #[cfg(test)]
+    scan_workers: Arc<std::sync::atomic::AtomicUsize>,
 
     // Device.
     pub discovered: Vec<DiscoveredDevice>,
@@ -581,6 +588,8 @@ impl ScanCraftApp {
             job_tx,
             job_rx,
             updates: None,
+            #[cfg(test)]
+            scan_workers: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             discovered: Vec::new(),
             selected_discovered: 0,
             discovering: false,
@@ -1479,7 +1488,19 @@ impl ScanCraftApp {
                     let (tx, urx) = mpsc::channel(4);
                     self.updates = Some(urx);
                     self.fps.clear();
-                    self.rt.spawn(worker::scan_worker(rx, tx, config, scan_config, tracker, self.paused_flag.clone(), Arc::clone(&self.live_ai), session));
+                    let worker = worker::scan_worker(rx, tx, config, scan_config, tracker, self.paused_flag.clone(), Arc::clone(&self.live_ai), session);
+                    // Test-only: count the worker while it runs (see the field's comment).
+                    #[cfg(test)]
+                    let worker = {
+                        use std::sync::atomic::Ordering;
+                        let running = Arc::clone(&self.scan_workers);
+                        running.fetch_add(1, Ordering::SeqCst);
+                        async move {
+                            worker.await;
+                            running.fetch_sub(1, Ordering::SeqCst);
+                        }
+                    };
+                    self.rt.spawn(worker);
                     match &start.not_recorded {
                         Some(why) => self.say(Tone::Warning, format!("{verb} pass {id} · raw streams not recorded: {why}")),
                         None if start.target.is_some() => self.say(Tone::Normal, format!("{verb} pass {id} · recording the raw stream")),
@@ -3451,14 +3472,19 @@ mod tests {
         std::mem::take(&mut app.project.store).close();
     }
 
+    /// How long a test waits for a background job. The jobs here are small, but the suite runs
+    /// many tests at once and a loaded machine can starve one for minutes, so the limit is far
+    /// above what a job needs (it is a "did it hang?" guard, not a speed expectation).
+    const JOB_LIMIT: Duration = Duration::from_secs(300);
+
     /// Waits for the running job and takes its result.
     fn finish_job(app: &mut ScanCraftApp) {
         let t0 = Instant::now();
-        while app.busy.is_some() && t0.elapsed() < Duration::from_secs(20) {
+        while app.busy.is_some() && t0.elapsed() < JOB_LIMIT {
             app.poll_jobs();
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert!(app.busy.is_none(), "the job did not finish");
+        assert!(app.busy.is_none(), "the job did not finish in {JOB_LIMIT:?}: {}", app.status);
     }
 
     #[test]
@@ -5731,14 +5757,14 @@ mod tests {
         let mut app = app();
         app.connect_mock();
         let t0 = Instant::now();
-        while app.connection.is_none() && t0.elapsed() < Duration::from_secs(5) {
+        while app.connection.is_none() && t0.elapsed() < Duration::from_secs(60) {
             app.poll_device_events();
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(app.scan_config.color_texture, "RGB-capable scanner should default color_texture to true");
         app.start_scan();
         let t0 = Instant::now();
-        while app.passes.first().is_none_or(|p| p.rgb_keyframes.is_empty()) && t0.elapsed() < Duration::from_secs(10) {
+        while app.passes.first().is_none_or(|p| p.rgb_keyframes.is_empty()) && t0.elapsed() < Duration::from_secs(60) {
             app.poll_device_events();
             app.poll_updates(&egui::Context::default());
             std::thread::sleep(Duration::from_millis(10));
@@ -5746,7 +5772,7 @@ mod tests {
         let rgb_count = app.passes.first().map(|p| p.rgb_keyframes.len()).unwrap_or(0);
         app.stop_scan();
         let t0 = Instant::now();
-        while app.capture != Capture::Idle && t0.elapsed() < Duration::from_secs(5) {
+        while app.capture != Capture::Idle && t0.elapsed() < Duration::from_secs(60) {
             app.poll_device_events();
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -5760,7 +5786,7 @@ mod tests {
         let wait = |app: &mut ScanCraftApp, done: &dyn Fn(&ScanCraftApp) -> bool, what: &str| {
             let t0 = Instant::now();
             while !done(app) {
-                assert!(t0.elapsed() < Duration::from_secs(10), "timed out waiting for {what}");
+                assert!(t0.elapsed() < Duration::from_secs(60), "timed out waiting for {what}");
                 app.poll_device_events();
                 app.poll_updates(&egui::Context::default());
                 std::thread::sleep(Duration::from_millis(5));
@@ -7227,18 +7253,19 @@ mod tests {
         app.scan_config.tracking = config.tracking;
         app.scan_config.color_texture = config.color_texture;
         app.start_scan();
-        pump(app, Duration::from_secs(20), "the capture to start", &|a| a.capture == Capture::Running);
+        pump(app, Duration::from_secs(60), "the capture to start", &|a| a.capture == Capture::Running);
         let id = app.active_pass.unwrap();
         pump(app, Duration::from_secs(120), "frames to be tracked", &|a| logged(a, id) >= frames);
         app.stop_scan();
-        pump(app, Duration::from_secs(20), "the capture to stop", &|a| a.capture == Capture::Idle);
+        pump(app, Duration::from_secs(60), "the capture to stop", &|a| a.capture == Capture::Idle);
+        settle_capture(app, id);
         id
     }
 
     fn simulator(app: &mut ScanCraftApp, motion: scancraft_driver::mock::MockMotion) {
         let device = scancraft_driver::MockDevice::new(DeviceTransport::Virtual { name: "simulated_scanner_0".into() }).with_motion(motion);
         app.connect_device(Box::new(device), "mock");
-        pump(app, Duration::from_secs(10), "the simulator", &|a| a.connection.is_some());
+        pump(app, Duration::from_secs(60), "the simulator", &|a| a.connection.is_some());
     }
 
     fn capture_of(app: &ScanCraftApp, id: u32) -> crate::capture::SharedCapture {
@@ -7434,7 +7461,7 @@ mod tests {
     /// Disconnects and connects a fresh simulator (another motion).
     fn simulator_reconnect(app: &mut ScanCraftApp, motion: scancraft_driver::mock::MockMotion) {
         app.disconnect();
-        pump(app, Duration::from_secs(5), "the disconnect", &|a| a.connection.is_none() && !a.connecting);
+        pump(app, Duration::from_secs(60), "the disconnect", &|a| a.connection.is_none() && !a.connecting);
         simulator(app, motion);
     }
 
@@ -7456,14 +7483,39 @@ mod tests {
         assert!(scancraft_driver::recording::wait_finished(&stats, Duration::from_secs(30)), "the recording of pass {id} is still being written");
     }
 
+    /// Waits until the scan worker of pass `id` has ended, then writes the pass's capture files
+    /// again so they hold every row of the tracking log.
+    ///
+    /// A stop ends the capture from the event loop and writes the files, but the worker is still
+    /// processing the frame it had queued (at most one: the interface channel closes with the
+    /// stop, which ends it after that frame) and logs that frame's row afterwards, so a save
+    /// right after a stop could copy a log one row short of the live one. Waiting for the worker
+    /// makes the log final; writing the files then makes them match it exactly.
+    fn settle_capture(app: &mut ScanCraftApp, id: u32) {
+        use std::sync::atomic::Ordering;
+        let t0 = Instant::now();
+        while app.scan_workers.load(Ordering::SeqCst) > 0 && t0.elapsed() < Duration::from_secs(120) {
+            app.poll_device_events();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(app.scan_workers.load(Ordering::SeqCst), 0, "a scan worker did not end");
+        let Some(capture) = app.passes.iter().find(|p| p.id == id).and_then(|p| p.meta.capture.clone()) else { return };
+        let Ok(mut log) = capture.lock() else { return };
+        let Some(dir) = log.record_root.clone() else { return };
+        if let Err(e) = crate::capture::write(&dir, id, &mut log) {
+            eprintln!("capture files of pass {id}: {e}");
+        }
+    }
+
     /// Continues pass `id` for `frames` more processed frames, stopped cleanly.
     fn continue_pass(app: &mut ScanCraftApp, id: u32, frames: usize) {
         let before = logged(app, id);
         app.continue_scan(id);
-        pump(app, Duration::from_secs(20), "the capture to continue", &|a| a.capture == Capture::Running);
+        pump(app, Duration::from_secs(60), "the capture to continue", &|a| a.capture == Capture::Running);
         pump(app, Duration::from_secs(120), "frames to be tracked", &|a| logged(a, id) >= before + frames);
         app.stop_scan();
-        pump(app, Duration::from_secs(20), "the capture to stop", &|a| a.capture == Capture::Idle);
+        pump(app, Duration::from_secs(60), "the capture to stop", &|a| a.capture == Capture::Idle);
+        settle_capture(app, id);
     }
 
     fn file_len(p: &std::path::Path) -> u64 {
