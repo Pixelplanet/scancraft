@@ -12,7 +12,7 @@ use tokio::sync::mpsc;
 
 use crate::ai_pack::SharedAiEngine;
 use crate::ai_segment::build_overlay_image;
-use crate::model::{FrameRates, KeyframeInfo, ScanUpdate, SharedTracker};
+use crate::model::{DeviceEvent, FrameRates, KeyframeInfo, ScanUpdate, SharedTracker, WorkerEndReason};
 
 /// The scan workers the app started, by pass. A Stop ends the capture from the event loop while
 /// the worker can still be processing the frame it had queued (at most one), and that frame's row
@@ -81,6 +81,51 @@ impl ScanWorkers {
             map = guard;
             if timeout.timed_out() && map.get(&pass).copied().unwrap_or(0) > 0 {
                 return false;
+            }
+        }
+    }
+}
+
+/// Frees a scan worker's registry entry and tells the app that the worker ended, on every way
+/// out — including a panic inside the worker. A panicking spawned task never reaches the code
+/// after `worker.await`, and a save would then wait its full limit for a worker that cannot end;
+/// dropping this guard runs on panic unwind too.
+pub struct WorkerEnded {
+    workers: Arc<ScanWorkers>,
+    pass: u32,
+    segment: usize,
+    tx: mpsc::Sender<DeviceEvent>,
+    reason: WorkerEndReason,
+}
+
+impl WorkerEnded {
+    pub fn new(workers: Arc<ScanWorkers>, pass: u32, segment: usize, tx: mpsc::Sender<DeviceEvent>) -> Self {
+        // A worker that never returns a reason (a panic) did not end because its stream closed.
+        Self { workers, pass, segment, tx, reason: WorkerEndReason::Failed }
+    }
+
+    /// The worker ended by itself for this reason (its capture files are written first).
+    pub fn set_reason(&mut self, reason: WorkerEndReason) {
+        self.reason = reason;
+    }
+}
+
+impl Drop for WorkerEnded {
+    fn drop(&mut self) {
+        self.workers.end(self.pass);
+        let event = DeviceEvent::ScanWorkerEnded { pass: self.pass, segment: self.segment, reason: self.reason };
+        match self.tx.try_send(event) {
+            Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {}
+            Err(mpsc::error::TrySendError::Full(event)) => {
+                // The event loop is busy with a full queue: deliver it from a task rather than
+                // lose it (the app would stay "capturing" over a worker that has ended). `Drop`
+                // can also run during shutdown, where there is no runtime to spawn on.
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    let tx = self.tx.clone();
+                    handle.spawn(async move {
+                        let _ = tx.send(event).await;
+                    });
+                }
             }
         }
     }
@@ -360,9 +405,9 @@ pub fn new_tracker(config: &WorkerConfig) -> SharedTracker {
     })))
 }
 
-/// Process scan frames until the channel closes or the UI drops its receiver. The tracker
-/// belongs to the pass and outlives this worker; while `paused` is set frames are previewed but
-/// not registered, so the model only changes while the user is capturing.
+/// Process scan frames until the channel closes or the UI drops its receiver, and say why it
+/// ended. The tracker belongs to the pass and outlives this worker; while `paused` is set frames
+/// are previewed but not registered, so the model only changes while the user is capturing.
 pub async fn scan_worker(
     mut frames: mpsc::Receiver<SensorFrame>,
     ui: mpsc::Sender<ScanUpdate>,
@@ -372,13 +417,13 @@ pub async fn scan_worker(
     paused: Arc<AtomicBool>,
     live_ai: Arc<LiveAiState>,
     capture: Option<(crate::capture::SharedCapture, usize)>,
-) {
+) -> WorkerEndReason {
     // The scan mode decides how frames become geometry and poses (docs/architecture/scan-sessions.md).
     let mut pipeline = match scancraft_pipeline::pipeline_for(&scan_config, config.min_mm, config.max_mm) {
         Ok(p) => p,
         Err(e) => {
             log::error!("scan worker: {e}");
-            return;
+            return WorkerEndReason::Failed;
         }
     };
     let (ai_in, ai_out) = spawn_live_ai_helper(Arc::clone(&live_ai.engine));
@@ -393,7 +438,8 @@ pub async fn scan_worker(
     let (mut incoming, mut processed, mut marker) = (RateWindow::default(), RateWindow::default(), RateWindow::default());
     let mut region_logged = false;
     let mut planes_logged = false;
-    while let Some(mut frame) = frames.recv().await {
+    loop {
+        let Some(mut frame) = frames.recv().await else { break WorkerEndReason::StreamEnded };
         incoming.tick(std::time::Instant::now());
         let mut skipped = 0u64;
         // Always work on the newest frame.
@@ -461,7 +507,7 @@ pub async fn scan_worker(
         let mut seed = None;
         let mut overlay = None;
         if !paused.load(Ordering::Relaxed) {
-            let Ok(mut tracker) = tracker.lock() else { break };
+            let Ok(mut tracker) = tracker.lock() else { break WorkerEndReason::Failed };
             let t0 = std::time::Instant::now();
             let status = pipeline.process(&frame, &mut tracker);
             let proc_ms = t0.elapsed().as_secs_f32() * 1000.0;
@@ -534,7 +580,7 @@ pub async fn scan_worker(
                 carried_keyframes = update.keyframes;
                 carried_rgb_keyframes = update.rgb_keyframes;
             }
-            Err(mpsc::error::TrySendError::Closed(_)) => break,
+            Err(mpsc::error::TrySendError::Closed(_)) => break WorkerEndReason::Failed,
         }
     }
 }
@@ -623,6 +669,30 @@ pub async fn preview_worker(mut frames: mpsc::Receiver<PreviewFrame>, ui: mpsc::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_panicking_worker_still_ends_its_registry_entry_and_tells_the_app() {
+        // A panic in a spawned task skips everything after `worker.await`: the registry entry
+        // must be freed and the app told anyway, or a save waits its whole limit and the
+        // interface stays "capturing" over a worker that cannot end.
+        let workers = ScanWorkers::new();
+        workers.begin(7);
+        let (tx, mut rx) = mpsc::channel(4);
+        let guard = WorkerEnded::new(Arc::clone(&workers), 7, 3, tx);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _guard = guard;
+            panic!("a worker panic");
+        }));
+        assert!(panicked.is_err());
+        assert!(!workers.any(), "the pass still counts a running worker");
+        match rx.try_recv().expect("the app is told the worker ended") {
+            DeviceEvent::ScanWorkerEnded { pass, segment, reason } => {
+                assert_eq!((pass, segment), (7, 3));
+                assert_eq!(reason, WorkerEndReason::Failed);
+            }
+            _ => panic!("the wrong event"),
+        }
+    }
 
     #[test]
     fn depth_preview_marks_range() {

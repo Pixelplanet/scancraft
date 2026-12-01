@@ -63,6 +63,8 @@ pub struct MockDevice {
     /// Tests: the frame stream ends by itself after this many frames, as a device error does
     /// (no Stop, the frame channel just closes).
     fail_after_frames: Option<u64>,
+    /// Tests: mirrors whether a scan stream was opened and not stopped since (`with_stream_probe`).
+    stream_probe: Option<Arc<AtomicBool>>,
 }
 
 /// One rendered synthetic multi-object view from [`MockDevice::render_synthetic_frame`].
@@ -737,6 +739,7 @@ impl MockDevice {
             recording_files: Vec::new(),
             motion: MockMotion::default(),
             fail_after_frames: None,
+            stream_probe: None,
         }
     }
 
@@ -750,6 +753,16 @@ impl MockDevice {
     /// device error, a dropped connection, a wedged stream): the frame channel simply closes.
     pub fn with_frame_limit(mut self, frames: u64) -> Self {
         self.fail_after_frames = Some(frames);
+        self
+    }
+
+    /// Tests: `probe` is set while a scan stream is open: `start_scan` sets it and `stop_scan` /
+    /// `disconnect` clear it. A stream that ends by itself (frame limit) does not clear it —
+    /// the probe reports what the device was told, not whether frames still arrive. It is how a
+    /// test sees that a Stop left the scanner idle when the app's task order let the stop reach
+    /// the device before the start did.
+    pub fn with_stream_probe(mut self, probe: Arc<AtomicBool>) -> Self {
+        self.stream_probe = Some(probe);
         self
     }
 
@@ -1151,6 +1164,9 @@ impl ScannerDevice for MockDevice {
         let streaming = Arc::new(AtomicBool::new(true));
         // A new scan ends the previous one's frame loop.
         std::mem::replace(&mut self.streaming, streaming.clone()).store(false, Ordering::SeqCst);
+        if let Some(probe) = &self.stream_probe {
+            probe.store(true, Ordering::SeqCst);
+        }
         let paused = self.paused.clone();
         paused.store(false, Ordering::SeqCst);
         let config = config.clone();
@@ -1208,6 +1224,9 @@ impl ScannerDevice for MockDevice {
 
     async fn stop_scan(&mut self) -> Result<(), DriverError> {
         self.streaming.store(false, Ordering::SeqCst);
+        if let Some(probe) = &self.stream_probe {
+            probe.store(false, Ordering::SeqCst);
+        }
         Ok(())
     }
 
@@ -1221,6 +1240,9 @@ impl ScannerDevice for MockDevice {
 
     async fn disconnect(&mut self) -> Result<(), DriverError> {
         self.streaming.store(false, Ordering::SeqCst);
+        if let Some(probe) = &self.stream_probe {
+            probe.store(false, Ordering::SeqCst);
+        }
         Ok(())
     }
 

@@ -375,6 +375,10 @@ pub struct ScanCraftApp {
     /// The start requests so far: an early-stopped start does not stop the stream of a capture
     /// that was started after it (a newer request has the device).
     scan_serial: Arc<std::sync::atomic::AtomicU64>,
+    /// Tests: delays the start task before it takes the device lock, so a test can press Stop
+    /// while the start is still waiting (the stop reaches the scanner first).
+    #[cfg(test)]
+    start_delay: Option<Duration>,
 
     // Device.
     pub discovered: Vec<DiscoveredDevice>,
@@ -601,6 +605,8 @@ impl ScanCraftApp {
             scan_workers: crate::worker::ScanWorkers::new(),
             scan_stop_early: None,
             scan_serial: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            #[cfg(test)]
+            start_delay: None,
             discovered: Vec::new(),
             selected_discovered: 0,
             discovering: false,
@@ -1114,9 +1120,17 @@ impl ScanCraftApp {
         };
         let stop_early = Arc::new(AtomicBool::new(false));
         self.scan_stop_early = Some(Arc::clone(&stop_early));
-        let serial = self.scan_serial.fetch_add(1, Ordering::SeqCst);
+        // This start's number: the value the counter holds now (fetch_add returns the old one;
+        // the start task's "no newer start since" test is `load() == serial`).
+        let serial = self.scan_serial.fetch_add(1, Ordering::SeqCst) + 1;
         let serials = Arc::clone(&self.scan_serial);
+        #[cfg(test)]
+        let start_delay = self.start_delay;
         self.rt.spawn(async move {
+            #[cfg(test)]
+            if let Some(d) = start_delay {
+                tokio::time::sleep(d).await;
+            }
             let mut dev = device.lock().await;
             let mut target = target;
             if let Some(t) = target.clone() {
@@ -1347,6 +1361,14 @@ impl ScanCraftApp {
         if matches!(self.capture, Capture::Idle | Capture::Stopping) {
             return;
         }
+        // A stop pressed while the start is still running: the stop task can reach the scanner
+        // before the start task does, so it may find the device idle. The start task stops the
+        // stream it just opened when it sees this flag (before it announces the start).
+        if self.capture == Capture::Starting {
+            if let Some(flag) = &self.scan_stop_early {
+                flag.store(true, Ordering::SeqCst);
+            }
+        }
         self.capture = Capture::Stopping;
         self.updates = None;
         if let Some(conn) = &self.connection {
@@ -1527,15 +1549,18 @@ impl ScanCraftApp {
                     let segment = session.as_ref().map_or(0, |(_, seg)| *seg);
                     let capture_for_end = session.map(|(c, _)| c);
                     workers.begin(id);
+                    // Freed on every way out of the worker, a panic included: a save waits for
+                    // the registry entry and the app shows the capture until the event arrives.
+                    let mut ended = worker::WorkerEnded::new(Arc::clone(&workers), id, segment, ended_tx);
                     self.rt.spawn(async move {
-                        worker.await;
+                        let reason = worker.await;
+                        ended.set_reason(reason);
                         if let Some(capture) = capture_for_end {
                             // Off the runtime's threads like the other capture writes: the log of a
                             // long pass is a few MB.
                             let _ = tokio::task::spawn_blocking(move || write_capture_files_now(&capture, id, false)).await;
                         }
-                        workers.end(id);
-                        let _ = ended_tx.send(DeviceEvent::ScanWorkerEnded { pass: id, segment }).await;
+                        // `ended` drops here: the registry entry goes and the app is told.
                     });
                     match &start.not_recorded {
                         Some(why) => self.say(Tone::Warning, format!("{verb} pass {id} · raw streams not recorded: {why}")),
@@ -1556,19 +1581,33 @@ impl ScanCraftApp {
                     if kept_empty {
                         self.say(Tone::Warning, "Capture stopped · no points; the pass is kept for its raw recording (unplaced, not merged)");
                     } else {
-                        self.say(Tone::Normal, format!("Capture stopped · {} points", thousands(points)));
+                        self.say(Tone::Normal, format!("Capture stopped · {}", point_count(points)));
                     }
                 }
-                DeviceEvent::ScanWorkerEnded { pass, segment } => {
+                DeviceEvent::ScanWorkerEnded { pass, segment, reason } => {
                     // Every worker ends after a stop (that is how a stop ends it); one that ends
-                    // while its capture still runs means the scanner stopped sending frames
-                    // without a stop (a device error, a dropped connection, a wedged stream).
+                    // while its capture still runs means it did not end because the app stopped
+                    // it. The scanner may still be streaming (the last frames can arrive after
+                    // the worker left), so tell it to stop too: one client at a time, and a
+                    // media session that only closed on the host side is a wedged scanner.
                     // A worker of an earlier session of the same pass (stopped, continued, its
                     // event still in the queue) is not the running one.
                     if self.active_pass == Some(pass) && self.active_segment == Some(segment) && matches!(self.capture, Capture::Running | Capture::Paused) {
                         let (points, kept_empty) = self.finish_capture();
-                        let kept = if kept_empty { "no points; the pass is kept for its raw recording".to_string() } else { format!("{} points kept", thousands(points)) };
-                        self.say(Tone::Error, format!("Capture ended: the scanner stopped sending frames ({kept})"));
+                        if let Some(conn) = &self.connection {
+                            let device = conn.device.clone();
+                            self.rt.spawn(async move {
+                                // No ScanStopped: the capture is over, and a second one would
+                                // end a capture that has started since.
+                                let _ = device.lock().await.stop_scan().await;
+                            });
+                        }
+                        let kept = if kept_empty { "no points; the pass is kept for its raw recording".to_string() } else { format!("{} kept", point_count(points)) };
+                        let why = match reason {
+                            WorkerEndReason::StreamEnded => "the scanner stopped sending frames",
+                            WorkerEndReason::Failed => "the scan worker stopped",
+                        };
+                        self.say(Tone::Error, format!("Capture ended: {why} ({kept})"));
                     }
                 }
                 DeviceEvent::Paused(paused) => {
@@ -8427,6 +8466,30 @@ mod tests {
     }
 
     #[test]
+    fn a_stop_while_the_capture_is_still_starting_stops_the_stream_the_start_opened() {
+        // The race the fix closes: the stop task can take the device lock before the start task,
+        // finds the scanner idle, and the start then opens a stream no one is watching.
+        let mut app = app();
+        let streaming = Arc::new(AtomicBool::new(false));
+        let device = scancraft_driver::MockDevice::new(DeviceTransport::Virtual { name: "simulated_scanner_0".into() })
+            .with_motion(scancraft_driver::mock::MockMotion { period_ms: 20, ..Default::default() })
+            .with_stream_probe(Arc::clone(&streaming));
+        app.connect_device(Box::new(device), "mock");
+        pump(&mut app, Duration::from_secs(60), "the simulator", &|a| a.connection.is_some());
+        // The start task waits before it takes the device lock: the stop gets there first, as it
+        // can on a loaded machine, without leaving the test to chance.
+        app.start_delay = Some(Duration::from_millis(300));
+        app.start_scan();
+        assert_eq!(app.capture, Capture::Starting);
+        app.stop_scan();
+        pump(&mut app, Duration::from_secs(60), "the stop", &|a| a.capture == Capture::Idle);
+        // Give the start task (held 300 ms) time to open and close the stream it started.
+        std::thread::sleep(Duration::from_millis(1200));
+        assert!(!streaming.load(Ordering::SeqCst), "the scanner was left streaming after a stop pressed while the capture was starting");
+        assert!(!app.scan_workers.any());
+    }
+
+    #[test]
     fn a_continue_pressed_while_the_capture_is_stopping_is_refused_with_a_clear_reason() {
         let mut app = app();
         simulator(&mut app, scancraft_driver::mock::MockMotion { period_ms: 60, ..Default::default() });
@@ -8540,9 +8603,11 @@ mod tests {
         app.prefs.work_root = Some(dir.join("work"));
         app.record_simulator = true;
         app.min_free_to_record = (200 << 20, 100 << 20);
+        let streaming = Arc::new(AtomicBool::new(false));
         let device = scancraft_driver::MockDevice::new(DeviceTransport::Virtual { name: "simulated_scanner_0".into() })
             .with_motion(scancraft_driver::mock::MockMotion { period_ms: 40, ..Default::default() })
-            .with_frame_limit(15);
+            .with_frame_limit(15)
+            .with_stream_probe(Arc::clone(&streaming));
         simulator_device(&mut app, device);
         app.start_scan();
         pump(&mut app, Duration::from_secs(60), "the capture to start", &|a| a.capture == Capture::Running && a.active_pass.is_some());
@@ -8550,6 +8615,13 @@ mod tests {
         // The stream ends by itself (no Stop): the app ends the capture instead of waiting.
         pump(&mut app, Duration::from_secs(60), "the stream to end", &|a| a.capture == Capture::Idle);
         settle_capture(&mut app, id);
+        // The scanner is told to stop too: a session that only closed on the host side must not
+        // stay open on the device (one client at a time).
+        let t0 = Instant::now();
+        while streaming.load(Ordering::SeqCst) && t0.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!streaming.load(Ordering::SeqCst), "the scanner was left streaming after its stream died");
         assert!(app.status.starts_with("Capture ended: the scanner stopped sending frames"), "{}", app.status);
         assert!(app.passes.iter().any(|p| p.id == id), "the pass is kept: {}", app.status);
         assert!(logged(&app, id) > 0);
