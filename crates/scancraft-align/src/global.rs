@@ -212,13 +212,13 @@ pub enum Consistency {
     NotChecked,
     /// The unseeded feature runs of both directions found the same fit.
     BothDirections,
-    /// The unseeded search the other way round found a different fit (or none), but a fine ICP of
-    /// the target onto the source, seeded from the best pose's inverse, settled back on the best
-    /// pose and its fit is Good seen from both sides: the best pose is a local minimum of both
+    /// The unseeded search the other way round found a different fit, but a fine ICP of the
+    /// target onto the source, seeded from the best pose's inverse, settled back on the best pose
+    /// and its fit is Good seen from both sides: the best pose is a local minimum of both
     /// directions, not just of the one whose feature search was lucky.
     ReverseIcp,
-    /// The other direction disagrees and a seeded reverse ICP did not confirm the best pose
-    /// (or confirmed a rival, or there was no other result at all).
+    /// The other direction disagrees (or found nothing) and a seeded reverse ICP did not confirm
+    /// the best pose.
     Unconfirmed,
 }
 
@@ -233,7 +233,7 @@ pub struct RobustAlignment {
     /// The symmetric alternatives of the best feature result that do not contradict the data
     /// ([`crate::symmetry`]), each forward and once the other way round, best first.
     pub alternatives: Vec<Candidate>,
-    /// The best candidate against the closest one found the other direction; `None` when no
+    /// The best candidate against the closest one found in the other direction; `None` when no
     /// run in the other direction succeeded.
     pub agreement: Option<Agreement>,
     /// How the direction check was decided ([`Consistency`]).
