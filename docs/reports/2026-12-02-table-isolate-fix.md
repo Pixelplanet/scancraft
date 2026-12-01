@@ -113,6 +113,19 @@ Comparison of `results.json` over **47 passes x 3 margins (0.3 / 0.5 / 1.0 mm) =
 points on `cup_rim_partial` pass 1 at 0.3 / 0.5 mm. The per-pair formulation above keeps them:
 `0 lost part points` on that pass, checked with a temporary per-point dump.)
 
+### Whole evaluation (`tools/eval/run.sh --full --real`)
+
+Base `0290e05` and this branch `039bcce`, both `--full --real --jobs auto`, run folders outside
+the repository:
+
+```
+tools/eval/compare.py $HOME/eval/base-full $HOME/eval/new-full
+```
+
+**No compared number differs** (2459 numbers compared; only timing/memory values are left out).
+The base run reports `dirty=true` only because a temporary debug example was untracked in that
+worktree; the built code was `0290e05`.
+
 ### Real Revo scans (`--real`, published set `revo-shell-v1`)
 
 | Scan | `0290e05` | this branch |
@@ -142,12 +155,16 @@ S2 is still at 100.0 % of its object (limit 99.9 %), S3 at 99.9 % (limit 99.6 %)
 
 ```bash
 cargo test --release -p scancraft-fusion -p scancraft-synth
-cargo run --release -p scancraft-synth --example synth_scenes -- $HOME/synth   # once
-cargo run --release -p scancraft-synth --example synth_plane_cut -- $HOME/synth $HOME/eval/plane-cut
-bash tools/testdata/fetch.sh --dest $HOME/testdata                             # once
-cargo run --release -p scancraft-synth --example synth_plane_cut -- --real \
-  $HOME/testdata/revo-shell-v1/S{1,2,3}/raw_preview.ply
-python3 tools/eval/compare.py <base-run> <this-run>   # results.json only; synth_plane_cut has no summary.json
+tools/eval/run.sh --out "$HOME/eval/mine" --full --real --jobs auto
+tools/eval/compare.py "$HOME/eval/base-full" "$HOME/eval/mine"
 ```
+
+For only the Plane Cut numbers (47 passes x 3 margins), the scenes are generated once with
+`cargo run --release -p scancraft-synth --example synth_scenes -- $HOME/synth` and the tool run
+directly: `cargo run --release -p scancraft-synth --example synth_plane_cut -- $HOME/synth
+<out>`; its `results.json` compares field by field. The real scans need
+`bash tools/testdata/fetch.sh --dest $HOME/testdata` once, then
+`cargo run --release -p scancraft-synth --example synth_plane_cut -- --real
+$HOME/testdata/revo-shell-v1/S{1,2,3}/raw_preview.ply`.
 
 `--real` now prints the cut and isolation seconds per scan (`4d22dc1`).
