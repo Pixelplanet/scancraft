@@ -251,10 +251,16 @@ pub fn ai_segment_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     }
 
     let busy = app.busy.is_some();
-    let Some(ai) = app.ai_picking.as_ref() else {
-        kit::note(ui, "Select a pass with colour keyframes to start AI segmentation.");
+    if app.ai_picking.is_none() {
+        // The tool stays open after the models were installed from this card: let it start.
+        let blocked = app.ai_segment_blocked();
+        kit::note(ui, blocked.unwrap_or("Select a pass with colour keyframes to start AI segmentation."));
+        if kit::wide_button(ui, "Start AI Segment", Button::Primary, blocked.is_none()).clicked() {
+            app.start_ai_picking();
+        }
         return;
-    };
+    }
+    let Some(ai) = app.ai_picking.as_ref() else { return };
 
     kit::row(ui, "Pass", |ui| kit::value_text(ui, &ai.pass_name, false));
     kit::row(ui, "Keyframes", |ui| kit::value_text(ui, &thousands(ai.keyframes.len()), false));

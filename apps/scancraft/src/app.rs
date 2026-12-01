@@ -2898,7 +2898,7 @@ impl ScanCraftApp {
         if !crate::ai_pack::take_startup_download_request_in(dirs) {
             return false;
         }
-        self.refresh_ai_status();
+        // The status was inspected when the app was built (and after every install job).
         if self.ai_status.ready || self.busy.is_some() || self.capture != Capture::Idle {
             return false;
         }
@@ -2988,10 +2988,12 @@ impl ScanCraftApp {
         if self.ai_picking.is_some() {
             return true;
         }
+        if !self.ai_status.ready {
+            // The tool opens without picking: its card says what the models are for and offers
+            // Install AI models… (which opens the consent dialog).
+            return true;
+        }
         if let Some(why) = self.ai_segment_blocked() {
-            if !self.ai_status.ready {
-                self.ai_pack_modal = true;
-            }
             self.say(Tone::Warning, why);
             return false;
         }
@@ -10040,9 +10042,10 @@ mod tests {
     }
 
     #[test]
-    fn the_clean_ribbon_offers_the_ai_models_and_the_button_opens_the_install_dialog() {
+    fn the_clean_ribbon_offers_the_ai_models_and_the_button_opens_the_install_card() {
         // Without the models the AI Segment button was disabled, so the feature was not
-        // findable. It is always offered now; clicked without the models it opens the dialog.
+        // findable. It is always offered now; clicked without the models it opens its card,
+        // which says why and offers Install AI models….
         let mut app = app();
         app.stage = Stage::Clean;
         app.ai_status = ai_not_installed();
@@ -10067,7 +10070,8 @@ mod tests {
         let at = egui::pos2(((bounds.x0 + bounds.x1) / 2.0) as f32, ((bounds.y0 + bounds.y1) / 2.0) as f32);
         run(&mut app, vec![egui::Event::PointerMoved(at), egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() }]);
         run(&mut app, vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }]);
-        assert!(app.ai_pack_modal, "AI Segment opens the AI models dialog when they are missing: {}", app.status);
+        assert_eq!(app.tool, Some(Tool::AiSegment), "AI Segment opens its card when the models are missing");
+        assert!(!app.ai_pack_modal, "the card offers the install; the dialog opens from there");
     }
 
     #[test]
@@ -10076,11 +10080,16 @@ mod tests {
         app.ai_status = ai_not_installed();
         let ctx = egui::Context::default();
         scancraft_ui::fonts::install(&ctx);
-        let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(340.0, 2000.0))), ..Default::default() };
-        let out = ctx.run_ui(input, |ui| {
-            ui.set_width(300.0);
-            scancraft_ui::kit::scope(ui, |ui| crate::ui_ai::ai_segment_form(&mut app, ui));
-        });
+        ctx.enable_accesskit();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(340.0, 2000.0));
+        let run = |app: &mut ScanCraftApp, events: Vec<egui::Event>| {
+            let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+            ctx.run_ui(input, |ui| {
+                ui.set_width(300.0);
+                scancraft_ui::kit::scope(ui, |ui| crate::ui_ai::ai_segment_form(app, ui));
+            })
+        };
+        let out = run(&mut app, vec![]);
         let mut texts = Vec::new();
         for clipped in &out.shapes {
             collect_shape_text(&clipped.shape, &mut texts);
@@ -10089,6 +10098,55 @@ mod tests {
         assert!(text.contains("Install AI models…"), "the card offers the install: {text}");
         assert!(text.contains("pick the object to keep with one click"), "and says what the models are for: {text}");
         assert!(text.contains("about 380 MB"), "and what it costs to download: {text}");
+        let update = out.platform_output.accesskit_update.expect("AccessKit is on");
+        let bounds = update
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some("Install AI models…"))
+            .and_then(|(_, n)| n.bounds())
+            .unwrap_or_else(|| panic!("no Install AI models… button: {:?}", update.nodes.iter().filter_map(|(_, n)| n.label()).collect::<Vec<_>>()));
+        let at = egui::pos2(((bounds.x0 + bounds.x1) / 2.0) as f32, ((bounds.y0 + bounds.y1) / 2.0) as f32);
+        run(&mut app, vec![egui::Event::PointerMoved(at), egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() }]);
+        run(&mut app, vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }]);
+        assert!(app.ai_pack_modal, "Install AI models… opens the consent dialog");
+    }
+
+    #[test]
+    fn the_scan_stages_live_ai_mask_offers_installing_the_models() {
+        // The experimental live AI mask on the Scan stage shows the same offer as the Clean tool.
+        // Its section folds by default, so the test opens it with a click first.
+        let mut app = app();
+        app.ai_status = ai_not_installed();
+        let ctx = egui::Context::default();
+        scancraft_ui::fonts::install(&ctx);
+        ctx.enable_accesskit();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(340.0, 900.0));
+        let run = |app: &mut ScanCraftApp, events: Vec<egui::Event>| {
+            let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+            ctx.run_ui(input, |ui| {
+                ui.set_width(300.0);
+                scancraft_ui::kit::scope(ui, |ui| crate::ui_ai::scan_live_ai_controls(app, ui));
+            })
+        };
+        let out = run(&mut app, vec![]);
+        let update = out.platform_output.accesskit_update.expect("AccessKit is on");
+        let bounds = update
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some("AI Mask (Experimental)"))
+            .and_then(|(_, n)| n.bounds())
+            .unwrap_or_else(|| panic!("no AI Mask section: {:?}", update.nodes.iter().filter_map(|(_, n)| n.label()).collect::<Vec<_>>()));
+        let at = egui::pos2(((bounds.x0 + bounds.x1) / 2.0) as f32, ((bounds.y0 + bounds.y1) / 2.0) as f32);
+        run(&mut app, vec![egui::Event::PointerMoved(at), egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() }]);
+        run(&mut app, vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }]);
+        let out = run(&mut app, vec![]);
+        let mut texts = Vec::new();
+        for clipped in &out.shapes {
+            collect_shape_text(&clipped.shape, &mut texts);
+        }
+        let text = texts.join(" | ");
+        assert!(text.contains("Install AI models…"), "the section offers the install: {text}");
+        assert!(text.contains("pick the object to keep with one click"), "and says what the models are for: {text}");
     }
 
     #[test]
