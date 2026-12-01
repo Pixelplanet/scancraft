@@ -2548,7 +2548,7 @@ impl ScanCraftApp {
         if self.busy.is_some() || self.isolate_blocked().is_some() {
             return false;
         }
-        let Some(&target) = self.clean_targets().first() else { return false };
+        let Some(&target) = self.isolate_targets().first() else { return false };
         // A pass is isolated from its own surface (with observation counts), placed.
         let input = match target {
             CleanTarget::Pass(id) => {
@@ -2580,12 +2580,18 @@ impl ScanCraftApp {
         true
     }
 
+    /// What Isolate Object works on: the shown pass, or when the shown passes are not aligned to
+    /// each other (no common frame) the selected one, as in Plane Cut.
+    pub fn isolate_targets(&self) -> Vec<CleanTarget> {
+        self.plane_targets()
+    }
+
     /// Why Isolate Object cannot start: it works on one scan (or the merged model) at a time.
     pub fn isolate_blocked(&self) -> Option<&'static str> {
         if self.object_picking.is_some() {
             return None;
         }
-        match self.clean_targets().len() {
+        match self.isolate_targets().len() {
             0 => Some("Nothing shown: show the pass to isolate"),
             1 => None,
             _ => Some("Show only the pass to isolate (hide the others)"),
@@ -3975,6 +3981,47 @@ mod tests {
             }
         }
         points
+    }
+
+    #[test]
+    fn plane_cut_on_passes_in_different_frames_works_on_the_selected_pass_with_its_own_table() {
+        let mut app = app();
+        let total = table_and_block().len();
+        let tilt = Transform { rotation: glam::Quat::from_rotation_x(0.35), translation: glam::Vec3::new(0.0, 0.0, 30.0), scale: glam::Vec3::ONE };
+        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+        add_fixed_pass(&mut app, 2, table_and_block(), Transform::default());
+        add_fixed_pass(&mut app, 3, table_and_block(), tilt);
+        for p in &mut app.passes {
+            p.meta.alignment = AlignState::Unaligned;
+        }
+        app.settings.plane_isolate = false;
+        assert_eq!(app.clean_targets().len(), 3);
+        app.selection = Some(Node::Pass(3));
+        assert_eq!(app.plane_targets(), vec![CleanTarget::Pass(3)]);
+        assert!(app.plane_scope_note().is_some_and(|n| n.contains("Scan 3")), "{:?}", app.plane_scope_note());
+        app.open_tool(Tool::PlaneCut);
+        finish_job(&mut app);
+        let state = app.plane_cut.as_ref().expect("a plane");
+        assert_eq!(state.shown, vec![CleanTarget::Pass(3)]);
+        assert_ne!(state.source, crate::plane_cut::PlaneSource::Grid, "Scan 3's own table is found");
+        // Placed in one frame, the same passes are cut together.
+        for p in &mut app.passes {
+            p.meta.alignment = AlignState::aligned(AlignMethod::Auto, None);
+        }
+        assert_eq!(app.plane_targets().len(), 3);
+        assert!(app.plane_scope_note().is_none());
+        // Back in different frames: Apply deletes from Scan 3 only.
+        for p in &mut app.passes {
+            p.meta.alignment = AlignState::Unaligned;
+        }
+        app.close_tool();
+        app.open_tool(Tool::PlaneCut);
+        finish_job(&mut app);
+        app.run_tool(Tool::PlaneCut);
+        finish_job(&mut app);
+        assert_eq!(app.passes[0].layer.len(), total, "{}", app.status);
+        assert_eq!(app.passes[1].layer.len(), total);
+        assert!(app.passes[2].layer.len() < total, "the table of Scan 3 is cut: {}", app.status);
     }
 
     #[test]

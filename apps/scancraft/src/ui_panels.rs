@@ -1128,12 +1128,18 @@ fn isolate_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
 fn plane_cut_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     use crate::plane_cut::{OFFSET_LIMIT_MM, TILT_LIMIT_DEG};
     let t = Tokens::get();
-    let input = format!("{} · {} points", app.clean_targets_label(), thousands(app.clean_len()));
+    let scope = app.plane_targets();
+    let scope_points: usize = scope.iter().map(|t| app.target_cloud(*t).map_or(0, |c| c.len())).sum();
+    let scope_names = scope.iter().map(|t| app.target_name(*t)).collect::<Vec<_>>().join(", ");
+    let input = format!("{} · {} points", if scope.len() > 3 { format!("{} passes", scope.len()) } else { scope_names }, thousands(scope_points));
     kit::row(ui, "Input", |ui| kit::value_field(ui, &input, true));
+    if let Some(note) = app.plane_scope_note() {
+        kit::status_line(ui, &note, t.warning);
+    }
     let busy = app.busy.is_some();
     let Some(state) = app.plane_cut.as_ref() else {
         ui.add_space(t.space_4);
-        let text = if busy || app.clean_len() > 0 { "Finding the table…" } else { "Nothing shown: show the passes to work on" };
+        let text = if busy || scope_points > 0 { "Finding the table…" } else { "Nothing shown: show the passes to work on" };
         kit::status_line(ui, text, t.text_dim);
         return;
     };

@@ -17,7 +17,7 @@ use scancraft_fusion::{find_table, footprint_centre, KnownTable, SegmentConfig, 
 
 use crate::app::{ScanCraftApp, Tone};
 use crate::isolation;
-use crate::model::{thousands, CleanTarget, JobResult, Tool};
+use crate::model::{thousands, CleanTarget, JobResult, Node, Tool};
 use crate::project::{self, PassSource};
 
 /// Points the table search and the live counts look at (a stride sample of the shown points).
@@ -501,7 +501,7 @@ impl ScanCraftApp {
     /// With the card already open (the shown passes changed) the job runs again and the card
     /// keeps its plane until it is done.
     pub(crate) fn start_plane_cut(&mut self) -> bool {
-        let shown = self.clean_targets();
+        let shown = self.plane_targets();
         if self.plane_cut.as_ref().is_some_and(|s| s.shown == shown) {
             return true;
         }
@@ -515,6 +515,40 @@ impl ScanCraftApp {
         true
     }
 
+    /// What Plane Cut works on. Passes in one frame (all placed, or just one shown) are cut
+    /// together against one plane. Passes that are not aligned to each other (each in its own
+    /// frame, e.g. freshly imported scans) have no common table, so the tool works on one of
+    /// them: the selected pass when it is shown, else the first shown.
+    pub fn plane_targets(&self) -> Vec<CleanTarget> {
+        let shown = self.clean_targets();
+        if shown.len() <= 1 || self.shown_in_one_frame(&shown) {
+            return shown;
+        }
+        let selected = match self.selection {
+            Some(Node::Pass(id)) | Some(Node::Frame(id, _)) => Some(CleanTarget::Pass(id)),
+            _ => None,
+        };
+        selected.filter(|t| shown.contains(t)).or_else(|| shown.first().copied()).into_iter().collect()
+    }
+
+    /// Whether the shown targets are all in the project frame (the merged model always is).
+    fn shown_in_one_frame(&self, shown: &[CleanTarget]) -> bool {
+        shown.iter().all(|t| match t {
+            CleanTarget::Merged => true,
+            CleanTarget::Pass(id) => self.passes.iter().find(|p| p.id == *id).is_none_or(|p| p.meta.alignment.is_placed()),
+        })
+    }
+
+    /// The card's line when Plane Cut works on fewer passes than are shown: which one and why.
+    pub fn plane_scope_note(&self) -> Option<String> {
+        let shown = self.clean_targets();
+        let scope = self.plane_targets();
+        (scope.len() < shown.len()).then(|| {
+            let name = scope.first().map(|t| self.target_name(*t)).unwrap_or_default();
+            format!("Plane Cut works on {name}, the selected pass: the shown passes are not aligned to each other, so they have no common table. Select another pass to cut it.")
+        })
+    }
+
     /// While Plane Cut is open: when the shown passes change (a pass shown, hidden or added), the
     /// table is looked for again on what is shown now, so the plane, the count and the "different
     /// tables" warning are about the points Apply cuts. Called every frame.
@@ -522,7 +556,7 @@ impl ScanCraftApp {
         if self.tool != Some(Tool::PlaneCut) || self.busy.is_some() {
             return;
         }
-        let shown = self.clean_targets();
+        let shown = self.plane_targets();
         if !shown.is_empty() && self.plane_cut_started.as_ref() != Some(&shown) {
             self.start_plane_cut();
         }
@@ -559,7 +593,7 @@ impl ScanCraftApp {
         if self.busy.is_some() {
             return;
         }
-        if self.clean_targets().is_empty() {
+        if self.plane_targets().is_empty() {
             self.say(Tone::Warning, "Nothing shown: show the passes to work on");
             return;
         }
@@ -603,7 +637,7 @@ impl ScanCraftApp {
     /// setting): a few ms per million points.
     pub fn refresh_plane_count(&mut self) {
         let margin = self.settings.plane_margin_mm;
-        let shown = self.clean_targets();
+        let shown = self.plane_targets();
         let Some(state) = self.plane_cut.as_ref() else { return };
         if state.exact(margin, &shown).is_some() {
             return;
@@ -623,7 +657,7 @@ impl ScanCraftApp {
     pub fn plane_counts(&self) -> Option<(usize, usize, bool)> {
         let s = self.plane_cut.as_ref()?;
         let margin = self.settings.plane_margin_mm;
-        match s.exact(margin, &self.clean_targets()).filter(|_| s.drag.is_none()) {
+        match s.exact(margin, &self.plane_targets()).filter(|_| s.drag.is_none()) {
             Some((r, t)) => Some((r, t, false)),
             None => {
                 let (r, t) = s.estimate(margin);
@@ -634,7 +668,7 @@ impl ScanCraftApp {
 
     /// Why Apply cannot run now (the card's footer), `None` when it can.
     pub fn plane_apply_blocked(&self) -> Option<&'static str> {
-        let shown = self.clean_targets();
+        let shown = self.plane_targets();
         if shown.is_empty() {
             return Some("Nothing shown: show the passes to work on");
         }
@@ -666,7 +700,7 @@ impl ScanCraftApp {
     /// Then, with `isolate`, Isolate Object on each cut target: among the pieces on the table
     /// when the cut left one, else as on import.
     fn spawn_plane_cut(&mut self, plane: Option<CutPlane>, margin: f32, isolate: bool) {
-        let targets = self.clean_targets();
+        let targets = self.plane_targets();
         if targets.is_empty() {
             self.say(Tone::Warning, "Nothing shown to clean: show the passes to work on");
             return;
@@ -839,7 +873,7 @@ impl ScanCraftApp {
     /// The toast's Choose Object: undoes the isolation and opens Isolate Object on the cut pass,
     /// so a click picks another piece. Only with just that pass shown (else nothing is undone).
     pub(crate) fn choose_object_after_cut(&mut self, target: CleanTarget) {
-        if self.clean_targets() != vec![target] {
+        if self.plane_targets() != vec![target] {
             self.say(Tone::Warning, "Show only the cut pass to choose its object");
             return;
         }
