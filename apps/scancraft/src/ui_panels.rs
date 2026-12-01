@@ -595,10 +595,9 @@ pub fn properties(app: &mut ScanCraftApp, ctx: &egui::Context, bounds: Rect) -> 
             let decision = tool.is_none() && app.stage == Stage::Align && (app.poses_preview.is_some() || app.align_preview.is_some() || app.orient_preview.is_some());
             let scan_footer = tool.is_none() && frame.is_none() && app.stage == Stage::Scan;
             let footer_h = if tool.is_some() || decision || scan_footer { t.form_footer_height } else { 0.0 };
-            // With a footer the body takes exactly the room left, so the footer and the last line
-            // of a long form (Plane Cut's note at a small window) stay inside the card and the
-            // body scrolls; without one, a short card still shrinks to its content.
-            egui::ScrollArea::vertical().auto_shrink([false, footer_h == 0.0]).max_height((max_h - t.form_header_height - footer_h - 2.0).max(40.0)).show(ui, |ui| {
+            // A short card shrinks to its content (footer and all); a body taller than the room
+            // left scrolls, which keeps the footer and the card's edge in the window.
+            egui::ScrollArea::vertical().auto_shrink([false, true]).max_height((max_h - t.form_header_height - footer_h - 2.0).max(40.0)).show(ui, |ui| {
                 egui::Frame::NONE.inner_margin(Margin { left: 12, right: 12, top: 8, bottom: 10 }).show(ui, |ui| {
                     kit::scope(ui, |ui| match (tool, frame) {
                         (Some(tool), _) => tool_body(app, ui, tool),
@@ -631,7 +630,6 @@ pub fn properties(app: &mut ScanCraftApp, ctx: &egui::Context, bounds: Rect) -> 
                         Tool::ConnectIp => "Connect",
                         Tool::Export(_) => "Export",
                         Tool::PointPairs(_) => "Align",
-                        Tool::SaveProject => "Save",
                         Tool::AiSegment => "Keep object",
                         _ => "Apply",
                     };

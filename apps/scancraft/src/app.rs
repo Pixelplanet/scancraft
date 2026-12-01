@@ -10105,4 +10105,32 @@ mod tests {
         let line = texts.iter().find(|t| t.contains("from Pass 1") && t.contains("RMS")).unwrap_or_else(|| panic!("the pass line: {texts:?}"));
         assert!(line.contains("composed via Pass 1 → Pass 2 → Pass 3"), "a composed fit is not listed as a measured one: {line}");
     }
+
+    #[test]
+    fn a_short_tool_card_keeps_its_height_and_a_long_one_scrolls_in_the_window() {
+        let mut app = app();
+        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+        let ctx = egui::Context::default();
+        scancraft_ui::fonts::install(&ctx);
+        // The card as drawn on screen; egui knows an Area's size only from the next frame.
+        let card = |app: &mut ScanCraftApp, ctx: &egui::Context, height: f32| {
+            let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, height));
+            let cell = std::cell::Cell::new(egui::Rect::NOTHING);
+            for _ in 0..2 {
+                let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), ..Default::default() }, |_ui| {
+                    cell.set(crate::ui_panels::properties(app, ctx, bounds));
+                });
+            }
+            cell.get()
+        };
+        // A short card with a footer shrinks to its content: the window is not filled with
+        // blank space and a footer at its bottom.
+        app.open_tool(Tool::Outliers);
+        let short = card(&mut app, &ctx, 1000.0);
+        assert!(short.height() > 100.0 && short.height() < 600.0, "a short tool card keeps its height: {short:?}");
+        // A long card in a low window fills it and scrolls its body; the footer stays in it.
+        app.open_tool(Tool::Crop);
+        let long = card(&mut app, &ctx, 360.0);
+        assert!(long.height() <= 360.5 && long.height() > 300.0, "a long card fills the window: {long:?}");
+    }
 }
