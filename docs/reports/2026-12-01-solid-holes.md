@@ -97,11 +97,12 @@ completion at the sheet's coverage end changed nothing (table above).
 
 1. **Carry a kept bore through the wall with synthetic wall points.** In `holes_at`, for a kept
    bore, emit points on the bore's cylinder (radius r + 0.3 mm, 0.5 mm apart, normals pointing at
-   the axis) from the sheet to `bore_wall_mm` behind it, and let the solve follow them. I implemented
-   this behind a new `HoleConfig::bore_wall_mm` (0 = off) and measured that with the *current*
-   acceptance rule nothing changes (the only bore candidate is rejected by `both_faces_round`, so
-   the branch never runs); enabling the plain `through_bore` acceptance as well is what would need
-   a new guard, because that acceptance is the one that creates tunnels from one-sided data gaps.
+   the axis) from the sheet to `bore_wall_mm` behind it, and let the solve follow them. I tried
+   this locally, behind a new `HoleConfig::bore_wall_mm` (0 = off); it is **not committed** in this
+   branch. With the *current* acceptance rule nothing changes (the only bore candidate is rejected
+   by `both_faces_round`, so the branch never runs); enabling the plain `through_bore` acceptance
+   as well is what would need a new guard, because that acceptance is the one that creates tunnels
+   from one-sided data gaps.
    A candidate guard: the sheet's own cut face (a tab's edge, `edge_pts` with normals across the
    sheet) within ~1.5 bore diameters of the opening, which the bracket hole has (25 across-facing
    points at 1.2–5.8 mm) and a sticker gap in a wide sheet does not. Test both the synthetic
@@ -119,15 +120,26 @@ completion at the sheet's coverage end changed nothing (table above).
 
 * `SolidReport` input dump for replay (`SCANCRAFT_SOLID_DUMP`, `solid.rs::dump_solid_input`):
   writes `input.ply` + `markers.csv` in `solid_ply`'s format. Diagnostic only, no behaviour change;
-  it turns a 4-minute app run into a 70-second replay of the exact same input.
+  it turns a 4-minute app run into a 70-second replay of the exact same input. The `input.ply` also
+  carries a `scan` uchar property, so every scan id survives the replay (the colour table alone
+  only knew ids 1–4), and a marker with `scan: None` is written as an empty `scan` field, which
+  `solid_ply` reads back as `None` rather than as scan 0. A dump that cannot be written (bad path,
+  full disk) is reported on stderr and does not stop Make Solid.
 * `examples/solid_probe.rs`: the free radius of an opening in a solid, through the mesh (the
-  repository had no tool for this: see `docs/reports/2026-11-30-fix-solid-tilt-2.md` §128). On the
-  baseline solid, the bore region above gives crossings at −0.79 and −4.10 mm along the axis and a
-  free radius of **0.00 mm**:
+  repository had no tool for this: see `docs/reports/2026-11-30-fix-solid-tilt-2.md` §2, last
+  bullet). On the baseline solid, the bore region above gives crossings at −0.79 and −4.10 mm
+  along the axis and a free radius of **0.00 mm**:
 
   ```text
   cargo run --release -p scancraft-mesh --example solid_probe -- solid.ply "39.5,29.7,521.4,0.32,0.48,0.65"
   ```
+
+  The ±`BLOCK` rule counts any triangle crossing the ray's line within 3 mm of the point, so a
+  neighbouring wall or the far face of a thin part can make an open hole read 0.00 mm, and a plate
+  thicker than `BLOCK` can read free over its own material (the surface the point sits on is
+  excluded). `--selftest` runs the same probe on an in-memory 2 mm washer with a 2 mm through-hole
+  and checks the positive and negative controls: the hole reads 1.75 mm free (the 64-gon inradius,
+  0.25 mm steps), solid plate reads 0.00 mm.
 * This report. No change to hole filling, completion or the solve: the measurements above say any
   of them would be a guess, and the brief asks for a change only if it is clearly better on the
   real scans.
@@ -145,3 +157,49 @@ completion at the sheet's coverage end changed nothing (table above).
   elsewhere, the cause could be a filler patch instead; the tooling added here (input dump +
   `solid_probe`) makes locating them a matter of one free-radius probe per candidate.
 * No window was opened (no display in the sandbox).
+
+## Review fixes (run 2)
+
+A code review of this branch found no high-severity problems and five low ones. All five were
+checked against the code; all held and are fixed. Nothing here changes the mesher.
+
+1. **`dump_solid_input` unwrapped I/O errors** (`solid.rs`). With `SCANCRAFT_SOLID_DUMP` set to an
+   unwritable path or on a full disk, Make Solid panicked and the user lost the result for a
+   diagnostic. It now returns `io::Result<()>` (including an explicit `flush()`), and `build_solid`
+   prints the error to stderr and carries on.
+2. **A scanless marker replayed as scan 0** (`markers.csv`). `k.scan.map_or(0, ..)` wrote `S0` for
+   `scan: None`, which `solid_ply::read_markers` reads back as `Some(0)`. The dump now writes an
+   empty field for `None` (the reader already maps empty to `None`).
+3. **Scan ids beyond the colour table were lost** (`col` wrote black for ids outside 1–4, which
+   `solid_ply` reads as scan 0). `input.ply` now carries an extra `property uchar scan`, and
+   `solid_ply::read_ply` uses it when present, so every `u8` id round-trips. The colour table is
+   only a fallback for hand-made PLYs; its 1–3 limit is documented. `solid_ply` prints the count of
+   each scan id present, not just the first four.
+4. **The report described uncommitted code** ("implemented this behind a new
+   `HoleConfig::bore_wall_mm`"). That experiment was tried locally and is not in the branch; the
+   text now says so. The `§128` reference was a line number; it is now `§2, last bullet` of the
+   2026-11-30 report.
+5. **`solid_probe` had no positive control.** The ±`BLOCK` rule can block an open hole next to
+   geometry, so its 0.00 mm figures needed a known-open case. `--selftest` now builds a 2 mm-thick
+   washer with a 2 mm through-hole in memory and checks the hole reads 1.75 mm free (the 64-gon
+   inradius at 0.25 mm steps) while solid plate reads 0.00 mm. The module comment and "Changes in
+   this branch" above now spell out the ±`BLOCK` caveat.
+
+New test: `solid::tests::solid_input_dump_keeps_scan_ids_and_scanless_markers` (findings 2 and 3;
+it asserts the empty scan field, the `scan` property, the byte values in `input.ply`, and that an
+unwritable target is an `Err`, not a panic).
+
+Re-verified on the real scans after the fixes: the e2e writes the dump, and replaying it gives
+`per scan {1: 292742, 2: 184632, 3: 335321}`, 1 311 901 vertices, 2 623 838 triangles, genus 10,
+watertight — identical to the app's own run (`solid_report.json`: genus 10, 1 component, wall
+3.018 mm). `cargo test --release -p scancraft-mesh --lib`: 144 passed, 0 failed, 3 ignored.
+
+Self-check output (`cargo run --release -p scancraft-mesh --example solid_probe -- --selftest`):
+
+```text
+selftest: 2.00 mm thick washer with a 2.00 mm through-hole, 512 triangles
+  axis crossings: []
+  free radius through the hole: 1.75 mm
+  free radius over solid plate: 0.00 mm
+  PASS
+```
