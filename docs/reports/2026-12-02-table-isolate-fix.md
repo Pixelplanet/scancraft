@@ -21,11 +21,12 @@ the object's foot, so table residue, a cable, a curled edge or floating clutter 
 Now the gap is decided at the link, not at the fragment:
 
 - a link within `cut_join_gap_mm` always joins (as before);
-- a link within `join_gap_mm` joins only when **both** points of that closest pair stand above
-  the cut band (`margin + RESTING_MM`);
+- a link within `join_gap_mm` joins only when **both** the fragment point and its nearest chosen
+  point stand above the cut band (`margin + RESTING_MM`);
 - if any part of the fragment that comes within `join_gap_mm` of the chosen points is at or
   below the band (`reaches_down`), the fragment never gets the wide gap, however high the rest
-  of it stands.
+  of it stands. A high fragment point whose nearest chosen point is down at the object's foot
+  gets no wide link either, since that pair does not count as an above-band pair.
 
 This is the review's "near unless both points are above `margin + band`, or accept a far link
 only when the closest pair is above the band", with the extra `reaches_down` guard so a
