@@ -6,7 +6,7 @@ use scancraft_ui::kit::{self, Button, Mark, Row, Surface};
 use scancraft_ui::Tokens;
 
 use crate::alignment::{self, EdgeKind};
-use crate::app::{Capture, Proposal, ScanCraftApp, Tone};
+use crate::app::{Capture, Proposal, ScanCraftApp};
 use crate::project::{AlignState, PassStart};
 use crate::scan_modes::{self, OptionState};
 use crate::file_picker::PickPurpose;
@@ -819,6 +819,11 @@ fn tool_body(app: &mut ScanCraftApp, ui: &mut egui::Ui, tool: Tool) {
             let (markers, exact) = app.solid_marker_count();
             let s = &mut app.settings;
             kit::row(ui, "Input", |ui| kit::value_field(ui, &input, true));
+            kit::note_with_tip(
+                ui,
+                "Make Solid uses the placed passes as separate scans and corrects offsets between them; the merged model feeds Reconstruct and Export.",
+                "Each placed pass keeps its own density and trust (merge weight), so Make Solid can take the best scan of every surface. The merged model is one fused cloud of the same passes: Reconstruct and Export work from it, Make Solid does not.",
+            );
             if !placed.is_empty() {
                 let order = if weights_differ { "the higher merge weight wins where passes overlap" } else { "equal merge weights: overlapping passes are averaged" };
                 kit::note_with_tip(ui, &format!("Each pass is a scan of its own: {order}."), "Set a pass's merge weight in its Selected Pass panel. The solid keeps one layer per surface, from the most trusted pass covering it.");
@@ -1221,8 +1226,11 @@ fn path_field(app: &mut ScanCraftApp, ui: &mut egui::Ui, purpose: PickPurpose) {
             PickPurpose::ExportFile => &mut app.settings.export_path,
             _ => &mut app.settings.project_path,
         };
-        // The button is already placed: what is left of the row is the text box's.
-        let edited = ui.add(egui::TextEdit::singleline(text).desired_width(ui.available_width().max(40.0))).changed();
+        // The button is already placed: what is left of the row is the text box's, in full
+        // (a long file name is not cut by a narrower default field).
+        let width = ui.available_width().max(40.0);
+        let height = Tokens::get().control_height;
+        let edited = ui.add_sized(vec2(width, height), egui::TextEdit::singleline(text)).changed();
         if edited && purpose == PickPurpose::ExportFile {
             app.settings.export_path_chosen = true;
         }
@@ -1572,6 +1580,10 @@ pub(crate) fn poses_preview_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     match &preview.proposal {
         Proposal::AlignAll(o) => {
             kit::section_heading(ui, "Align All");
+            let reference = o.placements.iter().find(|p| p.reference).map(|p| pass_name(app, p.id));
+            kit::row_with_response(ui, "Reference", |ui| kit::value_text(ui, &dash(reference), false)).1.on_hover_text(
+                "The pass the other placements are relative to; it does not move. Make Reference in a pass's context menu changes it.",
+            );
             let note = if o.moved().next().is_none() {
                 "Every pass was aligned against every other; none could be placed."
             } else {
@@ -1805,7 +1817,9 @@ fn align_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     let placed = app.passes.iter().filter(|p| p.meta.alignment.is_placed()).count();
     let unaligned: Vec<String> = app.passes.iter().filter(|p| p.meta.alignment == AlignState::Unaligned).map(|p| p.name.clone()).collect();
     let reference = app.reference_pass().and_then(|id| app.passes.iter().find(|p| p.id == id)).map(|p| p.name.clone());
-    kit::row(ui, "Reference", |ui| kit::value_text(ui, &dash(reference), false));
+    kit::row_with_response(ui, "Reference", |ui| kit::value_text(ui, &dash(reference), false)).1.on_hover_text(
+        "The pass that defines the project frame: the other passes are placed relative to it. Make Reference in a pass's context menu changes it.",
+    );
     kit::row(ui, "Aligned", |ui| kit::value_text(ui, &format!("{placed} of {}", app.passes.len()), false));
     if !unaligned.is_empty() {
         kit::row(ui, "To align", |ui| kit::value_text(ui, &unaligned.join(", "), false));
@@ -1879,6 +1893,36 @@ fn clean_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
         "Tools work on each shown pass separately; hidden passes are left alone.",
         "Hide the others (eye in the browser) to work on one pass. Isolate Object needs exactly one shown pass and keeps the object, dropping the table, marker blocks and loose fragments. Clean each pass, then align them.",
     );
+    // The automatic object choice is previewed (red points Merge leaves out): make it this
+    // pass's object, or keep the whole pass, instead of leaving only the preview to read.
+    if let Some(id) = app.auto_isolation_pass() {
+        let name = app.pass_name(id);
+        ui.add_space(t.space_6);
+        kit::section_heading(ui, "Object");
+        kit::row(ui, "Pass", |ui| kit::value_text(ui, &name, false));
+        kit::note(ui, "Merge uses the automatic choice if nothing is pressed.");
+        let why = app.edit_blocked();
+        let mut accept = false;
+        let mut keep = false;
+        if kit::wide_button(ui, "Accept", Button::Primary, why.is_none())
+            .on_hover_text(why.unwrap_or("Make the automatic choice this pass's object: Merge takes exactly the points kept"))
+            .clicked()
+        {
+            accept = true;
+        }
+        if kit::wide_button(ui, "Keep Whole Pass", Button::Normal, why.is_none())
+            .on_hover_text(why.unwrap_or("The pass holds only the object: Merge takes every point"))
+            .clicked()
+        {
+            keep = true;
+        }
+        if accept {
+            app.accept_auto_isolation(id);
+        }
+        if keep {
+            app.keep_whole_pass(id);
+        }
+    }
 }
 
 /// Make Solid's offset summary, one short line per item with the full reason in a tooltip (the
@@ -1923,7 +1967,6 @@ fn selection_section(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
         Node::Merged => "Merged model",
         Node::Mesh => return,
     };
-    let mut delete = None;
     let mut continue_pass = None;
     let mut weight_change = None;
     let mut include_change = None;
@@ -1942,7 +1985,6 @@ fn selection_section(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
             let b = p.layer.cloud.bbox;
             let size = if b.is_empty() { "—".to_string() } else { let e = b.max - b.min; format!("{:.0} × {:.0} × {:.0} mm", e.x, e.y, e.z) };
             let precise = if b.is_empty() { size.clone() } else { let e = b.max - b.min; format!("{:.3} × {:.3} × {:.3}", e.x, e.y, e.z) };
-            let recording = app.active_pass == Some(id);
             if let Some(surface) = &p.surface {
                 let tiny = crate::imports::largest_extent(surface) < crate::imports::METRES_MAX_EXTENT;
                 kit::row(ui, "Size", |ui| kit::value_text(ui, if tiny { &precise } else { &size }, false));
@@ -2026,11 +2068,7 @@ fn selection_section(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                     continue_pass = Some(id);
                 }
             }
-            ui.add_space(Tokens::get().space_8);
-            let why = if recording { Some("Stop the capture first") } else { app.edit_blocked() };
-            if kit::wide_button(ui, "Delete Pass", Button::Danger, why.is_none()).on_hover_text(why.unwrap_or("")).clicked() {
-                delete = Some(id);
-            }
+            // Deleting a pass is in its context menu in the browser, where passes are managed.
         }
         Node::Merged => {
             let Some(m) = &app.merged else { return };
@@ -2062,12 +2100,6 @@ fn selection_section(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     if let Some(id) = continue_pass {
         app.stage = Stage::Scan;
         app.continue_scan(id);
-    }
-    if let Some(id) = delete {
-        app.delete_pass(id);
-        if app.tone != Tone::Error {
-            app.selection = None;
-        }
     }
 }
 

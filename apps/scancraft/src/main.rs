@@ -194,6 +194,7 @@ impl eframe::App for ScanCraft {
             self.app.take_handover(h);
         }
         self.app.poll_picker();
+        self.app.try_open_save_as(&ctx);
         self.app.poll_jobs();
         self.app.poll_device_events();
         self.app.poll_updates(&ctx);

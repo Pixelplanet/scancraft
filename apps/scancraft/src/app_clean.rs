@@ -10,7 +10,7 @@ use scancraft_driver::LightSource;
 
 use crate::app::{Capture, ScanCraftApp, Tone};
 use crate::isolation;
-use crate::model::{CleanTarget, JobResult, Stage, Tool};
+use crate::model::{CleanTarget, JobResult, Node, Stage, Tool};
 use crate::removal::{self, Input, Proposal, Source, Spec};
 
 /// Light sources that draw laser lines (their passes can carry strays behind the surface).
@@ -210,14 +210,21 @@ impl ScanCraftApp {
     /// Apply for a proposal tool: puts in place exactly what the preview shows (computing it in
     /// the job when it is not in yet), as one undo step.
     pub(crate) fn apply_proposal(&mut self, spec: Spec) {
+        self.apply_proposal_inner(spec, None, spec.decides_object());
+    }
+
+    /// [`apply_proposal`] for one target (`only`) and whether the result decides the object.
+    fn apply_proposal_inner(&mut self, spec: Spec, only: Option<CleanTarget>, decides_object: bool) {
         if self.clean_targets().is_empty() {
             self.say(Tone::Warning, "Nothing shown to clean: show the passes to work on");
             return;
         }
         let current = self.current_proposal(&spec);
-        let inputs = if current.is_some() { Vec::new() } else { self.proposal_inputs(&spec) };
+        let mut inputs = if current.is_some() { Vec::new() } else { self.proposal_inputs(&spec) };
+        if let Some(t) = only {
+            inputs.retain(|i| i.target == t);
+        }
         let (label, undo_label, _) = spec.labels();
-        let decides_object = spec.decides_object();
         self.spawn_undoable(label, undo_label, move || {
             let proposal = match current {
                 Some(p) => p,
@@ -226,11 +233,52 @@ impl ScanCraftApp {
                     Err(e) => return JobResult::Failed(e),
                 },
             };
-            match removal::apply_result(&proposal) {
+            match removal::apply_result_for(&proposal, only) {
                 Ok((passes, merged, message)) => JobResult::Cleaned { passes, merged, message, decides_object },
                 Err(why) => JobResult::NoChange(why),
             }
         });
+    }
+
+    /// The pass whose automatic object choice Clean is showing and that has no object set yet:
+    /// the selected pass when it is one of them, else the first. `None` while no automatic
+    /// isolation preview is shown (another Clean tool is open, or there is nothing to isolate).
+    pub fn auto_isolation_pass(&self) -> Option<u32> {
+        let preview = self.shown_proposal().filter(|p| p.spec == Spec::AutoIsolation)?;
+        let candidates: Vec<u32> = self.passes.iter().filter(|p| p.layer.visible && p.layer.len() > 0 && !p.meta.object_set).map(|p| p.id).collect();
+        let id = match self.selection {
+            Some(Node::Pass(id)) if candidates.contains(&id) => id,
+            _ => *candidates.first()?,
+        };
+        preview.part(CleanTarget::Pass(id)).map(|_| id)
+    }
+
+    /// Accept: the automatic object choice shown for `id` becomes the pass's object. What the
+    /// preview leaves out is deleted, and the pass counts as set (`PassMeta::object_set`), so
+    /// Merge, Align and Make Solid take it as it is from now on. One undo step.
+    pub fn accept_auto_isolation(&mut self, id: u32) {
+        if let Some(why) = self.edit_blocked() {
+            self.say(Tone::Warning, why);
+            return;
+        }
+        let Some(p) = self.passes.iter().find(|p| p.id == id && !p.meta.object_set) else { return };
+        let name = p.name.clone();
+        // When the automatic choice keeps every point there is nothing to delete: only record it.
+        let removes = self
+            .shown_proposal()
+            .filter(|p| p.spec == Spec::AutoIsolation)
+            .and_then(|p| p.part(CleanTarget::Pass(id)))
+            .is_some_and(|part| part.changes());
+        if !removes {
+            self.record_step("Accept Object");
+            self.mark_object_set(&[id]);
+            // Setting the object is a project change (it is saved with the pass): the close and
+            // quit questions must be able to ask about it.
+            let _ = self.generation();
+            self.say(Tone::Success, format!("{name}: object accepted · Merge takes the whole pass as it is"));
+            return;
+        }
+        self.apply_proposal_inner(Spec::AutoIsolation, Some(CleanTarget::Pass(id)), true);
     }
 
     /// The shown passes whose automatic isolation is not sure (it leaves points out, or keeps the

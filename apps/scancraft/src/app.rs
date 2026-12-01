@@ -590,6 +590,9 @@ pub struct ScanCraftApp {
     pub close_prompt: Option<ClosePrompt>,
     /// Close the active tab once the save that was started for it succeeds.
     pending_close: bool,
+    /// A never-saved project has to be saved before a close or quit: the Save As… file dialog
+    /// (`PickPurpose::SaveProjectAs`) has to be opened for it (see `try_open_save_as`).
+    awaiting_save_as: bool,
     /// The user chose to quit without saving: the next close request goes through.
     pub quit_confirmed: bool,
     /// Save All on quit: the tabs still to save, in order; quits when the last save worked.
@@ -807,6 +810,7 @@ impl ScanCraftApp {
             active_tab: 0,
             close_prompt: None,
             pending_close: false,
+            awaiting_save_as: false,
             quit_confirmed: false,
             save_all_queue: None,
             close_window: false,
@@ -902,7 +906,7 @@ impl ScanCraftApp {
         app
     }
 
-    fn generation(&mut self) -> u64 {
+    pub(crate) fn generation(&mut self) -> u64 {
         self.next_generation += 1;
         self.next_generation
     }
@@ -1018,6 +1022,10 @@ impl ScanCraftApp {
         if matches!(self.selection, Some(Node::Mesh)) {
             self.selection = None;
         }
+        // The only shown layer is gone (or the caller cleared the merged model itself before
+        // asking, as Reset Alignment, Accept Align All / Refine All, Accept Align Pass and Scale
+        // do): show the merged model if it remains, else the passes. A visible layer is left be.
+        self.reveal_something(false);
         if dropped.is_empty() {
             return false;
         }
@@ -2147,18 +2155,30 @@ impl ScanCraftApp {
     /// After a restore: when nothing is shown any more (undoing a mesh hid the merged model and
     /// the passes when the mesh appeared), the merged model comes back, or the passes without one.
     fn show_something(&mut self) {
+        self.reveal_something(true);
+    }
+
+    /// When nothing is visible any more — a step dropped the mesh or the merged model that was
+    /// the only thing shown, or a pass was deleted — the merged model comes back (if it remains),
+    /// or else the passes. `remember_for_undo`: what was revealed this way (an undo), to hide it
+    /// again when a later redo brings the mesh back; a plain step reveals without remembering.
+    pub(crate) fn reveal_something(&mut self, remember_for_undo: bool) {
         let shown = self.mesh.as_ref().is_some_and(|m| m.visible) || self.merged.as_ref().is_some_and(|m| m.layer.visible) || self.passes.iter().any(|p| p.layer.visible);
+        // What an earlier reveal showed is hidden again only when a redo brings the mesh back;
+        // from then on this call's answer (or nothing) stands.
         self.revealed_by_undo = (false, Vec::new());
         if shown {
             return;
         }
         if let Some(m) = &mut self.merged {
             m.layer.visible = true;
-            self.revealed_by_undo.0 = true;
+            self.revealed_by_undo.0 = remember_for_undo;
         } else {
             for p in &mut self.passes {
                 p.layer.visible = true;
-                self.revealed_by_undo.1.push(p.id);
+                if remember_for_undo {
+                    self.revealed_by_undo.1.push(p.id);
+                }
             }
         }
     }
@@ -2311,9 +2331,15 @@ impl ScanCraftApp {
     }
 
     /// Moves to the state after `done` actions of the timeline (0 = before the first one kept).
+    /// The camera frames what is visible afterwards: a step can sit at a very different place in
+    /// the project, and the old view would land on nothing.
     pub fn jump_to_step(&mut self, done: usize) {
-        let delta = done as isize - self.history.done_count() as isize;
+        let before = self.history.done_count();
+        let delta = done as isize - before as isize;
         self.jump_history(delta);
+        if delta != 0 && self.history.done_count() != before {
+            self.fit_view();
+        }
     }
 
     /// Undoes (negative) or redoes (positive) `steps` actions in one go.
@@ -2364,6 +2390,8 @@ impl ScanCraftApp {
             self.selection = None;
         }
         self.say(Tone::Normal, format!("Deleted {name}"));
+        // The deleted pass may have been the only layer shown.
+        self.reveal_something(false);
     }
 
     pub fn discard_mesh(&mut self) {
@@ -2377,6 +2405,8 @@ impl ScanCraftApp {
             self.selection = None;
         }
         self.say(Tone::Normal, "Deleted the mesh");
+        // The mesh may have been the only layer shown (it hides the passes when it appears).
+        self.reveal_something(false);
     }
 
     pub fn clear_session(&mut self) {
@@ -3305,6 +3335,13 @@ impl ScanCraftApp {
             P::ImportScans => self.settings.import_path.clone(),
             P::AddProjects | P::AddProjectFolders => self.settings.add_project_path.clone(),
             P::OpenProject | P::OpenProjectFolder | P::SaveFolder | P::SaveBundle => self.settings.project_path.clone(),
+            // A never-saved project: propose its name as one bundle file.
+            P::SaveProjectAs => {
+                let name = format!("{}.{}", self.project.name, scancraft_io::project::BUNDLE_EXTENSION);
+                let dir = std::path::Path::new(self.settings.project_path.trim().trim_matches('"'));
+                let dir = if dir.is_dir() { dir } else { dir.parent().unwrap_or(dir) };
+                dir.join(name).display().to_string()
+            }
             P::WorkRoot => self.prefs.work_root().display().to_string(),
             P::AiPackFolder => crate::ai_pack::effective_models_dir().parent().map(|d| d.display().to_string()).unwrap_or_default(),
             P::ExportFile => {
@@ -3314,11 +3351,32 @@ impl ScanCraftApp {
         self.picker.open(ctx, purpose, &hint);
     }
 
+    /// Opens the Save As… dialog a close or quit question asked for, once no other dialog is in
+    /// the way. Called every frame: a save that ends in the job queue (`save_next_for_quit`) only
+    /// sets the wish, since it has no window to ask from.
+    pub fn try_open_save_as(&mut self, ctx: &egui::Context) {
+        if self.awaiting_save_as && !self.picker.is_open() {
+            self.pick(ctx, crate::file_picker::PickPurpose::SaveProjectAs);
+        }
+    }
+
     /// Acts on a dialog that has just closed: imports, opens, or fills in the chosen path.
     pub fn poll_picker(&mut self) {
         use crate::file_picker::PickPurpose as P;
         let Some(picked) = self.picker.poll() else { return };
-        let Some(first) = picked.paths.first().cloned() else { return };
+        let Some(first) = picked.paths.first().cloned() else {
+            // A Save As… for a close or quit was cancelled: nothing is saved, and the close or
+            // quit it was for does not happen.
+            if picked.purpose == P::SaveProjectAs {
+                self.awaiting_save_as = false;
+                self.pending_close = false;
+                if self.save_all_queue.take().is_some() {
+                    self.quit_confirmed = false;
+                }
+                self.say(Tone::Normal, "Not saved");
+            }
+            return;
+        };
         match picked.purpose {
             P::ImportScans => {
                 self.settings.import_path = first.display().to_string();
@@ -3346,10 +3404,27 @@ impl ScanCraftApp {
                 }
             }
             P::SaveFolder => self.settings.project_path = first.display().to_string(),
-            P::SaveBundle => {
+            P::SaveBundle | P::SaveProjectAs => {
+                // An answer to a close or quit question that no longer stands (another tab was
+                // shown, or the close was cancelled meanwhile): it is not a Save As from a card.
+                if picked.purpose == P::SaveProjectAs && !self.awaiting_save_as {
+                    return;
+                }
                 let ext = scancraft_io::project::BUNDLE_EXTENSION;
                 let path = if scancraft_io::project::has_extension(&first, ext) { first } else { std::path::PathBuf::from(format!("{}.{ext}", first.display())) };
                 self.settings.project_path = path.display().to_string();
+                if picked.purpose == P::SaveProjectAs {
+                    // The answer to a close or quit question: save there now; the save itself
+                    // carries on with the close / quit it was asked for.
+                    self.awaiting_save_as = false;
+                    // The dialog has no parent window: something (Clean, Align, a capture) may
+                    // have started meanwhile, and the save cannot run beside it.
+                    if let Some(why) = self.tool_blocked(Tool::SaveProject) {
+                        self.save_refused(format!("{why} · not saved"));
+                        return;
+                    }
+                    self.save_project(path);
+                }
             }
             P::WorkRoot => {
                 // Open bundles keep their working folders under the old root, which crash
@@ -4035,6 +4110,68 @@ mod tests {
     }
 
     #[test]
+    fn a_cleaning_that_drops_the_only_visible_result_shows_the_passes() {
+        let mut app = app();
+        add_pass(&mut app, 1, AlignState::Reference);
+        let g = app.generation();
+        app.merged = Some(MergedLayer::new(PointCloud::from_points(vec![Point3D::new([0.0; 3])]), g, vec![1], "Merged".into()));
+        // The merged model is the only layer shown (as after Merge: it hides its passes).
+        app.passes[0].layer.visible = false;
+        app.apply_cleaned(vec![(1, PointCloud::from_points(vec![Point3D::new([1.0, 0.0, 0.0])]))], None);
+        assert!(app.merged.is_none(), "the merged model was made from the old pass");
+        assert!(app.passes[0].layer.visible, "the pass is shown instead of an empty view");
+    }
+
+    #[test]
+    fn deleting_the_only_visible_pass_shows_the_other_one() {
+        let mut app = app();
+        add_pass(&mut app, 1, AlignState::Reference);
+        add_pass(&mut app, 2, AlignState::Unaligned);
+        app.passes[0].layer.visible = false;
+        app.delete_pass(2);
+        assert_eq!(app.passes.len(), 1);
+        assert!(app.passes[0].layer.visible, "the view is not left empty");
+    }
+
+    #[test]
+    fn a_timeline_jump_frames_what_is_visible_there() {
+        let mut app = app();
+        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+        app.record_step("Move the project");
+        // The step before sits at the origin; the camera is far away and would show nothing.
+        app.camera.target = glam::Vec3::new(5000.0, 5000.0, 5000.0);
+        app.jump_to_step(0);
+        assert!(app.camera.target.distance(glam::Vec3::new(5000.0, 5000.0, 5000.0)) > 1000.0, "the camera moved to the data");
+        let b = app.data_bbox().expect("the pass is visible");
+        assert!(app.camera.target.distance(b.center()) < 1.0, "framed on the visible geometry: {:?} vs {:?}", app.camera.target, b.center());
+    }
+
+    #[test]
+    fn marker_dots_follow_a_previewed_alignment() {
+        let mut app = app();
+        add_fixed_pass(&mut app, 2, table_and_block(), Transform::default());
+        app.passes[0].markers.push(PassMarker::tracked([10.0, 0.0, 0.0], true));
+        let before = app.marker_points(&app.passes[0]);
+        assert_eq!(before, vec![glam::Vec3::new(10.0, 0.0, 0.0)], "at the pass's own pose");
+        // Align Pass previews the pass at a new pose: its markers are drawn there too.
+        let t = scancraft_align::rigid(glam::Quat::from_rotation_z(0.5), glam::Vec3::new(30.0, 0.0, 0.0));
+        let g = app.generation();
+        let quality = Quality { overlap: 0.5, rmse_mm: 0.2, visibility_conflict: 0.0, inliers: 1000, ..Quality::NONE };
+        app.align_preview = Some(AlignPreview { pass: 2, method: AlignMethod::Auto, alignment: Alignment { transform: t, quality }, check: None, placements: Vec::new(), shown: 0, layer: CloudLayer::new(PointCloud::new(), g) });
+        let after = app.marker_points(&app.passes[0]);
+        assert_eq!(after, vec![t.transform_point3(glam::Vec3::new(10.0, 0.0, 0.0))]);
+        assert_ne!(before, after, "the dot no longer floats at the old pose");
+        // Refine All's preview moves the pass too, and its markers follow the refined pose.
+        app.align_preview = None;
+        let refined = scancraft_align::rigid(glam::Quat::from_rotation_x(0.2), glam::Vec3::new(0.0, 20.0, 0.0));
+        app.poses_preview = Some(PosesPreview {
+            proposal: Proposal::Refine(Box::new(RefineOutcome { poses: vec![(2, refined)], edges: Vec::new(), qualities: Vec::new(), seconds: 0.0 })),
+            layers: Vec::new(),
+        });
+        assert_eq!(app.marker_points(&app.passes[0]), vec![refined.transform_point3(glam::Vec3::new(10.0, 0.0, 0.0))]);
+    }
+
+    #[test]
     fn export_opens_on_a_mesh_format_once_a_mesh_exists_unless_the_user_chose() {
         let mut app = with_results();
         assert_eq!(app.settings.export_format, ExportFormat::PlyCloud);
@@ -4132,6 +4269,39 @@ mod tests {
         assert!(app.mesh.is_some(), "the old mesh stays");
         assert_eq!(app.solid_offsets.as_ref().map(Vec::len), Some(1), "the failed run did not take the old summary away");
         assert_eq!(app.tone, Tone::Error);
+    }
+
+    #[test]
+    fn accepting_an_alignment_after_merge_shows_the_passes_instead_of_an_empty_view() {
+        // Accept clears the merged model itself, before asking the results to be invalidated: no
+        // mesh is there, so nothing was "dropped", and the view used to stay empty.
+        let mut app = app();
+        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+        add_fixed_pass(&mut app, 2, table_and_block(), Transform::default());
+        app.merge_passes();
+        finish_job(&mut app);
+        assert!(app.merged.is_some(), "{}", app.status);
+        assert!(app.passes.iter().all(|p| !p.layer.visible), "Merge hides the passes");
+        let g = app.generation();
+        let quality = Quality { overlap: 0.5, rmse_mm: 0.2, visibility_conflict: 0.0, inliers: 1000, ..Quality::NONE };
+        let transform = scancraft_align::rigid(glam::Quat::from_rotation_z(0.3), glam::Vec3::new(5.0, 0.0, 0.0));
+        app.align_preview = Some(AlignPreview { pass: 2, method: AlignMethod::Auto, alignment: Alignment { transform, quality }, check: None, placements: Vec::new(), shown: 0, layer: CloudLayer::new(PointCloud::new(), g) });
+        app.accept_preview();
+        assert!(app.merged.is_none(), "the merged model was made before the pass moved");
+        assert!(app.passes.iter().any(|p| p.layer.visible), "the view is not left empty: {:?}", app.status);
+    }
+
+    #[test]
+    fn resetting_an_alignment_after_merge_shows_the_passes_instead_of_an_empty_view() {
+        let mut app = app();
+        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+        add_fixed_pass(&mut app, 2, table_and_block(), Transform::default());
+        app.merge_passes();
+        finish_job(&mut app);
+        assert!(app.merged.is_some() && app.passes.iter().all(|p| !p.layer.visible));
+        app.reset_alignment(2);
+        assert!(app.merged.is_none());
+        assert!(app.passes.iter().any(|p| p.layer.visible), "the view is not left empty: {:?}", app.status);
     }
 
     #[test]
@@ -6108,28 +6278,117 @@ mod tests {
     }
 
     #[test]
-    fn save_all_on_quit_saves_every_project_then_closes() {
+    fn save_all_on_quit_asks_where_to_save_a_never_saved_project_then_closes() {
+        use crate::file_picker::{FilePicker, PickPurpose};
         let mut app = app();
         let (d1, d2) = (temp_dir("saveall-1"), temp_dir("saveall-2"));
         add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
         app.project.path = Some(d1.clone());
         app.new_tab();
         add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
-        // Never saved: Save All cannot know where to put it.
+        // Never saved: Save All asks where to put it instead of stopping.
         assert_eq!(app.dirty_without_folder().len(), 1);
-        app.save_all_then_quit();
-        assert!(!app.close_window && app.busy.is_none(), "nothing is saved while one project has no folder");
-        app.project.path = Some(d2.clone());
         app.save_all_then_quit();
         for _ in 0..4 {
             finish_job(&mut app);
             app.poll_jobs();
         }
-        assert!(scancraft_io::project::is_project(&d1) && scancraft_io::project::is_project(&d2));
+        assert!(scancraft_io::project::is_project(&d1), "the project with a folder is saved first");
+        assert!(app.awaiting_save_as && app.busy.is_none(), "the never-saved project asks where to save");
+        assert!(!app.close_window, "nothing quits before it is saved");
+        // The Save As… file dialog is answered here (a dialog would open from the frame loop).
+        let bundle = d2.join("Untitled project.scancraftz");
+        app.picker = FilePicker::answered(PickPurpose::SaveProjectAs, vec![bundle.clone()]);
+        app.poll_picker();
+        for _ in 0..4 {
+            finish_job(&mut app);
+            app.poll_jobs();
+        }
+        assert_eq!(app.project.path.as_deref(), Some(bundle.as_path()), "{}", app.status);
         assert!(!app.any_dirty());
         assert!(app.close_window && app.quit_confirmed, "the window closes once all are saved");
         let _ = std::fs::remove_dir_all(&d1);
         let _ = std::fs::remove_dir_all(&d2);
+    }
+
+    #[test]
+    fn save_as_for_a_never_saved_project_carries_on_with_the_close() {
+        use crate::file_picker::{FilePicker, PickPurpose};
+        let dir = temp_dir("saveas-close");
+        let mut app = app();
+        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+        assert!(app.project.path.is_none() && app.dirty());
+        app.close_prompt = Some(ClosePrompt::Tab);
+        // The close question's Save As…: nothing is saved yet, and the close waits.
+        app.save_then_close();
+        assert!(app.awaiting_save_as && app.pending_close && app.busy.is_none());
+        let bundle = dir.join("Part.scancraftz");
+        app.picker = FilePicker::answered(PickPurpose::SaveProjectAs, vec![bundle.clone()]);
+        app.poll_picker();
+        finish_job(&mut app);
+        app.poll_jobs();
+        // The project was saved there and the tab closed into an empty one.
+        assert!(scancraft_io::project::is_project(&bundle) || bundle.is_file(), "{}", app.status);
+        assert!(app.passes.is_empty(), "the saved tab was closed");
+        assert!(app.project.path.is_none(), "a fresh project took its place");
+        assert!(!app.awaiting_save_as && !app.pending_close);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_cancelled_save_as_on_close_keeps_the_tab() {
+        use crate::file_picker::{FilePicker, PickPurpose};
+        let mut app = app();
+        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+        app.close_prompt = Some(ClosePrompt::Tab);
+        app.save_then_close();
+        assert!(app.awaiting_save_as && app.pending_close);
+        // The dialog is closed without a name: nothing is saved and the tab stays open.
+        app.picker = FilePicker::answered(PickPurpose::SaveProjectAs, Vec::new());
+        app.poll_picker();
+        assert!(app.passes.len() == 1 && app.dirty(), "the tab is still there, unsaved");
+        assert!(!app.awaiting_save_as && !app.pending_close);
+        assert!(app.status.contains("Not saved"), "{}", app.status);
+    }
+
+    #[test]
+    fn a_save_as_answer_while_another_job_runs_is_reported() {
+        use crate::file_picker::{FilePicker, PickPurpose};
+        // The file dialog has no parent window: a job (Clean, Align, …) may start while it is
+        // open. The save cannot run beside it; the close does not happen and that is said.
+        let dir = temp_dir("saveas-busy");
+        let mut app = app();
+        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+        app.close_prompt = Some(ClosePrompt::Tab);
+        app.save_then_close();
+        assert!(app.awaiting_save_as && app.pending_close);
+        app.busy = Some("Cleaning".into());
+        let bundle = dir.join("Part.scancraftz");
+        app.picker = FilePicker::answered(PickPurpose::SaveProjectAs, vec![bundle.clone()]);
+        app.poll_picker();
+        assert!(!bundle.exists(), "nothing was written beside the running job");
+        assert!(app.passes.len() == 1 && app.dirty(), "the tab stays, unsaved");
+        assert!(!app.awaiting_save_as && !app.pending_close);
+        assert!(app.status.contains("Another operation is running") && app.status.contains("not saved"), "{}", app.status);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_save_as_answer_to_a_question_that_is_gone_is_ignored() {
+        use crate::file_picker::{FilePicker, PickPurpose};
+        // The close was cancelled (or another tab shown) while the dialog was open: its answer
+        // is not a Save As for the project now shown.
+        let dir = temp_dir("saveas-stale");
+        let mut app = app();
+        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+        let before = app.settings.project_path.clone();
+        let bundle = dir.join("Part.scancraftz");
+        app.picker = FilePicker::answered(PickPurpose::SaveProjectAs, vec![bundle.clone()]);
+        app.poll_picker();
+        assert!(!bundle.exists(), "nothing is saved");
+        assert!(app.project.path.is_none());
+        assert_eq!(app.settings.project_path, before, "the stale answer does not even become the proposed place");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -9095,6 +9354,29 @@ mod tests {
         app.refresh_proposal();
         assert!(app.shown_proposal().is_none());
     }
+    #[test]
+    fn the_automatic_object_choice_can_be_accepted_for_a_pass() {
+        let mut app = app();
+        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+        app.stage = Stage::Clean;
+        assert_eq!(app.wanted_spec(), Some(crate::removal::Spec::AutoIsolation));
+        assert!(app.wait_for_proposal(Duration::from_secs(60)));
+        let id = app.auto_isolation_pass().expect("the automatic choice is shown for the pass");
+        assert_eq!(id, 1);
+        let removed = app.shown_proposal().unwrap().part(CleanTarget::Pass(1)).unwrap().removed;
+        let before = app.passes[0].layer.len();
+        assert!(removed > 0);
+        app.accept_auto_isolation(id);
+        finish_job(&mut app);
+        assert!(app.passes[0].meta.object_set, "the choice is the pass's object from now on");
+        assert_eq!(app.passes[0].layer.len(), before - removed, "exactly what the preview left out is gone");
+        assert_eq!(app.passes[0].edit.as_ref().map(|e| e.len()), Some(before - removed), "Merge and Make Solid take this surface");
+        // One undo step takes back both the points and the object choice.
+        app.undo();
+        assert!(!app.passes[0].meta.object_set);
+        assert_eq!(app.passes[0].layer.len(), before);
+    }
+
     /// An 80 x 80 x 3 mm plate (top at z = 3) with an H of 6 mm high ribs on it, no table; with
     /// `sides` the plate's four side faces show under its edge (a scan from all round).
     fn plate_with_ribs(sides: bool) -> Vec<Point3D> {
@@ -9239,6 +9521,25 @@ mod tests {
         app.undo();
         assert!(!app.passes[0].meta.object_set && !app.passes[0].is_cleaned());
         assert_eq!(app.unsure_isolations().len(), 1);
+    }
+
+    #[test]
+    fn accepting_an_object_that_keeps_every_point_marks_the_project_changed() {
+        // The whole-pass branch records the object without a Clean job; that is a saved project
+        // change too (the close and quit questions must ask about it).
+        let mut app = app();
+        add_fixed_pass(&mut app, 1, plate_with_ribs(false), Transform::default());
+        app.stage = Stage::Clean;
+        assert!(app.wait_for_proposal(Duration::from_secs(60)));
+        assert_eq!(app.shown_proposal().expect("preview").removed(), 0, "the doubtful choice keeps the whole pass");
+        app.project.saved_generation = app.next_generation;
+        assert!(!app.dirty(), "saved as it stands");
+        app.accept_auto_isolation(1);
+        assert!(app.passes[0].meta.object_set);
+        assert!(app.dirty(), "the accepted object is a change to save or discard");
+        assert_eq!(app.history.undo_label(), Some("Accept Object"));
+        app.undo();
+        assert!(!app.passes[0].meta.object_set);
     }
 
     // ------------------------------------------------- scanning stops, continues and captures safely

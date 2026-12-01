@@ -228,6 +228,7 @@ impl ScanCraftApp {
         self.activate(i);
         self.close_prompt = None;
         self.pending_close = false;
+        self.awaiting_save_as = false;
         self.toast = None;
         self.say(Tone::Normal, format!("Switched to {}", self.project.name));
         true
@@ -288,6 +289,7 @@ impl ScanCraftApp {
     pub fn close_active_tab(&mut self) {
         self.close_prompt = None;
         self.pending_close = false;
+        self.awaiting_save_as = false;
         let closing = self.project.name.clone();
         std::mem::take(&mut self.project.store).close();
         crate::app::remove_staging(self.project.staging.take());
@@ -310,13 +312,14 @@ impl ScanCraftApp {
     }
 
     /// The close dialog's Save: saves the active project and closes the tab once saving has
-    /// worked. A project without a folder opens Save Project first.
+    /// worked. A project without a place yet asks where with the Save As… file dialog (opened by
+    /// `try_open_save_as`), and the close waits for it.
     pub fn save_then_close(&mut self) {
         self.close_prompt = None;
         self.pending_close = true;
         match self.project.path.clone() {
             Some(path) => self.save_project(path),
-            None => self.open_tool(Tool::SaveProject),
+            None => self.awaiting_save_as = true,
         }
     }
 
@@ -360,8 +363,8 @@ impl ScanCraftApp {
         });
     }
 
-    /// Projects with unsaved changes that have never been saved (no folder): Save All cannot
-    /// save those without asking where.
+    /// Projects with unsaved changes that have never been saved (no folder): Save All asks where
+    /// to save each of them (Save As…).
     pub fn dirty_without_folder(&self) -> Vec<String> {
         self.tab_labels().into_iter().filter(|t| t.dirty && t.path.is_none()).map(|t| t.name).collect()
     }
@@ -371,12 +374,10 @@ impl ScanCraftApp {
         self.tabs_blocked()
     }
 
-    /// The quit dialog's Save All: saves every project with unsaved changes into its folder, one
-    /// after another (each in its own tab), then closes the window. Stops at the first failure.
+    /// The quit dialog's Save All: saves every project with unsaved changes, one after another
+    /// (each in its own tab), then closes the window. A project that was never saved is asked
+    /// where to save it (Save As…). Stops at the first failure or cancelled question.
     pub fn save_all_then_quit(&mut self) {
-        if !self.dirty_without_folder().is_empty() {
-            return;
-        }
         // (The quit dialog shows Save All disabled with this reason; the window's close button
         // can open it over the lock or conflict question.)
         if let Some(why) = self.save_all_blocked() {
@@ -415,10 +416,9 @@ impl ScanCraftApp {
         }
         match self.project.path.clone() {
             Some(path) => self.save_project(path),
-            None => {
-                self.save_all_queue = None;
-                self.say(Tone::Error, format!("{} has no folder yet: save it from its tab first", self.project.name));
-            }
+            // Never saved: ask where (the queue stays as it is; the save that follows carries on
+            // with it). `try_open_save_as` opens the dialog once a frame can.
+            None => self.awaiting_save_as = true,
         }
     }
 

@@ -240,28 +240,48 @@ fn paint_box(ui: &Ui, square: Rect, response: &Response, on: bool) {
     }
 }
 
-/// The kit checkbox (`checkbox_indeterminate` without the mixed state).
+/// The kit checkbox (`checkbox_indeterminate` without the mixed state). A label too long for one
+/// line wraps onto further lines (the box stays level with the first) instead of being cut.
 pub fn checkbox(ui: &mut Ui, label: &str, value: &mut bool) -> Response {
     let t = Tokens::get();
     let font = egui::FontId::proportional(t.font_label);
-    let galley = ui.painter().layout_no_wrap(label.to_owned(), font.clone(), t.form_ink);
     let gap = if label.is_empty() { 0.0 } else { t.space_6 };
-    let width = (t.space_14 + gap + galley.size().x).max(ui.spacing().interact_size.y).min(ui.available_width());
+    let text_width = (ui.available_width() - t.space_14 - gap).max(40.0);
+    let galley = ui.painter().layout(label.to_owned(), font.clone(), t.form_ink, text_width);
     let height = t.form_checkbox_height.max(galley.size().y);
+    let width = (t.space_14 + gap + galley.size().x).max(ui.spacing().interact_size.y).min(ui.available_width());
     let (rect, mut response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
     if response.clicked() {
         *value = !*value;
         response.mark_changed();
     }
     let ppp = ui.ctx().pixels_per_point();
-    let min = pos2(rect.left(), rect.center().y - t.space_14 / 2.0);
+    let min = pos2(rect.left(), rect.top() + (t.form_checkbox_height - t.space_14) / 2.0);
     let square = Rect::from_min_size(pos2((min.x * ppp).round() / ppp, (min.y * ppp).round() / ppp), vec2(t.space_14, t.space_14));
     paint_box(ui, square, &response, *value);
     let ink = if ui.is_enabled() { t.form_ink } else { t.form_dim };
     let text_rect = Rect::from_min_max(pos2((square.right() + gap).min(rect.right()), rect.top()), rect.max);
-    paint_text(ui.painter(), text_rect, label, font, ink);
+    ui.painter().with_clip_rect(ui.clip_rect().intersect(text_rect)).galley(text_rect.min, galley, ink);
     response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, ui.is_enabled(), *value, label));
     response
+}
+
+/// The width a slider's value editor reserves: at least "0000.00 mm", so the sliders of a card
+/// normally share one editor width and their tracks start and end at the same place. A range or
+/// value wider than that sample widens the editor for that slider alone rather than cutting it
+/// (the card's other sliders keep their width).
+fn slider_editor_width(ui: &Ui, text_width: f32) -> f32 {
+    let t = Tokens::get();
+    let font = egui::TextStyle::Monospace.resolve(ui.style());
+    let sample = ui.painter().layout_no_wrap("0000.00 mm".to_string(), font, t.form_ink).size().x.ceil();
+    (sample.max(text_width) + ui.spacing().button_padding.x * 2.0).max(ui.spacing().interact_size.x)
+}
+
+/// The track length a slider gets in `ui` with a value editor `editor_width` wide.
+fn slider_track_width(ui: &Ui, editor_width: f32) -> f32 {
+    let t = Tokens::get();
+    let reserved = (editor_width + ui.spacing().item_spacing.x).max(t.space_24 * 2.0 + t.space_4);
+    (ui.available_width() - reserved).max(t.space_24)
 }
 
 /// The kit slider: a 4 pt track with the filled part in the primary colour and a ring thumb,
@@ -276,9 +296,11 @@ pub fn slider<T: egui::emath::Numeric>(ui: &mut Ui, value: &mut T, range: std::o
             .into_iter()
             .map(|v| ui.painter().layout_no_wrap(fmt(v), font.clone(), t.form_ink).size().x.ceil())
             .fold(0.0, f32::max);
-        let editor_width = (text_width + ui.spacing().button_padding.x * 2.0).max(ui.spacing().interact_size.x);
-        let reserved = (editor_width + ui.spacing().item_spacing.x).max(t.space_24 * 2.0 + t.space_4);
-        ui.spacing_mut().slider_width = (ui.available_width() - reserved).max(t.space_24);
+        let editor_width = slider_editor_width(ui, text_width);
+        ui.spacing_mut().slider_width = slider_track_width(ui, editor_width);
+        // egui's value editor takes `interact_size` as its minimum: give it the reserved editor
+        // width, so the card's tracks end at the same place and the value boxes line up.
+        ui.spacing_mut().interact_size.x = editor_width;
         let suffix = suffix.to_string();
         let mut widget = egui::Slider::new(value, range)
             .handle_shape(egui::style::HandleShape::Circle)
@@ -783,6 +805,40 @@ mod tests {
         assert_eq!(row.height(), t.control_height);
         assert!(row.left() < control.left() - t.form_label_width + 1.0, "the response starts at the label: {row:?} / {control:?}");
         assert!(row.right() >= control.right() - 0.5);
+    }
+
+    #[test]
+    fn sliders_with_different_suffixes_end_at_the_same_place() {
+        // Exposure "20.00 ms" vs Gain "10": the value editor reserves one width for the card,
+        // so both tracks and both value boxes line up. Laid out as real sliders, not only the
+        // helpers: the widget must apply the width too.
+        let (_, (a, b)) = run(|ui| {
+            ui.set_width(300.0);
+            let mut exposure = 20.0_f32;
+            let mut gain = 10.0_f32;
+            let a = slider(ui, &mut exposure, 0.0..=100.0, 2, "ms");
+            let b = slider(ui, &mut gain, 0.0..=64.0, 2, "");
+            (a.rect, b.rect)
+        });
+        assert!((a.right() - b.right()).abs() < 0.5, "the sliders end at the same place: {a:?} / {b:?}");
+        assert!((a.width() - b.width()).abs() < 0.5, "and are one width: {a:?} / {b:?}");
+    }
+
+    #[test]
+    fn a_long_checkbox_label_wraps_instead_of_being_cut() {
+        let t = Tokens::get();
+        let long = "Remove marker stickers (27 listed on the surface + found in the scan)";
+        let (_, (short, wrapped, lines)) = run(|ui| {
+            ui.set_width(220.0);
+            let mut on = true;
+            let short = checkbox(ui, "Find them", &mut on).rect;
+            let wrapped = checkbox(ui, long, &mut on).rect;
+            let galley = ui.painter().layout(long.to_string(), egui::FontId::proportional(t.font_label), t.form_ink, 220.0 - t.space_14 - t.space_6);
+            (short, wrapped, galley.rows.len())
+        });
+        assert!(lines >= 2, "the test label wraps: {lines}");
+        assert_eq!(short.height(), t.form_checkbox_height, "a short label stays one row high");
+        assert!(wrapped.height() > short.height(), "the long label gets every line: {wrapped:?}");
     }
 
     #[test]

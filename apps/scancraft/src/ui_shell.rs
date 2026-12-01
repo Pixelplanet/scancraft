@@ -296,7 +296,7 @@ pub fn close_prompt(app: &mut ScanCraftApp, ctx: &egui::Context) {
             "save",
             "Close Project",
             format!("{} has unsaved changes{}. Save them before closing?", app.project.name, app.staged_raw_note().map(|n| format!(", among them {n}, which Discard deletes")).unwrap_or_default()),
-            Some(if app.project.path.is_some() { "Save" } else { "Save…" }),
+            Some(if app.project.path.is_some() { "Save" } else { "Save As…" }),
             "Discard Changes",
         ),
         ClosePrompt::Quit => {
@@ -304,12 +304,11 @@ pub fn close_prompt(app: &mut ScanCraftApp, ctx: &egui::Context) {
             let message = if unsaved.is_empty() {
                 format!("Unsaved changes in {}. Save them before quitting?", app.dirty_names().join(", "))
             } else {
-                format!("Unsaved changes in {}. {} never saved yet: save from its tab to choose a folder, or quit without saving.", app.dirty_names().join(", "), unsaved.join(", ") + if unsaved.len() == 1 { " was" } else { " were" })
+                format!("Unsaved changes in {}. Save All asks where to save {}.", app.dirty_names().join(", "), unsaved.join(", ") + if unsaved.len() == 1 { ", which was" } else { ", which were" } + " never saved")
             };
-            (warning, "Quit ScanCraft", message, Some(if unsaved.is_empty() { "Save All" } else { "" }), "Quit Without Saving")
+            (warning, "Quit ScanCraft", message, Some("Save All"), "Quit Without Saving")
         }
     };
-    // An empty primary label means "not possible here" (Save All with a never-saved project).
     // Save All waits while a question is open or a job runs (the window's close button can open
     // this dialog over the lock or conflict question): disabled, with the reason.
     let blocked = match prompt {
