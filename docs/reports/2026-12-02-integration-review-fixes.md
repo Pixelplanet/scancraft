@@ -237,9 +237,10 @@ checked and fixed.
    Find Table comment said the message warns what the cut does (the status only says where the
    plane starts; the card's Deletes count shows the rest). Both corrected.
 3. **Card text.** Shortened to "The cut would delete most of the scan: the plane starts at the grid
-   instead" — it now says what the cut would do, and the start label is "Grid (not a table)". "Flat surface" was added to the glossary
-   (`ui-wording.md`), since the app already says it in "Lowest flat surface found" and Pick
-   Surface's messages. Not seen rendered (no window in the sandbox); covered by the app tests.
+   instead" — it now says what the cut would do, and the start label is "Grid (not a table)".
+   "Flat surface" was added to the glossary (`ui-wording.md`), since the app already says it in
+   "Lowest flat surface found" and Pick Surface's messages. Not seen rendered (no window in the
+   sandbox); covered by the app tests.
 
 Verification (run 2): `cargo test --release -p scancraft-fusion -p scancraft -j3` (fusion 56,
 app 287 + 1 pipeline test, 6 ignored, 0 failed); `synth_plane_cut` all 30 scenes `16 of 16

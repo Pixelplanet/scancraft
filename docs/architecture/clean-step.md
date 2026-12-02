@@ -106,10 +106,10 @@ sees those decisions.
    current margin, with the points' normals. If it would delete more than half of the shown points
    and more than 60 % of those are the scan's own body below the plane — more than 3 mm down and
    not on a surface parallel to the plane (|cos| < 0.9) — the plane is taken for the flat top of
-   an object, not a table: it starts at the grid with the card saying "The cut would delete most of the
-   scan: the plane starts at the grid instead". Find Table
-   (the user's own request) skips the net and places the plane on the face anyway; the card's
-   Deletes count then shows what the cut takes. This catches the case `find_table` still gets
+   an object, not a table: it starts at the grid with the card saying "The cut would delete most of
+   the scan: the plane starts at the grid instead". Find Table (the user's own request) skips the
+   net and places the plane on the face anyway; the card's Deletes count then shows what the cut
+   takes. This catches the case `find_table` still gets
    wrong: a flat top whose body widens below it puts its sides beside the face, so the beside rule
    accepts it (measured 83 % of the scan deleted, 78 % of that body; compare 0-0.2 % for the
    tables of the synthetic scenes and the real Revo scans). Points parallel to the plane below it
