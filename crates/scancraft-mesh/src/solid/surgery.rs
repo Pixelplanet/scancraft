@@ -608,7 +608,7 @@ pub fn reduce_genus(pos: &mut Vec<Vec3>, tris: &mut Vec<[u32; 3]>, measured: &[V
                     None => {
                         rep.refused_component += 1;
                         if debug {
-                            eprintln!("  refused: the cut separated a component larger than {} triangles", cfg.max_fragment_triangles);
+                            eprintln!("cut at ({:.1},{:.1},{:.1}) r {r}: refused: the cut separated a component larger than {} triangles", c.x, c.y, c.z, cfg.max_fragment_triangles);
                         }
                         tris.truncate(before_tris);
                         pos.truncate(before_pos);
