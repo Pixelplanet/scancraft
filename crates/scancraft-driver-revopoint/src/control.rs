@@ -1,28 +1,102 @@
-//! HTTP control plane of the POP 4 (`/cgi-bin/zx_cmd.cgi`): commands, `rk_preisp` register
-//! writes, and the firmware's quirks (busy replies, asynchronous format switches).
+//! Control plane of the POP 4: commands, `rk_preisp` register writes, and the firmware's quirks
+//! (busy replies, asynchronous format switches).
+//!
+//! The device answers every `zx_cmd.cgi` query over HTTP today, and over USB the same CGI runs as
+//! a shell command (see [`crate::usb`]). The seam is [`ControlTransport`]: `Control` keeps all of
+//! its public methods and their behaviour, and only "execute one query" / "download one file" are
+//! swapped per link.
 
 use crate::protocol::RevopointCgiEndpoints;
+use async_trait::async_trait;
 use scancraft_driver::DriverError;
+use std::sync::Arc;
 use tokio::time::Duration;
 
-/// Cheap to clone; every mode stream gets one to configure the device.
-#[derive(Clone)]
-pub struct Control {
-    pub http: reqwest::Client,
-    pub endpoints: RevopointCgiEndpoints,
-    pub ip: String,
-    /// While `Some`, every control query sent (shared by all clones): the setup of a stream as
-    /// it was actually sent, for the capture record ([`Control::start_transcript`]).
-    transcript: std::sync::Arc<std::sync::Mutex<Option<Vec<String>>>>,
+/// Executes one `zx_cmd.cgi` query and downloads device files over one link (HTTP or USB).
+#[async_trait]
+pub trait ControlTransport: Send + Sync {
+    /// One `zx_cmd.cgi` request; `Ok(None)` when the firmware reports it is busy (either as
+    /// `503` or as a `503 Service Unavailable ----please wait` body).
+    async fn cgi_once(&self, query: &str) -> Result<Option<String>, DriverError>;
+
+    /// Downloads a device file as bytes. A missing file is an error (over HTTP the device answers
+    /// `{download:-3}`).
+    async fn download(&self, path: &str) -> Result<Vec<u8>, DriverError>;
 }
 
-impl Control {
+/// The HTTP (Wi-Fi) transport: `zx_cmd.cgi?<query>` over reqwest.
+pub struct HttpControl {
+    http: reqwest::Client,
+    endpoints: RevopointCgiEndpoints,
+}
+
+impl HttpControl {
     pub fn new(ip: &str) -> Result<Self, DriverError> {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(3))
             .build()
             .map_err(|e| DriverError::Other(e.to_string()))?;
-        Ok(Self { http, endpoints: RevopointCgiEndpoints::new(ip), ip: ip.to_string(), transcript: Default::default() })
+        Ok(Self { http, endpoints: RevopointCgiEndpoints::new(ip) })
+    }
+}
+
+#[async_trait]
+impl ControlTransport for HttpControl {
+    async fn cgi_once(&self, query: &str) -> Result<Option<String>, DriverError> {
+        let url = format!("{}?{query}", self.endpoints.base_url);
+        // A running 5-8 MB/s stream can starve a control request; they are idempotent, so retry.
+        let mut attempt = 0;
+        let resp = loop {
+            match self.http.get(&url).send().await {
+                Ok(resp) => break resp,
+                Err(e) if attempt < 3 => {
+                    attempt += 1;
+                    log::warn!("{query}: {e} (retry {attempt})");
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                Err(e) => return Err(DriverError::ConnectionFailed(format!("{query}: {e}"))),
+            }
+        };
+        if resp.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE {
+            return Ok(None);
+        }
+        let resp = resp.error_for_status().map_err(|e| DriverError::Protocol(format!("{query}: {e}")))?;
+        let body = resp.text().await.map_err(|e| DriverError::Protocol(format!("{query}: {e}")))?;
+        Ok((!is_busy_reply(&body)).then_some(body))
+    }
+
+    async fn download(&self, path: &str) -> Result<Vec<u8>, DriverError> {
+        let url = format!("{}?download={path}", self.endpoints.base_url);
+        let resp = self.http.get(&url).send().await.map_err(|e| DriverError::ConnectionFailed(format!("{path}: {e}")))?;
+        let resp = resp.error_for_status().map_err(|e| DriverError::Protocol(format!("{path}: {e}")))?;
+        let body = resp.bytes().await.map_err(|e| DriverError::Protocol(format!("{path}: {e}")))?.to_vec();
+        if body.starts_with(b"{download:") || is_busy_reply(&String::from_utf8_lossy(&body[..body.len().min(64)])) {
+            return Err(DriverError::Protocol(format!("{path}: {}", String::from_utf8_lossy(&body[..body.len().min(64)]))));
+        }
+        Ok(body)
+    }
+}
+
+/// Cheap to clone; every mode stream gets one to configure the device.
+#[derive(Clone)]
+pub struct Control {
+    transport: Arc<dyn ControlTransport>,
+    pub ip: String,
+    /// While `Some`, every control query sent (shared by all clones): the setup of a stream as
+    /// it was actually sent, for the capture record ([`Control::start_transcript`]).
+    transcript: Arc<std::sync::Mutex<Option<Vec<String>>>>,
+}
+
+impl Control {
+    /// The HTTP (Wi-Fi) control plane for `ip`.
+    pub fn new(ip: &str) -> Result<Self, DriverError> {
+        Ok(Self::with_transport(HttpControl::new(ip)?, ip))
+    }
+
+    /// A control plane over an injected transport (e.g. the USB shell); `ip` is only a label used
+    /// by Wi-Fi callers to reach the media stream and the IMU port.
+    pub fn with_transport(transport: impl ControlTransport + 'static, ip: &str) -> Self {
+        Self { transport: Arc::new(transport), ip: ip.to_string(), transcript: Default::default() }
     }
 
     /// Starts keeping every control query sent from now on (a running transcript is restarted).
@@ -56,43 +130,15 @@ impl Control {
         Err(DriverError::DeviceBusy)
     }
 
-    /// One `zx_cmd.cgi` request; `Ok(None)` when the firmware says it is busy. Busy replies arrive
-    /// either as HTTP 503 or as HTTP 200 with a `503 Service Unavailable ----please wait` body.
+    /// One `zx_cmd.cgi` request; `Ok(None)` when the firmware says it is busy.
     pub async fn cgi_once(&self, query: &str) -> Result<Option<String>, DriverError> {
         self.note(query);
-        let url = format!("{}?{query}", self.endpoints.base_url);
-        // A running 5-8 MB/s stream can starve a control request; they are idempotent, so retry.
-        let mut attempt = 0;
-        let resp = loop {
-            match self.http.get(&url).send().await {
-                Ok(resp) => break resp,
-                Err(e) if attempt < 3 => {
-                    attempt += 1;
-                    log::warn!("{query}: {e} (retry {attempt})");
-                    tokio::time::sleep(Duration::from_millis(200)).await;
-                }
-                Err(e) => return Err(DriverError::ConnectionFailed(format!("{query}: {e}"))),
-            }
-        };
-        if resp.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE {
-            return Ok(None);
-        }
-        let resp = resp.error_for_status().map_err(|e| DriverError::Protocol(format!("{query}: {e}")))?;
-        let body = resp.text().await.map_err(|e| DriverError::Protocol(format!("{query}: {e}")))?;
-        Ok((!is_busy_reply(&body)).then_some(body))
+        self.transport.cgi_once(query).await
     }
 
-    /// Downloads a device file as bytes (`zx_cmd.cgi?download=<path>`). A missing file answers
-    /// `{download:-3}` (seen in Revo's log), which is reported as an error.
+    /// Downloads a device file as bytes. A missing file is an error.
     pub async fn download(&self, path: &str) -> Result<Vec<u8>, DriverError> {
-        let url = format!("{}?download={path}", self.endpoints.base_url);
-        let resp = self.http.get(&url).send().await.map_err(|e| DriverError::ConnectionFailed(format!("{path}: {e}")))?;
-        let resp = resp.error_for_status().map_err(|e| DriverError::Protocol(format!("{path}: {e}")))?;
-        let body = resp.bytes().await.map_err(|e| DriverError::Protocol(format!("{path}: {e}")))?.to_vec();
-        if body.starts_with(b"{download:") || is_busy_reply(&String::from_utf8_lossy(&body[..body.len().min(64)])) {
-            return Err(DriverError::Protocol(format!("{path}: {}", String::from_utf8_lossy(&body[..body.len().min(64)]))));
-        }
-        Ok(body)
+        self.transport.download(path).await
     }
 
     /// `cgi` that must answer `result: 0`.

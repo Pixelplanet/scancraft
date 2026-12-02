@@ -1,0 +1,187 @@
+# POP 4 over USB: plan (2026-12-01)
+
+Status: **phase 0 done (go); phase 1 mostly done (go); phase 2 done (link refactor + USB link
+logic, no scanner needed)**, 2026-12-01.
+- Phase 0 (`docs/protocol/captures/2026-12-01-usb-probe.md`): both cameras, the extension unit and
+  the file channel work on Windows' own drivers; the calibration reads over USB.
+- Phase 1 (`docs/protocol/captures/2026-12-01-usb-streams.md`): selector 7 is a root shell, the
+  scanner's own `zx_cmd.cgi` runs from it (so the whole Wi-Fi control API works over USB), and
+  Full-field HD gives on-device depth over UVC at ~12.7 fps with Wi-Fi accuracy (cylinder fit on a
+  can 0.19 mm RMS). Open: colour (no frames yet), Hybrid 640×2560 (stalls), a flat-target check.
+- Phase 2 (this note): the Wi-Fi code is split behind two small traits so the mode logic in
+  `device.rs` / `streams/` is transport-independent, and everything of the USB link that needs no
+  Windows API is implemented and unit-tested. The Windows Media Foundation / KS binding is phase 3.
+
+ScanCraft finds the POP 4 only over the network today
+(`discovery.rs`, UDP `{intent:0}` to port 8080); `RevopointDriver::connect` refuses
+`DeviceTransport::Usb` (`driver.rs:46`). A scanner plugged in by USB is therefore never listed.
+Tags as elsewhere: [C] confirmed (with evidence), [S] stated by a published source, not checked by
+us, [I] inference.
+
+## 1. What is known
+
+### On this PC (Windows 11, firmware v5.3.99, 2026-12-01) [C]
+`Get-PnpDevice` / `DEVPKEY_Device_Service` with the scanner plugged in:
+
+| Interface | Windows name | Driver |
+| --- | --- | --- |
+| `USB\VID_2207&PID_110C` (composite, bus name `REVO_PRODUCT`) | USB composite device | `usbccgp` |
+| `MI_00` | Camera `POP4-REVO-DepthCam` | `usbvideo` (inbox UVC) |
+| `MI_02` | Camera `POP4-REVO-RGBCam` | `usbvideo` |
+| `MI_04` | HID (Windows calls it a "HID barcode reader") | `HidUsb` |
+
+- No network adapter appears (no RNDIS / ECM interface), and a `{intent:0}` probe to the LAN,
+  `192.168.179.1`, `192.168.3.99` and `255.255.255.255` got no answer. So the network code cannot
+  be reused as it is: USB is a different transport, not "Wi-Fi over a cable".
+- The USB serial number is the device serial (keep it out of commits and logs, as for Wi-Fi).
+
+### Published (All3DScan, Linux, MIT; `docs/protocol/RE_NOTES.md`, read 2026-12-01) [S]
+Only part of that page was read verbatim; the rest came through a summary. Treat as leads.
+
+- Interfaces 0/2 are UVC VideoControl (depth / RGB), 1/3 VideoStreaming, 4 HID (interrupt OUT
+  `0x01`, IN `0x83`). The HID channel answered nothing they tried.
+- **Vendor control = UVC extension unit**, GUID `C2211A6D-787E-3C4A-AC06-7E434B676F9A`, unit id 4,
+  on interfaces 0 and 2:
+  - selector 7 (60 bytes, NUL-padded ASCII): command channel. Register writes are
+    `echo s <reg> <val> > /dev/rk_preisp`, the same `rk_preisp` messages our Wi-Fi driver sends
+    through the CGI (`control.rs::preisp`, `docs/protocol/device-internals.md`).
+  - selector 1 / 2: **read-only file channel**. SET 1 `[0x01, path, NUL]` opens, GET 2 returns
+    `[len LE32 <= 56, data]` until `len == 0`, SET 1 with zeros closes. Used for
+    `/data/camparam/camparam.yaml` and the other calibration files we already parse.
+  - selector 6: firmware string (read-only). selector 10: an "arm" write `01000000` before
+    streaming. **SET on selectors 4 and 5 disconnected the device**: never write them.
+- Depth camera formats: MJPG 1280×1024; YUYV 1280×1024 / 640×512; **Y16 640×512, 640×1024,
+  640×2560, 1920×512**. RGB camera: MJPG 1280×1024. Measured 1.5–7.4 fps (15 advertised).
+- Y16 640×2560 = ten 320×512 images (right camera 0–4, left 5–9; 0–3 / 5–8 fringes, 4 / 9
+  speckle). All3DScan computes depth **on the host** (census + SGM on images 4 and 9). Whether the
+  device can also deliver its own depth over USB, as `fmt 3 / type 4` does over Wi-Fi, is not
+  known.
+- Pitfalls: two `0x911` writes with no frame in between stop the stream (keep 6 frames apart);
+  `0xb04 1` only takes effect about five frames after stream start; open/start can "succeed" on a
+  dying device (wait for a first frame); leaving blue/speckle mode or a USB reset re-enumerates
+  the device (40–45 s); the XU can be missing for a few seconds after plug-in.
+
+### Revo Scan [C from earlier analysis, `docs/protocol/overview.md`]
+Revo Scan 6 drives USB on Windows through Media Foundation (`sensor-windows.cpp`) and reads XU
+data with `KsProperty` (`getXuData`), on the inbox drivers. So Windows exposes everything the
+driver needs without a custom driver.
+
+## 2. Approach
+
+**Keep Windows' own drivers.** Video through Media Foundation (`IMFSourceReader` on the two
+camera symbolic links), vendor control through `IKsControl::KsProperty` with a `KSP_NODE` whose
+property set is the XU GUID, `Id` = selector, `NodeId` = the extension-unit node found with
+`IKsTopologyInfo`. Rust: the `windows` crate (Media Foundation, KS, SetupAPI features).
+Not chosen: WinUSB/libusb via Zadig, which replaces `usbvideo`, breaks Revo Scan and the Windows
+camera stack, and needs a user-side driver install.
+
+**One driver, two links.** Today `RevopointDevice` talks to `Control` (HTTP CGI) and opens
+`zx_media.cgi` streams directly. Split that behind a small internal trait so the mode logic in
+`device.rs` / `streams/` stays shared:
+
+```text
+trait Link {
+    async fn preisp(&self, args) -> Result<()>;           // Wi-Fi: CGI   USB: XU selector 7
+    async fn download(&self, path) -> Result<Vec<u8>>;    // Wi-Fi: CGI   USB: XU selectors 1/2
+    async fn open_depth(&self, setup) -> FrameStream;     // Wi-Fi: zx_media   USB: MF depth camera
+    async fn open_color(&self) -> FrameStream;            // Wi-Fi: zx_media   USB: MF RGB camera
+    fn caps(&self) -> LinkCaps;                           // e.g. no shell output, no IMU port over USB
+}
+```
+
+After phase 1 the USB link is simpler than first thought [C, streams note]:
+- **Control:** every `zx_cmd.cgi` query runs over USB as
+  `cd /vendor/usr/bin; REQUEST_METHOD=GET QUERY_STRING='<query>' ./zx_cmd.cgi > /tmp/q.txt` through
+  selector 7 (write-only, 59 bytes per block; longer commands via a script written in pieces), with
+  the answer read back through the file channel. So `Control` can keep all its queries and only
+  swap how one query is executed (HTTP GET vs. shell + file read).
+- **Stream format:** opening a UVC type does not select the output format; the start order is the
+  Wi-Fi one (display type, `set_depth_output_fmt`, open the stream, trigger mode, wait for a frame,
+  DSP messages), only step "open `zx_media.cgi`" becomes "open UVC type N". Y16 sizes map onto the
+  device's display layouts (640×1024 = Full-field `depth+ir`, the same bytes as over Wi-Fi without
+  the packet framing / QuickLZ).
+- IMU: off on this firmware anyway (`has_imu` false); no USB path needed now.
+
+## 3. Phases
+
+Each phase ends with a short note in `docs/protocol/captures/` (evidence: commands, frame
+numbers, timings) and a go / no-go.
+
+0. **Read-only probe** (`examples/usb_probe.rs`, no streaming, scanner left as it was). **Done 2026-12-01**, see the capture note; Wi-Fi byte comparison still open.
+   Find the device by VID/PID; list both cameras' media types (confirm the Y16 sizes on Windows);
+   find the XU node; read selector 6 (firmware); read `camparam.yaml` through the file channel
+   and compare it byte for byte with the Wi-Fi download (`Control::download`). Also read, via
+   the file channel, whether the device kernel offers a USB network gadget (`/proc/config.gz`
+   or `/sys/kernel/config/usb_gadget`), which would be the alternative in section 4.
+   *Exit:* calibration identical over both links.
+1. **Streams.** Open the depth camera at each Y16 size and the RGB camera, dump a few hundred
+   frames to the data folder (outside the repo), record fps and layout; send the Full-field HD
+   register sequence through selector 7, writes spaced by frames, and see which planes change.
+   Decide: device depth over USB, or host stereo (`scancraft-stereo` / `scancraft-hybrid`
+   already do VCSEL and Hybrid on the host, so host stereo is not new work).
+   *Exit:* one decoded depth frame over USB with plane RMS on the table comparable to Wi-Fi
+   (~0.2 mm). **2026-12-01:** device depth over USB confirmed (Full-field, 12.7 fps); accuracy 0.19 mm RMS
+   on a cylinder (can) and 0.18 mm local RMS, flat target not measured; colour and Hybrid open.
+2. **Link refactor + USB link logic** (no behaviour change). **Done 2026-12-01** (agent pool, no
+   scanner). The seam of section 2 became two traits rather than one `Link`:
+   - `ControlTransport` (`control.rs`): `cgi_once(query) -> Option<String>` (busy stays `Ok(None)`)
+     and `download(path) -> Vec<u8>`. The reqwest code moved into `HttpControl`; `Control` wraps an
+     `Arc<dyn ControlTransport>` and keeps every public method (`cgi`, `cgi_once`, `cgi_ok`,
+     `download`, `preisp`, `set_stream_format`, `wait_for_output_fmt`, `turn_off_emitters`,
+     `reboot`, transcript) with the same behaviour; `Control::new(ip)` still builds the HTTP one.
+   - `MediaTransport` (`transport.rs`): `open_depth(spec, paused, first_packet, recorder, sink)`
+     and `open_color(camera, sync, paused, recorder)`, both yielding whole `DecodedFrame`s and
+     returning a `JoinHandle` the device aborts. `HttpMedia` keeps the Wi-Fi behaviour (reqwest
+     stream, reconnect loop, `PacketParser`/`FrameDecoder` on a decode thread, `wire_record`
+     recording, latest-slot hand-off, pause flag, first-frame notify). `RevopointDevice::new`
+     takes control + media; `new_wifi` builds the HTTP ones. `color_stream`'s calibration download
+     now goes through `Control::download` instead of reaching into `ctl.http` / `ctl.endpoints`.
+   - `src/usb/` (platform independent): `XuChannel` (blocking `get`/`set` on the extension unit),
+     `UsbShell` (run a command short or via `printf %s '…' >> <script>` pieces + `sh`, each long
+     command in its own script named by a per-process nonce + counter so concurrent commands never
+     clobber each other; reject NUL; read a file through selectors 1/2 with the 64 MB cap and
+     always-close), `UsbControl` (a `ControlTransport` that runs, in one shell command,
+     `rm -f <tmp> <out>; cd /vendor/usr/bin; REQUEST_METHOD=GET QUERY_STRING='<q>' ./zx_cmd.cgi
+     > <tmp>; mv <tmp> <out>` so the answer file only appears once the CGI has finished, then polls
+     every 50 ms up to 10 s; `'` in a query is escaped as `'\''`), and `usb::frames`
+     (`depth_frame_from_uvc` for Y16 640×512 / 640×1024 / 1920×512; `uvc_y16_size` maps Full-field
+     `DepthIrPair` 640×512 to 640×1024). A fake `XuChannel` emulates the device for the end-to-end
+     tests. The Windows Media Foundation / KS code stays out of scope until phase 3.
+3. **USB link + discovery.** `RevopointDriver::discover` also lists `2207:110C` devices
+   (`DeviceTransport::Usb`, model from the serial's model code, as for Wi-Fi); `connect` builds
+   the USB link; the first working mode is the one phase 1 proved (likely Full-field HD), then
+   colour, then the rest of the table in `scan-modes.md`, each checked with `mode_check`.
+4. **App.** Transport shown in the device list; plug / unplug while the app runs; the
+   "not implemented" error goes. Release build: the MF/KS code is Windows-only (`cfg(windows)`);
+   other platforms keep Wi-Fi.
+
+## 4. Alternative to decide after phase 0
+If the device kernel has a USB Ethernet gadget, a selector-7 command could switch the scanner
+into USB network mode and the whole Wi-Fi driver would work over the cable (Revo's code knows
+`192.168.3.99` as the "Ethernet" address). That changes the scanner's USB configuration at run
+time, may hide the cameras until a reboot, and is a guess: only with the user's go-ahead, and
+never persistently (nothing written under `/data`).
+
+## 5. Rules for every USB test
+- The scanner safety rules in `docs/HANDOFF.md` §3 apply unchanged: one client (Revo Scan
+  closed, ScanCraft disconnected; the probe takes `scanner_lock`), never kill a streaming process,
+  end streams by closing the reader.
+- Never SET XU selectors 4 or 5; no HID fuzzing; no write through the file channel.
+- Register writes one at a time, with frames in between (`0x911` at least 6 frames apart).
+- Do not leave blue / speckle mode with `0x3001 7`; expect a 40–45 s re-enumeration after any
+  reset and re-find the device by serial, not by index.
+- Recordings and dumps go to the data folder, never into the repository.
+
+## 6. Open questions
+Answered 2026-12-01: on-device depth over USB (yes, Y16 640×1024 in format 3); selector 7 (a
+write-only root shell); mode messages reach the DSP over USB (yes, logged); frame rate (12.7 fps in
+Full-field, faster than Wi-Fi's 6.5).
+
+Still open:
+- Why the colour camera sends no frames (try with a depth stream running; compare Revo Scan's USB
+  start, e.g. with its SDK log).
+- Hybrid 640×2560 with format 5 / display type 10 set first; Cross Lines 2560×1024; VCSEL.
+- Flat-target plane RMS over USB against Wi-Fi on the same target (a can gave 0.19 mm).
+- Can the RGB and depth cameras stream at the same time? The scanner needs USB 3.1 or later
+  (user, 2026-12-01; here on a USB4 port) and offers formats beyond USB 2.0's bandwidth, so it
+  should.

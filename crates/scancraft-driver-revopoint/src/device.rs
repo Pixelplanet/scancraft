@@ -1,10 +1,10 @@
 use crate::calibration::{DeviceCalibration, StereoCalibration};
 use crate::control::Control;
 use crate::imu::{parse_imu_packet, IMU_PACKET_SIZE};
-use crate::media::{FrameDecoder, PacketParser};
+use crate::media::DecodedFrame;
 use crate::streams::{self, ModeStream};
+use crate::transport::{latest_slot, HttpMedia, MediaTransport};
 use async_trait::async_trait;
-use futures::StreamExt;
 use glam::{Mat3, Quat, Vec3};
 use scancraft_core::{ImuSample, PinholeIntrinsics, PreviewFrame, SensorFrame};
 use scancraft_driver::{
@@ -23,9 +23,10 @@ pub struct RevopointDevice {
     info: DeviceInfo,
     capabilities: ScannerCapabilities,
     ctl: Control,
+    media: Arc<dyn MediaTransport>,
     calibration: Arc<DeviceCalibration>,
     imu_tx: broadcast::Sender<ImuSample>,
-    imu_task: JoinHandle<()>,
+    imu_task: Option<JoinHandle<()>>,
     stream_task: Option<JoinHandle<()>>,
     /// RGB stream running next to the depth stream (colour scans, Color tracking).
     color_task: Option<JoinHandle<()>>,
@@ -47,9 +48,48 @@ pub struct RevopointDevice {
 }
 
 impl RevopointDevice {
+    /// Builds the Wi-Fi link (HTTP control + HTTP media) and the device on top of it.
     pub async fn new_wifi(ip: &str, sn: String) -> Result<Self, DriverError> {
         let ctl = Control::new(ip)?;
+        let media: Arc<dyn MediaTransport> = Arc::new(HttpMedia::new(ip));
 
+        // Firmware and algorithm versions from the scanner's announcement (best effort).
+        let announcement = match ip.parse::<std::net::Ipv4Addr>() {
+            Ok(addr) => crate::discovery::query(addr, Duration::from_millis(1200)).await,
+            Err(_) => None,
+        };
+        let (firmware, algo_version) = announcement.map(|a| (a.firmware, a.algo)).unwrap_or_default();
+        if firmware.is_empty() {
+            log::warn!("POP 4: the scanner did not say its firmware version");
+        } else {
+            log::info!("POP 4 firmware {firmware}, algorithm {algo_version}");
+        }
+        let transport = DeviceTransport::WiFi { ip: ip.to_string(), control_port: 80, data_port: 8871, imu_port: 9999 };
+        let (imu_tx, _) = broadcast::channel(256);
+        // The IMU listener is started only after the calibration has been downloaded and parsed:
+        // if `new` fails, a listener spawned beforehand would be detached (not aborted) and would
+        // keep its TCP connection to the scanner's IMU port open.
+        let mut device = Self::new(ctl, media, sn, transport, firmware, algo_version, imu_tx, None).await?;
+        device.imu_task = Some(tokio::spawn(imu_listener(ip.to_string(), device.imu_tx.clone())));
+        Ok(device)
+    }
+
+    /// Shared setup on any link: downloads and parses the calibration through `ctl`, reads the
+    /// IMU status and reports the capabilities, around the injected control and media transports.
+    /// `transport`, `firmware`, `algo_version`, `imu_tx` and `imu_task` are link-specific (Wi-Fi
+    /// discovers the firmware over UDP and runs an IMU listener; USB reads the firmware from the
+    /// device and has no IMU).
+    #[allow(clippy::too_many_arguments)]
+    async fn new(
+        ctl: Control,
+        media: Arc<dyn MediaTransport>,
+        sn: String,
+        transport: DeviceTransport,
+        firmware: String,
+        algo_version: String,
+        imu_tx: broadcast::Sender<ImuSample>,
+        imu_task: Option<JoinHandle<()>>,
+    ) -> Result<Self, DriverError> {
         // Without the device's own calibration every point would be in the wrong place,
         // so a failed download is a connection failure rather than a silent fallback.
         let yaml = ctl
@@ -74,17 +114,6 @@ impl RevopointDevice {
             }
             Err(e) => log::warn!("POP 4 {sn}: blue (laser) calibration unavailable, laser modes disabled: {e}"),
         }
-        // Firmware and algorithm versions from the scanner's announcement (best effort).
-        let announcement = match ip.parse::<std::net::Ipv4Addr>() {
-            Ok(addr) => crate::discovery::query(addr, Duration::from_millis(1200)).await,
-            Err(_) => None,
-        };
-        let (firmware, algo_version) = announcement.map(|a| (a.firmware, a.algo)).unwrap_or_default();
-        if firmware.is_empty() {
-            log::warn!("POP 4: the scanner did not say its firmware version");
-        } else {
-            log::info!("POP 4 firmware {firmware}, algorithm {algo_version}");
-        }
         // The copies kept for capture records must not carry the serial number (projects are
         // shared as test data): `camparam.yaml` names it as `deviceID`, `metroExtra.bin` in its
         // header.
@@ -94,12 +123,17 @@ impl RevopointDevice {
         let rig = calibration.red_rig(streams::full_field::WIDTH, streams::full_field::HEIGHT);
         log::info!("POP 4 {sn}: rectified intrinsics {:?}, baseline {:.1} mm", rig.intrinsics, rig.baseline_mm);
 
+        let transport_label = match &transport {
+            DeviceTransport::WiFi { .. } => "WiFi",
+            DeviceTransport::Usb { .. } => "USB",
+            DeviceTransport::Virtual { .. } => "Virtual",
+        };
         let info = DeviceInfo {
             vendor: "Revopoint".to_string(),
             model: "POP 4".to_string(),
             serial_number: sn,
             firmware_version: if firmware.is_empty() { "—".to_string() } else { firmware },
-            active_transport: DeviceTransport::WiFi { ip: ip.to_string(), control_port: 80, data_port: 8871, imu_port: 9999 },
+            active_transport: transport,
             depth_resolution: (rig.width, rig.height),
             rgb_resolution: has_rgb.then_some((crate::color_stream::WIDTH, crate::color_stream::HEIGHT)),
             recommended_distance_range_mm: (150.0, 400.0),
@@ -123,7 +157,7 @@ impl RevopointDevice {
             supports_continuous_scan: true,
             supports_marker_tracking: true,
             supports_feature_tracking: true,
-            supported_transports: vec!["WiFi".to_string()],
+            supported_transports: vec![transport_label.to_string()],
             modes: crate::modes::pop4_modes(),
             // Measured 2026-11-10 (firmware v5.3.99, Full-field HD, static scene): IR mean 27 at
             // 0.7 ms, 100 at 6 ms, 162 at 6 ms with gain 5; depth coverage 25 % / 34 % / 14 %.
@@ -131,13 +165,11 @@ impl RevopointDevice {
             manual_exposure: true,
         };
 
-        let (imu_tx, _) = broadcast::channel(256);
-        let imu_task = tokio::spawn(imu_listener(ip.to_string(), imu_tx.clone()));
-
         Ok(Self {
             info,
             capabilities,
             ctl,
+            media,
             calibration,
             imu_tx,
             imu_task,
@@ -165,8 +197,8 @@ impl RevopointDevice {
 
     /// Sets the device up for `mode`, then streams it. `on_frame` runs on a dedicated decode
     /// thread and returns `false` to stop. With a `recorder` every received packet is also
-    /// recorded in the wire framing ([`wire_record`]), through its writer thread, so a session
-    /// can be replayed offline (`offline.rs`, `examples/replay_track.rs`).
+    /// recorded in the media wire framing through its writer thread, so a session can be replayed
+    /// offline (`offline.rs`, `examples/replay_track.rs`).
     async fn start_stream<F>(&mut self, mode: Box<dyn ModeStream>, recorder: Option<scancraft_driver::RawRecorder>, mut on_frame: F) -> Result<(), DriverError>
     where
         F: FnMut(SensorFrame) -> bool + Send + 'static,
@@ -209,78 +241,28 @@ impl RevopointDevice {
         // The decode thread and the configuration after the first frame share the mode.
         let mode = Arc::new(tokio::sync::Mutex::new(mode));
         let decode_mode = mode.clone();
-        // Signalled when the first packet arrives (Revo's SDK configures only after that).
+        // Signalled when the first frame arrives (Revo's SDK configures only after that).
         let first_packet = Arc::new(tokio::sync::Notify::new());
-        let first_packet_tx = first_packet.clone();
-        let url = format!("http://{}/cgi-bin/zx_media.cgi?{}", self.ctl.ip, spec.media_query);
-        let paused = self.paused.clone();
-        paused.store(false, Ordering::SeqCst);
+        self.paused.store(false, Ordering::SeqCst);
 
-        // Socket reading stays on the runtime; decoding runs on its own thread. The hand-off holds
-        // one packet and a newer one replaces it, so a slow consumer always gets the latest frame
-        // (an older one would also have lost its colour partner by then).
-        let (packet_tx, packet_rx) = latest_slot::<Vec<u8>>();
+        // The media transport reads and decodes frames on its own (the Wi-Fi link parses packets
+        // and decompresses them off the runtime); this thread turns whole decoded frames into
+        // sensor frames. The hand-off holds one frame and a newer one replaces it, so a slow
+        // consumer always gets the latest frame (an older one would also have lost its colour
+        // partner by then).
+        let (frame_tx, frame_rx) = latest_slot::<DecodedFrame>();
         std::thread::spawn(move || {
-            let mut decoder = FrameDecoder::new(spec.layout, spec.width, spec.height);
             let mut index = 0u64;
-            while let Some(packet) = packet_rx.take() {
-                match decoder.decode(&packet) {
-                    Ok(decoded) => {
-                        let Some(frame) = decode_mode.blocking_lock().to_sensor_frame(decoded, index + 1) else { continue };
-                        index += 1;
-                        if !on_frame(frame) {
-                            break;
-                        }
-                    }
-                    Err(e) => log::warn!("POP 4 frame decode: {e}"),
+            while let Some(decoded) = frame_rx.take() {
+                let Some(frame) = decode_mode.blocking_lock().to_sensor_frame(decoded, index + 1) else { continue };
+                index += 1;
+                if !on_frame(frame) {
+                    break;
                 }
             }
         });
 
-        self.stream_task = Some(tokio::spawn(async move {
-            let client = reqwest::Client::builder().connect_timeout(Duration::from_secs(4)).tcp_nodelay(true).build().unwrap_or_default();
-            loop {
-                let resp = match client.get(&url).send().await.and_then(|r| r.error_for_status()) {
-                    Ok(r) => r,
-                    Err(e) => {
-                        log::warn!("media stream connect: {e}");
-                        tokio::time::sleep(Duration::from_millis(500)).await;
-                        continue;
-                    }
-                };
-                log::info!("media stream {url}: HTTP {}", resp.status());
-                let mut body = resp.bytes_stream();
-                let mut parser = PacketParser::default();
-                let mut first_logged = false;
-                let mut last_touch = std::time::Instant::now();
-                while let Ok(Some(Ok(chunk))) = tokio::time::timeout(Duration::from_secs(4), body.next()).await {
-                    if last_touch.elapsed() > Duration::from_secs(60) {
-                        crate::scanner_lock::touch();
-                        last_touch = std::time::Instant::now();
-                    }
-                    if !first_logged {
-                        first_logged = true;
-                        let head: String = chunk.iter().take(32).map(|b| format!("{b:02x}")).collect();
-                        log::info!("media stream first chunk: {} bytes, starts {head}", chunk.len());
-                    }
-                    parser.push(&chunk);
-                    while let Some(packet) = parser.next_packet() {
-                        first_packet_tx.notify_one();
-                        if paused.load(Ordering::Relaxed) {
-                            continue;
-                        }
-                        // Through the writer thread: a slow disk drops records, never the stream.
-                        if let Some(rec) = recorder.as_ref() {
-                            rec.push(wire_record(&packet));
-                        }
-                        if !packet_tx.put(packet) {
-                            return;
-                        }
-                    }
-                }
-                log::warn!("media stream stalled, reconnecting");
-            }
-        }));
+        self.stream_task = Some(self.media.open_depth(spec.clone(), self.paused.clone(), first_packet.clone(), recorder, frame_tx));
         // Give the stream request time to reach the device first (Revo: ~0.6 s).
         tokio::time::sleep(Duration::from_millis(600)).await;
         // From here on every failure ends the stream cleanly (emitters off, streams closed, lock
@@ -326,7 +308,7 @@ impl RevopointDevice {
             map.insert("rgb".into(), serde_json::json!({ "media_query": crate::color_stream::MEDIA_QUERY, "width": crate::color_stream::WIDTH, "height": crate::color_stream::HEIGHT, "commands": commands }));
         }
         configured?;
-        self.color_task = Some(crate::color_stream::spawn(self.ctl.ip.clone(), self.calibration.color.clone(), sync, self.paused.clone(), recorder));
+        self.color_task = Some(self.media.open_color(self.calibration.color.clone(), sync, self.paused.clone(), recorder));
         Ok(())
     }
 
@@ -349,75 +331,6 @@ impl RevopointDevice {
         self.stop_stream().await;
         self.lock = None;
     }
-}
-
-/// A one-item hand-off between threads where a newer item replaces an unread older one.
-struct SlotState<T> {
-    item: Option<T>,
-    /// Sender or receiver is gone.
-    closed: bool,
-}
-
-type Slot<T> = Arc<(std::sync::Mutex<SlotState<T>>, std::sync::Condvar)>;
-
-struct SlotSender<T>(Slot<T>);
-struct SlotReceiver<T>(Slot<T>);
-
-fn latest_slot<T>() -> (SlotSender<T>, SlotReceiver<T>) {
-    let slot: Slot<T> = Arc::new((std::sync::Mutex::new(SlotState { item: None, closed: false }), std::sync::Condvar::new()));
-    (SlotSender(slot.clone()), SlotReceiver(slot))
-}
-
-impl<T> SlotSender<T> {
-    /// Stores `item`, dropping an unread older one. `false` once the receiver is gone.
-    fn put(&self, item: T) -> bool {
-        let mut s = self.0 .0.lock().unwrap();
-        if s.closed {
-            return false;
-        }
-        s.item = Some(item);
-        self.0 .1.notify_one();
-        true
-    }
-}
-
-impl<T> SlotReceiver<T> {
-    /// Waits for the next item; `None` once the sender is gone.
-    fn take(&self) -> Option<T> {
-        let mut s = self.0 .0.lock().unwrap();
-        loop {
-            if let Some(item) = s.item.take() {
-                return Some(item);
-            }
-            if s.closed {
-                return None;
-            }
-            s = self.0 .1.wait(s).unwrap();
-        }
-    }
-}
-
-impl<T> Drop for SlotSender<T> {
-    fn drop(&mut self) {
-        self.0 .0.lock().unwrap().closed = true;
-        self.0 .1.notify_all();
-    }
-}
-
-impl<T> Drop for SlotReceiver<T> {
-    fn drop(&mut self) {
-        self.0 .0.lock().unwrap().closed = true;
-    }
-}
-
-/// One packet as recorded: the media-stream framing `[u32 LE 0x11223344][u32 LE len][packet]`
-/// (what `PacketParser` / `RgbPacketParser` read back).
-pub(crate) fn wire_record(packet: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(packet.len() + 8);
-    out.extend_from_slice(&crate::media::PACKET_MAGIC);
-    out.extend_from_slice(&(packet.len() as u32).to_le_bytes());
-    out.extend_from_slice(packet);
-    out
 }
 
 /// A recorder for `path`, `None` (logged) when the file cannot be opened: scanning goes on.
@@ -613,7 +526,9 @@ impl ScannerDevice for RevopointDevice {
 
     async fn disconnect(&mut self) -> Result<(), DriverError> {
         self.shut_down_stream().await;
-        self.imu_task.abort();
+        if let Some(task) = self.imu_task.take() {
+            task.abort();
+        }
         Ok(())
     }
 
@@ -636,7 +551,9 @@ impl ScannerDevice for RevopointDevice {
 
 impl Drop for RevopointDevice {
     fn drop(&mut self) {
-        self.imu_task.abort();
+        if let Some(task) = self.imu_task.take() {
+            task.abort();
+        }
         if let Some(task) = self.stream_task.take() {
             task.abort();
         }

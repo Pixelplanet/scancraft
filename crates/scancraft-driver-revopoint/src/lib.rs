@@ -13,6 +13,8 @@ pub mod protocol;
 pub mod quicklz;
 pub mod scanner_lock;
 pub mod streams;
+pub mod transport;
+pub mod usb;
 
 pub use calibration::{DeviceCalibration, StereoCalibration};
 pub use device::RevopointDevice;
