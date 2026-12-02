@@ -81,7 +81,7 @@ mod tests {
     #[tokio::test]
     async fn a_registered_driver_can_be_looked_up_by_id() {
         let registry = DriverRegistry::new();
-        registry.register(Arc::new(MockDriver)).await;
+        registry.register(Arc::new(MockDriver::new())).await;
         assert_eq!(registry.registered_drivers().await, vec!["mock".to_string()]);
         let driver = registry.driver("mock").await.expect("registered");
         assert_eq!(driver.id(), "mock");

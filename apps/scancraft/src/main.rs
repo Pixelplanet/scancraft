@@ -325,7 +325,7 @@ fn main() -> eframe::Result<()> {
             app.prefs_path = Some(prefs_path);
             // Development: `--mock-modes pop4` makes the simulator report the POP 4's mode table.
             if cli.mock_modes.as_deref() == Some("pop4") {
-                app.mock_modes = Some(scancraft_driver_revopoint::modes::pop4_modes());
+                app.set_mock_modes(scancraft_driver_revopoint::modes::pop4_modes());
             }
             // Bundles a crash left open: one question (not in scripted runs).
             if script.is_none() {

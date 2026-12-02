@@ -1289,7 +1289,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_simulator_passes_the_conformance_kit() {
-        let report = connect_and_run(&MockDriver, &virtual_transport(), &ConformanceOptions::default()).await;
+        let report = connect_and_run(&MockDriver::new(), &virtual_transport(), &ConformanceOptions::default()).await;
         assert!(report.is_ok(), "{report}");
         // Every check must have run: the simulator offers modes, a parameter it can reject and a
         // recordable stream, so none is allowed to be skipped.
@@ -1314,7 +1314,7 @@ mod tests {
     /// emitter switching, no stop before the first frame, no disconnect while streaming.
     #[tokio::test]
     async fn the_gentle_preset_leaves_out_the_risky_checks() {
-        let report = connect_and_run(&MockDriver, &virtual_transport(), &ConformanceOptions::gentle()).await;
+        let report = connect_and_run(&MockDriver::new(), &virtual_transport(), &ConformanceOptions::gentle()).await;
         assert!(report.is_ok(), "{report}");
         for name in ["pause_resume", "stop_during_start", "recording", "disconnect_after_errors"] {
             assert_eq!(outcome(&report, name).outcome, CheckOutcome::Skipped, "{report}");

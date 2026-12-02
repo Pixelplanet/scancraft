@@ -146,7 +146,7 @@ async fn main() {
     // Register the drivers this example knows. A real driver needs one line here (and in
     // `driver_by_id`); the app registers the same way in `apps/scancraft/src/app.rs`.
     let registry = DriverRegistry::new();
-    registry.register(Arc::new(MockDriver)).await;
+    registry.register(Arc::new(MockDriver::new())).await;
     let Some(driver) = registry.driver(&driver_id).await else {
         eprintln!("unknown driver '{driver_id}' (this example registers: mock)");
         usage();

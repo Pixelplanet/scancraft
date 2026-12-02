@@ -759,8 +759,6 @@ pub struct ScanCraftApp {
     pub busy: Option<String>,
     /// Exposure and gain are still the chosen preset's (the user has not changed them).
     pub camera_from_preset: bool,
-    /// Development: a mode table the simulator reports instead of its own (`--mock-modes pop4`).
-    pub mock_modes: Option<ModeSupport>,
     /// Shared with the scan worker: while set, frames are not registered.
     paused_flag: Arc<AtomicBool>,
     /// The pass the next capture continues, if any.
@@ -809,13 +807,23 @@ pub enum StartConnection {
 }
 
 impl ScanCraftApp {
+    /// Development: `--mock-modes pop4` gives the simulator the POP 4's mode table. The driver
+    /// reports that table *and* starts those modes, so the app no longer offers a mode the
+    /// simulator then refuses.
+    pub fn set_mock_modes(&mut self, modes: ModeSupport) {
+        let registry = self.registry.clone();
+        self.rt.block_on(async move {
+            registry.register(Arc::new(MockDriver::with_mode_support(modes))).await;
+        });
+    }
+
     pub fn new(rt: Arc<Runtime>, start: StartConnection) -> Self {
         let registry = DriverRegistry::new();
         {
             let registry = registry.clone();
             rt.block_on(async move {
                 registry.register(Arc::new(RevopointDriver)).await;
-                registry.register(Arc::new(MockDriver)).await;
+                registry.register(Arc::new(MockDriver::new())).await;
             });
         }
         let (dev_tx, dev_rx) = mpsc::channel(32);
@@ -935,7 +943,6 @@ impl ScanCraftApp {
             tone: Tone::Normal,
             busy: None,
             camera_from_preset: false,
-            mock_modes: None,
             paused_flag: Arc::new(AtomicBool::new(false)),
             continue_pass: None,
             capture_markers: Vec::new(),
@@ -1673,11 +1680,6 @@ impl ScanCraftApp {
                 DeviceEvent::Connected { device, info, capabilities, driver_id } => {
                     self.connecting = false;
                     let message = format!("Connected to {} ({})", info.model, info.active_transport.description());
-                    let mut capabilities = capabilities;
-                    if let (Some(modes), DeviceTransport::Virtual { .. }) = (&self.mock_modes, &info.active_transport) {
-                        // Development: give the simulator another device's mode table.
-                        capabilities.modes = modes.clone();
-                    }
                     let conn = Connection { device, info, capabilities, driver_id };
                     self.settings.min_mm = conn.info.recommended_distance_range_mm.0.min(self.settings.min_mm);
                     self.settings.max_mm = conn.info.recommended_distance_range_mm.1.max(self.settings.max_mm);
@@ -4226,6 +4228,30 @@ mod tests {
     fn app() -> ScanCraftApp {
         let rt = Arc::new(Runtime::new().unwrap());
         ScanCraftApp::new(rt, StartConnection::None)
+    }
+
+    /// `--mock-modes pop4` must reach the simulator itself, not only the table the app shows:
+    /// otherwise the app offers a POP 4 mode and the scan refuses to start (review finding 7).
+    #[test]
+    fn mock_modes_are_reported_and_startable_by_the_simulator() {
+        let mut app = app();
+        app.set_mock_modes(scancraft_driver_revopoint::modes::pop4_modes());
+        let (registry, rt) = (app.registry.clone(), app.rt.clone());
+        let mut device = rt.block_on(async move {
+            let driver = registry.driver("mock").await.expect("mock driver");
+            driver.connect(&scancraft_driver::DeviceTransport::Virtual { name: "mock-modes".into() }).await.unwrap()
+        });
+        let config = ScanConfig {
+            light: scancraft_driver::modes::LightSource::VcselRapid,
+            ..ScanConfig::default()
+        };
+        assert!(
+            device.capabilities().modes.can_scan(config.light, config.tracking, config.object),
+            "the simulator should report the POP 4 table"
+        );
+        let mut frames = rt.block_on(async { device.start_scan(&config).await }).expect("the reported table promises this mode");
+        assert!(rt.block_on(async { frames.recv().await }).is_some(), "an overridden mode streams frames");
+        rt.block_on(async { device.stop_scan().await.unwrap() });
     }
 
     /// A pass with a few points and an empty tracker.
