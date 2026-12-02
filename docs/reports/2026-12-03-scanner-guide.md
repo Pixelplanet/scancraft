@@ -1,9 +1,10 @@
 # Adding a scanner: manual, conformance kit and template driver
 
-Branch `agent/j-20261202-183103-16b0`, 2026-12-02/03. Measurements are from `41a7c9f` (the kit,
-mock fixes, template and its tests); the two guides are in the docs commits on the same branch.
-No scanner hardware was available, so everything here is verified against the simulator and a
-deliberately broken fake device, not against a real third-party scanner.
+Branch `agent/j-20261202-183103-16b0`, 2026-12-02/03. The kit and template measurements above
+are from `41a7c9f`; the review fixes from the first run are later commits on the same branch,
+with their own verification in the "Review fixes" section. No scanner hardware was available, so
+everything here is verified against the simulator and a deliberately broken fake device, not
+against a real third-party scanner.
 
 ## What was added
 
@@ -11,8 +12,8 @@ deliberately broken fake device, not against a real third-party scanner.
 | --- | --- |
 | `docs/guides/adding-a-scanner.md` | The manual: Level 0 (vendor export into Import Scan), the driver contract with the real frame/type semantics, phases 0–6 with exit criteria and commands, hardware safety rules, legal/privacy, a starter prompt for a user's AI agent, troubleshooting, reference |
 | `docs/guides/scanner-bringup-checklist.md` | The same phases as a fill-in checklist with exit criteria, evidence slots and a safety sign-off |
-| `crates/scancraft-driver/src/conformance.rs` | The kit: 10 device checks plus `connect`, configurable timeouts, pass/fail/skip report, safety net that stops every stream between checks |
-| `crates/scancraft-driver/examples/conformance.rs` | Runs the kit on a registered driver (`mock` by default; `--driver`, `--transport`, timeouts, `--skip-modes`, `--skip-recording`, `--record-dir`) |
+| `crates/scancraft-driver/src/conformance.rs` | The kit: 10 device checks plus `connect`, configurable timeouts, pass/fail/skip report, `skip_checks`/`gentle()` for the first hardware run, safety net that stops every stream between checks |
+| `crates/scancraft-driver/examples/conformance.rs` | Runs the kit on a registered driver (`mock` by default; `--driver`, `--transport`, `--ports`, `--usb-interface`/`--usb-endpoint`, timeouts, `--skip-modes`, `--skip-recording`, `--skip-check`, `--gentle`, `--record-dir`) |
 | `crates/scancraft-driver-template/` | Workspace crate: a commented fake device (plane + raised box, 160x120, 20 fps) that passes the kit, with a README saying which function to replace in which phase |
 | `docs/README.md` | One row pointing at the manual and checklist |
 | `crates/scancraft-driver/src/mock.rs` | Behaviour fix required by the kit: `start_scan` refuses modes the capabilities do not declare `Available`; `set_parameter` returns `InvalidParameter` for RGB/turntable/laser parameters it cannot honour (and for an unknown laser mode), instead of `Ok(())` |
@@ -99,19 +100,46 @@ Measured on `41a7c9f`, Linux, release:
 - **`pause_quiet` on real hardware.** Frames buffered in the transport may arrive after
   `pause_scan`; the kit drains for `pause_settle` first. A driver with several hundred ms of
   buffering should raise `pause_settle`/`pause_quiet` in its options rather than fail.
-- **`declared_modes` starts real emitters.** On hardware, run with `--skip-modes` until the laser
-  behaviour is known; the kit always stops each mode it starts.
+- **`declared_modes` starts real emitters.** On hardware, run with `--skip-modes` (or `--gentle`)
+  until the laser behaviour is known; the kit always stops each mode it starts.
+- **The kit is not passive.** `stop_during_start` (stop before the first frame) and
+  `disconnect_after_errors` (disconnect during a live stream) are the host-side actions that
+  wedged the POP 4's media server. `--gentle` leaves them out (with pause, recording and mode
+  switching) for the first run; guide §5 lists the full set.
 - **The template's recording format has no decoder** in `apps/scancraft/src/replay.rs` yet (the
   manual and template README name the switch). Until then template passes cannot be replayed in
   the app; the conformance `recording` check only verifies that bytes were written and described.
 - **No real third-party driver was written**, so the manual's phase estimates are from the POP 4
   history, not measured on a new device.
 
+## Review fixes
+
+The review of the first run found 7 problems (0 high, 2 medium, 5 low). Each was checked against
+the code first; all 7 held and are fixed in their own commits.
+
+| # | Severity | Verdict | What changed |
+| --- | --- | --- | --- |
+| 1 | medium | fixed | `examples/conformance.rs` gained `--ports control,data,imu`, `--usb-interface` and `--usb-endpoint`; the POP 4 values are defaults and the guide says so, so another vendor's driver no longer gets the POP 4's ports/interface/endpoint silently. |
+| 2 | medium | fixed | The kit's own stop paths were undocumented. Added `ConformanceOptions::skip_checks` (reported as SKIP), `ConformanceOptions::gentle()` (one start and stop after frames), example flags `--skip-check` and `--gentle`, guide §5 "know what the conformance kit does" and a checklist safety sign-off item. |
+| 3 | low | fixed | Template README and the starter prompt now say the example runner checks the simulator; the template's own test / the new crate's conformance test is what checks a driver. |
+| 4 | low | fixed | Template `pause_scan` and `paused` comments: the receiver stays open, and the frame counter does not advance while paused. |
+| 5 | low | fixed | Guide: "phase 3b" → §3.8 / phase 3 item 8; "turn `--` modes on" → "drop `--skip-modes`". |
+| 6 | low | fixed | The six broken-fake tests now also assert the failure detail (`its data has`, `older than the previous`, `must stop sending`, `kept sending frames`, `recording`, `after disconnect the stream`). |
+| 7 | low | fixed | `MockDriver` can carry a mode table and hands it to `MockDevice`; `ScanCraftApp::new` takes the optional table (it must be in place before `StartConnection::Mock` connects), so `--mock-modes pop4` changes what the simulator reports *and* starts. Tests at device and app level. |
+
+Verification after the fixes: `cargo test --release -p scancraft-driver` **33 passed, 0 failed**
+(+1 doc test), including the new skip/gentle and mock mode-table tests;
+`cargo test --release --workspace -j2` **925 passed, 0 failed, 22 ignored** (up from 921; the four
+new tests are two kit tests, the device mode-table test and the app test). Example smoke runs:
+`--gentle` 6 passed / 0 failed / 5 skipped (exit 0); an unknown `--skip-check` and a malformed
+`--ports` print the usage and exit 2; `wifi:` accepts `--ports` and `--usb-endpoint`.
+
 ## How to rerun
 
 ```bash
 cargo test --release -p scancraft-driver -p scancraft-driver-template
 cargo run --release -p scancraft-driver --example conformance                 # simulator
+cargo run --release -p scancraft-driver --example conformance -- --gentle     # first hardware run
 cargo run --release -p scancraft-driver --example conformance -- --frames 20  # longer stream
 cargo test --release --workspace                                             # once
 ```

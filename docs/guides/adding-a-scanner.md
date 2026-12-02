@@ -511,10 +511,11 @@ Options let you shorten timeouts and turn checks off while iterating (`Conforman
 kit always closes the streams it opens, including after a failure.
 
 `--gentle` is the first run on a device whose stop paths are not proven yet: `scan_stream` starts
-one stream and stops it after frames, and nothing else starts a stream — the emitter check, pause,
+one scan and stops it after frames, and no other check starts a scan — the emitter check, pause,
 recording, `stop_during_start` (stop before the first frame) and `disconnect_after_errors`
-(disconnect while a stream is live) are reported as skipped. `--skip-check <name>` leaves out
-single checks by name (`connect` cannot be skipped); both are safer than editing the defaults.
+(disconnect while a scan is live) are reported as skipped (`preview_start_stop` still runs and
+stops the preview after frames). `--skip-check <name>` leaves out single checks by name (`connect`
+cannot be skipped); both are safer than editing the defaults.
 
 For real hardware, run the example against it after adding your driver to
 `crates/scancraft-driver/Cargo.toml` `[dev-dependencies]` and to
