@@ -787,10 +787,14 @@ fn plane_cut_real(files: &[&String]) -> Vec<Value> {
             })
             .unwrap_or(0);
         let agent_idx = cut_agent_pick(&views);
-        let name = path
-            .file_stem()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_default();
+        // The three Revo scans share a file name (`raw_preview.ply`), so keep the folder.
+        let name = match (path.parent().and_then(Path::file_name), path.file_stem()) {
+            (Some(dir), Some(stem)) => {
+                format!("{}/{}", dir.to_string_lossy(), stem.to_string_lossy())
+            }
+            (None, Some(stem)) => stem.to_string_lossy().to_string(),
+            _ => path.display().to_string(),
+        };
         // Real tables are noisy: report the band a 0.2 mm margin keeps and a 0.5 mm margin
         // deletes, and how much of it is flat (normal parallel to the cut plane, i.e. table).
         let mut band_line = String::new();
