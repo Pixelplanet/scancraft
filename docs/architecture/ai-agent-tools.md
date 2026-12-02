@@ -16,13 +16,14 @@ Everything here is a proposal. Nothing in this note is implemented except where 
 - **Tools are thin wrappers over one command layer.** The app has no command registry today; the
   `--auto` script steps in `apps/scancraft/src/dev.rs` are already a command vocabulary and are
   the seed for it. Add commands, not tools.
-- **62 tools** in five safety classes: Inspect (12, read-only), Judge (6, read-only), Act (39,
+- **63 tools** in five safety classes: Inspect (12, read-only), Judge (7, read-only), Act (39,
   changing or file), Scanner (5, approval only), plus the driver's root shell and friends, which
   are never exposed.
 - **Measured use cases** (section 4, commit named per number): an agent loop that only reads tool
   output (no ground truth) fixed an ambiguous two-face alignment that Align Pass gets wrong (2 of
-  3 thin plates; 1 got worse), and cuts the table with a margin that keeps 0.3–3.5 points more of
-  the part on 37 of 43 passes (never worse), declining a cut that would delete 80 % of one scan.
+  3 thin plates; 1 got worse), and cuts the table with a margin that keeps 0.3–3.5 percentage
+  points more of the part on 37 of 43 passes (never worse; the 30 applied cuts add 0–3.5 points,
+  mean 0.9), declining a cut that would delete 80 % of one scan.
   It did not beat Make Solid's default cell size on three feature scenes. Reconstruct detail and
   hole selection remain candidates with experiments still to run (4.4–4.6).
 
@@ -43,8 +44,8 @@ Everything here is a proposal. Nothing in this note is implemented except where 
 
 - **Headless** (`scancraft-cli mcp --project DIR`): opens a project folder or `.scancraft` /
   `.scancraftz` file, rebuilds passes without egui, and runs every Inspect/Judge/Act tool. There
-  is **no driver and no `device.*`** in this mode. This is milestone 1: external agents can judge
-  and improve a saved project today.
+  is **no driver and no `device.*`** in this mode. This is milestone 1: external agents get to
+  judge and improve a saved project without any window.
 - **Bridged** (`scancraft-cli mcp --connect`): a loopback HTTP/JSON queue drained by the running
   app each frame, one random per-launch token in a user-only file, token never in the agent's
   environment (SolidCraft's model, `docs/research/2026-11-24-ai-assistant-design.md` §1.4–1.6).
@@ -61,7 +62,7 @@ gone (SolidCraft's turn-validity rule).
 
 Today an "action" is a method on `ScanCraftApp` (`app_project.rs::align_auto`, `accept_poses`,
 `refine_all`, `merge_passes`, `app.rs::run_tool(Tool)`), settings in `Settings`
-(`apps/scancraft/src/app.rs:86-180`), and long work through `spawn_job` (`app.rs:2705`), which
+(`apps/scancraft/src/app.rs:103`), and long work through `spawn_job` (`app.rs:2705`), which
 **silently returns when it is busy** and whose `JobResult` has no request id. That is not enough
 for a tool call that must know when *its* result is ready.
 
@@ -72,7 +73,7 @@ Minimum layer (effort S–M each, all in `apps/scancraft` unless noted):
 | 1 | `commands.rs`: `CommandSpec { id, stage, kind, params: JSON Schema, result: JSON Schema }` | Declared next to each command. `kind ∈ {Read, Preview, Change, File, Destructive, Scanner, Refused}`; the gate reads `kind`, it never guesses from parameter names. |
 | 2 | `dispatch(app, id, params) -> Result<Value \| Pending(job_id), Error>` | Sets the matching `Settings` fields, calls the existing method, returns the existing `*_blocked()` reason as an error instead of doing nothing (`align_blocked` `app_project.rs:515`, `refine_blocked` `:1229`, `merge_blocked` `:1258`, `tool_blocked` `app.rs:2512`). |
 | 3 | Job ids | `spawn_job` / `spawn_undoable` return an id in `JobResult`; a busy app answers `busy: <label>`; `pending` / `running` tools collect a result after a timeout. |
-| 4 | One undo step per message | At turn start push one snapshot `"Assistant: <message>"` and suppress further pushes for the turn (`snapshot` callers `app.rs:2092`, `record_step` `:2133`). `History` keeps 8 snapshots (`model.rs:869`). |
+| 4 | One undo step per message | At turn start push one snapshot `"Assistant: <message>"` and suppress further pushes for the turn (`snapshot` callers `app.rs:2092`, `record_step` `:2133`). `History` keeps up to 200 steps / 2 GiB, and snapshots share layers, so one per turn is cheap (`model.rs:875-878`). |
 | 5 | `scancraft-project` crate (M) | Move project load/save and pass rebuild out of `apps/scancraft/src/{project.rs,model.rs}` so the headless server can open a project. Today `app_pipeline.rs` in `scancraft-synth` proves the pipeline runs without egui but is a development crate. |
 | 6 | `scancraft-inspect` crate (L) | Signed-offset comparison, sections, offset maps, CPU renderer (`align_ply.rs`'s `render`), worst-places ranking. Section 2.2. |
 | 7 | `scancraft-mcp` (M) | JSON-RPC framing, tool dispatch, `PathScope`, `Headless`/`Remote` backends; port the framing from SolidCraft (`crates/mcp/src/server.rs`) with attribution. |
@@ -100,34 +101,57 @@ server has no driver and refuses it. `stop` is always allowed. `docs/HANDOFF.md`
 agent as to any client (one client at a time, never kill a streaming process, end streams via
 `close_stream_all`, no mode change without the DSP-reload rules in `device.rs::start_stream`).
 
+### 1.4 Checked against the week-old study
+
+The claims of `docs/research/2026-11-24-ai-assistant-design.md` §3, re-checked on today's code:
+
+| Claim | Today |
+| --- | --- |
+| No command layer; `spawn_job` is silent when busy; `JobResult` has no id | Still true; the `--auto` step list is the closest thing to a command vocabulary. |
+| `History` keeps 8 full snapshots | Changed on 2026-11-25: up to 200 steps / 2 GiB, snapshots share layers (`model.rs:875-878`). One snapshot per turn is now cheap. |
+| Auto Align must keep its top-N for `align.candidates` | Done: Auto Align already stores every placement in `JobResult::Aligned { placements }` and the card steps through them (`alignment::placements`, `show_placement`). |
+| Mesh inspection needs a new crate | The pieces exist: `MeshMetrics::analyze`, `solid::topo::analyze`, `solid::cleanup::{self_intersections, folded_edges}`, `SolidReport` (holes, wall, vertex origins). "Mesh report" needs only a JSON wrapper. |
+| `align.compare` must be written | Still the biggest missing Judge tool. `scancraft-align/src/overlap.rs` (`check_overlap`, `point_offsets`, `propose_correction`, added 2026-11-29) covers part of it (offsets per facing group) but not the same/opposite split and coverage bins. |
+| `view.render`, sections, offset maps, worst places | Still missing as tools; the CPU renderer lives only in `examples/align_ply.rs`. |
+| SAM 2 segmentation | New since the study (`Tool::AiSegment`, `scancraft-segment`); not in this catalogue's first milestone and not exposed to the assistant until the gate can treat its model download/consent as refused. |
+
 ## 2. Tool catalogue
 
 Notation: `a?` optional, `=x` default, `[..]` list. Costs are typical wall seconds on the real
-Revo project (3 passes, 1.2 M points) where measured; `–` means not measured yet. Every Act tool
-is one Change (one undo step at turn level) unless marked.
+Revo project (3 passes, 1.2 M points) where measured; `–` means not measured yet (the wrapped
+library call exists; the cost is that of the stage it runs). Every Act tool is one Change (one
+undo step at turn level) unless marked.
 
 ### 2.1 Inspect — read-only, cheap
 
 | Tool | Purpose | Input → output (compact) | Built on / missing | Cost |
 | --- | --- | --- | --- | --- |
-| `project.inspect` | What is open, which passes, where the stage is | `{}` → `{name, dirty, tab, stage, reference, passes:[{id,name,frames,points,visible,included,weight,align}], merged, cleaned, mesh, busy, undo:[labels]}` | app fields `app.rs:172-260`, `PassMeta` `project.rs:98-112`, `History` `model.rs:869` (needs `scancraft-project`) | ms |
-| `pass.inspect` | One pass in detail | `{pass}` → `{points, bbox, centroid, principal_axes:[3], normals:{share_outward, median_deg}, frames, keyframes:[{id,rmse_mm,visibility_conflict,discarded}], isolation:{kept, share, fallback, unsure}, markers:{listed, on_surface}}` | `ScanPass`, `KeyframeInfo` `model.rs:196-224`, `isolation::ObjectMask`, `app_project.rs::markers_on_surface` | ms |
+| `project.inspect` | What is open, which passes, where the stage is | `{}` → `{name, dirty, tab, stage, reference, passes:[{id,name,frames,points,visible,included,weight,align}], merged, cleaned, mesh, busy, undo:[labels]}` | app fields `ScanCraftApp` `app.rs:568`, `PassMeta` `project.rs:201`, `History` `model.rs:869` (needs `scancraft-project`) | ms |
+| `pass.inspect` | One pass in detail | `{pass}` → `{points, bbox, centroid, principal_axes:[3], normals:{share_outward, median_deg}, frames, keyframes:[{id,rmse_mm,visibility_conflict,discarded}], isolation:{kept, share, fallback, unsure}, markers:{listed, on_surface}}` | `ScanPass`, `KeyframeInfo` `model.rs:242`, `isolation::ObjectMask`, `app_project.rs::markers_on_surface` `:142`; bbox/centroid/PCA/normal share from the cloud are new (S) | ms |
 | `align.report` | The stored alignment of a pass | `{pass}` → `{method, quality:{overlap, rmse_mm, visibility_conflict, below_support, slide_mm, shell:{pairs,fraction,offset_mm,iqr_mm,piercing}}, verdict, score, agreement:{rotation_deg,offset_mm}, reverse_check, consistent, ambiguity:{ratio, rival:{…}}, doubt}` | `scancraft_align::quality::Quality` (`quality.rs:28-86`), `RobustAlignment` (`global.rs:240-277`), `PlacementDoubt` `project.rs` | ms |
 | `align.compare` | Signed offsets of one pass over another, split by facing; the shell/plate check | `{source, target, transform?="current", bins?}` → `{same_facing:{share,median,iqr,p10,p90}, opposite_facing:{…}, coverage:{within_0.5,1,3,15_mm}, poke_through_share, crossing, below_support_share}` | **missing**; test-side Python now; `crates/scancraft-align` already computes the pieces (`quality::evaluate`, `eval.rs::Dist`) | – (S–M) |
-| `align.candidates` | The placements of the last Auto Align | `{pass}` → `[{kind: candidate\|alternative\|best, voxel_mm, reversed, score, verdict, quality, symmetry, marker_fit}]` | `RobustAlignment.candidates/alternatives/best` (`global.rs:240-251`); needs Auto Align to keep its result for the tool (`align_auto` `app_project.rs:788` drops it after the preview) | ms |
+| `align.candidates` | The placements of the last Auto Align | `{pass}` → `[{kind: candidate\|alternative\|best, voxel_mm, reversed, score, verdict, quality, symmetry, marker_fit}]` | `RobustAlignment.candidates/alternatives/best` (`global.rs:240-251`), kept today as `JobResult::Aligned { placements }` (`app_project.rs:807-815`, `alignment::placements`); only needs exposing | ms |
 | `align.diff` | How far two transforms are apart, on the pass's points | `{pass, a, b}` → `{rotation_deg, translation_mm, largest_mm}` | `rotation_angle`, `rms_displacement_on`, `align_ply.rs::displacement_on` (`scancraft-align/src/lib.rs:164-186`) | ms |
 | `markers.list` | Revo's sticker map and what the meshers will cut | `{pass}` → `[{id, centre, normal, radius_mm, on_surface, site:{rms_mm, fill, fair}}]` | `scancraft_io::read_marker_framework`, `scancraft_mesh::solid::marker_sites`, `PrepareReport.marker_outcomes` | ms |
 | `isolation.report` | What Isolate Object chose | `{pass}` → `{kept, share, fallback, unsure:{reason, margin}, support_plane, pieces}` | `scancraft_fusion::segment_object_checked`, `whole_by_default`; `isolation.rs::from_segmentation` | ms |
 | `clean.holes` | The mesh's boundary loops with sizes | `{layer="mesh"}` → `[{id, perimeter_mm, area_mm2, centre, normal, through?}]` | `scancraft_mesh::holes::HoleFiller::find_holes`; "through" pairing is **missing** (S) | ms |
 | `mesh.report` | Everything known about a mesh without truth | `{layer="mesh"}` → `{vertices, triangles, watertight, manifold, components, genus, boundary_loops:[…], non_manifold_edges, inconsistent_edges, self_intersections, folded_edges, volume_mm3, area_mm2, wall_median_mm, origins:{measured,marker,hole,completed}, to_data:{p50,p95,p99,share>0.2mm}}` | `MeshMetrics::analyze` (`metrics.rs:6-30`), `solid::topo::analyze`, `solid::cleanup::{self_intersections, folded_edges}`, `SolidReport` (`solid.rs:342-420`); `to_data` is new and cheap (S) | ms–s |
-| `settings.describe` | Defaults, ranges, units of every parameter | `{}` → `{merge:{pitch_mm:{default,min,max}}, reconstruct:{cell_mm,detail,…}, solid:{cell_mm,…,keep_open}, clean:{…}, align:{…}}` | `Settings` (`app.rs:86-180`), `SurfaceConfig`, `SolidConfig`, `HoleFiller`; **missing** (S) but mechanical | ms |
+| `settings.describe` | Defaults, ranges, units of every parameter | `{}` → `{merge:{pitch_mm:{default,min,max}}, reconstruct:{cell_mm,detail,…}, solid:{cell_mm,…,keep_open}, clean:{…}, align:{…}}` | `Settings` (`app.rs:103`), `SurfaceConfig`, `SolidConfig`, `HoleFiller`; **missing** (S) but mechanical | ms |
 | `history.list` | Undo steps, names, current position, memory | `{}` → `{steps:[{label, done}], current, memory_bytes, limit}` | `History` (`model.rs:869-966`) | ms |
 
 ### 2.2 Judge — read-only, makes the agent's decisions evidence-based
 
+Already readable without ground truth: alignment overlap, RMSE, visibility conflict, the shell
+(wall pairs / offset / IQR / piercing), slide, below-support, score, ambiguity and agreement;
+mesh watertight/manifold/components/genus/boundary loops/defects/wall/vertex origins; isolation
+kept share, fallback and "unsure". Missing and cheap to add: signed offsets split by facing and
+coverage bins, mesh-to-data distance, local roughness, hole pairing, worst-place clustering, and
+the render.
+
 | Tool | Purpose | Input → output | Built on / missing | Cost |
 | --- | --- | --- | --- | --- |
 | `view.render` | A picture of a view with a fixed camera, plus the camera | `{layers:[{pass?\|merged\|cleaned\|mesh, transform?}], colour_by:"pass"\|"normal"\|"offset"\|"quality"\|"colour", view:"top"\|"front"\|"principal:1..3"\|"home"\|{orbit}, width?≤2048, height?, section?}` → PNG + `{camera, mm_per_px}` | CPU renderer in `crates/scancraft-align/examples/align_ply.rs` (`render`, ~544) — lift into `scancraft-inspect` (M); later an offscreen wgpu path of `scancraft-render` | 0.5–2 |
+| `ui.screenshot` | The app window as the user sees it (bridged only) | `{}` → PNG | egui viewport screenshot behind `--auto shot:` (`dev.rs`) | 0.2 |
 | `view.section` | A 1 mm slab through the model, layers coloured, gap statistics | `{plane\|axis+at, width_mm=1, layers}` → PNG + `{gaps:[{pair, median, iqr, crossings}]}` | **missing** (M) | – |
 | `view.offset_map` | Source coloured by signed offset to a target | `{source, target, transform?, scale?}` → PNG + legend | `align_ply` offset map + `overlap::point_offsets` (`overlap.rs:401`); packaging missing (S) | – |
 | `quality.worst_places` | Ranked worst regions (the review tool of `merge-and-ai.md` §6) | `{layer, metric:"offset"\|"roughness"\|"deviation", top=10}` → `[{index, centre, normal, value_mm, area_mm2, render?}]` | **missing** (M); needs a deviation field and a clustering pass, no truth | – |
@@ -150,9 +174,9 @@ bound on what a model with eyes would do.
 | `pass.delete` | `{pass}` (Destructive) | Delete a pass | `app.rs::delete_pass` `:2444` | ms |
 | `pass.set` | `{pass, included?, weight?, visible?}` | Include/weight/visibility for merge and Make Solid | `app_project.rs::set_included/set_weight` | ms |
 | `pass.set_reference` | `{pass}` | Make it the reference; relabels only (`rebase_project`) | `app_project.rs::set_reference` `:630` | ms |
-| `clean.plane_cut` | `{target, margin_mm=0.5, plane:"auto"\|"grid"\|{point,normal}, isolate=true}` | Delete below the plane, then Isolate Object on what stood on it | `plane_cut.rs::find_start`, `scancraft_fusion::{find_table, cut_deletes_its_body, segment_on_table_with_margin}`, `KnownTable::around` | <1 |
+| `clean.plane_cut` | `{target, margin_mm=0.5, plane:"auto"\|"grid"\|{point,normal}, isolate=true}` | Delete below the plane, then Isolate Object on what stood on it | `plane_cut.rs::find_start`, `scancraft_fusion::{find_table, cut_deletes_its_body, segment_on_table_with_margin}`, `KnownTable::around` | 4–13 incl. isolation (real S1 4.2, S2 8.3, S3 13.4) |
 | `clean.find_table` | `{target}` | Place the plane on the found table (skips the safety net) | `plane_cut.rs::find_start` | <1 |
-| `clean.isolate` | `{target, mode:"auto"\|"click", point?, keep?}` | Keep the object / a clicked cluster | `isolation.rs::segment`, `scancraft_fusion::segment_object_checked` | 1–2 |
+| `clean.isolate` | `{target, mode:"auto"\|"click", point?, keep?}` | Keep the object / a clicked cluster | `isolation.rs::segment`, `scancraft_fusion::segment_object_checked` | 1.6–5.3 (real S1–S3) |
 | `clean.keep_whole` | `{pass}` | Keep an "unsure" isolation whole | `isolation.rs::ObjectMask::keep_whole` | ms |
 | `clean.outliers` | `{targets, k=12, sigma=3.0}` | Remove statistical outliers (Merge's rule) | `app_clean.rs`, `Tool::Outliers` | s |
 | `clean.strays` | `{targets, laser_only=true}` | Remove laser-line strays behind the surface | `scancraft_mesh::prepare::drop_behind_strays`, `Tool::Strays` | s |
@@ -208,11 +232,12 @@ is measured from the project's own data.
 
 ## 4. Use cases with measured experiments
 
-The loop in every experiment is `crates/scancraft-synth/examples/agent_sweep.rs` (commit
-`deacc54`, base `cb7d7af`). It may only see a JSON object built from the library calls named in
-section 2 (no truth); the truth is applied afterwards by the same example. The policies are
-deterministic stand-ins for a model: a model would read the same fields and could do better (in
-particular with `view.render`), so these numbers are lower bounds on the loop's value.
+The loop in every experiment is `crates/scancraft-synth/examples/agent_sweep.rs` (measured at
+commit `deacc54`; `26b4ca5` only adds an output field and comments; base `cb7d7af`). It may only
+see a JSON object built from the library calls named in section 2 (no truth); the truth is
+applied afterwards by the same example. The policies are deterministic stand-ins for a model: a
+model would read the same fields and could do better (in particular with `view.render`), so these
+numbers are lower bounds on the loop's value.
 
 Run (synthetic scenes generated into `$HOME/synth`, real scans from `tools/testdata/fetch.sh`):
 
@@ -254,9 +279,11 @@ among those; else at least four agreeing markers; else the default.
 | `shell_three_pass` pass 3 | 180.00 / 130.58 | 180.00 / 130.58 | 5.36 / 22.06 | 7 |
 
 The wall rule fixed the grille and the screw plate: 2 fixed, 1 worse, 3 unchanged (plus the 3
-already-right rows untouched: 9 pass alignments). On `flat_vents` the wrong placement is a 180°
-turn about the plate normal that maps the plate onto itself; its wall pairs are *tighter* than the
-true pose's, so a wall-only rule prefers it. What distinguishes them is the through-slot detail,
+already-right rows untouched: 9 pass alignments). On those two the wrong pose is a half turn
+about an **in-plane** axis (the plates laid face to face), so the two faces stop pairing and the
+wall signal is decisive. On `flat_vents` the wrong placement is a 180° turn about the plate
+**normal**, which maps the plate onto itself: the wall survives, and its pairs are actually
+*tighter* than the true pose's, so a wall-only rule prefers it. What distinguishes them is the through-slot detail,
 which no current tool reports on wall pairs (a `check_overlap` mode that measures along a pass's
 own normals and a fine check inside wall pairs would; effort M). `box_edges` is a block seen from
 two sides whose opposite faces are 30 mm apart, outside the shell range; the true pose is in the
@@ -276,13 +303,14 @@ points) — never truth.
 
 **Result** (3 scenes, cells 0.4 / 0.5 / 0.6 / 0.8, cleaned, `agent_sweep solid-cell`):
 
-| Scene | Default 0.4: features failed / RMS | Agent: cell, failed / RMS | Oracle: cell, failed / RMS | Builds / s |
+| Scene | Default 0.4: features lost / RMS | Agent: cell, features lost / RMS | Oracle: cell, features lost / RMS | Builds / s |
 | --- | --- | --- | --- | --- |
 | `flat_vents` | 0 / 0.407 | 0.8, **1** / 0.052 | 0.5, 0 / 0.269 | 4 / 106 |
 | `perforated_grille` | 0 / 0.516 | 0.8, 0 / 0.399 | 0.8, 0 / 0.399 | 4 / 38 |
 | `thin_fins` | 0 / 0.749 | 0.5, 0 / 0.753 | 0.6, 0 / 0.737 | 4 / 17 |
 
-The default was right on all three; the agent lost the 1.5 mm slot on `flat_vents` (its RMS is
+(Times are from a run with another evaluation beside it on the 6-CPU sandbox: for scale, not a
+benchmark.) The default was right on all three; the agent lost the 1.5 mm slot on `flat_vents` (its RMS is
 *smaller* only because the coarser mesh smooths noise — RMS to the true surface is not a fidelity
 metric once a feature is gone). The metric the rule used (p99 distance of the mesh to the
 measured points) is dominated by the invented surfaces (hole fills, the unseen underside) and
@@ -315,7 +343,7 @@ option — about 1 s each), against the labels (part points kept, table points k
 | Table kept (max) | 0.0000 | 0.0010 | 0.0010 |
 
 The 30 cuts the agent applies are all the found table at 0.2 mm instead of 0.5 mm: it keeps
-0.3–3.5 percentage points more of each part with the table still gone. The 13 passes it declines
+0–3.5 percentage points more of each part (mean 0.9) with the table still gone. The 13 passes it declines
 to cut are the table-less ones (fused exports, the outside passes of the shell and two-pass
 scenes); there not cutting is right.
 
@@ -397,8 +425,10 @@ command registry + job ids (L), gate + panel (M–L). This matches the design st
   its failure modes differ. A model that ignores the fine-detail trap would also choose the
   `flat_vents` half-turn; the skill must name it.
 - Synthetic scenes are exact but clean in ways real scans are not (calibration, colour, motion).
-  The alignment use case should be repeated on the published Revo scans once the shots that need
-  it exist; those scans' markers are the truth check (`tests/real_data.rs`).
+  The published Revo scans have **no independent pose truth**: the marker fit is the same evidence
+  the agent uses, so it cannot also be the oracle (`merge-and-ai.md` §3 says the older "verified"
+  transforms are 1.05–1.15° / 2–2.5 mm off the marker fit). A real-scan demo can show the loop
+  reaching the marker-consistent pose and the 3.06 mm wall, not a truth-scored gain.
 - The experiments measure the *decision*, not the UX: tool cost, async behaviour, token size and
   how the chat presents a proposal are still to be built and felt.
 - No scanner was touched. The `device.*` safety model is inherited from `docs/HANDOFF.md` §3 and
