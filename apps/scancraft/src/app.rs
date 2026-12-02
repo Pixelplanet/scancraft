@@ -7344,6 +7344,126 @@ mod tests {
         p.position[0].abs() <= 40.01 && p.position[1].abs() <= 30.01 && p.position[2] <= 2.01
     }
 
+    /// A 1 mm grid on the quad `o + s * a + t * b` (s, t in 0..=1), normals `a x b`.
+    fn push_quad(points: &mut Vec<Point3D>, o: Vec3, a: Vec3, b: Vec3, skip: impl Fn(Vec3) -> bool) {
+        let n = a.cross(b).normalize();
+        let (na, nb) = ((a.length() / 1.0) as usize, (b.length() / 1.0) as usize);
+        for i in 0..=na {
+            for j in 0..=nb {
+                let p = o + a * (i as f32 / na as f32) + b * (j as f32 / nb as f32);
+                if !skip(p) {
+                    points.push(Point3D::new(p.to_array()).with_normal(n.to_array()));
+                }
+            }
+        }
+    }
+
+    /// The review's table-less object: a 90 x 60 flat top at z = 60, a body widening to 110 x 80
+    /// at z = 0 (four slanted sides, no bottom), and a 30 x 30 x 40 bump on the top.
+    fn tapered_table_less_object() -> Vec<Point3D> {
+        let mut points = Vec::new();
+        let bump_foot = |p: Vec3| p.x.abs() <= 15.0 && p.y.abs() <= 15.0;
+        push_quad(&mut points, Vec3::new(-45.0, -30.0, 60.0), Vec3::X * 90.0, Vec3::Y * 60.0, bump_foot);
+        for (o, a, b) in [
+            (Vec3::new(55.0, -40.0, 0.0), Vec3::Y * 80.0, Vec3::new(-10.0, 10.0, 60.0)),
+            (Vec3::new(-55.0, 40.0, 0.0), -Vec3::Y * 80.0, Vec3::new(10.0, -10.0, 60.0)),
+            (Vec3::new(55.0, 40.0, 0.0), -Vec3::X * 110.0, Vec3::new(-10.0, -10.0, 60.0)),
+            (Vec3::new(-55.0, -40.0, 0.0), Vec3::X * 110.0, Vec3::new(10.0, 10.0, 60.0)),
+        ] {
+            push_quad(&mut points, o, a, b, |_| false);
+        }
+        push_quad(&mut points, Vec3::new(-15.0, -15.0, 100.0), Vec3::X * 30.0, Vec3::Y * 30.0, |_| false);
+        for (o, a) in [
+            (Vec3::new(15.0, -15.0, 60.0), Vec3::Y * 30.0),
+            (Vec3::new(-15.0, 15.0, 60.0), -Vec3::Y * 30.0),
+            (Vec3::new(15.0, 15.0, 60.0), -Vec3::X * 30.0),
+            (Vec3::new(-15.0, -15.0, 60.0), Vec3::X * 30.0),
+        ] {
+            push_quad(&mut points, o, a, Vec3::Z * 40.0, |_| false);
+        }
+        points
+    }
+
+    /// A turntable (R 100, top at z = 30) on a desk with only a 15 mm ring of desk in view (front
+    /// half), and a R 25, 10 mm high cylinder on it: `find_table`'s beside rule refuses this small
+    /// desk ring (`clean-step.md` §3.5).
+    fn turntable_with_small_desk_ring() -> Vec<Point3D> {
+        let mut points = Vec::new();
+        let mut add = |p: Vec3, n: Vec3| points.push(Point3D::new(p.to_array()).with_normal(n.to_array()));
+        for i in -115..=115 {
+            for j in -115..=115 {
+                let (x, y) = (i as f32, j as f32);
+                let r = (x * x + y * y).sqrt();
+                if (100.0..=115.0).contains(&r) && y < 0.0 {
+                    add(Vec3::new(x, y, 0.0), Vec3::Z);
+                }
+            }
+        }
+        for k in 0..628 {
+            let a = k as f32 / 628.0 * std::f32::consts::TAU;
+            let n = Vec3::new(a.cos(), a.sin(), 0.0);
+            if n.y >= 0.0 {
+                continue;
+            }
+            for z in 0..=30 {
+                add(n * 100.0 + Vec3::Z * z as f32, n);
+            }
+        }
+        for i in -100..=100 {
+            for j in -100..=100 {
+                let (x, y) = (i as f32, j as f32);
+                let r = (x * x + y * y).sqrt();
+                if r <= 100.0 && r >= 25.0 {
+                    add(Vec3::new(x, y, 30.0), Vec3::Z);
+                }
+            }
+        }
+        for k in 0..157 {
+            let a = k as f32 / 157.0 * std::f32::consts::TAU;
+            let n = Vec3::new(a.cos(), a.sin(), 0.0);
+            for z in 30..=40 {
+                add(n * 25.0 + Vec3::Z * z as f32, n);
+            }
+        }
+        for i in -25..=25 {
+            for j in -25..=25 {
+                if ((i * i + j * j) as f32) < 625.0 {
+                    add(Vec3::new(i as f32, j as f32, 40.0), Vec3::Z);
+                }
+            }
+        }
+        points
+    }
+
+    /// A 300 x 300 mm table (1 mm grid, +-0.2 mm noise) with a 20 mm block on it: the table is
+    /// most of the scan, so the 0.5 mm margin deletes more than half of it.
+    fn big_table_small_part() -> Vec<Point3D> {
+        let mut points = Vec::new();
+        let mut state = 12345u64;
+        let mut noise = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((state >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+        };
+        for i in 0..=300 {
+            for j in 0..=300 {
+                let (x, y) = (-150.0 + i as f32, -150.0 + j as f32);
+                if x.abs() > 12.0 || y.abs() > 12.0 {
+                    points.push(Point3D::new([x, y, 0.2 * noise()]).with_normal([0.0, 0.0, 1.0]));
+                }
+            }
+        }
+        for (o, a) in [
+            (Vec3::new(10.0, -10.0, 0.0), Vec3::Y * 20.0),
+            (Vec3::new(-10.0, 10.0, 0.0), -Vec3::Y * 20.0),
+            (Vec3::new(10.0, 10.0, 0.0), -Vec3::X * 20.0),
+            (Vec3::new(-10.0, -10.0, 0.0), Vec3::X * 20.0),
+        ] {
+            push_quad(&mut points, o, a, Vec3::Z * 20.0, |_| false);
+        }
+        push_quad(&mut points, Vec3::new(-10.0, -10.0, 20.0), Vec3::X * 20.0, Vec3::Y * 20.0, |_| false);
+        points
+    }
+
     /// Opens Plane Cut and waits for the table search.
     fn open_plane_cut(app: &mut ScanCraftApp) {
         app.open_tool(Tool::PlaneCut);
@@ -7379,6 +7499,84 @@ mod tests {
         assert!(app.passes[0].meta.table_cut.is_some_and(|t| t.margin_mm == 0.5 && t.plane.normal.dot(Vec3::Z) > 0.9999));
         assert!(app.plane_cut.is_none() && app.tool.is_none());
         assert!(app.status.contains("points below the plane removed"), "{}", app.status);
+    }
+
+    /// The safety net: the review's table-less object's flat top passes `find_table`, but the cut
+    /// would delete most of the scan and most of that is the object's body below the face. Plane
+    /// Cut starts at the grid instead; Find Table, the user's own request, still puts it on the
+    /// face.
+    #[test]
+    fn plane_cut_refuses_a_flat_top_with_its_body_below_it() {
+        let mut app = app();
+        add_fixed_pass(&mut app, 1, tapered_table_less_object(), Transform::default());
+        app.settings.plane_isolate = false;
+        open_plane_cut(&mut app);
+        let s = app.plane_cut.as_ref().unwrap();
+        assert_eq!(s.source, crate::plane_cut::PlaneSource::Grid, "the face is no table to start on");
+        assert!(s.face_refused);
+        assert!(app.status.contains("A flat face was found, but most of the scan lies below it"), "{}", app.status);
+        assert!(app.status.contains("the plane starts at the grid"), "{}", app.status);
+        let (n, d) = s.plane();
+        assert!(n.dot(Vec3::Z) > 0.999, "{n}");
+        assert!((-d).abs() < 1.0, "at the grid (z = 0), not on the face at z = 60: {:.1}", -d);
+        let (removed, total, _) = app.plane_counts().unwrap();
+        assert!(removed * 20 < total, "the grid cut deletes only the lowest rows: {removed} of {total}");
+        // Find Table places the plane on the face anyway (the card warns what the cut does).
+        app.plane_find_table();
+        finish_job(&mut app);
+        let s = app.plane_cut.as_ref().unwrap();
+        assert_eq!(s.source, crate::plane_cut::PlaneSource::Table);
+        assert!(!s.face_refused, "an explicit Find Table is not refused");
+        let (n, d) = s.plane();
+        assert!(n.dot(Vec3::Z) > 0.999, "{n}");
+        assert!((-d - 60.0).abs() < 0.5, "on the face at z = 60: {:.1}", -d);
+        assert!(app.status.starts_with("Table found"), "{}", app.status);
+        let (removed, total, _) = app.plane_counts().unwrap();
+        assert!(removed > total / 2, "there the cut does delete most of the object: {removed} of {total}");
+    }
+
+    /// The safety net does not refuse a table that holds most of the scan: the margin deletes
+    /// most of the table, but those points are its own surface, not a body clearly below it.
+    #[test]
+    fn plane_cut_starts_on_a_table_that_holds_most_of_the_scan() {
+        let mut app = app();
+        add_fixed_pass(&mut app, 1, big_table_small_part(), Transform::default());
+        app.settings.plane_isolate = false;
+        open_plane_cut(&mut app);
+        let s = app.plane_cut.as_ref().unwrap();
+        assert_eq!(s.source, crate::plane_cut::PlaneSource::Table);
+        assert!(!s.face_refused);
+        assert!(app.status.starts_with("Table found"), "{}", app.status);
+        let (n, d) = s.plane();
+        assert!(n.dot(Vec3::Z) > 0.999, "{n}");
+        assert!(d.abs() < 0.5, "on the table at z = 0: {d}");
+        let (removed, total, _) = app.plane_counts().unwrap();
+        assert!(removed > total / 2, "the margin deletes most of the table itself: {removed} of {total}");
+        assert!(app.plane_apply_blocked().is_none());
+    }
+
+    /// The small-desk-ring trade-off (`clean-step.md` §3.5): `find_table` refuses a turntable
+    /// with only 15 mm of desk in view, so Plane Cut starts at the grid. That start is usable: it
+    /// deletes nothing of the scene (there is nothing below the desk), so the part and support are
+    /// kept; Pick Surface puts the plane on the turntable's top.
+    #[test]
+    fn plane_cut_on_a_turntable_with_a_thin_desk_ring_starts_at_the_grid_and_keeps_the_part() {
+        let mut app = app();
+        add_fixed_pass(&mut app, 1, turntable_with_small_desk_ring(), Transform::default());
+        app.settings.plane_isolate = false;
+        open_plane_cut(&mut app);
+        let s = app.plane_cut.as_ref().unwrap();
+        assert_eq!(s.source, crate::plane_cut::PlaneSource::Grid, "find_table refuses the 15 mm desk ring");
+        assert!(!s.face_refused, "that refusal is find_table's, not the safety net");
+        assert!(app.status.contains("No table found"), "{}", app.status);
+        let (n, d) = s.plane();
+        assert!(n.dot(Vec3::Z) > 0.999, "{n}");
+        assert!((-d).abs() < 0.5, "at the desk (z = 0): {:.1}", -d);
+        let (removed, total, _) = app.plane_counts().unwrap();
+        let below_half = app.passes[0].layer.cloud.points.iter().filter(|p| p.position[2] < 0.5).count();
+        assert_eq!(removed, below_half, "only the desk's own surface and the wall's bottom row go");
+        assert!(removed * 4 < total, "no part of the object (z >= 30) or its support goes: {removed} of {total}");
+        assert!(app.passes[0].layer.cloud.points.iter().filter(|p| p.position[2] > 29.5).count() > 1000);
     }
 
     #[test]

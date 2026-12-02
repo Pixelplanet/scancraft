@@ -8,7 +8,7 @@
 //! | --- | --- |
 //! | import a PLY and its `marker_framework.mkf` | `apps/scancraft/src/imports.rs::read_scan`, `markers_beside`; `project.rs::PassMarker::from_revo` |
 //! | object isolation (`whole_scene: false`) | `isolation.rs::segment`, `from_segmentation` (200 points / 5 %) |
-//! | Plane Cut at its automatic placement ([`plane_cut`]) | `plane_cut.rs::find_start` (`find_table`, up +Z, 400 k sample), `keep_above` |
+//! | Plane Cut at its automatic placement ([`plane_cut`]) | `plane_cut.rs::find_start` (`find_table`, up +Z, 400 k sample), `find_start`'s safety net (`scancraft_fusion::cut_deletes_its_body`), `keep_above` |
 //! | isolation after the cut ([`isolate_after_cut`]) | `isolation.rs::segment` with a table (`segment_on_table`), `from_segmentation` |
 //! | an imported pass's surfels (count 2) | `project.rs::PassSource::surfels`, `FIXED_OBSERVATIONS` |
 //! | listed markers on the surface | `app_project.rs::markers_on_surface`, `placed_markers` (3 mm, radius >= 2 mm) |
@@ -192,6 +192,9 @@ pub struct PlaneCut {
     pub table: KnownTable,
     /// Per point: above the cut (kept).
     pub kept: Vec<bool>,
+    /// The safety net (`plane_cut.rs::find_start`): the table found would delete most of the
+    /// scan and most of that lies clearly below the plane, so the app starts at the grid instead.
+    pub face_not_table: bool,
     pub seconds: f64,
 }
 
@@ -207,7 +210,10 @@ pub fn plane_cut(points: &[Point3D], margin_mm: f32) -> PlaneCut {
     let sample: Vec<&Point3D> = points.iter().step_by(stride).collect();
     let positions: Vec<Vec3> = sample.iter().map(|p| Vec3::from(p.position)).collect();
     let normals: Vec<Vec3> = sample.iter().map(|p| Vec3::from(p.normal).normalize_or_zero()).collect();
-    let fit = find_table(&positions, Some(&normals), &SegmentConfig::default(), Some(Vec3::Z));
+    let found = find_table(&positions, Some(&normals), &SegmentConfig::default(), Some(Vec3::Z));
+    // The safety net (`plane_cut.rs::start`): a flat face whose body widens below it is no table.
+    let face_not_table = found.is_some_and(|f| scancraft_fusion::cut_deletes_its_body(&positions, &f.plane, margin_mm));
+    let fit = found.filter(|_| !face_not_table);
     let plane = fit.map(|f| f.plane).unwrap_or_else(|| {
         let low = positions.iter().filter(|p| p.is_finite()).map(|p| p.z).fold(f32::INFINITY, f32::min);
         let c = positions.iter().filter(|p| p.is_finite()).sum::<Vec3>() / positions.len().max(1) as f32;
@@ -215,7 +221,7 @@ pub fn plane_cut(points: &[Point3D], margin_mm: f32) -> PlaneCut {
     });
     let table = KnownTable::around(plane, margin_mm, positions.iter().copied());
     let kept = points.iter().map(|p| table.plane.height_of(Vec3::from(p.position)) >= margin_mm).collect();
-    PlaneCut { fit, table, kept, seconds: t0.elapsed().as_secs_f64() }
+    PlaneCut { fit, table, kept, face_not_table, seconds: t0.elapsed().as_secs_f64() }
 }
 
 /// Isolation of what the cut kept (`isolation.rs::segment` with the pass's table cut), as a mask

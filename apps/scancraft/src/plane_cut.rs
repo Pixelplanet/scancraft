@@ -13,7 +13,7 @@ use glam::{Quat, Vec2, Vec3};
 use rayon::prelude::*;
 use scancraft_align::{FitConfig, Primitive, Surface};
 use scancraft_core::{Point3D, PointCloud, Transform};
-use scancraft_fusion::{find_table, footprint_centre, KnownTable, SegmentConfig, SupportPlane, TableSource};
+use scancraft_fusion::{cut_deletes_its_body, find_table, footprint_centre, KnownTable, SegmentConfig, SupportPlane, TableSource};
 
 use crate::app::{ScanCraftApp, Tone};
 use crate::isolation;
@@ -128,6 +128,9 @@ pub struct HandleGeometry {
 pub struct PlaneStart {
     pub base: Basis,
     pub source: PlaneSource,
+    /// A flat face was found, but the cut would delete most of the scan and most of that lies
+    /// clearly below the plane ([`cut_deletes_its_body`]): the plane starts at the grid instead.
+    pub face_refused: bool,
     pub fit_rms_mm: Option<f32>,
     /// The shown points (project frame), at most [`SAMPLE_POINTS`].
     pub sample: Arc<Vec<Vec3>>,
@@ -145,6 +148,8 @@ pub struct PlaneStart {
 pub struct PlaneCutState {
     pub base: Basis,
     pub source: PlaneSource,
+    /// See [`PlaneStart::face_refused`].
+    pub face_refused: bool,
     pub fit_rms_mm: Option<f32>,
     /// Along the kept-side normal; + deletes more.
     pub offset_mm: f32,
@@ -175,6 +180,7 @@ impl PlaneCutState {
         PlaneCutState {
             base: start.base,
             source: start.source,
+            face_refused: start.face_refused,
             fit_rms_mm: start.fit_rms_mm,
             offset_mm: 0.0,
             tilt_x_deg: 0.0,
@@ -403,21 +409,29 @@ fn sample_of(points: impl ExactSizeIterator<Item = Point3D> + Clone, max: usize)
 
 /// The "Finding the table" job: the table under all `targets` together (and under each on its
 /// own), the sample for counting and (with `pickable`) the surface for Pick Surface. `grid_z`:
-/// where the plane starts without a table.
-pub fn start(targets: Vec<(CleanTarget, Arc<PointCloud>)>, grid_z: f32, pickable: bool) -> PlaneStart {
+/// where the plane starts without a table. `margin_mm` is the cut's margin, so the safety net
+/// judges the cut the tool would apply. With `trust_face` (Find Table asked for the plane) the
+/// safety net is skipped: a flat face the user put the plane on stays a table.
+pub fn start(targets: Vec<(CleanTarget, Arc<PointCloud>)>, grid_z: f32, pickable: bool, margin_mm: f32, trust_face: bool) -> PlaneStart {
     let total: usize = targets.iter().map(|(_, c)| c.len()).sum();
     let shown: Vec<CleanTarget> = targets.iter().map(|(t, _)| *t).collect();
     let all = || targets.iter().flat_map(|(_, c)| c.points.iter().copied());
     let stride = (total / SAMPLE_POINTS).max(1);
     let picked: Vec<Point3D> = all().step_by(stride).collect();
     let picked = crate::app::with_real_normals(picked);
-    let fit = find_start(&picked);
-    let per_target = if targets.len() > 1 {
+    let sample: Vec<Vec3> = picked.iter().map(|p| Vec3::from(p.position)).collect();
+    let found = find_start(&picked);
+    // The safety net: a flat top whose body widens below it can pass `find_table`'s checks, and
+    // the cut would then delete most of the object. Such a plane is no table to start on.
+    let face_refused = !trust_face && found.is_some_and(|f| cut_deletes_its_body(&sample, &f.plane, margin_mm));
+    let fit = found.filter(|_| !face_refused);
+    let per_target = if face_refused {
+        targets.iter().map(|(t, _)| (*t, None)).collect()
+    } else if targets.len() > 1 {
         targets.iter().map(|(t, c)| (*t, find_start(&crate::app::with_real_normals(sample_of(c.points.iter().copied(), SAMPLE_POINTS / targets.len()))).map(|f| f.plane))).collect()
     } else {
         targets.iter().map(|(t, _)| (*t, fit.map(|f| f.plane))).collect()
     };
-    let sample: Vec<Vec3> = picked.iter().map(|p| Vec3::from(p.position)).collect();
     let (plane, source) = match fit {
         Some(f) => (f.plane, if f.source == TableSource::Lowest { PlaneSource::Lowest } else { PlaneSource::Table }),
         None => {
@@ -433,6 +447,7 @@ pub fn start(targets: Vec<(CleanTarget, Arc<PointCloud>)>, grid_z: f32, pickable
     PlaneStart {
         base: Basis::new(origin, plane.normal),
         source,
+        face_refused,
         fit_rms_mm: fit.map(|f| f.rms_mm),
         sample: Arc::new(sample),
         total,
@@ -501,6 +516,12 @@ impl ScanCraftApp {
     /// With the card already open (the shown passes changed) the job runs again and the card
     /// keeps its plane until it is done.
     pub(crate) fn start_plane_cut(&mut self) -> bool {
+        self.start_plane_cut_with(false)
+    }
+
+    /// [`start_plane_cut`], and whether the safety net is skipped: Find Table asks for the flat
+    /// face it finds even when the cut would take the object's body with it.
+    fn start_plane_cut_with(&mut self, trust_face: bool) -> bool {
         let shown = self.plane_targets();
         if self.plane_cut.as_ref().is_some_and(|s| s.shown == shown) {
             return true;
@@ -511,7 +532,8 @@ impl ScanCraftApp {
         }
         self.plane_cut_started = Some(shown);
         let grid_z = targets.iter().map(|(_, c)| c.bbox.min.z).reduce(f32::min).unwrap_or(0.0);
-        self.spawn_job("Finding the table", move || JobResult::PlaneCutReady(Box::new(start(targets, grid_z, true))));
+        let margin = self.settings.plane_margin_mm;
+        self.spawn_job("Finding the table", move || JobResult::PlaneCutReady(Box::new(start(targets, grid_z, true, margin, trust_face))));
         true
     }
 
@@ -589,6 +611,9 @@ impl ScanCraftApp {
                 "Shown passes changed: the plane stays where you put it".to_string()
             }
             None => match state.source {
+                PlaneSource::Grid if state.face_refused => {
+                    "A flat face was found, but most of the scan lies below it: the plane starts at the grid. Find Table or Pick Surface puts it there anyway".to_string()
+                }
                 PlaneSource::Grid => "No table found: the plane starts at the grid".to_string(),
                 PlaneSource::Lowest => "Lowest flat surface found: drag the arrow to move the plane".to_string(),
                 _ => "Table found: drag the arrow to move the plane".to_string(),
@@ -610,7 +635,9 @@ impl ScanCraftApp {
             return;
         }
         self.plane_cut = None;
-        self.start_plane_cut();
+        // Find Table is the user's own request: a flat face the safety net refused is placed
+        // anyway (the message says where the plane starts).
+        self.start_plane_cut_with(true);
     }
 
     /// Pick Surface's click: puts the plane on the flat area around `p` (project frame). Pick
@@ -733,7 +760,7 @@ impl ScanCraftApp {
             let ((n, d), table, flipped) = match plane {
                 Some(p) => p,
                 None => {
-                    let state = PlaneCutState::new(start(shown.iter().enumerate().map(|(i, c)| (CleanTarget::Pass(i as u32), Arc::clone(c))).collect(), grid_z, false));
+                    let state = PlaneCutState::new(start(shown.iter().enumerate().map(|(i, c)| (CleanTarget::Pass(i as u32), Arc::clone(c))).collect(), grid_z, false, margin, false));
                     (state.plane(), state.table_cut(margin), state.flipped)
                 }
             };
@@ -907,6 +934,7 @@ mod tests {
         PlaneCutState::new(PlaneStart {
             base: Basis::new(origin, normal),
             source: PlaneSource::Table,
+            face_refused: false,
             fit_rms_mm: None,
             sample: Arc::new(sample),
             total: n,

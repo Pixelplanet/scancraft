@@ -488,6 +488,34 @@ pub fn find_table(points: &[Vec3], normals: Option<&[Vec3]>, cfg: &SegmentConfig
     })
 }
 
+/// A safety net for Plane Cut: the cut at `margin_mm` through `plane` would delete more than this
+/// share of `points`...
+pub const FACE_DELETED_SHARE: f32 = 0.5;
+/// ...and more than this share of what it deletes lies more than [`FACE_DEEP_MM`] below the
+/// plane: the scan's own body under a flat face, not a table and its surface noise.
+pub const FACE_DEEP_SHARE: f32 = 0.6;
+pub const FACE_DEEP_MM: f32 = 3.0;
+
+/// Whether the cut at `margin_mm` through `plane` would take the scan's own body with it: more
+/// than [`FACE_DELETED_SHARE`] of `points` go, and more than [`FACE_DEEP_SHARE`] of those lie more
+/// than [`FACE_DEEP_MM`] below the plane. Plane Cut's safety net: [`find_table`]'s heuristics can
+/// still take the flat top of an object whose body widens below it for a table, and the cut would
+/// then delete most of the object. A table's own points are the surface and its noise, near the
+/// plane; the desk round a turntable is below it, but the turntable's top is most of what such a
+/// cut deletes, so the share stays below the threshold (measured 33-51 % on turntable scenes,
+/// against 77 % for a table-less object with its body under its top face).
+pub fn cut_deletes_its_body(points: &[Vec3], plane: &SupportPlane, margin_mm: f32) -> bool {
+    let (mut deleted, mut deep) = (0usize, 0usize);
+    for p in points {
+        let h = plane.height_of(*p);
+        if h < margin_mm {
+            deleted += 1;
+            deep += (h < -FACE_DEEP_MM) as usize;
+        }
+    }
+    deleted as f32 > FACE_DELETED_SHARE * points.len() as f32 && deep as f32 > FACE_DEEP_SHARE * deleted as f32
+}
+
 fn negate_plane(plane: Plane) -> Plane {
     Plane { normal: -plane.normal, d: -plane.d }
 }
@@ -1884,6 +1912,73 @@ mod tests {
             s.rect(Part::Table, Vec3::new(-120.0, -100.0, -60.0), Vec3::X * 240.0, Vec3::Y * 200.0, 1.0, &mut rng, |_| false);
             let fit = find_table(&s.points, Some(&s.normals), &SegmentConfig::default(), Some(Vec3::Z)).expect("the desk");
             assert!(fit.plane.normal.dot(Vec3::Z) > 0.9999 && fit.plane.height_of(Vec3::new(0.0, 0.0, -60.0)).abs() < 0.05, "{bump_w} x {bump_h}: {fit:?}");
+        }
+    }
+
+    /// The review's table-less object: a 90 x 60 top face at z = 60, a body widening to 110 x 80
+    /// at z = 0 (four slanted sides, no bottom), and a 30 x 30 x 40 bump on the top.
+    fn frustum_with_bump() -> Scene {
+        let mut rng = Lcg(6);
+        let mut s = Scene::default();
+        let bump_foot = |p: Vec3| (-15.0..=15.0).contains(&p.x) && (-15.0..=15.0).contains(&p.y);
+        s.rect(Part::Object, Vec3::new(-45.0, -30.0, 60.0), Vec3::X * 90.0, Vec3::Y * 60.0, 1.0, &mut rng, bump_foot);
+        for (o, a, b) in [
+            (Vec3::new(55.0, -40.0, 0.0), Vec3::Y * 80.0, Vec3::new(-10.0, 10.0, 60.0)),
+            (Vec3::new(-55.0, 40.0, 0.0), -Vec3::Y * 80.0, Vec3::new(10.0, -10.0, 60.0)),
+            (Vec3::new(55.0, 40.0, 0.0), -Vec3::X * 110.0, Vec3::new(-10.0, -10.0, 60.0)),
+            (Vec3::new(-55.0, -40.0, 0.0), Vec3::X * 110.0, Vec3::new(10.0, 10.0, 60.0)),
+        ] {
+            s.rect(Part::Object, o, a, b, 1.0, &mut rng, |_| false);
+        }
+        s.block(Part::Object, Vec3::new(-15.0, -15.0, 60.0), Vec3::new(30.0, 30.0, 40.0), 1.0, &mut rng);
+        s
+    }
+
+    #[test]
+    fn the_plane_cut_safety_net_tells_an_object_face_from_a_table() {
+        // The review's tapered object: `find_table` takes its top for a table (the sides project
+        // beside the face), and the cut at 0.5 mm deletes 81 % of the scan, 77 % of that more than
+        // 3 mm below the plane: its own body.
+        let s = frustum_with_bump();
+        let fit = find_table(&s.points, Some(&s.normals), &SegmentConfig::default(), Some(Vec3::Z)).expect("the face passes find_table");
+        assert!(cut_deletes_its_body(&s.points, &fit.plane, 0.5), "{fit:?}");
+        // A table may hold most of a scan and lose most of its points to the 0.5 mm margin, but
+        // they are its own surface and noise, not points clearly below the plane.
+        let mut rng = Lcg(23);
+        let mut big = Scene::default();
+        big.rect(Part::Table, Vec3::new(-200.0, -200.0, 0.0), Vec3::X * 400.0, Vec3::Y * 400.0, 1.0, &mut rng, |_| false);
+        big.block(Part::Object, Vec3::new(-10.0, -10.0, 0.0), Vec3::splat(20.0), 1.0, &mut rng);
+        let fit = find_table(&big.points, Some(&big.normals), &SegmentConfig::default(), Some(Vec3::Z)).expect("the table");
+        let deleted = big.points.iter().filter(|p| fit.plane.height_of(**p) < 0.5).count();
+        assert!(deleted as f32 > 0.5 * big.points.len() as f32, "the margin takes most of the table's own points ({deleted} of {})", big.points.len());
+        assert!(!cut_deletes_its_body(&big.points, &fit.plane, 0.5), "not refused: the deleted points are the table itself");
+        // A turntable's desk lies 30 mm below its top, but the turntable's top is most of what
+        // such a cut deletes (33-51 % clear of the plane on these scenes), so it stays a table.
+        for (tr, desk, r, h) in [(100.0, 130.0, 25.0, 10.0), (60.0, 90.0, 10.0, 30.0)] {
+            let tt = turntable(tr, desk, r, h);
+            let fit = find_table(&tt.points, Some(&tt.normals), &SegmentConfig::default(), Some(Vec3::Z)).expect("turntable");
+            assert!(!cut_deletes_its_body(&tt.points, &fit.plane, 0.5), "tr {tr}: the turntable stays a table");
+        }
+    }
+
+    #[test]
+    fn a_turntable_with_only_a_10_to_15_mm_desk_ring_is_refused_the_small_desk_ring_trade_off() {
+        // The beside rule needs at least 25 % of the points below a turntable's top to lie beyond
+        // its footprint. That is the desk round it: with 10-15 mm of desk in view the turntable's
+        // own side wall outnumbers it, the top is refused, and Plane Cut starts at the grid
+        // (which deletes nothing of the part or the support), so the user picks the top with Pick
+        // Surface. A 20 mm ring is accepted (beside 30 %), and so is a 5 mm one: then the desk
+        // and wall are under 25 % of the scan, and the main "much of the scan below" rule does
+        // not need the beside exception. Documented in docs/architecture/clean-step.md §3.5 and
+        // docs/reports/2026-12-02-integration-review-fixes.md.
+        for desk in [110.0f32, 115.0] {
+            let tt = turntable(100.0, desk, 25.0, 10.0);
+            assert_eq!(find_table(&tt.points, Some(&tt.normals), &SegmentConfig::default(), Some(Vec3::Z)), None, "a {:.0} mm desk ring", desk - 100.0);
+        }
+        for desk in [120.0f32, 105.0] {
+            let tt = turntable(100.0, desk, 25.0, 10.0);
+            let fit = find_table(&tt.points, Some(&tt.normals), &SegmentConfig::default(), Some(Vec3::Z)).unwrap_or_else(|| panic!("a {:.0} mm ring is accepted", desk - 100.0));
+            assert!(fit.plane.normal.dot(Vec3::Z) > 0.999);
         }
     }
 
