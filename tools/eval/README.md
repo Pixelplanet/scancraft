@@ -25,7 +25,7 @@ records its commit. Options:
 | `--full` | every synthetic scene (default) |
 | `--quick` | the multi-pass scenes plus `--scenes` (for iterating while working); fails if the scene index lists none and no `--scenes` is given |
 | `--real` | also Make Solid end to end on the published Revo scans |
-| `--real-align` | also the four `scancraft-align` `real_data` tests (implies `--real`) |
+| `--real-align` | also the four `scancraft-align` `real_data` tests and the trimmed-rim `real_data_trim` test (implies `--real`) |
 | `--jobs N\|auto` | scenes evaluated at once (default `auto`); `1` for comparable timings |
 | `--scenes LIST` | comma-separated parts of scene names (as `synth_eval`'s positional filter) |
 
@@ -36,8 +36,15 @@ only the synth examples and, with `--real`, the app test binary):
    Reconstruct, Make Solid), measured against the truth;
 2. `synth_plane_cut` — Plane Cut and isolation on the passes as imported;
 3. `synth_isolation` — the automatic object isolation on part-only and raw passes;
-4. with `--real`: the app's `make_solid_of_the_revo_scans_end_to_end` on `revo-shell-v1`;
-5. with `--real-align`: the four `real_data` tests (`crates/scancraft-align/tests/real_data.rs`).
+4. `synth_align_consistency` — Align All on the `align_` scenes (the refusal paths) plus the
+   align crate's built-in rim pair (the seeded reverse-ICP confirmation), whatever the filter;
+5. with `--real`: the app's `make_solid_of_the_revo_scans_end_to_end` on `revo-shell-v1`;
+6. with `--real-align`: the four `real_data` tests (`crates/scancraft-align/tests/real_data.rs`)
+   and the trimmed-rim `real_data_trim` test (case 3c, the S3 <-> S1 reverse-ICP edge).
+
+A scene folder made before the catalogue grew is topped up first: `synth_scenes --list` names
+every scene and each one missing from `$SCANCRAFT_SYNTH_DATA` is generated, so a stale folder
+cannot silently drop the new scenes from a run.
 
 Outputs in `DIR`:
 
@@ -45,15 +52,20 @@ Outputs in `DIR`:
 | --- | --- |
 | `commit.txt` | commit, branch, dirty flag, UTC time, mode, job count, wall seconds per tool |
 | `summary.json` | the compact numbers `compare.py` reads (per scene and real-scan metric) |
-| `synth_eval.txt`, `plane_cut.txt`, `isolation.txt`, `real_solid.txt`, `real_align.txt` | each tool's own text output |
-| `synth_eval/`, `plane_cut/`, `isolation/`, `real/` | the tools' full outputs (`results.json`, meshes, reports) |
+| `synth_eval.txt`, `plane_cut.txt`, `isolation.txt`, `align_consistency.txt`, `real_solid.txt`, `real_align.txt` | each tool's own text output |
+| `synth_eval/`, `plane_cut/`, `isolation/`, `align_consistency/`, `real/` | the tools' full outputs (`results.json`, meshes, reports) |
 | `build.txt`, `fetch.txt` | build and test-data fetch logs |
 
 `summary.json` holds, per synthetic scene: topology (components, genus, watertight, boundary
 loops), probes passed, the failed features by id, and the mesh errors; Plane Cut: per pass the
-kept part / table points, the choice, the fit and the tool's verdict count; isolation: the
-per-pass kept share and "unsure" flags; real scans: genus, components, self-intersections and
-folded edges before/after the repair, wall median, `scan_shifts`, `scan_corrections`,
+kept part / table points, the choice, the fit, the tool's verdict count and every margin the
+tool ran (`margins.<0.3|0.5|1>.part_kept/table_kept/clutter_pieces/...`); isolation: the
+per-pass kept share and "unsure" flags, and the lowest part-only share over the scenes that
+show the whole part (`align_*` scenes clip a pass on purpose and are left out of that number);
+align consistency: per scene and pair the direction check (state, verdict, consistency kind,
+unseeded agreement, seeded reverse check, rival), per pass whether it was placed and its pose
+error, and the tool's tagged-verdict counts; real scans: genus, components, self-intersections
+and folded edges before/after the repair, wall median, `scan_shifts`, `scan_corrections`,
 `scan_pairs` (the last two when the commit reports them), the alignment placements and the
 reopens.
 

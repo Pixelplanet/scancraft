@@ -10,7 +10,7 @@
 #   --full         every synthetic scene (default)
 #   --quick        the multi-pass scenes plus --scenes (fails if the index lists none)
 #   --real         also Make Solid end to end on the published Revo scans (tools/testdata/fetch.sh)
-#   --real-align   also the four scancraft-align real_data tests (needs --real's data)
+#   --real-align   also the four scancraft-align real_data tests and real_data_trim (needs --real's data)
 #   --jobs N|auto  scenes evaluated at once (default: auto); `1` for comparable timings
 #   --scenes LIST  comma-separated parts of scene names to run (as synth_eval's positional filter)
 #
@@ -98,8 +98,8 @@ if [ "$REAL" = "1" ]; then
         exit 1
     fi
     if [ "$REAL_ALIGN" = "1" ]; then
-        cargo test -p scancraft-align --release --test real_data --no-run -j"$(nproc 2>/dev/null || echo 4)" >> "$OUT/build.txt" 2>&1 \
-            || { echo "run.sh: real_data did not build (see $OUT/build.txt)" >&2; exit 1; }
+        cargo test -p scancraft-align --release --test real_data --test real_data_trim --no-run -j"$(nproc 2>/dev/null || echo 4)" >> "$OUT/build.txt" 2>&1 \
+            || { echo "run.sh: the real_data tests did not build (see $OUT/build.txt)" >&2; exit 1; }
     fi
 fi
 
@@ -108,6 +108,19 @@ if [ ! -f "$SYNTH/index.json" ]; then
     log "generating the synthetic scenes into $SYNTH (about 2 min)"
     "$BIN/synth_scenes$EXE" "$SYNTH" >> "$OUT/build.txt" 2>&1 \
         || { echo "run.sh: the scenes did not generate (see $OUT/build.txt)" >&2; exit 1; }
+else
+    # A folder generated before the catalogue grew has no folder for the new scenes, and the
+    # tools then silently skip them (a stale folder once made the Plane Cut verdict say "16 of
+    # 16" and the alignment tool run the built-in pair only). Add every scene the catalogue has
+    # and the folder lacks; generation is deterministic, so the existing scenes stay comparable.
+    MISSING=$("$BIN/synth_scenes$EXE" --list | awk '{print $1}' | while read -r name; do [ -f "$SYNTH/$name/truth.json" ] || echo "$name"; done)
+    if [ -n "$MISSING" ]; then
+        log "adding the scenes the catalogue has and $SYNTH lacks: $(echo "$MISSING" | tr '\n' ' ')"
+        for name in $MISSING; do
+            "$BIN/synth_scenes$EXE" "$SYNTH" "$name" >> "$OUT/build.txt" 2>&1 \
+                || { echo "run.sh: the scene $name did not generate (see $OUT/build.txt)" >&2; exit 1; }
+        done
+    fi
 fi
 
 # The scenes to run: --quick is the multi-pass scenes plus --scenes; --full is all (or --scenes).
@@ -188,9 +201,9 @@ if [ "$REAL" = "1" ]; then
     REAL_SECONDS=$(seconds_since "$T")
     grep -E '"genus"|wall_median_mm' "$OUT/real_solid.txt" 2>/dev/null | head -3 | sed 's/^ *//; s/^/   /'
     if [ "$REAL_ALIGN" = "1" ]; then
-        log "real_data alignment tests"
+        log "real_data alignment tests (real_data, real_data_trim)"
         T=$(date +%s)
-        cargo test -p scancraft-align --release --test real_data -- --ignored --nocapture --test-threads=1 > "$OUT/real_align.txt" 2>&1 \
+        cargo test -p scancraft-align --release --test real_data --test real_data_trim -- --ignored --nocapture --test-threads=1 > "$OUT/real_align.txt" 2>&1 \
             || note_fail "real_data"
         REAL_ALIGN_SECONDS=$(seconds_since "$T")
         grep -E "^test result" "$OUT/real_align.txt" 2>/dev/null | sed 's/^/   /'

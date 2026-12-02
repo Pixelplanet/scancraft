@@ -101,6 +101,17 @@ fit and the wall; about a minute per test, 256 s for all four):
 cargo test -p scancraft-align --release --test real_data -- --ignored --nocapture --test-threads=1
 ```
 
+**Trimmed-rim reverse ICP** (`crates/scancraft-align/tests/real_data_trim.rs`, one test: S1's rim
+trimmed by Plane Cut at the grid + Isolate Object, then Align All in the order S2, S3, S1; the
+S3 <-> S1 edge must be `Consistency::ReverseIcp` and S1 placed within 1.5 deg / 3 mm of the
+built-in transform; about 75 s). It reproduces case 3c of
+`docs/reports/2026-12-01-align-investigation.md`; `tools/eval/run.sh --real-align` runs it
+together with the four `real_data` tests):
+
+```bash
+cargo test -p scancraft-align --release --test real_data_trim -- --ignored --nocapture
+```
+
 **Make Solid end to end through the app** (`make_solid_of_the_revo_scans_end_to_end` in
 `apps/scancraft/src/app.rs`: Import Scan with Revo's markers, Align All, Make Solid, Save, Open;
 writes `solid.ply`, the reports and `project/` to `SCANCRAFT_SOLID_OUT`; 99 s, one component,
