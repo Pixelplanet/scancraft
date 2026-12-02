@@ -254,8 +254,7 @@ fn patch_at(pos: &[Vec3], tris: &[[u32; 3]], alive: &[bool], cells: &HashMap<(i3
     out
 }
 
-/// Candidate handle centres: vertices whose local patch has genus > 0, clustered within
-/// `2 * patch_radius_mm`.
+/// Handle seeds: vertices whose local patch has genus > 0. Returns (vertices tested, seeds).
 fn handle_centres(pos: &[Vec3], tris: &[[u32; 3]], alive: &[bool], cfg: &SurgeryConfig) -> (usize, Vec<Vec3>) {
     let inv = 1.0 / cfg.patch_radius_mm;
     let mut cells: HashMap<(i32, i32, i32), Vec<u32>> = HashMap::new();
@@ -383,6 +382,7 @@ pub fn reduce_genus(pos: &mut Vec<Vec3>, tris: &mut Vec<[u32; 3]>, measured: &[V
         rep.seconds = t0.elapsed().as_secs_f64();
         return rep;
     }
+    rep.seeds = (pos.len() + cfg.stride.max(1) - 1) / cfg.stride.max(1);
     let mg = PointGrid::new(measured, cfg.measured_mm.max(0.01));
     let debug = std::env::var_os("SCANCRAFT_SURGERY_DEBUG").is_some();
     // Share of the removed vertices that lies on measured surface (near a measured sample).
@@ -469,7 +469,8 @@ pub fn reduce_genus(pos: &mut Vec<Vec3>, tris: &mut Vec<[u32; 3]>, measured: &[V
                     let t = topo::analyze(&cp, &ct);
                     let good = t.watertight && t.manifold && t.components.len() == 1;
                     if !good && debug {
-                        why = format!("topology: watertight {} manifold {} components {}", t.watertight, t.manifold, t.components.len());
+                        let sizes: Vec<usize> = t.components.iter().map(|c| c.triangles).collect();
+                        why = format!("topology: watertight {} manifold {} components {:?}", t.watertight, t.manifold, sizes);
                     }
                     good
                 } else {
