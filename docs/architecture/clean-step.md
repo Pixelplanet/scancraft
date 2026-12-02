@@ -107,7 +107,7 @@ sees those decisions.
    those lie more than 3 mm below the plane, the plane is taken for the scan's own body under a
    flat face, not a table: the plane starts at the grid with the card saying "A flat face was
    found, but most of the scan lies below it: the plane starts at the grid. Find Table or Pick
-   Surface puts it there anyway". Find Table (the user's own request) skips the net and places
+   Surface places it there anyway". Find Table (the user's own request) skips the net and places
    the plane on the face anyway. This catches the case `find_table` still gets wrong: a flat top
    whose body widens below it puts its sides beside the face, so the beside rule accepts it
    (measured 81 % of the scan deleted, 77 % of that more than 3 mm below; compare 0-0.2 % deep

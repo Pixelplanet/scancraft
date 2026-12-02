@@ -612,7 +612,7 @@ impl ScanCraftApp {
             }
             None => match state.source {
                 PlaneSource::Grid if state.face_refused => {
-                    "A flat face was found, but most of the scan lies below it: the plane starts at the grid. Find Table or Pick Surface puts it there anyway".to_string()
+                    "A flat face was found, but most of the scan lies below it: the plane starts at the grid. Find Table or Pick Surface places it there anyway".to_string()
                 }
                 PlaneSource::Grid => "No table found: the plane starts at the grid".to_string(),
                 PlaneSource::Lowest => "Lowest flat surface found: drag the arrow to move the plane".to_string(),

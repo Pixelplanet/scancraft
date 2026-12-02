@@ -1966,8 +1966,8 @@ mod tests {
         // The beside rule needs at least 25 % of the points below a turntable's top to lie beyond
         // its footprint. That is the desk round it: with 10-15 mm of desk in view the turntable's
         // own side wall outnumbers it, the top is refused, and Plane Cut starts at the grid
-        // (which deletes nothing of the part or the support), so the user picks the top with Pick
-        // Surface. A 20 mm ring is accepted (beside 30 %), and so is a 5 mm one: then the desk
+        // (which deletes only the desk's lowest surface, none of the part), so the user picks the
+        // top with Pick Surface. A 20 mm ring is accepted (beside 30 %), and so is a 5 mm one: then the desk
         // and wall are under 25 % of the scan, and the main "much of the scan below" rule does
         // not need the beside exception. Documented in docs/architecture/clean-step.md §3.5 and
         // docs/reports/2026-12-02-integration-review-fixes.md.

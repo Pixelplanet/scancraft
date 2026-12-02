@@ -1296,7 +1296,7 @@ fn plane_cut_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
         kit::status_line(ui, "The shown passes stand on different tables. Show one pass at a time.", t.warning);
     } else if source == crate::plane_cut::PlaneSource::Grid {
         let text = if face_refused {
-            "A flat face was found, but most of the scan lies below it: the plane starts at the grid. Find Table or Pick Surface puts it there anyway"
+            "A flat face was found, but most of the scan lies below it: the plane starts at the grid. Find Table or Pick Surface places it there anyway"
         } else {
             "No table found: the plane starts at the grid"
         };

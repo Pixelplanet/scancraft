@@ -107,7 +107,7 @@ plane. `apps/scancraft/src/plane_cut.rs::start` calls it after `find_table` and 
 shown as a table, with the margin the cut would apply (the job now takes it). When it fires, the
 plane starts at the grid as when no table is found, and the start is labelled "Grid (a flat face
 was refused)" with the card/status text "A flat face was found, but most of the scan lies below
-it: the plane starts at the grid. Find Table or Pick Surface puts it there anyway". **Find Table
+it: the plane starts at the grid. Find Table or Pick Surface places it there anyway". **Find Table
 skips the net** (`start_plane_cut_with(true)`): it is the user's own request, so it places the
 plane on the face and the cut then really deletes most of the scan, as the card warned. Pick
 Surface already puts the plane wherever the user clicks. The automatic Apply fallback (no card
@@ -155,8 +155,8 @@ pass the cut deletes, and the share of those deleted points more than 3 mm below
 
 Real scans (`synth_plane_cut --real`): S1 grid, deletes 880 of 292 742 (0.3 %, 0.0 % deep); S2
 table, deletes 489 573 of 683 528 (71.6 %, **0.0 %** deep); S3 table, deletes 264 314 of 642 638
-(41.1 %, 0.0 % deep). The review's tapered body: deletes 81.2 %, 77.4 % deep (measured with a
-probe before the net; the app test's copy gives the same shape). The turntable test scenes (the desk
+(41.1 %, 0.0 % deep). The review's tapered body: deletes 81.2 %, 77.4 % deep (probe) and
+82.8 % / 78.1 % on the fusion test's own copy of the shape. The turntable test scenes (the desk
 and wall below the top are deep) give 33-51 % deep.
 
 **Thresholds.** Deleted > 50 % is the brief's "more than half", and on its own says little (most
