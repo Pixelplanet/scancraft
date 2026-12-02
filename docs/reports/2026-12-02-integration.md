@@ -248,6 +248,8 @@ auto-merged (the surgery file is the branch's; app_pipeline gained `surgery` pas
 Head tested: `58deb7e` (`0b56767` merge + `ae20ccf` report + `58deb7e` the API adjustments
 above), working tree clean.
 
+- **All targets compile** — `cargo check --release --workspace --all-targets -j3`: clean (21 s);
+  this includes the examples, among them the auto-merged `solid_ply.rs`.
 - **Workspace tests** — `cargo test --release --workspace -j3`: **858 passed, 0 failed, 22
   ignored**, exit 0, no compiler warnings; wall 763 s including 7 m 09 s of test-binary build.
   This is `dev`'s 853 (846 + the seven review-fix tests) plus rim-slits-2's five new tests (2 in
