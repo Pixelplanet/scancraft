@@ -20,9 +20,11 @@
 //!   component; among the rest, prefer the largest cell (smallest, most robust mesh) whose 99th
 //!   percentile distance to the measured points is within 20 % + 0.05 mm of the lowest.
 //! - `plane-cut`: `PlaneCut` + `isolate_after_cut` (kept counts, fallback, isolation margin) plus
-//!   a connected-piece count of the kept points. Policy: a table must have been found, the
-//!   isolation must not be unsure or a fallback, the kept set must be one dominant piece; then the
-//!   smallest margin wins (it leaves the most of the part and still removes the table).
+//!   a connected-piece count of the kept points and the deleted points that are body. Policy: a
+//!   table must have been found, the isolation must not be unsure or a fallback, the kept set must
+//!   be one dominant piece, and at most 75 % of the pass may be deleted; then the smallest margin
+//!   wins (it leaves the most of the part and still removes the table). If no cut qualifies the
+//!   agent declines to cut and keeps the scan intact.
 //! - `align`: every candidate `align_robust` returns (quality, score, ambiguity, agreement) and
 //!   the marker agreement of the pass's listed stickers under the candidate (the check
 //!   `real_data.rs` uses: matches within 3 mm facing the same way, Horn fit against the
@@ -539,6 +541,7 @@ fn cut_view(
         "isolation_margin": round(isolation_margin),
         "object_pieces": pieces,
         "largest_piece_share": if cells_total == 0 { 0.0 } else { round(largest as f32 / cells_total as f32) },
+        "cut_seconds": round(cut.seconds as f32),
         "isolation_seconds": round(iso.seconds as f32),
     })
 }
@@ -631,7 +634,8 @@ fn plane_cut_case(data: &Path, filter: &str) -> Vec<Value> {
                     "plane": Value::Null, "fit": Value::Null,
                     "kept": pass.points.len(), "kept_share": 1.0, "deleted_share": 0.0, "deep_body_share_of_deleted": 0.0,
                     "isolation_kept": pass.points.len(), "isolation_fallback": false, "isolation_margin": 0.0,
-                    "object_pieces": 1, "largest_piece_share": 1.0, "isolation_seconds": 0.0,
+                    "object_pieces": 1, "largest_piece_share": 1.0,
+                    "cut_seconds": 0.0, "isolation_seconds": 0.0,
                 },
                 "truth": { "part_kept": part_total, "part_share": 1.0, "table_kept": table_total, "table_share": if table_total == 0 { 0.0 } else { 1.0 } }
             }));
