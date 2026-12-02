@@ -116,14 +116,16 @@ pub(crate) fn inside_keep_open(sites: &[KeepOpenSite], p: Vec3, half_len_mm: f32
 /// cylinder is set to χ = 0, so the iso-surface extraction leaves a round bore through the wall
 /// (the surface stays closed: the envelope of zeros does the same as no material). `wall_mm` is
 /// the wall thickness the cut reaches past (`KEEP_OPEN_REACH_MM` beyond it). Returns the number
-/// of nodes cut.
-pub(crate) fn cut_keep_open(chi: &mut [f32], grid: &poisson::BandGrid, sites: &[KeepOpenSite], wall_mm: f32) -> usize {
+/// of nodes cut and the number of sites that cut any (a mark off the solid, or with a usable axis
+/// but no material in its cylinder, is not counted).
+pub(crate) fn cut_keep_open(chi: &mut [f32], grid: &poisson::BandGrid, sites: &[KeepOpenSite], wall_mm: f32) -> (usize, usize) {
     let usable: Vec<&KeepOpenSite> = sites.iter().filter(|s| s.axis().is_some()).collect();
     if usable.is_empty() {
-        return 0;
+        return (0, 0);
     }
     let half = wall_mm.max(0.5) + KEEP_OPEN_REACH_MM;
     let mut cut = 0;
+    let mut site_cut = vec![false; usable.len()];
     for (bi, b) in grid.blocks.iter().enumerate() {
         for l in 0..poisson::BV {
             let i = bi * poisson::BV + l;
@@ -132,13 +134,20 @@ pub(crate) fn cut_keep_open(chi: &mut [f32], grid: &poisson::BandGrid, sites: &[
             }
             let g = *b * poisson::B + glam::IVec3::new((l % 8) as i32, ((l / 8) % 8) as i32, (l / 64) as i32);
             let p = grid.origin + g.as_vec3() * grid.h;
-            if usable.iter().any(|s| s.radial_axial(p).is_some_and(|(r, t)| r <= s.radius_mm && t.abs() <= half)) {
+            let mut hit = false;
+            for (k, s) in usable.iter().enumerate() {
+                if s.radial_axial(p).is_some_and(|(r, t)| r <= s.radius_mm && t.abs() <= half) {
+                    hit = true;
+                    site_cut[k] = true;
+                }
+            }
+            if hit {
                 chi[i] = 0.0;
                 cut += 1;
             }
         }
     }
-    cut
+    (cut, site_cut.iter().filter(|cut| **cut).count())
 }
 
 /// Radius of the free (unscanned) area of a sheet around `centre`: how far the nearest point of

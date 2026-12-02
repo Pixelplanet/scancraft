@@ -373,10 +373,12 @@ pub struct SolidReport {
     /// Separate hole patches (see [`HoleFilling::holes`]).
     pub holes_filled: usize,
     pub hole_fill_points: usize,
-    /// Kept-open sites: the hole fill points dropped because they lie in one, and the solved
-    /// nodes cut back to χ = 0 (0 without kept sites).
+    /// Kept-open sites: the hole fill points dropped because they lie in one, the solved nodes
+    /// cut back to χ = 0, and how many of the marked sites cut any (0 without kept sites; a site
+    /// that lies off the solid, or whose cylinder holds no material, is not cut).
     pub keep_open_skipped_fill: usize,
     pub keep_open_cut_nodes: usize,
+    pub keep_open_cut_sites: usize,
     pub completion_points_2: usize,
     pub samples: usize,
     pub band_blocks: usize,
@@ -554,6 +556,7 @@ impl SolidReport {
         if self.keep_open_cut_nodes > 0 || self.keep_open_skipped_fill > 0 {
             kv(&mut s, "keep_open_skipped_fill", self.keep_open_skipped_fill.to_string());
             kv(&mut s, "keep_open_cut_nodes", self.keep_open_cut_nodes.to_string());
+            kv(&mut s, "keep_open_cut_sites", self.keep_open_cut_sites.to_string());
         }
         kv(&mut s, "samples", self.samples.to_string());
         kv(&mut s, "band_blocks", self.band_blocks.to_string());
@@ -1109,7 +1112,9 @@ pub fn build_solid(input: &[SolidPoint], markers: &[Marker], cfg: &SolidConfig) 
         // Keep the user's marked openings through the wall: without bore-wall points the solve
         // closes them, so they are cut back out of the indicator (the extraction makes the bore
         // wall and stays closed).
-        rep.keep_open_cut_nodes = holes::cut_keep_open(&mut sol.chi, &sol.grid, &cfg.keep_open, cfg.wall_mm.unwrap_or(rep.wall_median_mm));
+        let (nodes, sites) = holes::cut_keep_open(&mut sol.chi, &sol.grid, &cfg.keep_open, cfg.wall_mm.unwrap_or(rep.wall_median_mm));
+        rep.keep_open_cut_nodes = nodes;
+        rep.keep_open_cut_sites = sites;
     }
     rep.band_blocks = sol.grid.blocks.len();
     rep.unknowns = sol.grid.len();

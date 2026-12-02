@@ -655,6 +655,13 @@ pub struct AlignCheck {
     pub reverse: scancraft_align::Quality,
     /// Best result against the closest one found the other way round.
     pub agreement: Option<scancraft_align::Agreement>,
+    /// How the direction check was decided. On a [`scancraft_align::Consistency::ReverseIcp`]
+    /// check `agreement` holds the *unseeded* runs, which by definition disagree: the numbers to
+    /// show are [`AlignCheck::reverse_check`] then, not `agreement`.
+    pub consistency: scancraft_align::Consistency,
+    /// What a seeded reverse ICP found, when one decided a
+    /// [`scancraft_align::Consistency::ReverseIcp`] check: how far its result lies from the fit.
+    pub reverse_check: Option<scancraft_align::Agreement>,
     pub consistent: bool,
     /// Runs (feature grids x directions) that found a result, and how many agree with the best.
     pub runs: usize,

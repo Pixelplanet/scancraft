@@ -298,6 +298,22 @@ pub(crate) fn solid_message(r: &scancraft_mesh::SolidReport, analysis: &scancraf
     message
 }
 
+/// What Make Solid's status line says about the marked kept-open places: how many were cut, out of
+/// how many were marked (a mark off the solid, or with no material in its cylinder, is not cut).
+pub(crate) fn kept_open_message(cut: usize, asked: usize) -> String {
+    let places = |n: usize| if n == 1 { "1 place".to_string() } else { format!("{n} places") };
+    if cut == 0 {
+        return " · no place could be cut open: the marks are outside the solid".to_string();
+    }
+    if cut >= asked {
+        return format!(" · {} kept open", places(cut));
+    }
+    let left = asked - cut;
+    let marks = if left == 1 { "1 mark lies".to_string() } else { format!("{left} marks lie") };
+    let word = if asked == 1 { "place" } else { "places" };
+    format!(" · {cut} of {asked} {word} kept open: {marks} outside the solid")
+}
+
 /// The lines the status line carries at most; the Make Solid card shows every one.
 const STATUS_OFFSET_LINES: usize = 4;
 
@@ -3511,13 +3527,9 @@ impl ScanCraftApp {
                         let analysis = Mesher::analyze(&solid.mesh);
                         let mut message = solid_message(&solid.report, &analysis, &names);
                         if asked > 0 {
-                            // Only say it was kept open when the cut actually reached the band:
-                            // a stale mark (an orientation after the mark was set) cuts nothing.
-                            if solid.report.keep_open_cut_nodes > 0 {
-                                message.push_str(&format!(" · {} kept open", if asked == 1 { "1 place".to_string() } else { format!("{asked} places") }));
-                            } else {
-                                message.push_str(" · no place could be cut open: the marks are outside the solid");
-                            }
+                            // Count the sites that were actually cut: a stale mark (an orientation
+                            // after the mark was set) cuts nothing and must not be claimed.
+                            message.push_str(&kept_open_message(solid.report.keep_open_cut_sites, asked));
                         }
                         let offsets = solid_offset_lines(&solid.report, &names);
                         JobResult::Mesh { mesh: solid.mesh, analysis, message, offsets: (!offsets.is_empty()).then_some(offsets) }
@@ -4528,6 +4540,37 @@ mod tests {
         assert!(app.mesh.as_ref().is_some_and(|m| m.analysis.is_watertight), "{}", app.status);
         assert!(app.status.contains("no place could be cut open"), "{}", app.status);
         assert!(!app.status.contains("kept open"), "the status must not claim a cut: {}", app.status);
+    }
+
+    #[test]
+    fn a_kept_open_mark_off_the_solid_is_not_counted_in_the_status() {
+        // Two marks, one on the scanned hole and one stale far from the part: the status must
+        // say that only one was kept open, not repeat the number of marks.
+        let mut app = app();
+        add_fixed_pass(&mut app, 1, plate_with_dark_hole(), Transform::default());
+        app.settings.whole_scene = true;
+        app.settings.solid_cell_mm = 0.5;
+        app.open_tool(Tool::MakeSolid);
+        let points: Vec<(Vec3, Vec3)> = app.solid_picking.as_ref().expect("click targets").points.as_ref().clone();
+        let (rim, rim_n) = points.iter().copied().min_by(|a, b| a.0.length().total_cmp(&b.0.length())).expect("a rim point");
+        app.settings.solid_keep_radius_mm = 2.5;
+        app.add_keep_open_site(Vec3::ZERO, rim, rim_n);
+        assert_eq!(app.solid_keep.len(), 1, "{}", app.status);
+        app.solid_keep.push(crate::model::SolidKeepSite { centre: [50.0, 50.0, 50.0], normal: [0.0, 0.0, 1.0], radius_mm: 2.5 });
+        app.run_tool(Tool::MakeSolid);
+        finish_job(&mut app);
+        assert!(app.status.contains("1 of 2 places kept open"), "{}", app.status);
+        assert!(app.status.contains("1 mark lies outside the solid"), "{}", app.status);
+        assert!(!app.status.contains(" · 2 places kept open"), "the stale mark is claimed: {}", app.status);
+    }
+
+    #[test]
+    fn the_kept_open_status_counts_the_places_that_were_cut() {
+        assert_eq!(kept_open_message(2, 2), " · 2 places kept open");
+        assert_eq!(kept_open_message(1, 1), " · 1 place kept open");
+        assert_eq!(kept_open_message(0, 1), " · no place could be cut open: the marks are outside the solid");
+        assert_eq!(kept_open_message(1, 2), " · 1 of 2 places kept open: 1 mark lies outside the solid");
+        assert_eq!(kept_open_message(1, 3), " · 1 of 3 places kept open: 2 marks lie outside the solid");
     }
 
     #[test]
@@ -5984,7 +6027,7 @@ mod tests {
     #[test]
     fn a_clear_result_has_no_ambiguity_flag_and_keeps_good() {
         let q = Quality { overlap: 0.4, rmse_mm: 0.3, visibility_conflict: 0.01, inliers: 5000, slide_mm: 2.0, ..Quality::NONE };
-        let check = |ambiguity| AlignCheck { reverse: q, agreement: None, consistent: false, runs: 3, agreeing: 3, object_only: true, ambiguity };
+        let check = |ambiguity| AlignCheck { reverse: q, agreement: None, consistency: scancraft_align::Consistency::NotChecked, reverse_check: None, consistent: false, runs: 3, agreeing: 3, object_only: true, ambiguity };
         assert_eq!(alignment::checked_verdict(&q, Some(&check(None))), Verdict::Good);
         let rival = crate::model::AlignAmbiguity { ratio: 0.87, rival: Alignment { transform: Transform::default(), quality: q }, agreement: scancraft_align::Agreement { rotation_deg: 180.0, offset_mm: 40.0 } };
         assert_eq!(alignment::checked_verdict(&q, Some(&check(Some(rival)))), Verdict::Fair);
@@ -6005,7 +6048,7 @@ mod tests {
             .enumerate()
             .map(|(i, t)| AlignOption {
                 alignment: Alignment { transform: *t, quality: q(0.3 + 0.1 * i as f32) },
-                check: AlignCheck { reverse: q(0.3), agreement: None, consistent: false, runs: 6, agreeing: 6 - 2 * i, object_only: true, ambiguity: Some(amb) },
+                check: AlignCheck { reverse: q(0.3), agreement: None, consistency: scancraft_align::Consistency::NotChecked, reverse_check: None, consistent: false, runs: 6, agreeing: 6 - 2 * i, object_only: true, ambiguity: Some(amb) },
                 score_ratio: 1.0 - 0.1 * i as f32,
                 symmetry: (i > 0).then_some(scancraft_align::Symmetry::SecondAxis),
             })
@@ -6414,7 +6457,7 @@ mod tests {
         assert_eq!(app.tone, Tone::Success, "{}", app.status);
         // Align Pass with a clear best.
         ambiguous(&mut app);
-        let clear = AlignCheck { reverse: good_fit(), agreement: None, consistent: false, runs: 6, agreeing: 6, object_only: true, ambiguity: None };
+        let clear = AlignCheck { reverse: good_fit(), agreement: None, consistency: scancraft_align::Consistency::NotChecked, reverse_check: None, consistent: false, runs: 6, agreeing: 6, object_only: true, ambiguity: None };
         app.show_preview(2, AlignMethod::Auto, fit, Some(clear), Vec::new(), "found".into());
         app.accept_preview();
         assert_eq!(pass_state(&app, 2).doubt(), None);
@@ -6609,7 +6652,7 @@ mod tests {
                 (p.pose, p.measured_pose, p.parent, p.rival) = (None, None, None, None);
             }
         }
-        o.edges = vec![alignment::EdgeReport { from: 2, to: 1, kind: alignment::EdgeKind::Rejected("poor fit".into()), quality: None, verdict: None, agreement: None, ambiguity: None }];
+        o.edges = vec![alignment::EdgeReport { from: 2, to: 1, kind: alignment::EdgeKind::Rejected("poor fit".into()), quality: None, verdict: None, agreement: None, consistency: scancraft_align::Consistency::NotChecked, reverse_check: None, ambiguity: None }];
         app.show_align_all(o);
         assert!(app.poses_preview.is_some(), "the report with the rejected pairs stays up");
         assert_eq!(app.stage, Stage::Align);
@@ -10781,6 +10824,8 @@ mod tests {
             quality: Some(q),
             verdict: Some(Verdict::Good),
             agreement: None,
+            consistency: scancraft_align::Consistency::NotChecked,
+            reverse_check: None,
             ambiguity: None,
         }];
         propose(&mut app, o);

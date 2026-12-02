@@ -10,7 +10,7 @@ use crate::app::{Capture, Proposal, ScanCraftApp};
 use crate::project::{AlignState, PassStart};
 use crate::scan_modes::{self, OptionState};
 use crate::file_picker::PickPurpose;
-use crate::model::{ExportFormat, Node, Quality, Stage, Tool, thousands};
+use crate::model::{AlignCheck, ExportFormat, Node, Quality, Stage, Tool, thousands};
 
 /// Status-dot colour of a pass's alignment: a placement in doubt (ambiguous, or an alternative
 /// accepted) is a warning, never the green of a confident one.
@@ -99,6 +99,37 @@ pub const PROPERTIES_WIDTH: f32 = 280.0;
 
 fn dash(v: Option<String>) -> String {
     v.unwrap_or_else(|| "—".to_string())
+}
+
+/// The Align card's "Both ways" value: how the direction check came out, with the numbers that
+/// decided it. A seeded reverse ICP confirmed the fit although the unseeded runs the other way
+/// round disagreed, so the check's own numbers are shown then: `agreement` holds the disagreeing
+/// unseeded runs and would contradict the "Yes".
+pub(crate) fn both_ways_text(c: &AlignCheck) -> String {
+    if c.consistency == scancraft_align::Consistency::ReverseIcp {
+        return match c.reverse_check {
+            Some(a) => format!("Yes · confirmed by a fit from the other pass, {:.1}°, {:.1} mm", a.rotation_deg, a.offset_mm),
+            None => "Yes · confirmed by a fit from the other pass".to_string(),
+        };
+    }
+    match c.agreement {
+        Some(a) if c.consistent => format!("Yes · {:.1}°, {:.1} mm apart", a.rotation_deg, a.offset_mm),
+        Some(a) => format!("No · {:.0}°, {:.0} mm apart", a.rotation_deg, a.offset_mm),
+        None => "Not found the other way".to_string(),
+    }
+}
+
+/// The Align All note about how the pair came out the other way round, when there is one. On a
+/// reverse-ICP edge the unseeded `agreement` disagrees by construction, so the seeded check's
+/// numbers are shown instead.
+pub(crate) fn other_way_note(e: &alignment::EdgeReport) -> Option<String> {
+    if !matches!(e.kind, EdgeKind::Placed | EdgeKind::Confirmed) {
+        return None;
+    }
+    if e.consistency == scancraft_align::Consistency::ReverseIcp {
+        return e.reverse_check.map(|a| format!("Confirmed by a fit from the other pass: {:.1}°, {:.1} mm apart", a.rotation_deg, a.offset_mm));
+    }
+    e.agreement.map(|a| format!("The other way round: {:.1}°, {:.1} mm apart", a.rotation_deg, a.offset_mm))
 }
 
 /// The browser: session tree of scanner, passes and results (`browser::browser`).
@@ -1821,8 +1852,8 @@ pub(crate) fn poses_preview_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                     if let Some(r) = rival_owner(o, (e.from, e.to)).and_then(|q| q.rival).filter(|r| r.chosen && matches!(e.kind, EdgeKind::Placed)) {
                         indented(ui, |ui| kit::status_line(ui, &format!("Shown: the other placement ({:.0} %), not measured · the fit above is the best one's", r.ratio * 100.0), t.warning));
                     }
-                    if let Some(a) = e.agreement.filter(|_| matches!(e.kind, EdgeKind::Placed | EdgeKind::Confirmed)) {
-                        indented(ui, |ui| kit::note(ui, &format!("The other way round: {:.1}°, {:.1} mm apart", a.rotation_deg, a.offset_mm)));
+                    if let Some(note) = other_way_note(e) {
+                        indented(ui, |ui| kit::note(ui, &note));
                     }
                 }
                 if let Some(r) = o.refine {
@@ -1893,11 +1924,7 @@ fn align_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
         kit::row(ui, "Method", |ui| kit::value_text(ui, method, false));
         quality_rows(ui, &q, verdict);
         if let Some(c) = check {
-            let both = match c.agreement {
-                Some(a) if c.consistent => format!("Yes · {:.1}°, {:.1} mm apart", a.rotation_deg, a.offset_mm),
-                Some(a) => format!("No · {:.0}°, {:.0} mm apart", a.rotation_deg, a.offset_mm),
-                None => "Not found the other way".to_string(),
-            };
+            let both = both_ways_text(&c);
             kit::row(ui, "Both ways", |ui| kit::value_text(ui, &both, !c.consistent));
             let symmetry = (preview.placements.len() > 1).then(|| preview.placements[preview.shown.min(preview.placements.len() - 1)].symmetry).flatten();
             if symmetry.is_some() {
@@ -2323,4 +2350,60 @@ pub fn camera_controls(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
 #[cfg(test)]
 pub(crate) fn mesh_card_for_test(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     mesh_body(app, ui);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use scancraft_align::{Agreement, Consistency, Quality};
+
+    fn check(agreement: Option<Agreement>, consistency: Consistency, reverse_check: Option<Agreement>) -> AlignCheck {
+        AlignCheck {
+            reverse: Quality::NONE,
+            agreement,
+            consistency,
+            reverse_check,
+            consistent: matches!(consistency, Consistency::BothDirections | Consistency::ReverseIcp),
+            runs: 6,
+            agreeing: 6,
+            object_only: true,
+            ambiguity: None,
+        }
+    }
+
+    #[test]
+    fn a_reverse_icp_confirmation_shows_the_seeded_check_not_the_disagreeing_runs() {
+        // The unseeded runs the other way round disagree by construction (the align-consistency
+        // case measures 4°/14 mm on the real pair); the seeded reverse ICP settled back on the
+        // fit (0.3°/2.1 mm). The "Yes" must be followed by the numbers that confirmed it.
+        let c = check(Some(Agreement { rotation_deg: 178.0, offset_mm: 41.3 }), Consistency::ReverseIcp, Some(Agreement { rotation_deg: 0.3, offset_mm: 2.1 }));
+        let text = both_ways_text(&c);
+        assert_eq!(text, "Yes · confirmed by a fit from the other pass, 0.3°, 2.1 mm");
+        assert!(!text.contains("178"), "the disagreeing unseeded runs are not shown: {text}");
+    }
+
+    #[test]
+    fn the_both_ways_row_follows_the_unseeded_check_when_that_decided_it() {
+        let agree = Some(Agreement { rotation_deg: 0.2, offset_mm: 1.0 });
+        assert_eq!(both_ways_text(&check(agree, Consistency::BothDirections, None)), "Yes · 0.2°, 1.0 mm apart");
+        assert_eq!(both_ways_text(&check(Some(Agreement { rotation_deg: 40.0, offset_mm: 12.0 }), Consistency::Unconfirmed, None)), "No · 40°, 12 mm apart");
+        assert_eq!(both_ways_text(&check(None, Consistency::NotChecked, None)), "Not found the other way");
+    }
+
+    fn edge(kind: EdgeKind, agreement: Option<Agreement>, consistency: Consistency, reverse_check: Option<Agreement>) -> alignment::EdgeReport {
+        alignment::EdgeReport { from: 1, to: 2, kind, quality: None, verdict: None, agreement, consistency, reverse_check, ambiguity: None }
+    }
+
+    #[test]
+    fn the_align_all_note_uses_the_seeded_check_on_a_reverse_icp_edge() {
+        let e = edge(EdgeKind::Placed, Some(Agreement { rotation_deg: 178.0, offset_mm: 41.3 }), Consistency::ReverseIcp, Some(Agreement { rotation_deg: 0.34, offset_mm: 2.07 }));
+        let note = other_way_note(&e).expect("a note");
+        assert_eq!(note, "Confirmed by a fit from the other pass: 0.3°, 2.1 mm apart");
+        assert!(!note.contains("178"), "{note}");
+        // The unseeded check when that decided the edge.
+        let e = edge(EdgeKind::Confirmed, Some(Agreement { rotation_deg: 0.4, offset_mm: 1.5 }), Consistency::BothDirections, None);
+        assert_eq!(other_way_note(&e).as_deref(), Some("The other way round: 0.4°, 1.5 mm apart"));
+        // No claim on a composed pair.
+        assert_eq!(other_way_note(&edge(EdgeKind::Composed { via: vec![1, 2] }, Some(Agreement { rotation_deg: 1.0, offset_mm: 1.0 }), Consistency::NotChecked, None)), None);
+    }
 }

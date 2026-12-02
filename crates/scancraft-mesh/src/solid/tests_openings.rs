@@ -415,6 +415,7 @@ fn a_kept_site_cuts_a_round_opening_through_the_wall() {
         width_across(&res.mesh, c, Vec3::Y),
     );
     assert!(res.report.keep_open_cut_nodes > 0, "nothing was cut");
+    assert_eq!(res.report.keep_open_cut_sites, 1, "one marked site was cut");
     assert_eq!(topo.components.len(), 1, "the cut split the solid");
     assert!(topo.watertight, "the cut left the solid open: {:?}", topo);
     assert!(topo.manifold, "{topo:?}");
@@ -441,10 +442,24 @@ fn kept_sites_that_are_unusable_change_nothing() {
     ];
     let res = build_solid(&pts, &[], &SolidConfig { keep_open: bad.to_vec(), ..Default::default() });
     assert_eq!(res.report.keep_open_cut_nodes, 0);
+    assert_eq!(res.report.keep_open_cut_sites, 0);
     assert_eq!(res.mesh.vertices.len(), base.mesh.vertices.len());
     assert_eq!(res.mesh.triangles.len(), base.mesh.triangles.len());
 }
 
+
+#[test]
+fn only_the_kept_sites_that_cut_are_counted_as_cut() {
+    // A mark that lies off the solid (an orientation after it was set) cuts nothing: the report
+    // must not count it, so the app can say "1 of 2 places kept open" rather than claiming both.
+    let t = 2.0;
+    let pts = plate_with_unseen_bore(12.0, t, 2.5, (0.0, 0.0), 0.6);
+    let on = KeepOpenSite { centre: Vec3::new(0.0, 0.0, 0.0), normal: Vec3::Z, radius_mm: 2.5 };
+    let off = KeepOpenSite { centre: Vec3::new(80.0, -60.0, 40.0), normal: Vec3::Z, radius_mm: 2.5 };
+    let res = build_solid(&pts, &[], &SolidConfig { keep_open: vec![on, off], ..Default::default() });
+    assert!(res.report.keep_open_cut_nodes > 0, "the site on the part was cut");
+    assert_eq!(res.report.keep_open_cut_sites, 1, "the mark off the solid is not counted");
+}
 
 #[test]
 fn free_radius_reads_a_holes_radius_from_its_points() {
