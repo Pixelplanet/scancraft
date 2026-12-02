@@ -45,7 +45,7 @@ user found in the app, section 4 planned features. Line numbers in the oldest te
     and checked on Windows by the icon job: §4.1, §4.6, §3.5,
     [ai-entry open points](reports/2026-12-02-ai-entry.md).
 
-Every remaining number is measured on synthetic scenes plus the three Revo scans, and GUI changes
+Every remaining measurement is on synthetic scenes plus the three Revo scans, and GUI changes
 are covered by headless tests in the pool (§2.5, §2.8, §3.5).
 
 Fixed since the last refresh (details at each heading): 1.1-1.4, 1.6, 1.7, 2.2 (creases),
