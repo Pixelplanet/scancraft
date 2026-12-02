@@ -41,6 +41,14 @@ the report or commit it comes from. Where a report did not verify something, the
 4. **`docs/README.md`** — the USB row is no longer "Plan only"; the bring-up checklist has its own
    row; a report-index row points at `docs/reports/` with its trust level.
 
+## Where the removed detail lives
+
+The long finished text (open-issues 1.x, 2.2's cause list, 3.1-3.3, 4.1's design forms and step
+notes, 4.2's review-fix list) is not lost: it is in this repository's history at `018e9e0`
+(the base of this branch) and, for the technical findings, in the reports the shortened
+sections now name. A reader who needs a specific old paragraph can run
+`git show 018e9e0:docs/open-issues.md`.
+
 ## Verification
 
 No builds were needed to change the documents. Claims were checked against the reports and, for

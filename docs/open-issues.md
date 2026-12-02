@@ -594,7 +594,7 @@ the wrong directions and the Up key moved a flipped plane down; the arrow sat ov
 took orbit drags; a failed pick turned Pick Surface off; Choose Object undid the isolation before
 refusing; "Tilt X" / "Tilt Y" were not the X and Y axes.
 
-### 2.6 The Clean step: what is still open (audit 2026-11-28)
+### 2.6 The Clean step: audit items and what is left (status 2026-12-03)
 
 From the read-only Clean audit (`E:\Claude\eval\clean-plane\audit\`); details, numbers and the
 order to build in: [architecture/clean-step.md](architecture/clean-step.md) §4.
@@ -841,7 +841,7 @@ Deferred follow-up to `agent/sam-fast` (after the multi-object test scene in `ag
 - **Hold on lost mask:** in `worker.rs`, if SAM 2.1 loses tracking or dips below `min_iou`, the worker falls back to passing the unmasked depth frame through instead of holding/skipping fusion for that frame, letting background points leak in.
 - **Discoverability and live controls:** surface the live AI toggle more prominently when enabled, add a **Reset mask** button, and support Shift/right-click **Exclude** points in the live Colour view.
 
-### 3.5 UI cleanup pass (planned after the 2026-12-01 test session)
+### 3.5 UI cleanup pass (after the 2026-12-01 test session; status 2026-12-03)
 
 The user collects on-screen problems while testing the 0.3.0 build; the GUI checks of 2026-12-01
 found these (screenshots outside the repo: `E:\Claude\eval\gui-pass\shots`, `E:\Claude\eval\integ\shots`).
