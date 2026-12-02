@@ -516,10 +516,14 @@ For real hardware, run the example against it after adding your driver to
 
 ```bash
 cargo run --release -p scancraft-driver --example conformance -- \
-    --driver acme --transport wifi:192.168.1.50 --skip-modes
+    --driver acme --transport wifi:192.168.1.50 \
+    --ports <control,data,imu> --skip-modes
 ```
 
-Then drop `--skip-modes` only when you are ready to light each emitter once.
+`--ports` are your device's three ports; the defaults are the POP 4's `80,8871,9999`, so a device
+on other ports fails at `connect` until you pass its own. On USB, `--usb-interface` and
+`--usb-endpoint` do the same for the control interface number and stream endpoint (defaults `0`
+and `0x81`). Then drop `--skip-modes` only when you are ready to light each emitter once.
 
 **Offline replay:** scan a static scene with recording on, save the project, and replay the pass:
 
