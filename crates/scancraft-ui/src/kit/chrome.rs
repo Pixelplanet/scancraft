@@ -266,11 +266,31 @@ pub fn status_item(painter: &Painter, bar: Rect, right: f32, dot: Option<Color32
     item.left()
 }
 
-/// Left-aligned status bar message.
+/// The width a [`status_item`] takes: its text, its dot and the rule.
+pub fn status_item_width(painter: &Painter, dot: bool, text: &str, rule: bool) -> f32 {
+    let t = Tokens::get();
+    let galley = painter.layout_no_wrap(text.to_string(), FontId::proportional(t.font_body), Color32::WHITE);
+    let dot_width = if dot { t.space_8 + t.space_6 } else { 0.0 };
+    dot_width + galley.size().x + if rule { 2.0 * t.space_6 } else { 0.0 }
+}
+
+/// A status bar message laid out for `width`: up to three rows, so a long result (Make Solid's
+/// summary and its corrections) is read whole instead of cut; beyond three rows it ends in "…".
+pub fn status_message_galley(painter: &Painter, width: f32, text: &str, color: Color32) -> std::sync::Arc<egui::Galley> {
+    let t = Tokens::get();
+    let mut job = egui::text::LayoutJob::simple(text.to_string(), FontId::proportional(t.font_body), color, width.max(0.0));
+    job.wrap.max_rows = 3;
+    job.wrap.break_anywhere = false;
+    job.wrap.overflow_character = Some('\u{2026}');
+    painter.layout_job(job)
+}
+
+/// Left-aligned status bar message, vertically centred in the bar.
 pub fn status_message(painter: &Painter, bar: Rect, max_right: f32, text: &str, color: Color32) {
     let t = Tokens::get();
     let rect = Rect::from_min_max(pos2(bar.left() + t.space_8, bar.top()), pos2(max_right - t.space_8, bar.bottom()));
-    paint_text(painter, rect, text, FontId::proportional(t.font_body), color);
+    let galley = status_message_galley(painter, rect.width(), text, color);
+    painter.with_clip_rect(painter.clip_rect().intersect(rect)).galley(pos2(rect.left(), rect.center().y - galley.size().y / 2.0), galley, color);
 }
 
 /// Text anchored at `pos` with the given alignment in the theme's body font.

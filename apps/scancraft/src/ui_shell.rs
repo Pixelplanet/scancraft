@@ -410,68 +410,86 @@ pub fn orphan_captures_prompt(app: &mut ScanCraftApp, ctx: &egui::Context) {
 }
 
 /// The status bar along the bottom (`status_bar::paint`): the message at the left; tracking,
-/// frame rate, points and distance at the right. Unknown values are "—".
+/// frame rate, points and distance at the right. Unknown values are "—". A message too long for
+/// one line wraps onto further rows (the bar grows for it) instead of being cut.
 pub fn status_bar(app: &mut ScanCraftApp, root: &mut egui::Ui) {
     let t = Tokens::get();
-    egui::Panel::bottom("status_bar").exact_size(kit::STATUS_BAR_HEIGHT).show_separator_line(false).frame(egui::Frame::NONE.fill(t.toolbar)).show(root, |ui| {
+    // What the bar shows, gathered before it is created: its height depends on the message.
+    let version = window_title();
+    let live = app.capture != Capture::Idle || app.previewing;
+    let distance = match (live, app.distance_mm) {
+        (true, Some(d)) => format!("{d:.0} mm"),
+        _ => "—".to_string(),
+    };
+    let distance = format!("Distance {distance}");
+    let points = format!("{} points", thousands(app.total_points()));
+    // Honest rates: frames arriving from the scanner, and (in marker modes) frames that carried
+    // a new marker observation, which the POP 4 sends only on every other packet.
+    let (fps, fps_tip) = match (live, app.rates, app.fps.fps()) {
+        (true, Some(rates), _) if rates.incoming > 0.0 => match rates.marker {
+            Some(m) => (
+                format!("{:.0} fps in · {:.0} marker updates/s", rates.incoming, m),
+                format!(
+                    "{:.1} frames/s arrive from the scanner, {:.1} are processed.\n{:.1}/s carry a new marker observation: the scanner repeats the IR images on every other frame in marker modes, so the pose from markers updates at this rate.",
+                    rates.incoming, rates.processed, m
+                ),
+            ),
+            None => (
+                format!("{:.0} fps in", rates.incoming),
+                format!("{:.1} frames/s arrive from the scanner, {:.1} are processed (the rest are skipped to stay current).", rates.incoming, rates.processed),
+            ),
+        },
+        (true, _, Some(f)) => (format!("{f:.0} fps"), "Frames shown per second".to_string()),
+        _ => ("— fps".to_string(), "No frames are arriving".to_string()),
+    };
+    let (dot, tracking) = match (&app.tracking, app.capture) {
+        (Some(s), Capture::Running | Capture::Paused) => match s.state {
+            scancraft_slam::TrackingState::Tracking => (t.agent_ok, "Tracking".to_string()),
+            scancraft_slam::TrackingState::Slow => (t.warning, "Tracking (slow down)".to_string()),
+            scancraft_slam::TrackingState::Lost => (t.error, "Tracking lost".to_string()),
+            scancraft_slam::TrackingState::Idle => (t.text_dim, "Tracking idle".to_string()),
+        },
+        _ => (t.text_dim.gamma_multiply(0.6), "Tracking —".to_string()),
+    };
+    let colour = match app.tone {
+        Tone::Normal => t.text,
+        Tone::Success => t.form_success,
+        Tone::Warning => t.warning,
+        Tone::Error => t.error,
+    };
+    let message = match &app.busy {
+        Some(b) => format!("{b}…"),
+        None => app.status.clone(),
+    };
+    // The right-hand items take their width first; the message wraps in what is left.
+    let right_width = {
+        let p = root.painter();
+        kit::status_item_width(p, false, &version, false)
+            + kit::status_item_width(p, false, &distance, true)
+            + kit::status_item_width(p, false, &points, true)
+            + kit::status_item_width(p, false, &fps, true)
+            + kit::status_item_width(p, true, &tracking, true)
+    };
+    // Same width `status_message` gets below: bar right - space_6, the items (rules included),
+    // another space_6 to the message, then its own space_8 insets.
+    let message_width = (root.max_rect().width() - right_width - 2.0 * t.space_6 - 2.0 * t.space_8).max(60.0);
+    let text_height = kit::status_message_galley(root.painter(), message_width, &message, colour).size().y;
+    let height = kit::STATUS_BAR_HEIGHT.max((text_height + t.space_6).ceil());
+    egui::Panel::bottom("status_bar").exact_size(height).show_separator_line(false).frame(egui::Frame::NONE.fill(t.toolbar)).show(root, |ui| {
         let r = ui.max_rect();
         let painter = ui.painter().clone();
         painter.hline(r.x_range(), r.top() + 0.5, t.primary_border(t.border));
         let mut right = r.right() - t.space_6;
         let before = right;
-        right = kit::status_item(&painter, r, right, None, &window_title(), t.text_dim, false);
+        right = kit::status_item(&painter, r, right, None, &version, t.text_dim, false);
         ui.interact(Rect::from_min_max(pos2(right, r.top()), pos2(before, r.bottom())), ui.id().with("status_version"), egui::Sense::hover())
             .on_hover_text(format!("Build {}", crate::capture::version_label()));
-        let live = app.capture != Capture::Idle || app.previewing;
-        let distance = match (live, app.distance_mm) {
-            (true, Some(d)) => format!("{d:.0} mm"),
-            _ => "—".to_string(),
-        };
-        right = kit::status_item(&painter, r, right, None, &format!("Distance {distance}"), t.text_dim, true);
-        let points = thousands(app.total_points());
-        right = kit::status_item(&painter, r, right, None, &format!("{points} points"), t.text_dim, true);
-        // Honest rates: frames arriving from the scanner, and (in marker modes) frames that carried
-        // a new marker observation, which the POP 4 sends only on every other packet.
-        let (fps, fps_tip) = match (live, app.rates, app.fps.fps()) {
-            (true, Some(rates), _) if rates.incoming > 0.0 => match rates.marker {
-                Some(m) => (
-                    format!("{:.0} fps in · {:.0} marker updates/s", rates.incoming, m),
-                    format!(
-                        "{:.1} frames/s arrive from the scanner, {:.1} are processed.\n{:.1}/s carry a new marker observation: the scanner repeats the IR images on every other frame in marker modes, so the pose from markers updates at this rate.",
-                        rates.incoming, rates.processed, m
-                    ),
-                ),
-                None => (
-                    format!("{:.0} fps in", rates.incoming),
-                    format!("{:.1} frames/s arrive from the scanner, {:.1} are processed (the rest are skipped to stay current).", rates.incoming, rates.processed),
-                ),
-            },
-            (true, _, Some(f)) => (format!("{f:.0} fps"), "Frames shown per second".to_string()),
-            _ => ("— fps".to_string(), "No frames are arriving".to_string()),
-        };
+        right = kit::status_item(&painter, r, right, None, &distance, t.text_dim, true);
+        right = kit::status_item(&painter, r, right, None, &points, t.text_dim, true);
         let before = right;
         right = kit::status_item(&painter, r, right, None, &fps, t.text_dim, true);
         ui.interact(Rect::from_min_max(pos2(right, r.top()), pos2(before, r.bottom())), ui.id().with("status_fps"), egui::Sense::hover()).on_hover_text(fps_tip);
-        let (dot, tracking) = match (&app.tracking, app.capture) {
-            (Some(s), Capture::Running | Capture::Paused) => match s.state {
-                scancraft_slam::TrackingState::Tracking => (t.agent_ok, "Tracking".to_string()),
-                scancraft_slam::TrackingState::Slow => (t.warning, "Tracking (slow down)".to_string()),
-                scancraft_slam::TrackingState::Lost => (t.error, "Tracking lost".to_string()),
-                scancraft_slam::TrackingState::Idle => (t.text_dim, "Tracking idle".to_string()),
-            },
-            _ => (t.text_dim.gamma_multiply(0.6), "Tracking —".to_string()),
-        };
         right = kit::status_item(&painter, r, right, Some(dot), &tracking, t.text_dim, true);
-        let colour = match app.tone {
-            Tone::Normal => t.text,
-            Tone::Success => t.form_success,
-            Tone::Warning => t.warning,
-            Tone::Error => t.error,
-        };
-        let message = match &app.busy {
-            Some(b) => format!("{b}…"),
-            None => app.status.clone(),
-        };
         kit::status_message(&painter, r, right - t.space_6, &message, colour);
         ui.interact(Rect::from_min_max(r.min, pos2(right, r.max.y)), ui.id().with("status_msg"), egui::Sense::hover()).on_hover_text(&message);
     });
