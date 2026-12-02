@@ -1,13 +1,51 @@
-# Open issues and requested features (2026-11-24)
+# Open issues and requested features (2026-11-24, refreshed 2026-12-03)
 
-Collected after merging branch `feature/clean-per-pass-meshing` into `main` (commit 3151b3d:
-per-pass cleaning, meshing rework, Fill Holes, file dialogs). **Fixed on 2026-11-25: 1.1, 1.2,
-1.3, 1.6 and 1.7, and the crease around filled holes from 2.2** (marked below); the rest is
-open. Sections 1 and 2 come from a review and a measurement run on the original PC. Section 3
-is what the user found by hand in the app. Line numbers refer to commit 3151b3d.
+Started after merging branch `feature/clean-per-pass-meshing` into `main` (commit 3151b3d).
+The numbering is kept so links from other notes still work. Each item says whether it is open,
+partly done or done, with the report that decided it; long finished sections were shortened and
+their detail now lives in the report named beside them.
 
-Suggested order for the next session: bugs 1.1 and 1.2 first (small, and they corrupt
-results), then 3.1 (data loss), then the mesher detail problem (2.2), then the rest.
+Section 1 is a code review, section 2 mesher / Clean / alignment measurements, section 3 what the
+user found in the app, section 4 planned features. Line numbers in the oldest text refer to commit
+3151b3d and are historical.
+
+## State on 2026-12-03 (ten open items, most user impact first)
+
+1. **Thin rim slits/handles in Make Solid's solid** (genus 10 on the real shell). The handle
+   surgery reaches genus 3 but is off by default because it costs 32-38 s and its caps are still
+   centroid fans: §2.9, [report](reports/2026-12-02-rim-slits-2.md).
+2. **Bracket screw holes stay closed in the solid.** The Poisson solve closes a small clear hole
+   through a thin wall; the hole filler is not the cause and cannot keep it open without bore-wall
+   evidence: §2.9, [report](reports/2026-12-01-solid-holes.md).
+3. **Reconstruct's laser-lattice suppression still depends on the support radius** (one pit at the
+   upper hinge, boss C's recess flipping), and a few marker sites remain (M36, M43, S2-M44,
+   S2-M12): §2.4, [relief report](reports/2026-11-29-relief.md).
+4. **Alignment can place a trimmed-rim pass 1.2-1.9 mm from the marker fit and show it Good**;
+   on turned-over plates neither offered alternative is right: §2.8 item 2, §2.9,
+   [align-consistency report](reports/2026-12-02-align-consistency.md).
+5. **Automatic isolation still guesses on plates and table-less bases** (a plate lying on a table
+   can be taken for the table; the ball's base plate is dropped; floating clutter above the cut
+   band joins): §2.5, §2.8 item 4, §2.9 item 4,
+   [table-isolate fix](reports/2026-12-02-table-isolate-fix.md).
+6. **Live AI masking in the Scan stage** still records background points until the first click and
+   does not hold the mask when SAM 2.1 loses the object; no reset/exclude controls: §3.4.
+7. **USB: phase 3 (the Windows Media Foundation / KS binding) is not built**, so the app cannot
+   use USB yet; colour, Hybrid 640x2560 and the flat-target check are open on the device: §4.3.
+8. **AI agent tool catalogue is a design**: the alignment use case needs a fine-detail check before
+   it can be recommended, and `holes.through` / `view.render` are missing: §4.4,
+   [report](reports/2026-12-02-ai-tools.md).
+9. **Installer / Windows paths not verified here**: the AI-model download task was not compiled or
+   run, and no real double-click of a project file has been tried; the icon wiring was built and
+   checked on Windows by the icon job: §4.1, §3.5,
+   [ai-entry open points](reports/2026-12-02-ai-entry.md).
+10. **Thresholds are tuned on synthetic scenes and three real scans** (marker cut-outs, mesher
+    edges, isolation, solid-tilt pair checks), and every GUI change is covered only by headless
+    tests in the pool: §2.5, §2.8, §3.5.
+
+Fixed since the last refresh (details at each heading): 1.1-1.4, 1.6, 1.7, 2.2 (creases),
+3.1, 3.2, 3.3, the Clean step's P0/P1/P4/P8 (§2.6), relief (§2.8 item 1), Align All ambiguity
+(§2.8 item 2), Make Solid's tilt correction (§2.8 item 3), automatic isolation (§2.8 item 4),
+and most of the 2026-12-01 UI list (§3.5).
 
 ## 1. Bugs found by code review
 
@@ -16,89 +54,30 @@ that tried to refute it. Only the findings that survived are listed.
 
 ### 1.1 Cleaning or resetting a pass leaves the merged model and the mesh stale (high)
 
-**Fixed 2026-11-25.** `apply_cleaned` and `reset_cleaning_of` call `invalidate_after_cleaning`:
-the merged model goes when it contains a changed pass, the mesh goes in any case, one toast
-names both and Undo restores them; cleaning only the merged model keeps it and drops the mesh.
-Reset Cleaning also keeps a hidden pass hidden now. Tests:
+**Done 2026-11-25.** `apply_cleaned` and `reset_cleaning_of` call `invalidate_after_cleaning`:
+the merged model goes when it contains a changed pass, the mesh always goes, one toast names
+both and Undo restores them; Reset Cleaning keeps a hidden pass hidden. Tests:
 `cleaning_a_pass_drops_the_merged_model_and_mesh_made_from_it`,
 `cleaning_only_the_merged_model_keeps_it_and_drops_the_mesh`,
 `a_cleaned_pass_is_not_dropped_from_a_merge_it_is_not_in`.
 
-`apply_cleaned` (`apps/scancraft/src/app.rs:1646`) and `reset_cleaning_of` (`app.rs:1720`)
-replace a pass's surface. Neither one sets `self.merged = None`, and neither calls
-`invalidate_derived` (`app.rs:499`).
-
-- Every other operation that changes what a pass contributes does both: `place_pass`
-  and its callers, and `scale_pass` (`app_project.rs` 234, 258, 435, 544, 1022).
-- `apply_cleaned` is used by the clean-job result (`app.rs:2090`) and by `commit_object`
-  (`app.rs:1849`).
-- **Scenario:** Align, Merge, Reconstruct. Then clean Pass 1, for example with Remove Plane.
-  - The merged model and the mesh still contain the table.
-  - `working_is_merged` (`app.rs:1100`) keeps using them.
-  - Save writes them to `outputs/merged.ply` and `outputs/mesh.ply`.
-  - Reopening shows the stale mesh (`app_project.rs:846`).
-- Reset Cleaning goes wrong the same way.
-- **Fix:** both functions should drop the merged model and call `invalidate_derived`, but
-  not when the target is the merged model itself, and keep Undo working. Optionally add a
-  pass generation to `MergedLayer` (`model.rs:326`) so a stale merge can be detected.
-
 ### 1.2 A cleaned pass is ignored when the next pass starts at "Same Position" (medium)
 
-**Fixed 2026-11-25.** `seed_tracker` has an `Edited` arm: the cleaned surface as points, and for
-a captured pass its kept keyframes as views (`project::seed_views`; cleaning removes points but
-does not move the pass, so the poses hold). If seeding fails, a toast now says the pass starts
-unaligned. Test: `a_cleaned_pass_seeds_a_same_position_pass`.
-
-`seed_tracker` (`app_project.rs:162-179`) builds the seed model only from
-`PassSource::Tracked` (line 164) and `PassSource::Fixed` (line 174). The commit added
-`PassSource::Edited`, which `ScanPass::source()` (`model.rs:296`) returns for every cleaned
-pass, and `seed_tracker` was not updated.
-
-- **Scenario:** capture Pass 1, clean it (the new stage order invites that), then capture
-  Pass 2 with Same Position.
-  - The seed is empty, so `Tracker::seed_model` returns false (slam `lib.rs:402`).
-  - Pass 2 is created `Unaligned` instead of `Locating` (`app.rs:913-916`), with no message.
-- With several passes, the cleaned ones are simply missing from the seed.
-- **Fix:** add an `Edited` arm. It uses the cleaned surface as points and the tracker's
-  keyframes for views, if those are still valid for the cleaned surface.
+**Done 2026-11-25.** `seed_tracker` has an `Edited` arm (the cleaned surface as points, the kept
+keyframes as views); a failed seed now says the pass starts unaligned. Test
+`a_cleaned_pass_seeds_a_same_position_pass`.
 
 ### 1.3 Stray-point filter in the new mesher keeps points far off the surface (medium)
 
-**Fixed 2026-11-25.** The filter evaluates leave-one-out (`Field::eval_excluding`). Test
-`implicit_surface_drops_stray_points_up_to_the_support_radius` (strays 0.3–1.4 mm above a noisy
-plane): 54 of 54 removed, 20 of 54 before the fix. On the two-pass shell project at app defaults
-3 518 points are removed instead of 819 and boundary loops drop 395 → 381; the crumpled spots at
-the pen marks remain, so 2.2 is still open.
-
-`implicit.rs:407` measures each point's offset with `probe.eval(p, false)`, which includes
-the point itself in its own neighbourhood.
-
-- The point gets full kernel weight with offset 0, and its normal decides the side test.
-- The robust reweighting then down-weights the real surface points.
-- So the measured offset falls back towards 0 as the true offset approaches the support
-  radius h.
-- A numerical copy of `Field::eval` showed this with defaults (h = 1.5 mm, plane, noise
-  0.05 mm):
-  - strays at 0.3–0.9 mm are removed;
-  - strays at 1.0–1.4 mm measure 0.07–0.00 mm and are kept.
-- **Fix:** evaluate leave-one-out (skip the point itself).
-- This may also be one cause of the pits in 2.2.
+**Done 2026-11-25.** The filter evaluates leave-one-out (`Field::eval_excluding`); on the test
+54 of 54 strays are removed (20 before). On the two-pass shell at app defaults 3 518 points go
+instead of 819 and loops drop 395 → 381. Test
+`implicit_surface_drops_stray_points_up_to_the_support_radius`.
 
 ### 1.4 Open Project choice is lost if the app became busy while the dialog was open (low)
 
-**Fixed 2026-11-25:** the picked project is kept (`pending_open`) and opened as soon as the app
-is free, with a message; tabs do not switch meanwhile. Test
-`a_project_picked_while_busy_opens_once_the_app_is_free`.
-
-The `rfd` dialog runs on its own thread without a parent window (`file_picker.rs:78-104`), so
-the main window stays usable.
-
-- `poll_picker` (`app.rs:2041`) calls `open_project`. That returns silently when
-  `!can_edit()` (`app_project.rs:768-771`).
-- So if Align All or a capture was started meanwhile, the picked project is never opened
-  and no message explains why.
-- **Fix:** queue the request like imports, or at least show a message. Alternatively make the
-  dialog modal to the window (set the parent).
+**Done 2026-11-25.** The picked project is kept (`pending_open`) and opened as soon as the app
+is free, with a message. Test `a_project_picked_while_busy_opens_once_the_app_is_free`.
 
 ### 1.5 New mesher's memory grows with point count × up to 216 (low, per user)
 
@@ -112,44 +91,19 @@ band 3) into one `Vec` and only deduplicates afterwards.
 
 The sort and the lookup map come on top of that. **The user considers this acceptable for
 now** (8 GB is a normal amount for a 3D-scanning machine). If it is fixed later, deduplicate
-per block or per cell instead of collecting everything.
+per block or per cell instead of collecting everything. Still the case on 2026-12-03:
+`band_corners` collects every point's corners into one `Vec` and dedups afterwards
+(`crates/scancraft-mesh/src/implicit.rs:1622-1636`).
 
 ### 1.6 `mesh_project` example does not use the app's defaults (low)
 
-**Fixed 2026-11-25:** defaults are now cell 0.7, smooth 4, sigma 0.5144 (the app's).
-
-The header of `crates/scancraft-mesh/examples/mesh_project.rs` says cell 1.0 and smooth 2 are
-"the app's default". The app now uses:
-
-- 0.7 mm cells (`app.rs:139`);
-- 4 smoothing iterations (`app.rs:141`);
-- smoothing sigma 0.514, from `smooth_keep_edges` 0.7 (`app.rs:143`, `168-170`).
-
-The example uses sigma 0.35. So the numbers in merge-and-ai.md §7 were not measured at the
-app's settings. **Fix:** change the example's defaults (use `--cell 0.7 --smooth 4 --sigma
-0.514` until then).
+**Done 2026-11-25.** Defaults are now cell 0.7, smooth 4, sigma 0.5144 (the app's).
 
 ### 1.7 Filling a very large hole takes minutes (low)
 
-**Fixed 2026-11-25:** `FAIR_DIRECT_MAX` raised to 1 500 000, so holes up to the slider maximum
-use the direct solve. Check on a 0.5 mm grid: a 1 193 mm hole (199 000 new vertices, above the
-old cap) fills in 28 s; a 1 029 mm hole (144 000) in 14 s. The 1.3 M-triangle bench is unchanged
-(0.57 s, watertight).
-
-Above `FAIR_DIRECT_MAX` = 150 000 unknowns (`holes.rs:58`, `1074`), fairing switches from
-Cholesky to PCG.
-
-- PCG runs all 5000 iterations, and it is repeated after each 25 % growth of the patch.
-- Measured on a hole of about 990 mm perimeter on a 0.5 mm grid, which is within the slider
-  range (max 1000 mm):
-
-  | | Total time | Distance to the true surface |
-  | --- | --- | --- |
-  | PCG (current) | 177 s | mean 0.14 mm, max 0.46 mm |
-  | Cholesky forced | 27 s | mean 0.015 mm, max 0.06 mm |
-
-- **Fix:** raise the cap (memory permitting), or solve once at the end, or make the job
-  cancellable.
+**Done 2026-11-25.** `FAIR_DIRECT_MAX` is 1 500 000, so holes up to the slider maximum use the
+direct Cholesky solve: a 1 193 mm hole (199 000 new vertices) fills in 28 s, a 1 029 mm hole in
+14 s; the 1.3 M-triangle bench is unchanged (0.57 s, watertight). PCG remains for larger patches.
 
 Two further claims were checked and rejected (Fill Holes on inconsistently oriented meshes,
 which no app tool produces; and `keep_largest` sparing one loop per mesh, which is the
@@ -178,96 +132,25 @@ detail 4 that drops to 1 212.
 
 ### 2.2 What it looks like
 
-**Fixed 2026-11-25 (second PC), as far as it can be checked there.** The three Revo scans and
-`E:\Claude\eval` are on the original PC; the second PC has the two-pass shell project (the one
-with pen marks) and a synthetic relief. **Checked on the original PC 2026-11-26: there is no
-lettering.** The user, who owns the part, says its outer top is a perfectly smooth rounded shape
-with nothing on it; every feature on the smooth surfaces is a marker sticker site or an artefact
-of Revo's cross-line laser mode. What was called "moulded lettering" is a lattice of laser-line
-strays in one inside scan (S3). See 2.3.
+**Done 2026-11-25 (second PC), as far as it could be checked there; confirmed on the original
+PC 2026-11-26.** The user, who owns the part, says its outer top is smooth: what the first
+review called "moulded lettering" is a lattice of cross-line laser strays in S3, not geometry
+(see 2.3). Five causes were measured and fixed in `implicit.rs`:
 
-Causes, each measured (synthetic relief = four ribs 0.3–1 mm high, 1–1.5 mm wide, and a ring on
-a noisy plane, 0.5 mm pitch; test `implicit_surface_keeps_small_relief_without_pits`):
+1. corners beyond the support radius next to a step stayed unknown → `Field::eval_corner` uses a
+   wider kernel (356 inner open edges → 0);
+2. "spacing" was too small → `point_spacing` measures the pitch from density (pits 0.73 → 0.06 mm);
+3. a sparse second layer at pen marks → `dense_layers` drops it (both wall faces and relief stay);
+4. the thin-wall side test trusted one normal → the near-equal points vote (pinholes 87 → 52);
+5. stair-stepped rims → `round_open_edges` (rim waviness 0.24 → below 0.1 mm).
 
-1. **Holes and pinholes: corners beyond the support radius.** A cell the surface crosses has
-   corners up to √3 cells from it; next to a step (the flank of a letter has no points on it)
-   they are further than `h` from every point, stayed unknown, and the cell was skipped. The
-   synthetic relief had 356 open edges inside, all along the flanks of the 0.8 and 1 mm ribs.
-   The tangential cut-off is *not* the cause (switching it off changed 356 to 354). Fix:
-   `Field::eval_corner` evaluates such corners with a kernel 1.5× and 2.25× as wide. → 0.
-2. **Pits and spikes: radii in units of a spacing that was too small.** "Spacing" was the median
-   nearest-neighbour distance: 0.39 mm for a 0.5 mm pitch with ±0.15 mm jitter, 0.51 mm on the
-   real merge whose density is one point per 0.65 mm square. The normal refit (2.5 × spacing)
-   then fits a plane to about 9–12 points, tilts at every step, and the stray filter and the
-   robust weights throw the relief out (pits 0.73 mm, spikes 0.38 mm; with either the robust
-   weights or the stray filter alone the pits stay, with a refit radius of 3.3 spacings they go).
-   Fix: `point_spacing` measures the pitch from the point density. Pits 0.06 mm, spikes 0.10 mm,
-   rib tops at 101 % of their height (76 % after the app's 4 smoothing passes; old mesher 87 %
-   with a plain area 1.4× as rough). Since 2026-11-27 it takes every point and the mean of the
-   middle fifth of their values, not the median of a sample (see 2.4).
-3. **Flaps and torn patches on the real scan: a second, sparse layer.** At the pen marks the
-   merge has scatters of points 0.7–1.6 mm *behind* the continuous surface, facing either way
-   (in a 50 mm window: 7 907 surface points, 540 behind it facing the same way, 1 343 facing
-   away). They are not relief; the old mesher blends them into raised "ropes". Here they sat
-   inside the support radius and the field switched layer from corner to corner. Fix:
-   `dense_layers` drops points whose own sheet has at most 0.6 times as many points as the
-   layer right above or below them (both faces of a thin wall and relief stay; test
-   `implicit_surface_drops_a_sparse_layer_behind_the_surface`). A few small spots remain in the
-   pen-mark area, where the second layer is as dense as the surface.
-4. **Pinholes: the side test.** The side of a thin wall was the nearest point's normal; one
-   tilted normal shut out the surface around it. Without the side test 87 → 51 pinholes. Fix:
-   the points about as near as the nearest decide together when they agree (52).
-5. **Stair-stepped open edges:** marching cubes only meshes fully known cells, and nothing
-   moved the rim afterwards (the old mesher's Laplacian smoothing did). Fix: `round_open_edges`
-   (rim vertices towards the middle of their rim neighbours, at most 0.6 cell). Rim waviness
-   on a patch at 20° to the grid 0.24 → below 0.1 mm (`implicit_surface_has_round_open_edges`).
-
-Not causes: the projection clamp (no effect on holes or pits), the robust weights' scales.
-
-Two-pass shell project, app defaults (0.7 mm, 4 smoothing passes), `mesh_project`:
-
-| | Old (`--method legacy`) | New before | New after |
-| --- | --- | --- | --- |
-| Boundary loops (of up to 8 edges) | 110 (52) | 381 | **123 (58)** |
-| Roughness, mean / p90 | 2.65° / 5.78° | 2.14° / 3.98° | **1.64° / 3.40°** |
-| Vertex to scan points, median / p95 | 0.277 / 0.573 mm | 0.271 / 0.489 mm | 0.273 / 0.523 mm |
-| Points dropped before meshing | – | 3 518 | 5 403 |
-| Time (reconstruct + smooth) | 0.1 s | 0.9 s | 1.3 s |
-
-At 1.0 mm cells and 2 smoothing passes: 179 loops (119 pinholes) against the old mesher's 85
-(45). The support radius on this project is now 1.94 mm instead of 1.52 mm (same `detail` 3, the
-spacing is measured differently); `--detail 2.35` gives the old radius, with about 150 loops and 1.8°.
-The "moulded pad" in this scan (8 mm across, 0.25–0.3 mm high, flat) is very probably a marker
-sticker site (stickers are flat discs ~10–11 mm across, ~0.4 mm proud), not part geometry; the
-ring-with-bars the old mesher shows there is its grain, not the part.
-
-The list below is the state before these fixes.
-
-- **Better:** large plain areas. The old mesher's woven grain and scaly patches are gone,
-  and the fit to the points is closer.
-- **Worse: small raised detail.** What looked like moulded lettering inside the shell (in fact
-  cross-line laser strays, see 2.3) is "readable" with the old mesher and becomes a field of pits
-  and spikes with the new one. This is the main
-  problem before RIMLS can replace the old mesher. Check 1.3 first. Also check the normal
-  refit and the robust weights on small relief.
-- **Worse: open edges** are stair-stepped, aligned to the voxel grid; the old ones are
-  ragged but rounded.
-- **Pass overlap:** where two passes meet near the rim, the new mesher shows a 1–2 mm step.
-  The old one blends it away. It is probably a real alignment offset the old mesher was
-  averaging, but it shows as a crease.
-- **Thin wall:** both meshers keep the 3 mm wall as two separate surfaces.
-- **Fill Holes** (perimeter ≤ 60 mm) closed 82 868 of 82 926 holes in 1 s. *Partly fixed
-  2026-11-25:* every filled hole is now blended into its surroundings
-  (`HoleFiller::blend_rings`, default 2: Taubin steps over the patch, its rim and two rings,
-  weighted down away from the hole), because the crease came from the stair-stepped rim the patch
-  hangs from. Test `blending_removes_the_crease_at_a_jagged_rim`; on the two-pass project
-  roughness after Fill Holes 2.76° → 2.63°. Filling still does not fix the pinholes' cause (see
-  above): it should not be used to hide them. Every filled
-  pinhole becomes a flat patch with a crease around it, so the result looks crumpled
-  around detail, and roughness rises from 2.00° to 2.52° (in the 1.0 mm run). It should not
-  be used to hide the pinholes.
-- The roughness number does not see holes or small pits. Always look at boundary loops and
-  at the renders as well.
+Two-pass shell at app defaults (0.7 mm, 4 smoothing passes): loops 110 → 123, roughness
+2.65° → 1.64°, vertex-to-scan median/p95 0.277/0.573 → 0.273/0.523 mm, 5 403 points dropped,
+1.3 s. Fill Holes' crease was fixed by `HoleFiller::blend_rings` (roughness after Fill Holes
+2.76° → 2.63°); the pinholes' cause is fixed above, so it should not be used to hide them.
+Fine relief was addressed again by the [2026-11-29 relief report](reports/2026-11-29-relief.md)
+(emboss/engraving 42/21 % → 97/85 % on the synthetic scenes; §2.8 item 1). The old "before"
+list is retired; the remaining mesher failures are ranked in §2.5 and §2.9.
 
 ### 2.3 Laser artefacts and marker sites on the Revo shell scans (2026-11-26, original PC)
 
@@ -341,7 +224,8 @@ Comparison images (grazing light): `E:\Claude\eval\mesh-fixes\compare_top.png` (
 five markers, the inside lattice, two marker close-ups) and `compare_bracket_hole.png`. In them:
 
 - The raised sticker rings are gone in Reconstruct, and the 1 mm pits of the lattice are gone.
-- The disc outlines are gone in Make Solid; the screw hole is open again.
+- The disc outlines are gone in Make Solid; the screw hole measured 1.44 mm open at that time,
+  but the 2026-12-01 solid-holes report showed the solve closes it (see "Still open").
 
 **Update 2026-11-27, from the user:** the round "depressions" are flat fills. Every spot where a
 sticker was is a hole in the scan, and the fill is a flat spot. This shows in both of our solids
@@ -350,24 +234,27 @@ The 0.06–0.20 mm offsets the harness found at seven outer sites match this: a 
 surface of radius R sinks by r²/2R, 0.15 mm at R = 100 mm. The fills now continue the curvature
 round them. What changed, the per-site numbers and what remains are in 2.4.
 
-**Still open:**
+**Still open (status 2026-12-03):**
 
-- **Marker sites:** see 2.4. (Before 2026-11-27: seven outer sites more than 0.03 mm off a quadric
-  of their own 7–11 mm ring, S1-M1, M4, M6, M20, M21, M36 and M43, up to +0.20 mm. On curving areas
-  and at rims that quadric is the wrong reference.)
+- **Marker sites:** see 2.4. The [marker-sites report](reports/2026-11-29-marker-sites.md)
+  improved them (Reconstruct 53 → 96 of 119 sites pass, Make Solid 64 → 82; the app now calls
+  `marker_sites`). Left: M36's rim bulge, faint domes at M43 / S2-M44 in Reconstruct, the S2-M12
+  disc, and cut-out thresholds tuned on synthetic exports only.
 - **Faint dots of the S3 lattice in the solid** are still visible under grazing light (relief
-  p99 0.020 mm).
-- **Make Solid narrows the screw hole** with a small tongue (free radius 1.44 of 3.1 mm): the
-  hole filler patches the shadowed gap beside the bore.
-- **The new mesher fills the boss pilot recesses** (unchanged, a mesher property; the old mesher
-  and Make Solid keep them).
-- **Reconstruct's laser-stray filter is off.** The same direct filter on the *merged* points
-  removed only part of the strays, and the wall test and the mesher's layer test then missed the
-  rest (lattice window 0.004 → 0.064 mm). `PrepareConfig::laser_strays` stays off; Make Solid
-  runs the filter per scan.
-- **Isolate Object cut a sticker out of S2.** It dropped all S2 points within 12 mm of S2-M13, so
-  Reconstruct has a 20 mm opening there and the solid a ring of beads round its hole fill. This
-  is a data gap from the isolation mask, not from the marker cut.
+  p99 0.020 mm; [relief report](reports/2026-11-29-relief.md)).
+- **Bracket screw holes in the solid stay closed.** The [solid-holes report](reports/2026-12-01-solid-holes.md)
+  showed the Poisson solve closes a small clear hole through a thin wall (free radius 0.00 mm);
+  the hole filler is not the cause. The earlier 1.44 mm came from the plain `through_bore`
+  criterion, which also made tunnels from one-sided data gaps. No change was committed.
+- **Make Solid caps screw-boss pilots** and **Reconstruct still fills some boss recesses**; the
+  [holes report](reports/2026-11-29-mesh-holes.md) improved the widths (boss-2 2.16 → 2.58 mm,
+  still 2 caps in Make Solid) — §2.5 item 7.
+- **Reconstruct's laser-stray filter is off** (`PrepareConfig::laser_strays`); Make Solid runs the
+  layer-plane guard per scan (S3 strays kept 4 %, wrongly flagged surface 12 %,
+  2026-11-29 fix). Reconstruct's preparation still sees the merged points (§2.5 item 6).
+- **Isolate Object cut a sticker out of S2** (a 20 mm data gap round S2-M13, then a ring of beads
+  in the solid). The automatic isolation's real masks are unchanged since then
+  ([clean-iso report](reports/2026-11-30-fix-clean-iso.md)). Open.
 - **The 0.1 mm "rounded-rectangle" line on the outer dome is real** (user, 2026-11-27). The part
   is painted in two colours, and a white stripe covers the boundary between them. It is a real
   feature and must be kept, not smoothed away.
@@ -379,6 +266,12 @@ disagrees with the wall map. Turn the setting off for parts with fine engraving.
 `implicit_surface_keeps_small_relief_without_pits` is unchanged.
 
 ### 2.4 Marker-site fills that continue the curvature (2026-11-27, with the review fixes)
+
+**Status 2026-12-03:** this section's fills still stand. The
+[marker-sites report](reports/2026-11-29-marker-sites.md) later fixed the empty-halo and
+Fused-cut-out sites (`solid::marker_sites`; the app switched to it on 2026-11-29) and the
+[relief report](reports/2026-11-29-relief.md) re-measured the lattice. The residue below is
+still open.
 
 **What the user saw:** round depressions at the marker sites, in our solids and in Revo Scan's own
 mesh: the sticker hides the surface, the hole is filled with a flat spot, and on a dome a flat
@@ -580,7 +473,14 @@ plate taken as the table.
 
 **Mesher failures to work on, ranked (label isolation, `truth_iso\`).**
 
-1. **Sticker sites with an empty halo (S2's pattern) are left partly open by Reconstruct.** It
+Status 2026-12-03: this is the 2026-11-28 baseline. Items 1, 5 and 8 were improved by the
+[marker-sites report](reports/2026-11-29-marker-sites.md); 3 by
+[mesh-holes](reports/2026-11-29-mesh-holes.md); 4 by [relief](reports/2026-11-29-relief.md);
+6 by the layer-plane stray guard; 9 by [mesh-edge-holes](reports/2026-11-29-mesh-edge-holes.md).
+Items 2, 7 and 10 and the residues named in each item remain open.
+
+1. **Partly done 2026-11-29** (marker-sites: Reconstruct 53 → 96 of 119 sites pass, Make Solid
+   64 → 82). **Sticker sites with an empty halo (S2's pattern) are left partly open by Reconstruct.** It
    cuts and refills the disc but leaves the empty ring round it: 17 of 21 halo sites on curved
    surfaces fail, 29 % of the site open in the median, up to 54 % (`dome_r60_markers` M4-r18 30 %,
    M8-r33 41 %, `dome_density_steps` M8-r33 54 %, `grazing_cylinder_r30` M4-65 45 %,
@@ -588,54 +488,75 @@ plate taken as the table.
    |centre| 0.17 mm, worst 0.26 (`saddle_markers` M4 +0.20 with a 0.22 mm ring). Sites whose ring
    is only thin (S1) mostly pass in Reconstruct (6 of 58 curved fail). Images:
    `truth_iso\img\dome_r60_markers__M4-r18.png`, `__M8-r33.png`, `truth_iso\img\saddle_markers__M4.png`.
-2. **Pass misregistration is kept.** Reconstruct keeps a constant offset (`flat_two_pass_offset`:
+2. **Still open 2026-12-03, part done.** Make Solid's `equalise_offsets` (merged 2026-12-01)
+   removes the constant offset and fits a tilt, but on the real scans the tilt is refused (S2 by
+   the pair check, S3 by the 0.4 mm cap) so only the offset-only fallback acts
+   ([solid-tilt report](reports/2026-11-30-fix-solid-tilt-2.md)). Reconstruct keeps a constant offset (`flat_two_pass_offset`:
    pass-2-only surface -0.12 mm, sites -0.07 to -0.14; shell inside -0.147) and a tilt
    (`flat_two_pass_tilt`: pass-2-only +0.235, sites up to +0.29, top relief std 0.094 mm). Make
    Solid removes the constant offset (handled) but not the tilt (pass-2-only +0.137, sites +0.11 to
    +0.19), and on the shell it moves the outside pass by -0.075 while the inside stays at -0.142:
    0 of 18 features. Images: `truth_iso\img\flat_two_pass_tilt__overview.png`, `__M2.png`,
    `truth_iso\img\shell_two_pass__overview_tilted.png`.
-3. **Holes and slots close or come out narrow** (now checked with `through` probes along the axis).
-   Reconstruct closes 93 of 99 holes of 1.5 mm (0.52 mm where open) and 6 of 36 of 3 mm (2.80),
+3. **Mostly done 2026-11-29** (mesh-holes: Reconstruct 1.5 mm holes 0.52 → 1.40 mm, 3 mm holes
+   2.80 → 3.10; Make Solid 1.00 → 1.48 and 2.72 → 3.04; slots at width; screw-hole walls
+   present; residues are ±0.05-0.17 mm and Make Solid's capped shell pilots). Baseline:
+   **holes and slots close or come out narrow** (checked with `through` probes along the axis).
+   Reconstruct closed 93 of 99 holes of 1.5 mm (0.52 mm where open) and 6 of 36 of 3 mm (2.80),
    5 of 18 louvre stations (1.76 for 2), slot 1.5 at 3 of 5 stations (1.10 wide), slot 3 2.79, 4
    3.77; 3 of the 4 screw holes in the 2 mm plate have no walls at mid-thickness. Make Solid keeps every hole
    open but narrow at mid-thickness: 1.5 -> 1.00, 3 -> 2.72, slot 1.5 -> 1.32, screw holes 3.2 ->
    2.96-2.97 and 4.5 -> 4.26-4.29 (the shell's 3.2 holes 3.42-3.89, wide). Images:
    `truth_iso\img\perforated_grille__holes-1.5.png`, `truth_iso\img\flat_vents__slot-1.5.png`.
-4. **Fine relief is flattened** (`relief_fine`, 0.25 mm spacing): Reconstruct keeps 41 % of the
+4. **Done for Reconstruct 2026-11-29** (relief: emboss 42 → 97 %, engraving 21 → 85 %; the real
+   shell's laser lattice stays suppressed, boss B's recess 0.47 → 2.07 mm of raw 2.1). Open:
+   Make Solid is unchanged (74 / 63 / 38 / 84 %) and the shell's stripe fails all 8 probes there;
+   Reconstruct's `relief_fine` bumps are still 20 %. Baseline: **fine relief is flattened**
+   (`relief_fine`, 0.25 mm spacing): Reconstruct keeps 41 % of the
    0.3 mm emboss, 20 % of the 0.4 mm engraving, 19 % of the 0.2 mm bumps, 74 % of the 0.1 mm
    stripe; Make Solid 74 / 63 / 38 / 84 %. The shell's stripe fails all 8 probes in Make Solid.
    Images: `truth_iso\img\relief_fine__emboss.png`, `__bumps.png`.
-5. **Make Solid is thrown by correlated noise on curved marker sites**: thin-ring sites on curved
+5. **Partly done 2026-11-29** (marker-sites: Make Solid 64 → 82 of 119 sites pass; 20 sites are
+   still off by more than 0.05 mm). **Make Solid is thrown by correlated noise on curved marker
+   sites**: thin-ring sites on curved
    surfaces 25 of 58 fail (median |centre| 0.047, at the 0.05 limit), the noise series falls to
    41 of 93 probes at 0.05 mm (Reconstruct 83), and every dome rim fails 7-8 of 8 probes (0.26 mm
    from the edge line; Reconstruct 0.01). Images: `truth_iso\img\dome_r60_noise_005__overview.png`,
    `truth_iso\img\dome_r60_markers__rim.png`.
-6. **Laser strays**: Reconstruct's preparation keeps 1 896 of the 1 966 strays the merge leaves
+6. **Partly done (Make Solid) 2026-11-29.** The layer-plane guard in `drop_behind_strays` keeps
+   4 % of S3's real strays and wrongly flags 12 % of surface (the stored-normal guard kept 47 %
+   and genus rose to 19). Open: Reconstruct's preparation keeps 1 896 of the 1 966 strays the merge leaves
    on the plate (96 %; its stray filter drops none) and 1 646 of 1 930 on the shell, where a stray
    layer is left under 25 % of the window with pits to -0.48 mm. Make Solid's plate in the window
    is wavy (relief std 0.062 mm, pits -0.25) and its made-up bottom lies at the stray depth (inner
    sheet under 100 % of the window). Images: `truth_iso\img\flat_laser_strays__strays.png`,
    `truth_iso\img\shell_two_pass__wall.png`.
-7. **Screw bosses**: Reconstruct caps the through pilot (2 extra surfaces, 2.16 mm for 2.5) and
+7. **Partly done 2026-11-29** (mesh-holes: Reconstruct's pilot 2.16 → 2.58 mm; Make Solid's
+   shell pilots still cap, 0 of 4 probes). **Screw bosses**: Reconstruct caps the through pilot (2 extra surfaces, 2.16 mm for 2.5) and
    loses the shell's pilot walls; Make Solid caps the shell's pilots (3 extra surfaces, 1.98-2.07
    mm) and the plate's through pilot. Images: `truth_iso\img\shell_two_pass__boss-1.png`,
    `truth_iso\img\plate_screws_bosses_ribs__boss-2.png`.
-8. **Cut-out sites of a Fused export**: Reconstruct leaves all 45 open (`markers_on_surface` keeps a
+8. **Done 2026-11-29** (marker-sites: cut-outs, curved 0 → 28 of 37 pass in Reconstruct, flat
+   0 → 7 of 8; Make Solid 24 → 30 of 37; the app calls `marker_sites` since 2026-11-29).
+   Baseline: **cut-out sites of a Fused export**: Reconstruct left all 45 open (`markers_on_surface` keeps a
    marker only with a point within 3 mm; a 5.5 mm cut has none); Make Solid's hole filling leaves
    20 of 45 off (R 15 ball -0.07 to -0.08, flat rings 0.05-0.07, the saddle's band sites). This
    happens only with the Fused export: every listed marker in a raw preview has dot points 0.05-0.9
    mm from its centre. Images: `truth_iso\img\flat_marker_holes__M7.png`,
    `truth_iso\img\ball_r15_marker_holes__M3-45.png`.
-9. **Edges**: the 0.5 mm fillet comes out 1.02 (Reconstruct) / 0.86 mm (Make Solid), the box step
+9. **Partly done 2026-11-29** (mesh-edge-holes: boundary loops over 30 scenes 747 → 546; the
+   convex-edge rounding and sparse-face rules). Open: `cup_rim_partial` 68 loops and
+   `shell_two_pass` 113 miss their targets; thin convex features slightly rounder. Baseline:
+   **edges**: the 0.5 mm fillet comes out 1.02 (Reconstruct) / 0.86 mm (Make Solid), the box step
    has a 0.30 / 0.17 mm bead at its concave edge, plate edges are rounded 0.25-0.4 mm with beads of
    0.13-0.16 mm in Make Solid (the corrected bead measure; the first run's 0.3-0.6 mm were slot
    walls). Images: `truth_iso\img\box_edges__step.png`, `__edge-fillet-0.5.png`.
-10. **Thin fins**: the 0.6 mm fin fails 3 (Reconstruct) / 2 (Make Solid) of 5 probes, edges 0.3-0.4
+10. **Still open 2026-12-03.** **Thin fins**: the 0.6 mm fin fails 3 (Reconstruct) / 2 (Make Solid) of 5 probes, edges 0.3-0.4
     mm off. Image: `truth_iso\img\thin_fins__fin-0.6.png`.
 
 **Alignment check:** Auto Align (geometry only) still puts the second pass of every symmetric part
-180° round (7 scenes).
+180° round (7 scenes). The 2026-12-02 align-consistency work is about Align All's direction check,
+not Auto Align's ranking; see §2.8 item 2 and §2.9.
 
 **What passes:** kept sites whose ring is only thin, on flat and large-radius surfaces (R 65 barrel
 7 of 8 features in both meshes); the dome surfaces and the density steps in Reconstruct; Make Solid's
@@ -668,25 +589,35 @@ refusing; "Tilt X" / "Tilt Y" were not the X and Y axes.
 From the read-only Clean audit (`E:\Claude\eval\clean-plane\audit\`); details, numbers and the
 order to build in: [architecture/clean-step.md](architecture/clean-step.md) §4.
 
-1. **Automatic isolation cuts passes that are already clean** (high). `mask_for` segments every
-   pass not cut by Plane Cut again at Align, Merge and Make Solid: on passes holding only the
-   part it keeps 12.6 % of `thin_fins`, 16.8 % of `plate_screws_bosses_ribs` pass 2, 22-23 % of
-   `ball_r15`, 42.9 % of `grazing_cylinder_r30`, 74 % of `dome_density_steps`, 85.7 % of
-   `dome_r60_noise_010`. Fix: the object choice of any Clean tool is final for that pass, and the
-   automatic mask of the others is shown in Clean before Merge uses it (P1).
-2. **Only Plane Cut and Isolate Object show what they delete** (medium). Remove Outliers, Crop
-   Box and Downsample apply blind; the Crop box is not drawn (P0, P8).
-3. **Remove Outliers damages edges** (medium): 7.6-11.1 % of part points, 85-99 % of rim and edge
-   points, but 3-16 % of the strays. Default to the merge's 12 / 3 σ with a preview (P8).
-4. **Laser strays are only filtered on the merged model** (medium), where Reconstruct keeps 96 %.
-   Per pass, Make Solid's `drop_behind_strays` finds 94 % (plate) and 79 % (shell) for 0.8 % and
-   1.5 % of part points (P4).
-5. **Misregistered overlaps go into Merge unseen** (medium): a per-pass offset map measures the
-   synthetic offset (-0.126 mm) and tilt (0.240°) well; nothing shows or fixes them before Merge
-   (P5).
-6. **Plane Cut limits** (low): with the desk larger than the turntable top the plane starts on the
-   desk; a plate part carrying something more than 10 mm tall is taken as a board; the plane's
-   position is not on the undo stack; nothing of the tool has been seen on screen yet.
+1. **Done 2026-11-29** (P1; [clean-step report](reports/2026-11-29-clean-step.md)). The object
+   choice of Isolate Object, AI Segment, Crop or a cut with isolation is final for that pass
+   (`PassMeta::object_set`, saved with a surface fingerprint); `mask_for` keeps the whole pass,
+   and Clean shows in red what the automatic isolation would drop. Left: Crop and AI Segment are
+   now trusted, so a loose crop or a mask bleeding onto the table is no longer trimmed (the red
+   preview shows it); an object-set pass with no Plane Cut loses Align's table veto.
+2. **Done 2026-11-29** (P0/P8). One proposal per Clean tool (Remove Outliers, Remove Strays, Crop,
+   Downsample, Isolate Object) tints in red exactly what Apply deletes; Crop draws its box and
+   face handles; Apply uses the drawn proposal.
+3. **Done 2026-11-29** (P8): Remove Outliers defaults to Merge's 12 / 3 σ and previews its
+   removal. (It still only takes far points; small floating clusters need Isolate Object or a
+   lower threshold.)
+4. **Done 2026-11-29** (P4): Clean's Remove Strays runs Make Solid's test per pass, with the
+   facing guard. Left: it misses 37 % of the shell's strays (Make Solid's off-surface step finds
+   about 340 more and is not offered in Clean); imported scans count as possible laser scans.
+5. **Still open 2026-12-03.** Misregistered overlaps go into Merge unseen: a per-pass offset map
+   measures the synthetic offset (-0.126 mm) and tilt (0.240°) well; nothing shows them before
+   Merge (P5). Make Solid's tilt correction (§2.8 item 3) acts later, at mesh time.
+6. **Plane Cut limits (partly done).** Tilted scans now find their table
+   ([table-tilt report](reports/2026-12-01-table-tilt.md)), the turntable/fragment joins were fixed
+   ([table-isolate](reports/2026-12-01-table-isolate.md),
+   [fix](reports/2026-12-02-table-isolate-fix.md)), an object's own flat face is no longer a table
+   and a cut that would delete the body starts at the grid
+   ([safety net](reports/2026-12-02-integration-review-fixes.md) §4). Open: with the desk larger
+   than the turntable top the plane can still start on the desk (a 10-15 mm desk ring round a
+   turntable is refused; 20 mm and 5 mm are accepted — a pinned trade-off); a plate carrying
+   something more than 10 mm tall is taken as a board; the plane's position is not on the undo
+   stack (the applied cut is one step). Seen on screen on Windows 2026-12-02
+   ([status](reports/2026-12-02-status.md)).
 
 ### 2.7 After the overnight jobs of 2026-11-29
 
@@ -704,28 +635,35 @@ day: `2026-11-29-app-followups.md`, `2026-11-29-mesh-edge-holes.md`.
    0.6 mm at a few rim and rib spots); boss B recess 0.57 → 0.47 mm (raw 2.1 mm). The app's
    Reconstruct shows lattice relief 0.040 / 0.174 mm (std / p99) where `mesh_project` gives 0.004
    (already before; isolated, sparser merge).
-2. ~~App still uses the old 3 mm marker rule~~ — done (app follow-ups).
-3. ~~Alignment ambiguity is not shown~~ — done for Align Pass. Align All cannot show it per pass:
-   `scancraft_align::GraphEdge` carries no ambiguity yet.
+2. ~~App still uses the old 3 mm marker rule~~ — done (app follow-ups); `markers_on_surface` now
+   calls `scancraft_mesh::solid::marker_sites` (`app_project.rs:140-147`).
+3. ~~Alignment ambiguity is not shown~~ — done for Align Pass and Align All: `GraphEdge` carries
+   `ambiguity` (`graph.rs:73-97`), the app shows per-pass rivals and "Placement 2 of 8", and an
+   accepted guess stays marked (`placement_doubt`). The wording/library residues are in §2.8
+   item 2 and §2.9.
 4. ~~Remove Strays' red preview is hidden~~ — done (marks drawn 2 mm towards the eye; strays deeper
    than that stay hidden).
 5. ~~Plane Cut toast~~ — done ("stays after Undo" was not reproduced; likely causes fixed).
 6. ~~Facing guard only in the app~~ — replaced by the layer-plane guard in `drop_behind_strays`
-   (real-scan check). Open: boss B of the shell loses ~0.15 mm height in Make Solid with every
-   guard variant; `plate_screws_bosses_ribs` flags 42 part points (stored-normal guard: 23).
-7. Smaller open points of the reports: Make Solid caps screw-boss pilots; Make Solid slots
-   ~0.1 mm wide on the vent plate; ridge beside a marker site (`saddle_markers` M4); passes with
-   the object set but no Plane Cut lose Align's table veto; marker cut-out thresholds and the
-   meshers' thresholds are tuned on synthetic data only; Isolate Object keeps only the boss of
-   `plate_screws_bosses_ribs` lying on a table (§2.5).
+   (S3 strays kept 4 %, wrongly flagged surface 12 %). Open: boss B of the shell loses ~0.15 mm
+   height in Make Solid with every guard variant; `plate_screws_bosses_ribs` flags 42 part points
+   (stored-normal guard: 23).
+7. Smaller open points of the reports (status 2026-12-03): Make Solid caps screw-boss pilots
+   (§2.5 item 7); Make Solid slots ~0.1 mm wide on the vent plate (fixed to 1.60/2.12 mm by
+   mesh-holes, §2.5 item 3); ridge beside a marker site (`saddle_markers` M4, open); passes with
+   the object set but no Plane Cut lose Align's table veto (open); marker cut-out thresholds and
+   the meshers' thresholds are tuned on synthetic data only (open); Isolate Object keeps only the
+   boss of `plate_screws_bosses_ribs` lying on a table (§2.5; the table-isolate reports changed
+   the fragment join, not this scene).
 
 ### 2.8 After the server-side chains of 2026-11-29
 
 Four agent-pool chains (build → code review [+ measurement re-check] → fix → re-review), reports
 `docs/reports/2026-11-29-{solid-tilt,relief,align-all,clean-isolation}.md`. Checked locally on
 2026-11-30 on the three real Revo scans and in the app (numbers and images outside the repo:
-`E:\Claude\eval\chains-check\`). **relief** and **align-all** are merged; **solid-tilt**
-(`agent/j-20261129-142319-e95d`) and **clean-iso** (`agent/j-20261129-142359-4348`) are not.
+`E:\Claude\eval\chains-check\`). **All four are merged into `dev`**: relief and align-all on
+2026-11-30, solid-tilt and clean-iso on 2026-12-01 as one squash commit each. The 2026-12-02
+align-consistency work is in §2.9.
 
 1. **Reconstruct fine relief (merged).** Synthetic: emboss / engraving kept 42 / 21 % → 97 / 85 %,
    boundary loops 546 → 547. Real shell, app path: the laser lattice does not come back (window
@@ -746,7 +684,9 @@ Four agent-pool chains (build → code review [+ measurement re-check] → fix �
    places nothing keeps its card with the rejected pairs; pass names on their own line
    (`kit::item_heading`, `kit::status_row`); wording. Still open:
    - an accepted Align Pass result that the reverse check contradicted (Poor) or whose directions
-     disagree reads by its fit alone after Accept (the check is not saved; pre-existing);
+     disagree reads by its fit alone after Accept (the check is not saved; pre-existing). The
+     reverse-ICP "Both ways" row itself now says it was checked by reverse ICP
+     (2026-12-02 integration review fixes);
    - with three passes a pass row's "Ambiguous (100 %)" (worst pair on its route) can sit next to
      its own "Placement · 77 %"; "Alternative placement (100 % of the best)" reads oddly; a
      rejected pair still shows an amber Ambiguous sub-line; "rejected, not connected to the
@@ -756,7 +696,8 @@ Four agent-pool chains (build → code review [+ measurement re-check] → fix �
      98 % rival hardly overlaps), so Next Placement switches between two wrong poses (Align All
      keeps one rival per pass, Align Pass up to 8); Align Pass 81 % vs Align All 84 % for the
      same pair; on `main` flat_vents at default isolation places nothing in Align All (the
-     clean-iso branch placed it at 84 %): re-check after clean-iso.
+     clean-iso branch placed it at 84 %). The 2026-12-02 align-consistency work changed the
+     direction check but not these: §2.9 item 1.
 3. **Make Solid tilt between passes (merged 2026-12-01 as one squash commit after two fix chains).**
    `equalise_offsets` fits tilt and depth bias per scan, checks every pair after each round, limits
    the lever arm, and falls back to the old offset-only shift when the full correction is refused.
@@ -779,116 +720,98 @@ Four agent-pool chains (build → code review [+ measurement re-check] → fix �
    passes of plates lying on a table keep the table; `PlateEdge` with the whole-pass default is only
    unit-tested; report `docs/reports/2026-11-30-fix-clean-iso.md`.
 
+### 2.9 After the 2026-12-01/02 chains and the 2026-12-03 jobs
+
+Status 2026-12-03. Sources: the reports named in each item. All branches are merged on this
+branch; the run that integrated them is
+[2026-12-02-integration.md](reports/2026-12-02-integration.md) (workspace 864 passed at that
+point; later merges raised it, see the latest report's test counts).
+
+1. **Alignment after the consistency fix** ([align-consistency](reports/2026-12-02-align-consistency.md)).
+   Align All no longer rejects a correct pose because an unseeded reverse search failed; the
+   seeded reverse ICP confirms it. Open:
+   - the placed S1 after the trimmed-rim cases is **1.2-1.9 mm from the marker fit** (a rim-only
+     overlap constrains it weakly along the rim, and the Clean steps remove part of it). The app
+     shows it Good; options are to keep it flagged as "slid along the rim" (`Quality::sliding`
+     exists) or to refine S1 against the union of placed passes (Align Pass gave 0.22° / 1.39 mm);
+   - Align Pass now shows Good where it showed Uncertain for such a pair; its "Both ways" row was
+     fixed to use the seeded check, but the check is not saved after Accept;
+   - the probe's Clean emulation isolates before cleaning while the app cleans the imported pass
+     and isolates at Align, so outlier counts differ a little (the failure mode is the same);
+   - `VoxelFilter`'s order is per process; a reproducibility bug found on the way is fixed with a
+     unit test.
+2. **Make Solid's holes and rim tunnels** ([solid-holes](reports/2026-12-01-solid-holes.md),
+   [rim-slits](reports/2026-12-02-rim-slits.md),
+   [rim-slits-2](reports/2026-12-02-rim-slits-2.md)). Open:
+   - the bracket screw holes are closed by the Poisson solve, not the filler; keeping them open
+     needs synthetic bore-wall points plus a guard against turning one-sided data gaps into
+     tunnels, or a per-pair fill decision;
+   - genus 10 is mostly made by the solve from the raw data (8 with `HOLES=0`). The handle
+     surgery ("Close tunnels", app option) reaches **genus 3**, but stays off by default: 32-38 s,
+     every attempt scans the whole mesh, caps are centroid fans that can fold on a concave loop,
+     and the measured-share rule is tuned on these three scans (two refusals look too strict);
+   - five handles remain with the surgery on; three are visible only at patch radii 8-12 mm.
+3. **Choosing holes to fill / keep open** ([hole-select](reports/2026-12-02-hole-select.md)).
+   Fill Holes has a hole picker (card list, viewport outlines, size labels) and Make Solid has
+   Keep Open places, saved with the pass. Open: the "brush" is a click-to-toggle selection, not a
+   painted mask; Make Solid's cut is symmetric along the site normal; the radius estimated from
+   the points is the visible gap (1.7 mm at the bracket hole for a ~2.6 mm screw); kept sites
+   live in the project frame and a later single-pass clean/re-align leaves them where they were
+   (refused loudly by the status); not seen in a window.
+4. **Isolation and Plane Cut follow-ups** ([table-tilt](reports/2026-12-01-table-tilt.md),
+   [table-isolate](reports/2026-12-01-table-isolate.md),
+   [table-isolate fix](reports/2026-12-02-table-isolate-fix.md),
+   [integration review fixes](reports/2026-12-02-integration-review-fixes.md) §4). Open: on S2,
+   847 points kept beyond the import isolation come from disconnected upper-shell patches within
+   `join_gap_mm` 6 mm; floating clutter that stays entirely above the cut band and within the
+   join gap still joins; the band is a hard 1.0 mm threshold; a thin flat object lying at the cut
+   cannot be told from table residue; a turntable with a 10-15 mm desk ring is refused (20 mm and
+   5 mm accepted — pinned as a trade-off, and the grid start loses only the desk's own surface);
+   the safety net's body share is 17-32 % for turntables and 78 % for the tapered body it targets.
+5. **Evaluation coverage and the scanner guide** ([eval-coverage](reports/2026-12-03-eval-coverage.md),
+   [scanner guide](reports/2026-12-03-scanner-guide.md)). New: Plane Cut join scenes
+   (`cut_join_shell`, `cut_join_table`; `synth_plane_cut` 16 → 18 passes) and the Align All
+   direction-check scenes plus a trimmed-rim real-data test, so the paths the integration added
+   are visible in the chain's numbers. The guide's own limits: the conformance kit cannot judge
+   geometry (phase 2's flat-target RMS stays mandatory), `pause_quiet` may need raising on
+   buffered hardware, `declared_modes` starts real emitters (`--skip-modes`/`--gentle` first),
+   the kit's stop/disconnect checks are host actions that previously wedged the POP 4, and the
+   template's recording format has no decoder in `replay.rs` yet. No real third-party driver was
+   written, so the phase estimates are from the POP 4 history.
+
 ## 3. Found by the user in the app
 
 ### 3.1 New Project throws away the open project without asking
 
-**Done 2026-11-25** (`apps/scancraft/src/app_tabs.rs`). Several projects open as tabs in the app
-bar (name, a dot for unsaved changes, ×). The active project stays in the app's fields and the
-others are parked in `ProjectTab`s; switching swaps them and is only allowed while nothing runs
-(no job, capture, file dialog or queued import), so a job's result always lands in its own tab.
-History is per tab. New Project opens a new tab; Open Project opens into a new tab unless the
-current one is empty. Closing a tab with unsaved changes asks Save / Discard changes / Cancel
-(Save without a folder opens Save Project and closes after it worked; a failed save keeps the
-tab); quitting with unsaved tabs asks Quit without saving / Cancel. Previews, highlights and
-outlines no longer mark a project as changed (`preview_generation`). Add Project from another open tab:
-done 2026-11-25 (right-click the other tab → Add Passes to …; its passes are rebuilt from their
-keyframes, so the two projects never share a tracker). Save All on quit: done 2026-11-25 (the quit question saves every changed project into its
-folder, then quits; disabled, with the reason, while a changed project has never been saved). Tests: `new_project_opens_a_tab_and_keeps_the_open_one`,
+**Done 2026-11-25** (`apps/scancraft/src/app_tabs.rs`). Projects open as tabs (name, unsaved dot,
+×); switching waits until nothing runs; history is per tab; New Project opens a new tab, Open
+Project a new tab unless the current one is empty; closing/quit asks Save / Discard / Cancel and
+Save All saves every changed tab; Add Project works from another open tab; previews do not mark
+a project changed. Tests: `new_project_opens_a_tab_and_keeps_the_open_one`,
 `closing_a_tab_with_unsaved_changes_asks_first`, `save_and_close_closes_only_after_saving`,
 `tabs_cannot_switch_while_a_job_runs`, `previews_do_not_mark_the_project_changed`.
 
-**Now:** clicking *New project* (`ui_shell.rs:42` → `new_project`, `app_project.rs:712`)
-clears everything at once, with no confirmation. The work can be got back only with Undo
-(it pushes a snapshot), which the user does not expect. The current ribbon tab stays
-selected.
-
-**Wanted:** New Project opens a **new tab in the application** with an empty project. The
-open project stays in its own tab, untouched.
-
-What this means:
-
-- The app state today is one project. Passes, merged model, mesh, history and settings live
-  directly on the app struct. Several projects need a per-project state object, and a tab
-  strip that switches between them.
-- The scanner connection stays global. Only one tab can capture at a time (scanner rule:
-  one client).
-- Closing a tab, or anything else that would discard unsaved work, must ask first: Save /
-  Discard / Cancel. `ProjectInfo.saved_generation` already exists to detect unsaved changes.
-- Undo history should be per tab.
-- Consider whether *Add Project* should also be able to pull passes from another open tab.
-
 ### 3.2 Confirm / Apply buttons are not in a consistent place
 
-**Done 2026-11-25** (`crates/scancraft-ui/src/kit`). One button-placement rule, shared widgets:
-`Button::Danger` for destructive commands, `Actions` + `action_row`/`dialog_footer` put the
-primary at the right edge, Cancel to its left, destructive apart at the left (`form.rs`);
-`confirm_modal` (the close/quit dialogs), `menu_item` (context menus, every disabled entry says
-why), `close_button` (the "close" icon instead of the missing "✕" glyph), `note_with_tip`.
-Wording is a written page: `docs/architecture/ui-wording.md` (glossary, Title Case commands, the
-three fixed disabled phrases). Rough edges fixed: long notes shortened to one or two lines with
-the detail on a tooltip, the Fill Holes form, every disabled ribbon and app-bar button now shows
-its reason (`rb` helper, `app.edit_blocked`), and the tab strip ellipsises names at 96–220 pt
-with a chevron overflow menu when they do not fit. New `--auto` script steps (`dev.rs`): `tool:`,
-`closetool`, `size:`, `rename:`, `askquit`, `selectnode:`, `rclick:`, `hover:` for UI screenshots.
-Not done: the camera-controls Reset link stays inline; Add Project from another open tab.
-Tests: `action_row_*`, `dialog_footer_insets_the_buttons_by_space_12`,
-`a_narrow_row_shrinks_the_destructive_button_without_overlap` (`scancraft-ui`).
-
-When a tool or dialog opens, its confirm button is sometimes on the left of the window and
-sometimes on the right.
-
-**Wanted:** one rule for all panels, dialogs and tool popups. Proposal:
-
-- Primary action (Apply / Confirm / OK) at the bottom right, Cancel to its left.
-- The same order and spacing everywhere.
-- Destructive actions are styled differently.
-
-Implement it as shared widgets in the UI kit rather than per panel, then go through every
-panel (`ui_panels.rs`, `ui_shell.rs`, the Clean, Align, Mesh and Export tools, Import and
-Save dialogs) and the menus. While doing that, check that menu entries and button labels use
-the same words for the same action.
+**Done 2026-11-25** (`crates/scancraft-ui/src/kit`). One button rule: `Button::Danger` for
+destructive commands, `Actions` + `action_row` / `dialog_footer` put the primary at the right
+edge, Cancel to its left; `confirm_modal`, `menu_item` (every disabled entry says why),
+`close_button`, `note_with_tip`; wording glossary in `docs/architecture/ui-wording.md`; every
+disabled ribbon/app-bar button shows its reason; the tab strip ellipsises and has an overflow
+menu. New `--auto` steps for screenshots (`tool:`, `closetool`, `size:`, `rename:`, `askquit`,
+`selectnode:`, `rclick:`, `hover:`). Remaining: the camera-controls Reset link stays inline.
 
 ### 3.3 History timeline for Undo / Redo
 
-**Done 2026-11-25.** Layers share their points, mesh and GPU copies (`Arc` in `CloudLayer`,
-`MergedLayer`, `MeshLayer`), so a snapshot only costs what the action replaced and undo restores
-the very same data (no re-upload). The history is bounded by memory (`HISTORY_BUDGET_BYTES`
-2 GiB of geometry the live project no longer uses, counted once however many steps share it)
-and `MAX_HISTORY` = 200 steps, instead of 8. The History button next to Undo / Redo opens a
-timeline (`ui_history.rs`): every step with its age, the current state highlighted, undone steps
-greyed; a click jumps there in one go (`History::jump`, one restore, one frame-restore job). Each
-step keeps the action that leads out of it, so the timeline stays complete in both directions.
-Alignment and transform changes are listed (they change the passes); view changes are not.
-Tests: `a_jump_over_several_steps_keeps_the_timeline_in_both_directions`,
-`the_history_keeps_shared_geometry_once_and_trims_by_memory`,
-`snapshots_share_the_passes_that_did_not_change`,
-`jumping_to_a_timeline_step_undoes_or_redoes_several_actions_at_once`.
-
-**Wanted:** a timeline of the actions that modified the point clouds and mesh. The user can
-jump to any earlier or later step directly, not only one step back or forward.
-
-Today:
-
-- `History` (`model.rs:537`) is a two-stack undo/redo with labelled `Snapshot`s, limited to
-  `MAX_HISTORY = 8` steps.
-- `PassSnapshot.cloud` (`model.rs:524`) is a full `PointCloud` clone, which is why the depth
-  is kept small.
-
-What this needs:
-
-- Make snapshots cheap: share unchanged clouds through `Arc` (the surfaces and edits already
-  are `Arc`), so that a step only stores what changed.
-- Then allow a much deeper history, bounded by memory rather than by a step count.
-- A timeline panel listing each step with its label (and time). Click a step to jump there.
-  The steps after it stay available as redo until the next new action.
-- Show the current position.
-- Decide whether alignment / transform changes and view changes appear in the timeline. The
-  user's words: every action that modified the point cloud.
+**Done 2026-11-25.** Layers share points, mesh and GPU copies (`Arc`), so a step stores only what
+it replaced; the history is bounded by 2 GiB of geometry and 200 steps. The History button opens
+a timeline (`ui_history.rs`): every step with its age, current position highlighted, click to
+jump (one restore); alignment/transform changes are listed, view changes are not. 2026-12-01:
+a history jump keeps the view (`model::tests::the_timeline_keeps_the_view_of_each_state`).
 
 ### 3.4 Live AI masking in Scan stage: pre-capture gating, lost-track hold, and controls
 
-Deferred follow-up to `agent/sam-fast` (after the multi-object test scene in `agent/ai-test-scene`). Live SAM 2.1 depth masking already exists under **Scan -> AI Mask (Experimental)** (`worker.rs`, `ui_ai.rs`, `ui_viewport.rs`), but three gaps remain before it guarantees zero unwanted background points during live scanning:
+Deferred follow-up to `agent/sam-fast` (after the multi-object test scene in `agent/ai-test-scene`). Live SAM 2.1 depth masking already exists under **Scan -> AI Mask (Experimental)** (`worker.rs`, `ui_ai.rs`, `ui_viewport.rs`), but three gaps remain before it guarantees zero unwanted background points during live scanning. **Still open 2026-12-03**; the [AI entry report](reports/2026-12-02-ai-entry.md) made the feature findable and added the Install AI Models path, but did not change these:
 
 - **Pre-capture gating / Live Preview prompting:** `preview_worker` does not accept SAM 2.1 clicks yet, and hitting **Start Capture** starts fusing immediately while `latest_ai` is still `None`, so background points are recorded until the user clicks the object in the Colour inset. Gate recording or allow clicking/locking the object mask in Live Preview first.
 - **Hold on lost mask:** in `worker.rs`, if SAM 2.1 loses tracking or dips below `min_iou`, the worker falls back to passing the unmasked depth frame through instead of holding/skipping fusion for that frame, letting background points leak in.
@@ -897,377 +820,131 @@ Deferred follow-up to `agent/sam-fast` (after the multi-object test scene in `ag
 ### 3.5 UI cleanup pass (planned after the 2026-12-01 test session)
 
 The user collects on-screen problems while testing the 0.3.0 build; the GUI checks of 2026-12-01
-found these (screenshots outside the repo: `E:\Claude\eval\gui-pass\shots`, `E:\Claude\eval\integ\shots`):
-- **Sliders of one card differ in length and their value boxes do not line up** (camera inset:
-  Exposure / Gain / Near / Far; seen by the user). Cause: `kit::slider`
-  (`crates/scancraft-ui/src/kit/form.rs` ~269) sizes the value editor to the row's own text and gives
-  the slider the rest. Fix in the kit: one shared right-aligned value column per card.
-- Truncated texts: Make Solid's "Remove marker stickers (27 listed on th…", the Export file name
-  field, Selected pass Object / Source rows; the status line after Make Solid is cut off (its full
-  text is in the Mesh card's Offsets and in the status tooltip).
-- A project just scanned and opened again lands on Clean with the whole pass tinted red ("not sure").
-- An unexplained amber dot on a freshly scanned pass; Camera Inset looks active with no scanner.
-- Align All lists a composed pair (RMS 0.79 mm) next to "Good" without saying it is composed.
-- History "0.0 MB held"; bundle tab name shortened despite free room; Plane Cut card's last note
-  line clipped at 1600x1000.
-- **App icon is a placeholder** (blue cube, `packaging/icons/`): the user provides the real icon;
-  replace `scancraft.png` and `scancraft.ico` there (`make_icon.py` makes the .ico from a PNG).
-- **Setup cannot close a running ScanCraft**: the app does not answer Windows' request to close for
-  an installer (Restart Manager), so the wizard asks the user to close it; a silent setup aborts
-  and rolls back. Fix: handle the close request in the app's quit path (ask to save, then exit).
-- Test only: `a_continued_pass_of_a_read_only_project_keeps_both_sessions_when_saved_elsewhere`
-  failed under load twice on 2026-12-01 (replay translation 0.17 mm > 0.05 mm, `missing > 0`),
-  passes alone; cause not traced.
+found these (screenshots outside the repo: `E:\Claude\eval\gui-pass\shots`, `E:\Claude\eval\integ\shots`).
+Status 2026-12-03 after [UI round](reports/2026-12-01-ui-round.md),
+[round 2](reports/2026-12-01-ui-round-2.md) and
+[round 3](reports/2026-12-03-ui-round-3.md):
+
+- **Done 2026-12-01:** slider track/value lengths line up (`kit::slider` reserves a shared
+  "0000.00 mm" sample; ui-round item 9); long labels wrap (`kit::checkbox`), the Export path
+  field gets the row's width, and Make Solid's marker option wraps; the status line after Make
+  Solid wraps and grows; the export path carries a full-path tooltip; Save Project is a centred
+  modal; a short tool card keeps its height.
+- **Done 2026-12-02:** the app icon is the laser-scanned cube suite (`packaging/icons/`,
+  `scancraft.ico`/`.png`, window icon and app-bar mark).
+- **Done 2026-12-03:** Setup can close a running ScanCraft (`WM_QUERYENDSESSION` answered; the
+  refused close wakes the loop; a quit-without-saving waits for a running capture's normal stop);
+  this is compile-checked for Windows but not run there.
+- **Still open / unverified:** a project just scanned and opened again landing on Clean with the
+  whole pass tinted red ("not sure") — the automatic isolation no longer flags S2 (§2.8 item 4),
+  but this reopened-project case was not re-checked; an unexplained amber dot on a freshly
+  scanned pass; Camera Inset looks active with no scanner; Align All lists a composed pair next
+  to "Good" without saying it is composed; History "0.0 MB held"; a bundle tab name shortened
+  despite free room; the Plane Cut note clipping at 1600x1000 was not reproduced (the card body
+  scrolls; if seen again the cause is elsewhere); Selected pass Object/Source rows.
+- The load-dependent replay test was diagnosed in UI round 3: reloaded keyframes lose their
+  free-space view (`Keyframe::from_data` sets `view: None`), which shifts the rebuilt model by
+  ~5 points of 53 500; the cause is probable, not proven, the tolerance is 0.5 mm on the first
+  frame of later segments, and 10 loaded runs passed.
 
 ## 4. Planned for later
 
 ### 4.1 A real project file that opens with a double-click (user, 2026-11-26) — done (steps 1 and 2)
 
-**Wanted:** the user clicks a project file in Explorer and it opens in ScanCraft. Today a project
-is a folder (`project.json`, `pass-<id>/…`, `outputs/`, `crates/scancraft-io/src/project.rs`),
-and Open Project asks for that folder. Keep the format simple: plain, readable files, no
-encryption, nothing proprietary unless a requirement forces it. The user suggests two forms: a
-simple project file that lives in the project folder next to the scan data, and a full bundle
-that contains all the scan data in one file. (Built: see the two status notes at the end of this
-section.)
+**Done 2026-11-26/27; not tried by a real double-click.** A project is a folder with
+`<name>.scancraft` (older `project.json` folders still open) or one `.scancraftz` bundle (ZIP64,
+stored entries, SHA-256 manifest) that the app unpacks into a working folder while its tab is
+open and writes back on Save. Open Project takes either; the Save card saves as a folder or a
+bundle and moves the tab; a project is locked while open (another PC asks Take Over / Open
+Read-Only; a bundle changed behind the app asks Save Anyway / Save As…); working folders left by
+a crash are offered for recovery; `scancraft.exe <path>` opens a project and a second start hands
+it to the running app (one app per user, so two apps never stream). Unknown project-file fields
+are kept; paths outside the project folder are refused; raw recordings and the fields of later
+versions survive a read-only copy and a save elsewhere. Bundle contents and the working-folder
+root are kept in `%LOCALAPPDATA%\ScanCraft\settings.json`. The old PowerShell installer
+registered both types (replaced by the Inno Setup installer on 2026-12-01). Layout and decisions:
+[architecture/scan-sessions.md](architecture/scan-sessions.md) §8; the step 1/2 status notes and
+the 2026-11-26/27 review fixes are in git history and the session log.
 
-**Form A: project file in the project folder** (for example `Part.scancraft` next to `pass-1/`,
-`outputs/`). The file is today's `project.json` under a registered extension, with relative paths
-only.
+**Not done:** lazy extraction (a bundle is fully unpacked at disk speed); a real Settings window
+(the bundle options live in the Save card); Take Over when *saving* into a folder or bundle
+another PC holds (it is refused naming the holder; Save As works); a real double-click test of
+the single-instance hand-over and the file association; an Explorer thumbnail; >65 535 entries
+and a >4 GiB bundle on a real disk (a 4 GiB entry is tested in memory only).
 
-| Pros | Cons |
-| --- | --- |
-| Saving stays incremental: only changed passes are rewritten (a project is easily 1–10 GB) | Moving or sharing means taking the whole folder |
-| No copy or extraction on open; large files stay memory-mappable | The file can be separated from its data: Open must say clearly what is missing |
-| Readable and diffable, easy to repair by hand or by an agent | Two files with the same name in one folder would share the data: one project per folder |
-| Backups and cloud sync only move what changed | |
-| Old projects migrate trivially (`project.json` is still read; save writes the new name) | |
-
-**Form B: bundle** (one file with everything). Proposal: a plain ZIP64 of the same folder layout
-(like `.3mf` or `.docx`), entries *stored* (point data barely compresses and stored entries can be
-read in place), the project JSON as the first entry, an optional SHA-256 per entry in it for
-integrity.
-
-| Pros | Cons |
-| --- | --- |
-| One file to send, archive or attach; nothing can go missing | Every save rewrites the whole file (minutes for GBs), needs twice the disk space and a temp-file + rename to be crash-safe |
-| Standard tools open it (any ZIP program); no custom container | Cloud sync and backups re-upload the whole file after each save |
-| Self-describing: the file says what it contains and checks itself | Editing in place is impractical: it has to be unpacked to a working folder anyway |
-| | Antivirus scans of large archives slow opening |
-
-**Recommendation (to discuss):** A is the working format and the default. B is for exchange:
-*Save as Bundle…* writes it from a project, and opening a bundle unpacks it into a project folder
-the user picks (or a cache folder, with a prompt to choose a place on the first save). So nobody
-ever edits a multi-GB archive in place. Raw stream recordings (several MB/s) stay out of bundles
-unless the user ticks them in.
-
-**Needed for either form:**
-- **File association:** the installer registers the extension per user (HKCU `Software\Classes`:
-  ProgID, icon, `scancraft.exe "%1"`). The app takes a project path as its argument.
-- **Single instance:** a second double-click must open the project as a tab in the running app
-  (local pipe or socket), not start a second app. Two apps could both try to talk to the scanner,
-  which breaks the one-client rule (HANDOFF §3).
-- **Project lock:** a lock file in the project folder so two apps (or PCs, via a share) don't save
-  over each other.
-- **Robustness:** atomic saves (write temp, then rename), a format version in the file, unknown
-  fields kept on save, and old folder projects keep opening.
-- **Later:** an Explorer thumbnail (a preview image in the folder or bundle).
-
-Precedent: Revo Scan 6 also uses a JSON project file (`.revox`) next to its data folders.
-
-**Decided by the user (2026-11-26): build it as recommended.**
-- Extensions: `.scancraft` for the project file (form A) and `.scancraftz` for the bundle
-  (form B).
-- **Opening a bundle works on a working folder (a temporary form A):**
-  - Open unpacks the bundle into a working folder, and all work goes there.
-  - *Save* writes everything back into the bundle.
-  - Closing the tab removes the working folder.
-- **Bundle contents are chosen in a settings page** (future Settings menu). Each item says what
-  it is needed for (see below).
-
-**Design notes for the working folder:**
-- **Where:** a working-folder root set in Settings. It defaults to the user's local app data,
-  but scans are large, so it must be easy to move to a big drive. Show the space needed (the
-  bundle's size) and refuse with a clear message if it does not fit.
-- **Unpack lazily:** bundle entries are stored, not compressed, so large pass files can be read
-  straight from the bundle. Only files that change are written to the working folder
-  (copy-on-write).
-- **Save:** write a new bundle next to the old one (`*.scancraftz.tmp`), then rename it over
-  the old one.
-  - Changed files come from the working folder.
-  - Unchanged entries are copied raw from the old bundle, without decompressing anything.
-  - That keeps saves at disk speed and crash-safe.
-  - The working folder stays until the tab closes.
-- **Crash recovery:** a working folder records which bundle it belongs to and when that bundle
-  was last saved. On the next start the app offers to recover unsaved work (Open / Discard)
-  rather than deleting it.
-- **Save As Project Folder:** turns an opened bundle into a normal form-A project
-  (and *Save as Bundle…* goes the other way).
-- **The bundle is locked while it is open** (the same lock as for project folders), so a second
-  app or PC cannot open it for writing.
-
-**Bundle contents (settings, with the explanation shown to the user):**
-
-| Item | Needed for | Default |
-| --- | --- | --- |
-| Project file, pass surfaces and alignment, cleaned surfaces, object labels | Opening the project at all, merging, meshing | always |
-| Keyframes (depth frames and poses) | Continuing a pass, discarding frames, re-tracking, Same Position start, adding passes from it | on |
-| Colour keyframes | Colour, AI object segmentation | on |
-| Merged model and mesh | Opening with results ready; otherwise Merge / Reconstruct again (minutes) | on |
-| Marker maps | Make Solid marker removal, marker display | on |
-| Raw stream recordings | Replaying a scan for analysis or bug reports only; several MB per second | off |
-
-**Status 2026-11-26: step 1 (library, `crates/scancraft-io`) done; no UI yet.**
-- `project.rs`: `save_project` writes `<name>.scancraft` (named after the project in a new
-  folder; an existing file keeps its name when the project is renamed), every file through a
-  temporary file + rename, the project file last. `locate` / `load_project` accept the
-  `.scancraft` file, its folder (exactly one `.scancraft`; several are refused with their names)
-  or an older folder with `project.json`. **Old `project.json`:** saving such a project replaces it
-  with a stub (`format: 2`, no passes, `moved_to: "<name>.scancraft"`), so an older ScanCraft
-  says "saved by a newer version" instead of opening a stale copy; this version ignores the stub
-  and says the `.scancraft` file is missing when it is gone. Layout paths (`surface_path`,
-  `cleaned_path`, `rgb_manifest_path`, …) now live in the io crate; the app uses them.
-- `bundle.rs`: `write_bundle`, `Bundle::{open, entries, verify, extract_to, read_project}`,
-  `save_back`. Items map to files with `classify` (`keyframes.bin` → Keyframes, `rgb/` → Colour
-  keyframes, `outputs/` → Merged model and mesh, `markers.json` → Marker maps, `raw.bin`, `raw/`
-  and in-project `raw_recording` paths → Raw recordings, everything else → core; locks, temp
-  files, the working-folder state, `project.json` and `Thumbs.db` never). A left-out file the
-  project cannot open without gets a placeholder (empty keyframe file for a pass with
-  `surface.ply` / `cleaned.ply`, `[]` for a colour manifest); the keyframes of a captured,
-  uncleaned pass are always kept, since they are its only surface. **So "Keyframes off" only
-  saves space for imported or cleaned passes until captured passes store their surface.**
-  Unchanged = same size and time stamp as recorded at extraction / last save, or same SHA-256 when
-  only the time differs, and the old entry still has the recorded size and CRC-32.
-- `workdir.rs`: `WorkFolder::{open, save, save_overwriting, save_as, save_as_folder, close,
-  recover}`, `leftovers`, `discard`, `default_root` (`%LOCALAPPDATA%\ScanCraft\work`). State
-  file `.scancraft-work.json` (bundle, its size and time at open / last save, owner pid + host +
-  process start, opened, per-file state, complete flag), written before unpacking. Free-space
-  check before unpacking and before writing a bundle (`IoError::NoSpace`). Save refuses with
-  `IoError::Conflict` when the bundle was replaced behind the app's back.
-- `lock.rs`: `.scancraft.lock` / `<bundle>.lock` with pid, host, process start time and token; a
-  dead owner on the same host (or a reused pid) is taken over, a live one is refused naming who
-  holds it (`IoError::Locked`), another host's lock counts as live until `take_over`.
-- Zip crate: `zip` 0.6.6 (MIT, already in the lock file), recorded in `apps/scancraft/ATTRIBUTION.md`.
-
-**Status 2026-11-26: step 2 (app side, `apps/scancraft`) done.**
-- **Open Project…** picks a `.scancraft` file, a `.scancraftz` bundle or an older project's
-  `project.json` (the dialog picks files; `storage::OpenTarget`). A bundle is unpacked into a
-  working folder under the working-folder root and the tab works there; the tab shows a small box
-  before its name and names the bundle and the working folder on hover. A project that is open in
-  a tab already is switched to. Project files and bundles dropped on the window open the same way
-  (scan files and project folders are still added as passes).
-- **Save Project** card: *Save as* Project folder / Bundle (one file). Saving where the project
-  is writes it there (a bundle tab: into the working folder, then `WorkFolder::save` back into the
-  bundle). Saving anywhere else moves the tab there: **Save As Project Folder** of a bundle tab
-  (the working folder is removed, the bundle unlocked) and **Save as Bundle…** of any project (a
-  folder project or a new one gets a new working folder, `WorkFolder::create`). Files the app does
-  not hold in memory (raw recordings) are copied over (`workdir::copy_item_files`). A save into
-  the working-folder root is refused (closing a tab removes its working folder). A bundle replaced
-  behind the app's back asks first (Save Anyway / Save As… / Cancel, see the 2026-11-27 status).
-- **Closing a tab** (after the Save / Discard / Cancel question when it has changes) releases the
-  lock and removes a bundle's working folder; quitting does the same for every tab. Quit's
-  **Save All** saves bundle tabs into their bundles.
-- **Locks:** opening or saving a folder project takes `.scancraft.lock`; opening a bundle takes
-  `<bundle>.lock` (through `WorkFolder`). A project open in another app on this PC is refused with
-  who holds it, one on another PC is asked about (Take Over / Open Read-Only / Cancel, see the
-  2026-11-27 status); one open in another window of this process says "already open".
-- **Settings:** there is no Settings window yet, so the bundle contents (each item with its
-  "Needed for" text as the tooltip; the core item shown ticked and disabled) and the
-  working-folder root (*Unpack into*, with a Browse button and the free space in the tooltip) are
-  in the Save Project card when *Bundle* is chosen. They are kept in
-  `%LOCALAPPDATA%\ScanCraft\settings.json` (`storage::Prefs`; unknown keys kept). The app had no
-  persisted settings before; the other settings still are not kept.
-- **Crash recovery:** at start (not in `--auto` runs) the working folders under the root are
-  checked (`check_leftovers`). Leftovers with nothing unsaved (and an unchanged bundle) and
-  stopped removals are removed quietly; the others are listed in one question (*Recover Unsaved
-  Work*: Open / Later / Discard, `kit::confirm_modal`). Open opens each as a tab with its changes
-  (marked unsaved; Save writes them into the bundle). Folders of a running ScanCraft and folders
-  without a state file are never touched.
-- **Command line:** `scancraft.exe <path>` opens a project file, bundle or project folder
-  (`cli.rs`; `--open <path>` still works; `--mock`, `--connect`, `--replay`, `--auto`,
-  `--mock-modes`, `--demo-project` unchanged).
-- **Single instance** (`single_instance.rs`): the first app takes
-  `%LOCALAPPDATA%\ScanCraft\instance.lock` and listens on a loopback port (127.0.0.1, chosen by
-  the system), with port and a 256-bit per-launch token in `instance.json` (the user's own
-  folder; 0600 on Unix). A later start sends `{token, open}` and ends; the running app checks the
-  token and accepts only an absolute, existing `.scancraft` / `.scancraftz` / project folder, then
-  opens it as a tab (queued like a picked project while busy) and comes to the front. A start
-  without a path only brings the window to the front. `--new-instance`, `--auto` and
-  `--demo-project` skip this. If the running app does not answer, the new start runs alone (and
-  says so in the log). **Scanner:** with two apps (only possible with `--new-instance`), the
-  driver's scanner lock (`scanner_lock.rs`, taken when a stream starts) still refuses the second
-  stream, so the one-client rule holds; connecting (control CGI only) is not locked.
-- **Installer:** `install.ps1` registers `.scancraft` (`ScanCraft.Project`) and `.scancraftz`
-  (`ScanCraft.Bundle`) under `HKCU\Software\Classes` (icon, `"scancraft.exe" "%1"`,
-  `OpenWithProgids`) and tells Explorer (`SHChangeNotify`); `uninstall.ps1` removes them, and with
-  `-RemoveData` asks before deleting working folders. Neither was run (parsed only).
-- Tests (`cargo test --release -p scancraft -p scancraft-io`): open / save of both forms through
-  the app, tab close and quit clean the working folder, Save All on a bundle tab, a lock from
-  another PC refused, recovery detection / Open / Discard, CLI parsing, the single-instance
-  hand-over (token, path checks) without a window, preferences.
-
-**Review fixes 2026-11-26** (each with a test unless noted):
-- A new working folder (*Save as Bundle…* of a folder or new project) counts as complete once the
-  project is written into it (`WorkFolder::project_written`), so a crash while the bundle is
-  written offers it for recovery (it can be the only copy) instead of "nothing to recover".
-- *Save as Bundle…* copies a folder project's raw recordings into the working folder only when
-  the bundle takes them (no NoSpace on the system drive, no unused GB copies).
-- A plain *Save* of a bundle keeps everything the bundle holds (its manifest's contents, recorded
-  in the working-folder state) plus what the settings add; only *Save as Bundle…* to a new file
-  uses the settings alone.
-- A removal whose rename to `.closing` fails (a file held open without delete sharing) marks the
-  state `closing` and removes the state file last; the next start finishes it
-  (`LeftoverStatus::Closing`), never offered as work.
-- Queued opens never replace a tab: an open that cannot get a new tab goes back to the queue
-  (`tabs_held` is the app's own check; `tabs_blocked`, which also counts queued opens and
-  imports, is the user's). Save All never saves another tab in place of the next one, and a
-  project opened during Save All stops the quit.
-- Changing *Unpack into* remembers the earlier root (`Prefs::past_work_roots`) until nothing is
-  left in it: recovery checks it and nothing is saved into it.
-- Single instance: a refused handover ends the second start (the running app shows why) instead
-  of starting a second app; an ending app answers `closing` and the second start waits for its
-  lock (up to 15 s) and becomes the running app; "ok" only when the app got the request; each
-  request on its own thread (up to 8) with a whole-request deadline of 3 s.
-- `uninstall.ps1 -Quiet -RemoveData` keeps working folders unless `-RemoveWorkFolders` is given,
-  and they are always kept while any ScanCraft runs (not run, parsed only).
-
-**Status 2026-11-27: the open items of steps 1 and 2 done** (each with a test; no GUI run):
-- **Changed by someone else** (`app_project.rs::save_project_with`, `ui_shell::conflict_prompt`):
-  Save of a bundle whose file changed since it was opened or last saved here (`WorkState::
-  bundle_changed`), or of a project folder whose project file changed (new: the folder tab keeps
-  the project file's size and time stamp, `Store::Folder::seen`, `project::check_unchanged`), no
-  longer just fails. It asks first (*Changed by Someone Else*): **Save Anyway** (destructive,
-  `WorkFolder::save_overwriting` / skip the check), **Save As…** (the Save card with a free name
-  beside it, `storage::free_sibling`: both versions are kept), **Cancel**. Nothing is written
-  before the answer; a close waiting for the save stays open, a Save All on quit stops. A folder
-  tab whose lock was broken by someone who has let go takes it again (the stamp check still
-  catches their save); one held by someone else refuses the save naming them.
-- **Project in use on another computer** (`open_project`, `ui_shell::lock_prompt`): opening a
-  folder or bundle whose lock names another computer (cannot be checked from here) asks:
-  **Open Read-Only** (a copy in a tab with no place on disk, name "… (read-only)": a folder is
-  read in place, a bundle through an unpacked copy, `workdir::UnpackedCopy`, kept until the tab
-  closes or moves; nothing is locked or written there; Save asks for a new place and brings the
-  raw recordings and the fields of later versions along, from a folder and a bundle alike),
-  **Take Over** (destructive;
-  `LockFile::take_over_from` takes it only from the holder shown, refused when someone else holds
-  it by now and always for a running process on this PC), **Cancel**. A lock of a running
-  ScanCraft on this PC is still refused without a question. A lock of a process that has ended
-  on this PC is still taken without asking, but no longer silently: the status after opening says
-  whose lock was taken over (`LockFile::replaced`).
-- **Add Project with a bundle** (`add_project`): a `.scancraftz` is unpacked into a temporary
-  folder under the working-folder root (`UnpackedCopy`, not locked, so a bundle open elsewhere
-  works too), its passes are read and the folder removed. A crash meanwhile leaves a folder that
-  the next start removes quietly (its state says "being removed" from the start). Add Project…
-  now picks files (project files, bundles, `project.json`); a dropped bundle still opens as a tab.
-- **Folders in the dialogs** (`file_picker.rs`): the Windows dialog picks files *or* folders, so
-  the app bar's Open and Add buttons have a right-click menu with **Open Project Folder…** /
-  **Add Project Folder…** (an older `project.json` folder opens by picking the folder itself).
-- **Second start's options** (`cli.rs`, `single_instance.rs`): a start that hands its project to
-  the running app passes only the project. `--mock`, `--connect`, `--replay`, `--mock-modes` are
-  not applied there (the running app may be connected or capturing); they travel in the request
-  (`ignored`) and the running app names them in its status bar ("… were not used. Connect a
-  scanner from the Connect stage."). `--new-instance` still starts a second app that uses them.
-- **Unknown project-file fields are kept** (`ProjectFile::other`, `PassRecord::other`, serde
-  flatten): read, held, and written back; a save also carries those of the file it replaces (the
-  app builds the project from memory) or, on Save As into a new place, of the previous project
-  (`save_project_carrying`). A newer *format* number is still refused. Not kept: unknown keys
-  inside a pass's `scan_config` (the app rewrites it from its own settings) and inside
-  `alignment`.
-- **ZIP64:** tested without writing 4 GiB to disk. `zip64_entries_round_trip` forces ZIP64 size
-  fields on every entry of a real bundle (lowered threshold) and checks open, verify, extract and
-  raw copy on Save; `entries_and_offsets_past_4_gib_round_trip` writes a 4 GiB + 196 kB entry and
-  one behind it (offset past 4 GiB) into an in-memory sparse store with the bundle's own entry
-  options, reads it back with the CRC checked, and raw-copies both into a second archive. Not
-  tested: more than 65 535 entries, and a > 4 GiB bundle on a real disk.
-
-**Review fixes 2026-11-27** (each with a test that failed before; no GUI run):
-- A proposed free name (Save As… after the conflict question, a read-only copy) was worked out
-  once; if another tab, app or computer saved there before Save, that project was silently
-  replaced. The tab remembers the proposal (`ProjectInfo::proposed`); a save to it that finds it
-  taken is refused, and the next free name is proposed (`a_proposed_name_taken_meanwhile_is_never_
-  saved_over`). A name the user types still saves into an existing folder as before.
-- A read-only copy of a bundle dropped its raw recordings and the fields of later versions on
-  Save (its unpacked copy was gone). The copy now stays with the tab (`Store::ReadOnly { copy }`)
-  and Save takes both from it (`a_bundle_open_on_another_pc_opens_read_only_or_taken_over`).
-- A bundle tab whose lock was taken over elsewhere could never be saved again, with a wrong
-  "being opened by another ScanCraft" message. `WorkFolder::relock` takes back a lock that has
-  been let go (as a folder tab does); one held by someone else refuses the save naming them and
-  points to saving under another name (`a_bundle_taken_over_elsewhere_saves_once_it_is_let_go`,
-  io `a_lock_taken_over_and_let_go_is_taken_back_on_save`).
-- The second start's ignored options were replaced at once by the open's own messages, and the
-  text spoke of a project when none was given. They now go with the result of the open
-  (`ScanCraftApp::carried_note`, `take_handover`), and the text has a form without a project.
-- Add Project through the file dialog showed "Shell.scancraft" or "project.json" in the status
-  and history; it now shows the project's name (`project_label`).
-- Quit over an open lock or conflict question: Save All did nothing and said nothing. It is now
-  disabled with the reason, and says it when triggered (`save_all_blocked`). The lock question's
-  Cancel says "Not opened".
-- Paths stored in a project (keyframes, surfaces, cleaned clouds, colour keyframes, outputs) were
-  resolved as given: a crafted project or bundle could make the app read any local file or a UNC
-  share (sending Windows credentials). `project::resolve` now refuses anything but a plain
-  relative path inside the project folder, for folders and bundles alike (raw recordings, never
-  read on open, are the exception): `files_named_outside_the_project_folder_are_never_read`,
-  `projects_naming_files_outside_their_folder_are_refused`.
-
-Not done yet: **lazy extraction** (stored entries could be read in place; today the whole bundle
-is unpacked at disk speed); a real Settings window (the bundle options live in the Save card); a
-Take Over answer when *saving* into a folder or bundle another computer holds (refused with who
-holds it; Save As works); the single-instance check and the file association are not tested by a
-real double-click (no GUI runs on this PC during the benchmarks); an Explorer thumbnail.
 ### 4.2 Capture records: what a scanned pass keeps for later tests (2026-11-28) — done, gaps listed
 
-Built on `agent/integration` (layout in [scan-sessions.md](architecture/scan-sessions.md) §8, replay
-in [HANDOFF.md](HANDOFF.md) §4 "Replaying a pass"): raw streams into the pass folder by default,
-`capture.json`, `tracking.csv`, `calibration/`, project notes, processing parameters and history in
-the project file, an app log file named by the record, headless replay to the live poses. Proven
-on the simulator (handheld and turntable, Feature and Marker) and on a POP 4 Full-field recording;
-**not yet with the real scanner in the app** (no scanner was used).
+**Done 2026-11-28** (merged; layout [scan-sessions.md](architecture/scan-sessions.md) §8, replay
+[HANDOFF.md](HANDOFF.md) §4). Every pass recorded with a real scanner keeps its raw wire streams
+(`raw.bin`, `raw_rgb.bin`), `capture.json` (build + commit, device with a serial hash, settings,
+setup commands, counts, turntable region), `tracking.csv`, `calibration/` (serial blanked),
+project notes, processing parameters and history. `--replay-pass` reproduces the live poses
+(< 0.0001 mm on the simulator and a POP 4 recording). Proven on the simulator and a POP 4
+Full-field recording; the 2026-12-01 [scan-capture report](reports/2026-12-01-scan-capture.md)
+made a save wait for the scan worker and ended a capture on a device error.
 
 Still not recorded, and why:
 - **IMU samples between frames**: only the sample delivered with each frame (`tracking.csv`);
   firmware v5.3.99 reports the IMU off, so there is nothing to record today.
 - **Same Position seeds**: a seeded pass replays in its own frame (the record says `seeded`).
 - **Live AI masks** applied to frames before tracking are not stored (the record says `live_ai`).
-- **Colour pairing by arrival time**: live, a depth frame gets the RGB frame that arrived within
-  120 ms; the replay pairs by time stamp only (same result unless the RGB stream lagged; matters
-  for Color tracking only).
-- **Parameters of each processing step**: the settings are saved as they are at save time and
-  the history names the steps, but not each step's own parameters.
+- **Colour pairing by arrival time**: the replay pairs by time stamp only (same result unless the
+  RGB stream lagged; matters for Color tracking only).
+- **Parameters of each processing step**: the settings at save time and the history labels are
+  kept, not each step's own parameters.
 - **Raw frames dropped by a slow disk** are counted per session, not listed; a replay skips them.
 - The previous build bundles `raw_rgb.bin` as a core file and does not copy `capture.json`,
   `tracking.csv` and `calibration/` when it saves a project to another place.
 - The GUI `--replay` still takes only a marker recording + `camparam.yaml`; replaying a pass in
-  the window (rather than headless) is not built.
+  the window is not built.
 
-**Review fixes (2026-11-28, same branch).** A review of the capture records found ways to lose or
-mix up recordings; all fixed, each with a test:
-- A new recording never replaces a file that holds data, and a pass id whose folder is on disk
-  (scanned, never saved, then a crash) is not used again; opening such a project names the folder.
-- Continue Pass right after Stop waits for the earlier writer of the file (it may still drain a
-  backlog on a slow disk) instead of opening a second writer.
-- Staged recordings (a project not saved yet) are moved with a copy to a temporary name; a move
-  that fails is reported, never skipped; the tab stays open and counts as unsaved until a save
-  moves them, and the close question says Discard deletes them. A continued pass whose first file
-  is not where it records (still in staging, or a read-only original) records into `raw-<n>.bin`.
-- Writers hand their data to the operating system whenever the queue runs empty (sync every
-  10 s); `capture.json` + calibration are written when a capture starts and every 30 s. Staging
-  folders a crash left are offered at the next start (Keep / Delete), and `--replay-pass` takes
-  such a folder.
-- A pass that fused no point but recorded its streams is kept (unplaced, not merged).
-- Replay: each capture session gets its own byte range (sessions that recorded nothing take
-  none), its own pipeline and its own settings (stored per session now); the tracker carries
-  over, as live.
-- Laser passes: where the planes came from (cache, online, ...) is recorded per session and the
-  planes the session started with are kept as `calibration/laser_planes-<n>.json`; a replay
-  uses them, or calibrates online like the live run, and never reads or writes the plane cache
-  of the computer it runs on.
-- Added passes (Add Project / Add Passes) keep their capture record but name no raw file here;
-  the record says where the recording stays (`raw_source`).
-- The serial number is hashed with a secret key of the computer (HMAC,
-  `%LOCALAPPDATA%\ScanCraft\device-key`): with the known serial pattern the plain hash could be
-  reversed. (Names made by the first version start with `sha256:`, new ones with `hmac:`.)
-- The POP 4 driver ends the stream cleanly when the trigger-mode command fails (it kept
-  recording), and lets the scanner lock go when the format setup fails.
-- The build script also watches `apps/`, `crates/` and the manifests, so `git_dirty` is right
-  after an unstaged edit; with `SCANCRAFT_GIT_COMMIT` the flag still comes from git, else from
-  `SCANCRAFT_GIT_DIRTY`.
+The 2026-11-28 review found ways to lose or mix up recordings (a recording replaced a file with
+data, an earlier writer, staged moves, continued sessions, crash leftovers, replay sessions,
+laser planes); all were fixed with tests, listed in the report and the session log. The serial
+hash is an HMAC with a per-PC key.
+
+### 4.3 POP 4 over USB (2026-12-01/02) — phases 0-2 done, phase 3 next
+
+Plan and evidence: [architecture/usb-transport.md](architecture/usb-transport.md), captures
+`docs/protocol/captures/2026-12-01-usb-probe.md` and `…-usb-streams.md`. Merged in `cb7d7af`
+(branch `agent/usb-plan`).
+
+- **Works over Windows' own drivers:** the control API (the scanner's `zx_cmd.cgi` through the
+  UVC extension unit's root shell), the file channel (calibration), and Full-field HD depth at
+  12.4-12.7 fps (Wi-Fi: 6.5) with Wi-Fi accuracy (0.19 mm cylinder RMS on a can).
+- **Phase 2 done:** control and media sit behind transport traits with Wi-Fi behaviour unchanged;
+  the platform-independent USB link (shell, CGI control transport, unframed UVC frame decode, a
+  fake extension unit) is in `crates/scancraft-driver-revopoint/src/usb/`, 58 driver tests pass on
+  Windows. Probe tool `examples/usb_probe.rs`, helper scripts in `tools/usb/`.
+- **Open, needs the scanner and Windows:** phase 3, the Media Foundation / KS binding plus USB
+  discovery (the app still finds the POP 4 only by UDP and `connect` refuses `Usb`); colour (no
+  frames yet); Hybrid 640x2560 (stalls); a flat-target check; the long-command scripts leave a
+  file in the scanner's `/tmp` per query and the cleanup does not fit the 59-byte limit.
+
+### 4.4 AI agent tool catalogue (MCP) (2026-12-02) — design, not built
+
+[architecture/ai-agent-tools.md](architecture/ai-agent-tools.md) and
+[report](reports/2026-12-02-ai-tools.md): 63 tools in six safety classes (Inspect 12, Judge 7,
+Act 39, Scanner 5, plus the driver's root shell which is never exposed), one MCP server with a
+headless and a bridged front, thin wrappers over one command layer (`dev.rs`'s `--auto` steps are
+the seed). Measured use cases: an agent loop that only reads tool output fixed 2 of 6 alignments
+the default gets wrong but broke 2 and worsened 1; the Plane Cut margin policy keeps 0.3-3.5
+percentage points more part on 37 of 43 synthetic passes but keeps 50 k flat table points on real
+S2; it did not beat Make Solid's default cell size. Next steps (§7 of the report): add the
+fine-detail check inside wall pairs before recommending the alignment rule (today 2 fixed /
+3 broken); add a table-point judge and re-run the Plane Cut margin (the real 0.2 mm band is 90 %
+flat on S2); add `holes.through` and `view.render`; build the Inspector group and the first
+read-only server; decide the scanner approval UX (it is inherited, not built).
+
+### 4.5 Scanner bring-up manual and conformance kit (2026-12-03) — done, limits listed
+
+[docs/guides/adding-a-scanner.md](guides/adding-a-scanner.md),
+[checklist](guides/scanner-bringup-checklist.md) and the
+[report](reports/2026-12-03-scanner-guide.md). The kit (`examples/conformance.rs`) was validated
+with a broken fake per check (six), and a template driver (`scancraft-driver-template`) shows the
+contract. Limits: the kit cannot judge geometry (phase 2's flat-target RMS and known-size checks
+remain mandatory); `pause_quiet` may need raising on buffered hardware; `declared_modes` starts
+real emitters (`--skip-modes` / `--gentle` for a first hardware run); the kit's stop/disconnect
+checks are the host actions that previously wedged the POP 4's media server; the template's
+recording format has no decoder in `apps/scancraft/src/replay.rs` yet; no real third-party driver
+was written, so the phase estimates come from the POP 4 history.
