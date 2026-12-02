@@ -152,8 +152,12 @@ pub struct Part {
     /// Points deleted (for Downsample: points before minus after).
     pub removed: usize,
     /// The preview: the surface placed into the project frame, deleted points marked (for
-    /// Downsample, the replacing surface).
+    /// Downsample, the replacing surface). The automatic isolation leaves its points unmarked
+    /// when it is not sure, so a doubtful choice is not painted as an error.
     pub layer: Arc<Vec<GpuPoint>>,
+    /// The automatic isolation did not find a sure object for this pass: its preview keeps the
+    /// normal colours (the count still says what Accept would delete).
+    pub unsure: bool,
     /// The layer generation of the target the part was made for.
     pub made_for: u64,
     /// A layer generation of the preview's own (given on the interface thread).
@@ -287,6 +291,7 @@ fn decide(spec: &Spec, input: &Input) -> Result<Result<Part, &'static str>, Stri
         None => (*own).clone(),
     };
     let positions = || own.points.iter().map(|p| Vec3::from(p.position)).collect::<Vec<Vec3>>();
+    let mut unsure = false;
     let outcome = match *spec {
         // Distances do not depend on the (rigid) placement.
         Spec::Outliers { k, sigma } => Outcome::Remove(outlier_flags(&positions(), k, sigma)),
@@ -308,6 +313,7 @@ fn decide(spec: &Spec, input: &Input) -> Result<Result<Part, &'static str>, Stri
             let Some(mask) = mask else { return Ok(Err("passes only")) };
             // The surfels as Merge reads them (same order and positions: the same cached mask).
             let m = isolation::mask_for(mask, &project::fixed_cloud(&own).points);
+            unsure = m.unsure.is_some();
             Outcome::Remove(m.object.iter().map(|o| !o).collect())
         }
     };
@@ -318,14 +324,18 @@ fn decide(spec: &Spec, input: &Input) -> Result<Result<Part, &'static str>, Stri
     let layer = match &outcome {
         Outcome::Remove(remove) => {
             let placed = placed();
-            placed.points.iter().zip(remove).map(|(p, r)| GpuPoint::from_point(p).marked(*r)).collect()
+            if unsure {
+                placed.points.iter().map(GpuPoint::from_point).collect()
+            } else {
+                placed.points.iter().zip(remove).map(|(p, r)| GpuPoint::from_point(p).marked(*r)).collect()
+            }
         }
         Outcome::Replace(c) => match &transform {
             Some(t) => scancraft_render::gpu_points(&PointCloud::from_points(project::place(c.points.clone(), t))),
             None => scancraft_render::gpu_points(c),
         },
     };
-    Ok(Ok(Part { target: input.target, name: input.name.clone(), own, outcome, removed, layer: Arc::new(layer), made_for: input.generation, generation: 0 }))
+    Ok(Ok(Part { target: input.target, name: input.name.clone(), own, outcome, removed, layer: Arc::new(layer), unsure, made_for: input.generation, generation: 0 }))
 }
 
 /// Computes the proposal for `inputs` (the background job; also Apply's job when no current
@@ -501,6 +511,37 @@ pub(crate) mod tests {
         let mut moved = input.clone();
         moved.generation = 8;
         assert_ne!(key(&crop, std::slice::from_ref(&input)), key(&crop, &[moved]));
+    }
+
+    #[test]
+    fn a_doubtful_automatic_isolation_keeps_the_normal_colours() {
+        // 100 points of which 40 are the table: a mask that leaves them out but says the choice
+        // is not sure must not paint them red as an error (the count still says what Accept does).
+        let cloud = PointCloud::from_points((0..100).map(|i| Point3D::new([i as f32, 0.0, 0.0]).with_normal([0.0, 0.0, 1.0])).collect());
+        let key = isolation::fingerprint(cloud.points.iter().map(|p| Vec3::from(p.position)));
+        let mask = |unsure: Option<scancraft_fusion::Unsure>| {
+            let mut object = vec![true; 100];
+            object[60..].fill(false);
+            Arc::new(crate::isolation::ObjectMask { key, object, support: None, kept: 60, fallback: false, unsure })
+        };
+        let input = |m| Input {
+            target: CleanTarget::Pass(1),
+            name: "Pass 1".into(),
+            source: Source::Pass { source: PassSource::Fixed(Arc::new(cloud.clone())), transform: Transform::default(), mask: isolation::cache_with(Some(m), None, false) },
+            generation: 7,
+            len: cloud.len(),
+            skip: None,
+        };
+        let sure = compute(Spec::AutoIsolation, vec![input(mask(None))]).expect("proposal");
+        let part = sure.part(CleanTarget::Pass(1)).expect("the pass");
+        assert_eq!(part.removed, 40);
+        assert!(!part.unsure);
+        assert_eq!(part.layer.iter().filter(|g| g.is_marked()).count(), 40, "a sure choice is painted red");
+        let doubtful = compute(Spec::AutoIsolation, vec![input(mask(Some(scancraft_fusion::Unsure::CloseCall)))]).expect("proposal");
+        let part = doubtful.part(CleanTarget::Pass(1)).expect("the pass");
+        assert!(part.unsure, "the mask's doubt is carried");
+        assert_eq!(part.removed, 40, "Accept still leaves the same points out");
+        assert_eq!(part.layer.iter().filter(|g| g.is_marked()).count(), 0, "a doubtful choice keeps the normal colours");
     }
 
     #[test]
