@@ -807,23 +807,20 @@ pub enum StartConnection {
 }
 
 impl ScanCraftApp {
-    /// Development: `--mock-modes pop4` gives the simulator the POP 4's mode table. The driver
-    /// reports that table *and* starts those modes, so the app no longer offers a mode the
-    /// simulator then refuses.
-    pub fn set_mock_modes(&mut self, modes: ModeSupport) {
-        let registry = self.registry.clone();
-        self.rt.block_on(async move {
-            registry.register(Arc::new(MockDriver::with_mode_support(modes))).await;
-        });
-    }
-
-    pub fn new(rt: Arc<Runtime>, start: StartConnection) -> Self {
+    /// `mock_modes`: development, `--mock-modes pop4` — give the simulator another device's mode
+    /// table *before* anything connects (including `StartConnection::Mock`). The driver reports
+    /// that table and starts those modes, so the app no longer offers a mode the simulator then
+    /// refuses.
+    pub fn new(rt: Arc<Runtime>, start: StartConnection, mock_modes: Option<ModeSupport>) -> Self {
         let registry = DriverRegistry::new();
         {
             let registry = registry.clone();
             rt.block_on(async move {
                 registry.register(Arc::new(RevopointDriver)).await;
-                registry.register(Arc::new(MockDriver::new())).await;
+                match mock_modes {
+                    Some(modes) => registry.register(Arc::new(MockDriver::with_mode_support(modes))).await,
+                    None => registry.register(Arc::new(MockDriver::new())).await,
+                }
             });
         }
         let (dev_tx, dev_rx) = mpsc::channel(32);
@@ -4227,15 +4224,15 @@ mod tests {
 
     fn app() -> ScanCraftApp {
         let rt = Arc::new(Runtime::new().unwrap());
-        ScanCraftApp::new(rt, StartConnection::None)
+        ScanCraftApp::new(rt, StartConnection::None, None)
     }
 
     /// `--mock-modes pop4` must reach the simulator itself, not only the table the app shows:
     /// otherwise the app offers a POP 4 mode and the scan refuses to start (review finding 7).
     #[test]
     fn mock_modes_are_reported_and_startable_by_the_simulator() {
-        let mut app = app();
-        app.set_mock_modes(scancraft_driver_revopoint::modes::pop4_modes());
+        let rt = Arc::new(Runtime::new().unwrap());
+        let app = ScanCraftApp::new(rt, StartConnection::None, Some(scancraft_driver_revopoint::modes::pop4_modes()));
         let (registry, rt) = (app.registry.clone(), app.rt.clone());
         let mut device = rt.block_on(async move {
             let driver = registry.driver("mock").await.expect("mock driver");
@@ -4935,7 +4932,7 @@ mod tests {
         assert_eq!(app.settings.export_format, ExportFormat::PlyCloud);
 
         // No mesh: nothing changes.
-        let mut plain = ScanCraftApp::new(Arc::new(Runtime::new().unwrap()), StartConnection::None);
+        let mut plain = ScanCraftApp::new(Arc::new(Runtime::new().unwrap()), StartConnection::None, None);
         add_pass(&mut plain, 1, AlignState::Reference);
         plain.refresh_export_defaults();
         assert_eq!(plain.settings.export_format, ExportFormat::PlyCloud);

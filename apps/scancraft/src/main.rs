@@ -319,14 +319,14 @@ fn main() -> eframe::Result<()> {
             if let Some(Ok(mut w)) = wake.as_ref().map(|w| w.lock()) {
                 *w = Some(cc.egui_ctx.clone());
             }
-            let mut app = ScanCraftApp::new(rt, cli.start.clone());
+            // Development: `--mock-modes pop4` makes the simulator report — and start — the
+            // POP 4's mode table. It must be in place before `StartConnection::Mock` connects.
+            let mock_modes = (cli.mock_modes.as_deref() == Some("pop4"))
+                .then(scancraft_driver_revopoint::modes::pop4_modes);
+            let mut app = ScanCraftApp::new(rt, cli.start.clone(), mock_modes);
             let prefs_path = storage::Prefs::default_path();
             app.prefs = storage::Prefs::load(&prefs_path);
             app.prefs_path = Some(prefs_path);
-            // Development: `--mock-modes pop4` makes the simulator report the POP 4's mode table.
-            if cli.mock_modes.as_deref() == Some("pop4") {
-                app.set_mock_modes(scancraft_driver_revopoint::modes::pop4_modes());
-            }
             // Bundles a crash left open: one question (not in scripted runs).
             if script.is_none() {
                 app.check_leftovers();

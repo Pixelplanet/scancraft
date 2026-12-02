@@ -55,7 +55,7 @@ fn is_part(label: u8) -> bool {
 /// imported scan cleaned to the kept points, the object set by the user or not.
 fn app_with(passes: &[PassData], keep: impl Fn(u8) -> bool, object_set: bool) -> ScanCraftApp {
     let rt = Arc::new(tokio::runtime::Runtime::new().unwrap());
-    let mut app = ScanCraftApp::new(rt, StartConnection::None);
+    let mut app = ScanCraftApp::new(rt, StartConnection::None, None);
     for (i, p) in passes.iter().enumerate() {
         let labels = p.labels.as_ref().expect("labels");
         let kept: Vec<Point3D> = p.points.iter().zip(labels).filter(|(_, l)| keep(**l)).map(|(q, _)| *q).collect();
