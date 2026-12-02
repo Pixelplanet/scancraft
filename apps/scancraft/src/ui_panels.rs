@@ -1250,7 +1250,7 @@ fn plane_cut_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     let face_refused = state.face_refused;
     let start = match (source, state.fit_rms_mm) {
         (crate::plane_cut::PlaneSource::Table | crate::plane_cut::PlaneSource::Lowest, Some(rms)) => format!("{} ({rms:.2} mm RMS)", source.label()),
-        (crate::plane_cut::PlaneSource::Grid, _) if face_refused => "Grid (a flat face was refused)".to_string(),
+        (crate::plane_cut::PlaneSource::Grid, _) if face_refused => "Grid (not a table)".to_string(),
         _ => source.label().to_string(),
     };
     let (mut offset, mut tilt_x, mut tilt_y, mut flipped, mut picking) = (state.offset_mm, state.tilt_x_deg, state.tilt_y_deg, state.flipped, state.picking);
@@ -1296,7 +1296,7 @@ fn plane_cut_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
         kit::status_line(ui, "The shown passes stand on different tables. Show one pass at a time.", t.warning);
     } else if source == crate::plane_cut::PlaneSource::Grid {
         let text = if face_refused {
-            "A flat face was found, but most of the scan lies below it: the plane starts at the grid. Find Table or Pick Surface places it there anyway"
+            "The cut would delete most of the scan: the plane starts at the grid instead"
         } else {
             "No table found: the plane starts at the grid"
         };

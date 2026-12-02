@@ -212,7 +212,7 @@ pub fn plane_cut(points: &[Point3D], margin_mm: f32) -> PlaneCut {
     let normals: Vec<Vec3> = sample.iter().map(|p| Vec3::from(p.normal).normalize_or_zero()).collect();
     let found = find_table(&positions, Some(&normals), &SegmentConfig::default(), Some(Vec3::Z));
     // The safety net (`plane_cut.rs::start`): a flat face whose body widens below it is no table.
-    let face_not_table = found.is_some_and(|f| scancraft_fusion::cut_deletes_its_body(&positions, &f.plane, margin_mm));
+    let face_not_table = found.is_some_and(|f| scancraft_fusion::cut_deletes_its_body(&positions, Some(&normals), &f.plane, margin_mm));
     let fit = found.filter(|_| !face_not_table);
     let plane = fit.map(|f| f.plane).unwrap_or_else(|| {
         let low = positions.iter().filter(|p| p.is_finite()).map(|p| p.z).fold(f32::INFINITY, f32::min);

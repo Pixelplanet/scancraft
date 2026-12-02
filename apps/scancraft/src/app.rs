@@ -7435,6 +7435,55 @@ mod tests {
         points
     }
 
+    /// A turntable (R 60, top at z = 30) with the desk all round it, out to R 80, its wall all
+    /// round, and a R 10, 30 mm high cylinder on it. `find_table` takes the top; more than 60 % of
+    /// what the cut at its top deletes is more than 3 mm down (the desk), but the desk is parallel
+    /// to the top: another support, not the top's body.
+    fn turntable_with_desk_all_round() -> Vec<Point3D> {
+        let mut points = Vec::new();
+        let mut add = |p: Vec3, n: Vec3| points.push(Point3D::new(p.to_array()).with_normal(n.to_array()));
+        for i in -80..=80 {
+            for j in -80..=80 {
+                let (x, y) = (i as f32, j as f32);
+                let r = (x * x + y * y).sqrt();
+                if (60.0..=80.0).contains(&r) {
+                    add(Vec3::new(x, y, 0.0), Vec3::Z);
+                }
+            }
+        }
+        for k in 0..377 {
+            let a = k as f32 / 377.0 * std::f32::consts::TAU;
+            let n = Vec3::new(a.cos(), a.sin(), 0.0);
+            for z in 0..=30 {
+                add(n * 60.0 + Vec3::Z * z as f32, n);
+            }
+        }
+        for i in -60..=60 {
+            for j in -60..=60 {
+                let (x, y) = (i as f32, j as f32);
+                let r = (x * x + y * y).sqrt();
+                if (10.0..=60.0).contains(&r) {
+                    add(Vec3::new(x, y, 30.0), Vec3::Z);
+                }
+            }
+        }
+        for k in 0..63 {
+            let a = k as f32 / 63.0 * std::f32::consts::TAU;
+            let n = Vec3::new(a.cos(), a.sin(), 0.0);
+            for z in 30..=60 {
+                add(n * 10.0 + Vec3::Z * z as f32, n);
+            }
+        }
+        for i in -10..=10 {
+            for j in -10..=10 {
+                if i * i + j * j <= 100 {
+                    add(Vec3::new(i as f32, j as f32, 60.0), Vec3::Z);
+                }
+            }
+        }
+        points
+    }
+
     /// A 300 x 300 mm table (1 mm grid, +-0.2 mm noise) with a 20 mm block on it: the table is
     /// most of the scan, so the 0.5 mm margin deletes more than half of it.
     fn big_table_small_part() -> Vec<Point3D> {
@@ -7514,14 +7563,15 @@ mod tests {
         let s = app.plane_cut.as_ref().unwrap();
         assert_eq!(s.source, crate::plane_cut::PlaneSource::Grid, "the face is no table to start on");
         assert!(s.face_refused);
-        assert!(app.status.contains("A flat face was found, but most of the scan lies below it"), "{}", app.status);
+        assert!(app.status.contains("The cut would delete most of the scan"), "{}", app.status);
         assert!(app.status.contains("the plane starts at the grid"), "{}", app.status);
         let (n, d) = s.plane();
         assert!(n.dot(Vec3::Z) > 0.999, "{n}");
         assert!((-d).abs() < 1.0, "at the grid (z = 0), not on the face at z = 60: {:.1}", -d);
         let (removed, total, _) = app.plane_counts().unwrap();
         assert!(removed * 20 < total, "the grid cut deletes only the lowest rows: {removed} of {total}");
-        // Find Table places the plane on the face anyway (the card warns what the cut does).
+        // Find Table places the plane on the face anyway (the card's Deletes count shows what the
+        // cut takes; the status only says where the plane starts).
         app.plane_find_table();
         finish_job(&mut app);
         let s = app.plane_cut.as_ref().unwrap();
@@ -7557,8 +7607,9 @@ mod tests {
 
     /// The small-desk-ring trade-off (`clean-step.md` §3.5): `find_table` refuses a turntable
     /// with only 15 mm of desk in view, so Plane Cut starts at the grid. That start is usable: it
-    /// deletes nothing of the scene (there is nothing below the desk), so the part and support are
-    /// kept; Pick Surface puts the plane on the turntable's top.
+    /// deletes only the desk's own surface and the wall's bottom row (11 % of the scene), none of
+    /// the part or the support standing 30 mm above, so both are kept; Pick Surface puts the
+    /// plane on the turntable's top.
     #[test]
     fn plane_cut_on_a_turntable_with_a_thin_desk_ring_starts_at_the_grid_and_keeps_the_part() {
         let mut app = app();
@@ -7577,6 +7628,24 @@ mod tests {
         assert_eq!(removed, below_half, "only the desk's own surface and the wall's bottom row go");
         assert!(removed * 4 < total, "no part of the object (z >= 30) or its support goes: {removed} of {total}");
         assert!(app.passes[0].layer.cloud.points.iter().filter(|p| p.position[2] > 29.5).count() > 1000);
+    }
+
+    /// A turntable with the desk all round stays the table: more than 60 % of what the cut at its
+    /// top deletes is more than 3 mm below, but that is the desk, parallel to the top, not the
+    /// top's body. The plane starts on the top, not at the grid.
+    #[test]
+    fn plane_cut_starts_on_a_turntable_with_the_desk_all_round() {
+        let mut app = app();
+        add_fixed_pass(&mut app, 1, turntable_with_desk_all_round(), Transform::default());
+        app.settings.plane_isolate = false;
+        open_plane_cut(&mut app);
+        let s = app.plane_cut.as_ref().unwrap();
+        assert_eq!(s.source, crate::plane_cut::PlaneSource::Table, "the desk all round is no body under the top");
+        assert!(!s.face_refused);
+        assert!(app.status.starts_with("Table found"), "{}", app.status);
+        let (n, d) = s.plane();
+        assert!(n.dot(Vec3::Z) > 0.999, "{n}");
+        assert!((-d - 30.0).abs() < 0.5, "on the turntable top at z = 30: {:.1}", -d);
     }
 
     #[test]

@@ -128,8 +128,9 @@ pub struct HandleGeometry {
 pub struct PlaneStart {
     pub base: Basis,
     pub source: PlaneSource,
-    /// A flat face was found, but the cut would delete most of the scan and most of that lies
-    /// clearly below the plane ([`cut_deletes_its_body`]): the plane starts at the grid instead.
+    /// A flat surface was found, but the cut would delete most of the scan and most of that is
+    /// the scan's own body below the plane ([`cut_deletes_its_body`]): the plane starts at the
+    /// grid instead.
     pub face_refused: bool,
     pub fit_rms_mm: Option<f32>,
     /// The shown points (project frame), at most [`SAMPLE_POINTS`].
@@ -420,10 +421,12 @@ pub fn start(targets: Vec<(CleanTarget, Arc<PointCloud>)>, grid_z: f32, pickable
     let picked: Vec<Point3D> = all().step_by(stride).collect();
     let picked = crate::app::with_real_normals(picked);
     let sample: Vec<Vec3> = picked.iter().map(|p| Vec3::from(p.position)).collect();
+    let sample_normals: Vec<Vec3> = picked.iter().map(|p| Vec3::from(p.normal).normalize_or_zero()).collect();
     let found = find_start(&picked);
     // The safety net: a flat top whose body widens below it can pass `find_table`'s checks, and
-    // the cut would then delete most of the object. Such a plane is no table to start on.
-    let face_refused = !trust_face && found.is_some_and(|f| cut_deletes_its_body(&sample, &f.plane, margin_mm));
+    // the cut would then delete most of the object. Such a plane is no table to start on. The
+    // normals tell a desk under a turntable (parallel to the top) from the body of the face.
+    let face_refused = !trust_face && found.is_some_and(|f| cut_deletes_its_body(&sample, Some(&sample_normals), &f.plane, margin_mm));
     let fit = found.filter(|_| !face_refused);
     let per_target = if face_refused {
         targets.iter().map(|(t, _)| (*t, None)).collect()
@@ -612,7 +615,7 @@ impl ScanCraftApp {
             }
             None => match state.source {
                 PlaneSource::Grid if state.face_refused => {
-                    "A flat face was found, but most of the scan lies below it: the plane starts at the grid. Find Table or Pick Surface places it there anyway".to_string()
+                    "The cut would delete most of the scan: the plane starts at the grid instead".to_string()
                 }
                 PlaneSource::Grid => "No table found: the plane starts at the grid".to_string(),
                 PlaneSource::Lowest => "Lowest flat surface found: drag the arrow to move the plane".to_string(),
@@ -636,7 +639,7 @@ impl ScanCraftApp {
         }
         self.plane_cut = None;
         // Find Table is the user's own request: a flat face the safety net refused is placed
-        // anyway (the message says where the plane starts).
+        // anyway; the card's Deletes count then shows what the cut takes.
         self.start_plane_cut_with(true);
     }
 

@@ -491,29 +491,47 @@ pub fn find_table(points: &[Vec3], normals: Option<&[Vec3]>, cfg: &SegmentConfig
 /// A safety net for Plane Cut: the cut at `margin_mm` through `plane` would delete more than this
 /// share of `points`...
 pub const FACE_DELETED_SHARE: f32 = 0.5;
-/// ...and more than this share of what it deletes lies more than [`FACE_DEEP_MM`] below the
-/// plane: the scan's own body under a flat face, not a table and its surface noise.
+/// ...and more than this share of what it deletes is the scan's own body below the plane: points
+/// more than [`FACE_DEEP_MM`] down, and not part of a surface parallel to the plane (see
+/// [`FACE_FLAT_COS`]).
 pub const FACE_DEEP_SHARE: f32 = 0.6;
 pub const FACE_DEEP_MM: f32 = 3.0;
+/// A point more than [`FACE_DEEP_MM`] below the plane whose normal points this nearly along it
+/// (|cos|, 25.8°) belongs to a surface lying under the plane, parallel to it: the desk round a
+/// turntable, a board on a table. That is another support, not the body of the face: the cut
+/// deletes the desk with the turntable, as the user wants, so those points do not count as the
+/// body. A body's sides are not parallel (a tapered body's walls are near-vertical, their |cos|
+/// well below this).
+pub const FACE_FLAT_COS: f32 = 0.9;
 
 /// Whether the cut at `margin_mm` through `plane` would take the scan's own body with it: more
-/// than [`FACE_DELETED_SHARE`] of `points` go, and more than [`FACE_DEEP_SHARE`] of those lie more
-/// than [`FACE_DEEP_MM`] below the plane. Plane Cut's safety net: [`find_table`]'s heuristics can
-/// still take the flat top of an object whose body widens below it for a table, and the cut would
-/// then delete most of the object. A table's own points are the surface and its noise, near the
-/// plane; the desk round a turntable is below it, but the turntable's top is most of what such a
-/// cut deletes, so the share stays below the threshold (measured 33-51 % on turntable scenes,
-/// against 77 % for a table-less object with its body under its top face).
-pub fn cut_deletes_its_body(points: &[Vec3], plane: &SupportPlane, margin_mm: f32) -> bool {
-    let (mut deleted, mut deep) = (0usize, 0usize);
-    for p in points {
+/// than [`FACE_DELETED_SHARE`] of `points` go, and more than [`FACE_DEEP_SHARE`] of those are
+/// body: more than [`FACE_DEEP_MM`] below the plane and not a surface parallel to it
+/// ([`FACE_FLAT_COS`]; `normals` in the same order as `points`, none of them parallel when
+/// `None`). Plane Cut's safety net: [`find_table`]'s heuristics can still take the flat top of an
+/// object whose body widens below it for a table, and the cut would then delete most of the
+/// object (measured 78 % body deep on that shape). A table's own points are the surface and its
+/// noise, near the plane; the desk round a turntable (or a board's table) is more than 3 mm down,
+/// but parallel to the plane, so a turntable's top stays a table however much desk is in view
+/// (measured 17-32 % body deep, against 60 % when every deep point counted).
+pub fn cut_deletes_its_body(points: &[Vec3], normals: Option<&[Vec3]>, plane: &SupportPlane, margin_mm: f32) -> bool {
+    let normals = normals.filter(|n| n.len() == points.len());
+    let (mut deleted, mut body) = (0usize, 0usize);
+    for (i, p) in points.iter().enumerate() {
         let h = plane.height_of(*p);
         if h < margin_mm {
             deleted += 1;
-            deep += (h < -FACE_DEEP_MM) as usize;
+            if h < -FACE_DEEP_MM {
+                let flat = normals.is_some_and(|n| {
+                    let n = n[i];
+                    let len = n.length();
+                    len > 1e-6 && n.dot(plane.normal).abs() >= FACE_FLAT_COS * len
+                });
+                body += (!flat) as usize;
+            }
         }
     }
-    deleted as f32 > FACE_DELETED_SHARE * points.len() as f32 && deep as f32 > FACE_DEEP_SHARE * deleted as f32
+    deleted as f32 > FACE_DELETED_SHARE * points.len() as f32 && body as f32 > FACE_DEEP_SHARE * deleted as f32
 }
 
 fn negate_plane(plane: Plane) -> Plane {
@@ -1941,7 +1959,7 @@ mod tests {
         // 3 mm below the plane: its own body.
         let s = frustum_with_bump();
         let fit = find_table(&s.points, Some(&s.normals), &SegmentConfig::default(), Some(Vec3::Z)).expect("the face passes find_table");
-        assert!(cut_deletes_its_body(&s.points, &fit.plane, 0.5), "{fit:?}");
+        assert!(cut_deletes_its_body(&s.points, Some(&s.normals), &fit.plane, 0.5), "{fit:?}");
         // A table may hold most of a scan and lose most of its points to the 0.5 mm margin, but
         // they are its own surface and noise, not points clearly below the plane.
         let mut rng = Lcg(23);
@@ -1951,14 +1969,27 @@ mod tests {
         let fit = find_table(&big.points, Some(&big.normals), &SegmentConfig::default(), Some(Vec3::Z)).expect("the table");
         let deleted = big.points.iter().filter(|p| fit.plane.height_of(**p) < 0.5).count();
         assert!(deleted as f32 > 0.5 * big.points.len() as f32, "the margin takes most of the table's own points ({deleted} of {})", big.points.len());
-        assert!(!cut_deletes_its_body(&big.points, &fit.plane, 0.5), "not refused: the deleted points are the table itself");
-        // A turntable's desk lies 30 mm below its top, but the turntable's top is most of what
-        // such a cut deletes (33-51 % clear of the plane on these scenes), so it stays a table.
+        assert!(!cut_deletes_its_body(&big.points, Some(&big.normals), &fit.plane, 0.5), "not refused: the deleted points are the table itself");
+        // A turntable's desk lies 30 mm below its top. With only the front half of the desk in
+        // view it is 20-50 % of what the cut deletes and the top stays a table (those points are
+        // the turntable's wall and the desk below it).
         for (tr, desk, r, h) in [(100.0, 130.0, 25.0, 10.0), (60.0, 90.0, 10.0, 30.0)] {
             let tt = turntable(tr, desk, r, h);
             let fit = find_table(&tt.points, Some(&tt.normals), &SegmentConfig::default(), Some(Vec3::Z)).expect("turntable");
-            assert!(!cut_deletes_its_body(&tt.points, &fit.plane, 0.5), "tr {tr}: the turntable stays a table");
+            assert!(!cut_deletes_its_body(&tt.points, Some(&tt.normals), &fit.plane, 0.5), "tr {tr}: the turntable stays a table");
         }
+        // With the desk all round, more than 60 % of what such a cut deletes is more than 3 mm
+        // down (the review's case: the old, purely geometric rule refused this turntable and the
+        // plane started at the grid). The desk is parallel to the turntable's top, though: another
+        // support, not the top's body, so only the wall and the top's rim count and it stays a
+        // table.
+        let tt = turntable_all_round(60.0, 80.0, 10.0, 30.0);
+        let fit = find_table(&tt.points, Some(&tt.normals), &SegmentConfig::default(), Some(Vec3::Z)).expect("the turntable");
+        assert!((fit.plane.height_of(Vec3::ZERO) + 30.0).abs() < 0.1, "the turntable's top: {fit:?}");
+        let deleted = tt.points.iter().filter(|p| fit.plane.height_of(**p) < 0.5).count();
+        let deep = tt.points.iter().filter(|p| fit.plane.height_of(**p) < -FACE_DEEP_MM).count();
+        assert!(deleted as f32 > FACE_DELETED_SHARE * tt.points.len() as f32 && deep as f32 > FACE_DEEP_SHARE * deleted as f32, "the case the old rule refused: {deep} of {deleted} deep");
+        assert!(!cut_deletes_its_body(&tt.points, Some(&tt.normals), &fit.plane, 0.5), "the desk all round is no body under the top");
     }
 
     #[test]
@@ -2279,6 +2310,19 @@ mod tests {
         let o = Vec2::ZERO;
         ring(&mut s, Part::Table, o, tr, desk, 0.0, 1.0, true, |_| false);
         side(&mut s, Part::Board, o, tr, 0.0, 30.0, 1.0, true);
+        ring(&mut s, Part::Board, o, 0.0, tr, 30.0, 1.0, false, |p| p.truncate().length() < r);
+        side(&mut s, Part::Object, o, r, 30.0, 30.0 + h, 1.0, false);
+        ring(&mut s, Part::Object, o, 0.0, r, 30.0 + h, 1.0, false, |_| false);
+        s
+    }
+
+    /// [`turntable`] with the desk all round (a scanner above it sees that): the desk and the
+    /// turntable's wall all the way round, not just in front.
+    fn turntable_all_round(tr: f32, desk: f32, r: f32, h: f32) -> Scene {
+        let mut s = Scene::default();
+        let o = Vec2::ZERO;
+        ring(&mut s, Part::Table, o, tr, desk, 0.0, 1.0, false, |_| false);
+        side(&mut s, Part::Board, o, tr, 0.0, 30.0, 1.0, false);
         ring(&mut s, Part::Board, o, 0.0, tr, 30.0, 1.0, false, |p| p.truncate().length() < r);
         side(&mut s, Part::Object, o, r, 30.0, 30.0 + h, 1.0, false);
         ring(&mut s, Part::Object, o, 0.0, r, 30.0 + h, 1.0, false, |_| false);
