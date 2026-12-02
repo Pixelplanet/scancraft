@@ -16,16 +16,18 @@ Everything here is a proposal. Nothing in this note is implemented except where 
 - **Tools are thin wrappers over one command layer.** The app has no command registry today; the
   `--auto` script steps in `apps/scancraft/src/dev.rs` are already a command vocabulary and are
   the seed for it. Add commands, not tools.
-- **63 tools** in five safety classes: Inspect (12, read-only), Judge (7, read-only), Act (39,
+- **63 tools** in six safety classes: Inspect (12, read-only), Judge (7, read-only), Act (39,
   changing or file), Scanner (5, approval only), plus the driver's root shell and friends, which
   are never exposed.
 - **Measured use cases** (section 4, commit named per number): an agent loop that only reads tool
-  output (no ground truth) fixed an ambiguous two-face alignment that Align Pass gets wrong (2 of
-  3 thin plates; 1 got worse), and cuts the table with a margin that keeps 0.3–3.5 percentage
-  points more of the part on 37 of 43 passes (never worse; the 30 applied cuts add 0–3.5 points,
-  mean 0.9), declining a cut that would delete 80 % of one scan.
-  It did not beat Make Solid's default cell size on three feature scenes. Reconstruct detail and
-  hole selection remain candidates with experiments still to run (4.4–4.6).
+  output (no ground truth) fixed 2 of the 6 alignments the default gets wrong, but broke 2 that
+  the default gets right and worsened 1 — a wall-only judge is unsafe without a fine-detail
+  check. On the synthetic scenes it cuts the table with a margin that keeps 0.3–3.5 percentage
+  points more of the part on 37 of 43 passes, declining a cut that would delete 80 % of one scan;
+  on the real S2 scan the same 0.2 mm margin keeps 50 k flat table points, so the 0.5 mm default
+  stands. It did not beat Make Solid's default cell size on three feature scenes, and its metric
+  cannot see a lost opening. Reconstruct detail and hole selection remain candidates with
+  experiments still to run (4.4–4.6).
 
 ## 1. Server shape
 
@@ -92,7 +94,7 @@ The `--auto` steps are the vocabulary to start from: `stage`, `select`, `align`,
 | **Read** | Run without asking; never counted as a change; compact JSON or an image. | every Inspect/Judge tool except `view.render` when it writes a file |
 | **Change** | Run in *Auto-allow model edits*; undoable; listed in the turn summary; one undo step per message. | all Clean/Align/Merge/Mesh/Orient edits |
 | **File** | **Ask**; path must be inside the server's file scope. | `project.save`, `project.open`, `project.new`, `export`, `import` |
-| **Destructive** | **Ask**; removes captured data; undo keeps only 8 snapshots. | `pass.delete`, `session.clear`, `merge.discard`? (merge is Change), `history.jump` backwards past the turn |
+| **Destructive** | **Ask**; removes captured data; `history.jump` backwards past the turn may discard up to 200 steps / 2 GiB (snapshots share layers). | `pass.delete`, `session.clear`, `history.jump` backwards past the turn |
 | **Scanner** | Off unless Preferences → AI → "Let the assistant operate the scanner" is on; **Ask on every call, in every mode, never remembered**; clean stop when the turn ends. | `device.connect`, `device.preview.start`, `device.scan.start`, `device.scan.stop`, `device.set_parameter` |
 | **Refused** | Not a command at all. | the driver's root shell (`system_cmd`, `download`), register writes, reboot, firmware, laser-plane calibration writes, `settings.*`, AI-pack download, raw recordings |
 
@@ -129,9 +131,9 @@ undo step at turn level) unless marked.
 | `project.inspect` | What is open, which passes, where the stage is | `{}` → `{name, dirty, tab, stage, reference, passes:[{id,name,frames,points,visible,included,weight,align}], merged, cleaned, mesh, busy, undo:[labels]}` | app fields `ScanCraftApp` `app.rs:568`, `PassMeta` `project.rs:201`, `History` `model.rs:869` (needs `scancraft-project`) | ms |
 | `pass.inspect` | One pass in detail | `{pass}` → `{points, bbox, centroid, principal_axes:[3], normals:{share_outward, median_deg}, frames, keyframes:[{id,rmse_mm,visibility_conflict,discarded}], isolation:{kept, share, fallback, unsure}, markers:{listed, on_surface}}` | `ScanPass`, `KeyframeInfo` `model.rs:242`, `isolation::ObjectMask`, `app_project.rs::markers_on_surface` `:142`; bbox/centroid/PCA/normal share from the cloud are new (S) | ms |
 | `align.report` | The stored alignment of a pass | `{pass}` → `{method, quality:{overlap, rmse_mm, visibility_conflict, below_support, slide_mm, shell:{pairs,fraction,offset_mm,iqr_mm,piercing}}, verdict, score, agreement:{rotation_deg,offset_mm}, reverse_check, consistent, ambiguity:{ratio, rival:{…}}, doubt}` | `scancraft_align::quality::Quality` (`quality.rs:28-86`), `RobustAlignment` (`global.rs:240-277`), `PlacementDoubt` `project.rs` | ms |
-| `align.compare` | Signed offsets of one pass over another, split by facing; the shell/plate check | `{source, target, transform?="current", bins?}` → `{same_facing:{share,median,iqr,p10,p90}, opposite_facing:{…}, coverage:{within_0.5,1,3,15_mm}, poke_through_share, crossing, below_support_share}` | **missing**; test-side Python now; `crates/scancraft-align` already computes the pieces (`quality::evaluate`, `eval.rs::Dist`) | – (S–M) |
+| `align.compare` | Signed offsets of one pass over another, split by facing; the shell/plate check | `{source, target, transform?="current", bins?}` → `{same_facing:{share,median,iqr,p10,p90}, opposite_facing:{…}, coverage:{within_0.5,1,3,15_mm}, poke_through_share, crossing, below_support_share}` | **missing**; test-side Python now; `crates/scancraft-align` already computes the pieces (`quality::evaluate`, `cloud::Index`) | – (S–M) |
 | `align.candidates` | The placements of the last Auto Align | `{pass}` → `[{kind: candidate\|alternative\|best, voxel_mm, reversed, score, verdict, quality, symmetry, marker_fit}]` | `RobustAlignment.candidates/alternatives/best` (`global.rs:240-251`), kept today as `JobResult::Aligned { placements }` (`app_project.rs:807-815`, `alignment::placements`); only needs exposing | ms |
-| `align.diff` | How far two transforms are apart, on the pass's points | `{pass, a, b}` → `{rotation_deg, translation_mm, largest_mm}` | `rotation_angle`, `rms_displacement_on`, `align_ply.rs::displacement_on` (`scancraft-align/src/lib.rs:164-186`) | ms |
+| `align.diff` | How far two transforms are apart, on the pass's points | `{pass, a, b}` → `{rotation_deg, translation_mm, largest_mm}` | `rotation_angle`, `rms_displacement_on`, `displacement_on` (`scancraft-align/src/lib.rs:164-186`) | ms |
 | `markers.list` | Revo's sticker map and what the meshers will cut | `{pass}` → `[{id, centre, normal, radius_mm, on_surface, site:{rms_mm, fill, fair}}]` | `scancraft_io::read_marker_framework`, `scancraft_mesh::solid::marker_sites`, `PrepareReport.marker_outcomes` | ms |
 | `isolation.report` | What Isolate Object chose | `{pass}` → `{kept, share, fallback, unsure:{reason, margin}, support_plane, pieces}` | `scancraft_fusion::segment_object_checked`, `whole_by_default`; `isolation.rs::from_segmentation` | ms |
 | `clean.holes` | The mesh's boundary loops with sizes | `{layer="mesh"}` → `[{id, perimeter_mm, area_mm2, centre, normal, through?}]` | `scancraft_mesh::holes::HoleFiller::find_holes`; "through" pairing is **missing** (S) | ms |
@@ -232,23 +234,27 @@ is measured from the project's own data.
 
 ## 4. Use cases with measured experiments
 
-The loop in every experiment is `crates/scancraft-synth/examples/agent_sweep.rs` (measured at
-commit `deacc54`; `26b4ca5` only adds an output field and comments; base `cb7d7af`). It may only
-see a JSON object built from the library calls named in section 2 (no truth); the truth is
-applied afterwards by the same example. The policies are deterministic stand-ins for a model: a
-model would read the same fields and could do better (in particular with `view.render`), so these
+The loop in every experiment is `crates/scancraft-synth/examples/agent_sweep.rs` (re-measured at
+`f8fbfd3`; the alignment policy did not change from `deacc54`; base `cb7d7af`). It may only see a
+JSON object built from the library calls named in section 2 (no truth); the truth is applied
+afterwards by the same example. The policies are deterministic stand-ins for a model: a model
+would read the same fields and could do better (in particular with `view.render`), so these
 numbers are lower bounds on the loop's value.
 
-Run (synthetic scenes generated into `$HOME/synth`, real scans from `tools/testdata/fetch.sh`):
+Run (synthetic scenes generated into `$HOME/synth`, real scans from `tools/testdata/fetch.sh`;
+the unfiltered `align` runs every multi-pass scene, the `solid-cell` filter the three feature
+scenes):
 
 ```bash
 cargo build --release -p scancraft-synth --examples
-$CARGO_TARGET_DIR/release/examples/agent_sweep solid-cell $HOME/synth $HOME/eval/agent-solid
-$CARGO_TARGET_DIR/release/examples/agent_sweep plane-cut  $HOME/synth $HOME/eval/agent-plane
-$CARGO_TARGET_DIR/release/examples/agent_sweep align      $HOME/synth $HOME/eval/agent-align
+$CARGO_TARGET_DIR/release/examples/agent_sweep solid-cell     $HOME/synth $HOME/eval/agent-solid 'flat_vents,perforated,thin_fins'
+$CARGO_TARGET_DIR/release/examples/agent_sweep plane-cut      $HOME/synth $HOME/eval/agent-plane
+$CARGO_TARGET_DIR/release/examples/agent_sweep align          $HOME/synth $HOME/eval/agent-align
+$CARGO_TARGET_DIR/release/examples/agent_sweep plane-cut-real $HOME/eval/agent-plane-real \
+    $HOME/testdata/revo-shell-v1/S{1,2,3}/raw_preview.ply
 ```
 
-### 4.1 Align an ambiguous two-face plate — measured, iteration helps (2 of 3)
+### 4.1 Align an ambiguous two-face plate — measured, a wall-only judge fails
 
 **User's goal:** "I scanned a 3 mm plate from both faces; put the two passes together." Align Pass
 today picks the result that ranks best. Across the 9 pass alignments of the 6 multi-pass synthetic
@@ -277,13 +283,22 @@ among those; else at least four agreeing markers; else the default.
 | `box_edges` | 180.00 / 64.95 | 180.00 / 64.95 | 0.03 / 0.56 | 29 |
 | `shell_three_pass` pass 2 | 180.00 / 131.17 | 180.00 / 131.17 | 0.71 / 1.75 | 7 |
 | `shell_three_pass` pass 3 | 180.00 / 130.58 | 180.00 / 130.58 | 5.36 / 22.06 | 7 |
+| `flat_two_pass_offset` | 0.02 / 0.19 | **180.00 / 59.27** (broke it) | 0.02 / 0.19 | 41 |
+| `flat_two_pass_tilt` | 0.25 / 0.32 | **179.64 / 50.86** (broke it) | 0.26 / 0.19 | 44 |
+| `shell_two_pass` | 0.46 / 1.25 | 0.46 / 1.25 | 0.46 / 1.25 | 7 |
 
-The wall rule fixed the grille and the screw plate: 2 fixed, 1 worse, 3 unchanged (plus the 3
-already-right rows untouched: 9 pass alignments). On those two the wrong pose is a half turn
-about an **in-plane** axis (the plates laid face to face), so the two faces stop pairing and the
-wall signal is decisive. On `flat_vents` the wrong placement is a 180° turn about the plate
+The wall rule fixes the grille and the screw plate but **breaks the two flat two-pass scenes the
+default gets right** and makes `flat_vents` worse: 2 fixed, 3 worse, 4 unchanged (9 pass
+alignments). Net, the default is correct on 3 and the agent on 3 — different three; this is not a
+gain. On the two flat two-pass scenes the true pose has no shell pairing (`shell: null`), while
+the 180° flip maps the plate onto itself and pairs its faces tighter (IQR 0.084 / 0.086 mm), so
+the rule prefers the flip. On `flat_vents` the wrong placement is a 180° turn about the plate
 **normal**, which maps the plate onto itself: the wall survives, and its pairs are actually
-*tighter* than the true pose's, so a wall-only rule prefers it. What distinguishes them is the through-slot detail,
+*tighter* than the true pose's. The thresholds (1000 pairs, half the pass, IQR ≤0.3 mm) were set
+after seeing the failing scenes and are stricter than the library's `Shell::is_wall` (IQR ≤
+max(0.3·t, 0.6)); this is an in-sample result on 9 alignments, and the two broken two-pass scenes
+are its false-positive control. `align.report` would have to expose the stricter rule. What
+distinguishes the right from the wrong fit is the through-slot detail,
 which no current tool reports on wall pairs (a `check_overlap` mode that measures along a pass's
 own normals and a fine check inside wall pairs would; effort M). `box_edges` is a block seen from
 two sides whose opposite faces are 30 mm apart, outside the shell range; the true pose is in the
@@ -301,28 +316,32 @@ Default cell 0.4 mm. The agent sweeps 0.4 → 0.5 → 0.6 → 0.8 mm and reads `
 (watertight, components, genus, defects, origin shares, distance of the mesh to the measured
 points) — never truth.
 
-**Result** (3 scenes, cells 0.4 / 0.5 / 0.6 / 0.8, cleaned, `agent_sweep solid-cell`):
+**Result** (3 scenes, cells 0.4 / 0.5 / 0.6 / 0.8, passes imported and isolated as Import does,
+no Plane Cut, placed at their true poses; `agent_sweep solid-cell`):
 
-| Scene | Default 0.4: features lost / RMS | Agent: cell, features lost / RMS | Oracle: cell, features lost / RMS | Builds / s |
+| Scene | Default 0.4: lost / probes / RMS | Agent: cell, lost / probes / RMS | Oracle: cell, lost / probes / RMS | Builds / s |
 | --- | --- | --- | --- | --- |
-| `flat_vents` | 0 / 0.407 | 0.8, **1** / 0.052 | 0.5, 0 / 0.269 | 4 / 106 |
-| `perforated_grille` | 0 / 0.516 | 0.8, 0 / 0.399 | 0.8, 0 / 0.399 | 4 / 38 |
-| `thin_fins` | 0 / 0.749 | 0.5, 0 / 0.753 | 0.6, 0 / 0.737 | 4 / 17 |
+| `flat_vents` | 0 / 94/122 / 0.407 | 0.8, **1** / 99/122 / 0.052 | 0.5, 0 / 100/122 / 0.269 | 4 / 106 |
+| `perforated_grille` | 0 / 221/283 / 0.516 | 0.8, 0 / 148/283 / 0.399 | 0.8, 0 / 148/283 / 0.399 | 4 / 38 |
+| `thin_fins` | 0 / 16/20 / 0.749 | 0.5, 0 / 17/20 / 0.753 | 0.6, 0 / 14/20 / 0.737 | 4 / 17 |
 
 (Times are from a run with another evaluation beside it on the 6-CPU sandbox: for scale, not a
-benchmark.) The default was right on all three; the agent lost the 1.5 mm slot on `flat_vents` (its RMS is
-*smaller* only because the coarser mesh smooths noise — RMS to the true surface is not a fidelity
-metric once a feature is gone). The metric the rule used (p99 distance of the mesh to the
-measured points) is dominated by the invented surfaces (hole fills, the unseen underside) and
-*decreases* as the cell grows: 2.32 → 1.09 mm on `flat_vents` while the slot was disappearing.
-The earlier "invented surface share" version of the rule chose 0.8 mm too, for the same reason.
+benchmark.) The rule always takes the largest cell: the p99 distance it minimises *decreases* as
+the cell grows (2.32 → 1.09 mm on `flat_vents`), so this policy is not a test of iterating. It
+lost the 1.5 mm slot on `flat_vents` (a feature counts as lost when every probe fails; the
+coarser mesh bridges the slot). The probes column shows what the lost count cannot: on
+`perforated_grille` passed probes fall 221 → 148 of 283 at 0.8 mm with no feature fully lost, so
+partial degradation at coarse cells is invisible. The oracle differs from the default on all
+three scenes (0.5 / 0.8 / 0.6) with equal lost features and lower RMS, so the default is not shown
+to be the right trade-off either — but RMS to the true surface is not a fidelity metric once a
+feature is gone (the coarser mesh smooths noise). What is established: neither the available
+metrics nor this policy can see a lost opening.
 
-Iteration does not help here: the app's default cell is the right trade-off. A useful direction is
-the opposite one, a *finer* cell on 0.1–0.3 mm relief, where the default is too coarse; that needs
-the relief/roughness judge of section 2.2, not more cell trials. The example accepts
-`AGENT_CELLS=0.4,0.5` to keep a sweep short.
+A useful direction is the opposite one, a *finer* cell on 0.1–0.3 mm relief, where the default is
+too coarse; that needs the relief/roughness judge of section 2.2 and an opening check, not more
+cell trials. The example accepts `AGENT_CELLS=0.4,0.5` to keep a sweep short.
 
-### 4.3 Plane Cut margin — measured, a real gain (small, plus one big save)
+### 4.3 Plane Cut margin — measured on synthetic flats; the real table says otherwise
 
 **Goal:** "remove the table without cutting the part." Default margin 0.5 mm, automatic table.
 The agent tries margins 0.2 / 0.5 / 1.0 with the found table and with the grid, plus "no cut", and
@@ -332,8 +351,8 @@ than 3 mm below it). Rule: take the smallest margin among the cuts where a table
 isolation is sure, one piece holds ≥90 % and at most 75 % of the pass is deleted; if no cut
 qualifies, decline to cut (keeping the scan beats deleting the body).
 
-Over all 43 passes of the 33 synthetic scenes (7 tool calls per pass — six cuts and the no-cut
-option — about 1 s each), against the labels (part points kept, table points kept):
+Over all 43 passes of the 34 synthetic scenes (7 tool calls per pass — six cuts and the no-cut
+option — about 1 s each), against the labels (part points kept, table points kept, strays kept):
 
 | | Default (auto, 0.5 mm) | Agent loop | Oracle (truth picks) |
 | --- | --- | --- | --- |
@@ -341,6 +360,7 @@ option — about 1 s each), against the labels (part points kept, table points k
 | Rows better / worse | — | **37 / 0** (6 equal) | 37 better |
 | Worst pass | `ball_r15_marker_holes` 0.196 | 1.000 (declined to cut) | 1.000 |
 | Table kept (max) | 0.0000 | 0.0010 | 0.0010 |
+| Strays kept (max) | 1.000 | 1.000 | 1.000 |
 
 The 30 cuts the agent applies are all the found table at 0.2 mm instead of 0.5 mm: it keeps
 0–3.5 percentage points more of each part (mean 0.9) with the table still gone. The 13 passes it declines
@@ -355,6 +375,17 @@ agent's 75 % guard fires and it declines to cut; the oracle (allowed the grid) a
 A real table covering more than 75 % of a scan would be misread by this guard, hence the render /
 confirmation in the tool design (section 2.2): the numeric loop is a proxy, a model that sees the
 cut would not need the threshold.
+
+**Real scans** (`plane-cut-real` on `revo-shell-v1`; no labels, so decisions and cut geometry
+only): S1 has no table — the grid default deletes 0.3 % and the loop declines to cut (correct).
+S2 finds the table and the loop picks 0.2 mm, keeping 244 048 points against the default's
+193 955 (deletes 64.3 % vs 71.6 %); S3 picks 0.2 mm too (381 305 vs 378 324 kept). But the band
+between 0.2 and 0.5 mm above the cut — points the tighter margin keeps — holds 50 093 points on
+S2, 90 % of them flat (normal within ~30° of the plane normal), and 2 981 points on S3 (69 %
+flat). That is the noisy top layer of a real table, and neither the isolation nor the loop's view
+sees it (same piece counts as the default). So the 0.2 mm gain is a property of the synthetic
+flats (±0.02 mm) and does not transfer: the app's 0.5 mm default stands until a table-point judge
+exists. S2 also sits only 3.4 points under the 75 % guard, which was tuned on this catalogue.
 
 ### 4.4 Reconstruct support radius for fine relief — candidate, not run
 
@@ -388,31 +419,46 @@ iteration handles the shapes both rules miss (reports: `2026-12-02-integration-r
 
 Ranked by measured gain and user value:
 
-1. **Aligning an ambiguous pass (4.1).** Measured: 2 of 3 two-face plates fixed from 180° to
-   0.04–0.05°, 35–37 tool trials per pass, tens of seconds. High user value (this is the merge
-   workflow's main failure) and it needs only Inspector tools that are already half-built.
-2. **Plane Cut margin and "would this cut delete my part?" (4.3).** Measured: 37 of 43 passes keep
-   more part with no table kept (mean 0.967 → 0.995), and an 80 % deletion is refused. Cheap
-   (6 cuts per pass, about a second each), and it fixes a class of destructive default that the
-   app's own safety net misses. The 75 % guard is a proxy for a render / confirmation.
-3. **Make Solid cell size (4.2).** Measured: no gain on the current catalogue; the default is
-   right. Keep it as a robustness/comfort tool (build time, simple parts) and re-run on
-   `relief_fine`/`thin_fins` with the finer-cell direction.
+1. **Plane Cut's destructive decision (4.3).** The 75 % deletion guard is the measured win: it
+   refuses the cut that deletes 80 % of a table-less fused export, a failure the app's own safety
+   net misses, and it is cheap (6 cuts per pass, about a second each). The margin gain (37 of 43
+   passes, mean 0.967 → 0.995) is synthetic-only: on real S2 the same 0.2 mm choice keeps 50 k
+   flat table points, so the 0.5 mm default stands until a table-point judge exists. The guard
+   itself needs a render or the user's confirmation for the >75 % case.
+2. **Aligning an ambiguous pass (4.1)** — only with the fine-detail check. The wall rule alone
+   fixes 2 of the 6 wrong alignments but breaks 2 correct ones and worsens 1 (2 fixed, 3 worse,
+   4 unchanged on 9 pass alignments): not a gain today. With the fine check it is the merge
+   workflow's main failure and needs only Inspector tools that are already half-built.
+3. **Make Solid cell size (4.2).** No gain: the metric-driven policy always takes the largest cell
+   and loses a slot. Keep it as a robustness/comfort tool (build time, simple parts) and re-run on
+   `relief_fine`/`thin_fins` with a finer-cell direction and an opening check.
 4. **Fill-holes selection (4.5) and Reconstruct detail (4.4).** The two candidates with a clear
    user story and a missing judge metric; both need `compare.results` / hole pairing (S–M).
 5. **Isolation "not sure" (4.6).** Most valuable to the user, least certain to work by iteration.
 
-**First milestone:** the headless MCP server with the Inspector group, `align.auto` /
-`align.choose` / `align.accept`, `mesh.report`, and the Align use case 4.1 demonstrated on the
-published Revo scans in a demo project. Concretely:
+**First milestone, split:** 1a is a read-only headless server over a saved project; 1b adds the
+Act group and the align tools. 1a is the small step a model can already use.
 
-- commands 1–3 and the `scancraft-project` and `scancraft-inspect` crates (section 1.2);
+**Milestone 1a (read-only headless server):**
+
+- the `scancraft-project` crate (project load/save/rebuild without egui), a thin `scancraft-mcp`
+  framing layer, and `align.compare` (S–M);
 - tools: `project.inspect`, `pass.inspect`, `align.report`, `align.candidates`, `align.compare`,
-  `markers.list`, `mesh.report`, `clean.plane_cut`, `clean.isolate`, `align.auto`, `align.all`,
-  `align.choose`, `align.accept`, `align.reset`, `undo`, `view.render`, `export`;
-- the gate with the five classes and one undo per message;
-- a skill (`scancraft-aligning`) that spells out the "try to refute it" procedure, including the
-  wall check that fixed 4.1 and the fine-detail check that catches the `flat_vents` trap.
+  `markers.list`, `mesh.report`, `settings.describe`, `history.list`, `view.render`, `export`;
+- the gate's Read and File classes only: nothing changes a project, so no undo rule is needed;
+- a skill (`scancraft-aligning`) for the "try to refute it" reading of these tools, naming the
+  `flat_vents`/two-pass trap.
+
+**Milestone 1b (Act group):**
+
+- commands 1–3 (job ids) and the `scancraft-inspect` crate with `view.section`,
+  `view.offset_map`, `quality.worst_places` (section 1.2);
+- tools: `clean.plane_cut`, `clean.isolate`, `align.auto`, `align.all`, `align.choose`,
+  `align.accept`, `align.reset`, `undo`, `history.jump`; the Change and Destructive gate classes
+  and one undo step per message; the fine-detail check inside wall pairs (prerequisite for 4.1).
+
+The real-scan demo (4.1 on `revo-shell-v1`) can show the loop reaching the marker-consistent pose
+and the 3.06 mm wall, not a truth-scored gain: the real scans have no independent pose truth.
 
 **Missing pieces, effort:** `align.compare` (S–M), `compare.results` (M), `view.render` lifted
 from `align_ply.rs` (M), `quality.worst_places` (M), hole pairing (S), `to_data` mesh metric (S),
@@ -424,6 +470,9 @@ command registry + job ids (L), gate + panel (M–L). This matches the design st
 - The policies are deterministic; a real model reads prose and renders, so both its ceiling and
   its failure modes differ. A model that ignores the fine-detail trap would also choose the
   `flat_vents` half-turn; the skill must name it.
+- The Plane Cut margin figures come from synthetic flats (±0.02 mm); the real S2 scan's band
+  (50 093 points between 0.2 and 0.5 mm above the cut, 90 % flat) is why the 0.2 mm choice does
+  not transfer. The 75 % guard was tuned on the same 43 passes it is scored on.
 - Synthetic scenes are exact but clean in ways real scans are not (calibration, colour, motion).
   The published Revo scans have **no independent pose truth**: the marker fit is the same evidence
   the agent uses, so it cannot also be the oracle (`merge-and-ai.md` §3 says the older "verified"
