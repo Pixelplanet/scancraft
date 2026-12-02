@@ -330,6 +330,9 @@ fn main() -> eframe::Result<()> {
             // Bundles a crash left open: one question (not in scripted runs).
             if script.is_none() {
                 app.check_leftovers();
+                // The installer's "Download the AI models on first start" task (the checkbox is
+                // the consent): its download starts now, with the dialog showing the notices.
+                app.start_installer_ai_download();
             }
             if let Some(path) = cli.project.clone() {
                 app.request_open(storage::OpenRequest::Path(path));

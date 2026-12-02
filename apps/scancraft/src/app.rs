@@ -658,6 +658,9 @@ pub struct ScanCraftApp {
     pub ai_engine: Arc<crate::ai_pack::SharedAiEngine>,
     pub ai_status: crate::ai_pack::AiPackStatus,
     pub ai_pack_modal: bool,
+    /// The running download was asked for by the installer's "on first start" checkbox, so the
+    /// dialog also says where it came from.
+    pub ai_startup_download: bool,
     pub live_ai: Arc<crate::worker::LiveAiState>,
     pub live_ai_status: Option<(f32, String)>,
     /// The undo snapshot of the running job, pushed when it succeeds.
@@ -846,6 +849,7 @@ impl ScanCraftApp {
             ai_engine,
             ai_status,
             ai_pack_modal: false,
+            ai_startup_download: false,
             live_ai,
             live_ai_status: None,
             pending_undo: None,
@@ -2875,13 +2879,13 @@ impl ScanCraftApp {
             return;
         }
         self.ai_engine.unload();
-        self.spawn_job("Downloading AI Pack", || match crate::ai_pack::download_pack() {
+        self.spawn_job(crate::ai_pack::DOWNLOAD_JOB_LABEL, || match crate::ai_pack::download_pack() {
             Ok(status) => JobResult::AiPackUpdated {
                 ok: status.ready,
                 message: if status.ready {
-                    format!("AI Pack verified and ready ({:.0} MB)", status.total_mb())
+                    format!("AI models verified and ready ({:.0} MB)", status.total_mb())
                 } else {
-                    "Downloaded files did not complete AI Pack verification".to_string()
+                    "Downloaded files did not complete the AI model checks".to_string()
                 },
                 status,
             },
@@ -2889,18 +2893,65 @@ impl ScanCraftApp {
         });
     }
 
+    /// The installer's "Download the AI models (about 380 MB) on first start" task: its checkbox
+    /// is the consent, so the download starts at the first start of the app, with the AI dialog
+    /// open (its purpose, the licence notices and the progress) and the status line saying so.
+    /// True when a download started.
+    pub fn start_installer_ai_download(&mut self) -> bool {
+        self.start_installer_ai_download_in(&crate::ai_pack::startup_download_dirs())
+    }
+
+    /// [`start_installer_ai_download`](Self::start_installer_ai_download) reading the request
+    /// from `dirs` (the tests use a folder of their own).
+    pub fn start_installer_ai_download_in(&mut self, dirs: &[std::path::PathBuf]) -> bool {
+        self.start_installer_ai_download_with(dirs, Self::download_ai_pack)
+    }
+
+    /// The request is answered, and its marker removed, only when a download actually starts or
+    /// when the models are installed already (an upgrade, or a second user of an all-users
+    /// install). A request that finds the app busy, capturing, or with the crash-recovery question
+    /// open stays for the next start. `start` is the real
+    /// [`download_ai_pack`](Self::download_ai_pack); the tests pass a stub so the plumbing is
+    /// checked without touching the network.
+    fn start_installer_ai_download_with(&mut self, dirs: &[std::path::PathBuf], start: impl FnOnce(&mut Self)) -> bool {
+        if crate::ai_pack::startup_download_request_in(dirs).is_none() {
+            return false;
+        }
+        // The crash-recovery question owns the screen first (it is behind the AI dialog's scrim
+        // otherwise); the marker stays, so the next start asks again.
+        if self.recovery.is_some() {
+            return false;
+        }
+        // The status was inspected when the app was built (and after every install job).
+        if self.ai_status.ready {
+            crate::ai_pack::clear_startup_download_request_in(dirs);
+            return false;
+        }
+        if self.busy.is_some() || self.capture != Capture::Idle {
+            return false;
+        }
+        self.ai_pack_modal = true;
+        start(self);
+        // The dialog says where the download came from; the marker goes away so it runs once.
+        self.ai_startup_download = self.busy.as_deref() == Some(crate::ai_pack::DOWNLOAD_JOB_LABEL);
+        if self.ai_startup_download {
+            crate::ai_pack::clear_startup_download_request_in(dirs);
+        }
+        self.ai_startup_download
+    }
+
     pub fn install_ai_pack_from(&mut self, folder: std::path::PathBuf) {
         if self.busy.is_some() {
             return;
         }
         self.ai_engine.unload();
-        self.spawn_job("Installing AI Pack", move || match crate::ai_pack::install_from_folder(&folder) {
+        self.spawn_job("Installing AI models", move || match crate::ai_pack::install_from_folder(&folder) {
             Ok(status) => JobResult::AiPackUpdated {
                 ok: status.ready,
                 message: if status.ready {
-                    format!("Installed & verified AI Pack ({:.0} MB)", status.total_mb())
+                    format!("AI models installed & verified ({:.0} MB)", status.total_mb())
                 } else {
-                    "Copied matching files; still waiting for remaining AI Pack files".to_string()
+                    "Copied matching files; still waiting for the remaining AI model files".to_string()
                 },
                 status,
             },
@@ -2913,10 +2964,10 @@ impl ScanCraftApp {
             return;
         }
         let engine = Arc::clone(&self.ai_engine);
-        self.spawn_job("Removing AI Pack", move || match crate::ai_pack::remove_pack(&engine) {
+        self.spawn_job("Removing AI models", move || match crate::ai_pack::remove_pack(&engine) {
             Ok(status) => JobResult::AiPackUpdated {
                 ok: true,
-                message: "Removed downloaded AI Pack files".to_string(),
+                message: "Removed the downloaded AI models".to_string(),
                 status,
             },
             Err(e) => JobResult::Failed(e),
@@ -2940,7 +2991,7 @@ impl ScanCraftApp {
             return None;
         }
         if !self.ai_status.ready {
-            return Some("Install the AI Pack first (AI Pack in top bar)");
+            return Some("Install the AI models first (AI Segment → Install AI Models…)");
         }
         let targets = self.clean_targets();
         let target = match targets.as_slice() {
@@ -2962,10 +3013,12 @@ impl ScanCraftApp {
         if self.ai_picking.is_some() {
             return true;
         }
+        if !self.ai_status.ready {
+            // The tool opens without picking: its card says what the models are for and offers
+            // Install AI Models… (which opens the consent dialog).
+            return true;
+        }
         if let Some(why) = self.ai_segment_blocked() {
-            if !self.ai_status.ready {
-                self.ai_pack_modal = true;
-            }
             self.say(Tone::Warning, why);
             return false;
         }
@@ -3566,6 +3619,7 @@ impl ScanCraftApp {
                 }
                 JobResult::AiPackUpdated { status, message, ok } => {
                     self.ai_status = status;
+                    self.ai_startup_download = false;
                     self.say(if ok { Tone::Success } else { Tone::Warning }, message);
                 }
                 JobResult::Merged { cloud, passes, message } => {
@@ -3629,6 +3683,7 @@ impl ScanCraftApp {
                     if self.save_all_queue.take().is_some() {
                         self.quit_confirmed = false;
                     }
+                    self.ai_startup_download = false;
                     self.say(Tone::Error, message)
                 }
             }
@@ -10177,5 +10232,243 @@ mod tests {
         app.open_tool(Tool::Crop);
         let long = card(&mut app, &ctx, 360.0);
         assert!(long.height() <= 360.5 && long.height() > 300.0, "a long card fills the window: {long:?}");
+    }
+    // ------------------------------------------------------------ AI models: entry points and the installer request
+
+    /// An AI Pack status of a computer where nothing is installed.
+    fn ai_not_installed() -> crate::ai_pack::AiPackStatus {
+        crate::ai_pack::inspect_pack_in(std::path::Path::new("/nonexistent/scancraft-ai/models"), std::path::Path::new("/nonexistent/scancraft-ai/runtime"), None)
+    }
+
+    #[test]
+    fn every_app_bar_element_takes_the_click_where_it_is_drawn() {
+        // The removed "AI Ready" pill shared its egui id with the scanner pill: a click on the
+        // scanner pill opened the AI dialog, and the spot of the AI pill acted like the scanner.
+        // Each element must do its own thing where it is drawn.
+        let mut app = app();
+        app.stage = Stage::Scan;
+        let ctx = egui::Context::default();
+        scancraft_ui::fonts::install(&ctx);
+        let width = 1440.0;
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 900.0));
+        let center = |x: f32| egui::pos2(x, scancraft_ui::kit::APP_BAR_HEIGHT / 2.0);
+        let click = |app: &mut ScanCraftApp, at: egui::Pos2| {
+            let run = |app: &mut ScanCraftApp, events: Vec<egui::Event>| {
+                let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+                let _ = ctx.run_ui(input, |ui| crate::ui_shell::app_bar(app, ui));
+            };
+            run(app, vec![]);
+            run(app, vec![egui::Event::PointerMoved(at), egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() }]);
+            run(app, vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }]);
+        };
+        // New Project, the fourth icon from the left.
+        click(&mut app, center(240.0));
+        assert_eq!(app.tabs.len(), 2, "New Project added a tab");
+        // The scanner pill, its right edge 10 pt from the window's.
+        click(&mut app, center(width - 20.0));
+        assert_eq!(app.stage, Stage::Connect, "the scanner pill opens Connect");
+        assert!(!app.ai_pack_modal, "and not the AI models dialog");
+        // Where the removed AI pill was drawn (its right edge 225 pt from the window's): nothing.
+        app.stage = Stage::Scan;
+        click(&mut app, center(width - 225.0));
+        assert_eq!(app.stage, Stage::Scan, "nothing there acts like the scanner pill");
+        assert!(!app.ai_pack_modal, "and nothing opens the AI models dialog");
+    }
+
+    #[test]
+    fn the_clean_ribbon_offers_the_ai_models_and_the_button_opens_the_install_card() {
+        // Without the models the AI Segment button was disabled, so the feature was not
+        // findable. It is always offered now; clicked without the models it opens its card,
+        // which says why and offers Install AI Models….
+        let mut app = app();
+        app.stage = Stage::Clean;
+        app.ai_status = ai_not_installed();
+        let ctx = egui::Context::default();
+        scancraft_ui::fonts::install(&ctx);
+        ctx.enable_accesskit();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 400.0));
+        let card = egui::Rect::from_min_size(egui::pos2(0.0, 40.0), egui::vec2(1240.0, 200.0));
+        let run = |app: &mut ScanCraftApp, events: Vec<egui::Event>| {
+            let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+            ctx.run_ui(input, |ui| crate::ui_shell::ribbon(app, ui, card))
+        };
+        let out = run(&mut app, vec![]);
+        let update = out.platform_output.accesskit_update.expect("AccessKit is on");
+        let labels: Vec<String> = update.nodes.iter().filter_map(|(_, n)| n.label().map(str::to_string)).collect();
+        let bounds = update
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some("AI Segment"))
+            .and_then(|(_, n)| n.bounds())
+            .unwrap_or_else(|| panic!("no enabled AI Segment button: {labels:?}"));
+        let at = egui::pos2(((bounds.x0 + bounds.x1) / 2.0) as f32, ((bounds.y0 + bounds.y1) / 2.0) as f32);
+        run(&mut app, vec![egui::Event::PointerMoved(at), egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() }]);
+        run(&mut app, vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }]);
+        assert_eq!(app.tool, Some(Tool::AiSegment), "AI Segment opens its card when the models are missing");
+        assert!(!app.ai_pack_modal, "the card offers the install; the dialog opens from there");
+    }
+
+    #[test]
+    fn the_ai_segment_card_says_what_the_models_are_for_and_offers_installing_them() {
+        let mut app = app();
+        app.ai_status = ai_not_installed();
+        let ctx = egui::Context::default();
+        scancraft_ui::fonts::install(&ctx);
+        ctx.enable_accesskit();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(340.0, 2000.0));
+        let run = |app: &mut ScanCraftApp, events: Vec<egui::Event>| {
+            let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+            ctx.run_ui(input, |ui| {
+                ui.set_width(300.0);
+                scancraft_ui::kit::scope(ui, |ui| crate::ui_ai::ai_segment_form(app, ui));
+            })
+        };
+        let out = run(&mut app, vec![]);
+        let mut texts = Vec::new();
+        for clipped in &out.shapes {
+            collect_shape_text(&clipped.shape, &mut texts);
+        }
+        let text = texts.join(" | ");
+        assert!(text.contains("Install AI Models…"), "the card offers the install: {text}");
+        assert!(text.contains("pick the object to keep with one click"), "and says what the models are for: {text}");
+        assert!(text.contains("about 380 MB"), "and what it costs to download: {text}");
+        let update = out.platform_output.accesskit_update.expect("AccessKit is on");
+        let bounds = update
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some("Install AI Models…"))
+            .and_then(|(_, n)| n.bounds())
+            .unwrap_or_else(|| panic!("no Install AI Models… button: {:?}", update.nodes.iter().filter_map(|(_, n)| n.label()).collect::<Vec<_>>()));
+        let at = egui::pos2(((bounds.x0 + bounds.x1) / 2.0) as f32, ((bounds.y0 + bounds.y1) / 2.0) as f32);
+        run(&mut app, vec![egui::Event::PointerMoved(at), egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() }]);
+        run(&mut app, vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }]);
+        assert!(app.ai_pack_modal, "Install AI Models… opens the consent dialog");
+    }
+
+    #[test]
+    fn the_scan_stages_live_ai_mask_offers_installing_the_models() {
+        // The experimental live AI mask on the Scan stage shows the same offer as the Clean tool.
+        // Its section folds by default, so the test opens it with a click first.
+        let mut app = app();
+        app.ai_status = ai_not_installed();
+        let ctx = egui::Context::default();
+        scancraft_ui::fonts::install(&ctx);
+        ctx.enable_accesskit();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(340.0, 900.0));
+        let run = |app: &mut ScanCraftApp, events: Vec<egui::Event>| {
+            let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+            ctx.run_ui(input, |ui| {
+                ui.set_width(300.0);
+                scancraft_ui::kit::scope(ui, |ui| crate::ui_ai::scan_live_ai_controls(app, ui));
+            })
+        };
+        let out = run(&mut app, vec![]);
+        let update = out.platform_output.accesskit_update.expect("AccessKit is on");
+        let bounds = update
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some("AI Mask (Experimental)"))
+            .and_then(|(_, n)| n.bounds())
+            .unwrap_or_else(|| panic!("no AI Mask section: {:?}", update.nodes.iter().filter_map(|(_, n)| n.label()).collect::<Vec<_>>()));
+        let at = egui::pos2(((bounds.x0 + bounds.x1) / 2.0) as f32, ((bounds.y0 + bounds.y1) / 2.0) as f32);
+        run(&mut app, vec![egui::Event::PointerMoved(at), egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() }]);
+        run(&mut app, vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }]);
+        let out = run(&mut app, vec![]);
+        let mut texts = Vec::new();
+        for clipped in &out.shapes {
+            collect_shape_text(&clipped.shape, &mut texts);
+        }
+        let text = texts.join(" | ");
+        assert!(text.contains("Install AI Models…"), "the section offers the install: {text}");
+        assert!(text.contains("pick the object to keep with one click"), "and says what the models are for: {text}");
+    }
+
+    /// The real download start without the network: it takes the job slot exactly as
+    /// `download_ai_pack` does, so the plumbing around it is what the test checks.
+    fn stub_ai_download(app: &mut ScanCraftApp) {
+        app.spawn_job(crate::ai_pack::DOWNLOAD_JOB_LABEL, || JobResult::Failed("test download".into()));
+    }
+
+    fn ai_ready() -> crate::ai_pack::AiPackStatus {
+        let mut status = ai_not_installed();
+        status.ready = true;
+        status.models_ready = true;
+        status.runtime_ready = true;
+        status
+    }
+
+    #[test]
+    fn the_installers_first_start_request_starts_the_ai_download_and_is_taken_once() {
+        let mut app = app();
+        app.ai_status = ai_not_installed();
+        let root = std::env::temp_dir().join(format!("scancraft-ai-start-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let dirs = vec![root.clone()];
+        let marker = root.join(crate::ai_pack::STARTUP_DOWNLOAD_MARKER);
+        assert!(!app.start_installer_ai_download_with(&dirs, stub_ai_download), "no request, no download");
+        assert!(app.busy.is_none());
+        assert!(!app.ai_pack_modal);
+        std::fs::write(&marker, b"").unwrap();
+        assert!(app.start_installer_ai_download_with(&dirs, stub_ai_download), "the installer's request starts the download");
+        assert_eq!(app.busy.as_deref(), Some(crate::ai_pack::DOWNLOAD_JOB_LABEL));
+        assert!(app.ai_startup_download, "the dialog says where the download came from");
+        assert!(app.ai_pack_modal, "the dialog shows the licence notices and the progress");
+        assert!(!marker.exists(), "the request is answered once");
+        app.busy = None;
+        app.ai_pack_modal = false;
+        assert!(!app.start_installer_ai_download_with(&dirs, stub_ai_download), "a second start starts nothing");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_installer_ai_request_that_cannot_start_is_kept_for_the_next_start() {
+        let mut app = app();
+        app.ai_status = ai_not_installed();
+        let root = std::env::temp_dir().join(format!("scancraft-ai-keep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let dirs = vec![root.clone()];
+        let marker = root.join(crate::ai_pack::STARTUP_DOWNLOAD_MARKER);
+        std::fs::write(&marker, b"").unwrap();
+
+        app.busy = Some("Working".to_string());
+        assert!(!app.start_installer_ai_download_with(&dirs, stub_ai_download), "busy: not now");
+        assert!(marker.exists(), "a busy app keeps the request for the next start");
+
+        app.busy = None;
+        app.capture = Capture::Running;
+        assert!(!app.start_installer_ai_download_with(&dirs, stub_ai_download), "capturing: not now");
+        assert!(marker.exists(), "a running capture keeps the request");
+
+        app.capture = Capture::Idle;
+        app.recovery = Some(Vec::new());
+        assert!(!app.start_installer_ai_download_with(&dirs, stub_ai_download), "the recovery question comes first");
+        assert!(marker.exists(), "the crash-recovery question keeps the request");
+
+        app.recovery = None;
+        assert!(app.start_installer_ai_download_with(&dirs, stub_ai_download), "once free, it starts");
+        assert!(app.ai_startup_download);
+        assert!(!marker.exists(), "and answers the request");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_installer_ai_request_with_the_models_installed_is_answered_without_a_download() {
+        // An upgrade, or a second user of an all-users install: nothing to download, and no
+        // dialog either. The marker goes away so it is not asked again.
+        let mut app = app();
+        app.ai_status = ai_ready();
+        let root = std::env::temp_dir().join(format!("scancraft-ai-ready-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let dirs = vec![root.clone()];
+        let marker = root.join(crate::ai_pack::STARTUP_DOWNLOAD_MARKER);
+        std::fs::write(&marker, b"").unwrap();
+        assert!(!app.start_installer_ai_download_with(&dirs, stub_ai_download));
+        assert!(app.busy.is_none(), "no download when the models are installed already");
+        assert!(!app.ai_pack_modal, "and no dialog");
+        assert!(!marker.exists(), "the request is answered");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
