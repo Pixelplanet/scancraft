@@ -324,3 +324,25 @@ pub fn confirm_modal(ctx: &egui::Context, id: egui::Id, icon: &str, title: &str,
     }
     choice
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_status_item_takes_the_width_its_measurement_reports() {
+        // The status bar lays the message out in the room `status_item_width` leaves; the two
+        // must agree with what `status_item` actually draws.
+        let ctx = egui::Context::default();
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let painter = ui.painter();
+            let bar = Rect::from_min_max(pos2(0.0, 0.0), pos2(400.0, 24.0));
+            for (dot, rule) in [(false, false), (false, true), (true, true)] {
+                let right = 390.0;
+                let left = status_item(painter, bar, right, dot.then_some(Color32::RED), "Distance 250 mm", Color32::WHITE, rule);
+                let measured = status_item_width(painter, dot, "Distance 250 mm", rule);
+                assert!((right - left - measured).abs() < 0.01, "dot {dot}, rule {rule}: drawn {} vs measured {measured}", right - left);
+            }
+        });
+    }
+}
