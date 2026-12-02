@@ -38,6 +38,10 @@ pub struct SurgeryConfig {
     pub measured_mm: f32,
     /// Stop after this many ball cuts (kept or refused).
     pub max_attempts: usize,
+    /// Components of at most this many triangles left by a cut are dropped like
+    /// `topo::filter_components` drops fragments; a cut that leaves a bigger second component is
+    /// refused.
+    pub max_fragment_triangles: usize,
     /// Stop when the total genus is at most this.
     pub target_genus: i64,
     /// Detection rounds: after the first batch of cuts the surface is tested again.
@@ -53,6 +57,7 @@ impl Default for SurgeryConfig {
             max_measured_share: 0.35,
             measured_mm: 0.6,
             max_attempts: 40,
+            max_fragment_triangles: 1000,
             target_genus: 3,
             rounds: 2,
         }
@@ -72,6 +77,8 @@ pub struct SurgeryReport {
     pub genus_after: i64,
     pub removed_triangles: usize,
     pub capped_loops: usize,
+    /// Triangles of tiny components a kept cut freed and dropped.
+    pub dropped_fragments: usize,
     /// Share of measured surface among the vertices of the last kept cut.
     pub kept_measured_share: f32,
     /// Seconds spent.
@@ -227,6 +234,58 @@ fn compact(pos: &[Vec3], tris: &[[u32; 3]], alive: &[bool]) -> (Vec<Vec3>, Vec<[
         out_tris.push(nt);
     }
     (out_pos, out_tris)
+}
+
+/// Drops every component of the alive triangles with at most `max_fragment` triangles. Returns
+/// `None` when a second component is bigger than that (the cut separated a real piece), else the
+/// number of triangles dropped.
+fn drop_small_components(pos: &[Vec3], tris: &[[u32; 3]], alive: &mut [bool], max_fragment: usize) -> Option<usize> {
+    let nv = pos.len();
+    let mut parent: Vec<u32> = (0..nv as u32).collect();
+    fn find(p: &mut [u32], mut i: u32) -> u32 {
+        while p[i as usize] != i {
+            p[i as usize] = p[p[i as usize] as usize];
+            i = p[i as usize];
+        }
+        i
+    }
+    for (t, tri) in tris.iter().enumerate() {
+        if !alive[t] {
+            continue;
+        }
+        let (ra, rb) = (find(&mut parent, tri[0]), find(&mut parent, tri[1]));
+        if ra != rb {
+            parent[ra as usize] = rb;
+        }
+        let (ra, rc) = (find(&mut parent, tri[0]), find(&mut parent, tri[2]));
+        if ra != rc {
+            parent[ra as usize] = rc;
+        }
+    }
+    let mut count: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
+    for (t, tri) in tris.iter().enumerate() {
+        if alive[t] {
+            *count.entry(find(&mut parent, tri[0])).or_insert(0) += 1;
+        }
+    }
+    if count.len() <= 1 {
+        return Some(0);
+    }
+    let largest = count.values().copied().max().unwrap_or(0);
+    if count.values().any(|&c| c < largest && c > max_fragment) {
+        return None;
+    }
+    let mut dropped = 0usize;
+    for (t, tri) in tris.iter().enumerate() {
+        if alive[t] {
+            let root = find(&mut parent, tri[0]);
+            if count.get(&root).copied().unwrap_or(0) < largest {
+                alive[t] = false;
+                dropped += 1;
+            }
+        }
+    }
+    Some(dropped)
 }
 
 /// Triangles with all three vertices within `radius` of `p`: the local patch.
@@ -455,9 +514,28 @@ pub fn reduce_genus(pos: &mut Vec<Vec3>, tris: &mut Vec<[u32; 3]>, measured: &[V
                     alive = before_alive;
                     continue;
                 };
+                // Tiny pieces the cut freed are dropped, like `topo::filter_components` drops
+                // fragments; a cut that separates a real piece is refused.
+                let dropped_frags = match drop_small_components(pos, tris, &mut alive, cfg.max_fragment_triangles) {
+                    Some(n) => n,
+                    None => {
+                        if debug {
+                            eprintln!("  refused: the cut separated a component larger than {} triangles", cfg.max_fragment_triangles);
+                        }
+                        tris.truncate(before_tris);
+                        pos.truncate(before_pos);
+                        alive = before_alive;
+                        continue;
+                    }
+                };
                 let chi1 = local_chi(pos, tris, &alive, c, patch_r);
-                // χ = 2 − 2g, so a genus drop of one raises χ by two.
-                let dgenus = (chi0 - chi1) / 2;
+                // χ = 2 − 2g, so a genus drop of one raises χ by two. A dropped fragment may
+                // reach outside the local patch, so then the whole mesh is counted.
+                let dgenus = if dropped_frags > 0 {
+                    genus_fast(pos, tris, &alive) - rep.genus_after
+                } else {
+                    (chi0 - chi1) / 2
+                };
                 let g = rep.genus_after + dgenus;
                 let share = measured_share(pos, tris, &before_alive, &alive, c, r);
                 if debug {
@@ -485,6 +563,7 @@ pub fn reduce_genus(pos: &mut Vec<Vec3>, tris: &mut Vec<[u32; 3]>, measured: &[V
                 if ok {
                     rep.genus_after = g;
                     rep.kept += 1;
+                    rep.dropped_fragments += dropped_frags;
                     rep.capped_loops += capped;
                     rep.kept_measured_share = share;
                     rep.removed_triangles += (0..before_tris).filter(|&t| before_alive[t] && !alive[t]).count();
@@ -553,6 +632,7 @@ mod tests {
             measured_mm: 0.6,
             max_measured_share: 0.35,
             max_attempts: 40,
+            max_fragment_triangles: 1000,
             target_genus: 0,
             rounds: 1,
         };
@@ -578,6 +658,7 @@ mod tests {
             measured_mm: 0.6,
             max_measured_share: 0.35,
             max_attempts: 40,
+            max_fragment_triangles: 1000,
             target_genus: 0,
             rounds: 1,
         };
@@ -585,5 +666,52 @@ mod tests {
         let t = topology(&pos, &tris);
         assert_eq!(rep.kept, 0, "a measured handle was cut: {rep:?}");
         assert_eq!(t.genus_total(), 1, "{t:?}");
+    }
+}
+
+#[cfg(test)]
+mod fragment_tests {
+    use super::*;
+
+    fn tetra(offset: f32) -> (Vec<Vec3>, Vec<[u32; 3]>) {
+        let o = Vec3::splat(offset);
+        let pos = vec![o, o + Vec3::X, o + Vec3::Y, o + Vec3::Z];
+        let tris = vec![[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]];
+        (pos, tris)
+    }
+
+    fn octa(offset: f32) -> (Vec<Vec3>, Vec<[u32; 3]>) {
+        let o = Vec3::splat(offset);
+        let pos = vec![o + Vec3::X, o - Vec3::X, o + Vec3::Y, o - Vec3::Y, o + Vec3::Z, o - Vec3::Z];
+        let tris = vec![[0, 2, 4], [2, 1, 4], [1, 3, 4], [3, 0, 4], [2, 0, 5], [1, 2, 5], [3, 1, 5], [0, 3, 5]];
+        (pos, tris)
+    }
+
+    /// A 4-triangle tetrahedron plus an 8-triangle octahedron far away: two components of 4 and
+    /// 8 triangles.
+    fn two_components() -> (Vec<Vec3>, Vec<[u32; 3]>) {
+        let (mut pos, mut tris) = tetra(0.0);
+        let (p2, t2) = octa(10.0);
+        let base = pos.len() as u32;
+        pos.extend(p2);
+        tris.extend(t2.iter().map(|t| [t[0] + base, t[1] + base, t[2] + base]));
+        (pos, tris)
+    }
+
+    #[test]
+    fn tiny_components_are_dropped_and_a_real_piece_is_refused() {
+        let (pos, tris) = two_components();
+        // The 4-triangle piece is bigger than the limit: refused, not silently dropped.
+        let mut alive = vec![true; tris.len()];
+        assert_eq!(drop_small_components(&pos, &tris, &mut alive, 2), None);
+        // Allowed: the small piece is dropped, the octahedron stays.
+        let mut alive = vec![true; tris.len()];
+        assert_eq!(drop_small_components(&pos, &tris, &mut alive, 5), Some(4));
+        assert!(alive[..4].iter().all(|a| !*a), "the tetrahedron should be gone");
+        assert!(alive[4..].iter().all(|a| *a), "the octahedron should stay");
+        // One component: nothing to drop.
+        let (p1, t1) = octa(0.0);
+        let mut a1 = vec![true; t1.len()];
+        assert_eq!(drop_small_components(&p1, &t1, &mut a1, 5), Some(0));
     }
 }
