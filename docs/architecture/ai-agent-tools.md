@@ -257,7 +257,7 @@ $CARGO_TARGET_DIR/release/examples/agent_sweep plane-cut-real $HOME/eval/agent-p
 ### 4.1 Align an ambiguous two-face plate — measured, a wall-only judge fails
 
 **User's goal:** "I scanned a 3 mm plate from both faces; put the two passes together." Align Pass
-today picks the result that ranks best. Across the 9 pass alignments of the 6 multi-pass synthetic
+today picks the result that ranks best. Across the 9 pass alignments of the 8 multi-pass synthetic
 scenes, the default is wrong (a half turn) on 6: `box_edges`, `flat_vents`, `perforated_grille`,
 `plate_screws_bosses_ribs` and both passes of `shell_three_pass`; it is right on
 `flat_two_pass_offset`, `flat_two_pass_tilt` and `shell_two_pass`. Overlap dominates the ranking,
@@ -305,9 +305,11 @@ two sides whose opposite faces are 30 mm apart, outside the shell range; the tru
 list but nothing in the tool output separates it. `shell_three_pass` proposes a true pose only
 off the shell geometry and every candidate looks like a wall.
 
-**Where it picked worse than the default:** `flat_vents` — a stopping rule that trusts wall
-pairing alone is not safe; it needs the fine-detail check too. This is exactly what a model
-looking at `view.render` could catch, and what the benchmark task should test.
+**Where it picked worse than the default:** `flat_vents` and both flat two-pass scenes — a
+stopping rule that trusts wall pairing alone is not safe; it needs the fine-detail check too, and
+the false positives are the more serious half of the result (a loop that turns correct poses into
+180° flips). This is exactly what a model looking at `view.render` could catch, and what the
+benchmark task should test.
 
 ### 4.2 Make Solid's cell size — measured, no gain on three scenes
 
