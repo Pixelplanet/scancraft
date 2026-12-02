@@ -17,15 +17,21 @@
 //!    mostly *unmeasured* (the solve's own invention), so a real bore that the scanner saw stays
 //!    open.
 //!
+//! A handle longer than the first patch ball (a tunnel along a rim) never shows its genus inside
+//! it, so later rounds re-detect with `wide_patch_radius_mm` (8 mm, the first round 4.5 mm). Each
+//! round ranks its candidate clusters by the share of mesh vertices around them that lies on
+//! measured surface before any ball is cut: with the wide patch the hopeless boss sites are found
+//! first otherwise and eat the attempt budget before the rim slits are reached.
+//!
 //! Costs and limits: every attempt clones the `alive` flags and scans all triangles
 //! (`cut_and_cap`, `boundary_edges`, `local_chi`, `measured_share`, `compact` + `topo::analyze`),
-//! so a run costs up to `max_attempts × cut_radii` mesh passes (13.9 s on the real input). That is
-//! acceptable while the surgery is off by default; before it runs in the app, restrict these
-//! passes to the triangles near the cut centre (the grid `handle_centres` already builds). The
-//! caps are a centroid fan: on a strongly non-planar or concave loop the fan can self-intersect,
-//! which the topological checks (watertight, manifold, one component) do not see. The finish and
-//! repair stages smoothed it over on the inputs measured so far; a real loop triangulation or the
-//! `holes` filler is the fix if it ever shows.
+//! so a run costs up to `max_attempts × cut_radii` mesh passes (33 s on the real input for genus
+//! 10 -> 3). That is acceptable while the surgery is off by default; restricting these passes to
+//! the triangles near the cut centre (the grid `handle_centres` already builds) is the next
+//! speed-up if the default ever turns on. The caps are a centroid fan: on a strongly non-planar or
+//! concave loop the fan can self-intersect, which the topological checks (watertight, manifold,
+//! one component) do not see. The finish and repair stages smoothed it over on the inputs
+//! measured so far; a real loop triangulation or the `holes` filler is the fix if it ever shows.
 
 use super::grid::PointGrid;
 use super::topo;
@@ -37,6 +43,9 @@ use std::collections::{HashMap, HashSet};
 pub struct SurgeryConfig {
     /// Radius of the local-genus test (mm); a handle has to fit inside the ball.
     pub patch_radius_mm: f32,
+    /// Radius of the local-genus test in every round after the first (mm). A handle longer than
+    /// the first ball only shows its genus in a wider one; 0 keeps `patch_radius_mm`.
+    pub wide_patch_radius_mm: f32,
     /// Test every `stride`-th vertex.
     pub stride: usize,
     /// Radii of the cut ball tried at a handle, in order (mm).
@@ -62,11 +71,12 @@ impl Default for SurgeryConfig {
     fn default() -> Self {
         Self {
             patch_radius_mm: 4.5,
+            wide_patch_radius_mm: 8.0,
             stride: 120,
             cut_radii_mm: vec![4.0, 5.0, 6.0, 8.0],
             max_measured_share: 0.35,
             measured_mm: 0.6,
-            max_attempts: 40,
+            max_attempts: 120,
             max_fragment_triangles: 1000,
             target_genus: 3,
             rounds: 2,
@@ -83,6 +93,16 @@ pub struct SurgeryReport {
     pub clusters: usize,
     pub attempts: usize,
     pub kept: usize,
+    /// Refusals by the check that refused: the cut does not lower the genus, removes too much
+    /// measured surface, separates a component or breaks watertightness/manifoldness.
+    pub refused_genus: usize,
+    pub refused_share: usize,
+    pub refused_component: usize,
+    pub refused_topology: usize,
+    /// The cuts kept: centre and ball radius (mm).
+    pub cuts: Vec<(Vec3, f32)>,
+    /// Every ball cut tried (centre, radius), kept or refused, in the order tried.
+    pub attempted: Vec<(Vec3, f32)>,
     pub genus_before: i64,
     pub genus_after: i64,
     pub removed_triangles: usize,
@@ -111,7 +131,11 @@ fn boundary_edges(tris: &[[u32; 3]], alive: &[bool]) -> Vec<(u32, u32)> {
             e.2 = b;
         }
     }
-    count.into_values().filter(|e| e.0 == 1).map(|e| (e.1, e.2)).collect()
+    // Sorted so the caps (and with them the triangle order of the result) do not depend on the
+    // hash map's iteration order: the same input gives the same solid on every run.
+    let mut out: Vec<(u32, u32)> = count.into_values().filter(|e| e.0 == 1).map(|e| (e.1, e.2)).collect();
+    out.sort_unstable();
+    out
 }
 
 /// Chains directed boundary edges into closed loops. `None` when a vertex has two outgoing edges
@@ -402,9 +426,10 @@ fn handle_centres(pos: &[Vec3], tris: &[[u32; 3]], alive: &[bool], cfg: &Surgery
     (n, seeds)
 }
 
-/// One cut-and-cap attempt: remove the triangles inside the ball, cap every boundary loop.
-/// Returns the number of cap triangles, or `None` when the result is not a clean cut.
-fn cut_and_cap(pos: &mut Vec<Vec3>, tris: &mut Vec<[u32; 3]>, alive: &mut Vec<bool>, centre: Vec3, radius: f32) -> Option<usize> {
+/// One cut-and-cap attempt: remove the triangles inside the ball, cap every boundary loop with a
+/// fan. Returns the cap triangles and the boundary loops (vertex indices, before the cap centre
+/// vertex was added), or `None` when the result is not a clean cut.
+fn cut_and_cap(pos: &mut Vec<Vec3>, tris: &mut Vec<[u32; 3]>, alive: &mut Vec<bool>, centre: Vec3, radius: f32) -> Option<(usize, Vec<Vec<u32>>)> {
     let r2 = radius * radius;
     for (t, tri) in tris.iter().enumerate() {
         if !alive[t] {
@@ -419,7 +444,14 @@ fn cut_and_cap(pos: &mut Vec<Vec3>, tris: &mut Vec<[u32; 3]>, alive: &mut Vec<bo
     if edges.is_empty() {
         return None;
     }
-    let loops = boundary_loops(&edges)?;
+    let mut loops = boundary_loops(&edges)?;
+    // Canonical start per loop and a fixed loop order: same reason as `boundary_edges`.
+    for l in loops.iter_mut() {
+        if let Some((k, _)) = l.iter().enumerate().min_by_key(|(_, v)| **v) {
+            l.rotate_left(k);
+        }
+    }
+    loops.sort_unstable();
     let mut capped = 0usize;
     for l in &loops {
         if l.len() < 3 {
@@ -436,7 +468,7 @@ fn cut_and_cap(pos: &mut Vec<Vec3>, tris: &mut Vec<[u32; 3]>, alive: &mut Vec<bo
             capped += 1;
         }
     }
-    Some(capped)
+    Some((capped, loops))
 }
 
 /// Removes small handles from `pos`/`tris` in place. `measured`: positions of the measured scan
@@ -493,11 +525,16 @@ pub fn reduce_genus(pos: &mut Vec<Vec3>, tris: &mut Vec<[u32; 3]>, measured: &[V
     };
 
     let mut kept_centres: Vec<Vec3> = Vec::new();
-    for _round in 0..cfg.rounds.max(1) {
+    let widest = cfg.cut_radii_mm.iter().copied().fold(0.0f32, f32::max).max(1.0);
+    for round in 0..cfg.rounds.max(1) {
         if rep.genus_after <= cfg.target_genus || rep.attempts >= cfg.max_attempts {
             break;
         }
-        let (n_seeds, seeds) = handle_centres(pos, tris, &alive, cfg);
+        // The first round uses the narrow patch; later rounds a wider one, so a handle longer
+        // than the first ball (a tunnel along a rim) still shows its genus.
+        let patch = if round == 0 || cfg.wide_patch_radius_mm <= 0.0 { cfg.patch_radius_mm } else { cfg.wide_patch_radius_mm };
+        let rcfg = SurgeryConfig { patch_radius_mm: patch, ..cfg.clone() };
+        let (n_seeds, seeds) = handle_centres(pos, tris, &alive, &rcfg);
         rep.handle_seeds += n_seeds;
         // A cut centre on the surface itself (a handle seed): averaging a ring of seeds would put
         // the centre in the hole. Seeds of one handle are kept ~2.5 mm apart.
@@ -507,6 +544,38 @@ pub fn reduce_genus(pos: &mut Vec<Vec3>, tris: &mut Vec<[u32; 3]>, measured: &[V
                 centres.push(p);
             }
         }
+        // A cheap ranking before the expensive attempts: the share of the mesh vertices around the
+        // centre that lies on measured surface, for the radius that removes fewest. Clusters that
+        // certainly fail the measured-share guard therefore go last instead of eating the attempt
+        // budget first (with a wide patch the hopeless boss sites are otherwise found before the
+        // rim slits).
+        let vgrid = PointGrid::new(pos, widest);
+        let approx_share = |pos: &[Vec3], c: Vec3, r: f32| -> f32 {
+            let mut n = 0usize;
+            vgrid.for_each_within(pos, c, r, |_, _| n += 1);
+            if n == 0 || measured.is_empty() {
+                return if measured.is_empty() { 0.0 } else { 1.0 };
+            }
+            let mut m = 0usize;
+            vgrid.for_each_within(pos, c, r, |i, _| {
+                let mut near = false;
+                mg.for_each_within(measured, pos[i as usize], cfg.measured_mm, |_, _| near = true);
+                if near {
+                    m += 1;
+                }
+            });
+            m as f32 / n as f32
+        };
+        let mut scored: Vec<(f32, Vec3)> = centres
+            .into_iter()
+            .map(|c| (cfg.cut_radii_mm.iter().map(|&r| approx_share(pos, c, r)).fold(1.0f32, f32::min), c))
+            .collect();
+        scored.sort_by(|a, b| a.0.total_cmp(&b.0));
+        if debug && !scored.is_empty() {
+            let s: Vec<String> = scored.iter().take(8).map(|(s, c)| format!("({:.1},{:.1},{:.1}) {s:.2}", c.x, c.y, c.z)).collect();
+            eprintln!("round {round} patch {patch} mm: {} clusters, best {:?}", scored.len(), s);
+        }
+        let centres: Vec<Vec3> = scored.into_iter().map(|(_, c)| c).collect();
         rep.clusters += centres.len();
         for c in centres {
             if rep.attempts >= cfg.max_attempts || rep.genus_after <= cfg.target_genus {
@@ -520,12 +589,13 @@ pub fn reduce_genus(pos: &mut Vec<Vec3>, tris: &mut Vec<[u32; 3]>, measured: &[V
                     break;
                 }
                 rep.attempts += 1;
+                rep.attempted.push((c, r));
                 let patch_r = r + 2.0;
                 let chi0 = local_chi(pos, tris, &alive, c, patch_r);
                 let before_tris = tris.len();
                 let before_pos = pos.len();
                 let before_alive = alive.clone();
-                let Some(capped) = cut_and_cap(pos, tris, &mut alive, c, r) else {
+                let Some((capped, loops)) = cut_and_cap(pos, tris, &mut alive, c, r) else {
                     tris.truncate(before_tris);
                     pos.truncate(before_pos);
                     alive = before_alive;
@@ -536,8 +606,9 @@ pub fn reduce_genus(pos: &mut Vec<Vec3>, tris: &mut Vec<[u32; 3]>, measured: &[V
                 let dropped_frags = match drop_small_components(pos, tris, &mut alive, cfg.max_fragment_triangles) {
                     Some(n) => n,
                     None => {
+                        rep.refused_component += 1;
                         if debug {
-                            eprintln!("  refused: the cut separated a component larger than {} triangles", cfg.max_fragment_triangles);
+                            eprintln!("cut at ({:.1},{:.1},{:.1}) r {r}: refused: the cut separated a component larger than {} triangles", c.x, c.y, c.z, cfg.max_fragment_triangles);
                         }
                         tris.truncate(before_tris);
                         pos.truncate(before_pos);
@@ -555,24 +626,54 @@ pub fn reduce_genus(pos: &mut Vec<Vec3>, tris: &mut Vec<[u32; 3]>, measured: &[V
                 };
                 let g = rep.genus_after + dgenus;
                 let share = measured_share(pos, tris, &before_alive, &alive, c, r);
+                // Share of the cut's own seam (the boundary loops the caps close) that lies on
+                // measured surface. A real bore's mouth is measured right up to the seam; an
+                // invented tunnel mouth is completed surface, so this is the sharper
+                // discriminator; it is reported for tuning.
+                let (mut ln, mut lm) = (0usize, 0usize);
+                for l in &loops {
+                    for &v in l {
+                        ln += 1;
+                        if !measured.is_empty() {
+                            let mut near = false;
+                            mg.for_each_within(measured, pos[v as usize], cfg.measured_mm, |_, _| near = true);
+                            if near {
+                                lm += 1;
+                            }
+                        }
+                    }
+                }
+                let loop_share = if ln == 0 { 1.0 } else { lm as f32 / ln as f32 };
                 if debug {
-                    eprintln!("cut at ({:.1},{:.1},{:.1}) r {r}: genus {} -> {g} (dchi {}), measured share {share:.2}", c.x, c.y, c.z, rep.genus_after, chi1 - chi0);
+                    eprintln!(
+                        "cut at ({:.1},{:.1},{:.1}) r {r}: genus {} -> {g} (dchi {}), measured share {share:.2}, seam {loop_share:.2} ({} loops)",
+                        c.x,
+                        c.y,
+                        c.z,
+                        rep.genus_after,
+                        chi1 - chi0,
+                        loops.len()
+                    );
                 }
                 let mut why = String::new();
-                let ok = if dgenus < 0 && share <= cfg.max_measured_share {
+                let ok = if dgenus >= 0 {
+                    rep.refused_genus += 1;
+                    why = format!("genus change {dgenus}");
+                    false
+                } else if share > cfg.max_measured_share {
+                    rep.refused_share += 1;
+                    why = format!("measured share {share:.2} > {:.2}", cfg.max_measured_share);
+                    false
+                } else {
                     let (cp, ct) = compact(pos, tris, &alive);
                     let t = topo::analyze(&cp, &ct);
                     let good = t.watertight && t.manifold && t.components.len() == 1;
-                    if !good && debug {
+                    if !good {
+                        rep.refused_topology += 1;
                         let sizes: Vec<usize> = t.components.iter().map(|c| c.triangles).collect();
                         why = format!("topology: watertight {} manifold {} components {:?}", t.watertight, t.manifold, sizes);
                     }
                     good
-                } else {
-                    if debug {
-                        why = format!("genus change {dgenus}");
-                    }
-                    false
                 };
                 if debug && !why.is_empty() {
                     eprintln!("  refused: {why}");
@@ -584,6 +685,7 @@ pub fn reduce_genus(pos: &mut Vec<Vec3>, tris: &mut Vec<[u32; 3]>, measured: &[V
                     rep.capped_loops += capped;
                     rep.kept_measured_share = share;
                     rep.removed_triangles += (0..before_tris).filter(|&t| before_alive[t] && !alive[t]).count();
+                    rep.cuts.push((c, r));
                     kept_centres.push(c);
                     break;
                 }
@@ -644,6 +746,7 @@ mod tests {
         assert_eq!(t0.genus_total(), 1);
         let cfg = SurgeryConfig {
             patch_radius_mm: 5.5,
+            wide_patch_radius_mm: 0.0,
             stride: 10,
             cut_radii_mm: vec![3.5],
             measured_mm: 0.6,
@@ -671,6 +774,7 @@ mod tests {
         let measured = pos.clone();
         let cfg = SurgeryConfig {
             patch_radius_mm: 5.5,
+            wide_patch_radius_mm: 0.0,
             stride: 10,
             cut_radii_mm: vec![3.5],
             measured_mm: 0.6,
@@ -701,6 +805,77 @@ mod tests {
     }
 
     #[test]
+    fn a_wide_patch_finds_a_handle_the_narrow_one_misses() {
+        // Ring radius 3.5 mm: its hole (7 mm across) is longer than the 4.5 mm patch ball at any
+        // seed, so the narrow detector never sees the genus; the 8 mm patch of the second round
+        // does, and the cut closes the ring. No measured samples are passed, so `measured_share`
+        // is 0.0 and the share guard passes; the guard is lifted to 1.0 as well, so this measures
+        // the detector, not the guard (the ranking is a no-op here too).
+        let (mut pos, mut tris) = torus(3.5, 0.6, 96, 24);
+        let cfg = SurgeryConfig {
+            patch_radius_mm: 4.5,
+            wide_patch_radius_mm: 8.0,
+            stride: 10,
+            cut_radii_mm: vec![3.5, 4.0, 5.0, 6.0, 8.0],
+            max_measured_share: 1.0,
+            measured_mm: 0.6,
+            max_attempts: 120,
+            target_genus: 0,
+            rounds: 2,
+            ..SurgeryConfig::default()
+        };
+        // The narrow round alone finds nothing (the old behaviour: stride 10, patch 4.5).
+        let narrow = SurgeryConfig { rounds: 1, ..cfg.clone() };
+        let (mut p1, mut t1) = torus(3.5, 0.6, 96, 24);
+        let rep1 = reduce_genus(&mut p1, &mut t1, &[], &narrow);
+        assert_eq!(rep1.handle_seeds, 0, "the narrow patch saw a handle: {rep1:?}");
+        assert_eq!(topology(&p1, &t1).genus_total(), 1);
+        // The second round's wide patch finds it and cuts it.
+        let rep = reduce_genus(&mut pos, &mut tris, &[], &cfg);
+        let t = topology(&pos, &tris);
+        eprintln!("surgery with a wide patch on a 3.5 mm ring: {rep:?}, topology {t:?}");
+        assert!(rep.handle_seeds > 0, "the wide patch saw no handle: {rep:?}");
+        assert!(rep.kept >= 1, "no cut was kept: {rep:?}");
+        assert_eq!(t.genus_total(), 0, "{t:?}");
+        assert!(t.watertight && t.manifold, "{t:?}");
+        assert_eq!(t.components.len(), 1);
+    }
+
+    #[test]
+    fn clusters_most_likely_to_be_innocent_are_tried_first() {
+        // Two handles in one mesh: one ring's every vertex is measured surface, the other ring
+        // lies in empty space. With a budget for one attempt only, that attempt must be on the
+        // unmeasured ring: the ranking is what keeps a real-opening cluster (or a hopeless boss
+        // site, in the real scans) from using the attempt budget up before the artefact tunnels
+        // are reached. Vertex order puts the measured ring first, so without the ranking the
+        // first attempt would be there.
+        let (mut pa, mut ta) = torus(2.5, 0.6, 80, 24);
+        let (pb, tb) = torus(2.5, 0.6, 80, 24);
+        let base = pa.len() as u32;
+        pa.extend(pb.iter().map(|p| *p + Vec3::new(20.0, 0.0, 0.0)));
+        ta.extend(tb.iter().map(|t| [t[0] + base, t[1] + base, t[2] + base]));
+        // The first ring (x around 0) is measured, the second (x around 20) is not.
+        let measured: Vec<Vec3> = pa[..base as usize].to_vec();
+        let cfg = SurgeryConfig {
+            patch_radius_mm: 5.5,
+            wide_patch_radius_mm: 0.0,
+            stride: 10,
+            cut_radii_mm: vec![3.5],
+            max_measured_share: 0.35,
+            measured_mm: 0.6,
+            max_attempts: 1,
+            target_genus: 0,
+            rounds: 1,
+            ..SurgeryConfig::default()
+        };
+        let rep = reduce_genus(&mut pa, &mut ta, &measured, &cfg);
+        assert_eq!(rep.attempts, 1, "{rep:?}");
+        assert!(rep.attempted[0].0.x > 10.0, "the one attempt must be on the unmeasured ring: {rep:?}");
+        assert!(rep.cuts.iter().all(|(c, _)| c.x > 10.0), "nothing was cut on the measured ring: {rep:?}");
+        assert_eq!(rep.refused_share, 0, "the measured ring was never put to the guard: {rep:?}");
+    }
+
+    #[test]
     fn a_zero_stride_and_patch_radius_are_clamped() {
         // `stride` used to go straight into `step_by` (panic on 0) and `patch_radius_mm` into a
         // reciprocal (`inf`): bad environment values such as `SURGERY_STRIDE=0` took Make Solid
@@ -708,6 +883,7 @@ mod tests {
         let (mut pos, mut tris) = torus(2.5, 0.6, 40, 12);
         let cfg = SurgeryConfig {
             patch_radius_mm: 0.0,
+            wide_patch_radius_mm: 0.0,
             stride: 0,
             cut_radii_mm: vec![3.5],
             target_genus: 0,

@@ -318,6 +318,7 @@ fn main() {
     if env_b("SURGERY", false) {
         let mut sc = SurgeryConfig::default();
         set(&mut sc.patch_radius_mm, "SURGERY_PATCH");
+        set(&mut sc.wide_patch_radius_mm, "SURGERY_WIDE_PATCH");
         set(&mut sc.max_measured_share, "SURGERY_SHARE");
         set(&mut sc.measured_mm, "SURGERY_MEASURED");
         seti(&mut sc.stride, "SURGERY_STRIDE");

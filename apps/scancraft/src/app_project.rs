@@ -1421,6 +1421,7 @@ impl ScanCraftApp {
             "solid_keep_open": self.solid_keep.iter().map(|k| serde_json::json!({
                 "centre": k.centre, "normal": k.normal, "radius_mm": k.radius_mm
             })).collect::<Vec<_>>(),
+            "solid_close_tunnels": s.solid_close_tunnels,
             "decimate_ratio": s.decimate_ratio,
             "history": self.history_log(),
         })
