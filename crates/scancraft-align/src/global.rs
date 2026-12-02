@@ -12,6 +12,7 @@ use scancraft_slam::point_to_plane::{align, PlaneTarget};
 
 use crate::cloud::{downsample, downsample_to, extent, Index, Rng};
 use crate::features::{correspondences, fpfh};
+use crate::outline::{outline_match, OutlineConfig, OutlineMatch};
 use crate::quality::{dominant_direction, evaluate_sampled, fine_match_both, FineMatch, QualityConfig};
 use crate::symmetry::{alternates, Symmetry};
 use crate::{rigid, Agreement, AlignError, Alignment, Oriented, PassCloud, Quality, Verdict};
@@ -172,6 +173,11 @@ pub struct Candidate {
     pub reverse_fine_grazing: FineMatch,
     /// Proposed as a symmetric alternative of the best result instead of found by features.
     pub symmetry: Option<Symmetry>,
+    /// How the moved pass's through-openings line up with the target's
+    /// ([`crate::outline::outline_match`]); `None` unless the pair is two faces of a thin wall
+    /// (some result pairs them as a 1-6 mm wall over a good part of the pass), where a placement
+    /// can fold one measured face onto the other and miss the holes and slots both faces show.
+    pub outline: Option<OutlineMatch>,
 }
 
 impl Candidate {
@@ -305,6 +311,46 @@ pub fn rival_ratio(best: &Candidate, c: &Candidate) -> f32 {
     plain.max((c.score_grazing() / best.score_grazing().max(1e-6)).min(1.0))
 }
 
+/// Of the results `candidates` (already ranked), the index of a placement that shows the wall
+/// the pair really is seen through and keeps its through-openings agreeing much better than the
+/// current best, which folds one measured face through the wall onto the other. `None` when the
+/// best already shows the wall, or when no wall placement disagrees with the openings less.
+///
+/// The comparison is relative on purpose: a scan has its own one-sided gaps (an uncovered patch,
+/// a shadow round a sticker) that no placement can remove, so the test is that the fold leaves
+/// markedly more unmatched opening area than a placement that places the passes on either side of
+/// the wall, at a plausible score.
+fn better_through_wall(candidates: &[Candidate]) -> Option<usize> {
+    let best = candidates.first()?;
+    // The best already places the passes on either side of the wall: nothing to correct.
+    if best.alignment.quality.wall().is_some() {
+        return None;
+    }
+    let best_mm2 = best.outline?.unmatched_mm2;
+    if best_mm2 < 6.0 {
+        return None;
+    }
+    candidates
+        .iter()
+        .enumerate()
+        .skip(1)
+        .filter(|(_, c)| c.alignment.quality.wall().is_some() && c.verdict() != Verdict::Poor)
+        .filter(|(_, c)| c.score() >= 0.05 * best.score().max(1e-6))
+        .filter(|(_, c)| {
+            c.outline.is_some_and(|o| {
+                o.matched >= 1
+                    && o.target_openings + o.source_openings >= 2
+                    && o.unmatched_mm2 * 1.2 + 1.0 <= best_mm2
+                    && o.unmatched_mm2 + 8.0 <= best_mm2
+            })
+        })
+        .min_by(|(_, a), (_, b)| {
+            let (oa, ob) = (a.outline.unwrap(), b.outline.unwrap());
+            oa.unmatched_mm2.total_cmp(&ob.unmatched_mm2).then(b.score().total_cmp(&a.score()))
+        })
+        .map(|(i, _)| i)
+}
+
 /// [`align_global`] for every feature grid of `config` in both directions (in parallel), every
 /// result scored on one shared fine grid both ways and ranked; reports whether the best result
 /// is also found the other way round (or, when that unseeded search fails on a narrow overlap,
@@ -357,7 +403,7 @@ pub fn align_robust(source: &PassCloud, target: &PassCloud, config: &RobustConfi
             let reverse = evaluate_sampled(&tgt, &src, &src_index, target, source, &transform.inverse(), qconfig);
             let (fine, fine_grazing) = fine_match_both(&src, &tgt, &tgt_index, &transform, qconfig.gate_mm, tgt_view);
             let (reverse_fine, reverse_fine_grazing) = fine_match_both(&tgt, &src, &src_index, &transform.inverse(), qconfig.gate_mm, src_view);
-            Candidate { alignment: Alignment { transform, quality: forward }, reverse, voxel_mm, reversed, fine, reverse_fine, fine_grazing, reverse_fine_grazing, symmetry: None }
+            Candidate { alignment: Alignment { transform, quality: forward }, reverse, voxel_mm, reversed, fine, reverse_fine, fine_grazing, reverse_fine_grazing, symmetry: None, outline: None }
         })
         .collect();
     // One fine tolerance for all results of this pair (placements that fit worse than the best
@@ -424,7 +470,7 @@ pub fn align_robust(source: &PassCloud, target: &PassCloud, config: &RobustConfi
             let reverse = evaluate_sampled(&tgt, &src, &src_index, target, source, &transform.inverse(), qconfig);
             let (fine, fine_grazing) = fine_match_both(&src, &tgt, &tgt_index, &transform, qconfig.gate_mm, tgt_view);
             let (reverse_fine, reverse_fine_grazing) = fine_match_both(&tgt, &src, &src_index, &transform.inverse(), qconfig.gate_mm, src_view);
-            Candidate { alignment: Alignment { transform, quality: forward }, reverse, voxel_mm: grid, reversed, fine, reverse_fine, fine_grazing, reverse_fine_grazing, symmetry: Some(what) }
+            Candidate { alignment: Alignment { transform, quality: forward }, reverse, voxel_mm: grid, reversed, fine, reverse_fine, fine_grazing, reverse_fine_grazing, symmetry: Some(what), outline: None }
         };
         // Alternatives that contradict the data are of no interest.
         let forward: Vec<Candidate> = refined.par_iter().map(|&(t, what)| evaluate(t, what, false)).filter(|c| c.verdict() != Verdict::Poor).collect();
@@ -452,17 +498,42 @@ pub fn align_robust(source: &PassCloud, target: &PassCloud, config: &RobustConfi
         settle(&mut candidates);
     }
 
+    // Through-openings. When some result pairs the two passes as the two faces of a thin wall, the
+    // pair really is seen from both sides, and a placement that folds one measured face onto the
+    // other shows it: the overlap is nearly perfect, yet a through-slot or a screw hole of one
+    // face lands on solid surface of the other. Measure that for every result and prefer a
+    // placement that does show the wall and keeps the openings agreeing over one that does not.
+    let two_sided = candidates.iter().any(|c| c.alignment.quality.wall().is_some_and(|w| w.fraction >= 0.3));
+    if two_sided {
+        let outline = OutlineConfig::default();
+        // The full clouds, not the ICP's thinned grids: at this raster a thinned cloud has holes
+        // of its own, which would read as openings the other pass lacks.
+        candidates.par_iter_mut().for_each(|c| {
+            c.outline = Some(outline_match(&source.points, &target.points, &c.alignment.transform, &outline));
+        });
+        if let Some(i) = better_through_wall(&candidates) {
+            let promoted = candidates.remove(i);
+            candidates.insert(0, promoted);
+        }
+    }
+
     let best = candidates[0];
     let probe = crate::probe(&src, 2000);
     let agreement_with = |c: &Candidate| Agreement::between(&best.alignment.transform, &c.alignment.transform, &probe);
     let agreement = candidates.iter().filter(|c| c.reversed != best.reversed).map(agreement_with).min_by(|a, b| a.offset_mm.total_cmp(&b.offset_mm));
     let within = |a: &Agreement| a.within(config.max_rotation_deg, config.max_offset_mm);
     let agreeing = candidates.iter().filter(|c| c.symmetry.is_none() && within(&agreement_with(c))).count();
-    // The strongest rival: a distinct pose of a result that is not Poor.
+    // The strongest rival: a distinct pose of a result that is not Poor. A placement that the
+    // through-opening check rules out (it moves holes and slots off the other face's) is no rival
+    // to a placement that keeps them agreeing: the fine detail decided it.
+    let ruled_out = |c: &Candidate| match (best.outline, c.outline) {
+        (Some(b), Some(o)) => b.matched >= 1 && o.unmatched_mm2 > b.unmatched_mm2 * 1.5 + 1.0,
+        _ => false,
+    };
     let ambiguity = if config.symmetry {
         candidates
             .iter()
-            .filter(|c| c.verdict() != Verdict::Poor && !within(&agreement_with(c)))
+            .filter(|c| c.verdict() != Verdict::Poor && !within(&agreement_with(c)) && !ruled_out(c))
             .map(|c| (c, rival_ratio(&best, c)))
             .filter(|(_, ratio)| *ratio >= config.ambiguity_ratio)
             .max_by(|a, b| a.1.total_cmp(&b.1))
@@ -601,6 +672,7 @@ mod tests {
             fine_grazing: fine(grazing),
             reverse_fine_grazing: fine(grazing),
             symmetry: None,
+            outline: None,
         }
     }
 
@@ -624,6 +696,41 @@ mod tests {
         assert!(rival_ratio(&clean_best, &rival) < 0.5);
         // Too few pairs to call anything agreement.
         assert!(!candidate((300, 0.0), (300, 0.0)).agrees_in_detail());
+    }
+
+    /// A result with a `wall` and the given unmatched opening area (mm²), matched count and
+    /// opening counts.
+    fn wall_candidate(fraction: f32, unmatched_mm2: f32, matched: usize) -> Candidate {
+        let mut c = candidate((2000, 0.01), (2000, 0.01));
+        c.alignment.quality.shell = Some(crate::quality::Shell { pairs: 4000, fraction, offset_mm: -2.5, iqr_mm: 0.2, piercing: 0.0 });
+        c.reverse.shell = c.alignment.quality.shell;
+        c.outline = Some(OutlineMatch { comparable: 4000, target_openings: 6, source_openings: 6, matched, unmatched: 6 - matched, unmatched_mm2, verdict: if unmatched_mm2 > 3.0 { crate::outline::OutlineVerdict::Disagrees } else { crate::outline::OutlineVerdict::Agrees } });
+        c
+    }
+
+    #[test]
+    fn a_fold_through_the_wall_is_replaced_by_a_wall_placement_that_keeps_the_openings() {
+        // The best result folds the two faces of the wall onto each other (no wall, openings
+        // plainly disagreeing); a lower-scoring placement puts them on either side of the wall and
+        // keeps the through-openings.
+        let fold = candidate((2000, 0.05), (2000, 0.05));
+        let mut fold = fold;
+        fold.outline = Some(OutlineMatch { comparable: 4000, target_openings: 5, source_openings: 5, matched: 0, unmatched: 10, unmatched_mm2: 120.0, verdict: crate::outline::OutlineVerdict::Disagrees });
+        let wall = wall_candidate(0.7, 12.0, 8);
+        let candidates = vec![fold, wall];
+        assert_eq!(better_through_wall(&candidates), Some(1));
+        // A best result that already shows the wall is kept.
+        let candidates = vec![wall, fold];
+        assert_eq!(better_through_wall(&candidates), None);
+        // The wall placement does not explain the openings better: no promotion.
+        let similar = wall_candidate(0.7, 118.0, 2);
+        let candidates = vec![fold, similar];
+        assert_eq!(better_through_wall(&candidates), None);
+        // Too little evidence either way: no promotion.
+        let mut none = wall_candidate(0.7, 0.0, 0);
+        none.outline = Some(OutlineMatch::NONE);
+        let candidates = vec![fold, none];
+        assert_eq!(better_through_wall(&candidates), None);
     }
 
     /// The seeded reverse ICP only confirms when there is something to compare with, the rival
