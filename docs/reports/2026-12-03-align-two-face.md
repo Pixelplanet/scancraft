@@ -68,6 +68,11 @@ there; after = this branch. Rotation / RMS displacement against the truth.
 
 So the default is right on 5 of 9 (was 3), and nothing that was right got worse.
 
+`perforated_grille` is no longer flagged ambiguous (the fold's openings are ruled out as a
+rival). `flat_vents` is placed right but keeps the ambiguity flag: another fold variant still
+explains enough of the score, so the app shows the doubt flag — conservative, not silently Good.
+`shell_two_pass` was and stays ambiguous.
+
 Why each remains:
 
 - `plate_screws_bosses_ribs`: the fold's only wrong opening is the 2.5 mm pilot that goes through
@@ -133,7 +138,9 @@ candidate is a 1–6 mm wall over 30 % of the pass; on the real scans the inside
 - `synth_align_consistency` on the `align_` scenes plus its built-in rim pair: **3 of 3 verdicts
   ok**, numbers identical to the base (`align_no_overlap` rejected, `align_rim_trimmed` rejected
   with its 180° rival, `shell_rim_pair` placed by the reverse ICP).
-- `tools/eval/run.sh --full --real --real-align`, base `018e9e0` (767 s) vs this branch (1072 s):
+- `tools/eval/run.sh --full --real --real-align`, base `018e9e0` (767 s) vs this branch's code
+  as committed in `978c29f` (the run itself was made from `38b9fee` plus the then-uncommitted
+  scene and guard changes; 1072 s):
   `compare.py` reports **0 differences outside the two new held-out scenes** (302 of 4724 numbers
   differ, all `heldout_faces_*` rows). That covers `synth_eval`, `synth_plane_cut`,
   `synth_isolation`, `synth_align_consistency`, Make Solid on the three real scans and the four
