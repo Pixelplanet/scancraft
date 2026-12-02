@@ -37,7 +37,7 @@ user found in the app, section 4 planned features. Line numbers in the oldest te
    [report](reports/2026-12-02-ai-tools.md).
 9. **Installer / Windows paths not verified here**: the AI-model download task was not compiled or
    run, and no real double-click of a project file has been tried; the icon wiring was built and
-   checked on Windows by the icon job: §4.1, §3.5,
+   checked on Windows by the icon job: §4.1, §4.6, §3.5,
    [ai-entry open points](reports/2026-12-02-ai-entry.md).
 10. **Thresholds are tuned on synthetic scenes and three real scans** (marker cut-outs, mesher
     edges, isolation, solid-tilt pair checks), and every GUI change is covered only by headless
@@ -464,15 +464,16 @@ kept (of all part points), then table and clutter points kept:
 | grille, marker block 4 mm nearer (1.8 mm from the plate) | 27 159, 12 880 (block joined) | 0, 4 099 | 25 628, 0 |
 | real S3 inside scan (no labels: points kept) | 335 321 | – | 333 953 (99.6 % of the import's object) |
 
-All 16 checked passes pass (part >= 98 % of the part above margin + 0.1 mm, no clutter piece,
-the same choice at 0.3 / 0.5 / 1.0 mm and with the block moved 4 mm either way, table fit within
-0.006 mm and 0.02°); every other pass with a table also keeps only the part. The part points
+All 16 checked passes at the time pass (part >= 98 % of the part above margin + 0.1 mm, no
+clutter piece, the same choice at 0.3 / 0.5 / 1.0 mm and with the block moved 4 mm either way,
+table fit within 0.006 mm and 0.02°); every other pass with a table also keeps only the part.
+The 2026-12-03 eval-coverage scenes made it 18 checked passes (§2.9 item 5). The part points
 missing are the lowest rows within the margin (0.3-5.8 %). Make Solid (pieces / genus):
 `box_edges` 5 / 11 -> 1 / 0, `flat_vents` 5 / 75 -> 1 / 5, `perforated_grille` 1 / 0 -> 1 / 141,
 `cylinder_r15_markers` 5 / 3 -> 1 / 0, all as the truth. Still open: the table pieces at the
 contact and the plate under the ball come from the automatic isolation of passes that were not
-cut (§2.6, item 1); a scan with no table whose base is a plate (`ball_r15_marker_holes`) has the
-plate taken as the table.
+cut (only a pass whose object the user set is final, §2.6 item 1); a scan with no table whose
+base is a plate (`ball_r15_marker_holes`) has the plate taken as the table.
 
 **Mesher failures to work on, ranked (label isolation, `truth_iso\`).**
 
@@ -502,8 +503,9 @@ Items 2, 7 and 10 and the residues named in each item remain open.
    0 of 18 features. Images: `truth_iso\img\flat_two_pass_tilt__overview.png`, `__M2.png`,
    `truth_iso\img\shell_two_pass__overview_tilted.png`.
 3. **Mostly done 2026-11-29** (mesh-holes: Reconstruct 1.5 mm holes 0.52 → 1.40 mm, 3 mm holes
-   2.80 → 3.10; Make Solid 1.00 → 1.48 and 2.72 → 3.04; slots at width; screw-hole walls
-   present; residues are ±0.05-0.17 mm and Make Solid's capped shell pilots). Baseline:
+   2.80 → 3.10; Make Solid 1.00 → 1.48 and 2.72 → 3.04; screw-hole walls present). Residues:
+   ±0.05-0.17 mm; the vent plate's slots are now 0.1 mm wide (1.5 → 1.60, 2 → 2.12; cause not
+   investigated); Make Solid's shell pilots still cap. Baseline:
    **holes and slots close or come out narrow** (checked with `through` probes along the axis).
    Reconstruct closed 93 of 99 holes of 1.5 mm (0.52 mm where open) and 6 of 36 of 3 mm (2.80),
    5 of 18 louvre stations (1.76 for 2), slot 1.5 at 3 of 5 stations (1.10 wide), slot 3 2.79, 4
@@ -781,6 +783,20 @@ point; later merges raised it, see the latest report's test counts).
    the kit's stop/disconnect checks are host actions that previously wedged the POP 4, and the
    template's recording format has no decoder in `replay.rs` yet. No real third-party driver was
    written, so the phase estimates are from the POP 4 history.
+6. **Small residues from the 2026-12-01/02 reports** (not blockers):
+   - [app-processing](reports/2026-12-01-app-processing.md): the Mesh card's Offsets section was
+     not seen on a screen; Merge names a whole-taken pass only when the merge's own mask shows
+     points removed.
+   - [scan-capture](reports/2026-12-01-scan-capture.md): simulator and headless app tests only (no
+     scanner); a panicking scan worker poisons the pass's tracker mutex and its capture files are
+     not written once more; an early-stopped start can leave an empty `pass-<n>/raw.bin` in the
+     staging folder (skipped for the next pass id, not cleaned); after a device error the app sends
+     Stop, but a media server that no longer answers still needs the `sync`+`reboot` recovery.
+   - [eval-speed](reports/2026-11-30-eval-speed.md): the speed-up is 1.3x, not 6x (a scene already
+     uses Rayon; more processes only fill the serial gaps); `--jobs auto` uses the CPU count on
+     Windows (the memory limit is Linux-only); a run still pays the cold build; a save in the
+     instant after Stop could miss the last capture-log row (harmless, every later write and save
+     sees it).
 
 ## 3. Found by the user in the app
 
@@ -844,7 +860,9 @@ Status 2026-12-03 after [UI round](reports/2026-12-01-ui-round.md),
   scanned pass; Camera Inset looks active with no scanner; Align All lists a composed pair next
   to "Good" without saying it is composed; History "0.0 MB held"; a bundle tab name shortened
   despite free room; the Plane Cut note clipping at 1600x1000 was not reproduced (the card body
-  scrolls; if seen again the cause is elsewhere); Selected pass Object/Source rows.
+  scrolls; if seen again the cause is elsewhere); Selected pass Object/Source rows; the removal
+  marks pass doubles the marked clouds' vertex work and was not tried on a real GPU (a per-layer
+  "has marks" flag would skip layers without marks).
 - The load-dependent replay test was diagnosed in UI round 3: reloaded keyframes lose their
   free-space view (`Keyframe::from_data` sets `view: None`), which shifts the rebuilt model by
   ~5 points of 53 500; the cause is probable, not proven, the tolerance is 0.5 mm on the first
@@ -951,3 +969,15 @@ real emitters (`--skip-modes` / `--gentle` for a first hardware run); the kit's 
 checks are the host actions that previously wedged the POP 4's media server; the template's
 recording format has no decoder in `apps/scancraft/src/replay.rs` yet; no real third-party driver
 was written, so the phase estimates come from the POP 4 history.
+
+### 4.6 AI features entry and model install (2026-12-02) — done, Windows run open
+
+[Report](reports/2026-12-02-ai-entry.md). The AI Segment card, the live-mask section and the
+status point to **Install AI Models…**; the installer offers a "Download the AI models (about
+380 MB) on first start" task whose marker the app consumes on the first start (or immediately
+when the models are already installed). Wording says scans and images are not uploaded and names
+the DirectML licence/diagnostics notice. **Not verified:** the installer was not compiled or run
+here (check on Windows: tick the task, install, start once, then start again); a failed download
+does not retry on the next start (the dialog's Download button retries); for an all-users install
+the shared marker is consumed by whichever user starts first (others install from the dialog);
+the cards were not screenshot-checked in the sandbox.

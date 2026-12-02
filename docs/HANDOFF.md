@@ -11,7 +11,8 @@ The public repository starts from one squashed commit; the commit-by-commit hist
 ## 1. Where things stand
 
 **Update 2026-12-03 (current):** everything described below is merged on `dev` (branch
-`agent/integ-1203`) and checked together. What is new since the 2026-12-02 note:
+`agent/integ-1203`); each report gives its own test run, and the head was not re-run as one.
+What is new since the 2026-12-02 note:
 
 - **POP 4 over USB, phases 0-2** (`cb7d7af`): the driver is split behind control/media
   transports with Wi-Fi behaviour unchanged, and the platform-independent USB link lives in

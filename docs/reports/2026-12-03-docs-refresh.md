@@ -28,8 +28,8 @@ the report or commit it comes from. Where a report did not verify something, the
    user impact) at the top; done items marked "done (date, report)" and their long finished
    sections shortened to a heading plus 2-3 lines, headings kept so links still work; partly done
    items say what is left; new open points from the recent reports added under the right sections
-   (2.7-2.9, 3.5) with the report as source. Numbering unchanged; long finished 4.1 and 4.2
-   shortened to summaries with their report/commit links.
+   (2.7-2.9, 3.5, 4.3-4.6) with the report as source. Numbering unchanged; long finished 4.1
+   and 4.2 shortened to summaries with their report/commit links.
 2. **`docs/HANDOFF.md`** — a 2026-12-03 takeover update at the top of §1 (what works end to end;
    what is new since 2026-12-02: USB phases 0-2, the installer and icon suite, the Plane Cut
    safety net, hole picking, the tunnel option, the AI tool catalogue, the scanner guide); §5
