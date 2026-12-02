@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16">
+  <!-- Solid lower half -->
+  <polygon points="2.8,8.8 8,8.8 13.2,8.8 13.2,11.2 8,14.2 2.8,11.2" fill="#FFFFFF"/>
+  <!-- Upper wireframe half -->
+  <polyline points="2.8,7.2 2.8,4.8 8,1.8 13.2,4.8 13.2,7.2" fill="none" stroke="#FFFFFF" stroke-width="1.25" stroke-linejoin="round" stroke-linecap="round"/>
+  <polyline points="2.8,4.8 8,7.6 13.2,4.8" fill="none" stroke="#FFFFFF" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round" opacity="0.75"/>
+  <!-- Horizontal laser scan line -->
+  <rect x="0.8" y="7.3" width="14.4" height="1.4" rx="0.7" fill="#FFFFFF"/>
+</svg>
