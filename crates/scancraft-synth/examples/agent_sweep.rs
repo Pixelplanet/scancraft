@@ -338,7 +338,9 @@ fn solid_cell(data: &Path, filter: &str) -> Vec<Value> {
                     let seconds = t.elapsed().as_secs_f64();
                     let view = solid_view(&solid, cell, seconds, &data);
                     let rep = score(&truth, &solid.mesh);
-                    let failed = rep
+                    // A feature counts as lost when every one of its probes fails (at a
+                    // coarser cell a 1.5 mm slot is bridged, so both its wall probes fail).
+                    let lost = rep
                         .features
                         .iter()
                         .filter(|f| f.failed.len() == f.probes)
@@ -346,7 +348,7 @@ fn solid_cell(data: &Path, filter: &str) -> Vec<Value> {
                     trials.push(json!({
                         "view": view,
                         "truth": {
-                            "features_failed": failed,
+                            "features_lost": lost,
                             "features": rep.features.len(),
                             "probes_passed": rep.probes_passed,
                             "probes": rep.probes,
@@ -373,7 +375,7 @@ fn solid_cell(data: &Path, filter: &str) -> Vec<Value> {
             .min_by(|&a, &b| {
                 let key = |v: &Value| {
                     (
-                        v["truth"]["features_failed"].as_i64().unwrap_or(i64::MAX),
+                        v["truth"]["features_lost"].as_i64().unwrap_or(i64::MAX),
                         (v["truth"]["rms_mm"].as_f64().unwrap_or(1e9) * 1000.0) as i64,
                         v["view"]["triangles"].as_u64().unwrap_or(u64::MAX),
                     )
@@ -383,15 +385,15 @@ fn solid_cell(data: &Path, filter: &str) -> Vec<Value> {
             .unwrap_or(default_idx);
         println!(
             "{name:31} default 0.40: failed {} rms {:.3} inv {:.3}  |  agent {:.2}: failed {} rms {:.3} inv {:.3}  |  oracle {:.2}: failed {} rms {:.3}",
-            trials[default_idx]["truth"]["features_failed"],
+            trials[default_idx]["truth"]["features_lost"],
             trials[default_idx]["truth"]["rms_mm"].as_f64().unwrap_or(-1.0),
             views[default_idx]["invented_share"],
             views[agent_idx]["cell_mm"].as_f64().unwrap_or(0.0),
-            trials[agent_idx]["truth"]["features_failed"],
+            trials[agent_idx]["truth"]["features_lost"],
             trials[agent_idx]["truth"]["rms_mm"].as_f64().unwrap_or(-1.0),
             views[agent_idx]["invented_share"],
             views[oracle_idx]["cell_mm"].as_f64().unwrap_or(0.0),
-            trials[oracle_idx]["truth"]["features_failed"],
+            trials[oracle_idx]["truth"]["features_lost"],
             trials[oracle_idx]["truth"]["rms_mm"].as_f64().unwrap_or(-1.0),
         );
         rows.push(json!({
