@@ -19,6 +19,63 @@ use scancraft_segment::{
 pub const ESTIMATED_MODELS_MB: f32 = 165.0;
 pub const ESTIMATED_RUNTIME_MB: f32 = 215.0;
 
+/// What the models are for, in plain words: the consent dialog, the AI Segment button's tooltip
+/// and the installer's task all say this.
+pub const PURPOSE_SENTENCE: &str =
+    "AI segmentation lets you pick the object to keep with one click in Clean, and can show a live mask of the object while scanning.";
+/// What installing them means for the user: said wherever they are offered. The download and the
+/// segmentation run locally; the bundled Microsoft DirectML component has its own licence and
+/// diagnostics notice, which the consent dialog shows in full (do not claim "nothing is sent"
+/// while that notice is on the same screen).
+pub const DOWNLOAD_SENTENCE: &str =
+    "It downloads about 380 MB once (SAM 2.1 models and the ONNX Runtime/DirectML libraries) and runs on this PC: your scans and images are not uploaded. The Microsoft DirectML component has its own licence and diagnostics notice.";
+
+/// The label of the download job (the status line shows it while it runs).
+pub const DOWNLOAD_JOB_LABEL: &str = "Downloading AI models";
+
+/// The AI Segment ribbon button's tooltip before the models are installed (one static string:
+/// ribbon tooltips are `&'static str`).
+pub const INSTALL_TOOLTIP: &str =
+    "AI segmentation picks the object to keep with one click in Clean. The AI models are not installed: click to install them (about 380 MB once, runs on this PC; your scans and images are not uploaded. The Microsoft DirectML component has its own licence and diagnostics notice).";
+
+/// The marker file the Windows installer writes when "Download the AI models (about 380 MB) on
+/// first start" was ticked (see `packaging/windows/scancraft.iss`). The app takes it away when it
+/// starts that download; it holds no data, its presence is the request.
+pub const STARTUP_DOWNLOAD_MARKER: &str = "ai-download-requested";
+
+/// `%LOCALAPPDATA%\ScanCraft` (or `$XDG_DATA_HOME/ScanCraft`): settings, recordings, AI Pack.
+pub fn settings_dir() -> PathBuf {
+    default_ai_root().parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// The folders the installer may have left the first-start download request in: this user's
+/// `%LOCALAPPDATA%\ScanCraft`, then the machine-wide `%PROGRAMDATA%\ScanCraft` of an install for
+/// all users (any user's first start takes it, downloads into that user's own AI folder).
+pub fn startup_download_dirs() -> Vec<PathBuf> {
+    let mut dirs = vec![settings_dir()];
+    if let Some(common) = std::env::var_os("PROGRAMDATA").map(PathBuf::from) {
+        dirs.push(common.join("ScanCraft"));
+    }
+    dirs
+}
+
+/// The installer's "download the AI models on first start" request, if there is one. The marker is
+/// left in place: the caller only removes it with [`clear_startup_download_request_in`] once the
+/// request is answered (a download started, or the models turned out to be installed already), so
+/// a request that could not be answered yet (the app is busy, a capture runs, the crash-recovery
+/// question is open) is tried again on the next start.
+pub fn startup_download_request_in(dirs: &[PathBuf]) -> Option<PathBuf> {
+    dirs.iter().map(|dir| dir.join(STARTUP_DOWNLOAD_MARKER)).find(|marker| marker.is_file())
+}
+
+/// Removes the installer's request from every folder it may be in (the user's and, for an
+/// install for all users, the machine-wide one).
+pub fn clear_startup_download_request_in(dirs: &[PathBuf]) {
+    for dir in dirs {
+        let _ = std::fs::remove_file(dir.join(STARTUP_DOWNLOAD_MARKER));
+    }
+}
+
 pub const MODEL_DOWNLOAD_FILES: [&str; 6] = [
     "vision_encoder.onnx",
     "mask_decoder.onnx",
@@ -649,6 +706,35 @@ mod tests {
         assert!(verify_candidate(&p, &expected).is_ok());
         assert!(verify_candidate(&p, &"0".repeat(64)).is_err());
         let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn the_installer_marker_is_found_until_the_request_is_cleared() {
+        let root = std::env::temp_dir().join(format!("scancraft-ai-flag-{}", std::process::id()));
+        let (user, shared) = (root.join("user"), root.join("shared"));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&user).unwrap();
+        std::fs::create_dir_all(&shared).unwrap();
+        let dirs = vec![user.clone(), shared.clone()];
+        assert!(startup_download_request_in(&dirs).is_none(), "no marker, no request");
+        std::fs::write(shared.join(STARTUP_DOWNLOAD_MARKER), b"").unwrap();
+        assert_eq!(
+            startup_download_request_in(&dirs),
+            Some(shared.join(STARTUP_DOWNLOAD_MARKER)),
+            "the machine-wide marker of an all-users install counts"
+        );
+        assert!(shared.join(STARTUP_DOWNLOAD_MARKER).exists(), "finding it does not answer it");
+        std::fs::write(user.join(STARTUP_DOWNLOAD_MARKER), b"").unwrap();
+        clear_startup_download_request_in(&dirs);
+        assert!(startup_download_request_in(&dirs).is_none(), "clearing removes both markers");
+        assert!(!user.join(STARTUP_DOWNLOAD_MARKER).exists() && !shared.join(STARTUP_DOWNLOAD_MARKER).exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_plain_words_download_size_matches_the_estimates() {
+        let mb = ESTIMATED_MODELS_MB + ESTIMATED_RUNTIME_MB;
+        assert!((mb - 380.0).abs() < 1.0, "the wording says about 380 MB, the estimates say {mb}");
     }
 
     #[test]

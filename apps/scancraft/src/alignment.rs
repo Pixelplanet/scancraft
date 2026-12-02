@@ -6,7 +6,7 @@
 //! transforms; results come back keyed by pass id.
 
 use scancraft_align::quality::{moved, QualityConfig};
-use scancraft_align::{compose, evaluate, Agreement, Candidate, EdgeState, GraphConfig, PassCloud, Quality, RefineConfig, RefineInput, Rejection, RobustAlignment, RobustConfig, Verdict};
+use scancraft_align::{compose, evaluate, Agreement, Candidate, Consistency, EdgeState, GraphConfig, PassCloud, Quality, RefineConfig, RefineInput, Rejection, RobustAlignment, RobustConfig, Verdict};
 use scancraft_core::Transform;
 
 use crate::model::{AlignAmbiguity, AlignCheck, AlignOption};
@@ -91,7 +91,19 @@ pub fn placements(r: &RobustAlignment, source: &[scancraft_align::Oriented], obj
                 let agreeing = r.candidates.iter().filter(|o| within(&between(c, o))).count();
                 (agreement, agreement.as_ref().is_some_and(within), agreeing)
             };
-            let check = AlignCheck { reverse: c.reverse, agreement, consistent, runs: r.candidates.len(), agreeing, object_only, ambiguity };
+            // Only the best carries the library's direction check; the others were compared with
+            // the opposite direction's runs the same way the unseeded check does.
+            let (consistency, reverse_check) = if i == 0 {
+                (r.consistency, r.reverse_check)
+            } else {
+                let consistency = match agreement {
+                    Some(_) if consistent => Consistency::BothDirections,
+                    Some(_) => Consistency::Unconfirmed,
+                    None => Consistency::NotChecked,
+                };
+                (consistency, None)
+            };
+            let check = AlignCheck { reverse: c.reverse, agreement, consistency, reverse_check, consistent, runs: r.candidates.len(), agreeing, object_only, ambiguity };
             AlignOption { alignment: c.alignment, check, score_ratio: c.score() / best_score, symmetry: c.symmetry }
         })
         .collect()
@@ -314,6 +326,12 @@ pub struct EdgeReport {
     pub verdict: Option<Verdict>,
     /// Aligning the pair the other way round, against the result.
     pub agreement: Option<Agreement>,
+    /// How the direction check was decided. On a [`Consistency::ReverseIcp`] edge `agreement`
+    /// holds the *unseeded* runs, which by definition disagree: the numbers to show are
+    /// [`EdgeReport::reverse_check`] then, not `agreement`.
+    pub consistency: Consistency,
+    /// What a seeded reverse ICP found, when one decided a [`Consistency::ReverseIcp`] edge.
+    pub reverse_check: Option<Agreement>,
     /// Another placement of the pair fits almost as well: the pair's own, or for a composed pair
     /// the strongest on the way.
     pub ambiguity: Option<PairAmbiguity>,
@@ -550,7 +568,7 @@ pub fn align_all_passes(inputs: &[PassInput], config: &GraphConfig) -> AlignAllO
             };
             let found = e.transform.is_some();
             let ambiguity = e.ambiguity.map(|a| PairAmbiguity { ratio: a.ratio, agreement: Some(a.agreement), pair: (id(e.from), id(e.to)) });
-            EdgeReport { from: id(e.from), to: id(e.to), kind, quality: found.then_some(e.quality), verdict: found.then_some(e.verdict), agreement: e.agreement, ambiguity }
+            EdgeReport { from: id(e.from), to: id(e.to), kind, quality: found.then_some(e.quality), verdict: found.then_some(e.verdict), agreement: e.agreement, consistency: e.consistency, reverse_check: e.reverse_check, ambiguity }
         })
         .collect();
     for c in &graph.composed {
@@ -559,7 +577,17 @@ pub fn align_all_passes(inputs: &[PassInput], config: &GraphConfig) -> AlignAllO
             let e = &graph.edges[a.edge];
             PairAmbiguity { ratio: a.ratio, agreement: None, pair: (id(e.from), id(e.to)) }
         });
-        let report = EdgeReport { from: id(c.from), to: id(c.to), kind: EdgeKind::Composed { via }, quality: c.quality, verdict: c.quality.map(|q| q.verdict()), agreement: None, ambiguity };
+        let report = EdgeReport {
+            from: id(c.from),
+            to: id(c.to),
+            kind: EdgeKind::Composed { via },
+            quality: c.quality,
+            verdict: c.quality.map(|q| q.verdict()),
+            agreement: None,
+            consistency: Consistency::NotChecked,
+            reverse_check: None,
+            ambiguity,
+        };
         // A composed pair replaces the report of its rejected direct measurement.
         match edges.iter_mut().find(|e| (e.from, e.to) == (report.from, report.to) || (e.from, e.to) == (report.to, report.from)) {
             Some(e) if matches!(e.kind, EdgeKind::Rejected(_)) => {
@@ -609,6 +637,8 @@ mod tests {
         let check = |reverse: Quality, consistent: bool| AlignCheck {
             reverse,
             agreement: Some(Agreement { rotation_deg: if consistent { 0.2 } else { 40.0 }, offset_mm: 1.0 }),
+            consistency: if consistent { Consistency::BothDirections } else { Consistency::Unconfirmed },
+            reverse_check: None,
             consistent,
             runs: 6,
             agreeing: 3,
@@ -624,6 +654,45 @@ mod tests {
         assert_eq!(placement_verdict(&good, Some(&check(good, true)), 0), Verdict::Good);
         assert_eq!(placement_verdict(&good, Some(&check(good, true)), 1), Verdict::Fair);
         assert_eq!(placement_verdict(&under_table, Some(&check(under_table, true)), 1), Verdict::Poor);
+    }
+
+    #[test]
+    fn a_reverse_icp_result_carries_the_seeded_check_into_its_placement() {
+        // The library reports ReverseIcp with `agreement` holding the disagreeing unseeded runs
+        // and the seeded check in `reverse_check`: the placement (what the card shows) must carry
+        // both, or the card could only show the numbers that contradict its "Yes".
+        let q = Quality { overlap: 0.4, rmse_mm: 0.3, visibility_conflict: 0.01, inliers: 5000, slide_mm: 2.0, ..Quality::NONE };
+        let candidate = Candidate {
+            alignment: scancraft_align::Alignment { transform: scancraft_core::Transform::default(), quality: q },
+            reverse: q,
+            voxel_mm: 1.0,
+            reversed: false,
+            fine: scancraft_align::FineMatch::NONE,
+            reverse_fine: scancraft_align::FineMatch::NONE,
+            fine_grazing: scancraft_align::FineMatch::NONE,
+            reverse_fine_grazing: scancraft_align::FineMatch::NONE,
+            symmetry: None,
+        };
+        let agreement = Agreement { rotation_deg: 178.0, offset_mm: 41.3 };
+        let reverse_check = Agreement { rotation_deg: 0.34, offset_mm: 2.07 };
+        let r = RobustAlignment {
+            best: candidate,
+            candidates: vec![candidate],
+            alternatives: Vec::new(),
+            agreement: Some(agreement),
+            consistency: Consistency::ReverseIcp,
+            reverse_check: Some(reverse_check),
+            consistent: true,
+            agreeing: 1,
+            ambiguity: None,
+        };
+        let source: Vec<scancraft_align::Oriented> = (0..150).map(|i| (glam::Vec3::new(i as f32, 0.0, 0.0), glam::Vec3::Z)).collect();
+        let options = placements(&r, &source, true);
+        assert_eq!(options.len(), 1);
+        let check = options[0].check;
+        assert_eq!(check.consistency, Consistency::ReverseIcp);
+        assert_eq!(check.reverse_check, Some(reverse_check));
+        assert_eq!(check.agreement, Some(agreement), "the library's own fields are passed through unchanged");
     }
 
     #[test]

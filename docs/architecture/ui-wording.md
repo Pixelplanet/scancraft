@@ -34,9 +34,14 @@ A disabled button, ribbon button or menu entry always says why in its tooltip.
 | **Frame** | One stored keyframe of a pass. | |
 | **Merged model** | The point cloud Merge makes from the included passes. | "merge result", "project model" (that is what a pass is aligned onto) |
 | **Mesh** | The triangle surface from Reconstruct or Make Solid. | "model", "surface" as a noun for the result |
+| **Flat surface** | A planar patch of the scan the plane can be put on: the table, a turntable's top, or a face of the object ("Lowest flat surface found", "A flat surface was found, but it is no table"). | "plane" for the patch itself (the plane is what Plane Cut places), "face" alone |
 | **Project** | Everything in one tab; on disk a project folder (`<name>.scancraft` + pass data) or a bundle (one `.scancraftz` file). | "session" |
 | **Datum** | A plane, axis or point picked on the model that the project is oriented by ("Onto XY (floor)", "Flip"). | |
+| **AI Segment** | The Clean tool that picks the object to keep from a pass's colour keyframes with the SAM 2.1 AI models. It is always in the Clean ribbon: without the models installed, clicking it opens its card, which says so and offers **Install AI Models…**. | "AI mask" for this post-scan tool |
+| **AI models** (AI object segmentation) | The optional download the feature needs (SAM 2.1 models and the ONNX Runtime/DirectML libraries, about 380 MB once). User-facing text calls it "AI models" and says what it is for: pick the object to keep with one click in Clean and show a live mask while scanning; it runs on this PC and the scans and images are not uploaded. It must also name the Microsoft DirectML component's own licence and diagnostics notice — never "sends nothing anywhere" next to that notice. The Scan stage's experimental live AI mask offers the same install. | "AI Pack" in user-facing text (internal names only), "AI" alone |
 | **Offset correction** (Make Solid) | The small moves Make Solid fits to the passes so they agree where they overlap; the reference pass never moves. Shown in the tool card's "Offsets" section and in the status line. | "shift", "align" |
+| **Fill / Keep open** (holes) | Choosing hole by hole whether a hole is closed: Fill Holes' rows and a click on a hole's outline pick Fill or Keep open ("Fill all", "Keep all"); Make Solid's **Keep open** marks a place where an opening must stay (the card lists them as "Opening 3 · 2.6 mm radius"). | "select", "deselect", "patch" for the choice |
+| **Opening** | A hole through the part that stays open, including the one a kept-open mark cuts. Its size is a radius ("Opening 2 · 2.6 mm radius"). | "bore" in the interface |
 
 | Verb | Use for | Examples |
 | --- | --- | --- |
@@ -85,3 +90,20 @@ Fixed phrases for why something is disabled:
   correction ran (one pass, or offsets off).
 - Merge says which passes it took whole because isolation is not sure: "Scan 1 taken whole
   (isolation not sure: check it in Clean)" — the same passes Clean marks "not sure".
+- The AI models are explained wherever they are offered (the AI Segment tool card, the Scan
+  stage's live AI mask, the consent dialog and the installer's "Download the AI models (about
+  380 MB) on first start" task) with the same two sentences: what they do, and that they download
+  about 380 MB once and run on this PC without uploading scans or images. That sentence names the
+  bundled Microsoft DirectML component's own licence and diagnostics notice (which the AI dialog
+  shows in full), so the two are never read as a contradiction. The installer's checkbox is the
+  consent; the app starts the same verified download on its next start and shows the licence
+  notices in the AI dialog.
+- Fill Holes names its holes by their size in the card, "Hole 4 · 31 mm rim · 5.0 mm across"
+  (rim = boundary length, across = diameter), and its note says how to choose: "Click a hole in
+  the view (or its row) to fill it or keep it open."
+- Make Solid says in the status line how many marked places it kept open ("1 place kept open"),
+  after the hole and marker counts. A mark that cut nothing is not counted, with its own reason:
+  a mark off the part (or in an opening the solid already had) "lies outside the solid", and a
+  mark with no usable direction (no normal or radius) "could not be cut": "1 of 2 places kept
+  open: 1 mark lies outside the solid", "1 of 3 places kept open: 1 mark lies outside the solid,
+  1 mark could not be cut", "no place could be cut open: 2 marks could not be cut".

@@ -812,16 +812,24 @@ mod tests {
         // Exposure "20.00 ms" vs Gain "10": the value editor reserves one width for the card,
         // so both tracks and both value boxes line up. Laid out as real sliders, not only the
         // helpers: the widget must apply the width too.
-        let (_, (a, b)) = run(|ui| {
+        let (_, (a, b, c, d, e)) = run(|ui| {
             ui.set_width(300.0);
             let mut exposure = 20.0_f32;
-            let mut gain = 10.0_f32;
-            let a = slider(ui, &mut exposure, 0.0..=100.0, 2, "ms");
-            let b = slider(ui, &mut gain, 0.0..=64.0, 2, "");
-            (a.rect, b.rect)
+            let mut gain = 10_i32;
+            let mut near = 300.0_f32;
+            let a = slider_row(ui, "Exposure", &mut exposure, 0.05..=20.0, 2, "ms").rect;
+            let b = slider_row(ui, "Gain", &mut gain, 1..=10, 0, "").rect;
+            // `decimals == 0` asks egui for an integer slider; its track must share the width.
+            let c = slider_row(ui, "Near", &mut near, 50.0..=600.0, 0, "mm").rect;
+            let d = slider(ui, &mut gain, 1..=10, 0, "").rect;
+            let e = slider(ui, &mut exposure, 0.05..=20.0, 2, "ms").rect;
+            (a, b, c, d, e)
         });
         assert!((a.right() - b.right()).abs() < 0.5, "the sliders end at the same place: {a:?} / {b:?}");
         assert!((a.width() - b.width()).abs() < 0.5, "and are one width: {a:?} / {b:?}");
+        assert!((a.right() - c.right()).abs() < 0.5, "an integer slider ends where the others do: {a:?} / {c:?}");
+        assert!((a.width() - c.width()).abs() < 0.5, "an integer slider is one width with the others: {a:?} / {c:?}");
+        assert!((d.right() - e.right()).abs() < 0.5, "unlabelled integer slider: {d:?} / {e:?}");
     }
 
     #[test]

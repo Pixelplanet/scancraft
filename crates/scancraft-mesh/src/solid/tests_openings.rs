@@ -370,3 +370,190 @@ fn reconstruct_free_space_leaves_a_fin_on_a_floor_solid() {
         assert!(on <= off, "fin {t} mm: the free-space test makes it worse ({off} -> {on} of 35 wrong)");
     }
 }
+
+/// A plate with one hole whose bore wall the scanner never saw (a dark screw hole): the faces
+/// with a clean round gap, the bore absent. This is the bracket-tab case of
+/// `docs/reports/2026-12-01-solid-holes.md`: the solve closes the gap on its own, so a kept-open
+/// site has to cut it back out.
+fn plate_with_unseen_bore(half: f32, t: f32, r: f32, at: (f32, f32), s: f32) -> Vec<SolidPoint> {
+    let mut pts = plate_with_holes(half, t, r, &[at], s);
+    pts.retain(|p| p.normal.z.abs() > 0.5);
+    pts
+}
+
+#[test]
+fn a_kept_site_cuts_a_round_opening_through_the_wall() {
+    // A 5 mm hole through a 3 mm wall on a 0.6 mm scan grid: the solve closes it without bore
+    // points (measured in `scratch` runs over radii, pitches and thicknesses; a 2 mm wall of this
+    // density leaves the same hole open on its own).
+    let t = 3.0;
+    let r = 2.5;
+    let at = (0.0f32, 0.0f32);
+    let c = Vec3::new(at.0, at.1, -t / 2.0);
+    let pts = plate_with_unseen_bore(12.0, t, r, at, 0.6);
+
+    // Without a kept site the solve closes the hole (the reported behaviour: the scan shows a
+    // screw hole, the solid has none).
+    let closed = build_solid(&pts, &[], &SolidConfig::default());
+    assert_eq!(closed.report.keep_open_cut_nodes, 0);
+    assert!(closed.report.topology.watertight, "{:?}", closed.report.topology);
+    assert!(crossings(&closed.mesh, c, Vec3::Z).iter().any(|x| x.abs() < t / 2.0 + 0.5), "expected the solve to close the hole without a kept site");
+
+    // The user marks the hole (centre on the top face, normal out of the material).
+    let site = KeepOpenSite { centre: Vec3::new(at.0, at.1, 0.0), normal: Vec3::Z, radius_mm: r };
+    let cfg = SolidConfig { keep_open: vec![site], ..Default::default() };
+    let res = build_solid(&pts, &[], &cfg);
+    let topo = &res.report.topology;
+    eprintln!(
+        "kept site: {} components, watertight {}, genus {}, cut nodes {}, skipped fill {}, widths {:?} {:?}",
+        topo.components.len(),
+        topo.watertight,
+        topo.genus_total(),
+        res.report.keep_open_cut_nodes,
+        res.report.keep_open_skipped_fill,
+        width_across(&res.mesh, c, Vec3::X),
+        width_across(&res.mesh, c, Vec3::Y),
+    );
+    assert!(res.report.keep_open_cut_nodes > 0, "nothing was cut");
+    assert_eq!(res.report.keep_open_cut_sites, 1, "one marked site was cut");
+    assert_eq!(topo.components.len(), 1, "the cut split the solid");
+    assert!(topo.watertight, "the cut left the solid open: {:?}", topo);
+    assert!(topo.manifold, "{topo:?}");
+    assert_eq!(topo.genus_total(), closed.report.topology.genus_total() + 1, "one through hole is one handle");
+    assert!(axis_open(&res.mesh, c, t / 2.0 + 0.5), "the axis is blocked");
+    for d in [Vec3::X, Vec3::Y, Vec3::new(1.0, 1.0, 0.0).normalize()] {
+        let w = width_across(&res.mesh, c, d).expect("bore wall across the opening");
+        assert!((w - 2.0 * r).abs() < 0.5, "opening {w:.2} mm across (marked radius {r} mm)");
+    }
+    let (se, folds) = res.report.defects_after;
+    assert_eq!((se, folds), (0, 0), "the cut made self-intersections {se} or folds {folds}");
+}
+
+#[test]
+fn kept_sites_that_are_unusable_change_nothing() {
+    // A site with no normal or no radius is ignored rather than cutting randomly.
+    let t = 2.0;
+    let pts = plate_with_unseen_bore(10.0, t, 2.0, (0.0, 0.0), 0.6);
+    let base = build_solid(&pts, &[], &SolidConfig::default());
+    let bad = [
+        KeepOpenSite { centre: Vec3::ZERO, normal: Vec3::ZERO, radius_mm: 2.0 },
+        KeepOpenSite { centre: Vec3::ZERO, normal: Vec3::Z, radius_mm: 0.0 },
+        KeepOpenSite { centre: Vec3::new(f32::NAN, 0.0, 0.0), normal: Vec3::Z, radius_mm: 2.0 },
+    ];
+    let res = build_solid(&pts, &[], &SolidConfig { keep_open: bad.to_vec(), ..Default::default() });
+    assert_eq!(res.report.keep_open_cut_nodes, 0);
+    assert_eq!(res.report.keep_open_cut_sites, 0);
+    assert_eq!(res.mesh.vertices.len(), base.mesh.vertices.len());
+    assert_eq!(res.mesh.triangles.len(), base.mesh.triangles.len());
+}
+
+
+#[test]
+fn only_the_kept_sites_that_cut_are_counted_as_cut() {
+    // A mark that lies off the solid (an orientation after it was set) cuts nothing: the report
+    // must not count it, so the app can say "1 of 2 places kept open" rather than claiming both.
+    let t = 2.0;
+    let pts = plate_with_unseen_bore(12.0, t, 2.5, (0.0, 0.0), 0.6);
+    let on = KeepOpenSite { centre: Vec3::new(0.0, 0.0, 0.0), normal: Vec3::Z, radius_mm: 2.5 };
+    let off = KeepOpenSite { centre: Vec3::new(80.0, -60.0, 40.0), normal: Vec3::Z, radius_mm: 2.5 };
+    let res = build_solid(&pts, &[], &SolidConfig { keep_open: vec![on, off], ..Default::default() });
+    assert!(res.report.keep_open_cut_nodes > 0, "the site on the part was cut");
+    assert_eq!(res.report.keep_open_cut_sites, 1, "the mark off the solid is not counted");
+}
+
+#[test]
+fn free_radius_reads_a_holes_radius_from_its_points() {
+    // A ring of sheet points around a 2.5 mm hole, on both faces: clicked in the middle (where
+    // the mesh closed it), the free radius is the hole's.
+    let (r, t) = (2.5f32, 3.0f32);
+    let pts = plate_with_unseen_bore(12.0, t, r, (0.0, 0.0), 0.4);
+    // Clicking anywhere near the middle of the hole, the nearest sheet point is the rim.
+    for c in [Vec3::ZERO, Vec3::new(0.6, -0.4, 0.0)] {
+        let got = free_radius_mm(&pts.iter().map(|p| (p.position, p.normal)).collect::<Vec<_>>(), c, Vec3::Z, 0.8, 12.0).expect("a rim");
+        assert!((got - r).abs() < 0.7, "free radius {got:.2} at {c:?} (hole {r})");
+    }
+    // Over the solid plate it reads a point spacing, and a click far from any sheet gives None.
+    let solid = free_radius_mm(&pts.iter().map(|p| (p.position, p.normal)).collect::<Vec<_>>(), Vec3::new(-8.0, -8.0, 0.0), Vec3::Z, 0.8, 12.0).expect("plate");
+    assert!(solid < 0.8, "free radius over solid plate {solid:.2}");
+    assert_eq!(free_radius_mm(&pts.iter().map(|p| (p.position, p.normal)).collect::<Vec<_>>(), Vec3::new(0.0, 0.0, 40.0), Vec3::Z, 0.8, 12.0), None);
+}
+
+#[test]
+fn free_radius_skips_the_point_the_click_landed_on() {
+    let pts = [(Vec3::ZERO, Vec3::Z), (Vec3::new(1.0, 0.0, 0.0), Vec3::Z)];
+    assert_eq!(free_radius_mm(&pts, Vec3::ZERO, Vec3::Z, 0.8, 12.0), Some(1.0), "the click point itself is not a gap");
+    assert_eq!(free_radius_mm(&pts[..1], Vec3::ZERO, Vec3::Z, 0.8, 12.0), None, "nothing but the click point: nothing to measure");
+}
+
+#[test]
+fn keep_open_site_from_a_click_gets_the_sheet_normal_and_the_gap_radius() {
+    // The Make Solid card's click: a centre on the (closed) hole's middle, the points round it
+    // give the sheet normal and the free radius of the gap.
+    let (r, t) = (2.5f32, 3.0f32);
+    let pts = plate_with_unseen_bore(12.0, t, r, (0.0, 0.0), 0.4);
+    let cloud: Vec<(Vec3, Vec3)> = pts.iter().map(|p| (p.position, p.normal)).collect();
+    let site = keep_open_site(&cloud, Vec3::ZERO, 0.0).expect("points near the hole");
+    assert!(site.normal.dot(Vec3::Z).abs() > 0.99, "sheet normal {:?}", site.normal);
+    assert!((site.radius_mm - r).abs() < 0.7, "radius {:.2} (hole {r})", site.radius_mm);
+    // A given radius is taken as it is; nothing near the click gives no site.
+    assert_eq!(keep_open_site(&cloud, Vec3::ZERO, 4.0).unwrap().radius_mm, 4.0);
+    assert!(keep_open_site(&cloud, Vec3::new(0.0, 0.0, 60.0), 0.0).is_none());
+}
+
+#[test]
+fn the_handle_surgery_leaves_a_kept_open_bore_alone() {
+    // A bore the scanner never saw (the solve invents its wall) marked to stay open, with the
+    // handle surgery on. That bore is an unmeasured tunnel to the surgery's detector, so its
+    // measured-share guard alone would let the surgery close a place the user marked: the status
+    // could claim both "kept open" and "tunnels closed". A cut that reaches a kept site is
+    // skipped.
+    let (t, r) = (3.0f32, 2.5f32);
+    let pts = plate_with_unseen_bore(12.0, t, r, (0.0, 0.0), 0.6);
+    let c = Vec3::new(0.0, 0.0, -t / 2.0);
+    let site = KeepOpenSite { centre: Vec3::new(0.0, 0.0, 0.0), normal: Vec3::Z, radius_mm: r };
+    // A guard that would happily cut an unmeasured bore (the kept wall is the solve's own).
+    let surgery = SurgeryConfig { max_measured_share: 1.0, target_genus: 0, ..Default::default() };
+    let res = build_solid(&pts, &[], &SolidConfig { keep_open: vec![site], surgery: Some(surgery.clone()), ..Default::default() });
+    let topo = &res.report.topology;
+    eprintln!(
+        "kept bore with surgery: genus {}, open {}, kept {}, skipped near a kept site {}, cut nodes {}",
+        topo.genus_total(),
+        axis_open(&res.mesh, c, t / 2.0 + 0.5),
+        res.report.surgery.kept,
+        res.report.surgery.skipped_keep_open,
+        res.report.keep_open_cut_nodes
+    );
+    assert!(res.report.keep_open_cut_nodes > 0, "the kept mark was cut");
+    assert_eq!(topo.genus_total(), 1, "the kept bore is one opening: {topo:?}");
+    assert!(axis_open(&res.mesh, c, t / 2.0 + 0.5), "the surgery closed the kept bore");
+    assert_eq!(res.report.surgery.kept, 0, "the surgery cut somewhere near the kept bore: {:?}", res.report.surgery);
+    assert!(res.report.surgery.skipped_keep_open > 0, "no candidate reached the kept site: {:?}", res.report.surgery);
+
+    // The same surgery, given the same mesh without the kept site, does close the invented bore:
+    // the skip is what keeps it open, not the detector failing to find it.
+    let mut pos: Vec<Vec3> = res.mesh.vertices.iter().map(|v| Vec3::from_array(v.position)).collect();
+    let mut tris: Vec<[u32; 3]> = res.mesh.triangles.iter().map(|tr| tr.indices).collect();
+    let measured: Vec<Vec3> = pts.iter().filter(|p| p.normal.z.abs() > 0.5).map(|p| p.position).collect();
+    let before = super::topo::analyze(&pos, &tris).genus_total();
+    let rep = surgery::reduce_genus(&mut pos, &mut tris, &measured, &[], 0.0, 0.0, &surgery);
+    let after = super::topo::analyze(&pos, &tris).genus_total();
+    eprintln!("same bore without the mark: genus {before} -> {after}, kept {}", rep.kept);
+    assert!(rep.kept > 0 && after < before, "the surgery did not close the invented bore even unguarded: {rep:?}");
+}
+
+#[test]
+fn a_kept_site_is_reached_within_the_margin_it_is_given() {
+    // The surgery skips a cut whose ball reaches a kept site's cylinder (radius 1 here) plus the
+    // margin it is given: one coarse cell (1.5 mm) at big cells, the 0.5 mm floor otherwise. The
+    // cut is 3.5 mm, so its centre reaches 5.0 mm with the floor and 6.0 mm with a cell.
+    let site = KeepOpenSite { centre: Vec3::ZERO, normal: Vec3::Z, radius_mm: 1.0 };
+    let c = |d: f32| Vec3::new(d, 0.0, 0.0);
+    assert!(site.cut_reaches(c(5.0), 3.5, 2.0, holes::KEEP_OPEN_MARGIN_MM));
+    assert!(!site.cut_reaches(c(5.1), 3.5, 2.0, holes::KEEP_OPEN_MARGIN_MM));
+    assert!(site.cut_reaches(c(5.1), 3.5, 2.0, 1.5));
+    assert!(!site.cut_reaches(c(6.1), 3.5, 2.0, 1.5));
+    // Along the axis too: the bore's ends can lie a cell past the nominal half-length.
+    let axial = |d: f32| Vec3::new(0.0, 0.0, 2.0 + d);
+    assert!(!site.cut_reaches(axial(4.1), 3.5, 2.0, holes::KEEP_OPEN_MARGIN_MM));
+    assert!(site.cut_reaches(axial(4.1), 3.5, 2.0, 1.5));
+}

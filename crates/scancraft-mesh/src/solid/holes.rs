@@ -23,6 +23,7 @@
 //! the opposite face behind them.
 
 use super::grid::{cell_key, FxMap, PointGrid};
+use super::poisson;
 use super::markers::{chamfer_dt, tangent_frame, Quadric};
 use super::{PointKind, WorkPoint};
 use glam::{DVec3, Vec3};
@@ -65,6 +66,180 @@ impl Default for HoleConfig {
             keep_through_holes: true,
         }
     }
+}
+
+/// What a kept-open mark did when [`cut_keep_open`] ran.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KeepOpenOutcome {
+    /// The cylinder held material and was cut back out of the solved indicator.
+    Cut,
+    /// No usable axis (no normal, a radius not above zero, or a value that is not finite):
+    /// nothing could be cut open at this mark.
+    NoAxis,
+    /// A usable axis, but the cylinder holds no solved material: the mark lies off the solid (or
+    /// in an opening the solve already left).
+    NoMaterial,
+}
+
+/// A place the user marked to stay open in the solid: a round opening through the wall at
+/// `centre` (on the scanned surface), along the surface `normal` (out of the material).
+///
+/// The solve closes a small hole through a thin wall whose bore wall was never scanned (see
+/// `docs/reports/2026-12-01-solid-holes.md`), and the hole filler patches it like a dropout. A
+/// kept site is skipped by the filler and then cut back out of the solved indicator, so the
+/// extraction leaves a clean round bore through the wall (watertight by construction) at about
+/// [`KeepOpenSite::radius_mm`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct KeepOpenSite {
+    pub centre: Vec3,
+    pub normal: Vec3,
+    pub radius_mm: f32,
+}
+
+impl KeepOpenSite {
+    /// The unit axis and radius, or `None` for a site without a usable one (not finite, no
+    /// normal, radius not above zero).
+    fn axis(&self) -> Option<(Vec3, f32)> {
+        let n = self.normal.normalize_or_zero();
+        (self.centre.is_finite() && n != Vec3::ZERO && self.radius_mm.is_finite() && self.radius_mm > 0.0)
+            .then_some((n, self.radius_mm))
+    }
+
+    /// (distance from the axis, distance along it from the centre) in mm.
+    fn radial_axial(&self, p: Vec3) -> Option<(f32, f32)> {
+        let (n, _) = self.axis()?;
+        let d = p - self.centre;
+        let t = d.dot(n);
+        Some(((d - n * t).length(), t))
+    }
+
+    /// Whether a ball cut of radius `cut_mm` at `c` reaches the cylinder this site keeps open
+    /// (`half_len_mm` either side of the centre, at most `radius_mm` from its axis), with
+    /// [`KEEP_OPEN_MARGIN_MM`] either way. Used to keep the handle surgery away from a bore the
+    /// user marked: that bore is unmeasured (the solve invented its wall), so the surgery's own
+    /// measured-share guard does not save it.
+    pub(crate) fn cut_reaches(&self, c: Vec3, cut_mm: f32, half_len_mm: f32, margin_mm: f32) -> bool {
+        let reach = cut_mm + margin_mm;
+        self.radial_axial(c).is_some_and(|(r, t)| r <= self.radius_mm + reach && t.abs() <= half_len_mm + reach)
+    }
+}
+
+/// How far a kept site is cut past the wall in both directions: the wall thickness plus this
+/// (mm). Both directions, so a site on the far face or a normal that points the other way still
+/// goes through the wall.
+pub(crate) const KEEP_OPEN_REACH_MM: f32 = 1.5;
+
+/// A cut this close (mm) to a kept site's cylinder counts as cutting the site: the floor of the
+/// margin the handle surgery uses. It grows to one band cell at coarse cells, because the
+/// extraction can put the bore's surface that far outside the nominal cylinder the cut zeroes.
+pub(crate) const KEEP_OPEN_MARGIN_MM: f32 = 0.5;
+
+/// Whether `p` lies in the cylinder a kept site cuts: within `radius_mm + margin` of its axis and
+/// within `half_len_mm` of its centre along it.
+pub(crate) fn inside_keep_open(sites: &[KeepOpenSite], p: Vec3, half_len_mm: f32, margin_mm: f32) -> bool {
+    sites.iter().any(|s| s.radial_axial(p).is_some_and(|(r, t)| r <= s.radius_mm + margin_mm && t.abs() <= half_len_mm))
+}
+
+/// Cuts the kept sites through the solved indicator: every node of the band inside a site's
+/// cylinder is set to χ = 0, so the iso-surface extraction leaves a round bore through the wall
+/// (the surface stays closed: the envelope of zeros does the same as no material). `wall_mm` is
+/// the wall thickness the cut reaches past (`KEEP_OPEN_REACH_MM` beyond it). Returns the number
+/// of nodes cut and what each mark did, so the app can say why a mark cut nothing.
+pub(crate) fn cut_keep_open(chi: &mut [f32], grid: &poisson::BandGrid, sites: &[KeepOpenSite], wall_mm: f32) -> (usize, Vec<KeepOpenOutcome>) {
+    let mut outcomes: Vec<KeepOpenOutcome> = sites.iter().map(|s| if s.axis().is_some() { KeepOpenOutcome::NoMaterial } else { KeepOpenOutcome::NoAxis }).collect();
+    let usable: Vec<(usize, &KeepOpenSite)> = sites.iter().enumerate().filter(|(_, s)| s.axis().is_some()).collect();
+    if usable.is_empty() {
+        return (0, outcomes);
+    }
+    let half = wall_mm.max(0.5) + KEEP_OPEN_REACH_MM;
+    let mut cut = 0;
+    for (bi, b) in grid.blocks.iter().enumerate() {
+        for l in 0..poisson::BV {
+            let i = bi * poisson::BV + l;
+            if chi[i] <= 0.0 {
+                continue;
+            }
+            let g = *b * poisson::B + glam::IVec3::new((l % 8) as i32, ((l / 8) % 8) as i32, (l / 64) as i32);
+            let p = grid.origin + g.as_vec3() * grid.h;
+            let mut hit = false;
+            for (k, s) in &usable {
+                if s.radial_axial(p).is_some_and(|(r, t)| r <= s.radius_mm && t.abs() <= half) {
+                    hit = true;
+                    outcomes[*k] = KeepOpenOutcome::Cut;
+                }
+            }
+            if hit {
+                chi[i] = 0.0;
+                cut += 1;
+            }
+        }
+    }
+    (cut, outcomes)
+}
+
+/// Radius of the free (unscanned) area of a sheet around `centre`: how far the nearest point of
+/// the sheet, in the plane perpendicular to `normal`, lies from it. That is about the free radius
+/// of a hole whose middle the user clicked; `slab_mm` is how far points may lie off the plane to
+/// count as the sheet, and a nearest point beyond `max_mm` (a click in a wide gap) gives `None`.
+/// A point at `centre` itself (a click that landed on one) is skipped, so the next one is read.
+pub fn free_radius_mm(points: &[(Vec3, Vec3)], centre: Vec3, normal: Vec3, slab_mm: f32, max_mm: f32) -> Option<f32> {
+    let n = normal.normalize_or_zero();
+    if n == Vec3::ZERO || !centre.is_finite() {
+        return None;
+    }
+    let mut best = f32::MAX;
+    for (p, _) in points {
+        let d = *p - centre;
+        let t = d.dot(n);
+        if t.abs() > slab_mm {
+            continue;
+        }
+        let r = (d - n * t).length();
+        // The point the click landed on is not a gap: measure to the next one.
+        if r > 1e-3 {
+            best = best.min(r);
+        }
+    }
+    (best.is_finite() && best <= max_mm).then_some(best)
+}
+
+/// A kept-open site from a click at `centre` (on the surface, project frame) on a cloud of
+/// oriented points: the sheet's normal round it (mean of the normals of the points within
+/// 3.5 mm, which for a hole's middle is the rim of the face clicked, as the wall behind is
+/// further away) and the opening's radius in mm — `radius_mm` as given, or when 0 the free radius of
+/// the scanned gap round the centre, kept to 1–12 mm (2.5 when the points there show no gap).
+/// `None` when no point lies within 6 mm of the centre.
+pub fn keep_open_site(points: &[(Vec3, Vec3)], centre: Vec3, radius_mm: f32) -> Option<KeepOpenSite> {
+    let mut sum = Vec3::ZERO;
+    let mut near = 0usize;
+    let mut nearest: Option<(f32, Vec3)> = None;
+    for (p, n) in points {
+        let d = (*p - centre).length();
+        if d <= 3.5 {
+            sum += *n;
+        }
+        if d <= 6.0 {
+            near += 1;
+            if nearest.is_none_or(|(d0, _)| d < d0) {
+                nearest = Some((d, *n));
+            }
+        }
+    }
+    if near == 0 {
+        return None;
+    }
+    // The sheet's normal; where the centre is too far into a gap for a local mean, the nearest
+    // point's own normal.
+    let normal = if sum.length() > 1e-3 { sum.normalize() } else { nearest.map(|(_, n)| n.normalize_or_zero()).unwrap_or(Vec3::ZERO) };
+    if normal == Vec3::ZERO {
+        return None;
+    }
+    let radius = if radius_mm > 0.0 {
+        radius_mm
+    } else {
+        free_radius_mm(points, centre, normal, 0.8, 12.0).unwrap_or(2.5)
+    };
+    Some(KeepOpenSite { centre, normal, radius_mm: radius.clamp(1.0, 12.0) })
 }
 
 const PX: f64 = 0.5;

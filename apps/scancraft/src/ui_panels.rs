@@ -10,7 +10,7 @@ use crate::app::{Capture, Proposal, ScanCraftApp};
 use crate::project::{AlignState, PassStart};
 use crate::scan_modes::{self, OptionState};
 use crate::file_picker::PickPurpose;
-use crate::model::{ExportFormat, Node, Quality, Stage, Tool, thousands};
+use crate::model::{AlignCheck, ExportFormat, Node, Quality, Stage, Tool, thousands};
 
 /// Status-dot colour of a pass's alignment: a placement in doubt (ambiguous, or an alternative
 /// accepted) is a warning, never the green of a confident one.
@@ -21,6 +21,17 @@ pub(crate) fn align_colour(state: AlignState, t: &Tokens) -> egui::Color32 {
         AlignState::Aligned { .. } => t.agent_ok,
         AlignState::Unaligned => t.warning,
         AlignState::Locating => t.agent_busy,
+    }
+}
+
+/// What a pass's status dot means (hovering the dot).
+fn align_dot_tip(state: AlignState) -> &'static str {
+    match state {
+        AlignState::Reference => "This pass defines the project frame: it does not move",
+        AlignState::Aligned { doubt: Some(_), .. } => "Aligned, but the placement is a guess: check it before Merge",
+        AlignState::Aligned { .. } => "Aligned: placed relative to the other passes",
+        AlignState::Unaligned => "Not aligned yet: Align Pass or Align All places it",
+        AlignState::Locating => "Locating the pass in the project…",
     }
 }
 
@@ -90,6 +101,37 @@ fn dash(v: Option<String>) -> String {
     v.unwrap_or_else(|| "—".to_string())
 }
 
+/// The Align card's "Both ways" value: how the direction check came out, with the numbers that
+/// decided it. A seeded reverse ICP confirmed the fit although the unseeded runs the other way
+/// round disagreed, so the check's own numbers are shown then: `agreement` holds the disagreeing
+/// unseeded runs and would contradict the "Yes".
+pub(crate) fn both_ways_text(c: &AlignCheck) -> String {
+    if c.consistency == scancraft_align::Consistency::ReverseIcp {
+        return match c.reverse_check {
+            Some(a) => format!("Yes · confirmed by a fit from the other pass, {:.1}°, {:.1} mm", a.rotation_deg, a.offset_mm),
+            None => "Yes · confirmed by a fit from the other pass".to_string(),
+        };
+    }
+    match c.agreement {
+        Some(a) if c.consistent => format!("Yes · {:.1}°, {:.1} mm apart", a.rotation_deg, a.offset_mm),
+        Some(a) => format!("No · {:.0}°, {:.0} mm apart", a.rotation_deg, a.offset_mm),
+        None => "Not found the other way".to_string(),
+    }
+}
+
+/// The Align All note about how the pair came out the other way round, when there is one. On a
+/// reverse-ICP edge the unseeded `agreement` disagrees by construction, so the seeded check's
+/// numbers are shown instead.
+pub(crate) fn other_way_note(e: &alignment::EdgeReport) -> Option<String> {
+    if !matches!(e.kind, EdgeKind::Placed | EdgeKind::Confirmed) {
+        return None;
+    }
+    if e.consistency == scancraft_align::Consistency::ReverseIcp {
+        return e.reverse_check.map(|a| format!("Confirmed by a fit from the other pass: {:.1}°, {:.1} mm apart", a.rotation_deg, a.offset_mm));
+    }
+    e.agreement.map(|a| format!("The other way round: {:.1}°, {:.1} mm apart", a.rotation_deg, a.offset_mm))
+}
+
 /// The browser: session tree of scanner, passes and results (`browser::browser`).
 pub fn browser(app: &mut ScanCraftApp, ctx: &egui::Context, bounds: Rect) -> Rect {
     let t = Tokens::get();
@@ -142,6 +184,11 @@ fn tree(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
             selected: sel == Some(Node::Device),
             dim: app.connection.is_none(),
             status: device_status,
+            status_tip: Some(match (&app.connection, app.connecting) {
+                (Some(_), _) => "Connected to the scanner",
+                (None, true) => "Connecting to the scanner…",
+                (None, false) => "No scanner is connected",
+            }),
             count: live,
             tip: Some(&device_tip),
             mark: if sel == Some(Node::Device) { Mark::Here } else { Mark::None },
@@ -216,6 +263,7 @@ fn tree(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                     selected: sel == Some(Node::Pass(p.id)),
                     dim: !p.layer.visible,
                     status: Some(if recording { t.error } else { align_colour(p.meta.alignment, &t) }),
+                    status_tip: Some(if recording { "Capturing into this pass now" } else { align_dot_tip(p.meta.alignment) }),
                     mark: if sel == Some(Node::Pass(p.id)) { Mark::Here } else { branch(frame_selected) },
                     tip: Some(&tip),
                 },
@@ -347,6 +395,7 @@ fn tree(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                         selected: sel == Some(node),
                         dim: k.discarded,
                         status: Some(dot),
+                        status_tip: Some(if k.discarded { "Discarded frame: not fused" } else { quality.label() }),
                         mark: if sel == Some(node) { Mark::Here } else { Mark::None },
                         tip: Some(&tip),
                         ..Default::default()
@@ -537,6 +586,10 @@ fn empty_row_at(ui: &mut egui::Ui, depth: usize, text: &str) {
 /// The properties card: the open tool's parameters, else the stage's settings, then the
 /// selection's facts.
 pub fn properties(app: &mut ScanCraftApp, ctx: &egui::Context, bounds: Rect) -> Rect {
+    // Save Project is a centred modal (save_project_modal), not a card on the right.
+    if app.tool == Some(Tool::SaveProject) {
+        return Rect::NOTHING;
+    }
     let t = Tokens::get();
     let x = bounds.right() - PROPERTIES_WIDTH;
     let max_h = bounds.height().max(80.0);
@@ -573,6 +626,8 @@ pub fn properties(app: &mut ScanCraftApp, ctx: &egui::Context, bounds: Rect) -> 
             let decision = tool.is_none() && app.stage == Stage::Align && (app.poses_preview.is_some() || app.align_preview.is_some() || app.orient_preview.is_some());
             let scan_footer = tool.is_none() && frame.is_none() && app.stage == Stage::Scan;
             let footer_h = if tool.is_some() || decision || scan_footer { t.form_footer_height } else { 0.0 };
+            // A short card shrinks to its content (footer and all); a body taller than the room
+            // left scrolls, which keeps the footer and the card's edge in the window.
             egui::ScrollArea::vertical().auto_shrink([false, true]).max_height((max_h - t.form_header_height - footer_h - 2.0).max(40.0)).show(ui, |ui| {
                 egui::Frame::NONE.inner_margin(Margin { left: 12, right: 12, top: 8, bottom: 10 }).show(ui, |ui| {
                     kit::scope(ui, |ui| match (tool, frame) {
@@ -606,7 +661,6 @@ pub fn properties(app: &mut ScanCraftApp, ctx: &egui::Context, bounds: Rect) -> 
                         Tool::ConnectIp => "Connect",
                         Tool::Export(_) => "Export",
                         Tool::PointPairs(_) => "Align",
-                        Tool::SaveProject => "Save",
                         Tool::AiSegment => "Keep object",
                         _ => "Apply",
                     };
@@ -840,6 +894,10 @@ fn tool_body(app: &mut ScanCraftApp, ui: &mut egui::Ui, tool: Tool) {
                     kit::checkbox(ui, &format!("Sharp edges from {top}"), &mut s.solid_sharp_top).on_hover_text("Treat the most trusted pass as clean and dense: a narrower kernel keeps its edges sharp. Leave off for noisy scans (thin plates can open slits).");
                 }
             }
+            kit::checkbox(ui, "Close tunnels where the scan has no data", &mut s.solid_close_tunnels).on_hover_text(
+                "Cuts and caps narrow tunnels through regions the scanner never saw (the lip at a rim, the flank of a boss). Holes the scanner saw clearly usually stay open. Takes longer.",
+            );
+            solid_keep_section(app, ui);
             kit::note_with_tip(
                 ui,
                 "Builds a closed, watertight solid of a thin-walled part and replaces the mesh. Takes longer than Reconstruct.",
@@ -1014,6 +1072,42 @@ fn save_project_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     kit::note(ui, "Writes one .scancraftz file with the ticked contents (hover an item: what it is needed for). These choices are kept and move to Settings later.");
 }
 
+/// The Save Project modal: the Save card's contents (project folder or bundle, where, and what a
+/// bundle takes) in a centred window, like the close and quit questions. Header ×, a click outside
+/// and Esc cancel (as the card's Cancel did: a close or quit waiting for the save stops too).
+pub fn save_project_modal(app: &mut ScanCraftApp, ctx: &egui::Context) {
+    if app.tool != Some(Tool::SaveProject) {
+        return;
+    }
+    let t = Tokens::get();
+    let blocked = app.tool_blocked(Tool::SaveProject);
+    let actions = kit::Actions { primary: Some(("Save", blocked.is_none())), primary_tip: blocked, cancel: Some("Cancel"), ..Default::default() };
+    let mut choice = None;
+    let max_content = (ctx.input(|i| i.content_rect().height()) * 0.7).max(200.0);
+    let modal = egui::Modal::new(egui::Id::new("save_project_modal")).frame(egui::Frame::NONE.fill(t.dialog_footer).corner_radius(t.radius_xl)).show(ctx, |ui| {
+        ui.set_width(460.0);
+        egui::Frame::NONE.fill(t.dialog_bg).corner_radius(egui::CornerRadius { nw: t.radius_xl, ne: t.radius_xl, sw: 0, se: 0 }).show(ui, |ui| {
+            if kit::dialog_header(ui, Tool::SaveProject.icon(), Tool::SaveProject.title(), true) {
+                choice = Some(kit::Choice::Cancel);
+            }
+            egui::ScrollArea::vertical().max_height(max_content).show(ui, |ui| {
+                egui::Frame::NONE.inner_margin(Margin { left: 12, right: 12, top: 6, bottom: 10 }).show(ui, |ui| kit::scope(ui, |ui| save_project_form(app, ui)));
+            });
+        });
+        if let Some(c) = kit::dialog_footer(ui, &actions).choice {
+            choice = Some(c);
+        }
+    });
+    if modal.should_close() && choice.is_none() {
+        choice = Some(kit::Choice::Cancel);
+    }
+    match choice {
+        Some(kit::Choice::Primary) => app.run_tool(Tool::SaveProject),
+        Some(kit::Choice::Cancel) => app.close_tool(),
+        _ => {}
+    }
+}
+
 /// The point-pair card: the picked pairs and how to pick.
 fn pairs_form(app: &mut ScanCraftApp, ui: &mut egui::Ui, id: u32) {
     let t = Tokens::get();
@@ -1153,8 +1247,10 @@ fn plane_cut_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
         return;
     };
     let source = state.source;
+    let face_refused = state.face_refused;
     let start = match (source, state.fit_rms_mm) {
         (crate::plane_cut::PlaneSource::Table | crate::plane_cut::PlaneSource::Lowest, Some(rms)) => format!("{} ({rms:.2} mm RMS)", source.label()),
+        (crate::plane_cut::PlaneSource::Grid, _) if face_refused => "Grid (not a table)".to_string(),
         _ => source.label().to_string(),
     };
     let (mut offset, mut tilt_x, mut tilt_y, mut flipped, mut picking) = (state.offset_mm, state.tilt_x_deg, state.tilt_y_deg, state.flipped, state.picking);
@@ -1199,7 +1295,12 @@ fn plane_cut_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     if different {
         kit::status_line(ui, "The shown passes stand on different tables. Show one pass at a time.", t.warning);
     } else if source == crate::plane_cut::PlaneSource::Grid {
-        kit::status_line(ui, "No table found: the plane starts at the grid", t.warning);
+        let text = if face_refused {
+            "The cut would delete most of the scan: the plane starts at the grid instead"
+        } else {
+            "No table found: the plane starts at the grid"
+        };
+        kit::status_line(ui, text, t.warning);
     }
     ui.add_space(t.space_4);
     kit::note(ui, "Red points are deleted. Drag the arrow to move the plane, the rings to tilt it.");
@@ -1250,25 +1351,102 @@ pub(crate) fn solid_marker_label(markers: usize, exact: bool) -> String {
     }
 }
 
-fn fill_holes_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
+/// Make Solid's kept-open places: the click tool, the radius of a new marker, and the list with
+/// a remove button each.
+fn solid_keep_section(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get();
-    app.refresh_holes();
-    let s = &mut app.settings;
-    // Slider in boundary length; the holes are listed by it.
-    kit::slider_row(ui, "Max. size", &mut s.fill_max_mm, 5.0..=1000.0, 0, "mm").on_hover_text("Largest hole to fill, measured around its rim (boundary length).");
-    kit::checkbox(ui, "Keep the largest opening", &mut s.fill_keep_largest).on_hover_text("The largest opening is usually the open border of the scan, not a hole.");
-    let Some(h) = &app.holes else { return };
-    let (fill, skip) = h.split(app.settings.fill_max_mm, app.settings.fill_keep_largest);
-    kit::row(ui, "To fill", |ui| kit::value_text(ui, &format!("{fill} of {} holes", h.holes.len()), false));
-    kit::row(ui, "Left open", |ui| kit::value_text(ui, &if app.settings.fill_keep_largest && skip > 0 { format!("{skip} · incl. the border") } else { format!("{skip}") }, false));
-    if let Some(big) = h.holes.first() {
-        kit::row(ui, "Largest", |ui| kit::value_text(ui, &format!("{:.0} mm rim · {:.0} mm across", big.perimeter_mm, big.diameter_mm), false));
+    let n = app.solid_keep.len();
+    kit::row(ui, "Keep open", |ui| kit::value_text(ui, &format!("{n} place{}", if n == 1 { "" } else { "s" }), false));
+    kit::slider_row(ui, "Opening radius", &mut app.settings.solid_keep_radius_mm, 0.0..=10.0, 1, "mm").on_hover_text(
+        "Radius of an opening you mark. At 0 it is measured from the scanned hole round the click (the gap in the points), which suits a screw hole. The smallest opening is 1 mm across.",
+    );
+    // A radius under 1 mm would silently be raised to 1 when the place is marked.
+    if app.settings.solid_keep_radius_mm > 0.0 && app.settings.solid_keep_radius_mm < 1.0 {
+        app.settings.solid_keep_radius_mm = 1.0;
+    }
+    let mut remove = None;
+    if n > 0 {
+        ui.add_space(t.space_4);
+        for (i, site) in app.solid_keep.iter().enumerate() {
+            ui.horizontal(|ui| {
+                kit::value_text(ui, &format!("Opening {} · {:.1} mm radius", i + 1, site.radius_mm), false);
+                if kit::button(ui, "Remove", Button::Normal, true).clicked() {
+                    remove = Some(i);
+                }
+            });
+        }
+    }
+    if let Some(i) = remove {
+        app.remove_keep_open_site(i);
     }
     ui.add_space(t.space_4);
     kit::note_with_tip(
         ui,
-        "Holes to fill are outlined in the view; those left open are grey.",
-        "Each hole is closed with triangles of the surrounding size and shaped to continue the surface around it.",
+        "Click the points in the view where a hole must stay open (a bracket screw hole): Make Solid cuts a round opening through the wall there.",
+        "Without a mark, Make Solid closes a hole it never saw the inside of. A kept opening is cut through the wall at the marked place with the estimated (or your) radius; the solid stays watertight.",
+    );
+}
+
+/// Fill Holes lists this many holes at most (the largest first); the rest are counted.
+const MAX_HOLE_ROWS: usize = 200;
+
+fn fill_holes_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
+    let t = Tokens::get();
+    app.refresh_holes();
+    let s = &mut app.settings;
+    // Slider in boundary length: the starting choice, until holes are picked by hand.
+    kit::slider_row(ui, "Max. size", &mut s.fill_max_mm, 5.0..=1000.0, 0, "mm").on_hover_text("Holes up to this size (measured around their rim) start out chosen. Picking holes by hand replaces the choice.");
+    kit::checkbox(ui, "Keep the largest opening", &mut s.fill_keep_largest).on_hover_text("The largest opening is usually the open border of the scan, not a hole.");
+    let Some(h) = &app.holes else { return };
+    let (fill, skip) = h.split();
+    let n = h.holes.len();
+    kit::row(ui, "To fill", |ui| kit::value_text(ui, &format!("{fill} of {n} hole{}", if n == 1 { "" } else { "s" }), false));
+    let border = app.settings.fill_keep_largest && n > 0 && !h.fills(0);
+    kit::row(ui, "Left open", |ui| kit::value_text(ui, &if border && skip > 0 { format!("{skip} · incl. the border") } else { format!("{skip}") }, false));
+    if let Some(big) = h.holes.first() {
+        kit::row(ui, "Largest", |ui| kit::value_text(ui, &format!("{:.0} mm rim · {:.0} mm across", big.perimeter_mm, big.diameter_mm), false));
+    }
+    ui.add_space(t.space_4);
+    let mut fill_all = false;
+    let mut keep_all = false;
+    ui.horizontal(|ui| {
+        if kit::button(ui, "Fill all", Button::Normal, fill < n).clicked() {
+            fill_all = true;
+        }
+        if kit::button(ui, "Keep all", Button::Normal, fill > 0).clicked() {
+            keep_all = true;
+        }
+    });
+    if fill_all {
+        app.fill_all_holes();
+    }
+    if keep_all {
+        app.keep_all_holes();
+    }
+    let mut toggle = None;
+    if n > 0 {
+        egui::ScrollArea::vertical().id_salt("fill_hole_rows").max_height(180.0).show(ui, |ui| {
+            let Some(h) = &app.holes else { return };
+            for (i, hole) in h.holes.iter().enumerate().take(MAX_HOLE_ROWS) {
+                let mut on = h.fills(i);
+                let label = format!("Hole {} · {:.0} mm rim · {:.1} mm across", i + 1, hole.perimeter_mm, hole.diameter_mm);
+                if kit::checkbox(ui, &label, &mut on).clicked() {
+                    toggle = Some(i);
+                }
+            }
+            if n > MAX_HOLE_ROWS {
+                kit::note(ui, &format!("… and {} smaller holes (not listed)", n - MAX_HOLE_ROWS));
+            }
+        });
+    }
+    if let Some(i) = toggle {
+        app.toggle_hole(i);
+    }
+    ui.add_space(t.space_4);
+    kit::note_with_tip(
+        ui,
+        "Click a hole in the view (or its row) to fill it or keep it open.",
+        "Chosen holes are outlined in orange in the view, the others in grey. Each filled hole is closed with triangles of the surrounding size and shaped to continue the surface around it.",
     );
 }
 
@@ -1601,14 +1779,25 @@ pub(crate) fn poses_preview_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                     (false, None, _) => ("could not be placed".to_string(), t.error),
                     (false, Some(_), q) => {
                         let from = p.parent.map(|id| format!(" · from {}", pass_name(app, id))).unwrap_or_default();
+                        // A pass placed through a pair that was not measured but composed along the
+                        // tree: its RMS says so, or the figure reads as a direct measurement.
+                        let composed = p.parent.and_then(|parent| {
+                            o.edges.iter().find_map(|e| match &e.kind {
+                                EdgeKind::Composed { via } if (e.from, e.to) == (p.id, parent) || (e.from, e.to) == (parent, p.id) => {
+                                    Some(via.iter().map(|id| pass_name(app, *id)).collect::<Vec<_>>().join(" → "))
+                                }
+                                _ => None,
+                            })
+                        });
+                        let composed = composed.map(|via| format!(" · composed via {via}")).unwrap_or_default();
                         // A rival placement is shown for this pass or one it hangs from: nothing measured it here.
                         let q = if p.moved_from_measured() { None } else { q };
                         match q {
                             Some(q) => {
                                 let verdict = alignment::placed_verdict(&q, p.ambiguity.is_some());
-                                (format!("{}{from}", quality_summary_as(&q, verdict)), verdict_colour(verdict, &t))
+                                (format!("{}{from}{composed}", quality_summary_as(&q, verdict)), verdict_colour(verdict, &t))
                             }
-                            None => (format!("placed{from}"), t.warning),
+                            None => (format!("placed{from}{composed}"), t.warning),
                         }
                     }
                 };
@@ -1673,8 +1862,8 @@ pub(crate) fn poses_preview_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                     if let Some(r) = rival_owner(o, (e.from, e.to)).and_then(|q| q.rival).filter(|r| r.chosen && matches!(e.kind, EdgeKind::Placed)) {
                         indented(ui, |ui| kit::status_line(ui, &format!("Shown: the other placement ({:.0} %), not measured · the fit above is the best one's", r.ratio * 100.0), t.warning));
                     }
-                    if let Some(a) = e.agreement.filter(|_| matches!(e.kind, EdgeKind::Placed | EdgeKind::Confirmed)) {
-                        indented(ui, |ui| kit::note(ui, &format!("The other way round: {:.1}°, {:.1} mm apart", a.rotation_deg, a.offset_mm)));
+                    if let Some(note) = other_way_note(e) {
+                        indented(ui, |ui| kit::note(ui, &note));
                     }
                 }
                 if let Some(r) = o.refine {
@@ -1745,11 +1934,7 @@ fn align_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
         kit::row(ui, "Method", |ui| kit::value_text(ui, method, false));
         quality_rows(ui, &q, verdict);
         if let Some(c) = check {
-            let both = match c.agreement {
-                Some(a) if c.consistent => format!("Yes · {:.1}°, {:.1} mm apart", a.rotation_deg, a.offset_mm),
-                Some(a) => format!("No · {:.0}°, {:.0} mm apart", a.rotation_deg, a.offset_mm),
-                None => "Not found the other way".to_string(),
-            };
+            let both = both_ways_text(&c);
             kit::row(ui, "Both ways", |ui| kit::value_text(ui, &both, !c.consistent));
             let symmetry = (preview.placements.len() > 1).then(|| preview.placements[preview.shown.min(preview.placements.len() - 1)].symmetry).flatten();
             if symmetry.is_some() {
@@ -1901,6 +2086,11 @@ fn clean_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
         kit::section_heading(ui, "Object");
         kit::row(ui, "Pass", |ui| kit::value_text(ui, &name, false));
         kit::note(ui, "Merge uses the automatic choice if nothing is pressed.");
+        // A doubtful choice is not painted red (the wording cannot call it an error), so the card
+        // says why the view shows no red.
+        if app.shown_proposal().and_then(|p| p.part(crate::model::CleanTarget::Pass(id))).is_some_and(|part| part.unsure) {
+            kit::note(ui, "Not sure what the object is here, so its points keep the normal colours. Accept the choice, or keep the whole pass.");
+        }
         let why = app.edit_blocked();
         let mut accept = false;
         let mut keep = false;
@@ -1979,7 +2169,9 @@ fn selection_section(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
             let Some(p) = app.passes.iter().find(|p| p.id == id) else { return };
             kit::row(ui, "Name", |ui| kit::value_text(ui, &p.name, false));
             if p.meta.origin.is_imported() {
-                kit::row(ui, "Source", |ui| kit::value_text(ui, &p.meta.origin.label(), false));
+                // The row cuts a long source path: the whole label is in its tooltip.
+                let source = p.meta.origin.label();
+                kit::row(ui, "Source", |ui| kit::value_text(ui, &source, false).on_hover_text(&source));
             }
             kit::row(ui, "Points", |ui| kit::value_text(ui, &thousands(p.layer.len()), false));
             let b = p.layer.cloud.bbox;
@@ -2168,4 +2360,60 @@ pub fn camera_controls(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
 #[cfg(test)]
 pub(crate) fn mesh_card_for_test(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     mesh_body(app, ui);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use scancraft_align::{Agreement, Consistency, Quality};
+
+    fn check(agreement: Option<Agreement>, consistency: Consistency, reverse_check: Option<Agreement>) -> AlignCheck {
+        AlignCheck {
+            reverse: Quality::NONE,
+            agreement,
+            consistency,
+            reverse_check,
+            consistent: matches!(consistency, Consistency::BothDirections | Consistency::ReverseIcp),
+            runs: 6,
+            agreeing: 6,
+            object_only: true,
+            ambiguity: None,
+        }
+    }
+
+    #[test]
+    fn a_reverse_icp_confirmation_shows_the_seeded_check_not_the_disagreeing_runs() {
+        // The unseeded runs the other way round disagree by construction (the align-consistency
+        // case measures 4°/14 mm on the real pair); the seeded reverse ICP settled back on the
+        // fit (0.3°/2.1 mm). The "Yes" must be followed by the numbers that confirmed it.
+        let c = check(Some(Agreement { rotation_deg: 178.0, offset_mm: 41.3 }), Consistency::ReverseIcp, Some(Agreement { rotation_deg: 0.3, offset_mm: 2.1 }));
+        let text = both_ways_text(&c);
+        assert_eq!(text, "Yes · confirmed by a fit from the other pass, 0.3°, 2.1 mm");
+        assert!(!text.contains("178"), "the disagreeing unseeded runs are not shown: {text}");
+    }
+
+    #[test]
+    fn the_both_ways_row_follows_the_unseeded_check_when_that_decided_it() {
+        let agree = Some(Agreement { rotation_deg: 0.2, offset_mm: 1.0 });
+        assert_eq!(both_ways_text(&check(agree, Consistency::BothDirections, None)), "Yes · 0.2°, 1.0 mm apart");
+        assert_eq!(both_ways_text(&check(Some(Agreement { rotation_deg: 40.0, offset_mm: 12.0 }), Consistency::Unconfirmed, None)), "No · 40°, 12 mm apart");
+        assert_eq!(both_ways_text(&check(None, Consistency::NotChecked, None)), "Not found the other way");
+    }
+
+    fn edge(kind: EdgeKind, agreement: Option<Agreement>, consistency: Consistency, reverse_check: Option<Agreement>) -> alignment::EdgeReport {
+        alignment::EdgeReport { from: 1, to: 2, kind, quality: None, verdict: None, agreement, consistency, reverse_check, ambiguity: None }
+    }
+
+    #[test]
+    fn the_align_all_note_uses_the_seeded_check_on_a_reverse_icp_edge() {
+        let e = edge(EdgeKind::Placed, Some(Agreement { rotation_deg: 178.0, offset_mm: 41.3 }), Consistency::ReverseIcp, Some(Agreement { rotation_deg: 0.34, offset_mm: 2.07 }));
+        let note = other_way_note(&e).expect("a note");
+        assert_eq!(note, "Confirmed by a fit from the other pass: 0.3°, 2.1 mm apart");
+        assert!(!note.contains("178"), "{note}");
+        // The unseeded check when that decided the edge.
+        let e = edge(EdgeKind::Confirmed, Some(Agreement { rotation_deg: 0.4, offset_mm: 1.5 }), Consistency::BothDirections, None);
+        assert_eq!(other_way_note(&e).as_deref(), Some("The other way round: 0.4°, 1.5 mm apart"));
+        // No claim on a composed pair.
+        assert_eq!(other_way_note(&edge(EdgeKind::Composed { via: vec![1, 2] }, Some(Agreement { rotation_deg: 1.0, offset_mm: 1.0 }), Consistency::NotChecked, None)), None);
+    }
 }

@@ -6,7 +6,8 @@
 //!
 //! - [`global::align_global`]: no initial guess (FPFH features + RANSAC, then point-to-plane ICP);
 //! - [`global::align_robust`]: `align_global` on several feature grids in both directions, all
-//!   results ranked on one grid, with a check that the two directions agree;
+//!   results ranked on one grid, with a check that the two directions agree (a seeded reverse
+//!   ICP stands in when the other direction's unseeded search fails on a narrow overlap);
 //! - [`graph::align_all`]: every pair of passes measured, a maximum-quality spanning tree from the
 //!   reference, missing pairs composed through it, cycles checked;
 //! - [`pairs::align_point_pairs`]: from >= 3 user-picked correspondences (Horn's closed
@@ -56,7 +57,7 @@ use scancraft_core::Transform;
 
 pub use datum::{datum_frame, AxisDatum, DatumError, DatumFrame, Datums, PlaneDatum, WorldAxis, WorldPlane};
 pub use fit::{Fit, FitConfig, Primitive, Surface};
-pub use global::{align_global, align_robust, Ambiguity, Candidate, GlobalConfig, RobustAlignment, RobustConfig};
+pub use global::{align_global, align_robust, Ambiguity, Candidate, Consistency, GlobalConfig, RobustAlignment, RobustConfig};
 pub use graph::{align_all, ComposedEdge, CycleCheck, EdgeState, GraphConfig, GraphEdge, GraphResult, PathAmbiguity, Rejection};
 pub use markers::{align_markers, Marker, MarkerAlignment, MarkerPlacement};
 pub use merge::{merge, MergeConfig, MergeInput, MergeResult};

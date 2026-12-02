@@ -92,10 +92,30 @@ sees those decisions.
 4. Is it a table? It must hold 10 % of the sample, have 1 % of the points more than 2 mm above
    it, reach beyond what stands on it, and have at most 25 % of the points more than 2 mm below
    it. More may lie below only beside a flat plane (RMS within 1 mm under 0.3 mm), not under it
-   (at most 5 % under its footprint): the desk round a turntable and the turntable's side wall.
-   A curved surface's best plane is not flat and gets no such exception (`saddle_marker_holes`
-   would otherwise lose 93 k of 161 k points).
+   (at most 5 % under its footprint), and at least 25 % of the points below the plane must lie
+   outside its footprint: a support has its surroundings beside it. The desk round a turntable
+   and the turntable's side wall are beside its top; the body below the top face of an object
+   scanned without a table projects onto that face's own outline, and a bump standing on the face
+   can leave far more than 15 % of the points off the plane on the kept side, so counting the
+   kept side alone did not tell such a face from a table. Measured beside shares: demo project's
+   block 18 % (refused), plate on a table 34 %, turntable with the desk and its wall in view 44 %
+   (both kept). A curved surface's best plane is not flat and gets no such exception
+   (`saddle_marker_holes` would otherwise lose 93 k of 161 k points).
 5. No table: the plane starts at the grid (the lowest point, normal +Z) with a warning.
+6. **Safety net** (the app, `plane_cut.rs::start`, not `find_table`): the cut is measured at the
+   current margin, with the points' normals. If it would delete more than half of the shown points
+   and more than 60 % of those are the scan's own body below the plane — more than 3 mm down and
+   not on a surface parallel to the plane (|cos| < 0.9) — the plane is taken for the flat top of
+   an object, not a table: it starts at the grid with the card saying "The cut would delete most of
+   the scan: the plane starts at the grid instead". Find Table (the user's own request) skips the
+   net and places the plane on the face anyway; the card's Deletes count then shows what the cut
+   takes. This catches the case `find_table` still gets
+   wrong: a flat top whose body widens below it puts its sides beside the face, so the beside rule
+   accepts it (measured 83 % of the scan deleted, 78 % of that body; compare 0-0.2 % for the
+   tables of the synthetic scenes and the real Revo scans). Points parallel to the plane below it
+   are not body: that is the desk round a turntable (or a board's table), another support the cut
+   may take with the turntable. Without that, a turntable with the desk all round crossed 60 %
+   (60.2 % deep) and was refused; with it the same scene is 32 % body and stays a table.
 
 ### 3.3 What is kept after the cut (`segment_on_table`)
 
@@ -162,6 +182,22 @@ none, and the disc stayed attached to the box).
   A plate part carrying something taller would be taken as a board and cut; the red tint shows it.
 - A scan with no table whose base is a plate (`ball_r15_marker_holes`): the plate is taken as the
   table. A pass with no table at all starts at the grid and loses its lowest 0.5 mm.
+- A support is told from an object's own face only by what lies below it. A scan that shows
+  hardly any desk beyond the board/turntable (so under 25 % of what lies below is beside it) is
+  refused as a table: the plane starts at the grid. Measured on the test turntables: a 10-15 mm
+  ring of desk round a R 100 turntable is refused (beside 9-21 %), 20 mm is accepted (beside
+  30 %); at 5 mm the desk, wall and turntable are under 25 % of the scan, so the general "much
+  below" check does not fire and the top is accepted again. A refused support still gets a
+  usable start: the grid cut deletes only the desk's own surface and the wall's bottom row (11 %
+  of that scene, nothing of the part standing 30 mm higher), so nothing is lost; Find Table
+  cannot find the turntable either, so Pick Surface places the plane on its top. Pinned by
+  `segment.rs::a_turntable_with_only_a_10_to_15_mm_desk_ring_is_refused_the_small_desk_ring_trade_off`
+  and the app test `plane_cut_on_a_turntable_with_a_thin_desk_ring_starts_at_the_grid_and_keeps_the_part`.
+- A table-less object whose body widens below its flat top can pass every `find_table` check
+  (its sides project beside the face, so the beside rule accepts it). The safety net of §3.2.6
+  refuses the plane and starts at the grid instead; Find Table still places it on the face. A body
+  whose points below its top are mostly a surface parallel to it (a stack of plates) is not
+  caught: it looks like a board under another support.
 - The plane's position is not on the undo stack (Find Table resets it; the fields can be typed).
 - Not seen on screen: the plane, its handles, the tint, the ring labels, the drag feel.
 

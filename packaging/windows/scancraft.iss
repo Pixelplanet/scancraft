@@ -7,7 +7,9 @@
 ; wizard also offers an install for all users (Program Files, needs administrator rights).
 ; Silent install for the current user:
 ;   ScanCraft-Setup-<version>.exe /VERYSILENT /SUPPRESSMSGBOXES /CURRENTUSER [/DIR=<folder>]
-;       [/TASKS="desktopicon,assoc"] [/LOG=<file>]
+;       [/TASKS="desktopicon,assoc,aidownload"] [/LOG=<file>]
+; The task "aidownload" asks the app to download the AI object-segmentation models on its first
+; start (about 380 MB, unchecked by default). Setup itself downloads nothing.
 ; The uninstaller removes the program, its shortcuts and file types and keeps user data: projects,
 ; recordings (%LOCALAPPDATA%\ScanCraft\recordings) and settings (%LOCALAPPDATA%\ScanCraft).
 
@@ -70,6 +72,9 @@ FinishedLabel=Setup has installed [name] on your computer.%n%nClose Revo Scan be
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 Name: "assoc"; Description: "Open .scancraft projects and .scancraftz bundles with ScanCraft"; GroupDescription: "File types:"
+; Nothing is downloaded by Setup itself: it leaves a marker file and the app runs its own verified
+; download on its next start (see WriteAiDownloadRequest below).
+Name: "aidownload"; Description: "Download the AI models (about 380 MB) on first start"; GroupDescription: "AI object segmentation: pick the object to keep with one click in Clean. The models run on this PC; your scans and images are not uploaded. Uses Microsoft DirectML, which has its own licence and diagnostics notice."; Flags: unchecked
 
 [Files]
 Source: "{#StageDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
@@ -199,6 +204,47 @@ begin
     Result := Result + MemoGroupInfo + NewLine + NewLine;
   if MemoTasksInfo <> '' then
     Result := Result + MemoTasksInfo + NewLine;
+end;
+
+// The "Download the AI models (about 380 MB) on first start" task. Setup downloads nothing: it
+// leaves an empty marker file (ai-download-requested) and the app answers it on its next start by
+// running its own SHA-256 verified download, with the licence notices on screen. The checkbox is
+// the consent; its description names the Microsoft DirectML component's own licence and
+// diagnostics notice, so the task does not promise that nothing is sent.
+//  - "Install for me only": the marker goes to this user's %LOCALAPPDATA%\ScanCraft.
+//  - "Install for all users": the marker goes to %PROGRAMDATA%\ScanCraft, so the first start of
+//    any user takes it and that user gets the models in their own %LOCALAPPDATA%; the AI models
+//    are per user. That folder is opened to plain users so the app can take the marker away.
+procedure WriteAiDownloadRequest();
+var
+  Dir, Marker: String;
+  Code: Integer;
+begin
+  if IsAdminInstallMode() then
+    Dir := ExpandConstant('{commonappdata}\ScanCraft')
+  else
+    Dir := ExpandConstant('{localappdata}\ScanCraft');
+  ForceDirectories(Dir);
+  Marker := Dir + '\ai-download-requested';
+  if FileExists(Marker) then begin
+    Log('AI model download already requested: ' + Marker);
+    exit;
+  end;
+  if not SaveStringToFile(Marker, 'ScanCraft: download the AI models (about 380 MB) on first start.' + #13#10, False) then begin
+    Log('Could not write the AI model download request: ' + Marker);
+    exit;
+  end;
+  Log('AI model download requested on first start: ' + Marker);
+  if IsAdminInstallMode() then
+    // The app runs as a plain user, who must be able to take the request away again.
+    Exec(ExpandConstant('{sys}\icacls.exe'), '"' + Dir + '" /grant *S-1-5-32-545:(OI)(CI)M', '',
+      SW_HIDE, ewWaitUntilTerminated, Code);
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if (CurStep = ssPostInstall) and WizardIsTaskSelected('aidownload') then
+    WriteAiDownloadRequest();
 end;
 
 // Removes the old setup's install (its own uninstall.ps1, quietly: recordings and

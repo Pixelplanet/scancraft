@@ -25,6 +25,11 @@
 //! away from the part (`--no-shift` skips it). `--solid` adds Make Solid's components and genus
 //! (all passes at their true poses) for Before A and After at 0.5 mm.
 //!
+//! Each After line also reports what its cut deletes (share of the pass's points) and the share
+//! of those points more than 3 mm below the plane: the measurement behind Plane Cut's safety net
+//! (`scancraft_fusion::cut_deletes_its_body`, `FACE_DEEP_MM`); `safety net fires` marks a pass
+//! where that net would start at the grid.
+//!
 //! Pass (for passes with a table, After at 0.5 mm): part kept >= 98 % of the part points above
 //! margin + 0.1 mm, table and clutter kept <= 0.2 % with no clutter piece, the same choice for
 //! every margin and shift, table fit within 0.05 mm and 0.1°.
@@ -253,6 +258,10 @@ fn run_scene(name: &str, passes: &[PassData], tables: &[Option<(Vec3, Vec3, f32)
             let cut = app_pipeline::plane_cut(&p.points, m);
             let (iso, sure) = app_pipeline::isolate_after_cut(&p.points, &cut);
             let o = Outcome::of(&p.points, labels, &iso.object, iso.fallback, Some(&cut));
+            // What the cut itself deletes, and how much of that lies clearly below the plane
+            // (the safety net's measurement: `plane_cut.rs`, `FACE_DEEP_MM`).
+            let removed = cut.kept.iter().filter(|k| !**k).count();
+            let deep = p.points.iter().zip(&cut.kept).filter(|(q, k)| !**k && cut.table.plane.height_of(Vec3::from(q.position)) < -scancraft_fusion::FACE_DEEP_MM).count();
             let fit_error = table.map(|(tp, tn, _)| {
                 let fp = cut.table.plane.point;
                 let fnrm = cut.table.plane.normal;
@@ -269,6 +278,8 @@ fn run_scene(name: &str, passes: &[PassData], tables: &[Option<(Vec3, Vec3, f32)
             after.push(json!({
                 "margin_mm": m, "outcome": o.json(), "source": source, "sure": if sure.is_finite() { json!(sure) } else { json!(null) },
                 "fit_offset_mm": fit_error.map(|e| e.0), "fit_angle_deg": fit_error.map(|e| e.1),
+                "cut_removed": removed, "cut_removed_share": removed as f64 / p.points.len().max(1) as f64,
+                "cut_deep_share": deep as f64 / removed.max(1) as f64, "face_not_table": cut.face_not_table,
                 "seconds_cut": cut.seconds, "seconds_isolate": iso.seconds,
             }));
         }
@@ -327,6 +338,7 @@ fn solid_check(dir: &Path, truth: &Truth, passes: &[PassData], isolations: &[(Is
 fn header(margins: &[f32]) -> String {
     let mut s = String::from("Plane Cut on the synthetic scenes (app defaults; passes as imported, unplaced)\n");
     s.push_str("part: part points kept / all part points; table: table and clutter points kept; pieces: kept pieces (clutter pieces)\n");
+    s.push_str("deletes: share of the pass the cut removes (in brackets: share of those points more than 3 mm below the plane)\n");
     s.push_str(&format!(
         "Before A = import isolation today; Before B = old Remove Plane (2 mm) + isolation; After = Plane Cut at its automatic placement + isolation (margins {})\n\n",
         margins.iter().map(|m| format!("{m}")).collect::<Vec<_>>().join(" / ")
@@ -370,15 +382,22 @@ fn row_text(r: &Value, _margins: &[f32]) -> String {
             _ => String::new(),
         };
         let sure = a["sure"].as_f64().map_or(String::new(), |v| format!(" x{v:.1}"));
+        let removed_share = 100.0 * a["cut_removed_share"].as_f64().unwrap_or(0.0);
+        let deep_share = 100.0 * a["cut_deep_share"].as_f64().unwrap_or(0.0);
+        let face = if a["face_not_table"].as_bool().unwrap_or(false) { ", safety net fires" } else { "" };
         s.push_str(&format!(
-            "    After {:.1} mm    {} | above {} lost-in-margin {} | {}{}{}\n",
+            "    After {:.1} mm    {} | above {} lost-in-margin {} | {}{}{} | deletes {:.1} % ({:.1} % > {} mm below{})\n",
             a["margin_mm"].as_f64().unwrap_or(0.0),
             short(o),
             o["part_above_margin"],
             o["part_in_margin"],
             a["source"].as_str().unwrap_or(""),
             fit,
-            sure
+            sure,
+            removed_share,
+            deep_share,
+            scancraft_fusion::FACE_DEEP_MM,
+            face
         ));
     }
     s
@@ -470,13 +489,35 @@ fn real_scan(path: &Path) {
     let before = app_pipeline::isolate(points);
     let cut = app_pipeline::plane_cut(points, 0.5);
     let (after, sure) = app_pipeline::isolate_after_cut(points, &cut);
+    let removed_deep = points.iter().zip(&cut.kept).filter(|(q, k)| !**k && cut.table.plane.height_of(Vec3::from(q.position)) < -scancraft_fusion::FACE_DEEP_MM).count();
     let both = before.object.iter().zip(&after.object).filter(|(a, b)| **a && **b).count();
+    let extra = after.kept.saturating_sub(both);
     let removed = cut.kept.iter().filter(|k| !**k).count();
     println!("{}: {} points", path.display(), points.len());
     println!("    Before A        kept {:>8} (fallback {})", before.kept, before.fallback);
+    let deep_share = 100.0 * removed_deep as f64 / removed.max(1) as f64;
+    let face = if cut.face_not_table { ", the safety net would start at the grid" } else { "" };
     match cut.fit {
-        Some(f) => println!("    Plane Cut       {:?} normal {:.4} {:.4} {:.4}, {} inliers, {:.3} mm RMS: deletes {removed}", f.source, f.plane.normal.x, f.plane.normal.y, f.plane.normal.z, f.inliers, f.rms_mm),
-        None => println!("    Plane Cut       grid (no table): deletes {removed}"),
+        Some(f) => println!(
+            "    Plane Cut       {:?} normal {:.4} {:.4} {:.4}, {} inliers, {:.3} mm RMS: deletes {removed} ({:.1} % of the scan, {:.1} % more than {} mm below{face})",
+            f.source,
+            f.plane.normal.x,
+            f.plane.normal.y,
+            f.plane.normal.z,
+            f.inliers,
+            f.rms_mm,
+            100.0 * removed as f64 / points.len().max(1) as f64,
+            deep_share,
+            scancraft_fusion::FACE_DEEP_MM
+        ),
+        None => println!("    Plane Cut       grid (no table): deletes {removed} ({:.1} % of the scan, {:.1} % of them more than {} mm below)", 100.0 * removed as f64 / points.len().max(1) as f64, deep_share, scancraft_fusion::FACE_DEEP_MM),
     }
-    println!("    After 0.5 mm    kept {:>8} (fallback {}, margin {sure:.2}); of Before A's object {both} ({:.1} %)", after.kept, after.fallback, 100.0 * both as f64 / before.kept.max(1) as f64);
+    println!(
+        "    After 0.5 mm    kept {:>8} (fallback {}, margin {sure:.2}, {:.2} s cut + {:.2} s isolate); of Before A's object {both} ({:.1} %), {extra} beyond Before A",
+        after.kept,
+        after.fallback,
+        cut.seconds,
+        after.seconds,
+        100.0 * both as f64 / before.kept.max(1) as f64
+    );
 }

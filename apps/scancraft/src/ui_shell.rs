@@ -101,38 +101,33 @@ pub fn app_bar(app: &mut ScanCraftApp, root: &mut egui::Ui) {
         });
         x += 26.0;
         kit::app_bar_separator(ui.painter(), r, x);
-        // The project tabs, as SolidCraft's document tabs: name, a dot while it has unsaved
-        // changes, a close button; the pills on the right limit how wide they may get.
-        project_tabs(app, ui, r, x + 10.0, r.right() - 325.0);
-        // AI Pack status pill (opens the consent / download / local-folder setup dialog).
-        let (ai_dot, ai_text) = if app.ai_status.ready {
-            (t.agent_ok, "AI Ready")
-        } else {
-            (t.text_dim, "AI Pack")
-        };
-        let ai_pill = kit::app_bar_pill(ui, r.right() - 225.0, r, ai_dot, ai_text)
-            .on_hover_text(format!("SAM 2.1 + DirectML AI Pack: {}", app.ai_status.provider_summary));
-        if ai_pill.clicked() {
-            app.refresh_ai_status();
-            app.ai_pack_modal = true;
-        }
-        // Connection pill at the right.
+        // Connection pill at the right, with a widget id of its own: two pills once shared one,
+        // and a click on the scanner pill opened the removed AI pill's dialog. The project tabs
+        // fill the room left of it.
         let (dot, text) = match &app.connection {
             Some(c) => (t.agent_ok, format!("{} connected", c.short_name())),
             None if app.connecting => (t.agent_busy, "Connecting…".to_string()),
             None => (t.text_dim, "No scanner".to_string()),
         };
-        crate::ui_history::timeline(app, ui.ctx(), history_anchor);
-        let pill = kit::app_bar_pill(ui, r.right() - 10.0, r, dot, &text);
+        let pill = ui.push_id("connection_pill", |ui| kit::app_bar_pill(ui, r.right() - 10.0, r, dot, &text)).inner;
         let pill = match &app.connection {
             Some(c) => pill.on_hover_text(format!("{} · {}\nSerial {}\nFirmware {}", c.info.model, c.info.active_transport.description(), c.info.serial_number, c.info.firmware_version)),
             None => pill.on_hover_text("Open the Connect tab to find a scanner"),
         };
+        project_tabs(app, ui, r, x + 10.0, pill.rect.left() - 12.0);
+        crate::ui_history::timeline(app, ui.ctx(), history_anchor);
         if pill.clicked() {
             app.stage = Stage::Connect;
             app.tool = None;
         }
     });
+}
+
+/// The width a tab needs for a name `text_w` wide: its insets, the unsaved dot, the close
+/// button, and the small box in front of a bundle's name (without that room the name was
+/// ellipsised although the tab had space). 96–220 pt.
+fn tab_width(text_w: f32, bundle: bool) -> f32 {
+    (text_w + 12.0 + 12.0 + 18.0 + 6.0 + if bundle { 13.0 } else { 0.0 }).clamp(96.0, 220.0)
 }
 
 /// The tab strip between `left` and `right`: click a tab to switch to it, × to close it (asks
@@ -144,11 +139,11 @@ fn project_tabs(app: &mut ScanCraftApp, ui: &mut egui::Ui, bar: Rect, left: f32,
     let labels = app.tab_labels();
     let blocked = app.tabs_blocked();
     let (gap, close_w, dot_w, pad) = (4.0, 18.0, 12.0, 12.0);
-    let (min_w, max_w, overflow_w) = (96.0, 220.0, 28.0);
+    let overflow_w = 28.0;
     let font = fonts::semibold(t.font_label);
     let widths: Vec<f32> = labels
         .iter()
-        .map(|l| (ui.painter().layout_no_wrap(l.name.clone(), font.clone(), t.app_bar_text).size().x + pad + dot_w + close_w + 6.0).clamp(min_w, max_w))
+        .map(|l| tab_width(ui.painter().layout_no_wrap(l.name.clone(), font.clone(), t.app_bar_text).size().x, l.work_dir.is_some()))
         .collect();
     let room = (right - left).max(0.0);
     let fits = widths.iter().sum::<f32>() + gap * labels.len().saturating_sub(1) as f32 <= room;
@@ -503,7 +498,7 @@ fn rb(id: &'static str, icon: &'static str, label: &'static str, blocked: Option
 
 /// The button groups of the current stage's ribbon, split out of [`ribbon`] so the disabled-tip
 /// rule stays structural (`rb`): enabled == `blocked.is_none()` and the tip is the reason.
-fn ribbon_groups(app: &ScanCraftApp) -> Vec<RibbonGroup<'static>> {
+pub(crate) fn ribbon_groups(app: &ScanCraftApp) -> Vec<RibbonGroup<'static>> {
     let connected = app.connection.is_some();
     let idle = app.capture == Capture::Idle;
     let tool = app.tool;
@@ -610,7 +605,14 @@ fn ribbon_groups(app: &ScanCraftApp) -> Vec<RibbonGroup<'static>> {
                         app.previewing,
                         "Show the camera image without capturing",
                     ),
-                    rb("inset", "inspect", "Camera Inset", None, app.show_inset, "Show the camera image over the view while live"),
+                    rb(
+                        "inset",
+                        "inspect",
+                        "Camera Inset",
+                        (!connected).then_some("Connect a scanner first"),
+                        app.show_inset,
+                        "Show the camera image over the view while live",
+                    ),
                 ],
             },
             RibbonGroup {
@@ -714,13 +716,27 @@ fn ribbon_groups(app: &ScanCraftApp) -> Vec<RibbonGroup<'static>> {
                         pressed(Tool::IsolateObject),
                         "Keep the object: the table, marker blocks and loose fragments go. Click a cluster to keep it, Shift+click to leave one out",
                     ),
+                    // Always visible and clickable: without the AI models it opens the install
+                    // dialog instead of doing nothing (the tool card offers it too).
                     rb(
                         "ai_segment",
                         "filter",
                         "AI Segment",
-                        app.tool_blocked(Tool::AiSegment).filter(|_| !pressed(Tool::AiSegment)),
+                        if app.ai_status.ready {
+                            app.tool_blocked(Tool::AiSegment).filter(|_| !pressed(Tool::AiSegment))
+                        } else if app.busy.is_some() {
+                            Some("Another operation is running")
+                        } else if app.capture != Capture::Idle {
+                            Some("Stop the capture first")
+                        } else {
+                            None
+                        },
                         pressed(Tool::AiSegment),
-                        "Click an RGB keyframe to segment the object across all keyframes with SAM 2.1",
+                        if app.ai_status.ready {
+                            "Click an RGB keyframe to pick the object to keep across all keyframes with SAM 2.1"
+                        } else {
+                            crate::ai_pack::INSTALL_TOOLTIP
+                        },
                     ),
                     rb("outliers", "filter", "Outliers", app.tool_blocked(Tool::Outliers), pressed(Tool::Outliers), "Delete points far from their neighbours (Merge's statistical outlier test)"),
                     rb("strays", "section", "Remove Strays", app.tool_blocked(Tool::Strays).filter(|_| !pressed(Tool::Strays)), pressed(Tool::Strays), "Delete the laser-line strays just behind the surface, on each shown pass"),
@@ -900,4 +916,20 @@ pub fn ribbon(app: &mut ScanCraftApp, ui: &mut egui::Ui, rect: Rect) {
 /// "ScanCraft 0.3.0", the window title and the status bar.
 pub fn window_title() -> String {
     format!("ScanCraft {}", env!("CARGO_PKG_VERSION"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_bundle_tab_reserves_room_for_the_box_before_its_name() {
+        // The bundle box is drawn 13 pt before the name: the tab must reserve it, or the name is
+        // ellipsised although the tab has space (it was).
+        assert_eq!(tab_width(120.0, true), tab_width(120.0, false) + 13.0);
+        assert!(tab_width(120.0, true) >= 120.0 + 12.0 + 13.0 + 12.0 + 18.0 + 6.0);
+        // Tabs still stay within 96–220 pt.
+        assert_eq!(tab_width(500.0, true), 220.0);
+        assert_eq!(tab_width(1.0, true), 96.0);
+    }
 }

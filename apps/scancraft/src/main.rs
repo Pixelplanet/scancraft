@@ -212,6 +212,7 @@ impl eframe::App for ScanCraft {
         ui_shell::lock_prompt(&mut self.app, &ctx);
         ui_shell::conflict_prompt(&mut self.app, &ctx);
         ui_shell::close_prompt(&mut self.app, &ctx);
+        ui_panels::save_project_modal(&mut self.app, &ctx);
         // Save All on quit has saved everything.
         if std::mem::take(&mut self.app.close_window) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -329,6 +330,9 @@ fn main() -> eframe::Result<()> {
             // Bundles a crash left open: one question (not in scripted runs).
             if script.is_none() {
                 app.check_leftovers();
+                // The installer's "Download the AI models on first start" task (the checkbox is
+                // the consent): its download starts now, with the dialog showing the notices.
+                app.start_installer_ai_download();
             }
             if let Some(path) = cli.project.clone() {
                 app.request_open(storage::OpenRequest::Path(path));

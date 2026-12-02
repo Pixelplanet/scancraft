@@ -707,6 +707,23 @@ fn screw_hole_in_a_bracket_plate_is_no_marker_and_stays_open() {
 }
 
 #[test]
+fn the_surgery_is_one_fixed_stage_after_extract() {
+    // The stage is pushed after `extract` is closed, so its time is not also inside the extract
+    // stage, and its name does not carry the kept count (tools key on it).
+    let pts = bracket_plate(40.0, 40.0, true);
+    let cfg = SolidConfig { cell_mm: 0.3, surgery: Some(SurgeryConfig::default()), ..Default::default() };
+    let res = build_solid(&pts, &[], &cfg);
+    let names: Vec<&str> = res.report.stages.iter().map(|s| s.0.as_str()).collect();
+    assert_eq!(names.iter().filter(|n| **n == "surgery").count(), 1, "{names:?}");
+    assert!(!names.iter().any(|n| n.starts_with("surgery (")), "{names:?}");
+    let ex = names.iter().position(|n| *n == "extract").unwrap_or_else(|| panic!("no extract stage: {names:?}"));
+    let su = names.iter().position(|n| *n == "surgery").unwrap_or_else(|| panic!("no surgery stage: {names:?}"));
+    assert_eq!(su, ex + 1, "{names:?}");
+    let sum: f64 = res.report.stages.iter().map(|s| s.1).sum();
+    assert!((res.report.total_seconds() - sum).abs() < 1e-9, "{} vs {sum}", res.report.total_seconds());
+}
+
+#[test]
 fn through_hole_without_a_scanned_bore_is_not_filled() {
     // The narrow bracket plate with its bore not scanned: nothing on the hole's axis on either
     // side, so the hole filler leaves it open (it is not a gap in one face of a wall).
@@ -2085,4 +2102,13 @@ fn solid_input_dump_keeps_scan_ids_and_scanless_markers() {
     std::fs::write(&blocker, b"x").expect("blocker file");
     assert!(dump_solid_input(&blocker.join("dump"), &input, &markers).is_err());
     std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn the_surgery_keeps_at_least_one_cell_round_a_kept_site() {
+    // The extracted bore can lie about one band cell outside the nominal cylinder the kept-open
+    // cut zeroes, so the surgery's keep-out margin grows with the Make Solid cell (up to 1.5 mm
+    // on the card) and never falls below the 0.5 mm floor.
+    assert_eq!(keep_open_margin(0.4), holes::KEEP_OPEN_MARGIN_MM);
+    assert_eq!(keep_open_margin(1.5), 1.5);
 }
