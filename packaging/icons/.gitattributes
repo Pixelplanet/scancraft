@@ -1,0 +1,4 @@
+# Generated icon SVGs and Freedesktop files always use LF so make_icon.py leaves git status clean on every OS.
+*.svg text eol=lf
+*.xml text eol=lf
+*.desktop text eol=lf

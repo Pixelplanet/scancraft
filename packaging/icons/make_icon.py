@@ -67,12 +67,14 @@ BADGE_RECORD = (239, 68, 68, 255)      # #EF4444 red
 BADGE_MOCK = (245, 158, 11, 255)       # #F59E0B amber
 BADGE_RING = (22, 25, 31, 255)         # #16191F dark cutout ring
 
-# Document sheet palette
+# Document / archive palette
 DOC_BG = (31, 35, 44, 255)             # #1F232C
 DOC_FOLD = (54, 61, 74, 255)           # #363D4A
-DOC_BORDER = (78, 86, 102, 255)        # #4E5666
-PILL_SCAN = (14, 165, 233, 255)        # #0EA5E9
-PILL_BUNDLE = (58, 136, 238, 255)      # #3A88EE
+DOC_BORDER = (94, 104, 122, 255)       # #5E687A (legible on both light & dark Explorer backgrounds)
+PILL_SCAN = (14, 165, 233, 255)        # #0EA5E9 cyan for .scancraft project
+BUNDLE_AMBER = (245, 158, 11, 255)     # #F59E0B amber/gold for .scancraftz ZIP bundle
+BUNDLE_AMBER_DARK = (180, 112, 8, 255) # #B47008 amber outline/shade
+BUNDLE_ZIP_DARK = (26, 29, 36, 255)    # #1A1D24 zipper teeth contrast
 
 
 def lerp(a: tuple[float, float], b: tuple[float, float], t: float) -> tuple[float, float]:
@@ -331,57 +333,97 @@ def render_app_icon(size: int, variant: str = "main", small_override: bool | Non
 
 
 def render_document_icon(size: int, kind: str = "project") -> Image.Image:
-    """Renders a dark folded-corner document icon for .scancraft (project) or .scancraftz (bundle)."""
+    """Renders distinct icons for .scancraft (folded document + cyan) and .scancraftz (ZIP box + amber)."""
     small = size <= 32
     supersample = 4 if size >= 256 else 8
     n = size * supersample
     img = Image.new("RGBA", (n, n), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
 
-    x0, y0 = n * 0.14, n * 0.06
-    x1, y1 = n * 0.86, n * 0.94
-    fold = n * 0.20
-    border_w = max(2, int(n * 0.022))
+    if kind == "project":
+        x0, y0 = n * 0.14, n * 0.06
+        x1, y1 = n * 0.86, n * 0.94
+        fold = n * (0.24 if small else 0.21)
+        border_w = max(2, int(n * (0.048 if small else 0.024)))
 
-    # Main document polygon with cut top-right corner
-    page_poly = [(x0, y0), (x1 - fold, y0), (x1, y0 + fold), (x1, y1), (x0, y1)]
-    d.polygon(page_poly, fill=DOC_BG)
-    d.line(page_poly + [page_poly[0]], fill=DOC_BORDER, width=border_w, joint="curve")
+        # Folded-corner document page
+        page_poly = [(x0, y0), (x1 - fold, y0), (x1, y0 + fold), (x1, y1), (x0, y1)]
+        d.polygon(page_poly, fill=DOC_BG)
+        d.line(page_poly + [page_poly[0]], fill=DOC_BORDER, width=border_w, joint="curve")
 
-    # Folded corner triangle
-    fold_poly = [(x1 - fold, y0), (x1 - fold, y0 + fold), (x1, y0 + fold)]
-    d.polygon(fold_poly, fill=DOC_FOLD)
-    d.line(fold_poly + [fold_poly[0]], fill=DOC_BORDER, width=max(1, border_w // 2))
+        # Folded corner triangle
+        fold_poly = [(x1 - fold, y0), (x1 - fold, y0 + fold), (x1, y0 + fold)]
+        d.polygon(fold_poly, fill=DOC_FOLD)
+        d.line(fold_poly + [fold_poly[0]], fill=DOC_BORDER, width=max(1, border_w // 2))
 
-    # Centerpiece: ScanCraft laser-scanned cube
-    draw_laser_cube(img, cx=n * 0.50, cy=n * 0.44, r=n * 0.22, small=small, with_glow=True)
+        # Centerpiece: ScanCraft laser-scanned cube
+        draw_laser_cube(img, cx=n * 0.50, cy=n * (0.43 if small else 0.44), r=n * (0.23 if small else 0.22), small=small, with_glow=True)
 
-    # Bottom accent pill bar
-    pill_color = PILL_SCAN if kind == "project" else PILL_BUNDLE
-    px0, py0 = n * 0.22, n * 0.72
-    px1, py1 = n * 0.78, n * 0.86
-    d = ImageDraw.Draw(img)
-    d.rounded_rectangle([px0, py0, px1, py1], radius=(py1 - py0) * 0.45, fill=pill_color)
+        # Bold cyan bottom pill bar
+        px0, py0 = n * (0.19 if small else 0.22), n * (0.71 if small else 0.72)
+        px1, py1 = n * (0.81 if small else 0.78), n * (0.89 if small else 0.86)
+        d = ImageDraw.Draw(img)
+        d.rounded_rectangle([px0, py0, px1, py1], radius=(py1 - py0) * 0.45, fill=PILL_SCAN)
 
-    if not small:
-        # Clean geometric stripes / glyph inside pill to distinguish project vs bundle cleanly at all DPIs
-        mid_y = (py0 + py1) / 2
-        if kind == "project":
-            # Three crisp horizontal scan-line bars inside the cyan pill
+        if not small:
+            mid_y = (py0 + py1) / 2
             bar_h = max(2, int((py1 - py0) * 0.14))
             d.line([(px0 + n * 0.08, mid_y), (px1 - n * 0.08, mid_y)], fill=(255, 255, 255, 240), width=bar_h)
             dot_r = (py1 - py0) * 0.18
             for fx in (0.34, 0.50, 0.66):
                 cx_d = n * fx
                 d.ellipse([cx_d - dot_r, mid_y - dot_r, cx_d + dot_r, mid_y + dot_r], fill=(255, 255, 255, 255))
-        else:
-            # Archive / zip teeth inside the cobalt pill (.scancraftz bundle)
-            tooth_w = n * 0.045
-            tooth_h = (py1 - py0) * 0.28
-            for i in range(6):
-                tx = px0 + n * 0.09 + i * n * 0.068
-                ty = mid_y - tooth_h if i % 2 == 0 else mid_y
-                d.rectangle([tx, ty, tx + tooth_w, ty + tooth_h], fill=(255, 255, 255, 240))
+    else:
+        # .scancraftz ZIP bundle: rounded archive box with bold amber top zipper lid & amber bottom clasp
+        x0, y0 = n * 0.10, n * 0.08
+        x1, y1 = n * 0.90, n * 0.92
+        rad = n * 0.11
+        border_w = max(2, int(n * (0.052 if small else 0.026)))
+
+        # Archive container body
+        d.rounded_rectangle([x0, y0, x1, y1], radius=rad, fill=DOC_BG, outline=BUNDLE_AMBER, width=border_w)
+
+        # Top amber zipper header band (immediately separates bundle from folded page at 16 px)
+        lid_h = n * (0.20 if small else 0.17)
+        d.rounded_rectangle([x0, y0, x1, y0 + lid_h], radius=rad, fill=BUNDLE_AMBER)
+        d.rectangle([x0, y0 + lid_h * 0.55, x1, y0 + lid_h], fill=BUNDLE_AMBER)
+        # Re-stroke outer border cleanly over the lid corners
+        d.rounded_rectangle([x0, y0, x1, y1], radius=rad, outline=BUNDLE_AMBER, width=border_w)
+
+        # Alternating dark zipper teeth along the top amber band
+        teeth_count = 4 if small else 7
+        tooth_span = (x1 - x0) * 0.74
+        start_x = x0 + (x1 - x0 - tooth_span) / 2
+        step = tooth_span / teeth_count
+        tw = step * 0.58
+        th = lid_h * 0.30
+        mid_lid = y0 + lid_h * 0.52
+        for i in range(teeth_count):
+            tx = start_x + i * step
+            ty = mid_lid - th if i % 2 == 0 else mid_lid
+            d.rectangle([tx, ty, tx + tw, ty + th], fill=BUNDLE_ZIP_DARK)
+
+        # Centerpiece: ScanCraft laser-scanned cube inside the archive box
+        draw_laser_cube(img, cx=n * 0.50, cy=n * (0.50 if small else 0.49), r=n * (0.21 if small else 0.21), small=small, with_glow=True)
+
+        # Bold amber bottom zipper pull / archive bar
+        px0, py0 = n * (0.19 if small else 0.22), n * (0.74 if small else 0.74)
+        px1, py1 = n * (0.81 if small else 0.78), n * (0.88 if small else 0.86)
+        d = ImageDraw.Draw(img)
+        d.rounded_rectangle([px0, py0, px1, py1], radius=(py1 - py0) * 0.42, fill=BUNDLE_AMBER)
+        if not small:
+            # Zipper pull tab loop in center of bottom bar
+            pull_w = n * 0.13
+            pull_h = (py1 - py0) * 0.58
+            pcx = n * 0.50
+            pcy = (py0 + py1) / 2
+            d.rounded_rectangle(
+                [pcx - pull_w / 2, pcy - pull_h / 2, pcx + pull_w / 2, pcy + pull_h / 2],
+                radius=pull_h * 0.35,
+                fill=BUNDLE_ZIP_DARK,
+            )
+            hole_r = pull_h * 0.22
+            d.ellipse([pcx - hole_r, pcy - hole_r, pcx + hole_r, pcy + hole_r], fill=BUNDLE_AMBER)
 
     return img.resize((size, size), Image.LANCZOS)
 
@@ -544,36 +586,23 @@ def make_mark_svg() -> str:
 
 
 def make_symbolic_svg() -> str:
-    """16x16 Freedesktop monochrome symbolic icon (GNOME/KDE high-contrast & top bars)."""
+    """16x16 Freedesktop monochrome symbolic icon (#2e3436 GNOME symbolic grey; GTK recolours it)."""
     return """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16">
   <!-- Solid lower half -->
-  <polygon points="2.8,8.8 8,8.8 13.2,8.8 13.2,11.2 8,14.2 2.8,11.2" fill="#FFFFFF"/>
+  <polygon points="2.8,8.8 8,8.8 13.2,8.8 13.2,11.2 8,14.2 2.8,11.2" fill="#2e3436"/>
   <!-- Upper wireframe half -->
-  <polyline points="2.8,7.2 2.8,4.8 8,1.8 13.2,4.8 13.2,7.2" fill="none" stroke="#FFFFFF" stroke-width="1.25" stroke-linejoin="round" stroke-linecap="round"/>
-  <polyline points="2.8,4.8 8,7.6 13.2,4.8" fill="none" stroke="#FFFFFF" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round" opacity="0.75"/>
+  <polyline points="2.8,7.2 2.8,4.8 8,1.8 13.2,4.8 13.2,7.2" fill="none" stroke="#2e3436" stroke-width="1.25" stroke-linejoin="round" stroke-linecap="round"/>
+  <polyline points="2.8,4.8 8,7.6 13.2,4.8" fill="none" stroke="#2e3436" stroke-width="1.0" stroke-linejoin="round" stroke-linecap="round" opacity="0.75"/>
   <!-- Horizontal laser scan line -->
-  <rect x="0.8" y="7.3" width="14.4" height="1.4" rx="0.7" fill="#FFFFFF"/>
+  <rect x="0.8" y="7.3" width="14.4" height="1.4" rx="0.7" fill="#2e3436"/>
 </svg>
 """
 
 
 def make_document_svg(kind: str = "project") -> str:
-    cube = _cube_svg_group(256.0, 226.0, 112.0, small=False)
-    pill_color = "#0EA5E9" if kind == "project" else "#3A88EE"
     if kind == "project":
-        pill_detail = """  <line x1="154" y1="404" x2="358" y2="404" stroke="#FFFFFF" stroke-width="10" stroke-linecap="round" opacity="0.92"/>
-  <circle cx="174" cy="404" r="13" fill="#FFFFFF"/>
-  <circle cx="256" cy="404" r="13" fill="#FFFFFF"/>
-  <circle cx="338" cy="404" r="13" fill="#FFFFFF"/>"""
-    else:
-        teeth = []
-        for i in range(6):
-            tx = 158 + i * 35
-            ty = 384 if i % 2 == 0 else 404
-            teeth.append(f'  <rect x="{tx}" y="{ty}" width="22" height="20" rx="3" fill="#FFFFFF" opacity="0.94"/>')
-        pill_detail = "\n".join(teeth)
-
-    return f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+        cube = _cube_svg_group(256.0, 226.0, 112.0, small=False)
+        return f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
   <defs>
     <linearGradient id="c-lit" x1="0%" y1="0%" x2="0%" y2="100%">
       <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.95"/>
@@ -583,11 +612,45 @@ def make_document_svg(kind: str = "project") -> str:
       <feGaussianBlur stdDeviation="7"/>
     </filter>
   </defs>
-  <polygon points="72,32 338,32 440,134 440,480 72,480" fill="#1F232C" stroke="#4E5666" stroke-width="11" stroke-linejoin="round"/>
-  <polygon points="338,32 338,134 440,134" fill="#363D4A" stroke="#4E5666" stroke-width="6" stroke-linejoin="round"/>
+  <polygon points="72,32 332,32 440,140 440,480 72,480" fill="#1F232C" stroke="#5E687A" stroke-width="12" stroke-linejoin="round"/>
+  <polygon points="332,32 332,140 440,140" fill="#363D4A" stroke="#5E687A" stroke-width="6" stroke-linejoin="round"/>
 {cube}
-  <rect x="112" y="368" width="288" height="72" rx="32" fill="{pill_color}"/>
-{pill_detail}
+  <rect x="112" y="368" width="288" height="72" rx="32" fill="#0EA5E9"/>
+  <line x1="154" y1="404" x2="358" y2="404" stroke="#FFFFFF" stroke-width="10" stroke-linecap="round" opacity="0.92"/>
+  <circle cx="174" cy="404" r="13" fill="#FFFFFF"/>
+  <circle cx="256" cy="404" r="13" fill="#FFFFFF"/>
+  <circle cx="338" cy="404" r="13" fill="#FFFFFF"/>
+</svg>
+"""
+
+    cube = _cube_svg_group(256.0, 252.0, 108.0, small=False)
+    teeth = []
+    for i in range(7):
+        tx = 104 + i * 44
+        ty = 60 if i % 2 == 0 else 86
+        teeth.append(f'  <rect x="{tx}" y="{ty}" width="26" height="24" rx="3" fill="#1A1D24"/>')
+    teeth_svg = "\n".join(teeth)
+    return f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="c-lit" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.95"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0"/>
+    </linearGradient>
+    <filter id="c-glow" x="-30%" y="-200%" width="160%" height="500%">
+      <feGaussianBlur stdDeviation="7"/>
+    </filter>
+    <clipPath id="bundle-clip">
+      <rect x="52" y="42" width="408" height="428" rx="56"/>
+    </clipPath>
+  </defs>
+  <rect x="52" y="42" width="408" height="428" rx="56" fill="#1F232C"/>
+  <rect x="52" y="42" width="408" height="86" fill="#F59E0B" clip-path="url(#bundle-clip)"/>
+{teeth_svg}
+  <rect x="52" y="42" width="408" height="428" rx="56" fill="none" stroke="#F59E0B" stroke-width="13"/>
+{cube}
+  <rect x="112" y="378" width="288" height="62" rx="26" fill="#F59E0B"/>
+  <rect x="223" y="391" width="66" height="36" rx="12" fill="#1A1D24"/>
+  <circle cx="256" cy="409" r="8" fill="#F59E0B"/>
 </svg>
 """
 
@@ -624,7 +687,7 @@ MIME_XML = """<?xml version="1.0" encoding="UTF-8"?>
 
 def write_text(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(content, encoding="utf-8", newline="\n")
+    path.write_bytes(content.replace("\r\n", "\n").encode("utf-8"))
 
 
 def main() -> None:

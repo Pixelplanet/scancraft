@@ -8,8 +8,8 @@
       <feGaussianBlur stdDeviation="7"/>
     </filter>
   </defs>
-  <polygon points="72,32 338,32 440,134 440,480 72,480" fill="#1F232C" stroke="#4E5666" stroke-width="11" stroke-linejoin="round"/>
-  <polygon points="338,32 338,134 440,134" fill="#363D4A" stroke="#4E5666" stroke-width="6" stroke-linejoin="round"/>
+  <polygon points="72,32 332,32 440,140 440,480 72,480" fill="#1F232C" stroke="#5E687A" stroke-width="12" stroke-linejoin="round"/>
+  <polygon points="332,32 332,140 440,140" fill="#363D4A" stroke="#5E687A" stroke-width="6" stroke-linejoin="round"/>
   <!-- Solid lower half (faceted blues) -->
   <polygon points="159.0,226.0 256.0,226.0 256.0,338.0" fill="#4A8AE0"/>
   <polygon points="159.0,226.0 159.0,282.0 256.0,338.0" fill="#2E62B2"/>

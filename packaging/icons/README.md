@@ -34,7 +34,7 @@ python packaging/icons/make_icon.py
 | `svg/scancraft.svg` | Full-detail `512×512` app icon master. |
 | `svg/scancraft-small.svg` | Optical-size simplified `512×512` master tuned for `16–32 px`. |
 | `svg/scancraft-mark.svg` | Bare Laser-Scanned Cube on transparent background (for the in-app `app_bar` brand mark, About dialog, or README). |
-| `svg/scancraft-symbolic.svg` | Pure monochrome `#FFFFFF` `16×16` symbolic icon for GNOME/KDE high-contrast themes and top bars. |
+| `svg/scancraft-symbolic.svg` | Monochrome `#2e3436` (GNOME symbolic grey) `16×16` icon for GNOME/KDE top bars and light/dark themes. |
 | `svg/scancraft-setup.svg` | Vector master for `scancraft-setup.ico`. |
 | `svg/scancraft-record.svg` | Vector master for `scancraft-record.ico`. |
 | `svg/scancraft-mock.svg` | Vector master for `scancraft-mock.ico`. |
