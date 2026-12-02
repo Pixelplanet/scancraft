@@ -22,6 +22,7 @@ documents disagree, the one higher in this list wins.
 | [architecture/clean-step.md](architecture/clean-step.md) | The Clean step: what it is for, its tools, how Plane Cut finds the table and what it keeps, the ranked list of what to build next |
 | [architecture/ai-agent-tools.md](architecture/ai-agent-tools.md) | The AI agent's MCP tool catalogue (63 tools, safety classes, server fronts) and the measured agent-loop use cases on the synthetic scenes and the Revo scans |
 | [architecture/ui-wording.md](architecture/ui-wording.md) | UI wording and button placement: the glossary, capitals and disabled-reason rules every text and button in the app follows |
+| [guides/adding-a-scanner.md](guides/adding-a-scanner.md) | Manual for bringing up another scanner: vendor export (no driver), the driver contract, phases with exit criteria, the conformance kit, safety, legal and a starter prompt for an AI agent; checklist in [guides/scanner-bringup-checklist.md](guides/scanner-bringup-checklist.md) |
 
 ## Per-mode notebooks (current at the end, history above)
 

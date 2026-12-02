@@ -20,7 +20,29 @@ use tokio::time::{interval, Duration};
 const ORBIT_STEP_RAD: f32 = 0.012;
 
 /// Mock scanner driver generating synthetic multi-object scenes for development and CI testing.
-pub struct MockDriver;
+pub struct MockDriver {
+    /// Another device's mode table to report instead of the simulator's own (development).
+    modes: Option<crate::modes::ModeSupport>,
+}
+
+impl MockDriver {
+    pub fn new() -> Self {
+        Self { modes: None }
+    }
+
+    /// Report `modes` instead of the simulator's own table. The simulated device then also starts
+    /// those modes (it streams its synthetic frames under the requested name), which is what the
+    /// app's `--mock-modes pop4` needs; the honest default still refuses undeclared modes.
+    pub fn with_mode_support(modes: crate::modes::ModeSupport) -> Self {
+        Self { modes: Some(modes) }
+    }
+}
+
+impl Default for MockDriver {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 #[async_trait]
 impl ScannerDriver for MockDriver {
@@ -46,7 +68,11 @@ impl ScannerDriver for MockDriver {
     }
 
     async fn connect(&self, transport: &DeviceTransport) -> Result<Box<dyn ScannerDevice>, DriverError> {
-        Ok(Box::new(MockDevice::new(transport.clone())))
+        let device = MockDevice::new(transport.clone());
+        Ok(Box::new(match &self.modes {
+            Some(modes) => device.with_mode_support(modes.clone()),
+            None => device,
+        }))
     }
 }
 
@@ -749,6 +775,13 @@ impl MockDevice {
         self
     }
 
+    /// Report `modes` instead of the simulator's own table, and start them (`MockDriver`'s
+    /// development override; the conformance kit keeps the honest default).
+    pub fn with_mode_support(mut self, modes: crate::modes::ModeSupport) -> Self {
+        self.capabilities.modes = modes;
+        self
+    }
+
     /// Tests: the scan's frame stream ends by itself after `frames` frames, without a Stop (a
     /// device error, a dropped connection, a wedged stream): the frame channel simply closes.
     pub fn with_frame_limit(mut self, frames: u64) -> Self {
@@ -1160,6 +1193,17 @@ impl ScannerDevice for MockDevice {
     }
 
     async fn start_scan(&mut self, config: &ScanConfig) -> Result<mpsc::Receiver<SensorFrame>, DriverError> {
+        // Capabilities are a promise (conformance check "declared_modes"): a mode that is not
+        // declared available must fail here instead of sending frames the app cannot interpret.
+        let modes = &self.capabilities.modes;
+        if !modes.can_scan(config.light, config.tracking, config.object) {
+            return Err(DriverError::InvalidParameter(format!(
+                "{} + {} + {} is not available on this device",
+                config.light.label(),
+                config.tracking.label(),
+                config.object.label()
+            )));
+        }
         let (tx, rx) = mpsc::channel(16);
         let streaming = Arc::new(AtomicBool::new(true));
         // A new scan ends the previous one's frame loop.
@@ -1234,8 +1278,37 @@ impl ScannerDevice for MockDevice {
         Some(self.imu_tx.subscribe())
     }
 
-    async fn set_parameter(&mut self, _param: DeviceParam) -> Result<(), DriverError> {
-        Ok(())
+    async fn set_parameter(&mut self, param: DeviceParam) -> Result<(), DriverError> {
+        // A parameter the device cannot honour is an error, not a silent no-op (conformance check
+        // "set_parameter_unsupported"): the app shows the error instead of pretending it worked.
+        let caps = &self.capabilities;
+        let unsupported = |what: &str| Err(DriverError::InvalidParameter(format!("{what} is not supported by this device")));
+        match &param {
+            // The simulator accepts exposure/gain as hints; the scene brightness is fixed.
+            DeviceParam::DepthExposure(_) | DeviceParam::DepthGain(_) => Ok(()),
+            DeviceParam::RgbExposure(_) | DeviceParam::RgbGain(_) => {
+                if caps.has_rgb_camera { Ok(()) } else { unsupported("the RGB camera") }
+            }
+            DeviceParam::TurntableSpeed(_) | DeviceParam::TurntableRotationAngle(_) => {
+                if caps.has_hardware_turntable_control { Ok(()) } else { unsupported("the turntable") }
+            }
+            DeviceParam::LaserPower(power) => {
+                if caps.supported_laser_modes.is_empty() {
+                    unsupported("laser power")
+                } else if !(1..=10).contains(power) {
+                    Err(DriverError::InvalidParameter(format!("laser power {power} is outside 1..=10")))
+                } else {
+                    Ok(())
+                }
+            }
+            DeviceParam::LaserMode(mode) => {
+                if caps.supported_laser_modes.iter().any(|m| m == mode) {
+                    Ok(())
+                } else {
+                    Err(DriverError::InvalidParameter(format!("laser mode {mode:?} is not supported")))
+                }
+            }
+        }
     }
 
     async fn disconnect(&mut self) -> Result<(), DriverError> {
@@ -1337,6 +1410,32 @@ mod intrinsics_tests {
         // Sage-green block top/front face -> G > R and G > B.
         let blk_rgb = sample_world(Vec3::new(-62.0, -14.0, 48.0));
         assert!(blk_rgb[1] > blk_rgb[0] && blk_rgb[1] > blk_rgb[2], "blk_rgb={blk_rgb:?}");
+    }
+}
+
+#[cfg(test)]
+mod mode_table_tests {
+    use super::*;
+    use crate::modes::{Availability, LightSource};
+
+    /// The app's `--mock-modes pop4` gives the simulator another device's table; the device must
+    /// then agree with that table when a scan starts (it used to report the modes but refuse to
+    /// start them, so a development scan failed with "not available on this device").
+    #[tokio::test]
+    async fn another_mode_table_is_reported_and_startable() {
+        let transport = DeviceTransport::Virtual { name: "mock-modes".into() };
+        let mut modes = MockDevice::new(transport.clone()).capabilities().modes.clone();
+        modes.light_sources.push((LightSource::VcselRapid, Availability::Available));
+        let config = ScanConfig { light: LightSource::VcselRapid, ..ScanConfig::default() };
+
+        let mut honest = MockDevice::new(transport.clone());
+        assert!(honest.start_scan(&config).await.is_err(), "the honest simulator has no VCSEL mode");
+
+        let mut device = MockDevice::new(transport).with_mode_support(modes);
+        assert!(device.capabilities().modes.can_scan(config.light, config.tracking, config.object));
+        let mut frames = device.start_scan(&config).await.expect("the reported mode table promises this mode");
+        assert!(frames.recv().await.is_some(), "an overridden mode still streams frames");
+        device.stop_scan().await.unwrap();
     }
 }
 

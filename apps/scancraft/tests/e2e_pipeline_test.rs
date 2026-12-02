@@ -27,7 +27,7 @@ fn test_end_to_end_pipeline() {
     let registry = DriverRegistry::new();
     let reg_clone = registry.clone();
     rt.block_on(async move {
-        reg_clone.register(Arc::new(MockDriver)).await;
+        reg_clone.register(Arc::new(MockDriver::new())).await;
     });
 
     let devices = rt.block_on(async { registry.discover_all().await });
