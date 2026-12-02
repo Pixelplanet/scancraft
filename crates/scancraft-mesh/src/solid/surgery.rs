@@ -12,10 +12,10 @@
 //!    with a triangle fan. Removing a handle's ball leaves an annulus, so the caps close the
 //!    tunnel's two mouths and the genus drops by one; a piece of a plain sheet leaves a disk whose
 //!    cap restores it.
-//! 3. The operation is kept only when the whole mesh's genus drops by exactly one, the component
-//!    count does not change and the mesh stays watertight and manifold — and only when the removed
-//!    surface is mostly *unmeasured* (the solve's own invention), so a real bore that the scanner
-//!    saw stays open.
+//! 3. The operation is kept only when the whole mesh's genus drops, the component count does not
+//!    change and the mesh stays watertight and manifold — and only when the removed surface is
+//!    mostly *unmeasured* (the solve's own invention), so a real bore that the scanner saw stays
+//!    open.
 
 use super::grid::PointGrid;
 use super::topo;
@@ -64,7 +64,7 @@ pub struct SurgeryReport {
     /// Vertices tested by the local-genus detector, and how many showed a handle.
     pub seeds: usize,
     pub handle_seeds: usize,
-    /// Clusters of handle seeds (one handle each, in principle).
+    /// Cut centres tried (handle seeds at least 2.5 mm apart; a handle gives several).
     pub clusters: usize,
     pub attempts: usize,
     pub kept: usize,
