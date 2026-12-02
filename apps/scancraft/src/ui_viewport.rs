@@ -521,12 +521,12 @@ fn datum_picks(app: &mut ScanCraftApp, ui: &egui::Ui, response: &egui::Response,
 }
 
 /// The hole whose outline passes within `radius` points of `pos`, front-most first (the same
-/// pick a click and a hover use).
-fn hole_near(app: &ScanCraftApp, view: Rect, pos: egui::Pos2, radius: f32) -> Option<usize> {
+/// pick a click and a hover use). Only the first `limit` holes are looked at.
+fn hole_near(app: &ScanCraftApp, view: Rect, pos: egui::Pos2, radius: f32, limit: usize) -> Option<usize> {
     let vp = app.camera.view_projection();
     let (h, mesh) = (app.holes.as_ref()?, app.mesh.as_ref()?);
     let mut best: Option<(f32, usize)> = None;
-    for (i, hole) in h.holes.iter().enumerate() {
+    for (i, hole) in h.holes.iter().enumerate().take(limit) {
         for &v in &hole.vertices {
             let Some(p) = mesh.mesh.vertices.get(v as usize).map(|q| glam::Vec3::from(q.position)) else { continue };
             if let Some((s, d)) = project(&vp, view, p) {
@@ -538,6 +538,9 @@ fn hole_near(app: &ScanCraftApp, view: Rect, pos: egui::Pos2, radius: f32) -> Op
     }
     best.map(|(_, i)| i)
 }
+
+/// How many of the largest holes carry a size label in the view.
+const MAX_HOLE_LABELS: usize = 24;
 
 /// A hole-size label the Fill Holes view draws: its hole, the text's centre and its rectangle.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -600,7 +603,7 @@ pub(crate) fn place_hole_labels(anchors: &[(usize, egui::Pos2, egui::Vec2)], for
 fn fill_hole_picks(app: &mut ScanCraftApp, ui: &egui::Ui, response: &egui::Response, view: Rect) {
     if response.clicked() && app.busy.is_none() {
         if let Some(pos) = response.interact_pointer_pos() {
-            if let Some(i) = hole_near(app, view, pos, 6.0) {
+            if let Some(i) = hole_near(app, view, pos, 6.0, usize::MAX) {
                 app.toggle_hole(i);
             }
         }
@@ -609,13 +612,14 @@ fn fill_hole_picks(app: &mut ScanCraftApp, ui: &egui::Ui, response: &egui::Respo
     let t = Tokens::get();
     let painter = ui.painter();
     let font = egui::FontId::proportional(11.0);
-    let hovered = response.hover_pos().and_then(|pos| hole_near(app, view, pos, 8.0));
+    // Only the holes that carry a label are hovered for (a smaller hole has none to show).
+    let hovered = response.hover_pos().and_then(|pos| hole_near(app, view, pos, 8.0, MAX_HOLE_LABELS));
     let vp = app.camera.view_projection();
     let anchors: Vec<(usize, egui::Pos2, egui::Vec2)> = h
         .holes
         .iter()
         .enumerate()
-        .take(24)
+        .take(MAX_HOLE_LABELS)
         .filter_map(|(i, hole)| {
             let (s, _) = project(&vp, view, glam::Vec3::from_array(hole.centroid))?;
             if !view.contains(s) {
