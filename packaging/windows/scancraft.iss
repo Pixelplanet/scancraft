@@ -52,7 +52,17 @@ PrivilegesRequiredOverridesAllowed=dialog commandline
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 ChangesAssociations=yes
+; The Windows Restart Manager asks a running ScanCraft to close before the files are replaced
+; (WM_QUERYENDSESSION with ENDSESSION_CLOSEAPP, then WM_CLOSE); the app answers it (session_close
+; in apps/scancraft): a project with nothing unsaved closes, a capture is stopped through its
+; normal stop first, and unsaved changes bring the normal Save / Discard / Cancel question, which
+; leaves Setup reporting the app as still running until the user has decided.
+; No AppMutex on purpose: it would stop Setup before the Restart Manager can ask the app to
+; close, and a silent setup (/VERYSILENT) would abort instead of closing ScanCraft.
+; The default CloseApplicationsFilter covers the .exe and .dll files Setup replaces.
 CloseApplications=yes
+; Do not silently start ScanCraft again after an update: only one program may use the scanner,
+; and the user starts it when ready.
 RestartApplications=no
 SetupIconFile={#SourcePath}\..\icons\scancraft.ico
 UninstallDisplayIcon={app}\scancraft.exe

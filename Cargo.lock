@@ -6911,6 +6911,7 @@ dependencies = [
  "glam 0.29.3",
  "image",
  "log",
+ "raw-window-handle",
  "rayon",
  "rfd",
  "scancraft-align",

@@ -34,6 +34,7 @@ mod removal;
 mod project;
 mod replay;
 mod scan_modes;
+mod session_close;
 mod single_instance;
 mod storage;
 mod ui_ai;
@@ -108,6 +109,32 @@ struct ScanCraft {
     handovers: Option<std::sync::mpsc::Receiver<single_instance::Handover>>,
     /// Set when the app ends: later starts are no longer handed over to it.
     closing: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// Windows' question before an installer closes the app (`session_close`).
+    session_close: Arc<session_close::SessionClose>,
+    /// A close was asked for while a capture ran: close once the normal stop has ended it.
+    close_when_idle: bool,
+}
+
+/// What a request to close the window (the title bar's ×, Alt+F4, or the WM_CLOSE the Restart
+/// Manager sends for an installer) does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CloseAction {
+    /// Unsaved changes: cancel the close and ask Save / Discard / Cancel.
+    AskToSave,
+    /// A capture is running: end it through the normal stop path first, then close.
+    StopCapture,
+    /// Nothing is unsaved and no capture runs: close.
+    Close,
+}
+
+fn close_action(dirty: bool, capture: Capture) -> CloseAction {
+    if dirty {
+        CloseAction::AskToSave
+    } else if capture != Capture::Idle {
+        CloseAction::StopCapture
+    } else {
+        CloseAction::Close
+    }
 }
 
 impl ScanCraft {
@@ -176,6 +203,7 @@ impl eframe::App for ScanCraft {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.session_close.set_dirty(self.app.any_dirty());
         self.shortcuts(&ctx);
         // Project files and bundles dropped on the window open in tabs; scan files and project
         // folders are added as passes.
@@ -201,10 +229,26 @@ impl eframe::App for ScanCraft {
         if let Some(script) = self.script.as_mut().filter(|s| s.active()) {
             script.tick(&mut self.app, &ctx);
         }
-        // Quitting with unsaved projects asks first.
-        if ctx.input(|i| i.viewport().close_requested()) && !self.app.quit_confirmed && self.app.any_dirty() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        // An installer asked to close the app and was answered "no" because of unsaved work
+        // (`session_close`): the normal quit question follows.
+        if self.session_close.take_refused() && self.app.close_prompt.is_none() && !self.app.quit_confirmed {
             self.app.close_prompt = Some(app::ClosePrompt::Quit);
+        }
+        // Quitting with unsaved projects asks first; closing during a capture ends it through the
+        // normal stop path, never by dropping the stream.
+        if ctx.input(|i| i.viewport().close_requested()) && !self.app.quit_confirmed {
+            match close_action(self.app.any_dirty(), self.app.capture) {
+                CloseAction::AskToSave => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                    self.app.close_prompt = Some(app::ClosePrompt::Quit);
+                }
+                CloseAction::StopCapture => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                    self.app.stop_scan();
+                    self.close_when_idle = true;
+                }
+                CloseAction::Close => {}
+            }
         }
         crate::ui_ai::ai_pack_modal(&mut self.app, &ctx);
         ui_shell::recovery_prompt(&mut self.app, &ctx);
@@ -213,9 +257,18 @@ impl eframe::App for ScanCraft {
         ui_shell::conflict_prompt(&mut self.app, &ctx);
         ui_shell::close_prompt(&mut self.app, &ctx);
         ui_panels::save_project_modal(&mut self.app, &ctx);
-        // Save All on quit has saved everything.
+        // Save All on quit has saved everything: close, once a capture (if any) has ended through
+        // its normal stop.
         if std::mem::take(&mut self.app.close_window) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            self.close_when_idle = true;
+        }
+        if self.close_when_idle {
+            if self.app.capture == Capture::Idle {
+                self.close_when_idle = false;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            } else if self.app.capture != Capture::Stopping {
+                self.app.stop_scan();
+            }
         }
         ui_shell::app_bar(&mut self.app, ui);
         ui_shell::status_bar(&mut self.app, ui);
@@ -337,7 +390,26 @@ fn main() -> eframe::Result<()> {
             if let Some(path) = cli.project.clone() {
                 app.request_open(storage::OpenRequest::Path(path));
             }
-            Ok(Box::new(ScanCraft { app, script, handovers, closing }))
+            // Answer Windows' close-for-an-installer request (session_close); a clean project
+            // closes through the normal quit path, unsaved work asks first.
+            let session = session_close::SessionClose::new();
+            session_close::install(&cc, session.clone());
+            Ok(Box::new(ScanCraft { app, script, handovers, closing, session_close: session, close_when_idle: false }))
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_close_request_asks_first_only_for_unsaved_work() {
+        assert_eq!(close_action(true, Capture::Idle), CloseAction::AskToSave, "unsaved work asks, never closes");
+        assert_eq!(close_action(true, Capture::Running), CloseAction::AskToSave, "the question wins over stopping");
+        assert_eq!(close_action(false, Capture::Running), CloseAction::StopCapture, "a running capture is stopped first");
+        assert_eq!(close_action(false, Capture::Starting), CloseAction::StopCapture);
+        assert_eq!(close_action(false, Capture::Paused), CloseAction::StopCapture);
+        assert_eq!(close_action(false, Capture::Idle), CloseAction::Close);
+    }
 }
