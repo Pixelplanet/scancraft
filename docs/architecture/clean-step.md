@@ -92,12 +92,15 @@ sees those decisions.
 4. Is it a table? It must hold 10 % of the sample, have 1 % of the points more than 2 mm above
    it, reach beyond what stands on it, and have at most 25 % of the points more than 2 mm below
    it. More may lie below only beside a flat plane (RMS within 1 mm under 0.3 mm), not under it
-   (at most 5 % under its footprint): the desk round a turntable and the turntable's side wall.
-   With that exception the kept side must also hold at least 15 % of the points off the plane
-   (above + below): a face of the object itself has the object's body below it, not a desk, so a
-   table-less block's top face was taken as its own table (Plane Cut deleted 43.1 k of 46.7 k
-   points of the demo project's block). A curved surface's best plane is not flat and gets no
-   such exception (`saddle_marker_holes` would otherwise lose 93 k of 161 k points).
+   (at most 5 % under its footprint), and at least 25 % of the points below the plane must lie
+   outside its footprint: a support has its surroundings beside it. The desk round a turntable
+   and the turntable's side wall are beside its top; the body below the top face of an object
+   scanned without a table projects onto that face's own outline, and a bump standing on the face
+   can leave far more than 15 % of the points off the plane on the kept side, so counting the
+   kept side alone did not tell such a face from a table. Measured beside shares: demo project's
+   block 18 % (refused), plate on a table 34 %, turntable with the desk and its wall in view 44 %
+   (both kept). A curved surface's best plane is not flat and gets no such exception
+   (`saddle_marker_holes` would otherwise lose 93 k of 161 k points).
 5. No table: the plane starts at the grid (the lowest point, normal +Z) with a warning.
 
 ### 3.3 What is kept after the cut (`segment_on_table`)
@@ -165,9 +168,9 @@ none, and the disc stayed attached to the box).
   A plate part carrying something taller would be taken as a board and cut; the red tint shows it.
 - A scan with no table whose base is a plate (`ball_r15_marker_holes`): the plate is taken as the
   table. A pass with no table at all starts at the grid and loses its lowest 0.5 mm.
-- A support whose object is a very small part of the scan (a coin on a large desk or turntable in
-  view) has less than 15 % of the points off the plane on its kept side and is refused as a
-  table: the plane starts at the grid. Pick Surface sets it.
+- A support is told from an object's own face only by what lies below it. A scan that shows
+  hardly any desk beyond the board/turntable (so under 25 % of what lies below is beside it) is
+  refused as a table: the plane starts at the grid. Pick Surface sets it.
 - The plane's position is not on the undo stack (Find Table resets it; the fields can be typed).
 - Not seen on screen: the plane, its handles, the tint, the ring labels, the drag feel.
 
