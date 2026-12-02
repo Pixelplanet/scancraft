@@ -148,6 +148,20 @@ T=$(date +%s)
 PLANE_SECONDS=$(seconds_since "$T")
 grep -E "passes pass" "$OUT/plane_cut.txt" 2>/dev/null | tail -1 | sed 's/^/   /'
 
+# ----------------------------------------------------------------------------- alignment direction check
+# The scenes tagged align_place / align_refuse are the ones with a known answer for Align All
+# (a trimmed rim the seeded reverse ICP has to confirm, and a pair with no right pose it must
+# refuse). They are run whatever the filter: the tool is about those scenes only (about a
+# minute), and `--quick` must still see them.
+if [ -x "$BIN/synth_align_consistency$EXE" ]; then
+    log "synth_align_consistency"
+    T=$(date +%s)
+    "$BIN/synth_align_consistency$EXE" "$SYNTH" "$OUT/align_consistency" align_ > "$OUT/align_consistency.txt" 2>&1 \
+        || note_fail "synth_align_consistency"
+    ALIGN_SECONDS=$(seconds_since "$T")
+    grep -E "of [0-9]+ pass" "$OUT/align_consistency.txt" 2>/dev/null | tail -1 | sed 's/^/   /'
+fi
+
 # ----------------------------------------------------------------------------- isolation
 if [ -x "$BIN/synth_isolation$EXE" ]; then
     log "synth_isolation"
@@ -198,6 +212,7 @@ TOTAL_SECONDS=$(seconds_since "$START")
     echo "total_seconds=$TOTAL_SECONDS"
     [ -n "${SYNTH_SECONDS:-}" ] && echo "synth_eval_seconds=$SYNTH_SECONDS"
     [ -n "${PLANE_SECONDS:-}" ] && echo "plane_cut_seconds=$PLANE_SECONDS"
+    [ -n "${ALIGN_SECONDS:-}" ] && echo "align_consistency_seconds=$ALIGN_SECONDS"
     [ -n "${ISOLATION_SECONDS:-}" ] && echo "isolation_seconds=$ISOLATION_SECONDS"
     [ -n "${REAL_SECONDS:-}" ] && echo "real_solid_seconds=$REAL_SECONDS"
     [ -n "${REAL_ALIGN_SECONDS:-}" ] && echo "real_align_seconds=$REAL_ALIGN_SECONDS"
