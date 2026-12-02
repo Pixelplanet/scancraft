@@ -101,4 +101,5 @@ Fixed phrases for why something is disabled:
   (rim = boundary length, across = diameter), and its note says how to choose: "Click a hole in
   the view (or its row) to fill it or keep it open."
 - Make Solid says in the status line how many marked places it kept open ("1 place kept open"),
-  after the hole and marker counts.
+  after the hole and marker counts. A mark that cut nothing (an orientation after it was set, or a
+  mark off the part) is not counted: "1 of 2 places kept open: 1 mark lies outside the solid".

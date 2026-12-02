@@ -147,3 +147,47 @@ git worktree add ../eval-dev e4224aa
 ( cd ../eval-dev && tools/eval/run.sh --out $HOME/eval/dev --full --real )
 tools/eval/compare.py $HOME/eval/dev $HOME/eval/integ
 ```
+
+## Review fixes (run 2 of the integration job)
+
+The read-only review of `e4224aa..agent/j-20261202-073552-6919` raised three findings; each was
+checked against the code first.
+
+1. **medium — fixed.** *"Yes · 178.0°, 41.3 mm apart" on a `Consistency::ReverseIcp` edge.*
+   Confirmed in the code and with a real run: `align_consistency --pair 3c S3 S1` on this branch
+   prints `agreement 4.017° / 14.196 mm` (the unseeded reverse runs, outside the 2°/3 mm limits)
+   next to `consistency reverse ICP` with `reverse check 0.340° / 2.074 mm`. The Align card showed
+   the first pair under "Both ways: Yes", and the Align All edge said "The other way round:
+   4.0°, 14.2 mm apart", both contradicting the verdict. (The review quoted 178°/41.3 mm; the
+   3c pair measures 4°/14 mm — the contradiction is the same one.)
+   `AlignCheck` and `EdgeReport` now carry `consistency` and `reverse_check` (filled from the
+   library for the best placement/edge; alternatives get the consistency implied by their
+   comparison). The card's "Both ways" row and the Align All edge note show
+   `reverse_check` with "confirmed by a fit from the other pass" when the edge was decided that
+   way, and the unseeded `agreement` otherwise. Tests: `ui_panels::tests`
+   (`a_reverse_icp_confirmation_shows_the_seeded_check_not_the_disagreeing_runs`,
+   `the_both_ways_row_follows_the_unseeded_check_when_that_decided_it`,
+   `the_align_all_note_uses_the_seeded_check_on_a_reverse_icp_edge`) and
+   `alignment::tests::a_reverse_icp_result_carries_the_seeded_check_into_its_placement`.
+2. **low — fixed.** *"N places kept open" counts the marks asked, not the places cut.*
+   Confirmed in the code: the message used `asked` whenever any node was cut. `cut_keep_open` now
+   returns `(nodes, sites)`; `SolidReport` has `keep_open_cut_sites`; Make Solid says
+   "1 of 2 places kept open: 1 mark lies outside the solid" when a mark cut nothing, and keeps
+   "no place could be cut open…" when none did. Tests:
+   `solid::tests_openings::only_the_kept_sites_that_cut_are_counted_as_cut` (a site on the part
+   plus one 100 mm off it), the site counts in the existing opening tests, and the app tests
+   `a_kept_open_mark_off_the_solid_is_not_counted_in_the_status` and
+   `the_kept_open_status_counts_the_places_that_were_cut`.
+3. **low — fixed.** *The two graph tests skip when their premise is not met.* Confirmed: they
+   `return`ed and passed. The scene is synthetic with fixed seeds, so the premise is now a hard
+   assert on `agree.rotation_deg > 90.0` and `consistency == ReverseIcp`. Both tests pass with the
+   premise met (the scene prints no skip; `a_rim_only…` 29 s, `a_seeded_reverse_icp…` 22 s).
+
+Tests of the three touched crates (`cargo test --release -p scancraft -p scancraft-mesh
+-p scancraft-align -j3`): **515 passed, 0 failed, 15 ignored**, no compiler warnings. (Seven tests
+are new; the full-workspace rerun was started but the sandbox killed the background command before
+it printed, so the last full-workspace figure is the previous run's 846 passed.) The real-scan e2e
+was not re-run: the fix does not touch Make Solid's default path (with no kept-open marks
+`cfg.keep_open` is empty, so neither the cut nor the counter runs, and the new status text only
+appends when marks were asked); the kept-open cut itself runs end to end in the mesh opening
+tests, and the app status test builds a real solid with one cut and one off-part mark.
