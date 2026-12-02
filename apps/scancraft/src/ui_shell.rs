@@ -324,9 +324,9 @@ pub fn close_prompt(app: &mut ScanCraftApp, ctx: &egui::Context) {
         (ClosePrompt::Tab, Some(kit::Choice::Destructive)) => app.close_active_tab(),
         (ClosePrompt::Quit, Some(kit::Choice::Primary)) => app.save_all_then_quit(),
         (ClosePrompt::Quit, Some(kit::Choice::Destructive)) => {
-            app.close_prompt = None;
-            app.quit_confirmed = true;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            // `close_window` routes through the main loop's close-when-idle, which stops a
+            // running capture through its normal stop before the window closes.
+            app.quit_without_saving();
         }
         _ => {}
     }

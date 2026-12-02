@@ -399,6 +399,16 @@ impl ScanCraftApp {
         self.save_next_for_quit();
     }
 
+    /// The quit question's "Quit Without Saving": close the window, after any running capture has
+    /// been ended through its normal stop path (the main loop's `close_when_idle`). Never closes
+    /// the window straight away: dropping a streaming capture would wedge the scanner's media
+    /// server (HANDOFF §3).
+    pub fn quit_without_saving(&mut self) {
+        self.close_prompt = None;
+        self.quit_confirmed = true;
+        self.close_window = true;
+    }
+
     /// Saves the next project of the Save All queue, or quits when none is left. A project that
     /// was asked to open meanwhile (a double-click, a drop) stops the quit: it opens instead, and
     /// the user quits again when ready.

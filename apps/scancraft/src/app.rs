@@ -10257,6 +10257,11 @@ mod tests {
         wait_for_jobs(&mut app, Duration::from_secs(60));
         recorded(&app, id);
         let session0 = file_len(&folder.join("pass-1/raw.bin"));
+        // The keyframes the live first session ended with (what the save writes).
+        let (live_keyframes, live_fused): (Vec<u64>, usize) = {
+            let t = app.passes.iter().find(|p| p.id == id).unwrap().tracker.lock().unwrap();
+            (t.keyframes().iter().map(|k| k.id).collect(), t.fused_points().len())
+        };
         release(&mut app);
         app.disconnect();
         drop(app);
@@ -10267,6 +10272,12 @@ mod tests {
         other.open_read_only();
         wait_for_jobs(&mut other, Duration::from_secs(60));
         assert_eq!(other.passes.len(), 1, "{}", other.status);
+        // The reopened pass's tracker, rebuilt from the saved keyframes, is what the continued
+        // session starts from; its keyframe set is checked against the live one below.
+        let (reloaded_keyframes, reloaded_fused): (Vec<u64>, usize) = {
+            let t = other.passes.iter().find(|p| p.id == id).unwrap().tracker.lock().unwrap();
+            (t.keyframes().iter().map(|k| k.id).collect(), t.fused_points().len())
+        };
         continue_pass(&mut other, id, 6);
         recorded(&other, id);
         let staging = other.project.staging.clone().expect("recorded into a staging folder");
@@ -10295,20 +10306,24 @@ mod tests {
         assert_eq!((r.rows.len(), r.missing), (rows, 0), "{c:?}");
         assert_eq!(c.state_differs, 0, "{c:?}; worst frame {worst:?}");
         // The pass was reopened from disk, so the live continued session starts from a tracker
-        // rebuilt out of the saved keyframes, while the replay rebuilt its tracker from the raw
-        // frames. A keyframe stores its normals quantised (`i8`) and does not store its free-space
-        // view, so the first frame after the reload can sit a fraction of a millimetre away
-        // (0.05-0.28 mm measured under load) and the continued frames keep a small residual
-        // (up to ~0.02 mm), far below the scans' own noise; the median is ~0.0001 mm. (A live
-        // continuation without the reload is the sibling test, which compares all frames at
-        // 0.05 mm.)
+        // rebuilt out of the saved keyframes, while the replay rebuilt its tracker by replaying
+        // session 0's raw frames. `KeyframeData` carries no free-space view (`Keyframe::from_data`
+        // reloads with `view: None`, by design), so the rebuilt registration and fused models do
+        // not carve the way the replay's did; the first frame after the reload can then sit a
+        // fraction of a millimetre away (0.05-0.28 mm measured under load). Every later frame
+        // converges (up to ~0.02 mm, far below the scans' own noise; the median is ~0.0001 mm).
+        // The exact run-to-run magnitude under load is not isolated here: this is the probable
+        // cause, not a proven one. (A live continuation without the reload is the sibling test,
+        // which compares all frames at 0.05 mm; segment 0 is never reloaded, so its first frame
+        // keeps the strict bound too.)
+        assert_eq!(reloaded_keyframes, live_keyframes, "the reload holds exactly the keyframes the live session saved");
         let first_ms = |segment: u32| log_rows.iter().filter(|l| l.segment == segment).map(|l| l.device_ms).min();
-        let (mut max_first, mut max_other, mut poor) = (0.0_f32, 0.0_f32, Vec::new());
+        let (mut max_reload_first, mut max_other, mut poor) = (0.0_f32, 0.0_f32, Vec::new());
         for row in &r.rows {
             let Some(live) = log_rows.iter().find(|l| l.segment == row.segment && l.device_ms == row.device_ms) else { continue };
             let d = (glam::Vec3::from(live.translation) - glam::Vec3::from(row.translation)).length();
-            if first_ms(row.segment) == Some(row.device_ms) {
-                max_first = max_first.max(d);
+            if row.segment >= 1 && first_ms(row.segment) == Some(row.device_ms) {
+                max_reload_first = max_reload_first.max(d);
             } else {
                 max_other = max_other.max(d);
                 if d > 0.05 {
@@ -10317,8 +10332,8 @@ mod tests {
             }
         }
         assert!(
-            max_first < 0.5 && max_other < 0.05,
-            "{c:?}; first frame of a session {max_first:.4} mm, every other frame {max_other:.4} mm (over 0.05: {poor:?}); live segments {seg_rows:?}, replay {replay_rows:?}"
+            max_reload_first < 0.5 && max_other < 0.05,
+            "{c:?}; first frame after a reload {max_reload_first:.4} mm, every other frame (segment 0 included) {max_other:.4} mm (over 0.05: {poor:?}); live segments {seg_rows:?}, replay {replay_rows:?}; keyframes live {live_keyframes:?} reloaded {reloaded_keyframes:?}; fused points live {live_fused} reloaded {reloaded_fused}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -11170,6 +11185,35 @@ mod tests {
         }
         assert!(!app.scan_workers.any());
         assert_eq!(app.tabs_held(), None);
+    }
+
+    #[test]
+    fn quitting_without_saving_a_running_capture_waits_for_its_normal_stop() {
+        // A running capture is unsaved work, so the window's close asks Quit / Save All. Save
+        // All is held during a capture, but "Quit Without Saving" is not: it must still end the
+        // stream through the normal stop (the main loop's close-when-idle), never by closing the
+        // window on a streaming worker.
+        let mut app = app();
+        simulator(&mut app, scancraft_driver::mock::MockMotion { period_ms: 60, ..Default::default() });
+        app.start_scan();
+        pump(&mut app, Duration::from_secs(60), "the capture to start", &|a| a.capture == Capture::Running);
+        assert!(app.dirty(), "a running capture is unsaved work");
+        assert_eq!(app.save_all_blocked(), Some("Stop the capture first"));
+        app.close_prompt = Some(ClosePrompt::Quit);
+        app.quit_without_saving();
+        assert!(app.close_prompt.is_none() && app.quit_confirmed);
+        assert!(app.close_window, "the close is left to the main loop, which stops the capture first");
+        assert_eq!(app.capture, Capture::Running, "the stream is not dropped behind the stop");
+        assert_eq!(app.scan_workers.running(app.active_pass.unwrap()), 1, "the running capture's worker is still there");
+        // The normal stop path still ends it.
+        app.stop_scan();
+        pump(&mut app, Duration::from_secs(60), "the stop", &|a| a.capture == Capture::Idle);
+        let t0 = Instant::now();
+        while app.scan_workers.any() && t0.elapsed() < Duration::from_secs(60) {
+            app.poll_device_events();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!app.scan_workers.any());
     }
 
     #[test]
