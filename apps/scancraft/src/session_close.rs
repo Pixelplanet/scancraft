@@ -19,14 +19,16 @@
 //! question, however the close was asked for.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// What Windows' session query and the window's close request share: whether there is unsaved
-/// work (updated every frame) and whether an installer was told "not now".
-#[derive(Debug, Default)]
+/// work (updated every frame), whether an installer was told "not now", and the app's egui
+/// context, so a refused close can wake the event loop for the question.
+#[derive(Default)]
 pub struct SessionClose {
     dirty: AtomicBool,
     refused: AtomicBool,
+    ctx: Mutex<Option<egui::Context>>,
 }
 
 impl SessionClose {
@@ -34,10 +36,26 @@ impl SessionClose {
         Arc::new(Self::default())
     }
 
+    /// The app's egui context: a refused close request arrives on the UI thread between frames
+    /// (the window procedure returns "no" without passing the message to winit), so nothing else
+    /// would repaint the window and show the Save / Discard / Cancel question.
+    pub fn attach(&self, ctx: egui::Context) {
+        *self.ctx.lock().unwrap_or_else(|e| e.into_inner()) = Some(ctx);
+    }
+
     /// Records whether any open project has unsaved changes (read by the window procedure when
     /// an installer asks to close).
     pub fn set_dirty(&self, dirty: bool) {
         self.dirty.store(dirty, Ordering::SeqCst);
+    }
+
+    /// Tells an installer "not now" and wakes the event loop so the app asks its normal question.
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))] // the window procedure (Windows) and the test
+    fn refuse(&self) {
+        self.refused.store(true, Ordering::SeqCst);
+        if let Some(ctx) = self.ctx.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            ctx.request_repaint();
+        }
     }
 
     /// A close request was refused because of unsaved changes: the app asks its normal question.
@@ -58,6 +76,7 @@ pub fn allow_session_close(dirty: bool) -> bool {
 /// Subclasses the app window's procedure (§ module docs). Without a window (tests) or off
 /// Windows this does nothing.
 pub fn install(cc: &eframe::CreationContext<'_>, state: Arc<SessionClose>) {
+    state.attach(cc.egui_ctx.clone());
     #[cfg(windows)]
     {
         use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -105,8 +124,9 @@ mod win32 {
                     // app's normal close request.
                     return 1;
                 }
-                // No: Setup reports the app as still running; the app asks about saving.
-                subclass.state.refused.store(true, Ordering::SeqCst);
+                // No: Setup reports the app as still running; the app asks about saving. The
+                // message is not passed on, so the loop must be woken to show the question.
+                subclass.state.refuse();
                 return 0;
             }
             subclass.previous
@@ -147,5 +167,23 @@ mod tests {
         state.refused.store(true, Ordering::SeqCst);
         assert!(state.take_refused());
         assert!(!state.take_refused(), "the question is asked once");
+    }
+
+    #[test]
+    fn a_refused_close_request_wakes_the_event_loop_for_its_question() {
+        // The window procedure answers "no" and returns without passing the message to winit,
+        // so without a repaint request the Save / Discard / Cancel question would only appear on
+        // the next mouse or keyboard event.
+        let ctx = egui::Context::default();
+        let wakes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = wakes.clone();
+        ctx.set_request_repaint_callback(move |_| {
+            count.fetch_add(1, Ordering::SeqCst);
+        });
+        let state = SessionClose::new();
+        state.attach(ctx.clone());
+        state.refuse();
+        assert!(state.take_refused());
+        assert!(wakes.load(Ordering::SeqCst) > 0, "the question is asked now, not at the next click");
     }
 }
