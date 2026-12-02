@@ -1334,7 +1334,7 @@ fn path_field(app: &mut ScanCraftApp, ui: &mut egui::Ui, purpose: PickPurpose) {
         let width = ui.available_width().max(40.0);
         let height = Tokens::get().control_height;
         let full = text.clone();
-        let font = egui::TextStyle::Body.resolve(ui.style());
+        let font = egui::TextStyle::Monospace.resolve(ui.style()); // the single-line edit's font
         let tooltip = path_tooltip(ui.painter(), &full, font, width);
         let response = ui.add_sized(vec2(width, height), egui::TextEdit::singleline(text));
         let response = match tooltip {
@@ -2450,7 +2450,7 @@ mod tests {
         let long = r"C:\Users\someone\Documents\Scans\Bracket final\scan.ply";
         let mut out = None;
         let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
-            let font = egui::TextStyle::Body.resolve(ui.style());
+            let font = egui::TextStyle::Monospace.resolve(ui.style());
             out = Some((path_tooltip(ui.painter(), "scan.ply", font.clone(), 200.0), path_tooltip(ui.painter(), long, font.clone(), 200.0), path_tooltip(ui.painter(), long, font, 1200.0)));
         });
         let (short, narrow, roomy) = out.unwrap();
