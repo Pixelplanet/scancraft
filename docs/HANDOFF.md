@@ -10,6 +10,12 @@ The public repository starts from one squashed commit; the commit-by-commit hist
 
 ## 1. Where things stand
 
+**Update 2026-12-02 (status for a takeover):** open branches, running pool chains and the decisions
+waiting for the user are in [reports/2026-12-02-status.md](reports/2026-12-02-status.md). In short:
+the 2026-12-01/02 pool work is integrated and checked on `agent/j-20261202-131026-22b6` (not merged);
+POP 4 over USB works for control and Full-field depth on `agent/usb-plan` (not merged; Windows binding
+open).
+
 **Update 2026-11-30 (server-side agent-pool chains, checked on the real Revo scans):** Reconstruct
 keeps fine relief (emboss / engraving 42 / 21 % → 97 / 85 % on the synthetic scenes; on the real
 shell the laser lattice stays suppressed and boss B's recess is right;
