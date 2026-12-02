@@ -250,6 +250,7 @@ pub async fn run_device(device: &mut dyn ScannerDevice, options: &ConformanceOpt
 }
 
 /// Result of one check before it becomes a [`CheckResult`].
+#[derive(Debug)]
 enum Step {
     Pass(String),
     Fail(String),
@@ -335,7 +336,9 @@ async fn check_capabilities(device: &mut dyn ScannerDevice, _options: &Conforman
     let family = transport_family(&info.active_transport);
     if caps.supported_transports.iter().all(|t| t.trim().is_empty()) {
         bad.push("supported_transports is empty".into());
-    } else if !caps.supported_transports.iter().any(|t| transport_matches(t, family)) {
+    } else if family != "virtual" && !caps.supported_transports.iter().any(|t| transport_matches(t, family)) {
+        // A real transport must be listed under its family name. Virtual devices (replays,
+        // simulators) may name their transport freely, e.g. "Recording".
         bad.push(format!(
             "supported_transports {:?} does not include the active transport ({})",
             caps.supported_transports,
@@ -353,9 +356,9 @@ async fn check_capabilities(device: &mut dyn ScannerDevice, _options: &Conforman
     if caps.has_imu && !imu_stream {
         bad.push("has_imu is true but imu_stream() returned None".into());
     }
-    if !caps.has_imu && imu_stream {
-        bad.push("has_imu is false but imu_stream() returned a stream".into());
-    }
+    // A device may return a receiver even while it reports the IMU off (the POP 4 does on
+    // firmware v5.3.99: the channel exists, the hardware is not enabled). That is not a
+    // contradiction; only a promised-but-missing stream is.
     for name in &caps.supported_laser_modes {
         if name.trim().is_empty() {
             bad.push("supported_laser_modes has an empty name".into());
@@ -433,11 +436,7 @@ fn transport_family(transport: &DeviceTransport) -> &'static str {
 
 fn transport_matches(declared: &str, family: &str) -> bool {
     let normalized: String = declared.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect();
-    match family {
-        // A fake device may call itself virtual, simulated or mock.
-        "virtual" => ["virtual", "simulat", "mock"].iter().any(|word| normalized.contains(word)),
-        other => normalized.contains(other),
-    }
+    normalized.contains(family)
 }
 
 // ------------------------------------------------------------------------------ declared_modes
@@ -1299,6 +1298,24 @@ mod tests {
         assert_eq!(outcome(&report, "capabilities").outcome, CheckOutcome::Fail, "{report}");
     }
 
+    /// The POP 4 on firmware v5.3.99 reports the IMU off but still hands out the channel. That is
+    /// allowed; only `has_imu: true` without a stream is a broken promise.
+    #[tokio::test]
+    async fn an_imu_channel_with_the_imu_reported_off_is_allowed() {
+        let mut device = FlawedDevice::new(Flaw::ImuChannelWhileOff);
+        let step = check_capabilities(&mut device, &fast_options()).await;
+        assert!(matches!(step, Step::Pass(_)), "{step:?}");
+    }
+
+    /// A virtual device (a replay, a simulator) may call its transport what it likes; only real
+    /// transports have to be listed under their family name.
+    #[tokio::test]
+    async fn a_virtual_device_may_name_its_transport_freely() {
+        let mut device = FlawedDevice::new(Flaw::VirtualTransportName);
+        let step = check_capabilities(&mut device, &fast_options()).await;
+        assert!(matches!(step, Step::Pass(_)), "{step:?}");
+    }
+
     #[tokio::test]
     async fn a_mode_declared_available_that_does_not_start_is_caught() {
         let mut options = fast_options();
@@ -1389,6 +1406,8 @@ mod tests {
     enum Flaw {
         EmptyModel,
         NoTransports,
+        VirtualTransportName,
+        ImuChannelWhileOff,
         AdvertiseVcsel,
         PreviewStopIgnored,
         DepthDoubleScale,
@@ -1421,6 +1440,8 @@ mod tests {
             match flaw {
                 Flaw::EmptyModel => info.model.clear(),
                 Flaw::NoTransports => capabilities.supported_transports.clear(),
+                Flaw::VirtualTransportName => capabilities.supported_transports = vec!["Recording".to_string()],
+                Flaw::ImuChannelWhileOff => capabilities.has_imu = false,
                 Flaw::AdvertiseVcsel => capabilities
                     .modes
                     .light_sources

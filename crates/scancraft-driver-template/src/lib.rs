@@ -482,6 +482,38 @@ mod tests {
         }
     }
 
+    /// Phase 3: capabilities are a promise. A mode the template marks `NotImplemented` (Marker)
+    /// or does not list (laser lines) must be refused, not started; the declared mode must work.
+    #[tokio::test]
+    async fn an_unavailable_mode_is_refused_and_the_declared_one_starts() {
+        let mut device = TemplateDevice::new(DeviceTransport::Virtual { name: "test".to_string() });
+        let marker = ScanConfig { tracking: TrackingMode::Marker, ..ScanConfig::default() };
+        assert!(matches!(
+            device.start_scan(&marker).await,
+            Err(DriverError::InvalidParameter(_))
+        ));
+        let cross = ScanConfig { light: LightSource::CrossLines, ..ScanConfig::default() };
+        assert!(device.start_scan(&cross).await.is_err());
+        // The declared Full-field + Feature mode streams and stops.
+        let mut frames = device.start_scan(&ScanConfig::default()).await.expect("declared mode starts");
+        let frame = tokio::time::timeout(Duration::from_secs(2), frames.recv())
+            .await
+            .expect("a frame within 2 s")
+            .expect("a frame");
+        assert!(frame.depth.is_some());
+        device.stop_scan().await.expect("stop");
+    }
+
+    /// Parameters the fake cannot honour are errors, not silent successes.
+    #[tokio::test]
+    async fn parameters_it_cannot_honour_are_errors() {
+        let mut device = TemplateDevice::new(DeviceTransport::Virtual { name: "test".to_string() });
+        assert!(device.set_parameter(DeviceParam::LaserPower(5)).await.is_err());
+        assert!(device.set_parameter(DeviceParam::RgbExposure(1000)).await.is_err());
+        assert!(device.set_parameter(DeviceParam::TurntableSpeed(1)).await.is_err());
+        assert!(device.set_parameter(DeviceParam::DepthExposure(1000)).await.is_ok());
+    }
+
     /// A unit test of the fake frame itself: the depth map is well formed and the box is closer
     /// than the plane, so the pipeline has geometry to track.
     #[test]

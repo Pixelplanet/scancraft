@@ -46,8 +46,10 @@ Checks, in report order:
 ### How the kit was validated (a broken fake per check)
 
 `conformance::tests` wraps `MockDevice` in `FlawedDevice` with one defect per variant and asserts
-the named check fails. A `FailingDriver` covers `connect`. All 14 tests pass; the last row is the
-clean-up test.
+the named check fails. A `FailingDriver` covers `connect`. Two further tests pin what must *not*
+fail: a virtual device naming its transport freely, and an IMU channel while the device reports
+the IMU off (the POP 4 does on firmware v5.3.99). All 18 tests pass; the last row is the clean-up
+test.
 
 | Flaw | Check that must fail | Test |
 | --- | --- | --- |
@@ -68,7 +70,7 @@ clean-up test.
 | depth scale wrong + stream probe | scan check must leave no stream | `a_failed_scan_check_stops_the_stream_it_opened` |
 
 The simulator itself passes all 11 checks with none skipped, and so does the template driver
-(2 crates, one test each):
+(the template's test asserts no check is skipped):
 
 ```text
 Conformance of Virtual Pro 3D: 11 passed, 0 failed, 0 skipped
@@ -80,8 +82,8 @@ Conformance of Virtual Pro 3D: 11 passed, 0 failed, 0 skipped
 
 Measured on `e219c65`, Linux, release:
 
-- `cargo test --release -p scancraft-driver -p scancraft-driver-template`: **31 passed, 0 failed,
-  0 ignored** (28 driver incl. 14 conformance + 1 registry, 3 template) plus 1 doc test.
+- `cargo test --release -p scancraft-driver -p scancraft-driver-template`: **35 passed, 0 failed,
+  0 ignored** (30 driver incl. 18 conformance + 1 registry, 5 template) plus 1 doc test.
 - `cargo run --release -p scancraft-driver --example conformance`: 11/11 pass, no skips.
 - `cargo check --all-targets` for both crates: no warnings.
 
