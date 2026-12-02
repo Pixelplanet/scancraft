@@ -1120,13 +1120,15 @@ pub fn build_solid(input: &[SolidPoint], markers: &[Marker], cfg: &SolidConfig) 
     rep.dropped_voids = voids;
     let (mut pos, mut tris, collapses) = cleanup::collapse_short_edges(pos, tris, cfg.sliver_edge_frac * cfg.cell_mm);
     rep.sliver_collapses = collapses;
+    // Close the extract lap before the surgery: `lap` measures from the previous call, so pushing
+    // the surgery before it would count the surgery time twice (once in "extract", once in its own
+    // stage). The stage name is fixed so tools can key on it.
+    lap(&mut rep, "extract");
     if let Some(sc) = &cfg.surgery {
         let measured: Vec<Vec3> = pts.iter().filter(|p| p.kind == PointKind::Measured).map(|p| p.p).collect();
-        let t = Instant::now();
         rep.surgery = surgery::reduce_genus(&mut pos, &mut tris, &measured, sc);
-        rep.stages.push((format!("surgery ({} kept)", rep.surgery.kept), t.elapsed().as_secs_f64()));
+        lap(&mut rep, "surgery");
     }
-    lap(&mut rep, "extract");
 
     let mut origin = vertex_origins(&pos, &pts, cfg.origin_radius_mm);
     let mut refined = vec![false; pos.len()];

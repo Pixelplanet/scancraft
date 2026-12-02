@@ -707,6 +707,23 @@ fn screw_hole_in_a_bracket_plate_is_no_marker_and_stays_open() {
 }
 
 #[test]
+fn the_surgery_is_one_fixed_stage_after_extract() {
+    // The stage is pushed after `extract` is closed, so its time is not also inside the extract
+    // stage, and its name does not carry the kept count (tools key on it).
+    let pts = bracket_plate(40.0, 40.0, true);
+    let cfg = SolidConfig { cell_mm: 0.3, surgery: Some(SurgeryConfig::default()), ..Default::default() };
+    let res = build_solid(&pts, &[], &cfg);
+    let names: Vec<&str> = res.report.stages.iter().map(|s| s.0.as_str()).collect();
+    assert_eq!(names.iter().filter(|n| **n == "surgery").count(), 1, "{names:?}");
+    assert!(!names.iter().any(|n| n.starts_with("surgery (")), "{names:?}");
+    let ex = names.iter().position(|n| *n == "extract").unwrap_or_else(|| panic!("no extract stage: {names:?}"));
+    let su = names.iter().position(|n| *n == "surgery").unwrap_or_else(|| panic!("no surgery stage: {names:?}"));
+    assert_eq!(su, ex + 1, "{names:?}");
+    let sum: f64 = res.report.stages.iter().map(|s| s.1).sum();
+    assert!((res.report.total_seconds() - sum).abs() < 1e-9, "{} vs {sum}", res.report.total_seconds());
+}
+
+#[test]
 fn through_hole_without_a_scanned_bore_is_not_filled() {
     // The narrow bracket plate with its bore not scanned: nothing on the hole's axis on either
     // side, so the hole filler leaves it open (it is not a gap in one face of a wall).

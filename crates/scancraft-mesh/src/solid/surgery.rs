@@ -16,6 +16,16 @@
 //!    change and the mesh stays watertight and manifold — and only when the removed surface is
 //!    mostly *unmeasured* (the solve's own invention), so a real bore that the scanner saw stays
 //!    open.
+//!
+//! Costs and limits: every attempt clones the `alive` flags and scans all triangles
+//! (`cut_and_cap`, `boundary_edges`, `local_chi`, `measured_share`, `compact` + `topo::analyze`),
+//! so a run costs up to `max_attempts × cut_radii` mesh passes (13.9 s on the real input). That is
+//! acceptable while the surgery is off by default; before it runs in the app, restrict these
+//! passes to the triangles near the cut centre (the grid `handle_centres` already builds). The
+//! caps are a centroid fan: on a strongly non-planar or concave loop the fan can self-intersect,
+//! which the topological checks (watertight, manifold, one component) do not see. The finish and
+//! repair stages smoothed it over on the inputs measured so far; a real loop triangulation or the
+//! `holes` filler is the fix if it ever shows.
 
 use super::grid::PointGrid;
 use super::topo;
@@ -433,6 +443,13 @@ fn cut_and_cap(pos: &mut Vec<Vec3>, tris: &mut Vec<[u32; 3]>, alive: &mut Vec<bo
 /// samples. Returns what was done.
 pub fn reduce_genus(pos: &mut Vec<Vec3>, tris: &mut Vec<[u32; 3]>, measured: &[Vec3], cfg: &SurgeryConfig) -> SurgeryReport {
     let t0 = std::time::Instant::now();
+    // `stride` goes straight to `step_by`, which panics on 0, and `patch_radius_mm` is inverted
+    // for the grid: clamp both so a bad environment value or API caller cannot take Make Solid
+    // down. The radius floor is small enough to stay useful and still above zero.
+    let mut cfg = cfg.clone();
+    cfg.stride = cfg.stride.max(1);
+    cfg.patch_radius_mm = cfg.patch_radius_mm.max(0.1);
+    let cfg = &cfg;
     let mut rep = SurgeryReport::default();
     let mut alive = vec![true; tris.len()];
     rep.genus_before = genus_fast(pos, tris, &alive);
@@ -441,7 +458,7 @@ pub fn reduce_genus(pos: &mut Vec<Vec3>, tris: &mut Vec<[u32; 3]>, measured: &[V
         rep.seconds = t0.elapsed().as_secs_f64();
         return rep;
     }
-    rep.seeds = (pos.len() + cfg.stride.max(1) - 1) / cfg.stride.max(1);
+    rep.seeds = (pos.len() + cfg.stride - 1) / cfg.stride;
     let mg = PointGrid::new(measured, cfg.measured_mm.max(0.01));
     let debug = std::env::var_os("SCANCRAFT_SURGERY_DEBUG").is_some();
     // Share of the removed vertices that lies on measured surface (near a measured sample).
@@ -639,6 +656,7 @@ mod tests {
         let rep = reduce_genus(&mut pos, &mut tris, &[], &cfg);
         let t = topology(&pos, &tris);
         eprintln!("surgery on a torus: {rep:?}, topology {t:?}");
+        assert!(rep.handle_seeds > 0, "the detector found no handle: {rep:?}");
         assert!(rep.kept >= 1, "no cut was kept: {rep:?}");
         assert_eq!(t.genus_total(), 0, "{t:?}");
         assert!(t.watertight && t.manifold, "{t:?}");
@@ -664,8 +682,41 @@ mod tests {
         };
         let rep = reduce_genus(&mut pos, &mut tris, &measured, &cfg);
         let t = topology(&pos, &tris);
+        assert!(rep.handle_seeds > 0, "the detector found no handle: {rep:?}");
+        assert!(rep.attempts > 0, "no cut was tried: {rep:?}");
         assert_eq!(rep.kept, 0, "a measured handle was cut: {rep:?}");
         assert_eq!(t.genus_total(), 1, "{t:?}");
+        // Lifting only the measured-share guard on the same ring lets the same cut through, so
+        // the refusal above is that guard and not a missing handle or a cut that fails on its
+        // own (the empty-measured case is `a_small_handle_is_cut_and_capped`).
+        let (mut pos2, mut tris2) = torus(2.5, 0.6, 80, 24);
+        let measured2 = pos2.clone();
+        let cfg2 = SurgeryConfig { max_measured_share: 1.0, ..cfg.clone() };
+        let rep2 = reduce_genus(&mut pos2, &mut tris2, &measured2, &cfg2);
+        let t2 = topology(&pos2, &tris2);
+        assert!(rep2.kept >= 1, "the unguarded cut was refused: {rep2:?}");
+        assert_eq!(t2.genus_total(), 0, "{t2:?}");
+        assert!(t2.watertight && t2.manifold, "{t2:?}");
+        assert_eq!(t2.components.len(), 1);
+    }
+
+    #[test]
+    fn a_zero_stride_and_patch_radius_are_clamped() {
+        // `stride` used to go straight into `step_by` (panic on 0) and `patch_radius_mm` into a
+        // reciprocal (`inf`): bad environment values such as `SURGERY_STRIDE=0` took Make Solid
+        // down. The clamps make the call return, finding no handle at the clamped 0.1 mm patch.
+        let (mut pos, mut tris) = torus(2.5, 0.6, 40, 12);
+        let cfg = SurgeryConfig {
+            patch_radius_mm: 0.0,
+            stride: 0,
+            cut_radii_mm: vec![3.5],
+            target_genus: 0,
+            rounds: 1,
+            ..SurgeryConfig::default()
+        };
+        let rep = reduce_genus(&mut pos, &mut tris, &[], &cfg);
+        assert_eq!(rep.kept, 0, "{rep:?}");
+        assert_eq!(topology(&pos, &tris).genus_total(), 1);
     }
 }
 
