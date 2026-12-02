@@ -654,8 +654,11 @@ laser model are not built.
   50 % of the shown points and > 60 % of that more than 3 mm below the plane) makes
   `plane_cut.rs::start` treat a flat face as no table and start at the grid with a message; Find
   Table (the user's request) skips the net and places the plane on the face anyway. Measured on
-  all 30 synthetic scenes, S1-S3 and the test turntables: the tapered table-less body 81 % / 77 %
-  deep, every real table pass 0-0.2 % deep; thresholds keep a 9-17 point margin. Also pinned the
+  all 30 synthetic scenes, S1-S3 and the test turntables: the tapered table-less body 83 % / 78 %
+  body, every real table pass 0-0.2 % deep. Also pinned the
   small-desk-ring trade-off (a 10-15 mm desk ring round a R 100 turntable is refused; 20 mm and
   5 mm are accepted) with a fusion test and an app test showing the grid start loses only the
-  desk's own surface. Report: `docs/reports/2026-12-02-integration-review-fixes.md` §4.
+  desk's own surface. Review (run 2): points on a surface parallel to the plane (the desk round a
+  turntable, a board's table) no longer count as the body, so a turntable with the desk all round
+  (60.2 % deep) stays a table (32 % body) and the tapered body is still refused (78 %); wording
+  and comments corrected. Report: `docs/reports/2026-12-02-integration-review-fixes.md` §4.

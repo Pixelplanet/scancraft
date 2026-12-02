@@ -103,15 +103,19 @@ sees those decisions.
    (`saddle_marker_holes` would otherwise lose 93 k of 161 k points).
 5. No table: the plane starts at the grid (the lowest point, normal +Z) with a warning.
 6. **Safety net** (the app, `plane_cut.rs::start`, not `find_table`): the cut is measured at the
-   current margin. If it would delete more than half of the shown points and more than 60 % of
-   those lie more than 3 mm below the plane, the plane is taken for the scan's own body under a
-   flat face, not a table: the plane starts at the grid with the card saying "A flat face was
-   found, but most of the scan lies below it: the plane starts at the grid. Find Table or Pick
-   Surface places it there anyway". Find Table (the user's own request) skips the net and places
-   the plane on the face anyway. This catches the case `find_table` still gets wrong: a flat top
-   whose body widens below it puts its sides beside the face, so the beside rule accepts it
-   (measured 81 % of the scan deleted, 77 % of that more than 3 mm below; compare 0-0.2 % deep
-   for the tables of the synthetic scenes and the real Revo scans).
+   current margin, with the points' normals. If it would delete more than half of the shown points
+   and more than 60 % of those are the scan's own body below the plane — more than 3 mm down and
+   not on a surface parallel to the plane (|cos| < 0.9) — the plane is taken for the flat top of
+   an object, not a table: it starts at the grid with the card saying "The cut would delete most of the
+   scan: the plane starts at the grid instead". Find Table
+   (the user's own request) skips the net and places the plane on the face anyway; the card's
+   Deletes count then shows what the cut takes. This catches the case `find_table` still gets
+   wrong: a flat top whose body widens below it puts its sides beside the face, so the beside rule
+   accepts it (measured 83 % of the scan deleted, 78 % of that body; compare 0-0.2 % for the
+   tables of the synthetic scenes and the real Revo scans). Points parallel to the plane below it
+   are not body: that is the desk round a turntable (or a board's table), another support the cut
+   may take with the turntable. Without that, a turntable with the desk all round crossed 60 %
+   (60.2 % deep) and was refused; with it the same scene is 32 % body and stays a table.
 
 ### 3.3 What is kept after the cut (`segment_on_table`)
 
@@ -191,7 +195,9 @@ none, and the disc stayed attached to the box).
   and the app test `plane_cut_on_a_turntable_with_a_thin_desk_ring_starts_at_the_grid_and_keeps_the_part`.
 - A table-less object whose body widens below its flat top can pass every `find_table` check
   (its sides project beside the face, so the beside rule accepts it). The safety net of §3.2.6
-  refuses the plane and starts at the grid instead; Find Table still places it on the face.
+  refuses the plane and starts at the grid instead; Find Table still places it on the face. A body
+  whose points below its top are mostly a surface parallel to it (a stack of plates) is not
+  caught: it looks like a board under another support.
 - The plane's position is not on the undo stack (Find Table resets it; the fields can be typed).
 - Not seen on screen: the plane, its handles, the tint, the ring labels, the drag feel.
 

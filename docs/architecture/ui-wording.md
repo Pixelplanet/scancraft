@@ -34,6 +34,7 @@ A disabled button, ribbon button or menu entry always says why in its tooltip.
 | **Frame** | One stored keyframe of a pass. | |
 | **Merged model** | The point cloud Merge makes from the included passes. | "merge result", "project model" (that is what a pass is aligned onto) |
 | **Mesh** | The triangle surface from Reconstruct or Make Solid. | "model", "surface" as a noun for the result |
+| **Flat surface** | A planar patch of the scan the plane can be put on: the table, a turntable's top, or a face of the object ("Lowest flat surface found", "A flat surface was found, but it is no table"). | "plane" for the patch itself (the plane is what Plane Cut places), "face" alone |
 | **Project** | Everything in one tab; on disk a project folder (`<name>.scancraft` + pass data) or a bundle (one `.scancraftz` file). | "session" |
 | **Datum** | A plane, axis or point picked on the model that the project is oriented by ("Onto XY (floor)", "Flip"). | |
 | **AI Segment** | The Clean tool that picks the object to keep from a pass's colour keyframes with the SAM 2.1 AI models. It is always in the Clean ribbon: without the models installed, clicking it opens its card, which says so and offers **Install AI Models…**. | "AI mask" for this post-scan tool |

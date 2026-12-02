@@ -208,3 +208,40 @@ its top. App test:
 - `cargo test --release --workspace -j3` on the branch tip: **869 passed, 0 failed, 22 ignored**
   (the previous 864 plus the 5 new tests), no warnings. Run twice (before and after the final
   wording/comment commit); both runs 869/0/22.
+
+### 4.4 Review of the safety net (run 2)
+
+An independent review of 884b870..the branch found one medium and two low points; all three were
+checked and fixed.
+
+1. **A turntable with the desk all round was refused.** The deep share rises with the visible desk
+   area. The committed scenes have the front half of the desk in view (33-51 % deep); with the
+   desk and the wall all round, `turntable(60, 80, 10, 30)` gives 60.2 % and the net refused a
+   correct turntable top that `find_table` accepted. The geometric share cannot separate a desk
+   from a body: the side walls of a widening body are just as deep as a desk, and the face's
+   footprint does not help (the desk lies outside it, but so do the frustum's sides: 66 % of the
+   frustum's deep points are inside the footprint, 54-69 % for the turntables).
+   **Fix:** `cut_deletes_its_body` takes the points' normals and counts only deep points that are
+   *not* on a surface parallel to the plane (`FACE_FLAT_COS` 0.9, 25.8°). A desk, a board's table
+   or a turntable's own lower layer is parallel to the support; a body's sides are not. The desk
+   round a turntable is another support the cut may take with the turntable, so it is not the
+   top's body. Measured body share: frustum 78 % (still refused); turntables 17-32 % (the
+   all-round scene 32 %, was 60.2 %); boards 3-19 %; every synthetic table and the real S1-S3
+   0-0.2 %. The app and the headless mirror pass normals (`with_real_normals`, as `find_table`
+   already gets). New tests: the fusion test's all-round turntable (it also asserts that the old,
+   purely geometric rule would fire: more than 60 % deep) and the app test
+   `plane_cut_starts_on_a_turntable_with_the_desk_all_round`. The trade-off (a body whose deep
+   points are mostly a parallel surface is not caught) is written in `clean-step.md` §3.5.
+2. **Overstated comments.** The app test's doc comment said the refused support's grid start
+   "deletes nothing of the scene" (it deletes the desk and the wall's bottom row, 11 %); the
+   Find Table comment said the message warns what the cut does (the status only says where the
+   plane starts; the card's Deletes count shows the rest). Both corrected.
+3. **Card text.** Shortened to "The cut would delete most of the scan: the plane starts at the grid
+   instead" — it now says what the cut would do, and the start label is "Grid (not a table)". "Flat surface" was added to the glossary
+   (`ui-wording.md`), since the app already says it in "Lowest flat surface found" and Pick
+   Surface's messages. Not seen rendered (no window in the sandbox); covered by the app tests.
+
+Verification (run 2): `cargo test --release -p scancraft-fusion -p scancraft -j3` (fusion 56,
+app 287 + 1 pipeline test, 6 ignored, 0 failed); `synth_plane_cut` all 30 scenes `16 of 16
+passes`, no "safety net fires", the After numbers identical to §4.1; `synth_plane_cut --real`
+unchanged (S1 291 857, S2 185 472, S3 335 152); workspace tests 870 passed.
