@@ -98,7 +98,8 @@ Tests: `the_kept_open_status_counts_the_places_that_were_cut` and
 - `cargo test --release -p scancraft-fusion -p scancraft-mesh -p scancraft -j3`: 497 passed,
   0 failed, 9 ignored (54 fusion, 159 mesh, 283 app unit tests and the 1 test of
   `apps/scancraft/tests/e2e_pipeline_test.rs`). No compiler warnings.
-- `cargo test --release --workspace -j3`: see the line below (recorded when it finished).
+- `cargo test --release --workspace -j3` on the final tree: 862 passed, 0 failed, 22 ignored,
+  exit 0, no compiler warnings (the integration head's 858 plus the four new tests).
 - `synth_plane_cut` on all 30 synthetic scenes (16 checked passes, three margins, the shifted
   grille): `16 of 16 passes pass` before and after; `results.txt` is byte-identical and
   `results.json` differs only in the timing fields.
