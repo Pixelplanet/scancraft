@@ -130,8 +130,12 @@ behaviour lives in paths the evaluation does not reach (and in the new unit test
 - Nothing here was looked at in a window (no display in the sandbox): the UI merges (Save modal,
   AI card, Fill Holes / Keep open picking, app bar) are covered only by the headless app tests.
 - The rim-slits surgery and the hole-select kept-open sites are both off/empty in the app's
-  default path; their combination (surgery after a kept-open cut) is covered only by the mesh
-  crate's unit tests, not end to end.
+  default path. Their combination (surgery on a solid with a kept-open cut) was **not** covered
+  by any test: the surgery did not know the kept-open sites and could close an unmeasured bore
+  the user had marked to keep open (this report's earlier wording claimed the mesh crate's unit
+  tests covered it; they did not). Fixed after this integration — see
+  `docs/reports/2026-12-02-integration-fixes.md` and
+  `solid::tests_openings::the_handle_surgery_leaves_a_kept_open_bore_alone`.
 
 ## How to rerun
 

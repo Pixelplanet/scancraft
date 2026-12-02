@@ -499,3 +499,44 @@ fn keep_open_site_from_a_click_gets_the_sheet_normal_and_the_gap_radius() {
     assert_eq!(keep_open_site(&cloud, Vec3::ZERO, 4.0).unwrap().radius_mm, 4.0);
     assert!(keep_open_site(&cloud, Vec3::new(0.0, 0.0, 60.0), 0.0).is_none());
 }
+
+#[test]
+fn the_handle_surgery_leaves_a_kept_open_bore_alone() {
+    // A bore the scanner never saw (the solve invents its wall) marked to stay open, with the
+    // handle surgery on. That bore is an unmeasured tunnel to the surgery's detector, so its
+    // measured-share guard alone would let the surgery close a place the user marked: the status
+    // could claim both "kept open" and "tunnels closed". A cut that reaches a kept site is
+    // skipped.
+    let (t, r) = (3.0f32, 2.5f32);
+    let pts = plate_with_unseen_bore(12.0, t, r, (0.0, 0.0), 0.6);
+    let c = Vec3::new(0.0, 0.0, -t / 2.0);
+    let site = KeepOpenSite { centre: Vec3::new(0.0, 0.0, 0.0), normal: Vec3::Z, radius_mm: r };
+    // A guard that would happily cut an unmeasured bore (the kept wall is the solve's own).
+    let surgery = SurgeryConfig { max_measured_share: 1.0, target_genus: 0, ..Default::default() };
+    let res = build_solid(&pts, &[], &SolidConfig { keep_open: vec![site], surgery: Some(surgery.clone()), ..Default::default() });
+    let topo = &res.report.topology;
+    eprintln!(
+        "kept bore with surgery: genus {}, open {}, kept {}, skipped near a kept site {}, cut nodes {}",
+        topo.genus_total(),
+        axis_open(&res.mesh, c, t / 2.0 + 0.5),
+        res.report.surgery.kept,
+        res.report.surgery.skipped_keep_open,
+        res.report.keep_open_cut_nodes
+    );
+    assert!(res.report.keep_open_cut_nodes > 0, "the kept mark was cut");
+    assert_eq!(topo.genus_total(), 1, "the kept bore is one opening: {topo:?}");
+    assert!(axis_open(&res.mesh, c, t / 2.0 + 0.5), "the surgery closed the kept bore");
+    assert_eq!(res.report.surgery.kept, 0, "the surgery cut somewhere near the kept bore: {:?}", res.report.surgery);
+    assert!(res.report.surgery.skipped_keep_open > 0, "no candidate reached the kept site: {:?}", res.report.surgery);
+
+    // The same surgery, given the same mesh without the kept site, does close the invented bore:
+    // the skip is what keeps it open, not the detector failing to find it.
+    let mut pos: Vec<Vec3> = res.mesh.vertices.iter().map(|v| Vec3::from_array(v.position)).collect();
+    let mut tris: Vec<[u32; 3]> = res.mesh.triangles.iter().map(|tr| tr.indices).collect();
+    let measured: Vec<Vec3> = pts.iter().filter(|p| p.normal.z.abs() > 0.5).map(|p| p.position).collect();
+    let before = super::topo::analyze(&pos, &tris).genus_total();
+    let rep = surgery::reduce_genus(&mut pos, &mut tris, &measured, &[], 0.0, &surgery);
+    let after = super::topo::analyze(&pos, &tris).genus_total();
+    eprintln!("same bore without the mark: genus {before} -> {after}, kept {}", rep.kept);
+    assert!(rep.kept > 0 && after < before, "the surgery did not close the invented bore even unguarded: {rep:?}");
+}

@@ -68,6 +68,19 @@ impl Default for HoleConfig {
     }
 }
 
+/// What a kept-open mark did when [`cut_keep_open`] ran.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KeepOpenOutcome {
+    /// The cylinder held material and was cut back out of the solved indicator.
+    Cut,
+    /// No usable axis (no normal, a radius not above zero, or a value that is not finite):
+    /// nothing could be cut open at this mark.
+    NoAxis,
+    /// A usable axis, but the cylinder holds no solved material: the mark lies off the solid (or
+    /// in an opening the solve already left).
+    NoMaterial,
+}
+
 /// A place the user marked to stay open in the solid: a round opening through the wall at
 /// `centre` (on the scanned surface), along the surface `normal` (out of the material).
 ///
@@ -99,12 +112,25 @@ impl KeepOpenSite {
         let t = d.dot(n);
         Some(((d - n * t).length(), t))
     }
+
+    /// Whether a ball cut of radius `cut_mm` at `c` reaches the cylinder this site keeps open
+    /// (`half_len_mm` either side of the centre, at most `radius_mm` from its axis), with
+    /// [`KEEP_OPEN_MARGIN_MM`] either way. Used to keep the handle surgery away from a bore the
+    /// user marked: that bore is unmeasured (the solve invented its wall), so the surgery's own
+    /// measured-share guard does not save it.
+    pub(crate) fn cut_reaches(&self, c: Vec3, cut_mm: f32, half_len_mm: f32, margin_mm: f32) -> bool {
+        let reach = cut_mm + margin_mm;
+        self.radial_axial(c).is_some_and(|(r, t)| r <= self.radius_mm + reach && t.abs() <= half_len_mm + reach)
+    }
 }
 
 /// How far a kept site is cut past the wall in both directions: the wall thickness plus this
 /// (mm). Both directions, so a site on the far face or a normal that points the other way still
 /// goes through the wall.
 pub(crate) const KEEP_OPEN_REACH_MM: f32 = 1.5;
+
+/// A cut this close (mm) to a kept site's cylinder counts as cutting the site.
+pub(crate) const KEEP_OPEN_MARGIN_MM: f32 = 0.5;
 
 /// Whether `p` lies in the cylinder a kept site cuts: within `radius_mm + margin` of its axis and
 /// within `half_len_mm` of its centre along it.
@@ -116,16 +142,15 @@ pub(crate) fn inside_keep_open(sites: &[KeepOpenSite], p: Vec3, half_len_mm: f32
 /// cylinder is set to χ = 0, so the iso-surface extraction leaves a round bore through the wall
 /// (the surface stays closed: the envelope of zeros does the same as no material). `wall_mm` is
 /// the wall thickness the cut reaches past (`KEEP_OPEN_REACH_MM` beyond it). Returns the number
-/// of nodes cut and the number of sites that cut any (a mark off the solid, or with a usable axis
-/// but no material in its cylinder, is not counted).
-pub(crate) fn cut_keep_open(chi: &mut [f32], grid: &poisson::BandGrid, sites: &[KeepOpenSite], wall_mm: f32) -> (usize, usize) {
-    let usable: Vec<&KeepOpenSite> = sites.iter().filter(|s| s.axis().is_some()).collect();
+/// of nodes cut and what each mark did, so the app can say why a mark cut nothing.
+pub(crate) fn cut_keep_open(chi: &mut [f32], grid: &poisson::BandGrid, sites: &[KeepOpenSite], wall_mm: f32) -> (usize, Vec<KeepOpenOutcome>) {
+    let mut outcomes: Vec<KeepOpenOutcome> = sites.iter().map(|s| if s.axis().is_some() { KeepOpenOutcome::NoMaterial } else { KeepOpenOutcome::NoAxis }).collect();
+    let usable: Vec<(usize, &KeepOpenSite)> = sites.iter().enumerate().filter(|(_, s)| s.axis().is_some()).collect();
     if usable.is_empty() {
-        return (0, 0);
+        return (0, outcomes);
     }
     let half = wall_mm.max(0.5) + KEEP_OPEN_REACH_MM;
     let mut cut = 0;
-    let mut site_cut = vec![false; usable.len()];
     for (bi, b) in grid.blocks.iter().enumerate() {
         for l in 0..poisson::BV {
             let i = bi * poisson::BV + l;
@@ -135,10 +160,10 @@ pub(crate) fn cut_keep_open(chi: &mut [f32], grid: &poisson::BandGrid, sites: &[
             let g = *b * poisson::B + glam::IVec3::new((l % 8) as i32, ((l / 8) % 8) as i32, (l / 64) as i32);
             let p = grid.origin + g.as_vec3() * grid.h;
             let mut hit = false;
-            for (k, s) in usable.iter().enumerate() {
+            for (k, s) in &usable {
                 if s.radial_axial(p).is_some_and(|(r, t)| r <= s.radius_mm && t.abs() <= half) {
                     hit = true;
-                    site_cut[k] = true;
+                    outcomes[*k] = KeepOpenOutcome::Cut;
                 }
             }
             if hit {
@@ -147,7 +172,7 @@ pub(crate) fn cut_keep_open(chi: &mut [f32], grid: &poisson::BandGrid, sites: &[
             }
         }
     }
-    (cut, site_cut.iter().filter(|cut| **cut).count())
+    (cut, outcomes)
 }
 
 /// Radius of the free (unscanned) area of a sheet around `centre`: how far the nearest point of

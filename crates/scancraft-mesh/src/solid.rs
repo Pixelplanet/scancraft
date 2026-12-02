@@ -379,6 +379,11 @@ pub struct SolidReport {
     pub keep_open_skipped_fill: usize,
     pub keep_open_cut_nodes: usize,
     pub keep_open_cut_sites: usize,
+    /// Marks that could not be cut: no usable axis (no normal or no radius), and a usable axis
+    /// whose cylinder held no material (the mark lies off the solid). Reported so the app can
+    /// say why.
+    pub keep_open_no_axis: usize,
+    pub keep_open_no_material: usize,
     pub completion_points_2: usize,
     pub samples: usize,
     pub band_blocks: usize,
@@ -553,10 +558,12 @@ impl SolidReport {
         kv(&mut s, "hole_fill_points", self.hole_fill_points.to_string());
         kv(&mut s, "completion_points_2", self.completion_points_2.to_string());
         // Only with kept-open sites, so a run without them writes the same report as before.
-        if self.keep_open_cut_nodes > 0 || self.keep_open_skipped_fill > 0 {
+        if self.keep_open_cut_nodes > 0 || self.keep_open_skipped_fill > 0 || self.keep_open_no_axis + self.keep_open_no_material > 0 {
             kv(&mut s, "keep_open_skipped_fill", self.keep_open_skipped_fill.to_string());
             kv(&mut s, "keep_open_cut_nodes", self.keep_open_cut_nodes.to_string());
             kv(&mut s, "keep_open_cut_sites", self.keep_open_cut_sites.to_string());
+            kv(&mut s, "keep_open_no_axis", self.keep_open_no_axis.to_string());
+            kv(&mut s, "keep_open_no_material", self.keep_open_no_material.to_string());
         }
         kv(&mut s, "samples", self.samples.to_string());
         kv(&mut s, "band_blocks", self.band_blocks.to_string());
@@ -1112,9 +1119,11 @@ pub fn build_solid(input: &[SolidPoint], markers: &[Marker], cfg: &SolidConfig) 
         // Keep the user's marked openings through the wall: without bore-wall points the solve
         // closes them, so they are cut back out of the indicator (the extraction makes the bore
         // wall and stays closed).
-        let (nodes, sites) = holes::cut_keep_open(&mut sol.chi, &sol.grid, &cfg.keep_open, cfg.wall_mm.unwrap_or(rep.wall_median_mm));
+        let (nodes, outcomes) = holes::cut_keep_open(&mut sol.chi, &sol.grid, &cfg.keep_open, cfg.wall_mm.unwrap_or(rep.wall_median_mm));
         rep.keep_open_cut_nodes = nodes;
-        rep.keep_open_cut_sites = sites;
+        rep.keep_open_cut_sites = outcomes.iter().filter(|o| **o == holes::KeepOpenOutcome::Cut).count();
+        rep.keep_open_no_axis = outcomes.iter().filter(|o| **o == holes::KeepOpenOutcome::NoAxis).count();
+        rep.keep_open_no_material = outcomes.iter().filter(|o| **o == holes::KeepOpenOutcome::NoMaterial).count();
     }
     rep.band_blocks = sol.grid.blocks.len();
     rep.unknowns = sol.grid.len();
@@ -1159,7 +1168,8 @@ pub fn build_solid(input: &[SolidPoint], markers: &[Marker], cfg: &SolidConfig) 
     lap(&mut rep, "extract");
     if let Some(sc) = &cfg.surgery {
         let measured: Vec<Vec3> = pts.iter().filter(|p| p.kind == PointKind::Measured).map(|p| p.p).collect();
-        rep.surgery = surgery::reduce_genus(&mut pos, &mut tris, &measured, sc);
+        let keep_half_len = cfg.wall_mm.unwrap_or(rep.wall_median_mm).max(0.5) + holes::KEEP_OPEN_REACH_MM;
+        rep.surgery = surgery::reduce_genus(&mut pos, &mut tris, &measured, &cfg.keep_open, keep_half_len, sc);
         lap(&mut rep, "surgery");
     }
 

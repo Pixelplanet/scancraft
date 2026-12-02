@@ -15,7 +15,8 @@
 //! 3. The operation is kept only when the whole mesh's genus drops, the component count does not
 //!    change and the mesh stays watertight and manifold — and only when the removed surface is
 //!    mostly *unmeasured* (the solve's own invention), so a real bore that the scanner saw stays
-//!    open.
+//!    open. A bore the user marked to keep open is unmeasured too (its wall is the solve's), so
+//!    every cut that would reach a kept-open site is skipped as well.
 //!
 //! A handle longer than the first patch ball (a tunnel along a rim) never shows its genus inside
 //! it, so later rounds re-detect with `wide_patch_radius_mm` (8 mm, the first round 4.5 mm). Each
@@ -34,6 +35,7 @@
 //! measured so far; a real loop triangulation or the `holes` filler is the fix if it ever shows.
 
 use super::grid::PointGrid;
+use super::holes::{KeepOpenSite, KEEP_OPEN_MARGIN_MM};
 use super::topo;
 use glam::Vec3;
 use rayon::prelude::*;
@@ -103,6 +105,9 @@ pub struct SurgeryReport {
     pub cuts: Vec<(Vec3, f32)>,
     /// Every ball cut tried (centre, radius), kept or refused, in the order tried.
     pub attempted: Vec<(Vec3, f32)>,
+    /// Candidates skipped because the cut would reach a kept-open site (a bore the user marked
+    /// to stay open is unmeasured, so the measured-share guard alone would not save it).
+    pub skipped_keep_open: usize,
     pub genus_before: i64,
     pub genus_after: i64,
     pub removed_triangles: usize,
@@ -472,8 +477,18 @@ fn cut_and_cap(pos: &mut Vec<Vec3>, tris: &mut Vec<[u32; 3]>, alive: &mut Vec<bo
 }
 
 /// Removes small handles from `pos`/`tris` in place. `measured`: positions of the measured scan
-/// samples. Returns what was done.
-pub fn reduce_genus(pos: &mut Vec<Vec3>, tris: &mut Vec<[u32; 3]>, measured: &[Vec3], cfg: &SurgeryConfig) -> SurgeryReport {
+/// samples. `keep_open`: places the user marked to stay open, with `keep_half_len_mm` either side
+/// of each centre along its axis; no cut that would reach one is attempted (a kept bore is
+/// unmeasured surface the solve invented, which the measured-share guard would let through).
+/// Returns what was done.
+pub fn reduce_genus(
+    pos: &mut Vec<Vec3>,
+    tris: &mut Vec<[u32; 3]>,
+    measured: &[Vec3],
+    keep_open: &[KeepOpenSite],
+    keep_half_len_mm: f32,
+    cfg: &SurgeryConfig,
+) -> SurgeryReport {
     let t0 = std::time::Instant::now();
     // `stride` goes straight to `step_by`, which panics on 0, and `patch_radius_mm` is inverted
     // for the grid: clamp both so a bad environment value or API caller cannot take Make Solid
@@ -587,6 +602,12 @@ pub fn reduce_genus(pos: &mut Vec<Vec3>, tris: &mut Vec<[u32; 3]>, measured: &[V
             for &r in &cfg.cut_radii_mm {
                 if rep.attempts >= cfg.max_attempts || rep.genus_after <= cfg.target_genus {
                     break;
+                }
+                // A bore the user marked to stay open is an unmeasured tunnel to this detector
+                // (its wall is the solve's invention), so leave every cut that would reach it.
+                if keep_open.iter().any(|s| s.cut_reaches(c, r, keep_half_len_mm, KEEP_OPEN_MARGIN_MM)) {
+                    rep.skipped_keep_open += 1;
+                    continue;
                 }
                 rep.attempts += 1;
                 rep.attempted.push((c, r));
@@ -756,7 +777,7 @@ mod tests {
             target_genus: 0,
             rounds: 1,
         };
-        let rep = reduce_genus(&mut pos, &mut tris, &[], &cfg);
+        let rep = reduce_genus(&mut pos, &mut tris, &[], &[], 0.0, &cfg);
         let t = topology(&pos, &tris);
         eprintln!("surgery on a torus: {rep:?}, topology {t:?}");
         assert!(rep.handle_seeds > 0, "the detector found no handle: {rep:?}");
@@ -784,7 +805,7 @@ mod tests {
             target_genus: 0,
             rounds: 1,
         };
-        let rep = reduce_genus(&mut pos, &mut tris, &measured, &cfg);
+        let rep = reduce_genus(&mut pos, &mut tris, &measured, &[], 0.0, &cfg);
         let t = topology(&pos, &tris);
         assert!(rep.handle_seeds > 0, "the detector found no handle: {rep:?}");
         assert!(rep.attempts > 0, "no cut was tried: {rep:?}");
@@ -796,7 +817,7 @@ mod tests {
         let (mut pos2, mut tris2) = torus(2.5, 0.6, 80, 24);
         let measured2 = pos2.clone();
         let cfg2 = SurgeryConfig { max_measured_share: 1.0, ..cfg.clone() };
-        let rep2 = reduce_genus(&mut pos2, &mut tris2, &measured2, &cfg2);
+        let rep2 = reduce_genus(&mut pos2, &mut tris2, &measured2, &[], 0.0, &cfg2);
         let t2 = topology(&pos2, &tris2);
         assert!(rep2.kept >= 1, "the unguarded cut was refused: {rep2:?}");
         assert_eq!(t2.genus_total(), 0, "{t2:?}");
@@ -827,11 +848,11 @@ mod tests {
         // The narrow round alone finds nothing (the old behaviour: stride 10, patch 4.5).
         let narrow = SurgeryConfig { rounds: 1, ..cfg.clone() };
         let (mut p1, mut t1) = torus(3.5, 0.6, 96, 24);
-        let rep1 = reduce_genus(&mut p1, &mut t1, &[], &narrow);
+        let rep1 = reduce_genus(&mut p1, &mut t1, &[], &[], 0.0, &narrow);
         assert_eq!(rep1.handle_seeds, 0, "the narrow patch saw a handle: {rep1:?}");
         assert_eq!(topology(&p1, &t1).genus_total(), 1);
         // The second round's wide patch finds it and cuts it.
-        let rep = reduce_genus(&mut pos, &mut tris, &[], &cfg);
+        let rep = reduce_genus(&mut pos, &mut tris, &[], &[], 0.0, &cfg);
         let t = topology(&pos, &tris);
         eprintln!("surgery with a wide patch on a 3.5 mm ring: {rep:?}, topology {t:?}");
         assert!(rep.handle_seeds > 0, "the wide patch saw no handle: {rep:?}");
@@ -868,7 +889,7 @@ mod tests {
             rounds: 1,
             ..SurgeryConfig::default()
         };
-        let rep = reduce_genus(&mut pa, &mut ta, &measured, &cfg);
+        let rep = reduce_genus(&mut pa, &mut ta, &measured, &[], 0.0, &cfg);
         assert_eq!(rep.attempts, 1, "{rep:?}");
         assert!(rep.attempted[0].0.x > 10.0, "the one attempt must be on the unmeasured ring: {rep:?}");
         assert!(rep.cuts.iter().all(|(c, _)| c.x > 10.0), "nothing was cut on the measured ring: {rep:?}");
@@ -890,7 +911,7 @@ mod tests {
             rounds: 1,
             ..SurgeryConfig::default()
         };
-        let rep = reduce_genus(&mut pos, &mut tris, &[], &cfg);
+        let rep = reduce_genus(&mut pos, &mut tris, &[], &[], 0.0, &cfg);
         assert_eq!(rep.kept, 0, "{rep:?}");
         assert_eq!(topology(&pos, &tris).genus_total(), 1);
     }
