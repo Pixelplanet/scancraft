@@ -510,6 +510,12 @@ Options let you shorten timeouts and turn checks off while iterating (`Conforman
 `check_declared_modes` should stay off on real hardware until you know what the emitters do. The
 kit always closes the streams it opens, including after a failure.
 
+`--gentle` is the first run on a device whose stop paths are not proven yet: `scan_stream` starts
+one stream and stops it after frames, and nothing else starts a stream — the emitter check, pause,
+recording, `stop_during_start` (stop before the first frame) and `disconnect_after_errors`
+(disconnect while a stream is live) are reported as skipped. `--skip-check <name>` leaves out
+single checks by name (`connect` cannot be skipped); both are safer than editing the defaults.
+
 For real hardware, run the example against it after adding your driver to
 `crates/scancraft-driver/Cargo.toml` `[dev-dependencies]` and to
 `crates/scancraft-driver/examples/conformance.rs`, then:
@@ -575,6 +581,14 @@ ScanCraft's own rules for the POP 4 (`docs/HANDOFF.md` §3) generalise:
 - **Never kill a streaming process.** No `timeout` wrappers, no Ctrl-C, no closing the window
   mid-stream. Always end through the app's Stop or let the probe finish; then stop the stream,
   switch the emitters off and close the transport before dropping it.
+- **Know what the conformance kit does to the device.** It is not passive: `scan_stream`,
+  `pause_resume` and `recording` each start a stream and stop it after frames;
+  `stop_during_start` starts one and stops it *before the first frame*; `disconnect_after_errors`
+  disconnects while a stream is live; `declared_modes` powers every declared emitter. A stop
+  before the first frame and a host-side close of a live stream are exactly the actions that
+  wedged the POP 4's media server (AGENTS.md, 2026-11-01/10). On a device with unproven stop
+  paths start with `--gentle` (or `--skip-check stop_during_start,disconnect_after_errors`), and
+  keep `--skip-modes`/`--gentle` until the emitters are known.
 - **Always stop cleanly.** `stop_scan` must send the vendor's stop and turn off lasers/projectors.
   Make `disconnect` do the same, and make `Drop` best-effort, but do not rely on `Drop` alone.
 - **Recovering a hung device.** If no frames arrive twice in a row, or the control interface still

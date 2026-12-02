@@ -16,6 +16,10 @@
 //!   --skip-modes           do not start every declared light source (use this on real hardware
 //!                          until you know what the emitters do)
 //!   --skip-recording       do not run the recording check
+//!   --skip-check <names>   leave checks out by name (comma-separated; see CHECK_NAMES)
+//!   --gentle               first real-hardware run: one start and stop after frames, no mode
+//!                          switching, no stop before the first frame, no disconnect while
+//!                          streaming (implies --skip-modes)
 //!   --record-dir <folder>  keep the recording there instead of a temporary folder
 //!   --help
 //!
@@ -26,7 +30,7 @@
 //! `crates/scancraft-driver/Cargo.toml`, import it and register it next to `MockDriver` below.
 //! The kit itself is transport-agnostic; see `docs/guides/adding-a-scanner.md`.
 
-use scancraft_driver::conformance::{connect_and_run, ConformanceOptions};
+use scancraft_driver::conformance::{connect_and_run, ConformanceOptions, CHECK_NAMES};
 use scancraft_driver::{DeviceTransport, DriverRegistry, MockDriver};
 use std::sync::Arc;
 use std::time::Duration;
@@ -36,7 +40,8 @@ fn usage() -> ! {
         "usage: conformance [--driver mock] [--transport virtual|wifi:<ip>|usb:<vid>:<pid>[:<serial>]]\n\
          \x20                 [--ports control,data,imu] [--usb-interface N] [--usb-endpoint N]\n\
          \x20                 [--frames N] [--frame-timeout-ms N] [--op-timeout-ms N]\n\
-         \x20                 [--skip-modes] [--skip-recording] [--record-dir <folder>] [--help]"
+         \x20                 [--skip-modes] [--skip-recording] [--skip-check a,b]\n\
+         \x20                 [--gentle] [--record-dir <folder>] [--help]"
     );
     std::process::exit(2);
 }
@@ -51,6 +56,8 @@ async fn main() {
     let mut usb_interface = 0u8;
     let mut usb_endpoint = 0x81u8;
     let mut options = ConformanceOptions::default();
+    let mut skip_checks: Vec<String> = Vec::new();
+    let mut gentle = false;
     let mut record_dir = None;
     let mut i = 0;
     while i < args.len() {
@@ -93,6 +100,13 @@ async fn main() {
             }
             "--skip-modes" => options.check_declared_modes = false,
             "--skip-recording" => options.check_recording = false,
+            "--skip-check" => {
+                skip_checks.extend(
+                    value(i).split(',').map(str::trim).filter(|name| !name.is_empty()).map(str::to_string),
+                );
+                i += 1;
+            }
+            "--gentle" => gentle = true,
             "--record-dir" => {
                 record_dir = Some(value(i));
                 i += 1;
@@ -105,6 +119,21 @@ async fn main() {
         i += 1;
     }
     options.record_dir = record_dir.map(std::path::PathBuf::from);
+    if gentle {
+        options.check_declared_modes = false;
+        options.skip_checks.extend(ConformanceOptions::gentle().skip_checks);
+    }
+    for name in &skip_checks {
+        if name == "connect" {
+            eprintln!("connect cannot be skipped");
+            usage();
+        }
+        if !CHECK_NAMES.contains(&name.as_str()) {
+            eprintln!("unknown check '{name}' (one of: {})", CHECK_NAMES.join(", "));
+            usage();
+        }
+    }
+    options.skip_checks.extend(skip_checks);
 
     let transport = match parse_transport(&transport_spec, ports, usb_interface, usb_endpoint) {
         Ok(t) => t,

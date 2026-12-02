@@ -74,7 +74,7 @@ Evidence:
 ## Phase 4 — Conformance and replay
 
 - [ ] `cargo test --release -p scancraft-driver-template` green (kit itself, unchanged)
-- [ ] Kit passes on the real device (attach the report; note any `--skip-modes` and why):
+- [ ] Kit passes on the real device (attach the report; note every skipped check and why):
       `cargo run --release -p scancraft-driver --example conformance -- --driver <vendor> ...`
 - [ ] Every `Available` mode starts; every `NotImplemented` mode returns an error
 - [ ] A recorded pass replays: `scancraft --replay-pass <project> <pass>`
@@ -123,6 +123,9 @@ Evidence:
 
 - [ ] One client at a time; the vendor app is closed while ScanCraft runs
 - [ ] Streams are always ended through Stop / the tool's own clean stop, never killed
+- [ ] The conformance kit's own actions fit this device: `--gentle` on the first run, or only
+      checks whose stop path is proven (`--skip-check stop_during_start,disconnect_after_errors`);
+      `--skip-modes` until the emitters are known (guide §5)
 - [ ] Vendor stop and emitter-off commands verified (lasers/projectors off after stop)
 - [ ] Device recovery procedure written down (soft restart or power cycle) and tested once
 - [ ] No firmware write, flash or factory reset performed

@@ -152,6 +152,9 @@ pub struct ConformanceOptions {
     pub check_declared_modes: bool,
     /// Record a short scan and check the files and `recording_info`.
     pub check_recording: bool,
+    /// Checks to leave out (stable names from [`CHECK_NAMES`]). They are reported as skipped.
+    /// `connect` runs before the others and cannot be skipped.
+    pub skip_checks: Vec<String>,
     /// Extra parameters the driver author knows this device cannot honour, with a label.
     /// [`check_set_parameter`](run_device) derives some from the capabilities already.
     pub extra_unsupported_params: Vec<(String, DeviceParam)>,
@@ -172,9 +175,42 @@ impl Default for ConformanceOptions {
             pause_quiet: Duration::from_millis(400),
             check_declared_modes: true,
             check_recording: true,
+            skip_checks: Vec::new(),
             extra_unsupported_params: Vec::new(),
             record_dir: None,
         }
+    }
+}
+
+/// Stable check names, in report order. `connect` runs before the others and cannot be skipped.
+pub const CHECK_NAMES: &[&str] = &[
+    "connect",
+    "device_info",
+    "capabilities",
+    "declared_modes",
+    "preview_start_stop",
+    "scan_stream",
+    "pause_resume",
+    "stop_during_start",
+    "set_parameter_unsupported",
+    "recording",
+    "disconnect_after_errors",
+];
+
+impl ConformanceOptions {
+    /// The first run on hardware whose stop paths are not proven yet. One scan start and one stop
+    /// after frames (`scan_stream`); no emitter switching, no `stop_during_start` (stop before
+    /// the first frame) and no disconnect while a stream is live — those are the host-side
+    /// actions that wedged the POP 4's media server. Pause, recording and disconnect are left
+    /// out too, so there is no second start and no mid-stream close.
+    pub fn gentle() -> Self {
+        let mut options = Self::default();
+        options.check_declared_modes = false;
+        options.skip_checks = ["pause_resume", "stop_during_start", "recording", "disconnect_after_errors"]
+            .iter()
+            .map(|name| name.to_string())
+            .collect();
+        options
     }
 }
 
@@ -223,8 +259,13 @@ pub async fn run_device(device: &mut dyn ScannerDevice, options: &ConformanceOpt
     macro_rules! check {
         ($name:literal, $future:expr) => {{
             let started = Instant::now();
-            let step = $future;
-            stop_quietly(device, options).await;
+            let step = if options.skip_checks.iter().any(|skip| skip == $name) {
+                Step::Skip("left out in the options (see the safety section of the guide)".into())
+            } else {
+                let step = $future;
+                stop_quietly(device, options).await;
+                step
+            };
             record(&mut report, $name, started, step);
         }};
     }
@@ -1255,6 +1296,31 @@ mod tests {
         for check in &report.checks {
             assert_ne!(check.outcome, CheckOutcome::Skipped, "{}: {}", check.name, check.detail);
         }
+    }
+
+    #[tokio::test]
+    async fn skipped_checks_are_reported_and_do_not_run() {
+        let mut options = fast_options();
+        options.skip_checks = vec!["stop_during_start".to_string(), "pause_resume".to_string()];
+        let report = run_device(&mut MockDevice::new(virtual_transport()), &options).await;
+        for name in ["stop_during_start", "pause_resume"] {
+            assert_eq!(outcome(&report, name).outcome, CheckOutcome::Skipped, "{report}");
+            assert!(outcome(&report, name).detail.contains("left out"), "{report}");
+        }
+        assert!(report.is_ok(), "{report}");
+    }
+
+    /// The gentle preset is the first real-hardware run: one start and stop after frames, no
+    /// emitter switching, no stop before the first frame, no disconnect while streaming.
+    #[tokio::test]
+    async fn the_gentle_preset_leaves_out_the_risky_checks() {
+        let report = connect_and_run(&MockDriver, &virtual_transport(), &ConformanceOptions::gentle()).await;
+        assert!(report.is_ok(), "{report}");
+        for name in ["pause_resume", "stop_during_start", "recording", "disconnect_after_errors"] {
+            assert_eq!(outcome(&report, name).outcome, CheckOutcome::Skipped, "{report}");
+        }
+        assert_eq!(outcome(&report, "declared_modes").outcome, CheckOutcome::Skipped, "{report}");
+        assert_eq!(outcome(&report, "scan_stream").outcome, CheckOutcome::Pass, "{report}");
     }
 
     /// A driver whose `connect` fails: the kit reports it and stops there.
