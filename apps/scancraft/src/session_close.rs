@@ -119,7 +119,7 @@ mod win32 {
 
     pub(super) fn win32_install(hwnd: HWND, state: Arc<SessionClose>) {
         // SAFETY: `hwnd` is the live app window; the new procedure forwards to the previous one.
-        let previous = unsafe { SetWindowLongPtrW(hwnd, GWLP_WNDPROC, window_proc as usize as isize) };
+        let previous = unsafe { SetWindowLongPtrW(hwnd, GWLP_WNDPROC, window_proc as *const () as usize as isize) };
         // The previous procedure is a plain function pointer (0 when the call failed).
         let previous: WNDPROC = unsafe { std::mem::transmute::<isize, WNDPROC>(previous) };
         let mut guard = SUBCLASS.lock().unwrap_or_else(|e| e.into_inner());
