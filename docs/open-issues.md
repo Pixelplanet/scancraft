@@ -659,12 +659,12 @@ day: `2026-11-29-app-followups.md`, `2026-11-29-mesh-edge-holes.md`.
    height in Make Solid with every guard variant; `plate_screws_bosses_ribs` flags 42 part points
    (stored-normal guard: 23).
 7. Smaller open points of the reports (status 2026-12-03): Make Solid caps screw-boss pilots
-   (§2.5 item 7); Make Solid slots ~0.1 mm wide on the vent plate (fixed to 1.60/2.12 mm by
-   mesh-holes, §2.5 item 3); ridge beside a marker site (`saddle_markers` M4, open); passes with
-   the object set but no Plane Cut lose Align's table veto (open); marker cut-out thresholds and
-   the meshers' thresholds are tuned on synthetic data only (open); Isolate Object keeps only the
-   boss of `plate_screws_bosses_ribs` lying on a table (§2.5; the table-isolate reports changed
-   the fragment join, not this scene).
+   (§2.5 item 7); Make Solid slots now 1.60 / 2.12 mm for 1.5 / 2.0 on the vent plate (0.1 mm
+   too wide; cause not investigated, §2.5 item 3); ridge beside a marker site (`saddle_markers`
+   M4, open); passes with the object set but no Plane Cut lose Align's table veto (open); marker
+   cut-out thresholds and the meshers' thresholds are tuned on synthetic data only (open);
+   Isolate Object keeps only the boss of `plate_screws_bosses_ribs` lying on a table (§2.5; the
+   table-isolate reports changed the fragment join, not this scene).
 
 ### 2.8 After the server-side chains of 2026-11-29
 
@@ -706,8 +706,8 @@ align-consistency work is in §2.9.
      98 % rival hardly overlaps), so Next Placement switches between two wrong poses (Align All
      keeps one rival per pass, Align Pass up to 8); Align Pass 81 % vs Align All 84 % for the
      same pair; on `main` flat_vents at default isolation places nothing in Align All (the
-     clean-iso branch placed it at 84 %). The 2026-12-02 align-consistency work changed the
-     direction check but not these: §2.9 item 1.
+     clean-iso branch placed it at 84 %; not re-measured since clean-iso was merged). The
+     2026-12-02 align-consistency work changed the direction check but not these: §2.9 item 1.
 3. **Make Solid tilt between passes (merged 2026-12-01 as one squash commit after two fix chains).**
    `equalise_offsets` fits tilt and depth bias per scan, checks every pair after each round, limits
    the lever arm, and falls back to the old offset-only shift when the full correction is refused.
@@ -734,7 +734,7 @@ align-consistency work is in §2.9.
 
 Status 2026-12-03. Sources: the reports named in each item. All branches are merged on this
 branch; the run that integrated them is
-[2026-12-02-integration.md](reports/2026-12-02-integration.md) (workspace 864 passed at that
+[2026-12-02-integration.md](reports/2026-12-02-integration.md) (workspace 858 passed at that
 point; later merges raised it, see the latest report's test counts).
 
 1. **Alignment after the consistency fix** ([align-consistency](reports/2026-12-02-align-consistency.md)).
@@ -967,8 +967,8 @@ read-only server; decide the scanner approval UX (it is inherited, not built).
 [docs/guides/adding-a-scanner.md](guides/adding-a-scanner.md),
 [checklist](guides/scanner-bringup-checklist.md) and the
 [report](reports/2026-12-03-scanner-guide.md). The kit (`examples/conformance.rs`) was validated
-with a broken fake per check (six), and a template driver (`scancraft-driver-template`) shows the
-contract. Limits: the kit cannot judge geometry (phase 2's flat-target RMS and known-size checks
+with a broken fake for each of the 11 checks (18 tests), and a template driver
+(`scancraft-driver-template`) shows the contract. Limits: the kit cannot judge geometry (phase 2's flat-target RMS and known-size checks
 remain mandatory); `pause_quiet` may need raising on buffered hardware; `declared_modes` starts
 real emitters (`--skip-modes` / `--gentle` for a first hardware run); the kit's stop/disconnect
 checks are the host actions that previously wedged the POP 4's media server; the template's

@@ -136,8 +136,9 @@ rea xrefs <address> --binary "E:\Revopoint\Revo Scan 6\3DCamera.dll"
 
 Kept in `docs/HANDOFF.md` (sections 1, 5 and 6) and `docs/architecture/scan-modes.md` (section 4).
 In short: every POP 4 mode works on a static scene on firmware v5.3.99; scanning with a moving
-scanner is the next thing to test; Global Marker workflow, Auto Turntable, USB and the factory
-laser model are not built.
+scanner is the next thing to test; Global Marker workflow, Auto Turntable and the factory laser
+model are not built; USB works in the driver library (phases 0-2) but is not yet wired into the
+app (phase 3).
 
 ## Session Log
 

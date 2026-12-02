@@ -68,6 +68,34 @@ code-level statements, against this branch:
 
 No code was compiled or tested, which is what the brief asks for a docs-only job.
 
+## Review fixes (run 2)
+
+An independent review of `018e9e0..318219e` found four low-severity inaccuracies. All four were
+re-checked against the reports and the code before changing anything; each holds, so each was
+fixed. No done/open verdict changes.
+
+1. **Test count (§2.9).** Was "workspace 864 passed" for the integration run; that figure is
+   `2026-12-02-status.md:31` (a different branch). `2026-12-02-integration.md` gives 846
+   (`:82`) and, after all merges, 858 (`:257`). Fixed to 858.
+2. **Conformance kit count (§4.5).** Was "a broken fake per check (six)". The report lists 11
+   checks with a broken fake each and 18 tests
+   (`2026-12-03-scanner-guide.md:47-73`); "six" was review item 6's six detail-asserting tests.
+   Fixed to "each of the 11 checks (18 tests)".
+3. **Stale flat_vents claim (§2.8 item 2).** The refresh kept "on `main` flat_vents ... places
+   nothing in Align All" but dropped the old "re-check after clean-iso". clean-iso was merged
+   2026-12-01 and no later report re-measured it, so the text now says "not re-measured since
+   clean-iso was merged", keeping the check open.
+4. **"Fixed" on a still-open slot bias (§2.7 item 7).** 1.60 / 2.12 mm are the *after* values
+   and are 0.1 mm too wide (`2026-11-29-mesh-holes.md:56-57`), cause not investigated (§2.5 item
+   3). Removed "fixed"; the item now states the values and that the cause is open.
+
+Minor (not counted by the review): `AGENTS.md` "Status / Next Steps" said USB "not built". Now
+that phases 0-2 are merged, it says USB works in the driver library but is not yet wired into the
+app (phase 3).
+
+Verification: docs only, so no build or test run; each number was re-read in the report named
+above.
+
 ## Assumptions and open issues
 
 * Report dates are used as the date a fix landed; the merge commit on this branch is named where
