@@ -176,23 +176,37 @@ pub fn centred_text(painter: &Painter, at: Pos2, text: &str, font: FontId, color
     rect
 }
 
-/// The application mark: three faces of an isometric cube in the logo's blues, drawn in code
-/// (SolidCraft draws its own mark the same way in `icons::glyphs::brand_mark`).
+/// The application mark, the "laser-scanned cube" of the app icon, drawn in code (SolidCraft
+/// draws its own mark the same way in `icons::glyphs::brand_mark`): a solid lower half in faceted
+/// blues, a cyan wireframe upper half and the scan line across. Geometry and colours follow the
+/// small-size master `packaging/icons/svg/scancraft-small.svg` (512 units, cube 356 units tall);
+/// `size` is the cube's height in points, the scan line reaches about 0.13 `size` beyond each side.
 pub fn brand_mark(painter: &Painter, center: Pos2, size: f32) {
-    let t = Tokens::get();
-    let r = size / 2.0;
-    let c = center;
-    let h = r * 0.866;
-    let top = pos2(c.x, c.y - r);
-    let ul = pos2(c.x - h, c.y - r / 2.0);
-    let ur = pos2(c.x + h, c.y - r / 2.0);
-    let ll = pos2(c.x - h, c.y + r / 2.0);
-    let lr = pos2(c.x + h, c.y + r / 2.0);
-    let bottom = pos2(c.x, c.y + r);
-    let stroke = egui::Stroke::NONE;
-    painter.add(egui::Shape::convex_polygon(vec![top, ur, c, ul], t.logo[0], stroke));
-    painter.add(egui::Shape::convex_polygon(vec![ul, c, bottom, ll], t.logo[1], stroke));
-    painter.add(egui::Shape::convex_polygon(vec![c, ur, lr, bottom], t.logo[2], stroke));
+    let s = size / 356.0;
+    let p = |x: f32, y: f32| pos2(center.x + (x - 256.0) * s, center.y + (y - 256.0) * s);
+    // Strokes never thinner than about one physical pixel, so the mark survives small sizes.
+    let px = 1.0 / painter.ctx().pixels_per_point().max(0.5);
+    let w = |units: f32| (units * s).max(px);
+    let none = egui::Stroke::NONE;
+    let faces: [([(f32, f32); 3], Color32); 4] = [
+        ([(101.8, 256.0), (256.0, 256.0), (256.0, 434.0)], Color32::from_rgb(0x4A, 0x8A, 0xE0)),
+        ([(101.8, 256.0), (101.8, 345.0), (256.0, 434.0)], Color32::from_rgb(0x2E, 0x62, 0xB2)),
+        ([(256.0, 256.0), (410.2, 256.0), (256.0, 434.0)], Color32::from_rgb(0x3C, 0x7E, 0xDA)),
+        ([(410.2, 256.0), (410.2, 345.0), (256.0, 434.0)], Color32::from_rgb(0x26, 0x54, 0xA2)),
+    ];
+    for (pts, fill) in faces {
+        painter.add(egui::Shape::convex_polygon(pts.iter().map(|&(x, y)| p(x, y)).collect(), fill, none));
+    }
+    painter.line_segment([p(256.0, 256.0), p(256.0, 434.0)], egui::Stroke::new(w(8.0), Color32::from_rgb(0x60, 0x9E, 0xEC)));
+    let wire = egui::Stroke::new(w(13.3), Color32::from_rgb(0x5E, 0xE0, 0xF6));
+    let outline = [(101.8, 256.0), (101.8, 167.0), (256.0, 78.0), (410.2, 167.0), (410.2, 256.0)];
+    painter.add(egui::Shape::line(outline.iter().map(|&(x, y)| p(x, y)).collect(), wire));
+    painter.add(egui::Shape::line(vec![p(101.8, 167.0), p(256.0, 256.0), p(410.2, 167.0)], wire));
+    for (x, y) in [(256.0, 78.0), (101.8, 167.0), (410.2, 167.0)] {
+        painter.circle_filled(p(x, y), w(15.1), Color32::from_rgb(0xBA, 0xFA, 0xFF));
+    }
+    painter.line_segment([p(55.6, 256.0), p(456.4, 256.0)], egui::Stroke::new(w(16.9), Color32::from_rgb(0x22, 0xD3, 0xEE)));
+    painter.line_segment([p(62.3, 256.0), p(449.7, 256.0)], egui::Stroke::new(w(8.0), Color32::from_rgb(0xBA, 0xFA, 0xFF)));
 }
 
 /// A vertical separator in the application bar (`toolbar::app_bar_separator`).

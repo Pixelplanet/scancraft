@@ -1,0 +1,65 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="c-lit" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.95"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0"/>
+    </linearGradient>
+    <filter id="c-glow" x="-30%" y="-200%" width="160%" height="500%">
+      <feGaussianBlur stdDeviation="10"/>
+    </filter>
+  </defs>
+  <!-- Solid lower half (faceted blues) -->
+  <polygon points="72.4,256.0 256.0,256.0 256.0,468.0" fill="#4A8AE0"/>
+  <polygon points="72.4,256.0 72.4,362.0 256.0,468.0" fill="#2E62B2"/>
+  <polygon points="256.0,256.0 439.6,256.0 256.0,468.0" fill="#3C7EDA"/>
+  <polygon points="439.6,256.0 439.6,362.0 256.0,468.0" fill="#2654A2"/>
+  <polygon points="72.4,256.0 439.6,256.0 439.6,302.6 256.0,357.8 72.4,302.6" fill="url(#c-lit)" opacity="0.65"/>
+  <line x1="256.0" y1="256.0" x2="256.0" y2="468.0" stroke="#609EEC" stroke-width="5.1" stroke-linecap="round"/>
+  <!-- Upper wireframe & point cloud -->
+  <g stroke="#5EE0F6" stroke-width="6.8" stroke-linecap="round" stroke-linejoin="round" fill="none">
+    <polyline points="72.4,256.0 72.4,150.0 256.0,44.0 439.6,150.0 439.6,256.0"/>
+    <polyline points="72.4,150.0 256.0,256.0 439.6,150.0"/>
+  </g>
+  <g stroke="#38BDF8" stroke-opacity="0.78" stroke-width="4.7" stroke-linecap="round" fill="none">
+    <line x1="164.2" y1="97.0" x2="347.8" y2="203.0"/>
+    <line x1="347.8" y1="97.0" x2="164.2" y2="203.0"/>
+    <line x1="256.0" y1="44.0" x2="256.0" y2="256.0" stroke-opacity="0.45"/>
+    <line x1="164.2" y1="203.0" x2="164.2" y2="256.0"/>
+    <line x1="347.8" y1="203.0" x2="347.8" y2="256.0"/>
+  </g>
+  <g fill="#7DECFC">
+    <circle cx="256.0" cy="44.0" r="8.9"/>
+    <circle cx="72.4" cy="150.0" r="8.9"/>
+    <circle cx="439.6" cy="150.0" r="8.9"/>
+    <circle cx="256.0" cy="256.0" r="8.9"/>
+    <circle cx="164.2" cy="97.0" r="8.9"/>
+    <circle cx="347.8" cy="97.0" r="8.9"/>
+    <circle cx="164.2" cy="203.0" r="8.9"/>
+    <circle cx="347.8" cy="203.0" r="8.9"/>
+    <circle cx="210.1" cy="70.5" r="6.8"/>
+    <circle cx="164.2" cy="97.0" r="6.8"/>
+    <circle cx="118.3" cy="123.5" r="6.8"/>
+    <circle cx="301.9" cy="70.5" r="6.8"/>
+    <circle cx="347.8" cy="97.0" r="6.8"/>
+    <circle cx="393.7" cy="123.5" r="6.8"/>
+    <circle cx="72.4" cy="176.5" r="6.8"/>
+    <circle cx="72.4" cy="203.0" r="6.8"/>
+    <circle cx="72.4" cy="229.5" r="6.8"/>
+    <circle cx="439.6" cy="176.5" r="6.8"/>
+    <circle cx="439.6" cy="203.0" r="6.8"/>
+    <circle cx="439.6" cy="229.5" r="6.8"/>
+    <circle cx="256.0" cy="97.0" r="6.8"/>
+    <circle cx="301.9" cy="123.5" r="6.8"/>
+    <circle cx="347.8" cy="150.0" r="6.8"/>
+    <circle cx="210.1" cy="123.5" r="6.8"/>
+    <circle cx="256.0" cy="150.0" r="6.8"/>
+    <circle cx="301.9" cy="176.5" r="6.8"/>
+    <circle cx="164.2" cy="150.0" r="6.8"/>
+    <circle cx="210.1" cy="176.5" r="6.8"/>
+    <circle cx="256.0" cy="203.0" r="6.8"/>
+  </g>
+  <!-- Luminous horizontal cyan laser scan plane -->
+  <line x1="21.5" y1="256.0" x2="490.5" y2="256.0" stroke="#22D3EE" stroke-width="20.5" stroke-linecap="round" opacity="0.45" filter="url(#c-glow)"/>
+  <line x1="21.5" y1="256.0" x2="490.5" y2="256.0" stroke="#22D3EE" stroke-width="9.3" stroke-linecap="round"/>
+  <line x1="25.3" y1="256.0" x2="486.7" y2="256.0" stroke="#BAFAFF" stroke-width="3.8" stroke-linecap="round"/>
+</svg>

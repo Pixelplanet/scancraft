@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=ScanCraft
+GenericName=3D Scanner Workbench
+Comment=Open-source 3D scanning, alignment, and meshing workbench
+Exec=scancraft %f
+Icon=scancraft
+Terminal=false
+Categories=Graphics;3DGraphics;Engineering;Science;
+Keywords=3D;scan;scanner;pointcloud;mesh;ply;stl;revopoint;
+MimeType=application/x-scancraft-project;application/x-scancraft-bundle;
+StartupWMClass=scancraft

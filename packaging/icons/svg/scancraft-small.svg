@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <radialGradient id="tile-bg" cx="50%" cy="22%" r="72%">
+      <stop offset="0%" stop-color="#2A303D"/>
+      <stop offset="100%" stop-color="#1C1F26"/>
+    </radialGradient>
+    <linearGradient id="c-lit" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.95"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0"/>
+    </linearGradient>
+    <filter id="c-glow" x="-30%" y="-200%" width="160%" height="500%">
+      <feGaussianBlur stdDeviation="10"/>
+    </filter>
+  </defs>
+  <rect x="23" y="23" width="466" height="466" rx="112" fill="url(#tile-bg)" stroke="#3F4552" stroke-width="8"/>
+  <rect x="31" y="31" width="450" height="450" rx="105" fill="none" stroke="#12141A" stroke-width="5"/>
+  <!-- Solid lower half (faceted blues) -->
+  <polygon points="101.8,256.0 256.0,256.0 256.0,434.0" fill="#4A8AE0"/>
+  <polygon points="101.8,256.0 101.8,345.0 256.0,434.0" fill="#2E62B2"/>
+  <polygon points="256.0,256.0 410.2,256.0 256.0,434.0" fill="#3C7EDA"/>
+  <polygon points="410.2,256.0 410.2,345.0 256.0,434.0" fill="#2654A2"/>
+  <polygon points="101.8,256.0 410.2,256.0 410.2,295.2 256.0,341.4 101.8,295.2" fill="url(#c-lit)" opacity="0.65"/>
+  <line x1="256.0" y1="256.0" x2="256.0" y2="434.0" stroke="#609EEC" stroke-width="8.0" stroke-linecap="round"/>
+  <!-- Upper wireframe & point cloud -->
+  <g stroke="#5EE0F6" stroke-width="13.3" stroke-linecap="round" stroke-linejoin="round" fill="none">
+    <polyline points="101.8,256.0 101.8,167.0 256.0,78.0 410.2,167.0 410.2,256.0"/>
+    <polyline points="101.8,167.0 256.0,256.0 410.2,167.0"/>
+  </g>
+  <g fill="#BAFAFF">
+    <circle cx="256.0" cy="78.0" r="15.1"/>
+    <circle cx="101.8" cy="167.0" r="15.1"/>
+    <circle cx="410.2" cy="167.0" r="15.1"/>
+  </g>
+  <!-- Luminous horizontal cyan laser scan plane -->
+  <line x1="55.6" y1="256.0" x2="456.4" y2="256.0" stroke="#22D3EE" stroke-width="37.2" stroke-linecap="round" opacity="0.45" filter="url(#c-glow)"/>
+  <line x1="55.6" y1="256.0" x2="456.4" y2="256.0" stroke="#22D3EE" stroke-width="16.9" stroke-linecap="round"/>
+  <line x1="62.3" y1="256.0" x2="449.7" y2="256.0" stroke="#BAFAFF" stroke-width="8.0" stroke-linecap="round"/>
+
+</svg>
