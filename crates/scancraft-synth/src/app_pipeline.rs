@@ -424,7 +424,11 @@ pub fn mesh_prepared(cloud: &PointCloud, detail: f32) -> Mesh {
 
 /// Make Solid with the default settings (`SolidJob::from_settings`, `make_solid`, `solid_points`).
 pub fn make_solid(placed: &[Placed]) -> Result<Solid, String> {
-    let config = SolidConfig { cell_mm: defaults::SOLID_CELL_MM, detect: Some(Default::default()), ..Default::default() };
+    // `SCANCRAFT_SOLID_SURGERY=1` runs Make Solid's handle surgery with its defaults, for the
+    // evaluation that checks the synthetic openings stay open with the surgery on (the app's
+    // default is off). Off when unset: every existing measurement is unchanged.
+    let surgery = std::env::var_os("SCANCRAFT_SOLID_SURGERY").map(|_| Default::default());
+    let config = SolidConfig { cell_mm: defaults::SOLID_CELL_MM, detect: Some(Default::default()), surgery, ..Default::default() };
     let ok = |p: Vec3, n: Vec3| p.is_finite() && n.is_finite() && n.length() > 1e-3;
     let mut points = Vec::new();
     let mut markers = Vec::new();
