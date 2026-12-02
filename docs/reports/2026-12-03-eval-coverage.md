@@ -168,7 +168,8 @@ was rebuilt).
 ## 4. Review fixes (run 2)
 
 An independent read-only review of `4ec82c9..b34d92c` raised 7 findings. Each was checked
-against the code; all held and all are fixed, in three commits on top of the same branch.
+against the code; all held and all are fixed, in three code/tooling commits plus the report
+updates, on top of the same branch.
 
 | # | severity | verdict | what changed |
 | --- | --- | --- | --- |
