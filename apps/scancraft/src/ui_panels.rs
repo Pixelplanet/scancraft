@@ -1334,9 +1334,12 @@ fn path_field(app: &mut ScanCraftApp, ui: &mut egui::Ui, purpose: PickPurpose) {
         let width = ui.available_width().max(40.0);
         let height = Tokens::get().control_height;
         let full = text.clone();
-        let font = egui::TextStyle::Monospace.resolve(ui.style()); // the single-line edit's font
-        let tooltip = path_tooltip(ui.painter(), &full, font, width);
-        let response = ui.add_sized(vec2(width, height), egui::TextEdit::singleline(text));
+        // A single-line edit resolves `FontSelection::Default` to `TextStyle::Body` (egui's
+        // `text_edit::builder`); the same font is given to the edit, so measuring and drawing
+        // cannot drift apart.
+        let font = egui::TextStyle::Body.resolve(ui.style());
+        let tooltip = path_tooltip(ui.painter(), &full, font.clone(), width);
+        let response = ui.add_sized(vec2(width, height), egui::TextEdit::singleline(text).font(font));
         let response = match tooltip {
             Some(tip) => response.on_hover_text(tip),
             None => response,
@@ -1354,8 +1357,9 @@ fn path_field(app: &mut ScanCraftApp, ui: &mut egui::Ui, purpose: PickPurpose) {
 /// edit cuts it without an ellipsis).
 fn path_tooltip(painter: &egui::Painter, full: &str, font: egui::FontId, field_width: f32) -> Option<String> {
     let ink = Tokens::get().form_ink;
-    // The edit's inner margin (egui's text edit), so a path that just fits gets no tooltip.
-    let room = field_width - 12.0;
+    // The edit's inner margin (`Margin::symmetric(4, 2)`, egui's text edit), so a path that
+    // just fits gets no tooltip.
+    let room = field_width - 2.0 * 4.0;
     (painter.layout_no_wrap(full.to_string(), font, ink).size().x > room).then(|| full.to_string())
 }
 
@@ -2450,7 +2454,7 @@ mod tests {
         let long = r"C:\Users\someone\Documents\Scans\Bracket final\scan.ply";
         let mut out = None;
         let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
-            let font = egui::TextStyle::Monospace.resolve(ui.style());
+            let font = egui::TextStyle::Body.resolve(ui.style());
             out = Some((path_tooltip(ui.painter(), "scan.ply", font.clone(), 200.0), path_tooltip(ui.painter(), long, font.clone(), 200.0), path_tooltip(ui.painter(), long, font, 1200.0)));
         });
         let (short, narrow, roomy) = out.unwrap();
