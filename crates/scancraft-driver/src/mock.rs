@@ -1160,6 +1160,17 @@ impl ScannerDevice for MockDevice {
     }
 
     async fn start_scan(&mut self, config: &ScanConfig) -> Result<mpsc::Receiver<SensorFrame>, DriverError> {
+        // Capabilities are a promise (conformance check "declared_modes"): a mode that is not
+        // declared available must fail here instead of sending frames the app cannot interpret.
+        let modes = &self.capabilities.modes;
+        if !modes.can_scan(config.light, config.tracking, config.object) {
+            return Err(DriverError::InvalidParameter(format!(
+                "{} + {} + {} is not available on this device",
+                config.light.label(),
+                config.tracking.label(),
+                config.object.label()
+            )));
+        }
         let (tx, rx) = mpsc::channel(16);
         let streaming = Arc::new(AtomicBool::new(true));
         // A new scan ends the previous one's frame loop.
@@ -1234,8 +1245,37 @@ impl ScannerDevice for MockDevice {
         Some(self.imu_tx.subscribe())
     }
 
-    async fn set_parameter(&mut self, _param: DeviceParam) -> Result<(), DriverError> {
-        Ok(())
+    async fn set_parameter(&mut self, param: DeviceParam) -> Result<(), DriverError> {
+        // A parameter the device cannot honour is an error, not a silent no-op (conformance check
+        // "set_parameter_unsupported"): the app shows the error instead of pretending it worked.
+        let caps = &self.capabilities;
+        let unsupported = |what: &str| Err(DriverError::InvalidParameter(format!("{what} is not supported by this device")));
+        match &param {
+            // The simulator accepts exposure/gain as hints; the scene brightness is fixed.
+            DeviceParam::DepthExposure(_) | DeviceParam::DepthGain(_) => Ok(()),
+            DeviceParam::RgbExposure(_) | DeviceParam::RgbGain(_) => {
+                if caps.has_rgb_camera { Ok(()) } else { unsupported("the RGB camera") }
+            }
+            DeviceParam::TurntableSpeed(_) | DeviceParam::TurntableRotationAngle(_) => {
+                if caps.has_hardware_turntable_control { Ok(()) } else { unsupported("the turntable") }
+            }
+            DeviceParam::LaserPower(power) => {
+                if caps.supported_laser_modes.is_empty() {
+                    unsupported("laser power")
+                } else if !(1..=10).contains(power) {
+                    Err(DriverError::InvalidParameter(format!("laser power {power} is outside 1..=10")))
+                } else {
+                    Ok(())
+                }
+            }
+            DeviceParam::LaserMode(mode) => {
+                if caps.supported_laser_modes.iter().any(|m| m == mode) {
+                    Ok(())
+                } else {
+                    Err(DriverError::InvalidParameter(format!("laser mode {mode:?} is not supported")))
+                }
+            }
+        }
     }
 
     async fn disconnect(&mut self) -> Result<(), DriverError> {

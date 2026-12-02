@@ -27,6 +27,12 @@ impl DriverRegistry {
         map.keys().cloned().collect()
     }
 
+    /// One registered driver by ID (tools that run a driver directly, e.g. the conformance
+    /// example).
+    pub async fn driver(&self, driver_id: &str) -> Option<Arc<dyn ScannerDriver>> {
+        self.drivers.read().await.get(driver_id).cloned()
+    }
+
     /// Perform a discovery scan across all registered drivers
     pub async fn discover_all(&self) -> Vec<DiscoveredDevice> {
         let drivers = {
@@ -64,5 +70,21 @@ impl DriverRegistry {
                 driver_id
             ))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mock::MockDriver;
+
+    #[tokio::test]
+    async fn a_registered_driver_can_be_looked_up_by_id() {
+        let registry = DriverRegistry::new();
+        registry.register(Arc::new(MockDriver)).await;
+        assert_eq!(registry.registered_drivers().await, vec!["mock".to_string()]);
+        let driver = registry.driver("mock").await.expect("registered");
+        assert_eq!(driver.id(), "mock");
+        assert!(registry.driver("nope").await.is_none());
     }
 }

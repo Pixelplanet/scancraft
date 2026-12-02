@@ -4,6 +4,7 @@ members = [
     "crates/scancraft-core",
     "crates/scancraft-driver",
     "crates/scancraft-driver-revopoint",
+    "crates/scancraft-driver-template",
     "crates/scancraft-render",
     "crates/scancraft-ui",
     "crates/scancraft-slam",
@@ -35,6 +36,7 @@ repository = "https://github.com/Pixelplanet/scancraft"
 scancraft-core = { path = "crates/scancraft-core" }
 scancraft-driver = { path = "crates/scancraft-driver" }
 scancraft-driver-revopoint = { path = "crates/scancraft-driver-revopoint" }
+scancraft-driver-template = { path = "crates/scancraft-driver-template" }
 scancraft-render = { path = "crates/scancraft-render" }
 scancraft-ui = { path = "crates/scancraft-ui" }
 scancraft-slam = { path = "crates/scancraft-slam" }
