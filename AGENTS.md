@@ -649,3 +649,13 @@ laser model are not built.
   34 %, turntable with desk and wall 44 %, both kept); the surgery's keep-out margin now follows
   the band cell (`docs/reports/2026-12-02-integration-review-fixes.md`). `synth_plane_cut`
   unchanged (16 of 16, S1 291 857 / S2 185 472 / S3 335 152).
+- 2026-12-02 (agent pool, branch `agent/j-20261202-154000-8e67`) — Plane Cut safety net on the
+  review-fixed integration head (`884b870`): `scancraft_fusion::cut_deletes_its_body` (delete >
+  50 % of the shown points and > 60 % of that more than 3 mm below the plane) makes
+  `plane_cut.rs::start` treat a flat face as no table and start at the grid with a message; Find
+  Table (the user's request) skips the net and places the plane on the face anyway. Measured on
+  all 30 synthetic scenes, S1-S3 and the test turntables: the tapered table-less body 81 % / 77 %
+  deep, every real table pass 0-0.2 % deep; thresholds keep a 9-17 point margin. Also pinned the
+  small-desk-ring trade-off (a 10-15 mm desk ring round a R 100 turntable is refused; 20 mm and
+  5 mm are accepted) with a fusion test and an app test showing the grid start loses only the
+  desk's own surface. Report: `docs/reports/2026-12-02-integration-review-fixes.md` §4.

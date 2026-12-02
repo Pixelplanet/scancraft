@@ -89,3 +89,119 @@ widened margin and not within the floor (a 3.5 mm cut: 5.0 mm reach at the floor
   point density does not matter (it lies inside the footprint).
 - `reduce_genus`'s public signature gained a `keep_margin_mm` argument (callers: `build_solid` and
   the crate's own tests).
+
+## 4. Plane Cut safety net and the small-desk-ring trade-off (follow-up run)
+
+Branch `agent/j-20261202-154000-8e67` (on top of `884b870`). The beside rule of §1 still accepts
+one shape: a table-less object whose flat top is the largest plane and whose body widens *below*
+it (the review's 90 x 60 top, 110 x 80 bottom, 60 high, with a 30 x 30 x 40 bump). Its sides
+project beside the top face, so beside = 40.7 % and `find_table` takes the top for a table; Plane
+Cut then deletes most of the object. The fix is **not** another rule in `find_table`.
+
+### 4.1 The safety net (app)
+
+`scancraft_fusion::cut_deletes_its_body(points, plane, margin)` (constants `FACE_DELETED_SHARE`
+0.5, `FACE_DEEP_SHARE` 0.6, `FACE_DEEP_MM` 3.0) says the cut at `margin` would take the scan's own
+body: more than half of the points go, and more than 60 % of those lie more than 3 mm below the
+plane. `apps/scancraft/src/plane_cut.rs::start` calls it after `find_table` and before the plane is
+shown as a table, with the margin the cut would apply (the job now takes it). When it fires, the
+plane starts at the grid as when no table is found, and the start is labelled "Grid (a flat face
+was refused)" with the card/status text "A flat face was found, but most of the scan lies below
+it: the plane starts at the grid. Find Table or Pick Surface puts it there anyway". **Find Table
+skips the net** (`start_plane_cut_with(true)`): it is the user's own request, so it places the
+plane on the face and the cut then really deletes most of the scan, as the card warned. Pick
+Surface already puts the plane wherever the user clicks. The automatic Apply fallback (no card
+state: scripts, tests) applies the net too. `crates/scancraft-synth/src/app_pipeline.rs` mirrors
+the net (`face_not_table`), so the headless evaluation measures what the app does.
+
+**Measured shares** (the new per-pass columns of `synth_plane_cut`, After at 0.5 mm: share of the
+pass the cut deletes, and the share of those deleted points more than 3 mm below the plane):
+
+| pass | source | deleted % | deep % |
+| --- | --- | ---: | ---: |
+| ball_r15_marker_holes 1 | table | 80.4 | 0.1 |
+| ball_r15_markers 1 | table | 63.3 | 0.0 |
+| box_edges 1 / 2 | table | 51.9 / 53.4 | 0.0 / 0.0 |
+| cup_rim_partial 1 | table | 45.6 | 0.0 |
+| cylinder_r15_bare_table 1 | table | 72.1 | 0.0 |
+| cylinder_r15_marker_holes 1 | grid | 0.1 | 0.0 |
+| cylinder_r15_markers 1 | table | 62.9 | 0.0 |
+| cylinder_r65_marker_holes 1 | grid | 1.1 | 0.0 |
+| cylinder_r65_markers 1 | table | 51.2 | 0.0 |
+| dome_bare_table 1 | table | 74.4 | 0.0 |
+| dome_density_steps 1 | table | 65.2 | 0.0 |
+| dome_r60_marker_holes 1 | grid | 2.7 | 0.0 |
+| dome_r60_markers 1 | table | 66.5 | 0.0 |
+| dome_r60_noise_002 / 005 / 010 1 | table | 66.5 / 66.3 / 66.4 | 0.0 |
+| flat_laser_strays 1 | lowest | 56.8 | 0.0 |
+| flat_marker_holes 1 | grid | 1.8 | 0.0 |
+| flat_markers 1 | lowest | 58.9 | 0.0 |
+| flat_plain 1 | grid | 1.2 | 0.0 |
+| flat_plate_bare_table 1 | lowest | 63.6 | 0.0 |
+| flat_two_pass_offset 1 / 2 | grid | 1.0 / 1.3 | 0.0 / 0.0 |
+| flat_two_pass_tilt 1 / 2 | grid | 1.1 / 1.0 | 0.0 / 0.0 |
+| flat_vents 1 / 2 | table | 56.8 / 56.2 | 0.0 / 0.0 |
+| grazing_cylinder_r30 1 | table | 60.5 | 0.0 |
+| perforated_grille 1 / 2 | table | 61.5 / 61.6 | 0.0 / 0.0 |
+| plate_screws_bosses_ribs 1 / 2 | table | 61.3 / 55.3 | 0.0 / 0.0 |
+| relief_fine 1 | table | 60.5 | 0.0 |
+| saddle_marker_holes 1 | grid | 1.0 | 0.0 |
+| saddle_markers 1 | table | 49.6 | 0.0 |
+| shell_on_rim 1 | table | 48.2 | 0.0 |
+| shell_three_pass 1 / 2 / 3 | grid / table / table | 0.7 / 51.4 / 49.4 | 0.0 |
+| shell_two_pass 1 / 2 | grid / table | 0.8 / 40.9 | 0.0 / 0.0 |
+| thin_fins 1 | table | 53.0 | 0.2 |
+| perforated_grille, block -4 / +4 mm, 1 / 2 | table | 61.7 / 61.7 / 62.0 / 62.1 | 0.0 |
+
+Real scans (`synth_plane_cut --real`): S1 grid, deletes 880 of 292 742 (0.3 %, 0.0 % deep); S2
+table, deletes 489 573 of 683 528 (71.6 %, **0.0 %** deep); S3 table, deletes 264 314 of 642 638
+(41.1 %, 0.0 % deep). The review's tapered body: deletes 81.2 %, 77.4 % deep (measured with a
+probe before the net; the app test's copy gives the same shape). The turntable test scenes (the desk
+and wall below the top are deep) give 33-51 % deep.
+
+**Thresholds.** Deleted > 50 % is the brief's "more than half", and on its own says little (most
+tables in the scenes lose 40-80 % to the margin). The discriminator is the deep share: every
+synthetic table pass is at most **0.2 %**, the real S2/S3 at 0.0 %, legit turntables at 33-51 %,
+while the tapered body is at 77 %. `FACE_DEEP_SHARE` was set to **60 %**: 9 points above the
+highest turntable and 17 below the body, so a clear margin on both sides; `FACE_DELETED_SHARE` is
+the natural 50 %; `FACE_DEEP_MM` is 3 mm ("more than a few mm", well above the 0.26 mm RMS
+surface noise of the real tables). Choosing 50 % for the deep share would refuse the 60 mm
+turntable scene (50.7 % deep) that the previous review fought to keep, hence 60 %.
+
+**Tests.** Fusion: `the_plane_cut_safety_net_tells_an_object_face_from_a_table` (tapered body
+fired; a table that loses more than half of itself to the margin not fired; two turntables not
+fired). App: `plane_cut_refuses_a_flat_top_with_its_body_below_it` (grid start, the message, the
+count deletes only the lowest rows, Find Table then puts the plane on the face at z = 60 with
+`face_refused` false, where the count exceeds half), and
+`plane_cut_starts_on_a_table_that_holds_most_of_the_scan` (a 300 x 300 table with a 20 mm block:
+the margin deletes 73 % of the scan, the net does not fire).
+
+### 4.2 The small-desk-ring trade-off (documented and pinned)
+
+The beside rule refuses a turntable when too little of what lies below its top is beside it. On
+the test `turntable` scenes (front half of the desk in view, R 100 top at z = 30): a 10 mm ring
+(beside 9.1 %) and a 15 mm ring (20.8 %) are refused; 20 mm (30.1 %) is accepted. At 5 mm the desk,
+wall and turntable are under 25 % of the scan, so the general "much of the scan below" check does
+not fire and the top is accepted again — a non-monotonic window (10-19 mm) rather than a clean
+cut-off. Pinned by
+`segment.rs::a_turntable_with_only_a_10_to_15_mm_desk_ring_is_refused_the_small_desk_ring_trade_off`
+(10/15 mm refused, 20 mm and 5 mm accepted), and written down in `clean-step.md` §3.5.
+
+A refused support still gets a usable start: Plane Cut starts at the grid (the desk, z = 0), and
+that cut deletes only the desk's own surface and the wall's bottom row — 5 372 of 47 936 points
+(11.2 %) in the app test, none of the part or the turntable standing 30 mm higher. Nothing is
+lost; Find Table cannot find the turntable either (same rule), so Pick Surface places the plane on
+its top. App test:
+`plane_cut_on_a_turntable_with_a_thin_desk_ring_starts_at_the_grid_and_keeps_the_part`.
+
+### 4.3 Verification (this run)
+
+- `cargo test --release -p scancraft-fusion -p scancraft -j3`: see the workspace run below; the
+  new tests are 2 fusion + 3 app.
+- `synth_plane_cut` on all 30 synthetic scenes: `16 of 16 passes pass`; no pass reports "safety net
+  fires"; after removing the new "deletes …" measurement columns from both files, `results.txt`
+  is identical to the run before the net (47 After lines at 0.5 mm, and all margins).
+- `synth_plane_cut --real`: unchanged — S1 291 857 (grid), S2 185 472 (table, 448 336 inliers,
+  0.255 mm RMS, 71.6 % deleted / 0.0 % deep), S3 335 152 (table, 242 232 inliers, 0.116 mm RMS,
+  41.1 % / 0.0 %).
+- Full workspace test run: see result.md (the sandbox's run).
