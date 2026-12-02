@@ -1348,24 +1348,29 @@ mod tests {
     async fn a_depth_buffer_of_the_wrong_length_is_caught() {
         let report = run_device(&mut FlawedDevice::new(Flaw::DepthTruncated), &fast_options()).await;
         assert_eq!(outcome(&report, "scan_stream").outcome, CheckOutcome::Fail, "{report}");
+        // The right reason, not just some failure: the length must be checked before sampling.
+        assert!(outcome(&report, "scan_stream").detail.contains("its data has"), "{report}");
     }
 
     #[tokio::test]
     async fn timestamps_going_backwards_are_caught() {
         let report = run_device(&mut FlawedDevice::new(Flaw::TimestampsBackwards), &fast_options()).await;
         assert_eq!(outcome(&report, "scan_stream").outcome, CheckOutcome::Fail, "{report}");
+        assert!(outcome(&report, "scan_stream").detail.contains("older than the previous"), "{report}");
     }
 
     #[tokio::test]
     async fn a_pause_that_keeps_sending_is_caught() {
         let report = run_device(&mut FlawedDevice::new(Flaw::PauseIgnored), &fast_options()).await;
         assert_eq!(outcome(&report, "pause_resume").outcome, CheckOutcome::Fail, "{report}");
+        assert!(outcome(&report, "pause_resume").detail.contains("must stop sending"), "{report}");
     }
 
     #[tokio::test]
     async fn a_stop_that_leaves_the_stream_open_is_caught() {
         let report = run_device(&mut FlawedDevice::new(Flaw::StopIgnored), &fast_options()).await;
         assert_eq!(outcome(&report, "stop_during_start").outcome, CheckOutcome::Fail, "{report}");
+        assert!(outcome(&report, "stop_during_start").detail.contains("kept sending frames"), "{report}");
     }
 
     #[tokio::test]
@@ -1380,12 +1385,14 @@ mod tests {
         options.check_recording = true;
         let report = run_device(&mut FlawedDevice::new(Flaw::RecordingLost), &options).await;
         assert_eq!(outcome(&report, "recording").outcome, CheckOutcome::Fail, "{report}");
+        assert!(outcome(&report, "recording").detail.contains("recording"), "{report}");
     }
 
     #[tokio::test]
     async fn a_disconnect_that_leaves_the_stream_open_is_caught() {
         let report = run_device(&mut FlawedDevice::new(Flaw::DisconnectIgnored), &fast_options()).await;
         assert_eq!(outcome(&report, "disconnect_after_errors").outcome, CheckOutcome::Fail, "{report}");
+        assert!(outcome(&report, "disconnect_after_errors").detail.contains("after disconnect the stream"), "{report}");
     }
 
     /// The scan check must stop the stream it opened when it fails, not leave the scanner
