@@ -380,27 +380,115 @@ impl MergedLayer {
 }
 
 /// A reconstructed surface.
-/// The mesh's holes while Fill Holes is open: found once per mesh, outlined in the view.
+/// The mesh's holes while Fill Holes is open: found once per mesh, outlined in the view, and
+/// chosen one by one (a click in the view or a row in the card toggles fill / keep open).
 pub struct HolePreview {
     /// Generation of the mesh they were found in.
     pub mesh_generation: u64,
     /// Largest first.
     pub holes: Vec<scancraft_mesh::HoleInfo>,
-    /// The outline points for the settings they were coloured for: (max size, keep largest).
-    pub outline: Option<((f32, bool), CloudLayer)>,
+    /// Per hole (in `holes` order): fill it (`true`) or keep it open.
+    pub selected: Vec<bool>,
+    /// The user toggled holes by hand: the size limit no longer resets the choice.
+    pub manual: bool,
+    /// The size limit the selection starts from (max size, keep largest), for the outline key.
+    pub basis: (f32, bool),
+    /// Bumped on every selection change, so the outline is recoloured.
+    pub revision: u64,
+    /// The outline points and the (max size, keep largest, revision) they were coloured for.
+    pub outline: Option<((f32, bool, u64), CloudLayer)>,
 }
 
 impl HolePreview {
-    /// Whether hole `i` (in `holes` order) would be filled.
-    pub fn fills(&self, i: usize, max_mm: f32, keep_largest: bool) -> bool {
-        !(keep_largest && i == 0) && self.holes[i].perimeter_mm <= max_mm
+    /// The holes of a new mesh, with the size limit as the starting choice.
+    pub fn new(mesh_generation: u64, holes: Vec<scancraft_mesh::HoleInfo>, max_mm: f32, keep_largest: bool) -> Self {
+        let selected = Self::size_choice(&holes, max_mm, keep_largest);
+        HolePreview { mesh_generation, holes, selected, manual: false, basis: (max_mm, keep_largest), revision: 0, outline: None }
+    }
+
+    fn size_choice(holes: &[scancraft_mesh::HoleInfo], max_mm: f32, keep_largest: bool) -> Vec<bool> {
+        holes.iter().enumerate().map(|(i, h)| !(keep_largest && i == 0) && h.perimeter_mm <= max_mm).collect()
+    }
+
+    /// Follows the size limit again when the user has not chosen by hand; `true` when the
+    /// selection changed.
+    pub fn follow_size(&mut self, max_mm: f32, keep_largest: bool) -> bool {
+        let basis = (max_mm, keep_largest);
+        if self.manual || self.basis == basis {
+            return false;
+        }
+        self.basis = basis;
+        let selected = Self::size_choice(&self.holes, max_mm, keep_largest);
+        let changed = selected != self.selected;
+        self.selected = selected;
+        self.revision += u64::from(changed);
+        changed
+    }
+
+    /// Fills or keeps hole `i` open (a click on its outline, or its row).
+    pub fn toggle(&mut self, i: usize) {
+        let Some(s) = self.selected.get_mut(i) else { return };
+        *s = !*s;
+        self.manual = true;
+        self.revision += 1;
+    }
+
+    pub fn fill_all(&mut self) {
+        self.selected.fill(true);
+        self.manual = true;
+        self.revision += 1;
+    }
+
+    pub fn keep_all(&mut self) {
+        self.selected.fill(false);
+        self.manual = true;
+        self.revision += 1;
+    }
+
+    /// Whether hole `i` is filled.
+    pub fn fills(&self, i: usize) -> bool {
+        self.selected.get(i).copied().unwrap_or(false)
     }
 
     /// (to fill, left open).
-    pub fn split(&self, max_mm: f32, keep_largest: bool) -> (usize, usize) {
-        let fill = (0..self.holes.len()).filter(|&i| self.fills(i, max_mm, keep_largest)).count();
+    pub fn split(&self) -> (usize, usize) {
+        let fill = self.selected.iter().filter(|s| **s).count();
         (fill, self.holes.len() - fill)
     }
+
+    /// Indices of the holes to fill, in `holes` order (what [`scancraft_mesh::HoleFiller::fill_indices`]
+    /// takes).
+    pub fn chosen(&self) -> Vec<usize> {
+        (0..self.holes.len()).filter(|&i| self.fills(i)).collect()
+    }
+}
+
+/// A place the user marked to stay open in Make Solid (project frame): a round opening through
+/// the wall at `centre` on the surface, along `normal` (out of the material), of `radius_mm`.
+/// Saved with the project (empty for projects saved before this existed).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SolidKeepSite {
+    pub centre: [f32; 3],
+    pub normal: [f32; 3],
+    pub radius_mm: f32,
+}
+
+impl SolidKeepSite {
+    pub fn to_mesh_site(&self) -> scancraft_mesh::solid::KeepOpenSite {
+        scancraft_mesh::solid::KeepOpenSite {
+            centre: glam::Vec3::from_array(self.centre),
+            normal: glam::Vec3::from_array(self.normal),
+            radius_mm: self.radius_mm,
+        }
+    }
+}
+
+/// What Make Solid's kept-open picker clicks on: the placed passes' points (project frame) with
+/// their normals.
+pub struct SolidPicking {
+    pub points: std::sync::Arc<Vec<(glam::Vec3, glam::Vec3)>>,
+    /// Every `stride`th point is a click target (the rest only feed the radius estimate).
+    pub stride: usize,
 }
 
 /// A reconstructed surface. The mesh and its GPU copy are shared, as in [`CloudLayer`].
@@ -699,6 +787,9 @@ pub struct Snapshot {
     pub merged: Option<MergedLayer>,
     pub mesh: Option<MeshLayer>,
     pub passes: Vec<PassSnapshot>,
+    /// The places Make Solid keeps open: they are in the project frame, so a step that moves
+    /// that frame (or scales the points under them) must put the old ones back on undo.
+    pub solid_keep: Vec<SolidKeepSite>,
     /// The action that leads from this state to the next one, and when it was done.
     pub label: String,
     pub at: std::time::SystemTime,
@@ -715,6 +806,7 @@ impl Default for Snapshot {
             merged: None,
             mesh: None,
             passes: Vec::new(),
+            solid_keep: Vec::new(),
             label: String::new(),
             at: std::time::SystemTime::UNIX_EPOCH,
             camera: None,

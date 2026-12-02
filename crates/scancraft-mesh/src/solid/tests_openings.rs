@@ -370,3 +370,117 @@ fn reconstruct_free_space_leaves_a_fin_on_a_floor_solid() {
         assert!(on <= off, "fin {t} mm: the free-space test makes it worse ({off} -> {on} of 35 wrong)");
     }
 }
+
+/// A plate with one hole whose bore wall the scanner never saw (a dark screw hole): the faces
+/// with a clean round gap, the bore absent. This is the bracket-tab case of
+/// `docs/reports/2026-12-01-solid-holes.md`: the solve closes the gap on its own, so a kept-open
+/// site has to cut it back out.
+fn plate_with_unseen_bore(half: f32, t: f32, r: f32, at: (f32, f32), s: f32) -> Vec<SolidPoint> {
+    let mut pts = plate_with_holes(half, t, r, &[at], s);
+    pts.retain(|p| p.normal.z.abs() > 0.5);
+    pts
+}
+
+#[test]
+fn a_kept_site_cuts_a_round_opening_through_the_wall() {
+    // A 5 mm hole through a 3 mm wall on a 0.6 mm scan grid: the solve closes it without bore
+    // points (measured in `scratch` runs over radii, pitches and thicknesses; a 2 mm wall of this
+    // density leaves the same hole open on its own).
+    let t = 3.0;
+    let r = 2.5;
+    let at = (0.0f32, 0.0f32);
+    let c = Vec3::new(at.0, at.1, -t / 2.0);
+    let pts = plate_with_unseen_bore(12.0, t, r, at, 0.6);
+
+    // Without a kept site the solve closes the hole (the reported behaviour: the scan shows a
+    // screw hole, the solid has none).
+    let closed = build_solid(&pts, &[], &SolidConfig::default());
+    assert_eq!(closed.report.keep_open_cut_nodes, 0);
+    assert!(closed.report.topology.watertight, "{:?}", closed.report.topology);
+    assert!(crossings(&closed.mesh, c, Vec3::Z).iter().any(|x| x.abs() < t / 2.0 + 0.5), "expected the solve to close the hole without a kept site");
+
+    // The user marks the hole (centre on the top face, normal out of the material).
+    let site = KeepOpenSite { centre: Vec3::new(at.0, at.1, 0.0), normal: Vec3::Z, radius_mm: r };
+    let cfg = SolidConfig { keep_open: vec![site], ..Default::default() };
+    let res = build_solid(&pts, &[], &cfg);
+    let topo = &res.report.topology;
+    eprintln!(
+        "kept site: {} components, watertight {}, genus {}, cut nodes {}, skipped fill {}, widths {:?} {:?}",
+        topo.components.len(),
+        topo.watertight,
+        topo.genus_total(),
+        res.report.keep_open_cut_nodes,
+        res.report.keep_open_skipped_fill,
+        width_across(&res.mesh, c, Vec3::X),
+        width_across(&res.mesh, c, Vec3::Y),
+    );
+    assert!(res.report.keep_open_cut_nodes > 0, "nothing was cut");
+    assert_eq!(topo.components.len(), 1, "the cut split the solid");
+    assert!(topo.watertight, "the cut left the solid open: {:?}", topo);
+    assert!(topo.manifold, "{topo:?}");
+    assert_eq!(topo.genus_total(), closed.report.topology.genus_total() + 1, "one through hole is one handle");
+    assert!(axis_open(&res.mesh, c, t / 2.0 + 0.5), "the axis is blocked");
+    for d in [Vec3::X, Vec3::Y, Vec3::new(1.0, 1.0, 0.0).normalize()] {
+        let w = width_across(&res.mesh, c, d).expect("bore wall across the opening");
+        assert!((w - 2.0 * r).abs() < 0.5, "opening {w:.2} mm across (marked radius {r} mm)");
+    }
+    let (se, folds) = res.report.defects_after;
+    assert_eq!((se, folds), (0, 0), "the cut made self-intersections {se} or folds {folds}");
+}
+
+#[test]
+fn kept_sites_that_are_unusable_change_nothing() {
+    // A site with no normal or no radius is ignored rather than cutting randomly.
+    let t = 2.0;
+    let pts = plate_with_unseen_bore(10.0, t, 2.0, (0.0, 0.0), 0.6);
+    let base = build_solid(&pts, &[], &SolidConfig::default());
+    let bad = [
+        KeepOpenSite { centre: Vec3::ZERO, normal: Vec3::ZERO, radius_mm: 2.0 },
+        KeepOpenSite { centre: Vec3::ZERO, normal: Vec3::Z, radius_mm: 0.0 },
+        KeepOpenSite { centre: Vec3::new(f32::NAN, 0.0, 0.0), normal: Vec3::Z, radius_mm: 2.0 },
+    ];
+    let res = build_solid(&pts, &[], &SolidConfig { keep_open: bad.to_vec(), ..Default::default() });
+    assert_eq!(res.report.keep_open_cut_nodes, 0);
+    assert_eq!(res.mesh.vertices.len(), base.mesh.vertices.len());
+    assert_eq!(res.mesh.triangles.len(), base.mesh.triangles.len());
+}
+
+
+#[test]
+fn free_radius_reads_a_holes_radius_from_its_points() {
+    // A ring of sheet points around a 2.5 mm hole, on both faces: clicked in the middle (where
+    // the mesh closed it), the free radius is the hole's.
+    let (r, t) = (2.5f32, 3.0f32);
+    let pts = plate_with_unseen_bore(12.0, t, r, (0.0, 0.0), 0.4);
+    // Clicking anywhere near the middle of the hole, the nearest sheet point is the rim.
+    for c in [Vec3::ZERO, Vec3::new(0.6, -0.4, 0.0)] {
+        let got = free_radius_mm(&pts.iter().map(|p| (p.position, p.normal)).collect::<Vec<_>>(), c, Vec3::Z, 0.8, 12.0).expect("a rim");
+        assert!((got - r).abs() < 0.7, "free radius {got:.2} at {c:?} (hole {r})");
+    }
+    // Over the solid plate it reads a point spacing, and a click far from any sheet gives None.
+    let solid = free_radius_mm(&pts.iter().map(|p| (p.position, p.normal)).collect::<Vec<_>>(), Vec3::new(-8.0, -8.0, 0.0), Vec3::Z, 0.8, 12.0).expect("plate");
+    assert!(solid < 0.8, "free radius over solid plate {solid:.2}");
+    assert_eq!(free_radius_mm(&pts.iter().map(|p| (p.position, p.normal)).collect::<Vec<_>>(), Vec3::new(0.0, 0.0, 40.0), Vec3::Z, 0.8, 12.0), None);
+}
+
+#[test]
+fn free_radius_skips_the_point_the_click_landed_on() {
+    let pts = [(Vec3::ZERO, Vec3::Z), (Vec3::new(1.0, 0.0, 0.0), Vec3::Z)];
+    assert_eq!(free_radius_mm(&pts, Vec3::ZERO, Vec3::Z, 0.8, 12.0), Some(1.0), "the click point itself is not a gap");
+    assert_eq!(free_radius_mm(&pts[..1], Vec3::ZERO, Vec3::Z, 0.8, 12.0), None, "nothing but the click point: nothing to measure");
+}
+
+#[test]
+fn keep_open_site_from_a_click_gets_the_sheet_normal_and_the_gap_radius() {
+    // The Make Solid card's click: a centre on the (closed) hole's middle, the points round it
+    // give the sheet normal and the free radius of the gap.
+    let (r, t) = (2.5f32, 3.0f32);
+    let pts = plate_with_unseen_bore(12.0, t, r, (0.0, 0.0), 0.4);
+    let cloud: Vec<(Vec3, Vec3)> = pts.iter().map(|p| (p.position, p.normal)).collect();
+    let site = keep_open_site(&cloud, Vec3::ZERO, 0.0).expect("points near the hole");
+    assert!(site.normal.dot(Vec3::Z).abs() > 0.99, "sheet normal {:?}", site.normal);
+    assert!((site.radius_mm - r).abs() < 0.7, "radius {:.2} (hole {r})", site.radius_mm);
+    // A given radius is taken as it is; nothing near the click gives no site.
+    assert_eq!(keep_open_site(&cloud, Vec3::ZERO, 4.0).unwrap().radius_mm, 4.0);
+    assert!(keep_open_site(&cloud, Vec3::new(0.0, 0.0, 60.0), 0.0).is_none());
+}

@@ -234,6 +234,12 @@ pub fn central(app: &mut ScanCraftApp, root: &mut egui::Ui) {
             if scaling {
                 scale_picks(app, ui, &response, view);
             }
+            if app.tool == Some(crate::model::Tool::FillHoles) {
+                fill_hole_picks(app, ui, &response, view);
+            }
+            if app.tool == Some(crate::model::Tool::MakeSolid) {
+                solid_keep_picks(app, ui, &response, view);
+            }
         }
 
         // Ribbon cards.
@@ -514,6 +520,102 @@ fn datum_picks(app: &mut ScanCraftApp, ui: &egui::Ui, response: &egui::Response,
     }
 }
 
+/// Fill Holes in the main view: a click on a hole's outline fills it or keeps it open (the
+/// hole picker). The nearest outline vertex within the click radius, front-most first.
+fn fill_hole_picks(app: &mut ScanCraftApp, ui: &egui::Ui, response: &egui::Response, view: Rect) {
+    let vp = app.camera.view_projection();
+    if response.clicked() && app.busy.is_none() {
+        if let Some(pos) = response.interact_pointer_pos() {
+            let hit = {
+                let (Some(h), Some(mesh)) = (app.holes.as_ref(), app.mesh.as_ref()) else { return };
+                let mut best: Option<(f32, usize)> = None;
+                for (i, hole) in h.holes.iter().enumerate() {
+                    for &v in &hole.vertices {
+                        let Some(p) = mesh.mesh.vertices.get(v as usize).map(|q| glam::Vec3::from(q.position)) else { continue };
+                        if let Some((s, d)) = project(&vp, view, p) {
+                            if s.distance(pos) <= 6.0 && best.is_none_or(|(d0, _)| d < d0) {
+                                best = Some((d, i));
+                            }
+                        }
+                    }
+                }
+                best.map(|(_, i)| i)
+            };
+            if let Some(i) = hit {
+                app.toggle_hole(i);
+            }
+        }
+    }
+    // The largest holes carry their size, so a label in the card can be found in the view.
+    let Some(h) = app.holes.as_ref() else { return };
+    let t = Tokens::get();
+    let painter = ui.painter();
+    let fill = t.warning;
+    let open = t.text_dim;
+    for (i, hole) in h.holes.iter().enumerate().take(24) {
+        let Some((s, _)) = project(&vp, view, glam::Vec3::from_array(hole.centroid)) else { continue };
+        if !view.contains(s) {
+            continue;
+        }
+        painter.text(s, egui::Align2::CENTER_CENTER, format!("{:.0} mm rim", hole.perimeter_mm), egui::FontId::proportional(11.0), if h.fills(i) { fill } else { open });
+    }
+}
+
+/// Make Solid's keep-open places in the main view: a ring of the opening's radius round each,
+/// and a click on the points marks a new place (the radius comes from the scanned hole).
+fn solid_keep_picks(app: &mut ScanCraftApp, ui: &egui::Ui, response: &egui::Response, view: Rect) {
+    let t = Tokens::get();
+    let vp = app.camera.view_projection();
+    if response.clicked() && app.busy.is_none() {
+        // The targets are dropped when the points change (alignment, cleaning, a tab switch):
+        // read them again so a click never marks a place on stale geometry.
+        if app.solid_picking.is_none() {
+            app.start_solid_picking();
+        }
+        if let (Some(pos), Some(p)) = (response.interact_pointer_pos(), app.solid_picking.as_ref()) {
+            let mut best: Option<(f32, glam::Vec3, glam::Vec3)> = None;
+            for (q, n) in p.points.iter().step_by(p.stride) {
+                if let Some((s, d)) = project(&vp, view, *q) {
+                    if s.distance(pos) <= 6.0 && best.is_none_or(|(d0, ..)| d < d0) {
+                        best = Some((d, *q, *n));
+                    }
+                }
+            }
+            if let Some((_, q, n)) = best {
+                // The cursor's point on the sheet's plane: a click into a hole's middle marks the
+                // middle, not the rim point it was nearest to.
+                let centre = ray_plane(&app.camera, view, pos, q, n).unwrap_or(q);
+                app.add_keep_open_site(centre, q, n);
+            }
+        }
+    }
+    let painter = ui.painter();
+    for site in &app.solid_keep {
+        let c = glam::Vec3::from_array(site.centre);
+        let n = glam::Vec3::from_array(site.normal).normalize_or_zero();
+        if n == glam::Vec3::ZERO {
+            continue;
+        }
+        let u = if n.x.abs() < 0.9 { n.cross(glam::Vec3::X) } else { n.cross(glam::Vec3::Y) }.normalize();
+        let v = n.cross(u);
+        let ring: Option<Vec<egui::Pos2>> = (0..48)
+            .map(|k| {
+                let a = k as f32 / 48.0 * std::f32::consts::TAU;
+                project(&vp, view, c + (u * a.cos() + v * a.sin()) * site.radius_mm).map(|(s, _)| s)
+            })
+            .collect();
+        if let Some(ring) = ring {
+            for k in 0..ring.len() {
+                painter.line_segment([ring[k], ring[(k + 1) % ring.len()]], egui::Stroke::new(2.0, t.accent));
+            }
+        }
+        if let Some((s, _)) = project(&vp, view, c) {
+            painter.circle_filled(s, 2.5, t.accent);
+            painter.text(s + egui::vec2(8.0, -8.0), egui::Align2::LEFT_BOTTOM, format!("{:.1} mm", site.radius_mm), egui::FontId::proportional(11.0), t.accent);
+        }
+    }
+}
+
 /// Scale from Lengths in the main view: clicks pick the ends of each length; completed pairs
 /// are drawn as numbered rings joined by a line with the measured length.
 fn scale_picks(app: &mut ScanCraftApp, ui: &egui::Ui, response: &egui::Response, view: Rect) {
@@ -758,6 +860,25 @@ fn crop_box_handles(app: &mut ScanCraftApp, ui: &egui::Ui, response: &egui::Resp
 }
 
 /// Projects `p` into `rect` with `vp`; returns the screen position and view depth.
+/// Where the cursor ray through `pos` meets the plane through `q` with normal `n` (the camera's
+/// `view_projection` inverse); `None` when the cursor is outside the view or the plane is seen
+/// edge-on.
+fn ray_plane(camera: &scancraft_render::Camera, rect: Rect, pos: egui::Pos2, q: glam::Vec3, n: glam::Vec3) -> Option<glam::Vec3> {
+    let ndc = glam::Vec3::new((pos.x - rect.left()) / rect.width().max(1.0) * 2.0 - 1.0, 1.0 - (pos.y - rect.top()) / rect.height().max(1.0) * 2.0, 0.0);
+    let inv = camera.view_projection().inverse();
+    let (a, b) = (inv * glam::Vec4::new(ndc.x, ndc.y, -1.0, 1.0), inv * glam::Vec4::new(ndc.x, ndc.y, 1.0, 1.0));
+    if a.w.abs() < 1e-6 || b.w.abs() < 1e-6 {
+        return None;
+    }
+    let (a, b) = (a.truncate() / a.w, b.truncate() / b.w);
+    let d = (b - a).normalize_or_zero();
+    let denom = d.dot(n);
+    if denom.abs() < 1e-4 {
+        return None;
+    }
+    Some(a + d * ((q - a).dot(n) / denom))
+}
+
 fn project(vp: &glam::Mat4, rect: Rect, p: glam::Vec3) -> Option<(egui::Pos2, f32)> {
     let c = *vp * p.extend(1.0);
     if c.w <= 1e-3 {

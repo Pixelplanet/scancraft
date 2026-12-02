@@ -39,6 +39,8 @@ A disabled button, ribbon button or menu entry always says why in its tooltip.
 | **AI Segment** | The Clean tool that picks the object to keep from a pass's colour keyframes with the SAM 2.1 AI models. It is always in the Clean ribbon: without the models installed, clicking it opens its card, which says so and offers **Install AI Models…**. | "AI mask" for this post-scan tool |
 | **AI models** (AI object segmentation) | The optional download the feature needs (SAM 2.1 models and the ONNX Runtime/DirectML libraries, about 380 MB once). User-facing text calls it "AI models" and says what it is for: pick the object to keep with one click in Clean and show a live mask while scanning; it runs on this PC and the scans and images are not uploaded. It must also name the Microsoft DirectML component's own licence and diagnostics notice — never "sends nothing anywhere" next to that notice. The Scan stage's experimental live AI mask offers the same install. | "AI Pack" in user-facing text (internal names only), "AI" alone |
 | **Offset correction** (Make Solid) | The small moves Make Solid fits to the passes so they agree where they overlap; the reference pass never moves. Shown in the tool card's "Offsets" section and in the status line. | "shift", "align" |
+| **Fill / Keep open** (holes) | Choosing hole by hole whether a hole is closed: Fill Holes' rows and a click on a hole's outline pick Fill or Keep open ("Fill all", "Keep all"); Make Solid's **Keep open** marks a place where an opening must stay (the card lists them as "Opening 3 · 2.6 mm radius"). | "select", "deselect", "patch" for the choice |
+| **Opening** | A hole through the part that stays open, including the one a kept-open mark cuts. Its size is a radius ("Opening 2 · 2.6 mm radius"). | "bore" in the interface |
 
 | Verb | Use for | Examples |
 | --- | --- | --- |
@@ -95,3 +97,8 @@ Fixed phrases for why something is disabled:
   shows in full), so the two are never read as a contradiction. The installer's checkbox is the
   consent; the app starts the same verified download on its next start and shows the licence
   notices in the AI dialog.
+- Fill Holes names its holes by their size in the card, "Hole 4 · 31 mm rim · 5.0 mm across"
+  (rim = boundary length, across = diameter), and its note says how to choose: "Click a hole in
+  the view (or its row) to fill it or keep it open."
+- Make Solid says in the status line how many marked places it kept open ("1 place kept open"),
+  after the hole and marker counts.

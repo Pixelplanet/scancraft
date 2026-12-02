@@ -25,6 +25,7 @@ pub struct ProjectTab {
     mesh: Option<MeshLayer>,
     solid_offsets: Option<Vec<SolidOffsetLine>>,
     holes: Option<HolePreview>,
+    solid_keep: Vec<crate::model::SolidKeepSite>,
     history: History,
     pub project: ProjectInfo,
     next_start: PassStart,
@@ -62,6 +63,7 @@ impl ProjectTab {
             mesh: None,
             solid_offsets: None,
             holes: None,
+            solid_keep: Vec::new(),
             history: History::default(),
             project: ProjectInfo { name, ..ProjectInfo::default() },
             next_start: PassStart::Moved,
@@ -118,6 +120,7 @@ impl ScanCraftApp {
         swap(&mut self.mesh, &mut tab.mesh);
         swap(&mut self.solid_offsets, &mut tab.solid_offsets);
         swap(&mut self.holes, &mut tab.holes);
+        swap(&mut self.solid_keep, &mut tab.solid_keep);
         swap(&mut self.history, &mut tab.history);
         swap(&mut self.project, &mut tab.project);
         swap(&mut self.next_start, &mut tab.next_start);
@@ -143,6 +146,12 @@ impl ScanCraftApp {
         self.proposal = None;
         self.proposal_job = None;
         self.proposal_failed = None;
+        // The keep-open click targets are a copy of the other project's points; Make Solid, if
+        // this tab has it open, reads the points of its own project.
+        self.solid_picking = None;
+        if self.tool == Some(crate::model::Tool::MakeSolid) {
+            self.start_solid_picking();
+        }
     }
 
     /// Parks the active project in its slot (`tabs[active_tab]`, which holds an empty

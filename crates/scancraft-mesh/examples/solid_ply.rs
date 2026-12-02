@@ -18,7 +18,7 @@
 //! * `CELL` (mm, 0.4), `BAND` (mm, 3), `SCREEN` (0.3), `CONF_MEASURED` (1), `CONF_SHARP` (3), `SMOOTH_SHARP` (1),
 //!   `SMOOTH_MEASURED` (2), `SMOOTH_SOFT` (3), `SMOOTH_COMPLETED` (4), `REFINE` (mm, 0.8, 0 = off), `CUT_R` (6.5), `WALL` (measured), `OFFSURF`
 //!   (0.15 mm, 0 = off), `DETECT` (1), `COMPLETION` (1), `GHOST` (1), `HOLES` (1), `BRIDGE` (span mm, 40, 0 = off), `FAIR` (1), `FAIR_RMS` (mm, 0.1), `REORIENT_DEG` (10: a listed marker normal more than this off the data takes the data's direction, 180 = sign only),
-//!   `REPAIR` (rounds, 4).
+//!   `REPAIR` (rounds, 4), `KEEP_OPEN` (`x,y,z[,radius]`, several with `;`: places to keep open).
 //! * `SAMPLES=1` writes samples.ply (solve input coloured by kind), `DUMP_INSIDE=1` writes
 //!   inside_nodes.bin, `DECIMATE=ratio` decimates the result, `DISPLAY=ratio` writes a decimated
 //!   copy solid_display.ply for viewers.
@@ -28,7 +28,7 @@
 
 use glam::Vec3;
 use scancraft_core::Mesh;
-use scancraft_mesh::solid::{build_solid, Marker, MarkerSource, PointKind, Sample, SolidConfig, SolidPoint};
+use scancraft_mesh::solid::{build_solid, keep_open_site, Marker, MarkerSource, PointKind, Sample, SolidConfig, SolidPoint};
 use scancraft_mesh::{MeshDecimator, Mesher};
 use std::io::{BufWriter, Read, Write};
 use std::time::Instant;
@@ -332,6 +332,27 @@ fn main() {
     cfg.ghost_filter = env_b("GHOST", true);
     cfg.markers.fair_mesh = env_b("FAIR", true);
     cfg.keep_inside_nodes = env_b("DUMP_INSIDE", false);
+
+    // `KEEP_OPEN=x,y,z[,radius]` (several with `;`): places to keep open, as the Make Solid
+    // card's click tool marks them (the sheet normal and, without a radius, the free radius of
+    // the scanned gap round the centre).
+    if let Ok(spec) = std::env::var("KEEP_OPEN") {
+        let cloud: Vec<(Vec3, Vec3)> = pts.iter().map(|p| (p.position, p.normal)).collect();
+        for e in spec.split(';').filter(|s| !s.trim().is_empty()) {
+            let v: Vec<f32> = e.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+            if v.len() < 3 {
+                continue;
+            }
+            let c = Vec3::new(v[0], v[1], v[2]);
+            match keep_open_site(&cloud, c, v.get(3).copied().unwrap_or(0.0)) {
+                Some(s) => {
+                    eprintln!("keep open: centre {:?} normal {:?} radius {:.2} mm", s.centre, s.normal, s.radius_mm);
+                    cfg.keep_open.push(s);
+                }
+                None => eprintln!("keep open: no points within 6 mm of {c:?}"),
+            }
+        }
+    }
 
     let res = build_solid(&pts, &markers, &cfg);
     if let Some((o, h, nodes)) = &res.inside_nodes {

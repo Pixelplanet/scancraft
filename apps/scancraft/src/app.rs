@@ -138,6 +138,8 @@ pub struct Settings {
     pub solid_remove_markers: bool,
     /// Make Solid: keep edges sharp on the most trusted pass (highest merge weight).
     pub solid_sharp_top: bool,
+    /// Make Solid: radius of a new kept-open marker (mm); 0 = estimated from the scan's hole.
+    pub solid_keep_radius_mm: f32,
     pub decimate_ratio: f32,
     pub export_path: String,
     pub export_format: ExportFormat,
@@ -190,6 +192,7 @@ impl Default for Settings {
             solid_cell_mm: 0.4,
             solid_remove_markers: true,
             solid_sharp_top: false,
+            solid_keep_radius_mm: 0.0,
             decimate_ratio: 0.5,
             export_path: "scan.ply".to_string(),
             export_format: ExportFormat::PlyCloud,
@@ -226,14 +229,17 @@ pub(crate) struct SolidJob {
     config: scancraft_mesh::SolidConfig,
     remove_markers: bool,
     sharp_top: bool,
+    /// Places the user marked to stay open (the Make Solid card's keep-open tool).
+    keep_open: Vec<scancraft_mesh::solid::KeepOpenSite>,
 }
 
 impl SolidJob {
-    pub(crate) fn from_settings(s: &Settings) -> Self {
+    pub(crate) fn from_settings(s: &Settings, keep_open: Vec<scancraft_mesh::solid::KeepOpenSite>) -> Self {
         SolidJob {
             config: scancraft_mesh::SolidConfig { cell_mm: s.solid_cell_mm, detect: s.solid_remove_markers.then(Default::default), ..Default::default() },
             remove_markers: s.solid_remove_markers,
             sharp_top: s.solid_sharp_top,
+            keep_open,
         }
     }
 }
@@ -241,7 +247,8 @@ impl SolidJob {
 /// The Make Solid job's work (off the UI thread): the passes' points and markers into a closed
 /// solid.
 pub(crate) fn make_solid(input: project_ops::SolidInput, job: SolidJob) -> Result<scancraft_mesh::Solid, String> {
-    let SolidJob { mut config, remove_markers, sharp_top } = job;
+    let SolidJob { mut config, remove_markers, sharp_top, keep_open, .. } = job;
+    config.keep_open = keep_open;
     // The reference pass never moves in the offset correction; without one the library picks the
     // most trusted scan.
     config.anchor_scan = input.passes_info().0;
@@ -637,6 +644,10 @@ pub struct ScanCraftApp {
     pub scale_picking: Option<ScalePicking>,
     /// The Isolate Object tool's picks and result.
     pub object_picking: Option<ObjectPicking>,
+    /// Make Solid: the places the user marked to stay open (project frame), and what its picker
+    /// clicks on while its card is open.
+    pub solid_keep: Vec<crate::model::SolidKeepSite>,
+    pub solid_picking: Option<crate::model::SolidPicking>,
     /// The Plane Cut tool's plane while its card is open (`None` while the table is searched).
     pub plane_cut: Option<crate::plane_cut::PlaneCutState>,
     /// The shown targets the last "Finding the table" job was started for.
@@ -839,6 +850,8 @@ impl ScanCraftApp {
             datum_picking: None,
             scale_picking: None,
             object_picking: None,
+            solid_keep: Vec::new(),
+            solid_picking: None,
             plane_cut: None,
             plane_cut_started: None,
             revealed_by_undo: (false, Vec::new()),
@@ -1015,6 +1028,9 @@ impl ScanCraftApp {
         }
         self.mesh = None;
         self.solid_offsets = None;
+        // Make Solid's click targets are a copy of the points as they were: read again (the
+        // viewport does it on the next click when the card is open).
+        self.solid_picking = None;
         // An open Isolate Object / AI Segment tool works on a copy of the old points, placed as they were.
         if self.object_picking.take().is_some() && self.tool == Some(Tool::IsolateObject) {
             self.tool = None;
@@ -2051,6 +2067,7 @@ impl ScanCraftApp {
                     markers: p.markers.clone(),
                 })
                 .collect(),
+            solid_keep: self.solid_keep.clone(),
             label: label.to_string(),
             at: std::time::SystemTime::now(),
             #[cfg(test)]
@@ -2093,7 +2110,11 @@ impl ScanCraftApp {
         self.datum_picking = None;
         self.scale_picking = None;
         self.plane_cut = None;
+        self.solid_picking = None;
         self.solid_offsets = None;
+        // The kept-open places belong to the restored state (an orientation step moves them
+        // with the frame).
+        self.solid_keep = s.solid_keep;
         if matches!(self.tool, Some(Tool::IsolateObject | Tool::AiSegment | Tool::Datums | Tool::Scale(_) | Tool::PlaneCut)) {
             self.tool = None;
         }
@@ -2435,6 +2456,8 @@ impl ScanCraftApp {
         self.merged = None;
         self.mesh = None;
         self.solid_offsets = None;
+        self.solid_picking = None;
+        self.solid_keep.clear();
         self.selection = None;
         self.framed_radius = 0.0;
         self.say(Tone::Normal, "Cleared all scan data");
@@ -2531,6 +2554,9 @@ impl ScanCraftApp {
                 return;
             }
         }
+        if tool == Tool::MakeSolid {
+            self.start_solid_picking();
+        }
         if tool != Tool::IsolateObject && !tool.is_file() {
             self.object_picking = None;
         }
@@ -2545,6 +2571,9 @@ impl ScanCraftApp {
         }
         if !matches!(tool, Tool::Scale(_)) && !tool.is_file() {
             self.scale_picking = None;
+        }
+        if tool != Tool::MakeSolid && !tool.is_file() {
+            self.solid_picking = None;
         }
         if tool == Tool::SaveProject {
             if let Some(path) = &self.project.path {
@@ -2698,27 +2727,32 @@ impl ScanCraftApp {
         }
     }
 
-    /// Finds the mesh's holes if the mesh changed, and colours their outlines for the current
-    /// Fill Holes settings (accent: filled, grey: left open).
+    /// Finds the mesh's holes if the mesh changed, lets the size limit set the choice until the
+    /// user picks holes by hand, and colours their outlines (accent: filled, grey: left open).
     pub fn refresh_holes(&mut self) {
         let Some(mesh) = &self.mesh else {
             self.holes = None;
             return;
         };
+        let (max_mm, keep_largest) = (self.settings.fill_max_mm, self.settings.fill_keep_largest);
         if self.holes.as_ref().is_none_or(|h| h.mesh_generation != mesh.generation) {
-            self.holes = Some(HolePreview { mesh_generation: mesh.generation, holes: scancraft_mesh::HoleFiller::find_holes(&mesh.mesh), outline: None });
+            let holes = scancraft_mesh::HoleFiller::find_holes(&mesh.mesh);
+            self.holes = Some(HolePreview::new(mesh.generation, holes, max_mm, keep_largest));
         }
-        let key = (self.settings.fill_max_mm, self.settings.fill_keep_largest);
-        let stale = self.holes.as_ref().is_some_and(|h| h.outline.as_ref().is_none_or(|(k, _)| *k != key));
+        if let Some(h) = self.holes.as_mut() {
+            h.follow_size(max_mm, keep_largest);
+        }
+        let Some(h) = self.holes.as_ref() else { return };
+        let key = (max_mm, keep_largest, h.revision);
+        let stale = h.outline.as_ref().is_none_or(|(k, _)| *k != key);
         if !stale {
             return;
         }
-        let Some(h) = self.holes.as_ref() else { return };
         let fill = scancraft_core::ColorRgba::new(255, 140, 40, 255);
         let open = scancraft_core::ColorRgba::new(140, 145, 155, 255);
         let mut points = Vec::new();
         for (i, hole) in h.holes.iter().enumerate() {
-            let colour = if h.fills(i, key.0, key.1) { fill } else { open };
+            let colour = if h.fills(i) { fill } else { open };
             let n = hole.vertices.len();
             for k in 0..n {
                 let a = glam::Vec3::from(mesh.mesh.vertices[hole.vertices[k] as usize].position);
@@ -2734,6 +2768,27 @@ impl ScanCraftApp {
         let g = self.preview_generation();
         if let Some(h) = self.holes.as_mut() {
             h.outline = Some((key, CloudLayer::new(PointCloud::from_points(points), g)));
+        }
+    }
+
+    /// Fill Holes: fills or keeps hole `i` open (a click on its outline or its row in the card).
+    pub fn toggle_hole(&mut self, i: usize) {
+        if let Some(h) = self.holes.as_mut() {
+            h.toggle(i);
+        }
+    }
+
+    /// Fill Holes: chooses every hole.
+    pub fn fill_all_holes(&mut self) {
+        if let Some(h) = self.holes.as_mut() {
+            h.fill_all();
+        }
+    }
+
+    /// Fill Holes: keeps every hole open.
+    pub fn keep_all_holes(&mut self) {
+        if let Some(h) = self.holes.as_mut() {
+            h.keep_all();
         }
     }
 
@@ -2865,6 +2920,104 @@ impl ScanCraftApp {
         let Some(o) = self.object_picking.as_mut() else { return };
         if o.picks.pop().is_some() {
             self.segment_picks();
+        }
+    }
+
+    // ------------------------------------------------------------------ Make Solid kept open
+
+    /// Reads the points Make Solid will get (project frame, with normals) for its card's
+    /// keep-open picker: the placed passes, or when none is placed (an opened project with only
+    /// a merged model) the working cloud. `false` when there is nothing to click on.
+    pub fn start_solid_picking(&mut self) -> bool {
+        let mut points = Vec::new();
+        for p in self.passes.iter().filter(|p| p.meta.included && p.meta.alignment.is_placed()) {
+            for q in &p.layer.cloud.points {
+                let (pos, n) = (glam::Vec3::from(q.position), glam::Vec3::from(q.normal));
+                if pos.is_finite() && n.is_finite() && n.length() > 1e-3 {
+                    points.push((pos, n.normalize()));
+                }
+            }
+        }
+        if points.len() < 100 {
+            // No placed pass: `solid_input` takes the working cloud as one scan, so a click
+            // marks a surface of that.
+            for q in &self.working_cloud().points {
+                let (pos, n) = (glam::Vec3::from(q.position), glam::Vec3::from(q.normal));
+                if pos.is_finite() && n.is_finite() && n.length() > 1e-3 {
+                    points.push((pos, n.normalize()));
+                }
+            }
+        }
+        if points.len() < 100 {
+            self.solid_picking = None;
+            return false;
+        }
+        let stride = (points.len() / 200_000).max(1);
+        self.solid_picking = Some(crate::model::SolidPicking { points: Arc::new(points), stride });
+        true
+    }
+
+    /// Adds a place to keep open, clicked in the view: `centre` is the point under the cursor on
+    /// the sheet's plane (so a click into a hole's middle gives its middle, not the rim point the
+    /// cursor happened to be nearest to), `surface` the scanned point picked there and `normal`
+    /// its normal. The sheet normal is refined from the points round `surface`; the radius is
+    /// the card's, or the free radius of the scanned hole round `centre`, kept to 1–12 mm. With
+    /// no radius set, a click on solid surface (no gap wider than the point spacing) is refused
+    /// rather than cutting a silent 1 mm bore.
+    pub fn add_keep_open_site(&mut self, centre: glam::Vec3, surface: glam::Vec3, normal: glam::Vec3) {
+        let mut n = normal.normalize_or_zero();
+        if n == glam::Vec3::ZERO || !centre.is_finite() {
+            return;
+        }
+        let points = self.solid_picking.as_ref().map(|p| Arc::clone(&p.points));
+        if let Some(points) = &points {
+            // A mean over the picked point's neighbourhood: one rim point's normal can be tilted.
+            let (mut sum, mut w) = (glam::Vec3::ZERO, 0.0);
+            for (q, qn) in points.iter() {
+                let d = (*q - surface).length();
+                if d <= 0.8 {
+                    sum += *qn;
+                    w += 1.0;
+                }
+            }
+            if w >= 2.0 && sum.length() > 1e-3 {
+                n = sum.normalize();
+            }
+        }
+        let radius = if self.settings.solid_keep_radius_mm > 0.0 {
+            self.settings.solid_keep_radius_mm.clamp(1.0, 12.0)
+        } else {
+            let Some(points) = &points else {
+                self.say(Tone::Warning, "Click on the scanned surface to mark an opening");
+                return;
+            };
+            let Some(free) = scancraft_mesh::solid::free_radius_mm(points, centre, n, 0.8, 12.0) else {
+                self.say(Tone::Warning, "Nothing to mark here: click on the scanned surface");
+                return;
+            };
+            // Over solid surface the "free radius" is just the spacing of the scan's points;
+            // cutting that would bore a silent 1 mm hole through the wall. The spacing is read
+            // at the scan point nearest the click (a click into a hole is away from every point).
+            let anchor = points.iter().min_by(|a, b| a.0.distance(surface).total_cmp(&b.0.distance(surface))).map(|p| p.0);
+            let pitch = anchor
+                .map(|a| points.iter().map(|(q, _)| q.distance(a)).filter(|d| *d > 0.05).fold(f32::MAX, f32::min))
+                .unwrap_or(f32::MAX);
+            if !pitch.is_finite() || free < (2.0 * pitch).max(1.0) {
+                self.say(Tone::Warning, "No hole found here: set an Opening radius to mark one");
+                return;
+            }
+            free.clamp(1.0, 12.0)
+        };
+        self.solid_keep.push(crate::model::SolidKeepSite { centre: centre.to_array(), normal: n.to_array(), radius_mm: radius });
+        // The places are saved with the project: marking one is an unsaved change.
+        let _ = self.generation();
+    }
+
+    /// Takes the place at `i` back.
+    pub fn remove_keep_open_site(&mut self, i: usize) {
+        if i < self.solid_keep.len() {
+            self.solid_keep.remove(i);
+            let _ = self.generation();
         }
     }
 
@@ -3211,6 +3364,9 @@ impl ScanCraftApp {
         if self.tool_blocked(tool).is_some() {
             return;
         }
+        if tool == Tool::MakeSolid && self.solid_picking.is_none() {
+            self.start_solid_picking();
+        }
         let s = &self.settings;
         match tool {
             Tool::ConnectIp => {
@@ -3310,31 +3466,59 @@ impl ScanCraftApp {
             }
             Tool::FillHoles => {
                 let Some(mut mesh) = self.mesh.as_ref().map(|m| (*m.mesh).clone()) else { return };
-                let filler = scancraft_mesh::HoleFiller::new(s.fill_max_mm, s.fill_keep_largest);
                 let (max_mm, keep_largest) = (s.fill_max_mm, s.fill_keep_largest);
+                self.refresh_holes();
+                // The holes the user chose (the size limit sets them until a hole is picked by
+                // hand). Their order is the one the patch code finds in the same mesh.
+                let chosen: Vec<usize> = self.holes.as_ref().map(|h| h.chosen()).unwrap_or_default();
+                let filler = scancraft_mesh::HoleFiller::new(max_mm, keep_largest);
+                let planned = chosen.len();
+                // Distinguishes "nothing chosen" from a mesh that has no holes to choose.
+                let no_holes = self.holes.as_ref().is_some_and(|h| h.holes.is_empty());
+                // The message says the border stays open when the largest opening is not chosen.
+                let border_kept = keep_largest && planned > 0 && !chosen.contains(&0);
                 self.spawn_undoable("Filling holes", "Fill Holes", move || {
-                    let planned = scancraft_mesh::HoleFiller::find_holes(&mesh).iter().enumerate().filter(|(i, h)| !(keep_largest && *i == 0) && h.perimeter_mm <= max_mm).count();
-                    let report = filler.fill(&mut mesh);
+                    if planned == 0 {
+                        return JobResult::NoChange(if mesh.triangles.is_empty() {
+                            "No mesh to fill".into()
+                        } else if no_holes {
+                            "The mesh has no holes".into()
+                        } else {
+                            "No hole is marked to fill: click a hole in the view, or Fill all".into()
+                        });
+                    }
+                    let report = filler.fill_indices(&mut mesh, &chosen);
                     if report.filled == 0 {
-                        return JobResult::NoChange(if planned == 0 { "No hole small enough to fill: raise the maximum size".into() } else { if planned == 1 { "The hole could not be patched".to_string() } else { format!("None of the {planned} holes could be patched") } });
+                        return JobResult::NoChange(if planned == 1 { "The hole could not be patched".to_string() } else { format!("None of the {planned} holes could be patched") });
                     }
                     mesh.recompute_normals();
                     let analysis = Mesher::analyze(&mesh);
                     let left = scancraft_mesh::HoleFiller::find_holes(&mesh).len();
-                    let message = fill_holes_message(report.filled, planned.saturating_sub(report.filled), report.added_triangles, left, analysis.is_watertight, keep_largest);
+                    let message = fill_holes_message(report.filled, planned.saturating_sub(report.filled), report.added_triangles, left, analysis.is_watertight, border_kept);
                     JobResult::Mesh { mesh, analysis, message, offsets: None }
                 });
             }
             Tool::MakeSolid => {
                 let input = self.solid_input();
                 let names = input.passes_info().1;
-                let job = SolidJob::from_settings(s);
+                let keep_open: Vec<_> = self.solid_keep.iter().map(|s| s.to_mesh_site()).collect();
+                let asked = keep_open.len();
+                let job = SolidJob::from_settings(s, keep_open);
                 // The summary belongs to the mesh it was made with: a failed run keeps the old
                 // mesh, so it keeps the old summary; a successful one sets the new one.
                 self.spawn_undoable("Making the solid", "Make Solid", move || match make_solid(input, job) {
                     Ok(solid) => {
                         let analysis = Mesher::analyze(&solid.mesh);
-                        let message = solid_message(&solid.report, &analysis, &names);
+                        let mut message = solid_message(&solid.report, &analysis, &names);
+                        if asked > 0 {
+                            // Only say it was kept open when the cut actually reached the band:
+                            // a stale mark (an orientation after the mark was set) cuts nothing.
+                            if solid.report.keep_open_cut_nodes > 0 {
+                                message.push_str(&format!(" · {} kept open", if asked == 1 { "1 place".to_string() } else { format!("{asked} places") }));
+                            } else {
+                                message.push_str(" · no place could be cut open: the marks are outside the solid");
+                            }
+                        }
                         let offsets = solid_offset_lines(&solid.report, &names);
                         JobResult::Mesh { mesh: solid.mesh, analysis, message, offsets: (!offsets.is_empty()).then_some(offsets) }
                     }
@@ -4121,6 +4305,41 @@ mod tests {
         assert!(app.busy.is_none(), "the job did not finish in {JOB_LIMIT:?}: {}", app.status);
     }
 
+    /// A flat 40 x 40 mm plane (1 mm grid) with two round 5 mm-radius holes, and so three
+    /// boundary loops: the outer border and the two holes.
+    fn plane_with_two_holes() -> Mesh {
+        let n = 40u32;
+        let mut m = Mesh::new();
+        for y in 0..=n {
+            for x in 0..=n {
+                m.add_vertex(Point3D::new([x as f32, y as f32, 0.0]));
+            }
+        }
+        let w = n + 1;
+        for y in 0..n {
+            for x in 0..n {
+                let (cx, cy) = (x as f32 + 0.5, y as f32 + 0.5);
+                if (cx - 10.0).hypot(cy - 20.0) < 5.0 || (cx - 30.0).hypot(cy - 20.0) < 5.0 {
+                    continue;
+                }
+                let i = y * w + x;
+                m.add_triangle(i, i + 1, i + w + 1);
+                m.add_triangle(i, i + w + 1, i + w);
+            }
+        }
+        m
+    }
+
+    /// The app with a mesh that has two round holes and its open border.
+    fn with_holes() -> ScanCraftApp {
+        let mut app = app();
+        let mesh = plane_with_two_holes();
+        let analysis = Mesher::analyze(&mesh);
+        app.mesh = Some(MeshLayer::new(mesh, analysis, app.generation()));
+        app.tool = Some(Tool::FillHoles);
+        app
+    }
+
     /// Both faces of a spherical cap with a 3 mm wall, normals out of the material.
     fn spherical_cap() -> Vec<Point3D> {
         let mut points = Vec::new();
@@ -4162,6 +4381,208 @@ mod tests {
         assert!(app.mesh.is_none());
     }
 
+    /// A 3 mm plate 24 mm square (0.6 mm grid) with a 5 mm hole at the origin whose bore was
+    /// never scanned (a dark screw hole: the bracket-tab case), both faces and the sides.
+    fn plate_with_dark_hole() -> Vec<Point3D> {
+        let (half, t, r, s) = (12.0f32, 3.0f32, 2.5f32, 0.6f32);
+        let mut v = Vec::new();
+        let n = (2.0 * half / s) as i32;
+        for i in 0..=n {
+            for j in 0..=n {
+                let (x, y) = (-half + i as f32 * s, -half + j as f32 * s);
+                if x.hypot(y) < r {
+                    continue;
+                }
+                v.push(Point3D::new([x, y, 0.0]).with_normal([0.0, 0.0, 1.0]));
+                v.push(Point3D::new([x, y, -t]).with_normal([0.0, 0.0, -1.0]));
+            }
+        }
+        let layers = (t / s).ceil() as i32;
+        for l in 0..=layers {
+            let z = -t * l as f32 / layers as f32;
+            for i in 0..=n {
+                let a = -half + i as f32 * s;
+                for (p, nn) in [(Vec3::new(a, -half, z), -Vec3::Y), (Vec3::new(a, half, z), Vec3::Y), (Vec3::new(-half, a, z), -Vec3::X), (Vec3::new(half, a, z), Vec3::X)] {
+                    v.push(Point3D::new(p.to_array()).with_normal(nn.to_array()));
+                }
+            }
+        }
+        v
+    }
+
+    /// Where the line from `o` along `d` crosses `mesh` (the parameters along `d`).
+    fn crossings(mesh: &Mesh, o: Vec3, d: Vec3) -> Vec<f32> {
+        let mut out = Vec::new();
+        for t in &mesh.triangles {
+            let [a, b, c] = t.indices.map(|i| Vec3::from_array(mesh.vertices[i as usize].position));
+            let (e1, e2) = (b - a, c - a);
+            let p = d.cross(e2);
+            let det = e1.dot(p);
+            if det.abs() < 1e-9 {
+                continue;
+            }
+            let tv = o - a;
+            let u = tv.dot(p) / det;
+            let q = tv.cross(e1);
+            let v = d.dot(q) / det;
+            if u < 0.0 || v < 0.0 || u + v > 1.0 {
+                continue;
+            }
+            out.push(e2.dot(q) / det);
+        }
+        out
+    }
+
+    #[test]
+    fn the_keep_open_picker_falls_back_to_the_merged_model() {
+        // An opened project with only a merged model: Make Solid gets that cloud as one scan, so
+        // a click marks a place on it.
+        let mut app = app();
+        let g = app.generation();
+        app.merged = Some(MergedLayer::new(PointCloud::from_points(table_and_block()), g, vec![], "Merged".into()));
+        assert!(app.start_solid_picking());
+        assert!(app.solid_picking.as_ref().is_some_and(|p| p.points.len() >= 100));
+        // With nothing at all there is nothing to click on.
+        app.merged = None;
+        assert!(!app.start_solid_picking());
+        assert!(app.solid_picking.is_none());
+    }
+
+    #[test]
+    fn make_solid_keeps_the_places_marked_open() {
+        let mut app = app();
+        add_fixed_pass(&mut app, 1, plate_with_dark_hole(), Transform::default());
+        app.settings.whole_scene = true;
+        app.settings.solid_cell_mm = 0.5;
+        let c = Vec3::new(0.0, 0.0, -1.5);
+        // Without a mark, the solve closes the hole it never saw the inside of.
+        app.run_tool(Tool::MakeSolid);
+        finish_job(&mut app);
+        let closed = app.mesh.as_ref().expect("a solid");
+        assert!(closed.analysis.is_watertight, "{:?} {}", closed.analysis, app.status);
+        assert!(crossings(&closed.mesh, c, Vec3::Z).iter().any(|s| s.abs() < 2.0), "the hole is closed without a mark");
+
+        // The user clicks the hole in the Make Solid card's view (radius measured from the
+        // scanned gap, about 2.5 mm) and makes the solid again.
+        app.undo();
+        app.open_tool(Tool::MakeSolid);
+        assert!(app.solid_picking.is_some(), "the card's click targets");
+        app.settings.solid_keep_radius_mm = 0.0;
+        app.add_keep_open_site(Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 0.0), Vec3::Z);
+        assert!((app.solid_keep[0].radius_mm - 2.5).abs() < 0.8, "estimated radius {} from the scanned hole", app.solid_keep[0].radius_mm);
+        app.run_tool(Tool::MakeSolid);
+        finish_job(&mut app);
+        let solid = app.mesh.as_ref().expect("a solid");
+        assert!(solid.analysis.is_watertight, "{:?} {} · kept open: {}", solid.analysis, app.status, app.solid_keep.len());
+        assert!(app.status.contains("1 place kept open"), "{}", app.status);
+        assert!(crossings(&solid.mesh, c, Vec3::Z).is_empty(), "the kept place is open: {:?}", crossings(&solid.mesh, c, Vec3::Z));
+        let across = |d: Vec3| {
+            let x = crossings(&solid.mesh, c, d);
+            let pos = x.iter().copied().filter(|s| *s > 0.0).fold(f32::MAX, f32::min);
+            let neg = x.iter().copied().filter(|s| *s < 0.0).fold(f32::MIN, f32::max);
+            (pos < f32::MAX && neg > f32::MIN).then_some(pos - neg)
+        };
+        for d in [Vec3::X, Vec3::Y] {
+            let w = across(d).expect("a bore wall");
+            assert!((w - 5.0).abs() < 0.8, "opening {w:.2} mm across (the scan's free radius is 2.5 mm)");
+        }
+        // Taking the mark back removes it (the card's Remove button).
+        app.remove_keep_open_site(0);
+        assert!(app.solid_keep.is_empty());
+    }
+
+    #[test]
+    fn kept_open_places_move_with_the_project_frame_and_come_back_on_undo() {
+        let mut app = app();
+        add_fixed_pass(&mut app, 1, plate_with_dark_hole(), Transform::default());
+        app.open_tool(Tool::MakeSolid);
+        app.settings.solid_keep_radius_mm = 2.0;
+        app.add_keep_open_site(Vec3::new(1.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0), Vec3::X);
+        assert_eq!(app.solid_keep.len(), 1);
+        let t = rt(glam::Quat::from_rotation_z(std::f32::consts::FRAC_PI_2), Vec3::new(10.0, 0.0, 0.0));
+        app.move_project_frame(t, "Move");
+        // The mark is in the project frame: it turns and moves with the passes and the mesh.
+        let site = app.solid_keep.first().expect("the mark moved with the frame");
+        assert!(Vec3::from_array(site.centre).distance(Vec3::new(10.0, 1.0, 0.0)) < 1e-3, "centre {:?}", site.centre);
+        assert!(Vec3::from_array(site.normal).distance(Vec3::new(0.0, 1.0, 0.0)) < 1e-3, "normal {:?}", site.normal);
+        assert_eq!(site.radius_mm, 2.0);
+        // The click targets were a copy of the old points: they were read again, at the new place.
+        assert!(app.solid_picking.is_some(), "Make Solid is still open and can be clicked");
+        // Undo puts the frame and the mark back together.
+        app.undo();
+        let site = app.solid_keep.first().expect("undo brings the mark back");
+        assert_eq!(site.centre, [1.0, 0.0, 0.0]);
+        assert_eq!(site.normal, [1.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn a_stale_kept_open_mark_reports_that_it_could_not_cut() {
+        let mut app = app();
+        add_fixed_pass(&mut app, 1, plate_with_dark_hole(), Transform::default());
+        app.settings.whole_scene = true;
+        app.settings.solid_cell_mm = 0.5;
+        // A mark left far from the part (an orientation after the mark was set): nothing cut.
+        app.solid_keep.push(crate::model::SolidKeepSite { centre: [50.0, 50.0, 50.0], normal: [0.0, 0.0, 1.0], radius_mm: 2.0 });
+        app.run_tool(Tool::MakeSolid);
+        finish_job(&mut app);
+        assert!(app.mesh.as_ref().is_some_and(|m| m.analysis.is_watertight), "{}", app.status);
+        assert!(app.status.contains("no place could be cut open"), "{}", app.status);
+        assert!(!app.status.contains("kept open"), "the status must not claim a cut: {}", app.status);
+    }
+
+    #[test]
+    fn a_click_on_solid_surface_marks_nothing_without_a_radius() {
+        let mut app = app();
+        add_fixed_pass(&mut app, 1, plate_with_dark_hole(), Transform::default());
+        app.open_tool(Tool::MakeSolid);
+        let points: Vec<(Vec3, Vec3)> = app.solid_picking.as_ref().expect("click targets").points.as_ref().clone();
+        let (plate, plate_n) = points.iter().copied().find(|(q, _)| q.z.abs() < 1e-4 && q.x.hypot(q.y) > 8.0).expect("a point on the plate");
+        // No radius set: the click would cut a silent 1 mm bore, so no place is marked.
+        app.settings.solid_keep_radius_mm = 0.0;
+        app.add_keep_open_site(plate, plate, plate_n);
+        assert!(app.solid_keep.is_empty(), "{:?} · {}", app.solid_keep, app.status);
+        assert!(app.status.contains("No hole found here"), "{}", app.status);
+        // A click into the scanned hole does mark it (the gap is wider than the point spacing).
+        let (rim, rim_n) = points.iter().copied().min_by(|a, b| a.0.length().total_cmp(&b.0.length())).expect("a rim point");
+        app.add_keep_open_site(Vec3::ZERO, rim, rim_n);
+        assert_eq!(app.solid_keep.len(), 1, "{}", app.status);
+        assert!((app.solid_keep[0].radius_mm - 2.5).abs() < 0.8, "estimated radius {}", app.solid_keep[0].radius_mm);
+        // With a radius set, a click on solid surface marks an opening of that radius.
+        app.settings.solid_keep_radius_mm = 2.0;
+        app.add_keep_open_site(plate, plate, plate_n);
+        assert_eq!(app.solid_keep.len(), 2);
+        assert_eq!(app.solid_keep[1].radius_mm, 2.0);
+    }
+
+    #[test]
+    fn marking_a_kept_open_place_is_an_unsaved_change() {
+        let mut app = app();
+        add_fixed_pass(&mut app, 1, plate_with_dark_hole(), Transform::default());
+        app.open_tool(Tool::MakeSolid);
+        app.settings.solid_keep_radius_mm = 2.0;
+        app.project.saved_generation = app.next_generation;
+        assert!(!app.dirty());
+        app.add_keep_open_site(Vec3::new(1.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0), Vec3::Z);
+        assert_eq!(app.solid_keep.len(), 1);
+        assert!(app.dirty(), "marking a place must ask to save on close");
+        app.project.saved_generation = app.next_generation;
+        assert!(!app.dirty());
+        app.remove_keep_open_site(0);
+        assert!(app.dirty(), "removing one must ask too");
+    }
+
+    #[test]
+    fn scaling_a_pass_clears_the_kept_open_places_and_undo_brings_them_back() {
+        let mut app = app();
+        add_fixed_pass(&mut app, 1, plate_with_dark_hole(), Transform::default());
+        app.solid_keep.push(crate::model::SolidKeepSite { centre: [1.0, 0.0, 0.0], normal: [0.0, 0.0, 1.0], radius_mm: 2.0 });
+        app.scale_pass(1, 1000.0);
+        assert!(app.solid_keep.is_empty(), "a scaled pass moves the marks off the solid");
+        assert!(app.status.contains("cleared 1 kept-open place"), "{}", app.status);
+        app.undo();
+        assert_eq!(app.solid_keep.len(), 1, "undo restores the marks with the points");
+    }
+
     fn mesh_job() -> JobResult {
         let mesh = Mesh::default();
         let analysis = Mesher::analyze(&mesh);
@@ -4174,6 +4595,83 @@ mod tests {
         assert_eq!(fill_holes_message(1, 0, 40, 1, false, true), "Filled 1 hole (+40 triangles) · 1 opening left, including the scan border");
         assert_eq!(fill_holes_message(5, 0, 40, 0, true, false), "Filled 5 holes (+40 triangles) · the mesh is watertight");
         assert_eq!(fill_holes_message(2, 1, 9, 4, false, false), "Filled 2 of 3 holes (+9 triangles) · 1 could not be patched · 4 openings left");
+    }
+
+    #[test]
+    fn fill_holes_closes_only_the_holes_chosen_in_the_view() {
+        let mut app = with_holes();
+        app.settings.fill_max_mm = 1000.0;
+        app.refresh_holes();
+        let h = app.holes.as_ref().expect("holes found");
+        assert_eq!(h.holes.len(), 3, "the border and two holes: {:?}", h.holes.iter().map(|h| h.perimeter_mm).collect::<Vec<_>>());
+        // All chosen at this size limit except the border.
+        assert_eq!(h.chosen(), vec![1, 2]);
+
+        // The user clicks hole 2 to keep it open: only hole 1 is applied.
+        app.toggle_hole(2);
+        assert_eq!(app.holes.as_ref().unwrap().chosen(), vec![1]);
+        app.run_tool(Tool::FillHoles);
+        finish_job(&mut app);
+        let mesh = app.mesh.as_ref().expect("still a mesh");
+        let left = scancraft_mesh::HoleFiller::find_holes(&mesh.mesh);
+        assert_eq!(left.len(), 2, "the border and the kept hole stay open: {:?}", left.iter().map(|h| h.perimeter_mm).collect::<Vec<_>>());
+        assert!(app.status.contains("Filled 1 hole") && app.status.contains("2 openings left"), "{}", app.status);
+        // The hole that was filled is closed: no loop near its centre remains.
+        assert!(left.iter().all(|h| Vec3::from_array(h.centroid).distance(Vec3::new(10.0, 20.0, 0.0)) > 7.0));
+        assert!(left.iter().any(|h| Vec3::from_array(h.centroid).distance(Vec3::new(30.0, 20.0, 0.0)) < 7.0));
+
+        // Undo brings the mesh and the holes back.
+        app.undo();
+        assert_eq!(scancraft_mesh::HoleFiller::find_holes(&app.mesh.as_ref().unwrap().mesh).len(), 3);
+    }
+
+    #[test]
+    fn keeping_every_hole_fills_nothing() {
+        let mut app = with_holes();
+        app.settings.fill_max_mm = 1000.0;
+        app.refresh_holes();
+        app.keep_all_holes();
+        assert_eq!(app.holes.as_ref().unwrap().split(), (0, 3));
+        let before = app.mesh.as_ref().unwrap().mesh.triangles.len();
+        let steps = app.history.timeline().len();
+        app.run_tool(Tool::FillHoles);
+        finish_job(&mut app);
+        assert_eq!(app.mesh.as_ref().unwrap().mesh.triangles.len(), before, "no triangles added");
+        assert!(app.status.contains("No hole is marked to fill"), "{}", app.status);
+        assert_eq!(app.history.timeline().len(), steps, "nothing to undo");
+    }
+
+    #[test]
+    fn the_size_limit_is_the_starting_choice_until_a_hole_is_picked() {
+        let mut app = with_holes();
+        app.settings.fill_max_mm = 60.0;
+        app.settings.fill_keep_largest = true;
+        app.refresh_holes();
+        assert_eq!(app.holes.as_ref().unwrap().chosen(), vec![1, 2], "both 5 mm holes fit, the border is kept");
+        // The slider moves: the starting choice follows it.
+        app.settings.fill_max_mm = 10.0;
+        app.refresh_holes();
+        assert_eq!(app.holes.as_ref().unwrap().chosen(), Vec::<usize>::new(), "nothing fits 10 mm");
+        // A hole picked by hand holds when the slider moves again.
+        app.toggle_hole(2);
+        app.settings.fill_max_mm = 1000.0;
+        app.refresh_holes();
+        assert_eq!(app.holes.as_ref().unwrap().chosen(), vec![2], "the hand pick stays");
+        // Fill all chooses the border too; Keep all clears the choice.
+        app.fill_all_holes();
+        assert_eq!(app.holes.as_ref().unwrap().chosen(), vec![0, 1, 2]);
+        app.keep_all_holes();
+        assert_eq!(app.holes.as_ref().unwrap().chosen(), Vec::<usize>::new());
+        // The outline is recoloured with the choice (a new layer each time the choice changes).
+        app.refresh_holes();
+        let first = app.holes.as_ref().unwrap().outline.as_ref().map(|(k, _)| *k);
+        app.refresh_holes();
+        let again = app.holes.as_ref().unwrap().outline.as_ref().map(|(k, _)| *k);
+        assert_eq!(first, again, "the outline is not rebuilt without a change");
+        app.toggle_hole(0);
+        app.refresh_holes();
+        let toggled = app.holes.as_ref().unwrap().outline.as_ref().map(|(k, _)| *k);
+        assert_ne!(first, toggled, "a picked hole recolours the outline");
     }
 
     #[test]
@@ -5133,7 +5631,7 @@ mod tests {
         app.passes[0].meta.alignment = AlignState::Unaligned;
         assert_eq!(app.solid_input().passes_info().0, Some(2));
         // The anchor must reach the library, not just `passes_info`.
-        let solid = make_solid(app.solid_input(), SolidJob::from_settings(&app.settings)).expect("Make Solid");
+        let solid = make_solid(app.solid_input(), SolidJob::from_settings(&app.settings, Vec::new())).expect("Make Solid");
         assert_eq!(solid.report.anchor_scan, Some(2), "the reference pass (pass 3, scan 2) anchors the offsets");
         // No reference pass set: the library picks the most trusted scan (the lowest id).
         for p in &mut app.passes {
@@ -5943,6 +6441,77 @@ mod tests {
     }
 
     #[test]
+    fn kept_open_places_survive_save_and_reopen() {
+        let dir = temp_dir("keep-open-save");
+        let mut app = app();
+        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+        app.solid_keep.push(crate::model::SolidKeepSite { centre: [1.5, 2.5, 3.5], normal: [0.0, 0.0, 1.0], radius_mm: 2.6 });
+        app.solid_keep.push(crate::model::SolidKeepSite { centre: [-4.0, 5.0, 6.0], normal: [1.0, 0.0, 0.0], radius_mm: 1.2 });
+        let project = dir.join("project");
+        app.save_project(project.clone());
+        finish_job(&mut app);
+        release(&mut app);
+        let mut reopened = self::app();
+        reopened.open_project(project.clone());
+        finish_job(&mut reopened);
+        assert_eq!(reopened.solid_keep.len(), 2, "{}", reopened.status);
+        assert_eq!(reopened.solid_keep, app.solid_keep);
+        // They belong to their tab.
+        reopened.new_tab();
+        assert!(reopened.solid_keep.is_empty(), "a new tab starts without them");
+        reopened.switch_tab(0);
+        assert_eq!(reopened.solid_keep.len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn swapping_tabs_rebuilds_the_make_solid_click_targets() {
+        let mut app = app();
+        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+        app.open_tool(Tool::MakeSolid);
+        let first = app.solid_picking.as_ref().expect("click targets").points[0].0;
+        // Another project in a new tab, with Make Solid open there too.
+        app.new_tab();
+        add_fixed_pass(&mut app, 1, plate_with_dark_hole(), Transform::default());
+        app.open_tool(Tool::MakeSolid);
+        let second = app.solid_picking.as_ref().expect("click targets").points[0].0;
+        assert!(first.distance(second) > 1.0, "the targets are this tab's points, not the other tab's");
+        // Back to the first tab: its own points again, not the second tab's copy.
+        app.switch_tab(0);
+        let back = app.solid_picking.as_ref().expect("Make Solid is still open in this tab").points[0].0;
+        assert!(back.distance(first) < 1e-3, "the click targets belong to the tab's own project");
+    }
+
+    #[test]
+    fn a_project_saved_before_kept_open_places_opens_with_none() {
+        // The settings section of an older project has no `solid_keep_open`: read as none.
+        let dir = temp_dir("keep-open-legacy");
+        let mut app = app();
+        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+        app.solid_keep.push(crate::model::SolidKeepSite { centre: [1.5, 2.5, 3.5], normal: [0.0, 0.0, 1.0], radius_mm: 2.6 });
+        let project = dir.join("project");
+        app.save_project(project.clone());
+        finish_job(&mut app);
+        release(&mut app);
+        // Remove the field from the saved project file, as an older version wrote it.
+        let file = scancraft_io::project::locate(&project).expect("saved").file;
+        let text = std::fs::read_to_string(&file).expect("project file");
+        let mut json: serde_json::Value = serde_json::from_str(&text).expect("json");
+        if let Some(p) = json.get_mut("settings").and_then(|s| s.get_mut("processing")).and_then(|p| p.as_object_mut()) {
+            p.remove("solid_keep_open");
+        } else if let Some(p) = json.get_mut("processing").and_then(|p| p.as_object_mut()) {
+            p.remove("solid_keep_open");
+        }
+
+        std::fs::write(&file, serde_json::to_string(&json).expect("json")).expect("write");
+        let mut reopened = self::app();
+        reopened.open_project(project);
+        finish_job(&mut reopened);
+        assert!(reopened.solid_keep.is_empty(), "older projects read as no kept-open places");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_doubtful_placement_survives_save_and_reopen() {
         let dir = temp_dir("placement-doubt");
         let (mut app, _) = app_with_placements();
@@ -6303,8 +6872,32 @@ mod tests {
         }
         let peak_after_align = peak_working_set_mb();
 
+        // Places the user marked to keep open in the Make Solid card, e.g.
+        // `SCANCRAFT_KEEP_OPEN=39.5,29.7,521.4[,radius];...` (project frame): the sheet normal
+        // and (without a radius) the free radius of the scanned gap round each are taken as the
+        // card's click does.
+        let mut keep = Vec::new();
+        if let Ok(spec) = std::env::var("SCANCRAFT_KEEP_OPEN") {
+            app.start_solid_picking();
+            let cloud = app.solid_picking.as_ref().map(|p| (*p.points).clone()).unwrap_or_default();
+            for e in spec.split(';').filter(|s| !s.trim().is_empty()) {
+                let v: Vec<f32> = e.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+                if v.len() < 3 {
+                    continue;
+                }
+                let c = Vec3::new(v[0], v[1], v[2]);
+                match scancraft_mesh::solid::keep_open_site(&cloud, c, v.get(3).copied().unwrap_or(0.0)) {
+                    Some(site) => {
+                        eprintln!("keep open: centre {:?} normal {:?} radius {:.2} mm", site.centre, site.normal, site.radius_mm);
+                        app.solid_keep.push(crate::model::SolidKeepSite { centre: site.centre.to_array(), normal: site.normal.to_array(), radius_mm: site.radius_mm });
+                        keep.push(site);
+                    }
+                    None => eprintln!("keep open: no points within 6 mm of {c:?}"),
+                }
+            }
+        }
         // Make Solid with the default settings: the tool's own job, run here so its report is kept.
-        let job = SolidJob::from_settings(&app.settings);
+        let job = SolidJob::from_settings(&app.settings, keep);
         let input = app.solid_input();
         let (anchor_scan, solid_names) = input.passes_info();
         let t = Instant::now();
