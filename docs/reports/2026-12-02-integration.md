@@ -1,0 +1,149 @@
+# Integration of the six branches of 2026-12-01/02 (chain integration-1202)
+
+Branch `agent/j-20261202-073552-6919`, started from `dev` (`e4224aa`). Six branches merged in
+this order with `git merge --no-ff` (each message `Merge <branch> into dev`):
+
+| # | branch | merge commit | what it brings |
+| --- | --- | --- | --- |
+| 1 | `agent/j-20261201-213907-fcec` | `604f03b` | Plane Cut isolation keeps the whole part (contains `agent/table-isolate`); fragment joins gated at the link |
+| 2 | `agent/j-20261201-213902-d347` | `7934070` | Align All: seeded reverse ICP confirmation; deterministic `VoxelFilter`; Plane Cut grid height from the scoped passes |
+| 3 | `agent/j-20261201-202340-fdbd` | `551f8ae` | ui-round-2: Save Project modal, slider tests, UI cleanup, history keeps the view |
+| 4 | `agent/j-20261201-202345-d7f6` | `bd615b5` | ai-entry: AI pill removed, AI Segment always offered, model explanation, installer task |
+| 5 | `agent/j-20261201-202350-71ca` | `75ffc71` | hole-select: choose holes in Fill Holes, keep-open sites in Make Solid |
+| 6 | `agent/j-20261201-213912-7001` | `c8fd673` | rim-slits: cut-and-cap handle surgery in Make Solid, off by default |
+
+## Conflicts and how they were resolved
+
+### 4. `agent/j-20261201-202345-d7f6` (ai-entry) — `apps/scancraft/src/app.rs`
+
+Both sides append tests at the end of `app::tests`:
+
+- HEAD (ui-round-2): `the_save_project_form_is_a_modal_and_escape_cancels_it`,
+  `a_timeline_jump_restores_the_view_stored_with_that_step`,
+  `the_camera_inset_button_is_disabled_until_a_scanner_is_connected`,
+  `an_align_all_pass_placed_through_a_composed_pair_says_it_is_composed`,
+  `a_short_tool_card_keeps_its_height_and_a_long_one_scrolls_in_the_window`.
+- ai-entry: `every_app_bar_element_takes_the_click_where_it_is_drawn`,
+  `the_clean_ribbon_offers_the_ai_models_and_the_button_opens_the_install_card`,
+  `the_ai_segment_card_says_what_the_models_are_for_and_offers_installing_them`,
+  `the_scan_stages_live_ai_mask_offers_installing_the_models` and the three installer-request
+  tests (plus the `ai_not_installed`, `stub_ai_download`, `ai_ready` helpers).
+
+The two conflicts cut through test bodies, because both sides' last tests continue into the same
+shared lines (`let mut texts = Vec::new(); …`). Resolution: every test of both sides kept, in
+order, each with its own text collection; no test body or assertion dropped. Checked by
+comparing the function lists of the merged file with both parents
+(`comm`) — the only name present on the branch but not merged is
+`a_timeline_jump_frames_what_is_visible_there`, which ui-round-2 renamed on purpose (its
+report, §4) and which the hole-select branch did not touch. The five affected tests (save modal,
+AI card, app-bar click, composed pair, card height) pass after the merge.
+
+`apps/scancraft/src/ui_shell.rs` and `ui-wording.md` auto-merged; the hunks are disjoint (side
+A: `tab_width`, Camera Inset button, AI ribbon button; side B: app-bar layout, `ribbon_groups`
+visibility). The app-bar rework (ai-entry) keeps ui-round-2's `tab_width` and passes
+`pill.rect.left() - 12.0` as the tab strip's right edge.
+
+### 5. `agent/j-20261201-202350-71ca` (hole-select) — `docs/architecture/ui-wording.md`
+
+Only conflict: both branches appended bullets to the same list (ai-entry: how the AI models are
+explained; hole-select: Fill Holes hole names and Make Solid's "N places kept open"). Resolution:
+kept both lists in full.
+
+The code files auto-merged: `app.rs` (both append tests; function lists compared with both
+parents, nothing dropped), `model.rs` (`HolePreview` selection vs the history camera),
+`ui_panels.rs` (ui-round-2's Save-Project early return and card sizing vs the Fill Holes card and
+Keep open rows), `dev.rs`, `app_project.rs`, `app_tabs.rs`, `ui_viewport.rs` (new
+`fill_hole_picks`) — all disjoint hunks; `cargo check --workspace --all-targets` clean.
+
+### 6. `agent/j-20261201-213912-7001` (rim-slits) — `crates/scancraft-mesh/examples/solid_ply.rs`
+
+Two conflicts, both the two branches extending the same line ranges of the example:
+
+- the doc comment listing environment variables: HEAD's `KEEP_OPEN` line vs rim-slits' `SURGERY`
+  lines; result: one list carrying both (`KEEP_OPEN` … and `SURGERY=1` with its tuning names);
+- the `use scancraft_mesh::solid::{…}` import: HEAD added `keep_open_site`, rim-slits added
+  `SurgeryConfig`; result: both names imported.
+
+`src/solid.rs` auto-merged: `SolidConfig` gains `keep_open` (hole-select) and
+`surgery: Option<SurgeryConfig>` (rim-slits, `None` by default), `SolidReport` gains the
+keep-open counters and the surgery report; `build_solid` does the keep-open fill skip and χ cut
+before extraction (hole-select) and the surgery after `collapse_short_edges`, with the `extract`
+lap closed before it (rim-slits). The two act at different stages and share no data; with no
+kept-open sites and `surgery = None` the solid is the one `dev` builds.
+
+## Integration commits
+
+No `integration: …` commit was needed: every combination compiled and the merged test suites
+passed as merged (the conflict resolutions above are part of their merge commits).
+
+## Verification
+
+- `cargo check --release --workspace --all-targets -j3` after every merge: clean.
+- `cargo test --release --workspace -j3`: 846 passed, 0 failed, 22 ignored, no compiler
+  warnings (log kept outside the repo).
+- `real_data` (4 tests, `SCANCRAFT_ALIGN_DATA=$HOME/testdata/revo-shell-v1/list.txt`,
+  `--ignored --test-threads=1`): 4 passed, 0 failed (438 s).
+- Evaluation: see the table below.
+
+### Evaluation (`tools/eval/run.sh --full --real`, `--jobs auto`)
+
+Two full passes, one after the other into the same `CARGO_TARGET_DIR` (`$HOME/target`), scenes
+generated once (`$HOME/synth`):
+
+| run | commit | folder | wall |
+| --- | --- | --- | --- |
+| base `dev` | `e4224aa` (worktree `/home/agent/eval-dev`) | `$HOME/eval/dev` | 809 s |
+| integration | `c8fd673` (this branch) | `$HOME/eval/integ` | 1045 s |
+
+The integration run says `dirty=true` in `commit.txt`; the only untracked file was this report
+(`docs/reports/2026-12-02-integration.md`), which no code reads. The build log
+(`$HOME/eval/integ/build.txt`) shows `scancraft-*` compiled from `/home/agent/workspace/repo` at
+`c8fd673`; the dev run's from `/home/agent/eval-dev`.
+
+```
+tools/eval/compare.py $HOME/eval/dev $HOME/eval/integ
+→ No compared number differs (2459 numbers compared; 14 timing/memory values are not compared).
+```
+
+**Every compared number is equal**, including all 34 synthetic scenes, 47 Plane Cut passes,
+43 isolation passes and the real scans. The raw tool outputs agree too (only timings differ).
+
+**Attribution** — the changed code paths are not exercised by these inputs, which the branches'
+own reports already measured:
+
+| branch | why no eval number moves |
+| --- | --- |
+| table-isolate (merge 1) | its report §"Whole evaluation" shows the same all-equal compare against its base `0290e05`; the join rule only changes fragments at the cut band, of which the synthetic scenes have none. Real scans by `synth_plane_cut --real` are identical on `dev` and this branch (S1 291 857 kept / 99.7 %, S2 185 472 / 184 625 = 100.0 %, S3 335 152 / 335 140 = 99.9 %), measured here on both commits. |
+| align-consistency (merge 2) | the app's real path places all three passes with the same edges in both runs (`S1→S2` composed via `[1, 3, 2]`, `S1→S3`, `S2→S3` placed, Good); its new reverse-ICP confirmation only fires where the unseeded reverse search fails, which these inputs do not hit. The behaviour is live in the combination: `align_consistency --pair 3c S3 S1` on this branch accepts with `consistency reverse ICP` (reverse check 0.34° / 2.07 mm, best pose 0.089° / 0.647 mm from truth) — the case `dev` rejects. |
+| ui-round-2 / ai-entry / hole-select (merges 3-5) | app UI only; the eval drives the pipeline, and the project's saved settings are unchanged (no kept-open sites). |
+| rim-slits (merge 6) | `SolidConfig::surgery` is `None` by default; Make Solid output is the same in both runs: genus 10, 1 component, 2 623 838 triangles, wall 3.018 mm, 0 folded edges (before 122), watertight after repair. |
+
+So the integration does not change any measured result on the published inputs; the branch
+behaviour lives in paths the evaluation does not reach (and in the new unit tests).
+
+## Open points
+
+- The evaluation has no input that exercises the Plane Cut fragment join or the reverse-ICP
+  confirmation (see the attribution table); a `synth_plane_cut` scene with floating clutter at
+  the cut band, and a real case where the unseeded reverse search fails (the align-consistency
+  report's 3c/5a), would make future changes to those paths visible in the chain's numbers.
+- Nothing here was looked at in a window (no display in the sandbox): the UI merges (Save modal,
+  AI card, Fill Holes / Keep open picking, app bar) are covered only by the headless app tests.
+- The rim-slits surgery and the hole-select kept-open sites are both off/empty in the app's
+  default path; their combination (surgery after a kept-open cut) is covered only by the mesh
+  crate's unit tests, not end to end.
+
+## How to rerun
+
+```bash
+git checkout agent/j-20261202-073552-6919
+cargo test --release --workspace -j3
+SCANCRAFT_ALIGN_DATA=$HOME/testdata/revo-shell-v1/list.txt \
+  cargo test -p scancraft-align --release --test real_data -- --ignored --test-threads=1
+
+bash tools/testdata/fetch.sh --dest $HOME/testdata
+tools/eval/run.sh --out $HOME/eval/integ --full --real
+git worktree add ../eval-dev e4224aa
+( cd ../eval-dev && tools/eval/run.sh --out $HOME/eval/dev --full --real )
+tools/eval/compare.py $HOME/eval/dev $HOME/eval/integ
+```
