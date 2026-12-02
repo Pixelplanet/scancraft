@@ -215,8 +215,9 @@ Details:
 
 Tests: `cargo test --release -p scancraft-synth --lib` — 34 passed, 0 failed, 2 ignored (the two
 new tests are among the 34); the rebuilt `synth_align_consistency` (3 of 3) and `synth_isolation`;
-and the ignored real-data runs above. The full workspace test run is at the end of this run's
-result.
+and the ignored real-data runs above. The full workspace run (`cargo test --release --workspace
+-j6`) passed: **898 passed, 0 failed, 23 ignored** (run 1: 896; the two new tests are included),
+exit 0, no compiler warnings.
 
 ## How to rerun
 
