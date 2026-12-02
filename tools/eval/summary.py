@@ -114,19 +114,19 @@ def plane_cut_section(d):
         # (`clutter_pieces`: kept pieces that are mostly table or clutter). The margin's name is
         # its value, so a run with other margins shows up as new keys.
         margins = {}
-        for a in after:
-            o = a.get("outcome") or {}
-            margins["%g" % (a.get("margin_mm") or 0)] = {
-                "part_kept": o.get("part_kept"),
-                "part_above_margin": o.get("part_above_margin"),
-                "part_total": o.get("part_total"),
-                "table_kept": o.get("table_kept"),
-                "clutter_pieces": o.get("clutter_pieces"),
-                "pieces": o.get("pieces"),
-                "choice": o.get("choice"),
-                "source": a.get("source"),
-                "fit_offset_mm": num(a.get("fit_offset_mm")),
-                "fit_angle_deg": num(a.get("fit_angle_deg")),
+        for entry in after:
+            om = entry.get("outcome") or {}
+            margins["%g" % (entry.get("margin_mm") or 0)] = {
+                "part_kept": om.get("part_kept"),
+                "part_above_margin": om.get("part_above_margin"),
+                "part_total": om.get("part_total"),
+                "table_kept": om.get("table_kept"),
+                "clutter_pieces": om.get("clutter_pieces"),
+                "pieces": om.get("pieces"),
+                "choice": om.get("choice"),
+                "source": entry.get("source"),
+                "fit_offset_mm": num(entry.get("fit_offset_mm")),
+                "fit_angle_deg": num(entry.get("fit_angle_deg")),
             }
         passes[key] = {
             "margins": margins,
