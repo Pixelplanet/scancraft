@@ -61,8 +61,8 @@ What the app does with an imported file (`apps/scancraft/src/imports.rs`, `scanc
 1. Reads the points and keeps normals from the file; without normals it takes them from the mesh
    faces, else estimates them from the neighbourhood. Normals drive meshing, so a file with
    correct per-point normals is the best export.
-2. Treats units as **millimetres**. If the whole cloud is smaller than 3 units it warns that the
-   file is probably in metres (it does not move the points).
+2. Treats units as **millimetres**. If the whole cloud is smaller than 2 units across it warns
+   that the file is probably in metres (it does not move the points).
 3. Runs the object isolation on the imported cloud as it would for a captured pass, so floor and
    clutter can be removed with the Clean tools.
 4. Reads `marker_framework.mkf` from the same folder, if present, as the pass's marker map
@@ -539,7 +539,8 @@ deliberately skipped), and a recorded pass replays.
 1. Register the driver in `apps/scancraft/src/app.rs` (one line plus the `use`).
 2. Build the app and start it. Connect stage: your scanner appears; connect over each transport.
 3. Scan a **static** object: preview aims, Start begins frames, tracking reports a stable pose,
-   Stop ends the capture and the pass keeps its points. Check Settings → capture issues, if any.
+   Stop ends the capture and the pass keeps its points. The pass's capture record shows whether
+   frames were tracked or dropped.
 4. Scan a **moving** scanner (handheld) around a matte object at the recommended distance: the
    tracker follows, fusion does not smear, loss is reported and re-locking works.
 5. Clean / Align / Mesh / Export: import a second scan, align, and make a mesh. If any of these
@@ -731,7 +732,7 @@ reviewer reads.
 | `crates/scancraft-driver/src/mock.rs` | a full fake device, including recording and turntable scenes |
 | `crates/scancraft-driver/src/conformance.rs` | the kit |
 | `crates/scancraft-driver-template/` | the commented fake to copy |
-| `crates/scancraft-driver-revopoint/` | the POP 4 driver (worked example; its README/notes explain each layer) |
+| `crates/scancraft-driver-revopoint/` | the POP 4 driver (worked example; its source comments and `docs/protocol/` explain each layer) |
 | `crates/scancraft-core/src/frame.rs` | frame types and back-projection |
 | `crates/scancraft-pipeline/src/lib.rs` | mode → depth source / pose estimator |
 | `apps/scancraft/src/app.rs` | registration and the device/scan flow |

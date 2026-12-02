@@ -46,10 +46,12 @@ Checks, in report order:
 ### How the kit was validated (a broken fake per check)
 
 `conformance::tests` wraps `MockDevice` in `FlawedDevice` with one defect per variant and asserts
-the named check fails. All 13 tests pass; the last row is the clean-up test.
+the named check fails. A `FailingDriver` covers `connect`. All 14 tests pass; the last row is the
+clean-up test.
 
 | Flaw | Check that must fail | Test |
 | --- | --- | --- |
+| `connect` returns an error | `connect` (and nothing after it) | `a_failing_connect_is_reported` |
 | empty `model` | `device_info` | `an_empty_model_is_caught` |
 | no declared transports | `capabilities` | `a_missing_transport_is_caught` |
 | advertises VCSEL `Available`, simulator refuses it | `declared_modes` | `a_mode_declared_available_that_does_not_start_is_caught` |
@@ -78,8 +80,8 @@ Conformance of Virtual Pro 3D: 11 passed, 0 failed, 0 skipped
 
 Measured on `e219c65`, Linux, release:
 
-- `cargo test --release -p scancraft-driver -p scancraft-driver-template`: **30 passed, 0 failed,
-  0 ignored** (27 driver incl. 13 conformance + 1 registry, 3 template) plus 1 doc test.
+- `cargo test --release -p scancraft-driver -p scancraft-driver-template`: **31 passed, 0 failed,
+  0 ignored** (28 driver incl. 14 conformance + 1 registry, 3 template) plus 1 doc test.
 - `cargo run --release -p scancraft-driver --example conformance`: 11/11 pass, no skips.
 - `cargo check --all-targets` for both crates: no warnings.
 

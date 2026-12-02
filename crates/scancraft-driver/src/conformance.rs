@@ -1215,7 +1215,7 @@ mod tests {
     use super::*;
     use crate::mock::{MockDevice, MockDriver};
     use crate::recording::{RecordingInfo, RecordingTarget};
-    use crate::types::DriverError;
+    use crate::types::{DiscoveredDevice, DriverError};
     use async_trait::async_trait;
     use scancraft_core::ImuSample;
     use std::sync::atomic::AtomicBool;
@@ -1256,6 +1256,35 @@ mod tests {
         for check in &report.checks {
             assert_ne!(check.outcome, CheckOutcome::Skipped, "{}: {}", check.name, check.detail);
         }
+    }
+
+    /// A driver whose `connect` fails: the kit reports it and stops there.
+    struct FailingDriver;
+
+    #[async_trait]
+    impl ScannerDriver for FailingDriver {
+        fn id(&self) -> &'static str {
+            "failing"
+        }
+
+        fn name(&self) -> &'static str {
+            "Failing test driver"
+        }
+
+        async fn discover(&self) -> Result<Vec<DiscoveredDevice>, DriverError> {
+            Ok(Vec::new())
+        }
+
+        async fn connect(&self, _transport: &DeviceTransport) -> Result<Box<dyn ScannerDevice>, DriverError> {
+            Err(DriverError::ConnectionFailed("nothing at that address".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failing_connect_is_reported() {
+        let report = connect_and_run(&FailingDriver, &virtual_transport(), &fast_options()).await;
+        assert_eq!(outcome(&report, "connect").outcome, CheckOutcome::Fail, "{report}");
+        assert_eq!(report.checks.len(), 1, "nothing can be checked after a failed connect:\n{report}");
     }
 
     #[tokio::test]
