@@ -571,14 +571,13 @@ mod tests {
     #[test]
     fn a_rim_only_overlap_is_placed_when_only_one_unseeded_search_finds_the_pose() {
         let (a, b, truth) = rim_only_passes();
-        // The premise: the other direction's feature runs are lost. A future search may get
-        // luckier; that is no failure of this feature, so the test then skips instead of failing.
+        // The premise: the other direction's feature runs are lost, so that only the seeded
+        // reverse ICP can confirm the pose. The scene is synthetic with fixed seeds, so this is
+        // deterministic: assert it rather than skip, so a change that stops the feature from
+        // being exercised cannot pass silently.
         let both = align_robust(&a, &b, &RobustConfig::default()).expect("aligned");
         let agree = both.agreement.expect("the other direction produced runs");
-        if agree.rotation_deg <= 90.0 {
-            eprintln!("premise not met (the unseeded reverse runs are not lost, {agree:?}); skipping");
-            return;
-        }
+        assert!(agree.rotation_deg > 90.0, "premise: the unseeded reverse runs are lost, got {agree:?}");
         assert_eq!(both.best.verdict(), Verdict::Good, "{:?}", both.best.alignment.quality);
         // Align All keeps that edge and places the pass (before the fix the edge was rejected as
         // inconsistent and the pass stayed unplaced).
@@ -626,10 +625,9 @@ mod tests {
     fn a_seeded_reverse_icp_does_not_confirm_without_the_rival_check() {
         let (a, b, _) = rim_only_passes();
         let with_check = align_robust(&a, &b, &RobustConfig::default()).expect("aligned");
-        if with_check.consistency != Consistency::ReverseIcp {
-            eprintln!("premise not met (the same pair is {:?}); skipping", with_check.consistency);
-            return;
-        }
+        // Deterministic scene: a change that stops this pair being ReverseIcp must fail here, not
+        // silently skip the check.
+        assert_eq!(with_check.consistency, Consistency::ReverseIcp, "premise: the pair is confirmed by the seeded check, {:?}", with_check.agreement);
         let config = RobustConfig { symmetry: false, ..RobustConfig::default() };
         let both = align_robust(&a, &b, &config).expect("aligned");
         assert_eq!(both.best.verdict(), Verdict::Good, "{:?}", both.best.alignment.quality);
