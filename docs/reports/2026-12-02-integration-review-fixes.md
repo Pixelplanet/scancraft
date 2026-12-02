@@ -199,8 +199,9 @@ its top. App test:
 - `cargo test --release -p scancraft-fusion -p scancraft -j3`: passed — fusion 56, app 286 + 1
   pipeline test, 6 ignored, 0 failed.
 - `synth_plane_cut` on all 30 synthetic scenes: `16 of 16 passes pass`; no pass reports "safety net
-  fires"; after removing the new "deletes …" measurement columns from both files, `results.txt`
-  is identical to the run before the net (47 After lines at 0.5 mm, and all margins).
+  fires"; after dropping the new "deletes: …" header line and the per-pass "deletes …" columns,
+  `results.txt` is identical to the run before the net (47 After lines at 0.5 mm, and all
+  margins); the real-scan text differs only in timings.
 - `synth_plane_cut --real`: unchanged — S1 291 857 (grid), S2 185 472 (table, 448 336 inliers,
   0.255 mm RMS, 71.6 % deleted / 0.0 % deep), S3 335 152 (table, 242 232 inliers, 0.116 mm RMS,
   41.1 % / 0.0 %).
