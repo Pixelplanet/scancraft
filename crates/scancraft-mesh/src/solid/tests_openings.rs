@@ -535,8 +535,25 @@ fn the_handle_surgery_leaves_a_kept_open_bore_alone() {
     let mut tris: Vec<[u32; 3]> = res.mesh.triangles.iter().map(|tr| tr.indices).collect();
     let measured: Vec<Vec3> = pts.iter().filter(|p| p.normal.z.abs() > 0.5).map(|p| p.position).collect();
     let before = super::topo::analyze(&pos, &tris).genus_total();
-    let rep = surgery::reduce_genus(&mut pos, &mut tris, &measured, &[], 0.0, &surgery);
+    let rep = surgery::reduce_genus(&mut pos, &mut tris, &measured, &[], 0.0, 0.0, &surgery);
     let after = super::topo::analyze(&pos, &tris).genus_total();
     eprintln!("same bore without the mark: genus {before} -> {after}, kept {}", rep.kept);
     assert!(rep.kept > 0 && after < before, "the surgery did not close the invented bore even unguarded: {rep:?}");
+}
+
+#[test]
+fn a_kept_site_is_reached_within_the_margin_it_is_given() {
+    // The surgery skips a cut whose ball reaches a kept site's cylinder (radius 1 here) plus the
+    // margin it is given: one coarse cell (1.5 mm) at big cells, the 0.5 mm floor otherwise. The
+    // cut is 3.5 mm, so its centre reaches 5.0 mm with the floor and 6.0 mm with a cell.
+    let site = KeepOpenSite { centre: Vec3::ZERO, normal: Vec3::Z, radius_mm: 1.0 };
+    let c = |d: f32| Vec3::new(d, 0.0, 0.0);
+    assert!(site.cut_reaches(c(5.0), 3.5, 2.0, holes::KEEP_OPEN_MARGIN_MM));
+    assert!(!site.cut_reaches(c(5.1), 3.5, 2.0, holes::KEEP_OPEN_MARGIN_MM));
+    assert!(site.cut_reaches(c(5.1), 3.5, 2.0, 1.5));
+    assert!(!site.cut_reaches(c(6.1), 3.5, 2.0, 1.5));
+    // Along the axis too: the bore's ends can lie a cell past the nominal half-length.
+    let axial = |d: f32| Vec3::new(0.0, 0.0, 2.0 + d);
+    assert!(!site.cut_reaches(axial(4.1), 3.5, 2.0, holes::KEEP_OPEN_MARGIN_MM));
+    assert!(site.cut_reaches(axial(4.1), 3.5, 2.0, 1.5));
 }

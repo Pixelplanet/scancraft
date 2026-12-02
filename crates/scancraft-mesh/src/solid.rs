@@ -978,6 +978,14 @@ fn dump_solid_input(dir: &std::path::Path, input: &[SolidPoint], markers: &[Mark
     Ok(())
 }
 
+/// The margin the handle surgery keeps round a place marked to stay open. The kept-open cut
+/// zeroes grid nodes inside the nominal cylinder and the surface crosses between them, so the
+/// extracted bore can lie about one band cell outside it; at least
+/// [`holes::KEEP_OPEN_MARGIN_MM`].
+fn keep_open_margin(cell_mm: f32) -> f32 {
+    holes::KEEP_OPEN_MARGIN_MM.max(cell_mm)
+}
+
 /// Builds the solid. `markers`: known marker sites (may be empty).
 pub fn build_solid(input: &[SolidPoint], markers: &[Marker], cfg: &SolidConfig) -> Solid {
     if let Some(dir) = std::env::var_os("SCANCRAFT_SOLID_DUMP") {
@@ -1115,6 +1123,7 @@ pub fn build_solid(input: &[SolidPoint], markers: &[Marker], cfg: &SolidConfig) 
     };
     let mut sol = poisson::solve(&pts, &conf, &class, &pp);
     drop(class);
+    let keep_cell_mm = sol.grid.h;
     if !cfg.keep_open.is_empty() {
         // Keep the user's marked openings through the wall: without bore-wall points the solve
         // closes them, so they are cut back out of the indicator (the extraction makes the bore
@@ -1169,7 +1178,8 @@ pub fn build_solid(input: &[SolidPoint], markers: &[Marker], cfg: &SolidConfig) 
     if let Some(sc) = &cfg.surgery {
         let measured: Vec<Vec3> = pts.iter().filter(|p| p.kind == PointKind::Measured).map(|p| p.p).collect();
         let keep_half_len = cfg.wall_mm.unwrap_or(rep.wall_median_mm).max(0.5) + holes::KEEP_OPEN_REACH_MM;
-        rep.surgery = surgery::reduce_genus(&mut pos, &mut tris, &measured, &cfg.keep_open, keep_half_len, sc);
+        let keep_margin = keep_open_margin(keep_cell_mm);
+        rep.surgery = surgery::reduce_genus(&mut pos, &mut tris, &measured, &cfg.keep_open, keep_half_len, keep_margin, sc);
         lap(&mut rep, "surgery");
     }
 

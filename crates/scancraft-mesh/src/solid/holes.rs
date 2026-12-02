@@ -129,7 +129,9 @@ impl KeepOpenSite {
 /// goes through the wall.
 pub(crate) const KEEP_OPEN_REACH_MM: f32 = 1.5;
 
-/// A cut this close (mm) to a kept site's cylinder counts as cutting the site.
+/// A cut this close (mm) to a kept site's cylinder counts as cutting the site: the floor of the
+/// margin the handle surgery uses. It grows to one band cell at coarse cells, because the
+/// extraction can put the bore's surface that far outside the nominal cylinder the cut zeroes.
 pub(crate) const KEEP_OPEN_MARGIN_MM: f32 = 0.5;
 
 /// Whether `p` lies in the cylinder a kept site cuts: within `radius_mm + margin` of its axis and

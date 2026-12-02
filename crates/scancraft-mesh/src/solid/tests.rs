@@ -2103,3 +2103,12 @@ fn solid_input_dump_keeps_scan_ids_and_scanless_markers() {
     assert!(dump_solid_input(&blocker.join("dump"), &input, &markers).is_err());
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn the_surgery_keeps_at_least_one_cell_round_a_kept_site() {
+    // The extracted bore can lie about one band cell outside the nominal cylinder the kept-open
+    // cut zeroes, so the surgery's keep-out margin grows with the Make Solid cell (up to 1.5 mm
+    // on the card) and never falls below the 0.5 mm floor.
+    assert_eq!(keep_open_margin(0.4), holes::KEEP_OPEN_MARGIN_MM);
+    assert_eq!(keep_open_margin(1.5), 1.5);
+}
