@@ -18,7 +18,10 @@
 //! * `CELL` (mm, 0.4), `BAND` (mm, 3), `SCREEN` (0.3), `CONF_MEASURED` (1), `CONF_SHARP` (3), `SMOOTH_SHARP` (1),
 //!   `SMOOTH_MEASURED` (2), `SMOOTH_SOFT` (3), `SMOOTH_COMPLETED` (4), `REFINE` (mm, 0.8, 0 = off), `CUT_R` (6.5), `WALL` (measured), `OFFSURF`
 //!   (0.15 mm, 0 = off), `DETECT` (1), `COMPLETION` (1), `GHOST` (1), `HOLES` (1), `BRIDGE` (span mm, 40, 0 = off), `FAIR` (1), `FAIR_RMS` (mm, 0.1), `REORIENT_DEG` (10: a listed marker normal more than this off the data takes the data's direction, 180 = sign only),
-//!   `REPAIR` (rounds, 4), `KEEP_OPEN` (`x,y,z[,radius]`, several with `;`: places to keep open).
+//!   `REPAIR` (rounds, 4), `KEEP_OPEN` (`x,y,z[,radius]`, several with `;`: places to keep open) and
+//!   `SURGERY=1` (remove small handles by cut-and-cap, `SolidConfig::surgery`;
+//!   `SURGERY_PATCH`, `SURGERY_STRIDE`, `SURGERY_SHARE`, `SURGERY_MEASURED`, `SURGERY_ATTEMPTS`,
+//!   `SURGERY_ROUNDS`, `SURGERY_RADII=x,y,...` tune it).
 //! * `SAMPLES=1` writes samples.ply (solve input coloured by kind), `DUMP_INSIDE=1` writes
 //!   inside_nodes.bin, `DECIMATE=ratio` decimates the result, `DISPLAY=ratio` writes a decimated
 //!   copy solid_display.ply for viewers.
@@ -28,7 +31,7 @@
 
 use glam::Vec3;
 use scancraft_core::Mesh;
-use scancraft_mesh::solid::{build_solid, keep_open_site, Marker, MarkerSource, PointKind, Sample, SolidConfig, SolidPoint};
+use scancraft_mesh::solid::{build_solid, keep_open_site, Marker, MarkerSource, PointKind, Sample, SolidConfig, SolidPoint, SurgeryConfig};
 use scancraft_mesh::{MeshDecimator, Mesher};
 use std::io::{BufWriter, Read, Write};
 use std::time::Instant;
@@ -309,6 +312,22 @@ fn main() {
     set(&mut cfg.smooth_soft, "SMOOTH_SOFT");
     seti(&mut cfg.smooth_completed, "SMOOTH_COMPLETED");
     seti(&mut cfg.repair_rounds, "REPAIR");
+    seti(&mut cfg.smooth_surface, "SMOOTH_SURFACE");
+    set(&mut cfg.project_detail, "PROJECT_DETAIL");
+    set(&mut cfg.project_max_mm, "PROJECT_MAX");
+    if env_b("SURGERY", false) {
+        let mut sc = SurgeryConfig::default();
+        set(&mut sc.patch_radius_mm, "SURGERY_PATCH");
+        set(&mut sc.max_measured_share, "SURGERY_SHARE");
+        set(&mut sc.measured_mm, "SURGERY_MEASURED");
+        seti(&mut sc.stride, "SURGERY_STRIDE");
+        seti(&mut sc.max_attempts, "SURGERY_ATTEMPTS");
+        seti(&mut sc.rounds, "SURGERY_ROUNDS");
+        if let Ok(v) = std::env::var("SURGERY_RADII") {
+            sc.cut_radii_mm = v.split(',').filter_map(|s| s.trim().parse().ok()).collect();
+        }
+        cfg.surgery = Some(sc);
+    }
     if let Some(v) = env_f("WALL") {
         cfg.wall_mm = Some(v);
     }

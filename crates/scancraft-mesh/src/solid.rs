@@ -35,6 +35,7 @@ pub mod sites;
 pub(crate) mod sitefit;
 use sitefit as markers_fill;
 pub(crate) mod prep;
+pub(crate) mod surgery;
 pub mod topo;
 #[cfg(test)]
 mod tests;
@@ -47,6 +48,7 @@ pub use holes::{free_radius_mm, keep_open_site, HoleConfig, KeepOpenSite};
 pub use markers::{DetectConfig, FairOutcome, Marker, MarkerConfig, MarkerOutcome, MarkerSource};
 pub use prep::{behind_strays, behind_strays_facing, CompletionConfig, PairOffset, ScanCorrection, STRAY_FACING_DEG};
 pub use sites::{marker_sites, ListedMarker};
+pub use surgery::{SurgeryConfig, SurgeryReport};
 pub use topo::{ComponentStats, TopologyStats};
 
 use glam::Vec3;
@@ -257,6 +259,9 @@ pub struct SolidConfig {
     pub cg_tol: f64,
     pub cg_max_iter: usize,
     pub coarse_start: bool,
+    /// Remove small handles from the extracted mesh by cutting a ball and capping the holes
+    /// (`surgery::reduce_genus`); `None` = off.
+    pub surgery: Option<surgery::SurgeryConfig>,
     pub iso: f32,
     pub min_component_fraction: f32,
     /// Edges shorter than this fraction of the cell are collapsed after extraction.
@@ -321,6 +326,7 @@ impl Default for SolidConfig {
             cg_tol: 1e-4,
             cg_max_iter: 3000,
             coarse_start: true,
+            surgery: None,
             iso: 0.5,
             min_component_fraction: 0.002,
             sliver_edge_frac: 0.1,
@@ -378,6 +384,8 @@ pub struct SolidReport {
     pub cg_iterations: usize,
     pub cg_coarse_iterations: usize,
     pub cg_rel_residual: f64,
+    /// What the handle surgery did ([`SolidConfig::surgery`]).
+    pub surgery: surgery::SurgeryReport,
     /// Area-weighted mean of χ at the measured samples (PSR's iso choice), for reference.
     pub mean_chi_measured: f32,
     pub iso: f32,
@@ -553,6 +561,8 @@ impl SolidReport {
         kv(&mut s, "cg_iterations", self.cg_iterations.to_string());
         kv(&mut s, "cg_coarse_iterations", self.cg_coarse_iterations.to_string());
         kv(&mut s, "cg_rel_residual", format!("{:.3e}", self.cg_rel_residual));
+        kv(&mut s, "surgery_kept", self.surgery.kept.to_string());
+        kv(&mut s, "surgery_genus", format!("[{}, {}]", self.surgery.genus_before, self.surgery.genus_after));
         kv(&mut s, "mean_chi_measured", format!("{:.4}", self.mean_chi_measured));
         kv(&mut s, "iso", format!("{:.4}", self.iso));
         kv(&mut s, "raw_triangles", self.raw_triangles.to_string());
@@ -1136,9 +1146,17 @@ pub fn build_solid(input: &[SolidPoint], markers: &[Marker], cfg: &SolidConfig) 
     let (pos, tris, frag, voids) = topo::filter_components(pos, tris, cfg.min_component_fraction);
     rep.dropped_fragments = frag;
     rep.dropped_voids = voids;
-    let (mut pos, tris, collapses) = cleanup::collapse_short_edges(pos, tris, cfg.sliver_edge_frac * cfg.cell_mm);
+    let (mut pos, mut tris, collapses) = cleanup::collapse_short_edges(pos, tris, cfg.sliver_edge_frac * cfg.cell_mm);
     rep.sliver_collapses = collapses;
+    // Close the extract lap before the surgery: `lap` measures from the previous call, so pushing
+    // the surgery before it would count the surgery time twice (once in "extract", once in its own
+    // stage). The stage name is fixed so tools can key on it.
     lap(&mut rep, "extract");
+    if let Some(sc) = &cfg.surgery {
+        let measured: Vec<Vec3> = pts.iter().filter(|p| p.kind == PointKind::Measured).map(|p| p.p).collect();
+        rep.surgery = surgery::reduce_genus(&mut pos, &mut tris, &measured, sc);
+        lap(&mut rep, "surgery");
+    }
 
     let mut origin = vertex_origins(&pos, &pts, cfg.origin_radius_mm);
     let mut refined = vec![false; pos.len()];
