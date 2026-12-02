@@ -23,12 +23,14 @@
 //! (`tests/real_data_trim.rs`) carry that coverage; the catalogue scenes carry the refusal control
 //! and the unconfirmed limit.
 //!
-//! Scene tags say what the result must be (checked here and written to `results.json`):
+//! Scene tags say what the result must be (checked here and written to `results.json`, see
+//! [`scancraft_synth::eval::alignment_problems`]):
 //!
 //! - `align_place`: every pass placed, each pose within 0.5 deg / 0.5 mm of the truth, and no
-//!   pass flagged ambiguous;
-//! - `align_refuse`: the reference is placed and every other pass is either not placed or at
-//!   least 2 deg / 3 mm from the truth — a wrong pose must never be presented as a placement;
+//!   pass flagged ambiguous (none in the catalogue: the built-in rim pair carries this check);
+//! - `align_refuse`: the reference is placed and every other pass is not placed, is within
+//!   2 deg / 3 mm of the truth, or is a wrong pose flagged ambiguous — a wrong pose must never be
+//!   presented as a placement;
 //! - `align_unconfirmed`: the non-reference passes are not placed (numbers only; pins the limit).
 //!
 //! Output: `<out>/results.json`, `<out>/results.txt`.
@@ -39,15 +41,9 @@ use glam::{Quat, Vec3};
 use scancraft_align::{align_all, compose, displacement_on, rigid, rotation_angle, synthetic, Consistency, EdgeState, GraphConfig, Oriented, PassCloud};
 use scancraft_core::Transform;
 use scancraft_synth::app_pipeline::{self, PassData, Placed};
+use scancraft_synth::eval::{alignment_problems, reference_relative, AlignExpectation, PassPlacement};
 use scancraft_synth::write::Truth;
 use serde_json::{json, Value};
-
-/// A placement must be this close to the truth (`align_place`, the built-in rim pair).
-const PLACE_DEG: f64 = 0.5;
-const PLACE_MM: f64 = 0.5;
-/// How far from the truth a placement must be before `align_refuse` calls it refused.
-const WRONG_DEG: f64 = 2.0;
-const WRONG_MM: f64 = 3.0;
 
 fn consistency_label(c: Consistency) -> &'static str {
     match c {
@@ -93,6 +89,9 @@ struct Report {
 fn run_scene(name: &str, truth: &Truth, passes: &[PassData]) -> Report {
     let isolations: Vec<app_pipeline::Isolation> = passes.iter().map(|p| app_pipeline::isolate(&p.points)).collect();
     let poses: Vec<Transform> = passes.iter().map(|p| app_pipeline::to_transform(&p.pass_to_part)).collect();
+    // `align_all` returns `reference <- pass`, so the truth is compared in the reference pass's
+    // frame (`pass_to_part` directly is right only while pass 1's import pose is the identity).
+    let truth_poses: Vec<Transform> = reference_relative(&passes.iter().map(|p| p.pass_to_part).collect::<Vec<_>>()).iter().map(app_pipeline::to_transform).collect();
     let placed = app_pipeline::place(passes, &isolations, &poses, false);
     let clouds: Vec<PassCloud> = placed.iter().map(cloud).collect();
     let t0 = std::time::Instant::now();
@@ -134,7 +133,7 @@ fn run_scene(name: &str, truth: &Truth, passes: &[PassData]) -> Report {
         let found = result.poses[k];
         let points: Vec<Vec3> = placed[k].surfels.iter().map(|s| s.0).collect();
         let (rot, mm) = found.map_or((None, None), |t| {
-            let (r, d) = pose_error(&t, &poses[k], &points);
+            let (r, d) = pose_error(&t, &truth_poses[k], &points);
             (Some(round(r)), Some(round(d)))
         });
         text.push_str(&format!(
@@ -155,43 +154,21 @@ fn run_scene(name: &str, truth: &Truth, passes: &[PassData]) -> Report {
     text.push_str(&format!("    placed: {} of {}{}\n", passes.len() - unconnected.len(), passes.len(), if unconnected.is_empty() { String::new() } else { format!(" (not placed: {})", unconnected.join(", ")) }));
 
     // What the scene's tag says must happen.
-    let mut why = Vec::new();
-    if truth.tags.iter().any(|t| t == "align_place") {
-        for (k, p) in out_passes.iter().enumerate() {
-            if p["placed"] != json!(true) {
-                why.push(format!("pass {} ({}) not placed", k + 1, names[k]));
-                continue;
-            }
-            let (r, d) = (p["rotation_error_deg"].as_f64().unwrap_or(f64::INFINITY), p["displacement_mm"].as_f64().unwrap_or(f64::INFINITY));
-            if r > PLACE_DEG || d > PLACE_MM {
-                why.push(format!("pass {} ({}) placed {r:.3} deg / {d:.3} mm from the truth", k + 1, names[k]));
-            }
-            if p["ambiguous"] == json!(true) {
-                why.push(format!("pass {} ({}) is flagged ambiguous", k + 1, names[k]));
-            }
-        }
-    } else if truth.tags.iter().any(|t| t == "align_refuse") {
-        if result.poses.first().is_none() {
-            why.push("the reference is not placed".to_string());
-        }
-        for (k, p) in out_passes.iter().enumerate().skip(1) {
-            if p["placed"] != json!(true) {
-                continue;
-            }
-            let (r, d) = (p["rotation_error_deg"].as_f64().unwrap_or(0.0), p["displacement_mm"].as_f64().unwrap_or(0.0));
-            if r < WRONG_DEG && d < WRONG_MM {
-                why.push(format!("pass {} ({}) was placed {r:.3} deg / {d:.3} mm off the truth and not refused", k + 1, names[k]));
-            }
-        }
-    } else if truth.tags.iter().any(|t| t == "align_unconfirmed") {
-        for (k, p) in out_passes.iter().enumerate().skip(1) {
-            if p["placed"] == json!(true) {
-                why.push(format!("pass {} ({}) is placed; the scene pins the unconfirmed case", k + 1, names[k]));
-            }
-        }
-    }
-    let tagged = truth.tags.iter().any(|t| t == "align_place" || t == "align_refuse" || t == "align_unconfirmed");
-    let verdict = tagged.then(|| (why.is_empty(), why.join("; ")));
+    let placements: Vec<PassPlacement> = out_passes
+        .iter()
+        .enumerate()
+        .map(|(k, p)| PassPlacement {
+            name: names[k].clone(),
+            placed: p["placed"] == json!(true),
+            rotation_deg: p["rotation_error_deg"].as_f64(),
+            displacement_mm: p["displacement_mm"].as_f64(),
+            ambiguous: p["ambiguous"] == json!(true),
+        })
+        .collect();
+    let verdict = AlignExpectation::from_tags(&truth.tags).map(|want| {
+        let why = alignment_problems(want, &placements);
+        (why.is_empty(), why.join("; "))
+    });
     if let Some((ok, why)) = &verdict {
         text.push_str(&format!("    verdict: {}\n", if *ok { "ok".to_string() } else { format!("FAILED: {why}") }));
     }
@@ -245,20 +222,15 @@ fn run_builtin_rim_pair() -> Report {
         mm.map_or("-".into(), |v| format!("{v:.3}")),
         if result.is_ambiguous(1) { ", flagged ambiguous" } else { "" },
     ));
-    let mut why = Vec::new();
+    // The placed case (`align_place`): every pass right, none a guess; the confirmation of the
+    // edge by the seeded reverse ICP is the extra condition of this pair.
+    let placements = vec![
+        PassPlacement { name: "outside".into(), placed: result.poses[0].is_some(), rotation_deg: Some(0.0), displacement_mm: Some(0.0), ambiguous: false },
+        PassPlacement { name: "inside".into(), placed: found.is_some(), rotation_deg: rot, displacement_mm: mm, ambiguous: result.is_ambiguous(1) },
+    ];
+    let mut why = alignment_problems(AlignExpectation::Place, &placements);
     if !edge.is_some_and(|e| e.consistency == Consistency::ReverseIcp) {
         why.push(format!("the edge is not confirmed by the seeded reverse ICP: {}", edge.map_or_else(|| "-".to_string(), |e| consistency_label(e.consistency).to_string())));
-    }
-    if found.is_none() {
-        why.push("the inside pass is not placed".into());
-    }
-    if let (Some(r), Some(d)) = (rot, mm) {
-        if r > PLACE_DEG || d > PLACE_MM {
-            why.push(format!("placed {r:.3} deg / {d:.3} mm from the truth"));
-        }
-    }
-    if result.is_ambiguous(1) {
-        why.push("flagged ambiguous".into());
     }
     text.push_str(&format!("    verdict: {}\n", if why.is_empty() { "ok".to_string() } else { format!("FAILED: {}", why.join("; ")) }));
     let passes = json!([
@@ -301,6 +273,16 @@ fn main() {
     let mut scenes: Vec<PathBuf> = std::fs::read_dir(&data).expect("read the data dir").flatten().map(|e| e.path()).filter(|p| p.join("truth.json").is_file()).collect();
     scenes.sort();
     let scenes: Vec<PathBuf> = scenes.into_iter().filter(|p| p.file_name().is_some_and(|n| scancraft_synth::scenes::matches_filter(&n.to_string_lossy(), &filters))).collect();
+    // A filter that matches nothing means a stale scene folder, and running only the built-in
+    // pair would hide that the catalogue scenes are missing (the trap behind "1 of 1 pass").
+    if scenes.is_empty() && !filters.is_empty() {
+        eprintln!(
+            "no scene matches '{}' in {}; is the scene folder stale? (tools/eval/run.sh adds the scenes the catalogue has)",
+            filters.join(","),
+            data.display()
+        );
+        std::process::exit(2);
+    }
 
     let mut rows: Vec<Value> = Vec::new();
     let mut text = String::from("Align All on the synthetic scenes (the app's import and isolation, first pass as the reference)\n\n");

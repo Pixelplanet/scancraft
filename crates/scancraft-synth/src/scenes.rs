@@ -1606,14 +1606,14 @@ fn cut_join_table(name: &str) -> Scene {
 
 /// The shell of [`shell_two_pass`] with the outside pass reduced to its rim band, as cleaning
 /// leaves it: Plane Cut at the grid trims the bottom of S1's rim, and what still overlaps the
-/// inside pass is a narrow band along the rim. The unseeded reverse search has little to hold on
-/// to there (it lands 179 deg off) while the forward search (inside onto the outside band) finds
-/// the pose — the case the seeded reverse ICP was added for
-/// (`docs/reports/2026-12-02-align-consistency.md`). On this narrow band the seeded check's
-/// reverse fit slides more than 10 mm along the surface, so Align All still refuses the edge: the
-/// scene pins that (`align_refuse`): for Align All the pose is a guess between it and a half-turn
-/// rival, so it must not be placed. The built-in rim pair in `synth_align_consistency` is the
-/// scene where the check confirms.
+/// inside pass is a narrow band along the rim, where the unseeded reverse search lands 179 deg
+/// off (`docs/reports/2026-12-02-align-consistency.md`). On this narrow band the seeded check's
+/// reverse fit slides more than 10 mm along the surface, so Align All must refuse the edge: the
+/// pose is a guess between it and a half-turn rival, so it must not be placed without the doubt
+/// flag (`align_refuse`). The scene therefore pins a refusal path, not the confirmation of the
+/// seeded reverse ICP; the confirmation case is the built-in rim pair of
+/// `synth_align_consistency` (`shell_rim_pair`) and the real Revo scans
+/// (`tests/real_data_trim.rs`).
 fn align_rim_trimmed(name: &str) -> Scene {
     let mut s = shell_two_pass(name);
     // A notch in the +X outside wall near the rim: the band alone is symmetric under a half turn
@@ -1624,7 +1624,7 @@ fn align_rim_trimmed(name: &str) -> Scene {
     // the inside pass.
     s.passes[1].table = None;
     s.stickers.retain(|st| st.on_table_of_pass.is_none());
-    s.description = "The shell of shell_two_pass with the outside pass trimmed by cleaning: Plane Cut at the grid takes the bottom of its rim, and what overlaps the inside pass is the rim band from z = 0.8 to 9 mm. The inside pass keeps the whole inside plus that band, as S3 does on the real part. Align All must place the inside pass (the forward search finds the pose; the unseeded reverse search has only the narrow band, and the seeded reverse ICP has to confirm it).".into();
+    s.description = "The shell of shell_two_pass with the outside pass trimmed by cleaning: Plane Cut at the grid takes the bottom of its rim, and what overlaps the inside pass is the rim band from z = 0.8 to 9 mm. The inside pass keeps the whole inside plus that band, as S3 does on the real part. On this narrow band the seeded reverse ICP cannot confirm the pose (its reverse fit slides more than 10 mm), so Align All must refuse to place the inside pass, or at most place it as a flagged guess: a wrong pose must not be presented as a placement. The confirmation of the seeded reverse ICP is the built-in rim pair and the real scans, not this scene.".into();
     s.tags = ["shell", "thin_wall", "multi_pass", "rim_overlap", "rim_trimmed", "align_refuse"].iter().map(|t| t.to_string()).collect();
     let outer = Shape::SmoothIntersect {
         a: Box::new(Shape::Box { center: [0.0, 0.0, 5.0], half: [60.0, 40.0, 30.0], round: 12.0 }),
@@ -1646,7 +1646,7 @@ fn align_rim_trimmed(name: &str) -> Scene {
 /// second pass instead of inventing one.
 fn align_no_overlap(name: &str) -> Scene {
     let mut s = shell_two_pass(name);
-    s.description = "The control for the alignment direction check: pass 1 is the outside of the shell near the rim on the +X side only, pass 2 the inside of the opposite (-X) half. They share no surface, so no pose is right: Align All must leave pass 2 unplaced (or place it at least 2 deg / 3 mm from the truth) instead of inventing a placement.".into();
+    s.description = "The control for the alignment direction check: pass 1 is the outside of the shell near the rim on the +X side only, pass 2 the inside of the opposite (-X) half. They share no surface, so no pose is right: Align All must leave pass 2 unplaced (or at most present a wrong pose as a flagged guess) instead of inventing a placement.".into();
     s.tags = ["shell", "thin_wall", "multi_pass", "no_overlap", "align_refuse"].iter().map(|t| t.to_string()).collect();
     let outer = Shape::SmoothIntersect {
         a: Box::new(Shape::Box { center: [0.0, 0.0, 5.0], half: [60.0, 40.0, 30.0], round: 12.0 }),
