@@ -808,8 +808,9 @@ mod tests {
     fn a_wide_patch_finds_a_handle_the_narrow_one_misses() {
         // Ring radius 3.5 mm: its hole (7 mm across) is longer than the 4.5 mm patch ball at any
         // seed, so the narrow detector never sees the genus; the 8 mm patch of the second round
-        // does, and the cut closes the ring. Every vertex is measured, so the share guard is
-        // lifted to measure the detector, not the guard.
+        // does, and the cut closes the ring. No measured samples are passed, so `measured_share`
+        // is 0.0 and the share guard passes; the guard is lifted to 1.0 as well, so this measures
+        // the detector, not the guard (the ranking is a no-op here too).
         let (mut pos, mut tris) = torus(3.5, 0.6, 96, 24);
         let cfg = SurgeryConfig {
             patch_radius_mm: 4.5,

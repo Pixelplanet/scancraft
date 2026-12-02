@@ -841,7 +841,7 @@ fn tool_body(app: &mut ScanCraftApp, ui: &mut egui::Ui, tool: Tool) {
                 }
             }
             kit::checkbox(ui, "Close tunnels where the scan has no data", &mut s.solid_close_tunnels).on_hover_text(
-                "Cuts and caps narrow tunnels through regions the scanner never saw (the lip at a rim, the flank of a boss). Holes the scanner saw stay open. Takes longer.",
+                "Cuts and caps narrow tunnels through regions the scanner never saw (the lip at a rim, the flank of a boss). Holes the scanner saw clearly usually stay open. Takes longer.",
             );
             kit::note_with_tip(
                 ui,

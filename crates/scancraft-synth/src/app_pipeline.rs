@@ -422,12 +422,19 @@ pub fn mesh_prepared(cloud: &PointCloud, detail: f32) -> Mesh {
     mesh
 }
 
+/// `SCANCRAFT_SOLID_SURGERY` switches the surgery on only for the value `"1"` (the documented
+/// form); unset, `"0"`, empty or anything else leaves it off.
+fn env_surgery_on(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
 /// Make Solid with the default settings (`SolidJob::from_settings`, `make_solid`, `solid_points`).
 pub fn make_solid(placed: &[Placed]) -> Result<Solid, String> {
     // `SCANCRAFT_SOLID_SURGERY=1` runs Make Solid's handle surgery with its defaults, for the
     // evaluation that checks the synthetic openings stay open with the surgery on (the app's
     // default is off). Off when unset: every existing measurement is unchanged.
-    let surgery = std::env::var_os("SCANCRAFT_SOLID_SURGERY").map(|_| Default::default());
+    let surgery = env_surgery_on(std::env::var("SCANCRAFT_SOLID_SURGERY").ok().as_deref())
+        .then(Default::default);
     let config = SolidConfig { cell_mm: defaults::SOLID_CELL_MM, detect: Some(Default::default()), surgery, ..Default::default() };
     let ok = |p: Vec3, n: Vec3| p.is_finite() && n.is_finite() && n.length() > 1e-3;
     let mut points = Vec::new();
@@ -471,4 +478,17 @@ pub fn align_clouds(moving: &Placed, reference: &Placed) -> (PassCloud, PassClou
 pub fn auto_align_full(moving: &Placed, reference: &Placed) -> Result<scancraft_align::RobustAlignment, String> {
     let (source, target) = align_clouds(moving, reference);
     scancraft_align::align_robust(&source, &target, &scancraft_align::RobustConfig::default()).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_surgery_switch_is_on_only_for_the_documented_value() {
+        assert!(env_surgery_on(Some("1")));
+        for off in [None, Some(""), Some("0"), Some("true"), Some(" 1")] {
+            assert!(!env_surgery_on(off), "{off:?} switched the surgery on");
+        }
+    }
 }
