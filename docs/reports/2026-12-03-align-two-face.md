@@ -44,10 +44,19 @@ opening area unmatched at a plausible score (≥ 5 % of the best), that wall pla
 first. A fold whose openings plainly disagree is also no longer counted as an ambiguity rival of
 a placement whose openings agree (`best.matched ≥ 1`, rival's unmatched area > 1.5× + 1 mm²).
 
-The check only ever demotes a fold; it never promotes a placement on its own, so pairs without
-through-openings (two plain sheets, a symmetric shell) keep the library's ranking and ambiguity
-flag. Cost: 2.6 ms mean (6 ms max) per candidate on the ~100 000-point synthetic passes, i.e.
-about 0.1 s per alignment; it runs only for pairs that show a 1–6 mm wall.
+A second, finer signal catches bores the 3 mm closing absorbs (`plate_screws_bosses_ribs`' 2.5 mm
+pilot). If the coarse check cannot decide, the same comparison is repeated at 0.5 mm cells with a
+1 mm closing (a 2.5 mm bore survives; sampling gaps and sticker shadows are filtered by the
+compactness and fill tests), and the **shared opening area** — compact regions *both* passes
+leave empty, i.e. through-holes seen from both faces — is compared. A wall placement with at
+least 6 mm² of shared openings and 3 mm² more than the best fold is preferred. This uses
+agreement instead of one-sided gaps, so it is not confused by the scan's own uncovered patches.
+
+Both checks only ever demote a fold; they never promote a placement on their own, so pairs
+without through-openings (two plain sheets, a symmetric shell) keep the library's ranking and
+ambiguity flag. Cost: 2.6 ms mean (6 ms max) per coarse call per candidate on the
+~100 000-point synthetic passes, and the fine fallback runs at most once per candidate pair when
+the coarse check is undecided; an alignment takes 1.7–6.4 s on the scenes below.
 
 ## 2. The nine alignments
 
@@ -59,26 +68,23 @@ there; after = this branch. Rotation / RMS displacement against the truth.
 | `box_edges` | 2 | 180.00° / 64.95 mm | 180.00° / 64.95 mm | still wrong |
 | `flat_vents` | 2 | 180.00° / 79.94 mm | **0.25° / 0.74 mm** | fixed |
 | `perforated_grille` | 2 | 180.00° / 66.51 mm | **0.04° / 0.35 mm** | fixed |
-| `plate_screws_bosses_ribs` | 2 | 180.00° / 73.01 mm | 180.00° / 73.01 mm | still wrong |
+| `plate_screws_bosses_ribs` | 2 | 180.00° / 73.01 mm | **0.06° / 0.41 mm** | fixed |
 | `shell_three_pass` | 2 | 180.00° / 131.17 mm | 180.00° / 131.17 mm | still wrong |
 | `shell_three_pass` | 3 | 180.00° / 130.58 mm | 180.00° / 130.58 mm | still wrong |
 | `flat_two_pass_offset` | 2 | 0.02° / 0.19 mm | 0.02° / 0.19 mm | still right |
 | `flat_two_pass_tilt` | 2 | 0.25° / 0.32 mm | 0.25° / 0.32 mm | still right |
 | `shell_two_pass` | 2 | 0.46° / 1.25 mm | 0.46° / 1.25 mm | still right |
 
-So the default is right on 5 of 9 (was 3), and nothing that was right got worse.
+So the default is right on 6 of 9 (was 3), and nothing that was right got worse.
 
 `perforated_grille` is no longer flagged ambiguous (the fold's openings are ruled out as a
 rival). `flat_vents` is placed right but keeps the ambiguity flag: another fold variant still
 explains enough of the score, so the app shows the doubt flag — conservative, not silently Good.
-`shell_two_pass` was and stays ambiguous.
+`shell_two_pass` was and stays ambiguous. `plate_screws_bosses_ribs` is decided (its 2.5 mm pilot
+is a shared opening seen from both faces, and the fold has none).
 
 Why each remains:
 
-- `plate_screws_bosses_ribs`: the fold's only wrong opening is the 2.5 mm pilot that goes through
-  the plate; the 3 mm closing that suppresses the scan's own pinholes absorbs it. The four corner
-  holes are 180°-symmetric in position (only their radii differ), and the constant one-sided scan
-  gap dominates the unmatched area (fold 283 mm², true 276 mm²) — no margin to act on.
 - `box_edges`: a 30 mm block. Its opposite faces are outside the 10 mm shell range, so the pair is
   never "two faces of a thin wall"; the wrong pose is a half turn whose side faces still coincide.
   There is no through-opening to compare, and the check reports Undecided.
@@ -156,7 +162,7 @@ candidate is a 1–6 mm wall over 30 % of the pass; on the real scans the inside
 
 ## 6. Open problems
 
-1. `plate_screws_bosses_ribs`, `box_edges`, `shell_three_pass` 2/3 (above).
+1. `box_edges`, `shell_three_pass` 2/3 (above).
 2. The opening comparison needs the passes to cover the same face area; a partial pass whose
    through-openings lie outside the other pass's footprint is not judged (by design) and can miss
    a fold.

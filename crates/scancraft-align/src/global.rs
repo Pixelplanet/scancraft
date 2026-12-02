@@ -352,6 +352,34 @@ fn better_through_wall(candidates: &[Candidate]) -> Option<usize> {
         .map(|(i, _)| i)
 }
 
+/// Second through-wall signal, for bores too small for the coarse closing: a placement that puts
+/// the passes on either side of a perforated wall shows compact openings *both* passes leave empty
+/// (a hole seen from both faces), while a fold of one measured face onto the other does not. Only
+/// used when [`better_through_wall`] cannot decide, and only to prefer a wall placement that shows
+/// clearly more shared opening area than the best.
+fn better_shared_openings(candidates: &[Candidate], source: &[Oriented], target: &[Oriented]) -> Option<usize> {
+    let best = candidates.first()?;
+    if best.alignment.quality.wall().is_some() {
+        return None;
+    }
+    // A finer raster than the default: a 2.5 mm bore survives a 1 mm closing, while sampling gaps
+    // and sticker shadows do not (compactness and fill filter them out).
+    let fine = OutlineConfig { cell_mm: 0.5, close_mm: 1.0, margin_mm: 2.0, min_opening_mm2: 1.2, min_fill: 0.6, min_dim_cells: 3, ..OutlineConfig::default() };
+    let best_shared = outline_match(source, target, &best.alignment.transform, &fine).shared_mm2;
+    candidates
+        .iter()
+        .enumerate()
+        .skip(1)
+        .filter(|(_, c)| c.alignment.quality.wall().is_some_and(|w| w.fraction >= 0.3) && c.verdict() != Verdict::Poor)
+        .filter(|(_, c)| c.score() >= 0.05 * best.score().max(1e-6))
+        .filter_map(|(i, c)| {
+            let o = outline_match(source, target, &c.alignment.transform, &fine);
+            (o.comparable >= 300 && o.shared_mm2 >= best_shared + 3.0 && o.shared_mm2 >= 6.0).then_some((i, c, o.shared_mm2))
+        })
+        .max_by(|a, b| a.2.total_cmp(&b.2).then(b.1.score().total_cmp(&a.1.score())))
+        .map(|(i, _, _)| i)
+}
+
 /// [`align_global`] for every feature grid of `config` in both directions (in parallel), every
 /// result scored on one shared fine grid both ways and ranked; reports whether the best result
 /// is also found the other way round (or, when that unseeded search fails on a narrow overlap,
@@ -512,7 +540,7 @@ pub fn align_robust(source: &PassCloud, target: &PassCloud, config: &RobustConfi
         candidates.par_iter_mut().for_each(|c| {
             c.outline = Some(outline_match(&source.points, &target.points, &c.alignment.transform, &outline));
         });
-        if let Some(i) = better_through_wall(&candidates) {
+        if let Some(i) = better_through_wall(&candidates).or_else(|| better_shared_openings(&candidates, &source.points, &target.points)) {
             let promoted = candidates.remove(i);
             candidates.insert(0, promoted);
         }
@@ -705,7 +733,7 @@ mod tests {
         let mut c = candidate((2000, 0.01), (2000, 0.01));
         c.alignment.quality.shell = Some(crate::quality::Shell { pairs: 4000, fraction, offset_mm: -2.5, iqr_mm: 0.2, piercing: 0.0 });
         c.reverse.shell = c.alignment.quality.shell;
-        c.outline = Some(OutlineMatch { comparable: 4000, target_openings: 6, source_openings: 6, matched, unmatched: 6 - matched, unmatched_mm2, verdict: if unmatched_mm2 > 3.0 { crate::outline::OutlineVerdict::Disagrees } else { crate::outline::OutlineVerdict::Agrees } });
+        c.outline = Some(OutlineMatch { comparable: 4000, target_openings: 6, source_openings: 6, matched, unmatched: 6 - matched, unmatched_mm2, shared_openings: 0, shared_mm2: 0.0, verdict: if unmatched_mm2 > 3.0 { crate::outline::OutlineVerdict::Disagrees } else { crate::outline::OutlineVerdict::Agrees } });
         c
     }
 
@@ -716,7 +744,7 @@ mod tests {
         // keeps the through-openings.
         let fold = candidate((2000, 0.05), (2000, 0.05));
         let mut fold = fold;
-        fold.outline = Some(OutlineMatch { comparable: 4000, target_openings: 5, source_openings: 5, matched: 0, unmatched: 10, unmatched_mm2: 120.0, verdict: crate::outline::OutlineVerdict::Disagrees });
+        fold.outline = Some(OutlineMatch { comparable: 4000, target_openings: 5, source_openings: 5, matched: 0, unmatched: 10, unmatched_mm2: 120.0, shared_openings: 0, shared_mm2: 0.0, verdict: crate::outline::OutlineVerdict::Disagrees });
         let wall = wall_candidate(0.7, 12.0, 8);
         let candidates = vec![fold, wall];
         assert_eq!(better_through_wall(&candidates), Some(1));

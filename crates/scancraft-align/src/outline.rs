@@ -102,11 +102,27 @@ pub struct OutlineMatch {
     pub unmatched: usize,
     /// Their total area, mm².
     pub unmatched_mm2: f32,
+    /// Compact regions inside both footprints that *both* passes leave empty: through-openings
+    /// the two faces agree on. Unlike `unmatched`, this does not depend on holes being seen
+    /// one-sidedly; it is what a placement that puts the passes on either side of a perforated
+    /// wall produces, and a fold of one face onto the other does not.
+    pub shared_openings: usize,
+    pub shared_mm2: f32,
     pub verdict: OutlineVerdict,
 }
 
 impl OutlineMatch {
-    pub const NONE: OutlineMatch = OutlineMatch { comparable: 0, target_openings: 0, source_openings: 0, matched: 0, unmatched: 0, unmatched_mm2: 0.0, verdict: OutlineVerdict::Undecided };
+    pub const NONE: OutlineMatch = OutlineMatch {
+        comparable: 0,
+        target_openings: 0,
+        source_openings: 0,
+        matched: 0,
+        unmatched: 0,
+        unmatched_mm2: 0.0,
+        shared_openings: 0,
+        shared_mm2: 0.0,
+        verdict: OutlineVerdict::Undecided,
+    };
 }
 
 /// A binary raster.
@@ -334,6 +350,18 @@ pub fn outline_match(source: &[Oriented], target: &[Oriented], transform: &Trans
     }
     let target_openings = openings(&target_foot, &target_occ, cell, config);
     let source_openings = openings(&source_foot, &source_occ, cell, config);
+    // Opening area both passes leave empty inside the shared footprint: through-detail the two
+    // faces agree on.
+    let (shared_mm2, shared_openings) = {
+        let mut filled = Grid::new(w, h);
+        let mut covered = Grid::new(w, h);
+        for k in 0..w * h {
+            filled.cells[k] = target_foot.cells[k] && source_foot.cells[k];
+            covered.cells[k] = target_occ.cells[k] || source_occ.cells[k];
+        }
+        let shared = openings(&filled, &covered, cell, config);
+        (shared.iter().map(|o| o.area_mm2).sum(), shared.len())
+    };
 
     // Only openings whose centroid lies in the shared, eroded footprint can be compared: one
     // outside it is where the other pass simply did not scan.
@@ -382,7 +410,7 @@ pub fn outline_match(source: &[Oriented], target: &[Oriented], transform: &Trans
     } else {
         OutlineVerdict::Agrees
     };
-    OutlineMatch { comparable, target_openings: target_in, source_openings: source_in, matched, unmatched, unmatched_mm2, verdict }
+    OutlineMatch { comparable, target_openings: target_in, source_openings: source_in, matched, unmatched, unmatched_mm2, shared_openings, shared_mm2, verdict }
 }
 
 #[cfg(test)]
@@ -454,6 +482,21 @@ mod tests {
         let flip = crate::rigid(Quat::from_rotation_x(std::f32::consts::PI), Vec3::ZERO);
         let m = outline_match(&b, &a, &flip, &OutlineConfig::default());
         assert_eq!(m.verdict, OutlineVerdict::Disagrees, "{m:?}");
+    }
+
+    /// A small bore (2.4 mm) at the same place on both faces is shared opening area; move it and
+    /// the shared area is gone. This is the signal the fine fallback uses for bores the coarse
+    /// closing absorbs.
+    #[test]
+    fn a_small_bore_seen_from_both_faces_is_shared_area() {
+        let fine = OutlineConfig { cell_mm: 0.5, close_mm: 1.0, margin_mm: 2.0, min_opening_mm2: 1.2, min_fill: 0.6, min_dim_cells: 3, ..OutlineConfig::default() };
+        let a = plate(Some((-1.2, 1.2, -1.2, 1.2)), 0.0);
+        let same = plate(Some((-1.2, 1.2, -1.2, 1.2)), 0.0);
+        let m = outline_match(&same, &a, &Transform::default(), &fine);
+        assert!(m.shared_mm2 >= 3.0, "{m:?}");
+        let moved = plate(Some((5.0, 7.4, -1.2, 1.2)), 0.0);
+        let m2 = outline_match(&moved, &a, &Transform::default(), &fine);
+        assert!(m2.shared_mm2 < 1.0, "{m2:?}");
     }
 
     #[test]
