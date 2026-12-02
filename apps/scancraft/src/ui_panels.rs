@@ -1318,7 +1318,9 @@ fn compact(n: usize) -> String {
     }
 }
 
-/// A path that can be typed, with a Browse button that opens the native dialog.
+/// A path that can be typed, with a Browse button that opens the native dialog. A path too long
+/// for the field is cut by the single-line edit (without an ellipsis), so it carries the whole
+/// path in a tooltip.
 fn path_field(app: &mut ScanCraftApp, ui: &mut egui::Ui, purpose: PickPurpose) {
     let browsing = app.picker.is_open();
     ui.horizontal(|ui| {
@@ -1331,14 +1333,34 @@ fn path_field(app: &mut ScanCraftApp, ui: &mut egui::Ui, purpose: PickPurpose) {
         // (a long file name is not cut by a narrower default field).
         let width = ui.available_width().max(40.0);
         let height = Tokens::get().control_height;
-        let edited = ui.add_sized(vec2(width, height), egui::TextEdit::singleline(text)).changed();
-        if edited && purpose == PickPurpose::ExportFile {
+        let full = text.clone();
+        // A single-line edit resolves `FontSelection::Default` to `TextStyle::Body` (egui's
+        // `text_edit::builder`); the same font is given to the edit, so measuring and drawing
+        // cannot drift apart.
+        let font = egui::TextStyle::Body.resolve(ui.style());
+        let tooltip = path_tooltip(ui.painter(), &full, font.clone(), width);
+        let response = ui.add_sized(vec2(width, height), egui::TextEdit::singleline(text).font(font));
+        let response = match tooltip {
+            Some(tip) => response.on_hover_text(tip),
+            None => response,
+        };
+        if response.changed() && purpose == PickPurpose::ExportFile {
             app.settings.export_path_chosen = true;
         }
         if button.clicked() {
             app.pick(&ui.ctx().clone(), purpose);
         }
     });
+}
+
+/// The tooltip a path field needs: the whole path when it does not fit the field (a single-line
+/// edit cuts it without an ellipsis).
+fn path_tooltip(painter: &egui::Painter, full: &str, font: egui::FontId, field_width: f32) -> Option<String> {
+    let ink = Tokens::get().form_ink;
+    // The edit's inner margin (`Margin::symmetric(4, 2)`, egui's text edit), so a path that
+    // just fits gets no tooltip.
+    let room = field_width - 2.0 * 4.0;
+    (painter.layout_no_wrap(full.to_string(), font, ink).size().x > room).then(|| full.to_string())
 }
 
 /// The Make Solid marker option: `markers` listed markers on the passes' surfaces (an upper
@@ -2362,6 +2384,12 @@ pub(crate) fn mesh_card_for_test(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     mesh_body(app, ui);
 }
 
+/// A tool's form, drawn headless for layout tests.
+#[cfg(test)]
+pub(crate) fn tool_form_for_test(app: &mut ScanCraftApp, ui: &mut egui::Ui, tool: crate::model::Tool) {
+    tool_body(app, ui, tool);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2415,5 +2443,23 @@ mod tests {
         assert_eq!(other_way_note(&e).as_deref(), Some("The other way round: 0.4°, 1.5 mm apart"));
         // No claim on a composed pair.
         assert_eq!(other_way_note(&edge(EdgeKind::Composed { via: vec![1, 2] }, Some(Agreement { rotation_deg: 1.0, offset_mm: 1.0 }), Consistency::NotChecked, None)), None);
+    }
+
+    #[test]
+    fn a_long_export_path_carries_its_whole_text_in_the_tooltip() {
+        // The file name field is a single-line edit: a path wider than the field is cut without
+        // an ellipsis, so it gets the whole path as its tooltip.
+        let ctx = egui::Context::default();
+        scancraft_ui::fonts::install(&ctx);
+        let long = r"C:\Users\someone\Documents\Scans\Bracket final\scan.ply";
+        let mut out = None;
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let font = egui::TextStyle::Body.resolve(ui.style());
+            out = Some((path_tooltip(ui.painter(), "scan.ply", font.clone(), 200.0), path_tooltip(ui.painter(), long, font.clone(), 200.0), path_tooltip(ui.painter(), long, font, 1200.0)));
+        });
+        let (short, narrow, roomy) = out.unwrap();
+        assert_eq!(short, None, "a short name needs no tooltip");
+        assert_eq!(narrow.as_deref(), Some(long), "a path wider than the field shows all of it on hover");
+        assert_eq!(roomy, None, "a field that fits the path needs no tooltip");
     }
 }
