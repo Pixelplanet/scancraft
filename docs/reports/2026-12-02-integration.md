@@ -245,4 +245,32 @@ auto-merged (the surgery file is the branch's; app_pipeline gained `surgery` pas
 
 ### Checks on the merged head
 
-(filled in below)
+Head tested: `58deb7e` (`0b56767` merge + `ae20ccf` report + `58deb7e` the API adjustments
+above), working tree clean.
+
+- **Workspace tests** — `cargo test --release --workspace -j3`: **858 passed, 0 failed, 22
+  ignored**, exit 0, no compiler warnings; wall 763 s including 7 m 09 s of test-binary build.
+  This is `dev`'s 853 (846 + the seven review-fix tests) plus rim-slits-2's five new tests (2 in
+  `solid::surgery`, 1 in `scancraft-synth`, 2 in the app).
+- **`real_data`** — `SCANCRAFT_ALIGN_DATA=$HOME/testdata/revo-shell-v1/list.txt cargo test
+  --release -p scancraft-align --test real_data -- --ignored --test-threads=1`: **4 passed, 0
+  failed** (311 s).
+- **Real-scan Make Solid e2e** — `make_solid_of_the_revo_scans_end_to_end`: **1 passed** (126 s),
+  genus **10**, 1 component, watertight, volume 213 061.6 mm³, wall median 3.018 mm. The same
+  solid `dev` builds: the surgery is off by default.
+- **Evaluation** — `tools/eval/run.sh --quick --real` on this head (`$HOME/eval/integ`) and the
+  `dev` baseline `e4224aa` rebuilt in a worktree (`$HOME/eval/dev`):
+
+  | run | commit | wall | synth_eval | plane cut | isolation | real Make Solid |
+  | --- | --- | --- | --- | --- | --- | --- |
+  | base `dev` | `e4224aa` | 411 s | 76 s | 26 s | 1 s | 133 s |
+  | integration | `58deb7e` | 509 s | 76 s | 25 s | 1 s | 121 s |
+
+  `tools/eval/compare.py $HOME/eval/dev $HOME/eval/integ` → **No compared number differs (951
+  numbers compared; 14 timing/memory values are not compared)**, exit 0. The 8 quick scenes, 21
+  Plane Cut passes, 17 isolation passes and the real Make Solid result are all equal. Only the
+  timings differ: the integration run generated the synthetic scenes first (about 2 min, logged
+  inside its total) and both runs built their own code into the shared `$CARGO_TARGET_DIR`; the
+  per-tool times are within run-to-run noise (real Make Solid 121 vs 133 s).
+
+Nothing merged into `dev`/`main`; no PR opened.
