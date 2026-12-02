@@ -52,6 +52,10 @@ fn main() {
         }
         let Ok(truth) = Truth::load(&dir) else { continue };
         let Ok(passes) = app_pipeline::load_passes(&dir, &truth) else { continue };
+        // The `align_*` scenes clip a pass to a partial view on purpose, so their part-only share
+        // says nothing about isolation and must not become the headline "lowest" (it did: a 30.6 %
+        // rim band replaced the 100 % of the scenes that hold the whole part).
+        let partial = truth.tags.iter().any(|t| t == "align_place" || t == "align_refuse" || t == "align_unconfirmed");
         for p in &passes {
             let Some(labels) = p.labels.as_ref() else { continue };
             let part: Vec<Point3D> = p.points.iter().zip(labels).filter(|(_, l)| **l <= 1).map(|(q, _)| *q).collect();
@@ -63,7 +67,7 @@ fn main() {
             // doubtful plane (OnlyThePlane, PlateEdge) would take most of it (`whole_by_default`).
             let fell_back = kept < 200 || (kept as f32) < 0.05 * part.len() as f32 || whole_by_default(&unsure, kept, part.len());
             let share = if fell_back { 100.0 } else { share };
-            if share < worst {
+            if share < worst && !partial {
                 (worst, worst_name) = (share, format!("{name} pass {}", p.id));
             }
             let (raw_part, raw_table, raw_unsure, raw_ev, raw_share) = {
@@ -101,7 +105,9 @@ fn main() {
             text.push_str(&line);
         }
     }
+    let worst_name = if worst_name.is_empty() { "no counted scene below 100 %".to_string() } else { worst_name };
     text.push_str(&format!("\nLowest part-only kept share: {worst:.1} % ({worst_name})\n"));
+    text.push_str("  (scenes that clip a pass to a partial view on purpose, tagged align_*, are not counted)\n");
     std::fs::write(out.join("isolation.txt"), &text).unwrap();
     println!("wrote {}", out.join("isolation.txt").display());
 }

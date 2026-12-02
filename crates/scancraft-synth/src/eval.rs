@@ -4,7 +4,8 @@
 //!
 //! All measurements are made against the exact true shape (`Truth::part`), never against the
 //! reference mesh, except where the true surface has to be sampled (the reference mesh's
-//! vertices lie on it).
+//! vertices lie on it). It also carries the rules `synth_align_consistency` judges Align All by
+//! ([`alignment_problems`], [`reference_relative`]).
 
 use std::collections::HashMap;
 
@@ -16,7 +17,7 @@ use serde_json::Value;
 
 use crate::scene::{Feature, ProbeKind};
 use crate::score::{score, MeshIndex};
-use crate::sdf::{project_to_surface, v3, V3};
+use crate::sdf::{project_to_surface, v3, Rigid, V3};
 use crate::write::Truth;
 
 // ------------------------------------------------------------------------------------ helpers
@@ -1188,6 +1189,120 @@ fn pass_offset(index: &MeshIndex, cx: &Context) -> Value {
     out.insert("bias_mm".into(), bias.map(r3).map_or(Value::Null, Value::from));
     out.insert("handled".into(), Value::from(step.is_none_or(|s| s <= 0.05) && bias.is_none_or(|b| b <= 0.05)));
     Value::Object(out)
+}
+
+// ---------------------------------------------------------------------------- alignment verdict
+
+/// A placement must be this close to the truth to count as right (`align_place`, the built-in
+/// rim pair of `synth_align_consistency`).
+pub const PLACE_DEG: f64 = 0.5;
+pub const PLACE_MM: f64 = 0.5;
+/// Beyond this a placement is wrong: a wrong pose may only be presented as a guess
+/// (`align_refuse`).
+pub const WRONG_DEG: f64 = 2.0;
+pub const WRONG_MM: f64 = 3.0;
+
+/// What a scene's alignment tag says must happen when Align All runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlignExpectation {
+    /// Every pass placed within [`PLACE_DEG`] / [`PLACE_MM`] and none flagged ambiguous.
+    Place,
+    /// No wrong pose presented as a placement.
+    Refuse,
+    /// The non-reference passes are not placed (pins the limit).
+    Unconfirmed,
+}
+
+impl AlignExpectation {
+    /// The expectation the scene's tags carry, if any.
+    pub fn from_tags(tags: &[String]) -> Option<Self> {
+        if tags.iter().any(|t| t == "align_place") {
+            Some(Self::Place)
+        } else if tags.iter().any(|t| t == "align_refuse") {
+            Some(Self::Refuse)
+        } else if tags.iter().any(|t| t == "align_unconfirmed") {
+            Some(Self::Unconfirmed)
+        } else {
+            None
+        }
+    }
+}
+
+/// What Align All said about one pass (`synth_align_consistency`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PassPlacement {
+    pub name: String,
+    pub placed: bool,
+    /// Rotation and largest displacement against the true pose; `None` when not placed.
+    pub rotation_deg: Option<f64>,
+    pub displacement_mm: Option<f64>,
+    /// A placement made by a guess between rivals (`GraphResult::is_ambiguous`): the app shows it
+    /// as a guess, not as a placement.
+    pub ambiguous: bool,
+}
+
+/// Why the passes do not satisfy `expectation`; empty when they do.
+///
+/// The `Refuse` check exists because a wrong pose must never be presented as a placement: an
+/// unflagged placement away from the truth fails. A correct placement does not (it is not a
+/// wrong pose, so a change that recovers the pose must not be refused by the check), and neither
+/// does a wrong pose the app flags ambiguous (a guess). Not placed is what the measured refusal
+/// paths do.
+pub fn alignment_problems(expectation: AlignExpectation, passes: &[PassPlacement]) -> Vec<String> {
+    let mut why = Vec::new();
+    match expectation {
+        AlignExpectation::Place => {
+            for (k, p) in passes.iter().enumerate() {
+                if !p.placed {
+                    why.push(format!("pass {} ({}) not placed", k + 1, p.name));
+                    continue;
+                }
+                let (r, d) = (p.rotation_deg.unwrap_or(f64::INFINITY), p.displacement_mm.unwrap_or(f64::INFINITY));
+                if r > PLACE_DEG || d > PLACE_MM {
+                    why.push(format!("pass {} ({}) placed {r:.3} deg / {d:.3} mm from the truth", k + 1, p.name));
+                }
+                if p.ambiguous {
+                    why.push(format!("pass {} ({}) is flagged ambiguous", k + 1, p.name));
+                }
+            }
+        }
+        AlignExpectation::Refuse => {
+            if !passes.first().is_some_and(|p| p.placed) {
+                why.push("the reference is not placed".to_string());
+            }
+            for (k, p) in passes.iter().enumerate().skip(1) {
+                if !p.placed {
+                    continue;
+                }
+                let (r, d) = (p.rotation_deg.unwrap_or(0.0), p.displacement_mm.unwrap_or(0.0));
+                let right = r < WRONG_DEG && d < WRONG_MM;
+                if !right && !p.ambiguous {
+                    why.push(format!("pass {} ({}) was placed {r:.3} deg / {d:.3} mm off the truth and not flagged ambiguous", k + 1, p.name));
+                }
+            }
+        }
+        AlignExpectation::Unconfirmed => {
+            for (k, p) in passes.iter().enumerate().skip(1) {
+                if p.placed {
+                    why.push(format!("pass {} ({}) is placed; the scene pins the unconfirmed case", k + 1, p.name));
+                }
+            }
+        }
+    }
+    why
+}
+
+/// The true poses `align_all`'s poses are judged against: `reference <- pass` for every pass,
+/// the reference (the first pass) being the identity. Comparing against the pass-to-part poses
+/// directly is right only while the first pass's own import pose is the identity.
+pub fn reference_relative(pass_to_part: &[Rigid]) -> Vec<Rigid> {
+    match pass_to_part.split_first() {
+        Some((first, rest)) => {
+            let inverse = first.inverse();
+            std::iter::once(Rigid::IDENTITY).chain(rest.iter().map(|p| inverse.after(p))).collect()
+        }
+        None => Vec::new(),
+    }
 }
 
 /// A one-line summary of a mesh evaluation.

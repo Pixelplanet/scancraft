@@ -1,0 +1,200 @@
+//! Real-data regression for the seeded reverse ICP: case 3c of
+//! `docs/reports/2026-12-01-align-investigation.md` (the first failure the fix in
+//! `docs/reports/2026-12-02-align-consistency.md` addressed), checked against Revo's markers.
+//!
+//! The three Revo Scan 6 scans of the shell part (`revo-shell-v1`) are imported and isolated as
+//! the app does it. S1's rim is then trimmed the way Plane Cut at the grid does on it (the lowest
+//! 0.5 mm above the lowest point of all three scans, then Isolate Object), which is what made
+//! Align All reject S3 <-> S1 as "the two directions disagree" and leave S1 unplaced: the
+//! unseeded feature search from S1 lands 4 deg / 14 mm away, while S3 -> S1 finds the exact pose.
+//! With the seeded reverse ICP the edge is accepted (`Consistency::ReverseIcp`) and S1 is placed.
+//!
+//! Scans are taken in the app's failing order S2, S3, S1 with S2 as the reference. Pass criteria:
+//!
+//! - every scan placed (S1 too);
+//! - the S3 -> S1 edge is `Consistency::ReverseIcp` and consistent (the unseeded directions
+//!   disagree, so only the seeded check can decide it);
+//! - S1's pose is within 1.5 deg / 3 mm of the built-in verified transform (the limit of
+//!   `real_data.rs`), and S1 <-> S3 is within 0.5 deg / 2.0 mm of the fit of Revo's shared
+//!   markers. The marker limit of `real_data.rs` (1.2 mm) is not reachable here: the built-in
+//!   transform is itself 1.05-1.15 deg / 2-2.5 mm off that fit, and a rim-only overlap lets the
+//!   pose slide along the rim (measured 1.74 mm, `docs/reports/2026-12-02-align-consistency.md`).
+//!
+//! The scans are the published test set `revo-shell-v1` (`tools/testdata/fetch.sh`), outside the
+//! repository:
+//!
+//! ```text
+//! tools/testdata/fetch.sh --dest $HOME/testdata
+//! SCANCRAFT_ALIGN_DATA=$HOME/testdata/revo-shell-v1/list.txt \
+//!   cargo test -p scancraft-align --release --test real_data_trim -- --ignored --nocapture
+//! ```
+
+#[allow(dead_code)]
+#[path = "../examples/merge_ply.rs"]
+mod merge_ply;
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use glam::Vec3;
+use merge_ply::{align_scans, load_scan, Options, Scan};
+use scancraft_align::{compose, horn::horn, probe, Agreement, Consistency, EdgeState, PassCloud};
+use scancraft_core::Transform;
+
+/// Marker match as in `real_data.rs`: mutual nearest within 3 mm, normals within 30 degrees.
+const MARKER_MATCH_MM: f32 = 3.0;
+const MARKER_MATCH_COS: f32 = 0.866;
+const MIN_MARKER_MATCHES: usize = 4;
+/// S1's pose against the built-in verified transform (as `real_data.rs`).
+const MAX_TRUTH_DEG: f32 = 1.5;
+const MAX_TRUTH_MM: f32 = 3.0;
+/// S1 <-> S3 against the fit of Revo's shared markers (see the module comment: 1.2 mm is below
+/// what this rim-only pair can reach, the verified transform alone is 2-2.5 mm off the fit).
+const MAX_MARKER_DEG: f32 = 0.5;
+const MAX_MARKER_MM: f32 = 2.0;
+
+/// The verified S2 -> S1 transform (as `real_data.rs`).
+const S2_TO_S1: &str = "0.635382 0.742112 -0.213446 57.429396  0.549496 -0.628726 -0.550234 178.606454  -0.542534 0.232321 -0.807269 860.223872  0 0 0 1";
+type Marker = (Vec3, Vec3);
+
+/// `SCANCRAFT_ALIGN_DATA` as `key = path` (or a folder with S1.ply, S2.ply, S3.ply).
+fn files() -> Option<HashMap<String, PathBuf>> {
+    let root = PathBuf::from(std::env::var_os("SCANCRAFT_ALIGN_DATA")?);
+    let mut out = HashMap::new();
+    if root.is_dir() {
+        for key in ["S1", "S2", "S3"] {
+            out.insert(key.to_string(), root.join(format!("{key}.ply")));
+        }
+        return Some(out);
+    }
+    let base = root.parent().unwrap_or(std::path::Path::new(".")).to_path_buf();
+    for line in std::fs::read_to_string(&root).expect("read the list").lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+        if let Some((key, value)) = line.split_once('=') {
+            if matches!(key.trim(), "S1" | "S2" | "S3") {
+                out.insert(key.trim().to_string(), base.join(value.trim()));
+            }
+        }
+    }
+    Some(out)
+}
+
+fn markers(path: &std::path::Path) -> Vec<Marker> {
+    let Some(mkf) = scancraft_io::marker_framework_beside(path) else { return Vec::new() };
+    scancraft_io::read_marker_framework(&mkf)
+        .map(|list| list.iter().map(|m| (Vec3::from_array(m.centre.map(|v| v as f32)), Vec3::from_array(m.normal.map(|v| v as f32)))).collect())
+        .unwrap_or_default()
+}
+
+/// Plane Cut at the grid of all three scans + the 0.5 mm margin, then Isolate Object, on S1 (the
+/// app's case 3c; `docs/reports/2026-12-01-align-investigation.md` §2 A).
+fn trim_s1_rim(s1: &Scan, grid: f32) -> Scan {
+    let keep: Vec<(Vec3, Vec3)> = s1.pass.points.iter().copied().filter(|(p, _)| p.z >= grid + 0.5).collect();
+    let positions: Vec<Vec3> = keep.iter().map(|p| p.0).collect();
+    let normals: Vec<Vec3> = keep.iter().map(|p| p.1).collect();
+    use scancraft_fusion::segment::{segment_object, SegmentConfig, SegmentLabel};
+    let seg = segment_object(&positions, Some(&normals), &SegmentConfig::default(), None, None);
+    let kept: Vec<(Vec3, Vec3)> = keep.iter().zip(&seg.labels).filter(|(_, l)| **l == SegmentLabel::Object).map(|(p, _)| *p).collect();
+    eprintln!("3c: S1 {} -> {} points below z = {:.2} + 0.5 mm cut, {} after Isolate", s1.pass.points.len(), keep.len(), grid, kept.len());
+    Scan {
+        name: s1.name.clone(),
+        path: PathBuf::new(),
+        pass: PassCloud { points: kept, views: Vec::new(), support: None },
+        file_points: s1.file_points,
+        import_s: 0.0,
+        segment_s: 0.0,
+    }
+}
+
+/// Markers of `from` and `to` that are the same sticker under `to <- from` = `t`.
+fn match_markers(from: &[Marker], to: &[Marker], t: &Transform) -> Vec<(Vec3, Vec3, Vec3)> {
+    let moved: Vec<Marker> = from.iter().map(|(c, n)| (t.transform_point3(*c), t.rotation * *n)).collect();
+    let nearest = |c: Vec3, set: &[Marker]| set.iter().enumerate().map(|(k, m)| (m.0.distance(c), k)).fold((f32::INFINITY, usize::MAX), |a, b| if b.0 < a.0 { b } else { a });
+    let mut out = Vec::new();
+    for (i, (c, n)) in moved.iter().enumerate() {
+        let (d, j) = nearest(*c, to);
+        if d < MARKER_MATCH_MM && n.dot(to[j].1) > MARKER_MATCH_COS && nearest(to[j].0, &moved).1 == i {
+            out.push((from[i].0, *c, to[j].0));
+        }
+    }
+    out
+}
+
+/// `t` against the fit of the shared markers (Horn on the matches, matched again under the fit).
+fn marker_agreement(from: &[Marker], to: &[Marker], t: &Transform, points: &[(Vec3, Vec3)]) -> Option<Agreement> {
+    let first = match_markers(from, to, t);
+    if first.len() < MIN_MARKER_MATCHES {
+        return None;
+    }
+    let correction = horn(&first.iter().map(|(_, a, b)| (*a, *b)).collect::<Vec<_>>())?;
+    let pairs: Vec<(Vec3, Vec3)> = match_markers(from, to, &compose(&correction, t)).iter().map(|(a, _, b)| (*a, *b)).collect();
+    if pairs.len() < MIN_MARKER_MATCHES {
+        return None;
+    }
+    let fit = horn(&pairs)?;
+    Some(Agreement::between(t, &fit, &probe(points, 4000)))
+}
+
+#[test]
+#[ignore = "needs the Revo scans (SCANCRAFT_ALIGN_DATA)"]
+fn the_trimmed_rim_is_confirmed_by_the_seeded_reverse_icp() {
+    let Some(files) = files() else {
+        eprintln!("SCANCRAFT_ALIGN_DATA is not set; skipping");
+        return;
+    };
+    let mut scans = Vec::new();
+    for key in ["S1", "S2", "S3"] {
+        let path = files.get(key).unwrap_or_else(|| panic!("no {key} in SCANCRAFT_ALIGN_DATA"));
+        scans.push(load_scan(path, key, false).expect("load scan"));
+    }
+    let grid = scans.iter().flat_map(|s| s.pass.points.iter().map(|p| p.0.z)).fold(f32::INFINITY, f32::min);
+    let s1 = trim_s1_rim(&scans[0], grid);
+    let marker_sets: Vec<Vec<Marker>> = ["S1", "S2", "S3"].iter().map(|k| markers(&files[*k])).collect();
+    // The app's failing order: S2 (reference), S3, S1.
+    let ordered = vec![
+        Scan { name: "S2".into(), path: PathBuf::new(), pass: scans[1].pass.clone(), file_points: scans[1].file_points, import_s: 0.0, segment_s: 0.0 },
+        Scan { name: "S3".into(), path: PathBuf::new(), pass: scans[2].pass.clone(), file_points: scans[2].file_points, import_s: 0.0, segment_s: 0.0 },
+        s1,
+    ];
+    let markers_ordered = vec![marker_sets[1].clone(), marker_sets[2].clone(), marker_sets[0].clone()];
+    let outcome = align_scans(&ordered, &Options { reference: 0, ..Options::default() });
+    for e in &outcome.graph.edges {
+        eprintln!(
+            "edge {} -> {}: {:?}, {:?}, consistency {:?}, agreement {:?}, reverse check {:?}, consistent {}",
+            ordered[e.from].name, ordered[e.to].name, e.state, e.verdict, e.consistency, e.agreement, e.reverse_check, e.consistent
+        );
+    }
+    for (k, name) in ["S2", "S3", "S1"].iter().enumerate() {
+        match outcome.poses[k] {
+            Some(p) => eprintln!("{name}: placed ({:?})", p.translation),
+            None => eprintln!("{name}: NOT PLACED"),
+        }
+    }
+
+    // Every scan placed; S1 in particular (before the fix it stayed unplaced).
+    assert!(outcome.poses.iter().all(|p| p.is_some()), "unplaced: {:?}", (0..3).filter(|&k| outcome.poses[k].is_none()).map(|k| &ordered[k].name).collect::<Vec<_>>());
+
+    // The edge that only the seeded reverse ICP can confirm.
+    let edge = outcome.graph.edge(1, 2).expect("S3 <-> S1 measured");
+    assert_eq!(edge.state, EdgeState::Tree, "S3 <-> S1: {:?} / {:?}", edge.state, edge.verdict);
+    assert_eq!(edge.consistency, Consistency::ReverseIcp, "S3 <-> S1 consistency {:?}, agreement {:?}", edge.consistency, edge.agreement);
+    assert!(edge.consistent);
+
+    // S1's pose against the verified transform.
+    let s2_to_s1 = merge_ply::matrix_from_rows(S2_TO_S1).expect("S2 -> S1");
+    let expected_s1 = s2_to_s1.inverse(); // S2 <- S1
+    let found = outcome.poses[2].expect("S1 placed");
+    let rot = scancraft_align::rotation_angle(found.rotation, expected_s1.rotation).to_degrees();
+    let disp = scancraft_align::displacement_on(&found, &expected_s1, &ordered[2].pass.points.iter().map(|p| p.0).collect::<Vec<_>>());
+    eprintln!("S1 pose: {rot:.3} deg / {disp:.3} mm from the verified S2 <- S1");
+    assert!(rot <= MAX_TRUTH_DEG && disp <= MAX_TRUTH_MM, "S1 placed {rot:.3} deg / {disp:.3} mm from the verified transform");
+
+    // S1 <-> S3 against the shared markers.
+    let s1_in_s2 = outcome.poses[2].expect("placed");
+    let s3_in_s2 = outcome.poses[1].expect("placed");
+    let s1_in_s3 = compose(&s3_in_s2.inverse(), &s1_in_s2); // S3 <- S1
+    let Some(agree) = marker_agreement(&markers_ordered[2], &markers_ordered[1], &s1_in_s3, &ordered[2].pass.points) else {
+        panic!("S1 and S3 share too few markers to judge the pose");
+    };
+    eprintln!("S1 <-> S3: {:.3} deg / {:.3} mm from the marker fit (limits {MAX_MARKER_DEG} deg / {MAX_MARKER_MM} mm)", agree.rotation_deg, agree.offset_mm);
+    assert!(agree.within(MAX_MARKER_DEG, MAX_MARKER_MM), "S1 <-> S3 is {:.3} deg / {:.3} mm from its marker fit", agree.rotation_deg, agree.offset_mm);
+}

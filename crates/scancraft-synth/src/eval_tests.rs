@@ -364,3 +364,66 @@ fn synth_catalogue() {
     }
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
+
+/// The `align_refuse` rule: a wrong pose must never be presented as a placement. The check used
+/// to pass exactly the case it exists for (an unflagged placement away from the truth) and to
+/// fail a correct placement; this pins the right way round.
+#[test]
+fn align_refusal_fails_only_a_wrong_pose_presented_as_a_placement() {
+    use crate::eval::{alignment_problems, AlignExpectation, PassPlacement};
+
+    let pass = |name: &str, placed: bool, deg: Option<f64>, mm: Option<f64>, ambiguous: bool| PassPlacement {
+        name: name.into(),
+        placed,
+        rotation_deg: deg,
+        displacement_mm: mm,
+        ambiguous,
+    };
+    let reference = pass("outside", true, Some(0.0), Some(0.0), false);
+    let check = |second: PassPlacement| alignment_problems(AlignExpectation::Refuse, &[reference.clone(), second]);
+    let wrong = |ambiguous| pass("inside", true, Some(180.0), Some(112.0), ambiguous);
+
+    // The failure the tag exists for: a wrong pose without the doubt flag.
+    assert_eq!(check(wrong(false)).len(), 1, "an unflagged wrong pose must fail");
+    // The same pose flagged ambiguous is a guess (the app says so), not a placement.
+    assert!(check(wrong(true)).is_empty(), "a wrong pose flagged ambiguous is a guess");
+    // Not placed is the measured refusal path.
+    assert!(check(pass("inside", false, None, None, false)).is_empty(), "not placed is refused");
+    // A correct placement is not a wrong pose: a change that recovers it must not fail the check.
+    assert!(check(pass("inside", true, Some(0.3), Some(0.4), false)).is_empty(), "a correct placement is not a refusal failure");
+    // An unplaced reference is a failure whatever the other pass does.
+    let unplaced = PassPlacement { placed: false, ..reference.clone() };
+    assert_eq!(alignment_problems(AlignExpectation::Refuse, &[unplaced, wrong(false)]).len(), 2);
+
+    // `align_place`: every pass right and none a guess.
+    let placed = pass("inside", true, Some(0.2), Some(0.3), false);
+    assert!(alignment_problems(AlignExpectation::Place, &[reference.clone(), placed.clone()]).is_empty());
+    assert_eq!(alignment_problems(AlignExpectation::Place, &[reference.clone(), pass("inside", true, Some(2.0), Some(3.0), false)]).len(), 1);
+    assert_eq!(alignment_problems(AlignExpectation::Place, &[reference.clone(), pass("inside", true, Some(0.2), Some(0.3), true)]).len(), 1);
+
+    // `align_unconfirmed`: the non-reference passes stay unplaced.
+    assert_eq!(alignment_problems(AlignExpectation::Unconfirmed, &[reference.clone(), placed]).len(), 1);
+    assert!(alignment_problems(AlignExpectation::Unconfirmed, &[reference, pass("inside", false, None, None, false)]).is_empty());
+
+    assert_eq!(AlignExpectation::from_tags(&["shell".into(), "align_refuse".into()]), Some(AlignExpectation::Refuse));
+    assert_eq!(AlignExpectation::from_tags(&["shell".into()]), None);
+}
+
+/// `align_all` returns poses in the reference pass's frame; the truth must be put there too. A
+/// first pass with a pose of its own (not the identity) used to be compared the wrong way round.
+#[test]
+fn reference_relative_truth_takes_the_first_passs_pose_out() {
+    use crate::eval::reference_relative;
+    use crate::sdf::Rigid;
+
+    let a = Rigid::axis_angle([0.0, 0.0, 1.0], 30.0, [5.0, -2.0, 1.0]);
+    let b = Rigid::axis_angle([1.0, 0.0, 0.0], -20.0, [-3.0, 4.0, 0.5]);
+    let rel = reference_relative(&[a, a.after(&b)]);
+    assert_eq!(rel.len(), 2);
+    assert_eq!(rel[0], Rigid::IDENTITY, "the reference pass's true pose is the identity");
+    // `reference <- pass 1` = `a^-1 ∘ (a ∘ b)` = `b`.
+    let p = glam::DVec3::new(1.0, 2.0, 3.0);
+    let (want, got) = (b.apply(p), rel[1].apply(p));
+    assert!((want - got).length() < 1e-9, "{want:?} != {got:?}");
+    assert!(reference_relative(&[]).is_empty());
+}

@@ -110,7 +110,26 @@ def plane_cut_section(d):
         main = next((a for a in after if abs((a.get("margin_mm") or 0) - 0.5) < 1e-3), after[0])
         o = main.get("outcome") or {}
         key = "%s pass %s" % (row.get("scene"), row.get("pass"))
+        # Every margin the tool ran (0.3 / 0.5 / 1.0 mm): part kept, table left, clutter joined
+        # (`clutter_pieces`: kept pieces that are mostly table or clutter). The margin's name is
+        # its value, so a run with other margins shows up as new keys.
+        margins = {}
+        for entry in after:
+            om = entry.get("outcome") or {}
+            margins["%g" % (entry.get("margin_mm") or 0)] = {
+                "part_kept": om.get("part_kept"),
+                "part_above_margin": om.get("part_above_margin"),
+                "part_total": om.get("part_total"),
+                "table_kept": om.get("table_kept"),
+                "clutter_pieces": om.get("clutter_pieces"),
+                "pieces": om.get("pieces"),
+                "choice": om.get("choice"),
+                "source": entry.get("source"),
+                "fit_offset_mm": num(entry.get("fit_offset_mm")),
+                "fit_angle_deg": num(entry.get("fit_angle_deg")),
+            }
         passes[key] = {
+            "margins": margins,
             "has_table": row.get("has_table"),
             "checked": row.get("checked"),
             "margin_mm": main.get("margin_mm"),
@@ -151,6 +170,73 @@ def verdict_counts(path):
         m = re.match(r"\s+(\d+) of (\d+) passes pass\s*$", line)
         if m:
             return {"ok": int(m.group(1)), "all": int(m.group(2))}
+    return None
+
+
+# ---------------------------------------------------------------------------- alignment
+
+def align_section(d):
+    """`synth_align_consistency`'s results: per scene and pair the direction check, per pass the
+    pose against the truth (`<out>/align_consistency/results.json`)."""
+    path = os.path.join(d, "align_consistency", "results.json")
+    if not os.path.exists(path):
+        return None
+    data = load_json(path)
+    if isinstance(data, dict):
+        return {"__error__": data.get("__error__", "results.json is not a list")}
+    scenes = {}
+    for r in data:
+        name = r.get("scene")
+        if not name:
+            continue
+        scenes[name] = {
+            "passes": [
+                {
+                    "pass": p.get("pass"),
+                    "name": p.get("name"),
+                    "placed": p.get("placed"),
+                    "rotation_error_deg": num(p.get("rotation_error_deg")),
+                    "displacement_mm": num(p.get("displacement_mm")),
+                    "ambiguous": p.get("ambiguous"),
+                }
+                for p in r.get("passes") or []
+            ],
+            "edges": [
+                {
+                    "from": e.get("from_name"),
+                    "to": e.get("to_name"),
+                    "state": e.get("state"),
+                    "accepted": e.get("accepted"),
+                    "consistency": e.get("consistency"),
+                    "agreement_deg": num(e.get("agreement_deg")),
+                    "agreement_mm": num(e.get("agreement_mm")),
+                    "reverse_check_deg": num(e.get("reverse_check_deg")),
+                    "reverse_check_mm": num(e.get("reverse_check_mm")),
+                    "ambiguity_ratio": num(e.get("ambiguity_ratio")),
+                }
+                for e in r.get("edges") or []
+            ],
+            "verdict": r.get("verdict"),
+        }
+    out = {"scenes": scenes}
+    text = os.path.join(d, "align_consistency.txt")
+    if not os.path.exists(text):
+        text = os.path.join(d, "align_consistency", "results.txt")
+    out["verdict"] = align_verdict_counts(text)
+    return out
+
+
+def align_verdict_counts(path):
+    """`ok`, `all` and `failed` from the tool's verdict line (it decides what passes)."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return None
+    for line in reversed(lines):
+        m = re.match(r"\s*Verdict \(tagged scenes\): (\d+) of (\d+) pass, (\d+) failed\s*$", line)
+        if m:
+            return {"ok": int(m.group(1)), "all": int(m.group(2)), "failed": int(m.group(3))}
     return None
 
 
@@ -305,6 +391,7 @@ def write(d):
         "total_seconds": num(meta.get("total_seconds"), 1),
         "scenes": synth_section(d),
         "plane_cut": plane_cut_section(d),
+        "align_consistency": align_section(d),
         "isolation": isolation_section(d),
         "real": real_section(d),
     }
@@ -336,8 +423,9 @@ def main():
         return 0
     if args[0] == "write" and len(args) >= 2:
         s = write(args[1])
-        print("summary: %d scenes, %d plane cut passes, %d isolation passes, real: %s"
+        print("summary: %d scenes, %d plane cut passes, %d alignment scenes, %d isolation passes, real: %s"
               % (len(s["scenes"]), len((s["plane_cut"] or {}).get("passes") or {}),
+                 len((s["align_consistency"] or {}).get("scenes") or {}),
                  len((s["isolation"] or {}).get("passes") or {}), "yes" if s["real"] else "no"))
         return 0
     print(__doc__)
