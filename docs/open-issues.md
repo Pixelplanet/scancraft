@@ -18,14 +18,15 @@ user found in the app, section 4 planned features. Line numbers in the oldest te
    through a thin wall; the hole filler is not the cause and cannot keep it open without bore-wall
    evidence: §2.9, [report](reports/2026-12-01-solid-holes.md).
 3. **Reconstruct's laser-lattice suppression still depends on the support radius** (one pit at the
-   upper hinge, boss C's recess flipping), and a few marker sites remain (M36, M43, S2-M44,
-   S2-M12): §2.4, [relief report](reports/2026-11-29-relief.md).
+   upper hinge, boss C's recess flipping; measured before the 2026-11-29 relief change and not
+   re-swept since), and a few marker sites remain (M36, M43, S2-M44, S2-M12): §2.4,
+   [relief report](reports/2026-11-29-relief.md).
 4. **Alignment can place a trimmed-rim pass 1.2-1.9 mm from the marker fit and show it Good**;
    on turned-over plates neither offered alternative is right: §2.8 item 2, §2.9,
    [align-consistency report](reports/2026-12-02-align-consistency.md).
-5. **Automatic isolation still guesses on plates and table-less bases** (a plate lying on a table
-   can be taken for the table; the ball's base plate is dropped; floating clutter above the cut
-   band joins): §2.5, §2.8 item 4, §2.9 item 4,
+5. **Automatic isolation still guesses on plates and table-less bases** (a plate object on a
+   table is missed while the table is kept; the ball's base plate is dropped; floating clutter
+   above the cut band joins): §2.5, §2.8 item 4, §2.9 item 4,
    [table-isolate fix](reports/2026-12-02-table-isolate-fix.md).
 6. **Live AI masking in the Scan stage** still records background points until the first click and
    does not hold the mask when SAM 2.1 loses the object; no reset/exclude controls: §3.4.
@@ -385,7 +386,8 @@ settings; the spacing estimate with a few points fewer. `cargo test --release -p
 scancraft`: 89 and 88 (3 ignored) pass; the end-to-end test passes.
 
 **Still not right:**
-- **Reconstruct's stray suppression still depends on the support radius.** The spacing is stable
+- **Reconstruct's stray suppression still depends on the support radius (status 2026-12-03: not
+  re-swept after the 2026-11-29 relief change).** The spacing is stable
   now (0.647 mm on the Revo merge, the same with or without the marker fills), but a sweep shows the
   laser-lattice result changes with it: one pit at the upper hinge (−0.6 mm, 8 samples) at
   0.645–0.648 mm, −0.3 mm at 0.650–0.660 (as in v7), four pits at 0.640. Boss C's recess flips between −0.27 and +0.90 mm over
@@ -404,7 +406,8 @@ scancraft`: 89 and 88 (3 ignored) pass; the end-to-end test passes.
 
 ### 2.5 What the synthetic scenes show (2026-11-28, branch `agent/synth-scenes`)
 
-30 synthetic scenes with an exact truth (`crates/scancraft-synth`, README there): plates, vents,
+30 synthetic scenes with an exact truth (`crates/scancraft-synth`, README there; the catalogue
+has grown since, see §2.9 item 5): plates, vents,
 a perforated grille, plates with screw holes / bosses / ribs, domes, balls, cylinders, a saddle,
 a cup, a block with edges, fine relief, fins, the shell like the Revo part (also standing on its
 rim). The simulated scanner was checked against S1-S3's `raw_preview.ply` with
