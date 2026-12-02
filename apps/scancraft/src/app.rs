@@ -238,7 +238,7 @@ impl SolidJob {
             config: scancraft_mesh::SolidConfig {
                 cell_mm: s.solid_cell_mm,
                 detect: s.solid_remove_markers.then(Default::default),
-                surgery: s.solid_close_tunnels.then(scancraft_mesh::SurgeryConfig::default),
+                surgery: s.solid_close_tunnels.then(scancraft_mesh::solid::SurgeryConfig::default),
                 ..Default::default()
             },
             remove_markers: s.solid_remove_markers,
