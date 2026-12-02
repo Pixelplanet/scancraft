@@ -74,8 +74,13 @@ widened margin and not within the floor (a 3.5 mm cut: 5.0 mm reach at the floor
   to the branch before this change (`/tmp/plane-after/results.txt`).
 - `synth_plane_cut --real` on S1/S2/S3: unchanged — S1 291 857 (grid), S2 185 472 (table,
   448 336 inliers, 0.255 mm RMS), S3 335 152 (table, 242 232 inliers, 0.116 mm RMS).
-- `make_solid_of_the_revo_scans_end_to_end`: see the run log below (genus 10 expected).
-- `cargo test --release --workspace -j3`: see below.
+- `make_solid_of_the_revo_scans_end_to_end` (`SCANCRAFT_ALIGN_DATA` and `SCANCRAFT_SOLID_OUT`
+  set): passed, genus 10, 1 component, 2 623 838 triangles, watertight, volume 213 061.6 mm³, wall
+  median 3.018 mm — the same solid as before.
+- `cargo test --release --workspace -j3`: 864 passed, 0 failed, 22 ignored (the branch's 862 plus
+  the two new mesh tests), no compiler warnings. Run in the background because the rebuild after
+  the fusion/mesh changes alone exceeds the 10-minute foreground limit; the log is at
+  `/tmp/workspace-review.log` in the sandbox.
 
 ## Notes
 
