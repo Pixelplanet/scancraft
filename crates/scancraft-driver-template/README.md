@@ -51,8 +51,10 @@ Then:
 ## Run the kit
 
 ```bash
+# the template's own test runs the kit against the fake template:
 cargo test --release -p scancraft-driver-template
-# or against the fake through the example runner (mock is the default there):
+
+# the example runner checks the simulator (driver 'mock'), not the template:
 cargo run --release -p scancraft-driver --example conformance
 ```
 
@@ -67,8 +69,9 @@ let report = scancraft_driver::conformance::connect_and_run(
 assert!(report.is_ok(), "{report}");
 ```
 
-On real hardware, start with `ConformanceOptions { check_declared_modes: false, .. }` until you
-know what the emitters do, then turn the mode check on (extra frames and timeouts are in
+On real hardware, start with `ConformanceOptions::gentle()` (one start and stop after frames; no
+mode switching, no stop before the first frame, no disconnect while streaming), then the defaults
+once the stop paths and the emitters are known (extra frames and timeouts are in
 `ConformanceOptions`). See the guide's safety section.
 
 ## Plug it into the app

@@ -642,9 +642,10 @@ Paste this (filling in the blanks) into a fresh session at the repository root:
 > produces correctly scaled geometry from a flat target and a known object. Follow the safety
 > rules literally: one client at a time, never kill a streaming process, always stop cleanly, no
 > firmware writes. Copy `crates/scancraft-driver-template` for the new crate, run
-> `cargo test --release -p scancraft-driver-template` and
-> `cargo run --release -p scancraft-driver --example conformance` as you go, and finish only when
-> the conformance kit passes on the real device, a recorded pass replays, and the app scans a
+> `cargo test --release -p scancraft-driver-template` and, once the crate exists, its own
+> conformance test (`cargo test --release -p scancraft-driver-<vendor>`) as you go, and finish
+> only when the conformance kit passes on the real device, a recorded pass replays, and the app
+> scans a
 > static and then a handheld object end to end. Report at the end of each phase: what is
 > confirmed, what is inferred, what is blocked and what you need from me (a capture, a scan, a
 > power cycle).
