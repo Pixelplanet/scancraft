@@ -672,6 +672,7 @@ mod tests {
             fine_grazing: scancraft_align::FineMatch::NONE,
             reverse_fine_grazing: scancraft_align::FineMatch::NONE,
             symmetry: None,
+            outline: None,
         };
         let agreement = Agreement { rotation_deg: 178.0, offset_mm: 41.3 };
         let reverse_check = Agreement { rotation_deg: 0.34, offset_mm: 2.07 };
