@@ -4,7 +4,8 @@
 //!
 //! All measurements are made against the exact true shape (`Truth::part`), never against the
 //! reference mesh, except where the true surface has to be sampled (the reference mesh's
-//! vertices lie on it).
+//! vertices lie on it). It also carries the rules `synth_align_consistency` judges Align All by
+//! ([`alignment_problems`], [`reference_relative`]).
 
 use std::collections::HashMap;
 
