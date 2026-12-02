@@ -313,19 +313,34 @@ pub(crate) fn solid_message(r: &scancraft_mesh::SolidReport, analysis: &scancraf
 }
 
 /// What Make Solid's status line says about the marked kept-open places: how many were cut, out of
-/// how many were marked (a mark off the solid, or with no material in its cylinder, is not cut).
-pub(crate) fn kept_open_message(cut: usize, asked: usize) -> String {
+/// how many were marked, and why the others were not (`no_axis`: the mark has no usable
+/// direction; the rest have a cylinder that holds no material, so they lie outside the solid).
+pub(crate) fn kept_open_message(cut: usize, asked: usize, no_axis: usize) -> String {
     let places = |n: usize| if n == 1 { "1 place".to_string() } else { format!("{n} places") };
-    if cut == 0 {
-        return " · no place could be cut open: the marks are outside the solid".to_string();
+    if asked == 0 {
+        return String::new();
     }
     if cut >= asked {
         return format!(" · {} kept open", places(cut));
     }
     let left = asked - cut;
-    let marks = if left == 1 { "1 mark lies".to_string() } else { format!("{left} marks lie") };
+    let no_axis = no_axis.min(left);
+    let no_material = left - no_axis;
+    let mut reasons = Vec::new();
+    if no_material > 0 {
+        let marks = if no_material == 1 { "1 mark lies".to_string() } else { format!("{no_material} marks lie") };
+        reasons.push(format!("{marks} outside the solid"));
+    }
+    if no_axis > 0 {
+        let marks = if no_axis == 1 { "1 mark".to_string() } else { format!("{no_axis} marks") };
+        reasons.push(format!("{marks} could not be cut"));
+    }
+    let why = reasons.join(", ");
+    if cut == 0 {
+        return format!(" · no place could be cut open: {why}");
+    }
     let word = if asked == 1 { "place" } else { "places" };
-    format!(" · {cut} of {asked} {word} kept open: {marks} outside the solid")
+    format!(" · {cut} of {asked} {word} kept open: {why}")
 }
 
 /// The lines the status line carries at most; the Make Solid card shows every one.
@@ -3543,7 +3558,7 @@ impl ScanCraftApp {
                         if asked > 0 {
                             // Count the sites that were actually cut: a stale mark (an orientation
                             // after the mark was set) cuts nothing and must not be claimed.
-                            message.push_str(&kept_open_message(solid.report.keep_open_cut_sites, asked));
+                            message.push_str(&kept_open_message(solid.report.keep_open_cut_sites, asked, solid.report.keep_open_no_axis));
                         }
                         let offsets = solid_offset_lines(&solid.report, &names);
                         JobResult::Mesh { mesh: solid.mesh, analysis, message, offsets: (!offsets.is_empty()).then_some(offsets) }
@@ -4580,11 +4595,23 @@ mod tests {
 
     #[test]
     fn the_kept_open_status_counts_the_places_that_were_cut() {
-        assert_eq!(kept_open_message(2, 2), " · 2 places kept open");
-        assert_eq!(kept_open_message(1, 1), " · 1 place kept open");
-        assert_eq!(kept_open_message(0, 1), " · no place could be cut open: the marks are outside the solid");
-        assert_eq!(kept_open_message(1, 2), " · 1 of 2 places kept open: 1 mark lies outside the solid");
-        assert_eq!(kept_open_message(1, 3), " · 1 of 3 places kept open: 2 marks lie outside the solid");
+        assert_eq!(kept_open_message(2, 2, 0), " · 2 places kept open");
+        assert_eq!(kept_open_message(1, 1, 0), " · 1 place kept open");
+        assert_eq!(kept_open_message(0, 1, 0), " · no place could be cut open: 1 mark lies outside the solid");
+        assert_eq!(kept_open_message(1, 2, 0), " · 1 of 2 places kept open: 1 mark lies outside the solid");
+        assert_eq!(kept_open_message(1, 3, 0), " · 1 of 3 places kept open: 2 marks lie outside the solid");
+        assert_eq!(kept_open_message(0, 0, 0), "");
+    }
+
+    #[test]
+    fn the_kept_open_status_gives_the_reason_when_the_mark_has_no_usable_axis() {
+        // A mark without a direction (or radius) is not "outside the solid": it could not be cut.
+        assert_eq!(kept_open_message(0, 1, 1), " · no place could be cut open: 1 mark could not be cut");
+        assert_eq!(kept_open_message(0, 2, 2), " · no place could be cut open: 2 marks could not be cut");
+        assert_eq!(kept_open_message(1, 2, 1), " · 1 of 2 places kept open: 1 mark could not be cut");
+        // Both reasons in one line: outside first, then could not be cut.
+        assert_eq!(kept_open_message(1, 3, 1), " · 1 of 3 places kept open: 1 mark lies outside the solid, 1 mark could not be cut");
+        assert_eq!(kept_open_message(0, 2, 1), " · no place could be cut open: 1 mark lies outside the solid, 1 mark could not be cut");
     }
 
     #[test]
@@ -7518,6 +7545,36 @@ mod tests {
         app.passes[0].layer.visible = true;
         app.poll_jobs();
         assert!(app.busy.is_none() && app.plane_apply_blocked().is_none(), "shown again, the card works as before");
+    }
+
+    #[test]
+    fn the_demo_project_pass_has_no_table_and_plane_cut_keeps_almost_all_of_it() {
+        // The demo project's object is a block with a sphere and smaller parts on it, scanned in
+        // a ring from above: no table. Its top face is the largest plane and once passed the
+        // table checks, so Plane Cut started on it and deleted 43.1 k of 46.7 k points (nearly
+        // the whole object). A table has almost nothing below it on that side; this face has
+        // the object's sides under it.
+        let dir = temp_dir("demo-plane-table").join("Demo");
+        crate::dev::write_demo_project(&dir).unwrap();
+        let mut app = app();
+        app.open_project(dir.clone());
+        finish_job(&mut app);
+        assert_eq!(app.passes.len(), 2, "{}", app.status);
+        app.passes[1].layer.visible = false;
+        app.settings.plane_isolate = false;
+        open_plane_cut(&mut app);
+        let (removed, total, _) = app.plane_counts().expect("the count");
+        let s = app.plane_cut.as_ref().unwrap();
+        eprintln!("demo plane cut: source {:?}, rms {:?}, removes {removed} of {total} · {}", s.source, s.fit_rms_mm, app.status);
+        assert_ne!(s.source, crate::plane_cut::PlaneSource::Table, "the block's top face is no table");
+        assert!(app.status.contains("No table found"), "{}", app.status);
+        assert!(removed * 10 < total, "the cut deletes {removed} of {total} points");
+        app.run_tool(Tool::PlaneCut);
+        finish_job(&mut app);
+        let own = app.passes[0].edit.as_ref().expect("cut");
+        assert!(own.len() * 10 > total * 9, "the cut kept {} of {total} points", own.len());
+        release(&mut app);
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 
     #[test]
