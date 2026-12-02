@@ -216,7 +216,25 @@ All three are the same shape: both sides add to the same declarations in the Mak
 - `apps/scancraft/src/app_project.rs` — `processing_settings` records both `solid_keep_open` and
   `solid_close_tunnels`.
 - `apps/scancraft/src/ui_panels.rs` — the Make Solid card shows both the kept-open section and the
-  close-tunnels checkbox.
+  close-tunnels checkbox. Textually both sat next to each other; the card holds `let s = &mut
+  app.settings`, and `solid_keep_section(app, ui)` needs `&mut app`. On `dev` that call is the
+  last use of `s`, so the borrow ends before it; with the checkbox added after it, `s` was used
+  again after the section. Resolution: the close-tunnels checkbox comes first, then
+  `solid_keep_section(app, ui)` (both still in the same card, after "Sharp edges from …").
+
+### Semantic conflict fixed after the textual merge
+
+The merge compiled only after two adjustments (commit "fix: adapt rim-slits-2 to the merged Make
+Solid API"):
+
+- `SolidJob::from_settings` gained a second argument `Vec<KeepOpenSite>` on `dev` (hole-select).
+  Rim-slits-2's two calls in `the_close_tunnels_setting_reaches_make_solid_and_is_saved_with_the_
+  project` passed one argument; they now pass `Vec::new()` (the test is about the surgery setting,
+  not kept-open places).
+- The `ui_panels.rs` borrow described above.
+
+Neither changes behaviour: the default path of Make Solid is the same (surgery off, no kept-open
+places).
 
 `crates/scancraft-mesh/examples/solid_ply.rs` auto-merged: its env list carries `KEEP_OPEN` and
 the `SURGERY` names, and the import has both `keep_open_site` and `SurgeryConfig`.

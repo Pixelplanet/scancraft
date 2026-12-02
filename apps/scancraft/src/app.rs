@@ -4645,9 +4645,9 @@ mod tests {
         // Off by default: the surgery costs time and the round-1 default was off until measured.
         let mut s = Settings::default();
         assert!(!s.solid_close_tunnels);
-        assert!(SolidJob::from_settings(&s).config.surgery.is_none(), "off: Make Solid runs without the surgery");
+        assert!(SolidJob::from_settings(&s, Vec::new()).config.surgery.is_none(), "off: Make Solid runs without the surgery");
         s.solid_close_tunnels = true;
-        assert!(SolidJob::from_settings(&s).config.surgery.is_some(), "the checkbox reaches Make Solid");
+        assert!(SolidJob::from_settings(&s, Vec::new()).config.surgery.is_some(), "the checkbox reaches Make Solid");
         // Saved with the project's processing settings, so a reopened project records how its
         // result was made (like the cell size and the marker switch).
         let mut app = app();
