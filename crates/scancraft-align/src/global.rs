@@ -334,11 +334,12 @@ fn better_through_wall(candidates: &[Candidate]) -> Option<usize> {
         .iter()
         .enumerate()
         .skip(1)
-        .filter(|(_, c)| c.alignment.quality.wall().is_some() && c.verdict() != Verdict::Poor)
+        .filter(|(_, c)| c.alignment.quality.wall().is_some_and(|w| w.fraction >= 0.3) && c.verdict() != Verdict::Poor)
         .filter(|(_, c)| c.score() >= 0.05 * best.score().max(1e-6))
         .filter(|(_, c)| {
             c.outline.is_some_and(|o| {
-                o.matched >= 1
+                o.comparable >= 500
+                    && o.matched >= 1
                     && o.target_openings + o.source_openings >= 2
                     && o.unmatched_mm2 * 1.2 + 1.0 <= best_mm2
                     && o.unmatched_mm2 + 8.0 <= best_mm2

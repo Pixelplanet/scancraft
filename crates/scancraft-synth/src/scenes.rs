@@ -49,6 +49,8 @@ const BUILDERS: &[(&str, Builder)] = &[
     ("flat_markers", flat_markers),
     ("flat_marker_holes", flat_marker_holes),
     ("flat_vents", flat_vents),
+    ("heldout_faces_a", heldout_faces_a),
+    ("heldout_faces_b", heldout_faces_b),
     ("perforated_grille", perforated_grille),
     ("flat_two_pass_offset", flat_two_pass_offset),
     ("flat_two_pass_tilt", flat_two_pass_tilt),
@@ -446,6 +448,55 @@ fn flat_two_pass_offset(name: &str) -> Scene {
         json!({"overlap_x_mm": [-20, 20], "depth_bias_mm": 0.15}),
         probes,
     ));
+    s
+}
+
+/// Held-out two-face plates for the alignment through-wall check (`docs/reports/2026-12-03-align-two-face.md`):
+/// a different outline, thickness, hole sizes and patterns than `flat_vents` and
+/// `perforated_grille`, which the check was developed on, so a result here is out of sample.
+fn heldout_faces_a(name: &str) -> Scene {
+    heldout_faces(name, 0)
+}
+
+fn heldout_faces_b(name: &str) -> Scene {
+    heldout_faces(name, 1)
+}
+
+fn heldout_faces(name: &str, variant: u8) -> Scene {
+    let (hx, hy, thick) = if variant == 0 { (48.0, 32.0, 2.4) } else { (40.0, 36.0, 3.2) };
+    let mut cuts: Vec<Shape> = Vec::new();
+    if variant == 0 {
+        // Three round holes of different sizes and two slots, none symmetric under a half turn,
+        // plus a blind groove (a floor, not an opening).
+        for &(x, y, r) in &[(-30.0f64, 12.0f64, 2.0f64), (5.0, -18.0, 3.2), (31.0, 9.0, 1.7)] {
+            cuts.push(prism(Profile2::Circle { center: [x, y], radius: r }, -10.0, 10.0));
+        }
+        for &(x, y) in &[(-12.0f64, 20.0f64), (22.0, -7.0)] {
+            cuts.push(prism(Profile2::Stadium { a: [x, y - 6.0], b: [x, y + 6.0], radius: 1.4 }, -10.0, 10.0));
+        }
+        cuts.push(prism(Profile2::Stadium { a: [-42.0, -26.0], b: [-6.0, -26.0], radius: 1.5 }, -1.2, 10.0));
+    } else {
+        // A rectangular window and four holes of two sizes on an irregular grid.
+        cuts.push(prism(Profile2::RoundRect { center: [-8.0, 6.0], half: [14.0, 7.0], radius: 2.0 }, -10.0, 10.0));
+        for &(x, y, r) in &[(-28.0f64, -20.0f64, 2.6f64), (26.0, 22.0, 2.6), (24.0, -22.0, 1.4), (-26.0, 24.0, 1.4)] {
+            cuts.push(prism(Profile2::Circle { center: [x, y], radius: r }, -10.0, 10.0));
+        }
+    }
+    let part = Shape::subtract(plate(hx, hy, thick), cuts);
+    let mut s = new_scene(
+        name,
+        "Held-out two-face plate for the alignment through-wall check: a top pass and a pass of the plate turned over onto a table, each on a table with clutter. The through-holes and slots have no symmetry under a half turn or a fold, so the true placement is the only one where both faces show the same openings.",
+        part,
+        [[-hx, -hy, -thick], [hx, hy, 0.0]],
+        &["flat", "multi_pass", "heldout"],
+    );
+    s.passes.push(PassSpec::new("top", above(DVec3::ZERO)));
+    let mut bottom = PassSpec::new("bottom", below(d3(0.0, 0.0, -thick)));
+    bottom.scan_pose = turned_over(0.0, if variant == 0 { -37.0 } else { 51.0 }, if variant == 0 { 22.0 } else { -18.0 }, if variant == 0 { -14.0 } else { 9.0 });
+    bottom.depth_bias_mm = if variant == 0 { 0.08 } else { 0.12 };
+    s.passes.push(bottom);
+    table_with_clutter(&mut s, 0, -thick, 1.0);
+    table_with_clutter(&mut s, 1, 0.0, -1.0);
     s
 }
 
