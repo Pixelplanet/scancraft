@@ -11,37 +11,42 @@ user found in the app, section 4 planned features. Line numbers in the oldest te
 
 ## State on 2026-12-03 (ten open items, most user impact first)
 
-1. **Thin rim slits/handles in Make Solid's solid** (genus 10 on the real shell). The handle
+1. **Moving-scanner tests are still the main gap** ([HANDOFF](HANDOFF.md) §5): only Full-field HD
+   with Feature/Marker tracking was tried handheld, on the older firmware v5.3.94. VCSEL, Hybrid,
+   the laser modes and Color tracking have never run with a moving scanner on v5.3.99, where the
+   IMU is off. A recording plus a headless replay is the analysis route; replay tools still cover
+   Full-field only.
+2. **Thin rim slits/handles in Make Solid's solid** (genus 10 on the real shell). The handle
    surgery reaches genus 3 but is off by default because it costs 32-38 s and its caps are still
    centroid fans: §2.9, [report](reports/2026-12-02-rim-slits-2.md).
-2. **Bracket screw holes stay closed in the solid.** The Poisson solve closes a small clear hole
+3. **Bracket screw holes stay closed in the solid.** The Poisson solve closes a small clear hole
    through a thin wall; the hole filler is not the cause and cannot keep it open without bore-wall
    evidence: §2.9, [report](reports/2026-12-01-solid-holes.md).
-3. **Reconstruct's laser-lattice suppression still depends on the support radius** (one pit at the
+4. **Reconstruct's laser-lattice suppression still depends on the support radius** (one pit at the
    upper hinge, boss C's recess flipping; measured before the 2026-11-29 relief change and not
    re-swept since), and a few marker sites remain (M36, M43, S2-M44, S2-M12): §2.4,
    [relief report](reports/2026-11-29-relief.md).
-4. **Alignment can place a trimmed-rim pass 1.2-1.9 mm from the marker fit and show it Good**;
+5. **Alignment can place a trimmed-rim pass 1.2-1.9 mm from the marker fit and show it Good**;
    on turned-over plates neither offered alternative is right: §2.8 item 2, §2.9,
    [align-consistency report](reports/2026-12-02-align-consistency.md).
-5. **Automatic isolation still guesses on plates and table-less bases** (a plate object on a
+6. **Automatic isolation still guesses on plates and table-less bases** (a plate object on a
    table is missed while the table is kept; the ball's base plate is dropped; floating clutter
    above the cut band joins): §2.5, §2.8 item 4, §2.9 item 4,
    [table-isolate fix](reports/2026-12-02-table-isolate-fix.md).
-6. **Live AI masking in the Scan stage** still records background points until the first click and
+7. **Live AI masking in the Scan stage** still records background points until the first click and
    does not hold the mask when SAM 2.1 loses the object; no reset/exclude controls: §3.4.
-7. **USB: phase 3 (the Windows Media Foundation / KS binding) is not built**, so the app cannot
+8. **USB: phase 3 (the Windows Media Foundation / KS binding) is not built**, so the app cannot
    use USB yet; colour, Hybrid 640x2560 and the flat-target check are open on the device: §4.3.
-8. **AI agent tool catalogue is a design**: the alignment use case needs a fine-detail check before
+9. **AI agent tool catalogue is a design**: the alignment use case needs a fine-detail check before
    it can be recommended, and `holes.through` / `view.render` are missing: §4.4,
    [report](reports/2026-12-02-ai-tools.md).
-9. **Installer / Windows paths not verified here**: the AI-model download task was not compiled or
-   run, and no real double-click of a project file has been tried; the icon wiring was built and
-   checked on Windows by the icon job: §4.1, §4.6, §3.5,
-   [ai-entry open points](reports/2026-12-02-ai-entry.md).
-10. **Thresholds are tuned on synthetic scenes and three real scans** (marker cut-outs, mesher
-    edges, isolation, solid-tilt pair checks), and every GUI change is covered only by headless
-    tests in the pool: §2.5, §2.8, §3.5.
+10. **Installer / Windows paths not verified here**: the AI-model download task was not compiled
+    or run, and no real double-click of a project file has been tried; the icon wiring was built
+    and checked on Windows by the icon job: §4.1, §4.6, §3.5,
+    [ai-entry open points](reports/2026-12-02-ai-entry.md).
+
+Every remaining number is measured on synthetic scenes plus the three Revo scans, and GUI changes
+are covered by headless tests in the pool (§2.5, §2.8, §3.5).
 
 Fixed since the last refresh (details at each heading): 1.1-1.4, 1.6, 1.7, 2.2 (creases),
 3.1, 3.2, 3.3, the Clean step's P0/P1/P4/P8 (§2.6), relief (§2.8 item 1), Align All ambiguity
