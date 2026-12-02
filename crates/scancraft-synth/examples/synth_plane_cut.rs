@@ -47,7 +47,7 @@ use scancraft_synth::sdf::{Rigid, Shape};
 use scancraft_synth::write::Truth;
 use serde_json::{json, Value};
 
-const SCENES_WITH_TABLE_CHECKED: [&str; 8] = ["perforated_grille", "relief_fine", "flat_vents", "plate_screws_bosses_ribs", "box_edges", "flat_markers", "cup_rim_partial", "shell_on_rim"];
+const SCENES_WITH_TABLE_CHECKED: [&str; 10] = ["perforated_grille", "relief_fine", "flat_vents", "plate_screws_bosses_ribs", "box_edges", "flat_markers", "cup_rim_partial", "shell_on_rim", "cut_join_shell", "cut_join_table"];
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();

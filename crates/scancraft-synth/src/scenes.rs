@@ -79,6 +79,10 @@ const BUILDERS: &[(&str, Builder)] = &[
     ("dome_bare_table", dome_bare_table),
     ("cylinder_r15_bare_table", cylinder_r15_bare_table),
     ("flat_plate_bare_table", flat_plate_bare_table),
+    ("cut_join_shell", cut_join_shell),
+    ("cut_join_table", cut_join_table),
+    ("align_rim_trimmed", align_rim_trimmed),
+    ("align_no_overlap", align_no_overlap),
 ];
 
 // ---------------------------------------------------------------------------------------------
@@ -1489,5 +1493,171 @@ fn cylinder_r15_bare_table(name: &str) -> Scene {
 fn flat_plate_bare_table(name: &str) -> Scene {
     let mut s = flat_base(name, "Plain plate 100 x 80 x 4 mm lying on a bare table (slab only, no clutter): the plate is a flat piece lying on the table, the table about 60 % of the pass.", &["flat", "table", "bare_table"]);
     bare_table(&mut s, 0, -4.0, 1.0);
+    s
+}
+
+// ---------------------------------------------------------------------------------------------
+// Evaluation coverage: the Plane Cut fragment join and the alignment direction check
+
+/// The slab of [`bare_table`] plus `parts` standing or lying on it, as one support shape. All of
+/// it is table points (label 2), as a scanner's preview holds the support and what stands on it.
+fn table_with_parts(scene: &mut Scene, pass: usize, top: f64, parts: Vec<Shape>) {
+    let (lo, hi) = (v3(scene.bounds[0]), v3(scene.bounds[1]));
+    let c = 0.5 * (lo + hi);
+    let m = crate::scan::TABLE_MARGIN_MM;
+    let half = [0.5 * (hi.x - lo.x) + m + 2.0, 0.5 * (hi.y - lo.y) + m + 2.0, 2.5];
+    let mut all = vec![Shape::Box { center: [c.x, c.y, top - 2.5], half, round: 0.0 }];
+    all.extend(parts);
+    scene.passes[pass].table = Some(Shape::Union { parts: all });
+}
+
+/// A marker block standing on a 3 mm foam pad, with two stickers on its top (table points, as on
+/// a real scan). The foam brings the piece down to the support, so it is a resting piece even
+/// though the block itself starts above the cut band.
+fn foam_marker_block(scene: &mut Scene, pass: usize, top: f64, at: [f64; 2]) -> Vec<Shape> {
+    let [x, y] = at;
+    let foam = Shape::Box { center: [x, y, top + 1.5], half: [7.0, 5.0, 1.5], round: 0.2 };
+    let block = Shape::Box { center: [x, y, top + 9.0], half: [6.0, 4.0, 6.0], round: 0.5 };
+    for dx in [-2.8, 2.8] {
+        let mut st = Sticker::standard(format!("T{}-{}", pass + 1, scene.stickers.len() + 1), d3(x + dx, y, top + 15.0), DVec3::Z).styled(RingStyle::Thin, 1);
+        st.on_table_of_pass = Some(pass);
+        scene.stickers.push(st);
+    }
+    vec![foam, block]
+}
+
+/// A cable of `radius` lying on the support along the segment a-b.
+fn cable(a: [f64; 3], b: [f64; 3], radius: f64) -> Shape {
+    Shape::Cylinder { a, b, radius }
+}
+
+/// The support's edge curled up into a rolled lip (a tube of `radius`, wall 1.5 mm) standing on it.
+fn curled_edge(at: [f64; 2], top: f64, radius: f64, height: f64) -> Shape {
+    Shape::subtract(
+        Shape::Cylinder { a: [at[0], at[1], top], b: [at[0], at[1], top + height], radius },
+        vec![Shape::Cylinder { a: [at[0], at[1], top - 1.0], b: [at[0], at[1], top + height + 1.0], radius: radius - 1.5 }],
+    )
+}
+
+/// A thin sheet of support residue lying on it, tilted by `deg` about x through its centre (the
+/// support is not quite flat, or the sheet is not quite lying on it).
+fn tilted_sheet(at: [f64; 2], half: [f64; 2], deg: f64, top: f64) -> Shape {
+    let sheet = Shape::Box { center: [at[0], at[1], top + 0.75], half: [half[0], half[1], 0.75], round: 0.0 };
+    sheet.placed(tilt([1.0, 0.0, 0.0], deg, d3(at[0], at[1], top + 0.75), [0.0, 0.0, 0.0]))
+}
+
+/// The Plane Cut fragment join when the lower shell above the cut is split into fragments: the
+/// body floats 3 mm above two lower-shell fragments a scan lost the band between, so the wide
+/// gap of `choose_on_table` has to rejoin them, while the clutter round the cut stays out: a
+/// 3 mm speckle 5 mm beside a fragment's wall (lowest point 1.5 mm above the table, in the cut
+/// band), a cable lying across 4 mm off, the support's edge curled up, a tilted sheet of residue
+/// and a marker block on a foam pad near the foot.
+fn cut_join_shell(name: &str) -> Scene {
+    let body = Shape::Box { center: [0.0, 0.0, 40.0], half: [30.0, 20.0, 20.0], round: 1.0 };
+    let fragment = |x: f64| Shape::Box { center: [x, 0.0, 10.5], half: [11.0, 6.0, 6.5], round: 0.5 };
+    let part = Shape::Union { parts: vec![body, fragment(-15.0), fragment(15.0)] };
+    let mut s = new_scene(
+        name,
+        "The lower shell above a Plane Cut split into fragments by scan gaps: a body 60 x 40 x 40 mm (z 20..60) and two lower-shell fragments (22 x 12 x 13 mm, z 4..17) 3 mm below it and 4 mm apart, all floating above a table. The fragments only rejoin through the wide gap well above the cut band. Clutter round the cut that must stay out: a cable lying across the support, the support's edge curled up into a rolled lip, a thin sheet of residue tilted 0.5 deg, and a marker block on a 3 mm foam pad near the foot.",
+        part,
+        [[-45.0, -30.0, -3.0], [45.0, 30.0, 60.0]],
+        &["cut", "plane_cut", "join", "fragments"],
+    );
+    let mut p = PassSpec::new("above", around(d3(0.0, 0.0, 18.0)));
+    p.max_incidence_deg = 80.0;
+    s.passes.push(p);
+    // The foam pad and its block first: `synth_plane_cut` takes the first box above the slab as
+    // the marker block that says which side of the support is up.
+    let mut clutter = foam_marker_block(&mut s, 0, 0.0, [40.0, -30.0]);
+    clutter.extend([
+        cable([-40.0, -20.0, 3.0], [40.0, -20.0, 3.0], 3.0),
+        curled_edge([48.0, 22.0], 0.0, 8.0, 6.0),
+        tilted_sheet([-20.0, 16.0], [20.0, 7.0], 0.5, 0.0),
+    ]);
+    table_with_parts(&mut s, 0, 0.0, clutter);
+    s
+}
+
+/// The Plane Cut fragment join with a part that stands on the support (the chosen piece is the
+/// part itself): the same clutter round the cut as [`cut_join_shell`], all of it resting on or
+/// lying on the support, so the join must keep it out while it keeps the whole part.
+fn cut_join_table(name: &str) -> Scene {
+    let part = Shape::Box { center: [0.0, 0.0, 15.0], half: [30.0, 20.0, 15.0], round: 1.0 };
+    let mut s = new_scene(
+        name,
+        "A 60 x 40 x 30 mm part standing on a table, with the clutter of a real scan round the cut that must stay out of it: a 3 mm speckle 5 mm beside its +X wall (z 1..4, in the cut band), a cable lying across the table 8 mm off, the table's edge curled up, a thin sheet of residue tilted 0.4 deg 3 mm off its +Y wall, and a marker block on a 3 mm foam pad 5 mm off its -Y wall.",
+        part,
+        [[-32.0, -22.0, -3.0], [32.0, 22.0, 30.0]],
+        &["cut", "plane_cut", "join", "table"],
+    );
+    let mut p = PassSpec::new("above", around(d3(0.0, 0.0, 12.0)));
+    p.max_incidence_deg = 80.0;
+    s.passes.push(p);
+    let mut clutter = vec![
+        Shape::Box { center: [36.5, 0.0, 2.5], half: [1.0, 1.0, 1.5], round: 0.0 },
+        cable([38.0, -40.0, 3.0], [38.0, 40.0, 3.0], 3.0),
+        curled_edge([-46.0, 24.0], 0.0, 8.0, 6.0),
+        tilted_sheet([0.0, 30.0], [20.0, 7.0], 0.4, 0.0),
+    ];
+    clutter.extend(foam_marker_block(&mut s, 0, 0.0, [12.0, -30.0]));
+    table_with_parts(&mut s, 0, 0.0, clutter);
+    s
+}
+
+/// The shell of [`shell_two_pass`] with the outside pass reduced to its rim band, as cleaning
+/// leaves it: Plane Cut at the grid trims the bottom of S1's rim, and what still overlaps the
+/// inside pass is a narrow band along the rim. The unseeded reverse search has little to hold on
+/// to there (it lands 179 deg off) while the forward search (inside onto the outside band) finds
+/// the pose — the case the seeded reverse ICP was added for
+/// (`docs/reports/2026-12-02-align-consistency.md`). On this narrow band the seeded check's
+/// reverse fit slides more than 10 mm along the surface, so Align All still refuses the edge: the
+/// scene pins that (`align_refuse`): for Align All the pose is a guess between it and a half-turn
+/// rival, so it must not be placed. The built-in rim pair in `synth_align_consistency` is the
+/// scene where the check confirms.
+fn align_rim_trimmed(name: &str) -> Scene {
+    let mut s = shell_two_pass(name);
+    // A notch in the +X outside wall near the rim: the band alone is symmetric under a half turn
+    // (a rival that then keeps the seeded check from confirming the pose), the notch breaks that
+    // and both passes see it (the inside pass keeps the same band).
+    s.part = Shape::subtract(s.part, vec![Shape::Box { center: [60.4, 20.0, 4.5], half: [1.6, 5.0, 2.5], round: 0.0 }]);
+    // The alignment does not need the table, and with the wider band clip its clutter would join
+    // the inside pass.
+    s.passes[1].table = None;
+    s.stickers.retain(|st| st.on_table_of_pass.is_none());
+    s.description = "The shell of shell_two_pass with the outside pass trimmed by cleaning: Plane Cut at the grid takes the bottom of its rim, and what overlaps the inside pass is the rim band from z = 0.8 to 9 mm. The inside pass keeps the whole inside plus that band, as S3 does on the real part. Align All must place the inside pass (the forward search finds the pose; the unseeded reverse search has only the narrow band, and the seeded reverse ICP has to confirm it).".into();
+    s.tags = ["shell", "thin_wall", "multi_pass", "rim_overlap", "rim_trimmed", "align_refuse"].iter().map(|t| t.to_string()).collect();
+    let outer = Shape::SmoothIntersect {
+        a: Box::new(Shape::Box { center: [0.0, 0.0, 5.0], half: [60.0, 40.0, 30.0], round: 12.0 }),
+        b: Box::new(Shape::Sphere { center: [0.0, 0.0, 35.0 - 150.0], radius: 150.0 }),
+        k: 6.0,
+    };
+    // The outside pass: the rim band only (0.8 mm of the rim edge trimmed).
+    s.passes[0].clip = vec![Region::Within { shape: Box::new(Shape::Box { center: [0.0, 0.0, 4.9], half: [65.0, 45.0, 4.1], round: 0.0 }) }];
+    // The inside pass: the inner faces everywhere, plus the rim band.
+    let inner = Shape::Inset { shape: Box::new(outer), by: 1.25 };
+    s.passes[1].clip = vec![Region::Within {
+        shape: Box::new(Shape::Union { parts: vec![inner, Shape::Box { center: [0.0, 0.0, 4.9], half: [65.0, 45.0, 4.1], round: 0.0 }] }),
+    }];
+    s
+}
+
+/// The control for it: two passes of the shell that share no surface at all (the outside near the
+/// rim on +X, the inside of the -X half). No pose is right, so Align All must refuse to place the
+/// second pass instead of inventing one.
+fn align_no_overlap(name: &str) -> Scene {
+    let mut s = shell_two_pass(name);
+    s.description = "The control for the alignment direction check: pass 1 is the outside of the shell near the rim on the +X side only, pass 2 the inside of the opposite (-X) half. They share no surface, so no pose is right: Align All must leave pass 2 unplaced (or place it at least 2 deg / 3 mm from the truth) instead of inventing a placement.".into();
+    s.tags = ["shell", "thin_wall", "multi_pass", "no_overlap", "align_refuse"].iter().map(|t| t.to_string()).collect();
+    let outer = Shape::SmoothIntersect {
+        a: Box::new(Shape::Box { center: [0.0, 0.0, 5.0], half: [60.0, 40.0, 30.0], round: 12.0 }),
+        b: Box::new(Shape::Sphere { center: [0.0, 0.0, 35.0 - 150.0], radius: 150.0 }),
+        k: 6.0,
+    };
+    s.passes[0].clip = vec![Region::Within { shape: Box::new(Shape::Box { center: [38.0, 0.0, 3.0], half: [23.0, 42.0, 4.0], round: 0.0 }) }];
+    s.passes[1].table = None;
+    s.passes[1].clip = vec![Region::Within {
+        shape: Box::new(intersect(vec![Shape::Inset { shape: Box::new(outer), by: 1.25 }, Shape::Box { center: [-38.0, 0.0, 17.0], half: [23.0, 42.0, 18.0], round: 0.0 }])),
+    }];
+    s.stickers.retain(|st| st.on_table_of_pass.is_none());
     s
 }
