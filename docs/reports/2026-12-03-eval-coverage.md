@@ -6,8 +6,8 @@ fragment join after the cut (`scancraft-fusion::segment_on_table`, the per-pair 
 `docs/reports/2026-12-02-table-isolate-fix.md`) or Align All's seeded reverse-ICP confirmation
 (`docs/reports/2026-12-02-align-consistency.md`, cases 3c/5a).
 
-No library behaviour changed: scenes, an evaluation tool, `tools/eval`, and a new ignored
-real-data test only.
+No scan library behaviour changed: scenes, evaluation tools (with helpers in
+`scancraft_synth::eval`), `tools/eval`, and a new ignored real-data test only.
 
 ## 1. Plane Cut join scenes (`crates/scancraft-synth/src/scenes.rs`)
 
@@ -82,8 +82,13 @@ crate's own synthetic rim pair (`scancraft_align::synthetic`, the scene of
 `graph::tests::a_rim_only_overlap_is_placed_when_only_one_unseeded_search_finds_the_pose`).
 Per pair it writes the state, verdict, consistency kind, unseeded agreement, seeded reverse check
 and rival; per pass whether it was placed, the rotation error and the largest displacement over
-its points. Scenes tagged `align_place` / `align_refuse` / `align_unconfirmed` have their
-expectation checked and the result in `results.json`:
+its points. The pose error is judged against `reference <- pass` (`eval::reference_relative`), the
+frame `align_all` returns, not against `pass_to_part` directly. Scenes tagged `align_place` /
+`align_refuse` / `align_unconfirmed` have their expectation checked
+(`eval::alignment_problems`) and the result in `results.json`. `align_refuse` fails only a wrong
+pose presented as a placement: an unflagged placement away from the truth (≥ 2° / 3 mm); not
+placed, a correct placement, and a wrong pose the app flags ambiguous all pass (see the review
+fix in §4, finding 1):
 
 | entry | must be | measured (`e7508d4`) |
 | --- | --- | --- |
@@ -135,12 +140,17 @@ tools/eval/compare.py $HOME/eval/base $HOME/eval/tip2
 
 **1 963 rows are keys that only exist in the tip run**: the 4 new scenes, the per-margin Plane
 Cut values of every pass (53 passes x 3 margins) and the whole `align_consistency` section.
-The other 4 rows are aggregates over the scene set, not per-scene numbers:
+The other 4 rows were aggregates over the scene set, not per-scene numbers (finding 6's fix
+removes two of them, see below):
 
 - `plane_cut.verdict.ok` / `plane_cut.verdict.all`: 16 → 18, the two new scenes are checked
   passes now;
 - `isolation.lowest.pass` / `isolation.lowest.share`: the lowest part-only kept share over all
-  passes is now `align_no_overlap` (30.6 %, a partial outside band) where it was 100 %.
+  passes was `align_no_overlap` (30.6 %, a partial outside band) where it was 100 %. Review fix
+  (run 2, §4 finding 6) leaves the `align_*` scenes out of that aggregate: re-running
+  `synth_isolation` on the tip's folder with the fixed tool gives every per-pass row identical to
+  the tip run's and `100.0 % (dome_bare_table pass 1)`, the base's value. **The corrected
+  comparison is 1 965 of 4 422: 1 963 keys only in the tip and the 2 Plane Cut verdict counts.**
 
 **Every existing per-scene, per-pass and real-scan number is identical** (Plane Cut kept/table/
 pieces/fit at every margin, isolation per pass, the real Make Solid: genus 10, wall 3.018 mm).
@@ -155,6 +165,59 @@ and says 18 of 18. Two worktrees of the same repository must not share a `CARGO_
 runs that are compared (the base run itself was fine: its sources differ, so everything it needs
 was rebuilt).
 
+## 4. Review fixes (run 2)
+
+An independent read-only review of `4ec82c9..b34d92c` raised 7 findings. Each was checked
+against the code; all held and all are fixed, in three commits on top of the same branch.
+
+| # | severity | verdict | what changed |
+| --- | --- | --- | --- |
+| 1 | medium | fixed | `align_refuse` was inverted: it failed a placement within 2°/3 mm of the truth and passed an unflagged 180° one. The rule is now `eval::alignment_problems` (fails only a wrong pose presented as a placement), with a unit test. |
+| 2 | low | fixed | `align_rim_trimmed`'s comment and description claimed the confirmation case; they now say it pins a refusal and name the built-in rim pair and the real scans. |
+| 3 | low | fixed | Pose error compared `align_all`'s `reference <- pass` with `pass_to_part`; it now uses `eval::reference_relative` (first pass's own pose taken out), with a unit test. The `align_place` rule is no longer a dead branch: the built-in rim pair checks its placed case with it and a test covers it. |
+| 4 | low-medium | fixed | `run.sh --real-align` builds and runs `real_data_trim` with the four `real_data` tests; `tools/eval/README.md` and `testdata/README.md` describe it, the alignment tool and the new `summary.json` keys. |
+| 5 | low | fixed | `run.sh` compares `synth_scenes --list` with the scene folder and generates every missing scene; `synth_align_consistency` exits 2 when its filter matches no scene. |
+| 6 | low | fixed | `synth_isolation` leaves the deliberately partial `align_*` scenes out of the "Lowest part-only kept share" aggregate (per-pass rows unchanged); the value is the base's 100 % again. |
+| 7 | low | verified | With the seeded reverse ICP disabled (`RobustConfig::symmetry = false`, temporary, not committed), `real_data_trim` fails at "unplaced: [S1]": S3 -> S1 is `Rejected(Inconsistent)`, `Unconfirmed`, agreement 4.017° / 14.196 mm, while S2 -> S3 is still `BothDirections`. Restored, it passes. |
+
+Details:
+
+1. The `align_place` branch of the old check handled "every pass within 0.5°/0.5 mm and not
+   ambiguous"; the `align_refuse` branch then flagged `r < 2° && d < 3 mm`, i.e. it failed the
+   *correct* placements and passed a wrong pose 180° away without the doubt flag. The measured
+   scenes refused, so nothing failed. `eval::alignment_problems(AlignExpectation, &[PassPlacement])`
+   now implements all three tags with the documented rule; the test
+   `align_refusal_fails_only_a_wrong_pose_presented_as_a_placement` pins: an unflagged wrong pose
+   fails, the same pose flagged ambiguous passes, not placed passes, a correct placement passes,
+   an unplaced reference fails, and the `align_place` / `align_unconfirmed` rules. Re-running
+   `synth_align_consistency` on `$HOME/synth` gives the same 3 of 3 tagged verdicts and the same
+   measured numbers as before the fix.
+2. `align_rim_trimmed`'s description (which is written into `truth.json` when the scene is
+   generated) now says Align All must refuse to place the inside pass or at most place it as a
+   flagged guess, and that the confirmation case is `shell_rim_pair` and the real scans.
+3. `reference_relative(&[pass_to_part])` returns `reference <- pass` with the first pass as the
+   identity; the test `reference_relative_truth_takes_the_first_passs_pose_out` checks a
+   non-identity first pass (`a^-1 ∘ (a ∘ b) = b`). No catalogue multi-pass scene had a non-identity
+   first pass, so no measured number moves; the fix is for future scenes.
+4. The exact command `cargo test -p scancraft-align --release --test real_data --test
+   real_data_trim -- --ignored --nocapture --test-threads=1` was run: `real_data` 4 passed
+   (405.8 s), `real_data_trim` 1 passed (76.4 s), exit 0. `run.sh` now also builds both test
+   binaries under `--real-align`.
+5. Checked on this sandbox: `synth_scenes --list` against `$HOME/synth` names no missing scene;
+   against a stub folder with an `index.json` and one scene it names the 38 the catalogue has and
+   the folder lacks. The guard was run on an empty folder (`exit=2`, the stale-folder message).
+6. Re-running `synth_isolation` on all scenes with the fixed tool gives every per-pass row
+   identical to the tip run's and `100.0 % (dome_bare_table pass 1)`, the base's value. This
+   removes the two `isolation.lowest.*` rows from §3's comparison (1 967 -> 1 965 differing).
+7. The temporary edit set `Options { graph: GraphConfig { robust: RobustConfig { symmetry: false,
+   .. }, .. }, .. }` in `real_data_trim.rs`; the file was restored before committing (git status
+   clean). This is the cheap "fails for the stated reason" check the review asked for.
+
+Tests: `cargo test --release -p scancraft-synth --lib` — 34 passed, 0 failed, 2 ignored (the two
+new tests are among the 34); the rebuilt `synth_align_consistency` (3 of 3) and `synth_isolation`;
+and the ignored real-data runs above. The full workspace test run is at the end of this run's
+result.
+
 ## How to rerun
 
 ```bash
@@ -165,4 +228,6 @@ SCANCRAFT_ALIGN_DATA=$HOME/testdata/revo-shell-v1/list.txt \
   cargo test -p scancraft-align --release --test real_data_trim -- --ignored --nocapture
 tools/eval/run.sh --out $HOME/eval/tip --full --real
 tools/eval/compare.py $HOME/eval/base $HOME/eval/tip
+# --real-align adds the four real_data tests and real_data_trim; run.sh also generates
+# any catalogue scene the $HOME/synth folder lacks (review fix, §4 finding 5).
 ```
