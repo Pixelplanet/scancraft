@@ -202,7 +202,11 @@ Details:
 4. The exact command `cargo test -p scancraft-align --release --test real_data --test
    real_data_trim -- --ignored --nocapture --test-threads=1` was run: `real_data` 4 passed
    (405.8 s), `real_data_trim` 1 passed (76.4 s), exit 0. `run.sh` now also builds both test
-   binaries under `--real-align`.
+   binaries under `--real-align`. An end-to-end `tools/eval/run.sh --out $HOME/eval/run2
+   --quick --real-align --jobs 4` then passed (exit 0, 895 s; `CARGO_TARGET_DIR=$HOME/target-tip`,
+   `SCANCRAFT_TESTDATA=$HOME/testdata`): 10 scenes, 25 Plane Cut passes (all three margins in
+   `summary.json`), 3 alignment scenes (3 of 3), 21 isolation passes, Make Solid genus 10, and
+   `real_data` 4 + `real_data_trim` 1 both ok in `real_align.txt`.
 5. Checked on this sandbox: `synth_scenes --list` against `$HOME/synth` names no missing scene;
    against a stub folder with an `index.json` and one scene it names the 38 the catalogue has and
    the folder lacks. The guard was run on an empty folder (`exit=2`, the stale-folder message).
