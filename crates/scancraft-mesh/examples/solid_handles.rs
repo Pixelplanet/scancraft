@@ -6,7 +6,8 @@
 //! taken as a patch; its Euler characteristic and boundary loops give the patch genus
 //! `g = (2 - χ - b) / 2` (an orientable patch with `b` boundary loops). A patch with `g > 0`
 //! encloses at least one handle. The handle seeds are grouped into clusters and printed with the
-//! patch's size, boundary loop count and where it is.
+//! patch's size, boundary loop count and where it is. Clustering is O(seeds²): the tool is meant
+//! for a handful of handles, not as a general-purpose filter.
 
 use glam::Vec3;
 use scancraft_core::Mesh;
