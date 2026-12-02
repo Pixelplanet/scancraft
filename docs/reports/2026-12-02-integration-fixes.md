@@ -3,6 +3,13 @@
 Branch `agent/j-20261202-131026-22b6`, on the integration head `fdff74b` (the merged six branches
 of `docs/reports/2026-12-02-integration.md` plus rim-slits-2). Nothing merged into `dev`/`main`.
 
+> **Superseded in part:** a review of this branch found that the kept-side share of §1 refused a
+> turntable with a small part and still accepted an object's top face with a larger bump on it;
+> §1 below describes the first attempt. The rule was replaced by a beside-the-footprint test and
+> the surgery margin of §2 now follows the cell — see
+> `docs/reports/2026-12-02-integration-review-fixes.md`. The numbers in §1's table are the
+> measurements of that first attempt.
+
 ## 1. Plane Cut took an object's own top face as the table (medium)
 
 **Seen.** `scancraft --demo-project DIR`, Clean stage, only Pass 1 shown: Plane Cut said "Table

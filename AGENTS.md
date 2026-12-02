@@ -639,3 +639,13 @@ laser model are not built.
   PC): folder choice, for me / for all users, shortcuts, file types, Apps entry with uninstaller,
   upgrade from the old IExpress install. Silent install / upgrade / file-type / uninstall checks on
   this PC pass.
+- 2026-12-02 (agent pool, branch `agent/j-20261202-131026-22b6`) — Three fixes on the integration
+  head (`fdff74b`; report `docs/reports/2026-12-02-integration-fixes.md`): Plane Cut no longer takes
+  a table-less object's top face as the table, "Close tunnels" skips kept-open sites, the kept-open
+  status gives the real reason. Then an independent review found the Plane Cut rule wrong in both
+  directions: the kept-side share refused a turntable/board with a small part (14.1 % < 15 %) and
+  still accepted an object's face with a bigger bump (24.5 %). Replaced by "at least 25 % of the
+  points below the plane lie outside its footprint" (demo block 18 %, refused; plate on a table
+  34 %, turntable with desk and wall 44 %, both kept); the surgery's keep-out margin now follows
+  the band cell (`docs/reports/2026-12-02-integration-review-fixes.md`). `synth_plane_cut`
+  unchanged (16 of 16, S1 291 857 / S2 185 472 / S3 335 152).
