@@ -520,44 +520,115 @@ fn datum_picks(app: &mut ScanCraftApp, ui: &egui::Ui, response: &egui::Response,
     }
 }
 
-/// Fill Holes in the main view: a click on a hole's outline fills it or keeps it open (the
-/// hole picker). The nearest outline vertex within the click radius, front-most first.
-fn fill_hole_picks(app: &mut ScanCraftApp, ui: &egui::Ui, response: &egui::Response, view: Rect) {
+/// The hole whose outline passes within `radius` points of `pos`, front-most first (the same
+/// pick a click and a hover use).
+fn hole_near(app: &ScanCraftApp, view: Rect, pos: egui::Pos2, radius: f32) -> Option<usize> {
     let vp = app.camera.view_projection();
+    let (h, mesh) = (app.holes.as_ref()?, app.mesh.as_ref()?);
+    let mut best: Option<(f32, usize)> = None;
+    for (i, hole) in h.holes.iter().enumerate() {
+        for &v in &hole.vertices {
+            let Some(p) = mesh.mesh.vertices.get(v as usize).map(|q| glam::Vec3::from(q.position)) else { continue };
+            if let Some((s, d)) = project(&vp, view, p) {
+                if s.distance(pos) <= radius && best.is_none_or(|(d0, _)| d < d0) {
+                    best = Some((d, i));
+                }
+            }
+        }
+    }
+    best.map(|(_, i)| i)
+}
+
+/// A hole-size label the Fill Holes view draws: its hole, the text's centre and its rectangle.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct HoleLabel {
+    pub hole: usize,
+    pub center: egui::Pos2,
+    pub rect: egui::Rect,
+}
+
+/// Lays out the Fill Holes size labels without overlap. `anchors` holds, in the order they are
+/// preferred (the largest hole first), each hole's centroid in the view and its label's size.
+/// A label sits on its hole when there is room; a crowded label moves above, below, right or
+/// left of it; a label with no free place is left out. `forced` (the hole under the pointer)
+/// always shows and is laid out first, so the others make room for it. The view edge is kept.
+pub(crate) fn place_hole_labels(anchors: &[(usize, egui::Pos2, egui::Vec2)], forced: Option<usize>, view: Rect, gap: f32) -> Vec<HoleLabel> {
+    let mut placed: Vec<HoleLabel> = Vec::new();
+    // The forced label first (on its hole, moved inside the view when the hole is at its edge).
+    if let Some((hole, at, size)) = anchors.iter().find(|(i, _, _)| Some(*i) == forced) {
+        let half = *size * 0.5;
+        let center = egui::pos2(at.x.clamp(view.left() + half.x, (view.right() - half.x).max(view.left() + half.x)), at.y.clamp(view.top() + half.y, (view.bottom() - half.y).max(view.top() + half.y)));
+        let rect = Rect::from_center_size(center, *size);
+        placed.push(HoleLabel { hole: *hole, center, rect });
+    }
+    for (hole, at, size) in anchors {
+        if Some(*hole) == forced {
+            continue;
+        }
+        // Centre distances that clear a neighbouring label of the same size by `gap`.
+        let (h, v) = (size.x + gap, size.y + gap);
+        let candidates = [
+            *at,
+            *at + vec2(0.0, -v),
+            *at + vec2(0.0, v),
+            *at + vec2(h, 0.0),
+            *at + vec2(-h, 0.0),
+            *at + vec2(h, -v),
+            *at + vec2(h, v),
+            *at + vec2(-h, -v),
+            *at + vec2(-h, v),
+        ];
+        let found = candidates.into_iter().find(|c| {
+            let rect = Rect::from_center_size(*c, *size);
+            // At least `gap` clear on one side of every label placed before.
+            view.contains_rect(rect) && placed.iter().all(|p| {
+                let a = p.rect;
+                a.right() + gap <= rect.left() || rect.right() + gap <= a.left() || a.bottom() + gap <= rect.top() || rect.bottom() + gap <= a.top()
+            })
+        });
+        if let Some(center) = found {
+            placed.push(HoleLabel { hole: *hole, center, rect: Rect::from_center_size(center, *size) });
+        }
+    }
+    placed
+}
+
+/// Fill Holes in the main view: a click on a hole's outline fills it or keeps it open (the
+/// hole picker). The nearest outline vertex within the click radius, front-most first. The
+/// largest holes carry their size, so a label in the card can be found in the view; labels that
+/// would overlap are moved aside or left out, and the hole under the pointer always shows its.
+fn fill_hole_picks(app: &mut ScanCraftApp, ui: &egui::Ui, response: &egui::Response, view: Rect) {
     if response.clicked() && app.busy.is_none() {
         if let Some(pos) = response.interact_pointer_pos() {
-            let hit = {
-                let (Some(h), Some(mesh)) = (app.holes.as_ref(), app.mesh.as_ref()) else { return };
-                let mut best: Option<(f32, usize)> = None;
-                for (i, hole) in h.holes.iter().enumerate() {
-                    for &v in &hole.vertices {
-                        let Some(p) = mesh.mesh.vertices.get(v as usize).map(|q| glam::Vec3::from(q.position)) else { continue };
-                        if let Some((s, d)) = project(&vp, view, p) {
-                            if s.distance(pos) <= 6.0 && best.is_none_or(|(d0, _)| d < d0) {
-                                best = Some((d, i));
-                            }
-                        }
-                    }
-                }
-                best.map(|(_, i)| i)
-            };
-            if let Some(i) = hit {
+            if let Some(i) = hole_near(app, view, pos, 6.0) {
                 app.toggle_hole(i);
             }
         }
     }
-    // The largest holes carry their size, so a label in the card can be found in the view.
     let Some(h) = app.holes.as_ref() else { return };
     let t = Tokens::get();
     let painter = ui.painter();
-    let fill = t.warning;
-    let open = t.text_dim;
-    for (i, hole) in h.holes.iter().enumerate().take(24) {
-        let Some((s, _)) = project(&vp, view, glam::Vec3::from_array(hole.centroid)) else { continue };
-        if !view.contains(s) {
-            continue;
-        }
-        painter.text(s, egui::Align2::CENTER_CENTER, format!("{:.0} mm rim", hole.perimeter_mm), egui::FontId::proportional(11.0), if h.fills(i) { fill } else { open });
+    let font = egui::FontId::proportional(11.0);
+    let hovered = response.hover_pos().and_then(|pos| hole_near(app, view, pos, 8.0));
+    let vp = app.camera.view_projection();
+    let anchors: Vec<(usize, egui::Pos2, egui::Vec2)> = h
+        .holes
+        .iter()
+        .enumerate()
+        .take(24)
+        .filter_map(|(i, hole)| {
+            let (s, _) = project(&vp, view, glam::Vec3::from_array(hole.centroid))?;
+            if !view.contains(s) {
+                return None;
+            }
+            let text = format!("{:.0} mm rim", hole.perimeter_mm);
+            let size = painter.layout_no_wrap(text, font.clone(), egui::Color32::WHITE).size();
+            Some((i, s, size))
+        })
+        .collect();
+    for label in place_hole_labels(&anchors, hovered, view, 3.0) {
+        let hole = &h.holes[label.hole];
+        painter.text(label.center, egui::Align2::CENTER_CENTER, format!("{:.0} mm rim", hole.perimeter_mm), font.clone(), if h.fills(label.hole) { t.warning } else { t.text_dim });
     }
 }
 
@@ -1270,4 +1341,80 @@ fn marker_map_layer(app: &ScanCraftApp, t: &Tokens) -> Option<(u64, Arc<Vec<scan
         g.color.hash(&mut h);
     }
     Some((h.finish() | 1 << 61, Arc::new(points)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn view() -> Rect {
+        Rect::from_min_max(pos2(0.0, 0.0), pos2(800.0, 600.0))
+    }
+
+    fn anchor(hole: usize, x: f32, y: f32) -> (usize, egui::Pos2, egui::Vec2) {
+        (hole, pos2(x, y), vec2(40.0, 11.0))
+    }
+
+    #[test]
+    fn hole_labels_apart_stay_on_their_holes() {
+        let anchors = [anchor(0, 100.0, 100.0), anchor(1, 500.0, 400.0)];
+        let placed = place_hole_labels(&anchors, None, view(), 3.0);
+        assert_eq!(placed.len(), 2, "both labels fit: {placed:?}");
+        assert_eq!(placed[0].center, pos2(100.0, 100.0));
+        assert_eq!(placed[1].center, pos2(500.0, 400.0));
+    }
+
+    #[test]
+    fn hole_labels_that_would_collide_move_aside() {
+        // Two holes 4 pt apart: the second label cannot stay on its hole but the view has room
+        // beside it.
+        let anchors = [anchor(0, 400.0, 300.0), anchor(1, 404.0, 300.0)];
+        let placed = place_hole_labels(&anchors, None, view(), 3.0);
+        assert_eq!(placed.len(), 2, "the crowded label moves aside instead of vanishing: {placed:?}");
+        assert_eq!(placed[0].center, pos2(400.0, 300.0), "the first label keeps its hole");
+        for (i, a) in placed.iter().enumerate() {
+            for b in &placed[i + 1..] {
+                assert!(!a.rect.expand(1.0).intersects(b.rect), "labels overlap: {a:?} / {b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_label_with_no_free_place_is_left_out() {
+        // Nine labels fit round one point; the tenth has nowhere to go.
+        let anchors: Vec<_> = (0..12).map(|i| anchor(i, 400.0, 300.0)).collect();
+        let placed = place_hole_labels(&anchors, None, view(), 3.0);
+        assert!(placed.len() >= 9 && placed.len() < 12, "crowded labels are skipped, not stacked: {}", placed.len());
+        for (i, a) in placed.iter().enumerate() {
+            for b in &placed[i + 1..] {
+                assert!(!a.rect.expand(1.0).intersects(b.rect), "labels overlap: {a:?} / {b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_hole_under_the_pointer_always_shows_its_label() {
+        let anchors: Vec<_> = (0..12).map(|i| anchor(i, 400.0, 300.0)).collect();
+        let without = place_hole_labels(&anchors, None, view(), 3.0);
+        assert!(!without.iter().any(|l| l.hole == 11), "this one is normally left out");
+        let placed = place_hole_labels(&anchors, Some(11), view(), 3.0);
+        assert!(placed.iter().any(|l| l.hole == 11), "the hovered hole shows: {placed:?}");
+        assert_eq!(placed[0].hole, 11, "it is laid out first");
+        for (i, a) in placed.iter().enumerate() {
+            for b in &placed[i + 1..] {
+                assert!(!a.rect.expand(1.0).intersects(b.rect), "the others make room: {a:?} / {b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn hole_labels_stay_inside_the_view() {
+        // A hole at the corner: the label is pulled inside the view instead of being cut off.
+        let anchors = [anchor(0, 2.0, 3.0)];
+        let placed = place_hole_labels(&anchors, None, view(), 3.0);
+        assert_eq!(placed.len(), 1);
+        assert!(view().contains_rect(placed[0].rect), "the label is inside the view: {:?}", placed[0].rect);
+        let forced = place_hole_labels(&anchors, Some(0), view(), 3.0);
+        assert!(view().contains_rect(forced[0].rect), "the hovered label too: {:?}", forced[0].rect);
+    }
 }
