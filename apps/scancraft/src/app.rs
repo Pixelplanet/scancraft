@@ -138,6 +138,9 @@ pub struct Settings {
     pub solid_remove_markers: bool,
     /// Make Solid: keep edges sharp on the most trusted pass (highest merge weight).
     pub solid_sharp_top: bool,
+    /// Make Solid: cut and cap narrow tunnels through regions the scan never saw (the rim lip
+    /// between two measured sheets); off by default.
+    pub solid_close_tunnels: bool,
     pub decimate_ratio: f32,
     pub export_path: String,
     pub export_format: ExportFormat,
@@ -190,6 +193,7 @@ impl Default for Settings {
             solid_cell_mm: 0.4,
             solid_remove_markers: true,
             solid_sharp_top: false,
+            solid_close_tunnels: false,
             decimate_ratio: 0.5,
             export_path: "scan.ply".to_string(),
             export_format: ExportFormat::PlyCloud,
@@ -231,7 +235,12 @@ pub(crate) struct SolidJob {
 impl SolidJob {
     pub(crate) fn from_settings(s: &Settings) -> Self {
         SolidJob {
-            config: scancraft_mesh::SolidConfig { cell_mm: s.solid_cell_mm, detect: s.solid_remove_markers.then(Default::default), ..Default::default() },
+            config: scancraft_mesh::SolidConfig {
+                cell_mm: s.solid_cell_mm,
+                detect: s.solid_remove_markers.then(Default::default),
+                surgery: s.solid_close_tunnels.then(scancraft_mesh::SurgeryConfig::default),
+                ..Default::default()
+            },
             remove_markers: s.solid_remove_markers,
             sharp_top: s.solid_sharp_top,
         }
@@ -277,6 +286,11 @@ pub(crate) fn solid_message(r: &scancraft_mesh::SolidReport, analysis: &scancraf
         if r.marker_sites.len() == 1 { "" } else { "s" },
         if analysis.is_watertight { "watertight" } else { "not watertight: check the open edges" }
     );
+    // What the handle surgery did, when it closed anything (the Make Solid setting is off by
+    // default; `SurgeryReport::kept` is 0 then).
+    if r.surgery.kept > 0 {
+        message.push_str(&format!(" · {} tunnel{} closed", r.surgery.kept, if r.surgery.kept == 1 { "" } else { "s" }));
+    }
     let lines = solid_offset_lines(r, names);
     if !lines.is_empty() {
         // The status line is one line on screen: a refusal matters more than a pass that moved,
@@ -4065,6 +4079,36 @@ mod tests {
         assert!(mesh.analysis.signed_volume_mm3 > 5_000.0, "{:?}", mesh.analysis);
         app.undo();
         assert!(app.mesh.is_none());
+    }
+
+    #[test]
+    fn the_close_tunnels_setting_reaches_make_solid_and_is_saved_with_the_project() {
+        // Off by default: the surgery costs time and the round-1 default was off until measured.
+        let mut s = Settings::default();
+        assert!(!s.solid_close_tunnels);
+        assert!(SolidJob::from_settings(&s).config.surgery.is_none(), "off: Make Solid runs without the surgery");
+        s.solid_close_tunnels = true;
+        assert!(SolidJob::from_settings(&s).config.surgery.is_some(), "the checkbox reaches Make Solid");
+        // Saved with the project's processing settings, so a reopened project records how its
+        // result was made (like the cell size and the marker switch).
+        let mut app = app();
+        app.settings.solid_close_tunnels = true;
+        assert_eq!(app.processing_settings().get("solid_close_tunnels"), Some(&serde_json::json!(true)));
+        app.settings.solid_close_tunnels = false;
+        assert_eq!(app.processing_settings().get("solid_close_tunnels"), Some(&serde_json::json!(false)));
+    }
+
+    #[test]
+    fn the_solid_message_says_how_many_tunnels_were_closed() {
+        let analysis = Mesher::analyze(&Mesh::default());
+        let names: Vec<(u8, String)> = Vec::new();
+        let mut report = scancraft_mesh::SolidReport::default();
+        // The surgery off (the default) and a run that closed nothing say nothing.
+        assert!(!solid_message(&report, &analysis, &names).contains("tunnel"));
+        report.surgery.kept = 2;
+        assert!(solid_message(&report, &analysis, &names).contains(" · 2 tunnels closed"));
+        report.surgery.kept = 1;
+        assert!(solid_message(&report, &analysis, &names).contains(" · 1 tunnel closed"));
     }
 
     fn mesh_job() -> JobResult {

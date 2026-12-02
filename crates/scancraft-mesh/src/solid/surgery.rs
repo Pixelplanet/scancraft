@@ -17,15 +17,21 @@
 //!    mostly *unmeasured* (the solve's own invention), so a real bore that the scanner saw stays
 //!    open.
 //!
+//! A handle longer than the first patch ball (a tunnel along a rim) never shows its genus inside
+//! it, so later rounds re-detect with `wide_patch_radius_mm` (8 mm, the first round 4.5 mm). Each
+//! round ranks its candidate clusters by the share of mesh vertices around them that lies on
+//! measured surface before any ball is cut: with the wide patch the hopeless boss sites are found
+//! first otherwise and eat the attempt budget before the rim slits are reached.
+//!
 //! Costs and limits: every attempt clones the `alive` flags and scans all triangles
 //! (`cut_and_cap`, `boundary_edges`, `local_chi`, `measured_share`, `compact` + `topo::analyze`),
-//! so a run costs up to `max_attempts × cut_radii` mesh passes (13.9 s on the real input). That is
-//! acceptable while the surgery is off by default; before it runs in the app, restrict these
-//! passes to the triangles near the cut centre (the grid `handle_centres` already builds). The
-//! caps are a centroid fan: on a strongly non-planar or concave loop the fan can self-intersect,
-//! which the topological checks (watertight, manifold, one component) do not see. The finish and
-//! repair stages smoothed it over on the inputs measured so far; a real loop triangulation or the
-//! `holes` filler is the fix if it ever shows.
+//! so a run costs up to `max_attempts × cut_radii` mesh passes (33 s on the real input for genus
+//! 10 -> 3). That is acceptable while the surgery is off by default; restricting these passes to
+//! the triangles near the cut centre (the grid `handle_centres` already builds) is the next
+//! speed-up if the default ever turns on. The caps are a centroid fan: on a strongly non-planar or
+//! concave loop the fan can self-intersect, which the topological checks (watertight, manifold,
+//! one component) do not see. The finish and repair stages smoothed it over on the inputs
+//! measured so far; a real loop triangulation or the `holes` filler is the fix if it ever shows.
 
 use super::grid::PointGrid;
 use super::topo;
@@ -782,6 +788,74 @@ mod tests {
         assert_eq!(t2.genus_total(), 0, "{t2:?}");
         assert!(t2.watertight && t2.manifold, "{t2:?}");
         assert_eq!(t2.components.len(), 1);
+    }
+
+    #[test]
+    fn a_wide_patch_finds_a_handle_the_narrow_one_misses() {
+        // Ring radius 3.5 mm: its hole (7 mm across) is longer than the 4.5 mm patch ball at any
+        // seed, so the narrow detector never sees the genus; the 8 mm patch of the second round
+        // does, and the cut closes the ring. Every vertex is measured, so the share guard is
+        // lifted to measure the detector, not the guard.
+        let (mut pos, mut tris) = torus(3.5, 0.6, 96, 24);
+        let cfg = SurgeryConfig {
+            patch_radius_mm: 4.5,
+            wide_patch_radius_mm: 8.0,
+            stride: 10,
+            cut_radii_mm: vec![3.5, 4.0, 5.0, 6.0, 8.0],
+            max_measured_share: 1.0,
+            measured_mm: 0.6,
+            max_attempts: 120,
+            target_genus: 0,
+            rounds: 2,
+            ..SurgeryConfig::default()
+        };
+        // The narrow round alone finds nothing (the old behaviour: stride 10, patch 4.5).
+        let narrow = SurgeryConfig { rounds: 1, ..cfg.clone() };
+        let (mut p1, mut t1) = torus(3.5, 0.6, 96, 24);
+        let rep1 = reduce_genus(&mut p1, &mut t1, &[], &narrow);
+        assert_eq!(rep1.handle_seeds, 0, "the narrow patch saw a handle: {rep1:?}");
+        assert_eq!(topology(&p1, &t1).genus_total(), 1);
+        // The second round's wide patch finds it and cuts it.
+        let rep = reduce_genus(&mut pos, &mut tris, &[], &cfg);
+        let t = topology(&pos, &tris);
+        eprintln!("surgery with a wide patch on a 3.5 mm ring: {rep:?}, topology {t:?}");
+        assert!(rep.handle_seeds > 0, "the wide patch saw no handle: {rep:?}");
+        assert!(rep.kept >= 1, "no cut was kept: {rep:?}");
+        assert_eq!(t.genus_total(), 0, "{t:?}");
+        assert!(t.watertight && t.manifold, "{t:?}");
+        assert_eq!(t.components.len(), 1);
+    }
+
+    #[test]
+    fn clusters_most_likely_to_be_innocent_are_tried_first() {
+        // Two handles: one on measured surface (the guard refuses it), one on empty surface (the
+        // cut is kept). Both fit the attempt budget, but with a budget for one attempt only the
+        // innocent one must be tried: the ranking is what stops a real-opening cluster from
+        // using the budget up (with the wide patch the hopeless sites are found first in vertex
+        // order).
+        let (mut pa, mut ta) = torus(2.5, 0.6, 80, 24);
+        let (pb, tb) = torus(2.5, 0.6, 80, 24);
+        let base = pa.len() as u32;
+        pa.extend(pb.iter().map(|p| *p + Vec3::new(20.0, 0.0, 0.0)));
+        ta.extend(tb.iter().map(|t| [t[0] + base, t[1] + base, t[2] + base]));
+        // The first ring (x around 0) is measured, the second (x around 20) is not.
+        let measured: Vec<Vec3> = pa[..base as usize].to_vec();
+        let cfg = SurgeryConfig {
+            patch_radius_mm: 5.5,
+            wide_patch_radius_mm: 0.0,
+            stride: 10,
+            cut_radii_mm: vec![3.5],
+            max_measured_share: 0.35,
+            measured_mm: 0.6,
+            max_attempts: 1,
+            target_genus: 0,
+            rounds: 1,
+            ..SurgeryConfig::default()
+        };
+        let rep = reduce_genus(&mut pa, &mut ta, &measured, &cfg);
+        assert_eq!(rep.attempts, 1, "{rep:?}");
+        assert_eq!(rep.kept, 1, "the one attempt must be the unmeasured handle: {rep:?}");
+        assert!(rep.cuts[0].0.x > 10.0, "the kept cut is on the unmeasured ring: {rep:?}");
     }
 
     #[test]

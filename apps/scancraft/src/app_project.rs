@@ -1418,6 +1418,7 @@ impl ScanCraftApp {
             "solid_cell_mm": s.solid_cell_mm,
             "solid_remove_markers": s.solid_remove_markers,
             "solid_sharp_top": s.solid_sharp_top,
+            "solid_close_tunnels": s.solid_close_tunnels,
             "decimate_ratio": s.decimate_ratio,
             "history": self.history_log(),
         })
