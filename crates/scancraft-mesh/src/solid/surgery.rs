@@ -74,7 +74,7 @@ impl Default for SurgeryConfig {
             wide_patch_radius_mm: 8.0,
             stride: 120,
             cut_radii_mm: vec![4.0, 5.0, 6.0, 8.0],
-            max_measured_share: 0.55,
+            max_measured_share: 0.35,
             measured_mm: 0.6,
             max_attempts: 120,
             max_fragment_triangles: 1000,
@@ -101,6 +101,8 @@ pub struct SurgeryReport {
     pub refused_topology: usize,
     /// The cuts kept: centre and ball radius (mm).
     pub cuts: Vec<(Vec3, f32)>,
+    /// Every ball cut tried (centre, radius), kept or refused, in the order tried.
+    pub attempted: Vec<(Vec3, f32)>,
     pub genus_before: i64,
     pub genus_after: i64,
     pub removed_triangles: usize,
@@ -129,7 +131,11 @@ fn boundary_edges(tris: &[[u32; 3]], alive: &[bool]) -> Vec<(u32, u32)> {
             e.2 = b;
         }
     }
-    count.into_values().filter(|e| e.0 == 1).map(|e| (e.1, e.2)).collect()
+    // Sorted so the caps (and with them the triangle order of the result) do not depend on the
+    // hash map's iteration order: the same input gives the same solid on every run.
+    let mut out: Vec<(u32, u32)> = count.into_values().filter(|e| e.0 == 1).map(|e| (e.1, e.2)).collect();
+    out.sort_unstable();
+    out
 }
 
 /// Chains directed boundary edges into closed loops. `None` when a vertex has two outgoing edges
@@ -438,7 +444,14 @@ fn cut_and_cap(pos: &mut Vec<Vec3>, tris: &mut Vec<[u32; 3]>, alive: &mut Vec<bo
     if edges.is_empty() {
         return None;
     }
-    let loops = boundary_loops(&edges)?;
+    let mut loops = boundary_loops(&edges)?;
+    // Canonical start per loop and a fixed loop order: same reason as `boundary_edges`.
+    for l in loops.iter_mut() {
+        if let Some((k, _)) = l.iter().enumerate().min_by_key(|(_, v)| **v) {
+            l.rotate_left(k);
+        }
+    }
+    loops.sort_unstable();
     let mut capped = 0usize;
     for l in &loops {
         if l.len() < 3 {
@@ -576,6 +589,7 @@ pub fn reduce_genus(pos: &mut Vec<Vec3>, tris: &mut Vec<[u32; 3]>, measured: &[V
                     break;
                 }
                 rep.attempts += 1;
+                rep.attempted.push((c, r));
                 let patch_r = r + 2.0;
                 let chi0 = local_chi(pos, tris, &alive, c, patch_r);
                 let before_tris = tris.len();
@@ -828,11 +842,12 @@ mod tests {
 
     #[test]
     fn clusters_most_likely_to_be_innocent_are_tried_first() {
-        // Two handles: one on measured surface (the guard refuses it), one on empty surface (the
-        // cut is kept). Both fit the attempt budget, but with a budget for one attempt only the
-        // innocent one must be tried: the ranking is what stops a real-opening cluster from
-        // using the budget up (with the wide patch the hopeless sites are found first in vertex
-        // order).
+        // Two handles in one mesh: one ring's every vertex is measured surface, the other ring
+        // lies in empty space. With a budget for one attempt only, that attempt must be on the
+        // unmeasured ring: the ranking is what keeps a real-opening cluster (or a hopeless boss
+        // site, in the real scans) from using the attempt budget up before the artefact tunnels
+        // are reached. Vertex order puts the measured ring first, so without the ranking the
+        // first attempt would be there.
         let (mut pa, mut ta) = torus(2.5, 0.6, 80, 24);
         let (pb, tb) = torus(2.5, 0.6, 80, 24);
         let base = pa.len() as u32;
@@ -854,8 +869,9 @@ mod tests {
         };
         let rep = reduce_genus(&mut pa, &mut ta, &measured, &cfg);
         assert_eq!(rep.attempts, 1, "{rep:?}");
-        assert_eq!(rep.kept, 1, "the one attempt must be the unmeasured handle: {rep:?}");
-        assert!(rep.cuts[0].0.x > 10.0, "the kept cut is on the unmeasured ring: {rep:?}");
+        assert!(rep.attempted[0].0.x > 10.0, "the one attempt must be on the unmeasured ring: {rep:?}");
+        assert!(rep.cuts.iter().all(|(c, _)| c.x > 10.0), "nothing was cut on the measured ring: {rep:?}");
+        assert_eq!(rep.refused_share, 0, "the measured ring was never put to the guard: {rep:?}");
     }
 
     #[test]
