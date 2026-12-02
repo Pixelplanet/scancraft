@@ -105,7 +105,8 @@ pub struct TemplateDevice {
     /// Ends the running stream. `start_*` replaces it, which is how a new start stops an old
     /// stream; `stop_*` / `disconnect` clear it. The streaming task sees it on its next tick.
     streaming: Arc<AtomicBool>,
-    /// While set, the streaming task sends nothing (but keeps the time base running).
+    /// While set, the streaming task sends nothing. The frame counter does not advance either:
+    /// a resumed stream continues from the count it had when it was paused.
     paused: Arc<AtomicBool>,
     /// A device counter shared by preview and scan, like the POP 4's millisecond counter.
     frame_counter: Arc<AtomicU64>,
@@ -337,7 +338,8 @@ impl ScannerDevice for TemplateDevice {
     }
 
     /// Phase 3: the device stops sending. The streaming task notices the flag within one frame
-    /// period and drops the sender, which closes the receiver.
+    /// period and skips its ticks; the receiver stays open (a paused stream must not close it),
+    /// and `resume_scan` starts the frames again.
     async fn pause_scan(&mut self) -> Result<(), DriverError> {
         self.paused.store(true, Ordering::SeqCst);
         Ok(())
