@@ -310,7 +310,7 @@ tracking then relies on geometry only. The POP 4 mounting was measured from data
 | markers | optional | marker tracking is host-side; the driver just sends the IR frames |
 | laser / hybrid modes | optional | add after the first mode works |
 | turntable control | optional | a manual turntable works through turntable capture |
-| recording / replay | optional but expected for a real driver | phase 3b below |
+| recording / replay | optional but expected for a real driver | §3.8, phase 3 item 8 |
 
 ### 3.7 What the pipeline does with the frames
 
@@ -519,7 +519,7 @@ cargo run --release -p scancraft-driver --example conformance -- \
     --driver acme --transport wifi:192.168.1.50 --skip-modes
 ```
 
-Then turn `--` modes on only when you are ready to light each emitter once.
+Then drop `--skip-modes` only when you are ready to light each emitter once.
 
 **Offline replay:** scan a static scene with recording on, save the project, and replay the pass:
 
