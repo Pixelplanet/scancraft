@@ -1,4 +1,4 @@
-# Handover (2026-11-17)
+# Handover (2026-11-17, updated 2026-12-03)
 
 For whoever continues this work, in particular on a machine other than the one it was developed
 on. Read this, then [architecture/scan-modes.md](architecture/scan-modes.md) (what works) and
@@ -10,11 +10,43 @@ The public repository starts from one squashed commit; the commit-by-commit hist
 
 ## 1. Where things stand
 
-**Update 2026-12-02 (status for a takeover):** open branches, running pool chains and the decisions
-waiting for the user are in [reports/2026-12-02-status.md](reports/2026-12-02-status.md). In short:
-the 2026-12-01/02 pool work is integrated and checked on `agent/j-20261202-131026-22b6` (not merged);
-POP 4 over USB works for control and Full-field depth on `agent/usb-plan` (not merged; Windows binding
-open).
+**Update 2026-12-03 (current):** everything described below is merged on `dev` (branch
+`agent/integ-1203`) and checked together. What is new since the 2026-12-02 note:
+
+- **POP 4 over USB, phases 0-2** (`cb7d7af`): the driver is split behind control/media
+  transports with Wi-Fi behaviour unchanged, and the platform-independent USB link lives in
+  `crates/scancraft-driver-revopoint/src/usb/`. Over Windows' own drivers the control API, the
+  calibration file channel and Full-field HD depth (12.4-12.7 fps, 0.19 mm cylinder RMS on a can)
+  work; phase 3 is the Media Foundation / KS binding plus USB discovery, so the app still finds
+  the scanner only over the network. Plan and test rules:
+  [architecture/usb-transport.md](architecture/usb-transport.md).
+- **Windows installer and icons:** the Inno Setup installer (`packaging/windows/`) and the
+  laser-scanned-cube icon suite (`packaging/icons/`: app, setup, shortcut, `.scancraft` /
+  `.scancraftz` file-type icons, Linux desktop/hicolor assets). Setup can now close a running
+  ScanCraft (the app answers `WM_QUERYENDSESSION`; a running capture is stopped normally first).
+- **Clean / Mesh:** Plane Cut's safety net (a "table" that would delete the body starts at the
+  grid), hole-by-hole picking in Fill Holes, and Make Solid's **Close tunnels** option (handle
+  surgery, off by default: genus 10 → 3 on the real shell, 32-38 s).
+- **AI:** the AI-model installer task and the AI Segment / live-mask entry points
+  ([report](reports/2026-12-02-ai-entry.md)); the MCP tool catalogue is a design with measured
+  use cases ([architecture/ai-agent-tools.md](architecture/ai-agent-tools.md)).
+- **Scanner guide:** a manual and conformance kit for bringing up another scanner
+  ([guides/adding-a-scanner.md](guides/adding-a-scanner.md)); no third-party driver has been
+  written with it yet.
+
+End to end, a **static scene** works in every POP 4 mode over Wi-Fi (Full-field HD, VCSEL Rapid,
+Hybrid HD, Cross/Single Line) with Feature / Marker / Color tracking where the mode has it;
+projects save and open as `.scancraft` / `.scancraftz`; every real-scanner pass records its raw
+streams and replays headless. Moving-scanner tests are still the main gap (§5), and the
+open problems are ranked in [open-issues.md](open-issues.md) "State on 2026-12-03". The highest
+full workspace count in the 2026-12-03 reports is 925 passed, 0 failed, 22 ignored
+([scanner-guide report](reports/2026-12-03-scanner-guide.md)); the merged head was not re-run
+for this documentation update.
+
+**Update 2026-12-02 (superseded — the branches named there are merged):** open branches, running
+pool chains and the decisions waiting for the user were listed in
+[reports/2026-12-02-status.md](reports/2026-12-02-status.md). The integration branch
+`agent/j-20261202-131026-22b6` and `agent/usb-plan` are now merged.
 
 **Update 2026-11-30 (server-side agent-pool chains, checked on the real Revo scans):** Reconstruct
 keeps fine relief (emboss / engraving 42 / 21 % → 97 / 85 % on the synthetic scenes; on the real
@@ -343,8 +375,24 @@ the frame rates in the status bar, and for marker modes the marker overlay (gree
 A recording plus the mode and what was done is enough to analyse afterwards — but note the gap
 in the next section: only Full-field recordings can be replayed through the pipeline today.
 
+**USB** is a separate track now: phases 0-2 work (control, calibration, Full-field depth at
+12.4-12.7 fps over Windows' own drivers, `crates/scancraft-driver-revopoint/src/usb/`), but the
+Media Foundation / KS binding (phase 3) and USB discovery are not built, so the app cannot use
+USB yet. After phase 3, repeat this section's list over USB; colour and Hybrid 640x2560 are open
+on the device side ([architecture/usb-transport.md](architecture/usb-transport.md)).
+
 ## 6. Known gaps and traps
 
+- **Make Solid's solid still closes the bracket screw holes and keeps thin rim handles**
+  (genus 10 on the real shell). The Poisson solve makes the holes, not the filler; the Close
+  tunnels option reaches genus 3 but is off by default (32-38 s, centroid-fan caps):
+  [solid-holes](reports/2026-12-01-solid-holes.md), [rim-slits-2](reports/2026-12-02-rim-slits-2.md).
+  The open problems are ranked in [open-issues.md](open-issues.md) §2.9.
+- **The installer and the AI-model download were not run here** (no Windows in the pool): the
+  Inno Setup script, the file-type/icon wiring and the installer-triggered model download are
+  compile-checked or tested headless only. The icon wiring was built and checked on Windows by
+  the icon job;
+  [ai-entry open points](reports/2026-12-02-ai-entry.md).
 - **Replay tools cover Full-field only.** `pipeline_replay` cannot yet decode VCSEL, Hybrid or
   laser recordings through the app pipeline (the per-mode evals only compute depth). Extending it
   to build the mode's `ModeStream` offline is the first thing to do before analysing handheld
@@ -361,8 +409,12 @@ in the next section: only Full-field recordings can be replayed through the pipe
 - **Exposure and gain** work in Full-field HD since the register fix and the sliders are enabled
   again (`manual_exposure: true`); the app UI around them was last checked while they were hidden.
 - **Presets other than Normal and Dark** (Face, Shiny, Outdoor) are untested.
-- **USB** is not implemented; Wi-Fi only. The All3DScan project documents the POP 4's USB side
-  (protocol/prior-art.md).
+- **USB** has phases 0-2 (transport split and the platform-independent link); the Windows
+  Media Foundation / KS binding and USB discovery (phase 3) are not built, so the app stays
+  Wi-Fi only for now. Colour, Hybrid 640x2560 and a flat-target check are open on the device
+  side; the long-command scripts leave a file in the scanner's `/tmp` per query (cleanup does
+  not fit the 59-byte limit): [architecture/usb-transport.md](architecture/usb-transport.md),
+  [reports/2026-12-02-status.md](reports/2026-12-02-status.md) §1.3.
 - `mode_check` computes the geometry twice per frame, so its ms/frame is about double the app's.
 - Test data paths in the notes (`E:\Claude\…`) are from the original PC. Use any folder outside
   the repository; nothing in the code depends on that path. The Revo shell scans those notes

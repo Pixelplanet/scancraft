@@ -10,10 +10,10 @@ documents disagree, the one higher in this list wins.
 | Document | Content |
 | --- | --- |
 | [HANDOFF.md](HANDOFF.md) | Where the project stands, first steps on a new machine, rules for the scanner, next tests, known gaps |
-| [open-issues.md](open-issues.md) | Open bugs (review of the per-pass cleaning / meshing work), old vs new mesher measurements, user-requested UI features (project tabs, button placement, history timeline) |
+| [open-issues.md](open-issues.md) | Ranked open issues (a dated "State on 2026-12-03" list), what is done and where, mesher / Clean / alignment measurements, user-requested features |
 | [architecture/scan-modes.md](architecture/scan-modes.md) | Every scan mode and tracking mode, which combine, measured status of each, open items |
 | [protocol/device-internals.md](protocol/device-internals.md) | Ground truth about the POP 4: control interface as a shell and its encoding rules, the DSP log, DSP reload on format change, the start order, the DSP's own name for every message, firmware v5.3.99 changes |
-| [architecture/usb-transport.md](architecture/usb-transport.md) | POP 4 over USB: what Windows and published notes show, the plan (Media Foundation + UVC extension unit), phases and test rules. Plan only |
+| [architecture/usb-transport.md](architecture/usb-transport.md) | POP 4 over USB: what Windows and published notes show, the plan (Media Foundation + UVC extension unit), phases and test rules. Phases 0-2 are built and merged; phase 3 (the Windows binding and USB discovery) is next |
 | [architecture/scan-sessions.md](architecture/scan-sessions.md) | Projects, passes, alignment: the application's data model |
 | [architecture/splatting.md](architecture/splatting.md) | Gaussian-splat output |
 | [architecture/merge-and-ai.md](architecture/merge-and-ai.md) | Merging scans and AI object segmentation: decisions, Revo's approach, alignment test on real scans, plan |
@@ -22,7 +22,9 @@ documents disagree, the one higher in this list wins.
 | [architecture/clean-step.md](architecture/clean-step.md) | The Clean step: what it is for, its tools, how Plane Cut finds the table and what it keeps, the ranked list of what to build next |
 | [architecture/ai-agent-tools.md](architecture/ai-agent-tools.md) | The AI agent's MCP tool catalogue (63 tools, safety classes, server fronts) and the measured agent-loop use cases on the synthetic scenes and the Revo scans |
 | [architecture/ui-wording.md](architecture/ui-wording.md) | UI wording and button placement: the glossary, capitals and disabled-reason rules every text and button in the app follows |
-| [guides/adding-a-scanner.md](guides/adding-a-scanner.md) | Manual for bringing up another scanner: vendor export (no driver), the driver contract, phases with exit criteria, the conformance kit, safety, legal and a starter prompt for an AI agent; checklist in [guides/scanner-bringup-checklist.md](guides/scanner-bringup-checklist.md) |
+| [guides/adding-a-scanner.md](guides/adding-a-scanner.md) | Manual for bringing up another scanner: vendor export (no driver), the driver contract, phases with exit criteria, the conformance kit, safety, legal and a starter prompt for an AI agent |
+| [guides/scanner-bringup-checklist.md](guides/scanner-bringup-checklist.md) | The same bring-up as a tick-off checklist (one page per phase, exit criteria and safety sign-off) |
+| [reports/](reports/) | Dated task reports: what was measured, on which commit, and what stayed open. Current at their date; the status documents above are the merged summary |
 
 ## Per-mode notebooks (current at the end, history above)
 
