@@ -105,6 +105,7 @@ fn main() {
             text.push_str(&line);
         }
     }
+    let worst_name = if worst_name.is_empty() { "no counted scene below 100 %".to_string() } else { worst_name };
     text.push_str(&format!("\nLowest part-only kept share: {worst:.1} % ({worst_name})\n"));
     text.push_str("  (scenes that clip a pass to a partial view on purpose, tagged align_*, are not counted)\n");
     std::fs::write(out.join("isolation.txt"), &text).unwrap();
