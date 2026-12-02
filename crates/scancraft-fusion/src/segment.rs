@@ -408,6 +408,10 @@ const BELOW_TABLE_MM: f32 = 2.0;
 const MAX_BELOW_TABLE: f32 = 0.25;
 const FLAT_RMS_MM: f32 = 0.3;
 const MAX_UNDER_TABLE: f32 = 0.05;
+/// With the "more may lie beside it" exception the kept side must hold at least this share of
+/// the points off the plane (above + below): a face of the object itself has the object's body
+/// below it, not a desk (a table-less block's top face was taken as the table).
+const MIN_KEPT_SIDE_SHARE: f32 = 0.15;
 /// ...at least this share of the search sample must be on it...
 const MIN_TABLE_SHARE: f32 = 0.10;
 /// ...and at least this share of the points must stand more than 2 mm above it.
@@ -431,10 +435,11 @@ const DENSE_POINTS: usize = 400_000;
 /// that plane and reaches under it, and nothing tall (10 mm) stands on the plane, the plane was
 /// the top of a flat part lying on the table, and the lowest such surface is taken; with something
 /// standing on it the plane is a board or a turntable and stays. `None` when the plane is no table:
-/// too small, much of the scan below it (under its own footprint), nothing standing on it, or
-/// covered by what is above it (a face of an object scanned without its table). The normal points
-/// to the side holding what stands over the plane's own footprint, else along `up_hint` when the
-/// plane faces it, else to the side holding more points over the plane.
+/// too small, much of the scan below it (under its own footprint), nothing (or only a small
+/// minority of the points off the plane) standing on it, or covered by what is above it (a face
+/// of an object scanned without its table). The normal points to the side holding what stands over
+/// the plane's own footprint, else along `up_hint` when the plane faces it, else to the side
+/// holding more points over the plane.
 pub fn find_table(points: &[Vec3], normals: Option<&[Vec3]>, cfg: &SegmentConfig, up_hint: Option<Vec3>) -> Option<TableFit> {
     let normals = normals.filter(|n| n.len() == points.len());
     let picked = subsample(points, cfg.plane_sample_mm);
@@ -632,8 +637,13 @@ fn validate_oriented_table(mut plane: Plane, sample: &[Vec3], dense: &[(Vec3, Ve
     let footprint = Footprint::new(&plane, near.iter().copied(), cfg.silhouette_cell_mm);
     let below = dense.iter().filter(|(p, _)| plane.distance(*p) < -BELOW_TABLE_MM).count();
     let under = dense.iter().filter(|(p, _)| plane.distance(*p) < -BELOW_TABLE_MM && footprint.covers_inside(*p, 2)).count();
-    let below_ok = below as f32 <= MAX_BELOW_TABLE * n || (rms <= FLAT_RMS_MM && under as f32 <= MAX_UNDER_TABLE * n);
     let above = dense.iter().filter(|(p, _)| plane.distance(*p) > BELOW_TABLE_MM).count();
+    // The kept side must not be a small minority of the points off the plane. With the object's
+    // own body below it (the top face of a block scanned without a table) the face otherwise
+    // passed through the flat "beside it" exception and Plane Cut deleted nearly the whole scan
+    // (43.1 k of 46.7 k points of the demo project's block).
+    let kept_share = above as f32 / (above + below).max(1) as f32;
+    let below_ok = below as f32 <= MAX_BELOW_TABLE * n || (rms <= FLAT_RMS_MM && under as f32 <= MAX_UNDER_TABLE * n && kept_share >= MIN_KEPT_SIDE_SHARE);
     let above_tall = dense.iter().any(|(p, _)| plane.distance(*p) > 5.0);
     let above_inside = dense.iter().filter(|(p, _)| plane.distance(*p) > BELOW_TABLE_MM && footprint.covers_inside(*p, 3)).count();
     let above_ok = (above as f32) >= MIN_ABOVE_TABLE * n && (above_tall || (above_inside as f32) >= MIN_ABOVE_TABLE * n);
@@ -1825,6 +1835,31 @@ mod tests {
         assert_eq!(find_table(&flat.points, Some(&flat.normals), &SegmentConfig::default(), Some(Vec3::Z)), None);
         // The dome scene's own table is one.
         assert!(find_table(&scene().points, None, &SegmentConfig::default(), None).is_some());
+    }
+
+    #[test]
+    fn find_table_refuses_an_object_face_with_its_own_body_below_it() {
+        // A 120 x 90 x 60 mm block with a 20 mm bump on its top and no table, all faces scanned:
+        // the top face is the largest plane. The object's body (the four sides) lies below it and
+        // projects onto / beside its footprint, so the flat "beside it" exception let it pass as
+        // a table; Plane Cut then deleted nearly the whole scan (the demo project's block: 43.1 k
+        // of 46.7 k points). A table has its object on one side and little on the other, so the
+        // kept side must not be a small minority of the points off the plane.
+        let mut rng = Lcg(6);
+        let mut s = Scene::default();
+        s.block(Part::Object, Vec3::new(-60.0, -45.0, -60.0), Vec3::new(120.0, 90.0, 60.0), 1.0, &mut rng);
+        s.block(Part::Object, Vec3::new(-10.0, -10.0, 0.0), Vec3::new(20.0, 20.0, 20.0), 1.0, &mut rng);
+        // The bump gives the top's above side enough points to pass the "something above" check.
+        let above = s.points.iter().filter(|p| p.z > 2.0).count();
+        let below = s.points.iter().filter(|p| p.z < -2.0).count();
+        assert!(above * 10 < below, "the scene has its body below the top face ({above} above, {below} below)");
+        for hint in [Some(Vec3::Z), None] {
+            assert_eq!(find_table(&s.points, Some(&s.normals), &SegmentConfig::default(), hint), None, "hint {hint:?}");
+        }
+        // The same block on a desk is fine: the desk is beside the block, not its body.
+        s.rect(Part::Table, Vec3::new(-120.0, -100.0, -60.0), Vec3::X * 240.0, Vec3::Y * 200.0, 1.0, &mut rng, |_| false);
+        let fit = find_table(&s.points, Some(&s.normals), &SegmentConfig::default(), Some(Vec3::Z)).expect("the desk");
+        assert!(fit.plane.normal.dot(Vec3::Z) > 0.9999 && fit.plane.height_of(Vec3::new(0.0, 0.0, -60.0)).abs() < 0.05, "{fit:?}");
     }
 
     #[test]
