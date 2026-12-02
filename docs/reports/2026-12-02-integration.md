@@ -191,3 +191,40 @@ was not re-run: the fix does not touch Make Solid's default path (with no kept-o
 `cfg.keep_open` is empty, so neither the cut nor the counter runs, and the new status text only
 appends when marks were asked); the kept-open cut itself runs end to end in the mesh opening
 tests, and the app status test builds a real solid with one cut and one off-part mark.
+
+## rim-slits-2 (merge 7): `agent/j-20261202-073557-9dec`
+
+Merged with `git merge --no-ff` (merge commit `0b56767`). The branch is round 2 of the Make Solid
+handle surgery, based on rim-slits-1 (`62f392d`, already merged here): a wider patch ball in the
+second detection round (8 mm) and ranked candidate clusters (so the rim slits are reached before
+the attempt budget is spent on boss sites), the measured-share guard kept at 0.35, deterministic
+caps, and the app checkbox **"Close tunnels where the scan has no data"** (off by default,
+`SolidConfig::surgery = None`). Its measurements are in `docs/reports/2026-12-02-rim-slits-2.md`.
+
+### Conflicts and how they were resolved
+
+All three are the same shape: both sides add to the same declarations in the Make Solid settings.
+
+- `apps/scancraft/src/app.rs` — `Settings` gains `solid_keep_radius_mm` (HEAD, hole-select) and
+  `solid_close_tunnels` (rim-slits-2); `Settings::default` sets both (`0.0`, `false`). In the
+  test module both sides append tests at the same place, with the last test of each side sharing
+  the closing brace: every test of both sides kept, in order, each with its own body (the HEAD
+  side's last test closed explicitly). Function lists of the merged file against both parents
+  (`comm`) show only the known rename `a_timeline_jump_frames_what_is_visible_there` →
+  `a_timeline_jump_restores_the_view_stored_with_that_step` (done on `dev`, untouched by the
+  branch); no test lost.
+- `apps/scancraft/src/app_project.rs` — `processing_settings` records both `solid_keep_open` and
+  `solid_close_tunnels`.
+- `apps/scancraft/src/ui_panels.rs` — the Make Solid card shows both the kept-open section and the
+  close-tunnels checkbox.
+
+`crates/scancraft-mesh/examples/solid_ply.rs` auto-merged: its env list carries `KEEP_OPEN` and
+the `SURGERY` names, and the import has both `keep_open_site` and `SurgeryConfig`.
+`crates/scancraft-mesh/src/solid/surgery.rs` and `crates/scancraft-synth/src/app_pipeline.rs`
+auto-merged (the surgery file is the branch's; app_pipeline gained `surgery` pass-through).
+`apps/scancraft/src/app.rs::SolidJob::from_settings` (line 246) maps
+`solid_close_tunnels.then(scancraft_mesh::solid::SurgeryConfig::default)`.
+
+### Checks on the merged head
+
+(filled in below)
