@@ -71,6 +71,11 @@ foreach ($t in $tools) {
     Copy-Item (Join-Path $TargetDir "release\examples\$($t.Example).exe") (Join-Path $stage 'tools')
 }
 Copy-Item (Join-Path $here 'ScanCraft (record).bat') $stage
+# Icons for the installer's extra shortcuts and the file types (the app icon is inside scancraft.exe).
+New-Item -ItemType Directory -Force (Join-Path $stage 'icons') | Out-Null
+foreach ($ico in 'scancraft-record', 'scancraft-mock', 'scancraft-project', 'scancraft-bundle') {
+    Copy-Item (Join-Path $repo "packaging\icons\$ico.ico") (Join-Path $stage 'icons')
+}
 Copy-Item (Join-Path $repo 'apps\scancraft\ATTRIBUTION.md') $stage
 Copy-Item (Join-Path $repo 'LICENSE-MIT'), (Join-Path $repo 'LICENSE-APACHE') $stage
 ((Get-Content (Join-Path $here 'README.txt') -Raw).Replace('@VERSION@', $version).Replace('@DATE@', $date) -replace "`r?`n", "`r`n") |

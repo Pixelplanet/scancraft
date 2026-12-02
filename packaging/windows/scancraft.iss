@@ -52,7 +52,7 @@ ArchitecturesInstallIn64BitMode=x64compatible
 ChangesAssociations=yes
 CloseApplications=yes
 RestartApplications=no
-SetupIconFile={#SourcePath}\..\icons\scancraft.ico
+SetupIconFile={#SourcePath}\..\icons\scancraft-setup.ico
 UninstallDisplayIcon={app}\scancraft.exe
 UninstallDisplayName=ScanCraft
 OutputDir={#OutDir}
@@ -76,8 +76,8 @@ Source: "{#StageDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs c
 
 [Icons]
 Name: "{group}\ScanCraft"; Filename: "{app}\scancraft.exe"; Comment: "Open 3D scanner software"
-Name: "{group}\ScanCraft (simulated scanner)"; Filename: "{app}\scancraft.exe"; Parameters: "--mock"; Comment: "ScanCraft with a built-in simulated scanner"
-Name: "{group}\ScanCraft (record raw streams)"; Filename: "{app}\ScanCraft (record).bat"; IconFilename: "{app}\scancraft.exe"; Comment: "ScanCraft, also saving the raw stream of every scan to %LOCALAPPDATA%\ScanCraft\recordings"
+Name: "{group}\ScanCraft (simulated scanner)"; Filename: "{app}\scancraft.exe"; Parameters: "--mock"; IconFilename: "{app}\icons\scancraft-mock.ico"; Comment: "ScanCraft with a built-in simulated scanner"
+Name: "{group}\ScanCraft (record raw streams)"; Filename: "{app}\ScanCraft (record).bat"; IconFilename: "{app}\icons\scancraft-record.ico"; Comment: "ScanCraft, also saving the raw stream of every scan to %LOCALAPPDATA%\ScanCraft\recordings"
 Name: "{group}\{cm:UninstallProgram,ScanCraft}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\ScanCraft"; Filename: "{app}\scancraft.exe"; Comment: "Open 3D scanner software"; Tasks: desktopicon
 
@@ -88,13 +88,13 @@ Root: HKA; Subkey: "Software\Classes\.scancraft"; ValueType: string; ValueName: 
 Root: HKA; Subkey: "Software\Classes\.scancraft\OpenWithProgids"; ValueType: string; ValueName: "ScanCraft.Project"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty; Tasks: assoc
 Root: HKA; Subkey: "Software\Classes\ScanCraft.Project"; ValueType: string; ValueName: ""; ValueData: "ScanCraft project"; Flags: uninsdeletekey; Tasks: assoc
 Root: HKA; Subkey: "Software\Classes\ScanCraft.Project"; ValueType: string; ValueName: "FriendlyTypeName"; ValueData: "ScanCraft project"; Tasks: assoc
-Root: HKA; Subkey: "Software\Classes\ScanCraft.Project\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: """{app}\scancraft.exe"",0"; Tasks: assoc
+Root: HKA; Subkey: "Software\Classes\ScanCraft.Project\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: """{app}\icons\scancraft-project.ico"",0"; Tasks: assoc
 Root: HKA; Subkey: "Software\Classes\ScanCraft.Project\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\scancraft.exe"" ""%1"""; Tasks: assoc
 Root: HKA; Subkey: "Software\Classes\.scancraftz"; ValueType: string; ValueName: ""; ValueData: "ScanCraft.Bundle"; Flags: uninsdeletevalue uninsdeletekeyifempty; Tasks: assoc
 Root: HKA; Subkey: "Software\Classes\.scancraftz\OpenWithProgids"; ValueType: string; ValueName: "ScanCraft.Bundle"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty; Tasks: assoc
 Root: HKA; Subkey: "Software\Classes\ScanCraft.Bundle"; ValueType: string; ValueName: ""; ValueData: "ScanCraft project bundle"; Flags: uninsdeletekey; Tasks: assoc
 Root: HKA; Subkey: "Software\Classes\ScanCraft.Bundle"; ValueType: string; ValueName: "FriendlyTypeName"; ValueData: "ScanCraft project bundle"; Tasks: assoc
-Root: HKA; Subkey: "Software\Classes\ScanCraft.Bundle\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: """{app}\scancraft.exe"",0"; Tasks: assoc
+Root: HKA; Subkey: "Software\Classes\ScanCraft.Bundle\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: """{app}\icons\scancraft-bundle.ico"",0"; Tasks: assoc
 Root: HKA; Subkey: "Software\Classes\ScanCraft.Bundle\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\scancraft.exe"" ""%1"""; Tasks: assoc
 
 [Run]

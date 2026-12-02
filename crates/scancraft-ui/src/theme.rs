@@ -125,8 +125,6 @@ pub struct Tokens {
     pub mesh_soft: Color32,
     pub sketch_ink: Color32,
     pub sketch_soft: Color32,
-    /// The application mark's three faces: lighter, the accent, darker.
-    pub logo: [Color32; 3],
 }
 
 impl Default for Tokens {
@@ -249,7 +247,6 @@ impl Tokens {
             mesh_soft: Color32::from_rgb(65, 57, 26),
             sketch_ink: Color32::from_rgb(70, 190, 120),
             sketch_soft: Color32::from_rgb(31, 59, 43),
-            logo: [Color32::from_rgb(96, 158, 236), Color32::from_rgb(58, 136, 238), Color32::from_rgb(55, 108, 197)],
         }
     }
 
