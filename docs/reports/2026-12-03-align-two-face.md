@@ -46,8 +46,8 @@ a placement whose openings agree (`best.matched ≥ 1`, rival's unmatched area >
 
 The check only ever demotes a fold; it never promotes a placement on its own, so pairs without
 through-openings (two plain sheets, a symmetric shell) keep the library's ranking and ambiguity
-flag. Cost: about 0.15–0.4 s per call, i.e. 0.3–1.2 s per alignment on the scenes below (reported
-per scene in §3).
+flag. Cost: 2.6 ms mean (6 ms max) per candidate on the ~100 000-point synthetic passes, i.e.
+about 0.1 s per alignment; it runs only for pairs that show a 1–6 mm wall.
 
 ## 2. The nine alignments
 
@@ -126,8 +126,10 @@ candidate is a 1–6 mm wall over 30 % of the pass; on the real scans the inside
 - `cargo test --release -p scancraft-align --lib`: 80 passed, 0 failed, 0 ignored (the new
   `outline::tests::*` and the fold-promotion test are among them; they cannot pass on the base
   commit, where `outline` does not exist).
-- `cargo test --release -p scancraft-align -p scancraft-synth`: _to fill (counts)._
-- `cargo test --release --workspace -j6`: _to fill (counts)._
+- `cargo test --release -p scancraft-align -p scancraft-synth`: **120 passed, 0 failed, 9
+  ignored**.
+- `cargo test --release --workspace -j2`: **948 passed, 0 failed, 23 ignored**. (`-j6` was
+  OOM-killed while linking the pre-existing heavy `train_splat` example, not by this change.)
 - `synth_align_consistency` on the `align_` scenes plus its built-in rim pair: **3 of 3 verdicts
   ok**, numbers identical to the base (`align_no_overlap` rejected, `align_rim_trimmed` rejected
   with its 180° rival, `shell_rim_pair` placed by the reverse ICP).
@@ -139,9 +141,11 @@ candidate is a 1–6 mm wall over 30 % of the pass; on the real scans the inside
 - Real scans: `real_data` **4 passed, 0 failed** (383 s) and `real_data_trim` **1 passed** (69 s);
   the real Make Solid output (`real_solid.txt`) is textually identical to the base (genus 10,
   wall median 3.018 mm, same placements).
-- Timings: no visible change; `agent_sweep align` takes 1.5–5.1 s per pass on the scenes above,
-  the same range as the base report (3–9 s). The outline check itself is 0.15–0.4 s per call and
-  runs only for pairs that show a 1–6 mm wall.
+- Timings: `agent_sweep align` takes 1.5–5.1 s per pass on the scenes above (the base report's
+  range was 3–9 s). The outline check itself is 2.6 ms mean / 6 ms max per candidate on the
+  synthetic passes, about 0.1 s per alignment. On the real case-3c pair (`align_consistency
+  --pair 3c S3 S1`) `align_robust` takes 12.4 s and the pose is 0.089° / 0.647 mm from the
+  built-in truth — the same pose as before, and the outline is a few milliseconds of that.
 
 ## 6. Open problems
 

@@ -143,12 +143,14 @@ fn main() {
                         "rg_conflict": round(c.reverse_fine_grazing.conflict),
                         "agrees_in_detail": c.agrees_in_detail(),
                     });
+                    let ot0 = std::time::Instant::now();
                     let outline = scancraft_align::outline::outline_match(
                         &src.points,
                         &tgt.points,
                         &tr,
                         &outline_config(),
                     );
+                    let outline_ms = ot0.elapsed().as_secs_f32() * 1000.0;
                     println!(
                         "  {kind:11} {:.3} out {:.2} rot {:.2}° t {:.2}mm | q {:.3} ov {:.2} rmse {:.2} vis {:.2} slide {:.0} | shell {} fine {}",
                         c.score(),
@@ -164,7 +166,7 @@ fn main() {
                         format!("{}p cf{:.3} n{:.3} tol{:.3} f{:.2} | rev {}p cf{:.3} | g cf{:.3} f{:.2}", c.fine.pairs, c.fine.conflict, c.fine.noise_mm, c.fine.tolerance_mm, c.fine.factor(), c.reverse_fine.pairs, c.reverse_fine.conflict, c.fine_grazing.conflict, c.fine_grazing.factor()),
                     );
                     println!(
-                        "      outline {:?} cmp {} openings {}/{} matched {} unmatched {} {:.2}mm2",
+                        "      outline {:?} cmp {} openings {}/{} matched {} unmatched {} {:.2}mm2 ({outline_ms:.0} ms)",
                         outline.verdict, outline.comparable, outline.target_openings, outline.source_openings, outline.matched, outline.unmatched, outline.unmatched_mm2
                     );
                     cands.push(json!({
