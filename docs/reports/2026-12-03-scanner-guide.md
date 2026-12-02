@@ -1,9 +1,9 @@
 # Adding a scanner: manual, conformance kit and template driver
 
-Branch `agent/j-20261202-183103-16b0`, 2026-12-02/03. Code commit `e219c65`; this report and the
-two guides follow in a docs-only commit on the same branch. No scanner hardware was available, so
-everything here is verified against the simulator and a deliberately broken fake device, not
-against a real third-party scanner.
+Branch `agent/j-20261202-183103-16b0`, 2026-12-02/03. Measurements are from `41a7c9f` (the kit,
+mock fixes, template and its tests); the two guides are in the docs commits on the same branch.
+No scanner hardware was available, so everything here is verified against the simulator and a
+deliberately broken fake device, not against a real third-party scanner.
 
 ## What was added
 
@@ -80,12 +80,16 @@ Conformance of Virtual Pro 3D: 11 passed, 0 failed, 0 skipped
   [PASS] set_parameter_unsupported ...  [PASS] recording ...  [PASS] disconnect_after_errors
 ```
 
-Measured on `e219c65`, Linux, release:
+Measured on `41a7c9f`, Linux, release:
 
 - `cargo test --release -p scancraft-driver -p scancraft-driver-template`: **35 passed, 0 failed,
   0 ignored** (30 driver incl. 18 conformance + 1 registry, 5 template) plus 1 doc test.
 - `cargo run --release -p scancraft-driver --example conformance`: 11/11 pass, no skips.
 - `cargo check --all-targets` for both crates: no warnings.
+- `cargo test --release --workspace -j2`: **921 passed, 0 failed, 22 ignored**. The first
+  workspace attempt at `-j4` was OOM-killed (signal 9) while thin-LTO-linking
+  `scancraft-splat`'s ignored GPU test on the 7 GB machine; that test binary builds and links at
+  `-j1`/`-j2`, which is how the final run was made.
 
 ## Ways the checks could still be wrong
 
