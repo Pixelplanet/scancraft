@@ -520,7 +520,6 @@ fn refit_weak_passes(inputs: &[PassInput], poses: &mut [Option<Transform>], ambi
     let mut weak = vec![None; inputs.len()];
     let placed: Vec<usize> = (0..inputs.len()).filter(|&k| poses[k].is_some()).collect();
     if placed.len() > 1 {
-        let refit_inputs: Vec<RefineInput> = placed.iter().map(|&k| RefineInput { cloud: &inputs[k].cloud, pose: poses[k].unwrap_or_default(), fixed: inputs[k].reference }).collect();
         let scored_now: Vec<(u32, &PassCloud, Option<Transform>)> = inputs.iter().zip(&*poses).map(|(p, t)| (p.id, &p.cloud, *t)).collect();
         let before = pass_qualities(&scored_now);
         let excluded: Vec<bool> = placed
@@ -532,16 +531,29 @@ fn refit_weak_passes(inputs: &[PassInput], poses: &mut [Option<Transform>], ambi
                         || before.iter().find(|(q, _)| *q == id).is_some_and(|(_, q)| q.verdict() == Verdict::Poor))
             })
             .collect();
-        for r in refit_free_passes_excluding(&refit_inputs, &excluded, &refine_config()) {
-            // Only a re-fit that fits the union at least as well says the pose is a point in a
-            // flat valley. One that fits worse says the opposite (the surfaces do hold the pass
-            // here); flagging it too marks correct placements, as the synthetic grille showed.
-            if !r.slid() || !r.fits_at_least_as_well() {
-                continue;
+        // Two rounds: a round measures every free pass against the poses from before any of its
+        // re-fits is applied, so two passes that slid together each move relative to the other's
+        // old pose. A second round measures against the updated poses (and costs nothing when
+        // nothing slid). It is not a fixed point, but the passes that moved are re-checked
+        // against each other's new pose before the result is shown.
+        for _ in 0..2 {
+            let refit_inputs: Vec<RefineInput> = placed.iter().map(|&k| RefineInput { cloud: &inputs[k].cloud, pose: poses[k].unwrap_or_default(), fixed: inputs[k].reference }).collect();
+            let mut moved = false;
+            for r in refit_free_passes_excluding(&refit_inputs, &excluded, &refine_config()) {
+                // Only a re-fit that fits the union at least as well says the pose is a point in a
+                // flat valley. One that fits worse says the opposite (the surfaces do hold the pass
+                // here); flagging it too marks correct placements, as the synthetic grille showed.
+                if !r.slid() || !r.fits_at_least_as_well() {
+                    continue;
+                }
+                let k = placed[r.index];
+                weak[k] = Some(r.slid_mm);
+                poses[k] = Some(r.pose);
+                moved = true;
             }
-            let k = placed[r.index];
-            weak[k] = Some(r.slid_mm);
-            poses[k] = Some(r.pose);
+            if !moved {
+                break;
+            }
         }
     }
     let scored: Vec<(u32, &PassCloud, Option<Transform>)> = inputs.iter().zip(&*poses).map(|(p, t)| (p.id, &p.cloud, *t)).collect();

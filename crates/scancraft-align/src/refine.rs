@@ -9,6 +9,7 @@
 
 use glam::{DQuat, DVec3, Vec3};
 use rayon::prelude::*;
+use rayon::ThreadPoolBuilder;
 use scancraft_core::Transform;
 use scancraft_slam::point_to_plane::{align, PlaneTarget};
 
@@ -339,27 +340,40 @@ pub fn refit_free_passes(inputs: &[RefineInput], config: &RefineConfig) -> Vec<R
 pub fn refit_free_passes_excluding(inputs: &[RefineInput], excluded: &[bool], config: &RefineConfig) -> Vec<Refit> {
     let quality_config = QualityConfig::for_sample(config.sample_mm.max(1.0));
     let free: Vec<usize> = (0..inputs.len()).filter(|&i| !inputs[i].fixed).collect();
-    free.par_iter()
-        .map(|&i| {
-            let mut others = PassCloud::default();
-            for (j, input) in inputs.iter().enumerate() {
-                if j != i && !excluded.get(j).copied().unwrap_or(false) {
-                    others.points.extend_from_slice(&transform_oriented(&input.cloud.points, &input.pose));
-                    others.views.extend(input.cloud.views.iter().map(|v| View { pose: compose(&input.pose, &v.pose), points: v.points.clone() }));
+    let run = || {
+        free.par_iter()
+            .map(|&i| {
+                let mut others = PassCloud::default();
+                for (j, input) in inputs.iter().enumerate() {
+                    if j != i && !excluded.get(j).copied().unwrap_or(false) {
+                        others.points.extend_from_slice(&transform_oriented(&input.cloud.points, &input.pose));
+                        others.views.extend(input.cloud.views.iter().map(|v| View { pose: compose(&input.pose, &v.pose), points: v.points.clone() }));
+                    }
                 }
-            }
-            let given = inputs[i].pose;
-            let before = (!others.points.is_empty()).then(|| evaluate(inputs[i].cloud, &others, &given, quality_config));
-            if others.points.is_empty() {
-                return Refit { index: i, pose: given, slid_mm: 0.0, before, after: None };
-            }
-            let pair = [RefineInput { cloud: &others, pose: Transform::default(), fixed: true }, RefineInput { cloud: inputs[i].cloud, pose: given, fixed: false }];
-            let fitted = refine_global(&pair, config).poses[1];
-            let slid_mm = crate::rms_displacement_on(&given, &fitted, &crate::probe(&inputs[i].cloud.points, 3000));
-            let after = evaluate(inputs[i].cloud, &others, &fitted, quality_config);
-            Refit { index: i, pose: fitted, slid_mm, before, after: Some(after) }
-        })
-        .collect()
+                let given = inputs[i].pose;
+                let before = (!others.points.is_empty()).then(|| evaluate(inputs[i].cloud, &others, &given, quality_config));
+                if others.points.is_empty() {
+                    return Refit { index: i, pose: given, slid_mm: 0.0, before, after: None };
+                }
+                let pair = [RefineInput { cloud: &others, pose: Transform::default(), fixed: true }, RefineInput { cloud: inputs[i].cloud, pose: given, fixed: false }];
+                let fitted = refine_global(&pair, config).poses[1];
+                let slid_mm = crate::rms_displacement_on(&given, &fitted, &crate::probe(&inputs[i].cloud.points, 3000));
+                let after = evaluate(inputs[i].cloud, &others, &fitted, quality_config);
+                Refit { index: i, pose: fitted, slid_mm, before, after: Some(after) }
+            })
+            .collect::<Vec<_>>()
+    };
+    // Every pass being re-fitted holds a copy of the other passes' points, so n passes in
+    // parallel need n unions at once (O(n²) points). With many passes, bound the parallelism so a
+    // small machine does not need a copy of the whole project per pass.
+    if free.len() <= 4 {
+        run()
+    } else {
+        match rayon::ThreadPoolBuilder::new().num_threads(4).build() {
+            Ok(pool) => pool.install(run),
+            Err(_) => run(),
+        }
+    }
 }
 
 /// Settings for [`refine_shell`].
