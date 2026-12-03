@@ -104,9 +104,10 @@ rea xrefs <address> --binary "E:\Revopoint\Revo Scan 6\3DCamera.dll"
   `agent/<task>`; merge into `dev` only when the user says so. Remove the worktree afterwards
   (`git worktree remove`). Commit author: `Pixelplanet <Pixelplanet@users.noreply.github.com>`.
 - **Branches:** `dev` collects finished, reviewed work. `main` only receives `dev` after it has
-  been tested (tests, a local or CI build, a look at the app), with the user's OK. Every push to
-  `dev` or `main` runs `.github/workflows/windows.yml` on GitHub (workspace tests + zip and
-  installer as workflow artifacts); a tag `v*` also publishes a GitHub release with them.
+  been tested (tests, a local or CI build, a look at the app), with the user's OK. Every push to `main`
+  runs `.github/workflows/windows.yml` on GitHub (workspace tests + zip and installer as workflow
+  artifacts; free on standard runners for this public repo); a tag `v*` also publishes a GitHub
+  release with them. Pushes to `dev` do not build on GitHub: test builds of `dev` run on the agent pool.
 - Analyze only software and hardware we own or are authorized to examine;
   purpose is interoperability and research (see REA's `DISCLAIMER.md`).
 - Record evidence (file offset, function address, capture frame number) for

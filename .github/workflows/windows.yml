@@ -1,14 +1,14 @@
-# Windows builds of ScanCraft.
-# - push to dev:   tests + release build; the zip and installer are kept as workflow artifacts.
-# - push to main:  the same; main only receives tested merges from dev, so its artifacts are the
-#                  release candidates.
-# - tag v*:        the same, plus a GitHub release with the zip and installer attached.
-# - manual run:    "Run workflow" on any branch (workflow_dispatch).
+# Windows builds of ScanCraft (free on GitHub's standard runners for this public repository).
+# - push to main: tests + release build; the zip and installer are kept as workflow artifacts.
+#                 main only receives tested merges from dev, so its artifacts are the release
+#                 candidates. Pushes to dev no longer build here (agent-pool builds instead).
+# - tag v*:       the same, plus a GitHub release with the zip and installer attached.
+# - manual run:   "Run workflow" on any branch (workflow_dispatch).
 name: Windows build
 
 on:
   push:
-    branches: [dev, main]
+    branches: [main]
     tags: ['v*']
   workflow_dispatch:
 
