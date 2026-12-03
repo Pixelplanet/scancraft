@@ -218,11 +218,13 @@ fetch_iscc() {
 }
 
 # Runs ISCC.exe (32-bit Windows program). Native Wine by default; the Docker image only when
-# WINE_MODE=docker, or when the native run failed (then this is said).
+# WINE_MODE=docker, or when there is no native Wine at all (with ISCC= pointing at a compiler).
+use_docker() { [ "${WINE_MODE:-auto}" = docker ] || { [ "${WINE_MODE:-auto}" = auto ] && [ -z "$WINE_BIN" ]; }; }
+
 iscc_run() { # iscc_run <args...>
     local iscc_dir
     iscc_dir="$(dirname "$ISCC")"
-    if [ "${WINE_MODE:-auto}" = docker ] || { [ "${WINE_MODE:-auto}" = auto ] && [ -z "$WINE_BIN" ]; }; then
+    if use_docker; then
         docker run --rm --entrypoint /bin/bash --user "$(id -u):$(id -g)" \
             -v "$iscc_dir:$iscc_dir:ro" -v "$OUT:$OUT" -v "$repo:$repo:ro" \
             -e WINEDEBUG=-all -e HOME=/tmp/h -e WINEPREFIX=/tmp/h/prefix \
@@ -232,7 +234,7 @@ iscc_run() { # iscc_run <args...>
     fi
 }
 winpath() { # host absolute path -> Windows path as seen by the Wine that iscc_run starts
-    if [ "${WINE_MODE:-auto}" = docker ]; then
+    if use_docker; then
         printf 'Z:%s\n' "$(printf '%s' "$1" | sed 's#/#\\#g')"
     else
         "$(dirname "$WINE_BIN")/winepath" -w "$1"
