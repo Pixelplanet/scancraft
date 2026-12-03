@@ -6,7 +6,7 @@
 //! transforms; results come back keyed by pass id.
 
 use scancraft_align::quality::{moved, QualityConfig};
-use scancraft_align::{compose, evaluate, refit_free_passes, Agreement, Candidate, Consistency, EdgeState, GraphConfig, PassCloud, Quality, RefineConfig, RefineInput, Rejection, RobustAlignment, RobustConfig, Verdict};
+use scancraft_align::{compose, evaluate, refit_free_passes_excluding, Agreement, Candidate, Consistency, EdgeState, GraphConfig, PassCloud, Quality, RefineConfig, RefineInput, Rejection, RobustAlignment, RobustConfig, Verdict};
 use scancraft_core::Transform;
 
 use crate::model::{AlignAmbiguity, AlignCheck, AlignOption};
@@ -562,7 +562,7 @@ pub fn align_all_passes(inputs: &[PassInput], config: &GraphConfig) -> AlignAllO
                     && (graph.ambiguous[k].is_some() || before.iter().find(|(q, _)| *q == id).is_some_and(|(_, q)| q.verdict() == Verdict::Poor))
             })
             .collect();
-        for r in scancraft_align::refit_free_passes_excluding(&refit_inputs, &excluded, &refine_config()) {
+        for r in refit_free_passes_excluding(&refit_inputs, &excluded, &refine_config()) {
             if !r.slid() {
                 continue;
             }
