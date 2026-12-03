@@ -970,9 +970,15 @@ pub fn load(path: &Path) -> Result<StoredProject, String> {
                 capture: crate::capture::read(dir, record.id).map(|c| std::sync::Arc::new(std::sync::Mutex::new(c))),
                 table_cut: record.table_cut.as_ref().and_then(known_table),
                 // Only for the cleaned surface it was set on: an older version keeps the fields
-                // when it resets or cleans the pass again, and they then mean nothing.
+                // when it resets or cleans the pass again, and they then mean nothing. An object
+                // set for the whole pass (nothing had to be removed, so there is no cleaned
+                // surface) stays set while the pass has none: it cannot have been cleaned by a
+                // version that does not know the flag.
                 object_set: record.other.get(OBJECT_SET_FIELD).and_then(|v| v.as_bool()).unwrap_or(false)
-                    && edit.as_deref().is_some_and(|e| record.other.get(OBJECT_SET_SURFACE_FIELD).and_then(|v| v.as_str()) == Some(surface_fingerprint(e).as_str())),
+                    && match edit.as_deref() {
+                        Some(e) => record.other.get(OBJECT_SET_SURFACE_FIELD).and_then(|v| v.as_str()) == Some(surface_fingerprint(e).as_str()),
+                        None => record.other.get(OBJECT_SET_SURFACE_FIELD).and_then(|v| v.as_str()).is_none_or(str::is_empty),
+                    },
             },
             keyframes: kfs.into_iter().map(from_record).collect(),
             surface,
@@ -1046,9 +1052,11 @@ fn surface_fingerprint(edit: &PointCloud) -> String {
 /// (`carry_unknown_fields`), which would bring back a flag Reset Cleaning cleared.
 fn object_set_fields(object_set: bool, edit: Option<&PointCloud>) -> serde_json::Map<String, serde_json::Value> {
     let mut m = serde_json::Map::new();
-    let set = object_set && edit.is_some();
-    m.insert(OBJECT_SET_FIELD.to_string(), serde_json::Value::Bool(set));
-    m.insert(OBJECT_SET_SURFACE_FIELD.to_string(), serde_json::Value::String(edit.filter(|_| set).map(surface_fingerprint).unwrap_or_default()));
+    // An object set for the whole pass has no cleaned surface: it is written without a
+    // fingerprint, and the empty fingerprint is what tells a later load that the flag belongs to
+    // the pass as a whole rather than to a cleaned surface it no longer has.
+    m.insert(OBJECT_SET_FIELD.to_string(), serde_json::Value::Bool(object_set));
+    m.insert(OBJECT_SET_SURFACE_FIELD.to_string(), serde_json::Value::String(edit.filter(|_| object_set).map(surface_fingerprint).unwrap_or_default()));
     m
 }
 

@@ -11671,4 +11671,61 @@ mod tests {
         assert!(!marker.exists(), "the request is answered");
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn an_object_set_on_a_whole_pass_survives_save_and_reopen() {
+        // Accepting the automatic choice when it keeps every point only records the choice (no
+        // cleaned surface). Saving used to write the flag as false because it was tied to a
+        // cleaned surface, so an opened project offered the automatic isolation again - the
+        // "not sure" the user saw after reopening.
+        let dir = temp_dir("object-set-whole");
+        let mut app = app();
+        let block: Vec<Point3D> = table_and_block().into_iter().filter(|p| { let [x, y, _] = p.position; x.abs() <= 20.0 && y.abs() <= 20.0 }).collect();
+        add_fixed_pass(&mut app, 1, block, Transform::default());
+        app.mark_object_set(&[1]);
+        assert!(app.passes[0].meta.object_set && app.passes[0].edit.is_none(), "set for the whole pass, nothing cleaned");
+        let folder = dir.join("Whole");
+        app.save_project(folder.clone());
+        wait_for_jobs(&mut app, Duration::from_secs(60));
+        release(&mut app);
+        let mut reopened = self::app();
+        reopened.open_project(folder);
+        wait_for_jobs(&mut reopened, Duration::from_secs(60));
+        assert!(reopened.passes[0].meta.object_set, "the object set for the whole pass must still be set after opening: {}", reopened.status);
+        reopened.stage = Stage::Clean;
+        assert!(reopened.wait_for_proposal(Duration::from_secs(60)));
+        assert!(reopened.auto_isolation_pill().is_none(), "no automatic choice is offered for a pass whose object the user set: {:?}", reopened.auto_isolation_pill());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_reopened_scanned_pass_shows_the_same_automatic_object_choice() {
+        // Item 1 of the UI cleanup list: a project just scanned and opened again lands on Clean
+        // with the pass tinted red "not sure". On the simulator the saved labels are reused (the
+        // same points, the same key) and the choice is sure; the object-set case above is what
+        // was lost.
+        let dir = temp_dir("ui4-reopen-clean");
+        let mut app = app();
+        app.prefs.work_root = Some(dir.join("work"));
+        simulator(&mut app, scancraft_driver::mock::MockMotion { period_ms: 40, ..Default::default() });
+        capture_pass(&mut app, ScanConfig { color_texture: false, ..Default::default() }, 20);
+        app.stage = Stage::Clean;
+        assert!(app.wait_for_proposal(Duration::from_secs(120)));
+        let before = app.auto_isolation_pill();
+        assert!(before.is_some(), "an automatic choice is previewed");
+        let was_unsure = crate::isolation::cached(&app.passes[0].mask).is_some_and(|m| m.unsure.is_some());
+        let folder = dir.join("Reopened");
+        app.save_project(folder.clone());
+        wait_for_jobs(&mut app, Duration::from_secs(120));
+        release(&mut app);
+        let mut reopened = self::app();
+        reopened.prefs.work_root = Some(dir.join("work"));
+        reopened.open_project(folder);
+        wait_for_jobs(&mut reopened, Duration::from_secs(120));
+        assert_eq!(reopened.stage, Stage::Clean, "a project with passes only lands on Clean");
+        assert!(reopened.wait_for_proposal(Duration::from_secs(120)));
+        assert_eq!(reopened.auto_isolation_pill(), before, "the choice shown is the one that was saved");
+        assert_eq!(crate::isolation::cached(&reopened.passes[0].mask).is_some_and(|m| m.unsure.is_some()), was_unsure);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
