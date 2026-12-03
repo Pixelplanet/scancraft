@@ -235,6 +235,23 @@ impl eframe::App for ScanCraft {
         if self.session_close.take_refused() && self.app.close_prompt.is_none() && !self.app.quit_confirmed {
             self.app.close_prompt = Some(app::ClosePrompt::Quit);
         }
+        // The Restart Manager told the app to end (`WM_ENDSESSION`, after a query that said yes):
+        // the normal quit, which first stops a running capture. If something changed since, the
+        // normal question instead.
+        if self.session_close.take_end_requested() {
+            match session_close::end_action(self.app.any_dirty()) {
+                session_close::EndAction::Quit => {
+                    log::info!("closing for the Restart Manager: quitting through the normal quit path (capture: {:?})", self.app.capture);
+                    self.app.quit_without_saving();
+                }
+                session_close::EndAction::AskToSave => {
+                    log::info!("closing for the Restart Manager: unsaved changes appeared since the query, asking");
+                    if self.app.close_prompt.is_none() && !self.app.quit_confirmed {
+                        self.app.close_prompt = Some(app::ClosePrompt::Quit);
+                    }
+                }
+            }
+        }
         // Quitting with unsaved projects asks first; closing during a capture ends it through the
         // normal stop path, never by dropping the stream.
         if ctx.input(|i| i.viewport().close_requested()) && !self.app.quit_confirmed {

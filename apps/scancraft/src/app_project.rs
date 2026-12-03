@@ -347,6 +347,47 @@ fn read_opened(dir: &std::path::Path) -> Result<OpenedProject, String> {
 }
 
 /// Removes a leftover working folder that holds nothing to recover.
+/// When a leftover was last changed: the newest changed file in it, else when its bundle was last
+/// saved or opened.
+fn last_change(l: &workdir::Leftover) -> std::time::SystemTime {
+    use std::time::{Duration, UNIX_EPOCH};
+    let files = match &l.status {
+        workdir::LeftoverStatus::Orphaned { changed, .. } => changed.as_slice(),
+        _ => &[],
+    };
+    let newest = files.iter().filter_map(|f| std::fs::metadata(l.dir.join(f)).and_then(|m| m.modified()).ok()).max();
+    newest.unwrap_or_else(|| UNIX_EPOCH + Duration::from_secs(l.state.as_ref().map_or(0, |s| s.saved.unwrap_or(s.opened))))
+}
+
+/// One entry per bundle for the recovery question: of several working folders of one bundle (the
+/// app ended by an installer more than once) the one with something to recover that changed last
+/// represents it. Returns the entries (in the order of their first appearance) and, for each
+/// represented entry, the other folders of its bundle. Folders without a readable state are
+/// never grouped.
+fn group_by_bundle(list: Vec<workdir::Leftover>) -> (Vec<workdir::Leftover>, std::collections::HashMap<PathBuf, Vec<PathBuf>>) {
+    use scancraft_io::workdir::LeftoverStatus as S;
+    let mut groups: Vec<Vec<workdir::Leftover>> = Vec::new();
+    for l in list {
+        let same = l.state.as_ref().and_then(|s| groups.iter().position(|g| g[0].state.as_ref().is_some_and(|o| same_path(&o.bundle, &s.bundle))));
+        match same {
+            Some(i) => groups[i].push(l),
+            None => groups.push(vec![l]),
+        }
+    }
+    let mut out = Vec::new();
+    let mut more = std::collections::HashMap::new();
+    for mut g in groups {
+        // The best representative: recoverable first, then the newest change.
+        let best = (0..g.len()).max_by_key(|&i| (matches!(g[i].status, S::Orphaned { .. }), last_change(&g[i]))).unwrap_or(0);
+        let rep = g.remove(best);
+        if !g.is_empty() {
+            more.insert(rep.dir.clone(), g.into_iter().map(|l| l.dir).collect());
+        }
+        out.push(rep);
+    }
+    (out, more)
+}
+
 fn discard_quietly(dir: &std::path::Path) {
     match workdir::discard(dir) {
         Ok(()) => log::info!("removed the working folder {} (nothing unsaved in it)", dir.display()),
@@ -1933,7 +1974,9 @@ impl ScanCraftApp {
             for l in workdir::leftovers(&root) {
                 match &l.status {
                     S::InUse(_) => {}
-                    S::Orphaned { changed, bundle_changed: false } if changed.is_empty() => discard_quietly(&l.dir),
+                    // Nothing changed in it since the last save: nothing to recover, whether or not
+                    // the bundle file was changed meanwhile (the bundle holds everything it had).
+                    S::Orphaned { changed, .. } if changed.is_empty() => discard_quietly(&l.dir),
                     S::Closing => discard_quietly(&l.dir),
                     // Not a working folder (no state file): never touched.
                     S::Damaged(_) if !l.dir.join(workdir::STATE_FILE).is_file() => {}
@@ -1949,7 +1992,9 @@ impl ScanCraftApp {
         if self.prefs.past_work_roots.len() != before {
             self.save_prefs();
         }
+        let (ask, more) = group_by_bundle(ask);
         self.recovery = (!ask.is_empty()).then_some(ask);
+        self.recovery_more = more;
         // Raw recordings of never-saved projects: not working folders, so listed on their own.
         self.orphan_captures = crate::app::orphaned_captures(&self.prefs.work_roots());
     }
@@ -1977,7 +2022,8 @@ impl ScanCraftApp {
         }
     }
 
-    /// The recovery question's message.
+    /// The recovery question's message: one line per bundle, with how many working folders it
+    /// has when there are several (Open takes the most recently changed one).
     pub fn recovery_message(&self) -> String {
         use scancraft_io::workdir::LeftoverStatus as S;
         let Some(list) = &self.recovery else { return String::new() };
@@ -1998,7 +2044,12 @@ impl ScanCraftApp {
                 S::Damaged(why) => format!("cannot be read ({why}): nothing to recover"),
                 S::InUse(_) => "in use".to_string(),
             };
-            lines.push(format!("• {bundle}: {what}"));
+            let others = self.recovery_more.get(&l.dir).map_or(0, Vec::len);
+            if others > 0 {
+                lines.push(format!("• {bundle}: {} working folders; Open takes the most recently changed ({what}); Discard removes all {}", others + 1, others + 1));
+            } else {
+                lines.push(format!("• {bundle}: {what}"));
+            }
         }
         lines.push("Open them as tabs to save them, discard them, or decide at the next start.".into());
         lines.join("\n")
@@ -2007,6 +2058,7 @@ impl ScanCraftApp {
     /// The recovery question's Open: the recoverable folders open as tabs, one after another.
     pub fn recover_leftovers(&mut self) {
         use scancraft_io::workdir::LeftoverStatus as S;
+        self.recovery_more.clear();
         for l in self.recovery.take().unwrap_or_default() {
             if matches!(l.status, S::Orphaned { .. }) {
                 self.request_open(OpenRequest::Recover(l.dir));
@@ -2018,13 +2070,18 @@ impl ScanCraftApp {
     pub fn discard_leftovers(&mut self) {
         let mut failed = Vec::new();
         let list = self.recovery.take().unwrap_or_default();
+        let mut more = std::mem::take(&mut self.recovery_more);
+        let mut count = 0;
         for l in &list {
-            if let Err(e) = workdir::discard(&l.dir) {
-                failed.push(format!("{} ({e})", l.dir.display()));
+            for dir in std::iter::once(l.dir.clone()).chain(more.remove(&l.dir).unwrap_or_default()) {
+                count += 1;
+                if let Err(e) = workdir::discard(&dir) {
+                    failed.push(format!("{} ({e})", dir.display()));
+                }
             }
         }
         if failed.is_empty() {
-            self.say(Tone::Normal, format!("Discarded {} working folder{}", list.len(), if list.len() == 1 { "" } else { "s" }));
+            self.say(Tone::Normal, format!("Discarded {count} working folder{}", if count == 1 { "" } else { "s" }));
         } else {
             self.say(Tone::Error, format!("Could not remove {}", failed.join(", ")));
         }

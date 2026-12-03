@@ -286,7 +286,11 @@ pub(crate) fn make_solid(input: project_ops::SolidInput, job: SolidJob) -> Resul
 }
 
 /// The status line after Make Solid.
-pub(crate) fn solid_message(r: &scancraft_mesh::SolidReport, analysis: &scancraft_mesh::MeshAnalysis, names: &[(u8, String)]) -> String {
+///
+/// `close_tunnels` is whether "Close tunnels" was on for this run: the message tells the user what
+/// the setting did, or, when it was off, what is left that it could close (the user decides, the
+/// automatic step never does: open-issues §2.8).
+pub(crate) fn solid_message(r: &scancraft_mesh::SolidReport, analysis: &scancraft_mesh::MeshAnalysis, names: &[(u8, String)], close_tunnels: bool) -> String {
     let mut message = format!(
         "Solid of {} triangles, wall {:.1} mm · {} hole{} filled, {} marker{} removed · {}",
         thousands(analysis.triangle_count),
@@ -298,9 +302,16 @@ pub(crate) fn solid_message(r: &scancraft_mesh::SolidReport, analysis: &scancraf
         if analysis.is_watertight { "watertight" } else { "not watertight: check the open edges" }
     );
     // What the handle surgery did, when it closed anything (the Make Solid setting is off by
-    // default; `SurgeryReport::kept` is 0 then).
+    // default; `SurgeryReport::kept` is 0 then). It can also close a real hole that was scanned
+    // from one side, so the line says how to take that back.
     if r.surgery.kept > 0 {
-        message.push_str(&format!(" · {} tunnel{} closed", r.surgery.kept, if r.surgery.kept == 1 { "" } else { "s" }));
+        message.push_str(&format!(" · {} tunnel{} closed · Undo if one was a real hole", r.surgery.kept, if r.surgery.kept == 1 { "" } else { "s" }));
+    }
+    // With the setting off, what is left: through-holes of the part and invented tunnels look the
+    // same to the program, so the user is told where the choice is.
+    let left = r.topology.genus_total();
+    if !close_tunnels && left > 0 {
+        message.push_str(&format!(" · {left} tunnel{} or through-hole{} · turn on Close tunnels if some are not in the part", if left == 1 { "" } else { "s" }, if left == 1 { "" } else { "s" }));
     }
     let lines = solid_offset_lines(r, names);
     if !lines.is_empty() {
@@ -668,6 +679,9 @@ pub struct ScanCraftApp {
     pub prefs_path: Option<std::path::PathBuf>,
     /// Working folders a crash left behind, waiting for the Open / Discard / Later question.
     pub recovery: Option<Vec<scancraft_io::workdir::Leftover>>,
+    /// For an entry of `recovery` (by its folder): the other working folders of the same bundle.
+    /// The question names the bundle once; Discard removes them too.
+    pub recovery_more: std::collections::HashMap<std::path::PathBuf, Vec<std::path::PathBuf>>,
     /// Staging folders with raw recordings of never-saved projects that a crash left behind
     /// (path, bytes), waiting for the Keep / Delete question.
     pub orphan_captures: Vec<(std::path::PathBuf, u64)>,
@@ -888,6 +902,7 @@ impl ScanCraftApp {
             prefs: Default::default(),
             prefs_path: None,
             recovery: None,
+            recovery_more: Default::default(),
             orphan_captures: Vec::new(),
             lock_prompt: None,
             save_conflict: None,
@@ -3620,12 +3635,13 @@ impl ScanCraftApp {
                 let keep_open: Vec<_> = self.solid_keep.iter().map(|s| s.to_mesh_site()).collect();
                 let asked = keep_open.len();
                 let job = SolidJob::from_settings(s, keep_open);
+                let close_tunnels = job.config.surgery.is_some();
                 // The summary belongs to the mesh it was made with: a failed run keeps the old
                 // mesh, so it keeps the old summary; a successful one sets the new one.
                 self.spawn_undoable("Making the solid", "Make Solid", move || match make_solid(input, job) {
                     Ok(solid) => {
                         let analysis = Mesher::analyze(&solid.mesh);
-                        let mut message = solid_message(&solid.report, &analysis, &names);
+                        let mut message = solid_message(&solid.report, &analysis, &names, close_tunnels);
                         if asked > 0 {
                             // Count the sites that were actually cut: a stale mark (an orientation
                             // after the mark was set) cuts nothing and must not be claimed.
@@ -4790,11 +4806,34 @@ mod tests {
         let names: Vec<(u8, String)> = Vec::new();
         let mut report = scancraft_mesh::SolidReport::default();
         // The surgery off (the default) and a run that closed nothing say nothing.
-        assert!(!solid_message(&report, &analysis, &names).contains("tunnel"));
+        assert!(!solid_message(&report, &analysis, &names, false).contains("tunnel"));
+        assert!(!solid_message(&report, &analysis, &names, true).contains("tunnel"));
         report.surgery.kept = 2;
-        assert!(solid_message(&report, &analysis, &names).contains(" · 2 tunnels closed"));
+        let message = solid_message(&report, &analysis, &names, true);
+        assert!(message.contains(" · 2 tunnels closed"), "{message}");
+        // A closed tunnel may have been a real hole: the line says Undo takes the solid back.
+        assert!(message.contains("Undo"), "{message}");
         report.surgery.kept = 1;
-        assert!(solid_message(&report, &analysis, &names).contains(" · 1 tunnel closed"));
+        assert!(solid_message(&report, &analysis, &names, true).contains(" · 1 tunnel closed"));
+    }
+
+    #[test]
+    fn the_solid_message_tells_what_is_left_when_close_tunnels_is_off() {
+        let analysis = Mesher::analyze(&Mesh::default());
+        let names: Vec<(u8, String)> = Vec::new();
+        let mut report = scancraft_mesh::SolidReport::default();
+        report.topology.components = vec![scancraft_mesh::solid::ComponentStats { genus: 6, ..Default::default() }];
+        // Off: the user hears how many handles are left and where the choice is.
+        let message = solid_message(&report, &analysis, &names, false);
+        assert!(message.ends_with(" · 6 tunnels or through-holes · turn on Close tunnels if some are not in the part"), "{message}");
+        // On: the surgery has had its say, so no suggestion to turn it on.
+        let message = solid_message(&report, &analysis, &names, true);
+        assert!(!message.contains("turn on Close tunnels"), "{message}");
+        // One handle, singular; none, silence.
+        report.topology.components[0].genus = 1;
+        assert!(solid_message(&report, &analysis, &names, false).contains(" · 1 tunnel or through-hole · "));
+        report.topology.components[0].genus = 0;
+        assert!(!solid_message(&report, &analysis, &names, false).contains("through-hole"));
     }
 
     fn mesh_job() -> JobResult {
@@ -5932,7 +5971,7 @@ mod tests {
         // The status line carries the problems first, at most four lines, and says where the rest
         // is: the worst pair (the last line) does not fit.
         let analysis = Mesher::analyze(&Mesh::default());
-        let message = solid_message(&report, &analysis, &names);
+        let message = solid_message(&report, &analysis, &names, false);
         assert!(message.starts_with("Solid of"), "{message}");
         assert!(
             message.ends_with(
@@ -6022,7 +6061,7 @@ mod tests {
         let report = scancraft_mesh::SolidReport::default();
         assert!(solid_offset_lines(&report, &names).is_empty());
         let analysis = Mesher::analyze(&Mesh::default());
-        assert!(!solid_message(&report, &analysis, &names).contains("along its surface"));
+        assert!(!solid_message(&report, &analysis, &names, false).contains("along its surface"));
         // A refusal alone is still worth a line, even if nothing moved.
         let mut report = scancraft_mesh::SolidReport::default();
         report.scan_skips = vec![(2, "misalignment, not a bias: fitted 2.00 deg".into())];
@@ -6083,7 +6122,7 @@ mod tests {
         let lines = solid_offset_lines(&report, &names);
         assert_eq!(lines.len(), 7, "six corrections and the refusal");
         let analysis = Mesher::analyze(&Mesh::default());
-        let message = solid_message(&report, &analysis, &names);
+        let message = solid_message(&report, &analysis, &names, false);
         assert!(
             message.ends_with(
                 "Scan 7: correction refused · Scan 1 moved 0.10 mm along its surface · \
@@ -6094,7 +6133,7 @@ mod tests {
         );
         // A list short enough fits as it is, problems first.
         report.scan_corrections.truncate(1);
-        let message = solid_message(&report, &analysis, &names);
+        let message = solid_message(&report, &analysis, &names, false);
         assert!(message.ends_with("Scan 7: correction refused · Scan 1 moved 0.10 mm along its surface"), "{message}");
     }
 
@@ -7061,7 +7100,7 @@ mod tests {
         };
         let analysis = scancraft_mesh::MeshAnalysis { triangle_count: 378_114, is_watertight: true, ..Default::default() };
         let names: Vec<(u8, String)> = (1..=3).map(|scan| (scan, format!("Scan {scan}"))).collect();
-        app.status = solid_message(&report, &analysis, &names);
+        app.status = solid_message(&report, &analysis, &names, false);
         println!("Make Solid status ({} chars): {}", app.status.chars().count(), app.status);
         let ctx = egui::Context::default();
         scancraft_ui::fonts::install(&ctx);
@@ -7445,7 +7484,7 @@ mod tests {
         let analysis = Mesher::analyze(&solid.mesh);
         let r = &solid.report;
         let solid_offsets = solid_offset_lines(r, &solid_names);
-        let solid_text = solid_message(r, &analysis, &solid_names);
+        let solid_text = solid_message(r, &analysis, &solid_names, job.config.surgery.is_some());
         eprintln!(
             "solid offsets: anchor {:?} (pass {:?}), report anchor {:?}: {}",
             anchor_scan,
@@ -9897,6 +9936,103 @@ mod tests {
         assert!(app.recovery.is_some());
         app.discard_leftovers();
         assert!(app.recovery.is_none() && !wd.exists(), "{}", app.status);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A leftover working folder of `bundle` under `root`, as a crash leaves it; `note` is
+    /// written into it (an unsaved change), nothing if `None`.
+    fn leftover_of(bundle: &std::path::Path, root: &std::path::Path, note: Option<&str>) -> std::path::PathBuf {
+        let w = scancraft_io::workdir::WorkFolder::open(bundle, root).unwrap();
+        let wd = w.dir().to_path_buf();
+        if let Some(n) = note {
+            std::fs::write(wd.join("pass-1").join("notes.txt"), n.as_bytes()).unwrap();
+        }
+        crash(crate::storage::Store::bundle(w), &wd, bundle);
+        wd
+    }
+
+    #[test]
+    fn a_leftover_with_no_changed_files_is_never_asked_about_even_if_its_bundle_changed() {
+        let dir = temp_dir("recovery-unchanged");
+        let root = dir.join("work");
+        let mut app = app();
+        app.prefs.work_root = Some(root.clone());
+        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+        let bundle = dir.join("Bracket.scancraftz");
+        app.save_project(bundle.clone());
+        finish_job(&mut app);
+        app.shutdown();
+        let quiet = leftover_of(&bundle, &root, None);
+        // The bundle file changed since (another save, a copy over it): the folder still holds
+        // no change of its own.
+        let mut bytes = std::fs::read(&bundle).unwrap();
+        bytes.extend_from_slice(&[0u8; 7]);
+        std::fs::write(&bundle, bytes).unwrap();
+        let status = scancraft_io::workdir::leftovers(&root).remove(0).status;
+        assert!(matches!(&status, scancraft_io::workdir::LeftoverStatus::Orphaned { changed, bundle_changed: true } if changed.is_empty()), "{status:?}");
+
+        let mut next = self::app();
+        next.prefs.work_root = Some(root.clone());
+        next.check_leftovers();
+        assert!(next.recovery.is_none(), "nothing to recover is no question: {:?}", next.recovery_message());
+        assert!(!quiet.exists(), "the folder went quietly");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn several_leftovers_of_one_bundle_are_one_entry_in_the_recovery_question() {
+        let dir = temp_dir("recovery-grouped");
+        let root = dir.join("work");
+        let mut app = app();
+        app.prefs.work_root = Some(root.clone());
+        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+        let (a, b) = (dir.join("Bracket.scancraftz"), dir.join("Cover.scancraftz"));
+        app.save_project(a.clone());
+        finish_job(&mut app);
+        std::fs::copy(&a, &b).unwrap();
+        app.shutdown();
+        // Three working folders of Bracket (the app was ended by an installer more than once; the
+        // middle one changed last, the last one has no change at all) and one of Cover.
+        let older = leftover_of(&a, &root, Some("first"));
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let newest = leftover_of(&a, &root, Some("second"));
+        let quiet = leftover_of(&a, &root, None);
+        let cover = leftover_of(&b, &root, Some("cover"));
+        // Make the order unambiguous for the file system's time stamps.
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        std::fs::File::options().write(true).open(newest.join("pass-1").join("notes.txt")).unwrap().set_modified(later).unwrap();
+
+        let mut next = self::app();
+        next.prefs.work_root = Some(root.clone());
+        next.check_leftovers();
+        assert!(!quiet.exists(), "no change, no question");
+        let list = next.recovery.as_ref().expect("a question");
+        assert_eq!(list.len(), 2, "one entry per bundle: {}", next.recovery_message());
+        let message = next.recovery_message();
+        assert_eq!(message.matches("Bracket.scancraftz").count(), 1, "{message}");
+        assert!(message.contains("Bracket.scancraftz: 2 working folders; Open takes the most recently changed"), "{message}");
+        assert!(message.contains("Cover.scancraftz: 1 changed file"), "{message}");
+        let bracket = list.iter().find(|l| l.dir == newest).expect("the newest folder stands for its bundle");
+        assert!(bracket.state.as_ref().is_some_and(|s| s.bundle == a));
+        // Open takes the newest folder of the bundle and leaves the older one for later.
+        next.recover_leftovers();
+        finish_job(&mut next);
+        assert!(next.project.path.as_deref() == Some(a.as_path()) || next.tabs.iter().any(|t| t.project.path.as_deref() == Some(a.as_path())), "{}", next.status);
+        assert!(older.exists());
+        next.shutdown();
+
+        // Discard removes every working folder of the listed bundles.
+        let mut again = self::app();
+        again.prefs.work_root = Some(root.clone());
+        let extra = leftover_of(&a, &root, Some("third"));
+        again.check_leftovers();
+        assert!(again.recovery.is_some());
+        again.discard_leftovers();
+        assert!(again.recovery.is_none() && again.recovery_more.is_empty());
+        for d in [&older, &extra, &cover] {
+            assert!(!d.exists() || d == &cover && false, "{} is removed: {}", d.display(), again.status);
+        }
+        assert!(again.status.starts_with("Discarded"), "{}", again.status);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

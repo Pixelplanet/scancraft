@@ -29,3 +29,4 @@ Projects/
 
 # A mistyped option once became an output folder of generated scenes
 /--*/
+/dist/
