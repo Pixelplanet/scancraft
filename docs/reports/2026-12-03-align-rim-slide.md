@@ -217,14 +217,16 @@ code first; all held except where noted, and each behaviour fix has a test.
    the reference stays as the frame). Used by Align All and `merge_ply`. Test:
    `a_badly_placed_member_does_not_mask_a_slid_pass`.
 4. **medium — the 3c conclusion was stronger than the evidence; the gate was widened.** Partly
-   held. S3 is confirmed 0.865 deg / 2.511 mm from its verified transform and S2 <-> S3 (both
-   inside) 0.194 deg / 0.360 mm from their markers, so the 4.5 mm move is not a pull towards a
-   misplaced S3, and S1 <-> S3 is 0.147 deg / 0.756 mm. The triangle-inequality point stands — S3
-   *is* 0.865 deg from its verified pose — but that is the older transforms' own disagreement with
-   the markers (1.05-1.15 deg / 2-2.5 mm, `real_data.rs`), not a placement error visible in the
-   data. `real_data_trim` now reports and checks both S3 and S2 <-> S3; the 5 mm truth gate stays,
-   justified in the module comment by these independent numbers. The "supported" wording is
-   dropped: the re-fit is marker- and data-supported, but the absolute references disagree.
+   held. S3 is 0.865 deg / 2.511 mm from its verified transform **both before and after the
+   re-fit** (its pose does not move; only S1's does), and S2 <-> S3 (both inside) is 0.194 deg /
+   0.360 mm from their markers, so the 4.5 mm move is not a pull towards a misplaced S3. S1 <-> S3
+   goes from 0.342 deg / 1.736 mm before the re-fit to 0.147 deg / 0.756 mm after. The
+   triangle-inequality point stands — S3 *is* 0.865 deg from its verified pose — but that is the
+   older transforms' own disagreement with the markers (1.05-1.15 deg / 2-2.5 mm,
+   `real_data.rs`), not a placement error visible in the data. `real_data_trim` now reports and
+   checks S3, S2 <-> S3 and the before numbers; the 5 mm truth gate stays, justified in the module
+   comment by these independent numbers. The "supported" wording is dropped: the re-fit is marker-
+   and data-supported, but the absolute references disagree.
 5. **low — the flag was invisible and unexplained.** Fixed: the Align All card shows
    "Weakly held · a rim-only overlap lets it slide; re-fitted X mm against the other passes" with
    a tooltip, the pass's properties card shows a "Weakly held" line, and the status dot and its
