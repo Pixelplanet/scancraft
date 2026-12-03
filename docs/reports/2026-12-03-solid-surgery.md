@@ -350,3 +350,10 @@ or a new baseline; `git merge-base --is-ancestor e803f6c <baseline commit>`).
 `tools/eval/run.sh --quick --real --jobs 3` at both commits: 2559 of 2562 compared numbers equal;
 the three that differ are the real solid's triangle counts above. App end-to-end test
 (`make_solid_of_the_revo_scans_end_to_end`, `--ignored`): passes, "5 tunnels closed", genus 4.
+
+### Tests
+
+`cargo test --release -p scancraft-mesh --lib surgery`: 14 passed (4 new: fragment bookkeeping,
+loop-cap counting, longest-edge growth; `a_cut_whose_boundary_loop_is_too_long_is_refused` now
+checks the reason). `cargo test --release --workspace -j4` on the tip: **973 passed, 0 failed,
+26 ignored** (56 test binaries).
