@@ -748,6 +748,35 @@ fn flat_vents(name: &str) -> Scene {
     s
 }
 
+/// A one-sided perforated plate for the tunnel-surgery sweep (not in the catalogue): a plate
+/// of `thickness` mm (one hole pitch plus 3 mm margin round a 4 x 3 grid of through holes of
+/// `diameter` mm at 2.6 diameters pitch), scanned from the top only, so the bore walls are never
+/// seen (the situation in which a real through-hole looks most like an invented tunnel to the
+/// surgery's measured-share guard).
+/// `perforated_grille_same_side` is the catalogue's one point of this family (2 mm, 1.5 / 3 mm).
+pub fn through_hole_variant(thickness: f64, diameter: f64, options: &Options) -> Scene {
+    let pitch = 2.6 * diameter;
+    let (nx, ny) = (4usize, 3usize);
+    let (hx, hy) = (pitch * (nx as f64 - 1.0) / 2.0 + pitch / 2.0 + 3.0, pitch * (ny as f64 - 1.0) / 2.0 + pitch / 2.0 + 3.0);
+    let grid = Profile2::CircleGrid {
+        first: [-pitch * (nx as f64 - 1.0) / 2.0, -pitch * (ny as f64 - 1.0) / 2.0],
+        pitch: [pitch, pitch],
+        count: [nx, ny],
+        radius: diameter / 2.0,
+    };
+    let part = Shape::subtract(plate(hx, hy, thickness), vec![prism(grid.clone(), -thickness - 1.0, 1.0)]);
+    let name = format!("through_t{thickness}_d{diameter}");
+    let mut s = new_scene(
+        &name,
+        &format!("One-sided plate {:.0} x {:.0} x {thickness} mm with {} through holes of {diameter} mm (sweep variant, not in the catalogue)", 2.0 * hx, 2.0 * hy, nx * ny),
+        part,
+        [[-hx, -hy, -thickness], [hx, hy, 0.0]],
+        &["flat", "holes", "one_sided"],
+    );
+    s.passes.push(PassSpec::new("top", above(DVec3::ZERO)));
+    finish(s, options)
+}
+
 /// The perforated grille's part (80 x 60 x 2 mm) and its two hole grids.
 fn perforated_grille_part() -> (Shape, Profile2, Profile2) {
     let small = Profile2::CircleGrid { first: [-33.0, -12.0], pitch: [3.0, 3.0], count: [11, 9], radius: 0.75 };

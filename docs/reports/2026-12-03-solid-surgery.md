@@ -224,3 +224,136 @@ surgery runs by default now; `SCANCRAFT_SOLID_SURGERY=0` turns it off for the on
    baseline (40.9 s ran under load), the test comment says 0.30, and the χ patch now includes
    `max_edge` so the incremental genus is exact on a coarse mesh (the small-handle test also
    cross-checks it against the mesh's genus).
+
+## 9. Verification fixes (2026-12-03)
+
+A second independent read of the merged tree (integration branch `agent/integ-1203c`) raised the
+items below. Each was first checked against the code; the verdicts, the fixes and the measurements
+follow. Code: `crates/scancraft-mesh/src/solid/surgery.rs`; the sweep:
+`crates/scancraft-synth/examples/synth_through_sweep.rs` (`scenes::through_hole_variant`).
+
+| item | verdict |
+| --- | --- |
+| R2 sweep of one-sided through-holes | **confirmed, worse than stated**: the 0.30 guard closes real holes on 7 of 12 variants (table below). Limit stays; not fixed (no discriminator in the data) |
+| R3 `cut_and_cap` doc claims "without folding" | **confirmed, doc fixed** (folds are not a refusal, as measured in §8.3) |
+| R6 no runtime check of `genus_fast` vs `genus_after`; `max_edge` stale | **confirmed, fixed** (see N1, N2): the keep decision and the reported genus are the whole mesh's |
+| N1 `genus_after` ignores freed fragments | **confirmed, fixed**, test fails on the old code |
+| N2 `max_edge` is never updated | **confirmed, fixed**; its effect is now harmless by construction (below) |
+| N3 refused caps are invisible | **confirmed, fixed**: `SurgeryReport::{refused_cap, refused_loop_cap}` |
+| N4 eval baselines before `e803f6c` ran without the surgery | **confirmed, documented** in `tools/eval/README.md` and at `env_surgery_on` |
+| (new) fragment's loop vertices fail the fan check | found while testing N1, **fixed** |
+
+### N1 — the reported genus (and a second bug behind it)
+
+Confirmed. A cut that frees a small closed piece changes the component count; local χ does not
+see that (the piece's χ = 2 is counted until it is dropped), so `dgenus` was one too low (more
+tunnels closed than real) and `genus_after = g` carried the error into the stop conditions
+(`target_genus`) and the report. Test `a_cut_that_frees_a_fragment_reports_the_meshs_genus` (a
+torus with a thin finger whose far end the ball cut frees): old bookkeeping reports
+`genus_after = -1` on a mesh of genus 0 (verified by putting `rep.genus_after = g` back), the fix
+reports 0 = `topo::analyze`.
+
+Writing that test showed a second bug that made the case unreachable: `local_manifold` ran *after*
+the fragment was dropped and required every loop vertex to have a fan, but the loop vertices of
+the dropped fragment have none, so **any cut that freed a fragment was refused** ("topology: a cap
+vertex is not a single closed fan"). Loop vertices that went with a dropped fragment are now left
+out of that check. On the real shell this is visible: the base refuses the cut at
+(88.0, 105.6, 332.8) at all three radii for exactly that reason, the tip keeps it
+(genus 10 -> 9, the local estimate said 8 and the global check corrected it).
+
+### N2 / R6 — `max_edge` and the cross-check
+
+Confirmed: the margin of the local χ patch (`r + 2 + max_edge`) used the input mesh's longest edge
+for the whole run, but a kept Liepa cap has chords up to the loop's diameter. `max_edge` now grows
+by the longest edge of every kept cut's caps (`longest_edge`, test
+`kept_caps_widen_the_longest_edge`). Because a margin that is still too short can only make the
+local χ wrong, the keep decision no longer trusts it: after every cut that passes the local
+checks, `genus_fast` (the whole mesh) decides (`dg < 0`) and `rep.genus_after` is set to that
+value, so the reported genus is the mesh's genus by construction (R6's "no runtime check"). A cut
+that the local estimate wrongly passes is refused (`refused_genus`) instead of kept for nothing;
+a valid cut wrongly refused by the estimate remains possible but needs the margin to be wrong.
+`a_small_handle_is_cut_and_capped` still asserts `genus_after == topology`.
+
+### N3 — refusals made visible
+
+`cut_and_cap` returns `Result<Cut, CapRefusal>` (`Uncappable`: empty ball, non-manifold boundary,
+vertex on two loops, loop under 3 vertices, no triangulation; `LoopTooLong`: loop over
+`DP_MAX_EDGES`). `SurgeryReport::refused_cap` and `refused_loop_cap` count them (and
+`SCANCRAFT_SURGERY_DEBUG` prints them). Test
+`a_handle_whose_cut_loops_are_too_long_is_counted_not_silently_dropped` (the ring at 0.016 mm
+pitch: every attempt is a `refused_loop_cap`, genus unchanged). **This is not rare on the real
+shell**: of its 120 attempts, 20 are `Uncappable` and 21 `LoopTooLong` (mostly the r = 6 / 8 mm
+balls); before they only used the budget. The app's status line (`app.rs:300`, another job's
+file) can now say "N cuts could not be capped" from these two fields.
+
+### R3 — the doc line
+
+The `cut_and_cap` doc said a loop that "cannot be triangulated without folding" returns `None`.
+`dp_triangulate` refuses forbidden edges and degenerate triangles, never folds. The doc now says
+that, and that a capped loop can still fold where it is not planar (the finish stage's relaxer
+removes it, §8.3). Folds are not made a refusal (measured: four of five tunnels lost).
+
+### R2 — thickness and diameter sweep of one-sided plates
+
+`cargo run --release -p scancraft-synth --example synth_through_sweep -- <dir>`: a plate with a
+4 x 3 grid of 12 through holes (pitch 2.6 diameters, scanned from the top only, so no bore wall
+is seen), `--truth-isolation --no-align`, Make Solid with the surgery off and on. Truth genus is
+12 for every variant.
+
+| thickness | hole Ø | solid genus off | on | handles closed by the surgery |
+| --- | --- | --- | --- | --- |
+| 2 mm | 1.5 | 1 | 1 | 0 |
+| 2 | 3 | 7 | 3 | **4** |
+| 2 | 5 | 12 | 12 | 0 |
+| 4 | 1.5 | 10 | 6 | **4** |
+| 4 | 3 | 12 | 8 | **4** |
+| 4 | 5 | 12 | 12 | 0 |
+| 6 | 1.5 | 3 | 3 | 0 |
+| 6 | 3 | 12 | 10 | **2** |
+| 6 | 5 | 12 | 12 | 0 |
+| 8 | 1.5 | 0 | 0 | 0 |
+| 8 | 3 | 13 | 7 | **6** |
+| 8 | 5 | 12 | 12 | 0 |
+
+(The solve alone already loses holes on the thin / small variants — genus off below 12 — that is
+not the surgery's doing.) **The surgery closes real holes on 7 of 12 variants.** The kept cuts
+(t = 4, Ø 3) have measured share 0.20-0.29 and seam share 0.32-0.42, i.e. *inside* the band of the
+invented tunnels on the real shell (0.11-0.25 / 0.17-0.37), so no share threshold separates them:
+on a one-sided scan the bore wall and the far face of the wall solid are unmeasured whatever the
+hole is. Ø 5 mm is safe only because its cut loops are over 200 edges (`refused_loop_cap`), not
+because of the guard. The catalogue's `perforated_grille_same_side` (two passes, 2 mm) happens to
+stay at 139; this sweep is the evidence the §3 limit asked for. Not fixed here: a rule needs a
+cue the data does not give per cut (a real hole's mouth edge is measured sharply, an invented
+tunnel's is where the scan stops, but the share cannot see which). Practical consequence for the
+app: **Close tunnels removes real holes of parts scanned from one side**; the checkbox default
+(`Settings::solid_close_tunnels`, `app.rs`) is the requester's decision — turning it off by
+default, or a warning where holes are expected, are the two cheap options.
+
+### N4 — baselines
+
+`tools/eval/README.md` ("A baseline once per chain") and the comment at `env_surgery_on` now say
+that commits from `e803f6c` on run the surgery in the synthetic evaluation, older baselines do
+not, `commit.txt` does not record it, and how to compare (`SCANCRAFT_SOLID_SURGERY=0` on the tip,
+or a new baseline; `git merge-base --is-ancestor e803f6c <baseline commit>`).
+
+### Real-scan check (revo-shell-v1, `solid_ply` with `SURGERY=1`, same input)
+
+| | base `6e1ef7a` | tip |
+| --- | --- | --- |
+| genus before -> after | 10 -> **4** | 10 -> **4** |
+| surgery stage | 5.72 s | 6.78 s (+1.1 s, the whole-mesh genus per kept cut) |
+| watertight / manifold / components | yes / yes / 1 | yes / yes / 1 |
+| triangles | 2 615 622 | 2 615 492 |
+| kept cuts | 5 | 5 (one of them the cut the base wrongly refused; the reported genus now follows the mesh) |
+| self-intersections / folds before repair | 43 / 120 | 43 / 120 (0 after) |
+
+`tools/eval/run.sh --quick --real --jobs 3` at both commits: 2559 of 2562 compared numbers equal;
+the three that differ are the real solid's triangle counts above. App end-to-end test
+(`make_solid_of_the_revo_scans_end_to_end`, `--ignored`): passes, "5 tunnels closed", genus 4.
+
+### Tests
+
+`cargo test --release -p scancraft-mesh --lib surgery`: 14 passed (4 new: fragment bookkeeping,
+loop-cap counting, longest-edge growth; `a_cut_whose_boundary_loop_is_too_long_is_refused` now
+checks the reason). `cargo test --release --workspace -j4` on the tip: **973 passed, 0 failed,
+26 ignored** (56 test binaries).
