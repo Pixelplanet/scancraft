@@ -45,7 +45,8 @@ versions of the cached payloads afterwards and refuses a cache filled with other
 | clang / lld / llvm (MSVC) | `sudo apt-get install -y clang lld llvm` | `cargo-xwin` compiles C with `clang-cl`, links with `lld-link`; `winresource` makes the icon with `llvm-rc` |
 | mingw-w64 (GNU target) | `sudo apt-get install -y mingw-w64 binutils-mingw-w64` | only for `TARGET=gnu` |
 | Python 3, curl, sha256sum, binutils `strings` | base image | download checks, zip (`python3 -m zipfile`), PE checks |
-| Xvfb | `sudo apt-get install -y xvfb` | Inno Setup's installer exits silently without a display; the script starts its own |
+| Xvfb | `sudo apt-get install -y xvfb` | Inno Setup's installer exits silently without a display; the script starts its own. The Wine prefix itself needs no display |
+| libfontconfig1 (+ libfreetype6) | `sudo apt-get install -y libfontconfig1` | **Wine crashes at start without it** and floods the machine with `explorer.exe` processes (see "If Wine misbehaves"); `setup_wine.sh` checks for it first |
 | `cargo-xwin` 0.24.2 | automatic: pinned GitHub release binary, SHA-256 checked | `$CACHE/cargo-xwin-0.24.2/` |
 | WineHQ Wine 11.0 | `packaging/cross/setup_wine.sh` (no root) | see below |
 | Inno Setup 6.7.4 | automatic: official installer from jrsoftware.org, SHA-256 checked, installed silently into the Wine prefix | or `ISCC=/path/ISCC.exe` |
@@ -82,7 +83,30 @@ The scripts pick Wine in this order: `$WINE`, `$CACHE/winehq/bin/wine`, `wine` i
 
 The prefix is always `$CACHE/winehq/prefix` (`WINEPREFIX` overrides it), also when the Wine
 itself came from `WINE_VIA_APT=1` and lives under `$CACHE/wine-system`; every script defaults to
-that one prefix, because making a second one takes minutes.
+that one prefix (making it takes about 10 s with the libraries below, minutes on a slow machine).
+
+### If Wine misbehaves (bounded starts, `wine_guard.sh`)
+
+Every start of Wine in these scripts (`wineboot`, `wineserver -w`, the Inno Setup installer,
+`ISCC.exe`, `winepath`, the installer smoke test) runs through `wine_guarded` from
+`wine_guard.sh`: a time limit, and a watchdog that stops all Wine processes of the user when more
+than `WINE_MAX_EXPLORERS` (default 6; a healthy Wine has 1) `explorer.exe` processes exist or
+less than `WINE_MIN_AVAIL_MB` (default 1500) of memory is available. It then exits with a message
+instead of leaving the machine at its memory limit. Limits (seconds): `WINE_PREFIX_TIMEOUT` 240
+(prefix), `WINE_SETTLE_TIMEOUT` 90 (`wineserver -w`), `WINE_INNO_TIMEOUT` 300 (Inno Setup
+install), `ISCC_TIMEOUT` 600.
+
+**Known cause: no `libfontconfig.so.1` on the host.** The unpacked Wine then crashes in its
+graphics initialisation (a call through a NULL pointer, `c0000005` in
+`NtUserInitializeClientPfnArrays`, right after it registered the fonts), no window station or
+desktop exists, and every Wine process that needs the desktop starts `explorer.exe /desktop`
+again: 478 processes and 10 GB in a minute, `wineboot` never returns. `setup_wine.sh`,
+`build_windows.sh` and `test_installer_wine.sh` check for the library first (before the download)
+and say how to install it: `sudo apt-get install -y libfontconfig1 libfreetype6`. Evidence and
+measurements: `docs/reports/2026-12-04-cross-build-wine.md`.
+
+Not the cause (measured): `ulimit -n` (1048576 in the pool sandbox), a missing or present
+`DISPLAY` / `WAYLAND_DISPLAY`, Xvfb.
 
 ## Inno Setup 6
 
@@ -96,7 +120,7 @@ Wine prefix (`C:\InnoSetup6.7.4\ISCC.exe`); `ISCC=` overrides it with any other 
 ## Commands
 
 ```bash
-# Wine and its prefix once (about 10 s after the 228 MB download; the first prefix takes minutes)
+# Wine and its prefix once (about 20 s including the 228 MB download); needs libfontconfig1
 packaging/cross/setup_wine.sh
 
 # everything, MSVC (cold: see timings below; warm ~1-2 min)
@@ -146,6 +170,20 @@ for the cold and warm runs.
 
 `RUSTC_WRAPPER=sccache` was active in these measurements; a truly cold compile is longer.
 
+Measured again on 2026-12-04 in a fresh pool sandbox (6 CPU, 14 GB, `dev_release.sh` with
+`DRY_RUN=1` after `setup_wine.sh`; details in `docs/reports/2026-12-04-cross-build-wine.md`):
+
+| Step | Cold (nothing cached) | Warm (SDK, target dir cached) |
+| --- | --- | --- |
+| `setup_wine.sh` incl. the 228 MB download and the prefix (prefix alone 11 s) | 18-20 s | 18 s |
+| `xwin` SDK/CRT download (631 MB, network-bound, slower than on 2026-12-03) | 8 min 24 s-8 min 35 s | 0 |
+| cross build, app and tools | 2-3 min after the download | 3 s; 65-71 s when `.git/index` was rewritten since the last build (commit, checkout, or the build script's own `git status`: the app crate's build script watches it and the app relinks; confirmed with `touch .git/index`) |
+| Inno Setup install + `ISCC.exe` | 17-19 s | 17 s |
+| Linux tarball | 98-117 s, hidden inside the SDK download since `dev_release.sh` starts it beside the Windows build | 2 s |
+| whole `dev_release.sh` | 10 min 54 s (run 3, tarball beside the Windows build; run 1 took 13 min 44 s with the tarball after it and a colder sccache) | 1 min 35 s |
+
+Peak memory of the whole chain: 2.7 GB used (cargo and the final link); Wine steps stay under 1.1 GB.
+
 Cache tips:
 - Keep `CARGO_TARGET_DIR` between runs (`~/target` by default); the Windows artefacts live in
   `target/x86_64-pc-windows-msvc/`.
@@ -174,9 +212,13 @@ files stay on the pool server (`ap artifacts <id>` fetches them):
 ```
 ap start --profile large --base dev --no-local --timeout 3600 \
   --artifacts "dist/*.zip dist/*.exe dist/*.tar.gz dist/SHA256SUMS dist/build-info.txt" \
-  --run '. ~/.cargo/env && (sudo apt-get update -qq; sudo apt-get install -y -qq clang lld llvm xvfb) >/dev/null && packaging/cross/setup_wine.sh && SCANCRAFT_ACCEPT_MSVC_LICENSE=1 DRY_RUN=1 OUT=$PWD/dist packaging/cross/dev_release.sh'
+  --run '. ~/.cargo/env && (sudo apt-get update -qq; sudo apt-get install -y -qq clang lld llvm xvfb libfontconfig1) >/dev/null && packaging/cross/setup_wine.sh && SCANCRAFT_ACCEPT_MSVC_LICENSE=1 DRY_RUN=1 OUT=$PWD/dist packaging/cross/dev_release.sh'
 ```
 
+- `libfontconfig1` is not optional: without it Wine crashes and fills the machine with
+  `explorer.exe` processes (the scripts stop it after seconds with a message, but nothing builds).
+  The other packages: `clang lld llvm` (MSVC cross compile, icon resource), `xvfb` (the Inno Setup
+  installer needs a display).
 - `setup_wine.sh` comes first because the installer needs Wine and a fresh sandbox has none.
   Without it `build_windows.sh` builds no installer, and `dev_release.sh` stops with "missing
   ...exe" (also with `DRY_RUN=1`).
