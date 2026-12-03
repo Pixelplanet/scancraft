@@ -13,8 +13,9 @@
 //!    genus drops by one; a piece of a plain sheet leaves a disk whose cap restores it. The caps
 //!    are a **minimum-weight triangulation** of the loop (the same Liepa dynamic programme the
 //!    hole filler uses, [`crate::holes::dp_triangulate`]), not a centroid fan: the fan folded on a
-//!    concave loop. The patch is tested against the surface around it and the cut is refused if it
-//!    would pass through it.
+//!    concave loop. The patch is tested against the surface around it and against the other cap
+//!    triangles (pairs that share a vertex are neighbours, not folds), and the cut is refused if a
+//!    cap would pass through either.
 //! 3. The operation is kept only when the whole mesh's genus drops, no component is separated and
 //!    the result stays watertight and manifold — watertightness by construction (every boundary
 //!    edge is capped exactly once and a loop vertex on two loops is refused), manifoldness on a
@@ -38,7 +39,7 @@
 use super::cleanup;
 use super::grid::{cell_key, FxMap, PointGrid};
 use super::holes::KeepOpenSite;
-use crate::holes::dp_triangulate;
+use crate::holes::{dp_triangulate, DP_MAX_EDGES};
 use glam::{DVec3, IVec3, Vec3};
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
@@ -648,6 +649,14 @@ fn cut_and_cap(
             }
         }
     }
+    // `dp_triangulate` is O(n³) time and O(n²) memory; the hole filler runs it only on loops of up
+    // to `DP_MAX_EDGES` edges and subdivides longer ones. A ball cut through fine geometry (a
+    // small solve cell, ragged marching-cubes surface) can leave a loop of thousands of vertices,
+    // and 120 attempts x 4 radii of them would hang or exhaust memory. Such a cut is refused.
+    if loops.iter().any(|l| l.len() > DP_MAX_EDGES) {
+        restore(alive);
+        return None;
+    }
 
     let mut caps = 0usize;
     let mut added: Vec<u32> = Vec::new();
@@ -695,12 +704,15 @@ fn cut_and_cap(
     Some(Cut { removed, loops, caps })
 }
 
-/// Whether any cap triangle of the cut passes through the surface around it.
+/// Whether any cap triangle of the cut passes through the surface around it or through another
+/// cap triangle.
 ///
 /// Cap and surface triangles are rejected by their bounding boxes first: a cap is at most a few
 /// millimetres across, so the segment tests run only for the pairs whose boxes overlap. The seam
-/// ring (triangles that meet a loop vertex) is skipped: the cut boundary straddles the ball
-/// boundary at the pixel level, so a cap meeting it is the seam, not a fold.
+/// ring (triangles that meet a loop vertex) is skipped for the surface test: the cut boundary
+/// straddles the ball boundary at the pixel level, so a cap meeting it is the seam, not a fold.
+/// Cap against cap has no such seam: two triangles of one cap (or of two loops' caps) that are not
+/// neighbours must not cross, so those pairs are tested too.
 fn caps_hit_surface(
     pos: &[Vec3],
     tris: &[[u32; 3]],
@@ -748,6 +760,39 @@ fn caps_hit_surface(
                 if debug {
                     let dc = centroid(pos, &tt).distance(centre);
                     eprintln!("cap {c} hits tri {t} at {dc:.2} mm from centre (cap verts {ct:?})");
+                }
+                return true;
+            }
+        }
+    }
+    // Cap against cap: two caps of different loops crossing each other, or two triangles of one
+    // cap folding over each other. The surface loop above cannot see these: every cap vertex is a
+    // loop vertex, so the caps are excluded from `near` by the `affected` filter. The
+    // minimum-maximum-dihedral triangulation makes a fold unlikely but cannot rule one out on a
+    // non-planar loop. Pairs sharing a vertex are neighbours within one cap (or, across loops,
+    // cannot happen: a vertex on two loops is refused as a pinch) and are skipped.
+    let cap_tris: Vec<([u32; 3], [DVec3; 3], (Vec3, Vec3))> = caps
+        .iter()
+        .filter(|&&c| (c as usize) < tris.len())
+        .map(|&c| {
+            let ct = tris[c as usize];
+            let pts = [pos[ct[0] as usize].as_dvec3(), pos[ct[1] as usize].as_dvec3(), pos[ct[2] as usize].as_dvec3()];
+            (ct, pts, bbox(&ct))
+        })
+        .collect();
+    for i in 0..cap_tris.len() {
+        let (t1, p1, (lo1, hi1)) = &cap_tris[i];
+        for j in i + 1..cap_tris.len() {
+            let (t2, p2, (lo2, hi2)) = &cap_tris[j];
+            if t1.iter().any(|v| t2.contains(v)) {
+                continue;
+            }
+            if lo1.x > hi2.x || hi1.x < lo2.x || lo1.y > hi2.y || hi1.y < lo2.y || lo1.z > hi2.z || hi1.z < lo2.z {
+                continue;
+            }
+            if cleanup::triangles_intersect(*p1, *p2) {
+                if debug {
+                    eprintln!("cap {i} of the cut crosses cap {j}");
                 }
                 return true;
             }
@@ -964,7 +1009,12 @@ pub fn reduce_genus(
                 }
                 rep.attempts += 1;
                 rep.attempted.push((c, r));
-                let patch_r = r + 2.0;
+                // The χ patch has to reach past every triangle the cut touches: a removed triangle
+                // has its centroid within `r`, but its vertices and the cap triangles span up to
+                // one edge (`max_edge`) further, so `r + 2` alone is only exact while edges stay
+                // under 2 mm. With `max_edge` included the patch boundary is the same before and
+                // after the cut, which is what makes the χ difference the exact genus change.
+                let patch_r = r + 2.0 + max_edge;
                 let chi0 = local_chi(pos, tris, &alive, &grid, c, patch_r);
                 let caps_start = tris.len();
                 let Some(cut) = cut_and_cap(pos, tris, &mut alive, &mut grid, &mut edges, c, r) else {
@@ -1173,6 +1223,7 @@ mod tests {
         assert!(rep.handle_seeds > 0, "the detector found no handle: {rep:?}");
         assert!(rep.kept >= 1, "no cut was kept: {rep:?}");
         assert_eq!(t.genus_total(), 0, "{t:?}");
+        assert_eq!(rep.genus_after, t.genus_total(), "the incremental genus disagrees with the mesh: {rep:?}");
         assert!(t.watertight && t.manifold, "{t:?}");
         assert_eq!(t.components.len(), 1);
     }
@@ -1203,7 +1254,7 @@ mod tests {
         assert_eq!(t.genus_total(), 1, "{t:?}");
         // The refusal is the measured-share guard, not a lucky threshold: the synthetic through-
         // hole scenes are fully measured (share 1.0 on every removed vertex), so any guard below
-        // 1 keeps them open. Prove the same ring is refused well above the app's 0.35 as well.
+        // 1 keeps them open. Prove the same ring is refused well above the 0.30 default as well.
         let (mut pos3, mut tris3) = torus(2.5, 0.6, 80, 24);
         let measured3 = pos3.clone();
         let cfg3 = SurgeryConfig { max_measured_share: 0.6, ..cfg.clone() };
@@ -1315,6 +1366,117 @@ mod tests {
         assert_eq!(topology(&pos, &tris).genus_total(), 1);
     }
 
+    #[test]
+    fn a_cut_whose_boundary_loop_is_too_long_is_refused() {
+        // `dp_triangulate` is O(n^3) time and O(n^2) memory (about 44 B per cell); the hole filler
+        // only runs it on loops of up to DP_MAX_EDGES edges and subdivides longer ones. A ball cut
+        // through fine geometry can leave a far longer loop, and 120 attempts x 4 radii of those
+        // would hang or exhaust memory. Such a cut must be refused. Same geometry at two pitches:
+        // at 0.2 mm the loop is a few dozen edges and caps, at 0.05 mm it is over the limit.
+        fn sheet(n: usize, h: f32) -> (Vec<Vec3>, Vec<[u32; 3]>) {
+            let mut pos = Vec::with_capacity((n + 1) * (n + 1));
+            for i in 0..=n {
+                for j in 0..=n {
+                    pos.push(Vec3::new(i as f32 * h, j as f32 * h, 0.0));
+                }
+            }
+            let idx = |i: usize, j: usize| (i * (n + 1) + j) as u32;
+            let mut tris = Vec::with_capacity(n * n * 2);
+            for i in 0..n {
+                for j in 0..n {
+                    let (a, b, c, d) = (idx(i, j), idx(i + 1, j), idx(i + 1, j + 1), idx(i, j + 1));
+                    tris.push([a, b, c]);
+                    tris.push([a, c, d]);
+                }
+            }
+            (pos, tris)
+        }
+        let run = |n: usize, h: f32| {
+            let (pos, mut tris) = sheet(n, h);
+            let mut alive = vec![true; tris.len()];
+            let mut grid = TriGrid::new(&pos, &tris, &alive, 4.0);
+            let mut edges = EdgeIndex::new(&tris);
+            let c = Vec3::new(n as f32 * h * 0.5, n as f32 * h * 0.5, 0.0);
+            cut_and_cap(&pos, &mut tris, &mut alive, &mut grid, &mut edges, c, 2.0)
+        };
+        assert!(run(100, 0.2).is_some(), "the coarse cut's loop should be capped");
+        assert!(run(400, 0.05).is_none(), "a loop over DP_MAX_EDGES must be refused");
+    }
+
+    #[test]
+    fn a_cap_crossing_another_cap_is_rejected() {
+        // The surface test skips every triangle that meets a loop vertex, so all cap triangles
+        // are excluded from it; a cap crossing another cap (a fold on a non-planar loop, or two
+        // loops' caps through each other) is caught by the separate cap-against-cap test only.
+        let pos = vec![
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(2.0, 0.0, 0.0),
+            Vec3::new(0.0, 2.0, 0.0),
+            Vec3::new(0.5, 0.5, -1.0),
+            Vec3::new(0.5, 0.5, 1.0),
+            Vec3::new(0.5, -0.7, 0.0),
+        ];
+        // A horizontal cap and a vertical one whose edge passes through the horizontal one.
+        let tris = vec![[0, 1, 2], [3, 4, 5]];
+        let affected: HashSet<u32> = (0..6).collect();
+        let hit = |pos: &[Vec3], tris: &[[u32; 3]]| {
+            let alive = vec![true; tris.len()];
+            let grid = TriGrid::new(pos, tris, &alive, 4.0);
+            caps_hit_surface(pos, tris, &alive, &grid, &[0, 1], &affected, Vec3::new(0.5, 0.5, 0.0), 4.0)
+        };
+        assert!(hit(&pos, &tris), "a cap crossing another cap must be rejected");
+        // Apart in x, the same two triangles do not cross.
+        let far: Vec<Vec3> =
+            pos.iter().enumerate().map(|(i, p)| if i < 3 { *p } else { *p + Vec3::new(10.0, 0.0, 0.0) }).collect();
+        assert!(!hit(&far, &tris), "caps that are apart must pass");
+    }
+
+    #[test]
+    fn a_cut_just_above_the_default_measured_share_is_refused() {
+        // The 0.30 default sits between the invented tunnels of the real shell (0.12-0.25) and
+        // the one-sided through-hole cut (0.34). A test that sets 0.30 explicitly would stay green
+        // if the default went back to 0.35, so this uses the default and a cut whose removed
+        // surface is 30-35 % measured: the default refuses it, 0.35 keeps it.
+        let torus_cut = |share: Option<f32>| SurgeryConfig {
+            patch_radius_mm: 5.5,
+            wide_patch_radius_mm: 0.0,
+            stride: 10,
+            cut_radii_mm: vec![3.5],
+            measured_mm: 0.02,
+            max_attempts: 40,
+            target_genus: 0,
+            rounds: 1,
+            max_measured_share: share.unwrap_or(SurgeryConfig::default().max_measured_share),
+            ..SurgeryConfig::default()
+        };
+        // Measured samples on 32 % of the vertices, exactly (measured_mm is far below the 0.16 mm
+        // vertex spacing, so only a selected vertex counts).
+        let measured_of = |pos: &[Vec3]| -> Vec<Vec3> {
+            pos.iter()
+                .enumerate()
+                .filter(|(i, _)| {
+                    let h = (*i as u64).wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                    (h >> 33) % 100 < 32
+                })
+                .map(|(_, p)| *p)
+                .collect()
+        };
+        let (mut pos, mut tris) = torus(2.5, 0.6, 160, 48);
+        let measured = measured_of(&pos);
+        let rep = reduce_genus(&mut pos, &mut tris, &measured, &[], 0.0, 0.0, &torus_cut(None));
+        assert_eq!(rep.kept, 0, "the default guard kept a ~32 % measured cut: {rep:?}");
+        assert!(rep.refused_share > 0, "the cut never reached the share guard: {rep:?}");
+        assert_eq!(topology(&pos, &tris).genus_total(), 1);
+        let (mut pos2, mut tris2) = torus(2.5, 0.6, 160, 48);
+        let measured2 = measured_of(&pos2);
+        let rep2 = reduce_genus(&mut pos2, &mut tris2, &measured2, &[], 0.0, 0.0, &torus_cut(Some(0.35)));
+        assert!(rep2.kept >= 1, "the 0.35 guard refused the same cut: {rep2:?}");
+        assert!(
+            rep2.kept_measured_share > SurgeryConfig::default().max_measured_share && rep2.kept_measured_share < 0.35,
+            "the kept cut's share {} is not between the default and 0.35: {rep2:?}",
+            rep2.kept_measured_share
+        );
+    }
 }
 
 #[cfg(test)]

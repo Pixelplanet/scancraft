@@ -507,12 +507,17 @@ fn the_handle_surgery_leaves_a_kept_open_bore_alone() {
     // measured-share guard alone would let the surgery close a place the user marked: the status
     // could claim both "kept open" and "tunnels closed". A cut that reaches a kept site is
     // skipped.
-    let (t, r) = (3.0f32, 2.5f32);
+    // A thin plate with a small bore: the default cut balls can both see this handle and close
+    // it (on a thicker plate or a wider bore the seed sits too far from the tunnel for the
+    // largest default ball, and a bigger plate hides the handle from the wide patch altogether).
+    let (t, r) = (2.0f32, 1.5f32);
     let pts = plate_with_unseen_bore(12.0, t, r, (0.0, 0.0), 0.6);
     let c = Vec3::new(0.0, 0.0, -t / 2.0);
     let site = KeepOpenSite { centre: Vec3::new(0.0, 0.0, 0.0), normal: Vec3::Z, radius_mm: r };
-    // A guard that would happily cut an unmeasured bore (the kept wall is the solve's own).
-    let surgery = SurgeryConfig { max_measured_share: 1.0, target_genus: 0, ..Default::default() };
+    // A guard that would happily cut an unmeasured bore (the kept wall is the solve's own). The
+    // seed stride is smaller than the app default so seeds land near the small bore; it only
+    // decides whether the tunnel is seen, not whether it is skipped.
+    let surgery = SurgeryConfig { max_measured_share: 1.0, target_genus: 0, stride: 10, ..Default::default() };
     let res = build_solid(&pts, &[], &SolidConfig { keep_open: vec![site], surgery: Some(surgery.clone()), ..Default::default() });
     let topo = &res.report.topology;
     eprintln!(
@@ -529,20 +534,22 @@ fn the_handle_surgery_leaves_a_kept_open_bore_alone() {
     assert_eq!(res.report.surgery.kept, 0, "the surgery cut somewhere near the kept bore: {:?}", res.report.surgery);
     assert!(res.report.surgery.skipped_keep_open > 0, "no candidate reached the kept site: {:?}", res.report.surgery);
 
-    // The same mesh without the kept site: the detector finds the same candidates and puts them
-    // to the cut (no candidate is skipped), so it is the skip that leaves the mark alone, not the
-    // detector failing to see the tunnel. (This particular ball swallows the whole top face of
-    // the small plate; its loop is so non-planar that no fold-free cap exists, which the surgery
-    // now refuses — the cut reaching a kept site is what the test is about.)
+    // The same mesh without the kept site: the detector finds the same candidates, puts them to
+    // the cut (no candidate is skipped) and one is kept, closing the bore. That is what shows the
+    // skip is why the mark is left alone, not the detector failing to see the tunnel.
     let mut pos: Vec<Vec3> = res.mesh.vertices.iter().map(|v| Vec3::from_array(v.position)).collect();
     let mut tris: Vec<[u32; 3]> = res.mesh.triangles.iter().map(|tr| tr.indices).collect();
     let measured: Vec<Vec3> = pts.iter().filter(|p| p.normal.z.abs() > 0.5).map(|p| p.position).collect();
+    let before = topo::analyze(&pos, &tris).genus_total();
     let rep = surgery::reduce_genus(&mut pos, &mut tris, &measured, &[], 0.0, 0.0, &surgery);
+    let after = topo::analyze(&pos, &tris).genus_total();
     eprintln!(
-        "same bore without the mark: {rep:?}, skipped {}",
+        "same bore without the mark: {rep:?}, skipped {}, genus {before} -> {after}",
         rep.skipped_keep_open
     );
     assert!(rep.attempts > 0, "the detector found no candidate without the mark: {rep:?}");
+    assert!(rep.kept > 0, "the same cut is only kept when no kept site is in the way: {rep:?}");
+    assert!(after < before, "the cut did not close the bore: genus {before} -> {after}, {rep:?}");
     assert_eq!(rep.skipped_keep_open, 0, "a candidate was skipped without a kept site: {rep:?}");
 }
 
