@@ -11345,13 +11345,32 @@ mod tests {
         pump(&mut app, Duration::from_secs(60), "the capture to start", &|a| a.capture == Capture::Running && a.active_pass.is_some());
         let id = app.active_pass.unwrap();
         pump(&mut app, Duration::from_secs(120), "a few tracked frames", &|a| logged(a, id) >= 3);
-        let received = |app: &ScanCraftApp| capture_of(app, id).lock().unwrap().record.captures[0].frames.received;
-        // Hold the tracker: the worker takes the next frame (the received count moves) but cannot
-        // finish it, so its row is missing when the stop writes the files.
+        // Frames the worker has taken but not finished: it counts a frame as received (minus the
+        // ones it skipped for a newer one) before it reaches the tracker, and as processed when it
+        // logs the row.
+        let in_hand = |app: &ScanCraftApp| {
+            let c = capture_of(app, id);
+            let log = c.lock().unwrap();
+            let f = &log.record.captures[0].frames;
+            f.received - f.skipped_for_newer - f.processed
+        };
+        // Hold the tracker: the worker takes a frame but cannot finish it, so its row is missing
+        // when the stop writes the files. The worker may already hold that frame when the lock is
+        // taken (under load it often does: the received count then never moves again, which is
+        // what this test used to wait for), so wait for the state itself, and for it to last, as a
+        // worker that is not blocked logs its row within milliseconds.
         let tracker = app.passes.iter().find(|p| p.id == id).unwrap().tracker.clone();
         let held = tracker.lock().unwrap();
-        let before_frame = received(&app);
-        pump(&mut app, Duration::from_secs(60), "a frame in the worker's hands", &|a| received(a) > before_frame);
+        let since = std::cell::Cell::new(None::<Instant>);
+        pump(&mut app, Duration::from_secs(60), "a frame in the worker's hands", &|a| {
+            if in_hand(a) == 0 {
+                since.set(None);
+                return false;
+            }
+            let start = *since.get().get_or_insert_with(Instant::now);
+            since.set(Some(start));
+            start.elapsed() >= Duration::from_millis(300)
+        });
         let root = capture_of(&app, id).lock().unwrap().record_root.clone().unwrap();
         let record = root.join(scancraft_io::capture::capture_path(id));
         app.stop_scan();
