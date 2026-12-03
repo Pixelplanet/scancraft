@@ -11890,6 +11890,8 @@ mod tests {
         let before = app.auto_isolation_pill();
         assert!(before.is_some(), "an automatic choice is previewed");
         let was_unsure = crate::isolation::cached(&app.passes[0].mask).is_some_and(|m| m.unsure.is_some());
+        let labels = |a: &ScanCraftApp| crate::isolation::cached(&a.passes[0].mask).map(|m| m.object.clone());
+        let before_labels = labels(&app);
         let folder = dir.join("Reopened");
         app.save_project(folder.clone());
         wait_for_jobs(&mut app, Duration::from_secs(120));
@@ -11902,6 +11904,7 @@ mod tests {
         assert!(reopened.wait_for_proposal(Duration::from_secs(120)));
         assert_eq!(reopened.auto_isolation_pill(), before, "the choice shown is the one that was saved");
         assert_eq!(crate::isolation::cached(&reopened.passes[0].mask).is_some_and(|m| m.unsure.is_some()), was_unsure);
+        assert_eq!(labels(&reopened), before_labels, "the saved object labels come back, point for point");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
