@@ -595,6 +595,41 @@ pub fn visibility(points: &[Vec3], views: &[View], tolerance_mm: f32) -> (usize,
         .reduce(|| (0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
 }
 
+/// Each placed pass (pose `Some`) against the union of the other placed ones, in the project
+/// frame, measured on a `sample_mm` grid. The union carries a table plane only when it is a
+/// single pass. Results are keyed by the caller's id; fewer than two placed passes give none.
+///
+/// Every pass is moved into the project frame once, already on the measuring grid, and the
+/// passes are scored one after the other (each evaluation is parallel inside), so only one union
+/// exists at a time instead of a full copy of every other pass per pass.
+pub fn pass_qualities(passes: &[(u32, &PassCloud, Option<Transform>)], sample_mm: f32) -> Vec<(u32, Quality)> {
+    let placed: Vec<(u32, &PassCloud, Transform)> = passes.iter().filter_map(|(id, c, t)| t.map(|t| (*id, *c, t))).collect();
+    if placed.len() < 2 {
+        return Vec::new();
+    }
+    let config = QualityConfig::for_sample(sample_mm);
+    let sampled: Vec<PassCloud> = placed
+        .par_iter()
+        .map(|(_, c, t)| {
+            let points = downsample(&c.points, config.sample_mm);
+            moved(&PassCloud { points, views: c.views.clone(), support: c.support }, t)
+        })
+        .collect();
+    placed
+        .iter()
+        .enumerate()
+        .map(|(i, (id, cloud, pose))| {
+            let others: Vec<&PassCloud> = sampled.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, c)| c).collect();
+            let mut model = PassCloud { support: if others.len() == 1 { others[0].support } else { None }, ..PassCloud::default() };
+            for o in &others {
+                model.points.extend_from_slice(&o.points);
+                model.views.extend(o.views.iter().cloned());
+            }
+            (*id, evaluate(cloud, &model, pose, config))
+        })
+        .collect()
+}
+
 /// A pass expressed in another frame (`t`: new <- old), views and support plane included.
 pub fn moved(pass: &PassCloud, t: &Transform) -> PassCloud {
     PassCloud {

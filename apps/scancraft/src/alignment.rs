@@ -5,8 +5,8 @@
 //! Passes come in as [`PassInput`]s in their own frames with their current project <- pass
 //! transforms; results come back keyed by pass id.
 
-use scancraft_align::quality::{moved, QualityConfig};
-use scancraft_align::{compose, evaluate, refit_free_passes_excluding, Agreement, Candidate, Consistency, EdgeState, GraphConfig, PassCloud, Quality, RefineConfig, RefineInput, Rejection, RobustAlignment, RobustConfig, Verdict};
+use scancraft_align::quality::QualityConfig;
+use scancraft_align::{compose, evaluate, refit_weak_placements, Agreement, Candidate, Consistency, EdgeState, GraphConfig, PassCloud, Quality, RefineConfig, RefineInput, Rejection, RobustAlignment, RobustConfig, Verdict, WeakInput};
 use scancraft_core::Transform;
 
 use crate::model::{AlignAmbiguity, AlignCheck, AlignOption};
@@ -268,38 +268,9 @@ fn pair_quality(a: &PassCloud, b: &PassCloud, pose_a: &Transform, pose_b: &Trans
 }
 
 /// Each placed pass (pose `Some`) against the union of the other placed ones, in the project
-/// frame. The union carries a table plane only when it is a single pass.
-///
-/// Every pass is moved into the project frame once, already on the measuring grid, and the
-/// passes are scored one after the other (each evaluation is parallel inside), so only one union
-/// exists at a time instead of a full copy of every other pass per pass.
+/// frame, on the app's measuring grid (`scancraft_align::pass_qualities`).
 pub fn pass_qualities(passes: &[(u32, &PassCloud, Option<Transform>)]) -> Vec<(u32, Quality)> {
-    use rayon::prelude::*;
-    let placed: Vec<(u32, &PassCloud, Transform)> = passes.iter().filter_map(|(id, c, t)| t.map(|t| (*id, *c, t))).collect();
-    if placed.len() < 2 {
-        return Vec::new();
-    }
-    let config = QualityConfig::for_sample(MEASURE_SAMPLE_MM);
-    let sampled: Vec<PassCloud> = placed
-        .par_iter()
-        .map(|(_, c, t)| {
-            let points = scancraft_align::cloud::downsample(&c.points, config.sample_mm);
-            moved(&PassCloud { points, views: c.views.clone(), support: c.support }, t)
-        })
-        .collect();
-    placed
-        .iter()
-        .enumerate()
-        .map(|(i, (id, cloud, pose))| {
-            let others: Vec<&PassCloud> = sampled.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, c)| c).collect();
-            let mut model = PassCloud { support: if others.len() == 1 { others[0].support } else { None }, ..PassCloud::default() };
-            for o in &others {
-                model.points.extend_from_slice(&o.points);
-                model.views.extend(o.views.iter().cloned());
-            }
-            (*id, evaluate(cloud, &model, pose, config))
-        })
-        .collect()
+    scancraft_align::pass_qualities(passes, MEASURE_SAMPLE_MM)
 }
 
 /// What became of one pair in Align All.
@@ -508,8 +479,9 @@ struct WeakRefit {
 }
 
 /// Align All's last step: re-fit every free placed pass alone against the union of the other
-/// placed passes, those held (`scancraft_align::refit_free_passes`). A pass that the union moves
-/// further than `SLID_LIMIT_MM`, and whose re-fit fits the union at least as well, was held
+/// placed passes, those held (`scancraft_align::refit_weak_placements`, shared with the real-data
+/// harness, so both run the same rule: two rounds, the same exclusion). A pass that the union
+/// moves further than `SLID_LIMIT_MM`, and whose re-fit fits the union at least as well, was held
 /// weakly: its pose is replaced, its measured quality is marked `weak` (so the verdict never reads
 /// Good after the outcome is accepted) and it stays flagged however well the union then fits. A
 /// re-fit that fits worse is no evidence of a weak hold and changes nothing. `ambiguous[k]`
@@ -517,45 +489,8 @@ struct WeakRefit {
 /// the others, is not evidence of where the other passes belong and is left out of their unions
 /// (it is still re-fitted itself); the reference stays whatever its fit, as it defines the frame.
 fn refit_weak_passes(inputs: &[PassInput], poses: &mut [Option<Transform>], ambiguous: &[bool]) -> WeakRefit {
-    let mut weak = vec![None; inputs.len()];
-    let placed: Vec<usize> = (0..inputs.len()).filter(|&k| poses[k].is_some()).collect();
-    if placed.len() > 1 {
-        let scored_now: Vec<(u32, &PassCloud, Option<Transform>)> = inputs.iter().zip(&*poses).map(|(p, t)| (p.id, &p.cloud, *t)).collect();
-        let before = pass_qualities(&scored_now);
-        let excluded: Vec<bool> = placed
-            .iter()
-            .map(|&k| {
-                let id = inputs[k].id;
-                !inputs[k].reference
-                    && (ambiguous.get(k).copied().unwrap_or(false)
-                        || before.iter().find(|(q, _)| *q == id).is_some_and(|(_, q)| q.verdict() == Verdict::Poor))
-            })
-            .collect();
-        // Two rounds: a round measures every free pass against the poses from before any of its
-        // re-fits is applied, so two passes that slid together each move relative to the other's
-        // old pose. A second round measures against the updated poses (and costs nothing when
-        // nothing slid). It is not a fixed point, but the passes that moved are re-checked
-        // against each other's new pose before the result is shown.
-        for _ in 0..2 {
-            let refit_inputs: Vec<RefineInput> = placed.iter().map(|&k| RefineInput { cloud: &inputs[k].cloud, pose: poses[k].unwrap_or_default(), fixed: inputs[k].reference }).collect();
-            let mut moved = false;
-            for r in refit_free_passes_excluding(&refit_inputs, &excluded, &refine_config()) {
-                // Only a re-fit that fits the union at least as well says the pose is a point in a
-                // flat valley. One that fits worse says the opposite (the surfaces do hold the pass
-                // here); flagging it too marks correct placements, as the synthetic grille showed.
-                if !r.slid() || !r.fits_at_least_as_well() {
-                    continue;
-                }
-                let k = placed[r.index];
-                weak[k] = Some(r.slid_mm);
-                poses[k] = Some(r.pose);
-                moved = true;
-            }
-            if !moved {
-                break;
-            }
-        }
-    }
+    let weak_inputs: Vec<WeakInput> = inputs.iter().enumerate().map(|(k, p)| WeakInput { cloud: &p.cloud, reference: p.reference, ambiguous: ambiguous.get(k).copied().unwrap_or(false) }).collect();
+    let weak = refit_weak_placements(&weak_inputs, poses, MEASURE_SAMPLE_MM, &refine_config());
     let scored: Vec<(u32, &PassCloud, Option<Transform>)> = inputs.iter().zip(&*poses).map(|(p, t)| (p.id, &p.cloud, *t)).collect();
     let mut qualities = pass_qualities(&scored);
     for (k, weak) in weak.iter().enumerate() {
@@ -880,10 +815,44 @@ mod tests {
         assert_ne!(q.verdict(), Verdict::Good);
     }
 
+    #[test]
+    fn a_poor_member_is_left_out_of_the_other_passes_unions_in_align_all() {
+        // The app's path (`refit_weak_passes`): the second inside scan is placed 8 mm off, which
+        // scores Poor against the others, so the app leaves it out of the outside pass's union
+        // (and the outside pass, 2 mm slid, finds the truth). Included, it would hold the outside
+        // pass 0.4 mm from the truth. The wrong member is re-fitted itself.
+        let (passes, poses) = synthetic::cover_passes(3.0);
+        let truth: Vec<Transform> = poses.iter().map(|p| p.inverse()).collect();
+        let drifted = compose(&scancraft_align::rigid(glam::Quat::IDENTITY, glam::Vec3::new(2.0, 0.0, 0.0)), &truth[0]);
+        let wrong = compose(&scancraft_align::rigid(glam::Quat::IDENTITY, glam::Vec3::new(8.0, 0.0, 0.0)), &truth[2]);
+        let inputs: Vec<PassInput> = passes
+            .iter()
+            .enumerate()
+            .map(|(k, cloud)| PassInput { id: k as u32 + 1, pose: truth[k], placed: true, reference: k == 1, cloud: cloud.clone() })
+            .collect();
+        let probe: Vec<glam::Vec3> = inputs[0].cloud.points.iter().step_by(20).map(|p| p.0).collect();
+        let error = |t: &Transform| scancraft_align::displacement_on(t, &truth[0], &probe);
+        let mut out = vec![Some(drifted), Some(truth[1]), Some(wrong)];
+        let refit = refit_weak_passes(&inputs, &mut out, &[false; 3]);
+        eprintln!("poor member: pass 1 error {:.2} -> {:.2} mm, weak {:?}", error(&drifted), error(&out[0].unwrap()), refit.weak);
+        assert!(refit.weak[0].is_some(), "the slid pass is flagged: {:?}", refit.weak);
+        assert!(error(&out[0].unwrap()) < 0.2, "the Poor member does not hold the slid pass: {:.2} mm", error(&out[0].unwrap()));
+        // The wrong member is itself re-fitted (against the passes that are right): it is brought
+        // back, flagged, and its quality is marked weak, so it is never shown as good.
+        let probe2: Vec<glam::Vec3> = inputs[2].cloud.points.iter().step_by(20).map(|p| p.0).collect();
+        assert!(refit.weak[2].is_some_and(|mm| mm > 5.0), "the wrong member is re-fitted and flagged: {:?}", refit.weak);
+        assert!(scancraft_align::displacement_on(&out[2].unwrap(), &truth[2], &probe2) < 0.5, "the wrong member is brought back to the truth");
+        let q3 = refit.qualities.iter().find(|(id, _)| *id == 3).expect("pass 3 scored").1;
+        assert!(q3.weak && q3.verdict() != Verdict::Good, "{q3:?}");
+    }
+
     /// False-positive check of the weak flag on the app's own Align All, over every generated
     /// synthetic scene with two or more passes (`tools/eval/run.sh` writes them): a pass that
     /// lands within the evaluation's "right" limit (0.5 deg / 0.5 mm of its true pose) must not be
-    /// flagged weak, nor moved by the re-fit.
+    /// flagged weak. A pass is flagged exactly when the re-fit's pose was taken, so "flagged" is
+    /// also "moved by the re-fit". The second count, "differs from the graph", compares with the
+    /// alignment graph's own pose and so also includes what the joint refinement changed; it is
+    /// reported for information and not asserted.
     ///
     /// Needs the generated scenes: `SCANCRAFT_SYNTH_DATA` (default `$HOME/synth` is not assumed).
     #[test]
@@ -899,7 +868,7 @@ mod tests {
         let cloud = |p: &Placed| PassCloud { points: p.surfels.iter().map(|s| (s.0, s.1)).collect(), views: Vec::new(), support: p.support };
         let mut scenes: Vec<PathBuf> = std::fs::read_dir(&root).expect("read SCANCRAFT_SYNTH_DATA").flatten().map(|e| e.path()).filter(|p| p.join("truth.json").is_file()).collect();
         scenes.sort();
-        let (mut correct, mut wrong, mut flagged, mut moved) = (0, 0, 0, 0);
+        let (mut correct, mut wrong, mut flagged, mut differs_from_graph) = (0, 0, 0, 0);
         for dir in &scenes {
             let truth = match scancraft_synth::Truth::load(dir) {
                 Ok(t) => t,
@@ -915,7 +884,7 @@ mod tests {
             let placed = app_pipeline::place(&passes, &isolations, &truth_poses, false);
             let inputs: Vec<PassInput> = placed.iter().enumerate().map(|(k, p)| PassInput { id: k as u32 + 1, pose: Transform::default(), placed: k == 0, reference: k == 0, cloud: cloud(p) }).collect();
             let outcome = align_all_passes(&inputs, &GraphConfig::default());
-            // The graph's own poses, to tell a pass the re-fit moved from one it left alone.
+            // The graph's own poses (before the joint refinement and the re-fit), for information.
             let graph = scancraft_align::align_all(&inputs.iter().map(|p| p.cloud.clone()).collect::<Vec<_>>(), 0, &GraphConfig::default());
             for (k, p) in outcome.placements.iter().enumerate() {
                 let (Some(pose), false) = (p.pose, p.reference) else { continue };
@@ -929,7 +898,7 @@ mod tests {
                         flagged += 1;
                     }
                     if graph.poses.get(k).copied().flatten().is_some_and(|g| g != pose) {
-                        moved += 1;
+                        differs_from_graph += 1;
                     }
                 } else {
                     wrong += 1;
@@ -939,7 +908,7 @@ mod tests {
                 }
             }
         }
-        eprintln!("synthetic Align All: {correct} correct placements ({flagged} flagged weak, {moved} moved), {wrong} wrong placements");
+        eprintln!("synthetic Align All: {correct} correct placements ({flagged} flagged weak and moved by the re-fit, {differs_from_graph} differ from the graph's pose), {wrong} wrong placements");
         assert_eq!(flagged, 0, "a correct placement must not be flagged weak ({correct} correct, {wrong} wrong)");
     }
 
