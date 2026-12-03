@@ -54,6 +54,8 @@ const BUILDERS: &[(&str, Builder)] = &[
     ("perforated_grille", perforated_grille),
     ("flat_two_pass_offset", flat_two_pass_offset),
     ("flat_two_pass_tilt", flat_two_pass_tilt),
+    ("flat_vents_same_side", flat_vents_same_side),
+    ("perforated_grille_same_side", perforated_grille_same_side),
     ("flat_laser_strays", flat_laser_strays),
     ("dome_r60_markers", dome_r60_markers),
     ("dome_r60_marker_holes", dome_r60_marker_holes),
@@ -528,6 +530,65 @@ fn flat_two_pass_tilt(name: &str) -> Scene {
     s
 }
 
+/// Two top passes of a perforated plate that overlap over x in `-band..band`: the
+/// false-positive control for the through-wall opening check. Both passes see the *same* face, so
+/// the right placement does not pair them as a wall; a "wall" placement that happens to line the
+/// perforation up must not replace it. The second pass sits 0.12 mm too deep and in its own
+/// frame, like `flat_two_pass_offset`.
+fn same_side_two_pass(name: &str, description: &str, part: Shape, bounds: [V3; 2], band: f64, stickers: Vec<Sticker>, tags: &[&str], probes: Vec<Probe>) -> Scene {
+    let mut s = new_scene(name, description, part, bounds, tags);
+    let mut p1 = PassSpec::new("top-left", above(DVec3::ZERO));
+    p1.clip = vec![Region::HalfSpace { normal: [1.0, 0.0, 0.0], offset: band }];
+    s.passes.push(p1);
+    let mut p2 = PassSpec::new("top-right", above(DVec3::ZERO));
+    p2.clip = vec![Region::HalfSpace { normal: [-1.0, 0.0, 0.0], offset: band }];
+    p2.depth_bias_mm = 0.12;
+    p2.scan_pose = Rigid::axis_angle([0.0, 0.0, 1.0], 70.0, [12.0, -30.0, 0.0]);
+    s.passes.push(p2);
+    s.stickers = stickers;
+    raw_rings(&mut s.stickers);
+    s.features.push(feature(
+        "overlap",
+        "pass_offset",
+        &format!("Two top passes overlapping over x = -{band}..{band}; pass 2 is 0.12 mm too deep. The overlap is one sheet: no step or double layer, within 0.06 mm of pass 1."),
+        json!({"overlap_x_mm": [-band, band], "depth_bias_mm": 0.12, "same_side": true}),
+        probes,
+    ));
+    s
+}
+
+fn flat_vents_same_side(name: &str) -> Scene {
+    let (part, _) = flat_vents_part();
+    let stickers = vec![sticker_down(&part, "S1", -20.0, 32.0), sticker_down(&part, "S2", -5.0, -32.0), sticker_down(&part, "S3", 40.0, -32.0)];
+    let probes = plane_probes(&part, &[(-25.0, 0.0), (-18.0, -28.0), (0.0, -30.0), (10.0, 30.0), (40.0, 5.0)], 0.06);
+    same_side_two_pass(
+        name,
+        "Vent plate 120 x 80 x 3 mm as `flat_vents` (five through slots, blind grooves, a pocket, stickers), seen by two top passes that overlap over x -30..30; pass 2 is 0.12 mm too deep and in its own frame. Control for the through-wall check: same-side passes must not be re-placed through the 3 mm wall by a coincident opening pattern.",
+        part,
+        [[-60.0, -40.0, -3.0], [60.0, 40.0, 0.0]],
+        30.0,
+        stickers,
+        &["flat", "slots", "markers", "multi_pass", "same_side"],
+        probes,
+    )
+}
+
+fn perforated_grille_same_side(name: &str) -> Scene {
+    let (part, _, _) = perforated_grille_part();
+    let stickers = vec![sticker_down(&part, "S1", 0.0, -25.0), sticker_down(&part, "S2", 8.0, -24.0), sticker_down(&part, "S3", -25.0, -26.0)];
+    let probes = plane_probes(&part, &[(-20.0, -26.0), (0.0, 27.0), (20.0, 27.0), (0.0, -25.0), (30.0, -20.0)], 0.06);
+    same_side_two_pass(
+        name,
+        "Perforated plate 80 x 60 x 2 mm as `perforated_grille` (99 holes of 1.5 mm, 36 of 3 mm, six louvres, stickers), seen by two top passes that overlap over x -14..14; pass 2 is 0.12 mm too deep and in its own frame. Control for the through-wall check: the regular hole grid must not make a fold that lines holes up look like the right placement.",
+        part,
+        [[-40.0, -30.0, -2.0], [40.0, 30.0, 0.0]],
+        14.0,
+        stickers,
+        &["flat", "holes", "slots", "multi_pass", "same_side"],
+        probes,
+    )
+}
+
 fn flat_laser_strays(name: &str) -> Scene {
     let mut s = flat_base(
         name,
@@ -588,7 +649,8 @@ fn strays_window(center: DVec3, radius: f64) -> Strays {
     }
 }
 
-fn flat_vents(name: &str) -> Scene {
+/// The vent plate's part (120 x 80 x 3 mm): five through slots, two blind grooves, a pocket.
+fn flat_vents_part() -> (Shape, Profile2) {
     // Plate 120 x 80 x 3, top at z = 0.
     let widths = [1.5, 2.0, 3.0, 4.0, 6.0];
     let xs = [-45.0, -30.0, -15.0, 0.0, 18.0];
@@ -605,6 +667,15 @@ fn flat_vents(name: &str) -> Scene {
     let pocket = Profile2::RoundRect { center: [25.0, -20.0], half: [8.0, 5.0], radius: 2.0 };
     cuts.push(prism(pocket.clone(), -1.5, 10.0));
     let part = Shape::subtract(Shape::Box { center: [0.0, 0.0, -1.5], half: [60.0, 40.0, 1.5], round: 0.0 }, cuts);
+    (part, pocket)
+}
+
+fn flat_vents(name: &str) -> Scene {
+    let widths = [1.5, 2.0, 3.0, 4.0, 6.0];
+    let xs = [-45.0, -30.0, -15.0, 0.0, 18.0];
+    let (slot_y, slot_len) = (10.0, 30.0);
+    let grooves: [(f64, f64, f64); 2] = [(2.0, 1.0, -15.0), (1.0, 0.5, -22.0)];
+    let (part, pocket) = flat_vents_part();
     let mut s = new_scene(
         name,
         "Vent plate 120 x 80 x 3 mm: five through slots 1.5 / 2 / 3 / 4 / 6 mm wide (30 mm long, round ends), blind grooves 2 x 1 and 1 x 0.5 mm, a 16 x 10 x 1.5 mm pocket, stickers 1.5 mm from a slot. Top pass and a pass of the plate turned over (0.1 mm too deep, own frame), each lying on a table with clutter (the table shows through the slots).",
@@ -677,12 +748,17 @@ fn flat_vents(name: &str) -> Scene {
     s
 }
 
-fn perforated_grille(name: &str) -> Scene {
+/// The perforated grille's part (80 x 60 x 2 mm) and its two hole grids.
+fn perforated_grille_part() -> (Shape, Profile2, Profile2) {
     let small = Profile2::CircleGrid { first: [-33.0, -12.0], pitch: [3.0, 3.0], count: [11, 9], radius: 0.75 };
     let large = Profile2::CircleGrid { first: [10.0, -12.5], pitch: [5.0, 5.0], count: [6, 6], radius: 1.5 };
     let louvres: Vec<Profile2> = (0..6).map(|k| Profile2::Stadium { a: [-30.0 + 5.0 * k as f64, 19.0], b: [-30.0 + 5.0 * k as f64, 26.0], radius: 1.0 }).collect();
     let cuts = vec![prism(small.clone(), -5.0, 5.0), prism(large.clone(), -5.0, 5.0), prism(Profile2::Union { parts: louvres }, -5.0, 5.0)];
-    let part = Shape::subtract(plate(40.0, 30.0, 2.0), cuts);
+    (Shape::subtract(plate(40.0, 30.0, 2.0), cuts), small, large)
+}
+
+fn perforated_grille(name: &str) -> Scene {
+    let (part, small, large) = perforated_grille_part();
     let mut s = new_scene(
         name,
         "Perforated plate 80 x 60 x 2 mm: 99 holes of 1.5 mm at 3 mm pitch, 36 holes of 3 mm at 5 mm pitch, six 2 x 9 mm louvre slots. Top pass and a pass turned over, each lying on a table with clutter (the table shows through every hole).",
