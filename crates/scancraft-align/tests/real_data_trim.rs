@@ -14,11 +14,21 @@
 //! - every scan placed (S1 too);
 //! - the S3 -> S1 edge is `Consistency::ReverseIcp` and consistent (the unseeded directions
 //!   disagree, so only the seeded check can decide it);
-//! - S1's pose is within 1.5 deg / 3 mm of the built-in verified transform (the limit of
-//!   `real_data.rs`), and S1 <-> S3 is within 0.5 deg / 2.0 mm of the fit of Revo's shared
-//!   markers. The marker limit of `real_data.rs` (1.2 mm) is not reachable here: the built-in
-//!   transform is itself 1.05-1.15 deg / 2-2.5 mm off that fit, and a rim-only overlap lets the
-//!   pose slide along the rim (measured 1.74 mm, `docs/reports/2026-12-02-align-consistency.md`).
+//! - S1's pose within 1.5 deg of the built-in verified transform and within 5 mm of it (RMS over
+//!   the trimmed points), and S1 <-> S3 within 0.5 deg / 1.2 mm of the fit of Revo's shared
+//!   markers (the limit of `real_data.rs`).
+//!
+//! The two references disagree on this part, which is what makes the case interesting: the
+//! rim-only overlap lets S1 slide (measured 1.74 mm from the marker fit,
+//! `docs/reports/2026-12-02-align-consistency.md`), and the aligner now re-fits a pass its
+//! overlap does not hold (`scancraft_align::refit_free_passes`). That moves S1 2.4 mm to where
+//! the union of the other passes and the shared markers put it: 0.14 deg / 0.51 mm from the
+//! marker fit, which the verified transform itself misses by 0.28 deg / 1.22 mm. On the trimmed
+//! (large) points a 1.1 deg difference is about 4.5 mm, so the verified transform's own offset
+//! from the markers is now visible as displacement: 4.50 mm, against 2.41 mm without the re-fit.
+//! The truth gate therefore stays a rotation limit plus a loose "not wild" displacement bound,
+//! while the marker check carries the accuracy
+//! (`docs/reports/2026-12-03-align-rim-slide.md`).
 //!
 //! The scans are the published test set `revo-shell-v1` (`tools/testdata/fetch.sh`), outside the
 //! repository:
@@ -45,13 +55,15 @@ use scancraft_core::Transform;
 const MARKER_MATCH_MM: f32 = 3.0;
 const MARKER_MATCH_COS: f32 = 0.866;
 const MIN_MARKER_MATCHES: usize = 4;
-/// S1's pose against the built-in verified transform (as `real_data.rs`).
+/// S1's pose against the built-in verified transform: the rotation as `real_data.rs`, the
+/// displacement loose (see the module comment: the transform is itself 0.28 deg / 1.22 mm off
+/// the marker fit, which is 4.5 mm on the trimmed points).
 const MAX_TRUTH_DEG: f32 = 1.5;
-const MAX_TRUTH_MM: f32 = 3.0;
-/// S1 <-> S3 against the fit of Revo's shared markers (see the module comment: 1.2 mm is below
-/// what this rim-only pair can reach, the verified transform alone is 2-2.5 mm off the fit).
+const MAX_TRUTH_MM: f32 = 5.0;
+/// S1 <-> S3 against the fit of Revo's shared markers (the limit of `real_data.rs`; the re-fit
+/// brings this rim-only pair inside it).
 const MAX_MARKER_DEG: f32 = 0.5;
-const MAX_MARKER_MM: f32 = 2.0;
+const MAX_MARKER_MM: f32 = 1.2;
 
 /// The verified S2 -> S1 transform (as `real_data.rs`).
 const S2_TO_S1: &str = "0.635382 0.742112 -0.213446 57.429396  0.549496 -0.628726 -0.550234 178.606454  -0.542534 0.232321 -0.807269 860.223872  0 0 0 1";

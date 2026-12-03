@@ -6298,6 +6298,7 @@ mod tests {
             ambiguity: None,
             measured_pose: pose,
             rival: rival.map(|relative| alignment::Rival { relative, ratio: 0.9, chosen: false }),
+            weak: None,
         };
         alignment::AlignAllOutcome {
             placements: vec![

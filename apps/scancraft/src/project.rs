@@ -622,6 +622,9 @@ fn alignment_state(r: &AlignmentRecord) -> AlignState {
                 below_support: r.below_support.unwrap_or(0.0),
                 slide_mm: r.slide_mm.unwrap_or(if r.inliers.is_some() { f32::INFINITY } else { 0.0 }),
                 shell: r.shell.map(|s| scancraft_align::quality::Shell { pairs: s.pairs as usize, fraction: s.fraction, offset_mm: s.offset_mm, iqr_mm: s.iqr_mm, piercing: s.piercing }),
+                // A weakness found by the aligner is not stored; a saved project re-judges what
+                // it measured.
+                weak: false,
             });
             AlignState::aligned(AlignMethod::from_key(r.method.as_deref().unwrap_or("auto")), quality)
         }
@@ -1378,6 +1381,7 @@ mod tests {
             shell: Some(scancraft_align::quality::Shell { pairs: 900, fraction: 0.3, offset_mm: -3.05, iqr_mm: 0.2, piercing: 0.001 }),
             below_support: 0.004,
             slide_mm: 1.7,
+            weak: false,
         };
         let mut aligned = PassMeta::imported("b.ply".into());
         aligned.alignment = AlignState::aligned(AlignMethod::AllPasses, Some(quality));

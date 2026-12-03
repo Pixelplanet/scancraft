@@ -36,7 +36,7 @@ use rayon::prelude::*;
 use scancraft_align::cloud::transform_oriented;
 use scancraft_align::graph::{align_all, GraphConfig, GraphResult};
 use scancraft_align::quality::QualityConfig;
-use scancraft_align::{compose, evaluate, merge, probe, refine_global, rigid, Agreement, MergeConfig, MergeInput, Oriented, PassCloud, Plane, Quality, RefineConfig, RefineInput, RefineResult, Verdict};
+use scancraft_align::{compose, evaluate, merge, probe, refit_free_passes, refine_global, rigid, Agreement, MergeConfig, MergeInput, Oriented, PassCloud, Plane, Quality, RefineConfig, RefineInput, RefineResult, Verdict};
 use scancraft_core::Transform;
 use scancraft_fusion::segment::{segment_object, SegmentConfig, SegmentLabel};
 use scancraft_io::{import_scan, UnitsHint};
@@ -123,6 +123,9 @@ pub struct Outcome {
     /// Every ordered pair at the graph poses and at the final poses.
     pub graph_pairs: Vec<PairStats>,
     pub pairs: Vec<PairStats>,
+    /// Per pass: how far a re-fit against the union of the other placed passes moved it (mm),
+    /// when it moved further than `SLID_LIMIT_MM` (a weakly held placement).
+    pub weak: Vec<Option<f32>>,
     pub align_s: f32,
     pub refine_s: f32,
 }
@@ -164,8 +167,25 @@ pub fn align_scans(scans: &[Scan], options: &Options) -> Outcome {
         refine = Some(result);
     }
     let refine_s = t1.elapsed().as_secs_f32();
+    // Each placed pass alone against the union of the others: a weakly held placement (a rim-only
+    // overlap) is pulled to the pose the rest of the evidence supports, and stays flagged.
+    let mut weak = vec![None; scans.len()];
+    {
+        let connected: Vec<usize> = (0..scans.len()).filter(|&k| poses[k].is_some()).collect();
+        let inputs: Vec<RefineInput> = connected.iter().map(|&k| RefineInput { cloud: &passes[k], pose: poses[k].unwrap(), fixed: k == options.reference }).collect();
+        // As the app's Align All: a pass the union moves was held weakly, and the re-fit's pose
+        // is taken when it fits at least as well.
+        for r in refit_free_passes(&inputs, &options.refine_config) {
+            if r.slid() {
+                weak[connected[r.index]] = Some(r.slid_mm);
+                if r.fits_at_least_as_well() {
+                    poses[connected[r.index]] = Some(r.pose);
+                }
+            }
+        }
+    }
     let pairs = pair_stats(&passes, &poses);
-    Outcome { graph, graph_poses, poses, refine, refined_poses, refine_rejected, graph_pairs, pairs, align_s, refine_s }
+    Outcome { graph, graph_poses, poses, refine, refined_poses, refine_rejected, graph_pairs, pairs, weak, align_s, refine_s }
 }
 
 /// Pairs whose same-side overlap is at least this are watched by [`refinement_problem`].

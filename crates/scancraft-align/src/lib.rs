@@ -19,6 +19,8 @@
 //! - [`scale::scale_from_lengths`]: scale correction from hand-measured lengths;
 //! - [`markers::align_markers`]: from marker dots rigidly attached to the object;
 //! - [`refine::refine_global`]: pairwise ICP between overlapping passes + pose-graph optimisation;
+//! - [`refine::refit_free_passes`]: each pass alone against the union of the others, to find a
+//!   pose a weakly held overlap let slide;
 //! - [`refine::refine_shell`]: fine ICP that also pulls the inside of a wall onto the outside at
 //!   the wall thickness, which it estimates;
 //! - [`overlap::check_overlap`]: per pair of placed passes the signed offset of their surfaces,
@@ -69,7 +71,7 @@ pub use overlap::{check_overlap, point_offsets, propose_correction, Correction, 
 pub use pairs::align_point_pairs;
 pub use quality::{evaluate, fine_match, FineMatch, Quality, Shell, Verdict};
 pub use symmetry::Symmetry;
-pub use refine::{refine_global, refine_shell, RefineConfig, RefineEdge, RefineInput, RefineResult, ShellConfig, ShellFit};
+pub use refine::{refit_free_passes, refine_global, refine_shell, Refit, RefineConfig, RefineEdge, RefineInput, RefineResult, ShellConfig, ShellFit, SLID_LIMIT_MM};
 pub use scale::{scale_from_lengths, ScaleEstimate};
 
 /// A point with its unit normal.

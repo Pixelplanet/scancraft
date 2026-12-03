@@ -47,6 +47,12 @@ pub struct Quality {
     /// the surfaces let the fit slide (a plane, a sphere); infinite with too few pairs; 0 when not
     /// measured ([`Quality::NONE`], stored results).
     pub slide_mm: f32,
+    /// Set by the aligner (never by [`evaluate`]): the placement is weakly held. A re-fit of the
+    /// pass alone against the union of the other placed passes, with those held, moved it further
+    /// than `crate::refine::SLID_LIMIT_MM` while fitting at least as well: the surfaces do not say
+    /// where the pass belongs, so the placement is a point in a flat valley, not a measured one
+    /// (`docs/reports/2026-12-03-align-rim-slide.md`). Such a fit is never Good.
+    pub weak: bool,
 }
 
 /// Opposite-facing pairs: moved source points with a target surface facing the other way within
@@ -104,7 +110,7 @@ impl Verdict {
 }
 
 impl Quality {
-    pub const NONE: Quality = Quality { overlap: 0.0, rmse_mm: f32::INFINITY, visibility_conflict: 1.0, inliers: 0, shell: None, below_support: 0.0, slide_mm: 0.0 };
+    pub const NONE: Quality = Quality { overlap: 0.0, rmse_mm: f32::INFINITY, visibility_conflict: 1.0, inliers: 0, shell: None, below_support: 0.0, slide_mm: 0.0, weak: false };
 
     /// The shell pairs, when they describe a wall (see [`Shell::is_wall`]).
     pub fn wall(&self) -> Option<Shell> {
@@ -120,6 +126,13 @@ impl Quality {
     /// [`SLIDE_LIMIT_MM`]).
     pub fn sliding(&self) -> bool {
         self.slide_mm > SLIDE_LIMIT_MM
+    }
+
+    /// The aligner found the placement weakly held (see [`Quality::weak`]): a re-fit against the
+    /// union of the other placed passes moves it while fitting at least as well. Never Good,
+    /// whatever the fit itself looks like.
+    pub fn weakly_held(&self) -> bool {
+        self.weak
     }
 
     /// Fraction of the moving pass that supports the fit: same-side overlap plus the other face
@@ -163,7 +176,7 @@ impl Quality {
         }
         let tight = self.rmse_mm <= 0.8 || self.inliers < 100;
         let clean = self.shell.is_none_or(|s| s.piercing <= 0.01);
-        if contact >= 0.12 && self.visibility_conflict <= 0.06 && tight && clean && !self.sliding() {
+        if contact >= 0.12 && self.visibility_conflict <= 0.06 && tight && clean && !self.sliding() && !self.weak {
             Verdict::Good
         } else {
             Verdict::Fair
@@ -291,6 +304,7 @@ pub fn evaluate_sampled(src: &[Oriented], tgt: &[Oriented], index: &Index, sourc
         shell,
         below_support,
         slide_mm,
+        weak: false,
     }
 }
 
@@ -741,6 +755,15 @@ mod tests {
         let nested = evaluate(&inside, &outside, &truth, config);
         eprintln!("shell nesting: slide {:.2} mm", nested.slide_mm);
         assert!(!nested.sliding(), "{nested:?}");
+    }
+
+    #[test]
+    fn a_weakly_held_fit_is_never_good() {
+        let good = Quality { overlap: 0.4, rmse_mm: 0.2, visibility_conflict: 0.0, inliers: 5000, ..Quality::NONE };
+        assert_eq!(good.verdict(), Verdict::Good);
+        let weak = Quality { weak: true, ..good };
+        assert!(weak.weakly_held());
+        assert_eq!(weak.verdict(), Verdict::Fair, "{weak:?}");
     }
 
     #[test]

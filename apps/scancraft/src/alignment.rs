@@ -6,7 +6,7 @@
 //! transforms; results come back keyed by pass id.
 
 use scancraft_align::quality::{moved, QualityConfig};
-use scancraft_align::{compose, evaluate, Agreement, Candidate, Consistency, EdgeState, GraphConfig, PassCloud, Quality, RefineConfig, RefineInput, Rejection, RobustAlignment, RobustConfig, Verdict};
+use scancraft_align::{compose, evaluate, refit_free_passes, Agreement, Candidate, Consistency, EdgeState, GraphConfig, PassCloud, Quality, RefineConfig, RefineInput, Rejection, RobustAlignment, RobustConfig, Verdict};
 use scancraft_core::Transform;
 
 use crate::model::{AlignAmbiguity, AlignCheck, AlignOption};
@@ -375,6 +375,10 @@ pub struct Placement {
     /// The strongest rival of the pass's own pair with its parent (`None` when that pair is clear,
     /// or the ambiguity comes from further up the tree).
     pub rival: Option<Rival>,
+    /// The pass's overlap held it weakly: a re-fit against the union of the other placed passes
+    /// moved it this far (mm), over `scancraft_align::SLID_LIMIT_MM`. The pose shown is the
+    /// re-fit's when that fits at least as well. Never Good.
+    pub weak: Option<f32>,
 }
 
 /// The rival placement of a pass against its parent, to step to ([`AlignAllOutcome::switch`]).
@@ -394,7 +398,10 @@ impl Placement {
         if self.moved_from_measured() {
             return None;
         }
-        self.quality.map(|q| placed_verdict(&q, self.ambiguity.is_some()))
+        let verdict = self.quality.map(|q| placed_verdict(&q, self.ambiguity.is_some()))?;
+        // The surfaces did not hold the pass where it was (it slid along a rim-only overlap): a
+        // point in a flat valley is a measured placement only as far as the other passes agree.
+        Some(if self.weak.is_some() && verdict == Verdict::Good { Verdict::Fair } else { verdict })
     }
 
     /// A rival placement of this pass or of a pass it hangs from is shown: nothing measured the
@@ -489,6 +496,7 @@ impl AlignAllOutcome {
     pub fn ambiguous(&self) -> impl Iterator<Item = &Placement> {
         self.moved().filter(|p| p.ambiguity.is_some())
     }
+
 }
 
 /// Aligns all passes at once: every pair measured, a spanning tree from the reference, missing
@@ -502,7 +510,7 @@ pub fn align_all_passes(inputs: &[PassInput], config: &GraphConfig) -> AlignAllO
     let t0 = std::time::Instant::now();
     let Some(reference) = inputs.iter().position(|p| p.reference) else {
         log::warn!("align all: the reference pass is not among the {} inputs", inputs.len());
-        let placements = inputs.iter().map(|p| Placement { id: p.id, pose: None, quality: None, parent: None, reference: false, ambiguity: None, measured_pose: None, rival: None }).collect();
+        let placements = inputs.iter().map(|p| Placement { id: p.id, pose: None, quality: None, parent: None, reference: false, ambiguity: None, measured_pose: None, rival: None, weak: None }).collect();
         return AlignAllOutcome { placements, edges: Vec::new(), refine: None, seconds: t0.elapsed().as_secs_f32() };
     };
     let clouds: Vec<PassCloud> = inputs.iter().map(|p| p.cloud.clone()).collect();
@@ -531,8 +539,37 @@ pub fn align_all_passes(inputs: &[PassInput], config: &GraphConfig) -> AlignAllO
         })
     };
 
+    // A pass whose overlap holds it weakly (a rim-only contact) sits in a flat valley: the same
+    // surfaces fit as well millimetres away, so its graph pose is a point in that valley rather
+    // than a measured one. Re-fit each free pass alone against the union of the other placed
+    // passes (those held): a held pass stays, a slid one moves. The re-fit's pose is taken when it
+    // fits at least as well, and the pass stays flagged however well the union then fits.
+    let mut weak: Vec<Option<f32>> = vec![None; inputs.len()];
+    {
+        let placed: Vec<usize> = (0..inputs.len()).filter(|&k| poses[k].is_some()).collect();
+        let refit_inputs: Vec<RefineInput> = placed.iter().map(|&k| RefineInput { cloud: &inputs[k].cloud, pose: poses[k].unwrap_or_default(), fixed: inputs[k].reference }).collect();
+        for r in refit_free_passes(&refit_inputs, &refine_config()) {
+            if !r.slid() {
+                continue;
+            }
+            let k = placed[r.index];
+            weak[k] = Some(r.slid_mm);
+            if r.fits_at_least_as_well() {
+                poses[k] = Some(r.pose);
+            }
+        }
+    }
     let scored: Vec<(u32, &PassCloud, Option<Transform>)> = inputs.iter().zip(&poses).map(|(p, t)| (p.id, &p.cloud, *t)).collect();
-    let qualities = pass_qualities(&scored);
+    let mut qualities = pass_qualities(&scored);
+    // The measured quality of a pass the surfaces did not hold is marked, so the verdict never
+    // reads Good after the outcome is accepted (the project keeps the quality, not the placement).
+    for (k, weak) in weak.iter().enumerate() {
+        if weak.is_some() {
+            if let Some((_, q)) = qualities.iter_mut().find(|(id, _)| *id == inputs[k].id) {
+                q.weak = true;
+            }
+        }
+    }
     let placements = inputs
         .iter()
         .enumerate()
@@ -547,6 +584,7 @@ pub fn align_all_passes(inputs: &[PassInput], config: &GraphConfig) -> AlignAllO
                 PairAmbiguity { ratio: a.ratio, agreement: e.ambiguity.map(|x| x.agreement), pair: (id(e.from), id(e.to)) }
             }),
             measured_pose: poses[k],
+            weak: weak[k],
             // The rival of the pass's own pair with its parent, as parent <- pass.
             rival: graph.parents[k].and_then(|parent| {
                 let e = graph.edges.iter().find(|e| e.joins(k, parent) && e.state == EdgeState::Tree)?;
@@ -726,6 +764,27 @@ mod tests {
         assert!(refined.median_after() < refined.median_before(), "the median alone looks better");
         assert!(refined.worse());
         assert!(!outcome(vec![edge(same(0.4), same(0.3)), edge(before, before)]).worse());
+    }
+
+    #[test]
+    fn a_weakly_held_placement_is_never_shown_as_good() {
+        let good = Quality { overlap: 0.4, rmse_mm: 0.3, visibility_conflict: 0.01, inliers: 5000, slide_mm: 2.0, ..Quality::NONE };
+        assert_eq!(placed_verdict(&good, false), Verdict::Good);
+        let placement = |weak: Option<f32>| Placement {
+            id: 2,
+            pose: Some(Transform::default()),
+            quality: Some(good),
+            parent: Some(1),
+            reference: false,
+            ambiguity: None,
+            measured_pose: Some(Transform::default()),
+            rival: None,
+            weak,
+        };
+        assert_eq!(placement(None).shown_verdict(), Some(Verdict::Good));
+        // The overlap let the pass slide: the union still fits it, but the surfaces did not hold it.
+        assert_eq!(placement(Some(2.4)).shown_verdict(), Some(Verdict::Fair));
+        assert!(!placement(Some(2.4)).quality.unwrap().weakly_held(), "the flag is the placement's, not the measurement's");
     }
 
     #[test]
