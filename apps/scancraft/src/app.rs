@@ -6441,6 +6441,45 @@ mod tests {
     }
 
     #[test]
+    fn a_weakly_held_placement_is_neither_good_in_the_refine_preview_nor_a_success_after_accept() {
+        // Verification item N2 of docs/reports/2026-12-03-align-rim-slide.md: the Refine All
+        // preview showed a weakly held pass as Good (its own flag was ignored) although Accept
+        // stores it as Fair, and accepting Align All or Refine All said "Next: Merge" in green.
+        let t = scancraft_ui::Tokens::get();
+        let weak = Quality { weak: true, ..good_fit() };
+        // Align All: pass 2 placed with the re-fit's flag on its quality.
+        let mut app = app_for_outcome();
+        let mut outcome = ambiguous_outcome();
+        for p in &mut outcome.placements {
+            p.ambiguity = None;
+            p.rival = None;
+            if p.id == 2 {
+                p.quality = Some(weak);
+                p.weak = Some(2.0);
+            }
+        }
+        propose(&mut app, outcome);
+        app.accept_poses();
+        assert_eq!(pass_state(&app, 2).verdict(), Some(Verdict::Fair));
+        assert_eq!(app.tone, Tone::Warning, "{}", app.status);
+        assert!(app.status.contains("Pass 2 is held only weakly by the overlap") && app.status.contains("check it before Merge"), "{}", app.status);
+        assert!(!app.status.contains("Next: Merge"), "{}", app.status);
+        assert_eq!(dot(&app, 2), t.warning);
+        // Refine All: the preview shows the verdict the pass gets on Accept, and Accept warns.
+        app.align_preview = None;
+        let good = good_fit();
+        assert_eq!(good.verdict(), Verdict::Good);
+        assert_eq!(crate::ui_panels::refined_verdict(&app, 2, &good), Verdict::Fair, "the stored weak flag keeps the preview off Good");
+        assert_eq!(crate::ui_panels::refined_verdict(&app, 4, &good), Verdict::Good, "a confident pass is shown Good");
+        let refined = alignment::RefineOutcome { poses: vec![(2, pass_state(&app, 2).quality().map_or(Transform::default(), |_| app.passes[1].meta.transform))], edges: Vec::new(), qualities: vec![(2, good)], seconds: 0.0 };
+        app.poses_preview = Some(crate::app::PosesPreview { proposal: crate::app::Proposal::Refine(Box::new(refined)), layers: Vec::new() });
+        app.accept_poses();
+        assert_eq!(pass_state(&app, 2).verdict(), Some(Verdict::Fair));
+        assert_eq!(app.tone, Tone::Warning, "{}", app.status);
+        assert!(app.status.contains("held only weakly") && !app.status.contains("Next: Merge"), "{}", app.status);
+    }
+
+    #[test]
     fn accepting_an_ambiguous_align_all_placement_remembers_it_and_never_shows_good() {
         let mut app = app_for_outcome();
         let t = scancraft_ui::Tokens::get();

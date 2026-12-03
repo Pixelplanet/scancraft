@@ -1016,14 +1016,22 @@ impl ScanCraftApp {
         }
     }
 
-    /// The placed passes that are still a guess, for a status line: the ambiguous ones and those at
-    /// an alternative placement named apart, then "check it / them before Merge". `None` when
-    /// nothing is in doubt.
+    /// The placed passes that are still a guess, for a status line: the ambiguous ones, those at
+    /// an alternative placement and those the overlap holds only weakly (Align All's re-fit moved
+    /// them) named apart, then "check it / them before Merge". `None` when nothing is in doubt.
     pub(super) fn guesses_status(&self) -> Option<String> {
         let names = |alternative: bool| -> Vec<String> {
             self.passes.iter().filter(|p| p.meta.alignment.doubt().is_some_and(|d| d.alternative == alternative)).map(|p| p.name.clone()).collect()
         };
         let (ambiguous, alternatives) = (names(false), names(true));
+        // A weak hold is not a guess between rivals: the pass has its place, but the surfaces do
+        // not pin it. A pass that is both is named under its doubt only.
+        let weak: Vec<String> = self
+            .passes
+            .iter()
+            .filter(|p| p.meta.alignment.doubt().is_none() && p.meta.alignment.quality().is_some_and(|q| q.weak))
+            .map(|p| p.name.clone())
+            .collect();
         let mut parts = Vec::new();
         if !ambiguous.is_empty() {
             parts.push(format!("another placement fits almost as well for {}", ambiguous.join(", ")));
@@ -1032,10 +1040,14 @@ impl ScanCraftApp {
             let is = if alternatives.len() == 1 { "is at an alternative placement" } else { "are at alternative placements" };
             parts.push(format!("{} {is}", alternatives.join(", ")));
         }
+        if !weak.is_empty() {
+            let is = if weak.len() == 1 { "is" } else { "are" };
+            parts.push(format!("{} {is} held only weakly by the overlap", weak.join(", ")));
+        }
         if parts.is_empty() {
             return None;
         }
-        let it = if ambiguous.len() + alternatives.len() == 1 { "it" } else { "them" };
+        let it = if ambiguous.len() + alternatives.len() + weak.len() == 1 { "it" } else { "them" };
         Some(format!("{} · check {it} before Merge", parts.join("; ")))
     }
 
