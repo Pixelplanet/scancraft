@@ -16,7 +16,8 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo="$(cd "$here/../.." && pwd)"
 OUT="${OUT:-$HOME/dist-windows}"
 mkdir -p "$OUT"
-timings="$OUT/timings.txt"
+# The two build scripts write $OUT/timings.txt; this script keeps its own steps beside it.
+timings="$OUT/dev-timings.txt"
 : > "$timings"
 
 step() { # step <name> <command...>
@@ -77,5 +78,7 @@ else
     url="$(gh release view "$TAG" --json url --jq .url)"
     echo "draft release: $url"
 fi
-echo "timings: $timings"
+echo "timings: $timings (per-step details in $OUT/timings.txt)"
 cat "$timings"
+echo "-- $OUT/timings.txt (from the build scripts)"
+cat "$OUT/timings.txt" 2>/dev/null || true
