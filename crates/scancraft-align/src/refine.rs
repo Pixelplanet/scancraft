@@ -277,7 +277,10 @@ pub fn refine_global(inputs: &[RefineInput], config: &RefineConfig) -> RefineRes
 }
 
 /// A re-fit displacement beyond this counts as a slide: the accuracy the app promises a placed
-/// pass (the marker limit of `tests/real_data.rs`, 1.2 mm).
+/// pass (the marker limit of `tests/real_data.rs`, 1.2 mm). Deliberately a fixed distance and not
+/// a fraction of the pass's extent: it is an RMS displacement of the pass's own points in mm, the
+/// same error for the user on a 40 mm and a 400 mm part; scaling it by size would let a big part
+/// slide further unflagged (`docs/reports/2026-12-03-align-rim-slide.md`, verification fixes).
 pub const SLID_LIMIT_MM: f32 = 1.2;
 
 /// One free pass re-fitted alone against the union of all the other placed passes, those held.
