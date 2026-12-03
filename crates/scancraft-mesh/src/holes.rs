@@ -49,8 +49,10 @@ use scancraft_core::{ColorRgba, Mesh, Point3D, Triangle};
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 
-/// Largest loop (in edges) triangulated directly by the O(n³) dynamic programme.
-const DP_MAX_EDGES: usize = 200;
+/// Largest loop (in edges) triangulated directly by the O(n³) dynamic programme. Longer loops go
+/// through [`triangulate`]'s subdivision; a caller that cannot subdivide (the solid surgery's caps)
+/// must refuse them.
+pub(crate) const DP_MAX_EDGES: usize = 200;
 /// Refinement rounds (each one roughly triples the triangle count where it splits).
 const MAX_REFINE_ROUNDS: usize = 40;
 /// Safety cap on the size of one patch (a σ of almost zero would otherwise split forever).
@@ -770,7 +772,7 @@ fn fan(pos: &mut Vec<DVec3>, sigma: &mut Vec<f64>, poly: &[u32], out: &mut Vec<[
 /// lexicographic. The dihedral cost 1 − cos θ is monotone in the angle and needs no `acos`.
 /// Returns false (and adds nothing) when every triangulation uses an existing edge or needs a
 /// degenerate triangle.
-fn dp_triangulate(
+pub(crate) fn dp_triangulate(
     pos: &[DVec3],
     poly: &[u32],
     opp: &[Option<DVec3>],

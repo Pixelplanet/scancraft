@@ -8,15 +8,23 @@
 //! 1. A small ball around a vertex is tested for *local* genus: the triangles with all vertices
 //!    inside it form a patch whose Euler characteristic and boundary loops give
 //!    `g = (2 − χ − b) / 2`. A patch with `g > 0` contains a handle.
-//! 2. At such a place the triangles inside the ball are removed and every boundary loop is capped
-//!    with a triangle fan. Removing a handle's ball leaves an annulus, so the caps close the
-//!    tunnel's two mouths and the genus drops by one; a piece of a plain sheet leaves a disk whose
-//!    cap restores it.
-//! 3. The operation is kept only when the whole mesh's genus drops, the component count does not
-//!    change and the mesh stays watertight and manifold — and only when the removed surface is
-//!    mostly *unmeasured* (the solve's own invention), so a real bore that the scanner saw stays
-//!    open. A bore the user marked to keep open is unmeasured too (its wall is the solve's), so
-//!    every cut that would reach a kept-open site is skipped as well.
+//! 2. At such a place the triangles inside the ball are removed and every boundary loop is capped.
+//!    Removing a handle's ball leaves an annulus, so the caps close the tunnel's two mouths and the
+//!    genus drops by one; a piece of a plain sheet leaves a disk whose cap restores it. The caps
+//!    are a **minimum-weight triangulation** of the loop (the same Liepa dynamic programme the
+//!    hole filler uses, [`crate::holes::dp_triangulate`]), not a centroid fan: the fan folded on a
+//!    concave loop. The patch is tested against the surface around it and the cut is refused if it
+//!    would pass through it. On a loop that is not planar the minimum-weight triangulation can
+//!    still fold over itself (or the two mouths' caps can cross); those touches lie inside the
+//!    closed surface and the finish stage's relaxer removes them. Measured: refusing folded caps
+//!    would lose four of the five tunnels the surgery closes on the real shell.
+//! 3. The operation is kept only when the whole mesh's genus drops, no component is separated and
+//!    the result stays watertight and manifold — watertightness by construction (every boundary
+//!    edge is capped exactly once and a loop vertex on two loops is refused), manifoldness on a
+//!    local fan check at the loop vertices — and only when the removed surface is mostly
+//!    *unmeasured* (the solve's own invention), so a real bore that the scanner saw stays open.
+//!    A bore the user marked to keep open is unmeasured too (its wall is the solve's), so every
+//!    cut that would reach a kept-open site is skipped as well.
 //!
 //! A handle longer than the first patch ball (a tunnel along a rim) never shows its genus inside
 //! it, so later rounds re-detect with `wide_patch_radius_mm` (8 mm, the first round 4.5 mm). Each
@@ -24,20 +32,17 @@
 //! measured surface before any ball is cut: with the wide patch the hopeless boss sites are found
 //! first otherwise and eat the attempt budget before the rim slits are reached.
 //!
-//! Costs and limits: every attempt clones the `alive` flags and scans all triangles
-//! (`cut_and_cap`, `boundary_edges`, `local_chi`, `measured_share`, `compact` + `topo::analyze`),
-//! so a run costs up to `max_attempts × cut_radii` mesh passes (33 s on the real input for genus
-//! 10 -> 3). That is acceptable while the surgery is off by default; restricting these passes to
-//! the triangles near the cut centre (the grid `handle_centres` already builds) is the next
-//! speed-up if the default ever turns on. The caps are a centroid fan: on a strongly non-planar or
-//! concave loop the fan can self-intersect, which the topological checks (watertight, manifold,
-//! one component) do not see. The finish and repair stages smoothed it over on the inputs
-//! measured so far; a real loop triangulation or the `holes` filler is the fix if it ever shows.
+//! **Cost:** an attempt only looks at the ball's neighbourhood. The triangle centroid grid, the
+//! edge index and the measured-sample grid are built once per run; a cut removes the triangles the
+//! grid reports, reads the boundary from the edge index and measures χ on the local patch. The
+//! global component check runs only for a cut that already lowers the genus and passes the share
+//! guard. On the real input the surgery adds a few seconds instead of half a minute.
 
-use super::grid::PointGrid;
+use super::cleanup;
+use super::grid::{cell_key, FxMap, PointGrid};
 use super::holes::KeepOpenSite;
-use super::topo;
-use glam::Vec3;
+use crate::holes::{dp_triangulate, DP_MAX_EDGES};
+use glam::{DVec3, IVec3, Vec3};
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 
@@ -53,7 +58,11 @@ pub struct SurgeryConfig {
     /// Radii of the cut ball tried at a handle, in order (mm).
     pub cut_radii_mm: Vec<f32>,
     /// A cut is refused when more than this share of the removed vertices lies on measured
-    /// surface (nearest measured sample within `measured_mm`).
+    /// surface (nearest measured sample within `measured_mm`). On the real shell the invented
+    /// tunnels the surgery removes have a share of 0.12-0.25; the lowest share of a real
+    /// through-hole cut on the synthetic scenes is 0.34 (a plate scanned from one side, where
+    /// the bore wall is not seen) and 0.44 from two sides. 0.30 sits between, so the rule is
+    /// learned from both the real scans and the synthetic through-hole scenes, not fitted to one.
     pub max_measured_share: f32,
     /// Distance from a vertex to a measured sample that counts as measured surface (mm).
     pub measured_mm: f32,
@@ -76,7 +85,7 @@ impl Default for SurgeryConfig {
             wide_patch_radius_mm: 8.0,
             stride: 120,
             cut_radii_mm: vec![4.0, 5.0, 6.0, 8.0],
-            max_measured_share: 0.35,
+            max_measured_share: 0.30,
             measured_mm: 0.6,
             max_attempts: 120,
             max_fragment_triangles: 1000,
@@ -120,27 +129,171 @@ pub struct SurgeryReport {
     pub seconds: f64,
 }
 
-/// Edges used by exactly one triangle, directed as that triangle uses them.
-fn boundary_edges(tris: &[[u32; 3]], alive: &[bool]) -> Vec<(u32, u32)> {
-    let mut count: HashMap<u64, (u32, u32, u32)> = HashMap::new();
-    for (t, tri) in tris.iter().enumerate() {
-        if !alive[t] {
-            continue;
+#[inline]
+fn edge_key(a: u32, b: u32) -> u64 {
+    ((a.min(b) as u64) << 32) | a.max(b) as u64
+}
+
+#[inline]
+fn centroid(pos: &[Vec3], t: &[u32; 3]) -> Vec3 {
+    (pos[t[0] as usize] + pos[t[1] as usize] + pos[t[2] as usize]) / 3.0
+}
+
+/// Unit normal of a triangle, the direction its winding gives (zero for a degenerate one).
+fn face_normal_d(pos: &[Vec3], t: &[u32; 3]) -> DVec3 {
+    let (a, b, c) = (pos[t[0] as usize].as_dvec3(), pos[t[1] as usize].as_dvec3(), pos[t[2] as usize].as_dvec3());
+    (b - a).cross(c - a).normalize_or_zero()
+}
+
+/// Whether triangle `t` uses the unordered edge `{a, b}`.
+#[inline]
+fn tri_has_edge(t: &[u32; 3], a: u32, b: u32) -> bool {
+    (0..3).any(|k| {
+        let (x, y) = (t[k], t[(k + 1) % 3]);
+        (x == a && y == b) || (x == b && y == a)
+    })
+}
+
+/// Alive triangles bucketed by centroid. Built once; caps are inserted as they are added and
+/// stale entries are filtered by `alive` (and by the distance test) on every query.
+struct TriGrid {
+    inv: f32,
+    cells: FxMap<u64, Vec<u32>>,
+}
+
+impl TriGrid {
+    fn new(pos: &[Vec3], tris: &[[u32; 3]], alive: &[bool], cell_mm: f32) -> Self {
+        let inv = 1.0 / cell_mm.max(1e-3);
+        let mut cells: FxMap<u64, Vec<u32>> = FxMap::default();
+        for (i, t) in tris.iter().enumerate() {
+            if !alive[i] {
+                continue;
+            }
+            let c = centroid(pos, t);
+            cells.entry(cell_key((c * inv).floor().as_ivec3())).or_default().push(i as u32);
         }
-        for k in 0..3 {
-            let (a, b) = (tri[k], tri[(k + 1) % 3]);
-            let key = ((a.min(b) as u64) << 32) | a.max(b) as u64;
-            let e = count.entry(key).or_insert((0, a, b));
-            e.0 += 1;
-            e.1 = a;
-            e.2 = b;
+        Self { inv, cells }
+    }
+
+    fn insert(&mut self, pos: &[Vec3], t: &[u32; 3], id: u32) {
+        let c = centroid(pos, t);
+        self.cells.entry(cell_key((c * self.inv).floor().as_ivec3())).or_default().push(id);
+    }
+
+    /// Calls `f` for every alive triangle whose centroid lies within `r` of `c`.
+    fn for_each_within(&self, pos: &[Vec3], tris: &[[u32; 3]], alive: &[bool], c: Vec3, r: f32, mut f: impl FnMut(u32)) {
+        let lo = ((c - Vec3::splat(r)) * self.inv).floor().as_ivec3();
+        let hi = ((c + Vec3::splat(r)) * self.inv).floor().as_ivec3();
+        let r2 = r * r;
+        for z in lo.z..=hi.z {
+            for y in lo.y..=hi.y {
+                for x in lo.x..=hi.x {
+                    let Some(v) = self.cells.get(&cell_key(IVec3::new(x, y, z))) else { continue };
+                    for &t in v {
+                        let t = t as usize;
+                        if t >= alive.len() || !alive[t] {
+                            continue;
+                        }
+                        let cc = centroid(pos, &tris[t]);
+                        if cc.distance_squared(c) <= r2 {
+                            f(t as u32);
+                        }
+                    }
+                }
+            }
         }
     }
-    // Sorted so the caps (and with them the triangle order of the result) do not depend on the
-    // hash map's iteration order: the same input gives the same solid on every run.
-    let mut out: Vec<(u32, u32)> = count.into_values().filter(|e| e.0 == 1).map(|e| (e.1, e.2)).collect();
-    out.sort_unstable();
-    out
+}
+
+/// Memoised "is this vertex within `r` of a measured sample" test. The same vertices recur
+/// across attempts, and the measured grid holds millions of samples, so each vertex is looked up
+/// once per run.
+struct MeasuredNear<'a> {
+    grid: &'a PointGrid,
+    samples: &'a [Vec3],
+    r: f32,
+    cache: Vec<Option<bool>>,
+}
+
+impl<'a> MeasuredNear<'a> {
+    fn new(grid: &'a PointGrid, samples: &'a [Vec3], r: f32, vertices: usize) -> Self {
+        Self { grid, samples, r, cache: vec![None; vertices] }
+    }
+
+    fn at(&mut self, p: Vec3, vertex: u32) -> bool {
+        let i = vertex as usize;
+        if let Some(v) = self.cache.get(i).copied().flatten() {
+            return v;
+        }
+        let mut near = false;
+        self.grid.for_each_within(self.samples, p, self.r, |_, _| near = true);
+        if i < self.cache.len() {
+            self.cache[i] = Some(near);
+        }
+        near
+    }
+}
+
+/// Every triangle's edges, sorted by undirected key. The caps added by earlier cuts are kept in a
+/// small side map: a lookup merges both and filters dead triangles, and a candidate from the side
+/// map is re-checked against the triangle's own edges so a reused id can never match a stale entry.
+struct EdgeIndex {
+    keys: Vec<u64>,
+    tris: Vec<u32>,
+    cap: FxMap<u64, Vec<u32>>,
+}
+
+impl EdgeIndex {
+    fn new(tris: &[[u32; 3]]) -> Self {
+        let mut keyed: Vec<(u64, u32)> = Vec::with_capacity(tris.len() * 3);
+        for (i, t) in tris.iter().enumerate() {
+            for k in 0..3 {
+                keyed.push((edge_key(t[k], t[(k + 1) % 3]), i as u32));
+            }
+        }
+        keyed.par_sort_unstable();
+        let mut keys = Vec::with_capacity(keyed.len());
+        let mut ids = Vec::with_capacity(keyed.len());
+        for (k, i) in keyed {
+            keys.push(k);
+            ids.push(i);
+        }
+        Self { keys, tris: ids, cap: FxMap::default() }
+    }
+
+    fn add_cap(&mut self, t: &[u32; 3], id: u32) {
+        for k in 0..3 {
+            self.cap.entry(edge_key(t[k], t[(k + 1) % 3])).or_default().push(id);
+        }
+    }
+
+    /// Ids of the alive triangles using the unordered edge `{a, b}`.
+    fn users(&self, a: u32, b: u32, tris: &[[u32; 3]], alive: &[bool]) -> Vec<u32> {
+        let key = edge_key(a, b);
+        let mut out = Vec::new();
+        let lo = self.keys.partition_point(|&k| k < key);
+        let mut i = lo;
+        while i < self.keys.len() && self.keys[i] == key {
+            let t = self.tris[i] as usize;
+            if t < alive.len() && alive[t] {
+                out.push(t as u32);
+            }
+            i += 1;
+        }
+        if let Some(v) = self.cap.get(&key) {
+            for &t in v {
+                let ti = t as usize;
+                if ti < tris.len() && ti < alive.len() && alive[ti] && tri_has_edge(&tris[ti], a, b) {
+                    out.push(t);
+                }
+            }
+        }
+        out
+    }
+
+    fn edge_exists(&self, a: u32, b: u32, tris: &[[u32; 3]], alive: &[bool]) -> bool {
+        !self.users(a, b, tris, alive).is_empty()
+    }
 }
 
 /// Chains directed boundary edges into closed loops. `None` when a vertex has two outgoing edges
@@ -189,7 +342,7 @@ fn genus_fast(pos: &[Vec3], tris: &[[u32; 3]], alive: &[bool]) -> i64 {
         for k in 0..3 {
             used[tri[k] as usize] = true;
             let (a, b) = (tri[k], tri[(k + 1) % 3]);
-            edges.push(((a.min(b) as u64) << 32) | a.max(b) as u64);
+            edges.push(edge_key(a, b));
         }
     }
     edges.par_sort_unstable();
@@ -229,56 +382,31 @@ fn genus_fast(pos: &[Vec3], tris: &[[u32; 3]], alive: &[bool]) -> i64 {
 /// Euler characteristic of the alive triangles whose centroid lies within `radius` of `centre`.
 /// The outer boundary of such a patch is unchanged by a cut inside a smaller ball, so the
 /// difference of two calls is the exact change of χ of the whole mesh.
-fn local_chi(pos: &[Vec3], tris: &[[u32; 3]], alive: &[bool], centre: Vec3, radius: f32) -> i64 {
-    let r2 = radius * radius;
-    let mut vs: HashSet<u32> = HashSet::new();
-    let mut es: HashSet<(u32, u32)> = HashSet::new();
+fn local_chi(pos: &[Vec3], tris: &[[u32; 3]], alive: &[bool], grid: &TriGrid, centre: Vec3, radius: f32) -> i64 {
+    // Sorted vectors rather than hash sets: the patch is a few thousand triangles and sorting is
+    // faster than hashing the same edges twice per attempt.
+    let mut vs: Vec<u32> = Vec::new();
+    let mut es: Vec<u64> = Vec::new();
     let mut f = 0i64;
-    for (t, tri) in tris.iter().enumerate() {
-        if !alive[t] {
-            continue;
-        }
-        let c = (pos[tri[0] as usize] + pos[tri[1] as usize] + pos[tri[2] as usize]) / 3.0;
-        if c.distance_squared(centre) > r2 {
-            continue;
-        }
+    grid.for_each_within(pos, tris, alive, centre, radius, |t| {
         f += 1;
+        let tri = &tris[t as usize];
         for k in 0..3 {
-            vs.insert(tri[k]);
-            let (a, b) = (tri[k], tri[(k + 1) % 3]);
-            es.insert((a.min(b), a.max(b)));
+            vs.push(tri[k]);
+            es.push(edge_key(tri[k], tri[(k + 1) % 3]));
         }
-    }
+    });
+    vs.sort_unstable();
+    vs.dedup();
+    es.sort_unstable();
+    es.dedup();
     vs.len() as i64 - es.len() as i64 + f
-}
-
-/// Compact copy of the alive triangles for [`topo::analyze`].
-fn compact(pos: &[Vec3], tris: &[[u32; 3]], alive: &[bool]) -> (Vec<Vec3>, Vec<[u32; 3]>) {
-    let mut remap = vec![u32::MAX; pos.len()];
-    let mut out_pos = Vec::new();
-    let mut out_tris = Vec::new();
-    for (t, tri) in tris.iter().enumerate() {
-        if !alive[t] {
-            continue;
-        }
-        let mut nt = [0u32; 3];
-        for k in 0..3 {
-            let v = tri[k] as usize;
-            if remap[v] == u32::MAX {
-                remap[v] = out_pos.len() as u32;
-                out_pos.push(pos[v]);
-            }
-            nt[k] = remap[v];
-        }
-        out_tris.push(nt);
-    }
-    (out_pos, out_tris)
 }
 
 /// Drops every component of the alive triangles with at most `max_fragment` triangles. Returns
 /// `None` when a second component is bigger than that (the cut separated a real piece), else the
-/// number of triangles dropped.
-fn drop_small_components(pos: &[Vec3], tris: &[[u32; 3]], alive: &mut [bool], max_fragment: usize) -> Option<usize> {
+/// ids of the dropped triangles.
+fn drop_small_components(pos: &[Vec3], tris: &[[u32; 3]], alive: &mut [bool], max_fragment: usize) -> Option<Vec<u32>> {
     let nv = pos.len();
     let mut parent: Vec<u32> = (0..nv as u32).collect();
     fn find(p: &mut [u32], mut i: u32) -> u32 {
@@ -308,19 +436,19 @@ fn drop_small_components(pos: &[Vec3], tris: &[[u32; 3]], alive: &mut [bool], ma
         }
     }
     if count.len() <= 1 {
-        return Some(0);
+        return Some(Vec::new());
     }
     let largest = count.values().copied().max().unwrap_or(0);
     if count.values().any(|&c| c < largest && c > max_fragment) {
         return None;
     }
-    let mut dropped = 0usize;
+    let mut dropped = Vec::new();
     for (t, tri) in tris.iter().enumerate() {
         if alive[t] {
             let root = find(&mut parent, tri[0]);
             if count.get(&root).copied().unwrap_or(0) < largest {
                 alive[t] = false;
-                dropped += 1;
+                dropped.push(t as u32);
             }
         }
     }
@@ -360,7 +488,7 @@ fn handle_centres(pos: &[Vec3], tris: &[[u32; 3]], alive: &[bool], cfg: &Surgery
         if !alive[i] {
             continue;
         }
-        let c = (pos[t[0] as usize] + pos[t[1] as usize] + pos[t[2] as usize]) / 3.0;
+        let c = centroid(pos, t);
         cells.entry(((c.x * inv).floor() as i32, (c.y * inv).floor() as i32, (c.z * inv).floor() as i32)).or_default().push(i as u32);
     }
     let seeds: Vec<Vec3> = (0..pos.len())
@@ -431,49 +559,288 @@ fn handle_centres(pos: &[Vec3], tris: &[[u32; 3]], alive: &[bool], cfg: &Surgery
     (n, seeds)
 }
 
-/// One cut-and-cap attempt: remove the triangles inside the ball, cap every boundary loop with a
-/// fan. Returns the cap triangles and the boundary loops (vertex indices, before the cap centre
-/// vertex was added), or `None` when the result is not a clean cut.
-fn cut_and_cap(pos: &mut Vec<Vec3>, tris: &mut Vec<[u32; 3]>, alive: &mut Vec<bool>, centre: Vec3, radius: f32) -> Option<(usize, Vec<Vec<u32>>)> {
-    let r2 = radius * radius;
-    for (t, tri) in tris.iter().enumerate() {
-        if !alive[t] {
-            continue;
-        }
-        let c = (pos[tri[0] as usize] + pos[tri[1] as usize] + pos[tri[2] as usize]) / 3.0;
-        if c.distance_squared(centre) <= r2 {
-            alive[t] = false;
-        }
-    }
-    let edges = boundary_edges(tris, alive);
-    if edges.is_empty() {
+/// The pieces a cut removed and how it was capped, for the checks after it.
+struct Cut {
+    removed: Vec<u32>,
+    loops: Vec<Vec<u32>>,
+    caps: usize,
+}
+
+/// Removes the triangles whose centroid is within `radius` of `centre`, then caps every boundary
+/// loop with a minimum-weight triangulation. Returns `None` (with the mesh restored) when the
+/// boundary is not a clean set of loops or a loop cannot be triangulated without folding.
+fn cut_and_cap(
+    pos: &[Vec3],
+    tris: &mut Vec<[u32; 3]>,
+    alive: &mut Vec<bool>,
+    grid: &mut TriGrid,
+    edges: &mut EdgeIndex,
+    centre: Vec3,
+    radius: f32,
+) -> Option<Cut> {
+    // Caps are appended and never truncated: a refused cut leaves its cap triangles in place but
+    // dead, so a triangle id is never reused (a reused id would make a stale grid or edge entry
+    // point at another triangle). `compact` drops them at the end.
+    let mut removed = Vec::new();
+    grid.for_each_within(pos, tris, alive, centre, radius, |t| removed.push(t));
+    if removed.is_empty() {
         return None;
     }
-    let mut loops = boundary_loops(&edges)?;
-    // Canonical start per loop and a fixed loop order: same reason as `boundary_edges`.
-    for l in loops.iter_mut() {
-        if let Some((k, _)) = l.iter().enumerate().min_by_key(|(_, v)| **v) {
-            l.rotate_left(k);
+    removed.sort_unstable();
+    removed.dedup();
+    for &t in &removed {
+        alive[t as usize] = false;
+    }
+    let restore = |alive: &mut Vec<bool>| {
+        for &t in &removed {
+            alive[t as usize] = true;
+        }
+    };
+
+    // Boundary: every edge of a removed triangle whose other user is still alive. The edge is
+    // recorded in the direction that kept triangle uses, so the cap closes it with the opposite.
+    let mut kept: HashMap<(u32, u32), u32> = HashMap::new();
+    let mut dirs: Vec<(u32, u32)> = Vec::new();
+    let mut seen: HashSet<u64> = HashSet::new();
+    for &t in &removed {
+        let tri = tris[t as usize];
+        for k in 0..3 {
+            let (a, b) = (tri[k], tri[(k + 1) % 3]);
+            if !seen.insert(edge_key(a, b)) {
+                continue;
+            }
+            let users = edges.users(a, b, tris, alive);
+            if users.len() > 1 {
+                // A non-manifold edge: the cut cannot be capped cleanly.
+                restore(alive);
+                return None;
+            }
+            if let Some(&u) = users.first() {
+                let ut = tris[u as usize];
+                let mut found = false;
+                for j in 0..3 {
+                    let (x, y) = (ut[j], ut[(j + 1) % 3]);
+                    if (x == a && y == b) || (x == b && y == a) {
+                        dirs.push((x, y));
+                        kept.insert((x, y), u);
+                        found = true;
+                        break;
+                    }
+                }
+                if !found {
+                    restore(alive);
+                    return None;
+                }
+            }
+            // No user at all: an edge between two removed triangles (interior) or a pre-existing
+            // boundary edge. Both need no cap on this side.
         }
     }
-    loops.sort_unstable();
-    let mut capped = 0usize;
+    dirs.sort_unstable();
+    let Some(loops) = boundary_loops(&dirs) else {
+        restore(alive);
+        return None;
+    };
+    // A vertex on two loops would become a pinch once both are capped.
+    let mut on_a_loop: HashSet<u32> = HashSet::new();
     for l in &loops {
-        if l.len() < 3 {
+        for &v in l {
+            if !on_a_loop.insert(v) {
+                restore(alive);
+                return None;
+            }
+        }
+    }
+    // `dp_triangulate` is O(n³) time and O(n²) memory; the hole filler runs it only on loops of up
+    // to `DP_MAX_EDGES` edges and subdivides longer ones. A ball cut through fine geometry (a
+    // small solve cell, ragged marching-cubes surface) can leave a loop of thousands of vertices,
+    // and 120 attempts x 4 radii of them would hang or exhaust memory. Such a cut is refused.
+    if loops.iter().any(|l| l.len() > DP_MAX_EDGES) {
+        restore(alive);
+        return None;
+    }
+
+    let mut caps = 0usize;
+    let mut added: Vec<u32> = Vec::new();
+    for l in &loops {
+        let n = l.len();
+        if n < 3 {
+            for &t in &added {
+                alive[t as usize] = false;
+            }
+            restore(alive);
             return None;
         }
-        let c = l.iter().map(|&v| pos[v as usize]).sum::<Vec3>() / l.len() as f32;
-        let ci = pos.len() as u32;
-        pos.push(c);
-        for k in 0..l.len() {
-            let a = l[k];
-            let b = l[(k + 1) % l.len()];
-            tris.push([b, a, ci]);
+        let local_pos: Vec<DVec3> = l.iter().map(|&v| pos[v as usize].as_dvec3()).collect();
+        let opp: Vec<Option<DVec3>> = (0..n)
+            .map(|i| {
+                let (a, b) = (l[i], l[(i + 1) % n]);
+                kept.get(&(a, b)).map(|&t| face_normal_d(pos, &tris[t as usize]))
+            })
+            .collect();
+        let poly: Vec<u32> = (0..n as u32).collect();
+        let forb = |i: u32, j: u32| edges.edge_exists(l[i as usize], l[j as usize], tris, alive);
+        let mut out: Vec<[u32; 3]> = Vec::new();
+        if !dp_triangulate(&local_pos, &poly, &opp, &forb, &mut out) {
+            // A loop the dynamic programme cannot triangulate: leave the handle alone.
+            for &t in &added {
+                alive[t as usize] = false;
+            }
+            restore(alive);
+            return None;
+        }
+        for t in out {
+            // `dp_triangulate` emits the patch opposite to a hole loop; our loop is the *kept*
+            // triangles' direction, so reversing the triangle keeps the surface consistently
+            // wound across every boundary edge.
+            let g = [l[t[2] as usize], l[t[1] as usize], l[t[0] as usize]];
+            let id = tris.len() as u32;
+            tris.push(g);
             alive.push(true);
-            capped += 1;
+            grid.insert(pos, &g, id);
+            edges.add_cap(&g, id);
+            added.push(id);
+            caps += 1;
         }
     }
-    Some((capped, loops))
+    Some(Cut { removed, loops, caps })
+}
+
+/// Whether any cap triangle of the cut passes through the surface around it.
+///
+/// Cap and surface triangles are rejected by their bounding boxes first: a cap is at most a few
+/// millimetres across, so the segment tests run only for the pairs whose boxes overlap. The seam
+/// ring (triangles that meet a loop vertex) is skipped: the cut boundary straddles the ball
+/// boundary at the pixel level, so a cap meeting it is the seam, not a fold.
+///
+/// A cap triangle can still fold over another triangle of the *same* cap where the loop is not
+/// planar (measured on the real shell's ragged rim slits) or over a cap of the tunnel's other
+/// mouth; both are self-intersections inside the closed surface and the finish stage's relaxer
+/// removes them (0 after repair). Refusing such cuts instead costs four of the shell's five kept
+/// tunnels, so the fold is not a refusal criterion.
+fn caps_hit_surface(
+    pos: &[Vec3],
+    tris: &[[u32; 3]],
+    alive: &[bool],
+    grid: &TriGrid,
+    caps: &[u32],
+    affected: &HashSet<u32>,
+    centre: Vec3,
+    radius: f32,
+) -> bool {
+    let bbox = |t: &[u32; 3]| {
+        let (a, b, c) = (pos[t[0] as usize], pos[t[1] as usize], pos[t[2] as usize]);
+        (a.min(b).min(c), a.max(b).max(c))
+    };
+    let mut near: Vec<(u32, Vec3, Vec3)> = Vec::new();
+    grid.for_each_within(pos, tris, alive, centre, radius, |t| {
+        let tt = &tris[t as usize];
+        if tt.iter().any(|v| affected.contains(v)) {
+            return;
+        }
+        let (lo, hi) = bbox(tt);
+        near.push((t, lo, hi));
+    });
+    let debug = std::env::var_os("SCANCRAFT_SURGERY_DEBUG").is_some();
+    for &c in caps {
+        if c as usize >= tris.len() {
+            return true;
+        }
+        let ct = tris[c as usize];
+        let (clo, chi) = bbox(&ct);
+        let ct3 = [pos[ct[0] as usize].as_dvec3(), pos[ct[1] as usize].as_dvec3(), pos[ct[2] as usize].as_dvec3()];
+        for &(t, lo, hi) in &near {
+            if t == c {
+                continue;
+            }
+            if lo.x > chi.x || hi.x < clo.x || lo.y > chi.y || hi.y < clo.y || lo.z > chi.z || hi.z < clo.z {
+                continue;
+            }
+            let tt = tris[t as usize];
+            if tt.iter().any(|v| ct.contains(v)) {
+                continue;
+            }
+            let tt3 = [pos[tt[0] as usize].as_dvec3(), pos[tt[1] as usize].as_dvec3(), pos[tt[2] as usize].as_dvec3()];
+            if cleanup::triangles_intersect(ct3, tt3) {
+                if debug {
+                    let dc = centroid(pos, &tt).distance(centre);
+                    eprintln!("cap {c} hits tri {t} at {dc:.2} mm from centre (cap verts {ct:?})");
+                }
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Whether every loop vertex's incident triangles form one closed fan after the cut.
+fn local_manifold(
+    pos: &[Vec3],
+    tris: &[[u32; 3]],
+    alive: &[bool],
+    grid: &TriGrid,
+    centre: Vec3,
+    radius: f32,
+    affected: &HashSet<u32>,
+) -> bool {
+    let mut near: Vec<u32> = Vec::new();
+    grid.for_each_within(pos, tris, alive, centre, radius, |t| near.push(t));
+    let mut inc: HashMap<u32, Vec<u32>> = HashMap::new();
+    for &t in &near {
+        for &v in &tris[t as usize] {
+            if affected.contains(&v) {
+                inc.entry(v).or_default().push(t);
+            }
+        }
+    }
+    for &v in affected {
+        let Some(ts) = inc.get(&v) else { return false };
+        if ts.is_empty() {
+            return false;
+        }
+        // Each edge from `v` must be used by exactly two of its triangles, and those triangles
+        // must form one cycle.
+        let mut by_edge: HashMap<u32, Vec<u32>> = HashMap::new();
+        for &t in ts {
+            let tri = tris[t as usize];
+            for &u in &tri {
+                if u != v {
+                    by_edge.entry(u).or_default().push(t);
+                }
+            }
+        }
+        for (_, list) in by_edge.iter() {
+            if list.len() != 2 {
+                return false;
+            }
+        }
+        let mut idx: HashMap<u32, usize> = HashMap::new();
+        for (i, &t) in ts.iter().enumerate() {
+            idx.insert(t, i);
+        }
+        let mut parent: Vec<usize> = (0..ts.len()).collect();
+        fn find(p: &mut [usize], mut i: usize) -> usize {
+            while p[i] != i {
+                p[i] = p[p[i]];
+                i = p[i];
+            }
+            i
+        }
+        for list in by_edge.values() {
+            let (a, b) = (idx[&list[0]], idx[&list[1]]);
+            let (ra, rb) = (find(&mut parent, a), find(&mut parent, b));
+            if ra != rb {
+                parent[ra] = rb;
+            }
+        }
+        let root = find(&mut parent, 0);
+        for i in 1..ts.len() {
+            if find(&mut parent, i) != root {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// Removes small handles from `pos`/`tris` in place. `measured`: positions of the measured scan
@@ -511,39 +878,42 @@ pub fn reduce_genus(
     rep.seeds = (pos.len() + cfg.stride - 1) / cfg.stride;
     let mg = PointGrid::new(measured, cfg.measured_mm.max(0.01));
     let debug = std::env::var_os("SCANCRAFT_SURGERY_DEBUG").is_some();
+    let widest = cfg.cut_radii_mm.iter().copied().fold(0.0f32, f32::max).max(1.0);
+    // One spatial index for every attempt: the ball is looked up by centroid, the boundary from
+    // the edge index, χ on the local patch. The sample grid gives the measured share.
+    let grid_cell = widest.max(cfg.patch_radius_mm * 2.0).max(1.0);
+    let mut grid = TriGrid::new(pos, tris, &alive, grid_cell);
+    let mut edges = EdgeIndex::new(tris);
+    let vgrid = PointGrid::new(pos, widest);
+    // The longest edge decides how far past a loop vertex its triangles can reach.
+    let max_edge = tris.iter().map(|t| {
+        let (a, b, c) = (pos[t[0] as usize], pos[t[1] as usize], pos[t[2] as usize]);
+        a.distance(b).max(b.distance(c)).max(c.distance(a))
+    }).fold(0.0f32, f32::max);
+
     // Share of the removed vertices that lies on measured surface (near a measured sample).
-    let measured_share = |pos: &[Vec3], tris: &[[u32; 3]], before: &[bool], after: &[bool], c: Vec3, r: f32| -> f32 {
+    let mut near = MeasuredNear::new(&mg, measured, cfg.measured_mm, pos.len());
+    let measured_share = |removed: &[u32], tris: &[[u32; 3]], pos: &[Vec3], near: &mut MeasuredNear| -> f32 {
+        if measured.is_empty() {
+            return 0.0;
+        }
         let (mut n, mut m) = (0usize, 0usize);
-        let r2 = (r + 0.5) * (r + 0.5);
-        for (t, tri) in tris.iter().enumerate() {
-            if t >= before.len() || !before[t] || after.get(t).copied().unwrap_or(false) {
-                continue;
-            }
-            let cp = (pos[tri[0] as usize] + pos[tri[1] as usize] + pos[tri[2] as usize]) / 3.0;
-            if cp.distance_squared(c) > r2 {
-                continue;
-            }
-            for &v in tri {
+        for &t in removed {
+            for &v in &tris[t as usize] {
                 n += 1;
-                let p = pos[v as usize];
-                let mut near = false;
-                mg.for_each_within(measured, p, cfg.measured_mm, |_, _| near = true);
-                if near {
+                if near.at(pos[v as usize], v) {
                     m += 1;
                 }
             }
         }
         if n == 0 {
             1.0
-        } else if measured.is_empty() {
-            0.0
         } else {
             m as f32 / n as f32
         }
     };
 
     let mut kept_centres: Vec<Vec3> = Vec::new();
-    let widest = cfg.cut_radii_mm.iter().copied().fold(0.0f32, f32::max).max(1.0);
     for round in 0..cfg.rounds.max(1) {
         if rep.genus_after <= cfg.target_genus || rep.attempts >= cfg.max_attempts {
             break;
@@ -567,18 +937,15 @@ pub fn reduce_genus(
         // certainly fail the measured-share guard therefore go last instead of eating the attempt
         // budget first (with a wide patch the hopeless boss sites are otherwise found before the
         // rim slits).
-        let vgrid = PointGrid::new(pos, widest);
-        let approx_share = |pos: &[Vec3], c: Vec3, r: f32| -> f32 {
+        let approx_share = |c: Vec3, r: f32, near: &mut MeasuredNear| -> f32 {
             let mut n = 0usize;
             vgrid.for_each_within(pos, c, r, |_, _| n += 1);
-            if n == 0 || measured.is_empty() {
-                return if measured.is_empty() { 0.0 } else { 1.0 };
+            if n == 0 {
+                return 1.0;
             }
             let mut m = 0usize;
             vgrid.for_each_within(pos, c, r, |i, _| {
-                let mut near = false;
-                mg.for_each_within(measured, pos[i as usize], cfg.measured_mm, |_, _| near = true);
-                if near {
+                if near.at(pos[i as usize], i) {
                     m += 1;
                 }
             });
@@ -586,7 +953,7 @@ pub fn reduce_genus(
         };
         let mut scored: Vec<(f32, Vec3)> = centres
             .into_iter()
-            .map(|c| (cfg.cut_radii_mm.iter().map(|&r| approx_share(pos, c, r)).fold(1.0f32, f32::min), c))
+            .map(|c| (cfg.cut_radii_mm.iter().map(|&r| approx_share(c, r, &mut near)).fold(1.0f32, f32::min), c))
             .collect();
         scored.sort_by(|a, b| a.0.total_cmp(&b.0));
         if debug && !scored.is_empty() {
@@ -614,54 +981,31 @@ pub fn reduce_genus(
                 }
                 rep.attempts += 1;
                 rep.attempted.push((c, r));
-                let patch_r = r + 2.0;
-                let chi0 = local_chi(pos, tris, &alive, c, patch_r);
-                let before_tris = tris.len();
-                let before_pos = pos.len();
-                let before_alive = alive.clone();
-                let Some((capped, loops)) = cut_and_cap(pos, tris, &mut alive, c, r) else {
-                    tris.truncate(before_tris);
-                    pos.truncate(before_pos);
-                    alive = before_alive;
+                // The χ patch has to reach past every triangle the cut touches: a removed triangle
+                // has its centroid within `r`, but its vertices and the cap triangles span up to
+                // one edge (`max_edge`) further, so `r + 2` alone is only exact while edges stay
+                // under 2 mm. With `max_edge` included the patch boundary is the same before and
+                // after the cut, which is what makes the χ difference the exact genus change.
+                let patch_r = r + 2.0 + max_edge;
+                let chi0 = local_chi(pos, tris, &alive, &grid, c, patch_r);
+                let caps_start = tris.len();
+                let Some(cut) = cut_and_cap(pos, tris, &mut alive, &mut grid, &mut edges, c, r) else {
                     continue;
                 };
-                // Tiny pieces the cut freed are dropped, like `topo::filter_components` drops
-                // fragments; a cut that separates a real piece is refused.
-                let dropped_frags = match drop_small_components(pos, tris, &mut alive, cfg.max_fragment_triangles) {
-                    Some(n) => n,
-                    None => {
-                        rep.refused_component += 1;
-                        if debug {
-                            eprintln!("cut at ({:.1},{:.1},{:.1}) r {r}: refused: the cut separated a component larger than {} triangles", c.x, c.y, c.z, cfg.max_fragment_triangles);
-                        }
-                        tris.truncate(before_tris);
-                        pos.truncate(before_pos);
-                        alive = before_alive;
-                        continue;
-                    }
-                };
-                let chi1 = local_chi(pos, tris, &alive, c, patch_r);
-                // χ = 2 − 2g, so a genus drop of one raises χ by two. A dropped fragment may
-                // reach outside the local patch, so then the whole mesh is counted.
-                let dgenus = if dropped_frags > 0 {
-                    genus_fast(pos, tris, &alive) - rep.genus_after
-                } else {
-                    (chi0 - chi1) / 2
-                };
+                let chi1 = local_chi(pos, tris, &alive, &grid, c, patch_r);
+                let dgenus = (chi0 - chi1) / 2;
                 let g = rep.genus_after + dgenus;
-                let share = measured_share(pos, tris, &before_alive, &alive, c, r);
+                let share = measured_share(&cut.removed, tris, pos, &mut near);
                 // Share of the cut's own seam (the boundary loops the caps close) that lies on
                 // measured surface. A real bore's mouth is measured right up to the seam; an
                 // invented tunnel mouth is completed surface, so this is the sharper
                 // discriminator; it is reported for tuning.
                 let (mut ln, mut lm) = (0usize, 0usize);
-                for l in &loops {
+                for l in &cut.loops {
                     for &v in l {
                         ln += 1;
                         if !measured.is_empty() {
-                            let mut near = false;
-                            mg.for_each_within(measured, pos[v as usize], cfg.measured_mm, |_, _| near = true);
-                            if near {
+                            if near.at(pos[v as usize], v) {
                                 lm += 1;
                             }
                         }
@@ -676,51 +1020,92 @@ pub fn reduce_genus(
                         c.z,
                         rep.genus_after,
                         chi1 - chi0,
-                        loops.len()
+                        cut.loops.len()
                     );
                 }
                 let mut why = String::new();
-                let ok = if dgenus >= 0 {
+                let mut ok = true;
+                if dgenus >= 0 {
                     rep.refused_genus += 1;
                     why = format!("genus change {dgenus}");
-                    false
+                    ok = false;
                 } else if share > cfg.max_measured_share {
                     rep.refused_share += 1;
                     why = format!("measured share {share:.2} > {:.2}", cfg.max_measured_share);
-                    false
-                } else {
-                    let (cp, ct) = compact(pos, tris, &alive);
-                    let t = topo::analyze(&cp, &ct);
-                    let good = t.watertight && t.manifold && t.components.len() == 1;
-                    if !good {
-                        rep.refused_topology += 1;
-                        let sizes: Vec<usize> = t.components.iter().map(|c| c.triangles).collect();
-                        why = format!("topology: watertight {} manifold {} components {:?}", t.watertight, t.manifold, sizes);
+                    ok = false;
+                } else if {
+                    let affected: HashSet<u32> = cut.loops.iter().flatten().copied().collect();
+                    let caps: Vec<u32> = (caps_start..tris.len()).map(|t| t as u32).collect();
+                    caps_hit_surface(pos, tris, &alive, &grid, &caps, &affected, c, r + 3.0 + max_edge)
+                } {
+                    rep.refused_topology += 1;
+                    why = "the cap passes through the surface".into();
+                    ok = false;
+                }
+                let mut dropped: Vec<u32> = Vec::new();
+                if ok {
+                    match drop_small_components(pos, tris, &mut alive, cfg.max_fragment_triangles) {
+                        None => {
+                            rep.refused_component += 1;
+                            why = format!("the cut separated a component larger than {} triangles", cfg.max_fragment_triangles);
+                            ok = false;
+                        }
+                        Some(d) => {
+                            dropped = d;
+                        }
                     }
-                    good
-                };
-                if debug && !why.is_empty() {
-                    eprintln!("  refused: {why}");
+                }
+                if ok {
+                    let affected: HashSet<u32> = cut.loops.iter().flatten().copied().collect();
+                    if !local_manifold(pos, tris, &alive, &grid, c, r + 4.0 + max_edge, &affected) {
+                        rep.refused_topology += 1;
+                        why = "topology: a cap vertex is not a single closed fan".into();
+                        ok = false;
+                    }
+                }
+                if ok {
+                    let dg = if !dropped.is_empty() { genus_fast(pos, tris, &alive) - rep.genus_after } else { dgenus };
+                    if dg >= 0 {
+                        rep.refused_genus += 1;
+                        why = format!("genus change {dg} after dropping fragments");
+                        ok = false;
+                    }
                 }
                 if ok {
                     rep.genus_after = g;
                     rep.kept += 1;
-                    rep.dropped_fragments += dropped_frags;
-                    rep.capped_loops += capped;
+                    rep.dropped_fragments += dropped.len();
+                    rep.capped_loops += cut.caps;
                     rep.kept_measured_share = share;
-                    rep.removed_triangles += (0..before_tris).filter(|&t| before_alive[t] && !alive[t]).count();
+                    rep.removed_triangles += cut.removed.len() + dropped.len();
                     rep.cuts.push((c, r));
                     kept_centres.push(c);
                     break;
                 }
-                tris.truncate(before_tris);
-                pos.truncate(before_pos);
-                alive = before_alive;
+                if debug && !why.is_empty() {
+                    eprintln!("  refused: {why}");
+                }
+                // Undo: the cap triangles stay in the array but dead (ids are never reused); the
+                // removed and dropped triangles become alive again.
+                for t in caps_start..tris.len() {
+                    alive[t] = false;
+                }
+                // Revive what the cut removed and what the fragment filter dropped, but never a
+                // cap triangle this cut added: those did not exist before it (reviving one made
+                // it a live, orphaned cap far from the cut and broke the next cuts).
+                for &t in cut.removed.iter().chain(dropped.iter()) {
+                    if (t as usize) < caps_start {
+                        alive[t as usize] = true;
+                    }
+                }
             }
         }
     }
 
-    if rep.kept > 0 {
+    // Refused attempts leave their cap triangles in the array but dead (`cut_and_cap` never
+    // truncates, so ids stay unique); drop them, and any vertex they alone referenced, only when
+    // something is dead. With no dead triangle the input mesh is returned untouched.
+    if alive.iter().any(|a| !*a) {
         let (p2, t2) = compact(pos, tris, &alive);
         *pos = p2;
         *tris = t2;
@@ -729,9 +1114,33 @@ pub fn reduce_genus(
     rep
 }
 
+/// Compact copy of the alive triangles, dropping unreferenced vertices.
+fn compact(pos: &[Vec3], tris: &[[u32; 3]], alive: &[bool]) -> (Vec<Vec3>, Vec<[u32; 3]>) {
+    let mut remap = vec![u32::MAX; pos.len()];
+    let mut out_pos = Vec::new();
+    let mut out_tris = Vec::new();
+    for (t, tri) in tris.iter().enumerate() {
+        if !alive[t] {
+            continue;
+        }
+        let mut nt = [0u32; 3];
+        for k in 0..3 {
+            let v = tri[k] as usize;
+            if remap[v] == u32::MAX {
+                remap[v] = out_pos.len() as u32;
+                out_pos.push(pos[v]);
+            }
+            nt[k] = remap[v];
+        }
+        out_tris.push(nt);
+    }
+    (out_pos, out_tris)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::solid::topo;
 
     /// A torus (handle radius `r`, ring radius `big`) in the XY plane, outward winding.
     fn torus(big: f32, r: f32, nu: usize, nv: usize) -> (Vec<Vec3>, Vec<[u32; 3]>) {
@@ -786,6 +1195,7 @@ mod tests {
         assert!(rep.handle_seeds > 0, "the detector found no handle: {rep:?}");
         assert!(rep.kept >= 1, "no cut was kept: {rep:?}");
         assert_eq!(t.genus_total(), 0, "{t:?}");
+        assert_eq!(rep.genus_after, t.genus_total(), "the incremental genus disagrees with the mesh: {rep:?}");
         assert!(t.watertight && t.manifold, "{t:?}");
         assert_eq!(t.components.len(), 1);
     }
@@ -814,6 +1224,15 @@ mod tests {
         assert!(rep.attempts > 0, "no cut was tried: {rep:?}");
         assert_eq!(rep.kept, 0, "a measured handle was cut: {rep:?}");
         assert_eq!(t.genus_total(), 1, "{t:?}");
+        // The refusal is the measured-share guard, not a lucky threshold: the synthetic through-
+        // hole scenes are fully measured (share 1.0 on every removed vertex), so any guard below
+        // 1 keeps them open. Prove the same ring is refused well above the 0.30 default as well.
+        let (mut pos3, mut tris3) = torus(2.5, 0.6, 80, 24);
+        let measured3 = pos3.clone();
+        let cfg3 = SurgeryConfig { max_measured_share: 0.6, ..cfg.clone() };
+        let rep3 = reduce_genus(&mut pos3, &mut tris3, &measured3, &[], 0.0, 0.0, &cfg3);
+        assert_eq!(rep3.kept, 0, "a measured handle was cut at a 0.6 guard: {rep3:?}");
+        assert_eq!(topology(&pos3, &tris3).genus_total(), 1);
         // Lifting only the measured-share guard on the same ring lets the same cut through, so
         // the refusal above is that guard and not a missing handle or a cut that fails on its
         // own (the empty-measured case is `a_small_handle_is_cut_and_capped`).
@@ -866,7 +1285,7 @@ mod tests {
     }
 
     #[test]
-    fn clusters_most_likely_to_be_innocent_are_tried_first() {
+    fn cluster_ranking_tries_the_unmeasured_ring_first() {
         // Two handles in one mesh: one ring's every vertex is measured surface, the other ring
         // lies in empty space. With a budget for one attempt only, that attempt must be on the
         // unmeasured ring: the ranking is what keeps a real-opening cluster (or a hopeless boss
@@ -918,6 +1337,90 @@ mod tests {
         assert_eq!(rep.kept, 0, "{rep:?}");
         assert_eq!(topology(&pos, &tris).genus_total(), 1);
     }
+
+    #[test]
+    fn a_cut_whose_boundary_loop_is_too_long_is_refused() {
+        // `dp_triangulate` is O(n^3) time and O(n^2) memory (about 44 B per cell); the hole filler
+        // only runs it on loops of up to DP_MAX_EDGES edges and subdivides longer ones. A ball cut
+        // through fine geometry can leave a far longer loop, and 120 attempts x 4 radii of those
+        // would hang or exhaust memory. Such a cut must be refused. Same geometry at two pitches:
+        // at 0.2 mm the loop is a few dozen edges and caps, at 0.05 mm it is over the limit.
+        fn sheet(n: usize, h: f32) -> (Vec<Vec3>, Vec<[u32; 3]>) {
+            let mut pos = Vec::with_capacity((n + 1) * (n + 1));
+            for i in 0..=n {
+                for j in 0..=n {
+                    pos.push(Vec3::new(i as f32 * h, j as f32 * h, 0.0));
+                }
+            }
+            let idx = |i: usize, j: usize| (i * (n + 1) + j) as u32;
+            let mut tris = Vec::with_capacity(n * n * 2);
+            for i in 0..n {
+                for j in 0..n {
+                    let (a, b, c, d) = (idx(i, j), idx(i + 1, j), idx(i + 1, j + 1), idx(i, j + 1));
+                    tris.push([a, b, c]);
+                    tris.push([a, c, d]);
+                }
+            }
+            (pos, tris)
+        }
+        let run = |n: usize, h: f32| {
+            let (pos, mut tris) = sheet(n, h);
+            let mut alive = vec![true; tris.len()];
+            let mut grid = TriGrid::new(&pos, &tris, &alive, 4.0);
+            let mut edges = EdgeIndex::new(&tris);
+            let c = Vec3::new(n as f32 * h * 0.5, n as f32 * h * 0.5, 0.0);
+            cut_and_cap(&pos, &mut tris, &mut alive, &mut grid, &mut edges, c, 2.0)
+        };
+        assert!(run(100, 0.2).is_some(), "the coarse cut's loop should be capped");
+        assert!(run(400, 0.05).is_none(), "a loop over DP_MAX_EDGES must be refused");
+    }
+
+    #[test]
+    fn a_cut_just_above_the_default_measured_share_is_refused() {
+        // The 0.30 default sits between the invented tunnels of the real shell (0.12-0.25) and
+        // the one-sided through-hole cut (0.34). A test that sets 0.30 explicitly would stay green
+        // if the default went back to 0.35, so this uses the default and a cut whose removed
+        // surface is 30-35 % measured: the default refuses it, 0.35 keeps it.
+        let torus_cut = |share: Option<f32>| SurgeryConfig {
+            patch_radius_mm: 5.5,
+            wide_patch_radius_mm: 0.0,
+            stride: 10,
+            cut_radii_mm: vec![3.5],
+            measured_mm: 0.02,
+            max_attempts: 40,
+            target_genus: 0,
+            rounds: 1,
+            max_measured_share: share.unwrap_or(SurgeryConfig::default().max_measured_share),
+            ..SurgeryConfig::default()
+        };
+        // Measured samples on 32 % of the vertices, exactly (measured_mm is far below the 0.16 mm
+        // vertex spacing, so only a selected vertex counts).
+        let measured_of = |pos: &[Vec3]| -> Vec<Vec3> {
+            pos.iter()
+                .enumerate()
+                .filter(|(i, _)| {
+                    let h = (*i as u64).wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                    (h >> 33) % 100 < 32
+                })
+                .map(|(_, p)| *p)
+                .collect()
+        };
+        let (mut pos, mut tris) = torus(2.5, 0.6, 160, 48);
+        let measured = measured_of(&pos);
+        let rep = reduce_genus(&mut pos, &mut tris, &measured, &[], 0.0, 0.0, &torus_cut(None));
+        assert_eq!(rep.kept, 0, "the default guard kept a ~32 % measured cut: {rep:?}");
+        assert!(rep.refused_share > 0, "the cut never reached the share guard: {rep:?}");
+        assert_eq!(topology(&pos, &tris).genus_total(), 1);
+        let (mut pos2, mut tris2) = torus(2.5, 0.6, 160, 48);
+        let measured2 = measured_of(&pos2);
+        let rep2 = reduce_genus(&mut pos2, &mut tris2, &measured2, &[], 0.0, 0.0, &torus_cut(Some(0.35)));
+        assert!(rep2.kept >= 1, "the 0.35 guard refused the same cut: {rep2:?}");
+        assert!(
+            rep2.kept_measured_share > SurgeryConfig::default().max_measured_share && rep2.kept_measured_share < 0.35,
+            "the kept cut's share {} is not between the default and 0.35: {rep2:?}",
+            rep2.kept_measured_share
+        );
+    }
 }
 
 #[cfg(test)]
@@ -954,15 +1457,16 @@ mod fragment_tests {
         let (pos, tris) = two_components();
         // The 4-triangle piece is bigger than the limit: refused, not silently dropped.
         let mut alive = vec![true; tris.len()];
-        assert_eq!(drop_small_components(&pos, &tris, &mut alive, 2), None);
+        assert!(drop_small_components(&pos, &tris, &mut alive, 2).is_none());
         // Allowed: the small piece is dropped, the octahedron stays.
         let mut alive = vec![true; tris.len()];
-        assert_eq!(drop_small_components(&pos, &tris, &mut alive, 5), Some(4));
+        let dropped = drop_small_components(&pos, &tris, &mut alive, 5).expect("dropped");
+        assert_eq!(dropped.len(), 4);
         assert!(alive[..4].iter().all(|a| !*a), "the tetrahedron should be gone");
         assert!(alive[4..].iter().all(|a| *a), "the octahedron should stay");
         // One component: nothing to drop.
         let (p1, t1) = octa(0.0);
         let mut a1 = vec![true; t1.len()];
-        assert_eq!(drop_small_components(&p1, &t1, &mut a1, 5), Some(0));
+        assert_eq!(drop_small_components(&p1, &t1, &mut a1, 5).expect("ok").len(), 0);
     }
 }

@@ -428,17 +428,16 @@ pub fn mesh_prepared(cloud: &PointCloud, detail: f32) -> Mesh {
     mesh
 }
 
-/// `SCANCRAFT_SOLID_SURGERY` switches the surgery on only for the value `"1"` (the documented
-/// form); unset, `"0"`, empty or anything else leaves it off.
+/// `SCANCRAFT_SOLID_SURGERY` follows the app: the surgery runs unless the value is `"0"`.
 fn env_surgery_on(value: Option<&str>) -> bool {
-    value == Some("1")
+    value != Some("0")
 }
 
 /// Make Solid with the default settings (`SolidJob::from_settings`, `make_solid`, `solid_points`).
 pub fn make_solid(placed: &[Placed]) -> Result<Solid, String> {
-    // `SCANCRAFT_SOLID_SURGERY=1` runs Make Solid's handle surgery with its defaults, for the
-    // evaluation that checks the synthetic openings stay open with the surgery on (the app's
-    // default is off). Off when unset: every existing measurement is unchanged.
+    // Like the app, run the handle surgery by default (`Settings::solid_close_tunnels` is on since
+    // 2026-12-03), so every evaluation measures what a user gets. `SCANCRAFT_SOLID_SURGERY=0`
+    // turns it off for the on/off comparison.
     let surgery = env_surgery_on(std::env::var("SCANCRAFT_SOLID_SURGERY").ok().as_deref())
         .then(Default::default);
     let config = SolidConfig { cell_mm: defaults::SOLID_CELL_MM, detect: Some(Default::default()), surgery, ..Default::default() };
@@ -491,10 +490,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_surgery_switch_is_on_only_for_the_documented_value() {
-        assert!(env_surgery_on(Some("1")));
-        for off in [None, Some(""), Some("0"), Some("true"), Some(" 1")] {
-            assert!(!env_surgery_on(off), "{off:?} switched the surgery on");
+    fn the_surgery_switch_follows_the_app_and_only_an_explicit_zero_turns_it_off() {
+        // The app runs the surgery by default, so the evaluation does too; `0` is the documented
+        // opt-out for the on/off comparison.
+        for on in [None, Some(""), Some("1"), Some("true")] {
+            assert!(env_surgery_on(on), "{on:?} switched the surgery off");
         }
+        assert!(!env_surgery_on(Some("0")));
     }
 }

@@ -186,7 +186,7 @@ fn segment_hits_triangle(p: DVec3, q: DVec3, a: DVec3, b: DVec3, c: DVec3) -> bo
     t > 1e-9 && t < 1.0 - 1e-9
 }
 
-fn triangles_intersect(t1: [DVec3; 3], t2: [DVec3; 3]) -> bool {
+pub(crate) fn triangles_intersect(t1: [DVec3; 3], t2: [DVec3; 3]) -> bool {
     for k in 0..3 {
         if segment_hits_triangle(t1[k], t1[(k + 1) % 3], t2[0], t2[1], t2[2])
             || segment_hits_triangle(t2[k], t2[(k + 1) % 3], t1[0], t1[1], t1[2])

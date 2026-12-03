@@ -757,9 +757,18 @@ point; later merges raised it, see the latest report's test counts).
      needs synthetic bore-wall points plus a guard against turning one-sided data gaps into
      tunnels, or a per-pair fill decision;
    - genus 10 is mostly made by the solve from the raw data (8 with `HOLES=0`). The handle
-     surgery ("Close tunnels", app option) reaches **genus 3**, but stays off by default: 32-38 s,
-     every attempt scans the whole mesh, caps are centroid fans that can fold on a concave loop,
-     and the measured-share rule is tuned on these three scans (two refusals look too strict);
+     surgery ("Close tunnels", app option) is **on by default** since 2026-12-03: attempts are
+     local (5-7 s on these three scans, was 32-38 s), caps are the hole filler's Liepa
+     triangulation checked against the surface instead of a fan, and a cut is kept only when the
+     removed surface is at most 30 % measured (the real
+     invented tunnels are 0.12-0.25, a one-sided through-hole 0.34). On the real shell it reaches
+     **genus 4**. Limits: the guard is calibrated on these scans and the synthetic one-sided
+     scenes, so a hole seen from one side only on a very different part could still be closed;
+     one synthetic join scene (`cut_join_shell`) gets a worse distance metric (0.40 -> 1.61 mm
+     at the 99th percentile) although its genus improves; a loop over 200 edges (a very small
+     solve cell) refuses the cut; a cap can still fold on a ragged non-planar loop (or the two
+     mouths' caps cross), which the finish stage's relaxer removes (0 after repair) — refusing
+     such cuts would lose four of the five tunnels;
    - five handles remain with the surgery on; three are visible only at patch radii 8-12 mm.
 3. **Choosing holes to fill / keep open** ([hole-select](reports/2026-12-02-hole-select.md)).
    Fill Holes has a hole picker (card list, viewport outlines, size labels) and Make Solid has
