@@ -2,8 +2,9 @@
 
 Branch `agent/j-20261202-225244-959c` from `agent/integ-1203` (`018e9e0`). Scope:
 `crates/scancraft-align` (scoring and the new check), `crates/scancraft-synth` (diagnostic
-example and two held-out scenes), this report. No app change: the app shows whatever the library
-ranks first and its ambiguity flag.
+example and two held-out scenes), this report. No app behaviour change: the app shows whatever
+the library ranks first and its ambiguity flag. (One app test fixture initialises the new public
+`Candidate::outline` field.)
 
 ## 1. What changed
 
@@ -60,8 +61,10 @@ the coarse check is undecided; an alignment takes 1.7–6.4 s on the scenes belo
 
 ## 2. The nine alignments
 
-`agent_sweep align` (the experiment of the ai-tools report), before = the base commit as reported
-there; after = this branch. Rotation / RMS displacement against the truth.
+`agent_sweep align` (the experiment of the ai-tools report). The before values are the ones
+published there; on base `018e9e0` the old default is the top-scoring non-Poor candidate, which
+`align_probe` reproduces (e.g. `box_edges` 180.00° / 64.95 mm), so they are also this branch's
+starting point. After = this branch. Rotation / RMS displacement against the truth.
 
 | Scene | pass | before | after | result |
 | --- | --- | --- | --- | --- |
@@ -128,9 +131,9 @@ order as on the tuned scenes.
 
 `tools/testdata/fetch.sh --dest $HOME/testdata` (published `revo-shell-v1`), then
 `cargo test --release -p scancraft-align --test real_data -- --ignored --test-threads=1` and
-`--test real_data_trim`; numbers below (§5). The check runs on real shell pairs only if some
-candidate is a 1–6 mm wall over 30 % of the pass; on the real scans the inside/outside pairs are
-2.5–3 mm walls, so it does run and must leave their (correct) placements alone.
+`--test real_data_trim`; numbers below (§5). The check runs on a real shell pair only if some
+candidate is a 1–6 mm wall over 30 % of the pass; where it does run it must leave the correct
+placements alone. All real placements and the real Make Solid output are unchanged (§5).
 
 ## 5. Verification
 
@@ -154,7 +157,7 @@ candidate is a 1–6 mm wall over 30 % of the pass; on the real scans the inside
   (68 s); the real Make Solid output (`real_solid.txt`) is textually identical to the base
   (genus 10, wall median 3.018 mm, same placements). The real S3->S1 case-3c pair is
   0.089° / 0.647 mm from the built-in truth, as before.
-- Timings: `agent_sweep align` takes 1.5–5.1 s per pass on the scenes above (the base report's
+- Timings: `agent_sweep align` takes 1.7–6.4 s per pass on the scenes above (the base report's
   range was 3–9 s). The outline check itself is 2.6 ms mean / 6 ms max per candidate on the
   synthetic passes, about 0.1 s per alignment. On the real case-3c pair (`align_consistency
   --pair 3c S3 S1`) `align_robust` takes 12.4 s and the pose is 0.089° / 0.647 mm from the
