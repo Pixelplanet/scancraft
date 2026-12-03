@@ -40,8 +40,8 @@ env_logger.workspace = true
 windows-sys = { version = "0.61", features = ["Win32_System_Console", "Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
 raw-window-handle = "0.6"
 
-# The exe's icon and version resource (`build.rs`); only built on Windows hosts.
-[target.'cfg(windows)'.build-dependencies]
+# The exe's icon and version resource (`build.rs`); used only when the target is Windows.
+[build-dependencies]
 winresource = "0.1"
 
 [dev-dependencies]

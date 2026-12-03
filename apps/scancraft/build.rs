@@ -4,7 +4,7 @@
 //!
 //! On Windows it also embeds the program icon (`packaging/icons/scancraft.ico`, shown by Explorer,
 //! shortcuts and the taskbar) and the version information as a resource (`winresource`, a build
-//! dependency only on Windows hosts; other hosts build without it).
+//! dependency only for Windows targets).
 
 use std::process::Command;
 
@@ -39,9 +39,10 @@ fn main() {
     windows_resource();
 }
 
-/// The exe's icon and version information. Only when building on Windows for Windows; a missing
-/// resource compiler warns and builds without the icon instead of failing the build.
-#[cfg(windows)]
+/// The exe's icon and version information. Decided by the target, not the host, so a Windows exe
+/// cross-compiled on Linux (`packaging/cross/build_windows.sh`) gets its resource too; `winresource`
+/// then calls `windres` (or `llvm-rc`/`rc.exe`). A missing resource compiler warns and builds
+/// without the icon instead of failing the build.
 fn windows_resource() {
     const ICON: &str = "../../packaging/icons/scancraft.ico";
     println!("cargo:rerun-if-changed={ICON}");
@@ -58,6 +59,3 @@ fn windows_resource() {
         println!("cargo:warning=scancraft.exe is built without its icon: {e}");
     }
 }
-
-#[cfg(not(windows))]
-fn windows_resource() {}
