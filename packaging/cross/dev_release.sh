@@ -84,8 +84,24 @@ tarball="$OUT/scancraft-$version-linux-x64.tar.gz"
 # published under this commit's name and checksum.
 rm -f "$zip" "$setup" "$tarball" "$OUT/SHA256SUMS" "$OUT/pe-checks.txt"
 
+# The Linux tarball needs nothing from the Windows build, and a cold Windows build spends its first
+# 6-8 minutes downloading the Windows SDK/CRT (network-bound, the CPUs idle), so the native Linux
+# build runs beside it (docs/reports/2026-12-04-cross-build-wine.md). Both cargo runs share
+# $TARGET_DIR; when the SDK is cached cargo's own build-directory lock makes the second wait, so a
+# warm run takes as long as before. Its output goes to $OUT/linux-build.log and is printed after.
+linux_log="$OUT/linux-build.log"
+(step "linux tarball" "$here/build_linux_tarball.sh") > "$linux_log" 2>&1 &
+linux_pid=$!
+trap 'kill "$linux_pid" 2>/dev/null || true; pkill -P "$linux_pid" 2>/dev/null || true' EXIT
 step "windows build" "$here/build_windows.sh"
-step "linux tarball" "$here/build_linux_tarball.sh"
+echo "== waiting for the linux tarball (started beside the windows build)"
+if ! wait "$linux_pid"; then
+    echo "linux tarball build failed; its output:" >&2
+    cat "$linux_log" >&2
+    exit 1
+fi
+echo "-- linux tarball build output ($linux_log)"
+cat "$linux_log"
 
 for f in "$zip" "$setup" "$tarball"; do
     [ -f "$f" ] || { echo "missing $f; the release needs all three files" >&2; exit 1; }
