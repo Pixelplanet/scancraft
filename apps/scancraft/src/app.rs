@@ -6805,6 +6805,29 @@ mod tests {
     }
 
     #[test]
+    fn a_freshly_scanned_pass_never_shows_an_unexplained_status_dot() {
+        // The amber dot of a just-scanned pass is "not aligned yet", and the dot itself says so
+        // (the row's own tooltip does not reach it). The first pass is the reference, not amber.
+        let dir = temp_dir("fresh-dot");
+        let mut app = app();
+        app.prefs.work_root = Some(dir.join("work"));
+        simulator(&mut app, scancraft_driver::mock::MockMotion { period_ms: 40, ..Default::default() });
+        let first = capture_pass(&mut app, ScanConfig { color_texture: false, ..Default::default() }, 8);
+        let t = scancraft_ui::Tokens::get();
+        assert_eq!(pass_state(&app, first), AlignState::Reference);
+        assert_eq!(dot(&app, first), t.accent, "the first pass defines the frame");
+        assert!(!crate::ui_panels::align_dot_tip(pass_state(&app, first)).is_empty());
+        app.next_start = crate::project::PassStart::Moved;
+        let second = capture_pass(&mut app, ScanConfig { color_texture: false, ..Default::default() }, 8);
+        let state = pass_state(&app, second);
+        assert_eq!(state, AlignState::Unaligned, "a pass scanned after the object moved needs aligning");
+        assert_eq!(dot(&app, second), t.warning, "amber");
+        assert_eq!(crate::ui_panels::align_dot_tip(state), "Not aligned yet: Align Pass or Align All places it", "the dot names its reason");
+        release(&mut app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn discarding_a_frame_drops_the_cached_object_labels_made_before_it() {
         // The labels describe the frames that were there when they were computed; the Object
         // row and "not sure" must not keep showing the old surface's choice.

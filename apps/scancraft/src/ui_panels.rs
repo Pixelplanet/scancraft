@@ -25,7 +25,7 @@ pub(crate) fn align_colour(state: AlignState, t: &Tokens) -> egui::Color32 {
 }
 
 /// What a pass's status dot means (hovering the dot).
-fn align_dot_tip(state: AlignState) -> &'static str {
+pub(crate) fn align_dot_tip(state: AlignState) -> &'static str {
     match state {
         AlignState::Reference => "This pass defines the project frame: it does not move",
         AlignState::Aligned { doubt: Some(_), .. } => "Aligned, but the placement is a guess: check it before Merge",
