@@ -118,15 +118,14 @@ build() {
     # Static C runtime like build_release.ps1: runs without a redistributable.
     export RUSTFLAGS="-C target-feature=+crt-static"
     cd "$repo"
-    local xwin_args=()
     if [ "$TRIPLE_TARGET" = msvc ]; then
         cargo_xwin
         export XWIN_CACHE_DIR="${XWIN_CACHE_DIR:-$CACHE/xwin}"
         # The licence was accepted by the caller (pick_target); xwin itself does not prompt in
         # this version, the XWIN_ACCEPT_LICENSE variable documents the decision for its tooling.
         export XWIN_ACCEPT_LICENSE=1
-        xwin_args=(--xwin-arch x86_64)
-        local cargo_cmd=("$CARGO_XWIN" build "${xwin_args[@]}")
+        # x86_64 only: the default (x86_64 aarch64) would download the SDK for both.
+        local cargo_cmd=("$CARGO_XWIN" build --xwin-arch x86_64)
     else
         export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc
         local cargo_cmd=(cargo build)

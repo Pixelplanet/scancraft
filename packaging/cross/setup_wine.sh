@@ -57,7 +57,8 @@ install_via_apt() { # the repository way: needs root and a working i386 multiarc
     sudo apt-get update -qq
     sudo apt-get install -y --no-install-recommends "winehq-stable=$WINE_VERSION"
     WINE_BIN="$(command -v wine)"
-    WINE_ROOT="$(dirname "$(dirname "$WINE_BIN")")"
+    # Only where the prefix lives; the system Wine's own files stay in /opt/wine-stable.
+    WINE_ROOT="$CACHE/wine-system"
 }
 
 WINE_BIN=""
