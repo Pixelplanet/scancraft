@@ -130,6 +130,9 @@ Synthetic openings with the surgery on: `SCANCRAFT_SOLID_SURGERY=1 tools/eval/ru
   same candidates are attempted (none skipped); its small plate's cut ball swallows the whole top
   face, whose loop no fold-free cap can close, so the surgery refuses that degenerate cut instead
   of folding a fan through the plate.
+- The through-hole regression is covered by the evaluation, not a unit test: `synth_eval --one
+  $SCANCRAFT_SYNTH_DATA/perforated_grille_same_side` with `SCANCRAFT_SOLID_SURGERY=1` shows
+  genus 139 (the same as off) at the 0.30 guard and 138 at 0.35.
 - Workspace run: see result.md.
 
 ## 7. Open / not verified
