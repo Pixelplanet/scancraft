@@ -68,7 +68,7 @@ fallback is entered only when the coarse check cannot decide; it applies the wal
 score filters first and then rasterises the best and every surviving candidate in parallel
 (3.5–6.1 ms total for 3–8 rasters on the scenes below; it is not entered at all on the real
 case-3c pair). Its raster is capped at 8 M cells (`OutlineConfig::max_cells`) so a large part
-cannot allocate hundreds of MB per call. An alignment takes 1.7–6.4 s on the scenes below.
+cannot allocate hundreds of MB per call. An alignment takes 1.0–6.4 s on the scenes below.
 
 ## 2. The nine alignments
 
@@ -175,8 +175,10 @@ placements alone. All real placements and the real Make Solid output are unchang
   none is flagged ambiguous.
 - `cargo test --release -p scancraft-align -p scancraft-synth`: **123 passed, 0 failed, 10
   ignored**.
-- `cargo test --release --workspace -j2`: **949 passed, 0 failed, 23 ignored**. (`-j6` was
-  OOM-killed while linking the pre-existing heavy `train_splat` example, not by this change.)
+- `cargo test --release --workspace -j4` (with `CARGO_TARGET_DIR=$HOME/target`, the cached
+  target folder): **951 passed, 0 failed, 24 ignored** over 56 test binaries. The ignored ones
+  include the new `align_two_face` test and the `#[ignore]` real-data tests, which are run
+  separately below.
 - `synth_align_consistency` on the `align_` scenes plus its built-in rim pair: **3 of 3 verdicts
   ok**, numbers identical to the base (`align_no_overlap` rejected, `align_rim_trimmed` rejected
   with its 180° rival, `shell_rim_pair` placed by the reverse ICP).
@@ -185,11 +187,16 @@ placements alone. All real placements and the real Make Solid output are unchang
   `compare.py` reports **0 differences outside the two new held-out scenes** (302 of 4724 numbers
   differ, all `heldout_faces_*` rows). That covers `synth_eval`, `synth_plane_cut`,
   `synth_isolation`, `synth_align_consistency`, Make Solid on the three real scans and the four
-  `real_data` + one `real_data_trim` tests, so nothing measured regressed.
-- Real scans: `real_data` **4 passed, 0 failed** (340 s) and `real_data_trim` **1 passed**
-  (68 s); the real Make Solid output (`real_solid.txt`) is textually identical to the base
-  (genus 10, wall median 3.018 mm, same placements). The real S3->S1 case-3c pair is
-  0.089° / 0.647 mm from the built-in truth, as before.
+  `real_data` + one `real_data_trim` tests, so nothing measured regressed. That run predates the
+  review fixes (the two same-side scenes did not exist yet); those commits change the rival rule
+  (no measured flag differs, §5), the fine fallback's internals (same shared-area numbers) and
+  docs, and add two catalogue scenes that a future `--full` run will show as new rows.
+- Real scans, re-run after the review fixes: `real_data` **4 passed, 0 failed** (310.8 s) and
+  `real_data_trim` **1 passed** (64.5 s). In the pre-fix full eval the real Make Solid output
+  (`real_solid.txt`) was textually identical to the base (genus 10, wall median 3.018 mm, same
+  placements); the review-fix commits do not touch the mesher or the real placements, and the
+  real tests pass. The real S3->S1 case-3c pair is 0.089° / 0.647 mm from the built-in truth,
+  as before.
 - Re-run of all nine alignments of §2 and the two held-out scenes after the review fixes
   (`agent_sweep align`, this code): the same 6 of 9 right with the same poses and the same
   ambiguity flags as in §2 (the tightened rival rule changes none of them; `perforated_grille`
@@ -243,8 +250,10 @@ and where each is addressed:
 1. **medium — `ruled_out` cleared the ambiguity flag on a tiny margin** (1.5× + 1 mm², below the
    check's own 3 mm² "disagree" and far below the promotion's 8 mm²). *Fixed:* `openings_rule_out`
    now demands the promotion margin (≥ 20 % and 8 mm² more unmatched area) and ≥ 500 shared cells
-   on both outlines; unit test `a_rival_is_only_ruled_out_by_the_promotion_margin`. No measured
-   flag changed (the flags are listed in §2 and §5).
+   on both outlines; unit test `a_rival_is_only_ruled_out_by_the_promotion_margin`. The best's
+   own verdict is deliberately not required to be Agrees: a right placement can carry a scan's
+   one-sided gaps (the true `perforated_grille` pose has 14.06 mm² unmatched), and the margin is
+   the evidence. No measured flag changed (the flags are listed in §2 and §5).
 2. **medium — the false-positive guard was not exercised by the stated controls** (the two
    `flat_two_pass_*` plates have no through-openings and short-circuit on `best_mm2 < 6`).
    *Fixed:* two same-side overlapping perforated scenes (above) where the right placement leaves
@@ -258,9 +267,10 @@ and where each is addressed:
    boundary, partial overlap). The held-out scenes and the nine alignments were re-run after the
    fixes (same numbers).
 4. **low — `better_shared_openings` serial and potentially expensive.** *Fixed (partly as
-   suggested):* the cheap wall/verdict/score filters were and are applied before any rasterising;
-   the best and every surviving candidate are now rasterised in parallel; the fine raster is
-   capped at 8 M cells (`OutlineConfig::max_cells`). Measured: 3.5–6.1 ms per call, and the
+   suggested):* the cheap wall/verdict/score filters were and are applied before any rasterising
+   (so the fallback rasterised only the best plus the candidates past the filters, not every
+   candidate); the best and every surviving candidate are now rasterised in parallel; the fine
+   raster is capped at 8 M cells (`OutlineConfig::max_cells`). Measured: 3.5–6.1 ms per call, and the
    fallback is not entered on the real case-3c pair, so its timing is unchanged (numbers in §5).
    The report no longer says "once per candidate pair".
 5. **low — documentation contradicted the code.** *Fixed:* the `outline` module doc and §1.2 no
