@@ -352,6 +352,21 @@ fn better_through_wall(candidates: &[Candidate]) -> Option<usize> {
         .map(|(i, _)| i)
 }
 
+/// Whether the through-opening comparison rules `rival` out as a competitor of `best`: the best
+/// placement keeps its through-openings agreeing (at least one counterpart) and the rival leaves
+/// markedly more opening area unmatched. The margin is the same one [`better_through_wall`]
+/// demands before it promotes a placement (20 % and 8 mm²): a smaller one would clear the
+/// ambiguity flag on a difference of a few mm² that a scan's own one-sided gaps (an uncovered
+/// patch, a shadow round a sticker) can produce on their own, and both outlines must cover
+/// enough shared area to be judged at all.
+fn openings_rule_out(best: &OutlineMatch, rival: &OutlineMatch) -> bool {
+    best.comparable >= 500
+        && best.matched >= 1
+        && rival.comparable >= 500
+        && rival.unmatched_mm2 >= best.unmatched_mm2 * 1.2 + 1.0
+        && rival.unmatched_mm2 >= best.unmatched_mm2 + 8.0
+}
+
 /// Second through-wall signal, for bores too small for the coarse closing: a placement that puts
 /// the passes on either side of a perforated wall shows compact openings *both* passes leave empty
 /// (a hole seen from both faces), while a fold of one measured face onto the other does not. Only
@@ -362,22 +377,39 @@ fn better_shared_openings(candidates: &[Candidate], source: &[Oriented], target:
     if best.alignment.quality.wall().is_some() {
         return None;
     }
-    // A finer raster than the default: a 2.5 mm bore survives a 1 mm closing, while sampling gaps
-    // and sticker shadows do not (compactness and fill filter them out).
-    let fine = OutlineConfig { cell_mm: 0.5, close_mm: 1.0, margin_mm: 2.0, min_opening_mm2: 1.2, min_fill: 0.6, min_dim_cells: 3, ..OutlineConfig::default() };
-    let best_shared = outline_match(source, target, &best.alignment.transform, &fine).shared_mm2;
-    candidates
+    // Cheap filters first: only a result that could be the wall (a plausible wall over enough of
+    // the pass, not Poor, not negligible in the score) is rasterised at all.
+    let plausible: Vec<usize> = candidates
         .iter()
         .enumerate()
         .skip(1)
         .filter(|(_, c)| c.alignment.quality.wall().is_some_and(|w| w.fraction >= 0.3) && c.verdict() != Verdict::Poor)
         .filter(|(_, c)| c.score() >= 0.05 * best.score().max(1e-6))
-        .filter_map(|(i, c)| {
-            let o = outline_match(source, target, &c.alignment.transform, &fine);
-            (o.comparable >= 300 && o.shared_mm2 >= best_shared + 3.0 && o.shared_mm2 >= 6.0).then_some((i, c, o.shared_mm2))
-        })
-        .max_by(|a, b| a.2.total_cmp(&b.2).then(b.1.score().total_cmp(&a.1.score())))
-        .map(|(i, _, _)| i)
+        .map(|(i, _)| i)
+        .collect();
+    if plausible.is_empty() {
+        return None;
+    }
+    // A finer raster than the default: a 2.5 mm bore survives a 1 mm closing, while sampling gaps
+    // and sticker shadows do not (compactness and fill filter them out). At 0.5 mm cells a large
+    // part needs several times the memory of the coarse call, so the fine raster is capped
+    // tighter; a pair that would exceed it is not judged by this signal.
+    let fine = OutlineConfig { cell_mm: 0.5, close_mm: 1.0, margin_mm: 2.0, min_opening_mm2: 1.2, min_fill: 0.6, min_dim_cells: 3, max_cells: 8_000_000, ..OutlineConfig::default() };
+    // The best and every plausible candidate are rasterised in parallel: one call each, and the
+    // coarse pass's `par_iter_mut` has already shown the cores are free here.
+    let measured: Vec<(usize, OutlineMatch)> = std::iter::once(0)
+        .chain(plausible.iter().copied())
+        .collect::<Vec<usize>>()
+        .par_iter()
+        .map(|&i| (i, outline_match(source, target, &candidates[i].alignment.transform, &fine)))
+        .collect();
+    let best_shared = measured.iter().find(|(i, _)| *i == 0).map(|(_, o)| o.shared_mm2)?;
+    measured
+        .into_iter()
+        .filter(|(i, _)| *i != 0)
+        .filter(|(_, o)| o.comparable >= 300 && o.shared_mm2 >= best_shared + 3.0 && o.shared_mm2 >= 6.0)
+        .max_by(|a, b| a.1.shared_mm2.total_cmp(&b.1.shared_mm2).then(candidates[b.0].score().total_cmp(&candidates[a.0].score())))
+        .map(|(i, _)| i)
 }
 
 /// [`align_global`] for every feature grid of `config` in both directions (in parallel), every
@@ -553,10 +585,11 @@ pub fn align_robust(source: &PassCloud, target: &PassCloud, config: &RobustConfi
     let within = |a: &Agreement| a.within(config.max_rotation_deg, config.max_offset_mm);
     let agreeing = candidates.iter().filter(|c| c.symmetry.is_none() && within(&agreement_with(c))).count();
     // The strongest rival: a distinct pose of a result that is not Poor. A placement that the
-    // through-opening check rules out (it moves holes and slots off the other face's) is no rival
-    // to a placement that keeps them agreeing: the fine detail decided it.
+    // through-opening check rules out (it demonstrably moves holes and slots off the other
+    // face's, by the same margin a promotion needs) is no rival to a placement that keeps them
+    // agreeing: the fine detail decided it.
     let ruled_out = |c: &Candidate| match (best.outline, c.outline) {
-        (Some(b), Some(o)) => b.matched >= 1 && o.unmatched_mm2 > b.unmatched_mm2 * 1.5 + 1.0,
+        (Some(b), Some(o)) => openings_rule_out(&b, &o),
         _ => false,
     };
     let ambiguity = if config.symmetry {
@@ -760,6 +793,85 @@ mod tests {
         none.outline = Some(OutlineMatch::NONE);
         let candidates = vec![fold, none];
         assert_eq!(better_through_wall(&candidates), None);
+    }
+
+    /// The ambiguity flag is only cleared for a rival that leaves clearly more opening area
+    /// unmatched - the promotion margin (20 % and 8 mm²), not a few mm² that one-sided scan gaps
+    /// produce on their own.
+    #[test]
+    fn a_rival_is_only_ruled_out_by_the_promotion_margin() {
+        let outline = |matched: usize, unmatched_mm2: f32| OutlineMatch {
+            comparable: 4000,
+            target_openings: 4,
+            source_openings: 4,
+            matched,
+            unmatched: 4 - matched.min(4),
+            unmatched_mm2,
+            shared_openings: 0,
+            shared_mm2: 0.0,
+            verdict: if unmatched_mm2 > 3.0 { crate::outline::OutlineVerdict::Disagrees } else { crate::outline::OutlineVerdict::Agrees },
+        };
+        let best = outline(3, 2.0);
+        // 5 and 9 mm² more than the best: within the one-sided-gap noise, the rival stays.
+        assert!(!openings_rule_out(&best, &outline(1, 5.0)));
+        assert!(!openings_rule_out(&best, &outline(1, 9.0)));
+        // The best matching nothing is no evidence that its openings agree.
+        let silent = outline(0, 0.0);
+        assert!(!openings_rule_out(&silent, &outline(0, 40.0)));
+        // The rival must have enough shared area itself.
+        let mut small = outline(1, 40.0);
+        small.comparable = 200;
+        assert!(!openings_rule_out(&best, &small));
+        // 8 mm² more (and >= 20 %) clears it.
+        assert!(openings_rule_out(&best, &outline(1, 10.0)));
+        // A big best needs the relative margin too: 100 -> 115 mm² is not enough, 125 is.
+        let big = outline(3, 100.0);
+        assert!(!openings_rule_out(&big, &outline(1, 115.0)));
+        assert!(openings_rule_out(&big, &outline(1, 125.0)));
+    }
+
+    /// A one-sided plate at z = 0 with a square through-opening over `hole`, on a 0.4 mm grid.
+    fn bore_plate(hole: Option<(f32, f32, f32, f32)>) -> Vec<Oriented> {
+        let mut v = Vec::new();
+        let mut x = -20.0f32;
+        while x <= 20.0 {
+            let mut y = -15.0f32;
+            while y <= 15.0 {
+                let in_hole = hole.is_some_and(|(x0, x1, y0, y1)| x > x0 && x < x1 && y > y0 && y < y1);
+                if !in_hole {
+                    v.push((Vec3::new(x, y, 0.0), Vec3::Z));
+                }
+                y += 0.4;
+            }
+            x += 0.4;
+        }
+        v
+    }
+
+    /// The fine fallback prefers a wall placement only when it shows clearly more shared opening
+    /// area (a bore both faces leave empty); a fold that moves the bore has none, and without a
+    /// through-opening nothing is promoted.
+    #[test]
+    fn a_wall_placement_with_shared_openings_is_preferred() {
+        // A 1.6 x 10 mm slot on the -x side: narrow enough for the fine closing to fill, so it
+        // is a shared opening when the two faces line up.
+        let plate = bore_plate(Some((-9.0, -1.0, -0.8, 0.8)));
+        // A half turn about z moves the slot to the +x side: a fold of one face onto the other,
+        // which leaves no shared opening.
+        let moves_the_bore = rigid(Quat::from_rotation_z(std::f32::consts::PI), Vec3::ZERO);
+        let mut best = candidate((2000, 0.05), (2000, 0.05));
+        best.alignment.transform = moves_the_bore;
+        let mut wall = candidate((2000, 0.01), (2000, 0.01));
+        wall.alignment.quality.shell = Some(crate::quality::Shell { pairs: 4000, fraction: 0.7, offset_mm: -2.5, iqr_mm: 0.2, piercing: 0.0 });
+        let mut fold = wall.clone();
+        fold.alignment.transform = moves_the_bore;
+        // The wall placement keeps the bore; the fold moves it, so it has no shared area.
+        assert_eq!(better_shared_openings(&[best.clone(), fold.clone(), wall.clone()], &plate, &plate), Some(2));
+        // The fold as the only wall candidate is not promoted.
+        assert_eq!(better_shared_openings(&[best.clone(), fold], &plate, &plate), None);
+        // Two plain sheets have no shared opening to go by.
+        let plain = bore_plate(None);
+        assert_eq!(better_shared_openings(&[best, wall], &plain, &plain), None);
     }
 
     /// The seeded reverse ICP only confirms when there is something to compare with, the rival

@@ -18,10 +18,12 @@
 //! signal. Working on component centroids makes the comparison insensitive to the one-cell rim
 //! shifts that sampling noise produces at every opening edge.
 //!
-//! The check only *demotes*: a placement whose openings demonstrably disagree with the other
-//! pass's is ranked below one that agrees or that the check cannot judge. It never promotes on
-//! its own, so a pair without through-openings (two plain sheets, a symmetric shell) keeps the
-//! library's ranking and its ambiguity flag. Millimetres.
+//! [`outline_match`] only *measures*. `align_robust` compares its results: it ranks a placement
+//! that pairs the passes as the two faces of the wall and keeps their openings agreeing above one
+//! that folds one measured face onto the other, and it stops counting a fold whose openings
+//! demonstrably disagree as an ambiguity rival. Both decisions need a clear margin (see
+//! `global::better_through_wall`), so a pair without through-openings (two plain sheets, a
+//! symmetric shell) keeps the library's ranking and its ambiguity flag. Millimetres.
 
 use glam::Vec3;
 
@@ -33,8 +35,10 @@ use crate::{Oriented, Transform};
 pub struct OutlineConfig {
     /// Raster cell, mm.
     pub cell_mm: f32,
-    /// Closing radius that turns a pass's covered cells into its filled footprint, mm: bores and
-    /// slots up to about twice this width count as inside the footprint, so they can be compared.
+    /// Closing radius that turns a pass's covered cells into its filled footprint, mm. A bore or
+    /// a slot up to about twice this width is closed up by the fill (its cells become part of the
+    /// footprint) and is then seen as an *opening* — an empty region inside the footprint — so it
+    /// can be compared. A larger opening stays a hole in the footprint itself and is not compared.
     pub close_mm: f32,
     /// The footprint is eroded by this much, mm: the outer silhouette and its sampling noise are
     /// not compared.
@@ -55,6 +59,9 @@ pub struct OutlineConfig {
     /// Unmatched openings of at least this total area (both sides, inside the shared footprint)
     /// make the openings disagree, mm².
     pub disagree_mm2: f32,
+    /// Largest raster the projection may build (width × height in cells); a pair whose bounding
+    /// box needs more is not judged rather than allocating hundreds of MB per pass.
+    pub max_cells: usize,
 }
 
 impl Default for OutlineConfig {
@@ -70,6 +77,7 @@ impl Default for OutlineConfig {
             match_mm: 1.5,
             area_ratio: 2.0,
             disagree_mm2: 3.0,
+            max_cells: 16_000_000,
         }
     }
 }
@@ -330,7 +338,7 @@ pub fn outline_match(source: &[Oriented], target: &[Oriented], transform: &Trans
     let v0 = lo.1 - border;
     let w = (((hi.0 - lo.0 + 2.0 * border) / cell).ceil() as usize + 1).min(4000);
     let h = (((hi.1 - lo.1 + 2.0 * border) / cell).ceil() as usize + 1).min(4000);
-    if w < 8 || h < 8 || w * h > 16_000_000 {
+    if w < 8 || h < 8 || w * h > config.max_cells {
         return OutlineMatch::NONE;
     }
     let target_occ = rasterise(target, &Transform::default(), n, cell, u0, v0, w, h);
@@ -476,12 +484,20 @@ mod tests {
 
     #[test]
     fn a_fold_onto_the_other_face_moves_the_opening() {
-        // The second pass saw the other face (mirrored y) and is folded onto this one.
-        let a = plate(Some((-2.0, 2.0, -2.0, 2.0)), 0.0);
-        let b = plate(Some((-2.0, 2.0, 4.0, 8.0)), 0.0);
+        // Both passes saw the same through-opening at the same place (the second one from the
+        // other face, so in its own frame the opening is at the same x, y). Folding one face onto
+        // the other with a half turn about an in-plane axis moves the opening unless it sits on
+        // that axis; here it does not, so the fold lands it on solid surface.
+        let a = plate(Some((-2.0, 2.0, 3.0, 7.0)), 0.0);
+        let b = plate(Some((-2.0, 2.0, 3.0, 7.0)), 0.0);
         let flip = crate::rigid(Quat::from_rotation_x(std::f32::consts::PI), Vec3::ZERO);
         let m = outline_match(&b, &a, &flip, &OutlineConfig::default());
         assert_eq!(m.verdict, OutlineVerdict::Disagrees, "{m:?}");
+        // An opening centred on the fold axis is where the fold leaves it: the metric cannot
+        // tell that half turn from the true placement, and that is the documented limit.
+        let centred = plate(Some((-2.0, 2.0, -2.0, 2.0)), 0.0);
+        let m = outline_match(&centred, &centred, &flip, &OutlineConfig::default());
+        assert_eq!(m.verdict, OutlineVerdict::Agrees, "{m:?}");
     }
 
     /// A small bore (2.4 mm) at the same place on both faces is shared opening area; move it and

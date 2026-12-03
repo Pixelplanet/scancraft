@@ -73,6 +73,7 @@ fn outline_config() -> scancraft_align::outline::OutlineConfig {
         match_mm: env_f32("OUT_MATCH", d.match_mm),
         area_ratio: env_f32("OUT_RATIO", d.area_ratio),
         disagree_mm2: env_f32("OUT_DIS", d.disagree_mm2),
+        max_cells: env_usize("OUT_CELLS", d.max_cells),
     }
 }
 
