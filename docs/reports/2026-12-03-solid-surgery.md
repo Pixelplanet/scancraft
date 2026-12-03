@@ -180,7 +180,7 @@ surgery runs by default now; `SCANCRAFT_SOLID_SURGERY=0` turns it off for the on
 - The through-hole regression is covered by the evaluation, not a unit test: `synth_eval --one
   $SCANCRAFT_SYNTH_DATA/perforated_grille_same_side` (surgery on by default now) shows genus 139
   (the same as off) at the 0.30 guard and 138 at 0.35.
-- Full workspace: `cargo test --release --workspace -j6` -> **957 passed, 0 failed, 24 ignored**
+- Full workspace: `cargo test --release --workspace -j6` -> **953 passed, 0 failed, 24 ignored**
   (56 test binaries).
 
 ## 7. Open / not verified
