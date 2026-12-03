@@ -428,19 +428,19 @@ pub fn mesh_prepared(cloud: &PointCloud, detail: f32) -> Mesh {
     mesh
 }
 
-/// `SCANCRAFT_SOLID_SURGERY` follows the app: the surgery runs unless the value is `"0"`. Runs on
-/// commits from e803f6c on include it, older baselines do not (tools/eval/README.md).
+/// `SCANCRAFT_SOLID_SURGERY` follows the app's default (off): the surgery runs only when the value
+/// is set and is neither empty nor `"0"`. Commits from e803f6c up to the change back to off ran it
+/// by default (tools/eval/README.md).
 fn env_surgery_on(value: Option<&str>) -> bool {
-    value != Some("0")
+    matches!(value, Some(v) if !v.is_empty() && v != "0")
 }
 
 /// Make Solid with the default settings (`SolidJob::from_settings`, `make_solid`, `solid_points`).
 pub fn make_solid(placed: &[Placed]) -> Result<Solid, String> {
-    // Like the app, run the handle surgery by default (`Settings::solid_close_tunnels` is on since
-    // 2026-12-03), so every evaluation measures what a user gets. `SCANCRAFT_SOLID_SURGERY=0`
-    // turns it off for the on/off comparison, and for a comparison with a baseline made before
-    // commit e803f6c (which ran without the surgery); `commit.txt` does not record the setting
-    // (tools/eval/README.md, "A baseline once per chain").
+    // Like the app, no handle surgery by default (`Settings::solid_close_tunnels` is off: it can
+    // close real one-sided holes), so every evaluation measures what a user gets.
+    // `SCANCRAFT_SOLID_SURGERY=1` turns it on to measure the surgery; `commit.txt` does not record
+    // the setting (tools/eval/README.md, "A baseline once per chain").
     let surgery = env_surgery_on(std::env::var("SCANCRAFT_SOLID_SURGERY").ok().as_deref())
         .then(Default::default);
     let config = SolidConfig { cell_mm: defaults::SOLID_CELL_MM, detect: Some(Default::default()), surgery, ..Default::default() };
@@ -493,12 +493,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_surgery_switch_follows_the_app_and_only_an_explicit_zero_turns_it_off() {
-        // The app runs the surgery by default, so the evaluation does too; `0` is the documented
-        // opt-out for the on/off comparison.
-        for on in [None, Some(""), Some("1"), Some("true")] {
-            assert!(env_surgery_on(on), "{on:?} switched the surgery off");
+    fn the_surgery_switch_follows_the_app_and_is_off_unless_asked_for() {
+        // The app runs no surgery by default, so the evaluation does not either; `1` (any value
+        // but empty or `0`) turns it on for the on/off comparison.
+        for off in [None, Some(""), Some("0")] {
+            assert!(!env_surgery_on(off), "{off:?} switched the surgery on");
         }
-        assert!(!env_surgery_on(Some("0")));
+        for on in [Some("1"), Some("true")] {
+            assert!(env_surgery_on(on), "{on:?} left the surgery off");
+        }
     }
 }

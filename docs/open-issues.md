@@ -769,7 +769,9 @@ point; later merges raised it, see the latest report's test counts).
      needs synthetic bore-wall points plus a guard against turning one-sided data gaps into
      tunnels, or a per-pair fill decision;
    - genus 10 is mostly made by the solve from the raw data (8 with `HOLES=0`). The handle
-     surgery ("Close tunnels", app option) is **on by default** since 2026-12-03: attempts are
+     surgery ("Close tunnels", app option) is **off by default** (user decision 2026-12-03: it also
+     closes real holes scanned from one side, 7 of 12 plate variants in the through-hole sweep, and
+     nothing in the data tells them apart; automatic steps must leave the user the choice). Attempts are
      local (5-7 s on these three scans, was 32-38 s), caps are the hole filler's Liepa
      triangulation checked against the surface instead of a fan, and a cut is kept only when the
      removed surface is at most 30 % measured (the real

@@ -146,8 +146,10 @@ synthetic one-sided scenes, not on every geometry.
 
 ## 4. App
 
-`Settings::solid_close_tunnels` is now **true** by default (`apps/scancraft/src/app.rs`); the
-checkbox, the saved processing setting and `SolidJob::from_settings` are unchanged. The tooltip
+`Settings::solid_close_tunnels` was switched to **true** by default in this chain (`apps/scancraft/src/app.rs`); the
+checkbox, the saved processing setting and `SolidJob::from_settings` are unchanged. **Superseded:**
+after the through-hole sweep (§9, R2) the user decided to keep it **off** by default (2026-12-03),
+and the synthetic evaluation follows (`SCANCRAFT_SOLID_SURGERY=1` turns it on). The tooltip
 now says a hole seen from one side only can be closed; the note wording is unchanged.
 
 ## 5. How to rerun
@@ -327,7 +329,8 @@ cue the data does not give per cut (a real hole's mouth edge is measured sharply
 tunnel's is where the scan stops, but the share cannot see which). Practical consequence for the
 app: **Close tunnels removes real holes of parts scanned from one side**; the checkbox default
 (`Settings::solid_close_tunnels`, `app.rs`) is the requester's decision — turning it off by
-default, or a warning where holes are expected, are the two cheap options.
+default, or a warning where holes are expected, are the two cheap options. **Decided
+(2026-12-03): off by default**; the tooltip says it can close real one-sided holes.
 
 ### N4 — baselines
 

@@ -141,9 +141,11 @@ pub struct Settings {
     /// Make Solid: radius of a new kept-open marker (mm); 0 = estimated from the scan's hole.
     pub solid_keep_radius_mm: f32,
     /// Make Solid: cut and cap narrow tunnels through regions the scan never saw (the rim lip
-    /// between two measured sheets). On by default: on the real Revo shell it takes the solid
-    /// from genus 10 to 4 in about 5-7 s with minimum-weight caps (not a fan), and it leaves
-    /// scanned through-holes open (`docs/reports/2026-12-03-solid-surgery.md`).
+    /// between two measured sheets). On the real Revo shell it takes the solid from genus 10 to 4
+    /// in about 5-7 s. Off by default (user decision 2026-12-03): it also closes real
+    /// through-holes that were scanned from one side only (7 of 12 plate variants in the sweep,
+    /// `docs/reports/2026-12-03-solid-surgery.md`), and no rule tells the two apart, so the user
+    /// turns it on where Make Solid left false tunnels.
     pub solid_close_tunnels: bool,
     pub decimate_ratio: f32,
     pub export_path: String,
@@ -198,7 +200,7 @@ impl Default for Settings {
             solid_remove_markers: true,
             solid_sharp_top: false,
             solid_keep_radius_mm: 0.0,
-            solid_close_tunnels: true,
+            solid_close_tunnels: false,
             decimate_ratio: 0.5,
             export_path: "scan.ply".to_string(),
             export_format: ExportFormat::PlyCloud,
@@ -4766,13 +4768,13 @@ mod tests {
 
     #[test]
     fn the_close_tunnels_setting_reaches_make_solid_and_is_saved_with_the_project() {
-        // On by default since the local attempt and the surface-checked cap made it cheap
+        // Off by default: it can close real holes seen from one side only, so the user decides
         // (2026-12-03).
         let mut s = Settings::default();
-        assert!(s.solid_close_tunnels);
-        assert!(SolidJob::from_settings(&s, Vec::new()).config.surgery.is_some(), "on: Make Solid runs the surgery");
-        s.solid_close_tunnels = false;
-        assert!(SolidJob::from_settings(&s, Vec::new()).config.surgery.is_none(), "the checkbox reaches Make Solid");
+        assert!(!s.solid_close_tunnels, "Close tunnels is the user's choice, off by default");
+        assert!(SolidJob::from_settings(&s, Vec::new()).config.surgery.is_none(), "off: Make Solid runs no surgery");
+        s.solid_close_tunnels = true;
+        assert!(SolidJob::from_settings(&s, Vec::new()).config.surgery.is_some(), "the checkbox reaches Make Solid");
         // Saved with the project's processing settings, so a reopened project records how its
         // result was made (like the cell size and the marker switch).
         let mut app = app();

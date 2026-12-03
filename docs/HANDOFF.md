@@ -27,7 +27,8 @@ What is new since the 2026-12-02 note:
   ScanCraft (the app answers `WM_QUERYENDSESSION`; a running capture is stopped normally first).
 - **Clean / Mesh:** Plane Cut's safety net (a "table" that would delete the body starts at the
   grid), hole-by-hole picking in Fill Holes, and Make Solid's **Close tunnels** option (handle
-  surgery, off by default: genus 10 → 3 on the real shell, 32-38 s).
+  surgery, off by default because it can also close real holes scanned from one side: genus
+  10 → 4 on the real shell in 5-7 s).
 - **AI:** the AI-model installer task and the AI Segment / live-mask entry points
   ([report](reports/2026-12-02-ai-entry.md)); the MCP tool catalogue is a design with measured
   use cases ([architecture/ai-agent-tools.md](architecture/ai-agent-tools.md)).

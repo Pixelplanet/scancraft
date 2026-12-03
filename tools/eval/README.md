@@ -134,14 +134,13 @@ One branch per chain, so `eval-baseline/summary.json` is that chain's baseline; 
 it names the commit the numbers came from. A baseline is not replaced: a new chain (or a base that
 moved) gets a new branch.
 
-**Make Solid's tunnel surgery and old baselines.** Since commit `e803f6c` (2026-12-03) the synthetic
-evaluation runs the tunnel surgery by default, like the app (`SCANCRAFT_SOLID_SURGERY=0` turns it
-off). A baseline made on an earlier commit ran without it, so a base-vs-tip comparison across that
-commit shows the surgery's effect (e.g. `cut_join_shell` solid p99 0.40 -> 1.61 mm, fewer handles)
-as the chain's own change. `commit.txt` does not record the setting. Either regenerate the baseline
-on a commit with `e803f6c`, or run the tip with `SCANCRAFT_SOLID_SURGERY=0` when the baseline
-predates it (and with the default to measure the surgery itself). `git merge-base --is-ancestor
-e803f6c <baseline commit>` tells which kind a baseline is.
+**Make Solid's tunnel surgery and baselines.** The synthetic evaluation follows the app's default:
+no tunnel surgery ("Close tunnels" is off, because it can close real holes scanned from one side).
+`SCANCRAFT_SOLID_SURGERY=1` turns it on to measure the surgery itself (e.g. `cut_join_shell` solid
+p99 0.40 -> 1.61 mm, fewer handles). Only commits from `e803f6c` (2026-12-03) up to the change back
+to off, all on the never-released integration branch `agent/integ-1203c`, ran it by default; a
+baseline made there needs `SCANCRAFT_SOLID_SURGERY=1` on the tip to compare like with like.
+`commit.txt` does not record the setting.
 
 ## The lean way to iterate
 

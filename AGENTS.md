@@ -742,3 +742,17 @@ app (phase 3).
   claim is corrected: a cap can fold on a ragged non-planar loop and the finish stage relaxes it
   (refusing folded caps loses four of the five tunnels). Report:
   `docs/reports/2026-12-03-solid-surgery.md`.
+- 2026-12-03 (evening; integration branch `agent/integ-1203c`, chains on Sonnet) — Merged
+  **align-rim-slide** (a pass that slid along a trimmed rim is re-fitted and flagged weakly held,
+  never Good; one rule `refit_weak_placements` shared by the app and the real-data harness),
+  **ui-round-4** (Source/Object rows, Reset Cleaning only when there is something to reset, the
+  "Both ways" check saved; a whole-pass object choice belongs to the points it was judged on),
+  **live-ai-mask** (Scan stage: fusion waits until the object is locked, a lost mask still moves
+  the tracker without fusing, a mask left on can always be turned off; squashed because of
+  `agent-pool` authored commits) and the solid-surgery verification fixes (whole-mesh genus after
+  every kept cut, refused caps counted, a one-sided through-hole sweep). Each chain was checked by
+  an independent verification pass and the findings fixed. **User decision:** Make Solid's "Close
+  tunnels" is **off by default** — the sweep shows it closes real holes scanned from one side on 7
+  of 12 plate variants and nothing separates them from invented tunnels; automatic functions must
+  leave the user the choice. The synthetic eval follows (`SCANCRAFT_SOLID_SURGERY=1` turns it
+  on). Reports: `docs/reports/2026-12-03-{solid-surgery,align-rim-slide,ui-round-4,live-ai-mask}.md`.
