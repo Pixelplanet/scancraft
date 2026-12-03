@@ -1031,8 +1031,8 @@ Design points to settle first:
   starts from the edited mesh.
 - What a painted area is in the project (saved per mesh or per pass, and whether it survives a
   new Reconstruct).
-- The brush and viewport picking in `scancraft-render`, which only has point and plane picking
-  so far.
+- A brush and an area selection on the mesh: viewport picking (`apps/scancraft/src/ui_viewport.rs`)
+  finds points, planes and Fill Holes' holes so far, with no painted triangle area.
 
 **Timing (user):** not started on purpose. It waits until the new agent-pool features are in, and
 until we have worked out how best to use them in our development work.
