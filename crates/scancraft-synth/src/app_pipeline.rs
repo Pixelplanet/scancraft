@@ -428,7 +428,8 @@ pub fn mesh_prepared(cloud: &PointCloud, detail: f32) -> Mesh {
     mesh
 }
 
-/// `SCANCRAFT_SOLID_SURGERY` follows the app: the surgery runs unless the value is `"0"`.
+/// `SCANCRAFT_SOLID_SURGERY` follows the app: the surgery runs unless the value is `"0"`. Runs on
+/// commits from e803f6c on include it, older baselines do not (tools/eval/README.md).
 fn env_surgery_on(value: Option<&str>) -> bool {
     value != Some("0")
 }
@@ -437,7 +438,9 @@ fn env_surgery_on(value: Option<&str>) -> bool {
 pub fn make_solid(placed: &[Placed]) -> Result<Solid, String> {
     // Like the app, run the handle surgery by default (`Settings::solid_close_tunnels` is on since
     // 2026-12-03), so every evaluation measures what a user gets. `SCANCRAFT_SOLID_SURGERY=0`
-    // turns it off for the on/off comparison.
+    // turns it off for the on/off comparison, and for a comparison with a baseline made before
+    // commit e803f6c (which ran without the surgery); `commit.txt` does not record the setting
+    // (tools/eval/README.md, "A baseline once per chain").
     let surgery = env_surgery_on(std::env::var("SCANCRAFT_SOLID_SURGERY").ok().as_deref())
         .then(Default::default);
     let config = SolidConfig { cell_mm: defaults::SOLID_CELL_MM, detect: Some(Default::default()), surgery, ..Default::default() };
