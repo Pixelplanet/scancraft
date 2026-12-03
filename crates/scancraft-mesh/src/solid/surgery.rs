@@ -13,9 +13,11 @@
 //!    genus drops by one; a piece of a plain sheet leaves a disk whose cap restores it. The caps
 //!    are a **minimum-weight triangulation** of the loop (the same Liepa dynamic programme the
 //!    hole filler uses, [`crate::holes::dp_triangulate`]), not a centroid fan: the fan folded on a
-//!    concave loop. The patch is tested against the surface around it and against the other cap
-//!    triangles (pairs that share a vertex are neighbours, not folds), and the cut is refused if a
-//!    cap would pass through either.
+//!    concave loop. The patch is tested against the surface around it and the cut is refused if it
+//!    would pass through it. On a loop that is not planar the minimum-weight triangulation can
+//!    still fold over itself (or the two mouths' caps can cross); those touches lie inside the
+//!    closed surface and the finish stage's relaxer removes them. Measured: refusing folded caps
+//!    would lose four of the five tunnels the surgery closes on the real shell.
 //! 3. The operation is kept only when the whole mesh's genus drops, no component is separated and
 //!    the result stays watertight and manifold — watertightness by construction (every boundary
 //!    edge is capped exactly once and a loop vertex on two loops is refused), manifoldness on a
@@ -680,7 +682,7 @@ fn cut_and_cap(
         let forb = |i: u32, j: u32| edges.edge_exists(l[i as usize], l[j as usize], tris, alive);
         let mut out: Vec<[u32; 3]> = Vec::new();
         if !dp_triangulate(&local_pos, &poly, &opp, &forb, &mut out) {
-            // A loop no fold-free triangulation covers: leave the handle alone.
+            // A loop the dynamic programme cannot triangulate: leave the handle alone.
             for &t in &added {
                 alive[t as usize] = false;
             }
@@ -704,15 +706,18 @@ fn cut_and_cap(
     Some(Cut { removed, loops, caps })
 }
 
-/// Whether any cap triangle of the cut passes through the surface around it or through another
-/// cap triangle.
+/// Whether any cap triangle of the cut passes through the surface around it.
 ///
 /// Cap and surface triangles are rejected by their bounding boxes first: a cap is at most a few
 /// millimetres across, so the segment tests run only for the pairs whose boxes overlap. The seam
-/// ring (triangles that meet a loop vertex) is skipped for the surface test: the cut boundary
-/// straddles the ball boundary at the pixel level, so a cap meeting it is the seam, not a fold.
-/// Cap against cap has no such seam: two triangles of one cap (or of two loops' caps) that are not
-/// neighbours must not cross, so those pairs are tested too.
+/// ring (triangles that meet a loop vertex) is skipped: the cut boundary straddles the ball
+/// boundary at the pixel level, so a cap meeting it is the seam, not a fold.
+///
+/// A cap triangle can still fold over another triangle of the *same* cap where the loop is not
+/// planar (measured on the real shell's ragged rim slits) or over a cap of the tunnel's other
+/// mouth; both are self-intersections inside the closed surface and the finish stage's relaxer
+/// removes them (0 after repair). Refusing such cuts instead costs four of the shell's five kept
+/// tunnels, so the fold is not a refusal criterion.
 fn caps_hit_surface(
     pos: &[Vec3],
     tris: &[[u32; 3]],
@@ -760,39 +765,6 @@ fn caps_hit_surface(
                 if debug {
                     let dc = centroid(pos, &tt).distance(centre);
                     eprintln!("cap {c} hits tri {t} at {dc:.2} mm from centre (cap verts {ct:?})");
-                }
-                return true;
-            }
-        }
-    }
-    // Cap against cap: two caps of different loops crossing each other, or two triangles of one
-    // cap folding over each other. The surface loop above cannot see these: every cap vertex is a
-    // loop vertex, so the caps are excluded from `near` by the `affected` filter. The
-    // minimum-maximum-dihedral triangulation makes a fold unlikely but cannot rule one out on a
-    // non-planar loop. Pairs sharing a vertex are neighbours within one cap (or, across loops,
-    // cannot happen: a vertex on two loops is refused as a pinch) and are skipped.
-    let cap_tris: Vec<([u32; 3], [DVec3; 3], (Vec3, Vec3))> = caps
-        .iter()
-        .filter(|&&c| (c as usize) < tris.len())
-        .map(|&c| {
-            let ct = tris[c as usize];
-            let pts = [pos[ct[0] as usize].as_dvec3(), pos[ct[1] as usize].as_dvec3(), pos[ct[2] as usize].as_dvec3()];
-            (ct, pts, bbox(&ct))
-        })
-        .collect();
-    for i in 0..cap_tris.len() {
-        let (t1, p1, (lo1, hi1)) = &cap_tris[i];
-        for j in i + 1..cap_tris.len() {
-            let (t2, p2, (lo2, hi2)) = &cap_tris[j];
-            if t1.iter().any(|v| t2.contains(v)) {
-                continue;
-            }
-            if lo1.x > hi2.x || hi1.x < lo2.x || lo1.y > hi2.y || hi1.y < lo2.y || lo1.z > hi2.z || hi1.z < lo2.z {
-                continue;
-            }
-            if cleanup::triangles_intersect(*p1, *p2) {
-                if debug {
-                    eprintln!("cap {i} of the cut crosses cap {j}");
                 }
                 return true;
             }
@@ -1401,34 +1373,6 @@ mod tests {
         };
         assert!(run(100, 0.2).is_some(), "the coarse cut's loop should be capped");
         assert!(run(400, 0.05).is_none(), "a loop over DP_MAX_EDGES must be refused");
-    }
-
-    #[test]
-    fn a_cap_crossing_another_cap_is_rejected() {
-        // The surface test skips every triangle that meets a loop vertex, so all cap triangles
-        // are excluded from it; a cap crossing another cap (a fold on a non-planar loop, or two
-        // loops' caps through each other) is caught by the separate cap-against-cap test only.
-        let pos = vec![
-            Vec3::new(0.0, 0.0, 0.0),
-            Vec3::new(2.0, 0.0, 0.0),
-            Vec3::new(0.0, 2.0, 0.0),
-            Vec3::new(0.5, 0.5, -1.0),
-            Vec3::new(0.5, 0.5, 1.0),
-            Vec3::new(0.5, -0.7, 0.0),
-        ];
-        // A horizontal cap and a vertical one whose edge passes through the horizontal one.
-        let tris = vec![[0, 1, 2], [3, 4, 5]];
-        let affected: HashSet<u32> = (0..6).collect();
-        let hit = |pos: &[Vec3], tris: &[[u32; 3]]| {
-            let alive = vec![true; tris.len()];
-            let grid = TriGrid::new(pos, tris, &alive, 4.0);
-            caps_hit_surface(pos, tris, &alive, &grid, &[0, 1], &affected, Vec3::new(0.5, 0.5, 0.0), 4.0)
-        };
-        assert!(hit(&pos, &tris), "a cap crossing another cap must be rejected");
-        // Apart in x, the same two triangles do not cross.
-        let far: Vec<Vec3> =
-            pos.iter().enumerate().map(|(i, p)| if i < 3 { *p } else { *p + Vec3::new(10.0, 0.0, 0.0) }).collect();
-        assert!(!hit(&far, &tris), "caps that are apart must pass");
     }
 
     #[test]

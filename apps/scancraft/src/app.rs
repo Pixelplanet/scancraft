@@ -142,8 +142,8 @@ pub struct Settings {
     pub solid_keep_radius_mm: f32,
     /// Make Solid: cut and cap narrow tunnels through regions the scan never saw (the rim lip
     /// between two measured sheets). On by default: on the real Revo shell it takes the solid
-    /// from genus 10 to 4 in about 5-7 s with a fold-free cap, and it leaves scanned through-holes
-    /// open (`docs/reports/2026-12-03-solid-surgery.md`).
+    /// from genus 10 to 4 in about 5-7 s with minimum-weight caps (not a fan), and it leaves
+    /// scanned through-holes open (`docs/reports/2026-12-03-solid-surgery.md`).
     pub solid_close_tunnels: bool,
     pub decimate_ratio: f32,
     pub export_path: String,
@@ -4694,7 +4694,8 @@ mod tests {
 
     #[test]
     fn the_close_tunnels_setting_reaches_make_solid_and_is_saved_with_the_project() {
-        // On by default since the local, fold-free cap made it cheap (2026-12-03).
+        // On by default since the local attempt and the surface-checked cap made it cheap
+        // (2026-12-03).
         let mut s = Settings::default();
         assert!(s.solid_close_tunnels);
         assert!(SolidJob::from_settings(&s, Vec::new()).config.surgery.is_some(), "on: Make Solid runs the surgery");
