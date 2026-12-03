@@ -277,7 +277,10 @@ pub fn refine_global(inputs: &[RefineInput], config: &RefineConfig) -> RefineRes
 }
 
 /// A re-fit displacement beyond this counts as a slide: the accuracy the app promises a placed
-/// pass (the marker limit of `tests/real_data.rs`, 1.2 mm).
+/// pass (the marker limit of `tests/real_data.rs`, 1.2 mm). Deliberately a fixed distance and not
+/// a fraction of the pass's extent: it is an RMS displacement of the pass's own points in mm, the
+/// same error for the user on a 40 mm and a 400 mm part; scaling it by size would let a big part
+/// slide further unflagged (`docs/reports/2026-12-03-align-rim-slide.md`, verification fixes).
 pub const SLID_LIMIT_MM: f32 = 1.2;
 
 /// One free pass re-fitted alone against the union of all the other placed passes, those held.
@@ -339,40 +342,104 @@ pub fn refit_free_passes(inputs: &[RefineInput], config: &RefineConfig) -> Vec<R
 pub fn refit_free_passes_excluding(inputs: &[RefineInput], excluded: &[bool], config: &RefineConfig) -> Vec<Refit> {
     let quality_config = QualityConfig::for_sample(config.sample_mm.max(1.0));
     let free: Vec<usize> = (0..inputs.len()).filter(|&i| !inputs[i].fixed).collect();
-    let run = || {
-        free.par_iter()
-            .map(|&i| {
-                let mut others = PassCloud::default();
-                for (j, input) in inputs.iter().enumerate() {
-                    if j != i && !excluded.get(j).copied().unwrap_or(false) {
-                        others.points.extend_from_slice(&transform_oriented(&input.cloud.points, &input.pose));
-                        others.views.extend(input.cloud.views.iter().map(|v| View { pose: compose(&input.pose, &v.pose), points: v.points.clone() }));
-                    }
-                }
-                let given = inputs[i].pose;
-                let before = (!others.points.is_empty()).then(|| evaluate(inputs[i].cloud, &others, &given, quality_config));
-                if others.points.is_empty() {
-                    return Refit { index: i, pose: given, slid_mm: 0.0, before, after: None };
-                }
-                let pair = [RefineInput { cloud: &others, pose: Transform::default(), fixed: true }, RefineInput { cloud: inputs[i].cloud, pose: given, fixed: false }];
-                let fitted = refine_global(&pair, config).poses[1];
-                let slid_mm = crate::rms_displacement_on(&given, &fitted, &crate::probe(&inputs[i].cloud.points, 3000));
-                let after = evaluate(inputs[i].cloud, &others, &fitted, quality_config);
-                Refit { index: i, pose: fitted, slid_mm, before, after: Some(after) }
-            })
-            .collect::<Vec<_>>()
+    let refit_one = |&i: &usize| {
+        let mut others = PassCloud::default();
+        for (j, input) in inputs.iter().enumerate() {
+            if j != i && !excluded.get(j).copied().unwrap_or(false) {
+                others.points.extend_from_slice(&transform_oriented(&input.cloud.points, &input.pose));
+                others.views.extend(input.cloud.views.iter().map(|v| View { pose: compose(&input.pose, &v.pose), points: v.points.clone() }));
+            }
+        }
+        let given = inputs[i].pose;
+        let before = (!others.points.is_empty()).then(|| evaluate(inputs[i].cloud, &others, &given, quality_config));
+        if others.points.is_empty() {
+            return Refit { index: i, pose: given, slid_mm: 0.0, before, after: None };
+        }
+        let pair = [RefineInput { cloud: &others, pose: Transform::default(), fixed: true }, RefineInput { cloud: inputs[i].cloud, pose: given, fixed: false }];
+        let fitted = refine_global(&pair, config).poses[1];
+        let slid_mm = crate::rms_displacement_on(&given, &fitted, &crate::probe(&inputs[i].cloud.points, 3000));
+        let after = evaluate(inputs[i].cloud, &others, &fitted, quality_config);
+        Refit { index: i, pose: fitted, slid_mm, before, after: Some(after) }
     };
     // Every pass being re-fitted holds a copy of the other passes' points, so n passes in
-    // parallel need n unions at once (O(n²) points). With many passes, bound the parallelism so a
-    // small machine does not need a copy of the whole project per pass.
-    if free.len() <= 4 {
-        run()
+    // parallel need n unions at once (O(n^2) points). Up to four free passes run in parallel (at
+    // most four unions). With more, the passes are re-fitted one after the other: each re-fit is
+    // parallel inside (`refine_global`, `evaluate`), so one union exists at a time. A bounded
+    // thread pool would not bound this: a worker waiting on a nested join steals further outer
+    // items, and so holds several unions.
+    if free.len() <= MAX_PARALLEL_REFITS {
+        free.par_iter().map(refit_one).collect()
     } else {
-        match rayon::ThreadPoolBuilder::new().num_threads(4).build() {
-            Ok(pool) => pool.install(run),
-            Err(_) => run(),
+        free.iter().map(refit_one).collect()
+    }
+}
+
+/// Free passes re-fitted at the same time by [`refit_free_passes_excluding`]; above this they run
+/// one after the other.
+const MAX_PARALLEL_REFITS: usize = 4;
+
+/// What [`refit_weak_placements`] needs to know about one pass.
+#[derive(Debug, Clone, Copy)]
+pub struct WeakInput<'a> {
+    pub cloud: &'a PassCloud,
+    /// The reference defines the frame: it is never re-fitted and never left out of a union.
+    pub reference: bool,
+    /// The pass's place is a guess between rivals.
+    pub ambiguous: bool,
+}
+
+/// Rounds of the weak re-fit of Align All.
+pub const WEAK_REFIT_ROUNDS: usize = 2;
+
+/// Align All's last step, in one place for the app and the real-data harness
+/// (`examples/merge_ply.rs`): re-fits every free placed pass alone against the union of the other
+/// placed ones ([`refit_free_passes_excluding`]), and returns per input how far a re-fit moved a
+/// weakly held pass (mm), `None` when it was held. `poses[k]` (project <- pass, `None` when
+/// unplaced) is replaced by the re-fit's pose where the pass slid ([`Refit::slid`]) and the re-fit
+/// fits the union at least as well ([`Refit::fits_at_least_as_well`]); a re-fit that fits worse is
+/// no evidence of a weak hold and changes nothing.
+///
+/// A pass that is a guess between rivals, or Poor against the others (scored on a `sample_mm`
+/// grid before any re-fit, with views and support, like the app's read-out), is no evidence of
+/// where the other passes belong and is left out of their unions; it is still re-fitted itself.
+/// Only those are left out: a wrong member that still scores Fair stays in the union. That
+/// includes a pass that itself slid (it is Fair or Good by construction), so in the first round a
+/// correct pass that overlaps mostly with a slid neighbour can be pulled towards it, flagged and
+/// moved. The second round measures against the updated poses and moves such a pass back; it
+/// stays flagged ("check it"), which is the honest outcome of a placement that was shaky at some
+/// point. The rounds are not a fixed point.
+pub fn refit_weak_placements(inputs: &[WeakInput], poses: &mut [Option<Transform>], sample_mm: f32, config: &RefineConfig) -> Vec<Option<f32>> {
+    let mut weak = vec![None; inputs.len()];
+    let placed: Vec<usize> = (0..inputs.len()).filter(|&k| poses[k].is_some()).collect();
+    if placed.len() < 2 {
+        return weak;
+    }
+    let scored: Vec<(u32, &PassCloud, Option<Transform>)> = inputs.iter().zip(&*poses).enumerate().map(|(k, (p, t))| (k as u32, p.cloud, *t)).collect();
+    let before = crate::quality::pass_qualities(&scored, sample_mm);
+    let excluded: Vec<bool> = placed
+        .iter()
+        .map(|&k| {
+            !inputs[k].reference
+                && (inputs[k].ambiguous || before.iter().find(|(q, _)| *q == k as u32).is_some_and(|(_, q)| q.verdict() == Verdict::Poor))
+        })
+        .collect();
+    for _ in 0..WEAK_REFIT_ROUNDS {
+        let refit_inputs: Vec<RefineInput> = placed.iter().map(|&k| RefineInput { cloud: inputs[k].cloud, pose: poses[k].unwrap_or_default(), fixed: inputs[k].reference }).collect();
+        let mut any = false;
+        for r in refit_free_passes_excluding(&refit_inputs, &excluded, config) {
+            if !r.slid() || !r.fits_at_least_as_well() {
+                continue;
+            }
+            let k = placed[r.index];
+            weak[k] = Some(r.slid_mm);
+            poses[k] = Some(r.pose);
+            any = true;
+        }
+        if !any {
+            break;
         }
     }
+    weak
 }
 
 /// Settings for [`refine_shell`].
@@ -758,6 +825,56 @@ mod tests {
         assert!(guarded.slid(), "the good neighbour says the pass slid ({:.2} mm)", guarded.slid_mm);
         assert!(error(&guarded.pose) < error(&drifted) - 1.0, "the guarded re-fit returns to the truth: {:.2} -> {:.2} mm", error(&drifted), error(&guarded.pose));
         assert!(masked.slid_mm < guarded.slid_mm, "the wrong member hid the slide (masked {:.2} mm, guarded {:.2} mm)", masked.slid_mm, guarded.slid_mm);
+    }
+
+    /// The shared Align All rule on a slid outside pass with a wrong placement among the inside
+    /// scans (the second inside scan 8 mm off its place, which scores Poor): the wrong member is
+    /// left out of the unions because the caller marks it a guess, or because it scores Poor on
+    /// its own (`refit_weak_placements` decides that itself), and the slid pass finds the truth
+    /// again. A member that is wrong by 2-4 mm scores Fair or Good and stays in (see the doc of
+    /// `refit_weak_placements`); that is a stated limit, not tested here.
+    #[test]
+    fn the_weak_refit_leaves_a_wrong_member_out_of_the_unions() {
+        let (passes, poses) = synthetic::cover_passes(3.0);
+        let truth: Vec<Transform> = poses.iter().map(|p| p.inverse()).collect();
+        let drifted = compose(&crate::rigid(Quat::IDENTITY, Vec3::new(2.0, 0.0, 0.0)), &truth[0]);
+        let wrong = compose(&crate::rigid(Quat::IDENTITY, Vec3::new(8.0, 0.0, 0.0)), &truth[2]);
+        let probe: Vec<Vec3> = passes[0].points.iter().step_by(20).map(|p| p.0).collect();
+        let error = |t: &Transform| crate::displacement_on(t, &truth[0], &probe);
+        let config = RefineConfig { sample_mm: 1.0, shell: true, ..RefineConfig::default() };
+        let cases: [(&str, bool); 2] = [("marked a guess", true), ("scored Poor", false)];
+        let mut errors = Vec::new();
+        for (what, ambiguous) in cases {
+            let clouds = [&passes[0], &passes[1], &passes[2]];
+            let inputs: Vec<WeakInput> = clouds.iter().enumerate().map(|(k, c)| WeakInput { cloud: c, reference: k == 1, ambiguous: ambiguous && k == 2 }).collect();
+            let mut poses_in = vec![Some(drifted), Some(truth[1]), Some(wrong)];
+            let weak = refit_weak_placements(&inputs, &mut poses_in, 1.5, &config);
+            let e = error(&poses_in[0].unwrap());
+            eprintln!("wrong member {what}: weak {weak:?}, pass 0 error {:.2} -> {e:.2} mm", error(&drifted));
+            // Left in, the wrong member leaves 0.41 mm; left out, the pass is at the truth.
+            assert!(weak[0].is_some(), "{what}: the slid pass is flagged ({weak:?})");
+            assert!(e < 0.2, "{what}: the pass is back at the truth, not dragged by the wrong member: {e:.2} mm");
+            assert!(weak[1].is_none(), "{what}: the reference is not flagged ({weak:?})");
+            assert_eq!(poses_in[1], Some(truth[1]), "{what}: the reference never moves");
+            errors.push(e);
+        }
+        assert!((errors[0] - errors[1]).abs() < 0.1, "the same result either way: {errors:?}");
+    }
+
+    #[test]
+    fn many_free_passes_are_re_fitted_serially_with_the_same_answer() {
+        let (passes, poses) = synthetic::cover_passes(3.0);
+        let truth: Vec<Transform> = poses.iter().map(|p| p.inverse()).collect();
+        let order = [0usize, 1, 2, 0, 2, 1];
+        let inputs: Vec<RefineInput> = order.iter().enumerate().map(|(k, &o)| RefineInput { cloud: &passes[o], pose: truth[o], fixed: k == 1 }).collect();
+        let free = inputs.iter().filter(|i| !i.fixed).count();
+        assert!(free > MAX_PARALLEL_REFITS);
+        let config = RefineConfig { sample_mm: 1.0, shell: true, ..RefineConfig::default() };
+        let refits = refit_free_passes(&inputs, &config);
+        assert_eq!(refits.len(), free);
+        let indexes: Vec<usize> = refits.iter().map(|r| r.index).collect();
+        assert_eq!(indexes, vec![0, 2, 3, 4, 5], "results in input order");
+        assert!(refits.iter().all(|r| !r.slid()), "{:?}", refits.iter().map(|r| r.slid_mm).collect::<Vec<_>>());
     }
 
     #[test]

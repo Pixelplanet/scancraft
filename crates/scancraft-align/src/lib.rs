@@ -69,9 +69,9 @@ pub use orient::{auto_orient, rim_report, AutoOrient, FaceDirection, OrientConfi
 pub use outline::{outline_match, OutlineConfig, OutlineMatch, OutlineVerdict};
 pub use overlap::{check_overlap, point_offsets, propose_correction, Correction, CorrectionKind, CorrectionProposal, FaceGroup, OverlapConfig, OverlapPass, OverlapReport, PairOverlap};
 pub use pairs::align_point_pairs;
-pub use quality::{evaluate, fine_match, FineMatch, Quality, Shell, Verdict};
+pub use quality::{evaluate, fine_match, pass_qualities, FineMatch, Quality, Shell, Verdict};
 pub use symmetry::Symmetry;
-pub use refine::{refit_free_passes, refit_free_passes_excluding, refine_global, refine_shell, Refit, RefineConfig, RefineEdge, RefineInput, RefineResult, ShellConfig, ShellFit, SLID_LIMIT_MM};
+pub use refine::{refit_free_passes, refit_free_passes_excluding, refit_weak_placements, refine_global, refine_shell, Refit, RefineConfig, RefineEdge, RefineInput, RefineResult, ShellConfig, ShellFit, WeakInput, SLID_LIMIT_MM, WEAK_REFIT_ROUNDS};
 pub use scale::{scale_from_lengths, ScaleEstimate};
 
 /// A point with its unit normal.

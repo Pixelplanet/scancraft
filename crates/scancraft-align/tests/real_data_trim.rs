@@ -30,8 +30,10 @@
 //! marker fit, which the verified transform itself misses by 0.28 deg / 1.22 mm. On the trimmed
 //! (large) points a 1.1 deg difference is about 4.5 mm, so the verified transform's own offset
 //! from the markers is now visible as displacement: 4.50 mm, against 2.41 mm without the re-fit.
-//! The truth gates therefore stay a rotation limit plus a loose "not wild" displacement bound,
-//! while the marker checks carry the accuracy. Measured here: S3 is 0.865 deg / 2.511 mm from its
+//! The truth gates therefore stay a rotation limit plus a loose "not wild" displacement bound
+//! (`MAX_TRUTH_MM`, measured 4.50 mm for S1 against a verified transform that is itself 1.22 mm off
+//! the markers), while the marker checks carry the accuracy and the before / after checks at the end
+//! assert that the re-fit improves S1 <-> S3 against the markers and leaves S3 where it was. Measured here: S3 is 0.865 deg / 2.511 mm from its
 //! verified transform (the same order as the 1.05-1.15 deg / 2-2.5 mm those older transforms are
 //! off the markers, `real_data.rs`), and S2 <-> S3 is 0.194 deg / 0.360 mm; the verified pair is
 //! the reference that disagrees with the markers.
@@ -234,13 +236,21 @@ fn the_trimmed_rim_is_confirmed_by_the_seeded_reverse_icp() {
     eprintln!("S2 <-> S3: {:.3} deg / {:.3} mm from the marker fit (limits {MAX_MARKER_DEG} deg / {MAX_MARKER_MM} mm)", inside.rotation_deg, inside.offset_mm);
     assert!(inside.within(MAX_MARKER_DEG, MAX_MARKER_MM), "S2 <-> S3 is {:.3} deg / {:.3} mm from its marker fit", inside.rotation_deg, inside.offset_mm);
 
-    // The same numbers before the re-fit (the alignment graph's own poses): the move is S1's, and
-    // S3's pose did not shift under it.
+    // The same numbers before the re-fit (the alignment graph's own poses): the move is S1's, it
+    // brings S1 <-> S3 towards the markers (measured 1.736 -> 0.756 mm, a pair the re-fit must
+    // never make worse), and S3's pose did not shift under it (measured unchanged).
     let (Some(s1_graph), Some(s3_graph)) = (outcome.graph_poses[2], outcome.graph_poses[1]) else { panic!("the graph placed both") };
-    if let Some(before) = marker_agreement(&markers_ordered[2], &markers_ordered[1], &compose(&s3_graph.inverse(), &s1_graph), &ordered[2].pass.points) {
-        eprintln!("S1 <-> S3 before the re-fit: {:.3} deg / {:.3} mm from the marker fit", before.rotation_deg, before.offset_mm);
-    }
+    let before = marker_agreement(&markers_ordered[2], &markers_ordered[1], &compose(&s3_graph.inverse(), &s1_graph), &ordered[2].pass.points)
+        .expect("the graph's S1 <-> S3 shares the same markers");
+    eprintln!("S1 <-> S3 before the re-fit: {:.3} deg / {:.3} mm from the marker fit", before.rotation_deg, before.offset_mm);
+    assert!(agree.offset_mm <= before.offset_mm + 0.05 && agree.rotation_deg <= before.rotation_deg + 0.05, "the re-fit made S1 <-> S3 worse against the markers: {:.3} deg / {:.3} mm -> {:.3} deg / {:.3} mm", before.rotation_deg, before.offset_mm, agree.rotation_deg, agree.offset_mm);
+    let s3_points: Vec<Vec3> = ordered[1].pass.points.iter().map(|p| p.0).collect();
     let s3_before = scancraft_align::rotation_angle(s3_graph.rotation, s3_verified.rotation).to_degrees();
-    let s3_before_mm = scancraft_align::displacement_on(&s3_graph, &s3_verified, &ordered[1].pass.points.iter().map(|p| p.0).collect::<Vec<_>>());
+    let s3_before_mm = scancraft_align::displacement_on(&s3_graph, &s3_verified, &s3_points);
     eprintln!("S3 pose before the re-fit: {s3_before:.3} deg / {s3_before_mm:.3} mm from the verified S2 <- S3");
+    let s3_moved = scancraft_align::rotation_angle(s3_graph.rotation, s3_in_s2.rotation).to_degrees();
+    let s3_moved_mm = scancraft_align::displacement_on(&s3_graph, &s3_in_s2, &s3_points);
+    eprintln!("S3 moved by the joint refinement and the re-fit: {s3_moved:.3} deg / {s3_moved_mm:.3} mm");
+    assert!(s3_moved <= 0.25 && s3_moved_mm <= 0.75, "S3 moved {s3_moved:.3} deg / {s3_moved_mm:.3} mm while S1 was re-fitted");
+    assert!(s3_before <= MAX_TRUTH_DEG && s3_before_mm <= MAX_TRUTH_MM, "S3 before the re-fit: {s3_before:.3} deg / {s3_before_mm:.3} mm from its verified transform");
 }

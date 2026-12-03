@@ -245,3 +245,82 @@ code first; all held except where noted, and each behaviour fix has a test.
 
 Workspace (`cargo test --release --workspace -j6`): **959 passed, 0 failed, 25 ignored**. The four
 `real_data` tests (all reference orders) and `real_data_trim` pass on the final tree.
+
+## Verification fixes (2026-12-03)
+
+A second, independent read-only verification of the merged tree (`agent/integ-1203c`) found the
+points below; each was first tried against the code. Job `j-20261203-161400-e633`. The rule that
+the app and the real-data harness run is now one function: `scancraft_align::refit_weak_placements`
+(`refine.rs`), with `scancraft_align::pass_qualities` (`quality.rs`) moved there from the app.
+
+| item | verdict |
+| --- | --- |
+| R2 `moved` counter, fixed limit | **Counter confirmed and fixed; fixed limit kept, reason below** |
+| R3 Fair wrong member / no app test | **Partly confirmed: test added, limit documented, not removable** |
+| R4 assertions | **Partly confirmed: before/after now asserted; 5 mm gate kept** |
+| R8 nested parallelism | **Confirmed, fixed** |
+| N1 harness not the app's rule | **Confirmed, fixed (one shared function)** |
+| N2 weak flag ignored in Refine All preview and status | **Confirmed, fixed** |
+
+**R2.** *Counter:* confirmed. A pass is flagged exactly when the re-fit's pose was taken, so
+"flagged" already is "moved by the re-fit"; the `moved` counter compared with the graph's own
+poses (before the joint refinement), so it also counted what the joint refinement had kept. The
+counter is now `differs_from_graph`, printed for information and not asserted; the doc comment
+says what each count means. *Evidence:* the ignored test now ran over 14 generated multi-pass
+scenes (`synth_scenes` for the `flat_two_pass`, `flat_vents`, `heldout`, `perforated`, `shell_`,
+`box_edges`, `plate_screws` and `align_` names; `SCANCRAFT_SYNTH_DATA=$HOME/synth`): **4 correct
+placements, 0 flagged, 3 differ from the graph's pose (joint refinement), 6 wrong placements**.
+Two of the six wrong ones (`flat_vents`, `heldout_faces_a`, turned over 180 deg) are flagged
+weak, which is the right outcome. That is still thin evidence (4 correct passes), and it is not
+a statement about parts of other sizes. *Limit:* `SLID_LIMIT_MM` stays a fixed 1.2 mm RMS on
+purpose. It answers "is the pass further from where the other passes put it than the accuracy
+the app promises (the marker limit of `real_data.rs`)", which is a distance in mm that means the
+same on a 40 mm and a 400 mm part; scaling it by the pass's extent would let a big part slide
+further before it is flagged, which is the wrong way round, and there is no scene set to calibrate
+a scale on (the real shell has one size; the synthetic scenes are 80-120 mm).
+
+**R3.** Confirmed in part. Only a pass that scores Poor against the others (or is marked
+ambiguous) is left out of the other passes' unions; a wrong member that still scores Fair or
+Good stays in. Measured on the synthetic shell cover (outside pass 2 mm off, a second inside scan
+displaced): a member 8 mm off, or tilted 0.1 rad, scores Poor and is left out (the slid pass
+returns to the truth, 0.01 mm; included it would stop at 0.41 mm); a member 2-4 mm off scores
+Fair/Good and stays in, and with a duplicate of an inside scan 3 mm off the slid pass ended
+2.26 mm off and a correct pass was flagged at 2.4 mm. No cheap criterion separates that member
+from the slid pass (they agree with each other), the second round re-measures against the moved
+poses and moves a dragged pass back (it stays flagged), and a full fix needs a per-pair vote
+that was not asked for here. So: documented on `refit_weak_placements` instead of fixed. Tests
+that were missing: `refine::tests::the_weak_refit_leaves_a_wrong_member_out_of_the_unions`
+(library: marked a guess, and scored Poor, with the shifted member; with the exclusion switched
+off the pass ends 0.41 mm off and the test fails) and
+`alignment::tests::a_poor_member_is_left_out_of_the_other_passes_unions_in_align_all` (the app's
+`refit_weak_passes`; the wrong member is itself re-fitted back to the truth and flagged).
+
+**R4.** Partly confirmed. `real_data_trim` now asserts what was only printed: S1 <-> S3 against
+the markers must not be worse after the re-fit than before (measured 0.342 deg / 1.736 mm ->
+0.147 deg / 0.756 mm), S3's pose must not move under the joint refinement and the re-fit
+(measured 0.000 deg / 0.000 mm), and S3 before the re-fit is checked against its verified
+transform. `MAX_TRUTH_MM = 5.0` stays: S1 is 1.109 deg / 4.504 mm from the verified transform,
+which is itself 0.28 deg / 1.22 mm off the marker fit, and the two references cannot be
+separated further with this data; the module comment says so.
+
+**R8.** Confirmed: a worker waiting on the nested join (`refine_global`, `evaluate` are parallel
+inside) steals further outer items, so a bounded pool does not bound the live unions. Fixed
+the honest way: up to four free passes are re-fitted in parallel (at most four unions), more
+are re-fitted one after the other (each re-fit is parallel inside, one union at a time), and no
+pool is built per call. Test `many_free_passes_are_re_fitted_serially_with_the_same_answer`.
+
+**N1.** Confirmed: the harness set the flag on `slid()` alone, ran one round, and scored the
+exclusion on a bare 1.5 mm grid. Now the harness and the app both call `refit_weak_placements`
+(both conditions, two rounds, the exclusion scored with views and support). Real scans, before
+(`6e1ef7a`) -> after: the four `real_data` tests give the same marker numbers (S1 -> S3 0.272
+deg / 0.632 mm in three orders and 0.219 / 0.811 in the fourth, S2 -> S3 0.194 / 0.360 and
+0.066 / 0.139), `real_data_trim` S1 <-> S3 0.147 deg / 0.756 mm, S3 0.865 deg / 2.511 mm: **no
+number changed**, so the harness now exercises the app's rule at no cost to the result.
+
+**N2.** Confirmed. `refined_verdict` read the quality of the re-measurement (no `weak`), so the
+Refine All preview showed a weakly held pass Good although Accept stores it Fair, and
+`guesses_status` only looked at the doubt, so accepting Align All or Refine All said "Next:
+Merge" over a weak placement. Fixed: the preview carries the pass's stored flag, and the status
+names such passes ("Pass 2 is held only weakly by the overlap · check it before Merge",
+Warning). Test `a_weakly_held_placement_is_neither_good_in_the_refine_preview_nor_a_success_after_accept`
+fails on the old code.

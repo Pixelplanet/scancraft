@@ -26,8 +26,11 @@ user found in the app, section 4 planned features. Line numbers in the oldest te
    upper hinge, boss C's recess flipping; measured before the 2026-11-29 relief change and not
    re-swept since), and a few marker sites remain (M36, M43, S2-M44, S2-M12): §2.4,
    [relief report](reports/2026-11-29-relief.md).
-5. **Alignment can place a trimmed-rim pass 1.2-1.9 mm from the marker fit and show it Good**;
-   on turned-over plates neither offered alternative is right: §2.8 item 2, §2.9,
+5. **Alignment of a trimmed-rim pass is now flagged and re-fitted, not shown Good** (S1 on the
+   real shell: 1.736 -> 0.756 mm from the marker fit, flagged "held weakly"); on turned-over
+   plates neither offered alternative is right, and a wrong member scoring Fair can still pull a
+   neighbour in the first round: §2.8 item 2, §2.9 item 1,
+   [align-rim-slide report](reports/2026-12-03-align-rim-slide.md),
    [align-consistency report](reports/2026-12-02-align-consistency.md).
 6. **Automatic isolation still guesses on plates and table-less bases** (a plate object on a
    table is missed while the table is kept; the ball's base plate is dropped; floating clutter
@@ -740,12 +743,21 @@ point; later merges raised it, see the latest report's test counts).
 1. **Alignment after the consistency fix** ([align-consistency](reports/2026-12-02-align-consistency.md)).
    Align All no longer rejects a correct pose because an unseeded reverse search failed; the
    seeded reverse ICP confirms it. Open:
-   - the placed S1 after the trimmed-rim cases is **1.2-1.9 mm from the marker fit** (a rim-only
-     overlap constrains it weakly along the rim, and the Clean steps remove part of it). The app
-     shows it Good; options are to keep it flagged as "slid along the rim" (`Quality::sliding`
-     exists) or to refine S1 against the union of placed passes (Align Pass gave 0.22° / 1.39 mm);
-   - Align Pass now shows Good where it showed Uncertain for such a pair; its "Both ways" row was
-     fixed to use the seeded check, but the check is not saved after Accept;
+   - **done 2026-12-03:** the placed S1 after the trimmed-rim cases used to be **1.2-1.9 mm from
+     the marker fit** and shown Good. Align All now re-fits every free placed pass against the
+     union of the others (`scancraft_align::refit_weak_placements`, shared by the app and the
+     real-data harness): a pass the union moves more than 1.2 mm RMS and that fits at least as
+     well is moved, flagged "held weakly" (never Good, warning dot, status line, saved with the
+     placement). On the real trimmed S1 the marker offset went 1.736 -> 0.756 mm
+     ([align-rim-slide](reports/2026-12-03-align-rim-slide.md), verification fixes). Still open:
+     the 1.2 mm limit is fixed (not scaled by the pass), a wrong member that scores Fair stays in
+     the others' unions (the second round undoes most of it, the pass stays flagged), and the
+     false-positive check over the synthetic scenes (ignored test, `SCANCRAFT_SYNTH_DATA`) has
+     only 4 correct placements to judge by (0 flagged) on the 14 multi-pass scenes;
+   - **done 2026-12-03:** Align Pass's "Both ways" row used the seeded check but was not saved
+     after Accept; it is now saved with the placement
+     ([ui-round-4](reports/2026-12-03-ui-round-4.md)). Align Pass shows Good where it showed
+     Uncertain for such a pair, because the seeded check confirms it (kept);
    - the probe's Clean emulation isolates before cleaning while the app cleans the imported pass
      and isolates at Align, so outlier counts differ a little (the failure mode is the same);
    - `VoxelFilter`'s order is per process; a reproducibility bug found on the way is fixed with a

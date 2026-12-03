@@ -1764,11 +1764,13 @@ pub(crate) fn ambiguity_step_owner(o: &alignment::AlignAllOutcome, a: &alignment
 }
 
 /// The verdict the Refine All preview shows for a refined pass: the new fit's, never Good while
-/// the pass's placement is still a guess (Refine All keeps the doubt, so this is the verdict the
-/// pass has after Accept).
+/// the pass's placement is still a guess or held weakly (Refine All keeps the doubt and the weak
+/// flag of the pass, so this is the verdict the pass has after Accept).
 pub(crate) fn refined_verdict(app: &ScanCraftApp, id: u32, q: &scancraft_align::Quality) -> scancraft_align::Verdict {
-    let doubt = app.passes.iter().find(|p| p.id == id).and_then(|p| p.meta.alignment.doubt());
-    alignment::placed_verdict(q, doubt.is_some())
+    let pass = app.passes.iter().find(|p| p.id == id);
+    let doubt = pass.and_then(|p| p.meta.alignment.doubt());
+    let weak = q.weak || pass.and_then(|p| p.meta.alignment.quality()).is_some_and(|q| q.weak);
+    alignment::placed_verdict(&scancraft_align::Quality { weak, ..*q }, doubt.is_some())
 }
 
 /// Lines that belong to the line above: indented by the width of a status line's dot.

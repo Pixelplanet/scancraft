@@ -36,7 +36,7 @@ use rayon::prelude::*;
 use scancraft_align::cloud::transform_oriented;
 use scancraft_align::graph::{align_all, GraphConfig, GraphResult};
 use scancraft_align::quality::QualityConfig;
-use scancraft_align::{compose, evaluate, merge, probe, refit_free_passes_excluding, refine_global, rigid, Agreement, MergeConfig, MergeInput, Oriented, PassCloud, Plane, Quality, RefineConfig, RefineInput, RefineResult, Verdict};
+use scancraft_align::{compose, evaluate, merge, probe, refit_weak_placements, refine_global, rigid, Agreement, MergeConfig, MergeInput, Oriented, PassCloud, Plane, Quality, RefineConfig, RefineInput, RefineResult, Verdict, WeakInput};
 use scancraft_core::Transform;
 use scancraft_fusion::segment::{segment_object, SegmentConfig, SegmentLabel};
 use scancraft_io::{import_scan, UnitsHint};
@@ -168,39 +168,15 @@ pub fn align_scans(scans: &[Scan], options: &Options) -> Outcome {
     }
     let refine_s = t1.elapsed().as_secs_f32();
     // Each placed pass alone against the union of the others: a weakly held placement (a rim-only
-    // overlap) is pulled to the pose the rest of the evidence supports, and stays flagged.
-    let mut weak = vec![None; scans.len()];
-    {
-        let connected: Vec<usize> = (0..scans.len()).filter(|&k| poses[k].is_some()).collect();
-        let inputs: Vec<RefineInput> = connected.iter().map(|&k| RefineInput { cloud: &passes[k], pose: poses[k].unwrap(), fixed: k == options.reference }).collect();
-        // As the app's Align All: a Poor or ambiguous placement is not evidence of where the
-        // others belong and is left out of their unions (it is still re-fitted itself); the
-        // reference stays whatever its fit.
-        let quality_config = QualityConfig::for_sample(1.5);
-        let excluded: Vec<bool> = connected
-            .iter()
-            .map(|&k| {
-                if k == options.reference {
-                    return false;
-                }
-                let model = PassCloud {
-                    points: connected.iter().filter(|&&j| j != k).flat_map(|&j| transform_oriented(&passes[j].points, &poses[j].unwrap())).collect(),
-                    ..PassCloud::default()
-                };
-                graph.ambiguous[k].is_some() || evaluate(&passes[k], &model, &poses[k].unwrap(), quality_config).verdict() == Verdict::Poor
-            })
-            .collect();
-        // As the app's Align All: a pass the union moves was held weakly, and the re-fit's pose
-        // is taken when it fits at least as well.
-        for r in refit_free_passes_excluding(&inputs, &excluded, &options.refine_config) {
-            if r.slid() {
-                weak[connected[r.index]] = Some(r.slid_mm);
-                if r.fits_at_least_as_well() {
-                    poses[connected[r.index]] = Some(r.pose);
-                }
-            }
-        }
-    }
+    // overlap) is pulled to the pose the rest of the evidence supports, and stays flagged. This
+    // is the library function the app's Align All calls (`refit_weak_placements`): both
+    // conditions (slid and fits at least as well), two rounds and the same Poor / ambiguous
+    // exclusion, scored with views and support.
+    let weak = {
+        let inputs: Vec<WeakInput> = passes.iter().enumerate().map(|(k, cloud)| WeakInput { cloud, reference: k == options.reference, ambiguous: graph.ambiguous[k].is_some() }).collect();
+        // The app measures on a 1.5 mm grid.
+        refit_weak_placements(&inputs, &mut poses, 1.5, &options.refine_config)
+    };
     let pairs = pair_stats(&passes, &poses);
     Outcome { graph, graph_poses, poses, refine, refined_poses, refine_rejected, graph_pairs, pairs, weak, align_s, refine_s }
 }
