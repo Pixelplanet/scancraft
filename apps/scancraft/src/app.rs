@@ -6846,7 +6846,7 @@ mod tests {
         // The selected pass's rows say it after Accept (they used to lose it with the preview).
         let ctx = egui::Context::default();
         scancraft_ui::fonts::install(&ctx);
-        let out = ctx.run_ui(egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(300.0, 2000.0))), ..Default::default() }, |ui| {
+        let out = crate::test_frame::run_ui(&ctx, egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(300.0, 2000.0))), ..Default::default() }, |ui| {
             crate::ui_panels::selection_for_test(&mut app, ui);
         });
         let mut texts = Vec::new();
@@ -6891,7 +6891,7 @@ mod tests {
     fn selection_texts(app: &mut ScanCraftApp) -> Vec<String> {
         let ctx = egui::Context::default();
         scancraft_ui::fonts::install(&ctx);
-        let out = ctx.run_ui(egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(300.0, 3000.0))), ..Default::default() }, |ui| {
+        let out = crate::test_frame::run_ui(&ctx, egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(300.0, 3000.0))), ..Default::default() }, |ui| {
             crate::ui_panels::selection_for_test(app, ui);
         });
         let mut texts = Vec::new();
@@ -12056,7 +12056,7 @@ mod tests {
     fn live_ai_texts(app: &mut ScanCraftApp, ctx: &egui::Context) -> String {
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(340.0, 900.0));
         let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
-        let out = ctx.run_ui(input, |ui| {
+        let out = crate::test_frame::run_ui(&ctx, input, |ui| {
             ui.set_width(300.0);
             scancraft_ui::kit::scope(ui, |ui| crate::ui_ai::scan_live_ai_controls(app, ui));
         });
@@ -12153,7 +12153,7 @@ mod tests {
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(340.0, 900.0));
         let run = |app: &mut ScanCraftApp, events: Vec<egui::Event>| {
             let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
-            ctx.run_ui(input, |ui| {
+            crate::test_frame::run_ui(&ctx, input, |ui| {
                 ui.set_width(300.0);
                 scancraft_ui::kit::scope(ui, |ui| crate::ui_ai::scan_live_ai_controls(app, ui));
             })
