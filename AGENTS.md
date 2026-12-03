@@ -139,7 +139,9 @@ Kept in `docs/HANDOFF.md` (sections 1, 5 and 6) and `docs/architecture/scan-mode
 In short: every POP 4 mode works on a static scene on firmware v5.3.99; scanning with a moving
 scanner is the next thing to test; Global Marker workflow, Auto Turntable and the factory laser
 model are not built; USB works on Windows in the driver (phases 0-3: discovery, connect,
-Full-field HD without colour) but has not been tried in the app yet (phase 4).
+Full-field HD without colour) and a scripted app run over USB worked (find, connect, preview,
+scan, save, exact replay); plug/unplug, a moving-scanner scan and the review findings
+(`docs/reports/2026-12-03-usb-phase3-review.md`) are open.
 
 ## Session Log
 
@@ -768,3 +770,10 @@ Full-field HD without colour) but has not been tried in the app yet (phase 4).
   in the app (scripted run) Find Scanners lists the USB scanner, preview, scan, save and replay
   work; USB frames now read the in-band frame counter, so a pass replays exactly (33 frames,
   0.000 mm).
+- 2026-12-04 (agent pool, docs only) — **Status documents refreshed** after the 2026-12-03
+  merges: open-issues "State on 2026-12-04" (live AI mask gating merged, real SAM 2.1 / GPU /
+  scanner run and mask recording open; USB phase 3 merged with the review's 4 medium and 10 low
+  findings open; mesh edit tools §4.7 planned, not started), USB status made consistent (a
+  scripted app run over USB worked; plug/unplug and a moving-scanner scan are open), HANDOFF §3
+  notes the missing USB recovery path, document map extended, dev build as a pool script step
+  in `packaging/cross/README.md`. Report: `docs/reports/2026-12-04-docs-refresh.md`.
