@@ -874,7 +874,7 @@ pub fn save_carrying(dir: &Path, project: &StoredProject, previous: Option<&Path
             raw_recording: p.meta.raw_recording.clone(),
             table_cut: p.meta.table_cut.as_ref().map(table_cut_record),
             other: {
-                let mut other = object_set_fields(p.meta.object_set, p.edit.as_deref());
+                let mut other = object_set_fields(p.meta.object_set, p.edit.as_deref(), &whole_pass_basis(p.frames, p.keyframes.iter().filter(|k| !k.discarded).count(), p.surface.as_ref().map_or(0, |s| s.points.len())));
                 other.insert(PLACEMENT_DOUBT_FIELD.to_string(), placement_doubt_value(p.meta.alignment, &p.meta.transform));
                 other.insert(ALIGN_CHECK_FIELD.to_string(), align_check_value(p.meta.alignment, &p.meta.transform));
                 other
@@ -974,6 +974,7 @@ pub fn load(path: &Path) -> Result<StoredProject, String> {
             Some(file) => read_rgb_keyframes(dir, file).map_err(|e| format!("the colour keyframes of {} cannot be read ({e})", record.name))?,
             None => Vec::new(),
         };
+        let whole_basis_now = whole_pass_basis(record.frames, kfs.iter().filter(|k| !k.discarded).count(), surface.as_ref().map_or(0, |s| s.points.len()));
         passes.push(StoredPass {
             id: record.id,
             name: record.name.clone(),
@@ -1000,7 +1001,8 @@ pub fn load(path: &Path) -> Result<StoredProject, String> {
                 object_set: record.other.get(OBJECT_SET_FIELD).and_then(|v| v.as_bool()).unwrap_or(false)
                     && match edit.as_deref() {
                         Some(e) => record.other.get(OBJECT_SET_SURFACE_FIELD).and_then(|v| v.as_str()) == Some(surface_fingerprint(e).as_str()),
-                        None => record.other.get(OBJECT_SET_SURFACE_FIELD).and_then(|v| v.as_str()).is_none_or(str::is_empty),
+                        // Empty: written by a build that did not record the basis; kept.
+                        None => record.other.get(OBJECT_SET_SURFACE_FIELD).and_then(|v| v.as_str()).is_none_or(|f| f.is_empty() || f == whole_basis_now),
                     },
             },
             keyframes: kfs.into_iter().map(from_record).collect(),
@@ -1169,14 +1171,27 @@ fn surface_fingerprint(edit: &PointCloud) -> String {
 /// The pass record's own fields for `object_set`. Written also when `false`: saving over a
 /// project file carries a field the new record lacks over from the old file
 /// (`carry_unknown_fields`), which would bring back a flag Reset Cleaning cleared.
-fn object_set_fields(object_set: bool, edit: Option<&PointCloud>) -> serde_json::Map<String, serde_json::Value> {
+fn object_set_fields(object_set: bool, edit: Option<&PointCloud>, whole_basis: &str) -> serde_json::Map<String, serde_json::Value> {
     let mut m = serde_json::Map::new();
-    // An object set for the whole pass has no cleaned surface: it is written without a
-    // fingerprint, and the empty fingerprint is what tells a later load that the flag belongs to
-    // the pass as a whole rather than to a cleaned surface it no longer has.
+    // An object set for the whole pass has no cleaned surface: its "fingerprint" is the basis of
+    // the pass as a whole (frame count, kept keyframes, imported points), so a later load can see
+    // that the pass has changed since (`whole_pass_basis`).
+    let surface = match (object_set, edit) {
+        (false, _) => String::new(),
+        (true, Some(e)) => surface_fingerprint(e),
+        (true, None) => whole_basis.to_string(),
+    };
     m.insert(OBJECT_SET_FIELD.to_string(), serde_json::Value::Bool(object_set));
-    m.insert(OBJECT_SET_SURFACE_FIELD.to_string(), serde_json::Value::String(edit.filter(|_| object_set).map(surface_fingerprint).unwrap_or_default()));
+    m.insert(OBJECT_SET_SURFACE_FIELD.to_string(), serde_json::Value::String(surface));
     m
+}
+
+/// What an object accepted for a whole (uncleaned) pass was judged on: the frames captured, the
+/// keyframes kept and the points of an imported surface. A pass that was continued or had a frame
+/// discarded or restored since (by a version that does not take the choice back) no longer
+/// matches, and the choice is dropped when the project is read.
+fn whole_pass_basis(frames: u64, kept_keyframes: usize, surface_points: usize) -> String {
+    format!("pass:{frames}:{kept_keyframes}:{surface_points}")
 }
 
 fn table_cut_record(t: &scancraft_fusion::KnownTable) -> files::TableCutRecord {

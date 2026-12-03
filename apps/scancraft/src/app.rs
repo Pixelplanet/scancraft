@@ -1724,9 +1724,20 @@ impl ScanCraftApp {
                     self.budget_reached = false;
                     let config = self.worker_config();
                     let continued = self.continue_pass.take().and_then(|id| self.passes.iter_mut().find(|p| p.id == id));
+                    let mut dropped_choice: Option<String> = None;
                     let (id, tracker, verb) = match continued {
                         Some(pass) => {
                             pass.layer.visible = true;
+                            // An object the user accepted for the whole pass belongs to the points
+                            // it was judged on: the frames about to come (table, clutter) were
+                            // never seen. Merge isolates the object again unless it is accepted
+                            // anew (a cleaned pass cannot be continued, so there is no surface
+                            // choice to lose).
+                            if pass.meta.object_set {
+                                pass.meta.object_set = false;
+                                pass.mask = isolation::cache_for(pass.meta.table_cut, false);
+                                dropped_choice = Some(pass.name.clone());
+                            }
                             self.capture_markers = pass.markers.iter().map(|m| project::PassMarker { matched: false, ..*m }).collect();
                             (pass.id, pass.tracker.clone(), "Continuing")
                         }
@@ -1772,6 +1783,12 @@ impl ScanCraftApp {
                             (id, tracker, "Capturing")
                         }
                     };
+                    if let Some(name) = dropped_choice {
+                        // A project change (it is saved with the pass): the close and quit
+                        // questions must be able to ask about it.
+                        let _ = self.generation();
+                        self.show_toast(format!("{name}: the accepted object is taken back, because new frames are coming in. Accept it again, or isolate the object, after the scan."));
+                    }
                     self.active_pass = Some(id);
                     self.selection = Some(Node::Pass(id));
                     self.paused_flag = Arc::new(AtomicBool::new(false));
@@ -2322,6 +2339,20 @@ impl ScanCraftApp {
         });
     }
 
+    /// An object accepted for the whole pass belongs to the frames it was judged on: when the
+    /// user discards or restores frames the pass's surfaces change, and Merge would take the
+    /// new ones whole without anyone having looked at them. Takes the choice back (call after the
+    /// undo snapshot, so Undo brings it back with the old frames) and says so.
+    fn take_back_whole_pass_object(&mut self, pass: u32) {
+        let Some(p) = self.passes.iter_mut().find(|p| p.id == pass && p.meta.object_set && p.edit.is_none()) else { return };
+        p.meta.object_set = false;
+        p.mask = isolation::cache_for(p.meta.table_cut, false);
+        let name = p.name.clone();
+        // A saved flag changed: the close and quit questions must ask.
+        let _ = self.generation();
+        self.show_toast(format!("{name}: the accepted object is taken back, because the frames changed. Accept it again, or isolate the object."));
+    }
+
     /// Discard (or restore) one keyframe of a pass and rebuild the pass from the kept ones.
     pub fn set_frame_discarded(&mut self, pass: u32, frame: u64, discarded: bool) {
         if !self.can_edit_frames() {
@@ -2334,6 +2365,7 @@ impl ScanCraftApp {
         let Some(tracker) = self.passes.iter().find(|p| p.id == pass).map(|p| p.tracker.clone()) else { return };
         let verb = if discarded { "Discarded" } else { "Restored" };
         self.record(self.snapshot(&format!("{} Frame {frame}", if discarded { "Discard" } else { "Restore" })));
+        self.take_back_whole_pass_object(pass);
         self.spawn_tracker_job(if discarded { "Discarding frame" } else { "Restoring frame" }, pass, tracker, move |t| {
             if t.set_discarded(frame, discarded) {
                 format!("{verb} frame {frame}")
@@ -2356,6 +2388,7 @@ impl ScanCraftApp {
         let tracker = p.tracker.clone();
         let n = p.keyframes.iter().filter(|k| k.id >= frame && !k.discarded).count();
         self.record(self.snapshot(&format!("Discard Frames from {frame}")));
+        self.take_back_whole_pass_object(pass);
         self.spawn_tracker_job("Discarding frames", pass, tracker, move |t| {
             t.discard_from(frame);
             format!("Discarded {n} frame{} from frame {frame} on", if n == 1 { "" } else { "s" })
@@ -2876,7 +2909,9 @@ impl ScanCraftApp {
             // The cache follows the flags at once (also when the surface cannot be read below).
             self.passes[i].mask = isolation::new_cache();
             if !was_cleaned {
-                // The points are as scanned: only the accepted object goes (no results to drop).
+                // The points are as scanned: only the accepted object goes, which is a project
+                // change like setting it was (the close and quit questions must ask).
+                let _ = self.generation();
                 names.push(self.passes[i].name.clone());
                 continue;
             }
@@ -2898,7 +2933,11 @@ impl ScanCraftApp {
             p.tinted = None;
             names.push(p.name.clone());
         }
-        self.invalidate_after_cleaning(&reset, "Reset Cleaning changed the scans");
+        // Taking back an accepted object changes no points, so nothing made from them goes
+        // (neither the merged model nor the mesh: accepting it dropped nothing either).
+        if !reset.is_empty() {
+            self.invalidate_after_cleaning(&reset, "Reset Cleaning changed the scans");
+        }
         self.say(Tone::Normal, format!("Reset the cleaning of {}", names.join(", ")));
     }
 
@@ -10759,6 +10798,118 @@ mod tests {
         assert!(app.passes[0].edit.is_none(), "the points were never changed");
         app.undo();
         assert!(app.passes[0].meta.object_set && app.passes[0].mask.object_set, "Undo brings the choice back");
+    }
+
+    #[test]
+    fn a_whole_pass_object_is_tied_to_the_pass_it_was_judged_on_when_the_project_is_reopened() {
+        // Verification item N1 (saved side): the flag of an object accepted for the whole pass is
+        // saved with a basis (frames, kept keyframes, imported points). A file whose pass no
+        // longer matches (another build continued it and kept the unknown field) drops the flag;
+        // a file from the build before the basis (empty) keeps it.
+        let dir = temp_dir("object-set-whole");
+        let mut app = app();
+        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+        app.mark_object_set(&[1]);
+        let _ = app.generation();
+        let project = dir.join("project");
+        app.save_project(project.clone());
+        finish_job(&mut app);
+        release(&mut app);
+        let file = std::fs::read_dir(&project).unwrap().flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|e| e == "scancraft")).expect("project file");
+        let original = std::fs::read_to_string(&file).unwrap();
+        let mut json: serde_json::Value = serde_json::from_str(&original).unwrap();
+        let basis = json["passes"][0]["object_set_surface"].as_str().expect("basis").to_string();
+        assert!(basis.starts_with("pass:"), "{basis}");
+        let reopen = |text: &str| {
+            std::fs::write(&file, text).unwrap();
+            let mut again = self::app();
+            again.open_project(project.clone());
+            finish_job(&mut again);
+            let set = again.passes[0].meta.object_set;
+            release(&mut again);
+            set
+        };
+        assert!(reopen(&original), "the pass as saved keeps its accepted object");
+        json["passes"][0]["object_set_surface"] = serde_json::Value::String("pass:0:0:1".into());
+        assert!(!reopen(&serde_json::to_string_pretty(&json).unwrap()), "a pass that has other points than it was judged on does not keep it");
+        json["passes"][0]["object_set_surface"] = serde_json::Value::String(String::new());
+        assert!(reopen(&serde_json::to_string_pretty(&json).unwrap()), "an empty basis (written before it existed) keeps the choice");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reset_cleaning_of_a_whole_pass_object_is_a_project_change_and_drops_no_results() {
+        // Verification items N2 and N3 of docs/reports/2026-12-03-ui-round-4.md: taking back an
+        // object accepted for the whole pass changes the saved file (the close question must ask)
+        // and no points, so the merged model and the mesh stay.
+        let mut app = app();
+        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+        app.mark_object_set(&[1]);
+        let _ = app.generation();
+        let mesh = Mesh::default();
+        let analysis = Mesher::analyze(&mesh);
+        let g = app.generation();
+        app.mesh = Some(MeshLayer::new(mesh, analysis, g));
+        app.project.saved_generation = app.next_generation;
+        assert!(!app.dirty(), "saved");
+        app.reset_cleaning_of(&[1]);
+        assert!(!app.passes[0].meta.object_set);
+        assert!(app.dirty(), "Reset Cleaning of a whole-pass object must ask to save on close");
+        assert!(app.mesh.is_some(), "no point changed, so the mesh stays");
+        assert!(!app.toast.as_ref().is_some_and(|t| t.0.contains("deleted")), "{:?}", app.toast.as_ref().map(|t| t.0.as_str()));
+    }
+
+    #[test]
+    fn continuing_a_pass_takes_back_the_object_accepted_for_the_whole_pass() {
+        // Verification item N1: the object choice belongs to the points it was made on. Frames
+        // added by Continue Pass were never judged (table, clutter), so they must not go into
+        // Merge whole.
+        let mut app = app();
+        simulator(&mut app, scancraft_driver::mock::MockMotion { period_ms: 60, ..Default::default() });
+        let id = capture_pass(&mut app, ScanConfig { color_texture: false, ..ScanConfig::default() }, 5);
+        app.mark_object_set(&[id]);
+        assert!(app.passes[0].meta.object_set && app.passes[0].mask.object_set && app.passes[0].edit.is_none());
+        app.project.saved_generation = app.next_generation;
+        app.continue_scan(id);
+        pump(&mut app, Duration::from_secs(60), "the capture to continue", &|a| a.capture == Capture::Running);
+        assert!(!app.passes[0].meta.object_set && !app.passes[0].mask.object_set, "the accepted object is taken back when new frames start");
+        assert!(app.dirty(), "the saved flag changed: the close question must ask");
+        assert!(app.toast.as_ref().is_some_and(|t| t.0.contains("accepted object is taken back")), "{:?}", app.toast.as_ref().map(|t| t.0.as_str()));
+        app.stop_scan();
+        pump(&mut app, Duration::from_secs(60), "the capture to stop", &|a| a.capture == Capture::Idle);
+        settle_capture(&mut app, id);
+        assert!(!app.passes[0].meta.object_set, "still not set after the scan");
+    }
+
+    #[test]
+    fn discarding_or_restoring_a_frame_takes_back_the_object_accepted_for_the_whole_pass() {
+        // Verification item N1, second path: a pass rebuilt from other frames has other surfaces
+        // than the ones the choice was made on. Undo brings the choice back with the old frames.
+        let mut app = app();
+        simulator(&mut app, scancraft_driver::mock::MockMotion { period_ms: 60, ..Default::default() });
+        let id = capture_pass(&mut app, ScanConfig { color_texture: false, ..ScanConfig::default() }, 12);
+        let kept = app.passes[0].keyframes.iter().filter(|k| !k.discarded).count();
+        assert!(kept >= 2, "the simulator keeps several keyframes ({kept})");
+        let frame = app.passes[0].keyframes.iter().rev().find(|k| !k.discarded).map(|k| k.id).expect("a kept frame");
+        // Discarding a frame, then (after accepting the object again) restoring it.
+        for restore in [false, true] {
+            if restore {
+                app.set_frame_discarded(id, frame, true);
+                pump(&mut app, Duration::from_secs(60), "the discard", &|a| a.busy.is_none());
+            }
+            app.mark_object_set(&[id]);
+            app.project.saved_generation = app.next_generation;
+            app.toast = None;
+            app.set_frame_discarded(id, frame, !restore);
+            pump(&mut app, Duration::from_secs(60), "the rebuild", &|a| a.busy.is_none());
+            assert!(!app.passes[0].meta.object_set && !app.passes[0].mask.object_set, "restore {restore}: the object was judged on other frames: {}", app.status);
+            assert!(app.dirty(), "restore {restore}: a saved flag changed");
+            assert!(app.toast.as_ref().is_some_and(|t| t.0.contains("accepted object is taken back")), "restore {restore}: {:?}", app.toast);
+            app.undo();
+            pump(&mut app, Duration::from_secs(60), "the undo", &|a| a.busy.is_none());
+            assert!(app.passes[0].meta.object_set, "restore {restore}: Undo brings the choice back with the old frames");
+            app.reset_cleaning_of(&[id]);
+        }
     }
 
     #[test]
