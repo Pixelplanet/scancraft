@@ -63,9 +63,11 @@ Why not Debian's Wine, and why unpack instead of `apt-get install winehq-stable`
   So `setup_wine.sh` unpacks `wine-stable`, `wine-stable-amd64` and `wine-stable-i386` side by
   side (the `i386-unix` directory is removed) and the 64-bit loader runs `ISCC.exe` with them.
 
-On a normal Debian/Ubuntu machine `apt-get install winehq-stable` works as well; the repository
-is <https://dl.winehq.org/wine-builds/debian/> with WineHQ's key, fingerprint
-`D43F 6401 4536 9C51 D786  DDEA 76F1 A20F F987 672F`. Then set `WINE=/usr/bin/wine`.
+On a normal Debian/Ubuntu machine `apt-get install winehq-stable` works as well:
+`WINE_VIA_APT=1 packaging/cross/setup_wine.sh` adds the repository
+(<https://dl.winehq.org/wine-builds/debian/>) after checking WineHQ's key fingerprint
+`D43F640145369C51D786DDEA76F1A20FF987672F` and installs it. (On the DHI-pinned pool image that
+fails with the libgcc conflict above.) Then `WINE=/usr/bin/wine` points the build at it.
 
 The scripts pick Wine in this order: `$WINE`, `$CACHE/winehq/bin/wine`, `wine` in `PATH`.
 `WINE_MODE=docker` (or `auto` with no native Wine at all) uses the community image

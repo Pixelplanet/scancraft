@@ -50,13 +50,16 @@ libgcc-s1:amd64 = 14.2.0-19+deb13u0+dhi9 is selected
 → apt proposes removing gcc, clang, libstdc++-14-dev and 42 more packages
 ```
 
-(Confirmed with `apt-get install winehq-stable` after `dpkg --add-architecture i386`.) In WoW64
+(Confirmed with `apt-get install winehq-stable` after `dpkg --add-architecture i386`; the same
+through `WINE_VIA_APT=1 setup_wine.sh` exits 100 with the solver showing this chain.) In WoW64
 mode the 32-bit DLLs are pure PE files and do not need 32-bit Unix libraries, so `setup_wine.sh`
 unpacks `wine-stable`, `wine-stable-amd64` and `wine-stable-i386` side by side into
 `$CACHE/winehq` (dropping `i386-unix`) and the 64-bit loader runs `ISCC.exe`. The packages are
-pinned by version (`11.0.0.0~trixie-1`) and SHA-256. On a machine without the DHI pin,
-`apt-get install winehq-stable` works too (key fingerprint
-`D43F 6401 4536 9C51 D786  DDEA 76F1 A20F F987 672F`).
+pinned by version (`11.0.0.0~trixie-1`) and SHA-256. The alternative path `WINE_VIA_APT=1` adds
+the `dl.winehq.org` repository after checking the key fingerprint
+`D43F640145369C51D786DDEA76F1A20FF987672F` (verified: the check prints the fingerprint and
+refuses on a mismatch), then installs `winehq-stable` with apt — that works on machines without
+the DHI pin.
 
 Also needed: an X display. With `DISPLAY` unset the Inno Setup installer exits immediately and
 creates nothing even with `/VERYSILENT`; `build_windows.sh` starts a private `Xvfb` for it.
@@ -111,11 +114,10 @@ too and are in the zip.
 
 ## Timings
 
-Sandbox: 6 vCPU, 13 GB RAM, Debian trixie. `RUSTC_WRAPPER=sccache` was set in the pool image; the
-"build" numbers below had warm sccache hits for the dependencies (a truly cold compile will be
-longer, the link time is not affected).
+Sandbox: 6 vCPU, 13 GB RAM, Debian trixie.
 
-Cold (empty `$CACHE`, first run):
+Cold — empty `$CACHE`, empty target dir, **`RUSTC_WRAPPER=` (no sccache)**, first run on a
+machine with only the apt prerequisites:
 
 | Step | Time |
 | --- | --- |
@@ -123,15 +125,39 @@ Cold (empty `$CACHE`, first run):
 | `setup_wine.sh` (download 228 MB, unpack, first prefix) | 10 s |
 | `cargo-xwin` download + unpack | 3 s |
 | `xwin cache xwin` (CRT + SDK, 631 MB) | 6 min 07 s |
-| `build_windows.sh` build step (app + 4 examples) | 218 s |
+| `build_windows.sh` build step (app + 4 examples, from scratch) | **212 s** |
 | zip | 2 s |
 | installer (ISCC under Wine; setup install 2 s, compile 8 s) | 10 s |
 | checks | <1 s |
+| whole cold `build_windows.sh` | 3 min 35 s |
 
-Warm (`SKIP_BUILD=1`, everything cached): zip 2 s, installer 10 s, checksums 0 s — 15.6 s total.
+Warm: with the caches in place and no source change the build step is a no-op (a few seconds);
+after a new commit (build.rs reruns) it is a relink: 55 s for the app plus the tools. Zip 2 s,
+installer 10 s, checks. A full `dev_release.sh` (Windows + Linux) warm: **2 min 13 s**
+(Windows 70 s, Linux tarball 59 s, release 4 s).
 
-The numbers of the `dev_release.sh` runs (cold and warm) are in `result.md` of the job and in
-the release notes; this table is the per-step view.
+`sccache` made almost no difference here (218 s with, 212 s without): the crate set is small
+enough that 6 cores compile it in about three minutes; the thin-LTO link is the tail.
+
+## The dev release
+
+`dev_release.sh` (warm) creates the draft release **`build-<short sha>`** from the branch tip
+(a draft's URL is `.../releases/tag/untagged-…` until it is published; `gh release list` shows
+the name and `gh release view build-<sha>` the assets). The run measured here, `build-15c1fb5`
+at commit `15c1fb5`:
+
+| File | Size | SHA-256 |
+| --- | --- | --- |
+| `scancraft-0.3.0-windows-x64.zip` | 22 090 759 B | `9e9b793d…3e3b261` |
+| `ScanCraft-Setup-0.3.0.exe` | 16 180 284 B | `a694fcb8…358ba66` |
+| `scancraft-0.3.0-linux-x64.tar.gz` | 15 215 188 B | `9022b7b4…0d225a431` |
+| `SHA256SUMS` | 289 B | (covers the three) |
+
+`sha256sum -c SHA256SUMS` passes locally on the uploaded files; the exe from the zip contains
+commit `15c1fb56…` and its log line reads `ScanCraft 0.3.0 (15c1fb5)` with no "modified" flag.
+`dev_release.sh` refuses `v*` tags (tested: `TAG=v1.2.3` exits 2 before building), and
+`build_windows.sh` without `SCANCRAFT_ACCEPT_MSVC_LICENSE=1` prints the licence text and selects
+`x86_64-pc-windows-gnu` (tested).
 
 ## Not verified
 
