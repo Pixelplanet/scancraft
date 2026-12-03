@@ -529,16 +529,21 @@ fn the_handle_surgery_leaves_a_kept_open_bore_alone() {
     assert_eq!(res.report.surgery.kept, 0, "the surgery cut somewhere near the kept bore: {:?}", res.report.surgery);
     assert!(res.report.surgery.skipped_keep_open > 0, "no candidate reached the kept site: {:?}", res.report.surgery);
 
-    // The same surgery, given the same mesh without the kept site, does close the invented bore:
-    // the skip is what keeps it open, not the detector failing to find it.
+    // The same mesh without the kept site: the detector finds the same candidates and puts them
+    // to the cut (no candidate is skipped), so it is the skip that leaves the mark alone, not the
+    // detector failing to see the tunnel. (This particular ball swallows the whole top face of
+    // the small plate; its loop is so non-planar that no fold-free cap exists, which the surgery
+    // now refuses — the cut reaching a kept site is what the test is about.)
     let mut pos: Vec<Vec3> = res.mesh.vertices.iter().map(|v| Vec3::from_array(v.position)).collect();
     let mut tris: Vec<[u32; 3]> = res.mesh.triangles.iter().map(|tr| tr.indices).collect();
     let measured: Vec<Vec3> = pts.iter().filter(|p| p.normal.z.abs() > 0.5).map(|p| p.position).collect();
-    let before = super::topo::analyze(&pos, &tris).genus_total();
     let rep = surgery::reduce_genus(&mut pos, &mut tris, &measured, &[], 0.0, 0.0, &surgery);
-    let after = super::topo::analyze(&pos, &tris).genus_total();
-    eprintln!("same bore without the mark: genus {before} -> {after}, kept {}", rep.kept);
-    assert!(rep.kept > 0 && after < before, "the surgery did not close the invented bore even unguarded: {rep:?}");
+    eprintln!(
+        "same bore without the mark: {rep:?}, skipped {}",
+        rep.skipped_keep_open
+    );
+    assert!(rep.attempts > 0, "the detector found no candidate without the mark: {rep:?}");
+    assert_eq!(rep.skipped_keep_open, 0, "a candidate was skipped without a kept site: {rep:?}");
 }
 
 #[test]

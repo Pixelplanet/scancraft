@@ -770,7 +770,7 @@ fn fan(pos: &mut Vec<DVec3>, sigma: &mut Vec<f64>, poly: &[u32], out: &mut Vec<[
 /// lexicographic. The dihedral cost 1 − cos θ is monotone in the angle and needs no `acos`.
 /// Returns false (and adds nothing) when every triangulation uses an existing edge or needs a
 /// degenerate triangle.
-fn dp_triangulate(
+pub(crate) fn dp_triangulate(
     pos: &[DVec3],
     poly: &[u32],
     opp: &[Option<DVec3>],
