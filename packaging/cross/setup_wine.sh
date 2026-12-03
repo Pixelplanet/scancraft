@@ -22,6 +22,10 @@ set -euo pipefail
 
 CACHE="${CACHE:-$HOME/.cache/scancraft-windows}"
 WINE_ROOT="${WINE_ROOT:-$CACHE/winehq}"
+# One prefix for every build script. It does not depend on where Wine lives: build_windows.sh
+# and test_installer_wine.sh default to the same path, also after WINE_VIA_APT=1 (where the Wine
+# tree is $CACHE/wine-system instead).
+PREFIX="${WINEPREFIX:-$CACHE/winehq/prefix}"
 WINE_VERSION="${WINE_VERSION:-11.0.0.0~trixie-1}"
 WINE_SUITE="${WINE_SUITE:-trixie}"
 BASE="${WINE_BASE_URL:-https://dl.winehq.org/wine-builds/debian}"
@@ -40,12 +44,17 @@ need() { command -v "$1" >/dev/null 2>&1 || { echo "missing tool: $1 ($2)" >&2; 
 install_via_apt() { # the repository way: needs root and a working i386 multiarch
     need curl "download the WineHQ key"
     need gpg "check the WineHQ key fingerprint"
-    local key fp
+    local key fp count
     key="$(mktemp)"
     curl -sSfL --retry 3 -o "$key" "https://dl.winehq.org/wine-builds/winehq.key"
-    fp="$(gpg --show-keys --with-colons "$key" 2>/dev/null | awk -F: '/^fpr:/{print $10; exit}')"
-    if [ "$fp" != "$WINEHQ_KEY_FINGERPRINT" ]; then
-        echo "WineHQ key fingerprint '$fp' is not $WINEHQ_KEY_FINGERPRINT; refusing" >&2
+    # Only the primary keys' fingerprints: subkey fpr records are not separate keys. Exactly one
+    # primary key must be in the file, or the whole file must not be dearmored into the keyring.
+    fp="$(gpg --show-keys --with-colons "$key" 2>/dev/null | awk -F: '
+        /^pub:/ { primary = 1; next }
+        /^fpr:/ && primary { print $10; primary = 0 }')"
+    count="$(printf '%s\n' "$fp" | grep -c . || true)"
+    if [ "$count" != 1 ] || [ "$fp" != "$WINEHQ_KEY_FINGERPRINT" ]; then
+        echo "WineHQ key has primary fingerprints '$fp' (need exactly one, $WINEHQ_KEY_FINGERPRINT); refusing" >&2
         rm -f "$key"; exit 1
     fi
     echo "WineHQ key fingerprint ok ($fp)"
@@ -57,7 +66,7 @@ install_via_apt() { # the repository way: needs root and a working i386 multiarc
     sudo apt-get update -qq
     sudo apt-get install -y --no-install-recommends "winehq-stable=$WINE_VERSION"
     WINE_BIN="$(command -v wine)"
-    # Only where the prefix lives; the system Wine's own files stay in /opt/wine-stable.
+    # The system Wine's own files stay in /opt/wine-stable; the prefix is $PREFIX, unchanged.
     WINE_ROOT="$CACHE/wine-system"
 }
 
@@ -85,7 +94,11 @@ if [ -z "$WINE_BIN" ]; then
                 exit 1
             }
         done
-        rm -rf "$WINE_ROOT"; mkdir -p "$WINE_ROOT"
+        # Replace an older unpacked Wine, but never the prefix (it lives inside $WINE_ROOT by
+        # default and takes minutes to make; this branch also triggers when only `wine --version`
+        # failed).
+        mkdir -p "$WINE_ROOT"
+        find "$WINE_ROOT" -mindepth 1 -maxdepth 1 ! -path "$PREFIX" -exec rm -rf {} +
         for row in "${DEBS[@]}"; do
             IFS='|' read -r pkg arch sha <<<"$row"
             dpkg-deb -x "$tmp/${pkg}_${WINE_VERSION}_${arch}.deb" "$tmp/root"
@@ -99,10 +112,10 @@ if [ -z "$WINE_BIN" ]; then
     WINE_BIN="$WINE_ROOT/bin/wine"
 fi
 
-# One prefix only, reused by every build. wineboot returns before its background job has
-# installed wine.inf, so wait for the 32-bit Windows DLLs it unpacks (syswow64); a prefix
-# without them cannot run ISCC.exe.
-prefix="${WINEPREFIX:-$WINE_ROOT/prefix}"
+# One prefix only, reused by every build ($PREFIX, the same default build_windows.sh uses).
+# wineboot returns before its background job has installed wine.inf, so wait for the 32-bit
+# Windows DLLs it unpacks (syswow64); a prefix without them cannot run ISCC.exe.
+prefix="$PREFIX"
 if [ ! -f "$prefix/drive_c/windows/syswow64/kernel32.dll" ]; then
     echo "creating the Wine prefix $prefix (one to three minutes)"
     WINEPREFIX="$prefix" WINEDLLOVERRIDES='mscoree,mshtml=' WINEDEBUG=-all \
