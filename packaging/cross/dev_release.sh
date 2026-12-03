@@ -73,6 +73,10 @@ cat "$notes"
 if [ "${DRY_RUN:-}" = 1 ]; then
     echo "DRY_RUN=1: not creating release $TAG"
 else
+    # A release can only point at a commit GitHub knows (it answered 422 otherwise).
+    slug="$(gh repo view --json nameWithOwner --jq .nameWithOwner)"
+    gh api "repos/$slug/commits/$commit" >/dev/null 2>&1 || {
+        echo "commit $commit is not on GitHub: push the branch first" >&2; exit 1; }
     step "release (draft)" gh release create "$TAG" --draft --target "$commit" --title "$TAG" \
         --notes-file "$notes" "$zip" "$setup" "$tarball" "$OUT/SHA256SUMS"
     url="$(gh release view "$TAG" --json url --jq .url)"
