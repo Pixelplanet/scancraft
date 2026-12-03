@@ -32,6 +32,11 @@ Without that variable the script says it is falling back and builds the GNU targ
 which needs no Microsoft files. `TARGET=gnu` asks for GNU on purpose. The SDK/CRT stay in
 `$CACHE/xwin` (631 MB), so later runs download nothing.
 
+The SDK and CRT are requested by exact version (`XWIN_SDK_VERSION=10.0.26100`,
+`XWIN_CRT_VERSION=14.44.17.14`, VS 17 channel), not as "latest", and the build checks the
+versions of the cached payloads afterwards and refuses a cache filled with others (delete
+`$CACHE/xwin` to fetch the pinned set). `build-info.txt` records the resolved versions.
+
 ## Prerequisites
 
 | Need | How | Notes |
@@ -75,6 +80,10 @@ The scripts pick Wine in this order: `$WINE`, `$CACHE/winehq/bin/wine`, `wine` i
 `scottyhardy/docker-wine`; installing Inno Setup into a prefix still needs a native Wine (or an
 `ISCC=` path). `build-info.txt` says which mode ran.
 
+The prefix is always `$CACHE/winehq/prefix` (`WINEPREFIX` overrides it), also when the Wine
+itself came from `WINE_VIA_APT=1` and lives under `$CACHE/wine-system`; every script defaults to
+that one prefix, because making a second one takes minutes.
+
 ## Inno Setup 6
 
 Pinned: `INNO_VERSION=6.7.4`, SHA-256
@@ -116,7 +125,9 @@ cargo test --release --workspace -j"$(nproc)"
 Environment: `OUT`, `TARGET_DIR` (default `~/target`, keep it between runs), `CACHE` (default
 `~/.cache/scancraft-windows`), `TARGET` (`msvc`/`gnu`), `SCANCRAFT_ACCEPT_MSVC_LICENSE`, `ISCC`,
 `WINE`, `WINEPREFIX`, `WINE_MODE` (`auto`/`native`/`docker`), `WINE_IMAGE`, `INNO_VERSION`,
-`CARGO_XWIN_VERSION`, `XWIN_CACHE_DIR`, `DRY_RUN`, `TAG`, `SKIP_BUILD`, `SKIP_INSTALLER`.
+`CARGO_XWIN_VERSION`, `XWIN_VERSION`, `XWIN_SDK_VERSION`, `XWIN_CRT_VERSION`, `XWIN_CACHE_DIR`,
+`DRY_RUN`, `TAG`, `SKIP_BUILD`, `SKIP_INSTALLER`. `dev_release.sh` refuses `SKIP_BUILD` and
+`SKIP_INSTALLER`: a dev release must build everything it publishes.
 
 ## Time per step
 
@@ -149,6 +160,9 @@ Cache tips:
   `api-ms-win-crt-*` with the static runtime), `.rsrc` present, ProductName in the version
   resource, every frame of `packaging/icons/scancraft.ico` present as an `RT_ICON` resource, and
   the full git commit hash embedded in the exe.
+- Any `WARNING` (a missing or wrong item, or a checker that could not run) makes
+  `build_windows.sh` exit non-zero after writing the report, and `dev_release.sh` refuses to
+  create a release. The checks need `strings` and `llvm-readobj`.
 - Not done by the script: running `scancraft.exe` or the installer under Wine. Both are in the
   report; `test_installer_wine.sh` does the installer.
 
