@@ -39,7 +39,8 @@ which needs no Microsoft files. `TARGET=gnu` asks for GNU on purpose. The SDK/CR
 | Rust `rust-toolchain.toml` (1.99.1) | `.agent-pool/setup.sh` | the script adds the target triple |
 | clang / lld / llvm (MSVC) | `sudo apt-get install -y clang lld llvm` | `cargo-xwin` compiles C with `clang-cl`, links with `lld-link`; `winresource` makes the icon with `llvm-rc` |
 | mingw-w64 (GNU target) | `sudo apt-get install -y mingw-w64 binutils-mingw-w64` | only for `TARGET=gnu` |
-| Python 3, curl, sha256sum | base image | download checks, zip (`python3 -m zipfile`) |
+| Python 3, curl, sha256sum, binutils `strings` | base image | download checks, zip (`python3 -m zipfile`), PE checks |
+| Xvfb | `sudo apt-get install -y xvfb` | Inno Setup's installer exits silently without a display; the script starts its own |
 | `cargo-xwin` 0.24.2 | automatic: pinned GitHub release binary, SHA-256 checked | `$CACHE/cargo-xwin-0.24.2/` |
 | WineHQ Wine 11.0 | `packaging/cross/setup_wine.sh` (no root) | see below |
 | Inno Setup 6.7.4 | automatic: official installer from jrsoftware.org, SHA-256 checked, installed silently into the Wine prefix | or `ISCC=/path/ISCC.exe` |

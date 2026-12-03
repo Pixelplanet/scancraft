@@ -195,7 +195,9 @@ fi
 # Inno Setup 6 compiler: $ISCC if set, else the official installer unpacked into the Wine prefix.
 fetch_iscc() {
     if [ -n "${ISCC:-}" ]; then echo "ISCC=$ISCC"; return; fi
-    [ -n "$WINE_BIN" ] || { echo "no Wine: cannot install Inno Setup" >&2; return 1; }
+    [ -n "$WINE_BIN" ] || {
+        echo "no native Wine to install Inno Setup: set ISCC=/path/to/ISCC.exe (WINE_MODE=docker runs it)" >&2
+        return 1; }
     local exe="$CACHE/innosetup-$INNO_VERSION.exe"
     local iscc="$WINEPREFIX/drive_c/InnoSetup$INNO_VERSION/ISCC.exe"
     if [ ! -f "$iscc" ]; then
@@ -337,5 +339,6 @@ pe_checks "$TARGET_DIR/$TRIPLE/release/scancraft.exe" | tee "$OUT/pe-checks.txt"
     echo "commit: $(git -C "$repo" rev-parse HEAD)"
     echo "inno: ${INNO_VERSION:-}"
     echo "wine: $([ -n "$WINE_BIN" ] && "$WINE_BIN" --version 2>/dev/null || echo "")"
+    echo "wine-mode: $([ "${WINE_MODE:-auto}" = docker ] && echo docker || echo native)"
 } > "$OUT/build-info.txt"
 echo "done: $OUT (target $TRIPLE)"
