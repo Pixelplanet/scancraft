@@ -25,11 +25,14 @@ pub use shell::UsbShell;
 
 use std::io;
 
-/// A per-process token for the temporary / script / result file names the USB shell writes to
-/// `/tmp`. A name containing it is never read from a file a previous run left behind (a crash, a
-/// timeout, or a reused process id). The files are also removed before use and after.
-pub(crate) fn process_nonce() -> u32 {
-    std::process::id()
+/// A token for the temporary / script / result file names one USB shell or control instance
+/// writes to `/tmp`: the process id plus a per-process instance counter, so two connections in
+/// one process (a reconnect while an old query is still pending on the scanner) never share a
+/// file. Files a previous run left behind (a crash, a timeout, a reused process id) are replaced
+/// or removed before use.
+pub(crate) fn instance_tag() -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    format!("{}-{}", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
 }
 
 /// A blocking view of the camera's UVC extension unit. `selector` is the extension-unit control

@@ -1,7 +1,7 @@
 //! A shell and a file reader over the extension unit's command (selector 7) and file (selectors
 //! 1/2) channels, mirroring `examples/usb_probe.rs::Xu`.
 
-use super::{process_nonce, XuChannel};
+use super::{instance_tag, XuChannel};
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -21,6 +21,8 @@ pub struct UsbShell<C: XuChannel> {
     piece_delay: Duration,
     /// Distinguishes the script files of concurrent long commands (each command writes its own).
     next: AtomicU64,
+    /// This instance's part of every script name ([`instance_tag`]).
+    tag: String,
 }
 
 impl<C: XuChannel> UsbShell<C> {
@@ -30,7 +32,7 @@ impl<C: XuChannel> UsbShell<C> {
 
     /// `piece_delay` overrides the sleep between long-command pieces (tests use `Duration::ZERO`).
     pub fn with_piece_delay(channel: C, piece_delay: Duration) -> Self {
-        Self { channel, mu: Mutex::new(()), piece_delay, next: AtomicU64::new(0) }
+        Self { channel, mu: Mutex::new(()), piece_delay, next: AtomicU64::new(0), tag: instance_tag() }
     }
 
     /// Runs one shell command (ASCII, no NUL). Commands of at most `BLOCK - 1` bytes go straight
@@ -52,7 +54,7 @@ impl<C: XuChannel> UsbShell<C> {
         // long commands sharing one script would truncate and rewrite it after the first `sh` had
         // been launched, and the first command would run a mixed or truncated script as root. The
         // name is short (it is repeated in every piece) and the script removes itself after it ran.
-        let script = format!("/tmp/.u{}_{}", process_nonce(), self.next.fetch_add(1, Ordering::Relaxed));
+        let script = format!("/tmp/.u{}_{}", self.tag, self.next.fetch_add(1, Ordering::Relaxed));
         self.write_locked(&script, text)?;
         self.channel.set(7, &pad(&format!("sh {script}; rm -f {script}"))?)
     }
@@ -187,7 +189,7 @@ mod tests {
         shell.command(&cmd).unwrap();
         // The script was written in pieces to a unique file, run, and removed.
         assert_eq!(xu.read_path("/tmp/long.txt").len(), cmd.len() - "echo ".len() - " > /tmp/long.txt".len() + 1);
-        assert!(xu.read_path(&format!("/tmp/.u{}_0", process_nonce())).is_empty());
+        assert!(xu.paths().iter().all(|p| !p.starts_with("/tmp/.u")));
     }
 
     #[test]

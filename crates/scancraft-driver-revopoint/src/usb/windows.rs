@@ -20,7 +20,7 @@ use scancraft_driver::RawRecorder;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Once};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use ::windows::core::{Interface, GUID, PCWSTR, PWSTR};
@@ -42,8 +42,9 @@ const XU_SETS: [GUID; 2] = [GUID::from_u128(0xC2211A6D_787E_3C4A_AC06_7E434B676F
 const SEL_FIRMWARE: u32 = 6;
 /// FOURCC of the depth camera's 16-bit format (`Y16 `).
 const FOURCC_Y16: u32 = u32::from_le_bytes(*b"Y16 ");
-/// A read that delivers nothing for this long ends the stream (the depth camera sends a frame every
-/// ~80 ms in Full-field HD; the first can take ~4 s after a format change).
+/// A stream source that delivers nothing for this long is replaced by a fresh one (the depth
+/// camera sends a frame every ~80 ms in Full-field HD; the first can take ~4 s after a format
+/// change).
 const READ_STALL: Duration = Duration::from_secs(8);
 
 /// One POP 4 found on USB.
@@ -188,7 +189,9 @@ pub struct UsbLink {
 
 /// Opens the scanner with `serial` (the first one found when `None`). Blocking.
 pub fn open(serial: Option<&str>) -> io::Result<UsbLink> {
-    let sources = capture_sources()?;
+    // Sorted like `list`, so "the first scanner" is the one `list` shows first.
+    let mut sources = capture_sources()?;
+    sources.sort_by(|a, b| a.0.cmp(&b.0));
     let (link, activate) = sources
         .into_iter()
         .filter(|(link, _)| is_depth_link(link))
@@ -209,7 +212,7 @@ pub fn open(serial: Option<&str>) -> io::Result<UsbLink> {
 impl UsbLink {
     /// The media transport of this link's depth camera.
     pub(crate) fn media(&self) -> UsbMedia {
-        UsbMedia { control: self.source.clone(), link: self.link.clone() }
+        UsbMedia { control: self.source.clone(), link: self.link.clone(), hint: Arc::default() }
     }
 }
 
@@ -345,6 +348,8 @@ pub(crate) struct UsbMedia {
     #[allow(dead_code)]
     control: Arc<Source>,
     link: String,
+    /// Why the depth camera could not be opened for the current stream, if it could not.
+    hint: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 /// The current stream's source, so a stop can shut it down when a read is stuck.
@@ -355,45 +360,160 @@ type StreamSlot = Arc<std::sync::Mutex<Option<Shared<IMFMediaSource>>>>;
 /// ([`crate::device`] `shut_down_stream`), so the camera may have gone quiet and the read keep
 /// waiting: after [`STOP_GRACE`] the stream's own source is stopped, which ends the read
 /// (`IMFMediaSource::Stop`; `Shutdown` alone did not, live 2026-12-03), and shut down only as a
-/// last resort. The connection's source and its extension unit are not touched.
+/// last resort. The connection's source and its extension unit are not touched. The waiting runs
+/// on its own thread, never on a runtime worker (the guard is dropped inside the runtime).
 struct StopGuard {
-    stop: Arc<AtomicBool>,
+    stop: Option<Arc<AtomicBool>>,
     slot: StreamSlot,
-    done: std::sync::mpsc::Receiver<()>,
+    done: Option<std::sync::mpsc::Receiver<()>>,
 }
 
 const STOP_GRACE: Duration = Duration::from_millis(400);
+/// Pause before a failed or stalled stream source is opened again.
+const REOPEN_DELAY: Duration = Duration::from_millis(500);
 
-impl StopGuard {
-    /// Runs `f` on the stream's source, if it is still open.
-    fn on_source(&self, f: impl FnOnce(&IMFMediaSource)) {
-        ensure_com();
-        if let Some(src) = self.slot.lock().unwrap().as_ref() {
-            f(&src.0);
-        }
+/// Runs `f` on the stream's current source, if one is open.
+fn on_source(slot: &StreamSlot, f: impl FnOnce(&IMFMediaSource)) {
+    ensure_com();
+    if let Some(src) = slot.lock().unwrap().as_ref() {
+        f(&src.0);
     }
 }
 
 impl Drop for StopGuard {
     fn drop(&mut self) {
         use std::sync::mpsc::RecvTimeoutError::Timeout;
-        self.stop.store(true, Ordering::SeqCst);
-        // The reader thread drops its sender when it ends, so "disconnected" means done.
-        if let Err(Timeout) = self.done.recv_timeout(STOP_GRACE) {
-            log::debug!("USB depth stream: read still waiting at the stop, stopping its source");
-            self.on_source(|s| unsafe {
-                let _ = s.Stop();
-            });
-            if let Err(Timeout) = self.done.recv_timeout(Duration::from_secs(3)) {
-                log::warn!("USB depth stream: read still waiting 3 s after stopping its source, shutting it down");
-                self.on_source(|s| unsafe {
-                    let _ = s.Shutdown();
+        let (Some(stop), Some(done)) = (self.stop.take(), self.done.take()) else { return };
+        stop.store(true, Ordering::SeqCst);
+        let slot = self.slot.clone();
+        std::thread::spawn(move || {
+            // The reader thread drops its sender when it ends, so "disconnected" means done.
+            if let Err(Timeout) = done.recv_timeout(STOP_GRACE) {
+                log::debug!("USB depth stream: read still waiting at the stop, stopping its source");
+                on_source(&slot, |s| unsafe {
+                    let _ = s.Stop();
                 });
-                if let Err(Timeout) = self.done.recv_timeout(Duration::from_secs(2)) {
-                    log::warn!("USB depth reader did not end after its source was shut down; leaving it behind");
+                if let Err(Timeout) = done.recv_timeout(Duration::from_secs(3)) {
+                    log::warn!("USB depth stream: read still waiting 3 s after stopping its source, shutting it down");
+                    on_source(&slot, |s| unsafe {
+                        let _ = s.Shutdown();
+                    });
+                    if let Err(Timeout) = done.recv_timeout(Duration::from_secs(2)) {
+                        log::warn!("USB depth reader did not end after its source was shut down; leaving it behind");
+                    }
                 }
             }
+        });
+    }
+}
+
+/// How one stream source ended.
+enum Ended {
+    Stopped,
+    SinkClosed,
+    Stalled,
+}
+
+/// What a depth stream keeps across the sources it opens.
+struct Session {
+    width: u32,
+    height: u32,
+    paused: Arc<AtomicBool>,
+    first_packet: Arc<Notify>,
+    recorder: Option<RawRecorder>,
+    sink: FrameSender,
+    last_touch: Instant,
+}
+
+impl Session {
+    /// Opens a fresh source and reads it until the stream is stopped, the sink is gone, or no frame
+    /// arrived for [`READ_STALL`]. A watchdog thread stops the source on a stall, because a
+    /// synchronous read on a quiet camera never returns by itself.
+    fn run(&mut self, link: &str, slot: &StreamSlot, stop: &AtomicBool) -> io::Result<Ended> {
+        let source = UsbMedia::stream_source(link)?;
+        let reader = match UsbMedia::reader(&source, self.width, self.height) {
+            Ok(r) => r,
+            Err(e) => {
+                unsafe {
+                    let _ = source.Shutdown();
+                }
+                return Err(e);
+            }
+        };
+        *slot.lock().unwrap() = Some(Shared(source.clone()));
+        log::info!("USB depth stream open: Y16 {}x{}", self.width, self.height);
+
+        let started = Instant::now();
+        let last_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let (stalled, finished) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let watchdog = {
+            let (last_ms, stalled, finished, source) = (last_ms.clone(), stalled.clone(), finished.clone(), Shared(source.clone()));
+            std::thread::spawn(move || {
+                let source = source;
+                while !finished.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(250));
+                    let quiet = started.elapsed().saturating_sub(Duration::from_millis(last_ms.load(Ordering::SeqCst)));
+                    if quiet > READ_STALL && !finished.load(Ordering::SeqCst) {
+                        log::warn!("USB depth stream: no frame for {} s, opening the camera again", READ_STALL.as_secs());
+                        stalled.store(true, Ordering::SeqCst);
+                        ensure_com();
+                        unsafe {
+                            let _ = source.0.Stop();
+                        }
+                        return;
+                    }
+                }
+            })
+        };
+
+        let ended = loop {
+            if stop.load(Ordering::SeqCst) {
+                break Ended::Stopped;
+            }
+            match read_frame(&reader) {
+                Ok(None) => {}
+                Ok(Some(frame)) => {
+                    last_ms.store(started.elapsed().as_millis() as u64, Ordering::SeqCst);
+                    if self.last_touch.elapsed() > Duration::from_secs(60) {
+                        crate::scanner_lock::touch();
+                        self.last_touch = Instant::now();
+                    }
+                    self.first_packet.notify_one();
+                    if self.paused.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    if let Some(rec) = self.recorder.as_ref() {
+                        rec.push(wire_record(&stored_packet(&frame)));
+                    }
+                    match depth_frame_from_uvc(self.width, self.height, &frame) {
+                        Ok(decoded) => {
+                            if !self.sink.put(decoded) {
+                                break Ended::SinkClosed;
+                            }
+                        }
+                        Err(e) => log::warn!("USB frame decode: {e}"),
+                    }
+                }
+                Err(e) => {
+                    if stop.load(Ordering::SeqCst) {
+                        break Ended::Stopped;
+                    }
+                    if stalled.load(Ordering::SeqCst) {
+                        break Ended::Stalled;
+                    }
+                    log::warn!("USB depth stream: {e}");
+                    break Ended::Stalled;
+                }
+            }
+        };
+        finished.store(true, Ordering::SeqCst);
+        let _ = watchdog.join();
+        drop(reader);
+        *slot.lock().unwrap() = None;
+        unsafe {
+            let _ = source.Shutdown();
         }
+        Ok(ended)
     }
 }
 
@@ -466,6 +586,8 @@ impl MediaTransport for UsbMedia {
         let stop = Arc::new(AtomicBool::new(false));
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let link = self.link.clone();
+        let hint = self.hint.clone();
+        *hint.lock().unwrap() = None;
         let slot: StreamSlot = Arc::default();
         let thread_slot = slot.clone();
         let thread_stop = stop.clone();
@@ -475,80 +597,33 @@ impl MediaTransport for UsbMedia {
                 log::error!("USB: no UVC format for {spec:?}");
                 return;
             };
-            let source = match UsbMedia::stream_source(&link) {
-                Ok(s) => s,
-                Err(e) => {
-                    log::error!("USB depth stream: {e}");
-                    return;
-                }
-            };
-            *thread_slot.lock().unwrap() = Some(Shared(source.clone()));
-            let reader = match UsbMedia::reader(&source, width, height) {
-                Ok(r) => r,
-                Err(e) => {
-                    log::error!("USB depth stream: {e}");
-                    *thread_slot.lock().unwrap() = None;
-                    unsafe {
-                        let _ = source.Shutdown();
-                    }
-                    return;
-                }
-            };
-            log::info!("USB depth stream open: Y16 {width}x{height}");
-            let mut last = std::time::Instant::now();
-            let mut last_touch = std::time::Instant::now();
+            let mut session = Session { width, height, paused, first_packet, recorder, sink, last_touch: Instant::now() };
+            // Like the Wi-Fi task's reconnect loop: a source that cannot be opened, or that sends
+            // nothing for READ_STALL, is replaced by a fresh one until the stream is stopped.
             while !thread_stop.load(Ordering::SeqCst) {
-                match read_frame(&reader) {
-                    Ok(None) => {
-                        if last.elapsed() > READ_STALL {
-                            log::warn!("USB depth stream: no frame for {} s", READ_STALL.as_secs());
-                            last = std::time::Instant::now();
-                        }
-                    }
-                    Ok(Some(frame)) => {
-                        last = std::time::Instant::now();
-                        if last_touch.elapsed() > Duration::from_secs(60) {
-                            crate::scanner_lock::touch();
-                            last_touch = std::time::Instant::now();
-                        }
-                        first_packet.notify_one();
-                        if paused.load(Ordering::Relaxed) {
-                            continue;
-                        }
-                        if let Some(rec) = recorder.as_ref() {
-                            rec.push(wire_record(&stored_packet(&frame)));
-                        }
-                        match depth_frame_from_uvc(width, height, &frame) {
-                            Ok(decoded) => {
-                                if !sink.put(decoded) {
-                                    break;
-                                }
-                            }
-                            Err(e) => log::warn!("USB frame decode: {e}"),
-                        }
-                    }
+                match session.run(&link, &thread_slot, &thread_stop) {
+                    Ok(Ended::Stopped) | Ok(Ended::SinkClosed) => break,
+                    Ok(Ended::Stalled) => {}
                     Err(e) => {
-                        if !thread_stop.load(Ordering::SeqCst) {
-                            log::warn!("USB depth stream: {e}");
-                        }
-                        break;
+                        log::warn!("USB depth stream: {e}");
+                        *hint.lock().unwrap() = Some(e.to_string());
+                        std::thread::sleep(REOPEN_DELAY);
                     }
                 }
-            }
-            drop(reader);
-            *thread_slot.lock().unwrap() = None;
-            unsafe {
-                let _ = source.Shutdown();
             }
             log::info!("USB depth stream closed");
         });
-        let guard = StopGuard { stop, slot, done: done_rx };
+        let guard = StopGuard { stop: Some(stop), slot, done: Some(done_rx) };
         // The guard is owned by the task's future, so aborting the task (even before its first
         // poll) drops it and ends the stream.
         tokio::spawn(async move {
             let _guard = guard;
             std::future::pending::<()>().await
         })
+    }
+
+    fn no_frame_hint(&self) -> Option<String> {
+        self.hint.lock().unwrap().clone()
     }
 
     fn open_color(&self, _camera: Option<Arc<ColorCamera>>, _sync: Arc<crate::color_stream::ColorSync>, _paused: Arc<AtomicBool>, _recorder: Option<RawRecorder>) -> JoinHandle<()> {

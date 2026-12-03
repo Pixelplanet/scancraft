@@ -308,10 +308,12 @@ impl RevopointDevice {
         // Revo's SDK waits up to 20 s for the first frame (the stream task reconnects meanwhile:
         // the first stream after a boot often delivers nothing).
         if tokio::time::timeout(Duration::from_secs(20), first_packet.notified()).await.is_err() {
+            let hint = self.media.no_frame_hint();
             self.shut_down_stream().await;
-            return Err(DriverError::Protocol(
-                "the scanner delivered no frame within 20 s; if this repeats, restart the scanner (its media server hangs after a failed stream)".into(),
-            ));
+            return Err(DriverError::Protocol(match hint {
+                Some(why) => format!("the scanner delivered no frame within 20 s: {why}"),
+                None => "the scanner delivered no frame within 20 s; if this repeats, restart the scanner (its media server hangs after a failed stream)".into(),
+            }));
         }
         let configured = mode.lock().await.configure(&self.ctl).await;
         let commands = self.ctl.take_transcript();

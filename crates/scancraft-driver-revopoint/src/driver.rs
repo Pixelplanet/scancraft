@@ -48,9 +48,11 @@ impl ScannerDriver for RevopointDriver {
             DeviceTransport::Usb { vid: crate::usb::windows::VID, pid: crate::usb::windows::PID, serial, .. } => {
                 Ok(Box::new(RevopointDevice::new_usb(serial.clone()).await?))
             }
-            DeviceTransport::Usb { vid, pid, .. } => Err(DriverError::Other(format!(
-                "USB device {vid:04X}:{pid:04X}: Revopoint over USB needs Windows (POP 4, 2207:110C); connect over Wi-Fi"
-            ))),
+            DeviceTransport::Usb { vid, pid, .. } => Err(DriverError::Other(if cfg!(windows) {
+                format!("USB device {vid:04X}:{pid:04X}: only the POP 4 (2207:110C) works over USB so far; connect over Wi-Fi")
+            } else {
+                format!("USB device {vid:04X}:{pid:04X}: Revopoint over USB needs Windows (POP 4, 2207:110C); connect over Wi-Fi")
+            })),
             DeviceTransport::Virtual { .. } => {
                 Err(DriverError::InvalidParameter("Virtual transport not supported by Revopoint driver".to_string()))
             }

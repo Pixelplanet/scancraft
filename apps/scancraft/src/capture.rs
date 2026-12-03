@@ -47,8 +47,15 @@ pub fn sanitized_device(info: &DeviceInfo) -> DeviceInfo {
     if !files::is_serial_hash(&d.serial_number) {
         d.serial_number = files::serial_hash(&d.serial_number, &files::install_key());
     }
-    if let DeviceTransport::WiFi { ip, .. } = &mut d.active_transport {
-        *ip = String::new();
+    match &mut d.active_transport {
+        DeviceTransport::WiFi { ip, .. } => *ip = String::new(),
+        // A USB link carries the plain serial (it picks the scanner): the same hash instead.
+        DeviceTransport::Usb { serial: Some(s), .. } => {
+            if !files::is_serial_hash(s) {
+                *s = d.serial_number.clone();
+            }
+        }
+        _ => {}
     }
     d
 }
@@ -386,5 +393,31 @@ pub fn state_name(state: scancraft_slam::TrackingState) -> &'static str {
         scancraft_slam::TrackingState::Tracking => "tracking",
         scancraft_slam::TrackingState::Slow => "slow",
         scancraft_slam::TrackingState::Lost => "lost",
+    }
+}
+
+#[cfg(test)]
+mod sanitize_tests {
+    use super::*;
+
+    #[test]
+    fn a_usb_link_keeps_no_plain_serial() {
+        let serial = "D00000000B0S00E1B";
+        let info = DeviceInfo {
+            vendor: "Revopoint".into(),
+            model: "POP 4".into(),
+            serial_number: serial.into(),
+            firmware_version: "v5.3.99".into(),
+            active_transport: DeviceTransport::Usb { vid: 0x2207, pid: 0x110C, serial: Some(serial.into()), control_interface: 0, stream_endpoint: 0 },
+            depth_resolution: (640, 512),
+            rgb_resolution: None,
+            recommended_distance_range_mm: (250.0, 500.0),
+            imu_to_sensor: None,
+        };
+        let d = sanitized_device(&info);
+        let json = serde_json::to_string(&d).unwrap();
+        assert!(!json.contains(serial), "{json}");
+        let DeviceTransport::Usb { serial: Some(s), .. } = &d.active_transport else { panic!("transport changed") };
+        assert_eq!(s, &d.serial_number);
     }
 }

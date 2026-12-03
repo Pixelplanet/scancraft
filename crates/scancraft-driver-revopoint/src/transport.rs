@@ -24,6 +24,12 @@ pub(crate) trait MediaTransport: Send + Sync {
         Ok(())
     }
 
+    /// Why no frame came, when the link knows (a USB camera that could not be opened); `None`
+    /// keeps the device's generic message.
+    fn no_frame_hint(&self) -> Option<String> {
+        None
+    }
+
     /// Opens the depth stream for `spec` and delivers each decoded frame to `sink` until the
     /// returned task is aborted. The task must signal `first_packet` when the first frame arrives,
     /// skip frames while `paused` is set, and push every received packet (in wire framing) to
