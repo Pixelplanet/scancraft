@@ -1011,3 +1011,28 @@ here (check on Windows: tick the task, install, start once, then start again); a
 does not retry on the next start (the dialog's Download button retries); for an all-users install
 the shared marker is consumed by whichever user starts first (others install from the dialog);
 the cards were not screenshot-checked in the sandbox.
+
+### 4.7 Mesh edit tools: brush-painted areas before Make Solid (user, 2026-12-03) — planned, not started
+
+The user wants proper edit tools for the meshed part, so a user can fix what the automatic steps
+got wrong before the part becomes a solid (see the rule in §2.9: automatic steps leave the user
+the choice). Ideas so far:
+- **Paint an area** on the mesh with a brush (size, falloff, add/remove, grow/shrink the
+  selection) and **apply one of our functions only there**: smoothing first, then others such as
+  Fill Holes / keep open, marker-site fill, laser-stray suppression, "Close tunnels" at a place,
+  removing a piece.
+- **Simple local brushes:** smooth where the user paints, flatten, relax; more to be collected.
+- Undo per stroke or per applied step, through the existing history.
+
+Design points to settle first:
+- **Make Solid is built from the points today, not from the mesh** (`solid::build_solid` on
+  the placed passes). The edits have to reach the solid, either as edited points or areas handed
+  to Make Solid (e.g. painted keep-smooth or keep-open regions), or by a Make Solid route that
+  starts from the edited mesh.
+- What a painted area is in the project (saved per mesh or per pass, and whether it survives a
+  new Reconstruct).
+- The brush and viewport picking in `scancraft-render`, which only has point and plane picking
+  so far.
+
+**Timing (user):** not started on purpose. It waits until the new agent-pool features are in, and
+until we have worked out how best to use them in our development work.
