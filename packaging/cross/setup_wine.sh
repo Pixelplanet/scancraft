@@ -39,6 +39,10 @@ DEBS=(
   "wine-stable-i386|i386|e35945ec82884b1f420bcf6e7e60410d3c826375464f559b76dc47b27fcf8da6"
 )
 
+. "$(dirname "${BASH_SOURCE[0]}")/wine_guard.sh"
+# Fail before the 228 MB download if Wine could not start anyway (libfontconfig, see wine_guard.sh).
+wine_check_host_libs || exit 1
+
 need() { command -v "$1" >/dev/null 2>&1 || { echo "missing tool: $1 ($2)" >&2; exit 1; }; }
 
 install_via_apt() { # the repository way: needs root and a working i386 multiarch
@@ -115,19 +119,33 @@ fi
 # One prefix only, reused by every build ($PREFIX, the same default build_windows.sh uses).
 # wineboot returns before its background job has installed wine.inf, so wait for the 32-bit
 # Windows DLLs it unpacks (syswow64); a prefix without them cannot run ISCC.exe.
+#
+# Every Wine start here is bounded (wine_guard.sh): a time limit, and a watchdog that stops Wine
+# when explorer.exe processes pile up or memory runs low. Without it a Wine that cannot start
+# its graphics layer (libfontconfig missing) used to fill the whole machine, see
+# docs/reports/2026-12-04-cross-build-wine.md. No display is needed for the prefix.
 prefix="$PREFIX"
-if [ ! -f "$prefix/drive_c/windows/syswow64/kernel32.dll" ]; then
-    echo "creating the Wine prefix $prefix (one to three minutes)"
-    WINEPREFIX="$prefix" WINEDLLOVERRIDES='mscoree,mshtml=' WINEDEBUG=-all \
-        "${WINE_BIN%/*}/wineboot" -i >/dev/null 2>&1 || true
-    for _ in $(seq 1 180); do
+WINE_DIR="${WINE_BIN%/*}"
+if [ ! -f "$prefix/drive_c/windows/syswow64/kernel32.dll" ] || [ ! -f "$prefix/system.reg" ]; then
+    echo "creating the Wine prefix $prefix (about 10 s, at most ${WINE_PREFIX_TIMEOUT:-240} s)"
+    t0=$(date +%s)
+    wine_guarded "${WINE_PREFIX_TIMEOUT:-240}" env WINEPREFIX="$prefix" WINEDLLOVERRIDES='mscoree,mshtml=' \
+        WINEDEBUG=-all "$WINE_DIR/wineboot" -i >/dev/null 2>&1 || {
+        echo "wineboot did not create the prefix $prefix (see README.md, Wine)" >&2; exit 1; }
+    for _ in $(seq 1 60); do
         [ -f "$prefix/drive_c/windows/syswow64/kernel32.dll" ] && break
         sleep 1
     done
     [ -f "$prefix/drive_c/windows/syswow64/kernel32.dll" ] || {
-        echo "wineboot did not finish the prefix $prefix (see README.md, Wine)" >&2; exit 1; }
-    # Let the remaining background setup (services, font links) settle before the first build.
-    WINEPREFIX="$prefix" WINEDEBUG=-all "${WINE_BIN%/*}/wineserver" -w 2>/dev/null || sleep 5
+        wine_kill_all
+        echo "wineboot did not finish the prefix $prefix (no syswow64/kernel32.dll after 60 s; see README.md, Wine)" >&2
+        exit 1; }
+    # Let the remaining background setup (services, font links) settle before the first build:
+    # wineserver -w returns when the last Wine process of the prefix has ended.
+    wine_guarded "${WINE_SETTLE_TIMEOUT:-90}" env WINEPREFIX="$prefix" WINEDEBUG=-all "$WINE_DIR/wineserver" -w || {
+        echo "wineserver did not settle within ${WINE_SETTLE_TIMEOUT:-90} s after the prefix was made; Wine stopped" >&2
+        exit 1; }
+    echo "prefix created in $(( $(date +%s) - t0 )) s"
 fi
 echo "wine: $("$WINE_BIN" --version), prefix: $prefix"
 echo "set CACHE=$CACHE (or WINE=$WINE_BIN WINEPREFIX=$prefix) when calling build_windows.sh"

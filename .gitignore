@@ -29,3 +29,6 @@ Projects/
 
 # A mistyped option once became an output folder of generated scenes
 /--*/
+
+# Output of packaging/cross/ builds run with OUT=$PWD/dist (zip, installer, tarball, diag logs)
+/dist/

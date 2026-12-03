@@ -231,6 +231,9 @@ wine_pick() {
     command -v wine 2>/dev/null || true
 }
 WINE_BIN="$(wine_pick)"
+# Every Wine start below runs under a time limit and an explorer.exe / memory watchdog.
+WINE_DIR="${WINE_BIN:+$(dirname "$WINE_BIN")}"
+. "$here/wine_guard.sh"
 if [ -z "$WINE_BIN" ] && [ "${WINE_MODE:-auto}" != docker ]; then
     echo "no Wine found; run packaging/cross/setup_wine.sh (or set WINE=/path/to/wine)" >&2
 fi
@@ -268,6 +271,9 @@ fetch_iscc() {
     [ -n "$WINE_BIN" ] || {
         echo "no native Wine to install Inno Setup: set ISCC=/path/to/ISCC.exe (WINE_MODE=docker runs it)" >&2
         return 1; }
+    wine_check_host_libs || return 1
+    [ -f "$WINEPREFIX/drive_c/windows/syswow64/kernel32.dll" ] || {
+        echo "no ready Wine prefix at $WINEPREFIX; run packaging/cross/setup_wine.sh" >&2; return 1; }
     local exe="$CACHE/innosetup-$INNO_VERSION.exe"
     local iscc="$WINEPREFIX/drive_c/InnoSetup$INNO_VERSION/ISCC.exe"
     if [ ! -f "$iscc" ]; then
@@ -279,8 +285,8 @@ fetch_iscc() {
             mv "$exe.tmp" "$exe"
         fi
         echo "installing Inno Setup $INNO_VERSION into $WINEPREFIX"
-        "$WINE_BIN" "$exe" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- \
-            "/DIR=C:\\InnoSetup$INNO_VERSION" >/dev/null 2>&1 || true
+        wine_guarded "${WINE_INNO_TIMEOUT:-300}" "$WINE_BIN" "$exe" /VERYSILENT /SUPPRESSMSGBOXES \
+            /NORESTART /SP- "/DIR=C:\\InnoSetup$INNO_VERSION" >/dev/null 2>&1 || true
     fi
     [ -f "$iscc" ] || { echo "Inno Setup installer did not create $iscc" >&2; return 1; }
     ISCC="$iscc"
@@ -300,14 +306,14 @@ iscc_run() { # iscc_run <args...>
             -e WINEDEBUG=-all -e HOME=/tmp/h -e WINEPREFIX=/tmp/h/prefix \
             "$WINE_IMAGE" -c 'mkdir -p "$HOME"; wine "$@"' _ "$ISCC" "$@"
     else
-        "$WINE_BIN" "$ISCC" "$@"
+        wine_guarded "${ISCC_TIMEOUT:-600}" "$WINE_BIN" "$ISCC" "$@"
     fi
 }
 winpath() { # host absolute path -> Windows path as seen by the Wine that iscc_run starts
     if use_docker; then
         printf 'Z:%s\n' "$(printf '%s' "$1" | sed 's#/#\\#g')"
     else
-        "$(dirname "$WINE_BIN")/winepath" -w "$1"
+        wine_guarded 60 "$WINE_DIR/winepath" -w "$1"
     fi
 }
 

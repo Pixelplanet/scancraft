@@ -17,6 +17,9 @@ elif [ -x "$CACHE/winehq/bin/wine" ]; then wine_bin="$CACHE/winehq/bin/wine"
 else wine_bin="$(command -v wine)"; fi
 [ -n "$wine_bin" ] || { echo "no Wine; run packaging/cross/setup_wine.sh" >&2; exit 1; }
 setup="$(cd "$(dirname "$setup")" && pwd)/$(basename "$setup")"
+WINE_DIR="$(dirname "$wine_bin")"
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/wine_guard.sh"
+wine_check_host_libs || exit 1
 
 export WINEPREFIX="${WINEPREFIX:-$CACHE/winehq/prefix}"
 export WINEDEBUG=-all WINEDLLOVERRIDES='mscoree,mshtml='
@@ -48,16 +51,16 @@ fi
 trap '[ -n "${xvfb:-}" ] && kill "$xvfb" 2>/dev/null' EXIT
 
 echo "wine: $("$wine_bin" --version)"
-timeout 300 "$wine_bin" "$setup" /VERYSILENT /SUPPRESSMSGBOXES /CURRENTUSER /NORESTART \
+wine_guarded 300 "$wine_bin" "$setup" /VERYSILENT /SUPPRESSMSGBOXES /CURRENTUSER /NORESTART \
     "/DIR=C:\\ScanCraftTest" /TASKS=assoc,desktopicon "/LOG=C:\\setup.log"
 echo "SETUP_EXIT=$?"
 echo "install folder: $(ls "$app" 2>&1 | tr '\n' ' ')"
-timeout 60 "$wine_bin" reg query 'HKCU\Software\Classes\.scancraft' 2>/dev/null | tr -d '\r' | grep -i "ScanCraft.Project"
-timeout 60 "$wine_bin" reg query 'HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\{8E93F3BA-9825-421A-999D-D4720BAAE22B}_is1' /v DisplayName 2>/dev/null | tr -d '\r' | grep DisplayName
-timeout 300 "$wine_bin" 'C:\ScanCraftTest\unins000.exe' /VERYSILENT /SUPPRESSMSGBOXES /NORESTART '/LOG=C:\uninst.log'
+wine_guarded 60 "$wine_bin" reg query 'HKCU\Software\Classes\.scancraft' 2>/dev/null | tr -d '\r' | grep -i "ScanCraft.Project"
+wine_guarded 60 "$wine_bin" reg query 'HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\{8E93F3BA-9825-421A-999D-D4720BAAE22B}_is1' /v DisplayName 2>/dev/null | tr -d '\r' | grep DisplayName
+wine_guarded 300 "$wine_bin" 'C:\ScanCraftTest\unins000.exe' /VERYSILENT /SUPPRESSMSGBOXES /NORESTART '/LOG=C:\uninst.log'
 echo "UNINSTALL_EXIT=$?"
 sleep 3
 echo "after uninstall: $(ls "$app" 2>&1 | tr '\n' ' ')"
-timeout 60 "$wine_bin" reg query 'HKCU\Software\Classes\.scancraft' >/dev/null 2>&1 && echo "file type key still present" || echo "file type key removed"
+wine_guarded 60 "$wine_bin" reg query 'HKCU\Software\Classes\.scancraft' >/dev/null 2>&1 && echo "file type key still present" || echo "file type key removed"
 "$(dirname "$wine_bin")/wineserver" -k 2>/dev/null
 echo TEST_DONE
