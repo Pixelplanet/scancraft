@@ -206,8 +206,14 @@ placements alone. All real placements and the real Make Solid output are unchang
   right placement leaves **20.25 / 100.69 mm²** of opening area unmatched (so `best_mm2 < 6` is
   not what saves them). The wall candidates the pool holds score 0.015 and 0.002 against 5 % of
   the best (0.312 and 0.140 → 0.0156 and 0.007), so they are rejected at the score gate before
-  the margin test: this scene pair exercises the gates, not the final margin comparison. The
-  ignored test `align_two_face` covers both.
+  the margin test: this scene pair exercises the gates, not the final margin comparison. That is
+  structural for same-side passes: a fold of one pass *through* the wall puts its points one plate
+  thickness away from the only surface the other pass holds, so its score cannot come near the
+  5 % gate, while the margin test still matters for the two-face pools. The ignored test
+  `align_two_face` covers both.
+- Align All (`synth_align_consistency`) on the same-side controls places both passes:
+  `flat_vents_same_side` 0.008° / 0.110 mm, `perforated_grille_same_side` 0.023° / 0.112 mm,
+  Good, both directions agree, no ambiguity (2.2 s and 1.0 s).
 - Timings: `agent_sweep align` takes 1.0–6.3 s per pass on the scenes above. The outline check
   itself is 2.6 ms mean / 6 ms max per candidate on the synthetic passes. The fine fallback,
   where it is entered, took 3.5–6.1 ms for 3–8 rasters in parallel (serial on the same code was
