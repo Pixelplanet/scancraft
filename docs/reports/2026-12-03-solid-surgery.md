@@ -1,19 +1,20 @@
-# Make Solid's handle surgery: local attempts, fold-free caps, on by default (2026-12-03)
+# Make Solid's handle surgery: local attempts, surface-checked caps, on by default (2026-12-03)
 
 Branch `agent/j-20261203-101748-b085`, based on `560b221`. Chain `solid-surgery`.
 
 ## Result in one paragraph
 
-**The handle surgery ("Close tunnels") is now local and fold-free, and it is on by default.** On
-the real Revo shell solid it takes the genus from **10 to 4** in **5.4-7.5 s** (the old surgery
-reached 3 in 32-38 s with centroid-fan caps that could fold). Every kept cut leaves the mesh
-watertight and manifold (checked after each on the real input), the wall median is unchanged
-(3.018 mm), and the finish/repair stage finds no self-intersection or folded edge left. On all
-synthetic scenes with real through-holes (`flat_vents`, `perforated_grille`,
+**The handle surgery ("Close tunnels") is now local, its caps are checked against the surface, and
+it is on by default.** On the real Revo shell solid it takes the genus from **10 to 4** in
+**5.4-7.5 s** (the old surgery reached 3 in 32-38 s with centroid-fan caps that could fold). Every
+kept cut leaves the mesh watertight and manifold (checked after each on the real input), the wall
+median is unchanged (3.018 mm), and the finish/repair stage finds no self-intersection or folded
+edge left. On all synthetic scenes with real through-holes (`flat_vents`, `perforated_grille`,
 `plate_screws_bosses_ribs`, the two shell scenes and their same-side controls) the surgery changes
 **no number at all** (`tools/eval` results identical with it on and off apart from timings): it
 closes no scanned through-hole. Caps are a minimum-weight triangulation of the loop (the Liepa
-dynamic programme the hole filler uses), not a fan.
+dynamic programme the hole filler uses), not a fan; a cap may still fold where the loop is not
+planar, and the finish stage relaxes that (see §1).
 
 **Read this first — the through-hole check and the one regression.** The old 0.35 guard closed a
 real through-hole on the one-sided control `perforated_grille_same_side` (genus 139 -> 138, cut
@@ -30,12 +31,17 @@ changed for the worse: `cut_join_shell` genus 6 -> 3 (towards the truth) but tru
    on the local patch; the old code scanned all 2.6 M triangles for every removal, boundary and
    χ call. The measured-sample proximity test is memoised per vertex (the same vertices recur
    across attempts), with millions of samples in the grid.
-2. **Caps are fold-free.** `boundary_loops` is capped by `crate::holes::dp_triangulate` (minimum
-   maximum-dihedral, then area), reusing the hole filler's Liepa code, instead of a centroid fan
-   with a new vertex. Caps therefore add no vertices and follow the loop. The cap is checked
-   against the surface around it (bounding-box prefilter, then segment-triangle tests) and the
-   cut is refused if a cap passes through the surface. Triangles that meet a loop vertex (the
-   ragged seam ring) are ignored: a cap meeting the seam is not a fold.
+2. **Caps are minimum-weight triangulations, checked against the surface.** `boundary_loops` is
+   capped by `crate::holes::dp_triangulate` (minimum maximum-dihedral, then area), reusing the
+   hole filler's Liepa code, instead of a centroid fan with a new vertex. Caps therefore add no
+   vertices and follow the loop. The cap is checked against the surface around it (bounding-box
+   prefilter, then segment-triangle tests) and the cut is refused if a cap passes through the
+   surface. Triangles that meet a loop vertex (the ragged seam ring) are ignored: a cap meeting
+   the seam is not a fold. On a loop that is not planar the triangulation can still fold over
+   itself or over the other mouth's cap; that is a self-intersection inside the closed surface,
+   and the finish stage's relaxer removes it (0 after repair, measured on the run below). It is
+   not a refusal criterion: refusing folded caps loses four of the five island tunnels the
+   surgery closes on the real shell (§8, finding 3).
 3. **Global checks only where they matter.** The component check (`drop_small_components`, a
    vertex DSU) and the local fan check (`local_manifold`) run only for a cut that already lowers
    the genus and passes the measured-share guard. Watertightness follows from capping every
@@ -54,7 +60,7 @@ with `SURGERY=1 SCANCRAFT_MESH_MARKERS=$HOME/eval/dump/markers.csv`.
 | | base `560b221` (surgery off) | base, old surgery (fan) | tip, new surgery |
 | --- | --- | --- | --- |
 | genus | 10 | 3 | **4** |
-| surgery time | — | 40.9 s* | **5.4 s (0.30 guard) / 7.3-7.5 s (0.35)** |
+| surgery time | — | 32-38 s (40.9 s under load\*) | **5.4 s (0.30 guard) / 7.3-7.5 s (0.35)** |
 | watertight / manifold | yes / yes | yes / yes | yes / yes |
 | components | 1 | 1 | 1 |
 | wall median | 3.018 mm | 3.018 mm | 3.018 mm |
@@ -64,9 +70,11 @@ with `SURGERY=1 SCANCRAFT_MESH_MARKERS=$HOME/eval/dump/markers.csv`.
 
 (Tip: with the final 0.30 guard one run took 5.36 s; with the 0.35 guard two runs took 7.28 s and
 7.47 s. All three give the same output (genus 4, volume 212 668 mm³) because none of the kept cuts
-has a share above 0.25. *The old surgery was measured while another tool ran: 40.9 s here. Its
-output is byte-for-byte the `2026-12-02-rim-slits-2.md` result — genus 3, volume 212 709 mm³ — so
-this is the same cut set.)
+has a share above 0.25. *The old surgery's fair baseline is the 32-38 s of
+`2026-12-02-rim-slits-2.md`; the 40.9 s measured here ran while another tool was busy, so pairing
+it with the unloaded 5.4 s would overstate the gain. Against 32-38 s the speed-up is about 6-7x.
+The 40.9 s output is byte-for-byte the `2026-12-02-rim-slits-2.md` result — genus 3, volume
+212 709 mm³ — so this is the same cut set.)
 
 The five kept cuts on the real input have measured shares 0.12-0.25 (seam shares 0.17-0.37): the
 rim/boss regions `docs/reports/2026-12-02-rim-slits-2.md` names. Every candidate with a share
@@ -122,13 +130,23 @@ The default guard is therefore **0.30**, between the two populations: all five r
 the one-sided through-hole cut is refused, and `perforated_grille_same_side` is back to 139 (no
 number differs with the surgery on). `a_handle_of_measured_surface_is_left_alone` checks that a
 fully measured ring (share 1.0) is refused at 0.30 **and at 0.6**, so the threshold is a margin,
-not the only value that works.
+not the only value that works. `a_cut_just_above_the_default_measured_share_is_refused` uses the
+default value itself: a torus cut with 30-35 % of its removed surface measured is refused by the
+default and kept at 0.35 (before this the tests all set the guard explicitly, so a default of
+0.35 stayed green). `scancraft-synth`'s Make Solid now runs the surgery by default (like the app;
+`SCANCRAFT_SOLID_SURGERY=0` is the opt-out), so later evaluation runs see it.
+
+**Limit of the evidence:** the 0.34 / 0.44 shares are measured on the synthetic grille's 2 mm plate
+(1.5 and 3 mm holes). A thicker one-sided part has more invented bore wall against the measured
+mouth rims, so its share can fall towards the invented-tunnel band; no thickness/diameter sweep was
+run (it needs new scene variants). The guard is calibrated on the three real scans and the
+synthetic one-sided scenes, not on every geometry.
 
 ## 4. App
 
 `Settings::solid_close_tunnels` is now **true** by default (`apps/scancraft/src/app.rs`); the
-checkbox, the saved processing setting and `SolidJob::from_settings` are unchanged. Tooltip and
-note wording unchanged.
+checkbox, the saved processing setting and `SolidJob::from_settings` are unchanged. The tooltip
+now says a hole seen from one side only can be closed; the note wording is unchanged.
 
 ## 5. How to rerun
 
@@ -144,23 +162,25 @@ SCANCRAFT_SURGERY_DEBUG=1 SURGERY=1 ...   # per-cut genus/share/seam and refusal
 cargo run --release -p scancraft-mesh --example solid_handles -- $HOME/eval/solid-tip/solid.ply 8 100
 ```
 
-Synthetic openings with the surgery on: `SCANCRAFT_SOLID_SURGERY=1 tools/eval/run.sh --quick
---scenes perforated_grille,flat_vents,plate_screws_bosses_ribs,shell_two_pass,shell_three_pass`.
+Synthetic openings with the surgery on: `tools/eval/run.sh --quick --scenes
+perforated_grille,flat_vents,plate_screws_bosses_ribs,shell_two_pass,shell_three_pass` (the
+surgery runs by default now; `SCANCRAFT_SOLID_SURGERY=0` turns it off for the on/off comparison).
 
 ## 6. Tests
 
-- `cargo test --release -p scancraft-mesh --lib`: 161 passed, 0 failed, 3 ignored.
-- New: the fold-free cap check
-  (`a_small_handle_is_cut_and_capped` now requires watertight/manifold), and the 0.6-guard
-  refusal above. The openings test
-  `the_handle_surgery_leaves_a_kept_open_bore_alone` now checks that without the kept site the
-  same candidates are attempted (none skipped); its small plate's cut ball swallows the whole top
-  face, whose loop no fold-free cap can close, so the surgery refuses that degenerate cut instead
-  of folding a fan through the plate.
+- `cargo test --release -p scancraft-mesh --lib`: **164 passed, 0 failed, 3 ignored**.
+- New: watertight/manifold is required of a kept cut (`a_small_handle_is_cut_and_capped`), the
+  0.6-guard refusal above, and (review fixes) `a_cut_whose_boundary_loop_is_too_long_is_refused`,
+  `a_cut_just_above_the_default_measured_share_is_refused`, and the kept-open test below.
+- `the_handle_surgery_leaves_a_kept_open_bore_alone` now proves its claim again: on a 2 mm plate
+  with a 3 mm bore, the same mesh without the kept site reaches genus 0 with a kept cut, while
+  with the mark 58 candidates are skipped and the bore stays open. (Before, it only checked that
+  candidates were attempted; bigger plates hide the bore from the wide patch, thicker ones put the
+  seed too far from the tunnel for the largest default ball.)
 - The through-hole regression is covered by the evaluation, not a unit test: `synth_eval --one
-  $SCANCRAFT_SYNTH_DATA/perforated_grille_same_side` with `SCANCRAFT_SOLID_SURGERY=1` shows
-  genus 139 (the same as off) at the 0.30 guard and 138 at 0.35.
-- Full workspace: `cargo test --release --workspace -j6` -> **951 passed, 0 failed, 24 ignored**
+  $SCANCRAFT_SYNTH_DATA/perforated_grille_same_side` (surgery on by default now) shows genus 139
+  (the same as off) at the 0.30 guard and 138 at 0.35.
+- Full workspace: `cargo test --release --workspace -j6` -> **957 passed, 0 failed, 24 ignored**
   (56 test binaries).
 
 ## 7. Open / not verified
@@ -170,5 +190,35 @@ Synthetic openings with the surgery on: `SCANCRAFT_SOLID_SURGERY=1 tools/eval/ru
   a few candidates at shares 0.38-0.54 are refused, as intended (the same handles are closed by
   neighbouring cuts).
 - The GUI was not opened (no display); the checkbox default is covered by the app unit test.
-- The cap check skips triangles that meet a loop vertex, so a fold formed by the first ring
-  outside the seam is not detected; the repair stage still relaxes those and reported 0 after.
+- The surface cap check skips triangles that meet a loop vertex (the seam ring). Caps can fold on
+  a non-planar loop; the finish stage's relaxer removes those self-intersections (0 after repair),
+  and refusing them costs four of the five tunnels (see §1).
+- A boundary loop longer than `DP_MAX_EDGES` (200) refuses the cut instead of triangulating it;
+  only reachable at a much finer solve cell than the 0.4 mm default.
+- The measured-share guard was not swept over part thickness and hole diameter (§3).
+
+## 8. Review fixes (run 2, reviewer findings)
+
+1. **medium, no loop-size limit** — confirmed. `cut_and_cap` now refuses a loop over `DP_MAX_EDGES`
+   (the hole filler's own limit) before the O(n³)/O(n²) dynamic programme; test with a flat sheet
+   at 0.2 mm (caps) and 0.05 mm (refused) pitch.
+2. **medium, the 0.30 default rests on one point; nothing pins it** — partly confirmed. Added
+   `a_cut_just_above_the_default_measured_share_is_refused` (default vs 0.35, share 30-35 %) and
+   made `scancraft-synth`'s Make Solid run the surgery by default. The thickness/diameter sweep
+   was not run; the limitation is now stated in §3 and open-issues. The real shell still reaches
+   genus 4 and no through-hole scene changes.
+3. **medium, fold-free not checked for the cap itself** — the gap is real but making it a refusal
+   is wrong. The check was implemented and fires: on the real shell's first kept cut (genus
+   10 -> 8, share 0.11) cap 44 folds over cap 48, 17 such events. Refusing folded caps gives genus
+   **8** instead of 4 (four of five tunnels lost), while the finish stage removes every fold
+   (0 self-intersections, 0 folds after repair on that same run). The cap is still checked against
+   the surface; the module doc and the app's setting doc no longer claim fold-free caps.
+4. **medium, the kept-open test lost its claim** — confirmed. Rewritten with a 2 mm plate and a
+   3 mm bore: without the mark the same mesh is cut to genus 0 (`kept > 0`), with the mark 58
+   candidates are skipped and it stays open.
+5. **low, default-on rollout wording** — fixed: tooltip now says a one-sided hole can be closed;
+   `open-issues.md` no longer says "off by default: 32-38 s" and lists the limits.
+6. **low, evidence and wording** — fixed: §2 speed-up is stated as about 6-7x against the 32-38 s
+   baseline (40.9 s ran under load), the test comment says 0.30, and the χ patch now includes
+   `max_edge` so the incremental genus is exact on a coarse mesh (the small-handle test also
+   cross-checks it against the mesh's genus).
