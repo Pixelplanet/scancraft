@@ -126,6 +126,14 @@ impl AlignState {
         }
     }
 
+    /// The quality measured when the pass was placed, including the aligner's weak-hold flag.
+    pub fn quality(self) -> Option<Quality> {
+        match self {
+            AlignState::Aligned { quality, .. } => quality,
+            _ => None,
+        }
+    }
+
     /// The verdict shown for an aligned pass: its quality's, never Good when its placement is in
     /// doubt (`alignment::placed_verdict`), and Uncertain for a doubtful placement nothing
     /// measured (a rival accepted in Align All). `None` when there is nothing to judge.
@@ -600,6 +608,7 @@ fn alignment_record(a: AlignState) -> AlignmentRecord {
                 r.inliers = Some(q.inliers as u64);
                 r.below_support = Some(q.below_support);
                 r.slide_mm = finite(q.slide_mm);
+                r.weak = q.weak.then_some(true);
                 r.shell = q.shell.map(|s| files::ShellRecord { pairs: s.pairs as u64, fraction: s.fraction, offset_mm: s.offset_mm, iqr_mm: s.iqr_mm, piercing: s.piercing });
             }
             r
@@ -622,9 +631,9 @@ fn alignment_state(r: &AlignmentRecord) -> AlignState {
                 below_support: r.below_support.unwrap_or(0.0),
                 slide_mm: r.slide_mm.unwrap_or(if r.inliers.is_some() { f32::INFINITY } else { 0.0 }),
                 shell: r.shell.map(|s| scancraft_align::quality::Shell { pairs: s.pairs as usize, fraction: s.fraction, offset_mm: s.offset_mm, iqr_mm: s.iqr_mm, piercing: s.piercing }),
-                // A weakness found by the aligner is not stored; a saved project re-judges what
-                // it measured.
-                weak: false,
+                // A weakness found by the aligner is kept with the quality: reopening the project
+                // must not show a rim-slid pass as Good again.
+                weak: r.weak.unwrap_or(false),
             });
             AlignState::aligned(AlignMethod::from_key(r.method.as_deref().unwrap_or("auto")), quality)
         }
@@ -1502,6 +1511,27 @@ mod tests {
         // And the new fields are not written for a pass without quality.
         let json = serde_json::to_string(&alignment_record(AlignState::aligned(AlignMethod::Auto, None))).unwrap();
         assert!(!json.contains("shell") && !json.contains("inliers"), "{json}");
+    }
+
+    #[test]
+    fn a_weakly_held_alignment_stays_flagged_across_a_save_and_reopen() {
+        // Align All found the pass's overlap holds it weakly (a rim-only contact): the flag
+        // belongs to the placement, and a saved project must not judge it Good again.
+        let weak = Quality { overlap: 0.5, rmse_mm: 0.2, visibility_conflict: 0.01, inliers: 5000, weak: true, ..Quality::NONE };
+        assert_ne!(weak.verdict(), scancraft_align::Verdict::Good, "the flag keeps the verdict off Good");
+        let record = alignment_record(AlignState::aligned(AlignMethod::AllPasses, Some(weak)));
+        let json = serde_json::to_string(&record).unwrap();
+        assert!(json.contains("\"weak\":true"), "{json}");
+        let back: AlignmentRecord = serde_json::from_str(&json).unwrap();
+        let AlignState::Aligned { quality: Some(q), .. } = alignment_state(&back) else { panic!() };
+        assert!(q.weak, "the saved weakness reads back");
+        assert_ne!(q.verdict(), scancraft_align::Verdict::Good);
+        // A confident pass writes no field, so older versions read it as before.
+        let json = serde_json::to_string(&alignment_record(AlignState::aligned(AlignMethod::AllPasses, Some(weak)))).unwrap();
+        let confident = Quality { weak: false, ..weak };
+        let json_confident = serde_json::to_string(&alignment_record(AlignState::aligned(AlignMethod::AllPasses, Some(confident)))).unwrap();
+        assert!(json.contains("weak") && !json_confident.contains("weak"), "{json_confident}");
+        assert!(!alignment_state(&serde_json::from_str::<AlignmentRecord>(&json_confident).unwrap()).quality().unwrap().weak);
     }
 
     #[test]

@@ -6579,6 +6579,22 @@ mod tests {
     }
 
     #[test]
+    fn refine_all_does_not_clear_a_weakly_held_placement() {
+        let (mut app, _) = app_with_placements();
+        app.align_preview = None;
+        let weak = Quality { weak: true, ..good_fit() };
+        app.passes.iter_mut().find(|p| p.id == 2).unwrap().meta.alignment = AlignState::Aligned { method: AlignMethod::AllPasses, quality: Some(weak), doubt: None };
+        assert_eq!(pass_state(&app, 2).verdict(), Some(Verdict::Fair), "the aligner's flag keeps it off Good");
+        // Refine All re-measures the pass's pairs; the weakness is the aligner's, not a pair number.
+        let refined = alignment::RefineOutcome { poses: vec![(2, rt(glam::Quat::IDENTITY, Vec3::ZERO))], edges: Vec::new(), qualities: vec![(2, good_fit())], seconds: 0.0 };
+        app.poses_preview = Some(crate::app::PosesPreview { proposal: crate::app::Proposal::Refine(Box::new(refined)), layers: Vec::new() });
+        app.accept_poses();
+        let state = pass_state(&app, 2);
+        assert!(state.quality().unwrap().weak, "Refine All keeps the weak flag: {state:?}");
+        assert_eq!(state.verdict(), Some(Verdict::Fair), "a weakly held pass is never Good again: {state:?}");
+    }
+
+    #[test]
     fn kept_open_places_survive_save_and_reopen() {
         let dir = temp_dir("keep-open-save");
         let mut app = app();
