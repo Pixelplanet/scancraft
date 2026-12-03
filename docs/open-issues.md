@@ -752,7 +752,8 @@ point; later merges raised it, see the latest report's test counts).
      ([align-rim-slide](reports/2026-12-03-align-rim-slide.md), verification fixes). Still open:
      the 1.2 mm limit is fixed (not scaled by the pass), a wrong member that scores Fair stays in
      the others' unions (the second round undoes most of it, the pass stays flagged), and the
-     false-positive check over the synthetic scenes needs the generated scenes;
+     false-positive check over the synthetic scenes (ignored test, `SCANCRAFT_SYNTH_DATA`) has
+     only 4 correct placements to judge by (0 flagged) on the 14 multi-pass scenes;
    - **done 2026-12-03:** Align Pass's "Both ways" row used the seeded check but was not saved
      after Accept; it is now saved with the placement
      ([ui-round-4](reports/2026-12-03-ui-round-4.md)). Align Pass shows Good where it showed
