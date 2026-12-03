@@ -71,9 +71,9 @@ On a normal Debian/Ubuntu machine `apt-get install winehq-stable` works as well:
 fails with the libgcc conflict above.) Then `WINE=/usr/bin/wine` points the build at it.
 
 The scripts pick Wine in this order: `$WINE`, `$CACHE/winehq/bin/wine`, `wine` in `PATH`.
-`WINE_MODE=docker` (or `auto` with no native Wine at all) uses the community image
-`scottyhardy/docker-wine` as a last resort; the build summary says which path ran
-(`build-info.txt`).
+`WINE_MODE=docker` only replaces the *run* of `ISCC.exe` with the community image
+`scottyhardy/docker-wine`; installing Inno Setup into a prefix still needs a native Wine (or an
+`ISCC=` path). `build-info.txt` says which mode ran.
 
 ## Inno Setup 6
 

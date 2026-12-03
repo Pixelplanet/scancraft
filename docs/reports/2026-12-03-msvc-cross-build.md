@@ -19,9 +19,9 @@ version resource are in the MSVC exe — verified below).
   still overrides.
 - **WineHQ Wine 11.0** instead of the community Docker image: `packaging/cross/setup_wine.sh`
   unpacks the pinned `dl.winehq.org` stable packages into `$CACHE/winehq` without root. The Docker
-  image stays behind `WINE_MODE=docker` (or as the fallback when no native Wine exists);
-  `build-info.txt` records which path ran. `test_installer_wine.sh` uses the same native Wine and
-  the same prefix.
+  image only remains behind `WINE_MODE=docker`, as a last resort for *running* `ISCC.exe`
+  (installing Inno Setup itself needs a native Wine or an `ISCC=` path); `build-info.txt` records
+  the mode. `test_installer_wine.sh` uses the same native Wine and the same prefix.
 - **`dev_release.sh`**: Windows zip + installer, Linux tar.gz, one `SHA256SUMS`, and a **draft**
   GitHub release `build-<short sha>`; refuses `v*` tags, never publishes, prints the release URL
   and `timings.txt`.
