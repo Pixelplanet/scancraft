@@ -36,21 +36,65 @@ TAG="${TAG:-build-$short}"
 case "$TAG" in
     v*) echo "refusing tag '$TAG': tags starting with v publish releases from the workflow" >&2; exit 2;;
 esac
+# The release must be built from source here: a skipped build would publish another commit's
+# binaries under this commit's name.
+if [ -n "${SKIP_BUILD:-}" ] || [ -n "${SKIP_INSTALLER:-}" ]; then
+    echo "dev_release.sh does not take SKIP_BUILD/SKIP_INSTALLER: the release must build everything" >&2
+    exit 2
+fi
 if [ -n "$(git -C "$repo" status --porcelain --untracked-files=no)" ]; then
     echo "warning: the working tree has uncommitted changes; the release names commit $commit," \
          "but the binaries also contain them (SCANCRAFT_GIT_DIRTY)" >&2
 fi
 
-step "windows build" "$here/build_windows.sh"
-step "linux tarball" "$here/build_linux_tarball.sh"
+# Check the release name and the commit before spending minutes on the build. Drafts have no
+# git tag, so `git ls-remote` alone would miss a previous draft of the same name: ask GitHub.
+SLUG=""
+preflight() {
+    local out tags
+    SLUG="$(gh repo view --json nameWithOwner --jq .nameWithOwner 2>&1)" || {
+        echo "cannot ask GitHub for the repository: $SLUG" >&2; exit 1; }
+    if out="$(gh release view "$TAG" --json tagName 2>&1)"; then
+        echo "a release named '$TAG' already exists (a draft counts); delete it first:" >&2
+        echo "  gh release delete '$TAG' --yes   # only if it is a draft" >&2
+        exit 1
+    fi
+    case "$out" in
+        *"release not found"*) ;;
+        *) echo "cannot check whether release '$TAG' exists: $out" >&2; exit 1;;
+    esac
+    tags="$(git -C "$repo" ls-remote --tags origin "$TAG")" || {
+        echo "cannot read tags from origin" >&2; exit 1; }
+    [ -z "$tags" ] || { echo "tag '$TAG' already exists on origin" >&2; exit 1; }
+    if ! out="$(gh api "repos/$SLUG/commits/$commit" 2>&1)"; then
+        case "$out" in
+            *"HTTP 404"*|*"Not Found"*)
+                echo "commit $commit is not on GitHub: push the branch first" >&2; exit 1;;
+            *) echo "cannot check that GitHub has commit $commit: $out" >&2; exit 1;;
+        esac
+    fi
+}
+[ "${DRY_RUN:-}" = 1 ] || preflight
 
 version="$(sed -n 's/^version *= *"\([^"]*\)".*/\1/p' "$repo/Cargo.toml" | head -1)"
 zip="$OUT/scancraft-$version-windows-x64.zip"
 setup="$OUT/ScanCraft-Setup-$version.exe"
 tarball="$OUT/scancraft-$version-linux-x64.tar.gz"
+# Start clean: a step that fails or is skipped must not leave an older file behind to be
+# published under this commit's name and checksum.
+rm -f "$zip" "$setup" "$tarball" "$OUT/SHA256SUMS" "$OUT/pe-checks.txt"
+
+step "windows build" "$here/build_windows.sh"
+step "linux tarball" "$here/build_linux_tarball.sh"
+
 for f in "$zip" "$setup" "$tarball"; do
     [ -f "$f" ] || { echo "missing $f; the release needs all three files" >&2; exit 1; }
 done
+# build_windows.sh fails on a bad PE check, but do not rely on one script for that.
+if grep -q "WARNING" "$OUT/pe-checks.txt" 2>/dev/null; then
+    echo "PE checks found problems (see $OUT/pe-checks.txt); not creating a release" >&2
+    exit 1
+fi
 (cd "$OUT" && sha256sum "$(basename "$zip")" "$(basename "$setup")" "$(basename "$tarball")" > SHA256SUMS)
 
 info="$OUT/build-info.txt"
@@ -73,10 +117,7 @@ cat "$notes"
 if [ "${DRY_RUN:-}" = 1 ]; then
     echo "DRY_RUN=1: not creating release $TAG"
 else
-    # A release can only point at a commit GitHub knows (it answered 422 otherwise).
-    slug="$(gh repo view --json nameWithOwner --jq .nameWithOwner)"
-    gh api "repos/$slug/commits/$commit" >/dev/null 2>&1 || {
-        echo "commit $commit is not on GitHub: push the branch first" >&2; exit 1; }
+    # preflight() ran before the build: the name is free and GitHub has the commit.
     step "release (draft)" gh release create "$TAG" --draft --target "$commit" --title "$TAG" \
         --notes-file "$notes" "$zip" "$setup" "$tarball" "$OUT/SHA256SUMS"
     url="$(gh release view "$TAG" --json url --jq .url)"
