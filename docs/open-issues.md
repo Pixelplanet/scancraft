@@ -46,8 +46,9 @@ user found in the app, section 4 planned features. Line numbers in the oldest te
    the mask on: §3.4, [report](reports/2026-12-03-live-ai-mask.md).
 8. **USB: phase 3 is built and merged (Full-field HD on Windows, with a scripted app run over
    USB); the review's findings and the field tests are open.** The
-   [phase 3 review](reports/2026-12-03-usb-phase3-review.md) lists 4 medium and 10 low findings
-   (fixes belong to the USB session, most need the scanner); plug / unplug and a scan with a
+   [phase 3 review](reports/2026-12-03-usb-phase3-review.md) lists 3 medium and 9 low findings;
+   the two low ones about the docs are done (§4.3), the code fixes belong to the USB session and
+   most need the scanner. Plug / unplug and a scan with a
    moving scanner have not been tried; colour, Hybrid 640x2560 and the flat-target check are open
    on the device: §4.3.
 9. **AI agent tool catalogue is a design**: the alignment use case needs a fine-detail check before
@@ -72,8 +73,8 @@ pass is re-fitted and flagged weakly held instead of shown Good (`978422a`, §2.
 "Both ways" is saved with the placement and a whole-pass object choice belongs to the points it
 was judged on (`d3de214`, `21c0403`); Make Solid's tunnel surgery is local (5-7 s, genus 10 -> 4)
 and, by user decision, **off by default** (`bb064ec`, `c6b7fc2`); the live AI mask no longer
-records background before the first click (`c1b2b15`); POP 4 over USB works in the app on
-Windows for Full-field HD (`039589a`, `4fa5cfa`).
+records background before the first click (`c1b2b15`); a scripted app run over USB works on
+Windows for Full-field HD (`039589a`, `4fa5cfa`; not yet tried by hand in the window).
 
 ## 1. Bugs found by code review
 
@@ -996,12 +997,14 @@ steps `4fa5cfa`.
   with Feature or Marker tracking: 12.6 fps, 0 lost, first frame after ~6 s. **A scripted app run
   over USB worked** (find, connect, preview, scan, save, exact replay of 33 frames, 0.000 mm;
   capture note §2.6).
-- **Open, review** ([phase 3 review](reports/2026-12-03-usb-phase3-review.md), 4 medium, 10 low;
+- **Open, review** ([phase 3 review](reports/2026-12-03-usb-phase3-review.md), 3 medium, 9 low;
   the fixes belong to the USB session and most need the scanner and Windows): a failed source is
   reopened with no pause, the `connect` script step can pick the simulator, `disconnect` then
-  `quit` does not wait for the stop sequence, the USB stop no longer waits for the reader, an
-  unplug is never reported, and HANDOFF §3 has no USB recovery path. No automated test covers the
-  USB stream lifecycle.
+  `quit` does not wait for the stop sequence, the USB stop no longer waits for the reader, and an
+  unplug is never reported. No automated test covers the USB stream lifecycle.
+- **Done, review (2026-12-04 docs refresh):** HANDOFF §3 now says what to do when the media
+  server hangs over USB (Stop / Disconnect, then a power cycle; the Wi-Fi restart if the scanner
+  is also on Wi-Fi), and the docs agree that a scripted app run over USB worked.
 - **Open, needs the scanner:** plug / unplug while the app runs, a scan with a moving scanner,
   colour (no frames yet), VCSEL / Hybrid 640x2560 / laser modes over USB, a flat-target check,
   and the transport shown in the app's device list (the list shows it in the scripted run; not

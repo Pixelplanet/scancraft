@@ -44,8 +44,9 @@ happened elsewhere since phase 2 was merged (`cb7d7af`) and what touches your wo
 
 Release `0239544` adds **script steps**: `ap start --run CMD --profile large --base BRANCH
 --no-local` runs a command in a sandbox with no model (no token cost), e.g. the driver tests or a
-dev build (`SCANCRAFT_ACCEPT_MSVC_LICENSE=1 packaging/cross/dev_release.sh`, draft release
-`build-<sha>`). Chains can resume (`ap chain resume ID`) and waiting steps can be changed
+dev build (`packaging/cross/setup_wine.sh && SCANCRAFT_ACCEPT_MSVC_LICENSE=1
+packaging/cross/dev_release.sh`, draft release `build-<sha>`; a fresh sandbox has no Wine, and
+without it there is no installer and no release). Chains can resume (`ap chain resume ID`) and waiting steps can be changed
 (`ap chain set`). Anything that needs the scanner stays on the laptop; the pool has no USB.
 
 ## 5. Owned by the desktop session (don't duplicate)

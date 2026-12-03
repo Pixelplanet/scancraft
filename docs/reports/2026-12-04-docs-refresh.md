@@ -22,3 +22,29 @@ Docs only. Each status claim was checked against `git log` on `dev` (head `521fd
 - The pool command was copied from the brief and not executed.
 - The "5 of 12 plate variants" figure comes from the AGENTS.md session log, not re-measured.
 - HANDOFF §6 USB bullet already agreed with the evidence and was left as is.
+
+## Review fixes
+
+- **F1, dev build command:** `packaging/cross/README.md` now runs `packaging/cross/setup_wine.sh`
+  before `dev_release.sh`, with the reason: the installer needs Wine and a fresh sandbox has none.
+  Without it `build_windows.sh` prints "no Wine found" and builds no installer, and
+  `dev_release.sh` exits 1 ("missing ...exe"), also with `DRY_RUN=1` (`dev_release.sh` lines
+  90-92 run before the `DRY_RUN` check). The same command in
+  `docs/handover/2026-12-03-for-the-usb-session.md` §4 got the same step.
+- **F3, USB restart:** HANDOFF §3 now says: over USB with Wi-Fi off there is no restart yet; if
+  the media server hangs, Stop / Disconnect in the app, then power-cycle the scanner; if the
+  scanner is also on Wi-Fi, `tools/scanner/scanner_reboot.sh <ip>` works as before. The other
+  rules of §3 are unchanged.
+- **F4, review counts:** the review lists 3 distinct medium findings (its item 4 repeats item 1)
+  and 9 low ones. Every quote (HANDOFF §1, open-issues top list and §4.3, the phase 3 capture
+  note §3, docs/README.md, this branch's AGENTS.md entry) and the review's own header now say
+  3 medium, 9 low (12 distinct findings). The two low findings this branch resolves (HANDOFF §3
+  had no USB recovery; the docs disagreed on whether the app was tried over USB) are marked done
+  in open-issues §4.3.
+- **F5:** open-issues "Fixed since" says a scripted app run over USB works, not yet tried by hand
+  in the window.
+- **F6:** the HANDOFF update block says "merged since the note below, or confirmed after it".
+- **F7:** the licence note says to set `SCANCRAFT_ACCEPT_MSVC_LICENSE=1` only if you accept
+  Microsoft's terms yourself; the project owner has, for the agent pool's builds.
+- **F8:** docs/README.md lists this report in its own "2026-12-04 reports" row.
+- The 2026-12-04 date of this refresh was kept on purpose (the brief asked for it).

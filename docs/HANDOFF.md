@@ -10,8 +10,8 @@ The public repository starts from one squashed commit; the commit-by-commit hist
 
 ## 1. Where things stand
 
-**Update 2026-12-04 (current):** merged on `dev` on 2026-12-03 after the note below (the evening
-integration `agent/integ-1203c` and the USB session):
+**Update 2026-12-04 (current):** merged on `dev` on 2026-12-03 since the note below, or confirmed
+after it (the evening integration `agent/integ-1203c` and the USB session):
 
 - **align-rim-slide** (a pass that slid along a trimmed rim is re-fitted and flagged weakly held,
   never Good), **ui-round-4**, **live-ai-mask** (fusion waits until the object is locked; a lost
@@ -19,7 +19,7 @@ integration `agent/integ-1203c` and the USB session):
   recorded) and the solid-surgery verification fixes. Reports:
   `reports/2026-12-03-{align-rim-slide,ui-round-4,live-ai-mask,solid-surgery}.md`.
 - **USB phase 3** (`039589a`..`4fa5cfa`) and its post-merge review
-  ([report](reports/2026-12-03-usb-phase3-review.md): 4 medium, 10 low, for the USB session; note
+  ([report](reports/2026-12-03-usb-phase3-review.md): 3 medium, 9 low, for the USB session; note
   [handover/2026-12-03-for-the-usb-session.md](handover/2026-12-03-for-the-usb-session.md)).
 - **Two user decisions (2026-12-03):** Make Solid's **Close tunnels is off by default** (it closes
   real holes scanned from one side on 5 of 12 plate variants and nothing separates them from
@@ -308,11 +308,11 @@ These are not style preferences; breaking them hangs the scanner's media server.
   restart the scanner with `tools/scanner/scanner_reboot.sh <ip>` (`sync` + `reboot` through the
   control interface, back in about 35 s). The first stream after any boot often delivers nothing
   for several seconds; the driver waits and reconnects.
-- **USB has no documented recovery path (gap).** The only restart tool,
-  `tools/scanner/scanner_reboot.sh <ip>`, works over Wi-Fi; nothing sends `sync; reboot` through
-  the USB shell selector (`Control::reboot` has no caller;
-  [review](reports/2026-12-03-usb-phase3-review.md)). Meanwhile: Disconnect in the app, and
-  power-cycle the scanner only when no stream is running. No tool is provided for this yet.
+- **USB with Wi-Fi off has no restart yet.** `tools/scanner/scanner_reboot.sh <ip>` works only
+  over Wi-Fi; nothing sends `sync; reboot` through the USB shell selector (`Control::reboot` has
+  no caller; [review](reports/2026-12-03-usb-phase3-review.md)). If the media server hangs over
+  USB: Stop / Disconnect in the app first, then power-cycle the scanner. If the scanner is also
+  on Wi-Fi, `tools/scanner/scanner_reboot.sh <ip>` works as before.
 - **Lasers.** The driver switches the laser diodes off at stop (`0x483`, `0xb04 0`). After a
   crashed tool the blue lines can stay on: run any mode once and stop it cleanly, or restart the
   scanner.
