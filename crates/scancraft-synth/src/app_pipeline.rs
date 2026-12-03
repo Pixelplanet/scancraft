@@ -428,11 +428,11 @@ pub fn mesh_prepared(cloud: &PointCloud, detail: f32) -> Mesh {
     mesh
 }
 
-/// `SCANCRAFT_SOLID_SURGERY` follows the app's default (off): the surgery runs only when the value
-/// is set and is neither empty nor `"0"`. Commits from e803f6c up to the change back to off ran it
-/// by default (tools/eval/README.md).
+/// `SCANCRAFT_SOLID_SURGERY` follows the app's default (off): the surgery runs only for the
+/// documented value `1`, so a typo or a word such as `false` cannot switch it on unnoticed.
+/// Commits from e803f6c up to the change back to off ran it by default (tools/eval/README.md).
 fn env_surgery_on(value: Option<&str>) -> bool {
-    matches!(value, Some(v) if !v.is_empty() && v != "0")
+    value == Some("1")
 }
 
 /// Make Solid with the default settings (`SolidJob::from_settings`, `make_solid`, `solid_points`).
@@ -494,13 +494,11 @@ mod tests {
 
     #[test]
     fn the_surgery_switch_follows_the_app_and_is_off_unless_asked_for() {
-        // The app runs no surgery by default, so the evaluation does not either; `1` (any value
-        // but empty or `0`) turns it on for the on/off comparison.
-        for off in [None, Some(""), Some("0")] {
+        // The app runs no surgery by default, so the evaluation does not either; only the
+        // documented `1` turns it on for the on/off comparison.
+        for off in [None, Some(""), Some("0"), Some("false"), Some("off"), Some("true"), Some(" 1")] {
             assert!(!env_surgery_on(off), "{off:?} switched the surgery on");
         }
-        for on in [Some("1"), Some("true")] {
-            assert!(env_surgery_on(on), "{on:?} left the surgery off");
-        }
+        assert!(env_surgery_on(Some("1")));
     }
 }

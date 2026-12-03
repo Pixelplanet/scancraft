@@ -143,7 +143,7 @@ pub struct Settings {
     /// Make Solid: cut and cap narrow tunnels through regions the scan never saw (the rim lip
     /// between two measured sheets). On the real Revo shell it takes the solid from genus 10 to 4
     /// in about 5-7 s. Off by default (user decision 2026-12-03): it also closes real
-    /// through-holes that were scanned from one side only (7 of 12 plate variants in the sweep,
+    /// through-holes that were scanned from one side only (5 of 12 plate variants in the sweep,
     /// `docs/reports/2026-12-03-solid-surgery.md`), and no rule tells the two apart, so the user
     /// turns it on where Make Solid left false tunnels.
     pub solid_close_tunnels: bool,

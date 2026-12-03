@@ -17,8 +17,9 @@ user found in the app, section 4 planned features. Line numbers in the oldest te
    IMU is off. A recording plus a headless replay is the analysis route; replay tools still cover
    Full-field only.
 2. **Thin rim slits/handles in Make Solid's solid** (genus 10 on the real shell). The handle
-   surgery reaches genus 3 but is off by default because it costs 32-38 s and its caps are still
-   centroid fans: §2.9, [report](reports/2026-12-02-rim-slits-2.md).
+   surgery ("Close tunnels") reaches genus 4 in 5-7 s but is off by default (user decision
+   2026-12-03) because it also closes real holes scanned from one side: §2.9,
+   [report](reports/2026-12-03-solid-surgery.md).
 3. **Bracket screw holes stay closed in the solid.** The Poisson solve closes a small clear hole
    through a thin wall; the hole filler is not the cause and cannot keep it open without bore-wall
    evidence: §2.9, [report](reports/2026-12-01-solid-holes.md).
@@ -770,14 +771,15 @@ point; later merges raised it, see the latest report's test counts).
      tunnels, or a per-pair fill decision;
    - genus 10 is mostly made by the solve from the raw data (8 with `HOLES=0`). The handle
      surgery ("Close tunnels", app option) is **off by default** (user decision 2026-12-03: it also
-     closes real holes scanned from one side, 7 of 12 plate variants in the through-hole sweep, and
+     closes real holes scanned from one side, 5 of 12 plate variants in the through-hole sweep, and
      nothing in the data tells them apart; automatic steps must leave the user the choice). Attempts are
      local (5-7 s on these three scans, was 32-38 s), caps are the hole filler's Liepa
      triangulation checked against the surface instead of a fan, and a cut is kept only when the
      removed surface is at most 30 % measured (the real
      invented tunnels are 0.12-0.25, a one-sided through-hole 0.34). On the real shell it reaches
      **genus 4**. Limits: the guard is calibrated on these scans and the synthetic one-sided
-     scenes, so a hole seen from one side only on a very different part could still be closed;
+     scenes, and the through-hole sweep shows it closing real one-sided holes on ordinary plates
+     (5 of 12 variants: the reason it is off by default);
      one synthetic join scene (`cut_join_shell`) gets a worse distance metric (0.40 -> 1.61 mm
      at the 99th percentile) although its genus improves; a loop over 200 edges (a very small
      solve cell) refuses the cut; a cap can still fold on a ragged non-planar loop (or the two

@@ -2,6 +2,12 @@
 
 Branch `agent/j-20261203-101748-b085`, based on `560b221`. Chain `solid-surgery`.
 
+> **Update (2026-12-03, user decision): "Close tunnels" is off by default**, in the app and in the
+> synthetic evaluation (`SCANCRAFT_SOLID_SURGERY=1` turns it on there). The through-hole sweep (§9,
+> R2) shows the surgery also closes real holes scanned from one side, and no rule tells them from
+> invented tunnels. Where this report says "on by default" or "`=0` opts out", that is the state
+> the chain left, not the current one; the commands below give the current switch.
+
 ## Result in one paragraph
 
 **The handle surgery ("Close tunnels") is now local, its caps are checked against the surface, and
@@ -168,7 +174,8 @@ cargo run --release -p scancraft-mesh --example solid_handles -- $HOME/eval/soli
 
 Synthetic openings with the surgery on: `tools/eval/run.sh --quick --scenes
 perforated_grille,flat_vents,plate_screws_bosses_ribs,shell_two_pass,shell_three_pass` (the
-surgery runs by default now; `SCANCRAFT_SOLID_SURGERY=0` turns it off for the on/off comparison).
+surgery is off by default again: run with `SCANCRAFT_SOLID_SURGERY=1` to switch it on, without it
+for the off side of the comparison).
 
 ## 6. Tests
 
@@ -236,7 +243,7 @@ follow. Code: `crates/scancraft-mesh/src/solid/surgery.rs`; the sweep:
 
 | item | verdict |
 | --- | --- |
-| R2 sweep of one-sided through-holes | **confirmed, worse than stated**: the 0.30 guard closes real holes on 7 of 12 variants (table below). Limit stays; not fixed (no discriminator in the data) |
+| R2 sweep of one-sided through-holes | **confirmed, worse than stated**: the 0.30 guard closes real holes on 5 of 12 variants (table below). Limit stays; not fixed (no discriminator in the data) |
 | R3 `cut_and_cap` doc claims "without folding" | **confirmed, doc fixed** (folds are not a refusal, as measured in §8.3) |
 | R6 no runtime check of `genus_fast` vs `genus_after`; `max_edge` stale | **confirmed, fixed** (see N1, N2): the keep decision and the reported genus are the whole mesh's |
 | N1 `genus_after` ignores freed fragments | **confirmed, fixed**, test fails on the old code |
@@ -318,7 +325,7 @@ is seen), `--truth-isolation --no-align`, Make Solid with the surgery off and on
 | 8 | 5 | 12 | 12 | 0 |
 
 (The solve alone already loses holes on the thin / small variants — genus off below 12 — that is
-not the surgery's doing.) **The surgery closes real holes on 7 of 12 variants.** The kept cuts
+not the surgery's doing.) **The surgery closes real holes on 5 of 12 variants** (up to 6 of a plate's 12 holes). The kept cuts
 (t = 4, Ø 3) have measured share 0.20-0.29 and seam share 0.32-0.42, i.e. *inside* the band of the
 invented tunnels on the real shell (0.11-0.25 / 0.17-0.37), so no share threshold separates them:
 on a one-sided scan the bore wall and the far face of the wall solid are unmeasured whatever the

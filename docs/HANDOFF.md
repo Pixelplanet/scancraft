@@ -387,8 +387,9 @@ on the device side ([architecture/usb-transport.md](architecture/usb-transport.m
 
 - **Make Solid's solid still closes the bracket screw holes and keeps thin rim handles**
   (genus 10 on the real shell). The Poisson solve makes the holes, not the filler; the Close
-  tunnels option reaches genus 3 but is off by default (32-38 s, centroid-fan caps):
-  [solid-holes](reports/2026-12-01-solid-holes.md), [rim-slits-2](reports/2026-12-02-rim-slits-2.md).
+  tunnels option reaches genus 4 in 5-7 s but is off by default, because it also closes real holes
+  scanned from one side: [solid-holes](reports/2026-12-01-solid-holes.md),
+  [rim-slits-2](reports/2026-12-02-rim-slits-2.md), [solid-surgery](reports/2026-12-03-solid-surgery.md).
   The open problems are ranked in [open-issues.md](open-issues.md) §2.9.
 - **The installer and the AI-model download were not run here** (no Windows in the pool): the
   Inno Setup script, the file-type/icon wiring and the installer-triggered model download are

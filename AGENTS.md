@@ -733,7 +733,7 @@ app (phase 3).
   phases 0-2 / installer / icons / tunnels / AI / scanner guide, and the new documents added to
   the map. Report: `docs/reports/2026-12-03-docs-refresh.md`.
 - 2026-12-03 (chain solid-surgery, branch `agent/j-20261203-101748-b085`) — **Make Solid's tunnel
-  surgery is local and on by default**: genus 10 -> 4 on the Revo shell in 5-7 s (was 32-38 s),
+  surgery is local and on by default** (default reversed the same evening, see the next entry): genus 10 -> 4 on the Revo shell in 5-7 s (was 32-38 s),
   caps are the hole filler's Liepa triangulation checked against the surface, and the 0.30
   measured-share guard keeps one-sided through-holes open (`perforated_grille_same_side` 139; the
   0.35 first version closed one). Review fixes: a boundary loop over `DP_MAX_EDGES` (200) refuses
@@ -752,7 +752,7 @@ app (phase 3).
   `agent-pool` authored commits) and the solid-surgery verification fixes (whole-mesh genus after
   every kept cut, refused caps counted, a one-sided through-hole sweep). Each chain was checked by
   an independent verification pass and the findings fixed. **User decision:** Make Solid's "Close
-  tunnels" is **off by default** — the sweep shows it closes real holes scanned from one side on 7
+  tunnels" is **off by default** — the sweep shows it closes real holes scanned from one side on 5
   of 12 plate variants and nothing separates them from invented tunnels; automatic functions must
   leave the user the choice. The synthetic eval follows (`SCANCRAFT_SOLID_SURGERY=1` turns it
   on). Reports: `docs/reports/2026-12-03-{solid-surgery,align-rim-slide,ui-round-4,live-ai-mask}.md`.
