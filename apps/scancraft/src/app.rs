@@ -2845,33 +2845,42 @@ impl ScanCraftApp {
         self.invalidate_results(reason, merged_stale);
     }
 
-    /// Whether any shown pass has been cleaned (Reset Cleaning has something to do).
+    /// Whether any shown pass has been cleaned or has an object accepted for the whole pass
+    /// (Reset Cleaning has something to do).
     pub fn can_reset_cleaning(&self) -> bool {
-        self.passes.iter().any(|p| p.layer.visible && p.is_cleaned())
+        self.passes.iter().any(|p| p.layer.visible && p.has_cleaning_to_reset())
     }
 
     /// Takes the shown passes back to their surfaces as scanned or imported (undoable).
     pub fn reset_cleaning(&mut self) {
-        let ids: Vec<u32> = self.passes.iter().filter(|p| p.layer.visible && p.is_cleaned()).map(|p| p.id).collect();
+        let ids: Vec<u32> = self.passes.iter().filter(|p| p.layer.visible && p.has_cleaning_to_reset()).map(|p| p.id).collect();
         self.reset_cleaning_of(&ids);
     }
 
     /// Takes the given passes back to their surfaces as scanned or imported (undoable).
     pub fn reset_cleaning_of(&mut self, ids: &[u32]) {
-        if !self.can_edit() || !self.passes.iter().any(|p| ids.contains(&p.id) && p.is_cleaned()) {
+        if !self.can_edit() || !self.passes.iter().any(|p| ids.contains(&p.id) && p.has_cleaning_to_reset()) {
             return;
         }
         self.record(self.snapshot("Reset Cleaning"));
         let mut names = Vec::new();
+        let mut reset = Vec::new();
         for i in 0..self.passes.len() {
-            if !(ids.contains(&self.passes[i].id) && self.passes[i].is_cleaned()) {
+            if !(ids.contains(&self.passes[i].id) && self.passes[i].has_cleaning_to_reset()) {
                 continue;
             }
+            let was_cleaned = self.passes[i].is_cleaned();
             self.passes[i].edit = None;
             self.passes[i].meta.table_cut = None;
             self.passes[i].meta.object_set = false;
             // The cache follows the flags at once (also when the surface cannot be read below).
             self.passes[i].mask = isolation::new_cache();
+            if !was_cleaned {
+                // The points are as scanned: only the accepted object goes (no results to drop).
+                names.push(self.passes[i].name.clone());
+                continue;
+            }
+            reset.push(self.passes[i].id);
             let own = match self.passes[i].source() {
                 PassSource::Fixed(s) => s.points.clone(),
                 PassSource::Tracked(t) => match t.lock() {
@@ -2889,7 +2898,6 @@ impl ScanCraftApp {
             p.tinted = None;
             names.push(p.name.clone());
         }
-        let reset: Vec<u32> = self.passes.iter().filter(|p| ids.contains(&p.id) && names.contains(&p.name)).map(|p| p.id).collect();
         self.invalidate_after_cleaning(&reset, "Reset Cleaning changed the scans");
         self.say(Tone::Normal, format!("Reset the cleaning of {}", names.join(", ")));
     }
@@ -3803,6 +3811,10 @@ impl ScanCraftApp {
                             let visible = p.layer.visible;
                             p.layer = CloudLayer::new(PointCloud::from_points(project::place(points, &p.meta.transform)), g);
                             p.layer.visible = visible;
+                            // The cached object labels were made for the frames that were there
+                            // before: discarding or restoring one changes the surfaces they
+                            // describe (and the Object row and "not sure" would show the old ones).
+                            p.mask = isolation::cache_for(p.meta.table_cut, p.meta.object_set);
                         }
                         p.keyframes = keyframes;
                     }
@@ -6539,7 +6551,7 @@ mod tests {
         let ambiguous = |app: &mut ScanCraftApp| {
             let doubt = Some(crate::project::PlacementDoubt { ratio: Some(0.95), alternative: false });
             if let Some(p) = app.passes.iter_mut().find(|p| p.id == 2) {
-                p.meta.alignment = AlignState::Aligned { method: AlignMethod::AllPasses, quality: Some(good_fit()), doubt };
+                p.meta.alignment = AlignState::Aligned { method: AlignMethod::AllPasses, quality: Some(good_fit()), doubt, check: None };
             }
         };
         let fit = Alignment { transform: rt(glam::Quat::IDENTITY, Vec3::new(1.0, 0.0, 0.0)), quality: good_fit() };
@@ -6689,6 +6701,178 @@ mod tests {
         assert_eq!(after.doubt(), before.doubt(), "{after:?}");
         assert_eq!(after.verdict(), before.verdict());
         assert_eq!(dot(&reopened, 2), scancraft_ui::Tokens::get().warning);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A direction check that a seeded reverse ICP confirmed: the unseeded runs disagree.
+    fn reverse_icp_check() -> AlignCheck {
+        AlignCheck {
+            reverse: Quality { overlap: 0.5, rmse_mm: 0.3, visibility_conflict: 0.01, inliers: 5000, slide_mm: 2.0, ..Quality::NONE },
+            agreement: Some(scancraft_align::Agreement { rotation_deg: 178.0, offset_mm: 41.3 }),
+            consistency: scancraft_align::Consistency::ReverseIcp,
+            reverse_check: Some(scancraft_align::Agreement { rotation_deg: 0.3, offset_mm: 2.1 }),
+            consistent: true,
+            runs: 6,
+            agreeing: 6,
+            object_only: true,
+            ambiguity: None,
+        }
+    }
+
+    /// Two fixed passes, the second placed by an accepted Align Pass whose check was a seeded
+    /// reverse ICP.
+    fn app_with_an_accepted_check() -> ScanCraftApp {
+        let mut app = app();
+        app.stage = Stage::Align;
+        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+        add_fixed_pass(&mut app, 2, table_and_block(), Transform::default());
+        let q = Quality { overlap: 0.5, rmse_mm: 0.3, visibility_conflict: 0.01, inliers: 5000, slide_mm: 2.0, ..Quality::NONE };
+        app.show_preview(2, AlignMethod::Auto, Alignment { transform: Transform::default(), quality: q }, Some(reverse_icp_check()), Vec::new(), "found".into());
+        app.accept_preview();
+        app
+    }
+
+    #[test]
+    fn the_both_ways_check_stays_with_an_accepted_placement_and_is_shown() {
+        let mut app = app_with_an_accepted_check();
+        let got = pass_state(&app, 2).check().expect("the check is kept with the accepted pose");
+        assert_eq!(crate::ui_panels::both_ways_text(&got), "Yes · confirmed by a fit from the other pass, 0.3°, 2.1 mm");
+        // The selected pass's rows say it after Accept (they used to lose it with the preview).
+        let ctx = egui::Context::default();
+        scancraft_ui::fonts::install(&ctx);
+        let out = ctx.run_ui(egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(300.0, 2000.0))), ..Default::default() }, |ui| {
+            crate::ui_panels::selection_for_test(&mut app, ui);
+        });
+        let mut texts = Vec::new();
+        for clipped in &out.shapes {
+            collect_shape_text(&clipped.shape, &mut texts);
+        }
+        assert!(texts.iter().any(|t| t == "Both ways"), "the row: {texts:?}");
+        assert!(texts.iter().any(|t| t.contains("confirmed by a fit from the other pass, 0.3°")), "the value: {texts:?}");
+    }
+
+    #[test]
+    fn the_both_ways_check_survives_save_and_reopen_and_goes_with_the_pose() {
+        let dir = temp_dir("align-check-saved");
+        let mut app = app_with_an_accepted_check();
+        let before = pass_state(&app, 2).check().expect("kept");
+        let project = dir.join("project");
+        app.save_project(project.clone());
+        wait_for_jobs(&mut app, Duration::from_secs(60));
+        release(&mut app);
+        let mut reopened = self::app();
+        reopened.open_project(project.clone());
+        wait_for_jobs(&mut reopened, Duration::from_secs(60));
+        let after = pass_state(&reopened, 2).check().expect("the direction check comes back with the pose");
+        assert_eq!(after, before, "the same check after reopening");
+        assert_eq!(crate::ui_panels::both_ways_text(&after), "Yes · confirmed by a fit from the other pass, 0.3°, 2.1 mm");
+        release(&mut reopened);
+        // Kept at the pose it was saved with: a pass moved since then (an older version keeps
+        // the field) must not show a check made for another place.
+        let file = std::fs::read_dir(&project).unwrap().flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|e| e == "scancraft")).expect("project file");
+        let mut json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        json["passes"][1]["transform"]["translation"][0] = serde_json::json!(25.0);
+        std::fs::write(&file, serde_json::to_string_pretty(&json).unwrap()).unwrap();
+        let mut moved = self::app();
+        moved.open_project(project);
+        wait_for_jobs(&mut moved, Duration::from_secs(60));
+        assert!(pass_state(&moved, 2).check().is_none(), "a check saved for another pose is ignored");
+        release(&mut moved);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The painted texts of the selected pass's rows (headless).
+    fn selection_texts(app: &mut ScanCraftApp) -> Vec<String> {
+        let ctx = egui::Context::default();
+        scancraft_ui::fonts::install(&ctx);
+        let out = ctx.run_ui(egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(300.0, 3000.0))), ..Default::default() }, |ui| {
+            crate::ui_panels::selection_for_test(app, ui);
+        });
+        let mut texts = Vec::new();
+        for clipped in &out.shapes {
+            collect_shape_text(&clipped.shape, &mut texts);
+        }
+        texts
+    }
+
+    /// The value painted right after the row label `label` in a card.
+    fn row_value(texts: &[String], label: &str) -> Option<String> {
+        let i = texts.iter().position(|t| t == label)?;
+        texts.get(i + 1).cloned()
+    }
+
+    #[test]
+    fn the_selected_pass_names_where_it_came_from_and_what_the_object_is() {
+        let dir = temp_dir("selection-rows");
+        let mut app = app();
+        app.prefs.work_root = Some(dir.join("work"));
+        simulator(&mut app, scancraft_driver::mock::MockMotion { period_ms: 40, ..Default::default() });
+        let id = capture_pass(&mut app, ScanConfig { color_texture: false, ..Default::default() }, 10);
+        app.selection = Some(Node::Pass(id));
+        let texts = selection_texts(&mut app);
+        assert_eq!(row_value(&texts, "Source").as_deref(), Some("Captured with Virtual Pro 3D"), "a captured pass says where it came from: {texts:?}");
+        // Nothing worked the object out yet: the row says so instead of being absent.
+        assert_eq!(row_value(&texts, "Object").as_deref(), Some("Not worked out yet"), "{texts:?}");
+        // Once Clean's preview has the automatic choice, the row shows it.
+        app.stage = Stage::Clean;
+        assert!(app.wait_for_proposal(Duration::from_secs(120)));
+        let texts = selection_texts(&mut app);
+        let object = row_value(&texts, "Object").expect("the object row");
+        assert!(object.contains(" of ") && object.ends_with(" points"), "the computed choice: {object} ({texts:?})");
+        release(&mut app);
+
+        // An imported pass and one added from another project.
+        let mut imported = self::app();
+        add_fixed_pass(&mut imported, 1, table_and_block(), Transform::default());
+        imported.selection = Some(Node::Pass(1));
+        let texts = selection_texts(&mut imported);
+        assert_eq!(row_value(&texts, "Source").as_deref(), Some("Imported from scan1.ply"), "{texts:?}");
+        imported.passes[0].meta.origin = crate::project::PassOrigin::Project { source: "Other part".into() };
+        let texts = selection_texts(&mut imported);
+        assert_eq!(row_value(&texts, "Source").as_deref(), Some("Added from project Other part"), "{texts:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_freshly_scanned_pass_never_shows_an_unexplained_status_dot() {
+        // The amber dot of a just-scanned pass is "not aligned yet", and the dot itself says so
+        // (the row's own tooltip does not reach it). The first pass is the reference, not amber.
+        let dir = temp_dir("fresh-dot");
+        let mut app = app();
+        app.prefs.work_root = Some(dir.join("work"));
+        simulator(&mut app, scancraft_driver::mock::MockMotion { period_ms: 40, ..Default::default() });
+        let first = capture_pass(&mut app, ScanConfig { color_texture: false, ..Default::default() }, 8);
+        let t = scancraft_ui::Tokens::get();
+        assert_eq!(pass_state(&app, first), AlignState::Reference);
+        assert_eq!(dot(&app, first), t.accent, "the first pass defines the frame");
+        assert!(!crate::ui_panels::align_dot_tip(pass_state(&app, first)).is_empty());
+        app.next_start = crate::project::PassStart::Moved;
+        let second = capture_pass(&mut app, ScanConfig { color_texture: false, ..Default::default() }, 8);
+        let state = pass_state(&app, second);
+        assert_eq!(state, AlignState::Unaligned, "a pass scanned after the object moved needs aligning");
+        assert_eq!(dot(&app, second), t.warning, "amber");
+        assert_eq!(crate::ui_panels::align_dot_tip(state), "Not aligned yet: Align Pass or Align All places it", "the dot names its reason");
+        release(&mut app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discarding_a_frame_drops_the_cached_object_labels_made_before_it() {
+        // The labels describe the frames that were there when they were computed; the Object
+        // row and "not sure" must not keep showing the old surface's choice.
+        let dir = temp_dir("selection-stale-mask");
+        let mut app = app();
+        app.prefs.work_root = Some(dir.join("work"));
+        simulator(&mut app, scancraft_driver::mock::MockMotion { period_ms: 40, ..Default::default() });
+        let id = capture_pass(&mut app, ScanConfig { color_texture: false, ..Default::default() }, 12);
+        app.stage = Stage::Clean;
+        assert!(app.wait_for_proposal(Duration::from_secs(120)));
+        assert!(crate::isolation::cached(&app.passes[0].mask).is_some(), "the preview computed the labels");
+        let frame = app.passes[0].keyframes.first().expect("a stored keyframe").id;
+        app.set_frame_discarded(id, frame, true);
+        wait_for_jobs(&mut app, Duration::from_secs(120));
+        assert!(crate::isolation::cached(&app.passes[0].mask).is_none(), "labels for the old points are gone");
+        release(&mut app);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -10560,6 +10744,24 @@ mod tests {
     }
 
     #[test]
+    fn reset_cleaning_takes_back_an_object_set_for_a_whole_pass() {
+        // An object accepted for a whole pass has no cleaned surface, so Reset Cleaning used to
+        // skip it. The flag is saved with the pass now: without this the automatic choice could
+        // never come back after reopening.
+        let mut app = app();
+        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+        app.mark_object_set(&[1]);
+        assert!(app.passes[0].meta.object_set && app.passes[0].edit.is_none(), "set for the whole pass, nothing cleaned");
+        assert!(app.passes[0].mask.object_set);
+        assert!(app.can_reset_cleaning(), "Reset Cleaning has something to take back");
+        app.reset_cleaning_of(&[1]);
+        assert!(!app.passes[0].meta.object_set && !app.passes[0].mask.object_set, "the choice is taken back");
+        assert!(app.passes[0].edit.is_none(), "the points were never changed");
+        app.undo();
+        assert!(app.passes[0].meta.object_set && app.passes[0].mask.object_set, "Undo brings the choice back");
+    }
+
+    #[test]
     fn remove_outliers_previews_what_apply_deletes_summed_over_the_shown_passes() {
         let mut app = app();
         add_fixed_pass(&mut app, 1, scene_with_far_points(), Transform::default());
@@ -11691,5 +11893,116 @@ mod tests {
         assert!(!app.ai_pack_modal, "and no dialog");
         assert!(!marker.exists(), "the request is answered");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_object_set_on_a_whole_pass_survives_save_and_reopen() {
+        // Accepting the automatic choice when it keeps every point only records the choice (no
+        // cleaned surface). Saving used to write the flag as false because it was tied to a
+        // cleaned surface, so an opened project offered the automatic isolation again for a pass
+        // whose object had been accepted. (The user's reported plain reopen "not sure" is a
+        // different case and did not reproduce; see the test below.)
+        let dir = temp_dir("object-set-whole");
+        let mut app = app();
+        let block: Vec<Point3D> = table_and_block().into_iter().filter(|p| { let [x, y, _] = p.position; x.abs() <= 20.0 && y.abs() <= 20.0 }).collect();
+        add_fixed_pass(&mut app, 1, block, Transform::default());
+        app.mark_object_set(&[1]);
+        assert!(app.passes[0].meta.object_set && app.passes[0].edit.is_none(), "set for the whole pass, nothing cleaned");
+        let folder = dir.join("Whole");
+        app.save_project(folder.clone());
+        wait_for_jobs(&mut app, Duration::from_secs(60));
+        release(&mut app);
+        let mut reopened = self::app();
+        reopened.open_project(folder);
+        wait_for_jobs(&mut reopened, Duration::from_secs(60));
+        assert!(reopened.passes[0].meta.object_set, "the object set for the whole pass must still be set after opening: {}", reopened.status);
+        reopened.stage = Stage::Clean;
+        assert!(reopened.wait_for_proposal(Duration::from_secs(60)));
+        assert!(reopened.auto_isolation_pill().is_none(), "no automatic choice is offered for a pass whose object the user set: {:?}", reopened.auto_isolation_pill());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_reopened_scanned_pass_shows_the_same_automatic_object_choice() {
+        // Item 1 of the UI cleanup list: a project just scanned and opened again lands on Clean
+        // with the pass tinted red "not sure". On the simulator the saved labels are reused (the
+        // same points, the same key) and the choice is sure. (Item 1's own fix was for a
+        // different case: an object accepted for a whole pass, which has no cleaned surface and
+        // was saved as not set - see `an_object_set_on_a_whole_pass_survives_save_and_reopen`.)
+        let dir = temp_dir("ui4-reopen-clean");
+        let mut app = app();
+        app.prefs.work_root = Some(dir.join("work"));
+        simulator(&mut app, scancraft_driver::mock::MockMotion { period_ms: 40, ..Default::default() });
+        capture_pass(&mut app, ScanConfig { color_texture: false, ..Default::default() }, 20);
+        app.stage = Stage::Clean;
+        assert!(app.wait_for_proposal(Duration::from_secs(120)));
+        let before = app.auto_isolation_pill();
+        assert!(before.is_some(), "an automatic choice is previewed");
+        let was_unsure = crate::isolation::cached(&app.passes[0].mask).is_some_and(|m| m.unsure.is_some());
+        let labels = |a: &ScanCraftApp| crate::isolation::cached(&a.passes[0].mask).map(|m| m.object.clone());
+        let before_labels = labels(&app);
+        let folder = dir.join("Reopened");
+        app.save_project(folder.clone());
+        wait_for_jobs(&mut app, Duration::from_secs(120));
+        release(&mut app);
+        let mut reopened = self::app();
+        reopened.prefs.work_root = Some(dir.join("work"));
+        reopened.open_project(folder);
+        wait_for_jobs(&mut reopened, Duration::from_secs(120));
+        assert_eq!(reopened.stage, Stage::Clean, "a project with passes only lands on Clean");
+        assert!(reopened.wait_for_proposal(Duration::from_secs(120)));
+        assert_eq!(reopened.auto_isolation_pill(), before, "the choice shown is the one that was saved");
+        assert_eq!(crate::isolation::cached(&reopened.passes[0].mask).is_some_and(|m| m.unsure.is_some()), was_unsure);
+        assert_eq!(labels(&reopened), before_labels, "the saved object labels come back, point for point");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The same plain reopen on the real scan the user saw "not sure" for (S2 of the published
+    /// set `revo-shell-v1`): importing it, saving and opening again must show the same automatic
+    /// choice, the same unsure flag and the same labels. Needs the test set:
+    ///
+    /// ```text
+    /// tools/testdata/fetch.sh revo-shell-v1
+    /// SCANCRAFT_ALIGN_DATA=<list> cargo test -p scancraft --release a_reopened_real_scan -- --ignored --nocapture
+    /// ```
+    #[test]
+    #[ignore = "needs the Revo scans (SCANCRAFT_ALIGN_DATA)"]
+    fn a_reopened_real_scan_shows_the_same_automatic_object_choice() {
+        let Some(data) = std::env::var_os("SCANCRAFT_ALIGN_DATA") else {
+            eprintln!("SCANCRAFT_ALIGN_DATA is not set; skipping");
+            return;
+        };
+        let scans = revo_scans(std::path::Path::new(&data));
+        let s2 = scans[1].clone();
+        let dir = temp_dir("ui4-reopen-real");
+        let mut app = app();
+        app.prefs.work_root = Some(dir.join("work"));
+        app.import_scan(s2);
+        wait_for_jobs(&mut app, Duration::from_secs(300));
+        assert_eq!(app.passes.len(), 1, "{}", app.status);
+        app.stage = Stage::Clean;
+        assert!(app.wait_for_proposal(Duration::from_secs(300)));
+        let before = app.auto_isolation_pill();
+        let before_unsure = crate::isolation::cached(&app.passes[0].mask).and_then(|m| m.unsure.clone());
+        let labels = |a: &ScanCraftApp| crate::isolation::cached(&a.passes[0].mask).map(|m| m.object.clone());
+        let before_labels = labels(&app);
+        eprintln!("before saving: {before:?}, unsure {before_unsure:?}");
+        let folder = dir.join("Reopened");
+        app.save_project(folder.clone());
+        wait_for_jobs(&mut app, Duration::from_secs(300));
+        release(&mut app);
+        let mut reopened = self::app();
+        reopened.prefs.work_root = Some(dir.join("work"));
+        reopened.open_project(folder);
+        wait_for_jobs(&mut reopened, Duration::from_secs(300));
+        assert_eq!(reopened.stage, Stage::Clean, "a project with passes only lands on Clean");
+        assert!(reopened.wait_for_proposal(Duration::from_secs(300)));
+        let after = reopened.auto_isolation_pill();
+        let after_unsure = crate::isolation::cached(&reopened.passes[0].mask).and_then(|m| m.unsure.clone());
+        eprintln!("after opening: {after:?}, unsure {after_unsure:?}");
+        assert_eq!(after, before, "the choice shown is the one that was saved");
+        assert_eq!(after_unsure, before_unsure, "the unsure flag is the one that was saved");
+        assert_eq!(labels(&reopened), before_labels, "the saved object labels come back, point for point");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

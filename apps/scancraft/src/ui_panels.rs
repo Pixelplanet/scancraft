@@ -26,7 +26,7 @@ pub(crate) fn align_colour(state: AlignState, t: &Tokens) -> egui::Color32 {
 }
 
 /// What a pass's status dot means (hovering the dot).
-fn align_dot_tip(state: AlignState) -> &'static str {
+pub(crate) fn align_dot_tip(state: AlignState) -> &'static str {
     match state {
         AlignState::Reference => "This pass defines the project frame: it does not move",
         AlignState::Aligned { doubt: Some(_), .. } => "Aligned, but the placement is a guess: check it before Merge",
@@ -299,8 +299,8 @@ fn tree(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                     if kit::menu_item(ui, "Continue Pass", Button::Normal, can_continue && !p.is_fixed() && !p.is_cleaned(), continue_why) {
                         actions.push(BrowserAction::Continue(p.id));
                     }
-                    let reset_why = if !p.is_cleaned() { "Not cleaned" } else { app.edit_blocked().unwrap_or("") };
-                    if kit::menu_item(ui, "Reset Cleaning", Button::Normal, app.can_edit() && p.is_cleaned(), reset_why) {
+                    let reset_why = if !p.has_cleaning_to_reset() { "Not cleaned" } else { app.edit_blocked().unwrap_or("") };
+                    if kit::menu_item(ui, "Reset Cleaning", Button::Normal, app.can_edit() && p.has_cleaning_to_reset(), reset_why) {
                         actions.push(BrowserAction::ResetCleaning(p.id));
                     }
                     ui.separator();
@@ -2199,11 +2199,13 @@ fn selection_section(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
         Node::Pass(id) => {
             let Some(p) = app.passes.iter().find(|p| p.id == id) else { return };
             kit::row(ui, "Name", |ui| kit::value_text(ui, &p.name, false));
-            if p.meta.origin.is_imported() {
-                // The row cuts a long source path: the whole label is in its tooltip.
-                let source = p.meta.origin.label();
-                kit::row(ui, "Source", |ui| kit::value_text(ui, &source, false).on_hover_text(&source));
-            }
+            // Every pass says where it came from (a captured pass used to have no row at all).
+            let source = match (&p.meta.origin, &p.meta.device) {
+                (crate::project::PassOrigin::Captured, Some(d)) => format!("Captured with {}", d.model),
+                (origin, _) => origin.label(),
+            };
+            // The row cuts a long source path: the whole label is in its tooltip.
+            kit::row(ui, "Source", |ui| kit::value_text(ui, &source, false).on_hover_text(&source));
             kit::row(ui, "Points", |ui| kit::value_text(ui, &thousands(p.layer.len()), false));
             let b = p.layer.cloud.bbox;
             let size = if b.is_empty() { "—".to_string() } else { let e = b.max - b.min; format!("{:.0} × {:.0} × {:.0} mm", e.x, e.y, e.z) };
@@ -2249,6 +2251,14 @@ fn selection_section(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
             if let Some(d) = p.meta.alignment.doubt() {
                 ui.scope(|ui| kit::status_line(ui, &d.headline(), t.warning)).response.on_hover_text(doubt_tip(d));
             }
+            if let Some(c) = p.meta.alignment.check() {
+                // Kept with the accepted pose (Align Pass): the check the card showed before Accept.
+                let text = both_ways_text(&c);
+                kit::row(ui, "Both ways", |ui| kit::value_text(ui, &text, !c.consistent)).on_hover_text(
+                    "Whether aligning the other way round lands on this placement. \
+                     \"Confirmed by a fit from the other pass\" is a seeded fit of the other pass onto this one, settling back on the same pose.",
+                );
+            }
             if p.meta.object_set {
                 kit::row(ui, "Object", |ui| kit::value_text(ui, "Set by you: Merge takes the pass as it is", false));
             } else if let Some(m) = crate::isolation::cached(&p.mask) {
@@ -2263,10 +2273,15 @@ fn selection_section(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                         keep_whole = Some(id);
                     }
                 }
+            } else {
+                // No row used to appear until Clean's preview happened to compute the choice.
+                kit::row(ui, "Object", |ui| kit::value_text(ui, "Not worked out yet", true))
+                    .on_hover_text("Clean works out which points are the object, and so do Merge, Align and Make Solid when they need it.");
             }
             kit::row(ui, "Cleaning", |ui| kit::value_text(ui, if p.is_cleaned() { "Cleaned" } else { "As scanned" }, !p.is_cleaned()));
             let why = app.edit_blocked();
-            if p.is_cleaned() && kit::wide_button(ui, "Reset Cleaning", Button::Normal, why.is_none()).on_hover_text(why.unwrap_or("Take the pass back to how it was scanned or imported")).clicked() {
+            // Also for a pass whose object was accepted whole: resetting takes that choice back.
+            if p.has_cleaning_to_reset() && kit::wide_button(ui, "Reset Cleaning", Button::Normal, why.is_none()).on_hover_text(why.unwrap_or("Take the pass back to how it was scanned or imported")).clicked() {
                 reset = Some(id);
             }
             let (mut weight, mut included) = (p.meta.weight, p.meta.included);
@@ -2400,6 +2415,12 @@ pub(crate) fn mesh_card_for_test(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
 #[cfg(test)]
 pub(crate) fn tool_form_for_test(app: &mut ScanCraftApp, ui: &mut egui::Ui, tool: crate::model::Tool) {
     tool_body(app, ui, tool);
+}
+
+/// The selected pass's rows, drawn headless for layout tests.
+#[cfg(test)]
+pub(crate) fn selection_for_test(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
+    selection_section(app, ui);
 }
 
 #[cfg(test)]

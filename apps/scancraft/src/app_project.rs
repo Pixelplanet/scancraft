@@ -963,7 +963,7 @@ impl ScanCraftApp {
                 o.moved()
                     .filter_map(|p| {
                         let quality = if p.moved_from_measured() { None } else { p.quality };
-                        p.pose.map(|t| (p.id, t, AlignState::Aligned { method: AlignMethod::AllPasses, quality, doubt: align_all_doubt(o, p) }))
+                        p.pose.map(|t| (p.id, t, AlignState::Aligned { method: AlignMethod::AllPasses, quality, doubt: align_all_doubt(o, p), check: None }))
                     })
                     .collect(),
             ),
@@ -980,7 +980,7 @@ impl ScanCraftApp {
                         let quality = quality.map(|q| scancraft_align::Quality { weak, ..q });
                         // Refining does not decide between symmetric placements: a doubt stays.
                         let doubt = self.passes.iter().find(|p| p.id == *id).and_then(|p| p.meta.alignment.doubt());
-                        (*id, *t, AlignState::Aligned { method: AlignMethod::Refined, quality, doubt })
+                        (*id, *t, AlignState::Aligned { method: AlignMethod::Refined, quality, doubt, check: None })
                     })
                     .collect(),
             ),
@@ -1176,7 +1176,7 @@ impl ScanCraftApp {
         // An ambiguous result or an alternative stays a guess; a clear best (or Point Pairs)
         // decides the placement and clears an earlier doubt.
         let doubt = preview_doubt(&preview);
-        self.place_pass(preview.pass, preview.alignment.transform, AlignState::Aligned { method: preview.method, quality: Some(preview.alignment.quality), doubt });
+        self.place_pass(preview.pass, preview.alignment.transform, AlignState::Aligned { method: preview.method, quality: Some(preview.alignment.quality), doubt, check: preview.check });
         self.merged = None;
         self.invalidate_derived(&format!("{name} was aligned"));
         let next = self.passes.iter().find(|p| p.meta.alignment == AlignState::Unaligned).map(|p| p.name.clone());

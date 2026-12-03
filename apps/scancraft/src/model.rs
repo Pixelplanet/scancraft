@@ -320,6 +320,13 @@ impl ScanPass {
         self.edit.is_some()
     }
 
+    /// Whether Reset Cleaning has something to take back: a cleaned surface, or an object the
+    /// user accepted for the whole pass (it has no cleaned surface, because nothing was removed,
+    /// but the choice is still theirs to reset).
+    pub fn has_cleaning_to_reset(&self) -> bool {
+        self.is_cleaned() || self.meta.object_set
+    }
+
     pub fn kept_frames(&self) -> usize {
         self.keyframes.iter().filter(|k| !k.discarded).count()
     }
@@ -671,6 +678,27 @@ pub struct AlignCheck {
     /// Another placement that fits almost as well as the best one: then this one is a guess
     /// between them, however good it looks (the same value on every [`AlignOption`] of a result).
     pub ambiguity: Option<AlignAmbiguity>,
+}
+
+/// Two checks are the same when what the card shows agrees ([`scancraft_align::Alignment`] has
+/// no `PartialEq`; the rival placement is not shown after Accept).
+impl PartialEq for AlignCheck {
+    fn eq(&self, other: &Self) -> bool {
+        let ambiguity = |a: Option<AlignAmbiguity>, b: Option<AlignAmbiguity>| match (a, b) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.ratio == b.ratio && a.agreement == b.agreement && a.rival.quality == b.rival.quality,
+            _ => false,
+        };
+        self.reverse == other.reverse
+            && self.agreement == other.agreement
+            && self.consistency == other.consistency
+            && self.reverse_check == other.reverse_check
+            && self.consistent == other.consistent
+            && self.runs == other.runs
+            && self.agreeing == other.agreeing
+            && self.object_only == other.object_only
+            && ambiguity(self.ambiguity, other.ambiguity)
+    }
 }
 
 /// The strongest rival of the best placement (`scancraft_align::Ambiguity`, without the cloud).
