@@ -320,6 +320,13 @@ impl ScanPass {
         self.edit.is_some()
     }
 
+    /// Whether Reset Cleaning has something to take back: a cleaned surface, or an object the
+    /// user accepted for the whole pass (it has no cleaned surface, because nothing was removed,
+    /// but the choice is still theirs to reset).
+    pub fn has_cleaning_to_reset(&self) -> bool {
+        self.is_cleaned() || self.meta.object_set
+    }
+
     pub fn kept_frames(&self) -> usize {
         self.keyframes.iter().filter(|k| !k.discarded).count()
     }

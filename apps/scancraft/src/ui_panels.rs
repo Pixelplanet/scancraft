@@ -293,8 +293,8 @@ fn tree(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                     if kit::menu_item(ui, "Continue Pass", Button::Normal, can_continue && !p.is_fixed() && !p.is_cleaned(), continue_why) {
                         actions.push(BrowserAction::Continue(p.id));
                     }
-                    let reset_why = if !p.is_cleaned() { "Not cleaned" } else { app.edit_blocked().unwrap_or("") };
-                    if kit::menu_item(ui, "Reset Cleaning", Button::Normal, app.can_edit() && p.is_cleaned(), reset_why) {
+                    let reset_why = if !p.has_cleaning_to_reset() { "Not cleaned" } else { app.edit_blocked().unwrap_or("") };
+                    if kit::menu_item(ui, "Reset Cleaning", Button::Normal, app.can_edit() && p.has_cleaning_to_reset(), reset_why) {
                         actions.push(BrowserAction::ResetCleaning(p.id));
                     }
                     ui.separator();
@@ -2268,7 +2268,8 @@ fn selection_section(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
             }
             kit::row(ui, "Cleaning", |ui| kit::value_text(ui, if p.is_cleaned() { "Cleaned" } else { "As scanned" }, !p.is_cleaned()));
             let why = app.edit_blocked();
-            if p.is_cleaned() && kit::wide_button(ui, "Reset Cleaning", Button::Normal, why.is_none()).on_hover_text(why.unwrap_or("Take the pass back to how it was scanned or imported")).clicked() {
+            // Also for a pass whose object was accepted whole: resetting takes that choice back.
+            if p.has_cleaning_to_reset() && kit::wide_button(ui, "Reset Cleaning", Button::Normal, why.is_none()).on_hover_text(why.unwrap_or("Take the pass back to how it was scanned or imported")).clicked() {
                 reset = Some(id);
             }
             let (mut weight, mut included) = (p.meta.weight, p.meta.included);
