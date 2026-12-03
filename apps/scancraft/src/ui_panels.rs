@@ -2190,11 +2190,13 @@ fn selection_section(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
         Node::Pass(id) => {
             let Some(p) = app.passes.iter().find(|p| p.id == id) else { return };
             kit::row(ui, "Name", |ui| kit::value_text(ui, &p.name, false));
-            if p.meta.origin.is_imported() {
-                // The row cuts a long source path: the whole label is in its tooltip.
-                let source = p.meta.origin.label();
-                kit::row(ui, "Source", |ui| kit::value_text(ui, &source, false).on_hover_text(&source));
-            }
+            // Every pass says where it came from (a captured pass used to have no row at all).
+            let source = match (&p.meta.origin, &p.meta.device) {
+                (crate::project::PassOrigin::Captured, Some(d)) => format!("Captured with {}", d.model),
+                (origin, _) => origin.label(),
+            };
+            // The row cuts a long source path: the whole label is in its tooltip.
+            kit::row(ui, "Source", |ui| kit::value_text(ui, &source, false).on_hover_text(&source));
             kit::row(ui, "Points", |ui| kit::value_text(ui, &thousands(p.layer.len()), false));
             let b = p.layer.cloud.bbox;
             let size = if b.is_empty() { "—".to_string() } else { let e = b.max - b.min; format!("{:.0} × {:.0} × {:.0} mm", e.x, e.y, e.z) };
@@ -2259,6 +2261,10 @@ fn selection_section(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                         keep_whole = Some(id);
                     }
                 }
+            } else {
+                // No row used to appear until Clean's preview happened to compute the choice.
+                kit::row(ui, "Object", |ui| kit::value_text(ui, "Not worked out yet", true))
+                    .on_hover_text("Clean works out which points are the object, and so do Merge, Align and Make Solid when they need it.");
             }
             kit::row(ui, "Cleaning", |ui| kit::value_text(ui, if p.is_cleaned() { "Cleaned" } else { "As scanned" }, !p.is_cleaned()));
             let why = app.edit_blocked();

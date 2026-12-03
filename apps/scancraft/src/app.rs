@@ -3801,6 +3801,10 @@ impl ScanCraftApp {
                             let visible = p.layer.visible;
                             p.layer = CloudLayer::new(PointCloud::from_points(project::place(points, &p.meta.transform)), g);
                             p.layer.visible = visible;
+                            // The cached object labels were made for the frames that were there
+                            // before: discarding or restoring one changes the surfaces they
+                            // describe (and the Object row and "not sure" would show the old ones).
+                            p.mask = isolation::cache_for(p.meta.table_cut, p.meta.object_set);
                         }
                         p.keyframes = keyframes;
                     }
@@ -6745,6 +6749,78 @@ mod tests {
         wait_for_jobs(&mut moved, Duration::from_secs(60));
         assert!(pass_state(&moved, 2).check().is_none(), "a check saved for another pose is ignored");
         release(&mut moved);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The painted texts of the selected pass's rows (headless).
+    fn selection_texts(app: &mut ScanCraftApp) -> Vec<String> {
+        let ctx = egui::Context::default();
+        scancraft_ui::fonts::install(&ctx);
+        let out = ctx.run_ui(egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(300.0, 3000.0))), ..Default::default() }, |ui| {
+            crate::ui_panels::selection_for_test(app, ui);
+        });
+        let mut texts = Vec::new();
+        for clipped in &out.shapes {
+            collect_shape_text(&clipped.shape, &mut texts);
+        }
+        texts
+    }
+
+    /// The value painted right after the row label `label` in a card.
+    fn row_value(texts: &[String], label: &str) -> Option<String> {
+        let i = texts.iter().position(|t| t == label)?;
+        texts.get(i + 1).cloned()
+    }
+
+    #[test]
+    fn the_selected_pass_names_where_it_came_from_and_what_the_object_is() {
+        let dir = temp_dir("selection-rows");
+        let mut app = app();
+        app.prefs.work_root = Some(dir.join("work"));
+        simulator(&mut app, scancraft_driver::mock::MockMotion { period_ms: 40, ..Default::default() });
+        let id = capture_pass(&mut app, ScanConfig { color_texture: false, ..Default::default() }, 10);
+        app.selection = Some(Node::Pass(id));
+        let texts = selection_texts(&mut app);
+        assert_eq!(row_value(&texts, "Source").as_deref(), Some("Captured with Virtual Pro 3D"), "a captured pass says where it came from: {texts:?}");
+        // Nothing worked the object out yet: the row says so instead of being absent.
+        assert_eq!(row_value(&texts, "Object").as_deref(), Some("Not worked out yet"), "{texts:?}");
+        // Once Clean's preview has the automatic choice, the row shows it.
+        app.stage = Stage::Clean;
+        assert!(app.wait_for_proposal(Duration::from_secs(120)));
+        let texts = selection_texts(&mut app);
+        let object = row_value(&texts, "Object").expect("the object row");
+        assert!(object.contains(" of ") && object.ends_with(" points"), "the computed choice: {object} ({texts:?})");
+        release(&mut app);
+
+        // An imported pass and one added from another project.
+        let mut imported = self::app();
+        add_fixed_pass(&mut imported, 1, table_and_block(), Transform::default());
+        imported.selection = Some(Node::Pass(1));
+        let texts = selection_texts(&mut imported);
+        assert_eq!(row_value(&texts, "Source").as_deref(), Some("Imported from scan1.ply"), "{texts:?}");
+        imported.passes[0].meta.origin = crate::project::PassOrigin::Project { source: "Other part".into() };
+        let texts = selection_texts(&mut imported);
+        assert_eq!(row_value(&texts, "Source").as_deref(), Some("Added from project Other part"), "{texts:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discarding_a_frame_drops_the_cached_object_labels_made_before_it() {
+        // The labels describe the frames that were there when they were computed; the Object
+        // row and "not sure" must not keep showing the old surface's choice.
+        let dir = temp_dir("selection-stale-mask");
+        let mut app = app();
+        app.prefs.work_root = Some(dir.join("work"));
+        simulator(&mut app, scancraft_driver::mock::MockMotion { period_ms: 40, ..Default::default() });
+        let id = capture_pass(&mut app, ScanConfig { color_texture: false, ..Default::default() }, 12);
+        app.stage = Stage::Clean;
+        assert!(app.wait_for_proposal(Duration::from_secs(120)));
+        assert!(crate::isolation::cached(&app.passes[0].mask).is_some(), "the preview computed the labels");
+        let frame = app.passes[0].keyframes.first().expect("a stored keyframe").id;
+        app.set_frame_discarded(id, frame, true);
+        wait_for_jobs(&mut app, Duration::from_secs(120));
+        assert!(crate::isolation::cached(&app.passes[0].mask).is_none(), "labels for the old points are gone");
+        release(&mut app);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
