@@ -96,11 +96,17 @@ after, so no correct placement is flagged there.
 
 ### 3.2 The `real_data` tests
 
-`cargo test --release -p scancraft-align --test real_data -- --ignored --test-threads=1` and
-`--test real_data_trim`: see the final line of §7 for the run; `real_data_trim`'s gates were
-updated (markers tightened from 2.0 to 1.2 mm, which the re-fit now reaches; the truth gate is
-1.5 deg + 5 mm, because the verified transform's own 1.1 deg offset from the markers is 4.5 mm on
-the trimmed points).
+Run through `tools/eval/run.sh --real-align` (`$HOME/eval/tip/real_align.txt`), so base and tip
+are directly comparable:
+
+| | `560b221` | tip |
+| --- | --- | --- |
+| `real_data` (4 tests, all reference orders) | 4 passed | 4 passed, **every marker number identical** (S1->S3 0.272 deg / 0.632 mm, S2->S3 0.194 / 0.360) |
+| `real_data_trim` (case 3c) | 1 passed: markers 0.342 deg / **1.736 mm** (limit 2.0), truth 0.783 deg / 2.434 mm (limit 1.5 / 3.0) | 1 passed: markers **0.147 deg / 0.756 mm** (limit 1.2), truth 1.109 deg / 4.504 mm (limit 1.5 / 5.0) |
+
+So no correct pass anywhere in the published tests is flagged or moved: the four raw-scene
+orders are bit-identical. `real_data_trim`'s gates were updated (markers tightened 2.0 -> 1.2 mm,
+which the re-fit now reaches; the truth gate is 1.5 deg + 5.0 mm, see §5.1).
 
 ## 4. Tests
 
@@ -159,4 +165,17 @@ graph poses and with the app's re-fit applied.
 
 ## 7. Evaluation and workspace
 
-_Filled in after the runs; see below._
+`tools/eval/run.sh --out $HOME/eval/{base,tip} --full --real --real-align --jobs auto`, base on
+`560b221` in a clean worktree (1303 s) and the tip on `488b215` (1316 s), then
+`tools/eval/compare.py`:
+
+```
+No compared number differs (5026 numbers compared; 15 timing/memory values are not compared).
+```
+
+That covers all 42 synthetic scenes (mesh/topology/probes), Plane Cut (61 passes), isolation (57
+passes), the three `align_` scenes, and the real-scan end-to-end run. The app's own real-scan
+test (`make_solid_of_the_revo_scans_end_to_end`, S1 as reference) is unchanged: with S1 held as
+the reference its rim cannot slide, and S2/S3 are placed from it with their full-face overlap.
+
+Workspace: `cargo test --release --workspace -j6` — see the final line below.
