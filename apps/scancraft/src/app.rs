@@ -11878,8 +11878,9 @@ mod tests {
     fn an_object_set_on_a_whole_pass_survives_save_and_reopen() {
         // Accepting the automatic choice when it keeps every point only records the choice (no
         // cleaned surface). Saving used to write the flag as false because it was tied to a
-        // cleaned surface, so an opened project offered the automatic isolation again - the
-        // "not sure" the user saw after reopening.
+        // cleaned surface, so an opened project offered the automatic isolation again for a pass
+        // whose object had been accepted. (The user's reported plain reopen "not sure" is a
+        // different case and did not reproduce; see the test below.)
         let dir = temp_dir("object-set-whole");
         let mut app = app();
         let block: Vec<Point3D> = table_and_block().into_iter().filter(|p| { let [x, y, _] = p.position; x.abs() <= 20.0 && y.abs() <= 20.0 }).collect();
