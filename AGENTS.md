@@ -732,3 +732,13 @@ app (phase 3).
   top list, recent report open points added (§2.9, §4.3-4.5), HANDOFF §1 and §5-6 brought to USB
   phases 0-2 / installer / icons / tunnels / AI / scanner guide, and the new documents added to
   the map. Report: `docs/reports/2026-12-03-docs-refresh.md`.
+- 2026-12-03 (chain solid-surgery, branch `agent/j-20261203-101748-b085`) — **Make Solid's tunnel
+  surgery is local and on by default**: genus 10 -> 4 on the Revo shell in 5-7 s (was 32-38 s),
+  caps are the hole filler's Liepa triangulation checked against the surface, and the 0.30
+  measured-share guard keeps one-sided through-holes open (`perforated_grille_same_side` 139; the
+  0.35 first version closed one). Review fixes: a boundary loop over `DP_MAX_EDGES` (200) refuses
+  the cut instead of running the O(n^3) programme, a test pins the 0.30 default, the synthetic
+  eval runs the surgery by default (`SCANCRAFT_SOLID_SURGERY=0` opts out), and the "fold-free"
+  claim is corrected: a cap can fold on a ragged non-planar loop and the finish stage relaxes it
+  (refusing folded caps loses four of the five tunnels). Report:
+  `docs/reports/2026-12-03-solid-surgery.md`.
