@@ -46,17 +46,16 @@ mkdir -p "$OUT" "$CACHE"
 timings="$OUT/timings.txt"
 : > "$timings"
 
-step() { # step <name> <command...>: runs it, records the wall time, returns its status
+step() { # step <name> <command...>: runs it and records the wall time
     local name="$1"; shift
-    local t0 t1 st=0
+    local t0 t1
     echo "== $name"
     t0=$(date +%s)
-    # Not the bare "$@": callers use `if step ...`, which turns errexit off, so the status has to
-    # be carried explicitly or a failed step would look like success.
-    "$@" || st=$?
+    # Never call step() from an `if`/`&&`/`||` list: bash turns errexit off for the whole call
+    # then, so a command inside the step could fail and the step would still look successful.
+    "$@"
     t1=$(date +%s)
     printf '%-28s %5d s\n' "$name" "$((t1 - t0))" | tee -a "$timings"
-    return "$st"
 }
 
 need() { command -v "$1" >/dev/null 2>&1 || { echo "missing tool: $1 ($2)" >&2; exit 1; }; }
@@ -438,7 +437,14 @@ if [ -z "${SKIP_INSTALLER:-}" ]; then
     version="$(sed -n 's/^version *= *"\([^"]*\)".*/\1/p' "$repo/Cargo.toml" | head -1)"
     rm -f "$OUT/ScanCraft-Setup-$version.exe"
     if fetch_iscc; then
-        if step "installer (ISCC under wine)" installer >/dev/null; then installer_ok=1; fi
+        # Not through step(): a failed ISCC must not end a zip-only build, and step() must never
+        # run in a condition (errexit would be off inside it). installer() ends with its own
+        # check that the setup exists.
+        installer_t0=$(date +%s)
+        if installer >/dev/null; then installer_ok=1; fi
+        installer_t1=$(date +%s)
+        printf '%-28s %5d s\n' "installer (ISCC under wine)" "$((installer_t1 - installer_t0))" \
+            | tee -a "$timings"
     fi
 fi
 [ "$installer_ok" = 1 ] || echo "installer NOT built (SKIP_INSTALLER or ISCC/wine failed); zip only" | tee -a "$timings"
