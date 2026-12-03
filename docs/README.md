@@ -10,6 +10,7 @@ documents disagree, the one higher in this list wins.
 | Document | Content |
 | --- | --- |
 | [HANDOFF.md](HANDOFF.md) | Where the project stands, first steps on a new machine, rules for the scanner, next tests, known gaps |
+| [handover/2026-12-03-for-the-usb-session.md](handover/2026-12-03-for-the-usb-session.md) | Notes for the USB session: branches in flight, what meets USB, today's rules |
 | [open-issues.md](open-issues.md) | Ranked open issues (a dated "State on 2026-12-03" list), what is done and where, mesher / Clean / alignment measurements, user-requested features |
 | [architecture/scan-modes.md](architecture/scan-modes.md) | Every scan mode and tracking mode, which combine, measured status of each, open items |
 | [protocol/device-internals.md](protocol/device-internals.md) | Ground truth about the POP 4: control interface as a shell and its encoding rules, the DSP log, DSP reload on format change, the start order, the DSP's own name for every message, firmware v5.3.99 changes |
