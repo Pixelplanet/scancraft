@@ -4,11 +4,17 @@
 # installer compiled by ISCC.exe under Wine. Same outputs as the GitHub workflow, minus the
 # unit-test run (run `cargo test --release --workspace` separately).
 #
-#   packaging/cross/build_windows.sh                 # everything, output in ~/dist-windows
-#   OUT=/data/dist packaging/cross/build_windows.sh  # other output folder
-#   SKIP_BUILD=1 packaging/cross/build_windows.sh    # package the binaries already built
-#   ISCC=/path/to/ISCC.exe packaging/cross/build_windows.sh   # use your own Inno Setup 6
-#   SKIP_INSTALLER=1 packaging/cross/build_windows.sh        # zip only
+#   SCANCRAFT_ACCEPT_MSVC_LICENSE=1 packaging/cross/build_windows.sh   # MSVC target (default)
+#   TARGET=gnu packaging/cross/build_windows.sh                        # mingw target
+#   OUT=/data/dist packaging/cross/build_windows.sh                    # other output folder
+#   SKIP_BUILD=1 packaging/cross/build_windows.sh                      # package what was built
+#   ISCC=/path/to/ISCC.exe packaging/cross/build_windows.sh            # own Inno Setup 6
+#   SKIP_INSTALLER=1 packaging/cross/build_windows.sh                  # zip only
+#
+# The MSVC target uses Microsoft's Windows SDK and MSVC C runtime, which cargo-xwin downloads
+# from Microsoft under Microsoft's licence (https://go.microsoft.com/fwlink/?LinkId=2086102).
+# The script only does that when the caller accepts the licence with
+# SCANCRAFT_ACCEPT_MSVC_LICENSE=1; otherwise it says so and builds the GNU target instead.
 #
 # Steps are timed (see $OUT/timings.txt). Read packaging/cross/README.md first: prerequisites,
 # what each step needs, cache tips.
@@ -19,12 +25,16 @@ repo="$(cd "$here/../.." && pwd)"
 OUT="${OUT:-$HOME/dist-windows}"
 TARGET_DIR="${TARGET_DIR:-$HOME/target}"
 CACHE="${CACHE:-$HOME/.cache/scancraft-windows}"
-TRIPLE=x86_64-pc-windows-gnu
-INNO_NPM_VERSION="${INNO_NPM_VERSION:-6.4.1}"
-# Docker image with a working 32-bit Wine (Wine 11, Debian based), pinned by digest.
+TARGET="${TARGET:-msvc}"
+CARGO_XWIN_VERSION="${CARGO_XWIN_VERSION:-0.24.2}"
+CARGO_XWIN_SHA256="${CARGO_XWIN_SHA256:-b17075336a26dbbb11e6ad02c91b198da175f2fab7e252ca60cce532ab61337d}"
+INNO_VERSION="${INNO_VERSION:-6.7.4}"
+INNO_SHA256="${INNO_SHA256:-a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c}"
+# The official download link on jrsoftware.org/isdl.php for 6.7.4 (the 6.x line ends there;
+# 7.x has its own x86/x64 files and is not what build_release.ps1 uses).
+INNO_URL="${INNO_URL:-https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-$INNO_VERSION.exe}"
+# Last resort only (WINE_MODE=docker): a community image with a working 32-bit Wine.
 WINE_IMAGE="${WINE_IMAGE:-scottyhardy/docker-wine@sha256:c61cfc490aaee10b96782b88733a0f3d0e7b425d93b4e96617d9ab9a2b6bcfd2}"
-# npm package "innosetup" (6.4.1) bundles Inno Setup's own ISCC.exe; its tarball integrity is
-# checked below against the registry's sha512.
 mkdir -p "$OUT" "$CACHE"
 timings="$OUT/timings.txt"
 : > "$timings"
@@ -41,62 +51,93 @@ step() { # step <name> <command...>: runs it and records the wall time
 
 need() { command -v "$1" >/dev/null 2>&1 || { echo "missing tool: $1 ($2)" >&2; exit 1; }; }
 
+# Which target: MSVC unless asked for GNU or the Microsoft licence is not accepted.
+pick_target() {
+    if [ "$TARGET" = gnu ]; then echo gnu; return; fi
+    if [ "$TARGET" != msvc ]; then echo "TARGET must be msvc or gnu (got '$TARGET')" >&2; exit 2; fi
+    if [ "${SCANCRAFT_ACCEPT_MSVC_LICENSE:-}" != 1 ]; then
+        cat >&2 <<'EOF'
+build_windows.sh: not building for MSVC, because the MSVC target downloads Microsoft's Windows
+SDK and C runtime from Microsoft under Microsoft's licence and nobody accepted it.
+Set SCANCRAFT_ACCEPT_MSVC_LICENSE=1 to accept it (https://go.microsoft.com/fwlink/?LinkId=2086102),
+or build the GNU target on purpose with TARGET=gnu. Falling back to the GNU target now.
+EOF
+        echo gnu
+        return
+    fi
+    echo msvc
+}
+
+TRIPLE_TARGET="$(pick_target)"
+if [ "$TRIPLE_TARGET" = msvc ]; then TRIPLE=x86_64-pc-windows-msvc; else TRIPLE=x86_64-pc-windows-gnu; fi
+echo "target: $TRIPLE"
+
 prereqs() {
     . "$HOME/.cargo/env" 2>/dev/null || true
     need cargo "Rust, see .agent-pool/setup.sh"
-    need python3 "for the npm/zip helpers"
-    need x86_64-w64-mingw32-gcc "apt: mingw-w64"
-    need x86_64-w64-mingw32-windres "apt: binutils-mingw-w64"
+    need python3 "for the zip helper"
     rustup target add "$TRIPLE" >/dev/null
-    if [ -z "${SKIP_INSTALLER:-}" ] && [ "${WINE_MODE:-auto}" = native ]; then need wine "apt: wine (for ISCC.exe)"; fi
+    if [ "$TRIPLE_TARGET" = msvc ]; then
+        # Debian's clang package keeps clang-cl in /usr/lib/llvm-<ver>/bin, not in /usr/bin.
+        if ! command -v clang-cl >/dev/null 2>&1; then
+            local d
+            for d in /usr/lib/llvm-*/bin; do
+                [ -x "$d/clang-cl" ] && export PATH="$d:$PATH" && break
+            done
+        fi
+        need clang-cl "apt: clang (cargo-xwin compiles C/C++ with clang-cl)"
+        need lld-link "apt: lld"
+        need llvm-rc "apt: llvm (LLVM's resource compiler; winresource uses it for the icon)"
+    else
+        need x86_64-w64-mingw32-gcc "apt: mingw-w64"
+        need x86_64-w64-mingw32-windres "apt: binutils-mingw-w64"
+    fi
+    if [ -z "${SKIP_INSTALLER:-}" ] && [ "${WINE_MODE:-auto}" = native ]; then need wine "apt: winehq-stable"; fi
 }
 
-# Inno Setup 6 compiler: $ISCC if set, else the npm package's ISCC.exe (cached).
-fetch_iscc() {
-    if [ -n "${ISCC:-}" ]; then echo "ISCC=$ISCC"; return; fi
-    local dir="$CACHE/innosetup-$INNO_NPM_VERSION"
-    if [ ! -f "$dir/package/bin/ISCC.exe" ]; then
-        local meta tgz tmp
-        meta="$(mktemp)"; tgz="$(mktemp)"
-        curl -sSfL "https://registry.npmjs.org/innosetup/$INNO_NPM_VERSION" -o "$meta"
-        python3 -I - "$meta" > "$tgz.url" <<'PY'
-import json, sys
-d = json.load(open(sys.argv[1]))
-print(d["dist"]["tarball"], d["dist"]["integrity"], sep="\n")
-PY
-        local url integ
-        url="$(sed -n 1p "$tgz.url")"; integ="$(sed -n 2p "$tgz.url")"
-        curl -sSfL "$url" -o "$tgz"
-        python3 -I - "$tgz" "$integ" <<'PY'
-import base64, hashlib, sys
-algo, _, b64 = sys.argv[2].partition("-")
-digest = base64.b64encode(hashlib.new(algo, open(sys.argv[1], "rb").read()).digest()).decode()
-if digest != b64:
-    sys.exit("innosetup tarball integrity mismatch")
-print("innosetup tarball integrity ok (" + algo + ")")
-PY
+# cargo-xwin: the pinned GitHub release binary for x86_64 Linux, checked against its SHA-256.
+cargo_xwin() {
+    if [ -n "${CARGO_XWIN:-}" ]; then echo "cargo-xwin=$CARGO_XWIN"; return; fi
+    local dir="$CACHE/cargo-xwin-$CARGO_XWIN_VERSION" bin="$CACHE/cargo-xwin-$CARGO_XWIN_VERSION/cargo-xwin"
+    if [ ! -x "$bin" ]; then
+        local tgz="$CACHE/cargo-xwin-$CARGO_XWIN_VERSION.tar.gz"
+        [ -f "$tgz" ] || curl -sSfL --retry 3 -o "$tgz" \
+            "https://github.com/rust-cross/cargo-xwin/releases/download/v$CARGO_XWIN_VERSION/cargo-xwin-v$CARGO_XWIN_VERSION.x86_64-unknown-linux-musl.tar.gz"
+        echo "$CARGO_XWIN_SHA256  $tgz" | sha256sum -c --quiet - || {
+            echo "cargo-xwin download does not match the pinned SHA-256; refusing to use it" >&2; exit 1; }
         rm -rf "$dir"; mkdir -p "$dir"
         tar xzf "$tgz" -C "$dir"
-        rm -f "$meta" "$tgz" "$tgz.url"
     fi
-    ISCC="$dir/package/bin/ISCC.exe"
-    echo "ISCC=$ISCC (npm innosetup $INNO_NPM_VERSION)"
+    CARGO_XWIN="$bin"
+    echo "cargo-xwin=$CARGO_XWIN ($("$bin" --version 2>/dev/null || echo "$CARGO_XWIN_VERSION"))"
 }
 
 build() {
     export CARGO_TARGET_DIR="$TARGET_DIR"
     export CARGO_INCREMENTAL=0
-    export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc
-    # Static C runtime and libgcc/libstdc++ like the MSVC build's static CRT: runs without redists.
+    # Static C runtime like build_release.ps1: runs without a redistributable.
     export RUSTFLAGS="-C target-feature=+crt-static"
     cd "$repo"
-    cargo build --release --target "$TRIPLE" -p scancraft -j"$(nproc)"
+    local xwin_args=()
+    if [ "$TRIPLE_TARGET" = msvc ]; then
+        cargo_xwin
+        export XWIN_CACHE_DIR="${XWIN_CACHE_DIR:-$CACHE/xwin}"
+        # The licence was accepted by the caller (pick_target); xwin itself does not prompt in
+        # this version, the XWIN_ACCEPT_LICENSE variable documents the decision for its tooling.
+        export XWIN_ACCEPT_LICENSE=1
+        xwin_args=(--xwin-arch x86_64)
+        local cargo_cmd=("$CARGO_XWIN" build "${xwin_args[@]}")
+    else
+        export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc
+        local cargo_cmd=(cargo build)
+    fi
+    "${cargo_cmd[@]}" --release --target "$TRIPLE" -p scancraft -j"$(nproc)"
     # The tools build_release.ps1 ships (its $tools list).
-    cargo build --release --target "$TRIPLE" -p scancraft-driver-revopoint -j"$(nproc)" \
+    "${cargo_cmd[@]}" --release --target "$TRIPLE" -p scancraft-driver-revopoint -j"$(nproc)" \
         --example mode_check --example live_scan --example stream_probe
-    cargo build --release --target "$TRIPLE" -p scancraft-align -j"$(nproc)" --example merge_ply
+    "${cargo_cmd[@]}" --release --target "$TRIPLE" -p scancraft-align -j"$(nproc)" --example merge_ply
     if [ -f crates/scancraft-mesh/examples/solid_ply.rs ]; then
-        cargo build --release --target "$TRIPLE" -p scancraft-mesh -j"$(nproc)" --example solid_ply
+        "${cargo_cmd[@]}" --release --target "$TRIPLE" -p scancraft-mesh -j"$(nproc)" --example solid_ply
     fi
 }
 
@@ -127,29 +168,73 @@ stage_zip() {
     echo "$OUT/$name.zip"
 }
 
-# Runs ISCC.exe (32-bit Windows program) under Wine. Two ways:
-#  - docker (default when the Docker daemon works): the Wine image $WINE_IMAGE, which ships a
-#    working 32-bit Wine. Host paths are mounted at the same place inside, so the Windows path of
-#    a host path is Z:\<path>, Z: being the root of the container's file system.
-#  - native: a Wine on this host that can run 32-bit programs (Debian's wine64 cannot; see README).
+# --- Wine and Inno Setup ---------------------------------------------------------------
+# Wine chosen by $WINE, else the copy packaging/cross/setup_wine.sh unpacks into $CACHE, else
+# whatever `wine` is in PATH. WINE_MODE=docker uses the Docker image instead (last resort).
+wine_pick() {
+    if [ -n "${WINE:-}" ]; then echo "$WINE"; return; fi
+    if [ -x "$CACHE/winehq/bin/wine" ]; then echo "$CACHE/winehq/bin/wine"; return; fi
+    command -v wine 2>/dev/null || true
+}
+WINE_BIN="$(wine_pick)"
+if [ -z "$WINE_BIN" ] && [ "${WINE_MODE:-auto}" != docker ]; then
+    echo "no Wine found; run packaging/cross/setup_wine.sh (or set WINE=/path/to/wine)" >&2
+fi
+export WINEPREFIX="${WINEPREFIX:-$CACHE/winehq/prefix}"
+export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:-mscoree,mshtml=}"
+export WINEDEBUG="${WINEDEBUG:--all}"
+# The Inno Setup installer (and ISCC's wizard-less run) needs an X display even when silent: with
+# no DISPLAY the installer exits at once and creates nothing. A private Xvfb, as the smoke test.
+if [ -z "${DISPLAY:-}" ] && [ -z "${SKIP_INSTALLER:-}" ] && command -v Xvfb >/dev/null 2>&1; then
+    Xvfb :97 -screen 0 1280x1024x24 -nolisten tcp >/dev/null 2>&1 &
+    xvfb_pid=$!
+    export DISPLAY=:97
+    sleep 2
+    trap '[ -n "${xvfb_pid:-}" ] && kill "$xvfb_pid" 2>/dev/null' EXIT
+fi
+
+# Inno Setup 6 compiler: $ISCC if set, else the official installer unpacked into the Wine prefix.
+fetch_iscc() {
+    if [ -n "${ISCC:-}" ]; then echo "ISCC=$ISCC"; return; fi
+    [ -n "$WINE_BIN" ] || { echo "no Wine: cannot install Inno Setup" >&2; return 1; }
+    local exe="$CACHE/innosetup-$INNO_VERSION.exe"
+    local iscc="$WINEPREFIX/drive_c/InnoSetup$INNO_VERSION/ISCC.exe"
+    if [ ! -f "$iscc" ]; then
+        if [ ! -f "$exe" ]; then
+            curl -sSfL --retry 3 -o "$exe.tmp" "$INNO_URL"
+            echo "$INNO_SHA256  $exe.tmp" | sha256sum -c --quiet - || {
+                echo "Inno Setup download does not match the pinned SHA-256; refusing to use it" >&2
+                rm -f "$exe.tmp"; return 1; }
+            mv "$exe.tmp" "$exe"
+        fi
+        echo "installing Inno Setup $INNO_VERSION into $WINEPREFIX"
+        "$WINE_BIN" "$exe" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- \
+            "/DIR=C:\\InnoSetup$INNO_VERSION" >/dev/null 2>&1 || true
+    fi
+    [ -f "$iscc" ] || { echo "Inno Setup installer did not create $iscc" >&2; return 1; }
+    ISCC="$iscc"
+    echo "ISCC=$ISCC (Inno Setup $INNO_VERSION, $("$WINE_BIN" --version 2>/dev/null))"
+}
+
+# Runs ISCC.exe (32-bit Windows program). Native Wine by default; the Docker image only when
+# WINE_MODE=docker, or when the native run failed (then this is said).
 iscc_run() { # iscc_run <args...>
     local iscc_dir
     iscc_dir="$(dirname "$ISCC")"
-    if [ "${WINE_MODE:-auto}" != native ] && docker info >/dev/null 2>&1; then
+    if [ "${WINE_MODE:-auto}" = docker ] || { [ "${WINE_MODE:-auto}" = auto ] && [ -z "$WINE_BIN" ]; }; then
         docker run --rm --entrypoint /bin/bash --user "$(id -u):$(id -g)" \
             -v "$iscc_dir:$iscc_dir:ro" -v "$OUT:$OUT" -v "$repo:$repo:ro" \
             -e WINEDEBUG=-all -e HOME=/tmp/h -e WINEPREFIX=/tmp/h/prefix \
             "$WINE_IMAGE" -c 'mkdir -p "$HOME"; wine "$@"' _ "$ISCC" "$@"
     else
-        export WINEDEBUG=-all WINEPREFIX="${WINEPREFIX:-$CACHE/wineprefix}"
-        wine "$ISCC" "$@"
+        "$WINE_BIN" "$ISCC" "$@"
     fi
 }
 winpath() { # host absolute path -> Windows path as seen by the Wine that iscc_run starts
-    if [ "${WINE_MODE:-auto}" != native ] && docker info >/dev/null 2>&1; then
+    if [ "${WINE_MODE:-auto}" = docker ]; then
         printf 'Z:%s\n' "$(printf '%s' "$1" | sed 's#/#\\#g')"
     else
-        winepath -w "$1"
+        "$(dirname "$WINE_BIN")/winepath" -w "$1"
     fi
 }
 
@@ -183,14 +268,53 @@ checksums() {
     (cd "$OUT" && sha256sum "${files[@]}" > SHA256SUMS && cat SHA256SUMS)
 }
 
-# Quick checks that need no Windows: PE machine/subsystem, the icon+version resource, imports.
+# Quick checks that need no Windows: PE machine/subsystem, imports, the icon and version
+# resource (every frame of packaging/icons/scancraft.ico), the embedded git commit.
 pe_checks() {
     local exe="$1" objdump=x86_64-w64-mingw32-objdump
     "$objdump" -f "$exe" | grep -E "file format"
     "$objdump" -p "$exe" | grep -E "^Subsystem"
     echo "imports:"; "$objdump" -p "$exe" | awk '/DLL Name/{print "  " $3}' | sort -u
+    if "$objdump" -p "$exe" | grep -qiE 'DLL Name: (VCRUNTIME|MSVCP|api-ms-win-crt)'; then
+        echo "WARNING: C runtime is imported dynamically (crt-static missing?)"
+    else
+        echo "no dynamic MSVC/UCRT imports (static C runtime)"
+    fi
     if strings -el "$exe" | grep -qx "ScanCraft"; then echo "version resource: ProductName/FileDescription present"; fi
     "$objdump" -h "$exe" | grep -q "\.rsrc" && echo ".rsrc section present"
+    icon_check "$exe"
+    local sha; sha="$(git -C "$repo" rev-parse HEAD)"
+    if grep -a -q "$sha" "$exe"; then echo "git commit embedded: $sha"; else echo "WARNING: git commit $sha not found in the exe"; fi
+}
+
+# Every frame of the .ico must be in the exe's icon group (RT_GROUP_ICON / RT_ICON resources).
+icon_check() {
+    local exe="$1" ico="$repo/packaging/icons/scancraft.ico"
+    python3 -I - "$ico" "$exe" <<'PY'
+import re, struct, subprocess, sys
+ico, exe = sys.argv[1], sys.argv[2]
+d = open(ico, "rb").read()
+count = struct.unpack("<H", d[4:6])[0]
+wanted = []
+for i in range(count):
+    w, h, _c, _r, _p, bpp, _sz, _off = struct.unpack("<BBBBHHII", d[6 + 16 * i:22 + 16 * i])
+    wanted.append((w or 256, h or 256, bpp))
+out = subprocess.run(["llvm-readobj", "--coff-resources", exe], capture_output=True, text=True).stdout
+# The RT_ICON (ID 3) resource table, one entry per image; each image's bytes as DataSize.
+m = re.search(r"Type: ICON \(ID 3\) \[", out)
+sizes = []
+if m:
+    block = out[m.end():]
+    nxt = re.search(r"\n  Type: ", block)
+    if nxt:
+        block = block[:nxt.start()]
+    sizes = sorted(int(x) for x in re.findall(r"DataSize: (\d+)", block))
+want_sizes = sorted(struct.unpack("<I", d[14 + 16 * i:18 + 16 * i])[0] for i in range(count))
+print(f"icon: {count} frames in the .ico, {len(sizes)} RT_ICON resources in the exe, "
+      f"frames (w x h x bpp): {', '.join('%dx%d/%d' % f for f in wanted)}")
+if sizes != want_sizes:
+    print(f"WARNING: the exe's icon frames {sizes} differ from the .ico's {want_sizes}")
+PY
 }
 
 prereqs
@@ -204,4 +328,11 @@ fi
 [ "$installer_ok" = 1 ] || echo "installer NOT built (SKIP_INSTALLER or ISCC/wine failed); zip only" | tee -a "$timings"
 step "checksums" checksums
 pe_checks "$TARGET_DIR/$TRIPLE/release/scancraft.exe" | tee "$OUT/pe-checks.txt"
-echo "done: $OUT"
+# What this build is, for dev_release.sh and for whoever reads the artefacts later.
+{
+    echo "target: $TRIPLE"
+    echo "commit: $(git -C "$repo" rev-parse HEAD)"
+    echo "inno: ${INNO_VERSION:-}"
+    echo "wine: $([ -n "$WINE_BIN" ] && "$WINE_BIN" --version 2>/dev/null || echo "")"
+} > "$OUT/build-info.txt"
+echo "done: $OUT (target $TRIPLE)"

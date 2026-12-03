@@ -4,93 +4,153 @@
 machine (the agent pool), without a Windows runner:
 
 1. `scancraft.exe` and the tools in the script's `$tools` list, cross-compiled for
-   `x86_64-pc-windows-gnu` (mingw-w64, static C runtime like the MSVC build's `crt-static`).
+   `x86_64-pc-windows-msvc` (the default, `cargo-xwin`) or `x86_64-pc-windows-gnu` (`TARGET=gnu`),
+   with the static C runtime (`-C target-feature=+crt-static`), like the Windows script.
 2. The portable zip `scancraft-<version>-windows-x64.zip`, same layout as `build_release.ps1`.
-3. The Inno Setup installer `ScanCraft-Setup-<version>.exe`, compiled from `packaging/windows/scancraft.iss`
-   by `ISCC.exe` (Inno Setup 6.4.1) under Wine.
-4. `SHA256SUMS` and `pe-checks.txt` (PE subsystem, imports, icon/version resource present).
+3. The Inno Setup installer `ScanCraft-Setup-<version>.exe`, compiled from
+   `packaging/windows/scancraft.iss` by `ISCC.exe` (official Inno Setup 6.7.4) under WineHQ Wine.
+4. `SHA256SUMS`, `pe-checks.txt` (PE machine/subsystem, imports, icon and version resource,
+   embedded git commit) and `build-info.txt` (target, commit, Inno and Wine versions).
 
 The output goes to `$OUT` (default `~/dist-windows`), timings to `$OUT/timings.txt`.
 
-## Why MSVC is not used
+`dev_release.sh` runs this script and the Linux tarball, then creates a **draft** GitHub release
+`build-<short sha>`: one command for a dev build.
 
-`x86_64-pc-windows-msvc` needs the Windows SDK and MSVC CRT, which `cargo-xwin` downloads from
-Microsoft (`download.visualstudio.microsoft.com`). That host is blocked from the pool sandbox, so
-the GNU target is used. Consequences: the exe imports only system DLLs (`msvcrt.dll`,
-`KERNEL32.dll`, ...), `onnxruntime`/DirectML are loaded at run time as before, and the icon
-and version resource are compiled with `windres` (`winresource` cross-compiles it).
+## The Microsoft licence (MSVC target)
+
+The MSVC target needs Microsoft's Windows SDK and MSVC C runtime. `cargo-xwin` downloads them
+from Microsoft (`download.visualstudio.microsoft.com`); they are covered by Microsoft's licence
+(<https://go.microsoft.com/fwlink/?LinkId=2086102>), which this script must not accept for
+someone else. It only downloads them when the caller says so:
+
+```bash
+SCANCRAFT_ACCEPT_MSVC_LICENSE=1 packaging/cross/build_windows.sh
+```
+
+Without that variable the script says it is falling back and builds the GNU target (mingw-w64),
+which needs no Microsoft files. `TARGET=gnu` asks for GNU on purpose. The SDK/CRT stay in
+`$CACHE/xwin` (631 MB), so later runs download nothing.
 
 ## Prerequisites
 
 | Need | How | Notes |
 | --- | --- | --- |
-| Rust `rust-toolchain.toml` (1.99.1) | `.agent-pool/setup.sh` | the script adds the `x86_64-pc-windows-gnu` target |
-| mingw-w64 | `sudo apt-get install -y mingw-w64 binutils-mingw-w64` | GCC 14 posix/win32 variants; the script uses the default |
-| Python 3, curl, sha256sum | base image | npm tarball check, zip (`python3 -m zipfile`) |
-| Inno Setup 6 `ISCC.exe` | automatic: npm package `innosetup@6.4.1` (sha512 from the registry) | or `ISCC=/path/ISCC.exe` |
-| Wine that runs 32-bit programs | Docker image `scottyhardy/docker-wine` (Wine 11, pinned by digest) | automatic when the Docker daemon works; `WINE_MODE=native` uses a host `wine` |
+| Rust `rust-toolchain.toml` (1.99.1) | `.agent-pool/setup.sh` | the script adds the target triple |
+| clang / lld / llvm (MSVC) | `sudo apt-get install -y clang lld llvm` | `cargo-xwin` compiles C with `clang-cl`, links with `lld-link`; `winresource` makes the icon with `llvm-rc` |
+| mingw-w64 (GNU target) | `sudo apt-get install -y mingw-w64 binutils-mingw-w64` | only for `TARGET=gnu` |
+| Python 3, curl, sha256sum | base image | download checks, zip (`python3 -m zipfile`) |
+| `cargo-xwin` 0.24.2 | automatic: pinned GitHub release binary, SHA-256 checked | `$CACHE/cargo-xwin-0.24.2/` |
+| WineHQ Wine 11.0 | `packaging/cross/setup_wine.sh` (no root) | see below |
+| Inno Setup 6.7.4 | automatic: official installer from jrsoftware.org, SHA-256 checked, installed silently into the Wine prefix | or `ISCC=/path/ISCC.exe` |
 
-Debian's `wine64` on this image cannot run `ISCC.exe` (it is a 32-bit program and the wow64
-runtime is missing from the package); `wine32:i386` conflicts with the DHI-pinned `libgcc-s1`.
-That is why the installer step uses the container.
+## Wine
+
+`packaging/cross/setup_wine.sh` unpacks WineHQ's Wine 11.0 (stable, `trixie` packages, pinned by
+version and SHA-256) into `$CACHE/winehq` and creates its prefix once. It needs no root and
+changes nothing outside `$CACHE`.
+
+Why not Debian's Wine, and why unpack instead of `apt-get install winehq-stable`:
+
+- `ISCC.exe` is always a 32-bit x86 program (Inno Setup's setup itself is 32-bit even in 6.7).
+  Debian's `wine64` cannot run 32-bit programs.
+- Wine 9+ "new WoW64" lets a 64-bit Wine run 32-bit programs, but the 32-bit Windows DLLs come
+  in WineHQ's separate `wine-stable-i386` package. Installing it with apt needs the i386
+  architecture, and on the agent-pool image `libgcc-s1:i386` conflicts with the DHI-pinned
+  `libgcc-s1` (`Breaks: libgcc-s1 (!= 14.2.0-19)`); the downgrade apt proposes would remove
+  `gcc`, `clang` and 43 more packages.
+- In WoW64 mode those 32-bit DLLs are pure PE files; they do not need 32-bit Unix libraries.
+  So `setup_wine.sh` unpacks `wine-stable`, `wine-stable-amd64` and `wine-stable-i386` side by
+  side (the `i386-unix` directory is removed) and the 64-bit loader runs `ISCC.exe` with them.
+
+On a normal Debian/Ubuntu machine `apt-get install winehq-stable` works as well; the repository
+is <https://dl.winehq.org/wine-builds/debian/> with WineHQ's key, fingerprint
+`D43F 6401 4536 9C51 D786  DDEA 76F1 A20F F987 672F`. Then set `WINE=/usr/bin/wine`.
+
+The scripts pick Wine in this order: `$WINE`, `$CACHE/winehq/bin/wine`, `wine` in `PATH`.
+`WINE_MODE=docker` (or `auto` with no native Wine at all) uses the community image
+`scottyhardy/docker-wine` as a last resort; the build summary says which path ran
+(`build-info.txt`).
+
+## Inno Setup 6
+
+Pinned: `INNO_VERSION=6.7.4`, SHA-256
+`a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c`. The download is the file
+jrsoftware.org's download page (`isdl.php`) links to for 6.7.4, a release asset of
+`github.com/jrsoftware/issrc`. (`files.jrsoftware.org/is/6/` lists `innosetup-6.7.4.exe` but
+returned 404 for the file itself from the pool sandbox.) The installer runs silently into the
+Wine prefix (`C:\InnoSetup6.7.4\ISCC.exe`); `ISCC=` overrides it with any other Inno Setup 6.
 
 ## Commands
 
 ```bash
-# everything (cold: ~10 min; warm target dir: ~3 min)
-packaging/cross/build_windows.sh
+# Wine and its prefix once (about 10 s after the 228 MB download; the first prefix takes minutes)
+packaging/cross/setup_wine.sh
 
-# only the zip (no Docker / Wine needed)
+# everything, MSVC (cold: see timings below; warm ~1-2 min)
+SCANCRAFT_ACCEPT_MSVC_LICENSE=1 packaging/cross/build_windows.sh
+
+# GNU target (no Microsoft files)
+TARGET=gnu packaging/cross/build_windows.sh
+
+# only the zip (no Wine needed)
 SKIP_INSTALLER=1 packaging/cross/build_windows.sh
 
 # package binaries already built into $TARGET_DIR
 SKIP_BUILD=1 packaging/cross/build_windows.sh
 
+# one command for a dev build: Windows zip + installer, Linux tar.gz, draft release
+SCANCRAFT_ACCEPT_MSVC_LICENSE=1 packaging/cross/dev_release.sh
+DRY_RUN=1 SCANCRAFT_ACCEPT_MSVC_LICENSE=1 packaging/cross/dev_release.sh   # no release
+
+# the installer smoke test (silent install, file types, Apps entry, uninstall)
+packaging/cross/test_installer_wine.sh "$OUT/ScanCraft-Setup-0.3.0.exe"
+
 # the tests (native Linux, not part of the script)
 cargo test --release --workspace -j"$(nproc)"
 ```
 
-Environment: `OUT`, `TARGET_DIR` (default `~/target`, keep it between runs), `CACHE` (npm tarball
-and Wine prefix, default `~/.cache/scancraft-windows`), `ISCC`, `WINE_IMAGE`, `WINE_MODE`,
-`INNO_NPM_VERSION`.
+Environment: `OUT`, `TARGET_DIR` (default `~/target`, keep it between runs), `CACHE` (default
+`~/.cache/scancraft-windows`), `TARGET` (`msvc`/`gnu`), `SCANCRAFT_ACCEPT_MSVC_LICENSE`, `ISCC`,
+`WINE`, `WINEPREFIX`, `WINE_MODE` (`auto`/`native`/`docker`), `WINE_IMAGE`, `INNO_VERSION`,
+`CARGO_XWIN_VERSION`, `XWIN_CACHE_DIR`, `DRY_RUN`, `TAG`, `SKIP_BUILD`, `SKIP_INSTALLER`.
 
-## Time per step (this sandbox, 6 vCPU, 13 GB RAM, cold target dir)
+## Time per step
 
-See `result.md` of the trial job for the measured numbers; typical values:
+Measured on a 6 vCPU, 13 GB agent-pool sandbox; see `docs/reports/2026-12-03-msvc-cross-build.md`
+for the cold and warm runs.
 
 | Step | Cold | Warm (same target dir) |
 | --- | --- | --- |
-| `rustup target add` | 2 s | 0 |
-| cross build of `scancraft.exe` (thin LTO) | about 3 min after the Linux dependency build | incremental: 1–2 min (link) |
-| tool examples | 1.5 min | ~15 s |
+| `setup_wine.sh` (incl. 228 MB download) | 10 s | 10 s |
+| `cargo-xwin` download | 3 s | 0 |
+| `xwin cache xwin` (CRT + SDK, 631 MB) | 6 min 07 s | 0 |
+| cross build of the app and four tools | 218 s | a few seconds (nothing recompiled) |
 | zip | 2 s | 2 s |
-| installer (Docker Wine, ISCC) | image pull + ~20 s compile | ~20 s |
+| installer (ISCC under Wine) | 10 s | 10 s |
+| checks | <1 s | <1 s |
+
+`RUSTC_WRAPPER=sccache` was active in these measurements; a truly cold compile is longer.
 
 Cache tips:
 - Keep `CARGO_TARGET_DIR` between runs (`~/target` by default); the Windows artefacts live in
-  `target/x86_64-pc-windows-gnu/`.
+  `target/x86_64-pc-windows-msvc/`.
 - `sccache` is installed at `/usr/local/bin/sccache`: `RUSTC_WRAPPER=sccache` works for the cross
   build as well; the cache dir is `SCCACHE_DIR` (default `~/.cache/sccache`).
-- Keep the npm tarball and the Docker image: both are fetched only when missing.
+- Keep `$CACHE/xwin` (631 MB, the MSVC SDK/CRT), the Inno Setup installer and the Wine tree: all
+  are fetched only when missing.
 
 ## Checks the script does
 
-- `pe-checks.txt`: PE machine (x86-64), subsystem (GUI), imports, `.rsrc` present, ProductName in
-  the version resource.
-- Not done by the script: running the exe or the installer. That was done by hand in the trial:
-  see `result.md` (Wine + Vulkan for `scancraft.exe`, silent install / uninstall of the setup in
-  the Wine container).
+- `pe-checks.txt`: PE machine (x86-64), subsystem (GUI), imports (no `VCRUNTIME`/`MSVCP`/
+  `api-ms-win-crt-*` with the static runtime), `.rsrc` present, ProductName in the version
+  resource, every frame of `packaging/icons/scancraft.ico` present as an `RT_ICON` resource, and
+  the full git commit hash embedded in the exe.
+- Not done by the script: running `scancraft.exe` or the installer under Wine. Both are in the
+  report; `test_installer_wine.sh` does the installer.
 
-## Publishing (manual, by design)
+## Publishing
 
-The script leaves the files in `$OUT`. Publish as a **draft** release (never published from the
-pool):
-
-```bash
-SHA=$(git rev-parse --short=7 HEAD)
-gh release create "build-$SHA" --draft --target "$(git rev-parse HEAD)" --title "build-$SHA" \
-   --notes "Windows build from the agent pool (not code-signed)" \
-   "$OUT"/scancraft-*-windows-x64.zip "$OUT"/ScanCraft-Setup-*.exe "$OUT"/SHA256SUMS
-```
-
-The tag must not start with `v` (the `v*` tags publish releases in the GitHub workflow).
+`dev_release.sh` creates a **draft** release only; nobody has to publish it. The tag must not
+start with `v` (the `v*` tags publish releases in the GitHub workflow), and the script refuses
+one.

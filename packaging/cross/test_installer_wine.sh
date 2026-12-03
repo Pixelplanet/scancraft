@@ -1,34 +1,50 @@
 #!/bin/bash
-# Silent install / uninstall smoke test of ScanCraft-Setup-<version>.exe under Wine, in the Wine
-# container that build_windows.sh uses. Checks the install folder, the file-type registry keys and
-# the Apps entry, then the uninstaller; user data (recordings, projects) is not created by this.
+# Silent install / uninstall smoke test of ScanCraft-Setup-<version>.exe under the same Wine that
+# build_windows.sh uses (WineHQ, packaging/cross/setup_wine.sh). Checks the install folder, the
+# file-type registry keys and the Apps entry, then the uninstaller; user data (recordings,
+# projects) is not created by this.
 #
-#   docker run --rm --entrypoint /bin/bash --user "$(id -u):$(id -g)" \
-#     -v "$HOME/dist-windows:$HOME/dist-windows:ro" -v "$PWD/packaging/cross/test_installer_wine.sh:/test.sh:ro" \
-#     scottyhardy/docker-wine@sha256:c61cfc490aaee10b96782b88733a0f3d0e7b425d93b4e96617d9ab9a2b6bcfd2 \
-#     /test.sh "$HOME/dist-windows/ScanCraft-Setup-0.3.0.exe"
+#   packaging/cross/test_installer_wine.sh ~/dist-windows/ScanCraft-Setup-0.3.0.exe
 #
-# The argument is the setup's path inside the container (the same host path, mounted there).
-# Needs an X display: this script starts its own Xvfb (Inno Setup's wizard does not run headless).
+# Uses $WINE, else $CACHE/winehq/bin/wine, else `wine` in PATH, and the prefix that
+# packaging/cross/setup_wine.sh created (making a second prefix costs minutes); override with
+# WINEPREFIX.
 set -u
 setup="${1:?usage: test_installer_wine.sh <path to ScanCraft-Setup-x.y.z.exe>}"
-export HOME=/tmp/h WINEPREFIX=/tmp/h/prefix WINEDEBUG=-all
-mkdir -p "$HOME"
-Xvfb :99 -screen 0 1280x1024x24 -nolisten tcp >/dev/null 2>&1 &
-export DISPLAY=:99
-sleep 2
-winesetup="Z:$(printf '%s' "$setup" | sed 's#/#\\#g')"
-timeout 300 wine "$winesetup" /VERYSILENT /SUPPRESSMSGBOXES /CURRENTUSER /NORESTART \
-    '/DIR=Z:\tmp\h\app' /TASKS=assoc,desktopicon '/LOG=Z:\tmp\h\setup.log'
+CACHE="${CACHE:-$HOME/.cache/scancraft-windows}"
+if [ -n "${WINE:-}" ]; then wine_bin="$WINE"
+elif [ -x "$CACHE/winehq/bin/wine" ]; then wine_bin="$CACHE/winehq/bin/wine"
+else wine_bin="$(command -v wine)"; fi
+[ -n "$wine_bin" ] || { echo "no Wine; run packaging/cross/setup_wine.sh" >&2; exit 1; }
+setup="$(cd "$(dirname "$setup")" && pwd)/$(basename "$setup")"
+
+export WINEPREFIX="${WINEPREFIX:-$CACHE/winehq/prefix}"
+export WINEDEBUG=-all WINEDLLOVERRIDES='mscoree,mshtml='
+[ -f "$WINEPREFIX/drive_c/windows/syswow64/kernel32.dll" ] || {
+    echo "no ready Wine prefix at $WINEPREFIX; run packaging/cross/setup_wine.sh" >&2; exit 1; }
+app="$WINEPREFIX/drive_c/ScanCraftTest"
+rm -rf "$app"
+
+# Inno Setup's wizard needs a display even when silent.
+if [ -z "${DISPLAY:-}" ]; then
+    Xvfb :98 -screen 0 1280x1024x24 -nolisten tcp >/dev/null 2>&1 &
+    xvfb=$!
+    export DISPLAY=:98
+    sleep 2
+fi
+trap '[ -n "${xvfb:-}" ] && kill "$xvfb" 2>/dev/null' EXIT
+
+echo "wine: $("$wine_bin" --version)"
+timeout 300 "$wine_bin" "$setup" /VERYSILENT /SUPPRESSMSGBOXES /CURRENTUSER /NORESTART \
+    "/DIR=C:\\ScanCraftTest" /TASKS=assoc,desktopicon "/LOG=C:\\setup.log"
 echo "SETUP_EXIT=$?"
-echo "install folder: $(ls /tmp/h/app 2>&1 | tr '\n' ' ')"
-timeout 60 wine reg query 'HKCU\Software\Classes\.scancraft' 2>/dev/null | tr -d '\r' | grep -i "ScanCraft.Project"
-timeout 60 wine reg query 'HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\{8E93F3BA-9825-421A-999D-D4720BAAE22B}_is1' /v DisplayName 2>/dev/null | tr -d '\r' | grep DisplayName
-timeout 300 wine 'Z:\tmp\h\app\unins000.exe' /VERYSILENT /SUPPRESSMSGBOXES /NORESTART '/LOG=Z:\tmp\h\uninst.log'
+echo "install folder: $(ls "$app" 2>&1 | tr '\n' ' ')"
+timeout 60 "$wine_bin" reg query 'HKCU\Software\Classes\.scancraft' 2>/dev/null | tr -d '\r' | grep -i "ScanCraft.Project"
+timeout 60 "$wine_bin" reg query 'HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\{8E93F3BA-9825-421A-999D-D4720BAAE22B}_is1' /v DisplayName 2>/dev/null | tr -d '\r' | grep DisplayName
+timeout 300 "$wine_bin" 'C:\ScanCraftTest\unins000.exe' /VERYSILENT /SUPPRESSMSGBOXES /NORESTART '/LOG=C:\uninst.log'
 echo "UNINSTALL_EXIT=$?"
 sleep 3
-echo "after uninstall: $(ls /tmp/h/app 2>&1 | tr '\n' ' ')"
-timeout 60 wine reg query 'HKCU\Software\Classes\.scancraft' >/dev/null 2>&1 && echo "file type key still present" || echo "file type key removed"
-wineserver -k 2>/dev/null
-kill %1 2>/dev/null
+echo "after uninstall: $(ls "$app" 2>&1 | tr '\n' ' ')"
+timeout 60 "$wine_bin" reg query 'HKCU\Software\Classes\.scancraft' >/dev/null 2>&1 && echo "file type key still present" || echo "file type key removed"
+"$(dirname "$wine_bin")/wineserver" -k 2>/dev/null
 echo TEST_DONE
