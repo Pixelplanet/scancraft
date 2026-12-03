@@ -548,7 +548,21 @@ pub fn align_all_passes(inputs: &[PassInput], config: &GraphConfig) -> AlignAllO
     {
         let placed: Vec<usize> = (0..inputs.len()).filter(|&k| poses[k].is_some()).collect();
         let refit_inputs: Vec<RefineInput> = placed.iter().map(|&k| RefineInput { cloud: &inputs[k].cloud, pose: poses[k].unwrap_or_default(), fixed: inputs[k].reference }).collect();
-        for r in refit_free_passes(&refit_inputs, &refine_config()) {
+        // A pass that is Poor against the others, or whose place is a guess between rivals, is
+        // not evidence of where the other passes belong: leave it out of their unions (it is
+        // still re-fitted itself), or it could pull a correct pass towards a wrong neighbour.
+        // The reference stays whatever its fit: it defines the project frame.
+        let scored_now: Vec<(u32, &PassCloud, Option<Transform>)> = inputs.iter().zip(&poses).map(|(p, t)| (p.id, &p.cloud, *t)).collect();
+        let before = pass_qualities(&scored_now);
+        let excluded: Vec<bool> = placed
+            .iter()
+            .map(|&k| {
+                let id = inputs[k].id;
+                !inputs[k].reference
+                    && (graph.ambiguous[k].is_some() || before.iter().find(|(q, _)| *q == id).is_some_and(|(_, q)| q.verdict() == Verdict::Poor))
+            })
+            .collect();
+        for r in scancraft_align::refit_free_passes_excluding(&refit_inputs, &excluded, &refine_config()) {
             if !r.slid() {
                 continue;
             }

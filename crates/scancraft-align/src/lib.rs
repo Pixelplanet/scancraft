@@ -71,7 +71,7 @@ pub use overlap::{check_overlap, point_offsets, propose_correction, Correction, 
 pub use pairs::align_point_pairs;
 pub use quality::{evaluate, fine_match, FineMatch, Quality, Shell, Verdict};
 pub use symmetry::Symmetry;
-pub use refine::{refit_free_passes, refine_global, refine_shell, Refit, RefineConfig, RefineEdge, RefineInput, RefineResult, ShellConfig, ShellFit, SLID_LIMIT_MM};
+pub use refine::{refit_free_passes, refit_free_passes_excluding, refine_global, refine_shell, Refit, RefineConfig, RefineEdge, RefineInput, RefineResult, ShellConfig, ShellFit, SLID_LIMIT_MM};
 pub use scale::{scale_from_lengths, ScaleEstimate};
 
 /// A point with its unit normal.

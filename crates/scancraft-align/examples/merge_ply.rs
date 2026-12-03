@@ -36,7 +36,7 @@ use rayon::prelude::*;
 use scancraft_align::cloud::transform_oriented;
 use scancraft_align::graph::{align_all, GraphConfig, GraphResult};
 use scancraft_align::quality::QualityConfig;
-use scancraft_align::{compose, evaluate, merge, probe, refit_free_passes, refine_global, rigid, Agreement, MergeConfig, MergeInput, Oriented, PassCloud, Plane, Quality, RefineConfig, RefineInput, RefineResult, Verdict};
+use scancraft_align::{compose, evaluate, merge, probe, refit_free_passes_excluding, refine_global, rigid, Agreement, MergeConfig, MergeInput, Oriented, PassCloud, Plane, Quality, RefineConfig, RefineInput, RefineResult, Verdict};
 use scancraft_core::Transform;
 use scancraft_fusion::segment::{segment_object, SegmentConfig, SegmentLabel};
 use scancraft_io::{import_scan, UnitsHint};
@@ -173,9 +173,26 @@ pub fn align_scans(scans: &[Scan], options: &Options) -> Outcome {
     {
         let connected: Vec<usize> = (0..scans.len()).filter(|&k| poses[k].is_some()).collect();
         let inputs: Vec<RefineInput> = connected.iter().map(|&k| RefineInput { cloud: &passes[k], pose: poses[k].unwrap(), fixed: k == options.reference }).collect();
+        // As the app's Align All: a Poor or ambiguous placement is not evidence of where the
+        // others belong and is left out of their unions (it is still re-fitted itself); the
+        // reference stays whatever its fit.
+        let quality_config = QualityConfig::for_sample(1.5);
+        let excluded: Vec<bool> = connected
+            .iter()
+            .map(|&k| {
+                if k == options.reference {
+                    return false;
+                }
+                let model = PassCloud {
+                    points: connected.iter().filter(|&&j| j != k).flat_map(|&j| transform_oriented(&passes[j].points, &poses[j].unwrap())).collect(),
+                    ..PassCloud::default()
+                };
+                graph.ambiguous[k].is_some() || evaluate(&passes[k], &model, &poses[k].unwrap(), quality_config).verdict() == Verdict::Poor
+            })
+            .collect();
         // As the app's Align All: a pass the union moves was held weakly, and the re-fit's pose
         // is taken when it fits at least as well.
-        for r in refit_free_passes(&inputs, &options.refine_config) {
+        for r in refit_free_passes_excluding(&inputs, &excluded, &options.refine_config) {
             if r.slid() {
                 weak[connected[r.index]] = Some(r.slid_mm);
                 if r.fits_at_least_as_well() {

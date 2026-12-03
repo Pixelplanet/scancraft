@@ -330,13 +330,20 @@ impl Refit {
 /// holds the other passes and asks only where this one belongs. The displacement is the measure:
 /// a well-pinned pose does not move, a weakly held one moves by millimetres.
 pub fn refit_free_passes(inputs: &[RefineInput], config: &RefineConfig) -> Vec<Refit> {
+    refit_free_passes_excluding(inputs, &[], config)
+}
+
+/// [`refit_free_passes`], with `excluded[j] == true` leaving input `j` out of every other pass's
+/// union: a placement that is Poor or a guess between rivals is not evidence of where the other
+/// passes belong, and must not pull them. Input `j` itself is still re-fitted when it is free.
+pub fn refit_free_passes_excluding(inputs: &[RefineInput], excluded: &[bool], config: &RefineConfig) -> Vec<Refit> {
     let quality_config = QualityConfig::for_sample(config.sample_mm.max(1.0));
     let free: Vec<usize> = (0..inputs.len()).filter(|&i| !inputs[i].fixed).collect();
     free.par_iter()
         .map(|&i| {
             let mut others = PassCloud::default();
             for (j, input) in inputs.iter().enumerate() {
-                if j != i {
+                if j != i && !excluded.get(j).copied().unwrap_or(false) {
                     others.points.extend_from_slice(&transform_oriented(&input.cloud.points, &input.pose));
                     others.views.extend(input.cloud.views.iter().map(|v| View { pose: compose(&input.pose, &v.pose), points: v.points.clone() }));
                 }
@@ -702,6 +709,42 @@ mod tests {
         assert!(r.slid(), "the re-fit moved the pass (slid {:.2} mm)", r.slid_mm);
         assert!(r.fits_at_least_as_well(), "the re-fit's pose fits the union as well: {:?} / {:?}", r.before, r.after);
         assert!(after < before - 1.0, "the re-fit takes the pass back towards the truth: {before:.2} -> {after:.2} mm");
+    }
+
+    #[test]
+    fn a_badly_placed_member_does_not_mask_a_slid_pass() {
+        // A pass placed 2 mm from the truth is a plausible wrong neighbour: its surface lies
+        // exactly where the slid outside pass sits, so a union that includes it says the slide is
+        // right. Left out (the app excludes a Poor or ambiguous placement), the re-fit finds the
+        // truth again. Review finding 3 of docs/reports/2026-12-03-align-rim-slide.md.
+        const WALL: f32 = 3.0;
+        let (passes, poses) = synthetic::cover_passes(WALL);
+        let truth: Vec<Transform> = poses.iter().map(|p| p.inverse()).collect();
+        let drifted = compose(&crate::rigid(Quat::IDENTITY, Vec3::new(2.0, 0.0, 0.0)), &truth[0]);
+        let wrong = compose(&crate::rigid(Quat::IDENTITY, Vec3::new(2.0, 0.0, 0.0)), &truth[1]);
+        let inputs = [
+            RefineInput { cloud: &passes[0], pose: drifted, fixed: false },
+            RefineInput { cloud: &passes[1], pose: truth[1], fixed: true },
+            // The same inside surface again, shifted 2 mm: a placement the caller judges Poor.
+            RefineInput { cloud: &passes[1], pose: wrong, fixed: true },
+        ];
+        let config = RefineConfig { sample_mm: 1.0, shell: true, ..RefineConfig::default() };
+        let probe: Vec<Vec3> = passes[0].points.iter().step_by(20).map(|p| p.0).collect();
+        let error = |t: &Transform| crate::displacement_on(t, &truth[0], &probe);
+        let masked = &refit_free_passes(&inputs, &config)[0];
+        let guarded = &refit_free_passes_excluding(&inputs, &[false, false, true], &config)[0];
+        eprintln!(
+            "bad member: masked slid {:.2} mm (error {:.2} mm), guarded slid {:.2} mm (error {:.2} -> {:.2} mm, fits as well {})",
+            masked.slid_mm,
+            error(&masked.pose),
+            guarded.slid_mm,
+            error(&drifted),
+            error(&guarded.pose),
+            guarded.fits_at_least_as_well()
+        );
+        assert!(guarded.slid(), "the good neighbour says the pass slid ({:.2} mm)", guarded.slid_mm);
+        assert!(error(&guarded.pose) < error(&drifted) - 1.0, "the guarded re-fit returns to the truth: {:.2} -> {:.2} mm", error(&drifted), error(&guarded.pose));
+        assert!(masked.slid_mm < guarded.slid_mm, "the wrong member hid the slide (masked {:.2} mm, guarded {:.2} mm)", masked.slid_mm, guarded.slid_mm);
     }
 
     #[test]
