@@ -160,8 +160,9 @@ placements alone. All real placements and the real Make Solid output are unchang
 - Timings: `agent_sweep align` takes 1.7–6.4 s per pass on the scenes above (the base report's
   range was 3–9 s). The outline check itself is 2.6 ms mean / 6 ms max per candidate on the
   synthetic passes, about 0.1 s per alignment. On the real case-3c pair (`align_consistency
-  --pair 3c S3 S1`) `align_robust` takes 12.4 s and the pose is 0.089° / 0.647 mm from the
-  built-in truth — the same pose as before, and the outline is a few milliseconds of that.
+  --pair 3c S3 S1`) `align_robust` takes 12.4–13.7 s (two runs) and the pose is 0.089° / 0.647 mm
+  from the built-in truth — the same pose as before, and the outline is a few milliseconds of
+  that.
 
 ## 6. Open problems
 
