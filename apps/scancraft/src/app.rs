@@ -5222,7 +5222,12 @@ mod tests {
 
     /// A temporary folder for one test.
     fn temp_dir(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("scancraft-app-{name}-{}", std::process::id()));
+        // The running test's name goes into the folder too: two tests that pick the same `name`
+        // run in parallel and each deletes the folder first, so a shared folder made tests fail
+        // under load (2026-12-03). Within one test the same `name` still gives the same folder.
+        let test = std::thread::current().name().unwrap_or("main").to_string();
+        let tag = test.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
+        let dir = std::env::temp_dir().join(format!("scancraft-app-{name}-{}-{tag:016x}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -10877,7 +10882,7 @@ mod tests {
         // saved with a basis (frames, kept keyframes, imported points). A file whose pass no
         // longer matches (another build continued it and kept the unknown field) drops the flag;
         // a file from the build before the basis (empty) keeps it.
-        let dir = temp_dir("object-set-whole");
+        let dir = temp_dir("object-set-basis");
         let mut app = app();
         add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
         app.mark_object_set(&[1]);
@@ -10896,6 +10901,7 @@ mod tests {
             let mut again = self::app();
             again.open_project(project.clone());
             finish_job(&mut again);
+            assert_eq!(again.passes.len(), 1, "reopen failed: {} · lock question: {}", again.status, again.lock_prompt.is_some());
             let set = again.passes[0].meta.object_set;
             release(&mut again);
             set
