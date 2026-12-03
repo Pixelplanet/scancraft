@@ -15,6 +15,12 @@ synthetic scenes with real through-holes (`flat_vents`, `perforated_grille`,
 closes no scanned through-hole. Caps are a minimum-weight triangulation of the loop (the Liepa
 dynamic programme the hole filler uses), not a fan.
 
+**Read this first — the through-hole check and the one regression.** The old 0.35 guard closed a
+real through-hole on the one-sided control `perforated_grille_same_side` (genus 139 -> 138, cut
+share 0.34); the guard is now 0.30 and nothing is closed there. In the final full run one scene
+changed for the worse: `cut_join_shell` genus 6 -> 3 (towards the truth) but truth_to_out_p99
+0.398 -> 1.613 mm (a cap across a joined, one-sided area). Every other scene is unchanged.
+
 ## 1. What changed
 
 `crates/scancraft-mesh/src/solid/surgery.rs`:
