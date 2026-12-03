@@ -25,12 +25,25 @@ export WINEDEBUG=-all WINEDLLOVERRIDES='mscoree,mshtml='
 app="$WINEPREFIX/drive_c/ScanCraftTest"
 rm -rf "$app"
 
-# Inno Setup's wizard needs a display even when silent.
+# Inno Setup's wizard needs a display even when silent. -displayfd lets Xvfb pick a free display
+# number (a fixed :98 would silently fail if another build already has it).
 if [ -z "${DISPLAY:-}" ]; then
-    Xvfb :98 -screen 0 1280x1024x24 -nolisten tcp >/dev/null 2>&1 &
+    dispfile="$(mktemp)"
+    Xvfb -displayfd 3 -screen 0 1280x1024x24 -nolisten tcp 3>"$dispfile" >/dev/null 2>&1 &
     xvfb=$!
-    export DISPLAY=:98
-    sleep 2
+    for _ in $(seq 1 100); do
+        [ -s "$dispfile" ] && break
+        kill -0 "$xvfb" 2>/dev/null || break
+        sleep 0.1
+    done
+    if [ -s "$dispfile" ]; then
+        disp=":$(cat "$dispfile")"
+        export DISPLAY="$disp"
+    else
+        rm -f "$dispfile"
+        echo "Xvfb did not start; install xvfb or set DISPLAY" >&2; exit 1
+    fi
+    rm -f "$dispfile"
 fi
 trap '[ -n "${xvfb:-}" ] && kill "$xvfb" 2>/dev/null' EXIT
 

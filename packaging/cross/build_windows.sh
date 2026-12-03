@@ -28,6 +28,13 @@ CACHE="${CACHE:-$HOME/.cache/scancraft-windows}"
 TARGET="${TARGET:-msvc}"
 CARGO_XWIN_VERSION="${CARGO_XWIN_VERSION:-0.24.2}"
 CARGO_XWIN_SHA256="${CARGO_XWIN_SHA256:-b17075336a26dbbb11e6ad02c91b198da175f2fab7e252ca60cce532ab61337d}"
+# The Windows SDK and CRT are requested by exact version (no floating "latest"): the VS 17
+# channel manifest still lists them, so a fresh cache downloads these and not a newer set. The
+# versions are checked against the cache after the build; a cache with different payloads is
+# refused rather than built with silently.
+XWIN_VERSION="${XWIN_VERSION:-17}"
+XWIN_SDK_VERSION="${XWIN_SDK_VERSION:-10.0.26100}"
+XWIN_CRT_VERSION="${XWIN_CRT_VERSION:-14.44.17.14}"
 INNO_VERSION="${INNO_VERSION:-6.7.4}"
 INNO_SHA256="${INNO_SHA256:-a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c}"
 # The official download link on jrsoftware.org/isdl.php for 6.7.4 (the 6.x line ends there;
@@ -39,14 +46,17 @@ mkdir -p "$OUT" "$CACHE"
 timings="$OUT/timings.txt"
 : > "$timings"
 
-step() { # step <name> <command...>: runs it and records the wall time
+step() { # step <name> <command...>: runs it, records the wall time, returns its status
     local name="$1"; shift
-    local t0 t1
+    local t0 t1 st=0
     echo "== $name"
     t0=$(date +%s)
-    "$@"
+    # Not the bare "$@": callers use `if step ...`, which turns errexit off, so the status has to
+    # be carried explicitly or a failed step would look like success.
+    "$@" || st=$?
     t1=$(date +%s)
     printf '%-28s %5d s\n' "$name" "$((t1 - t0))" | tee -a "$timings"
+    return "$st"
 }
 
 need() { command -v "$1" >/dev/null 2>&1 || { echo "missing tool: $1 ($2)" >&2; exit 1; }; }
@@ -101,10 +111,26 @@ cargo_xwin() {
     local dir="$CACHE/cargo-xwin-$CARGO_XWIN_VERSION" bin="$CACHE/cargo-xwin-$CARGO_XWIN_VERSION/cargo-xwin"
     if [ ! -x "$bin" ]; then
         local tgz="$CACHE/cargo-xwin-$CARGO_XWIN_VERSION.tar.gz"
-        [ -f "$tgz" ] || curl -sSfL --retry 3 -o "$tgz" \
-            "https://github.com/rust-cross/cargo-xwin/releases/download/v$CARGO_XWIN_VERSION/cargo-xwin-v$CARGO_XWIN_VERSION.x86_64-unknown-linux-musl.tar.gz"
-        echo "$CARGO_XWIN_SHA256  $tgz" | sha256sum -c --quiet - || {
-            echo "cargo-xwin download does not match the pinned SHA-256; refusing to use it" >&2; exit 1; }
+        # An interrupted download (or a changed file) must not be reused just because the name
+        # exists: verify what is there, and only then leave it in place. Downloads go to .tmp.
+        if [ -f "$tgz" ] && ! echo "$CARGO_XWIN_SHA256  $tgz" | sha256sum -c --quiet -; then
+            echo "cached cargo-xwin archive is incomplete or does not match the pinned SHA-256; downloading it again" >&2
+            rm -f "$tgz"
+        fi
+        if [ ! -f "$tgz" ]; then
+            if ! curl -sSfL --retry 3 -o "$tgz.tmp" \
+                "https://github.com/rust-cross/cargo-xwin/releases/download/v$CARGO_XWIN_VERSION/cargo-xwin-v$CARGO_XWIN_VERSION.x86_64-unknown-linux-musl.tar.gz"; then
+                rm -f "$tgz.tmp"
+                echo "could not download cargo-xwin $CARGO_XWIN_VERSION" >&2
+                exit 1
+            fi
+            if ! echo "$CARGO_XWIN_SHA256  $tgz.tmp" | sha256sum -c --quiet -; then
+                rm -f "$tgz.tmp"
+                echo "cargo-xwin download does not match the pinned SHA-256; refusing to use it" >&2
+                exit 1
+            fi
+            mv "$tgz.tmp" "$tgz"
+        fi
         rm -rf "$dir"; mkdir -p "$dir"
         tar xzf "$tgz" -C "$dir"
     fi
@@ -124,8 +150,10 @@ build() {
         # The licence was accepted by the caller (pick_target); xwin itself does not prompt in
         # this version, the XWIN_ACCEPT_LICENSE variable documents the decision for its tooling.
         export XWIN_ACCEPT_LICENSE=1
-        # x86_64 only: the default (x86_64 aarch64) would download the SDK for both.
-        local cargo_cmd=("$CARGO_XWIN" build --xwin-arch x86_64)
+        # x86_64 only (the default x86_64 aarch64 would download the SDK for both); exact SDK
+        # and CRT versions so a fresh cache does not follow Microsoft's "latest" over time.
+        local cargo_cmd=("$CARGO_XWIN" build --xwin-arch x86_64 --xwin-version "$XWIN_VERSION" \
+            --xwin-sdk-version "$XWIN_SDK_VERSION" --xwin-crt-version "$XWIN_CRT_VERSION")
     else
         export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc
         local cargo_cmd=(cargo build)
@@ -137,6 +165,34 @@ build() {
     "${cargo_cmd[@]}" --release --target "$TRIPLE" -p scancraft-align -j"$(nproc)" --example merge_ply
     if [ -f crates/scancraft-mesh/examples/solid_ply.rs ]; then
         "${cargo_cmd[@]}" --release --target "$TRIPLE" -p scancraft-mesh -j"$(nproc)" --example solid_ply
+    fi
+    # cargo-xwin returns early when its DONE marker lists the requested architectures, without
+    # looking at the requested versions, so a cache filled by an older run would be used silently.
+    # Check what it actually holds and refuse a mismatched cache.
+    if [ "$TRIPLE_TARGET" = msvc ]; then xwin_check_cache; fi
+}
+
+# Resolved SDK/CRT versions of the xwin cache (empty when there is no cache yet).
+xwin_cached_sdk() {
+    sed -n 's/^Win[0-9][0-9]*SDK_\([0-9][0-9.]*\)_.*/\1/p' \
+        "${XWIN_CACHE_DIR:-$CACHE/xwin}/xwin/DONE" 2>/dev/null | head -1
+}
+xwin_cached_crt() {
+    sed -n 's/^Microsoft\.VC\.\([0-9][0-9.]*\)\.CRT\..*/\1/p' \
+        "${XWIN_CACHE_DIR:-$CACHE/xwin}/xwin/DONE" 2>/dev/null | head -1
+}
+xwin_check_cache() {
+    local sdk crt done="${XWIN_CACHE_DIR:-$CACHE/xwin}/xwin/DONE"
+    [ -f "$done" ] || {
+        echo "WARNING: cargo-xwin did not write $done; cannot tell which SDK/CRT it used" >&2; return 1; }
+    sdk="$(xwin_cached_sdk)"; crt="$(xwin_cached_crt)"
+    echo "xwin cache: SDK $sdk, CRT $crt"
+    if [ "$sdk" != "$XWIN_SDK_VERSION" ] || [ "$crt" != "$XWIN_CRT_VERSION" ]; then
+        echo "WARNING: the xwin cache holds SDK '$sdk' / CRT '$crt', not the pinned SDK" \
+            "'$XWIN_SDK_VERSION' / CRT '$XWIN_CRT_VERSION'. Delete ${XWIN_CACHE_DIR:-$CACHE/xwin}" \
+            "to fetch the pinned versions, or set XWIN_SDK_VERSION/XWIN_CRT_VERSION to the cached" \
+            "ones on purpose." >&2
+        return 1
     fi
 }
 
@@ -184,11 +240,26 @@ export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:-mscoree,mshtml=}"
 export WINEDEBUG="${WINEDEBUG:--all}"
 # The Inno Setup installer (and ISCC's wizard-less run) needs an X display even when silent: with
 # no DISPLAY the installer exits at once and creates nothing. A private Xvfb, as the smoke test.
+# -displayfd lets Xvfb pick a free display number, so parallel builds on one machine cannot end
+# up on each other's server (a fixed :97 would silently fail and talk to the other one).
 if [ -z "${DISPLAY:-}" ] && [ -z "${SKIP_INSTALLER:-}" ] && command -v Xvfb >/dev/null 2>&1; then
-    Xvfb :97 -screen 0 1280x1024x24 -nolisten tcp >/dev/null 2>&1 &
+    xvfb_file="$OUT/.xvfb-display"
+    rm -f "$xvfb_file"
+    Xvfb -displayfd 3 -screen 0 1280x1024x24 -nolisten tcp 3>"$xvfb_file" >/dev/null 2>&1 &
     xvfb_pid=$!
-    export DISPLAY=:97
-    sleep 2
+    for _ in $(seq 1 100); do
+        [ -s "$xvfb_file" ] && break
+        kill -0 "$xvfb_pid" 2>/dev/null || break
+        sleep 0.1
+    done
+    if [ -s "$xvfb_file" ]; then
+        xvfb_display=":$(cat "$xvfb_file")"
+        export DISPLAY="$xvfb_display"
+        echo "Xvfb on DISPLAY=$xvfb_display"
+    else
+        echo "WARNING: Xvfb did not start; the installer will not be built without a display" >&2
+    fi
+    rm -f "$xvfb_file"
     trap '[ -n "${xvfb_pid:-}" ] && kill "$xvfb_pid" 2>/dev/null' EXIT
 fi
 
@@ -274,24 +345,47 @@ checksums() {
 # Quick checks that need no Windows: PE machine/subsystem, imports, the icon and version
 # resource (every frame of packaging/icons/scancraft.ico), the embedded git commit.
 pe_checks() {
-    local exe="$1" objdump
+    local exe="$1" objdump t status=0
     # llvm-objdump comes with the MSVC prerequisites; mingw's objdump with the GNU ones.
     if command -v llvm-objdump >/dev/null 2>&1; then objdump=llvm-objdump; else objdump=x86_64-w64-mingw32-objdump; fi
-    # grep may find nothing; with pipefail that would end the script, so each line is forgiven.
-    "$objdump" -f "$exe" | grep -E "file format" || true
-    "$objdump" -p "$exe" | grep -m1 -E "^[[:space:]]*Magic" || true
-    "$objdump" -p "$exe" | grep -m1 -E "^[[:space:]]*Subsystem" || true
-    echo "imports:"; "$objdump" -p "$exe" | awk '/DLL Name/{print "  " $3}' | sort -u
-    if "$objdump" -p "$exe" | grep -qiE 'DLL Name: (VCRUNTIME|MSVCP|api-ms-win-crt)'; then
-        echo "WARNING: C runtime is imported dynamically (crt-static missing?)"
+    # The dump goes to files first: `objdump ... | grep -q` lets grep exit early, objdump then
+    # dies of SIGPIPE and pipefail turns a present item into a failed check.
+    t="$(mktemp -d)"
+    if ! "$objdump" -f "$exe" > "$t/file" 2>&1; then
+        echo "WARNING: $objdump could not read $exe"; rm -rf "$t"; return 1
+    fi
+    grep -E "file format" "$t/file" || true
+    grep -qE "(coff|pei)-x86-64" "$t/file" || { echo "WARNING: not an x86-64 PE file"; status=1; }
+    if ! "$objdump" -p "$exe" > "$t/pe" 2>&1; then
+        echo "WARNING: $objdump -p failed on $exe"; rm -rf "$t"; return 1
+    fi
+    grep -m1 -E "^[[:space:]]*Magic" "$t/pe" || true
+    grep -m1 -E "^[[:space:]]*Subsystem" "$t/pe" || true
+    grep -qE "^[[:space:]]*Magic[[:space:]]+020b" "$t/pe" \
+        || { echo "WARNING: not PE32+ (Magic 020b)"; status=1; }
+    grep -qE "^[[:space:]]*Subsystem[[:space:]]+00000002" "$t/pe" \
+        || { echo "WARNING: not a Windows GUI program (Subsystem 00000002)"; status=1; }
+    echo "imports:"; awk '/DLL Name/{print "  " $3}' "$t/pe" | sort -u
+    if grep -qiE 'DLL Name: (VCRUNTIME|MSVCP|api-ms-win-crt)' "$t/pe"; then
+        echo "WARNING: C runtime is imported dynamically (crt-static missing?)"; status=1
     else
         echo "no dynamic MSVC/UCRT imports (static C runtime)"
     fi
-    if strings -el "$exe" | grep -qx "ScanCraft"; then echo "version resource: ProductName/FileDescription present"; fi
-    "$objdump" -h "$exe" | grep -q "\.rsrc" && echo ".rsrc section present"
-    icon_check "$exe"
+    if strings -el "$exe" > "$t/strings" 2>/dev/null && grep -qx "ScanCraft" "$t/strings"; then
+        echo "version resource: ProductName/FileDescription present"
+    else
+        echo "WARNING: no ProductName/FileDescription string (version resource missing?)"; status=1
+    fi
+    if "$objdump" -h "$exe" > "$t/sections" 2>&1 && grep -q "\.rsrc" "$t/sections"; then
+        echo ".rsrc section present"
+    else
+        echo "WARNING: no .rsrc section"; status=1
+    fi
+    icon_check "$exe" || status=1
     local sha; sha="$(git -C "$repo" rev-parse HEAD)"
-    if grep -a -q "$sha" "$exe"; then echo "git commit embedded: $sha"; else echo "WARNING: git commit $sha not found in the exe"; fi
+    if grep -a -q "$sha" "$exe"; then echo "git commit embedded: $sha"; else echo "WARNING: git commit $sha not found in the exe"; status=1; fi
+    rm -rf "$t"
+    return "$status"
 }
 
 # Every frame of the .ico must be in the exe's icon group (RT_GROUP_ICON / RT_ICON resources).
@@ -306,7 +400,15 @@ wanted = []
 for i in range(count):
     w, h, _c, _r, _p, bpp, _sz, _off = struct.unpack("<BBBBHHII", d[6 + 16 * i:22 + 16 * i])
     wanted.append((w or 256, h or 256, bpp))
-out = subprocess.run(["llvm-readobj", "--coff-resources", exe], capture_output=True, text=True).stdout
+try:
+    proc = subprocess.run(["llvm-readobj", "--coff-resources", exe], capture_output=True, text=True)
+except FileNotFoundError:
+    print("WARNING: llvm-readobj not found; cannot check the icon (apt: llvm)")
+    sys.exit(1)
+if proc.returncode != 0:
+    print(f"WARNING: llvm-readobj failed on {exe}: {proc.stderr.strip()}")
+    sys.exit(1)
+out = proc.stdout
 # The RT_ICON (ID 3) resource table, one entry per image; each image's bytes as DataSize.
 m = re.search(r"Type: ICON \(ID 3\) \[", out)
 sizes = []
@@ -321,26 +423,44 @@ print(f"icon: {count} frames in the .ico, {len(sizes)} RT_ICON resources in the 
       f"frames (w x h x bpp): {', '.join('%dx%d/%d' % f for f in wanted)}")
 if sizes != want_sizes:
     print(f"WARNING: the exe's icon frames {sizes} differ from the .ico's {want_sizes}")
+    sys.exit(1)
 PY
 }
 
 prereqs
 if [ -z "${SKIP_BUILD:-}" ]; then step "cargo build (release)" build; fi
 step "zip" stage_zip >/dev/null
-# The installer is optional: without a working Wine the zip still ships (see README.md).
+# The installer is optional: without a working Wine the zip still ships (see README.md). But an
+# older run's setup must never stay behind as if it belonged to this build: delete it before
+# trying, so a failed fetch_iscc leaves no installer at all rather than the previous commit's.
 installer_ok=0
-if [ -z "${SKIP_INSTALLER:-}" ] && fetch_iscc; then
-    if step "installer (ISCC under wine)" installer >/dev/null; then installer_ok=1; fi
+if [ -z "${SKIP_INSTALLER:-}" ]; then
+    version="$(sed -n 's/^version *= *"\([^"]*\)".*/\1/p' "$repo/Cargo.toml" | head -1)"
+    rm -f "$OUT/ScanCraft-Setup-$version.exe"
+    if fetch_iscc; then
+        if step "installer (ISCC under wine)" installer >/dev/null; then installer_ok=1; fi
+    fi
 fi
 [ "$installer_ok" = 1 ] || echo "installer NOT built (SKIP_INSTALLER or ISCC/wine failed); zip only" | tee -a "$timings"
 step "checksums" checksums
-pe_checks "$TARGET_DIR/$TRIPLE/release/scancraft.exe" | tee "$OUT/pe-checks.txt"
+# pe_checks returns non-zero for any missing or wrong item; it still prints the whole report.
+pe_status=0
+pe_checks "$TARGET_DIR/$TRIPLE/release/scancraft.exe" | tee "$OUT/pe-checks.txt" || pe_status=$?
 # What this build is, for dev_release.sh and for whoever reads the artefacts later.
 {
     echo "target: $TRIPLE"
     echo "commit: $(git -C "$repo" rev-parse HEAD)"
+    if [ "$TRIPLE_TARGET" = msvc ]; then
+        echo "xwin-version: $XWIN_VERSION"
+        echo "xwin-sdk: $(xwin_cached_sdk)"
+        echo "xwin-crt: $(xwin_cached_crt)"
+    fi
     echo "inno: ${INNO_VERSION:-}"
     echo "wine: $([ -n "$WINE_BIN" ] && "$WINE_BIN" --version 2>/dev/null || echo "")"
     echo "wine-mode: $([ "${WINE_MODE:-auto}" = docker ] && echo docker || echo native)"
 } > "$OUT/build-info.txt"
+if [ "$pe_status" != 0 ]; then
+    echo "PE checks FAILED (see $OUT/pe-checks.txt); the artefacts must not be published" >&2
+    exit 1
+fi
 echo "done: $OUT (target $TRIPLE)"
