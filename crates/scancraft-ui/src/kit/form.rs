@@ -667,7 +667,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut add = add;
         let mut out = None;
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let _ = crate::test_frame::run_ui(&ctx, egui::RawInput::default(), |ui| {
             let row = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), Tokens::get().form_footer_height));
             out = Some((row, add(ui)));
         });
@@ -853,12 +853,12 @@ mod tests {
     fn a_focused_button_clicks_on_enter() {
         let ctx = egui::Context::default();
         let mut id = None;
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let _ = crate::test_frame::run_ui(&ctx, egui::RawInput::default(), |ui| {
             id = Some(button(ui, "Apply", Button::Primary, true).id);
         });
         ctx.memory_mut(|m| m.request_focus(id.unwrap()));
         let mut clicked = false;
-        let _ = ctx.run_ui(
+        let _ = crate::test_frame::run_ui(&ctx,
             egui::RawInput {
                 events: vec![egui::Event::Key { key: egui::Key::Enter, physical_key: Some(egui::Key::Enter), pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }],
                 ..Default::default()

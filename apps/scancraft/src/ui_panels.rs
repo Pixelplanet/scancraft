@@ -2488,7 +2488,7 @@ mod tests {
         scancraft_ui::fonts::install(&ctx);
         let long = r"C:\Users\someone\Documents\Scans\Bracket final\scan.ply";
         let mut out = None;
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let _ = crate::test_frame::run_ui(&ctx, egui::RawInput::default(), |ui| {
             let font = egui::TextStyle::Body.resolve(ui.style());
             out = Some((path_tooltip(ui.painter(), "scan.ply", font.clone(), 200.0), path_tooltip(ui.painter(), long, font.clone(), 200.0), path_tooltip(ui.painter(), long, font, 1200.0)));
         });

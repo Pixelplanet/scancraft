@@ -87,12 +87,12 @@ mod tests {
         // No tooltip delay, and a few frames with the pointer over the dot (right edge): the
         // first lays the row out, the next ones hover it.
         ctx.all_styles_mut(|s| s.interaction.tooltip_delay = 0.0);
-        let _ = ctx.run_ui(input(None), |ui| {
+        let _ = crate::test_frame::run_ui(&ctx, input(None), |ui| {
             tree_row(ui, egui::Id::new("t"), &row());
         });
         let mut texts = Vec::new();
         for _ in 0..3 {
-            let out = ctx.run_ui(input(Some(pos2(300.0 - 4.0 - 8.0, 13.0))), |ui| {
+            let out = crate::test_frame::run_ui(&ctx, input(Some(pos2(300.0 - 4.0 - 8.0, 13.0))), |ui| {
                 tree_row(ui, egui::Id::new("t"), &row());
             });
             texts.clear();

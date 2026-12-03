@@ -4359,7 +4359,7 @@ mod tests {
         scancraft_ui::fonts::install(&ctx);
         let t = scancraft_ui::Tokens::get();
         let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(250.0, 2000.0))), ..Default::default() };
-        let out = ctx.run_ui(input, |ui| {
+        let out = crate::test_frame::run_ui(&ctx, input, |ui| {
             ui.set_width(250.0);
             scancraft_ui::kit::scope(ui, |ui| crate::ui_panels::camera_controls(&mut app, ui));
         });
@@ -7010,7 +7010,7 @@ mod tests {
         scancraft_ui::fonts::install(&ctx);
         let width = crate::ui_panels::PROPERTIES_WIDTH - 2.0 - 24.0; // the card's inner width
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width + 80.0, 2400.0));
-        let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        let out = crate::test_frame::run_ui(&ctx, egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             ui.set_width(width);
             scancraft_ui::kit::scope(ui, |ui| crate::ui_panels::tool_form_for_test(&mut app, ui, Tool::MakeSolid));
         });
@@ -7068,7 +7068,7 @@ mod tests {
         // The default window, where the user saw it cut; 1600x1000 must fit too.
         for size in [egui::vec2(1440.0, 900.0), egui::vec2(1600.0, 1000.0)] {
             let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
-            let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| crate::ui_shell::status_bar(&mut app, ui));
+            let out = crate::test_frame::run_ui(&ctx, egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| crate::ui_shell::status_bar(&mut app, ui));
             let mut galleys = Vec::new();
             for clipped in &out.shapes {
                 collect_galleys(&clipped.shape, &mut galleys);
@@ -7093,7 +7093,7 @@ mod tests {
         scancraft_ui::fonts::install(&ctx);
         let shown = |app: &mut ScanCraftApp| -> Vec<String> {
             let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(340.0, 3000.0))), ..Default::default() };
-            let out = ctx.run_ui(input, |ui| {
+            let out = crate::test_frame::run_ui(&ctx, input, |ui| {
                 ui.set_width(300.0);
                 scancraft_ui::kit::scope(ui, |ui| crate::ui_panels::mesh_card_for_test(app, ui));
             });
@@ -7126,7 +7126,7 @@ mod tests {
         scancraft_ui::fonts::install(&ctx);
         ctx.enable_accesskit();
         let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width + 40.0, 3000.0))), ..Default::default() };
-        let out = ctx.run_ui(input, |ui| {
+        let out = crate::test_frame::run_ui(&ctx, input, |ui| {
             ui.set_width(width);
             scancraft_ui::kit::scope(ui, |ui| crate::ui_panels::poses_preview_body(&mut app, ui));
         });
@@ -11791,12 +11791,12 @@ mod tests {
         // A frame with the modal (egui knows its layer only from the next frame), then Esc:
         // it cancels the modal, and the close it was opened for with it.
         let frame = |events: Vec<egui::Event>| egui::RawInput { screen_rect: Some(bounds), events, ..Default::default() };
-        let _ = ctx.run_ui(frame(Vec::new()), |ui| {
+        let _ = crate::test_frame::run_ui(&ctx, frame(Vec::new()), |ui| {
             ui.set_width(600.0);
             crate::ui_panels::save_project_modal(&mut app, &ctx);
         });
         assert_eq!(app.tool, Some(Tool::SaveProject), "the first frame shows it");
-        let _ = ctx.run_ui(frame(vec![egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::default() }]), |ui| {
+        let _ = crate::test_frame::run_ui(&ctx, frame(vec![egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::default() }]), |ui| {
             ui.set_width(600.0);
             crate::ui_panels::save_project_modal(&mut app, &ctx);
         });
@@ -11864,7 +11864,7 @@ mod tests {
         let ctx = egui::Context::default();
         scancraft_ui::fonts::install(&ctx);
         let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(340.0, 3000.0))), ..Default::default() };
-        let out = ctx.run_ui(input, |ui| {
+        let out = crate::test_frame::run_ui(&ctx, input, |ui| {
             ui.set_width(300.0);
             scancraft_ui::kit::scope(ui, |ui| crate::ui_panels::poses_preview_body(&mut app, ui));
         });
@@ -11887,7 +11887,7 @@ mod tests {
             let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, height));
             let cell = std::cell::Cell::new(egui::Rect::NOTHING);
             for _ in 0..2 {
-                let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), ..Default::default() }, |_ui| {
+                let _ = crate::test_frame::run_ui(&ctx, egui::RawInput { screen_rect: Some(bounds), ..Default::default() }, |_ui| {
                     cell.set(crate::ui_panels::properties(app, ctx, bounds));
                 });
             }
@@ -11925,7 +11925,7 @@ mod tests {
         let click = |app: &mut ScanCraftApp, at: egui::Pos2| {
             let run = |app: &mut ScanCraftApp, events: Vec<egui::Event>| {
                 let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
-                let _ = ctx.run_ui(input, |ui| crate::ui_shell::app_bar(app, ui));
+                let _ = crate::test_frame::run_ui(&ctx, input, |ui| crate::ui_shell::app_bar(app, ui));
             };
             run(app, vec![]);
             run(app, vec![egui::Event::PointerMoved(at), egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() }]);
@@ -11960,7 +11960,7 @@ mod tests {
         let card = egui::Rect::from_min_size(egui::pos2(0.0, 40.0), egui::vec2(1240.0, 200.0));
         let run = |app: &mut ScanCraftApp, events: Vec<egui::Event>| {
             let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
-            ctx.run_ui(input, |ui| crate::ui_shell::ribbon(app, ui, card))
+            crate::test_frame::run_ui(&ctx, input, |ui| crate::ui_shell::ribbon(app, ui, card))
         };
         let out = run(&mut app, vec![]);
         let update = out.platform_output.accesskit_update.expect("AccessKit is on");
@@ -11988,7 +11988,7 @@ mod tests {
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(340.0, 2000.0));
         let run = |app: &mut ScanCraftApp, events: Vec<egui::Event>| {
             let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
-            ctx.run_ui(input, |ui| {
+            crate::test_frame::run_ui(&ctx, input, |ui| {
                 ui.set_width(300.0);
                 scancraft_ui::kit::scope(ui, |ui| crate::ui_ai::ai_segment_form(app, ui));
             })
@@ -12027,7 +12027,7 @@ mod tests {
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(340.0, 900.0));
         let run = |app: &mut ScanCraftApp, events: Vec<egui::Event>| {
             let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
-            ctx.run_ui(input, |ui| {
+            crate::test_frame::run_ui(&ctx, input, |ui| {
                 ui.set_width(300.0);
                 scancraft_ui::kit::scope(ui, |ui| crate::ui_ai::scan_live_ai_controls(app, ui));
             })
