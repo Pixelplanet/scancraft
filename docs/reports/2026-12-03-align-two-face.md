@@ -40,24 +40,35 @@ can tell them apart; the through-openings can.
 
 `align_robust` runs it only when some result pairs the passes as a genuine 1–6 mm wall over ≥ 30 %
 of the pass — the pair really is seen from both sides. If the *best* result does not show that
-wall (it folds one face through it) and a wall placement leaves at least 8 mm² and ≥ 17 % less
-opening area unmatched at a plausible score (≥ 5 % of the best), that wall placement is ranked
-first. A fold whose openings plainly disagree is also no longer counted as an ambiguity rival of
-a placement whose openings agree (`best.matched ≥ 1`, rival's unmatched area > 1.5× + 1 mm²).
+wall (it folds one face through it) and a wall placement leaves at least 8 mm² and ≥ 20 % less
+opening area unmatched at a plausible score (≥ 5 % of the best), that wall placement is promoted
+to first. A fold whose openings disagree by the same margin (8 mm² and 20 %) is also no longer
+counted as an ambiguity rival of a placement whose openings agree; a smaller difference is left
+as a rival, because a scan's own one-sided gaps (an uncovered patch, a shadow round a sticker)
+produce a few mm² of unmatched area that no placement removes, and clearing the doubt flag on
+that would be the "silently Good" the report rules out. Both outlines must cover ≥ 500 shared
+cells.
 
-A second, finer signal catches bores the 3 mm closing absorbs (`plate_screws_bosses_ribs`' 2.5 mm
-pilot). If the coarse check cannot decide, the same comparison is repeated at 0.5 mm cells with a
-1 mm closing (a 2.5 mm bore survives; sampling gaps and sticker shadows are filtered by the
-compactness and fill tests), and the **shared opening area** — compact regions *both* passes
-leave empty, i.e. through-holes seen from both faces — is compared. A wall placement with at
+A second, finer signal resolves the small bores when the coarse comparison cannot separate the
+placements. If the coarse check cannot decide, the same comparison is repeated at 0.5 mm cells
+with a 1 mm closing (a 2.5 mm bore survives partly; sampling gaps and sticker shadows are
+filtered by the compactness and fill tests), and the **shared opening area** — compact regions
+*both* passes leave empty, i.e. through-holes seen from both faces — is compared. On
+`plate_screws_bosses_ribs` the coarse check leaves about the same unmatched area under both
+placements (274 vs 283 mm² of the same ~20 openings); the fine raster gives the wall placement
+13.25 mm² of shared openings against 5.0 mm² for the fold. A wall placement with at
 least 6 mm² of shared openings and 3 mm² more than the best fold is preferred. This uses
 agreement instead of one-sided gaps, so it is not confused by the scan's own uncovered patches.
 
-Both checks only ever demote a fold; they never promote a placement on their own, so pairs
-without through-openings (two plain sheets, a symmetric shell) keep the library's ranking and
-ambiguity flag. Cost: 2.6 ms mean (6 ms max) per coarse call per candidate on the
-~100 000-point synthetic passes, and the fine fallback runs at most once per candidate pair when
-the coarse check is undecided; an alignment takes 1.7–6.4 s on the scenes below.
+Both signals change the ranking only with a clear margin on the measured opening area — they do
+not replace the best result when the difference is a few mm² — so pairs without through-openings
+(two plain sheets, a symmetric shell) keep the library's ranking and ambiguity flag. Cost: 2.6 ms
+mean (6 ms max) per coarse call per candidate on the ~100 000-point synthetic passes. The fine
+fallback is entered only when the coarse check cannot decide; it applies the wall / verdict /
+score filters first and then rasterises the best and every surviving candidate in parallel
+(3.5–6.1 ms total for 3–8 rasters on the scenes below; it is not entered at all on the real
+case-3c pair). Its raster is capped at 8 M cells (`OutlineConfig::max_cells`) so a large part
+cannot allocate hundreds of MB per call. An alignment takes 1.7–6.4 s on the scenes below.
 
 ## 2. The nine alignments
 
@@ -83,8 +94,12 @@ So the default is right on 6 of 9 (was 3), and nothing that was right got worse.
 `perforated_grille` is no longer flagged ambiguous (the fold's openings are ruled out as a
 rival). `flat_vents` is placed right but keeps the ambiguity flag: another fold variant still
 explains enough of the score, so the app shows the doubt flag — conservative, not silently Good.
-`shell_two_pass` was and stays ambiguous. `plate_screws_bosses_ribs` is decided (its 2.5 mm pilot
-is a shared opening seen from both faces, and the fold has none).
+`shell_two_pass` was and stays ambiguous. `plate_screws_bosses_ribs` is *placed* right but also
+stays flagged (ratio 14.8): the promoted wall placement has the fine raster's shared openings
+(13.25 mm² against 5.0 mm² for the fold — small bores and narrow gaps that the 1 mm closing
+closes from both faces, the 2.5 mm pilot among them), but a lower-scoring rival still explains
+enough of the score to stay a rival under the promotion margin. The app shows the doubt flag,
+which is the conservative outcome.
 
 Why each remains:
 
@@ -127,6 +142,17 @@ Out of sample (the check was not tuned on them), against the truth:
 Both folds are rejected; the remaining 0.2–0.3° / 0.6 mm is the pass's own pose error, the same
 order as on the tuned scenes.
 
+**These scenes are not a blind test.** The thresholds of §1.2 (6 mm², 8 mm², ×1.2, 0.3, 0.05 and
+the fine raster) were chosen on the nine alignments of §2, and the shared-opening fallback was
+developed to fix one of them (`plate_screws_bosses_ribs`). The two held-out scenes were generated
+after the coarse rule was fixed, but by the same author with the same generator and noise model,
+and commit `978c29f` added them and tightened the false-positive guard in the same commit. Treat
+§2 and §3 together as a development set. The real scans (§4) are the only non-synthetic check,
+and no real perforated two-face scan exists. Noise/bias other than the generator's, hole sizes
+near the closing boundary (2–4 mm) and partial overlap are not covered by the two-face scenes;
+the same-side controls of §5 add a 0.12 mm depth bias, a partial overlap band (28 and 60 mm) and
+holes at the coarse closing boundary (3 mm holes and a 3 mm slot).
+
 ## 4. Real scans
 
 `tools/testdata/fetch.sh --dest $HOME/testdata` (published `revo-shell-v1`), then
@@ -137,13 +163,17 @@ placements alone. All real placements and the real Make Solid output are unchang
 
 ## 5. Verification
 
-- `cargo test --release -p scancraft-align --lib`: **81 passed, 0 failed, 0 ignored** (the new
-  `outline::tests::*` and the fold-promotion test are among them). These are function-level
-  tests: they cannot even compile on the base commit, where `outline` and the promotion rule do
-  not exist. The end-to-end behaviour change is measured by `align_probe`/`agent_sweep` (§2) on
-  the same scenes, since a full plate-with-bores scan pair cannot be built from the align
-  crate's synthetic helpers (they sample solids without through-holes).
-- `cargo test --release -p scancraft-align -p scancraft-synth`: **121 passed, 0 failed, 9
+- `cargo test --release -p scancraft-align --lib`: **83 passed, 0 failed, 0 ignored**. The
+  `outline::tests::*` and the fold-promotion test are function-level and cannot even compile on
+  the base commit, where `outline` and the promotion rule do not exist; two more unit tests cover
+  the two promotion rules directly (`a_rival_is_only_ruled_out_by_the_promotion_margin`,
+  `a_wall_placement_with_shared_openings_is_preferred`).
+- End-to-end, `crates/scancraft-synth/tests/align_two_face.rs` (`#[ignore]`, 28 s,
+  `cargo test --release -p scancraft-synth --test align_two_face -- --ignored`) generates the two
+  held-out two-face plates and both same-side controls and runs the app's `align_robust`: all
+  four are placed right (0.29° / 0.60 mm, 0.19° / 0.61 mm, 0.01° / 0.11 mm, 0.02° / 0.11 mm) and
+  none is flagged ambiguous.
+- `cargo test --release -p scancraft-align -p scancraft-synth`: **123 passed, 0 failed, 10
   ignored**.
 - `cargo test --release --workspace -j2`: **949 passed, 0 failed, 23 ignored**. (`-j6` was
   OOM-killed while linking the pre-existing heavy `train_splat` example, not by this change.)
@@ -160,12 +190,24 @@ placements alone. All real placements and the real Make Solid output are unchang
   (68 s); the real Make Solid output (`real_solid.txt`) is textually identical to the base
   (genus 10, wall median 3.018 mm, same placements). The real S3->S1 case-3c pair is
   0.089° / 0.647 mm from the built-in truth, as before.
-- Timings: `agent_sweep align` takes 1.7–6.4 s per pass on the scenes above (the base report's
-  range was 3–9 s). The outline check itself is 2.6 ms mean / 6 ms max per candidate on the
-  synthetic passes, about 0.1 s per alignment. On the real case-3c pair (`align_consistency
-  --pair 3c S3 S1`) `align_robust` takes 12.4–13.7 s (two runs) and the pose is 0.089° / 0.647 mm
-  from the built-in truth — the same pose as before, and the outline is a few milliseconds of
-  that.
+- Re-run of all nine alignments of §2 and the two held-out scenes after the review fixes
+  (`agent_sweep align`, this code): the same 6 of 9 right with the same poses and the same
+  ambiguity flags as in §2 (the tightened rival rule changes none of them; `perforated_grille`
+  stays un-flagged, `flat_vents`, `plate_screws_bosses_ribs` and `shell_two_pass` stay flagged).
+- Same-side controls (new, `flat_vents_same_side`, `perforated_grille_same_side`): the default
+  places pass 2 at **0.01° / 0.11 mm** and **0.02° / 0.11 mm**, neither flagged, although the
+  right placement leaves **20.25 / 100.69 mm²** of opening area unmatched (so `best_mm2 < 6` is
+  not what saves them). The wall candidates the pool holds score 0.015 and 0.002 against 5 % of
+  the best (0.312 and 0.140 → 0.0156 and 0.007), so they are rejected at the score gate before
+  the margin test: this scene pair exercises the gates, not the final margin comparison. The
+  ignored test `align_two_face` covers both.
+- Timings: `agent_sweep align` takes 1.0–6.3 s per pass on the scenes above. The outline check
+  itself is 2.6 ms mean / 6 ms max per candidate on the synthetic passes. The fine fallback,
+  where it is entered, took 3.5–6.1 ms for 3–8 rasters in parallel (serial on the same code was
+  2.6 ms mean per call, so a few tens of milliseconds). On the real case-3c pair
+  (`align_consistency --pair 3c S3 S1`) the fallback is **not entered at all**: `align_robust`
+  took 11.48 / 11.56 s before the parallel change and 11.69 / 11.83 s after (noise; two runs
+  each), and the pose is 0.089° / 0.647 mm from the built-in truth — the same pose as before.
 
 ## 6. Open problems
 
@@ -183,10 +225,54 @@ placements alone. All real placements and the real Make Solid output are unchang
 cargo build --release -p scancraft-synth --examples
 T=$CARGO_TARGET_DIR/release/examples
 $T/align_probe   "$HOME/synth" "$HOME/eval/probe" 'flat_vents,perforated_grille'
+$T/synth_scenes "$HOME/synth" same_side       # the two same-side controls (new)
 $T/agent_sweep align "$HOME/synth" "$HOME/eval/agent-align" \
-    'box_edges,flat_vents,perforated_grille,plate_screws_bosses_ribs,shell_three_pass,flat_two_pass,shell_two_pass'
+    'box_edges,flat_vents,perforated_grille,plate_screws_bosses_ribs,shell_three_pass,flat_two_pass,shell_two_pass,same_side'
 $T/synth_align_consistency "$HOME/synth" "$HOME/eval/consistency" 'align_'
+cargo test --release -p scancraft-synth --test align_two_face -- --ignored --nocapture
 SCANCRAFT_ALIGN_DATA="$HOME/testdata/revo-shell-v1/list.txt" \
     cargo test --release -p scancraft-align --test real_data -- --ignored --test-threads=1
 tools/eval/run.sh --out "$HOME/eval/after" --full --real --real-align
 ```
+
+## 8. Review fixes (run 2)
+
+An independent review of `018e9e0..agent/j-20261202-225244-959c` raised six findings; the verdicts
+and where each is addressed:
+
+1. **medium — `ruled_out` cleared the ambiguity flag on a tiny margin** (1.5× + 1 mm², below the
+   check's own 3 mm² "disagree" and far below the promotion's 8 mm²). *Fixed:* `openings_rule_out`
+   now demands the promotion margin (≥ 20 % and 8 mm² more unmatched area) and ≥ 500 shared cells
+   on both outlines; unit test `a_rival_is_only_ruled_out_by_the_promotion_margin`. No measured
+   flag changed (the flags are listed in §2 and §5).
+2. **medium — the false-positive guard was not exercised by the stated controls** (the two
+   `flat_two_pass_*` plates have no through-openings and short-circuit on `best_mm2 < 6`).
+   *Fixed:* two same-side overlapping perforated scenes (above) where the right placement leaves
+   20.25 / 100.69 mm² unmatched and no wall candidate is promoted; numbers in §5. Limitation
+   stated there: the pool's wall candidates fail the score gate, so the final margin comparison
+   is not reached by these scenes.
+3. **medium — thresholds are in-sample and the held-out claim overstated.** *Fixed in the text:*
+   §3 now says plainly that the thresholds were chosen on the nine alignments, that the held-out
+   scenes are synthetic from the same generator and author and were added in the same commit that
+   tightened the guard, and what is not covered (other noise/bias, holes near the closing
+   boundary, partial overlap). The held-out scenes and the nine alignments were re-run after the
+   fixes (same numbers).
+4. **low — `better_shared_openings` serial and potentially expensive.** *Fixed (partly as
+   suggested):* the cheap wall/verdict/score filters were and are applied before any rasterising;
+   the best and every surviving candidate are now rasterised in parallel; the fine raster is
+   capped at 8 M cells (`OutlineConfig::max_cells`). Measured: 3.5–6.1 ms per call, and the
+   fallback is not entered on the real case-3c pair, so its timing is unchanged (numbers in §5).
+   The report no longer says "once per candidate pair".
+5. **low — documentation contradicted the code.** *Fixed:* the `outline` module doc and §1.2 no
+   longer say the check "never promotes"; the promotion and the demotion are described with their
+   margins. On the second point (bores ≤ 6 mm): a bore the coarse closing fills *is* counted as a
+   coarse opening, exactly as the config doc said, so the code doc is clarified rather than
+   reversed, and §1.2 now explains `plate_screws_bosses_ribs` correctly: the coarse check sees
+   about the same unmatched area under both placements (274 vs 283 mm²), and the fine shared
+   openings decide (13.25 vs 5.0 mm²).
+6. **low — test coverage.** *Fixed:* a unit test for the rival rule, a unit test for
+   `better_shared_openings`, an end-to-end `#[ignore]` test (`scancraft-synth/tests/
+   align_two_face.rs`) that generates the two held-out plates plus both same-side controls and
+   asserts the default placement; the fold unit test now folds the *same* opening instead of a
+   hand-moved one. The report no longer claims the function-level tests prove the end-to-end
+   behaviour.
