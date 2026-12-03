@@ -233,4 +233,14 @@ fn the_trimmed_rim_is_confirmed_by_the_seeded_reverse_icp() {
     };
     eprintln!("S2 <-> S3: {:.3} deg / {:.3} mm from the marker fit (limits {MAX_MARKER_DEG} deg / {MAX_MARKER_MM} mm)", inside.rotation_deg, inside.offset_mm);
     assert!(inside.within(MAX_MARKER_DEG, MAX_MARKER_MM), "S2 <-> S3 is {:.3} deg / {:.3} mm from its marker fit", inside.rotation_deg, inside.offset_mm);
+
+    // The same numbers before the re-fit (the alignment graph's own poses): the move is S1's, and
+    // S3's pose did not shift under it.
+    let (Some(s1_graph), Some(s3_graph)) = (outcome.graph_poses[2], outcome.graph_poses[1]) else { panic!("the graph placed both") };
+    if let Some(before) = marker_agreement(&markers_ordered[2], &markers_ordered[1], &compose(&s3_graph.inverse(), &s1_graph), &ordered[2].pass.points) {
+        eprintln!("S1 <-> S3 before the re-fit: {:.3} deg / {:.3} mm from the marker fit", before.rotation_deg, before.offset_mm);
+    }
+    let s3_before = scancraft_align::rotation_angle(s3_graph.rotation, s3_verified.rotation).to_degrees();
+    let s3_before_mm = scancraft_align::displacement_on(&s3_graph, &s3_verified, &ordered[1].pass.points.iter().map(|p| p.0).collect::<Vec<_>>());
+    eprintln!("S3 pose before the re-fit: {s3_before:.3} deg / {s3_before_mm:.3} mm from the verified S2 <- S3");
 }

@@ -186,3 +186,60 @@ the reference its rim cannot slide, and S2/S3 are placed from it with their full
 Workspace: `cargo test --release --workspace -j6`: **955 passed, 0 failed, 24 ignored**. No
 warnings in `scancraft-align`, `scancraft-synth` or `scancraft` (the examples and the app test
 targets included).
+
+## 8. Review fixes (run 2)
+
+The review of `560b221..f834f89` found 8 issues (4 medium, 4 low). Each was checked against the
+code first; all held except where noted, and each behaviour fix has a test.
+
+1. **medium — the flag was lost at save/reopen, and Refine All cleared it.** Held. `AlignmentRecord`
+   gained optional `weak` (`scancraft-io/src/project.rs`), written from `Quality::weak` and read
+   back (`apps/scancraft/src/project.rs`); older versions ignore it, like `slide_mm`. Refine All
+   carries the old quality's flag into the re-measured one (`app_project.rs::accept_poses`).
+   Tests: `a_weakly_held_alignment_stays_flagged_across_a_save_and_reopen` (serde round trip, no
+   field for a confident pass), `refine_all_does_not_clear_a_weakly_held_placement` (app).
+2. **medium — the no-regression claim was not exercised on the app path.** Held, and it found a
+   real false positive. `Align All`'s last step is now `refit_weak_passes` (same code, called by
+   `align_all_passes`), and a new ignored test runs it through the app on every generated
+   multi-pass synthetic scene (`no_correct_synthetic_placement_is_flagged_weak`,
+   `SCANCRAFT_SYNTH_DATA`): **14 scenes, 4 correct placements, 0 flagged** (before the fix:
+   1 flagged, `perforated_grille_same_side`, a 0.02 deg / 0.11 mm placement). The false positive
+   was the flag being set although the re-fit fitted *worse*; a pass is now flagged and moved only
+   when the re-fit fits the union at least as well. The other 3 correct placements were moved by
+   the re-fit and stayed within 0.5 deg / 0.5 mm of the truth. The 1.2 mm limit stays absolute
+   (the marker accuracy the app promises); its scaling with pass extent did not produce a false
+   flag on the synthetic scenes or on the four raw Revo orders.
+3. **medium — a bad union member could mask or pull a pass.** Held, demonstrated: on the synthetic
+   cover, a correct inside pass duplicated 2 mm off made a 2 mm slide read **1.00 mm** (under the
+   limit, so not flagged at all), while the guarded re-fit reported 2.00 mm and returned the pass
+   to 0.01 mm. `refit_free_passes_excluding` leaves a pass that is Poor against the others, or
+   whose place is a guess between rivals, out of the other passes' unions (it is still re-fitted;
+   the reference stays as the frame). Used by Align All and `merge_ply`. Test:
+   `a_badly_placed_member_does_not_mask_a_slid_pass`.
+4. **medium — the 3c conclusion was stronger than the evidence; the gate was widened.** Partly
+   held. S3 is confirmed 0.865 deg / 2.511 mm from its verified transform and S2 <-> S3 (both
+   inside) 0.194 deg / 0.360 mm from their markers, so the 4.5 mm move is not a pull towards a
+   misplaced S3, and S1 <-> S3 is 0.147 deg / 0.756 mm. The triangle-inequality point stands — S3
+   *is* 0.865 deg from its verified pose — but that is the older transforms' own disagreement with
+   the markers (1.05-1.15 deg / 2-2.5 mm, `real_data.rs`), not a placement error visible in the
+   data. `real_data_trim` now reports and checks both S3 and S2 <-> S3; the 5 mm truth gate stays,
+   justified in the module comment by these independent numbers. The "supported" wording is
+   dropped: the re-fit is marker- and data-supported, but the absolute references disagree.
+5. **low — the flag was invisible and unexplained.** Fixed: the Align All card shows
+   "Weakly held · a rim-only overlap lets it slide; re-fitted X mm against the other passes" with
+   a tooltip, the pass's properties card shows a "Weakly held" line, and the status dot and its
+   tooltip are a warning, not the green of a confident placement (`ui_panels.rs`; the dot is
+   asserted in the app test).
+6. **low — no app-level test of the weak path.** Fixed by `a_rim_slid_placement_is_flagged_and_re_fitted_by_align_all`:
+   a 2 mm drift of the cover's outside pass through `refit_weak_passes`, asserting the flag
+   (2.00 mm > limit), the pose replaced (< 1.0 mm from the truth), the held passes unflagged, and
+   the measured quality marked `weak` (verdict not Good).
+7. **low — the re-fits were not sequential.** Held as a limitation. `refit_weak_passes` now runs a
+   second round when anything slid, so passes that slid together are measured against each
+   other's new pose before the result is shown; it is not a fixed point (documented in the code).
+   No case in the synthetic or real runs needed it.
+8. **low — memory.** Held: each concurrent re-fit holds a copy of every other pass's points, so n
+   passes needed n unions. Above four free passes `refit_free_passes_excluding` runs them on a
+   four-thread pool (O(4n) live instead of O(n²)).
+
+Workspace test counts from this run are in `result.md` of the fix job.
