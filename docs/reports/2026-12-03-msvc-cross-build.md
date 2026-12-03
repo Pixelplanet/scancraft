@@ -173,7 +173,7 @@ commit `67e63bda…` and its log line reads `ScanCraft 0.3.0 (67e63bd)` with no 
 
 ## Follow-ups
 
-- The draft release points at the commit this report was written from; the commit that adds
-  these last measurements is documentation only and comes after it.
+- The draft release points at commit `67e63bd`; the commits after it are documentation only
+  (this report's numbers and wording).
 - `scancraft.exe` under Wine prints nothing to stdout; the app log in the prefix
   (`AppData/Local/ScanCraft/logs/`) is the useful source.
