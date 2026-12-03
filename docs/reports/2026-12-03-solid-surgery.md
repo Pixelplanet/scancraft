@@ -67,13 +67,34 @@ rim/boss regions `docs/reports/2026-12-02-rim-slits-2.md` names. Every candidate
 share is refused (48 by χ not dropping, the rest by the share guard and 7 by the cap passing
 through the surface).
 
-## 3. Synthetic through-holes stay open
+## 3. The full evaluation: base vs tip, and synthetic through-holes
 
-`synth_eval` on `perforated_grille`, `flat_vents`, `plate_screws_bosses_ribs`, `shell_two_pass`,
-`shell_three_pass` (plus the two same-side controls the quick set adds), with
-`SCANCRAFT_SOLID_SURGERY=1` and without it: every field of `results.txt` is identical except the
-two timing columns. Genus vs truth: 141/141 (grille), 5/5 (vents, screws), 2/2 (shells); probes
-unchanged; watertight unchanged. **Through-holes closed: none.**
+`SCANCRAFT_SOLID_SURGERY=1 tools/eval/run.sh --out $HOME/eval/tip --full --real` against
+`tools/eval/run.sh --out $HOME/eval/base --full --real` at `560b221`, compared with
+`tools/eval/compare.py` (the tip run's code is `6172942`):
+
+| | base `560b221` | tip |
+| --- | --- | --- |
+| real solid genus | 10 | **4** |
+| real solid triangles | 2 623 838 | 2 615 622 |
+| real wall median | 3.018 mm | 3.018 mm |
+| real watertight / manifold / components | yes / yes / 1 | yes / yes / 1 |
+| real surgery stage | — | **6.06 s** (5 tunnels closed) |
+| real self-intersections / folds before repair | 48 / 122 | 43 / 120 |
+| real reopened project | 2 623 838 triangles | 2 615 622 triangles (same as saved) |
+| synthetic scenes with any differing number | — | **1 of 42** (`cut_join_shell`) |
+
+**The one scene that got worse is `cut_join_shell`** (a synthetic two-piece join, truth genus 0):
+surgery lowers its solid genus 6 -> 3 (closer to the truth) but truth_to_out_p99 goes
+0.398 -> 1.613 mm and missing_share 0.002 -> 0.016 — a cap closes an invented tunnel across an
+area the truth has no surface for. It is not a through-hole scene and the default is still on
+(goal: genus <= 4, <= 8 s, no real hole closed, all met), but this is the trade-off to watch if a
+user's part has a joined, one-sided region.
+
+All 41 other scenes are unchanged, including every through-hole scene: genus vs truth 141/141
+(`perforated_grille`), 139 (its one-sided control, same as off), 5/5 (`flat_vents`,
+`plate_screws_bosses_ribs`), 2/2 (both shells); probes and watertightness unchanged.
+**Through-holes closed: none.**
 
 ### The rule, derived from both
 
