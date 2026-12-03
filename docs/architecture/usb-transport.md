@@ -1,7 +1,15 @@
 # POP 4 over USB: plan (2026-12-01)
 
-Status: **phase 0 done (go); phase 1 mostly done (go); phase 2 done (link refactor + USB link
-logic, no scanner needed)**, 2026-12-01.
+Status: **phases 0–2 done (2026-12-01); phase 3 done for Full-field HD (2026-12-03)**.
+- Phase 3 (`docs/protocol/captures/2026-12-03-usb-phase3.md`, `src/usb/windows.rs`): discovery
+  lists the POP 4 over USB, `connect` opens it on Windows' own drivers, and Full-field HD with
+  Feature or Marker tracking runs through `mode_check`:
+  - 12.6 fps, 0 lost;
+  - preview and scan on one connection;
+  - first frame after ~6 s;
+  - a USB recording replays offline.
+  Colour and the other light sources are refused over USB with a message. The app needs no change
+  to list the scanner (not checked in the app yet).
 - Phase 0 (`docs/protocol/captures/2026-12-01-usb-probe.md`): both cameras, the extension unit and
   the file channel work on Windows' own drivers; the calibration reads over USB.
 - Phase 1 (`docs/protocol/captures/2026-12-01-usb-streams.md`): selector 7 is a root shell, the
@@ -12,9 +20,9 @@ logic, no scanner needed)**, 2026-12-01.
   `device.rs` / `streams/` is transport-independent, and everything of the USB link that needs no
   Windows API is implemented and unit-tested. The Windows Media Foundation / KS binding is phase 3.
 
-ScanCraft finds the POP 4 only over the network today
-(`discovery.rs`, UDP `{intent:0}` to port 8080); `RevopointDriver::connect` refuses
-`DeviceTransport::Usb` (`driver.rs:46`). A scanner plugged in by USB is therefore never listed.
+Before phase 3, ScanCraft found the POP 4 only over the network (`discovery.rs`, UDP
+`{intent:0}` to port 8080), and `RevopointDriver::connect` refused `DeviceTransport::Usb`. Since
+phase 3, on Windows, `discover` lists USB scanners first and `connect` opens them.
 Tags as elsewhere: [C] confirmed (with evidence), [S] stated by a published source, not checked by
 us, [I] inference.
 
@@ -147,7 +155,15 @@ numbers, timings) and a go / no-go.
      (`depth_frame_from_uvc` for Y16 640×512 / 640×1024 / 1920×512; `uvc_y16_size` maps Full-field
      `DepthIrPair` 640×512 to 640×1024). A fake `XuChannel` emulates the device for the end-to-end
      tests. The Windows Media Foundation / KS code stays out of scope until phase 3.
-3. **USB link + discovery.** `RevopointDriver::discover` also lists `2207:110C` devices
+3. **USB link + discovery.** **Done for Full-field HD 2026-12-03** (capture note above):
+   - The connection's media source carries only the extension unit.
+   - Each stream opens its own source from the symbolic link. A second reader on a used source
+     delivered nothing.
+   - A stop that finds the read waiting stops the stream's source.
+   - Control queries go through a helper script on the device (~120 ms each).
+   - Colour, VCSEL, Hybrid and the lasers over USB are still open.
+
+   Original plan: `RevopointDriver::discover` also lists `2207:110C` devices
    (`DeviceTransport::Usb`, model from the serial's model code, as for Wi-Fi); `connect` builds
    the USB link; the first working mode is the one phase 1 proved (likely Full-field HD), then
    colour, then the rest of the table in `scan-modes.md`, each checked with `mode_check`.

@@ -18,9 +18,16 @@ What is new since the 2026-12-02 note:
   transports with Wi-Fi behaviour unchanged, and the platform-independent USB link lives in
   `crates/scancraft-driver-revopoint/src/usb/`. Over Windows' own drivers the control API, the
   calibration file channel and Full-field HD depth (12.4-12.7 fps, 0.19 mm cylinder RMS on a can)
-  work; phase 3 is the Media Foundation / KS binding plus USB discovery, so the app still finds
-  the scanner only over the network. Plan and test rules:
-  [architecture/usb-transport.md](architecture/usb-transport.md).
+  work. **Phase 3 (2026-12-03, branch `agent/usb-phase3`):** the Media Foundation / KS binding
+  (`src/usb/windows.rs`) and USB discovery. Results:
+  - Full-field HD with Feature or Marker tracking runs through `RevopointDriver::connect`, 12.6 fps,
+    0 lost;
+  - preview and scan work on one connection;
+  - the first frame comes after ~6 s;
+  - a USB recording replays offline.
+  Colour and the other light sources are refused over USB with a message. The app was not tried
+  over USB yet. Evidence: [protocol/captures/2026-12-03-usb-phase3.md](protocol/captures/2026-12-03-usb-phase3.md).
+  Plan and test rules: [architecture/usb-transport.md](architecture/usb-transport.md).
 - **Windows installer and icons:** the Inno Setup installer (`packaging/windows/`) and the
   laser-scanned-cube icon suite (`packaging/icons/`: app, setup, shortcut, `.scancraft` /
   `.scancraftz` file-type icons, Linux desktop/hicolor assets). Setup can now close a running
@@ -378,10 +385,10 @@ A recording plus the mode and what was done is enough to analyse afterwards — 
 in the next section: only Full-field recordings can be replayed through the pipeline today.
 
 **USB** is a separate track now: phases 0-2 work (control, calibration, Full-field depth at
-12.4-12.7 fps over Windows' own drivers, `crates/scancraft-driver-revopoint/src/usb/`), but the
-Media Foundation / KS binding (phase 3) and USB discovery are not built, so the app cannot use
-USB yet. After phase 3, repeat this section's list over USB; colour and Hybrid 640x2560 are open
-on the device side ([architecture/usb-transport.md](architecture/usb-transport.md)).
+12.4-12.7 fps over Windows' own drivers, `crates/scancraft-driver-revopoint/src/usb/`), and
+phase 3 (2026-12-03) adds discovery, connect and Full-field HD streaming on Windows. Next: try the
+app over USB, then repeat this section's list over USB; colour and Hybrid 640x2560 are open on the
+device side ([architecture/usb-transport.md](architecture/usb-transport.md)).
 
 ## 6. Known gaps and traps
 
@@ -412,12 +419,11 @@ on the device side ([architecture/usb-transport.md](architecture/usb-transport.m
 - **Exposure and gain** work in Full-field HD since the register fix and the sliders are enabled
   again (`manual_exposure: true`); the app UI around them was last checked while they were hidden.
 - **Presets other than Normal and Dark** (Face, Shiny, Outdoor) are untested.
-- **USB** has phases 0-2 (transport split and the platform-independent link); the Windows
-  Media Foundation / KS binding and USB discovery (phase 3) are not built, so the app stays
-  Wi-Fi only for now. Colour, Hybrid 640x2560 and a flat-target check are open on the device
-  side; the long-command scripts leave a file in the scanner's `/tmp` per query (cleanup does
-  not fit the 59-byte limit): [architecture/usb-transport.md](architecture/usb-transport.md),
-  [reports/2026-12-02-status.md](reports/2026-12-02-status.md) §1.3.
+- **USB** has phases 0-3 on Windows (Full-field HD only, no colour; not tried in the app yet).
+  Colour, VCSEL, Hybrid 640x2560, the lasers and a flat-target check are open on the device side.
+  Long-command scripts now remove themselves:
+  [architecture/usb-transport.md](architecture/usb-transport.md),
+  [protocol/captures/2026-12-03-usb-phase3.md](protocol/captures/2026-12-03-usb-phase3.md).
 - `mode_check` computes the geometry twice per frame, so its ms/frame is about double the app's.
 - Test data paths in the notes (`E:\Claude\…`) are from the original PC. Use any folder outside
   the repository; nothing in the code depends on that path. The Revo shell scans those notes

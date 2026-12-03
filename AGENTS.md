@@ -138,8 +138,8 @@ rea xrefs <address> --binary "E:\Revopoint\Revo Scan 6\3DCamera.dll"
 Kept in `docs/HANDOFF.md` (sections 1, 5 and 6) and `docs/architecture/scan-modes.md` (section 4).
 In short: every POP 4 mode works on a static scene on firmware v5.3.99; scanning with a moving
 scanner is the next thing to test; Global Marker workflow, Auto Turntable and the factory laser
-model are not built; USB works in the driver library (phases 0-2) but is not yet wired into the
-app (phase 3).
+model are not built; USB works on Windows in the driver (phases 0-3: discovery, connect,
+Full-field HD without colour) but has not been tried in the app yet (phase 4).
 
 ## Session Log
 
@@ -756,3 +756,13 @@ app (phase 3).
   of 12 plate variants and nothing separates them from invented tunnels; automatic functions must
   leave the user the choice. The synthetic eval follows (`SCANCRAFT_SOLID_SURGERY=1` turns it
   on). Reports: `docs/reports/2026-12-03-{solid-surgery,align-rim-slide,ui-round-4,live-ai-mask}.md`.
+- 2026-12-03 (laptop with the scanner, branch `agent/usb-phase3`) — **POP 4 over USB, phase 3**
+  (`src/usb/windows.rs`, `docs/protocol/captures/2026-12-03-usb-phase3.md`): discovery lists the
+  scanner over USB, `connect` opens it on Windows' own drivers (Media Foundation + KS extension
+  unit), and Full-field HD with Feature or Marker tracking runs through `mode_check` (12.6 fps,
+  0 lost; preview then scan on one connection; a USB recording replays offline). Each stream
+  opens its own media source: a second reader on a used source delivered nothing. A waiting read
+  at the stop is ended with `IMFMediaSource::Stop`, because `Shutdown` alone did not end it. A
+  helper script on the device makes each control query ~120 ms instead of ~470 ms, which brings
+  the first frame from 13.3 s to 6.1 s. Colour and the other light sources are refused over USB;
+  the app was not tried over USB.
