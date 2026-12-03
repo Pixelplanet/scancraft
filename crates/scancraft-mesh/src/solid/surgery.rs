@@ -15,11 +15,13 @@
 //!    hole filler uses, [`crate::holes::dp_triangulate`]), not a centroid fan: the fan folded on a
 //!    concave loop. The patch is tested against the surface around it and the cut is refused if it
 //!    would pass through it.
-//! 3. The operation is kept only when the whole mesh's genus drops, the component count does not
-//!    change and the mesh stays watertight and manifold — and only when the removed surface is
-//!    mostly *unmeasured* (the solve's own invention), so a real bore that the scanner saw stays
-//!    open. A bore the user marked to keep open is unmeasured too (its wall is the solve's), so
-//!    every cut that would reach a kept-open site is skipped as well.
+//! 3. The operation is kept only when the whole mesh's genus drops, no component is separated and
+//!    the result stays watertight and manifold — watertightness by construction (every boundary
+//!    edge is capped exactly once and a loop vertex on two loops is refused), manifoldness on a
+//!    local fan check at the loop vertices — and only when the removed surface is mostly
+//!    *unmeasured* (the solve's own invention), so a real bore that the scanner saw stays open.
+//!    A bore the user marked to keep open is unmeasured too (its wall is the solve's), so every
+//!    cut that would reach a kept-open site is skipped as well.
 //!
 //! A handle longer than the first patch ball (a tunnel along a rim) never shows its genus inside
 //! it, so later rounds re-detect with `wide_patch_radius_mm` (8 mm, the first round 4.5 mm). Each
@@ -53,7 +55,11 @@ pub struct SurgeryConfig {
     /// Radii of the cut ball tried at a handle, in order (mm).
     pub cut_radii_mm: Vec<f32>,
     /// A cut is refused when more than this share of the removed vertices lies on measured
-    /// surface (nearest measured sample within `measured_mm`).
+    /// surface (nearest measured sample within `measured_mm`). On the real shell the invented
+    /// tunnels the surgery removes have a share of 0.12-0.25; the lowest share of a real
+    /// through-hole cut on the synthetic scenes is 0.34 (a plate scanned from one side, where
+    /// the bore wall is not seen) and 0.44 from two sides. 0.30 sits between, so the rule is
+    /// learned from both the real scans and the synthetic through-hole scenes, not fitted to one.
     pub max_measured_share: f32,
     /// Distance from a vertex to a measured sample that counts as measured surface (mm).
     pub measured_mm: f32,
@@ -76,7 +82,7 @@ impl Default for SurgeryConfig {
             wide_patch_radius_mm: 8.0,
             stride: 120,
             cut_radii_mm: vec![4.0, 5.0, 6.0, 8.0],
-            max_measured_share: 0.35,
+            max_measured_share: 0.30,
             measured_mm: 0.6,
             max_attempts: 120,
             max_fragment_triangles: 1000,
@@ -686,7 +692,6 @@ fn cut_and_cap(
             caps += 1;
         }
     }
-    alive.truncate(tris.len());
     Some(Cut { removed, loops, caps })
 }
 
@@ -1070,14 +1075,6 @@ pub fn reduce_genus(
                     if (t as usize) < caps_start {
                         alive[t as usize] = true;
                     }
-                }
-                if debug {
-                    let lefts: Vec<(usize, f32)> = (caps_start..tris.len()).filter(|&t| alive[t]).map(|t| (t, centroid(pos, &tris[t]).distance(c))).collect();
-                    let left = lefts.len();
-                    let far = (0..tris.len())
-                        .filter(|&t| alive[t] && t < caps_start && centroid(pos, &tris[t]).distance(c) > r + 10.0)
-                        .count();
-                    eprintln!("  undo: {left} caps still alive, {far} far alive old tris; first {:?}", &lefts[..left.min(4)]);
                 }
             }
         }

@@ -142,7 +142,7 @@ pub struct Settings {
     pub solid_keep_radius_mm: f32,
     /// Make Solid: cut and cap narrow tunnels through regions the scan never saw (the rim lip
     /// between two measured sheets). On by default: on the real Revo shell it takes the solid
-    /// from genus 10 to 4 in about 7 s, a fold-free cap, and it leaves scanned through-holes
+    /// from genus 10 to 4 in about 5-7 s with a fold-free cap, and it leaves scanned through-holes
     /// open (`docs/reports/2026-12-03-solid-surgery.md`).
     pub solid_close_tunnels: bool,
     pub decimate_ratio: f32,
