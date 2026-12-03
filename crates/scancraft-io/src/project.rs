@@ -165,6 +165,11 @@ pub struct AlignmentRecord {
     pub below_support: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slide_mm: Option<f32>,
+    /// The aligner found the placement weakly held: a rim-only overlap lets it slide, so the fit
+    /// is a point in a flat valley and is never Good. Set only by Align All (and the real-data
+    /// harness), which is why it is not part of `Quality`'s measured numbers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weak: Option<bool>,
     /// The two faces of a wall found by the alignment, when it found them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shell: Option<ShellRecord>,

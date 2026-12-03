@@ -6301,6 +6301,7 @@ mod tests {
             ambiguity: None,
             measured_pose: pose,
             rival: rival.map(|relative| alignment::Rival { relative, ratio: 0.9, chosen: false }),
+            weak: None,
         };
         alignment::AlignAllOutcome {
             placements: vec![
@@ -6578,6 +6579,23 @@ mod tests {
         app.set_reference(2);
         assert_eq!(pass_state(&app, 2), AlignState::Reference);
         assert_eq!(pass_state(&app, 1).doubt(), None, "the old reference is placed with nothing in doubt");
+    }
+
+    #[test]
+    fn refine_all_does_not_clear_a_weakly_held_placement() {
+        let (mut app, _) = app_with_placements();
+        app.align_preview = None;
+        let weak = Quality { weak: true, ..good_fit() };
+        app.passes.iter_mut().find(|p| p.id == 2).unwrap().meta.alignment = AlignState::Aligned { method: AlignMethod::AllPasses, quality: Some(weak), doubt: None };
+        assert_eq!(pass_state(&app, 2).verdict(), Some(Verdict::Fair), "the aligner's flag keeps it off Good");
+        assert_eq!(dot(&app, 2), scancraft_ui::Tokens::get().warning, "the dot is a warning, not the green of a confident placement");
+        // Refine All re-measures the pass's pairs; the weakness is the aligner's, not a pair number.
+        let refined = alignment::RefineOutcome { poses: vec![(2, rt(glam::Quat::IDENTITY, Vec3::ZERO))], edges: Vec::new(), qualities: vec![(2, good_fit())], seconds: 0.0 };
+        app.poses_preview = Some(crate::app::PosesPreview { proposal: crate::app::Proposal::Refine(Box::new(refined)), layers: Vec::new() });
+        app.accept_poses();
+        let state = pass_state(&app, 2);
+        assert!(state.quality().unwrap().weak, "Refine All keeps the weak flag: {state:?}");
+        assert_eq!(state.verdict(), Some(Verdict::Fair), "a weakly held pass is never Good again: {state:?}");
     }
 
     #[test]

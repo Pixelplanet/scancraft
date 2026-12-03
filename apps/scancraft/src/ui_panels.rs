@@ -12,12 +12,13 @@ use crate::scan_modes::{self, OptionState};
 use crate::file_picker::PickPurpose;
 use crate::model::{AlignCheck, ExportFormat, Node, Quality, Stage, Tool, thousands};
 
-/// Status-dot colour of a pass's alignment: a placement in doubt (ambiguous, or an alternative
-/// accepted) is a warning, never the green of a confident one.
+/// Status-dot colour of a pass's alignment: a placement in doubt (ambiguous, an alternative
+/// accepted, or held only weakly by its overlap) is a warning, never the green of a confident one.
 pub(crate) fn align_colour(state: AlignState, t: &Tokens) -> egui::Color32 {
     match state {
         AlignState::Reference => t.accent,
         AlignState::Aligned { doubt: Some(_), .. } => t.warning,
+        AlignState::Aligned { quality: Some(q), .. } if q.weak => t.warning,
         AlignState::Aligned { .. } => t.agent_ok,
         AlignState::Unaligned => t.warning,
         AlignState::Locating => t.agent_busy,
@@ -29,11 +30,16 @@ fn align_dot_tip(state: AlignState) -> &'static str {
     match state {
         AlignState::Reference => "This pass defines the project frame: it does not move",
         AlignState::Aligned { doubt: Some(_), .. } => "Aligned, but the placement is a guess: check it before Merge",
+        AlignState::Aligned { quality: Some(q), .. } if q.weak => "Aligned, but the overlap holds the pass weakly: check it before Merge",
         AlignState::Aligned { .. } => "Aligned: placed relative to the other passes",
         AlignState::Unaligned => "Not aligned yet: Align Pass or Align All places it",
         AlignState::Locating => "Locating the pass in the project…",
     }
 }
+
+/// The tooltip of a "Weakly held" line.
+const WEAK_TIP: &str = "The pass meets the other passes only in a narrow band (a rim), and the same surfaces fit as well millimetres along it: the overlap does not say where the pass belongs. \
+                        Align All re-fitted it against the other passes and never shows it as Good. Check it in the view before Merge; if it is wrong, Point Pairs places it by hand.";
 
 fn verdict_colour(v: scancraft_align::Verdict, t: &Tokens) -> egui::Color32 {
     match v {
@@ -1836,6 +1842,9 @@ pub(crate) fn poses_preview_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                         let tip = ambiguity_tip(app, &a, step.as_deref());
                         ui.scope(|ui| kit::status_line(ui, &format!("Ambiguous · another placement fits almost as well ({:.0} %)", a.ratio * 100.0), t.warning)).response.on_hover_text(tip);
                     }
+                    if let Some(mm) = p.weak {
+                        ui.scope(|ui| kit::status_line(ui, &format!("Weakly held · a rim-only overlap lets it slide; re-fitted {mm:.1} mm against the other passes"), t.warning)).response.on_hover_text(WEAK_TIP);
+                    }
                     // Its own pair has a rival: step to it (the passes hanging from this one move along).
                     if let Some(r) = p.rival {
                         let which = if r.chosen { format!("2 of 2 · {:.0} %", r.ratio * 100.0) } else { "1 of 2 · best".to_string() };
@@ -2233,6 +2242,9 @@ fn selection_section(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                     kit::status_row(ui, "Verdict", &format!("{} · not measured at this placement", v.label()), verdict_colour(v, &t));
                 }
                 _ => {}
+            }
+            if p.meta.alignment.quality().is_some_and(|q| q.weak) {
+                ui.scope(|ui| kit::status_line(ui, "Weakly held · the overlap does not pin this pass; it is never shown as Good", t.warning)).response.on_hover_text(WEAK_TIP);
             }
             if let Some(d) = p.meta.alignment.doubt() {
                 ui.scope(|ui| kit::status_line(ui, &d.headline(), t.warning)).response.on_hover_text(doubt_tip(d));

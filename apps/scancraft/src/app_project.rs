@@ -973,6 +973,11 @@ impl ScanCraftApp {
                     .iter()
                     .map(|(id, t)| {
                         let quality = r.qualities.iter().find(|(q, _)| q == id).map(|(_, q)| *q);
+                        // A weakness the aligner found is not one of the pairwise numbers Refine
+                        // All re-measures: the pass still sits in the same flat valley, so the
+                        // flag survives the re-fit (else it would read Good again).
+                        let weak = self.passes.iter().find(|p| p.id == *id).and_then(|p| p.meta.alignment.quality()).is_some_and(|q| q.weak);
+                        let quality = quality.map(|q| scancraft_align::Quality { weak, ..q });
                         // Refining does not decide between symmetric placements: a doubt stays.
                         let doubt = self.passes.iter().find(|p| p.id == *id).and_then(|p| p.meta.alignment.doubt());
                         (*id, *t, AlignState::Aligned { method: AlignMethod::Refined, quality, doubt })
