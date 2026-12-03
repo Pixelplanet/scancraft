@@ -108,7 +108,9 @@ user's part has a joined, one-sided region.
 All 41 other scenes are unchanged, including every through-hole scene: genus vs truth 141/141
 (`perforated_grille`), 139 (its one-sided control, same as off), 5/5 (`flat_vents`,
 `plate_screws_bosses_ribs`), 2/2 (both shells); probes and watertightness unchanged.
-**Through-holes closed: none.**
+**Through-holes closed: none.** Re-checked after the review fixes with the same flags run.sh uses
+(`synth_eval --one … --truth-isolation --no-align`, surgery on by default): grille **141** and its
+one-sided control **139**, both 1 component and watertight, p99 0.278 / 0.623 mm — unchanged.
 
 ### The rule, derived from both
 
