@@ -121,6 +121,11 @@ which the re-fit now reaches; the truth gate is 1.5 deg + 5.0 mm, see §5.1).
   shown verdict is Fair; the quality's own flag stays false (the measurement is not the
   placement's).
 
+The synthetic rim test fails on the old code by construction (the API does not exist there); the
+library test's event line is `rim re-fit: slid 2.00 mm, displacement from the truth 2.00 -> 0.03
+mm, fits as well true (before Some(Fair), after Some(Good))`, and the held-pass test reports
+`slid 0.017 mm`.
+
 ## 5. Open problems / judgement calls
 
 1. **Truth vs markers on 3c.** The re-fit is marker- and data-supported (wall IQR 0.585 ->
@@ -178,4 +183,6 @@ passes), the three `align_` scenes, and the real-scan end-to-end run. The app's 
 test (`make_solid_of_the_revo_scans_end_to_end`, S1 as reference) is unchanged: with S1 held as
 the reference its rim cannot slide, and S2/S3 are placed from it with their full-face overlap.
 
-Workspace: `cargo test --release --workspace -j6` — see the final line below.
+Workspace: `cargo test --release --workspace -j6`: **955 passed, 0 failed, 24 ignored**. No
+warnings in `scancraft-align`, `scancraft-synth` or `scancraft` (the examples and the app test
+targets included).

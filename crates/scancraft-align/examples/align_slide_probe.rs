@@ -118,7 +118,7 @@ fn main() {
             before_v.push(if qb.rmse_mm.is_finite() { qb.rmse_mm } else { f32::NAN });
             after_v.push(if qa.rmse_mm.is_finite() { qa.rmse_mm } else { f32::NAN });
         }
-        let mut med = |mut v: Vec<f32>| { v.retain(|x| !x.is_nan()); v.sort_by(f32::total_cmp); if v.is_empty() { 0.0 } else { v[v.len() / 2] } };
+        let med = |mut v: Vec<f32>| { v.retain(|x| !x.is_nan()); v.sort_by(f32::total_cmp); if v.is_empty() { 0.0 } else { v[v.len() / 2] } };
         let (mb, ma) = (med(before_v), med(after_v));
         println!("
 app joint refinement: median pair RMS {mb:.3} -> {ma:.3} mm, any edge worse {worse} -> kept {}", !(ma > mb * 1.01 + 0.005 || worse));
