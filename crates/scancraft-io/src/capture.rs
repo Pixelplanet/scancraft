@@ -170,6 +170,8 @@ pub struct FrameCounts {
     pub skipped_for_newer: u64,
     /// Frames received while paused (shown, not tracked).
     pub paused: u64,
+    /// Frames held back from fusion by the live AI mask (no object locked, object lost, ...).
+    pub ai_held: u64,
     /// Frames given to the tracker.
     pub processed: u64,
     /// Processed frames without usable geometry (also turntable frames used to find the table).
@@ -299,6 +301,7 @@ impl CaptureRecord {
             t.received += f.received;
             t.skipped_for_newer += f.skipped_for_newer;
             t.paused += f.paused;
+            t.ai_held += f.ai_held;
             t.processed += f.processed;
             t.no_geometry += f.no_geometry;
             t.tracking += f.tracking;
@@ -517,12 +520,13 @@ mod tests {
         let dir = temp("rt");
         let mut record = CaptureRecord { format: CAPTURE_FORMAT, raw_main: Some("raw.bin".into()), tracking_log: Some("tracking.csv".into()), calibration: vec!["camparam.yaml".into()], ..Default::default() };
         record.app = AppBuild { name: "ScanCraft".into(), version: "0.2.0".into(), git_commit: "abc".into(), ..Default::default() };
-        record.captures.push(CaptureSegment { started_utc: "2026-11-28 10:00:00".into(), frames: FrameCounts { received: 10, tracking: 7, lost: 1, ..Default::default() }, ..Default::default() });
+        record.captures.push(CaptureSegment { started_utc: "2026-11-28 10:00:00".into(), frames: FrameCounts { received: 10, tracking: 7, lost: 1, ai_held: 3, ..Default::default() }, ..Default::default() });
         record.other.insert("future".into(), serde_json::json!({ "x": 1 }));
         let path = dir.join(capture_path(3));
         write_capture(&path, &record).unwrap();
         assert_eq!(read_capture(&path).unwrap(), record, "unknown fields are kept");
         assert_eq!(record.total_frames().tracking, 7);
+        assert_eq!(record.total_frames().ai_held, 3, "frames the live AI mask held back are counted");
 
         let rows = vec![
             TrackRow { segment: 0, frame: 1, device_ms: 66, state: "no_geometry".into(), rotation: [0.0, 0.0, 0.0, 1.0], ..Default::default() },

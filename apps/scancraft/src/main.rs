@@ -27,6 +27,7 @@ mod dev;
 mod file_picker;
 mod imports;
 mod isolation;
+mod live_ai;
 mod logfile;
 mod model;
 mod plane_cut;

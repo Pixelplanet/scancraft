@@ -1557,7 +1557,7 @@ impl ScanCraftApp {
                 self.show_toast(msg.clone());
                 self.say(Tone::Warning, msg);
             }
-            self.capture_event(format!("{} frames not recorded so far (disk too slow)", dropped));
+            self.capture_event(format!("{} frames not captured so far (disk too slow)", dropped));
             self.recording_dropped_seen = dropped;
         }
     }
@@ -1709,7 +1709,7 @@ impl ScanCraftApp {
                     let (tx, urx) = mpsc::channel(4);
                     self.updates = Some(urx);
                     self.fps.clear();
-                    self.rt.spawn(worker::preview_worker(rx, tx));
+                    self.rt.spawn(worker::preview_worker(rx, tx, Arc::clone(&self.live_ai)));
                     self.say(Tone::Normal, "Live preview");
                 }
                 DeviceEvent::PreviewFailed(e) => {
@@ -3228,8 +3228,29 @@ impl ScanCraftApp {
         }
     }
 
-    pub fn trigger_live_ai_prompt(&mut self, nx: f32, ny: f32) {
-        self.live_ai.set_prompt_normalized(nx, ny);
+    /// A click, exclusion or box on the live colour view.
+    pub fn trigger_live_ai(&mut self, action: crate::live_ai::LiveAction) {
+        self.live_ai.act(action);
+    }
+
+    /// Whether a stream (Live Preview or a capture) is running that the live mask reports on.
+    pub fn live_stream_running(&self) -> bool {
+        self.previewing || matches!(self.capture, Capture::Running | Capture::Paused | Capture::Starting)
+    }
+
+    /// What the live mask asks of the user right now ("Click the object…"), if anything.
+    pub fn live_ai_message(&self) -> Option<String> {
+        if !self.live_stream_running() || !self.live_ai.is_enabled() {
+            return None;
+        }
+        self.live_ai.hud().phase.message()
+    }
+
+    /// Forgets the locked object (Reset mask): nothing is recorded until the next click.
+    pub fn reset_live_ai_mask(&mut self) {
+        self.live_ai.reset();
+        self.live_ai_status = None;
+        self.ai_mask_texture = None;
     }
 
     pub fn ai_segment_blocked(&self) -> Option<&'static str> {
@@ -10162,6 +10183,15 @@ mod tests {
         // Every recorded frame, as offline re-processing does it.
         let all = crate::replay::replay_pass(&folder, 1, crate::replay::ReplayFrames::All).unwrap();
         assert!(all.rows.len() >= rows && all.decoded == all.rows.len());
+        // A pass captured with the live AI mask on is flagged: its mask is not recorded, so the
+        // replay sees the unmasked depth and cannot reproduce the live poses.
+        assert!(r.ai_masked_sessions.is_empty(), "an unmasked capture was flagged");
+        let record_file = folder.join("pass-1/capture.json");
+        let mut record: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&record_file).unwrap()).unwrap();
+        record["captures"][0]["live_ai"] = serde_json::Value::Bool(true);
+        std::fs::write(&record_file, serde_json::to_string(&record).unwrap()).unwrap();
+        let masked = crate::replay::replay_pass(&folder, 1, crate::replay::ReplayFrames::Logged).unwrap();
+        assert_eq!(masked.ai_masked_sessions, vec![0], "a masked session must be named in the replay");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -11996,10 +12026,155 @@ mod tests {
         assert!(text.contains("pick the object to keep with one click"), "and says what the models are for: {text}");
     }
 
+    fn live_ai_texts(app: &mut ScanCraftApp, ctx: &egui::Context) -> String {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(340.0, 900.0));
+        let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+        let out = ctx.run_ui(input, |ui| {
+            ui.set_width(300.0);
+            scancraft_ui::kit::scope(ui, |ui| crate::ui_ai::scan_live_ai_controls(app, ui));
+        });
+        let mut texts = Vec::new();
+        for clipped in &out.shapes {
+            collect_shape_text(&clipped.shape, &mut texts);
+        }
+        texts.join(" | ")
+    }
+
+    #[test]
+    fn the_live_ai_mask_card_is_open_with_the_models_installed_and_offers_reset_and_the_gestures() {
+        let mut app = app();
+        simulator(&mut app, scancraft_driver::mock::MockMotion::default());
+        app.stage = Stage::Scan;
+        app.ai_status = ai_ready();
+        let ctx = egui::Context::default();
+        scancraft_ui::fonts::install(&ctx);
+        // Installed: the section is open without a click and the toggle is there, off.
+        let text = live_ai_texts(&mut app, &ctx);
+        assert!(text.contains("Capture only the locked object"), "the toggle is visible: {text}");
+        assert!(!text.contains("Reset Mask"), "nothing to reset while it is off: {text}");
+        app.settings.live_ai_segment = true;
+        app.sync_live_ai_setting();
+        // On, before a stream runs: what to do first.
+        let text = live_ai_texts(&mut app, &ctx);
+        assert!(text.contains("Reset Mask"), "{text}");
+        assert!(text.contains("Shift or right click = background"), "the gestures are explained: {text}");
+        assert!(text.contains("Start Live Preview, then click the object"), "{text}");
+        // Previewing with nothing locked: the card, the pill and the camera view say the same.
+        app.previewing = true;
+        app.live_ai.publish_for_test(crate::live_ai::LivePhase::NeedsClick);
+        let text = live_ai_texts(&mut app, &ctx);
+        assert!(text.contains("Click the object in the colour view to start"), "{text}");
+        assert_eq!(app.live_ai_message().as_deref(), Some("Click the object in the colour view to start"));
+        app.live_ai.publish_for_test(crate::live_ai::LivePhase::Lost);
+        assert_eq!(app.live_ai_message().as_deref(), Some("Mask lost · click the object again"));
+        app.live_ai.publish_for_test(crate::live_ai::LivePhase::Tracking);
+        assert_eq!(app.live_ai_message(), None);
+        assert!(live_ai_texts(&mut app, &ctx).contains("Locked · capturing the object only"));
+        // Off: no message, whatever the last phase was.
+        app.settings.live_ai_segment = false;
+        app.sync_live_ai_setting();
+        assert_eq!(app.live_ai_message(), None);
+        // Reset mask goes to the worker as a reset, and the camera view drops the old mask.
+        app.settings.live_ai_segment = true;
+        app.sync_live_ai_setting();
+        app.reset_live_ai_mask();
+        assert!(app.ai_mask_texture.is_none() && app.live_ai_status.is_none());
+    }
+
+    #[test]
+    fn a_simulator_capture_with_the_ai_mask_on_records_nothing_until_the_object_is_clicked() {
+        // The whole path: app, simulated scanner with a colour camera, scan worker and its AI
+        // helper (scripted), tracker, pass. Before the click the capture runs and every frame is
+        // held; the pass stays empty and the capture record counts the held frames.
+        let mut app = app();
+        simulator(&mut app, scancraft_driver::mock::MockMotion { period_ms: 40, ..Default::default() });
+        let fake = crate::live_ai::fake::FakeBackend::new([0.3, 0.3, 0.7, 0.7]);
+        app.live_ai = Arc::new(crate::worker::LiveAiState::with_backend(fake));
+        app.settings.live_ai_segment = true;
+        app.sync_live_ai_setting();
+        app.scan_config.color_texture = true;
+        app.start_scan();
+        pump(&mut app, Duration::from_secs(60), "the capture to start", &|a| a.capture == Capture::Running);
+        let id = app.active_pass.unwrap();
+        let held = |a: &ScanCraftApp| capture_of(a, id).lock().unwrap().record.total_frames().ai_held;
+        pump(&mut app, Duration::from_secs(120), "frames to be held", &|a| held(a) >= 5);
+        assert_eq!(logged(&app, id), 0, "a frame was tracked before the first click");
+        assert_eq!(app.passes.iter().find(|p| p.id == id).unwrap().layer.cloud.len(), 0, "points were recorded before the first click");
+        assert_eq!(app.live_ai_message().as_deref(), Some("Click the object in the colour view to start"));
+        // The click in the colour view: from here on frames are tracked and fused.
+        app.trigger_live_ai(crate::live_ai::LiveAction::Include { nx: 0.5, ny: 0.5 });
+        pump(&mut app, Duration::from_secs(120), "frames to be tracked", &|a| logged(a, id) >= 4);
+        app.stop_scan();
+        pump(&mut app, Duration::from_secs(60), "the capture to stop", &|a| a.capture == Capture::Idle);
+        settle_capture(&mut app, id);
+        let counts = capture_of(&app, id).lock().unwrap().record.total_frames();
+        assert!(counts.ai_held >= 5 && counts.processed >= 4, "{counts:?}");
+        assert!(app.passes.iter().find(|p| p.id == id).unwrap().layer.cloud.len() > 0, "the locked object is recorded");
+    }
+
     /// The real download start without the network: it takes the job slot exactly as
     /// `download_ai_pack` does, so the plumbing around it is what the test checks.
     fn stub_ai_download(app: &mut ScanCraftApp) {
         app.spawn_job(crate::ai_pack::DOWNLOAD_JOB_LABEL, || JobResult::Failed("test download".into()));
+    }
+
+    /// Draws the live AI card and clicks the widget with this accessibility label.
+    fn click_live_ai_label(app: &mut ScanCraftApp, label: &str) {
+        let ctx = egui::Context::default();
+        scancraft_ui::fonts::install(&ctx);
+        ctx.enable_accesskit();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(340.0, 900.0));
+        let run = |app: &mut ScanCraftApp, events: Vec<egui::Event>| {
+            let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+            ctx.run_ui(input, |ui| {
+                ui.set_width(300.0);
+                scancraft_ui::kit::scope(ui, |ui| crate::ui_ai::scan_live_ai_controls(app, ui));
+            })
+        };
+        let out = run(app, vec![]);
+        let update = out.platform_output.accesskit_update.expect("AccessKit is on");
+        let bounds = update
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some(label))
+            .and_then(|(_, n)| n.bounds())
+            .unwrap_or_else(|| panic!("no {label:?}: {:?}", update.nodes.iter().filter_map(|(_, n)| n.label()).collect::<Vec<_>>()));
+        let at = egui::pos2(((bounds.x0 + bounds.x1) / 2.0) as f32, ((bounds.y0 + bounds.y1) / 2.0) as f32);
+        let button = |pressed: bool| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        run(app, vec![egui::Event::PointerMoved(at), button(true)]);
+        run(app, vec![button(false)]);
+        run(app, vec![]);
+    }
+
+    #[test]
+    fn a_live_ai_mask_left_on_can_always_be_turned_off() {
+        // The mask holds every frame while it cannot run, so a card that hides its switch
+        // (models removed, no colour scanner) would trap the user with empty passes.
+        let ctx = egui::Context::default();
+        scancraft_ui::fonts::install(&ctx);
+        // Models removed while the mask is on.
+        let mut app = app();
+        app.stage = Stage::Scan;
+        app.settings.live_ai_segment = true;
+        app.sync_live_ai_setting();
+        app.ai_status = ai_not_installed();
+        let text = live_ai_texts(&mut app, &ctx);
+        assert!(text.contains("nothing is captured until the models are installed"), "{text}");
+        click_live_ai_label(&mut app, "Turn Off Live AI Mask");
+        assert!(!app.settings.live_ai_segment && !app.live_ai.is_enabled(), "the button did not turn the mask off");
+        assert!(!live_ai_texts(&mut app, &ctx).contains("Turn Off Live AI Mask"));
+        // Models there, no colour scanner connected: the checkbox stays usable while it is on.
+        app.ai_status = ai_ready();
+        app.settings.live_ai_segment = true;
+        app.sync_live_ai_setting();
+        assert!(app.connection.is_none());
+        let text = live_ai_texts(&mut app, &ctx);
+        assert!(text.contains("nothing is captured. Untick the box"), "{text}");
+        click_live_ai_label(&mut app, "Capture only the locked object");
+        assert!(!app.settings.live_ai_segment && !app.live_ai.is_enabled(), "the checkbox could not be switched off");
+        // Off and no colour scanner: the box is disabled again, with its reason.
+        let text = live_ai_texts(&mut app, &ctx);
+        assert!(!text.contains("Untick the box"), "{text}");
     }
 
     fn ai_ready() -> crate::ai_pack::AiPackStatus {

@@ -2,16 +2,15 @@
 //! pose and world-space points; and turn preview frames into previews and a distance reading.
 
 use eframe::egui::ColorImage;
-use scancraft_core::{ColorCamera, DepthMap, PreviewFrame, RgbImage, SensorFrame};
-use scancraft_segment::{Mask2D, PostprocessConfig};
+use scancraft_core::{DepthMap, PreviewFrame, RgbImage, SensorFrame};
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use scancraft_slam::{Tracker, TrackerConfig};
 use tokio::sync::mpsc;
 
-use crate::ai_pack::SharedAiEngine;
-use crate::ai_segment::build_overlay_image;
+pub use crate::live_ai::LiveAiState;
+use crate::live_ai::{Gate, LiveAiRunner};
 use crate::model::{DeviceEvent, FrameRates, KeyframeInfo, ScanUpdate, SharedTracker, WorkerEndReason};
 
 /// The scan workers the app started, by pass. A Stop ends the capture from the event loop while
@@ -128,138 +127,6 @@ impl Drop for WorkerEnded {
             }
         }
     }
-}
-
-/// Shared control state for optional non-blocking live SAM 2.1 segmentation during capture.
-pub struct LiveAiState {
-    pub enabled: AtomicBool,
-    pub engine: Arc<SharedAiEngine>,
-    pending_prompt: Mutex<Option<(f32, f32)>>,
-    reset_requested: AtomicBool,
-}
-
-impl LiveAiState {
-    pub fn new(engine: Arc<SharedAiEngine>) -> Self {
-        Self {
-            enabled: AtomicBool::new(false),
-            engine,
-            pending_prompt: Mutex::new(None),
-            reset_requested: AtomicBool::new(false),
-        }
-    }
-
-    pub fn set_enabled(&self, on: bool) {
-        let prev = self.enabled.swap(on, Ordering::SeqCst);
-        if !on || !prev {
-            self.reset();
-        }
-    }
-
-    pub fn set_prompt_normalized(&self, nx: f32, ny: f32) {
-        if let Ok(mut g) = self.pending_prompt.lock() {
-            *g = Some((nx.clamp(0.0, 1.0), ny.clamp(0.0, 1.0)));
-        }
-    }
-
-    pub fn reset(&self) {
-        self.reset_requested.store(true, Ordering::SeqCst);
-        if let Ok(mut g) = self.pending_prompt.lock() {
-            *g = None;
-        }
-    }
-}
-
-struct LiveAiJobInput {
-    frame_index: u64,
-    rgb: RgbImage,
-    prompt_norm: Option<(f32, f32)>,
-    reset: bool,
-}
-
-struct LiveAiJobOutput {
-    mask: Mask2D,
-    tracking: bool,
-    iou: f32,
-    provider: String,
-    overlay: ColorImage,
-}
-
-fn spawn_live_ai_helper(
-    engine: Arc<SharedAiEngine>,
-) -> (std::sync::mpsc::SyncSender<LiveAiJobInput>, std::sync::mpsc::Receiver<LiveAiJobOutput>) {
-    let (in_tx, in_rx) = std::sync::mpsc::sync_channel::<LiveAiJobInput>(1);
-    let (out_tx, out_rx) = std::sync::mpsc::sync_channel::<LiveAiJobOutput>(1);
-    std::thread::spawn(move || {
-        let mut active = false;
-        while let Ok(job) = in_rx.recv() {
-            if job.reset {
-                active = false;
-                let _ = engine.with_live_segmenter(|seg, _| {
-                    seg.reset();
-                    Ok(())
-                });
-            }
-            if job.prompt_norm.is_none() && !active {
-                continue;
-            }
-            let res = engine.with_live_segmenter(|seg, provider| {
-                let fm = if let Some((nx, ny)) = job.prompt_norm {
-                    seg.reset();
-                    active = true;
-                    let prompt = scancraft_segment::FramePrompt::default().with_point(
-                        nx * (job.rgb.width.saturating_sub(1) as f32),
-                        ny * (job.rgb.height.saturating_sub(1) as f32),
-                        true,
-                    );
-                    seg.add_prompt(job.frame_index, &job.rgb, &prompt)
-                        .map_err(|e| format!("Live AI prompt: {e}"))?
-                } else {
-                    seg.propagate(job.frame_index, &job.rgb)
-                        .map_err(|e| format!("Live AI propagate: {e}"))?
-                };
-                let overlay = build_overlay_image(&job.rgb, &fm.mask, &[]);
-                Ok(LiveAiJobOutput {
-                    tracking: !fm.status.is_lost(),
-                    iou: fm.iou_score,
-                    provider: provider.to_string(),
-                    mask: fm.mask,
-                    overlay,
-                })
-            });
-            if let Ok(out) = res {
-                let _ = out_tx.try_send(out);
-            }
-        }
-    });
-    (in_tx, out_rx)
-}
-
-fn mask_depth_map(depth: &DepthMap, cam: &ColorCamera, mask: &Mask2D) -> DepthMap {
-    let Some(k) = depth.intrinsics else {
-        return depth.clone();
-    };
-    let mut masked = depth.data.clone();
-    for y in 0..depth.height {
-        for x in 0..depth.width {
-            let idx = (y * depth.width + x) as usize;
-            let raw = masked[idx];
-            if raw == 0 {
-                continue;
-            }
-            let z = raw as f32 * depth.scale_mm;
-            let optical = glam::Vec3::new((x as f32 - k.cx) * z / k.fx, (y as f32 - k.cy) * z / k.fy, z);
-            let c_pt = cam.depth_optical_to_color(optical);
-            let keep = cam.project_color(c_pt).is_some_and(|px| {
-                let mx = (px.x.round() as i32).clamp(0, mask.width as i32 - 1) as u32;
-                let my = (px.y.round() as i32).clamp(0, mask.height as i32 - 1) as u32;
-                mask.is_foreground(mx, my)
-            });
-            if !keep {
-                masked[idx] = 0;
-            }
-        }
-    }
-    DepthMap::new(depth.width, depth.height, depth.scale_mm, masked).with_intrinsics(k)
 }
 
 /// Events per second over a sliding window.
@@ -425,9 +292,7 @@ pub async fn scan_worker(
             return WorkerEndReason::Failed;
         }
     };
-    let (ai_in, ai_out) = spawn_live_ai_helper(Arc::clone(&live_ai.engine));
-    let mut latest_ai: Option<LiveAiJobOutput> = None;
-    let min_iou = PostprocessConfig::default().min_iou;
+    let mut ai = LiveAiRunner::new(Arc::clone(&live_ai));
 
     // Points and keyframes are handed over once; an update the interface could not take yet
     // carries them into the next one.
@@ -457,31 +322,24 @@ pub async fn scan_worker(
         });
         processed.tick(std::time::Instant::now());
 
-        while let Ok(res) = ai_out.try_recv() {
-            latest_ai = Some(res);
-        }
-        if !live_ai.enabled.load(Ordering::Relaxed) {
-            latest_ai = None;
-        } else if let Some(c) = frame.color.as_ref() {
-            let prompt_norm = live_ai.pending_prompt.lock().ok().and_then(|mut g| g.take());
-            let reset = live_ai.reset_requested.swap(false, Ordering::Relaxed);
-            if reset {
-                latest_ai = None;
+        // Live AI mask: while it is on, a frame is fused only when its depth could be cut to the
+        // locked object. Before the first click, while the object is lost, or when the AI cannot
+        // run, the frame is held: previewed, not processed, nothing fused (`live_ai.rs`).
+        let mut hold_for_ai = false;
+        let mut track_only = false;
+        if live_ai.is_enabled() {
+            ai.step(frame.frame_index, frame.color.as_ref().map(|c| &c.image));
+            match ai.gate(frame.depth.as_ref(), frame.color.as_ref(), frame.frame_index, pipeline.depth.name() == "on-device depth") {
+                Gate::Masked(depth) => frame.depth = Some(depth),
+                Gate::TrackOnly(depth) => {
+                    frame.depth = Some(depth);
+                    hold_for_ai = true;
+                    track_only = true;
+                }
+                Gate::Hold => hold_for_ai = true,
             }
-            let _ = ai_in.try_send(LiveAiJobInput {
-                frame_index: frame.frame_index,
-                rgb: c.image.clone(),
-                prompt_norm,
-                reset,
-            });
-        }
-
-        if let (Some(ai), Some(cam), Some(depth)) = (
-            latest_ai.as_ref().filter(|a| a.tracking && a.iou >= min_iou),
-            frame.color.as_ref().and_then(|c| c.camera.as_ref()),
-            frame.depth.as_ref(),
-        ) {
-            frame.depth = Some(mask_depth_map(depth, cam, &ai.mask));
+        } else {
+            ai.step(frame.frame_index, None);
         }
 
         let (depth_image, distance) = match frame.depth.as_ref() {
@@ -493,9 +351,9 @@ pub async fn scan_worker(
         };
         let ir_image = frame.ir.as_ref().and_then(|ir| ir_preview(&ir.left, 320));
         let color_image = frame.color.as_ref().and_then(|c| rgb_preview(&c.image, 320));
-        let (ai_mask_overlay, ai_status) = match latest_ai.as_ref() {
-            Some(ai) => (Some(ai.overlay.clone()), Some((ai.iou, ai.provider.clone()))),
-            None => (None, None),
+        let (ai_mask_overlay, ai_status) = match ai.latest() {
+            Some(m) if live_ai.is_enabled() => (Some(m.overlay.clone()), Some((m.iou, m.provider.clone()))),
+            _ => (None, None),
         };
 
         // The tracker fuses only frames it could align and hands back just the newly seen
@@ -505,7 +363,21 @@ pub async fn scan_worker(
         let mut keyframe = None;
         let mut seed = None;
         let mut overlay = None;
-        if !paused.load(Ordering::Relaxed) {
+        if !paused.load(Ordering::Relaxed) && track_only {
+            // The mask is not trusted for this frame: follow the scanner's motion, fuse nothing.
+            let Ok(mut tracker) = tracker.lock() else { break WorkerEndReason::Failed };
+            // A frame the tracker could not use at all (no model, an empty mask) is no update.
+            tracking = pipeline.track_only(&frame, &mut tracker).filter(|s| s.state == scancraft_slam::TrackingState::Lost || s.inliers > 0);
+            if tracking.is_some() {
+                seed = Some(tracker.seed_state()).filter(|s| *s != scancraft_slam::SeedState::None);
+            }
+            drop(tracker);
+            if let Some((c, seg)) = capture.as_ref() {
+                if let Some(s) = c.lock().ok().as_mut().and_then(|l| l.record.captures.get_mut(*seg)) {
+                    s.frames.ai_held += 1;
+                }
+            }
+        } else if !paused.load(Ordering::Relaxed) && !hold_for_ai {
             let Ok(mut tracker) = tracker.lock() else { break WorkerEndReason::Failed };
             let t0 = std::time::Instant::now();
             let status = pipeline.process(&frame, &mut tracker);
@@ -541,7 +413,11 @@ pub async fn scan_worker(
             carried_rgb_keyframes.extend(pipeline.take_new_rgb_keyframes());
         } else if let Some((c, seg)) = capture.as_ref() {
             if let Some(s) = c.lock().ok().as_mut().and_then(|l| l.record.captures.get_mut(*seg)) {
-                s.frames.paused += 1;
+                if paused.load(Ordering::Relaxed) {
+                    s.frames.paused += 1;
+                } else {
+                    s.frames.ai_held += 1;
+                }
             }
         }
         let now = std::time::Instant::now();
@@ -636,11 +512,23 @@ fn log_frame(
 }
 
 /// Process preview frames (aiming before a scan).
-pub async fn preview_worker(mut frames: mpsc::Receiver<PreviewFrame>, ui: mpsc::Sender<ScanUpdate>) {
+///
+/// With the live AI mask on, the colour view takes the clicks here too: the object is locked
+/// before the capture starts, and the capture continues from that lock.
+pub async fn preview_worker(mut frames: mpsc::Receiver<PreviewFrame>, ui: mpsc::Sender<ScanUpdate>, live_ai: Arc<LiveAiState>) {
+    let mut ai = LiveAiRunner::new(Arc::clone(&live_ai));
     while let Some(mut frame) = frames.recv().await {
         while let Ok(newer) = frames.try_recv() {
             frame = newer;
         }
+        ai.step(frame.frame_index, frame.rgb_image.as_ref().filter(|_| live_ai.is_enabled()));
+        if live_ai.is_enabled() {
+            ai.publish_preview(frame.frame_index);
+        }
+        let (ai_mask_overlay, ai_status) = match ai.latest() {
+            Some(m) if live_ai.is_enabled() => (Some(m.overlay.clone()), Some((m.iou, m.provider.clone()))),
+            _ => (None, None),
+        };
         let ir_image = frame.ir_image.as_ref().or(frame.rgb_image.as_ref()).and_then(|img| ir_preview(img, 320));
         let color_image = frame.rgb_image.as_ref().and_then(|img| rgb_preview(img, 320));
         let update = ScanUpdate {
@@ -652,8 +540,8 @@ pub async fn preview_worker(mut frames: mpsc::Receiver<PreviewFrame>, ui: mpsc::
             new_points: Vec::new(),
             keyframes: Vec::new(),
             rgb_keyframes: Vec::new(),
-            ai_mask_overlay: None,
-            ai_status: None,
+            ai_mask_overlay,
+            ai_status,
             seed: None,
             overlay: None,
             rates: None,
@@ -691,6 +579,384 @@ mod tests {
             }
             _ => panic!("the wrong event"),
         }
+    }
+
+    // ---------------------------------------------------------------- live AI mask gating
+    //
+    // The scripted segmenter (`live_ai::fake`) stands in for SAM 2.1; the frames are the
+    // simulator's multi-object desk scene with its calibrated colour camera. Lockstep mode
+    // segments each frame before it is processed, so every frame's fate is deterministic.
+
+    use crate::live_ai::fake::{BrokenBackend, FakeBackend, Verdict};
+    use crate::live_ai::{LiveAction, LiveBackend, LivePhase};
+    use scancraft_segment::Mask2D;
+    use scancraft_driver::mock::{MockDevice, MockMotion};
+
+    /// The object the fake locks onto, as fractions of the colour image.
+    const OBJECT: [f32; 4] = [0.3, 0.3, 0.7, 0.7];
+
+    struct Harness {
+        rt: tokio::runtime::Runtime,
+        frames: mpsc::Sender<SensorFrame>,
+        updates: mpsc::Receiver<ScanUpdate>,
+        live: Arc<LiveAiState>,
+        tracker: SharedTracker,
+        config: scancraft_driver::ScanConfig,
+        motion: MockMotion,
+        next: u64,
+    }
+
+    fn worker_config() -> WorkerConfig {
+        WorkerConfig { min_mm: 150.0, max_mm: 420.0, point_pitch_mm: 1.0, imu_to_sensor: None }
+    }
+
+    impl Harness {
+        fn new(backend: Arc<dyn LiveBackend>, enabled: bool) -> Self {
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            let live = Arc::new(LiveAiState::with_backend(backend));
+            live.set_lockstep(true);
+            live.set_enabled(enabled);
+            let config = scancraft_driver::ScanConfig { color_texture: true, ..Default::default() };
+            let tracker = new_tracker(&worker_config());
+            let (frames, rx) = mpsc::channel(4);
+            let (tx, updates) = mpsc::channel(64);
+            rt.spawn(scan_worker(rx, tx, worker_config(), config.clone(), tracker.clone(), Arc::new(AtomicBool::new(false)), live.clone(), None));
+            Self { rt, frames, updates, live, tracker, config, motion: MockMotion::default(), next: 1 }
+        }
+
+        /// Sends the next simulator frame and waits for its update.
+        fn feed(&mut self) -> ScanUpdate {
+            let frame = MockDevice::scan_frame(&self.config, &self.motion, self.next);
+            self.next += 1;
+            self.rt.block_on(async {
+                self.frames.send(frame).await.unwrap();
+                tokio::time::timeout(std::time::Duration::from_secs(60), self.updates.recv()).await.expect("the worker answers").expect("the worker lives")
+            })
+        }
+
+        fn fused(&self) -> usize {
+            self.tracker.lock().unwrap().fused_points().len()
+        }
+    }
+
+    /// Whether a world point of this frame lies inside `OBJECT` of its colour image (with a few
+    /// pixels of slack for the voxel grid).
+    fn inside_object(p: &scancraft_core::Point3D, pose: &scancraft_core::Transform, cam: &scancraft_core::ColorCamera) -> bool {
+        let sensor = pose.to_mat4().inverse().transform_point3(glam::Vec3::from(p.position));
+        let Some(px) = cam.project_color(cam.sensor_to_color(sensor)) else { return false };
+        let (w, h) = (cam.width as f32, cam.height as f32);
+        let slack = 4.0;
+        px.x >= OBJECT[0] * w - slack && px.x <= OBJECT[2] * w + slack && px.y >= OBJECT[1] * h - slack && px.y <= OBJECT[3] * h + slack
+    }
+
+    fn click(h: &Harness) {
+        h.live.act(LiveAction::Include { nx: 0.5, ny: 0.5 });
+    }
+
+    #[test]
+    fn nothing_is_fused_before_the_first_click_and_only_the_object_afterwards() {
+        let backend = FakeBackend::new(OBJECT);
+        let mut h = Harness::new(backend, true);
+        // Before the click: frames are previewed, nothing reaches the tracker.
+        for _ in 0..3 {
+            let u = h.feed();
+            assert!(u.tracking.is_none(), "an unmasked frame was processed");
+            assert!(u.new_points.is_empty(), "points were fused before the object was locked");
+            assert!(u.color_image.is_some() && u.depth_image.is_some(), "the preview keeps going");
+        }
+        assert_eq!(h.fused(), 0);
+        assert_eq!(h.live.hud().phase, LivePhase::NeedsClick);
+        assert_eq!(h.live.hud().held_frames, 3);
+        // The click: this very frame is cut to the object and fused. It is the first one the
+        // tracker sees, so the world is its sensor frame, and the points of the model can be
+        // checked against its colour image. (The tracker hands a frame's new points over with
+        // the next update, so the model itself is read.)
+        click(&h);
+        let u = h.feed();
+        let status = u.tracking.expect("the locked frame is processed");
+        assert!(status.current_pose.translation.length() < 1e-3, "the first processed frame is the world frame");
+        let frame = MockDevice::scan_frame(&h.config, &h.motion, h.next - 1);
+        let cam = frame.color.unwrap().camera.unwrap();
+        let model = h.tracker.lock().unwrap().fused_points();
+        assert!(!model.is_empty(), "the object is fused once locked");
+        let outside = model.iter().filter(|p| !inside_object(p, &status.current_pose, &cam)).count();
+        assert_eq!(outside, 0, "{outside} of {} fused points lie outside the object", model.len());
+        assert_eq!(h.live.hud().phase, LivePhase::Tracking);
+        // Later frames keep fusing the object only.
+        for _ in 0..3 {
+            let u = h.feed();
+            assert!(u.tracking.is_some());
+        }
+        assert!(h.fused() > 0);
+    }
+
+    #[test]
+    fn without_the_ai_mask_the_same_frame_fuses_background_too() {
+        // The control of the test above: it can only fail if the mask is what keeps the
+        // background out.
+        let mut h = Harness::new(FakeBackend::new(OBJECT), false);
+        let u = h.feed();
+        let status = u.tracking.expect("processed");
+        let frame = MockDevice::scan_frame(&h.config, &h.motion, 1);
+        let cam = frame.color.unwrap().camera.unwrap();
+        let model = h.tracker.lock().unwrap().fused_points();
+        let outside = model.iter().filter(|p| !inside_object(p, &status.current_pose, &cam)).count();
+        assert!(outside > model.len() / 4, "only {outside} of {} points are background", model.len());
+    }
+
+    #[test]
+    fn a_lost_object_holds_fusion_until_it_is_clicked_again() {
+        let backend = FakeBackend::new(OBJECT);
+        // After the lock: frames 1-2 follow, 3-4 lose the object, 5 follows with a bad IoU.
+        {
+            let mut s = backend.script.lock().unwrap();
+            s.verdicts = vec![(3, Verdict::Lost), (4, Verdict::Lost), (5, Verdict::Track(0.2))];
+        }
+        let mut h = Harness::new(backend.clone(), true);
+        click(&h);
+        assert!(h.feed().tracking.is_some(), "the lock frame is fused");
+        for n in 1..=2 {
+            let u = h.feed();
+            assert!(u.tracking.is_some(), "tracked frame {n} is fused");
+        }
+        let fused_before = h.fused();
+        let keyframes_before = h.tracker.lock().unwrap().keyframes().len();
+        assert!(fused_before > 0);
+        for n in 3..=5 {
+            let u = h.feed();
+            assert!(u.new_points.is_empty(), "frame {n}: points were fused while the mask was lost");
+            assert!(u.depth_image.is_some(), "the preview keeps going while held");
+        }
+        assert_eq!(h.fused(), fused_before, "the model changed while the mask was lost");
+        assert_eq!(h.tracker.lock().unwrap().keyframes().len(), keyframes_before, "a held frame became a keyframe");
+        assert_eq!(h.live.hud().phase, LivePhase::Lost);
+        assert_eq!(LivePhase::Lost.message().as_deref(), Some("Mask lost · click the object again"));
+        assert_eq!(h.live.hud().held_frames, 3);
+        // Even though the AI would follow again at frame 6, the next frames stay what the AI
+        // says: tracked again with a good IoU resumes fusion by itself ...
+        let u = h.feed();
+        assert!(u.tracking.is_some(), "the AI found the object again: fusion resumes");
+        // ... and a click re-locks after a loss.
+        backend.script.lock().unwrap().verdicts = vec![(1, Verdict::Lost), (2, Verdict::Lost)];
+        click(&h);
+        assert!(h.feed().tracking.is_some(), "re-prompting resumes at once");
+        let fused_then = h.fused();
+        let (a, b) = (h.feed(), h.feed());
+        assert!(a.new_points.is_empty() && b.new_points.is_empty(), "lost again: nothing is fused");
+        assert_eq!(h.fused(), fused_then);
+        click(&h);
+        let u = h.feed();
+        assert!(u.tracking.is_some(), "the new click locks the object again");
+        assert_eq!(h.live.hud().phase, LivePhase::Tracking);
+    }
+
+    #[test]
+    fn held_frames_still_move_the_tracker_so_the_pose_chain_survives_a_doubtful_mask() {
+        // The mask is doubtful (IoU 0.2) for frames 3-5 while the scanner keeps moving: nothing
+        // is fused, but the tracker follows, so the next good frame continues from where the
+        // scanner is instead of having to be found again.
+        let backend = FakeBackend::new(OBJECT);
+        backend.script.lock().unwrap().verdicts = vec![(3, Verdict::Track(0.2)), (4, Verdict::Track(0.2)), (5, Verdict::Track(0.2))];
+        let mut h = Harness::new(backend, true);
+        // The simulator's scanner moves quickly: an unfollowed gap of three frames is a jump.
+        h.motion.orbit_step_rad *= 4.0;
+        click(&h);
+        let mut poses = Vec::new();
+        let mut states = Vec::new();
+        let mut fused = Vec::new();
+        for _ in 0..9 {
+            let u = h.feed();
+            let status = u.tracking.expect("every frame reaches the tracker, fused or only followed");
+            poses.push(status.current_pose.translation);
+            states.push(status.state);
+            fused.push(h.fused());
+        }
+        let step = |a: usize, b: usize| (poses[b] - poses[a]).length();
+        // The hold: pose moves on every held frame, the model does not grow.
+        for n in 4..=6 {
+            assert!(step(n - 1, n) > 0.1, "the tracker did not follow held frame {n}: {poses:?}");
+        }
+        assert_eq!(fused[3], fused[5], "points were fused while the mask was doubtful");
+        // After it: no re-location, no jump larger than the hold-time steps.
+        let biggest_before = (1..=3).map(|n| step(n - 1, n)).fold(0.0f32, f32::max);
+        for n in 7..9 {
+            assert!(states[n] != scancraft_slam::TrackingState::Lost, "tracking lost after the hold: {states:?}");
+            assert!(step(n - 1, n) < biggest_before * 3.0 + 1.0, "the pose jumped after the hold: {poses:?}");
+        }
+        assert!(fused[8] >= fused[5], "fusion resumes");
+    }
+
+    #[test]
+    fn reset_mask_stops_fusion_until_the_next_click() {
+        let mut h = Harness::new(FakeBackend::new(OBJECT), true);
+        click(&h);
+        assert!(h.feed().tracking.is_some());
+        assert!(h.feed().tracking.is_some());
+        h.live.reset();
+        for _ in 0..2 {
+            let u = h.feed();
+            assert!(u.tracking.is_none() && u.new_points.is_empty(), "fused after Reset mask");
+        }
+        assert_eq!(h.live.hud().phase, LivePhase::NeedsClick);
+        click(&h);
+        assert!(h.feed().tracking.is_some(), "a click locks the object again");
+    }
+
+    #[test]
+    fn a_background_click_is_not_a_lock_and_exclusions_refine_the_locked_object() {
+        let backend = FakeBackend::new(OBJECT);
+        let mut h = Harness::new(backend.clone(), true);
+        // A click outside the object: SAM finds nothing there, nothing is recorded.
+        h.live.act(LiveAction::Include { nx: 0.05, ny: 0.05 });
+        let u = h.feed();
+        assert!(u.tracking.is_none() && u.new_points.is_empty());
+        assert_eq!(h.live.hud().phase, LivePhase::Lost);
+        // An exclusion with nothing locked is ignored (and says so by staying held).
+        h.live.act(LiveAction::Exclude { nx: 0.6, ny: 0.5 });
+        assert!(h.feed().tracking.is_none());
+        click(&h);
+        assert!(h.feed().tracking.is_some());
+        // Exclude the right half: a correction prompt with the negative point and the object's
+        // middle as the positive anchor, no reset; the mask shrinks.
+        let resets = backend.script.lock().unwrap().resets;
+        h.live.act(LiveAction::Exclude { nx: 0.65, ny: 0.5 });
+        assert!(h.feed().tracking.is_some());
+        let s = backend.script.lock().unwrap();
+        assert_eq!(s.resets, resets, "an exclusion must not forget the object");
+        let p = s.prompts.last().unwrap();
+        assert!(p.points.iter().any(|q| !q.positive), "{p:?}");
+        assert!(p.points.iter().any(|q| q.positive), "the anchor keeps the object: {p:?}");
+        assert!(s.object[2] < OBJECT[2] - 0.05, "the excluded half is cut away: {:?}", s.object);
+    }
+
+    #[test]
+    fn a_box_locks_the_object_inside_it() {
+        let mut h = Harness::new(FakeBackend::new(OBJECT), true);
+        h.live.act(LiveAction::Box { nx0: 0.25, ny0: 0.25, nx1: 0.75, ny1: 0.75 });
+        assert!(h.feed().tracking.is_some());
+        assert_eq!(h.live.hud().phase, LivePhase::Tracking);
+    }
+
+    #[test]
+    fn an_ai_that_cannot_run_holds_every_frame_and_says_why() {
+        let mut h = Harness::new(Arc::new(BrokenBackend), true);
+        click(&h);
+        for _ in 0..3 {
+            let u = h.feed();
+            assert!(u.tracking.is_none() && u.new_points.is_empty(), "fused while the AI is unavailable");
+        }
+        match h.live.hud().phase {
+            LivePhase::Unavailable(e) => assert!(e.contains("No verified SAM 2.1"), "{e}"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(h.fused(), 0);
+    }
+
+    #[test]
+    fn a_stale_mask_and_a_depth_without_calibration_are_held_not_passed_on() {
+        use crate::live_ai::{mask_depth_map, MAX_MASK_LAG_FRAMES};
+        let frame = MockDevice::scan_frame(&scancraft_driver::ScanConfig { color_texture: true, ..Default::default() }, &MockMotion::default(), 1);
+        let cam = frame.color.as_ref().unwrap().camera.clone().unwrap();
+        let mask = Mask2D { width: 640, height: 512, data: vec![255; 640 * 512] };
+        let depth = frame.depth.clone().unwrap();
+        assert!(mask_depth_map(&depth, &cam, &mask).is_some());
+        let mut bare = depth.clone();
+        bare.intrinsics = None;
+        assert!(mask_depth_map(&bare, &cam, &mask).is_none(), "an uncalibrated depth cannot be cut, so it must not pass");
+        // Pixels outside the colour image have no mask to judge them.
+        let small = Mask2D { width: 64, height: 51, data: vec![255; 64 * 51] };
+        let cut = mask_depth_map(&depth, &cam, &small).unwrap();
+        let count = |d: &DepthMap| d.data.iter().filter(|v| **v != 0).count();
+        assert!(count(&cut) < count(&depth));
+        assert!(MAX_MASK_LAG_FRAMES > 1);
+    }
+
+    #[test]
+    fn the_lock_made_in_live_preview_carries_into_the_capture() {
+        let backend = FakeBackend::new(OBJECT);
+        let live = Arc::new(LiveAiState::with_backend(backend));
+        live.set_lockstep(true);
+        live.set_enabled(true);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        // Live Preview: the click locks, the preview shows the mask.
+        let (ptx, prx) = mpsc::channel(4);
+        let (utx, mut urx) = mpsc::channel(16);
+        rt.spawn(preview_worker(prx, utx, live.clone()));
+        let cfg = scancraft_driver::ScanConfig { color_texture: true, ..Default::default() };
+        let motion = MockMotion::default();
+        let preview = |i: u64| {
+            let f = MockDevice::scan_frame(&cfg, &motion, i);
+            PreviewFrame { frame_index: i, timestamp_ms: f.timestamp_ms, ir_image: f.ir.map(|ir| ir.left), rgb_image: f.color.map(|c| c.image), average_distance_mm: None, imu: None }
+        };
+        rt.block_on(async {
+            ptx.send(preview(1)).await.unwrap();
+            let u = urx.recv().await.unwrap();
+            assert!(u.ai_mask_overlay.is_none(), "no object yet, no mask drawn");
+        });
+        assert_eq!(live.hud().phase, LivePhase::NeedsClick);
+        live.act(LiveAction::Include { nx: 0.5, ny: 0.5 });
+        rt.block_on(async {
+            ptx.send(preview(2)).await.unwrap();
+            let u = urx.recv().await.unwrap();
+            assert!(u.ai_mask_overlay.is_some(), "the locked mask is drawn in the preview");
+            assert!(u.new_points.is_empty() && u.tracking.is_none(), "a preview never fuses");
+        });
+        assert_eq!(live.hud().phase, LivePhase::Tracking);
+        drop(ptx);
+        // Capture: no new click, the first frame already follows the lock.
+        let tracker = new_tracker(&worker_config());
+        let (ftx, frx) = mpsc::channel(4);
+        let (utx, mut urx) = mpsc::channel(16);
+        rt.spawn(scan_worker(frx, utx, worker_config(), cfg.clone(), tracker.clone(), Arc::new(AtomicBool::new(false)), live.clone(), None));
+        let u = rt.block_on(async {
+            ftx.send(MockDevice::scan_frame(&cfg, &motion, 1)).await.unwrap();
+            urx.recv().await.unwrap()
+        });
+        assert!(u.tracking.is_some(), "the capture continues the preview's lock");
+        assert!(!tracker.lock().unwrap().fused_points().is_empty());
+    }
+
+    #[test]
+    fn turning_the_mask_off_records_everything_again() {
+        let mut h = Harness::new(FakeBackend::new(OBJECT), true);
+        assert!(h.feed().tracking.is_none());
+        h.live.set_enabled(false);
+        assert!(h.feed().tracking.is_some(), "with the mask off the frame is fused as before");
+        assert_eq!(h.live.hud().phase, LivePhase::Off);
+    }
+
+    #[test]
+    fn the_async_helper_never_blocks_the_worker_and_locks_within_a_few_frames() {
+        // Production mode: the AI runs beside the worker, answers arrive a frame or two late.
+        let backend = FakeBackend::new(OBJECT);
+        let live = Arc::new(LiveAiState::with_backend(backend));
+        live.set_enabled(true);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let cfg = scancraft_driver::ScanConfig { color_texture: true, ..Default::default() };
+        let tracker = new_tracker(&worker_config());
+        let (ftx, frx) = mpsc::channel(4);
+        let (utx, mut urx) = mpsc::channel(64);
+        rt.spawn(scan_worker(frx, utx, worker_config(), cfg.clone(), tracker.clone(), Arc::new(AtomicBool::new(false)), live.clone(), None));
+        let motion = MockMotion::default();
+        live.act(LiveAction::Include { nx: 0.5, ny: 0.5 });
+        let mut first_fused = None;
+        for i in 1..=30u64 {
+            let u = rt.block_on(async {
+                ftx.send(MockDevice::scan_frame(&cfg, &motion, i)).await.unwrap();
+                urx.recv().await.unwrap()
+            });
+            if u.tracking.is_some() && first_fused.is_none() {
+                first_fused = Some(i);
+            }
+            if first_fused.is_none() {
+                assert!(u.new_points.is_empty());
+            }
+            if first_fused.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+        assert!(first_fused.is_some(), "the lock never arrived");
     }
 
     #[test]

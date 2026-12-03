@@ -345,6 +345,9 @@ pub struct Tracker {
     /// Model of earlier passes this pass registers into (see [`seed_model`](Self::seed_model)).
     seed: Option<Seed>,
     seed_state: SeedState,
+    /// Set while a frame is registered only to follow the pose (`register_track_only`): nothing
+    /// is stored as a keyframe, fused or used to start the model.
+    track_only: bool,
 }
 
 impl Default for Tracker {
@@ -375,6 +378,7 @@ impl Tracker {
             hint: None,
             seed: None,
             seed_state: SeedState::None,
+            track_only: false,
         }
     }
 
@@ -613,6 +617,22 @@ impl Tracker {
         status
     }
 
+    /// Like [`register_with`](Self::register_with), but only follows the pose: the frame is aligned
+    /// against the model that exists, and nothing from it is fused, stored as a keyframe or used
+    /// to start a model. For frames whose geometry may not be added (the live AI mask is not
+    /// trusted for them) but whose motion the tracker should still see, so the pose chain does
+    /// not break. Without a model, or while a seed is still being located, it does nothing.
+    pub fn register_track_only(&mut self, frame: &PointCloud, depth: Option<&DepthMap>, hint: Option<PoseHint>) -> TrackingStatus {
+        let waiting_for_seed = matches!(self.seed_state, SeedState::Pending { .. });
+        if self.registration_model.is_empty() || waiting_for_seed {
+            return self.status(0, 0.0, 0.0, None, false);
+        }
+        self.track_only = true;
+        let status = self.register_with(frame, depth, hint);
+        self.track_only = false;
+        status
+    }
+
     /// Counts a frame as lost without trying to align it: for frames whose pose source (dot
     /// pattern, markers) could not place them and whose own geometry is too sparse to be aligned
     /// safely. Nothing is fused.
@@ -676,7 +696,7 @@ impl Tracker {
             self.unconfirmed = None;
             self.lost_frames = 0;
             self.state = TrackingState::Tracking;
-            let keyframe = self.is_new_keyframe().then(|| self.store_keyframe(&oriented, &source, 0.0, conflict, depth.map(|(d, _)| d)));
+            let keyframe = (!self.track_only && self.is_new_keyframe()).then(|| self.store_keyframe(&oriented, &source, 0.0, conflict, depth.map(|(d, _)| d)));
             return self.status(source.len(), 0.0, conflict, keyframe, false);
         }
 
@@ -768,8 +788,8 @@ impl Tracker {
         } else {
             TrackingState::Tracking
         };
-        let keyframe =
-            self.is_new_keyframe().then(|| self.store_keyframe(&oriented, &source, result.rmse_mm, conflict, depth.map(|(d, _)| d)));
+        let keyframe = (!self.track_only && self.is_new_keyframe())
+            .then(|| self.store_keyframe(&oriented, &source, result.rmse_mm, conflict, depth.map(|(d, _)| d)));
         self.status(result.inliers, result.rmse_mm, conflict, keyframe, false)
     }
 
@@ -1178,6 +1198,35 @@ mod tests {
             assert!(err_t < 0.6, "frame {k}: translation error {err_t:.3} mm");
             assert!(err_r < 0.006, "frame {k}: rotation error {err_r:.4} rad");
         }
+    }
+
+    #[test]
+    fn track_only_frames_follow_the_pose_but_fuse_and_keep_nothing() {
+        let scene = scene();
+        let mut tracker = Tracker::new();
+        // Without a model there is nothing to follow, and nothing may start one.
+        let status = tracker.register_track_only(&observe(&scene, &pose_at(0), 1), None, None);
+        assert_eq!((status.inliers, tracker.keyframes().len(), tracker.fused_points().len()), (0, 0, 0));
+        for k in 0..5 {
+            tracker.register_frame(&observe(&scene, &pose_at(k), k as u32 + 1));
+        }
+        tracker.flush();
+        let (keyframes, fused) = (tracker.keyframes().len(), tracker.fused_points().len());
+        // Frames 5-9 only follow: the pose moves with the scanner, the model stays as it is.
+        for k in 5..10 {
+            let status = tracker.register_track_only(&observe(&scene, &pose_at(k), k as u32 + 1), None, None);
+            assert_ne!(status.state, TrackingState::Lost, "frame {k}");
+            assert!(status.keyframe.is_none());
+            let err_t = (status.current_pose.translation - pose_at(k).translation).length();
+            assert!(err_t < 0.6, "frame {k}: translation error {err_t:.3} mm");
+        }
+        tracker.flush();
+        assert_eq!(tracker.keyframes().len(), keyframes, "a followed frame became a keyframe");
+        assert_eq!(tracker.fused_points().len(), fused, "a followed frame was fused");
+        // The next fused frame continues from there, without re-location.
+        let status = tracker.register_frame(&observe(&scene, &pose_at(10), 11));
+        assert!(!status.relocalized && status.state != TrackingState::Lost);
+        assert!((status.current_pose.translation - pose_at(10).translation).length() < 0.6);
     }
 
     #[test]

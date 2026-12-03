@@ -336,29 +336,81 @@ pub fn ai_segment_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
 }
 
 /// Renders the optional Live AI segmentation controls inside the Scan stage properties card.
+///
+/// Open by default once the models are installed: this is where the user learns that the mask
+/// needs a click before anything is captured.
 pub fn scan_live_ai_controls(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get();
-    kit::section(ui, "live_ai", "AI Mask (Experimental)", false, |ui| {
+    // Open when the models are installed, and while a mask is left on without them (its way out).
+    let open = app.ai_status.ready || app.settings.live_ai_segment;
+    kit::section(ui, "live_ai", "AI Mask (Experimental)", open, |ui| {
         if !app.ai_status.ready {
             kit::note(ui, &format!("The AI models are not installed. {PURPOSE_SENTENCE} {DOWNLOAD_SENTENCE}"));
+            // A mask left on cannot run without the models, and every frame is held then: the
+            // way out must not depend on them.
+            if app.settings.live_ai_segment {
+                kit::status_line(ui, "The live AI mask is on, so nothing is captured until the models are installed", t.warning);
+                if kit::wide_button(ui, "Turn Off Live AI Mask", Button::Normal, true).clicked() {
+                    app.settings.live_ai_segment = false;
+                    app.sync_live_ai_setting();
+                }
+            }
             if kit::wide_button(ui, "Install AI Models…", Button::Normal, app.capture == Capture::Idle).clicked() {
                 app.ai_pack_modal = true;
             }
             return;
         }
-        let can_toggle = app.connection.as_ref().is_some_and(|c| c.capabilities.has_rgb_camera);
+        let has_rgb = app.connection.as_ref().is_some_and(|c| c.capabilities.has_rgb_camera);
         let mut enabled = app.settings.live_ai_segment;
-        if ui.add_enabled(can_toggle, egui::Checkbox::new(&mut enabled, "Segment live RGB frames")).changed() {
+        // Switching off always works: a mask left on after the scanner changed would hold every
+        // frame with no way back.
+        let toggle = ui.add_enabled(has_rgb || enabled, egui::Checkbox::new(&mut enabled, "Capture only the locked object"));
+        let toggle = if has_rgb || enabled {
+            toggle.on_hover_text("Cuts every depth frame to the object you click in the colour view. Nothing is captured until the object is locked, or while it is lost.")
+        } else if app.connection.is_none() {
+            toggle.on_disabled_hover_text("Connect a scanner with a colour camera to use the AI mask")
+        } else {
+            toggle.on_disabled_hover_text("This scanner has no colour camera, which the AI mask needs")
+        };
+        if toggle.changed() {
             app.settings.live_ai_segment = enabled;
             app.sync_live_ai_setting();
         }
-        if let Some((iou, provider)) = &app.live_ai_status {
+        if !enabled {
+            kit::note(ui, "Off: every surface the scanner sees is captured.");
+            return;
+        }
+        let hud = app.live_ai.hud();
+        if !has_rgb {
+            let why = if app.connection.is_none() { "No scanner with a colour camera is connected" } else { "This scanner has no colour camera" };
+            kit::status_line(ui, &format!("{why}, so nothing is captured. Untick the box to capture everything."), t.warning);
+        } else if app.live_stream_running() {
+            match hud.phase.message() {
+                Some(m) => kit::status_line(ui, &m, t.warning),
+                None => kit::status_line(ui, "Locked · capturing the object only", t.agent_ok),
+            };
+        } else {
+            kit::status_line(ui, "Start Live Preview, then click the object to lock it", t.text_dim);
+        }
+        if let Some(iou) = hud.iou {
             kit::row(ui, "SAM 2.1", |ui| {
-                let unstable = *iou < PostprocessConfig::default().min_iou;
+                let unstable = iou < PostprocessConfig::default().min_iou;
+                let provider = hud.provider.as_deref().unwrap_or("");
                 kit::value_text(ui, &format!("IoU {iou:.2} · {provider}"), unstable);
             });
         }
-        kit::note(ui, "Left-click the Colour camera view while capturing to lock SAM 2.1 onto the object.");
+        if hud.held_frames > 0 {
+            kit::row(ui, "Held back", |ui| kit::value_text(ui, &format!("{} frames not captured", thousands(hud.held_frames as usize)), true));
+        }
+        ui.horizontal(|ui| {
+            if kit::button(ui, "Reset Mask", Button::Normal, true)
+                .on_hover_text("Forget the locked object. Nothing is captured until you click it again.")
+                .clicked()
+            {
+                app.reset_live_ai_mask();
+            }
+        });
+        kit::note(ui, "In the colour view: click = object · Shift or right click = background · drag = box round the object.");
         ui.add_space(t.space_2);
     });
 }

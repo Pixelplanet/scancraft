@@ -253,6 +253,16 @@ impl PassPipeline {
     /// Runs one frame through depth source, pose estimator and tracker. Returns the tracking
     /// status, or `None` if the frame had no usable geometry.
     pub fn process(&mut self, frame: &SensorFrame, tracker: &mut Tracker) -> Option<TrackingStatus> {
+        self.run(frame, tracker, true)
+    }
+
+    /// Like [`process`](Self::process) but only follows the pose: nothing from the frame is fused,
+    /// kept as a keyframe or recorded as colour (`Tracker::register_track_only`).
+    pub fn track_only(&mut self, frame: &SensorFrame, tracker: &mut Tracker) -> Option<TrackingStatus> {
+        self.run(frame, tracker, false)
+    }
+
+    fn run(&mut self, frame: &SensorFrame, tracker: &mut Tracker, fuse: bool) -> Option<TrackingStatus> {
         if let Some(imu) = frame.imu.filter(|_| !self.depth.sensor_static()) {
             tracker.update_imu(imu);
         }
@@ -263,13 +273,15 @@ impl PassPipeline {
         let hint = self.pose.as_mut().and_then(|p| p.estimate(frame, &geometry, &tracker.current_pose));
         let status = if hint.is_none() && self.pose.as_ref().is_some_and(|p| p.pose_required()) {
             tracker.skip_frame_as_lost()
-        } else {
+        } else if fuse {
             tracker.register_with(&geometry.cloud, geometry.depth.as_ref(), hint)
+        } else {
+            tracker.register_track_only(&geometry.cloud, geometry.depth.as_ref(), hint)
         };
         if let Some(p) = self.pose.as_mut() {
             p.observe(frame, &status);
         }
-        if let Some(c) = self.color.as_mut().filter(|_| matches!(status.state, TrackingState::Tracking | TrackingState::Slow)) {
+        if let Some(c) = self.color.as_mut().filter(|_| fuse && matches!(status.state, TrackingState::Tracking | TrackingState::Slow)) {
             c.observe(frame, &status.current_pose);
         }
         Some(status)

@@ -295,7 +295,10 @@ pub fn central(app: &mut ScanCraftApp, root: &mut egui::Ui) {
             display_menu(app, ctx, bar);
         }
 
-        // Status pill above the bar while something runs.
+        // Status pill above the bar while something runs. With the live AI mask on, what it needs
+        // from the user (click the object, click it again) comes before tracking: while it waits
+        // nothing is recorded.
+        let ai_pill = app.live_ai_message();
         let pill = match (&app.busy, app.capture) {
             (Some(b), _) => Some((t.agent_busy, format!("{b}…"))),
             // While recording, tracking problems take over the pill: nothing is being added while
@@ -303,6 +306,7 @@ pub fn central(app: &mut ScanCraftApp, root: &mut egui::Ui) {
             (None, Capture::Running) if app.relocated_at.is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(1500)) => {
                 Some((t.agent_busy, "Re-locating…".to_string()))
             }
+            (None, Capture::Running) if ai_pill.is_some() => ai_pill.map(|m| (t.warning, m)),
             (None, Capture::Running) => match app.tracking.as_ref().map(|s| s.state) {
                 Some(scancraft_slam::TrackingState::Lost) => {
                     Some((t.error, "Tracking lost · aim back at the scanned area".to_string()))
@@ -313,6 +317,7 @@ pub fn central(app: &mut ScanCraftApp, root: &mut egui::Ui) {
             (None, Capture::Paused) => Some((t.warning, "Paused".to_string())),
             (None, Capture::Starting) => Some((t.agent_busy, "Starting capture…".to_string())),
             (None, Capture::Stopping) => Some((t.agent_busy, "Stopping…".to_string())),
+            (None, Capture::Idle) if app.previewing && ai_pill.is_some() => ai_pill.map(|m| (t.warning, format!("Live preview · {m}"))),
             (None, Capture::Idle) if app.previewing => Some((t.agent_ok, "Live preview".to_string())),
             // Clean with no tool open: what the automatic isolation leaves out is red.
             // A choice that may be wrong says so (Merge would use it as it is).
@@ -1129,7 +1134,7 @@ fn camera_inset(app: &mut ScanCraftApp, ctx: &egui::Context, pos: egui::Pos2, ma
             ui.add_space(2.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                let (img_rect, img_resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
+                let (img_rect, img_resp) = ui.allocate_exact_size(vec2(w, h), Sense::click_and_drag());
                 ui.painter().rect_filled(img_rect, t.radius_sm, t.control_fill);
                 let active_view = match app.inset_view {
                     crate::app::InsetView::Depth if has_depth => crate::app::InsetView::Depth,
@@ -1151,14 +1156,9 @@ fn camera_inset(app: &mut ScanCraftApp, ctx: &egui::Context, pos: egui::Pos2, ma
                             if let Some(o) = &app.overlay {
                                 paint_marker_dots(ui.painter(), r, o);
                             }
-                        } else if active_view == crate::app::InsetView::Color && app.settings.live_ai_segment && img_resp.clicked() {
-                            if let Some(pos) = img_resp.interact_pointer_pos() {
-                                if r.contains(pos) {
-                                    let nx = (pos.x - r.min.x) / r.width().max(1.0);
-                                    let ny = (pos.y - r.min.y) / r.height().max(1.0);
-                                    app.trigger_live_ai_prompt(nx, ny);
-                                }
-                            }
+                        } else if active_view == crate::app::InsetView::Color && app.settings.live_ai_segment {
+                            live_mask_gestures(app, ui, &img_resp, r);
+                            live_mask_caption(app, ui, r);
                         }
                     }
                     None => {
@@ -1421,4 +1421,49 @@ mod tests {
         let forced = place_hole_labels(&anchors, Some(0), view(), 3.0);
         assert!(view().contains_rect(forced[0].rect), "the hovered label too: {:?}", forced[0].rect);
     }
+}
+
+/// Clicks on the live colour view while the AI mask is on: left click locks the object, Shift or
+/// right click marks background, a drag draws a box round the object.
+fn live_mask_gestures(app: &mut ScanCraftApp, ui: &egui::Ui, resp: &egui::Response, image: Rect) {
+    use crate::live_ai::action_from_gesture;
+    let shift = ui.input(|i| i.modifiers.shift);
+    let id = resp.id.with("live-mask-drag");
+    if resp.drag_started_by(egui::PointerButton::Primary) {
+        if let Some(p) = resp.interact_pointer_pos() {
+            ui.data_mut(|d| d.insert_temp(id, p));
+        }
+    }
+    let drag_from = ui.data(|d| d.get_temp::<egui::Pos2>(id));
+    if let (true, Some(from), Some(now)) = (resp.dragged_by(egui::PointerButton::Primary), drag_from, resp.interact_pointer_pos()) {
+        ui.painter().rect_stroke(Rect::from_two_pos(from, now).intersect(image), 0.0, egui::Stroke::new(1.5, Tokens::get().agent_ok), egui::StrokeKind::Inside);
+    }
+    let action = if resp.drag_stopped_by(egui::PointerButton::Primary) {
+        match (drag_from, resp.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.latest_pos()))) {
+            (Some(s), Some(e)) => action_from_gesture(image, s, e, shift, false),
+            _ => None,
+        }
+    } else if resp.clicked() || resp.secondary_clicked() {
+        resp.interact_pointer_pos().and_then(|p| action_from_gesture(image, p, p, shift, resp.secondary_clicked()))
+    } else {
+        None
+    };
+    if let Some(a) = action {
+        app.trigger_live_ai(a);
+    }
+    resp.clone().on_hover_text("Click the object to lock the live AI mask · Shift or right click: this is background · drag: box round the object");
+}
+
+/// What the live mask needs from the user, over the colour image.
+fn live_mask_caption(app: &ScanCraftApp, ui: &egui::Ui, image: Rect) {
+    let t = Tokens::get();
+    let phase = app.live_ai.hud().phase;
+    let text = match phase.message() {
+        Some(m) => m,
+        None if app.live_ai.is_enabled() => "Mask follows the object".to_string(),
+        None => return,
+    };
+    let colour = if phase.is_recording() { t.agent_ok } else { t.warning };
+    let pos = image.left_bottom() + vec2(6.0, -6.0);
+    ui.painter().text(pos, egui::Align2::LEFT_BOTTOM, text, egui::FontId::proportional(t.font_body), colour);
 }

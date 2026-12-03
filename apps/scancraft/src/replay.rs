@@ -184,6 +184,10 @@ pub struct PassReplay {
     pub missing: usize,
     /// Against the live tracking log (`None` without one).
     pub comparison: Option<PoseComparison>,
+    /// Sessions that ran with the live AI mask on. The mask is not recorded, so their replay
+    /// sees the unmasked depth (background included): its poses and points differ from the
+    /// live ones and the comparison above does not apply to them.
+    pub ai_masked_sessions: Vec<usize>,
 }
 
 /// A recording's file, relative to the pass folder or absolute.
@@ -388,7 +392,8 @@ pub fn replay_pass(dir: &std::path::Path, id: u32, which: ReplayFrames) -> Resul
         }
     }
     let comparison = (!log.rows.is_empty()).then(|| compare(&log.rows, &rows));
-    Ok(PassReplay { rows, tracker, decoded, missing, comparison })
+    let ai_masked_sessions = record.captures.iter().enumerate().filter(|(seg, c)| c.live_ai && spans.get(*seg).is_some_and(|(m, _)| m.is_some())).map(|(seg, _)| seg).collect();
+    Ok(PassReplay { rows, tracker, decoded, missing, comparison, ai_masked_sessions })
 }
 
 /// The replayed poses against the live ones, frame by frame (by session and device time stamp).
@@ -473,6 +478,12 @@ pub fn replay_pass_cli(project: &std::path::Path, id: u32, all: bool, out: Optio
         r.tracker.fused_points().len(),
         t0.elapsed().as_secs_f32()
     );
+    if !r.ai_masked_sessions.is_empty() {
+        println!(
+            "  warning: session(s) {:?} ran with the live AI mask on; the mask is not recorded, so this replay uses the unmasked depth (background included) and will not reproduce the live poses or points",
+            r.ai_masked_sessions
+        );
+    }
     if r.missing > 0 {
         println!("  {} frames of the live run are not in the recording (dropped while recording)", r.missing);
     }
