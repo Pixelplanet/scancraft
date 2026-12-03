@@ -69,9 +69,9 @@ output is byte-for-byte the `2026-12-02-rim-slits-2.md` result — genus 3, volu
 this is the same cut set.)
 
 The five kept cuts on the real input have measured shares 0.12-0.25 (seam shares 0.17-0.37): the
-rim/boss regions `docs/reports/2026-12-02-rim-slits-2.md` names. Every candidate above a 0.34
-share is refused (48 by χ not dropping, the rest by the share guard and 7 by the cap passing
-through the surface).
+rim/boss regions `docs/reports/2026-12-02-rim-slits-2.md` names. Every candidate with a share
+above 0.30 is refused; the debug log counts 48 refused by χ not dropping, 7 by the cap passing
+through the surface, and the rest by the share guard.
 
 ## 3. The full evaluation: base vs tip, and synthetic through-holes
 
