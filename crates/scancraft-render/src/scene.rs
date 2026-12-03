@@ -328,6 +328,13 @@ struct PointSlot {
     has_marks: bool,
 }
 
+/// Whether any point of `points` carries a removal mark. A layer without marks skips the marks
+/// pass entirely (that extra vertex pass, which used to run for every shown layer, is what the
+/// per-layer flag saves).
+fn any_marked(points: &[GpuPoint]) -> bool {
+    points.iter().any(GpuPoint::is_marked)
+}
+
 impl PointSlot {
     fn new() -> Self {
         PointSlot { generation: u64::MAX, len: 0, capacity: 0, buffer: None, has_marks: false }
@@ -338,12 +345,12 @@ impl PointSlot {
         let n = layer.points.len();
         let incremental = layer.generation == self.generation && n >= self.len && n <= self.capacity && self.buffer.is_some();
         if incremental {
-            self.has_marks |= layer.points[self.len.min(n)..n].iter().any(GpuPoint::is_marked);
+            self.has_marks |= any_marked(&layer.points[self.len.min(n)..n]);
             if n > self.len {
                 queue.write_buffer(self.buffer.as_ref().unwrap(), (self.len * size) as u64, bytemuck::cast_slice(&layer.points[self.len..n]));
             }
         } else {
-            self.has_marks = layer.points.iter().any(GpuPoint::is_marked);
+            self.has_marks = any_marked(&layer.points);
             let capacity = (n.max(4096) * 3 / 2).next_power_of_two();
             if capacity > self.capacity || self.buffer.is_none() || capacity < self.capacity / 4 {
                 self.buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
@@ -711,6 +718,20 @@ mod tests {
         let gpu = GpuMesh::from_mesh(&mesh);
         assert_eq!(gpu.indices.len(), 6, "out-of-range triangle dropped");
         assert_eq!(gpu.edges.len() / 2, 5);
+    }
+
+    #[test]
+    fn a_layer_without_removal_marks_is_known_to_have_none() {
+        // The per-layer "has marks" flag: only a layer with a marked point gets the extra
+        // marks pass, so the Clean previews' look is unchanged and unmarked layers cost nothing.
+        let p = Point3D::new([1.0, 2.0, 3.0]);
+        let plain: Vec<GpuPoint> = (0..100).map(|_| GpuPoint::from_point(&p)).collect();
+        assert!(!any_marked(&plain));
+        let mut with = plain.clone();
+        with[57] = with[57].marked(true);
+        assert!(any_marked(&with));
+        assert!(any_marked(&with[50..]), "the appended part on an incremental update is enough");
+        assert!(!any_marked(&with[58..]), "and only where the mark can be");
     }
 
     #[test]
