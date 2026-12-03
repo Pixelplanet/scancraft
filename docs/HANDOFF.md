@@ -312,8 +312,9 @@ These are not style preferences; breaking them hangs the scanner's media server.
 - **USB with Wi-Fi off has no restart yet.** `tools/scanner/scanner_reboot.sh <ip>` works only
   over Wi-Fi; nothing sends `sync; reboot` through the USB shell selector (`Control::reboot` has
   no caller; [review](reports/2026-12-03-usb-phase3-review.md)). If the media server hangs over
-  USB: Stop / Disconnect in the app first, wait about ten seconds (the app says "Disconnected" at
-  once, but the stop sequence still runs in the background), then power-cycle the scanner. If the
+  USB: Stop / Disconnect in the app first, wait about ten seconds (a margin, not measured: the app
+  says "Disconnected" at once, but the stop sequence still runs in the background), then
+  power-cycle the scanner. If the
   scanner is also on Wi-Fi, `tools/scanner/scanner_reboot.sh <ip>` works as before.
 - **Lasers.** The driver switches the laser diodes off at stop (`0x483`, `0xb04 0`). After a
   crashed tool the blue lines can stay on: run any mode once and stop it cleanly, or restart the
