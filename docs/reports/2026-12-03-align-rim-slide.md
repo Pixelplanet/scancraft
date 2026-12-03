@@ -237,7 +237,6 @@ code first; all held except where noted, and each behaviour fix has a test.
 7. **low — the re-fits were not sequential.** Held as a limitation. `refit_weak_passes` now runs a
    second round when anything slid, so passes that slid together are measured against each
    other's new pose before the result is shown; it is not a fixed point (documented in the code).
-   No case in the synthetic or real runs needed it.
 8. **low — memory.** Held: each concurrent re-fit holds a copy of every other pass's points, so n
    passes needed n unions. Above four free passes `refit_free_passes_excluding` runs them on a
    four-thread pool (O(4n) live instead of O(n²)).
