@@ -18,6 +18,12 @@ use tokio::task::JoinHandle;
 /// their own read (and, where needed, decode) work off the async runtime and return a task handle
 /// that the device aborts to end the stream.
 pub(crate) trait MediaTransport: Send + Sync {
+    /// Whether this link can stream `spec`; checked before the device is set up, so a mode the
+    /// link cannot carry fails at once instead of after the 20 s first-frame wait.
+    fn supports(&self, _spec: &StreamSpec) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Opens the depth stream for `spec` and delivers each decoded frame to `sink` until the
     /// returned task is aborted. The task must signal `first_packet` when the first frame arrives,
     /// skip frames while `paused` is set, and push every received packet (in wire framing) to

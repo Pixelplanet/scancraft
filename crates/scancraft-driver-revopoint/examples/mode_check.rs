@@ -3,7 +3,10 @@
 //! Reports whether frames arrive, the frame rate, what each frame carries, the geometry the
 //! mode's depth source produces and whether a static scene tracks.
 //!
-//! `cargo run --release -p scancraft-driver-revopoint --example mode_check -- <ip> <light> <tracking> <object> [frames] [color]`
+//! `cargo run --release -p scancraft-driver-revopoint --example mode_check -- <ip|usb> <light> <tracking> <object> [frames] [color]`
+//!   `usb` connects to the first POP 4 on USB (Windows) instead of an IP.
+//!   `mode_check discover` only lists what `RevopointDriver::discover` finds (USB and Wi-Fi).
+//!   Env `MODE_CHECK_PREVIEW=N` streams N preview frames first, as the app does before a scan.
 //!   light:    fullfield | vcsel | hybrid | cross | single
 //!   tracking: feature | marker | global | color
 //!   object:   general | dark | face | reflective | outdoor
@@ -23,6 +26,17 @@ async fn main() {
     let a: Vec<String> = std::env::args().collect();
     let arg = |i: usize, d: &str| a.get(i).cloned().unwrap_or_else(|| d.to_string());
     let ip = arg(1, "192.168.178.34");
+    if ip == "discover" {
+        for d in RevopointDriver.discover().await.expect("discover") {
+            // The serial stays out of the output (logs get pasted into notes).
+            let link = match &d.selected_transport {
+                DeviceTransport::Usb { vid, pid, .. } => format!("USB {vid:04X}:{pid:04X}"),
+                other => format!("{other:?}"),
+            };
+            println!("found: {} over {link} (serial {} characters)", d.model_name, d.serial_number.len());
+        }
+        return;
+    }
     let light = match arg(2, "fullfield").as_str() {
         "vcsel" => LightSource::VcselRapid,
         "hybrid" => LightSource::HybridHd,
@@ -51,8 +65,14 @@ async fn main() {
 
     let config = ScanConfig { light, tracking, object, color_texture: color, ..ScanConfig::default() };
     let label = format!("{} + {} + {}{}", light.label(), tracking.label(), object.label(), if color { " + colour" } else { "" });
-    let transport = DeviceTransport::WiFi { ip, control_port: 80, data_port: 8871, imu_port: 9999 };
+    let transport = if ip == "usb" {
+        DeviceTransport::Usb { vid: 0x2207, pid: 0x110C, serial: None, control_interface: 0, stream_endpoint: 0 }
+    } else {
+        DeviceTransport::WiFi { ip, control_port: 80, data_port: 8871, imu_port: 9999 }
+    };
     let mut dev = RevopointDriver.connect(&transport).await.expect("connect");
+    let info = dev.info();
+    println!("connected: {} {} over {}, firmware {}", info.vendor, info.model, info.active_transport.description(), info.firmware_version);
     let support = dev.capabilities().modes.clone();
     println!(
         "{label}: valid combination {}, driver says {}",
@@ -68,6 +88,26 @@ async fn main() {
     };
     let imu_mount = dev.info().imu_to_sensor.map(glam::Quat::from_array);
     let mut tracker = Tracker::with_config(TrackerConfig { imu_to_sensor: imu_mount, ..TrackerConfig::default() });
+
+    // `MODE_CHECK_PREVIEW=N`: stream N preview frames first and stop, as the app does before a
+    // scan, so the scan is the second stream on the same connection.
+    if let Some(n) = std::env::var("MODE_CHECK_PREVIEW").ok().and_then(|v| v.parse::<usize>().ok()) {
+        let t = Instant::now();
+        match dev.start_preview().await {
+            Ok(mut prx) => {
+                let mut got = 0;
+                while got < n {
+                    match tokio::time::timeout(Duration::from_secs(25), prx.recv()).await {
+                        Ok(Some(_)) => got += 1,
+                        _ => break,
+                    }
+                }
+                dev.stop_preview().await.ok();
+                println!("preview: {got}/{n} frames in {:.1} s, stopped", t.elapsed().as_secs_f32());
+            }
+            Err(e) => println!("preview failed: {e}"),
+        }
+    }
 
     let t0 = Instant::now();
     let mut rx = match dev.start_scan(&config).await {

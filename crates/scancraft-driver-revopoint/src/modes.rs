@@ -99,6 +99,25 @@ pub fn pop4_modes() -> ModeSupport {
     }
 }
 
+/// [`pop4_modes`] as far as the USB link carries it: Full-field HD (its 640x512 depth + IR stream is
+/// the one UVC layout decoded so far) with geometry or marker tracking. The colour camera sends no
+/// frames over USB yet, so Color tracking waits too (`docs/architecture/usb-transport.md`).
+pub fn pop4_modes_usb() -> ModeSupport {
+    let over_wifi = || Availability::NotImplemented("Not over USB yet: connect over Wi-Fi".to_string());
+    let mut m = pop4_modes();
+    for (light, availability) in &mut m.light_sources {
+        if *light != LightSource::FullFieldHd && availability.is_available() {
+            *availability = over_wifi();
+        }
+    }
+    for (tracking, availability) in &mut m.tracking_modes {
+        if *tracking == TrackingMode::Color {
+            *availability = over_wifi();
+        }
+    }
+    m
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -128,5 +147,20 @@ mod tests {
             assert!(m.can_scan(LightSource::VcselRapid, TrackingMode::Feature, object));
         }
         assert!(!m.can_scan(LightSource::FullFieldHd, TrackingMode::Feature, ObjectType::Outdoor));
+    }
+
+    #[test]
+    fn over_usb_only_full_field_without_colour_is_offered() {
+        let m = pop4_modes_usb();
+        for object in [ObjectType::General, ObjectType::Dark, ObjectType::Face] {
+            assert!(m.can_scan(LightSource::FullFieldHd, TrackingMode::Feature, object));
+            assert!(!m.can_scan(LightSource::FullFieldHd, TrackingMode::Color, object));
+            assert!(!m.can_scan(LightSource::VcselRapid, TrackingMode::Feature, object));
+            assert!(!m.can_scan(LightSource::HybridHd, TrackingMode::Feature, object));
+        }
+        assert!(m.can_scan(LightSource::FullFieldHd, TrackingMode::Marker, ObjectType::General));
+        assert!(!m.can_scan(LightSource::CrossLines, TrackingMode::Marker, ObjectType::General));
+        // Unsupported stays unsupported (hidden), not "not over USB yet".
+        assert_eq!(m.light(LightSource::ParallelLines), Availability::Unsupported);
     }
 }

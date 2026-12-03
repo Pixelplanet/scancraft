@@ -20,11 +20,13 @@ struct State {
     open: Option<(String, usize)>,
     /// When set, every file-channel read fails (tests the error path).
     read_error: bool,
+    /// Blocks written to the shell selector (7).
+    shell_blocks: usize,
 }
 
 impl FakeXu {
     pub(crate) fn new() -> Self {
-        Self { state: Arc::new(Mutex::new(State { fs: HashMap::new(), answers: HashMap::new(), open: None, read_error: false })) }
+        Self { state: Arc::new(Mutex::new(State { fs: HashMap::new(), answers: HashMap::new(), open: None, read_error: false, shell_blocks: 0 })) }
     }
 
     pub(crate) fn set_answer(&self, query: &str, answer: &str) {
@@ -41,6 +43,16 @@ impl FakeXu {
 
     pub(crate) fn read_path(&self, path: &str) -> Vec<u8> {
         self.state.lock().unwrap().fs.get(path).cloned().unwrap_or_default()
+    }
+
+    /// How many blocks were written to the shell selector so far.
+    pub(crate) fn shell_blocks(&self) -> usize {
+        self.state.lock().unwrap().shell_blocks
+    }
+
+    /// Every file path that exists now.
+    pub(crate) fn paths(&self) -> Vec<String> {
+        self.state.lock().unwrap().fs.keys().cloned().collect()
     }
 
     pub(crate) fn set_read_error(&self, error: bool) {
@@ -74,6 +86,7 @@ impl XuChannel for FakeXu {
         let mut st = self.state.lock().unwrap();
         match selector {
             7 => {
+                st.shell_blocks += 1;
                 let text = String::from_utf8_lossy(data).trim_end_matches('\0').to_string();
                 exec_locked(&mut st, &text)
             }
@@ -141,7 +154,12 @@ fn exec_stmt_locked(st: &mut State, stmt: &str) -> io::Result<()> {
         "sh" => {
             let path = args.first().cloned().unwrap_or_default();
             let content = st.fs.get(&path).cloned().unwrap_or_default();
-            let script = String::from_utf8_lossy(&content).into_owned();
+            let mut script = String::from_utf8_lossy(&content).into_owned();
+            // Positional parameters: `"$n"` becomes the argument single-quoted, `$n` the raw text.
+            for (n, arg) in args.iter().enumerate().skip(1).rev() {
+                let quoted = format!("'{}'", arg.replace('\'', "'\\''"));
+                script = script.replace(&format!("\"${n}\""), &quoted).replace(&format!("${n}"), arg);
+            }
             exec_locked(st, &script)?;
             Vec::new()
         }

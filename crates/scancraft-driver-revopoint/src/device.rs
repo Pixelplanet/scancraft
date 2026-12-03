@@ -74,6 +74,38 @@ impl RevopointDevice {
         Ok(device)
     }
 
+    /// Builds the USB link (control through the scanner's CGI over the extension unit's shell,
+    /// depth through Media Foundation) for the scanner with `serial` (the first one on USB when
+    /// `None`), and the device on top of it. Windows only.
+    #[cfg(windows)]
+    pub async fn new_usb(serial: Option<String>) -> Result<Self, DriverError> {
+        use crate::usb::windows as usbwin;
+        let wanted = serial.clone();
+        let link = tokio::task::spawn_blocking(move || usbwin::open(wanted.as_deref()))
+            .await
+            .map_err(|e| DriverError::Other(format!("USB open worker: {e}")))?
+            .map_err(|e| DriverError::ConnectionFailed(e.to_string()))?;
+        let media: Arc<dyn MediaTransport> = Arc::new(link.media());
+        let ctl = Control::with_transport(crate::usb::UsbControl::new(crate::usb::UsbShell::new(link.xu.clone())), "usb");
+        let sn = ctl.cgi("get_sn").await.map_err(|e| DriverError::ConnectionFailed(format!("serial number over USB: {e}")))?.trim().to_string();
+        // Selector 6 says "<firmware>|<algorithm>", the two versions the Wi-Fi announcement carries.
+        let (firmware, algo_version) = match link.firmware.split_once('|') {
+            Some((f, a)) => (f.trim().to_string(), a.trim().to_string()),
+            None => (link.firmware.clone(), String::new()),
+        };
+        log::info!("POP 4 on USB: firmware {firmware}, algorithm {algo_version}");
+        let transport = DeviceTransport::Usb { vid: usbwin::VID, pid: usbwin::PID, serial: Some(sn.clone()), control_interface: 0, stream_endpoint: 0 };
+        // No IMU over USB (it is off on firmware v5.3.99 anyway; Wi-Fi reads it from TCP 9999).
+        let (imu_tx, _) = broadcast::channel(256);
+        let mut device = Self::new(ctl, media, sn, transport, firmware, algo_version, imu_tx, None).await?;
+        // The colour camera sends no frames over USB yet: report no RGB camera, so no colour
+        // stream, Color tracking or texture is offered on this link.
+        device.capabilities.has_rgb_camera = false;
+        device.info.rgb_resolution = None;
+        device.capabilities.modes = crate::modes::pop4_modes_usb();
+        Ok(device)
+    }
+
     /// Shared setup on any link: downloads and parses the calibration through `ctl`, reads the
     /// IMU status and reports the capabilities, around the injected control and media transports.
     /// `transport`, `firmware`, `algo_version`, `imu_tx` and `imu_task` are link-specific (Wi-Fi
@@ -204,6 +236,7 @@ impl RevopointDevice {
         F: FnMut(SensorFrame) -> bool + Send + 'static,
     {
         self.stop_stream().await;
+        self.media.supports(&mode.spec()).map_err(DriverError::InvalidParameter)?;
         if self.lock.is_none() {
             let owner = format!("ScanCraft streaming {} {}", self.info.model, self.info.serial_number);
             self.lock = Some(crate::scanner_lock::ScannerLock::try_acquire(&owner).map_err(DriverError::Other)?);
@@ -457,6 +490,9 @@ impl ScannerDevice for RevopointDevice {
         let wants_color = config.color_texture || config.tracking == TrackingMode::Color;
         if wants_color && self.calibration.color.is_none() {
             return Err(DriverError::InvalidParameter("colour needs the RGB calibration, which could not be read from the scanner".into()));
+        }
+        if wants_color && !self.capabilities.has_rgb_camera {
+            return Err(DriverError::InvalidParameter("colour does not work over USB yet: scan without colour, or connect over Wi-Fi".into()));
         }
         let color_sync = wants_color.then(|| Arc::new(crate::color_stream::ColorSync::default()));
         let frame_sync = color_sync.clone();

@@ -50,13 +50,33 @@ impl<C: XuChannel> UsbShell<C> {
         }
         // A script file unique to this command: the device runs each block asynchronously, so two
         // long commands sharing one script would truncate and rewrite it after the first `sh` had
-        // been launched, and the first command would run a mixed or truncated script as root.
-        let script = format!("/tmp/.usbcmd_{}_{}.sh", process_nonce(), self.next.fetch_add(1, Ordering::Relaxed));
-        self.channel.set(7, &pad(&format!(": > {script}"))?)?;
+        // been launched, and the first command would run a mixed or truncated script as root. The
+        // name is short (it is repeated in every piece) and the script removes itself after it ran.
+        let script = format!("/tmp/.u{}_{}", process_nonce(), self.next.fetch_add(1, Ordering::Relaxed));
+        self.write_locked(&script, text)?;
+        self.channel.set(7, &pad(&format!("sh {script}; rm -f {script}"))?)
+    }
+
+    /// Writes `text` (ASCII, no NUL) to the device file `path`, replacing it, in pieces of one
+    /// block each. The device runs each block asynchronously and returns at once: read the file
+    /// back before relying on it (see [`super::control::UsbControl`]).
+    pub fn write_file(&self, path: &str, text: &str) -> io::Result<()> {
+        if text.contains('\0') {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "text contains a NUL byte"));
+        }
+        let _guard = self.mu.lock().map_err(|_| io::Error::other("USB channel mutex poisoned"))?;
+        self.write_locked(path, text)
+    }
+
+    fn write_locked(&self, path: &str, text: &str) -> io::Result<()> {
+        self.channel.set(7, &pad(&format!(": > {path}"))?)?;
         // Each piece, quote-escaped, must fit one block itself (no recursion).
         const PREFIX: &str = "printf %s '";
-        let suffix = format!("' >> {script}");
-        let room = BLOCK - 1 - PREFIX.len() - suffix.len();
+        let suffix = format!("' >> {path}");
+        let room = (BLOCK - 1)
+            .checked_sub(PREFIX.len() + suffix.len() + 4)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "file path too long for a piece"))?
+            + 4;
         let mut piece = String::new();
         let mut pieces = Vec::new();
         for c in text.chars() {
@@ -75,7 +95,7 @@ impl<C: XuChannel> UsbShell<C> {
                 std::thread::sleep(self.piece_delay);
             }
         }
-        self.channel.set(7, &pad(&format!("sh {script}"))?)
+        Ok(())
     }
 
     /// Reads a whole device file through the file channel, always closing it (even on error).
@@ -163,10 +183,19 @@ mod tests {
         while cmd.len() < 200 {
             cmd.push('y');
         }
+        cmd.push_str(" > /tmp/long.txt");
         shell.command(&cmd).unwrap();
-        // The script was written in pieces to a unique file and run.
-        let script = format!("/tmp/.usbcmd_{}_0.sh", process_nonce());
-        assert!(xu.read_path(&script).len() >= cmd.len());
+        // The script was written in pieces to a unique file, run, and removed.
+        assert_eq!(xu.read_path("/tmp/long.txt").len(), cmd.len() - "echo ".len() - " > /tmp/long.txt".len() + 1);
+        assert!(xu.read_path(&format!("/tmp/.u{}_0", process_nonce())).is_empty());
+    }
+
+    #[test]
+    fn writes_a_file_in_pieces() {
+        let (shell, xu) = shell();
+        let text = format!("it's {}", "z".repeat(150));
+        shell.write_file("/tmp/w.txt", &text).unwrap();
+        assert_eq!(xu.read_path("/tmp/w.txt"), text.into_bytes());
     }
 
     /// The piece writer escapes each `'` as `'\''`; the script must reproduce the command exactly

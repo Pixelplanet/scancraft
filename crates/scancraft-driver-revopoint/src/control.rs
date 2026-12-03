@@ -133,7 +133,11 @@ impl Control {
     /// One `zx_cmd.cgi` request; `Ok(None)` when the firmware says it is busy.
     pub async fn cgi_once(&self, query: &str) -> Result<Option<String>, DriverError> {
         self.note(query);
-        self.transport.cgi_once(query).await
+        let t = std::time::Instant::now();
+        let r = self.transport.cgi_once(query).await;
+        // Per-query timing (over USB every query is a shell round trip).
+        log::trace!("cgi {} ms: {query}", t.elapsed().as_millis());
+        r
     }
 
     /// Downloads a device file as bytes. A missing file is an error.

@@ -22,23 +22,65 @@ pub struct UsbControl<C: XuChannel> {
     shell: Arc<UsbShell<C>>,
     /// Distinguishes the temporary / result files of concurrent queries.
     next: AtomicU64,
+    /// The helper script on the device, written and read back once per connection.
+    helper: tokio::sync::OnceCell<()>,
 }
+
+/// How long the helper script may take to appear on the device after it was written.
+const HELPER_WAIT: Duration = Duration::from_secs(3);
 
 impl<C: XuChannel + 'static> UsbControl<C> {
     pub fn new(shell: UsbShell<C>) -> Self {
-        Self { shell: Arc::new(shell), next: AtomicU64::new(0) }
+        Self { shell: Arc::new(shell), next: AtomicU64::new(0), helper: tokio::sync::OnceCell::new() }
     }
 
-    /// The shell command that runs one CGI query and leaves its finished answer at `out`. The `cd`
-    /// is what the device's CGI expects; the query is single-quoted (a `'` in it is escaped as
-    /// `'\''`). The CGI writes to `tmp`, then `mv` puts the answer into `out` in the same command,
-    /// so `out` only appears once the CGI has finished and is never a partly written file — even
-    /// though the device runs the command asynchronously and returns before it has finished.
-    fn cgi_command(query: &str, tmp: &str, out: &str) -> String {
+    /// The helper script's path on the device (`/tmp` is a RAM disk, cleared by a reboot).
+    fn helper_path() -> String {
+        format!("/tmp/.c{}", super::process_nonce())
+    }
+
+    /// The answer file of query `id` (the helper builds the same name from its second argument).
+    fn answer_path(id: u64) -> String {
+        format!("/tmp/.q{}_{id}", super::process_nonce())
+    }
+
+    /// The helper script: `sh <helper> '<query>' <id>` runs the device's CGI (the `cd` is what it
+    /// expects) with its stdout to a temporary name, then `mv` puts the answer at
+    /// [`Self::answer_path`] in the same command, so the answer only appears once the CGI has
+    /// finished and is never a partly written file, even though the device runs the command
+    /// asynchronously and returns before it has finished. Writing the wrapper once keeps every
+    /// query short: up to ~37 characters it goes to the device in one block instead of ~15 pieces
+    /// (each query took ~470 ms that way, live 2026-12-03).
+    fn helper_script() -> String {
+        let out = format!("/tmp/.q{}_$2", super::process_nonce());
+        format!("cd /vendor/usr/bin; REQUEST_METHOD=GET QUERY_STRING=\"$1\" ./zx_cmd.cgi > {out}.t; mv {out}.t {out}")
+    }
+
+    /// The shell command that runs one CGI query through the helper (a `'` in the query is
+    /// escaped as `'\''`).
+    fn cgi_command(query: &str, id: u64) -> String {
         let q = query.replace('\'', "'\\''");
-        format!(
-            "rm -f {tmp} {out}; cd /vendor/usr/bin; REQUEST_METHOD=GET QUERY_STRING='{q}' ./zx_cmd.cgi > {tmp}; mv {tmp} {out}"
-        )
+        format!("sh {} '{q}' {id}", Self::helper_path())
+    }
+
+    /// Writes the helper script and waits until it reads back complete.
+    async fn install_helper(&self) -> Result<(), DriverError> {
+        let (shell, path, text) = (self.shell.clone(), Self::helper_path(), Self::helper_script());
+        let write = {
+            let (path, text) = (path.clone(), text.clone());
+            move || shell.write_file(&path, &text)
+        };
+        task::spawn_blocking(write).await.map_err(|e| DriverError::Other(format!("USB shell worker: {e}")))?.map_err(DriverError::Io)?;
+        let deadline = tokio::time::Instant::now() + HELPER_WAIT;
+        loop {
+            if self.read_file(&path).await? == text.as_bytes() {
+                return Ok(());
+            }
+            if tokio::time::Instant::now() > deadline {
+                return Err(DriverError::Protocol(format!("the USB control helper {path} did not appear on the scanner")));
+            }
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
     }
 
     async fn run(&self, cmd: &str) -> Result<(), DriverError> {
@@ -63,31 +105,32 @@ impl<C: XuChannel + 'static> UsbControl<C> {
 #[async_trait]
 impl<C: XuChannel + 'static> ControlTransport for UsbControl<C> {
     async fn cgi_once(&self, query: &str) -> Result<Option<String>, DriverError> {
+        self.helper.get_or_try_init(|| self.install_helper()).await?;
         let id = self.next.fetch_add(1, Ordering::Relaxed);
-        let tmp = format!("/tmp/sc_q_{}_{}.tmp", super::process_nonce(), id);
-        let out = format!("/tmp/sc_q_{}_{}.txt", super::process_nonce(), id);
+        let out = Self::answer_path(id);
+        let cleanup = format!("rm -f {out} {out}.t");
 
-        // One shell command: remove any stale files, run the CGI (its stdout to a temporary name),
-        // then `mv` the finished answer into place. The answer file is only created by that `mv`
-        // after the CGI has finished, so a non-empty read is always a complete answer; the device
-        // runs each command asynchronously, so poll for it.
-        self.run(&Self::cgi_command(query, &tmp, &out)).await?;
+        // The helper writes the answer file only after the CGI has finished, so a non-empty read
+        // is always a complete answer; the device runs each command asynchronously, so poll for it.
+        // A file of the same name from an earlier run with the same process id is removed first.
+        self.run(&cleanup).await?;
+        self.run(&Self::cgi_command(query, id)).await?;
         let deadline = tokio::time::Instant::now() + CGI_TIMEOUT;
         loop {
             match self.read_file(&out).await {
                 Ok(bytes) if !bytes.is_empty() => {
-                    let _ = self.run(&format!("rm -f {tmp} {out}")).await;
+                    let _ = self.run(&cleanup).await;
                     let body = String::from_utf8_lossy(&bytes).into_owned();
                     return Ok((!is_busy_reply(&body)).then_some(body));
                 }
                 Ok(_) => {} // the CGI has not finished yet (the file is missing or empty)
                 Err(e) => {
-                    let _ = self.run(&format!("rm -f {tmp} {out}")).await;
+                    let _ = self.run(&cleanup).await;
                     return Err(e);
                 }
             }
             if tokio::time::Instant::now() > deadline {
-                let _ = self.run(&format!("rm -f {tmp} {out}")).await;
+                let _ = self.run(&cleanup).await;
                 return Err(DriverError::Timeout);
             }
             tokio::time::sleep(POLL_INTERVAL).await;
@@ -121,8 +164,29 @@ mod tests {
         xu.set_answer("cam_type=mipi&get_depth_output_fmt", r#"{"result":3}"#);
         let body = ctl.cgi_once("cam_type=mipi&get_depth_output_fmt").await.unwrap().unwrap();
         assert_eq!(body, r#"{"result":3}"#);
-        // The temporary / result files were cleaned up.
-        assert!(xu.read_path(&format!("/tmp/sc_q_{}_0.txt", crate::usb::process_nonce())).is_empty());
+        // Only the helper script is left on the device: answer files and scripts are removed.
+        assert_eq!(xu.paths(), vec![UsbControl::<FakeXu>::helper_path()]);
+    }
+
+    #[tokio::test]
+    async fn the_helper_is_written_once_and_a_short_query_is_one_block() {
+        let (ctl, xu) = usb().await;
+        xu.set_answer_sequence("cam_type=mipi&get_depth_output_fmt", &[r#"{"result":3}"#, r#"{"result":3}"#]);
+        ctl.cgi_once("cam_type=mipi&get_depth_output_fmt").await.unwrap();
+        assert_eq!(xu.read_path(&UsbControl::<FakeXu>::helper_path()), UsbControl::<FakeXu>::helper_script().into_bytes());
+        let before = xu.shell_blocks();
+        ctl.cgi_once("cam_type=mipi&get_depth_output_fmt").await.unwrap();
+        // Remove stale answer, run the query, remove the answer: three blocks, no pieces.
+        assert_eq!(xu.shell_blocks() - before, 3);
+    }
+
+    #[tokio::test]
+    async fn a_long_query_goes_through_a_script_that_removes_itself() {
+        let (ctl, xu) = usb().await;
+        let query = "system_cmd=echo%20s%200x707%20250%20500%20%3E%20/dev/rk_preisp";
+        xu.set_answer(query, r#"{"return":0}"#);
+        assert_eq!(ctl.cgi_once(query).await.unwrap().unwrap(), r#"{"return":0}"#);
+        assert_eq!(xu.paths(), vec![UsbControl::<FakeXu>::helper_path()]);
     }
 
     #[tokio::test]

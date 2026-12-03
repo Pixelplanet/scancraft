@@ -4,7 +4,7 @@
 //! selector 7 is a write-only root shell (one NUL-padded ASCII block), and selectors 1/2 form a
 //! read-only file channel (`[0x01, path, NUL]` opens, `[len u32 LE, data]` blocks until `len == 0`
 //! read it, zeros close). The Windows Media Foundation / KS binding that supplies a concrete
-//! [`XuChannel`] is phase 3 and lives on the Windows PC, not here.
+//! [`XuChannel`] and the depth stream is [`windows`] (phase 3, Windows only).
 //!
 //! On top of that channel this module builds:
 //! - [`UsbShell`] — run a shell command (short, or via a script written in pieces) and read a file;
@@ -16,6 +16,8 @@
 mod control;
 pub mod frames;
 mod shell;
+#[cfg(windows)]
+pub mod windows;
 
 pub use control::UsbControl;
 pub use frames::{depth_frame_from_uvc, uvc_y16_size};
@@ -36,6 +38,16 @@ pub(crate) fn process_nonce() -> u32 {
 pub trait XuChannel: Send + Sync {
     fn get(&self, selector: u32, len: usize) -> io::Result<Vec<u8>>;
     fn set(&self, selector: u32, data: &[u8]) -> io::Result<()>;
+}
+
+/// A shared channel (the Windows link keeps one extension unit for the shell and the firmware read).
+impl<T: XuChannel + ?Sized> XuChannel for std::sync::Arc<T> {
+    fn get(&self, selector: u32, len: usize) -> io::Result<Vec<u8>> {
+        (**self).get(selector, len)
+    }
+    fn set(&self, selector: u32, data: &[u8]) -> io::Result<()> {
+        (**self).set(selector, data)
+    }
 }
 
 #[cfg(test)]
@@ -102,8 +114,8 @@ mod tests {
         let shell = UsbShell::with_piece_delay(xu.clone(), std::time::Duration::ZERO);
         let ctl = Control::with_transport(UsbControl::new(shell), "usb");
         assert_eq!(ctl.cgi(&query).await.unwrap(), r#"{"result":0}"#);
-        // The pieces really were appended to a unique script file.
-        assert!(!xu.read_path(&format!("/tmp/.usbcmd_{}_0.sh", super::process_nonce())).is_empty());
+        // The script it went through removed itself.
+        assert!(xu.paths().iter().all(|p| !p.starts_with("/tmp/.u")));
     }
 
     #[tokio::test]

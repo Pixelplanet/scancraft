@@ -44,16 +44,23 @@ fn main() {
     let realtime = std::env::var("REALTIME").is_ok();
     let frame_ms: f32 = std::env::var("FRAME_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(156.0);
     let (mut arrival, mut busy_until, mut skipped) = (0.0f32, 0.0f32, 0usize);
+    let (mut packets, mut decoded_n, mut sensor_n, mut no_status) = (0usize, 0usize, 0usize, 0usize);
     while let Some(packet) = parser.next_packet() {
+        packets += 1;
         let Ok(decoded) = decoder.decode(&packet) else { continue };
+        decoded_n += 1;
         let Some(frame) = stream.to_sensor_frame(decoded, n as u64 + 1) else { continue };
+        sensor_n += 1;
         arrival += frame_ms;
         if realtime && arrival < busy_until {
             skipped += 1;
             continue;
         }
         let t = Instant::now();
-        let Some(status) = pipeline.process(&frame, &mut tracker) else { continue };
+        let Some(status) = pipeline.process(&frame, &mut tracker) else {
+            no_status += 1;
+            continue;
+        };
         let ms = t.elapsed().as_secs_f32() * 1000.0;
         times.push(ms);
         busy_until = arrival + ms;
@@ -83,6 +90,7 @@ fn main() {
         n += 1;
     }
     println!("skipped (arrived while busy): {skipped}");
+    println!("packets {packets}, decoded {decoded_n}, sensor frames {sensor_n}, no status (repeat or no geometry) {no_status}");
     times.sort_by(f32::total_cmp);
     let pct = |p: f32| times.get(((times.len() as f32 * p) as usize).min(times.len().saturating_sub(1))).copied().unwrap_or(0.0);
     println!(
