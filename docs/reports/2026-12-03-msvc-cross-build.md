@@ -89,12 +89,13 @@ creates nothing even with `/VERYSILENT`; `build_windows.sh` starts a private `Xv
 - `.rsrc` present; version resource with ProductName/FileDescription `ScanCraft`.
 - Icon: 7 frames in `packaging/icons/scancraft.ico` (16/24/32/48/64/128/256 px), 7 `RT_ICON`
   resources in the exe with the same byte sizes. Also true for the GNU exe.
-- The full git commit `a366e1c3fb41fe293a346ea19c3cbac97bdeda96` is found by `grep -a` in the exe.
+- The full git commit is found by `grep -a` in the exe (`a366e1c3…` in the first build,
+  `583c0fbf…` in the released one).
 
 Running it:
 
 - `scancraft.exe --mock` under WineHQ 11.0 with `WGPU_BACKEND=vulkan` stayed up the full 60 s
-  (killed by `timeout`, exit 124). Its log: `ScanCraft 0.3.0 (a366e1c, modified)`, and
+  (killed by `timeout`, exit 124). Its log: `ScanCraft 0.3.0 (583c0fb)`, and
   `egui_wgpu: … backend: Vulkan, device_type: Cpu, name: "llvmpipe (LLVM 19.1.7…)"` — Mesa
   lavapipe.
 - `test_installer_wine.sh` (6.8 s): silent install of `ScanCraft-Setup-0.3.0.exe` with
@@ -106,8 +107,8 @@ Sizes (same sources, same commit):
 | Artefact | MSVC | GNU |
 | --- | --- | --- |
 | `scancraft.exe` | 32 110 080 B (30.6 MiB) | 32 947 781 B (31.4 MiB) |
-| portable zip | 22 090 762 B | — |
-| `ScanCraft-Setup-0.3.0.exe` | 16 180 797 B | — |
+| portable zip | 22 090 757 B | — |
+| `ScanCraft-Setup-0.3.0.exe` | 16 180 622 B | — |
 
 The tools (`mode_check`, `live_scan`, `stream_probe`, `merge_ply`, `solid_ply`) build for MSVC
 too and are in the zip.
@@ -143,26 +144,27 @@ enough that 6 cores compile it in about three minutes; the thin-LTO link is the 
 
 `dev_release.sh` (warm) creates the draft release **`build-<short sha>`** from the branch tip
 (a draft's URL is `.../releases/tag/untagged-…` until it is published; `gh release list` shows
-the name and `gh release view build-<sha>` the assets). The run measured here, `build-15c1fb5`
-at commit `15c1fb5`:
+the name and `gh release view build-<sha>` the assets). The run measured here, `build-583c0fb`
+at commit `583c0fbf` (the branch tip when it ran):
 
 | File | Size | SHA-256 |
 | --- | --- | --- |
-| `scancraft-0.3.0-windows-x64.zip` | 22 090 759 B | `9e9b793d…3e3b261` |
-| `ScanCraft-Setup-0.3.0.exe` | 16 180 284 B | `a694fcb8…358ba66` |
-| `scancraft-0.3.0-linux-x64.tar.gz` | 15 215 188 B | `9022b7b4…0d225a431` |
+| `scancraft-0.3.0-windows-x64.zip` | 22 090 757 B | `f86be1be…14b5a9a` |
+| `ScanCraft-Setup-0.3.0.exe` | 16 180 622 B | `6e5fa95b…4e98492` |
+| `scancraft-0.3.0-linux-x64.tar.gz` | 15 215 163 B | `7ae4c209…e622f4c` |
 | `SHA256SUMS` | 289 B | (covers the three) |
 
 `sha256sum -c SHA256SUMS` passes locally on the uploaded files; the exe from the zip contains
-commit `15c1fb56…` and its log line reads `ScanCraft 0.3.0 (15c1fb5)` with no "modified" flag.
+commit `583c0fbf…` and its log line reads `ScanCraft 0.3.0 (583c0fb)` with no "modified" flag
+(a second `dev_release.sh` run for the same commit would fail: its tag exists).
 `dev_release.sh` refuses `v*` tags (tested: `TAG=v1.2.3` exits 2 before building), and
 `build_windows.sh` without `SCANCRAFT_ACCEPT_MSVC_LICENSE=1` prints the licence text and selects
 `x86_64-pc-windows-gnu` (tested).
 
 ## Not verified
 
-- The draft release path ran against the real repository only as described in `result.md`; a
-  second run with the same tag fails (the tag exists) — that is intended.
+- The draft release was created against the real repository; publishing it, and how it looks on
+  the releases page once published, was not exercised (`gh release create` with `--draft` only).
 - No scanner, no real app workflow under Wine (only `--mock` for 60 s); DirectML/ONNX Runtime and
   the AI features were not exercised.
 - The installer's GUI wizard was not clicked through under Wine (silent install only).
@@ -171,7 +173,7 @@ commit `15c1fb56…` and its log line reads `ScanCraft 0.3.0 (15c1fb5)` with no 
 
 ## Follow-ups
 
-- A truly cold build measurement (sccache disabled) is worth having once, to set expectations
-  for a fresh pool sandbox; the link dominates.
+- The draft release points at the commit this report was written from; the commit that adds
+  these last measurements is documentation only and comes after it.
 - `scancraft.exe` under Wine prints nothing to stdout; the app log in the prefix
   (`AppData/Local/ScanCraft/logs/`) is the useful source.
