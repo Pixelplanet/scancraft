@@ -6535,7 +6535,7 @@ mod tests {
         let ambiguous = |app: &mut ScanCraftApp| {
             let doubt = Some(crate::project::PlacementDoubt { ratio: Some(0.95), alternative: false });
             if let Some(p) = app.passes.iter_mut().find(|p| p.id == 2) {
-                p.meta.alignment = AlignState::Aligned { method: AlignMethod::AllPasses, quality: Some(good_fit()), doubt };
+                p.meta.alignment = AlignState::Aligned { method: AlignMethod::AllPasses, quality: Some(good_fit()), doubt, check: None };
             }
         };
         let fit = Alignment { transform: rt(glam::Quat::IDENTITY, Vec3::new(1.0, 0.0, 0.0)), quality: good_fit() };
@@ -6668,6 +6668,83 @@ mod tests {
         assert_eq!(after.doubt(), before.doubt(), "{after:?}");
         assert_eq!(after.verdict(), before.verdict());
         assert_eq!(dot(&reopened, 2), scancraft_ui::Tokens::get().warning);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A direction check that a seeded reverse ICP confirmed: the unseeded runs disagree.
+    fn reverse_icp_check() -> AlignCheck {
+        AlignCheck {
+            reverse: Quality { overlap: 0.5, rmse_mm: 0.3, visibility_conflict: 0.01, inliers: 5000, slide_mm: 2.0, ..Quality::NONE },
+            agreement: Some(scancraft_align::Agreement { rotation_deg: 178.0, offset_mm: 41.3 }),
+            consistency: scancraft_align::Consistency::ReverseIcp,
+            reverse_check: Some(scancraft_align::Agreement { rotation_deg: 0.3, offset_mm: 2.1 }),
+            consistent: true,
+            runs: 6,
+            agreeing: 6,
+            object_only: true,
+            ambiguity: None,
+        }
+    }
+
+    /// Two fixed passes, the second placed by an accepted Align Pass whose check was a seeded
+    /// reverse ICP.
+    fn app_with_an_accepted_check() -> ScanCraftApp {
+        let mut app = app();
+        app.stage = Stage::Align;
+        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+        add_fixed_pass(&mut app, 2, table_and_block(), Transform::default());
+        let q = Quality { overlap: 0.5, rmse_mm: 0.3, visibility_conflict: 0.01, inliers: 5000, slide_mm: 2.0, ..Quality::NONE };
+        app.show_preview(2, AlignMethod::Auto, Alignment { transform: Transform::default(), quality: q }, Some(reverse_icp_check()), Vec::new(), "found".into());
+        app.accept_preview();
+        app
+    }
+
+    #[test]
+    fn the_both_ways_check_stays_with_an_accepted_placement_and_is_shown() {
+        let mut app = app_with_an_accepted_check();
+        let got = pass_state(&app, 2).check().expect("the check is kept with the accepted pose");
+        assert_eq!(crate::ui_panels::both_ways_text(&got), "Yes · confirmed by a fit from the other pass, 0.3°, 2.1 mm");
+        // The selected pass's rows say it after Accept (they used to lose it with the preview).
+        let ctx = egui::Context::default();
+        scancraft_ui::fonts::install(&ctx);
+        let out = ctx.run_ui(egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(300.0, 2000.0))), ..Default::default() }, |ui| {
+            crate::ui_panels::selection_for_test(&mut app, ui);
+        });
+        let mut texts = Vec::new();
+        for clipped in &out.shapes {
+            collect_shape_text(&clipped.shape, &mut texts);
+        }
+        assert!(texts.iter().any(|t| t == "Both ways"), "the row: {texts:?}");
+        assert!(texts.iter().any(|t| t.contains("confirmed by a fit from the other pass, 0.3°")), "the value: {texts:?}");
+    }
+
+    #[test]
+    fn the_both_ways_check_survives_save_and_reopen_and_goes_with_the_pose() {
+        let dir = temp_dir("align-check-saved");
+        let mut app = app_with_an_accepted_check();
+        let before = pass_state(&app, 2).check().expect("kept");
+        let project = dir.join("project");
+        app.save_project(project.clone());
+        wait_for_jobs(&mut app, Duration::from_secs(60));
+        release(&mut app);
+        let mut reopened = self::app();
+        reopened.open_project(project.clone());
+        wait_for_jobs(&mut reopened, Duration::from_secs(60));
+        let after = pass_state(&reopened, 2).check().expect("the direction check comes back with the pose");
+        assert_eq!(after, before, "the same check after reopening");
+        assert_eq!(crate::ui_panels::both_ways_text(&after), "Yes · confirmed by a fit from the other pass, 0.3°, 2.1 mm");
+        release(&mut reopened);
+        // Kept at the pose it was saved with: a pass moved since then (an older version keeps
+        // the field) must not show a check made for another place.
+        let file = std::fs::read_dir(&project).unwrap().flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|e| e == "scancraft")).expect("project file");
+        let mut json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        json["passes"][1]["transform"]["translation"][0] = serde_json::json!(25.0);
+        std::fs::write(&file, serde_json::to_string_pretty(&json).unwrap()).unwrap();
+        let mut moved = self::app();
+        moved.open_project(project);
+        wait_for_jobs(&mut moved, Duration::from_secs(60));
+        assert!(pass_state(&moved, 2).check().is_none(), "a check saved for another pose is ignored");
+        release(&mut moved);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

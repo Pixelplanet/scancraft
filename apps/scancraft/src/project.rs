@@ -11,7 +11,7 @@ use scancraft_driver::{DeviceInfo, LightSource, ScanConfig};
 use scancraft_io::project::{self as files, AlignmentRecord, KeyframeRecord, MarkerRecord, OutputRecord, PassRecord, ProjectFile};
 use scancraft_slam::{Keyframe, KeyframeData, SeedView, Tracker, TrackerConfig};
 
-use crate::model::{KeyframeInfo, SharedTracker};
+use crate::model::{AlignCheck, KeyframeInfo, SharedTracker};
 
 /// How a pass got its place in the project frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,7 +100,9 @@ pub enum AlignState {
     /// Defines the project frame.
     Reference,
     /// `doubt`: the accepted placement is a guess ([`PlacementDoubt`]); `None` for a confident one.
-    Aligned { method: AlignMethod, quality: Option<Quality>, doubt: Option<PlacementDoubt> },
+    /// `check`: how the direction check ("Both ways") came out, kept with the accepted pose so
+    /// the card still says it after Accept and after reopening the project.
+    Aligned { method: AlignMethod, quality: Option<Quality>, doubt: Option<PlacementDoubt>, check: Option<AlignCheck> },
     /// In its own frame; needs aligning.
     Unaligned,
     /// A same-position pass still locating itself in the project model while capturing.
@@ -115,13 +117,21 @@ impl AlignState {
 
     /// Placed with nothing in doubt.
     pub fn aligned(method: AlignMethod, quality: Option<Quality>) -> Self {
-        AlignState::Aligned { method, quality, doubt: None }
+        AlignState::Aligned { method, quality, doubt: None, check: None }
     }
 
     /// The doubt over an aligned pass's placement.
     pub fn doubt(self) -> Option<PlacementDoubt> {
         match self {
             AlignState::Aligned { doubt, .. } => doubt,
+            _ => None,
+        }
+    }
+
+    /// The direction check ("Both ways") kept with an aligned pass's placement.
+    pub fn check(self) -> Option<AlignCheck> {
+        match self {
+            AlignState::Aligned { check, .. } => check,
             _ => None,
         }
     }
@@ -140,7 +150,7 @@ impl AlignState {
     /// [`label`](Self::label) without the doubt's words, where the doubt has a line of its own.
     pub fn label_without_doubt(self) -> String {
         match self {
-            AlignState::Aligned { method, quality, doubt: Some(_) } => AlignState::Aligned { method, quality, doubt: None }.label(),
+            AlignState::Aligned { method, quality, doubt: Some(_), check } => AlignState::Aligned { method, quality, doubt: None, check }.label(),
             other => other.label(),
         }
     }
@@ -854,6 +864,7 @@ pub fn save_carrying(dir: &Path, project: &StoredProject, previous: Option<&Path
             other: {
                 let mut other = object_set_fields(p.meta.object_set, p.edit.as_deref());
                 other.insert(PLACEMENT_DOUBT_FIELD.to_string(), placement_doubt_value(p.meta.alignment, &p.meta.transform));
+                other.insert(ALIGN_CHECK_FIELD.to_string(), align_check_value(p.meta.alignment, &p.meta.transform));
                 other
             },
         })
@@ -1016,9 +1027,105 @@ pub const OBJECT_SET_SURFACE_FIELD: &str = "object_set_surface";
 /// (`carry_unknown_fields`), which would bring back a doubt the user has since resolved.
 pub const PLACEMENT_DOUBT_FIELD: &str = "placement_doubt";
 
+/// The pass field that keeps the accepted placement's direction check ("Both ways") with its
+/// pose, the way Align All's `GraphEdge` keeps its `reverse_check`: `{"pose": [...], "check":
+/// {"reverse": …, "agreement": …, "consistency": "…", "reverse_check": …, "consistent": …,
+/// "runs": …, "agreeing": …, "object_only": …}}`, or `null` when there is none (written also as
+/// `null`, for the same carry-over reason as [`PLACEMENT_DOUBT_FIELD`]). The rival placement of
+/// an ambiguity is not saved: after Accept the pass's own "Ambiguous" line carries that.
+pub const ALIGN_CHECK_FIELD: &str = "align_check";
+
 /// Farthest an opened pass may be from the pose its doubt was saved with (mm, and the same
 /// number as a quaternion component).
 const DOUBT_POSE_TOLERANCE: f32 = 1e-3;
+
+/// `pose` saved with a pass field is the pass's own pose: does `v`'s `pose` still match `record`?
+/// An older version keeps the field when it aligns the pass again, so it only counts while the
+/// pass is at the pose it was saved with.
+fn saved_at_the_pose(v: &serde_json::Value, record: &PassRecord) -> bool {
+    let Some(pose) = v.get("pose").and_then(|p| p.as_array()) else { return false };
+    let now = {
+        let (t, q) = (record.transform.translation, record.transform.rotation);
+        [t.x, t.y, t.z, q.x, q.y, q.z, q.w]
+    };
+    pose.len() == 7 && pose.iter().zip(now).all(|(a, b)| a.as_f64().is_some_and(|a| (a as f32 - b).abs() <= DOUBT_POSE_TOLERANCE * b.abs().max(1.0)))
+}
+
+/// "Both ways" as the project file keeps it ([`ALIGN_CHECK_FIELD`]).
+fn align_check_value(alignment: AlignState, pose: &Transform) -> serde_json::Value {
+    let Some(c) = alignment.check() else { return serde_json::Value::Null };
+    let (t, q) = (pose.translation, pose.rotation);
+    let agreement = |a: scancraft_align::Agreement| serde_json::json!({ "rotation_deg": a.rotation_deg, "offset_mm": a.offset_mm });
+    serde_json::json!({
+        "pose": [t.x, t.y, t.z, q.x, q.y, q.z, q.w],
+        "check": {
+            "reverse": quality_value(c.reverse),
+            "agreement": c.agreement.map(agreement),
+            "consistency": consistency_key(c.consistency),
+            "reverse_check": c.reverse_check.map(agreement),
+            "consistent": c.consistent,
+            "runs": c.runs,
+            "agreeing": c.agreeing,
+            "object_only": c.object_only,
+        }
+    })
+}
+
+/// `quality` as the project file's alignment record keeps it (the same fields, so one reader).
+fn quality_value(q: scancraft_align::Quality) -> serde_json::Value {
+    serde_json::to_value(alignment_record(AlignState::aligned(AlignMethod::Auto, Some(q)))).unwrap_or_default()
+}
+
+/// [`quality_value`] back. Anything missing reads as not measured.
+fn quality_from_value(v: &serde_json::Value) -> Option<scancraft_align::Quality> {
+    let record: AlignmentRecord = serde_json::from_value(v.clone()).ok()?;
+    match alignment_state(&record) {
+        AlignState::Aligned { quality, .. } => quality,
+        _ => None,
+    }
+}
+
+fn consistency_key(c: scancraft_align::Consistency) -> &'static str {
+    use scancraft_align::Consistency;
+    match c {
+        Consistency::NotChecked => "not_checked",
+        Consistency::BothDirections => "both_directions",
+        Consistency::ReverseIcp => "reverse_icp",
+        Consistency::Unconfirmed => "unconfirmed",
+    }
+}
+
+fn consistency_from_key(key: &str) -> scancraft_align::Consistency {
+    use scancraft_align::Consistency;
+    match key {
+        "both_directions" => Consistency::BothDirections,
+        "reverse_icp" => Consistency::ReverseIcp,
+        "unconfirmed" => Consistency::Unconfirmed,
+        _ => Consistency::NotChecked,
+    }
+}
+
+/// The check saved with `record` for the pass at its pose, if any ([`ALIGN_CHECK_FIELD`]).
+fn align_check_from(record: &PassRecord) -> Option<AlignCheck> {
+    let v = record.other.get(ALIGN_CHECK_FIELD)?;
+    if !saved_at_the_pose(v, record) {
+        return None;
+    }
+    let c = v.get("check")?;
+    let agreement = |a: &serde_json::Value| Some(scancraft_align::Agreement { rotation_deg: a.get("rotation_deg")?.as_f64()? as f32, offset_mm: a.get("offset_mm")?.as_f64()? as f32 });
+    Some(AlignCheck {
+        reverse: quality_from_value(c.get("reverse")?)?,
+        agreement: c.get("agreement").and_then(agreement),
+        consistency: consistency_from_key(c.get("consistency")?.as_str()?),
+        reverse_check: c.get("reverse_check").and_then(agreement),
+        consistent: c.get("consistent")?.as_bool()?,
+        runs: c.get("runs")?.as_u64()? as usize,
+        agreeing: c.get("agreeing")?.as_u64()? as usize,
+        object_only: c.get("object_only")?.as_bool()?,
+        // Not shown after Accept: the pass's own doubt line carries an ambiguity then.
+        ambiguity: None,
+    })
+}
 
 /// The pass field for the doubt over `alignment` at `pose` ([`PLACEMENT_DOUBT_FIELD`]).
 fn placement_doubt_value(alignment: AlignState, pose: &Transform) -> serde_json::Value {
@@ -1033,13 +1140,13 @@ fn placement_doubt_value(alignment: AlignState, pose: &Transform) -> serde_json:
 fn with_doubt(state: AlignState, record: &PassRecord) -> AlignState {
     let AlignState::Aligned { method, quality, .. } = state else { return state };
     let doubt = record.other.get(PLACEMENT_DOUBT_FIELD).and_then(|v| {
-        let pose: Vec<f32> = v.get("pose")?.as_array()?.iter().map(|x| x.as_f64().map(|x| x as f32)).collect::<Option<_>>()?;
-        let (t, q) = (record.transform.translation, record.transform.rotation);
-        let now = [t.x, t.y, t.z, q.x, q.y, q.z, q.w];
-        let same = pose.len() == 7 && pose.iter().zip(now).all(|(a, b)| (a - b).abs() <= DOUBT_POSE_TOLERANCE * b.abs().max(1.0));
-        same.then(|| PlacementDoubt { ratio: v.get("ratio").and_then(|r| r.as_f64()).map(|r| r as f32), alternative: v.get("alternative").and_then(|a| a.as_bool()).unwrap_or(false) })
+        if !saved_at_the_pose(v, record) {
+            return None;
+        }
+        Some(PlacementDoubt { ratio: v.get("ratio").and_then(|r| r.as_f64()).map(|r| r as f32), alternative: v.get("alternative").and_then(|a| a.as_bool()).unwrap_or(false) })
     });
-    AlignState::Aligned { method, quality, doubt }
+    let check = align_check_from(record);
+    AlignState::Aligned { method, quality, doubt, check }
 }
 
 /// The fingerprint of a cleaned surface's positions, as saved with `object_set`.
@@ -1313,7 +1420,7 @@ mod tests {
         let doubt = PlacementDoubt { ratio: Some(0.84), alternative: true };
         let mut guess = PassMeta::imported("b.ply".into());
         guess.transform = Transform { rotation: Quat::from_rotation_z(2.0), translation: Vec3::new(12.5, -30.25, 4.0), scale: Vec3::ONE };
-        guess.alignment = AlignState::Aligned { method: AlignMethod::AllPasses, quality: None, doubt: Some(doubt) };
+        guess.alignment = AlignState::Aligned { method: AlignMethod::AllPasses, quality: None, doubt: Some(doubt), check: None };
         let mut sure = PassMeta::imported("c.ply".into());
         sure.alignment = AlignState::aligned(AlignMethod::Auto, None);
         let s = surface();

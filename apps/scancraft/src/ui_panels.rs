@@ -2237,6 +2237,14 @@ fn selection_section(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
             if let Some(d) = p.meta.alignment.doubt() {
                 ui.scope(|ui| kit::status_line(ui, &d.headline(), t.warning)).response.on_hover_text(doubt_tip(d));
             }
+            if let Some(c) = p.meta.alignment.check() {
+                // Kept with the accepted pose (Align Pass): the check the card showed before Accept.
+                let text = both_ways_text(&c);
+                kit::row(ui, "Both ways", |ui| kit::value_text(ui, &text, !c.consistent)).on_hover_text(
+                    "Whether aligning the other way round lands on this placement. \
+                     \"Confirmed by a fit from the other pass\" is a seeded fit of the other pass onto this one, settling back on the same pose.",
+                );
+            }
             if p.meta.object_set {
                 kit::row(ui, "Object", |ui| kit::value_text(ui, "Set by you: Merge takes the pass as it is", false));
             } else if let Some(m) = crate::isolation::cached(&p.mask) {
@@ -2388,6 +2396,12 @@ pub(crate) fn mesh_card_for_test(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
 #[cfg(test)]
 pub(crate) fn tool_form_for_test(app: &mut ScanCraftApp, ui: &mut egui::Ui, tool: crate::model::Tool) {
     tool_body(app, ui, tool);
+}
+
+/// The selected pass's rows, drawn headless for layout tests.
+#[cfg(test)]
+pub(crate) fn selection_for_test(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
+    selection_section(app, ui);
 }
 
 #[cfg(test)]

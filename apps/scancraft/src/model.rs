@@ -673,6 +673,27 @@ pub struct AlignCheck {
     pub ambiguity: Option<AlignAmbiguity>,
 }
 
+/// Two checks are the same when what the card shows agrees ([`scancraft_align::Alignment`] has
+/// no `PartialEq`; the rival placement is not shown after Accept).
+impl PartialEq for AlignCheck {
+    fn eq(&self, other: &Self) -> bool {
+        let ambiguity = |a: Option<AlignAmbiguity>, b: Option<AlignAmbiguity>| match (a, b) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.ratio == b.ratio && a.agreement == b.agreement && a.rival.quality == b.rival.quality,
+            _ => false,
+        };
+        self.reverse == other.reverse
+            && self.agreement == other.agreement
+            && self.consistency == other.consistency
+            && self.reverse_check == other.reverse_check
+            && self.consistent == other.consistent
+            && self.runs == other.runs
+            && self.agreeing == other.agreeing
+            && self.object_only == other.object_only
+            && ambiguity(self.ambiguity, other.ambiguity)
+    }
+}
+
 /// The strongest rival of the best placement (`scancraft_align::Ambiguity`, without the cloud).
 #[derive(Debug, Clone, Copy)]
 pub struct AlignAmbiguity {
