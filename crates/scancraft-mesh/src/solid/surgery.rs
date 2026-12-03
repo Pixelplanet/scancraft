@@ -110,6 +110,14 @@ pub struct SurgeryReport {
     pub refused_share: usize,
     pub refused_component: usize,
     pub refused_topology: usize,
+    /// Cuts that could not be capped at all: the removed ball leaves a boundary that is not a
+    /// clean set of loops (a non-manifold edge, a vertex on two loops, a loop of under 3 vertices),
+    /// no triangulation of a loop exists, or the ball held no triangle.
+    pub refused_cap: usize,
+    /// Cuts refused because a boundary loop is longer than `DP_MAX_EDGES` (the cap programme is
+    /// O(n³)). Frequent at a small solve cell: the surgery then closes nothing and spends its
+    /// attempts on these.
+    pub refused_loop_cap: usize,
     /// The cuts kept: centre and ball radius (mm).
     pub cuts: Vec<(Vec3, f32)>,
     /// Every ball cut tried (centre, radius), kept or refused, in the order tried.
@@ -566,9 +574,21 @@ struct Cut {
     caps: usize,
 }
 
+/// Why a cut could not be capped (the mesh is restored in every case).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CapRefusal {
+    /// No triangle in the ball, the boundary is not a clean set of loops (non-manifold edge, a
+    /// vertex on two loops, a loop of under 3 vertices) or a loop has no triangulation.
+    Uncappable,
+    /// A boundary loop is longer than `DP_MAX_EDGES`.
+    LoopTooLong,
+}
+
 /// Removes the triangles whose centroid is within `radius` of `centre`, then caps every boundary
-/// loop with a minimum-weight triangulation. Returns `None` (with the mesh restored) when the
-/// boundary is not a clean set of loops or a loop cannot be triangulated without folding.
+/// loop with a minimum-weight triangulation. Returns the reason (with the mesh restored) when the
+/// boundary is not a clean set of loops, a loop is too long for the programme, or a loop has no
+/// triangulation (a forbidden edge or only degenerate triangles). A capped loop can still fold
+/// where it is not planar: the programme does not prevent that and this function does not check.
 fn cut_and_cap(
     pos: &[Vec3],
     tris: &mut Vec<[u32; 3]>,
@@ -577,14 +597,14 @@ fn cut_and_cap(
     edges: &mut EdgeIndex,
     centre: Vec3,
     radius: f32,
-) -> Option<Cut> {
+) -> Result<Cut, CapRefusal> {
     // Caps are appended and never truncated: a refused cut leaves its cap triangles in place but
     // dead, so a triangle id is never reused (a reused id would make a stale grid or edge entry
     // point at another triangle). `compact` drops them at the end.
     let mut removed = Vec::new();
     grid.for_each_within(pos, tris, alive, centre, radius, |t| removed.push(t));
     if removed.is_empty() {
-        return None;
+        return Err(CapRefusal::Uncappable);
     }
     removed.sort_unstable();
     removed.dedup();
@@ -613,7 +633,7 @@ fn cut_and_cap(
             if users.len() > 1 {
                 // A non-manifold edge: the cut cannot be capped cleanly.
                 restore(alive);
-                return None;
+                return Err(CapRefusal::Uncappable);
             }
             if let Some(&u) = users.first() {
                 let ut = tris[u as usize];
@@ -629,7 +649,7 @@ fn cut_and_cap(
                 }
                 if !found {
                     restore(alive);
-                    return None;
+                    return Err(CapRefusal::Uncappable);
                 }
             }
             // No user at all: an edge between two removed triangles (interior) or a pre-existing
@@ -639,7 +659,7 @@ fn cut_and_cap(
     dirs.sort_unstable();
     let Some(loops) = boundary_loops(&dirs) else {
         restore(alive);
-        return None;
+        return Err(CapRefusal::Uncappable);
     };
     // A vertex on two loops would become a pinch once both are capped.
     let mut on_a_loop: HashSet<u32> = HashSet::new();
@@ -647,7 +667,7 @@ fn cut_and_cap(
         for &v in l {
             if !on_a_loop.insert(v) {
                 restore(alive);
-                return None;
+                return Err(CapRefusal::Uncappable);
             }
         }
     }
@@ -657,7 +677,7 @@ fn cut_and_cap(
     // and 120 attempts x 4 radii of them would hang or exhaust memory. Such a cut is refused.
     if loops.iter().any(|l| l.len() > DP_MAX_EDGES) {
         restore(alive);
-        return None;
+        return Err(CapRefusal::LoopTooLong);
     }
 
     let mut caps = 0usize;
@@ -669,7 +689,7 @@ fn cut_and_cap(
                 alive[t as usize] = false;
             }
             restore(alive);
-            return None;
+            return Err(CapRefusal::Uncappable);
         }
         let local_pos: Vec<DVec3> = l.iter().map(|&v| pos[v as usize].as_dvec3()).collect();
         let opp: Vec<Option<DVec3>> = (0..n)
@@ -687,7 +707,7 @@ fn cut_and_cap(
                 alive[t as usize] = false;
             }
             restore(alive);
-            return None;
+            return Err(CapRefusal::Uncappable);
         }
         for t in out {
             // `dp_triangulate` emits the patch opposite to a hole loop; our loop is the *kept*
@@ -703,7 +723,7 @@ fn cut_and_cap(
             caps += 1;
         }
     }
-    Some(Cut { removed, loops, caps })
+    Ok(Cut { removed, loops, caps })
 }
 
 /// Whether any cap triangle of the cut passes through the surface around it.
@@ -885,8 +905,10 @@ pub fn reduce_genus(
     let mut grid = TriGrid::new(pos, tris, &alive, grid_cell);
     let mut edges = EdgeIndex::new(tris);
     let vgrid = PointGrid::new(pos, widest);
-    // The longest edge decides how far past a loop vertex its triangles can reach.
-    let max_edge = tris.iter().map(|t| {
+    // The longest edge decides how far past a loop vertex its triangles can reach. It starts as
+    // the input mesh's and grows with every kept cut: a Liepa cap has chords up to the loop's
+    // diameter (several mm), far longer than a solve cell, and a later ball can remove them.
+    let mut max_edge = tris.iter().map(|t| {
         let (a, b, c) = (pos[t[0] as usize], pos[t[1] as usize], pos[t[2] as usize]);
         a.distance(b).max(b.distance(c)).max(c.distance(a))
     }).fold(0.0f32, f32::max);
@@ -984,17 +1006,30 @@ pub fn reduce_genus(
                 // The χ patch has to reach past every triangle the cut touches: a removed triangle
                 // has its centroid within `r`, but its vertices and the cap triangles span up to
                 // one edge (`max_edge`) further, so `r + 2` alone is only exact while edges stay
-                // under 2 mm. With `max_edge` included the patch boundary is the same before and
-                // after the cut, which is what makes the χ difference the exact genus change.
+                // under 2 mm. With `max_edge` included (grown with every kept cap) the patch
+                // boundary is the same before and after the cut, which is what makes the χ
+                // difference the genus change. It is a local estimate: the keep decision below
+                // checks the whole mesh's genus again, so a wrong estimate costs a refused or
+                // unneeded attempt, never a wrong report.
                 let patch_r = r + 2.0 + max_edge;
                 let chi0 = local_chi(pos, tris, &alive, &grid, c, patch_r);
                 let caps_start = tris.len();
-                let Some(cut) = cut_and_cap(pos, tris, &mut alive, &mut grid, &mut edges, c, r) else {
-                    continue;
+                let cut = match cut_and_cap(pos, tris, &mut alive, &mut grid, &mut edges, c, r) {
+                    Ok(cut) => cut,
+                    Err(why) => {
+                        match why {
+                            CapRefusal::Uncappable => rep.refused_cap += 1,
+                            CapRefusal::LoopTooLong => rep.refused_loop_cap += 1,
+                        }
+                        if debug {
+                            eprintln!("cut at ({:.1},{:.1},{:.1}) r {r}: refused, {why:?}", c.x, c.y, c.z);
+                        }
+                        continue;
+                    }
                 };
                 let chi1 = local_chi(pos, tris, &alive, &grid, c, patch_r);
                 let dgenus = (chi0 - chi1) / 2;
-                let g = rep.genus_after + dgenus;
+                let g = rep.genus_after + dgenus; // the local estimate, for the debug line only
                 let share = measured_share(&cut.removed, tris, pos, &mut near);
                 // Share of the cut's own seam (the boundary loops the caps close) that lies on
                 // measured surface. A real bore's mouth is measured right up to the seam; an
@@ -1043,6 +1078,7 @@ pub fn reduce_genus(
                     ok = false;
                 }
                 let mut dropped: Vec<u32> = Vec::new();
+                let mut genus_now = rep.genus_after;
                 if ok {
                     match drop_small_components(pos, tris, &mut alive, cfg.max_fragment_triangles) {
                         None => {
@@ -1056,7 +1092,10 @@ pub fn reduce_genus(
                     }
                 }
                 if ok {
-                    let affected: HashSet<u32> = cut.loops.iter().flatten().copied().collect();
+                    // A loop vertex whose triangles were all dropped with a freed fragment is
+                    // gone from the mesh, not a pinch (its fan no longer exists to be checked).
+                    let gone: HashSet<u32> = dropped.iter().flat_map(|&t| tris[t as usize]).collect();
+                    let affected: HashSet<u32> = cut.loops.iter().flatten().copied().filter(|v| !gone.contains(v)).collect();
                     if !local_manifold(pos, tris, &alive, &grid, c, r + 4.0 + max_edge, &affected) {
                         rep.refused_topology += 1;
                         why = "topology: a cap vertex is not a single closed fan".into();
@@ -1064,15 +1103,23 @@ pub fn reduce_genus(
                     }
                 }
                 if ok {
-                    let dg = if !dropped.is_empty() { genus_fast(pos, tris, &alive) - rep.genus_after } else { dgenus };
+                    // The whole mesh's genus decides, not the local χ: a freed fragment changes the
+                    // component count, which χ alone does not see (a dropped sphere-like piece
+                    // makes the true change one more than `dgenus`), and the local patch is only
+                    // exact while it covers every triangle the cut touched. The sum is what is
+                    // reported, so `genus_after` always is the mesh's genus.
+                    let after = genus_fast(pos, tris, &alive);
+                    let dg = after - rep.genus_after;
                     if dg >= 0 {
                         rep.refused_genus += 1;
-                        why = format!("genus change {dg} after dropping fragments");
+                        why = format!("genus change {dg} after the cut (local estimate {dgenus})");
                         ok = false;
+                    } else {
+                        genus_now = after;
                     }
                 }
                 if ok {
-                    rep.genus_after = g;
+                    rep.genus_after = genus_now;
                     rep.kept += 1;
                     rep.dropped_fragments += dropped.len();
                     rep.capped_loops += cut.caps;
@@ -1080,6 +1127,7 @@ pub fn reduce_genus(
                     rep.removed_triangles += cut.removed.len() + dropped.len();
                     rep.cuts.push((c, r));
                     kept_centres.push(c);
+                    max_edge = max_edge.max(longest_edge(pos, tris, &alive, caps_start..tris.len()));
                     break;
                 }
                 if debug && !why.is_empty() {
@@ -1112,6 +1160,16 @@ pub fn reduce_genus(
     }
     rep.seconds = t0.elapsed().as_secs_f64();
     rep
+}
+
+/// Longest edge of the alive triangles with ids in `ids`.
+fn longest_edge(pos: &[Vec3], tris: &[[u32; 3]], alive: &[bool], ids: std::ops::Range<usize>) -> f32 {
+    ids.filter(|&t| alive[t])
+        .map(|t| {
+            let (a, b, c) = (pos[tris[t][0] as usize], pos[tris[t][1] as usize], pos[tris[t][2] as usize]);
+            a.distance(b).max(b.distance(c)).max(c.distance(a))
+        })
+        .fold(0.0f32, f32::max)
 }
 
 /// Compact copy of the alive triangles, dropping unreferenced vertices.
@@ -1198,6 +1256,94 @@ mod tests {
         assert_eq!(rep.genus_after, t.genus_total(), "the incremental genus disagrees with the mesh: {rep:?}");
         assert!(t.watertight && t.manifold, "{t:?}");
         assert_eq!(t.components.len(), 1);
+    }
+
+    /// The ring of `torus(big, r, nu, nv)` with a thin closed finger `len` mm long standing on the
+    /// vertex `(i, j)`: the vertex's fan is replaced by a tube of six-sided rings along the
+    /// outward normal, closed by an apex. A ball cut that removes the finger's root leaves its
+    /// far end as a closed sphere-like component.
+    fn torus_with_finger(big: f32, r: f32, nu: usize, nv: usize, i: usize, j: usize, len: f32) -> (Vec<Vec3>, Vec<[u32; 3]>) {
+        let (mut pos, tris) = torus(big, r, nu, nv);
+        let v0 = ((i % nu) * nv + (j % nv)) as u32;
+        let (fan, rest): (Vec<&[u32; 3]>, Vec<&[u32; 3]>) = tris.iter().partition(|t| t.contains(&v0));
+        assert_eq!(fan.len(), 6);
+        // The fan's rim in the direction the kept triangles use: every fan edge opposite `v0`
+        // belongs to one fan triangle, and the triangle winds `v0, x, y`, so the rim runs x -> y.
+        let next: std::collections::HashMap<u32, u32> = fan
+            .iter()
+            .map(|t| {
+                let k = t.iter().position(|&v| v == v0).unwrap();
+                (t[(k + 1) % 3], t[(k + 2) % 3])
+            })
+            .collect();
+        let mut ring = vec![*next.keys().next().unwrap()];
+        while next[ring.last().unwrap()] != ring[0] {
+            ring.push(next[ring.last().unwrap()]);
+        }
+        assert_eq!(ring.len(), 6);
+        let u = i as f32 / nu as f32 * std::f32::consts::TAU;
+        let v = j as f32 / nv as f32 * std::f32::consts::TAU;
+        let up = Vec3::new(v.cos() * u.cos(), v.cos() * u.sin(), v.sin());
+        let centre = pos[v0 as usize];
+        let step = 0.5f32;
+        let n_rings = (len / step) as usize;
+        let mut tris: Vec<[u32; 3]> = rest.into_iter().copied().collect();
+        let mut prev = ring.clone();
+        for k in 1..=n_rings {
+            let cur: Vec<u32> = ring
+                .iter()
+                .map(|&q| {
+                    pos.push(centre + (pos[q as usize] - centre) * 0.4 + up * (k as f32 * step));
+                    (pos.len() - 1) as u32
+                })
+                .collect();
+            for m in 0..6 {
+                let (a, b) = (prev[m], prev[(m + 1) % 6]);
+                let (a2, b2) = (cur[m], cur[(m + 1) % 6]);
+                tris.push([a, b, b2]);
+                tris.push([a, b2, a2]);
+            }
+            prev = cur;
+        }
+        pos.push(centre + up * (n_rings as f32 * step + step));
+        let apex = (pos.len() - 1) as u32;
+        for m in 0..6 {
+            tris.push([prev[m], prev[(m + 1) % 6], apex]);
+        }
+        (pos, tris)
+    }
+
+    #[test]
+    fn a_cut_that_frees_a_fragment_reports_the_meshs_genus() {
+        // A thin finger stands on the ring. The cut that closes the ring's handle also removes
+        // the finger's root and frees its far end as a closed sphere-like piece, which is dropped.
+        // The local χ over the cut sees that piece as +2 until it is dropped, so it reports one
+        // genus too many removed: `genus_after` went to -1 on a mesh of genus 0, and the rounds
+        // and attempts that stop at `target_genus` stopped on a wrong number.
+        let (mut pos, mut tris) = torus_with_finger(2.5, 0.6, 80, 24, 0, 2, 7.0);
+        let t0 = topology(&pos, &tris);
+        assert!(t0.watertight && t0.manifold, "{t0:?}");
+        assert_eq!(t0.genus_total(), 1, "{t0:?}");
+        assert_eq!(t0.components.len(), 1);
+        let cfg = SurgeryConfig {
+            patch_radius_mm: 5.5,
+            wide_patch_radius_mm: 0.0,
+            stride: 10,
+            cut_radii_mm: vec![3.5],
+            max_measured_share: 1.0,
+            max_attempts: 40,
+            target_genus: 0,
+            rounds: 1,
+            ..SurgeryConfig::default()
+        };
+        let rep = reduce_genus(&mut pos, &mut tris, &[], &[], 0.0, 0.0, &cfg);
+        let t = topology(&pos, &tris);
+        eprintln!("{rep:?} {t:?}");
+        assert!(rep.kept >= 1, "{rep:?}");
+        assert!(rep.dropped_fragments > 0, "the cut did not free the finger's end: {rep:?}");
+        assert_eq!(t.genus_total(), 0, "{t:?}");
+        assert_eq!(rep.genus_after, t.genus_total(), "the reported genus is not the mesh's: {rep:?}");
+        assert!(t.watertight && t.manifold && t.components.len() == 1, "{t:?}");
     }
 
     #[test]
@@ -1371,8 +1517,49 @@ mod tests {
             let c = Vec3::new(n as f32 * h * 0.5, n as f32 * h * 0.5, 0.0);
             cut_and_cap(&pos, &mut tris, &mut alive, &mut grid, &mut edges, c, 2.0)
         };
-        assert!(run(100, 0.2).is_some(), "the coarse cut's loop should be capped");
-        assert!(run(400, 0.05).is_none(), "a loop over DP_MAX_EDGES must be refused");
+        assert!(run(100, 0.2).is_ok(), "the coarse cut's loop should be capped");
+        assert_eq!(run(400, 0.05).err(), Some(CapRefusal::LoopTooLong), "a loop over DP_MAX_EDGES must be refused");
+    }
+
+    #[test]
+    fn a_handle_whose_cut_loops_are_too_long_is_counted_not_silently_dropped() {
+        // The same ring at a pitch of 0.016 mm: every cut leaves cross-section loops of over
+        // 200 edges (`DP_MAX_EDGES`), so nothing can be capped. The surgery has to say why it
+        // closed nothing: `refused_loop_cap` counts those attempts (they also use the budget).
+        let (mut pos, mut tris) = torus(2.5, 0.6, 400, 240);
+        let cfg = SurgeryConfig {
+            patch_radius_mm: 5.5,
+            wide_patch_radius_mm: 0.0,
+            stride: 2000,
+            cut_radii_mm: vec![3.5],
+            max_measured_share: 1.0,
+            max_attempts: 3,
+            target_genus: 0,
+            rounds: 1,
+            ..SurgeryConfig::default()
+        };
+        let rep = reduce_genus(&mut pos, &mut tris, &[], &[], 0.0, 0.0, &cfg);
+        assert!(rep.attempts > 0, "{rep:?}");
+        assert_eq!(rep.kept, 0, "{rep:?}");
+        assert_eq!(rep.refused_loop_cap, rep.attempts, "every attempt should be a loop-cap refusal: {rep:?}");
+        assert_eq!(rep.genus_after, 1);
+        assert_eq!(topology(&pos, &tris).genus_total(), 1);
+    }
+
+    #[test]
+    fn kept_caps_widen_the_longest_edge() {
+        // A Liepa cap on a loop several mm across has chords far longer than the mesh's own edges,
+        // so `max_edge` (the margin of the local χ patch) has to grow after a kept cut.
+        let (pos, mut tris) = torus(2.5, 0.6, 80, 24);
+        let before = tris.iter().map(|t| pos[t[0] as usize].distance(pos[t[1] as usize])).fold(0.0f32, f32::max);
+        let mut alive = vec![true; tris.len()];
+        let mut grid = TriGrid::new(&pos, &tris, &alive, 4.0);
+        let mut edges = EdgeIndex::new(&tris);
+        let start = tris.len();
+        let cut = cut_and_cap(&pos, &mut tris, &mut alive, &mut grid, &mut edges, Vec3::new(3.1, 0.0, 0.0), 3.5);
+        assert!(cut.is_ok());
+        let caps = longest_edge(&pos, &tris, &alive, start..tris.len());
+        assert!(caps > 2.0 * before, "cap chords {caps} mm vs mesh edges {before} mm");
     }
 
     #[test]
@@ -1393,8 +1580,8 @@ mod tests {
             max_measured_share: share.unwrap_or(SurgeryConfig::default().max_measured_share),
             ..SurgeryConfig::default()
         };
-        // Measured samples on 32 % of the vertices, exactly (measured_mm is far below the 0.16 mm
-        // vertex spacing, so only a selected vertex counts).
+        // Measured samples on 32 % of the vertices, exactly (measured_mm, 0.02 mm, is far below the
+        // 0.075-0.12 mm vertex spacing of this torus, so only a selected vertex counts).
         let measured_of = |pos: &[Vec3]| -> Vec<Vec3> {
             pos.iter()
                 .enumerate()
