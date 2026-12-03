@@ -243,4 +243,5 @@ code first; all held except where noted, and each behaviour fix has a test.
    passes needed n unions. Above four free passes `refit_free_passes_excluding` runs them on a
    four-thread pool (O(4n) live instead of O(n²)).
 
-Workspace test counts from this run are in `result.md` of the fix job.
+Workspace (`cargo test --release --workspace -j6`): **959 passed, 0 failed, 25 ignored**. The four
+`real_data` tests (all reference orders) and `real_data_trim` pass on the final tree.
