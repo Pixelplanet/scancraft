@@ -2,7 +2,7 @@
 //! the Wi-Fi stream (`FrameLayout`), minus the packet framing and QuickLZ (see
 //! `docs/protocol/captures/2026-12-01-usb-streams.md` §2).
 
-use crate::media::{DecodedFrame, FrameLayout, DEPTH_SCALE_MM, FRAME_HEADER_LEN};
+use crate::media::{parse_header, DecodedFrame, FrameLayout, DEPTH_SCALE_MM, FRAME_HEADER_LEN};
 use crate::streams::StreamSpec;
 use scancraft_core::{DepthMap, RgbImage};
 
@@ -24,6 +24,11 @@ pub fn uvc_y16_size(spec: &StreamSpec) -> Option<(u32, u32)> {
 /// - `1920x512` = z16 depth then four 640x512 u8 IR images (the `depth+ir+p` layout, no mode uses
 ///   it yet).
 pub fn depth_frame_from_uvc(width: u32, height: u32, buf: &[u8]) -> Result<DecodedFrame, String> {
+    // The in-band `abcd` header (frame counter = device time in ms, IMU) heads the depth plane
+    // over USB as over Wi-Fi (seen in USB recordings, 2026-12-03). Without the counter every USB
+    // frame had time stamp 0 and a pass replay could not match its frames to the live run.
+    let header = (buf.len() >= FRAME_HEADER_LEN).then(|| parse_header(buf)).flatten();
+    let (device_counter, imu) = header.map_or((0, None), |(c, imu)| (c, imu));
     match (width, height) {
         (640, 512) => {
             let px = 640 * 512;
@@ -31,11 +36,11 @@ pub fn depth_frame_from_uvc(width: u32, height: u32, buf: &[u8]) -> Result<Decod
                 return Err(format!("Y16 640x512 buffer is {} bytes, expected {}", buf.len(), 2 * px));
             }
             Ok(DecodedFrame {
-                device_counter: 0,
+                device_counter,
                 depth: Some(DepthMap::new(640, 512, DEPTH_SCALE_MM, u16_le(&buf[..2 * px]))),
                 ir_left: empty(),
                 ir_right: empty(),
-                imu: None,
+                imu,
                 extra_planes: Vec::new(),
             })
         }
@@ -49,11 +54,11 @@ pub fn depth_frame_from_uvc(width: u32, height: u32, buf: &[u8]) -> Result<Decod
             // `abcd` header sits on that link; do the same so the two links decode identically.
             z[..FRAME_HEADER_LEN / 2].fill(0);
             Ok(DecodedFrame {
-                device_counter: 0,
+                device_counter,
                 depth: Some(DepthMap::new(640, 512, DEPTH_SCALE_MM, z)),
                 ir_left: gray(&buf[2 * px..3 * px]),
                 ir_right: gray(&buf[3 * px..4 * px]),
-                imu: None,
+                imu,
                 extra_planes: Vec::new(),
             })
         }
@@ -65,11 +70,11 @@ pub fn depth_frame_from_uvc(width: u32, height: u32, buf: &[u8]) -> Result<Decod
             let mut z = u16_le(&buf[..2 * px]);
             z[..FRAME_HEADER_LEN / 2].fill(0);
             Ok(DecodedFrame {
-                device_counter: 0,
+                device_counter,
                 depth: Some(DepthMap::new(640, 512, DEPTH_SCALE_MM, z)),
                 ir_left: gray(&buf[2 * px..3 * px]),
                 ir_right: gray(&buf[3 * px..4 * px]),
-                imu: None,
+                imu,
                 extra_planes: vec![gray(&buf[4 * px..5 * px]), gray(&buf[5 * px..6 * px])],
             })
         }
@@ -109,6 +114,21 @@ mod tests {
         // Layouts not known over USB yet map to nothing.
         let ir_pair = StreamSpec { layout: FrameLayout::IrPair, ..spec.clone() };
         assert_eq!(uvc_y16_size(&ir_pair), None);
+    }
+
+    /// A USB buffer carrying the in-band header gives the same device counter (the time stamp a
+    /// pass replay matches frames by) as the Wi-Fi decoder on the same bytes.
+    #[test]
+    fn the_in_band_counter_is_read_as_over_wifi() {
+        let px = 640 * 512;
+        let mut raw = vec![0u8; 4 * px];
+        raw[..4].copy_from_slice(b"abcd");
+        raw[20..24].copy_from_slice(&123_456u32.to_le_bytes());
+        let usb = depth_frame_from_uvc(640, 1024, &raw).unwrap();
+        let wifi = decode_planes(FrameLayout::DepthIrPair, 640, 512, &raw).unwrap();
+        assert_eq!(usb.device_counter, 123_456);
+        assert_eq!(usb.device_counter, wifi.device_counter);
+        assert_eq!(usb.depth.unwrap().data, wifi.depth.unwrap().data);
     }
 
     /// The 640x1024 UVC buffer must decode exactly as the Wi-Fi `DepthIrPair` decoder does for the

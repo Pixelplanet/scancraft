@@ -399,7 +399,7 @@ pub fn decode_stripe_speckle(packet: &[u8], width: usize, height: usize) -> Resu
 /// In-band header: `abcd`, 16 bytes of flags, u32 counter @20, then f32 quaternion (w,x,y,z) @24,
 /// gyro @40, accelerometer in g @52, Euler angles @64. The IMU interpretation is consistent with
 /// live data (unit quaternion, |accel| ~ 1 g) but not yet confirmed against 3DCamera.dll.
-fn parse_header(frame: &[u8]) -> Option<(u32, Option<ImuSample>)> {
+pub(crate) fn parse_header(frame: &[u8]) -> Option<(u32, Option<ImuSample>)> {
     if &frame[..4] != b"abcd" {
         return None;
     }

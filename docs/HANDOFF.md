@@ -25,8 +25,8 @@ What is new since the 2026-12-02 note:
   - preview and scan work on one connection;
   - the first frame comes after ~6 s;
   - a USB recording replays offline.
-  Colour and the other light sources are refused over USB with a message. The app was not tried
-  over USB yet. Evidence: [protocol/captures/2026-12-03-usb-phase3.md](protocol/captures/2026-12-03-usb-phase3.md).
+  Colour and the other light sources are refused over USB with a message. A scripted app run over USB
+  worked (find, connect, preview, scan, save, exact replay). Evidence: [protocol/captures/2026-12-03-usb-phase3.md](protocol/captures/2026-12-03-usb-phase3.md).
   Plan and test rules: [architecture/usb-transport.md](architecture/usb-transport.md).
 - **Windows installer and icons:** the Inno Setup installer (`packaging/windows/`) and the
   laser-scanned-cube icon suite (`packaging/icons/`: app, setup, shortcut, `.scancraft` /
@@ -419,7 +419,7 @@ device side ([architecture/usb-transport.md](architecture/usb-transport.md)).
 - **Exposure and gain** work in Full-field HD since the register fix and the sliders are enabled
   again (`manual_exposure: true`); the app UI around them was last checked while they were hidden.
 - **Presets other than Normal and Dark** (Face, Shiny, Outdoor) are untested.
-- **USB** has phases 0-3 on Windows (Full-field HD only, no colour; not tried in the app yet).
+- **USB** has phases 0-3 on Windows (Full-field HD only, no colour; a scripted app run worked, plug/unplug untested).
   Colour, VCSEL, Hybrid 640x2560, the lasers and a flat-target check are open on the device side.
   Long-command scripts now remove themselves:
   [architecture/usb-transport.md](architecture/usb-transport.md),

@@ -8,8 +8,8 @@ Status: **phases 0–2 done (2026-12-01); phase 3 done for Full-field HD (2026-1
   - preview and scan on one connection;
   - first frame after ~6 s;
   - a USB recording replays offline.
-  Colour and the other light sources are refused over USB with a message. The app needs no change
-  to list the scanner (not checked in the app yet).
+  Colour and the other light sources are refused over USB with a message. The app lists and
+  uses the scanner unchanged (scripted app run: find, connect, preview, scan, save, exact replay).
 - Phase 0 (`docs/protocol/captures/2026-12-01-usb-probe.md`): both cameras, the extension unit and
   the file channel work on Windows' own drivers; the calibration reads over USB.
 - Phase 1 (`docs/protocol/captures/2026-12-01-usb-streams.md`): selector 7 is a root shell, the

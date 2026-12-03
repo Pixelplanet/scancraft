@@ -765,4 +765,6 @@ Full-field HD without colour) but has not been tried in the app yet (phase 4).
   at the stop is ended with `IMFMediaSource::Stop`, because `Shutdown` alone did not end it. A
   helper script on the device makes each control query ~120 ms instead of ~470 ms, which brings
   the first frame from 13.3 s to 6.1 s. Colour and the other light sources are refused over USB;
-  the app was not tried over USB.
+  in the app (scripted run) Find Scanners lists the USB scanner, preview, scan, save and replay
+  work; USB frames now read the in-band frame counter, so a pass replays exactly (33 frames,
+  0.000 mm).

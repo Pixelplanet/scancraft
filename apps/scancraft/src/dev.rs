@@ -467,6 +467,13 @@ impl Script {
                 app.start_scan();
             }
             "stop" => app.stop_scan(),
+            // Real scanners (hardware checks): search, connect to the first one found (a USB
+            // scanner is listed before Wi-Fi), preview on / off, disconnect.
+            "discover" => app.discover(),
+            "connect" => app.connect_discovered(),
+            "preview" => app.start_preview(),
+            "stoppreview" => app.stop_preview(),
+            "disconnect" => app.disconnect(),
             "same" => app.next_start = PassStart::SamePosition,
             "moved" => app.next_start = PassStart::Moved,
             "save" => app.save_project(std::path::PathBuf::from(arg)),
