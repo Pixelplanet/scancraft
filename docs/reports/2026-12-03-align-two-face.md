@@ -138,8 +138,11 @@ placements alone. All real placements and the real Make Solid output are unchang
 ## 5. Verification
 
 - `cargo test --release -p scancraft-align --lib`: **81 passed, 0 failed, 0 ignored** (the new
-  `outline::tests::*` and the fold-promotion test are among them; they cannot pass on the base
-  commit, where `outline` does not exist).
+  `outline::tests::*` and the fold-promotion test are among them). These are function-level
+  tests: they cannot even compile on the base commit, where `outline` and the promotion rule do
+  not exist. The end-to-end behaviour change is measured by `align_probe`/`agent_sweep` (§2) on
+  the same scenes, since a full plate-with-bores scan pair cannot be built from the align
+  crate's synthetic helpers (they sample solids without through-holes).
 - `cargo test --release -p scancraft-align -p scancraft-synth`: **121 passed, 0 failed, 9
   ignored**.
 - `cargo test --release --workspace -j2`: **949 passed, 0 failed, 23 ignored**. (`-j6` was
