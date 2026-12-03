@@ -270,9 +270,13 @@ checksums() {
 # Quick checks that need no Windows: PE machine/subsystem, imports, the icon and version
 # resource (every frame of packaging/icons/scancraft.ico), the embedded git commit.
 pe_checks() {
-    local exe="$1" objdump=x86_64-w64-mingw32-objdump
-    "$objdump" -f "$exe" | grep -E "file format"
-    "$objdump" -p "$exe" | grep -E "^Subsystem"
+    local exe="$1" objdump
+    # llvm-objdump comes with the MSVC prerequisites; mingw's objdump with the GNU ones.
+    if command -v llvm-objdump >/dev/null 2>&1; then objdump=llvm-objdump; else objdump=x86_64-w64-mingw32-objdump; fi
+    # grep may find nothing; with pipefail that would end the script, so each line is forgiven.
+    "$objdump" -f "$exe" | grep -E "file format" || true
+    "$objdump" -p "$exe" | grep -m1 -E "^[[:space:]]*Magic" || true
+    "$objdump" -p "$exe" | grep -m1 -E "^[[:space:]]*Subsystem" || true
     echo "imports:"; "$objdump" -p "$exe" | awk '/DLL Name/{print "  " $3}' | sort -u
     if "$objdump" -p "$exe" | grep -qiE 'DLL Name: (VCRUNTIME|MSVCP|api-ms-win-crt)'; then
         echo "WARNING: C runtime is imported dynamically (crt-static missing?)"
