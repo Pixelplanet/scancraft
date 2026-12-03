@@ -6598,7 +6598,7 @@ mod tests {
         let (mut app, _) = app_with_placements();
         app.align_preview = None;
         let weak = Quality { weak: true, ..good_fit() };
-        app.passes.iter_mut().find(|p| p.id == 2).unwrap().meta.alignment = AlignState::Aligned { method: AlignMethod::AllPasses, quality: Some(weak), doubt: None };
+        app.passes.iter_mut().find(|p| p.id == 2).unwrap().meta.alignment = AlignState::Aligned { method: AlignMethod::AllPasses, quality: Some(weak), doubt: None, check: None };
         assert_eq!(pass_state(&app, 2).verdict(), Some(Verdict::Fair), "the aligner's flag keeps it off Good");
         assert_eq!(dot(&app, 2), scancraft_ui::Tokens::get().warning, "the dot is a warning, not the green of a confident placement");
         // Refine All re-measures the pass's pairs; the weakness is the aligner's, not a pair number.

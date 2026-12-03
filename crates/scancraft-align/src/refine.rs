@@ -9,7 +9,6 @@
 
 use glam::{DQuat, DVec3, Vec3};
 use rayon::prelude::*;
-use rayon::ThreadPoolBuilder;
 use scancraft_core::Transform;
 use scancraft_slam::point_to_plane::{align, PlaneTarget};
 
