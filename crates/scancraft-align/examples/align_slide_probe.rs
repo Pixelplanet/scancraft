@@ -127,7 +127,7 @@ app joint refinement: median pair RMS {mb:.3} -> {ma:.3} mm, any edge worse {wor
         let inputs2: Vec<scancraft_align::RefineInput> = (0..3).map(|k| scancraft_align::RefineInput { cloud: &passes[k], pose: joint[k].unwrap(), fixed: k == 0 }).collect();
         if !(ma > mb * 1.01 + 0.005 || worse) {
             for rf in scancraft_align::refit_free_passes(&inputs2, &cfg()) {
-                println!("  after the kept joint refinement: pass {} re-fit slides {:.3} mm", names[2 - rf.index], rf.slid_mm);
+                println!("  after the kept joint refinement: {} re-fit slides {:.3} mm", names[rf.index], rf.slid_mm);
             }
         } else {
             let _ = &mut joint;

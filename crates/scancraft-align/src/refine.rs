@@ -289,8 +289,8 @@ pub struct Refit {
     pub pose: Transform,
     /// RMS displacement of the pass's points from the given pose to the re-fit's, mm.
     pub slid_mm: f32,
-    /// The pass against the union of the others before and after, on [`Refit::sample_mm`];
-    /// `None` when the union is empty or the pass is not placed.
+    /// The pass against the union of the others before and after, on the config's sample grid;
+    /// `None` when the union is empty.
     pub before: Option<Quality>,
     pub after: Option<Quality>,
 }
