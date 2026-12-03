@@ -40,7 +40,7 @@ changed for the worse: `cut_join_shell` genus 6 -> 3 (towards the truth) but tru
    the seam is not a fold. On a loop that is not planar the triangulation can still fold over
    itself or over the other mouth's cap; that is a self-intersection inside the closed surface,
    and the finish stage's relaxer removes it (0 after repair, measured on the run below). It is
-   not a refusal criterion: refusing folded caps loses four of the five island tunnels the
+   not a refusal criterion: refusing folded caps loses four of the five invented tunnels the
    surgery closes on the real shell (§8, finding 3).
 3. **Global checks only where they matter.** The component check (`drop_small_components`, a
    vertex DSU) and the local fan check (`local_manifold`) run only for a cut that already lowers
