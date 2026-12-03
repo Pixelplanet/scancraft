@@ -4,9 +4,10 @@ Scope: `d346106..f2e07b9` on `dev` (`039589a` driver phase 3, `0487372` docs, `4
 fixes, `4fa5cfa` in-band frame counter + app script steps, two `test(ui)` commits). Read-only review
 by the desktop session: four lenses (Windows FFI/COM lifetimes, stream lifecycle, protocol/data,
 app integration/privacy) plus a completeness pass; every finding was checked again by a separate
-reviewer who tried to refute it. 12 distinct findings held (3 medium, 9 low; one medium was found
-twice), 2 were refuted, none is high. No serial number, user name or private path was found in the
-diff.
+reviewer who tried to refute it. 12 distinct findings held (3 medium, 9 low), 1 was refuted, none
+is high. One medium and one low were raised twice and are listed once; an earlier count that
+included both repeats said 4 medium, 10 low. No serial number, user name or private path was found
+in the diff.
 
 Most findings sit in `crates/scancraft-driver-revopoint/src/usb/windows.rs`, which only builds on
 Windows and has no automated lifecycle tests: fixes there need the scanner to verify.
@@ -83,4 +84,5 @@ Windows and has no automated lifecycle tests: fixes there need the scanner to ve
 
 - COM objects released on threads that never joined the MTA: true in the code, but harmless in
   practice (the objects are free-threaded and the MTA is implicit).
-- The `KsXu::set` retry was also raised by a second lens as a hypothesis; kept once above.
+- (Not a refutation: the `KsXu::set` retry was also raised by a second lens as a hypothesis; it
+  is listed once above.)

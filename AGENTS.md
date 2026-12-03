@@ -773,7 +773,8 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
 - 2026-12-04 (agent pool, docs only) — **Status documents refreshed** after the 2026-12-03
   merges: open-issues "State on 2026-12-04" (live AI mask gating merged, real SAM 2.1 / GPU /
   scanner run and mask recording open; USB phase 3 merged with the review's 3 medium and 9 low
-  findings open; mesh edit tools §4.7 planned, not started), USB status made consistent (a
-  scripted app run over USB worked; plug/unplug and a moving-scanner scan are open), HANDOFF §3
-  gives the USB recovery (power cycle; Wi-Fi restart if on Wi-Fi), document map extended, dev
-  build as a pool script step in `packaging/cross/README.md`. Report: `docs/reports/2026-12-04-docs-refresh.md`.
+  findings open, the two low ones about the docs done here; mesh edit tools §4.7 planned, not
+  started), USB status made consistent (a scripted app run over USB worked; plug/unplug and a
+  moving-scanner scan are open), HANDOFF §3 gives the USB recovery (power cycle after Disconnect
+  has had time to finish; Wi-Fi restart if on Wi-Fi; a USB restart is still open), document map
+  extended, dev build as a pool script step in `packaging/cross/README.md`. Report: `docs/reports/2026-12-04-docs-refresh.md`.

@@ -998,13 +998,16 @@ steps `4fa5cfa`.
   over USB worked** (find, connect, preview, scan, save, exact replay of 33 frames, 0.000 mm;
   capture note §2.6).
 - **Open, review** ([phase 3 review](reports/2026-12-03-usb-phase3-review.md), 3 medium, 9 low;
-  the fixes belong to the USB session and most need the scanner and Windows): a failed source is
-  reopened with no pause, the `connect` script step can pick the simulator, `disconnect` then
-  `quit` does not wait for the stop sequence, the USB stop no longer waits for the reader, and an
-  unplug is never reported. No automated test covers the USB stream lifecycle.
+  2 low (docs) are done below, the rest belong to the USB session and most need the scanner and
+  Windows): a failed source is reopened with no pause, the `connect` script step can pick the
+  simulator, `disconnect` then `quit` does not wait for the stop sequence, the USB stop no longer
+  waits for the reader, and an unplug is never reported. No USB restart yet (`Control::reboot` has
+  no caller; nothing sends `sync; reboot` through selector 7). No automated test covers the USB
+  stream lifecycle.
 - **Done, review (2026-12-04 docs refresh):** HANDOFF §3 now says what to do when the media
-  server hangs over USB (Stop / Disconnect, then a power cycle; the Wi-Fi restart if the scanner
-  is also on Wi-Fi), and the docs agree that a scripted app run over USB worked.
+  server hangs over USB (Stop / Disconnect, wait about ten seconds, then a power cycle; the
+  Wi-Fi restart if the scanner is also on Wi-Fi), and the docs agree that a scripted app run over
+  USB worked. The USB restart itself is still open (above).
 - **Open, needs the scanner:** plug / unplug while the app runs, a scan with a moving scanner,
   colour (no frames yet), VCSEL / Hybrid 640x2560 / laser modes over USB, a flat-target check,
   and the transport shown in the app's device list (the list shows it in the scripted run; not

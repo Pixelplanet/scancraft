@@ -29,16 +29,21 @@ Docs only. Each status claim was checked against `git log` on `dev` (head `521fd
   before `dev_release.sh`, with the reason: the installer needs Wine and a fresh sandbox has none.
   Without it `build_windows.sh` prints "no Wine found" and builds no installer, and
   `dev_release.sh` exits 1 ("missing ...exe"), also with `DRY_RUN=1` (`dev_release.sh` lines
-  90-92 run before the `DRY_RUN` check). The same command in
-  `docs/handover/2026-12-03-for-the-usb-session.md` §4 got the same step.
+  90-92 run before the release step's `DRY_RUN` check, line 117). The handover note
+  `docs/handover/2026-12-03-for-the-usb-session.md` §4 now points to that command instead of a
+  shortened copy (second round: the copy lacked the apt step for clang, lld, llvm and Xvfb).
 - **F3, USB restart:** HANDOFF §3 now says: over USB with Wi-Fi off there is no restart yet; if
   the media server hangs, Stop / Disconnect in the app, then power-cycle the scanner; if the
   scanner is also on Wi-Fi, `tools/scanner/scanner_reboot.sh <ip>` works as before. The other
-  rules of §3 are unchanged.
+  rules of §3 are unchanged. The AGENTS.md 2026-12-04 entry was changed to match. Second round:
+  §3 says to wait about ten seconds after Disconnect before the power cycle (the app says
+  "Disconnected" at once while the stop sequence still runs, `app.rs` `disconnect()`), and
+  open-issues §4.3 keeps the missing USB restart open (only the docs finding is done).
 - **F4, review counts:** the review lists 3 distinct medium findings (its item 4 repeats item 1)
   and 9 low ones. Every quote (HANDOFF §1, open-issues top list and §4.3, the phase 3 capture
   note §3, docs/README.md, this branch's AGENTS.md entry) and the review's own header now say
-  3 medium, 9 low (12 distinct findings). The two low findings this branch resolves (HANDOFF §3
+  3 medium, 9 low (12 distinct findings; second round: the review header now says one medium and
+  one low were raised twice, 1 refuted). The two low findings this branch resolves (HANDOFF §3
   had no USB recovery; the docs disagreed on whether the app was tried over USB) are marked done
   in open-issues §4.3.
 - **F5:** open-issues "Fixed since" says a scripted app run over USB works, not yet tried by hand

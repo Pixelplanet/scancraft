@@ -1,4 +1,4 @@
-# Handover (2026-11-17, updated 2026-12-03)
+# Handover (2026-11-17, updated 2026-12-04)
 
 For whoever continues this work, in particular on a machine other than the one it was developed
 on. Read this, then [architecture/scan-modes.md](architecture/scan-modes.md) (what works) and
@@ -19,7 +19,8 @@ after it (the evening integration `agent/integ-1203c` and the USB session):
   recorded) and the solid-surgery verification fixes. Reports:
   `reports/2026-12-03-{align-rim-slide,ui-round-4,live-ai-mask,solid-surgery}.md`.
 - **USB phase 3** (`039589a`..`4fa5cfa`) and its post-merge review
-  ([report](reports/2026-12-03-usb-phase3-review.md): 3 medium, 9 low, for the USB session; note
+  ([report](reports/2026-12-03-usb-phase3-review.md): 3 medium, 9 low, for the USB session; the
+  two low ones about the docs are done; note
   [handover/2026-12-03-for-the-usb-session.md](handover/2026-12-03-for-the-usb-session.md)).
 - **Two user decisions (2026-12-03):** Make Solid's **Close tunnels is off by default** (it closes
   real holes scanned from one side on 5 of 12 plate variants and nothing separates them from
@@ -311,8 +312,9 @@ These are not style preferences; breaking them hangs the scanner's media server.
 - **USB with Wi-Fi off has no restart yet.** `tools/scanner/scanner_reboot.sh <ip>` works only
   over Wi-Fi; nothing sends `sync; reboot` through the USB shell selector (`Control::reboot` has
   no caller; [review](reports/2026-12-03-usb-phase3-review.md)). If the media server hangs over
-  USB: Stop / Disconnect in the app first, then power-cycle the scanner. If the scanner is also
-  on Wi-Fi, `tools/scanner/scanner_reboot.sh <ip>` works as before.
+  USB: Stop / Disconnect in the app first, wait about ten seconds (the app says "Disconnected" at
+  once, but the stop sequence still runs in the background), then power-cycle the scanner. If the
+  scanner is also on Wi-Fi, `tools/scanner/scanner_reboot.sh <ip>` works as before.
 - **Lasers.** The driver switches the laser diodes off at stop (`0x483`, `0xb04 0`). After a
   crashed tool the blue lines can stay on: run any mode once and stop it cleanly, or restart the
   scanner.
