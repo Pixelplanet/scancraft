@@ -346,7 +346,6 @@ fn read_opened(dir: &std::path::Path) -> Result<OpenedProject, String> {
     })
 }
 
-/// Removes a leftover working folder that holds nothing to recover.
 /// When a leftover was last changed: the newest changed file in it, else when its bundle was last
 /// saved or opened.
 fn last_change(l: &workdir::Leftover) -> std::time::SystemTime {
@@ -359,35 +358,122 @@ fn last_change(l: &workdir::Leftover) -> std::time::SystemTime {
     newest.unwrap_or_else(|| UNIX_EPOCH + Duration::from_secs(l.state.as_ref().map_or(0, |s| s.saved.unwrap_or(s.opened))))
 }
 
+/// Whether two leftovers belong to the same bundle file: by the file's canonical path when it
+/// exists (one bundle opened through a mapped drive and its network path, a junction or a link is
+/// one bundle), else by spelling.
+fn same_bundle(a: &(PathBuf, Option<PathBuf>), b: &(PathBuf, Option<PathBuf>)) -> bool {
+    match (&a.1, &b.1) {
+        (Some(x), Some(y)) => same_path(x, y),
+        _ => same_path(&a.0, &b.0),
+    }
+}
+
 /// One entry per bundle for the recovery question: of several working folders of one bundle (the
 /// app ended by an installer more than once) the one with something to recover that changed last
 /// represents it. Returns the entries (in the order of their first appearance) and, for each
-/// represented entry, the other folders of its bundle. Folders without a readable state are
-/// never grouped.
-fn group_by_bundle(list: Vec<workdir::Leftover>) -> (Vec<workdir::Leftover>, std::collections::HashMap<PathBuf, Vec<PathBuf>>) {
+/// represented entry, the other folders of its bundle with their status. Bundles are matched by
+/// [`same_bundle`]. Folders without a readable state are never grouped.
+fn group_by_bundle(list: Vec<workdir::Leftover>) -> (Vec<workdir::Leftover>, std::collections::HashMap<PathBuf, Vec<workdir::Leftover>>) {
     use scancraft_io::workdir::LeftoverStatus as S;
-    let mut groups: Vec<Vec<workdir::Leftover>> = Vec::new();
+    let mut groups: Vec<(Option<(PathBuf, Option<PathBuf>)>, Vec<workdir::Leftover>)> = Vec::new();
     for l in list {
-        let same = l.state.as_ref().and_then(|s| groups.iter().position(|g| g[0].state.as_ref().is_some_and(|o| same_path(&o.bundle, &s.bundle))));
+        let key = l.state.as_ref().map(|s| (s.bundle.clone(), std::fs::canonicalize(&s.bundle).ok()));
+        let same = key.as_ref().and_then(|k| groups.iter().position(|(gk, _)| gk.as_ref().is_some_and(|gk| same_bundle(gk, k))));
         match same {
-            Some(i) => groups[i].push(l),
-            None => groups.push(vec![l]),
+            Some(i) => groups[i].1.push(l),
+            None => groups.push((key, vec![l])),
         }
     }
     let mut out = Vec::new();
     let mut more = std::collections::HashMap::new();
-    for mut g in groups {
+    for (_, mut g) in groups {
         // The best representative: recoverable first, then the newest change.
         let best = (0..g.len()).max_by_key(|&i| (matches!(g[i].status, S::Orphaned { .. }), last_change(&g[i]))).unwrap_or(0);
         let rep = g.remove(best);
         if !g.is_empty() {
-            more.insert(rep.dir.clone(), g.into_iter().map(|l| l.dir).collect());
+            more.insert(rep.dir.clone(), g);
         }
         out.push(rep);
     }
     (out, more)
 }
 
+/// How a leftover's bundle file stands against the copy the folder was last opened or saved
+/// from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BundleNow {
+    /// The same file (or a new bundle that was never written and still is not).
+    Same,
+    /// Changed by someone else since, and newer.
+    Changed,
+    /// A file older than the one recorded (an older copy put back): the folder may hold the
+    /// only copy of the last save.
+    Older,
+    /// The file is gone (deleted or moved): the folder may be the only copy.
+    Missing,
+    /// The bundle's folder cannot be reached (a drive that is not connected): the folder may be
+    /// the only copy, and it cannot be opened until the folder is back.
+    Unreachable,
+}
+
+fn bundle_now(s: &workdir::WorkState) -> BundleNow {
+    match std::fs::metadata(&s.bundle) {
+        Ok(m) => {
+            let mtime = scancraft_io::fsutil::mtime_ns(&m);
+            if (m.len(), mtime) == (s.bundle_size, s.bundle_mtime_ns) {
+                BundleNow::Same
+            } else if mtime < s.bundle_mtime_ns {
+                BundleNow::Older
+            } else {
+                BundleNow::Changed
+            }
+        }
+        Err(_) if (s.bundle_size, s.bundle_mtime_ns) == (0, 0) => BundleNow::Same,
+        Err(_) if s.bundle.parent().is_some_and(|p| !p.is_dir()) => BundleNow::Unreachable,
+        Err(_) => BundleNow::Missing,
+    }
+}
+
+/// What the recovery question says about a leftover's bundle, if anything (`short`: for the other
+/// folders of a grouped entry, where the bundle-wide notes were already said).
+fn bundle_note(l: &workdir::Leftover, short: bool) -> Option<&'static str> {
+    let now = bundle_now(l.state.as_ref()?);
+    match (now, short) {
+        (BundleNow::Same, _) => None,
+        (BundleNow::Changed, false) => Some("the bundle was changed since, so save it under a new name"),
+        (BundleNow::Changed, true) => Some("the bundle was changed since"),
+        (BundleNow::Older, false) => Some("the bundle there is older than this folder: it may be the only copy of the last save"),
+        (BundleNow::Older, true) => Some("the bundle there is older than this folder"),
+        (BundleNow::Missing, false) => Some("the bundle file is missing: this folder may be the only copy"),
+        (BundleNow::Unreachable, false) => Some("the bundle's folder cannot be reached: this folder may be the only copy; connect its drive, then Open"),
+        (BundleNow::Missing | BundleNow::Unreachable, true) => None,
+    }
+}
+
+/// What a leftover holds, for the recovery question (`short`: see [`bundle_note`]).
+fn leftover_what(l: &workdir::Leftover, short: bool) -> String {
+    use scancraft_io::workdir::LeftoverStatus as S;
+    match &l.status {
+        S::Orphaned { changed, .. } => {
+            let mut w = match changed.len() {
+                0 => "no changed files".to_string(),
+                1 => "1 changed file".to_string(),
+                n => format!("{n} changed files"),
+            };
+            if let Some(note) = bundle_note(l, short) {
+                w.push_str(if short { ", " } else { "; " });
+                w.push_str(note);
+            }
+            w
+        }
+        S::Incomplete => "unpacking stopped part-way: nothing to recover".to_string(),
+        S::Closing => "its removal stopped part-way: nothing to recover".to_string(),
+        S::Damaged(why) => format!("cannot be read ({why}): nothing to recover"),
+        S::InUse(_) => "in use".to_string(),
+    }
+}
+
+/// Removes a leftover working folder that holds nothing to recover.
 fn discard_quietly(dir: &std::path::Path) {
     match workdir::discard(dir) {
         Ok(()) => log::info!("removed the working folder {} (nothing unsaved in it)", dir.display()),
@@ -1905,15 +1991,27 @@ impl ScanCraftApp {
             return;
         }
         self.spawn_job("Recovering unsaved work", move || {
+            // The bundle's lock lives beside it: without its folder (a drive that is not
+            // connected) nothing can be locked. The folder stays for the next start.
+            if let Some(state) = std::fs::read(dir.join(workdir::STATE_FILE)).ok().and_then(|b| serde_json::from_slice::<workdir::WorkState>(&b).ok()) {
+                if bundle_now(&state) == BundleNow::Unreachable {
+                    let folder = state.bundle.parent().map(|p| p.display().to_string()).unwrap_or_default();
+                    return JobResult::Failed(format!("Could not recover {}: {folder} cannot be reached · connect its drive and start ScanCraft again; the working folder is kept", dir.display()));
+                }
+            }
             let work = match WorkFolder::recover(&dir) {
                 Ok(w) => w,
                 Err(e) => return JobResult::Failed(format!("Could not recover {}: {e}", dir.display())),
             };
+            let missing = !work.bundle().exists();
             match read_opened(work.dir()) {
                 Ok(mut opened) => {
                     opened.path = work.bundle().to_path_buf();
                     opened.store = Store::bundle(work);
                     opened.recovered = true;
+                    if missing {
+                        opened.notice = Some("its bundle file was missing: Save writes it again".into());
+                    }
                     JobResult::Opened(Box::new(opened))
                 }
                 // The folder stays (listed again at the next start).
@@ -1962,10 +2060,13 @@ impl ScanCraftApp {
 
     /// At start: the working folders that a crashed ScanCraft left behind, under the
     /// working-folder root and the earlier ones (an earlier root with nothing left in it is
-    /// forgotten). Those with nothing to recover (no change since the last save, bundle
-    /// unchanged) and stopped removals are removed at once; the others are put to the user in one
-    /// question (`recovery`). Folders of a running ScanCraft and folders that are not working
-    /// folders are left alone.
+    /// forgotten). Those with nothing to recover (no changed files since the last save, whether or
+    /// not the bundle was changed by someone else meanwhile) and stopped removals are removed at
+    /// once, except when the bundle file is missing, cannot be reached or is older than the
+    /// folder's last save: then the folder may be the only copy and is asked about. The others
+    /// are put to the user in one question (`recovery`), one entry per bundle (several folders of
+    /// one bundle: `recovery_more`). Folders of a running ScanCraft and folders that are not
+    /// working folders are left alone.
     pub fn check_leftovers(&mut self) {
         use scancraft_io::workdir::LeftoverStatus as S;
         let mut ask = Vec::new();
@@ -1975,8 +2076,10 @@ impl ScanCraftApp {
                 match &l.status {
                     S::InUse(_) => {}
                     // Nothing changed in it since the last save: nothing to recover, whether or not
-                    // the bundle file was changed meanwhile (the bundle holds everything it had).
-                    S::Orphaned { changed, .. } if changed.is_empty() => discard_quietly(&l.dir),
+                    // the bundle file was changed meanwhile (that bundle holds the last save or a
+                    // newer one). A bundle that is missing, cannot be reached or is older than
+                    // the last save may have lost it: then the folder is the copy, asked about.
+                    S::Orphaned { changed, .. } if changed.is_empty() && l.state.as_ref().is_none_or(|s| matches!(bundle_now(s), BundleNow::Same | BundleNow::Changed)) => discard_quietly(&l.dir),
                     S::Closing => discard_quietly(&l.dir),
                     // Not a working folder (no state file): never touched.
                     S::Damaged(_) if !l.dir.join(workdir::STATE_FILE).is_file() => {}
@@ -2007,8 +2110,7 @@ impl ScanCraftApp {
             lines.push(format!("• {} ({})", dir.display(), scancraft_io::fsutil::format_bytes(*bytes)));
         }
         lines.push("Each pass-<n> folder can be replayed with scancraft --replay-pass <folder> <n>. Keep leaves them for later (asked again at the next start); Delete removes them.".to_string());
-        lines.join("
-")
+        lines.join("\n")
     }
 
     /// Deletes the recordings of never-saved projects that a crash left.
@@ -2022,36 +2124,38 @@ impl ScanCraftApp {
         }
     }
 
-    /// The recovery question's message: one line per bundle, with how many working folders it
-    /// has when there are several (Open takes the most recently changed one).
+    /// The recovery question's message: one line per bundle. A bundle with several working
+    /// folders says what each of them holds, that Open takes the newest and leaves the others for
+    /// the next start, and that Discard removes all of them with their changes.
     pub fn recovery_message(&self) -> String {
-        use scancraft_io::workdir::LeftoverStatus as S;
         let Some(list) = &self.recovery else { return String::new() };
-        let mut lines = vec!["ScanCraft did not close normally. These opened bundles have changes that were not saved:".to_string()];
+        let mut lines = vec!["ScanCraft did not close normally. It left working folders of these bundles:".to_string()];
+        let mut grouped = false;
         for l in list {
             let bundle = l.state.as_ref().and_then(|s| s.bundle.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| l.dir.display().to_string());
-            let what = match &l.status {
-                S::Orphaned { changed, bundle_changed } => {
-                    let n = changed.len();
-                    let mut w = format!("{n} changed file{}", if n == 1 { "" } else { "s" });
-                    if *bundle_changed {
-                        w.push_str("; the bundle was changed or moved since, so save it under a new name");
-                    }
-                    w
+            let what = leftover_what(l, false);
+            match self.recovery_more.get(&l.dir).filter(|o| !o.is_empty()) {
+                Some(others) => {
+                    grouped = true;
+                    let n = others.len() + 1;
+                    let rest: Vec<String> = others.iter().map(|o| leftover_what(o, true)).collect();
+                    let changes = std::iter::once(l).chain(others).any(|o| matches!(&o.status, scancraft_io::workdir::LeftoverStatus::Orphaned { changed, .. } if !changed.is_empty()));
+                    lines.push(format!(
+                        "• {bundle}: {n} working folders. Open takes the newest: {what}. {} for the next start: {}. Discard removes {}{}.",
+                        if others.len() == 1 { "The other stays" } else { "The others stay" },
+                        rest.join("; "),
+                        if n == 2 { "both".to_string() } else { format!("all {n}") },
+                        if changes { ", with all their changes" } else { "" },
+                    ));
                 }
-                S::Incomplete => "unpacking stopped part-way: nothing to recover".to_string(),
-                S::Closing => "its removal stopped part-way: nothing to recover".to_string(),
-                S::Damaged(why) => format!("cannot be read ({why}): nothing to recover"),
-                S::InUse(_) => "in use".to_string(),
-            };
-            let others = self.recovery_more.get(&l.dir).map_or(0, Vec::len);
-            if others > 0 {
-                lines.push(format!("• {bundle}: {} working folders; Open takes the most recently changed ({what}); Discard removes all {}", others + 1, others + 1));
-            } else {
-                lines.push(format!("• {bundle}: {what}"));
+                None => lines.push(format!("• {bundle}: {what}")),
             }
         }
-        lines.push("Open them as tabs to save them, discard them, or decide at the next start.".into());
+        lines.push(if grouped {
+            "Open opens the newest folder of each bundle as a tab, Discard removes every listed folder, Later asks again at the next start.".into()
+        } else {
+            "Open them as tabs to save them, discard them, or decide at the next start.".into()
+        });
         lines.join("\n")
     }
 
@@ -2066,14 +2170,15 @@ impl ScanCraftApp {
         }
     }
 
-    /// The recovery question's Discard: removes every listed working folder.
+    /// The recovery question's Discard: removes every listed working folder, the other folders of
+    /// a grouped bundle included.
     pub fn discard_leftovers(&mut self) {
         let mut failed = Vec::new();
         let list = self.recovery.take().unwrap_or_default();
         let mut more = std::mem::take(&mut self.recovery_more);
         let mut count = 0;
         for l in &list {
-            for dir in std::iter::once(l.dir.clone()).chain(more.remove(&l.dir).unwrap_or_default()) {
+            for dir in std::iter::once(l.dir.clone()).chain(more.remove(&l.dir).unwrap_or_default().into_iter().map(|o| o.dir)) {
                 count += 1;
                 if let Err(e) = workdir::discard(&dir) {
                     failed.push(format!("{} ({e})", dir.display()));
@@ -2232,7 +2337,10 @@ impl ScanCraftApp {
             });
         }
         if opened.recovered {
-            self.say(Tone::Success, format!("Recovered {} · {passes} · Save writes the changes into the bundle", self.project.name));
+            match opened.notice {
+                Some(notice) => self.say(Tone::Warning, format!("Recovered {} · {passes} · {notice}", self.project.name)),
+                None => self.say(Tone::Success, format!("Recovered {} · {passes} · Save writes the changes into the bundle", self.project.name)),
+            }
         } else if opened.read_only {
             self.say(Tone::Warning, format!("Opened {} · {passes} · nothing is written where it is: Save asks for a new place", self.project.name));
         } else if let Some(notice) = opened.notice {

@@ -679,9 +679,10 @@ pub struct ScanCraftApp {
     pub prefs_path: Option<std::path::PathBuf>,
     /// Working folders a crash left behind, waiting for the Open / Discard / Later question.
     pub recovery: Option<Vec<scancraft_io::workdir::Leftover>>,
-    /// For an entry of `recovery` (by its folder): the other working folders of the same bundle.
-    /// The question names the bundle once; Discard removes them too.
-    pub recovery_more: std::collections::HashMap<std::path::PathBuf, Vec<std::path::PathBuf>>,
+    /// For an entry of `recovery` (by its folder): the other working folders of the same bundle,
+    /// with their own status. The question names the bundle once and says what each of them
+    /// holds; Open takes only the entry, Discard removes them too.
+    pub recovery_more: std::collections::HashMap<std::path::PathBuf, Vec<scancraft_io::workdir::Leftover>>,
     /// Staging folders with raw recordings of never-saved projects that a crash left behind
     /// (path, bytes), waiting for the Keep / Delete question.
     pub orphan_captures: Vec<(std::path::PathBuf, u64)>,
@@ -9992,8 +9993,13 @@ mod tests {
         std::fs::copy(&a, &b).unwrap();
         app.shutdown();
         // Three working folders of Bracket (the app was ended by an installer more than once; the
-        // middle one changed last, the last one has no change at all) and one of Cover.
+        // middle one changed last, the last one has no change at all) and one of Cover. The
+        // older one holds two changes of its own that the newest does not have, and the bundle
+        // was saved again after it was opened.
         let older = leftover_of(&a, &root, Some("first"));
+        std::fs::write(older.join("pass-1").join("more.txt"), b"older work").unwrap();
+        let resaved = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+        std::fs::File::options().write(true).open(&a).unwrap().set_modified(resaved).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(50));
         let newest = leftover_of(&a, &root, Some("second"));
         let quiet = leftover_of(&a, &root, None);
@@ -10010,7 +10016,14 @@ mod tests {
         assert_eq!(list.len(), 2, "one entry per bundle: {}", next.recovery_message());
         let message = next.recovery_message();
         assert_eq!(message.matches("Bracket.scancraftz").count(), 1, "{message}");
-        assert!(message.contains("Bracket.scancraftz: 2 working folders; Open takes the most recently changed"), "{message}");
+        // The older folder's own changes are named, and Discard says it removes them too.
+        assert!(
+            message.contains("Bracket.scancraftz: 2 working folders. Open takes the newest: 1 changed file. The other stays for the next start: 2 changed files, the bundle was changed since. Discard removes both, with all their changes."),
+            "{message}"
+        );
+        assert!(message.contains("Discard removes every listed folder"), "{message}");
+        assert!(!message.contains("Open them as tabs"), "a grouped entry does not open everything: {message}");
+        assert_eq!(next.recovery_more.get(&newest).map(|o| o.iter().map(|o| o.dir.clone()).collect::<Vec<_>>()), Some(vec![older.clone()]));
         assert!(message.contains("Cover.scancraftz: 1 changed file"), "{message}");
         let bracket = list.iter().find(|l| l.dir == newest).expect("the newest folder stands for its bundle");
         assert!(bracket.state.as_ref().is_some_and(|s| s.bundle == a));
@@ -10033,6 +10046,107 @@ mod tests {
             assert!(!d.exists() || d == &cover && false, "{} is removed: {}", d.display(), again.status);
         }
         assert!(again.status.starts_with("Discarded"), "{}", again.status);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_leftover_whose_bundle_is_missing_unreachable_or_older_is_asked_about_and_can_be_recovered() {
+        let dir = temp_dir("recovery-missing");
+        let root = dir.join("work");
+        let mut app = app();
+        app.prefs.work_root = Some(root.clone());
+        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+        let bracket = dir.join("Bracket.scancraftz");
+        app.save_project(bracket.clone());
+        finish_job(&mut app);
+        app.shutdown();
+        let usb = dir.join("usb");
+        std::fs::create_dir_all(&usb).unwrap();
+        let (lid, cover) = (usb.join("Lid.scancraftz"), dir.join("Cover.scancraftz"));
+        std::fs::copy(&bracket, &lid).unwrap();
+        std::fs::copy(&bracket, &cover).unwrap();
+        // Saved, then the app was ended: none of the folders holds a change of its own.
+        let gone = leftover_of(&bracket, &root, None);
+        let unreachable = leftover_of(&lid, &root, None);
+        let older = leftover_of(&cover, &root, None);
+        // Then the bundle was deleted, its drive taken away, and an older copy put back.
+        std::fs::remove_file(&bracket).unwrap();
+        std::fs::remove_dir_all(&usb).unwrap();
+        let earlier = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        std::fs::File::options().write(true).open(&cover).unwrap().set_modified(earlier).unwrap();
+
+        let mut next = self::app();
+        next.prefs.work_root = Some(root.clone());
+        next.check_leftovers();
+        for d in [&gone, &unreachable, &older] {
+            assert!(d.exists(), "{} may be the only copy: never removed quietly", d.display());
+        }
+        assert_eq!(next.recovery.as_ref().map(Vec::len), Some(3), "{}", next.recovery_message());
+        let message = next.recovery_message();
+        assert!(message.contains("Bracket.scancraftz: no changed files; the bundle file is missing: this folder may be the only copy"), "{message}");
+        assert!(message.contains("Lid.scancraftz: no changed files; the bundle's folder cannot be reached: this folder may be the only copy"), "{message}");
+        assert!(message.contains("Cover.scancraftz: no changed files; the bundle there is older than this folder"), "{message}");
+
+        // Open works without the bundle file, and Save writes it again.
+        next.recovery = None;
+        next.recover_project(gone.clone());
+        finish_job(&mut next);
+        assert_eq!(next.passes.len(), 1, "{}", next.status);
+        assert!(next.dirty() && next.status.contains("bundle file was missing: Save writes it again"), "{}", next.status);
+        let path = next.project.path.clone().unwrap();
+        assert_eq!(path, bracket);
+        next.save_project(path);
+        finish_job(&mut next);
+        assert_eq!(bundle_passes(&bracket), 1, "{}", next.status);
+        next.close_active_tab();
+        assert!(!gone.exists());
+
+        // Without the bundle's folder nothing can be locked: it says so and keeps the folder.
+        let mut other = self::app();
+        other.prefs.work_root = Some(root.clone());
+        other.recover_project(unreachable.clone());
+        finish_job(&mut other);
+        assert!(other.passes.is_empty());
+        assert!(other.status.contains("cannot be reached") && other.status.contains("the working folder is kept"), "{}", other.status);
+        assert!(unreachable.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn one_bundle_reached_by_two_spellings_is_one_entry_in_the_recovery_question() {
+        let dir = temp_dir("recovery-alias");
+        let root = dir.join("work");
+        let real = dir.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let mut app = app();
+        app.prefs.work_root = Some(root.clone());
+        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+        let bundle = real.join("Bracket.scancraftz");
+        app.save_project(bundle.clone());
+        finish_job(&mut app);
+        app.shutdown();
+        // A second way to the same folder (a junction here; a mapped drive and its network path
+        // in practice).
+        let alias = dir.join("alias");
+        #[cfg(windows)]
+        {
+            let ok = std::process::Command::new("cmd").arg("/C").arg("mklink").arg("/J").arg(&alias).arg(&real).output().unwrap();
+            assert!(ok.status.success(), "{}", String::from_utf8_lossy(&ok.stderr));
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let first = leftover_of(&bundle, &root, Some("first"));
+        let second = leftover_of(&alias.join("Bracket.scancraftz"), &root, Some("second"));
+        assert!(!crate::storage::same_path(&bundle, &alias.join("Bracket.scancraftz")));
+
+        let mut next = self::app();
+        next.prefs.work_root = Some(root.clone());
+        next.check_leftovers();
+        let message = next.recovery_message();
+        assert_eq!(next.recovery.as_ref().map(Vec::len), Some(1), "{message}");
+        assert!(message.contains("Bracket.scancraftz: 2 working folders"), "{message}");
+        assert!(first.exists() && second.exists());
+        let _ = std::fs::remove_dir_all(&alias);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
