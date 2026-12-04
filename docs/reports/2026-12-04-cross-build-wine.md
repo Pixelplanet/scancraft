@@ -14,14 +14,19 @@ application code. Sandbox: 6 CPU, 14 GB, no swap, Debian 13 (DHI), kernel 7.0.14
   for that ever ends.
 - **Fix:** install `libfontconfig1`; the scripts now check for it before downloading anything, and
   every Wine start (`wineboot`, `wineserver -w`, the Inno Setup install, `ISCC.exe`, `winepath`,
-  the installer smoke test) is bounded by a time limit and a watchdog that stops Wine when
-  `explorer.exe` processes pile up or memory runs low (`packaging/cross/wine_guard.sh`).
-- **Measured after the fix, from a fresh Wine cache, twice plus a fully cold third run:** the
-  prefix takes 11 s, the whole `setup_wine.sh` 18-20 s, the chain finishes with the zip, the
-  installer, the tarball, `SHA256SUMS` and a `pe-checks.txt` without a warning; peak memory of the
-  whole chain 2.7 GB.
-- **Speed:** the Linux tarball (98-117 s) now builds beside the Windows build, during the SDK
-  download (network-bound, CPUs 58 % idle). Cold chain 10 min 54 s (run 3).
+  the installer smoke test) is bounded by a time limit and a watchdog that stops the Wine
+  processes of its own prefix when `explorer.exe` processes pile up or Wine itself uses too much
+  memory (`packaging/cross/wine_guard.sh`; reworked after an independent review, section 8).
+- **Measured after the fix:** the prefix takes 11 s, the whole `setup_wine.sh` 16-20 s. Four chains
+  ran from a fresh Wine cache (three before the review fixes, plus the **final run on a clean tree
+  at `a1631bd`** with SDK, target dir, Inno download and sccache all cold: 10 min 58 s). Each ended
+  with the zip, the installer, the tarball, `SHA256SUMS` and a `pe-checks.txt` without a warning.
+  Peak memory: 4.3 GB used (cold compile), at least 9.8 GB available.
+- **Speed:** the Linux tarball (98-210 s, depending on sccache) now builds beside the Windows
+  build, inside the 7-8.5 min SDK step. That step is **not network-bound** as first written: the
+  network is idle for most of it and `cargo-xwin` uses about two of six cores (section 6).
+- **Not tested:** that two runs of the same commit give the same timings (the runs had different
+  inputs, see section 5) and that the artifacts are reproducible byte for byte.
 
 ## 1. Watching first
 
@@ -66,6 +71,9 @@ every 2 s, 100 s limit):
 | WoW64 32-bit prefix setup | the storm happens before any 32-bit program starts |
 | change of the image | yes: `libfontconfig.so.1` is absent (below) |
 
+(The rows of this table were run interactively; their outputs were not kept as files. What was
+kept is the trace evidence below and the A/B, in `dist/diag-evidence.txt`.)
+
 What the traces show (`dist/diag-evidence.txt`):
 
 1. `WINEDEBUG=err+all`: `err:msg:get_server_queue_handle Cannot get server thread queue` and
@@ -99,77 +107,103 @@ is how the requirement got lost.
 
 - `wine_guard.sh` (sourced by the three scripts that start Wine):
   - `wine_check_host_libs`: refuses early (before the 228 MB download) when `libfontconfig.so.1` or
-    `libfreetype.so.6` is missing, with the apt command. (Looks in the library directories; the
-    pool image's `ld.so.cache` does not list them although `dlopen` finds them.)
-  - `wine_guarded SECONDS CMD...`: `timeout --kill-after=10`, plus a once-a-second watchdog:
-    more than `WINE_MAX_EXPLORERS` (6) `explorer.exe` processes, or less than `WINE_MIN_AVAIL_MB`
-    (1500) available memory, stops all Wine processes of the user (`wineserver -k`, then SIGKILL by
-    executable path) and returns 125; a timeout returns 124.
-  - Tested: broken Wine (fontconfig removed): `Wine stopped: 251 explorer.exe processes ...`
-    after 2 s, rc 125, memory unchanged (used 572 MB); `wine_guarded 3 sleep 30` rc 124 with the
-    message; low-memory rule simulated with `WINE_MIN_AVAIL_MB=999999` rc 125; `true` rc 0 and a
-    failing command's own exit code passes through.
-- `setup_wine.sh`: preflight, `wineboot -i` under `wine_guarded` (240 s), wait for `syswow64/
-  kernel32.dll` at most 60 s (was 180), `wineserver -w` under `wine_guarded` (90 s; was unbounded
+    `libfreetype.so.6` is missing, with the apt command. (Looks in the library directories;
+    `ldconfig -p` listed only 26 entries on the pool image although `dlopen` finds the libraries.)
+    It runs in `setup_wine.sh` (first thing), in `build_windows.sh` (right after the prerequisites,
+    unless `SKIP_INSTALLER=1` or Docker mode, so a missing library does not cost the SDK download
+    and the compile before it shows) and in `test_installer_wine.sh`.
+  - `wine_guarded SECONDS CMD...`: `timeout --kill-after=10`, plus a once-a-second watchdog over
+    the Wine processes **of the command's `WINEPREFIX`** (executable name `wine*`, `WINEPREFIX` in
+    `/proc/<pid>/environ`; nothing else is ever signalled): more than `WINE_MAX_EXPLORERS` (6)
+    `explorer.exe`, or Wine's own resident memory above `WINE_MAX_RSS_MB` (6000), or less than
+    `WINE_MIN_AVAIL_MB` (1500) available **and** Wine above `WINE_LOW_MEM_RSS_MB` (1500) of it.
+    Then `wineserver -k` and SIGKILL of those processes; exit 125. A timeout is 124; any other exit
+    status passes through.
+  - Messages go to the stderr the caller had when sourcing the file, also when the call itself
+    redirects stderr.
+  - Test results: section 8 and `dist/diag-guard-tests.txt`.
+- `setup_wine.sh`: preflight, `wineboot -i` and the wait for `syswow64/kernel32.dll` (at most 60 s,
+  was 180) as one `wine_guarded` command (240 s), `wineserver -w` under `wine_guarded` (90 s; was unbounded
   and was where the first sandbox hung), prints the prefix time. The prefix is also re-made when
   `system.reg` is missing.
-- `build_windows.sh`: preflight and "no ready prefix" check before installing Inno Setup; the
+- `build_windows.sh`: early preflight (see above) and "no ready prefix" check before installing Inno Setup; the
   Inno Setup install (300 s), `ISCC.exe` (600 s) and `winepath` (60 s) run bounded.
 - `test_installer_wine.sh`: the same preflight; every `timeout N wine ...` is `wine_guarded N wine ...`.
 - No `ulimit -n` cap: measured not to matter, so not added.
+- `dev_release.sh`: the Linux tarball builds beside the Windows build (section 6).
 - `README.md`: prerequisites (libfontconfig1), "If Wine misbehaves", the pool command with
   `libfontconfig1`, measured times. `.gitignore`: `/dist/` (the job output folder; the
   sampler logs there are artifacts, not commits).
 
-## 5. Proof: the chain, three times
+## 5. Proof: the chain, four runs
 
 `setup_wine.sh` from an empty `winehq` cache, then
 `SCANCRAFT_ACCEPT_MSVC_LICENSE=1 DRY_RUN=1 OUT=$PWD/dist packaging/cross/dev_release.sh`
-(logs `dist/diag-run{1,2,3}.txt`, samples `dist/diag-sampler.txt`, steps `dist/diag-steps.txt`):
+(logs `dist/diag-run{1,2,3}.txt`, samples `dist/diag-sampler.txt`, steps `dist/diag-steps.txt`).
+What was cold in each run, and which tree it built:
 
-| Step | Run 1 (cold SDK, serial tarball) | Run 2 (Wine cache fresh, SDK and target warm) | Run 3 (everything cold, tarball beside the build) |
-| --- | --- | --- | --- |
-| `setup_wine.sh` (download, unpack, prefix) | 20 s (prefix 11 s), peak used 949 MB | 18 s, 892 MB | 18 s, 879 MB |
-| SDK/CRT download (`xwin`, 631 MB) | 8 min 24 s, 813 MB | 0 | 8 min 35 s, 972 MB (alone), 2.3 GB while the tarball built beside it |
-| Windows cargo build | 3 min 15 s after the download, peak 2.7 GB | 71 s (app relink only), 2.1 GB | 1 min 57 s, 2.2 GB |
-| Inno Setup install + `ISCC.exe` | 19 s, 961 MB | 17 s, 1.0 GB | 17 s, 1.0 GB |
-| Linux tarball | 98 s, 2.2 GB | 2 s | 117 s, hidden in the download |
-| whole `dev_release.sh` | 13 min 44 s | 1 min 35 s | **10 min 54 s** |
+| Run | Tree | Wine cache | SDK, target dir | sccache |
+| --- | --- | --- | --- | --- |
+| 1 | started at `f830790`; `4097e9d` was committed while it ran, so the scripts changed under it | fresh | cold | cold |
+| 2 | `4097e9d` | fresh | warm | warm |
+| 3 | `20da21b` plus uncommitted edits (dirty tree) | fresh | cold | warm |
+| final | `a1631bd`, clean tree | fresh | cold | **cold** (`SCCACHE_RECACHE=1`: 960 requests, 833 misses) |
 
-(Run 1 compiled with a cold sccache, runs 2 and 3 with a warm one; the tarball's saving is the
-117 s it no longer adds.) Each run produced the zip (22.5 MB), `ScanCraft-Setup-0.3.0.exe`
-(16.8 MB), the tarball (15.3 MB), `SHA256SUMS` and `pe-checks.txt`; `grep -c WARNING pe-checks.txt`
-= 0 in all three: x86-64 PE32+, GUI subsystem, no `VCRUNTIME*`/`MSVCP*`/`api-ms-win-crt-*`
-imports (static CRT), `.rsrc`, ProductName, 7 icon frames, the commit embedded, xwin SDK
-10.0.26100 / CRT 14.44.17.14, Inno 6.7.4 under wine-11.0. The zip, installer and tarball are not byte-identical between runs, also not between runs 1 and 2
-(same commit `4097e9d`): different SHA-256 each time (zip `49311690...` / `fa868c7f...`, installer
-`b2806247...` / `61c45c96...`). The builds are not reproducible (timestamps in the archives and
-installer; not investigated). Run 3 was built from the next commit.
+| Step | Run 1 | Run 2 | Run 3 | Final |
+| --- | --- | --- | --- | --- |
+| `setup_wine.sh` (download, unpack, prefix) | 20 s (prefix 11 s), peak used 949 MB | 18 s, 892 MB | 18 s, 879 MB | 16 s, 569 MB |
+| SDK/CRT step (`xwin`, 631 MB) | 8 min 24 s, 813 MB | 0 | 8 min 35 s, 972 MB (alone), 2.3 GB while the tarball built beside it | 7 min; 822 MB alone, 2.9 GB with the tarball's cargo beside it |
+| Windows cargo build after the SDK step | 3 min 15 s, peak 2.7 GB | 71 s (app relink only), 2.1 GB | 1 min 57 s, 2.2 GB | about 3 min 40 s in all, peak **4.3 GB** (cold sccache) |
+| Inno Setup install + `ISCC.exe` | 19 s, 961 MB | 17 s, 1.0 GB | 17 s, 1.0 GB | 10 s, 809 MB |
+| Linux tarball | 98 s, 2.2 GB | 2 s | 117 s, hidden in the SDK step | 210 s, hidden in the SDK step |
+| whole `dev_release.sh` | 13 min 44 s (tarball after the build) | 1 min 35 s | 10 min 54 s | **10 min 58 s** |
 
-`test_installer_wine.sh dist/ScanCraft-Setup-0.3.0.exe` (after run 2, 6 s): `SETUP_EXIT=0`, install
-folder in place, `ScanCraft.Project` file-type key and the Apps entry present, `UNINSTALL_EXIT=0`,
-folder and key gone.
+Run 3 and the final run both have the tarball beside the build and have alike totals; they differ
+in sccache, tree and the day's network and CPU, which are not separated here. Four runs with different
+inputs are not a repeat: **reproducibility of the timings is not tested** (no two runs share the
+same tree and the same cache state), and the spread between runs is unknown.
 
-Peak memory over all three runs: **2.7 GB used** (cargo and the linker); no step of Wine above
-1.1 GB. The watchdog (10 GB) never fired after the fix.
+Each run produced the zip (22.5 MB), `ScanCraft-Setup-0.3.0.exe` (16.8 MB), the tarball (15.3 MB),
+`SHA256SUMS` and `pe-checks.txt`; `grep -c WARNING pe-checks.txt` = 0 in all four: x86-64 PE32+, GUI
+subsystem, no `VCRUNTIME*`/`MSVCP*`/`api-ms-win-crt-*` imports (static CRT), `.rsrc`, ProductName,
+7 icon frames, the full commit embedded (the final run: `a1631bde...`, from `build-info.txt`,
+`release-notes.md` and the exe), xwin SDK 10.0.26100 / CRT 14.44.17.14, Inno 6.7.4 under wine-11.0.
+**Byte-for-byte reproducibility is not tested:** the zip and installer of runs 1 and 2 have
+different SHA-256 (zip `49311690...` / `fa868c7f...`, installer `b2806247...` / `61c45c96...`), but
+the two runs did not build exactly the same inputs (table above), so this shows nothing either way.
+
+`test_installer_wine.sh dist/ScanCraft-Setup-0.3.0.exe`, after run 2 (6 s) and after the final run
+(5 s, `dist/diag-guard-tests.txt`): `SETUP_EXIT=0`, install folder in place, `ScanCraft.Project`
+file-type key and the Apps entry present, `UNINSTALL_EXIT=0`, folder and key gone.
+
+Peak memory (`dist/diag-final-peaks.txt` for the final run): **4.3 GB used** in the cold Windows
+compile, 2.7 GB in runs 1-3; no Wine step above 1.1 GB. The 10 GB watchdog of the investigation
+never fired after the fix, and the library guard never fired in the real chain runs.
 
 ## 6. Speed: what was measured, what was changed
 
-- Memory is not a constraint (2.7 GB of 14 GB), so no cargo job-count change.
-- The cold chain is dominated by the SDK download (8.5 min, 631 MB, ~1.3 MB/s today vs 6 min on
-  2026-12-03; `cargo-xwin` is already called with `--xwin-arch x86_64`, the smallest set). It uses 42 %
-  of the CPUs (16 % user, 26 % system), the rest idle. Nothing cheap shortens it here; keeping
-  `$CACHE/xwin` between jobs would (pool-side, not in the repository).
+- Memory is not a constraint (4.3 GB of 14 GB at the worst), so no cargo job-count change.
+- The cold chain is dominated by the SDK step (7-8.5 min; `cargo-xwin` is already called with
+  `--xwin-arch x86_64`, the smallest set). I first wrote "network-bound"; the measurement of the
+  final run (`dist/diag-net.txt`, receive bytes and top CPU every 5 s) says otherwise: the network
+  moved 153 MB in **one** 5 s burst at 07:05:14 and ~0 bytes/s for the rest of the step, while
+  `cargo-xwin` used 170-218 % CPU (about two of six cores) from 07:03:50 to 07:07:20. So the step is
+  mostly unpack/splat work on a few cores, and the burst is the download. (Earlier runs measured
+  42 % CPU use overall, 16 % user / 26 % system; the ~1.3 MB/s average of run 1 is the 631 MB over
+  the whole step, not a transfer rate.) Nothing cheap shortens it here; keeping `$CACHE/xwin`
+  between jobs would (pool-side, not in the repository).
 - **Changed:** `dev_release.sh` starts the Linux tarball build beside the Windows build (its output
-  in `$OUT/linux-build.log`, printed afterwards; killed if the Windows build fails; a warm run is
-  serialised by cargo's own target-directory lock, so it takes as long as before). Saved 117 s of
-  the cold 13 min; measured in run 3. Outputs unchanged (same files, PE checks, static CRT).
+  in `$OUT/linux-build.log`, printed afterwards; killed as a process group if the Windows build
+  fails, tested in T6 of `dist/diag-guard-tests.txt`; a warm run is serialised by cargo's own
+  target-directory lock, so it takes as long as before). Saved the tarball's 98-210 s of the cold
+  chain; measured in run 3 and the final run. Outputs unchanged (same files, PE checks, static CRT).
 - A warm run after any `git` operation that rewrites `.git/index` (commit, checkout, the app build
   script's own `git status`) relinks the app crate: 65-71 s. Confirmed with `touch .git/index`
-  (68 s) against 3 s without. Not changed: that is the app's `build.rs` (out of scope), and the
+  (68 s) against 3 s without (run 1 session; the timings are in `dist/diag-guard-tests.txt`, the
+  command output was not kept). Not changed: that is the app's `build.rs` (out of scope), and the
   pool flow builds once per checkout.
-- The compile of the app crate itself (lld, 1 min 49 s of the cold 3 min) is the profile's choice
-  (outside `packaging/cross/`).
+- The compile of the app crate itself (lld, 1 min 49 s of the cold 3 min in run 1) is the profile's
+  choice (outside `packaging/cross/`).
 
 ## 7. What is still unknown
 
@@ -183,5 +217,34 @@ Peak memory over all three runs: **2.7 GB used** (cargo and the linker); no step
   libraries that were proven needed.
 - The previous sandbox image is gone, so "the old image had fontconfig" is inferred.
 - Why the artefacts differ byte for byte between builds of the same commit (see section 5).
-- `ap start ... --artifacts` in the README does not list `dist/diag-*.txt`; add it for a diagnostic
-  run.
+- The pool's `--artifacts` list in the README names the build outputs and `dist/pe-checks.txt`,
+  `timings.txt`, `dev-timings.txt`, `linux-build.log`; add `dist/diag-*.txt` for a diagnostic run.
+- Claims without a kept log: the hypothesis rows of section 3 (run interactively), the
+  `touch .git/index` comparison (68 s / 3 s) and the old image having fontconfig (inferred).
+
+## 8. Review findings and what was done
+
+An independent review of the first three commits found 15 points. Fixed in `a1631bd` and this
+commit (tests: `dist/diag-guard-tests.txt`, T1-T6, run at `a1631bd`):
+
+- The watchdog killed every process whose executable lay under `/usr/*` or the Wine directory,
+  across prefixes (it could kill an apt-installed system Wine or a second job's Wine). Now only
+  `wine*` executables that carry the same `WINEPREFIX` are killed. T4: a timeout in prefix B left
+  prefix A's 10 Wine processes alone; T5 (`WINE_DIR=/usr/bin`): canary processes and the shell alive.
+- The memory rule counted all memory, so a parallel cargo build could stop a healthy Wine. It now
+  needs Wine's own RSS to be large too. T3: another process holding 9 GB, no stop (rc 0); T3b with
+  a Wine process present and a low `WINE_LOW_MEM_RSS_MB`: stop (125).
+- Timeouts and a failed Windows build in `dev_release.sh` left grandchildren running (the tarball's
+  cargo): the Linux build runs in its own process group, killed as a group. T6: no orphans.
+- Exit 137 is a timeout only when the time limit has elapsed (T2c: 137 early is reported as it is);
+  a memory trigger after the command already exited 0 is a success (by code path; **not simulated**,
+  the race window is one second).
+- The guard's messages were lost when a caller redirected stderr (T1c: the message reaches the
+  terminal), `wineboot` and the kernel32 wait share one limit, no `pgrep` dependency, and the
+  library check also runs early in `build_windows.sh`.
+- Storm test (T1): with `libfontconfig` hidden, `wineboot -i` was stopped after 3 s (296 explorers,
+  rc 125, memory back to 452 MB, no Wine process of the prefix left); `setup_wine.sh` refuses with the
+  apt command (T1b, rc 1); past the check it stops the storm in 15 s (T1c). The library was restored
+  afterwards.
+- Timing, reproducibility, the artifact list and the "network-bound" claim in this report and the
+  README were corrected as written in sections 5-7.
