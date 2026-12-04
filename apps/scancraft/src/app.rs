@@ -605,6 +605,8 @@ pub struct ScanCraftApp {
     pub discovering: bool,
     pub connecting: bool,
     pub connection: Option<Connection>,
+    /// Stop / disconnect tasks of `disconnect()`; `shutdown()` waits for them.
+    pub(crate) disconnecting: Vec<tokio::task::JoinHandle<()>>,
     pub scan_config: ScanConfig,
     pub capture: Capture,
     pub previewing: bool,
@@ -852,6 +854,7 @@ impl ScanCraftApp {
             discovering: false,
             connecting: false,
             connection: None,
+            disconnecting: Vec::new(),
             scan_config,
             capture: Capture::Idle,
             previewing: false,
@@ -1161,6 +1164,38 @@ impl ScanCraftApp {
         self.connect_transport(dev.driver_id.clone(), dev.selected_transport.clone(), dev.model_name.clone());
     }
 
+    /// Index of the first discovered device whose model name or transport description contains
+    /// `text` (case-insensitive). Script steps (`connect:usb`, `connect:simulat`).
+    pub fn find_discovered(&self, text: &str) -> Option<usize> {
+        let text = text.to_lowercase();
+        self.discovered.iter().position(|d| {
+            d.model_name.to_lowercase().contains(&text) || d.selected_transport.description().to_lowercase().contains(&text)
+        })
+    }
+
+    /// Connects to the first discovered device matching `text` (empty: the selected one) and
+    /// says which one: model and transport, never the serial.
+    pub fn connect_discovered_matching(&mut self, text: &str) {
+        if !text.trim().is_empty() {
+            match self.find_discovered(text.trim()) {
+                Some(i) => self.selected_discovered = i,
+                None => {
+                    self.say(Tone::Error, format!("No discovered scanner matches '{}'", text.trim()));
+                    return;
+                }
+            }
+        }
+        if let Some(d) = self.discovered.get(self.selected_discovered) {
+            log::info!("connecting to {} over {}", d.model_name, d.selected_transport.description());
+        }
+        self.connect_discovered();
+    }
+
+    /// Whether discovery, a connect or a preview start is still in progress (script steps wait).
+    pub fn device_op_pending(&self) -> bool {
+        self.discovering || self.connecting || self.preview_starting
+    }
+
     /// Connect a recorded marker scan as the scanner (development, `--replay`).
     pub fn connect_replay(&mut self, recording: std::path::PathBuf, camparam: std::path::PathBuf) {
         match crate::replay::ReplayDevice::open(recording, camparam) {
@@ -1211,12 +1246,14 @@ impl ScanCraftApp {
         self.stop_scan();
         if let Some(conn) = self.connection.take() {
             let tx = self.dev_tx.clone();
-            self.rt.spawn(async move {
+            let handle = self.rt.spawn(async move {
                 let mut dev = conn.device.lock().await;
                 let _ = dev.stop_scan().await;
                 let _ = dev.disconnect().await;
                 let _ = tx.send(DeviceEvent::Disconnected).await;
             });
+            self.disconnecting.retain(|h| !h.is_finished());
+            self.disconnecting.push(handle);
         }
         self.updates = None;
         self.distance_mm = None;
@@ -4023,13 +4060,21 @@ impl ScanCraftApp {
             std::mem::take(&mut tab.project.store).close();
             remove_staging(tab.project.staging.take());
         }
-        if let Some(conn) = self.connection.take() {
+        // Disconnects started earlier (`disconnect()`) are waited for too, inside the same bound.
+        let pending = std::mem::take(&mut self.disconnecting);
+        let conn = self.connection.take();
+        if conn.is_some() || pending.iter().any(|h| !h.is_finished()) {
             self.rt.block_on(async move {
                 let stop = async move {
-                    let mut dev = conn.device.lock().await;
-                    let _ = dev.stop_scan().await;
-                    let _ = dev.stop_preview().await;
-                    let _ = dev.disconnect().await;
+                    for h in pending {
+                        let _ = h.await;
+                    }
+                    if let Some(conn) = conn {
+                        let mut dev = conn.device.lock().await;
+                        let _ = dev.stop_scan().await;
+                        let _ = dev.stop_preview().await;
+                        let _ = dev.disconnect().await;
+                    }
                 };
                 if tokio::time::timeout(Duration::from_secs(3), stop).await.is_err() {
                     log::warn!("Scanner shutdown timed out; the device may still be streaming");
@@ -4301,6 +4346,113 @@ mod tests {
     fn app() -> ScanCraftApp {
         let rt = Arc::new(Runtime::new().unwrap());
         ScanCraftApp::new(rt, StartConnection::None, None)
+    }
+
+    fn found(model: &str, transport: DeviceTransport) -> DiscoveredDevice {
+        DiscoveredDevice {
+            driver_id: "x".into(),
+            model_name: model.into(),
+            serial_number: "SECRET-SERIAL".into(),
+            available_transports: vec![transport.clone()],
+            selected_transport: transport,
+        }
+    }
+
+    #[test]
+    fn connect_text_picks_the_first_matching_device_case_insensitively() {
+        let mut app = app();
+        app.discovered = vec![
+            found("Scanner A", DeviceTransport::WiFi { ip: "10.0.0.2".into(), control_port: 80, data_port: 1, imu_port: 2 }),
+            found("Scanner B", DeviceTransport::Usb { vid: 1, pid: 2, serial: None, control_interface: 0, stream_endpoint: 0 }),
+            found("ScanCraft Virtual Pro 3D", DeviceTransport::Virtual { name: "sim".into() }),
+        ];
+        assert_eq!(app.find_discovered("USB"), Some(1));
+        assert_eq!(app.find_discovered("scanner"), Some(0));
+        assert_eq!(app.find_discovered("virtual"), Some(2));
+        assert_eq!(app.find_discovered("nothing"), None);
+        app.connect_discovered_matching("nothing");
+        assert!(!app.connecting && app.status.contains("No discovered scanner matches"));
+        app.connect_discovered_matching("usb");
+        assert_eq!(app.selected_discovered, 1);
+        assert!(app.connecting);
+        assert!(!app.status.contains("SECRET"));
+    }
+
+    /// A simulator whose disconnect takes a while and then sets a flag.
+    struct SlowDisconnect {
+        inner: scancraft_driver::MockDevice,
+        done: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait::async_trait]
+    impl scancraft_driver::ScannerDevice for SlowDisconnect {
+        fn info(&self) -> &scancraft_driver::DeviceInfo {
+            self.inner.info()
+        }
+        fn capabilities(&self) -> &scancraft_driver::ScannerCapabilities {
+            self.inner.capabilities()
+        }
+        async fn start_preview(&mut self) -> Result<tokio::sync::mpsc::Receiver<scancraft_core::PreviewFrame>, scancraft_driver::DriverError> {
+            self.inner.start_preview().await
+        }
+        async fn stop_preview(&mut self) -> Result<(), scancraft_driver::DriverError> {
+            self.inner.stop_preview().await
+        }
+        async fn start_scan(&mut self, c: &ScanConfig) -> Result<tokio::sync::mpsc::Receiver<scancraft_core::SensorFrame>, scancraft_driver::DriverError> {
+            self.inner.start_scan(c).await
+        }
+        async fn pause_scan(&mut self) -> Result<(), scancraft_driver::DriverError> {
+            self.inner.pause_scan().await
+        }
+        async fn resume_scan(&mut self) -> Result<(), scancraft_driver::DriverError> {
+            self.inner.resume_scan().await
+        }
+        async fn stop_scan(&mut self) -> Result<(), scancraft_driver::DriverError> {
+            self.inner.stop_scan().await
+        }
+        fn imu_stream(&mut self) -> Option<tokio::sync::broadcast::Receiver<scancraft_core::ImuSample>> {
+            self.inner.imu_stream()
+        }
+        async fn set_parameter(&mut self, p: scancraft_driver::DeviceParam) -> Result<(), scancraft_driver::DriverError> {
+            self.inner.set_parameter(p).await
+        }
+        async fn disconnect(&mut self) -> Result<(), scancraft_driver::DriverError> {
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            self.done.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn shutdown_waits_for_a_disconnect_that_is_still_running() {
+        let mut app = app();
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let inner = scancraft_driver::MockDevice::new(DeviceTransport::Virtual { name: "slow".into() });
+        use scancraft_driver::ScannerDevice as _;
+        let (info, capabilities) = (inner.info().clone(), inner.capabilities().clone());
+        let device: crate::model::SharedDevice = Arc::new(tokio::sync::Mutex::new(Box::new(SlowDisconnect { inner, done: done.clone() })));
+        app.connection = Some(Connection { device, info, capabilities, driver_id: "test".into() });
+        app.disconnect();
+        assert_eq!(app.disconnecting.len(), 1);
+        assert!(!done.load(std::sync::atomic::Ordering::SeqCst));
+        app.shutdown();
+        assert!(done.load(std::sync::atomic::Ordering::SeqCst), "shutdown returned before the stop sequence ended");
+    }
+
+    #[test]
+    fn finished_disconnect_handles_are_dropped_when_a_new_one_is_added() {
+        let mut app = app();
+        let h = app.rt.spawn(async {});
+        app.rt.block_on(async { tokio::time::sleep(Duration::from_millis(50)).await });
+        app.disconnecting.push(h);
+        let device = Arc::new(tokio::sync::Mutex::new(Box::new(scancraft_driver::MockDevice::new(DeviceTransport::Virtual { name: "m".into() })) as Box<dyn scancraft_driver::ScannerDevice>));
+        let (info, capabilities) = {
+            let d = app.rt.block_on(device.lock());
+            (d.info().clone(), d.capabilities().clone())
+        };
+        app.connection = Some(Connection { device, info, capabilities, driver_id: "test".into() });
+        app.disconnect();
+        assert_eq!(app.disconnecting.len(), 1);
     }
 
     /// `--mock-modes pop4` must reach the simulator itself, not only the table the app shows:
