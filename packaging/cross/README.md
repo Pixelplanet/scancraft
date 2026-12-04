@@ -251,11 +251,17 @@ A dev build of `dev` can run as a plain script step on the agent pool: no model 
 files stay on the pool server (`ap artifacts <id>` fetches them):
 
 ```
-ap start --profile large --base dev --no-local --timeout 3600 \
+ap start --profile medium --base dev --no-local --timeout 3600 \
   --artifacts "dist/*.zip dist/*.exe dist/*.tar.gz dist/SHA256SUMS dist/build-info.txt dist/pe-checks.txt dist/timings.txt dist/dev-timings.txt dist/linux-build.log" \
   --run '. ~/.cargo/env && (sudo apt-get update -qq; sudo apt-get install -y -qq clang lld llvm xvfb libfontconfig1) >/dev/null && packaging/cross/setup_wine.sh && SCANCRAFT_ACCEPT_MSVC_LICENSE=1 DRY_RUN=1 OUT=$PWD/dist packaging/cross/dev_release.sh'
 ```
 
+- Sandbox size, measured 2026-12-04 (build alone, no tests): `medium` (4 CPU / 8 GB) takes
+  13 min with the pool's compile cache (peak 1.6 GB) and 14 min without it (peak 3.9 GB).
+  `small` (2 CPU / 4 GB) also works: 16 min with the cache (1.2 GB), 20 min without (2.2 GB).
+  `large` is no faster with the cache: about 6 min of the Windows step is cargo-xwin fetching
+  and unpacking the MSVC SDK and CRT, which a fresh sandbox does every time. Peak memory grows
+  with the CPU count (more rustc at once), not with the build.
 - `libfontconfig1` is not optional: without it Wine crashes and fills the machine with
   `explorer.exe` processes (the scripts stop it after seconds with a message, but nothing builds).
   The other packages: `clang lld llvm` (MSVC cross compile, icon resource), `xvfb` (the Inno Setup
