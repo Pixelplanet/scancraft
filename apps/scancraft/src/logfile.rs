@@ -21,6 +21,13 @@ struct Logger {
     file: Mutex<std::io::LineWriter<std::fs::File>>,
 }
 
+/// A log line's time, "2026-12-04 09:01:37.537 UTC" (it had no seconds before: "09:01 UTC.537",
+/// so the gap between two session-end messages could not be read from the log).
+fn stamp(since_epoch: std::time::Duration) -> String {
+    let (y, mo, d, h, mi, sec) = scancraft_io::fsutil::civil_utc(since_epoch.as_secs());
+    format!("{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{sec:02}.{:03} UTC", since_epoch.subsec_millis())
+}
+
 fn to_file(meta: &log::Metadata) -> bool {
     meta.level() <= log::Level::Warn || (meta.level() <= log::Level::Info && meta.target().starts_with("scancraft"))
 }
@@ -36,7 +43,7 @@ impl log::Log for Logger {
         }
         if to_file(record.metadata()) {
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-            let stamp = format!("{}.{:03}", scancraft_io::fsutil::format_utc(now.as_secs()), now.subsec_millis());
+            let stamp = stamp(now);
             if let Ok(mut f) = self.file.lock() {
                 let _ = writeln!(f, "{stamp} {:<5} {}: {}", record.level(), record.target(), record.args());
             }
@@ -89,5 +96,15 @@ fn prune(dir: &std::path::Path) {
     logs.sort_by(|a, b| b.0.cmp(&a.0));
     for (_, p) in logs.into_iter().skip(KEEP) {
         let _ = std::fs::remove_file(p);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_log_line_carries_seconds_and_milliseconds() {
+        // 2026-12-04 09:01:37.537 UTC
+        let t = std::time::Duration::from_millis(1_796_374_897_537);
+        assert_eq!(super::stamp(t), "2026-12-04 09:01:37.537 UTC");
     }
 }

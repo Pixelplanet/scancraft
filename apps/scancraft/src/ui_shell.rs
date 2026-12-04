@@ -284,6 +284,9 @@ fn project_tabs(app: &mut ScanCraftApp, ui: &mut egui::Ui, bar: Rect, left: f32,
 /// The close dialog for a dirty project, or for quitting with dirty projects (`kit::confirm_modal`):
 /// the header's ×, a click outside and Esc all answer `Choice::Cancel`.
 pub fn close_prompt(app: &mut ScanCraftApp, ctx: &egui::Context) {
+    if app.drop_stale_quit_prompt() {
+        return;
+    }
     let Some(prompt) = app.close_prompt else { return };
     let warning = warning_icon();
     let (icon, title, message, primary, destructive) = match prompt {
@@ -412,6 +415,16 @@ pub fn orphan_captures_prompt(app: &mut ScanCraftApp, ctx: &egui::Context) {
 /// The status bar along the bottom (`status_bar::paint`): the message at the left; tracking,
 /// frame rate, points and distance at the right. Unknown values are "—". A message too long for
 /// one line wraps onto further rows (the bar grows for it) instead of being cut.
+/// The status line's message: the running operation's label (with a note that waits for its end,
+/// such as Windows asking to close the app), else the last status message.
+pub fn status_text(app: &ScanCraftApp) -> String {
+    match (&app.busy, &app.carried_note) {
+        (Some(b), Some(note)) => format!("{b}… · {note}"),
+        (Some(b), None) => format!("{b}…"),
+        (None, _) => app.status.clone(),
+    }
+}
+
 pub fn status_bar(app: &mut ScanCraftApp, root: &mut egui::Ui) {
     let t = Tokens::get();
     // What the bar shows, gathered before it is created: its height depends on the message.
@@ -451,16 +464,14 @@ pub fn status_bar(app: &mut ScanCraftApp, root: &mut egui::Ui) {
         },
         _ => (t.text_dim.gamma_multiply(0.6), "Tracking —".to_string()),
     };
-    let colour = match app.tone {
+    let tone = if app.busy.is_some() && app.carried_note.is_some() { Tone::Warning } else { app.tone };
+    let colour = match tone {
         Tone::Normal => t.text,
         Tone::Success => t.form_success,
         Tone::Warning => t.warning,
         Tone::Error => t.error,
     };
-    let message = match &app.busy {
-        Some(b) => format!("{b}…"),
-        None => app.status.clone(),
-    };
+    let message = status_text(app);
     // The right-hand items take their width first; the message wraps in what is left.
     let right_width = {
         let p = root.painter();

@@ -860,6 +860,20 @@ pub enum StartConnection {
     Replay(std::path::PathBuf, std::path::PathBuf),
 }
 
+/// The settings a new app starts with, before `main` loads the user's (`prefs_path`).
+#[cfg(not(test))]
+fn start_prefs() -> crate::storage::Prefs {
+    Default::default()
+}
+
+/// Tests: the working folders of bundles go to a folder of this test process in the temp folder,
+/// never to the user's real work root, where every saved bundle left a folder that the next real
+/// start offered in the Recover question (Windows check 2026-12-04).
+#[cfg(test)]
+fn start_prefs() -> crate::storage::Prefs {
+    crate::storage::Prefs { work_root: Some(std::env::temp_dir().join(format!("scancraft-test-work-{}", std::process::id()))), ..Default::default() }
+}
+
 impl ScanCraftApp {
     /// `mock_modes`: development, `--mock-modes pop4` — give the simulator another device's mode
     /// table *before* anything connects (including `StartConnection::Mock`). The driver reports
@@ -936,7 +950,7 @@ impl ScanCraftApp {
             show_history: false,
             history_button_hovered: false,
             pending_open: Default::default(),
-            prefs: Default::default(),
+            prefs: start_prefs(),
             prefs_path: None,
             recovery: None,
             recovery_more: Default::default(),
@@ -4355,6 +4369,60 @@ mod tests {
     fn app() -> ScanCraftApp {
         let rt = Arc::new(Runtime::new().unwrap());
         ScanCraftApp::new(rt, StartConnection::None, None)
+    }
+
+    /// Test apps keep their working folders out of the user's real work root: a test that saved
+    /// a bundle left a working folder there on every run, which the next real start offered in
+    /// the Recover question (Windows check 2026-12-04, finding B).
+    #[test]
+    fn test_apps_keep_working_folders_out_of_the_real_work_root() {
+        let real = scancraft_io::workdir::default_root();
+        for app in [app(), ScanCraftApp::new(Arc::new(Runtime::new().unwrap()), StartConnection::None, None)] {
+            let root = app.prefs.work_root();
+            assert!(!root.starts_with(&real), "a test app works in {}", root.display());
+            assert!(root.starts_with(std::env::temp_dir()), "{}", root.display());
+        }
+    }
+
+    /// Windows asked to close the app while an operation ran: the note shows next to the
+    /// operation's label (the status line shows only the label while busy) and stays with its
+    /// result message (which replaced a plain status message at once: Windows check 2026-12-04).
+    #[test]
+    fn a_close_windows_asked_for_during_an_operation_shows_beside_the_label_and_with_the_result() {
+        let mut app = app();
+        app.busy = Some("Making the solid".into());
+        app.say(Tone::Normal, "Making the solid");
+        app.tell_close_waits_for_operation();
+        let line = crate::ui_shell::status_text(&app);
+        assert_eq!(line, "Making the solid… · Windows asked to close ScanCraft · quit when making the solid is done");
+        // The job ends: its result message carries the note, as a warning, once.
+        app.busy = None;
+        app.say(Tone::Success, "Solid of 10 triangles");
+        let line = crate::ui_shell::status_text(&app);
+        assert!(line.starts_with("Solid of 10 triangles · Windows asked to close ScanCraft"), "{line}");
+        assert_eq!(app.tone, Tone::Warning);
+        app.say(Tone::Normal, "Next");
+        assert_eq!(crate::ui_shell::status_text(&app), "Next", "shown once");
+    }
+
+    /// A Quit question whose projects were all saved meanwhile has nothing left to ask: it read
+    /// "Unsaved changes in . Save them before quitting?" (Windows check 2026-12-04, finding D).
+    #[test]
+    fn a_quit_question_with_nothing_unsaved_left_closes() {
+        let mut app = app();
+        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+        app.close_prompt = Some(ClosePrompt::Quit);
+        assert!(!app.drop_stale_quit_prompt(), "something is unsaved: the question stays");
+        assert_eq!(app.close_prompt, Some(ClosePrompt::Quit));
+        app.close_active_tab();
+        assert!(!app.any_dirty());
+        app.close_prompt = Some(ClosePrompt::Quit);
+        assert!(app.drop_stale_quit_prompt());
+        assert_eq!(app.close_prompt, None);
+        assert!(!app.close_window && !app.quit_confirmed, "dismissed, not a quit");
+        // The tab's own question is left alone.
+        app.close_prompt = Some(ClosePrompt::Tab);
+        assert!(!app.drop_stale_quit_prompt());
     }
 
     /// `--mock-modes pop4` must reach the simulator itself, not only the table the app shows:

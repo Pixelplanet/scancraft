@@ -383,6 +383,31 @@ impl ScanCraftApp {
         self.tabs_blocked()
     }
 
+    /// Windows asked to close the app (an installer or a logoff) while an operation runs
+    /// (`session_close::Response::TellOperationRuns`): the user quits when it is done. The note
+    /// goes with the operation's label in the status line while it runs (`ui_shell::status_text`)
+    /// and with its result message afterwards ([`Self::carried_note`]); a plain status message
+    /// would be hidden by the label and then replaced by the result (Windows check 2026-12-04).
+    pub fn tell_close_waits_for_operation(&mut self) {
+        let Some(label) = self.busy.clone() else {
+            self.say(Tone::Warning, "Windows asked to close ScanCraft · quit now or save first");
+            return;
+        };
+        let mut chars = label.chars();
+        let what: String = chars.next().map(|c| c.to_lowercase().chain(chars).collect()).unwrap_or_default();
+        self.carried_note = Some(format!("Windows asked to close ScanCraft · quit when {what} is done"));
+    }
+
+    /// Closes a Quit question that has nothing left to ask: every project was saved while it was
+    /// open (a background save; it then read "Unsaved changes in . …"). True when it closed it.
+    pub fn drop_stale_quit_prompt(&mut self) -> bool {
+        let stale = matches!(self.close_prompt, Some(super::ClosePrompt::Quit)) && !self.any_dirty();
+        if stale {
+            self.close_prompt = None;
+        }
+        stale
+    }
+
     /// The quit dialog's Save All: saves every project with unsaved changes, one after another
     /// (each in its own tab), then closes the window. A project that was never saved is asked
     /// where to save it (Save As…). Stops at the first failure or cancelled question.

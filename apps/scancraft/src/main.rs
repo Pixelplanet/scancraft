@@ -304,12 +304,7 @@ impl ScanCraft {
         match response {
             session_close::Response::Quit => self.app.quit_without_saving(),
             session_close::Response::CloseFlow => self.close_flow(ctx, false),
-            session_close::Response::TellOperationRuns => {
-                let label = self.app.busy.clone().unwrap_or_default();
-                let mut what = label.chars();
-                let what = what.next().map(|c| c.to_lowercase().chain(what).collect::<String>()).unwrap_or_default();
-                self.app.say(app::Tone::Warning, format!("Windows asked to close ScanCraft · quit when {what} is done"));
-            }
+            session_close::Response::TellOperationRuns => self.app.tell_close_waits_for_operation(),
             session_close::Response::TellCaptureRuns => self.app.say(app::Tone::Warning, "Windows asked to close ScanCraft · stop the capture and save first"),
         }
     }
@@ -395,7 +390,7 @@ impl eframe::App for ScanCraft {
         // What Windows' session messages are answered from; an operation that held a logoff and
         // left only a stream to stop hands over to the close flow (`session_close`).
         if let Some((before, after)) = self.session_close.publish(self.session_state()) {
-            if self.session_close.session_waits() && session_close::hands_over(before, after) {
+            if self.session_close.take_hand_over(before, after) {
                 log::info!("session end: what held it ({}) is done; closing for Windows through the close flow", before.reason());
                 self.close_flow(&ctx, false);
             }

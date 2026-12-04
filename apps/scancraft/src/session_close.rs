@@ -279,8 +279,10 @@ pub struct SessionClose {
     close_asked: AtomicBool,
     /// The shutdown block reason set on the app window (a refused logoff).
     blocked: Mutex<Option<Hold>>,
-    /// A refused logoff or shutdown that Windows still waits on (until its `WM_ENDSESSION`): a
-    /// capture or operation that held it hands over to the close flow when it ends.
+    /// A logoff or shutdown refused for a capture or an operation ([`Hold::waits`]) that Windows
+    /// still waits on (until its `WM_ENDSESSION`): the close flow takes over once that capture or
+    /// operation ends ([`Self::take_hand_over`]). A refusal for unsaved changes or a preview does
+    /// not wait: the close flow starts at once, and its question's answer closes the app.
     session_waits: AtomicBool,
     /// Stops the scanner synchronously (the app's connection; none when not connected).
     scanner_stop: Mutex<Option<ScannerStop>>,
@@ -323,9 +325,21 @@ impl SessionClose {
         AppState::from_bits(self.state.load(Ordering::SeqCst))
     }
 
-    /// Whether a refused logoff or shutdown is still waiting (no `WM_ENDSESSION` yet).
+    /// Whether a logoff or shutdown refused for a capture or an operation is still waiting (no
+    /// `WM_ENDSESSION` yet, no hand-over yet). The main loop asks [`Self::take_hand_over`].
+    #[cfg(test)]
     pub fn session_waits(&self) -> bool {
         self.session_waits.load(Ordering::SeqCst)
+    }
+
+    /// Whether the close flow takes over now, for a block reason that changed from `before` to
+    /// `after` ([`Self::publish`]): a logoff waits for the capture or operation that held it
+    /// ([`Self::session_waits`]) and that has ended ([`hands_over`]). Ends the wait when it does,
+    /// so a later save (the block reason goes Unsaved -> Operation -> none) never closes the app
+    /// by itself; neither does a save after a logoff held only by unsaved changes, which never
+    /// waited.
+    pub fn take_hand_over(&self, before: Hold, after: Option<Hold>) -> bool {
+        hands_over(before, after) && self.session_waits.swap(false, Ordering::SeqCst)
     }
 
     /// How to stop the scanner when Windows ends the process (`None`: not connected). Set by the
@@ -390,7 +404,11 @@ impl SessionClose {
         log::info!("WM_QUERYENDSESSION window={window:#x} lParam={lparam:#x} kind={kind:?} {state} answer={answer}");
         if let Some(h) = held {
             if kind == EndKind::Session {
-                self.session_waits.store(true, Ordering::SeqCst);
+                // Only a capture or an operation makes the logoff wait for its end; unsaved
+                // changes and a preview go to the close flow at once.
+                if h.waits() {
+                    self.session_waits.store(true, Ordering::SeqCst);
+                }
                 let mut blocked = self.blocked.lock().unwrap_or_else(|e| e.into_inner());
                 if *blocked != Some(h) {
                     *blocked = Some(h);
@@ -484,10 +502,10 @@ mod win32 {
     use std::sync::Mutex;
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows_sys::Win32::System::Shutdown::{ShutdownBlockReasonCreate, ShutdownBlockReasonDestroy};
-    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CallWindowProcW, DefWindowProcW, EnumThreadWindows, GWLP_WNDPROC, GetClassNameW, SetWindowLongPtrW, WM_CLOSE, WM_ENDSESSION, WM_QUERYENDSESSION,
-        WNDPROC,
+        CallWindowProcW, DefWindowProcW, EnumThreadWindows, EnumWindows, GWLP_WNDPROC, GetClassNameW, GetWindowThreadProcessId, IsWindowVisible, SetWindowLongPtrW,
+        WM_CLOSE, WM_ENDSESSION, WM_QUERYENDSESSION, WNDPROC,
     };
 
     /// One subclassed window: its handle, the procedure it had before, and whether it is the
@@ -513,6 +531,8 @@ mod win32 {
     /// included, to winit. No lock is held while a previous procedure runs: it may send messages
     /// that come back here.
     unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        // The app window's query also lists every window of the process (after the lock is let go).
+        let mut list_windows = false;
         let verdict = {
             let table = SUBCLASSES.lock().unwrap_or_else(|e| e.into_inner());
             let state = STATE.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -520,7 +540,10 @@ mod win32 {
                 (Some(sub), Some(state)) => {
                     let id = hwnd as isize;
                     match msg {
-                        WM_QUERYENDSESSION => Verdict::Answer(state.on_query_end_session(id, lparam as usize) as LRESULT),
+                        WM_QUERYENDSESSION => {
+                            list_windows = sub.main;
+                            Verdict::Answer(state.on_query_end_session(id, lparam as usize) as LRESULT)
+                        }
                         // Handled (result 0) for a request to quit; anything else is logged and
                         // left to the default.
                         WM_ENDSESSION if state.on_end_session(id, wparam as usize, lparam as usize) => Verdict::Answer(0),
@@ -536,6 +559,9 @@ mod win32 {
                 (None, _) => Verdict::Forward(None),
             }
         };
+        if list_windows {
+            log_process_windows("at WM_QUERYENDSESSION");
+        }
         match verdict {
             Verdict::Answer(r) => r,
             Verdict::Forward(Some(prev)) => unsafe { CallWindowProcW(Some(prev), hwnd, msg, wparam, lparam) },
@@ -577,6 +603,56 @@ mod win32 {
         1
     }
 
+    /// A top-level window of this process, for the log.
+    #[derive(Debug)]
+    pub(super) struct ProcessWindow {
+        pub hwnd: isize,
+        pub class: String,
+        pub thread: u32,
+        pub visible: bool,
+    }
+
+    /// Every top-level window of this process, on any thread. A window on another thread that
+    /// never handles messages (wgpu's GL "wgpu Device Class" window) makes the Restart Manager fail
+    /// with 351 although our windows answer yes; `EnumThreadWindows` of the UI thread never showed
+    /// it (Windows check 2026-12-04). Only calls that send no message to the windows (a hung
+    /// window would block a `GetWindowText`).
+    pub(super) fn process_windows() -> Vec<ProcessWindow> {
+        unsafe extern "system" fn collect(hwnd: HWND, list: LPARAM) -> i32 {
+            // SAFETY: `list` is the `Vec` passed below, alive for the whole `EnumWindows` call.
+            let list = unsafe { &mut *(list as *mut Vec<ProcessWindow>) };
+            let mut pid = 0u32;
+            // SAFETY: plain queries on a window handle EnumWindows gave us; they send no messages.
+            let thread = unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+            if pid == unsafe { GetCurrentProcessId() } {
+                list.push(ProcessWindow { hwnd: hwnd as isize, class: class_name(hwnd), thread, visible: unsafe { IsWindowVisible(hwnd) } != 0 });
+            }
+            1
+        }
+        let mut list: Vec<ProcessWindow> = Vec::new();
+        // SAFETY: the callback only reads the windows and pushes to `list`, before this returns.
+        unsafe { EnumWindows(Some(collect), &mut list as *mut Vec<ProcessWindow> as LPARAM) };
+        list
+    }
+
+    /// Logs every top-level window of the process: class, thread (the UI thread or another),
+    /// visible or hidden, and whether it is subclassed.
+    fn log_process_windows(when: &str) {
+        let ui = unsafe { GetCurrentThreadId() };
+        let subclassed: Vec<isize> = SUBCLASSES.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|s| s.hwnd).collect();
+        for w in process_windows() {
+            log::info!(
+                "session close: {when}: process window {:#x} class {:?} thread {} ({}), {}{}",
+                w.hwnd,
+                w.class,
+                w.thread,
+                if w.thread == ui { "the UI thread" } else { "another thread" },
+                if w.visible { "visible" } else { "hidden" },
+                if subclassed.contains(&w.hwnd) { ", subclassed" } else { "" }
+            );
+        }
+    }
+
     pub(super) fn win32_install(hwnd: HWND, state: Arc<SessionClose>) {
         *STATE.lock().unwrap_or_else(|e| e.into_inner()) = Some(state);
         subclass(hwnd, true, &class_name(hwnd));
@@ -584,6 +660,8 @@ mod win32 {
         // SAFETY: the callback only subclasses or logs; it runs on this thread, before this call
         // returns.
         unsafe { EnumThreadWindows(GetCurrentThreadId(), Some(enum_helper), 0) };
+        // Windows of other threads too: one that does not answer fails the Restart Manager.
+        log_process_windows("at start");
     }
 
     /// Sets or removes the shutdown block reason of `hwnd` (a window of this thread: Windows
@@ -817,10 +895,90 @@ mod tests {
     }
 
     #[test]
+    fn a_save_after_a_logoff_held_only_by_unsaved_changes_never_closes_the_app() {
+        // A logoff held by unsaved changes does not wait: the Quit question's own answer closes
+        // the app. The user cancels that question (Windows may still wait on its screen) and saves
+        // with Ctrl+S: the block reason goes Unsaved -> Operation (the save) -> none. The main
+        // loop's hand-over must not close the app then (Windows check 2026-12-04, review).
+        let state = SessionClose::new();
+        state.publish(st(true, false, false, false));
+        assert!(!state.on_query_end_session(0x10, 0));
+        let (before, after) = state.publish(st(true, false, false, true)).unwrap();
+        assert_eq!((before, after), (Hold::Unsaved, Some(Hold::Operation)));
+        assert!(!(state.session_waits() && hands_over(before, after)));
+        let (before, after) = state.publish(AppState::default()).unwrap();
+        assert_eq!((before, after), (Hold::Operation, None));
+        assert!(!(state.session_waits() && hands_over(before, after)), "a save the user started closed the app by itself");
+        assert!(!state.take_hand_over(before, after));
+    }
+
+    #[test]
+    fn the_close_flow_takes_over_once_and_a_later_save_never_closes_the_app() {
+        // A capture held the logoff and left unsaved changes: the close flow takes over (the Quit
+        // question). The user cancels it and saves: that save must not close the app.
+        let state = SessionClose::new();
+        state.publish(st(false, true, false, false));
+        assert!(!state.on_query_end_session(0x10, 0));
+        let (before, after) = state.publish(st(true, false, false, false)).unwrap();
+        assert!(state.take_hand_over(before, after), "the capture ended: the Quit question");
+        assert!(!state.session_waits(), "the close flow has it now");
+        let (before, after) = state.publish(st(true, false, false, true)).unwrap();
+        assert!(!state.take_hand_over(before, after));
+        let (before, after) = state.publish(AppState::default()).unwrap();
+        assert_eq!((before, after), (Hold::Operation, None));
+        assert!(!state.take_hand_over(before, after), "the user's save closed the app");
+        // A capture, then a save started after its stop, then nothing: one hand-over at the end.
+        let state = SessionClose::new();
+        state.publish(st(false, true, false, false));
+        assert!(!state.on_query_end_session(0x10, 0));
+        let (before, after) = state.publish(st(true, false, false, true)).unwrap();
+        assert!(!state.take_hand_over(before, after), "still an operation: Windows keeps waiting");
+        let (before, after) = state.publish(AppState::default()).unwrap();
+        assert!(state.take_hand_over(before, after));
+        // An installer's refusal never waits.
+        let state = SessionClose::new();
+        state.publish(st(false, false, false, true));
+        assert!(!state.on_query_end_session(0x10, ENDSESSION_CLOSEAPP));
+        assert!(!state.session_waits());
+    }
+
+    #[test]
     fn only_winits_helper_window_is_subclassed_next_to_the_app_window() {
         assert!(is_winit_helper("Winit Thread Event Target"));
         assert!(!is_winit_helper("IME"), "the thread's IME window keeps its own procedure");
         assert!(!is_winit_helper("Window Class"));
+    }
+
+    /// The window list names windows of every thread of the process, not just the UI thread's:
+    /// wgpu's GL window lives on a thread of its own (Windows check 2026-12-04, item 5).
+    #[cfg(windows)]
+    #[test]
+    fn the_window_list_names_windows_of_other_threads_of_the_process() {
+        use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_POPUP};
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let owner = std::thread::spawn(move || {
+            let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+            // SAFETY: a hidden pop-up of the system class STATIC, destroyed on this thread below.
+            let hwnd = unsafe {
+                CreateWindowExW(0, class.as_ptr(), std::ptr::null(), WS_POPUP, 0, 0, 1, 1, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null())
+            };
+            tx.send((hwnd as isize, unsafe { GetCurrentThreadId() })).unwrap();
+            done_rx.recv().unwrap();
+            unsafe { DestroyWindow(hwnd) };
+        });
+        let (hwnd, thread) = rx.recv().unwrap();
+        assert_ne!(hwnd, 0, "the window was not created");
+        let list = win32::process_windows();
+        let found = list.iter().find(|w| w.hwnd == hwnd);
+        done_tx.send(()).unwrap();
+        owner.join().unwrap();
+        let found = found.unwrap_or_else(|| panic!("the other thread's window is missing: {list:?}"));
+        assert!(found.class.eq_ignore_ascii_case("static"), "{found:?}");
+        assert_eq!(found.thread, thread);
+        assert_ne!(found.thread, unsafe { GetCurrentThreadId() });
+        assert!(!found.visible);
     }
 
     #[test]
