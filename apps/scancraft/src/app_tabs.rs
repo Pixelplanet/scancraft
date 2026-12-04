@@ -409,12 +409,25 @@ impl ScanCraftApp {
     }
 
     /// Closes the window once a capture (if any) has stopped. The quit is confirmed (the close
-    /// goes ahead without another check) only when no capture runs: a capture that is still
-    /// running adds to the project when it stops (also to one that counted as saved, after
-    /// Continue), so its close is checked again then and asks if something is unsaved.
+    /// goes ahead without another check) at once only when no capture runs: a capture that is
+    /// still running adds to its project when it stops. If that project already had unsaved
+    /// changes, the user's choice covers what the capture adds and the quit is confirmed after
+    /// the stop ([`Self::capture_stopped_for_quit`]); if it counted as saved (Continue on a saved
+    /// project, while only other tabs were unsaved), the close is checked again then and asks.
     fn confirm_quit(&mut self) {
-        self.quit_confirmed = self.capture == super::Capture::Idle;
+        let idle = self.capture == super::Capture::Idle;
+        self.quit_confirmed = idle;
+        self.quit_after_stop = !idle && self.dirty();
         self.close_window = true;
+    }
+
+    /// The main loop's close-when-idle: the capture has stopped and the window is about to be
+    /// closed. Confirms a quit chosen while the capture ran on a project that already had unsaved
+    /// changes ([`Self::confirm_quit`]); any other close is checked again.
+    pub fn capture_stopped_for_quit(&mut self) {
+        if std::mem::take(&mut self.quit_after_stop) && self.capture == super::Capture::Idle {
+            self.quit_confirmed = true;
+        }
     }
 
     /// Saves the next project of the Save All queue, or quits when none is left. A project that

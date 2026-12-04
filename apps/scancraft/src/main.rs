@@ -101,44 +101,63 @@ mod console {
 /// takes the app for hung and the Restart Manager (Setup's "close applications", Windows Update)
 /// refuses to close it at once with ERROR_FAIL_SHUTDOWN (351). Measured 2026-12-03 on an AMD PC:
 /// with GL loaded 351 at once; with DX12 alone and with DX12 + Vulkan (this default) the manager
-/// closed the app. DX12 and Vulkan cover the GPUs the app supports; a PC with neither gets GL
-/// after all ([`backends_after_probe`]). `WGPU_BACKEND` still decides when set.
+/// closed the app. DX12 and Vulkan cover the GPUs the app supports; GL is added only when they
+/// offer no graphics card, neither a real one nor Microsoft's software adapter, or only the
+/// software one while GL reaches a real card ([`backends_after_probe`]). `WGPU_BACKEND` still
+/// decides when set.
 fn window_backends(from_env: Option<wgpu::Backends>) -> wgpu::Backends {
     from_env.unwrap_or(if cfg!(windows) { wgpu::Backends::PRIMARY } else { wgpu::Backends::PRIMARY | wgpu::Backends::GL })
 }
 
-/// The backends after looking for adapters: GL as well when the chosen ones offer none (an app
-/// that draws is worth more than one an installer can close; eframe cannot try again after a
-/// failed start, since winit makes one event loop per process).
-fn backends_after_probe(backends: wgpu::Backends, adapters_found: usize) -> wgpu::Backends {
-    if adapters_found == 0 && !backends.contains(wgpu::Backends::GL) {
+/// The backends after looking for adapters: `primary` are the device types DX12 and Vulkan offer.
+/// GL is added when they offer none at all, or only a software adapter (Microsoft's WARP, which
+/// DX12 nearly always offers) while GL reaches a real graphics card (`gl_has_card`, asked only
+/// then: an older card below Direct3D 12 without a Vulkan driver). An app that draws on its card
+/// is worth more than one an installer can close; eframe cannot try again after a failed start,
+/// since winit makes one event loop per process.
+fn backends_after_probe(backends: wgpu::Backends, primary: &[wgpu::DeviceType], gl_has_card: impl FnOnce() -> bool) -> wgpu::Backends {
+    if backends.contains(wgpu::Backends::GL) {
+        return backends;
+    }
+    let card = primary.iter().any(|t| *t != wgpu::DeviceType::Cpu);
+    if primary.is_empty() || (!card && gl_has_card()) {
         backends | wgpu::Backends::GL
     } else {
         backends
     }
 }
 
+/// The device types the adapters of `backends` have (logged).
+fn probe_adapters(rt: &Runtime, backends: wgpu::Backends) -> Vec<wgpu::DeviceType> {
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
+    desc.backends = backends;
+    let adapters = rt.block_on(wgpu::Instance::new(desc).enumerate_adapters(backends));
+    adapters
+        .iter()
+        .map(|a| {
+            let info = a.get_info();
+            log::info!("graphics: adapter {} ({:?}) on {:?}", info.name, info.device_type, info.backend);
+            info.device_type
+        })
+        .collect()
+}
+
 /// The backends the window starts with. On Windows without `WGPU_BACKEND`, the adapters DX12 and
-/// Vulkan offer are looked at first (and logged); with none, GL is added and a warning logged.
+/// Vulkan offer are looked at first (and logged); with none, or only a software one while GL
+/// reaches a graphics card, GL is added and a warning logged. (The GL probe's instance, with its
+/// hidden window, is dropped again before the window starts.)
 fn startup_backends(rt: &Runtime) -> wgpu::Backends {
     let from_env = wgpu::Backends::from_env();
     let backends = window_backends(from_env);
     if !cfg!(windows) || from_env.is_some() {
         return backends;
     }
-    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
-    desc.backends = backends;
-    let adapters = rt.block_on(wgpu::Instance::new(desc).enumerate_adapters(backends));
-    for a in &adapters {
-        let info = a.get_info();
-        log::info!("graphics: adapter {} ({:?}) on {:?}", info.name, info.device_type, info.backend);
-    }
-    if !adapters.is_empty() && adapters.iter().all(|a| a.get_info().device_type == wgpu::DeviceType::Cpu) {
-        log::warn!("graphics: DX12 and Vulkan offer only a software adapter; the views will be slow");
-    }
-    let chosen = backends_after_probe(backends, adapters.len());
+    let primary = probe_adapters(rt, backends);
+    let chosen = backends_after_probe(backends, &primary, || probe_adapters(rt, wgpu::Backends::GL).iter().any(|t| *t != wgpu::DeviceType::Cpu));
     if chosen != backends {
-        log::warn!("graphics: neither DX12 nor Vulkan offers an adapter, so OpenGL is used as well; installers and Windows Update then cannot close ScanCraft (its hidden window does not answer them): quit it before installing");
+        log::warn!("graphics: DX12 and Vulkan offer no graphics card, so OpenGL is used as well; installers and Windows Update then cannot close ScanCraft (its hidden window does not answer them): quit it before installing");
+    } else if !primary.is_empty() && primary.iter().all(|t| *t == wgpu::DeviceType::Cpu) {
+        log::warn!("graphics: DX12 and Vulkan offer only a software adapter, and OpenGL no graphics card either; the views will be slow");
     }
     chosen
 }
@@ -155,6 +174,29 @@ fn native_options(backends: wgpu::Backends) -> eframe::NativeOptions {
     let mut options = eframe::NativeOptions { viewport, depth_buffer: 32, ..Default::default() };
     options.wgpu_options.wgpu_setup = egui_wgpu::WgpuSetup::CreateNew(setup);
     options
+}
+
+/// Stops `device` the way the app's quit does (`ScanCraftApp::shutdown`: stop the scan and the
+/// preview, disconnect; at most 3 s), from the window procedure when Windows ends the session.
+/// Holds only a runtime handle, never the runtime: dropping the runtime at the end of `main` must
+/// still wait for running jobs (a save).
+fn scanner_stop(device: crate::model::SharedDevice, rt: tokio::runtime::Handle) -> session_close::ScannerStop {
+    Arc::new(move || {
+        if tokio::runtime::Handle::try_current().is_ok() {
+            log::warn!("session end: cannot stop the scanner from inside the async runtime");
+            return false;
+        }
+        let device = device.clone();
+        rt.block_on(async move {
+            let stop = async move {
+                let mut dev = device.lock().await;
+                let _ = dev.stop_scan().await;
+                let _ = dev.stop_preview().await;
+                let _ = dev.disconnect().await;
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(3), stop).await.is_ok()
+        })
+    })
 }
 
 /// Tells the user that the window could not start (the release build has no console).
@@ -187,6 +229,8 @@ struct ScanCraft {
     session_close: Arc<session_close::SessionClose>,
     /// A close was asked for while a capture ran: close once the normal stop has ended it.
     close_when_idle: bool,
+    /// The connection the session-end scanner stop is set for (its device's address, 0: none).
+    scanner_stop_for: usize,
 }
 
 /// What a request to close the window (the title bar's ×, Alt+F4, or the WM_CLOSE the Restart
@@ -255,7 +299,7 @@ impl ScanCraft {
     /// `WM_ENDSESSION` (`ended` true). The live state decides ([`session_close::response`]).
     fn respond_to_session_end(&mut self, ctx: &egui::Context, kind: session_close::EndKind, ended: bool) {
         let state = self.session_state();
-        let response = session_close::response(session_close::hold(kind, state), ended);
+        let response = session_close::response(kind, session_close::hold(kind, state), ended);
         log::info!("session end ({kind:?}, {}): {state}, capture {:?} -> {response:?}", if ended { "WM_ENDSESSION" } else { "refused query" }, self.app.capture);
         match response {
             session_close::Response::Quit => self.app.quit_without_saving(),
@@ -266,6 +310,20 @@ impl ScanCraft {
                 let what = what.next().map(|c| c.to_lowercase().chain(what).collect::<String>()).unwrap_or_default();
                 self.app.say(app::Tone::Warning, format!("Windows asked to close ScanCraft · quit when {what} is done"));
             }
+            session_close::Response::TellCaptureRuns => self.app.say(app::Tone::Warning, "Windows asked to close ScanCraft · stop the capture and save first"),
+        }
+    }
+
+    /// Keeps the session-end scanner stop on the current connection (`session_close`): set when
+    /// the app connects, changed when it connects to another scanner, removed when it
+    /// disconnects.
+    fn track_scanner_stop(&mut self) {
+        let device = self.app.connection.as_ref().map(|c| c.device.clone());
+        let key = device.as_ref().map_or(0, |d| Arc::as_ptr(d) as *const () as usize);
+        if key != self.scanner_stop_for {
+            self.scanner_stop_for = key;
+            let handle = self.app.rt.handle().clone();
+            self.session_close.set_scanner_stop(device.map(|d| scanner_stop(d, handle)));
         }
     }
 
@@ -337,11 +395,12 @@ impl eframe::App for ScanCraft {
         // What Windows' session messages are answered from; an operation that held a logoff and
         // left only a stream to stop hands over to the close flow (`session_close`).
         if let Some((before, after)) = self.session_close.publish(self.session_state()) {
-            if before == session_close::Hold::Operation && after.is_some_and(session_close::Hold::starts_close) {
-                log::info!("session end: the operation is done; closing for Windows through the close flow");
+            if self.session_close.session_waits() && session_close::hands_over(before, after) {
+                log::info!("session end: what held it ({}) is done; closing for Windows through the close flow", before.reason());
                 self.close_flow(&ctx, false);
             }
         }
+        self.track_scanner_stop();
         self.shortcuts(&ctx);
         // Project files and bundles dropped on the window open in tabs; scan files and project
         // folders are added as passes.
@@ -399,6 +458,7 @@ impl eframe::App for ScanCraft {
         if self.close_when_idle {
             if self.app.capture == Capture::Idle {
                 self.close_when_idle = false;
+                self.app.capture_stopped_for_quit();
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             } else if self.app.capture != Capture::Stopping {
                 self.app.stop_scan();
@@ -422,6 +482,8 @@ impl eframe::App for ScanCraft {
                 log::warn!("a project handed over while ScanCraft was closing was not opened: {h:?}");
             }
         }
+        // The quit stops the scanner itself; the session-end stop lets go of the device.
+        self.session_close.set_scanner_stop(None);
         self.app.shutdown();
     }
 }
@@ -533,7 +595,7 @@ fn main() -> eframe::Result<()> {
             // else goes through the normal close flow first.
             let session = session_close::SessionClose::new();
             session_close::install(&cc, session.clone());
-            Ok(Box::new(ScanCraft { app, script, handovers, closing, session_close: session, close_when_idle: false }))
+            Ok(Box::new(ScanCraft { app, script, handovers, closing, session_close: session, close_when_idle: false, scanner_stop_for: 0 }))
         }),
     );
     // A window that cannot start (no graphics adapter, a driver error) must not end silently:
@@ -610,10 +672,21 @@ mod tests {
     }
 
     #[test]
-    fn a_pc_without_dx12_or_vulkan_falls_back_to_opengl_instead_of_failing() {
+    fn opengl_is_added_only_when_dx12_and_vulkan_offer_no_graphics_card_and_gl_does() {
+        use wgpu::DeviceType::{Cpu, DiscreteGpu, IntegratedGpu};
         let primary = wgpu::Backends::PRIMARY;
-        assert_eq!(backends_after_probe(primary, 0), primary | wgpu::Backends::GL);
-        assert_eq!(backends_after_probe(primary, 1), primary, "an adapter (even a software one) keeps GL away");
-        assert_eq!(backends_after_probe(wgpu::Backends::GL, 0), wgpu::Backends::GL);
+        let gl = wgpu::Backends::GL;
+        let never = || -> bool { panic!("GL is not probed when DX12 or Vulkan has a card") };
+        // No adapter at all: GL is the only chance to draw.
+        assert_eq!(backends_after_probe(primary, &[], || false), primary | gl);
+        // A real card: GL stays away (its hidden window blocks the Restart Manager).
+        assert_eq!(backends_after_probe(primary, &[IntegratedGpu, Cpu], never), primary);
+        assert_eq!(backends_after_probe(primary, &[DiscreteGpu], never), primary);
+        // Only WARP (DX12's software adapter): GL only if it reaches a card (an older card below
+        // Direct3D 12 without a Vulkan driver), else the software adapter draws.
+        assert_eq!(backends_after_probe(primary, &[Cpu], || true), primary | gl);
+        assert_eq!(backends_after_probe(primary, &[Cpu], || false), primary);
+        // Asked for GL already (WGPU_BACKEND): unchanged.
+        assert_eq!(backends_after_probe(gl, &[], never), gl);
     }
 }

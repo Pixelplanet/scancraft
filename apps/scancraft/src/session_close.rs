@@ -21,18 +21,29 @@
 //! **What the app answers** (every message is logged, one `log::info!` line each, with `lParam`,
 //! the app's state and the answer, so a run on Windows can be read from the log file):
 //!
-//! - `WM_QUERYENDSESSION` from an installer (`ENDSESSION_CLOSEAPP`): yes only when no project has
-//!   unsaved changes, no capture runs and no operation runs ([`hold`]). Otherwise no, and the app
-//!   starts its normal close flow (a running capture is stopped through the normal stop, then the
-//!   Save / Discard / Cancel question if something is unsaved), or, while an operation runs, says
-//!   so in the status line and leaves the quit to the user ([`Response`]).
-//! - `WM_QUERYENDSESSION` for a logoff, shutdown or restart (no `ENDSESSION_CLOSEAPP`): the same,
-//!   and a running scanner stream (a preview) also holds it, since the process may be ended as soon
-//!   as it says yes and a stream must never be cut off (HANDOFF §3). A no comes with
-//!   `ShutdownBlockReasonCreate` on the app window, so Windows' "apps are preventing shutdown"
-//!   screen names the reason ("Unsaved changes", "A scan is running", "Stopping the scanner", "An
-//!   operation is running"); the reason follows the app's state every frame and is removed with
-//!   `ShutdownBlockReasonDestroy` once nothing holds the session any more.
+//! - `WM_QUERYENDSESSION` from an installer (`ENDSESSION_CLOSEAPP`): yes only when no capture
+//!   runs, no operation runs and no project has unsaved changes ([`hold`]). Otherwise no, and the
+//!   app starts its normal close flow (a running capture is stopped through the normal stop, then
+//!   the Save / Discard / Cancel question if something is unsaved), or, while an operation runs,
+//!   says so in the status line and leaves the quit to the user ([`Response`]). The installer
+//!   gives up at once after a no (`WM_ENDSESSION` FALSE follows straight away), so the close flow
+//!   goes on regardless and Setup's Retry finds the app closed.
+//! - `WM_QUERYENDSESSION` for a logoff, shutdown or restart (no `ENDSESSION_CLOSEAPP`): the same
+//!   holds, and a running scanner stream (a preview) also holds it, since the process may be ended
+//!   as soon as it says yes. A no comes with `ShutdownBlockReasonCreate` on the app window, so
+//!   Windows' "apps are preventing shutdown" screen names the reason ("A scan is running", "An
+//!   operation is running", "Unsaved changes", "Stopping the scanner"); the reason follows the
+//!   app's state every frame and is removed with `ShutdownBlockReasonDestroy` once nothing holds
+//!   the session any more. Here Windows waits for the user, who may still cancel, so a capture or
+//!   an operation is left running ([`response`]): the user stops it, or chooses "Shut down
+//!   anyway", which stops the scanner (below). Unsaved changes get the Quit question; a preview
+//!   alone is stopped by the normal quit. When a capture or operation that held the logoff ends
+//!   while Windows still waits, the close flow starts ([`hands_over`]); a cancelled logoff
+//!   (`WM_ENDSESSION` FALSE) ends that wait.
+//! - `WM_ENDSESSION` (TRUE, no `ENDSESSION_CLOSEAPP`: the logoff or shutdown goes ahead, also after
+//!   "Shut down anyway"): Windows ends the process as soon as the message returns, so a running
+//!   capture or preview is stopped right there, through the same stop as the app's quit
+//!   (`stop_scan`, `stop_preview`, `disconnect`, at most 3 s: [`SessionClose::set_scanner_stop`]).
 //! - `WM_ENDSESSION` (TRUE, `ENDSESSION_CLOSEAPP`): the app quits through its normal quit path
 //!   ([`SessionClose::take_end_requested`]); a quit never confirms itself while a capture runs
 //!   (`quit_without_saving`), and if something changed since the query the live state decides
@@ -40,14 +51,17 @@
 //!
 //! **What stays unprotected.** A forced logoff or shutdown (`EWX_FORCE`, "Shut down anyway" on
 //! Windows' screen, `ENDSESSION_CRITICAL` when the battery runs out) ends the process whatever the
-//! app answers: unsaved changes are lost and a running stream is cut off. A logoff the app agreed
-//! to (clean, idle) ends the process right after `WM_ENDSESSION` returns, without the app's
-//! `on_exit`: nothing is lost, but locks and the working folders of open bundles stay behind
-//! (the next start cleans them up: a working folder with no changed files is removed quietly). A
-//! background operation that is still running when the user quits keeps the process alive until
-//! it returns (tokio waits for blocking work when the runtime is dropped); that wait is what
-//! keeps a running save from being cut off half-way, so the session end answers no while an
-//! operation runs rather than quitting under it.
+//! app answers: unsaved changes are lost. The scanner is stopped in `WM_ENDSESSION` when Windows
+//! sends it (it does for "Shut down anyway"); a stop that takes longer than 3 s, or an end without
+//! that message, still cuts the stream off. A logoff the app agreed to (clean, idle) ends the
+//! process right after `WM_ENDSESSION` returns, without the app's `on_exit`: nothing is lost, but
+//! locks and the working folders of open bundles stay behind (the next start cleans them up: a
+//! working folder with no changed files is removed quietly). A background operation that is
+//! still running when the user quits keeps the process alive until it returns (tokio waits for
+//! blocking work when the runtime is dropped); that wait is what keeps a running save from being
+//! cut off half-way, so the session end answers no while an operation runs rather than quitting
+//! under it, and an operation ranks before unsaved changes (the Quit question, whose Quit Without
+//! Saving would end the app under the operation, waits until it is done).
 //!
 //! winit also creates a second, visible top-level window per event loop (zero size, layered, class
 //! "Winit Thread Event Target"). It is subclassed with the same procedure. This is defensive, not
@@ -152,24 +166,32 @@ impl Hold {
         }
     }
 
-    /// Whether the app starts its normal close flow for this hold (an operation: the user
-    /// decides when to quit).
-    pub fn starts_close(self) -> bool {
-        self != Hold::Operation
+    /// Whether a logoff held by this waits for the user (a capture or an operation goes on until
+    /// the user ends it or Windows ends the session) rather than starting the close flow.
+    pub fn waits(self) -> bool {
+        matches!(self, Hold::Capture | Hold::Operation)
     }
 }
 
+/// Whether the close flow starts for a logoff Windows still waits on, when the hold changes from
+/// `before` to `after`: a capture or operation that held it has ended and what is left (unsaved
+/// changes, a preview, or nothing) is the close flow's.
+pub fn hands_over(before: Hold, after: Option<Hold>) -> bool {
+    before.waits() && !after.is_some_and(Hold::waits)
+}
+
 /// What holds up a session end of `kind` in `state` (`None`: the app may end now). A capture
-/// comes first (it must be stopped before anything else), then unsaved changes, then a running
-/// operation; a preview stream holds only a logoff or shutdown (an installer waits for the normal
-/// quit, which stops it).
+/// comes first (it must be stopped before anything else), then a running operation (the Quit
+/// question for unsaved changes waits until it is done: quitting under it could cut a save off),
+/// then unsaved changes; a preview stream holds only a logoff or shutdown (an installer waits for
+/// the normal quit, which stops it).
 pub fn hold(kind: EndKind, state: AppState) -> Option<Hold> {
     if state.capture {
         Some(Hold::Capture)
-    } else if state.dirty {
-        Some(Hold::Unsaved)
     } else if state.busy {
         Some(Hold::Operation)
+    } else if state.dirty {
+        Some(Hold::Unsaved)
     } else if state.streaming && kind == EndKind::Session {
         Some(Hold::Scanner)
     } else {
@@ -202,19 +224,36 @@ pub enum Response {
     /// An operation runs: say so in the status line; the user quits when it is done (quitting
     /// under it could cut a save off half-way).
     TellOperationRuns,
+    /// A logoff or shutdown while a capture runs: the capture goes on, since the user may still
+    /// cancel on Windows' screen; "Shut down anyway" stops the scanner in `WM_ENDSESSION`. Said
+    /// in the status line.
+    TellCaptureRuns,
 }
 
-/// The response to a refused query (`ended` false) or to `WM_ENDSESSION` (`ended` true), from the
-/// hold of the live state. A refused query whose hold is gone by now still closes (Windows or the
-/// installer asked for it), through the close flow, which checks again.
-pub fn response(hold: Option<Hold>, ended: bool) -> Response {
+/// The response to a refused query of `kind` (`ended` false) or to the installer's
+/// `WM_ENDSESSION` (`ended` true), from the hold of the live state. A refused query whose hold is
+/// gone by now still closes (Windows or the installer asked for it), through the close flow,
+/// which checks again. An installer gives up at once after a no, so its close flow stops a
+/// capture first; a logoff waits for the user, who may cancel, so a capture is left running.
+pub fn response(kind: EndKind, hold: Option<Hold>, ended: bool) -> Response {
     match hold {
         None if ended => Response::Quit,
         None => Response::CloseFlow,
         Some(Hold::Operation) => Response::TellOperationRuns,
+        Some(Hold::Capture) if kind == EndKind::Session && !ended => Response::TellCaptureRuns,
         Some(_) => Response::CloseFlow,
     }
 }
+
+/// Whether `WM_ENDSESSION` ends the process with the scanner to stop first: the session does end
+/// (`wParam` TRUE) without `ENDSESSION_CLOSEAPP` (a logoff or shutdown: the process ends when the
+/// message returns), and a capture or preview runs.
+pub fn stop_scanner_now(wparam: usize, lparam: usize, state: AppState) -> bool {
+    wparam != 0 && end_kind(lparam) == EndKind::Session && (state.capture || state.streaming)
+}
+
+/// Stops the scanner before Windows ends the process; true when it stopped in time.
+pub type ScannerStop = Arc<dyn Fn() -> bool + Send + Sync>;
 
 /// A change of the shutdown block reason: `Some(new)` (`None` inside: remove it) or nothing.
 pub fn block_change(current: Option<Hold>, wanted: Option<Hold>) -> Option<Option<Hold>> {
@@ -240,6 +279,11 @@ pub struct SessionClose {
     close_asked: AtomicBool,
     /// The shutdown block reason set on the app window (a refused logoff).
     blocked: Mutex<Option<Hold>>,
+    /// A refused logoff or shutdown that Windows still waits on (until its `WM_ENDSESSION`): a
+    /// capture or operation that held it hands over to the close flow when it ends.
+    session_waits: AtomicBool,
+    /// Stops the scanner synchronously (the app's connection; none when not connected).
+    scanner_stop: Mutex<Option<ScannerStop>>,
     /// The app window (`HWND`), 0 before `install`.
     window: AtomicIsize,
     ctx: Mutex<Option<egui::Context>>,
@@ -277,6 +321,24 @@ impl SessionClose {
 
     fn state(&self) -> AppState {
         AppState::from_bits(self.state.load(Ordering::SeqCst))
+    }
+
+    /// Whether a refused logoff or shutdown is still waiting (no `WM_ENDSESSION` yet).
+    pub fn session_waits(&self) -> bool {
+        self.session_waits.load(Ordering::SeqCst)
+    }
+
+    /// How to stop the scanner when Windows ends the process (`None`: not connected). Set by the
+    /// main loop whenever the connection changes.
+    pub fn set_scanner_stop(&self, stop: Option<ScannerStop>) {
+        *self.scanner_stop.lock().unwrap_or_else(|e| e.into_inner()) = stop;
+    }
+
+    /// Runs the scanner stop (no lock held while it runs; a panic in it is caught: this runs in
+    /// the window procedure). `None` when no stop is set.
+    fn stop_scanner(&self) -> Option<bool> {
+        let stop = self.scanner_stop.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
+        Some(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| stop())).unwrap_or(false))
     }
 
     /// A refused query (its kind), taken once: the main loop responds ([`response`]).
@@ -328,6 +390,7 @@ impl SessionClose {
         log::info!("WM_QUERYENDSESSION window={window:#x} lParam={lparam:#x} kind={kind:?} {state} answer={answer}");
         if let Some(h) = held {
             if kind == EndKind::Session {
+                self.session_waits.store(true, Ordering::SeqCst);
                 let mut blocked = self.blocked.lock().unwrap_or_else(|e| e.into_inner());
                 if *blocked != Some(h) {
                     *blocked = Some(h);
@@ -342,19 +405,34 @@ impl SessionClose {
     }
 
     /// `WM_ENDSESSION`: whether the app is to quit now, logged. The quit itself is the main
-    /// loop's ([`Self::take_end_requested`]), which has the live state.
+    /// loop's ([`Self::take_end_requested`]), which has the live state. A logoff or shutdown that
+    /// goes ahead stops a running capture or preview here, before the process is ended; one that
+    /// was cancelled ends the wait of a refused logoff.
     #[cfg_attr(not(any(windows, test)), allow(dead_code))] // the window procedure (Windows) and the tests
     fn on_end_session(&self, window: isize, wparam: usize, lparam: usize) -> bool {
         let state = self.state();
+        let kind = end_kind(lparam);
         let quit = end_requests_quit(wparam, lparam);
+        if kind == EndKind::Session {
+            self.session_waits.store(false, Ordering::SeqCst);
+        }
         let action = if quit {
             "quit through the normal quit path"
         } else if wparam == 0 {
             "none (the session end was cancelled; the app carries on)"
+        } else if stop_scanner_now(wparam, lparam, state) {
+            "stop the scanner now (Windows ends the process when this returns)"
         } else {
             "none (Windows ends the session; the process ends when this returns)"
         };
-        log::info!("WM_ENDSESSION window={window:#x} wParam={wparam:#x} lParam={lparam:#x} kind={:?} {state} action={action}", end_kind(lparam));
+        log::info!("WM_ENDSESSION window={window:#x} wParam={wparam:#x} lParam={lparam:#x} kind={kind:?} {state} action={action}");
+        if stop_scanner_now(wparam, lparam, state) {
+            match self.stop_scanner() {
+                Some(true) => log::info!("session end: the scanner was stopped before Windows ends the process"),
+                Some(false) => log::warn!("session end: the scanner did not stop within 3 s; it may still be streaming"),
+                None => log::warn!("session end: no scanner stop is set"),
+            }
+        }
         if quit {
             self.end_requested.store(true, Ordering::SeqCst);
             self.wake();
@@ -562,10 +640,13 @@ mod tests {
         // A logoff ends the process as soon as the app says yes: a stream must be stopped first.
         assert_eq!(hold(EndKind::Session, st(false, false, true, false)), Some(Hold::Scanner));
         assert!(!query_answer(LOGOFF, st(false, false, true, false)));
-        // A capture comes first, then unsaved changes, then an operation.
+        // A capture comes first, then an operation, then unsaved changes: the Quit question (whose
+        // Quit Without Saving would end the app under a running save) waits for the operation.
         assert_eq!(hold(EndKind::Session, st(true, true, true, true)), Some(Hold::Capture));
-        assert_eq!(hold(EndKind::Session, st(true, false, true, true)), Some(Hold::Unsaved));
+        assert_eq!(hold(EndKind::Session, st(true, false, true, true)), Some(Hold::Operation));
+        assert_eq!(hold(EndKind::CloseApp, st(true, false, false, true)), Some(Hold::Operation));
         assert_eq!(hold(EndKind::Session, st(false, false, true, true)), Some(Hold::Operation));
+        assert_eq!(hold(EndKind::Session, st(true, false, true, false)), Some(Hold::Unsaved));
         assert_eq!(end_kind(LOGOFF), EndKind::Session);
         assert_eq!(end_kind(ENDSESSION_CLOSEAPP | LOGOFF), EndKind::CloseApp);
     }
@@ -578,22 +659,67 @@ mod tests {
         for h in [Hold::Capture, Hold::Unsaved, Hold::Operation, Hold::Scanner] {
             assert!(h.reason().len() <= 32, "{}", h.reason());
         }
-        assert!(!Hold::Operation.starts_close(), "the user decides when to quit after an operation");
-        assert!(Hold::Capture.starts_close() && Hold::Unsaved.starts_close() && Hold::Scanner.starts_close());
+        assert!(Hold::Operation.waits() && Hold::Capture.waits(), "the user ends a capture or an operation, or Windows does");
+        assert!(!Hold::Unsaved.waits() && !Hold::Scanner.waits());
     }
 
     #[test]
     fn the_main_loop_quits_only_when_nothing_holds_and_otherwise_runs_the_close_flow() {
-        assert_eq!(response(None, true), Response::Quit);
-        assert_eq!(response(Some(Hold::Capture), true), Response::CloseFlow, "a capture that started since the query is stopped first");
-        assert_eq!(response(Some(Hold::Unsaved), true), Response::CloseFlow, "changes since the query: the question, never a quit");
-        assert_eq!(response(Some(Hold::Operation), true), Response::TellOperationRuns);
-        // A refused query: the close flow (stop, ask), or a word about the operation.
-        assert_eq!(response(Some(Hold::Capture), false), Response::CloseFlow);
-        assert_eq!(response(Some(Hold::Unsaved), false), Response::CloseFlow);
-        assert_eq!(response(Some(Hold::Scanner), false), Response::CloseFlow);
-        assert_eq!(response(Some(Hold::Operation), false), Response::TellOperationRuns);
-        assert_eq!(response(None, false), Response::CloseFlow, "a hold gone by now still closes, through the checks");
+        use EndKind::{CloseApp, Session};
+        assert_eq!(response(CloseApp, None, true), Response::Quit);
+        assert_eq!(response(CloseApp, Some(Hold::Capture), true), Response::CloseFlow, "a capture that started since the query is stopped first");
+        assert_eq!(response(CloseApp, Some(Hold::Unsaved), true), Response::CloseFlow, "changes since the query: the question, never a quit");
+        assert_eq!(response(CloseApp, Some(Hold::Operation), true), Response::TellOperationRuns);
+        // A refused installer query (the installer has given up already): the close flow (stop,
+        // ask), or a word about the operation.
+        assert_eq!(response(CloseApp, Some(Hold::Capture), false), Response::CloseFlow);
+        assert_eq!(response(CloseApp, Some(Hold::Unsaved), false), Response::CloseFlow);
+        assert_eq!(response(CloseApp, Some(Hold::Operation), false), Response::TellOperationRuns);
+        assert_eq!(response(CloseApp, None, false), Response::CloseFlow, "a hold gone by now still closes, through the checks");
+        // A refused logoff: Windows waits for the user, who may cancel, so a capture goes on.
+        assert_eq!(response(Session, Some(Hold::Capture), false), Response::TellCaptureRuns, "never stopped while the logoff may still be cancelled");
+        assert_eq!(response(Session, Some(Hold::Operation), false), Response::TellOperationRuns);
+        assert_eq!(response(Session, Some(Hold::Unsaved), false), Response::CloseFlow, "the question; nothing is stopped");
+        assert_eq!(response(Session, Some(Hold::Scanner), false), Response::CloseFlow, "a preview alone: the normal quit stops it");
+        assert_eq!(response(Session, None, false), Response::CloseFlow);
+    }
+
+    #[test]
+    fn a_logoff_that_goes_ahead_stops_a_running_capture_or_preview_before_the_process_ends() {
+        let capture = st(false, true, false, false);
+        let preview = st(false, false, true, false);
+        assert!(stop_scanner_now(1, 0, capture));
+        assert!(stop_scanner_now(1, LOGOFF, preview));
+        assert!(stop_scanner_now(1, CRITICAL, capture), "a critical end too");
+        assert!(!stop_scanner_now(0, LOGOFF, capture), "a cancelled end: the capture goes on");
+        assert!(!stop_scanner_now(1, ENDSESSION_CLOSEAPP, capture), "an installer: the main loop's normal stop");
+        assert!(!stop_scanner_now(1, 0, st(true, false, false, true)), "nothing streams");
+
+        let state = SessionClose::new();
+        let stops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = stops.clone();
+        state.set_scanner_stop(Some(Arc::new(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+            true
+        })));
+        // "Shut down anyway" on Windows' screen while a capture runs.
+        state.publish(capture);
+        assert!(!state.on_query_end_session(0x10, 0));
+        assert!(state.session_waits());
+        assert!(!state.on_end_session(0x10, 1, 0), "no quit to start: the process ends");
+        assert_eq!(stops.load(Ordering::SeqCst), 1, "stopped inside WM_ENDSESSION");
+        assert!(!state.session_waits());
+        // A cancelled logoff stops nothing.
+        assert!(!state.on_end_session(0x10, 0, 0));
+        assert_eq!(stops.load(Ordering::SeqCst), 1);
+        // An installer's WM_ENDSESSION leaves the stop to the main loop's normal path.
+        assert!(state.on_end_session(0x10, 1, ENDSESSION_CLOSEAPP));
+        assert_eq!(stops.load(Ordering::SeqCst), 1);
+        // A stop that panics is caught (it runs in the window procedure).
+        state.set_scanner_stop(Some(Arc::new(|| panic!("driver"))));
+        assert_eq!(state.stop_scanner(), Some(false));
+        state.set_scanner_stop(None);
+        assert_eq!(state.stop_scanner(), None);
     }
 
     #[test]
@@ -664,9 +790,30 @@ mod tests {
         state.publish(st(false, false, true, true));
         assert!(!state.on_query_end_session(0x10, 0));
         assert_eq!(*state.blocked.lock().unwrap(), Some(Hold::Operation));
+        assert!(state.session_waits());
         // The operation ended; the preview still streams: the reason changes, and the main loop
         // sees an operation hand over to a hold that starts the close flow.
-        assert_eq!(state.publish(st(false, false, true, false)), Some((Hold::Operation, Some(Hold::Scanner))));
+        let (before, after) = state.publish(st(false, false, true, false)).unwrap();
+        assert_eq!((before, after), (Hold::Operation, Some(Hold::Scanner)));
+        assert!(hands_over(before, after));
+        // An operation (a save) that leaves nothing at all: the close flow closes the clean app,
+        // so Windows can go on (else its screen would keep listing ScanCraft).
+        let state = SessionClose::new();
+        state.publish(st(true, false, false, true));
+        assert!(!state.on_query_end_session(0x10, 0));
+        let (before, after) = state.publish(AppState::default()).unwrap();
+        assert_eq!((before, after), (Hold::Operation, None));
+        assert!(hands_over(before, after));
+        // A capture that held it and left unsaved changes: the Quit question.
+        assert!(hands_over(Hold::Capture, Some(Hold::Unsaved)));
+        assert!(!hands_over(Hold::Capture, Some(Hold::Operation)), "a save started after the stop: still waiting");
+        assert!(!hands_over(Hold::Unsaved, None), "the question's own answer closes the app");
+        // A cancelled logoff ends the wait: nothing hands over any more.
+        let state = SessionClose::new();
+        state.publish(st(false, false, false, true));
+        assert!(!state.on_query_end_session(0x10, 0));
+        assert!(!state.on_end_session(0x10, 0, 0));
+        assert!(!state.session_waits(), "Windows no longer waits");
     }
 
     #[test]

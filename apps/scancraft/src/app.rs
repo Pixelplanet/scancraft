@@ -321,13 +321,14 @@ pub(crate) fn solid_message(r: &scancraft_mesh::SolidReport, analysis: &scancraf
 /// the user to it.
 pub(crate) const CLOSE_TUNNELS_LABEL: &str = "Close tunnels where the scan has no data";
 
-/// Handles (tunnels or openings) left in the solid that the user did not ask for: the genus of the
-/// closed components only (an open component has no genus; it counts -1 in
-/// `TopologyStats::genus_total`), minus the places the user marked Keep open (each cut is a handle
-/// on purpose), never below 0.
+/// Handles (tunnels or openings) left in the solid that the user did not ask for: per closed
+/// component its genus minus the kept-open places cut through it (each such cut is a handle on
+/// purpose), never below 0; open components have no genus (they count -1 in
+/// `TopologyStats::genus_total`) and a cut through one takes nothing off another component.
+/// (A cut that merged with a tunnel the solid already had still takes one off its component:
+/// the topology cannot tell the two apart.)
 pub(crate) fn solid_tunnels_left(r: &scancraft_mesh::SolidReport) -> usize {
-    let genus: i64 = r.topology.components.iter().filter(|c| c.closed).map(|c| c.genus.max(0)).sum();
-    (genus - r.keep_open_cut_sites as i64).max(0) as usize
+    r.topology.components.iter().filter(|c| c.closed).map(|c| (c.genus - c.kept_open as i64).max(0) as usize).sum()
 }
 
 /// Make Solid's status clause about tunnels. With "Close tunnels" off it says how many tunnels or
@@ -689,6 +690,10 @@ pub struct ScanCraftApp {
     awaiting_save_as: bool,
     /// The user chose to quit without saving: the next close request goes through.
     pub quit_confirmed: bool,
+    /// "Quit Without Saving" was chosen while a capture ran on a project that already had unsaved
+    /// changes: that choice covers what the capture adds, so the quit is confirmed once the
+    /// capture has stopped ([`ScanCraftApp::capture_stopped_for_quit`]) instead of asking again.
+    quit_after_stop: bool,
     /// Save All on quit: the tabs still to save, in order; quits when the last save worked.
     save_all_queue: Option<std::collections::VecDeque<usize>>,
     /// Set when the app should close the window (Save All finished).
@@ -710,6 +715,9 @@ pub struct ScanCraftApp {
     /// with their own status. The question names the bundle once and says what each of them
     /// holds; Open takes only the entry, Discard removes them too.
     pub recovery_more: std::collections::HashMap<std::path::PathBuf, Vec<scancraft_io::workdir::Leftover>>,
+    /// For the folders of `recovery` and `recovery_more` with a state: how their bundle stood
+    /// when the question was put (looked at once; the question is drawn every frame).
+    pub(crate) recovery_bundles: std::collections::HashMap<std::path::PathBuf, project_ops::BundleNow>,
     /// Staging folders with raw recordings of never-saved projects that a crash left behind
     /// (path, bytes), waiting for the Keep / Delete question.
     pub orphan_captures: Vec<(std::path::PathBuf, u64)>,
@@ -922,6 +930,7 @@ impl ScanCraftApp {
             pending_close: false,
             awaiting_save_as: false,
             quit_confirmed: false,
+            quit_after_stop: false,
             save_all_queue: None,
             close_window: false,
             show_history: false,
@@ -931,6 +940,7 @@ impl ScanCraftApp {
             prefs_path: None,
             recovery: None,
             recovery_more: Default::default(),
+            recovery_bundles: Default::default(),
             orphan_captures: Vec::new(),
             lock_prompt: None,
             save_conflict: None,
@@ -4833,6 +4843,11 @@ mod tests {
         scancraft_mesh::solid::ComponentStats { genus, closed: true, ..Default::default() }
     }
 
+    /// A closed component with the given genus and `kept_open` kept-open places cut through it.
+    fn closed_component_kept(genus: i64, kept_open: usize) -> scancraft_mesh::solid::ComponentStats {
+        scancraft_mesh::solid::ComponentStats { genus, closed: true, kept_open, ..Default::default() }
+    }
+
     /// An open component: `topo::analyze` gives it genus -1.
     fn open_component() -> scancraft_mesh::solid::ComponentStats {
         scancraft_mesh::solid::ComponentStats { genus: -1, closed: false, ..Default::default() }
@@ -4915,17 +4930,39 @@ mod tests {
         let analysis = Mesher::analyze(&Mesh::default());
         let names: Vec<(u8, String)> = Vec::new();
         let mut report = scancraft_mesh::SolidReport::default();
-        report.topology.components = vec![closed_component(2)];
+        report.topology.components = vec![closed_component_kept(2, 2)];
         report.keep_open_cut_sites = 2;
         assert_eq!(solid_tunnels_left(&report), 0);
         assert!(!solid_message(&report, &analysis, &names, false).contains("tunnel"));
         assert!(!solid_message(&report, &analysis, &names, true).contains("tunnel"));
-        report.topology.components = vec![closed_component(5)];
+        report.topology.components = vec![closed_component_kept(5, 2)];
         assert!(solid_message(&report, &analysis, &names, false).contains(" · 3 tunnels or openings · "));
         // More cut sites than handles (a cut through an opening the solid already had): never below 0.
-        report.topology.components = vec![closed_component(1)];
+        report.topology.components = vec![closed_component_kept(1, 3)];
         report.keep_open_cut_sites = 3;
         assert_eq!(solid_tunnels_left(&report), 0);
+    }
+
+    #[test]
+    fn a_kept_open_cut_takes_a_handle_off_only_the_component_it_goes_through() {
+        // An invented tunnel in the closed part, the one kept-open cut on an open fragment: the
+        // tunnel is still counted and the hint still shows.
+        let analysis = Mesher::analyze(&Mesh::default());
+        let names: Vec<(u8, String)> = Vec::new();
+        let mut report = scancraft_mesh::SolidReport::default();
+        let mut fragment = open_component();
+        fragment.kept_open = 1;
+        report.topology.components = vec![closed_component(1), fragment];
+        report.keep_open_cut_sites = 1;
+        assert_eq!(solid_tunnels_left(&report), 1);
+        assert!(solid_message(&report, &analysis, &names, false).contains(" · 1 tunnel or opening · turn on "));
+        // Two closed parts: the cut through one never hides the tunnel of the other.
+        report.topology.components = vec![closed_component(1), closed_component_kept(1, 1)];
+        assert_eq!(solid_tunnels_left(&report), 1);
+        // A component with more cuts than handles takes nothing off the others.
+        report.topology.components = vec![closed_component(2), closed_component_kept(0, 2)];
+        report.keep_open_cut_sites = 2;
+        assert_eq!(solid_tunnels_left(&report), 2);
     }
 
     #[test]
@@ -7208,7 +7245,7 @@ mod tests {
         // The real shell solid with Close tunnels off (the default) has genus 10: the tunnel
         // clause is in almost every real message, so it must fit too. Built as the Make Solid job
         // does, with two marked places kept open (12 handles in the solid, 10 not asked for).
-        report.topology.components = vec![closed_component(12)];
+        report.topology.components = vec![closed_component_kept(12, 2)];
         report.keep_open_cut_sites = 2;
         app.status = solid_message(&report, &analysis, &names, false) + &kept_open_message(report.keep_open_cut_sites, 2, 0);
         assert!(app.status.contains(" · 10 tunnels or openings · "), "{}", app.status);
@@ -10153,14 +10190,14 @@ mod tests {
         again.discard_leftovers();
         assert!(again.recovery.is_none() && again.recovery_more.is_empty());
         for d in [&older, &extra, &cover] {
-            assert!(!d.exists() || d == &cover && false, "{} is removed: {}", d.display(), again.status);
+            assert!(!d.exists(), "{} is removed: {}", d.display(), again.status);
         }
         assert!(again.status.starts_with("Discarded"), "{}", again.status);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn a_leftover_whose_bundle_is_missing_unreachable_or_older_is_asked_about_and_can_be_recovered() {
+    fn a_leftover_whose_bundle_is_missing_moved_unreachable_or_older_is_asked_about_and_can_be_recovered() {
         let dir = temp_dir("recovery-missing");
         let root = dir.join("work");
         let mut app = app();
@@ -10170,32 +10207,58 @@ mod tests {
         app.save_project(bracket.clone());
         finish_job(&mut app);
         app.shutdown();
-        let usb = dir.join("usb");
-        std::fs::create_dir_all(&usb).unwrap();
-        let (lid, cover) = (usb.join("Lid.scancraftz"), dir.join("Cover.scancraftz"));
+        let parts = dir.join("parts");
+        std::fs::create_dir_all(&parts).unwrap();
+        let (lid, cover, gear) = (parts.join("Lid.scancraftz"), dir.join("Cover.scancraftz"), dir.join("Gear.scancraftz"));
         std::fs::copy(&bracket, &lid).unwrap();
         std::fs::copy(&bracket, &cover).unwrap();
+        std::fs::copy(&bracket, &gear).unwrap();
         // Saved, then the app was ended: none of the folders holds a change of its own.
         let gone = leftover_of(&bracket, &root, None);
-        let unreachable = leftover_of(&lid, &root, None);
+        let moved = leftover_of(&lid, &root, None);
         let older = leftover_of(&cover, &root, None);
-        // Then the bundle was deleted, its drive taken away, and an older copy put back.
+        // Then the bundle was deleted, its folder renamed on the same drive, and an older copy
+        // put back.
         std::fs::remove_file(&bracket).unwrap();
-        std::fs::remove_dir_all(&usb).unwrap();
+        std::fs::rename(&parts, dir.join("parts-old")).unwrap();
         let earlier = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
         std::fs::File::options().write(true).open(&cover).unwrap().set_modified(earlier).unwrap();
+        // A bundle on a drive that is not connected (Windows: a drive letter nobody uses).
+        #[cfg(windows)]
+        let offline = {
+            let letter = ('D'..='Z').rev().find(|c| !std::path::Path::new(&format!("{c}:\\")).exists()).expect("a free drive letter");
+            let d = leftover_of(&gear, &root, None);
+            let state_file = d.join(scancraft_io::workdir::STATE_FILE);
+            let mut state: serde_json::Value = serde_json::from_slice(&std::fs::read(&state_file).unwrap()).unwrap();
+            state["bundle"] = serde_json::Value::String(format!("{letter}:\\Parts\\Gear.scancraftz"));
+            std::fs::write(&state_file, serde_json::to_vec(&state).unwrap()).unwrap();
+            d
+        };
+        #[cfg(windows)]
+        let expected = 4;
+        #[cfg(not(windows))]
+        let expected = 3;
 
         let mut next = self::app();
         next.prefs.work_root = Some(root.clone());
         next.check_leftovers();
-        for d in [&gone, &unreachable, &older] {
+        for d in [&gone, &moved, &older] {
             assert!(d.exists(), "{} may be the only copy: never removed quietly", d.display());
         }
-        assert_eq!(next.recovery.as_ref().map(Vec::len), Some(3), "{}", next.recovery_message());
+        assert_eq!(next.recovery.as_ref().map(Vec::len), Some(expected), "{}", next.recovery_message());
         let message = next.recovery_message();
         assert!(message.contains("Bracket.scancraftz: no changed files; the bundle file is missing: this folder may be the only copy"), "{message}");
-        assert!(message.contains("Lid.scancraftz: no changed files; the bundle's folder cannot be reached: this folder may be the only copy"), "{message}");
+        assert!(message.contains("Lid.scancraftz: no changed files; the bundle's folder is gone: this folder may be the only copy; Open it and save it in a new place"), "{message}");
         assert!(message.contains("Cover.scancraftz: no changed files; the bundle there is older than this folder"), "{message}");
+        #[cfg(windows)]
+        {
+            assert!(offline.exists());
+            assert!(message.contains("Gear.scancraftz: no changed files; the bundle's drive cannot be reached: this folder may be the only copy"), "{message}");
+        }
+        // The question reads no file while it is shown: the bundles stand as they did when it
+        // was put (the check was done once).
+        std::fs::remove_file(&cover).unwrap();
+        assert_eq!(next.recovery_message(), message, "drawn every frame from what was looked at once");
 
         // Open works without the bundle file, and Save writes it again.
         next.recovery = None;
@@ -10211,15 +10274,48 @@ mod tests {
         next.close_active_tab();
         assert!(!gone.exists());
 
-        // Without the bundle's folder nothing can be locked: it says so and keeps the folder.
+        // Without the bundle's folder nothing can be locked beside it: the folder opens as a
+        // recovered copy that Save puts in a new place, and stays itself.
         let mut other = self::app();
         other.prefs.work_root = Some(root.clone());
-        other.recover_project(unreachable.clone());
+        other.recover_project(moved.clone());
         finish_job(&mut other);
-        assert!(other.passes.is_empty());
-        assert!(other.status.contains("cannot be reached") && other.status.contains("the working folder is kept"), "{}", other.status);
-        assert!(unreachable.exists());
+        assert_eq!(other.passes.len(), 1, "{}", other.status);
+        assert!(other.dirty(), "a recovered copy holds unsaved work");
+        assert!(other.project.path.is_none() && other.project.name.ends_with("(recovered)"), "{:?}", other.project.name);
+        assert!(other.status.contains("bundle's folder is gone: Save asks for a new place"), "{}", other.status);
+        let proposed = std::path::PathBuf::from(&other.settings.project_path);
+        assert!(proposed.parent().is_some_and(|p| p.is_dir()) || !proposed.starts_with(&dir), "proposed where it can be saved: {}", proposed.display());
+        let saved = dir.join("Lid (recovered).scancraftz");
+        other.save_project(saved.clone());
+        finish_job(&mut other);
+        assert_eq!(bundle_passes(&saved), 1, "{}", other.status);
+        assert!(!other.dirty(), "{}", other.status);
+        other.close_active_tab();
+        assert!(moved.exists(), "the working folder is never removed by a recovered copy; the next start offers it again");
+        #[cfg(windows)]
+        {
+            other.recover_project(offline.clone());
+            finish_job(&mut other);
+            assert!(other.status.contains("bundle's drive cannot be reached: Save asks for a new place"), "{}", other.status);
+            assert!(offline.exists());
+            other.close_active_tab();
+        }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_bundle_whose_drive_is_there_is_never_called_unreachable() {
+        use super::project_ops::path_root;
+        let here = std::env::current_dir().unwrap();
+        let root = path_root(&here).expect("an absolute path has a root");
+        assert!(root.is_dir() && here.starts_with(&root));
+        assert_eq!(path_root(std::path::Path::new("relative/x.scancraftz")), None);
+        #[cfg(windows)]
+        {
+            assert_eq!(path_root(std::path::Path::new(r"D:\Projects\Bracket\Bracket.scancraftz")), Some(std::path::PathBuf::from(r"D:\")));
+            assert_eq!(path_root(std::path::Path::new(r"\\server\share\Bracket\Bracket.scancraftz")), Some(std::path::PathBuf::from(r"\\server\share\")));
+        }
     }
 
     #[test]
@@ -12055,7 +12151,7 @@ mod tests {
         app.close_prompt = Some(ClosePrompt::Quit);
         app.quit_without_saving();
         assert!(app.close_prompt.is_none());
-        assert!(!app.quit_confirmed, "a quit is never confirmed while a capture runs: its close is checked again after the stop");
+        assert!(!app.quit_confirmed, "a quit is never confirmed while a capture runs: only once its normal stop has ended it");
         assert!(app.close_window, "the close is left to the main loop, which stops the capture first");
         assert_eq!(app.capture, Capture::Running, "the stream is not dropped behind the stop");
         assert_eq!(app.scan_workers.running(app.active_pass.unwrap()), 1, "the running capture's worker is still there");
@@ -12068,12 +12164,12 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(!app.scan_workers.any());
-        // The close the main loop sends now is checked again: it asks if the capture left
-        // anything unsaved (this one may have caught no point; see the Continue test).
-        assert!(!app.quit_confirmed);
-        // With the capture stopped, Quit Without Saving confirms the quit.
-        app.quit_without_saving();
-        assert!(app.quit_confirmed);
+        // The project had unsaved changes when the user chose to quit without saving: that
+        // choice covers what the capture added, so the main loop's close after the stop goes
+        // through without a second question (a Continue on a saved project asks: see below).
+        assert!(!app.quit_confirmed, "not before the main loop closes");
+        app.capture_stopped_for_quit();
+        assert!(app.quit_confirmed, "no second question after the stop");
     }
 
     #[test]
@@ -12095,7 +12191,7 @@ mod tests {
         let state = crate::session_close::AppState { dirty: app.any_dirty(), capture: app.capture != Capture::Idle, streaming: app.previewing, busy: app.busy.is_some() };
         let hold = crate::session_close::hold(crate::session_close::EndKind::CloseApp, state);
         assert_eq!(hold, Some(crate::session_close::Hold::Capture));
-        assert_eq!(crate::session_close::response(hold, true), crate::session_close::Response::CloseFlow, "not a quit, even after WM_ENDSESSION");
+        assert_eq!(crate::session_close::response(crate::session_close::EndKind::CloseApp, hold, true), crate::session_close::Response::CloseFlow, "not a quit, even after WM_ENDSESSION");
         // A quit while it runs is not confirmed; the stop makes the project dirty and the close
         // that follows asks.
         app.quit_without_saving();
@@ -12104,6 +12200,7 @@ mod tests {
         pump(&mut app, Duration::from_secs(60), "the capture to stop", &|a| a.capture == Capture::Idle);
         settle_capture(&mut app, id);
         assert!(app.any_dirty(), "the continued capture is unsaved work");
+        app.capture_stopped_for_quit();
         assert!(!app.quit_confirmed, "so the window's close asks Save / Discard / Cancel");
         assert!(folder.is_dir(), "the project folder is still there");
     }
