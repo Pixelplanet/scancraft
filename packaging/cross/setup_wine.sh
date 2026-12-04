@@ -126,23 +126,28 @@ fi
 # docs/reports/2026-12-04-cross-build-wine.md. No display is needed for the prefix.
 prefix="$PREFIX"
 WINE_DIR="${WINE_BIN%/*}"
+export WINEPREFIX="$prefix"   # the guard stops only the Wine processes of this prefix
 if [ ! -f "$prefix/drive_c/windows/syswow64/kernel32.dll" ] || [ ! -f "$prefix/system.reg" ]; then
     echo "creating the Wine prefix $prefix (about 10 s, at most ${WINE_PREFIX_TIMEOUT:-240} s)"
     t0=$(date +%s)
-    wine_guarded "${WINE_PREFIX_TIMEOUT:-240}" env WINEPREFIX="$prefix" WINEDLLOVERRIDES='mscoree,mshtml=' \
-        WINEDEBUG=-all "$WINE_DIR/wineboot" -i >/dev/null 2>&1 || {
-        echo "wineboot did not create the prefix $prefix (see README.md, Wine)" >&2; exit 1; }
-    for _ in $(seq 1 60); do
-        [ -f "$prefix/drive_c/windows/syswow64/kernel32.dll" ] && break
-        sleep 1
-    done
-    [ -f "$prefix/drive_c/windows/syswow64/kernel32.dll" ] || {
-        wine_kill_all
-        echo "wineboot did not finish the prefix $prefix (no syswow64/kernel32.dll after 60 s; see README.md, Wine)" >&2
-        exit 1; }
+    # wineboot and the wait for its background job are ONE guarded command: the watchdog watches
+    # the Wine processes until the 32-bit DLLs are there (exit 3: wineboot failed, 4: no DLLs).
+    rc=0
+    wine_guarded "${WINE_PREFIX_TIMEOUT:-240}" bash -c '
+        WINEDLLOVERRIDES="mscoree,mshtml=" WINEDEBUG=-all "$1" -i >/dev/null 2>&1 || exit 3
+        for _ in $(seq 1 "$3"); do [ -f "$2" ] && exit 0; sleep 1; done
+        exit 4' _ "$WINE_DIR/wineboot" "$prefix/drive_c/windows/syswow64/kernel32.dll" 60 || rc=$?
+    case "$rc" in
+        0) ;;
+        3) echo "wineboot failed to create the prefix $prefix (see README.md, Wine)" >&2; exit 1;;
+        4) wine_kill_all
+           echo "wineboot did not finish the prefix $prefix (no syswow64/kernel32.dll after 60 s; see README.md, Wine)" >&2
+           exit 1;;
+        *) echo "creating the prefix $prefix failed (status $rc; see README.md, Wine)" >&2; exit 1;;
+    esac
     # Let the remaining background setup (services, font links) settle before the first build:
     # wineserver -w returns when the last Wine process of the prefix has ended.
-    wine_guarded "${WINE_SETTLE_TIMEOUT:-90}" env WINEPREFIX="$prefix" WINEDEBUG=-all "$WINE_DIR/wineserver" -w || {
+    wine_guarded "${WINE_SETTLE_TIMEOUT:-90}" env WINEDEBUG=-all "$WINE_DIR/wineserver" -w || {
         echo "wineserver did not settle within ${WINE_SETTLE_TIMEOUT:-90} s after the prefix was made; Wine stopped" >&2
         exit 1; }
     echo "prefix created in $(( $(date +%s) - t0 )) s"

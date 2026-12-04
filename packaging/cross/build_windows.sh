@@ -433,6 +433,11 @@ PY
 }
 
 prereqs
+# Before the long steps (SDK download, cross build): a host that cannot run Wine would build for
+# ten minutes and then find that the installer cannot be made.
+if [ -z "${SKIP_INSTALLER:-}" ] && ! use_docker; then
+    wine_check_host_libs || { echo "(SKIP_INSTALLER=1 builds the zip without Wine)" >&2; exit 1; }
+fi
 if [ -z "${SKIP_BUILD:-}" ]; then step "cargo build (release)" build; fi
 step "zip" stage_zip >/dev/null
 # The installer is optional: without a working Wine the zip still ships (see README.md). But an

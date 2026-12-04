@@ -11,19 +11,36 @@
 # about a minute, and `wineboot` / `wineserver -w` never return.
 #
 #   wine_check_host_libs            fail early, with the apt command, if a Unix library is missing
-#   wine_guarded SECONDS CMD...     run CMD with a time limit; stop all Wine and return non-zero
-#                                   when it times out, when explorer.exe processes pile up
-#                                   (> $WINE_MAX_EXPLORERS, default 6; a healthy run has 1) or
-#                                   when less than $WINE_MIN_AVAIL_MB (default 1500) of memory is
-#                                   available. Returns 124 on timeout, 125 on storm/low memory.
-#   wine_kill_all                   wineserver -k, then SIGKILL for every Wine process of this user
+#   wine_guarded SECONDS CMD...     run CMD with a time limit and a watchdog (see below). Returns
+#                                   CMD's own exit status; 124 when the time limit expired; 125
+#                                   when the watchdog stopped Wine.
+#   wine_kill_all                   wineserver -k for $WINEPREFIX, then SIGKILL for the Wine
+#                                   processes of that prefix
 #
-# The caller sets WINE_DIR (the directory of the wine and wineserver binaries) and WINEPREFIX.
-# These helpers stop every Wine process of the current user, not only those of one prefix.
+# The watchdog looks once a second at the Wine processes of the prefix in $WINEPREFIX (all
+# prefixes of the user when it is empty) and stops them when
+#   - more than $WINE_MAX_EXPLORERS (default 6; a healthy Wine has 1) are `explorer.exe`, or
+#   - they hold more than $WINE_MAX_RSS_MB (default 6000) of resident memory, or
+#   - less than $WINE_MIN_AVAIL_MB (default 1500) of memory is available AND they hold more than
+#     $WINE_LOW_MEM_RSS_MB (default 1500) of it (memory used by something else, for instance a
+#     parallel cargo build, is not Wine's fault and never stops Wine).
+#
+# What counts as a Wine process: the executable's file name starts with `wine` (wine, wine64,
+# wine-preloader, wineserver, ...) and its environment names the same WINEPREFIX. Nothing else is
+# ever signalled, whatever directory Wine lives in (also /usr/bin/wine of an apt install).
+# The caller's own shell, `timeout`, cargo, a second job's Wine in another prefix: never touched.
+
+# stderr as it is when this file is sourced, for the messages: callers may redirect the stderr of
+# the function call (`wine_guarded ... >/dev/null 2>&1`), the message must still reach the user.
+exec {WG_ERR}>&2
+
+wg_msg() { echo "$*" >&"$WG_ERR"; }
 
 wine_check_host_libs() {
     # Look in the library directories directly: ld.so.cache (ldconfig -p) is not complete on some
     # images, although dlopen finds the library.
+    # WINE_SKIP_LIB_CHECK=1: for testing the guard itself, or a Wine that brings its own libraries.
+    [ -z "${WINE_SKIP_LIB_CHECK:-}" ] || return 0
     local missing=() lib d found
     for lib in libfontconfig.so.1 libfreetype.so.6; do
         found=
@@ -44,37 +61,61 @@ wine_check_host_libs() {
     fi
 }
 
+# Prints "<pid> <resident pages> <comm>" for every Wine process of the prefix in $WINEPREFIX.
+# Bash builtins and /proc only (no pgrep: a minimal image may have no procps; few forks: this runs
+# once a second, also while hundreds of processes exist).
+wg_wine_procs() {
+    local p pid comm exe kv hit rss want="${WINEPREFIX:-}"
+    want="${want%/}"
+    for p in /proc/[0-9]*; do
+        pid="${p#/proc/}"
+        if [ -n "$want" ]; then
+            hit=
+            while IFS= read -r -d '' kv; do
+                case "$kv" in WINEPREFIX=*) [ "${kv#WINEPREFIX=}" = "$want" ] && hit=1; break;; esac
+            done 2>/dev/null < "$p/environ"
+            [ -n "$hit" ] || continue
+        fi
+        exe="$(readlink "$p/exe" 2>/dev/null)" || continue
+        case "${exe##*/}" in wine*) ;; *) continue;; esac
+        comm=; rss=0
+        read -r comm 2>/dev/null < "$p/comm" || true
+        { read -r _ rss _; } 2>/dev/null < "$p/statm" || rss=0
+        echo "$pid ${rss:-0} $comm"
+    done
+}
+
 wine_kill_all() {
-    local p exe
+    local pid rest
     if [ -n "${WINE_DIR:-}" ] && [ -x "$WINE_DIR/wineserver" ]; then
         timeout 10 "$WINE_DIR/wineserver" -k >/dev/null 2>&1 || true
         sleep 1
     fi
-    for p in /proc/[0-9]*; do
-        exe="$(readlink "$p/exe" 2>/dev/null)" || continue
-        case "$exe" in
-            */wineserver|*/wine-preloader|*/wine64-preloader|*/wine|*/wine64)
-                kill -9 "${p#/proc/}" 2>/dev/null || true;;
-        esac
-        if [ -n "${WINE_DIR:-}" ]; then
-            case "$exe" in "${WINE_DIR%/bin}"/*) kill -9 "${p#/proc/}" 2>/dev/null || true;; esac
-        fi
-    done
+    while read -r pid rest; do
+        [ "$pid" = "$$" ] || [ "$pid" = "${BASHPID:-}" ] || kill -9 "$pid" 2>/dev/null || true
+    done < <(wg_wine_procs)
     return 0
 }
 
 wine_guarded() { # wine_guarded <seconds> <command...>
     local limit="$1"; shift
-    local flag guard rc=0 reason
+    local flag guard rc=0 reason kind t0
     flag="$(mktemp)"
     (
+        exec >/dev/null 2>&1 </dev/null
         while sleep 1; do
-            n="$(pgrep -xc explorer.exe 2>/dev/null || true)"
+            n=0; rss=0
+            while read -r pid pages comm; do
+                [ "$comm" = explorer.exe ] && n=$((n + 1))
+                rss=$((rss + pages * 4 / 1024))
+            done < <(wg_wine_procs)
             avail="$(awk '/^MemAvailable:/ {print int($2 / 1024)}' /proc/meminfo)"
-            if [ "${n:-0}" -gt "${WINE_MAX_EXPLORERS:-6}" ]; then
-                echo "$n explorer.exe processes (a healthy Wine has one)" > "$flag"
-            elif [ "${avail:-99999}" -lt "${WINE_MIN_AVAIL_MB:-1500}" ]; then
-                echo "only ${avail} MB of memory left" > "$flag"
+            if [ "$n" -gt "${WINE_MAX_EXPLORERS:-6}" ]; then
+                echo "storm|$n explorer.exe processes of the Wine prefix (a healthy Wine has one)" > "$flag"
+            elif [ "$rss" -gt "${WINE_MAX_RSS_MB:-6000}" ]; then
+                echo "memory|the Wine processes use $rss MB" > "$flag"
+            elif [ "${avail:-99999}" -lt "${WINE_MIN_AVAIL_MB:-1500}" ] && [ "$rss" -gt "${WINE_LOW_MEM_RSS_MB:-1500}" ]; then
+                echo "memory|only $avail MB of memory left and the Wine processes use $rss MB of it" > "$flag"
             else
                 continue
             fi
@@ -83,20 +124,28 @@ wine_guarded() { # wine_guarded <seconds> <command...>
         done
     ) &
     guard=$!
-    timeout --kill-after=10 "$limit" "$@" || rc=$?
+    t0=$SECONDS
+    timeout --kill-after=10 "$limit" "$@" {WG_ERR}>&- || rc=$?
     kill "$guard" 2>/dev/null || true
     wait "$guard" 2>/dev/null || true
     if [ -s "$flag" ]; then
-        reason="$(cat "$flag")"; rm -f "$flag"
+        kind="$(cut -d'|' -f1 "$flag")"; reason="$(cut -d'|' -f2- "$flag")"; rm -f "$flag"
+        # A command that finished by itself with 0 before a memory-only trigger took effect is a
+        # success; a storm is always reported (its Wine was stopped, whatever the command says).
+        if [ "$kind" = memory ] && [ "$rc" = 0 ]; then return 0; fi
         wine_kill_all
-        echo "Wine stopped: $reason (command: $*)" >&2
-        echo "  see packaging/cross/README.md, Wine; first check: libfontconfig1 installed?" >&2
+        wg_msg "Wine stopped: $reason (command: $*)"
+        if [ "$kind" = storm ]; then
+            wg_msg "  see packaging/cross/README.md, Wine; first check: libfontconfig1 installed?"
+        else
+            wg_msg "  see packaging/cross/README.md, Wine (WINE_MAX_RSS_MB, WINE_MIN_AVAIL_MB)"
+        fi
         return 125
     fi
     rm -f "$flag"
-    if [ "$rc" = 124 ] || [ "$rc" = 137 ]; then
+    if [ "$rc" = 124 ] || { [ "$rc" = 137 ] && [ $((SECONDS - t0)) -ge "$limit" ]; }; then
         wine_kill_all
-        echo "Wine timed out after ${limit} s (command: $*); all Wine processes stopped" >&2
+        wg_msg "Wine timed out after ${limit} s (command: $*); the Wine processes of the prefix were stopped"
         return 124
     fi
     return "$rc"

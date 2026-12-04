@@ -90,12 +90,34 @@ rm -f "$zip" "$setup" "$tarball" "$OUT/SHA256SUMS" "$OUT/pe-checks.txt"
 # $TARGET_DIR; when the SDK is cached cargo's own build-directory lock makes the second wait, so a
 # warm run takes as long as before. Its output goes to $OUT/linux-build.log and is printed after.
 linux_log="$OUT/linux-build.log"
+linux_pid=
+# The background job gets its own process group (job control on for the `&`), so that one signal
+# to the group reaches the subshell, build_linux_tarball.sh, cargo and every rustc. Without it a
+# failed Windows build would leave cargo running (holding the target-dir lock, and finishing a
+# stale tarball into $OUT after this script has ended).
+stop_linux() {
+    [ -n "$linux_pid" ] || return 0
+    kill -TERM -- "-$linux_pid" 2>/dev/null || true
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        kill -0 -- "-$linux_pid" 2>/dev/null || break
+        sleep 1
+    done
+    kill -KILL -- "-$linux_pid" 2>/dev/null || true
+    wait "$linux_pid" 2>/dev/null || true
+    linux_pid=
+}
+set -m
 (step "linux tarball" "$here/build_linux_tarball.sh") > "$linux_log" 2>&1 &
 linux_pid=$!
-trap 'kill "$linux_pid" 2>/dev/null || true; pkill -P "$linux_pid" 2>/dev/null || true' EXIT
+set +m
+trap stop_linux EXIT
 step "windows build" "$here/build_windows.sh"
 echo "== waiting for the linux tarball (started beside the windows build)"
-if ! wait "$linux_pid"; then
+linux_status=0
+wait "$linux_pid" || linux_status=$?
+linux_pid=
+trap - EXIT
+if [ "$linux_status" != 0 ]; then
     echo "linux tarball build failed; its output:" >&2
     cat "$linux_log" >&2
     exit 1
