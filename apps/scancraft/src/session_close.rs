@@ -284,6 +284,9 @@ pub struct SessionClose {
     /// operation ends ([`Self::take_hand_over`]). A refusal for unsaved changes or a preview does
     /// not wait: the close flow starts at once, and its question's answer closes the app.
     session_waits: AtomicBool,
+    /// `WM_ENDSESSION` FALSE of a logoff or shutdown: Windows cancelled it, so the app's note
+    /// "quit when … is done" goes ([`Self::take_session_cancelled`]).
+    session_cancelled: AtomicBool,
     /// Stops the scanner synchronously (the app's connection; none when not connected).
     scanner_stop: Mutex<Option<ScannerStop>>,
     /// The app window (`HWND`), 0 before `install`.
@@ -360,6 +363,12 @@ impl SessionClose {
         EndKind::from_code(self.refused.swap(0, Ordering::SeqCst))
     }
 
+    /// A logoff or shutdown that Windows cancelled (`WM_ENDSESSION` FALSE), taken once: the main
+    /// loop drops the note that asked the user to quit (`ScanCraftApp::drop_session_note`).
+    pub fn take_session_cancelled(&self) -> bool {
+        self.session_cancelled.swap(false, Ordering::SeqCst)
+    }
+
     /// The Restart Manager told the app to end (`WM_ENDSESSION`): the main loop responds.
     pub fn take_end_requested(&self) -> bool {
         self.end_requested.swap(false, Ordering::SeqCst)
@@ -433,6 +442,10 @@ impl SessionClose {
         let quit = end_requests_quit(wparam, lparam);
         if kind == EndKind::Session {
             self.session_waits.store(false, Ordering::SeqCst);
+            if wparam == 0 {
+                self.session_cancelled.store(true, Ordering::SeqCst);
+                self.wake();
+            }
         }
         let action = if quit {
             "quit through the normal quit path"
@@ -892,6 +905,25 @@ mod tests {
         assert!(!state.on_query_end_session(0x10, 0));
         assert!(!state.on_end_session(0x10, 0, 0));
         assert!(!state.session_waits(), "Windows no longer waits");
+    }
+
+    #[test]
+    fn a_cancelled_logoff_is_reported_once_to_drop_the_apps_note() {
+        // The note "Windows asked to close ScanCraft · quit when … is done" stayed for the rest
+        // of the operation after Windows cancelled the logoff (review finding): the main loop
+        // takes this flag and drops it.
+        let state = SessionClose::new();
+        state.publish(st(false, false, false, true));
+        assert!(!state.on_query_end_session(0x10, LOGOFF));
+        assert!(!state.take_session_cancelled(), "refused, not cancelled yet");
+        assert!(!state.on_end_session(0x10, 0, LOGOFF));
+        assert!(state.take_session_cancelled());
+        assert!(!state.take_session_cancelled(), "taken once");
+        // A logoff or shutdown that goes ahead, and an installer's answer, cancel nothing.
+        assert!(!state.on_end_session(0x10, 1, LOGOFF));
+        state.on_end_session(0x10, 0, ENDSESSION_CLOSEAPP);
+        state.on_end_session(0x10, 1, ENDSESSION_CLOSEAPP);
+        assert!(!state.take_session_cancelled());
     }
 
     #[test]

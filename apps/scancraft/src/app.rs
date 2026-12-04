@@ -809,6 +809,15 @@ pub struct ScanCraftApp {
     /// of a later start were not used. It is kept while a job runs, whose result would replace
     /// it at once, and dropped once shown with a message after which nothing runs.
     pub carried_note: Option<String>,
+    /// Windows asked to close the app (an installer or a logoff) while an operation ran
+    /// ([`Self::tell_close_waits_for_operation`]). Shown beside that operation's label while it
+    /// runs (`ui_shell::status_text`) and with the last status message of the frame in which it
+    /// ended ([`Self::settle_session_note`]); dropped when the logoff is cancelled
+    /// ([`Self::drop_session_note`]) or the operation ends without a message.
+    pub session_note: Option<SessionNote>,
+    /// A status message was said after the session-end note's operation ended and since the
+    /// last [`Self::settle_session_note`].
+    said_this_frame: bool,
     pub tone: Tone,
     pub busy: Option<String>,
     /// Exposure and gain are still the chosen preset's (the user has not changed them).
@@ -848,6 +857,17 @@ pub struct ScanCraftApp {
     /// Free space a drive needs for a recording to start, and below which a running one stops
     /// (`crate::capture::MIN_FREE_TO_START` / `MIN_FREE_WHILE_RECORDING`; tests lower them).
     pub min_free_to_record: (u64, u64),
+    /// Tests: this app's own working-folder root, removed with the app. The last field, so it
+    /// is dropped after everything that may hold a file in it.
+    #[cfg(test)]
+    test_work_root: TestWorkRoot,
+}
+
+/// The session-end note ([`ScanCraftApp::session_note`]): its text and the label of the
+/// operation it waits for.
+pub struct SessionNote {
+    pub operation: String,
+    pub text: String,
 }
 
 /// Device to connect as soon as the app starts.
@@ -860,18 +880,27 @@ pub enum StartConnection {
     Replay(std::path::PathBuf, std::path::PathBuf),
 }
 
-/// The settings a new app starts with, before `main` loads the user's (`prefs_path`).
-#[cfg(not(test))]
-fn start_prefs() -> crate::storage::Prefs {
-    Default::default()
+/// Tests: the working folders of bundles (and capture files) of a test app go to a folder of
+/// its own in the temp folder, never to the user's real work root, where every saved bundle left
+/// a folder that the next real start offered in the Recover question (Windows check
+/// 2026-12-04). The folder is removed when the app is dropped, so a test run leaves nothing.
+#[cfg(test)]
+struct TestWorkRoot(std::path::PathBuf);
+
+#[cfg(test)]
+impl TestWorkRoot {
+    fn new() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        Self(std::env::temp_dir().join(format!("scancraft-test-work-{}-{n}", std::process::id())))
+    }
 }
 
-/// Tests: the working folders of bundles go to a folder of this test process in the temp folder,
-/// never to the user's real work root, where every saved bundle left a folder that the next real
-/// start offered in the Recover question (Windows check 2026-12-04).
 #[cfg(test)]
-fn start_prefs() -> crate::storage::Prefs {
-    crate::storage::Prefs { work_root: Some(std::env::temp_dir().join(format!("scancraft-test-work-{}", std::process::id()))), ..Default::default() }
+impl Drop for TestWorkRoot {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 impl ScanCraftApp {
@@ -950,7 +979,8 @@ impl ScanCraftApp {
             show_history: false,
             history_button_hovered: false,
             pending_open: Default::default(),
-            prefs: start_prefs(),
+            // The settings a new app starts with, before `main` loads the user's (`prefs_path`).
+            prefs: Default::default(),
             prefs_path: None,
             recovery: None,
             recovery_more: Default::default(),
@@ -1008,6 +1038,8 @@ impl ScanCraftApp {
             framed_radius: 0.0,
             status: "Ready".to_string(),
             carried_note: None,
+            session_note: None,
+            said_this_frame: false,
             tone: Tone::Normal,
             busy: None,
             camera_from_preset: false,
@@ -1027,7 +1059,13 @@ impl ScanCraftApp {
             capture_files_written: None,
             recording_dropped_seen: 0,
             min_free_to_record: (crate::capture::MIN_FREE_TO_START, crate::capture::MIN_FREE_WHILE_RECORDING),
+            #[cfg(test)]
+            test_work_root: TestWorkRoot::new(),
         };
+        #[cfg(test)]
+        {
+            app.prefs.work_root = Some(app.test_work_root.0.clone());
+        }
         app.camera.set_view_preset(CameraPreset::Isometric);
         app.camera.target = glam::Vec3::new(0.0, 250.0, 0.0);
         app.camera.set_view_preset(CameraPreset::Isometric);
@@ -1070,6 +1108,34 @@ impl ScanCraftApp {
         }
         self.tone = tone;
         self.status = message;
+        // Only a message said once the session-end note's operation has ended counts for it: a
+        // message from earlier in the frame (or from the UI of the frame before, while the
+        // operation still ran) is no result of that operation.
+        if self.session_note.as_ref().is_some_and(|n| self.busy.as_deref() != Some(n.operation.as_str())) {
+            self.said_this_frame = true;
+        }
+    }
+
+    /// Once a frame, after everything that may say something: the session-end note
+    /// ([`Self::session_note`]) stays while its operation runs; once the operation has ended it
+    /// goes with the last status message of that frame (as a warning), or is dropped when
+    /// nothing was said (a job whose handler said nothing, such as a Plane Cut start after the
+    /// user switched tools) or when another operation runs by now.
+    pub fn settle_session_note(&mut self) {
+        let said = std::mem::take(&mut self.said_this_frame);
+        let busy = self.busy.as_deref();
+        let Some(note) = self.session_note.take_if(|n| busy != Some(n.operation.as_str())) else { return };
+        if said && self.busy.is_none() {
+            self.status = format!("{} · {}", self.status, note.text);
+            if self.tone != Tone::Error {
+                self.tone = Tone::Warning;
+            }
+        }
+    }
+
+    /// Windows cancelled the logoff it had asked about: the session-end note goes.
+    pub fn drop_session_note(&mut self) {
+        self.session_note = None;
     }
 
     /// Keeps the project-file preferences for the next start.
@@ -4398,11 +4464,133 @@ mod tests {
         // The job ends: its result message carries the note, as a warning, once.
         app.busy = None;
         app.say(Tone::Success, "Solid of 10 triangles");
+        app.settle_session_note();
         let line = crate::ui_shell::status_text(&app);
         assert!(line.starts_with("Solid of 10 triangles · Windows asked to close ScanCraft"), "{line}");
         assert_eq!(app.tone, Tone::Warning);
         app.say(Tone::Normal, "Next");
+        app.settle_session_note();
         assert_eq!(crate::ui_shell::status_text(&app), "Next", "shown once");
+    }
+
+    /// A logoff that Windows cancelled (`WM_ENDSESSION` FALSE) wants nothing any more: the note
+    /// "quit when … is done" goes at once, and the operation's result is a plain message (it
+    /// stayed amber for the rest of the operation and came back with the result: review finding).
+    #[test]
+    fn a_cancelled_logoff_drops_the_session_end_note() {
+        let mut app = app();
+        app.busy = Some("Making the solid".into());
+        app.tell_close_waits_for_operation();
+        assert!(crate::ui_shell::status_text(&app).contains("Windows asked to close ScanCraft"));
+        app.drop_session_note();
+        assert_eq!(crate::ui_shell::status_text(&app), "Making the solid…", "the logoff was cancelled");
+        app.busy = None;
+        app.say(Tone::Success, "Solid of 10 triangles");
+        app.settle_session_note();
+        assert_eq!(crate::ui_shell::status_text(&app), "Solid of 10 triangles");
+        assert_eq!(app.tone, Tone::Success, "no warning tone either");
+    }
+
+    /// The note goes with the last message of the frame in which the operation ended: a save that
+    /// closes its tab says "Saved …" and then "Closed …", which hid the note at once (review
+    /// finding).
+    #[test]
+    fn the_session_end_note_goes_with_the_last_message_of_the_frame_the_operation_ended_in() {
+        let mut app = app();
+        app.busy = Some("Saving".into());
+        app.tell_close_waits_for_operation();
+        app.settle_session_note();
+        assert_eq!(crate::ui_shell::status_text(&app), "Saving… · Windows asked to close ScanCraft · quit when saving is done");
+        // The frame the save ends in.
+        app.busy = None;
+        app.say(Tone::Success, "Saved Part");
+        app.say(Tone::Normal, "Closed Part");
+        app.settle_session_note();
+        assert_eq!(crate::ui_shell::status_text(&app), "Closed Part · Windows asked to close ScanCraft · quit when saving is done");
+        assert_eq!(app.tone, Tone::Warning);
+        // Shown once.
+        app.settle_session_note();
+        app.say(Tone::Normal, "Next");
+        app.settle_session_note();
+        assert_eq!(crate::ui_shell::status_text(&app), "Next");
+    }
+
+    /// An operation that ends without a message (Plane Cut's start job after the user switched
+    /// tools) drops the note: it was kept and later shown beside another operation's label,
+    /// naming the old one (review finding).
+    #[test]
+    fn an_operation_that_ends_without_a_message_drops_the_session_end_note() {
+        let mut app = app();
+        app.busy = Some("Finding the table".into());
+        app.tell_close_waits_for_operation();
+        app.settle_session_note();
+        // A message said while the operation still ran (a click in the panels) is not its result.
+        app.say(Tone::Normal, "Pass 2 hidden");
+        app.busy = None;
+        app.settle_session_note();
+        assert_eq!(crate::ui_shell::status_text(&app), "Pass 2 hidden");
+        app.busy = Some("Merging".into());
+        assert_eq!(crate::ui_shell::status_text(&app), "Merging…", "the note named the operation that ended");
+        app.busy = None;
+        app.say(Tone::Success, "Merged");
+        app.settle_session_note();
+        assert_eq!(crate::ui_shell::status_text(&app), "Merged");
+    }
+
+    /// A test app's working-folder root goes when the app does: every test run left a
+    /// `scancraft-test-work-<pid>` folder with working folders and captures in the temp folder
+    /// (review finding).
+    #[test]
+    fn a_test_apps_work_root_is_removed_with_the_app() {
+        let app = app();
+        let root = app.prefs.work_root();
+        std::fs::create_dir_all(root.join("captures").join("x")).unwrap();
+        std::fs::write(root.join("captures").join("x").join("raw.bin"), b"data").unwrap();
+        drop(app);
+        assert!(!root.exists(), "{} is left after the test", root.display());
+    }
+
+    /// The Recover question with many leftover folders on a small window keeps its title and its
+    /// buttons on screen: the list scrolls (it grew one bullet per folder and pushed the buttons
+    /// off the window).
+    #[test]
+    fn the_recover_question_keeps_its_buttons_on_screen_with_many_folders() {
+        use scancraft_io::workdir::{Leftover, LeftoverStatus};
+        let mut app = app();
+        app.recovery = Some(
+            (0..40)
+                .map(|i| Leftover {
+                    dir: std::env::temp_dir().join(format!("scancraft-recover-{i}")),
+                    state: None,
+                    status: LeftoverStatus::Orphaned { changed: vec!["project.scancraft".into()], bundle_changed: false },
+                })
+                .collect(),
+        );
+        let ctx = egui::Context::default();
+        scancraft_ui::fonts::install(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 520.0));
+        let mut out = None;
+        for _ in 0..4 {
+            out = Some(crate::test_frame::run_ui(&ctx, egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                crate::ui_shell::recovery_prompt(&mut app, ui.ctx());
+            }));
+        }
+        fn texts(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::Shape::Text(t) => out.push((t.galley.text().to_string(), t.galley.rect.translate(t.pos.to_vec2()))),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| texts(s, out)),
+                _ => {}
+            }
+        }
+        let mut found = Vec::new();
+        for clipped in &out.unwrap().shapes {
+            texts(&clipped.shape, &mut found);
+        }
+        for label in ["Recover Unsaved Work", "Open", "Later", "Discard"] {
+            let (_, rect) = found.iter().find(|(t, _)| t == label).unwrap_or_else(|| panic!("{label} is not drawn: {:?}", found.iter().map(|f| &f.0).collect::<Vec<_>>()));
+            assert!(screen.contains_rect(*rect), "{label} at {rect:?} is off the {screen:?} window");
+        }
+        assert!(app.recovery.is_some(), "nothing was answered");
     }
 
     /// A Quit question whose projects were all saved meanwhile has nothing left to ask: it read
@@ -11813,6 +12001,9 @@ mod tests {
         app.undo();
         assert!(!app.passes[0].meta.object_set && !app.passes[0].is_cleaned());
         assert_eq!(app.unsure_isolations().len(), 1);
+        release(&mut reopened);
+        drop((app, reopened));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -12271,6 +12462,9 @@ mod tests {
         app.capture_stopped_for_quit();
         assert!(!app.quit_confirmed, "so the window's close asks Save / Discard / Cancel");
         assert!(folder.is_dir(), "the project folder is still there");
+        release(&mut app);
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

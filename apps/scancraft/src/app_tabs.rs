@@ -386,8 +386,9 @@ impl ScanCraftApp {
     /// Windows asked to close the app (an installer or a logoff) while an operation runs
     /// (`session_close::Response::TellOperationRuns`): the user quits when it is done. The note
     /// goes with the operation's label in the status line while it runs (`ui_shell::status_text`)
-    /// and with its result message afterwards ([`Self::carried_note`]); a plain status message
-    /// would be hidden by the label and then replaced by the result (Windows check 2026-12-04).
+    /// and with the last message of the frame it ends in ([`Self::session_note`]); a plain status
+    /// message would be hidden by the label and then replaced by the result (Windows check
+    /// 2026-12-04). A cancelled logoff drops it ([`Self::drop_session_note`]).
     pub fn tell_close_waits_for_operation(&mut self) {
         let Some(label) = self.busy.clone() else {
             self.say(Tone::Warning, "Windows asked to close ScanCraft · quit now or save first");
@@ -395,7 +396,7 @@ impl ScanCraftApp {
         };
         let mut chars = label.chars();
         let what: String = chars.next().map(|c| c.to_lowercase().chain(chars).collect()).unwrap_or_default();
-        self.carried_note = Some(format!("Windows asked to close ScanCraft · quit when {what} is done"));
+        self.session_note = Some(crate::app::SessionNote { text: format!("Windows asked to close ScanCraft · quit when {what} is done"), operation: label });
     }
 
     /// Closes a Quit question that has nothing left to ask: every project was saved while it was

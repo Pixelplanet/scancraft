@@ -378,17 +378,18 @@ fn warning_icon() -> &'static str {
     }
 }
 
-/// The crash-recovery question at start (`kit::confirm_modal`): working folders of bundles a
-/// crashed ScanCraft left with unsaved changes. Open opens them as tabs, Discard removes them,
-/// Later (and the header's ×, a click outside, Esc) keeps them for the next start.
+/// The crash-recovery question at start (`kit::confirm_modal_list`: the list of folders scrolls,
+/// the buttons stay on screen): working folders of bundles a crashed ScanCraft left with unsaved
+/// changes. Open opens them as tabs, Discard removes them, Later (and the header's ×, a click
+/// outside, Esc) keeps them for the next start.
 pub fn recovery_prompt(app: &mut ScanCraftApp, ctx: &egui::Context) {
     if app.recovery.is_none() {
         return;
     }
-    let message = app.recovery_message();
+    let (intro, items, outro) = app.recovery_parts();
     let recoverable = app.recovery.as_ref().is_some_and(|l| l.iter().any(|l| matches!(l.status, scancraft_io::workdir::LeftoverStatus::Orphaned { .. })));
     let actions = kit::Actions { primary: Some(("Open", recoverable)), cancel: Some("Later"), destructive: Some(("Discard", true)), ..Default::default() };
-    match kit::confirm_modal(ctx, egui::Id::new("recovery_prompt"), "save", "Recover Unsaved Work", &message, &actions) {
+    match kit::confirm_modal_list(ctx, egui::Id::new("recovery_prompt"), "save", "Recover Unsaved Work", &intro, &items, &outro, &actions) {
         Some(kit::Choice::Primary) => app.recover_leftovers(),
         Some(kit::Choice::Destructive) => app.discard_leftovers(),
         Some(kit::Choice::Cancel) => app.recovery = None,
@@ -418,11 +419,14 @@ pub fn orphan_captures_prompt(app: &mut ScanCraftApp, ctx: &egui::Context) {
 /// The status line's message: the running operation's label (with a note that waits for its end,
 /// such as Windows asking to close the app), else the last status message.
 pub fn status_text(app: &ScanCraftApp) -> String {
-    match (&app.busy, &app.carried_note) {
-        (Some(b), Some(note)) => format!("{b}… · {note}"),
-        (Some(b), None) => format!("{b}…"),
-        (None, _) => app.status.clone(),
-    }
+    let Some(b) = &app.busy else { return app.status.clone() };
+    let session = app.session_note.as_ref().filter(|n| &n.operation == b).map(|n| n.text.as_str());
+    std::iter::once(format!("{b}…")).chain(app.carried_note.clone()).chain(session.map(str::to_string)).collect::<Vec<_>>().join(" · ")
+}
+
+/// Whether the running operation's label goes with a note ([`status_text`]), shown as a warning.
+fn busy_with_note(app: &ScanCraftApp) -> bool {
+    app.busy.as_ref().is_some_and(|b| app.carried_note.is_some() || app.session_note.as_ref().is_some_and(|n| &n.operation == b))
 }
 
 pub fn status_bar(app: &mut ScanCraftApp, root: &mut egui::Ui) {
@@ -464,7 +468,7 @@ pub fn status_bar(app: &mut ScanCraftApp, root: &mut egui::Ui) {
         },
         _ => (t.text_dim.gamma_multiply(0.6), "Tracking —".to_string()),
     };
-    let tone = if app.busy.is_some() && app.carried_note.is_some() { Tone::Warning } else { app.tone };
+    let tone = if busy_with_note(app) { Tone::Warning } else { app.tone };
     let colour = match tone {
         Tone::Normal => t.text,
         Tone::Success => t.form_success,

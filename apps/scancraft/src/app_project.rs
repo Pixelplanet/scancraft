@@ -2208,9 +2208,19 @@ impl ScanCraftApp {
     /// folders says what each of them holds, that Open takes the newest and leaves the others for
     /// the next start, and that Discard removes all of them with their changes. Reads no file:
     /// how each bundle stands was looked at once, in [`ScanCraftApp::check_leftovers`].
+    #[cfg(test)]
     pub fn recovery_message(&self) -> String {
-        let Some(list) = &self.recovery else { return String::new() };
-        let mut lines = vec!["ScanCraft did not close normally. It left working folders of these bundles:".to_string()];
+        let (intro, items, outro) = self.recovery_parts();
+        std::iter::once(intro).chain(items).chain(std::iter::once(outro)).collect::<Vec<_>>().join("\n")
+    }
+
+    /// [`Self::recovery_message`] in its parts for the question (`kit::confirm_modal_list`): the
+    /// first line, one entry per bundle (the list scrolls, however many folders were left), the
+    /// last line.
+    pub fn recovery_parts(&self) -> (String, Vec<String>, String) {
+        let Some(list) = &self.recovery else { return Default::default() };
+        let intro = "ScanCraft did not close normally. It left working folders of these bundles:".to_string();
+        let mut lines = Vec::new();
         let mut grouped = false;
         for l in list {
             let bundle = l.state.as_ref().and_then(|s| s.bundle.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| l.dir.display().to_string());
@@ -2232,12 +2242,12 @@ impl ScanCraftApp {
                 None => lines.push(format!("• {bundle}: {what}")),
             }
         }
-        lines.push(if grouped {
+        let outro = if grouped {
             "Open opens the newest folder of each bundle as a tab, Discard removes every listed folder, Later asks again at the next start.".into()
         } else {
             "Open them as tabs to save them, discard them, or decide at the next start.".into()
-        });
-        lines.join("\n")
+        };
+        (intro, lines, outro)
     }
 
     /// The recovery question's Open: the recoverable folders open as tabs, one after another.

@@ -316,6 +316,58 @@ pub fn label_at(painter: &Painter, pos: Pos2, align: Align2, text: &str, size: f
 /// body text, then the action buttons in a `dialog_footer`. Header ×, a click outside the modal
 /// and Esc all answer `Choice::Cancel`.
 pub fn confirm_modal(ctx: &egui::Context, id: egui::Id, icon: &str, title: &str, message: &str, actions: &super::form::Actions) -> Option<super::form::Choice> {
+    modal_with_body(ctx, id, icon, title, actions, |ui| {
+        body_text(ui, message);
+    })
+}
+
+/// The tallest a [`confirm_modal_list`] list gets, however much room the window has.
+pub const MODAL_LIST_MAX_HEIGHT: f32 = 320.0;
+
+/// [`confirm_modal`] whose message has a list between its first and last paragraph (`intro`,
+/// one entry per item, `outro`; either paragraph may be empty). The list scrolls once it is
+/// taller than the room the window leaves (at most [`MODAL_LIST_MAX_HEIGHT`]), so the title,
+/// both paragraphs and the buttons stay on screen however many entries there are.
+#[allow(clippy::too_many_arguments)]
+pub fn confirm_modal_list(ctx: &egui::Context, id: egui::Id, icon: &str, title: &str, intro: &str, items: &[String], outro: &str, actions: &super::form::Actions) -> Option<super::form::Choice> {
+    let window = ctx.content_rect().height();
+    modal_with_body(ctx, id, icon, title, actions, |ui| {
+        let t = Tokens::get();
+        let gap = ui.spacing().item_spacing.y;
+        let height = |ui: &Ui, text: &str| {
+            if text.is_empty() {
+                0.0
+            } else {
+                ui.painter().layout(text.to_string(), FontId::proportional(t.font_body), t.form_ink, ui.available_width()).size().y + gap
+            }
+        };
+        // What the modal needs besides the list: header, footer, the body's margins, both
+        // paragraphs and a margin to the window's edges.
+        let rest = t.form_header_height + t.form_footer_height + 2.0 * t.space_10 + 2.0 * t.space_12 + height(ui, intro) + height(ui, outro) + gap;
+        let min = 3.0 * t.font_body * 1.4;
+        let max = (window - rest).clamp(min, MODAL_LIST_MAX_HEIGHT.max(min));
+        if !intro.is_empty() {
+            body_text(ui, intro);
+        }
+        egui::ScrollArea::vertical().id_salt("modal_list").max_height(max).auto_shrink([false, true]).show(ui, |ui| {
+            for item in items {
+                body_text(ui, item);
+            }
+        });
+        if !outro.is_empty() {
+            body_text(ui, outro);
+        }
+    })
+}
+
+/// One wrapped paragraph of a modal's message.
+fn body_text(ui: &mut Ui, text: &str) {
+    let t = Tokens::get();
+    ui.add(egui::Label::new(egui::RichText::new(text).size(t.font_body).color(t.form_ink)).wrap());
+}
+
+/// The frame of [`confirm_modal`]: header, `body` in the message area, footer.
+fn modal_with_body(ctx: &egui::Context, id: egui::Id, icon: &str, title: &str, actions: &super::form::Actions, body: impl FnOnce(&mut Ui)) -> Option<super::form::Choice> {
     use super::form::Choice;
     let t = Tokens::get();
     let mut choice = None;
@@ -325,9 +377,7 @@ pub fn confirm_modal(ctx: &egui::Context, id: egui::Id, icon: &str, title: &str,
             if dialog_header(ui, icon, title, true) {
                 choice = Some(Choice::Cancel);
             }
-            Frame::NONE.inner_margin(egui::Margin::symmetric(t.space_12 as i8, t.space_10 as i8)).show(ui, |ui| {
-                ui.add(egui::Label::new(egui::RichText::new(message).size(t.font_body).color(t.form_ink)).wrap());
-            });
+            Frame::NONE.inner_margin(egui::Margin::symmetric(t.space_12 as i8, t.space_10 as i8)).show(ui, body);
         });
         if let Some(c) = super::form::dialog_footer(ui, actions).choice {
             choice = Some(c);

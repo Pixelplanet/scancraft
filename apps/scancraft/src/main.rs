@@ -424,6 +424,10 @@ impl eframe::App for ScanCraft {
         // Windows asked to end the app (`session_close`): an installer or a logoff that was
         // answered "no", or the Restart Manager's WM_ENDSESSION after a "yes". The live state
         // decides again.
+        // A logoff that Windows cancelled wants nothing any more: its "quit when … is done" goes.
+        if self.session_close.take_session_cancelled() {
+            self.app.drop_session_note();
+        }
         if let Some(kind) = self.session_close.take_refused() {
             self.respond_to_session_end(&ctx, kind, false);
         }
@@ -459,6 +463,8 @@ impl eframe::App for ScanCraft {
                 self.app.stop_scan();
             }
         }
+        // The session-end note goes with the last message of the frame its operation ended in.
+        self.app.settle_session_note();
         ui_shell::app_bar(&mut self.app, ui);
         ui_shell::status_bar(&mut self.app, ui);
         ui_viewport::central(&mut self.app, ui);
