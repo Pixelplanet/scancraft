@@ -171,7 +171,7 @@ impl FrameDecoder {
     }
 
     pub fn decode(&mut self, packet: &[u8]) -> Result<DecodedFrame, String> {
-        if self.layout == FrameLayout::JpegIrPair {
+        if self.layout == FrameLayout::JpegIrPair && packet.starts_with(&[0xff, 0xd8]) {
             return decode_jpeg_pair(packet, self.width, self.height);
         }
         // JPEG over Wi-Fi; a USB recording stores the raw planes (an uncompressed block).

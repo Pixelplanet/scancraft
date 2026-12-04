@@ -372,10 +372,11 @@ pub(crate) struct UsbMedia {
 struct Readers(Arc<(std::sync::Mutex<usize>, std::sync::Condvar)>);
 
 impl Readers {
-    /// Counts one reader until the returned guard is dropped (on its thread, when it ends).
+    /// Counts one reader until the returned guard is dropped (on its thread, when it ends) or the
+    /// stop gives up on it ([`ReaderGuard::release`] through a clone).
     fn enter(&self) -> ReaderGuard {
         *self.0 .0.lock().unwrap() += 1;
-        ReaderGuard(self.clone())
+        ReaderGuard { readers: self.clone(), counted: Arc::new(AtomicBool::new(true)) }
     }
 
     /// Waits until no reader runs, at most `limit`; `false` on timeout.
@@ -387,13 +388,32 @@ impl Readers {
     }
 }
 
-struct ReaderGuard(Readers);
+struct ReaderGuard {
+    readers: Readers,
+    /// Still counted; whoever clears it first (the thread ending, or the stop giving up on a
+    /// read that never returns) takes the reader off the count.
+    counted: Arc<AtomicBool>,
+}
+
+impl ReaderGuard {
+    /// A handle for the stop: lets it take a reader it has given up on off the count, so later
+    /// stops do not wait for a thread that may never end.
+    fn handle(&self) -> ReaderGuard {
+        ReaderGuard { readers: self.readers.clone(), counted: self.counted.clone() }
+    }
+
+    fn release(&self) {
+        if self.counted.swap(false, Ordering::SeqCst) {
+            let (count, cv) = &*self.readers.0;
+            *count.lock().unwrap() -= 1;
+            cv.notify_all();
+        }
+    }
+}
 
 impl Drop for ReaderGuard {
     fn drop(&mut self) {
-        let (count, cv) = &*self.0 .0;
-        *count.lock().unwrap() -= 1;
-        cv.notify_all();
+        self.release();
     }
 }
 
@@ -438,15 +458,18 @@ struct StopGuard {
     stop: Option<Arc<AtomicBool>>,
     slot: StreamSlot,
     done: Option<std::sync::mpsc::Receiver<()>>,
+    /// The reader's count entry, released here only when the reader is left behind.
+    reader: Option<ReaderGuard>,
 }
 
 const STOP_GRACE: Duration = Duration::from_millis(400);
 /// Pause before a failed or stalled stream source is opened again.
 const REOPEN_DELAY: Duration = Duration::from_millis(500);
-/// A stream whose camera has sent no frame for this long while every source opened since failed
-/// at once is ended: the scanner is unplugged or held by another program, and reopening forever
-/// would only hide that (and, after a replug, stream from an unconfigured scanner whose control
-/// channel is gone). Longer than the 20 s a stream start waits for its first frame.
+/// A stream whose camera has sent no frame for this long is ended, whether its sources failed at
+/// once or stayed silent: the scanner is unplugged, restarted or held by another program, and
+/// reopening forever would only hide that (and, after a replug, stream from an unconfigured
+/// scanner whose control channel is gone). Longer than the 20 s a stream start waits for its
+/// first frame.
 const GIVE_UP: Duration = Duration::from_secs(30);
 
 /// Runs `f` on the stream's current source, if one is open.
@@ -463,6 +486,7 @@ impl Drop for StopGuard {
         let (Some(stop), Some(done)) = (self.stop.take(), self.done.take()) else { return };
         stop.store(true, Ordering::SeqCst);
         let slot = self.slot.clone();
+        let reader = self.reader.take();
         std::thread::spawn(move || {
             // The reader thread drops its sender when it ends, so "disconnected" means done.
             if let Err(Timeout) = done.recv_timeout(STOP_GRACE) {
@@ -476,7 +500,11 @@ impl Drop for StopGuard {
                         let _ = s.Shutdown();
                     });
                     if let Err(Timeout) = done.recv_timeout(Duration::from_secs(2)) {
-                        log::warn!("USB depth reader did not end after its source was shut down; leaving it behind");
+                        log::warn!("USB reader did not end after its source was shut down; leaving it behind");
+                        // Off the count: later stops must not wait for a thread that may never end.
+                        if let Some(r) = &reader {
+                            r.release();
+                        }
                     }
                 }
             }
@@ -646,6 +674,19 @@ impl UsbMedia {
     }
 }
 
+/// Layouts known to misbehave over USB (capture note 2026-12-04), refused unless asked for: the
+/// laser streams (`JpegIrPair`; Cross Lines + Color's `DotsAndLines` fires the same lasers) only
+/// with `laser`, VCSEL's slot pairs only with `experimental`.
+fn refused_over_usb(layout: FrameLayout, laser: bool, experimental: bool) -> Option<&'static str> {
+    match layout {
+        FrameLayout::JpegIrPair | FrameLayout::DotsAndLines if !laser => {
+            Some("the laser lines do not run over USB yet (the scanner restarted after a few seconds of streaming); connect over Wi-Fi")
+        }
+        FrameLayout::IrSlotPairs if !experimental => Some("VCSEL does not run over USB yet (about 2 frames per second); connect over Wi-Fi"),
+        _ => None,
+    }
+}
+
 /// `MJPG` (the colour camera's JPEG format).
 const FOURCC_MJPG: u32 = u32::from_le_bytes(*b"MJPG");
 
@@ -677,15 +718,8 @@ fn read_frame(reader: &IMFSourceReader) -> Result<Option<Vec<u8>>, String> {
 
 impl MediaTransport for UsbMedia {
     fn supports(&self, spec: &StreamSpec) -> Result<(), String> {
-        // Known to misbehave over USB (capture note 2026-12-04): only on explicit request.
-        match spec.layout {
-            FrameLayout::JpegIrPair if std::env::var_os("SCANCRAFT_USB_LASER").is_none() => {
-                return Err("the laser lines do not run over USB yet (the scanner restarted after a few seconds of streaming); connect over Wi-Fi".into());
-            }
-            FrameLayout::IrSlotPairs if std::env::var_os("SCANCRAFT_EXPERIMENTAL_MODES").is_none() => {
-                return Err("VCSEL does not run over USB yet (about 2 frames per second); connect over Wi-Fi".into());
-            }
-            _ => {}
+        if let Some(why) = refused_over_usb(spec.layout, std::env::var_os("SCANCRAFT_USB_LASER").is_some(), std::env::var_os("SCANCRAFT_EXPERIMENTAL_MODES").is_some()) {
+            return Err(why.into());
         }
         match uvc_format(spec) {
             Some(_) => Ok(()),
@@ -704,6 +738,7 @@ impl MediaTransport for UsbMedia {
         let thread_stop = stop.clone();
         // Counted before the thread starts, so a stop right after this call already waits for it.
         let reader = self.readers.enter();
+        let stop_reader = reader.handle();
         std::thread::spawn(move || {
             let _reader = reader;
             let _done = done_tx;
@@ -724,13 +759,16 @@ impl MediaTransport for UsbMedia {
                     Ok(Ended::Failed(e)) => Some(e),
                     Err(e) => Some(e.to_string()),
                 };
+                // Silent sources (stalls) count as well as failing ones.
+                if session.last_frame.elapsed() > GIVE_UP {
+                    let why = format!("no frame for {} s; ending the stream (scanner unplugged, restarted or used by another program?)", GIVE_UP.as_secs());
+                    log::error!("USB depth stream: {why}");
+                    hint.set(generation, Some(why));
+                    break;
+                }
                 if let Some(e) = failure {
                     log::warn!("USB depth stream: {e}");
                     hint.set(generation, Some(e));
-                    if session.last_frame.elapsed() > GIVE_UP {
-                        log::error!("USB depth stream: no frame for {} s and the camera fails at once; ending the stream (scanner unplugged or used by another program?)", GIVE_UP.as_secs());
-                        break;
-                    }
                     // Sleep in small steps so a stop is not held up.
                     let until = Instant::now() + REOPEN_DELAY;
                     while Instant::now() < until && !thread_stop.load(Ordering::SeqCst) {
@@ -740,7 +778,7 @@ impl MediaTransport for UsbMedia {
             }
             log::info!("USB depth stream closed");
         });
-        let guard = StopGuard { stop: Some(stop), slot, done: Some(done_rx) };
+        let guard = StopGuard { stop: Some(stop), slot, done: Some(done_rx), reader: Some(stop_reader) };
         // The guard is owned by the task's future, so aborting the task (even before its first
         // poll) drops it and ends the stream.
         tokio::spawn(async move {
@@ -770,6 +808,7 @@ impl MediaTransport for UsbMedia {
         let slot: StreamSlot = Arc::default();
         let (thread_slot, thread_stop) = (slot.clone(), stop.clone());
         let reader_count = self.readers.enter();
+        let stop_reader = reader_count.handle();
         std::thread::spawn(move || {
             let _reader = reader_count;
             let _done = done_tx;
@@ -789,7 +828,7 @@ impl MediaTransport for UsbMedia {
             };
             *thread_slot.lock().unwrap() = Some(Shared(source.clone()));
             log::info!("USB colour stream open: MJPG {}x{}", format.width, format.height);
-            let (mut n, mut described) = (0u64, 0);
+            let (mut n, mut described, mut decode_errors) = (0u64, 0, 0u32);
             while !thread_stop.load(Ordering::SeqCst) {
                 match read_frame(&reader) {
                     Ok(None) => {}
@@ -814,8 +853,12 @@ impl MediaTransport for UsbMedia {
                         }
                         match crate::color_stream::decode_packet(&sample, camera.as_ref()) {
                             Ok(frame) => sync.push(frame),
-                            Err(e) if described <= 3 => log::warn!("USB colour frame {n}: {e}"),
-                            Err(_) => {}
+                            Err(e) => {
+                                decode_errors += 1;
+                                if decode_errors <= 3 {
+                                    log::warn!("USB colour frame {n}: {e}");
+                                }
+                            }
                         }
                     }
                     Err(e) => {
@@ -831,9 +874,9 @@ impl MediaTransport for UsbMedia {
             unsafe {
                 let _ = source.Shutdown();
             }
-            log::info!("USB colour stream closed after {n} samples");
+            log::info!("USB colour stream closed after {n} samples ({decode_errors} not decoded)");
         });
-        let guard = StopGuard { stop: Some(stop), slot, done: Some(done_rx) };
+        let guard = StopGuard { stop: Some(stop), slot, done: Some(done_rx), reader: Some(stop_reader) };
         tokio::spawn(async move {
             let _guard = guard;
             std::future::pending::<()>().await
@@ -857,6 +900,48 @@ mod tests {
         });
         assert!(readers.wait_idle(Duration::from_secs(5)), "the wait ends when the reader does");
         t.join().unwrap();
+
+        // A reader the stop gave up on leaves the count once, even if its thread never ends.
+        let stuck = readers.enter();
+        let handle = stuck.handle();
+        handle.release();
+        assert!(readers.wait_idle(Duration::ZERO), "released by the stop");
+        drop(stuck);
+        drop(handle);
+        assert!(readers.wait_idle(Duration::ZERO), "and not taken off twice");
+        let other = readers.enter();
+        assert!(!readers.wait_idle(Duration::ZERO), "the count is still right afterwards");
+        drop(other);
+    }
+
+    #[test]
+    fn the_laser_streams_and_vcsel_are_refused_over_usb_unless_asked_for() {
+        for layout in [FrameLayout::JpegIrPair, FrameLayout::DotsAndLines] {
+            assert!(refused_over_usb(layout, false, true).is_some(), "{layout:?} needs SCANCRAFT_USB_LASER");
+            assert!(refused_over_usb(layout, true, false).is_none());
+        }
+        assert!(refused_over_usb(FrameLayout::IrSlotPairs, true, false).is_some());
+        assert!(refused_over_usb(FrameLayout::IrSlotPairs, false, true).is_none());
+        for layout in [FrameLayout::DepthIrPair, FrameLayout::StripeSpeckle] {
+            assert!(refused_over_usb(layout, false, false).is_none(), "{layout:?} runs over USB");
+        }
+    }
+
+    #[test]
+    fn stored_hybrid_and_laser_packets_replay_through_the_wifi_decoder() {
+        // USB recordings hold raw planes; the decoder must not take them for JPEG.
+        for (layout, w, h) in [(FrameLayout::StripeSpeckle, 640usize, 512usize), (FrameLayout::JpegIrPair, 1280, 1024), (FrameLayout::DotsAndLines, 1280, 1024)] {
+            let mut frame = vec![0u8; w * h * layout.bytes_per_pixel()];
+            for (i, b) in frame.iter_mut().enumerate() {
+                *b = (i % 13) as u8 + 1;
+            }
+            let spec = StreamSpec { output_fmt: 0, display_type: 0, width: w as u32, height: h as u32, media_query: String::new(), layout };
+            let live = decode_uvc(&spec, &frame).unwrap();
+            let replayed = crate::media::FrameDecoder::new(layout, w as u32, h as u32).decode(&stored_packet(&frame)).unwrap();
+            assert_eq!(replayed.ir_left.data, live.ir_left.data, "{layout:?}");
+            assert_eq!(replayed.ir_right.data, live.ir_right.data, "{layout:?}");
+            assert_eq!(replayed.extra_planes.len(), live.extra_planes.len(), "{layout:?}");
+        }
     }
 
     #[test]

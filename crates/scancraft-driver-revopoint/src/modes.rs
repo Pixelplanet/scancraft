@@ -99,9 +99,11 @@ pub fn pop4_modes() -> ModeSupport {
     }
 }
 
-/// [`pop4_modes`] as far as the USB link carries it: Full-field HD (its 640x512 depth + IR stream is
-/// the one UVC layout decoded so far) with geometry or marker tracking. The colour camera sends no
-/// frames over USB yet, so Color tracking waits too (`docs/architecture/usb-transport.md`).
+/// [`pop4_modes`] as far as the USB link carries it: Full-field HD (Y16 640x1024) and Hybrid HD
+/// (Y16 640x2560, measured with the General preset), with the tracking modes they have over Wi-Fi
+/// except Color: the colour camera sent no frames over USB so far (`SCANCRAFT_USB_COLOR` only
+/// tries it for texture). VCSEL (~2 fps) and the laser lines (the scanner restarted) wait
+/// (`docs/protocol/captures/2026-12-04-usb-modes.md`).
 pub fn pop4_modes_usb() -> ModeSupport {
     let over_wifi = || Availability::NotImplemented("Not over USB yet: connect over Wi-Fi".to_string());
     let mut m = pop4_modes();

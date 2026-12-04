@@ -13,6 +13,11 @@ pub const BLOCK: usize = 60;
 pub const MAX_FILE: usize = 64 << 20;
 /// How long a long command's script may take to read back complete before it is not run.
 const SCRIPT_READ_BACK: Duration = Duration::from_secs(3);
+/// Second look at a complete script, past a SET retry (100 ms) and a piece delay.
+#[cfg(not(test))]
+const SCRIPT_SETTLE: Duration = Duration::from_millis(250);
+#[cfg(test)]
+const SCRIPT_SETTLE: Duration = Duration::ZERO;
 
 /// Runs shell commands and reads files through a [`XuChannel`]. All channel use is serialized by
 /// one mutex because commands and file reads share the device's file system.
@@ -75,7 +80,13 @@ impl<C: XuChannel> UsbShell<C> {
         loop {
             let found = self.read_file_locked(path).unwrap_or_default();
             if found == expected {
-                return Ok(());
+                // A refused block the device ran anyway lands a retry later (`KsXu::set` retries
+                // every 100 ms): read once more after that before trusting the script.
+                std::thread::sleep(SCRIPT_SETTLE);
+                if self.read_file_locked(path).unwrap_or_default() == expected {
+                    return Ok(());
+                }
+                return Err(io::Error::other("the command script on the scanner changed after it read back complete; not run"));
             }
             let still_growing = found.len() < expected.len() && expected.starts_with(&found);
             if !still_growing || std::time::Instant::now() >= deadline {

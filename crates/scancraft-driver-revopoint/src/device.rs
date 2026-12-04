@@ -100,8 +100,9 @@ impl RevopointDevice {
         let (imu_tx, _) = broadcast::channel(256);
         let mut device = Self::new(ctl, media, sn, transport, firmware, algo_version, imu_tx, None).await?;
         // The colour camera sent no frames over USB so far: report no RGB camera, so no colour
-        // stream, Color tracking or texture is offered on this link. `SCANCRAFT_USB_COLOR=1`
-        // tries it anyway (experiments).
+        // stream, Color tracking or texture is offered on this link. `SCANCRAFT_USB_COLOR` (any
+        // value) keeps the RGB camera for colour-texture experiments; Color tracking stays off in
+        // the mode table (`pop4_modes_usb`) unless experimental modes are on.
         let try_color = std::env::var_os("SCANCRAFT_USB_COLOR").is_some() && has_rgb;
         if !try_color {
             device.capabilities.has_rgb_camera = false;
