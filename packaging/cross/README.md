@@ -87,8 +87,8 @@ that one prefix (making it takes about 10 s with the libraries below, minutes on
 
 ### If Wine misbehaves (bounded starts, `wine_guard.sh`)
 
-Every start of Wine in these scripts (`wineboot`, `wineserver -w`, the Inno Setup installer,
-`ISCC.exe`, `winepath`, the installer smoke test) runs through `wine_guarded` from
+Every start of a native Wine in these scripts (`wineboot`, `wineserver -w`, the Inno Setup
+installer, `ISCC.exe`, `winepath`, the installer smoke test) runs through `wine_guarded` from
 `wine_guard.sh`: a time limit (the command's own exit status is passed through; 124 = time limit,
 125 = watchdog) and a watchdog that looks once a second at the Wine processes **of that
 `WINEPREFIX`** and stops them when
@@ -112,6 +112,19 @@ Limits (seconds): `WINE_PREFIX_TIMEOUT` 240 (`wineboot` plus the wait for the 32
 one guarded command), `WINE_SETTLE_TIMEOUT` 90 (`wineserver -w`), `WINE_INNO_TIMEOUT` 300 (Inno
 Setup install), `ISCC_TIMEOUT` 600. `WINE_SKIP_LIB_CHECK=1` skips the library check (testing the
 guard, or a Wine that brings its own libraries).
+
+`WINE_MODE=docker` is the exception: its `ISCC.exe` run has the `ISCC_TIMEOUT` time limit
+(`timeout --kill-after=10`, `docker run --init`, the container removed by name when the limit
+expires; exit 124) but **no watchdog**, because the Wine processes live inside the container.
+
+What a stopped or failed step leaves behind: an Inno Setup install that does not end with status 0
+and `ISCC.exe` is deleted again (`C:\InnoSetup<version>` in the prefix), and only an install that
+finished writes the marker `.scancraft-install-complete` there; a folder without it (from a stopped
+install, or from a run before this marker existed) is installed again. A failed `winepath` or
+`ISCC.exe` (any status other than 0, including 124/125) leaves no `ScanCraft-Setup-<version>.exe`
+(a partly written one is deleted), so `SHA256SUMS` lists only the zip and the log says "installer NOT built". The smoke test
+`test_installer_wine.sh` fails unless setup, both post-install registry checks (file-type key and
+Apps entry), uninstall and the post-uninstall key check all succeed.
 
 **Known cause: no `libfontconfig.so.1` on the host.** The unpacked Wine then crashes in its
 graphics initialisation (a call through a NULL pointer, `c0000005` in

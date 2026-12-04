@@ -16,7 +16,8 @@ application code. Sandbox: 6 CPU, 14 GB, no swap, Debian 13 (DHI), kernel 7.0.14
   every Wine start (`wineboot`, `wineserver -w`, the Inno Setup install, `ISCC.exe`, `winepath`,
   the installer smoke test) is bounded by a time limit and a watchdog that stops the Wine
   processes of its own prefix when `explorer.exe` processes pile up or Wine itself uses too much
-  memory (`packaging/cross/wine_guard.sh`; reworked after an independent review, section 8).
+  memory (`packaging/cross/wine_guard.sh`; reworked after two independent reviews, sections 8
+  and 9; local follow-up fixes in section 10).
 - **Measured after the fix:** the prefix takes 11 s, the whole `setup_wine.sh` 16-20 s. Four chains
   ran from a fresh Wine cache (three before the review fixes, plus the **final run on a clean tree
   at `a1631bd`** with SDK, target dir, Inno download and sccache all cold: 10 min 58 s). Each ended
@@ -115,8 +116,10 @@ is how the requirement got lost.
   - `wine_guarded SECONDS CMD...`: `timeout --kill-after=10`, plus a once-a-second watchdog over
     the Wine processes **of the command's `WINEPREFIX`** (executable name `wine*`, `WINEPREFIX` in
     `/proc/<pid>/environ`; nothing else is ever signalled): more than `WINE_MAX_EXPLORERS` (6)
-    `explorer.exe`, or Wine's own resident memory above `WINE_MAX_RSS_MB` (6000), or less than
-    `WINE_MIN_AVAIL_MB` (1500) available **and** Wine above `WINE_LOW_MEM_RSS_MB` (1500) of it.
+    `explorer.exe`, or the anonymous resident memory of those processes (the sum of `RssAnon`
+    from `/proc/<pid>/status`; shared Wine DLLs are not counted once per process) above
+    `WINE_MAX_RSS_MB` (6000), or less than `WINE_MIN_AVAIL_MB` (1500) available **and** that sum
+    above `WINE_LOW_MEM_RSS_MB` (1500). (Until `c63339b` it was resident pages from `statm`.)
     Then `wineserver -k` and SIGKILL of those processes; exit 125. A timeout is 124; any other exit
     status passes through.
   - Messages go to the stderr the caller had when sourcing the file, also when the call itself
@@ -245,7 +248,10 @@ commit (tests: `dist/diag-guard-tests.txt`, T1-T6, run at `a1631bd`):
 - Storm test (T1): with `libfontconfig` hidden, `wineboot -i` was stopped after 3 s (296 explorers,
   rc 125, memory back to 452 MB, no Wine process of the prefix left); `setup_wine.sh` refuses with the
   apt command (T1b, rc 1); past the check it stops the storm in 15 s (T1c). The library was restored
-  afterwards.
+  afterwards. **Caveat found in run 3 (section 9):** T1 ran the guard from a script without
+  `set -e`, and T1c only partly worked; run as a non-root user through `setup_wine.sh` (which sets
+  `set -euo pipefail`), the `a1631bd` guard did **not** stop the storm (T7). T1/T1c therefore do
+  not show that the `a1631bd` guard works in the real scripts; T8-T11 (section 9) test the fix.
 - Timing, reproducibility, the artifact list and the "network-bound" claim in this report and the
   README were corrected as written in sections 5-7.
 
@@ -268,13 +274,75 @@ temporary name and `mv`; with an empty `WINEPREFIX` the watchdog is off with a m
 is killed (`wine_kill_all` returns at once); memory is `RssAnon` from `/proc/<pid>/status`, not
 resident pages that count shared DLLs once per process. Also: `dev_release.sh` gives the Linux job
 `</dev/null` (with `set -m` a terminal's SIGTTIN would stop it; a SIGKILL of the script no longer
-reaches the group, TERM/INT/exit do), `setup_wine.sh` kills the half-made prefix's Wine when
-`wineboot` itself fails, and `test_installer_wine.sh` ends non-zero (and says "check failed") when
-setup, uninstall or the registry check returns 124/125 instead of printing "file type key removed".
+reaches the group, TERM/INT/exit do), and `setup_wine.sh` kills the half-made prefix's Wine when
+`wineboot` itself fails. `test_installer_wine.sh` at `c63339b`: the final verdict needs setup and
+uninstall to exit 0 and the post-uninstall key check to answer 1 (key missing); it prints
+"file type key check failed" only when that key check itself returns something other than 0 or 1
+(for instance 124/125). A 124/125 of setup or uninstall changes only the final "TEST FAILED" line.
+The two post-install checks (file-type key, Apps entry) were printed but not part of the verdict,
+so a 124/125 or a missing key there still passed; fixed in section 10.
 
 Tests as `wgtest` (T8-T11): `setup_wine.sh` with the library hidden and a `WINEPREFIX` ending in `/`
 stops the storm after 3 s (285 explorers, exit 1, no Wine process left, memory 487 MB); the
 preflight refuses with the apt command; a timeout in prefix B leaves prefix A's 9 processes alone
 (A named with and without a trailing slash); an empty `WINEPREFIX` kills nothing; a healthy
-`setup_wine.sh` makes the prefix in 11 s. A warm `setup_wine.sh` + `DRY_RUN=1 dev_release.sh` run
-follows in the same section of `dist/diag-guard-tests.txt`.
+`setup_wine.sh` makes the prefix in 11 s.
+
+Warm run after the fixes (same section of `dist/diag-guard-tests.txt`): `setup_wine.sh` +
+`DRY_RUN=1 dev_release.sh` ended with rc 0 in 3 min 12 s. Prefix and SDK were warm; the tree was
+dirty, so cargo rebuilt the app (174 s), with the Linux tarball beside it (86 s). `pe-checks.txt`
+has no WARNING; zip, installer and tarball are present. The installer smoke test: setup and
+uninstall exit 0, install folder and file-type key removed afterwards (that was the `c63339b`
+smoke test, whose verdict did not yet include the two post-install checks; section 10).
+
+Not tested in run 3 (not among T7-T11 and the warm run):
+
+- T6 (the Linux job killed as a process group when the Windows build fails) was not re-run after
+  the `</dev/null` change in `dev_release.sh`.
+- A cold chain (fresh SDK, target dir and sccache) with the `c63339b` scripts; the warm run above
+  is the only full run of them.
+- The memory triggers with `RssAnon` against a real Wine that grows (only the explorer-count rule
+  was triggered by a real storm).
+- `WINE_MODE=docker`.
+
+## 10. Round 4 (local fixes after the third review)
+
+A third review (each finding confirmed by two independent skeptics) found that some failures of a
+guarded step were still dropped. Fixed on a Windows PC, without Wine or Linux:
+
+- `build_windows.sh`, `installer()`: it runs inside `if` (errexit off), and the status of ISCC was
+  never looked at; only the existence of the setup was. Now every `winepath` result is stored and
+  checked first (a guarded `winepath` that is stopped prints nothing; ISCC is not started with an
+  empty path), and any non-zero ISCC status (124 time limit, 125 watchdog, or ISCC's own error)
+  deletes `ScanCraft-Setup-<version>.exe` and fails the installer step; the build then goes on with
+  the zip only and says "installer NOT built", as before for a failed installer.
+- `build_windows.sh`, `fetch_iscc()`: the Inno Setup install's status was discarded (`|| true`) and
+  any folder with `ISCC.exe` was accepted. Now a non-zero status or a missing `ISCC.exe` deletes
+  the install folder and fails; a finished install writes `.scancraft-install-complete` in it, and
+  a folder without that marker is removed and installed again. A prefix from before this change
+  therefore reinstalls Inno Setup once (about 10 s, one extra "installing Inno Setup" line).
+- `build_windows.sh`, `iscc_run()` with `WINE_MODE=docker`: ran without any limit. Now
+  `timeout --kill-after=10 $ISCC_TIMEOUT docker run --init --name ...`, the container removed by
+  name when the limit expires (status 124). The watchdog does not apply in Docker mode (the README
+  said every `ISCC.exe` start was guarded; it now says this one has the time limit only).
+- `test_installer_wine.sh`: the two post-install registry checks (file-type key, Apps entry) are
+  stored and must both be 0 for the test to pass; "file type key removed" is only printed when the
+  key was seen after the install (otherwise: "absent after uninstall, but it was not seen after the
+  install either"). The healthy output is unchanged; the "TEST FAILED" line names all five statuses.
+- `setup_wine.sh`: `WINEPREFIX` and `WINE_ROOT` lose trailing slashes (never `/` to empty) before
+  the re-unpack, which keeps the prefix by comparing paths as literal strings (was `find ! -path`,
+  which deleted a prefix named with a trailing slash and read glob characters as a pattern). An
+  entry of `WINE_ROOT` that holds the prefix further down is kept as well.
+- This report (sections 4, 8, 9, summary) and the README now say what the code does.
+
+Tested only with bash fakes in Git Bash (bash 5.3), one script per code finding: fake `wine_guarded`
+/ `winepath` / ISCC for `installer()` and `fetch_iscc()` (functions taken from
+`build_windows.sh`), a fake `docker` for `iscc_run()`, and the real `test_installer_wine.sh` and
+`setup_wine.sh` with fake `wine`, `wineserver`, `curl`, `sha256sum` and `dpkg-deb`. Each script fails
+on `c63339b` and passes after the change; the healthy cases give the same output and files as
+before. `bash -n` on every script; shellcheck was not available.
+
+Not tested in round 4: anything with a real Wine, Inno Setup, Docker or Linux `/proc`. The Linux
+run (warm and cold chain, the smoke test, a stopped ISCC) comes after; in particular it must show
+that the real Inno Setup install under Wine exits with status 0 (until now its status was never
+checked, so a Wine that returns non-zero after a good install would now fail the installer step).
