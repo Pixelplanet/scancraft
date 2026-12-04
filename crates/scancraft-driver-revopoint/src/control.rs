@@ -23,8 +23,8 @@ pub trait ControlTransport: Send + Sync {
     /// `{download:-3}`).
     async fn download(&self, path: &str) -> Result<Vec<u8>, DriverError>;
 
-    /// Whether control queries may be sent while a media stream runs. Over USB a query during
-    /// the laser stream stopped the stream and left the extension unit dead until a power cycle
+    /// Whether control queries may be sent while a media stream runs (after its setup). Over USB
+    /// `0xb08` sent during the laser stream stopped it and left the extension unit dead until a power cycle
     /// (2026-12-04, `docs/protocol/captures/2026-12-04-usb-modes.md`).
     fn safe_during_stream(&self) -> bool {
         true
