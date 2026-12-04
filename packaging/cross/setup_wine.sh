@@ -139,7 +139,8 @@ if [ ! -f "$prefix/drive_c/windows/syswow64/kernel32.dll" ] || [ ! -f "$prefix/s
         exit 4' _ "$WINE_DIR/wineboot" "$prefix/drive_c/windows/syswow64/kernel32.dll" 60 || rc=$?
     case "$rc" in
         0) ;;
-        3) echo "wineboot failed to create the prefix $prefix (see README.md, Wine)" >&2; exit 1;;
+        3) wine_kill_all   # the half-made prefix's wineserver and services
+           echo "wineboot failed to create the prefix $prefix (see README.md, Wine)" >&2; exit 1;;
         4) wine_kill_all
            echo "wineboot did not finish the prefix $prefix (no syswow64/kernel32.dll after 60 s; see README.md, Wine)" >&2
            exit 1;;

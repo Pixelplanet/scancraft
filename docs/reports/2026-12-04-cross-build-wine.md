@@ -248,3 +248,33 @@ commit (tests: `dist/diag-guard-tests.txt`, T1-T6, run at `a1631bd`):
   afterwards.
 - Timing, reproducibility, the artifact list and the "network-bound" claim in this report and the
   README were corrected as written in sections 5-7.
+
+## 9. Second review round (run 3): the scan ended at the first unreadable process
+
+A fresh reviewer found that the `/proc` scan of `wine_guard.sh` stopped at the first process whose
+`environ` could not be read, **under `set -euo pipefail`** (errexit is still active inside the
+watchdog subshell and inside `< <(wg_wine_procs)`). As a normal user the first entry, `/proc/1`, is
+unreadable, so the watchdog saw no processes at all and `wine_kill_all` killed none. My earlier
+tests ran the guard from a script without `set -e` (T1: 3 s) or with a partial effect (T1c, 15 s),
+and as a user (`agent`) whose environment I did not compare with the scripts'. Reproduced in run 3
+as a second non-root user (`wgtest`, own Wine tree copy), library hidden, old `a1631bd` guard
+through `setup_wine.sh`: no stop; an independent brake (kill at 8 GB used) fired after 18-19 s with
+1682-2552 `explorer.exe` processes. (`dist/diag-guard-tests.txt`, T7.)
+
+Fixed: the scan runs in a subshell with errexit off and the redirect failure inside a `{ ...; }
+2>/dev/null` group; both sides of the `WINEPREFIX` comparison lose trailing slashes (children carry
+the value as written); the watchdog subshell sets `set +e`; a flag file is written through a
+temporary name and `mv`; with an empty `WINEPREFIX` the watchdog is off with a message and nothing
+is killed (`wine_kill_all` returns at once); memory is `RssAnon` from `/proc/<pid>/status`, not
+resident pages that count shared DLLs once per process. Also: `dev_release.sh` gives the Linux job
+`</dev/null` (with `set -m` a terminal's SIGTTIN would stop it; a SIGKILL of the script no longer
+reaches the group, TERM/INT/exit do), `setup_wine.sh` kills the half-made prefix's Wine when
+`wineboot` itself fails, and `test_installer_wine.sh` ends non-zero (and says "check failed") when
+setup, uninstall or the registry check returns 124/125 instead of printing "file type key removed".
+
+Tests as `wgtest` (T8-T11): `setup_wine.sh` with the library hidden and a `WINEPREFIX` ending in `/`
+stops the storm after 3 s (285 explorers, exit 1, no Wine process left, memory 487 MB); the
+preflight refuses with the apt command; a timeout in prefix B leaves prefix A's 9 processes alone
+(A named with and without a trailing slash); an empty `WINEPREFIX` kills nothing; a healthy
+`setup_wine.sh` makes the prefix in 11 s. A warm `setup_wine.sh` + `DRY_RUN=1 dev_release.sh` run
+follows in the same section of `dist/diag-guard-tests.txt`.

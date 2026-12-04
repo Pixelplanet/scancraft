@@ -106,8 +106,11 @@ stop_linux() {
     wait "$linux_pid" 2>/dev/null || true
     linux_pid=
 }
+# set -m gives the job its own process group; its stdin is then no longer /dev/null by default (a
+# terminal would stop it with SIGTTIN and `wait` would hang), hence </dev/null. Limit: a SIGKILL of
+# this script no longer reaches the group (TERM, INT and a normal exit still do, through the trap).
 set -m
-(step "linux tarball" "$here/build_linux_tarball.sh") > "$linux_log" 2>&1 &
+(step "linux tarball" "$here/build_linux_tarball.sh") > "$linux_log" 2>&1 </dev/null &
 linux_pid=$!
 set +m
 trap stop_linux EXIT

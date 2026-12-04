@@ -94,7 +94,8 @@ Every start of Wine in these scripts (`wineboot`, `wineserver -w`, the Inno Setu
 `WINEPREFIX`** and stops them when
 
 - more than `WINE_MAX_EXPLORERS` (default 6; a healthy Wine has 1) are `explorer.exe`, or
-- they hold more than `WINE_MAX_RSS_MB` (default 6000) of resident memory, or
+- they hold more than `WINE_MAX_RSS_MB` (default 6000) of anonymous resident memory (`RssAnon`; the shared Wine DLLs are not counted once per
+  process), or
 - less than `WINE_MIN_AVAIL_MB` (default 1500) of memory is available *and* they hold more than
   `WINE_LOW_MEM_RSS_MB` (default 1500) of it. Memory used by something else (a parallel cargo
   build) never stops Wine; a memory-only trigger after the command already succeeded is no failure.
@@ -103,7 +104,10 @@ It then prints the trigger and exits with an error instead of leaving the machin
 limit; the message goes to the terminal even when a caller redirects the function's output. A
 "Wine process" is one whose executable file name starts with `wine` and whose environment names
 the same `WINEPREFIX`; nothing else is ever signalled, wherever Wine lives (`/usr/bin/wine` of an
-apt install included), and a second job's Wine in another prefix is left alone.
+apt install included), and a second job's Wine in another prefix is left alone. Trailing slashes
+in `WINEPREFIX` do not matter. Without a `WINEPREFIX` the watchdog is off (a message says so) and
+nothing is ever killed. The scan skips processes it cannot read (it keeps working under
+`set -euo pipefail`, as a normal user, and while processes exit).
 Limits (seconds): `WINE_PREFIX_TIMEOUT` 240 (`wineboot` plus the wait for the 32-bit DLLs, in
 one guarded command), `WINE_SETTLE_TIMEOUT` 90 (`wineserver -w`), `WINE_INNO_TIMEOUT` 300 (Inno
 Setup install), `ISCC_TIMEOUT` 600. `WINE_SKIP_LIB_CHECK=1` skips the library check (testing the
