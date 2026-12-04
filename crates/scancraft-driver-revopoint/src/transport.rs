@@ -30,6 +30,14 @@ pub(crate) trait MediaTransport: Send + Sync {
         None
     }
 
+    /// Blocks until every stream reader this link started has ended, at most `limit`; `false` if
+    /// one is still running. A stop calls it after aborting the stream task and before it lets
+    /// go of the scanner lock: a link whose reader outlives its task (USB: a synchronous read on
+    /// its own thread) must not be opened again while that read still holds the camera.
+    fn wait_idle(&self, _limit: std::time::Duration) -> bool {
+        true
+    }
+
     /// Opens the depth stream for `spec` and delivers each decoded frame to `sink` until the
     /// returned task is aborted. The task must signal `first_packet` when the first frame arrives,
     /// skip frames while `paused` is set, and push every received packet (in wire framing) to

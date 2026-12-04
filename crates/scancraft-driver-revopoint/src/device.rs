@@ -85,6 +85,7 @@ impl RevopointDevice {
             .await
             .map_err(|e| DriverError::Other(format!("USB open worker: {e}")))?
             .map_err(|e| DriverError::ConnectionFailed(e.to_string()))?;
+        let has_rgb = link.has_rgb();
         let media: Arc<dyn MediaTransport> = Arc::new(link.media());
         let ctl = Control::with_transport(crate::usb::UsbControl::new(crate::usb::UsbShell::new(link.xu.clone())), "usb");
         let sn = ctl.cgi("get_sn").await.map_err(|e| DriverError::ConnectionFailed(format!("serial number over USB: {e}")))?.trim().to_string();
@@ -98,10 +99,14 @@ impl RevopointDevice {
         // No IMU over USB (it is off on firmware v5.3.99 anyway; Wi-Fi reads it from TCP 9999).
         let (imu_tx, _) = broadcast::channel(256);
         let mut device = Self::new(ctl, media, sn, transport, firmware, algo_version, imu_tx, None).await?;
-        // The colour camera sends no frames over USB yet: report no RGB camera, so no colour
-        // stream, Color tracking or texture is offered on this link.
-        device.capabilities.has_rgb_camera = false;
-        device.info.rgb_resolution = None;
+        // The colour camera sent no frames over USB so far: report no RGB camera, so no colour
+        // stream, Color tracking or texture is offered on this link. `SCANCRAFT_USB_COLOR=1`
+        // tries it anyway (experiments).
+        let try_color = std::env::var_os("SCANCRAFT_USB_COLOR").is_some() && has_rgb;
+        if !try_color {
+            device.capabilities.has_rgb_camera = false;
+            device.info.rgb_resolution = None;
+        }
         device.capabilities.modes = crate::modes::pop4_modes_usb();
         Ok(device)
     }
@@ -356,6 +361,13 @@ impl RevopointDevice {
             task.abort();
             let _ = task.await;
         }
+        // A USB reader ends on its own thread up to a few seconds after the abort; the scanner
+        // lock (released by the caller) must not be let go while it still holds the camera.
+        let media = self.media.clone();
+        let idle = tokio::task::spawn_blocking(move || media.wait_idle(STREAM_END_WAIT)).await.unwrap_or(false);
+        if !idle {
+            log::warn!("a stream reader was still running {} s after the stop", STREAM_END_WAIT.as_secs());
+        }
     }
 
     /// Ends streaming: capture stopped and emitters off while the media connection is still
@@ -367,6 +379,10 @@ impl RevopointDevice {
         self.lock = None;
     }
 }
+
+/// How long a stop waits for the link's stream readers to end (USB: up to 0.4 s grace, 3 s after
+/// the source's Stop, 2 s after its Shutdown).
+const STREAM_END_WAIT: Duration = Duration::from_secs(6);
 
 /// A recorder for `path`, `None` (logged) when the file cannot be opened: scanning goes on.
 fn open_recorder(path: &std::path::Path, append: bool, stats: &Arc<scancraft_driver::RecordStats>, queue: usize) -> Option<scancraft_driver::RawRecorder> {

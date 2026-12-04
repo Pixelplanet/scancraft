@@ -7,6 +7,9 @@
 //!   `usb` connects to the first POP 4 on USB (Windows) instead of an IP.
 //!   `mode_check discover` only lists what `RevopointDriver::discover` finds (USB and Wi-Fi).
 //!   Env `MODE_CHECK_PREVIEW=N` streams N preview frames first, as the app does before a scan.
+//!   Env `MODE_CHECK_EXPOSURE_US=N` / `MODE_CHECK_GAIN=N` set a manual depth exposure / gain
+//!   (`camera_override`), as the app's camera sliders do. The summary prints the IR images' mean
+//!   brightness (0-255) and the share of saturated pixels either way.
 //!   light:    fullfield | vcsel | hybrid | cross | single
 //!   tracking: feature | marker | global | color
 //!   object:   general | dark | face | reflective | outdoor
@@ -63,7 +66,19 @@ async fn main() {
     let verbose = std::env::var_os("MODE_CHECK_VERBOSE").is_some();
     std::env::set_var("SCANCRAFT_EXPERIMENTAL_MODES", "1");
 
-    let config = ScanConfig { light, tracking, object, color_texture: color, ..ScanConfig::default() };
+    let mut config = ScanConfig { light, tracking, object, color_texture: color, ..ScanConfig::default() };
+    let env_u32 = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<u32>().ok());
+    if let Some(us) = env_u32("MODE_CHECK_EXPOSURE_US") {
+        config.depth_exposure_us = us;
+        config.camera_override = true;
+    }
+    if let Some(g) = env_u32("MODE_CHECK_GAIN") {
+        config.depth_gain = g.min(255) as u8;
+        config.camera_override = true;
+    }
+    if config.camera_override {
+        println!("manual camera: exposure {} us, gain {}", config.depth_exposure_us, config.depth_gain);
+    }
     let label = format!("{} + {} + {}{}", light.label(), tracking.label(), object.label(), if color { " + colour" } else { "" });
     let transport = if ip == "usb" {
         DeviceTransport::Usb { vid: 0x2207, pid: 0x110C, serial: None, control_interface: 0, stream_endpoint: 0 }
@@ -122,6 +137,9 @@ async fn main() {
     let (mut n, mut with_geometry, mut tracked, mut lost) = (0usize, 0usize, 0usize, 0usize);
     let (mut points, mut coverage, mut ms) = (0usize, 0.0f32, 0.0f32);
     let (mut has_depth, mut has_ir, mut has_fringes, mut has_color, mut has_imu) = (0, 0, 0, 0, 0);
+    // IR brightness over frames 5.. (the first frames come before the exposure messages):
+    // (sum of per-image means, saturated share, images) for the left and the right image.
+    let mut ir_stats = [(0.0f64, 0.0f64, 0usize); 2];
     let mut first = None;
     let mut last_arrival = Instant::now();
     let (mut t_first, mut t_last) = (Instant::now(), Instant::now());
@@ -140,6 +158,18 @@ async fn main() {
         n += 1;
         has_depth += frame.depth.is_some() as usize;
         has_ir += frame.ir.is_some() as usize;
+        if let (Some(ir), true) = (&frame.ir, n > 5) {
+            for (k, img) in [Some(&ir.left), ir.right.as_ref()].into_iter().enumerate() {
+                let Some(img) = img else { continue };
+                if img.data.is_empty() {
+                    continue;
+                }
+                let len = img.data.len() as f64;
+                ir_stats[k].0 += img.data.iter().map(|&v| v as f64).sum::<f64>() / len;
+                ir_stats[k].1 += img.data.iter().filter(|&&v| v >= 250).count() as f64 / len;
+                ir_stats[k].2 += 1;
+            }
+        }
         has_fringes += frame.fringes.is_some() as usize;
         has_color += frame.color.is_some() as usize;
         has_imu += frame.imu.is_some() as usize;
@@ -198,6 +228,12 @@ async fn main() {
         per(has_color),
         per(has_imu)
     );
+    for (k, side) in ["left", "right"].iter().enumerate() {
+        let (mean, sat, imgs) = ir_stats[k];
+        if imgs > 0 {
+            println!("  IR {side}: mean {:.1} of 255, {:.2}% saturated (frames 6..)", mean / imgs as f64, 100.0 * sat / imgs as f64);
+        }
+    }
     if let Some(p) = &pipeline {
         let g = with_geometry.max(1) as f32;
         println!(

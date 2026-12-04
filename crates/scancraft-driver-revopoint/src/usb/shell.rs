@@ -11,6 +11,8 @@ use std::time::Duration;
 pub const BLOCK: usize = 60;
 /// Largest file we read. The probe caps at the same size: a bigger result is a mistake, not data.
 pub const MAX_FILE: usize = 64 << 20;
+/// How long a long command's script may take to read back complete before it is not run.
+const SCRIPT_READ_BACK: Duration = Duration::from_secs(3);
 
 /// Runs shell commands and reads files through a [`XuChannel`]. All channel use is serialized by
 /// one mutex because commands and file reads share the device's file system.
@@ -56,7 +58,36 @@ impl<C: XuChannel> UsbShell<C> {
         // name is short (it is repeated in every piece) and the script removes itself after it ran.
         let script = format!("/tmp/.u{}_{}", self.tag, self.next.fetch_add(1, Ordering::Relaxed));
         self.write_locked(&script, text)?;
+        // The pieces are appends, not idempotent: a block the device refused at first but ran
+        // anyway would be appended twice by the retry (`KsXu::set`), and the root shell would run
+        // a corrupted command. Run the script only once it reads back exactly as written.
+        if let Err(e) = self.wait_for_file(&script, text.as_bytes()) {
+            let _ = self.channel.set(7, &pad(&format!("rm -f {script}"))?);
+            return Err(e);
+        }
         self.channel.set(7, &pad(&format!("sh {script}; rm -f {script}"))?)
+    }
+
+    /// Waits (the device runs each block asynchronously) until `path` holds exactly `expected`.
+    /// Errors when it holds more, something else, or not all of it after a few seconds.
+    fn wait_for_file(&self, path: &str, expected: &[u8]) -> io::Result<()> {
+        let deadline = std::time::Instant::now() + SCRIPT_READ_BACK;
+        loop {
+            let found = self.read_file_locked(path).unwrap_or_default();
+            if found == expected {
+                return Ok(());
+            }
+            let still_growing = found.len() < expected.len() && expected.starts_with(&found);
+            if !still_growing || std::time::Instant::now() >= deadline {
+                return Err(io::Error::other(format!(
+                    "the command script on the scanner reads back wrong ({} of {} bytes{}); not run",
+                    found.len(),
+                    expected.len(),
+                    if still_growing { ", still incomplete" } else { ", different content" }
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 
     /// Writes `text` (ASCII, no NUL) to the device file `path`, replacing it, in pieces of one
@@ -190,6 +221,40 @@ mod tests {
         // The script was written in pieces to a unique file, run, and removed.
         assert_eq!(xu.read_path("/tmp/long.txt").len(), cmd.len() - "echo ".len() - " > /tmp/long.txt".len() + 1);
         assert!(xu.paths().iter().all(|p| !p.starts_with("/tmp/.u")));
+    }
+
+    /// A channel that delivers one chosen shell block twice, as a SET the device refused at first
+    /// but ran anyway would be delivered by the retry.
+    #[derive(Clone)]
+    struct Repeats {
+        inner: FakeXu,
+        nth: usize,
+        seen: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl XuChannel for Repeats {
+        fn get(&self, selector: u32, len: usize) -> io::Result<Vec<u8>> {
+            self.inner.get(selector, len)
+        }
+        fn set(&self, selector: u32, data: &[u8]) -> io::Result<()> {
+            if selector == 7 && self.seen.fetch_add(1, Ordering::SeqCst) == self.nth {
+                self.inner.set(7, data)?;
+            }
+            self.inner.set(selector, data)
+        }
+    }
+
+    #[test]
+    fn a_script_with_a_piece_run_twice_is_removed_not_run() {
+        let xu = FakeXu::new();
+        // Block 0 truncates the script, block 1 is its first piece: deliver that one twice.
+        let ch = Repeats { inner: xu.clone(), nth: 1, seen: Default::default() };
+        let shell = UsbShell::with_piece_delay(ch, Duration::ZERO);
+        let cmd = format!("echo {} > /tmp/twice.txt", "q".repeat(120));
+        let err = shell.command(&cmd).unwrap_err();
+        assert!(err.to_string().contains("reads back wrong"), "{err}");
+        assert!(xu.read_path("/tmp/twice.txt").is_empty(), "the corrupted script never ran");
+        assert!(xu.paths().iter().all(|p| !p.starts_with("/tmp/.u")), "and it was removed");
     }
 
     #[test]

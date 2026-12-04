@@ -20,7 +20,7 @@ mod shell;
 pub mod windows;
 
 pub use control::UsbControl;
-pub use frames::{depth_frame_from_uvc, uvc_y16_size};
+pub use frames::{depth_frame_from_uvc, uvc_format, uvc_y16_size, UvcFormat};
 pub use shell::UsbShell;
 
 use std::io;

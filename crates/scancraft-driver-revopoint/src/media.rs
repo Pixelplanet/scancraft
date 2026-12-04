@@ -174,10 +174,11 @@ impl FrameDecoder {
         if self.layout == FrameLayout::JpegIrPair {
             return decode_jpeg_pair(packet, self.width, self.height);
         }
-        if self.layout == FrameLayout::StripeSpeckle {
+        // JPEG over Wi-Fi; a USB recording stores the raw planes (an uncompressed block).
+        if self.layout == FrameLayout::StripeSpeckle && packet.starts_with(&[0xff, 0xd8]) {
             return decode_stripe_speckle(packet, self.width, self.height);
         }
-        if self.layout == FrameLayout::DotsAndLines {
+        if self.layout == FrameLayout::DotsAndLines && packet.starts_with(&[0xff, 0xd8]) {
             return decode_dots_and_lines(packet, self.width, self.height);
         }
         // The slot pairs come QuickLZ-coded on `camera_id=21` and JPEG-coded on `camera_id=33`.
@@ -292,6 +293,12 @@ pub fn decode_dots_and_lines(packet: &[u8], width: usize, height: usize) -> Resu
     }
     let eoi = packet.windows(2).rposition(|w| w == [0xff, 0xd9]).ok_or("JPEG without EOI")?;
     let header = packet.get(eoi + 2..).filter(|t| t.len() >= 80).and_then(parse_header);
+    Ok(dots_and_lines_frame(&luma, width, height, header))
+}
+
+/// The four Cross Lines planes (left dots, left lines, right dots, right lines; `width` x
+/// `height` each, stacked) into a frame.
+fn dots_and_lines_frame(luma: &[u8], width: usize, height: usize, header: Option<(u32, Option<ImuSample>)>) -> DecodedFrame {
     let px = width * height;
     let full = |i: usize| RgbImage { width: width as u32, height: height as u32, channels: 1, data: luma[i * px..(i + 1) * px].to_vec() };
     // The dots feed a 640-wide stereo matcher: average 2x2 blocks.
@@ -307,14 +314,14 @@ pub fn decode_dots_and_lines(packet: &[u8], width: usize, height: usize) -> Resu
         }
         RgbImage { width: hw as u32, height: hh as u32, channels: 1, data }
     };
-    Ok(DecodedFrame {
+    DecodedFrame {
         device_counter: header.map(|h| h.0).unwrap_or(0),
         depth: None,
         ir_left: full(1),
         ir_right: full(3),
         imu: header.and_then(|h| h.1),
         extra_planes: vec![half(0), half(2)],
-    })
+    }
 }
 
 /// Splits an already-decompressed frame into planes.
@@ -344,7 +351,17 @@ pub fn decode_planes(layout: FrameLayout, width: usize, height: usize, frame: &[
             let depth = DepthMap::new(width as u32, height as u32, DEPTH_SCALE_MM, z);
             (Some(depth), gray(&frame[2 * px..3 * px]), gray(&frame[3 * px..4 * px]))
         }
-        FrameLayout::StripeSpeckle | FrameLayout::DotsAndLines => return Err("this stream is JPEG-coded; use FrameDecoder".into()),
+        // Over Wi-Fi these come JPEG-coded (`FrameDecoder`); over USB as raw planes with the
+        // in-band header at the front of the first plane, blanked like the other layouts'.
+        FrameLayout::StripeSpeckle | FrameLayout::DotsAndLines => {
+            let mut planes = frame.to_vec();
+            planes[..FRAME_HEADER_LEN].fill(0);
+            return Ok(if layout == FrameLayout::StripeSpeckle {
+                stripe_speckle_frame(&planes, width, height, header)
+            } else {
+                dots_and_lines_frame(&planes, width, height, header)
+            });
+        }
         FrameLayout::IrSlotPairs => {
             let mut slots = frame.to_vec();
             slots[..FRAME_HEADER_LEN].fill(0);
@@ -382,18 +399,24 @@ pub fn decode_stripe_speckle(packet: &[u8], width: usize, height: usize) -> Resu
         return Err(format!("JPEG is {}x{}, expected {width}x{}", luma.width(), luma.height(), 10 * height));
     }
     let data = luma.into_raw();
-    let px = width * height;
-    let plane = |i: usize| RgbImage { width: width as u32, height: height as u32, channels: 1, data: data[i * px..(i + 1) * px].to_vec() };
     let trailer = &packet[eoi + 2..];
     let header = (trailer.len() >= 76).then(|| parse_header(trailer)).flatten();
-    Ok(DecodedFrame {
+    Ok(stripe_speckle_frame(&data, width, height, header))
+}
+
+/// The ten Hybrid HD planes (`width` x `height` each, stacked) into a frame: speckle pair as the
+/// IR images, the eight stripe images as extra planes.
+fn stripe_speckle_frame(data: &[u8], width: usize, height: usize, header: Option<(u32, Option<ImuSample>)>) -> DecodedFrame {
+    let px = width * height;
+    let plane = |i: usize| RgbImage { width: width as u32, height: height as u32, channels: 1, data: data[i * px..(i + 1) * px].to_vec() };
+    DecodedFrame {
         device_counter: header.map(|h| h.0).unwrap_or(0),
         depth: None,
         ir_left: plane(4),
         ir_right: plane(9),
         imu: header.and_then(|h| h.1),
         extra_planes: [0, 1, 2, 3, 5, 6, 7, 8].into_iter().map(plane).collect(),
-    })
+    }
 }
 
 /// In-band header: `abcd`, 16 bytes of flags, u32 counter @20, then f32 quaternion (w,x,y,z) @24,

@@ -106,7 +106,10 @@ pub fn pop4_modes_usb() -> ModeSupport {
     let over_wifi = || Availability::NotImplemented("Not over USB yet: connect over Wi-Fi".to_string());
     let mut m = pop4_modes();
     for (light, availability) in &mut m.light_sources {
-        if *light != LightSource::FullFieldHd && availability.is_available() {
+        // Full-field HD and Hybrid HD stream over USB (2026-12-03/04); VCSEL delivers ~2 fps and
+        // another layout, the laser lines reset the scanner after a few seconds (capture note
+        // 2026-12-04).
+        if !matches!(light, LightSource::FullFieldHd | LightSource::HybridHd) && availability.is_available() {
             *availability = over_wifi();
         }
     }
@@ -156,7 +159,8 @@ mod tests {
             assert!(m.can_scan(LightSource::FullFieldHd, TrackingMode::Feature, object));
             assert!(!m.can_scan(LightSource::FullFieldHd, TrackingMode::Color, object));
             assert!(!m.can_scan(LightSource::VcselRapid, TrackingMode::Feature, object));
-            assert!(!m.can_scan(LightSource::HybridHd, TrackingMode::Feature, object));
+            assert!(m.can_scan(LightSource::HybridHd, TrackingMode::Feature, object) == pop4_modes().can_scan(LightSource::HybridHd, TrackingMode::Feature, object));
+            assert!(!m.can_scan(LightSource::HybridHd, TrackingMode::Color, object));
         }
         assert!(m.can_scan(LightSource::FullFieldHd, TrackingMode::Marker, ObjectType::General));
         assert!(!m.can_scan(LightSource::CrossLines, TrackingMode::Marker, ObjectType::General));

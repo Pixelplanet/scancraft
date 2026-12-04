@@ -7,12 +7,50 @@ use crate::streams::StreamSpec;
 use scancraft_core::{DepthMap, RgbImage};
 
 /// The UVC Y16 format the depth camera must be opened at for a [`StreamSpec`], or `None` when the
-/// layout is not known over USB yet. Full-field (`DepthIrPair`, 640x512) is the one working case:
-/// its four bytes per pixel (z16 + left IR + right IR) read back as a 640x1024 Y16 buffer.
+/// layout is not known over USB. The Y16 buffer holds the stream's raw planes (the Wi-Fi plane
+/// bytes without framing, QuickLZ or JPEG), so its size is the layout's bytes per frame; the
+/// device offers one Y16 size per display layout (`get_display_reso`, capture note 2026-12-01 §2):
+/// - Full-field `DepthIrPair` 640x512 (z16 + left IR + right IR, 4 B/px): 640x1024;
+/// - VCSEL `IrSlotPairs`, four 640x512 slots: 640x1024 (the same bytes per frame);
+/// - Hybrid `StripeSpeckle`, ten 640x512 planes (`depth+st+sp` 640x512x10): 640x2560;
+/// - Cross Lines `DotsAndLines`, four 1280x1024 planes (`depth+sp+ls` 1280x1024x4): 2560x1024.
+///
+/// - the laser lines' IR pair, two 1280x1024 y8 images (`JpegIrPair` over Wi-Fi): no Y16 size has
+///   that byte count, the 2 B/px YUY2 1280x1024 format has (not a YUV image: the raw pair).
 pub fn uvc_y16_size(spec: &StreamSpec) -> Option<(u32, u32)> {
+    uvc_format(spec).filter(|f| f.fourcc == FOURCC_Y16).map(|f| (f.width, f.height))
+}
+
+/// `Y16 ` (16-bit grey) as a Media Foundation subtype's first GUID field.
+pub const FOURCC_Y16: u32 = u32::from_le_bytes(*b"Y16 ");
+/// `YUY2` (2 bytes per pixel; here it carries two raw y8 planes).
+pub const FOURCC_YUY2: u32 = u32::from_le_bytes(*b"YUY2");
+
+/// A UVC format of the depth camera: subtype and frame size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UvcFormat {
+    pub fourcc: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// The UVC format the depth camera must be opened at for `spec` (see [`uvc_y16_size`]).
+pub fn uvc_format(spec: &StreamSpec) -> Option<UvcFormat> {
+    let y16 = |width, height| Some(UvcFormat { fourcc: FOURCC_Y16, width, height });
     match (spec.layout, spec.width, spec.height) {
-        (FrameLayout::DepthIrPair, 640, 512) => Some((640, 1024)),
+        (FrameLayout::DepthIrPair, 640, 512) | (FrameLayout::IrSlotPairs, 640, 512) => y16(640, 1024),
+        (FrameLayout::StripeSpeckle, 640, 512) => y16(640, 2560),
+        (FrameLayout::DotsAndLines, 1280, 1024) => y16(2560, 1024),
+        (FrameLayout::JpegIrPair, 1280, 1024) => Some(UvcFormat { fourcc: FOURCC_YUY2, width: 1280, height: 1024 }),
         _ => None,
+    }
+}
+
+/// Decodes one unframed UVC buffer of the stream `spec` (opened at [`uvc_y16_size`]).
+pub fn decode_uvc(spec: &StreamSpec, buf: &[u8]) -> Result<DecodedFrame, String> {
+    match spec.layout {
+        FrameLayout::DepthIrPair => depth_frame_from_uvc(640, 1024, buf),
+        layout => crate::media::decode_planes(layout, spec.width as usize, spec.height as usize, buf),
     }
 }
 
@@ -111,9 +149,18 @@ mod tests {
         };
         assert_eq!(uvc_y16_size(&spec), Some((640, 1024)));
 
-        // Layouts not known over USB yet map to nothing.
+        // Layouts not known over USB map to nothing.
         let ir_pair = StreamSpec { layout: FrameLayout::IrPair, ..spec.clone() };
         assert_eq!(uvc_y16_size(&ir_pair), None);
+        let laser = StreamSpec { layout: FrameLayout::JpegIrPair, width: 1280, height: 1024, ..spec.clone() };
+        assert_eq!(uvc_y16_size(&laser), None);
+        assert_eq!(uvc_format(&laser), Some(UvcFormat { fourcc: FOURCC_YUY2, width: 1280, height: 1024 }), "the raw laser pair is as big as YUY2 1280x1024");
+        // The other modes: the Y16 size holds exactly the layout's bytes per frame.
+        for (layout, w, h) in [(FrameLayout::IrSlotPairs, 640, 512), (FrameLayout::StripeSpeckle, 640, 512), (FrameLayout::DotsAndLines, 1280, 1024)] {
+            let s = StreamSpec { layout, width: w, height: h, ..spec.clone() };
+            let (uw, uh) = uvc_y16_size(&s).unwrap();
+            assert_eq!((uw * uh * 2) as usize, (w * h) as usize * layout.bytes_per_pixel(), "{layout:?}");
+        }
     }
 
     /// A USB buffer carrying the in-band header gives the same device counter (the time stamp a

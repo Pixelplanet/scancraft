@@ -10,9 +10,10 @@
 //! - The colour camera (interface 2) sends no frames yet (`2026-12-01-usb-streams.md` §4): the USB
 //!   link reports no RGB camera.
 
-use super::frames::{depth_frame_from_uvc, uvc_y16_size};
+use super::frames::{decode_uvc, uvc_format, UvcFormat};
 use super::XuChannel;
 use crate::media::wire_record;
+use crate::media::FrameLayout;
 use crate::streams::StreamSpec;
 use crate::transport::{FrameSender, MediaTransport};
 use scancraft_core::ColorCamera;
@@ -41,7 +42,6 @@ const VID_PID: &str = "vid_2207&pid_110c";
 const XU_SETS: [GUID; 2] = [GUID::from_u128(0xC2211A6D_787E_3C4A_AC06_7E434B676F9A), GUID::from_u128(0x6D1A21C2_7E78_4A3C_AC06_7E434B676F9A)];
 const SEL_FIRMWARE: u32 = 6;
 /// FOURCC of the depth camera's 16-bit format (`Y16 `).
-const FOURCC_Y16: u32 = u32::from_le_bytes(*b"Y16 ");
 /// A stream source that delivers nothing for this long is replaced by a fresh one (the depth
 /// camera sends a frame every ~80 ms in Full-field HD; the first can take ~4 s after a format
 /// change).
@@ -185,6 +185,8 @@ pub struct UsbLink {
     pub xu: Arc<KsXu>,
     /// Firmware string from extension-unit selector 6 (`v5.3.99.20261010|v102.0.4.0930`).
     pub firmware: String,
+    /// The colour camera's symbolic link (interface 2 of the same device), if found.
+    rgb_link: Option<String>,
 }
 
 /// Opens the scanner with `serial` (the first one found when `None`). Blocking.
@@ -192,6 +194,7 @@ pub fn open(serial: Option<&str>) -> io::Result<UsbLink> {
     // Sorted like `list`, so "the first scanner" is the one `list` shows first.
     let mut sources = capture_sources()?;
     sources.sort_by(|a, b| a.0.cmp(&b.0));
+    let rgb_links: Vec<String> = sources.iter().map(|(l, _)| l.clone()).filter(|l| l.contains("&mi_02")).collect();
     let (link, activate) = sources
         .into_iter()
         .filter(|(link, _)| is_depth_link(link))
@@ -206,13 +209,22 @@ pub fn open(serial: Option<&str>) -> io::Result<UsbLink> {
         String::new()
     });
     log::info!("POP 4 on USB: {link}, extension unit at KS node {}, firmware {firmware:?}", xu.node);
-    Ok(UsbLink { source, link, xu, firmware })
+    // The colour camera of the same scanner: the interface whose parent device is the depth
+    // camera's (with one scanner plugged in, the only one).
+    let parent = parent_serial(&link);
+    let rgb_link = rgb_links.into_iter().find(|l| parent.is_none() || parent_serial(l) == parent);
+    Ok(UsbLink { source, link, xu, firmware, rgb_link })
 }
 
 impl UsbLink {
     /// The media transport of this link's depth camera.
     pub(crate) fn media(&self) -> UsbMedia {
-        UsbMedia { control: self.source.clone(), link: self.link.clone(), hint: Arc::default() }
+        UsbMedia { control: self.source.clone(), link: self.link.clone(), rgb_link: self.rgb_link.clone(), hint: Hint::default(), readers: Readers::default() }
+    }
+
+    /// Whether the colour camera was found (it is not used unless `SCANCRAFT_USB_COLOR` is set).
+    pub fn has_rgb(&self) -> bool {
+        self.rgb_link.is_some()
     }
 }
 
@@ -348,8 +360,68 @@ pub(crate) struct UsbMedia {
     #[allow(dead_code)]
     control: Arc<Source>,
     link: String,
+    rgb_link: Option<String>,
     /// Why the depth camera could not be opened for the current stream, if it could not.
-    hint: Arc<std::sync::Mutex<Option<String>>>,
+    hint: Hint,
+    /// Reader threads still running (a stopped stream's reader ends up to a few seconds later).
+    readers: Readers,
+}
+
+/// A count of running reader threads that a stop can wait on.
+#[derive(Clone, Default)]
+struct Readers(Arc<(std::sync::Mutex<usize>, std::sync::Condvar)>);
+
+impl Readers {
+    /// Counts one reader until the returned guard is dropped (on its thread, when it ends).
+    fn enter(&self) -> ReaderGuard {
+        *self.0 .0.lock().unwrap() += 1;
+        ReaderGuard(self.clone())
+    }
+
+    /// Waits until no reader runs, at most `limit`; `false` on timeout.
+    fn wait_idle(&self, limit: Duration) -> bool {
+        let (count, cv) = &*self.0;
+        let guard = count.lock().unwrap();
+        let (guard, _) = cv.wait_timeout_while(guard, limit, |n| *n > 0).unwrap();
+        *guard == 0
+    }
+}
+
+struct ReaderGuard(Readers);
+
+impl Drop for ReaderGuard {
+    fn drop(&mut self) {
+        let (count, cv) = &*self.0 .0;
+        *count.lock().unwrap() -= 1;
+        cv.notify_all();
+    }
+}
+
+/// The no-frame hint, tagged with the stream it belongs to: a reader thread of an earlier stream
+/// (still ending) must not overwrite the current stream's hint.
+#[derive(Clone, Default)]
+struct Hint(Arc<std::sync::Mutex<(u64, Option<String>)>>);
+
+impl Hint {
+    /// A new stream: clears the hint and returns the stream's generation.
+    fn next(&self) -> u64 {
+        let mut h = self.0.lock().unwrap();
+        h.0 += 1;
+        h.1 = None;
+        h.0
+    }
+
+    /// Sets (or with `None` clears) the hint, only while `generation` is the current stream.
+    fn set(&self, generation: u64, why: Option<String>) {
+        let mut h = self.0.lock().unwrap();
+        if h.0 == generation {
+            h.1 = why;
+        }
+    }
+
+    fn get(&self) -> Option<String> {
+        self.0.lock().unwrap().1.clone()
+    }
 }
 
 /// The current stream's source, so a stop can shut it down when a read is stuck.
@@ -371,6 +443,11 @@ struct StopGuard {
 const STOP_GRACE: Duration = Duration::from_millis(400);
 /// Pause before a failed or stalled stream source is opened again.
 const REOPEN_DELAY: Duration = Duration::from_millis(500);
+/// A stream whose camera has sent no frame for this long while every source opened since failed
+/// at once is ended: the scanner is unplugged or held by another program, and reopening forever
+/// would only hide that (and, after a replug, stream from an unconfigured scanner whose control
+/// channel is gone). Longer than the 20 s a stream start waits for its first frame.
+const GIVE_UP: Duration = Duration::from_secs(30);
 
 /// Runs `f` on the stream's current source, if one is open.
 fn on_source(slot: &StreamSlot, f: impl FnOnce(&IMFMediaSource)) {
@@ -411,18 +488,27 @@ impl Drop for StopGuard {
 enum Ended {
     Stopped,
     SinkClosed,
+    /// The watchdog stopped a source that sent nothing for [`READ_STALL`] (it has waited already).
     Stalled,
+    /// A read failed at once (DSP reload after a format switch, another program on the camera, an
+    /// unplugged device): the source is opened again only after [`REOPEN_DELAY`].
+    Failed(String),
 }
 
 /// What a depth stream keeps across the sources it opens.
 struct Session {
-    width: u32,
-    height: u32,
+    format: UvcFormat,
     paused: Arc<AtomicBool>,
     first_packet: Arc<Notify>,
     recorder: Option<RawRecorder>,
     sink: FrameSender,
     last_touch: Instant,
+    /// The stream's layout, for decoding the raw planes.
+    spec: StreamSpec,
+    hint: Hint,
+    generation: u64,
+    /// When the last frame (or the stream start) was.
+    last_frame: Instant,
 }
 
 impl Session {
@@ -431,7 +517,7 @@ impl Session {
     /// synchronous read on a quiet camera never returns by itself.
     fn run(&mut self, link: &str, slot: &StreamSlot, stop: &AtomicBool) -> io::Result<Ended> {
         let source = UsbMedia::stream_source(link)?;
-        let reader = match UsbMedia::reader(&source, self.width, self.height) {
+        let reader = match UsbMedia::reader(&source, self.format) {
             Ok(r) => r,
             Err(e) => {
                 unsafe {
@@ -441,7 +527,8 @@ impl Session {
             }
         };
         *slot.lock().unwrap() = Some(Shared(source.clone()));
-        log::info!("USB depth stream open: Y16 {}x{}", self.width, self.height);
+        self.hint.set(self.generation, None);
+        log::info!("USB depth stream open: {} {}x{}", fourcc_name(self.format.fourcc), self.format.width, self.format.height);
 
         let started = Instant::now();
         let last_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -470,10 +557,16 @@ impl Session {
             if stop.load(Ordering::SeqCst) {
                 break Ended::Stopped;
             }
+            // Every arm comes back here: a read after the watchdog's Stop may return an empty
+            // sample (or even a late frame) instead of an error, and the watchdog has ended.
+            if stalled.load(Ordering::SeqCst) {
+                break Ended::Stalled;
+            }
             match read_frame(&reader) {
                 Ok(None) => {}
                 Ok(Some(frame)) => {
                     last_ms.store(started.elapsed().as_millis() as u64, Ordering::SeqCst);
+                    self.last_frame = Instant::now();
                     if self.last_touch.elapsed() > Duration::from_secs(60) {
                         crate::scanner_lock::touch();
                         self.last_touch = Instant::now();
@@ -485,7 +578,7 @@ impl Session {
                     if let Some(rec) = self.recorder.as_ref() {
                         rec.push(wire_record(&stored_packet(&frame)));
                     }
-                    match depth_frame_from_uvc(self.width, self.height, &frame) {
+                    match decode_uvc(&self.spec, &frame) {
                         Ok(decoded) => {
                             if !self.sink.put(decoded) {
                                 break Ended::SinkClosed;
@@ -501,8 +594,7 @@ impl Session {
                     if stalled.load(Ordering::SeqCst) {
                         break Ended::Stalled;
                     }
-                    log::warn!("USB depth stream: {e}");
-                    break Ended::Stalled;
+                    break Ended::Failed(e);
                 }
             }
         };
@@ -534,7 +626,8 @@ impl UsbMedia {
 
     /// A source reader on `source` at Y16 `width` x `height`. Releasing the reader shuts the
     /// source down (the default), which ends the stream on the device side too.
-    fn reader(source: &IMFMediaSource, width: u32, height: u32) -> io::Result<IMFSourceReader> {
+    fn reader(source: &IMFMediaSource, format: UvcFormat) -> io::Result<IMFSourceReader> {
+        let UvcFormat { fourcc, width, height } = format;
         ensure_com();
         unsafe {
             let reader = MFCreateSourceReaderFromMediaSource(source, None).map_err(|e| io_err("MFCreateSourceReaderFromMediaSource", e))?;
@@ -543,14 +636,22 @@ impl UsbMedia {
                 let Ok(mt) = reader.GetNativeMediaType(stream, i) else { break };
                 let sub = mt.GetGUID(&MF_MT_SUBTYPE).map(|g| g.data1).unwrap_or(0);
                 let wh = mt.GetUINT64(&MF_MT_FRAME_SIZE).unwrap_or(0);
-                if sub == FOURCC_Y16 && ((wh >> 32) as u32, wh as u32) == (width, height) {
+                if sub == fourcc && ((wh >> 32) as u32, wh as u32) == (width, height) {
                     reader.SetCurrentMediaType(stream, None, &mt).map_err(|e| io_err("SetCurrentMediaType", e))?;
                     return Ok(reader);
                 }
             }
-            Err(io_err("depth camera", format!("offers no Y16 {width}x{height} format")))
+            Err(io_err("depth camera", format!("offers no {} {width}x{height} format", fourcc_name(fourcc))))
         }
     }
+}
+
+/// `MJPG` (the colour camera's JPEG format).
+const FOURCC_MJPG: u32 = u32::from_le_bytes(*b"MJPG");
+
+/// A subtype's four characters for messages (`Y16 `, `YUY2`).
+fn fourcc_name(fourcc: u32) -> String {
+    String::from_utf8_lossy(&fourcc.to_le_bytes()).trim().to_string()
 }
 
 /// One `ReadSample`: `Ok(None)` for a stream tick without data, `Err` when the stream ended.
@@ -576,7 +677,17 @@ fn read_frame(reader: &IMFSourceReader) -> Result<Option<Vec<u8>>, String> {
 
 impl MediaTransport for UsbMedia {
     fn supports(&self, spec: &StreamSpec) -> Result<(), String> {
-        match uvc_y16_size(spec) {
+        // Known to misbehave over USB (capture note 2026-12-04): only on explicit request.
+        match spec.layout {
+            FrameLayout::JpegIrPair if std::env::var_os("SCANCRAFT_USB_LASER").is_none() => {
+                return Err("the laser lines do not run over USB yet (the scanner restarted after a few seconds of streaming); connect over Wi-Fi".into());
+            }
+            FrameLayout::IrSlotPairs if std::env::var_os("SCANCRAFT_EXPERIMENTAL_MODES").is_none() => {
+                return Err("VCSEL does not run over USB yet (about 2 frames per second); connect over Wi-Fi".into());
+            }
+            _ => {}
+        }
+        match uvc_format(spec) {
             Some(_) => Ok(()),
             None => Err(format!("this mode's stream ({:?}, {}x{}) does not run over USB yet; connect over Wi-Fi", spec.layout, spec.width, spec.height)),
         }
@@ -587,27 +698,43 @@ impl MediaTransport for UsbMedia {
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let link = self.link.clone();
         let hint = self.hint.clone();
-        *hint.lock().unwrap() = None;
+        let generation = hint.next();
         let slot: StreamSlot = Arc::default();
         let thread_slot = slot.clone();
         let thread_stop = stop.clone();
+        // Counted before the thread starts, so a stop right after this call already waits for it.
+        let reader = self.readers.enter();
         std::thread::spawn(move || {
+            let _reader = reader;
             let _done = done_tx;
-            let Some((width, height)) = uvc_y16_size(&spec) else {
+            let Some(format) = uvc_format(&spec) else {
                 log::error!("USB: no UVC format for {spec:?}");
                 return;
             };
-            let mut session = Session { width, height, paused, first_packet, recorder, sink, last_touch: Instant::now() };
-            // Like the Wi-Fi task's reconnect loop: a source that cannot be opened, or that sends
-            // nothing for READ_STALL, is replaced by a fresh one until the stream is stopped.
+            let mut session = Session { format, paused, first_packet, recorder, sink, last_touch: Instant::now(), spec: spec.clone(), hint: hint.clone(), generation, last_frame: Instant::now() };
+            // Like the Wi-Fi task's reconnect loop: a source that cannot be opened, fails at once
+            // or sends nothing for READ_STALL is replaced by a fresh one until the stream is
+            // stopped, or until nothing has worked for GIVE_UP (then the stream ends, and the
+            // app reports that the scanner stopped sending frames).
             while !thread_stop.load(Ordering::SeqCst) {
-                match session.run(&link, &thread_slot, &thread_stop) {
+                let failure = match session.run(&link, &thread_slot, &thread_stop) {
                     Ok(Ended::Stopped) | Ok(Ended::SinkClosed) => break,
-                    Ok(Ended::Stalled) => {}
-                    Err(e) => {
-                        log::warn!("USB depth stream: {e}");
-                        *hint.lock().unwrap() = Some(e.to_string());
-                        std::thread::sleep(REOPEN_DELAY);
+                    // The watchdog has waited READ_STALL already: reopen at once.
+                    Ok(Ended::Stalled) => None,
+                    Ok(Ended::Failed(e)) => Some(e),
+                    Err(e) => Some(e.to_string()),
+                };
+                if let Some(e) = failure {
+                    log::warn!("USB depth stream: {e}");
+                    hint.set(generation, Some(e));
+                    if session.last_frame.elapsed() > GIVE_UP {
+                        log::error!("USB depth stream: no frame for {} s and the camera fails at once; ending the stream (scanner unplugged or used by another program?)", GIVE_UP.as_secs());
+                        break;
+                    }
+                    // Sleep in small steps so a stop is not held up.
+                    let until = Instant::now() + REOPEN_DELAY;
+                    while Instant::now() < until && !thread_stop.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(50));
                     }
                 }
             }
@@ -623,19 +750,127 @@ impl MediaTransport for UsbMedia {
     }
 
     fn no_frame_hint(&self) -> Option<String> {
-        self.hint.lock().unwrap().clone()
+        self.hint.get()
     }
 
-    fn open_color(&self, _camera: Option<Arc<ColorCamera>>, _sync: Arc<crate::color_stream::ColorSync>, _paused: Arc<AtomicBool>, _recorder: Option<RawRecorder>) -> JoinHandle<()> {
-        // Not reached: the USB link reports no RGB camera until the colour camera delivers frames.
-        log::warn!("colour over USB is not implemented yet");
-        tokio::spawn(async {})
+    fn wait_idle(&self, limit: Duration) -> bool {
+        self.readers.wait_idle(limit)
+    }
+
+    /// Experimental (only reached with `SCANCRAFT_USB_COLOR=1`): the colour camera at MJPG
+    /// 1280x1024. Each sample goes through the Wi-Fi decoder (JPEG + u32 device time stamp); the
+    /// first samples are described in the log, since their exact shape over USB is not known.
+    fn open_color(&self, camera: Option<Arc<ColorCamera>>, sync: Arc<crate::color_stream::ColorSync>, paused: Arc<AtomicBool>, recorder: Option<RawRecorder>) -> JoinHandle<()> {
+        let Some(link) = self.rgb_link.clone() else {
+            log::warn!("USB: no colour camera found on this scanner");
+            return tokio::spawn(async {});
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let slot: StreamSlot = Arc::default();
+        let (thread_slot, thread_stop) = (slot.clone(), stop.clone());
+        let reader_count = self.readers.enter();
+        std::thread::spawn(move || {
+            let _reader = reader_count;
+            let _done = done_tx;
+            let format = UvcFormat { fourcc: FOURCC_MJPG, width: crate::color_stream::WIDTH, height: crate::color_stream::HEIGHT };
+            let source = match UsbMedia::stream_source(&link) {
+                Ok(s) => s,
+                Err(e) => return log::warn!("USB colour camera: {e}"),
+            };
+            let reader = match UsbMedia::reader(&source, format) {
+                Ok(r) => r,
+                Err(e) => {
+                    unsafe {
+                        let _ = source.Shutdown();
+                    }
+                    return log::warn!("USB colour camera: {e}");
+                }
+            };
+            *thread_slot.lock().unwrap() = Some(Shared(source.clone()));
+            log::info!("USB colour stream open: MJPG {}x{}", format.width, format.height);
+            let (mut n, mut described) = (0u64, 0);
+            while !thread_stop.load(Ordering::SeqCst) {
+                match read_frame(&reader) {
+                    Ok(None) => {}
+                    Ok(Some(sample)) => {
+                        n += 1;
+                        if described < 3 {
+                            described += 1;
+                            let eoi = sample.windows(2).rposition(|w| w == [0xff, 0xd9]);
+                            log::info!(
+                                "USB colour sample {n}: {} bytes, starts {:02x?}, JPEG end at {:?}, last 8 {:02x?}",
+                                sample.len(),
+                                &sample[..sample.len().min(4)],
+                                eoi,
+                                &sample[sample.len().saturating_sub(8)..]
+                            );
+                        }
+                        if paused.load(Ordering::Relaxed) {
+                            continue;
+                        }
+                        if let Some(rec) = recorder.as_ref() {
+                            rec.push(wire_record(&sample));
+                        }
+                        match crate::color_stream::decode_packet(&sample, camera.as_ref()) {
+                            Ok(frame) => sync.push(frame),
+                            Err(e) if described <= 3 => log::warn!("USB colour frame {n}: {e}"),
+                            Err(_) => {}
+                        }
+                    }
+                    Err(e) => {
+                        if !thread_stop.load(Ordering::SeqCst) {
+                            log::warn!("USB colour stream: {e}");
+                        }
+                        break;
+                    }
+                }
+            }
+            drop(reader);
+            *thread_slot.lock().unwrap() = None;
+            unsafe {
+                let _ = source.Shutdown();
+            }
+            log::info!("USB colour stream closed after {n} samples");
+        });
+        let guard = StopGuard { stop: Some(stop), slot, done: Some(done_rx) };
+        tokio::spawn(async move {
+            let _guard = guard;
+            std::future::pending::<()>().await
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stop_waits_for_the_reader_threads() {
+        let readers = Readers::default();
+        assert!(readers.wait_idle(Duration::ZERO), "idle with no reader");
+        let guard = readers.enter();
+        assert!(!readers.wait_idle(Duration::from_millis(20)), "a running reader holds the wait");
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            drop(guard);
+        });
+        assert!(readers.wait_idle(Duration::from_secs(5)), "the wait ends when the reader does");
+        t.join().unwrap();
+    }
+
+    #[test]
+    fn a_hint_of_an_earlier_stream_is_ignored() {
+        let hint = Hint::default();
+        let first = hint.next();
+        let second = hint.next();
+        hint.set(first, Some("old".into()));
+        assert_eq!(hint.get(), None, "a late write of the first stream's thread is dropped");
+        hint.set(second, Some("camera busy".into()));
+        assert_eq!(hint.get().as_deref(), Some("camera busy"));
+        hint.set(second, None);
+        assert_eq!(hint.get(), None, "a successful open clears it");
+    }
 
     #[test]
     fn the_instance_id_is_read_from_the_symbolic_link() {
@@ -653,7 +888,7 @@ mod tests {
         for (i, b) in frame.iter_mut().enumerate() {
             *b = (i * 7 % 251) as u8;
         }
-        let live = depth_frame_from_uvc(640, 1024, &frame).unwrap();
+        let live = super::super::frames::depth_frame_from_uvc(640, 1024, &frame).unwrap();
         let mut decoder = crate::media::FrameDecoder::new(crate::media::FrameLayout::DepthIrPair, 640, 512);
         let replayed = decoder.decode(&stored_packet(&frame)).unwrap();
         assert_eq!(replayed.depth.as_ref().unwrap().data, live.depth.as_ref().unwrap().data);

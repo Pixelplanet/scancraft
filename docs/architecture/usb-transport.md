@@ -10,6 +10,11 @@ Status: **phases 0–2 done (2026-12-01); phase 3 done for Full-field HD (2026-1
   - a USB recording replays offline.
   Colour and the other light sources are refused over USB with a message. The app lists and
   uses the scanner unchanged (scripted app run: find, connect, preview, scan, save, exact replay).
+- 2026-12-04 (`docs/protocol/captures/2026-12-04-usb-modes.md`): exposure and gain work over USB;
+  **Hybrid HD runs over USB** (Y16 640x2560, 10.6 fps, tracked) and is offered; VCSEL gives ~2 fps
+  in another layout (refused); the laser lines stream raw at ~43 fps and then **reset the
+  scanner** (refused unless `SCANCRAFT_USB_LASER=1`); a USB colour reader exists behind
+  `SCANCRAFT_USB_COLOR=1` but was not run (scanner down after the laser test).
 - Phase 0 (`docs/protocol/captures/2026-12-01-usb-probe.md`): both cameras, the extension unit and
   the file channel work on Windows' own drivers; the calibration reads over USB.
 - Phase 1 (`docs/protocol/captures/2026-12-01-usb-streams.md`): selector 7 is a root shell, the
