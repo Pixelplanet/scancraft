@@ -301,18 +301,6 @@ pub(crate) fn solid_message(r: &scancraft_mesh::SolidReport, analysis: &scancraf
         if r.marker_sites.len() == 1 { "" } else { "s" },
         if analysis.is_watertight { "watertight" } else { "not watertight: check the open edges" }
     );
-    // What the handle surgery did, when it closed anything (the Make Solid setting is off by
-    // default; `SurgeryReport::kept` is 0 then). It can also close a real hole that was scanned
-    // from one side, so the line says how to take that back.
-    if r.surgery.kept > 0 {
-        message.push_str(&format!(" · {} tunnel{} closed · Undo if one was a real hole", r.surgery.kept, if r.surgery.kept == 1 { "" } else { "s" }));
-    }
-    // With the setting off, what is left: through-holes of the part and invented tunnels look the
-    // same to the program, so the user is told where the choice is.
-    let left = r.topology.genus_total();
-    if !close_tunnels && left > 0 {
-        message.push_str(&format!(" · {left} tunnel{} or through-hole{} · turn on Close tunnels if some are not in the part", if left == 1 { "" } else { "s" }, if left == 1 { "" } else { "s" }));
-    }
     let lines = solid_offset_lines(r, names);
     if !lines.is_empty() {
         // The status line is one line on screen: a refusal matters more than a pass that moved,
@@ -324,7 +312,46 @@ pub(crate) fn solid_message(r: &scancraft_mesh::SolidReport, analysis: &scancraf
             message.push_str(&format!(" · … and {} more in the Make Solid card", lines.len() - shown.len()));
         }
     }
+    // The tunnels come after the offset problems, which matter more (ui-wording.md §4).
+    message.push_str(&solid_tunnel_message(r, close_tunnels));
     message
+}
+
+/// The label of Make Solid's handle-surgery checkbox, which the status line names when it points
+/// the user to it.
+pub(crate) const CLOSE_TUNNELS_LABEL: &str = "Close tunnels where the scan has no data";
+
+/// Handles (tunnels or openings) left in the solid that the user did not ask for: the genus of the
+/// closed components only (an open component has no genus; it counts -1 in
+/// `TopologyStats::genus_total`), minus the places the user marked Keep open (each cut is a handle
+/// on purpose), never below 0.
+pub(crate) fn solid_tunnels_left(r: &scancraft_mesh::SolidReport) -> usize {
+    let genus: i64 = r.topology.components.iter().filter(|c| c.closed).map(|c| c.genus.max(0)).sum();
+    (genus - r.keep_open_cut_sites as i64).max(0) as usize
+}
+
+/// Make Solid's status clause about tunnels. With "Close tunnels" off it says how many tunnels or
+/// openings are left and names the setting (the program cannot tell an invented tunnel from an
+/// opening of the part, so the user decides). With it on it says how many were closed, that Undo
+/// takes the solid back if one was an opening, and what could not be closed. Empty when there is
+/// nothing to say.
+pub(crate) fn solid_tunnel_message(r: &scancraft_mesh::SolidReport, close_tunnels: bool) -> String {
+    let left = solid_tunnels_left(r);
+    let count = |n: usize, one: &str, many: &str| if n == 1 { format!("1 {one}") } else { format!("{n} {many}") };
+    let left_text = count(left, "tunnel or opening", "tunnels or openings");
+    if !close_tunnels {
+        if left == 0 {
+            return String::new();
+        }
+        return format!(" · {left_text} · turn on \"{CLOSE_TUNNELS_LABEL}\" if some are not in the part");
+    }
+    let closed = r.surgery.kept;
+    match (closed, left) {
+        (0, 0) => String::new(),
+        (0, _) => format!(" · no tunnel could be closed · {left_text} left"),
+        (_, 0) => format!(" · {} closed · Undo if one was an opening", count(closed, "tunnel", "tunnels")),
+        _ => format!(" · {} closed, {left_text} left · Undo if one was an opening", count(closed, "tunnel", "tunnels")),
+    }
 }
 
 /// What Make Solid's status line says about the marked kept-open places: how many were cut, out of
@@ -4801,21 +4828,50 @@ mod tests {
         assert_eq!(app.processing_settings().get("solid_close_tunnels"), Some(&serde_json::json!(false)));
     }
 
+    /// A closed component with the given genus, as `topo::analyze` reports it.
+    fn closed_component(genus: i64) -> scancraft_mesh::solid::ComponentStats {
+        scancraft_mesh::solid::ComponentStats { genus, closed: true, ..Default::default() }
+    }
+
+    /// An open component: `topo::analyze` gives it genus -1.
+    fn open_component() -> scancraft_mesh::solid::ComponentStats {
+        scancraft_mesh::solid::ComponentStats { genus: -1, closed: false, ..Default::default() }
+    }
+
     #[test]
     fn the_solid_message_says_how_many_tunnels_were_closed() {
         let analysis = Mesher::analyze(&Mesh::default());
         let names: Vec<(u8, String)> = Vec::new();
         let mut report = scancraft_mesh::SolidReport::default();
-        // The surgery off (the default) and a run that closed nothing say nothing.
+        // The surgery off (the default) and a run with nothing to close say nothing.
         assert!(!solid_message(&report, &analysis, &names, false).contains("tunnel"));
         assert!(!solid_message(&report, &analysis, &names, true).contains("tunnel"));
         report.surgery.kept = 2;
         let message = solid_message(&report, &analysis, &names, true);
-        assert!(message.contains(" · 2 tunnels closed"), "{message}");
-        // A closed tunnel may have been a real hole: the line says Undo takes the solid back.
-        assert!(message.contains("Undo"), "{message}");
+        // A closed tunnel may have been an opening of the part: the line says Undo takes it back.
+        assert!(message.ends_with(" · 2 tunnels closed · Undo if one was an opening"), "{message}");
         report.surgery.kept = 1;
-        assert!(solid_message(&report, &analysis, &names, true).contains(" · 1 tunnel closed"));
+        assert!(solid_message(&report, &analysis, &names, true).ends_with(" · 1 tunnel closed · Undo if one was an opening"));
+    }
+
+    #[test]
+    fn the_solid_message_says_what_close_tunnels_left() {
+        let analysis = Mesher::analyze(&Mesh::default());
+        let names: Vec<(u8, String)> = Vec::new();
+        let mut report = scancraft_mesh::SolidReport::default();
+        report.topology.components = vec![closed_component(6)];
+        // On, but every cut refused: the user hears that it ran and what is still there.
+        let message = solid_message(&report, &analysis, &names, true);
+        assert!(message.ends_with(" · no tunnel could be closed · 6 tunnels or openings left"), "{message}");
+        // On, some closed and some left (the Revo shell: genus 10 -> 4).
+        report.surgery.kept = 6;
+        report.topology.components = vec![closed_component(4)];
+        let message = solid_message(&report, &analysis, &names, true);
+        assert!(message.ends_with(" · 6 tunnels closed, 4 tunnels or openings left · Undo if one was an opening"), "{message}");
+        report.topology.components = vec![closed_component(1)];
+        assert!(solid_message(&report, &analysis, &names, true).contains(" · 6 tunnels closed, 1 tunnel or opening left · "));
+        // On: never a suggestion to turn it on.
+        assert!(!solid_message(&report, &analysis, &names, true).contains("turn on"));
     }
 
     #[test]
@@ -4823,18 +4879,66 @@ mod tests {
         let analysis = Mesher::analyze(&Mesh::default());
         let names: Vec<(u8, String)> = Vec::new();
         let mut report = scancraft_mesh::SolidReport::default();
-        report.topology.components = vec![scancraft_mesh::solid::ComponentStats { genus: 6, ..Default::default() }];
-        // Off: the user hears how many handles are left and where the choice is.
+        report.topology.components = vec![closed_component(6)];
+        // Off: the user hears how many handles are left and the checkbox to turn on, by its label.
         let message = solid_message(&report, &analysis, &names, false);
-        assert!(message.ends_with(" · 6 tunnels or through-holes · turn on Close tunnels if some are not in the part"), "{message}");
-        // On: the surgery has had its say, so no suggestion to turn it on.
-        let message = solid_message(&report, &analysis, &names, true);
-        assert!(!message.contains("turn on Close tunnels"), "{message}");
+        assert!(message.ends_with(" · 6 tunnels or openings · turn on \"Close tunnels where the scan has no data\" if some are not in the part"), "{message}");
+        assert!(message.contains(CLOSE_TUNNELS_LABEL));
         // One handle, singular; none, silence.
         report.topology.components[0].genus = 1;
-        assert!(solid_message(&report, &analysis, &names, false).contains(" · 1 tunnel or through-hole · "));
+        assert!(solid_message(&report, &analysis, &names, false).contains(" · 1 tunnel or opening · "));
         report.topology.components[0].genus = 0;
-        assert!(!solid_message(&report, &analysis, &names, false).contains("through-hole"));
+        assert!(!solid_message(&report, &analysis, &names, false).contains("tunnel"));
+    }
+
+    #[test]
+    fn the_tunnel_count_ignores_open_components() {
+        // An open component counts -1 in `genus_total`: next to a closed genus-6 component it must
+        // not make the count 5. Open components have no genus, so they add nothing (the line
+        // already says "not watertight" for them).
+        let analysis = Mesher::analyze(&Mesh::default());
+        let names: Vec<(u8, String)> = Vec::new();
+        let mut report = scancraft_mesh::SolidReport::default();
+        report.topology.components = vec![closed_component(6), open_component()];
+        assert_eq!(report.topology.genus_total(), 5, "the sentinel this guards against");
+        assert_eq!(solid_tunnels_left(&report), 6);
+        assert!(solid_message(&report, &analysis, &names, false).contains(" · 6 tunnels or openings · "));
+        report.topology.components = vec![open_component(), open_component()];
+        assert_eq!(solid_tunnels_left(&report), 0);
+        assert!(!solid_message(&report, &analysis, &names, false).contains("tunnel"));
+        assert!(!solid_message(&report, &analysis, &names, true).contains("tunnel"));
+    }
+
+    #[test]
+    fn the_tunnel_count_leaves_out_the_places_kept_open() {
+        // Each kept-open cut is a handle the user asked for: not counted, and no hint to close it.
+        let analysis = Mesher::analyze(&Mesh::default());
+        let names: Vec<(u8, String)> = Vec::new();
+        let mut report = scancraft_mesh::SolidReport::default();
+        report.topology.components = vec![closed_component(2)];
+        report.keep_open_cut_sites = 2;
+        assert_eq!(solid_tunnels_left(&report), 0);
+        assert!(!solid_message(&report, &analysis, &names, false).contains("tunnel"));
+        assert!(!solid_message(&report, &analysis, &names, true).contains("tunnel"));
+        report.topology.components = vec![closed_component(5)];
+        assert!(solid_message(&report, &analysis, &names, false).contains(" · 3 tunnels or openings · "));
+        // More cut sites than handles (a cut through an opening the solid already had): never below 0.
+        report.topology.components = vec![closed_component(1)];
+        report.keep_open_cut_sites = 3;
+        assert_eq!(solid_tunnels_left(&report), 0);
+    }
+
+    #[test]
+    fn the_tunnel_clause_comes_after_the_offset_problems() {
+        let analysis = Mesher::analyze(&Mesh::default());
+        let names: Vec<(u8, String)> = vec![(1, "Scan 1".into()), (2, "Scan 2".into())];
+        let mut report = scancraft_mesh::SolidReport::default();
+        report.scan_skips = vec![(2, "misalignment, not a bias: fitted 2.00 deg".into())];
+        report.topology.components = vec![closed_component(3)];
+        let message = solid_message(&report, &analysis, &names, false);
+        let offsets = message.find("Scan 2: correction refused").unwrap_or_else(|| panic!("no offset line: {message}"));
+        let tunnels = message.find("3 tunnels or openings").unwrap_or_else(|| panic!("no tunnel clause: {message}"));
+        assert!(offsets < tunnels, "{message}");
     }
 
     fn mesh_job() -> JobResult {
@@ -7091,7 +7195,7 @@ mod tests {
             rms_after_mm: 0.05,
             observed: 7,
         };
-        let report = scancraft_mesh::SolidReport {
+        let mut report = scancraft_mesh::SolidReport {
             wall_median_mm: 3.16,
             holes_filled: 241,
             marker_sites: vec![marker; 7],
@@ -7101,7 +7205,13 @@ mod tests {
         };
         let analysis = scancraft_mesh::MeshAnalysis { triangle_count: 378_114, is_watertight: true, ..Default::default() };
         let names: Vec<(u8, String)> = (1..=3).map(|scan| (scan, format!("Scan {scan}"))).collect();
-        app.status = solid_message(&report, &analysis, &names, false);
+        // The real shell solid with Close tunnels off (the default) has genus 10: the tunnel
+        // clause is in almost every real message, so it must fit too. Built as the Make Solid job
+        // does, with two marked places kept open (12 handles in the solid, 10 not asked for).
+        report.topology.components = vec![closed_component(12)];
+        report.keep_open_cut_sites = 2;
+        app.status = solid_message(&report, &analysis, &names, false) + &kept_open_message(report.keep_open_cut_sites, 2, 0);
+        assert!(app.status.contains(" · 10 tunnels or openings · "), "{}", app.status);
         println!("Make Solid status ({} chars): {}", app.status.chars().count(), app.status);
         let ctx = egui::Context::default();
         scancraft_ui::fonts::install(&ctx);
