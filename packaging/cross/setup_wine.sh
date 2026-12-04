@@ -26,8 +26,8 @@ WINE_ROOT="${WINE_ROOT:-$CACHE/winehq}"
 # and test_installer_wine.sh default to the same path, also after WINE_VIA_APT=1 (where the Wine
 # tree is $CACHE/wine-system instead).
 PREFIX="${WINEPREFIX:-$CACHE/winehq/prefix}"
-# Without trailing slashes (never '/' to empty): the re-unpack below compares paths as strings to
-# keep the prefix, and "prefix/" would not match the "prefix" entry it finds.
+# Without trailing slashes (never '/' to empty), for the messages. The re-unpack below does not
+# rely on the spelling: it compares canonical paths (realpath -m) to keep the prefix.
 strip_slashes() { local p="$1"; while [ "${p%/}" != "$p" ] && [ -n "${p%/}" ]; do p="${p%/}"; done; printf '%s' "$p"; }
 PREFIX="$(strip_slashes "$PREFIX")"
 WINE_ROOT="$(strip_slashes "$WINE_ROOT")"
@@ -87,6 +87,7 @@ if [ -z "$WINE_BIN" ]; then
     need curl "download the WineHQ packages"
     need dpkg-deb "unpack a .deb (dpkg)"
     need sha256sum "verify the download"
+    need realpath "compare paths before replacing an old Wine (coreutils)"
     mkdir -p "$CACHE"
     if [ -x "$WINE_ROOT/bin/wine" ] && "$WINE_ROOT/bin/wine" --version >/dev/null 2>&1; then
         echo "wine already at $WINE_ROOT: $("$WINE_ROOT/bin/wine" --version)"
@@ -105,13 +106,17 @@ if [ -z "$WINE_BIN" ]; then
         done
         # Replace an older unpacked Wine, but never the prefix (it lives inside $WINE_ROOT by
         # default and takes minutes to make; this branch also triggers when only `wine --version`
-        # failed). Compared as literal strings (find -path would read glob characters in the
-        # path as a pattern); an entry that contains the prefix further down is kept too.
+        # failed). Both sides are canonical paths (realpath -m: '//', '/./', '..', symlinks and a
+        # relative spelling all resolve the same), compared as literal strings (find -path would
+        # read glob characters in the path as a pattern); an entry that is the prefix or contains
+        # it further down is kept. A failing realpath stops the script (errexit), never deletes.
         mkdir -p "$WINE_ROOT"
         (
             shopt -s dotglob nullglob
+            keep="$(realpath -m -- "$PREFIX")"
             for entry in "$WINE_ROOT"/*; do
-                case "$PREFIX/" in "$entry"/*) continue;; esac
+                canon="$(realpath -m -- "$entry")"
+                case "$keep/" in "$canon"/*) continue;; esac
                 rm -rf "$entry"
             done
         )

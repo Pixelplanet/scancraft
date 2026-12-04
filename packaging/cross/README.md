@@ -95,7 +95,8 @@ installer, `ISCC.exe`, `winepath`, the installer smoke test) runs through `wine_
 
 - more than `WINE_MAX_EXPLORERS` (default 6; a healthy Wine has 1) are `explorer.exe`, or
 - they hold more than `WINE_MAX_RSS_MB` (default 6000) of anonymous resident memory (`RssAnon`; the shared Wine DLLs are not counted once per
-  process), or
+  process; a process without an `RssAnon` line, on an older kernel, counts with its resident pages
+  from `statm`), or
 - less than `WINE_MIN_AVAIL_MB` (default 1500) of memory is available *and* they hold more than
   `WINE_LOW_MEM_RSS_MB` (default 1500) of it. Memory used by something else (a parallel cargo
   build) never stops Wine; a memory-only trigger after the command already succeeded is no failure.
@@ -116,6 +117,8 @@ guard, or a Wine that brings its own libraries).
 `WINE_MODE=docker` is the exception: its `ISCC.exe` run has the `ISCC_TIMEOUT` time limit
 (`timeout --kill-after=10`, `docker run --init`, the container removed by name when the limit
 expires; exit 124) but **no watchdog**, because the Wine processes live inside the container.
+There a status 125 is `docker run`'s own error (no daemon, image, container name), and the
+installer step says so.
 
 What a stopped or failed step leaves behind: an Inno Setup install that does not end with status 0
 and `ISCC.exe` is deleted again (`C:\InnoSetup<version>` in the prefix), and only an install that

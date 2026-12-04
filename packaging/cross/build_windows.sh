@@ -347,9 +347,10 @@ winpath() { # host absolute path -> Windows path as seen by the Wine that iscc_r
 
 installer() {
     # Runs in an `if` (errexit is off here), so every status is checked by hand. A failed or stopped
-    # ISCC (124 = time limit, 125 = watchdog) may leave a truncated setup: it is deleted, so that no
-    # later step (checksums, upload) can take it for this build's installer.
-    local version name stage work license setup stage_w out_w license_w iss_w rc=0
+    # ISCC (124 = time limit; 125 = watchdog with native Wine, docker run's own error in Docker mode)
+    # may leave a truncated setup: it is deleted, so that no later step (checksums, upload) can take
+    # it for this build's installer.
+    local version name stage work license setup stage_w out_w license_w iss_w rc=0 why
     version="$(sed -n 's/^version *= *"\([^"]*\)".*/\1/p' "$repo/Cargo.toml" | head -1)"
     name="scancraft-$version-windows-x64"
     stage="$OUT/$name"
@@ -375,7 +376,10 @@ installer() {
     rm -rf "$work"
     if [ "$rc" != 0 ]; then
         rm -f "$setup"
-        echo "ISCC failed (status $rc; 124 = time limit, 125 = Wine stopped by the watchdog); no installer" >&2
+        # Docker mode has no watchdog: there 125 is docker run failing itself (daemon, image, name).
+        if use_docker; then why="125 = docker run failed (daemon, image or container name)"
+        else why="125 = Wine stopped by the watchdog"; fi
+        echo "ISCC failed (status $rc; 124 = time limit, $why); no installer" >&2
         return 1
     fi
     [ -f "$setup" ] || { echo "ISCC did not produce $setup" >&2; return 1; }

@@ -13,11 +13,12 @@ application code. Sandbox: 6 CPU, 14 GB, no swap, Debian 13 (DHI), kernel 7.0.14
   (478 in the first minute, about 10 GB) and never returns. `wineserver -w` has nothing to wait
   for that ever ends.
 - **Fix:** install `libfontconfig1`; the scripts now check for it before downloading anything, and
-  every Wine start (`wineboot`, `wineserver -w`, the Inno Setup install, `ISCC.exe`, `winepath`,
-  the installer smoke test) is bounded by a time limit and a watchdog that stops the Wine
-  processes of its own prefix when `explorer.exe` processes pile up or Wine itself uses too much
-  memory (`packaging/cross/wine_guard.sh`; reworked after two independent reviews, sections 8
-  and 9; local follow-up fixes in section 10).
+  every native Wine start (`wineboot`, `wineserver -w`, the Inno Setup install, `ISCC.exe`,
+  `winepath`, the installer smoke test) is bounded by a time limit and a watchdog that stops the
+  Wine processes of its own prefix when `explorer.exe` processes pile up or Wine itself uses too
+  much memory (`packaging/cross/wine_guard.sh`; reworked after two independent reviews, sections 8
+  and 9; local follow-up fixes in sections 10 and 11). With `WINE_MODE=docker` the `ISCC.exe` run
+  has the time limit only, no watchdog (section 10).
 - **Measured after the fix:** the prefix takes 11 s, the whole `setup_wine.sh` 16-20 s. Four chains
   ran from a fresh Wine cache (three before the review fixes, plus the **final run on a clean tree
   at `a1631bd`** with SDK, target dir, Inno download and sccache all cold: 10 min 58 s). Each ended
@@ -119,7 +120,9 @@ is how the requirement got lost.
     `explorer.exe`, or the anonymous resident memory of those processes (the sum of `RssAnon`
     from `/proc/<pid>/status`; shared Wine DLLs are not counted once per process) above
     `WINE_MAX_RSS_MB` (6000), or less than `WINE_MIN_AVAIL_MB` (1500) available **and** that sum
-    above `WINE_LOW_MEM_RSS_MB` (1500). (Until `c63339b` it was resident pages from `statm`.)
+    above `WINE_LOW_MEM_RSS_MB` (1500); a process without an `RssAnon` line (older kernel) counts
+    with its resident pages from `/proc/<pid>/statm`. (Before `c63339b`: resident pages from
+    `statm` for every process.)
     Then `wineserver -k` and SIGKILL of those processes; exit 125. A timeout is 124; any other exit
     status passes through.
   - Messages go to the stderr the caller had when sourcing the file, also when the call itself
@@ -313,7 +316,8 @@ guarded step were still dropped. Fixed on a Windows PC, without Wine or Linux:
 - `build_windows.sh`, `installer()`: it runs inside `if` (errexit off), and the status of ISCC was
   never looked at; only the existence of the setup was. Now every `winepath` result is stored and
   checked first (a guarded `winepath` that is stopped prints nothing; ISCC is not started with an
-  empty path), and any non-zero ISCC status (124 time limit, 125 watchdog, or ISCC's own error)
+  empty path), and any non-zero ISCC status (124 time limit, 125 watchdog, or ISCC's own error;
+  in Docker mode 125 is `docker run`'s own error and the message says so, section 11)
   deletes `ScanCraft-Setup-<version>.exe` and fails the installer step; the build then goes on with
   the zip only and says "installer NOT built", as before for a failed installer.
 - `build_windows.sh`, `fetch_iscc()`: the Inno Setup install's status was discarded (`|| true`) and
@@ -332,7 +336,8 @@ guarded step were still dropped. Fixed on a Windows PC, without Wine or Linux:
 - `setup_wine.sh`: `WINEPREFIX` and `WINE_ROOT` lose trailing slashes (never `/` to empty) before
   the re-unpack, which keeps the prefix by comparing paths as literal strings (was `find ! -path`,
   which deleted a prefix named with a trailing slash and read glob characters as a pattern). An
-  entry of `WINE_ROOT` that holds the prefix further down is kept as well.
+  entry of `WINE_ROOT` that holds the prefix further down is kept as well. (Section 11: both
+  sides are now canonical paths.)
 - This report (sections 4, 8, 9, summary) and the README now say what the code does.
 
 Tested only with bash fakes in Git Bash (bash 5.3), one script per code finding: fake `wine_guarded`
@@ -342,7 +347,30 @@ Tested only with bash fakes in Git Bash (bash 5.3), one script per code finding:
 on `c63339b` and passes after the change; the healthy cases give the same output and files as
 before. `bash -n` on every script; shellcheck was not available.
 
-Not tested in round 4: anything with a real Wine, Inno Setup, Docker or Linux `/proc`. The Linux
+Not tested in rounds 4 and 5: anything with a real Wine, Inno Setup, Docker or Linux `/proc`. The Linux
 run (warm and cold chain, the smoke test, a stopped ISCC) comes after; in particular it must show
 that the real Inno Setup install under Wine exits with status 0 (until now its status was never
 checked, so a Wine that returns non-zero after a good install would now fail the installer step).
+
+## 11. Round 5 (verifier notes on round 4)
+
+Independent verifiers re-checked the round 4 fixes and found four smaller problems, all fixed:
+
+- `setup_wine.sh`: the re-unpack still kept the prefix only when `WINEPREFIX` and `WINE_ROOT` were
+  spelled alike. A `CACHE` ending in `/` (so `WINE_ROOT` = `.../cache//winehq`) with an explicit
+  `WINEPREFIX`, an internal `//`, `/./`, `..`, a relative path or a symlink deleted the prefix. Both
+  sides are now canonical (`realpath -m`, a new required tool) before the comparison; a failing
+  `realpath` stops the script without deleting.
+- `build_windows.sh`, `installer()`: in `WINE_MODE=docker` a status 125 (Docker's own error: no
+  daemon, image pull, name conflict) was explained as "Wine stopped by the watchdog", which Docker
+  mode does not have. The message now names the cause by mode.
+- The summary of this report said every Wine start had a watchdog; it now says native Wine and
+  notes Docker mode's time limit only, as the README does.
+- Section 4 and the README did not say that a process without `RssAnon` counts with its resident
+  pages from `statm`, and the note about `c63339b` read as if that commit still used `statm`.
+
+Tested with bash fakes in Git Bash: the round 4 `setup_wine.sh` test with eight new spellings (a
+`CACHE` with a trailing `/`, internal `//`, `/./`, `bin/../`, a relative `WINEPREFIX`, a relative
+`WINE_ROOT`, a prefix outside `WINE_ROOT`, a symlink), 11 checks failing before and all passing
+after; a new `installer()` test with a fake `docker` that exits 125 (fails before, passes after;
+native mode still names the watchdog). The round 4 tests still pass.
