@@ -275,8 +275,13 @@ fetch_iscc() {
     [ -f "$WINEPREFIX/drive_c/windows/syswow64/kernel32.dll" ] || {
         echo "no ready Wine prefix at $WINEPREFIX; run packaging/cross/setup_wine.sh" >&2; return 1; }
     local exe="$CACHE/innosetup-$INNO_VERSION.exe"
+    local dir="$WINEPREFIX/drive_c/InnoSetup$INNO_VERSION"
     local iscc="$WINEPREFIX/drive_c/InnoSetup$INNO_VERSION/ISCC.exe"
-    if [ ! -f "$iscc" ]; then
+    # The marker is written only after an install that ended with status 0 and left ISCC.exe: a
+    # stopped install (time limit, watchdog) can leave ISCC.exe in a half-written folder, which must
+    # not be taken for a finished install by this or any later run.
+    local marker="$dir/.scancraft-install-complete"
+    if [ ! -f "$iscc" ] || [ ! -f "$marker" ]; then
         if [ ! -f "$exe" ]; then
             curl -sSfL --retry 3 -o "$exe.tmp" "$INNO_URL"
             echo "$INNO_SHA256  $exe.tmp" | sha256sum -c --quiet - || {
@@ -285,10 +290,21 @@ fetch_iscc() {
             mv "$exe.tmp" "$exe"
         fi
         echo "installing Inno Setup $INNO_VERSION into $WINEPREFIX"
+        rm -rf "$dir"   # a folder without the marker is a stopped install: start clean
+        local rc=0
         wine_guarded "${WINE_INNO_TIMEOUT:-300}" "$WINE_BIN" "$exe" /VERYSILENT /SUPPRESSMSGBOXES \
-            /NORESTART /SP- "/DIR=C:\\InnoSetup$INNO_VERSION" >/dev/null 2>&1 || true
+            /NORESTART /SP- "/DIR=C:\\InnoSetup$INNO_VERSION" >/dev/null 2>&1 || rc=$?
+        if [ "$rc" != 0 ] || [ ! -f "$iscc" ]; then
+            rm -rf "$dir"
+            if [ "$rc" != 0 ]; then
+                echo "Inno Setup install failed (status $rc; 124 = time limit, 125 = Wine stopped by the watchdog); removed $dir" >&2
+            else
+                echo "Inno Setup installer did not create $iscc" >&2
+            fi
+            return 1
+        fi
+        : > "$marker"
     fi
-    [ -f "$iscc" ] || { echo "Inno Setup installer did not create $iscc" >&2; return 1; }
     ISCC="$iscc"
     echo "ISCC=$ISCC (Inno Setup $INNO_VERSION, $("$WINE_BIN" --version 2>/dev/null))"
 }
@@ -301,10 +317,22 @@ iscc_run() { # iscc_run <args...>
     local iscc_dir
     iscc_dir="$(dirname "$ISCC")"
     if use_docker; then
-        docker run --rm --entrypoint /bin/bash --user "$(id -u):$(id -g)" \
+        # Docker mode has the time limit (ISCC_TIMEOUT) but not wine_guard.sh's watchdog: the Wine
+        # processes live in the container, outside the host's view of the prefix. When the limit
+        # expires the container is removed by name (killing the docker client alone can leave it
+        # running); --init forwards the client's signal to Wine inside.
+        local name="scancraft-iscc-$$-$RANDOM" limit="${ISCC_TIMEOUT:-600}" rc=0 t0=$SECONDS
+        timeout --kill-after=10 "$limit" docker run --rm --init --name "$name" \
+            --entrypoint /bin/bash --user "$(id -u):$(id -g)" \
             -v "$iscc_dir:$iscc_dir:ro" -v "$OUT:$OUT" -v "$repo:$repo:ro" \
             -e WINEDEBUG=-all -e HOME=/tmp/h -e WINEPREFIX=/tmp/h/prefix \
-            "$WINE_IMAGE" -c 'mkdir -p "$HOME"; wine "$@"' _ "$ISCC" "$@"
+            "$WINE_IMAGE" -c 'mkdir -p "$HOME"; wine "$@"' _ "$ISCC" "$@" || rc=$?
+        if [ "$rc" = 124 ] || { [ "$rc" = 137 ] && [ $((SECONDS - t0)) -ge "$limit" ]; }; then
+            docker rm -f "$name" >/dev/null 2>&1 || true
+            echo "ISCC (Docker) timed out after $limit s; container $name removed" >&2
+            return 124
+        fi
+        return "$rc"
     else
         wine_guarded "${ISCC_TIMEOUT:-600}" "$WINE_BIN" "$ISCC" "$@"
     fi
@@ -318,7 +346,10 @@ winpath() { # host absolute path -> Windows path as seen by the Wine that iscc_r
 }
 
 installer() {
-    local version name stage work license setup
+    # Runs in an `if` (errexit is off here), so every status is checked by hand. A failed or stopped
+    # ISCC (124 = time limit, 125 = watchdog) may leave a truncated setup: it is deleted, so that no
+    # later step (checksums, upload) can take it for this build's installer.
+    local version name stage work license setup stage_w out_w license_w iss_w rc=0
     version="$(sed -n 's/^version *= *"\([^"]*\)".*/\1/p' "$repo/Cargo.toml" | head -1)"
     name="scancraft-$version-windows-x64"
     stage="$OUT/$name"
@@ -331,10 +362,22 @@ installer() {
         sed 's/\r*$/\r/' "$repo/LICENSE-MIT"
         printf '\r\n========================================================================\r\n\r\n'
         sed 's/\r*$/\r/' "$repo/LICENSE-APACHE"
-    } > "$license"
-    iscc_run /Q "/DAppVersion=$version" "/DStageDir=$(winpath "$stage")" "/DOutDir=$(winpath "$OUT")" \
-        "/DLicenseFile=$(winpath "$license")" "$(winpath "$repo/packaging/windows/scancraft.iss")"
+    } > "$license" || { echo "could not write $license" >&2; rm -rf "$work"; return 1; }
+    # Each Windows path on its own, checked: a winepath stopped by the guard prints nothing, and
+    # ISCC must not start with an empty /DStageDir= or /DOutDir=.
+    stage_w="$(winpath "$stage")" && [ -n "$stage_w" ] \
+        && out_w="$(winpath "$OUT")" && [ -n "$out_w" ] \
+        && license_w="$(winpath "$license")" && [ -n "$license_w" ] \
+        && iss_w="$(winpath "$repo/packaging/windows/scancraft.iss")" && [ -n "$iss_w" ] \
+        || { echo "winepath failed; ISCC not started" >&2; rm -rf "$work"; return 1; }
+    iscc_run /Q "/DAppVersion=$version" "/DStageDir=$stage_w" "/DOutDir=$out_w" \
+        "/DLicenseFile=$license_w" "$iss_w" || rc=$?
     rm -rf "$work"
+    if [ "$rc" != 0 ]; then
+        rm -f "$setup"
+        echo "ISCC failed (status $rc; 124 = time limit, 125 = Wine stopped by the watchdog); no installer" >&2
+        return 1
+    fi
     [ -f "$setup" ] || { echo "ISCC did not produce $setup" >&2; return 1; }
     echo "$setup"
 }

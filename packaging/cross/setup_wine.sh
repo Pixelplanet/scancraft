@@ -26,6 +26,11 @@ WINE_ROOT="${WINE_ROOT:-$CACHE/winehq}"
 # and test_installer_wine.sh default to the same path, also after WINE_VIA_APT=1 (where the Wine
 # tree is $CACHE/wine-system instead).
 PREFIX="${WINEPREFIX:-$CACHE/winehq/prefix}"
+# Without trailing slashes (never '/' to empty): the re-unpack below compares paths as strings to
+# keep the prefix, and "prefix/" would not match the "prefix" entry it finds.
+strip_slashes() { local p="$1"; while [ "${p%/}" != "$p" ] && [ -n "${p%/}" ]; do p="${p%/}"; done; printf '%s' "$p"; }
+PREFIX="$(strip_slashes "$PREFIX")"
+WINE_ROOT="$(strip_slashes "$WINE_ROOT")"
 WINE_VERSION="${WINE_VERSION:-11.0.0.0~trixie-1}"
 WINE_SUITE="${WINE_SUITE:-trixie}"
 BASE="${WINE_BASE_URL:-https://dl.winehq.org/wine-builds/debian}"
@@ -100,9 +105,16 @@ if [ -z "$WINE_BIN" ]; then
         done
         # Replace an older unpacked Wine, but never the prefix (it lives inside $WINE_ROOT by
         # default and takes minutes to make; this branch also triggers when only `wine --version`
-        # failed).
+        # failed). Compared as literal strings (find -path would read glob characters in the
+        # path as a pattern); an entry that contains the prefix further down is kept too.
         mkdir -p "$WINE_ROOT"
-        find "$WINE_ROOT" -mindepth 1 -maxdepth 1 ! -path "$PREFIX" -exec rm -rf {} +
+        (
+            shopt -s dotglob nullglob
+            for entry in "$WINE_ROOT"/*; do
+                case "$PREFIX/" in "$entry"/*) continue;; esac
+                rm -rf "$entry"
+            done
+        )
         for row in "${DEBS[@]}"; do
             IFS='|' read -r pkg arch sha <<<"$row"
             dpkg-deb -x "$tmp/${pkg}_${WINE_VERSION}_${arch}.deb" "$tmp/root"
