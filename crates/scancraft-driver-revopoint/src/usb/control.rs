@@ -108,6 +108,10 @@ impl<C: XuChannel + 'static> UsbControl<C> {
 
 #[async_trait]
 impl<C: XuChannel + 'static> ControlTransport for UsbControl<C> {
+    fn safe_during_stream(&self) -> bool {
+        false
+    }
+
     async fn cgi_once(&self, query: &str) -> Result<Option<String>, DriverError> {
         self.helper.get_or_try_init(|| self.install_helper()).await?;
         let id = self.next.fetch_add(1, Ordering::Relaxed);
@@ -159,6 +163,13 @@ mod tests {
         let xu = FakeXu::new();
         let shell = UsbShell::with_piece_delay(xu.clone(), Duration::ZERO);
         (UsbControl::new(shell), xu)
+    }
+
+    #[tokio::test]
+    async fn usb_control_is_not_safe_during_a_stream() {
+        let (ctl, _xu) = usb().await;
+        assert!(!ctl.safe_during_stream(), "a query during the USB laser stream wedged the scanner");
+        assert!(crate::control::Control::with_transport(ctl, "usb").safe_during_stream() == false);
     }
 
     #[tokio::test]

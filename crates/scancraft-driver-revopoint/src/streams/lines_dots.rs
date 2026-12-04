@@ -62,7 +62,7 @@ impl ModeStream for LinesWithDots {
         ctl.preisp(&format!("0x903 {:#x}", p.gain as u32 * 0x10)).await?;
         ctl.preisp("0xb11 6000").await?;
         ctl.preisp("0xb01 0").await?;
-        ctl.preisp("0x910 10000").await?;
+        ctl.preisp(&format!("0x910 {}", super::laser::env_u32("SCANCRAFT_LASER_FRAME_US").unwrap_or(10000))).await?;
         ctl.preisp("0x911 300").await?;
         ctl.preisp("0xb1b 170").await?;
         ctl.preisp("0x48d 255 1").await?;

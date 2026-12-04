@@ -122,7 +122,10 @@ impl AutoExposure {
         let saturated: u32 = hist[250..].iter().sum();
         let bright: u32 = hist[160..].iter().sum();
         let current = *self.exposure_us.lock().unwrap();
-        let next = if saturated * 10 > laser {
+        let next = if laser_ae_probe() {
+            // Test switch: alternate between two exposures every step, whatever the image shows.
+            if current % 2 == 0 { current + 51 } else { current - 51 }
+        } else if saturated * 10 > laser {
             current * 92 / 100
         } else if bright * 50 < laser {
             current * 108 / 100
@@ -136,6 +139,7 @@ impl AutoExposure {
         *self.exposure_us.lock().unwrap() = next;
         self.last_change = Instant::now();
         let ctl = self.ctl.clone();
+        log::info!("laser auto-exposure: {current} -> {next} us");
         self.runtime.spawn(async move {
             if let Err(e) = ctl.preisp(&format!("0xb08 {next}")).await {
                 log::warn!("laser exposure {next}: {e}");
@@ -164,7 +168,7 @@ impl LaserLines {
         let rig = calibration
             .blue_rig()
             .ok_or_else(|| DriverError::Protocol("the scanner's blue (laser) calibration could not be loaded".into()))?;
-        Ok(Self { pattern, preset, rig, auto_exposure: Mutex::new(None), exposure_us: Arc::new(Mutex::new(preset.laser_exposure_us)) })
+        Ok(Self { pattern, preset, rig, auto_exposure: Mutex::new(None), exposure_us: Arc::new(Mutex::new(laser_start_exposure_us(preset.laser_exposure_us))) })
     }
 
     pub fn pattern(&self) -> LinePattern {
@@ -216,13 +220,20 @@ impl ModeStream for LaserLines {
         ctl.preisp("0xb13 0").await?;
         ctl.preisp("0xb01 1").await?;
         ctl.preisp("0xb04 1").await?;
-        ctl.preisp("0x910 11000").await?;
+        ctl.preisp(&format!("0x910 {}", laser_frame_us())).await?;
         ctl.preisp(&format!("0x911 {}", p.laser_exposure_us * 500 / 950)).await?;
         ctl.preisp(&format!("0x48d {}", p.laser_luminance)).await?;
         let exposure = *self.exposure_us.lock().unwrap();
         ctl.preisp(&format!("0xb08 {exposure}")).await?;
         ctl.preisp("0xb04 1").await?;
-        *self.auto_exposure.lock().unwrap() = Some(AutoExposure {
+        // The auto-exposure sends `0xb08` during the stream; over USB that stopped the stream and
+        // left the scanner unreachable until a power cycle (2026-12-04), so it stays off there
+        // unless the probe switch asks for it.
+        let auto = laser_auto_exposure() && (ctl.safe_during_stream() || laser_ae_probe());
+        if !auto && laser_auto_exposure() {
+            log::info!("laser auto-exposure off: control queries are not safe during a stream on this transport");
+        }
+        *self.auto_exposure.lock().unwrap() = auto.then(|| AutoExposure {
             ctl: ctl.clone(),
             runtime: tokio::runtime::Handle::current(),
             exposure_us: self.exposure_us.clone(),
@@ -240,6 +251,35 @@ impl ModeStream for LaserLines {
         frame.imu = decoded.imu;
         Some(frame)
     }
+}
+
+/// Laser frame time (`0x910`), µs. Revo sends 11000 (~80 fps over Wi-Fi). Test switch
+/// `SCANCRAFT_LASER_FRAME_US` slows it down: over USB the raw laser stream at that rate reset the
+/// scanner (2026-12-04, `docs/protocol/captures/2026-12-04-usb-modes.md`).
+fn laser_frame_us() -> u32 {
+    env_u32("SCANCRAFT_LASER_FRAME_US").unwrap_or(11000)
+}
+
+/// Test switch `SCANCRAFT_LASER_AUTO_EXPOSURE=0` turns the laser auto-exposure (`0xb08` every
+/// 0.4 s during the stream) off.
+fn laser_auto_exposure() -> bool {
+    std::env::var("SCANCRAFT_LASER_AUTO_EXPOSURE").map_or(true, |v| v.trim() != "0")
+}
+
+/// Test switch `SCANCRAFT_LASER_EXPOSURE_US`: the laser exposure (`0xb08`) to start from, so the
+/// auto-exposure has to step (clamped to its range).
+fn laser_start_exposure_us(preset: u32) -> u32 {
+    env_u32("SCANCRAFT_LASER_EXPOSURE_US").map_or(preset, |v| v.clamp(LASER_EXPOSURE_RANGE_US.0, LASER_EXPOSURE_RANGE_US.1))
+}
+
+/// Test switch `SCANCRAFT_LASER_AE_PROBE=1`: the auto-exposure sends `0xb08` on every step
+/// (every 0.4 s) whatever the image shows, to test control commands during a laser stream.
+fn laser_ae_probe() -> bool {
+    std::env::var("SCANCRAFT_LASER_AE_PROBE").is_ok_and(|v| v.trim() == "1")
+}
+
+pub(crate) fn env_u32(name: &str) -> Option<u32> {
+    std::env::var(name).ok().and_then(|v| v.trim().parse().ok()).filter(|&v| v > 0)
 }
 
 #[cfg(test)]

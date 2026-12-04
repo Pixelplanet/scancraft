@@ -22,6 +22,13 @@ pub trait ControlTransport: Send + Sync {
     /// Downloads a device file as bytes. A missing file is an error (over HTTP the device answers
     /// `{download:-3}`).
     async fn download(&self, path: &str) -> Result<Vec<u8>, DriverError>;
+
+    /// Whether control queries may be sent while a media stream runs. Over USB a query during
+    /// the laser stream stopped the stream and left the extension unit dead until a power cycle
+    /// (2026-12-04, `docs/protocol/captures/2026-12-04-usb-modes.md`).
+    fn safe_during_stream(&self) -> bool {
+        true
+    }
 }
 
 /// The HTTP (Wi-Fi) transport: `zx_cmd.cgi?<query>` over reqwest.
@@ -97,6 +104,11 @@ impl Control {
     /// by Wi-Fi callers to reach the media stream and the IMU port.
     pub fn with_transport(transport: impl ControlTransport + 'static, ip: &str) -> Self {
         Self { transport: Arc::new(transport), ip: ip.to_string(), transcript: Default::default() }
+    }
+
+    /// See [`ControlTransport::safe_during_stream`].
+    pub fn safe_during_stream(&self) -> bool {
+        self.transport.safe_during_stream()
     }
 
     /// Starts keeping every control query sent from now on (a running transcript is restarted).
