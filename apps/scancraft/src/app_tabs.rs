@@ -394,9 +394,7 @@ impl ScanCraftApp {
             self.say(Tone::Warning, "Windows asked to close ScanCraft · quit now or save first");
             return;
         };
-        let mut chars = label.chars();
-        let what: String = chars.next().map(|c| c.to_lowercase().chain(chars).collect()).unwrap_or_default();
-        self.session_note = Some(crate::app::SessionNote { text: format!("Windows asked to close ScanCraft · quit when {what} is done"), operation: label });
+        self.session_note = Some(self.session_note_for(&label));
     }
 
     /// Closes a Quit question that has nothing left to ask: every project was saved while it was

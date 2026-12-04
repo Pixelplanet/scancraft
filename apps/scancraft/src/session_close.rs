@@ -425,6 +425,9 @@ impl SessionClose {
                     log::info!("session end: block reason \"{}\" set (taken: {ok})", h.reason());
                 }
             }
+            // A new refusal overrides a cancel of an earlier query the main loop has not taken
+            // yet: the note this refusal sets must not be dropped by that older cancel.
+            self.session_cancelled.store(false, Ordering::SeqCst);
             self.refused.store(kind.code(), Ordering::SeqCst);
             self.wake();
         }
@@ -443,6 +446,10 @@ impl SessionClose {
         if kind == EndKind::Session {
             self.session_waits.store(false, Ordering::SeqCst);
             if wparam == 0 {
+                // Windows no longer asks: a refused logoff the main loop has not answered yet
+                // (both messages came before its next frame) needs no answer, else its "quit
+                // when … is done" would be set after the cancel dropped it.
+                let _ = self.refused.compare_exchange(EndKind::Session.code(), 0, Ordering::SeqCst, Ordering::SeqCst);
                 self.session_cancelled.store(true, Ordering::SeqCst);
                 self.wake();
             }
@@ -924,6 +931,36 @@ mod tests {
         state.on_end_session(0x10, 0, ENDSESSION_CLOSEAPP);
         state.on_end_session(0x10, 1, ENDSESSION_CLOSEAPP);
         assert!(!state.take_session_cancelled());
+    }
+
+    /// The main loop's order for these flags (`main.rs`): drop the note on a cancel, then
+    /// answer a refusal (which sets the note again for an operation). Returns (note dropped,
+    /// refusal answered).
+    fn main_loop_frame(state: &SessionClose) -> (bool, Option<EndKind>) {
+        (state.take_session_cancelled(), state.take_refused())
+    }
+
+    #[test]
+    fn a_logoff_refused_and_cancelled_before_one_frame_leaves_nothing_to_answer() {
+        // Review finding: a refused WM_QUERYENDSESSION and the cancelling WM_ENDSESSION(FALSE)
+        // both handled before the next frame; the main loop dropped the (not yet set) note and
+        // then answered the refusal, which set "quit when … is done" again for good.
+        let state = SessionClose::new();
+        state.publish(st(false, false, false, true));
+        assert!(!state.on_query_end_session(0x10, LOGOFF));
+        assert!(!state.on_end_session(0x10, 0, LOGOFF));
+        assert_eq!(main_loop_frame(&state), (true, None), "cancelled: no answer, so no note");
+        assert_eq!(main_loop_frame(&state), (false, None));
+        // A new refused query after a cancel the main loop has not taken yet: the new query is
+        // answered, and the older cancel does not drop the note that answer sets.
+        assert!(!state.on_query_end_session(0x10, LOGOFF));
+        assert!(!state.on_end_session(0x10, 0, LOGOFF));
+        assert!(!state.on_query_end_session(0x10, LOGOFF));
+        assert_eq!(main_loop_frame(&state), (false, Some(EndKind::Session)));
+        // A cancelled logoff leaves a refused installer query alone (the installer still waits).
+        assert!(!state.on_query_end_session(0x10, ENDSESSION_CLOSEAPP));
+        assert!(!state.on_end_session(0x10, 0, LOGOFF));
+        assert_eq!(main_loop_frame(&state), (true, Some(EndKind::CloseApp)));
     }
 
     #[test]

@@ -811,9 +811,10 @@ pub struct ScanCraftApp {
     pub carried_note: Option<String>,
     /// Windows asked to close the app (an installer or a logoff) while an operation ran
     /// ([`Self::tell_close_waits_for_operation`]). Shown beside that operation's label while it
-    /// runs (`ui_shell::status_text`) and with the last status message of the frame in which it
-    /// ended ([`Self::settle_session_note`]); dropped when the logoff is cancelled
-    /// ([`Self::drop_session_note`]) or the operation ends without a message.
+    /// runs (`ui_shell::status_text`), moved to a job chained after it or queued behind it, and
+    /// shown with the last status message of the frame in which the work ended
+    /// ([`Self::settle_session_note`]); dropped when the logoff is cancelled
+    /// ([`Self::drop_session_note`]) or the work ends without a message.
     pub session_note: Option<SessionNote>,
     /// A status message was said after the session-end note's operation ended and since the
     /// last [`Self::settle_session_note`].
@@ -1117,20 +1118,57 @@ impl ScanCraftApp {
     }
 
     /// Once a frame, after everything that may say something: the session-end note
-    /// ([`Self::session_note`]) stays while its operation runs; once the operation has ended it
-    /// goes with the last status message of that frame (as a warning), or is dropped when
-    /// nothing was said (a job whose handler said nothing, such as a Plane Cut start after the
-    /// user switched tools) or when another operation runs by now.
+    /// ([`Self::session_note`]) stays while an operation runs, and follows the operation that
+    /// runs by now when its own has ended (a handler that chains the next job: Save All's next
+    /// save, Plane Cut finding the table again). Once nothing runs it goes with the last status
+    /// message of the frame (as a warning); while queued work waits to start (imports, projects
+    /// to open, Save All's next project) it is kept for that work. It is dropped when nothing
+    /// runs, nothing is queued and nothing was said (a job whose handler said nothing, such as a
+    /// Plane Cut start after the user switched tools).
     pub fn settle_session_note(&mut self) {
         let said = std::mem::take(&mut self.said_this_frame);
-        let busy = self.busy.as_deref();
-        let Some(note) = self.session_note.take_if(|n| busy != Some(n.operation.as_str())) else { return };
-        if said && self.busy.is_none() {
-            self.status = format!("{} · {}", self.status, note.text);
+        if self.session_note.is_none() {
+            return;
+        }
+        if let Some(busy) = self.busy.clone() {
+            // Its own operation (the text follows the queue) or the one chained after it.
+            self.session_note = Some(self.session_note_for(&busy));
+            return;
+        }
+        let text = if self.work_queued() {
+            // Kept for the queued work, whose next item takes it over once it starts.
+            let text = "Windows asked to close ScanCraft · quit when the queued work is done".to_string();
+            self.session_note = Some(SessionNote { operation: String::new(), text: text.clone() });
+            text
+        } else {
+            let Some(note) = self.session_note.take() else { return };
+            note.text
+        };
+        if said {
+            self.status = format!("{} · {text}", self.status);
             if self.tone != Tone::Error {
                 self.tone = Tone::Warning;
             }
         }
+    }
+
+    /// The session-end note for the running operation `label`: quit when it is done, and the
+    /// queued work after it if there is any.
+    pub(crate) fn session_note_for(&self, label: &str) -> SessionNote {
+        let mut chars = label.chars();
+        let what: String = chars.next().map(|c| c.to_lowercase().chain(chars).collect()).unwrap_or_default();
+        let text = if self.work_queued() {
+            format!("Windows asked to close ScanCraft · quit when {what} and the queued work are done")
+        } else {
+            format!("Windows asked to close ScanCraft · quit when {what} is done")
+        };
+        SessionNote { operation: label.to_string(), text }
+    }
+
+    /// Whether work waits to start after the running operation: imports, projects to open or
+    /// recover, the next project of Save All.
+    fn work_queued(&self) -> bool {
+        !self.pending_imports.is_empty() || !self.pending_open.is_empty() || self.save_all_queue.as_ref().is_some_and(|q| !q.is_empty())
     }
 
     /// Windows cancelled the logoff it had asked about: the session-end note goes.
@@ -4535,6 +4573,73 @@ mod tests {
         app.say(Tone::Success, "Merged");
         app.settle_session_note();
         assert_eq!(crate::ui_shell::status_text(&app), "Merged");
+    }
+
+    /// Queued work keeps the session-end note: with several dropped files the note was shown for
+    /// one frame with the first file's result and then replaced by the next import's label, so
+    /// nothing told the user to quit for the rest of the batch (review finding).
+    #[test]
+    fn the_session_end_note_stays_with_queued_imports_until_the_last_one_is_done() {
+        let dir = temp_dir("session-note-queue");
+        let (a, b) = (dir.join("a.ply"), dir.join("b.ply"));
+        std::fs::rename(write_scan(&dir), &a).unwrap();
+        std::fs::rename(write_scan(&dir), &b).unwrap();
+        let mut app = app();
+        app.queue_imports(vec![a, b]);
+        assert_eq!(app.busy.as_deref(), Some("Importing a.ply"));
+        app.tell_close_waits_for_operation();
+        assert_eq!(crate::ui_shell::status_text(&app), "Importing a.ply… · Windows asked to close ScanCraft · quit when importing a.ply and the queued work are done");
+        // The main loop's frames: jobs, then the note settles.
+        let mut lines = Vec::new();
+        let t0 = Instant::now();
+        while (app.busy.is_some() || !app.pending_imports.is_empty()) && t0.elapsed() < JOB_LIMIT {
+            app.poll_jobs();
+            app.settle_session_note();
+            let line = crate::ui_shell::status_text(&app);
+            if lines.last() != Some(&line) {
+                lines.push(line);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(app.passes.len(), 2, "{lines:#?}");
+        // Every line of the batch tells the user to wait (the result of a, the label of b, b's
+        // result), and the last one names only b.
+        assert!(lines.iter().all(|l| l.contains("Windows asked to close ScanCraft")), "{lines:#?}");
+        assert!(lines.iter().any(|l| l.starts_with("Importing b.ply… · Windows asked to close ScanCraft · quit when importing b.ply is done")), "{lines:#?}");
+        let last = lines.last().unwrap();
+        assert!(!last.starts_with("Importing") && last.ends_with("quit when importing b.ply is done"), "{lines:#?}");
+        assert_eq!(app.tone, Tone::Warning);
+        // Shown once the batch is done.
+        app.settle_session_note();
+        assert!(app.session_note.is_none());
+        app.say(Tone::Normal, "Next");
+        app.settle_session_note();
+        assert_eq!(crate::ui_shell::status_text(&app), "Next");
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A handler that starts the next job in the frame its own ended in (Save All moving on to
+    /// the next project, Plane Cut finding the table again): the note goes on with that job
+    /// instead of being dropped while Windows still waits (review finding).
+    #[test]
+    fn the_session_end_note_follows_a_job_chained_in_the_same_frame() {
+        let mut app = app();
+        app.busy = Some("Saving the project".into());
+        app.tell_close_waits_for_operation();
+        app.settle_session_note();
+        // The save's handler says its result and starts the next save.
+        app.busy = None;
+        app.say(Tone::Success, "Saved Part");
+        app.busy = Some("Saving the bundle".into());
+        app.say(Tone::Normal, "Saving the bundle…");
+        app.settle_session_note();
+        assert_eq!(crate::ui_shell::status_text(&app), "Saving the bundle… · Windows asked to close ScanCraft · quit when saving the bundle is done");
+        app.busy = None;
+        app.say(Tone::Success, "Saved Bundle");
+        app.settle_session_note();
+        assert_eq!(crate::ui_shell::status_text(&app), "Saved Bundle · Windows asked to close ScanCraft · quit when saving the bundle is done");
+        assert!(app.session_note.is_none());
     }
 
     /// A test app's working-folder root goes when the app does: every test run left a
