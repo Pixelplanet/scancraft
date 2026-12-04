@@ -222,7 +222,7 @@ impl UsbLink {
         UsbMedia { control: self.source.clone(), link: self.link.clone(), rgb_link: self.rgb_link.clone(), hint: Hint::default(), readers: Readers::default() }
     }
 
-    /// Whether the colour camera was found (it is not used unless `SCANCRAFT_USB_COLOR` is set).
+    /// Whether the colour camera was found.
     pub fn has_rgb(&self) -> bool {
         self.rgb_link.is_some()
     }
@@ -795,9 +795,9 @@ impl MediaTransport for UsbMedia {
         self.readers.wait_idle(limit)
     }
 
-    /// Experimental (only reached with `SCANCRAFT_USB_COLOR=1`): the colour camera at MJPG
-    /// 1280x1024. Each sample goes through the Wi-Fi decoder (JPEG + u32 device time stamp); the
-    /// first samples are described in the log, since their exact shape over USB is not known.
+    /// The colour camera at MJPG 1280x1024, opened after the depth stream (alone it sends
+    /// nothing). Each sample is the Wi-Fi packet: a JPEG followed by the u32 device time stamp
+    /// (live 2026-12-04), so it goes through the Wi-Fi decoder; the first ones are logged.
     fn open_color(&self, camera: Option<Arc<ColorCamera>>, sync: Arc<crate::color_stream::ColorSync>, paused: Arc<AtomicBool>, recorder: Option<RawRecorder>) -> JoinHandle<()> {
         let Some(link) = self.rgb_link.clone() else {
             log::warn!("USB: no colour camera found on this scanner");
@@ -837,7 +837,7 @@ impl MediaTransport for UsbMedia {
                         if described < 3 {
                             described += 1;
                             let eoi = sample.windows(2).rposition(|w| w == [0xff, 0xd9]);
-                            log::info!(
+                            log::debug!(
                                 "USB colour sample {n}: {} bytes, starts {:02x?}, JPEG end at {:?}, last 8 {:02x?}",
                                 sample.len(),
                                 &sample[..sample.len().min(4)],

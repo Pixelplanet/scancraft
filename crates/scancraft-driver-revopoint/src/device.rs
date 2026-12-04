@@ -99,12 +99,11 @@ impl RevopointDevice {
         // No IMU over USB (it is off on firmware v5.3.99 anyway; Wi-Fi reads it from TCP 9999).
         let (imu_tx, _) = broadcast::channel(256);
         let mut device = Self::new(ctl, media, sn, transport, firmware, algo_version, imu_tx, None).await?;
-        // The colour camera sent no frames over USB so far: report no RGB camera, so no colour
-        // stream, Color tracking or texture is offered on this link. `SCANCRAFT_USB_COLOR` (any
-        // value) keeps the RGB camera for colour-texture experiments; Color tracking stays off in
-        // the mode table (`pop4_modes_usb`) unless experimental modes are on.
-        let try_color = std::env::var_os("SCANCRAFT_USB_COLOR").is_some() && has_rgb;
-        if !try_color {
+        // The colour camera streams over USB while a depth stream runs (the driver always opens it
+        // second; opened alone it sent nothing, 2026-12-01). Without it, or with
+        // `SCANCRAFT_USB_NO_COLOR` set, the link reports no RGB camera.
+        let use_color = has_rgb && std::env::var_os("SCANCRAFT_USB_NO_COLOR").is_none();
+        if !use_color {
             device.capabilities.has_rgb_camera = false;
             device.info.rgb_resolution = None;
         }
