@@ -1,43 +1,247 @@
-//! Closing ScanCraft for a Windows installer.
+//! Closing ScanCraft for a Windows installer, a logoff or a shutdown.
 //!
-//! Setup's "CloseApplications" (Inno Setup, through the Windows Restart Manager) asks a running
-//! GUI app to close the way Microsoft documents for the Restart Manager: `WM_QUERYENDSESSION`
-//! with `ENDSESSION_CLOSEAPP` in `lParam`, and when the app answers yes, **`WM_ENDSESSION`** with
-//! `wParam` TRUE and the same `lParam`. The app is expected to save what it must and exit on
-//! `WM_ENDSESSION`; the manager then waits for the process to end. An answer of no fails
-//! `RmShutdown` **at once** with `ERROR_FAIL_SHUTDOWN` (351), without any waiting.
-//! winit answers none of these messages (`DefWindowProc` says yes and does nothing), so this
-//! module subclasses the window procedure:
+//! **Installers.** Setup's "CloseApplications" (Inno Setup, through the Windows Restart Manager)
+//! asks a running GUI app to close the way Microsoft documents for the Restart Manager:
+//! `WM_QUERYENDSESSION` with `ENDSESSION_CLOSEAPP` in `lParam`, and when every top-level window of
+//! the process answers yes, **`WM_ENDSESSION`** with `wParam` TRUE and the same `lParam`. The app
+//! is expected to save what it must and exit on `WM_ENDSESSION`; the manager then waits for the
+//! process to end. A window that answers no, or that does not answer at all because its thread
+//! does not handle messages (Windows takes the app for hung), fails `RmShutdown` **at once** with
+//! `ERROR_FAIL_SHUTDOWN` (351).
 //!
-//! - `WM_QUERYENDSESSION`: yes when no project has unsaved changes, else no, and the app opens
-//!   its normal Save / Discard / Cancel question ([`SessionClose::take_refused`]);
+//! That second case was the cause of the failing installs (measured on Windows 2026-12-03): wgpu's
+//! OpenGL (WGL) backend keeps a hidden top-level window ("wgpu Device Class …", plus its IME
+//! window) on a thread that never handles messages (wgpu-hal 30.0.1 `src/gles/wgl.rs`). With the
+//! GL backend loaded `RmShutdown` returned 351 at once; with DX12 alone and with DX12 + Vulkan (the
+//! default now) it returned 0, `WM_ENDSESSION` came with `wParam` 1 and the app quit through its
+//! normal quit path. The window therefore never starts the GL backend on Windows unless asked
+//! (`main.rs`, `window_backends`). This module is the other half: winit answers none of these
+//! messages (`DefWindowProc` says yes and does nothing), so it subclasses the window procedure.
+//!
+//! **What the app answers** (every message is logged, one `log::info!` line each, with `lParam`,
+//! the app's state and the answer, so a run on Windows can be read from the log file):
+//!
+//! - `WM_QUERYENDSESSION` from an installer (`ENDSESSION_CLOSEAPP`): yes only when no project has
+//!   unsaved changes, no capture runs and no operation runs ([`hold`]). Otherwise no, and the app
+//!   starts its normal close flow (a running capture is stopped through the normal stop, then the
+//!   Save / Discard / Cancel question if something is unsaved), or, while an operation runs, says
+//!   so in the status line and leaves the quit to the user ([`Response`]).
+//! - `WM_QUERYENDSESSION` for a logoff, shutdown or restart (no `ENDSESSION_CLOSEAPP`): the same,
+//!   and a running scanner stream (a preview) also holds it, since the process may be ended as soon
+//!   as it says yes and a stream must never be cut off (HANDOFF §3). A no comes with
+//!   `ShutdownBlockReasonCreate` on the app window, so Windows' "apps are preventing shutdown"
+//!   screen names the reason ("Unsaved changes", "A scan is running", "Stopping the scanner", "An
+//!   operation is running"); the reason follows the app's state every frame and is removed with
+//!   `ShutdownBlockReasonDestroy` once nothing holds the session any more.
 //! - `WM_ENDSESSION` (TRUE, `ENDSESSION_CLOSEAPP`): the app quits through its normal quit path
-//!   ([`SessionClose::take_end_requested`], then `quit_without_saving`): a running capture is
-//!   stopped through the normal stop first, never by dropping the stream. If something changed
-//!   between the query and this message the app asks instead of quitting ([`end_action`]);
-//! - every one of these messages is logged (`log::info!`, one line each) with `lParam`, the
-//!   dirty state and the answer, so a run on Windows can be read from the log file.
+//!   ([`SessionClose::take_end_requested`]); a quit never confirms itself while a capture runs
+//!   (`quit_without_saving`), and if something changed since the query the live state decides
+//!   again ([`response`]).
 //!
-//! winit also creates a second, visible top-level window per event loop (zero size, layered, the
-//! "thread event target"). It is subclassed with the same procedure, so whichever window the
-//! Restart Manager talks to gives the same answer, and a `WM_CLOSE` sent to it is treated like
-//! the one for the main window instead of destroying winit's helper window.
+//! **What stays unprotected.** A forced logoff or shutdown (`EWX_FORCE`, "Shut down anyway" on
+//! Windows' screen, `ENDSESSION_CRITICAL` when the battery runs out) ends the process whatever the
+//! app answers: unsaved changes are lost and a running stream is cut off. A logoff the app agreed
+//! to (clean, idle) ends the process right after `WM_ENDSESSION` returns, without the app's
+//! `on_exit`: nothing is lost, but locks and the working folders of open bundles stay behind
+//! (the next start cleans them up: a working folder with no changed files is removed quietly). A
+//! background operation that is still running when the user quits keeps the process alive until
+//! it returns (tokio waits for blocking work when the runtime is dropped); that wait is what
+//! keeps a running save from being cut off half-way, so the session end answers no while an
+//! operation runs rather than quitting under it.
+//!
+//! winit also creates a second, visible top-level window per event loop (zero size, layered, class
+//! "Winit Thread Event Target"). It is subclassed with the same procedure. This is defensive, not
+//! the fix: whichever window the Restart Manager talks to gives the same answer, and a `WM_CLOSE`
+//! sent to it starts the app's close flow instead of destroying winit's helper window. Other
+//! windows of the thread (its IME window) are only logged and keep their own procedure.
 //!
 //! The main window still handles `WM_CLOSE` itself, so an unsaved project is never closed
 //! without the question, however the close was asked for.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// What Windows' session query and the window's close request share: whether there is unsaved
-/// work (updated every frame), whether an installer was told "not now", and the app's egui
-/// context, so a refused close can wake the event loop for the question.
+/// What the app is doing, as far as ending it is concerned (published every frame).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AppState {
+    /// A project has unsaved changes.
+    pub dirty: bool,
+    /// A capture runs (starting, running, paused or stopping).
+    pub capture: bool,
+    /// The scanner streams a preview, or one is starting.
+    pub streaming: bool,
+    /// A background operation runs (saving, Make Solid, …).
+    pub busy: bool,
+}
+
+impl AppState {
+    fn bits(self) -> u8 {
+        self.dirty as u8 | (self.capture as u8) << 1 | (self.streaming as u8) << 2 | (self.busy as u8) << 3
+    }
+
+    fn from_bits(b: u8) -> Self {
+        Self { dirty: b & 1 != 0, capture: b & 2 != 0, streaming: b & 4 != 0, busy: b & 8 != 0 }
+    }
+}
+
+impl std::fmt::Display for AppState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "dirty={} capture={} streaming={} busy={}", self.dirty, self.capture, self.streaming, self.busy)
+    }
+}
+
+/// Which kind of session end Windows asks about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EndKind {
+    /// An installer through the Restart Manager (`ENDSESSION_CLOSEAPP`).
+    CloseApp,
+    /// A logoff, shutdown or restart.
+    Session,
+}
+
+impl EndKind {
+    fn code(self) -> u8 {
+        match self {
+            EndKind::CloseApp => 1,
+            EndKind::Session => 2,
+        }
+    }
+
+    fn from_code(c: u8) -> Option<Self> {
+        match c {
+            1 => Some(EndKind::CloseApp),
+            2 => Some(EndKind::Session),
+            _ => None,
+        }
+    }
+}
+
+/// The installer's session end (`ENDSESSION_CLOSEAPP` in `lParam`).
+pub const ENDSESSION_CLOSEAPP: usize = 1;
+
+/// The kind of a `WM_QUERYENDSESSION` / `WM_ENDSESSION` from its `lParam`.
+pub fn end_kind(lparam: usize) -> EndKind {
+    if lparam & ENDSESSION_CLOSEAPP != 0 {
+        EndKind::CloseApp
+    } else {
+        EndKind::Session
+    }
+}
+
+/// Why the app holds up the end of the session (the reason Windows shows for a logoff).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hold {
+    /// A capture runs: it is stopped through the normal stop first.
+    Capture,
+    /// A project has unsaved changes: the Save / Discard / Cancel question.
+    Unsaved,
+    /// A background operation runs: the user quits when it is done.
+    Operation,
+    /// The scanner streams a preview (logoff / shutdown only): stopped by the normal quit.
+    Scanner,
+}
+
+impl Hold {
+    /// The short reason for Windows' shutdown screen.
+    pub fn reason(self) -> &'static str {
+        match self {
+            Hold::Capture => "A scan is running",
+            Hold::Unsaved => "Unsaved changes",
+            Hold::Operation => "An operation is running",
+            Hold::Scanner => "Stopping the scanner",
+        }
+    }
+
+    /// Whether the app starts its normal close flow for this hold (an operation: the user
+    /// decides when to quit).
+    pub fn starts_close(self) -> bool {
+        self != Hold::Operation
+    }
+}
+
+/// What holds up a session end of `kind` in `state` (`None`: the app may end now). A capture
+/// comes first (it must be stopped before anything else), then unsaved changes, then a running
+/// operation; a preview stream holds only a logoff or shutdown (an installer waits for the normal
+/// quit, which stops it).
+pub fn hold(kind: EndKind, state: AppState) -> Option<Hold> {
+    if state.capture {
+        Some(Hold::Capture)
+    } else if state.dirty {
+        Some(Hold::Unsaved)
+    } else if state.busy {
+        Some(Hold::Operation)
+    } else if state.streaming && kind == EndKind::Session {
+        Some(Hold::Scanner)
+    } else {
+        None
+    }
+}
+
+/// The answer to `WM_QUERYENDSESSION`: yes only when nothing holds the session end (what
+/// `SessionClose::on_query_end_session` answers; the tests' short form).
+#[cfg(test)]
+pub fn query_answer(lparam: usize, state: AppState) -> bool {
+    hold(end_kind(lparam), state).is_none()
+}
+
+/// Whether `WM_ENDSESSION` tells the app to quit now: `wParam` TRUE (the session does end; FALSE
+/// says it was cancelled and the app carries on) with `ENDSESSION_CLOSEAPP`. A logoff or shutdown
+/// that goes ahead ends the process right after the message returns: there is no quit to start.
+pub fn end_requests_quit(wparam: usize, lparam: usize) -> bool {
+    wparam != 0 && lparam & ENDSESSION_CLOSEAPP != 0
+}
+
+/// What the main loop does about a session end, from the live state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Response {
+    /// Nothing holds it and the session ends (`WM_ENDSESSION`): quit through the normal path.
+    Quit,
+    /// The normal close flow: stop a running capture first, then ask Save / Discard / Cancel if
+    /// something is unsaved, then close.
+    CloseFlow,
+    /// An operation runs: say so in the status line; the user quits when it is done (quitting
+    /// under it could cut a save off half-way).
+    TellOperationRuns,
+}
+
+/// The response to a refused query (`ended` false) or to `WM_ENDSESSION` (`ended` true), from the
+/// hold of the live state. A refused query whose hold is gone by now still closes (Windows or the
+/// installer asked for it), through the close flow, which checks again.
+pub fn response(hold: Option<Hold>, ended: bool) -> Response {
+    match hold {
+        None if ended => Response::Quit,
+        None => Response::CloseFlow,
+        Some(Hold::Operation) => Response::TellOperationRuns,
+        Some(_) => Response::CloseFlow,
+    }
+}
+
+/// A change of the shutdown block reason: `Some(new)` (`None` inside: remove it) or nothing.
+pub fn block_change(current: Option<Hold>, wanted: Option<Hold>) -> Option<Option<Hold>> {
+    match current {
+        // Only a refused logoff sets a reason; it then follows the state until nothing holds.
+        None => None,
+        Some(c) if wanted == Some(c) => None,
+        Some(_) => Some(wanted),
+    }
+}
+
+/// What Windows' session messages and the app's main loop share: the app's state (updated every
+/// frame), the requests the window procedure leaves for the main loop, the shutdown block reason
+/// that is set, the app window, and the egui context, so a request can wake the event loop.
 #[derive(Default)]
 pub struct SessionClose {
-    dirty: AtomicBool,
-    refused: AtomicBool,
+    state: AtomicU8,
+    /// A refused query's kind (`EndKind::code`), 0 for none.
+    refused: AtomicU8,
     /// `WM_ENDSESSION` (TRUE, `ENDSESSION_CLOSEAPP`) arrived: the app is to quit now.
     end_requested: AtomicBool,
+    /// `WM_CLOSE` on winit's helper window: the app's close flow.
+    close_asked: AtomicBool,
+    /// The shutdown block reason set on the app window (a refused logoff).
+    blocked: Mutex<Option<Hold>>,
+    /// The app window (`HWND`), 0 before `install`.
+    window: AtomicIsize,
     ctx: Mutex<Option<egui::Context>>,
 }
 
@@ -46,35 +250,48 @@ impl SessionClose {
         Arc::new(Self::default())
     }
 
-    /// The app's egui context: a refused close request arrives on the UI thread between frames
-    /// (the window procedure returns "no" without passing the message to winit), so nothing else
-    /// would repaint the window and show the Save / Discard / Cancel question.
+    /// The app's egui context: a request arrives on the UI thread between frames (the window
+    /// procedure answers without passing the message to winit), so nothing else would repaint
+    /// the window and run the close flow.
     pub fn attach(&self, ctx: egui::Context) {
         *self.ctx.lock().unwrap_or_else(|e| e.into_inner()) = Some(ctx);
     }
 
-    /// Records whether any open project has unsaved changes (read by the window procedure when
-    /// an installer asks to close).
-    pub fn set_dirty(&self, dirty: bool) {
-        self.dirty.store(dirty, Ordering::SeqCst);
+    /// The app's state, once a frame (on the UI thread). A shutdown block reason that is set
+    /// follows it, and goes once nothing holds the session; the change is returned as (before,
+    /// after), so the main loop can start the close flow when an operation that held a logoff is
+    /// done and a stream is left to stop.
+    pub fn publish(&self, state: AppState) -> Option<(Hold, Option<Hold>)> {
+        self.state.store(state.bits(), Ordering::SeqCst);
+        let mut blocked = self.blocked.lock().unwrap_or_else(|e| e.into_inner());
+        let before = (*blocked)?;
+        let wanted = block_change(Some(before), hold(EndKind::Session, state))?;
+        *blocked = wanted;
+        let ok = self.set_block_reason(wanted);
+        match wanted {
+            Some(h) => log::info!("session end: block reason now \"{}\" ({state}, taken: {ok})", h.reason()),
+            None => log::info!("session end: nothing holds it any more, block reason removed ({state}, removed: {ok})"),
+        }
+        Some((before, wanted))
     }
 
-    /// Tells an installer "not now" and wakes the event loop so the app asks its normal question.
-    #[cfg_attr(not(any(windows, test)), allow(dead_code))] // the window procedure (Windows) and the test
-    fn refuse(&self) {
-        self.refused.store(true, Ordering::SeqCst);
-        self.wake();
+    fn state(&self) -> AppState {
+        AppState::from_bits(self.state.load(Ordering::SeqCst))
     }
 
-    /// A close request was refused because of unsaved changes: the app asks its normal question.
-    pub fn take_refused(&self) -> bool {
-        self.refused.swap(false, Ordering::SeqCst)
+    /// A refused query (its kind), taken once: the main loop responds ([`response`]).
+    pub fn take_refused(&self) -> Option<EndKind> {
+        EndKind::from_code(self.refused.swap(0, Ordering::SeqCst))
     }
 
-    /// The Restart Manager told the app to end (`WM_ENDSESSION`): the app takes its normal quit
-    /// path ([`end_action`] says which).
+    /// The Restart Manager told the app to end (`WM_ENDSESSION`): the main loop responds.
     pub fn take_end_requested(&self) -> bool {
         self.end_requested.swap(false, Ordering::SeqCst)
+    }
+
+    /// A `WM_CLOSE` on winit's helper window: the main loop runs the close flow.
+    pub fn take_close_asked(&self) -> bool {
+        self.close_asked.swap(false, Ordering::SeqCst)
     }
 
     fn wake(&self) {
@@ -83,27 +300,61 @@ impl SessionClose {
         }
     }
 
-    /// `WM_QUERYENDSESSION`: the answer for the window procedure (`None`: not a request to close
-    /// the app, leave it to the default), logged with what it was based on. A no also asks the
-    /// app to show its question.
-    #[cfg_attr(not(any(windows, test)), allow(dead_code))] // the window procedure (Windows) and the tests
-    fn on_query_end_session(&self, window: isize, lparam: usize) -> Option<bool> {
-        let dirty = self.dirty.load(Ordering::SeqCst);
-        let answer = query_answer(lparam, dirty);
-        log::info!("WM_QUERYENDSESSION window={window:#x} lParam={lparam:#x} dirty={dirty} answer={}", answer_text(answer));
-        if answer == Some(false) {
-            self.refuse();
+    /// Sets (`Some`) or removes the shutdown block reason on the app window. True when Windows
+    /// took it (always false off Windows and before `install`).
+    fn set_block_reason(&self, hold: Option<Hold>) -> bool {
+        let window = self.window.load(Ordering::SeqCst);
+        #[cfg(windows)]
+        {
+            if window != 0 {
+                return win32::set_block_reason(window, hold.map(Hold::reason));
+            }
         }
-        answer
+        let _ = (window, hold);
+        false
+    }
+
+    /// `WM_QUERYENDSESSION`: the answer for the window procedure, logged with what it was based
+    /// on. A no to a logoff sets the shutdown block reason; every no asks the main loop to respond.
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))] // the window procedure (Windows) and the tests
+    fn on_query_end_session(&self, window: isize, lparam: usize) -> bool {
+        let state = self.state();
+        let kind = end_kind(lparam);
+        let held = hold(kind, state);
+        let answer = match held {
+            None => "yes (nothing holds it)".to_string(),
+            Some(h) => format!("no ({})", h.reason()),
+        };
+        log::info!("WM_QUERYENDSESSION window={window:#x} lParam={lparam:#x} kind={kind:?} {state} answer={answer}");
+        if let Some(h) = held {
+            if kind == EndKind::Session {
+                let mut blocked = self.blocked.lock().unwrap_or_else(|e| e.into_inner());
+                if *blocked != Some(h) {
+                    *blocked = Some(h);
+                    let ok = self.set_block_reason(Some(h));
+                    log::info!("session end: block reason \"{}\" set (taken: {ok})", h.reason());
+                }
+            }
+            self.refused.store(kind.code(), Ordering::SeqCst);
+            self.wake();
+        }
+        held.is_none()
     }
 
     /// `WM_ENDSESSION`: whether the app is to quit now, logged. The quit itself is the main
     /// loop's ([`Self::take_end_requested`]), which has the live state.
     #[cfg_attr(not(any(windows, test)), allow(dead_code))] // the window procedure (Windows) and the tests
     fn on_end_session(&self, window: isize, wparam: usize, lparam: usize) -> bool {
-        let dirty = self.dirty.load(Ordering::SeqCst);
+        let state = self.state();
         let quit = end_requests_quit(wparam, lparam);
-        log::info!("WM_ENDSESSION window={window:#x} wParam={wparam:#x} lParam={lparam:#x} dirty={dirty} action={}", if quit { "quit through the normal quit path" } else { "none" });
+        let action = if quit {
+            "quit through the normal quit path"
+        } else if wparam == 0 {
+            "none (the session end was cancelled; the app carries on)"
+        } else {
+            "none (Windows ends the session; the process ends when this returns)"
+        };
+        log::info!("WM_ENDSESSION window={window:#x} wParam={wparam:#x} lParam={lparam:#x} kind={:?} {state} action={action}", end_kind(lparam));
         if quit {
             self.end_requested.store(true, Ordering::SeqCst);
             self.wake();
@@ -111,65 +362,12 @@ impl SessionClose {
         quit
     }
 
-    /// `WM_CLOSE` on one of winit's helper windows: the app is asked to close like for its main
-    /// window (a close request is routed by the main loop; here the dirty state decides).
+    /// `WM_CLOSE` on winit's helper window: the app's normal close flow, like for its window.
     #[cfg_attr(not(any(windows, test)), allow(dead_code))] // the window procedure (Windows) and the tests
     fn on_helper_close(&self, window: isize) {
-        let dirty = self.dirty.load(Ordering::SeqCst);
-        log::info!("WM_CLOSE on a helper window {window:#x} dirty={dirty}: handled as a close of the app");
-        if dirty {
-            self.refuse();
-        } else {
-            self.end_requested.store(true, Ordering::SeqCst);
-            self.wake();
-        }
-    }
-}
-
-/// The installer's session end (`ENDSESSION_CLOSEAPP` in `lParam`).
-#[cfg_attr(not(any(windows, test)), allow(dead_code))]
-pub const ENDSESSION_CLOSEAPP: usize = 1;
-
-/// What the app does when the Restart Manager's `WM_ENDSESSION` says to end.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EndAction {
-    /// Nothing is unsaved: quit through the normal path (a running capture stopped first).
-    Quit,
-    /// Something changed since the query said yes: the normal Save / Discard / Cancel question
-    /// instead, never a quit that loses work (the manager then reports the app as still
-    /// running).
-    AskToSave,
-}
-
-/// The answer to `WM_QUERYENDSESSION`: `None` when it is not a request to close the app
-/// (`ENDSESSION_CLOSEAPP` not set: a logoff or shutdown stays with the system's default),
-/// otherwise yes only when closing now loses nothing. With unsaved changes the answer is no, so
-/// the Restart Manager fails at once and the app asks the normal Save / Discard / Cancel
-/// question instead.
-pub fn query_answer(lparam: usize, dirty: bool) -> Option<bool> {
-    (lparam & ENDSESSION_CLOSEAPP != 0).then_some(!dirty)
-}
-
-/// Whether `WM_ENDSESSION` says the app is to end now: `wParam` TRUE (the session does end; FALSE
-/// says an earlier "yes" was overruled and the app carries on) with `ENDSESSION_CLOSEAPP`.
-pub fn end_requests_quit(wparam: usize, lparam: usize) -> bool {
-    wparam != 0 && lparam & ENDSESSION_CLOSEAPP != 0
-}
-
-/// What the main loop does with an end request, from the live dirty state.
-pub fn end_action(dirty: bool) -> EndAction {
-    if dirty {
-        EndAction::AskToSave
-    } else {
-        EndAction::Quit
-    }
-}
-
-fn answer_text(answer: Option<bool>) -> &'static str {
-    match answer {
-        Some(true) => "yes (nothing unsaved)",
-        Some(false) => "no (unsaved changes)",
-        None => "default (not a close-application request)",
+        log::info!("WM_CLOSE on winit's helper window {window:#x} ({}): handled as a close of the app", self.state());
+        self.close_asked.store(true, Ordering::SeqCst);
+        self.wake();
     }
 }
 
@@ -182,7 +380,8 @@ pub fn install(cc: &eframe::CreationContext<'_>, state: Arc<SessionClose>) {
         use raw_window_handle::{HasWindowHandle, RawWindowHandle};
         let Ok(handle) = cc.window_handle() else { return };
         let RawWindowHandle::Win32(win32) = handle.as_raw() else { return };
-        win32_install(win32.hwnd.get() as _, state);
+        state.window.store(win32.hwnd.get(), Ordering::SeqCst);
+        win32::win32_install(win32.hwnd.get() as _, state);
     }
     #[cfg(not(windows))]
     {
@@ -190,11 +389,23 @@ pub fn install(cc: &eframe::CreationContext<'_>, state: Arc<SessionClose>) {
     }
 }
 
+/// winit's per-thread helper window ("thread event target", winit 0.30), the only other window
+/// subclassed.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+const WINIT_HELPER_CLASS: &str = "Winit Thread Event Target";
+
+/// Whether a window of the UI thread with this class is winit's helper window.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn is_winit_helper(class: &str) -> bool {
+    class == WINIT_HELPER_CLASS
+}
+
 #[cfg(windows)]
 mod win32 {
     use super::*;
     use std::sync::Mutex;
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::System::Shutdown::{ShutdownBlockReasonCreate, ShutdownBlockReasonDestroy};
     use windows_sys::Win32::System::Threading::GetCurrentThreadId;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CallWindowProcW, DefWindowProcW, EnumThreadWindows, GWLP_WNDPROC, GetClassNameW, SetWindowLongPtrW, WM_CLOSE, WM_ENDSESSION, WM_QUERYENDSESSION,
@@ -202,14 +413,14 @@ mod win32 {
     };
 
     /// One subclassed window: its handle, the procedure it had before, and whether it is the
-    /// app's own window (else one of winit's helper windows).
+    /// app's own window (else winit's helper window).
     struct Subclass {
         hwnd: isize,
         previous: WNDPROC,
         main: bool,
     }
 
-    /// The subclassed windows (a GUI app has one window and winit's helper) and the shared state.
+    /// The subclassed windows (the app window and winit's helper) and the shared state.
     static SUBCLASSES: Mutex<Vec<Subclass>> = Mutex::new(Vec::new());
     static STATE: Mutex<Option<Arc<SessionClose>>> = Mutex::new(None);
 
@@ -220,9 +431,9 @@ mod win32 {
         Forward(WNDPROC),
     }
 
-    /// Answers the Restart Manager's messages and forwards everything else, `WM_CLOSE` of the
-    /// main window included, to winit. No lock is held while a previous procedure runs: it may
-    /// send messages that come back here.
+    /// Answers the session messages and forwards everything else, `WM_CLOSE` of the main window
+    /// included, to winit. No lock is held while a previous procedure runs: it may send messages
+    /// that come back here.
     unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         let verdict = {
             let table = SUBCLASSES.lock().unwrap_or_else(|e| e.into_inner());
@@ -231,11 +442,9 @@ mod win32 {
                 (Some(sub), Some(state)) => {
                     let id = hwnd as isize;
                     match msg {
-                        WM_QUERYENDSESSION => match state.on_query_end_session(id, lparam as usize) {
-                            Some(yes) => Verdict::Answer(yes as LRESULT),
-                            None => Verdict::Forward(sub.previous),
-                        },
-                        // Handled (result 0) for a request to end; anything else is the default's.
+                        WM_QUERYENDSESSION => Verdict::Answer(state.on_query_end_session(id, lparam as usize) as LRESULT),
+                        // Handled (result 0) for a request to quit; anything else is logged and
+                        // left to the default.
                         WM_ENDSESSION if state.on_end_session(id, wparam as usize, lparam as usize) => Verdict::Answer(0),
                         // winit's helper window would be destroyed by this; the app is asked to close.
                         WM_CLOSE if !sub.main => {
@@ -256,8 +465,15 @@ mod win32 {
         }
     }
 
+    fn class_name(hwnd: HWND) -> String {
+        let mut class = [0u16; 128];
+        // SAFETY: the buffer is as long as the length passed.
+        let n = unsafe { GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32) }.max(0) as usize;
+        String::from_utf16_lossy(&class[..n])
+    }
+
     /// Puts `window_proc` in front of `hwnd`'s procedure.
-    fn subclass(hwnd: HWND, main: bool) {
+    fn subclass(hwnd: HWND, main: bool, class: &str) {
         let mut table = SUBCLASSES.lock().unwrap_or_else(|e| e.into_inner());
         if table.iter().any(|s| s.hwnd == hwnd as isize) {
             return;
@@ -266,84 +482,205 @@ mod win32 {
         let previous = unsafe { SetWindowLongPtrW(hwnd, GWLP_WNDPROC, window_proc as *const () as usize as isize) };
         // The previous procedure is a plain function pointer (0 when the call failed).
         let previous: WNDPROC = unsafe { std::mem::transmute::<isize, WNDPROC>(previous) };
-        let mut class = [0u16; 128];
-        let n = unsafe { GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32) }.max(0) as usize;
-        log::info!("session close: window {:#x} class {:?} {}", hwnd as isize, String::from_utf16_lossy(&class[..n]), if main { "(the app window)" } else { "(helper window)" });
+        log::info!("session close: window {:#x} class {class:?} subclassed {}", hwnd as isize, if main { "(the app window)" } else { "(winit's helper window)" });
         table.push(Subclass { hwnd: hwnd as isize, previous, main });
     }
 
+    /// The other top-level windows of the UI thread: winit's helper is subclassed, the rest
+    /// (the IME window) only logged.
     unsafe extern "system" fn enum_helper(hwnd: HWND, _: LPARAM) -> i32 {
-        subclass(hwnd, false);
+        let class = class_name(hwnd);
+        let known = SUBCLASSES.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|s| s.hwnd == hwnd as isize);
+        if is_winit_helper(&class) {
+            subclass(hwnd, false, &class);
+        } else if !known {
+            log::info!("session close: window {:#x} class {class:?} of the UI thread left alone", hwnd as isize);
+        }
         1
     }
 
     pub(super) fn win32_install(hwnd: HWND, state: Arc<SessionClose>) {
         *STATE.lock().unwrap_or_else(|e| e.into_inner()) = Some(state);
-        subclass(hwnd, true);
+        subclass(hwnd, true, &class_name(hwnd));
         // winit's other top-level window of this thread (the thread event target).
-        // SAFETY: the callback only subclasses; it runs on this thread, before this call returns.
+        // SAFETY: the callback only subclasses or logs; it runs on this thread, before this call
+        // returns.
         unsafe { EnumThreadWindows(GetCurrentThreadId(), Some(enum_helper), 0) };
     }
-}
 
-#[cfg(windows)]
-use win32::win32_install;
+    /// Sets or removes the shutdown block reason of `hwnd` (a window of this thread: Windows
+    /// refuses the call from another thread). True when Windows took it.
+    pub(super) fn set_block_reason(hwnd: isize, reason: Option<&str>) -> bool {
+        // SAFETY: `hwnd` is the app window, created on this (the UI) thread; the reason is a
+        // NUL-terminated UTF-16 string that lives for the call.
+        unsafe {
+            match reason {
+                Some(text) => {
+                    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+                    ShutdownBlockReasonCreate(hwnd as HWND, wide.as_ptr()) != 0
+                }
+                None => ShutdownBlockReasonDestroy(hwnd as HWND) != 0,
+            }
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    const LOGOFF: usize = 0x8000_0000;
+    const CRITICAL: usize = 0x4000_0000;
+
+    fn st(dirty: bool, capture: bool, streaming: bool, busy: bool) -> AppState {
+        AppState { dirty, capture, streaming, busy }
+    }
+
     #[test]
-    fn an_installer_may_close_only_a_project_with_nothing_unsaved() {
-        assert_eq!(query_answer(ENDSESSION_CLOSEAPP, false), Some(true), "a clean project closes for the installer");
-        assert_eq!(query_answer(ENDSESSION_CLOSEAPP, true), Some(false), "unsaved work is never closed without the question");
-        // Not a close-application request (a logoff or shutdown): left to the system's default.
-        assert_eq!(query_answer(0, false), None);
-        assert_eq!(query_answer(0x8000_0000, true), None, "ENDSESSION_LOGOFF alone");
+    fn an_installer_may_close_only_an_app_with_nothing_unsaved_no_capture_and_no_operation() {
+        let clean = AppState::default();
+        assert!(query_answer(ENDSESSION_CLOSEAPP, clean), "a clean, idle app closes for the installer");
+        assert!(!query_answer(ENDSESSION_CLOSEAPP, st(true, false, false, false)), "unsaved work is never closed without the question");
+        // A capture is not clean, also when the project counts as saved (Continue on a saved
+        // project changes nothing until the capture ends).
+        assert!(!query_answer(ENDSESSION_CLOSEAPP, st(false, true, false, false)));
+        assert!(!query_answer(ENDSESSION_CLOSEAPP, st(false, false, false, true)), "a running operation (a save) is never cut off");
+        // A preview: the installer waits for the normal quit, which stops it.
+        assert!(query_answer(ENDSESSION_CLOSEAPP, st(false, false, true, false)));
         // Other flags next to ENDSESSION_CLOSEAPP do not change the answer.
-        assert_eq!(query_answer(ENDSESSION_CLOSEAPP | 0x4000_0000, false), Some(true));
+        assert!(query_answer(ENDSESSION_CLOSEAPP | CRITICAL, clean));
+    }
+
+    #[test]
+    fn a_logoff_or_shutdown_is_held_by_unsaved_work_a_capture_an_operation_and_a_stream() {
+        let clean = AppState::default();
+        assert!(query_answer(0, clean), "a clean, idle app lets Windows log off");
+        assert!(query_answer(LOGOFF, clean));
+        assert_eq!(hold(EndKind::Session, st(true, false, false, false)), Some(Hold::Unsaved));
+        assert_eq!(hold(EndKind::Session, st(false, true, true, false)), Some(Hold::Capture));
+        assert_eq!(hold(EndKind::Session, st(false, false, false, true)), Some(Hold::Operation));
+        // A logoff ends the process as soon as the app says yes: a stream must be stopped first.
+        assert_eq!(hold(EndKind::Session, st(false, false, true, false)), Some(Hold::Scanner));
+        assert!(!query_answer(LOGOFF, st(false, false, true, false)));
+        // A capture comes first, then unsaved changes, then an operation.
+        assert_eq!(hold(EndKind::Session, st(true, true, true, true)), Some(Hold::Capture));
+        assert_eq!(hold(EndKind::Session, st(true, false, true, true)), Some(Hold::Unsaved));
+        assert_eq!(hold(EndKind::Session, st(false, false, true, true)), Some(Hold::Operation));
+        assert_eq!(end_kind(LOGOFF), EndKind::Session);
+        assert_eq!(end_kind(ENDSESSION_CLOSEAPP | LOGOFF), EndKind::CloseApp);
+    }
+
+    #[test]
+    fn the_reasons_are_short_and_say_what_holds_the_session() {
+        assert_eq!(Hold::Unsaved.reason(), "Unsaved changes");
+        assert_eq!(Hold::Capture.reason(), "A scan is running");
+        assert_eq!(Hold::Scanner.reason(), "Stopping the scanner");
+        for h in [Hold::Capture, Hold::Unsaved, Hold::Operation, Hold::Scanner] {
+            assert!(h.reason().len() <= 32, "{}", h.reason());
+        }
+        assert!(!Hold::Operation.starts_close(), "the user decides when to quit after an operation");
+        assert!(Hold::Capture.starts_close() && Hold::Unsaved.starts_close() && Hold::Scanner.starts_close());
+    }
+
+    #[test]
+    fn the_main_loop_quits_only_when_nothing_holds_and_otherwise_runs_the_close_flow() {
+        assert_eq!(response(None, true), Response::Quit);
+        assert_eq!(response(Some(Hold::Capture), true), Response::CloseFlow, "a capture that started since the query is stopped first");
+        assert_eq!(response(Some(Hold::Unsaved), true), Response::CloseFlow, "changes since the query: the question, never a quit");
+        assert_eq!(response(Some(Hold::Operation), true), Response::TellOperationRuns);
+        // A refused query: the close flow (stop, ask), or a word about the operation.
+        assert_eq!(response(Some(Hold::Capture), false), Response::CloseFlow);
+        assert_eq!(response(Some(Hold::Unsaved), false), Response::CloseFlow);
+        assert_eq!(response(Some(Hold::Scanner), false), Response::CloseFlow);
+        assert_eq!(response(Some(Hold::Operation), false), Response::TellOperationRuns);
+        assert_eq!(response(None, false), Response::CloseFlow, "a hold gone by now still closes, through the checks");
     }
 
     #[test]
     fn the_end_of_the_session_quits_only_when_it_is_going_ahead_for_a_close_request() {
-        // The Restart Manager's WM_ENDSESSION: wParam TRUE, ENDSESSION_CLOSEAPP.
         assert!(end_requests_quit(1, ENDSESSION_CLOSEAPP));
         // wParam FALSE: the session end was cancelled, the app carries on.
         assert!(!end_requests_quit(0, ENDSESSION_CLOSEAPP));
-        // A logoff / shutdown (no CLOSEAPP) is the system's business, not the installer's.
+        // A logoff / shutdown going ahead ends the process when the message returns.
         assert!(!end_requests_quit(1, 0));
-        assert!(!end_requests_quit(1, 0x8000_0000));
-        // At the end the live state decides: never a quit that loses work.
-        assert_eq!(end_action(false), EndAction::Quit);
-        assert_eq!(end_action(true), EndAction::AskToSave);
+        assert!(!end_requests_quit(1, LOGOFF));
+    }
+
+    #[test]
+    fn the_block_reason_follows_the_state_and_goes_when_nothing_holds() {
+        // Nothing set: nothing changes (only a refused logoff sets a reason).
+        assert_eq!(block_change(None, Some(Hold::Unsaved)), None);
+        assert_eq!(block_change(Some(Hold::Capture), Some(Hold::Capture)), None);
+        // The capture stopped and left unsaved changes: the reason says so.
+        assert_eq!(block_change(Some(Hold::Capture), Some(Hold::Unsaved)), Some(Some(Hold::Unsaved)));
+        // Saved: removed.
+        assert_eq!(block_change(Some(Hold::Unsaved), None), Some(None));
     }
 
     #[test]
     fn the_window_procedure_logic_answers_queries_and_ends_the_app_on_wm_endsession() {
         let state = SessionClose::new();
         // Clean: yes to the query, and WM_ENDSESSION asks the app to quit (once).
-        assert_eq!(state.on_query_end_session(0x10, ENDSESSION_CLOSEAPP), Some(true));
-        assert!(!state.take_refused() && !state.take_end_requested(), "a yes asks for nothing yet");
+        assert!(state.on_query_end_session(0x10, ENDSESSION_CLOSEAPP));
+        assert!(state.take_refused().is_none() && !state.take_end_requested(), "a yes asks for nothing yet");
         assert!(state.on_end_session(0x10, 1, ENDSESSION_CLOSEAPP));
         assert!(state.take_end_requested());
         assert!(!state.take_end_requested(), "the quit is started once");
         // A cancelled end does nothing.
         assert!(!state.on_end_session(0x10, 0, ENDSESSION_CLOSEAPP));
         assert!(!state.take_end_requested());
-        // Dirty: no to the query, and the app is asked to show its question.
-        state.set_dirty(true);
-        assert_eq!(state.on_query_end_session(0x10, ENDSESSION_CLOSEAPP), Some(false));
-        assert!(state.take_refused());
-        // A logoff query is not answered here.
-        assert_eq!(state.on_query_end_session(0x10, 0), None);
-        assert!(!state.take_refused());
-        // A close sent to winit's helper window is a close of the app: a quit when clean, the
-        // question when not.
+        // A capture of a project that counts as saved: no, and the main loop responds.
+        state.publish(st(false, true, false, false));
+        assert!(!state.on_query_end_session(0x10, ENDSESSION_CLOSEAPP));
+        assert_eq!(state.take_refused(), Some(EndKind::CloseApp));
+        assert_eq!(*state.blocked.lock().unwrap(), None, "an installer gets no block reason");
+        // Dirty: no.
+        state.publish(st(true, false, false, false));
+        assert!(!state.on_query_end_session(0x10, ENDSESSION_CLOSEAPP));
+        assert_eq!(state.take_refused(), Some(EndKind::CloseApp));
+        assert_eq!(state.take_refused(), None, "the response is started once");
+        // A logoff with unsaved work: no, with a block reason that follows the state.
+        assert!(!state.on_query_end_session(0x10, LOGOFF));
+        assert_eq!(state.take_refused(), Some(EndKind::Session));
+        assert_eq!(*state.blocked.lock().unwrap(), Some(Hold::Unsaved));
+        assert_eq!(state.publish(st(true, false, false, false)), None, "unchanged");
+        assert_eq!(state.publish(AppState::default()), Some((Hold::Unsaved, None)), "saved: the reason goes");
+        assert_eq!(*state.blocked.lock().unwrap(), None);
+        assert_eq!(state.publish(st(true, false, false, false)), None, "gone for good until the next refused logoff");
+        // A logoff of a clean app: yes, the process ends after WM_ENDSESSION; no quit request.
+        state.publish(AppState::default());
+        assert!(state.on_query_end_session(0x10, LOGOFF));
+        assert!(!state.on_end_session(0x10, 1, LOGOFF));
+        assert!(state.take_refused().is_none() && !state.take_end_requested());
+        // A close sent to winit's helper window runs the app's close flow.
         state.on_helper_close(0x20);
-        assert!(state.take_refused() && !state.take_end_requested());
-        state.set_dirty(false);
-        state.on_helper_close(0x20);
-        assert!(state.take_end_requested() && !state.take_refused());
+        assert!(state.take_close_asked());
+        assert!(!state.take_close_asked());
+    }
+
+    #[test]
+    fn an_operation_that_held_a_logoff_hands_over_to_the_stream_it_leaves() {
+        let state = SessionClose::new();
+        state.publish(st(false, false, true, true));
+        assert!(!state.on_query_end_session(0x10, 0));
+        assert_eq!(*state.blocked.lock().unwrap(), Some(Hold::Operation));
+        // The operation ended; the preview still streams: the reason changes, and the main loop
+        // sees an operation hand over to a hold that starts the close flow.
+        assert_eq!(state.publish(st(false, false, true, false)), Some((Hold::Operation, Some(Hold::Scanner))));
+    }
+
+    #[test]
+    fn only_winits_helper_window_is_subclassed_next_to_the_app_window() {
+        assert!(is_winit_helper("Winit Thread Event Target"));
+        assert!(!is_winit_helper("IME"), "the thread's IME window keeps its own procedure");
+        assert!(!is_winit_helper("Window Class"));
+    }
+
+    #[test]
+    fn the_state_survives_the_trip_through_the_atomic() {
+        for b in 0..16u8 {
+            assert_eq!(AppState::from_bits(b).bits(), b);
+        }
     }
 
     #[test]
@@ -363,19 +700,10 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_close_request_is_taken_once() {
-        let state = SessionClose::new();
-        assert!(!state.take_refused());
-        state.refused.store(true, Ordering::SeqCst);
-        assert!(state.take_refused());
-        assert!(!state.take_refused(), "the question is asked once");
-    }
-
-    #[test]
-    fn a_refused_close_request_wakes_the_event_loop_for_its_question() {
+    fn a_refused_query_wakes_the_event_loop_for_its_close_flow() {
         // The window procedure answers "no" and returns without passing the message to winit,
-        // so without a repaint request the Save / Discard / Cancel question would only appear on
-        // the next mouse or keyboard event.
+        // so without a repaint request the close flow would only start on the next mouse or
+        // keyboard event.
         let ctx = egui::Context::default();
         let wakes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let count = wakes.clone();
@@ -384,8 +712,9 @@ mod tests {
         });
         let state = SessionClose::new();
         state.attach(ctx.clone());
-        state.refuse();
-        assert!(state.take_refused());
-        assert!(wakes.load(Ordering::SeqCst) > 0, "the question is asked now, not at the next click");
+        state.publish(st(true, false, false, false));
+        assert!(!state.on_query_end_session(1, ENDSESSION_CLOSEAPP));
+        assert_eq!(state.take_refused(), Some(EndKind::CloseApp));
+        assert!(wakes.load(Ordering::SeqCst) > 0, "the close flow starts now, not at the next click");
     }
 }

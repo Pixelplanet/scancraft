@@ -99,10 +99,74 @@ mod console {
 /// The wgpu backends the window may use. Windows: no OpenGL. wgpu's GL (WGL) backend keeps a hidden
 /// top-level window ("wgpu Device Class ...") on a thread that never handles messages, so Windows
 /// takes the app for hung and the Restart Manager (Setup's "close applications", Windows Update)
-/// refuses to close it at once with ERROR_FAIL_SHUTDOWN (351, measured 2026-12-03; DX12 only:
-/// closed). DX12 and Vulkan cover the GPUs the app supports. `WGPU_BACKEND` still decides when set.
+/// refuses to close it at once with ERROR_FAIL_SHUTDOWN (351). Measured 2026-12-03 on an AMD PC:
+/// with GL loaded 351 at once; with DX12 alone and with DX12 + Vulkan (this default) the manager
+/// closed the app. DX12 and Vulkan cover the GPUs the app supports; a PC with neither gets GL
+/// after all ([`backends_after_probe`]). `WGPU_BACKEND` still decides when set.
 fn window_backends(from_env: Option<wgpu::Backends>) -> wgpu::Backends {
     from_env.unwrap_or(if cfg!(windows) { wgpu::Backends::PRIMARY } else { wgpu::Backends::PRIMARY | wgpu::Backends::GL })
+}
+
+/// The backends after looking for adapters: GL as well when the chosen ones offer none (an app
+/// that draws is worth more than one an installer can close; eframe cannot try again after a
+/// failed start, since winit makes one event loop per process).
+fn backends_after_probe(backends: wgpu::Backends, adapters_found: usize) -> wgpu::Backends {
+    if adapters_found == 0 && !backends.contains(wgpu::Backends::GL) {
+        backends | wgpu::Backends::GL
+    } else {
+        backends
+    }
+}
+
+/// The backends the window starts with. On Windows without `WGPU_BACKEND`, the adapters DX12 and
+/// Vulkan offer are looked at first (and logged); with none, GL is added and a warning logged.
+fn startup_backends(rt: &Runtime) -> wgpu::Backends {
+    let from_env = wgpu::Backends::from_env();
+    let backends = window_backends(from_env);
+    if !cfg!(windows) || from_env.is_some() {
+        return backends;
+    }
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
+    desc.backends = backends;
+    let adapters = rt.block_on(wgpu::Instance::new(desc).enumerate_adapters(backends));
+    for a in &adapters {
+        let info = a.get_info();
+        log::info!("graphics: adapter {} ({:?}) on {:?}", info.name, info.device_type, info.backend);
+    }
+    if !adapters.is_empty() && adapters.iter().all(|a| a.get_info().device_type == wgpu::DeviceType::Cpu) {
+        log::warn!("graphics: DX12 and Vulkan offer only a software adapter; the views will be slow");
+    }
+    let chosen = backends_after_probe(backends, adapters.len());
+    if chosen != backends {
+        log::warn!("graphics: neither DX12 nor Vulkan offers an adapter, so OpenGL is used as well; installers and Windows Update then cannot close ScanCraft (its hidden window does not answer them): quit it before installing");
+    }
+    chosen
+}
+
+/// The window's options: size, icon, depth buffer, and a wgpu setup that creates its instance with
+/// exactly `backends` (set here, not left to eframe's default, which includes GL).
+fn native_options(backends: wgpu::Backends) -> eframe::NativeOptions {
+    let mut viewport = egui::ViewportBuilder::default().with_title(ui_shell::window_title()).with_inner_size([1440.0, 900.0]).with_min_inner_size([1100.0, 680.0]);
+    if let Some(icon) = window_icon() {
+        viewport = viewport.with_icon(Arc::new(icon));
+    }
+    let mut setup = egui_wgpu::WgpuSetupCreateNew::without_display_handle();
+    setup.instance_descriptor.backends = backends;
+    let mut options = eframe::NativeOptions { viewport, depth_buffer: 32, ..Default::default() };
+    options.wgpu_options.wgpu_setup = egui_wgpu::WgpuSetup::CreateNew(setup);
+    options
+}
+
+/// Tells the user that the window could not start (the release build has no console).
+#[cfg(windows)]
+fn show_start_error(message: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+    let text: Vec<u16> = message.encode_utf16().chain(std::iter::once(0)).collect();
+    let title: Vec<u16> = "ScanCraft".encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: both strings are NUL-terminated and live for the call; no owner window.
+    unsafe {
+        MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR);
+    }
 }
 
 /// The window icon from the embedded PNG (none if it cannot be decoded).
@@ -137,10 +201,15 @@ enum CloseAction {
     Close,
 }
 
-fn close_action(dirty: bool, capture: Capture) -> CloseAction {
-    if dirty {
+/// What a close does. The window's own close asks first when something is unsaved (the capture
+/// goes on if the user cancels). A close Windows asks for (`stop_first`: an installer or a logoff,
+/// which may end the process soon) stops a running capture first; the question follows once it
+/// has stopped.
+fn close_action(dirty: bool, capture: Capture, stop_first: bool) -> CloseAction {
+    let capturing = capture != Capture::Idle;
+    if dirty && !(stop_first && capturing) {
         CloseAction::AskToSave
-    } else if capture != Capture::Idle {
+    } else if capturing {
         CloseAction::StopCapture
     } else {
         CloseAction::Close
@@ -148,6 +217,58 @@ fn close_action(dirty: bool, capture: Capture) -> CloseAction {
 }
 
 impl ScanCraft {
+    /// The app's state as Windows' session messages need it.
+    fn session_state(&self) -> session_close::AppState {
+        session_close::AppState {
+            dirty: self.app.any_dirty(),
+            capture: self.app.capture != Capture::Idle,
+            streaming: self.app.previewing || self.app.preview_starting,
+            busy: self.app.busy.is_some(),
+        }
+    }
+
+    /// The normal close flow, for the window's close request (`from_window`: it is cancelled
+    /// unless the window may close now) or for one Windows asked for. A capture ends through the
+    /// normal stop, then the close comes back here (`close_when_idle`) and checks again; unsaved
+    /// changes get the Save / Discard / Cancel question. A quit the user confirmed goes ahead
+    /// (it is never confirmed while a capture runs: `quit_without_saving`).
+    fn close_flow(&mut self, ctx: &egui::Context, from_window: bool) {
+        if self.app.quit_confirmed {
+            return;
+        }
+        let action = close_action(self.app.any_dirty(), self.app.capture, !from_window);
+        if from_window && action != CloseAction::Close {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
+        match action {
+            CloseAction::AskToSave => self.app.close_prompt = Some(app::ClosePrompt::Quit),
+            CloseAction::StopCapture => {
+                self.app.stop_scan();
+                self.close_when_idle = true;
+            }
+            CloseAction::Close if !from_window => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            CloseAction::Close => {}
+        }
+    }
+
+    /// Windows asked to end the app: a refused query (`ended` false) or the Restart Manager's
+    /// `WM_ENDSESSION` (`ended` true). The live state decides ([`session_close::response`]).
+    fn respond_to_session_end(&mut self, ctx: &egui::Context, kind: session_close::EndKind, ended: bool) {
+        let state = self.session_state();
+        let response = session_close::response(session_close::hold(kind, state), ended);
+        log::info!("session end ({kind:?}, {}): {state}, capture {:?} -> {response:?}", if ended { "WM_ENDSESSION" } else { "refused query" }, self.app.capture);
+        match response {
+            session_close::Response::Quit => self.app.quit_without_saving(),
+            session_close::Response::CloseFlow => self.close_flow(ctx, false),
+            session_close::Response::TellOperationRuns => {
+                let label = self.app.busy.clone().unwrap_or_default();
+                let mut what = label.chars();
+                let what = what.next().map(|c| c.to_lowercase().chain(what).collect::<String>()).unwrap_or_default();
+                self.app.say(app::Tone::Warning, format!("Windows asked to close ScanCraft · quit when {what} is done"));
+            }
+        }
+    }
+
     fn shortcuts(&mut self, ctx: &egui::Context) {
         let app = &mut self.app;
         if ctx.egui_wants_keyboard_input() {
@@ -213,7 +334,14 @@ impl eframe::App for ScanCraft {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        self.session_close.set_dirty(self.app.any_dirty());
+        // What Windows' session messages are answered from; an operation that held a logoff and
+        // left only a stream to stop hands over to the close flow (`session_close`).
+        if let Some((before, after)) = self.session_close.publish(self.session_state()) {
+            if before == session_close::Hold::Operation && after.is_some_and(session_close::Hold::starts_close) {
+                log::info!("session end: the operation is done; closing for Windows through the close flow");
+                self.close_flow(&ctx, false);
+            }
+        }
         self.shortcuts(&ctx);
         // Project files and bundles dropped on the window open in tabs; scan files and project
         // folders are added as passes.
@@ -239,43 +367,22 @@ impl eframe::App for ScanCraft {
         if let Some(script) = self.script.as_mut().filter(|s| s.active()) {
             script.tick(&mut self.app, &ctx);
         }
-        // An installer asked to close the app and was answered "no" because of unsaved work
-        // (`session_close`): the normal quit question follows.
-        if self.session_close.take_refused() && self.app.close_prompt.is_none() && !self.app.quit_confirmed {
-            self.app.close_prompt = Some(app::ClosePrompt::Quit);
+        // Windows asked to end the app (`session_close`): an installer or a logoff that was
+        // answered "no", or the Restart Manager's WM_ENDSESSION after a "yes". The live state
+        // decides again.
+        if let Some(kind) = self.session_close.take_refused() {
+            self.respond_to_session_end(&ctx, kind, false);
         }
-        // The Restart Manager told the app to end (`WM_ENDSESSION`, after a query that said yes):
-        // the normal quit, which first stops a running capture. If something changed since, the
-        // normal question instead.
         if self.session_close.take_end_requested() {
-            match session_close::end_action(self.app.any_dirty()) {
-                session_close::EndAction::Quit => {
-                    log::info!("closing for the Restart Manager: quitting through the normal quit path (capture: {:?})", self.app.capture);
-                    self.app.quit_without_saving();
-                }
-                session_close::EndAction::AskToSave => {
-                    log::info!("closing for the Restart Manager: unsaved changes appeared since the query, asking");
-                    if self.app.close_prompt.is_none() && !self.app.quit_confirmed {
-                        self.app.close_prompt = Some(app::ClosePrompt::Quit);
-                    }
-                }
-            }
+            self.respond_to_session_end(&ctx, session_close::EndKind::CloseApp, true);
+        }
+        if self.session_close.take_close_asked() {
+            self.close_flow(&ctx, false);
         }
         // Quitting with unsaved projects asks first; closing during a capture ends it through the
         // normal stop path, never by dropping the stream.
-        if ctx.input(|i| i.viewport().close_requested()) && !self.app.quit_confirmed {
-            match close_action(self.app.any_dirty(), self.app.capture) {
-                CloseAction::AskToSave => {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                    self.app.close_prompt = Some(app::ClosePrompt::Quit);
-                }
-                CloseAction::StopCapture => {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                    self.app.stop_scan();
-                    self.close_when_idle = true;
-                }
-                CloseAction::Close => {}
-            }
+        if ctx.input(|i| i.viewport().close_requested()) {
+            self.close_flow(&ctx, true);
         }
         crate::ui_ai::ai_pack_modal(&mut self.app, &ctx);
         ui_shell::recovery_prompt(&mut self.app, &ctx);
@@ -379,24 +486,21 @@ fn main() -> eframe::Result<()> {
     }
     let script = cli.auto.as_deref().map(dev::Script::new);
     let rt = Arc::new(Runtime::new().expect("failed to start the async runtime"));
-    let mut viewport = egui::ViewportBuilder::default().with_title(ui_shell::window_title()).with_inner_size([1440.0, 900.0]).with_min_inner_size([1100.0, 680.0]);
-    if let Some(icon) = window_icon() {
-        viewport = viewport.with_icon(Arc::new(icon));
-    }
-    let mut options = eframe::NativeOptions {
-        viewport,
-        depth_buffer: 32,
-        ..Default::default()
-    };
-    if let egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {
-        setup.instance_descriptor.backends = window_backends(wgpu::Backends::from_env());
-    }
-    eframe::run_native(
+    let backends = startup_backends(&rt);
+    log::info!("graphics: window backends {backends:?}");
+    let options = native_options(backends);
+    let result = eframe::run_native(
         "ScanCraft",
         options,
         Box::new(move |cc| {
             scancraft_ui::theme::apply(&cc.egui_ctx);
+            let mut software = None;
             if let Some(rs) = cc.wgpu_render_state.as_ref() {
+                let info = rs.adapter.get_info();
+                log::info!("graphics: drawing with {} ({:?}) on {:?}, driver {} {}", info.name, info.device_type, info.backend, info.driver, info.driver_info);
+                if info.device_type == wgpu::DeviceType::Cpu {
+                    software = Some(info.name.clone());
+                }
                 scancraft_render::install(rs, Some(eframe::wgpu::TextureFormat::Depth32Float), 1);
             }
             if let Some(Ok(mut w)) = wake.as_ref().map(|w| w.lock()) {
@@ -420,13 +524,30 @@ fn main() -> eframe::Result<()> {
             if let Some(path) = cli.project.clone() {
                 app.request_open(storage::OpenRequest::Path(path));
             }
-            // Answer Windows' close-for-an-installer request (session_close); a clean project
-            // closes through the normal quit path, unsaved work asks first.
+            if let Some(name) = software {
+                log::warn!("graphics: {name} draws on the processor; the views will be slow");
+                app.say(app::Tone::Warning, format!("No graphics card found: {name} draws on the processor, so the views are slow"));
+            }
+            // Answer Windows' requests to end the app (installers, logoff, shutdown:
+            // session_close); a clean, idle app closes through the normal quit path, anything
+            // else goes through the normal close flow first.
             let session = session_close::SessionClose::new();
             session_close::install(&cc, session.clone());
             Ok(Box::new(ScanCraft { app, script, handovers, closing, session_close: session, close_when_idle: false }))
         }),
-    )
+    );
+    // A window that cannot start (no graphics adapter, a driver error) must not end silently:
+    // the release build has no console.
+    if let Err(e) = &result {
+        log::error!("the window could not start: {e}");
+        #[cfg(windows)]
+        {
+            if !keep_console {
+                show_start_error(&format!("ScanCraft could not open its window: {e}"));
+            }
+        }
+    }
+    result
 }
 
 #[cfg(test)]
@@ -447,12 +568,24 @@ mod tests {
 
     #[test]
     fn a_close_request_asks_first_only_for_unsaved_work() {
-        assert_eq!(close_action(true, Capture::Idle), CloseAction::AskToSave, "unsaved work asks, never closes");
-        assert_eq!(close_action(true, Capture::Running), CloseAction::AskToSave, "the question wins over stopping");
-        assert_eq!(close_action(false, Capture::Running), CloseAction::StopCapture, "a running capture is stopped first");
-        assert_eq!(close_action(false, Capture::Starting), CloseAction::StopCapture);
-        assert_eq!(close_action(false, Capture::Paused), CloseAction::StopCapture);
-        assert_eq!(close_action(false, Capture::Idle), CloseAction::Close);
+        // The window's own close.
+        assert_eq!(close_action(true, Capture::Idle, false), CloseAction::AskToSave, "unsaved work asks, never closes");
+        assert_eq!(close_action(true, Capture::Running, false), CloseAction::AskToSave, "the question wins over stopping");
+        assert_eq!(close_action(false, Capture::Running, false), CloseAction::StopCapture, "a running capture is stopped first");
+        assert_eq!(close_action(false, Capture::Starting, false), CloseAction::StopCapture);
+        assert_eq!(close_action(false, Capture::Paused, false), CloseAction::StopCapture);
+        assert_eq!(close_action(false, Capture::Idle, false), CloseAction::Close);
+    }
+
+    #[test]
+    fn a_close_windows_asks_for_stops_a_capture_before_the_question() {
+        // An installer or a logoff may end the process soon: the stream is ended through the
+        // normal stop first; the close comes back once it has stopped and asks then.
+        assert_eq!(close_action(true, Capture::Running, true), CloseAction::StopCapture);
+        assert_eq!(close_action(false, Capture::Running, true), CloseAction::StopCapture);
+        assert_eq!(close_action(true, Capture::Stopping, true), CloseAction::StopCapture, "waits for a stop under way");
+        assert_eq!(close_action(true, Capture::Idle, true), CloseAction::AskToSave);
+        assert_eq!(close_action(false, Capture::Idle, true), CloseAction::Close);
     }
 
     #[test]
@@ -461,5 +594,26 @@ mod tests {
         assert!(default.contains(wgpu::Backends::DX12) && default.contains(wgpu::Backends::VULKAN));
         assert_eq!(default.contains(wgpu::Backends::GL), !cfg!(windows), "GL's hidden window blocks the Restart Manager on Windows");
         assert_eq!(window_backends(Some(wgpu::Backends::GL)), wgpu::Backends::GL, "WGPU_BACKEND still decides");
+    }
+
+    #[test]
+    fn the_window_options_create_wgpu_with_exactly_the_chosen_backends() {
+        // The line that keeps GL away from the window: eframe's own default includes GL.
+        let options = native_options(window_backends(None));
+        let egui_wgpu::WgpuSetup::CreateNew(setup) = &options.wgpu_options.wgpu_setup else { panic!("the window must create its own wgpu instance") };
+        assert_eq!(setup.instance_descriptor.backends, window_backends(None));
+        assert_eq!(setup.instance_descriptor.backends.contains(wgpu::Backends::GL), !cfg!(windows));
+        assert_eq!(options.depth_buffer, 32);
+        let options = native_options(wgpu::Backends::DX12);
+        let egui_wgpu::WgpuSetup::CreateNew(setup) = &options.wgpu_options.wgpu_setup else { panic!() };
+        assert_eq!(setup.instance_descriptor.backends, wgpu::Backends::DX12);
+    }
+
+    #[test]
+    fn a_pc_without_dx12_or_vulkan_falls_back_to_opengl_instead_of_failing() {
+        let primary = wgpu::Backends::PRIMARY;
+        assert_eq!(backends_after_probe(primary, 0), primary | wgpu::Backends::GL);
+        assert_eq!(backends_after_probe(primary, 1), primary, "an adapter (even a software one) keeps GL away");
+        assert_eq!(backends_after_probe(wgpu::Backends::GL, 0), wgpu::Backends::GL);
     }
 }

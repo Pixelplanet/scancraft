@@ -405,7 +405,15 @@ impl ScanCraftApp {
     /// server (HANDOFF §3).
     pub fn quit_without_saving(&mut self) {
         self.close_prompt = None;
-        self.quit_confirmed = true;
+        self.confirm_quit();
+    }
+
+    /// Closes the window once a capture (if any) has stopped. The quit is confirmed (the close
+    /// goes ahead without another check) only when no capture runs: a capture that is still
+    /// running adds to the project when it stops (also to one that counted as saved, after
+    /// Continue), so its close is checked again then and asks if something is unsaved.
+    fn confirm_quit(&mut self) {
+        self.quit_confirmed = self.capture == super::Capture::Idle;
         self.close_window = true;
     }
 
@@ -421,8 +429,7 @@ impl ScanCraftApp {
                 self.say(Tone::Warning, "Saved everything; not quitting, since a project was opened meanwhile");
                 return;
             }
-            self.quit_confirmed = true;
-            self.close_window = true;
+            self.confirm_quit();
             return;
         };
         // Never save another tab in its place.

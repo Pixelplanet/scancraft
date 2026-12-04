@@ -11830,7 +11830,8 @@ mod tests {
         assert_eq!(app.save_all_blocked(), Some("Stop the capture first"));
         app.close_prompt = Some(ClosePrompt::Quit);
         app.quit_without_saving();
-        assert!(app.close_prompt.is_none() && app.quit_confirmed);
+        assert!(app.close_prompt.is_none());
+        assert!(!app.quit_confirmed, "a quit is never confirmed while a capture runs: its close is checked again after the stop");
         assert!(app.close_window, "the close is left to the main loop, which stops the capture first");
         assert_eq!(app.capture, Capture::Running, "the stream is not dropped behind the stop");
         assert_eq!(app.scan_workers.running(app.active_pass.unwrap()), 1, "the running capture's worker is still there");
@@ -11843,6 +11844,44 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(!app.scan_workers.any());
+        // The close the main loop sends now is checked again: it asks if the capture left
+        // anything unsaved (this one may have caught no point; see the Continue test).
+        assert!(!app.quit_confirmed);
+        // With the capture stopped, Quit Without Saving confirms the quit.
+        app.quit_without_saving();
+        assert!(app.quit_confirmed);
+    }
+
+    #[test]
+    fn a_continued_capture_on_a_saved_project_is_never_quit_without_the_question() {
+        // Continue on a saved project changes nothing the project counts until the capture ends,
+        // so the project looks clean while minutes of scan data stream in. Neither an installer
+        // nor a quit may take that for "nothing unsaved".
+        let dir = temp_dir("continue-quit");
+        let folder = dir.join("Bracket");
+        let mut app = recording_app(&dir);
+        let id = capture_pass(&mut app, ScanConfig { color_texture: false, ..ScanConfig::default() }, 5);
+        app.save_project(folder.clone());
+        wait_for_jobs(&mut app, Duration::from_secs(60));
+        assert!(!app.any_dirty(), "{}", app.status);
+        app.continue_scan(id);
+        pump(&mut app, Duration::from_secs(60), "the capture to continue", &|a| a.capture == Capture::Running);
+        assert!(!app.any_dirty(), "a continued capture counts as clean until it ends (why the capture itself must count)");
+        // The installer's question is answered no, and its response is the close flow.
+        let state = crate::session_close::AppState { dirty: app.any_dirty(), capture: app.capture != Capture::Idle, streaming: app.previewing, busy: app.busy.is_some() };
+        let hold = crate::session_close::hold(crate::session_close::EndKind::CloseApp, state);
+        assert_eq!(hold, Some(crate::session_close::Hold::Capture));
+        assert_eq!(crate::session_close::response(hold, true), crate::session_close::Response::CloseFlow, "not a quit, even after WM_ENDSESSION");
+        // A quit while it runs is not confirmed; the stop makes the project dirty and the close
+        // that follows asks.
+        app.quit_without_saving();
+        assert!(!app.quit_confirmed && app.close_window);
+        app.stop_scan();
+        pump(&mut app, Duration::from_secs(60), "the capture to stop", &|a| a.capture == Capture::Idle);
+        settle_capture(&mut app, id);
+        assert!(app.any_dirty(), "the continued capture is unsaved work");
+        assert!(!app.quit_confirmed, "so the window's close asks Save / Discard / Cancel");
+        assert!(folder.is_dir(), "the project folder is still there");
     }
 
     #[test]
