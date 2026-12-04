@@ -29,6 +29,11 @@
 //!   (moves one face as its handle does), `resetcleaning` (the shown passes), `strays` (Remove
 //!   Strays on the shown passes, in one step), `keepwhole:<pass id>` (Keep Whole Pass of an
 //!   automatic isolation that is not sure);
+//!   real scanners: `discover`, `connect[:<text>]` (the first discovered device whose model name or
+//!   transport description contains the text, case-insensitive, e.g. `connect:usb`,
+//!   `connect:simulat`; without text the selected one, real scanners are listed before the
+//!   simulator; the log names model and transport), `preview`, `stoppreview`, `disconnect`
+//!   (steps wait while discovery, a connect or a preview start is running);
 //!   `size:<w>,<h>` (window inner size in points),
 //!   `rename:<project name>`, `askquit` (the unsaved-changes quit question),
 //!   `drag:<x>,<y>,<dx>,<dy>` (a left-button drag in points, injected as egui input so it works
@@ -241,7 +246,7 @@ impl Script {
         let next = self.steps.front().map(|s| s.split(':').next().unwrap_or("").to_string()).unwrap_or_default();
         // A Clean preview being counted holds the steps too, so a screenshot shows its tint.
         app.refresh_proposal();
-        if !self.pending_input.is_empty() || app.busy.is_some() || app.proposal_pending() || (capturing && !matches!(next.as_str(), "wait" | "shot" | "stop" | "drag")) {
+        if step_gate_holds(app, !self.pending_input.is_empty(), capturing, &next) {
             return;
         }
         let Some(step) = self.steps.pop_front() else { return };
@@ -470,7 +475,8 @@ impl Script {
             // Real scanners (hardware checks): search, connect to the first one found (a USB
             // scanner is listed before Wi-Fi), preview on / off, disconnect.
             "discover" => app.discover(),
-            "connect" => app.connect_discovered(),
+            // `connect:<text>` picks the first device whose model or transport contains the text.
+            "connect" => app.connect_discovered_matching(arg),
             "preview" => app.start_preview(),
             "stoppreview" => app.stop_preview(),
             "disconnect" => app.disconnect(),
@@ -629,6 +635,16 @@ impl Script {
     }
 }
 
+/// Whether the next script step must wait: input pending, a job, a proposal, a capture (only
+/// `wait` / `shot` / `stop` / `drag` run then), or discovery / connect / preview start.
+fn step_gate_holds(app: &mut ScanCraftApp, input_pending: bool, capturing: bool, next: &str) -> bool {
+    input_pending
+        || app.busy.is_some()
+        || app.proposal_pending()
+        || app.device_op_pending()
+        || (capturing && !matches!(next, "wait" | "shot" | "stop" | "drag"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::Script;
@@ -638,5 +654,19 @@ mod tests {
         let s = Script::new("size:1600,1000,cropface:z,max,3,sor:12,3,cropbox:-1,-2,-3,4,5,6,planepick:1,2,3,drag:1,2,3,4,wait:5");
         let steps: Vec<&str> = s.steps.iter().map(String::as_str).collect();
         assert_eq!(steps, ["size:1600,1000", "cropface:z,max,3", "sor:12,3", "cropbox:-1,-2,-3,4,5,6", "planepick:1,2,3", "drag:1,2,3,4", "wait:5"]);
+    }
+
+    #[test]
+    fn the_step_gate_holds_while_discovery_connect_or_preview_start_run() {
+        let mut app = crate::app::ScanCraftApp::new(std::sync::Arc::new(tokio::runtime::Runtime::new().unwrap()), crate::app::StartConnection::None, None);
+        assert!(!super::step_gate_holds(&mut app, false, false, "connect"));
+        for flag in 0..3 {
+            app.discovering = flag == 0;
+            app.connecting = flag == 1;
+            app.preview_starting = flag == 2;
+            assert!(super::step_gate_holds(&mut app, false, false, "connect"), "flag {flag}");
+        }
+        app.preview_starting = false;
+        assert!(!super::step_gate_holds(&mut app, false, false, "connect"));
     }
 }

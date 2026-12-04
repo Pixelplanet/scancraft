@@ -35,9 +35,12 @@ impl DriverRegistry {
 
     /// Perform a discovery scan across all registered drivers
     pub async fn discover_all(&self) -> Vec<DiscoveredDevice> {
+        // A stable order: real scanners first, the simulator last, then by driver id.
         let drivers = {
             let map = self.drivers.read().await;
-            map.values().cloned().collect::<Vec<_>>()
+            let mut v = map.values().cloned().collect::<Vec<_>>();
+            v.sort_by(|a, b| (a.id() == "mock", a.id()).cmp(&(b.id() == "mock", b.id())));
+            v
         };
 
         let mut all_devices = Vec::new();
@@ -77,6 +80,48 @@ impl DriverRegistry {
 mod tests {
     use super::*;
     use crate::mock::MockDriver;
+    use crate::types::DeviceTransport;
+
+    /// A driver that reports two fixed devices.
+    struct FakeDriver(&'static str);
+
+    #[async_trait::async_trait]
+    impl ScannerDriver for FakeDriver {
+        fn id(&self) -> &'static str {
+            self.0
+        }
+        fn name(&self) -> &'static str {
+            "fake"
+        }
+        async fn discover(&self) -> Result<Vec<DiscoveredDevice>, DriverError> {
+            let t = DeviceTransport::Virtual { name: self.0.into() };
+            Ok((0..2)
+                .map(|i| DiscoveredDevice {
+                    driver_id: self.0.into(),
+                    model_name: format!("{}-{i}", self.0),
+                    serial_number: String::new(),
+                    available_transports: vec![t.clone()],
+                    selected_transport: t.clone(),
+                })
+                .collect())
+        }
+        async fn connect(&self, _: &DeviceTransport) -> Result<Box<dyn ScannerDevice>, DriverError> {
+            Err(DriverError::DeviceNotFound("fake".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn discovery_order_is_stable_real_scanners_first_the_simulator_last() {
+        for _ in 0..20 {
+            let registry = DriverRegistry::new();
+            registry.register(Arc::new(MockDriver::new())).await;
+            registry.register(Arc::new(FakeDriver("zeta"))).await;
+            registry.register(Arc::new(FakeDriver("alpha"))).await;
+            let found = registry.discover_all().await;
+            let order: Vec<String> = found.iter().map(|d| d.model_name.clone()).collect();
+            assert_eq!(order, ["alpha-0", "alpha-1", "zeta-0", "zeta-1", "ScanCraft Virtual Pro 3D"]);
+        }
+    }
 
     #[tokio::test]
     async fn a_registered_driver_can_be_looked_up_by_id() {
