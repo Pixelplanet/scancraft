@@ -96,6 +96,15 @@ mod console {
     pub fn detach() {}
 }
 
+/// The wgpu backends the window may use. Windows: no OpenGL. wgpu's GL (WGL) backend keeps a hidden
+/// top-level window ("wgpu Device Class ...") on a thread that never handles messages, so Windows
+/// takes the app for hung and the Restart Manager (Setup's "close applications", Windows Update)
+/// refuses to close it at once with ERROR_FAIL_SHUTDOWN (351, measured 2026-12-03; DX12 only:
+/// closed). DX12 and Vulkan cover the GPUs the app supports. `WGPU_BACKEND` still decides when set.
+fn window_backends(from_env: Option<wgpu::Backends>) -> wgpu::Backends {
+    from_env.unwrap_or(if cfg!(windows) { wgpu::Backends::PRIMARY } else { wgpu::Backends::PRIMARY | wgpu::Backends::GL })
+}
+
 /// The window icon from the embedded PNG (none if it cannot be decoded).
 fn window_icon() -> Option<egui::IconData> {
     let img = image::load_from_memory_with_format(ICON_PNG, image::ImageFormat::Png).ok()?.into_rgba8();
@@ -374,11 +383,14 @@ fn main() -> eframe::Result<()> {
     if let Some(icon) = window_icon() {
         viewport = viewport.with_icon(Arc::new(icon));
     }
-    let options = eframe::NativeOptions {
+    let mut options = eframe::NativeOptions {
         viewport,
         depth_buffer: 32,
         ..Default::default()
     };
+    if let egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {
+        setup.instance_descriptor.backends = window_backends(wgpu::Backends::from_env());
+    }
     eframe::run_native(
         "ScanCraft",
         options,
@@ -441,5 +453,13 @@ mod tests {
         assert_eq!(close_action(false, Capture::Starting), CloseAction::StopCapture);
         assert_eq!(close_action(false, Capture::Paused), CloseAction::StopCapture);
         assert_eq!(close_action(false, Capture::Idle), CloseAction::Close);
+    }
+
+    #[test]
+    fn the_window_never_starts_the_opengl_backend_on_windows_unless_asked() {
+        let default = window_backends(None);
+        assert!(default.contains(wgpu::Backends::DX12) && default.contains(wgpu::Backends::VULKAN));
+        assert_eq!(default.contains(wgpu::Backends::GL), !cfg!(windows), "GL's hidden window blocks the Restart Manager on Windows");
+        assert_eq!(window_backends(Some(wgpu::Backends::GL)), wgpu::Backends::GL, "WGPU_BACKEND still decides");
     }
 }
