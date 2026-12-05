@@ -84,8 +84,49 @@ tarball="$OUT/scancraft-$version-linux-x64.tar.gz"
 # published under this commit's name and checksum.
 rm -f "$zip" "$setup" "$tarball" "$OUT/SHA256SUMS" "$OUT/pe-checks.txt"
 
+# The Linux tarball needs nothing from the Windows build, and a cold Windows build spends its first
+# 6-8 minutes downloading the Windows SDK/CRT (network-bound, the CPUs idle), so the native Linux
+# build runs beside it (docs/reports/2026-12-04-cross-build-wine.md). Both cargo runs share
+# $TARGET_DIR; when the SDK is cached cargo's own build-directory lock makes the second wait, so a
+# warm run takes as long as before. Its output goes to $OUT/linux-build.log and is printed after.
+linux_log="$OUT/linux-build.log"
+linux_pid=
+# The background job gets its own process group (job control on for the `&`), so that one signal
+# to the group reaches the subshell, build_linux_tarball.sh, cargo and every rustc. Without it a
+# failed Windows build would leave cargo running (holding the target-dir lock, and finishing a
+# stale tarball into $OUT after this script has ended).
+stop_linux() {
+    [ -n "$linux_pid" ] || return 0
+    kill -TERM -- "-$linux_pid" 2>/dev/null || true
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        kill -0 -- "-$linux_pid" 2>/dev/null || break
+        sleep 1
+    done
+    kill -KILL -- "-$linux_pid" 2>/dev/null || true
+    wait "$linux_pid" 2>/dev/null || true
+    linux_pid=
+}
+# set -m gives the job its own process group; its stdin is then no longer /dev/null by default (a
+# terminal would stop it with SIGTTIN and `wait` would hang), hence </dev/null. Limit: a SIGKILL of
+# this script no longer reaches the group (TERM, INT and a normal exit still do, through the trap).
+set -m
+(step "linux tarball" "$here/build_linux_tarball.sh") > "$linux_log" 2>&1 </dev/null &
+linux_pid=$!
+set +m
+trap stop_linux EXIT
 step "windows build" "$here/build_windows.sh"
-step "linux tarball" "$here/build_linux_tarball.sh"
+echo "== waiting for the linux tarball (started beside the windows build)"
+linux_status=0
+wait "$linux_pid" || linux_status=$?
+linux_pid=
+trap - EXIT
+if [ "$linux_status" != 0 ]; then
+    echo "linux tarball build failed; its output:" >&2
+    cat "$linux_log" >&2
+    exit 1
+fi
+echo "-- linux tarball build output ($linux_log)"
+cat "$linux_log"
 
 for f in "$zip" "$setup" "$tarball"; do
     [ -f "$f" ] || { echo "missing $f; the release needs all three files" >&2; exit 1; }

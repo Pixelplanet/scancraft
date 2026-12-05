@@ -26,6 +26,11 @@ WINE_ROOT="${WINE_ROOT:-$CACHE/winehq}"
 # and test_installer_wine.sh default to the same path, also after WINE_VIA_APT=1 (where the Wine
 # tree is $CACHE/wine-system instead).
 PREFIX="${WINEPREFIX:-$CACHE/winehq/prefix}"
+# Without trailing slashes (never '/' to empty), for the messages. The re-unpack below does not
+# rely on the spelling: it compares canonical paths (realpath -m) to keep the prefix.
+strip_slashes() { local p="$1"; while [ "${p%/}" != "$p" ] && [ -n "${p%/}" ]; do p="${p%/}"; done; printf '%s' "$p"; }
+PREFIX="$(strip_slashes "$PREFIX")"
+WINE_ROOT="$(strip_slashes "$WINE_ROOT")"
 WINE_VERSION="${WINE_VERSION:-11.0.0.0~trixie-1}"
 WINE_SUITE="${WINE_SUITE:-trixie}"
 BASE="${WINE_BASE_URL:-https://dl.winehq.org/wine-builds/debian}"
@@ -38,6 +43,10 @@ DEBS=(
   "wine-stable-amd64|amd64|5e12c8ed66d3e070fdfe20cd671e8fee7dbb16c40803d607052350c78b9ab589"
   "wine-stable-i386|i386|e35945ec82884b1f420bcf6e7e60410d3c826375464f559b76dc47b27fcf8da6"
 )
+
+. "$(dirname "${BASH_SOURCE[0]}")/wine_guard.sh"
+# Fail before the 228 MB download if Wine could not start anyway (libfontconfig, see wine_guard.sh).
+wine_check_host_libs || exit 1
 
 need() { command -v "$1" >/dev/null 2>&1 || { echo "missing tool: $1 ($2)" >&2; exit 1; }; }
 
@@ -78,6 +87,7 @@ if [ -z "$WINE_BIN" ]; then
     need curl "download the WineHQ packages"
     need dpkg-deb "unpack a .deb (dpkg)"
     need sha256sum "verify the download"
+    need realpath "compare paths before replacing an old Wine (coreutils)"
     mkdir -p "$CACHE"
     if [ -x "$WINE_ROOT/bin/wine" ] && "$WINE_ROOT/bin/wine" --version >/dev/null 2>&1; then
         echo "wine already at $WINE_ROOT: $("$WINE_ROOT/bin/wine" --version)"
@@ -96,9 +106,20 @@ if [ -z "$WINE_BIN" ]; then
         done
         # Replace an older unpacked Wine, but never the prefix (it lives inside $WINE_ROOT by
         # default and takes minutes to make; this branch also triggers when only `wine --version`
-        # failed).
+        # failed). Both sides are canonical paths (realpath -m: '//', '/./', '..', symlinks and a
+        # relative spelling all resolve the same), compared as literal strings (find -path would
+        # read glob characters in the path as a pattern); an entry that is the prefix or contains
+        # it further down is kept. A failing realpath stops the script (errexit), never deletes.
         mkdir -p "$WINE_ROOT"
-        find "$WINE_ROOT" -mindepth 1 -maxdepth 1 ! -path "$PREFIX" -exec rm -rf {} +
+        (
+            shopt -s dotglob nullglob
+            keep="$(realpath -m -- "$PREFIX")"
+            for entry in "$WINE_ROOT"/*; do
+                canon="$(realpath -m -- "$entry")"
+                case "$keep/" in "$canon"/*) continue;; esac
+                rm -rf "$entry"
+            done
+        )
         for row in "${DEBS[@]}"; do
             IFS='|' read -r pkg arch sha <<<"$row"
             dpkg-deb -x "$tmp/${pkg}_${WINE_VERSION}_${arch}.deb" "$tmp/root"
@@ -115,19 +136,39 @@ fi
 # One prefix only, reused by every build ($PREFIX, the same default build_windows.sh uses).
 # wineboot returns before its background job has installed wine.inf, so wait for the 32-bit
 # Windows DLLs it unpacks (syswow64); a prefix without them cannot run ISCC.exe.
+#
+# Every Wine start here is bounded (wine_guard.sh): a time limit, and a watchdog that stops Wine
+# when explorer.exe processes pile up or memory runs low. Without it a Wine that cannot start
+# its graphics layer (libfontconfig missing) used to fill the whole machine, see
+# docs/reports/2026-12-04-cross-build-wine.md. No display is needed for the prefix.
 prefix="$PREFIX"
-if [ ! -f "$prefix/drive_c/windows/syswow64/kernel32.dll" ]; then
-    echo "creating the Wine prefix $prefix (one to three minutes)"
-    WINEPREFIX="$prefix" WINEDLLOVERRIDES='mscoree,mshtml=' WINEDEBUG=-all \
-        "${WINE_BIN%/*}/wineboot" -i >/dev/null 2>&1 || true
-    for _ in $(seq 1 180); do
-        [ -f "$prefix/drive_c/windows/syswow64/kernel32.dll" ] && break
-        sleep 1
-    done
-    [ -f "$prefix/drive_c/windows/syswow64/kernel32.dll" ] || {
-        echo "wineboot did not finish the prefix $prefix (see README.md, Wine)" >&2; exit 1; }
-    # Let the remaining background setup (services, font links) settle before the first build.
-    WINEPREFIX="$prefix" WINEDEBUG=-all "${WINE_BIN%/*}/wineserver" -w 2>/dev/null || sleep 5
+WINE_DIR="${WINE_BIN%/*}"
+export WINEPREFIX="$prefix"   # the guard stops only the Wine processes of this prefix
+if [ ! -f "$prefix/drive_c/windows/syswow64/kernel32.dll" ] || [ ! -f "$prefix/system.reg" ]; then
+    echo "creating the Wine prefix $prefix (about 10 s, at most ${WINE_PREFIX_TIMEOUT:-240} s)"
+    t0=$(date +%s)
+    # wineboot and the wait for its background job are ONE guarded command: the watchdog watches
+    # the Wine processes until the 32-bit DLLs are there (exit 3: wineboot failed, 4: no DLLs).
+    rc=0
+    wine_guarded "${WINE_PREFIX_TIMEOUT:-240}" bash -c '
+        WINEDLLOVERRIDES="mscoree,mshtml=" WINEDEBUG=-all "$1" -i >/dev/null 2>&1 || exit 3
+        for _ in $(seq 1 "$3"); do [ -f "$2" ] && exit 0; sleep 1; done
+        exit 4' _ "$WINE_DIR/wineboot" "$prefix/drive_c/windows/syswow64/kernel32.dll" 60 || rc=$?
+    case "$rc" in
+        0) ;;
+        3) wine_kill_all   # the half-made prefix's wineserver and services
+           echo "wineboot failed to create the prefix $prefix (see README.md, Wine)" >&2; exit 1;;
+        4) wine_kill_all
+           echo "wineboot did not finish the prefix $prefix (no syswow64/kernel32.dll after 60 s; see README.md, Wine)" >&2
+           exit 1;;
+        *) echo "creating the prefix $prefix failed (status $rc; see README.md, Wine)" >&2; exit 1;;
+    esac
+    # Let the remaining background setup (services, font links) settle before the first build:
+    # wineserver -w returns when the last Wine process of the prefix has ended.
+    wine_guarded "${WINE_SETTLE_TIMEOUT:-90}" env WINEDEBUG=-all "$WINE_DIR/wineserver" -w || {
+        echo "wineserver did not settle within ${WINE_SETTLE_TIMEOUT:-90} s after the prefix was made; Wine stopped" >&2
+        exit 1; }
+    echo "prefix created in $(( $(date +%s) - t0 )) s"
 fi
 echo "wine: $("$WINE_BIN" --version), prefix: $prefix"
 echo "set CACHE=$CACHE (or WINE=$WINE_BIN WINEPREFIX=$prefix) when calling build_windows.sh"
