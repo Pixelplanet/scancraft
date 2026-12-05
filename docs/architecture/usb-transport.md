@@ -173,8 +173,11 @@ numbers, timings) and a go / no-go.
    (`DeviceTransport::Usb`, model from the serial's model code, as for Wi-Fi); `connect` builds
    the USB link; the first working mode is the one phase 1 proved (likely Full-field HD), then
    colour, then the rest of the table in `scan-modes.md`, each checked with `mode_check`.
-4. **App.** Transport shown in the device list; plug / unplug while the app runs; the
-   "not implemented" error goes. Release build: the MF/KS code is Windows-only (`cfg(windows)`);
+4. **App.** A scripted app run over USB already works (2026-12-03, capture note §2.6: find,
+   connect, preview, scan, save, exact replay; the "not implemented" error is gone). Still open:
+   the device list looked at in a window, plug / unplug while the app runs, a scan with a moving
+   scanner, and the findings of
+   [the post-merge review](../reports/2026-12-03-usb-phase3-review.md). Release build: the MF/KS code is Windows-only (`cfg(windows)`);
    other platforms keep Wi-Fi.
 
 ## 4. Alternative to decide after phase 0

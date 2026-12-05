@@ -1,4 +1,4 @@
-# Handover (2026-11-17, updated 2026-12-03)
+# Handover (2026-11-17, updated 2026-12-04)
 
 For whoever continues this work, in particular on a machine other than the one it was developed
 on. Read this, then [architecture/scan-modes.md](architecture/scan-modes.md) (what works) and
@@ -10,7 +10,26 @@ The public repository starts from one squashed commit; the commit-by-commit hist
 
 ## 1. Where things stand
 
-**Update 2026-12-03 (current):** everything described below is merged on `dev` (branch
+**Update 2026-12-04 (current):** merged on `dev` on 2026-12-03 since the note below, or confirmed
+after it (the evening integration `agent/integ-1203c` and the USB session):
+
+- **align-rim-slide** (a pass that slid along a trimmed rim is re-fitted and flagged weakly held,
+  never Good), **ui-round-4**, **live-ai-mask** (fusion waits until the object is locked; a lost
+  mask still moves the tracker without fusing; a mask left on can be turned off; the mask is not
+  recorded) and the solid-surgery verification fixes. Reports:
+  `reports/2026-12-03-{align-rim-slide,ui-round-4,live-ai-mask,solid-surgery}.md`.
+- **USB phase 3** (`039589a`..`4fa5cfa`) and its post-merge review
+  ([report](reports/2026-12-03-usb-phase3-review.md): 3 medium, 9 low, for the USB session; the
+  two low ones about the docs are done; note
+  [handover/2026-12-03-for-the-usb-session.md](handover/2026-12-03-for-the-usb-session.md)).
+- **Two user decisions (2026-12-03):** Make Solid's **Close tunnels is off by default** (it closes
+  real holes scanned from one side on 5 of 12 plate variants and nothing separates them from
+  invented tunnels), and **automatic steps leave the user the choice**.
+- Planned, not started, waits for the user: mesh edit tools (open-issues §4.7).
+- Ranked open problems: [open-issues.md](open-issues.md) "State on 2026-12-04". Dev builds of
+  `dev` can be made as a pool script step: `packaging/cross/README.md`.
+
+**Update 2026-12-03 (superseded by the block above, still accurate for its items):** everything described below is merged on `dev` (branch
 `agent/integ-1203`); each report gives its own test run, and the head was not re-run as one.
 What is new since the 2026-12-02 note:
 
@@ -47,7 +66,7 @@ End to end, a **static scene** works in every POP 4 mode over Wi-Fi (Full-field 
 Hybrid HD, Cross/Single Line) with Feature / Marker / Color tracking where the mode has it;
 projects save and open as `.scancraft` / `.scancraftz`; every real-scanner pass records its raw
 streams and replays headless. Moving-scanner tests are still the main gap (§5), and the
-open problems are ranked in [open-issues.md](open-issues.md) "State on 2026-12-03". The highest
+open problems are ranked in [open-issues.md](open-issues.md) "State on 2026-12-04". The highest
 full workspace count in the 2026-12-03 reports is 925 passed, 0 failed, 22 ignored
 ([scanner-guide report](reports/2026-12-03-scanner-guide.md)); the merged head was not re-run
 for this documentation update.
@@ -290,6 +309,13 @@ These are not style preferences; breaking them hangs the scanner's media server.
   restart the scanner with `tools/scanner/scanner_reboot.sh <ip>` (`sync` + `reboot` through the
   control interface, back in about 35 s). The first stream after any boot often delivers nothing
   for several seconds; the driver waits and reconnects.
+- **USB with Wi-Fi off has no restart yet.** `tools/scanner/scanner_reboot.sh <ip>` works only
+  over Wi-Fi; nothing sends `sync; reboot` through the USB shell selector (`Control::reboot` has
+  no caller; [review](reports/2026-12-03-usb-phase3-review.md)). If the media server hangs over
+  USB: Stop / Disconnect in the app first, wait about ten seconds (a margin, not measured: the app
+  says "Disconnected" at once, but the stop sequence still runs in the background), then
+  power-cycle the scanner. If the
+  scanner is also on Wi-Fi, `tools/scanner/scanner_reboot.sh <ip>` works as before.
 - **Lasers.** The driver switches the laser diodes off at stop (`0x483`, `0xb04 0`). After a
   crashed tool the blue lines can stay on: run any mode once and stop it cleanly, or restart the
   scanner.
@@ -386,9 +412,11 @@ in the next section: only Full-field recordings can be replayed through the pipe
 
 **USB** is a separate track now: phases 0-2 work (control, calibration, Full-field depth at
 12.4-12.7 fps over Windows' own drivers, `crates/scancraft-driver-revopoint/src/usb/`), and
-phase 3 (2026-12-03) adds discovery, connect and Full-field HD streaming on Windows. Next: try the
-app over USB, then repeat this section's list over USB; colour and Hybrid 640x2560 are open on the
-device side ([architecture/usb-transport.md](architecture/usb-transport.md)).
+phase 3 (2026-12-03) adds discovery, connect and Full-field HD streaming on Windows, and a
+scripted app run over USB worked (find, connect, preview, scan, save, exact replay). Next: plug /
+unplug and a scan with a moving scanner over USB, then repeat this section's list over USB; the
+review findings ([report](reports/2026-12-03-usb-phase3-review.md)) are for the USB session;
+colour and Hybrid 640x2560 are open on the device side ([architecture/usb-transport.md](architecture/usb-transport.md)).
 
 ## 6. Known gaps and traps
 

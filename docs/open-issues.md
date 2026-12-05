@@ -1,4 +1,4 @@
-# Open issues and requested features (2026-11-24, refreshed 2026-12-03)
+# Open issues and requested features (2026-11-24, refreshed 2026-12-04)
 
 Started after merging branch `feature/clean-per-pass-meshing` into `main` (commit 3151b3d).
 The numbering is kept so links from other notes still work. Each item says whether it is open,
@@ -9,7 +9,7 @@ Section 1 is a code review, section 2 mesher / Clean / alignment measurements, s
 user found in the app, section 4 planned features. Line numbers in the oldest text refer to commit
 3151b3d and are historical.
 
-## State on 2026-12-03 (ten open items, most user impact first)
+## State on 2026-12-04 (ten open items, most user impact first)
 
 1. **Moving-scanner tests are still the main gap** ([HANDOFF](HANDOFF.md) §5): only Full-field HD
    with Feature/Marker tracking was tried handheld, on the older firmware v5.3.94. VCSEL, Hybrid,
@@ -37,10 +37,20 @@ user found in the app, section 4 planned features. Line numbers in the oldest te
    table is missed while the table is kept; the ball's base plate is dropped; floating clutter
    above the cut band joins): §2.5, §2.8 item 4, §2.9 item 4,
    [table-isolate fix](reports/2026-12-02-table-isolate-fix.md).
-7. **Live AI masking in the Scan stage** still records background points until the first click and
-   does not hold the mask when SAM 2.1 loses the object; no reset/exclude controls: §3.4.
-8. **USB: phase 3 (the Windows Media Foundation / KS binding) is not built**, so the app cannot
-   use USB yet; colour, Hybrid 640x2560 and the flat-target check are open on the device: §4.3.
+7. **Live AI masking in the Scan stage: the gating is merged, the real run is open.** Fusion now
+   waits until the object is locked, a lost mask still moves the tracker without fusing, a mask
+   left on can always be turned off, and replay warns for AI-masked sessions (`c1b2b15`, squashed
+   chain `live-ai-mask`). Still open: the mask itself is not recorded (a replay of such a session
+   sees the unmasked depth), no real SAM 2.1 model, GPU or scanner run, the colour-view gestures
+   were not clicked through, host-depth modes (VCSEL / Hybrid / laser lines) hold everything with
+   the mask on: §3.4, [report](reports/2026-12-03-live-ai-mask.md).
+8. **USB: phase 3 is built and merged (Full-field HD on Windows, with a scripted app run over
+   USB); the review's findings and the field tests are open.** The
+   [phase 3 review](reports/2026-12-03-usb-phase3-review.md) lists 3 medium and 9 low findings;
+   the two low ones about the docs are done (§4.3), the code fixes belong to the USB session and
+   most need the scanner. Plug / unplug and a scan with a
+   moving scanner have not been tried; colour, Hybrid 640x2560 and the flat-target check are open
+   on the device: §4.3.
 9. **AI agent tool catalogue is a design**: the alignment use case needs a fine-detail check before
    it can be recommended, and `holes.through` / `view.render` are missing: §4.4,
    [report](reports/2026-12-02-ai-tools.md).
@@ -49,13 +59,22 @@ user found in the app, section 4 planned features. Line numbers in the oldest te
     and checked on Windows by the icon job: §4.1, §4.6, §3.5,
     [ai-entry open points](reports/2026-12-02-ai-entry.md).
 
+Also planned, **not started** (it waits for the user): mesh edit tools, brush-painted areas
+before Make Solid (§4.7). It is listed here so it is not lost, not because work has begun.
+
 Every remaining measurement is on synthetic scenes plus the three Revo scans, and GUI changes
 are covered by headless tests in the pool (§2.5, §2.8, §3.5).
 
 Fixed since the last refresh (details at each heading): 1.1-1.4, 1.6, 1.7, 2.2 (creases),
 3.1, 3.2, 3.3, the Clean step's P0/P1/P4/P8 (§2.6), relief (§2.8 item 1), Align All ambiguity
 (§2.8 item 2), Make Solid's tilt correction (§2.8 item 3), automatic isolation (§2.8 item 4),
-and most of the 2026-12-01 UI list (§3.5).
+and most of the 2026-12-01 UI list (§3.5). Fixed or built by the 2026-12-03 merges: a trimmed-rim
+pass is re-fitted and flagged weakly held instead of shown Good (`978422a`, §2.9 item 1);
+"Both ways" is saved with the placement and a whole-pass object choice belongs to the points it
+was judged on (`d3de214`, `21c0403`); Make Solid's tunnel surgery is local (5-7 s, genus 10 -> 4)
+and, by user decision, **off by default** (`bb064ec`, `c6b7fc2`); the live AI mask no longer
+records background before the first click (`c1b2b15`); a scripted app run over USB works on
+Windows for Full-field HD (`039589a`, `4fa5cfa`; not yet tried by hand in the window).
 
 ## 1. Bugs found by code review
 
@@ -858,13 +877,21 @@ a timeline (`ui_history.rs`): every step with its age, current position highligh
 jump (one restore); alignment/transform changes are listed, view changes are not. 2026-12-01:
 a history jump keeps the view (`model::tests::the_timeline_keeps_the_view_of_each_state`).
 
-### 3.4 Live AI masking in Scan stage: pre-capture gating, lost-track hold, and controls
+### 3.4 Live AI masking in Scan stage: pre-capture gating, lost-track hold, and controls — merged, real run open
 
-Deferred follow-up to `agent/sam-fast` (after the multi-object test scene in `agent/ai-test-scene`). Live SAM 2.1 depth masking already exists under **Scan -> AI Mask (Experimental)** (`worker.rs`, `ui_ai.rs`, `ui_viewport.rs`), but three gaps remain before it guarantees zero unwanted background points during live scanning. **Still open 2026-12-03**; the [AI entry report](reports/2026-12-02-ai-entry.md) made the feature findable and added the Install AI Models path, but did not change these:
+Follow-up to `agent/sam-fast` (after the multi-object test scene in `agent/ai-test-scene`). **Merged 2026-12-03** as chain `live-ai-mask` (`c1b2b15`, squashed; report [live-ai-mask](reports/2026-12-03-live-ai-mask.md)). The three original gaps are closed in code and tests (no GPU or model needed):
 
-- **Pre-capture gating / Live Preview prompting:** `preview_worker` does not accept SAM 2.1 clicks yet, and hitting **Start Capture** starts fusing immediately while `latest_ai` is still `None`, so background points are recorded until the user clicks the object in the Colour inset. Gate recording or allow clicking/locking the object mask in Live Preview first.
-- **Hold on lost mask:** in `worker.rs`, if SAM 2.1 loses tracking or dips below `min_iou`, the worker falls back to passing the unmasked depth frame through instead of holding/skipping fusion for that frame, letting background points leak in.
-- **Discoverability and live controls:** surface the live AI toggle more prominently when enabled, add a **Reset mask** button, and support Shift/right-click **Exclude** points in the live Colour view.
+- **Pre-capture gating / Live Preview prompting: done.** While Scan -> AI Mask is on, a depth frame is fused only if it was cut to the locked object. Before the first click, frames are held (previewed, not tracked, not fused). The object can be locked in Live Preview before Start and the lock carries into the capture.
+- **Hold on lost mask: done.** A lost mask, an IoU below 0.5, a mask 12 or more frames old, a missing colour image / calibration or a mode without on-device depth hold the frame instead of passing the unmasked depth on. A frame with a lost or old mask still moves the tracker (`Tracker::register_track_only`) without fusing or storing a keyframe.
+- **Controls: done.** Reset Mask, Shift / right-click exclude, drag a box; the card is open once the models are installed; a mask left on can always be turned off (also without models or colour camera). Held frames are counted as `ai_held` in the capture record.
+- Replay of an AI-masked session prints a warning, because the mask is not recorded.
+
+**Still open** (the report's "Not verified" and "Next steps"):
+- The **mask is not recorded**, so a replay of such a session sees the unmasked depth and the < 0.0001 mm match does not hold for it.
+- **No real SAM 2.1 model, GPU or scanner run**; the real `Sam2VideoSegmenter` path and whether it accepts the "negative point + anchor positive" correction mid-sequence were tested only with a scripted fake. The `#[ignore]` live SAM tests were not run.
+- **Gestures not clicked through** (`ui_viewport.rs::live_mask_gestures` is tested through `action_from_gesture`, not egui input events); no `--auto` steps for these controls, no screenshots.
+- A moving scanner can let a few background pixels through at the mask's edge (the mask is one or two frames old); mask erosion by age is not done.
+- VCSEL / Hybrid / laser-line modes (host-built depth) hold everything with the mask on (`NoDepth`).
 
 ### 3.5 UI cleanup pass (after the 2026-12-01 test session; status 2026-12-03)
 
@@ -954,23 +981,37 @@ data, an earlier writer, staged moves, continued sessions, crash leftovers, repl
 laser planes); all were fixed with tests, listed in the report and the session log. The serial
 hash is an HMAC with a per-PC key.
 
-### 4.3 POP 4 over USB (2026-12-01/02) — phases 0-2 done, phase 3 next
+### 4.3 POP 4 over USB (2026-12-01/03) — phases 0-3 done for Full-field HD, review findings and field tests open
 
 Plan and evidence: [architecture/usb-transport.md](architecture/usb-transport.md), captures
-`docs/protocol/captures/2026-12-01-usb-probe.md` and `…-usb-streams.md`. Merged in `cb7d7af`
-(branch `agent/usb-plan`).
+`docs/protocol/captures/2026-12-01-usb-probe.md`, `…-usb-streams.md` and
+[2026-12-03-usb-phase3.md](protocol/captures/2026-12-03-usb-phase3.md). Phases 0-2 merged in
+`cb7d7af`; phase 3 in `039589a` with review fixes `4dd99d5` and the frame-counter / app script
+steps `4fa5cfa`.
 
 - **Works over Windows' own drivers:** the control API (the scanner's `zx_cmd.cgi` through the
   UVC extension unit's root shell), the file channel (calibration), and Full-field HD depth at
   12.4-12.7 fps (Wi-Fi: 6.5) with Wi-Fi accuracy (0.19 mm cylinder RMS on a can).
-- **Phase 2 done:** control and media sit behind transport traits with Wi-Fi behaviour unchanged;
-  the platform-independent USB link (shell, CGI control transport, unframed UVC frame decode, a
-  fake extension unit) is in `crates/scancraft-driver-revopoint/src/usb/`, 58 driver tests pass on
-  Windows. Probe tool `examples/usb_probe.rs`, helper scripts in `tools/usb/`.
-- **Open, needs the scanner and Windows:** phase 3, the Media Foundation / KS binding plus USB
-  discovery (the app still finds the POP 4 only by UDP and `connect` refuses `Usb`); colour (no
-  frames yet); Hybrid 640x2560 (stalls); a flat-target check; the long-command scripts leave a
-  file in the scanner's `/tmp` per query and the cleanup does not fit the 59-byte limit.
+- **Phase 3 done (2026-12-03, Windows only):** Media Foundation / KS binding in
+  `crates/scancraft-driver-revopoint/src/usb/windows.rs`, USB discovery, connect. Full-field HD
+  with Feature or Marker tracking: 12.6 fps, 0 lost, first frame after ~6 s. **A scripted app run
+  over USB worked** (find, connect, preview, scan, save, exact replay of 33 frames, 0.000 mm;
+  capture note §2.6).
+- **Open, review** ([phase 3 review](reports/2026-12-03-usb-phase3-review.md), 3 medium, 9 low;
+  2 low (docs) are done below, the rest belong to the USB session and most need the scanner and
+  Windows): a failed source is reopened with no pause, the `connect` script step can pick the
+  simulator, `disconnect` then `quit` does not wait for the stop sequence, the USB stop no longer
+  waits for the reader, and an unplug is never reported. No USB restart yet (`Control::reboot` has
+  no caller; nothing sends `sync; reboot` through selector 7). No automated test covers the USB
+  stream lifecycle.
+- **Done, review (2026-12-04 docs refresh):** HANDOFF §3 now says what to do when the media
+  server hangs over USB (Stop / Disconnect, wait about ten seconds, then a power cycle; the
+  Wi-Fi restart if the scanner is also on Wi-Fi), and the docs agree that a scripted app run over
+  USB worked. The USB restart itself is still open (above).
+- **Open, needs the scanner:** plug / unplug while the app runs, a scan with a moving scanner,
+  colour (no frames yet), VCSEL / Hybrid 640x2560 / laser modes over USB, a flat-target check,
+  and the transport shown in the app's device list (the list shows it in the scripted run; not
+  looked at in a window).
 
 ### 4.4 AI agent tool catalogue (MCP) (2026-12-02) — design, not built
 

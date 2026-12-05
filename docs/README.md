@@ -10,11 +10,11 @@ documents disagree, the one higher in this list wins.
 | Document | Content |
 | --- | --- |
 | [HANDOFF.md](HANDOFF.md) | Where the project stands, first steps on a new machine, rules for the scanner, next tests, known gaps |
-| [handover/2026-12-03-for-the-usb-session.md](handover/2026-12-03-for-the-usb-session.md) | Notes for the USB session: branches in flight, what meets USB, today's rules |
-| [open-issues.md](open-issues.md) | Ranked open issues (a dated "State on 2026-12-03" list), what is done and where, mesher / Clean / alignment measurements, user-requested features |
+| [handover/2026-12-03-for-the-usb-session.md](handover/2026-12-03-for-the-usb-session.md) | Dated note (2026-12-03) for the USB session: branches in flight, what meets USB, that day's rules; read it as of its date |
+| [open-issues.md](open-issues.md) | Ranked open issues (a dated "State on 2026-12-04" list), what is done and where, mesher / Clean / alignment measurements, user-requested features |
 | [architecture/scan-modes.md](architecture/scan-modes.md) | Every scan mode and tracking mode, which combine, measured status of each, open items |
 | [protocol/device-internals.md](protocol/device-internals.md) | Ground truth about the POP 4: control interface as a shell and its encoding rules, the DSP log, DSP reload on format change, the start order, the DSP's own name for every message, firmware v5.3.99 changes |
-| [architecture/usb-transport.md](architecture/usb-transport.md) | POP 4 over USB: what Windows and published notes show, the plan (Media Foundation + UVC extension unit), phases and test rules. Phases 0-2 are built and merged; phase 3 (the Windows binding and USB discovery) is next |
+| [architecture/usb-transport.md](architecture/usb-transport.md) | POP 4 over USB: what Windows and published notes show, the plan (Media Foundation + UVC extension unit), phases and test rules. Phases 0-3 are built and merged (phase 3: Windows binding and USB discovery, Full-field HD, a scripted app run); plug/unplug and a moving-scanner scan are open |
 | [architecture/scan-sessions.md](architecture/scan-sessions.md) | Projects, passes, alignment: the application's data model |
 | [architecture/splatting.md](architecture/splatting.md) | Gaussian-splat output |
 | [architecture/merge-and-ai.md](architecture/merge-and-ai.md) | Merging scans and AI object segmentation: decisions, Revo's approach, alignment test on real scans, plan |
@@ -25,6 +25,9 @@ documents disagree, the one higher in this list wins.
 | [architecture/ui-wording.md](architecture/ui-wording.md) | UI wording and button placement: the glossary, capitals and disabled-reason rules every text and button in the app follows |
 | [guides/adding-a-scanner.md](guides/adding-a-scanner.md) | Manual for bringing up another scanner: vendor export (no driver), the driver contract, phases with exit criteria, the conformance kit, safety, legal and a starter prompt for an AI agent. The kit was validated with a broken fake per check; no third-party device has been brought up with it yet |
 | [guides/scanner-bringup-checklist.md](guides/scanner-bringup-checklist.md) | The same bring-up as a tick-off checklist (one page per phase, exit criteria and safety sign-off) |
+| [reports/2026-12-03-usb-phase3-review.md](reports/2026-12-03-usb-phase3-review.md) | Post-merge review of USB phase 3: 3 medium, 9 low findings, for the USB session |
+| 2026-12-03 reports: [solid-surgery](reports/2026-12-03-solid-surgery.md), [align-rim-slide](reports/2026-12-03-align-rim-slide.md), [align-two-face](reports/2026-12-03-align-two-face.md), [ui-round-3](reports/2026-12-03-ui-round-3.md), [ui-round-4](reports/2026-12-03-ui-round-4.md), [live-ai-mask](reports/2026-12-03-live-ai-mask.md), [eval-coverage](reports/2026-12-03-eval-coverage.md), [scanner-guide](reports/2026-12-03-scanner-guide.md), [msvc-cross-build](reports/2026-12-03-msvc-cross-build.md), [docs-refresh](reports/2026-12-03-docs-refresh.md) | What each job changed, measured and left open |
+| 2026-12-04 reports: [docs-refresh](reports/2026-12-04-docs-refresh.md) | Status documents refreshed after the 2026-12-03 merges, with its review fixes |
 | [reports/](reports/) | Dated task reports: what was measured, on which commit, and what stayed open. Current at their date; the status documents above are the merged summary |
 
 ## Per-mode notebooks (current at the end, history above)

@@ -166,6 +166,24 @@ Cache tips:
 - Not done by the script: running `scancraft.exe` or the installer under Wine. Both are in the
   report; `test_installer_wine.sh` does the installer.
 
+## Dev build as a pool script step
+
+A dev build of `dev` can run as a plain script step on the agent pool: no model is used, and the
+files stay on the pool server (`ap artifacts <id>` fetches them):
+
+```
+ap start --profile large --base dev --no-local --timeout 3600 \
+  --artifacts "dist/*.zip dist/*.exe dist/*.tar.gz dist/SHA256SUMS dist/build-info.txt" \
+  --run '. ~/.cargo/env && (sudo apt-get update -qq; sudo apt-get install -y -qq clang lld llvm xvfb) >/dev/null && packaging/cross/setup_wine.sh && SCANCRAFT_ACCEPT_MSVC_LICENSE=1 DRY_RUN=1 OUT=$PWD/dist packaging/cross/dev_release.sh'
+```
+
+- `setup_wine.sh` comes first because the installer needs Wine and a fresh sandbox has none.
+  Without it `build_windows.sh` builds no installer, and `dev_release.sh` stops with "missing
+  ...exe" (also with `DRY_RUN=1`).
+- `DRY_RUN=1` builds and summarises but creates **no GitHub release** (`dev_release.sh`).
+- Set `SCANCRAFT_ACCEPT_MSVC_LICENSE=1` only if you accept Microsoft's licence terms for the MSVC
+  CRT and Windows SDK yourself (see above). The project owner has, for the agent pool's builds.
+
 ## Publishing
 
 `dev_release.sh` creates a **draft** release only; nobody has to publish it. The tag must not
