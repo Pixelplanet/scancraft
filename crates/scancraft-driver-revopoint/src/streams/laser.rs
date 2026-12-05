@@ -233,7 +233,9 @@ impl ModeStream for LaserLines {
         ctl.preisp("0xb04 1").await?;
         ctl.preisp(&format!("0x910 {}", laser_frame_us())).await?;
         ctl.preisp(&format!("0x911 {}", p.laser_exposure_us * 500 / 950)).await?;
-        ctl.preisp(&format!("0x48d {}", p.laser_luminance)).await?;
+        // Test switch `SCANCRAFT_LASER_LUMA`: this laser luminance instead of the preset's.
+        let luminance = env_u32("SCANCRAFT_LASER_LUMA").map_or(p.laser_luminance, |v| v.min(255));
+        ctl.preisp(&format!("0x48d {luminance}")).await?;
         let exposure = *self.exposure_us.lock().unwrap();
         ctl.preisp(&format!("0xb08 {exposure}")).await?;
         ctl.preisp("0xb04 1").await?;
