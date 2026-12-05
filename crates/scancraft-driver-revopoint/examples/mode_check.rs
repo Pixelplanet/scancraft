@@ -134,7 +134,7 @@ async fn main() {
         }
     };
     let started = t0.elapsed().as_secs_f32();
-    let (mut n, mut with_geometry, mut tracked, mut lost) = (0usize, 0usize, 0usize, 0usize);
+    let (mut n, mut with_geometry, mut tracked, mut lost, mut idle) = (0usize, 0usize, 0usize, 0usize, 0usize);
     let (mut points, mut coverage, mut ms) = (0usize, 0.0f32, 0.0f32);
     let (mut has_depth, mut has_ir, mut has_fringes, mut has_color, mut has_imu) = (0, 0, 0, 0, 0);
     // IR brightness over frames 5.. (the first frames come before the exposure messages):
@@ -187,6 +187,8 @@ async fn main() {
         if let Some(status) = p.process(&frame, &mut tracker) {
             match status.state {
                 TrackingState::Lost => lost += 1,
+                // Idle: the tracker registered nothing (too sparse, no pose); not "tracked".
+                TrackingState::Idle => idle += 1,
                 _ => tracked += 1,
             }
             if verbose {
@@ -244,7 +246,7 @@ async fn main() {
             100.0 * coverage / g,
             ms / n.max(1) as f32
         );
-        println!("  tracking (static scene): {tracked} tracked, {lost} lost, {} keyframes", tracker.keyframes().len());
+        println!("  tracking (static scene): {tracked} tracked, {idle} idle (nothing registered), {lost} lost, {} keyframes", tracker.keyframes().len());
     }
     std::process::exit(if n == 0 {
         2

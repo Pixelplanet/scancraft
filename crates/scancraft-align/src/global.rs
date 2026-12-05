@@ -766,7 +766,7 @@ mod tests {
         let mut c = candidate((2000, 0.01), (2000, 0.01));
         c.alignment.quality.shell = Some(crate::quality::Shell { pairs: 4000, fraction, offset_mm: -2.5, iqr_mm: 0.2, piercing: 0.0 });
         c.reverse.shell = c.alignment.quality.shell;
-        c.outline = Some(OutlineMatch { comparable: 4000, target_openings: 6, source_openings: 6, matched, unmatched: 6 - matched, unmatched_mm2, shared_openings: 0, shared_mm2: 0.0, verdict: if unmatched_mm2 > 3.0 { crate::outline::OutlineVerdict::Disagrees } else { crate::outline::OutlineVerdict::Agrees } });
+        c.outline = Some(OutlineMatch { comparable: 4000, target_openings: 6, source_openings: 6, matched, unmatched: 12 - matched, unmatched_mm2, shared_openings: 0, shared_mm2: 0.0, verdict: if unmatched_mm2 > 3.0 { crate::outline::OutlineVerdict::Disagrees } else { crate::outline::OutlineVerdict::Agrees } });
         c
     }
 

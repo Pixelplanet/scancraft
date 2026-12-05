@@ -69,3 +69,7 @@ impl PoseEstimator for DotsPose {
         true
     }
 }
+
+#[cfg(test)]
+#[path = "dots_color_repro.rs"]
+mod color_repro;
