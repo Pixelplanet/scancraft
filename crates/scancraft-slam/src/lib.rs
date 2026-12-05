@@ -677,7 +677,11 @@ impl Tracker {
                 if self.registration_model.is_empty() {
                     return self.start_world(&oriented, &source, depth);
                 }
-                return self.apply_fixed_pose(&oriented, &source, depth);
+                return self.apply_fixed_pose(&oriented, &source, depth, true);
+            }
+            // Fewer points still: the pose is known, so follow it, but keep nothing.
+            if fixed && !self.registration_model.is_empty() && !matches!(self.seed_state, SeedState::Pending { .. }) {
+                return self.apply_fixed_pose(&oriented, &source, depth, false);
             }
             return self.status(0, 0.0, 0.0, None, false);
         }
@@ -699,7 +703,7 @@ impl Tracker {
         // observed surface (the object stays where it was in view), constant velocity, and the
         // last pose. If none aligns, re-locate against stored keyframes.
         if matches!(self.hint, Some(PoseHint { kind: HintKind::Fixed, .. })) {
-            return self.apply_fixed_pose(&oriented, &source, depth);
+            return self.apply_fixed_pose(&oriented, &source, depth, true);
         }
 
         let mut guesses = Vec::with_capacity(4);
@@ -816,8 +820,9 @@ impl Tracker {
         self.status(source.len(), 0.0, 0.0, Some(id), false)
     }
 
-    /// Takes the hint's fixed pose as is (no alignment); keyframe when the sensor has moved.
-    fn apply_fixed_pose(&mut self, oriented: &[(Vec3, Vec3)], source: &[(Vec3, Vec3)], depth: Option<(&DepthMap, PinholeIntrinsics)>) -> TrackingStatus {
+    /// Takes the hint's fixed pose as is (no alignment); with `keep`, a keyframe when the sensor
+    /// has moved.
+    fn apply_fixed_pose(&mut self, oriented: &[(Vec3, Vec3)], source: &[(Vec3, Vec3)], depth: Option<(&DepthMap, PinholeIntrinsics)>, keep: bool) -> TrackingStatus {
         let Some(PoseHint { pose, .. }) = self.hint else { return self.status(0, 0.0, 0.0, None, false) };
         let conflict = depth.map_or(0.0, |(d, k)| self.visibility_conflict(&pose, d, k));
         let step = compose(&pose, &self.current_pose.inverse());
@@ -827,7 +832,7 @@ impl Tracker {
         self.unconfirmed = None;
         self.lost_frames = 0;
         self.state = TrackingState::Tracking;
-        let keyframe = (!self.track_only && self.is_new_keyframe()).then(|| self.store_keyframe(oriented, source, 0.0, conflict, depth.map(|(d, _)| d)));
+        let keyframe = (keep && !self.track_only && self.is_new_keyframe()).then(|| self.store_keyframe(oriented, source, 0.0, conflict, depth.map(|(d, _)| d)));
         self.status(source.len(), 0.0, conflict, keyframe, false)
     }
 
@@ -1216,6 +1221,20 @@ mod tests {
         let moved = Transform { translation: Vec3::new(5.0, 0.0, 0.0), ..Transform::default() };
         let back = t.register_with(&cloud, None, fixed(moved));
         assert_eq!(back.state, TrackingState::Tracking);
+        assert_eq!(t.keyframes().len(), 2);
+
+        // A frame too sparse to keep follows the fixed pose but stores nothing (it used to repeat
+        // the previous state, e.g. Lost, without looking at the pose).
+        t.skip_frame_as_lost();
+        let mut few = PointCloud::new();
+        for i in 0..4 {
+            few.push(Point3D::new([i as f32 * 10.0, 300.0, 0.0]).with_normal([0.0, -1.0, 0.0]));
+        }
+        let far = Transform { translation: Vec3::new(20.0, 0.0, 0.0), ..Transform::default() };
+        let followed = t.register_with(&few, None, fixed(far));
+        assert_eq!(followed.state, TrackingState::Tracking);
+        assert!((followed.current_pose.translation - far.translation).length() < 1e-6);
+        assert_eq!(followed.keyframe, None);
         assert_eq!(t.keyframes().len(), 2);
 
         // Lost from the very first frame (run B's pattern) also recovers.

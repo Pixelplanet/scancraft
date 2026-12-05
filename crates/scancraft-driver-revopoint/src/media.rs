@@ -14,8 +14,10 @@ use glam::{Quat, Vec3};
 use scancraft_core::{DepthMap, ImuSample, RgbImage};
 
 pub const PACKET_MAGIC: [u8; 4] = [0x44, 0x33, 0x22, 0x11];
-/// Largest packet we accept; 640x512x4 compresses to < 1 MB, larger means a false magic match.
-const MAX_PACKET_LEN: usize = 4 * 1024 * 1024;
+/// Largest packet we accept. Wi-Fi frames compress to < 1 MB, but recorded USB frames are stored
+/// uncompressed: Cross Lines + Color is 2560x1024x2 = 5.2 MB (4 MB refused every such recording,
+/// 2026-12-05). A false magic match is still caught by the QuickLZ header repeating the length.
+const MAX_PACKET_LEN: usize = 16 * 1024 * 1024;
 /// Bytes of in-band header at the start of every decompressed frame (81 observed, rounded up).
 pub const FRAME_HEADER_LEN: usize = 128;
 /// Raw depth unit of the POP 4 z16 plane.

@@ -937,7 +937,15 @@ mod tests {
             }
             let spec = StreamSpec { output_fmt: 0, display_type: 0, width: w as u32, height: h as u32, media_query: String::new(), layout };
             let live = decode_uvc(&spec, &frame).unwrap();
-            let replayed = crate::media::FrameDecoder::new(layout, w as u32, h as u32).decode(&stored_packet(&frame)).unwrap();
+            // As the recorder writes it: magic, length, stored packet; the parser must take it back.
+            let packet = stored_packet(&frame);
+            let mut wire = crate::media::PACKET_MAGIC.to_vec();
+            wire.extend_from_slice(&(packet.len() as u32).to_le_bytes());
+            wire.extend_from_slice(&packet);
+            let mut parser = crate::media::PacketParser::default();
+            parser.push(&wire);
+            assert_eq!(parser.next_packet().as_deref(), Some(packet.as_slice()), "{layout:?}: the recorded packet is not parsed back");
+            let replayed = crate::media::FrameDecoder::new(layout, w as u32, h as u32).decode(&packet).unwrap();
             assert_eq!(replayed.ir_left.data, live.ir_left.data, "{layout:?}");
             assert_eq!(replayed.ir_right.data, live.ir_right.data, "{layout:?}");
             assert_eq!(replayed.extra_planes.len(), live.extra_planes.len(), "{layout:?}");
