@@ -32,6 +32,45 @@ pub struct MarkerTrackerConfig {
     pub grow_max_rms_mm: f32,
     /// Keep per-frame observations for Global Marker refinement (`global::refine_map`).
     pub record_observations: bool,
+    /// [`DetectorConfig::suppress_lines_px`] for raw (unrectified) pairs, i.e. the laser-line
+    /// modes, whose lines cross the markers.
+    #[serde(default = "default_raw_line_suppress_px")]
+    pub raw_line_suppress_px: usize,
+    /// [`DetectorConfig::min_peak`] and [`DetectorConfig::min_contrast`] for raw pairs: the
+    /// laser-line modes light the markers only with the dim fill LED (peaks 35-90 of 255 over USB
+    /// on 2026-12-05). With the limits for lit images (60 / 35) and no line suppression the
+    /// detector found 1-2 of about 15 visible markers per frame; with both, all of them.
+    #[serde(default = "default_raw_min_peak")]
+    pub raw_min_peak: u8,
+    #[serde(default = "default_raw_min_contrast")]
+    pub raw_min_contrast: f32,
+    /// [`DetectorConfig::max_elongation`] and [`DetectorConfig::max_bright_ring`] for raw pairs:
+    /// unrectified, the wider-angled right camera sees markers on a turntable more obliquely
+    /// (elongation up to ~4), and the line opening leaves faint line remains in the ring.
+    #[serde(default = "default_raw_max_elongation")]
+    pub raw_max_elongation: f32,
+    #[serde(default = "default_raw_max_bright_ring")]
+    pub raw_max_bright_ring: f32,
+}
+
+fn default_raw_line_suppress_px() -> usize {
+    3
+}
+
+fn default_raw_min_peak() -> u8 {
+    25
+}
+
+fn default_raw_min_contrast() -> f32 {
+    15.0
+}
+
+fn default_raw_max_elongation() -> f32 {
+    4.0
+}
+
+fn default_raw_max_bright_ring() -> f32 {
+    0.1
 }
 
 impl Default for MarkerTrackerConfig {
@@ -47,6 +86,11 @@ impl Default for MarkerTrackerConfig {
             merge_mm: 5.0,
             grow_max_rms_mm: 0.3,
             record_observations: false,
+            raw_line_suppress_px: default_raw_line_suppress_px(),
+            raw_min_peak: default_raw_min_peak(),
+            raw_min_contrast: default_raw_min_contrast(),
+            raw_max_elongation: default_raw_max_elongation(),
+            raw_max_bright_ring: default_raw_max_bright_ring(),
         }
     }
 }
@@ -292,9 +336,23 @@ impl MarkerTracker {
         } else {
             self.config.detector.clone()
         };
-        let raw_left = detect_markers(&ir.left, &detector);
+        let mut detector = detector;
+        if raw_cameras.is_some() {
+            if detector.suppress_lines_px == 0 {
+                detector.suppress_lines_px = self.config.raw_line_suppress_px;
+            }
+            detector.min_peak = detector.min_peak.min(self.config.raw_min_peak);
+            detector.min_contrast = detector.min_contrast.min(self.config.raw_min_contrast);
+            detector.max_elongation = detector.max_elongation.max(self.config.raw_max_elongation);
+            detector.max_bright_ring = detector.max_bright_ring.max(self.config.raw_max_bright_ring);
+        }
+        // Left and right in parallel: on the 1280x1024 laser pairs each takes ~10 ms.
+        let (raw_left, mut right) = std::thread::scope(|scope| {
+            let other = scope.spawn(|| detect_markers(right, &detector));
+            let left = detect_markers(&ir.left, &detector);
+            (left, other.join().expect("marker detection thread"))
+        });
         let mut left = raw_left.clone();
-        let mut right = detect_markers(right, &detector);
         if let Some(r) = raw_cameras {
             for (dots, camera) in [(&mut left, &r.left), (&mut right, &r.right)] {
                 for d in dots.iter_mut() {

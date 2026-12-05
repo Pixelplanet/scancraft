@@ -7014,6 +7014,7 @@ dependencies = [
  "scancraft-hybrid",
  "scancraft-io",
  "scancraft-laser",
+ "scancraft-markers",
  "scancraft-pipeline",
  "scancraft-slam",
  "scancraft-stereo",

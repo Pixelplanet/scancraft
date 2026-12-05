@@ -205,7 +205,10 @@ impl ModeStream for LaserLines {
         // keeps the markers at one brightness but far below the then much brighter laser lines;
         // markers crossed by a line were no longer detected (2-4 of ~10 triangulated, tracking
         // lost). From level 20 on, 7-9 markers carry the pose (measured 2026-11-10).
-        let fill = fill.max(MIN_FILL_LED);
+        // Test switch `SCANCRAFT_LASER_FILL_LED`: this level instead (Revo sends 9-149 depending
+        // on preset and gain).
+        let fill = env_u32("SCANCRAFT_LASER_FILL_LED").map_or(fill.max(MIN_FILL_LED), |v| v.min(255));
+        log::info!("laser IR fill LED level {fill}");
         // Revo Scan 6 on firmware v5.3.99, Cross Lines + Marker (sdk.log 2026-11-10 09:23:47..50;
         // the DSP log of that session names the messages): projector type, white LED off, IR
         // fill LED for the markers, laser diodes on, frame time, camera exposure (500 us for

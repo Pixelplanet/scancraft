@@ -38,6 +38,12 @@ pub struct DetectorConfig {
     /// Largest fraction of ring pixels allowed above the region threshold (rejects regions that
     /// continue outside, e.g. stripes and edges).
     pub max_bright_ring: f32,
+    /// Line removal before detection, 0 = none: bright lines narrower than `2 * r + 1` px (laser
+    /// lines) are found with a grey-level opening of this half size and filled from the pixels
+    /// beside them (see [`remove_thin_lines`]). A line across a marker otherwise sets its peak,
+    /// the region becomes the line and the marker is rejected.
+    #[serde(default)]
+    pub suppress_lines_px: usize,
 }
 
 impl Default for DetectorConfig {
@@ -53,6 +59,7 @@ impl Default for DetectorConfig {
             min_fill: 0.7,
             ring_px: 3,
             max_bright_ring: 0.04,
+            suppress_lines_px: 0,
         }
     }
 }
@@ -73,18 +80,313 @@ pub struct Marker2D {
     pub contrast: f32,
 }
 
+/// Brightness, grey levels, by which a pixel must exceed the opened image to count as a line pixel.
+const LINE_MIN_EXCESS: u8 = 30;
+/// A piece of the line mask whose minor semi-axis is at most `r + 1.5` px is a line when its major
+/// semi-axis is at least this many times that: longer than any marker the tracker accepts
+/// (elongation up to 4), so the core of an oblique marker, which the opening also removes, is
+/// never filled as a line.
+const LINE_MIN_LENGTH_FACTOR: f64 = 4.5;
+
+/// Minimum (`MIN`) or maximum over windows of `2r + 1` along rows (`horizontal`) or columns, by
+/// doubling: windows of 2, 4, ... values, then two overlapping ones give `2r + 1` (three
+/// operations per value for r = 3). Every step runs over whole rows, so it vectorises in both
+/// directions. Outside the image counts as neutral (never selected).
+fn running_extreme<const MIN: bool>(src: &[u8], dst: &mut [u8], w: usize, h: usize, r: usize, horizontal: bool) {
+    #[inline(always)]
+    fn op<const MIN: bool>(a: u8, b: u8) -> u8 {
+        if MIN {
+            a.min(b)
+        } else {
+            a.max(b)
+        }
+    }
+    let k = 2 * r + 1;
+    let neutral = if MIN { 255u8 } else { 0u8 };
+    if horizontal {
+        let n = w + 2 * r;
+        let (mut cur, mut next) = (vec![neutral; n], vec![neutral; n]);
+        for y in 0..h {
+            cur.fill(neutral);
+            cur[r..r + w].copy_from_slice(&src[y * w..(y + 1) * w]);
+            // cur[x] = extreme of the `span` values from x.
+            let mut span = 1;
+            while 2 * span <= k {
+                for ((o, &a), &b) in next[..n - span].iter_mut().zip(&cur[..n - span]).zip(&cur[span..]) {
+                    *o = op::<MIN>(a, b);
+                }
+                std::mem::swap(&mut cur, &mut next);
+                span *= 2;
+            }
+            let out = &mut dst[y * w..(y + 1) * w];
+            for ((o, &a), &b) in out.iter_mut().zip(&cur[..w]).zip(&cur[k - span..k - span + w]) {
+                *o = op::<MIN>(a, b);
+            }
+        }
+    } else {
+        // Padded row j holds image row j - r.
+        let n = h + 2 * r;
+        let mut cur = vec![neutral; n * w];
+        cur[r * w..(r + h) * w].copy_from_slice(&src[..w * h]);
+        let mut span = 1;
+        while 2 * span <= k {
+            for j in 0..n - span {
+                let (head, tail) = cur.split_at_mut((j + span) * w);
+                for (a, &b) in head[j * w..(j + 1) * w].iter_mut().zip(&tail[..w]) {
+                    *a = op::<MIN>(*a, b);
+                }
+            }
+            span *= 2;
+        }
+        for i in 0..h {
+            let out = &mut dst[i * w..(i + 1) * w];
+            let (a, b) = (&cur[i * w..(i + 1) * w], &cur[(i + k - span) * w..(i + k - span + 1) * w]);
+            for ((o, &x), &y) in out.iter_mut().zip(a).zip(b) {
+                *o = op::<MIN>(x, y);
+            }
+        }
+    }
+}
+
+/// Grey-level opening with a `(2r+1)` square (separable minimum, then maximum). Bright
+/// structures narrower than the square vanish; wider ones keep their level.
+pub fn grey_opening(img: &[u8], w: usize, h: usize, r: usize) -> Vec<u8> {
+    let mut a = vec![0u8; w * h];
+    let mut b = vec![0u8; w * h];
+    running_extreme::<true>(&img[..w * h], &mut a, w, h, r, true);
+    running_extreme::<true>(&a, &mut b, w, h, r, false);
+    running_extreme::<false>(&b, &mut a, w, h, r, true);
+    running_extreme::<false>(&a, &mut b, w, h, r, false);
+    b
+}
+
+/// The laser-line image prepared for marker detection by [`remove_thin_lines`].
+pub struct LineRemoval {
+    /// The opening with the lines filled: lines gone, each marker's beaded surface a flat plateau.
+    pub cleaned: Vec<u8>,
+    /// The original image with the lines filled: every marker keeps its own shape.
+    pub filled: Vec<u8>,
+    /// The line pixels that were filled.
+    pub lines: Vec<bool>,
+}
+
+/// Prepares a laser-line image for marker detection: removes bright lines narrower than `2r + 1`
+/// px and flattens the speckled surface of the markers.
+///
+/// 1. the [`grey_opening`] removes the lines and turns each marker's beaded surface into a flat
+///    plateau (without it the half-height region follows single beads and the centre is noisy);
+/// 2. pixels more than [`LINE_MIN_EXCESS`] above the opening form the mask. Its connected pieces
+///    that are thin (minor semi-axis at most `r + 1.5` px) and longer than any accepted marker
+///    ([`LINE_MIN_LENGTH_FACTOR`]), or larger than any marker the opening can
+///    remove (`4 (2r+1)²` px: line grids of the cross modes), are lines;
+/// 3. line pixels are filled across the line: the value is interpolated between the nearest
+///    unmasked pixels along the row or the column, whichever gap is shorter, from the opening for
+///    `cleaned` and from the original for `filled`. The plain opening keeps the disc's level on
+///    the line just outside the rim ("ears"), which pulls the centre of a marker crossed
+///    off-centre towards the line;
+///
+/// [`detect_markers`] finds the markers on `cleaned`, then the ones the opening removed (small or
+/// oblique) on `filled`.
+pub fn remove_thin_lines(img: &[u8], w: usize, h: usize, r: usize) -> LineRemoval {
+    let img = &img[..w * h];
+    let opened = grey_opening(img, w, h, r);
+    let mask: Vec<bool> = img.iter().zip(&opened).map(|(&v, &o)| v.saturating_sub(o) > LINE_MIN_EXCESS).collect();
+    let mut cleaned = opened.clone();
+    let mut filled = img.to_vec();
+    if !mask.iter().any(|&m| m) {
+        return LineRemoval { cleaned, filled, lines: vec![false; w * h] };
+    }
+
+    // Sort the pieces (8-connected) into lines and the rest (marker parts, beads).
+    let mut line = vec![false; w * h];
+    let mut seen = vec![false; w * h];
+    let mut stack: Vec<u32> = Vec::new();
+    let mut piece: Vec<u32> = Vec::new();
+    let max_minor = r as f64 + 1.5;
+    let min_line_major = LINE_MIN_LENGTH_FACTOR * max_minor;
+    let max_marker_area = 4 * (2 * r + 1) * (2 * r + 1);
+    for start in 0..w * h {
+        if !mask[start] || seen[start] {
+            continue;
+        }
+        seen[start] = true;
+        stack.push(start as u32);
+        piece.clear();
+        let (mut sx, mut sy, mut sxx, mut syy, mut sxy) = (0f64, 0f64, 0f64, 0f64, 0f64);
+        while let Some(i) = stack.pop() {
+            piece.push(i);
+            let (xi, yi) = (i as usize % w, i as usize / w);
+            // Moments only while the piece could still be a marker; past that it is a line.
+            if piece.len() <= max_marker_area {
+                let (x, y) = (xi as f64, yi as f64);
+                sx += x;
+                sy += y;
+                sxx += x * x;
+                syy += y * y;
+                sxy += x * y;
+            }
+            for ny in yi.saturating_sub(1)..=(yi + 1).min(h - 1) {
+                for nx in xi.saturating_sub(1)..=(xi + 1).min(w - 1) {
+                    let j = ny * w + nx;
+                    if mask[j] && !seen[j] {
+                        seen[j] = true;
+                        stack.push(j as u32);
+                    }
+                }
+            }
+        }
+        let is_line = piece.len() > max_marker_area || {
+            let n = piece.len() as f64;
+            let (mx, my) = (sx / n, sy / n);
+            let cxx = sxx / n - mx * mx + 1.0 / 12.0;
+            let cyy = syy / n - my * my + 1.0 / 12.0;
+            let cxy = sxy / n - mx * my;
+            let (tr, det) = (cxx + cyy, cxx * cyy - cxy * cxy);
+            let disc = (tr * tr / 4.0 - det).max(0.0).sqrt();
+            let (l1, l2) = (tr / 2.0 + disc, (tr / 2.0 - disc).max(1e-12));
+            let (major, minor) = (2.0 * l1.sqrt(), 2.0 * l2.sqrt());
+            minor <= max_minor && major >= min_line_major
+        };
+        if is_line {
+            for &i in &piece {
+                line[i as usize] = true;
+            }
+        }
+    }
+
+    // Fill each line pixel across the line: find the gap of masked pixels around it along the
+    // row and the column (each side scanned up to `MAX_GAP`, longer counts as no end), take the
+    // shorter one and interpolate between its ends.
+    const MAX_GAP: usize = 32;
+    let side = |i: usize, step: isize, count: usize| -> Option<usize> {
+        // Distance to the first unmasked pixel in direction `step`, at most `count` steps away.
+        let mut j = i as isize;
+        for d in 1..=count.min(MAX_GAP) {
+            j += step;
+            if !mask[j as usize] {
+                return Some(d);
+            }
+        }
+        None
+    };
+    for i in 0..w * h {
+        if !line[i] {
+            continue;
+        }
+        let (x, y) = (i % w, i / w);
+        // (distance back, distance forward, stride) of the row and of the column.
+        let row = (side(i, -1, x), side(i, 1, w - 1 - x), 1usize);
+        let col = (side(i, -(w as isize), y), side(i, w as isize, h - 1 - y), w);
+        let gap = |g: &(Option<usize>, Option<usize>, usize)| match g {
+            (Some(a), Some(b), _) => a + b,
+            (Some(a), None, _) | (None, Some(a), _) => MAX_GAP + a,
+            (None, None, _) => usize::MAX,
+        };
+        let pick = if gap(&row) <= gap(&col) { row } else { col };
+        let fill = |src: &[u8]| -> u8 {
+            match pick {
+                (Some(a), Some(b), stride) => {
+                    let (va, vb) = (src[i - a * stride] as f32, src[i + b * stride] as f32);
+                    (va + a as f32 / (a + b) as f32 * (vb - va)).round() as u8
+                }
+                (Some(a), None, stride) => src[i - a * stride],
+                (None, Some(b), stride) => src[i + b * stride],
+                (None, None, _) => opened[i],
+            }
+        };
+        cleaned[i] = fill(&opened);
+        filled[i] = fill(img);
+    }
+    LineRemoval { cleaned, filled, lines: line }
+}
+
 /// Detects marker dots in an 8-bit single-channel image.
 pub fn detect_markers(image: &RgbImage, config: &DetectorConfig) -> Vec<Marker2D> {
     if image.channels != 1 || image.data.len() < (image.width * image.height) as usize {
         return Vec::new();
     }
     let (w, h) = (image.width as usize, image.height as usize);
-    let img = &image.data;
-    let mean = box_mean(img, w, h, config.background_radius);
+    if config.suppress_lines_px == 0 {
+        let img = &image.data[..w * h];
+        return detect_in(img, &box_mean(img, w, h, config.background_radius), w, h, config);
+    }
+    let removal = remove_thin_lines(&image.data[..w * h], w, h, config.suppress_lines_px);
+    // One local mean for both passes: the two images differ only by beads and small markers,
+    // which hardly move a mean over a (2 * background_radius + 1)² window.
+    let mean = box_mean(&removal.cleaned, w, h, config.background_radius);
+    let lines = &removal.lines;
+    // A saturated region the opening kept where three or more line arms meet is a crossing of
+    // lines (their union holds the opening's square), not a marker; a marker crossed by one line
+    // has two arms. (Lines crossing at a shallow angle overlap over a strip with two arms and
+    // are not caught; the POP 4 shows one fan of parallel lines per camera image.)
+    let mut kept: Vec<Marker2D> =
+        detect_in(&removal.cleaned, &mean, w, h, config).into_iter().filter(|m| m.peak < CROSSING_MIN_PEAK || line_arms(lines, w, h, m) < 3).collect();
+    // Markers too small or too oblique for the opening, found on the line-filled original: ones
+    // it removed are added, ones it cut down to a small piece of their middle (the original shows
+    // a clearly larger region at the same place) replace that piece. Smaller regions inside a
+    // marker found above are its beads and are skipped. An added one must not touch a filled line
+    // (the remains of a marker that joined the line and was filled with it) and must not sit on
+    // a plateau of the opening (a bead cluster of a marker the first pass missed: the markers
+    // this pass is for were removed by the opening and left none).
+    let primary = kept.len();
+    for m in detect_in(&removal.filled, &mean, w, h, config) {
+        let near = (0..primary).find(|&i| (kept[i].x - m.x).hypot(kept[i].y - m.y) <= kept[i].major.max(m.major).max(1.5));
+        match near {
+            Some(i) if m.area > 1.2 * kept[i].area => kept[i] = m,
+            Some(_) => {}
+            None => {
+                let (cx, cy) = ((m.x.round() as usize).min(w - 1), (m.y.round() as usize).min(h - 1));
+                let on_plateau = removal.cleaned[cy * w + cx] as f32 - mean[cy * w + cx] >= config.min_contrast;
+                if !on_plateau && !touches(lines, &removal.filled, w, h, &m) {
+                    kept.push(m);
+                }
+            }
+        }
+    }
+    kept
+}
+
+/// Peak (in the opened image) from which a marker with three or more line arms around it is taken
+/// for a crossing of lines.
+const CROSSING_MIN_PEAK: f32 = 200.0;
+
+/// Number of separate runs of line pixels on a circle just outside the marker.
+fn line_arms(lines: &[bool], w: usize, h: usize, m: &Marker2D) -> usize {
+    const SAMPLES: usize = 72;
+    let radius = m.major + 3.0;
+    let on: Vec<bool> = (0..SAMPLES)
+        .map(|k| {
+            let t = k as f32 / SAMPLES as f32 * std::f32::consts::TAU;
+            let (x, y) = ((m.x + radius * t.cos()).round(), (m.y + radius * t.sin()).round());
+            x >= 0.0 && y >= 0.0 && (x as usize) < w && (y as usize) < h && lines[y as usize * w + x as usize]
+        })
+        .collect();
+    (0..SAMPLES).filter(|&k| on[k] && !on[(k + SAMPLES - 1) % SAMPLES]).count()
+}
+
+/// Whether a filled line pixel borders the marker's region: within its major semi-axis + 1.5 px
+/// of the centre, with a non-line neighbour at half height or above in `img`.
+fn touches(lines: &[bool], img: &[u8], w: usize, h: usize, m: &Marker2D) -> bool {
+    let r = m.major + 1.5;
+    let half = m.peak - 0.5 * m.contrast;
+    let (x0, x1) = ((m.x - r).floor().max(0.0) as usize, ((m.x + r).ceil() as usize).min(w - 1));
+    let (y0, y1) = ((m.y - r).floor().max(0.0) as usize, ((m.y + r).ceil() as usize).min(h - 1));
+    (y0..=y1).any(|y| {
+        (x0..=x1).any(|x| {
+            lines[y * w + x]
+                && (x as f32 - m.x).hypot(y as f32 - m.y) <= r
+                && (y.saturating_sub(1)..=(y + 1).min(h - 1))
+                    .any(|ny| (x.saturating_sub(1)..=(x + 1).min(w - 1)).any(|nx| !lines[ny * w + nx] && img[ny * w + nx] as f32 >= half))
+        })
+    })
+}
+
+/// [`detect_markers`] on one prepared image with its local mean ([`box_mean`]).
+fn detect_in(img: &[u8], mean: &[f32], w: usize, h: usize, config: &DetectorConfig) -> Vec<Marker2D> {
 
     let candidate: Vec<bool> = img
         .iter()
-        .zip(&mean)
+        .zip(mean)
         .map(|(&v, &m)| v >= config.min_peak && v as f32 - m >= config.min_contrast)
         .collect();
 
@@ -370,6 +672,295 @@ pub(crate) mod tests {
             assert!((m.x - x).hypot(m.y - y) < 0.05, "centre {m:?} vs ({x}, {y})");
             assert!((m.major - a.max(b)).abs() < 0.6 && (m.minor - a.min(b)).abs() < 0.6, "axes {m:?}");
         }
+    }
+
+    /// The detector limits the tracker uses for raw laser-line pairs.
+    fn raw_pair_limits() -> DetectorConfig {
+        DetectorConfig { suppress_lines_px: 3, min_peak: 25, min_contrast: 15.0, max_bright_ring: 0.1, max_elongation: 4.0, ..DetectorConfig::default() }
+    }
+
+    /// Draws a saturated laser line `width` px wide through (x, y) with the given slope (x per row).
+    fn draw_line(img: &mut RgbImage, x: f32, y: f32, slope: f32, width: usize) {
+        let w = img.width as usize;
+        for row in 0..img.height as usize {
+            let cx = x + slope * (row as f32 - y);
+            let x0 = (cx - width as f32 / 2.0).round() as i64;
+            for dx in 0..width as i64 {
+                if (0..w as i64).contains(&(x0 + dx)) {
+                    img.data[row * w + (x0 + dx) as usize] = 255;
+                }
+            }
+        }
+    }
+
+    /// Draws a saturated laser line `width` px high through (x, y) with the given slope (y per
+    /// column): a line along the rows.
+    fn draw_hline(img: &mut RgbImage, x: f32, y: f32, slope: f32, width: usize) {
+        let (w, h) = (img.width as usize, img.height as usize);
+        for col in 0..w {
+            let cy = y + slope * (col as f32 - x);
+            let y0 = (cy - width as f32 / 2.0).round() as i64;
+            for dy in 0..width as i64 {
+                if (0..h as i64).contains(&(y0 + dy)) {
+                    img.data[(y0 + dy) as usize * w + col] = 255;
+                }
+            }
+        }
+    }
+
+    /// Draws a saturated line `width` px wide through (x, y) at `angle` rad, over the whole image.
+    fn draw_line_at(img: &mut RgbImage, x: f32, y: f32, angle: f32, width: f32) {
+        let (w, h) = (img.width as usize, img.height as usize);
+        let (nx, ny) = (-angle.sin(), angle.cos());
+        for py in 0..h {
+            for px in 0..w {
+                if ((px as f32 - x) * nx + (py as f32 - y) * ny).abs() <= width / 2.0 {
+                    img.data[py * w + px] = 255;
+                }
+            }
+        }
+    }
+
+    fn nearest(found: &[Marker2D], x: f32, y: f32) -> Option<&Marker2D> {
+        found.iter().min_by(|p, q| (p.x - x).hypot(p.y - y).total_cmp(&(q.x - x).hypot(q.y - y)))
+    }
+
+    #[test]
+    fn fast_opening_equals_the_plain_square_opening() {
+        let mut rng = Lcg(11);
+        for &(w, h, r) in &[(37usize, 23usize, 1usize), (64, 50, 3), (13, 41, 5), (9, 9, 6)] {
+            let img: Vec<u8> = (0..w * h).map(|_| (rng.next_f32() * 255.0) as u8).collect();
+            let plain = |src: &[u8], take_min: bool| -> Vec<u8> {
+                let mut out = vec![0u8; w * h];
+                for y in 0..h {
+                    for x in 0..w {
+                        let mut v = if take_min { 255u8 } else { 0u8 };
+                        for yy in y.saturating_sub(r)..=(y + r).min(h - 1) {
+                            for xx in x.saturating_sub(r)..=(x + r).min(w - 1) {
+                                v = if take_min { v.min(src[yy * w + xx]) } else { v.max(src[yy * w + xx]) };
+                            }
+                        }
+                        out[y * w + x] = v;
+                    }
+                }
+                out
+            };
+            assert_eq!(grey_opening(&img, w, h, r), plain(&plain(&img, true), false), "{w}x{h} r {r}");
+        }
+    }
+
+    #[test]
+    fn dim_discs_under_laser_lines_need_line_removal_and_the_raw_pair_limits() {
+        // Laser-line mode: markers lit only by the dim fill LED (peak ~55 on ~20), each crossed by
+        // a saturated 3 px laser line that also runs over the background.
+        let mut img = blank(400, 200, 20);
+        let centres = [(60.4f32, 100.2f32), (160.7, 90.6), (260.2, 110.9), (340.5, 70.3)];
+        for &(x, y) in &centres {
+            draw_ellipse(&mut img, x, y, 10.0, 7.0, 0.3, 55.0);
+            draw_line(&mut img, x, y, 0.05, 3);
+        }
+        let raw = raw_pair_limits();
+        // The lines spoil the discs for every other combination.
+        assert_eq!(detect_markers(&img, &DetectorConfig { suppress_lines_px: 0, ..raw.clone() }).len(), 0, "raw limits without line removal");
+        assert!(detect_markers(&img, &DetectorConfig { min_peak: 60, min_contrast: 35.0, ..raw.clone() }).is_empty(), "lit limits with line removal");
+        let found = detect_markers(&img, &raw);
+        assert_eq!(found.len(), centres.len(), "{found:?}");
+        for &(x, y) in &centres {
+            let m = nearest(&found, x, y).unwrap();
+            assert!((m.x - x).hypot(m.y - y) < 0.3, "centre {m:?} vs ({x}, {y})");
+        }
+    }
+
+    #[test]
+    fn a_line_crossing_a_marker_off_centre_does_not_move_its_centre() {
+        // Lines whose edge stays at least ~3 px inside the rim (x half-extent of the disc ~10.5 px). The plain
+        // opening keeps the disc's level on the line just outside the rim and pulls the centre
+        // towards the line; the fill across the line does not. (A line lying on the rim hides
+        // where the rim is: both are off by 0.3-0.9 px there, not tested.)
+        let (x, y) = (60.3f32, 59.6f32);
+        let (mut sum_fill, mut sum_plain, mut cases) = (0f32, 0f32, 0f32);
+        for &width in &[3usize, 5, 6] {
+            for &offset in &[0.0f32, 2.0, 4.0, 5.0, 6.0, 7.0, -5.0] {
+                if offset.abs() + width as f32 / 2.0 > 7.5 {
+                    continue;
+                }
+                for &(slope, along_rows) in &[(0.0f32, false), (0.3, false), (-0.15, false), (0.1, true)] {
+                    let mut img = blank(120, 120, 20);
+                    draw_ellipse(&mut img, x, y, 11.0, 9.0, 0.4, 60.0);
+                    if along_rows {
+                        // y half-extent ~9.5 px: keep the same margin from the rim.
+                        if offset.abs() + width as f32 / 2.0 > 6.5 {
+                            continue;
+                        }
+                        draw_hline(&mut img, x, y + offset, slope, width);
+                    } else {
+                        draw_line(&mut img, x + offset, y, slope, width);
+                    }
+                    let cfg = raw_pair_limits();
+                    let err = |found: &[Marker2D]| nearest(found, x, y).map_or(f32::INFINITY, |m| (m.x - x).hypot(m.y - y));
+                    let fill = err(&detect_markers(&img, &cfg));
+                    let opened = grey_opening(&img.data, 120, 120, 3);
+                    let plain = err(&detect_in(&opened, &box_mean(&opened, 120, 120, cfg.background_radius), 120, 120, &cfg));
+                    assert!(fill < 0.25, "offset {offset} slope {slope} width {width}: centre error {fill:.2} px");
+                    (sum_fill, sum_plain, cases) = (sum_fill + fill, sum_plain + plain, cases + 1.0);
+                }
+            }
+        }
+        let (fill, plain) = (sum_fill / cases, sum_plain / cases);
+        assert!(plain > 2.0 * fill, "the fill should beat the plain opening: mean {fill:.3} vs {plain:.3} px");
+    }
+
+    #[test]
+    fn line_removal_keeps_small_and_oblique_markers() {
+        // Markers the 7 px opening itself erases, dim to saturated, each with a laser line 5 px
+        // beside it (not touching). Reference: the detector without line removal on the image
+        // without the line.
+        let shapes = [(4.0f32, 4.0f32, 0.0f32), (10.0, 3.5, 0.2), (9.0, 3.0, 1.2), (14.0, 4.0, 0.785)];
+        let (x, y) = (50.4f32, 60.3f32);
+        for &(a, b, t) in &shapes {
+            for &peak in &[45.0f32, 100.0, 255.0] {
+                let mut clean = blank(120, 120, 20);
+                draw_ellipse(&mut clean, x, y, a, b, t, peak);
+                let mut img = clean.clone();
+                let reach = (a * t.cos()).hypot(b * t.sin());
+                draw_line(&mut img, x + reach + 6.5, y, 0.0, 3);
+                for (name, image, cfg) in
+                    [("without", &clean, DetectorConfig { suppress_lines_px: 0, ..raw_pair_limits() }), ("with", &img, raw_pair_limits())]
+                {
+                    let found = detect_markers(image, &cfg);
+                    let m = nearest(&found, x, y).unwrap_or_else(|| panic!("{a}x{b} at {t} rad, peak {peak}, {name} line removal: nothing found"));
+                    assert!((m.x - x).hypot(m.y - y) < 0.1, "{a}x{b} at {t} rad, peak {peak}, {name} line removal: {m:?}");
+                }
+                assert_eq!(detect_markers(&img, &raw_pair_limits()).len(), 1, "{a}x{b} at {t} rad, peak {peak}");
+            }
+        }
+    }
+
+    #[test]
+    fn short_laser_segments_on_a_marker() {
+        let (x, y) = (60.3f32, 59.6f32);
+        // A 40 px segment across a dim disc (a line broken by dark surfaces): smaller than a line
+        // grid, so only the length rule makes it a line.
+        let mut img = blank(120, 120, 20);
+        draw_ellipse(&mut img, x, y, 10.0, 8.0, 0.3, 55.0);
+        for row in 40..80usize {
+            for dx in 0..3usize {
+                img.data[row * 120 + (x as usize - 3 + dx + (row - 40) / 10)] = 255;
+            }
+        }
+        let found = detect_markers(&img, &raw_pair_limits());
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!((found[0].x - x).hypot(found[0].y - y) < 0.15, "{found:?}");
+        // A short saturated segment only inside the disc stays on the plateau: one marker.
+        let mut img = blank(120, 120, 20);
+        draw_ellipse(&mut img, x, y, 10.0, 8.0, 0.3, 55.0);
+        for row in 54..66usize {
+            for dx in 0..3usize {
+                img.data[row * 120 + 61 + dx] = 255;
+            }
+        }
+        let found = detect_markers(&img, &raw_pair_limits());
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!((found[0].x - x).hypot(found[0].y - y) < 0.3, "{found:?}");
+    }
+
+    #[test]
+    fn a_bright_beaded_marker_is_found_once() {
+        // Retro-reflective surface: bright glass beads (up to 220) on a plateau of ~80. The
+        // opening flattens them; the beads must not come back as extra or shifted markers.
+        let (x, y) = (60.3f32, 59.6f32);
+        let mut img = blank(120, 120, 17);
+        draw_ellipse(&mut img, x, y, 24.0, 11.0, 0.15, 80.0);
+        let mut rng = Lcg(5);
+        for i in 0..img.data.len() {
+            let (px, py) = ((i % 120) as f32 - x, (i / 120) as f32 - y);
+            let (u, v) = (px * 0.15f32.cos() + py * 0.15f32.sin(), -px * 0.15f32.sin() + py * 0.15f32.cos());
+            if (u / 23.0).powi(2) + (v / 10.0).powi(2) < 1.0 && rng.next_f32() < 0.25 {
+                img.data[i] = (120.0 + rng.next_f32() * 100.0) as u8;
+            }
+        }
+        let found = detect_markers(&img, &raw_pair_limits());
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!((found[0].x - x).hypot(found[0].y - y) < 0.3, "{found:?}");
+    }
+
+    #[test]
+    fn crossing_laser_lines_make_no_marker() {
+        // Where two lines cross, their union holds the opening's square: the opening keeps a
+        // saturated blob there, which must not become a marker. Known limit, not tested: 5-6 px
+        // lines crossing at <= 0.5 rad overlap over a strip wider than the square, which looks
+        // like a saturated marker crossed by one line (two arms). In the POP 4's cross modes each
+        // camera image shows one fan of parallel lines, so lines do not cross within an image.
+        for &width in &[4.0f32, 5.0, 6.0, 7.0] {
+            for &da in &[0.15f32, 0.3, 0.5, 0.8, 1.2, 1.57] {
+                if (5.0..=6.0).contains(&width) && da <= 0.5 {
+                    continue;
+                }
+                let mut img = blank(200, 200, 20);
+                draw_line_at(&mut img, 100.0, 100.0, 1.2, width);
+                draw_line_at(&mut img, 100.0, 100.0, 1.2 + da, width);
+                let found = detect_markers(&img, &raw_pair_limits());
+                assert!(found.is_empty(), "width {width}, angle {da}: {found:?}");
+            }
+        }
+        // A saturated marker crossed by one line (two arms) is still found.
+        let mut img = blank(200, 200, 20);
+        draw_ellipse(&mut img, 100.3, 99.6, 14.0, 11.0, 0.3, 255.0);
+        draw_line_at(&mut img, 102.0, 100.0, 1.3, 5.0);
+        let found = detect_markers(&img, &raw_pair_limits());
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!((found[0].x - 100.3).hypot(found[0].y - 99.6) < 0.3, "{found:?}");
+    }
+
+    #[test]
+    fn a_line_through_a_thin_oblique_marker_leaves_no_false_marker() {
+        // The opening removes the whole marker, so it joins the line's mask piece and is filled
+        // with it; its dim rim must not come back as a marker beside the true centre.
+        let (x, y) = (80.3f32, 79.6f32);
+        for &width in &[2usize, 3, 5] {
+            let mut img = blank(160, 160, 20);
+            draw_ellipse(&mut img, x, y, 12.0, 3.2, 0.3, 80.0);
+            draw_line(&mut img, x, y, 0.05, width);
+            let found = detect_markers(&img, &raw_pair_limits());
+            assert!(found.iter().all(|m| (m.x - x).hypot(m.y - y) < 1.0), "width {width}: {found:?}");
+        }
+    }
+
+    #[test]
+    fn beads_of_a_missed_marker_are_no_markers() {
+        // A dim beaded marker at the contrast limit, crossed by a line: the first pass may miss
+        // it, and the second pass must not report one bead cluster as the marker.
+        let (x, y) = (80.3f32, 79.6f32);
+        let mut img = blank(160, 160, 20);
+        draw_ellipse(&mut img, x, y, 16.0, 12.0, 0.0, 35.0);
+        let mut rng = Lcg(3);
+        for i in 0..img.data.len() {
+            let (px, py) = ((i % 160) as f32 - x, (i / 160) as f32 - y);
+            let (r, q) = (rng.next_f32(), rng.next_f32());
+            if (px / 15.0).powi(2) + (py / 11.0).powi(2) < 1.0 && r < 0.25 {
+                img.data[i] = (60.0 + q * 160.0) as u8;
+            }
+        }
+        draw_line(&mut img, 82.0, y, 0.1, 3);
+        let found = detect_markers(&img, &raw_pair_limits());
+        assert!(found.iter().all(|m| (m.x - x).hypot(m.y - y) < 2.0), "{found:?}");
+    }
+
+    #[test]
+    fn a_bright_spot_on_a_marker_does_not_replace_it() {
+        // A small bright patch on a marker's plateau is a region of its own on the original; the
+        // marker found on the opening must stay.
+        let (x, y) = (60.3f32, 59.6f32);
+        let mut img = blank(120, 120, 20);
+        draw_ellipse(&mut img, x, y, 16.0, 12.0, 0.2, 80.0);
+        for py in 57..61usize {
+            for px in 67..71usize {
+                img.data[py * 120 + px] = 220;
+            }
+        }
+        let found = detect_markers(&img, &raw_pair_limits());
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!((found[0].x - x).hypot(found[0].y - y) < 0.5, "{found:?}");
     }
 
     #[test]

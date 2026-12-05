@@ -31,6 +31,7 @@ tokio = { workspace = true, features = ["test-util"] }
 env_logger.workspace = true
 scancraft-slam.workspace = true
 scancraft-pipeline.workspace = true
+scancraft-markers.workspace = true
 scancraft-laser.workspace = true
 scancraft-io.workspace = true
 scancraft-stereo.workspace = true
