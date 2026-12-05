@@ -1077,3 +1077,18 @@ Design points to settle first:
 
 **Timing (user):** not started on purpose. It waits until the new agent-pool features are in, and
 until we have worked out how best to use them in our development work.
+
+### 4.8 Scanner Wi-Fi mode: own access point or join a network (user, 2026-12-05) — to investigate
+
+Revo Scan 6 lets the user switch the POP 4 between broadcasting its own Wi-Fi (access point) and
+joining an existing network. The user wants the same in ScanCraft, so a scanner can be used
+wirelessly where no network is nearby. To find out:
+- How Revo switches it: which `zx_cmd.cgi` query (or USB extension-unit command) it sends, from
+  a capture of Revo changing the mode and from Revo's own logs (`%LOCALAPPDATA%\Revopoint\RevoScan6\logs`);
+  what the scanner's root shell shows for its Wi-Fi setup (`device-internals.md`: `system_cmd`).
+- Whether it can be switched over USB, which the user needs because the scanner is on either
+  Wi-Fi or USB, never both at once (2026-12-04), and which transport the scanner falls back to
+  if a switch fails (so it cannot be locked out).
+- What the access-point mode's address and discovery look like for the driver (UDP discovery,
+  `Control::new(ip)`), and whether it keeps the media rates of station mode.
+- Public repository: no network names, passwords or MAC addresses in commits or notes.
