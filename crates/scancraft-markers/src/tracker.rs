@@ -46,11 +46,18 @@ pub struct MarkerTrackerConfig {
     pub raw_min_contrast: f32,
     /// [`DetectorConfig::max_elongation`] and [`DetectorConfig::max_bright_ring`] for raw pairs:
     /// unrectified, the wider-angled right camera sees markers on a turntable more obliquely
-    /// (elongation up to ~4), and the line opening leaves faint line remains in the ring.
+    /// (elongation up to ~4.5 on the filled image), and the line opening leaves faint line remains in the ring.
     #[serde(default = "default_raw_max_elongation")]
     pub raw_max_elongation: f32,
     #[serde(default = "default_raw_max_bright_ring")]
     pub raw_max_bright_ring: f32,
+    /// [`StereoConfig::max_area_ratio`] for raw pairs: at ~200 mm the 118 mm baseline is ~33 deg
+    /// of parallax, so a marker round in one camera can be a thin ellipse in the other (a true
+    /// pair on 2026-12-05: 21x15 vs 17x6 px, ratio 2.98). Raising this to 4 and the elongation
+    /// limit to 5 took a Cross Lines recording from 581 to 612 of 700 frames with a fixed pose,
+    /// with no pose jump (was 1); no effect on two other recordings.
+    #[serde(default = "default_raw_max_area_ratio")]
+    pub raw_max_area_ratio: f32,
 }
 
 fn default_raw_line_suppress_px() -> usize {
@@ -66,6 +73,10 @@ fn default_raw_min_contrast() -> f32 {
 }
 
 fn default_raw_max_elongation() -> f32 {
+    5.0
+}
+
+fn default_raw_max_area_ratio() -> f32 {
     4.0
 }
 
@@ -91,6 +102,7 @@ impl Default for MarkerTrackerConfig {
             raw_min_contrast: default_raw_min_contrast(),
             raw_max_elongation: default_raw_max_elongation(),
             raw_max_bright_ring: default_raw_max_bright_ring(),
+            raw_max_area_ratio: default_raw_max_area_ratio(),
         }
     }
 }
@@ -361,7 +373,11 @@ impl MarkerTracker {
                 }
             }
         }
-        let markers = match_stereo(&left, &right, &geo, &self.config.stereo, frame.depth.as_ref());
+        let stereo = match raw_cameras {
+            Some(_) => StereoConfig { max_area_ratio: self.config.stereo.max_area_ratio.max(self.config.raw_max_area_ratio), ..self.config.stereo.clone() },
+            None => self.config.stereo.clone(),
+        };
+        let markers = match_stereo(&left, &right, &geo, &stereo, frame.depth.as_ref());
         self.report = FrameReport { detected_left: left.len(), detected_right: right.len(), triangulated: markers.len(), ..Default::default() };
         // Which left dot each triangulated marker came from (its left centre is that dot's).
         // Drawn over the left image as delivered (raw coordinates for raw pairs).

@@ -102,10 +102,22 @@ fn fill_led_level(map_json: Option<&str>, table: &str, gain: u8) -> u32 {
 /// first, cause open).
 const MIN_FILL_LED: u32 = 120;
 
-/// IR fill LED level for a line mode: the table's level, at least `MIN_FILL_LED`; the test switch
-/// `SCANCRAFT_LASER_FILL_LED` (`overridden`) replaces it, at most 255.
-fn line_fill_level(table_level: u32, overridden: Option<u32>) -> u32 {
-    overridden.map_or(table_level.max(MIN_FILL_LED), |v| v.min(255))
+/// IR fill LED level in Single Line mode. Over USB the single line stays dark while the fill LED
+/// is at 60 or 120 (the markers are lit, the line never shows); at 38, the level Revo Scan sends,
+/// line and markers both show (2026-12-05, `docs/protocol/captures/2026-12-04-usb-modes.md` §8).
+/// Used for every preset: the Dark table's level (9) would leave the markers unlit, and nothing
+/// was measured between 9 and 38. Only measured over USB; Wi-Fi uses the same value.
+const SINGLE_FILL_LED: u32 = 38;
+
+/// IR fill LED level for a line mode: the table's level, at least `MIN_FILL_LED`, for cross lines
+/// and `SINGLE_FILL_LED` for the single line; the test switch `SCANCRAFT_LASER_FILL_LED`
+/// (`overridden`) replaces it, at most 255.
+fn line_fill_level(pattern: LinePattern, table_level: u32, overridden: Option<u32>) -> u32 {
+    let level = match pattern {
+        LinePattern::Cross => table_level.max(MIN_FILL_LED),
+        LinePattern::Single => SINGLE_FILL_LED,
+    };
+    overridden.map_or(level, |v| v.min(255))
 }
 
 /// Simple automatic laser exposure: keeps the brightest laser pixels below saturation and above
@@ -225,11 +237,11 @@ impl LaserLines {
                 format!("0xb07 {fill}"),
                 "0xb04 1".to_string(),
             ] {
-                ctl.preisp(&cmd).await?;
+                setup_step(ctl, &cmd).await?;
             }
             log::info!("single line like Revo: cross lines for {cross_ms} ms first");
             tokio::time::sleep(Duration::from_millis(cross_ms as u64)).await;
-            ctl.preisp("0xb04 0").await?;
+            setup_step(ctl, "0xb04 0").await?;
         }
         for cmd in [
             "0x707 200 350".to_string(),
@@ -249,11 +261,11 @@ impl LaserLines {
             format!("0xb07 {fill}"),
             "0xb04 0".to_string(),
         ] {
-            ctl.preisp(&cmd).await?;
+            setup_step(ctl, &cmd).await?;
         }
         log::info!("single line like Revo: laser gate opens in {delay_ms} ms");
         tokio::time::sleep(Duration::from_millis(delay_ms as u64)).await;
-        ctl.preisp("0xb04 1").await?;
+        setup_step(ctl, "0xb04 1").await?;
         log::info!("single line like Revo: laser gate open");
         Ok(())
     }
@@ -279,9 +291,10 @@ impl ModeStream for LaserLines {
         let p = &self.preset;
         let gain_map = ctl.cgi("download=/data/brightnessGainMap.json").await.ok();
         let fill = fill_led_level(gain_map.as_deref(), p.fill_table, p.gain);
-        // Raised to `MIN_FILL_LED` (see there); the test switch `SCANCRAFT_LASER_FILL_LED` sets
-        // a level instead (Revo sends 9-149 depending on preset and gain).
-        let fill = line_fill_level(fill, env_u32("SCANCRAFT_LASER_FILL_LED"));
+        // Raised to `MIN_FILL_LED` for cross lines, `SINGLE_FILL_LED` for the single line (see
+        // there); the test switch `SCANCRAFT_LASER_FILL_LED` sets a level instead (Revo's tables
+        // give 9-149 depending on preset and gain).
+        let fill = line_fill_level(self.pattern, fill, env_u32("SCANCRAFT_LASER_FILL_LED"));
         log::info!("laser IR fill LED level {fill}");
         // Revo Scan 6 on firmware v5.3.99, Cross Lines + Marker (sdk.log 2026-11-10 09:23:47..50;
         // the DSP log of that session names the messages): projector type, white LED off, IR
@@ -293,23 +306,23 @@ impl ModeStream for LaserLines {
                 return self.configure_single_like_revo(ctl, fill, delay_ms).await;
             }
         }
-        ctl.preisp("0x707 200 600").await?;
-        ctl.preisp(&format!("0x3001 {}", self.pattern.line_mode())).await?;
-        ctl.preisp("0xb03 0").await?;
-        ctl.preisp("0x488 0").await?;
-        ctl.preisp(&format!("0x903 {:#x}", p.gain as u32 * 0x10)).await?;
-        ctl.preisp(&format!("0xb07 {fill}")).await?;
-        ctl.preisp("0xb13 0").await?;
-        ctl.preisp("0xb01 1").await?;
-        ctl.preisp("0xb04 1").await?;
-        ctl.preisp(&format!("0x910 {}", laser_frame_us())).await?;
-        ctl.preisp(&format!("0x911 {}", p.laser_exposure_us * 500 / 950)).await?;
+        setup_step(ctl, "0x707 200 600").await?;
+        setup_step(ctl, &format!("0x3001 {}", self.pattern.line_mode())).await?;
+        setup_step(ctl, "0xb03 0").await?;
+        setup_step(ctl, "0x488 0").await?;
+        setup_step(ctl, &format!("0x903 {:#x}", p.gain as u32 * 0x10)).await?;
+        setup_step(ctl, &format!("0xb07 {fill}")).await?;
+        setup_step(ctl, "0xb13 0").await?;
+        setup_step(ctl, "0xb01 1").await?;
+        setup_step(ctl, "0xb04 1").await?;
+        setup_step(ctl, &format!("0x910 {}", laser_frame_us())).await?;
+        setup_step(ctl, &format!("0x911 {}", p.laser_exposure_us * 500 / 950)).await?;
         // Test switch `SCANCRAFT_LASER_LUMA`: this laser luminance instead of the preset's.
         let luminance = env_u32("SCANCRAFT_LASER_LUMA").map_or(p.laser_luminance, |v| v.min(255));
-        ctl.preisp(&format!("0x48d {luminance}")).await?;
+        setup_step(ctl, &format!("0x48d {luminance}")).await?;
         let exposure = *self.exposure_us.lock().unwrap();
-        ctl.preisp(&format!("0xb08 {exposure}")).await?;
-        ctl.preisp("0xb04 1").await?;
+        setup_step(ctl, &format!("0xb08 {exposure}")).await?;
+        setup_step(ctl, "0xb04 1").await?;
         // The auto-exposure sends `0xb08` during the stream; over USB that stopped the stream and
         // left the scanner unreachable until a power cycle (2026-12-04), so it stays off there
         // unless the probe switch asks for it.
@@ -335,6 +348,18 @@ impl ModeStream for LaserLines {
         frame.imu = decoded.imu;
         Some(frame)
     }
+}
+
+/// Sends one setup message. Test switch `SCANCRAFT_LASER_STEP_MS=<ms>`: waits `<ms>` after each
+/// message and logs it, so each message's effect shows as its own block of frames in a recording
+/// (`examples/laser_frame_stats.rs`).
+async fn setup_step(ctl: &Control, cmd: &str) -> Result<(), DriverError> {
+    ctl.preisp(cmd).await?;
+    if let Some(ms) = env_u32("SCANCRAFT_LASER_STEP_MS") {
+        log::info!("laser setup step: {cmd}");
+        tokio::time::sleep(Duration::from_millis(ms as u64)).await;
+    }
+    Ok(())
 }
 
 /// Laser frame time (`0x910`), µs. Revo sends 11000 (~80 fps over Wi-Fi). Test switch
@@ -382,14 +407,19 @@ mod tests {
     }
 
     #[test]
-    fn line_fill_level_raises_the_table_to_the_marker_floor() {
-        // General gain 1 (60), Dark gain 3 (6): both raised; Outdoor gain 1 (149) kept.
-        assert_eq!(line_fill_level(60, None), 120);
-        assert_eq!(line_fill_level(6, None), 120);
-        assert_eq!(line_fill_level(149, None), 149);
+    fn line_fill_level_raises_cross_and_fixes_single() {
+        use LinePattern::{Cross, Single};
+        // Cross: General gain 1 (60), Dark gain 3 (6) raised to the floor; Outdoor gain 1 (149) kept.
+        assert_eq!(line_fill_level(Cross, 60, None), 120);
+        assert_eq!(line_fill_level(Cross, 6, None), 120);
+        assert_eq!(line_fill_level(Cross, 149, None), 149);
+        // Single: Revo's 38 for every preset (General 60, Outdoor 149, Dark 9).
+        assert_eq!(line_fill_level(Single, 60, None), 38);
+        assert_eq!(line_fill_level(Single, 149, None), 38);
+        assert_eq!(line_fill_level(Single, 9, None), 38);
         // The test switch wins in both directions, capped at 255.
-        assert_eq!(line_fill_level(60, Some(40)), 40);
-        assert_eq!(line_fill_level(60, Some(300)), 255);
+        assert_eq!(line_fill_level(Cross, 60, Some(40)), 40);
+        assert_eq!(line_fill_level(Single, 60, Some(300)), 255);
     }
 
     #[test]

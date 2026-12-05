@@ -146,6 +146,17 @@ pub enum PlanesOrigin {
     Online,
 }
 
+/// How far (mm) the single line's plane may pass from the middle of the stereo baseline: the
+/// projector sits between the two cameras (POP 4: measured 0.3 mm from the middle).
+pub const SINGLE_PLANE_MAX_OFFSET_MM: f32 = 25.0;
+
+/// Whether a single-line plane passes near the projector, i.e. the baseline's middle point
+/// (`baseline/2, 0, 0` in the left camera's rectified frame). A plane calibrated from wrong
+/// pairings (markers, start-up frames) lies far to the side.
+pub fn single_plane_plausible(set: &LaserPlaneSet, baseline_mm: f32) -> bool {
+    set.planes.len() == 1 && set.planes[0].distance(Vec3::new(baseline_mm * 0.5, 0.0, 0.0)).abs() <= SINGLE_PLANE_MAX_OFFSET_MM
+}
+
 /// Turns IR pairs with laser lines into sparse point clouds.
 pub struct LaserLineDepth {
     pub params: LaserParams,
@@ -158,6 +169,10 @@ pub struct LaserLineDepth {
     origin: PlanesOrigin,
     /// The planes at the first frame (`None`: calibrated online).
     start_planes: Option<LaserPlaneSet>,
+    /// The stored single plane was checked against the scanner geometry.
+    single_checked: bool,
+    /// The stored planes were rejected: a good online calibration replaces the file.
+    overwrite_cache: bool,
 }
 
 impl Default for LaserLineDepth {
@@ -179,17 +194,17 @@ impl LaserLineDepth {
             (Some(_), Some(f)) => PlanesOrigin::Env(f.clone()),
             _ => PlanesOrigin::Unknown,
         };
-        Self { params: LaserParams::default(), pattern, start_planes: planes.clone(), planes, pending: Vec::new(), planes_file, use_cache: true, origin }
+        Self { params: LaserParams::default(), pattern, start_planes: planes.clone(), planes, pending: Vec::new(), planes_file, use_cache: true, origin, single_checked: false, overwrite_cache: false }
     }
 
     pub fn with_planes(pattern: Pattern, planes: LaserPlaneSet) -> Self {
-        Self { params: LaserParams::default(), pattern, start_planes: Some(planes.clone()), planes: Some(planes), pending: Vec::new(), planes_file: None, use_cache: false, origin: PlanesOrigin::Given }
+        Self { params: LaserParams::default(), pattern, start_planes: Some(planes.clone()), planes: Some(planes), pending: Vec::new(), planes_file: None, use_cache: false, origin: PlanesOrigin::Given, single_checked: false, overwrite_cache: false }
     }
 
     /// Calibrates the planes online from the first frames and never reads or writes the
     /// per-scanner cache or [`PLANES_ENV`]: a replay of a session that calibrated online.
     pub fn without_cache(pattern: Pattern) -> Self {
-        Self { params: LaserParams::default(), pattern, planes: None, pending: Vec::new(), planes_file: None, use_cache: false, origin: PlanesOrigin::Unknown, start_planes: None }
+        Self { params: LaserParams::default(), pattern, planes: None, pending: Vec::new(), planes_file: None, use_cache: false, origin: PlanesOrigin::Unknown, start_planes: None, single_checked: false, overwrite_cache: false }
     }
 
     /// Where the planes this started with came from.
@@ -270,6 +285,23 @@ impl LaserLineDepth {
                 self.start_planes = Some(set.clone());
             }
         }
+        if self.pattern == Pattern::Single && matches!(self.origin, PlanesOrigin::Cache(_) | PlanesOrigin::Env(_)) && self.planes.is_some() && !self.single_checked {
+            // A single plane calibrated from frames before the laser was really on (start-up
+            // frames, markers only) can be far off; such a plane misses the scanner entirely.
+            let baseline = frame.ir.as_ref().and_then(|ir| ir.rig.as_ref()).map(|r| r.baseline_mm);
+            if let (Some(b), Some(set)) = (baseline, &self.planes) {
+                self.single_checked = true;
+                if !single_plane_plausible(set, b) {
+                    log::warn!("laser planes: the stored single-line plane misses the scanner ({:?}); calibrating it again", set.planes.first());
+                    // Only the per-scanner cache is replaced; a file the user named in
+                    // PLANES_ENV exists and is therefore left as it is.
+                    self.overwrite_cache = matches!(self.origin, PlanesOrigin::Cache(_));
+                    self.planes = None;
+                    self.start_planes = None;
+                    self.origin = PlanesOrigin::Online;
+                }
+            }
+        }
         if self.origin == PlanesOrigin::Unknown {
             self.origin = PlanesOrigin::Online;
         }
@@ -297,12 +329,15 @@ impl LaserLineDepth {
                 log::debug!("laser plane calibration took {:.1} s", started.elapsed().as_secs_f32());
                 let enough = match self.pattern {
                     Pattern::Cross => (4..=2 * MAX_PLANES_PER_FAMILY).contains(&set.planes.len()),
-                    Pattern::Single => set.planes.len() == 1,
+                    Pattern::Single => {
+                        let baseline = frame.ir.as_ref().and_then(|ir| ir.rig.as_ref()).map(|r| r.baseline_mm);
+                        set.planes.len() == 1 && baseline.is_none_or(|b| single_plane_plausible(&set, b))
+                    }
                 };
                 log::info!("laser planes calibrated online: {} planes from {} frames", set.planes.len(), self.pending.len());
                 if enough {
                     if let Some(path) = &self.planes_file {
-                        if !path.exists() {
+                        if !path.exists() || self.overwrite_cache {
                             if let Ok(json) = serde_json::to_string_pretty(&set) {
                                 if let Some(dir) = path.parent() {
                                     let _ = std::fs::create_dir_all(dir);

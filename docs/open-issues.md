@@ -1012,6 +1012,17 @@ steps `4fa5cfa`.
   colour (no frames yet), VCSEL / Hybrid 640x2560 / laser modes over USB, a flat-target check,
   and the transport shown in the app's device list (the list shows it in the scripted run; not
   looked at in a window).
+- **Laser modes over USB (2026-12-05, branch `agent/usb-laser`, capture note
+  `2026-12-04-usb-modes.md` §6-8):** Cross Lines + Marker tracks on a static scene (fill LED 120,
+  markers found between the lines). Single Line: the line shows only at fill LED 38 (now fixed
+  for Single Line), its plane is checked against the scanner and calibrated again when wrong;
+  live geometry in 270 of 300 frames. **Open: Single Line + Marker does not track** — at fill 38
+  the right camera sees oblique markers too dim for `raw_min_contrast` 15 (2 markers in 3D per
+  frame). A lower contrast for Single Line works on the static recording but gave a 267 mm /
+  163 deg wrong fixed pose on a Cross recording, so it needs (1) a guard on fixed marker poses
+  (against the previous pose / more inliers), (2) a moving Single Line + Marker recording to test
+  on. Also open: the laser-mode tracker keeps "Tracking" without a pose update when no fixed pose
+  comes (sparse path), and its start depends on the first marker frame having 3 markers.
 
 ### 4.4 AI agent tool catalogue (MCP) (2026-12-02) — design, not built
 
