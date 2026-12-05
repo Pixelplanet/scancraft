@@ -193,6 +193,72 @@ impl LaserLines {
     }
 }
 
+impl LaserLines {
+    /// Test switch `SCANCRAFT_LASER_SINGLE_REVO=<ms>`: Revo Scan's single-line setup over USB
+    /// (sdk.log 2026-12-05 17:00:05..07) in its order, the laser gate closed at the end, and
+    /// opened `<ms>` later, as Revo does when the scan starts (16 s after the setup). Laser
+    /// exposure 720 and camera exposure 500 as Revo sends them for General.
+    async fn configure_single_like_revo(&self, ctl: &Control, fill: u32, delay_ms: u32) -> Result<(), DriverError> {
+        let p = &self.preset;
+        let luminance = env_u32("SCANCRAFT_LASER_LUMA").map_or(p.laser_luminance, |v| v.min(255));
+        let exposure = env_u32("SCANCRAFT_LASER_EXPOSURE_US").unwrap_or(720);
+        // `SCANCRAFT_LASER_SINGLE_VIA_CROSS=<ms>`: like Revo, first `0x48b 10` and its Cross Lines
+        // setup with the lasers on, `<ms>` of Cross, then the gate closed before the switch.
+        if let Some(cross_ms) = env_u32("SCANCRAFT_LASER_SINGLE_VIA_CROSS") {
+            for cmd in [
+                "0x48b 10".to_string(),
+                "0x707 200 600".to_string(),
+                "0x3001 7".to_string(),
+                "0xb03 0".to_string(),
+                "0x488 0".to_string(),
+                format!("0x903 {:#x}", p.gain as u32 * 0x10),
+                format!("0xb07 {fill}"),
+                "0xb03 0".to_string(),
+                "0xb13 0".to_string(),
+                "0xb01 1".to_string(),
+                "0xb04 1".to_string(),
+                "0xb01 1".to_string(),
+                format!("0x910 {}", laser_frame_us()),
+                "0x911 500".to_string(),
+                "0x48d 255".to_string(),
+                "0xb08 951".to_string(),
+                format!("0xb07 {fill}"),
+                "0xb04 1".to_string(),
+            ] {
+                ctl.preisp(&cmd).await?;
+            }
+            log::info!("single line like Revo: cross lines for {cross_ms} ms first");
+            tokio::time::sleep(Duration::from_millis(cross_ms as u64)).await;
+            ctl.preisp("0xb04 0").await?;
+        }
+        for cmd in [
+            "0x707 200 350".to_string(),
+            "0x3001 9".to_string(),
+            "0xb03 0".to_string(),
+            "0xb13 0".to_string(),
+            "0xb01 1".to_string(),
+            "0xb04 1".to_string(),
+            "0xb01 1".to_string(),
+            format!("0x910 {}", laser_frame_us()),
+            "0x911 500".to_string(),
+            format!("0x48d {luminance}"),
+            format!("0xb08 {exposure}"),
+            format!("0xb07 {fill}"),
+            "0x488 0".to_string(),
+            format!("0x903 {:#x}", p.gain as u32 * 0x10),
+            format!("0xb07 {fill}"),
+            "0xb04 0".to_string(),
+        ] {
+            ctl.preisp(&cmd).await?;
+        }
+        log::info!("single line like Revo: laser gate opens in {delay_ms} ms");
+        tokio::time::sleep(Duration::from_millis(delay_ms as u64)).await;
+        ctl.preisp("0xb04 1").await?;
+        log::info!("single line like Revo: laser gate open");
+        Ok(())
+    }
+}
+
 #[async_trait]
 impl ModeStream for LaserLines {
     fn spec(&self) -> StreamSpec {
@@ -222,6 +288,11 @@ impl ModeStream for LaserLines {
         // fill LED for the markers, laser diodes on, frame time, camera exposure (500 us for
         // General; `exposure_scale` of the preset for the others, inferred), laser level and
         // laser exposure.
+        if self.pattern == LinePattern::Single {
+            if let Some(delay_ms) = env_u32("SCANCRAFT_LASER_SINGLE_REVO") {
+                return self.configure_single_like_revo(ctl, fill, delay_ms).await;
+            }
+        }
         ctl.preisp("0x707 200 600").await?;
         ctl.preisp(&format!("0x3001 {}", self.pattern.line_mode())).await?;
         ctl.preisp("0xb03 0").await?;
