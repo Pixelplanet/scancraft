@@ -900,8 +900,8 @@ fn tool_body(app: &mut ScanCraftApp, ui: &mut egui::Ui, tool: Tool) {
                     kit::checkbox(ui, &format!("Sharp edges from {top}"), &mut s.solid_sharp_top).on_hover_text("Treat the most trusted pass as clean and dense: a narrower kernel keeps its edges sharp. Leave off for noisy scans (thin plates can open slits).");
                 }
             }
-            kit::checkbox(ui, "Close tunnels where the scan has no data", &mut s.solid_close_tunnels).on_hover_text(
-                "Cuts and caps narrow tunnels through regions the scanner never saw (the lip at a rim, the flank of a boss). Off by default: it can also close real holes that were scanned from one side only. Turn it on when the solid has tunnels that are not in the part. Takes longer.",
+            kit::checkbox(ui, crate::app::CLOSE_TUNNELS_LABEL, &mut s.solid_close_tunnels).on_hover_text(
+                "Cuts and caps narrow tunnels through regions the scanner never saw (the lip at a rim, the flank of a boss). Off by default: it can also close openings of the part that were scanned from one side only. Turn it on when the solid has tunnels that are not in the part. Takes longer.",
             );
             solid_keep_section(app, ui);
             kit::note_with_tip(

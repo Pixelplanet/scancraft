@@ -15,6 +15,9 @@ pub struct ComponentStats {
     pub signed_volume_mm3: f64,
     pub area_mm2: f64,
     pub closed: bool,
+    /// Kept-open places cut through this component (filled in by `build_solid`; 0 from
+    /// [`analyze`]): handles the user asked for, which the app does not count as tunnels.
+    pub kept_open: usize,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -77,6 +80,12 @@ fn triangle_components(nv: usize, tris: &[[u32; 3]]) -> Vec<u32> {
 }
 
 pub fn analyze(pos: &[Vec3], tris: &[[u32; 3]]) -> TopologyStats {
+    analyze_labelled(pos, tris).0
+}
+
+/// [`analyze`], plus each vertex's index into `TopologyStats::components` (`u32::MAX` for a
+/// vertex no valid triangle uses).
+pub fn analyze_labelled(pos: &[Vec3], tris: &[[u32; 3]]) -> (TopologyStats, Vec<u32>) {
     let nv = pos.len();
     let mut st = TopologyStats { vertices: nv, triangles: tris.len(), ..Default::default() };
     let valid = |t: &[u32; 3]| t.iter().all(|&i| (i as usize) < nv) && t[0] != t[1] && t[1] != t[2] && t[0] != t[2];
@@ -229,13 +238,42 @@ pub fn analyze(pos: &[Vec3], tris: &[[u32; 3]]) -> TopologyStats {
         c.euler = c.vertices as i64 - c.edges as i64 + c.triangles as i64;
         c.genus = if c.closed { (2 - c.euler) / 2 } else { -1 };
     }
-    cs.sort_by(|a, b| b.triangles.cmp(&a.triangles));
+    // Largest first; the vertex labels follow the new order.
+    let mut order: Vec<usize> = (0..cs.len()).collect();
+    order.sort_by(|&a, &b| cs[b].triangles.cmp(&cs[a].triangles));
+    let mut rank = vec![0u32; cs.len()];
+    for (new, &old) in order.iter().enumerate() {
+        rank[old] = new as u32;
+    }
+    for c in vert_comp.iter_mut().filter(|c| **c != u32::MAX) {
+        *c = rank[*c as usize];
+    }
+    let cs: Vec<ComponentStats> = order.iter().map(|&i| cs[i].clone()).collect();
     st.total_volume_mm3 = cs.iter().map(|c| c.signed_volume_mm3).sum();
     st.total_area_mm2 = cs.iter().map(|c| c.area_mm2).sum();
     st.components = cs;
     st.manifold = st.non_manifold_edges == 0 && st.non_manifold_vertices == 0 && st.degenerate_triangles == 0;
     st.watertight = st.manifold && st.boundary_edges == 0 && st.inconsistent_edges == 0;
-    st
+    (st, vert_comp)
+}
+
+/// Counts `sites` (kept-open places that were cut) against the component of the vertex nearest
+/// to each (`labels` from [`analyze_labelled`]) in `st.components[..].kept_open`. A site with no
+/// labelled vertex is not counted.
+pub fn count_kept_open(st: &mut TopologyStats, pos: &[Vec3], labels: &[u32], sites: &[Vec3]) {
+    for site in sites {
+        let nearest = pos
+            .par_iter()
+            .zip(labels.par_iter())
+            .filter(|(_, l)| **l != u32::MAX)
+            .map(|(p, l)| (p.distance_squared(*site), *l))
+            .min_by(|a, b| a.0.total_cmp(&b.0));
+        if let Some((_, l)) = nearest {
+            if let Some(c) = st.components.get_mut(l as usize) {
+                c.kept_open += 1;
+            }
+        }
+    }
 }
 
 /// Keeps closed components with positive volume that have at least `min_fraction` of the
@@ -288,4 +326,36 @@ pub fn filter_components(pos: Vec<Vec3>, tris: Vec<[u32; 3]>, min_fraction: f32)
         out_tris.push(nt);
     }
     (out_pos, out_tris, frag, voids)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A closed unit tetrahedron at `o`.
+    fn tetra(pos: &mut Vec<Vec3>, tris: &mut Vec<[u32; 3]>, o: Vec3) {
+        let b = pos.len() as u32;
+        pos.extend([o, o + Vec3::X, o + Vec3::Y, o + Vec3::Z]);
+        tris.extend([[b, b + 2, b + 1], [b, b + 1, b + 3], [b + 1, b + 2, b + 3], [b, b + 3, b + 2]]);
+    }
+
+    #[test]
+    fn kept_open_cuts_are_counted_against_the_component_they_lie_in() {
+        let (mut pos, mut tris) = (Vec::new(), Vec::new());
+        tetra(&mut pos, &mut tris, Vec3::ZERO);
+        // A second component with one triangle less: open, and smaller (sorted second).
+        tetra(&mut pos, &mut tris, Vec3::new(10.0, 0.0, 0.0));
+        tris.pop();
+        // An unused vertex right at the second site: never a component's.
+        pos.push(Vec3::new(10.2, 0.2, 0.2));
+        let (mut st, labels) = analyze_labelled(&pos, &tris);
+        assert_eq!(st.components.len(), 2);
+        assert!(st.components[0].closed && !st.components[1].closed);
+        assert_eq!(labels[..4], [0, 0, 0, 0]);
+        assert_eq!(labels[4..8], [1, 1, 1, 1]);
+        assert_eq!(labels[8], u32::MAX);
+        count_kept_open(&mut st, &pos, &labels, &[Vec3::new(10.2, 0.2, 0.2), Vec3::new(0.3, 0.3, 0.3)]);
+        assert_eq!((st.components[0].kept_open, st.components[1].kept_open), (1, 1));
+        assert_eq!(analyze(&pos, &tris).components.iter().map(|c| c.kept_open).sum::<usize>(), 0);
+    }
 }

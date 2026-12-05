@@ -37,7 +37,7 @@ env_logger.workspace = true
 
 # Windows: attaching to the terminal a command-line start came from (the exe is a GUI program).
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_System_Console", "Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_System_Console", "Win32_Foundation", "Win32_System_Shutdown", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
 raw-window-handle = "0.6"
 
 # The exe's icon and version resource (`build.rs`); used only when the target is Windows.

@@ -43,6 +43,7 @@ A disabled button, ribbon button or menu entry always says why in its tooltip.
 | **Offset correction** (Make Solid) | The small moves Make Solid fits to the passes so they agree where they overlap; the reference pass never moves. Shown in the tool card's "Offsets" section and in the status line. | "shift", "align" |
 | **Fill / Keep open** (holes) | Choosing hole by hole whether a hole is closed: Fill Holes' rows and a click on a hole's outline pick Fill or Keep open ("Fill all", "Keep all"); Make Solid's **Keep open** marks a place where an opening must stay (the card lists them as "Opening 3 · 2.6 mm radius"). | "select", "deselect", "patch" for the choice |
 | **Opening** | A hole through the part that stays open, including the one a kept-open mark cuts. Its size is a radius ("Opening 2 · 2.6 mm radius"). | "bore" in the interface |
+| **Tunnel** (Make Solid) | A handle through the solid where the scan has no data, which the program cannot tell from an opening of the part. The checkbox "Close tunnels where the scan has no data" closes them; what is left is counted as "tunnels or openings". | "through-hole", "real hole", "handle" in the interface |
 
 | Verb | Use for | Examples |
 | --- | --- | --- |
@@ -108,3 +109,10 @@ Fixed phrases for why something is disabled:
   mark with no usable direction (no normal or radius) "could not be cut": "1 of 2 places kept
   open: 1 mark lies outside the solid", "1 of 3 places kept open: 1 mark lies outside the solid,
   1 mark could not be cut", "no place could be cut open: 2 marks could not be cut".
+- Make Solid's status line ends with what is left of the tunnels, after the offset problems. The
+  count leaves out the places kept open (and open pieces of a solid that is not watertight). With
+  "Close tunnels where the scan has no data" off: "6 tunnels or openings · turn on "Close tunnels
+  where the scan has no data" if some are not in the part" (the status line names the checkbox by
+  its full label). With it on: "2 tunnels closed · Undo if one was an opening", "6 tunnels closed,
+  4 tunnels or openings left · Undo if one was an opening", "no tunnel could be closed · 6 tunnels
+  or openings left". Nothing when there is no tunnel.

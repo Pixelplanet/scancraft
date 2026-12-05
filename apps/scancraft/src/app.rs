@@ -286,7 +286,11 @@ pub(crate) fn make_solid(input: project_ops::SolidInput, job: SolidJob) -> Resul
 }
 
 /// The status line after Make Solid.
-pub(crate) fn solid_message(r: &scancraft_mesh::SolidReport, analysis: &scancraft_mesh::MeshAnalysis, names: &[(u8, String)]) -> String {
+///
+/// `close_tunnels` is whether "Close tunnels" was on for this run: the message tells the user what
+/// the setting did, or, when it was off, what is left that it could close (the user decides, the
+/// automatic step never does: open-issues §2.8).
+pub(crate) fn solid_message(r: &scancraft_mesh::SolidReport, analysis: &scancraft_mesh::MeshAnalysis, names: &[(u8, String)], close_tunnels: bool) -> String {
     let mut message = format!(
         "Solid of {} triangles, wall {:.1} mm · {} hole{} filled, {} marker{} removed · {}",
         thousands(analysis.triangle_count),
@@ -297,11 +301,6 @@ pub(crate) fn solid_message(r: &scancraft_mesh::SolidReport, analysis: &scancraf
         if r.marker_sites.len() == 1 { "" } else { "s" },
         if analysis.is_watertight { "watertight" } else { "not watertight: check the open edges" }
     );
-    // What the handle surgery did, when it closed anything (the Make Solid setting is off by
-    // default; `SurgeryReport::kept` is 0 then).
-    if r.surgery.kept > 0 {
-        message.push_str(&format!(" · {} tunnel{} closed", r.surgery.kept, if r.surgery.kept == 1 { "" } else { "s" }));
-    }
     let lines = solid_offset_lines(r, names);
     if !lines.is_empty() {
         // The status line is one line on screen: a refusal matters more than a pass that moved,
@@ -313,7 +312,47 @@ pub(crate) fn solid_message(r: &scancraft_mesh::SolidReport, analysis: &scancraf
             message.push_str(&format!(" · … and {} more in the Make Solid card", lines.len() - shown.len()));
         }
     }
+    // The tunnels come after the offset problems, which matter more (ui-wording.md §4).
+    message.push_str(&solid_tunnel_message(r, close_tunnels));
     message
+}
+
+/// The label of Make Solid's handle-surgery checkbox, which the status line names when it points
+/// the user to it.
+pub(crate) const CLOSE_TUNNELS_LABEL: &str = "Close tunnels where the scan has no data";
+
+/// Handles (tunnels or openings) left in the solid that the user did not ask for: per closed
+/// component its genus minus the kept-open places cut through it (each such cut is a handle on
+/// purpose), never below 0; open components have no genus (they count -1 in
+/// `TopologyStats::genus_total`) and a cut through one takes nothing off another component.
+/// (A cut that merged with a tunnel the solid already had still takes one off its component:
+/// the topology cannot tell the two apart.)
+pub(crate) fn solid_tunnels_left(r: &scancraft_mesh::SolidReport) -> usize {
+    r.topology.components.iter().filter(|c| c.closed).map(|c| (c.genus - c.kept_open as i64).max(0) as usize).sum()
+}
+
+/// Make Solid's status clause about tunnels. With "Close tunnels" off it says how many tunnels or
+/// openings are left and names the setting (the program cannot tell an invented tunnel from an
+/// opening of the part, so the user decides). With it on it says how many were closed, that Undo
+/// takes the solid back if one was an opening, and what could not be closed. Empty when there is
+/// nothing to say.
+pub(crate) fn solid_tunnel_message(r: &scancraft_mesh::SolidReport, close_tunnels: bool) -> String {
+    let left = solid_tunnels_left(r);
+    let count = |n: usize, one: &str, many: &str| if n == 1 { format!("1 {one}") } else { format!("{n} {many}") };
+    let left_text = count(left, "tunnel or opening", "tunnels or openings");
+    if !close_tunnels {
+        if left == 0 {
+            return String::new();
+        }
+        return format!(" · {left_text} · turn on \"{CLOSE_TUNNELS_LABEL}\" if some are not in the part");
+    }
+    let closed = r.surgery.kept;
+    match (closed, left) {
+        (0, 0) => String::new(),
+        (0, _) => format!(" · no tunnel could be closed · {left_text} left"),
+        (_, 0) => format!(" · {} closed · Undo if one was an opening", count(closed, "tunnel", "tunnels")),
+        _ => format!(" · {} closed, {left_text} left · Undo if one was an opening", count(closed, "tunnel", "tunnels")),
+    }
 }
 
 /// What Make Solid's status line says about the marked kept-open places: how many were cut, out of
@@ -653,6 +692,10 @@ pub struct ScanCraftApp {
     awaiting_save_as: bool,
     /// The user chose to quit without saving: the next close request goes through.
     pub quit_confirmed: bool,
+    /// "Quit Without Saving" was chosen while a capture ran on a project that already had unsaved
+    /// changes: that choice covers what the capture adds, so the quit is confirmed once the
+    /// capture has stopped ([`ScanCraftApp::capture_stopped_for_quit`]) instead of asking again.
+    quit_after_stop: bool,
     /// Save All on quit: the tabs still to save, in order; quits when the last save worked.
     save_all_queue: Option<std::collections::VecDeque<usize>>,
     /// Set when the app should close the window (Save All finished).
@@ -670,6 +713,13 @@ pub struct ScanCraftApp {
     pub prefs_path: Option<std::path::PathBuf>,
     /// Working folders a crash left behind, waiting for the Open / Discard / Later question.
     pub recovery: Option<Vec<scancraft_io::workdir::Leftover>>,
+    /// For an entry of `recovery` (by its folder): the other working folders of the same bundle,
+    /// with their own status. The question names the bundle once and says what each of them
+    /// holds; Open takes only the entry, Discard removes them too.
+    pub recovery_more: std::collections::HashMap<std::path::PathBuf, Vec<scancraft_io::workdir::Leftover>>,
+    /// For the folders of `recovery` and `recovery_more` with a state: how their bundle stood
+    /// when the question was put (looked at once; the question is drawn every frame).
+    pub(crate) recovery_bundles: std::collections::HashMap<std::path::PathBuf, project_ops::BundleNow>,
     /// Staging folders with raw recordings of never-saved projects that a crash left behind
     /// (path, bytes), waiting for the Keep / Delete question.
     pub orphan_captures: Vec<(std::path::PathBuf, u64)>,
@@ -761,6 +811,16 @@ pub struct ScanCraftApp {
     /// of a later start were not used. It is kept while a job runs, whose result would replace
     /// it at once, and dropped once shown with a message after which nothing runs.
     pub carried_note: Option<String>,
+    /// Windows asked to close the app (an installer or a logoff) while an operation ran
+    /// ([`Self::tell_close_waits_for_operation`]). Shown beside that operation's label while it
+    /// runs (`ui_shell::status_text`), moved to a job chained after it or queued behind it, and
+    /// shown with the last status message of the frame in which the work ended
+    /// ([`Self::settle_session_note`]); dropped when the logoff is cancelled
+    /// ([`Self::drop_session_note`]) or the work ends without a message.
+    pub session_note: Option<SessionNote>,
+    /// A status message was said after the session-end note's operation ended and since the
+    /// last [`Self::settle_session_note`].
+    said_this_frame: bool,
     pub tone: Tone,
     pub busy: Option<String>,
     /// Exposure and gain are still the chosen preset's (the user has not changed them).
@@ -800,6 +860,17 @@ pub struct ScanCraftApp {
     /// Free space a drive needs for a recording to start, and below which a running one stops
     /// (`crate::capture::MIN_FREE_TO_START` / `MIN_FREE_WHILE_RECORDING`; tests lower them).
     pub min_free_to_record: (u64, u64),
+    /// Tests: this app's own working-folder root, removed with the app. The last field, so it
+    /// is dropped after everything that may hold a file in it.
+    #[cfg(test)]
+    test_work_root: TestWorkRoot,
+}
+
+/// The session-end note ([`ScanCraftApp::session_note`]): its text and the label of the
+/// operation it waits for.
+pub struct SessionNote {
+    pub operation: String,
+    pub text: String,
 }
 
 /// Device to connect as soon as the app starts.
@@ -810,6 +881,29 @@ pub enum StartConnection {
     Ip(String),
     /// A recorded marker stream (`--replay <recording.bin> <camparam.yaml>`).
     Replay(std::path::PathBuf, std::path::PathBuf),
+}
+
+/// Tests: the working folders of bundles (and capture files) of a test app go to a folder of
+/// its own in the temp folder, never to the user's real work root, where every saved bundle left
+/// a folder that the next real start offered in the Recover question (Windows check
+/// 2026-12-04). The folder is removed when the app is dropped, so a test run leaves nothing.
+#[cfg(test)]
+struct TestWorkRoot(std::path::PathBuf);
+
+#[cfg(test)]
+impl TestWorkRoot {
+    fn new() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        Self(std::env::temp_dir().join(format!("scancraft-test-work-{}-{n}", std::process::id())))
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestWorkRoot {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 impl ScanCraftApp {
@@ -883,14 +977,18 @@ impl ScanCraftApp {
             pending_close: false,
             awaiting_save_as: false,
             quit_confirmed: false,
+            quit_after_stop: false,
             save_all_queue: None,
             close_window: false,
             show_history: false,
             history_button_hovered: false,
             pending_open: Default::default(),
+            // The settings a new app starts with, before `main` loads the user's (`prefs_path`).
             prefs: Default::default(),
             prefs_path: None,
             recovery: None,
+            recovery_more: Default::default(),
+            recovery_bundles: Default::default(),
             orphan_captures: Vec::new(),
             lock_prompt: None,
             save_conflict: None,
@@ -944,6 +1042,8 @@ impl ScanCraftApp {
             framed_radius: 0.0,
             status: "Ready".to_string(),
             carried_note: None,
+            session_note: None,
+            said_this_frame: false,
             tone: Tone::Normal,
             busy: None,
             camera_from_preset: false,
@@ -963,7 +1063,13 @@ impl ScanCraftApp {
             capture_files_written: None,
             recording_dropped_seen: 0,
             min_free_to_record: (crate::capture::MIN_FREE_TO_START, crate::capture::MIN_FREE_WHILE_RECORDING),
+            #[cfg(test)]
+            test_work_root: TestWorkRoot::new(),
         };
+        #[cfg(test)]
+        {
+            app.prefs.work_root = Some(app.test_work_root.0.clone());
+        }
         app.camera.set_view_preset(CameraPreset::Isometric);
         app.camera.target = glam::Vec3::new(0.0, 250.0, 0.0);
         app.camera.set_view_preset(CameraPreset::Isometric);
@@ -1006,6 +1112,71 @@ impl ScanCraftApp {
         }
         self.tone = tone;
         self.status = message;
+        // Only a message said once the session-end note's operation has ended counts for it: a
+        // message from earlier in the frame (or from the UI of the frame before, while the
+        // operation still ran) is no result of that operation.
+        if self.session_note.as_ref().is_some_and(|n| self.busy.as_deref() != Some(n.operation.as_str())) {
+            self.said_this_frame = true;
+        }
+    }
+
+    /// Once a frame, after everything that may say something: the session-end note
+    /// ([`Self::session_note`]) stays while an operation runs, and follows the operation that
+    /// runs by now when its own has ended (a handler that chains the next job: Save All's next
+    /// save, Plane Cut finding the table again). Once nothing runs it goes with the last status
+    /// message of the frame (as a warning); while queued work waits to start (imports, projects
+    /// to open, Save All's next project) it is kept for that work. It is dropped when nothing
+    /// runs, nothing is queued and nothing was said (a job whose handler said nothing, such as a
+    /// Plane Cut start after the user switched tools).
+    pub fn settle_session_note(&mut self) {
+        let said = std::mem::take(&mut self.said_this_frame);
+        if self.session_note.is_none() {
+            return;
+        }
+        if let Some(busy) = self.busy.clone() {
+            // Its own operation (the text follows the queue) or the one chained after it.
+            self.session_note = Some(self.session_note_for(&busy));
+            return;
+        }
+        let text = if self.work_queued() {
+            // Kept for the queued work, whose next item takes it over once it starts.
+            let text = "Windows asked to close ScanCraft · quit when the queued work is done".to_string();
+            self.session_note = Some(SessionNote { operation: String::new(), text: text.clone() });
+            text
+        } else {
+            let Some(note) = self.session_note.take() else { return };
+            note.text
+        };
+        if said {
+            self.status = format!("{} · {text}", self.status);
+            if self.tone != Tone::Error {
+                self.tone = Tone::Warning;
+            }
+        }
+    }
+
+    /// The session-end note for the running operation `label`: quit when it is done, and the
+    /// queued work after it if there is any.
+    pub(crate) fn session_note_for(&self, label: &str) -> SessionNote {
+        let mut chars = label.chars();
+        let what: String = chars.next().map(|c| c.to_lowercase().chain(chars).collect()).unwrap_or_default();
+        let text = if self.work_queued() {
+            format!("Windows asked to close ScanCraft · quit when {what} and the queued work are done")
+        } else {
+            format!("Windows asked to close ScanCraft · quit when {what} is done")
+        };
+        SessionNote { operation: label.to_string(), text }
+    }
+
+    /// Whether work waits to start after the running operation: imports, projects to open or
+    /// recover, the next project of Save All.
+    fn work_queued(&self) -> bool {
+        !self.pending_imports.is_empty() || !self.pending_open.is_empty() || self.save_all_queue.as_ref().is_some_and(|q| !q.is_empty())
+    }
+
+    /// Windows cancelled the logoff it had asked about: the session-end note goes.
+    pub fn drop_session_note(&mut self) {
+        self.session_note = None;
     }
 
     /// Keeps the project-file preferences for the next start.
@@ -3657,12 +3828,13 @@ impl ScanCraftApp {
                 let keep_open: Vec<_> = self.solid_keep.iter().map(|s| s.to_mesh_site()).collect();
                 let asked = keep_open.len();
                 let job = SolidJob::from_settings(s, keep_open);
+                let close_tunnels = job.config.surgery.is_some();
                 // The summary belongs to the mesh it was made with: a failed run keeps the old
                 // mesh, so it keeps the old summary; a successful one sets the new one.
                 self.spawn_undoable("Making the solid", "Make Solid", move || match make_solid(input, job) {
                     Ok(solid) => {
                         let analysis = Mesher::analyze(&solid.mesh);
-                        let mut message = solid_message(&solid.report, &analysis, &names);
+                        let mut message = solid_message(&solid.report, &analysis, &names, close_tunnels);
                         if asked > 0 {
                             // Count the sites that were actually cut: a stale mark (an orientation
                             // after the mark was set) cuts nothing and must not be claimed.
@@ -4459,6 +4631,249 @@ mod tests {
         assert_eq!(app.disconnecting.len(), 1);
     }
 
+    /// Test apps keep their working folders out of the user's real work root: a test that saved
+    /// a bundle left a working folder there on every run, which the next real start offered in
+    /// the Recover question (Windows check 2026-12-04, finding B).
+    #[test]
+    fn test_apps_keep_working_folders_out_of_the_real_work_root() {
+        let real = scancraft_io::workdir::default_root();
+        for app in [app(), ScanCraftApp::new(Arc::new(Runtime::new().unwrap()), StartConnection::None, None)] {
+            let root = app.prefs.work_root();
+            assert!(!root.starts_with(&real), "a test app works in {}", root.display());
+            assert!(root.starts_with(std::env::temp_dir()), "{}", root.display());
+        }
+    }
+
+    /// Windows asked to close the app while an operation ran: the note shows next to the
+    /// operation's label (the status line shows only the label while busy) and stays with its
+    /// result message (which replaced a plain status message at once: Windows check 2026-12-04).
+    #[test]
+    fn a_close_windows_asked_for_during_an_operation_shows_beside_the_label_and_with_the_result() {
+        let mut app = app();
+        app.busy = Some("Making the solid".into());
+        app.say(Tone::Normal, "Making the solid");
+        app.tell_close_waits_for_operation();
+        let line = crate::ui_shell::status_text(&app);
+        assert_eq!(line, "Making the solid… · Windows asked to close ScanCraft · quit when making the solid is done");
+        // The job ends: its result message carries the note, as a warning, once.
+        app.busy = None;
+        app.say(Tone::Success, "Solid of 10 triangles");
+        app.settle_session_note();
+        let line = crate::ui_shell::status_text(&app);
+        assert!(line.starts_with("Solid of 10 triangles · Windows asked to close ScanCraft"), "{line}");
+        assert_eq!(app.tone, Tone::Warning);
+        app.say(Tone::Normal, "Next");
+        app.settle_session_note();
+        assert_eq!(crate::ui_shell::status_text(&app), "Next", "shown once");
+    }
+
+    /// A logoff that Windows cancelled (`WM_ENDSESSION` FALSE) wants nothing any more: the note
+    /// "quit when … is done" goes at once, and the operation's result is a plain message (it
+    /// stayed amber for the rest of the operation and came back with the result: review finding).
+    #[test]
+    fn a_cancelled_logoff_drops_the_session_end_note() {
+        let mut app = app();
+        app.busy = Some("Making the solid".into());
+        app.tell_close_waits_for_operation();
+        assert!(crate::ui_shell::status_text(&app).contains("Windows asked to close ScanCraft"));
+        app.drop_session_note();
+        assert_eq!(crate::ui_shell::status_text(&app), "Making the solid…", "the logoff was cancelled");
+        app.busy = None;
+        app.say(Tone::Success, "Solid of 10 triangles");
+        app.settle_session_note();
+        assert_eq!(crate::ui_shell::status_text(&app), "Solid of 10 triangles");
+        assert_eq!(app.tone, Tone::Success, "no warning tone either");
+    }
+
+    /// The note goes with the last message of the frame in which the operation ended: a save that
+    /// closes its tab says "Saved …" and then "Closed …", which hid the note at once (review
+    /// finding).
+    #[test]
+    fn the_session_end_note_goes_with_the_last_message_of_the_frame_the_operation_ended_in() {
+        let mut app = app();
+        app.busy = Some("Saving".into());
+        app.tell_close_waits_for_operation();
+        app.settle_session_note();
+        assert_eq!(crate::ui_shell::status_text(&app), "Saving… · Windows asked to close ScanCraft · quit when saving is done");
+        // The frame the save ends in.
+        app.busy = None;
+        app.say(Tone::Success, "Saved Part");
+        app.say(Tone::Normal, "Closed Part");
+        app.settle_session_note();
+        assert_eq!(crate::ui_shell::status_text(&app), "Closed Part · Windows asked to close ScanCraft · quit when saving is done");
+        assert_eq!(app.tone, Tone::Warning);
+        // Shown once.
+        app.settle_session_note();
+        app.say(Tone::Normal, "Next");
+        app.settle_session_note();
+        assert_eq!(crate::ui_shell::status_text(&app), "Next");
+    }
+
+    /// An operation that ends without a message (Plane Cut's start job after the user switched
+    /// tools) drops the note: it was kept and later shown beside another operation's label,
+    /// naming the old one (review finding).
+    #[test]
+    fn an_operation_that_ends_without_a_message_drops_the_session_end_note() {
+        let mut app = app();
+        app.busy = Some("Finding the table".into());
+        app.tell_close_waits_for_operation();
+        app.settle_session_note();
+        // A message said while the operation still ran (a click in the panels) is not its result.
+        app.say(Tone::Normal, "Pass 2 hidden");
+        app.busy = None;
+        app.settle_session_note();
+        assert_eq!(crate::ui_shell::status_text(&app), "Pass 2 hidden");
+        app.busy = Some("Merging".into());
+        assert_eq!(crate::ui_shell::status_text(&app), "Merging…", "the note named the operation that ended");
+        app.busy = None;
+        app.say(Tone::Success, "Merged");
+        app.settle_session_note();
+        assert_eq!(crate::ui_shell::status_text(&app), "Merged");
+    }
+
+    /// Queued work keeps the session-end note: with several dropped files the note was shown for
+    /// one frame with the first file's result and then replaced by the next import's label, so
+    /// nothing told the user to quit for the rest of the batch (review finding).
+    #[test]
+    fn the_session_end_note_stays_with_queued_imports_until_the_last_one_is_done() {
+        let dir = temp_dir("session-note-queue");
+        let (a, b) = (dir.join("a.ply"), dir.join("b.ply"));
+        std::fs::rename(write_scan(&dir), &a).unwrap();
+        std::fs::rename(write_scan(&dir), &b).unwrap();
+        let mut app = app();
+        app.queue_imports(vec![a, b]);
+        assert_eq!(app.busy.as_deref(), Some("Importing a.ply"));
+        app.tell_close_waits_for_operation();
+        assert_eq!(crate::ui_shell::status_text(&app), "Importing a.ply… · Windows asked to close ScanCraft · quit when importing a.ply and the queued work are done");
+        // The main loop's frames: jobs, then the note settles.
+        let mut lines = Vec::new();
+        let t0 = Instant::now();
+        while (app.busy.is_some() || !app.pending_imports.is_empty()) && t0.elapsed() < JOB_LIMIT {
+            app.poll_jobs();
+            app.settle_session_note();
+            let line = crate::ui_shell::status_text(&app);
+            if lines.last() != Some(&line) {
+                lines.push(line);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(app.passes.len(), 2, "{lines:#?}");
+        // Every line of the batch tells the user to wait (the result of a, the label of b, b's
+        // result), and the last one names only b.
+        assert!(lines.iter().all(|l| l.contains("Windows asked to close ScanCraft")), "{lines:#?}");
+        assert!(lines.iter().any(|l| l.starts_with("Importing b.ply… · Windows asked to close ScanCraft · quit when importing b.ply is done")), "{lines:#?}");
+        let last = lines.last().unwrap();
+        assert!(!last.starts_with("Importing") && last.ends_with("quit when importing b.ply is done"), "{lines:#?}");
+        assert_eq!(app.tone, Tone::Warning);
+        // Shown once the batch is done.
+        app.settle_session_note();
+        assert!(app.session_note.is_none());
+        app.say(Tone::Normal, "Next");
+        app.settle_session_note();
+        assert_eq!(crate::ui_shell::status_text(&app), "Next");
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A handler that starts the next job in the frame its own ended in (Save All moving on to
+    /// the next project, Plane Cut finding the table again): the note goes on with that job
+    /// instead of being dropped while Windows still waits (review finding).
+    #[test]
+    fn the_session_end_note_follows_a_job_chained_in_the_same_frame() {
+        let mut app = app();
+        app.busy = Some("Saving the project".into());
+        app.tell_close_waits_for_operation();
+        app.settle_session_note();
+        // The save's handler says its result and starts the next save.
+        app.busy = None;
+        app.say(Tone::Success, "Saved Part");
+        app.busy = Some("Saving the bundle".into());
+        app.say(Tone::Normal, "Saving the bundle…");
+        app.settle_session_note();
+        assert_eq!(crate::ui_shell::status_text(&app), "Saving the bundle… · Windows asked to close ScanCraft · quit when saving the bundle is done");
+        app.busy = None;
+        app.say(Tone::Success, "Saved Bundle");
+        app.settle_session_note();
+        assert_eq!(crate::ui_shell::status_text(&app), "Saved Bundle · Windows asked to close ScanCraft · quit when saving the bundle is done");
+        assert!(app.session_note.is_none());
+    }
+
+    /// A test app's working-folder root goes when the app does: every test run left a
+    /// `scancraft-test-work-<pid>` folder with working folders and captures in the temp folder
+    /// (review finding).
+    #[test]
+    fn a_test_apps_work_root_is_removed_with_the_app() {
+        let app = app();
+        let root = app.prefs.work_root();
+        std::fs::create_dir_all(root.join("captures").join("x")).unwrap();
+        std::fs::write(root.join("captures").join("x").join("raw.bin"), b"data").unwrap();
+        drop(app);
+        assert!(!root.exists(), "{} is left after the test", root.display());
+    }
+
+    /// The Recover question with many leftover folders on a small window keeps its title and its
+    /// buttons on screen: the list scrolls (it grew one bullet per folder and pushed the buttons
+    /// off the window).
+    #[test]
+    fn the_recover_question_keeps_its_buttons_on_screen_with_many_folders() {
+        use scancraft_io::workdir::{Leftover, LeftoverStatus};
+        let mut app = app();
+        app.recovery = Some(
+            (0..40)
+                .map(|i| Leftover {
+                    dir: std::env::temp_dir().join(format!("scancraft-recover-{i}")),
+                    state: None,
+                    status: LeftoverStatus::Orphaned { changed: vec!["project.scancraft".into()], bundle_changed: false },
+                })
+                .collect(),
+        );
+        let ctx = egui::Context::default();
+        scancraft_ui::fonts::install(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 520.0));
+        let mut out = None;
+        for _ in 0..4 {
+            out = Some(crate::test_frame::run_ui(&ctx, egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                crate::ui_shell::recovery_prompt(&mut app, ui.ctx());
+            }));
+        }
+        fn texts(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::Shape::Text(t) => out.push((t.galley.text().to_string(), t.galley.rect.translate(t.pos.to_vec2()))),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| texts(s, out)),
+                _ => {}
+            }
+        }
+        let mut found = Vec::new();
+        for clipped in &out.unwrap().shapes {
+            texts(&clipped.shape, &mut found);
+        }
+        for label in ["Recover Unsaved Work", "Open", "Later", "Discard"] {
+            let (_, rect) = found.iter().find(|(t, _)| t == label).unwrap_or_else(|| panic!("{label} is not drawn: {:?}", found.iter().map(|f| &f.0).collect::<Vec<_>>()));
+            assert!(screen.contains_rect(*rect), "{label} at {rect:?} is off the {screen:?} window");
+        }
+        assert!(app.recovery.is_some(), "nothing was answered");
+    }
+
+    /// A Quit question whose projects were all saved meanwhile has nothing left to ask: it read
+    /// "Unsaved changes in . Save them before quitting?" (Windows check 2026-12-04, finding D).
+    #[test]
+    fn a_quit_question_with_nothing_unsaved_left_closes() {
+        let mut app = app();
+        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+        app.close_prompt = Some(ClosePrompt::Quit);
+        assert!(!app.drop_stale_quit_prompt(), "something is unsaved: the question stays");
+        assert_eq!(app.close_prompt, Some(ClosePrompt::Quit));
+        app.close_active_tab();
+        assert!(!app.any_dirty());
+        app.close_prompt = Some(ClosePrompt::Quit);
+        assert!(app.drop_stale_quit_prompt());
+        assert_eq!(app.close_prompt, None);
+        assert!(!app.close_window && !app.quit_confirmed, "dismissed, not a quit");
+        // The tab's own question is left alone.
+        app.close_prompt = Some(ClosePrompt::Tab);
+        assert!(!app.drop_stale_quit_prompt());
+    }
+
     /// `--mock-modes pop4` must reach the simulator itself, not only the table the app shows:
     /// otherwise the app offers a POP 4 mode and the scan refuses to start (review finding 7).
     #[test]
@@ -4940,17 +5355,144 @@ mod tests {
         assert_eq!(app.processing_settings().get("solid_close_tunnels"), Some(&serde_json::json!(false)));
     }
 
+    /// A closed component with the given genus, as `topo::analyze` reports it.
+    fn closed_component(genus: i64) -> scancraft_mesh::solid::ComponentStats {
+        scancraft_mesh::solid::ComponentStats { genus, closed: true, ..Default::default() }
+    }
+
+    /// A closed component with the given genus and `kept_open` kept-open places cut through it.
+    fn closed_component_kept(genus: i64, kept_open: usize) -> scancraft_mesh::solid::ComponentStats {
+        scancraft_mesh::solid::ComponentStats { genus, closed: true, kept_open, ..Default::default() }
+    }
+
+    /// An open component: `topo::analyze` gives it genus -1.
+    fn open_component() -> scancraft_mesh::solid::ComponentStats {
+        scancraft_mesh::solid::ComponentStats { genus: -1, closed: false, ..Default::default() }
+    }
+
     #[test]
     fn the_solid_message_says_how_many_tunnels_were_closed() {
         let analysis = Mesher::analyze(&Mesh::default());
         let names: Vec<(u8, String)> = Vec::new();
         let mut report = scancraft_mesh::SolidReport::default();
-        // The surgery off (the default) and a run that closed nothing say nothing.
-        assert!(!solid_message(&report, &analysis, &names).contains("tunnel"));
+        // The surgery off (the default) and a run with nothing to close say nothing.
+        assert!(!solid_message(&report, &analysis, &names, false).contains("tunnel"));
+        assert!(!solid_message(&report, &analysis, &names, true).contains("tunnel"));
         report.surgery.kept = 2;
-        assert!(solid_message(&report, &analysis, &names).contains(" · 2 tunnels closed"));
+        let message = solid_message(&report, &analysis, &names, true);
+        // A closed tunnel may have been an opening of the part: the line says Undo takes it back.
+        assert!(message.ends_with(" · 2 tunnels closed · Undo if one was an opening"), "{message}");
         report.surgery.kept = 1;
-        assert!(solid_message(&report, &analysis, &names).contains(" · 1 tunnel closed"));
+        assert!(solid_message(&report, &analysis, &names, true).ends_with(" · 1 tunnel closed · Undo if one was an opening"));
+    }
+
+    #[test]
+    fn the_solid_message_says_what_close_tunnels_left() {
+        let analysis = Mesher::analyze(&Mesh::default());
+        let names: Vec<(u8, String)> = Vec::new();
+        let mut report = scancraft_mesh::SolidReport::default();
+        report.topology.components = vec![closed_component(6)];
+        // On, but every cut refused: the user hears that it ran and what is still there.
+        let message = solid_message(&report, &analysis, &names, true);
+        assert!(message.ends_with(" · no tunnel could be closed · 6 tunnels or openings left"), "{message}");
+        // On, some closed and some left (the Revo shell: genus 10 -> 4).
+        report.surgery.kept = 6;
+        report.topology.components = vec![closed_component(4)];
+        let message = solid_message(&report, &analysis, &names, true);
+        assert!(message.ends_with(" · 6 tunnels closed, 4 tunnels or openings left · Undo if one was an opening"), "{message}");
+        report.topology.components = vec![closed_component(1)];
+        assert!(solid_message(&report, &analysis, &names, true).contains(" · 6 tunnels closed, 1 tunnel or opening left · "));
+        // On: never a suggestion to turn it on.
+        assert!(!solid_message(&report, &analysis, &names, true).contains("turn on"));
+    }
+
+    #[test]
+    fn the_solid_message_tells_what_is_left_when_close_tunnels_is_off() {
+        let analysis = Mesher::analyze(&Mesh::default());
+        let names: Vec<(u8, String)> = Vec::new();
+        let mut report = scancraft_mesh::SolidReport::default();
+        report.topology.components = vec![closed_component(6)];
+        // Off: the user hears how many handles are left and the checkbox to turn on, by its label.
+        let message = solid_message(&report, &analysis, &names, false);
+        assert!(message.ends_with(" · 6 tunnels or openings · turn on \"Close tunnels where the scan has no data\" if some are not in the part"), "{message}");
+        assert!(message.contains(CLOSE_TUNNELS_LABEL));
+        // One handle, singular; none, silence.
+        report.topology.components[0].genus = 1;
+        assert!(solid_message(&report, &analysis, &names, false).contains(" · 1 tunnel or opening · "));
+        report.topology.components[0].genus = 0;
+        assert!(!solid_message(&report, &analysis, &names, false).contains("tunnel"));
+    }
+
+    #[test]
+    fn the_tunnel_count_ignores_open_components() {
+        // An open component counts -1 in `genus_total`: next to a closed genus-6 component it must
+        // not make the count 5. Open components have no genus, so they add nothing (the line
+        // already says "not watertight" for them).
+        let analysis = Mesher::analyze(&Mesh::default());
+        let names: Vec<(u8, String)> = Vec::new();
+        let mut report = scancraft_mesh::SolidReport::default();
+        report.topology.components = vec![closed_component(6), open_component()];
+        assert_eq!(report.topology.genus_total(), 5, "the sentinel this guards against");
+        assert_eq!(solid_tunnels_left(&report), 6);
+        assert!(solid_message(&report, &analysis, &names, false).contains(" · 6 tunnels or openings · "));
+        report.topology.components = vec![open_component(), open_component()];
+        assert_eq!(solid_tunnels_left(&report), 0);
+        assert!(!solid_message(&report, &analysis, &names, false).contains("tunnel"));
+        assert!(!solid_message(&report, &analysis, &names, true).contains("tunnel"));
+    }
+
+    #[test]
+    fn the_tunnel_count_leaves_out_the_places_kept_open() {
+        // Each kept-open cut is a handle the user asked for: not counted, and no hint to close it.
+        let analysis = Mesher::analyze(&Mesh::default());
+        let names: Vec<(u8, String)> = Vec::new();
+        let mut report = scancraft_mesh::SolidReport::default();
+        report.topology.components = vec![closed_component_kept(2, 2)];
+        report.keep_open_cut_sites = 2;
+        assert_eq!(solid_tunnels_left(&report), 0);
+        assert!(!solid_message(&report, &analysis, &names, false).contains("tunnel"));
+        assert!(!solid_message(&report, &analysis, &names, true).contains("tunnel"));
+        report.topology.components = vec![closed_component_kept(5, 2)];
+        assert!(solid_message(&report, &analysis, &names, false).contains(" · 3 tunnels or openings · "));
+        // More cut sites than handles (a cut through an opening the solid already had): never below 0.
+        report.topology.components = vec![closed_component_kept(1, 3)];
+        report.keep_open_cut_sites = 3;
+        assert_eq!(solid_tunnels_left(&report), 0);
+    }
+
+    #[test]
+    fn a_kept_open_cut_takes_a_handle_off_only_the_component_it_goes_through() {
+        // An invented tunnel in the closed part, the one kept-open cut on an open fragment: the
+        // tunnel is still counted and the hint still shows.
+        let analysis = Mesher::analyze(&Mesh::default());
+        let names: Vec<(u8, String)> = Vec::new();
+        let mut report = scancraft_mesh::SolidReport::default();
+        let mut fragment = open_component();
+        fragment.kept_open = 1;
+        report.topology.components = vec![closed_component(1), fragment];
+        report.keep_open_cut_sites = 1;
+        assert_eq!(solid_tunnels_left(&report), 1);
+        assert!(solid_message(&report, &analysis, &names, false).contains(" · 1 tunnel or opening · turn on "));
+        // Two closed parts: the cut through one never hides the tunnel of the other.
+        report.topology.components = vec![closed_component(1), closed_component_kept(1, 1)];
+        assert_eq!(solid_tunnels_left(&report), 1);
+        // A component with more cuts than handles takes nothing off the others.
+        report.topology.components = vec![closed_component(2), closed_component_kept(0, 2)];
+        report.keep_open_cut_sites = 2;
+        assert_eq!(solid_tunnels_left(&report), 2);
+    }
+
+    #[test]
+    fn the_tunnel_clause_comes_after_the_offset_problems() {
+        let analysis = Mesher::analyze(&Mesh::default());
+        let names: Vec<(u8, String)> = vec![(1, "Scan 1".into()), (2, "Scan 2".into())];
+        let mut report = scancraft_mesh::SolidReport::default();
+        report.scan_skips = vec![(2, "misalignment, not a bias: fitted 2.00 deg".into())];
+        report.topology.components = vec![closed_component(3)];
+        let message = solid_message(&report, &analysis, &names, false);
+        let offsets = message.find("Scan 2: correction refused").unwrap_or_else(|| panic!("no offset line: {message}"));
+        let tunnels = message.find("3 tunnels or openings").unwrap_or_else(|| panic!("no tunnel clause: {message}"));
+        assert!(offsets < tunnels, "{message}");
     }
 
     fn mesh_job() -> JobResult {
@@ -6088,7 +6630,7 @@ mod tests {
         // The status line carries the problems first, at most four lines, and says where the rest
         // is: the worst pair (the last line) does not fit.
         let analysis = Mesher::analyze(&Mesh::default());
-        let message = solid_message(&report, &analysis, &names);
+        let message = solid_message(&report, &analysis, &names, false);
         assert!(message.starts_with("Solid of"), "{message}");
         assert!(
             message.ends_with(
@@ -6178,7 +6720,7 @@ mod tests {
         let report = scancraft_mesh::SolidReport::default();
         assert!(solid_offset_lines(&report, &names).is_empty());
         let analysis = Mesher::analyze(&Mesh::default());
-        assert!(!solid_message(&report, &analysis, &names).contains("along its surface"));
+        assert!(!solid_message(&report, &analysis, &names, false).contains("along its surface"));
         // A refusal alone is still worth a line, even if nothing moved.
         let mut report = scancraft_mesh::SolidReport::default();
         report.scan_skips = vec![(2, "misalignment, not a bias: fitted 2.00 deg".into())];
@@ -6239,7 +6781,7 @@ mod tests {
         let lines = solid_offset_lines(&report, &names);
         assert_eq!(lines.len(), 7, "six corrections and the refusal");
         let analysis = Mesher::analyze(&Mesh::default());
-        let message = solid_message(&report, &analysis, &names);
+        let message = solid_message(&report, &analysis, &names, false);
         assert!(
             message.ends_with(
                 "Scan 7: correction refused · Scan 1 moved 0.10 mm along its surface · \
@@ -6250,7 +6792,7 @@ mod tests {
         );
         // A list short enough fits as it is, problems first.
         report.scan_corrections.truncate(1);
-        let message = solid_message(&report, &analysis, &names);
+        let message = solid_message(&report, &analysis, &names, false);
         assert!(message.ends_with("Scan 7: correction refused · Scan 1 moved 0.10 mm along its surface"), "{message}");
     }
 
@@ -7207,7 +7749,7 @@ mod tests {
             rms_after_mm: 0.05,
             observed: 7,
         };
-        let report = scancraft_mesh::SolidReport {
+        let mut report = scancraft_mesh::SolidReport {
             wall_median_mm: 3.16,
             holes_filled: 241,
             marker_sites: vec![marker; 7],
@@ -7217,7 +7759,13 @@ mod tests {
         };
         let analysis = scancraft_mesh::MeshAnalysis { triangle_count: 378_114, is_watertight: true, ..Default::default() };
         let names: Vec<(u8, String)> = (1..=3).map(|scan| (scan, format!("Scan {scan}"))).collect();
-        app.status = solid_message(&report, &analysis, &names);
+        // The real shell solid with Close tunnels off (the default) has genus 10: the tunnel
+        // clause is in almost every real message, so it must fit too. Built as the Make Solid job
+        // does, with two marked places kept open (12 handles in the solid, 10 not asked for).
+        report.topology.components = vec![closed_component_kept(12, 2)];
+        report.keep_open_cut_sites = 2;
+        app.status = solid_message(&report, &analysis, &names, false) + &kept_open_message(report.keep_open_cut_sites, 2, 0);
+        assert!(app.status.contains(" · 10 tunnels or openings · "), "{}", app.status);
         println!("Make Solid status ({} chars): {}", app.status.chars().count(), app.status);
         let ctx = egui::Context::default();
         scancraft_ui::fonts::install(&ctx);
@@ -7601,7 +8149,7 @@ mod tests {
         let analysis = Mesher::analyze(&solid.mesh);
         let r = &solid.report;
         let solid_offsets = solid_offset_lines(r, &solid_names);
-        let solid_text = solid_message(r, &analysis, &solid_names);
+        let solid_text = solid_message(r, &analysis, &solid_names, job.config.surgery.is_some());
         eprintln!(
             "solid offsets: anchor {:?} (pass {:?}), report anchor {:?}: {}",
             anchor_scan,
@@ -10056,6 +10604,275 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A leftover working folder of `bundle` under `root`, as a crash leaves it; `note` is
+    /// written into it (an unsaved change), nothing if `None`.
+    fn leftover_of(bundle: &std::path::Path, root: &std::path::Path, note: Option<&str>) -> std::path::PathBuf {
+        let w = scancraft_io::workdir::WorkFolder::open(bundle, root).unwrap();
+        let wd = w.dir().to_path_buf();
+        if let Some(n) = note {
+            std::fs::write(wd.join("pass-1").join("notes.txt"), n.as_bytes()).unwrap();
+        }
+        crash(crate::storage::Store::bundle(w), &wd, bundle);
+        wd
+    }
+
+    #[test]
+    fn a_leftover_with_no_changed_files_is_never_asked_about_even_if_its_bundle_changed() {
+        let dir = temp_dir("recovery-unchanged");
+        let root = dir.join("work");
+        let mut app = app();
+        app.prefs.work_root = Some(root.clone());
+        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+        let bundle = dir.join("Bracket.scancraftz");
+        app.save_project(bundle.clone());
+        finish_job(&mut app);
+        app.shutdown();
+        let quiet = leftover_of(&bundle, &root, None);
+        // The bundle file changed since (another save, a copy over it): the folder still holds
+        // no change of its own.
+        let mut bytes = std::fs::read(&bundle).unwrap();
+        bytes.extend_from_slice(&[0u8; 7]);
+        std::fs::write(&bundle, bytes).unwrap();
+        let status = scancraft_io::workdir::leftovers(&root).remove(0).status;
+        assert!(matches!(&status, scancraft_io::workdir::LeftoverStatus::Orphaned { changed, bundle_changed: true } if changed.is_empty()), "{status:?}");
+
+        let mut next = self::app();
+        next.prefs.work_root = Some(root.clone());
+        next.check_leftovers();
+        assert!(next.recovery.is_none(), "nothing to recover is no question: {:?}", next.recovery_message());
+        assert!(!quiet.exists(), "the folder went quietly");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn several_leftovers_of_one_bundle_are_one_entry_in_the_recovery_question() {
+        let dir = temp_dir("recovery-grouped");
+        let root = dir.join("work");
+        let mut app = app();
+        app.prefs.work_root = Some(root.clone());
+        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+        let (a, b) = (dir.join("Bracket.scancraftz"), dir.join("Cover.scancraftz"));
+        app.save_project(a.clone());
+        finish_job(&mut app);
+        std::fs::copy(&a, &b).unwrap();
+        app.shutdown();
+        // Three working folders of Bracket (the app was ended by an installer more than once; the
+        // middle one changed last, the last one has no change at all) and one of Cover. The
+        // older one holds two changes of its own that the newest does not have, and the bundle
+        // was saved again after it was opened.
+        let older = leftover_of(&a, &root, Some("first"));
+        std::fs::write(older.join("pass-1").join("more.txt"), b"older work").unwrap();
+        let resaved = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+        std::fs::File::options().write(true).open(&a).unwrap().set_modified(resaved).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let newest = leftover_of(&a, &root, Some("second"));
+        let quiet = leftover_of(&a, &root, None);
+        let cover = leftover_of(&b, &root, Some("cover"));
+        // Make the order unambiguous for the file system's time stamps.
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        std::fs::File::options().write(true).open(newest.join("pass-1").join("notes.txt")).unwrap().set_modified(later).unwrap();
+
+        let mut next = self::app();
+        next.prefs.work_root = Some(root.clone());
+        next.check_leftovers();
+        assert!(!quiet.exists(), "no change, no question");
+        let list = next.recovery.as_ref().expect("a question");
+        assert_eq!(list.len(), 2, "one entry per bundle: {}", next.recovery_message());
+        let message = next.recovery_message();
+        assert_eq!(message.matches("Bracket.scancraftz").count(), 1, "{message}");
+        // The older folder's own changes are named, and Discard says it removes them too.
+        assert!(
+            message.contains("Bracket.scancraftz: 2 working folders. Open takes the newest: 1 changed file. The other stays for the next start: 2 changed files, the bundle was changed since. Discard removes both, with all their changes."),
+            "{message}"
+        );
+        assert!(message.contains("Discard removes every listed folder"), "{message}");
+        assert!(!message.contains("Open them as tabs"), "a grouped entry does not open everything: {message}");
+        assert_eq!(next.recovery_more.get(&newest).map(|o| o.iter().map(|o| o.dir.clone()).collect::<Vec<_>>()), Some(vec![older.clone()]));
+        assert!(message.contains("Cover.scancraftz: 1 changed file"), "{message}");
+        let bracket = list.iter().find(|l| l.dir == newest).expect("the newest folder stands for its bundle");
+        assert!(bracket.state.as_ref().is_some_and(|s| s.bundle == a));
+        // Open takes the newest folder of the bundle and leaves the older one for later.
+        next.recover_leftovers();
+        finish_job(&mut next);
+        assert!(next.project.path.as_deref() == Some(a.as_path()) || next.tabs.iter().any(|t| t.project.path.as_deref() == Some(a.as_path())), "{}", next.status);
+        assert!(older.exists());
+        next.shutdown();
+
+        // Discard removes every working folder of the listed bundles.
+        let mut again = self::app();
+        again.prefs.work_root = Some(root.clone());
+        let extra = leftover_of(&a, &root, Some("third"));
+        again.check_leftovers();
+        assert!(again.recovery.is_some());
+        again.discard_leftovers();
+        assert!(again.recovery.is_none() && again.recovery_more.is_empty());
+        for d in [&older, &extra, &cover] {
+            assert!(!d.exists(), "{} is removed: {}", d.display(), again.status);
+        }
+        assert!(again.status.starts_with("Discarded"), "{}", again.status);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_leftover_whose_bundle_is_missing_moved_unreachable_or_older_is_asked_about_and_can_be_recovered() {
+        let dir = temp_dir("recovery-missing");
+        let root = dir.join("work");
+        let mut app = app();
+        app.prefs.work_root = Some(root.clone());
+        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+        let bracket = dir.join("Bracket.scancraftz");
+        app.save_project(bracket.clone());
+        finish_job(&mut app);
+        app.shutdown();
+        let parts = dir.join("parts");
+        std::fs::create_dir_all(&parts).unwrap();
+        let (lid, cover, gear) = (parts.join("Lid.scancraftz"), dir.join("Cover.scancraftz"), dir.join("Gear.scancraftz"));
+        std::fs::copy(&bracket, &lid).unwrap();
+        std::fs::copy(&bracket, &cover).unwrap();
+        std::fs::copy(&bracket, &gear).unwrap();
+        // Saved, then the app was ended: none of the folders holds a change of its own.
+        let gone = leftover_of(&bracket, &root, None);
+        let moved = leftover_of(&lid, &root, None);
+        let older = leftover_of(&cover, &root, None);
+        // Then the bundle was deleted, its folder renamed on the same drive, and an older copy
+        // put back.
+        std::fs::remove_file(&bracket).unwrap();
+        std::fs::rename(&parts, dir.join("parts-old")).unwrap();
+        let earlier = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        std::fs::File::options().write(true).open(&cover).unwrap().set_modified(earlier).unwrap();
+        // A bundle on a drive that is not connected (Windows: a drive letter nobody uses).
+        #[cfg(windows)]
+        let offline = {
+            let letter = ('D'..='Z').rev().find(|c| !std::path::Path::new(&format!("{c}:\\")).exists()).expect("a free drive letter");
+            let d = leftover_of(&gear, &root, None);
+            let state_file = d.join(scancraft_io::workdir::STATE_FILE);
+            let mut state: serde_json::Value = serde_json::from_slice(&std::fs::read(&state_file).unwrap()).unwrap();
+            state["bundle"] = serde_json::Value::String(format!("{letter}:\\Parts\\Gear.scancraftz"));
+            std::fs::write(&state_file, serde_json::to_vec(&state).unwrap()).unwrap();
+            d
+        };
+        #[cfg(windows)]
+        let expected = 4;
+        #[cfg(not(windows))]
+        let expected = 3;
+
+        let mut next = self::app();
+        next.prefs.work_root = Some(root.clone());
+        next.check_leftovers();
+        for d in [&gone, &moved, &older] {
+            assert!(d.exists(), "{} may be the only copy: never removed quietly", d.display());
+        }
+        assert_eq!(next.recovery.as_ref().map(Vec::len), Some(expected), "{}", next.recovery_message());
+        let message = next.recovery_message();
+        assert!(message.contains("Bracket.scancraftz: no changed files; the bundle file is missing: this folder may be the only copy"), "{message}");
+        assert!(message.contains("Lid.scancraftz: no changed files; the bundle's folder is gone: this folder may be the only copy; Open it and save it in a new place"), "{message}");
+        assert!(message.contains("Cover.scancraftz: no changed files; the bundle there is older than this folder"), "{message}");
+        #[cfg(windows)]
+        {
+            assert!(offline.exists());
+            assert!(message.contains("Gear.scancraftz: no changed files; the bundle's drive cannot be reached: this folder may be the only copy"), "{message}");
+        }
+        // The question reads no file while it is shown: the bundles stand as they did when it
+        // was put (the check was done once).
+        std::fs::remove_file(&cover).unwrap();
+        assert_eq!(next.recovery_message(), message, "drawn every frame from what was looked at once");
+
+        // Open works without the bundle file, and Save writes it again.
+        next.recovery = None;
+        next.recover_project(gone.clone());
+        finish_job(&mut next);
+        assert_eq!(next.passes.len(), 1, "{}", next.status);
+        assert!(next.dirty() && next.status.contains("bundle file was missing: Save writes it again"), "{}", next.status);
+        let path = next.project.path.clone().unwrap();
+        assert_eq!(path, bracket);
+        next.save_project(path);
+        finish_job(&mut next);
+        assert_eq!(bundle_passes(&bracket), 1, "{}", next.status);
+        next.close_active_tab();
+        assert!(!gone.exists());
+
+        // Without the bundle's folder nothing can be locked beside it: the folder opens as a
+        // recovered copy that Save puts in a new place, and stays itself.
+        let mut other = self::app();
+        other.prefs.work_root = Some(root.clone());
+        other.recover_project(moved.clone());
+        finish_job(&mut other);
+        assert_eq!(other.passes.len(), 1, "{}", other.status);
+        assert!(other.dirty(), "a recovered copy holds unsaved work");
+        assert!(other.project.path.is_none() && other.project.name.ends_with("(recovered)"), "{:?}", other.project.name);
+        assert!(other.status.contains("bundle's folder is gone: Save asks for a new place"), "{}", other.status);
+        let proposed = std::path::PathBuf::from(&other.settings.project_path);
+        assert!(proposed.parent().is_some_and(|p| p.is_dir()) || !proposed.starts_with(&dir), "proposed where it can be saved: {}", proposed.display());
+        let saved = dir.join("Lid (recovered).scancraftz");
+        other.save_project(saved.clone());
+        finish_job(&mut other);
+        assert_eq!(bundle_passes(&saved), 1, "{}", other.status);
+        assert!(!other.dirty(), "{}", other.status);
+        other.close_active_tab();
+        assert!(moved.exists(), "the working folder is never removed by a recovered copy; the next start offers it again");
+        #[cfg(windows)]
+        {
+            other.recover_project(offline.clone());
+            finish_job(&mut other);
+            assert!(other.status.contains("bundle's drive cannot be reached: Save asks for a new place"), "{}", other.status);
+            assert!(offline.exists());
+            other.close_active_tab();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_bundle_whose_drive_is_there_is_never_called_unreachable() {
+        use super::project_ops::path_root;
+        let here = std::env::current_dir().unwrap();
+        let root = path_root(&here).expect("an absolute path has a root");
+        assert!(root.is_dir() && here.starts_with(&root));
+        assert_eq!(path_root(std::path::Path::new("relative/x.scancraftz")), None);
+        #[cfg(windows)]
+        {
+            assert_eq!(path_root(std::path::Path::new(r"D:\Projects\Bracket\Bracket.scancraftz")), Some(std::path::PathBuf::from(r"D:\")));
+            assert_eq!(path_root(std::path::Path::new(r"\\server\share\Bracket\Bracket.scancraftz")), Some(std::path::PathBuf::from(r"\\server\share\")));
+        }
+    }
+
+    #[test]
+    fn one_bundle_reached_by_two_spellings_is_one_entry_in_the_recovery_question() {
+        let dir = temp_dir("recovery-alias");
+        let root = dir.join("work");
+        let real = dir.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let mut app = app();
+        app.prefs.work_root = Some(root.clone());
+        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+        let bundle = real.join("Bracket.scancraftz");
+        app.save_project(bundle.clone());
+        finish_job(&mut app);
+        app.shutdown();
+        // A second way to the same folder (a junction here; a mapped drive and its network path
+        // in practice).
+        let alias = dir.join("alias");
+        #[cfg(windows)]
+        {
+            let ok = std::process::Command::new("cmd").arg("/C").arg("mklink").arg("/J").arg(&alias).arg(&real).output().unwrap();
+            assert!(ok.status.success(), "{}", String::from_utf8_lossy(&ok.stderr));
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let first = leftover_of(&bundle, &root, Some("first"));
+        let second = leftover_of(&alias.join("Bracket.scancraftz"), &root, Some("second"));
+        assert!(!crate::storage::same_path(&bundle, &alias.join("Bracket.scancraftz")));
+
+        let mut next = self::app();
+        next.prefs.work_root = Some(root.clone());
+        next.check_leftovers();
+        let message = next.recovery_message();
+        assert_eq!(next.recovery.as_ref().map(Vec::len), Some(1), "{message}");
+        assert!(message.contains("Bracket.scancraftz: 2 working folders"), "{message}");
+        assert!(first.exists() && second.exists());
+        let _ = std::fs::remove_dir_all(&alias);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn raw_recordings_are_copied_only_into_bundles_that_take_them_and_save_keeps_them() {
         let dir = temp_dir("raw-contents");
@@ -11445,6 +12262,9 @@ mod tests {
         app.undo();
         assert!(!app.passes[0].meta.object_set && !app.passes[0].is_cleaned());
         assert_eq!(app.unsure_isolations().len(), 1);
+        release(&mut reopened);
+        drop((app, reopened));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -11850,7 +12670,8 @@ mod tests {
         assert_eq!(app.save_all_blocked(), Some("Stop the capture first"));
         app.close_prompt = Some(ClosePrompt::Quit);
         app.quit_without_saving();
-        assert!(app.close_prompt.is_none() && app.quit_confirmed);
+        assert!(app.close_prompt.is_none());
+        assert!(!app.quit_confirmed, "a quit is never confirmed while a capture runs: only once its normal stop has ended it");
         assert!(app.close_window, "the close is left to the main loop, which stops the capture first");
         assert_eq!(app.capture, Capture::Running, "the stream is not dropped behind the stop");
         assert_eq!(app.scan_workers.running(app.active_pass.unwrap()), 1, "the running capture's worker is still there");
@@ -11863,6 +12684,48 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(!app.scan_workers.any());
+        // The project had unsaved changes when the user chose to quit without saving: that
+        // choice covers what the capture added, so the main loop's close after the stop goes
+        // through without a second question (a Continue on a saved project asks: see below).
+        assert!(!app.quit_confirmed, "not before the main loop closes");
+        app.capture_stopped_for_quit();
+        assert!(app.quit_confirmed, "no second question after the stop");
+    }
+
+    #[test]
+    fn a_continued_capture_on_a_saved_project_is_never_quit_without_the_question() {
+        // Continue on a saved project changes nothing the project counts until the capture ends,
+        // so the project looks clean while minutes of scan data stream in. Neither an installer
+        // nor a quit may take that for "nothing unsaved".
+        let dir = temp_dir("continue-quit");
+        let folder = dir.join("Bracket");
+        let mut app = recording_app(&dir);
+        let id = capture_pass(&mut app, ScanConfig { color_texture: false, ..ScanConfig::default() }, 5);
+        app.save_project(folder.clone());
+        wait_for_jobs(&mut app, Duration::from_secs(60));
+        assert!(!app.any_dirty(), "{}", app.status);
+        app.continue_scan(id);
+        pump(&mut app, Duration::from_secs(60), "the capture to continue", &|a| a.capture == Capture::Running);
+        assert!(!app.any_dirty(), "a continued capture counts as clean until it ends (why the capture itself must count)");
+        // The installer's question is answered no, and its response is the close flow.
+        let state = crate::session_close::AppState { dirty: app.any_dirty(), capture: app.capture != Capture::Idle, streaming: app.previewing, busy: app.busy.is_some() };
+        let hold = crate::session_close::hold(crate::session_close::EndKind::CloseApp, state);
+        assert_eq!(hold, Some(crate::session_close::Hold::Capture));
+        assert_eq!(crate::session_close::response(crate::session_close::EndKind::CloseApp, hold, true), crate::session_close::Response::CloseFlow, "not a quit, even after WM_ENDSESSION");
+        // A quit while it runs is not confirmed; the stop makes the project dirty and the close
+        // that follows asks.
+        app.quit_without_saving();
+        assert!(!app.quit_confirmed && app.close_window);
+        app.stop_scan();
+        pump(&mut app, Duration::from_secs(60), "the capture to stop", &|a| a.capture == Capture::Idle);
+        settle_capture(&mut app, id);
+        assert!(app.any_dirty(), "the continued capture is unsaved work");
+        app.capture_stopped_for_quit();
+        assert!(!app.quit_confirmed, "so the window's close asks Save / Discard / Cancel");
+        assert!(folder.is_dir(), "the project folder is still there");
+        release(&mut app);
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

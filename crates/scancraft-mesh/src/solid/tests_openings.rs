@@ -420,6 +420,8 @@ fn a_kept_site_cuts_a_round_opening_through_the_wall() {
     assert!(topo.watertight, "the cut left the solid open: {:?}", topo);
     assert!(topo.manifold, "{topo:?}");
     assert_eq!(topo.genus_total(), closed.report.topology.genus_total() + 1, "one through hole is one handle");
+    assert_eq!(topo.components[0].kept_open, 1, "the cut is counted against the component it goes through");
+    assert!(closed.report.topology.components.iter().all(|c| c.kept_open == 0));
     assert!(axis_open(&res.mesh, c, t / 2.0 + 0.5), "the axis is blocked");
     for d in [Vec3::X, Vec3::Y, Vec3::new(1.0, 1.0, 0.0).normalize()] {
         let w = width_across(&res.mesh, c, d).expect("bore wall across the opening");
@@ -459,6 +461,7 @@ fn only_the_kept_sites_that_cut_are_counted_as_cut() {
     let res = build_solid(&pts, &[], &SolidConfig { keep_open: vec![on, off], ..Default::default() });
     assert!(res.report.keep_open_cut_nodes > 0, "the site on the part was cut");
     assert_eq!(res.report.keep_open_cut_sites, 1, "the mark off the solid is not counted");
+    assert_eq!(res.report.topology.components.iter().map(|c| c.kept_open).sum::<usize>(), 1, "only the cut site is counted against a component");
 }
 
 #[test]

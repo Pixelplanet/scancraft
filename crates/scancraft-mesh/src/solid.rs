@@ -1124,6 +1124,8 @@ pub fn build_solid(input: &[SolidPoint], markers: &[Marker], cfg: &SolidConfig) 
     let mut sol = poisson::solve(&pts, &conf, &class, &pp);
     drop(class);
     let keep_cell_mm = sol.grid.h;
+    // The centres of the kept-open places that were cut (counted against their component).
+    let mut kept_open_cut: Vec<Vec3> = Vec::new();
     if !cfg.keep_open.is_empty() {
         // Keep the user's marked openings through the wall: without bore-wall points the solve
         // closes them, so they are cut back out of the indicator (the extraction makes the bore
@@ -1131,6 +1133,7 @@ pub fn build_solid(input: &[SolidPoint], markers: &[Marker], cfg: &SolidConfig) 
         let (nodes, outcomes) = holes::cut_keep_open(&mut sol.chi, &sol.grid, &cfg.keep_open, cfg.wall_mm.unwrap_or(rep.wall_median_mm));
         rep.keep_open_cut_nodes = nodes;
         rep.keep_open_cut_sites = outcomes.iter().filter(|o| **o == holes::KeepOpenOutcome::Cut).count();
+        kept_open_cut = cfg.keep_open.iter().zip(&outcomes).filter(|(_, o)| **o == holes::KeepOpenOutcome::Cut).map(|(s, _)| s.centre).collect();
         rep.keep_open_no_axis = outcomes.iter().filter(|o| **o == holes::KeepOpenOutcome::NoAxis).count();
         rep.keep_open_no_material = outcomes.iter().filter(|o| **o == holes::KeepOpenOutcome::NoMaterial).count();
     }
@@ -1223,7 +1226,9 @@ pub fn build_solid(input: &[SolidPoint], markers: &[Marker], cfg: &SolidConfig) 
     rep.defects_after = after;
     lap(&mut rep, "finish");
 
-    rep.topology = topo::analyze(&pos, &tris);
+    let (mut topology, labels) = topo::analyze_labelled(&pos, &tris);
+    topo::count_kept_open(&mut topology, &pos, &labels, &kept_open_cut);
+    rep.topology = topology;
     for o in &origin {
         rep.origin_counts[*o as usize] += 1;
     }

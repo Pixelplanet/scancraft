@@ -383,6 +383,30 @@ impl ScanCraftApp {
         self.tabs_blocked()
     }
 
+    /// Windows asked to close the app (an installer or a logoff) while an operation runs
+    /// (`session_close::Response::TellOperationRuns`): the user quits when it is done. The note
+    /// goes with the operation's label in the status line while it runs (`ui_shell::status_text`)
+    /// and with the last message of the frame it ends in ([`Self::session_note`]); a plain status
+    /// message would be hidden by the label and then replaced by the result (Windows check
+    /// 2026-12-04). A cancelled logoff drops it ([`Self::drop_session_note`]).
+    pub fn tell_close_waits_for_operation(&mut self) {
+        let Some(label) = self.busy.clone() else {
+            self.say(Tone::Warning, "Windows asked to close ScanCraft · quit now or save first");
+            return;
+        };
+        self.session_note = Some(self.session_note_for(&label));
+    }
+
+    /// Closes a Quit question that has nothing left to ask: every project was saved while it was
+    /// open (a background save; it then read "Unsaved changes in . …"). True when it closed it.
+    pub fn drop_stale_quit_prompt(&mut self) -> bool {
+        let stale = matches!(self.close_prompt, Some(super::ClosePrompt::Quit)) && !self.any_dirty();
+        if stale {
+            self.close_prompt = None;
+        }
+        stale
+    }
+
     /// The quit dialog's Save All: saves every project with unsaved changes, one after another
     /// (each in its own tab), then closes the window. A project that was never saved is asked
     /// where to save it (Save As…). Stops at the first failure or cancelled question.
@@ -405,8 +429,29 @@ impl ScanCraftApp {
     /// server (HANDOFF §3).
     pub fn quit_without_saving(&mut self) {
         self.close_prompt = None;
-        self.quit_confirmed = true;
+        self.confirm_quit();
+    }
+
+    /// Closes the window once a capture (if any) has stopped. The quit is confirmed (the close
+    /// goes ahead without another check) at once only when no capture runs: a capture that is
+    /// still running adds to its project when it stops. If that project already had unsaved
+    /// changes, the user's choice covers what the capture adds and the quit is confirmed after
+    /// the stop ([`Self::capture_stopped_for_quit`]); if it counted as saved (Continue on a saved
+    /// project, while only other tabs were unsaved), the close is checked again then and asks.
+    fn confirm_quit(&mut self) {
+        let idle = self.capture == super::Capture::Idle;
+        self.quit_confirmed = idle;
+        self.quit_after_stop = !idle && self.dirty();
         self.close_window = true;
+    }
+
+    /// The main loop's close-when-idle: the capture has stopped and the window is about to be
+    /// closed. Confirms a quit chosen while the capture ran on a project that already had unsaved
+    /// changes ([`Self::confirm_quit`]); any other close is checked again.
+    pub fn capture_stopped_for_quit(&mut self) {
+        if std::mem::take(&mut self.quit_after_stop) && self.capture == super::Capture::Idle {
+            self.quit_confirmed = true;
+        }
     }
 
     /// Saves the next project of the Save All queue, or quits when none is left. A project that
@@ -421,8 +466,7 @@ impl ScanCraftApp {
                 self.say(Tone::Warning, "Saved everything; not quitting, since a project was opened meanwhile");
                 return;
             }
-            self.quit_confirmed = true;
-            self.close_window = true;
+            self.confirm_quit();
             return;
         };
         // Never save another tab in its place.
