@@ -177,7 +177,7 @@ fn native_options(backends: wgpu::Backends) -> eframe::NativeOptions {
 }
 
 /// Stops `device` the way the app's quit does (`ScanCraftApp::shutdown`: stop the scan and the
-/// preview, disconnect; at most 3 s), from the window procedure when Windows ends the session.
+/// preview, disconnect; at most `app::SHUTDOWN_WAIT`, which covers the USB reader's stop), from the window procedure when Windows ends the session.
 /// Holds only a runtime handle, never the runtime: dropping the runtime at the end of `main` must
 /// still wait for running jobs (a save).
 fn scanner_stop(device: crate::model::SharedDevice, rt: tokio::runtime::Handle) -> session_close::ScannerStop {
@@ -194,7 +194,7 @@ fn scanner_stop(device: crate::model::SharedDevice, rt: tokio::runtime::Handle) 
                 let _ = dev.stop_preview().await;
                 let _ = dev.disconnect().await;
             };
-            tokio::time::timeout(std::time::Duration::from_secs(3), stop).await.is_ok()
+            tokio::time::timeout(crate::app::SHUTDOWN_WAIT, stop).await.is_ok()
         })
     })
 }

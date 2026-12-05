@@ -43,7 +43,7 @@
 //! - `WM_ENDSESSION` (TRUE, no `ENDSESSION_CLOSEAPP`: the logoff or shutdown goes ahead, also after
 //!   "Shut down anyway"): Windows ends the process as soon as the message returns, so a running
 //!   capture or preview is stopped right there, through the same stop as the app's quit
-//!   (`stop_scan`, `stop_preview`, `disconnect`, at most 3 s: [`SessionClose::set_scanner_stop`]).
+//!   (`stop_scan`, `stop_preview`, `disconnect`, at most 8 s, the quit's `SHUTDOWN_WAIT`: [`SessionClose::set_scanner_stop`]).
 //! - `WM_ENDSESSION` (TRUE, `ENDSESSION_CLOSEAPP`): the app quits through its normal quit path
 //!   ([`SessionClose::take_end_requested`]); a quit never confirms itself while a capture runs
 //!   (`quit_without_saving`), and if something changed since the query the live state decides
@@ -52,7 +52,7 @@
 //! **What stays unprotected.** A forced logoff or shutdown (`EWX_FORCE`, "Shut down anyway" on
 //! Windows' screen, `ENDSESSION_CRITICAL` when the battery runs out) ends the process whatever the
 //! app answers: unsaved changes are lost. The scanner is stopped in `WM_ENDSESSION` when Windows
-//! sends it (it does for "Shut down anyway"); a stop that takes longer than 3 s, or an end without
+//! sends it (it does for "Shut down anyway"); a stop that takes longer than 8 s, or an end without
 //! that message, still cuts the stream off. A logoff the app agreed to (clean, idle) ends the
 //! process right after `WM_ENDSESSION` returns, without the app's `on_exit`: nothing is lost, but
 //! locks and the working folders of open bundles stay behind (the next start cleans them up: a
@@ -467,7 +467,7 @@ impl SessionClose {
         if stop_scanner_now(wparam, lparam, state) {
             match self.stop_scanner() {
                 Some(true) => log::info!("session end: the scanner was stopped before Windows ends the process"),
-                Some(false) => log::warn!("session end: the scanner did not stop within 3 s; it may still be streaming"),
+                Some(false) => log::warn!("session end: the scanner did not stop within 8 s; it may still be streaming"),
                 None => log::warn!("session end: no scanner stop is set"),
             }
         }

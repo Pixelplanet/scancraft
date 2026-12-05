@@ -4258,7 +4258,7 @@ impl ScanCraftApp {
 
 /// How long quitting waits for the scanner's stop sequence (emitters off, streams closed): the USB
 /// stop alone may wait up to 6 s for its reader threads, plus a few shell round trips.
-const SHUTDOWN_WAIT: Duration = Duration::from_secs(8);
+pub(crate) const SHUTDOWN_WAIT: Duration = Duration::from_secs(8);
 
 /// The raw recordings in the pass folders of `dir` (a staging folder): (path, size).
 pub(crate) fn raw_files_in(dir: &std::path::Path) -> Vec<(std::path::PathBuf, u64)> {
