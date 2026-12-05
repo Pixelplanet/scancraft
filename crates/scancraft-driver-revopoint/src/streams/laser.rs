@@ -93,8 +93,20 @@ fn fill_led_level(map_json: Option<&str>, table: &str, gain: u8) -> u32 {
     fallback[(gain.clamp(1, 5) - 1) as usize]
 }
 
-/// Lowest IR fill LED level used in the line modes (see `configure`).
-const MIN_FILL_LED: u32 = 20;
+/// Lowest IR fill LED level used in the line modes. Revo's table lowers the fill LED as gain and
+/// exposure rise (Dark: 6 at gain 3), which keeps the markers far below the much brighter laser
+/// lines. Level 20 was enough on Wi-Fi (2026-11-10: 7-9 markers carry the pose). Over USB at an
+/// 11 ms frame time, 60 (General) leaves about 3 triangulated markers and live tracking never
+/// starts; 120 gave 6.8 markers per frame and 295 of 298 frames tracked (2026-12-05,
+/// `docs/protocol/captures/2026-12-04-usb-modes.md` §8). 200 was not measured (the scanner hung
+/// first, cause open).
+const MIN_FILL_LED: u32 = 120;
+
+/// IR fill LED level for a line mode: the table's level, at least `MIN_FILL_LED`; the test switch
+/// `SCANCRAFT_LASER_FILL_LED` (`overridden`) replaces it, at most 255.
+fn line_fill_level(table_level: u32, overridden: Option<u32>) -> u32 {
+    overridden.map_or(table_level.max(MIN_FILL_LED), |v| v.min(255))
+}
 
 /// Simple automatic laser exposure: keeps the brightest laser pixels below saturation and above
 /// a usable level by nudging `0xb08`, like Revo (which moved it between 923 and 994 µs).
@@ -201,13 +213,9 @@ impl ModeStream for LaserLines {
         let p = &self.preset;
         let gain_map = ctl.cgi("download=/data/brightnessGainMap.json").await.ok();
         let fill = fill_led_level(gain_map.as_deref(), p.fill_table, p.gain);
-        // Revo's table lowers the fill LED as gain and exposure rise (Dark: 6 at gain 3), which
-        // keeps the markers at one brightness but far below the then much brighter laser lines;
-        // markers crossed by a line were no longer detected (2-4 of ~10 triangulated, tracking
-        // lost). From level 20 on, 7-9 markers carry the pose (measured 2026-11-10).
-        // Test switch `SCANCRAFT_LASER_FILL_LED`: this level instead (Revo sends 9-149 depending
-        // on preset and gain).
-        let fill = env_u32("SCANCRAFT_LASER_FILL_LED").map_or(fill.max(MIN_FILL_LED), |v| v.min(255));
+        // Raised to `MIN_FILL_LED` (see there); the test switch `SCANCRAFT_LASER_FILL_LED` sets
+        // a level instead (Revo sends 9-149 depending on preset and gain).
+        let fill = line_fill_level(fill, env_u32("SCANCRAFT_LASER_FILL_LED"));
         log::info!("laser IR fill LED level {fill}");
         // Revo Scan 6 on firmware v5.3.99, Cross Lines + Marker (sdk.log 2026-11-10 09:23:47..50;
         // the DSP log of that session names the messages): projector type, white LED off, IR
@@ -298,6 +306,17 @@ mod tests {
         assert_eq!(laser_preset(LinePattern::Single, ObjectType::Reflective).unwrap().laser_luminance, 155);
         assert!(laser_preset(LinePattern::Cross, ObjectType::Face).is_none());
         assert_eq!(LinePattern::Cross.line_mode(), 7);
+    }
+
+    #[test]
+    fn line_fill_level_raises_the_table_to_the_marker_floor() {
+        // General gain 1 (60), Dark gain 3 (6): both raised; Outdoor gain 1 (149) kept.
+        assert_eq!(line_fill_level(60, None), 120);
+        assert_eq!(line_fill_level(6, None), 120);
+        assert_eq!(line_fill_level(149, None), 149);
+        // The test switch wins in both directions, capped at 255.
+        assert_eq!(line_fill_level(60, Some(40)), 40);
+        assert_eq!(line_fill_level(60, Some(300)), 255);
     }
 
     #[test]
