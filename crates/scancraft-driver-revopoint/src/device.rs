@@ -1040,7 +1040,10 @@ pR: !!opencv-matrix
     /// a test: it would open a plugged-in scanner).
     #[test]
     fn new_usb_takes_the_scanner_lock_before_opening_the_scanner() {
-        let src = include_str!("device.rs");
+        // Line endings depend on the checkout (CRLF on Windows with autocrlf).
+        let src = include_str!("device.rs").replace("
+", "
+");
         let body = &src[src.find("pub async fn new_usb(").unwrap()..];
         let body = &body[..body.find("
     }

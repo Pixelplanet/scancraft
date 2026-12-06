@@ -16,19 +16,6 @@ use scancraft_driver_revopoint::control::Control;
 use scancraft_driver_revopoint::scanner_lock::ScannerLock;
 use scancraft_driver_revopoint::wifi;
 
-#[cfg(windows)]
-fn usb_control() -> Control {
-    use scancraft_driver_revopoint::usb::{windows, UsbControl, UsbShell};
-    let link = windows::open(None).expect("open the scanner over USB");
-    Control::with_transport(UsbControl::new(UsbShell::new(link.xu.clone())), "usb")
-}
-
-#[cfg(not(windows))]
-fn usb_control() -> Control {
-    eprintln!("USB works on Windows only here; use --wifi <ip>");
-    std::process::exit(2);
-}
-
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -86,4 +73,18 @@ async fn main() {
         }
         let _ = ctl.cgi(&scancraft_driver_revopoint::protocol::RevopointCgiEndpoints::system_cmd_query(&format!("rm -f {path} {path}.scancraft-bak"))).await;
     }
+}
+
+// After `main`, which takes the scanner lock before it calls this (test_examples_lock).
+#[cfg(windows)]
+fn usb_control() -> Control {
+    use scancraft_driver_revopoint::usb::{windows, UsbControl, UsbShell};
+    let link = windows::open(None).expect("open the scanner over USB");
+    Control::with_transport(UsbControl::new(UsbShell::new(link.xu.clone())), "usb")
+}
+
+#[cfg(not(windows))]
+fn usb_control() -> Control {
+    eprintln!("USB works on Windows only here; use --wifi <ip>");
+    std::process::exit(2);
 }
