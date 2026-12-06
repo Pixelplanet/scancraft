@@ -9875,13 +9875,11 @@ mod tests {
         assert_eq!(scancraft_align::fit_pairs(&warn[..2]).unwrap_err(), scancraft_align::AlignError::TooFewPairs);
     }
 
-    /// A process id that is not running any more (a child that has exited).
+    /// A process id that can never belong to a live process on Windows or Unix.
+    const NEVER_A_PID: u32 = 0xFFFF_FFFC;
+
     fn dead_pid() -> u32 {
-        let (exe, args): (&str, &[&str]) = if cfg!(windows) { ("cmd", &["/C", "exit 0"]) } else { ("true", &[]) };
-        let mut child = std::process::Command::new(exe).args(args).spawn().unwrap();
-        let pid = child.id();
-        child.wait().unwrap();
-        pid
+        NEVER_A_PID
     }
 
     /// Makes it look as if the app that has `bundle` open in `work` crashed: its working folder
@@ -9891,7 +9889,7 @@ mod tests {
         let state_path = work.join(scancraft_io::workdir::STATE_FILE);
         let mut state: serde_json::Value = serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
         state["owner"]["pid"] = serde_json::json!(dead_pid());
-        state["owner"].as_object_mut().unwrap().remove("process_started_ms");
+        state["owner"]["process_started_ms"] = serde_json::json!(1u64);
         std::fs::write(&state_path, serde_json::to_vec(&state).unwrap()).unwrap();
         std::fs::write(scancraft_io::lock::LockFile::path_for(bundle), serde_json::to_vec(&state["owner"]).unwrap()).unwrap();
     }

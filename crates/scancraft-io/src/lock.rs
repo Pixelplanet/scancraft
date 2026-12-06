@@ -91,13 +91,10 @@ impl Owner {
         if !self.host.eq_ignore_ascii_case(&fsutil::host_name()) {
             return Liveness::Unknown;
         }
-        match process_alive(self.pid) {
-            false => Liveness::Dead,
-            // A running process with the owner's id that started at another time is a later
-            // process that got the id after the owner ended.
-            true if !same_start(self.process_started_ms, process_started_ms(self.pid)) => Liveness::Dead,
-            true => Liveness::Alive,
+        if !process_alive(self.pid) {
+            return Liveness::Dead;
         }
+        liveness_from(true, self.process_started_ms, process_started_ms(self.pid))
     }
 
     /// "ScanCraft 0.2.0 (process 1234 on PC-2, since 2026-11-26 10:15 UTC)".
@@ -111,6 +108,20 @@ fn same_start(recorded: Option<u64>, now: Option<u64>) -> bool {
     match (recorded, now) {
         (Some(a), Some(b)) => a.abs_diff(b) <= 1000,
         _ => true,
+    }
+}
+
+fn liveness_from(alive: bool, recorded: Option<u64>, now: Option<u64>) -> Liveness {
+    if !alive {
+        return Liveness::Dead;
+    }
+    match (recorded, now) {
+        // A running process with the owner's id that started at another time is a later
+        // process that got the id after the owner ended.
+        (Some(a), Some(b)) if a.abs_diff(b) > 1000 => Liveness::Dead,
+        // A recorded start time that can no longer be read means we cannot tell if the PID was reused.
+        (Some(_), None) => Liveness::Unknown,
+        _ => Liveness::Alive,
     }
 }
 
@@ -388,14 +399,11 @@ mod tests {
         dir
     }
 
-    /// A process id that is not running: a child that has already exited.
+    /// A process id that can never belong to a live process on Windows or Unix.
+    const NEVER_A_PID: u32 = 0xFFFF_FFFC;
+
     fn dead_pid() -> u32 {
-        let exe = if cfg!(windows) { "cmd" } else { "true" };
-        let args: &[&str] = if cfg!(windows) { &["/C", "exit 0"] } else { &[] };
-        let mut child = std::process::Command::new(exe).args(args).spawn().unwrap();
-        let pid = child.id();
-        child.wait().unwrap();
-        pid
+        NEVER_A_PID
     }
 
     #[test]
@@ -432,7 +440,7 @@ mod tests {
         assert_eq!(path, dir.join("Part.scancraftz.lock"));
         let mut dead = Owner::this_process();
         dead.pid = dead_pid();
-        dead.process_started_ms = None;
+        dead.process_started_ms = Some(1);
         assert_eq!(dead.liveness(), Liveness::Dead);
         fs::write(&path, serde_json::to_vec(&dead).unwrap()).unwrap();
         let lock = LockFile::acquire(&path).unwrap();
@@ -496,7 +504,7 @@ mod tests {
         drop(live);
         // A stale lock of an ended process is taken without asking, but not silently.
         running.pid = dead_pid();
-        running.process_started_ms = None;
+        running.process_started_ms = Some(1);
         assert!(!running.may_be_taken_over(), "an ended process's lock needs no question");
         fs::write(&path, serde_json::to_vec(&running).unwrap()).unwrap();
         let lock = LockFile::acquire(&path).unwrap();
@@ -517,5 +525,15 @@ mod tests {
         drop(second);
         assert!(!path.exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn never_a_pid_is_not_alive_and_unreadable_start_time_is_unknown() {
+        assert!(!process_alive(NEVER_A_PID));
+        assert_eq!(liveness_from(false, Some(1000), None), Liveness::Dead);
+        assert_eq!(liveness_from(true, Some(1000), None), Liveness::Unknown);
+        assert_eq!(liveness_from(true, Some(1000), Some(1500)), Liveness::Alive);
+        assert_eq!(liveness_from(true, Some(1000), Some(61_000)), Liveness::Dead);
+        assert_eq!(liveness_from(true, None, None), Liveness::Alive);
     }
 }

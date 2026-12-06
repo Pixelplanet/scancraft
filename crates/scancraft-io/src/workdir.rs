@@ -650,14 +650,11 @@ mod tests {
     use super::*;
     use crate::bundle::tests::{sample_project, temp};
 
-    /// A process id that is not running: a child that has already exited.
+    /// A process id that can never belong to a live process on Windows or Unix.
+    const NEVER_A_PID: u32 = 0xFFFF_FFFC;
+
     fn dead_pid() -> u32 {
-        let exe = if cfg!(windows) { "cmd" } else { "true" };
-        let args: &[&str] = if cfg!(windows) { &["/C", "exit 0"] } else { &[] };
-        let mut child = std::process::Command::new(exe).args(args).spawn().unwrap();
-        let pid = child.id();
-        child.wait().unwrap();
-        pid
+        NEVER_A_PID
     }
 
     fn sample_bundle(dir: &Path) -> PathBuf {
@@ -752,7 +749,7 @@ mod tests {
         std::mem::forget(work);
         let mut state = read_state(&wd).unwrap();
         state.owner.pid = dead_pid();
-        state.owner.process_started_ms = None;
+        state.owner.process_started_ms = Some(1);
         write_state(&wd, &state).unwrap();
         fs::write(&lock_path, serde_json::to_vec(&state.owner).unwrap()).unwrap();
         let found = leftovers(&root);
@@ -768,7 +765,7 @@ mod tests {
         // A folder whose unpacking stopped: discard only.
         let mut state = read_state(&wd).unwrap();
         state.owner.pid = dead_pid();
-        state.owner.process_started_ms = None;
+        state.owner.process_started_ms = Some(1);
         state.complete = false;
         write_state(&wd, &state).unwrap();
         assert_eq!(leftovers(&root)[0].status, LeftoverStatus::Incomplete);
@@ -829,7 +826,7 @@ mod tests {
         std::mem::forget(work);
         let mut state = read_state(&wd).unwrap();
         state.owner.pid = dead_pid();
-        state.owner.process_started_ms = None;
+        state.owner.process_started_ms = Some(1);
         write_state(&wd, &state).unwrap();
         fs::write(LockFile::path_for(&state.bundle), serde_json::to_vec(&state.owner).unwrap()).unwrap();
         wd
@@ -907,7 +904,7 @@ mod tests {
         let mut state = read_state(&wd).unwrap();
         assert!(state.closing);
         state.owner.pid = dead_pid();
-        state.owner.process_started_ms = None;
+        state.owner.process_started_ms = Some(1);
         write_state(&wd, &state).unwrap();
         assert_eq!(leftovers(&root)[0].status, LeftoverStatus::Closing);
         assert!(WorkFolder::recover(&wd).is_err(), "nothing to recover");
@@ -943,7 +940,7 @@ mod tests {
         std::mem::forget(copy);
         let mut state = read_state(&copy_dir).unwrap();
         state.owner.pid = dead_pid();
-        state.owner.process_started_ms = None;
+        state.owner.process_started_ms = Some(1);
         write_state(&copy_dir, &state).unwrap();
         assert_eq!(leftovers(&root).iter().map(|l| l.status.clone()).collect::<Vec<_>>(), vec![LeftoverStatus::Closing]);
         assert!(WorkFolder::recover(&copy_dir).is_err());
