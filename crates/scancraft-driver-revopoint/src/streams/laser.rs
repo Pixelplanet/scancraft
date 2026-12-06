@@ -233,7 +233,7 @@ impl LaserLines {
                 "0xb01 1".to_string(),
                 "0xb04 1".to_string(),
                 "0xb01 1".to_string(),
-                format!("0x910 {}", laser_frame_us()),
+                format!("0x910 {}", laser_frame_us(ctl.safe_during_stream())),
                 "0x911 500".to_string(),
                 "0x48d 255".to_string(),
                 "0xb08 951".to_string(),
@@ -254,7 +254,7 @@ impl LaserLines {
             "0xb01 1".to_string(),
             "0xb04 1".to_string(),
             "0xb01 1".to_string(),
-            format!("0x910 {}", laser_frame_us()),
+            format!("0x910 {}", laser_frame_us(ctl.safe_during_stream())),
             "0x911 500".to_string(),
             format!("0x48d {luminance}"),
             format!("0xb08 {exposure}"),
@@ -318,7 +318,7 @@ impl ModeStream for LaserLines {
         setup_step(ctl, "0xb13 0").await?;
         setup_step(ctl, "0xb01 1").await?;
         setup_step(ctl, "0xb04 1").await?;
-        setup_step(ctl, &format!("0x910 {}", laser_frame_us())).await?;
+        setup_step(ctl, &format!("0x910 {}", laser_frame_us(ctl.safe_during_stream()))).await?;
         setup_step(ctl, &format!("0x911 {}", p.laser_exposure_us * 500 / 950)).await?;
         // Test switch `SCANCRAFT_LASER_LUMA`: this laser luminance instead of the preset's.
         let luminance = env_u32("SCANCRAFT_LASER_LUMA").map_or(p.laser_luminance, |v| v.min(255));
@@ -365,13 +365,22 @@ async fn setup_step(ctl: &Control, cmd: &str) -> Result<(), DriverError> {
     Ok(())
 }
 
-/// Laser frame time (`0x910`), µs, on both links. Revo sends 11000 over Wi-Fi (~80 fps) and 7000
-/// over USB. Over USB 11000 ran healthy (13 ms device frame time, ~200 MB/s, 400 frames); the
-/// scanner resets of 2026-12-04 came from `0xb08` sent during the stream, not from this rate
-/// (`docs/protocol/captures/2026-12-04-usb-modes.md` §6). Test switch `SCANCRAFT_LASER_FRAME_US`.
-fn laser_frame_us() -> u32 {
-    env_u32("SCANCRAFT_LASER_FRAME_US").unwrap_or(11000)
+/// Laser frame time (`0x910`), µs. Over Wi-Fi Revo's 11000 (~80 fps). Over USB 33000 (~30 fps,
+/// ~75 MB/s): 11000 ran healthy in `mode_check` (13 ms device frame time, ~200 MB/s, 400 frames,
+/// `docs/protocol/captures/2026-12-04-usb-modes.md` §6), but two of three app runs of Cross Lines
+/// + Marker on 2026-12-06 stalled right where the setup ends and the rate takes effect, and the
+/// extension unit went dead until a power cycle (capture note §10). 33000 ran healthy in every USB
+/// run and live processing takes only the newest frame anyway. Test switch
+/// `SCANCRAFT_LASER_FRAME_US`.
+pub(crate) fn laser_frame_us(safe_during_stream: bool) -> u32 {
+    env_u32("SCANCRAFT_LASER_FRAME_US").unwrap_or(if safe_during_stream { FRAME_US_WIFI } else { FRAME_US_USB })
 }
+
+/// Laser frame time over Wi-Fi (Revo Scan's value).
+pub const FRAME_US_WIFI: u32 = 11_000;
+
+/// Laser frame time over USB, see [`laser_frame_us`].
+pub const FRAME_US_USB: u32 = 33_000;
 
 /// Test switch `SCANCRAFT_LASER_AUTO_EXPOSURE=0` turns the laser auto-exposure (`0xb08` every
 /// 0.4 s during the stream) off.
@@ -433,5 +442,17 @@ mod tests {
         assert_eq!(fill_led_level(Some(json), "lineDark", 1), 19);
         assert_eq!(fill_led_level(None, "lineDark", 3), 6);
         assert_eq!(fill_led_level(Some("not json"), "lineGeneral", 1), 60);
+    }
+}
+
+#[cfg(test)]
+mod frame_time_tests {
+    #[test]
+    fn laser_modes_run_at_33000_over_usb_and_at_revos_rate_over_wifi() {
+        if std::env::var_os("SCANCRAFT_LASER_FRAME_US").is_some() {
+            return;
+        }
+        assert_eq!(super::laser_frame_us(false), 33_000);
+        assert_eq!(super::laser_frame_us(true), 11_000);
     }
 }

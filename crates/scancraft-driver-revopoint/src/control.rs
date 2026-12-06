@@ -157,6 +157,29 @@ pub struct Control {
     /// While `Some`, every control query sent (shared by all clones): the setup of a stream as
     /// it was actually sent, for the capture record ([`Control::start_transcript`]).
     transcript: Arc<std::sync::Mutex<Option<Vec<String>>>>,
+    /// Frame pacing of timing / exposure writes during a stream ([`Control::pace_on_frames`]),
+    /// shared by all clones.
+    pacing: Arc<std::sync::Mutex<Pacing>>,
+}
+
+/// DSP messages that change the frame timing or the exposure. Two of them with no frame in between
+/// stop the stream; over USB that also killed the extension unit until a power cycle (three app
+/// runs and one `mode_check` run of the laser modes on 2026-12-06, each right after `0x910` /
+/// `0x911` / `0xb08` of the setup; prior art: "keep 6 frames apart", usb-transport.md §1).
+pub const PACED_MESSAGES: [&str; 4] = ["0x910", "0x911", "0xb08", "0x903"];
+
+/// Frames a paced write waits for after the previous one.
+pub const PACE_FRAMES: u64 = 6;
+
+/// How long a paced write waits for those frames before it is sent anyway (with a warning).
+pub const PACE_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Default)]
+struct Pacing {
+    /// Frames received by the running stream; `None` when writes are not paced.
+    frames: Option<Arc<std::sync::atomic::AtomicU64>>,
+    /// The frame count at the last paced write.
+    last: Option<u64>,
 }
 
 impl Control {
@@ -168,12 +191,44 @@ impl Control {
     /// A control plane over an injected transport (e.g. the USB shell); `ip` is only a label used
     /// by Wi-Fi callers to reach the media stream and the IMU port.
     pub fn with_transport(transport: impl ControlTransport + 'static, ip: &str) -> Self {
-        Self { transport: Arc::new(transport), ip: ip.to_string(), transcript: Default::default() }
+        Self { transport: Arc::new(transport), ip: ip.to_string(), transcript: Default::default(), pacing: Default::default() }
     }
 
     /// See [`ControlTransport::safe_during_stream`].
     pub fn safe_during_stream(&self) -> bool {
         self.transport.safe_during_stream()
+    }
+
+    /// Paces the timing / exposure writes ([`PACED_MESSAGES`]) on `frames`, the frame counter of
+    /// the running stream: each waits until [`PACE_FRAMES`] frames have arrived since the previous
+    /// one. `None` ends the pacing (stream closed). Set only on links where control traffic during
+    /// a stream is fragile (USB).
+    pub fn pace_on_frames(&self, frames: Option<Arc<std::sync::atomic::AtomicU64>>) {
+        *self.pacing.lock().unwrap() = Pacing { frames, last: None };
+    }
+
+    async fn wait_for_pace(&self, args: &str) {
+        let (frames, last) = {
+            let p = self.pacing.lock().unwrap();
+            (p.frames.clone(), p.last)
+        };
+        let (Some(frames), Some(last)) = (frames, last) else { return };
+        let start = std::time::Instant::now();
+        while frames.load(std::sync::atomic::Ordering::SeqCst) < last + PACE_FRAMES {
+            if start.elapsed() > PACE_TIMEOUT {
+                log::warn!(
+                    "rk_preisp {args}: only {} of {PACE_FRAMES} frames since the last timing / exposure write after {} s; sending it anyway",
+                    frames.load(std::sync::atomic::Ordering::SeqCst).saturating_sub(last),
+                    PACE_TIMEOUT.as_secs()
+                );
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        let waited = start.elapsed();
+        if waited > Duration::from_millis(300) {
+            log::info!("rk_preisp {args}: waited {} ms for {PACE_FRAMES} frames after the last timing / exposure write", waited.as_millis());
+        }
     }
 
     /// Starts keeping every control query sent from now on (a running transcript is restarted).
@@ -249,9 +304,17 @@ impl Control {
     /// accepted the message; its own verdict is in the kernel log (device-internals.md).
     /// Writes are spaced: back-to-back exposure writes have stalled the stream (prior-art.md).
     pub async fn preisp(&self, args: &str) -> Result<(), DriverError> {
+        let paced = PACED_MESSAGES.contains(&args.split_whitespace().next().unwrap_or(""));
+        if paced {
+            self.wait_for_pace(args).await;
+        }
         let query = RevopointCgiEndpoints::system_cmd_query(&format!("echo s {args} > /dev/rk_preisp"));
         let body = self.cgi(&query).await?;
         tokio::time::sleep(Duration::from_millis(40)).await;
+        if paced {
+            let mut p = self.pacing.lock().unwrap();
+            p.last = p.frames.as_ref().map(|f| f.load(std::sync::atomic::Ordering::SeqCst));
+        }
         if body.replace(' ', "").contains("\"return\":0") {
             Ok(())
         } else {
@@ -367,6 +430,62 @@ pub(crate) fn expect_ok(body: String) -> Result<(), DriverError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Records when each query was sent, as the frame count at that moment.
+    struct FrameStamped {
+        frames: Arc<std::sync::atomic::AtomicU64>,
+        sent: Arc<std::sync::Mutex<Vec<(String, u64)>>>,
+    }
+
+    #[async_trait]
+    impl ControlTransport for FrameStamped {
+        async fn cgi_once(&self, query: &str) -> Result<Option<String>, DriverError> {
+            self.sent.lock().unwrap().push((query.to_string(), self.frames.load(std::sync::atomic::Ordering::SeqCst)));
+            Ok(Some("{\"return\":0}".into()))
+        }
+        async fn download(&self, _path: &str) -> Result<Vec<u8>, DriverError> {
+            Ok(Vec::new())
+        }
+    }
+
+    /// The 2026-12-06 USB wedges: timing / exposure writes go out only after six frames since the
+    /// previous one; other messages are not held back, and without a frame counter (Wi-Fi) nothing waits.
+    #[tokio::test]
+    async fn timing_and_exposure_writes_wait_six_frames_apart_during_a_paced_stream() {
+        let frames = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let sent: Arc<std::sync::Mutex<Vec<(String, u64)>>> = Arc::default();
+        let ctl = Control::with_transport(FrameStamped { frames: frames.clone(), sent: sent.clone() }, "test");
+        ctl.pace_on_frames(Some(frames.clone()));
+        let ticker = {
+            let frames = frames.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    frames.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            })
+        };
+        for cmd in ["0x910 33000", "0x911 500", "0x48d 255", "0xb08 950", "0xb04 1"] {
+            ctl.preisp(cmd).await.unwrap();
+        }
+        ticker.abort();
+        let sent = sent.lock().unwrap().clone();
+        let at = |m: &str| sent.iter().find(|(q, _)| q.contains(&format!("echo%20s%20{m}"))).unwrap_or_else(|| panic!("{m} not sent: {sent:?}")).1;
+        assert!(at("0x911") >= at("0x910") + PACE_FRAMES, "{sent:?}");
+        assert!(at("0xb08") >= at("0x911") + PACE_FRAMES, "{sent:?}");
+        assert!(at("0x48d") < at("0x911") + PACE_FRAMES, "0x48d is not held back: {sent:?}");
+
+        // No counter: no waiting even with a frozen frame count.
+        let sent2: Arc<std::sync::Mutex<Vec<(String, u64)>>> = Arc::default();
+        let still = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let wifi = Control::with_transport(FrameStamped { frames: still, sent: sent2.clone() }, "test");
+        let t = std::time::Instant::now();
+        for cmd in ["0x910 11000", "0x911 500", "0xb08 950"] {
+            wifi.preisp(cmd).await.unwrap();
+        }
+        assert!(t.elapsed() < Duration::from_secs(1));
+        assert_eq!(sent2.lock().unwrap().len(), 3);
+    }
 
     #[test]
     fn recognises_busy_replies() {

@@ -367,9 +367,14 @@ impl RevopointDevice {
         // consumer always gets the latest frame (an older one would also have lost its colour
         // partner by then).
         let (frame_tx, frame_rx) = latest_slot::<DecodedFrame>();
+        // Frames received, for pacing the timing / exposure writes of the setup on links where
+        // control traffic during a stream is fragile (USB, `Control::pace_on_frames`).
+        let received = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        self.ctl.pace_on_frames((!self.ctl.safe_during_stream()).then(|| received.clone()));
         std::thread::spawn(move || {
             let mut index = 0u64;
             while let Some(decoded) = frame_rx.take() {
+                received.fetch_add(1, Ordering::SeqCst);
                 let Some(frame) = decode_mode.blocking_lock().to_sensor_frame(decoded, index + 1) else { continue };
                 index += 1;
                 if !on_frame(frame) {
@@ -431,6 +436,7 @@ impl RevopointDevice {
     }
 
     async fn stop_stream(&mut self) {
+        self.ctl.pace_on_frames(None);
         if let Some(task) = self.color_task.take() {
             task.abort();
             let _ = task.await;
