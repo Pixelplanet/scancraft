@@ -6,7 +6,7 @@
 //!
 //! One client at a time: run it only while no other program uses the scanner, never during a stream.
 //!
-//! `cargo run --release -p scancraft-driver-revopoint --example usb_netinfo [-- <extra file> ...]`
+//! `cargo run --release -p scancraft-driver-revopoint --example usb_netinfo [-- <extra file> | !<command> ...]`
 
 #[cfg(not(windows))]
 fn main() {
@@ -30,7 +30,10 @@ fn main() {
          for f in $(grep -rl -e hostapd -e wpa_supplicant -e OnOff /etc /oem /usr/bin /usr/sbin /data /vendor 2>/dev/null | grep -v -e '\\.so' -e /proc); do echo \"-- $f\"; case $f in *bin/hostapd|*bin/wpa_*) echo '(binary)';; *) head -c 6000 $f; echo;; esac; done\n",
     );
     for f in &extra {
-        script.push_str(&format!("echo '== file {f}'; cat {f}\n"));
+        match f.strip_prefix('!') {
+            Some(cmd) => script.push_str(&format!("echo '== run {cmd}'; {cmd}\n")),
+            None => script.push_str(&format!("echo '== file {f}'; cat {f}\n")),
+        }
     }
     script.push_str("echo '== end'\n");
 

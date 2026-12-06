@@ -71,4 +71,25 @@ pub trait ScannerDevice: Send + Sync {
     fn recording_info(&self, _config: &ScanConfig) -> Option<crate::recording::RecordingInfo> {
         None
     }
+
+    /// The scanner's own network settings (access point, joining a network), when this device
+    /// can read and change them; `Ok(None)` when it cannot. Only while nothing streams.
+    async fn network_settings(&mut self) -> Result<Option<crate::network::NetworkSettings>, DriverError> {
+        Ok(None)
+    }
+
+    /// Writes a change of the network settings to the scanner and reads them back. Takes effect
+    /// after [`Self::restart`] when [`crate::network::NetworkSettings::needs_restart`].
+    async fn change_network_settings(
+        &mut self,
+        _change: &crate::network::NetworkChange,
+    ) -> Result<crate::network::NetworkSettings, DriverError> {
+        Err(DriverError::InvalidParameter("this scanner's network settings cannot be changed".into()))
+    }
+
+    /// Restarts the scanner. The connection is gone afterwards: the caller disconnects and finds
+    /// the scanner again (on the network its settings name).
+    async fn restart(&mut self) -> Result<(), DriverError> {
+        Err(DriverError::InvalidParameter("this scanner cannot be restarted from here".into()))
+    }
 }

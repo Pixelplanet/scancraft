@@ -785,3 +785,14 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   tests pass with unchanged limits, `real_data_trim` accepts BothDirections (open-issues §4.3).
   Merged into `dev`: `agent/usb-laser`, `agent/kabsch-exact`, the missing align-investigation
   report. Worktrees and build caches removed. New `docs/STATUS.md`: done / open for planning.
+- 2026-12-06 (branch `agent/wifi-modes`) — **Scanner Wi-Fi in ScanCraft.** Live switch of the POP 4
+  to its own access point and back over USB worked (the user scanned over the scanner's network);
+  `sync; reboot` over the USB shell restarts the scanner. New vendor-neutral driver API
+  (`scancraft_driver::network`: `network_settings`, `change_network_settings`, `restart`,
+  `Secret`), POP 4 implementation `scancraft-driver-revopoint/src/wifi.rs` (files staged as
+  numbered `printf` pieces, joined, read back, then moved by one script), Connect stage section
+  Scanner Wi-Fi (own network + password, join a network + password, Apply, Restart Scanner;
+  `--auto` step `wifi`). Found: a raw `=` in a `system_cmd` query makes the CGI drop the command,
+  and commands run out of order (device-internals §1). Checked: write path self-test over USB
+  (`examples/wifi_settings.rs selftest`), form screenshot with the real scanner; Apply from the
+  window and a restart into the new mode not yet tried. `docs/protocol/wifi-modes.md` §3.

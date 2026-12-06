@@ -127,8 +127,8 @@ started.
    Needs B1 first for analysing the recordings.
 2. **USB robustness:** plug / unplug while the app runs (the 30 s give-up path is untested live);
    the extension unit that dies until a power cycle (`0x800703E3`) after some laser starts, cause
-   open (capture note §6); no USB restart (`Control::reboot` has no caller, nothing sends
-   `sync; reboot` over USB).
+   open (capture note §6); USB restart works since 2026-12-06 (`sync; reboot` over the USB shell,
+   app: Restart Scanner), not yet tried as recovery of a hung media server.
 3. **USB modes still to check live:** Cross Lines + Color with the tracking fix, VCSEL over USB
    (layout and rate), a flat-target accuracy check, the transport shown in the device list in a
    window.
@@ -172,10 +172,9 @@ started.
 
 1. **Make Solid's Close tunnels** stays off by default (decided 2026-12-03); revisit only with a
    way to tell invented tunnels from real one-sided holes.
-2. **Scanner Wi-Fi mode** (own access point or join a network): mechanism found 2026-12-06
-   (`#OnOff=` flags in two config files, read at boot, writable over USB;
-   [protocol/wifi-modes.md](protocol/wifi-modes.md)). Next: a live switch test, then the app
-   feature. [open-issues.md](open-issues.md) §4.8.
+2. **Scanner Wi-Fi mode** (own access point or join a network): built 2026-12-06 on
+   `agent/wifi-modes` (Connect stage → Scanner Wi-Fi; [protocol/wifi-modes.md](protocol/wifi-modes.md)
+   §3), live switch over USB checked; merging into `dev` waits for the user. [open-issues.md](open-issues.md) §4.8.
 3. **AI agent (MCP) tools:** design exists; building it waits for the user. §4.4.
 4. **Merge `dev` into `main`** and a new release after a test build.
 

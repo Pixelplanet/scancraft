@@ -611,7 +611,7 @@ pub struct Highlight {
 pub struct ScanCraftApp {
     pub rt: Arc<Runtime>,
     registry: DriverRegistry,
-    dev_tx: mpsc::Sender<DeviceEvent>,
+    pub(crate) dev_tx: mpsc::Sender<DeviceEvent>,
     dev_rx: mpsc::Receiver<DeviceEvent>,
     job_tx: mpsc::Sender<JobResult>,
     job_rx: mpsc::Receiver<JobResult>,
@@ -646,6 +646,8 @@ pub struct ScanCraftApp {
     pub connection: Option<Connection>,
     /// Stop / disconnect tasks of `disconnect()`; `shutdown()` waits for them.
     pub(crate) disconnecting: Vec<tokio::task::JoinHandle<()>>,
+    /// Scanner Wi-Fi form of the Connect stage (`scanner_wifi.rs`).
+    pub scanner_wifi: crate::scanner_wifi::ScannerWifi,
     pub scan_config: ScanConfig,
     pub capture: Capture,
     pub previewing: bool,
@@ -949,6 +951,7 @@ impl ScanCraftApp {
             connecting: false,
             connection: None,
             disconnecting: Vec::new(),
+            scanner_wifi: Default::default(),
             scan_config,
             capture: Capture::Idle,
             previewing: false,
@@ -1364,7 +1367,7 @@ impl ScanCraftApp {
 
     /// Whether discovery, a connect or a preview start is still in progress (script steps wait).
     pub fn device_op_pending(&self) -> bool {
-        self.discovering || self.connecting || self.preview_starting
+        self.discovering || self.connecting || self.preview_starting || self.scanner_wifi.busy
     }
 
     /// Connect a recorded marker scan as the scanner (development, `--replay`).
@@ -1890,6 +1893,7 @@ impl ScanCraftApp {
                     self.connecting = false;
                     let message = format!("Connected to {} ({})", info.model, info.active_transport.description());
                     let conn = Connection { device, info, capabilities, driver_id };
+                    self.scanner_wifi = Default::default();
                     self.settings.min_mm = conn.info.recommended_distance_range_mm.0.min(self.settings.min_mm);
                     self.settings.max_mm = conn.info.recommended_distance_range_mm.1.max(self.settings.max_mm);
                     let choice = scan_modes::reconcile(&conn.capabilities.modes, self.mode_choice());
@@ -2096,6 +2100,7 @@ impl ScanCraftApp {
                 }
                 DeviceEvent::ParameterFailed(e) => self.say(Tone::Warning, format!("The scanner rejected a setting: {e}")),
                 DeviceEvent::Disconnected => {}
+                DeviceEvent::Wifi(event) => self.on_wifi_event(event),
             }
         }
     }

@@ -26,6 +26,8 @@ system_cmd=cat /proc/loadavg > /tmp/out.txt      then      download=/tmp/out.txt
 | `/` `'` `;` | raw | `%2F` and `%27` are **not** decoded |
 | `\|` | cannot be sent | arrives as the text `%7C`; produce it on the device with `printf '\174'` |
 | `&` `#` | cannot be sent | they end the query |
+| `=` | cannot be sent | a second `=` makes the CGI drop the whole command silently (2026-12-06); produce it with `printf '='` |
+| order | not kept | commands run asynchronously: an `rm` sent before `printf >>` appends ran after some of them (2026-12-06); chain dependent steps in one command or script |
 | long commands | split | commands beyond roughly 150 characters are dropped silently; Revo writes `/tmp/.longCmd.sh` |
 
 The driver used to encode `/` as `%2F`. On v5.3.99 every register write

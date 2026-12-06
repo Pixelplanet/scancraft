@@ -1005,13 +1005,15 @@ steps `4fa5cfa`.
   `2026-12-04-usb-modes.md` §5): a failed source waits `REOPEN_DELAY`, stable connect order and
   `connect:<text>`, `disconnect` then `quit` waits, the USB stop waits for the reader, a silent or
   unplugged source ends the stream after 30 s and the app says so, scripts are read back before
-  `sh`. **Still open:** no USB restart (`Control::reboot` has no caller; nothing sends
-  `sync; reboot` through selector 7), no automated test of the USB stream lifecycle, the 30 s
+  `sh`. **USB restart works (2026-12-06):** `sync` + `reboot` sent through the USB shell restart
+  the scanner (camera back after ~12 s); the app's Restart Scanner (Scanner Wi-Fi section,
+  `ScannerDevice::restart` → `Control::reboot_now`) uses it over both links. The hung-media-server
+  recovery has not been tried that way yet. **Still open:** no automated test of the USB stream lifecycle, the 30 s
   give-up not checked with a real unplug.
 - **Done, review (2026-12-04 docs refresh):** HANDOFF §3 now says what to do when the media
   server hangs over USB (Stop / Disconnect, wait about ten seconds, then a power cycle; the
   Wi-Fi restart if the scanner is also on Wi-Fi), and the docs agree that a scripted app run over
-  USB worked. The USB restart itself is still open (above).
+  USB worked. The USB restart was found on 2026-12-06 (above).
 - **Done 2026-12-04 (capture note §2-3):** colour over USB (next to the depth stream, pairs as
   over Wi-Fi, Color tracking for Full-field and Hybrid) and Hybrid HD over USB (640x2560,
   ~10.6 fps).
@@ -1122,7 +1124,15 @@ Design points to settle first:
 **Timing (user):** not started on purpose. It waits until the new agent-pool features are in, and
 until we have worked out how best to use them in our development work.
 
-### 4.8 Scanner Wi-Fi mode: own access point or join a network (user, 2026-12-05) — mechanism found, switch not built
+### 4.8 Scanner Wi-Fi mode: own access point or join a network (user, 2026-12-05) — built 2026-12-06 (branch `agent/wifi-modes`)
+
+**2026-12-06, later:** live switch to the access point and back over USB worked, and the user
+scanned over the scanner's own network ([wifi-modes.md](protocol/wifi-modes.md) §3.1). ScanCraft
+now has a **Scanner Wi-Fi** section on the Connect stage: own network on/off with its password
+(or open), join an existing network (name + password, or open), Apply, Restart Scanner
+(§3.2 there). Not yet done: the Apply path live on the scanner from the app window (the
+`printf` write path is checked by `examples/wifi_settings.rs selftest`), the restart followed by
+Find Scanners in the scanner's own network, both modes on together.
 
 **2026-12-06:** [protocol/wifi-modes.md](protocol/wifi-modes.md). Two independent flags read once at
 boot: `#OnOff=enable|disable` in `/data/wpa_supplicant.config` (join a network on `wlan0`, DHCP)

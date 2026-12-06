@@ -314,13 +314,15 @@ These are not style preferences; breaking them hangs the scanner's media server.
   restart the scanner with `tools/scanner/scanner_reboot.sh <ip>` (`sync` + `reboot` through the
   control interface, back in about 35 s). The first stream after any boot often delivers nothing
   for several seconds; the driver waits and reconnects.
-- **USB with Wi-Fi off has no restart yet.** `tools/scanner/scanner_reboot.sh <ip>` works only
-  over Wi-Fi; nothing sends `sync; reboot` through the USB shell selector (`Control::reboot` has
-  no caller; [review](reports/2026-12-03-usb-phase3-review.md)). If the media server hangs over
-  USB: Stop / Disconnect in the app first, wait about ten seconds (a margin, not measured: the app
-  says "Disconnected" at once, but the stop sequence still runs in the background), then
-  power-cycle the scanner. If the
-  scanner is also on Wi-Fi, `tools/scanner/scanner_reboot.sh <ip>` works as before.
+- **Restart over USB (2026-12-06).** `sync` + `reboot` through the USB shell restart the scanner
+  (camera back after about 12 s, fully up after 35-40 s): the app's Restart Scanner button
+  (Connect stage → Scanner Wi-Fi) or `examples/usb_wifi_mode.rs reboot`
+  ([protocol/wifi-modes.md](protocol/wifi-modes.md) §3.1). Not yet tried as the cure for a hung
+  media server over USB; if it does not help: Stop / Disconnect in the app first, wait about ten
+  seconds (the stop sequence still runs in the background), then power-cycle the scanner.
+- **Scanner Wi-Fi changes** (own network / join a network) take effect only after a restart, and
+  the scanner keeps its Wi-Fi off while the USB data cable is connected. USB stays the way back
+  whatever the Wi-Fi settings; never turn both modes off (the app refuses).
 - **Lasers.** The driver switches the laser diodes off at stop (`0x483`, `0xb04 0`). After a
   crashed tool the blue lines can stay on: run any mode once and stop it cleanly, or restart the
   scanner.

@@ -246,8 +246,7 @@ impl Control {
     /// updates) and waits until its control interface answers again (about 35 s). Clears a hung
     /// media server without touching the power switch.
     pub async fn reboot(&self) -> Result<(), DriverError> {
-        let _ = self.cgi_once(&RevopointCgiEndpoints::system_cmd_query("sync")).await;
-        let _ = self.cgi_once(&RevopointCgiEndpoints::system_cmd_query("reboot")).await;
+        self.reboot_now().await;
         tokio::time::sleep(Duration::from_secs(12)).await;
         for _ in 0..40 {
             if let Ok(Some(body)) = self.cgi_once("cam_type=mipi&get_depth_output_fmt").await {
@@ -258,6 +257,16 @@ impl Control {
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
         Err(DriverError::ConnectionFailed("the scanner did not come back after the restart".into()))
+    }
+}
+
+impl Control {
+    /// Sends `sync` and `reboot` and returns at once (errors ignored: the link goes away while the
+    /// scanner restarts). Over USB the camera disappears for ~12 s and comes back as a new device,
+    /// so the caller disconnects and finds the scanner again.
+    pub async fn reboot_now(&self) {
+        let _ = self.cgi_once(&RevopointCgiEndpoints::system_cmd_query("sync")).await;
+        let _ = tokio::time::timeout(Duration::from_secs(3), self.cgi_once(&RevopointCgiEndpoints::system_cmd_query("reboot"))).await;
     }
 }
 

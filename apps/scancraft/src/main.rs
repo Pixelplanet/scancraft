@@ -35,6 +35,7 @@ mod removal;
 mod project;
 mod replay;
 mod scan_modes;
+mod scanner_wifi;
 mod session_close;
 mod single_instance;
 mod storage;

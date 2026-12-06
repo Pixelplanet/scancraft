@@ -33,7 +33,8 @@
 //!   transport description contains the text, case-insensitive, e.g. `connect:usb`,
 //!   `connect:simulat`; without text the selected one, real scanners are listed before the
 //!   simulator; the log names model and transport), `preview`, `stoppreview`, `disconnect`
-//!   (steps wait while discovery, a connect or a preview start is running);
+//!   (steps wait while discovery, a connect or a preview start is running), `wifi` (opens the
+//!   Connect stage's Scanner Wi-Fi section and reads the settings; later steps wait for it);
 //!   `size:<w>,<h>` (window inner size in points),
 //!   `rename:<project name>`, `askquit` (the unsaved-changes quit question),
 //!   `drag:<x>,<y>,<dx>,<dy>` (a left-button drag in points, injected as egui input so it works
@@ -480,6 +481,10 @@ impl Script {
             "preview" => app.start_preview(),
             "stoppreview" => app.stop_preview(),
             "disconnect" => app.disconnect(),
+            "wifi" => {
+                app.scanner_wifi.open_request = true;
+                app.read_scanner_wifi();
+            }
             "same" => app.next_start = PassStart::SamePosition,
             "moved" => app.next_start = PassStart::Moved,
             "save" => app.save_project(std::path::PathBuf::from(arg)),

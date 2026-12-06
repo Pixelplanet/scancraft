@@ -603,6 +603,8 @@ pub enum DeviceEvent {
     Paused(bool),
     ParameterFailed(String),
     Disconnected,
+    /// A Scanner Wi-Fi task finished (`scanner_wifi.rs`).
+    Wifi(crate::scanner_wifi::WifiEvent),
 }
 
 /// What came with a started scan, for the pass's capture record (`crate::capture`).

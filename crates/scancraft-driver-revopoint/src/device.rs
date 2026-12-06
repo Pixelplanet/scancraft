@@ -586,6 +586,33 @@ impl ScannerDevice for RevopointDevice {
         Ok(())
     }
 
+    async fn network_settings(&mut self) -> Result<Option<scancraft_driver::NetworkSettings>, DriverError> {
+        if self.stream_task.is_some() {
+            return Err(DriverError::DeviceBusy);
+        }
+        Ok(Some(crate::wifi::read_settings(&self.ctl).await))
+    }
+
+    async fn change_network_settings(
+        &mut self,
+        change: &scancraft_driver::NetworkChange,
+    ) -> Result<scancraft_driver::NetworkSettings, DriverError> {
+        if self.stream_task.is_some() {
+            return Err(DriverError::DeviceBusy);
+        }
+        crate::wifi::apply(&self.ctl, change).await
+    }
+
+    async fn restart(&mut self) -> Result<(), DriverError> {
+        self.shut_down_stream().await;
+        if let Some(task) = self.imu_task.take() {
+            task.abort();
+        }
+        log::info!("restarting the scanner");
+        self.ctl.reboot_now().await;
+        Ok(())
+    }
+
     fn set_recording(&mut self, target: Option<scancraft_driver::RecordingTarget>) -> bool {
         self.recording = target;
         true

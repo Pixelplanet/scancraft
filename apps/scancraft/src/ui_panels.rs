@@ -1547,6 +1547,7 @@ fn connect_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
             kit::row(ui, "Turntable", |ui| kit::value_text(ui, yn(caps.has_hardware_turntable_control), true));
             kit::row(ui, "Markers", |ui| kit::value_text(ui, yn(caps.supports_marker_tracking), true));
         });
+        crate::scanner_wifi::wifi_section(app, ui);
         ui.add_space(t.space_8);
         if kit::wide_button(ui, "Disconnect", Button::Normal, true).clicked() {
             app.disconnect();
