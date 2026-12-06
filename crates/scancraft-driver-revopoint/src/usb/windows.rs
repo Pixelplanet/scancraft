@@ -915,11 +915,13 @@ mod tests {
     /// Cross / Single Line); VCSEL's slot pairs only with the experimental switch.
     #[test]
     fn the_transport_opens_what_the_capability_table_offers() {
-        for layout in [FrameLayout::DepthIrPair, FrameLayout::StripeSpeckle, FrameLayout::JpegIrPair, FrameLayout::DotsAndLines] {
+        for layout in [FrameLayout::DepthIrPair, FrameLayout::StripeSpeckle] {
             assert_eq!(refused_over_usb(layout, false), None, "{layout:?} runs over USB");
         }
-        assert!(refused_over_usb(FrameLayout::IrSlotPairs, false).is_some(), "VCSEL is not offered over USB");
-        assert_eq!(refused_over_usb(FrameLayout::IrSlotPairs, true), None, "the experimental switch opens it");
+        for layout in [FrameLayout::IrSlotPairs, FrameLayout::JpegIrPair, FrameLayout::DotsAndLines] {
+            assert!(refused_over_usb(layout, false).is_some(), "{layout:?} is not offered over USB yet");
+            assert_eq!(refused_over_usb(layout, true), None, "the experimental switch opens {layout:?} for live checks");
+        }
     }
 
     #[test]

@@ -100,23 +100,40 @@ pub fn pop4_modes() -> ModeSupport {
     }
 }
 
+/// Light sources the USB link carries (the stream decodes, measured with `mode_check`) that are
+/// still held back until two things are done:
+/// 1. `set_parameter` refuses control commands during a USB stream (branch `agent/usbm-safety`,
+///    brief `docs/tasks/2026-12-06-usb-modes.md` §1). The app's Exposure / Gain (laser power)
+///    sliders call it while a capture runs, and control traffic during a laser stream is the
+///    documented wedge class (a query during a laser stream killed the extension unit, capture
+///    note 2026-12-04 §6);
+/// 2. each combination has run live in the app over USB (brief §3: a live run counts, a replay
+///    does not), including a Stop then Continue and a second laser pass, because a laser start
+///    right after another laser run stalled before its first frame in six XU-dead events (§6, HANDOFF §3).
+///
+/// Remove a light source from this list once both hold for all of its tracking modes; the
+/// stream check of the USB transport ([`usb_refusal`]) follows on its own. Until then
+/// `SCANCRAFT_EXPERIMENTAL_MODES` starts them for the live checks (`mode_check` sets it).
+pub const USB_AWAITING_LIVE_CHECK: &[LightSource] = &[LightSource::CrossLines, LightSource::SingleLine];
+
 /// [`pop4_modes`] as far as the USB link carries it. This table is the one place that decides
 /// what runs over USB: [`usb_refusal`] derives from it which streams the USB link opens.
 ///
 /// Offered (`docs/protocol/captures/2026-12-04-usb-modes.md`, measured with the General preset
 /// on a static scene unless said otherwise):
 /// - Full-field HD (Y16 640x1024, ~12.5 fps) with every tracking mode it has over Wi-Fi;
-/// - Hybrid HD (Y16 640x2560, ~10.6 fps);
+/// - Hybrid HD (Y16 640x2560, ~10.6 fps).
+///
+/// Decoded and measured with `mode_check`, but held back by [`USB_AWAITING_LIVE_CHECK`]:
 /// - Cross Lines + Marker / Global Marker (YUY2 1280x1024, the raw IR pair: 294 of 300 tracked,
 ///   16 fps delivered, §8) and Cross Lines + Color (Y16 2560x1024, the lines + dots planes: 297
 ///   of 300 tracked, §7), with the frame time of [`crate::streams::lines_dots`] for USB;
 /// - Single Line + Marker / Global Marker (laser geometry in 270 of 300 frames live; tracking with
-///   the pose guard measured on a replay only, §8a).
+///   the pose guard measured on a replay only, §8a). Global Marker (phase 1) has not run over USB.
 ///
 /// Laser auto exposure stays off over USB (a control query during a laser stream wedged the
-/// extension unit, §6), so the laser exposure is the preset's. Global Marker is phase 1 only, as
-/// over Wi-Fi. Color tracking and colour texture need the colour camera, which streams next to
-/// the depth stream (§3).
+/// extension unit, §6), so the laser exposure is the preset's. Color tracking and colour texture
+/// need the colour camera, which streams next to the depth stream (§3).
 ///
 /// Not offered: VCSEL Rapid. Over USB it streams in its own layout (an empty plane pair, then the
 /// lit pair rectified by the device); `media::slot_pairs` decodes that layout now (recording of
@@ -124,11 +141,17 @@ pub fn pop4_modes() -> ModeSupport {
 /// every 1.1 s, each twice (34 different images in 28 s), and the mode has not run live with the
 /// new decoding. Too slow to track a moving scene; a faster UVC format is not known.
 pub fn pop4_modes_usb() -> ModeSupport {
-    let not_yet = || Availability::NotImplemented("Not over USB yet (about one new image per second): connect over Wi-Fi".to_string());
+    let vcsel = || Availability::NotImplemented("Not over USB yet (about one new image per second): connect over Wi-Fi".to_string());
+    let unchecked = || Availability::NotImplemented("Not over USB yet (not checked live in the app): connect over Wi-Fi".to_string());
     let mut m = pop4_modes();
     for (light, availability) in &mut m.light_sources {
-        if matches!(light, LightSource::VcselRapid) && availability.is_available() {
-            *availability = not_yet();
+        if !availability.is_available() {
+            continue;
+        }
+        if matches!(light, LightSource::VcselRapid) {
+            *availability = vcsel();
+        } else if USB_AWAITING_LIVE_CHECK.contains(light) {
+            *availability = unchecked();
         }
     }
     m
@@ -196,7 +219,7 @@ mod tests {
     }
 
     #[test]
-    fn over_usb_everything_but_vcsel_is_offered() {
+    fn over_usb_full_field_and_hybrid_are_offered() {
         let (m, wifi) = (pop4_modes_usb(), pop4_modes());
         for object in [ObjectType::General, ObjectType::Dark, ObjectType::Face] {
             for tracking in [TrackingMode::Feature, TrackingMode::Color] {
@@ -209,26 +232,33 @@ mod tests {
         assert!(matches!(m.light(LightSource::VcselRapid), Availability::NotImplemented(_)));
         assert!(m.can_scan(LightSource::FullFieldHd, TrackingMode::Marker, ObjectType::General));
         assert!(m.can_scan(LightSource::FullFieldHd, TrackingMode::GlobalMarker, ObjectType::General));
-        // The laser modes (capture note 2026-12-04 §7-§8a), with the object presets they have
-        // over Wi-Fi (Reflective is not implemented on any link yet).
-        for light in [LightSource::CrossLines, LightSource::SingleLine] {
-            for tracking in [TrackingMode::Marker, TrackingMode::GlobalMarker, TrackingMode::Color] {
-                for object in ObjectType::ALL {
-                    assert_eq!(m.can_scan(light, tracking, object), wifi.can_scan(light, tracking, object), "{light:?} {tracking:?} {object:?}");
-                }
-            }
-        }
-        for object in [ObjectType::General, ObjectType::Dark, ObjectType::Outdoor] {
-            for light in [LightSource::CrossLines, LightSource::SingleLine] {
-                for tracking in [TrackingMode::Marker, TrackingMode::GlobalMarker] {
-                    assert!(m.can_scan(light, tracking, object), "{light:?} {tracking:?} {object:?}");
-                }
-            }
-            assert!(m.can_scan(LightSource::CrossLines, TrackingMode::Color, object));
-            assert!(!m.is_valid_combination(LightSource::SingleLine, TrackingMode::Color, object), "Single Line has no Color tracking");
-        }
         // Unsupported stays unsupported (hidden), not "not over USB yet".
         assert_eq!(m.light(LightSource::ParallelLines), Availability::Unsupported);
+    }
+
+    /// The laser modes decode over USB (capture note 2026-12-04 §7-§8a) but are not offered by
+    /// default: control commands from the Exposure / Gain sliders still reach a running USB stream
+    /// (brief §1) and none of them has run live in the app (brief §3). They show "not over USB
+    /// yet", and the combinations stay the ones they have over Wi-Fi.
+    #[test]
+    fn over_usb_the_laser_modes_wait_for_their_live_check() {
+        let (m, wifi) = (pop4_modes_usb(), pop4_modes());
+        for light in [LightSource::CrossLines, LightSource::SingleLine] {
+            assert!(USB_AWAITING_LIVE_CHECK.contains(&light), "{light:?}");
+            match m.light(light) {
+                Availability::NotImplemented(why) => assert!(why.contains("not checked live"), "{light:?}: {why}"),
+                other => panic!("{light:?} must not be offered over USB before its live check: {other:?}"),
+            }
+            for tracking in [TrackingMode::Marker, TrackingMode::GlobalMarker, TrackingMode::Color] {
+                for object in ObjectType::ALL {
+                    assert!(!m.can_scan(light, tracking, object), "{light:?} {tracking:?} {object:?}");
+                    assert_eq!(m.is_valid_combination(light, tracking, object), wifi.is_valid_combination(light, tracking, object));
+                }
+            }
+        }
+        // Over Wi-Fi they stay offered.
+        assert!(wifi.can_scan(LightSource::CrossLines, TrackingMode::Marker, ObjectType::General));
+        assert!(wifi.can_scan(LightSource::SingleLine, TrackingMode::Marker, ObjectType::General));
     }
 
     /// The USB transport opens a stream exactly when the capability table offers a mode on it:
@@ -244,11 +274,16 @@ mod tests {
                 assert_eq!(usb_refusal(layout), None, "{light:?} + {tracking:?} + {object:?} is offered over USB, its {layout:?} stream must open");
             }
         }
-        for layout in [FrameLayout::DepthIrPair, FrameLayout::StripeSpeckle, FrameLayout::JpegIrPair, FrameLayout::DotsAndLines] {
+        for layout in [FrameLayout::DepthIrPair, FrameLayout::StripeSpeckle] {
             assert_eq!(usb_refusal(layout), None, "{layout:?}");
         }
         let why = usb_refusal(FrameLayout::IrSlotPairs).expect("VCSEL is not offered over USB, so its stream is refused");
         assert!(why.contains("Not over USB yet"), "the table's reason: {why}");
+        // The laser streams wait for the live check, with the table's reason.
+        for layout in [FrameLayout::JpegIrPair, FrameLayout::DotsAndLines] {
+            let why = usb_refusal(layout).unwrap_or_else(|| panic!("{layout:?} must be refused until the laser modes are checked live"));
+            assert!(why.contains("not checked live"), "{layout:?}: {why}");
+        }
         assert!(usb_refusal(FrameLayout::IrPair).is_some(), "no mode streams the plain IR pair");
     }
 

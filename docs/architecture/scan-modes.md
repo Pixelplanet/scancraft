@@ -74,7 +74,12 @@ Normal / Dark / Face; lines Normal / Dark / Shiny / Outdoor.
 
 What `pop4_modes_usb()` offers over the USB link and what was measured there
 (`docs/protocol/captures/2026-12-04-usb-modes.md`, section in brackets; `mode_check` live,
-General preset, static scene unless said otherwise). The same table decides which streams the USB
+General preset, static scene unless said otherwise). The laser modes decode over USB but are
+**held back** (`modes::USB_AWAITING_LIVE_CHECK`) until `set_parameter` refuses control commands
+during a USB stream (the Exposure / Gain sliders; brief `docs/tasks/2026-12-06-usb-modes.md` §1)
+and each has run live in the app over USB, including Stop then Continue and a second laser pass
+(the "laser start right after a laser run" wedge, §6). `SCANCRAFT_EXPERIMENTAL_MODES` starts them
+for those runs. The same table decides which streams the USB
 transport opens (`modes::usb_refusal`). UVC format per stream: `usb/frames.rs::uvc_format`.
 
 | Combination | Offered over USB | Measured over USB |
@@ -86,11 +91,11 @@ transport opens (`modes::usb_refusal`). UVC format per stream: `usb/frames.rs::u
 | Hybrid + Feature | yes | Y16 640x2560, 10.6 fps, 40/40 tracked (§2) |
 | Hybrid + Color | yes | 9.8 fps, colour 25/30, 30/30 tracked (§3) |
 | VCSEL + Feature / Color | **no** | Y16 640x1024; after the first frame an empty plane pair, then the lit pair rectified by the device (§2). Decoded since 2026-12-06 (`media::slot_pairs`, no second rectification): the 2026-12-04 recording (60 frames) replayed with `examples/vcsel_replay.rs` gives geometry in **60/60** frames (~16k points, all tracked; the old decoding 1/60). But the device sends a new image only every 1.1 s, each twice (34 different images in 28 s; counter steps 400 / 700 ms), so it stays off until a live run and a faster format. VCSEL + Color never run |
-| Cross Lines + Marker | yes (2026-12-06) | YUY2 1280x1024 (raw pair), 16.1 fps, 294/300 tracked, 4 Idle at fill LED 120 (§8) |
-| Cross Lines + Global Marker | yes (2026-12-06) | not run (phase 1 only, as over Wi-Fi) |
-| Cross Lines + Color | yes (2026-12-06) | Y16 2560x1024 (lines + dots); live 297/300 tracked at `0x910 10000` (§7); the USB default is now 33000 (70 ms frame time, healthy, replay 233/302 tracked, §6-§7), see `streams/lines_dots.rs::FRAME_US_USB` |
-| Single Line + Marker | yes (2026-12-06) | line geometry in 270/300 frames live at fill LED 38; live tracking stayed Idle under the old start rule, replay with the pose guard 674 fixed poses, max 1.1 mm (§8, §8a) |
-| Single Line + Global Marker | yes (2026-12-06) | not run |
+| Cross Lines + Marker | not yet (awaits live check) | YUY2 1280x1024 (raw pair), 16.1 fps, 294/300 tracked, 4 Idle at fill LED 120 (§8) |
+| Cross Lines + Global Marker | not yet (awaits live check) | not run (phase 1 only, as over Wi-Fi) |
+| Cross Lines + Color | not yet (awaits live check) | Y16 2560x1024 (lines + dots); live 297/300 tracked at `0x910 10000` (§7); the USB default is now 33000 (70 ms frame time, healthy, replay 233/302 tracked, §6-§7), see `streams/lines_dots.rs::FRAME_US_USB` |
+| Single Line + Marker | not yet (awaits live check) | line geometry in 270/300 frames live at fill LED 38; live tracking stayed Idle under the old start rule, replay with the pose guard 674 fixed poses, max 1.1 mm (§8, §8a) |
+| Single Line + Global Marker | not yet (awaits live check) | not run |
 
 Over USB the laser exposure stays at the preset (auto exposure off: a control query during a
 laser stream wedged the scanner, §6). Not measured over USB: Dark / Reflective / Outdoor presets

@@ -166,13 +166,15 @@ mod tests {
         }
     }
 
-    /// Every mode the capability table offers over USB has a UVC format for its stream (the
-    /// third gate, `uvc_format`, kept in step with `modes::pop4_modes_usb`).
+    /// Every mode the capability table offers over USB, or holds back only for its live check
+    /// (`modes::USB_AWAITING_LIVE_CHECK`), has a UVC format for its stream (the third gate,
+    /// `uvc_format`, kept in step with `modes::pop4_modes_usb`).
     #[test]
     fn every_mode_offered_over_usb_has_a_uvc_format() {
-        let m = crate::modes::pop4_modes_usb();
+        let (m, wifi) = (crate::modes::pop4_modes_usb(), crate::modes::pop4_modes());
         for &(light, tracking, object) in &m.combinations {
-            if !m.can_scan(light, tracking, object) {
+            let awaiting = crate::modes::USB_AWAITING_LIVE_CHECK.contains(&light) && wifi.can_scan(light, tracking, object);
+            if !m.can_scan(light, tracking, object) && !awaiting {
                 continue;
             }
             let (layout, width, height) = crate::streams::stream_shape_for(light, tracking).expect("offered modes have a stream");
