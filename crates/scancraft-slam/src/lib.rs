@@ -52,6 +52,10 @@ pub struct TrackingStatus {
     pub keyframe: Option<u64>,
     /// The frame was placed by re-locating against stored keyframes after tracking was lost.
     pub relocalized: bool,
+    /// The pose source (markers, dot pattern) placed the frame, but it had too few points to
+    /// start the model (laser lines: plane calibration still running, the line on a dark patch
+    /// or out of range). The state stays `Idle`; the pass waits for points, not for a pose.
+    pub pose_without_points: bool,
 }
 
 /// A pose for the next frame from another source (marker or colour tracking).
@@ -729,6 +733,13 @@ impl Tracker {
             if self.pose_led && !fixed {
                 return self.skip_frame_as_lost();
             }
+            if fixed && self.registration_model.is_empty() {
+                // Placed, but nothing to start the model with: waiting for points, not for a pose
+                // (review of 2026-12-06: the app said "Waiting for markers" while they were seen).
+                let mut status = self.status(0, 0.0, 0.0, None, false);
+                status.pose_without_points = true;
+                return status;
+            }
             return self.status(0, 0.0, 0.0, None, false);
         }
 
@@ -1163,6 +1174,7 @@ impl Tracker {
             visibility_conflict,
             keyframe,
             relocalized,
+            pose_without_points: false,
         }
     }
 

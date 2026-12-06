@@ -131,3 +131,38 @@ fn a_laser_frame_without_a_fixed_pose_says_so() {
     let s = p.process(&MockDevice::scan_frame(&render, &motion, 7), &mut tracker).expect("status");
     assert_eq!(s.state, TrackingState::Tracking, "{s:?}");
 }
+
+#[test]
+fn a_placed_laser_frame_without_line_points_waits_for_points_not_for_a_pose() {
+    // The first frames have markers in view but no line points (plane calibration running on a
+    // scanner's first run, the line on a dark patch or out of range). Before the model exists such
+    // a frame cannot start it, but it has a pose: the status must not read as "no pose" (the app
+    // said "Waiting for markers" while the markers were tracked; review of 2026-12-06).
+    let (render, motion) = scene(1.0);
+    let empty = [1, 2, 3];
+    let mut p = pipeline(&empty);
+    let mut tracker = Tracker::new();
+    for i in 1..=3u64 {
+        let s = p.process(&MockDevice::scan_frame(&render, &motion, i), &mut tracker).expect("status");
+        assert_eq!(s.state, TrackingState::Idle, "frame {i}: no model yet: {s:?}");
+        assert!(s.pose_without_points, "frame {i}: markers placed the frame, only the points are missing: {s:?}");
+        assert_eq!(s.total_points_fused, 0, "frame {i}: nothing to fuse");
+    }
+    let s = p.process(&MockDevice::scan_frame(&render, &motion, 4), &mut tracker).expect("status");
+    assert_eq!(s.state, TrackingState::Tracking, "line points back: the model starts: {s:?}");
+    assert!(!s.pose_without_points, "{s:?}");
+
+    // No markers and no points: that is waiting for a pose, not for points.
+    let mut p = pipeline(&[1]);
+    let mut tracker = Tracker::new();
+    let mut f = MockDevice::scan_frame(&render, &motion, 1);
+    if let Some(ir) = f.ir.as_mut() {
+        ir.left.data.fill(0);
+        if let Some(r) = ir.right.as_mut() {
+            r.data.fill(0);
+        }
+    }
+    let s = p.process(&f, &mut tracker).expect("status");
+    assert_eq!(s.state, TrackingState::Idle, "{s:?}");
+    assert!(!s.pose_without_points, "no markers: no pose: {s:?}");
+}

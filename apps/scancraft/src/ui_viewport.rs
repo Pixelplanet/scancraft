@@ -307,7 +307,7 @@ pub fn central(app: &mut ScanCraftApp, root: &mut egui::Ui) {
                 Some((t.agent_busy, "Re-locating…".to_string()))
             }
             (None, Capture::Running) if ai_pill.is_some() => ai_pill.map(|m| (t.warning, m)),
-            (None, Capture::Running) => match tracking_pill(app.tracking.as_ref().map(|s| s.state), &app.scan_config) {
+            (None, Capture::Running) => match tracking_pill(app.tracking.as_ref(), &app.scan_config) {
                 Some((Tone::Error, text)) => Some((t.error, text.to_string())),
                 Some((_, text)) => Some((t.warning, text.to_string())),
                 None => Some((t.error, format!("Recording · {}", app.active_pass.map(|i| format!("Pass {i}")).unwrap_or_default()))),
@@ -1352,11 +1352,16 @@ fn pose_led(config: &scancraft_driver::ScanConfig) -> bool {
 }
 
 /// What a pose-led mode waits for before its first pose (`None` for other modes, which start
-/// on the first frame with geometry).
-pub(crate) fn waiting_for(config: &scancraft_driver::ScanConfig) -> Option<&'static str> {
+/// on the first frame with geometry). `pose_without_points`: the pose source placed the frame but
+/// the laser lines gave too few points to start the model (planes still calibrating, the line on
+/// a dark patch or out of range), so the wait is for line points, not for markers or dots.
+pub(crate) fn waiting_for(config: &scancraft_driver::ScanConfig, pose_without_points: bool) -> Option<&'static str> {
     use scancraft_driver::TrackingMode;
     if !pose_led(config) {
         return None;
+    }
+    if pose_without_points {
+        return Some("Waiting for laser line points");
     }
     Some(match config.tracking {
         TrackingMode::Marker | TrackingMode::GlobalMarker => "Waiting for markers",
@@ -1367,17 +1372,22 @@ pub(crate) fn waiting_for(config: &scancraft_driver::ScanConfig) -> Option<&'sta
 
 /// The recording pill's tracking message, `None` for the plain "Recording · Pass N" line.
 /// Laser modes report `Idle` until the first pose (STATUS B2: they used to say nothing, and the
-/// status bar kept "Tracking" while no pose came).
-pub(crate) fn tracking_pill(state: Option<scancraft_slam::TrackingState>, config: &scancraft_driver::ScanConfig) -> Option<(Tone, &'static str)> {
+/// status bar kept "Tracking" while no pose came); a frame that has a pose but no line points to
+/// start the model asks for the lines instead.
+pub(crate) fn tracking_pill(status: Option<&scancraft_slam::TrackingStatus>, config: &scancraft_driver::ScanConfig) -> Option<(Tone, &'static str)> {
     use scancraft_driver::TrackingMode;
     use scancraft_slam::TrackingState;
     let markers = matches!(config.tracking, TrackingMode::Marker | TrackingMode::GlobalMarker);
-    match state {
-        Some(TrackingState::Lost) if pose_led(config) && markers => Some((Tone::Error, "Tracking lost · aim back at the markers")),
-        Some(TrackingState::Lost) => Some((Tone::Error, "Tracking lost · aim back at the scanned area")),
-        Some(TrackingState::Slow) => Some((Tone::Warning, "Slow down · moving too fast")),
-        Some(TrackingState::Idle) if pose_led(config) && markers => Some((Tone::Warning, "Waiting for markers · aim at four or more")),
-        Some(TrackingState::Idle) if pose_led(config) && config.tracking == TrackingMode::Color => {
+    let status = status?;
+    match status.state {
+        TrackingState::Lost if pose_led(config) && markers => Some((Tone::Error, "Tracking lost · aim back at the markers")),
+        TrackingState::Lost => Some((Tone::Error, "Tracking lost · aim back at the scanned area")),
+        TrackingState::Slow => Some((Tone::Warning, "Slow down · moving too fast")),
+        TrackingState::Idle if pose_led(config) && status.pose_without_points => {
+            Some((Tone::Warning, "No laser line points yet · aim the lines at the object"))
+        }
+        TrackingState::Idle if pose_led(config) && markers => Some((Tone::Warning, "Waiting for markers · aim at four or more")),
+        TrackingState::Idle if pose_led(config) && config.tracking == TrackingMode::Color => {
             Some((Tone::Warning, "Waiting for the dot pattern · aim at the object"))
         }
         _ => None,
@@ -1391,22 +1401,61 @@ mod tests {
     #[test]
     fn laser_modes_say_when_they_wait_for_a_pose() {
         use scancraft_driver::{LightSource, ScanConfig, TrackingMode};
-        use scancraft_slam::TrackingState;
+        use scancraft_slam::{TrackingState, TrackingStatus};
         let mode = |light, tracking| ScanConfig { light, tracking, ..ScanConfig::default() };
+        let st = |state| TrackingStatus {
+            state,
+            current_pose: Default::default(),
+            inliers: 0,
+            rmse_mm: 0.0,
+            total_points_fused: 0,
+            visibility_conflict: 0.0,
+            keyframe: None,
+            relocalized: false,
+            pose_without_points: false,
+        };
+        let pill = |state, config: &ScanConfig| tracking_pill(Some(&st(state)), config);
         let cross_marker = mode(LightSource::CrossLines, TrackingMode::Marker);
-        assert_eq!(tracking_pill(Some(TrackingState::Idle), &cross_marker), Some((Tone::Warning, "Waiting for markers · aim at four or more")));
-        assert_eq!(tracking_pill(Some(TrackingState::Lost), &cross_marker).map(|p| p.0), Some(Tone::Error));
-        assert_eq!(tracking_pill(Some(TrackingState::Tracking), &cross_marker), None);
+        assert_eq!(pill(TrackingState::Idle, &cross_marker), Some((Tone::Warning, "Waiting for markers · aim at four or more")));
+        assert_eq!(pill(TrackingState::Lost, &cross_marker).map(|p| p.0), Some(Tone::Error));
+        assert_eq!(pill(TrackingState::Tracking, &cross_marker), None);
+        assert_eq!(tracking_pill(None, &cross_marker), None);
         let single_global = mode(LightSource::SingleLine, TrackingMode::GlobalMarker);
-        assert_eq!(waiting_for(&single_global), Some("Waiting for markers"));
+        assert_eq!(waiting_for(&single_global, false), Some("Waiting for markers"));
         let cross_color = mode(LightSource::CrossLines, TrackingMode::Color);
-        assert_eq!(tracking_pill(Some(TrackingState::Idle), &cross_color).map(|p| p.0), Some(Tone::Warning));
-        assert_eq!(waiting_for(&cross_color), Some("Waiting for the dot pattern"));
+        assert_eq!(pill(TrackingState::Idle, &cross_color).map(|p| p.0), Some(Tone::Warning));
+        assert_eq!(waiting_for(&cross_color, false), Some("Waiting for the dot pattern"));
         // Modes that start on the first frame with geometry keep the plain line.
         let full_marker = mode(LightSource::FullFieldHd, TrackingMode::Marker);
-        assert_eq!(tracking_pill(Some(TrackingState::Idle), &full_marker), None);
-        assert_eq!(waiting_for(&full_marker), None);
-        assert_eq!(tracking_pill(Some(TrackingState::Lost), &full_marker), Some((Tone::Error, "Tracking lost · aim back at the scanned area")));
+        assert_eq!(pill(TrackingState::Idle, &full_marker), None);
+        assert_eq!(waiting_for(&full_marker, false), None);
+        assert_eq!(pill(TrackingState::Lost, &full_marker), Some((Tone::Error, "Tracking lost · aim back at the scanned area")));
+    }
+
+    #[test]
+    fn a_placed_laser_frame_without_line_points_asks_for_the_lines_not_the_markers() {
+        // Markers or dots tracked, but the lines gave too few points to start the model (planes
+        // still calibrating, a dark patch, out of range): the message is about the lines.
+        use scancraft_driver::{LightSource, ScanConfig, TrackingMode};
+        use scancraft_slam::{TrackingState, TrackingStatus};
+        let status = TrackingStatus {
+            state: TrackingState::Idle,
+            current_pose: Default::default(),
+            inliers: 0,
+            rmse_mm: 0.0,
+            total_points_fused: 0,
+            visibility_conflict: 0.0,
+            keyframe: None,
+            relocalized: false,
+            pose_without_points: true,
+        };
+        for tracking in [TrackingMode::Marker, TrackingMode::GlobalMarker, TrackingMode::Color] {
+            let config = ScanConfig { light: LightSource::CrossLines, tracking, ..ScanConfig::default() };
+            assert_eq!(tracking_pill(Some(&status), &config), Some((Tone::Warning, "No laser line points yet · aim the lines at the object")), "{tracking:?}");
+            assert_eq!(waiting_for(&config, true), Some("Waiting for laser line points"), "{tracking:?}");
+        }
+        let full = ScanConfig { light: LightSource::FullFieldHd, tracking: TrackingMode::Marker, ..ScanConfig::default() };
+        assert_eq!(tracking_pill(Some(&status), &full), None);
     }
 
     fn view() -> Rect {
