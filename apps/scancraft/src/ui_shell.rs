@@ -513,7 +513,11 @@ pub fn status_bar(app: &mut ScanCraftApp, root: &mut egui::Ui) {
             scancraft_slam::TrackingState::Tracking => (t.agent_ok, "Tracking".to_string()),
             scancraft_slam::TrackingState::Slow => (t.warning, "Tracking (slow down)".to_string()),
             scancraft_slam::TrackingState::Lost => (t.error, "Tracking lost".to_string()),
-            scancraft_slam::TrackingState::Idle => (t.text_dim, "Tracking idle".to_string()),
+            // Laser modes wait for their first pose (markers, the dot pattern) and say for what.
+            scancraft_slam::TrackingState::Idle => match crate::ui_viewport::waiting_for(&app.scan_config) {
+                Some(what) => (t.warning, what.to_string()),
+                None => (t.text_dim, "Tracking idle".to_string()),
+            },
         },
         _ => (t.text_dim.gamma_multiply(0.6), "Tracking —".to_string()),
     };
