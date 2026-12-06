@@ -302,7 +302,7 @@ pub async fn scan_worker(
     let (mut incoming, mut processed, mut marker) = (RateWindow::default(), RateWindow::default(), RateWindow::default());
     let mut region_logged = false;
     let mut planes_logged = false;
-    loop {
+    let reason = loop {
         let Some(mut frame) = frames.recv().await else { break WorkerEndReason::StreamEnded };
         incoming.tick(std::time::Instant::now());
         let mut skipped = 0u64;
@@ -457,7 +457,15 @@ pub async fn scan_worker(
             }
             Err(mpsc::error::TrySendError::Closed(_)) => break WorkerEndReason::Failed,
         }
+    };
+    if let (Some((c, seg)), Some(summary)) = (capture.as_ref(), ai.summary()) {
+        if let Ok(mut log) = c.lock() {
+            if let Some(s) = log.record.captures.get_mut(*seg) {
+                s.live_ai_summary = Some(summary);
+            }
+        }
     }
+    reason
 }
 
 /// One processed frame into the pass's tracking log and frame counts.

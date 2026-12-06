@@ -186,6 +186,47 @@ pub struct FrameCounts {
     pub fused_points: u64,
 }
 
+/// Frames held back by the live AI mask, grouped by reason.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LiveAiHeldReasons {
+    pub needs_click: u64,
+    pub locking: u64,
+    pub lost: u64,
+    pub lagging: u64,
+    pub no_colour: u64,
+    pub no_depth: u64,
+    pub unavailable: u64,
+}
+
+/// Timing and hold summary of the live AI mask during one capture session.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LiveAiSummary {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub engine_load_ms: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub variant: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    pub frames_segmented: u64,
+    pub frames_skipped_busy: u64,
+    pub sam_mean_ms: f32,
+    pub sam_preprocess_mean_ms: f32,
+    pub sam_vision_mean_ms: f32,
+    pub sam_memory_attn_mean_ms: f32,
+    pub sam_decoder_mean_ms: f32,
+    pub sam_memory_enc_mean_ms: f32,
+    pub sam_postprocess_mean_ms: f32,
+    pub clone_mean_ms: f32,
+    pub anchor_mean_ms: f32,
+    pub overlay_mean_ms: f32,
+    pub mask_depth_mean_ms: f32,
+    pub mask_age_mean_frames: f32,
+    pub mask_age_max_frames: u64,
+    pub held_by_reason: LiveAiHeldReasons,
+}
+
 /// Something that happened during a capture session (a parameter change, a recording warning).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -245,6 +286,8 @@ pub struct CaptureSegment {
     pub recording: serde_json::Value,
     pub rgb_recording: serde_json::Value,
     pub frames: FrameCounts,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub live_ai_summary: Option<LiveAiSummary>,
     pub events: Vec<CaptureEvent>,
     #[serde(flatten)]
     pub other: serde_json::Map<String, serde_json::Value>,
@@ -607,5 +650,37 @@ mod tests {
         for no in ["raw-.bin", "raw-a.bin", "raw.bin.tmp", "keyframes.bin", "raw_rgb-1.json", "raw2.bin"] {
             assert!(!is_raw_stream_name(no), "{no}");
         }
+    }
+
+    #[test]
+    fn live_ai_summary_round_trips_and_omits_when_none() {
+        let mut seg = CaptureSegment::default();
+        let json = serde_json::to_string(&seg).unwrap();
+        assert!(!json.contains("live_ai_summary"), "{json}");
+
+        seg.live_ai_summary = Some(LiveAiSummary {
+            engine_load_ms: Some(1234.5),
+            variant: Some("sam21-tiny-512-mem2-fp16".into()),
+            provider: Some("DirectML (GPU 0)".into()),
+            frames_segmented: 12,
+            frames_skipped_busy: 3,
+            sam_mean_ms: 108.2,
+            sam_preprocess_mean_ms: 4.1,
+            sam_vision_mean_ms: 52.0,
+            sam_memory_attn_mean_ms: 22.3,
+            sam_decoder_mean_ms: 14.0,
+            sam_memory_enc_mean_ms: 12.1,
+            sam_postprocess_mean_ms: 3.7,
+            clone_mean_ms: 0.9,
+            anchor_mean_ms: 1.4,
+            overlay_mean_ms: 6.2,
+            mask_depth_mean_ms: 2.5,
+            mask_age_mean_frames: 1.75,
+            mask_age_max_frames: 3,
+            held_by_reason: LiveAiHeldReasons { needs_click: 4, lost: 1, ..Default::default() },
+        });
+        let encoded = serde_json::to_value(&seg).unwrap();
+        let decoded: CaptureSegment = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded.live_ai_summary, seg.live_ai_summary);
     }
 }

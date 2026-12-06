@@ -14,13 +14,14 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::egui::ColorImage;
 use scancraft_core::{ColorFrame, DepthMap, RgbImage};
-use scancraft_segment::{FrameMask, FramePrompt, Mask2D, PostprocessConfig, Sam2VideoSegmenter};
+use scancraft_io::capture::{LiveAiHeldReasons, LiveAiSummary};
+use scancraft_segment::{FrameMask, FramePrompt, FrameTimings, Mask2D, PostprocessConfig, Sam2VideoSegmenter};
 
-use crate::ai_pack::SharedAiEngine;
+use crate::ai_pack::{LiveEngineMeta, SharedAiEngine};
 use crate::ai_segment::build_overlay_image;
 
 /// A mask computed for a frame this many frames (or more) older than the one it would cut is
@@ -73,17 +74,37 @@ impl LiveSession for Sam2VideoSegmenter {
     }
 }
 
+/// Metadata passed by a [`LiveBackend`] alongside the active session.
+#[derive(Clone, Debug, Default)]
+pub struct LiveBackendMeta {
+    pub variant: String,
+    pub provider: String,
+    pub summary: String,
+    pub load_ms: Option<f32>,
+}
+
+impl From<&LiveEngineMeta> for LiveBackendMeta {
+    fn from(m: &LiveEngineMeta) -> Self {
+        Self {
+            variant: m.variant.clone(),
+            provider: m.provider.clone(),
+            summary: m.summary.clone(),
+            load_ms: m.load_ms,
+        }
+    }
+}
+
 /// Where the live session comes from (the app's loaded SAM 2.1 engine, or a fake in tests).
 pub trait LiveBackend: Send + Sync {
-    /// Runs `op` with the session and a short name of the compute provider; an error when the
+    /// Runs `op` with the session and backend metadata; an error when the
     /// session cannot be had (models missing, runtime failed to load).
-    fn with_session(&self, op: &mut dyn FnMut(&mut dyn LiveSession, &str)) -> Result<(), String>;
+    fn with_session(&self, op: &mut dyn FnMut(&mut dyn LiveSession, &LiveBackendMeta)) -> Result<(), String>;
 }
 
 impl LiveBackend for SharedAiEngine {
-    fn with_session(&self, op: &mut dyn FnMut(&mut dyn LiveSession, &str)) -> Result<(), String> {
-        self.with_live_segmenter(|seg, provider| {
-            op(seg, provider);
+    fn with_session(&self, op: &mut dyn FnMut(&mut dyn LiveSession, &LiveBackendMeta)) -> Result<(), String> {
+        self.with_live_segmenter_meta(|seg, meta| {
+            op(seg, &LiveBackendMeta::from(meta));
             Ok(())
         })
     }
@@ -291,6 +312,12 @@ pub struct LiveMaskOutput {
     pub tracking: bool,
     pub iou: f32,
     pub provider: String,
+    pub variant: String,
+    pub provider_name: String,
+    pub engine_load_ms: Option<f32>,
+    pub timings: FrameTimings,
+    pub anchor_ms: f32,
+    pub overlay_ms: f32,
     pub overlay: ColorImage,
 }
 
@@ -303,7 +330,7 @@ enum Reply {
 
 /// Runs one job on the session: reset, a fresh lock from clicks / box, an exclusion on the locked
 /// object, or the next frame of the lock.
-fn run_job(seg: &mut dyn LiveSession, provider: &str, job: &Job, memo: &Mutex<Memo>) -> Reply {
+fn run_job(seg: &mut dyn LiveSession, meta: &LiveBackendMeta, job: &Job, memo: &Mutex<Memo>) -> Reply {
     // The Live Preview's helper can still be busy when the capture's first frame arrives, and
     // both share one session: a plain follow-up of an older frame must not run after a newer
     // one (SAM's memory wants rising indices). Requests with a prompt or a reset restart it.
@@ -360,18 +387,47 @@ fn run_job(seg: &mut dyn LiveSession, provider: &str, job: &Job, memo: &Mutex<Me
     match result {
         Ok(fm) => {
             let mask = Arc::new(fm.mask);
+            let t_anchor = Instant::now();
+            let anchor = mask_anchor(&mask);
+            let anchor_ms = t_anchor.elapsed().as_secs_f32() * 1000.0;
             {
                 let mut m = lock(memo);
                 m.locked = true;
-                m.anchor = mask_anchor(&mask);
+                m.anchor = anchor;
                 m.last_index = Some(job.index);
             }
+            let t_overlay = Instant::now();
+            let overlay = build_overlay_image(&job.rgb, &mask, &[]);
+            let overlay_ms = t_overlay.elapsed().as_secs_f32() * 1000.0;
+            let ft = &fm.timings;
+            log::debug!(
+                "live_ai frame={} idx={} sam={:.2}ms (pre={:.2} vis={:.2} mem_attn={:.2} dec={:.2} mem_enc={:.2} post={:.2}) anchor={:.2}ms overlay={:.2}ms iou={:.3} tracked={}",
+                job.device_index,
+                job.index,
+                ft.total_ms,
+                ft.preprocess_ms,
+                ft.vision_encoder_ms,
+                ft.memory_attention_ms,
+                ft.mask_decoder_ms,
+                ft.memory_encoder_ms,
+                ft.postprocess_ms,
+                anchor_ms,
+                overlay_ms,
+                fm.iou_score,
+                !fm.status.is_lost()
+            );
             Reply::Mask(LiveMaskOutput {
                 device_index: job.device_index,
                 tracking: !fm.status.is_lost(),
                 iou: fm.iou_score,
-                provider: provider.to_string(),
-                overlay: build_overlay_image(&job.rgb, &mask, &[]),
+                provider: meta.summary.clone(),
+                variant: meta.variant.clone(),
+                provider_name: meta.provider.clone(),
+                engine_load_ms: meta.load_ms,
+                timings: fm.timings,
+                anchor_ms,
+                overlay_ms,
+                overlay,
                 mask,
             })
         }
@@ -424,6 +480,60 @@ pub enum Gate {
     Hold,
 }
 
+#[derive(Default)]
+struct LiveStats {
+    engine_load_ms: Option<f32>,
+    variant: Option<String>,
+    provider: Option<String>,
+    frames_segmented: u64,
+    frames_skipped_busy: u64,
+    sam_sum_ms: f64,
+    sam_preprocess_sum_ms: f64,
+    sam_vision_sum_ms: f64,
+    sam_memory_attn_sum_ms: f64,
+    sam_decoder_sum_ms: f64,
+    sam_memory_enc_sum_ms: f64,
+    sam_postprocess_sum_ms: f64,
+    clone_sum_ms: f64,
+    clone_count: u64,
+    anchor_sum_ms: f64,
+    overlay_sum_ms: f64,
+    mask_depth_sum_ms: f64,
+    mask_depth_count: u64,
+    mask_age_sum: u64,
+    mask_age_count: u64,
+    mask_age_max: u64,
+    held_by_reason: LiveAiHeldReasons,
+}
+
+impl LiveStats {
+    fn to_summary(&self) -> LiveAiSummary {
+        let seg_div = self.frames_segmented.max(1) as f64;
+        let mean_seg = |sum: f64| if self.frames_segmented > 0 { (sum / seg_div) as f32 } else { 0.0 };
+        LiveAiSummary {
+            engine_load_ms: self.engine_load_ms,
+            variant: self.variant.clone(),
+            provider: self.provider.clone(),
+            frames_segmented: self.frames_segmented,
+            frames_skipped_busy: self.frames_skipped_busy,
+            sam_mean_ms: mean_seg(self.sam_sum_ms),
+            sam_preprocess_mean_ms: mean_seg(self.sam_preprocess_sum_ms),
+            sam_vision_mean_ms: mean_seg(self.sam_vision_sum_ms),
+            sam_memory_attn_mean_ms: mean_seg(self.sam_memory_attn_sum_ms),
+            sam_decoder_mean_ms: mean_seg(self.sam_decoder_sum_ms),
+            sam_memory_enc_mean_ms: mean_seg(self.sam_memory_enc_sum_ms),
+            sam_postprocess_mean_ms: mean_seg(self.sam_postprocess_sum_ms),
+            clone_mean_ms: if self.clone_count > 0 { (self.clone_sum_ms / self.clone_count as f64) as f32 } else { 0.0 },
+            anchor_mean_ms: mean_seg(self.anchor_sum_ms),
+            overlay_mean_ms: mean_seg(self.overlay_sum_ms),
+            mask_depth_mean_ms: if self.mask_depth_count > 0 { (self.mask_depth_sum_ms / self.mask_depth_count as f64) as f32 } else { 0.0 },
+            mask_age_mean_frames: if self.mask_age_count > 0 { self.mask_age_sum as f32 / self.mask_age_count as f32 } else { 0.0 },
+            mask_age_max_frames: self.mask_age_max,
+            held_by_reason: self.held_by_reason.clone(),
+        }
+    }
+}
+
 /// The live mask of one stream (a Live Preview or a capture): feeds frames to the AI helper,
 /// keeps its newest answer, decides what may be fused.
 pub struct LiveAiRunner {
@@ -438,6 +548,7 @@ pub struct LiveAiRunner {
     min_iou: f32,
     held: u64,
     masked: u64,
+    stats: LiveStats,
 }
 
 impl LiveAiRunner {
@@ -450,8 +561,8 @@ impl LiveAiRunner {
             while let Ok(job) = job_rx.recv() {
                 let mut reply = None;
                 let backend = Arc::clone(&helper_state.backend);
-                let session = backend.with_session(&mut |seg, provider| {
-                    reply = Some(run_job(seg, provider, &job, &helper_state.memo));
+                let session = backend.with_session(&mut |seg, meta| {
+                    reply = Some(run_job(seg, meta, &job, &helper_state.memo));
                 });
                 let reply = match (session, reply) {
                     (Ok(()), Some(r)) => r,
@@ -478,6 +589,7 @@ impl LiveAiRunner {
             min_iou: PostprocessConfig::default().min_iou,
             held: 0,
             masked: 0,
+            stats: LiveStats::default(),
         }
     }
 
@@ -492,6 +604,27 @@ impl LiveAiRunner {
     }
 
     fn take_reply(&mut self, epoch: u64, reply: Reply) {
+        if let Reply::Mask(out) = &reply {
+            if self.stats.engine_load_ms.is_none() && out.engine_load_ms.is_some() {
+                self.stats.engine_load_ms = out.engine_load_ms;
+            }
+            if !out.variant.is_empty() {
+                self.stats.variant = Some(out.variant.clone());
+            }
+            if !out.provider_name.is_empty() {
+                self.stats.provider = Some(out.provider_name.clone());
+            }
+            self.stats.frames_segmented += 1;
+            self.stats.sam_sum_ms += out.timings.total_ms as f64;
+            self.stats.sam_preprocess_sum_ms += out.timings.preprocess_ms as f64;
+            self.stats.sam_vision_sum_ms += out.timings.vision_encoder_ms as f64;
+            self.stats.sam_memory_attn_sum_ms += out.timings.memory_attention_ms as f64;
+            self.stats.sam_decoder_sum_ms += out.timings.mask_decoder_ms as f64;
+            self.stats.sam_memory_enc_sum_ms += out.timings.memory_encoder_ms as f64;
+            self.stats.sam_postprocess_sum_ms += out.timings.postprocess_ms as f64;
+            self.stats.anchor_sum_ms += out.anchor_ms as f64;
+            self.stats.overlay_sum_ms += out.overlay_ms as f64;
+        }
         if epoch != self.epoch {
             return;
         }
@@ -541,7 +674,12 @@ impl LiveAiRunner {
             // A new lock: the old object's masks are no longer valid for the frames to come.
             self.epoch += 1;
         }
-        let job = Job { index: self.map_index(device_index), device_index, rgb: rgb.clone(), actions, reset, epoch: self.epoch };
+        let t_clone = Instant::now();
+        let rgb_cloned = rgb.clone();
+        let clone_ms = t_clone.elapsed().as_secs_f32() * 1000.0;
+        self.stats.clone_sum_ms += clone_ms as f64;
+        self.stats.clone_count += 1;
+        let job = Job { index: self.map_index(device_index), device_index, rgb: rgb_cloned, actions, reset, epoch: self.epoch };
         let sent = if lockstep {
             self.jobs.send(job).map_err(|_| None)
         } else {
@@ -565,6 +703,7 @@ impl LiveAiRunner {
             // The AI is still busy with the last frame: the request is not lost, it goes with
             // the next one.
             Err(Some(job)) => {
+                self.stats.frames_skipped_busy += 1;
                 if wants_prompt {
                     self.epoch -= 1;
                 }
@@ -601,6 +740,8 @@ impl LiveAiRunner {
     /// the model: such a frame is held, never fused uncut.
     pub fn gate(&mut self, depth: Option<&DepthMap>, color: Option<&ColorFrame>, frame_index: u64, cuts_depth: bool) -> Gate {
         let mut track_only = None;
+        let mut mask_age_for_log = None;
+        let mut mask_depth_ms_for_log = None;
         let (phase, masked) = match self.hold_reason(frame_index) {
             None if !cuts_depth => (LivePhase::NoDepth, None),
             Some(p) => {
@@ -609,7 +750,12 @@ impl LiveAiRunner {
                 // and when the AI fails there is no such mask.
                 if matches!(p, LivePhase::Lost | LivePhase::Lagging) {
                     if let (Some(d), Some(cam), Some(Ok(ai))) = (depth, color.and_then(|c| c.camera.as_deref()), self.latest.as_ref()) {
+                        let t0 = Instant::now();
                         track_only = mask_depth_map(d, cam, &ai.mask);
+                        let dt = t0.elapsed().as_secs_f32() * 1000.0;
+                        self.stats.mask_depth_sum_ms += dt as f64;
+                        self.stats.mask_depth_count += 1;
+                        mask_depth_ms_for_log = Some(dt);
                     }
                 }
                 (p, None)
@@ -617,17 +763,51 @@ impl LiveAiRunner {
             None => match (depth, color.and_then(|c| c.camera.as_deref()), self.latest()) {
                 (None, ..) => (LivePhase::NoDepth, None),
                 (Some(_), None, _) => (LivePhase::NoColour, None),
-                (Some(d), Some(cam), Some(ai)) => match mask_depth_map(d, cam, &ai.mask) {
-                    Some(m) => (LivePhase::Tracking, Some(m)),
-                    None => (LivePhase::NoDepth, None),
-                },
+                (Some(d), Some(cam), Some(ai)) => {
+                    let age = frame_index.saturating_sub(ai.device_index);
+                    let t0 = Instant::now();
+                    let cut = mask_depth_map(d, cam, &ai.mask);
+                    let dt = t0.elapsed().as_secs_f32() * 1000.0;
+                    self.stats.mask_depth_sum_ms += dt as f64;
+                    self.stats.mask_depth_count += 1;
+                    mask_depth_ms_for_log = Some(dt);
+                    match cut {
+                        Some(m) => {
+                            self.stats.mask_age_sum += age;
+                            self.stats.mask_age_count += 1;
+                            self.stats.mask_age_max = self.stats.mask_age_max.max(age);
+                            mask_age_for_log = Some(age);
+                            (LivePhase::Tracking, Some(m))
+                        }
+                        None => (LivePhase::NoDepth, None),
+                    }
+                }
                 _ => (LivePhase::NeedsClick, None),
             },
         };
         match &masked {
             Some(_) => self.masked += 1,
-            None => self.held += 1,
+            None => {
+                self.held += 1;
+                match &phase {
+                    LivePhase::NeedsClick => self.stats.held_by_reason.needs_click += 1,
+                    LivePhase::Locking => self.stats.held_by_reason.locking += 1,
+                    LivePhase::Lost => self.stats.held_by_reason.lost += 1,
+                    LivePhase::Lagging => self.stats.held_by_reason.lagging += 1,
+                    LivePhase::NoColour => self.stats.held_by_reason.no_colour += 1,
+                    LivePhase::NoDepth => self.stats.held_by_reason.no_depth += 1,
+                    LivePhase::Unavailable(_) => self.stats.held_by_reason.unavailable += 1,
+                    LivePhase::Off | LivePhase::Tracking => {}
+                }
+            }
         }
+        log::debug!(
+            "live_ai gate frame={} phase={:?} age={:?} mask_depth_ms={:?}",
+            frame_index,
+            phase,
+            mask_age_for_log,
+            mask_depth_ms_for_log
+        );
         let (iou, provider) = match self.latest() {
             Some(ai) => (Some(ai.iou), Some(ai.provider.clone())),
             None => (None, None),
@@ -641,6 +821,11 @@ impl LiveAiRunner {
             (None, Some(m)) => Gate::TrackOnly(m),
             (None, None) => Gate::Hold,
         }
+    }
+
+    /// Timing and hold summary of the live AI mask in this runner, when it saw any frames.
+    pub fn summary(&self) -> Option<LiveAiSummary> {
+        (self.masked + self.held + self.stats.frames_segmented > 0).then(|| self.stats.to_summary())
     }
 
     /// Publishes the phase of a stream that has no depth to cut (Live Preview): same states,
@@ -768,7 +953,7 @@ pub mod fake {
     }
 
     impl LiveBackend for FakeBackend {
-        fn with_session(&self, op: &mut dyn FnMut(&mut dyn LiveSession, &str)) -> Result<(), String> {
+        fn with_session(&self, op: &mut dyn FnMut(&mut dyn LiveSession, &LiveBackendMeta)) -> Result<(), String> {
             struct S<'a>(&'a Mutex<Script>);
             impl LiveSession for S<'_> {
                 fn reset(&mut self) {
@@ -817,7 +1002,13 @@ pub mod fake {
             fn inside(x: f32, y: f32, r: [f32; 4]) -> bool {
                 x >= r[0] && x <= r[2] && y >= r[1] && y <= r[3]
             }
-            op(&mut S(&self.script), "fake");
+            let meta = LiveBackendMeta {
+                variant: "fake".into(),
+                provider: "Fake".into(),
+                summary: "fake".into(),
+                load_ms: None,
+            };
+            op(&mut S(&self.script), &meta);
             Ok(())
         }
     }
@@ -825,7 +1016,7 @@ pub mod fake {
     /// A backend that cannot open a session.
     pub struct BrokenBackend;
     impl LiveBackend for BrokenBackend {
-        fn with_session(&self, _op: &mut dyn FnMut(&mut dyn LiveSession, &str)) -> Result<(), String> {
+        fn with_session(&self, _op: &mut dyn FnMut(&mut dyn LiveSession, &LiveBackendMeta)) -> Result<(), String> {
             Err("No verified SAM 2.1 model variants installed".to_string())
         }
     }
@@ -881,6 +1072,12 @@ mod tests {
             tracking: true,
             iou: 0.9,
             provider: "fake".into(),
+            variant: "fake".into(),
+            provider_name: "Fake".into(),
+            engine_load_ms: None,
+            timings: FrameTimings::default(),
+            anchor_ms: 0.0,
+            overlay_ms: 0.0,
             overlay: ColorImage::example(),
         };
         runner.latest = Some(Ok(out(10)));
@@ -954,6 +1151,12 @@ mod tests {
             tracking: true,
             iou: 0.9,
             provider: "fake".into(),
+            variant: "fake".into(),
+            provider_name: "Fake".into(),
+            engine_load_ms: None,
+            timings: FrameTimings::default(),
+            anchor_ms: 0.0,
+            overlay_ms: 0.0,
             overlay: ColorImage::example(),
         }));
         assert!(matches!(runner.gate(frame.depth.as_ref(), frame.color.as_ref(), 1, false), Gate::Hold));
@@ -972,11 +1175,52 @@ mod tests {
             tracking: true,
             iou: 0.9,
             provider: "fake".into(),
+            variant: "fake".into(),
+            provider_name: "Fake".into(),
+            engine_load_ms: None,
+            timings: FrameTimings::default(),
+            anchor_ms: 0.0,
+            overlay_ms: 0.0,
             overlay: ColorImage::example(),
         });
         runner.take_reply(2, reply());
         assert!(runner.latest.is_none(), "the answer of an earlier lock was taken");
         runner.take_reply(3, reply());
         assert!(runner.latest.is_some());
+    }
+
+    #[test]
+    fn runner_summary_records_mask_age_and_held_reasons() {
+        use scancraft_driver::mock::{MockDevice, MockMotion};
+        let frame = MockDevice::scan_frame(&scancraft_driver::ScanConfig { color_texture: true, ..Default::default() }, &MockMotion::default(), 10);
+        let state = Arc::new(LiveAiState::with_backend(fake::FakeBackend::new([0.3, 0.3, 0.7, 0.7])));
+        state.set_enabled(true);
+        state.set_lockstep(true);
+        let mut runner = LiveAiRunner::new(Arc::clone(&state));
+        assert!(runner.summary().is_none());
+
+        // Frame 1: no click yet -> NeedsClick held.
+        runner.step(1, frame.color.as_ref().map(|c| &c.image));
+        assert!(matches!(runner.gate(frame.depth.as_ref(), frame.color.as_ref(), 1, true), Gate::Hold));
+
+        // Frame 2: click inside object -> segmented and masked (age 0).
+        state.act(LiveAction::Include { nx: 0.5, ny: 0.5 });
+        runner.step(2, frame.color.as_ref().map(|c| &c.image));
+        assert!(matches!(runner.gate(frame.depth.as_ref(), frame.color.as_ref(), 2, true), Gate::Masked(_)));
+
+        // Frame 5 without a new step reply -> mask age 3.
+        assert!(matches!(runner.gate(frame.depth.as_ref(), frame.color.as_ref(), 5, true), Gate::Masked(_)));
+
+        // Frame 20 without a new step reply -> Lagging held.
+        assert!(matches!(runner.gate(frame.depth.as_ref(), frame.color.as_ref(), 20, true), Gate::TrackOnly(_)));
+
+        let s = runner.summary().unwrap();
+        assert_eq!(s.variant.as_deref(), Some("fake"));
+        assert_eq!(s.provider.as_deref(), Some("Fake"));
+        assert_eq!(s.frames_segmented, 1);
+        assert_eq!(s.held_by_reason.needs_click, 1);
+        assert_eq!(s.held_by_reason.lagging, 1);
+        assert_eq!(s.mask_age_max_frames, 3);
+        assert!((s.mask_age_mean_frames - 1.5).abs() < 1e-4, "{:?}", s.mask_age_mean_frames);
     }
 }

@@ -130,7 +130,20 @@ struct LoadedLiveEngine {
     models_root: PathBuf,
     runtime_dir: PathBuf,
     segmenter: Sam2VideoSegmenter,
+    provider_name: String,
     summary: String,
+    load_ms: f32,
+    load_reported: bool,
+}
+
+/// Metadata reported when running with the loaded live SAM 2.1 engine.
+#[derive(Clone, Debug)]
+pub struct LiveEngineMeta {
+    pub variant: String,
+    pub provider: String,
+    pub summary: String,
+    /// Load duration in ms, reported once on the first call after loading.
+    pub load_ms: Option<f32>,
 }
 
 impl SharedAiEngine {
@@ -177,7 +190,13 @@ impl SharedAiEngine {
 
     /// Runs `op` with the fastest passing 512 px variant for live capture segmentation (falling
     /// back to the 1024 px post-scan model only if no fast 512 px variant is installed).
+    #[allow(dead_code)]
     pub fn with_live_segmenter<T>(&self, op: impl FnOnce(&mut Sam2VideoSegmenter, &str) -> Result<T, String>) -> Result<T, String> {
+        self.with_live_segmenter_meta(|seg, meta| op(seg, &meta.summary))
+    }
+
+    /// Runs `op` with the live segmenter plus variant, provider and first-load timing metadata.
+    pub fn with_live_segmenter_meta<T>(&self, op: impl FnOnce(&mut Sam2VideoSegmenter, &LiveEngineMeta) -> Result<T, String>) -> Result<T, String> {
         let mut guard = self.live.lock().map_err(|_| "Live AI engine lock poisoned".to_string())?;
         let models_dir = effective_models_dir();
         let models_root = live_models_root(&models_dir);
@@ -192,9 +211,17 @@ impl SharedAiEngine {
             *guard = Some(loaded);
         }
         let loaded = guard.as_mut().ok_or_else(|| "Live AI engine unavailable".to_string())?;
-        let summary = loaded.summary.clone();
-        let _ = loaded.variant;
-        op(&mut loaded.segmenter, &summary)
+        let load_ms = (!loaded.load_reported).then(|| {
+            loaded.load_reported = true;
+            loaded.load_ms
+        });
+        let meta = LiveEngineMeta {
+            variant: loaded.variant.dir_name().to_string(),
+            provider: loaded.provider_name.clone(),
+            summary: loaded.summary.clone(),
+            load_ms,
+        };
+        op(&mut loaded.segmenter, &meta)
     }
 }
 
@@ -240,6 +267,7 @@ fn discover_live_candidates(models_dir: &Path, models_root: &Path) -> Vec<(Model
 }
 
 fn load_live_engine(models_dir: &Path, models_root: &Path, runtime_dir: &Path) -> Result<LoadedLiveEngine, String> {
+    let t0 = std::time::Instant::now();
     let candidates = discover_live_candidates(models_dir, models_root);
     if candidates.is_empty() {
         return Err("No verified SAM 2.1 model variants installed".to_string());
@@ -256,13 +284,19 @@ fn load_live_engine(models_dir: &Path, models_root: &Path, runtime_dir: &Path) -
     )
     .map_err(|e| format!("Could not load live SAM 2.1 variant: {e}"))?;
 
+    let load_ms = t0.elapsed().as_secs_f32() * 1000.0;
+    let provider_name = sel.provider.to_string();
     let summary = format!("{} · {} ({:.0} ms/frame)", sel.chosen.display_name(), sel.provider, sel.mean_tracked_ms);
+    log::debug!("live_ai engine loaded in {load_ms:.1}ms: {summary}");
     Ok(LoadedLiveEngine {
         variant: sel.chosen,
         models_root: models_root.to_path_buf(),
         runtime_dir: runtime_dir.to_path_buf(),
         segmenter,
+        provider_name,
         summary,
+        load_ms,
+        load_reported: false,
     })
 }
 

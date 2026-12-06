@@ -2145,10 +2145,13 @@ impl ScanCraftApp {
                 }
             }
             if let Some(img) = u.ai_mask_overlay {
+                let [w, h] = img.size;
+                let t0 = Instant::now();
                 match &mut self.ai_mask_texture {
                     Some(t) => t.set(img, TextureOptions::LINEAR),
                     None => self.ai_mask_texture = Some(ctx.load_texture("ai_mask_preview", img, TextureOptions::LINEAR)),
                 }
+                log::debug!("live_ai texture_upload={:.2}ms size={}x{}", t0.elapsed().as_secs_f32() * 1000.0, w, h);
             }
             if u.ai_status.is_some() {
                 self.live_ai_status = u.ai_status;

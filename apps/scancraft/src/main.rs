@@ -28,6 +28,8 @@ mod file_picker;
 mod imports;
 mod isolation;
 mod live_ai;
+#[cfg(test)]
+mod live_ai_bench;
 mod logfile;
 mod model;
 mod plane_cut;

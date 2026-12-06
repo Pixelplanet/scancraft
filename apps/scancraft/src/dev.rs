@@ -161,12 +161,17 @@ impl Script {
         let mut list: Vec<String> = Vec::new();
         for part in steps.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
             match list.last_mut() {
-                Some(last) if last.starts_with("drag:") && last.matches(',').count() < 3 => {
+                Some(last) if (last.starts_with("drag:") || last.starts_with("livebox:")) && last.matches(',').count() < 3 => {
                     last.push(',');
                     last.push_str(&part);
                 }
                 Some(last)
-                    if (last.starts_with("size:") || last.starts_with("rclick:") || last.starts_with("hover:") || last.starts_with("planetilt:"))
+                    if (last.starts_with("size:")
+                        || last.starts_with("rclick:")
+                        || last.starts_with("hover:")
+                        || last.starts_with("planetilt:")
+                        || last.starts_with("liveclick:")
+                        || last.starts_with("liveexclude:"))
                         && !last.contains(',') =>
                 {
                     last.push(',');
@@ -456,6 +461,29 @@ impl Script {
                 app.stage = Stage::Clean;
                 app.open_tool(Tool::AiSegment);
             }
+            "liveai" => {
+                app.settings.live_ai_segment = !matches!(arg, "off" | "0" | "false");
+                app.sync_live_ai_setting();
+            }
+            "liveclick" => {
+                let v: Vec<f32> = arg.split(',').filter_map(|n| n.trim().parse().ok()).collect();
+                if let [nx, ny] = v[..] {
+                    app.trigger_live_ai(crate::live_ai::LiveAction::Include { nx, ny });
+                }
+            }
+            "liveexclude" => {
+                let v: Vec<f32> = arg.split(',').filter_map(|n| n.trim().parse().ok()).collect();
+                if let [nx, ny] = v[..] {
+                    app.trigger_live_ai(crate::live_ai::LiveAction::Exclude { nx, ny });
+                }
+            }
+            "livebox" => {
+                let v: Vec<f32> = arg.split(',').filter_map(|n| n.trim().parse().ok()).collect();
+                if let [nx0, ny0, nx1, ny1] = v[..] {
+                    app.trigger_live_ai(crate::live_ai::LiveAction::Box { nx0, ny0, nx1, ny1 });
+                }
+            }
+            "livereset" => app.reset_live_ai_mask(),
             "aipack" => {
                 app.refresh_ai_status();
                 app.ai_pack_modal = true;
@@ -641,13 +669,14 @@ impl Script {
 }
 
 /// Whether the next script step must wait: input pending, a job, a proposal, a capture (only
-/// `wait` / `shot` / `stop` / `drag` run then), or discovery / connect / preview start.
+/// `wait` / `shot` / `stop` / `drag` / live mask actions run then), or discovery / connect /
+/// preview start.
 fn step_gate_holds(app: &mut ScanCraftApp, input_pending: bool, capturing: bool, next: &str) -> bool {
     input_pending
         || app.busy.is_some()
         || app.proposal_pending()
         || app.device_op_pending()
-        || (capturing && !matches!(next, "wait" | "shot" | "stop" | "drag"))
+        || (capturing && !matches!(next, "wait" | "shot" | "stop" | "drag" | "liveai" | "liveclick" | "liveexclude" | "livebox" | "livereset"))
 }
 
 #[cfg(test)]
@@ -673,5 +702,24 @@ mod tests {
         }
         app.preview_starting = false;
         assert!(!super::step_gate_holds(&mut app, false, false, "connect"));
+    }
+
+    #[test]
+    fn live_ai_steps_are_allowed_during_capture_and_update_state() {
+        let mut app = crate::app::ScanCraftApp::new(std::sync::Arc::new(tokio::runtime::Runtime::new().unwrap()), crate::app::StartConnection::None, None);
+        for step in ["liveai", "liveclick", "liveexclude", "livebox", "livereset"] {
+            assert!(!super::step_gate_holds(&mut app, false, true, step), "{step} should not be blocked during capture");
+        }
+        assert!(super::step_gate_holds(&mut app, false, true, "merge"));
+
+        let ctx = eframe::egui::Context::default();
+        let mut script = Script::new("liveai,liveclick:0.4,0.5,liveexclude:0.8,0.5,livebox:0.1,0.2,0.7,0.8,livereset,liveai:off");
+        assert_eq!(script.steps.len(), 6, "{:?}", script.steps);
+        while script.active() {
+            script.cooldown = 0;
+            script.tick(&mut app, &ctx);
+        }
+        assert!(!app.settings.live_ai_segment);
+        assert!(!app.live_ai.is_enabled());
     }
 }
