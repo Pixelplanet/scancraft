@@ -20,6 +20,7 @@ documents disagree, the one higher in this list wins.
 | [architecture/splatting.md](architecture/splatting.md) | Gaussian-splat output |
 | [architecture/merge-and-ai.md](architecture/merge-and-ai.md) | Merging scans and AI object segmentation: decisions, Revo's approach, alignment test on real scans, plan |
 | [../testdata/README.md](../testdata/README.md) | Shared test data (the three Revo scans of the shell part): what is in each set, how to fetch it (`tools/testdata/fetch.sh`), which tests and tools use it, how to publish a new set |
+| [protocol/wifi-modes.md](protocol/wifi-modes.md) | How the POP 4 chooses its own access point or joining a network (`#OnOff=` flags read at boot), what Revo Scan writes, how ScanCraft can switch it safely (2026-12-06; no switch performed yet) |
 | [protocol/revo-marker-framework.md](protocol/revo-marker-framework.md) | Revo Scan's per-project marker list `marker_framework.mkf`: byte layout with evidence, how it is used (import, alignment test) |
 | [architecture/clean-step.md](architecture/clean-step.md) | The Clean step: what it is for, its tools, how Plane Cut finds the table and what it keeps, the ranked list of what to build next |
 | [architecture/ai-agent-tools.md](architecture/ai-agent-tools.md) | The AI agent's MCP tool catalogue (63 tools, safety classes, server fronts) and the measured agent-loop use cases on the synthetic scenes and the Revo scans. Design; only what it marks "exists" is built |

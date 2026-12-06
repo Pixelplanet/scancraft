@@ -172,8 +172,10 @@ started.
 
 1. **Make Solid's Close tunnels** stays off by default (decided 2026-12-03); revisit only with a
    way to tell invented tunnels from real one-sided holes.
-2. **Scanner Wi-Fi mode** (own access point or join a network): to investigate how Revo switches
-   it and whether it works over USB. [open-issues.md](open-issues.md) §4.8.
+2. **Scanner Wi-Fi mode** (own access point or join a network): mechanism found 2026-12-06
+   (`#OnOff=` flags in two config files, read at boot, writable over USB;
+   [protocol/wifi-modes.md](protocol/wifi-modes.md)). Next: a live switch test, then the app
+   feature. [open-issues.md](open-issues.md) §4.8.
 3. **AI agent (MCP) tools:** design exists; building it waits for the user. §4.4.
 4. **Merge `dev` into `main`** and a new release after a test build.
 

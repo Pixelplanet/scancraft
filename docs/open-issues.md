@@ -1122,7 +1122,15 @@ Design points to settle first:
 **Timing (user):** not started on purpose. It waits until the new agent-pool features are in, and
 until we have worked out how best to use them in our development work.
 
-### 4.8 Scanner Wi-Fi mode: own access point or join a network (user, 2026-12-05) — to investigate
+### 4.8 Scanner Wi-Fi mode: own access point or join a network (user, 2026-12-05) — mechanism found, switch not built
+
+**2026-12-06:** [protocol/wifi-modes.md](protocol/wifi-modes.md). Two independent flags read once at
+boot: `#OnOff=enable|disable` in `/data/wpa_supplicant.config` (join a network on `wlan0`, DHCP)
+and in `/data/hostapd.conf` (own AP on `wlan1`, `192.168.179.1`; on when the flag is missing; a
+failing hostapd falls back to the open factory AP). Revo writes these files with
+`setApNetworkingInfo` / `setTerminalNetworkingInfo`. Both can be written over USB, and USB stays a
+way back whatever the Wi-Fi config. Open: a live switch (with or without Revo), whether both modes
+run together, what stops Wi-Fi while USB is connected. Original questions:
 
 Revo Scan 6 lets the user switch the POP 4 between broadcasting its own Wi-Fi (access point) and
 joining an existing network. The user wants the same in ScanCraft, so a scanner can be used
