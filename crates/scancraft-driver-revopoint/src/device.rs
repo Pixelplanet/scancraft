@@ -561,9 +561,10 @@ impl ScannerDevice for RevopointDevice {
     }
 
     async fn start_scan(&mut self, config: &ScanConfig) -> Result<mpsc::Receiver<SensorFrame>, DriverError> {
-        // Development: `SCANCRAFT_EXPERIMENTAL_MODES=1` starts modes marked NotImplemented.
-        let experimental = std::env::var_os("SCANCRAFT_EXPERIMENTAL_MODES").is_some();
-        if !experimental && !self.capabilities.modes.can_scan(config.light, config.tracking, config.object) {
+        // The capability table decides (over USB `pop4_modes_usb`, which the USB transport's
+        // stream check follows too); `SCANCRAFT_EXPERIMENTAL_MODES` starts modes marked
+        // NotImplemented.
+        if !crate::modes::experimental_modes() && !self.capabilities.modes.can_scan(config.light, config.tracking, config.object) {
             let modes = &self.capabilities.modes;
             let reason = [modes.light(config.light), modes.tracking(config.tracking), modes.object(config.object)]
                 .into_iter()
@@ -591,7 +592,9 @@ impl ScannerDevice for RevopointDevice {
             return Err(DriverError::InvalidParameter("colour needs the RGB calibration, which could not be read from the scanner".into()));
         }
         if wants_color && !self.capabilities.has_rgb_camera {
-            return Err(DriverError::InvalidParameter("colour does not work over USB yet: scan without colour, or connect over Wi-Fi".into()));
+            // Over USB the colour camera is off only with `SCANCRAFT_USB_NO_COLOR` or when the
+            // device lists none (`new_usb`); it streams next to the depth stream otherwise.
+            return Err(DriverError::InvalidParameter("this connection has no colour camera (over USB, SCANCRAFT_USB_NO_COLOR turns it off): scan without colour".into()));
         }
         let color_sync = wants_color.then(|| Arc::new(crate::color_stream::ColorSync::default()));
         let frame_sync = color_sync.clone();

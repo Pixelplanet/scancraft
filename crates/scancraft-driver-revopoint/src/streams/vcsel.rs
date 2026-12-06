@@ -53,6 +53,9 @@ pub struct Vcsel {
 }
 
 impl Vcsel {
+    /// The stream layout of this mode (what [`super::layout_for`] reports for it).
+    pub const LAYOUT: FrameLayout = FrameLayout::IrSlotPairs;
+
     pub fn new(object: ObjectType, calibration: Arc<DeviceCalibration>) -> Result<Self, DriverError> {
         let preset = vcsel_preset(object)
             .ok_or_else(|| DriverError::InvalidParameter(format!("{} is not available with VCSEL Rapid", object.label())))?;
@@ -77,7 +80,7 @@ impl ModeStream for Vcsel {
             width: WIDTH,
             height: HEIGHT,
             media_query: "camera_id=33&type_id=20".into(),
-            layout: FrameLayout::IrSlotPairs,
+            layout: Self::LAYOUT,
         }
     }
 
@@ -107,8 +110,11 @@ impl ModeStream for Vcsel {
     fn to_sensor_frame(&mut self, decoded: DecodedFrame, frame_index: u64) -> Option<SensorFrame> {
         let rig = self.calibration.red_rig(WIDTH, HEIGHT);
         let mut frame = SensorFrame::new(frame_index, decoded.device_counter as u64);
-        // The lit slots are raw camera images.
-        let (left, right) = match self.calibration.red_rectify_maps(WIDTH, HEIGHT) {
+        // The lit slots are raw camera images, except over USB after the first frame, where the
+        // device sends the lit pair rectified already (`media::slot_pairs`): rectifying that a
+        // second time would warp it off the epipolar rows.
+        let maps = if decoded.slots_rectified { None } else { self.calibration.red_rectify_maps(WIDTH, HEIGHT) };
+        let (left, right) = match maps {
             Some(maps) => (maps.rectify(&decoded.ir_left, true), maps.rectify(&decoded.ir_right, false)),
             None => (decoded.ir_left, decoded.ir_right),
         };
@@ -130,5 +136,53 @@ mod tests {
         assert_eq!(gain_code(1), 0x10);
         assert_eq!(gain_code(2), 0x20);
         assert_eq!(gain_code(5), 0x50);
+    }
+
+    /// A calibration whose rectification visibly changes an image (distorted raw cameras).
+    fn distorted_calibration() -> Arc<DeviceCalibration> {
+        use crate::calibration::{RawStereo, StereoCalibration};
+        let k = [1485.0, 0.0, 650.0, 0.0, 1485.0, 478.0, 0.0, 0.0, 1.0];
+        let red = StereoCalibration {
+            width: 1280,
+            height: 1024,
+            p_left: [1485.0, 0.0, 640.0, 0.0, 0.0, 1485.0, 485.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            p_right: [1485.0, 0.0, 640.0, -1485.0 * 118.6, 0.0, 1485.0, 485.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            raw: Some(RawStereo {
+                k_left: k,
+                dist_left: [0.3, 0.0, 0.0, 0.0, 0.0],
+                k_right: k,
+                dist_right: [0.3, 0.0, 0.0, 0.0, 0.0],
+                rotation: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+                translation: [-118.6, 0.0, 0.0],
+            }),
+        };
+        Arc::new(DeviceCalibration::new(red))
+    }
+
+    fn decoded(slots_rectified: bool) -> DecodedFrame {
+        let image = |seed: u32| scancraft_core::RgbImage {
+            width: WIDTH,
+            height: HEIGHT,
+            channels: 1,
+            data: (0..WIDTH * HEIGHT).map(|i| ((i % WIDTH) * 7 + (i / WIDTH) * 3 + seed) as u8).collect(),
+        };
+        DecodedFrame { device_counter: 1, depth: None, ir_left: image(0), ir_right: image(50), imu: None, extra_planes: Vec::new(), slots_rectified }
+    }
+
+    /// The USB stream's lit pair comes rectified (`slots_rectified`) and goes on unchanged; raw
+    /// slots (Wi-Fi, and the first USB frame) are rectified on the host.
+    #[test]
+    fn a_pair_the_device_rectified_is_not_rectified_again() {
+        let mut vcsel = Vcsel::new(ObjectType::General, distorted_calibration()).unwrap();
+        let input = decoded(true);
+        let frame = vcsel.to_sensor_frame(input.clone(), 1).unwrap();
+        let ir = frame.ir.unwrap();
+        assert!(ir.rectified);
+        assert_eq!(ir.left.data, input.ir_left.data, "left image passed through");
+        assert_eq!(ir.right.unwrap().data, input.ir_right.data, "right image passed through");
+
+        let raw = decoded(false);
+        let ir = vcsel.to_sensor_frame(raw.clone(), 2).unwrap().ir.unwrap();
+        assert_ne!(ir.left.data, raw.ir_left.data, "raw slots are rectified");
     }
 }

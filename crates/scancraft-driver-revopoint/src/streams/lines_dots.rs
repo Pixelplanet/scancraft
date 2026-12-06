@@ -16,6 +16,28 @@ use std::sync::Arc;
 pub const WIDTH: u32 = 1280;
 pub const HEIGHT: u32 = 1024;
 
+/// Frame time (`0x910`, µs) over Wi-Fi: Revo Scan's value for this mode (sdk.log 2026-11-07).
+pub const FRAME_US_WIFI: u32 = 10_000;
+
+/// Frame time (`0x910`, µs) over USB. Both values were measured over USB
+/// (`docs/protocol/captures/2026-12-04-usb-modes.md` §6-§7): 33000 gives a 70 ms device frame
+/// time at ~75 MB/s and ran healthy in every run (200 frames, colour 202/202; replay after the
+/// tracking fixes 233 of 302 tracked); 10000 gives 50 ms at ~105 MB/s and ran healthy too (live
+/// 297 of 300 tracked after the fixes), but it is also the setting of the one unexplained
+/// Cross + Color wedge (no first frame, extension unit dead until a power cycle, 38 min after a
+/// healthy run at the same value). The wedge is not shown to come from the rate (the pattern
+/// since then is "a laser start right after another laser run"), so this is the cautious choice
+/// until it is understood: the lower data rate costs little live, where the pipeline takes only
+/// the newest frame and processes far fewer than the 20 fps of 10000 anyway.
+pub const FRAME_US_USB: u32 = 33_000;
+
+/// The frame time to send: [`FRAME_US_USB`] on a link where control queries are not safe during
+/// a stream (USB, `Control::safe_during_stream`), else [`FRAME_US_WIFI`]; the test switch
+/// `SCANCRAFT_LASER_FRAME_US` overrides both.
+fn frame_us(safe_during_stream: bool) -> u32 {
+    super::laser::env_u32("SCANCRAFT_LASER_FRAME_US").unwrap_or(if safe_during_stream { FRAME_US_WIFI } else { FRAME_US_USB })
+}
+
 pub struct LinesWithDots {
     preset: LaserPreset,
     /// Blue (laser) calibration: raw camera models for the line planes.
@@ -26,6 +48,9 @@ pub struct LinesWithDots {
 }
 
 impl LinesWithDots {
+    /// The stream layout of this mode (what [`super::layout_for`] reports for it).
+    pub const LAYOUT: FrameLayout = FrameLayout::DotsAndLines;
+
     pub fn new(object: ObjectType, calibration: Arc<DeviceCalibration>) -> Result<Self, DriverError> {
         let preset = laser_preset(LinePattern::Cross, object)
             .ok_or_else(|| DriverError::InvalidParameter(format!("{} is not available with Cross Lines", object.label())))?;
@@ -52,7 +77,7 @@ impl ModeStream for LinesWithDots {
             width: WIDTH,
             height: HEIGHT,
             media_query: "camera_id=33&type_id=22".into(),
-            layout: FrameLayout::DotsAndLines,
+            layout: Self::LAYOUT,
         }
     }
 
@@ -68,7 +93,7 @@ impl ModeStream for LinesWithDots {
         ctl.preisp(&format!("0x903 {:#x}", p.gain as u32 * 0x10)).await?;
         ctl.preisp("0xb11 6000").await?;
         ctl.preisp("0xb01 0").await?;
-        ctl.preisp(&format!("0x910 {}", super::laser::env_u32("SCANCRAFT_LASER_FRAME_US").unwrap_or(10000))).await?;
+        ctl.preisp(&format!("0x910 {}", frame_us(ctl.safe_during_stream()))).await?;
         ctl.preisp("0x911 300").await?;
         ctl.preisp("0xb1b 170").await?;
         ctl.preisp("0x48d 255 1").await?;
@@ -92,5 +117,20 @@ impl ModeStream for LinesWithDots {
         frame.dots_to_ir = self.red_to_blue;
         frame.imu = decoded.imu;
         Some(frame)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Revo's 10000 over Wi-Fi, the cautious 33000 over USB (see [`FRAME_US_USB`]).
+    #[test]
+    fn frame_time_per_link() {
+        if std::env::var_os("SCANCRAFT_LASER_FRAME_US").is_some() {
+            return; // the test switch overrides both
+        }
+        assert_eq!(frame_us(true), 10_000, "Wi-Fi");
+        assert_eq!(frame_us(false), 33_000, "USB");
     }
 }

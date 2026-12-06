@@ -39,6 +39,9 @@ pub struct MarkerStream {
 }
 
 impl MarkerStream {
+    /// The stream layout of this mode (what [`super::layout_for`] reports for it).
+    pub const LAYOUT: FrameLayout = FrameLayout::DepthIrPair;
+
     /// Exposure / gain chosen by the user instead of the preset's.
     pub fn with_camera(mut self, exposure_us: u32, gain: u8) -> Self {
         self.preset.exposure_us = exposure_us.clamp(50, 42_000);
@@ -80,7 +83,7 @@ impl ModeStream for MarkerStream {
             width: WIDTH,
             height: HEIGHT,
             media_query: "camera_id=21".into(),
-            layout: FrameLayout::DepthIrPair,
+            layout: Self::LAYOUT,
         }
     }
 

@@ -16,12 +16,24 @@ Status: **phases 0–2 done (2026-12-01); phase 3 done for Full-field HD (2026-1
   scanner** (refused unless `SCANCRAFT_USB_LASER=1`; a power cycle was needed); **colour works**
   next to a running depth stream (Wi-Fi packet format, pairs by device time) and is on, with Color
   tracking, for Full-field and Hybrid.
+- 2026-12-06: **the laser-line modes decode over USB but are not offered yet** (Cross Lines +
+  Marker / Global Marker / Color, Single Line + Marker / Global Marker; capture note 2026-12-04
+  §6-§8a): the resets came from `0xb08` sent during the stream, not from the data rate, and the
+  laser setup sends no control query once a stream runs (laser auto exposure off). They wait in
+  `modes::USB_AWAITING_LIVE_CHECK` until `set_parameter` refuses control commands during a USB
+  stream (the app's Exposure / Gain sliders, brief `docs/tasks/2026-12-06-usb-modes.md` §1) and
+  each has run live in the app; `SCANCRAFT_EXPERIMENTAL_MODES` starts them for those runs. VCSEL
+  stays refused (~2.3 fps; its USB layout is decoded now, `media::slot_pairs`, but not run live).
+  One place decides what runs over USB: `modes::pop4_modes_usb`; the transport's stream check
+  (`modes::usb_refusal`, used by `UsbMedia::supports`) follows it, and `SCANCRAFT_USB_LASER` is
+  gone.
 - Phase 0 (`docs/protocol/captures/2026-12-01-usb-probe.md`): both cameras, the extension unit and
   the file channel work on Windows' own drivers; the calibration reads over USB.
 - Phase 1 (`docs/protocol/captures/2026-12-01-usb-streams.md`): selector 7 is a root shell, the
   scanner's own `zx_cmd.cgi` runs from it (so the whole Wi-Fi control API works over USB), and
   Full-field HD gives on-device depth over UVC at ~12.7 fps with Wi-Fi accuracy (cylinder fit on a
-  can 0.19 mm RMS). Open: colour (no frames yet), Hybrid 640×2560 (stalls), a flat-target check.
+  can 0.19 mm RMS). Open then: colour (no frames yet; works since 2026-12-04 next to a depth
+  stream), Hybrid 640×2560 (stalls; works since 2026-12-04), a flat-target check.
 - Phase 2 (this note): the Wi-Fi code is split behind two small traits so the mode logic in
   `device.rs` / `streams/` is transport-independent, and everything of the USB link that needs no
   Windows API is implemented and unit-tested. The Windows Media Foundation / KS binding is phase 3.
@@ -66,6 +78,9 @@ Only part of that page was read verbatim; the rest came through a summary. Treat
     streaming. **SET on selectors 4 and 5 disconnected the device**: never write them.
 - Depth camera formats: MJPG 1280×1024; YUYV 1280×1024 / 640×512; **Y16 640×512, 640×1024,
   640×2560, 1920×512**. RGB camera: MJPG 1280×1024. Measured 1.5–7.4 fps (15 advertised).
+  [C, ours] The depth camera also offers **Y16 2560×1024**, the four 1280×1024 planes of Cross
+  Lines + Color (`depth+sp+ls`); it works (2026-12-04/05, 70 ms frame time at `0x910 33000`,
+  colour paired on every frame). Which UVC format each mode uses: `usb/frames.rs::uvc_format`.
 - Y16 640×2560 = ten 320×512 images (right camera 0–4, left 5–9; 0–3 / 5–8 fringes, 4 / 9
   speckle). All3DScan computes depth **on the host** (census + SGM on images 4 and 9). Whether the
   device can also deliver its own depth over USB, as `fmt 3 / type 4` does over Wi-Fi, is not
@@ -203,9 +218,11 @@ write-only root shell); mode messages reach the DSP over USB (yes, logged); fram
 Full-field, faster than Wi-Fi's 6.5).
 
 Still open:
-- Why the colour camera sends no frames (try with a depth stream running; compare Revo Scan's USB
-  start, e.g. with its SDK log).
-- Hybrid 640×2560 with format 5 / display type 10 set first; Cross Lines 2560×1024; VCSEL.
+- ~~Why the colour camera sends no frames~~: it streams next to a running depth stream
+  (2026-12-04, capture note §3).
+- ~~Hybrid 640×2560 with format 5 / display type 10 set first; Cross Lines 2560×1024~~: both work
+  (2026-12-04/05). VCSEL: ~2.3 fps in its own layout over Y16 640×1024; a faster format is not
+  known.
 - Flat-target plane RMS over USB against Wi-Fi on the same target (a can gave 0.19 mm).
 - Can the RGB and depth cameras stream at the same time? The scanner needs USB 3.1 or later
   (user, 2026-12-01; here on a USB4 port) and offers formats beyond USB 2.0's bandwidth, so it

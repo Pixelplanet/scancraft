@@ -149,6 +149,10 @@ pub struct DecodedFrame {
     pub imu: Option<ImuSample>,
     /// Further 8-bit planes of layouts with more than an IR pair (see [`FrameLayout`]).
     pub extra_planes: Vec<RgbImage>,
+    /// `IrSlotPairs` only: the device sent the lit pair already rectified (VCSEL over USB after
+    /// the first frame, see [`slot_pairs`]), so the mode must not rectify it again. False for
+    /// every other layout; their mode streams know whether their IR pair is rectified.
+    pub slots_rectified: bool,
 }
 
 /// Decompresses packets and splits them into planes.
@@ -252,17 +256,38 @@ pub fn decode_jpeg_pair(packet: &[u8], width: usize, height: usize) -> Result<De
         ir_right: gray(&luma[px..]),
         extra_planes: Vec::new(),
         imu: header.and_then(|h| h.1),
+        slots_rectified: false,
     })
 }
 
 /// Four `width` x `height` slots (left camera's two exposures, then the right camera's) into a
 /// frame: per camera the brighter exposure is the VCSEL-lit one. Which of the two that is depends
 /// on the device state (it flipped once the VCSEL setup was applied), so it is not assumed.
+///
+/// Over USB (Y16 640x1024) only the first frame has that layout; every later frame is an empty
+/// plane pair (format 1 has no depth) followed by the lit left and right images, already
+/// rectified by the device (capture note `2026-12-04-usb-modes.md` §2; recording of 2026-12-04:
+/// slot means 0 / 0 / 49 / 45, features of the pair on the same rows). Taking the brighter slot
+/// per camera there picked an empty left image (a tie of two black slots), so stereo found
+/// geometry in 1 of 40 frames. Such a frame is recognised by its two empty first slots and gives
+/// the last two as the pair, marked [`DecodedFrame::slots_rectified`], with no ambient planes.
 fn slot_pairs(slots: &[u8], width: usize, height: usize, header: Option<(u32, Option<ImuSample>)>) -> DecodedFrame {
     let px = width * height;
     let gray = |i: usize| RgbImage { width: width as u32, height: height as u32, channels: 1, data: slots[i * px..(i + 1) * px].to_vec() };
     // Every 16th pixel is plenty to tell a lit exposure from an ambient one.
     let level = |i: usize| slots[i * px..(i + 1) * px].iter().step_by(16).map(|&v| v as u32).sum::<u32>();
+    let samples = px.div_ceil(16) as u32;
+    if is_empty_slot(level(0), samples) && is_empty_slot(level(1), samples) && !(is_empty_slot(level(2), samples) && is_empty_slot(level(3), samples)) {
+        return DecodedFrame {
+            device_counter: header.map(|h| h.0).unwrap_or(0),
+            depth: None,
+            ir_left: gray(2),
+            ir_right: gray(3),
+            imu: header.and_then(|h| h.1),
+            extra_planes: Vec::new(),
+            slots_rectified: true,
+        };
+    }
     let (left_lit, left_ambient) = if level(1) >= level(0) { (1, 0) } else { (0, 1) };
     let (right_lit, right_ambient) = if level(3) >= level(2) { (3, 2) } else { (2, 3) };
     DecodedFrame {
@@ -272,7 +297,15 @@ fn slot_pairs(slots: &[u8], width: usize, height: usize, header: Option<(u32, Op
         ir_right: gray(right_lit),
         imu: header.and_then(|h| h.1),
         extra_planes: vec![gray(left_ambient), gray(right_ambient)],
+        slots_rectified: false,
     }
+}
+
+/// A slot whose sampled grey sum (`level` over `samples` pixels) averages below 1 of 255: the
+/// empty plane pair of the USB VCSEL stream (means 0.0-0.5 in the recording of 2026-12-04, the
+/// in-band header included); an ambient exposure in a dark room still averages well above.
+fn is_empty_slot(level: u32, samples: u32) -> bool {
+    level < samples
 }
 
 /// Decodes a JPEG-coded `IrSlotPairs` packet (`camera_id=33&type_id=20` at twice the slot height):
@@ -323,6 +356,7 @@ fn dots_and_lines_frame(luma: &[u8], width: usize, height: usize, header: Option
         ir_right: full(3),
         imu: header.and_then(|h| h.1),
         extra_planes: vec![half(0), half(2)],
+        slots_rectified: false,
     }
 }
 
@@ -378,6 +412,7 @@ pub fn decode_planes(layout: FrameLayout, width: usize, height: usize, frame: &[
         ir_right,
         imu: header.and_then(|h| h.1),
         extra_planes: Vec::new(),
+        slots_rectified: false,
     })
 }
 
@@ -418,6 +453,7 @@ fn stripe_speckle_frame(data: &[u8], width: usize, height: usize, header: Option
         ir_right: plane(9),
         imu: header.and_then(|h| h.1),
         extra_planes: [0, 1, 2, 3, 5, 6, 7, 8].into_iter().map(plane).collect(),
+        slots_rectified: false,
     }
 }
 
@@ -494,6 +530,48 @@ mod tests {
         assert_eq!(f.ir_left.data[FRAME_HEADER_LEN], 7);
         assert_eq!(f.ir_left.data[0], 0);
         assert!(decode_planes(FrameLayout::DepthIrPair, w, h, &frame).is_err(), "size mismatch is an error");
+    }
+
+    /// Four slots with the given grey levels (slot 0 carries the in-band header), as the device
+    /// sends them in one 640x1024 buffer.
+    fn slots(levels: [u8; 4]) -> Vec<u8> {
+        let (w, h) = (64usize, 16usize);
+        let mut frame: Vec<u8> = levels.iter().flat_map(|&l| std::iter::repeat_n(l, w * h)).collect();
+        frame[..FRAME_HEADER_LEN].copy_from_slice(&header());
+        frame
+    }
+
+    /// Wi-Fi (and the first USB frame): ambient and lit exposure per camera; the brighter one is
+    /// the lit image, raw, with the ambient ones as extra planes.
+    #[test]
+    fn raw_slot_pairs_give_the_lit_slot_of_each_camera() {
+        let f = decode_planes(FrameLayout::IrSlotPairs, 64, 16, &slots([20, 52, 47, 19])).unwrap();
+        assert_eq!((f.ir_left.data[200], f.ir_right.data[200]), (52, 47));
+        assert_eq!(f.extra_planes.iter().map(|p| p.data[200]).collect::<Vec<_>>(), [20, 19]);
+        assert!(!f.slots_rectified);
+        assert_eq!(f.device_counter, 336094);
+    }
+
+    /// Over USB after the first frame: an empty plane pair, then the lit left and right images
+    /// (rectified by the device). The pair is the last two slots, never an empty one (a tie of
+    /// the two black slots picked an empty left image before).
+    #[test]
+    fn the_usb_vcsel_layout_gives_the_lit_pair_after_the_empty_planes() {
+        let f = decode_planes(FrameLayout::IrSlotPairs, 64, 16, &slots([0, 0, 49, 45])).unwrap();
+        assert_eq!((f.ir_left.data[200], f.ir_right.data[200]), (49, 45), "left is the third slot, right the fourth");
+        assert!(f.slots_rectified, "the device rectified this pair");
+        assert!(f.extra_planes.is_empty(), "no ambient exposures in this layout");
+        assert_eq!(f.device_counter, 336094, "header still read from the first plane");
+        // A few stray bytes in the empty planes (seen in the 2026-12-04 recording) change nothing.
+        let mut noisy = slots([0, 0, 49, 45]);
+        for i in (FRAME_HEADER_LEN..64 * 16 * 2).step_by(97) {
+            noisy[i] = 30;
+        }
+        assert!(decode_planes(FrameLayout::IrSlotPairs, 64, 16, &noisy).unwrap().slots_rectified);
+        // An all-black frame stays a raw slot frame (nothing to pick).
+        assert!(!decode_planes(FrameLayout::IrSlotPairs, 64, 16, &slots([0, 0, 0, 0])).unwrap().slots_rectified);
+        // A dark room's ambient exposure next to a lit one is not taken for the empty pair.
+        assert!(!decode_planes(FrameLayout::IrSlotPairs, 64, 16, &slots([3, 40, 3, 38])).unwrap().slots_rectified);
     }
 
     fn packet(payload_len: usize, fill: u8) -> Vec<u8> {

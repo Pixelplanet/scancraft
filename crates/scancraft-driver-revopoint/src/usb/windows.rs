@@ -674,17 +674,14 @@ impl UsbMedia {
     }
 }
 
-/// Layouts known to misbehave over USB (capture note 2026-12-04), refused unless asked for: the
-/// laser streams (`JpegIrPair`; Cross Lines + Color's `DotsAndLines` fires the same lasers) only
-/// with `laser`, VCSEL's slot pairs only with `experimental`.
-fn refused_over_usb(layout: FrameLayout, laser: bool, experimental: bool) -> Option<&'static str> {
-    match layout {
-        FrameLayout::JpegIrPair | FrameLayout::DotsAndLines if !laser => {
-            Some("the laser lines do not run over USB yet (the scanner restarted after a few seconds of streaming); connect over Wi-Fi")
-        }
-        FrameLayout::IrSlotPairs if !experimental => Some("VCSEL does not run over USB yet (about 2 frames per second); connect over Wi-Fi"),
-        _ => None,
+/// Why this link does not open a stream of `layout`: the capability table decides
+/// ([`crate::modes::usb_refusal`], from `pop4_modes_usb`); `experimental` (the
+/// `SCANCRAFT_EXPERIMENTAL_MODES` switch, as in `start_scan`) opens every layout it knows.
+fn refused_over_usb(layout: FrameLayout, experimental: bool) -> Option<String> {
+    if experimental {
+        return None;
     }
+    crate::modes::usb_refusal(layout)
 }
 
 /// `MJPG` (the colour camera's JPEG format).
@@ -718,8 +715,8 @@ fn read_frame(reader: &IMFSourceReader) -> Result<Option<Vec<u8>>, String> {
 
 impl MediaTransport for UsbMedia {
     fn supports(&self, spec: &StreamSpec) -> Result<(), String> {
-        if let Some(why) = refused_over_usb(spec.layout, std::env::var_os("SCANCRAFT_USB_LASER").is_some(), std::env::var_os("SCANCRAFT_EXPERIMENTAL_MODES").is_some()) {
-            return Err(why.into());
+        if let Some(why) = refused_over_usb(spec.layout, crate::modes::experimental_modes()) {
+            return Err(why);
         }
         match uvc_format(spec) {
             Some(_) => Ok(()),
@@ -914,16 +911,16 @@ mod tests {
         drop(other);
     }
 
+    /// The laser streams open over USB without a test switch now (the capability table offers
+    /// Cross / Single Line); VCSEL's slot pairs only with the experimental switch.
     #[test]
-    fn the_laser_streams_and_vcsel_are_refused_over_usb_unless_asked_for() {
-        for layout in [FrameLayout::JpegIrPair, FrameLayout::DotsAndLines] {
-            assert!(refused_over_usb(layout, false, true).is_some(), "{layout:?} needs SCANCRAFT_USB_LASER");
-            assert!(refused_over_usb(layout, true, false).is_none());
-        }
-        assert!(refused_over_usb(FrameLayout::IrSlotPairs, true, false).is_some());
-        assert!(refused_over_usb(FrameLayout::IrSlotPairs, false, true).is_none());
+    fn the_transport_opens_what_the_capability_table_offers() {
         for layout in [FrameLayout::DepthIrPair, FrameLayout::StripeSpeckle] {
-            assert!(refused_over_usb(layout, false, false).is_none(), "{layout:?} runs over USB");
+            assert_eq!(refused_over_usb(layout, false), None, "{layout:?} runs over USB");
+        }
+        for layout in [FrameLayout::IrSlotPairs, FrameLayout::JpegIrPair, FrameLayout::DotsAndLines] {
+            assert!(refused_over_usb(layout, false).is_some(), "{layout:?} is not offered over USB yet");
+            assert_eq!(refused_over_usb(layout, true), None, "the experimental switch opens {layout:?} for live checks");
         }
     }
 
