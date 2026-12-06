@@ -1018,7 +1018,8 @@ steps `4fa5cfa`.
   for Single Line), its plane is checked against the scanner and calibrated again when wrong;
   live geometry in 270 of 300 frames. **Single Line + Marker tracks on a static scene since
   2026-12-06** (§8a there): a guard on far marker poses (fixed only with >= 6 inliers and half
-  the markers seen, never grows the map), Single Line marker settings (contrast 10, 2 px blur,
+  the markers seen, a far prior never grows the map; the gate grows with frames since the last
+  pose so a gap does not lock the scanner out), Single Line marker settings (contrast 10, 2 px blur,
   fit limit 0.3 mm), the map starts only from a frame with 4 markers in 3D, raw-pair stereo
   limits 600 mm / 8 mm, one worst marker dropped from a fit over the limit. Live recording: 674
   fixed poses, 1 keyframe, max 1.1 mm off. **Open:** a moving Single Line + Marker scan, a slow
