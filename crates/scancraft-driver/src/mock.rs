@@ -747,6 +747,7 @@ impl MockDevice {
                 supports_feature_tracking: true,
                 supported_transports: vec!["Virtual".to_string()],
                 manual_exposure: true,
+                camera_control: Vec::new(),
                 modes: crate::modes::ModeSupport {
                     light_sources: vec![(crate::modes::LightSource::FullFieldHd, crate::modes::Availability::Available)],
                     // Marker tracking: the stickers on the turntable, seen by a rectified IR pair.
