@@ -113,7 +113,7 @@ fn keyframes(object_pose: &Transform, views: &[Transform], seed: u64) -> Vec<Key
             let q = |v: f32| (v.clamp(-1.0, 1.0) * 127.0).round() as i8;
             let points: Vec<([f32; 3], [i8; 3])> = thinned.surfels().iter().map(|s| { let n = s.normal.normalize_or_zero(); (s.position.to_array(), [q(n.x), q(n.y), q(n.z)]) }).collect();
             let centroid = thinned.surfels().iter().map(|s| s.position).sum::<Vec3>() / thinned.len().max(1) as f32;
-            KeyframeData { id: i as u64, pose: *pose, rmse_mm: 0.15, visibility_conflict: 0.01, new_points: points.len(), discarded: false, imu: None, centroid, points }
+            KeyframeData { id: i as u64, pose: *pose, rmse_mm: 0.15, visibility_conflict: 0.01, new_points: points.len(), discarded: false, imu: None, centroid, points, view: None, registration: Vec::new(), coarse_voxels: None }
         })
         .collect()
 }

@@ -796,3 +796,13 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   and commands run out of order (device-internals §1). Checked: write path self-test over USB
   (`examples/wifi_settings.rs selftest`), form screenshot with the real scanner; Apply from the
   window and a restart into the new mode not yet tried. `docs/protocol/wifi-modes.md` §3.
+- 2026-12-06 (branch `agent/ui-residues`) — **Flaky tests, exact pass reopen, UI residues.** Fixed
+  `dead_pid()` PID reuse flakes (`NEVER_A_PID`, `process_started_ms = Some(1)`, `liveness_from`
+  `Unknown`, 20/20 under load); made reopened passes match live (`FreeSpaceView` quantised to `u16`
+  in `pass-<id>/views.bin`, registration sample + adapted `coarse_voxels` persisted, quantised live
+  fusion, `ObjectMask` v4 `kf_key` nearest-neighbour label transfer + `cached_matching` `Object`
+  row check, strict `< 0.05 mm` + `reloaded_fused == live_fused` 20/20 under load, `eval` 0 of
+  2,562 numbers changed); fixed Plane Cut `Deletes` `status_row` and renamed duplicate `"Captured
+  with"` row to `"Software"`; verified all §3.5 UI items in Windows `--auto` screenshots (`revo-shell-v1`)
+  and measured Radeon 890M GPU frame time (`Remove Outliers` 17.68 ms/f at 683k pts). Report:
+  `docs/reports/2026-12-06-ui-residues-flaky.md`.

@@ -9,13 +9,15 @@ use scancraft_core::{DepthMap, PinholeIntrinsics};
 /// holds the *nearest* depth of its block of full-resolution pixels and its 3 x 3 neighbourhood,
 /// and only where all of them have a measurement: silhouettes, holes and steep slopes therefore
 /// never carve, and sub-cell projection errors cannot make a point look "in front".
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct FreeSpaceView {
     width: usize,
     height: usize,
     k: PinholeIntrinsics,
-    /// Nearest depth around each cell, mm; 0 where the cell cannot be used.
-    near: Vec<f32>,
+    /// Depth scale in millimetres (`raw == 0` where the cell cannot be used).
+    scale_mm: f32,
+    /// Nearest depth around each cell in `scale_mm` units; 0 where the cell cannot be used.
+    near: Vec<u16>,
 }
 
 impl FreeSpaceView {
@@ -47,7 +49,8 @@ impl FreeSpaceView {
                 blocks[by * w + bx] = m;
             }
         }
-        let mut near = vec![0f32; w * h];
+        let mut near_mm = vec![0f32; w * h];
+        let mut max_mm = 0.0_f32;
         for y in 1..h - 1 {
             for x in 1..w - 1 {
                 let mut m = f32::MAX;
@@ -60,13 +63,55 @@ impl FreeSpaceView {
                         m = m.min(d);
                     }
                 }
-                near[y * w + x] = m;
+                if m > 0.0 {
+                    max_mm = max_mm.max(m);
+                }
+                near_mm[y * w + x] = m;
             }
         }
+        let scale_mm = if max_mm <= 6553.5 { 0.1 } else { (max_mm / u16::MAX as f32) * 1.0001 };
+        let inv = 1.0 / scale_mm;
+        let near: Vec<u16> = near_mm
+            .into_iter()
+            .map(|d| if d > 0.0 { (d * inv).round().clamp(1.0, u16::MAX as f32) as u16 } else { 0 })
+            .collect();
         let s = 1.0 / b as f32;
         // Pixel centres: full-res pixel u covers [u - 0.5, u + 0.5]; cell c covers b pixels.
         let k = PinholeIntrinsics { fx: k.fx * s, fy: k.fy * s, cx: (k.cx + 0.5) * s - 0.5, cy: (k.cy + 0.5) * s - 0.5 };
-        Some(Self { width: w, height: h, k, near })
+        Some(Self { width: w, height: h, k, scale_mm, near })
+    }
+
+    /// Reconstructs a saved free-space view from its quantised `u16` buffer (`0` = invalid cell).
+    pub fn from_u16(width: usize, height: usize, k: PinholeIntrinsics, scale_mm: f32, near: Vec<u16>) -> Option<Self> {
+        if width < 3
+            || height < 3
+            || near.len() != width.checked_mul(height)?
+            || !(scale_mm > 0.0 && scale_mm.is_finite())
+            || !(k.fx.is_finite() && k.fy.is_finite() && k.cx.is_finite() && k.cy.is_finite())
+        {
+            return None;
+        }
+        Some(Self { width, height, k, scale_mm, near })
+    }
+
+    pub fn width(&self) -> usize {
+        self.width
+    }
+
+    pub fn height(&self) -> usize {
+        self.height
+    }
+
+    pub fn intrinsics(&self) -> PinholeIntrinsics {
+        self.k
+    }
+
+    pub fn scale_mm(&self) -> f32 {
+        self.scale_mm
+    }
+
+    pub fn near_u16(&self) -> &[u16] {
+        &self.near
     }
 
     /// True if `p` (sensor frame: +X right, +Y forward, +Z up) lies more than `margin_mm` in front
@@ -80,13 +125,13 @@ impl FreeSpaceView {
         if u < 0.0 || v < 0.0 || u >= self.width as f32 || v >= self.height as f32 {
             return false;
         }
-        let near = self.near[v as usize * self.width + u as usize];
-        near > 0.0 && p.y < near - margin_mm
+        let raw = self.near[v as usize * self.width + u as usize];
+        raw > 0 && p.y < raw as f32 * self.scale_mm - margin_mm
     }
 
     /// Memory held, bytes (the view is stored with each keyframe so rebuilds carve the same way).
     pub fn size_bytes(&self) -> usize {
-        self.near.len() * 4
+        self.near.len() * std::mem::size_of::<u16>()
     }
 }
 

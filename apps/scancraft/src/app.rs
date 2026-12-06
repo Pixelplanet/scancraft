@@ -4082,15 +4082,17 @@ impl ScanCraftApp {
                 JobResult::Rebuilt { pass, points, keyframes, message } => {
                     let g = self.generation();
                     if let Some(p) = self.passes.iter_mut().find(|p| p.id == pass) {
-                        // A cleaned pass keeps showing its cleaned surface.
+                        // Object isolation and the tinted copy were made from the old surface; a Plane Cut
+                        // still holds (what it removed stays removed), and so does an object the user set.
                         if p.edit.is_none() {
+                            let points = project::place(points, &p.meta.transform);
                             let visible = p.layer.visible;
-                            p.layer = CloudLayer::new(PointCloud::from_points(project::place(points, &p.meta.transform)), g);
+                            p.layer = CloudLayer::new(PointCloud::from_points(points), g);
                             p.layer.visible = visible;
-                            // The cached object labels were made for the frames that were there
-                            // before: discarding or restoring one changes the surfaces they
-                            // describe (and the Object row and "not sure" would show the old ones).
-                            p.mask = isolation::cache_for(p.meta.table_cut, p.meta.object_set);
+                            let kf_key = p.tracker.try_lock().ok().filter(|t| !t.keyframes().is_empty()).map(|t| {
+                                isolation::keyframe_identity(t.keyframes().iter().map(|k| (k.id, k.discarded, k.pose)), p.meta.table_cut.as_ref())
+                            });
+                            p.mask = isolation::cache_with_keys(None, p.meta.table_cut, p.meta.object_set, kf_key, None);
                         }
                         p.keyframes = keyframes;
                     }
@@ -4416,6 +4418,12 @@ impl ScanCraftApp {
             locked = true;
             let points = project::place(tracker.fused_points(), &pass.meta.transform);
             pass.keyframes = tracker.keyframes().iter().map(KeyframeInfo::of).collect();
+            if !pass.is_fixed() && pass.edit.is_none() {
+                let kf_key = (!tracker.keyframes().is_empty()).then(|| {
+                    isolation::keyframe_identity(tracker.keyframes().iter().map(|k| (k.id, k.discarded, k.pose)), pass.meta.table_cut.as_ref())
+                });
+                isolation::set_pass_keys(&pass.mask, kf_key, None);
+            }
             drop(tracker);
             let visible = pass.layer.visible;
             pass.layer = CloudLayer::new(PointCloud::from_points(points), visible_gen);
@@ -7628,6 +7636,10 @@ mod tests {
         let texts = selection_texts(&mut app);
         let object = row_value(&texts, "Object").expect("the object row");
         assert!(object.contains(" of ") && object.ends_with(" points"), "the computed choice: {object} ({texts:?})");
+        // A stale mask saved for another keyframe set or surface must not show on the Object row.
+        crate::isolation::set_pass_keys(&app.passes[0].mask, Some(0xDEAD_BEEF_CAFE_BABE), Some(0xDEAD_BEEF_CAFE_BABE));
+        let stale_texts = selection_texts(&mut app);
+        assert_eq!(row_value(&stale_texts, "Object").as_deref(), Some("Not worked out yet"), "stale cached labels are ignored: {stale_texts:?}");
         release(&mut app);
 
         // An imported pass and one added from another project.
@@ -11624,17 +11636,10 @@ mod tests {
         let (seg_rows, replay_rows) = (log_rows.iter().map(|r| r.segment).collect::<Vec<_>>(), r.rows.iter().map(|r| r.segment).collect::<Vec<_>>());
         assert_eq!((r.rows.len(), r.missing), (rows, 0), "{c:?}");
         assert_eq!(c.state_differs, 0, "{c:?}; worst frame {worst:?}");
-        // The pass was reopened from disk, so the live continued session starts from a tracker
-        // rebuilt out of the saved keyframes, while the replay rebuilt its tracker by replaying
-        // session 0's raw frames. `KeyframeData` carries no free-space view (`Keyframe::from_data`
-        // reloads with `view: None`, by design), so the rebuilt registration and fused models do
-        // not carve the way the replay's did; the first frame after the reload can then sit a
-        // fraction of a millimetre away (0.05-0.28 mm measured under load). Every later frame
-        // converges (up to ~0.02 mm, far below the scans' own noise; the median is ~0.0001 mm).
-        // The exact run-to-run magnitude under load is not isolated here: this is the probable
-        // cause, not a proven one. (A live continuation without the reload is the sibling test,
-        // which compares all frames at 0.05 mm; segment 0 is never reloaded, so its first frame
-        // keeps the strict bound too.)
+        // Reopening restores each keyframe's quantised free-space view and registration sample
+        // (`pass-<id>/views.bin`) and live fusion quantises normals identically, so the rebuilt
+        // tracker matches the replay's model and the first frame after reload keeps the 0.05 mm
+        // bound of live continuation.
         assert_eq!(reloaded_keyframes, live_keyframes, "the reload holds exactly the keyframes the live session saved");
         let first_ms = |segment: u32| log_rows.iter().filter(|l| l.segment == segment).map(|l| l.device_ms).min();
         let (mut max_reload_first, mut max_other, mut poor) = (0.0_f32, 0.0_f32, Vec::new());
@@ -11651,7 +11656,7 @@ mod tests {
             }
         }
         assert!(
-            max_reload_first < 0.5 && max_other < 0.05,
+            max_reload_first < 0.05 && max_other < 0.05 && reloaded_fused == live_fused,
             "{c:?}; first frame after a reload {max_reload_first:.4} mm, every other frame (segment 0 included) {max_other:.4} mm (over 0.05: {poor:?}); live segments {seg_rows:?}, replay {replay_rows:?}; keyframes live {live_keyframes:?} reloaded {reloaded_keyframes:?}; fused points live {live_fused} reloaded {reloaded_fused}"
         );
         let _ = std::fs::remove_dir_all(&dir);

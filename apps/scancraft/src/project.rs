@@ -602,6 +602,47 @@ fn from_record(r: KeyframeRecord) -> KeyframeData {
         imu: r.imu.map(Quat::from_array),
         centroid: Vec3::from(r.centroid),
         points: r.points,
+        view: None,
+        registration: Vec::new(),
+        coarse_voxels: None,
+    }
+}
+
+fn to_view_record(k: &KeyframeData) -> Option<files::KeyframeViewRecord> {
+    if k.view.is_none() && k.registration.is_empty() && k.coarse_voxels.is_none() {
+        return None;
+    }
+    let view = k.view.as_ref().map(|v| {
+        let intrinsics = v.intrinsics();
+        files::FreeSpaceViewRecord {
+            width: v.width() as u32,
+            height: v.height() as u32,
+            fx: intrinsics.fx,
+            fy: intrinsics.fy,
+            cx: intrinsics.cx,
+            cy: intrinsics.cy,
+            scale_mm: v.scale_mm(),
+            near_u16: v.near_u16().to_vec(),
+        }
+    });
+    Some(files::KeyframeViewRecord { keyframe_id: k.id, view, registration: k.registration.clone(), coarse_voxels: k.coarse_voxels })
+}
+
+fn apply_views(keyframes: &mut [KeyframeData], views: Vec<files::KeyframeViewRecord>) {
+    let mut by_id: std::collections::HashMap<u64, files::KeyframeViewRecord> = views.into_iter().map(|v| (v.keyframe_id, v)).collect();
+    for kf in keyframes {
+        let Some(rec) = by_id.remove(&kf.id) else { continue };
+        kf.view = rec.view.and_then(|v| {
+            scancraft_slam::FreeSpaceView::from_u16(
+                v.width as usize,
+                v.height as usize,
+                scancraft_core::PinholeIntrinsics { fx: v.fx, fy: v.fy, cx: v.cx, cy: v.cy },
+                v.scale_mm,
+                v.near_u16,
+            )
+        });
+        kf.registration = rec.registration;
+        kf.coarse_voxels = rec.coarse_voxels;
     }
 }
 
@@ -893,6 +934,16 @@ pub fn save_carrying(dir: &Path, project: &StoredProject, previous: Option<&Path
             }
         }
         write_rgb_keyframes(dir, p.id, &p.rgb_keyframes)?;
+        let views_file = dir.join(files::views_path(p.id));
+        let views: Vec<files::KeyframeViewRecord> = p.keyframes.iter().filter_map(to_view_record).collect();
+        if views.is_empty() {
+            let _ = std::fs::remove_file(&views_file);
+        } else {
+            if let Some(parent) = views_file.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            files::write_keyframe_views(&views_file, &views).map_err(|e| e.to_string())?;
+        }
         match &p.mask {
             Some(mask) => {
                 let path = dir.join(mask_path(p.id));
@@ -1005,7 +1056,17 @@ pub fn load(path: &Path) -> Result<StoredProject, String> {
                         None => record.other.get(OBJECT_SET_SURFACE_FIELD).and_then(|v| v.as_str()).is_none_or(|f| f.is_empty() || f == whole_basis_now),
                     },
             },
-            keyframes: kfs.into_iter().map(from_record).collect(),
+            keyframes: {
+                let mut kf: Vec<KeyframeData> = kfs.into_iter().map(from_record).collect();
+                let views_file = dir.join(files::views_path(record.id));
+                if views_file.is_file() {
+                    match files::read_keyframe_views(&views_file) {
+                        Ok(views) => apply_views(&mut kf, views),
+                        Err(e) => log::warn!("the keyframe views of pass {} are ignored: {e}", record.id),
+                    }
+                }
+                kf
+            },
             surface,
             edit,
             rgb_keyframes,
@@ -1527,7 +1588,7 @@ mod tests {
         let s = surface();
         let object: Vec<bool> = (0..s.len()).map(|i| i % 3 != 0).collect();
         let kept = object.iter().filter(|o| **o).count();
-        let mask = crate::isolation::ObjectMask { key: 0xDEAD_BEEF_1234, object, support: Some(scancraft_align::Plane::through(Vec3::new(0.0, 0.0, -1.0), Vec3::Z)), kept, fallback: false, unsure: None };
+        let mask = crate::isolation::ObjectMask { key: 0xDEAD_BEEF_1234, object, support: Some(scancraft_align::Plane::through(Vec3::new(0.0, 0.0, -1.0), Vec3::Z)), kept, fallback: false, unsure: None, kf_key: None, positions: None };
         let pass = |id: u32, meta: PassMeta, mask: Option<Arc<crate::isolation::ObjectMask>>| StoredPass {
             id,
             name: format!("p{id}"),
@@ -1744,6 +1805,48 @@ mod tests {
         let back = &loaded.passes[0].rgb_keyframes[0];
         assert_eq!((back.id, back.timestamp_ms, back.width, back.height, back.depth_frame_index), (3, 120, 32, 24, 9));
         assert_eq!(&back.jpeg[..2], &[0xff, 0xd8]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_older_project_without_views_bin_still_loads_and_rebuilds() {
+        let dir = std::env::temp_dir().join(format!("scancraft-app-no-views-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let views = synthetic::ring(Vec3::ZERO, 0.6, 0.0, 0.5, 5, 260.0);
+        let tracker = tracker_for(&views);
+        let keyframes: Vec<KeyframeData> = tracker.keyframes().iter().map(Keyframe::to_data).collect();
+        let mut meta = PassMeta::new(ScanConfig::default(), None, PassStart::Moved);
+        meta.alignment = AlignState::Reference;
+        let project = StoredProject {
+            name: "LegacyNoViews".into(),
+            reference: Some(1),
+            next_pass_id: 2,
+            passes: vec![StoredPass {
+                id: 1,
+                name: "Pass 1".into(),
+                frames: 5,
+                visible: true,
+                meta,
+                keyframes,
+                surface: None,
+                edit: None,
+                rgb_keyframes: Vec::new(),
+                mask: None,
+                markers: Vec::new(),
+            }],
+            merged: None,
+            merged_table_cut: None,
+            cleaned: None,
+            mesh: None,
+            settings: serde_json::json!({}),
+            notes: String::new(),
+        };
+        save(&dir, &project).unwrap();
+        let _ = std::fs::remove_file(dir.join(files::views_path(1)));
+        let loaded = load(&dir).unwrap();
+        assert!(loaded.passes[0].keyframes.iter().all(|k| k.view.is_none() && k.registration.is_empty() && k.coarse_voxels.is_none()));
+        let rebuilt = rebuild(loaded.passes.into_iter().next().unwrap());
+        assert!(!rebuilt.points.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

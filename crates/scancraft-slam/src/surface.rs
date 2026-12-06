@@ -133,6 +133,10 @@ impl SurfaceModel {
         self.revision
     }
 
+    pub fn filter(&self) -> &SurfaceFilter {
+        &self.filter
+    }
+
     /// Removes everything. Points handed out so far are withdrawn (the revision increases) and
     /// what is fused next counts as already handed out until [`mark_all_reported`] says otherwise.
     /// Adapts the support neighbourhood to the sampling density of the source: coarse cells become

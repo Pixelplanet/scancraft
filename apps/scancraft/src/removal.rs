@@ -522,7 +522,7 @@ pub(crate) mod tests {
         let mask = |unsure: Option<scancraft_fusion::Unsure>| {
             let mut object = vec![true; 100];
             object[60..].fill(false);
-            Arc::new(crate::isolation::ObjectMask { key, object, support: None, kept: 60, fallback: false, unsure })
+            Arc::new(crate::isolation::ObjectMask { key, object, support: None, kept: 60, fallback: false, unsure, kf_key: None, positions: None })
         };
         let input = |m| Input {
             target: CleanTarget::Pass(1),

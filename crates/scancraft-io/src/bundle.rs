@@ -203,7 +203,7 @@ pub fn classify(rel: &str, raw_recordings: &[String]) -> Option<Item> {
     if let Some((first, rest)) = rel.split_once('/') {
         if pass_id(first).is_some() {
             return Some(match rest {
-                "keyframes.bin" => Item::Keyframes,
+                "keyframes.bin" | "views.bin" => Item::Keyframes,
                 "markers.json" => Item::MarkerMaps,
                 r if !r.contains('/') && crate::capture::is_raw_stream_name(r) => Item::RawRecordings,
                 r if r.starts_with("rgb/") => Item::ColourKeyframes,

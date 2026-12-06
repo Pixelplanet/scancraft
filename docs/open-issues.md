@@ -914,19 +914,12 @@ Status 2026-12-03 after [UI round](reports/2026-12-01-ui-round.md),
 - **Done 2026-12-03:** Setup can close a running ScanCraft (`WM_QUERYENDSESSION` answered; the
   refused close wakes the loop; a quit-without-saving waits for a running capture's normal stop);
   this is compile-checked for Windows but not run there.
-- **Still open / unverified:** a project just scanned and opened again landing on Clean with the
-  whole pass tinted red ("not sure") — the automatic isolation no longer flags S2 (§2.8 item 4),
-  but this reopened-project case was not re-checked; an unexplained amber dot on a freshly
-  scanned pass; Camera Inset looks active with no scanner; Align All lists a composed pair next
-  to "Good" without saying it is composed; History "0.0 MB held"; a bundle tab name shortened
-  despite free room; the Plane Cut note clipping at 1600x1000 was not reproduced (the card body
-  scrolls; if seen again the cause is elsewhere); Selected pass Object/Source rows; the removal
-  marks pass doubles the marked clouds' vertex work and was not tried on a real GPU (a per-layer
-  "has marks" flag would skip layers without marks).
-- The load-dependent replay test was diagnosed in UI round 3: reloaded keyframes lose their
-  free-space view (`Keyframe::from_data` sets `view: None`), which shifts the rebuilt model by
-  ~5 points of 53 500; the cause is probable, not proven, the tolerance is 0.5 mm on the first
-  frame of later segments, and 10 loaded runs passed.
+- **Done 2026-12-06 (on Windows, branch `agent/ui-residues`):** [`2026-12-06-ui-residues-flaky.md`](reports/2026-12-06-ui-residues-flaky.md)
+  - Fixed load-flaky lock/recovery tests (`dead_pid()` replaced by `NEVER_A_PID` and kept `process_started_ms`; `liveness_from` maps unreadable live start times to `Unknown`; 20/20 under load).
+  - Exact reopen of scanned passes (`views.bin` persists quantised `FreeSpaceView`, registration sample and adapted `coarse_voxels`; live fusion fuses quantised surfels; `ObjectMask` v4 keys captured passes by keyframe identity with nearest-neighbour label transfer and key-checked `Object` row). Older projects without `views.bin` still open and rebuild cleanly. Both reopen/continue tests pass 20/20 under concurrent workspace load (`< 0.05 mm` and `reloaded_fused == live_fused`).
+  - Verified all remaining UI round 4 / §3.5 items in Windows `--auto` windows (`revo-shell-v1` 3-pass Align All `"composed via ..."`, `Plane Cut` at `1600x1000` & `1280x720`, History, bundle tab, Selected pass rows, and Radeon 890M GPU frame times for `Remove Outliers`: `17.68 ms/f` / `56.6 fps` on 683k points).
+  - Fixed the Plane Cut `"Deletes"` row to use growing `kit::status_row` and renamed the capture-details `"Captured with"` row to `"Software"`.
+  - **Open user question:** bundle tabs reserve the bundle icon width, and long tab names still stop at the `220 pt` cap (`ui_shell.rs:130`) even when the tab strip has free room — waiting on user decision whether to let tabs widen when space allows.
 
 ## 4. Planned for later
 

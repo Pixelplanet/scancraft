@@ -980,7 +980,7 @@ fn capture_rows(app: &ScanCraftApp, ui: &mut egui::Ui, p: &crate::model::ScanPas
         kit::row(ui, "Firmware", |ui| kit::value_text(ui, fw, true));
     }
     let short: String = log.record.app.git_commit.chars().take(7).collect();
-    kit::row(ui, "Captured with", |ui| kit::value_text(ui, &format!("ScanCraft {} ({short})", log.record.app.version), true));
+    kit::row(ui, "Software", |ui| kit::value_text(ui, &format!("ScanCraft {} ({short})", log.record.app.version), true));
     let _ = app;
 }
 
@@ -1296,7 +1296,7 @@ fn plane_cut_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     }
     if let Some((removed, total, estimated)) = app.plane_counts() {
         let text = format!("{}{} of {} points", if estimated { "≈ " } else { "" }, compact(removed), compact(total));
-        kit::row(ui, "Deletes", |ui| kit::status_line(ui, &text, t.error));
+        kit::status_row(ui, "Deletes", &text, t.error);
     }
     if different {
         kit::status_line(ui, "The shown passes stand on different tables. Show one pass at a time.", t.warning);
@@ -2264,7 +2264,7 @@ fn selection_section(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
             }
             if p.meta.object_set {
                 kit::row(ui, "Object", |ui| kit::value_text(ui, "Set by you: Merge takes the pass as it is", false));
-            } else if let Some(m) = crate::isolation::cached(&p.mask) {
+            } else if let Some(m) = crate::isolation::cached_matching(&p.mask) {
                 let text = crate::isolation::describe(&m);
                 // The row is one line: the full text is in its tooltip.
                 kit::row(ui, "Object", |ui| kit::value_text(ui, &text, true).on_hover_text(&text));

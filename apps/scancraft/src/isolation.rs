@@ -18,6 +18,7 @@
 //! AI Segment, Crop: [`MaskSlot::object_set`]) is not isolated again: every surfel is the object,
 //! so Align, Merge and Make Solid take the pass as the user left it.
 
+use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, LockResult, Mutex, MutexGuard, TryLockResult};
 
@@ -51,12 +52,19 @@ pub struct ObjectMask {
     /// says so before Merge uses the mask. Never set for a pass cut by Plane Cut (its choice has
     /// its own margin, [`UNSURE_MARGIN`]) or for a pass whose object the user set.
     pub unsure: Option<Unsure>,
+    /// Identity of the captured pass's keyframes and table cut when computed (`None` for fixed or
+    /// edited surfaces, or v3 files). Lets a reopened captured pass reuse or transfer labels across
+    /// tiny floating-point rebuild differences instead of segmenting again.
+    pub kf_key: Option<u64>,
+    /// Positions corresponding to `object` (saved when `kf_key` is set) so differing surfel counts
+    /// can transfer labels by nearest neighbour within one fusion voxel.
+    pub positions: Option<Vec<[f32; 3]>>,
 }
 
 impl ObjectMask {
     /// Keeps everything (nothing to tell apart).
     pub fn everything(key: u64, len: usize) -> Self {
-        ObjectMask { key, object: vec![true; len], support: None, kept: len, fallback: true, unsure: None }
+        ObjectMask { key, object: vec![true; len], support: None, kept: len, fallback: true, unsure: None, kf_key: None, positions: None }
     }
 
     /// The items whose surfel is part of the object (`items` in surfel order).
@@ -78,14 +86,22 @@ const MASK_MAGIC: &[u8; 4] = b"SCOB";
 /// isolated again by the current rules. Version 3: what "unsure" and "kept whole" mean changed
 /// (a bare table is no longer unsure, an unsure plane that would cut most of a pass keeps the
 /// whole pass), so masks of version 2 are computed again.
-const MASK_VERSION: u32 = 3;
+/// Version 4 adds optional captured-pass `kf_key` and surfel positions for nearest-neighbour
+/// label transfer across rebuilds; version 3 files are still read (without `kf_key`).
+const MASK_VERSION_V3: u32 = 3;
+const MASK_VERSION: u32 = 4;
 
 impl ObjectMask {
     /// The mask as stored in a project (`pass-<id>/object.bin`): magic, version, fingerprint,
     /// point count, fallback flag, table plane (flag, normal, d), unsure state (0 none, 1 plate
 /// edge, 2 only the plane, 3 close call, 4 lying flat), then one bit per surfel.
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut b = Vec::with_capacity(48 + self.object.len() / 8);
+        let extra = match (self.kf_key, &self.positions) {
+            (Some(_), Some(pos)) if pos.len() == self.object.len() => 17 + pos.len() * 12,
+            (Some(_), _) => 17,
+            (None, _) => 1,
+        };
+        let mut b = Vec::with_capacity(43 + self.object.len().div_ceil(8) + extra);
         b.extend_from_slice(MASK_MAGIC);
         b.extend_from_slice(&MASK_VERSION.to_le_bytes());
         b.extend_from_slice(&self.key.to_le_bytes());
@@ -123,24 +139,44 @@ impl ObjectMask {
         if self.object.len() % 8 != 0 {
             b.push(byte);
         }
+        match self.kf_key {
+            Some(kf_key) => {
+                b.push(1);
+                b.extend_from_slice(&kf_key.to_le_bytes());
+                let valid_pos = self.positions.as_ref().filter(|p| p.len() == self.object.len());
+                b.extend_from_slice(&(valid_pos.map_or(0, |p| p.len()) as u64).to_le_bytes());
+                if let Some(pos) = valid_pos {
+                    for [x, y, z] in pos {
+                        b.extend_from_slice(&x.to_le_bytes());
+                        b.extend_from_slice(&y.to_le_bytes());
+                        b.extend_from_slice(&z.to_le_bytes());
+                    }
+                }
+            }
+            None => b.push(0),
+        }
         b
     }
 
-    /// Reads [`to_bytes`](Self::to_bytes); `None` for anything else (an older or damaged file
-    /// is simply computed again).
+    /// Reads [`to_bytes`](Self::to_bytes) (version 3 or 4); `None` for anything else (an older or
+    /// damaged file is simply computed again).
     pub fn from_bytes(b: &[u8]) -> Option<Self> {
-        let u32_at = |i: usize| b.get(i..i + 4).map(|s| u32::from_le_bytes(s.try_into().unwrap()));
-        let u64_at = |i: usize| b.get(i..i + 8).map(|s| u64::from_le_bytes(s.try_into().unwrap()));
-        let f32_at = |i: usize| b.get(i..i + 4).map(|s| f32::from_le_bytes(s.try_into().unwrap()));
-        if b.get(0..4)? != MASK_MAGIC || u32_at(4)? != MASK_VERSION {
+        let u32_at = |s: &[u8], i: usize| s.get(i..i + 4).map(|x| u32::from_le_bytes(x.try_into().unwrap()));
+        let u64_at = |s: &[u8], i: usize| s.get(i..i + 8).map(|x| u64::from_le_bytes(x.try_into().unwrap()));
+        let f32_at = |s: &[u8], i: usize| s.get(i..i + 4).map(|x| f32::from_le_bytes(x.try_into().unwrap()));
+        if b.get(0..4)? != MASK_MAGIC {
             return None;
         }
-        let key = u64_at(8)?;
-        let len = usize::try_from(u64_at(16)?).ok()?;
+        let version = u32_at(b, 4)?;
+        if version != MASK_VERSION_V3 && version != MASK_VERSION {
+            return None;
+        }
+        let key = u64_at(b, 8)?;
+        let len = usize::try_from(u64_at(b, 16)?).ok()?;
         let fallback = *b.get(24)? != 0;
         let support = match *b.get(25)? {
             0 => None,
-            _ => Some(Plane { normal: Vec3::new(f32_at(26)?, f32_at(30)?, f32_at(34)?), d: f32_at(38)? }),
+            _ => Some(Plane { normal: Vec3::new(f32_at(b, 26)?, f32_at(b, 30)?, f32_at(b, 34)?), d: f32_at(b, 38)? }),
         };
         let unsure = match *b.get(42)? {
             0 => None,
@@ -150,18 +186,57 @@ impl ObjectMask {
             4 => Some(Unsure::LyingFlat),
             _ => return None,
         };
-        let bits = b.get(43..)?;
-        if bits.len() != len.div_ceil(8) {
-            return None;
-        }
+        let bit_bytes = len.div_ceil(8);
+        let bits = b.get(43..43 + bit_bytes)?;
         let object: Vec<bool> = (0..len).map(|i| bits[i / 8] & (1 << (i % 8)) != 0).collect();
         let kept = object.iter().filter(|o| **o).count();
-        Some(ObjectMask { key, object, support, kept, fallback, unsure })
+        let tail = &b[43 + bit_bytes..];
+        let (kf_key, positions) = if version == MASK_VERSION_V3 {
+            if !tail.is_empty() {
+                return None;
+            }
+            (None, None)
+        } else {
+            match *tail.first()? {
+                0 => {
+                    if tail.len() != 1 {
+                        return None;
+                    }
+                    (None, None)
+                }
+                1 => {
+                    let kf_key = u64_at(tail, 1)?;
+                    let pos_len = usize::try_from(u64_at(tail, 9)?).ok()?;
+                    let positions = if pos_len == 0 {
+                        if tail.len() != 17 {
+                            return None;
+                        }
+                        None
+                    } else if pos_len == len {
+                        let expected_bytes = pos_len.checked_mul(12)?.checked_add(17)?;
+                        if tail.len() != expected_bytes {
+                            return None;
+                        }
+                        let mut pts = Vec::with_capacity(pos_len);
+                        for i in 0..pos_len {
+                            let off = 17 + i * 12;
+                            pts.push([f32_at(tail, off)?, f32_at(tail, off + 4)?, f32_at(tail, off + 8)?]);
+                        }
+                        Some(pts)
+                    } else {
+                        return None;
+                    };
+                    (Some(kf_key), positions)
+                }
+                _ => return None,
+            }
+        };
+        Some(ObjectMask { key, object, support, kept, fallback, unsure, kf_key, positions })
     }
 }
 
 /// One pass's cached isolation and the Plane Cut it was cut by (pass frame), if any.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct MaskSlot {
     mask: Mutex<Option<Arc<ObjectMask>>>,
     /// The pass's table cut: isolation takes it as the known table.
@@ -169,6 +244,25 @@ pub struct MaskSlot {
     /// The user set the pass's object in Clean (`PassMeta::object_set`): the whole pass is the
     /// object and nothing is segmented.
     pub object_set: bool,
+    /// Current captured-pass identity (`keyframe_identity`) expected by this slot, if any.
+    expected_kf_key: Mutex<Option<u64>>,
+    /// Current surface position+table key (`surface_key`) expected by this slot, when checked.
+    expected_pos_key: Mutex<Option<u64>>,
+    /// Fusion voxel pitch in mm for nearest-neighbour label transfer across rebuild differences.
+    fusion_voxel_mm: f32,
+}
+
+impl Default for MaskSlot {
+    fn default() -> Self {
+        Self {
+            mask: Mutex::new(None),
+            table: None,
+            object_set: false,
+            expected_kf_key: Mutex::new(None),
+            expected_pos_key: Mutex::new(None),
+            fusion_voxel_mm: 0.5,
+        }
+    }
 }
 
 impl MaskSlot {
@@ -187,7 +281,36 @@ pub type MaskCache = Arc<MaskSlot>;
 /// A cache holding `mask` (a pass opened with its saved object labels) for a pass cut by
 /// `table`, whose object the user set (`object_set`) or not.
 pub fn cache_with(mask: Option<Arc<ObjectMask>>, table: Option<KnownTable>, object_set: bool) -> MaskCache {
-    Arc::new(MaskSlot { mask: Mutex::new(mask), table, object_set })
+    cache_with_keys(mask, table, object_set, None, None)
+}
+
+/// Like [`cache_with`], registering the pass's current keyframe identity and/or surface key so the
+/// UI can verify cached labels before showing them.
+pub fn cache_with_keys(
+    mask: Option<Arc<ObjectMask>>,
+    table: Option<KnownTable>,
+    object_set: bool,
+    expected_kf_key: Option<u64>,
+    expected_pos_key: Option<u64>,
+) -> MaskCache {
+    Arc::new(MaskSlot {
+        mask: Mutex::new(mask),
+        table,
+        object_set,
+        expected_kf_key: Mutex::new(expected_kf_key),
+        expected_pos_key: Mutex::new(expected_pos_key),
+        fusion_voxel_mm: 0.5,
+    })
+}
+
+/// Updates the current pass identity / surface key expected by `cache` without clearing the cached mask.
+pub fn set_pass_keys(cache: &MaskCache, expected_kf_key: Option<u64>, expected_pos_key: Option<u64>) {
+    if let Ok(mut k) = cache.expected_kf_key.lock() {
+        *k = expected_kf_key;
+    }
+    if let Ok(mut p) = cache.expected_pos_key.lock() {
+        *p = expected_pos_key;
+    }
 }
 
 /// An empty cache for a pass cut by `table` (`None`: not cut), whose object the user set or not.
@@ -203,6 +326,33 @@ pub fn cache_after_cut(table: Option<KnownTable>) -> MaskCache {
 
 pub fn new_cache() -> MaskCache {
     cache_after_cut(None)
+}
+
+/// Stable key for a captured pass's kept/discarded keyframes (id, discarded, pose) + table cut.
+pub fn keyframe_identity(keyframes: impl IntoIterator<Item = (u64, bool, scancraft_core::Transform)>, table: Option<&KnownTable>) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    MASK_VERSION.hash(&mut h);
+    let mut n = 0usize;
+    for (id, discarded, pose) in keyframes {
+        id.hash(&mut h);
+        discarded.hash(&mut h);
+        pose.rotation.to_array().map(f32::to_bits).hash(&mut h);
+        pose.translation.to_array().map(f32::to_bits).hash(&mut h);
+        n += 1;
+    }
+    n.hash(&mut h);
+    if let Some(t) = table {
+        for v in t.plane.point.to_array().into_iter().chain(t.plane.normal.to_array()).chain(t.centre.to_array()).chain([t.margin_mm]) {
+            v.to_bits().hash(&mut h);
+        }
+    }
+    h.finish()
+}
+
+/// The fingerprint a mask is kept under: the surfels' and, for a cut pass, the cut's (an uncut
+/// pass's key is the surfels' fingerprint alone, as saved by older versions).
+pub fn surface_key<'a>(positions: impl Iterator<Item = Vec3> + 'a, table: Option<&KnownTable>) -> u64 {
+    mask_key(positions, table)
 }
 
 /// The fingerprint a mask is kept under: the surfels' and, for a cut pass, the cut's (an uncut
@@ -309,26 +459,106 @@ fn from_segmentation(key: u64, seg: &Segmentation, unsure: Option<Unsure>) -> Ob
     }
     // A doubtful plane that would take most of the pass: keep it whole and say so (Clean).
     if scancraft_fusion::whole_by_default(unsure, kept, object.len()) {
-        return ObjectMask { key, object: vec![true; object.len()], support: None, kept: object.len(), fallback: false, unsure };
+        return ObjectMask { key, object: vec![true; object.len()], support: None, kept: object.len(), fallback: false, unsure, kf_key: None, positions: None };
     }
     let support = seg.support.map(|s| Plane::through(s.point, s.normal));
-    ObjectMask { key, object, support, kept, fallback: false, unsure }
+    ObjectMask { key, object, support, kept, fallback: false, unsure, kf_key: None, positions: None }
+}
+
+/// Transfers object labels from `saved_positions` onto `points` by nearest neighbour within one
+/// fusion voxel (`voxel_mm`). Points with no neighbour within `voxel_mm` fall back to
+/// `prior.fallback`.
+fn transfer_by_nearest(points: &[Oriented], prior: &ObjectMask, saved_positions: &[[f32; 3]], pos_key: u64, kf_key: u64, voxel_mm: f32) -> ObjectMask {
+    let cell = voxel_mm.max(1e-3);
+    let inv = 1.0 / cell;
+    let max_d2 = cell * cell;
+    let bin = |p: Vec3| [(p.x * inv).floor() as i32, (p.y * inv).floor() as i32, (p.z * inv).floor() as i32];
+    let mut grid: HashMap<[i32; 3], Vec<(Vec3, bool)>> = HashMap::with_capacity(saved_positions.len());
+    for (pos, &label) in saved_positions.iter().zip(&prior.object) {
+        let p = Vec3::from(*pos);
+        grid.entry(bin(p)).or_default().push((p, label));
+    }
+    let mut object = Vec::with_capacity(points.len());
+    let mut positions = Vec::with_capacity(points.len());
+    for &(p, _) in points {
+        let [bx, by, bz] = bin(p);
+        let mut best: Option<(f32, bool)> = None;
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    let Some(bucket) = grid.get(&[bx + dx, by + dy, bz + dz]) else { continue };
+                    for &(q, label) in bucket {
+                        let d2 = p.distance_squared(q);
+                        if d2 <= max_d2 && best.is_none_or(|(bd2, _)| d2 < bd2) {
+                            best = Some((d2, label));
+                        }
+                    }
+                }
+            }
+        }
+        object.push(best.map_or(prior.fallback, |(_, label)| label));
+        positions.push(p.to_array());
+    }
+    let kept = object.iter().filter(|o| **o).count();
+    ObjectMask {
+        key: pos_key,
+        object,
+        support: prior.support,
+        kept,
+        fallback: prior.fallback,
+        unsure: prior.unsure,
+        kf_key: Some(kf_key),
+        positions: Some(positions),
+    }
 }
 
 /// The mask for `points` from `cache`, segmenting (and caching) when the cached one was made for
-/// other surfels. A pass whose object the user set keeps every surfel (with its cut table as
-/// the support plane) and is never segmented.
+/// other surfels. A captured pass whose `kf_key` matches reuses or transfers its saved labels across
+/// tiny rebuild differences instead of segmenting again. A pass whose object the user set keeps
+/// every surfel (with its cut table as the support plane) and is never segmented.
 pub fn mask_for(cache: &MaskCache, points: &[Oriented]) -> Arc<ObjectMask> {
     let table = cache.table.as_ref();
-    let key = mask_key(points.iter().map(|p| p.0), table);
+    let pos_key = mask_key(points.iter().map(|p| p.0), table);
     if cache.object_set {
         let support = table.map(|t| Plane::through(t.plane.point, t.plane.normal));
-        return Arc::new(ObjectMask { key, object: vec![true; points.len()], support, kept: points.len(), fallback: false, unsure: None });
+        return Arc::new(ObjectMask { key: pos_key, object: vec![true; points.len()], support, kept: points.len(), fallback: false, unsure: None, kf_key: None, positions: None });
     }
-    if let Some(m) = cache.lock().ok().and_then(|c| c.clone()).filter(|m| m.key == key && m.object.len() == points.len()) {
-        return m;
+    let slot_kf_key = cache.expected_kf_key.lock().ok().and_then(|g| *g);
+    let existing = cache.lock().ok().and_then(|c| c.clone());
+    if let Some(m) = existing.as_ref().filter(|m| m.key == pos_key && m.object.len() == points.len()) {
+        return Arc::clone(m);
     }
-    let mask = Arc::new(segment(points, table));
+    if let (Some(kfk), Some(prior)) = (slot_kf_key, existing.as_ref()) {
+        if prior.kf_key == Some(kfk) {
+            let mask = if prior.object.len() == points.len() {
+                Arc::new(ObjectMask {
+                    key: pos_key,
+                    object: prior.object.clone(),
+                    support: prior.support,
+                    kept: prior.kept,
+                    fallback: prior.fallback,
+                    unsure: prior.unsure,
+                    kf_key: Some(kfk),
+                    positions: Some(points.iter().map(|(p, _)| p.to_array()).collect()),
+                })
+            } else if let Some(saved_pos) = prior.positions.as_ref().filter(|p| p.len() == prior.object.len()) {
+                Arc::new(transfer_by_nearest(points, prior, saved_pos, pos_key, kfk, cache.fusion_voxel_mm))
+            } else {
+                let mut seg = segment(points, table);
+                seg.kf_key = Some(kfk);
+                seg.positions = Some(points.iter().map(|(p, _)| p.to_array()).collect());
+                Arc::new(seg)
+            };
+            if let Ok(mut c) = cache.lock() {
+                *c = Some(Arc::clone(&mask));
+            }
+            return mask;
+        }
+    }
+    let mut computed = segment(points, table);
+    computed.kf_key = slot_kf_key;
+    computed.positions = slot_kf_key.map(|_| points.iter().map(|(p, _)| p.to_array()).collect());
+    let mask = Arc::new(computed);
     if let Ok(mut c) = cache.lock() {
         *c = Some(Arc::clone(&mask));
     }
@@ -338,6 +568,21 @@ pub fn mask_for(cache: &MaskCache, points: &[Oriented]) -> Arc<ObjectMask> {
 /// The last isolation computed for a pass, without waiting or computing (for the interface).
 pub fn cached(cache: &MaskCache) -> Option<Arc<ObjectMask>> {
     cache.try_lock().ok().and_then(|c| c.clone())
+}
+
+/// [`cached`], only when the stored mask matches the slot's registered pass identity / surface
+/// key (so a stale mask saved on disk never shows in the Object row).
+pub fn cached_matching(cache: &MaskCache) -> Option<Arc<ObjectMask>> {
+    let m = cached(cache)?;
+    let expected_kf = cache.expected_kf_key.try_lock().ok().and_then(|k| *k);
+    let expected_pos = cache.expected_pos_key.try_lock().ok().and_then(|k| *k);
+    let ok = match (expected_kf, expected_pos) {
+        (Some(kf), Some(pk)) => m.kf_key == Some(kf) || (m.kf_key.is_none() && m.key == pk),
+        (Some(kf), None) => m.kf_key == Some(kf),
+        (None, Some(pk)) => m.key == pk,
+        (None, None) => true,
+    };
+    ok.then_some(m)
 }
 
 /// A pass as alignment sees it: its object only, with its table, unless `whole_scene`.
@@ -565,9 +810,20 @@ mod tests {
         let object: Vec<bool> = (0..37).map(|i| i % 4 != 0).collect();
         let kept = object.iter().filter(|o| **o).count();
         for unsure in [None, Some(Unsure::PlateEdge), Some(Unsure::OnlyThePlane), Some(Unsure::CloseCall), Some(Unsure::LyingFlat)] {
-            let mask = ObjectMask { key: 99, object: object.clone(), support: Some(Plane::through(Vec3::ZERO, Vec3::Z)), kept, fallback: false, unsure };
+            let mask = ObjectMask { key: 99, object: object.clone(), support: Some(Plane::through(Vec3::ZERO, Vec3::Z)), kept, fallback: false, unsure, kf_key: None, positions: None };
             assert_eq!(ObjectMask::from_bytes(&mask.to_bytes()), Some(mask));
         }
+        let with_kf = ObjectMask {
+            key: 77,
+            object: object.clone(),
+            support: Some(Plane::through(Vec3::ZERO, Vec3::Z)),
+            kept,
+            fallback: false,
+            unsure: Some(Unsure::CloseCall),
+            kf_key: Some(0x1234_5678),
+            positions: Some((0..37).map(|i| [i as f32 * 0.5, 1.0, 2.0]).collect()),
+        };
+        assert_eq!(ObjectMask::from_bytes(&with_kf.to_bytes()), Some(with_kf));
         // Version 1 (before the unsure state; made by the isolation that cut clean plates).
         let mut old = ObjectMask::everything(5, 20).to_bytes();
         old[4..8].copy_from_slice(&1u32.to_le_bytes());
@@ -575,6 +831,30 @@ mod tests {
         // Version 2 (the first clean-iso build: a bare table flagged, a doubtful plane cut).
         old[4..8].copy_from_slice(&2u32.to_le_bytes());
         assert_eq!(ObjectMask::from_bytes(&old), None);
+    }
+
+    #[test]
+    fn captured_pass_reuses_and_transfers_labels_on_keyframe_identity_without_resegmenting() {
+        let points = scene();
+        let kf_key = keyframe_identity([(0, false, scancraft_core::Transform::default())], None);
+        let cache = cache_with_keys(None, None, false, Some(kf_key), None);
+        let first = mask_for(&cache, &points);
+        assert_eq!(first.kf_key, Some(kf_key));
+        // Reloaded with identical kf_key + a minor surfel removal and shifted position within one fusion voxel.
+        let reloaded = ObjectMask::from_bytes(&first.to_bytes()).unwrap();
+        let cache2 = cache_with_keys(Some(Arc::new(reloaded)), None, false, Some(kf_key), None);
+        assert!(cached_matching(&cache2).is_some());
+        let mut slightly_different: Vec<Oriented> = points.iter().map(|&(p, n)| (p + Vec3::new(0.1, 0.0, 0.0), n)).collect();
+        slightly_different.pop();
+        let transferred = mask_for(&cache2, &slightly_different);
+        assert_eq!(transferred.object.len(), slightly_different.len());
+        assert_eq!(transferred.unsure, first.unsure);
+        assert_eq!(transferred.support, first.support);
+        assert_eq!(transferred.object[..50], first.object[..50]);
+
+        // Mismatched kf_key is rejected by cached_matching (Object row must not show stale labels).
+        set_pass_keys(&cache2, Some(kf_key ^ 1), None);
+        assert!(cached_matching(&cache2).is_none());
     }
 
     #[test]

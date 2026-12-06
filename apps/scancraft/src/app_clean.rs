@@ -289,7 +289,7 @@ impl ScanCraftApp {
             .iter()
             .filter(|p| p.layer.visible && p.layer.len() > 0 && !p.meta.object_set)
             .filter_map(|p| {
-                let m = isolation::cached(&p.mask)?;
+                let m = isolation::cached_matching(&p.mask)?;
                 (!m.fallback).then_some(()).and(m.unsure).map(|u| (p.id, p.name.clone(), u))
             })
             .collect()

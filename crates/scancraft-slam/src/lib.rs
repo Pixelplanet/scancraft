@@ -85,8 +85,12 @@ pub struct Keyframe {
     imu: Option<Quat>,
     centroid: Vec3,
     points: Vec<PackedPoint>,
+    /// Coarser registration sample at capture time (sensor frame), so rebuild matches live tracking.
+    registration: Vec<PackedPoint>,
     /// Free space this frame observed, so a rebuild carves exactly as live fusion did.
     view: Option<FreeSpaceView>,
+    /// Coarse-cell width (`SurfaceFilter::coarse_voxels`) active when this keyframe was captured.
+    coarse_voxels: Option<i32>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -153,6 +157,9 @@ impl Keyframe {
             imu: self.imu,
             centroid: self.centroid,
             points: self.points.iter().map(|p| (p.p, p.n)).collect(),
+            view: self.view.clone(),
+            registration: self.registration.iter().map(|p| (p.p, p.n)).collect(),
+            coarse_voxels: self.coarse_voxels,
         }
     }
 
@@ -168,8 +175,9 @@ impl Keyframe {
             imu: d.imu,
             centroid: d.centroid,
             points: d.points.into_iter().map(|(p, n)| PackedPoint { p, n }).collect(),
-            // Free-space views are not persisted; reloaded keyframes don't carve.
-            view: None,
+            registration: d.registration.into_iter().map(|(p, n)| PackedPoint { p, n }).collect(),
+            view: d.view,
+            coarse_voxels: d.coarse_voxels,
         }
     }
 }
@@ -187,6 +195,9 @@ pub struct KeyframeData {
     pub imu: Option<Quat>,
     pub centroid: Vec3,
     pub points: Vec<([f32; 3], [i8; 3])>,
+    pub view: Option<FreeSpaceView>,
+    pub registration: Vec<([f32; 3], [i8; 3])>,
+    pub coarse_voxels: Option<i32>,
 }
 
 /// A stored view of an existing model a new pass can start from (see [`Tracker::seed_model`]):
@@ -390,7 +401,10 @@ impl Tracker {
 
     /// A tracker holding saved keyframes (e.g. a pass loaded from a project), with its model
     /// rebuilt from the kept ones. Capture can continue from the last kept keyframe.
-    pub fn from_keyframes(config: TrackerConfig, keyframes: Vec<Keyframe>) -> Self {
+    pub fn from_keyframes(mut config: TrackerConfig, keyframes: Vec<Keyframe>) -> Self {
+        if let Some(c) = keyframes.iter().filter_map(|k| k.coarse_voxels).max() {
+            config.noise.surface.coarse_voxels = config.noise.surface.coarse_voxels.max(c);
+        }
         let mut t = Self::with_config(config);
         t.next_keyframe_id = keyframes.iter().map(|k| k.id + 1).max().unwrap_or(0);
         t.keyframes = keyframes;
@@ -481,11 +495,15 @@ impl Tracker {
             .iter()
             .filter(|k| !k.discarded)
             .map(|kf| {
-                let sample: Vec<(Vec3, Vec3)> = VoxelMap::from_points(self.config.registration_voxel_mm, kf.oriented())
-                    .surfels()
-                    .iter()
-                    .map(|s| (s.position, s.normal))
-                    .collect();
+                let sample: Vec<(Vec3, Vec3)> = if kf.registration.is_empty() {
+                    VoxelMap::from_points(self.config.registration_voxel_mm, kf.oriented())
+                        .surfels()
+                        .iter()
+                        .map(|s| (s.position, s.normal))
+                        .collect()
+                } else {
+                    kf.registration.iter().map(PackedPoint::unpack).collect()
+                };
                 let points: Vec<(Vec3, Vec3)> = kf.oriented().collect();
                 (sample, self.fuse_job(&kf.pose, &points, kf.view.clone()))
             })
@@ -807,7 +825,9 @@ impl Tracker {
             if !sample.is_empty() {
                 let mid = sample.len() / 2;
                 let median = *sample.select_nth_unstable(mid).1 as f32 * d.scale_mm;
-                self.fused.lock().set_point_spacing(median / k.fx.max(1e-3));
+                let mut fused = self.fused.lock();
+                fused.set_point_spacing(median / k.fx.max(1e-3));
+                self.config.noise.surface.coarse_voxels = fused.filter().coarse_voxels;
             }
         }
         self.current_pose = self.hint.map(|h| h.pose).unwrap_or_default();
@@ -1036,17 +1056,22 @@ impl Tracker {
         let pose = self.current_pose;
         let view = if self.config.noise.carve { depth.and_then(|d| FreeSpaceView::from_depth(d, self.config.noise.carve_block_px)) } else { None };
         let thinned = VoxelMap::from_points(self.config.fusion_voxel_mm, dense.iter().copied());
-        let points: Vec<(Vec3, Vec3)> = thinned.surfels().iter().map(|s| (s.position, s.normal)).collect();
+        // Quantise normals before both live fusion and storage so a rebuilt model gets the exact
+        // same inputs (confidence and borderline surface decisions cannot drift on reload).
+        let packed: Vec<PackedPoint> = thinned.surfels().iter().map(|s| PackedPoint::new(s.position, s.normal)).collect();
+        let points: Vec<(Vec3, Vec3)> = packed.iter().map(PackedPoint::unpack).collect();
+        let packed_reg: Vec<PackedPoint> = sample.iter().map(|&(p, n)| PackedPoint::new(p, n)).collect();
+        let reg_points: Vec<(Vec3, Vec3)> = packed_reg.iter().map(PackedPoint::unpack).collect();
         // Tracking needs the registration model now; the fine surface is merged in the background.
         // The new-point count is estimated from the coarse model (new registration voxels scaled
         // to the fusion pitch) so it is known immediately.
-        let new_coarse = self.registration_model_add(&pose, sample, view.as_ref());
+        let new_coarse = self.registration_model_add(&pose, &reg_points, view.as_ref());
         let ratio = self.config.registration_voxel_mm / self.config.fusion_voxel_mm.max(1e-3);
         let new_points = (new_coarse as f32 * ratio * ratio) as usize;
         self.fused.submit(self.fuse_job(&pose, &points, view.clone()));
         let id = self.next_keyframe_id;
         self.next_keyframe_id += 1;
-        let centroid = sample.iter().map(|(p, _)| *p).sum::<Vec3>() / sample.len().max(1) as f32;
+        let centroid = reg_points.iter().map(|(p, _)| *p).sum::<Vec3>() / reg_points.len().max(1) as f32;
         self.keyframes.push(Keyframe {
             id,
             pose,
@@ -1056,8 +1081,10 @@ impl Tracker {
             discarded: false,
             imu: self.latest_imu.map(|s| s.orientation.normalize()),
             centroid,
-            points: points.iter().map(|&(p, n)| PackedPoint::new(p, n)).collect(),
+            points: packed,
+            registration: packed_reg,
             view,
+            coarse_voxels: Some(self.config.noise.surface.coarse_voxels),
         });
         id
     }
@@ -1697,5 +1724,64 @@ mod tests {
         // Every pixel becomes a point (64 x 48 pixels, each in its own fusion voxel).
         assert_eq!(tracker.fused_points().len(), 64 * 48);
         assert_eq!(Tracker::new().config.noise, NoiseConfig::default());
+    }
+
+    #[test]
+    fn from_keyframes_matches_live_fused_points_and_registration_model_exactly() {
+        // 1. Depth capture with carving (fixed poses avoid flat-plane kiddo ties): live and
+        //    from_keyframes must carve and fuse identically.
+        let mut carved = Tracker::new();
+        let geometry = |d: &DepthMap| d.to_point_cloud_with(&BackProjection::filtered(150.0, 400.0));
+        let fixed = |tx: f32| PoseHint { pose: Transform::from_translation(Vec3::new(tx, 0.0, 0.0)), kind: HintKind::Fixed };
+        for (depth, tx) in [(carving_scene(0.0, true), 0.0), (carving_scene(5.0, false), 5.0)] {
+            carved.register_with(&geometry(&depth), Some(&depth), Some(fixed(tx)));
+        }
+        carved.flush();
+        let live_fused = carved.fused_points();
+        let live_reg: Vec<([f32; 3], [f32; 3])> = carved
+            .registration_model
+            .surfels()
+            .iter()
+            .map(|s| (s.position.to_array(), s.normal.to_array()))
+            .collect();
+
+        let data: Vec<KeyframeData> = carved.keyframes().iter().map(Keyframe::to_data).collect();
+        let restored = Tracker::from_keyframes(TrackerConfig::default(), data.into_iter().map(Keyframe::from_data).collect());
+        let rebuilt_fused = restored.fused_points();
+        let rebuilt_reg: Vec<([f32; 3], [f32; 3])> = restored
+            .registration_model
+            .surfels()
+            .iter()
+            .map(|s| (s.position.to_array(), s.normal.to_array()))
+            .collect();
+
+        assert_eq!(rebuilt_fused.len(), live_fused.len());
+        for (a, b) in rebuilt_fused.iter().zip(&live_fused) {
+            assert_eq!(a.position.map(f32::to_bits), b.position.map(f32::to_bits));
+            assert_eq!(a.normal.map(f32::to_bits), b.normal.map(f32::to_bits));
+            assert_eq!(a.confidence.to_bits(), b.confidence.to_bits());
+        }
+        assert_eq!(rebuilt_reg.len(), live_reg.len());
+        for (a, b) in rebuilt_reg.iter().zip(&live_reg) {
+            assert_eq!(a.0.map(f32::to_bits), b.0.map(f32::to_bits));
+            assert_eq!(a.1.map(f32::to_bits), b.1.map(f32::to_bits));
+        }
+
+        // 2. Normal ICP capture: continuing from `from_keyframes` matches live registration.
+        let s = scene();
+        let mut tracker = Tracker::new();
+        for k in 0..8 {
+            tracker.register_frame(&observe(&s, &pose_at(k * 2), k as u32 + 1));
+        }
+        tracker.flush();
+        let live_pts = tracker.fused_points();
+        let kdata: Vec<KeyframeData> = tracker.keyframes().iter().map(Keyframe::to_data).collect();
+        let mut resumed = Tracker::from_keyframes(TrackerConfig::default(), kdata.into_iter().map(Keyframe::from_data).collect());
+        assert_eq!(resumed.fused_points().len(), live_pts.len());
+        let next = observe(&s, &pose_at(16), 99);
+        let p_live = tracker.register_frame(&next).current_pose;
+        let p_resumed = resumed.register_frame(&next).current_pose;
+        assert!((p_live.translation - p_resumed.translation).length() < 1e-3, "{p_live:?} vs {p_resumed:?}");
+        assert!(p_live.rotation.angle_between(p_resumed.rotation) < 1e-4);
     }
 }

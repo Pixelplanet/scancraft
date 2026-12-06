@@ -159,9 +159,11 @@ started.
    §2.5, §2.9 item 4.
 7. **Capture records:** the live AI mask is not recorded (replay of such a session differs),
    parameters per processing step, replay of a pass in the window. §4.2, §3.4.
-8. **UI residues** (§3.5): amber dot on a fresh pass, Camera Inset with no scanner, composed pairs
-   in Align All not named, History "0.0 MB held", bundle tab names, reopened project tinted red
-   (not re-checked).
+8. **UI residues** (§3.5): fixed and Windows-verified on `agent/ui-residues`
+   ([ui-round-4](reports/2026-12-03-ui-round-4.md),
+   [ui-residues-flaky](reports/2026-12-06-ui-residues-flaky.md)); only the `220 pt` single-tab width
+   cap (`ui_shell.rs:130`) waits for a user decision on whether to expand when the tab strip has
+   room.
 9. **Project files:** lazy bundle extraction, Settings window, Take Over when saving, Explorer
    thumbnail, real double-click test of the file association. §4.1.
 10. **Mesher memory** grows with points × up to 216 corners (accepted by the user for now). §1.5.

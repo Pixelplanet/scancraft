@@ -64,6 +64,8 @@ pub const MOVED_STUB_FORMAT: u32 = 2;
 const MOVED_TO_KEY: &str = "moved_to";
 const KEYFRAMES_MAGIC: &[u8; 4] = b"SCKF";
 const KEYFRAMES_VERSION: u32 = 1;
+const VIEWS_MAGIC: &[u8; 4] = b"SCVW";
+const VIEWS_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProjectFile {
@@ -217,6 +219,29 @@ pub struct KeyframeRecord {
 /// Keyframes of each pass, by pass id.
 pub type PassKeyframes = Vec<(u32, Vec<KeyframeRecord>)>;
 
+/// A keyframe's quantised free-space view stored in `pass-<id>/views.bin`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FreeSpaceViewRecord {
+    pub width: u32,
+    pub height: u32,
+    pub fx: f32,
+    pub fy: f32,
+    pub cx: f32,
+    pub cy: f32,
+    pub scale_mm: f32,
+    pub near_u16: Vec<u16>,
+}
+
+/// Optional per-keyframe rebuild data (`pass-<id>/views.bin`): free-space view + coarser
+/// registration sample stored with each keyframe so a reopened pass carves and registers identically.
+#[derive(Debug, Clone, PartialEq)]
+pub struct KeyframeViewRecord {
+    pub keyframe_id: u64,
+    pub view: Option<FreeSpaceViewRecord>,
+    pub registration: Vec<([f32; 3], [i8; 3])>,
+    pub coarse_voxels: Option<i32>,
+}
+
 pub fn pass_dir(id: u32) -> String {
     format!("pass-{id}")
 }
@@ -224,6 +249,11 @@ pub fn pass_dir(id: u32) -> String {
 /// The keyframe file of a pass, relative to the project folder.
 pub fn keyframes_path(id: u32) -> String {
     format!("{}/keyframes.bin", pass_dir(id))
+}
+
+/// Optional free-space view and registration sample file of a pass, relative to the project folder.
+pub fn views_path(id: u32) -> String {
+    format!("{}/views.bin", pass_dir(id))
 }
 
 /// A pass's marker map file, relative to the project folder. Optional: a pass without markers has
@@ -418,6 +448,105 @@ pub fn empty_keyframes() -> Vec<u8> {
     let mut out = Vec::new();
     write_keyframes_to(&mut out, &[]).expect("writing to a Vec cannot fail");
     out
+}
+
+/// Writes optional per-keyframe free-space views and registration samples (`pass-<id>/views.bin`).
+pub fn write_keyframe_views(path: &Path, views: &[KeyframeViewRecord]) -> Result<(), IoError> {
+    fsutil::atomic_write_with(path, |w| write_keyframe_views_to(w, views))
+}
+
+fn write_keyframe_views_to(w: &mut impl Write, views: &[KeyframeViewRecord]) -> Result<(), IoError> {
+    w.write_all(VIEWS_MAGIC)?;
+    w.write_u32::<LittleEndian>(VIEWS_VERSION)?;
+    w.write_u64::<LittleEndian>(views.len() as u64)?;
+    for entry in views {
+        w.write_u64::<LittleEndian>(entry.keyframe_id)?;
+        match &entry.view {
+            Some(v) => {
+                let cells = (v.width as usize).checked_mul(v.height as usize).ok_or_else(|| IoError::Parse("view dimensions overflow".into()))?;
+                if v.near_u16.len() != cells {
+                    return Err(IoError::Parse(format!("keyframe {}: free-space view length {} != {}x{}", entry.keyframe_id, v.near_u16.len(), v.width, v.height)));
+                }
+                w.write_u8(1)?;
+                w.write_u32::<LittleEndian>(v.width)?;
+                w.write_u32::<LittleEndian>(v.height)?;
+                for f in [v.fx, v.fy, v.cx, v.cy, v.scale_mm] {
+                    w.write_f32::<LittleEndian>(f)?;
+                }
+                for &raw in &v.near_u16 {
+                    w.write_u16::<LittleEndian>(raw)?;
+                }
+            }
+            None => w.write_u8(0)?,
+        }
+        w.write_u64::<LittleEndian>(entry.registration.len() as u64)?;
+        for (p, n) in &entry.registration {
+            for f in p {
+                w.write_f32::<LittleEndian>(*f)?;
+            }
+            for b in n {
+                w.write_i8(*b)?;
+            }
+        }
+        w.write_i32::<LittleEndian>(entry.coarse_voxels.unwrap_or(0))?;
+    }
+    Ok(())
+}
+
+/// Reads optional per-keyframe free-space views and registration samples (`pass-<id>/views.bin`).
+pub fn read_keyframe_views(path: &Path) -> Result<Vec<KeyframeViewRecord>, IoError> {
+    let mut r = BufReader::new(File::open(path)?);
+    let mut magic = [0u8; 4];
+    r.read_exact(&mut magic)?;
+    if &magic != VIEWS_MAGIC {
+        return Err(IoError::Parse(format!("{} is not a keyframe views file", path.display())));
+    }
+    let version = r.read_u32::<LittleEndian>()?;
+    if version != VIEWS_VERSION {
+        return Err(IoError::Parse(format!("unsupported keyframe views version {version}")));
+    }
+    let count = r.read_u64::<LittleEndian>()?;
+    if count > 1_000_000 {
+        return Err(IoError::Parse(format!("implausible view record count {count}")));
+    }
+    let mut out = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        let keyframe_id = r.read_u64::<LittleEndian>()?;
+        let has_view = r.read_u8()?;
+        let view = match has_view {
+            0 => None,
+            1 => {
+                let width = r.read_u32::<LittleEndian>()?;
+                let height = r.read_u32::<LittleEndian>()?;
+                let cells = (width as usize).checked_mul(height as usize).filter(|&c| c <= 16_000_000).ok_or_else(|| IoError::Parse("implausible free-space view dimensions".into()))?;
+                let fx = r.read_f32::<LittleEndian>()?;
+                let fy = r.read_f32::<LittleEndian>()?;
+                let cx = r.read_f32::<LittleEndian>()?;
+                let cy = r.read_f32::<LittleEndian>()?;
+                let scale_mm = r.read_f32::<LittleEndian>()?;
+                let mut near_u16 = Vec::with_capacity(cells);
+                for _ in 0..cells {
+                    near_u16.push(r.read_u16::<LittleEndian>()?);
+                }
+                Some(FreeSpaceViewRecord { width, height, fx, fy, cx, cy, scale_mm, near_u16 })
+            }
+            other => return Err(IoError::Parse(format!("invalid free-space view flag {other}"))),
+        };
+        let reg_n = r.read_u64::<LittleEndian>()?;
+        if reg_n > 16_000_000 {
+            return Err(IoError::Parse(format!("implausible registration sample size {reg_n}")));
+        }
+        let mut registration = Vec::with_capacity(reg_n as usize);
+        for _ in 0..reg_n {
+            let p = [r.read_f32::<LittleEndian>()?, r.read_f32::<LittleEndian>()?, r.read_f32::<LittleEndian>()?];
+            let n = [r.read_i8()?, r.read_i8()?, r.read_i8()?];
+            registration.push((p, n));
+        }
+        let cv = r.read_i32::<LittleEndian>()?;
+        let coarse_voxels = (cv > 0).then_some(cv);
+        out.push(KeyframeViewRecord { keyframe_id, view, registration, coarse_voxels });
+    }
+    Ok(out)
 }
 
 /// Where a project's description lives ([`locate`]).
@@ -947,6 +1076,33 @@ mod tests {
         let path = std::env::temp_dir().join(format!("scancraft-not-keyframes-{}.bin", std::process::id()));
         fs::write(&path, b"PLY\n....").unwrap();
         assert!(read_keyframes(&path).is_err());
+        assert!(read_keyframe_views(&path).is_err());
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn keyframe_views_round_trip() {
+        let path = std::env::temp_dir().join(format!("scancraft-views-{}.bin", std::process::id()));
+        let records = vec![
+            KeyframeViewRecord {
+                keyframe_id: 4,
+                view: Some(FreeSpaceViewRecord {
+                    width: 4,
+                    height: 3,
+                    fx: 20.0,
+                    fy: 20.0,
+                    cx: 1.5,
+                    cy: 1.0,
+                    scale_mm: 0.1,
+                    near_u16: (0..12).map(|i| if i == 5 { 3000 } else { 0 }).collect(),
+                }),
+                registration: vec![([1.0, 2.0, 3.0], [0, 0, 127])],
+                coarse_voxels: Some(5),
+            },
+            KeyframeViewRecord { keyframe_id: 7, view: None, registration: Vec::new(), coarse_voxels: None },
+        ];
+        write_keyframe_views(&path, &records).unwrap();
+        assert_eq!(read_keyframe_views(&path).unwrap(), records);
         let _ = fs::remove_file(path);
     }
 
