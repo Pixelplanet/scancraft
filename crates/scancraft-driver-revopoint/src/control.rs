@@ -171,7 +171,11 @@ pub const PACED_MESSAGES: [&str; 4] = ["0x910", "0x911", "0xb08", "0x903"];
 /// Frames a paced write waits for after the previous one.
 pub const PACE_FRAMES: u64 = 6;
 
-/// How long a paced write waits for those frames before it is sent anyway (with a warning).
+/// How long a paced write waits for those frames before it is sent anyway. During a mode setup
+/// the scanner sends no frames, so this is the gap between the setup's timing / exposure writes
+/// there: 8 of 8 `mode_check` runs of Cross Lines + Marker over USB stayed healthy with it, against
+/// four wedges in about 15 laser runs without (2026-12-06, capture note §10). It adds ~15 s to a
+/// laser start over USB; a shorter gap is untested.
 pub const PACE_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
@@ -216,8 +220,10 @@ impl Control {
         let start = std::time::Instant::now();
         while frames.load(std::sync::atomic::Ordering::SeqCst) < last + PACE_FRAMES {
             if start.elapsed() > PACE_TIMEOUT {
-                log::warn!(
-                    "rk_preisp {args}: only {} of {PACE_FRAMES} frames since the last timing / exposure write after {} s; sending it anyway",
+                // The normal case during a mode setup: the scanner sends no frames until its
+                // setup is done (8 of 8 healthy `mode_check` runs with this gap, 2026-12-06).
+                log::info!(
+                    "rk_preisp {args}: {} of {PACE_FRAMES} frames since the last timing / exposure write after {} s; sending it",
                     frames.load(std::sync::atomic::Ordering::SeqCst).saturating_sub(last),
                     PACE_TIMEOUT.as_secs()
                 );
