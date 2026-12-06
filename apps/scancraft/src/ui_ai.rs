@@ -2,11 +2,14 @@
 
 use eframe::egui::{self, Align, Layout, Margin, Rect, Sense, pos2, vec2};
 use scancraft_segment::manifest::{DIRECTML_VERSION_PIN, ORT_VERSION_PIN, SAM21_TINY_HF_REPO};
-use scancraft_segment::PostprocessConfig;
+use scancraft_segment::{ModelVariant, PostprocessConfig};
 use scancraft_ui::kit::{self, Button, Surface};
 use scancraft_ui::Tokens;
 
-use crate::ai_pack::{DOWNLOAD_SENTENCE, ESTIMATED_MODELS_MB, ESTIMATED_RUNTIME_MB, PURPOSE_SENTENCE};
+use crate::ai_pack::{
+    DOWNLOAD_SENTENCE, ESTIMATED_MODELS_MB, ESTIMATED_RUNTIME_MB, LIVE_512_ESTIMATED_MB,
+    LIVE_512_PACK_FILENAME, PURPOSE_SENTENCE,
+};
 use crate::ai_segment::ImagePick;
 use crate::app::{Capture, ScanCraftApp};
 use crate::file_picker::PickPurpose;
@@ -22,9 +25,12 @@ pub fn ai_pack_modal(app: &mut ScanCraftApp, ctx: &egui::Context) {
     let busy = app.busy.is_some();
     let mut close = false;
     let mut action_download = false;
+    let mut action_download_512 = false;
     let mut action_install_folder = false;
     let mut action_remove = false;
     let mut action_refresh = false;
+    let mut action_rebenchmark = false;
+    let mut selected_override: Option<Option<ModelVariant>> = None;
 
     egui::Area::new(egui::Id::new("ai-pack-backdrop"))
         .fixed_pos(pos2(0.0, 0.0))
@@ -75,6 +81,37 @@ pub fn ai_pack_modal(app: &mut ScanCraftApp, ctx: &egui::Context) {
                     });
                     kit::row(ui, "Backend", |ui| kit::value_text(ui, &status.provider_summary, !status.ready));
                     kit::row(ui, "Live tracking", |ui| kit::value_text(ui, &status.live_variant_summary, !status.live_models_ready));
+                    if status.ready {
+                        kit::row(ui, "Live model", |ui| {
+                            let selected_label = match status.live_variant_override {
+                                Some(v) => v.display_name().to_string(),
+                                None => match status.active_live_variant {
+                                    Some(v) => format!("Auto ({})", v.display_name()),
+                                    None => "Auto (fastest)".to_string(),
+                                },
+                            };
+                            ui.add_enabled_ui(!busy, |ui| {
+                                egui::ComboBox::from_id_salt("ai_live_variant_override")
+                                    .selected_text(selected_label)
+                                    .show_ui(ui, |ui| {
+                                        if ui.selectable_label(status.live_variant_override.is_none(), "Auto (fastest)").clicked() {
+                                            selected_override = Some(None);
+                                        }
+                                        for &v in &status.installed_live_variants {
+                                            if ui.selectable_label(status.live_variant_override == Some(v), v.display_name()).clicked() {
+                                                selected_override = Some(Some(v));
+                                            }
+                                        }
+                                        if status.models_ready {
+                                            let v = ModelVariant::Sam21Tiny1024Fp32;
+                                            if ui.selectable_label(status.live_variant_override == Some(v), v.display_name()).clicked() {
+                                                selected_override = Some(Some(v));
+                                            }
+                                        }
+                                    });
+                            });
+                        });
+                    }
                     kit::row(ui, "Models", |ui| {
                         kit::value_text(
                             ui,
@@ -106,29 +143,58 @@ pub fn ai_pack_modal(app: &mut ScanCraftApp, ctx: &egui::Context) {
                 );
                 ui.add_space(t.space_4);
                 kit::frame(Surface::Panel).inner_margin(Margin::same(t.space_8 as i8)).show(ui, |ui| {
-                    kit::note(ui, &format!("• SAM 2.1 Hiera-Tiny ONNX ({SAM21_TINY_HF_REPO}): Apache-2.0 licence. Never uses Revo Scan's proprietary encrypted models."));
+                    kit::note(ui, &format!("• SAM 2.1 Hiera-Tiny ONNX ({SAM21_TINY_HF_REPO} & 512 px export from facebook/sam2.1-hiera-tiny): Apache-2.0 licence. Never uses Revo Scan's proprietary encrypted models."));
                     kit::note(ui, &format!("• ONNX Runtime {ORT_VERSION_PIN} (Microsoft.ML.OnnxRuntime.DirectML): MIT licence + ThirdPartyNotices."));
                     kit::note(ui, &format!("• DirectML {DIRECTML_VERSION_PIN} (Microsoft.AI.DirectML): Microsoft Software License — Windows/Xbox only, app-bundled only, includes Microsoft diagnostic/error telemetry notice."));
                 });
 
                 ui.add_space(t.space_12);
                 ui.horizontal(|ui| {
-                    let can_dl = !busy && !status.ready;
-                    if kit::button(
-                        ui,
-                        if busy { "Working…" } else if status.ready { "Installed" } else { "Download AI Models (~380 MB)" },
-                        Button::Primary,
-                        can_dl,
-                    )
-                    .clicked()
-                    {
-                        action_download = true;
+                    if !status.ready {
+                        if kit::button(
+                            ui,
+                            if busy { "Working…" } else { "Download AI Models (~380 MB)" },
+                            Button::Primary,
+                            !busy,
+                        )
+                        .clicked()
+                        {
+                            action_download = true;
+                        }
+                    } else if !status.live_models_ready {
+                        let dl_label = format!("Download 512 px Live Pack (~{LIVE_512_ESTIMATED_MB:.0} MB)");
+                        let resp = kit::button(
+                            ui,
+                            if busy { "Working…" } else { &dl_label },
+                            Button::Primary,
+                            !busy && status.live_download_available,
+                        );
+                        let resp = if status.live_download_available {
+                            resp
+                        } else {
+                            resp.on_disabled_hover_text(format!(
+                                "Archive {LIVE_512_PACK_FILENAME} is ready; configure its host URL or install via \"From folder…\""
+                            ))
+                        };
+                        if resp.clicked() {
+                            action_download_512 = true;
+                        }
+                    } else {
+                        kit::button(ui, "Installed", Button::Normal, false);
                     }
                     if kit::button(ui, "From folder…", Button::Normal, !busy)
                         .on_hover_text("Copy and SHA-256-verify pre-downloaded model/runtime files from a local folder")
                         .clicked()
                     {
                         action_install_folder = true;
+                    }
+                    if status.ready {
+                        if kit::button(ui, "Re-run Benchmark", Button::Normal, !busy)
+                            .on_hover_text("Re-run the DirectML self-test and speed benchmark across installed live variants")
+                            .clicked()
+                        {
+                            action_rebenchmark = true;
+                        }
                     }
                     if status.models_dir.exists() || status.runtime_dir.exists() {
                         if kit::button(ui, "Remove", Button::Danger, !busy).clicked() {
@@ -155,6 +221,15 @@ pub fn ai_pack_modal(app: &mut ScanCraftApp, ctx: &egui::Context) {
     }
     if action_download {
         app.download_ai_pack();
+    }
+    if action_download_512 {
+        app.download_live_512_pack();
+    }
+    if action_rebenchmark {
+        app.rebenchmark_live_ai();
+    }
+    if let Some(choice) = selected_override {
+        app.set_live_ai_variant(choice);
     }
     if action_remove {
         app.remove_ai_pack();
@@ -381,12 +456,21 @@ pub fn scan_live_ai_controls(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
             return;
         }
         let hud = app.live_ai.hud();
+        let warming = app.ai_engine.is_live_warming_up();
         if !has_rgb {
             let why = if app.connection.is_none() { "No scanner with a colour camera is connected" } else { "This scanner has no colour camera" };
             kit::status_line(ui, &format!("{why}, so nothing is captured. Untick the box to capture everything."), t.warning);
+        } else if warming && !app.live_stream_running() {
+            kit::status_line(ui, "Warming up AI mask…", t.agent_busy);
         } else if app.live_stream_running() {
             match hud.phase.message() {
-                Some(m) => kit::status_line(ui, &m, t.warning),
+                Some(m) => {
+                    if warming && matches!(hud.phase, crate::live_ai::LivePhase::Locking | crate::live_ai::LivePhase::NeedsClick) {
+                        kit::status_line(ui, "Warming up AI mask…", t.agent_busy);
+                    } else {
+                        kit::status_line(ui, &m, t.warning);
+                    }
+                }
                 None => kit::status_line(ui, "Locked · capturing the object only", t.agent_ok),
             };
         } else {

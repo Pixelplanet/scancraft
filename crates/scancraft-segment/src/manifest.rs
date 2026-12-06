@@ -1,10 +1,15 @@
 //! Pinned file manifests and SHA-256 verification for SAM 2.1 ONNX models and ONNX Runtime.
 
 use crate::{Result, SegmentError};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::UNIX_EPOCH;
 
 /// Pinned Hugging Face commit for `jax-image-tools/sam21-tiny-video-onnx` (Apache-2.0).
 pub const SAM21_TINY_HF_REPO: &str = "jax-image-tools/sam21-tiny-video-onnx";
@@ -270,10 +275,137 @@ pub fn sha256_file(path: &Path) -> Result<String> {
     Ok(hex)
 }
 
-/// Verifies `path` exists and matches `expected_hex` (case-insensitive).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct CachedDigest {
+    len: u64,
+    mtime_secs: u64,
+    mtime_nanos: u32,
+    sha256: String,
+}
+
+#[derive(Default)]
+struct HashCacheState {
+    disk_path: Option<PathBuf>,
+    entries: HashMap<String, CachedDigest>,
+}
+
+static HASH_CACHE: OnceLock<Mutex<HashCacheState>> = OnceLock::new();
+static HASH_COMPUTES: AtomicU64 = AtomicU64::new(0);
+
+fn hash_cache() -> &'static Mutex<HashCacheState> {
+    HASH_CACHE.get_or_init(|| Mutex::new(HashCacheState::default()))
+}
+
+fn cache_key(path: &Path) -> String {
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let s = abs.to_string_lossy().replace('\\', "/");
+    if cfg!(windows) {
+        s.to_ascii_lowercase()
+    } else {
+        s
+    }
+}
+
+fn file_stamp(path: &Path) -> Result<(u64, u64, u32)> {
+    let meta = match std::fs::metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(SegmentError::MissingFile(path.to_path_buf()));
+        }
+        Err(source) => {
+            return Err(SegmentError::Io { path: path.to_path_buf(), source });
+        }
+    };
+    let dur = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .unwrap_or_default();
+    Ok((meta.len(), dur.as_secs(), dur.subsec_nanos()))
+}
+
+fn load_hash_cache_entries(path: &Path) -> HashMap<String, CachedDigest> {
+    std::fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<HashMap<String, CachedDigest>>(&bytes).ok())
+        .unwrap_or_default()
+}
+
+fn save_hash_cache_entries(path: &Path, entries: &HashMap<String, CachedDigest>) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(bytes) = serde_json::to_vec(entries) {
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, bytes).is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        }
+    }
+}
+
+/// Enables disk persistence for the SHA-256 `(len, mtime)` verification cache at `path`.
+pub fn configure_hash_cache(path: PathBuf) {
+    let mut guard = hash_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if guard.disk_path.as_ref() == Some(&path) {
+        return;
+    }
+    let loaded = load_hash_cache_entries(&path);
+    for (k, v) in loaded {
+        guard.entries.entry(k).or_insert(v);
+    }
+    guard.disk_path = Some(path);
+}
+
+/// Clears all entries in the in-memory (and configured disk) SHA-256 cache.
+pub fn clear_hash_cache() {
+    let mut guard = hash_cache().lock().unwrap_or_else(|e| e.into_inner());
+    guard.entries.clear();
+    if let Some(path) = &guard.disk_path {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Total full-file SHA-256 computations performed by [`verify_sha256`] in this process.
+pub fn verify_hash_compute_count() -> u64 {
+    HASH_COMPUTES.load(Ordering::Relaxed)
+}
+
+/// Verifies `path` exists and matches `expected_hex` (case-insensitive), using the `(len, mtime)`
+/// digest cache when valid.
 pub fn verify_sha256(path: &Path, expected_hex: &str) -> Result<()> {
     let expected = expected_hex.trim().to_ascii_lowercase();
+    let (len, mtime_secs, mtime_nanos) = file_stamp(path)?;
+    let key = cache_key(path);
+    {
+        let guard = hash_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = guard.entries.get(&key) {
+            if hit.len == len
+                && hit.mtime_secs == mtime_secs
+                && hit.mtime_nanos == mtime_nanos
+                && hit.sha256 == expected
+            {
+                return Ok(());
+            }
+        }
+    }
+
+    HASH_COMPUTES.fetch_add(1, Ordering::Relaxed);
     let actual = sha256_file(path)?;
+    {
+        let mut guard = hash_cache().lock().unwrap_or_else(|e| e.into_inner());
+        guard.entries.insert(
+            key,
+            CachedDigest {
+                len,
+                mtime_secs,
+                mtime_nanos,
+                sha256: actual.clone(),
+            },
+        );
+        if let Some(disk) = &guard.disk_path {
+            save_hash_cache_entries(disk, &guard.entries);
+        }
+    }
     if actual != expected {
         return Err(SegmentError::HashMismatch { path: path.to_path_buf(), expected, actual });
     }
@@ -343,5 +475,45 @@ mod tests {
             ModelFiles::sam21_tiny_from_dir(Path::new("/models")),
             ModelFiles::for_variant(ModelVariant::Sam21Tiny1024Fp32, Path::new("/models"))
         );
+    }
+
+    #[test]
+    fn verify_sha256_uses_mtime_cache_and_persists_to_disk() {
+        let dir = std::env::temp_dir().join(format!("scancraft_hash_cache_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache_file = dir.join("hash-cache.json");
+        let file = dir.join("weights.bin");
+        std::fs::write(&file, b"initial-weights-bytes").unwrap();
+        let digest = sha256_file(&file).unwrap();
+
+        configure_hash_cache(cache_file.clone());
+        clear_hash_cache();
+
+        let before = verify_hash_compute_count();
+        verify_sha256(&file, &digest).unwrap();
+        assert_eq!(verify_hash_compute_count(), before + 1);
+
+        // Second call with unchanged metadata hits cache without re-hashing.
+        verify_sha256(&file, &digest).unwrap();
+        assert_eq!(verify_hash_compute_count(), before + 1);
+        assert!(cache_file.is_file());
+
+        // Reloading cache from disk into a fresh state also hits without re-hashing.
+        {
+            let mut guard = hash_cache().lock().unwrap();
+            guard.entries = load_hash_cache_entries(&cache_file);
+        }
+        verify_sha256(&file, &digest).unwrap();
+        assert_eq!(verify_hash_compute_count(), before + 1);
+
+        // Modifying length triggers re-hash and detects mismatch.
+        std::fs::write(&file, b"tampered-weights-bytes-longer").unwrap();
+        let err = verify_sha256(&file, &digest).unwrap_err();
+        assert!(matches!(err, SegmentError::HashMismatch { .. }), "{err:?}");
+        assert_eq!(verify_hash_compute_count(), before + 2);
+
+        clear_hash_cache();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -56,7 +56,7 @@ impl Sam2VideoSegmenter {
 
         match preference {
             ExecutionPreference::Cpu => {
-                let graphs = Sam2Graphs::load(runtime, models, ActiveProvider::Cpu)?;
+                let graphs = Sam2Graphs::load_preverified(runtime, models, ActiveProvider::Cpu)?;
                 Ok((Self::from_graphs(graphs, config), None))
             }
             ExecutionPreference::DirectMl { device_id } => {
@@ -67,14 +67,14 @@ impl Sam2VideoSegmenter {
                     .find(|a| a.device_id == id)
                     .map(|a| a.name.clone())
                     .unwrap_or_else(|| format!("DXGI adapter {id}"));
-                let graphs = Sam2Graphs::load(runtime, models, ActiveProvider::DirectMl { device_id: id, adapter_name })?;
+                let graphs = Sam2Graphs::load_preverified(runtime, models, ActiveProvider::DirectMl { device_id: id, adapter_name })?;
                 Ok((Self::from_graphs(graphs, config), None))
             }
             ExecutionPreference::Auto => {
                 let adapters = enumerate_dxgi_adapters();
                 let mut last_report = None;
                 if !adapters.is_empty() {
-                    let mut cpu_ref = Self::from_graphs(Sam2Graphs::load(runtime, models, ActiveProvider::Cpu)?, config.clone());
+                    let mut cpu_ref = Self::from_graphs(Sam2Graphs::load_preverified(runtime, models, ActiveProvider::Cpu)?, config.clone());
                     let cpu_clip = run_self_test_clip(&mut cpu_ref)?;
 
                     for adapter in adapters {
@@ -82,7 +82,7 @@ impl Sam2VideoSegmenter {
                             device_id: adapter.device_id,
                             adapter_name: adapter.name.clone(),
                         };
-                        match Sam2Graphs::load(runtime, models, provider.clone()) {
+                        match Sam2Graphs::load_preverified(runtime, models, provider.clone()) {
                             Ok(graphs) => {
                                 let mut cand = Self::from_graphs(graphs, config.clone());
                                 match run_self_test_clip(&mut cand) {
@@ -126,7 +126,7 @@ impl Sam2VideoSegmenter {
                     return Ok((cpu_ref, last_report));
                 }
 
-                let cpu = Self::from_graphs(Sam2Graphs::load(runtime, models, ActiveProvider::Cpu)?, config);
+                let cpu = Self::from_graphs(Sam2Graphs::load_preverified(runtime, models, ActiveProvider::Cpu)?, config);
                 Ok((cpu, None))
             }
         }

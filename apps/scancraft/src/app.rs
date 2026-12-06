@@ -1442,6 +1442,9 @@ impl ScanCraftApp {
             return;
         }
         self.preview_starting = true;
+        if self.settings.live_ai_segment && self.ai_status.ready && self.ai_status.models_dir.is_dir() && self.ai_status.runtime_dir.is_dir() {
+            self.ai_engine.warm_up_live();
+        }
         let device = conn.device.clone();
         let tx = self.dev_tx.clone();
         self.rt.spawn(async move {
@@ -3438,9 +3441,61 @@ impl ScanCraftApp {
         });
     }
 
+    pub fn download_live_512_pack(&mut self) {
+        if self.busy.is_some() {
+            return;
+        }
+        self.ai_engine.unload();
+        self.spawn_job("Downloading 512 px Live AI models", || match crate::ai_pack::download_live_512_pack() {
+            Ok(status) => JobResult::AiPackUpdated {
+                ok: status.live_models_ready,
+                message: if status.live_models_ready {
+                    format!("Fast 512 px live AI models verified ({:.0} MB total)", status.total_mb())
+                } else {
+                    "Downloaded archive did not install a verified 512 px live model".to_string()
+                },
+                status,
+            },
+            Err(e) => JobResult::Failed(e),
+        });
+    }
+
+    pub fn set_live_ai_variant(&mut self, variant: Option<scancraft_segment::ModelVariant>) {
+        if self.busy.is_some() {
+            return;
+        }
+        match self.ai_engine.set_live_variant_override(variant) {
+            Ok(()) => {
+                self.refresh_ai_status();
+                let name = variant.map_or("Auto (fastest)".to_string(), |v| v.display_name().to_string());
+                self.say(Tone::Normal, format!("Live AI model set to {name}"));
+            }
+            Err(e) => self.say(Tone::Error, format!("Could not save live AI model choice: {e}")),
+        }
+    }
+
+    pub fn rebenchmark_live_ai(&mut self) {
+        if self.busy.is_some() {
+            return;
+        }
+        let engine = Arc::clone(&self.ai_engine);
+        self.spawn_job("Benchmarking live AI models", move || match engine.rebenchmark_live() {
+            Ok(status) => JobResult::AiPackUpdated {
+                ok: status.ready,
+                message: format!("Live AI benchmark: {}", status.live_variant_summary),
+                status,
+            },
+            Err(e) => JobResult::Failed(e),
+        });
+    }
+
     pub fn sync_live_ai_setting(&mut self) {
         self.live_ai.set_enabled(self.settings.live_ai_segment);
-        if !self.settings.live_ai_segment {
+        if self.settings.live_ai_segment {
+            if self.ai_status.ready && self.ai_status.models_dir.is_dir() && self.ai_status.runtime_dir.is_dir() {
+                self.ai_engine.warm_up_live();
+            }
+        } else {
             self.live_ai_status = None;
             self.ai_mask_texture = None;
         }

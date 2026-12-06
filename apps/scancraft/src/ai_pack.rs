@@ -6,18 +6,44 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Once};
 
+use serde::{Deserialize, Serialize};
 use scancraft_segment::manifest::{
-    DIRECTML_VERSION_PIN, ORT_VERSION_PIN, SAM21_TINY_HF_COMMIT, SAM21_TINY_HF_REPO, sha256_file,
+    DIRECTML_VERSION_PIN, ORT_VERSION_PIN, SAM21_TINY_HF_COMMIT, SAM21_TINY_HF_REPO,
+    configure_hash_cache, sha256_file,
 };
 use scancraft_segment::{
     ActiveProvider, ExecutionPreference, ModelFiles, ModelVariant, OrtRuntime, PostprocessConfig,
-    RuntimeFiles, Sam2VideoSegmenter, SelfTestReport,
+    RuntimeFiles, Sam2VideoSegmenter, SelfTestReport, enumerate_dxgi_adapters,
 };
 
 pub const ESTIMATED_MODELS_MB: f32 = 165.0;
 pub const ESTIMATED_RUNTIME_MB: f32 = 215.0;
+pub const LIVE_512_PACK_FILENAME: &str = "scancraft-sam21-512-v1.zip";
+pub const LIVE_512_PACK_SHA256: &str = "debd5f78c27615d8729de1d4b0dcaeb4ed9eea103b32e72860d05426189e16d6";
+pub const LIVE_512_ESTIMATED_MB: f32 = 241.61;
+/// Set once the 512 px archive host (GitHub release asset or Hugging Face) is chosen by the user.
+pub const LIVE_512_DOWNLOAD_URL: Option<&str> = None;
+
+pub fn live_512_download_url() -> Option<String> {
+    if let Ok(url) = std::env::var("SCANCRAFT_SAM2_LIVE_URL") {
+        let trimmed = url.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    LIVE_512_DOWNLOAD_URL.map(str::to_string)
+}
+
+static HASH_CACHE_INIT: Once = Once::new();
+
+fn ensure_hash_cache() {
+    HASH_CACHE_INIT.call_once(|| {
+        configure_hash_cache(default_ai_root().join("hash-cache.json"));
+    });
+}
 
 /// What the models are for, in plain words: the consent dialog, the AI Segment button's tooltip
 /// and the installer's task all say this.
@@ -102,6 +128,11 @@ pub struct AiPackStatus {
     pub live_models_ready: bool,
     pub live_models_bytes: u64,
     pub live_variant_summary: String,
+    pub installed_live_variants: Vec<ModelVariant>,
+    pub active_live_variant: Option<ModelVariant>,
+    pub live_variant_override: Option<ModelVariant>,
+    pub live_download_available: bool,
+    pub live_warming_up: bool,
 }
 
 impl AiPackStatus {
@@ -116,6 +147,7 @@ impl AiPackStatus {
 pub struct SharedAiEngine {
     inner: Mutex<Option<LoadedAiEngine>>,
     live: Mutex<Option<LoadedLiveEngine>>,
+    warming_live: AtomicBool,
 }
 
 struct LoadedAiEngine {
@@ -159,6 +191,69 @@ impl SharedAiEngine {
         Some(loaded.summary.clone())
     }
 
+    pub fn active_live_variant(&self) -> Option<ModelVariant> {
+        let guard = self.live.lock().ok()?;
+        guard.as_ref().map(|l| l.variant)
+    }
+
+    pub fn is_live_loaded(&self) -> bool {
+        self.live.lock().ok().is_some_and(|g| g.is_some())
+    }
+
+    pub fn is_live_warming_up(&self) -> bool {
+        self.warming_live.load(Ordering::Relaxed)
+    }
+
+    /// Preloads the live SAM 2.1 engine on a background thread when not yet loaded.
+    pub fn warm_up_live(self: &Arc<Self>) {
+        if self.is_live_loaded() || self.warming_live.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let engine = Arc::clone(self);
+        std::thread::Builder::new()
+            .name("scancraft-ai-warmup".into())
+            .spawn(move || {
+                let res = engine.with_live_segmenter_meta(|_, _| Ok(()));
+                if let Err(e) = res {
+                    log::debug!("live_ai background warm-up skipped/failed: {e}");
+                }
+                engine.warming_live.store(false, Ordering::SeqCst);
+            })
+            .ok();
+    }
+
+    /// Saves a user override for the live SAM 2.1 variant (`None` = Auto fastest) and unloads any
+    /// previously loaded live engine so the next use loads the chosen variant.
+    pub fn set_live_variant_override(&self, variant: Option<ModelVariant>) -> Result<(), String> {
+        let cache_path = default_selection_cache_path();
+        let mut cache = load_selection_cache(&cache_path).unwrap_or_default();
+        cache.user_override_variant = variant.map(|v| v.dir_name().to_string());
+        save_selection_cache(&cache_path, &cache)?;
+        if let Ok(mut guard) = self.live.lock() {
+            *guard = None;
+        }
+        Ok(())
+    }
+
+    /// Clears cached benchmark results, reloads and benchmarks installed live variants, and returns
+    /// the refreshed pack status.
+    pub fn rebenchmark_live(&self) -> Result<AiPackStatus, String> {
+        let cache_path = default_selection_cache_path();
+        if let Some(mut cache) = load_selection_cache(&cache_path) {
+            cache.key = None;
+            cache.auto_chosen_variant = None;
+            cache.auto_provider = None;
+            cache.auto_mean_ms = None;
+            cache.benchmarks.clear();
+            let _ = save_selection_cache(&cache_path, &cache);
+        }
+        if let Ok(mut guard) = self.live.lock() {
+            *guard = None;
+        }
+        self.with_live_segmenter_meta(|_, _| Ok(()))?;
+        Ok(inspect_pack(Some(self)))
+    }
+
     pub fn unload(&self) {
         if let Ok(mut guard) = self.inner.lock() {
             *guard = None;
@@ -171,6 +266,7 @@ impl SharedAiEngine {
     /// Runs `op` with the loaded, SHA-256 verified [`Sam2VideoSegmenter`] (1024 px post-scan
     /// quality, loading once on first use via DirectML hardware self-test with CPU fallback).
     pub fn with_segmenter<T>(&self, op: impl FnOnce(&mut Sam2VideoSegmenter, &str) -> Result<T, String>) -> Result<T, String> {
+        ensure_hash_cache();
         let mut guard = self.inner.lock().map_err(|_| "AI engine lock poisoned".to_string())?;
         let models_dir = effective_models_dir();
         let runtime_dir = effective_runtime_dir();
@@ -197,6 +293,7 @@ impl SharedAiEngine {
 
     /// Runs `op` with the live segmenter plus variant, provider and first-load timing metadata.
     pub fn with_live_segmenter_meta<T>(&self, op: impl FnOnce(&mut Sam2VideoSegmenter, &LiveEngineMeta) -> Result<T, String>) -> Result<T, String> {
+        ensure_hash_cache();
         let mut guard = self.live.lock().map_err(|_| "Live AI engine lock poisoned".to_string())?;
         let models_dir = effective_models_dir();
         let models_root = live_models_root(&models_dir);
@@ -266,6 +363,163 @@ fn discover_live_candidates(models_dir: &Path, models_root: &Path) -> Vec<(Model
     out
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct CachedAdapter {
+    device_id: i32,
+    name: String,
+    vendor_id: u32,
+    device_pci_id: u32,
+    driver_version: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+enum CachedProvider {
+    Cpu,
+    DirectMl { device_id: i32, adapter_name: String },
+}
+
+impl CachedProvider {
+    fn from_active(p: &ActiveProvider) -> Self {
+        match p {
+            ActiveProvider::Cpu => Self::Cpu,
+            ActiveProvider::DirectMl { device_id, adapter_name } => Self::DirectMl {
+                device_id: *device_id,
+                adapter_name: adapter_name.clone(),
+            },
+        }
+    }
+
+    fn to_preference(&self) -> ExecutionPreference {
+        match self {
+            Self::Cpu => ExecutionPreference::Cpu,
+            Self::DirectMl { device_id, .. } => ExecutionPreference::DirectMl { device_id: Some(*device_id) },
+        }
+    }
+
+    fn display(&self) -> String {
+        match self {
+            Self::Cpu => "CPU".to_string(),
+            Self::DirectMl { device_id, adapter_name } => format!("DirectML (device {device_id}: {adapter_name})"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct CachedVariantBench {
+    variant: String,
+    provider: Option<String>,
+    self_test_passed: bool,
+    mean_tracked_ms: Option<f32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct SelectionCacheKey {
+    app_version: String,
+    ort_version: String,
+    dml_version: String,
+    adapters: Vec<CachedAdapter>,
+    installed_variants: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct SelectionCache {
+    key: Option<SelectionCacheKey>,
+    auto_chosen_variant: Option<String>,
+    auto_provider: Option<CachedProvider>,
+    auto_mean_ms: Option<f32>,
+    benchmarks: Vec<CachedVariantBench>,
+    post_scan_key: Option<SelectionCacheKey>,
+    post_scan_provider: Option<CachedProvider>,
+    user_override_variant: Option<String>,
+}
+
+fn default_selection_cache_path() -> PathBuf {
+    default_ai_root().join("selection-cache.json")
+}
+
+fn variant_pin_digest(files: &ModelFiles) -> String {
+    format!(
+        "{}:{}:{}:{}:{}",
+        files.vision_encoder.sha256,
+        files.mask_decoder.sha256,
+        files.memory_attention.sha256,
+        files.memory_encoder.sha256,
+        files.constants_json.sha256
+    )
+}
+
+fn hardware_adapters() -> Vec<CachedAdapter> {
+    enumerate_dxgi_adapters()
+        .into_iter()
+        .map(|a| CachedAdapter {
+            device_id: a.device_id,
+            name: a.name,
+            vendor_id: a.vendor_id,
+            device_pci_id: a.device_pci_id,
+            driver_version: a.driver_version,
+        })
+        .collect()
+}
+
+fn build_cache_key(candidates: &[(ModelVariant, ModelFiles)], adapters: &[CachedAdapter]) -> SelectionCacheKey {
+    let mut installed: Vec<(String, String)> = candidates
+        .iter()
+        .map(|(v, f)| (v.dir_name().to_string(), variant_pin_digest(f)))
+        .collect();
+    installed.sort();
+    SelectionCacheKey {
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
+        ort_version: ORT_VERSION_PIN.to_string(),
+        dml_version: DIRECTML_VERSION_PIN.to_string(),
+        adapters: adapters.to_vec(),
+        installed_variants: installed,
+    }
+}
+
+fn load_selection_cache(path: &Path) -> Option<SelectionCache> {
+    let bytes = std::fs::read(path).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn save_selection_cache(path: &Path, cache: &SelectionCache) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+    }
+    let bytes = serde_json::to_vec_pretty(cache).map_err(|e| format!("serialize cache: {e}"))?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, bytes).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("save {}: {e}", path.display()))
+}
+
+fn resolve_cached_live_choice(
+    cache: &SelectionCache,
+    key: &SelectionCacheKey,
+    candidates: &[(ModelVariant, ModelFiles)],
+) -> Option<(ModelVariant, CachedProvider, Option<f32>)> {
+    if cache.key.as_ref() != Some(key) {
+        return None;
+    }
+    let provider = cache.auto_provider.clone()?;
+    let auto_variant = cache
+        .auto_chosen_variant
+        .as_deref()
+        .and_then(ModelVariant::from_dir_name)?;
+    let chosen = cache
+        .user_override_variant
+        .as_deref()
+        .and_then(ModelVariant::from_dir_name)
+        .filter(|v| candidates.iter().any(|(cv, _)| cv == v))
+        .unwrap_or(auto_variant);
+    let mean_ms = cache
+        .benchmarks
+        .iter()
+        .find(|b| b.variant == chosen.dir_name())
+        .and_then(|b| b.mean_tracked_ms)
+        .or_else(|| (chosen == auto_variant).then_some(cache.auto_mean_ms).flatten());
+    Some((chosen, provider, mean_ms))
+}
+
 fn load_live_engine(models_dir: &Path, models_root: &Path, runtime_dir: &Path) -> Result<LoadedLiveEngine, String> {
     let t0 = std::time::Instant::now();
     let candidates = discover_live_candidates(models_dir, models_root);
@@ -276,7 +530,37 @@ fn load_live_engine(models_dir: &Path, models_root: &Path, runtime_dir: &Path) -
     runtime_files.verify_all().map_err(|e| format!("ONNX Runtime check failed: {e}"))?;
     let ort = OrtRuntime::init(&runtime_files).map_err(|e| format!("Could not initialize ONNX Runtime: {e}"))?;
 
-    let (segmenter, sel) = Sam2VideoSegmenter::load_fastest_variant(
+    let cache_path = default_selection_cache_path();
+    let adapters = hardware_adapters();
+    let key = build_cache_key(&candidates, &adapters);
+    let mut cache = load_selection_cache(&cache_path).unwrap_or_default();
+
+    if let Some((chosen, cached_prov, cached_ms)) = resolve_cached_live_choice(&cache, &key, &candidates) {
+        if let Some((_, files)) = candidates.iter().find(|(v, _)| *v == chosen) {
+            match Sam2VideoSegmenter::load(&ort, files, cached_prov.to_preference(), PostprocessConfig::default()) {
+                Ok((segmenter, _)) => {
+                    let load_ms = t0.elapsed().as_secs_f32() * 1000.0;
+                    let provider_name = segmenter.provider().to_string();
+                    let ms_part = cached_ms.map(|m| format!(" ({m:.0} ms/frame)")).unwrap_or_default();
+                    let summary = format!("{} · {}{}", chosen.display_name(), provider_name, ms_part);
+                    log::debug!("live_ai engine loaded from cache in {load_ms:.1}ms: {summary}");
+                    return Ok(LoadedLiveEngine {
+                        variant: chosen,
+                        models_root: models_root.to_path_buf(),
+                        runtime_dir: runtime_dir.to_path_buf(),
+                        segmenter,
+                        provider_name,
+                        summary,
+                        load_ms,
+                        load_reported: false,
+                    });
+                }
+                Err(e) => log::warn!("Cached live engine load failed ({}): {e}; re-benchmarking", chosen.dir_name()),
+            }
+        }
+    }
+
+    let (mut segmenter, sel) = Sam2VideoSegmenter::load_fastest_variant(
         &ort,
         &candidates,
         ExecutionPreference::Auto,
@@ -284,12 +568,48 @@ fn load_live_engine(models_dir: &Path, models_root: &Path, runtime_dir: &Path) -
     )
     .map_err(|e| format!("Could not load live SAM 2.1 variant: {e}"))?;
 
+    let auto_provider = CachedProvider::from_active(&sel.provider);
+    cache.key = Some(key);
+    cache.auto_chosen_variant = Some(sel.chosen.dir_name().to_string());
+    cache.auto_provider = Some(auto_provider.clone());
+    cache.auto_mean_ms = Some(sel.mean_tracked_ms);
+    cache.benchmarks = sel
+        .benchmarks
+        .iter()
+        .map(|b| CachedVariantBench {
+            variant: b.variant.dir_name().to_string(),
+            provider: b.provider.as_ref().map(|p| p.to_string()),
+            self_test_passed: b.self_test_passed,
+            mean_tracked_ms: b.mean_tracked_ms,
+        })
+        .collect();
+    let _ = save_selection_cache(&cache_path, &cache);
+
+    let mut chosen_variant = sel.chosen;
+    let mut chosen_ms = sel.mean_tracked_ms;
+    if let Some(override_v) = cache
+        .user_override_variant
+        .as_deref()
+        .and_then(ModelVariant::from_dir_name)
+        .filter(|v| *v != sel.chosen)
+    {
+        if let Some((_, files)) = candidates.iter().find(|(v, _)| *v == override_v) {
+            if let Ok((override_seg, _)) = Sam2VideoSegmenter::load(&ort, files, auto_provider.to_preference(), PostprocessConfig::default()) {
+                segmenter = override_seg;
+                chosen_variant = override_v;
+                if let Some(ms) = cache.benchmarks.iter().find(|b| b.variant == override_v.dir_name()).and_then(|b| b.mean_tracked_ms) {
+                    chosen_ms = ms;
+                }
+            }
+        }
+    }
+
     let load_ms = t0.elapsed().as_secs_f32() * 1000.0;
-    let provider_name = sel.provider.to_string();
-    let summary = format!("{} · {} ({:.0} ms/frame)", sel.chosen.display_name(), sel.provider, sel.mean_tracked_ms);
-    log::debug!("live_ai engine loaded in {load_ms:.1}ms: {summary}");
+    let provider_name = segmenter.provider().to_string();
+    let summary = format!("{} · {} ({:.0} ms/frame)", chosen_variant.display_name(), provider_name, chosen_ms);
+    log::debug!("live_ai engine benchmarked & loaded in {load_ms:.1}ms: {summary}");
     Ok(LoadedLiveEngine {
-        variant: sel.chosen,
+        variant: chosen_variant,
         models_root: models_root.to_path_buf(),
         runtime_dir: runtime_dir.to_path_buf(),
         segmenter,
@@ -316,8 +636,30 @@ fn load_engine(models_dir: &Path, runtime_dir: &Path) -> Result<LoadedAiEngine, 
     let runtime_files = RuntimeFiles::ort_1244_dml_from_dir(runtime_dir);
     runtime_files.verify_all().map_err(|e| format!("ONNX Runtime check failed: {e}"))?;
     let ort = OrtRuntime::init(&runtime_files).map_err(|e| format!("Could not initialize ONNX Runtime: {e}"))?;
+
+    let cache_path = default_selection_cache_path();
+    let adapters = hardware_adapters();
+    let key = build_cache_key(&[(ModelVariant::Sam21Tiny1024Fp32, models.clone())], &adapters);
+    let mut cache = load_selection_cache(&cache_path).unwrap_or_default();
+
+    if cache.post_scan_key.as_ref() == Some(&key) {
+        if let Some(prov) = &cache.post_scan_provider {
+            if let Ok((segmenter, report)) = Sam2VideoSegmenter::load(&ort, &models, prov.to_preference(), PostprocessConfig::default()) {
+                return Ok(LoadedAiEngine {
+                    models_dir: models_dir.to_path_buf(),
+                    runtime_dir: runtime_dir.to_path_buf(),
+                    segmenter,
+                    report,
+                });
+            }
+        }
+    }
+
     let (segmenter, report) = Sam2VideoSegmenter::load(&ort, &models, ExecutionPreference::Auto, PostprocessConfig::default())
         .map_err(|e| format!("Could not load SAM 2.1 graphs: {e}"))?;
+    cache.post_scan_key = Some(key);
+    cache.post_scan_provider = Some(CachedProvider::from_active(segmenter.provider()));
+    let _ = save_selection_cache(&cache_path, &cache);
     Ok(LoadedAiEngine {
         models_dir: models_dir.to_path_buf(),
         runtime_dir: runtime_dir.to_path_buf(),
@@ -368,6 +710,7 @@ fn dir_bytes(paths: &[&Path]) -> u64 {
 
 /// Inspects on-disk model and runtime folders and verifies pinned SHA-256 digests.
 pub fn inspect_pack_in(models_dir: &Path, runtime_dir: &Path, engine: Option<&SharedAiEngine>) -> AiPackStatus {
+    ensure_hash_cache();
     let models = ModelFiles::sam21_tiny_from_dir(models_dir);
     let runtime = RuntimeFiles::ort_1244_dml_from_dir(runtime_dir);
     let models_res = models.verify_all();
@@ -390,10 +733,13 @@ pub fn inspect_pack_in(models_dir: &Path, runtime_dir: &Path, engine: Option<&Sh
     let models_ready = models_res.is_ok();
     let runtime_ready = runtime_res.is_ok();
     let ready = models_ready && runtime_ready;
+    let cache = load_selection_cache(&default_selection_cache_path());
     let provider_summary = engine
         .and_then(SharedAiEngine::provider_summary)
         .unwrap_or_else(|| {
-            if ready && directml_present {
+            if let Some(prov) = cache.as_ref().and_then(|c| c.post_scan_provider.as_ref()).filter(|_| ready) {
+                format!("{} (cached)", prov.display())
+            } else if ready && directml_present {
                 "Verified · ready (DirectML self-test runs on first use)".to_string()
             } else if ready {
                 "Verified · CPU ready".to_string()
@@ -420,18 +766,49 @@ pub fn inspect_pack_in(models_dir: &Path, runtime_dir: &Path, engine: Option<&Sh
         }
     }
     let live_models_ready = !installed_fast.is_empty();
+    let live_variant_override = cache
+        .as_ref()
+        .and_then(|c| c.user_override_variant.as_deref())
+        .and_then(ModelVariant::from_dir_name)
+        .filter(|v| *v == ModelVariant::Sam21Tiny1024Fp32 && models_ready || installed_fast.contains(v));
+    let cached_auto_variant = cache
+        .as_ref()
+        .and_then(|c| c.auto_chosen_variant.as_deref())
+        .and_then(ModelVariant::from_dir_name)
+        .filter(|v| installed_fast.contains(v) || (*v == ModelVariant::Sam21Tiny1024Fp32 && models_ready));
+    let active_live_variant = engine
+        .and_then(SharedAiEngine::active_live_variant)
+        .or(live_variant_override)
+        .or(cached_auto_variant)
+        .or_else(|| installed_fast.first().copied())
+        .or_else(|| models_ready.then_some(ModelVariant::Sam21Tiny1024Fp32));
+    let live_warming_up = engine.is_some_and(SharedAiEngine::is_live_warming_up);
+    let live_download_available = live_512_download_url().is_some();
+
     let live_variant_summary = engine
         .and_then(SharedAiEngine::live_summary)
         .unwrap_or_else(|| {
-            if live_models_ready {
-                let names = installed_fast
-                    .iter()
-                    .map(|v| v.display_name())
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                format!("Verified ({names}) · fastest picked on first use")
+            if live_warming_up {
+                "Warming up live model…".to_string()
+            } else if live_models_ready {
+                if let (Some(chosen), Some(prov)) = (active_live_variant, cache.as_ref().and_then(|c| c.auto_provider.as_ref())) {
+                    let ms = cache
+                        .as_ref()
+                        .and_then(|c| c.benchmarks.iter().find(|b| b.variant == chosen.dir_name()).and_then(|b| b.mean_tracked_ms));
+                    match ms {
+                        Some(m) => format!("{} · {} ({m:.0} ms/frame, cached)", chosen.display_name(), prov.display()),
+                        None => format!("{} · {} (cached)", chosen.display_name(), prov.display()),
+                    }
+                } else {
+                    let names = installed_fast
+                        .iter()
+                        .map(|v| v.display_name())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!("Verified ({names}) · fastest picked on first use")
+                }
             } else if models_ready {
-                "1024 px fallback (copy 512 px variant folder for ~10x faster live tracking)".to_string()
+                "1024 px fallback (install 512 px Live Pack for ~2.5× faster live tracking)".to_string()
             } else {
                 "Not installed".to_string()
             }
@@ -452,6 +829,11 @@ pub fn inspect_pack_in(models_dir: &Path, runtime_dir: &Path, engine: Option<&Sh
         live_models_ready,
         live_models_bytes,
         live_variant_summary,
+        installed_live_variants: installed_fast,
+        active_live_variant,
+        live_variant_override,
+        live_download_available,
+        live_warming_up,
     }
 }
 
@@ -640,6 +1022,55 @@ pub fn download_pack() -> Result<AiPackStatus, String> {
     Ok(inspect_pack_in(&models_dir, &runtime_dir, None))
 }
 
+/// Verifies (when `expected_sha256` is given), extracts, and installs the fast 512 px live SAM 2.1
+/// variants from a local zip archive.
+pub fn install_live_512_archive_into(
+    archive: &Path,
+    expected_sha256: Option<&str>,
+    models_dir: &Path,
+    runtime_dir: &Path,
+) -> Result<AiPackStatus, String> {
+    if !archive.is_file() {
+        return Err(format!("Live AI pack archive {} does not exist", archive.display()));
+    }
+    if let Some(expected) = expected_sha256 {
+        verify_candidate(archive, expected)?;
+    }
+    let tmp = std::env::temp_dir().join(format!("scancraft-ai-512-extract-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).map_err(|e| format!("create temp dir: {e}"))?;
+    let res = (|| {
+        run_tar_extract(archive, &tmp)?;
+        install_from_folder_into(&tmp, models_dir, runtime_dir)
+    })();
+    let _ = std::fs::remove_dir_all(&tmp);
+    res
+}
+
+/// Downloads, SHA-256-verifies, and installs the 512 px Live AI Pack once a host URL is configured.
+pub fn download_live_512_pack() -> Result<AiPackStatus, String> {
+    let url = live_512_download_url().ok_or_else(|| {
+        format!(
+            "No download URL configured for {LIVE_512_PACK_FILENAME}; use \"From folder…\" to install locally"
+        )
+    })?;
+    let tmp_root = std::env::temp_dir().join(format!("scancraft-ai-512-dl-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_root);
+    std::fs::create_dir_all(&tmp_root).map_err(|e| format!("create temp dir: {e}"))?;
+    let archive = tmp_root.join(LIVE_512_PACK_FILENAME);
+    let res = (|| {
+        run_curl(&url, &archive)?;
+        install_live_512_archive_into(
+            &archive,
+            Some(LIVE_512_PACK_SHA256),
+            &effective_models_dir(),
+            &effective_runtime_dir(),
+        )
+    })();
+    let _ = std::fs::remove_dir_all(&tmp_root);
+    res
+}
+
 fn copy_required(src: &Path, dst: &Path) -> Result<(), String> {
     std::fs::copy(src, dst).map_err(|e| format!("copy {} -> {}: {e}", src.display(), dst.display()))?;
     Ok(())
@@ -782,5 +1213,96 @@ mod tests {
         );
         assert!(!status.live_models_ready);
         assert_eq!(status.live_models_bytes, 0);
+    }
+
+    #[test]
+    fn selection_cache_invalidates_on_driver_or_variants_and_honors_override() {
+        let adapters_v1 = vec![CachedAdapter {
+            device_id: 0,
+            name: "Radeon 890M".into(),
+            vendor_id: 0x1002,
+            device_pci_id: 0x150E,
+            driver_version: Some("31.0.1.0".into()),
+        }];
+        let mut adapters_v2 = adapters_v1.clone();
+        adapters_v2[0].driver_version = Some("31.0.2.0".into());
+
+        let m_fp16 = ModelFiles::for_variant(ModelVariant::Sam21Tiny512Mem2Fp16, Path::new("/m/fp16"));
+        let m_fp32 = ModelFiles::for_variant(ModelVariant::Sam21Tiny512Mem2Fp32, Path::new("/m/fp32"));
+        let cands_2 = vec![
+            (ModelVariant::Sam21Tiny512Mem2Fp16, m_fp16.clone()),
+            (ModelVariant::Sam21Tiny512Mem2Fp32, m_fp32.clone()),
+        ];
+        let cands_1 = vec![(ModelVariant::Sam21Tiny512Mem2Fp16, m_fp16)];
+
+        let key_v1 = build_cache_key(&cands_2, &adapters_v1);
+        let key_v2 = build_cache_key(&cands_2, &adapters_v2);
+        let key_1var = build_cache_key(&cands_1, &adapters_v1);
+
+        let mut cache = SelectionCache {
+            key: Some(key_v1.clone()),
+            auto_chosen_variant: Some(ModelVariant::Sam21Tiny512Mem2Fp16.dir_name().into()),
+            auto_provider: Some(CachedProvider::DirectMl { device_id: 0, adapter_name: "Radeon 890M".into() }),
+            auto_mean_ms: Some(123.0),
+            benchmarks: vec![
+                CachedVariantBench {
+                    variant: ModelVariant::Sam21Tiny512Mem2Fp16.dir_name().into(),
+                    provider: Some("DirectML".into()),
+                    self_test_passed: true,
+                    mean_tracked_ms: Some(123.0),
+                },
+                CachedVariantBench {
+                    variant: ModelVariant::Sam21Tiny512Mem2Fp32.dir_name().into(),
+                    provider: Some("DirectML".into()),
+                    self_test_passed: true,
+                    mean_tracked_ms: Some(154.0),
+                },
+            ],
+            post_scan_key: None,
+            post_scan_provider: None,
+            user_override_variant: None,
+        };
+
+        // Hit on exact key.
+        let (v, _, ms) = resolve_cached_live_choice(&cache, &key_v1, &cands_2).expect("cache hit");
+        assert_eq!(v, ModelVariant::Sam21Tiny512Mem2Fp16);
+        assert_eq!(ms, Some(123.0));
+
+        // Driver version change or installed variant change invalidates.
+        assert!(resolve_cached_live_choice(&cache, &key_v2, &cands_2).is_none());
+        assert!(resolve_cached_live_choice(&cache, &key_1var, &cands_1).is_none());
+
+        // User override selects fp32 instead of auto fp16.
+        cache.user_override_variant = Some(ModelVariant::Sam21Tiny512Mem2Fp32.dir_name().into());
+        let (v, _, ms) = resolve_cached_live_choice(&cache, &key_v1, &cands_2).expect("override hit");
+        assert_eq!(v, ModelVariant::Sam21Tiny512Mem2Fp32);
+        assert_eq!(ms, Some(154.0));
+
+        // Round-trip via JSON file.
+        let dir = std::env::temp_dir().join(format!("scancraft-sel-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("selection-cache.json");
+        save_selection_cache(&path, &cache).unwrap();
+        let loaded = load_selection_cache(&path).unwrap();
+        assert_eq!(loaded, cache);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn install_live_512_archive_rejects_bad_sha256() {
+        let dir = std::env::temp_dir().join(format!("scancraft-512-arch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake_zip = dir.join("pack.zip");
+        std::fs::write(&fake_zip, b"not-a-valid-pack").unwrap();
+        let err = install_live_512_archive_into(
+            &fake_zip,
+            Some(LIVE_512_PACK_SHA256),
+            &dir.join("models/sam21-tiny-video-onnx"),
+            &dir.join("runtime"),
+        )
+        .unwrap_err();
+        assert!(err.contains("SHA-256 mismatch"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -568,3 +568,76 @@ fn baseline_post_scan_ai_segment() {
         label_agree as f32 * 100.0 / points.len() as f32
     );
 }
+
+#[ignore = "Requires installed SAM 2.1 models + ONNX Runtime/DirectML"]
+#[test]
+fn bench_step2_cached_load_times() {
+    use scancraft_segment::manifest::{clear_hash_cache, verify_hash_compute_count};
+
+    let root = default_ai_root();
+    let sel_cache = root.join("selection-cache.json");
+    let _ = std::fs::remove_file(&sel_cache);
+    clear_hash_cache();
+
+    // 1. Cold vs cached inspect_pack.
+    let h0 = verify_hash_compute_count();
+    let t0 = Instant::now();
+    let s_cold = crate::ai_pack::inspect_pack(None);
+    let inspect_cold_ms = t0.elapsed().as_secs_f32() * 1000.0;
+    let h_cold = verify_hash_compute_count() - h0;
+
+    let h1 = verify_hash_compute_count();
+    let t1 = Instant::now();
+    let _s_cached = crate::ai_pack::inspect_pack(None);
+    let inspect_cached_ms = t1.elapsed().as_secs_f32() * 1000.0;
+    let h_cached = verify_hash_compute_count() - h1;
+    println!(
+        "[step2] inspect_pack cold={inspect_cold_ms:.1} ms (hashes={h_cold}), cached={inspect_cached_ms:.1} ms (hashes={h_cached}), live_ready={}",
+        s_cold.live_models_ready
+    );
+
+    // 2. Cold vs cached live engine load (fresh SharedAiEngine simulates app restart).
+    let engine1 = crate::ai_pack::SharedAiEngine::default();
+    let t2 = Instant::now();
+    let mut cold_meta = None;
+    engine1
+        .with_live_segmenter_meta(|_seg, meta| {
+            cold_meta = Some(meta.clone());
+            Ok(())
+        })
+        .expect("cold live load");
+    let live_cold_ms = t2.elapsed().as_secs_f32() * 1000.0;
+    drop(engine1);
+
+    let engine2 = crate::ai_pack::SharedAiEngine::default();
+    let h2 = verify_hash_compute_count();
+    let t3 = Instant::now();
+    let mut cached_meta = None;
+    engine2
+        .with_live_segmenter_meta(|_seg, meta| {
+            cached_meta = Some(meta.clone());
+            Ok(())
+        })
+        .expect("cached live load");
+    let live_cached_ms = t3.elapsed().as_secs_f32() * 1000.0;
+    let h_live_cached = verify_hash_compute_count() - h2;
+    println!(
+        "[step2] live engine cold={live_cold_ms:.1} ms ({:?}), cached_restart={live_cached_ms:.1} ms (hashes={h_live_cached}, {:?})",
+        cold_meta.as_ref().map(|m| &m.summary),
+        cached_meta.as_ref().map(|m| &m.summary)
+    );
+    drop(engine2);
+
+    // 3. Cold vs cached 1024 post-scan engine load.
+    let engine3 = crate::ai_pack::SharedAiEngine::default();
+    let t4 = Instant::now();
+    engine3.with_segmenter(|_seg, _prov| Ok(())).expect("cold 1024 load");
+    let post_cold_ms = t4.elapsed().as_secs_f32() * 1000.0;
+    drop(engine3);
+
+    let engine4 = crate::ai_pack::SharedAiEngine::default();
+    let t5 = Instant::now();
+    engine4.with_segmenter(|_seg, _prov| Ok(())).expect("cached 1024 load");
+    let post_cached_ms = t5.elapsed().as_secs_f32() * 1000.0;
+    println!("[step2] post-scan 1024 cold={post_cold_ms:.1} ms, cached_restart={post_cached_ms:.1} ms");
+}

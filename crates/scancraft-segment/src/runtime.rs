@@ -19,6 +19,7 @@ pub struct GpuAdapterInfo {
     pub device_pci_id: u32,
     pub dedicated_vram_bytes: u64,
     pub shared_mem_bytes: u64,
+    pub driver_version: Option<String>,
 }
 
 /// Requested execution backend.
@@ -142,7 +143,8 @@ impl OrtRuntime {
 /// Enumerates hardware DXGI adapters on Windows (excluding software adapters like WARP).
 #[cfg(windows)]
 pub fn enumerate_dxgi_adapters() -> Vec<GpuAdapterInfo> {
-    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1};
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIDevice, IDXGIFactory1};
+    use windows::core::Interface;
 
     let mut out = Vec::new();
     let factory: IDXGIFactory1 = match unsafe { CreateDXGIFactory1() } {
@@ -160,6 +162,16 @@ pub fn enumerate_dxgi_adapters() -> Vec<GpuAdapterInfo> {
             if !is_software {
                 let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
                 let name = String::from_utf16_lossy(&desc.Description[..end]).trim().to_string();
+                let driver_version = unsafe { adapter.CheckInterfaceSupport(&IDXGIDevice::IID) }.ok().map(|v| {
+                    let u = v as u64;
+                    format!(
+                        "{}.{}.{}.{}",
+                        (u >> 48) & 0xFFFF,
+                        (u >> 32) & 0xFFFF,
+                        (u >> 16) & 0xFFFF,
+                        u & 0xFFFF
+                    )
+                });
                 out.push(GpuAdapterInfo {
                     device_id: idx as i32,
                     name,
@@ -167,6 +179,7 @@ pub fn enumerate_dxgi_adapters() -> Vec<GpuAdapterInfo> {
                     device_pci_id: desc.DeviceId,
                     dedicated_vram_bytes: desc.DedicatedVideoMemory as u64,
                     shared_mem_bytes: desc.SharedSystemMemory as u64,
+                    driver_version,
                 });
             }
         }

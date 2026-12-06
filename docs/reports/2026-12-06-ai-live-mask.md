@@ -60,3 +60,28 @@ Project: `ai-desk-scene` (`201,452` surface points, `18` calibrated `640×512` R
 | Kept points | 55,307 / 201,452 | 55,229 / 201,452 |
 | 2D mask IoU vs `1024-fp32` (18 kfs) | — | mean **0.9927**, min **0.9888** |
 | 3D `PointLabel` agreement vs `1024-fp32` | — | **201,278 / 201,452 (99.91%)** |
+
+---
+
+## 2. Step 2: Fast 512 pack, caching, single-pass hashing & warm-up
+
+### 2.1 Prepared 512 px Live Pack archive
+
+- Archive built outside the repo at `%LOCALAPPDATA%\ScanCraft\ai\release-staging\scancraft-sam21-512-v1.zip` containing `sam21-tiny-512-mem2-fp16/` and `sam21-tiny-512-mem2-fp32/` (with `LICENSE`, `NOTICE`, `manifest.json`, `constants.json`, and all four ONNX graphs; Apache-2.0 from `facebook/sam2.1-hiera-tiny`).
+- Exact size: **241,609,699 bytes** (**241.61 MB**).
+- Exact SHA-256: `debd5f78c27615d8729de1d4b0dcaeb4ed9eea103b32e72860d05426189e16d6`.
+- Verified SHA-256 pins, archive unpack/install helper (`ai_pack::install_live_512_archive_into`), download helper (`ai_pack::download_live_512_pack`), and AI modal button are wired; `LIVE_512_DOWNLOAD_URL` awaits the user's hosting choice (GitHub release asset or Hugging Face; overridable at runtime via `SCANCRAFT_SAM2_LIVE_URL`).
+
+### 2.2 Cold vs cached restart load times (`bench_step2_cached_load_times`, `--release`)
+
+| Operation | Before / Cold (empty caches) | After / Cached restart | Speedup |
+| --- | ---: | ---: | ---: |
+| `inspect_pack` | 217.5 ms (8 file hashes) | **2.4 ms** (0 file hashes) | **90.6×** |
+| Live SAM 2.1 engine load (all 4 512 variants) | 27,697.1 ms | **2,535.3 ms** (0 file hashes) | **10.9×** |
+| Post-scan 1024 engine load | 12,514.6 ms | **2,817.3 ms** | **4.4×** |
+
+Changes made:
+- `(len, mtime)` disk-backed SHA-256 cache in `scancraft-segment::manifest` (`%LOCALAPPDATA%/ScanCraft/ai/hash-cache.json`) plus `Sam2Graphs::load_preverified` so `Sam2VideoSegmenter::load` hashes at most once.
+- DXGI adapter `driver_version` queried via `IDXGIDevice` `CheckInterfaceSupport` in `scancraft-segment::runtime`.
+- Persistent `selection-cache.json` (`app_version`, ORT/DML pins, GPU adapter + driver version, installed variant pins) in `ai_pack.rs` caching both the winning live variant/provider and the 1024 post-scan provider, plus `user_override_variant`, `Re-run Benchmark`, and background warm-up when enabling the live mask or starting Live Preview.
+

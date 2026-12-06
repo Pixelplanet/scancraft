@@ -45,6 +45,11 @@ impl Sam2Graphs {
     /// Verifies `models` SHA-256 digests and loads all four ONNX graphs onto `provider`.
     pub fn load(runtime: &OrtRuntime, models: &ModelFiles, provider: ActiveProvider) -> Result<Self> {
         models.verify_all()?;
+        Self::load_preverified(runtime, models, provider)
+    }
+
+    /// Loads all four ONNX graphs onto `provider` assuming `models` have already been verified.
+    pub(crate) fn load_preverified(runtime: &OrtRuntime, models: &ModelFiles, provider: ActiveProvider) -> Result<Self> {
         let constants = ModelConstants::from_file(&models.constants_json.path)?;
         let opt = GraphOptimizationLevel::Level3;
 
