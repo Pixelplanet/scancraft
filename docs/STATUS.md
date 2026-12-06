@@ -174,7 +174,7 @@ started.
    way to tell invented tunnels from real one-sided holes.
 2. **Scanner Wi-Fi mode** (own access point or join a network): built 2026-12-06 on
    `agent/wifi-modes` (Connect stage → Scanner Wi-Fi; [protocol/wifi-modes.md](protocol/wifi-modes.md)
-   §3), live switch over USB checked; merging into `dev` waits for the user. [open-issues.md](open-issues.md) §4.8.
+   §3), live switch over USB checked; merged into `dev` 2026-12-06. Open: Apply + restart from the window. [open-issues.md](open-issues.md) §4.8.
 3. **AI agent (MCP) tools:** design exists; building it waits for the user. §4.4.
 4. **Merge `dev` into `main`** and a new release after a test build.
 

@@ -1124,7 +1124,7 @@ Design points to settle first:
 **Timing (user):** not started on purpose. It waits until the new agent-pool features are in, and
 until we have worked out how best to use them in our development work.
 
-### 4.8 Scanner Wi-Fi mode: own access point or join a network (user, 2026-12-05) — built 2026-12-06 (branch `agent/wifi-modes`)
+### 4.8 Scanner Wi-Fi mode: own access point or join a network (user, 2026-12-05) — built 2026-12-06, merged into `dev`
 
 **2026-12-06, later:** live switch to the access point and back over USB worked, and the user
 scanned over the scanner's own network ([wifi-modes.md](protocol/wifi-modes.md) §3.1). ScanCraft
