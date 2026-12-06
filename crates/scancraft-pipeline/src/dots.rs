@@ -86,7 +86,10 @@ impl PoseEstimator for DotsPose {
         let status = status?;
         // Only a pose the inner tracker stands behind; while it is lost the outer tracker gets
         // no hint and reports the loss itself.
-        matches!(status.state, TrackingState::Tracking | TrackingState::Slow).then_some(PoseHint { pose: status.current_pose, kind: HintKind::Fixed })
+        // The pose is the dot pair's frame; the outer tracker places the `ir` pair's points (the
+        // lines, another calibration set): world <- ir = (world <- dots) * (dots <- ir).
+        let pose = frame.dots_to_ir.map_or(status.current_pose, |t| crate::compose(&status.current_pose, &t.inverse()));
+        matches!(status.state, TrackingState::Tracking | TrackingState::Slow).then_some(PoseHint { pose, kind: HintKind::Fixed })
     }
 
     fn pose_required(&self) -> bool {
@@ -97,3 +100,134 @@ impl PoseEstimator for DotsPose {
 #[cfg(test)]
 #[path = "dots_color_repro.rs"]
 mod color_repro;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glam::{Quat, Vec3};
+    use scancraft_core::{ColorCamera, ColorFrame, PinholeIntrinsics, Point3D, PointCloud, RgbImage};
+    use scancraft_slam::TrackingStatus;
+
+    /// World points the scanner looks at: a wall at y = 300 and a slanted board in front of it.
+    fn world_points() -> Vec<Vec3> {
+        let mut pts = Vec::new();
+        for i in 0..60 {
+            let t = i as f32 * 0.5 - 15.0;
+            pts.push(Vec3::new(t + 60.0, 300.0, 40.0));
+            pts.push(Vec3::new(60.0, 300.0, t + 40.0));
+            pts.push(Vec3::new(t - 50.0, 260.0 + 0.3 * t, -30.0));
+        }
+        pts
+    }
+
+    /// The dot pair's camera (world <- dots) in frame `i`: turning and moving.
+    fn truth(i: u64) -> Transform {
+        let a = i as f32;
+        Transform::from_rotation_translation(Quat::from_euler(glam::EulerRot::ZXY, (2.0 * a).to_radians(), (-1.5 * a).to_radians(), (1.0 * a).to_radians()), Vec3::new(3.0 * a, -2.0 * a, 1.5 * a))
+    }
+
+    /// The red/blue rotation of the test, exaggerated (the POP 4's is ~0.04 deg).
+    fn dots_to_ir() -> Transform {
+        Transform::from_rotation_translation(Quat::from_axis_angle(Vec3::new(0.3, -0.5, 0.8).normalize(), 3f32.to_radians()), Vec3::ZERO)
+    }
+
+    /// Inner pose source: the true dot-camera pose, as a fixed hint (stands in for stereo depth
+    /// + colour tracking on the dot pair).
+    struct TruePose;
+    impl PoseEstimator for TruePose {
+        fn name(&self) -> &'static str {
+            "truth"
+        }
+        fn estimate(&mut self, frame: &SensorFrame, _: &FrameGeometry, _: &Transform) -> Option<PoseHint> {
+            Some(PoseHint { pose: truth(frame.frame_index), kind: HintKind::Fixed })
+        }
+    }
+
+    /// Inner depth: a dense patch, enough to be aligned (its pose comes from [`TruePose`]).
+    struct DensePatch;
+    impl DepthSource for DensePatch {
+        fn name(&self) -> &'static str {
+            "dense patch"
+        }
+        fn process(&mut self, _: &SensorFrame) -> Option<FrameGeometry> {
+            let mut cloud = PointCloud::new();
+            for i in 0..80 {
+                for j in 0..80 {
+                    cloud.push(Point3D::new([i as f32 * 2.0 - 80.0, 300.0, j as f32 * 2.0 - 80.0]).with_normal([0.0, -1.0, 0.0]));
+                }
+            }
+            Some(FrameGeometry { cloud, depth: None })
+        }
+    }
+
+    /// The lines: the world points as the `ir` (blue) camera sees them in frame `i`.
+    struct Lines;
+    impl DepthSource for Lines {
+        fn name(&self) -> &'static str {
+            "lines"
+        }
+        fn process(&mut self, frame: &SensorFrame) -> Option<FrameGeometry> {
+            let ir_from_world = crate::compose(&dots_to_ir(), &truth(frame.frame_index).inverse());
+            let mut cloud = PointCloud::new();
+            for p in world_points() {
+                cloud.push(Point3D::new(ir_from_world.transform_point3(p).to_array()).with_normal([0.0, -1.0, 0.0]));
+            }
+            Some(FrameGeometry { cloud, depth: None })
+        }
+        fn pose_led(&self) -> bool {
+            true
+        }
+    }
+
+    fn color_frame(ts: u64) -> ColorFrame {
+        let data = (0..64 * 48 * 3).map(|i| ((i * 37) % 251) as u8).collect();
+        let camera = ColorCamera {
+            width: 64,
+            height: 48,
+            intrinsics: PinholeIntrinsics { fx: 60.0, fy: 60.0, cx: 31.5, cy: 23.5 },
+            distortion: [0.0; 5],
+            rotation: glam::Mat3::IDENTITY,
+            translation: Vec3::ZERO,
+        };
+        ColorFrame { image: RgbImage { width: 64, height: 48, channels: 3, data }, jpeg: None, timestamp_ms: ts, camera: Some(std::sync::Arc::new(camera)) }
+    }
+
+    /// Runs frames 1..=8 of a moving scanner through a Cross Lines + Color pipeline; returns the
+    /// largest distance of a placed line point from its true world position, mm, and the pose
+    /// the first RGB keyframe was recorded at.
+    fn run(with_transform: bool) -> (f32, Transform) {
+        let mut dots = DotsPose::new(200.0, 600.0, true);
+        dots.inner.depth = Box::new(DensePatch);
+        dots.inner.pose = Some(Box::new(TruePose));
+        let mut p = PassPipeline { depth: Box::new(Lines), pose: Some(Box::new(dots)), color: Some(scancraft_color::ColorRecorder::default()), exported_rgb_keyframes: 0 };
+        let mut tracker = Tracker::new();
+        let mut worst = 0.0f32;
+        for i in 1..=8u64 {
+            let mut frame = SensorFrame::new(i, i * 50);
+            frame.dots_to_ir = with_transform.then(dots_to_ir);
+            frame.color = Some(color_frame(i * 50));
+            let status: TrackingStatus = p.process(&frame, &mut tracker).expect("status");
+            assert_eq!(status.state, TrackingState::Tracking, "frame {i}");
+            let lines = Lines.process(&frame).unwrap().cloud;
+            for (seen, want) in lines.points.iter().zip(world_points()) {
+                worst = worst.max(status.current_pose.transform_point3(Vec3::from(seen.position)).distance(want));
+            }
+        }
+        (worst, p.rgb_keyframes().first().expect("an RGB keyframe").sensor_pose)
+    }
+
+    /// Cross Lines + Color: the dot pose is the red (dot pair) camera's, the lines are in the blue
+    /// (laser) camera. Handed on as is, the lines of a moving scanner land in the wrong place
+    /// (and differently in every frame); with `SensorFrame::dots_to_ir` they land on the world.
+    /// The colour camera, calibrated against the dot camera, gets the dot camera's pose.
+    #[test]
+    fn the_dot_pose_is_turned_into_the_line_cameras_pose() {
+        let (worst, rgb_pose) = run(true);
+        assert!(worst < 0.01, "lines off the world by {worst:.3} mm");
+        assert!(rgb_pose.translation.distance(truth(1).translation) < 1e-4 && rgb_pose.rotation.angle_between(truth(1).rotation) < 1e-5, "{rgb_pose:?}");
+        // The same frames without the transform (as before): the lines are millimetres off.
+        let (worst, _) = run(false);
+        assert!(worst > 3.0, "the test scene must show a missing transform: {worst:.3} mm");
+    }
+}
+

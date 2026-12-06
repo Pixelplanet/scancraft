@@ -52,6 +52,48 @@ impl DeviceCalibration {
         self.blue_rig.get_or_init(|| self.blue.as_ref().map(|b| Arc::new(b.rig()))).clone()
     }
 
+    /// Rigid transform from the red set's rectified left camera (the dot pair of Cross Lines +
+    /// Color, the colour camera's reference) to the blue set's rectified left camera (the laser
+    /// lines), in scanner axes (+X right, +Y forward, +Z up): `p_blue = red_to_blue * p_red`.
+    ///
+    /// Both sets are calibrations of the same physical left camera, so the two frames share the
+    /// optical centre (the origin of both) and differ by a rotation: the two rectification
+    /// rotations (red `R1` from the red extrinsics as [`RectifyMaps`] uses it, blue
+    /// `R1 = K_rect^-1 * raw_to_rectified` from `mapparamL.bin`) and the small difference between
+    /// the two raw lens models. The rotation is fitted so that every raw pixel's red ray lands on
+    /// its blue ray (least squares over a pixel grid). On the development scanner it is 0.03 deg,
+    /// under 0.2 mm at 300 mm. `None` without a blue set or without the red raw models.
+    pub fn red_to_blue(&self) -> Option<scancraft_core::Transform> {
+        let blue = self.blue.as_ref()?;
+        let raw = self.red.raw.as_ref()?;
+        let (r1_red, _) = bouguet_rectification(&raw.rotation, &raw.translation);
+        let red_cam = RawCamera { fx: raw.k_left[0], fy: raw.k_left[4], cx: raw.k_left[2], cy: raw.k_left[5], distortion: raw.dist_left, raw_to_rectified: [0.0; 9] };
+        let blue_cam = &blue.rectification.left;
+        let k = blue.stereo.depth_intrinsics(blue.stereo.width, blue.stereo.height);
+        let m = DMat3::from_cols_array(&blue.rectification.left.raw_to_rectified).transpose();
+        let k_inv = DMat3::from_cols_array(&[k.fx as f64, 0.0, 0.0, 0.0, k.fy as f64, 0.0, k.cx as f64, k.cy as f64, 1.0]).inverse();
+        let r1_blue = orthonormalize(k_inv * m);
+        // The same raw pixels as rays in both rectified frames (optical axes).
+        let (w, h) = (self.red.width.max(1) as f64, self.red.height.max(1) as f64);
+        let mut pairs = Vec::new();
+        for j in 0..=16 {
+            for i in 0..=20 {
+                let (u, v) = (w * (0.05 + 0.9 * i as f64 / 20.0), h * (0.05 + 0.9 * j as f64 / 16.0));
+                let ray = |cam: &RawCamera, r1: DMat3| {
+                    let (x, y) = cam.undistort(u, v);
+                    r1 * DVec3::new(x, y, 1.0).normalize()
+                };
+                pairs.push((ray(&red_cam, r1_red), ray(blue_cam, r1_blue)));
+            }
+        }
+        let optical = fit_rotation(&pairs, r1_blue * r1_red.transpose());
+        // Optical (x right, y down, z forward) -> scanner (x right, y forward, z up).
+        let s = DMat3::from_cols(DVec3::X, DVec3::new(0.0, 0.0, -1.0), DVec3::Y);
+        let scanner = s * optical * s.transpose();
+        let q = glam::DQuat::from_mat3(&scanner).normalize();
+        Some(scancraft_core::Transform::from_rotation_translation(glam::Quat::from_xyzw(q.x as f32, q.y as f32, q.z as f32, q.w as f32), glam::Vec3::ZERO))
+    }
+
     /// Rectification maps of the red set at a stream resolution (cached), `None` if the
     /// calibration file lacks the raw camera model.
     pub fn red_rectify_maps(&self, width: u32, height: u32) -> Option<Arc<RectifyMaps>> {
@@ -404,6 +446,36 @@ fn bouguet_rectification(rotation: &[f64; 9], translation: &[f64; 3]) -> (DMat3,
     (w_r * r_r.transpose(), w_r * r_r)
 }
 
+/// The rotation `R` with `R a ~ b` for unit-vector pairs `(a, b)` (least squares), refined from
+/// `start` by small-angle steps (the rotations here are a fraction of a degree).
+fn fit_rotation(pairs: &[(DVec3, DVec3)], start: DMat3) -> DMat3 {
+    let mut r = start;
+    for _ in 0..4 {
+        let (mut h, mut g) = (DMat3::ZERO, DVec3::ZERO);
+        for (a, b) in pairs {
+            let a = r * *a;
+            h += DMat3::from_diagonal(DVec3::splat(a.length_squared())) - outer(a, a);
+            g += a.cross(*b);
+        }
+        let omega = h.inverse() * g;
+        r = rodrigues_matrix(omega) * r;
+    }
+    orthonormalize(r)
+}
+
+fn outer(a: DVec3, b: DVec3) -> DMat3 {
+    DMat3::from_cols(a * b.x, a * b.y, a * b.z)
+}
+
+/// The rotation nearest to an almost-orthonormal matrix (a few polar-decomposition steps).
+fn orthonormalize(m: DMat3) -> DMat3 {
+    let mut r = m;
+    for _ in 0..8 {
+        r = (r + r.inverse().transpose()) * 0.5;
+    }
+    r
+}
+
 fn rodrigues_matrix(v: DVec3) -> DMat3 {
     let angle = v.length();
     if angle < 1e-12 {
@@ -608,8 +680,41 @@ steroTranslation: !!opencv-matrix
         }
     }
 
+    /// The red-to-blue transform of Cross Lines + Color: identity when the blue set rectifies the
+    /// same raw camera exactly as the red set, and the extra rotation (in scanner axes) when the
+    /// blue rectification turns the camera further.
+    #[test]
+    fn red_to_blue_is_the_difference_of_the_two_rectifications() {
+        let red = StereoCalibration::parse(&format!("{YAML}{RAW_YAML}")).expect("parses");
+        let raw = red.raw.clone().unwrap();
+        let (r1, _) = bouguet_rectification(&raw.rotation, &raw.translation);
+        let p = &red.p_left;
+        let k_rect = DMat3::from_cols(DVec3::new(p[0], 0.0, 0.0), DVec3::new(0.0, p[5], 0.0), DVec3::new(p[2], p[6], 1.0));
+        let blue_with = |extra: DMat3| {
+            let m = k_rect * extra * r1;
+            let left = RawCamera { fx: raw.k_left[0], fy: raw.k_left[4], cx: raw.k_left[2], cy: raw.k_left[5], distortion: raw.dist_left, raw_to_rectified: m.transpose().to_cols_array() };
+            let blue = BlueCalibration { stereo: red.clone(), rectification: StereoRectification { left: left.clone(), right: left, right_cx: red.p_right[2] }, metro_extra: Vec::new() };
+            DeviceCalibration::new(red.clone()).with_blue(blue).red_to_blue().expect("transform")
+        };
+        let same = blue_with(DMat3::IDENTITY);
+        assert!((same.rotation - glam::Quat::IDENTITY).length() < 2e-6 && same.translation == glam::Vec3::ZERO, "{same:?}");
+
+        // 0.5 deg further about the optical x axis: forward tips up (optical -y = scanner +z), the
+        // same turn about the scanner x axis.
+        let extra = DMat3::from_rotation_x(0.5f64.to_radians());
+        let t = blue_with(extra);
+        let want = glam::Quat::from_rotation_x(0.5f32.to_radians());
+        assert!((t.rotation - want).length() < 2e-6, "{t:?}");
+        // A point straight ahead of the red camera is seen tilted in the blue camera.
+        let p = t.transform_point3(glam::Vec3::new(0.0, 300.0, 0.0));
+        assert!((p.z - 300.0 * 0.5f32.to_radians().sin()).abs() < 0.01, "{p:?}");
+        // Without a blue set there is nothing to convert.
+        assert!(DeviceCalibration::new(red).red_to_blue().is_none());
+    }
+
     #[test]
     fn rejects_incomplete_yaml() {
         assert!(StereoCalibration::parse("width: \"1280\"\nheight: \"1024\"\n").is_none());
     }
 }
+

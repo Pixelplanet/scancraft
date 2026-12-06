@@ -124,6 +124,10 @@ impl DepthSource for TurntableFilter {
         self.inner.laser_planes()
     }
 
+    fn pose_led(&self) -> bool {
+        self.inner.pose_led()
+    }
+
     fn process(&mut self, frame: &SensorFrame) -> Option<FrameGeometry> {
         let geometry = self.inner.process(frame)?;
         if self.region.is_none() {

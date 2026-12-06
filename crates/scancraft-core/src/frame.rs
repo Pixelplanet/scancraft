@@ -332,10 +332,18 @@ pub struct SensorFrame {
     /// texture for depth and tracking).
     #[serde(default)]
     pub dots: Option<IrImages>,
+    /// Rigid transform from the `dots` pair's frame to the `ir` pair's frame (scanner axes, mm):
+    /// `p_ir = dots_to_ir * p_dots`. The two pairs can be rectified with different calibration
+    /// sets (POP 4 Cross Lines + Color: dots with the red set, lines with the blue set); a pose
+    /// found on the dots is turned into the pose of the `ir` frame with it. The colour camera's
+    /// extrinsic (`ColorFrame::camera`) is relative to the `dots` frame when this is set.
+    /// `None`: the same frame (or no dots).
+    #[serde(default)]
+    pub dots_to_ir: Option<crate::Transform>,
 }
 
 impl SensorFrame {
     pub fn new(frame_index: u64, timestamp_ms: u64) -> Self {
-        Self { frame_index, timestamp_ms, depth: None, ir: None, color: None, imu: None, fringes: None, dots: None }
+        Self { frame_index, timestamp_ms, depth: None, ir: None, color: None, imu: None, fringes: None, dots: None, dots_to_ir: None }
     }
 }
