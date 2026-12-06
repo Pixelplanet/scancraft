@@ -700,35 +700,109 @@ mod tests {
     const SECRET_SSID: &str = "Qx7NetworkKz9";
     const SECRET_PW: &str = "Zq9Xw7VrPassWd42";
 
-    /// A scanner that accepts the connection and drops it at once: every query fails to send.
-    fn dropping_scanner() -> u16 {
+    /// A scanner that answers every query with success, except one that holds part of `secret`:
+    /// that connection is dropped unanswered, so the piece with the private data is the one that
+    /// fails (the earlier pieces must go through first). Returns the port and every request target.
+    fn scanner_dropping_on(secret: &'static str) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
         std::thread::spawn(move || {
-            for s in listener.incoming() {
-                drop(s);
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut req = Vec::new();
+                let mut buf = [0u8; 4096];
+                while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => req.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let line = String::from_utf8_lossy(&req).lines().next().unwrap_or("").to_string();
+                let target = line.split(' ').nth(1).unwrap_or("").to_string();
+                log.lock().unwrap().push(target.clone());
+                if holds_part_of(&target, secret) {
+                    drop(stream);
+                    continue;
+                }
+                let body = b"{\"return\":0}";
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(body);
             }
         });
-        port
+        (port, seen)
     }
 
+    /// The number N of the first "printf piece N of" in `text`.
+    fn failed_piece(text: &str) -> usize {
+        let rest = &text[text.find("printf piece ").unwrap_or_else(|| panic!("no piece label: {text}")) + "printf piece ".len()..];
+        rest.split(' ').next().unwrap().parse().unwrap()
+    }
+
+    /// Review #2 over Wi-Fi (reqwest): the piece that holds the password fails after the earlier
+    /// pieces went through; its error, every log line and the transcript hold none of it.
     #[tokio::test]
     async fn a_failed_piece_logs_and_reports_no_password_or_network_name() {
         capture_logs();
-        let port = dropping_scanner();
+        let (port, seen) = scanner_dropping_on(SECRET_PW);
         let ctl = Control::new(&format!("127.0.0.1:{port}")).unwrap();
         ctl.start_transcript();
         let text = station_config(true, SECRET_SSID, SECRET_PW);
         let err = write_file(&ctl, STATION_FILE, &text).await.unwrap_err().to_string();
-        assert!(err.contains("printf piece 1 of "), "{err}");
+        // The failure came on a later piece, and that piece did carry the private data.
+        let n = failed_piece(&err);
+        assert!(n > 1, "the first piece holds no secret, so the test needs a later one to fail: {err}");
+        let seen = seen.lock().unwrap().clone();
+        assert!(seen.iter().any(|t| holds_part_of(t, SECRET_PW)), "the password was never sent");
+        assert!(seen.iter().any(|t| holds_part_of(t, SECRET_SSID)), "the network name was never sent");
         assert!(!holds_part_of(&err, SECRET_PW) && !holds_part_of(&err, SECRET_SSID), "{err}");
         let lines = LINES.lock().unwrap().clone();
-        assert!(lines.iter().any(|l| l.contains("printf piece 1 of ")), "the retries are logged with the label");
+        assert!(lines.iter().any(|l| l.contains(&format!("printf piece {n} of "))), "the retries are logged with the label");
         for l in &lines {
             assert!(!holds_part_of(l, SECRET_PW) && !holds_part_of(l, SECRET_SSID), "log line: {l}");
         }
         let transcript = ctl.take_transcript().join("\n");
-        assert!(!holds_part_of(&transcript, SECRET_PW), "pieces are not kept in the capture transcript");
+        assert!(!holds_part_of(&transcript, SECRET_PW) && !holds_part_of(&transcript, SECRET_SSID), "pieces are not kept in the capture transcript: {transcript}");
+    }
+
+    /// Review #2 on the success path: a whole write of the station file over HTTP through a
+    /// scanner stand-in that runs the pieces. Every piece went out (the secret reached the
+    /// scanner), yet no log line (trace included) and no transcript entry holds any of it.
+    #[tokio::test]
+    async fn a_successful_write_logs_and_records_no_password_or_network_name() {
+        let Some(sh) = shells().into_iter().next() else {
+            eprintln!("no sh found: skipped");
+            return;
+        };
+        capture_logs();
+        let dir = std::env::temp_dir().join(format!("scw{}", unique_tag()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir_s = dir.to_string_lossy().replace('\\', "/");
+        assert!(!dir_s.contains(' '), "temporary folder with a space: {dir_s}");
+        let path = format!("{dir_s}/wpa_supplicant.conf");
+        std::fs::write(&path, STA).unwrap();
+        let (port, seen) = fake_scanner(sh);
+        let ctl = Control::new(&format!("127.0.0.1:{port}")).unwrap();
+        ctl.start_transcript();
+        let text = station_config(true, SECRET_SSID, SECRET_PW);
+        write_file(&ctl, &path, &text).await.unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        let seen = seen.lock().unwrap().clone();
+        assert!(seen.iter().any(|t| holds_part_of(t, SECRET_PW)), "the password was never sent");
+        assert!(seen.iter().any(|t| holds_part_of(t, SECRET_SSID)), "the network name was never sent");
+        let transcript = ctl.take_transcript();
+        assert!(!transcript.is_empty(), "the transcript keeps the other queries");
+        for q in &transcript {
+            assert!(!holds_part_of(q, SECRET_PW) && !holds_part_of(q, SECRET_SSID), "transcript: {q}");
+        }
+        assert!(LINES.lock().unwrap().iter().any(|l| l.contains(&format!("system_cmd=cat%20{dir_s}/"))), "the other queries are traced");
+        for l in LINES.lock().unwrap().iter() {
+            assert!(!holds_part_of(l, SECRET_PW) && !holds_part_of(l, SECRET_SSID), "log line: {l}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A control transport in memory for the read and apply paths.
@@ -737,8 +811,9 @@ mod tests {
         files: std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>,
         /// Downloads of these paths fail (no answer).
         unreadable: Vec<String>,
-        /// Every query fails with an error text that repeats the query.
-        echoing_failure: bool,
+        /// Every query that holds part of this text fails with an error text that repeats the
+        /// query; the others succeed.
+        failing_on: Option<&'static str>,
         queries: std::sync::Mutex<Vec<String>>,
     }
 
@@ -746,7 +821,7 @@ mod tests {
     impl crate::control::ControlTransport for Fake {
         async fn cgi_once(&self, query: &str) -> Result<Option<String>, DriverError> {
             self.queries.lock().unwrap().push(query.to_string());
-            if self.echoing_failure {
+            if self.failing_on.is_some_and(|secret| holds_part_of(query, secret)) {
                 return Err(DriverError::ConnectionFailed(format!("{query}: connection reset")));
             }
             Ok(Some("{\"return\":0}".into()))
@@ -762,14 +837,35 @@ mod tests {
         }
     }
 
+    /// Review #2 over a transport whose error repeats the query (as reqwest's does): the piece
+    /// with the password fails after the earlier ones went through, and the error holds none of it.
     #[tokio::test]
     async fn the_default_quiet_path_drops_an_error_text_that_repeats_the_query() {
-        let fake = Fake { echoing_failure: true, ..Default::default() };
-        let ctl = Control::with_transport(fake, "usb");
+        let fake = std::sync::Arc::new(Fake { failing_on: Some(SECRET_PW), ..Default::default() });
+        let ctl = Control::with_transport(SharedFake(fake.clone()), "usb");
         let text = station_config(true, SECRET_SSID, SECRET_PW);
         let err = write_file(&ctl, STATION_FILE, &text).await.unwrap_err().to_string();
-        assert!(err.contains("printf piece 1 of ") && err.contains("nothing changed"), "{err}");
+        assert!(err.contains("nothing changed"), "{err}");
+        assert!(failed_piece(&err) > 1, "a later piece must be the failing one: {err}");
+        let queries = fake.queries.lock().unwrap().clone();
+        assert!(queries.iter().any(|q| holds_part_of(q, SECRET_PW)), "the password was never sent");
+        assert!(queries.iter().any(|q| holds_part_of(q, SECRET_SSID)), "the network name was never sent");
         assert!(!holds_part_of(&err, SECRET_PW) && !holds_part_of(&err, SECRET_SSID), "{err}");
+    }
+
+    /// A [`Fake`] the test keeps a handle on.
+    struct SharedFake(std::sync::Arc<Fake>);
+    #[async_trait::async_trait]
+    impl crate::control::ControlTransport for SharedFake {
+        async fn cgi_once(&self, q: &str) -> Result<Option<String>, DriverError> {
+            self.0.cgi_once(q).await
+        }
+        async fn download(&self, p: &str) -> Result<Vec<u8>, DriverError> {
+            self.0.download(p).await
+        }
+        async fn download_if_present(&self, p: &str) -> Result<Option<Vec<u8>>, DriverError> {
+            self.0.download_if_present(p).await
+        }
     }
 
     // ---- Review #4: unreadable is not missing ----
