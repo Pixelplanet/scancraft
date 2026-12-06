@@ -74,6 +74,9 @@ pub struct Hybrid {
 }
 
 impl Hybrid {
+    /// The stream layout of this mode (what [`super::layout_for`] reports for it).
+    pub const LAYOUT: FrameLayout = FrameLayout::StripeSpeckle;
+
     pub fn new(object: ObjectType, calibration: Arc<DeviceCalibration>) -> Result<Self, DriverError> {
         let preset = preset(object)
             .ok_or_else(|| DriverError::InvalidParameter(format!("{} is not available with Hybrid HD", object.label())))?;
@@ -97,7 +100,7 @@ impl ModeStream for Hybrid {
             width: WIDTH,
             height: HEIGHT,
             media_query: MEDIA_QUERY.into(),
-            layout: FrameLayout::StripeSpeckle,
+            layout: Self::LAYOUT,
         }
     }
 

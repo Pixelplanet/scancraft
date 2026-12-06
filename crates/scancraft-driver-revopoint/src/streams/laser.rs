@@ -181,6 +181,9 @@ pub struct LaserLines {
 }
 
 impl LaserLines {
+    /// The stream layout of this mode (what [`super::layout_for`] reports for it).
+    pub const LAYOUT: FrameLayout = FrameLayout::JpegIrPair;
+
     pub fn new(light: LightSource, object: ObjectType, calibration: &DeviceCalibration) -> Result<Self, DriverError> {
         let pattern = match light {
             LightSource::CrossLines => LinePattern::Cross,
@@ -280,7 +283,7 @@ impl ModeStream for LaserLines {
             width: WIDTH,
             height: HEIGHT,
             media_query: "camera_id=33&type_id=20".into(),
-            layout: FrameLayout::JpegIrPair,
+            layout: Self::LAYOUT,
         }
     }
 
@@ -362,9 +365,10 @@ async fn setup_step(ctl: &Control, cmd: &str) -> Result<(), DriverError> {
     Ok(())
 }
 
-/// Laser frame time (`0x910`), µs. Revo sends 11000 (~80 fps over Wi-Fi). Test switch
-/// `SCANCRAFT_LASER_FRAME_US` slows it down: over USB the raw laser stream at that rate reset the
-/// scanner (2026-12-04, `docs/protocol/captures/2026-12-04-usb-modes.md`).
+/// Laser frame time (`0x910`), µs, on both links. Revo sends 11000 over Wi-Fi (~80 fps) and 7000
+/// over USB. Over USB 11000 ran healthy (13 ms device frame time, ~200 MB/s, 400 frames); the
+/// scanner resets of 2026-12-04 came from `0xb08` sent during the stream, not from this rate
+/// (`docs/protocol/captures/2026-12-04-usb-modes.md` §6). Test switch `SCANCRAFT_LASER_FRAME_US`.
 fn laser_frame_us() -> u32 {
     env_u32("SCANCRAFT_LASER_FRAME_US").unwrap_or(11000)
 }

@@ -80,6 +80,7 @@ pub fn depth_frame_from_uvc(width: u32, height: u32, buf: &[u8]) -> Result<Decod
                 ir_right: empty(),
                 imu,
                 extra_planes: Vec::new(),
+                slots_rectified: false,
             })
         }
         (640, 1024) => {
@@ -98,6 +99,7 @@ pub fn depth_frame_from_uvc(width: u32, height: u32, buf: &[u8]) -> Result<Decod
                 ir_right: gray(&buf[3 * px..4 * px]),
                 imu,
                 extra_planes: Vec::new(),
+                slots_rectified: false,
             })
         }
         (1920, 512) => {
@@ -114,6 +116,7 @@ pub fn depth_frame_from_uvc(width: u32, height: u32, buf: &[u8]) -> Result<Decod
                 ir_right: gray(&buf[3 * px..4 * px]),
                 imu,
                 extra_planes: vec![gray(&buf[4 * px..5 * px]), gray(&buf[5 * px..6 * px])],
+                slots_rectified: false,
             })
         }
         _ => Err(format!("unknown UVC Y16 size {width}x{height}")),
@@ -160,6 +163,21 @@ mod tests {
             let s = StreamSpec { layout, width: w, height: h, ..spec.clone() };
             let (uw, uh) = uvc_y16_size(&s).unwrap();
             assert_eq!((uw * uh * 2) as usize, (w * h) as usize * layout.bytes_per_pixel(), "{layout:?}");
+        }
+    }
+
+    /// Every mode the capability table offers over USB has a UVC format for its stream (the
+    /// third gate, `uvc_format`, kept in step with `modes::pop4_modes_usb`).
+    #[test]
+    fn every_mode_offered_over_usb_has_a_uvc_format() {
+        let m = crate::modes::pop4_modes_usb();
+        for &(light, tracking, object) in &m.combinations {
+            if !m.can_scan(light, tracking, object) {
+                continue;
+            }
+            let (layout, width, height) = crate::streams::stream_shape_for(light, tracking).expect("offered modes have a stream");
+            let spec = StreamSpec { output_fmt: 0, display_type: 0, width, height, media_query: String::new(), layout };
+            assert!(uvc_format(&spec).is_some(), "{light:?} + {tracking:?} is offered over USB but its {layout:?} {width}x{height} stream has no UVC format");
         }
     }
 

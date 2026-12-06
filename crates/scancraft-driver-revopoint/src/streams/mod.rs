@@ -2,7 +2,8 @@
 //! device up for it, and how to turn decoded frames into `SensorFrame`s. `device.rs` does the
 //! generic part (format switch, HTTP streaming, decoding thread, recording).
 //!
-//! Adding a mode: implement [`ModeStream`] in a new module and return it from [`for_light`].
+//! Adding a mode: implement [`ModeStream`] in a new module, give it a `Kind` and build it in
+//! [`for_config`].
 
 pub mod full_field;
 pub mod hybrid;
@@ -23,7 +24,7 @@ use crate::control::Control;
 use crate::media::{DecodedFrame, FrameLayout};
 use async_trait::async_trait;
 use scancraft_core::SensorFrame;
-use scancraft_driver::{DriverError, LightSource, ScanConfig};
+use scancraft_driver::{DriverError, LightSource, ScanConfig, TrackingMode};
 use std::sync::Arc;
 
 /// The stream a mode reads.
@@ -54,28 +55,64 @@ pub trait ModeStream: Send + Sync {
     fn to_sensor_frame(&mut self, decoded: DecodedFrame, frame_index: u64) -> Option<SensorFrame>;
 }
 
+/// Which [`ModeStream`] a light source and tracking mode run on. [`for_config`] builds it and
+/// [`layout_for`] reads its layout from it, so the two cannot disagree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    FullField,
+    /// Full-field HD with Marker / Global Marker tracking.
+    Marker,
+    /// Cross Lines with Color tracking: the combined lines + dots stream (as in Revo Scan);
+    /// colour features need dense depth, which the lines alone do not give.
+    LinesWithDots,
+    Laser,
+    Vcsel,
+    Hybrid,
+}
+
+fn kind(light: LightSource, tracking: TrackingMode) -> Option<Kind> {
+    Some(match (light, tracking) {
+        (LightSource::FullFieldHd, TrackingMode::Marker | TrackingMode::GlobalMarker) => Kind::Marker,
+        (LightSource::FullFieldHd, _) => Kind::FullField,
+        (LightSource::CrossLines, TrackingMode::Color) => Kind::LinesWithDots,
+        (LightSource::CrossLines | LightSource::SingleLine, _) => Kind::Laser,
+        (LightSource::VcselRapid, _) => Kind::Vcsel,
+        (LightSource::HybridHd, _) => Kind::Hybrid,
+        _ => return None,
+    })
+}
+
+/// The stream layout [`for_config`] opens for `light` with `tracking`, without building the mode
+/// (no calibration needed); `None` for light sources with no stream. The USB link decides from it
+/// which streams it opens (`modes::usb_refusal`).
+pub fn layout_for(light: LightSource, tracking: TrackingMode) -> Option<FrameLayout> {
+    stream_shape_for(light, tracking).map(|(layout, _, _)| layout)
+}
+
+/// [`layout_for`] with the plane size of the mode's [`StreamSpec`] (`width`, `height`).
+pub fn stream_shape_for(light: LightSource, tracking: TrackingMode) -> Option<(FrameLayout, u32, u32)> {
+    Some(match kind(light, tracking)? {
+        Kind::FullField => (FullField::LAYOUT, full_field::WIDTH, full_field::HEIGHT),
+        Kind::Marker => (MarkerStream::LAYOUT, marker::WIDTH, marker::HEIGHT),
+        Kind::LinesWithDots => (LinesWithDots::LAYOUT, lines_dots::WIDTH, lines_dots::HEIGHT),
+        Kind::Laser => (LaserLines::LAYOUT, laser::WIDTH, laser::HEIGHT),
+        Kind::Vcsel => (Vcsel::LAYOUT, vcsel::WIDTH, vcsel::HEIGHT),
+        Kind::Hybrid => (Hybrid::LAYOUT, hybrid::WIDTH, hybrid::HEIGHT),
+    })
+}
+
 /// The stream for a scan configuration. Light sources without an implementation report
 /// `NotImplemented` in `modes::pop4_modes()` and are refused before getting here.
 pub fn for_config(config: &ScanConfig, calibration: &Arc<DeviceCalibration>) -> Result<Box<dyn ModeStream>, DriverError> {
-    use scancraft_driver::TrackingMode;
-    if config.light == LightSource::FullFieldHd && matches!(config.tracking, TrackingMode::Marker | TrackingMode::GlobalMarker) {
-        return Ok(Box::new(camera(MarkerStream::new(config.object, calibration.clone())?, config, MarkerStream::with_camera)));
-    }
-    // Cross Lines with Color tracking runs on the combined lines + dots stream (as in Revo Scan):
-    // colour features need dense depth, which the lines alone do not give.
-    if config.light == LightSource::CrossLines && config.tracking == TrackingMode::Color {
-        return Ok(Box::new(LinesWithDots::new(config.object, calibration.clone())?));
-    }
-    for_light(config.light, config, calibration)
-}
-
-pub fn for_light(light: LightSource, config: &ScanConfig, calibration: &Arc<DeviceCalibration>) -> Result<Box<dyn ModeStream>, DriverError> {
-    match light {
-        LightSource::FullFieldHd => Ok(Box::new(camera(FullField::new(config.object, calibration.clone())?, config, FullField::with_camera))),
-        LightSource::CrossLines | LightSource::SingleLine => Ok(Box::new(LaserLines::new(light, config.object, calibration)?)),
-        LightSource::VcselRapid => Ok(Box::new(Vcsel::new(config.object, calibration.clone())?)),
-        LightSource::HybridHd => Ok(Box::new(Hybrid::new(config.object, calibration.clone())?)),
-        other => Err(DriverError::InvalidParameter(format!("{} is not implemented for the POP 4 yet", other.label()))),
+    let object = config.object;
+    match kind(config.light, config.tracking) {
+        Some(Kind::Marker) => Ok(Box::new(camera(MarkerStream::new(object, calibration.clone())?, config, MarkerStream::with_camera))),
+        Some(Kind::FullField) => Ok(Box::new(camera(FullField::new(object, calibration.clone())?, config, FullField::with_camera))),
+        Some(Kind::LinesWithDots) => Ok(Box::new(LinesWithDots::new(object, calibration.clone())?)),
+        Some(Kind::Laser) => Ok(Box::new(LaserLines::new(config.light, object, calibration)?)),
+        Some(Kind::Vcsel) => Ok(Box::new(Vcsel::new(object, calibration.clone())?)),
+        Some(Kind::Hybrid) => Ok(Box::new(Hybrid::new(object, calibration.clone())?)),
+        None => Err(DriverError::InvalidParameter(format!("{} is not implemented for the POP 4 yet", config.light.label()))),
     }
 }
 
