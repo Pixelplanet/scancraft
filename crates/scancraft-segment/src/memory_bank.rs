@@ -266,12 +266,6 @@ impl MemoryBank {
         if selected_cond.is_empty() {
             selected_cond = self.cond_frames.values().collect();
         }
-        if selected_cond.len() > max_cond {
-            selected_cond.sort_by_key(|e| e.frame_index.abs_diff(current_frame));
-            selected_cond.truncate(max_cond);
-            selected_cond.sort_by_key(|e| e.frame_index);
-        }
-
         // Up to `num_maskmem - 1` most recent non-conditioning frames strictly before `current_frame`.
         let max_recent = self.constants.num_maskmem.saturating_sub(1);
         let selected_recent: Vec<&MemoryEntry> = self
@@ -284,6 +278,19 @@ impl MemoryBank {
             .into_iter()
             .rev()
             .collect();
+
+        // When static memory blocks are small (e.g. mem2 = 2 blocks) and recent non-conditioning
+        // frames exist, reserve at least one block for the latest recent frame so multiple
+        // conditioning prompts never crowd out all temporal tracking memory.
+        let cond_cap = match self.constants.static_memory_blocks {
+            Some(target) if target >= 2 && !selected_recent.is_empty() => max_cond.min(target - 1),
+            _ => max_cond,
+        };
+        if selected_cond.len() > cond_cap {
+            selected_cond.sort_by_key(|e| e.frame_index.abs_diff(current_frame));
+            selected_cond.truncate(cond_cap);
+            selected_cond.sort_by_key(|e| e.frame_index);
+        }
 
         if selected_cond.is_empty() && selected_recent.is_empty() {
             return None;
@@ -558,5 +565,29 @@ mod tests {
         // 1 conditioning + 3 recent = 4 active blocks => all 64 spatial tokens active (0.0)
         assert!(bias_late[..64].iter().all(|&v| v == 0.0));
         cfg.static_memory_blocks = None;
+    }
+
+    #[test]
+    fn mem2_keeps_a_recent_frame_even_with_two_conditioning_prompts() {
+        let cfg = ModelConstants {
+            image_size: 512,
+            num_maskmem: 2,
+            max_object_pointers_in_encoder: 8,
+            spatial_tokens_per_memory_block: 16,
+            static_memory_blocks: Some(2),
+            static_pointer_tokens: Some(8 * 4),
+            has_memory_attn_mask: true,
+            memory_temporal_positional_encoding: Some(vec![vec![1.0; 64], vec![10.0; 64]]),
+            ..ModelConstants::default()
+        };
+        let mut bank = MemoryBank::new(cfg.clone());
+        // Initial prompt (frame 0), recent frame (frame 2), correction prompt (frame 3).
+        bank.insert(dummy_entry(0, true, &cfg)).unwrap();
+        bank.insert(dummy_entry(2, false, &cfg)).unwrap();
+        bank.insert(dummy_entry(3, true, &cfg)).unwrap();
+        let assembled = bank.assemble_for_frame(4).expect("assembled");
+        // Block 0 gets conditioning slot (pos + 10.0 = 10.5); Block 1 gets recent frame 2 (slot 0 -> pos + 1.0 = 1.5).
+        assert!((assembled.spatial_memory_pos[0] - 10.5).abs() < 1e-5);
+        assert!((assembled.spatial_memory_pos[16 * 64] - 1.5).abs() < 1e-5);
     }
 }

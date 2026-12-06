@@ -246,18 +246,30 @@ impl Sam2VideoSegmenter {
         if prompt.is_empty() {
             return Err(SegmentError::InvalidInput("add_prompt requires at least one point or box".into()));
         }
-        self.step_internal(frame_index, image, Some(prompt))
+        self.step_internal(frame_index, image, Some(prompt), true)
     }
 
     /// Propagates the tracked object mask into `image` at `frame_index` using the memory bank.
     pub fn propagate(&mut self, frame_index: u64, image: &RgbImage) -> Result<FrameMask> {
+        self.propagate_with_memory(frame_index, image, true)
+    }
+
+    /// Propagates the tracked object mask into `image` at `frame_index`, optionally skipping
+    /// `memory_encoder` when `store_in_memory` is `false`.
+    pub fn propagate_with_memory(&mut self, frame_index: u64, image: &RgbImage, store_in_memory: bool) -> Result<FrameMask> {
         if self.bank.is_empty() {
             return Err(SegmentError::NoPrompt);
         }
-        self.step_internal(frame_index, image, None)
+        self.step_internal(frame_index, image, None, store_in_memory)
     }
 
-    fn step_internal(&mut self, frame_index: u64, image: &RgbImage, prompt: Option<&FramePrompt>) -> Result<FrameMask> {
+    fn step_internal(
+        &mut self,
+        frame_index: u64,
+        image: &RgbImage,
+        prompt: Option<&FramePrompt>,
+        store_in_memory: bool,
+    ) -> Result<FrameMask> {
         let total_t0 = Instant::now();
         let model_size = self.graphs.constants.image_size;
 
@@ -304,23 +316,30 @@ impl Sam2VideoSegmenter {
         let mask_decoder_ms = t3.elapsed().as_secs_f32() * 1000.0;
 
         let is_from_pts = prompt.is_some();
-        let t4 = Instant::now();
-        let (memory_tokens, memory_pos_enc) = self.graphs.encode_memory(
-            &vfeats.feats2,
-            &decoded.high_res_mask,
-            decoded.object_score_logit,
-            is_from_pts,
-        )?;
-        let memory_encoder_ms = t4.elapsed().as_secs_f32() * 1000.0;
-
-        self.bank.insert(MemoryEntry {
-            frame_index,
-            memory_tokens,
-            memory_pos_enc,
-            object_pointer: decoded.object_pointer,
-            object_score_logit: decoded.object_score_logit,
-            is_conditioning: is_from_pts,
-        })?;
+        let good_enough_for_memory = decoded.object_score_logit > self.config.min_object_score
+            && decoded.iou_score >= self.config.min_iou;
+        let encode_this = is_from_pts || (store_in_memory && good_enough_for_memory);
+        let memory_encoder_ms = if encode_this {
+            let t4 = Instant::now();
+            let (memory_tokens, memory_pos_enc) = self.graphs.encode_memory(
+                &vfeats.feats2,
+                &decoded.high_res_mask,
+                decoded.object_score_logit,
+                is_from_pts,
+            )?;
+            let elapsed = t4.elapsed().as_secs_f32() * 1000.0;
+            self.bank.insert(MemoryEntry {
+                frame_index,
+                memory_tokens,
+                memory_pos_enc,
+                object_pointer: decoded.object_pointer,
+                object_score_logit: decoded.object_score_logit,
+                is_conditioning: is_from_pts,
+            })?;
+            elapsed
+        } else {
+            0.0
+        };
 
         let t5 = Instant::now();
         let hr_slice = decoded.high_res_mask.as_slice().ok_or_else(|| SegmentError::InvalidShape {

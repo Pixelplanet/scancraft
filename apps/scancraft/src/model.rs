@@ -635,6 +635,8 @@ pub struct ScanUpdate {
     pub ai_mask_overlay: Option<ColorImage>,
     /// Live AI segmentation IoU score (0..1) and active provider label.
     pub ai_status: Option<(f32, String)>,
+    /// Device index of `color_image` / `ai_mask_overlay`, so clicks map back to that frame.
+    pub color_frame_index: Option<u64>,
     /// For a pass started inside the project model: whether it has located itself yet.
     pub seed: Option<SeedState>,
     /// Markers (or other features) of this frame, for the camera view and the 3D view.

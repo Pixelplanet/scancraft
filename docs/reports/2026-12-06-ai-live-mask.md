@@ -85,3 +85,50 @@ Changes made:
 - DXGI adapter `driver_version` queried via `IDXGIDevice` `CheckInterfaceSupport` in `scancraft-segment::runtime`.
 - Persistent `selection-cache.json` (`app_version`, ORT/DML pins, GPU adapter + driver version, installed variant pins) in `ai_pack.rs` caching both the winning live variant/provider and the 1024 post-scan provider, plus `user_override_variant`, `Re-run Benchmark`, and background warm-up when enabling the live mask or starting Live Preview.
 
+---
+
+## 3. Step 3 & 4A: Pose-warped live mask, Z-buffer occlusion check, age erosion, and UI workflow
+
+### 3.1 Architecture choice & optimizations
+
+1. **Pose warping + Z-buffer occlusion check (`worker.rs`, `live_ai.rs`)**:
+   - Chosen over geometric model reprojection as primary path because during the first second of scanning or while moving into new views, the fused object model does not yet cover newly seen geometry; projecting a partial model would clip new surfaces away.
+   - `scan_worker` records `(frame_index, Transform)` in a 64-entry `pose_history` and raw `(frame_index, DepthMap)` in a 24-entry `depth_history`, predicts `T_t` via rigid world-frame orbit step extrapolation `step_mat = T_1 * T_0^-1` (`predict_rel_sensor_m_from_t`), and passes `rel_sensor_m_from_t = T_m^-1 * T_t` plus `mask_depth` to `mask_depth_map_warped`.
+   - `mask_depth_map_warped` projects each live depth pixel back into frame `m`'s depth optical frame (`mask_depth`) and rejects any point with `m_opt.z > z_m_obs + 15.0` mm so disoccluded turntable/background behind the object in frame `m` cannot leak through `m`'s depthless 2D silhouette.
+   - Fixed `cuts_depth` in `worker.rs` so `TurntableContinuous` / `TurntableStep` + `FullFieldHd` (`pipeline.depth.name() == "turntable"`) is allowed to cut and fuse instead of holding 100% as `NoDepth`.
+2. **Time-based lag limit, separable age erosion, and memory optimizations**:
+   - Replaced fixed 12-frame `Lagging` cap with time-based `MAX_MASK_LAG_MS = 800` ms (`12` frames fallback when timestamps are `0`).
+   - Replaced quadratic mask erosion with separable `O(W * H)` `Mask2D::eroded`, eroding stale warped masks by `1..=3` px (toggleable via UI checkbox `"Trim mask edge when lagging"`).
+   - Fixed `memory_bank.rs` for `mem2` blocks (reserve a temporal slot alongside static conditioning blocks when prompts are active) and skipped `memory_encoder` + `bank.insert` when frames are not stored in memory (`video.rs`).
+   - Built inset overlays at `<= 480` px width (`build_live_inset_overlay` with `no_dist` fast path and `stride = 2`), only on changed `(frame_index, mask.device_index)`, reducing app overlay cost to `1.7–3.6 ms`.
+3. **IO binding / GPU tensor residency assessment**:
+   - From `FrameTimings` after Step 3 optimizations:
+     - `1024-fp32`: GPU (`vis=344 + mem_attn=314 + dec=25 + mem_enc=22` = **705 ms**, **97%**) vs CPU (`pre=17 + post=5` = **22 ms**, **3%**).
+     - `512-mem2-fp16`: GPU (`vis=67 + mem_attn=29 + dec=11 + mem_enc=5` = **112 ms**, **92%**) vs CPU (`pre=6 + post=3.5` = **9.5 ms**, **8%**).
+   - Because CPU tensor packing and post-processing take only `3–8%` (`9.5 ms` on 512, `22 ms` on 1024) while DirectML kernel execution is `92–97%`, DirectML IO binding for intermediate memory tensors is not warranted (`< 5 ms` ceiling).
+
+### 3.2 Before vs After simulator results (`baseline_simulator_live_mask`, `--release`)
+
+| Scenario | Variant | Before Held / Age / Leak | After Held | After Age (mean/max) | After `pose_err` | After Background Leak |
+| --- | --- | --- | ---: | ---: | ---: | --- |
+| Handheld still · Vase | `1024-fp32` | 93.3% / 10.0 / **0.0%** | 84.4% | 9.00 / 12 | 0.00 mm | **0 / 5,124 (0.0%)** |
+| Handheld orbit · Vase (15 fps) | `1024-fp32` | 90.0% / 8.5 / **3.5% (285)** | 88.3% | 9.00 / 12 | 0.50 mm | **0 / 6,027 (0.0%)** |
+| Handheld orbit · Block (15 fps) | `1024-fp32` | — | 88.3% | 9.00 / 12 | 0.62 mm | **0 / 1,802 (0.0%)** |
+| Handheld orbit · Block (POP4 6.5 fps) | `1024-fp32` | — | 92.5% | 4.00 / 5 | 7.54 mm | **0 / 1,857 (0.0%)** |
+| Handheld orbit · Canister (15 fps) | `1024-fp32` | 90.0% / 8.5 / **2.6% (99)** | 88.3% | 9.00 / 12 | 17.24 mm | **0 / 2,690 (0.0%)** |
+| Handheld orbit · Canister (POP4 6.5 fps) | `1024-fp32` | 55.0% / 8.2 / **6.3% (308)** | 92.5% | 4.00 / 5 | 12.42 mm | **0 / 2,892 (0.0%)** |
+| Turntable · Vase (15 fps) | `1024-fp32` | 100.0% held (`NoDepth` bug) | 65.0% | 9.00 / 12 | 3.71 mm | **0 / 1,597 (0.0%)** |
+| Handheld still · Vase | `512-mem2-fp16` | 31.1% / 9.1 / **0.0%** | **4.4%** | 3.37 / 4 | 0.79 mm | **0 / 5,846 (0.0%)** |
+| Handheld orbit · Vase (15 fps) | `512-mem2-fp16` | 13.3% / 8.8 / **14.3% (1,706)** | **3.3%** | 3.43 / 4 | 0.81 mm | **0 / 9,902 (0.0%)** |
+| Turntable · Vase (15 fps) | `512-mem2-fp16` | 100.0% held (`NoDepth` bug) | **10.0%** | 3.06 / 4 | 13.00 mm | **0 / 441 (0.0%)** |
+| Handheld orbit · Block (15 fps) | `512-mem2-fp16` | — | 3.3% | 3.38 / 4 | 38.34 mm | 2,971 / 6,133 (48.4%: `obj=2,223`) |
+| Handheld orbit · Canister (15 fps) | `512-mem2-fp16` | 8.3% / 8.8 / **11.0% (571)** | 3.3% | 3.38 / 4 | 140.06 mm | 293 / 4,703 (6.2%: `tt=108`) |
+| Handheld orbit · Canister (POP4 6.5 fps) | `512-mem2-fp16` | 5.0% / 4.7 / **9.0% (464)** | 2.5% | 1.00 / 1 | 252.43 mm | 807 / 5,650 (14.3%: `tt=363`) |
+
+Per-frame timings (`512-mem2-fp16`): SAM **110.0–120.8 ms/f** (`2.6×` faster than the `301–346 ms` baseline), `clone` **0.11–0.17 ms**, `anchor` **1.03–1.22 ms**, `overlay` **2.17–3.32 ms**, `mask_depth` (with warp + Z-buffer check) **4.98–6.98 ms**.
+
+Diagnostic note across all 4 `512` variants on `orbit15-block` and `pop4-canister`:
+- `512-mem2-fp16` (`118.8 ms`) vs `512-mem4-fp16` (`125.4 ms`) vs `512-mem2-fp32` (`140.3 ms`) vs `512-mem4-fp32` (`152.9 ms`) on `orbit15-block`: FP16 + 1 temporal memory slot (`mem2`) allowed SAM's mask on the small untextured block to jump onto neighboring Vase (`obj=4,788`), whereas `512-mem4-fp16` cut neighbor spill to `obj=532` and `512-mem4-fp32` eliminated neighbor spill completely (`obj=0`, `pose_err=7.84 mm`, `table_or_wall` bucket reflects ICP box shift in a scene without static table).
+- On `pop4-canister`, all four `512` variants ran every frame (`seg=38–39`, `age=1.00–1.82`) and drifted `251–259 mm` because `Canister` is a rotationally symmetric cylinder whose isolated depth frames cannot constrain yaw in point-to-plane ICP (regardless of mask quality).
+
+

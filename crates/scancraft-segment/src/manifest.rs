@@ -416,6 +416,9 @@ pub fn verify_sha256(path: &Path, expected_hex: &str) -> Result<()> {
 mod tests {
     use super::*;
     use std::io::Write;
+    use std::sync::Mutex;
+
+    static HASH_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     fn temp_file(name: &str, bytes: &[u8]) -> PathBuf {
         let path = std::env::temp_dir().join(format!("scancraft_segment_test_{}_{name}", std::process::id()));
@@ -426,6 +429,7 @@ mod tests {
 
     #[test]
     fn sha256_passes_and_detects_tampering() {
+        let _guard = HASH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let p = temp_file("hello.bin", b"scancraft-sam21");
         let digest = sha256_file(&p).unwrap();
         assert_eq!(digest.len(), 64);
@@ -479,6 +483,7 @@ mod tests {
 
     #[test]
     fn verify_sha256_uses_mtime_cache_and_persists_to_disk() {
+        let _guard = HASH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("scancraft_hash_cache_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();

@@ -480,8 +480,31 @@ pub fn scan_live_ai_controls(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
             kit::row(ui, "SAM 2.1", |ui| {
                 let unstable = iou < PostprocessConfig::default().min_iou;
                 let provider = hud.provider.as_deref().unwrap_or("");
-                kit::value_text(ui, &format!("IoU {iou:.2} · {provider}"), unstable);
+                let speed = hud.sam_ms.map(|ms| format!(" · ~{ms:.0} ms/f")).unwrap_or_default();
+                kit::value_text(ui, &format!("IoU {iou:.2} · {provider}{speed}"), unstable);
             });
+        }
+        if hud.mask_age_frames.is_some() || hud.mask_age_ms.is_some() {
+            kit::row(ui, "Mask lag", |ui| {
+                let lag = match (hud.mask_age_ms, hud.mask_age_frames) {
+                    (Some(ms), Some(f)) => format!("{ms} ms ({f} f)"),
+                    (None, Some(f)) => format!("{f} frames"),
+                    (Some(ms), None) => format!("{ms} ms"),
+                    (None, None) => unreachable!(),
+                };
+                let lagging = hud.phase == crate::live_ai::LivePhase::Lagging;
+                let suffix = (hud.erode_px > 0).then(|| format!(" · trimmed {} px", hud.erode_px)).unwrap_or_default();
+                kit::value_text(ui, &format!("{lag}{suffix}"), lagging);
+            });
+        }
+        let mut erode = app.settings.live_ai_erode;
+        if ui
+            .checkbox(&mut erode, "Trim mask edge when lagging")
+            .on_hover_text("Shrinks stale masks by a few pixels to keep background points out during fast motion")
+            .changed()
+        {
+            app.settings.live_ai_erode = erode;
+            app.sync_live_ai_setting();
         }
         if hud.held_frames > 0 {
             kit::row(ui, "Held back", |ui| kit::value_text(ui, &format!("{} frames not captured", thousands(hud.held_frames as usize)), true));

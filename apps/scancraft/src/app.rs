@@ -169,6 +169,8 @@ pub struct Settings {
     pub add_project_path: String,
     /// Optional live SAM 2.1 segmentation of RGB frames while capturing.
     pub live_ai_segment: bool,
+    /// Erode stale live AI masks slightly with age when lagging behind the camera.
+    pub live_ai_erode: bool,
 }
 
 impl Default for Settings {
@@ -214,6 +216,7 @@ impl Default for Settings {
             import_path: String::new(),
             add_project_path: String::new(),
             live_ai_segment: false,
+            live_ai_erode: true,
         }
     }
 }
@@ -777,6 +780,7 @@ pub struct ScanCraftApp {
     pub ai_startup_download: bool,
     pub live_ai: Arc<crate::worker::LiveAiState>,
     pub live_ai_status: Option<(f32, String)>,
+    pub live_color_frame_index: Option<u64>,
     /// The undo snapshot of the running job, pushed when it succeeds.
     pending_undo: Option<Snapshot>,
     /// A message shown over the view for a few seconds.
@@ -1023,6 +1027,7 @@ impl ScanCraftApp {
             ai_startup_download: false,
             live_ai,
             live_ai_status: None,
+            live_color_frame_index: None,
             pending_undo: None,
             toast: None,
             toast_action: None,
@@ -1467,6 +1472,7 @@ impl ScanCraftApp {
         self.previewing = false;
         self.preview_starting = false;
         self.updates = None;
+        self.live_color_frame_index = None;
         self.fps.clear();
         if let Some(conn) = &self.connection {
             let device = conn.device.clone();
@@ -2010,6 +2016,7 @@ impl ScanCraftApp {
                     self.selection = Some(Node::Pass(id));
                     self.paused_flag = Arc::new(AtomicBool::new(false));
                     self.live_ai_status = None;
+                    self.live_color_frame_index = None;
                     // The capture record of the pass: one session per capture.
                     let session = self.begin_capture_record(id, &scan_config, &config, &start, verb == "Continuing");
                     self.active_segment = session.as_ref().map(|(_, seg)| *seg);
@@ -2158,6 +2165,9 @@ impl ScanCraftApp {
             }
             if u.ai_status.is_some() {
                 self.live_ai_status = u.ai_status;
+            }
+            if u.color_frame_index.is_some() {
+                self.live_color_frame_index = u.color_frame_index;
             }
             if !u.rgb_keyframes.is_empty() {
                 if let Some(pass) = self.active_pass.and_then(|id| self.passes.iter_mut().find(|p| p.id == id)) {
@@ -3490,20 +3500,26 @@ impl ScanCraftApp {
     }
 
     pub fn sync_live_ai_setting(&mut self) {
+        let was_enabled = self.live_ai.is_enabled();
         self.live_ai.set_enabled(self.settings.live_ai_segment);
+        self.live_ai.set_erode_enabled(self.settings.live_ai_erode);
         if self.settings.live_ai_segment {
+            if !was_enabled {
+                self.inset_view = InsetView::Color;
+            }
             if self.ai_status.ready && self.ai_status.models_dir.is_dir() && self.ai_status.runtime_dir.is_dir() {
                 self.ai_engine.warm_up_live();
             }
         } else {
             self.live_ai_status = None;
             self.ai_mask_texture = None;
+            self.live_color_frame_index = None;
         }
     }
 
     /// A click, exclusion or box on the live colour view.
     pub fn trigger_live_ai(&mut self, action: crate::live_ai::LiveAction) {
-        self.live_ai.act(action);
+        self.live_ai.act_on_frame(action, self.live_color_frame_index);
     }
 
     /// Whether a stream (Live Preview or a capture) is running that the live mask reports on.
@@ -3524,6 +3540,7 @@ impl ScanCraftApp {
         self.live_ai.reset();
         self.live_ai_status = None;
         self.ai_mask_texture = None;
+        self.live_color_frame_index = None;
     }
 
     pub fn ai_segment_blocked(&self) -> Option<&'static str> {
@@ -13164,8 +13181,14 @@ mod tests {
         let text = live_ai_texts(&mut app, &ctx);
         assert!(text.contains("Capture only the locked object"), "the toggle is visible: {text}");
         assert!(!text.contains("Reset Mask"), "nothing to reset while it is off: {text}");
+        assert_eq!(app.inset_view, InsetView::Ir);
         app.settings.live_ai_segment = true;
         app.sync_live_ai_setting();
+        assert_eq!(app.inset_view, InsetView::Color, "enabling live AI switches the inset to Colour");
+        // The user can still switch back while Live AI stays on.
+        app.inset_view = InsetView::Ir;
+        app.sync_live_ai_setting();
+        assert_eq!(app.inset_view, InsetView::Ir);
         // On, before a stream runs: what to do first.
         let text = live_ai_texts(&mut app, &ctx);
         assert!(text.contains("Reset Mask"), "{text}");

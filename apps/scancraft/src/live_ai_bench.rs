@@ -79,6 +79,7 @@ fn init_ort() -> (OrtRuntime, f32) {
 enum TargetObject {
     Vase,
     Canister,
+    Block,
 }
 
 impl TargetObject {
@@ -86,6 +87,7 @@ impl TargetObject {
         match self {
             Self::Vase => Vec3::new(0.0, 0.0, 55.0),
             Self::Canister => Vec3::new(66.0, 14.0, 38.0),
+            Self::Block => Vec3::new(-62.0, -14.0, 24.0),
         }
     }
 }
@@ -175,6 +177,7 @@ fn classify_fused_points(points: &[scancraft_core::Point3D], t_truth_from_tracke
         let is_target = match target {
             TargetObject::Vase => on_vase,
             TargetObject::Canister => on_canister,
+            TargetObject::Block => on_block,
         };
         if is_target {
             c.target += 1;
@@ -275,7 +278,7 @@ fn run_simulator_scenario(
     });
 
     let fused = tracker.lock().unwrap().fused_points();
-    let (summary, first_pose_row, received, ai_held) = {
+    let (summary, first_pose_row, last_pose_row, received, ai_held) = {
         let log = capture.lock().unwrap();
         let seg = &log.record.captures[0];
         let first_kf_row = log
@@ -284,29 +287,39 @@ fn run_simulator_scenario(
             .find(|r| r.keyframe.is_some())
             .or_else(|| log.rows.first())
             .cloned();
+        let last_kf_row = log.rows.iter().rev().find(|r| r.inliers > 0).cloned();
         (
             seg.live_ai_summary.clone().unwrap_or_default(),
             first_kf_row,
+            last_kf_row,
             seg.frames.received,
             seg.frames.ai_held,
         )
     };
 
-    let counts = if let Some(row) = first_pose_row {
+    let (counts, pose_err_mm) = if let Some(row) = first_pose_row {
         let pose = scancraft_core::Transform::from_rotation_translation(
             Quat::from_array(row.rotation).normalize(),
             Vec3::from_array(row.translation),
         );
         let truth = MockDevice::scan_truth(&scan_config, &motion, row.frame);
         let t_truth_from_tracker = truth.to_mat4() * pose.inverse().to_mat4();
-        classify_fused_points(&fused, t_truth_from_tracker, target)
+        let drift_mm = last_pose_row.map_or(0.0, |lr| {
+            let lp = scancraft_core::Transform::from_rotation_translation(
+                Quat::from_array(lr.rotation).normalize(),
+                Vec3::from_array(lr.translation),
+            );
+            let lt = MockDevice::scan_truth(&scan_config, &motion, lr.frame);
+            (t_truth_from_tracker.transform_point3(lp.translation) - lt.translation).length()
+        });
+        (classify_fused_points(&fused, t_truth_from_tracker, target), drift_mm)
     } else {
-        LeakCounts::default()
+        (LeakCounts::default(), 0.0)
     };
 
     let held_frac = if received > 0 { ai_held as f32 * 100.0 / received as f32 } else { 0.0 };
     println!(
-        "[{label}] variant={} provider={} recv={} seg={} skipped={} held={} ({:.1}%) fused={} target={} leak={} ({:.1}%: obj={}, tt={}, table={}) sam={:.1}ms (pre={:.1} vis={:.1} mem_attn={:.1} dec={:.1} mem_enc={:.1} post={:.1}) clone={:.2}ms anchor={:.2}ms overlay={:.2}ms mask_depth={:.2}ms age_mean={:.2} age_max={} held_reasons={:?}",
+        "[{label}] variant={} provider={} recv={} seg={} skipped={} held={} ({:.1}%) fused={} target={} leak={} ({:.1}%: obj={}, tt={}, table={}) pose_err={:.2}mm sam={:.1}ms (pre={:.1} vis={:.1} mem_attn={:.1} dec={:.1} mem_enc={:.1} post={:.1}) clone={:.2}ms anchor={:.2}ms overlay={:.2}ms mask_depth={:.2}ms age_mean={:.2} age_max={} held_reasons={:?}",
         summary.variant.as_deref().unwrap_or("-"),
         summary.provider.as_deref().unwrap_or("-"),
         received,
@@ -321,6 +334,7 @@ fn run_simulator_scenario(
         counts.other_objects,
         counts.turntable,
         counts.table_or_wall,
+        pose_err_mm,
         summary.sam_mean_ms,
         summary.sam_preprocess_mean_ms,
         summary.sam_vision_mean_ms,
@@ -413,6 +427,8 @@ fn baseline_simulator_live_mask() {
 
         run_simulator_scenario(&format!("{}-still-vase", variant.dir_name()), Arc::clone(&backend), TurntableMode::HandheldFreeform, still, 45, TargetObject::Vase);
         run_simulator_scenario(&format!("{}-orbit15-vase", variant.dir_name()), Arc::clone(&backend), TurntableMode::HandheldFreeform, orbit_15fps, 60, TargetObject::Vase);
+        run_simulator_scenario(&format!("{}-orbit15-block", variant.dir_name()), Arc::clone(&backend), TurntableMode::HandheldFreeform, orbit_15fps, 60, TargetObject::Block);
+        run_simulator_scenario(&format!("{}-pop4-block", variant.dir_name()), Arc::clone(&backend), TurntableMode::HandheldFreeform, orbit_pop4, 40, TargetObject::Block);
         run_simulator_scenario(&format!("{}-orbit15-canister", variant.dir_name()), Arc::clone(&backend), TurntableMode::HandheldFreeform, orbit_15fps, 60, TargetObject::Canister);
         run_simulator_scenario(&format!("{}-pop4-canister", variant.dir_name()), Arc::clone(&backend), TurntableMode::HandheldFreeform, orbit_pop4, 40, TargetObject::Canister);
         run_simulator_scenario(&format!("{}-turntable15-vase", variant.dir_name()), Arc::clone(&backend), TurntableMode::TurntableContinuous, turn_15fps, 20, TargetObject::Vase);

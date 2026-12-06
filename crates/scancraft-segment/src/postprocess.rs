@@ -119,29 +119,36 @@ impl Mask2D {
             return self.clone();
         }
         let (w, h) = (self.width as usize, self.height as usize);
-        let r = radius_px as isize;
+        let span = 2 * radius_px + 1;
         let mut out = vec![0u8; self.data.len()];
+        if w < span || h < span {
+            return Self { width: self.width, height: self.height, data: out };
+        }
+        let mut horiz = vec![0u8; self.data.len()];
         for y in 0..h {
-            for x in 0..w {
-                if self.data[y * w + x] <= 127 {
-                    continue;
+            let row = &self.data[y * w..(y + 1) * w];
+            let hrow = &mut horiz[y * w..(y + 1) * w];
+            let mut count: usize = row[..span].iter().filter(|&&v| v > 127).count();
+            if count == span {
+                hrow[radius_px] = 1;
+            }
+            for x in (radius_px + 1)..(w - radius_px) {
+                count += usize::from(row[x + radius_px] > 127);
+                count -= usize::from(row[x - radius_px - 1] > 127);
+                if count == span {
+                    hrow[x] = 1;
                 }
-                let mut keep = true;
-                'check: for dy in -r..=r {
-                    let yy = y as isize + dy;
-                    if yy < 0 || yy >= h as isize {
-                        keep = false;
-                        break;
-                    }
-                    for dx in -r..=r {
-                        let xx = x as isize + dx;
-                        if xx < 0 || xx >= w as isize || self.data[yy as usize * w + xx as usize] <= 127 {
-                            keep = false;
-                            break 'check;
-                        }
-                    }
-                }
-                if keep {
+            }
+        }
+        for x in radius_px..(w - radius_px) {
+            let mut count: usize = (0..span).map(|y| horiz[y * w + x] as usize).sum();
+            if count == span {
+                out[radius_px * w + x] = 255;
+            }
+            for y in (radius_px + 1)..(h - radius_px) {
+                count += horiz[(y + radius_px) * w + x] as usize;
+                count -= horiz[(y - radius_px - 1) * w + x] as usize;
+                if count == span {
                     out[y * w + x] = 255;
                 }
             }
@@ -316,5 +323,42 @@ mod tests {
         assert_eq!(e.foreground_count(), 9);
         assert!(e.is_foreground(3, 3));
         assert!(!e.is_foreground(1, 1));
+    }
+
+    #[test]
+    fn fast_erosion_matches_brute_force_reference() {
+        let (w, h) = (29usize, 23usize);
+        let mut data = vec![0u8; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                if (x >= 2 && x <= 25 && y >= 1 && y <= 20) && !(x == 12 && y == 10) && !(x == 19 && y == 5) {
+                    data[y * w + x] = 255;
+                }
+            }
+        }
+        let m = Mask2D { width: w as u32, height: h as u32, data };
+        for r in [0usize, 1, 2, 4, 15] {
+            let fast = m.eroded(r);
+            let ri = r as isize;
+            let mut ref_data = vec![0u8; w * h];
+            for y in 0..h {
+                for x in 0..w {
+                    let mut keep = true;
+                    'outer: for dy in -ri..=ri {
+                        for dx in -ri..=ri {
+                            let (xx, yy) = (x as isize + dx, y as isize + dy);
+                            if xx < 0 || yy < 0 || xx >= w as isize || yy >= h as isize || m.data[yy as usize * w + xx as usize] <= 127 {
+                                keep = false;
+                                break 'outer;
+                            }
+                        }
+                    }
+                    if keep {
+                        ref_data[y * w + x] = 255;
+                    }
+                }
+            }
+            assert_eq!(fast.data, ref_data, "mismatch at radius {r}");
+        }
     }
 }

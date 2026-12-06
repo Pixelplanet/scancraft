@@ -2,7 +2,8 @@
 //! pose and world-space points; and turn preview frames into previews and a distance reading.
 
 use eframe::egui::ColorImage;
-use scancraft_core::{DepthMap, PreviewFrame, RgbImage, SensorFrame};
+use scancraft_core::{DepthMap, PreviewFrame, RgbImage, SensorFrame, Transform};
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -293,6 +294,11 @@ pub async fn scan_worker(
         }
     };
     let mut ai = LiveAiRunner::new(Arc::clone(&live_ai));
+    let mut pose_history: VecDeque<(u64, Transform)> = VecDeque::with_capacity(64);
+    let mut depth_history: VecDeque<(u64, DepthMap)> = VecDeque::with_capacity(24);
+    let mut last_overlay_key: Option<(u64, u64)> = None;
+    let cuts_depth = pipeline.depth.name() == "on-device depth"
+        || (pipeline.depth.name() == "turntable" && scan_config.light == scancraft_driver::LightSource::FullFieldHd);
 
     // Points and keyframes are handed over once; an update the interface could not take yet
     // carries them into the next one.
@@ -327,9 +333,20 @@ pub async fn scan_worker(
         // run, the frame is held: previewed, not processed, nothing fused (`live_ai.rs`).
         let mut hold_for_ai = false;
         let mut track_only = false;
+        let mut rel_pose: Option<glam::Mat4> = None;
+        let raw_depth = if live_ai.is_enabled() { frame.depth.clone() } else { None };
+        if let Some(d) = raw_depth.as_ref() {
+            if depth_history.len() == 24 {
+                depth_history.pop_front();
+            }
+            depth_history.push_back((frame.frame_index, d.clone()));
+        }
         if live_ai.is_enabled() {
-            ai.step(frame.frame_index, frame.color.as_ref().map(|c| &c.image));
-            match ai.gate(frame.depth.as_ref(), frame.color.as_ref(), frame.frame_index, pipeline.depth.name() == "on-device depth") {
+            ai.step(frame.frame_index, frame.timestamp_ms, frame.color.as_ref().map(|c| &c.image));
+            let mask_dev_needed = ai.needs_warp_pose(frame.frame_index, frame.timestamp_ms);
+            rel_pose = mask_dev_needed.and_then(|mask_dev| predict_rel_sensor_m_from_t(&pose_history, mask_dev, frame.frame_index));
+            let mask_depth = mask_dev_needed.and_then(|mask_dev| depth_history.iter().rfind(|&&(idx, _)| idx == mask_dev).map(|(_, d)| d));
+            match ai.gate(frame.depth.as_ref(), frame.color.as_ref(), frame.frame_index, frame.timestamp_ms, cuts_depth, rel_pose, mask_depth) {
                 Gate::Masked(depth) => frame.depth = Some(depth),
                 Gate::TrackOnly(depth) => {
                     frame.depth = Some(depth);
@@ -339,7 +356,7 @@ pub async fn scan_worker(
                 Gate::Hold => hold_for_ai = true,
             }
         } else {
-            ai.step(frame.frame_index, None);
+            ai.step(frame.frame_index, frame.timestamp_ms, None);
         }
 
         let (depth_image, distance) = match frame.depth.as_ref() {
@@ -351,10 +368,38 @@ pub async fn scan_worker(
         };
         let ir_image = frame.ir.as_ref().and_then(|ir| ir_preview(&ir.left, 320));
         let color_image = frame.color.as_ref().and_then(|c| rgb_preview(&c.image, 320));
-        let (ai_mask_overlay, ai_status) = match ai.latest() {
-            Some(m) if live_ai.is_enabled() => (Some(m.overlay.clone()), Some((m.iou, m.provider.clone()))),
-            _ => (None, None),
+        let color_frame_index = frame.color.as_ref().map(|_| frame.frame_index);
+        let mut overlay_ms_to_record: Option<f32> = None;
+        let (ai_mask_overlay, ai_status) = match (ai.latest(), frame.color.as_ref()) {
+            (Some(m), Some(col)) if live_ai.is_enabled() => {
+                let key = (frame.frame_index, m.device_index);
+                let overlay = if last_overlay_key != Some(key) {
+                    last_overlay_key = Some(key);
+                    let t0 = std::time::Instant::now();
+                    let ov = crate::live_ai::build_live_inset_overlay(
+                        &col.image,
+                        raw_depth.as_ref(),
+                        col.camera.as_deref(),
+                        &m.mask,
+                        rel_pose,
+                        480,
+                    );
+                    overlay_ms_to_record = Some(t0.elapsed().as_secs_f32() * 1000.0);
+                    Some(ov)
+                } else {
+                    None
+                };
+                (overlay, Some((m.iou, m.provider.clone())))
+            }
+            (Some(m), None) if live_ai.is_enabled() => (None, Some((m.iou, m.provider.clone()))),
+            _ => {
+                last_overlay_key = None;
+                (None, None)
+            }
         };
+        if let Some(ms) = overlay_ms_to_record {
+            ai.record_overlay_ms(ms);
+        }
 
         // The tracker fuses only frames it could align and hands back just the newly seen
         // surface, so holding still or losing track never stacks duplicate points.
@@ -368,7 +413,10 @@ pub async fn scan_worker(
             let Ok(mut tracker) = tracker.lock() else { break WorkerEndReason::Failed };
             // A frame the tracker could not use at all (no model, an empty mask) is no update.
             tracking = pipeline.track_only(&frame, &mut tracker).filter(|s| s.state == scancraft_slam::TrackingState::Lost || s.inliers > 0);
-            if tracking.is_some() {
+            if let Some(status) = &tracking {
+                if status.state != scancraft_slam::TrackingState::Lost {
+                    push_pose_history(&mut pose_history, frame.frame_index, status.current_pose);
+                }
                 seed = Some(tracker.seed_state()).filter(|s| *s != scancraft_slam::SeedState::None);
             }
             drop(tracker);
@@ -383,6 +431,9 @@ pub async fn scan_worker(
             let status = pipeline.process(&frame, &mut tracker);
             let proc_ms = t0.elapsed().as_secs_f32() * 1000.0;
             if let Some(status) = status {
+                if status.state != scancraft_slam::TrackingState::Lost {
+                    push_pose_history(&mut pose_history, frame.frame_index, status.current_pose);
+                }
                 new_points = tracker.take_new_points();
                 pipeline.colorize(&mut new_points);
                 keyframe = status.keyframe.and_then(|id| tracker.keyframes().iter().find(|k| k.id == id)).map(KeyframeInfo::of);
@@ -444,6 +495,7 @@ pub async fn scan_worker(
             rgb_keyframes: std::mem::take(&mut carried_rgb_keyframes),
             ai_mask_overlay,
             ai_status,
+            color_frame_index,
             seed,
             overlay,
             rates,
@@ -519,24 +571,130 @@ fn log_frame(
     }
 }
 
+const POSE_HISTORY_CAP: usize = 64;
+
+fn push_pose_history(history: &mut VecDeque<(u64, Transform)>, frame_index: u64, pose: Transform) {
+    if history.back().is_some_and(|&(idx, _)| idx == frame_index) {
+        if let Some(back) = history.back_mut() {
+            back.1 = pose;
+        }
+        return;
+    }
+    if history.len() == POSE_HISTORY_CAP {
+        history.pop_front();
+    }
+    history.push_back((frame_index, pose));
+}
+
+fn interpolate_transform(a: &Transform, b: &Transform, t: f32) -> Transform {
+    Transform {
+        translation: a.translation.lerp(b.translation, t),
+        rotation: a.rotation.slerp(b.rotation, t),
+        scale: a.scale.lerp(b.scale, t),
+    }
+}
+
+fn lookup_pose(history: &VecDeque<(u64, Transform)>, target_idx: u64) -> Option<Transform> {
+    if let Some((_, p)) = history.iter().rfind(|&&(idx, _)| idx == target_idx) {
+        return Some(*p);
+    }
+    // Bracket interpolation when `mask_dev` falls between two tracked frames.
+    for w in 0..history.len().saturating_sub(1) {
+        let (ia, pa) = history[w];
+        let (ib, pb) = history[w + 1];
+        if ia < target_idx && target_idx < ib && ib > ia {
+            let alpha = (target_idx - ia) as f32 / (ib - ia) as f32;
+            return Some(interpolate_transform(&pa, &pb, alpha));
+        }
+    }
+    None
+}
+
+/// Predicts the relative rigid transform mapping frame `frame_index`'s sensor coordinates into
+/// `mask_dev`'s sensor coordinates (`p_sensor_m = M * p_sensor_t`).
+fn predict_rel_sensor_m_from_t(
+    history: &VecDeque<(u64, Transform)>,
+    mask_dev: u64,
+    frame_index: u64,
+) -> Option<glam::Mat4> {
+    let p_mask = lookup_pose(history, mask_dev)?;
+    let &(_, p1) = history.back()?;
+    let idx1 = history.back()?.0;
+    let p_t_mat = if frame_index <= idx1 {
+        lookup_pose(history, frame_index)?.to_mat4()
+    } else if history.len() >= 2 {
+        let (idx0, p0) = history[history.len() - 2];
+        let dt_hist = idx1.saturating_sub(idx0);
+        let dt_fwd = frame_index.saturating_sub(idx1);
+        if dt_hist == 0 {
+            p1.to_mat4()
+        } else {
+            let step_mat = p1.to_mat4() * p0.to_mat4().inverse();
+            let ratio = (dt_fwd as f32 / dt_hist as f32).min(6.0);
+            let full_steps = ratio.floor() as u32;
+            let frac = ratio - full_steps as f32;
+            let mut mat = p1.to_mat4();
+            for _ in 0..full_steps {
+                mat = step_mat * mat;
+            }
+            if frac > 1e-4 {
+                let next_mat = step_mat * mat;
+                let (s0, r0, t0) = mat.to_scale_rotation_translation();
+                let (s1, r1, t1) = next_mat.to_scale_rotation_translation();
+                mat = glam::Mat4::from_scale_rotation_translation(
+                    s0.lerp(s1, frac),
+                    r0.slerp(r1, frac),
+                    t0.lerp(t1, frac),
+                );
+            }
+            mat
+        }
+    } else {
+        p1.to_mat4()
+    };
+    Some(p_mask.inverse().to_mat4() * p_t_mat)
+}
+
 /// Process preview frames (aiming before a scan).
 ///
 /// With the live AI mask on, the colour view takes the clicks here too: the object is locked
 /// before the capture starts, and the capture continues from that lock.
 pub async fn preview_worker(mut frames: mpsc::Receiver<PreviewFrame>, ui: mpsc::Sender<ScanUpdate>, live_ai: Arc<LiveAiState>) {
     let mut ai = LiveAiRunner::new(Arc::clone(&live_ai));
+    let mut last_overlay_key: Option<(u64, u64)> = None;
     while let Some(mut frame) = frames.recv().await {
         while let Ok(newer) = frames.try_recv() {
             frame = newer;
         }
-        ai.step(frame.frame_index, frame.rgb_image.as_ref().filter(|_| live_ai.is_enabled()));
+        ai.step(frame.frame_index, frame.timestamp_ms, frame.rgb_image.as_ref().filter(|_| live_ai.is_enabled()));
         if live_ai.is_enabled() {
-            ai.publish_preview(frame.frame_index);
+            ai.publish_preview(frame.frame_index, frame.timestamp_ms);
         }
-        let (ai_mask_overlay, ai_status) = match ai.latest() {
-            Some(m) if live_ai.is_enabled() => (Some(m.overlay.clone()), Some((m.iou, m.provider.clone()))),
-            _ => (None, None),
+        let color_frame_index = frame.rgb_image.as_ref().map(|_| frame.frame_index);
+        let mut overlay_ms_to_record: Option<f32> = None;
+        let (ai_mask_overlay, ai_status) = match (ai.latest(), frame.rgb_image.as_ref()) {
+            (Some(m), Some(rgb)) if live_ai.is_enabled() => {
+                let key = (frame.frame_index, m.device_index);
+                let overlay = if last_overlay_key != Some(key) {
+                    last_overlay_key = Some(key);
+                    let t0 = std::time::Instant::now();
+                    let ov = crate::live_ai::build_live_inset_overlay(rgb, None, None, &m.mask, None, 480);
+                    overlay_ms_to_record = Some(t0.elapsed().as_secs_f32() * 1000.0);
+                    Some(ov)
+                } else {
+                    None
+                };
+                (overlay, Some((m.iou, m.provider.clone())))
+            }
+            (Some(m), None) if live_ai.is_enabled() => (None, Some((m.iou, m.provider.clone()))),
+            _ => {
+                last_overlay_key = None;
+                (None, None)
+            }
         };
+        if let Some(ms) = overlay_ms_to_record {
+            ai.record_overlay_ms(ms);
+        }
         let ir_image = frame.ir_image.as_ref().or(frame.rgb_image.as_ref()).and_then(|img| ir_preview(img, 320));
         let color_image = frame.rgb_image.as_ref().and_then(|img| rgb_preview(img, 320));
         let update = ScanUpdate {
@@ -550,6 +708,7 @@ pub async fn preview_worker(mut frames: mpsc::Receiver<PreviewFrame>, ui: mpsc::
             rgb_keyframes: Vec::new(),
             ai_mask_overlay,
             ai_status,
+            color_frame_index,
             seed: None,
             overlay: None,
             rates: None,
@@ -1004,5 +1163,75 @@ mod tests {
         let p = ir_preview(&img, 4).unwrap();
         assert_eq!(p.size, [4, 4]);
         assert!(p.pixels.iter().any(|c| c.r() == 255));
+    }
+
+    #[test]
+    fn turntable_full_field_hd_cuts_depth_and_fuses_with_live_ai_mask() {
+        let h = Harness::new(FakeBackend::new(OBJECT), true);
+        let backend = FakeBackend::new(OBJECT);
+        let live = Arc::new(LiveAiState::with_backend(backend));
+        live.set_lockstep(true);
+        live.set_enabled(true);
+        let mut config = scancraft_driver::ScanConfig::default();
+        config.light = scancraft_driver::LightSource::FullFieldHd;
+        config.turntable_mode = scancraft_driver::TurntableMode::TurntableContinuous;
+        config.color_texture = true;
+        let tracker = new_tracker(&worker_config());
+        let (frames, rx) = mpsc::channel(4);
+        let (tx, mut updates) = mpsc::channel(64);
+        h.rt.spawn(scan_worker(
+            rx,
+            tx,
+            worker_config(),
+            config.clone(),
+            tracker.clone(),
+            Arc::new(AtomicBool::new(false)),
+            live.clone(),
+            None,
+        ));
+        live.act(LiveAction::Include { nx: 0.5, ny: 0.5 });
+        let mut tracked_any = false;
+        h.rt.block_on(async {
+            for i in 1..=20u64 {
+                frames.send(MockDevice::scan_frame(&config, &h.motion, i)).await.unwrap();
+                let u = tokio::time::timeout(std::time::Duration::from_secs(60), updates.recv()).await.unwrap().unwrap();
+                if u.tracking.is_some() {
+                    tracked_any = true;
+                }
+            }
+        });
+        let hud = live.hud();
+        assert_eq!(hud.phase, LivePhase::Tracking, "turntable FullFieldHd held: {hud:?}");
+        assert_eq!(hud.held_frames, 0, "turntable FullFieldHd held frames: {hud:?}");
+        assert!(hud.masked_frames == 20 && tracked_any, "turntable FullFieldHd did not fuse after calibration: {hud:?}");
+        assert!(!tracker.lock().unwrap().fused_points().is_empty());
+    }
+
+    #[test]
+    fn predict_rel_sensor_m_from_t_tracks_circular_orbit_and_interpolates_mask_pose() {
+        let pivot = glam::Vec3::new(0.0, 350.0, 0.0);
+        let around_pivot = |deg: f32| -> Transform {
+            let rot = glam::Quat::from_rotation_z(deg.to_radians());
+            let translation = pivot - rot * pivot;
+            Transform::from_rotation_translation(rot, translation)
+        };
+        let mut history = VecDeque::new();
+        push_pose_history(&mut history, 10, around_pivot(0.0));
+        push_pose_history(&mut history, 11, around_pivot(5.0));
+        // Even with frame 13 missing from history, predict at frame 13 relative to frame 11:
+        // expected pose at frame 13 is +10° relative to frame 11 (2 steps of +5°).
+        let mat = predict_rel_sensor_m_from_t(&history, 10, 12).expect("warp pose");
+        // Check a point at the pivot stays fixed under p_sensor_m = M * p_sensor_t?
+        // At frame 10 -> 12 (10 deg orbit), p_sensor_10(pivot) == p_sensor_12(pivot) == pivot!
+        let p_in_10 = mat.transform_point3(pivot);
+        assert!((p_in_10 - pivot).length() < 1e-3, "pivot moved under circular warp: {p_in_10:?}");
+        // Bracket interpolation when `mask_dev = 11` lies between 10 and 12:
+        let mut sparse = VecDeque::new();
+        push_pose_history(&mut sparse, 10, around_pivot(0.0));
+        push_pose_history(&mut sparse, 12, around_pivot(10.0));
+        let mat_interp = predict_rel_sensor_m_from_t(&sparse, 11, 12).expect("interpolated warp");
+        let origin_in_11 = mat_interp.transform_point3(glam::Vec3::ZERO);
+        let expected_in_11 = around_pivot(5.0).inverse().transform_point3(around_pivot(10.0).transform_point3(glam::Vec3::ZERO));
+        assert!((origin_in_11 - expected_in_11).length() < 1.5, "{origin_in_11:?} vs {expected_in_11:?}");
     }
 }

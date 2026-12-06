@@ -11,21 +11,24 @@
 //! takes 100 ms or more on an iGPU); the worker never waits for it, except in lockstep mode
 //! (tests), where each frame is segmented before it is processed.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use eframe::egui::ColorImage;
+use eframe::egui::{Color32, ColorImage};
 use scancraft_core::{ColorFrame, DepthMap, RgbImage};
 use scancraft_io::capture::{LiveAiHeldReasons, LiveAiSummary};
 use scancraft_segment::{FrameMask, FramePrompt, FrameTimings, Mask2D, PostprocessConfig, Sam2VideoSegmenter};
 
 use crate::ai_pack::{LiveEngineMeta, SharedAiEngine};
-use crate::ai_segment::build_overlay_image;
 
-/// A mask computed for a frame this many frames (or more) older than the one it would cut is
-/// not trusted: the AI fell behind, so the frame is held until it catches up.
+/// A mask computed for a frame this many milliseconds (or more) older than the current frame is
+/// held as lagging until the AI catches up.
+pub const MAX_MASK_LAG_MS: u64 = 800;
+
+/// Fallback frame-count lag limit when device timestamps are unavailable (`0`).
 pub const MAX_MASK_LAG_FRAMES: u64 = 12;
 
 /// What the user told the live mask, in image fractions (0..1, left/top first).
@@ -146,7 +149,7 @@ impl LivePhase {
             Self::NeedsClick => "Click the object in the colour view to start".to_string(),
             Self::Locking => "Locking onto the object…".to_string(),
             Self::Lost => "Mask lost · click the object again".to_string(),
-            Self::Lagging => "Waiting for the live AI mask · nothing is captured".to_string(),
+            Self::Lagging => "Waiting for the AI · nothing captured".to_string(),
             Self::NoColour => "No colour image for the live AI mask · nothing is captured".to_string(),
             Self::NoDepth => "Live AI mask needs the scanner's own depth in this mode · nothing is captured".to_string(),
             Self::Unavailable(e) => format!("Live AI mask unavailable · nothing is captured ({e})"),
@@ -164,29 +167,49 @@ pub struct LiveHud {
     pub held_frames: u64,
     /// Frames of this session cut to the mask and processed.
     pub masked_frames: u64,
+    pub mask_age_ms: Option<u64>,
+    pub mask_age_frames: Option<u64>,
+    pub sam_ms: Option<f32>,
+    pub erode_px: usize,
 }
 
 impl Default for LiveHud {
     fn default() -> Self {
-        Self { phase: LivePhase::Off, iou: None, provider: None, held_frames: 0, masked_frames: 0 }
+        Self {
+            phase: LivePhase::Off,
+            iou: None,
+            provider: None,
+            held_frames: 0,
+            masked_frames: 0,
+            mask_age_ms: None,
+            mask_age_frames: None,
+            sam_ms: None,
+            erode_px: 0,
+        }
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PendingAction {
+    action: LiveAction,
+    target_frame: Option<u64>,
 }
 
 #[derive(Default)]
 struct Pending {
-    actions: Vec<LiveAction>,
+    actions: Vec<PendingAction>,
     reset: bool,
 }
 
 impl Pending {
     /// Whether the queue holds a new lock (a click or a box).
     fn has_lock(&self) -> bool {
-        self.actions.iter().any(|a| matches!(a, LiveAction::Include { .. } | LiveAction::Box { .. }))
+        self.actions.iter().any(|a| matches!(a.action, LiveAction::Include { .. } | LiveAction::Box { .. }))
     }
 
     /// Puts back what a busy helper could not take. A lock asked for since then replaces what is
     /// put back (a new object, not a second point on the first), so only the newest survives.
-    fn requeue(&mut self, actions: Vec<LiveAction>, reset: bool) {
+    fn requeue(&mut self, actions: Vec<PendingAction>, reset: bool) {
         self.reset |= reset;
         if !self.has_lock() {
             self.actions.splice(0..0, actions);
@@ -208,6 +231,7 @@ struct Memo {
 /// Shared control state of the live mask: what the user asked, what the AI reported.
 pub struct LiveAiState {
     pub enabled: AtomicBool,
+    pub erode_enabled: AtomicBool,
     backend: Arc<dyn LiveBackend>,
     pending: Mutex<Pending>,
     memo: Mutex<Memo>,
@@ -226,6 +250,7 @@ impl LiveAiState {
     pub fn with_backend(backend: Arc<dyn LiveBackend>) -> Self {
         Self {
             enabled: AtomicBool::new(false),
+            erode_enabled: AtomicBool::new(true),
             backend,
             pending: Mutex::new(Pending::default()),
             memo: Mutex::new(Memo::default()),
@@ -239,6 +264,14 @@ impl LiveAiState {
         self.enabled.load(Ordering::Relaxed)
     }
 
+    pub fn is_erode_enabled(&self) -> bool {
+        self.erode_enabled.load(Ordering::Relaxed)
+    }
+
+    pub fn set_erode_enabled(&self, on: bool) {
+        self.erode_enabled.store(on, Ordering::SeqCst);
+    }
+
     pub fn set_enabled(&self, on: bool) {
         let prev = self.enabled.swap(on, Ordering::SeqCst);
         if !on || !prev {
@@ -250,7 +283,13 @@ impl LiveAiState {
     }
 
     /// Queues a click or box for the next colour frame.
+    #[cfg(test)]
     pub fn act(&self, action: LiveAction) {
+        self.act_on_frame(action, None);
+    }
+
+    /// Queues a click or box anchored to `target_frame` (the displayed colour frame index, if known).
+    pub fn act_on_frame(&self, action: LiveAction, target_frame: Option<u64>) {
         let action = action.clamped();
         let mut p = lock(&self.pending);
         // A click or box names a new object and replaces whatever was queued before it (two
@@ -258,7 +297,7 @@ impl LiveAiState {
         if matches!(action, LiveAction::Include { .. } | LiveAction::Box { .. }) {
             p.actions.clear();
         }
-        p.actions.push(action);
+        p.actions.push(PendingAction { action, target_frame });
     }
 
     /// Forgets the locked object: nothing is fused until the next click.
@@ -296,10 +335,12 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 struct Job {
     /// Rising across streams.
     index: u64,
-    /// The device's own index (for the lag check).
+    /// The device's own index (for pose-warp lookup and fallback lag check).
     device_index: u64,
+    /// Device timestamp in milliseconds (for time-based lag check).
+    timestamp_ms: u64,
     rgb: RgbImage,
-    actions: Vec<LiveAction>,
+    actions: Vec<PendingAction>,
     reset: bool,
     /// Which lock this frame belongs to: an answer of an older one is dropped.
     epoch: u64,
@@ -308,6 +349,7 @@ struct Job {
 /// A segmentation result for one frame.
 pub struct LiveMaskOutput {
     pub device_index: u64,
+    pub timestamp_ms: u64,
     pub mask: Arc<Mask2D>,
     pub tracking: bool,
     pub iou: f32,
@@ -318,7 +360,6 @@ pub struct LiveMaskOutput {
     pub timings: FrameTimings,
     pub anchor_ms: f32,
     pub overlay_ms: f32,
-    pub overlay: ColorImage,
 }
 
 enum Reply {
@@ -343,14 +384,14 @@ fn run_job(seg: &mut dyn LiveSession, meta: &LiveBackendMeta, job: &Job, memo: &
     }
     let (w, h) = (job.rgb.width.saturating_sub(1) as f32, job.rgb.height.saturating_sub(1) as f32);
     let px = |nx: f32, ny: f32| (nx * w, ny * h);
-    let fresh = job.actions.iter().any(|a| matches!(a, LiveAction::Include { .. } | LiveAction::Box { .. }));
+    let fresh = job.actions.iter().any(|a| matches!(a.action, LiveAction::Include { .. } | LiveAction::Box { .. }));
     let (locked, anchor) = {
         let m = lock(memo);
         (m.locked, m.anchor)
     };
     let mut prompt = FramePrompt::default();
     for a in &job.actions {
-        match *a {
+        match a.action {
             LiveAction::Include { nx, ny } if fresh => {
                 let (x, y) = px(nx, ny);
                 prompt = prompt.with_point(x, y, true);
@@ -396,12 +437,9 @@ fn run_job(seg: &mut dyn LiveSession, meta: &LiveBackendMeta, job: &Job, memo: &
                 m.anchor = anchor;
                 m.last_index = Some(job.index);
             }
-            let t_overlay = Instant::now();
-            let overlay = build_overlay_image(&job.rgb, &mask, &[]);
-            let overlay_ms = t_overlay.elapsed().as_secs_f32() * 1000.0;
             let ft = &fm.timings;
             log::debug!(
-                "live_ai frame={} idx={} sam={:.2}ms (pre={:.2} vis={:.2} mem_attn={:.2} dec={:.2} mem_enc={:.2} post={:.2}) anchor={:.2}ms overlay={:.2}ms iou={:.3} tracked={}",
+                "live_ai frame={} idx={} sam={:.2}ms (pre={:.2} vis={:.2} mem_attn={:.2} dec={:.2} mem_enc={:.2} post={:.2}) anchor={:.2}ms iou={:.3} tracked={}",
                 job.device_index,
                 job.index,
                 ft.total_ms,
@@ -412,12 +450,12 @@ fn run_job(seg: &mut dyn LiveSession, meta: &LiveBackendMeta, job: &Job, memo: &
                 ft.memory_encoder_ms,
                 ft.postprocess_ms,
                 anchor_ms,
-                overlay_ms,
                 fm.iou_score,
                 !fm.status.is_lost()
             );
             Reply::Mask(LiveMaskOutput {
                 device_index: job.device_index,
+                timestamp_ms: job.timestamp_ms,
                 tracking: !fm.status.is_lost(),
                 iou: fm.iou_score,
                 provider: meta.summary.clone(),
@@ -426,8 +464,7 @@ fn run_job(seg: &mut dyn LiveSession, meta: &LiveBackendMeta, job: &Job, memo: &
                 engine_load_ms: meta.load_ms,
                 timings: fm.timings,
                 anchor_ms,
-                overlay_ms,
-                overlay,
+                overlay_ms: 0.0,
                 mask,
             })
         }
@@ -498,6 +535,7 @@ struct LiveStats {
     clone_count: u64,
     anchor_sum_ms: f64,
     overlay_sum_ms: f64,
+    overlay_count: u64,
     mask_depth_sum_ms: f64,
     mask_depth_count: u64,
     mask_age_sum: u64,
@@ -525,7 +563,7 @@ impl LiveStats {
             sam_postprocess_mean_ms: mean_seg(self.sam_postprocess_sum_ms),
             clone_mean_ms: if self.clone_count > 0 { (self.clone_sum_ms / self.clone_count as f64) as f32 } else { 0.0 },
             anchor_mean_ms: mean_seg(self.anchor_sum_ms),
-            overlay_mean_ms: mean_seg(self.overlay_sum_ms),
+            overlay_mean_ms: if self.overlay_count > 0 { (self.overlay_sum_ms / self.overlay_count as f64) as f32 } else { 0.0 },
             mask_depth_mean_ms: if self.mask_depth_count > 0 { (self.mask_depth_sum_ms / self.mask_depth_count as f64) as f32 } else { 0.0 },
             mask_age_mean_frames: if self.mask_age_count > 0 { self.mask_age_sum as f32 / self.mask_age_count as f32 } else { 0.0 },
             mask_age_max_frames: self.mask_age_max,
@@ -549,6 +587,8 @@ pub struct LiveAiRunner {
     held: u64,
     masked: u64,
     stats: LiveStats,
+    recent_rgb: VecDeque<(u64, u64, RgbImage)>,
+    eroded_cache: Option<(u64, usize, Arc<Mask2D>)>,
 }
 
 impl LiveAiRunner {
@@ -590,6 +630,8 @@ impl LiveAiRunner {
             held: 0,
             masked: 0,
             stats: LiveStats::default(),
+            recent_rgb: VecDeque::with_capacity(8),
+            eroded_cache: None,
         }
     }
 
@@ -643,10 +685,12 @@ impl LiveAiRunner {
 
     /// Hands the AI this frame's colour image with whatever the user asked since the last one,
     /// and takes its newest answer. Call once per frame, before [`Self::gate`].
-    pub fn step(&mut self, device_index: u64, rgb: Option<&RgbImage>) {
+    pub fn step(&mut self, device_index: u64, timestamp_ms: u64, rgb: Option<&RgbImage>) {
         if !self.state.is_enabled() {
             self.latest = None;
             self.pending_prompt = false;
+            self.recent_rgb.clear();
+            self.eroded_cache = None;
             return;
         }
         let lockstep = self.state.lockstep.load(Ordering::SeqCst);
@@ -661,6 +705,15 @@ impl LiveAiRunner {
             self.epoch += 1;
             self.latest = None;
             self.pending_prompt = false;
+            self.eroded_cache = None;
+        }
+        if let Some(img) = rgb {
+            if self.recent_rgb.back().is_none_or(|(idx, _, _)| *idx != device_index) {
+                if self.recent_rgb.len() >= 8 {
+                    self.recent_rgb.pop_front();
+                }
+                self.recent_rgb.push_back((device_index, timestamp_ms, img.clone()));
+            }
         }
         let Some(rgb) = rgb else {
             // No colour image this frame: the request waits for the next one.
@@ -669,17 +722,36 @@ impl LiveAiRunner {
             }
             return;
         };
-        let wants_prompt = actions.iter().any(|a| matches!(a, LiveAction::Include { .. } | LiveAction::Box { .. }));
+        let wants_prompt = actions.iter().any(|a| matches!(a.action, LiveAction::Include { .. } | LiveAction::Box { .. }));
         if wants_prompt {
             // A new lock: the old object's masks are no longer valid for the frames to come.
             self.epoch += 1;
+            self.eroded_cache = None;
         }
-        let t_clone = Instant::now();
-        let rgb_cloned = rgb.clone();
-        let clone_ms = t_clone.elapsed().as_secs_f32() * 1000.0;
+        // Map a prompt click/box back to the exact displayed frame when still in our short ring buffer.
+        let target_id = actions.iter().rev().find_map(|a| a.target_frame);
+        let (job_dev_idx, job_ts_ms, job_rgb, clone_ms) = if let Some((tid, tts, trgb)) =
+            target_id.and_then(|tf| self.recent_rgb.iter().rev().find(|(id, _, _)| *id == tf))
+        {
+            let t_clone = Instant::now();
+            let c = trgb.clone();
+            (*tid, *tts, c, t_clone.elapsed().as_secs_f32() * 1000.0)
+        } else {
+            let t_clone = Instant::now();
+            let c = rgb.clone();
+            (device_index, timestamp_ms, c, t_clone.elapsed().as_secs_f32() * 1000.0)
+        };
         self.stats.clone_sum_ms += clone_ms as f64;
         self.stats.clone_count += 1;
-        let job = Job { index: self.map_index(device_index), device_index, rgb: rgb_cloned, actions, reset, epoch: self.epoch };
+        let job = Job {
+            index: self.map_index(device_index),
+            device_index: job_dev_idx,
+            timestamp_ms: job_ts_ms,
+            rgb: job_rgb,
+            actions,
+            reset,
+            epoch: self.epoch,
+        };
         let sent = if lockstep {
             self.jobs.send(job).map_err(|_| None)
         } else {
@@ -720,38 +792,81 @@ impl LiveAiRunner {
         self.latest.as_ref().and_then(|r| r.as_ref().ok())
     }
 
+    /// Returns the mask's `device_index` when the current frame differs from the mask's frame
+    /// and a pose warp from `frame_index` to `mask.device_index` would refine the cut or track-only
+    /// estimate.
+    pub fn needs_warp_pose(&self, frame_index: u64, frame_ts_ms: u64) -> Option<u64> {
+        let reason = self.hold_reason(frame_index, frame_ts_ms);
+        if matches!(reason, None | Some(LivePhase::Lost | LivePhase::Lagging)) {
+            let ai = self.latest()?;
+            (ai.device_index != frame_index).then_some(ai.device_index)
+        } else {
+            None
+        }
+    }
+
     /// Why a frame may not be fused, or `None` when its mask is good.
-    fn hold_reason(&self, frame_index: u64) -> Option<LivePhase> {
+    fn hold_reason(&self, frame_index: u64, frame_ts_ms: u64) -> Option<LivePhase> {
         match self.latest.as_ref() {
             None if self.pending_prompt => Some(LivePhase::Locking),
             None => Some(LivePhase::NeedsClick),
             Some(Err(e)) => Some(LivePhase::Unavailable(e.clone())),
             Some(Ok(ai)) if !ai.tracking || ai.iou < self.min_iou => Some(LivePhase::Lost),
-            Some(Ok(ai)) if frame_index.saturating_sub(ai.device_index) >= MAX_MASK_LAG_FRAMES => Some(LivePhase::Lagging),
+            Some(Ok(ai)) if is_lagging(frame_index, frame_ts_ms, ai.device_index, ai.timestamp_ms) => Some(LivePhase::Lagging),
             Some(Ok(_)) => None,
         }
     }
 
-    /// Cuts `depth` to the locked object, or says the frame must not be fused. Also publishes
-    /// the state for the interface. Call once per frame after [`Self::step`] while [`Self::active`].
-    ///
-    /// `cuts_depth` says whether the pipeline builds its geometry from `frame.depth` (the
-    /// scanner's own depth). Host-side stereo and laser lines ignore it, so a cut would not reach
-    /// the model: such a frame is held, never fused uncut.
-    pub fn gate(&mut self, depth: Option<&DepthMap>, color: Option<&ColorFrame>, frame_index: u64, cuts_depth: bool) -> Gate {
+    fn effective_mask(&mut self, ai_device_index: u64, mask: &Arc<Mask2D>, age_frames: u64, warped: bool) -> (Arc<Mask2D>, usize) {
+        if !self.state.is_erode_enabled() || age_frames == 0 {
+            return (Arc::clone(mask), 0);
+        }
+        let radius = age_erode_radius(age_frames, warped, mask.width);
+        if radius == 0 {
+            return (Arc::clone(mask), 0);
+        }
+        if let Some((cached_idx, cached_r, cached_mask)) = &self.eroded_cache {
+            if *cached_idx == ai_device_index && *cached_r == radius {
+                return (Arc::clone(cached_mask), radius);
+            }
+        }
+        let eroded = Arc::new(mask.eroded(radius));
+        self.eroded_cache = Some((ai_device_index, radius, Arc::clone(&eroded)));
+        (eroded, radius)
+    }
+
+    /// Cuts `depth` to the locked object (warped into `frame_index` when `rel_sensor_m_from_t` is
+    /// given and eroded gently with age), or says the frame must not be fused. Also publishes the
+    /// state for the interface. Call once per frame after [`Self::step`].
+    pub fn gate(
+        &mut self,
+        depth: Option<&DepthMap>,
+        color: Option<&ColorFrame>,
+        frame_index: u64,
+        frame_ts_ms: u64,
+        cuts_depth: bool,
+        rel_sensor_m_from_t: Option<glam::Mat4>,
+        mask_depth: Option<&DepthMap>,
+    ) -> Gate {
         let mut track_only = None;
         let mut mask_age_for_log = None;
         let mut mask_depth_ms_for_log = None;
-        let (phase, masked) = match self.hold_reason(frame_index) {
+        let mut hud_age_ms = None;
+        let mut hud_age_frames = None;
+        let mut hud_erode_px = 0usize;
+        let warped = rel_sensor_m_from_t.is_some();
+
+        let (phase, masked) = match self.hold_reason(frame_index, frame_ts_ms) {
             None if !cuts_depth => (LivePhase::NoDepth, None),
             Some(p) => {
                 // A mask that was good once (lost, or too old) still tells where the object is:
                 // enough for the tracker, never for fusion. Before the first lock, while locking
                 // and when the AI fails there is no such mask.
                 if matches!(p, LivePhase::Lost | LivePhase::Lagging) {
-                    if let (Some(d), Some(cam), Some(Ok(ai))) = (depth, color.and_then(|c| c.camera.as_deref()), self.latest.as_ref()) {
+                    if let (Some(d), Some(cam), Some(ai)) = (depth, color.and_then(|c| c.camera.as_deref()), self.latest.as_ref().and_then(|r| r.as_ref().ok())) {
+                        let mask = Arc::clone(&ai.mask);
                         let t0 = Instant::now();
-                        track_only = mask_depth_map(d, cam, &ai.mask);
+                        track_only = mask_depth_map_warped(d, cam, &mask, rel_sensor_m_from_t, mask_depth);
                         let dt = t0.elapsed().as_secs_f32() * 1000.0;
                         self.stats.mask_depth_sum_ms += dt as f64;
                         self.stats.mask_depth_count += 1;
@@ -760,13 +875,22 @@ impl LiveAiRunner {
                 }
                 (p, None)
             }
-            None => match (depth, color.and_then(|c| c.camera.as_deref()), self.latest()) {
+            None => match (depth, color.and_then(|c| c.camera.as_deref()), self.latest.as_ref().and_then(|r| r.as_ref().ok())) {
                 (None, ..) => (LivePhase::NoDepth, None),
                 (Some(_), None, _) => (LivePhase::NoColour, None),
                 (Some(d), Some(cam), Some(ai)) => {
-                    let age = frame_index.saturating_sub(ai.device_index);
+                    let ai_dev = ai.device_index;
+                    let ai_ts = ai.timestamp_ms;
+                    let age = frame_index.saturating_sub(ai_dev);
+                    let age_ms = (frame_ts_ms > 0 && ai_ts > 0).then(|| frame_ts_ms.saturating_sub(ai_ts));
+                    let raw_mask = Arc::clone(&ai.mask);
+                    let (eff_mask, erode_px) = self.effective_mask(ai_dev, &raw_mask, age, warped);
+                    hud_erode_px = erode_px;
+                    hud_age_frames = Some(age);
+                    hud_age_ms = age_ms;
+
                     let t0 = Instant::now();
-                    let cut = mask_depth_map(d, cam, &ai.mask);
+                    let cut = mask_depth_map_warped(d, cam, &eff_mask, rel_sensor_m_from_t, mask_depth);
                     let dt = t0.elapsed().as_secs_f32() * 1000.0;
                     self.stats.mask_depth_sum_ms += dt as f64;
                     self.stats.mask_depth_count += 1;
@@ -802,25 +926,49 @@ impl LiveAiRunner {
             }
         }
         log::debug!(
-            "live_ai gate frame={} phase={:?} age={:?} mask_depth_ms={:?}",
+            "live_ai gate frame={} phase={:?} age={:?} warped={} erode={} mask_depth_ms={:?}",
             frame_index,
             phase,
             mask_age_for_log,
+            warped,
+            hud_erode_px,
             mask_depth_ms_for_log
         );
-        let (iou, provider) = match self.latest() {
-            Some(ai) => (Some(ai.iou), Some(ai.provider.clone())),
-            None => (None, None),
+        let (iou, provider, sam_ms) = match self.latest() {
+            Some(ai) => {
+                if hud_age_frames.is_none() {
+                    hud_age_frames = Some(frame_index.saturating_sub(ai.device_index));
+                    hud_age_ms = (frame_ts_ms > 0 && ai.timestamp_ms > 0).then(|| frame_ts_ms.saturating_sub(ai.timestamp_ms));
+                }
+                (Some(ai.iou), Some(ai.provider.clone()), Some(ai.timings.total_ms))
+            }
+            None => (None, None, None),
         };
         let (held, masked_frames) = (self.held, self.masked);
         self.state.set_hud(|h| {
-            *h = LiveHud { phase, iou, provider, held_frames: held, masked_frames };
+            *h = LiveHud {
+                phase,
+                iou,
+                provider,
+                held_frames: held,
+                masked_frames,
+                mask_age_ms: hud_age_ms,
+                mask_age_frames: hud_age_frames,
+                sam_ms,
+                erode_px: hud_erode_px,
+            };
         });
         match (masked, track_only) {
             (Some(m), _) => Gate::Masked(m),
             (None, Some(m)) => Gate::TrackOnly(m),
             (None, None) => Gate::Hold,
         }
+    }
+
+    /// Records the time spent building the inset overlay for capture summary statistics.
+    pub fn record_overlay_ms(&mut self, overlay_ms: f32) {
+        self.stats.overlay_sum_ms += overlay_ms as f64;
+        self.stats.overlay_count += 1;
     }
 
     /// Timing and hold summary of the live AI mask in this runner, when it saw any frames.
@@ -830,46 +978,285 @@ impl LiveAiRunner {
 
     /// Publishes the phase of a stream that has no depth to cut (Live Preview): same states,
     /// without counting frames.
-    pub fn publish_preview(&mut self, frame_index: u64) {
-        let phase = self.hold_reason(frame_index).unwrap_or(LivePhase::Tracking);
-        let (iou, provider) = match self.latest() {
-            Some(ai) => (Some(ai.iou), Some(ai.provider.clone())),
-            None => (None, None),
+    pub fn publish_preview(&mut self, frame_index: u64, frame_ts_ms: u64) {
+        let phase = self.hold_reason(frame_index, frame_ts_ms).unwrap_or(LivePhase::Tracking);
+        let (iou, provider, age_frames, age_ms, sam_ms) = match self.latest() {
+            Some(ai) => (
+                Some(ai.iou),
+                Some(ai.provider.clone()),
+                Some(frame_index.saturating_sub(ai.device_index)),
+                (frame_ts_ms > 0 && ai.timestamp_ms > 0).then(|| frame_ts_ms.saturating_sub(ai.timestamp_ms)),
+                Some(ai.timings.total_ms),
+            ),
+            None => (None, None, None, None, None),
         };
         self.state.set_hud(|h| {
             h.phase = phase;
             h.iou = iou;
             h.provider = provider;
+            h.mask_age_frames = age_frames;
+            h.mask_age_ms = age_ms;
+            h.sam_ms = sam_ms;
+            h.erode_px = 0;
         });
     }
 }
 
-/// Keeps only the depth pixels whose colour-image position is inside the mask. A pixel that
-/// lands outside the colour image has no mask to judge it and goes too; a depth map without
-/// intrinsics cannot be placed at all (`None`: the frame is held, never passed uncut).
-pub fn mask_depth_map(depth: &DepthMap, cam: &scancraft_core::ColorCamera, mask: &Mask2D) -> Option<DepthMap> {
+fn is_lagging(frame_index: u64, frame_ts_ms: u64, ai_index: u64, ai_ts_ms: u64) -> bool {
+    if frame_ts_ms > 0 && ai_ts_ms > 0 {
+        frame_ts_ms.saturating_sub(ai_ts_ms) >= MAX_MASK_LAG_MS
+    } else {
+        frame_index.saturating_sub(ai_index) >= MAX_MASK_LAG_FRAMES
+    }
+}
+
+/// Mask border erosion radius in pixels for `age_frames` (`0` when fresh).
+pub fn age_erode_radius(age_frames: u64, warped: bool, mask_width: u32) -> usize {
+    if age_frames == 0 {
+        return 0;
+    }
+    let scale = (mask_width / 640).max(1) as usize;
+    let base = if warped {
+        ((age_frames + 1) / 2).min(3) as usize
+    } else {
+        (age_frames * 2).min(8) as usize
+    };
+    base * scale
+}
+
+/// Precomputes the rigid transforms taking frame `t`'s depth optical coordinates directly into
+/// mask frame `m`'s depth optical coordinates and mask frame `m`'s colour optical coordinates.
+fn depth_optical_to_mask_transforms(
+    cam: &scancraft_core::ColorCamera,
+    rel_sensor_m_from_t: Option<glam::Mat4>,
+) -> (glam::Mat3, glam::Vec3, glam::Mat3, glam::Vec3) {
+    match rel_sensor_m_from_t {
+        None => (glam::Mat3::IDENTITY, glam::Vec3::ZERO, cam.rotation, cam.translation),
+        Some(mat) => {
+            // optical -> scanner: (x, y, z) -> (x, z, -y)
+            let s_from_o = glam::Mat3::from_cols(glam::Vec3::X, -glam::Vec3::Z, glam::Vec3::Y);
+            // scanner -> optical: (x, y, z) -> (x, -z, y) = s_from_o^T
+            let o_from_s = s_from_o.transpose();
+            let r_rel = glam::Mat3::from_mat4(mat);
+            let t_rel = mat.w_axis.truncate();
+            let opt_rot = o_from_s * r_rel * s_from_o;
+            let opt_trans = o_from_s * t_rel;
+            let col_rot = cam.rotation * opt_rot;
+            let col_trans = cam.rotation * opt_trans + cam.translation;
+            (opt_rot, opt_trans, col_rot, col_trans)
+        }
+    }
+}
+
+#[cfg(test)]
+fn depth_optical_to_mask_color_transform(
+    cam: &scancraft_core::ColorCamera,
+    rel_sensor_m_from_t: Option<glam::Mat4>,
+) -> (glam::Mat3, glam::Vec3) {
+    let (_, _, col_rot, col_trans) = depth_optical_to_mask_transforms(cam, rel_sensor_m_from_t);
+    (col_rot, col_trans)
+}
+
+/// Keeps only the depth pixels whose colour-image position (warped into the mask's frame when
+/// `rel_sensor_m_from_t` is supplied) is inside `mask` and not occluded behind `mask_depth`.
+pub fn mask_depth_map_warped(
+    depth: &DepthMap,
+    cam: &scancraft_core::ColorCamera,
+    mask: &Mask2D,
+    rel_sensor_m_from_t: Option<glam::Mat4>,
+    mask_depth: Option<&DepthMap>,
+) -> Option<DepthMap> {
     let k = depth.intrinsics?;
+    let (opt_rot, opt_trans, col_rot, col_trans) = depth_optical_to_mask_transforms(cam, rel_sensor_m_from_t);
+    let mask_z = rel_sensor_m_from_t.and(mask_depth).and_then(|d| d.intrinsics.map(|km| (d, km)));
+    let inv_fx = 1.0 / k.fx;
+    let inv_fy = 1.0 / k.fy;
+    let no_dist = cam.distortion == [0.0; 5];
+    let ck = cam.intrinsics;
+    let (mw, mh) = (mask.width as i64, mask.height as i64);
+    let (cw, ch) = (cam.width as f32, cam.height as f32);
+
     let mut masked = depth.data.clone();
     for y in 0..depth.height {
+        let dy_norm = (y as f32 - k.cy) * inv_fy;
+        let row_off = (y * depth.width) as usize;
         for x in 0..depth.width {
-            let idx = (y * depth.width + x) as usize;
+            let idx = row_off + x as usize;
             let raw = masked[idx];
             if raw == 0 {
                 continue;
             }
             let z = raw as f32 * depth.scale_mm;
-            let optical = glam::Vec3::new((x as f32 - k.cx) * z / k.fx, (y as f32 - k.cy) * z / k.fy, z);
-            let c_pt = cam.depth_optical_to_color(optical);
-            let keep = cam.project_color(c_pt).is_some_and(|px| {
-                let (mx, my) = (px.x.round() as i64, px.y.round() as i64);
-                mx >= 0 && my >= 0 && mx < mask.width as i64 && my < mask.height as i64 && mask.is_foreground(mx as u32, my as u32)
-            });
+            let optical = glam::Vec3::new((x as f32 - k.cx) * inv_fx * z, dy_norm * z, z);
+            let mut keep = true;
+            if let Some((md, km)) = mask_z {
+                let m_opt = opt_rot * optical + opt_trans;
+                if m_opt.z <= 1e-3 {
+                    keep = false;
+                } else {
+                    let ux = ((m_opt.x / m_opt.z) * km.fx + km.cx).round() as i64;
+                    let vy = ((m_opt.y / m_opt.z) * km.fy + km.cy).round() as i64;
+                    if ux >= 0 && vy >= 0 && ux < md.width as i64 && vy < md.height as i64 {
+                        let m_raw = md.data[(vy as u32 * md.width + ux as u32) as usize];
+                        if m_raw != 0 && m_opt.z > m_raw as f32 * md.scale_mm + 15.0 {
+                            keep = false;
+                        }
+                    }
+                }
+            }
+            if keep {
+                let c_pt = col_rot * optical + col_trans;
+                keep = if c_pt.z > 1e-3 {
+                    let px_opt = if no_dist {
+                        let u = (c_pt.x / c_pt.z) * ck.fx + ck.cx;
+                        let v = (c_pt.y / c_pt.z) * ck.fy + ck.cy;
+                        (u >= 0.0 && v >= 0.0 && u < cw && v < ch).then_some(glam::Vec2::new(u, v))
+                    } else {
+                        cam.project_color(c_pt)
+                    };
+                    px_opt.is_some_and(|px| {
+                        let (mx, my) = (px.x.round() as i64, px.y.round() as i64);
+                        mx >= 0 && my >= 0 && mx < mw && my < mh && mask.is_foreground(mx as u32, my as u32)
+                    })
+                } else {
+                    false
+                };
+            }
             if !keep {
                 masked[idx] = 0;
             }
         }
     }
     Some(DepthMap::new(depth.width, depth.height, depth.scale_mm, masked).with_intrinsics(k))
+}
+
+/// Keeps only the depth pixels whose colour-image position is inside the mask.
+#[cfg(test)]
+pub fn mask_depth_map(depth: &DepthMap, cam: &scancraft_core::ColorCamera, mask: &Mask2D) -> Option<DepthMap> {
+    mask_depth_map_warped(depth, cam, mask, None, None)
+}
+
+/// Builds an inset-sized RGBA overlay of `live_rgb` tinted by `mask` (warped onto `live_rgb`
+/// using `depth` + `rel_sensor_m_from_t` when available).
+pub fn build_live_inset_overlay(
+    live_rgb: &RgbImage,
+    depth: Option<&DepthMap>,
+    cam: Option<&scancraft_core::ColorCamera>,
+    mask: &Mask2D,
+    rel_sensor_m_from_t: Option<glam::Mat4>,
+    max_w: usize,
+) -> ColorImage {
+    let (w, h) = (live_rgb.width as usize, live_rgb.height as usize);
+    if w == 0 || h == 0 {
+        return ColorImage::example();
+    }
+    let pw = w.min(max_w.max(1));
+    let ph = ((h * pw) / w).max(1);
+    let (mw, mh) = (mask.width as usize, mask.height as usize);
+
+    // Optional depth-assisted warp grid at preview resolution: 0 = bg, 1 = fg, 255 = unprojected.
+    let mut warped_grid: Option<Vec<u8>> = None;
+    if let (Some(mat), Some(d), Some(c)) = (rel_sensor_m_from_t, depth, cam) {
+        if let Some(k) = d.intrinsics {
+            let mut grid = vec![255u8; pw * ph];
+            let (_, _, col_rot, col_trans) = depth_optical_to_mask_transforms(c, Some(mat));
+            let inv_fx = 1.0 / k.fx;
+            let inv_fy = 1.0 / k.fy;
+            let ck = c.intrinsics;
+            let cw = c.width as f32;
+            let ch = c.height as f32;
+            let no_dist = c.distortion == [0.0; 5];
+            let sx = pw as f32 / cw.max(1.0);
+            let sy = ph as f32 / ch.max(1.0);
+            let stride = if d.width >= 640 { 2usize } else { 1usize };
+            for y in (0..d.height as usize).step_by(stride) {
+                let dy_norm = (y as f32 - k.cy) * inv_fy;
+                let row_off = y * d.width as usize;
+                for x in (0..d.width as usize).step_by(stride) {
+                    let raw = d.data[row_off + x];
+                    if raw == 0 {
+                        continue;
+                    }
+                    let z = raw as f32 * d.scale_mm;
+                    let opt = glam::Vec3::new((x as f32 - k.cx) * inv_fx * z, dy_norm * z, z);
+                    let live_opt = c.depth_optical_to_color(opt);
+                    let live_px = if no_dist && live_opt.z > 1e-3 {
+                        let u = (live_opt.x / live_opt.z) * ck.fx + ck.cx;
+                        let v = (live_opt.y / live_opt.z) * ck.fy + ck.cy;
+                        (u >= 0.0 && v >= 0.0 && u < cw && v < ch).then_some(glam::Vec2::new(u, v))
+                    } else {
+                        c.project_color(live_opt)
+                    };
+                    let Some(live_px) = live_px else { continue };
+                    let px = (live_px.x * sx).round() as isize;
+                    let py = (live_px.y * sy).round() as isize;
+                    if px < 0 || py < 0 || px >= pw as isize || py >= ph as isize {
+                        continue;
+                    }
+                    let c_m = col_rot * opt + col_trans;
+                    let m_px = if no_dist && c_m.z > 1e-3 {
+                        let u = (c_m.x / c_m.z) * ck.fx + ck.cx;
+                        let v = (c_m.y / c_m.z) * ck.fy + ck.cy;
+                        (u >= 0.0 && v >= 0.0 && u < cw && v < ch).then_some(glam::Vec2::new(u, v))
+                    } else {
+                        c.project_color(c_m)
+                    };
+                    let fg = m_px.is_some_and(|m_px| {
+                        let (mx, my) = (m_px.x.round() as i64, m_px.y.round() as i64);
+                        mx >= 0 && my >= 0 && mx < mw as i64 && my < mh as i64 && mask.is_foreground(mx as u32, my as u32)
+                    });
+                    let cell = &mut grid[py as usize * pw + px as usize];
+                    // If multiple depths hit one preview cell, foreground wins over background.
+                    if *cell == 255 || fg {
+                        *cell = u8::from(fg);
+                    }
+                }
+            }
+            warped_grid = Some(grid);
+        }
+    }
+
+    let ch = live_rgb.channels.max(1) as usize;
+    let mut pixels = vec![Color32::BLACK; pw * ph];
+    for py in 0..ph {
+        let sy = (py * h) / ph;
+        let my = ((py * mh) / ph).min(mh.saturating_sub(1)) as u32;
+        for px in 0..pw {
+            let sx = (px * w) / pw;
+            let off = (sy * w + sx) * ch;
+            let r = live_rgb.data[off];
+            let g = live_rgb.data[off + usize::from(ch >= 3)];
+            let b = live_rgb.data[off + 2 * usize::from(ch >= 3)];
+            let inside = match &warped_grid {
+                Some(grid) => match grid[py * pw + px] {
+                    1 => true,
+                    0 => false,
+                    _ => {
+                        let mx = ((px * mw) / pw).min(mw.saturating_sub(1)) as u32;
+                        mask.is_foreground(mx, my)
+                    }
+                },
+                None => {
+                    let mx = ((px * mw) / pw).min(mw.saturating_sub(1)) as u32;
+                    mask.is_foreground(mx, my)
+                }
+            };
+            pixels[py * pw + px] = if inside {
+                Color32::from_rgb(
+                    ((r as u16 * 65 + 45 * 35) / 100) as u8,
+                    ((g as u16 * 65 + 220 * 35) / 100) as u8,
+                    ((b as u16 * 65 + 110 * 35) / 100) as u8,
+                )
+            } else {
+                Color32::from_rgb((r as u16 * 45 / 100) as u8, (g as u16 * 45 / 100) as u8, (b as u16 * 45 / 100) as u8)
+            };
+        }
+    }
+    ColorImage {
+        size: [pw, ph],
+        source_size: eframe::egui::vec2(pw as f32, ph as f32),
+        pixels,
+    }
 }
 
 /// The click, Shift/right click or drag on the colour view as an action. `rect` is where the
@@ -1066,8 +1453,9 @@ mod tests {
     fn a_mask_that_is_too_old_for_the_frame_holds_it() {
         let backend = fake::FakeBackend::new([0.3, 0.3, 0.7, 0.7]);
         let mut runner = LiveAiRunner::new(Arc::new(LiveAiState::with_backend(backend)));
-        let out = |device_index| LiveMaskOutput {
+        let out = |device_index, timestamp_ms| LiveMaskOutput {
             device_index,
+            timestamp_ms,
             mask: Arc::new(Mask2D { width: 4, height: 4, data: vec![255; 16] }),
             tracking: true,
             iou: 0.9,
@@ -1078,15 +1466,18 @@ mod tests {
             timings: FrameTimings::default(),
             anchor_ms: 0.0,
             overlay_ms: 0.0,
-            overlay: ColorImage::example(),
         };
-        runner.latest = Some(Ok(out(10)));
-        assert_eq!(runner.hold_reason(10), None);
-        assert_eq!(runner.hold_reason(10 + MAX_MASK_LAG_FRAMES - 1), None);
-        assert_eq!(runner.hold_reason(10 + MAX_MASK_LAG_FRAMES), Some(LivePhase::Lagging));
+        runner.latest = Some(Ok(out(10, 0)));
+        assert_eq!(runner.hold_reason(10, 0), None);
+        assert_eq!(runner.hold_reason(10 + MAX_MASK_LAG_FRAMES - 1, 0), None);
+        assert_eq!(runner.hold_reason(10 + MAX_MASK_LAG_FRAMES, 0), Some(LivePhase::Lagging));
+        // Time-based lag limit takes precedence when timestamps are present.
+        runner.latest = Some(Ok(out(10, 1_000)));
+        assert_eq!(runner.hold_reason(30, 1_000 + MAX_MASK_LAG_MS - 1), None);
+        assert_eq!(runner.hold_reason(15, 1_000 + MAX_MASK_LAG_MS), Some(LivePhase::Lagging));
         // An IoU below the limit is a lost mask however fresh it is.
-        runner.latest = Some(Ok(LiveMaskOutput { iou: 0.4, ..out(10) }));
-        assert_eq!(runner.hold_reason(10), Some(LivePhase::Lost));
+        runner.latest = Some(Ok(LiveMaskOutput { iou: 0.4, ..out(10, 1_000) }));
+        assert_eq!(runner.hold_reason(10, 1_000), Some(LivePhase::Lost));
     }
 
     #[test]
@@ -1096,23 +1487,25 @@ mod tests {
         state.act(LiveAction::Include { nx: 0.5, ny: 0.5 });
         {
             let p = lock(&state.pending);
-            assert_eq!(p.actions, vec![LiveAction::Include { nx: 0.5, ny: 0.5 }], "the first click was kept as well");
+            assert_eq!(p.actions.len(), 1, "the first click was kept as well");
+            assert_eq!(p.actions[0].action, LiveAction::Include { nx: 0.5, ny: 0.5 });
         }
         // An exclusion after the click stays with it; a box replaces both.
         state.act(LiveAction::Exclude { nx: 0.6, ny: 0.5 });
         assert_eq!(lock(&state.pending).actions.len(), 2);
         state.act(LiveAction::Box { nx0: 0.2, ny0: 0.2, nx1: 0.8, ny1: 0.8 });
-        assert!(matches!(lock(&state.pending).actions.as_slice(), [LiveAction::Box { .. }]));
+        assert!(matches!(lock(&state.pending).actions.as_slice(), [PendingAction { action: LiveAction::Box { .. }, .. }]));
         // A busy helper hands its job back: a click made meanwhile wins over the old one.
         let mut p = Pending::default();
-        p.actions.push(LiveAction::Include { nx: 0.5, ny: 0.5 });
-        p.requeue(vec![LiveAction::Include { nx: 0.1, ny: 0.1 }], false);
-        assert_eq!(p.actions, vec![LiveAction::Include { nx: 0.5, ny: 0.5 }]);
+        p.actions.push(PendingAction { action: LiveAction::Include { nx: 0.5, ny: 0.5 }, target_frame: None });
+        p.requeue(vec![PendingAction { action: LiveAction::Include { nx: 0.1, ny: 0.1 }, target_frame: None }], false);
+        assert_eq!(p.actions.len(), 1);
+        assert_eq!(p.actions[0].action, LiveAction::Include { nx: 0.5, ny: 0.5 });
         // Without a newer lock it goes back in front, and a reset is kept either way.
         let mut p = Pending::default();
-        p.actions.push(LiveAction::Exclude { nx: 0.6, ny: 0.5 });
-        p.requeue(vec![LiveAction::Include { nx: 0.1, ny: 0.1 }], true);
-        assert!(p.reset && p.actions.len() == 2 && matches!(p.actions[0], LiveAction::Include { .. }));
+        p.actions.push(PendingAction { action: LiveAction::Exclude { nx: 0.6, ny: 0.5 }, target_frame: None });
+        p.requeue(vec![PendingAction { action: LiveAction::Include { nx: 0.1, ny: 0.1 }, target_frame: None }], true);
+        assert!(p.reset && p.actions.len() == 2 && matches!(p.actions[0].action, LiveAction::Include { .. }));
     }
 
     #[test]
@@ -1121,20 +1514,20 @@ mod tests {
         let backend = FakeBackend::new([0.3, 0.3, 0.7, 0.7]);
         let memo = Mutex::new(Memo::default());
         let rgb = || RgbImage { width: 8, height: 8, channels: 3, data: vec![0; 8 * 8 * 3] };
-        let job = |index: u64, actions: Vec<LiveAction>| Job { index, device_index: index, rgb: rgb(), actions, reset: false, epoch: 0 };
+        let job = |index: u64, actions: Vec<PendingAction>| Job { index, device_index: index, timestamp_ms: index * 66, rgb: rgb(), actions, reset: false, epoch: 0 };
         let run = |j: &Job| {
             let mut out = None;
             backend.with_session(&mut |seg, p| out = Some(run_job(seg, p, j, &memo))).unwrap();
             out.unwrap()
         };
-        assert!(matches!(run(&job(10, vec![LiveAction::Include { nx: 0.5, ny: 0.5 }])), Reply::Mask(_)));
+        assert!(matches!(run(&job(10, vec![PendingAction { action: LiveAction::Include { nx: 0.5, ny: 0.5 }, target_frame: None }])), Reply::Mask(_)));
         assert!(matches!(run(&job(11, vec![])), Reply::Mask(_)));
         // The Live Preview's frame 9 arrives late: skipped, SAM does not see it.
         let before = backend.script.lock().unwrap().propagated;
         assert!(matches!(run(&job(9, vec![])), Reply::Idle));
         assert_eq!(backend.script.lock().unwrap().propagated, before, "the segmenter was fed a falling index");
         // A click on an older frame still locks (it restarts the session).
-        assert!(matches!(run(&job(8, vec![LiveAction::Include { nx: 0.5, ny: 0.5 }])), Reply::Mask(_)));
+        assert!(matches!(run(&job(8, vec![PendingAction { action: LiveAction::Include { nx: 0.5, ny: 0.5 }, target_frame: None }])), Reply::Mask(_)));
     }
 
     #[test]
@@ -1147,6 +1540,7 @@ mod tests {
         let mut runner = LiveAiRunner::new(Arc::new(LiveAiState::with_backend(backend)));
         runner.latest = Some(Ok(LiveMaskOutput {
             device_index: 1,
+            timestamp_ms: frame.timestamp_ms,
             mask: Arc::new(Mask2D { width: 4, height: 4, data: vec![255; 16] }),
             tracking: true,
             iou: 0.9,
@@ -1157,11 +1551,10 @@ mod tests {
             timings: FrameTimings::default(),
             anchor_ms: 0.0,
             overlay_ms: 0.0,
-            overlay: ColorImage::example(),
         }));
-        assert!(matches!(runner.gate(frame.depth.as_ref(), frame.color.as_ref(), 1, false), Gate::Hold));
+        assert!(matches!(runner.gate(frame.depth.as_ref(), frame.color.as_ref(), 1, frame.timestamp_ms, false, None, None), Gate::Hold));
         assert_eq!(runner.state.hud().phase, LivePhase::NoDepth);
-        assert!(matches!(runner.gate(frame.depth.as_ref(), frame.color.as_ref(), 1, true), Gate::Masked(_)));
+        assert!(matches!(runner.gate(frame.depth.as_ref(), frame.color.as_ref(), 1, frame.timestamp_ms, true, None, None), Gate::Masked(_)));
     }
 
     #[test]
@@ -1171,6 +1564,7 @@ mod tests {
         runner.epoch = 3;
         let reply = || Reply::Mask(LiveMaskOutput {
             device_index: 1,
+            timestamp_ms: 66,
             mask: Arc::new(Mask2D { width: 1, height: 1, data: vec![255] }),
             tracking: true,
             iou: 0.9,
@@ -1181,7 +1575,6 @@ mod tests {
             timings: FrameTimings::default(),
             anchor_ms: 0.0,
             overlay_ms: 0.0,
-            overlay: ColorImage::example(),
         });
         runner.take_reply(2, reply());
         assert!(runner.latest.is_none(), "the answer of an earlier lock was taken");
@@ -1200,19 +1593,19 @@ mod tests {
         assert!(runner.summary().is_none());
 
         // Frame 1: no click yet -> NeedsClick held.
-        runner.step(1, frame.color.as_ref().map(|c| &c.image));
-        assert!(matches!(runner.gate(frame.depth.as_ref(), frame.color.as_ref(), 1, true), Gate::Hold));
+        runner.step(1, 100, frame.color.as_ref().map(|c| &c.image));
+        assert!(matches!(runner.gate(frame.depth.as_ref(), frame.color.as_ref(), 1, 100, true, None, None), Gate::Hold));
 
         // Frame 2: click inside object -> segmented and masked (age 0).
         state.act(LiveAction::Include { nx: 0.5, ny: 0.5 });
-        runner.step(2, frame.color.as_ref().map(|c| &c.image));
-        assert!(matches!(runner.gate(frame.depth.as_ref(), frame.color.as_ref(), 2, true), Gate::Masked(_)));
+        runner.step(2, 200, frame.color.as_ref().map(|c| &c.image));
+        assert!(matches!(runner.gate(frame.depth.as_ref(), frame.color.as_ref(), 2, 200, true, None, None), Gate::Masked(_)));
 
         // Frame 5 without a new step reply -> mask age 3.
-        assert!(matches!(runner.gate(frame.depth.as_ref(), frame.color.as_ref(), 5, true), Gate::Masked(_)));
+        assert!(matches!(runner.gate(frame.depth.as_ref(), frame.color.as_ref(), 5, 400, true, None, None), Gate::Masked(_)));
 
         // Frame 20 without a new step reply -> Lagging held.
-        assert!(matches!(runner.gate(frame.depth.as_ref(), frame.color.as_ref(), 20, true), Gate::TrackOnly(_)));
+        assert!(matches!(runner.gate(frame.depth.as_ref(), frame.color.as_ref(), 20, 2_000, true, None, None), Gate::TrackOnly(_)));
 
         let s = runner.summary().unwrap();
         assert_eq!(s.variant.as_deref(), Some("fake"));
@@ -1222,5 +1615,84 @@ mod tests {
         assert_eq!(s.held_by_reason.lagging, 1);
         assert_eq!(s.mask_age_max_frames, 3);
         assert!((s.mask_age_mean_frames - 1.5).abs() < 1e-4, "{:?}", s.mask_age_mean_frames);
+    }
+
+    #[test]
+    fn warped_transform_and_mask_cut_follow_camera_motion() {
+        use scancraft_core::{ColorCamera, Transform};
+        use scancraft_driver::mock::{MockDevice, MockMotion};
+        let cfg = scancraft_driver::ScanConfig { color_texture: true, ..Default::default() };
+        let motion = MockMotion { orbit_step_rad: 5.0f32.to_radians(), period_ms: 66, ..Default::default() };
+        let f1 = MockDevice::scan_frame(&cfg, &motion, 1);
+        let f3 = MockDevice::scan_frame(&cfg, &motion, 3); // 10 deg rotated relative to f1!
+        let cam = f1.color.as_ref().unwrap().camera.as_ref().unwrap();
+        let p1 = MockDevice::scan_truth(&cfg, &motion, 1);
+        let p3 = MockDevice::scan_truth(&cfg, &motion, 3);
+        let rel = p1.to_mat4().inverse() * p3.to_mat4();
+
+        // Check `depth_optical_to_mask_color_transform` matches `ColorCamera::sensor_to_color(rel * optical_to_scanner(p))` exactly.
+        let (rot, trans) = depth_optical_to_mask_color_transform(cam, Some(rel));
+        let sample = glam::Vec3::new(15.0, -25.0, 290.0);
+        let direct = cam.sensor_to_color(rel.transform_point3(scancraft_core::color_camera::optical_to_scanner(sample)));
+        let composed = rot * sample + trans;
+        assert!((direct - composed).length() < 1e-3, "direct={direct:?} composed={composed:?}");
+
+        // Build a mask covering ONLY the Vase projection in frame 1.
+        let d1 = f1.depth.as_ref().unwrap();
+        let k = d1.intrinsics.unwrap();
+        let mut mask_data = vec![0u8; (cam.width * cam.height) as usize];
+        let vase_pt = glam::Vec3::new(0.0, 0.0, 55.0);
+        let vase_s1 = p1.inverse().transform_point3(vase_pt);
+        let (vase_px1, _) = cam.project_sensor(vase_s1).unwrap();
+        for dy in -18i32..=18 {
+            for dx in -18i32..=18 {
+                let (x, y) = (vase_px1.x.round() as i32 + dx, vase_px1.y.round() as i32 + dy);
+                if x >= 0 && y >= 0 && x < cam.width as i32 && y < cam.height as i32 {
+                    mask_data[(y as u32 * cam.width + x as u32) as usize] = 255;
+                }
+            }
+        }
+        let mask1 = Mask2D { width: cam.width, height: cam.height, data: mask_data };
+
+        // Project vase_pt in frame 3's depth map and confirm warped cut keeps it while Z-buffer blocks occluded bg.
+        let d3 = f3.depth.as_ref().unwrap();
+        let cut_warped = mask_depth_map_warped(d3, cam, &mask1, Some(rel), Some(d1)).unwrap();
+        let vase_s3 = p3.inverse().transform_point3(vase_pt);
+        let vx = (vase_s3.x / vase_s3.y * k.fx + k.cx).round() as u32;
+        let vz_px = (-vase_s3.z / vase_s3.y * k.fy + k.cy).round() as u32;
+        assert_ne!(cut_warped.data[(vz_px * cut_warped.width + vx) as usize], 0, "warped cut missed rotated target");
+
+        // A pixel behind frame 1's surface (`z > mask_depth + 15 mm`) inside mask1's 2D silhouette is rejected.
+        let far_z_raw = ((d1.data[(vase_px1.y.round() as u32 * d1.width + vase_px1.x.round() as u32) as usize] as f32 * d1.scale_mm + 40.0) / d1.scale_mm) as u16;
+        let mut occluded_data = vec![0u16; (d1.width * d1.height) as usize];
+        occluded_data[(vase_px1.y.round() as u32 * d1.width + vase_px1.x.round() as u32) as usize] = far_z_raw;
+        let occluded_depth = DepthMap::new(d1.width, d1.height, d1.scale_mm, occluded_data).with_intrinsics(k);
+        let kept_with_zbuf = mask_depth_map_warped(&occluded_depth, cam, &mask1, Some(glam::Mat4::IDENTITY), Some(d1)).unwrap();
+        assert_eq!(kept_with_zbuf.data[(vase_px1.y.round() as u32 * d1.width + vase_px1.x.round() as u32) as usize], 0);
+
+        // Inset overlay stays bounded at <= 480 px wide.
+        let overlay = build_live_inset_overlay(&f3.color.as_ref().unwrap().image, Some(d3), Some(cam), &mask1, Some(rel), 480);
+        assert!(overlay.size[0] <= 480 && overlay.size[1] > 0);
+        let _ = (ColorCamera::scaled, Transform::default());
+    }
+
+    #[test]
+    fn click_to_frame_maps_prompt_to_displayed_frame_in_ring_buffer() {
+        let backend = fake::FakeBackend::new([0.3, 0.3, 0.7, 0.7]);
+        let state = Arc::new(LiveAiState::with_backend(backend));
+        state.set_enabled(true);
+        state.set_lockstep(true);
+        let mut runner = LiveAiRunner::new(Arc::clone(&state));
+        let rgb = |val: u8| RgbImage { width: 16, height: 16, channels: 3, data: vec![val; 16 * 16 * 3] };
+
+        runner.step(10, 1000, Some(&rgb(10)));
+        runner.step(11, 1066, Some(&rgb(20)));
+        runner.step(12, 1132, Some(&rgb(30)));
+        // User clicked while viewing frame 10, even though frame 13 arrives next!
+        state.act_on_frame(LiveAction::Include { nx: 0.5, ny: 0.5 }, Some(10));
+        runner.step(13, 1198, Some(&rgb(40)));
+        let latest = runner.latest().expect("mask produced");
+        assert_eq!(latest.device_index, 10);
+        assert_eq!(latest.timestamp_ms, 1000);
     }
 }

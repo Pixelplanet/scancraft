@@ -232,16 +232,25 @@ fn extract_4d(outputs: &ort::session::SessionOutputs<'_>, name: &'static str) ->
 }
 
 fn nchw_to_seq_1_c(arr: &Array4<f32>, hw: usize, c: usize) -> Array3<f32> {
-    let mut out = Array3::<f32>::zeros((hw, 1, c));
-    let (_, _, h, w) = arr.dim();
-    for ch in 0..c {
-        for y in 0..h {
-            for x in 0..w {
-                out[[y * w + x, 0, ch]] = arr[[0, ch, y, x]];
+    let mut out_vec = vec![0.0f32; hw * c];
+    if let Some(src) = arr.as_slice() {
+        for ch in 0..c {
+            let ch_slice = &src[ch * hw..(ch + 1) * hw];
+            for (pos, &val) in ch_slice.iter().enumerate() {
+                out_vec[pos * c + ch] = val;
+            }
+        }
+    } else {
+        let (_, _, h, w) = arr.dim();
+        for ch in 0..c {
+            for y in 0..h {
+                for x in 0..w {
+                    out_vec[(y * w + x) * c + ch] = arr[[0, ch, y, x]];
+                }
             }
         }
     }
-    out
+    Array3::from_shape_vec((hw, 1, c), out_vec).expect("matching seq shape")
 }
 
 fn conditioned_to_nchw(shape: &[usize], data: &[f32], c: usize, fh: usize, fw: usize) -> Result<Array4<f32>> {
@@ -257,30 +266,15 @@ fn conditioned_to_nchw(shape: &[usize], data: &[f32], c: usize, fh: usize, fw: u
         return Array4::from_shape_vec((1, c, fh, fw), data.to_vec())
             .map_err(|e| SegmentError::InvalidShape { name: "conditioned_features", detail: e.to_string() });
     }
-    if shape == [1, fh, fw, c] {
-        let mut out = Array4::<f32>::zeros((1, c, fh, fw));
-        for y in 0..fh {
-            for x in 0..fw {
-                let base = (y * fw + x) * c;
-                for ch in 0..c {
-                    out[[0, ch, y, x]] = data[base + ch];
-                }
+    if shape == [1, fh, fw, c] || shape.last() == Some(&c) {
+        let mut out_vec = vec![0.0f32; total];
+        for (pos, chunk) in data.chunks_exact(c).enumerate() {
+            for (ch, &val) in chunk.iter().enumerate() {
+                out_vec[ch * hw + pos] = val;
             }
         }
-        return Ok(out);
-    }
-    // Common `memory_attention` export layouts: [1, 1, 4096, 256], [4096, 1, 256], or [1, 4096, 256].
-    if shape.last() == Some(&c) {
-        let mut out = Array4::<f32>::zeros((1, c, fh, fw));
-        for idx in 0..hw {
-            let y = idx / fw;
-            let x = idx % fw;
-            let base = idx * c;
-            for ch in 0..c {
-                out[[0, ch, y, x]] = data[base + ch];
-            }
-        }
-        return Ok(out);
+        return Array4::from_shape_vec((1, c, fh, fw), out_vec)
+            .map_err(|e| SegmentError::InvalidShape { name: "conditioned_features", detail: e.to_string() });
     }
     Err(SegmentError::InvalidShape {
         name: "conditioned_features",
