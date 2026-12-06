@@ -45,6 +45,14 @@ pub struct ScannerWifi {
     pub error: Option<String>,
     /// Open the section at the next frame (`--auto` step `wifi`).
     pub open_request: bool,
+    /// The scanner is connected over the USB cable, which stays a way back whatever the Wi-Fi
+    /// settings are. Set when the settings are read.
+    pub over_usb: bool,
+    /// Over Wi-Fi: the user confirmed that a wrong network name or password leaves only the USB
+    /// cable as the way back ([`ScannerWifi::lockout_risk`]).
+    pub lockout_confirmed: bool,
+    /// Show the passwords typed into the form.
+    pub show_passwords: bool,
 }
 
 impl ScannerWifi {
@@ -56,6 +64,22 @@ impl ScannerWifi {
         self.station_ssid = s.station.ssid.clone().unwrap_or_default();
         self.station_password.clear();
         self.station_open = false;
+        self.lockout_confirmed = false;
+    }
+
+    /// The form would leave the joined network as the only way to reach the scanner over Wi-Fi
+    /// (access point off, joining a network on) and changes something that decides whether it
+    /// gets there: a typo in the network name or password, or a network that is out of reach,
+    /// then leaves only the USB cable (the firmware does not fall back to its access point when
+    /// joining fails, `docs/protocol/wifi-modes.md` §3).
+    pub fn lockout_risk(&self) -> bool {
+        let Some(cur) = &self.current else { return false };
+        if self.ap_on || !self.station_on {
+            return false;
+        }
+        let ssid_changed = cur.station.ssid.as_deref() != Some(self.station_ssid.trim());
+        let new_password = self.station_open || !self.station_password.is_empty();
+        cur.access_point.enabled || !cur.station.enabled || ssid_changed || new_password
     }
 
     /// The change the form describes against what was read, or a sentence why it cannot be
@@ -95,9 +119,15 @@ impl ScannerWifi {
         if !self.ap_on && !self.station_on {
             return Err("Keep at least one mode on, or the scanner can only be reached over USB".into());
         }
+        if !change.is_empty() && self.lockout_risk() && !self.over_usb && !self.lockout_confirmed {
+            return Err(LOCKOUT_RISK.into());
+        }
         Ok((!change.is_empty()).then_some(change))
     }
 }
+
+/// Why Apply waits for the confirmation over Wi-Fi.
+const LOCKOUT_RISK: &str = "With its own network off, a wrong network name or password leaves only the USB cable to reach the scanner: connect it over USB, keep its own network on, or tick the box above";
 
 impl ScanCraftApp {
     /// Why the Wi-Fi settings cannot be read or changed right now.
@@ -120,6 +150,7 @@ impl ScanCraftApp {
         let Some(conn) = &self.connection else { return };
         let device = conn.device.clone();
         let tx = self.dev_tx.clone();
+        self.scanner_wifi.over_usb = matches!(conn.info.active_transport, scancraft_driver::DeviceTransport::Usb { .. });
         self.scanner_wifi.busy = true;
         self.scanner_wifi.requested = true;
         self.scanner_wifi.error = None;
@@ -183,7 +214,11 @@ impl ScanCraftApp {
                 w.current = Some(s);
             }
             WifiEvent::Read(Ok(None)) => w.unsupported = true,
-            WifiEvent::Read(Err(e)) => w.error = Some(format!("Could not read the Wi-Fi settings: {e}")),
+            WifiEvent::Read(Err(e)) => {
+                // What was read before may be out of date now: no Apply on it.
+                w.current = None;
+                w.error = Some(format!("Could not read the Wi-Fi settings: {e}"));
+            }
             WifiEvent::Applied(Ok(s)) => {
                 w.load_form(&s);
                 w.current = Some(s);
@@ -208,8 +243,10 @@ impl ScanCraftApp {
 
 /// Where to find the scanner after a restart.
 fn after_restart_hint(s: Option<&NetworkSettings>) -> String {
-    let Some(s) = s else { return "Then use Find Scanners.".into() };
+    let Some(s) = s else { return "Then use Find Scanners; if it does not show up, connect the USB cable.".into() };
     let mut parts = Vec::new();
+    // Always last below: the cable is the way back when the scanner does not show up on Wi-Fi.
+    let usb_way_back = "If the scanner does not show up, connect the USB cable and change its Wi-Fi settings here.";
     if s.wifi_off_on_usb {
         parts.push("Over Wi-Fi only with the USB cable unplugged (power it from a charger).".to_string());
     }
@@ -220,6 +257,7 @@ fn after_restart_hint(s: Option<&NetworkSettings>) -> String {
         let at = s.access_point.address.as_deref().map(|a| format!(" (address {a})")).unwrap_or_default();
         parts.push(format!("To use its own network, join that Wi-Fi on this PC, then Find Scanners{at}."));
     }
+    parts.push(usb_way_back.to_string());
     parts.join(" ")
 }
 
@@ -268,7 +306,7 @@ fn wifi_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
         kit::checkbox(ui, "No password (open network)", &mut w.ap_open);
         ui.add_enabled_ui(!w.ap_open, |ui| {
             kit::row(ui, "New password", |ui| {
-                ui.add(egui::TextEdit::singleline(&mut w.ap_password).password(true).hint_text("8–63 characters").desired_width(f32::INFINITY));
+                ui.add(egui::TextEdit::singleline(&mut w.ap_password).password(!w.show_passwords).hint_text("8–63 characters").desired_width(f32::INFINITY));
             });
         });
     });
@@ -286,10 +324,26 @@ fn wifi_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
         kit::checkbox(ui, "Open network (no password)", &mut w.station_open);
         ui.add_enabled_ui(!w.station_open, |ui| {
             kit::row(ui, "Password", |ui| {
-                ui.add(egui::TextEdit::singleline(&mut w.station_password).password(true).hint_text(hint).desired_width(f32::INFINITY));
+                ui.add(egui::TextEdit::singleline(&mut w.station_password).password(!w.show_passwords).hint_text(hint).desired_width(f32::INFINITY));
             });
         });
+        kit::checkbox(ui, "Show passwords", &mut w.show_passwords).on_hover_text("Show the passwords typed here, to check them for typos");
     });
+
+    if !w.lockout_risk() {
+        w.lockout_confirmed = false;
+    } else {
+        ui.add_space(t.space_6);
+        if w.over_usb {
+            kit::note(ui, "Its own network will be off: if the scanner cannot join this network, reach it over the USB cable.");
+        } else {
+            ui.add_enabled_ui(editable, |ui| {
+                kit::checkbox(ui, "I have a USB cable at hand if it cannot join", &mut w.lockout_confirmed).on_hover_text(
+                    "With its own network off, a wrong network name or password means the scanner can only be reached over the USB cable",
+                );
+            });
+        }
+    }
 
     ui.add_space(t.space_6);
     if cur.wifi_off_on_usb {
@@ -393,7 +447,197 @@ mod tests {
     fn the_same_network_keeps_its_password() {
         let mut w = read(false, true);
         w.station_password = "newpassword".into();
+        // Its own network is off: a new password for the joined network needs the confirmation.
+        w.lockout_confirmed = true;
         let c = w.change().unwrap().unwrap();
         assert_eq!(c.station_network.unwrap().1.expose(), "newpassword");
+    }
+    #[test]
+    fn a_new_network_as_the_only_way_back_needs_usb_or_a_confirmation() {
+        // Access point on, switching to joining a new network with its own network off.
+        let mut w = read(true, false);
+        w.ap_on = false;
+        w.station_on = true;
+        w.station_ssid = "Office".into();
+        w.station_password = "officepass".into();
+        assert!(w.lockout_risk());
+        assert_eq!(w.change(), Err(LOCKOUT_RISK.to_string()), "over Wi-Fi without confirmation");
+        w.lockout_confirmed = true;
+        assert!(w.change().unwrap().is_some());
+        w.lockout_confirmed = false;
+        w.over_usb = true;
+        assert!(w.change().unwrap().is_some(), "over USB the cable is the way back");
+    }
+
+    #[test]
+    fn keeping_the_access_point_on_or_an_unchanged_network_is_no_risk() {
+        let mut w = read(true, false);
+        w.station_on = true;
+        w.station_ssid = "Office".into();
+        w.station_password = "officepass".into();
+        assert!(!w.lockout_risk(), "its own network stays on");
+        assert!(w.change().unwrap().is_some());
+        // Already joined, access point already off, nothing about the station changes.
+        let mut w = read(false, true);
+        assert!(!w.lockout_risk());
+        w.ap_password = "12345678".into();
+        assert!(!w.lockout_risk(), "only the (off) access point's password changes");
+        // A new password for the joined network while its own network is off is a risk.
+        let mut w = read(false, true);
+        w.station_password = "newpassword".into();
+        assert!(w.lockout_risk());
+        assert!(w.change().is_err());
+    }
+
+    #[test]
+    fn the_restart_hint_names_the_usb_cable() {
+        let w = read(false, true);
+        assert!(after_restart_hint(w.current.as_ref()).contains("does not show up, connect the USB cable"));
+        assert!(after_restart_hint(None).contains("connect the USB cable"));
+    }
+
+    /// A simulator whose network settings come from a test: records every change it is sent.
+    struct WifiDevice {
+        inner: scancraft_driver::MockDevice,
+        info: scancraft_driver::DeviceInfo,
+        read: std::sync::Mutex<Vec<Result<NetworkSettings, String>>>,
+        changes: std::sync::Arc<std::sync::Mutex<Vec<NetworkChange>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl scancraft_driver::ScannerDevice for WifiDevice {
+        fn info(&self) -> &scancraft_driver::DeviceInfo {
+            &self.info
+        }
+        fn capabilities(&self) -> &scancraft_driver::ScannerCapabilities {
+            self.inner.capabilities()
+        }
+        async fn start_preview(&mut self) -> Result<tokio::sync::mpsc::Receiver<scancraft_core::PreviewFrame>, scancraft_driver::DriverError> {
+            self.inner.start_preview().await
+        }
+        async fn stop_preview(&mut self) -> Result<(), scancraft_driver::DriverError> {
+            self.inner.stop_preview().await
+        }
+        async fn start_scan(&mut self, c: &scancraft_driver::ScanConfig) -> Result<tokio::sync::mpsc::Receiver<scancraft_core::SensorFrame>, scancraft_driver::DriverError> {
+            self.inner.start_scan(c).await
+        }
+        async fn pause_scan(&mut self) -> Result<(), scancraft_driver::DriverError> {
+            self.inner.pause_scan().await
+        }
+        async fn resume_scan(&mut self) -> Result<(), scancraft_driver::DriverError> {
+            self.inner.resume_scan().await
+        }
+        async fn stop_scan(&mut self) -> Result<(), scancraft_driver::DriverError> {
+            self.inner.stop_scan().await
+        }
+        fn imu_stream(&mut self) -> Option<tokio::sync::broadcast::Receiver<scancraft_core::ImuSample>> {
+            self.inner.imu_stream()
+        }
+        async fn set_parameter(&mut self, p: scancraft_driver::DeviceParam) -> Result<(), scancraft_driver::DriverError> {
+            self.inner.set_parameter(p).await
+        }
+        async fn disconnect(&mut self) -> Result<(), scancraft_driver::DriverError> {
+            Ok(())
+        }
+        async fn network_settings(&mut self) -> Result<Option<NetworkSettings>, scancraft_driver::DriverError> {
+            match self.read.lock().unwrap().remove(0) {
+                Ok(s) => Ok(Some(s)),
+                Err(e) => Err(scancraft_driver::DriverError::Protocol(e)),
+            }
+        }
+        async fn change_network_settings(&mut self, change: &NetworkChange) -> Result<NetworkSettings, scancraft_driver::DriverError> {
+            self.changes.lock().unwrap().push(change.clone());
+            Err(scancraft_driver::DriverError::Protocol("test device writes nothing".into()))
+        }
+    }
+
+    fn settings(ap_on: bool, sta_on: bool) -> NetworkSettings {
+        read(ap_on, sta_on).current.unwrap()
+    }
+
+    /// An app connected to a [`WifiDevice`] over `transport`, whose reads give `reads` in turn.
+    fn connected(transport: scancraft_driver::DeviceTransport, reads: Vec<Result<NetworkSettings, String>>) -> (ScanCraftApp, std::sync::Arc<std::sync::Mutex<Vec<NetworkChange>>>) {
+        use scancraft_driver::ScannerDevice as _;
+        let rt = std::sync::Arc::new(tokio::runtime::Runtime::new().unwrap());
+        let mut app = ScanCraftApp::new(rt, crate::app::StartConnection::None, None);
+        let inner = scancraft_driver::MockDevice::new(scancraft_driver::DeviceTransport::Virtual { name: "wifi".into() });
+        let mut info = inner.info().clone();
+        info.active_transport = transport;
+        let capabilities = inner.capabilities().clone();
+        let changes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let dev = WifiDevice { inner, info: info.clone(), read: std::sync::Mutex::new(reads), changes: changes.clone() };
+        let device: crate::model::SharedDevice = std::sync::Arc::new(tokio::sync::Mutex::new(Box::new(dev)));
+        app.connection = Some(crate::model::Connection { device, info, capabilities, driver_id: "test".into() });
+        (app, changes)
+    }
+
+    /// Runs the device tasks until the Wi-Fi form is no longer busy.
+    fn settle(app: &mut ScanCraftApp) {
+        for _ in 0..200 {
+            app.poll_device_events();
+            if !app.scanner_wifi.busy {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("the Wi-Fi task did not finish");
+    }
+
+    fn wifi_link() -> scancraft_driver::DeviceTransport {
+        scancraft_driver::DeviceTransport::WiFi { ip: "192.0.2.10".into(), control_port: 80, data_port: 1, imu_port: 2 }
+    }
+
+    #[test]
+    fn apply_over_wifi_sends_a_lockout_change_only_after_the_confirmation() {
+        let (mut app, changes) = connected(wifi_link(), vec![Ok(settings(true, false))]);
+        app.read_scanner_wifi();
+        settle(&mut app);
+        assert!(!app.scanner_wifi.over_usb);
+        let w = &mut app.scanner_wifi;
+        w.ap_on = false;
+        w.station_on = true;
+        w.station_ssid = "Office".into();
+        w.station_password = "officepass".into();
+        app.apply_scanner_wifi();
+        assert!(!app.scanner_wifi.busy && changes.lock().unwrap().is_empty(), "nothing sent without the confirmation");
+        assert_eq!(app.scanner_wifi.error.as_deref(), Some(LOCKOUT_RISK));
+        app.scanner_wifi.lockout_confirmed = true;
+        app.apply_scanner_wifi();
+        settle(&mut app);
+        assert_eq!(changes.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn apply_over_usb_needs_no_confirmation() {
+        let usb = scancraft_driver::DeviceTransport::Usb { vid: 1, pid: 2, serial: None, control_interface: 0, stream_endpoint: 0 };
+        let (mut app, changes) = connected(usb, vec![Ok(settings(true, false))]);
+        app.read_scanner_wifi();
+        settle(&mut app);
+        assert!(app.scanner_wifi.over_usb);
+        let w = &mut app.scanner_wifi;
+        w.ap_on = false;
+        w.station_on = true;
+        w.station_ssid = "Office".into();
+        w.station_password = "officepass".into();
+        app.apply_scanner_wifi();
+        settle(&mut app);
+        assert_eq!(changes.lock().unwrap().len(), 1);
+    }
+
+    /// Review #4: after a failed read the form has nothing to apply against.
+    #[test]
+    fn a_failed_read_refuses_apply() {
+        let (mut app, changes) = connected(wifi_link(), vec![Ok(settings(true, false)), Err("could not read /data/hostapd.conf (Operation timeout)".into())]);
+        app.read_scanner_wifi();
+        settle(&mut app);
+        assert!(app.scanner_wifi.current.is_some());
+        app.read_scanner_wifi();
+        settle(&mut app);
+        assert!(app.scanner_wifi.current.is_none(), "an out-of-date reading is not kept");
+        assert!(app.scanner_wifi.error.as_deref().unwrap().starts_with("Could not read the Wi-Fi settings"));
+        app.scanner_wifi.ap_password = "12345678".into();
+        assert_eq!(app.scanner_wifi.change(), Ok(None));
+        app.apply_scanner_wifi();
+        assert!(!app.scanner_wifi.busy && changes.lock().unwrap().is_empty());
     }
 }
