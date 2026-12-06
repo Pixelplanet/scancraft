@@ -1563,7 +1563,10 @@ impl ScanCraftApp {
             return;
         }
         let device = conn.device.clone();
-        if let Some(reason) = self.mode_blocked() {
+        // SCANCRAFT_EXPERIMENTAL_MODES (live checks of modes not offered yet): the driver's own
+        // capability check decides, opened by the same switch.
+        let experimental = std::env::var_os("SCANCRAFT_EXPERIMENTAL_MODES").is_some();
+        if let Some(reason) = self.mode_blocked().filter(|_| !experimental) {
             self.say(Tone::Error, format!("Cannot start: {reason}"));
             return;
         }

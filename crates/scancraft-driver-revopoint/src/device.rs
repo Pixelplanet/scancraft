@@ -587,7 +587,11 @@ impl ScannerDevice for RevopointDevice {
 
         // Colour scans and Color tracking add the RGB stream; each depth frame gets the colour
         // frame taken at the same instant (docs/protocol/color.md).
-        let wants_color = config.color_texture || config.tracking == TrackingMode::Color;
+        let wants_color = (config.color_texture && !laser_texture_off_over_usb(config, self.ctl.safe_during_stream()))
+            || config.tracking == TrackingMode::Color;
+        if config.color_texture && !wants_color {
+            log::info!("colour texture off: no RGB stream next to a laser marker stream over USB (2026-12-06 wedge)");
+        }
         if wants_color && self.calibration.color.is_none() {
             return Err(DriverError::InvalidParameter("colour needs the RGB calibration, which could not be read from the scanner".into()));
         }
@@ -757,6 +761,16 @@ fn latest(rx: &mut broadcast::Receiver<ImuSample>) -> Option<ImuSample> {
             Err(_) => return last,
         }
     }
+}
+
+/// Over USB, Cross Lines and Single Line with Marker / Global Marker tracking (the IR pair
+/// stream, YUY2 1280x1024) run without the RGB stream. The first app run that opened the RGB
+/// stream next to it (2026-12-06, Cross Lines + Marker) stalled right after the laser setup and the
+/// extension unit went dead until a power cycle; every earlier USB run of these modes had no RGB
+/// stream. Cross Lines + Color (its own lines + dots stream, Color tracking) keeps it: healthy in
+/// every USB run (capture note §7).
+fn laser_texture_off_over_usb(config: &ScanConfig, safe_during_stream: bool) -> bool {
+    !safe_during_stream && matches!(config.light, LightSource::CrossLines | LightSource::SingleLine) && config.tracking != TrackingMode::Color
 }
 
 #[cfg(test)]
@@ -1038,6 +1052,21 @@ pR: !!opencv-matrix
 
     /// `new_usb` takes the lock before its first shell command (the USB open itself is not run in
     /// a test: it would open a plugged-in scanner).
+    #[test]
+    fn laser_marker_modes_over_usb_scan_without_the_rgb_stream() {
+        for light in [LightSource::CrossLines, LightSource::SingleLine] {
+            for tracking in [TrackingMode::Marker, TrackingMode::GlobalMarker] {
+                let c = ScanConfig { light, tracking, color_texture: true, ..Default::default() };
+                assert!(laser_texture_off_over_usb(&c, false), "{light:?} {tracking:?} over USB");
+                assert!(!laser_texture_off_over_usb(&c, true), "{light:?} {tracking:?} over Wi-Fi");
+            }
+        }
+        let color = ScanConfig { light: LightSource::CrossLines, tracking: TrackingMode::Color, color_texture: true, ..Default::default() };
+        assert!(!laser_texture_off_over_usb(&color, false));
+        let ff = ScanConfig { light: LightSource::FullFieldHd, tracking: TrackingMode::Marker, color_texture: true, ..Default::default() };
+        assert!(!laser_texture_off_over_usb(&ff, false));
+    }
+
     #[test]
     fn new_usb_takes_the_scanner_lock_before_opening_the_scanner() {
         // Line endings depend on the checkout (CRLF on Windows with autocrlf).

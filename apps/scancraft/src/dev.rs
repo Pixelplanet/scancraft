@@ -501,6 +501,24 @@ impl Script {
                 app.start_scan();
             }
             "stop" => app.stop_scan(),
+            // `mode:<light>/<tracking>/<object>` by their enum names, any case (e.g.
+            // `mode:crosslines/marker/general`): sets the scan mode for hardware checks without
+            // the menus; the start itself still goes through the driver's capability check.
+            "mode" => {
+                fn pick<T: Copy + std::fmt::Debug>(list: &[T], name: Option<&str>) -> Option<T> {
+                    let name = name?.trim();
+                    list.iter().copied().find(|v| format!("{v:?}").eq_ignore_ascii_case(name))
+                }
+                let mut it = arg.split('/');
+                let c = app.mode_choice();
+                let choice = crate::scan_modes::Choice {
+                    light: pick(&crate::scan_modes::LIGHTS, it.next()).unwrap_or(c.light),
+                    tracking: pick(&crate::scan_modes::TRACKING, it.next()).unwrap_or(c.tracking),
+                    object: pick(&crate::scan_modes::OBJECTS, it.next()).unwrap_or(c.object),
+                };
+                app.set_mode_choice(choice);
+                eprintln!("auto: mode {:?} {:?} {:?}", choice.light, choice.tracking, choice.object);
+            }
             // Real scanners (hardware checks): search, connect to the first one found (a USB
             // scanner is listed before Wi-Fi), preview on / off, disconnect.
             "discover" => app.discover(),
