@@ -2,6 +2,7 @@ pub mod bundle;
 pub mod capture;
 pub mod fsutil;
 pub mod import;
+pub mod live_mask;
 pub mod lock;
 pub mod normals;
 pub mod obj;

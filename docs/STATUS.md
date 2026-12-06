@@ -139,7 +139,8 @@ started.
 5. **Single Line + Marker map drift** with only 5-6 markers (up to 2.6 mm on `default120`).
 6. **IMU** is off on firmware v5.3.99; tracking has no motion prior.
 7. **Presets** Face, Shiny, Outdoor untested.
-8. **Live AI mask** with a real SAM 2.1 model, GPU and scanner (only a scripted fake so far).
+8. **Live AI mask** on a real POP 4 hardware scan with colour enabled (real SAM 2.1 GPU run,
+   `live_mask.bin` replay, and `--auto` simulator run done 2026-12-06; POP 4 + host-depth modes open).
 
 ### B. Code work that needs no scanner
 
@@ -157,8 +158,8 @@ started.
    Fair can pull a neighbour, the fixed 1.2 mm re-fit limit. §2.8 item 2, §2.9 item 1.
 6. **Isolation:** plates on a table, table-less bases, floating clutter within the join gap.
    §2.5, §2.9 item 4.
-7. **Capture records:** the live AI mask is not recorded (replay of such a session differs),
-   parameters per processing step, replay of a pass in the window. §4.2, §3.4.
+7. **Capture records:** parameters per processing step, replay of a pass in the window (`live_mask.bin`
+   recording and deterministic replay done 2026-12-06). §4.2, §3.4.
 8. **UI residues** (§3.5): all items closed and Windows-verified on `agent/ui-residues`
    ([ui-round-4](reports/2026-12-03-ui-round-4.md),
    [ui-residues-flaky](reports/2026-12-06-ui-residues-flaky.md)).

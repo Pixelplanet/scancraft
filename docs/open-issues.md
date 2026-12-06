@@ -40,13 +40,8 @@ what the work needs). The list below is from 2026-12-04; item 8 (USB) has moved 
    table is missed while the table is kept; the ball's base plate is dropped; floating clutter
    above the cut band joins): §2.5, §2.8 item 4, §2.9 item 4,
    [table-isolate fix](reports/2026-12-02-table-isolate-fix.md).
-7. **Live AI masking in the Scan stage: the gating is merged, the real run is open.** Fusion now
-   waits until the object is locked, a lost mask still moves the tracker without fusing, a mask
-   left on can always be turned off, and replay warns for AI-masked sessions (`c1b2b15`, squashed
-   chain `live-ai-mask`). Still open: the mask itself is not recorded (a replay of such a session
-   sees the unmasked depth), no real SAM 2.1 model, GPU or scanner run, the colour-view gestures
-   were not clicked through, host-depth modes (VCSEL / Hybrid / laser lines) hold everything with
-   the mask on: §3.4, [report](reports/2026-12-03-live-ai-mask.md).
+7. **Live AI masking in the Scan stage + fast 512 / cached post-scan AI Segment (`agent/ai-live-mask`, 2026-12-06):**
+   Tested end-to-end on real GPU (`AMD Radeon(TM) 890M Graphics`, DirectML) and simulator/test projects (`reports/2026-12-06-ai-live-mask.md`). Fixed Turntable `NoDepth` bug, added pose-warping + Z-buffer occlusion check + separable age erosion + 800 ms lag cap (`1024-fp32` `0.0%` leak across all 7 simulator scenarios; `512-mem2-fp16` `110–121 ms/f`, `0.0%` leak on Vase orbit & turntable), staged 512 px pack (`241.61 MB`, awaiting hosting URL choice), cached variant selection & file mtimes (`90.6×` inspect speedup, `2.5–2.8 s` warm loads), recorded `pass-<id>/live_mask.bin` with deterministic `--replay-pass` replay, added vision-encoder feature caching (`4.8×`–`12.8×` faster follow-up clicks), background keyframe decode, click queueing, live-mask seeding, 512/1024 toggle, and Propagate All Cancel + progress. Still open: POP 4 hardware scan with colour enabled, 512 pack hosting URL, and host-depth modes (VCSEL/Hybrid/Laser; design documented): §3.4, §4.6.
 8. **USB: phase 3 is built and merged (Full-field HD on Windows, with a scripted app run over
    USB); the review's findings and the field tests are open.** The
    [phase 3 review](reports/2026-12-03-usb-phase3-review.md) lists 3 medium and 9 low findings;
@@ -880,21 +875,17 @@ a timeline (`ui_history.rs`): every step with its age, current position highligh
 jump (one restore); alignment/transform changes are listed, view changes are not. 2026-12-01:
 a history jump keeps the view (`model::tests::the_timeline_keeps_the_view_of_each_state`).
 
-### 3.4 Live AI masking in Scan stage: pre-capture gating, lost-track hold, and controls — merged, real run open
+### 3.4 Live AI masking in Scan stage — real GPU run, pose warp, `live_mask.bin` replay, and UI workflow done (2026-12-06)
 
-Follow-up to `agent/sam-fast` (after the multi-object test scene in `agent/ai-test-scene`). **Merged 2026-12-03** as chain `live-ai-mask` (`c1b2b15`, squashed; report [live-ai-mask](reports/2026-12-03-live-ai-mask.md)). The three original gaps are closed in code and tests (no GPU or model needed):
+Follow-up `agent/ai-live-mask` (`docs/reports/2026-12-06-ai-live-mask.md`) closed the main open items from `c1b2b15` (measured on `AMD Radeon(TM) 890M Graphics`, DirectML 1.15.4 + ORT 1.24.4):
 
-- **Pre-capture gating / Live Preview prompting: done.** While Scan -> AI Mask is on, a depth frame is fused only if it was cut to the locked object. Before the first click, frames are held (previewed, not tracked, not fused). The object can be locked in Live Preview before Start and the lock carries into the capture.
-- **Hold on lost mask: done.** A lost mask, an IoU below 0.5, a mask 12 or more frames old, a missing colour image / calibration or a mode without on-device depth hold the frame instead of passing the unmasked depth on. A frame with a lost or old mask still moves the tracker (`Tracker::register_track_only`) without fusing or storing a keyframe.
-- **Controls: done.** Reset Mask, Shift / right-click exclude, drag a box; the card is open once the models are installed; a mask left on can always be turned off (also without models or colour camera). Held frames are counted as `ai_held` in the capture record.
-- Replay of an AI-masked session prints a warning, because the mask is not recorded.
+- **`live_mask.bin` + deterministic replay: done.** Optional `pass-<id>/live_mask.bin` (`SCLMASK\0` v1) stores prompts, byte-RLE SAM masks, and per-frame gate decisions (`Hold`/`Masked`/`TrackOnly` + `erode_px`), saved/packed as `Item::Core` without changing project format versions, and replayed through the same pose-warped `gate` in `--replay-pass` (`an_ai_masked_simulator_pass_records_live_masks_and_replays_identically`: `< 0.05 mm`, `state_differs == 0`).
+- **Real SAM 2.1 GPU run + `--auto` UI check: done.** Exercised via real-GPU benchmarks and `--release` `--auto` screenshots (`liveai`, `liveclick`, preview, capture, `aisegment`, `aipack`).
+- **Motion following + edge erosion + Turntable fix: done.** Fixed `cuts_depth` for `TurntableContinuous`/`TurntableStep` + `FullFieldHd`; warped masks via `pose_history` + `mask_depth` Z-buffer occlusion check (`z > z_m + 15 mm` rejected); separable `O(W*H)` age erosion (`"Trim mask edge when lagging"` toggle); time-based `MAX_MASK_LAG_MS = 800` ms; inset automatically switches to `Colour`, maps clicks to the displayed frame (`recent_rgb` ring buffer), and displays ms/f + mask age. `1024-fp32` reached `0.0%` background leak across all 7 simulator scenarios (`still`, `orbit15`/`pop4`, `turntable`); `512-mem2-fp16` reached `110–121 ms/f` with `0.0%` leak on all Vase scenarios.
 
-**Still open** (the report's "Not verified" and "Next steps"):
-- The **mask is not recorded**, so a replay of such a session sees the unmasked depth and the < 0.0001 mm match does not hold for it.
-- **No real SAM 2.1 model, GPU or scanner run**; the real `Sam2VideoSegmenter` path and whether it accepts the "negative point + anchor positive" correction mid-sequence were tested only with a scripted fake. The `#[ignore]` live SAM tests were not run.
-- **Gestures not clicked through** (`ui_viewport.rs::live_mask_gestures` is tested through `action_from_gesture`, not egui input events); no `--auto` steps for these controls, no screenshots.
-- A moving scanner can let a few background pixels through at the mask's edge (the mask is one or two frames old); mask erosion by age is not done.
-- VCSEL / Hybrid / laser-line modes (host-built depth) hold everything with the mask on (`NoDepth`).
+**Still open:**
+- Real POP 4 hardware capture with the colour camera enabled (tested on `Virtual Pro 3D` and recorded `ai-desk-scene`).
+- Host-depth modes (VCSEL / Hybrid / laser lines) still hold `NoDepth`; design documented in `docs/reports/2026-12-06-ai-live-mask.md` §4.2.
 
 ### 3.5 UI cleanup pass (after the 2026-12-01 test session; status 2026-12-03)
 
@@ -1079,17 +1070,9 @@ checks are the host actions that previously wedged the POP 4's media server; the
 recording format has no decoder in `apps/scancraft/src/replay.rs` yet; no real third-party driver
 was written, so the phase estimates come from the POP 4 history.
 
-### 4.6 AI features entry and model install (2026-12-02) — done, Windows run open
+### 4.6 AI features entry, 512 px pack, and post-scan AI Segment (2026-12-06) — Windows GPU run done; 512 hosting URL open
 
-[Report](reports/2026-12-02-ai-entry.md). The AI Segment card, the live-mask section and the
-status point to **Install AI Models…**; the installer offers a "Download the AI models (about
-380 MB) on first start" task whose marker the app consumes on the first start (or immediately
-when the models are already installed). Wording says scans and images are not uploaded and names
-the DirectML licence/diagnostics notice. **Not verified:** the installer was not compiled or run
-here (check on Windows: tick the task, install, start once, then start again); a failed download
-does not retry on the next start (the dialog's Download button retries); for an all-users install
-the shared marker is consumed by whichever user starts first (others install from the dialog);
-the cards were not screenshot-checked in the sandbox.
+[Reports](reports/2026-12-02-ai-entry.md), [2026-12-06](reports/2026-12-06-ai-live-mask.md). Windows DirectML run & UI modal verified (`--release` + `--auto`). Added `(len, mtime)` SHA-256 `hash-cache.json`, DXGI driver version + persistent `selection-cache.json` (`inspect_pack` `217.5 -> 2.4 ms`, warm loads `~2.5–2.8 s`), background live engine warm-up, manual live variant override + `Re-run Benchmark`, and staged `scancraft-sam21-512-v1.zip` (`241.61 MB`) in `%LOCALAPPDATA%\ScanCraft\ai\release-staging\`. Post-scan `Tool::AiSegment` now opens asynchronously (`4.9 ms`), caches per-keyframe vision encoder features (`92.7 ms` 1024 / `35.0 ms` 512 warm clicks), queues clicks while busy, seeds from `live_mask.bin`, offers a 512/1024 toggle (`2.6 s` Propagate All at `99.91%` 3D agreement), and supports Propagate All Cancel + progress. **Open:** user hosting decision for `LIVE_512_DOWNLOAD_URL` (GitHub release asset or Hugging Face) and end-to-end Windows installer first-run check.
 
 ### 4.7 Mesh edit tools: brush-painted areas before Make Solid (user, 2026-12-03) — planned, not started
 

@@ -298,6 +298,11 @@ pub fn raw_path(id: u32) -> String {
     format!("{}/raw.bin", pass_dir(id))
 }
 
+/// Optional binary log of live AI masks and prompts for a pass (`pass-<id>/live_mask.bin`).
+pub fn live_mask_path(id: u32) -> String {
+    format!("{}/live_mask.bin", pass_dir(id))
+}
+
 const MARKERS_VERSION: u32 = 1;
 
 /// One marker sticker of a pass's marker map, in the pass frame (mm).

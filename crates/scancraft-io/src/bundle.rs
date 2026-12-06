@@ -205,6 +205,7 @@ pub fn classify(rel: &str, raw_recordings: &[String]) -> Option<Item> {
             return Some(match rest {
                 "keyframes.bin" | "views.bin" => Item::Keyframes,
                 "markers.json" => Item::MarkerMaps,
+                "live_mask.bin" => Item::Core,
                 r if !r.contains('/') && crate::capture::is_raw_stream_name(r) => Item::RawRecordings,
                 r if r.starts_with("rgb/") => Item::ColourKeyframes,
                 r if r.starts_with("raw/") => Item::RawRecordings,

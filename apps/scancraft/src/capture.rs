@@ -78,6 +78,8 @@ pub struct CaptureLog {
     pub rows: Vec<TrackRow>,
     pub calibration: Vec<(String, Vec<u8>)>,
     pub live: Vec<LiveRecording>,
+    /// Recorded live AI mask prompts, masks, and gate decisions (`pass-<id>/live_mask.bin`).
+    pub live_masks: Vec<scancraft_io::live_mask::LiveMaskEvent>,
     /// The folder (project, working or staging folder) the running or last session recorded its
     /// raw streams into: its capture files are written there too, at the start, while
     /// recording and at the end, so a recording describes itself even after a crash.
@@ -362,6 +364,10 @@ pub fn write(dir: &Path, id: u32, log: &mut CaptureLog) -> Result<(), String> {
     log.refresh();
     files::write_capture(&dir.join(files::capture_path(id)), &log.record).map_err(|e| e.to_string())?;
     files::write_tracking_log(&dir.join(files::tracking_log_path(id)), &log.rows).map_err(|e| e.to_string())?;
+    if !log.live_masks.is_empty() {
+        scancraft_io::live_mask::write_live_masks(&dir.join(scancraft_io::project::live_mask_path(id)), &log.live_masks)
+            .map_err(|e| e.to_string())?;
+    }
     if !log.calibration.is_empty() {
         files::write_calibration(&dir.join(files::calibration_dir(id)), &log.calibration).map_err(|e| e.to_string())?;
     }
@@ -383,7 +389,24 @@ pub fn read(dir: &Path, id: u32) -> Option<CaptureLog> {
     };
     let rows = files::read_tracking_log(&dir.join(files::tracking_log_path(id))).unwrap_or_default();
     let calibration = files::read_calibration(&dir.join(files::calibration_dir(id)), &record.calibration);
-    Some(CaptureLog { record, rows, calibration, live: Vec::new(), record_root: None, session_start: None })
+    let live_masks_path = dir.join(scancraft_io::project::live_mask_path(id));
+    let live_masks = if live_masks_path.is_file() {
+        scancraft_io::live_mask::read_live_masks(&live_masks_path).unwrap_or_else(|e| {
+            log::warn!("live mask log of pass {id} is not used: {e}");
+            Vec::new()
+        })
+    } else {
+        Vec::new()
+    };
+    Some(CaptureLog {
+        record,
+        rows,
+        calibration,
+        live: Vec::new(),
+        live_masks,
+        record_root: None,
+        session_start: None,
+    })
 }
 
 /// The state name of a tracking status in the tracking log.

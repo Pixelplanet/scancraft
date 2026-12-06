@@ -589,6 +589,8 @@ pub struct LiveAiRunner {
     stats: LiveStats,
     recent_rgb: VecDeque<(u64, u64, RgbImage)>,
     eroded_cache: Option<(u64, usize, Arc<Mask2D>)>,
+    pending_events: Vec<scancraft_io::live_mask::LiveMaskEvent>,
+    recorded_mask_keys: std::collections::HashSet<(u64, u64)>,
 }
 
 impl LiveAiRunner {
@@ -632,6 +634,8 @@ impl LiveAiRunner {
             stats: LiveStats::default(),
             recent_rgb: VecDeque::with_capacity(8),
             eroded_cache: None,
+            pending_events: Vec::new(),
+            recorded_mask_keys: std::collections::HashSet::new(),
         }
     }
 
@@ -752,6 +756,11 @@ impl LiveAiRunner {
             reset,
             epoch: self.epoch,
         };
+        let dispatched_prompt = if job.reset || !job.actions.is_empty() {
+            Some((job.device_index, job.timestamp_ms, job.reset, job.actions.clone()))
+        } else {
+            None
+        };
         let sent = if lockstep {
             self.jobs.send(job).map_err(|_| None)
         } else {
@@ -762,6 +771,33 @@ impl LiveAiRunner {
         };
         match sent {
             Ok(()) => {
+                if let Some((fidx, ts, is_reset, sent_actions)) = dispatched_prompt {
+                    use scancraft_io::live_mask::{LiveMaskEvent, PromptKind};
+                    if is_reset {
+                        self.recorded_mask_keys.clear();
+                        self.pending_events.push(LiveMaskEvent::Prompt {
+                            segment: 0,
+                            frame_index: fidx,
+                            timestamp_ms: ts,
+                            kind: PromptKind::Reset,
+                            coords: [0.0; 4],
+                        });
+                    }
+                    for pa in sent_actions {
+                        let (kind, coords) = match pa.action {
+                            LiveAction::Include { nx, ny } => (PromptKind::Include, [nx, ny, 0.0, 0.0]),
+                            LiveAction::Exclude { nx, ny } => (PromptKind::Exclude, [nx, ny, 0.0, 0.0]),
+                            LiveAction::Box { nx0, ny0, nx1, ny1 } => (PromptKind::Box, [nx0, ny0, nx1, ny1]),
+                        };
+                        self.pending_events.push(LiveMaskEvent::Prompt {
+                            segment: 0,
+                            frame_index: fidx,
+                            timestamp_ms: ts,
+                            kind,
+                            coords,
+                        });
+                    }
+                }
                 if wants_prompt {
                     self.latest = None;
                     self.pending_prompt = true;
@@ -934,16 +970,66 @@ impl LiveAiRunner {
             hud_erode_px,
             mask_depth_ms_for_log
         );
-        let (iou, provider, sam_ms) = match self.latest() {
-            Some(ai) => {
+        let mask_snapshot = self.latest().map(|ai| {
+            (
+                ai.device_index,
+                ai.timestamp_ms,
+                ai.tracking,
+                ai.iou,
+                ai.provider.clone(),
+                ai.timings.total_ms,
+                Arc::clone(&ai.mask),
+            )
+        });
+        let (iou, provider, sam_ms, mask_event_data) = match mask_snapshot {
+            Some((ai_dev, ai_ts, ai_tracking, ai_iou, ai_prov, ai_ms, ai_mask)) => {
                 if hud_age_frames.is_none() {
-                    hud_age_frames = Some(frame_index.saturating_sub(ai.device_index));
-                    hud_age_ms = (frame_ts_ms > 0 && ai.timestamp_ms > 0).then(|| frame_ts_ms.saturating_sub(ai.timestamp_ms));
+                    hud_age_frames = Some(frame_index.saturating_sub(ai_dev));
+                    hud_age_ms = (frame_ts_ms > 0 && ai_ts > 0).then(|| frame_ts_ms.saturating_sub(ai_ts));
                 }
-                (Some(ai.iou), Some(ai.provider.clone()), Some(ai.timings.total_ms))
+                let need_mask = (masked.is_some() || track_only.is_some())
+                    && self.recorded_mask_keys.insert((ai_dev, ai_ts));
+                let ev = need_mask.then(|| scancraft_io::live_mask::LiveMaskEvent::Mask {
+                    segment: 0,
+                    device_index: ai_dev,
+                    timestamp_ms: ai_ts,
+                    tracking: ai_tracking,
+                    iou: ai_iou,
+                    width: ai_mask.width,
+                    height: ai_mask.height,
+                    mask_rle: scancraft_io::live_mask::encode_mask_rle(&ai_mask.data),
+                });
+                (Some(ai_iou), Some(ai_prov), Some(ai_ms), Some((ai_dev, ev)))
             }
-            None => (None, None, None),
+            None => (None, None, None, None),
         };
+        if let Some((mask_dev_id, maybe_mask_ev)) = mask_event_data {
+            if let Some(ev) = maybe_mask_ev {
+                self.pending_events.push(ev);
+            }
+            let decision = if masked.is_some() {
+                scancraft_io::live_mask::GateDecision::Masked
+            } else if track_only.is_some() {
+                scancraft_io::live_mask::GateDecision::TrackOnly
+            } else {
+                scancraft_io::live_mask::GateDecision::Hold
+            };
+            self.pending_events.push(scancraft_io::live_mask::LiveMaskEvent::Gate {
+                segment: 0,
+                frame_index,
+                decision,
+                mask_device_index: mask_dev_id,
+                erode_px: hud_erode_px.min(u8::MAX as usize) as u8,
+            });
+        } else {
+            self.pending_events.push(scancraft_io::live_mask::LiveMaskEvent::Gate {
+                segment: 0,
+                frame_index,
+                decision: scancraft_io::live_mask::GateDecision::Hold,
+                mask_device_index: 0,
+                erode_px: 0,
+            });
+        }
         let (held, masked_frames) = (self.held, self.masked);
         self.state.set_hud(|h| {
             *h = LiveHud {
@@ -969,6 +1055,19 @@ impl LiveAiRunner {
     pub fn record_overlay_ms(&mut self, overlay_ms: f32) {
         self.stats.overlay_sum_ms += overlay_ms as f64;
         self.stats.overlay_count += 1;
+    }
+
+    /// Drains recorded prompt, mask, and gate events since the last call, stamped with `segment`.
+    pub fn take_recorded_events(&mut self, segment: u32) -> Vec<scancraft_io::live_mask::LiveMaskEvent> {
+        let mut out = std::mem::take(&mut self.pending_events);
+        for ev in &mut out {
+            match ev {
+                scancraft_io::live_mask::LiveMaskEvent::Prompt { segment: s, .. }
+                | scancraft_io::live_mask::LiveMaskEvent::Mask { segment: s, .. }
+                | scancraft_io::live_mask::LiveMaskEvent::Gate { segment: s, .. } => *s = segment,
+            }
+        }
+        out
     }
 
     /// Timing and hold summary of the live AI mask in this runner, when it saw any frames.

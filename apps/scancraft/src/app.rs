@@ -2400,7 +2400,9 @@ impl ScanCraftApp {
         self.clear_previews();
         self.picking = None;
         self.object_picking = None;
-        self.ai_picking = None;
+        if self.ai_picking.take().is_some() {
+            self.ai_engine.clear_vision_caches();
+        }
         self.datum_picking = None;
         self.scale_picking = None;
         self.plane_cut = None;
@@ -2871,7 +2873,9 @@ impl ScanCraftApp {
             self.object_picking = None;
         }
         if tool != Tool::AiSegment && !tool.is_file() {
-            self.ai_picking = None;
+            if self.ai_picking.take().is_some() {
+                self.ai_engine.clear_vision_caches();
+            }
         }
         if tool != Tool::Datums && !tool.is_file() {
             self.datum_picking = None;
@@ -2905,7 +2909,9 @@ impl ScanCraftApp {
         self.tool = None;
         self.picking = None;
         self.object_picking = None;
-        self.ai_picking = None;
+        if self.ai_picking.take().is_some() {
+            self.ai_engine.clear_vision_caches();
+        }
         self.datum_picking = None;
         self.scale_picking = None;
         self.plane_cut = None;
@@ -3588,10 +3594,44 @@ impl ScanCraftApp {
                 return false;
             }
         };
-        match crate::ai_segment::AiPicking::from_pass(p.id, p.name.clone(), input, p.meta.transform, &p.rgb_keyframes) {
-            Ok(picking) => {
+        let live_masks = p
+            .meta
+            .capture
+            .as_ref()
+            .and_then(|c| c.lock().ok().map(|l| l.live_masks.clone()))
+            .filter(|v| !v.is_empty())
+            .or_else(|| {
+                self.project
+                    .store
+                    .data_dir()
+                    .map(|d| d.join(scancraft_io::project::live_mask_path(p.id)))
+                    .filter(|f| f.is_file())
+                    .and_then(|f| scancraft_io::live_mask::read_live_masks(&f).ok())
+            })
+            .unwrap_or_default();
+        let seeded = crate::ai_segment::seed_prompts_from_live_masks(&p.rgb_keyframes, &live_masks);
+        let fast_512 = self.ai_status.live_models_ready;
+        match crate::ai_segment::AiPicking::open_with_options(p.id, p.name.clone(), input, p.meta.transform, &p.rgb_keyframes, fast_512) {
+            Ok(mut picking) => {
+                let has_seed = if let Some((seed_idx, picks)) = seeded {
+                    if seed_idx < picking.prompts.len() && !picks.is_empty() {
+                        picking.prompts[seed_idx] = picks;
+                        picking.selected = seed_idx;
+                        let _ = picking.ensure_decoded(seed_idx);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
                 self.ai_picking = Some(picking);
-                self.say(Tone::Normal, "Click the object on the keyframe, then run Propagate all");
+                if has_seed {
+                    self.evaluate_selected_ai_prompt();
+                    self.say(Tone::Normal, "Started from the live mask · adjust clicks or run Propagate all");
+                } else {
+                    self.say(Tone::Normal, "Click the object on the keyframe, then run Propagate all");
+                }
                 true
             }
             Err(e) => {
@@ -3603,16 +3643,17 @@ impl ScanCraftApp {
 
     pub fn select_ai_keyframe(&mut self, index: usize) {
         if let Some(ai) = self.ai_picking.as_mut() {
-            ai.selected = index.min(ai.keyframes.len().saturating_sub(1));
+            ai.selected = index.min(ai.keyframe_count().saturating_sub(1));
+            let _ = ai.ensure_decoded(ai.selected);
             ai.preview_texture = None;
         }
     }
 
     pub fn add_ai_pick(&mut self, pick: crate::ai_segment::ImagePick) {
-        if self.busy.is_some() {
+        let Some(ai) = self.ai_picking.as_mut() else { return };
+        if ai.propagate_progress.is_some() {
             return;
         }
-        let Some(ai) = self.ai_picking.as_mut() else { return };
         let idx = ai.selected;
         ai.prompts[idx].push(pick);
         ai.labels = None;
@@ -3620,14 +3661,18 @@ impl ScanCraftApp {
         ai.masked_displays[idx] = None;
         ai.texture_rev += 1;
         ai.preview_texture = None;
+        if self.busy.is_some() {
+            ai.pending_reprompt = Some(idx);
+            return;
+        }
         self.evaluate_selected_ai_prompt();
     }
 
     pub fn undo_ai_pick(&mut self) {
-        if self.busy.is_some() {
+        let Some(ai) = self.ai_picking.as_mut() else { return };
+        if ai.propagate_progress.is_some() {
             return;
         }
-        let Some(ai) = self.ai_picking.as_mut() else { return };
         let idx = ai.selected;
         if ai.prompts[idx].pop().is_some() {
             ai.labels = None;
@@ -3636,23 +3681,35 @@ impl ScanCraftApp {
             ai.masked_displays[idx] = None;
             ai.texture_rev += 1;
             ai.preview_texture = None;
-            if !ai.prompts[idx].is_empty() {
+            if ai.prompts[idx].is_empty() {
+                ai.pending_reprompt = None;
+            } else if self.busy.is_some() {
+                ai.pending_reprompt = Some(idx);
+            } else {
                 self.evaluate_selected_ai_prompt();
             }
         }
     }
 
     fn evaluate_selected_ai_prompt(&mut self) {
-        let Some(ai) = self.ai_picking.as_ref() else { return };
-        let idx = ai.selected;
+        let Some(idx) = self.ai_picking.as_ref().map(|ai| ai.selected) else { return };
+        self.evaluate_keyframe_prompt(idx);
+    }
+
+    fn evaluate_keyframe_prompt(&mut self, idx: usize) {
+        let live_ready = self.ai_status.live_models_ready;
+        let Some(ai) = self.ai_picking.as_mut() else { return };
         let Some(prompt) = ai.build_prompt_for(idx) else { return };
         let pass = ai.pass;
-        let kf_id = ai.keyframes[idx].kf.id;
-        let rgb = ai.keyframes[idx].rgb.clone();
+        let fast_512 = ai.fast_512 && live_ready;
+        let Some(dk) = ai.ensure_decoded(idx) else { return };
+        let kf_id = dk.kf.id;
+        let rgb = dk.rgb.clone();
         let picks = ai.prompts[idx].clone();
+        ai.pending_reprompt = None;
         let engine = Arc::clone(&self.ai_engine);
         self.spawn_job("Running SAM 2.1 prompt", move || {
-            match crate::ai_segment::run_single_keyframe(&engine, &rgb, &prompt, &picks, kf_id) {
+            match crate::ai_segment::run_single_keyframe_with(&engine, &rgb, &prompt, &picks, kf_id, fast_512) {
                 Ok((mask, overlay)) => JobResult::AiPrompted { pass, keyframe_index: idx, mask, overlay },
                 Err(e) => JobResult::Failed(e),
             }
@@ -3663,20 +3720,33 @@ impl ScanCraftApp {
         if self.busy.is_some() {
             return;
         }
-        let Some(ai) = self.ai_picking.as_ref() else { return };
+        let Some(ai) = self.ai_picking.as_mut() else { return };
         if !ai.any_prompts() {
             self.say(Tone::Warning, "Click on at least one keyframe to mark the object first");
             return;
         }
         let pass = ai.pass;
-        let keyframes: Vec<(scancraft_color::RgbKeyframe, scancraft_core::RgbImage)> =
-            ai.keyframes.iter().map(|k| (k.kf.clone(), k.rgb.clone())).collect();
+        let fast_512 = ai.fast_512 && self.ai_status.live_models_ready;
+        let keyframes = ai.ensure_all_decoded();
         let prompts: Vec<Option<scancraft_segment::FramePrompt>> =
             (0..keyframes.len()).map(|i| ai.build_prompt_for(i)).collect();
         let pass_points = ai.input.points.clone();
+        let total = keyframes.len();
+        let progress = Arc::new((std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicUsize::new(total)));
+        let cancel = Arc::new(AtomicBool::new(false));
+        ai.propagate_progress = Some(Arc::clone(&progress));
+        ai.propagate_cancel = Some(Arc::clone(&cancel));
         let engine = Arc::clone(&self.ai_engine);
         self.spawn_job("Segmenting keyframes with SAM 2.1", move || {
-            match crate::ai_segment::propagate_and_project_3d(&engine, &keyframes, &prompts, &pass_points) {
+            match crate::ai_segment::propagate_and_project_3d_with(
+                &engine,
+                &keyframes,
+                &prompts,
+                &pass_points,
+                fast_512,
+                Some(&progress),
+                Some(&cancel),
+            ) {
                 Ok((masks, labels, provider)) => {
                     let kept = labels.iter().filter(|l| **l == scancraft_segment::PointLabel::Object).count();
                     JobResult::AiPropagated {
@@ -3693,6 +3763,13 @@ impl ScanCraftApp {
                 Err(e) => JobResult::Failed(e),
             }
         });
+    }
+
+    pub fn cancel_ai_propagate(&mut self) {
+        if let Some(cancel) = self.ai_picking.as_ref().and_then(|a| a.propagate_cancel.as_ref()) {
+            cancel.store(true, Ordering::Relaxed);
+            self.say(Tone::Normal, "Cancelling SAM 2.1 propagation…");
+        }
     }
 
     fn commit_ai_segment(&mut self) {
@@ -3714,6 +3791,7 @@ impl ScanCraftApp {
         self.mark_object_set(&[pass]);
         self.say(Tone::Success, msg);
         self.ai_picking = None;
+        self.ai_engine.clear_vision_caches();
         self.tool = None;
     }
 
@@ -4114,6 +4192,9 @@ impl ScanCraftApp {
     }
 
     pub fn poll_jobs(&mut self) {
+        if let Some(ai) = self.ai_picking.as_mut() {
+            let _ = ai.drain_decoded();
+        }
         self.next_import();
         if self.can_edit() && self.tabs_held().is_none() {
             match self.pending_open.pop_front() {
@@ -4193,11 +4274,18 @@ impl ScanCraftApp {
                 }
                 JobResult::AiPrompted { pass, keyframe_index, mask, overlay } => {
                     let score = mask.iou_score;
-                    if let Some(ai) = self.ai_picking.as_mut().filter(|a| a.pass == pass) {
+                    let queued = if let Some(ai) = self.ai_picking.as_mut().filter(|a| a.pass == pass) {
                         ai.set_prompt_result(keyframe_index, mask, overlay);
-                    }
+                        ai.pending_reprompt.take()
+                    } else {
+                        None
+                    };
                     self.refresh_ai_status();
-                    self.say(Tone::Normal, format!("SAM 2.1 mask updated (IoU {score:.2}) · run Propagate all when ready"));
+                    if let Some(next_idx) = queued {
+                        self.evaluate_keyframe_prompt(next_idx);
+                    } else {
+                        self.say(Tone::Normal, format!("SAM 2.1 mask updated (IoU {score:.2}) · run Propagate all when ready"));
+                    }
                 }
                 JobResult::AiPropagated { pass, masks, labels, message } => {
                     let g = self.preview_generation();
@@ -4273,6 +4361,11 @@ impl ScanCraftApp {
                     self.pending_close = false;
                     if self.save_all_queue.take().is_some() {
                         self.quit_confirmed = false;
+                    }
+                    if let Some(ai) = self.ai_picking.as_mut() {
+                        ai.propagate_progress = None;
+                        ai.propagate_cancel = None;
+                        ai.pending_reprompt = None;
                     }
                     self.ai_startup_download = false;
                     self.say(Tone::Error, message)
@@ -9519,6 +9612,63 @@ mod tests {
     }
 
     #[test]
+    fn ai_segment_queues_clicks_while_busy_and_seeds_from_live_masks() {
+        let mut app = app();
+        app.ai_status = ai_ready();
+        let cam = Arc::new(scancraft_core::ColorCamera {
+            width: 64,
+            height: 64,
+            intrinsics: scancraft_core::PinholeIntrinsics { fx: 80.0, fy: 80.0, cx: 32.0, cy: 32.0 },
+            distortion: [0.0; 5],
+            rotation: glam::Mat3::IDENTITY,
+            translation: glam::Vec3::ZERO,
+        });
+        let rgb = scancraft_core::RgbImage { width: 64, height: 64, channels: 3, data: vec![120; 64 * 64 * 3] };
+        let frame = scancraft_core::ColorFrame { image: rgb, jpeg: None, timestamp_ms: 100, camera: Some(cam.clone()) };
+        let mut pts = Vec::new();
+        for i in 0..5u64 {
+            pts.push(Point3D::new([i as f32, 200.0, 0.0]));
+        }
+        let mut kfs = Vec::new();
+        for i in 0..3u64 {
+            let mut f = frame.clone();
+            f.timestamp_ms = (i + 1) * 100;
+            kfs.push(scancraft_color::RgbKeyframe::new(i + 1, &f, cam.clone(), scancraft_core::Transform::default(), 50.0, i + 1).unwrap());
+        }
+        add_fixed_pass(&mut app, 1, pts, Transform::default());
+        app.passes[0].rgb_keyframes = kfs;
+        let log = crate::capture::CaptureLog::shared();
+        log.lock().unwrap().live_masks.push(scancraft_io::live_mask::LiveMaskEvent::Prompt {
+            segment: 0,
+            frame_index: 2,
+            timestamp_ms: 210,
+            kind: scancraft_io::live_mask::PromptKind::Include,
+            coords: [0.5, 0.5, 0.0, 0.0],
+        });
+        app.passes[0].meta.capture = Some(log);
+        app.selection = Some(Node::Pass(1));
+        assert!(app.start_ai_picking());
+        // Seeded at keyframe 1 (timestamp 200 closest to 210).
+        {
+            let ai = app.ai_picking.as_ref().unwrap();
+            assert_eq!(ai.selected, 1);
+            assert_eq!(ai.prompts[1].len(), 1);
+        }
+        // Opening spawned an evaluation job so `app.busy` is set; clicking while busy queues instead of dropping!
+        app.add_ai_pick(crate::ai_segment::ImagePick { x: 10.0, y: 10.0, positive: false });
+        let ai = app.ai_picking.as_mut().unwrap();
+        assert_eq!(ai.prompts[1].len(), 2, "click while busy must be recorded, not dropped");
+        assert_eq!(ai.pending_reprompt, Some(1));
+        // Background decoding completes cleanly when drained.
+        let t0 = Instant::now();
+        while ai.decoded_count() < ai.keyframe_count() && t0.elapsed() < Duration::from_secs(5) {
+            let _ = ai.drain_decoded();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(ai.decoded_count(), ai.keyframe_count());
+    }
+
+    #[test]
     fn opened_project_with_rgb_keyframes_rebuilds_for_ai_segment() {
         let dir = temp_dir("ai_scene_open").join("desk-scene");
         let bp = scancraft_core::BackProjection::new(150.0, 420.0);
@@ -9584,7 +9734,7 @@ mod tests {
             &app.passes[0].rgb_keyframes,
         )
         .unwrap();
-        assert_eq!(picking.keyframes.len(), 3);
+        assert_eq!(picking.keyframe_count(), 3);
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 
@@ -11261,7 +11411,50 @@ mod tests {
         record["captures"][0]["live_ai"] = serde_json::Value::Bool(true);
         std::fs::write(&record_file, serde_json::to_string(&record).unwrap()).unwrap();
         let masked = crate::replay::replay_pass(&folder, 1, crate::replay::ReplayFrames::Logged).unwrap();
-        assert_eq!(masked.ai_masked_sessions, vec![0], "a masked session must be named in the replay");
+        assert_eq!(masked.ai_masked_sessions, vec![0], "a masked session without live_mask.bin must be named in the replay");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_ai_masked_simulator_pass_records_live_masks_and_replays_identically() {
+        let dir = temp_dir("ai-mask-replay");
+        let folder = dir.join("AiMaskedProj");
+        let mut app = app();
+        app.prefs.work_root = Some(dir.join("work"));
+        app.record_simulator = true;
+        app.min_free_to_record = (200 << 20, 100 << 20);
+        simulator(&mut app, scancraft_driver::mock::MockMotion { period_ms: 40, ..Default::default() });
+        let fake = crate::live_ai::fake::FakeBackend::new([0.3, 0.3, 0.7, 0.7]);
+        app.live_ai = Arc::new(crate::worker::LiveAiState::with_backend(fake));
+        app.live_ai.set_lockstep(true);
+        app.settings.live_ai_segment = true;
+        app.sync_live_ai_setting();
+        app.scan_config.color_texture = true;
+        app.start_scan();
+        pump(&mut app, Duration::from_secs(60), "capture running", &|a| a.capture == Capture::Running);
+        let id = app.active_pass.unwrap();
+        pump(&mut app, Duration::from_secs(60), "pre-click held", &|a| capture_of(a, id).lock().unwrap().record.total_frames().ai_held >= 3);
+        app.trigger_live_ai(crate::live_ai::LiveAction::Include { nx: 0.5, ny: 0.5 });
+        pump(&mut app, Duration::from_secs(60), "masked frames recorded", &|a| logged(a, id) >= 5);
+        app.stop_scan();
+        pump(&mut app, Duration::from_secs(60), "capture stopped", &|a| a.capture == Capture::Idle);
+        settle_capture(&mut app, id);
+        let live_rows = logged(&app, id);
+        app.save_project(folder.clone());
+        wait_for_jobs(&mut app, Duration::from_secs(60));
+        release(&mut app);
+
+        let mask_file = folder.join(scancraft_io::project::live_mask_path(id));
+        assert!(mask_file.is_file(), "pass-{id}/live_mask.bin was not saved");
+        let events = scancraft_io::live_mask::read_live_masks(&mask_file).unwrap();
+        assert!(events.iter().any(|e| matches!(e, scancraft_io::live_mask::LiveMaskEvent::Prompt { .. })));
+        assert!(events.iter().any(|e| matches!(e, scancraft_io::live_mask::LiveMaskEvent::Mask { .. })));
+
+        let r = crate::replay::replay_pass(&folder, id, crate::replay::ReplayFrames::Logged).unwrap();
+        assert!(r.ai_masked_sessions.is_empty(), "live_mask.bin recorded so replay is masked: {:?}", r.ai_masked_sessions);
+        let c = r.comparison.expect("comparison available");
+        assert_eq!((r.rows.len(), r.missing), (live_rows, 0));
+        assert!(c.max_translation_mm < 0.05 && c.max_rotation_deg < 0.01 && c.state_differs == 0, "{c:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

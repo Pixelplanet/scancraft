@@ -131,4 +131,50 @@ Diagnostic note across all 4 `512` variants on `orbit15-block` and `pop4-caniste
 - `512-mem2-fp16` (`118.8 ms`) vs `512-mem4-fp16` (`125.4 ms`) vs `512-mem2-fp32` (`140.3 ms`) vs `512-mem4-fp32` (`152.9 ms`) on `orbit15-block`: FP16 + 1 temporal memory slot (`mem2`) allowed SAM's mask on the small untextured block to jump onto neighboring Vase (`obj=4,788`), whereas `512-mem4-fp16` cut neighbor spill to `obj=532` and `512-mem4-fp32` eliminated neighbor spill completely (`obj=0`, `pose_err=7.84 mm`, `table_or_wall` bucket reflects ICP box shift in a scene without static table).
 - On `pop4-canister`, all four `512` variants ran every frame (`seg=38–39`, `age=1.00–1.82`) and drifted `251–259 mm` because `Canister` is a rotationally symmetric cylinder whose isolated depth frames cannot constrain yaw in point-to-plane ICP (regardless of mask quality).
 
+---
+
+## 4. Step 4B: `live_mask.bin` recording, `--replay-pass`, and host-depth design note
+
+### 4.1 Binary log & deterministic replay (`scancraft-io::live_mask`, `replay.rs`)
+- Added optional `pass-<id>/live_mask.bin` (`magic SCLMASK\0`, v1) stored alongside `markers.json` (`bundle.rs` `Item::Core`, project & capture format versions unchanged) containing:
+  - `Prompt` events (`Reset`, `Include`, `Exclude`, `Box`) with anchored frame index & timestamp.
+  - `Mask` events at SAM resolution with byte-RLE foreground encoding (`~1–3 KB` per segmented frame), `device_index`, `timestamp_ms`, `tracking`, and `iou`.
+  - `Gate` events per frame (`Hold`, `Masked`, `TrackOnly`, `mask_device_index`, `erode_px`).
+- `scan_worker` drains recorded events (including masks carried from Live Preview) into `CaptureLog::live_masks` and `crate::capture::write`/`read` persists `pass-<id>/live_mask.bin` across Save/Save As/bundle open.
+- `apps/scancraft/src/replay.rs` replays any session present in `live_mask.bin` through the same `mask_depth_map_warped` + Z-buffer occlusion check + `Mask2D::eroded` + `predict_rel_sensor_m_from_t` path (`TrackOnly` -> `pipeline.track_only`, `Hold` -> skip, `Masked` -> `pipeline.process`).
+- Verified (`app::tests::an_ai_masked_simulator_pass_records_live_masks_and_replays_identically`): simulator capture with `live_ai_segment = true` writes `pass-1/live_mask.bin` and replays with `max_translation_mm < 0.05`, `max_rotation_deg < 0.01`, `state_differs == 0`, and `ai_masked_sessions` empty.
+
+### 4.2 Design note: extending live masking to host-depth modes (VCSEL / Hybrid / Laser Lines)
+- Today `worker.rs` enables `cuts_depth` only when the scanner delivers rectified on-device depth matching `SensorFrame::depth` (`FullFieldHd`, including `TurntableContinuous` / `TurntableStep`).
+- On POP 4 **VCSEL Rapid** and **Hybrid HD**, depth is computed on the host inside `PassPipeline::run` (`StereoDepth` / `HybridDepth`) rather than arriving pre-filled on `SensorFrame::depth`. Supporting live AI masking in those modes is a two-stage pipeline split (deferred until those modes have moving-scanner validation):
+  1. Run the depth stage first (`StereoDepth` / `HybridDepth`) on the raw IR pair to produce a temporary host `DepthMap` with calibrated `PinholeIntrinsics` (or restrict host stereo matching directly to the warped mask bounding box / disparity ROI to also save CPU time).
+  2. Feed that host `DepthMap` + live `ColorFrame` through `ai.gate(...)`, passing the masked `DepthMap` (or pre-triangulated points) into `Tracker::register_with` / `register_track_only`.
+- On **Laser Lines** (`LineDepth` + `DotPoseEstimator`), pose tracking runs on sparse IR dots rather than dense depth; `mask_depth_map_warped` would mask the decoded 2D laser stripes (in color-reprojected coordinates or after triangulation to 3D `PointCloud` -> `ColorCamera::project_sensor`) while leaving `DotPoseEstimator` untouched so marker/dot tracking keeps running on held frames.
+
+---
+
+## 5. Step 5: Post-scan AI Segment speedups & real-model `--auto` check
+
+### 5.1 Before vs After (`baseline_post_scan_ai_segment` on `ai-desk-scene`, `--release`, Radeon 890M DirectML)
+
+| Operation | Before (Step 1) | After (Step 5) | Speedup |
+| --- | ---: | ---: | ---: |
+| Tool open to interactive frame (`18` kfs) | 37.5–68.1 ms (blocking UI thread) | **4.9 ms** (kf 0 sync, `1..18` background thread) | **7.7–13.9×** |
+| Cold first click (`1024-fp32`) | 12,877.6 ms | **3,612.8 ms** (selection + mtime hash cache) | **3.6×** |
+| Warm follow-up click on encoded kf (`1024-fp32`) | 447.5 ms | **92.7 ms** (`vis=0.0 ms`, `dec=61.3 ms`) | **4.8×** |
+| Warm follow-up click on encoded kf (`512` toggle) | — | **35.0 ms** (`vis=0.0 ms`, `dec=28.1 ms`) | **12.8×** (vs 1024 baseline) |
+| `Propagate All` + 3D vote (`1024-fp32`, 18 kfs) | 37,705.0 ms | **18,020.2 ms** (`kept=55,307/201,452`) | **2.1×** |
+| `Propagate All` + 3D vote (`512` fast mode, 18 kfs) | 7,046.9 ms (`mem2-fp16`) | **2,626.0 ms** (`kept=55,230/201,452`, `99.91%` 3D agree, mean 2D IoU `0.9926`, min `0.9886`) | **14.4×** (vs 1024 baseline) |
+
+UX upgrades verified by unit tests and `--auto` inspection:
+- **Per-keyframe `VisionFeatures` cache** (`crates/scancraft-segment/src/video.rs`, 32-entry FIFO preserved across `reset()`, cleared on tool close).
+- **Click queueing while busy**: left/Shift/right clicks during single-keyframe evaluation are queued (`pending_reprompt`) and run automatically when the active job returns (`ai_segment_queues_clicks_while_busy_and_seeds_from_live_masks`).
+- **Automatic live-mask seeding**: `start_ai_picking` reads `pass-<id>/live_mask.bin` prompts (`seed_prompts_from_live_masks`), selects the matching keyframe, and evaluates immediately.
+- **512 fast vs 1024 final toggle** + **Cancel & `done / total` progress** on `Propagate All`.
+
+### 5.2 Real-model end-to-end `--auto` verification
+Ran `--release` `scancraft.exe --auto` on `Virtual Pro 3D` with real SAM 2.1 (`512 px · mem2 · FP32` on DirectML `AMD Radeon(TM) 890M Graphics`):
+- Enabled `liveai` -> inset switched automatically to `Colour`; clicked `liveclick:0.5,0.45` in Live Preview (`Mask follows the object` tight green overlay over the Vase, background dimmed); started scan capture (`8,422` live points -> `8,786` points at stop containing only the Vase geometry); opened `Tool::AiSegment` (`Fast 512 px model (quick preview)` checked); opened AI Models modal (`Installed (797 MB)`, `DirectML ... (cached)`, `Live model: Auto (512 px · mem2 · FP32)`, `Re-run Benchmark`).
+
+
 

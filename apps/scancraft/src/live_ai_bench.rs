@@ -12,13 +12,13 @@ use scancraft_driver::types::TurntableMode;
 use scancraft_driver::ScanConfig;
 use scancraft_io::capture::LiveAiSummary;
 use scancraft_segment::{
-    ExecutionPreference, FrameMask, FramePrompt, ModelFiles, ModelVariant, OrtRuntime,
+    ExecutionPreference, FramePrompt, ModelFiles, ModelVariant, OrtRuntime,
     PostprocessConfig, RuntimeFiles, Sam2VideoSegmenter,
 };
 use tokio::sync::mpsc;
 
 use crate::ai_pack::{default_ai_root, effective_models_dir, effective_runtime_dir};
-use crate::ai_segment::{decode_keyframe, project_masks_to_points, propagate_and_project_3d, run_single_keyframe};
+use crate::ai_segment::{decode_keyframe, propagate_and_project_3d, run_single_keyframe};
 use crate::capture::{CaptureLog, SessionStart};
 use crate::live_ai::{LiveAction, LiveAiState, LiveBackend, LiveBackendMeta, LiveSession};
 use crate::worker::{new_tracker, scan_worker, WorkerConfig};
@@ -500,28 +500,46 @@ fn baseline_post_scan_ai_segment() {
         decode_total_ms / decoded.len() as f32
     );
 
+    let t_async_open = Instant::now();
+    let async_picking = crate::ai_segment::AiPicking::open_with_options(
+        1,
+        "Pass 1".into(),
+        Arc::new(scancraft_core::PointCloud::from_points(points.clone())),
+        scancraft_core::Transform::default(),
+        &pass.rgb_keyframes,
+        true,
+    )
+    .expect("open_with_options");
+    let async_open_ms = t_async_open.elapsed().as_secs_f32() * 1000.0;
+    println!("[postscan] async_open (kf 0 ready immediately): {async_open_ms:.1} ms (decoded={}/{})", async_picking.decoded_count(), async_picking.keyframe_count());
+    drop(async_picking);
+
     // Click the Vase center in keyframe 0.
     let kf0 = &decoded[0].kf;
     let p_sensor = kf0.sensor_pose.inverse().transform_point3(TargetObject::Vase.center_turntable());
     let (px, _) = kf0.camera.project_sensor(p_sensor).expect("vase in kf0");
     let prompt0 = FramePrompt::default().with_point(px.x, px.y, true);
+    let prompt0_b = prompt0.clone().with_point(px.x + 8.0, px.y + 8.0, true);
     let picks0 = vec![crate::ai_segment::ImagePick { x: px.x, y: px.y, positive: true }];
 
-    // Cold SharedAiEngine click + warm click + propagate_and_project_3d on 1024-fp32.
+    // Cold SharedAiEngine click + warm cached-embedding click + propagate_and_project_3d on 1024-fp32.
     let engine = crate::ai_pack::SharedAiEngine::default();
     let t_cold_click = Instant::now();
     let (m_cold, _) = run_single_keyframe(&engine, &decoded[0].rgb, &prompt0, &picks0, kf0.id).expect("cold click");
     let cold_click_ms = t_cold_click.elapsed().as_secs_f32() * 1000.0;
 
-    let t_warm_click = Instant::now();
-    let (_m_warm, _) = run_single_keyframe(&engine, &decoded[0].rgb, &prompt0, &picks0, kf0.id).expect("warm click");
-    let warm_click_ms = t_warm_click.elapsed().as_secs_f32() * 1000.0;
+    let t_warm_cached = Instant::now();
+    let (m_cached, _) = run_single_keyframe(&engine, &decoded[0].rgb, &prompt0_b, &picks0, kf0.id).expect("warm cached click");
+    let warm_cached_ms = t_warm_cached.elapsed().as_secs_f32() * 1000.0;
     println!(
-        "[postscan 1024] cold_first_click={:.1} ms (sam={:.1} ms, iou={:.3}), warm_click={:.1} ms",
+        "[postscan 1024] cold_first_click={:.1} ms (sam={:.1} ms, vis={:.1} ms, iou={:.3}), warm_cached_click={:.1} ms (vis={:.1} ms, dec={:.1} ms)",
         cold_click_ms,
         m_cold.timings.total_ms,
+        m_cold.timings.vision_encoder_ms,
         m_cold.iou_score,
-        warm_click_ms
+        warm_cached_ms,
+        m_cached.timings.vision_encoder_ms,
+        m_cached.timings.mask_decoder_ms
     );
 
     let pairs: Vec<_> = decoded.iter().map(|d| (d.kf.clone(), d.rgb.clone())).collect();
@@ -538,48 +556,27 @@ fn baseline_post_scan_ai_segment() {
         prop_1024_ms, sam_1024_mean, kept_1024, points.len(), prov_1024
     );
 
-    // Compare against 512-mem2-fp16 on the exact same project.
-    let (ort, _) = init_ort();
-    let files_512 = model_files_for(ModelVariant::Sam21Tiny512Mem2Fp16);
-    files_512.verify_all().unwrap();
-    let (mut seg_512, _) = Sam2VideoSegmenter::load(&ort, &files_512, ExecutionPreference::Auto, PostprocessConfig::default()).unwrap();
-    let t_click_512 = Instant::now();
-    let m0_512 = seg_512.add_prompt(kf0.id, &decoded[0].rgb, &prompt0).unwrap();
-    let click_512_ms = t_click_512.elapsed().as_secs_f32() * 1000.0;
-
-    let t_prop_512 = Instant::now();
-    seg_512.reset();
-    let mut masks_512: Vec<FrameMask> = Vec::with_capacity(pairs.len());
-    for (i, (kf, rgb)) in pairs.iter().enumerate() {
-        let m = if i == 0 {
-            seg_512.add_prompt(kf.id, rgb, &prompt0).unwrap()
-        } else {
-            seg_512.propagate(kf.id, rgb).unwrap()
-        };
-        masks_512.push(m);
-    }
-    let sam_512_ms = t_prop_512.elapsed().as_secs_f32() * 1000.0;
-    let t_proj_512 = Instant::now();
-    let labels_512 = project_masks_to_points(&pairs, &masks_512, &points, &scancraft_segment::Project3DConfig::default());
-    let proj_512_ms = t_proj_512.elapsed().as_secs_f32() * 1000.0;
+    // Measure 512 fast path via SharedAiEngine (warm cached click + propagate_and_project_3d_with).
+    let t_512_cold = Instant::now();
+    let (m_512_first, _) = crate::ai_segment::run_single_keyframe_with(&engine, &decoded[0].rgb, &prompt0, &picks0, kf0.id, true).expect("512 first click");
+    let click_512_first_ms = t_512_cold.elapsed().as_secs_f32() * 1000.0;
+    let t_512_cached = Instant::now();
+    let (m_512_cached, _) = crate::ai_segment::run_single_keyframe_with(&engine, &decoded[0].rgb, &prompt0_b, &picks0, kf0.id, true).expect("512 cached click");
+    let click_512_cached_ms = t_512_cached.elapsed().as_secs_f32() * 1000.0;
+    let t_prop_512_eng = Instant::now();
+    let (masks_512, labels_512, prov_512) = crate::ai_segment::propagate_and_project_3d_with(&engine, &pairs, &prompts_by_kf, &points, true, None, None).expect("propagate 512");
+    let prop_512_ms = t_prop_512_eng.elapsed().as_secs_f32() * 1000.0;
     let kept_512 = labels_512.iter().filter(|l| **l == scancraft_segment::PointLabel::Object).count();
-
     let ious: Vec<f32> = masks_1024.iter().zip(&masks_512).map(|(a, b)| a.mask.iou(&b.mask)).collect();
     let mean_iou = ious.iter().sum::<f32>() / ious.len() as f32;
     let min_iou = ious.iter().copied().fold(f32::INFINITY, f32::min);
     let label_agree = labels_1024.iter().zip(&labels_512).filter(|(a, b)| a == b).count();
     println!(
-        "[postscan 512-mem2-fp16] click={:.1} ms (iou={:.3}), sam_all18={:.1} ms ({:.1} ms/kf), proj3d={:.1} ms, kept={}/{}, 2d_iou_vs_1024 mean={:.4} min={:.4}, 3d_label_agree={}/{} ({:.2}%)",
-        click_512_ms,
-        m0_512.iou_score,
-        sam_512_ms,
-        sam_512_ms / masks_512.len() as f32,
-        proj_512_ms,
-        kept_512,
+        "[postscan 512] first_click={click_512_first_ms:.1} ms (iou={:.3}), cached_click={click_512_cached_ms:.1} ms (vis={:.1} ms, dec={:.1} ms), propagate_all18={prop_512_ms:.1} ms, kept={kept_512}/{}, provider={prov_512}, 2d_iou_vs_1024 mean={mean_iou:.4} min={min_iou:.4}, 3d_agree={label_agree}/{} ({:.2}%)",
+        m_512_first.iou_score,
+        m_512_cached.timings.vision_encoder_ms,
+        m_512_cached.timings.mask_decoder_ms,
         points.len(),
-        mean_iou,
-        min_iou,
-        label_agree,
         points.len(),
         label_agree as f32 * 100.0 / points.len() as f32
     );

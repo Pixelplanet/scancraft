@@ -263,6 +263,19 @@ impl SharedAiEngine {
         }
     }
 
+    pub fn clear_vision_caches(&self) {
+        if let Ok(mut guard) = self.inner.lock() {
+            if let Some(loaded) = guard.as_mut() {
+                loaded.segmenter.clear_vision_cache();
+            }
+        }
+        if let Ok(mut guard) = self.live.lock() {
+            if let Some(loaded) = guard.as_mut() {
+                loaded.segmenter.clear_vision_cache();
+            }
+        }
+    }
+
     /// Runs `op` with the loaded, SHA-256 verified [`Sam2VideoSegmenter`] (1024 px post-scan
     /// quality, loading once on first use via DirectML hardware self-test with CPU fallback).
     pub fn with_segmenter<T>(&self, op: impl FnOnce(&mut Sam2VideoSegmenter, &str) -> Result<T, String>) -> Result<T, String> {

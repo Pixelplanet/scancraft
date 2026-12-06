@@ -261,8 +261,8 @@ pub fn ai_segment_panes(
 
     if let Some(ai) = app.ai_picking.as_mut() {
         let tex_id = ai.texture(ctx).id();
-        let kf = ai.current_keyframe();
-        let (iw, ih) = (kf.rgb.width as f32, kf.rgb.height as f32);
+        let (raw_w, raw_h) = ai.current_dimensions();
+        let (iw, ih) = (raw_w as f32, raw_h as f32);
         let scale = (inner.width() / iw.max(1.0)).min(inner.height() / ih.max(1.0));
         let size = vec2(iw * scale, ih * scale);
         let img_rect = Rect::from_center_size(inner.center(), size);
@@ -273,7 +273,7 @@ pub fn ai_segment_panes(
             egui::Color32::WHITE,
         );
         let resp = left_ui.allocate_rect(img_rect, Sense::click());
-        if app.busy.is_none() {
+        if ai.propagate_progress.is_none() {
             let positive = if resp.clicked() {
                 Some(!left_ui.input(|i| i.modifiers.shift))
             } else if resp.secondary_clicked() {
@@ -298,7 +298,7 @@ pub fn ai_segment_panes(
             format!(
                 "Keyframe {} of {} · Left click: include object · Shift/Right click: exclude background",
                 ai.selected + 1,
-                ai.keyframes.len()
+                ai.keyframe_count()
             ),
             egui::FontId::proportional(t.font_body),
             t.text,
@@ -337,18 +337,30 @@ pub fn ai_segment_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     }
     let Some(ai) = app.ai_picking.as_ref() else { return };
 
+    let total_kfs = ai.keyframe_count();
+    let decoded_kfs = ai.decoded_count();
+    let propagating = ai.propagate_progress.as_ref().map(|p| {
+        (p.0.load(std::sync::atomic::Ordering::Relaxed), p.1.load(std::sync::atomic::Ordering::Relaxed))
+    });
     kit::row(ui, "Pass", |ui| kit::value_text(ui, &ai.pass_name, false));
-    kit::row(ui, "Keyframes", |ui| kit::value_text(ui, &thousands(ai.keyframes.len()), false));
+    kit::row(ui, "Keyframes", |ui| {
+        let label = if decoded_kfs < total_kfs {
+            format!("{} (decoding {decoded_kfs}/{total_kfs}…)", thousands(total_kfs))
+        } else {
+            thousands(total_kfs)
+        };
+        kit::value_text(ui, &label, false);
+    });
     let mut select_kf = None;
     kit::row(ui, "Frame", |ui| {
         let cur = ai.selected;
-        let max = ai.keyframes.len().saturating_sub(1);
+        let max = total_kfs.saturating_sub(1);
         ui.horizontal(|ui| {
-            if ui.add_enabled(cur > 0 && !busy, egui::Button::new("  <  ")).clicked() {
+            if ui.add_enabled(cur > 0 && propagating.is_none(), egui::Button::new("  <  ")).clicked() {
                 select_kf = Some(cur - 1);
             }
-            ui.label(egui::RichText::new(format!("{} / {}", cur + 1, ai.keyframes.len())).color(t.text));
-            if ui.add_enabled(cur < max && !busy, egui::Button::new("  >  ")).clicked() {
+            ui.label(egui::RichText::new(format!("{} / {}", cur + 1, total_kfs)).color(t.text));
+            if ui.add_enabled(cur < max && propagating.is_none(), egui::Button::new("  >  ")).clicked() {
                 select_kf = Some(cur + 1);
             }
         });
@@ -380,29 +392,57 @@ pub fn ai_segment_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
         }
     }
 
+    let mut fast_512 = ai.fast_512 && app.ai_status.live_models_ready;
+    let fast_toggle = ui
+        .add_enabled(
+            app.ai_status.live_models_ready && !busy,
+            egui::Checkbox::new(&mut fast_512, "Fast 512 px model (quick preview)"),
+        )
+        .on_hover_text("Uses the 512 px model for ~3x faster interactive clicks and quick propagation (0.999 3D agreement vs 1024 px). Uncheck for full 1024 px detail on final propagation.");
+    let fast_changed = fast_toggle.changed();
+
     ui.add_space(t.space_4);
     let picks_len = ai.current_prompts().len();
     let any_prompts = ai.any_prompts();
+    let has_queued = ai.pending_reprompt.is_some();
     let mut do_undo = false;
     let mut do_propagate = false;
+    let mut do_cancel = false;
 
-    ui.horizontal(|ui| {
-        if kit::button(ui, "Undo point", Button::Normal, picks_len > 0 && !busy).clicked() {
-            do_undo = true;
+    if let Some((done, tot)) = propagating {
+        kit::status_line(ui, &format!("Propagating {done} / {tot} keyframes…"), t.agent_busy);
+        if kit::wide_button(ui, "Cancel", Button::Danger, true).clicked() {
+            do_cancel = true;
         }
-        if kit::button(ui, "Propagate all", Button::Primary, any_prompts && !busy)
-            .on_hover_text("Track the prompted mask across all RGB keyframes and project onto 3D points")
-            .clicked()
-        {
-            do_propagate = true;
+    } else {
+        if has_queued {
+            kit::status_line(ui, "Click queued · updating as soon as the current mask finishes", t.text_dim);
         }
-    });
+        ui.horizontal(|ui| {
+            if kit::button(ui, "Undo point", Button::Normal, picks_len > 0).clicked() {
+                do_undo = true;
+            }
+            if kit::button(ui, "Propagate all", Button::Primary, any_prompts && !busy)
+                .on_hover_text("Track the prompted mask across all RGB keyframes and project onto 3D points")
+                .clicked()
+            {
+                do_propagate = true;
+            }
+        });
+    }
 
     ui.add_space(t.space_4);
     kit::note(ui, "Click pixels on the left keyframe to segment the object with SAM 2.1, then run Propagate all before clicking Keep object.");
 
+    if fast_changed {
+        if let Some(ai_mut) = app.ai_picking.as_mut() {
+            ai_mut.fast_512 = fast_512;
+        }
+    }
     if let Some(idx) = select_kf {
         app.select_ai_keyframe(idx);
+    } else if do_cancel {
+        app.cancel_ai_propagate();
     } else if do_undo {
         app.undo_ai_pick();
     } else if do_propagate {

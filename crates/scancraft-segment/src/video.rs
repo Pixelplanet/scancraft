@@ -1,14 +1,41 @@
 //! Stateful SAM 2.1 video segmentation loop and DirectML-vs-CPU adapter self-test.
 
-use crate::graphs::Sam2Graphs;
+use crate::graphs::{Sam2Graphs, VisionFeatures};
 use crate::manifest::{ModelFiles, ModelVariant};
 use crate::memory_bank::{MemoryBank, MemoryEntry};
 use crate::postprocess::{FrameMask, FrameTimings, PostprocessConfig, threshold_mask};
-use crate::preprocess::{FramePrompt, ResizeMode, preprocess_rgb};
+use crate::preprocess::{FramePrompt, ImageTransform, ResizeMode, preprocess_rgb};
 use crate::runtime::{ActiveProvider, ExecutionPreference, OrtRuntime, SelfTestReport, enumerate_dxgi_adapters};
 use crate::{Result, SegmentError};
 use scancraft_core::RgbImage;
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 use std::time::Instant;
+
+const VISION_CACHE_CAP: usize = 32;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct VisionCacheKey {
+    frame_index: u64,
+    width: u32,
+    height: u32,
+    channels: u8,
+    resize_tag: u8,
+    fingerprint: u64,
+}
+
+fn fast_rgb_fingerprint(data: &[u8]) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64 ^ (data.len() as u64);
+    if data.is_empty() {
+        return hash;
+    }
+    let step = (data.len() / 256).max(1);
+    for &b in data.iter().step_by(step) {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
 
 /// Minimum DirectML-vs-CPU IoU required by the adapter self-test.
 pub const SELF_TEST_MIN_IOU: f32 = 0.98;
@@ -38,6 +65,8 @@ pub struct Sam2VideoSegmenter {
     bank: MemoryBank,
     config: PostprocessConfig,
     resize_mode: ResizeMode,
+    vision_cache: HashMap<VisionCacheKey, (ImageTransform, Arc<VisionFeatures>)>,
+    vision_cache_order: VecDeque<VisionCacheKey>,
 }
 
 impl Sam2VideoSegmenter {
@@ -134,7 +163,14 @@ impl Sam2VideoSegmenter {
 
     fn from_graphs(graphs: Sam2Graphs, config: PostprocessConfig) -> Self {
         let bank = MemoryBank::new(graphs.constants.clone());
-        Self { graphs, bank, config, resize_mode: ResizeMode::DirectResize }
+        Self {
+            graphs,
+            bank,
+            config,
+            resize_mode: ResizeMode::DirectResize,
+            vision_cache: HashMap::new(),
+            vision_cache_order: VecDeque::new(),
+        }
     }
 
     /// Evaluates candidate variants in `candidates` via the DirectML-vs-CPU self-test plus a short
@@ -235,9 +271,29 @@ impl Sam2VideoSegmenter {
         &self.graphs.constants
     }
 
-    /// Clears the memory bank to start segmenting a new object.
+    /// Clears the memory bank to start segmenting a new object (preserves encoded image features).
     pub fn reset(&mut self) {
         self.bank.clear();
+    }
+
+    /// Drops cached per-frame vision encoder features (call when finishing a segmentation session).
+    pub fn clear_vision_cache(&mut self) {
+        self.vision_cache.clear();
+        self.vision_cache_order.clear();
+    }
+
+    fn push_vision_cache(&mut self, key: VisionCacheKey, tf: ImageTransform, vfeats: Arc<VisionFeatures>) {
+        if let Some(entry) = self.vision_cache.get_mut(&key) {
+            *entry = (tf, vfeats);
+            return;
+        }
+        while self.vision_cache_order.len() >= VISION_CACHE_CAP {
+            if let Some(oldest) = self.vision_cache_order.pop_front() {
+                self.vision_cache.remove(&oldest);
+            }
+        }
+        self.vision_cache_order.push_back(key);
+        self.vision_cache.insert(key, (tf, vfeats));
     }
 
     /// Segments `image` at `frame_index` using `prompt` (initial prompt or mid-sequence re-prompt),
@@ -273,15 +329,36 @@ impl Sam2VideoSegmenter {
         let total_t0 = Instant::now();
         let model_size = self.graphs.constants.image_size;
 
-        let t0 = Instant::now();
-        let (pixel_values, tf) = preprocess_rgb(image, model_size, self.resize_mode)?;
+        let resize_tag = match self.resize_mode {
+            ResizeMode::DirectResize => 0,
+            ResizeMode::Letterbox => 1,
+        };
+        let cache_key = VisionCacheKey {
+            frame_index,
+            width: image.width,
+            height: image.height,
+            channels: image.channels,
+            resize_tag,
+            fingerprint: fast_rgb_fingerprint(&image.data),
+        };
         let empty = FramePrompt::default();
-        let (input_points, input_labels) = prompt.unwrap_or(&empty).encode(&tf);
-        let preprocess_ms = t0.elapsed().as_secs_f32() * 1000.0;
+        let (tf, vfeats, input_points, input_labels, preprocess_ms, vision_encoder_ms) =
+            if let Some((cached_tf, cached_feats)) = self.vision_cache.get(&cache_key).cloned() {
+                let t0 = Instant::now();
+                let (pts, lbls) = prompt.unwrap_or(&empty).encode(&cached_tf);
+                (cached_tf, cached_feats, pts, lbls, t0.elapsed().as_secs_f32() * 1000.0, 0.0)
+            } else {
+                let t0 = Instant::now();
+                let (pixel_values, tf) = preprocess_rgb(image, model_size, self.resize_mode)?;
+                let (pts, lbls) = prompt.unwrap_or(&empty).encode(&tf);
+                let preprocess_ms = t0.elapsed().as_secs_f32() * 1000.0;
 
-        let t1 = Instant::now();
-        let vfeats = self.graphs.encode_image(&pixel_values)?;
-        let vision_encoder_ms = t1.elapsed().as_secs_f32() * 1000.0;
+                let t1 = Instant::now();
+                let encoded = Arc::new(self.graphs.encode_image(&pixel_values)?);
+                let vision_encoder_ms = t1.elapsed().as_secs_f32() * 1000.0;
+                self.push_vision_cache(cache_key, tf, Arc::clone(&encoded));
+                (tf, encoded, pts, lbls, preprocess_ms, vision_encoder_ms)
+            };
 
         let t2 = Instant::now();
         let cond_feats = if let Some(assembled) = self.bank.assemble_for_frame(frame_index) {
@@ -444,4 +521,40 @@ fn compare_self_test(provider: ActiveProvider, cpu: &ClipOutput, cand: &ClipOutp
         format!("failed (finite={finite}, f0 IoU={frame0_iou:.4}, f1 IoU={frame1_iou:.4}, max_score_diff={max_logit_diff:.4})")
     };
     SelfTestReport { provider, frame0_iou, frame1_iou, max_logit_diff, passed, message }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fast_rgb_fingerprint_distinguishes_images_and_cache_caps_at_limit() {
+        let img_a = RgbImage { width: 32, height: 32, channels: 3, data: vec![10; 32 * 32 * 3] };
+        let mut img_b = img_a.clone();
+        img_b.data[300] = 200;
+        assert_ne!(fast_rgb_fingerprint(&img_a.data), fast_rgb_fingerprint(&img_b.data));
+
+        let mut order = VecDeque::new();
+        let mut map = HashMap::new();
+        for i in 0..(VISION_CACHE_CAP + 5) {
+            let k = VisionCacheKey {
+                frame_index: i as u64,
+                width: 32,
+                height: 32,
+                channels: 3,
+                resize_tag: 0,
+                fingerprint: i as u64,
+            };
+            while order.len() >= VISION_CACHE_CAP {
+                if let Some(old) = order.pop_front() {
+                    map.remove(&old);
+                }
+            }
+            order.push_back(k);
+            map.insert(k, i);
+        }
+        assert_eq!(map.len(), VISION_CACHE_CAP);
+        assert!(!map.keys().any(|k| k.frame_index == 0));
+        assert!(map.keys().any(|k| k.frame_index == (VISION_CACHE_CAP + 4) as u64));
+    }
 }

@@ -355,6 +355,14 @@ pub async fn scan_worker(
                 }
                 Gate::Hold => hold_for_ai = true,
             }
+            if let Some((c, seg)) = capture.as_ref() {
+                let evs = ai.take_recorded_events(*seg as u32);
+                if !evs.is_empty() {
+                    if let Ok(mut log) = c.lock() {
+                        log.live_masks.extend(evs);
+                    }
+                }
+            }
         } else {
             ai.step(frame.frame_index, frame.timestamp_ms, None);
         }
@@ -573,7 +581,7 @@ fn log_frame(
 
 const POSE_HISTORY_CAP: usize = 64;
 
-fn push_pose_history(history: &mut VecDeque<(u64, Transform)>, frame_index: u64, pose: Transform) {
+pub(crate) fn push_pose_history(history: &mut VecDeque<(u64, Transform)>, frame_index: u64, pose: Transform) {
     if history.back().is_some_and(|&(idx, _)| idx == frame_index) {
         if let Some(back) = history.back_mut() {
             back.1 = pose;
@@ -612,7 +620,7 @@ fn lookup_pose(history: &VecDeque<(u64, Transform)>, target_idx: u64) -> Option<
 
 /// Predicts the relative rigid transform mapping frame `frame_index`'s sensor coordinates into
 /// `mask_dev`'s sensor coordinates (`p_sensor_m = M * p_sensor_t`).
-fn predict_rel_sensor_m_from_t(
+pub(crate) fn predict_rel_sensor_m_from_t(
     history: &VecDeque<(u64, Transform)>,
     mask_dev: u64,
     frame_index: u64,

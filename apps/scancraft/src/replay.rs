@@ -184,9 +184,8 @@ pub struct PassReplay {
     pub missing: usize,
     /// Against the live tracking log (`None` without one).
     pub comparison: Option<PoseComparison>,
-    /// Sessions that ran with the live AI mask on. The mask is not recorded, so their replay
-    /// sees the unmasked depth (background included): its poses and points differ from the
-    /// live ones and the comparison above does not apply to them.
+    /// Sessions that ran with the live AI mask on without a recorded `live_mask.bin`: their
+    /// replay sees the unmasked depth (background included) and differs from the live poses.
     pub ai_masked_sessions: Vec<usize>,
 }
 
@@ -311,8 +310,45 @@ pub fn replay_pass(dir: &std::path::Path, id: u32, which: ReplayFrames) -> Resul
     let mut tracker = Tracker::with_config(crate::project::tracker_config(&first_config, device.as_ref()));
     let mut rows: Vec<TrackRow> = Vec::new();
     let (mut decoded, mut missing) = (0usize, 0usize);
+
+    // Optional per-session recorded live masks from `pass-<id>/live_mask.bin`.
+    struct ReplaySessionMasks {
+        masks: std::collections::HashMap<u64, std::sync::Arc<scancraft_segment::Mask2D>>,
+        latest_order: Vec<(u64, std::sync::Arc<scancraft_segment::Mask2D>)>,
+        gates: std::collections::HashMap<u64, (scancraft_io::live_mask::GateDecision, u64, u8)>,
+    }
+    let mut masks_by_session: std::collections::HashMap<usize, ReplaySessionMasks> = std::collections::HashMap::new();
+    for ev in &log.live_masks {
+        use scancraft_io::live_mask::{decode_mask_rle, LiveMaskEvent};
+        match ev {
+            LiveMaskEvent::Mask { segment, device_index, width, height, mask_rle, .. } => {
+                if let Ok(data) = decode_mask_rle(mask_rle, (*width as usize) * (*height as usize)) {
+                    let entry = masks_by_session.entry(*segment as usize).or_insert_with(|| ReplaySessionMasks {
+                        masks: Default::default(),
+                        latest_order: Vec::new(),
+                        gates: Default::default(),
+                    });
+                    let mask = std::sync::Arc::new(scancraft_segment::Mask2D { width: *width, height: *height, data });
+                    entry.masks.insert(*device_index, mask.clone());
+                    entry.latest_order.push((*device_index, mask));
+                }
+            }
+            LiveMaskEvent::Gate { segment, frame_index, decision, mask_device_index, erode_px } => {
+                let entry = masks_by_session.entry(*segment as usize).or_insert_with(|| ReplaySessionMasks {
+                    masks: Default::default(),
+                    latest_order: Vec::new(),
+                    gates: Default::default(),
+                });
+                entry.gates.insert(*frame_index, (*decision, *mask_device_index, *erode_px));
+            }
+            LiveMaskEvent::Prompt { .. } => {}
+        }
+    }
+
     for (seg, (main_span, rgb_span)) in spans.iter().enumerate() {
         let s = record.captures.get(seg);
+        let session_masks = masks_by_session.get(&seg);
+        let has_live_mask = session_masks.is_some();
         // The live frames of this session, in order, by device time stamp.
         let logged: Vec<u64> = log.rows.iter().filter(|r| r.segment as usize == seg).map(|r| r.device_ms).collect();
         let Some((main, start, end)) = main_span else {
@@ -329,24 +365,117 @@ pub fn replay_pass(dir: &std::path::Path, id: u32, which: ReplayFrames) -> Resul
         let format = s.and_then(|s| s.stream.get("format")).and_then(|f| f.as_str()).unwrap_or(scancraft_driver_revopoint::offline::STREAM_FORMAT).to_string();
         let mut next = 0usize;
         let t0 = std::time::Instant::now();
-        let mut each = |frame: SensorFrame| -> bool {
+        let mut pose_history: std::collections::VecDeque<(u64, scancraft_core::Transform)> = std::collections::VecDeque::with_capacity(64);
+        let mut depth_history: std::collections::VecDeque<(u64, scancraft_core::DepthMap)> = std::collections::VecDeque::with_capacity(24);
+        let mut eroded_cache: Option<(u64, u8, std::sync::Arc<scancraft_segment::Mask2D>)> = None;
+
+        let mut each = |mut frame: SensorFrame| -> bool {
+            use scancraft_io::live_mask::GateDecision;
             decoded += 1;
+            if has_live_mask {
+                if let Some(d) = frame.depth.as_ref() {
+                    if depth_history.len() == 24 {
+                        depth_history.pop_front();
+                    }
+                    depth_history.push_back((frame.frame_index, d.clone()));
+                }
+            }
+            let recorded_gate = session_masks.and_then(|sm| sm.gates.get(&frame.frame_index).copied());
+            let mut is_track_only = false;
             if which == ReplayFrames::Logged {
-                // Logged frames missing from the recording (dropped by a slow disk) are skipped.
-                while next < logged.len() && logged[next] < frame.timestamp_ms {
+                // Track-only frames (doubtful/lagging masks) moved the tracker live without adding
+                // rows to tracking.csv: replay those exact track-only steps too so the pose chain matches.
+                if matches!(recorded_gate, Some((GateDecision::TrackOnly, _, _))) {
+                    is_track_only = true;
+                } else {
+                    // Logged frames missing from the recording (dropped by a slow disk) are skipped.
+                    while next < logged.len() && logged[next] < frame.timestamp_ms {
+                        next += 1;
+                        missing += 1;
+                    }
+                    if next >= logged.len() {
+                        return false;
+                    }
+                    if logged[next] != frame.timestamp_ms {
+                        return true;
+                    }
                     next += 1;
-                    missing += 1;
                 }
-                if next >= logged.len() {
-                    return false;
+            }
+            if let Some(sm) = session_masks {
+                let decision = match recorded_gate {
+                    Some((d, m, e)) => (d, m, e),
+                    None => {
+                        // ReplayFrames::All on a frame skipped as newer live: fall back to latest prior mask.
+                        match sm.latest_order.iter().rfind(|&&(idx, _)| idx <= frame.frame_index) {
+                            Some(&(m, _)) => (GateDecision::Masked, m, 0),
+                            None => (GateDecision::Hold, 0, 0),
+                        }
+                    }
+                };
+                match decision {
+                    (GateDecision::Hold, _, _) => return true,
+                    (GateDecision::TrackOnly, mask_dev, _) => {
+                        is_track_only = true;
+                        let Some(mask) = sm.masks.get(&mask_dev) else { return true };
+                        let rel = (mask_dev != frame.frame_index)
+                            .then(|| crate::worker::predict_rel_sensor_m_from_t(&pose_history, mask_dev, frame.frame_index))
+                            .flatten();
+                        let md = depth_history.iter().rfind(|&&(idx, _)| idx == mask_dev).map(|(_, d)| d);
+                        if let (Some(d), Some(cam)) = (frame.depth.as_ref(), frame.color.as_ref().and_then(|c| c.camera.as_deref())) {
+                            if let Some(cut) = crate::live_ai::mask_depth_map_warped(d, cam, mask, rel, md) {
+                                frame.depth = Some(cut);
+                            } else {
+                                return true;
+                            }
+                        } else {
+                            return true;
+                        }
+                    }
+                    (GateDecision::Masked, mask_dev, erode_px) => {
+                        let Some(raw_mask) = sm.masks.get(&mask_dev) else { return true };
+                        let eff_mask = if erode_px > 0 {
+                            if eroded_cache.as_ref().is_some_and(|&(idx, e, _)| idx == mask_dev && e == erode_px) {
+                                eroded_cache.as_ref().unwrap().2.clone()
+                            } else {
+                                let eroded = std::sync::Arc::new(raw_mask.eroded(erode_px as usize));
+                                eroded_cache = Some((mask_dev, erode_px, eroded.clone()));
+                                eroded
+                            }
+                        } else {
+                            raw_mask.clone()
+                        };
+                        let rel = (mask_dev != frame.frame_index)
+                            .then(|| crate::worker::predict_rel_sensor_m_from_t(&pose_history, mask_dev, frame.frame_index))
+                            .flatten();
+                        let md = depth_history.iter().rfind(|&&(idx, _)| idx == mask_dev).map(|(_, d)| d);
+                        if let (Some(d), Some(cam)) = (frame.depth.as_ref(), frame.color.as_ref().and_then(|c| c.camera.as_deref())) {
+                            if let Some(cut) = crate::live_ai::mask_depth_map_warped(d, cam, &eff_mask, rel, md) {
+                                frame.depth = Some(cut);
+                            } else {
+                                return true;
+                            }
+                        } else {
+                            return true;
+                        }
+                    }
                 }
-                if logged[next] != frame.timestamp_ms {
-                    return true;
+            }
+            if is_track_only {
+                if let Some(status) = pipeline.track_only(&frame, &mut tracker) {
+                    if status.state != scancraft_slam::TrackingState::Lost {
+                        crate::worker::push_pose_history(&mut pose_history, frame.frame_index, status.current_pose);
+                    }
                 }
-                next += 1;
+                return true;
             }
             let started = std::time::Instant::now();
             let status = pipeline.process(&frame, &mut tracker);
+            if let Some(s) = status.as_ref() {
+                if s.state != scancraft_slam::TrackingState::Lost {
+                    crate::worker::push_pose_history(&mut pose_history, frame.frame_index, s.current_pose);
+                }
+            }
             let new_points = tracker.take_new_points().len();
             let pose = status.as_ref().map_or(tracker.current_pose, |s| s.current_pose);
             rows.push(TrackRow {
@@ -392,7 +521,13 @@ pub fn replay_pass(dir: &std::path::Path, id: u32, which: ReplayFrames) -> Resul
         }
     }
     let comparison = (!log.rows.is_empty()).then(|| compare(&log.rows, &rows));
-    let ai_masked_sessions = record.captures.iter().enumerate().filter(|(seg, c)| c.live_ai && spans.get(*seg).is_some_and(|(m, _)| m.is_some())).map(|(seg, _)| seg).collect();
+    let ai_masked_sessions = record
+        .captures
+        .iter()
+        .enumerate()
+        .filter(|(seg, c)| c.live_ai && !masks_by_session.contains_key(seg) && spans.get(*seg).is_some_and(|(m, _)| m.is_some()))
+        .map(|(seg, _)| seg)
+        .collect();
     Ok(PassReplay { rows, tracker, decoded, missing, comparison, ai_masked_sessions })
 }
 
