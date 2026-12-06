@@ -16,6 +16,13 @@ use tokio::task;
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 const CGI_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Pause after a one-block DSP message, so the device (which runs blocks asynchronously) runs
+/// them in order.
+#[cfg(not(test))]
+const PREISP_GAP: Duration = Duration::from_millis(150);
+#[cfg(test)]
+const PREISP_GAP: Duration = Duration::ZERO;
+
 /// The control plane over a [`UsbShell`]: the same queries as the HTTP [`crate::control::Control`],
 /// executed by running the scanner's CGI as a root-shell command.
 pub struct UsbControl<C: XuChannel> {
@@ -112,6 +119,22 @@ impl<C: XuChannel + 'static> ControlTransport for UsbControl<C> {
         false
     }
 
+    /// A DSP message as one selector-7 block (`echo s <args> > /dev/rk_preisp`, run by the
+    /// device's shell) instead of a CGI round trip: one extension-unit transfer instead of ~20
+    /// during a stream's setup. Four of ~15 laser starts over USB wedged the extension unit on
+    /// 2026-12-06, each in the last setup messages, while every message went as a CGI query
+    /// (capture note §10). No reply: the CGI's only said the shell ran. The device runs blocks
+    /// asynchronously, so the next message waits [`PREISP_GAP`] to keep the order.
+    async fn preisp_direct(&self, args: &str) -> Option<Result<(), DriverError>> {
+        let cmd = format!("echo s {args} > /dev/rk_preisp");
+        if cmd.len() >= super::shell::BLOCK || args.contains(['\'', ';', '&', '|', '`', '$', '\n']) {
+            return None;
+        }
+        let sent = self.run(&cmd).await;
+        tokio::time::sleep(PREISP_GAP).await;
+        Some(sent)
+    }
+
     async fn cgi_once(&self, query: &str) -> Result<Option<String>, DriverError> {
         self.helper.get_or_try_init(|| self.install_helper()).await?;
         let id = self.next.fetch_add(1, Ordering::Relaxed);
@@ -188,6 +211,25 @@ mod tests {
         assert_eq!(body, r#"{"result":3}"#);
         // Only the helper script is left on the device: answer files and scripts are removed.
         assert_eq!(xu.paths(), vec![ctl.helper_path()]);
+    }
+
+    #[tokio::test]
+    async fn a_dsp_message_is_one_block_and_still_in_the_transcript() {
+        let (usb, xu) = usb().await;
+        let ctl = crate::control::Control::with_transport(usb, "usb");
+        ctl.start_transcript();
+        let before = xu.shell_blocks();
+        ctl.preisp("0x910 33000").await.unwrap();
+        assert_eq!(xu.shell_blocks() - before, 1, "one selector-7 block, no CGI round trip");
+        assert!(String::from_utf8_lossy(&xu.read_path("/dev/rk_preisp")).contains("s 0x910 33000"));
+        let sent = ctl.take_transcript();
+        assert!(sent.iter().any(|q| q.contains("echo%20s%200x910%2033000")), "{sent:?}");
+        // Too long for one block: the CGI path.
+        let long = format!("0x707 {}", "1 ".repeat(30));
+        xu.set_answer(&crate::protocol::RevopointCgiEndpoints::system_cmd_query(&format!("echo s {long} > /dev/rk_preisp")), r#"{"return":0}"#);
+        let before = xu.shell_blocks();
+        let _ = ctl.preisp(&long).await;
+        assert!(xu.shell_blocks() - before > 1);
     }
 
     #[tokio::test]
