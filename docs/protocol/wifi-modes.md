@@ -69,9 +69,9 @@ or on the AP).
 
 ## 3. How ScanCraft can switch it
 
-Everything needed works over USB and over Wi-Fi: write the two files with the control shell
-(`UsbShell::write_file` over USB; `/tmp/.longCmd.sh` + `cp` over Wi-Fi), read them back, `sync`,
-then `sync; reboot` (35 s). Proposed rules:
+Everything needed is there over USB and over Wi-Fi: write the two files with the control shell
+(ScanCraft's escaped `printf` pieces, §3.2, on both links), read them back, `sync`, then
+`sync; reboot` (35 s). Writing has been tested live over USB only. Rules:
 
 1. Change only the `#OnOff=` line (and, for joining, the `network={}` block). Keep everything
    else of `hostapd.conf`, so the SSID rewrite and fallback above keep working.
@@ -99,12 +99,46 @@ USB works (the gap "no USB restart" in `open-issues.md` §4.3 is closed for this
 - Driver API (vendor-neutral, `scancraft_driver::network`): `ScannerDevice::network_settings`,
   `change_network_settings(&NetworkChange)`, `restart`. Passwords travel as `Secret`, whose
   `Debug` hides the value. POP 4: `crates/scancraft-driver-revopoint/src/wifi.rs`.
-- Reading: both files with `download=` (the CGI over Wi-Fi, the file channel over USB).
-- Writing (`wifi::write_file`): the new text goes into `/data/.scancraft-wifi.part` as short
-  `printf '…' >> file` commands (≤ 140 characters per query; everything but letters, digits and
-  `.,:=/+-_@` and space as a `\ooo` octal escape, so `#`, `&`, `|`, quotes and `%` survive the
-  CGI), is read back and compared, the old file is kept as `<file>.scancraft-bak`, the new one is
-  moved into place, `sync`, read back again. A difference stops before anything is replaced.
+- Reading: both files with `download=` (the CGI over Wi-Fi, the file channel over USB). Only
+  "no such file" (`{download:-3}` over Wi-Fi; no bytes over USB, where an empty file reads the
+  same and means the same: the boot script's default) counts as missing. A read that fails (no
+  answer, busy, a broken reply) is an error: the form says "Could not read the Wi-Fi settings"
+  and Apply is refused, because "missing" means the factory default (access point on) and the
+  "never both off" check would otherwise pass on a wrong assumption (review 2026-12-06 #4).
+- Writing (`wifi::write_file`), in three steps, each through the control shell:
+  1. **Numbered piece files.** The text is cut into pieces of at most 140 characters per query
+     and each piece is written to its own file `<dir>/.scw-<tag>.000`, `.001`, ... by one
+     `printf <body> > <file>` command; then `cat <dir>/.scw-<tag>.* > <dir>/.scw-<tag>` joins
+     them and the joined copy is read back and compared (retried up to 12 times). One file per
+     piece because the scanner runs commands asynchronously: `>>` appends to one file arrived out
+     of order (live over USB, 2026-12-06).
+  2. **A staged script** written the same way (`.scw-<tag>-run`) keeps the old file as
+     `<file>.scancraft-bak`, moves the new one into place, runs `sync` and removes the temporary
+     files; it runs as one `sh` command so its steps keep their order. Nothing is replaced unless
+     the staged copy matched.
+  3. The file is read back.
+- **Escaping of the pieces.** The `printf` format is not quoted. Letters, digits and `._,:@/` go
+  as they are; every other byte (including space, `=`, `+`, `-`, quotes, `#`, `&`, `|`, `%`,
+  `$`, `\`, newline, non-ASCII) goes as `\\ooo`: two backslashes and three octal digits. The
+  shell turns the two backslashes into one and `printf` turns `\ooo` into the byte. In the query
+  the backslashes travel as `%5C`, so a query holds only plain bytes, `%5C`, and `%20` / `%3E` in
+  the `> <file>` part: the three escapes this firmware's CGI decodes (`device-internals.md` §1).
+  Why: over Wi-Fi the query goes through reqwest / `url`, which percent-encodes `'`, `"`, `#`,
+  `<`, `>`, space and non-ASCII in an http query again, and the CGI passes `%27` on literally:
+  the first form, `printf '<body>'`, worked over USB (where the query reaches the CGI untouched)
+  but would have failed every write over Wi-Fi (review 2026-12-06 #1). A raw `=` makes the CGI
+  drop the whole command (it splits the query at `=`), so it is escaped as well. Checked offline:
+  every byte 1-255 comes back exactly through Git Bash `sh`, `dash` and BusyBox 1.37 `sh`
+  (`wifi.rs` test `pieces_reproduce_every_byte_through_sh`), and a whole write goes through
+  reqwest into a stand-in CGI that decodes only those three escapes (`write_file_works_over_http`).
+- **No private data in logs or errors.** The pieces carry the letters and digits of network
+  names and passwords as they are, so they go through a quiet query path
+  (`Control::cgi_quiet`): not in the capture transcript, not traced, a failed send logged and
+  reported only as "printf piece N of M to <file>" with reqwest's error `without_url()`
+  (review 2026-12-06 #2).
+- **Tested live: over USB only** (2026-12-06, the earlier quoted form; the escaped form not yet
+  on the scanner). Over Wi-Fi nothing has been written yet: the check is
+  `wifi_settings --wifi <ip> selftest` with the USB data cable unplugged.
 - What is written: the access point keeps its `hostapd.conf`; only `#OnOff=`, `wpa=` and
   `wpa_passphrase=` change (WPA2-PSK / CCMP as Revo writes it, `wpa=0` without a passphrase for
   an open network). Joining a network writes a whole `wpa_supplicant.config` in Revo's layout
@@ -112,14 +146,22 @@ USB works (the gap "no USB restart" in `open-issues.md` §4.3 is closed for this
   `key_mgmt=NONE`); a network name outside printable ASCII is written in hex.
 - Refused: both modes off, joining without a network name, passwords outside 8-63 printable
   ASCII characters or with a leading / trailing space, an access point change when
-  `hostapd.conf` is missing. A mode turned on is written before the other one is turned off.
+  `hostapd.conf` is missing, any change after a failed read. A mode turned on is written before
+  the other one is turned off.
+- Lock-out guard (rule 2 above, review 2026-12-06 #5): when the change leaves its own network off
+  and joining a network on, and changes the network, its password or turns the access point off,
+  the app accepts it over USB (the cable stays the way back) and over Wi-Fi only after the box
+  "I have a USB cable at hand if it cannot join" is ticked. A "Show passwords" box shows what was
+  typed. After Restart Scanner the hint ends with "If the scanner does not show up, connect the
+  USB cable and change its Wi-Fi settings here."
 - App: Connect stage, section **Scanner Wi-Fi** (`apps/scancraft/src/scanner_wifi.rs`), shown
   while a scanner is connected and nothing streams: "Open its own Wi-Fi network" with its name, a
   password state and a new password (or "No password"), "Join an existing Wi-Fi network" with
   network name and password, Apply, Restart Scanner (disconnects and says where to find the
   scanner). The log only says which parts changed.
-- Live check: `examples/wifi_settings.rs` reads the settings over USB without printing names or
-  passwords; `selftest` writes every risky byte to `/tmp` through the same path and compares.
+- Live check: `examples/wifi_settings.rs` reads the settings over USB, or over Wi-Fi with
+  `--wifi <ip>`, without printing names or passwords; `selftest` writes every risky byte to
+  `/tmp` through the same path and compares. It takes the scanner lock.
 
 ## 4. Open
 
@@ -129,3 +171,6 @@ USB works (the gap "no USB restart" in `open-issues.md` §4.3 is closed for this
 - Whether Revo Scan's own reader is happy with a `wpa_supplicant.config` ScanCraft wrote (same
   layout, so expected).
 - Discovery and media rates in AP mode (`Control::new(ip)` with `192.168.179.1`).
+- The escaped piece form on the scanner: `wifi_settings selftest` over USB, then
+  `wifi_settings --wifi <ip> selftest` with the USB data cable unplugged (the first write over
+  Wi-Fi), then Apply and Restart Scanner from the app window on both links.

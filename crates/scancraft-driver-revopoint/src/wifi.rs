@@ -1,9 +1,10 @@
 //! The POP 4's Wi-Fi settings (`docs/protocol/wifi-modes.md`): its own access point
 //! (`/data/hostapd.conf`) and joining a network (`/data/wpa_supplicant.config`). Each file has an
 //! `#OnOff=enable|disable` line that the boot script reads once, so a change takes effect after a
-//! restart. Works over both links: files are read with `download=` and written with short
-//! `printf` commands through the control shell, checked by reading them back, and only then moved
-//! into place.
+//! restart. Files are read with `download=` and written with short `printf` commands through
+//! the control shell (escaped so that the same query works over USB and over Wi-Fi, see
+//! [`piece_commands`]), checked by reading them back, and only then moved into place. Live tested
+//! over USB only so far.
 //!
 //! Network names and passwords never go to the log: errors name the file, not its content.
 
@@ -237,28 +238,37 @@ pub fn plan_change(ap: Option<&str>, station: Option<&str>, change: &NetworkChan
     Ok((new_ap, new_station))
 }
 
+/// Bytes that go into a piece as they are: letters, digits and a few symbols that neither
+/// reqwest / `url` percent-encode in an http query (its set adds space, `"`, `#`, `<`, `>`, `'`
+/// and every non-ASCII byte), nor the CGI treats specially (`=`, `&`, `+`), nor the shell
+/// (quotes, `\`, `$`, globs, `~`, `-` as an option). Everything else is escaped.
+fn plain_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"._,:@/".contains(&b)
+}
+
 /// `printf` commands that write `bytes` as numbered pieces `<prefix>.000`, `<prefix>.001`, ...,
-/// each query at most [`MAX_QUERY`] characters. Letters, digits and a few safe symbols go as they
-/// are; everything else (`=`, quotes, `#`, `&`, `|`, `%`, `\`, newlines, non-ASCII) as a `\ooo` octal
-/// escape, which the CGI passes through (`\` as `%5C`) and BusyBox `printf` turns back into the
-/// byte. Each piece is its own file because the scanner runs commands asynchronously: appends to
-/// one file arrived out of order (live, 2026-12-06). A raw `=` makes the CGI drop the whole
-/// command (it splits the query at `=`), so it is escaped too.
+/// each query at most [`MAX_QUERY`] characters. The format string is not quoted: a plain byte
+/// ([`plain_byte`]) goes as it is, every other byte as `\\ooo` (two backslashes and three octal
+/// digits). The shell turns the two backslashes into one and `printf` turns `\ooo` into the
+/// byte, so `printf` reproduces the bytes exactly (Git Bash `sh`, `dash` and BusyBox 1.37 `sh`
+/// checked, test `pieces_reproduce_every_byte_through_sh`).
+///
+/// Why this form: the query must hold only characters that reach the scanner's shell unchanged
+/// over both links. Over Wi-Fi reqwest re-encodes `'` as `%27` and the firmware's CGI does not
+/// decode it (the first form, `printf '...'`, worked over USB only); the CGI decodes `%20`,
+/// `%3E` and `%5C`, so the query holds only plain bytes, `%5C` (from `\`), and `%20` / `%3E`
+/// in the `> <file>` part. A raw `=` makes the CGI drop the whole command (it splits the query
+/// at `=`). Each piece is its own file because the scanner runs commands asynchronously: appends
+/// to one file arrived out of order (live, 2026-12-06).
 pub fn piece_commands(bytes: &[u8], prefix: &str) -> Vec<String> {
-    let head = "printf '";
-    let tail = |n: usize| format!("' > {prefix}.{n:03}");
+    let head = "printf ";
+    let tail = |n: usize| format!(" > {prefix}.{n:03}");
     let overhead = RevopointCgiEndpoints::system_cmd_query(&format!("{head}{}", tail(0))).len();
     let mut out = Vec::new();
     let mut body = String::new();
-    let mut body_len = 0; // encoded length
+    let mut body_len = 0; // length in the query
     for &b in bytes {
-        let (piece, len) = if b.is_ascii_alphanumeric() || b".,:/+-_@".contains(&b) {
-            ((b as char).to_string(), 1)
-        } else if b == b' ' {
-            (" ".to_string(), 3)
-        } else {
-            (format!("\\{b:03o}"), 6)
-        };
+        let (piece, len) = if plain_byte(b) { ((b as char).to_string(), 1) } else { (format!("\\\\{b:03o}"), 9) };
         if overhead + body_len + len > MAX_QUERY && !body.is_empty() {
             out.push(format!("{head}{body}{}", tail(out.len())));
             body.clear();
@@ -273,9 +283,13 @@ pub fn piece_commands(bytes: &[u8], prefix: &str) -> Vec<String> {
     out
 }
 
-/// Reads a scanner file; `None` when it is missing or cannot be read.
-async fn read(ctl: &Control, path: &str) -> Option<String> {
-    ctl.download(path).await.ok().map(|b| String::from_utf8_lossy(&b).into_owned())
+/// Reads a scanner file: `Ok(None)` when the scanner says it is not there, an error when it
+/// could not be read (never taken for "missing": a missing file means factory settings).
+async fn read(ctl: &Control, path: &str) -> Result<Option<String>, DriverError> {
+    match ctl.download_if_present(path).await {
+        Ok(bytes) => Ok(bytes.map(|b| String::from_utf8_lossy(&b).into_owned())),
+        Err(e) => Err(DriverError::Protocol(format!("could not read {path} ({e})"))),
+    }
 }
 
 async fn shell(ctl: &Control, cmd: &str) -> Result<(), DriverError> {
@@ -293,15 +307,19 @@ fn unique_tag() -> String {
 
 /// Puts `text` into `staged` on the scanner: written as pieces, joined with `cat`, read back until
 /// it matches (the commands run asynchronously, so a `cat` can come before the last piece).
+/// The pieces go through the quiet query path: they hold the file's letters and digits, so no
+/// log line or error may repeat them; errors say "printf piece N of M to <file>".
 async fn stage(ctl: &Control, staged: &str, text: &str) -> Result<(), DriverError> {
-    for cmd in piece_commands(text.as_bytes(), staged) {
-        shell(ctl, &cmd).await?;
+    let pieces = piece_commands(text.as_bytes(), staged);
+    let total = pieces.len();
+    for (i, cmd) in pieces.iter().enumerate() {
+        ctl.cgi_quiet(&RevopointCgiEndpoints::system_cmd_query(cmd), &format!("printf piece {} of {total} to {staged}", i + 1)).await?;
     }
     let join = format!("cat {staged}.* > {staged}");
     for attempt in 0..12u64 {
         shell(ctl, &join).await?;
         tokio::time::sleep(std::time::Duration::from_millis(150 + 100 * attempt.min(5))).await;
-        if read(ctl, staged).await.as_deref() == Some(text) {
+        if read(ctl, staged).await.ok().flatten().as_deref() == Some(text) {
             return Ok(());
         }
     }
@@ -330,18 +348,19 @@ pub async fn write_file(ctl: &Control, path: &str, text: &str) -> Result<(), Dri
     shell(ctl, &format!("sh {staged}-run")).await?;
     for _ in 0..20 {
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        if read(ctl, path).await.as_deref() == Some(text) {
+        if read(ctl, path).await.ok().flatten().as_deref() == Some(text) {
             return Ok(());
         }
     }
     Err(DriverError::Protocol(format!("{path} reads back different after the write")))
 }
 
-/// Reads both files and reports the settings.
-pub async fn read_settings(ctl: &Control) -> NetworkSettings {
-    let ap = read(ctl, AP_FILE).await;
-    let station = read(ctl, STATION_FILE).await;
-    settings_from(ap.as_deref(), station.as_deref())
+/// Reads both files and reports the settings. A file that could not be read is an error, not
+/// "missing" (missing means factory settings, which would be a wrong picture to act on).
+pub async fn read_settings(ctl: &Control) -> Result<NetworkSettings, DriverError> {
+    let ap = read(ctl, AP_FILE).await?;
+    let station = read(ctl, STATION_FILE).await?;
+    Ok(settings_from(ap.as_deref(), station.as_deref()))
 }
 
 fn settings_from(ap: Option<&str>, station: Option<&str>) -> NetworkSettings {
@@ -353,10 +372,12 @@ fn settings_from(ap: Option<&str>, station: Option<&str>) -> NetworkSettings {
     }
 }
 
-/// Applies `change` (see [`plan_change`]) and returns the settings read back afterwards.
+/// Applies `change` (see [`plan_change`]) and returns the settings read back afterwards. Refused
+/// when either file cannot be read: the "never both off" check and the rewrite of the station
+/// file need what is there now.
 pub async fn apply(ctl: &Control, change: &NetworkChange) -> Result<NetworkSettings, DriverError> {
-    let ap = read(ctl, AP_FILE).await;
-    let station = read(ctl, STATION_FILE).await;
+    let current = async { Ok::<_, DriverError>((read(ctl, AP_FILE).await?, read(ctl, STATION_FILE).await?)) }.await;
+    let (ap, station) = current.map_err(|e| DriverError::Protocol(format!("{e}; nothing changed")))?;
     let (new_ap, new_station) = plan_change(ap.as_deref(), station.as_deref(), change).map_err(DriverError::InvalidParameter)?;
     // Turning a mode on is written before turning the other off, so a write failing half-way
     // never leaves both off.
@@ -368,7 +389,7 @@ pub async fn apply(ctl: &Control, change: &NetworkChange) -> Result<NetworkSetti
             write_file(ctl, path, &text).await?;
         }
     }
-    Ok(read_settings(ctl).await)
+    read_settings(ctl).await
 }
 
 #[cfg(test)]
@@ -466,37 +487,429 @@ mod tests {
         assert!(plan_change(None, Some(STA), &no_ap_file).is_err());
     }
 
+    /// Every byte value but NUL and CR, plus the usual suspects in a row.
+    fn nasty_text() -> String {
+        let mut text = String::from("#OnOff=enable\nwpa_passphrase=a&b|c%d'e\"f\\g h #x =%27 $HOME $(echo no) `id` ;*?[]{}~!-n\n\u{e9}\u{4e2d}\t\n");
+        for b in 1u8..=127 {
+            if b != b'\r' {
+                text.push(b as char);
+            }
+        }
+        text.push('\n');
+        text
+    }
+
+    /// What the firmware's CGI does with a `system_cmd=` query: it decodes only `%20`, `%3E` and
+    /// `%5C` (`device-internals.md` §1) and passes every other `%xx` on literally.
+    fn cgi_decode(query: &str) -> String {
+        query.replace("%20", " ").replace("%3E", ">").replace("%5C", "\\")
+    }
+
     #[test]
-    fn piece_commands_are_short_numbered_and_escape_everything_risky() {
-        let text = "#OnOff=enable\nwpa_passphrase=a&b|c%d'e\"f\\g h\u{e9}\n".repeat(4);
+    fn piece_commands_hold_only_characters_that_pass_both_links() {
+        let text = nasty_text();
         let prefix = "/data/.scw-abcdef";
         let cmds = piece_commands(text.as_bytes(), prefix);
         assert!(cmds.len() > 1);
-        let mut decoded = Vec::new();
-        let mut decoded_pieces = 0;
-        for c in &cmds {
+        let http = crate::control::HttpControl::new("192.0.2.1").unwrap();
+        for (n, c) in cmds.iter().enumerate() {
             let q = RevopointCgiEndpoints::system_cmd_query(c);
             assert!(q.len() <= MAX_QUERY, "{} > {MAX_QUERY}: {q}", q.len());
-            assert!(!q.replace("%20", "").replace("%3E", "").replace("%5C", "").contains('%'), "{q}");
-            assert!(!q.contains(['&', '#', '|', '"', '?']), "{q}");
+            let rest = q.replace("%20", "").replace("%3E", "").replace("%5C", "");
+            assert!(rest.bytes().all(|b| plain_byte(b) || b == b'=' || b == b'-'), "{q}");
             assert_eq!(q.matches('=').count(), 1, "only system_cmd= itself: {q}");
-            let n = decoded_pieces;
-            decoded_pieces += 1;
-            let body = c.strip_prefix("printf '").unwrap().strip_suffix(&format!("' > {prefix}.{n:03}")).unwrap();
-            assert!(!body.contains('\''));
-            // Undo the escapes as printf does.
-            let b = body.as_bytes();
-            let mut i = 0;
-            while i < b.len() {
-                if b[i] == b'\\' {
-                    decoded.push(u8::from_str_radix(std::str::from_utf8(&b[i + 1..i + 4]).unwrap(), 8).unwrap());
-                    i += 4;
-                } else {
-                    decoded.push(b[i]);
-                    i += 1;
+            assert_eq!(cgi_decode(&q[q.find('=').unwrap() + 1..]), *c, "the CGI gets the command back");
+            assert!(c.ends_with(&format!(" > {prefix}.{n:03}")), "{c}");
+            // The URL reqwest actually sends: nothing re-encoded, so no `%27` (review #1).
+            let req = http.request(&q).unwrap();
+            let sent = req.url().as_str();
+            assert!(!sent.contains("%27"), "{sent}");
+            assert_eq!(sent, format!("http://192.0.2.1/cgi-bin/zx_cmd.cgi?{q}"), "reqwest changed the query");
+        }
+    }
+
+    /// The old form `printf '<body>'` breaks over Wi-Fi: reqwest turns `'` into `%27`.
+    #[test]
+    fn a_quote_in_a_query_would_reach_the_scanner_as_percent_27() {
+        let http = crate::control::HttpControl::new("192.0.2.1").unwrap();
+        let q = RevopointCgiEndpoints::system_cmd_query("printf 'x' > /tmp/y");
+        assert!(http.request(&q).unwrap().url().as_str().contains("%27"));
+    }
+
+    /// The shells to try: `sh` (on Windows also Git's own), `dash` when installed, and any in
+    /// `SCANCRAFT_TEST_SH` (`;`-separated command lines, e.g.
+    /// `wsl.exe -d docker-desktop -e sh` for BusyBox).
+    /// Runs `script` in the shell `sh`, fed on stdin: on Windows a `-c` argument goes through the
+    /// command line, whose quoting rules (MSYS) eat backslashes before the shell sees them.
+    fn run_sh(sh: &[String], script: &str) -> std::io::Result<std::process::Output> {
+        use std::io::Write;
+        let mut child = std::process::Command::new(&sh[0])
+            .args(&sh[1..])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()?;
+        child.stdin.take().unwrap().write_all(format!("{script}
+").as_bytes())?;
+        child.wait_with_output()
+    }
+
+    fn shells() -> Vec<Vec<String>> {
+        let works = |c: &[String]| run_sh(c, "printf ok").is_ok_and(|o| o.stdout == b"ok");
+        let mut out: Vec<Vec<String>> = Vec::new();
+        let sh = vec!["sh".to_string()];
+        let git_sh = vec!["C:/Program Files/Git/usr/bin/sh.exe".to_string()];
+        if works(&sh) {
+            out.push(sh);
+        } else if cfg!(windows) && works(&git_sh) {
+            out.push(git_sh);
+        }
+        let mut extra: Vec<Vec<String>> = vec![vec!["dash".into()]];
+        if let Ok(list) = std::env::var("SCANCRAFT_TEST_SH") {
+            extra.extend(list.split(';').filter(|s| !s.trim().is_empty()).map(|s| s.split_whitespace().map(String::from).collect()));
+        }
+        out.extend(extra.into_iter().filter(|c| works(c)));
+        out
+    }
+
+    /// The commands, decoded as the CGI does, run through real shells: `printf` must give back
+    /// every byte. (Without the redirect: the output is compared on stdout.)
+    #[test]
+    fn pieces_reproduce_every_byte_through_sh() {
+        let shells = shells();
+        if shells.is_empty() {
+            eprintln!("no sh found: shell check skipped");
+            return;
+        }
+        let mut text = nasty_text().into_bytes();
+        text.extend((128u8..=255).collect::<Vec<_>>());
+        let prefix = "/data/.scw-abcdef";
+        for sh in &shells {
+            let mut got = Vec::new();
+            for (n, c) in piece_commands(&text, prefix).iter().enumerate() {
+                let q = RevopointCgiEndpoints::system_cmd_query(c);
+                let cmd = cgi_decode(&q["system_cmd=".len()..]);
+                let printf = cmd.strip_suffix(&format!(" > {prefix}.{n:03}")).unwrap();
+                let out = run_sh(sh, printf).unwrap();
+                assert!(out.status.success(), "{sh:?}: {printf}: {}", String::from_utf8_lossy(&out.stderr));
+                got.extend(out.stdout);
+            }
+            assert_eq!(got, text, "{sh:?} gave other bytes");
+            eprintln!("{sh:?}: {} bytes reproduced", text.len());
+        }
+    }
+
+    /// A stand-in for the scanner's HTTP control interface: `system_cmd=` runs through a real
+    /// `sh` after decoding only what the firmware's CGI decodes (and drops a query with a second
+    /// `=` or an `&`, as the CGI does); `download=` serves files, `{download:-3}` when missing.
+    /// Paths are local ones. Returns the port and every request target received.
+    fn fake_scanner(sh: Vec<String>) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut req = Vec::new();
+                let mut buf = [0u8; 4096];
+                while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => req.extend_from_slice(&buf[..n]),
+                    }
                 }
+                let line = String::from_utf8_lossy(&req).lines().next().unwrap_or("").to_string();
+                let target = line.split(' ').nth(1).unwrap_or("").to_string();
+                log.lock().unwrap().push(target.clone());
+                let query = target.split_once('?').map(|(_, q)| q).unwrap_or("");
+                let body: Vec<u8> = if let Some(cmd) = query.strip_prefix("system_cmd=") {
+                    if !cmd.contains('=') && !cmd.contains('&') {
+                        let cmd = cgi_decode(cmd);
+                        let _ = run_sh(&sh, &cmd);
+                    }
+                    b"{\"return\":0}".to_vec()
+                } else if let Some(path) = query.strip_prefix("download=") {
+                    std::fs::read(path).unwrap_or_else(|_| b"{download:-3}".to_vec())
+                } else {
+                    b"{\"result\":0}".to_vec()
+                };
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(&body);
+            }
+        });
+        (port, seen)
+    }
+
+    /// Review #1: a whole write over the HTTP (Wi-Fi) path, through reqwest, into a CGI that
+    /// decodes only `%20`, `%3E` and `%5C`. Failed with the quoted `printf '...'` pieces.
+    #[tokio::test]
+    async fn write_file_works_over_http() {
+        let Some(sh) = shells().into_iter().next() else {
+            eprintln!("no sh found: skipped");
+            return;
+        };
+        // A short local folder with a path the pieces can name as it is (no spaces).
+        let dir = std::env::temp_dir().join(format!("scw{}", unique_tag()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir_s = dir.to_string_lossy().replace('\\', "/");
+        assert!(!dir_s.contains(' '), "temporary folder with a space: {dir_s}");
+        let path = format!("{dir_s}/hostapd.conf");
+        std::fs::write(&path, AP).unwrap();
+        let (port, seen) = fake_scanner(sh);
+        let ctl = Control::new(&format!("127.0.0.1:{port}")).unwrap();
+        let text = set_access_point_password(AP, "a'b\"c d=e%27f\\g$h#i");
+        write_file(&ctl, &path, &text).await.unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        assert_eq!(std::fs::read_to_string(format!("{path}.scancraft-bak")).unwrap(), AP);
+        let left: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name()).collect();
+        assert_eq!(left.len(), 2, "temporary files removed: {left:?}");
+        assert!(seen.lock().unwrap().iter().all(|t| !t.contains("%27")), "a request held %27");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- Review #2: no private data in logs or errors ----
+
+    struct Capture;
+    static LINES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    impl log::Log for Capture {
+        fn enabled(&self, _: &log::Metadata) -> bool {
+            true
+        }
+        fn log(&self, r: &log::Record) {
+            LINES.lock().unwrap().push(format!("{} {}", r.target(), r.args()));
+        }
+        fn flush(&self) {}
+    }
+    fn capture_logs() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let _ = log::set_logger(&Capture);
+            log::set_max_level(log::LevelFilter::Trace);
+        });
+    }
+
+    /// No 4-character run of `secret` in `text`.
+    fn holds_part_of(text: &str, secret: &str) -> bool {
+        let s: Vec<char> = secret.chars().collect();
+        s.windows(4).any(|w| text.contains(&w.iter().collect::<String>()))
+    }
+
+    const SECRET_SSID: &str = "Qx7NetworkKz9";
+    const SECRET_PW: &str = "Zq9Xw7VrPassWd42";
+
+    /// A scanner that answers every query with success, except one that holds part of `secret`:
+    /// that connection is dropped unanswered, so the piece with the private data is the one that
+    /// fails (the earlier pieces must go through first). Returns the port and every request target.
+    fn scanner_dropping_on(secret: &'static str) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut req = Vec::new();
+                let mut buf = [0u8; 4096];
+                while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => req.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let line = String::from_utf8_lossy(&req).lines().next().unwrap_or("").to_string();
+                let target = line.split(' ').nth(1).unwrap_or("").to_string();
+                log.lock().unwrap().push(target.clone());
+                if holds_part_of(&target, secret) {
+                    drop(stream);
+                    continue;
+                }
+                let body = b"{\"return\":0}";
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(body);
+            }
+        });
+        (port, seen)
+    }
+
+    /// The number N of the first "printf piece N of" in `text`.
+    fn failed_piece(text: &str) -> usize {
+        let rest = &text[text.find("printf piece ").unwrap_or_else(|| panic!("no piece label: {text}")) + "printf piece ".len()..];
+        rest.split(' ').next().unwrap().parse().unwrap()
+    }
+
+    /// Review #2 over Wi-Fi (reqwest): the piece that holds the password fails after the earlier
+    /// pieces went through; its error, every log line and the transcript hold none of it.
+    #[tokio::test]
+    async fn a_failed_piece_logs_and_reports_no_password_or_network_name() {
+        capture_logs();
+        let (port, seen) = scanner_dropping_on(SECRET_PW);
+        let ctl = Control::new(&format!("127.0.0.1:{port}")).unwrap();
+        ctl.start_transcript();
+        let text = station_config(true, SECRET_SSID, SECRET_PW);
+        let err = write_file(&ctl, STATION_FILE, &text).await.unwrap_err().to_string();
+        // The failure came on a later piece, and that piece did carry the private data.
+        let n = failed_piece(&err);
+        assert!(n > 1, "the first piece holds no secret, so the test needs a later one to fail: {err}");
+        let seen = seen.lock().unwrap().clone();
+        assert!(seen.iter().any(|t| holds_part_of(t, SECRET_PW)), "the password was never sent");
+        assert!(seen.iter().any(|t| holds_part_of(t, SECRET_SSID)), "the network name was never sent");
+        assert!(!holds_part_of(&err, SECRET_PW) && !holds_part_of(&err, SECRET_SSID), "{err}");
+        let lines = LINES.lock().unwrap().clone();
+        assert!(lines.iter().any(|l| l.contains(&format!("printf piece {n} of "))), "the retries are logged with the label");
+        for l in &lines {
+            assert!(!holds_part_of(l, SECRET_PW) && !holds_part_of(l, SECRET_SSID), "log line: {l}");
+        }
+        let transcript = ctl.take_transcript().join("\n");
+        assert!(!holds_part_of(&transcript, SECRET_PW) && !holds_part_of(&transcript, SECRET_SSID), "pieces are not kept in the capture transcript: {transcript}");
+    }
+
+    /// Review #2 on the success path: a whole write of the station file over HTTP through a
+    /// scanner stand-in that runs the pieces. Every piece went out (the secret reached the
+    /// scanner), yet no log line (trace included) and no transcript entry holds any of it.
+    #[tokio::test]
+    async fn a_successful_write_logs_and_records_no_password_or_network_name() {
+        let Some(sh) = shells().into_iter().next() else {
+            eprintln!("no sh found: skipped");
+            return;
+        };
+        capture_logs();
+        let dir = std::env::temp_dir().join(format!("scw{}", unique_tag()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir_s = dir.to_string_lossy().replace('\\', "/");
+        assert!(!dir_s.contains(' '), "temporary folder with a space: {dir_s}");
+        let path = format!("{dir_s}/wpa_supplicant.conf");
+        std::fs::write(&path, STA).unwrap();
+        let (port, seen) = fake_scanner(sh);
+        let ctl = Control::new(&format!("127.0.0.1:{port}")).unwrap();
+        ctl.start_transcript();
+        let text = station_config(true, SECRET_SSID, SECRET_PW);
+        write_file(&ctl, &path, &text).await.unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        let seen = seen.lock().unwrap().clone();
+        assert!(seen.iter().any(|t| holds_part_of(t, SECRET_PW)), "the password was never sent");
+        assert!(seen.iter().any(|t| holds_part_of(t, SECRET_SSID)), "the network name was never sent");
+        let transcript = ctl.take_transcript();
+        assert!(!transcript.is_empty(), "the transcript keeps the other queries");
+        for q in &transcript {
+            assert!(!holds_part_of(q, SECRET_PW) && !holds_part_of(q, SECRET_SSID), "transcript: {q}");
+        }
+        assert!(LINES.lock().unwrap().iter().any(|l| l.contains(&format!("system_cmd=cat%20{dir_s}/"))), "the other queries are traced");
+        for l in LINES.lock().unwrap().iter() {
+            assert!(!holds_part_of(l, SECRET_PW) && !holds_part_of(l, SECRET_SSID), "log line: {l}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A control transport in memory for the read and apply paths.
+    #[derive(Default)]
+    struct Fake {
+        files: std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>,
+        /// Downloads of these paths fail (no answer).
+        unreadable: Vec<String>,
+        /// Every query that holds part of this text fails with an error text that repeats the
+        /// query; the others succeed.
+        failing_on: Option<&'static str>,
+        queries: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::control::ControlTransport for Fake {
+        async fn cgi_once(&self, query: &str) -> Result<Option<String>, DriverError> {
+            self.queries.lock().unwrap().push(query.to_string());
+            if self.failing_on.is_some_and(|secret| holds_part_of(query, secret)) {
+                return Err(DriverError::ConnectionFailed(format!("{query}: connection reset")));
+            }
+            Ok(Some("{\"return\":0}".into()))
+        }
+        async fn download(&self, path: &str) -> Result<Vec<u8>, DriverError> {
+            self.download_if_present(path).await?.ok_or_else(|| DriverError::Protocol(format!("{path}: missing")))
+        }
+        async fn download_if_present(&self, path: &str) -> Result<Option<Vec<u8>>, DriverError> {
+            if self.unreadable.iter().any(|p| p == path) {
+                return Err(DriverError::Timeout);
+            }
+            Ok(self.files.lock().unwrap().get(path).cloned())
+        }
+    }
+
+    /// Review #2 over a transport whose error repeats the query (as reqwest's does): the piece
+    /// with the password fails after the earlier ones went through, and the error holds none of it.
+    #[tokio::test]
+    async fn the_default_quiet_path_drops_an_error_text_that_repeats_the_query() {
+        let fake = std::sync::Arc::new(Fake { failing_on: Some(SECRET_PW), ..Default::default() });
+        let ctl = Control::with_transport(SharedFake(fake.clone()), "usb");
+        let text = station_config(true, SECRET_SSID, SECRET_PW);
+        let err = write_file(&ctl, STATION_FILE, &text).await.unwrap_err().to_string();
+        assert!(err.contains("nothing changed"), "{err}");
+        assert!(failed_piece(&err) > 1, "a later piece must be the failing one: {err}");
+        let queries = fake.queries.lock().unwrap().clone();
+        assert!(queries.iter().any(|q| holds_part_of(q, SECRET_PW)), "the password was never sent");
+        assert!(queries.iter().any(|q| holds_part_of(q, SECRET_SSID)), "the network name was never sent");
+        assert!(!holds_part_of(&err, SECRET_PW) && !holds_part_of(&err, SECRET_SSID), "{err}");
+    }
+
+    /// A [`Fake`] the test keeps a handle on.
+    struct SharedFake(std::sync::Arc<Fake>);
+    #[async_trait::async_trait]
+    impl crate::control::ControlTransport for SharedFake {
+        async fn cgi_once(&self, q: &str) -> Result<Option<String>, DriverError> {
+            self.0.cgi_once(q).await
+        }
+        async fn download(&self, p: &str) -> Result<Vec<u8>, DriverError> {
+            self.0.download(p).await
+        }
+        async fn download_if_present(&self, p: &str) -> Result<Option<Vec<u8>>, DriverError> {
+            self.0.download_if_present(p).await
+        }
+    }
+
+    // ---- Review #4: unreadable is not missing ----
+
+    #[tokio::test]
+    async fn an_unreadable_file_is_an_error_not_factory_settings() {
+        let files = std::collections::HashMap::from([(STATION_FILE.to_string(), STA.as_bytes().to_vec())]);
+        let fake = Fake { files: files.into(), unreadable: vec![AP_FILE.into()], ..Default::default() };
+        let ctl = Control::with_transport(fake, "usb");
+        let err = read_settings(&ctl).await.unwrap_err().to_string();
+        assert!(err.contains(AP_FILE), "{err}");
+        // Apply refuses and sends no query at all (nothing written).
+        let change = NetworkChange { station_enabled: Some(false), ..Default::default() };
+        let err = apply(&ctl, &change).await.unwrap_err().to_string();
+        assert!(err.contains("nothing changed") && err.contains(AP_FILE), "{err}");
+    }
+
+    #[tokio::test]
+    async fn apply_after_an_unreadable_station_file_writes_nothing() {
+        let files = std::collections::HashMap::from([(AP_FILE.to_string(), AP.as_bytes().to_vec())]);
+        let fake = std::sync::Arc::new(Fake { files: files.into(), unreadable: vec![STATION_FILE.into()], ..Default::default() });
+        struct Shared(std::sync::Arc<Fake>);
+        #[async_trait::async_trait]
+        impl crate::control::ControlTransport for Shared {
+            async fn cgi_once(&self, q: &str) -> Result<Option<String>, DriverError> {
+                self.0.cgi_once(q).await
+            }
+            async fn download(&self, p: &str) -> Result<Vec<u8>, DriverError> {
+                self.0.download(p).await
+            }
+            async fn download_if_present(&self, p: &str) -> Result<Option<Vec<u8>>, DriverError> {
+                self.0.download_if_present(p).await
             }
         }
-        assert_eq!(decoded, text.as_bytes());
+        let ctl = Control::with_transport(Shared(fake.clone()), "usb");
+        let change = NetworkChange { access_point_enabled: Some(true), ..Default::default() };
+        assert!(apply(&ctl, &change).await.is_err());
+        assert!(fake.queries.lock().unwrap().is_empty(), "no write after a failed read");
+    }
+
+    #[tokio::test]
+    async fn missing_files_still_read_as_factory_settings() {
+        let ctl = Control::with_transport(Fake::default(), "usb");
+        let s = read_settings(&ctl).await.unwrap();
+        assert!(s.access_point.enabled && !s.station.enabled);
     }
 }

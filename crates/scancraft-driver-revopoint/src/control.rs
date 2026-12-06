@@ -23,6 +23,22 @@ pub trait ControlTransport: Send + Sync {
     /// `{download:-3}`).
     async fn download(&self, path: &str) -> Result<Vec<u8>, DriverError>;
 
+    /// Like [`Self::cgi_once`] for a query that carries private data (Wi-Fi names and passwords,
+    /// `docs/protocol/wifi-modes.md`): nothing of the query reaches the log, and an error names
+    /// only `label` and the kind of failure. The default runs [`Self::cgi_once`] and keeps only
+    /// the error's kind; a transport whose own `cgi_once` logs the query overrides it.
+    async fn cgi_once_quiet(&self, query: &str, label: &str) -> Result<Option<String>, DriverError> {
+        self.cgi_once(query).await.map_err(|e| quiet_error(&e, label))
+    }
+
+    /// Downloads a device file; `Ok(None)` only when the device says the file is not there
+    /// (`{download:-3}` over HTTP). Every other failure (no answer, busy, a broken reply) is an
+    /// error, so a caller never takes "could not read" for "missing". The default treats any
+    /// failure as an error.
+    async fn download_if_present(&self, path: &str) -> Result<Option<Vec<u8>>, DriverError> {
+        self.download(path).await.map(Some)
+    }
+
     /// Whether control queries may be sent while a media stream runs (after its setup). Over USB
     /// `0xb08` sent during the laser stream stopped it and left the extension unit dead until a power cycle
     /// (2026-12-04, `docs/protocol/captures/2026-12-04-usb-modes.md`).
@@ -47,40 +63,89 @@ impl HttpControl {
     }
 }
 
-#[async_trait]
-impl ControlTransport for HttpControl {
-    async fn cgi_once(&self, query: &str) -> Result<Option<String>, DriverError> {
-        let url = format!("{}?{query}", self.endpoints.base_url);
-        // A running 5-8 MB/s stream can starve a control request; they are idempotent, so retry.
+impl HttpControl {
+    /// The request for one query, exactly as [`ControlTransport::cgi_once`] sends it: reqwest /
+    /// `url` percent-encode some characters of the query again (`'` becomes `%27` in an http
+    /// query), and this firmware's CGI does not decode those, so tests check the final URL.
+    pub fn request(&self, query: &str) -> Result<reqwest::Request, DriverError> {
+        self.http.get(format!("{}?{query}", self.endpoints.base_url)).build().map_err(|e| DriverError::Protocol(e.without_url().to_string()))
+    }
+
+    /// Sends `query`, retrying a failed send (a running 5-8 MB/s stream can starve a control
+    /// request; they are idempotent). `label` is what logs and errors call the query.
+    async fn send(&self, query: &str, label: &str, quiet: bool) -> Result<Option<String>, DriverError> {
+        // In quiet mode no message holds the query or the URL (reqwest's error repeats it).
+        let describe = |e: reqwest::Error| if quiet { e.without_url().to_string() } else { e.to_string() };
         let mut attempt = 0;
         let resp = loop {
-            match self.http.get(&url).send().await {
+            let request = self.request(query).map_err(|e| if quiet { quiet_error(&e, label) } else { e })?;
+            match self.http.execute(request).await {
                 Ok(resp) => break resp,
                 Err(e) if attempt < 3 => {
                     attempt += 1;
-                    log::warn!("{query}: {e} (retry {attempt})");
+                    log::warn!("{label}: {} (retry {attempt})", describe(e));
                     tokio::time::sleep(Duration::from_millis(200)).await;
                 }
-                Err(e) => return Err(DriverError::ConnectionFailed(format!("{query}: {e}"))),
+                Err(e) => return Err(DriverError::ConnectionFailed(format!("{label}: {}", describe(e)))),
             }
         };
         if resp.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE {
             return Ok(None);
         }
-        let resp = resp.error_for_status().map_err(|e| DriverError::Protocol(format!("{query}: {e}")))?;
-        let body = resp.text().await.map_err(|e| DriverError::Protocol(format!("{query}: {e}")))?;
+        let resp = resp.error_for_status().map_err(|e| DriverError::Protocol(format!("{label}: {}", describe(e))))?;
+        let body = resp.text().await.map_err(|e| DriverError::Protocol(format!("{label}: {}", describe(e))))?;
         Ok((!is_busy_reply(&body)).then_some(body))
+    }
+}
+
+#[async_trait]
+impl ControlTransport for HttpControl {
+    async fn cgi_once(&self, query: &str) -> Result<Option<String>, DriverError> {
+        self.send(query, query, false).await
+    }
+
+    async fn cgi_once_quiet(&self, query: &str, label: &str) -> Result<Option<String>, DriverError> {
+        self.send(query, label, true).await
     }
 
     async fn download(&self, path: &str) -> Result<Vec<u8>, DriverError> {
+        self.download_if_present(path).await?.ok_or_else(|| DriverError::Protocol(format!("{path}: {{download:-3}} (no such file)")))
+    }
+
+    async fn download_if_present(&self, path: &str) -> Result<Option<Vec<u8>>, DriverError> {
         let url = format!("{}?download={path}", self.endpoints.base_url);
         let resp = self.http.get(&url).send().await.map_err(|e| DriverError::ConnectionFailed(format!("{path}: {e}")))?;
         let resp = resp.error_for_status().map_err(|e| DriverError::Protocol(format!("{path}: {e}")))?;
         let body = resp.bytes().await.map_err(|e| DriverError::Protocol(format!("{path}: {e}")))?.to_vec();
-        if body.starts_with(b"{download:") || is_busy_reply(&String::from_utf8_lossy(&body[..body.len().min(64)])) {
-            return Err(DriverError::Protocol(format!("{path}: {}", String::from_utf8_lossy(&body[..body.len().min(64)]))));
+        download_reply(path, body)
+    }
+}
+
+/// Sorts a `download=` reply: the file, "no such file" (`{download:-3}`), or an error (another
+/// `{download:` code, a busy reply).
+pub(crate) fn download_reply(path: &str, body: Vec<u8>) -> Result<Option<Vec<u8>>, DriverError> {
+    let head = String::from_utf8_lossy(&body[..body.len().min(64)]).into_owned();
+    if head.replace(' ', "").starts_with("{download:-3}") {
+        return Ok(None);
+    }
+    if body.starts_with(b"{download:") || is_busy_reply(&head) {
+        return Err(DriverError::Protocol(format!("{path}: {head}")));
+    }
+    Ok(Some(body))
+}
+
+/// An error that keeps only the kind of `e` and `label`: for queries with private data, whose
+/// error texts may repeat the query.
+pub(crate) fn quiet_error(e: &DriverError, label: &str) -> DriverError {
+    match e {
+        DriverError::Timeout => DriverError::Protocol(format!("{label}: no answer in time")),
+        DriverError::DeviceBusy => DriverError::DeviceBusy,
+        DriverError::ConnectionFailed(_) => DriverError::ConnectionFailed(format!("{label}: the request failed")),
+        DriverError::Io(io) => DriverError::Protocol(format!("{label}: I/O error ({:?})", io.kind())),
+        DriverError::DeviceNotFound(_) => DriverError::DeviceNotFound(label.to_string()),
+        DriverError::Protocol(_) | DriverError::InvalidParameter(_) | DriverError::Other(_) => {
+            DriverError::Protocol(format!("{label}: the scanner's answer was not usable"))
         }
-        Ok(body)
     }
 }
 
@@ -152,9 +217,26 @@ impl Control {
         r
     }
 
+    /// [`Self::cgi`] for a query with private data (see [`ControlTransport::cgi_once_quiet`]):
+    /// not kept in the transcript, not traced, errors name only `label`.
+    pub async fn cgi_quiet(&self, query: &str, label: &str) -> Result<String, DriverError> {
+        for _ in 0..20 {
+            if let Some(body) = self.transport.cgi_once_quiet(query, label).await? {
+                return Ok(body);
+            }
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        }
+        Err(DriverError::DeviceBusy)
+    }
+
     /// Downloads a device file as bytes. A missing file is an error.
     pub async fn download(&self, path: &str) -> Result<Vec<u8>, DriverError> {
         self.transport.download(path).await
+    }
+
+    /// See [`ControlTransport::download_if_present`].
+    pub async fn download_if_present(&self, path: &str) -> Result<Option<Vec<u8>>, DriverError> {
+        self.transport.download_if_present(path).await
     }
 
     /// `cgi` that must answer `result: 0`.
@@ -291,5 +373,26 @@ mod tests {
         assert!(is_busy_reply("503 Service Unavailable ----please wait for a moment by tank"));
         assert!(!is_busy_reply("{\"result\":3}"));
         assert!(!is_busy_reply("D00000000B0S00E1B"));
+    }
+
+    /// Review #4: only `{download:-3}` means "no such file"; a busy reply or another code is an
+    /// error, never taken for a missing file (= factory settings).
+    #[test]
+    fn download_replies_tell_missing_from_unreadable() {
+        assert_eq!(download_reply("/f", b"{download:-3}".to_vec()).unwrap(), None);
+        assert_eq!(download_reply("/f", b"ssid=x
+".to_vec()).unwrap(), Some(b"ssid=x
+".to_vec()));
+        assert!(download_reply("/f", b"{download:-1}".to_vec()).is_err());
+        assert!(download_reply("/f", b"503 Service Unavailable ----please wait".to_vec()).is_err());
+    }
+
+    #[test]
+    fn quiet_errors_keep_only_the_label() {
+        let e = DriverError::ConnectionFailed("system_cmd=printf secretword > /data/x: reset".into());
+        let q = quiet_error(&e, "printf piece 2 of 9 to /data/x").to_string();
+        assert!(q.contains("printf piece 2 of 9") && !q.contains("secret"), "{q}");
+        let io = DriverError::Io(std::io::Error::other("printf secretword"));
+        assert!(!quiet_error(&io, "piece").to_string().contains("secret"));
     }
 }

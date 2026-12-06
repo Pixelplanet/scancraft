@@ -152,6 +152,14 @@ impl<C: XuChannel + 'static> ControlTransport for UsbControl<C> {
         }
         Ok(bytes)
     }
+
+    /// The file channel gives no bytes for a missing file and for an empty one alike; both count
+    /// as "not there" (for the Wi-Fi files an empty file means the same as a missing one: the
+    /// boot script's defaults). A failure of the channel itself is an error.
+    async fn download_if_present(&self, path: &str) -> Result<Option<Vec<u8>>, DriverError> {
+        let bytes = self.read_file(path).await?;
+        Ok((!bytes.is_empty()).then_some(bytes))
+    }
 }
 
 #[cfg(test)]
