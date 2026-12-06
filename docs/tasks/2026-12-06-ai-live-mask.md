@@ -28,8 +28,8 @@ breakage from the flake.
   `scan_truth`), the AI test project (`apps/scancraft/examples/make_ai_test_project.rs`, 18 RGB
   keyframes) and, once the USB session has recorded them, its turntable recordings with colour (ask
   the user where they are; they stay outside the repo).
-- Model files never go into git. Publishing anything (a release asset, a Hugging Face upload) needs
-  the user's OK first: prepare it, then ask.
+- Model files never go into git. The models are already published (step 2); publishing anything
+  new (another release, an upload elsewhere) needs the user's OK first.
 - Automatic choices need a user override (the user's standing rule): if the app picks a variant,
   switches a view or erodes a mask by itself, the user can see that it did and undo or change it.
 
@@ -58,8 +58,9 @@ Speed (Radeon 890M, video clips, not in the app; `merge-and-ai.md:216`, AGENTS.m
 
 **What users get: the 1024 px model.** The download (`ai_pack.rs:79-86`, `550-607`) installs only the
 1024 px graphs; the 512 px live variants come only through "From folder…" (`493-525`), and the
-modal says so (`396-403`). Their SHA-256 pins are in `scancraft-segment/src/manifest.rs:36-70`, but
-there is no download URL. So the live mask runs at ~1 s per frame, segments one frame in 6-7 at
+modal says so (`396-403`). Their SHA-256 pins are in `scancraft-segment/src/manifest.rs:36-70`; they
+were published as a GitHub release on 2026-12-06 (step 2), but the app does not download them yet.
+So the live mask runs at ~1 s per frame, segments one frame in 6-7 at
 Full-field HD's ~6.5 fps, and its mask is ~1 s old, still under the 12-frame Lagging limit, so
 those stale cuts are fused [inference].
 
@@ -108,14 +109,36 @@ Other gaps found in the code:
 
 ### 2. Get the fast model to users
 
-- The 512 px variants as a second download (same consent modal, same SHA-256 check, the live
-  "fallback" note gone when present). The files: if `%LOCALAPPDATA%\ScanCraft\ai\release-staging\`
-  exists on this machine, use it; otherwise regenerate with `tools/sam2/export_sam2_video.py` from
-  `facebook/sam2.1-hiera-tiny` and check `tools/sam2/validate_sam2_video.py` (≥ 0.99 worst IoU
-  against PyTorch) and the pins in `manifest.rs`; report if the hashes differ. **Where they are
-  hosted (a GitHub release asset like the test data, or Hugging Face) is the user's decision**,
-  including the licence files that go with them (SAM 2.1 is Apache-2.0): prepare the archive, the
-  manifest entries and the download code, then ask.
+**Where the models come from (the user's decision, 2026-12-06): GitHub first; Hugging Face only
+where GitHub has no copy.** They are published as the GitHub pre-release `ai-models-sam21-v1`
+(https://github.com/Pixelplanet/scancraft/releases/tag/ai-models-sam21-v1), one `.tar.gz` per
+model folder, each with one top folder named like the folder the app expects under
+`%LOCALAPPDATA%\ScanCraft\ai\models\` and with `LICENSE` + `NOTICE`; `SHA256SUMS` lists the archives.
+Every file inside matches the pins in `manifest.rs` (checked when publishing, and the archives
+unpack with Windows' own `tar.exe`, which the download already uses):
+
+| Archive (`releases/download/ai-models-sam21-v1/…`) | Archive SHA-256 | Bytes |
+| --- | --- | --- |
+| `scancraft-ai-sam21-tiny-video-onnx.tar.gz` (1024 px, unchanged mirror of the pinned Hugging Face files) | `de6d75a78ded4413fd8d0d51ff1c74b31b8be53fc7458d76ce389c2a0169d2db` | 146 705 568 |
+| `scancraft-ai-sam21-tiny-512-mem2-fp16.tar.gz` | `a44af851d4386ad1e66db64c10209583f09e571358eeae4e849f350d0a91aec3` | 84 666 585 |
+| `scancraft-ai-sam21-tiny-512-mem2-fp32.tar.gz` | `0e7231e1ed2372b804889abb560d341bb4a512e6b1d2128a5e53676986bc21d4` | 156 855 648 |
+| `scancraft-ai-sam21-tiny-512-mem4-fp16.tar.gz` | `5b19ed50b3623bee1b7b7d57f54bf25b5e6ebd01e15d52175700a42bec4aaf20` | 84 667 559 |
+| `scancraft-ai-sam21-tiny-512-mem4-fp32.tar.gz` | `d1459e73e7d31986b2a2b15fb1b8bb7f49c772a31229d70bee75fd73bd4aae95` | 156 856 600 |
+
+A published model set is never replaced; a change is a new release (`ai-models-sam21-v2`, …).
+
+- Change the download (`ai_pack.rs:550-607`) to take the models from that release: check the
+  archive's SHA-256 and size, unpack into a temporary folder, check every file against the pins in
+  `manifest.rs`, then move the folder into place (never a half-unpacked model; same rules as
+  `tools/testdata/fetch.sh`). For the 1024 px graphs fall back to the pinned Hugging Face files (the
+  current code path) when GitHub cannot be reached; the 512 px graphs exist only on GitHub. ONNX
+  Runtime and DirectML stay on their official NuGet packages. Put the release URLs and archive
+  hashes next to the file pins in `manifest.rs`, one place to change.
+- What is downloaded by default: the 1024 px model (post-scan tool) and `512-mem2-fp16` (live),
+  plus `512-mem2-fp32` if measurement shows FP16 is slow or fails on some adapters (CPU path);
+  `mem4` on request. Decide with numbers, and update the sizes the consent modal and the installer
+  option name (`packaging/windows/scancraft.iss:87` and `:219-247` say "about 380 MB" today); the
+  live "fallback" note goes away once a 512 px model is present.
 - Cache the chosen variant and provider (keyed by the variant hashes, the GPU adapter and driver
   version, the app version) so a restart loads it directly; hash each file once (or trust a size +
   modified-time cache after the first full check); warm the engine up in the background when the
