@@ -70,10 +70,24 @@ pub fn register(source: &[Vec3], target: &[Vec3], cfg: &MatchConfig, guess: Opti
 /// Only the guess-based half of [`register`]: association within `guess_gate_mm` of `guess`,
 /// `None` if that yields too few inliers.
 pub fn register_near(source: &[Vec3], target: &[Vec3], cfg: &MatchConfig, guess: &Transform) -> Option<RigidMatch> {
-    if source.len() < cfg.min_inliers || target.len() < cfg.min_inliers {
+    register_near_min(source, target, cfg, guess, cfg.min_inliers.max(source.len().min(4)))
+}
+
+/// [`register_near`] with an explicit inlier minimum (at least 3).
+pub fn register_near_min(source: &[Vec3], target: &[Vec3], cfg: &MatchConfig, guess: &Transform, min_inliers: usize) -> Option<RigidMatch> {
+    if source.len() < 3 || target.len() < 3 {
         return None;
     }
-    refine(source, target, guess, cfg.guess_gate_mm, cfg).filter(|m| m.inliers() >= cfg.min_inliers.max(source.len().min(4)))
+    refine(source, target, guess, cfg.guess_gate_mm, cfg).filter(|m| m.inliers() >= min_inliers.max(3))
+}
+
+/// `step` repeated `k` times (fractional `k` allowed): the same axis, `k` times the angle and
+/// the translation. Used to carry a velocity over frames without a pose.
+pub fn scale_step(step: &Transform, k: f32) -> Transform {
+    let (axis, angle) = step.rotation.normalize().to_axis_angle();
+    let (axis, angle) = if angle > std::f32::consts::PI { (-axis, 2.0 * std::f32::consts::PI - angle) } else { (axis, angle) };
+    let rotation = if angle.abs() < 1e-7 { glam::Quat::IDENTITY } else { glam::Quat::from_axis_angle(axis, angle * k) };
+    Transform::from_rotation_translation(rotation, step.translation * k)
 }
 
 /// Triangle-signature RANSAC without a pose guess.
