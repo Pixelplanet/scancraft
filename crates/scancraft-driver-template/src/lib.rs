@@ -138,6 +138,7 @@ impl TemplateDevice {
             supports_feature_tracking: true,
             supported_transports,
             manual_exposure: false,
+            camera_control: Vec::new(),
             modes: ModeSupport {
                 // Real drivers map their vendor modes onto this vocabulary (see
                 // `scancraft_driver::modes`). `Availability::Available` means "this build can

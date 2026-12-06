@@ -14,6 +14,6 @@ pub use recording::{RawRecorder, RecordSnapshot, RecordStats, RecordingInfo, Rec
 pub use registry::DriverRegistry;
 pub use traits::{ScannerDevice, ScannerDriver};
 pub use types::{
-    AccuracyPreset, DeviceInfo, DeviceParam, DeviceTransport, DiscoveredDevice, DriverError,
+    AccuracyPreset, CameraControl, DeviceInfo, DeviceParam, DeviceTransport, DiscoveredDevice, DriverError,
     ScanConfig, ScannerCapabilities, TurntableMode,
 };

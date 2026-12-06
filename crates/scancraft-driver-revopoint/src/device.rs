@@ -45,6 +45,62 @@ pub struct RevopointDevice {
     /// The stream setup of the last scan (format, display type, ...) and the control queries
     /// sent to start it.
     last_stream: serde_json::Value,
+    /// Exposure / gain set while a stream ran on a link that takes no control queries during a
+    /// stream (USB): kept for the next scan start ([`HeldCamera::apply`]).
+    held_camera: HeldCamera,
+}
+
+/// Exposure / gain the user set during a USB stream, not sent then (a control query during a USB
+/// stream can wedge the scanner, `docs/protocol/captures/2026-12-04-usb-modes.md` §6) and applied
+/// when the next scan starts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct HeldCamera {
+    exposure_us: Option<u32>,
+    gain: Option<u8>,
+}
+
+impl HeldCamera {
+    fn is_empty(&self) -> bool {
+        self.exposure_us.is_none() && self.gain.is_none()
+    }
+
+    /// `config` with the held values in it. A start that brings its own values
+    /// (`camera_override`) keeps them: they are the caller's newest choice (the app sets them with
+    /// every slider move). Only Full-field HD starts with the user's exposure / gain; the other
+    /// modes keep their preset and the held values are dropped.
+    fn apply(self, config: &ScanConfig) -> ScanConfig {
+        let mut config = config.clone();
+        if self.is_empty() || config.camera_override {
+            return config;
+        }
+        let Some(preset) = crate::modes::full_field_preset(config.object).filter(|_| config.light == LightSource::FullFieldHd) else {
+            log::info!("{}: exposure / gain set during the last stream are not used (this mode keeps its preset over USB)", config.light.label());
+            return config;
+        };
+        config.depth_exposure_us = self.exposure_us.unwrap_or(preset.exposure_us);
+        config.depth_gain = self.gain.unwrap_or(preset.gain);
+        config.camera_override = true;
+        config
+    }
+}
+
+/// How exposure / gain changes reach the images on a link (`ScannerCapabilities::camera_control`):
+/// live on Wi-Fi; over USB nothing is sent during a stream, Full-field HD takes the values at the
+/// next start ([`crate::streams::for_config`]'s `camera_override`), and the other modes keep their
+/// preset (the laser exposure as well: its auto-exposure is off over USB).
+fn camera_control(control_safe_during_stream: bool) -> Vec<(LightSource, scancraft_driver::CameraControl)> {
+    use scancraft_driver::CameraControl;
+    if control_safe_during_stream {
+        return Vec::new();
+    }
+    let preset = |why: &str| CameraControl::Preset { why: why.to_string() };
+    vec![
+        (LightSource::FullFieldHd, CameraControl::NextStart),
+        (LightSource::HybridHd, preset("Over USB, Hybrid HD keeps its preset exposure and gain.")),
+        (LightSource::VcselRapid, preset("Over USB, VCSEL keeps its preset exposure and gain.")),
+        (LightSource::CrossLines, preset("Over USB, the laser exposure stays at the preset (no automatic exposure).")),
+        (LightSource::SingleLine, preset("Over USB, the laser exposure stays at the preset (no automatic exposure).")),
+    ]
 }
 
 impl RevopointDevice {
@@ -200,6 +256,7 @@ impl RevopointDevice {
             // 0.7 ms, 100 at 6 ms, 162 at 6 ms with gain 5; depth coverage 25 % / 34 % / 14 %.
             // (The 2026-11-01 "no effect" result predates the fix of the register writes.)
             manual_exposure: true,
+            camera_control: camera_control(ctl.safe_during_stream()),
         };
 
         Ok(Self {
@@ -220,6 +277,7 @@ impl RevopointDevice {
             recording: None,
             recording_files: Vec::new(),
             last_stream: serde_json::Value::Null,
+            held_camera: HeldCamera::default(),
         })
     }
 
@@ -500,6 +558,8 @@ impl ScannerDevice for RevopointDevice {
                 config.object.label()
             )));
         }
+        // Exposure / gain changed during the last USB stream apply now.
+        let config = &std::mem::take(&mut self.held_camera).apply(config);
         let mode = streams::for_config(config, &self.calibration)?;
         self.last_config = config.clone();
 
@@ -564,6 +624,17 @@ impl ScannerDevice for RevopointDevice {
     }
 
     async fn set_parameter(&mut self, param: DeviceParam) -> Result<(), DriverError> {
+        // Over USB no control query goes out while a stream runs (the USB rule, HANDOFF §3): the
+        // value is kept and used when the next scan starts.
+        if self.stream_task.is_some() && !self.ctl.safe_during_stream() {
+            match &param {
+                DeviceParam::DepthExposure(us) => self.held_camera.exposure_us = Some(*us),
+                DeviceParam::DepthGain(gain) => self.held_camera.gain = Some(*gain),
+                other => return Err(DriverError::InvalidParameter(format!("{other:?} is not supported by the POP 4 driver"))),
+            }
+            log::info!("{param:?} not sent during a USB stream; it applies when the next scan starts");
+            return Ok(());
+        }
         match param {
             // Revo's exposure slider: `0x488 1`, then the value (sdk.log 2026-11-01 19:19).
             DeviceParam::DepthExposure(us) => {
@@ -739,6 +810,105 @@ pR: !!opencv-matrix
         (addr, open)
     }
 
+    /// Tests that start a stream take the machine-wide scanner lock: one at a time.
+    static STREAM_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// A control link that logs every query and answers success; `safe` is its
+    /// `safe_during_stream` (USB: false).
+    struct LoggedControl {
+        queries: Arc<std::sync::Mutex<Vec<String>>>,
+        safe: bool,
+    }
+
+    #[async_trait]
+    impl crate::control::ControlTransport for LoggedControl {
+        async fn cgi_once(&self, query: &str) -> Result<Option<String>, DriverError> {
+            self.queries.lock().unwrap().push(query.to_string());
+            Ok(Some(r#"{"result":0,"return":0}"#.to_string()))
+        }
+        async fn download(&self, path: &str) -> Result<Vec<u8>, DriverError> {
+            Err(DriverError::Protocol(format!("{path}: not in the test")))
+        }
+        fn safe_during_stream(&self) -> bool {
+            self.safe
+        }
+    }
+
+    /// Swaps the device's control link for a logging one and pretends a stream runs.
+    fn streaming_on(dev: &mut RevopointDevice, safe: bool) -> Arc<std::sync::Mutex<Vec<String>>> {
+        let queries = Arc::new(std::sync::Mutex::new(Vec::new()));
+        dev.ctl = Control::with_transport(LoggedControl { queries: queries.clone(), safe }, "test");
+        dev.stream_task = Some(tokio::spawn(std::future::pending::<()>()));
+        queries
+    }
+
+    fn sent(queries: &[String], register: &str, value: &str) -> bool {
+        queries.iter().any(|q| q.contains(register) && q.contains(value))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn exposure_and_gain_wait_for_the_next_start_during_a_usb_stream() {
+        let _one_at_a_time = STREAM_TESTS.lock().await;
+        let (addr, _media) = fake_scanner(None).await;
+        let mut dev = RevopointDevice::new_wifi(&addr, "D00000000B0S00E1B".into()).await.expect("the fake scanner connects");
+        let queries = streaming_on(&mut dev, false);
+        dev.set_parameter(DeviceParam::DepthExposure(8000)).await.expect("kept for the next start");
+        dev.set_parameter(DeviceParam::DepthGain(4)).await.expect("kept for the next start");
+        assert!(queries.lock().unwrap().is_empty(), "control queries during a USB stream: {:?}", queries.lock().unwrap());
+        assert_eq!(dev.held_camera, HeldCamera { exposure_us: Some(8000), gain: Some(4) });
+        // Laser power has no POP 4 message either way.
+        assert!(dev.set_parameter(DeviceParam::LaserPower(3)).await.is_err());
+        dev.stream_task.take().unwrap().abort();
+
+        // The next start (on the fake scanner) sends the kept values in the mode's setup.
+        dev.ctl = Control::new(&addr).unwrap();
+        let _frames = dev.start_scan(&ScanConfig::default()).await.expect("the fake scanner streams");
+        let commands: Vec<String> = dev.last_stream["commands"].as_array().unwrap().iter().map(|c| c.as_str().unwrap().to_string()).collect();
+        assert!(sent(&commands, "0x911", "8000"), "exposure not in the setup: {commands:?}");
+        assert!(sent(&commands, "0x903", "0x40"), "gain not in the setup: {commands:?}");
+        assert!(dev.held_camera.is_empty(), "kept values are used once");
+        let _ = dev.stop_scan().await;
+        let _ = dev.disconnect().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn exposure_and_gain_are_sent_at_once_on_wifi() {
+        let (addr, _media) = fake_scanner(None).await;
+        let mut dev = RevopointDevice::new_wifi(&addr, "D00000000B0S00E1B".into()).await.expect("the fake scanner connects");
+        let queries = streaming_on(&mut dev, true);
+        dev.set_parameter(DeviceParam::DepthExposure(8000)).await.unwrap();
+        dev.set_parameter(DeviceParam::DepthGain(4)).await.unwrap();
+        let q = queries.lock().unwrap().clone();
+        assert!(sent(&q, "0x488", "1") && sent(&q, "0x911", "8000") && sent(&q, "0x903", "0x40"), "{q:?}");
+        assert!(dev.held_camera.is_empty());
+        dev.stream_task.take().unwrap().abort();
+    }
+
+    #[test]
+    fn kept_camera_values_fill_in_the_preset_and_yield_to_the_callers_own() {
+        let held = HeldCamera { exposure_us: Some(8000), gain: None };
+        let c = held.apply(&ScanConfig::default());
+        assert!(c.camera_override);
+        assert_eq!((c.depth_exposure_us, c.depth_gain), (8000, crate::modes::full_field_preset(ObjectType::General).unwrap().gain));
+        let own = ScanConfig { camera_override: true, depth_exposure_us: 2000, depth_gain: 3, ..ScanConfig::default() };
+        let c = held.apply(&own);
+        assert_eq!((c.depth_exposure_us, c.depth_gain), (2000, 3), "the start's own values win");
+        let laser = ScanConfig { light: LightSource::CrossLines, tracking: TrackingMode::Marker, ..ScanConfig::default() };
+        assert!(!held.apply(&laser).camera_override, "laser modes keep their preset");
+    }
+
+    #[test]
+    fn usb_reports_which_modes_take_exposure_when() {
+        use scancraft_driver::CameraControl;
+        let caps = ScannerCapabilities { camera_control: camera_control(false), ..Default::default() };
+        assert_eq!(caps.camera_control(LightSource::FullFieldHd), CameraControl::NextStart);
+        for light in [LightSource::CrossLines, LightSource::SingleLine, LightSource::HybridHd, LightSource::VcselRapid] {
+            assert!(matches!(caps.camera_control(light), CameraControl::Preset { .. }), "{light:?}");
+        }
+        let wifi = ScannerCapabilities { camera_control: camera_control(true), ..Default::default() };
+        assert_eq!(wifi.camera_control(LightSource::CrossLines), CameraControl::Live);
+    }
+
     async fn wait_for(limit: Duration, f: impl Fn() -> bool) -> bool {
         let t0 = tokio::time::Instant::now();
         while !f() {
@@ -752,6 +922,7 @@ pR: !!opencv-matrix
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_failed_trigger_mode_command_ends_the_stream_and_its_recording() {
+        let _one_at_a_time = STREAM_TESTS.lock().await;
         let (addr, media) = fake_scanner(Some("set_trigger_mode")).await;
         let mut dev = RevopointDevice::new_wifi(&addr, "D00000000B0S00E1B".into()).await.expect("the fake scanner connects");
         let dir = std::env::temp_dir().join(format!("scancraft-revo-trigger-{}", std::process::id()));

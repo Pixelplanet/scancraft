@@ -1856,6 +1856,28 @@ impl ScanCraftApp {
         }
     }
 
+    /// How exposure / gain changes reach the scanner in the chosen light source on this link.
+    pub fn camera_control(&self) -> scancraft_driver::CameraControl {
+        self.connection.as_ref().map_or(scancraft_driver::CameraControl::Live, |c| c.capabilities.camera_control(self.scan_config.light))
+    }
+
+    /// The user changed exposure or gain: the value goes into the scan settings (used when a scan
+    /// starts) and, during a capture, to the scanner at once when the link takes it while
+    /// streaming. Over USB it does not (a control query during a USB stream can stop the
+    /// scanner): the value waits for the next start.
+    pub fn change_camera(&mut self, param: DeviceParam) {
+        match param {
+            DeviceParam::DepthExposure(us) => self.scan_config.depth_exposure_us = us,
+            DeviceParam::DepthGain(gain) => self.scan_config.depth_gain = gain,
+            _ => return,
+        }
+        self.camera_from_preset = false;
+        self.scan_config.camera_override = true;
+        if self.capture != Capture::Idle && self.camera_control() == scancraft_driver::CameraControl::Live {
+            self.set_parameter(param);
+        }
+    }
+
     /// Send a runtime parameter to the device (exposure, gain, laser power).
     pub fn set_parameter(&mut self, param: DeviceParam) {
         if self.connection.is_none() {
@@ -4797,6 +4819,154 @@ mod tests {
             self.done.store(true, std::sync::atomic::Ordering::SeqCst);
             Ok(())
         }
+    }
+
+    /// A simulator with chosen capabilities that notes every parameter it is sent.
+    struct ParamLog {
+        inner: scancraft_driver::MockDevice,
+        capabilities: scancraft_driver::ScannerCapabilities,
+        sent: Arc<std::sync::Mutex<Vec<scancraft_driver::DeviceParam>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl scancraft_driver::ScannerDevice for ParamLog {
+        fn info(&self) -> &scancraft_driver::DeviceInfo {
+            self.inner.info()
+        }
+        fn capabilities(&self) -> &scancraft_driver::ScannerCapabilities {
+            &self.capabilities
+        }
+        async fn start_preview(&mut self) -> Result<tokio::sync::mpsc::Receiver<scancraft_core::PreviewFrame>, scancraft_driver::DriverError> {
+            self.inner.start_preview().await
+        }
+        async fn stop_preview(&mut self) -> Result<(), scancraft_driver::DriverError> {
+            self.inner.stop_preview().await
+        }
+        async fn start_scan(&mut self, c: &ScanConfig) -> Result<tokio::sync::mpsc::Receiver<scancraft_core::SensorFrame>, scancraft_driver::DriverError> {
+            self.inner.start_scan(c).await
+        }
+        async fn pause_scan(&mut self) -> Result<(), scancraft_driver::DriverError> {
+            self.inner.pause_scan().await
+        }
+        async fn resume_scan(&mut self) -> Result<(), scancraft_driver::DriverError> {
+            self.inner.resume_scan().await
+        }
+        async fn stop_scan(&mut self) -> Result<(), scancraft_driver::DriverError> {
+            self.inner.stop_scan().await
+        }
+        fn imu_stream(&mut self) -> Option<tokio::sync::broadcast::Receiver<scancraft_core::ImuSample>> {
+            self.inner.imu_stream()
+        }
+        async fn set_parameter(&mut self, p: scancraft_driver::DeviceParam) -> Result<(), scancraft_driver::DriverError> {
+            self.sent.lock().unwrap().push(p);
+            Ok(())
+        }
+        async fn disconnect(&mut self) -> Result<(), scancraft_driver::DriverError> {
+            Ok(())
+        }
+    }
+
+    /// An app connected to a [`ParamLog`] whose Full-field HD takes exposure as `control`, capturing.
+    fn capturing_with(control: scancraft_driver::CameraControl) -> (ScanCraftApp, Arc<std::sync::Mutex<Vec<scancraft_driver::DeviceParam>>>) {
+        let mut app = app();
+        let inner = scancraft_driver::MockDevice::new(DeviceTransport::Virtual { name: "params".into() });
+        use scancraft_driver::ScannerDevice as _;
+        let info = inner.info().clone();
+        let mut capabilities = inner.capabilities().clone();
+        capabilities.camera_control = vec![(scancraft_driver::LightSource::FullFieldHd, control)];
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let device: crate::model::SharedDevice = Arc::new(tokio::sync::Mutex::new(Box::new(ParamLog { inner, capabilities: capabilities.clone(), sent: sent.clone() })));
+        app.connection = Some(Connection { device, info, capabilities, driver_id: "test".into() });
+        app.scan_config.light = scancraft_driver::LightSource::FullFieldHd;
+        app.capture = Capture::Running;
+        (app, sent)
+    }
+
+    fn settle(app: &ScanCraftApp) {
+        app.rt.block_on(async { tokio::time::sleep(Duration::from_millis(200)).await });
+    }
+
+    #[test]
+    fn camera_changes_during_a_usb_scan_wait_for_the_next_start() {
+        use scancraft_driver::DeviceParam;
+        let (mut app, sent) = capturing_with(scancraft_driver::CameraControl::NextStart);
+        app.change_camera(DeviceParam::DepthExposure(8000));
+        app.change_camera(DeviceParam::DepthGain(4));
+        settle(&app);
+        assert!(sent.lock().unwrap().is_empty(), "sent during a USB scan: {:?}", sent.lock().unwrap());
+        // Kept for the next start, which sends them in its setup.
+        assert_eq!((app.scan_config.depth_exposure_us, app.scan_config.depth_gain), (8000, 4));
+        assert!(app.scan_config.camera_override && !app.camera_from_preset);
+    }
+
+    #[test]
+    fn camera_changes_during_a_wifi_scan_are_sent_at_once() {
+        use scancraft_driver::DeviceParam;
+        let (mut app, sent) = capturing_with(scancraft_driver::CameraControl::Live);
+        app.change_camera(DeviceParam::DepthExposure(8000));
+        settle(&app);
+        assert_eq!(sent.lock().unwrap().len(), 1);
+        assert!(matches!(sent.lock().unwrap()[0], DeviceParam::DepthExposure(8000)));
+        // Nothing is sent while idle: the start takes the value.
+        app.capture = Capture::Idle;
+        app.change_camera(DeviceParam::DepthGain(3));
+        settle(&app);
+        assert_eq!(sent.lock().unwrap().len(), 1);
+        assert_eq!(app.scan_config.depth_gain, 3);
+    }
+
+    /// Every text the camera controls draw for `app`, headless.
+    fn camera_control_texts(app: &mut ScanCraftApp) -> Vec<String> {
+        let ctx = egui::Context::default();
+        scancraft_ui::fonts::install(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 600.0));
+        let mut out = None;
+        for _ in 0..2 {
+            out = Some(crate::test_frame::run_ui(&ctx, egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                crate::ui_panels::camera_controls(app, ui);
+            }));
+        }
+        fn texts(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| texts(s, out)),
+                _ => {}
+            }
+        }
+        let mut found = Vec::new();
+        for clipped in &out.unwrap().shapes {
+            texts(&clipped.shape, &mut found);
+        }
+        found
+    }
+
+    #[test]
+    fn the_camera_view_says_when_exposure_applies_over_usb() {
+        let (mut app, _) = capturing_with(scancraft_driver::CameraControl::NextStart);
+        let shown = camera_control_texts(&mut app);
+        assert!(shown.iter().any(|t| t == "Gain"), "the sliders stay: {shown:?}");
+        assert!(shown.iter().any(|t| t.contains("apply when the next scan starts")), "{shown:?}");
+        // Idle: the sliders set the next start anyway, nothing to say.
+        app.capture = Capture::Idle;
+        let shown = camera_control_texts(&mut app);
+        assert!(!shown.iter().any(|t| t.contains("next scan starts")), "{shown:?}");
+
+        // A mode that keeps its preset over USB shows no sliders, and says why.
+        let why = "Over USB, the laser exposure stays at the preset (no automatic exposure).";
+        let (mut app, _) = capturing_with(scancraft_driver::CameraControl::Preset { why: why.into() });
+        let shown = camera_control_texts(&mut app);
+        assert!(!shown.iter().any(|t| t == "Gain"), "sliders that do nothing: {shown:?}");
+        assert!(shown.iter().any(|t| t == "Preset") && shown.iter().any(|t| t == why), "{shown:?}");
+    }
+
+    #[test]
+    fn camera_control_follows_the_chosen_light_source() {
+        let (mut app, _) = capturing_with(scancraft_driver::CameraControl::NextStart);
+        assert_eq!(app.camera_control(), scancraft_driver::CameraControl::NextStart);
+        app.scan_config.light = scancraft_driver::LightSource::CrossLines;
+        assert_eq!(app.camera_control(), scancraft_driver::CameraControl::Live, "not listed = live");
+        app.connection = None;
+        assert_eq!(app.camera_control(), scancraft_driver::CameraControl::Live);
     }
 
     #[test]

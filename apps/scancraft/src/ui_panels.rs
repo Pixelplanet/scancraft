@@ -1,7 +1,7 @@
 //! The floating browser card (left) and the properties card (right).
 
 use eframe::egui::{self, Margin, Rect, pos2, vec2};
-use scancraft_driver::{AccuracyPreset, DeviceParam, LightSource, TurntableMode};
+use scancraft_driver::{AccuracyPreset, CameraControl, DeviceParam, LightSource, TurntableMode};
 use scancraft_ui::kit::{self, Button, Mark, Row, Surface};
 use scancraft_ui::Tokens;
 
@@ -1641,6 +1641,7 @@ fn scan_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     kit::section(ui, "camera_summary", "Camera", true, |ui| {
         let exposure = match app.connection.as_ref().map(|c| c.capabilities.manual_exposure) {
             Some(false) => "automatic".to_string(),
+            _ if matches!(app.camera_control(), CameraControl::Preset { .. }) => "preset".to_string(),
             _ => format!("{:.2} ms, gain {}", app.scan_config.depth_exposure_us as f32 / 1000.0, app.scan_config.depth_gain),
         };
         kit::row(ui, "Exposure", |ui| kit::value_text(ui, &exposure, true));
@@ -2353,27 +2354,29 @@ fn selection_section(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
 pub fn camera_controls(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get();
     let live = app.capture != Capture::Idle;
-    let manual = app.connection.as_ref().is_none_or(|c| c.capabilities.manual_exposure);
+    let control = app.camera_control();
+    let preset_only = matches!(control, CameraControl::Preset { .. });
+    let manual = app.connection.as_ref().is_none_or(|c| c.capabilities.manual_exposure) && !preset_only;
     kit::scope(ui, |ui| {
         if manual {
             let mut exposure_ms = app.scan_config.depth_exposure_us as f32 / 1000.0;
             if kit::slider_row(ui, "Exposure", &mut exposure_ms, 0.05..=20.0, 2, "ms").changed() {
-                app.scan_config.depth_exposure_us = (exposure_ms * 1000.0).round() as u32;
-                app.camera_from_preset = false;
-                app.scan_config.camera_override = true;
-                if live {
-                    app.set_parameter(DeviceParam::DepthExposure(app.scan_config.depth_exposure_us));
-                }
+                app.change_camera(DeviceParam::DepthExposure((exposure_ms * 1000.0).round() as u32));
             }
             let mut gain = app.scan_config.depth_gain.clamp(1, 10);
             if kit::slider_row(ui, "Gain", &mut gain, 1..=10, 0, "").changed() {
-                app.scan_config.depth_gain = gain;
-                app.camera_from_preset = false;
-                app.scan_config.camera_override = true;
-                if live {
-                    app.set_parameter(DeviceParam::DepthGain(gain));
-                }
+                app.change_camera(DeviceParam::DepthGain(gain));
             }
+            if live && control == CameraControl::NextStart {
+                kit::note_with_tip(
+                    ui,
+                    "Exposure and gain apply when the next scan starts.",
+                    "Over USB the scanner takes no settings while it streams: a change during a scan can stop the scanner.",
+                );
+            }
+        } else if let CameraControl::Preset { why } = &control {
+            kit::row(ui, "Exposure", |ui| kit::value_field(ui, "Preset", true)).on_hover_text(why.as_str());
+            kit::note(ui, why);
         } else {
             kit::row(ui, "Exposure", |ui| kit::value_field(ui, "Automatic", true))
                 .on_hover_text("This scanner sets exposure and gain itself in this mode; values sent to it have no effect.");

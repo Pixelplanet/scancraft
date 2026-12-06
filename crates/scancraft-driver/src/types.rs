@@ -99,6 +99,32 @@ pub struct ScannerCapabilities {
     /// Whether `DeviceParam::DepthExposure` / `DepthGain` actually change the depth images. `false`
     /// for devices that expose automatically (e.g. the POP 4 in Full-field HD).
     pub manual_exposure: bool,
+    /// Light sources whose exposure / gain do not follow `DeviceParam::DepthExposure` /
+    /// `DepthGain` at once (on this link). Every light source not listed is
+    /// [`CameraControl::Live`]; read it with [`ScannerCapabilities::camera_control`].
+    #[serde(default)]
+    pub camera_control: Vec<(crate::modes::LightSource, CameraControl)>,
+}
+
+impl ScannerCapabilities {
+    /// When a change of exposure / gain reaches the depth images in `light`.
+    pub fn camera_control(&self, light: crate::modes::LightSource) -> CameraControl {
+        self.camera_control.iter().find(|(l, _)| *l == light).map_or(CameraControl::Live, |(_, c)| c.clone())
+    }
+}
+
+/// When `DeviceParam::DepthExposure` / `DepthGain` take effect.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CameraControl {
+    /// Sent to the scanner at once, also while it streams.
+    #[default]
+    Live,
+    /// Used when a scan starts (`ScanConfig::camera_override`). A change while the scanner streams
+    /// is not sent (the link takes no settings during a stream); it applies at the next start.
+    NextStart,
+    /// The mode keeps its preset exposure and gain on this link; changes do nothing. `why` says so
+    /// in the user's words.
+    Preset { why: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
