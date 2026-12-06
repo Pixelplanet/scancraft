@@ -75,9 +75,15 @@ fn main() {
         with_colour.estimate(&frame, &empty, &Transform::default());
         geometry_only.estimate(&frame, &empty, &Transform::default());
         let outer = pipeline.process(&frame, &mut tracker);
+        // "Idle+P": placed by the dot pose, but too few line points to start the model
+        // (`TrackingStatus::pose_without_points`).
+        let outer_state = match outer.as_ref() {
+            Some(s) if s.pose_without_points => "Idle+P",
+            s => short(s.map(|s| s.state)),
+        };
         let line = format!(
-            "outer {:5} | dots+colour {:5} | dots only {:5}",
-            short(outer.as_ref().map(|s| s.state)),
+            "outer {:6} | dots+colour {:5} | dots only {:5}",
+            outer_state,
             short(with_colour.last_state),
             short(geometry_only.last_state)
         );
