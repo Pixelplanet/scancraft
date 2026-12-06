@@ -28,6 +28,11 @@ fn main() {
     const STA: &str = "/data/wpa_supplicant.config";
     let args: Vec<String> = std::env::args().skip(1).collect();
     let what = args.first().cloned().unwrap_or_else(|| "show".into());
+    // One client at a time (HANDOFF §3): not while the app or another tool holds the scanner.
+    let _lock = scancraft_driver_revopoint::scanner_lock::ScannerLock::try_acquire("usb_wifi_mode").unwrap_or_else(|holder| {
+        eprintln!("usb_wifi_mode: {holder}");
+        std::process::exit(2);
+    });
     let link = windows::open(None).expect("open the scanner over USB");
     let shell = UsbShell::new(link.xu.clone());
 

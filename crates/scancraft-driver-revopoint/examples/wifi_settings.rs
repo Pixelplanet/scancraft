@@ -21,6 +21,11 @@ async fn main() {
     use scancraft_driver_revopoint::wifi;
 
     let selftest = std::env::args().any(|a| a == "selftest");
+    // One client at a time (HANDOFF §3): not while the app or another tool holds the scanner.
+    let _lock = scancraft_driver_revopoint::scanner_lock::ScannerLock::try_acquire("wifi_settings").unwrap_or_else(|holder| {
+        eprintln!("wifi_settings: {holder}");
+        std::process::exit(2);
+    });
     let link = windows::open(None).expect("open the scanner over USB");
     let ctl = Control::with_transport(UsbControl::new(UsbShell::new(link.xu.clone())), "usb");
 

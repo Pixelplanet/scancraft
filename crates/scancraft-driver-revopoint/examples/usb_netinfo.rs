@@ -37,6 +37,11 @@ fn main() {
     }
     script.push_str("echo '== end'\n");
 
+    // One client at a time (HANDOFF §3): not while the app or another tool holds the scanner.
+    let _lock = scancraft_driver_revopoint::scanner_lock::ScannerLock::try_acquire("usb_netinfo").unwrap_or_else(|holder| {
+        eprintln!("usb_netinfo: {holder}");
+        std::process::exit(2);
+    });
     let link = windows::open(None).expect("open the scanner over USB");
     let shell = UsbShell::new(link.xu.clone());
     shell.command("rm -f /tmp/netinfo.sh /tmp/netinfo.txt").expect("command");
