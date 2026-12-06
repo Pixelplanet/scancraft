@@ -1,7 +1,7 @@
 //! Marker tracking: per frame, detect + triangulate the dots, register them against the pass's
 //! marker map, return a pose hint for the geometric tracker and grow the map.
 
-use crate::constellation::{compose, register, MatchConfig};
+use crate::constellation::{compose, drop_worst_pair, register, rotation_delta, MatchConfig};
 use crate::detect::{detect_markers, DetectorConfig};
 use crate::map::{MarkerMap, SharedMarkerMap};
 use crate::stereo::{match_stereo, offset_from_samples, right_cx_offset_samples, Marker3D, StereoConfig, StereoGeometry};
@@ -24,6 +24,22 @@ pub struct MarkerTrackerConfig {
     pub fixed_min_inliers: usize,
     pub fixed_max_rms_mm: f32,
     pub prior_max_rms_mm: f32,
+    /// A pose outside the guess gate (`matching.guess_gate_mm`, or turned more than
+    /// `reloc_max_turn_deg` from the guess) is a relocalisation. It is `Fixed` only with at least
+    /// `reloc_min_inliers` inliers that are also at least `reloc_min_fraction` of the markers
+    /// seen; else at most `Prior`, and it never grows the map. A `Fixed` pose is fused without a
+    /// geometry check, and a near-symmetric marker layout matched with false markers once gave a
+    /// pose 267 mm / 163 deg off that the tracker then kept (2026-12-05). "Far" is measured from
+    /// the slam tracker's guess and from this tracker's own recent poses on the track (a sparse
+    /// laser frame's prior does not move the slam pose). Markers not yet in the map count in
+    /// the fraction too. The first frame against a finished map (Global Marker phase 2) is not
+    /// far: its pose is wherever the scanner is in the map's frame.
+    #[serde(default = "default_reloc_min_inliers")]
+    pub reloc_min_inliers: usize,
+    #[serde(default = "default_reloc_min_fraction")]
+    pub reloc_min_fraction: f32,
+    #[serde(default = "default_reloc_max_turn_deg")]
+    pub reloc_max_turn_deg: f32,
     /// New markers closer than this to an existing one are treated as the same marker, mm.
     pub merge_mm: f32,
     /// Also grow the map from `Prior` frames whose residual is below this, mm. With only three
@@ -58,6 +74,18 @@ pub struct MarkerTrackerConfig {
     /// with no pose jump (was 1); no effect on two other recordings.
     #[serde(default = "default_raw_max_area_ratio")]
     pub raw_max_area_ratio: f32,
+    /// [`StereoConfig::max_depth_mm`] and [`StereoConfig::max_diameter_mm`] for raw pairs. The
+    /// laser modes measure at 150-600 mm and Revo's stickers measure 5-6 mm (3 mm ones less);
+    /// with the general limits (900 mm, 14 mm) wrong-row matches of dim dots at 320-870 mm and
+    /// 8.5-10 mm entered the map of a live Single Line run and later gave a fixed pose 4.3 mm off
+    /// on a static scene (2026-12-06).
+    #[serde(default = "default_raw_max_depth_mm")]
+    pub raw_max_depth_mm: f32,
+    #[serde(default = "default_raw_max_diameter_mm")]
+    pub raw_max_diameter_mm: f32,
+    /// [`DetectorConfig::smooth_px`] for raw pairs (0 here; 2 in [`MarkerTrackerConfig::single_line`]).
+    #[serde(default)]
+    pub raw_smooth_px: usize,
 }
 
 fn default_raw_line_suppress_px() -> usize {
@@ -80,6 +108,39 @@ fn default_raw_max_area_ratio() -> f32 {
     4.0
 }
 
+fn default_raw_max_depth_mm() -> f32 {
+    600.0
+}
+
+fn default_raw_max_diameter_mm() -> f32 {
+    8.0
+}
+
+fn default_reloc_min_inliers() -> usize {
+    6
+}
+
+fn default_reloc_min_fraction() -> f32 {
+    0.5
+}
+
+fn default_reloc_max_turn_deg() -> f32 {
+    5.0
+}
+
+impl MarkerTrackerConfig {
+    /// Single Line + Marker: the IR fill LED must stay at 38 (the line goes dark above), so the
+    /// markers are dim, and the right camera sees oblique ones at about half the left brightness
+    /// (contrast 10-15 on the line-filled image) as a speckle of beads. Lower contrast limit and
+    /// the blur after line removal; with only one line there are few line beads to join, and the
+    /// stereo diameter check drops what is not marker-sized. On a static Single Line recording:
+    /// fixed poses in 255 of 256 frames, within 0.3 mm / 0.1 deg (was: 2 markers in 3D, no pose).
+    /// Not for Cross Lines: there the same limits let in false markers and wrong poses.
+    pub fn single_line() -> Self {
+        Self { raw_min_contrast: 10.0, raw_smooth_px: 2, fixed_max_rms_mm: 0.3, ..Self::default() }
+    }
+}
+
 fn default_raw_max_bright_ring() -> f32 {
     0.1
 }
@@ -94,6 +155,9 @@ impl Default for MarkerTrackerConfig {
             fixed_min_inliers: 4,
             fixed_max_rms_mm: 0.6,
             prior_max_rms_mm: 2.0,
+            reloc_min_inliers: default_reloc_min_inliers(),
+            reloc_min_fraction: default_reloc_min_fraction(),
+            reloc_max_turn_deg: default_reloc_max_turn_deg(),
             merge_mm: 5.0,
             grow_max_rms_mm: 0.3,
             record_observations: false,
@@ -103,6 +167,9 @@ impl Default for MarkerTrackerConfig {
             raw_max_elongation: default_raw_max_elongation(),
             raw_max_bright_ring: default_raw_max_bright_ring(),
             raw_max_area_ratio: default_raw_max_area_ratio(),
+            raw_max_depth_mm: default_raw_max_depth_mm(),
+            raw_max_diameter_mm: default_raw_max_diameter_mm(),
+            raw_smooth_px: 0,
         }
     }
 }
@@ -197,6 +264,12 @@ pub struct MarkerTracker {
     /// Markers of a frame seen before the map existed, placed once its pose is known.
     pending: Option<Vec<Marker3D>>,
     previous_pose: Option<Transform>,
+    /// This tracker's own last two poses that were on the track (`Fixed`, or `Prior` close to
+    /// the prediction), with the `frames_seen` they belong to. On sparse laser frames a `Prior`
+    /// does not move the slam tracker's pose (`last_pose`), so its guess goes stale; these keep
+    /// a run of good `Prior` frames counting as continuous tracking. A relocalised pose is never
+    /// one of them, so a wrong (flipped) solution cannot become the anchor.
+    track: [Option<(u64, Transform)>; 2],
     observations: SharedObservations,
     last_markers: Vec<Marker3D>,
     last_ir_fingerprint: Option<u64>,
@@ -238,6 +311,7 @@ impl MarkerTracker {
             frames_seen: 0,
             pending: None,
             previous_pose: None,
+            track: [None, None],
             observations: Arc::new(Mutex::new(Vec::new())),
             last_markers: Vec::new(),
             last_ir_fingerprint: None,
@@ -357,6 +431,7 @@ impl MarkerTracker {
             detector.min_contrast = detector.min_contrast.min(self.config.raw_min_contrast);
             detector.max_elongation = detector.max_elongation.max(self.config.raw_max_elongation);
             detector.max_bright_ring = detector.max_bright_ring.max(self.config.raw_max_bright_ring);
+            detector.smooth_px = detector.smooth_px.max(self.config.raw_smooth_px);
         }
         // Left and right in parallel: on the 1280x1024 laser pairs each takes ~10 ms.
         let (raw_left, mut right) = std::thread::scope(|scope| {
@@ -374,7 +449,12 @@ impl MarkerTracker {
             }
         }
         let stereo = match raw_cameras {
-            Some(_) => StereoConfig { max_area_ratio: self.config.stereo.max_area_ratio.max(self.config.raw_max_area_ratio), ..self.config.stereo.clone() },
+            Some(_) => StereoConfig {
+                max_area_ratio: self.config.stereo.max_area_ratio.max(self.config.raw_max_area_ratio),
+                max_depth_mm: self.config.stereo.max_depth_mm.min(self.config.raw_max_depth_mm),
+                max_diameter_mm: self.config.stereo.max_diameter_mm.min(self.config.raw_max_diameter_mm),
+                ..self.config.stereo.clone()
+            },
             None => self.config.stereo.clone(),
         };
         let markers = match_stereo(&left, &right, &geo, &stereo, frame.depth.as_ref());
@@ -428,6 +508,13 @@ impl MarkerTracker {
             if self.mode == MapMode::Fixed {
                 return None;
             }
+            // A map seeded from fewer markers than a fixed pose needs can never give one, and in
+            // the laser modes the slam tracker starts only on a fixed pose: a live Single Line
+            // run stayed Idle for all 297 frames after a start-up frame seeded 3 markers
+            // (2026-12-06). Wait for a frame with enough.
+            if markers.len() < self.config.fixed_min_inliers {
+                return None;
+            }
             if self.frames_seen == 1 {
                 // First frame of the pass: it defines the world frame together with the tracker.
                 let obs: Vec<(u32, Vec3)> =
@@ -444,6 +531,7 @@ impl MarkerTracker {
                 drop(map);
                 self.mark_tracking(&pairs, &ids);
                 self.previous_pose = Some(*last_pose);
+                self.track = [Some((self.frames_seen, *last_pose)), None];
                 return Some(PoseHint { pose: *last_pose, kind: HintKind::Fixed });
             }
             self.pending = Some(markers);
@@ -455,15 +543,37 @@ impl MarkerTracker {
             Some(prev) => compose(&compose(last_pose, &prev.inverse()), last_pose),
             None => *last_pose,
         };
+        // Against a finished map the first frame's pose is wherever the scanner is in the map's
+        // frame, far from any guess; a fixed map never grows, so it keeps the plain rule.
+        let locating = self.previous_pose.is_none() && self.mode == MapMode::Fixed;
         self.previous_pose = Some(*last_pose);
+        // The same prediction from this tracker's own poses on the track, if the last one is
+        // from the frame before.
+        let own = match self.track {
+            [Some((n1, p1)), Some((n2, p2))] if n1 + 1 == self.frames_seen && n2 + 1 == n1 => Some(compose(&compose(&p1, &p2.inverse()), &p1)),
+            [Some((n1, p1)), _] if n1 + 1 == self.frames_seen => Some(p1),
+            _ => None,
+        };
         let positions: Vec<Vec3> = markers.iter().map(|m| m.position).collect();
         let world = map.positions();
         let m = register(&positions, &world, &self.config.matching, Some(&guess))
             .or_else(|| register(&positions, &world, &self.config.matching, Some(last_pose)))?;
+        // One marker off its place spoils a fit that the others agree on: try once without the
+        // worst pair while enough markers stay for a fixed pose.
+        let m = match drop_worst_pair(&positions, &world, &m) {
+            Some(trim) if m.rms_mm > self.config.fixed_max_rms_mm && trim.inliers() >= self.config.fixed_min_inliers && trim.rms_mm <= self.config.fixed_max_rms_mm => trim,
+            _ => m,
+        };
         self.report.inliers = m.inliers();
         self.report.rms_mm = m.rms_mm;
-        self.report.relocalized = m.transform.translation.distance(guess.translation) > self.config.matching.guess_gate_mm;
-        let kind = if m.inliers() >= self.config.fixed_min_inliers && m.rms_mm <= self.config.fixed_max_rms_mm {
+        let off = |g: &Transform| {
+            m.transform.translation.distance(g.translation) > self.config.matching.guess_gate_mm
+                || rotation_delta(&m.transform, g).to_degrees() > self.config.reloc_max_turn_deg
+        };
+        let far = !locating && off(&guess) && own.as_ref().is_none_or(off);
+        self.report.relocalized = far;
+        let strong = m.inliers() >= self.config.reloc_min_inliers && m.inliers() as f32 >= self.config.reloc_min_fraction * markers.len() as f32;
+        let kind = if m.inliers() >= self.config.fixed_min_inliers && m.rms_mm <= self.config.fixed_max_rms_mm && (!far || strong) {
             HintKind::Fixed
         } else if m.inliers() >= 3 && m.rms_mm <= self.config.prior_max_rms_mm {
             HintKind::Prior
@@ -471,9 +581,12 @@ impl MarkerTracker {
             return None;
         };
         self.report.hint = Some(kind);
+        if !far {
+            self.track = [Some((self.frames_seen, m.transform)), self.track[0]];
+        }
         let map_ids: Vec<u32> = map.markers.iter().map(|mm| mm.id).collect();
 
-        if kind == HintKind::Fixed || m.rms_mm <= self.config.grow_max_rms_mm {
+        if kind == HintKind::Fixed || (m.rms_mm <= self.config.grow_max_rms_mm && !far) {
             let ids = map_ids.clone();
             let mut obs = Vec::with_capacity(markers.len());
             let mut matched = vec![false; markers.len()];
@@ -619,6 +732,112 @@ pub(crate) mod tests {
         let mut tracker = MarkerTracker::new(MarkerTrackerConfig { right_cx_offset: Some(OFFSET), ..Default::default() });
         assert!(tracker.estimate(&render(&world, &Transform::default(), 0), &Transform::default()).is_none());
         assert!(tracker.estimate(&SensorFrame::new(1, 0), &Transform::default()).is_none(), "frames without IR");
+    }
+
+    #[test]
+    fn a_far_pose_from_few_markers_is_only_a_prior_and_does_not_grow_the_map() {
+        let world = constellation(8, 20);
+        let cfg = MarkerTrackerConfig { right_cx_offset: Some(OFFSET), ..Default::default() };
+
+        // Fixed map: five markers near the guess give a fixed pose; the same five on the next
+        // frame 20 mm away (a relocalisation) only a prior.
+        let mut map = MarkerMap::new();
+        for p in &world {
+            map.add(*p, 6.0);
+        }
+        let few = &world[..5];
+        let near = pose(0.0, 0.0, 0.0, Vec3::new(2.0, 0.0, 0.0));
+        let far = pose(0.0, 0.0, 0.05, Vec3::new(20.0, 0.0, 0.0));
+        let mut tracker = MarkerTracker::with_fixed_map(cfg.clone(), map.clone());
+        let first = tracker.estimate(&render(few, &near, 0), &Transform::default()).expect("near");
+        assert_eq!(first.kind, HintKind::Fixed);
+        let hint = tracker.estimate(&render(few, &far, 1), &first.pose).expect("far");
+        assert_eq!(hint.kind, HintKind::Prior, "{:?}", tracker.report());
+        assert!(tracker.report().relocalized);
+        assert!(hint.pose.translation.distance(far.translation) < 0.5, "the prior is still the right pose");
+
+        // A turn alone (2 mm, 8.6 deg) is a relocalisation too; with all 20 markers it is fixed.
+        let turned = pose(0.0, 0.0, 0.15, Vec3::new(2.0, 0.0, 0.0));
+        let mut tracker = MarkerTracker::with_fixed_map(cfg.clone(), map.clone());
+        let first = tracker.estimate(&render(few, &near, 0), &Transform::default()).expect("near");
+        let hint = tracker.estimate(&render(few, &turned, 1), &first.pose).expect("turned");
+        assert_eq!((hint.kind, tracker.report().relocalized), (HintKind::Prior, true), "{:?}", tracker.report());
+        let mut tracker = MarkerTracker::with_fixed_map(cfg.clone(), map.clone());
+        let first = tracker.estimate(&render(few, &near, 0), &Transform::default()).expect("near");
+        let hint = tracker.estimate(&render(&world, &turned, 1), &first.pose).expect("turned, all markers");
+        assert_eq!(hint.kind, HintKind::Fixed, "{:?}", tracker.report());
+
+        // Locating against a finished map: the first frame may be anywhere in the map's frame.
+        let mut tracker = MarkerTracker::with_fixed_map(cfg.clone(), map);
+        let hint = tracker.estimate(&render(few, &far, 0), &Transform::default()).expect("located");
+        assert_eq!(hint.kind, HintKind::Fixed, "{:?}", tracker.report());
+
+        // Building map: a far frame that matches five map markers and sees three new ones keeps
+        // the new ones out of the map.
+        let mut tracker = MarkerTracker::new(cfg);
+        let start = tracker.estimate(&render(&world[..12], &Transform::default(), 0), &Transform::default()).expect("start");
+        assert_eq!(start.kind, HintKind::Fixed);
+        let started = tracker.map().lock().unwrap().len();
+        let seen: Vec<Vec3> = world[..5].iter().chain(&world[12..15]).copied().collect();
+        let hint = tracker.estimate(&render(&seen, &far, 1), &start.pose).expect("far frame");
+        assert_eq!(hint.kind, HintKind::Prior, "{:?}", tracker.report());
+        assert_eq!(tracker.map().lock().unwrap().len(), started, "a relocalised prior grew the map");
+    }
+
+    #[test]
+    fn good_priors_keep_tracking_continuous_when_the_slam_pose_goes_stale() {
+        // Laser frames are too sparse for the slam tracker to apply a prior, so `last_pose`
+        // stays where the last fixed pose left it (here: never moves). Five markers, 5 mm per
+        // frame: the tracker's own poses carry the prediction and every frame stays fixed.
+        let world = constellation(8, 20);
+        let mut map = MarkerMap::new();
+        for p in &world {
+            map.add(*p, 6.0);
+        }
+        let mut tracker = MarkerTracker::with_fixed_map(MarkerTrackerConfig { right_cx_offset: Some(OFFSET), ..Default::default() }, map);
+        for i in 0..5u64 {
+            let truth = pose(0.0, 0.0, 0.0, Vec3::new(5.0 * i as f32, 0.0, 0.0));
+            let hint = tracker.estimate(&render(&world[..5], &truth, i), &Transform::default()).expect("hint");
+            assert_eq!(hint.kind, HintKind::Fixed, "frame {i}: {:?}", tracker.report());
+            assert!(hint.pose.translation.distance(truth.translation) < 0.5, "frame {i}");
+        }
+    }
+
+    #[test]
+    fn single_line_config_lowers_the_contrast_and_blurs_raw_pairs_only() {
+        let c = MarkerTrackerConfig::single_line();
+        assert!(c.raw_min_contrast < MarkerTrackerConfig::default().raw_min_contrast);
+        assert_eq!((c.raw_smooth_px, MarkerTrackerConfig::default().raw_smooth_px), (2, 0));
+        assert_eq!(c.detector, MarkerTrackerConfig::default().detector, "lit (rectified) images unchanged");
+    }
+
+    #[test]
+    fn one_marker_off_its_place_is_left_out_of_a_fixed_pose() {
+        // Live Single Line, 2026-12-06: from one frame on, one of six markers measured ~1 mm off
+        // its map place; the fit of all six moved the pose 4 mm on a static scene.
+        let world = constellation(8, 20)[..8].to_vec(); // not all of them triangulate in this rig
+        let mut map = MarkerMap::new();
+        for p in &world {
+            map.add(*p, 6.0);
+        }
+        let cfg = MarkerTrackerConfig { right_cx_offset: Some(OFFSET), ..MarkerTrackerConfig::single_line() };
+        let at = pose(0.0, 0.0, 0.0, Vec3::new(1.0, 0.0, 0.0));
+        let mut tracker = MarkerTracker::with_fixed_map(cfg, map);
+        let first = tracker.estimate(&render(&world, &at, 0), &Transform::default()).expect("first");
+        let seen = tracker.report().inliers;
+        assert!(first.kind == HintKind::Fixed && seen >= 5, "{:?}", tracker.report());
+        let mut moved = world.clone();
+        moved[0] += Vec3::new(1.2, 0.0, 0.0);
+        let hint = tracker.estimate(&render(&moved, &at, 1), &first.pose).expect("second");
+        assert_eq!((hint.kind, tracker.report().inliers), (HintKind::Fixed, seen - 1), "{:?}", tracker.report());
+        assert!(hint.pose.translation.distance(at.translation) < 0.2, "{:?}", hint.pose);
+    }
+
+    #[test]
+    fn raw_pairs_keep_to_the_laser_range_and_sticker_size() {
+        let c = MarkerTrackerConfig::default();
+        assert!(c.raw_max_depth_mm < c.stereo.max_depth_mm && c.raw_max_diameter_mm < c.stereo.max_diameter_mm);
+        assert!(c.raw_max_depth_mm >= 450.0 && c.raw_max_diameter_mm >= 7.0, "the laser range and Revo's 6 mm stickers stay in");
     }
 
     #[test]

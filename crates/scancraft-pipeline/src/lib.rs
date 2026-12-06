@@ -387,8 +387,8 @@ pub fn pipeline_with(config: &ScanConfig, min_mm: f32, max_mm: f32, options: &Pi
         TrackingMode::Feature => None,
         // Marker tracking; Global Marker defaults to phase 1 (build + record), phase 2 is built by
         // the app from a saved map (`scancraft_markers::GlobalMarkerSession::phase2`).
-        TrackingMode::Marker => Some(Box::new(scancraft_markers::MarkerTracker::new(Default::default()))),
-        TrackingMode::GlobalMarker => Some(Box::new(scancraft_markers::GlobalMarkerSession::phase1(Default::default()))),
+        TrackingMode::Marker => Some(Box::new(scancraft_markers::MarkerTracker::new(marker_config(config.light)))),
+        TrackingMode::GlobalMarker => Some(Box::new(scancraft_markers::GlobalMarkerSession::phase1(marker_config(config.light)))),
         TrackingMode::Color => Some(Box::new(color::ColorPoseEstimator::new(min_mm, max_mm))),
     };
     // Color tracking implies colour recording (docs/architecture/scan-sessions.md section 4).
@@ -396,8 +396,26 @@ pub fn pipeline_with(config: &ScanConfig, min_mm: f32, max_mm: f32, options: &Pi
     Ok(PassPipeline { depth, pose, color, exported_rgb_keyframes: 0 })
 }
 
+/// Marker tracker settings for a light source: Single Line lights the markers dimly (see
+/// [`scancraft_markers::MarkerTrackerConfig::single_line`]).
+fn marker_config(light: LightSource) -> scancraft_markers::MarkerTrackerConfig {
+    match light {
+        LightSource::SingleLine => scancraft_markers::MarkerTrackerConfig::single_line(),
+        _ => Default::default(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn single_line_gets_the_dim_marker_settings() {
+        use super::marker_config;
+        assert_eq!(marker_config(LightSource::SingleLine), scancraft_markers::MarkerTrackerConfig::single_line());
+        for light in [LightSource::CrossLines, LightSource::FullFieldHd, LightSource::ParallelLines, LightSource::VcselRapid] {
+            assert_eq!(marker_config(light), scancraft_markers::MarkerTrackerConfig::default(), "{light:?}");
+        }
+    }
+
     use super::*;
     use scancraft_core::PinholeIntrinsics;
 

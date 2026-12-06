@@ -79,7 +79,9 @@ fn main() {
         raw_max_bright_ring: 0.0,
         ..MarkerTrackerConfig::default()
     });
-    let mut suppressed = MarkerTracker::new(MarkerTrackerConfig::default());
+    // The app's settings for this light source (`scancraft_pipeline` `marker_config`).
+    let app_config = if light == LightSource::SingleLine { MarkerTrackerConfig::single_line() } else { MarkerTrackerConfig::default() };
+    let mut suppressed = MarkerTracker::new(app_config);
     let (mut sum_plain, mut sum_suppressed) = (Sum::default(), Sum::default());
     let mut states = std::collections::BTreeMap::<&str, usize>::new();
     let mut n = 0usize;
@@ -97,7 +99,8 @@ fn main() {
             None => "-",
         };
         *states.entry(state).or_default() += 1;
-        println!("frame {n:4}: {a} | {b} | {state}");
+        let t = tracker.current_pose.translation;
+        println!("frame {n:4}: {a} | {b} | {state} ({:.2}, {:.2}, {:.2})", t.x, t.y, t.z);
         n < limit
     })
     .expect("replay");
@@ -113,4 +116,8 @@ fn main() {
         );
     }
     println!("app pipeline: {states:?}, keyframes {}", tracker.keyframes().len());
+    for k in tracker.keyframes() {
+        let t = k.pose.translation;
+        println!("  keyframe {}: at ({:.2}, {:.2}, {:.2}) mm, turned {:.2} deg{}", k.id, t.x, t.y, t.z, k.pose.rotation.angle_between(glam::Quat::IDENTITY).to_degrees(), if k.discarded { ", discarded" } else { "" });
+    }
 }

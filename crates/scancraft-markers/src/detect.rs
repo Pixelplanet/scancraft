@@ -44,6 +44,13 @@ pub struct DetectorConfig {
     /// the region becomes the line and the marker is rejected.
     #[serde(default)]
     pub suppress_lines_px: usize,
+    /// Box blur of this half size after the line removal, 0 = none. Retro-reflective markers lit
+    /// weakly (POP 4 Single Line, IR fill LED at 38) are a speckle of glass beads: a threshold at
+    /// half the brightest bead cuts them into ragged pieces; blurred they are solid ellipses. It
+    /// also joins the beads of a broken laser line into small blobs, so it is used only where the
+    /// markers need it (`MarkerTrackerConfig::single_line`).
+    #[serde(default)]
+    pub smooth_px: usize,
 }
 
 impl Default for DetectorConfig {
@@ -60,6 +67,7 @@ impl Default for DetectorConfig {
             ring_px: 3,
             max_bright_ring: 0.04,
             suppress_lines_px: 0,
+            smooth_px: 0,
         }
     }
 }
@@ -306,11 +314,21 @@ pub fn detect_markers(image: &RgbImage, config: &DetectorConfig) -> Vec<Marker2D
         return Vec::new();
     }
     let (w, h) = (image.width as usize, image.height as usize);
+    // The blur comes after the line removal: blurred, a laser line is too wide for the opening.
+    let smooth = |img: &[u8]| box_blur(img, w, h, config.smooth_px);
     if config.suppress_lines_px == 0 {
         let img = &image.data[..w * h];
+        if config.smooth_px > 0 {
+            let img = smooth(img);
+            return detect_in(&img, &box_mean(&img, w, h, config.background_radius), w, h, config);
+        }
         return detect_in(img, &box_mean(img, w, h, config.background_radius), w, h, config);
     }
-    let removal = remove_thin_lines(&image.data[..w * h], w, h, config.suppress_lines_px);
+    let mut removal = remove_thin_lines(&image.data[..w * h], w, h, config.suppress_lines_px);
+    if config.smooth_px > 0 {
+        removal.cleaned = smooth(&removal.cleaned);
+        removal.filled = smooth(&removal.filled);
+    }
     // One local mean for both passes: the two images differ only by beads and small markers,
     // which hardly move a mean over a (2 * background_radius + 1)² window.
     let mean = box_mean(&removal.cleaned, w, h, config.background_radius);
@@ -588,6 +606,55 @@ fn measure(img: &[u8], w: usize, h: usize, bbox: (usize, usize, usize, usize), c
 }
 
 /// Mean over a (2r+1)^2 window, clamped at the borders, via an integral image.
+/// Box blur of half size `r` (window clipped at the borders), rounded: [`box_mean`] as `u8`,
+/// with running row and column sums instead of an integral image (about 4x less memory traffic
+/// on the 1280x1024 raw pairs, where it runs twice per image).
+fn box_blur(img: &[u8], w: usize, h: usize, r: usize) -> Vec<u8> {
+    let span = |i: usize, n: usize| ((i + r).min(n - 1) - i.saturating_sub(r) + 1) as u32;
+    // Horizontal sums per row.
+    let mut rows = vec![0u32; w * h];
+    for y in 0..h {
+        let (src, dst) = (&img[y * w..(y + 1) * w], &mut rows[y * w..(y + 1) * w]);
+        let mut sum: u32 = src[..(r + 1).min(w)].iter().map(|&v| v as u32).sum();
+        for x in 0..w {
+            dst[x] = sum;
+            if x + r + 1 < w {
+                sum += src[x + r + 1] as u32;
+            }
+            if x >= r {
+                sum -= src[x - r] as u32;
+            }
+        }
+    }
+    // Vertical running sums of the row sums.
+    let mut out = vec![0u8; w * h];
+    let mut cols = vec![0u32; w];
+    for y in 0..(r + 1).min(h) {
+        for (c, v) in cols.iter_mut().zip(&rows[y * w..(y + 1) * w]) {
+            *c += v;
+        }
+    }
+    let wx: Vec<u32> = (0..w).map(|x| span(x, w)).collect();
+    for y in 0..h {
+        let n = span(y, h);
+        for x in 0..w {
+            let count = wx[x] * n;
+            out[y * w + x] = ((cols[x] + count / 2) / count) as u8;
+        }
+        if y + r + 1 < h {
+            for (c, v) in cols.iter_mut().zip(&rows[(y + r + 1) * w..(y + r + 2) * w]) {
+                *c += v;
+            }
+        }
+        if y >= r {
+            for (c, v) in cols.iter_mut().zip(&rows[(y - r) * w..(y - r + 1) * w]) {
+                *c -= v;
+            }
+        }
+    }
+    out
+}
+
 fn box_mean(img: &[u8], w: usize, h: usize, r: usize) -> Vec<f32> {
     let mut integral = vec![0u32; (w + 1) * (h + 1)];
     for y in 0..h {
@@ -746,6 +813,50 @@ pub(crate) mod tests {
                 out
             };
             assert_eq!(grey_opening(&img, w, h, r), plain(&plain(&img, true), false), "{w}x{h} r {r}");
+        }
+    }
+
+    #[test]
+    fn box_blur_matches_the_rounded_box_mean() {
+        let (w, h) = (37usize, 23usize);
+        let img: Vec<u8> = (0..w * h).map(|i| ((i * 7919) % 251) as u8).collect();
+        for r in [1, 2, 3] {
+            let mean = box_mean(&img, w, h, r);
+            let blur = box_blur(&img, w, h, r);
+            for (b, m) in blur.iter().zip(&mean) {
+                assert!((*b as f32 - m).abs() <= 0.5 + 1e-3, "r {r}: {b} vs {m}");
+            }
+        }
+    }
+
+    #[test]
+    fn speckled_dim_markers_need_the_blur() {
+        // POP 4 Single Line, fill LED 38: oblique markers (40 x 14 px) are a speckle of beads at
+        // 16-61 on a background of 16; the single laser line runs between them. (A dim marker the
+        // line crosses is not found: the opening flattens its beads, and on the line-filled image
+        // it touches the filled line, which the remains of a marker joined to a line also do.)
+        let (w, h) = (480u32, 160u32);
+        let mut mask = blank(w, h, 0);
+        let centres = [(60.3f32, 80.4f32), (180.6, 70.2), (300.2, 90.7), (410.8, 75.5)];
+        for &(x, y) in &centres {
+            draw_ellipse(&mut mask, x, y, 20.0, 7.0, 0.1, 255.0);
+        }
+        let mut img = blank(w, h, 16);
+        let mut seed = 12345u32;
+        for (v, m) in img.data.iter_mut().zip(&mask.data) {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let bead = ((seed >> 24) % 46) as f32;
+            *v = (16.0 + *m as f32 / 255.0 * bead).round() as u8;
+        }
+        draw_line(&mut img, 240.0, 80.0, 0.02, 3);
+        let raw = raw_pair_limits();
+        let plain = detect_markers(&img, &raw);
+        assert!(plain.len() < centres.len(), "found without the blur: {plain:?}");
+        let found = detect_markers(&img, &DetectorConfig { smooth_px: 2, ..raw });
+        assert_eq!(found.len(), centres.len(), "{found:?}");
+        for &(x, y) in &centres {
+            let m = nearest(&found, x, y).unwrap();
+            assert!((m.x - x).hypot(m.y - y) < 0.5, "centre {m:?} vs ({x}, {y})");
         }
     }
 

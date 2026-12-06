@@ -189,6 +189,24 @@ fn refine(source: &[Vec3], target: &[Vec3], start: &Transform, gate: f32, cfg: &
     Some(RigidMatch { transform: tf, pairs, rms_mm: rms })
 }
 
+/// `m` without its pair of the largest residual, re-solved on the rest (`None` below 3 pairs).
+/// One marker measured off its map place (a dot half under a laser line, a wrong stereo row)
+/// pulls a fit of 5-6 markers by millimetres; without it the others agree to a few hundredths.
+pub fn drop_worst_pair(source: &[Vec3], target: &[Vec3], m: &RigidMatch) -> Option<RigidMatch> {
+    let residual = |&(s, t): &(usize, usize)| m.transform.transform_point3(source[s]).distance_squared(target[t]);
+    let worst = (0..m.pairs.len()).max_by(|&a, &b| residual(&m.pairs[a]).total_cmp(&residual(&m.pairs[b])))?;
+    let pairs: Vec<(usize, usize)> = m.pairs.iter().enumerate().filter(|&(i, _)| i != worst).map(|(_, p)| *p).collect();
+    if pairs.len() < 3 {
+        return None;
+    }
+    let src: Vec<Vec3> = pairs.iter().map(|&(s, _)| source[s]).collect();
+    let tgt: Vec<Vec3> = pairs.iter().map(|&(_, t)| target[t]).collect();
+    let (q, t) = kabsch_align(&src, &tgt)?;
+    let tf = Transform::from_rotation_translation(q, t);
+    let rms = (pairs.iter().map(|&(s, t)| tf.transform_point3(source[s]).distance_squared(target[t])).sum::<f32>() / pairs.len() as f32).sqrt();
+    Some(RigidMatch { transform: tf, pairs, rms_mm: rms })
+}
+
 /// Mutual nearest neighbours within `tol` after transforming the source.
 fn associate(source: &[Vec3], target: &[Vec3], tf: &Transform, tol: f32) -> Vec<(usize, usize)> {
     let moved: Vec<Vec3> = source.iter().map(|p| tf.transform_point3(*p)).collect();
@@ -222,9 +240,10 @@ fn score(source: &[Vec3], target: &[Vec3], tf: &Transform, tol: f32) -> (usize, 
     (count, sq)
 }
 
-/// Rotation angle between two transforms, radians.
+/// Rotation angle between two transforms, radians, in [0, pi]: the same for `q` and `-q` (a
+/// quaternion from a rotation matrix can come out with either sign).
 pub fn rotation_delta(a: &Transform, b: &Transform) -> f32 {
-    (a.rotation * b.rotation.inverse()).normalize().to_axis_angle().1.abs().min(std::f32::consts::TAU)
+    2.0 * (a.rotation * b.rotation.inverse()).normalize().w.abs().min(1.0).acos()
 }
 
 /// `a ∘ b` (apply b, then a).
@@ -294,5 +313,34 @@ pub(crate) mod tests {
         let other = constellation(99, 8);
         let m = register(&other, &world, &MatchConfig::default(), None);
         assert!(m.as_ref().is_none_or(|m| m.inliers() <= 3), "{m:?}");
+    }
+
+    #[test]
+    fn dropping_the_worst_pair_frees_the_fit_from_one_marker_off_its_place() {
+        let world = constellation(5, 6);
+        let truth = pose(0.02, -0.01, 0.03, Vec3::new(4.0, -2.0, 1.0));
+        let mut seen: Vec<Vec3> = world.iter().map(|p| truth.inverse().transform_point3(*p)).collect();
+        seen[2] += Vec3::new(1.2, 0.0, 0.4);
+        let m = register(&seen, &world, &MatchConfig::default(), Some(&truth)).expect("match");
+        assert_eq!(m.inliers(), 6);
+        assert!(m.rms_mm > 0.3, "{}", m.rms_mm);
+        let trim = drop_worst_pair(&seen, &world, &m).expect("trimmed");
+        assert_eq!(trim.inliers(), 5);
+        assert!(trim.pairs.iter().all(|&(s, _)| s != 2), "{:?}", trim.pairs);
+        assert!(trim.rms_mm < 1e-3 && trim.transform.translation.distance(truth.translation) < 1e-3, "{trim:?}");
+        let three = RigidMatch { pairs: m.pairs[..3].to_vec(), ..m };
+        assert!(drop_worst_pair(&seen, &world, &three).is_none(), "never below three pairs");
+    }
+
+    #[test]
+    fn rotation_delta_ignores_the_quaternion_sign() {
+        let a = pose(0.0, 0.0, 0.01, Vec3::ZERO);
+        let mut b = Transform::default();
+        b.rotation = -a.rotation;
+        assert!(rotation_delta(&a, &b) < 1e-3, "{}", rotation_delta(&a, &b));
+        let c = pose(0.0, 0.0, 0.3, Vec3::ZERO);
+        let mut d = c;
+        d.rotation = -c.rotation;
+        assert!((rotation_delta(&a, &d) - 0.29).abs() < 1e-3);
     }
 }

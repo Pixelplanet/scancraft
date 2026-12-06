@@ -1016,13 +1016,14 @@ steps `4fa5cfa`.
   `2026-12-04-usb-modes.md` §6-8):** Cross Lines + Marker tracks on a static scene (fill LED 120,
   markers found between the lines). Single Line: the line shows only at fill LED 38 (now fixed
   for Single Line), its plane is checked against the scanner and calibrated again when wrong;
-  live geometry in 270 of 300 frames. **Open: Single Line + Marker does not track** — at fill 38
-  the right camera sees oblique markers too dim for `raw_min_contrast` 15 (2 markers in 3D per
-  frame). A lower contrast for Single Line works on the static recording but gave a 267 mm /
-  163 deg wrong fixed pose on a Cross recording, so it needs (1) a guard on fixed marker poses
-  (against the previous pose / more inliers), (2) a moving Single Line + Marker recording to test
-  on. Also open: the laser-mode tracker keeps "Tracking" without a pose update when no fixed pose
-  comes (sparse path), and its start depends on the first marker frame having 3 markers.
+  live geometry in 270 of 300 frames. **Single Line + Marker tracks on a static scene since
+  2026-12-06** (§8a there): a guard on far marker poses (fixed only with >= 6 inliers and half
+  the markers seen, never grows the map), Single Line marker settings (contrast 10, 2 px blur,
+  fit limit 0.3 mm), the map starts only from a frame with 4 markers in 3D, raw-pair stereo
+  limits 600 mm / 8 mm, one worst marker dropped from a fit over the limit. Live recording: 674
+  fixed poses, 1 keyframe, max 1.1 mm off. **Open:** a moving Single Line + Marker scan, a slow
+  map drift with 5-6 markers (`default120`: up to 2.6 mm, existing), and the laser-mode tracker
+  keeps "Tracking" without a pose update when no fixed pose comes (sparse path).
 
 ### 4.4 AI agent tool catalogue (MCP) (2026-12-02) — design, not built
 
