@@ -21,6 +21,8 @@ pub struct LinesWithDots {
     /// Blue (laser) calibration: raw camera models for the line planes.
     line_rig: Arc<StereoRig>,
     calibration: Arc<DeviceCalibration>,
+    /// Red (dots) -> blue (lines) frame, see [`DeviceCalibration::red_to_blue`].
+    red_to_blue: Option<scancraft_core::Transform>,
 }
 
 impl LinesWithDots {
@@ -33,7 +35,11 @@ impl LinesWithDots {
         if calibration.red_rectify_maps(WIDTH / 2, HEIGHT / 2).is_none() {
             return Err(DriverError::Protocol("the scanner's calibration has no raw camera models (needed to rectify the dot images)".into()));
         }
-        Ok(Self { preset, line_rig, calibration })
+        let red_to_blue = calibration.red_to_blue();
+        if red_to_blue.is_none() {
+            log::warn!("Cross Lines + Color: no red-to-blue camera transform (raw camera models missing); the lines take the dot pose as is");
+        }
+        Ok(Self { preset, line_rig, calibration, red_to_blue })
     }
 }
 
@@ -83,6 +89,7 @@ impl ModeStream for LinesWithDots {
             rectified: true,
             rig: Some(self.calibration.red_rig(WIDTH / 2, HEIGHT / 2)),
         });
+        frame.dots_to_ir = self.red_to_blue;
         frame.imu = decoded.imu;
         Some(frame)
     }

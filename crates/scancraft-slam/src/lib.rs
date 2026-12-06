@@ -365,6 +365,10 @@ pub struct Tracker {
     /// Set while a frame is registered only to follow the pose (`register_track_only`): nothing
     /// is stored as a keyframe, fused or used to start the model.
     track_only: bool,
+    /// Set while a frame of a pose-led depth source is registered (`register_pose_led`): a frame
+    /// too sparse to align that has no fixed pose is counted as a frame without a pose instead of
+    /// leaving the state as it was.
+    pose_led: bool,
 }
 
 impl Default for Tracker {
@@ -396,6 +400,7 @@ impl Tracker {
             seed: None,
             seed_state: SeedState::None,
             track_only: false,
+            pose_led: false,
         }
     }
 
@@ -657,10 +662,30 @@ impl Tracker {
         status
     }
 
-    /// Counts a frame as lost without trying to align it: for frames whose pose source (dot
-    /// pattern, markers) could not place them and whose own geometry is too sparse to be aligned
-    /// safely. Nothing is fused.
+    /// Registration for depth sources whose frames are usually too sparse to align on their own
+    /// (laser lines): as [`register_with`](Self::register_with) (`fuse`) or
+    /// [`register_track_only`](Self::register_track_only), but a frame that is too sparse to align
+    /// and has no fixed pose is a frame without a pose ([`skip_frame_as_lost`](Self::skip_frame_as_lost):
+    /// `Idle` before the model exists, `Lost` after). Without this the state stayed as it was, so
+    /// the app kept saying "Tracking" while no pose came (STATUS B2). An empty `frame` is fine:
+    /// a fixed pose is then followed without fusing anything.
+    pub fn register_pose_led(&mut self, frame: &PointCloud, depth: Option<&DepthMap>, hint: Option<PoseHint>, fuse: bool) -> TrackingStatus {
+        self.pose_led = true;
+        let status = if fuse { self.register_with(frame, depth, hint) } else { self.register_track_only(frame, depth, hint) };
+        self.pose_led = false;
+        status
+    }
+
+    /// Counts a frame as having no pose without trying to align it: for frames whose pose source
+    /// (dot pattern, markers) could not place them and whose own geometry is too sparse to be
+    /// aligned safely. Nothing is fused. Before the model exists nothing was tracked yet, so the
+    /// state stays `Idle` (waiting for a first pose) and no lost frame is counted; after that the
+    /// frame is lost.
     pub fn skip_frame_as_lost(&mut self) -> TrackingStatus {
+        if self.registration_model.is_empty() {
+            self.state = TrackingState::Idle;
+            return self.status(0, 0.0, 0.0, None, false);
+        }
         self.lost_frames += 1;
         self.state = TrackingState::Lost;
         self.velocity = Transform::default();
@@ -700,6 +725,9 @@ impl Tracker {
             // Fewer points still: the pose is known, so follow it, but keep nothing.
             if fixed && !self.registration_model.is_empty() && !matches!(self.seed_state, SeedState::Pending { .. }) {
                 return self.apply_fixed_pose(&oriented, &source, depth, false);
+            }
+            if self.pose_led && !fixed {
+                return self.skip_frame_as_lost();
             }
             return self.status(0, 0.0, 0.0, None, false);
         }
@@ -1269,6 +1297,34 @@ mod tests {
         t.skip_frame_as_lost();
         assert_eq!(t.register_with(&cloud, None, fixed(Transform::default())).state, TrackingState::Tracking);
         assert_eq!(t.keyframes().len(), 1);
+    }
+
+    /// STATUS B2: a pose-led (laser) frame without a fixed pose reported the previous state, so
+    /// the app said "Tracking" while no pose came. It is `Idle` before the model exists (no lost
+    /// frame counted) and `Lost` after; an empty frame follows a fixed pose without fusing.
+    #[test]
+    fn pose_led_frames_without_a_fixed_pose_say_so() {
+        let cloud = sparse_cross(Vec3::ZERO);
+        let mut t = Tracker::new();
+        assert_eq!(t.register_pose_led(&cloud, None, None, true).state, TrackingState::Idle);
+        assert_eq!(t.skip_frame_as_lost().state, TrackingState::Idle, "nothing tracked yet: waiting, not lost");
+        assert_eq!(t.lost_frames, 0);
+        assert_eq!(t.register_pose_led(&cloud, None, fixed(Transform::default()), true).state, TrackingState::Tracking);
+
+        // No pose (or only a prior, which a frame this sparse cannot use): lost, pose kept.
+        let s = t.register_pose_led(&cloud, None, None, true);
+        assert_eq!((s.state, s.current_pose), (TrackingState::Lost, Transform::default()));
+        let prior = Some(PoseHint { pose: Transform::from_translation(Vec3::new(3.0, 0.0, 0.0)), kind: HintKind::Prior });
+        assert_eq!(t.register_pose_led(&cloud, None, prior, true).state, TrackingState::Lost);
+        // The plain entry point keeps its old behaviour for other callers.
+        assert_eq!(t.register_with(&cloud, None, None).state, TrackingState::Lost);
+
+        // An empty frame with a fixed pose: followed, nothing kept.
+        let moved = Transform::from_translation(Vec3::new(4.0, 0.0, 0.0));
+        let s = t.register_pose_led(&PointCloud::new(), None, fixed(moved), true);
+        assert_eq!(s.state, TrackingState::Tracking);
+        assert_eq!(s.current_pose, moved);
+        assert_eq!((s.keyframe, t.keyframes().len()), (None, 1));
     }
 
     #[test]

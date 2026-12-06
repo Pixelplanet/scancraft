@@ -46,6 +46,16 @@ pub trait DepthSource: Send {
     fn laser_planes(&self) -> Option<(&scancraft_laser::PlanesOrigin, Option<&scancraft_laser::planes::LaserPlaneSet>)> {
         None
     }
+    /// True if the frames are usually too sparse to align on their own (laser lines): the pose
+    /// comes from the pose estimator. A frame without geometry (the line on a dark patch, no
+    /// plane, plane calibration running) still goes to the estimator, which counts frames (the
+    /// marker tracker's gates and constant-velocity confirmation) or keeps its own model going
+    /// (the dot tracker), and the tracker follows a fixed pose without fusing anything. A frame
+    /// too sparse to align without a fixed pose is reported as having no pose
+    /// (`Tracker::register_pose_led`).
+    fn pose_led(&self) -> bool {
+        false
+    }
 }
 
 /// How a laser-line pipeline gets its planes.
@@ -216,6 +226,10 @@ impl DepthSource for LaserLines {
     fn laser_planes(&self) -> Option<(&scancraft_laser::PlanesOrigin, Option<&scancraft_laser::planes::LaserPlaneSet>)> {
         Some((self.0.origin(), self.0.start_planes()))
     }
+
+    fn pose_led(&self) -> bool {
+        true
+    }
 }
 
 /// Depth from host stereo matching of the IR pair (VCSEL Rapid; reusable for Hybrid HD).
@@ -269,10 +283,18 @@ impl PassPipeline {
         if self.pose.as_ref().is_some_and(|p| p.repeats_previous(frame)) {
             return None;
         }
-        let geometry = self.depth.process(frame)?;
+        let pose_led = self.depth.pose_led();
+        let geometry = match self.depth.process(frame) {
+            Some(g) => g,
+            // No points, but the estimator must still see the frame (`DepthSource::pose_led`).
+            None if pose_led && self.pose.is_some() => FrameGeometry::default(),
+            None => return None,
+        };
         let hint = self.pose.as_mut().and_then(|p| p.estimate(frame, &geometry, &tracker.current_pose));
         let status = if hint.is_none() && self.pose.as_ref().is_some_and(|p| p.pose_required()) {
             tracker.skip_frame_as_lost()
+        } else if pose_led {
+            tracker.register_pose_led(&geometry.cloud, geometry.depth.as_ref(), hint, fuse)
         } else if fuse {
             tracker.register_with(&geometry.cloud, geometry.depth.as_ref(), hint)
         } else {
@@ -282,7 +304,10 @@ impl PassPipeline {
             p.observe(frame, &status);
         }
         if let Some(c) = self.color.as_mut().filter(|_| fuse && matches!(status.state, TrackingState::Tracking | TrackingState::Slow)) {
-            c.observe(frame, &status.current_pose);
+            // The colour camera is calibrated against the dot pair's frame, the pose is the `ir`
+            // frame's (`SensorFrame::dots_to_ir`).
+            let pose = frame.dots_to_ir.map_or(status.current_pose, |t| compose(&status.current_pose, &t));
+            c.observe(frame, &pose);
         }
         Some(status)
     }
@@ -326,6 +351,11 @@ impl PassPipeline {
         self.exported_rgb_keyframes = kfs.len();
         out
     }
+}
+
+/// `a * b` for rigid transforms (scale ignored): apply `b` first, then `a`.
+pub(crate) fn compose(a: &Transform, b: &Transform) -> Transform {
+    Transform::from_rotation_translation((a.rotation * b.rotation).normalize(), a.rotation * b.translation + a.translation)
 }
 
 /// Settings of a pass pipeline that are not part of [`ScanConfig`].
