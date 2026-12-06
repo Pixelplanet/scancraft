@@ -102,8 +102,21 @@ pub fn align_global(source: &PassCloud, target: &PassCloud, config: &GlobalConfi
     if coarse_quality.inliers == 0 {
         return Err(AlignError::NotFound);
     }
-    Ok(refine_fine(source, target, coarse, config.fine_voxel_mm.min(voxel)))
+    // Starts that score about the same on the feature grid can end in different fine optima, so
+    // every start close to the best one goes through the fine stage and the best fine result wins.
+    // (S3 onto S1 of the Revo shell, coarsest grid: starts scoring 0.117 and 0.115 ended 1.9 mm and
+    // 0.6 mm from the marker fit, fine scores 0.65 and 0.70; refining only the first lost the second.)
+    let fine_mm = config.fine_voxel_mm.min(voxel);
+    let floor = FINE_START_SHARE * coarse_quality.score();
+    let starts: Vec<Transform> = ranked.iter().take(MAX_FINE_STARTS).filter(|(_, q)| q.inliers > 0 && q.score() >= floor).map(|(t, _)| *t).collect();
+    let refined: Vec<Alignment> = starts.par_iter().map(|t| refine_fine(source, target, *t, fine_mm)).collect();
+    Ok(refined.into_iter().reduce(|best, a| if a.quality.score() > best.quality.score() { a } else { best }).unwrap_or_else(|| refine_fine(source, target, coarse, fine_mm)))
 }
+
+/// Coarse results scoring at least this share of the best one are refined too ([`align_global`]).
+const FINE_START_SHARE: f32 = 0.5;
+/// At most this many coarse results are refined ([`align_global`]).
+const MAX_FINE_STARTS: usize = 3;
 
 /// Fine point-to-plane ICP from `guess` (target <- source) and the final score.
 pub fn refine_fine(source: &PassCloud, target: &PassCloud, guess: Transform, fine_mm: f32) -> Alignment {

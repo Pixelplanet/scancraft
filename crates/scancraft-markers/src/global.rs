@@ -10,7 +10,7 @@ use crate::map::{MarkerMap, SharedMarkerMap};
 use crate::tracker::{FrameObservation, MarkerTracker, MarkerTrackerConfig, SharedObservations};
 use glam::Vec3;
 use scancraft_core::Transform;
-use scancraft_slam::kabsch::kabsch_align_exact as kabsch_align;
+use scancraft_slam::kabsch::kabsch_align;
 use std::collections::HashMap;
 use std::path::Path;
 

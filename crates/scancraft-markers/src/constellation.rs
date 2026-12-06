@@ -4,7 +4,7 @@
 
 use glam::Vec3;
 use scancraft_core::Transform;
-use scancraft_slam::kabsch::kabsch_align_exact as kabsch_align;
+use scancraft_slam::kabsch::kabsch_align;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

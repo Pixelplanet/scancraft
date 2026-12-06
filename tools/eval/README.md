@@ -40,7 +40,7 @@ only the synth examples and, with `--real`, the app test binary):
    align crate's built-in rim pair (the seeded reverse-ICP confirmation), whatever the filter;
 5. with `--real`: the app's `make_solid_of_the_revo_scans_end_to_end` on `revo-shell-v1`;
 6. with `--real-align`: the four `real_data` tests (`crates/scancraft-align/tests/real_data.rs`)
-   and the trimmed-rim `real_data_trim` test (case 3c, the S3 <-> S1 reverse-ICP edge).
+   and the trimmed-rim `real_data_trim` test (case 3c, the S3 <-> S1 edge; since 2026-12-06 confirmed by both unseeded directions).
 
 A scene folder made before the catalogue grew is topped up first: `synth_scenes --list` names
 every scene and each one missing from `$SCANCRAFT_SYNTH_DATA` is generated, so a stale folder

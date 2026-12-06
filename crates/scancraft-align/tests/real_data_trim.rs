@@ -8,12 +8,16 @@
 //! Align All reject S3 <-> S1 as "the two directions disagree" and leave S1 unplaced: the
 //! unseeded feature search from S1 lands 4 deg / 14 mm away, while S3 -> S1 finds the exact pose.
 //! With the seeded reverse ICP the edge is accepted (`Consistency::ReverseIcp`) and S1 is placed.
+//! Since 2026-12-06 (exact Kabsch for the 3-point RANSAC hypotheses, every coarse start close to
+//! the best one refined) the unseeded search from S1 finds the pose too (1.00 deg / 3.14 mm from
+//! S3 -> S1's), so the edge is `Consistency::BothDirections` and the seeded check is not needed
+//! here; the synthetic rim pair of `synth_align_consistency` still takes that path.
 //!
 //! Scans are taken in the app's failing order S2, S3, S1 with S2 as the reference. Pass criteria:
 //!
 //! - every scan placed (S1 too);
-//! - the S3 -> S1 edge is `Consistency::ReverseIcp` and consistent (the unseeded directions
-//!   disagree, so only the seeded check can decide it);
+//! - the S3 -> S1 edge is in the tree and consistent, by `Consistency::ReverseIcp` or
+//!   `Consistency::BothDirections`;
 //! - S1's pose within 1.5 deg of the built-in verified transform and within 5 mm of it (RMS over
 //!   the trimmed points), and S1 <-> S3 within 0.5 deg / 1.2 mm of the fit of Revo's shared
 //!   markers (the limit of `real_data.rs`);
@@ -196,10 +200,12 @@ fn the_trimmed_rim_is_confirmed_by_the_seeded_reverse_icp() {
     // Every scan placed; S1 in particular (before the fix it stayed unplaced).
     assert!(outcome.poses.iter().all(|p| p.is_some()), "unplaced: {:?}", (0..3).filter(|&k| outcome.poses[k].is_none()).map(|k| &ordered[k].name).collect::<Vec<_>>());
 
-    // The edge that only the seeded reverse ICP can confirm.
+    // The edge the unseeded search used to leave unconfirmed: since 2026-12-06 (exact Kabsch for
+    // the 3-point hypotheses, several fine starts per run) both unseeded directions find it
+    // (measured 1.00 deg / 3.14 mm apart); either way it must be confirmed and placed.
     let edge = outcome.graph.edge(1, 2).expect("S3 <-> S1 measured");
     assert_eq!(edge.state, EdgeState::Tree, "S3 <-> S1: {:?} / {:?}", edge.state, edge.verdict);
-    assert_eq!(edge.consistency, Consistency::ReverseIcp, "S3 <-> S1 consistency {:?}, agreement {:?}", edge.consistency, edge.agreement);
+    assert!(matches!(edge.consistency, Consistency::ReverseIcp | Consistency::BothDirections), "S3 <-> S1 consistency {:?}, agreement {:?}", edge.consistency, edge.agreement);
     assert!(edge.consistent);
 
     // S1's pose against the verified transform.

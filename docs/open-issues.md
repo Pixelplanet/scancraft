@@ -1026,16 +1026,29 @@ steps `4fa5cfa`.
   fixed poses, 1 keyframe, max 1.1 mm off. **Open:** a moving Single Line + Marker scan, a slow
   map drift with 5-6 markers (`default120`: up to 2.6 mm, existing), and the laser-mode tracker
   keeps "Tracking" without a pose update when no fixed pose comes (sparse path).
-- **`kabsch_align` is wrong for coplanar points (found 2026-12-06, branch `agent/usb-laser`).**
-  `scancraft_slam::kabsch::svd_3x3` takes the column of the smallest singular value as it is (a
-  fallback axis or float noise, not orthogonal to the other two) and fixes handedness on column 2
-  although the Jacobi SVD does not sort: three exact point pairs came out up to 75 mm / ~80 deg
-  off. `kabsch_align_exact` / `svd_3x3_orthonormal` fix it; the marker tracker
-  (`scancraft-markers`) uses them. **Open:** `scancraft-align` (`global.rs` 3-point hypotheses,
-  `markers.rs`) and `scancraft-slam` ICP still call the old one. With the fix in place for all
-  callers, `real_data` `merges_the_revo_part_onto_the_outside_scan` placed S1->S3 0.31 deg /
-  1.58 mm from the marker fit (limit 1.2 mm; 3 of 4 real-data tests and `real_data_trim` passed),
-  so the switch needs its own measurement round on the real and synthetic sets.
+- **`kabsch_align` was wrong for coplanar points (found 2026-12-06, branch `agent/usb-laser`;
+  done 2026-12-06, branch `agent/kabsch-exact`).** The old `svd_3x3` took the column of the
+  smallest singular value as it came (a fallback axis or float noise, not orthogonal to the other
+  two) and fixed handedness on column 2 although the Jacobi SVD does not sort: three exact point
+  pairs came out up to 75 mm / ~80 deg off. The exact solver is now the only one
+  (`kabsch_align` / `svd_3x3`, old path deleted) and every caller uses it: `scancraft-markers`,
+  `scancraft-align` `global.rs` (RANSAC) and `markers.rs`, `scancraft-slam` `icp.rs`.
+  Why the switch alone moved S1->S3 to 0.31 deg / 1.58 mm from the marker fit: of `align_robust`'s
+  six runs only S3 onto S1 at the coarsest grid (10.03 mm) changed. With exact hypotheses its
+  RANSAC found a second near-right start, the two coarse starts scored 0.1168 / 0.1153, and
+  `align_global` refined only the first: fine score 0.65 / RMSE 0.227 mm / 1.89 mm from the
+  markers, where the second gives 0.70 / 0.127 mm / 0.63 mm (the old solver had only that one
+  near-right start, so it passed by luck). Fix: `align_global` refines every coarse start scoring
+  >= 0.5 of the best (at most 3) and keeps the best fine result. Measured (before -> after, pose vs
+  marker fit): `real_data` S1->S3 0.632 -> 0.632 mm, S2->S3 0.360 -> 0.182 mm, fused clouds S1->S3
+  0.811 -> 0.440 mm and S2->S3 0.139 -> 0.203 mm, all four pass with the limits unchanged;
+  `real_data_trim` S1<->S3 0.756 -> 0.725 mm, S2<->S3 0.360 -> 0.182 mm, but its S3->S1 edge is
+  now confirmed by both unseeded directions instead of the seeded reverse ICP, so that test
+  accepts either (the synthetic rim pair still takes the reverse-ICP path). `tools/eval/run.sh
+  --quick --real-align`: no synthetic scene, Plane Cut or isolation number changed; align
+  consistency 3 of 3 (`align_no_overlap` disagreement 84 deg -> 5 deg / 5 mm, still rejected,
+  now flagged ambiguous; `align_rim_trimmed` still rejected); Make Solid of the Revo scans genus
+  10 as before. Workspace tests 1107 passed, 0 failed.
 
 ### 4.4 AI agent tool catalogue (MCP) (2026-12-02) — design, not built
 
