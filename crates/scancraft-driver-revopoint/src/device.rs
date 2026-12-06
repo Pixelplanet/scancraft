@@ -590,7 +590,7 @@ impl ScannerDevice for RevopointDevice {
         if self.stream_task.is_some() {
             return Err(DriverError::DeviceBusy);
         }
-        Ok(Some(crate::wifi::read_settings(&self.ctl).await))
+        crate::wifi::read_settings(&self.ctl).await.map(Some)
     }
 
     async fn change_network_settings(
