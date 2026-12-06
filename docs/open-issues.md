@@ -9,6 +9,9 @@ Section 1 is a code review, section 2 mesher / Clean / alignment measurements, s
 user found in the app, section 4 planned features. Line numbers in the oldest text refer to commit
 3151b3d and are historical.
 
+**2026-12-06:** [STATUS.md](STATUS.md) is the current one-page summary (done / open, grouped by
+what the work needs). The list below is from 2026-12-04; item 8 (USB) has moved on, see §4.3.
+
 ## State on 2026-12-04 (ten open items, most user impact first)
 
 1. **Moving-scanner tests are still the main gap** ([HANDOFF](HANDOFF.md) §5): only Full-field HD
@@ -997,21 +1000,25 @@ steps `4fa5cfa`.
   with Feature or Marker tracking: 12.6 fps, 0 lost, first frame after ~6 s. **A scripted app run
   over USB worked** (find, connect, preview, scan, save, exact replay of 33 frames, 0.000 mm;
   capture note §2.6).
-- **Open, review** ([phase 3 review](reports/2026-12-03-usb-phase3-review.md), 3 medium, 9 low;
-  2 low (docs) are done below, the rest belong to the USB session and most need the scanner and
-  Windows): a failed source is reopened with no pause, the `connect` script step can pick the
-  simulator, `disconnect` then `quit` does not wait for the stop sequence, the USB stop no longer
-  waits for the reader, and an unplug is never reported. No USB restart yet (`Control::reboot` has
-  no caller; nothing sends `sync; reboot` through selector 7). No automated test covers the USB
-  stream lifecycle.
+- **Review ([phase 3 review](reports/2026-12-03-usb-phase3-review.md), 3 medium, 9 low): mostly
+  done 2026-12-04** ([app fixes](reports/2026-12-04-usb-app-review-fixes.md), capture note
+  `2026-12-04-usb-modes.md` §5): a failed source waits `REOPEN_DELAY`, stable connect order and
+  `connect:<text>`, `disconnect` then `quit` waits, the USB stop waits for the reader, a silent or
+  unplugged source ends the stream after 30 s and the app says so, scripts are read back before
+  `sh`. **Still open:** no USB restart (`Control::reboot` has no caller; nothing sends
+  `sync; reboot` through selector 7), no automated test of the USB stream lifecycle, the 30 s
+  give-up not checked with a real unplug.
 - **Done, review (2026-12-04 docs refresh):** HANDOFF §3 now says what to do when the media
   server hangs over USB (Stop / Disconnect, wait about ten seconds, then a power cycle; the
   Wi-Fi restart if the scanner is also on Wi-Fi), and the docs agree that a scripted app run over
   USB worked. The USB restart itself is still open (above).
+- **Done 2026-12-04 (capture note §2-3):** colour over USB (next to the depth stream, pairs as
+  over Wi-Fi, Color tracking for Full-field and Hybrid) and Hybrid HD over USB (640x2560,
+  ~10.6 fps).
 - **Open, needs the scanner:** plug / unplug while the app runs, a scan with a moving scanner,
-  colour (no frames yet), VCSEL / Hybrid 640x2560 / laser modes over USB, a flat-target check,
-  and the transport shown in the app's device list (the list shows it in the scripted run; not
-  looked at in a window).
+  VCSEL over USB (~2.3 fps in another layout, not enabled), the extension unit that dies until a
+  power cycle after some laser starts (`0x800703E3`, cause open, capture note §6), a flat-target
+  check, and the transport shown in the app's device list (not looked at in a window).
 - **Laser modes over USB (2026-12-05, branch `agent/usb-laser`, capture note
   `2026-12-04-usb-modes.md` §6-8):** Cross Lines + Marker tracks on a static scene (fill LED 120,
   markers found between the lines). Single Line: the line shows only at fill LED 38 (now fixed

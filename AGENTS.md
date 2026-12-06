@@ -2,6 +2,7 @@
 
 ## Start here
 
+0. `docs/STATUS.md` — one page: what is done, what is open, grouped for planning.
 1. `docs/HANDOFF.md` — where the project stands, first steps on a new machine, the rules for
    talking to the scanner, the next tests.
 2. `docs/architecture/scan-modes.md` — every scan / tracking mode and its measured status.
@@ -778,3 +779,9 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   moving-scanner scan are open), HANDOFF §3 gives the USB recovery (power cycle after Disconnect
   has had time to finish; Wi-Fi restart if on Wi-Fi; a USB restart is still open), document map
   extended, dev build as a pool script step in `packaging/cross/README.md`. Report: `docs/reports/2026-12-04-docs-refresh.md`.
+- 2026-12-06 — Kabsch: every caller on the exact solver (old `svd_3x3` deleted); the switch alone
+  moved real S1->S3 to 1.58 mm from the marker fit because `align_global` refined only the best of
+  two nearly tied coarse starts; it now refines every start >= 0.5 of the best (max 3). Real-data
+  tests pass with unchanged limits, `real_data_trim` accepts BothDirections (open-issues §4.3).
+  Merged into `dev`: `agent/usb-laser`, `agent/kabsch-exact`, the missing align-investigation
+  report. Worktrees and build caches removed. New `docs/STATUS.md`: done / open for planning.

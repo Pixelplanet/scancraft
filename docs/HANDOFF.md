@@ -10,6 +10,11 @@ The public repository starts from one squashed commit; the commit-by-commit hist
 
 ## 1. Where things stand
 
+**2026-12-06:** the one-page summary of what is done and what is open is now
+[STATUS.md](STATUS.md); the dated updates below are the history behind it. Merged since the
+2026-12-04 block: USB colour and Hybrid HD, the USB review fixes, laser modes over USB (Cross
+Lines + Marker, Single Line + Marker with a pose guard), the exact Kabsch solver everywhere.
+
 **Update 2026-12-04 (current):** merged on `dev` on 2026-12-03 since the note below, or confirmed
 after it (the evening integration `agent/integ-1203c` and the USB session):
 
