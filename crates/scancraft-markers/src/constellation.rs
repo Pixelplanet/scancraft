@@ -61,14 +61,19 @@ pub fn register(source: &[Vec3], target: &[Vec3], cfg: &MatchConfig, guess: Opti
     if source.len() < cfg.min_inliers || target.len() < cfg.min_inliers {
         return None;
     }
-    if let Some(g) = guess {
-        if let Some(m) = refine(source, target, g, cfg.guess_gate_mm, cfg) {
-            if m.inliers() >= cfg.min_inliers.max(source.len().min(4)) {
-                return Some(m);
-            }
-        }
+    if let Some(m) = guess.and_then(|g| register_near(source, target, cfg, g)) {
+        return Some(m);
     }
     register_global(source, target, cfg)
+}
+
+/// Only the guess-based half of [`register`]: association within `guess_gate_mm` of `guess`,
+/// `None` if that yields too few inliers.
+pub fn register_near(source: &[Vec3], target: &[Vec3], cfg: &MatchConfig, guess: &Transform) -> Option<RigidMatch> {
+    if source.len() < cfg.min_inliers || target.len() < cfg.min_inliers {
+        return None;
+    }
+    refine(source, target, guess, cfg.guess_gate_mm, cfg).filter(|m| m.inliers() >= cfg.min_inliers.max(source.len().min(4)))
 }
 
 /// Triangle-signature RANSAC without a pose guess.
