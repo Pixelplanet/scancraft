@@ -171,3 +171,6 @@ USB works (the gap "no USB restart" in `open-issues.md` §4.3 is closed for this
 - Whether Revo Scan's own reader is happy with a `wpa_supplicant.config` ScanCraft wrote (same
   layout, so expected).
 - Discovery and media rates in AP mode (`Control::new(ip)` with `192.168.179.1`).
+- The escaped piece form on the scanner: `wifi_settings selftest` over USB, then
+  `wifi_settings --wifi <ip> selftest` with the USB data cable unplugged (the first write over
+  Wi-Fi), then Apply and Restart Scanner from the app window on both links.
