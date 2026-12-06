@@ -325,8 +325,9 @@ These are not style preferences; breaking them hangs the scanner's media server.
   colour setup) and the stop sequence (emitters off, close) may go to the scanner while a stream
   is open; nothing else, not even an exposure change. `0xb08` during a laser stream left the
   extension unit dead until a power cycle twice. The driver keeps exposure / gain changed during a
-  USB scan for the next start, the laser auto exposure is off over USB, and the USB shell tools
-  take the scanner lock. Details: [protocol/captures/2026-12-04-usb-modes.md](protocol/captures/2026-12-04-usb-modes.md) §6a.
+  USB scan for the next start (Full-field HD only), the laser auto exposure is off over USB, a new
+  start sends the stop sequence before it drops a running stream, and a USB connect and the USB
+  shell tools take the scanner lock (a second client is refused while one streams). Details: [protocol/captures/2026-12-04-usb-modes.md](protocol/captures/2026-12-04-usb-modes.md) §6a.
 - **Scanner Wi-Fi changes** (own network / join a network) take effect only after a restart, and
   the scanner keeps its Wi-Fi off while the USB data cable is connected. USB stays the way back
   whatever the Wi-Fi settings; never turn both modes off (the app refuses).
