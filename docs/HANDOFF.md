@@ -320,6 +320,13 @@ These are not style preferences; breaking them hangs the scanner's media server.
   ([protocol/wifi-modes.md](protocol/wifi-modes.md) §3.1). Not yet tried as the cure for a hung
   media server over USB; if it does not help: Stop / Disconnect in the app first, wait about ten
   seconds (the stop sequence still runs in the background), then power-cycle the scanner.
+- **USB: no control query during a stream (2026-12-06).** Over USB only the start sequence
+  (trigger mode, the mode's setup after the first frame incl. the laser gain-map download, the
+  colour setup) and the stop sequence (emitters off, close) may go to the scanner while a stream
+  is open; nothing else, not even an exposure change. `0xb08` during a laser stream left the
+  extension unit dead until a power cycle twice. The driver keeps exposure / gain changed during a
+  USB scan for the next start, the laser auto exposure is off over USB, and the USB shell tools
+  take the scanner lock. Details: [protocol/captures/2026-12-04-usb-modes.md](protocol/captures/2026-12-04-usb-modes.md) §6a.
 - **Scanner Wi-Fi changes** (own network / join a network) take effect only after a restart, and
   the scanner keeps its Wi-Fi off while the USB data cable is connected. USB stays the way back
   whatever the Wi-Fi settings; never turn both modes off (the app refuses).

@@ -221,7 +221,10 @@ Two separate causes made Cross Lines + Dark unusable (2-5 s per frame, most fram
 1. **Markers too dim.** Revo's `brightnessGainMap` lowers the IR fill LED as gain and exposure
    rise (`lineDark` gain 3: level 6), while the laser lines get several times brighter. Markers
    crossed by a line were rejected and only 2-4 of ~10 were triangulated. With the level at 20 or
-   more, 7-9 markers carry the pose. `streams/laser.rs` used at least 20 (`MIN_FILL_LED`); since 2026-12-05 at least 120 (USB at 11 ms, `captures/2026-12-04-usb-modes.md` §8).
+   more, 7-9 markers carry the pose. `streams/laser.rs` used at least 20 (`MIN_FILL_LED`); since 2026-12-05 at least 120, on both links.
+   The 120 floor was measured over USB only (11 ms frame time, General preset only,
+   `captures/2026-12-04-usb-modes.md` §8). The Dark, Reflective and Outdoor presets and Wi-Fi
+   were not measured at 120; the Dark numbers below are from level 20.
 2. **Plane calibration on every scan start.** The online calibration of the laser light planes
    took 4 s with the Normal preset and **167 s** with over-bright Dark frames, where it also
    produced 57 planes for a projector with 30 lines. The planes are device geometry, so they are
