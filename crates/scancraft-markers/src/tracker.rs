@@ -49,6 +49,10 @@ pub struct MarkerTrackerConfig {
     /// way back after a gap longer than the gates cover, with the usual 4-5 markers.
     #[serde(default = "default_reloc_confirm_frames")]
     pub reloc_confirm_frames: u32,
+    /// Fixed frames after a confirmation-only pose before the map grows again without other
+    /// evidence (see `MarkerTracker::unverified`).
+    #[serde(default = "default_reloc_verify_frames")]
+    pub reloc_verify_frames: u32,
     /// New markers closer than this to an existing one are treated as the same marker, mm.
     pub merge_mm: f32,
     /// Also grow the map from `Prior` frames whose residual is below this, mm. With only three
@@ -145,6 +149,10 @@ fn default_reloc_confirm_frames() -> u32 {
     3
 }
 
+fn default_reloc_verify_frames() -> u32 {
+    10
+}
+
 impl MarkerTrackerConfig {
     /// Single Line + Marker: the IR fill LED must stay at 38 (the line goes dark above), so the
     /// markers are dim, and the right camera sees oblique ones at about half the left brightness
@@ -179,6 +187,7 @@ impl Default for MarkerTrackerConfig {
             reloc_max_turn_deg: default_reloc_max_turn_deg(),
             reloc_max_gap_frames: default_reloc_max_gap_frames(),
             reloc_confirm_frames: default_reloc_confirm_frames(),
+            reloc_verify_frames: default_reloc_verify_frames(),
             merge_mm: 5.0,
             grow_max_rms_mm: 0.3,
             record_observations: false,
@@ -295,14 +304,16 @@ pub struct MarkerTracker {
     /// The last far pose with a good fit: its frame, pose, the candidate before it (when they
     /// agreed) and how many frames in a row agreed.
     candidate: Option<(u64, Transform, Option<Transform>, u32)>,
-    /// Frames since `track[0]` that gave a pose that did not go on the track (far priors): they
+    /// Frames since `track[0]` that gave a far pose that did not go on the track: they
     /// do not count as frames without a pose, so a repeated wrong match does not widen its own
     /// gates until it fits them.
     off_track_frames: u64,
-    /// After a far pose fixed only by confirmation: the map ids it matched. The map does not grow
-    /// until a later fixed pose also matches a map marker outside this set (a wrong match on a
-    /// static scene never does; a real pose does as soon as the view changes).
-    unverified: Option<Vec<u32>>,
+    /// After a far pose fixed only by confirmation: the map ids it matched and the fixed frames
+    /// since. The map does not grow until a later fixed pose also matches a map marker outside
+    /// this set (a wrong match on a static scene never does; a real pose does when the view
+    /// turns to mapped markers), a strong pose comes, or `reloc_verify_frames` fixed frames
+    /// followed (a scanner moving on into unmapped markers must be able to add them).
+    unverified: Option<(Vec<u32>, u32)>,
     observations: SharedObservations,
     last_markers: Vec<Marker3D>,
     last_ir_fingerprint: Option<u64>,
@@ -620,12 +631,12 @@ impl MarkerTracker {
             m.transform.translation.distance(g.translation) > self.config.matching.guess_gate_mm * frames as f32
                 || rotation_delta(&m.transform, g).to_degrees() > self.config.reloc_max_turn_deg * frames as f32
         };
-        let far = !locating && off(&guess, 1) && own.as_ref().is_none_or(|(p, frames)| off(p, *frames));
+        let beyond = !locating && off(&guess, 1) && own.as_ref().is_none_or(|(p, frames)| off(p, *frames));
+        let one_frame_near = !off(&guess, 1) || own.as_ref().is_some_and(|(p, frames)| *frames == 1 && !off(p, 1));
+        // Within the gates only because frames without a pose widened them.
+        let widened = !locating && !beyond && !one_frame_near;
         // Close to the one-frame prediction: only such a prior may anchor the track or grow the map.
-        let close = !locating
-            && m.rms_mm <= self.config.fixed_max_rms_mm
-            && (!off(&guess, 1) || own.as_ref().is_some_and(|(p, frames)| *frames == 1 && !off(p, 1)));
-        self.report.relocalized = far;
+        let close = !locating && m.rms_mm <= self.config.fixed_max_rms_mm && one_frame_near;
         let strong = m.inliers() >= self.config.reloc_min_inliers && m.inliers() as f32 >= self.config.reloc_min_fraction * markers.len() as f32;
         let good_fit = m.inliers() >= self.config.fixed_min_inliers && m.rms_mm <= self.config.fixed_max_rms_mm;
         // A far pose seen again and again is where the scanner went while nothing was tracked:
@@ -636,9 +647,17 @@ impl MarkerTracker {
         // match while the true markers still fit where they were) never confirms.
         // (An alternative counts only if it is a different pose: refine can reach the far pose
         // itself from a stale prediction, when the markers move less than the scanner.)
-        let contested = far && [Some(guess), own.map(|(p, _)| p), Some(*last_pose)].iter().flatten().any(|g| {
-            register_near_min(&positions, &world, &self.config.matching, g, 3).is_some_and(|alt| alt.rms_mm <= self.config.fixed_max_rms_mm && off(&alt.transform, 1))
-        });
+        // A pose accepted only through widened gates is checked the same way, and if contradicted
+        // it is far (a short dropout on a static scanner must not let a wrong match in).
+        let contested = (beyond || widened)
+            && [Some(guess), own.map(|(p, _)| p), Some(*last_pose)].iter().flatten().any(|g| {
+                // Half the guess gate: with the full one a false dot can pair with a map marker
+                // next to it and spoil the three-marker fit.
+                register_near_min(&positions, &world, &self.config.matching, g, 3, 0.5 * self.config.matching.guess_gate_mm)
+                    .is_some_and(|alt| alt.rms_mm <= self.config.fixed_max_rms_mm && off(&alt.transform, 1))
+            });
+        let far = beyond || (widened && contested);
+        self.report.relocalized = far;
         let confirmed = far && good_fit && !contested && {
             let count = match self.candidate {
                 Some((n, p, prev, c)) if n + 1 == self.frames_seen => {
@@ -668,7 +687,7 @@ impl MarkerTracker {
         if kind == HintKind::Fixed || close {
             self.track = [Some((self.frames_seen, m.transform)), self.track[0]];
             self.off_track_frames = 0;
-        } else {
+        } else if far {
             self.off_track_frames += 1;
         }
         let map_ids: Vec<u32> = map.markers.iter().map(|mm| mm.id).collect();
@@ -678,11 +697,12 @@ impl MarkerTracker {
                 self.unverified = None;
             } else {
                 // Fixed only by confirmation: fused, but the map waits (see `unverified`).
-                self.unverified = Some(matched_ids.clone());
+                self.unverified = Some((matched_ids.clone(), 0));
             }
         } else if kind == HintKind::Fixed {
-            if let Some(set) = &self.unverified {
-                if strong || matched_ids.iter().any(|id| !set.contains(id)) {
+            if let Some((set, fixed)) = &mut self.unverified {
+                *fixed += 1;
+                if strong || matched_ids.iter().any(|id| !set.contains(id)) || *fixed >= self.config.reloc_verify_frames {
                     self.unverified = None;
                 }
             }
@@ -1150,6 +1170,71 @@ pub(crate) mod tests {
         assert!(kinds[17..].iter().all(|k| *k == Some(HintKind::Fixed)), "{kinds:?}");
         assert!(sizes[15..21].iter().all(|s| *s == mapped), "no growth while unverified: {sizes:?}");
         assert!(sizes[22] > mapped, "growth once a mapped marker outside the set matched: {sizes:?}");
+    }
+
+    #[test]
+    fn a_noisy_near_frame_does_not_hold_the_prediction_back() {
+        // 10 mm per frame; one frame's markers fit only with ~1 mm rms (four of them off their
+        // places by 1.2 mm: a prior near the prediction). It must not stop the own prediction moving on: before, the next three
+        // good frames were far priors.
+        let world = constellation(8, 20);
+        let cfg = MarkerTrackerConfig { right_cx_offset: Some(OFFSET), reloc_min_inliers: 100, ..Default::default() };
+        let mut map = MarkerMap::new();
+        for p in &world {
+            map.add(*p, 6.0);
+        }
+        let mut tracker = MarkerTracker::with_fixed_map(cfg, map);
+        let mut slam = Transform::default();
+        let mut kinds = Vec::new();
+        for i in 0..9usize {
+            let truth = pose(0.0, 0.0, 0.0, Vec3::new(if i == 0 { 0.0 } else { 10.0 * i as f32 - 3.0 }, 0.0, 0.0));
+            let mut markers = world[..10].to_vec();
+            if i == 4 {
+                for (k, d) in [(0, Vec3::new(1.2, 0.0, 0.0)), (2, Vec3::new(-1.2, 0.0, 0.0)), (4, Vec3::new(0.0, 0.0, 1.2)), (6, Vec3::new(0.0, 0.0, -1.2))] {
+                    markers[k] += d;
+                }
+            }
+            let hint = tracker.estimate(&render(&markers, &truth, i as u64), &slam);
+            if let Some(h) = hint.filter(|h| h.kind == HintKind::Fixed) {
+                slam = h.pose;
+            }
+            kinds.push(hint.map(|h| h.kind));
+        }
+        assert_eq!(kinds[4], Some(HintKind::Prior), "the noisy frame is a prior: {kinds:?}");
+        assert!(kinds.iter().enumerate().all(|(i, k)| i == 4 || *k == Some(HintKind::Fixed)), "{kinds:?}");
+    }
+
+    #[test]
+    fn a_short_dropout_does_not_let_a_contradicted_wrong_match_in() {
+        // The scene of `a_wrong_match_that_a_near_fit_contradicts_never_confirms`, with six
+        // frames without markers first: the widened gates (56 mm) cover the wrong pose 45 mm away.
+        let world = constellation(8, 20);
+        let shift = Vec3::new(45.0, 0.0, 0.0);
+        let false_dot = world[3] + Vec3::new(0.0, 0.0, 20.0);
+        let mut map = MarkerMap::new();
+        for p in &world {
+            map.add(*p, 6.0);
+        }
+        for p in [world[0], world[1], world[2], false_dot] {
+            map.add(p + shift, 6.0);
+        }
+        let cfg = MarkerTrackerConfig { right_cx_offset: Some(OFFSET), reloc_min_inliers: 100, ..Default::default() };
+        let mut tracker = MarkerTracker::with_fixed_map(cfg, map);
+        let mut slam = Transform::default();
+        for i in 0..24usize {
+            let markers: Vec<Vec3> = match i {
+                0..3 => world[..10].to_vec(),
+                3..9 => world[..2].to_vec(),
+                _ => vec![world[0], world[1], world[2], false_dot],
+            };
+            let at = pose(0.0, 0.0, 0.0, Vec3::new(0.03 * (i % 2) as f32, 0.0, 0.0));
+            if let Some(h) = tracker.estimate(&render(&markers, &at, i as u64), &slam) {
+                assert!(h.kind != HintKind::Fixed || h.pose.translation.length() < 30.0, "frame {i}: {:?}", tracker.report());
+                if h.kind == HintKind::Fixed {
+                    slam = h.pose;
+                }
+            }
+        }
     }
 
     #[test]

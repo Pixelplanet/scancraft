@@ -4,7 +4,7 @@
 
 use glam::Vec3;
 use scancraft_core::Transform;
-use scancraft_slam::kabsch::kabsch_align;
+use scancraft_slam::kabsch::kabsch_align_exact as kabsch_align;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -70,15 +70,15 @@ pub fn register(source: &[Vec3], target: &[Vec3], cfg: &MatchConfig, guess: Opti
 /// Only the guess-based half of [`register`]: association within `guess_gate_mm` of `guess`,
 /// `None` if that yields too few inliers.
 pub fn register_near(source: &[Vec3], target: &[Vec3], cfg: &MatchConfig, guess: &Transform) -> Option<RigidMatch> {
-    register_near_min(source, target, cfg, guess, cfg.min_inliers.max(source.len().min(4)))
+    register_near_min(source, target, cfg, guess, cfg.min_inliers.max(source.len().min(4)), cfg.guess_gate_mm)
 }
 
-/// [`register_near`] with an explicit inlier minimum (at least 3).
-pub fn register_near_min(source: &[Vec3], target: &[Vec3], cfg: &MatchConfig, guess: &Transform, min_inliers: usize) -> Option<RigidMatch> {
+/// [`register_near`] with an explicit inlier minimum (at least 3) and association gate.
+pub fn register_near_min(source: &[Vec3], target: &[Vec3], cfg: &MatchConfig, guess: &Transform, min_inliers: usize, gate_mm: f32) -> Option<RigidMatch> {
     if source.len() < 3 || target.len() < 3 {
         return None;
     }
-    refine(source, target, guess, cfg.guess_gate_mm, cfg).filter(|m| m.inliers() >= min_inliers.max(3))
+    refine(source, target, guess, gate_mm, cfg).filter(|m| m.inliers() >= min_inliers.max(3))
 }
 
 /// `step` repeated `k` times (fractional `k` allowed): the same axis, `k` times the angle and

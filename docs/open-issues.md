@@ -1026,6 +1026,16 @@ steps `4fa5cfa`.
   fixed poses, 1 keyframe, max 1.1 mm off. **Open:** a moving Single Line + Marker scan, a slow
   map drift with 5-6 markers (`default120`: up to 2.6 mm, existing), and the laser-mode tracker
   keeps "Tracking" without a pose update when no fixed pose comes (sparse path).
+- **`kabsch_align` is wrong for coplanar points (found 2026-12-06, branch `agent/usb-laser`).**
+  `scancraft_slam::kabsch::svd_3x3` takes the column of the smallest singular value as it is (a
+  fallback axis or float noise, not orthogonal to the other two) and fixes handedness on column 2
+  although the Jacobi SVD does not sort: three exact point pairs came out up to 75 mm / ~80 deg
+  off. `kabsch_align_exact` / `svd_3x3_orthonormal` fix it; the marker tracker
+  (`scancraft-markers`) uses them. **Open:** `scancraft-align` (`global.rs` 3-point hypotheses,
+  `markers.rs`) and `scancraft-slam` ICP still call the old one. With the fix in place for all
+  callers, `real_data` `merges_the_revo_part_onto_the_outside_scan` placed S1->S3 0.31 deg /
+  1.58 mm from the marker fit (limit 1.2 mm; 3 of 4 real-data tests and `real_data_trim` passed),
+  so the switch needs its own measurement round on the real and synthetic sets.
 
 ### 4.4 AI agent tool catalogue (MCP) (2026-12-02) — design, not built
 
