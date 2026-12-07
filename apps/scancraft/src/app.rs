@@ -3386,19 +3386,28 @@ impl ScanCraftApp {
         if self.busy.is_some() {
             return;
         }
-        self.ai_engine.unload();
-        self.spawn_job(crate::ai_pack::DOWNLOAD_JOB_LABEL, || match crate::ai_pack::download_pack() {
-            Ok(status) => JobResult::AiPackUpdated {
-                ok: status.ready,
-                message: if status.ready {
-                    format!("AI models verified and ready ({:.0} MB)", status.total_mb())
-                } else {
-                    "Downloaded files did not complete the AI model checks".to_string()
-                },
-                status,
-            },
-            Err(e) => JobResult::Failed(e),
+        self.drop_live_lock_for_engine_change();
+        let engine = Arc::clone(&self.ai_engine);
+        self.spawn_job(crate::ai_pack::DOWNLOAD_JOB_LABEL, move || {
+            // Off the UI thread: unloading waits for a model load or a running frame.
+            engine.unload();
+            match crate::ai_pack::download_pack() {
+                Ok(status) => {
+                    let (ok, message) = download_result_message(&status);
+                    JobResult::AiPackUpdated { ok, message, status }
+                }
+                Err(e) => JobResult::Failed(e),
+            }
         });
+    }
+
+    /// The loaded segmenters are about to be dropped or replaced: the object the live mask had
+    /// locked lives in the old one's SAM memory, so it needs a new click (the next stream would
+    /// otherwise propagate on an empty memory or on another tool's).
+    fn drop_live_lock_for_engine_change(&mut self) {
+        if self.live_ai.is_enabled() {
+            self.live_ai.reset();
+        }
     }
 
     /// The installer's "Download the AI models (about 380 MB) on first start" task: its checkbox
@@ -3452,18 +3461,22 @@ impl ScanCraftApp {
         if self.busy.is_some() {
             return;
         }
-        self.ai_engine.unload();
-        self.spawn_job("Installing AI models", move || match crate::ai_pack::install_from_folder(&folder) {
-            Ok(status) => JobResult::AiPackUpdated {
-                ok: status.ready,
-                message: if status.ready {
-                    format!("AI models installed & verified ({:.0} MB)", status.total_mb())
-                } else {
-                    "Copied matching files; still waiting for the remaining AI model files".to_string()
+        self.drop_live_lock_for_engine_change();
+        let engine = Arc::clone(&self.ai_engine);
+        self.spawn_job("Installing AI models", move || {
+            engine.unload();
+            match crate::ai_pack::install_from_folder(&folder) {
+                Ok(status) => JobResult::AiPackUpdated {
+                    ok: status.ready,
+                    message: if status.ready {
+                        format!("AI models installed & verified ({:.0} MB)", status.total_mb())
+                    } else {
+                        "Copied matching files; still waiting for the remaining AI model files".to_string()
+                    },
+                    status,
                 },
-                status,
-            },
-            Err(e) => JobResult::Failed(e),
+                Err(e) => JobResult::Failed(e),
+            }
         });
     }
 
@@ -3486,18 +3499,24 @@ impl ScanCraftApp {
         if self.busy.is_some() {
             return;
         }
-        self.ai_engine.unload();
-        self.spawn_job("Downloading 512 px Live AI models", || match crate::ai_pack::download_live_512_pack() {
-            Ok(status) => JobResult::AiPackUpdated {
-                ok: status.live_models_ready,
-                message: if status.live_models_ready {
-                    format!("Fast 512 px live AI models verified ({:.0} MB total)", status.total_mb())
-                } else {
-                    "Downloaded archive did not install a verified 512 px live model".to_string()
+        self.drop_live_lock_for_engine_change();
+        let engine = Arc::clone(&self.ai_engine);
+        self.spawn_job("Downloading 512 px Live AI models", move || {
+            engine.unload();
+            match crate::ai_pack::download_live_512_pack() {
+                Ok(status) => JobResult::AiPackUpdated {
+                    ok: status.live_models_ready && status.live_models_error.is_none(),
+                    message: if let Some(why) = &status.live_models_error {
+                        format!("Some 512 px live AI models are missing: {why}")
+                    } else if status.live_models_ready {
+                        format!("Fast 512 px live AI models verified ({:.0} MB total)", status.total_mb())
+                    } else {
+                        "Downloaded archive did not install a verified 512 px live model".to_string()
+                    },
+                    status,
                 },
-                status,
-            },
-            Err(e) => JobResult::Failed(e),
+                Err(e) => JobResult::Failed(e),
+            }
         });
     }
 
@@ -3505,30 +3524,50 @@ impl ScanCraftApp {
         if self.busy.is_some() {
             return;
         }
-        self.ai_engine.unload();
-        self.spawn_job("Downloading 512 px mem4 AI models", || match crate::ai_pack::download_mem4_live_pack() {
-            Ok(status) => JobResult::AiPackUpdated {
-                ok: status.mem4_models_ready,
-                message: if status.mem4_models_ready {
-                    format!("Optional 512 px mem4 AI models verified ({:.0} MB total)", status.total_mb())
-                } else {
-                    "Downloaded archive did not install the verified 512 px mem4 models".to_string()
+        self.drop_live_lock_for_engine_change();
+        let engine = Arc::clone(&self.ai_engine);
+        self.spawn_job("Downloading 512 px mem4 AI models", move || {
+            engine.unload();
+            match crate::ai_pack::download_mem4_live_pack() {
+                Ok(status) => JobResult::AiPackUpdated {
+                    ok: status.mem4_models_ready && status.live_models_error.is_none(),
+                    message: if let Some(why) = &status.live_models_error {
+                        format!("Some 512 px mem4 AI models are missing: {why}")
+                    } else if status.mem4_models_ready {
+                        format!("Optional 512 px mem4 AI models verified ({:.0} MB total)", status.total_mb())
+                    } else {
+                        "Downloaded archive did not install the verified 512 px mem4 models".to_string()
+                    },
+                    status,
                 },
-                status,
-            },
-            Err(e) => JobResult::Failed(e),
+                Err(e) => JobResult::Failed(e),
+            }
         });
+    }
+
+    /// Why the live model cannot change right now: the live mask follows its object inside the
+    /// loaded segmenter, so swapping it under a running Live Preview or capture would cut the mask.
+    fn live_model_change_blocked(&self) -> Option<&'static str> {
+        self.live_stream_running()
+            .then_some("Stop the live preview or scan before changing the live AI model")
     }
 
     pub fn set_live_ai_variant(&mut self, variant: Option<scancraft_segment::ModelVariant>) {
         if self.busy.is_some() {
             return;
         }
+        if let Some(why) = self.live_model_change_blocked() {
+            self.say(Tone::Warning, why);
+            return;
+        }
         match self.ai_engine.set_live_variant_override(variant) {
             Ok(()) => {
+                let had_lock = self.live_ai.is_enabled();
+                self.drop_live_lock_for_engine_change();
                 self.refresh_ai_status();
                 let name = variant.map_or("Auto (fastest)".to_string(), |v| v.display_name().to_string());
-                self.say(Tone::Normal, format!("Live AI model set to {name}"));
+                let hint = if had_lock { " · click the object again to lock it" } else { "" };
+                self.say(Tone::Normal, format!("Live AI model set to {name}{hint}"));
             }
             Err(e) => self.say(Tone::Error, format!("Could not save live AI model choice: {e}")),
         }
@@ -3538,6 +3577,11 @@ impl ScanCraftApp {
         if self.busy.is_some() {
             return;
         }
+        if let Some(why) = self.live_model_change_blocked() {
+            self.say(Tone::Warning, why);
+            return;
+        }
+        self.drop_live_lock_for_engine_change();
         let engine = Arc::clone(&self.ai_engine);
         self.spawn_job("Benchmarking live AI models", move || match engine.rebenchmark_live() {
             Ok(status) => JobResult::AiPackUpdated {
@@ -4732,6 +4776,22 @@ impl ScanCraftApp {
         self.next_generation += 1;
         self.fit_view();
         (points, kept_empty)
+    }
+}
+
+/// The status line after a full AI download: ready or not, and which live models are missing.
+fn download_result_message(status: &crate::ai_pack::AiPackStatus) -> (bool, String) {
+    if !status.ready {
+        return (false, "Downloaded files did not complete the AI model checks".to_string());
+    }
+    match &status.live_models_error {
+        Some(why) => (
+            true,
+            format!(
+                "AI models ready, but the fast 512 px live models are missing ({why}). Live masking uses the slower 1024 px model; install the 512 px live models again later from the AI dialog."
+            ),
+        ),
+        None => (true, format!("AI models verified and ready ({:.0} MB)", status.total_mb())),
     }
 }
 
@@ -13395,6 +13455,63 @@ mod tests {
     /// An AI Pack status of a computer where nothing is installed.
     fn ai_not_installed() -> crate::ai_pack::AiPackStatus {
         crate::ai_pack::inspect_pack_in(std::path::Path::new("/nonexistent/scancraft-ai/models"), std::path::Path::new("/nonexistent/scancraft-ai/runtime"), None)
+    }
+
+    #[test]
+    fn a_live_model_change_makes_the_live_lock_need_a_new_click_and_is_refused_while_streaming() {
+        use crate::live_ai::{fake::FakeBackend, LiveAction, LiveAiRunner};
+        let fake = FakeBackend::new([0.3, 0.3, 0.7, 0.7]);
+        let mut app = app();
+        app.live_ai = Arc::new(crate::worker::LiveAiState::with_backend(fake.clone()));
+        app.live_ai.set_lockstep(true);
+        app.live_ai.set_enabled(true);
+        let mut runner = LiveAiRunner::new(Arc::clone(&app.live_ai));
+        let rgb = scancraft_core::RgbImage { width: 8, height: 8, channels: 3, data: vec![0; 8 * 8 * 3] };
+
+        // The object is locked and followed.
+        app.live_ai.act(LiveAction::Include { nx: 0.5, ny: 0.5 });
+        runner.step(1, 66, Some(&rgb));
+        runner.step(2, 132, Some(&rgb));
+        assert!(runner.latest().is_some_and(|m| m.tracking), "locked and tracking before the change");
+        let propagated = fake.script.lock().unwrap().propagated;
+        assert!(propagated >= 1);
+
+        // A running stream refuses the change and keeps the lock.
+        app.previewing = true;
+        app.set_live_ai_variant(Some(scancraft_segment::ModelVariant::Sam21Tiny512Mem2Fp32));
+        assert!(app.status.contains("Stop the live preview or scan"), "{}", app.status);
+        app.rebenchmark_live_ai();
+        assert!(app.status.contains("Stop the live preview or scan") && app.busy.is_none(), "{}", app.status);
+        runner.step(3, 198, Some(&rgb));
+        assert!(runner.latest().is_some_and(|m| m.tracking), "the refused change must not touch the lock");
+
+        // Engine replaced (what a variant change / install / download does): the next frame starts
+        // from nothing and nothing is followed until the user clicks again.
+        let resets = fake.script.lock().unwrap().resets;
+        app.drop_live_lock_for_engine_change();
+        runner.step(4, 264, Some(&rgb));
+        assert!(runner.latest().is_none(), "no mask from a lock that lived in the old segmenter");
+        assert_eq!(fake.script.lock().unwrap().resets, resets + 1);
+        let after = fake.script.lock().unwrap().propagated;
+        runner.step(5, 330, Some(&rgb));
+        assert!(runner.latest().is_none());
+        assert_eq!(fake.script.lock().unwrap().propagated, after, "no propagation without a click");
+        app.live_ai.act(LiveAction::Include { nx: 0.5, ny: 0.5 });
+        runner.step(6, 396, Some(&rgb));
+        assert!(runner.latest().is_some_and(|m| m.tracking), "a new click locks again");
+    }
+
+    #[test]
+    fn the_download_status_line_names_missing_live_models() {
+        let mut status = ai_not_installed();
+        assert_eq!(download_result_message(&status), (false, "Downloaded files did not complete the AI model checks".to_string()));
+        status.ready = true;
+        let (ok, msg) = download_result_message(&status);
+        assert!(ok && msg.starts_with("AI models verified and ready"), "{msg}");
+        status.live_models_error = Some("512 px mem2 FP16 could not be downloaded from GitHub (exit 6)".into());
+        let (ok, msg) = download_result_message(&status);
+        assert!(ok, "AI itself works on the 1024 px model");
+        assert!(msg.contains("512 px live models are missing") && msg.contains("exit 6") && msg.contains("1024 px"), "{msg}");
     }
 
     #[test]

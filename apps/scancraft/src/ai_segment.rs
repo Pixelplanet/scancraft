@@ -529,7 +529,7 @@ pub fn run_single_keyframe_with(
             .map_err(|e| format!("SAM 2.1 prompt failed: {e}"))
     };
     let mask = if fast_512 {
-        engine.with_live_segmenter_meta(|seg, _| run_on(seg))?
+        engine.with_post_scan_fast_segmenter_meta(|seg, _| run_on(seg))?
     } else {
         engine.with_segmenter(|seg, _| run_on(seg))?
     };
@@ -609,7 +609,7 @@ pub fn propagate_and_project_3d_with(
 
     let mut out_masks: Vec<Option<FrameMask>> = vec![None; n];
     let provider_label = if fast_512 {
-        engine.with_live_segmenter_meta(|seg, meta| {
+        engine.with_post_scan_fast_segmenter_meta(|seg, meta| {
             run_propagation(seg, &meta.summary, keyframes, prompts_by_kf, anchor, &mut out_masks, progress, cancel)
         })?
     } else {

@@ -6,7 +6,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Once};
 
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -144,6 +144,9 @@ pub struct AiPackStatus {
     pub live_variant_override: Option<ModelVariant>,
     pub live_download_available: bool,
     pub live_warming_up: bool,
+    /// Why the fast 512 px live models are missing after the last download (`None` when nothing
+    /// failed or no download ran in this session).
+    pub live_models_error: Option<String>,
 }
 
 impl AiPackStatus {
@@ -152,12 +155,109 @@ impl AiPackStatus {
     }
 }
 
-/// Shared lazy holder for the loaded ONNX Runtime + verified SAM 2.1 segmenters (1024 px post-scan
-/// and fast 512 px live capture).
+/// What a fast 512 px segmenter instance is for. Each kind has its own loaded segmenter (and so its
+/// own SAM memory): a click in AI Segment must never reset the memory the live mask follows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FastSlotKind {
+    /// The live mask on the scan streams.
+    Live,
+    /// Post-scan AI Segment in its fast 512 px mode.
+    PostScan,
+}
+
+impl FastSlotKind {
+    /// How many encoded frames the segmenter keeps. The live mask never sees a frame twice, so a
+    /// cache would only cost memory (about 160 MB at 512 px); AI Segment re-clicks the same
+    /// keyframe and profits from it.
+    pub fn vision_cache_capacity(self) -> usize {
+        match self {
+            Self::Live => 0,
+            Self::PostScan => scancraft_segment::DEFAULT_VISION_CACHE_CAP,
+        }
+    }
+
+    /// Whether low-score frames are left out of SAM's memory by default. The live mask's
+    /// simulator measurements (`docs/reports/2026-12-06-ai-live-mask.md` §3) were taken with it on;
+    /// SAM 2 itself, the PyTorch parity check and the post-scan tools write every frame.
+    /// `SCANCRAFT_SAM2_MEMORY_GATE=0|1` overrides it for A/B runs.
+    pub fn skips_low_quality_memory(self) -> bool {
+        match std::env::var("SCANCRAFT_SAM2_MEMORY_GATE").ok().as_deref().map(str::trim) {
+            Some("0") => false,
+            Some("1") => true,
+            _ => self == Self::Live,
+        }
+    }
+}
+
+/// One lazily loaded value and the reload epoch it was loaded for. The mutex is held while the
+/// value loads (seconds) and while `op` runs, so status readers use `try_lock`.
+struct Slot<T> {
+    cell: Mutex<Option<(u64, T)>>,
+}
+
+impl<T> Default for Slot<T> {
+    fn default() -> Self {
+        Self { cell: Mutex::new(None) }
+    }
+}
+
+impl<T> Slot<T> {
+    /// Runs `op` on the loaded value, loading it first when there is none, when it was loaded for
+    /// an older `epoch` or when `stale` says its files moved.
+    fn with<R>(
+        &self,
+        epoch: &AtomicU64,
+        stale: impl FnOnce(&T) -> bool,
+        load: impl FnOnce() -> Result<T, String>,
+        op: impl FnOnce(&mut T) -> Result<R, String>,
+    ) -> Result<R, String> {
+        let mut guard = self.cell.lock().map_err(|_| "AI engine lock poisoned".to_string())?;
+        // Read after taking the lock and before loading: a change made while this load runs is
+        // seen as newer than what is stored and reloads on the next use.
+        let now = epoch.load(Ordering::SeqCst);
+        let needs_reload = match guard.as_ref() {
+            Some((loaded_epoch, value)) => *loaded_epoch != now || stale(value),
+            None => true,
+        };
+        if needs_reload {
+            *guard = None;
+            let value = load()?;
+            *guard = Some((now, value));
+        }
+        let (_, value) = guard.as_mut().ok_or_else(|| "AI engine unavailable".to_string())?;
+        op(value)
+    }
+
+    /// Reads without waiting: `None` when the slot is empty or busy loading / running.
+    fn peek<R>(&self, f: impl FnOnce(&T) -> R) -> Option<R> {
+        let guard = self.cell.try_lock().ok()?;
+        guard.as_ref().map(|(_, v)| f(v))
+    }
+
+    fn is_busy(&self) -> bool {
+        matches!(self.cell.try_lock(), Err(std::sync::TryLockError::WouldBlock))
+    }
+
+    fn drop_value(&self) {
+        if let Ok(mut guard) = self.cell.lock() {
+            *guard = None;
+        }
+    }
+}
+
+/// Shared lazy holder for the loaded ONNX Runtime + verified SAM 2.1 segmenters: 1024 px
+/// post-scan, and the fast 512 px segmenters for live capture and for AI Segment's fast mode
+/// (separate instances, see [`FastSlotKind`]).
 #[derive(Default)]
 pub struct SharedAiEngine {
-    inner: Mutex<Option<LoadedAiEngine>>,
-    live: Mutex<Option<LoadedLiveEngine>>,
+    inner: Slot<LoadedAiEngine>,
+    live: Slot<LoadedLiveEngine>,
+    post_fast: Slot<LoadedLiveEngine>,
+    /// Bumped when the chosen live variant changes: every fast slot reloads on its next use. A
+    /// counter instead of locking the slots, so the UI thread never waits for a load in progress.
+    live_epoch: AtomicU64,
+    /// Never bumped: the 1024 px engine does not follow the live variant choice.
+    inner_epoch: AtomicU64,
     warming_live: AtomicBool,
 }
 
@@ -191,24 +291,21 @@ pub struct LiveEngineMeta {
 
 impl SharedAiEngine {
     pub fn provider_summary(&self) -> Option<String> {
-        let guard = self.inner.lock().ok()?;
-        let loaded = guard.as_ref()?;
-        Some(format_provider(loaded.segmenter.provider(), loaded.report.as_ref()))
+        self.inner.peek(|loaded| format_provider(loaded.segmenter.provider(), loaded.report.as_ref()))
     }
 
     pub fn live_summary(&self) -> Option<String> {
-        let guard = self.live.lock().ok()?;
-        let loaded = guard.as_ref()?;
-        Some(loaded.summary.clone())
+        self.live.peek(|loaded| loaded.summary.clone())
     }
 
     pub fn active_live_variant(&self) -> Option<ModelVariant> {
-        let guard = self.live.lock().ok()?;
-        guard.as_ref().map(|l| l.variant)
+        self.live.peek(|l| l.variant)
     }
 
+    /// True while the live engine is loaded, or in use / loading right now (the caller must not
+    /// start another load).
     pub fn is_live_loaded(&self) -> bool {
-        self.live.lock().ok().is_some_and(|g| g.is_some())
+        self.live.peek(|_| ()).is_some() || self.live.is_busy()
     }
 
     pub fn is_live_warming_up(&self) -> bool {
@@ -233,16 +330,18 @@ impl SharedAiEngine {
             .ok();
     }
 
-    /// Saves a user override for the live SAM 2.1 variant (`None` = Auto fastest) and unloads any
-    /// previously loaded live engine so the next use loads the chosen variant.
+    /// Saves a user override for the live SAM 2.1 variant (`None` = Auto fastest). Both fast
+    /// segmenters load the chosen variant on their next use. Never waits for a load in progress
+    /// (a warm-up can hold the slot for ~20 s): the loaded engines are only marked out of date.
     pub fn set_live_variant_override(&self, variant: Option<ModelVariant>) -> Result<(), String> {
-        let cache_path = default_selection_cache_path();
-        let mut cache = load_selection_cache(&cache_path).unwrap_or_default();
+        self.set_live_variant_override_at(&default_selection_cache_path(), variant)
+    }
+
+    fn set_live_variant_override_at(&self, cache_path: &Path, variant: Option<ModelVariant>) -> Result<(), String> {
+        let mut cache = load_selection_cache(cache_path).unwrap_or_default();
         cache.user_override_variant = variant.map(|v| v.dir_name().to_string());
-        save_selection_cache(&cache_path, &cache)?;
-        if let Ok(mut guard) = self.live.lock() {
-            *guard = None;
-        }
+        save_selection_cache(cache_path, &cache)?;
+        self.live_epoch.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 
@@ -258,31 +357,31 @@ impl SharedAiEngine {
             cache.benchmarks.clear();
             let _ = save_selection_cache(&cache_path, &cache);
         }
-        if let Ok(mut guard) = self.live.lock() {
-            *guard = None;
-        }
+        self.live_epoch.fetch_add(1, Ordering::SeqCst);
         self.with_live_segmenter_meta(|_, _| Ok(()))?;
         Ok(inspect_pack(Some(self)))
     }
 
+    /// Drops every loaded segmenter (waits for a load or run in progress: call it off the UI
+    /// thread).
     pub fn unload(&self) {
-        if let Ok(mut guard) = self.inner.lock() {
-            *guard = None;
-        }
-        if let Ok(mut guard) = self.live.lock() {
-            *guard = None;
-        }
+        self.inner.drop_value();
+        self.live.drop_value();
+        self.post_fast.drop_value();
     }
 
     pub fn clear_vision_caches(&self) {
-        if let Ok(mut guard) = self.inner.lock() {
-            if let Some(loaded) = guard.as_mut() {
-                loaded.segmenter.clear_vision_cache();
+        // `try_lock`: a busy slot is in use right now and clears its own cache at the next run.
+        for slot in [&self.live, &self.post_fast] {
+            if let Ok(mut guard) = slot.cell.try_lock() {
+                if let Some((_, l)) = guard.as_mut() {
+                    l.segmenter.clear_vision_cache();
+                }
             }
         }
-        if let Ok(mut guard) = self.live.lock() {
-            if let Some(loaded) = guard.as_mut() {
-                loaded.segmenter.clear_vision_cache();
+        if let Ok(mut guard) = self.inner.cell.try_lock() {
+            if let Some((_, l)) = guard.as_mut() {
+                l.segmenter.clear_vision_cache();
             }
         }
     }
@@ -291,21 +390,17 @@ impl SharedAiEngine {
     /// quality, loading once on first use via DirectML hardware self-test with CPU fallback).
     pub fn with_segmenter<T>(&self, op: impl FnOnce(&mut Sam2VideoSegmenter, &str) -> Result<T, String>) -> Result<T, String> {
         ensure_hash_cache();
-        let mut guard = self.inner.lock().map_err(|_| "AI engine lock poisoned".to_string())?;
         let models_dir = effective_models_dir();
         let runtime_dir = effective_runtime_dir();
-
-        let needs_reload = match guard.as_ref() {
-            Some(loaded) => loaded.models_dir != models_dir || loaded.runtime_dir != runtime_dir,
-            None => true,
-        };
-        if needs_reload {
-            let loaded = load_engine(&models_dir, &runtime_dir)?;
-            *guard = Some(loaded);
-        }
-        let loaded = guard.as_mut().ok_or_else(|| "AI engine unavailable".to_string())?;
-        let summary = format_provider(loaded.segmenter.provider(), loaded.report.as_ref());
-        op(&mut loaded.segmenter, &summary)
+        self.inner.with(
+            &self.inner_epoch,
+            |loaded| loaded.models_dir != models_dir || loaded.runtime_dir != runtime_dir,
+            || load_engine(&models_dir, &runtime_dir),
+            |loaded| {
+                let summary = format_provider(loaded.segmenter.provider(), loaded.report.as_ref());
+                op(&mut loaded.segmenter, &summary)
+            },
+        )
     }
 
     /// Runs `op` with the fastest passing 512 px variant for live capture segmentation (falling
@@ -315,34 +410,48 @@ impl SharedAiEngine {
         self.with_live_segmenter_meta(|seg, meta| op(seg, &meta.summary))
     }
 
-    /// Runs `op` with the live segmenter plus variant, provider and first-load timing metadata.
+    /// Runs `op` with the live mask's segmenter plus variant, provider and first-load timing
+    /// metadata. Only the live mask uses this instance.
     pub fn with_live_segmenter_meta<T>(&self, op: impl FnOnce(&mut Sam2VideoSegmenter, &LiveEngineMeta) -> Result<T, String>) -> Result<T, String> {
+        self.with_fast_segmenter_meta(FastSlotKind::Live, op)
+    }
+
+    /// Runs `op` with AI Segment's own fast 512 px segmenter: a second instance of the same
+    /// variant, so a click there never touches the live mask's SAM memory.
+    pub fn with_post_scan_fast_segmenter_meta<T>(&self, op: impl FnOnce(&mut Sam2VideoSegmenter, &LiveEngineMeta) -> Result<T, String>) -> Result<T, String> {
+        self.with_fast_segmenter_meta(FastSlotKind::PostScan, op)
+    }
+
+    fn fast_slot(&self, kind: FastSlotKind) -> &Slot<LoadedLiveEngine> {
+        match kind {
+            FastSlotKind::Live => &self.live,
+            FastSlotKind::PostScan => &self.post_fast,
+        }
+    }
+
+    fn with_fast_segmenter_meta<T>(&self, kind: FastSlotKind, op: impl FnOnce(&mut Sam2VideoSegmenter, &LiveEngineMeta) -> Result<T, String>) -> Result<T, String> {
         ensure_hash_cache();
-        let mut guard = self.live.lock().map_err(|_| "Live AI engine lock poisoned".to_string())?;
         let models_dir = effective_models_dir();
         let models_root = live_models_root(&models_dir);
         let runtime_dir = effective_runtime_dir();
-
-        let needs_reload = match guard.as_ref() {
-            Some(loaded) => loaded.models_root != models_root || loaded.runtime_dir != runtime_dir,
-            None => true,
-        };
-        if needs_reload {
-            let loaded = load_live_engine(&models_dir, &models_root, &runtime_dir)?;
-            *guard = Some(loaded);
-        }
-        let loaded = guard.as_mut().ok_or_else(|| "Live AI engine unavailable".to_string())?;
-        let load_ms = (!loaded.load_reported).then(|| {
-            loaded.load_reported = true;
-            loaded.load_ms
-        });
-        let meta = LiveEngineMeta {
-            variant: loaded.variant.dir_name().to_string(),
-            provider: loaded.provider_name.clone(),
-            summary: loaded.summary.clone(),
-            load_ms,
-        };
-        op(&mut loaded.segmenter, &meta)
+        self.fast_slot(kind).with(
+            &self.live_epoch,
+            |loaded| loaded.models_root != models_root || loaded.runtime_dir != runtime_dir,
+            || load_live_engine(&models_dir, &models_root, &runtime_dir, kind),
+            |loaded| {
+                let load_ms = (!loaded.load_reported).then(|| {
+                    loaded.load_reported = true;
+                    loaded.load_ms
+                });
+                let meta = LiveEngineMeta {
+                    variant: loaded.variant.dir_name().to_string(),
+                    provider: loaded.provider_name.clone(),
+                    summary: loaded.summary.clone(),
+                    load_ms,
+                };
+                op(&mut loaded.segmenter, &meta)
+            },
+        )
     }
 }
 
@@ -516,6 +625,49 @@ fn save_selection_cache(path: &Path, cache: &SelectionCache) -> Result<(), Strin
     std::fs::rename(&tmp, path).map_err(|e| format!("save {}: {e}", path.display()))
 }
 
+/// What a user-chosen variant must show before it replaces the benchmark's winner: it passed the
+/// GPU-vs-CPU self-test and ran on the provider it will be loaded with. Loading a variant on an
+/// explicit provider skips the self-test, so the benchmark's record is the only evidence.
+fn override_check(benchmarks: &[CachedVariantBench], variant: ModelVariant, provider: &CachedProvider) -> Result<(), String> {
+    let name = variant.display_name();
+    let Some(b) = benchmarks.iter().find(|b| b.variant == variant.dir_name()) else {
+        return Err(format!("{name} has no benchmark on record"));
+    };
+    if !b.self_test_passed {
+        return Err(format!("{name} failed its GPU self-test"));
+    }
+    if b.mean_tracked_ms.is_none() {
+        return Err(format!("{name} did not complete the benchmark"));
+    }
+    if b.provider.as_deref() != Some(provider.display().as_str()) {
+        return Err(format!(
+            "{name} was only tested on {}, not on {}",
+            b.provider.as_deref().unwrap_or("any provider"),
+            provider.display()
+        ));
+    }
+    Ok(())
+}
+
+/// The user's override when it is installed and passes [`override_check`]; otherwise `None` and
+/// the reason when there was an override that was refused.
+fn accepted_override(
+    cache: &SelectionCache,
+    candidates: &[(ModelVariant, ModelFiles)],
+    provider: &CachedProvider,
+) -> (Option<ModelVariant>, Option<String>) {
+    let Some(v) = cache.user_override_variant.as_deref().and_then(ModelVariant::from_dir_name) else {
+        return (None, None);
+    };
+    if !candidates.iter().any(|(cv, _)| *cv == v) {
+        return (None, None);
+    }
+    match override_check(&cache.benchmarks, v, provider) {
+        Ok(()) => (Some(v), None),
+        Err(why) => (None, Some(why)),
+    }
+}
+
 fn resolve_cached_live_choice(
     cache: &SelectionCache,
     key: &SelectionCacheKey,
@@ -529,12 +681,7 @@ fn resolve_cached_live_choice(
         .auto_chosen_variant
         .as_deref()
         .and_then(ModelVariant::from_dir_name)?;
-    let chosen = cache
-        .user_override_variant
-        .as_deref()
-        .and_then(ModelVariant::from_dir_name)
-        .filter(|v| candidates.iter().any(|(cv, _)| cv == v))
-        .unwrap_or(auto_variant);
+    let chosen = accepted_override(cache, candidates, &provider).0.unwrap_or(auto_variant);
     let mean_ms = cache
         .benchmarks
         .iter()
@@ -544,7 +691,11 @@ fn resolve_cached_live_choice(
     Some((chosen, provider, mean_ms))
 }
 
-fn load_live_engine(models_dir: &Path, models_root: &Path, runtime_dir: &Path) -> Result<LoadedLiveEngine, String> {
+fn postprocess_config(kind: FastSlotKind) -> PostprocessConfig {
+    PostprocessConfig { skip_low_quality_memory: kind.skips_low_quality_memory(), ..PostprocessConfig::default() }
+}
+
+fn load_live_engine(models_dir: &Path, models_root: &Path, runtime_dir: &Path, kind: FastSlotKind) -> Result<LoadedLiveEngine, String> {
     let t0 = std::time::Instant::now();
     let candidates = discover_live_candidates(models_dir, models_root);
     if candidates.is_empty() {
@@ -553,6 +704,7 @@ fn load_live_engine(models_dir: &Path, models_root: &Path, runtime_dir: &Path) -
     let runtime_files = RuntimeFiles::ort_1244_dml_from_dir(runtime_dir);
     runtime_files.verify_all().map_err(|e| format!("ONNX Runtime check failed: {e}"))?;
     let ort = OrtRuntime::init(&runtime_files).map_err(|e| format!("Could not initialize ONNX Runtime: {e}"))?;
+    let config = postprocess_config(kind);
 
     let cache_path = default_selection_cache_path();
     let adapters = hardware_adapters();
@@ -561,13 +713,18 @@ fn load_live_engine(models_dir: &Path, models_root: &Path, runtime_dir: &Path) -
 
     if let Some((chosen, cached_prov, cached_ms)) = resolve_cached_live_choice(&cache, &key, &candidates) {
         if let Some((_, files)) = candidates.iter().find(|(v, _)| *v == chosen) {
-            match Sam2VideoSegmenter::load(&ort, files, cached_prov.to_preference(), PostprocessConfig::default()) {
-                Ok((segmenter, _)) => {
+            match Sam2VideoSegmenter::load(&ort, files, cached_prov.to_preference(), config.clone()) {
+                Ok((mut segmenter, _)) => {
+                    segmenter.set_vision_cache_capacity(kind.vision_cache_capacity());
                     let load_ms = t0.elapsed().as_secs_f32() * 1000.0;
                     let provider_name = segmenter.provider().to_string();
                     let ms_part = cached_ms.map(|m| format!(" ({m:.0} ms/frame)")).unwrap_or_default();
-                    let summary = format!("{} · {}{}", chosen.display_name(), provider_name, ms_part);
-                    log::debug!("live_ai engine loaded from cache in {load_ms:.1}ms: {summary}");
+                    let mut summary = format!("{} · {}{}", chosen.display_name(), provider_name, ms_part);
+                    if let Some(why) = accepted_override(&cache, &candidates, &cached_prov).1 {
+                        log::warn!("Chosen live AI model not used: {why}");
+                        summary = format!("{summary} · chosen model not used: {why}");
+                    }
+                    log::debug!("live_ai engine ({kind:?}) loaded from cache in {load_ms:.1}ms: {summary}");
                     return Ok(LoadedLiveEngine {
                         variant: chosen,
                         models_root: models_root.to_path_buf(),
@@ -588,7 +745,7 @@ fn load_live_engine(models_dir: &Path, models_root: &Path, runtime_dir: &Path) -
         &ort,
         &candidates,
         ExecutionPreference::Auto,
-        PostprocessConfig::default(),
+        config.clone(),
     )
     .map_err(|e| format!("Could not load live SAM 2.1 variant: {e}"))?;
 
@@ -611,27 +768,33 @@ fn load_live_engine(models_dir: &Path, models_root: &Path, runtime_dir: &Path) -
 
     let mut chosen_variant = sel.chosen;
     let mut chosen_ms = sel.mean_tracked_ms;
-    if let Some(override_v) = cache
-        .user_override_variant
-        .as_deref()
-        .and_then(ModelVariant::from_dir_name)
-        .filter(|v| *v != sel.chosen)
-    {
+    let mut refused: Option<String> = None;
+    let (accepted, why) = accepted_override(&cache, &candidates, &auto_provider);
+    refused = refused.or(why);
+    if let Some(override_v) = accepted.filter(|v| *v != sel.chosen) {
         if let Some((_, files)) = candidates.iter().find(|(v, _)| *v == override_v) {
-            if let Ok((override_seg, _)) = Sam2VideoSegmenter::load(&ort, files, auto_provider.to_preference(), PostprocessConfig::default()) {
-                segmenter = override_seg;
-                chosen_variant = override_v;
-                if let Some(ms) = cache.benchmarks.iter().find(|b| b.variant == override_v.dir_name()).and_then(|b| b.mean_tracked_ms) {
-                    chosen_ms = ms;
+            match Sam2VideoSegmenter::load(&ort, files, auto_provider.to_preference(), config.clone()) {
+                Ok((override_seg, _)) => {
+                    segmenter = override_seg;
+                    chosen_variant = override_v;
+                    if let Some(ms) = cache.benchmarks.iter().find(|b| b.variant == override_v.dir_name()).and_then(|b| b.mean_tracked_ms) {
+                        chosen_ms = ms;
+                    }
                 }
+                Err(e) => refused = Some(format!("{} could not be loaded: {e}", override_v.display_name())),
             }
         }
     }
+    segmenter.set_vision_cache_capacity(kind.vision_cache_capacity());
 
     let load_ms = t0.elapsed().as_secs_f32() * 1000.0;
     let provider_name = segmenter.provider().to_string();
-    let summary = format!("{} · {} ({:.0} ms/frame)", chosen_variant.display_name(), provider_name, chosen_ms);
-    log::debug!("live_ai engine benchmarked & loaded in {load_ms:.1}ms: {summary}");
+    let mut summary = format!("{} · {} ({:.0} ms/frame)", chosen_variant.display_name(), provider_name, chosen_ms);
+    if let Some(why) = refused {
+        log::warn!("Chosen live AI model not used: {why}");
+        summary = format!("{summary} · chosen model not used: {why}");
+    }
+    log::debug!("live_ai engine ({kind:?}) benchmarked & loaded in {load_ms:.1}ms: {summary}");
     Ok(LoadedLiveEngine {
         variant: chosen_variant,
         models_root: models_root.to_path_buf(),
@@ -668,7 +831,7 @@ fn load_engine(models_dir: &Path, runtime_dir: &Path) -> Result<LoadedAiEngine, 
 
     if cache.post_scan_key.as_ref() == Some(&key) {
         if let Some(prov) = &cache.post_scan_provider {
-            if let Ok((segmenter, report)) = Sam2VideoSegmenter::load(&ort, &models, prov.to_preference(), PostprocessConfig::default()) {
+            if let Ok((segmenter, report)) = Sam2VideoSegmenter::load(&ort, &models, prov.to_preference(), postprocess_config(FastSlotKind::PostScan)) {
                 return Ok(LoadedAiEngine {
                     models_dir: models_dir.to_path_buf(),
                     runtime_dir: runtime_dir.to_path_buf(),
@@ -679,7 +842,7 @@ fn load_engine(models_dir: &Path, runtime_dir: &Path) -> Result<LoadedAiEngine, 
         }
     }
 
-    let (segmenter, report) = Sam2VideoSegmenter::load(&ort, &models, ExecutionPreference::Auto, PostprocessConfig::default())
+    let (segmenter, report) = Sam2VideoSegmenter::load(&ort, &models, ExecutionPreference::Auto, postprocess_config(FastSlotKind::PostScan))
         .map_err(|e| format!("Could not load SAM 2.1 graphs: {e}"))?;
     cache.post_scan_key = Some(key);
     cache.post_scan_provider = Some(CachedProvider::from_active(segmenter.provider()));
@@ -860,6 +1023,7 @@ pub fn inspect_pack_in(models_dir: &Path, runtime_dir: &Path, engine: Option<&Sh
         live_variant_override,
         live_download_available,
         live_warming_up,
+        live_models_error: None,
     }
 }
 
@@ -1137,51 +1301,171 @@ fn download_runtime_nuget(runtime_dir: &Path) -> Result<(), String> {
     dl_res
 }
 
+/// The network and unpacking steps of a download, so the order and the failure handling of
+/// [`download_pack`] can be tested without a network.
+trait PackFetcher {
+    /// One model variant from the GitHub release into `dest_dir`.
+    fn variant_from_github(&self, variant: ModelVariant, dest_dir: &Path, base_url: &str) -> Result<(), String>;
+    /// The 1024 px model from Hugging Face into `models_dir`.
+    fn model_1024_from_huggingface(&self, models_dir: &Path) -> Result<(), String>;
+    /// The ONNX Runtime + DirectML libraries into `runtime_dir`.
+    fn runtime(&self, runtime_dir: &Path) -> Result<(), String>;
+}
+
+struct NetworkFetcher;
+
+impl PackFetcher for NetworkFetcher {
+    fn variant_from_github(&self, variant: ModelVariant, dest_dir: &Path, base_url: &str) -> Result<(), String> {
+        download_variant_from_github(variant, dest_dir, base_url)
+    }
+    fn model_1024_from_huggingface(&self, models_dir: &Path) -> Result<(), String> {
+        download_1024_from_huggingface(models_dir)
+    }
+    fn runtime(&self, runtime_dir: &Path) -> Result<(), String> {
+        download_runtime_nuget(runtime_dir)
+    }
+}
+
+/// What each part of a full download did. Every part is tried whatever happened before it: a
+/// GitHub that cannot be reached must not keep the runtime away (AI stays blocked without it).
+#[derive(Debug, Default)]
+struct PackDownloadReport {
+    /// The 1024 px model failed from GitHub and from Hugging Face.
+    model_1024: Option<String>,
+    /// The fast 512 px models that did not install, with the reason.
+    live: Vec<(ModelVariant, String)>,
+    runtime: Option<String>,
+}
+
+impl PackDownloadReport {
+    /// One sentence for the user about the fast 512 px models, if any is missing.
+    fn live_message(&self) -> Option<String> {
+        if self.live.is_empty() {
+            return None;
+        }
+        let names = self.live.iter().map(|(v, _)| v.display_name()).collect::<Vec<_>>().join(", ");
+        Some(format!("{names} could not be downloaded from GitHub ({})", self.live[0].1))
+    }
+
+    /// The failures that block AI altogether (no 1024 px model, no runtime).
+    fn blocking_message(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        if let Some(e) = &self.model_1024 {
+            parts.push(e.clone());
+        }
+        if let Some(e) = &self.runtime {
+            parts.push(format!("ONNX Runtime download failed ({e})"));
+        }
+        (!parts.is_empty()).then(|| parts.join("; "))
+    }
+}
+
+fn run_pack_download(
+    fetcher: &dyn PackFetcher,
+    models_dir: &Path,
+    runtime_dir: &Path,
+    live_root: &Path,
+    base_url: &str,
+) -> PackDownloadReport {
+    let mut report = PackDownloadReport::default();
+    if let Err(gh_err) = fetcher.variant_from_github(ModelVariant::Sam21Tiny1024Fp32, models_dir, base_url) {
+        if let Err(hf_err) = fetcher.model_1024_from_huggingface(models_dir) {
+            report.model_1024 = Some(format!(
+                "GitHub AI model download failed ({gh_err}); Hugging Face fallback failed ({hf_err})"
+            ));
+        }
+    }
+    for &variant in &DEFAULT_LIVE_VARIANTS {
+        let dest = live_root.join(variant.dir_name());
+        if let Err(e) = fetcher.variant_from_github(variant, &dest, base_url) {
+            report.live.push((variant, e));
+        }
+    }
+    if let Err(e) = fetcher.runtime(runtime_dir) {
+        report.runtime = Some(e);
+    }
+    report
+}
+
 /// Downloads the pinned SAM 2.1 models (1024 px + default 512 px `mem2` FP16/FP32 from GitHub
 /// release `ai-models-sam21-v1`, with Hugging Face fallback for 1024 px) and ONNX Runtime +
 /// DirectML NuGet packages after user consent, and verifies every SHA-256 checksum.
+///
+/// A fast 512 px model that cannot be fetched is not fatal: the 1024 px model and the runtime are
+/// still installed (the live mask then runs on the 1024 px model) and the returned status says
+/// why in [`AiPackStatus::live_models_error`]. Only a missing 1024 px model or runtime fails the
+/// call.
 pub fn download_pack() -> Result<AiPackStatus, String> {
     let models_dir = effective_models_dir();
     let runtime_dir = effective_runtime_dir();
     let live_root = live_models_root(&models_dir);
-    let base_url = release_base_url();
+    let report = run_pack_download(&NetworkFetcher, &models_dir, &runtime_dir, &live_root, &release_base_url());
+    finish_pack_download(report, &models_dir, &runtime_dir, &live_root)
+}
 
-    if let Err(gh_err) = download_variant_from_github(ModelVariant::Sam21Tiny1024Fp32, &models_dir, &base_url) {
-        download_1024_from_huggingface(&models_dir).map_err(|hf_err| {
-            format!("GitHub AI model download failed ({gh_err}); Hugging Face fallback failed ({hf_err})")
-        })?;
+fn finish_pack_download(
+    report: PackDownloadReport,
+    models_dir: &Path,
+    runtime_dir: &Path,
+    live_root: &Path,
+) -> Result<AiPackStatus, String> {
+    if let Some(blocking) = report.blocking_message() {
+        return Err(match report.live_message() {
+            Some(live) => format!("{blocking}; {live}"),
+            None => blocking,
+        });
     }
-    for &variant in &DEFAULT_LIVE_VARIANTS {
-        let dest = live_root.join(variant.dir_name());
-        download_variant_from_github(variant, &dest, &base_url)?;
-    }
-    download_runtime_nuget(&runtime_dir)?;
-
-    ModelFiles::sam21_tiny_from_dir(&models_dir)
+    ModelFiles::sam21_tiny_from_dir(models_dir)
         .verify_all()
         .map_err(|e| format!("Downloaded AI model checksum verification failed: {e}"))?;
-    RuntimeFiles::ort_1244_dml_from_dir(&runtime_dir)
+    RuntimeFiles::ort_1244_dml_from_dir(runtime_dir)
         .verify_all()
         .map_err(|e| format!("Downloaded ONNX Runtime checksum verification failed: {e}"))?;
+    let mut live_errors: Vec<String> = report.live_message().into_iter().collect();
     for &variant in &DEFAULT_LIVE_VARIANTS {
-        ModelFiles::for_variant(variant, live_root.join(variant.dir_name()))
-            .verify_all()
-            .map_err(|e| format!("Downloaded {} checksum verification failed: {e}", variant.dir_name()))?;
+        if report.live.iter().any(|(v, _)| *v == variant) {
+            continue;
+        }
+        if let Err(e) = ModelFiles::for_variant(variant, live_root.join(variant.dir_name())).verify_all() {
+            live_errors.push(format!("Downloaded {} checksum verification failed: {e}", variant.dir_name()));
+        }
     }
-
-    Ok(inspect_pack_in(&models_dir, &runtime_dir, None))
+    let mut status = inspect_pack_in(models_dir, runtime_dir, None);
+    if !live_errors.is_empty() {
+        status.live_models_error = Some(live_errors.join("; "));
+    }
+    Ok(status)
 }
 
 fn download_live_variants(variants: &[ModelVariant]) -> Result<AiPackStatus, String> {
-    let models_dir = effective_models_dir();
-    let runtime_dir = effective_runtime_dir();
-    let live_root = live_models_root(&models_dir);
-    let base_url = release_base_url();
+    download_live_variants_with(&NetworkFetcher, variants, &effective_models_dir(), &effective_runtime_dir(), &release_base_url())
+}
+
+/// Tries every variant; one that fails does not stop the next. An error only when none installed.
+fn download_live_variants_with(
+    fetcher: &dyn PackFetcher,
+    variants: &[ModelVariant],
+    models_dir: &Path,
+    runtime_dir: &Path,
+    base_url: &str,
+) -> Result<AiPackStatus, String> {
+    let live_root = live_models_root(models_dir);
+    let mut failed: Vec<(ModelVariant, String)> = Vec::new();
     for &variant in variants {
         let dest = live_root.join(variant.dir_name());
-        download_variant_from_github(variant, &dest, &base_url)?;
+        if let Err(e) = fetcher.variant_from_github(variant, &dest, base_url) {
+            failed.push((variant, e));
+        }
     }
-    Ok(inspect_pack_in(&models_dir, &runtime_dir, None))
+    let report = PackDownloadReport { live: failed, ..Default::default() };
+    let mut status = inspect_pack_in(models_dir, runtime_dir, None);
+    if let Some(msg) = report.live_message() {
+        if report.live.len() == variants.len() {
+            return Err(msg);
+        }
+        status.live_models_error = Some(msg);
+    }
+    Ok(status)
 }
 
 /// Downloads, verifies, and installs the default 512 px Live AI models (`mem2` FP16 + FP32) from
@@ -1381,13 +1665,13 @@ mod tests {
             benchmarks: vec![
                 CachedVariantBench {
                     variant: ModelVariant::Sam21Tiny512Mem2Fp16.dir_name().into(),
-                    provider: Some("DirectML".into()),
+                    provider: Some("DirectML (device 0: Radeon 890M)".into()),
                     self_test_passed: true,
                     mean_tracked_ms: Some(123.0),
                 },
                 CachedVariantBench {
                     variant: ModelVariant::Sam21Tiny512Mem2Fp32.dir_name().into(),
-                    provider: Some("DirectML".into()),
+                    provider: Some("DirectML (device 0: Radeon 890M)".into()),
                     self_test_passed: true,
                     mean_tracked_ms: Some(154.0),
                 },
@@ -1438,5 +1722,285 @@ mod tests {
         assert_eq!(std::fs::read(&sentinel).unwrap(), b"existing-ok");
         assert!(release_base_url().starts_with("https://github.com/Pixelplanet/scancraft/releases/download/"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ----- engine slots ---------------------------------------------------------------------
+
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    /// Runs `f` on a thread and fails (instead of hanging the suite) when it takes over 10 s.
+    fn within_10s<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        rx.recv_timeout(Duration::from_secs(10)).expect("call blocked on a held engine lock")
+    }
+
+    #[test]
+    fn a_slot_reloads_only_when_its_epoch_moves_or_it_is_stale() {
+        let slot: Slot<u32> = Slot::default();
+        let epoch = AtomicU64::new(0);
+        let loads = std::cell::Cell::new(0);
+        let get = |slot: &Slot<u32>, stale: bool| {
+            slot.with(&epoch, |_| stale, || {
+                loads.set(loads.get() + 1);
+                Ok(loads.get())
+            }, |v| Ok(*v))
+            .unwrap()
+        };
+        assert_eq!(get(&slot, false), 1);
+        assert_eq!(get(&slot, false), 1, "no change: no reload");
+        epoch.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(get(&slot, false), 2, "a moved epoch reloads");
+        assert_eq!(get(&slot, true), 3, "a stale value reloads");
+        slot.drop_value();
+        assert_eq!(get(&slot, false), 4, "an unloaded slot loads");
+        // A failing load leaves the slot empty and reports the error.
+        epoch.fetch_add(1, Ordering::SeqCst);
+        let err = slot.with(&epoch, |_| false, || Err::<u32, _>("no models".into()), |v| Ok(*v)).unwrap_err();
+        assert_eq!(err, "no models");
+        assert!(slot.peek(|v| *v).is_none());
+    }
+
+    #[test]
+    fn status_reads_do_not_wait_for_a_load_in_progress() {
+        let engine = Arc::new(SharedAiEngine::default());
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let loader = {
+            let engine = Arc::clone(&engine);
+            std::thread::spawn(move || {
+                let _ = engine.live.with(
+                    &engine.live_epoch,
+                    |_| false,
+                    || {
+                        started_tx.send(()).unwrap();
+                        let _ = release_rx.recv();
+                        Err("stopped".to_string())
+                    },
+                    |_| Ok(()),
+                );
+            })
+        };
+        started_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        // While the "load" runs (a real one takes ~20 s), none of the UI thread's reads may wait.
+        let e = Arc::clone(&engine);
+        within_10s(move || {
+            assert!(e.live_summary().is_none());
+            assert!(e.active_live_variant().is_none());
+            assert!(e.provider_summary().is_none());
+            assert!(e.is_live_loaded(), "a busy slot counts as loaded: no second warm-up starts");
+            e.clear_vision_caches();
+        });
+        release_tx.send(()).unwrap();
+        loader.join().unwrap();
+        assert!(!engine.is_live_loaded());
+    }
+
+    #[test]
+    fn changing_the_live_variant_never_waits_for_a_busy_live_slot() {
+        let dir = std::env::temp_dir().join(format!("scancraft-override-busy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache_path = dir.join("selection-cache.json");
+        let engine = Arc::new(SharedAiEngine::default());
+        // The slot is held, as a warm-up holds it while the models load.
+        let held = engine.live.cell.lock().unwrap();
+        let before = engine.live_epoch.load(Ordering::SeqCst);
+        {
+            let (e, path) = (Arc::clone(&engine), cache_path.clone());
+            within_10s(move || e.set_live_variant_override_at(&path, Some(ModelVariant::Sam21Tiny512Mem2Fp32)).unwrap());
+        }
+        drop(held);
+        assert_eq!(engine.live_epoch.load(Ordering::SeqCst), before + 1, "both fast engines reload on next use");
+        let saved = load_selection_cache(&cache_path).unwrap();
+        assert_eq!(saved.user_override_variant.as_deref(), Some(ModelVariant::Sam21Tiny512Mem2Fp32.dir_name()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn post_scan_fast_mode_has_its_own_segmenter_slot() {
+        let engine = SharedAiEngine::default();
+        let live = engine.fast_slot(FastSlotKind::Live) as *const Slot<LoadedLiveEngine>;
+        let post = engine.fast_slot(FastSlotKind::PostScan) as *const Slot<LoadedLiveEngine>;
+        assert_ne!(live, post, "AI Segment's clicks must not reset the live mask's SAM memory");
+        assert_eq!(live, &engine.live as *const _);
+
+        // Holding the live mask's segmenter (a stream running) does not make AI Segment wait:
+        // it fails or loads on its own (no models here), but returns.
+        let engine = Arc::new(engine);
+        let held = engine.live.cell.lock().unwrap();
+        let e = Arc::clone(&engine);
+        let res = within_10s(move || e.with_post_scan_fast_segmenter_meta(|_, _| Ok(())));
+        drop(held);
+        assert!(res.is_err(), "no models in the test environment");
+    }
+
+    #[test]
+    fn live_segmenter_keeps_no_vision_cache_and_post_scan_keeps_one() {
+        assert_eq!(FastSlotKind::Live.vision_cache_capacity(), 0);
+        assert_eq!(FastSlotKind::PostScan.vision_cache_capacity(), scancraft_segment::DEFAULT_VISION_CACHE_CAP);
+        // The memory-skip gate: the validated behaviour (off) for post-scan, on only for live.
+        if std::env::var_os("SCANCRAFT_SAM2_MEMORY_GATE").is_none() {
+            assert!(FastSlotKind::Live.skips_low_quality_memory());
+            assert!(!FastSlotKind::PostScan.skips_low_quality_memory());
+            assert!(!postprocess_config(FastSlotKind::PostScan).skip_low_quality_memory);
+            assert!(postprocess_config(FastSlotKind::Live).skip_low_quality_memory);
+        }
+    }
+
+    // ----- chosen variant must have passed its self-test -------------------------------------
+
+    #[test]
+    fn a_chosen_variant_without_a_passed_self_test_is_not_used() {
+        let adapters = vec![CachedAdapter {
+            device_id: 0,
+            name: "Radeon 890M".into(),
+            vendor_id: 0x1002,
+            device_pci_id: 0x150E,
+            driver_version: None,
+        }];
+        let fp16 = ModelVariant::Sam21Tiny512Mem2Fp16;
+        let fp32 = ModelVariant::Sam21Tiny512Mem2Fp32;
+        let cands = vec![
+            (fp16, ModelFiles::for_variant(fp16, Path::new("/m/fp16"))),
+            (fp32, ModelFiles::for_variant(fp32, Path::new("/m/fp32"))),
+        ];
+        let key = build_cache_key(&cands, &adapters);
+        let dml = CachedProvider::DirectMl { device_id: 0, adapter_name: "Radeon 890M".into() };
+        let bench = |v: ModelVariant, provider: &str, passed: bool, ms: Option<f32>| CachedVariantBench {
+            variant: v.dir_name().into(),
+            provider: Some(provider.into()),
+            self_test_passed: passed,
+            mean_tracked_ms: ms,
+        };
+        let dml_name = dml.display();
+        let mut cache = SelectionCache {
+            key: Some(key.clone()),
+            auto_chosen_variant: Some(fp16.dir_name().into()),
+            auto_provider: Some(dml.clone()),
+            auto_mean_ms: Some(120.0),
+            benchmarks: vec![bench(fp16, &dml_name, true, Some(120.0)), bench(fp32, &dml_name, true, Some(150.0))],
+            user_override_variant: Some(fp32.dir_name().into()),
+            ..Default::default()
+        };
+        // Passed on the provider it loads with: used.
+        assert_eq!(resolve_cached_live_choice(&cache, &key, &cands).unwrap().0, fp32);
+        assert!(accepted_override(&cache, &cands, &dml).1.is_none());
+
+        // Failed its GPU self-test (the benchmark then fell back to CPU): the auto choice stays.
+        cache.benchmarks[1] = bench(fp32, "CPU", false, Some(900.0));
+        assert_eq!(resolve_cached_live_choice(&cache, &key, &cands).unwrap().0, fp16);
+        let (accepted, why) = accepted_override(&cache, &cands, &dml);
+        assert!(accepted.is_none());
+        assert!(why.unwrap().contains("failed its GPU self-test"));
+
+        // Passed, but only on another provider than the one it would be loaded on.
+        cache.benchmarks[1] = bench(fp32, "CPU", true, Some(900.0));
+        assert_eq!(resolve_cached_live_choice(&cache, &key, &cands).unwrap().0, fp16);
+        assert!(accepted_override(&cache, &cands, &dml).1.unwrap().contains("only tested on CPU"));
+
+        // No benchmark on record at all.
+        cache.benchmarks.truncate(1);
+        assert_eq!(resolve_cached_live_choice(&cache, &key, &cands).unwrap().0, fp16);
+        assert!(accepted_override(&cache, &cands, &dml).1.unwrap().contains("no benchmark"));
+
+        // An override for a variant that is not installed is simply ignored (no message).
+        cache.user_override_variant = Some(ModelVariant::Sam21Tiny512Mem4Fp16.dir_name().into());
+        assert_eq!(accepted_override(&cache, &cands, &dml), (None, None));
+    }
+
+    // ----- downloads with a stubbed network --------------------------------------------------
+
+    /// Records every call; the GitHub fetch of the listed variants fails, the rest pretends to work.
+    struct StubFetcher {
+        github_fails_for: Vec<ModelVariant>,
+        hf_ok: bool,
+        runtime_ok: bool,
+        calls: Mutex<Vec<String>>,
+    }
+
+    impl StubFetcher {
+        fn new(github_fails_for: &[ModelVariant], hf_ok: bool, runtime_ok: bool) -> Self {
+            Self { github_fails_for: github_fails_for.to_vec(), hf_ok, runtime_ok, calls: Mutex::new(Vec::new()) }
+        }
+        fn called(&self, what: &str) -> bool {
+            self.calls.lock().unwrap().iter().any(|c| c == what)
+        }
+    }
+
+    impl PackFetcher for StubFetcher {
+        fn variant_from_github(&self, variant: ModelVariant, _dest: &Path, _base: &str) -> Result<(), String> {
+            self.calls.lock().unwrap().push(format!("github:{}", variant.dir_name()));
+            if self.github_fails_for.contains(&variant) {
+                Err("Download failed (exit code: 6) for github".to_string())
+            } else {
+                Ok(())
+            }
+        }
+        fn model_1024_from_huggingface(&self, _dir: &Path) -> Result<(), String> {
+            self.calls.lock().unwrap().push("hf".to_string());
+            if self.hf_ok { Ok(()) } else { Err("hf unreachable".to_string()) }
+        }
+        fn runtime(&self, _dir: &Path) -> Result<(), String> {
+            self.calls.lock().unwrap().push("runtime".to_string());
+            if self.runtime_ok { Ok(()) } else { Err("nuget unreachable".to_string()) }
+        }
+    }
+
+    const ALL_GITHUB: [ModelVariant; 3] = [
+        ModelVariant::Sam21Tiny1024Fp32,
+        ModelVariant::Sam21Tiny512Mem2Fp16,
+        ModelVariant::Sam21Tiny512Mem2Fp32,
+    ];
+
+    #[test]
+    fn github_down_still_fetches_the_runtime_and_names_the_missing_live_models() {
+        // GitHub unreachable: the 1024 px model comes from Hugging Face, both 512 px models fail.
+        // Before the fix the first 512 px failure returned early and the runtime was never fetched.
+        let fetcher = StubFetcher::new(&ALL_GITHUB, true, true);
+        let root = Path::new("/nonexistent/scancraft-ai");
+        let report = run_pack_download(&fetcher, &root.join("m/sam21-tiny-video-onnx"), &root.join("rt"), &root.join("m"), "https://x");
+        assert!(fetcher.called("hf"));
+        assert!(fetcher.called("runtime"), "the runtime must be fetched whatever happened to the live models");
+        assert!(report.model_1024.is_none() && report.runtime.is_none());
+        assert_eq!(report.live.len(), 2);
+        assert!(report.blocking_message().is_none(), "missing live models do not block AI");
+        let live = report.live_message().unwrap();
+        assert!(live.contains("512") && live.contains("exit code: 6"), "{live}");
+    }
+
+    #[test]
+    fn a_missing_1024_model_or_runtime_is_reported_as_blocking_but_the_rest_still_runs() {
+        let fetcher = StubFetcher::new(&ALL_GITHUB, false, false);
+        let root = Path::new("/nonexistent/scancraft-ai");
+        let report = run_pack_download(&fetcher, &root.join("m/sam21-tiny-video-onnx"), &root.join("rt"), &root.join("m"), "https://x");
+        assert!(fetcher.called("github:sam21-tiny-512-mem2-fp16") && fetcher.called("runtime"));
+        let msg = report.blocking_message().unwrap();
+        assert!(msg.contains("Hugging Face fallback failed") && msg.contains("nuget unreachable"), "{msg}");
+        let err = finish_pack_download(report, &root.join("m/sam21-tiny-video-onnx"), &root.join("rt"), &root.join("m")).unwrap_err();
+        assert!(err.contains("512"), "the live models' reason is not lost: {err}");
+
+        // Everything reachable: nothing to report.
+        let ok = StubFetcher::new(&[], true, true);
+        let report = run_pack_download(&ok, &root.join("m/sam21-tiny-video-onnx"), &root.join("rt"), &root.join("m"), "https://x");
+        assert!(report.blocking_message().is_none() && report.live_message().is_none());
+        assert!(!ok.called("hf"));
+    }
+
+    #[test]
+    fn the_512_only_download_tries_every_variant_and_says_which_failed() {
+        let root = Path::new("/nonexistent/scancraft-ai");
+        let models = root.join("m/sam21-tiny-video-onnx");
+        // Both fail: an error with the reason.
+        let both = StubFetcher::new(&ALL_GITHUB, true, true);
+        let err = download_live_variants_with(&both, &DEFAULT_LIVE_VARIANTS, &models, &root.join("rt"), "https://x").unwrap_err();
+        assert!(err.contains("exit code: 6"), "{err}");
+        assert!(both.called("github:sam21-tiny-512-mem2-fp32"), "the second variant is still tried");
+        // One fails: the call succeeds and the status names what is missing.
+        let one = StubFetcher::new(&[ModelVariant::Sam21Tiny512Mem2Fp16], true, true);
+        let status = download_live_variants_with(&one, &DEFAULT_LIVE_VARIANTS, &models, &root.join("rt"), "https://x").unwrap();
+        assert!(status.live_models_error.unwrap().contains("exit code: 6"));
     }
 }
