@@ -193,11 +193,13 @@ impl FastSlotKind {
 /// value loads (seconds) and while `op` runs, so status readers use `try_lock`.
 struct Slot<T> {
     cell: Mutex<Option<(u64, T)>>,
+    /// Set by a caller that found the slot busy and wanted its cache cleared: the next run does it.
+    clear_requested: AtomicBool,
 }
 
 impl<T> Default for Slot<T> {
     fn default() -> Self {
-        Self { cell: Mutex::new(None) }
+        Self { cell: Mutex::new(None), clear_requested: AtomicBool::new(false) }
     }
 }
 
@@ -232,6 +234,33 @@ impl<T> Slot<T> {
     fn peek<R>(&self, f: impl FnOnce(&T) -> R) -> Option<R> {
         let guard = self.cell.try_lock().ok()?;
         guard.as_ref().map(|(_, v)| f(v))
+    }
+
+    /// Like [`Slot::peek`], but a value loaded for an older `epoch` counts as not loaded: it
+    /// reloads at the next use, so what it reports is no longer what will run.
+    fn peek_current<R>(&self, epoch: &AtomicU64, f: impl FnOnce(&T) -> R) -> Option<R> {
+        let guard = self.cell.try_lock().ok()?;
+        let now = epoch.load(Ordering::SeqCst);
+        guard.as_ref().filter(|(loaded, _)| *loaded == now).map(|(_, v)| f(v))
+    }
+
+    /// Runs `clear` on the value now when the slot is free, else asks the next run to do it
+    /// (see [`Slot::take_clear_request`]).
+    fn clear_or_defer(&self, clear: impl FnOnce(&mut T)) {
+        match self.cell.try_lock() {
+            Ok(mut guard) => {
+                self.clear_requested.store(false, Ordering::SeqCst);
+                if let Some((_, v)) = guard.as_mut() {
+                    clear(v);
+                }
+            }
+            Err(_) => self.clear_requested.store(true, Ordering::SeqCst),
+        }
+    }
+
+    /// True once after a deferred clear was requested; the caller holds the slot (inside `op`).
+    fn take_clear_request(&self) -> bool {
+        self.clear_requested.swap(false, Ordering::SeqCst)
     }
 
     fn is_busy(&self) -> bool {
@@ -295,17 +324,17 @@ impl SharedAiEngine {
     }
 
     pub fn live_summary(&self) -> Option<String> {
-        self.live.peek(|loaded| loaded.summary.clone())
+        self.live.peek_current(&self.live_epoch, |loaded| loaded.summary.clone())
     }
 
     pub fn active_live_variant(&self) -> Option<ModelVariant> {
-        self.live.peek(|l| l.variant)
+        self.live.peek_current(&self.live_epoch, |l| l.variant)
     }
 
     /// True while the live engine is loaded, or in use / loading right now (the caller must not
     /// start another load).
     pub fn is_live_loaded(&self) -> bool {
-        self.live.peek(|_| ()).is_some() || self.live.is_busy()
+        self.live.peek_current(&self.live_epoch, |_| ()).is_some() || self.live.is_busy()
     }
 
     pub fn is_live_warming_up(&self) -> bool {
@@ -371,19 +400,12 @@ impl SharedAiEngine {
     }
 
     pub fn clear_vision_caches(&self) {
-        // `try_lock`: a busy slot is in use right now and clears its own cache at the next run.
+        // Never waits: a busy slot (a load or a running job) is marked and clears its cache at the
+        // start of its next run.
         for slot in [&self.live, &self.post_fast] {
-            if let Ok(mut guard) = slot.cell.try_lock() {
-                if let Some((_, l)) = guard.as_mut() {
-                    l.segmenter.clear_vision_cache();
-                }
-            }
+            slot.clear_or_defer(|l| l.segmenter.clear_vision_cache());
         }
-        if let Ok(mut guard) = self.inner.cell.try_lock() {
-            if let Some((_, l)) = guard.as_mut() {
-                l.segmenter.clear_vision_cache();
-            }
-        }
+        self.inner.clear_or_defer(|l| l.segmenter.clear_vision_cache());
     }
 
     /// Runs `op` with the loaded, SHA-256 verified [`Sam2VideoSegmenter`] (1024 px post-scan
@@ -397,6 +419,9 @@ impl SharedAiEngine {
             |loaded| loaded.models_dir != models_dir || loaded.runtime_dir != runtime_dir,
             || load_engine(&models_dir, &runtime_dir),
             |loaded| {
+                if self.inner.take_clear_request() {
+                    loaded.segmenter.clear_vision_cache();
+                }
                 let summary = format_provider(loaded.segmenter.provider(), loaded.report.as_ref());
                 op(&mut loaded.segmenter, &summary)
             },
@@ -439,6 +464,9 @@ impl SharedAiEngine {
             |loaded| loaded.models_root != models_root || loaded.runtime_dir != runtime_dir,
             || load_live_engine(&models_dir, &models_root, &runtime_dir, kind),
             |loaded| {
+                if self.fast_slot(kind).take_clear_request() {
+                    loaded.segmenter.clear_vision_cache();
+                }
                 let load_ms = (!loaded.load_reported).then(|| {
                     loaded.load_reported = true;
                     loaded.load_ms
@@ -1025,6 +1053,20 @@ pub fn inspect_pack_in(models_dir: &Path, runtime_dir: &Path, engine: Option<&Sh
         live_warming_up,
         live_models_error: None,
     }
+}
+
+/// A fresh status keeps the reason the last download gave for missing fast models for as long as
+/// nothing was installed since (same folder, same installed variants): a plain refresh reads the
+/// disk and cannot know why a file is absent.
+pub fn carry_live_models_error(previous: &AiPackStatus, mut fresh: AiPackStatus) -> AiPackStatus {
+    if fresh.live_models_error.is_none()
+        && previous.models_dir == fresh.models_dir
+        && previous.installed_live_variants == fresh.installed_live_variants
+        && previous.mem4_models_ready == fresh.mem4_models_ready
+    {
+        fresh.live_models_error = previous.live_models_error.clone();
+    }
+    fresh
 }
 
 pub fn inspect_pack(engine: Option<&SharedAiEngine>) -> AiPackStatus {
@@ -1762,6 +1804,59 @@ mod tests {
         let err = slot.with(&epoch, |_| false, || Err::<u32, _>("no models".into()), |v| Ok(*v)).unwrap_err();
         assert_eq!(err, "no models");
         assert!(slot.peek(|v| *v).is_none());
+    }
+
+    #[test]
+    fn a_loaded_engine_of_an_older_epoch_reads_as_not_loaded() {
+        let engine = SharedAiEngine::default();
+        engine.live.with(&engine.live_epoch, |_| false, || Err::<LoadedLiveEngine, _>("x".into()), |_| Ok(())).unwrap_err();
+        // Same semantics on a plain slot: reports follow what will run, not what is stored.
+        let slot: Slot<u32> = Slot::default();
+        let epoch = AtomicU64::new(0);
+        slot.with(&epoch, |_| false, || Ok(7), |_| Ok(())).unwrap();
+        assert_eq!(slot.peek_current(&epoch, |v| *v), Some(7));
+        epoch.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(slot.peek(|v| *v), Some(7), "the stale value is still stored");
+        assert_eq!(slot.peek_current(&epoch, |v| *v), None, "but a variant change makes it count as unloaded");
+        // So the live engine's readers say "not loaded" after a change and a warm-up is allowed.
+        assert!(!engine.is_live_loaded());
+        assert!(engine.live_summary().is_none() && engine.active_live_variant().is_none());
+    }
+
+    #[test]
+    fn a_cache_clear_that_finds_the_slot_busy_is_done_by_its_next_run() {
+        let slot: Slot<u32> = Slot::default();
+        let epoch = AtomicU64::new(0);
+        slot.with(&epoch, |_| false, || Ok(5), |_| Ok(())).unwrap();
+        let cleared = std::cell::Cell::new(0);
+        // Free slot: cleared at once, nothing left pending.
+        slot.clear_or_defer(|_| cleared.set(cleared.get() + 1));
+        assert_eq!(cleared.get(), 1);
+        assert!(!slot.take_clear_request());
+        // Busy slot: the request is remembered, the next run takes it exactly once.
+        {
+            let _held = slot.cell.lock().unwrap();
+            slot.clear_or_defer(|_| cleared.set(cleared.get() + 1));
+        }
+        assert_eq!(cleared.get(), 1, "not run on a busy slot");
+        assert!(slot.take_clear_request(), "the next run must clear");
+        assert!(!slot.take_clear_request(), "and only once");
+    }
+
+    #[test]
+    fn a_refresh_keeps_the_download_error_until_something_is_installed() {
+        let dir = std::env::temp_dir().join(format!("scancraft-carry-err-{}", std::process::id()));
+        let mut previous = inspect_pack_in(&dir.join("m"), &dir.join("r"), None);
+        previous.live_models_error = Some("512 px mem2 FP16 could not be downloaded".into());
+        let fresh = inspect_pack_in(&dir.join("m"), &dir.join("r"), None);
+        assert_eq!(carry_live_models_error(&previous, fresh.clone()).live_models_error, previous.live_models_error);
+        // Something got installed since: the old reason no longer applies.
+        let mut installed = fresh.clone();
+        installed.installed_live_variants.push(ModelVariant::Sam21Tiny512Mem2Fp16);
+        assert!(carry_live_models_error(&previous, installed).live_models_error.is_none());
+        // Another folder: not carried either.
+        let other = inspect_pack_in(&dir.join("m2"), &dir.join("r"), None);
+        assert!(carry_live_models_error(&previous, other).live_models_error.is_none());
     }
 
     #[test]

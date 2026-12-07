@@ -153,3 +153,27 @@ cargo test --release -j$(nproc) -p scancraft-segment --lib
 cargo test --release -j$(nproc) -p scancraft --bin scancraft -- ai_pack:: a_live_model_change the_download_status_line
 cargo test --release -j$(nproc) --workspace
 ```
+
+## 9. Review fixes (second review, run 3)
+
+The second review found three problems in the first round's fixes. Each was checked against the
+code first; all three held.
+
+1. **Medium, fixed: a variant change left a stale engine reading as loaded.** `set_live_variant_override`
+   only bumps `live_epoch`; the old engine stayed in the slot, so `is_live_loaded()` was true (no
+   warm-up), `live_summary()` / `active_live_variant()` kept naming the old model, and the new one
+   loaded on the first live frame of the next stream. Now `Slot::peek_current(epoch, ..)` counts a
+   value loaded for an older epoch as not loaded; the three readers use it; and
+   `ScanCraftApp::set_live_ai_variant` calls `warm_up_live()` after the bump, so the chosen variant
+   loads in the background. Test: `a_loaded_engine_of_an_older_epoch_reads_as_not_loaded`.
+2. **Low, fixed: a busy slot never cleared its vision cache.** The comment promised a clear "at the
+   next run" that nothing did. `Slot::clear_or_defer` clears at once when the slot is free, else sets
+   a flag; `with_segmenter` and `with_fast_segmenter_meta` take it (`take_clear_request`) at the
+   start of their next run. Test: `a_cache_clear_that_finds_the_slot_busy_is_done_by_its_next_run`.
+3. **Low, fixed: `live_models_error` lost on the next refresh.** `ScanCraftApp::refresh_ai_status`
+   now passes the fresh disk status through `ai_pack::carry_live_models_error`, which keeps the last
+   download's reason while the folder, the installed fast variants and the mem4 state are unchanged
+   (an install changes them, so the reason clears itself). Test:
+   `a_refresh_keeps_the_download_error_until_something_is_installed`.
+
+Not changed: the review's narrow-window note (downloads allowed while a stream runs).

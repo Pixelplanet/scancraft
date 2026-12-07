@@ -3379,7 +3379,8 @@ impl ScanCraftApp {
     // ------------------------------------------------------------------ AI segment & AI Pack
 
     pub fn refresh_ai_status(&mut self) {
-        self.ai_status = crate::ai_pack::inspect_pack(Some(&self.ai_engine));
+        let fresh = crate::ai_pack::inspect_pack(Some(&self.ai_engine));
+        self.ai_status = crate::ai_pack::carry_live_models_error(&self.ai_status, fresh);
     }
 
     pub fn download_ai_pack(&mut self) {
@@ -3564,6 +3565,9 @@ impl ScanCraftApp {
             Ok(()) => {
                 let had_lock = self.live_ai.is_enabled();
                 self.drop_live_lock_for_engine_change();
+                // The loaded engine is out of date now: load the chosen variant in the background
+                // instead of stalling the next stream's first frame.
+                self.ai_engine.warm_up_live();
                 self.refresh_ai_status();
                 let name = variant.map_or("Auto (fastest)".to_string(), |v| v.display_name().to_string());
                 let hint = if had_lock { " · click the object again to lock it" } else { "" };
