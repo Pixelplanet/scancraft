@@ -912,6 +912,27 @@ impl Drop for TestWorkRoot {
     }
 }
 
+/// Marks the connect message that says the laser modes are off over this USB link.
+const LASER_OFF_OVER_USB: &str = "Cross Lines and Single Line are not available";
+
+/// "Connected to POP 4 (USB)", with the reason when the link leaves out the laser modes the
+/// scanner has over Wi-Fi (USB without its HID command route): the user sees why they are
+/// greyed out, not only the log.
+fn connect_message(info: &scancraft_driver::DeviceInfo, capabilities: &scancraft_driver::ScannerCapabilities) -> String {
+    use scancraft_driver::{Availability, LightSource};
+    let mut message = format!("Connected to {} ({})", info.model, info.active_transport.description());
+    if matches!(info.active_transport, scancraft_driver::DeviceTransport::Usb { .. }) {
+        let off = |light| match capabilities.modes.light(light) {
+            Availability::NotImplemented(why) => Some(why),
+            _ => None,
+        };
+        if let (Some(why), Some(_)) = (off(LightSource::CrossLines), off(LightSource::SingleLine)) {
+            message = format!("{message} · {LASER_OFF_OVER_USB} over this USB link: {why}");
+        }
+    }
+    message
+}
+
 impl ScanCraftApp {
     /// `mock_modes`: development, `--mock-modes pop4` — give the simulator another device's mode
     /// table *before* anything connects (including `StartConnection::Mock`). The driver reports
@@ -1925,7 +1946,8 @@ impl ScanCraftApp {
                 }
                 DeviceEvent::Connected { device, info, capabilities, driver_id } => {
                     self.connecting = false;
-                    let message = format!("Connected to {} ({})", info.model, info.active_transport.description());
+                    let message = connect_message(&info, &capabilities);
+                    let tone = if message.contains(LASER_OFF_OVER_USB) { Tone::Warning } else { Tone::Success };
                     let conn = Connection { device, info, capabilities, driver_id };
                     self.scanner_wifi = Default::default();
                     self.settings.min_mm = conn.info.recommended_distance_range_mm.0.min(self.settings.min_mm);
@@ -1939,7 +1961,7 @@ impl ScanCraftApp {
                     self.scan_config.color_texture = has_rgb;
                     self.apply_preset();
                     self.selection = Some(Node::Device);
-                    self.say(Tone::Success, message);
+                    self.say(tone, message);
                     if self.stage == Stage::Connect {
                         self.stage = Stage::Scan;
                     }
@@ -13889,5 +13911,32 @@ mod tests {
         assert_eq!(after_unsure, before_unsure, "the unsure flag is the one that was saved");
         assert_eq!(labels(&reopened), before_labels, "the saved object labels come back, point for point");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_connect_message_says_why_the_laser_modes_are_off_over_usb() {
+        use scancraft_driver::{DeviceTransport, MockDevice, ScannerDevice};
+        let usb = DeviceTransport::Usb { vid: 0x2207, pid: 0x110c, serial: None, control_interface: 0, stream_endpoint: 0 };
+        let dev = MockDevice::new(usb.clone());
+        let mut info = dev.info().clone();
+        info.active_transport = usb;
+        let mut caps = dev.capabilities().clone();
+        // Laser modes on: the plain message.
+        let plain = connect_message(&info, &caps);
+        assert!(!plain.contains(LASER_OFF_OVER_USB), "{plain}");
+        // Without the HID command route the driver marks them NotImplemented: the reason is said.
+        let why = "no HID".to_string();
+        for light in [scancraft_driver::LightSource::CrossLines, scancraft_driver::LightSource::SingleLine] {
+            if let Some(entry) = caps.modes.light_sources.iter_mut().find(|(l, _)| *l == light) {
+                entry.1 = scancraft_driver::Availability::NotImplemented(why.clone());
+            } else {
+                caps.modes.light_sources.push((light, scancraft_driver::Availability::NotImplemented(why.clone())));
+            }
+        }
+        let msg = connect_message(&info, &caps);
+        assert!(msg.contains(LASER_OFF_OVER_USB) && msg.contains("no HID"), "{msg}");
+        // Over Wi-Fi the same table is no USB matter.
+        info.active_transport = DeviceTransport::WiFi { ip: "10.0.0.2".into(), control_port: 80, data_port: 1, imu_port: 2 };
+        assert!(!connect_message(&info, &caps).contains(LASER_OFF_OVER_USB));
     }
 }

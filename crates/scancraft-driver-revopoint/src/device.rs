@@ -176,7 +176,13 @@ impl RevopointDevice {
             device.capabilities.has_rgb_camera = false;
             device.info.rgb_resolution = None;
         }
-        device.capabilities.modes = crate::modes::pop4_modes_usb();
+        // The laser modes are offered only with shell commands on HID (`pop4_modes_usb_for`); the
+        // reason reaches the user through the mode list and the connect message.
+        let commands_on_hid = link.commands_on_hid();
+        if !commands_on_hid {
+            log::warn!("POP 4 on USB: HID command interface not in use; Cross Lines and Single Line are not offered");
+        }
+        device.capabilities.modes = crate::modes::pop4_modes_usb_for(commands_on_hid);
         Ok(device)
     }
 
@@ -448,6 +454,20 @@ impl RevopointDevice {
         }
     }
 
+    /// Over USB an idle connection holds no scanner lock, yet shell commands on the extension unit
+    /// must not run during another client's stream (HANDOFF §3). The guard is held for one call;
+    /// `None` when a stream of this device holds the lock already or the link is Wi-Fi. When the
+    /// lock is taken, the error names the holder.
+    fn idle_usb_lock(&self, what: &str) -> Result<Option<crate::scanner_lock::ScannerLock>, DriverError> {
+        if self.lock.is_some() || !matches!(self.info.active_transport, DeviceTransport::Usb { .. }) {
+            return Ok(None);
+        }
+        let owner = format!("ScanCraft changing settings of {} {}", self.info.model, self.info.serial_number);
+        crate::scanner_lock::ScannerLock::try_acquire(&owner)
+            .map(Some)
+            .map_err(|holder| DriverError::Other(format!("cannot {what} over USB: {holder}")))
+    }
+
     /// Ends streaming: capture stopped and emitters off while the media connection is still
     /// held (dropping a live or stalled stream first is what hangs the device's media server),
     /// then the connections, then the scanner lock.
@@ -697,6 +717,7 @@ impl ScannerDevice for RevopointDevice {
         if self.stream_task.is_some() {
             return Err(DriverError::DeviceBusy);
         }
+        let _lock = self.idle_usb_lock("read the Wi-Fi settings")?;
         crate::wifi::read_settings(&self.ctl).await.map(Some)
     }
 
@@ -707,16 +728,24 @@ impl ScannerDevice for RevopointDevice {
         if self.stream_task.is_some() {
             return Err(DriverError::DeviceBusy);
         }
+        let _lock = self.idle_usb_lock("change the Wi-Fi settings")?;
         crate::wifi::apply(&self.ctl, change).await
     }
 
     async fn restart(&mut self) -> Result<(), DriverError> {
+        // The lock (taken now when this idle USB connection holds none) is kept until the reboot
+        // command is out; `shut_down_stream` would let go of a held one before that.
+        let held = match self.lock.take() {
+            Some(lock) => Some(lock),
+            None => self.idle_usb_lock("restart the scanner")?,
+        };
         self.shut_down_stream().await;
         if let Some(task) = self.imu_task.take() {
             task.abort();
         }
         log::info!("restarting the scanner");
         self.ctl.reboot_now().await;
+        drop(held);
         Ok(())
     }
 
@@ -1055,6 +1084,94 @@ pR: !!opencv-matrix
 
     /// `new_usb` takes the lock before its first shell command (the USB open itself is not run in
     /// a test: it would open a plugged-in scanner).
+    /// A control link that records whether the scanner lock file existed at every query.
+    struct LockWatchingControl {
+        saw_lock: Arc<std::sync::Mutex<Vec<(String, bool)>>>,
+    }
+
+    #[async_trait]
+    impl crate::control::ControlTransport for LockWatchingControl {
+        async fn cgi_once(&self, query: &str) -> Result<Option<String>, DriverError> {
+            self.saw_lock.lock().unwrap().push((query.to_string(), crate::scanner_lock::lock_path().exists()));
+            Ok(Some(r#"{"result":0,"return":0}"#.to_string()))
+        }
+        async fn download(&self, path: &str) -> Result<Vec<u8>, DriverError> {
+            self.saw_lock.lock().unwrap().push((format!("download {path}"), crate::scanner_lock::lock_path().exists()));
+            Err(DriverError::Protocol(format!("{path}: not in the test")))
+        }
+    }
+
+    fn usb_transport() -> DeviceTransport {
+        DeviceTransport::Usb { vid: 0, pid: 0, serial: None, control_interface: 0, stream_endpoint: 0 }
+    }
+
+    /// Over USB the Wi-Fi settings and the restart run shell commands on the extension unit, so
+    /// they wait for nobody: another client's lock refuses them, naming the holder, before any
+    /// command is sent.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn idle_usb_network_calls_are_refused_while_another_client_holds_the_scanner() {
+        let _one_at_a_time = STREAM_TESTS.lock().await;
+        let (addr, _media, log) = fake_scanner_logged(None).await;
+        let mut dev = RevopointDevice::new_wifi(&addr, "D00000000B0S00E1B".into()).await.expect("the fake scanner connects");
+        dev.info.active_transport = usb_transport();
+        let sent_before = log.lock().unwrap().len();
+        let held = crate::scanner_lock::ScannerLock::try_acquire("another scanner client").expect("lock free in the test");
+        let change = scancraft_driver::NetworkChange::default();
+        let errors = [
+            dev.network_settings().await.err(),
+            dev.change_network_settings(&change).await.err(),
+            dev.restart().await.err(),
+        ];
+        for (i, e) in errors.into_iter().enumerate() {
+            let e = e.unwrap_or_else(|| panic!("call {i} must be refused")).to_string();
+            assert!(e.contains("another scanner client"), "call {i}: {e}");
+        }
+        assert_eq!(log.lock().unwrap().len(), sent_before, "nothing was sent to the scanner");
+        drop(held);
+    }
+
+    /// A free lock is taken for the call and let go again; the restart keeps it until the
+    /// reboot command has been sent.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn idle_usb_network_calls_hold_the_lock_only_while_they_run() {
+        let _one_at_a_time = STREAM_TESTS.lock().await;
+        let (addr, _media) = fake_scanner(None).await;
+        let mut dev = RevopointDevice::new_wifi(&addr, "D00000000B0S00E1B".into()).await.expect("the fake scanner connects");
+        dev.info.active_transport = usb_transport();
+        let saw_lock = Arc::new(std::sync::Mutex::new(Vec::new()));
+        dev.ctl = Control::with_transport(LockWatchingControl { saw_lock: saw_lock.clone() }, "test");
+        let free = || drop(crate::scanner_lock::ScannerLock::try_acquire("test probe").expect("the lock was let go"));
+
+        let _ = dev.network_settings().await;
+        free();
+        let _ = dev.change_network_settings(&scancraft_driver::NetworkChange::default()).await;
+        free();
+        {
+            let seen = saw_lock.lock().unwrap();
+            assert!(!seen.is_empty() && seen.iter().all(|(_, locked)| *locked), "queries ran without the lock: {seen:?}");
+        }
+        saw_lock.lock().unwrap().clear();
+
+        dev.restart().await.expect("restart");
+        free();
+        let seen = saw_lock.lock().unwrap();
+        assert!(seen.iter().any(|(q, _)| q.contains("reboot")), "{seen:?}");
+        assert!(seen.iter().all(|(q, locked)| *locked || q.is_empty()), "a command ran without the lock: {seen:?}");
+    }
+
+    /// Over Wi-Fi nothing changes: another client's lock does not stop a settings call.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn wifi_network_calls_take_no_scanner_lock() {
+        let _one_at_a_time = STREAM_TESTS.lock().await;
+        let (addr, _media) = fake_scanner(None).await;
+        let mut dev = RevopointDevice::new_wifi(&addr, "D00000000B0S00E1B".into()).await.expect("the fake scanner connects");
+        let _held = crate::scanner_lock::ScannerLock::try_acquire("another scanner client").expect("lock free in the test");
+        let result = dev.network_settings().await;
+        if let Err(e) = result {
+            assert!(!e.to_string().contains("another scanner client"), "{e}");
+        }
+    }
+
     #[test]
     fn laser_marker_modes_over_usb_scan_without_the_rgb_stream() {
         for light in [LightSource::CrossLines, LightSource::SingleLine] {
