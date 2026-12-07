@@ -624,9 +624,11 @@ mod tests {
         assert!(part > 100 && part * 3 < all * 2, "the box is {part} of {all} points");
         assert!(b.keyframes()[0].sensor_points().len() > 0 && b.keyframes()[0].point_count() * 3 < a.keyframes()[0].point_count() * 2, "the keyframe shows the box only");
 
-        // Sources that cannot make points from a cut do not split: they fuse the cut, as before.
+        // The turntable filter splits too, but selects its volume itself: the worker gives it the
+        // whole frame and the cut only narrows what is fused (the scene is not "tracked" there).
         let turntable = pipeline_for(&ScanConfig { turntable_mode: TurntableMode::TurntableContinuous, ..ScanConfig::default() }, 150.0, 400.0).unwrap();
-        assert!(!turntable.can_split());
+        assert!(turntable.can_split() && turntable.selects_volume() && !split.selects_volume());
+        // Sources that cannot make points from a cut do not split: they fuse the cut, as before.
         let vcsel = pipeline_for(&ScanConfig { light: LightSource::VcselRapid, ..ScanConfig::default() }, 300.0, 800.0).unwrap();
         assert!(!vcsel.can_split());
     }

@@ -132,6 +132,7 @@ Per-frame timings (`512-mem2-fp16`): SAM **110.0–120.8 ms/f** (`2.6×` faster 
 Diagnostic note across all 4 `512` variants on `orbit15-block` and `pop4-canister`:
 - `512-mem2-fp16` (`118.8 ms`) vs `512-mem4-fp16` (`125.4 ms`) vs `512-mem2-fp32` (`140.3 ms`) vs `512-mem4-fp32` (`152.9 ms`) on `orbit15-block`: FP16 + 1 temporal memory slot (`mem2`) allowed SAM's mask on the small untextured block to jump onto neighboring Vase (`obj=4,788`), whereas `512-mem4-fp16` cut neighbor spill to `obj=532` and `512-mem4-fp32` eliminated neighbor spill completely (`obj=0`, `pose_err=7.84 mm`, `table_or_wall` bucket reflects ICP box shift in a scene without static table).
 - On `pop4-canister`, all four `512` variants ran every frame (`seg=38–39`, `age=1.00–1.82`) and drifted `251–259 mm` because `Canister` is a rotationally symmetric cylinder whose isolated depth frames cannot constrain yaw in point-to-plane ICP (regardless of mask quality).
+  - **Correction (2026-12-07):** the drift came from tracking on the *masked depth* (the can alone). With the whole scene registered and only the can fused, the same case tracks to 0.06 mm / 0.11 mm with the same exact mask; the symmetry only matters when the can is all there is to see. See `2026-12-07-ai-mask-tracking.md` §7.
 
 ---
 

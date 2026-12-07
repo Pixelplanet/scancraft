@@ -599,6 +599,9 @@ mod tests {
         // Automatic on a turntable pass starts on the object and stays there.
         let f = replays_exactly("auto-turntable", &RunSpec::new(&scene, MockObject::Vase, SceneChoice::Automatic, 1, 0));
         assert!(f.result.object_frames > 20, "{:?}", f.result);
+        // The turntable filter gets the whole frame (it finds the table there); the mask only
+        // narrows what is fused. Before, the cut alone went in and nothing aligned.
+        assert!(f.result.aligned > 35 && f.result.pose_max_mm < 1.0 && f.result.rot_max_deg < 0.5, "{:?}", f.result);
         // A turntable pass cannot track on the whole frame (the turntable filter finds its volume
         // itself): "Scanner moves" stays on the object there.
         let f = replays_exactly("turntable-scene-choice", &RunSpec::new(&scene, MockObject::Vase, SceneChoice::ScannerMoves, 1, 0));
