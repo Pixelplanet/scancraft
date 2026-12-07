@@ -807,10 +807,12 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   all §3.5 UI items in Windows `--auto` screenshots (`revo-shell-v1`) and measured Radeon 890M GPU
   frame time (`Remove Outliers` 17.68 ms/f at 683k pts). Report:
   `docs/reports/2026-12-06-ui-residues-flaky.md`.
-- 2026-12-06 (branch `agent/ai-live-mask`) — **Live AI masking & post-scan AI Segment on real GPU.**
+- 2026-12-06 / 2026-12-07 (branch `agent/ai-live-mask`) — **Live AI masking, `ai-models-sam21-v1` download & post-scan AI Segment on real GPU.**
   Tested on `AMD Radeon(TM) 890M Graphics` DirectML (`docs/reports/2026-12-06-ai-live-mask.md`):
-  staged `scancraft-sam21-512-v1.zip` (`241.61 MB`, hosting URL awaiting user OK), added
-  `hash-cache.json` + `selection-cache.json` (`inspect_pack` `2.4 ms`, warm loads `~2.5–2.8 s`),
+  pinned GitHub pre-release `ai-models-sam21-v1` `.tar.gz` archives (`manifest.rs::ReleaseArchive`),
+  wired GitHub-first atomic same-volume staging + size/SHA-256 verification (default `1024 + mem2-fp16 + mem2-fp32`
+  + ORT/DirectML `"about 600 MB"`, Hugging Face fallback for `1024 px`, optional `mem4` on request in modal,
+  updated `scancraft.iss`), added `hash-cache.json` + `selection-cache.json` (`inspect_pack` `2.4 ms`, warm loads `~2.5–2.8 s`),
   background warm-up, modal selector + `Re-run Benchmark`. Fixed Turntable `NoDepth` bug, added
   `pose_history` orbit warp + `mask_depth` Z-buffer occlusion check + separable age erosion +
   `MAX_MASK_LAG_MS = 800 ms` + `mem2` prompt preservation + skip `memory_encoder` on unstored frames

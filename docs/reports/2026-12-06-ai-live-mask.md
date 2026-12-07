@@ -65,12 +65,14 @@ Project: `ai-desk-scene` (`201,452` surface points, `18` calibrated `640×512` R
 
 ## 2. Step 2: Fast 512 pack, caching, single-pass hashing & warm-up
 
-### 2.1 Prepared 512 px Live Pack archive
+### 2.1 GitHub release `ai-models-sam21-v1` archives, atomic install, and Hugging Face fallback
 
-- Archive built outside the repo at `%LOCALAPPDATA%\ScanCraft\ai\release-staging\scancraft-sam21-512-v1.zip` containing `sam21-tiny-512-mem2-fp16/` and `sam21-tiny-512-mem2-fp32/` (with `LICENSE`, `NOTICE`, `manifest.json`, `constants.json`, and all four ONNX graphs; Apache-2.0 from `facebook/sam2.1-hiera-tiny`).
-- Exact size: **241,609,699 bytes** (**241.61 MB**).
-- Exact SHA-256: `debd5f78c27615d8729de1d4b0dcaeb4ed9eea103b32e72860d05426189e16d6`.
-- Verified SHA-256 pins, archive unpack/install helper (`ai_pack::install_live_512_archive_into`), download helper (`ai_pack::download_live_512_pack`), and AI modal button are wired; `LIVE_512_DOWNLOAD_URL` awaits the user's hosting choice (GitHub release asset or Hugging Face; overridable at runtime via `SCANCRAFT_SAM2_LIVE_URL`).
+All five SAM 2.1 model variants (`1024-fp32` plus `512-mem2-fp16`, `512-mem2-fp32`, `512-mem4-fp16`, and `512-mem4-fp32`, with `LICENSE` and `NOTICE`; Apache-2.0 from `facebook/sam2.1-hiera-tiny`) are pinned in `crates/scancraft-segment/src/manifest.rs` (`GITHUB_AI_MODELS_RELEASE_BASE` + `ModelVariant::release_archive()`) pointing to GitHub pre-release `ai-models-sam21-v1` (with `SCANCRAFT_SAM2_RELEASE_BASE` override for local tests):
+
+- **Default download ("about 600 MB"):** `1024-fp32` (`146,705,568` B) + `512-mem2-fp16` (`84,666,585` B) + `512-mem2-fp32` (`156,855,648` B) + ONNX Runtime `1.24.4` / DirectML `1.15.4` NuGet packages (`~215 MB`). `mem2-fp32` is included alongside `mem2-fp16` so CPU fallback and adapters where FP16 fails or lags remain self-contained without a second download.
+- **On-request optional download ("Install mem4 (~242 MB)"):** `512-mem4-fp16` (`84,667,559` B) + `512-mem4-fp32` (`156,856,600` B) from the modal (`ui_ai::ai_pack_modal` -> `app::download_mem4_live_pack` -> `ai_pack::download_mem4_live_pack`).
+- **Atomic verified installation & fallback (`ai_pack.rs`):** `install_release_archive_into` checks the exact `.tar.gz` byte length and archive SHA-256, unpacks with Windows `tar.exe -xf` into a same-volume staging directory, verifies all extracted model files against `manifest.rs` pins, and atomically swaps the directory into place (restoring any prior folder on error). For `1024-fp32`, `download_pack` falls back automatically to the pinned Hugging Face files staged atomically if GitHub cannot be reached.
+- Updated consent modal (`ui_ai.rs`), tooltips (`ai_pack.rs`), Windows installer first-start task copy (`packaging/windows/scancraft.iss`: `"about 600 MB"`), and unit tests (`manifest::tests::release_archives_are_distinct_and_pinned_for_all_variants`, `ai_pack::tests::install_release_archive_rejects_bad_size_without_touching_dest`). Verified live GitHub pre-release `HTTP/1.1 200 OK` + matching `Content-Length` on all 5 `.tar.gz` assets (`curl.exe -fsSLI`) and inspected `--release --auto` modal screenshots (`fresh` and `installed`).
 
 ### 2.2 Cold vs cached restart load times (`bench_step2_cached_load_times`, `--release`)
 

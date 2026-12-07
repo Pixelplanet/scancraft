@@ -9,7 +9,7 @@
 ;   ScanCraft-Setup-<version>.exe /VERYSILENT /SUPPRESSMSGBOXES /CURRENTUSER [/DIR=<folder>]
 ;       [/TASKS="desktopicon,assoc,aidownload"] [/LOG=<file>]
 ; The task "aidownload" asks the app to download the AI object-segmentation models on its first
-; start (about 380 MB, unchecked by default). Setup itself downloads nothing.
+; start (about 600 MB, unchecked by default). Setup itself downloads nothing.
 ; The uninstaller removes the program, its shortcuts and file types and keeps user data: projects,
 ; recordings (%LOCALAPPDATA%\ScanCraft\recordings) and settings (%LOCALAPPDATA%\ScanCraft).
 
@@ -84,7 +84,7 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 Name: "assoc"; Description: "Open .scancraft projects and .scancraftz bundles with ScanCraft"; GroupDescription: "File types:"
 ; Nothing is downloaded by Setup itself: it leaves a marker file and the app runs its own verified
 ; download on its next start (see WriteAiDownloadRequest below).
-Name: "aidownload"; Description: "Download the AI models (about 380 MB) on first start"; GroupDescription: "AI object segmentation: pick the object to keep with one click in Clean. The models run on this PC; your scans and images are not uploaded. Uses Microsoft DirectML, which has its own licence and diagnostics notice."; Flags: unchecked
+Name: "aidownload"; Description: "Download the AI models (about 600 MB) on first start"; GroupDescription: "AI object segmentation: pick the object to keep with one click in Clean. The models run on this PC; your scans and images are not uploaded. Uses Microsoft DirectML, which has its own licence and diagnostics notice."; Flags: unchecked
 
 [Files]
 Source: "{#StageDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
@@ -216,7 +216,7 @@ begin
     Result := Result + MemoTasksInfo + NewLine;
 end;
 
-// The "Download the AI models (about 380 MB) on first start" task. Setup downloads nothing: it
+// The "Download the AI models (about 600 MB) on first start" task. Setup downloads nothing: it
 // leaves an empty marker file (ai-download-requested) and the app answers it on its next start by
 // running its own SHA-256 verified download, with the licence notices on screen. The checkbox is
 // the consent; its description names the Microsoft DirectML component's own licence and
@@ -240,7 +240,7 @@ begin
     Log('AI model download already requested: ' + Marker);
     exit;
   end;
-  if not SaveStringToFile(Marker, 'ScanCraft: download the AI models (about 380 MB) on first start.' + #13#10, False) then begin
+  if not SaveStringToFile(Marker, 'ScanCraft: download the AI models (about 600 MB) on first start.' + #13#10, False) then begin
     Log('Could not write the AI model download request: ' + Marker);
     exit;
   end;

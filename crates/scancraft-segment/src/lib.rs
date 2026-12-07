@@ -52,7 +52,10 @@ pub mod runtime;
 pub mod video;
 
 pub use fallback::{GeometricSegmenter, ObjectSegmenter, SegmentationBackend};
-pub use manifest::{ModelFiles, ModelVariant, PinnedFile, RuntimeFiles, sha256_file, verify_sha256};
+pub use manifest::{
+    GITHUB_AI_MODELS_RELEASE_BASE, ModelFiles, ModelVariant, PinnedFile, ReleaseArchive, RuntimeFiles, sha256_file,
+    verify_sha256,
+};
 pub use memory_bank::{AssembledMemory, MemoryBank, MemoryEntry, ModelConstants};
 pub use postprocess::{FrameMask, FrameTimings, LostReason, Mask2D, PostprocessConfig, TrackingStatus};
 pub use preprocess::{BoxPrompt, FramePrompt, ImageTransform, PointPrompt, ResizeMode};

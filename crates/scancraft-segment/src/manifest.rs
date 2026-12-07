@@ -111,6 +111,54 @@ impl ModelVariant {
             _ => None,
         }
     }
+
+    /// Returns the pinned `.tar.gz` archive metadata from GitHub release `ai-models-sam21-v1`.
+    pub fn release_archive(self) -> ReleaseArchive {
+        match self {
+            Self::Sam21Tiny1024Fp32 => ReleaseArchive {
+                filename: "scancraft-ai-sam21-tiny-video-onnx.tar.gz",
+                sha256: "de6d75a78ded4413fd8d0d51ff1c74b31b8be53fc7458d76ce389c2a0169d2db",
+                bytes: 146_705_568,
+            },
+            Self::Sam21Tiny512Mem2Fp16 => ReleaseArchive {
+                filename: "scancraft-ai-sam21-tiny-512-mem2-fp16.tar.gz",
+                sha256: "a44af851d4386ad1e66db64c10209583f09e571358eeae4e849f350d0a91aec3",
+                bytes: 84_666_585,
+            },
+            Self::Sam21Tiny512Mem2Fp32 => ReleaseArchive {
+                filename: "scancraft-ai-sam21-tiny-512-mem2-fp32.tar.gz",
+                sha256: "0e7231e1ed2372b804889abb560d341bb4a512e6b1d2128a5e53676986bc21d4",
+                bytes: 156_855_648,
+            },
+            Self::Sam21Tiny512Mem4Fp16 => ReleaseArchive {
+                filename: "scancraft-ai-sam21-tiny-512-mem4-fp16.tar.gz",
+                sha256: "5b19ed50b3623bee1b7b7d57f54bf25b5e6ebd01e15d52175700a42bec4aaf20",
+                bytes: 84_667_559,
+            },
+            Self::Sam21Tiny512Mem4Fp32 => ReleaseArchive {
+                filename: "scancraft-ai-sam21-tiny-512-mem4-fp32.tar.gz",
+                sha256: "d1459e73e7d31986b2a2b15fb1b8bb7f49c772a31229d70bee75fd73bd4aae95",
+                bytes: 156_856_600,
+            },
+        }
+    }
+
+    /// Formats the download URL for this variant's archive under `base_url`.
+    pub fn release_url(self, base_url: &str) -> String {
+        format!("{}/{}", base_url.trim_end_matches('/'), self.release_archive().filename)
+    }
+}
+
+/// Base URL of the pinned GitHub pre-release hosting all SAM 2.1 `.tar.gz` archives.
+pub const GITHUB_AI_MODELS_RELEASE_BASE: &str =
+    "https://github.com/Pixelplanet/scancraft/releases/download/ai-models-sam21-v1";
+
+/// Pinned release archive metadata (filename, SHA-256 hex digest, and exact byte length).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReleaseArchive {
+    pub filename: &'static str,
+    pub sha256: &'static str,
+    pub bytes: u64,
 }
 
 /// Pinned Windows x64 binaries from NuGet:
@@ -520,5 +568,22 @@ mod tests {
 
         clear_hash_cache();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn release_archives_are_distinct_and_pinned_for_all_variants() {
+        let mut names = std::collections::HashSet::new();
+        for &variant in ModelVariant::all() {
+            let arc = variant.release_archive();
+            assert!(arc.filename.ends_with(".tar.gz"), "{}", arc.filename);
+            assert!(names.insert(arc.filename), "duplicate archive {}", arc.filename);
+            assert_eq!(arc.sha256.len(), 64, "bad sha256 len for {}", arc.filename);
+            assert!(arc.sha256.bytes().all(|b| b.is_ascii_hexdigit()), "{}", arc.sha256);
+            assert!(arc.bytes > 0);
+            let url = variant.release_url(GITHUB_AI_MODELS_RELEASE_BASE);
+            assert_eq!(url, format!("{GITHUB_AI_MODELS_RELEASE_BASE}/{}", arc.filename));
+            assert_eq!(variant.release_url(&format!("{GITHUB_AI_MODELS_RELEASE_BASE}/")), url);
+        }
+        assert_eq!(names.len(), 5);
     }
 }

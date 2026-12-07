@@ -8,7 +8,7 @@ use scancraft_ui::Tokens;
 
 use crate::ai_pack::{
     DOWNLOAD_SENTENCE, ESTIMATED_MODELS_MB, ESTIMATED_RUNTIME_MB, LIVE_512_ESTIMATED_MB,
-    LIVE_512_PACK_FILENAME, PURPOSE_SENTENCE,
+    PURPOSE_SENTENCE,
 };
 use crate::ai_segment::ImagePick;
 use crate::app::{Capture, ScanCraftApp};
@@ -26,6 +26,7 @@ pub fn ai_pack_modal(app: &mut ScanCraftApp, ctx: &egui::Context) {
     let mut close = false;
     let mut action_download = false;
     let mut action_download_512 = false;
+    let mut action_download_mem4 = false;
     let mut action_install_folder = false;
     let mut action_remove = false;
     let mut action_refresh = false;
@@ -139,7 +140,7 @@ pub fn ai_pack_modal(app: &mut ScanCraftApp, ctx: &egui::Context) {
                 ui.add_space(t.space_8);
                 kit::note(
                     ui,
-                    "Before downloading (about 380 MB from Hugging Face & NuGet, verified by SHA-256), please review the bundled third-party terms:",
+                    "Before downloading (about 600 MB from GitHub & NuGet, with Hugging Face fallback for 1024 px, verified by SHA-256), please review the bundled third-party terms:",
                 );
                 ui.add_space(t.space_4);
                 kit::frame(Surface::Panel).inner_margin(Margin::same(t.space_8 as i8)).show(ui, |ui| {
@@ -153,7 +154,7 @@ pub fn ai_pack_modal(app: &mut ScanCraftApp, ctx: &egui::Context) {
                     if !status.ready {
                         if kit::button(
                             ui,
-                            if busy { "Working…" } else { "Download AI Models (~380 MB)" },
+                            if busy { "Working…" } else { "Download AI Models (~600 MB)" },
                             Button::Primary,
                             !busy,
                         )
@@ -163,21 +164,29 @@ pub fn ai_pack_modal(app: &mut ScanCraftApp, ctx: &egui::Context) {
                         }
                     } else if !status.live_models_ready {
                         let dl_label = format!("Download 512 px Live Pack (~{LIVE_512_ESTIMATED_MB:.0} MB)");
-                        let resp = kit::button(
+                        if kit::button(
                             ui,
                             if busy { "Working…" } else { &dl_label },
                             Button::Primary,
                             !busy && status.live_download_available,
-                        );
-                        let resp = if status.live_download_available {
-                            resp
-                        } else {
-                            resp.on_disabled_hover_text(format!(
-                                "Archive {LIVE_512_PACK_FILENAME} is ready; configure its host URL or install via \"From folder…\""
-                            ))
-                        };
-                        if resp.clicked() {
+                        )
+                        .on_hover_text("Download mem2 FP16 + FP32 512 px models from GitHub release ai-models-sam21-v1")
+                        .clicked()
+                        {
                             action_download_512 = true;
+                        }
+                    } else if !status.mem4_models_ready {
+                        let mem4_label = format!("Install mem4 (~{LIVE_512_ESTIMATED_MB:.0} MB)");
+                        if kit::button(
+                            ui,
+                            if busy { "Working…" } else { &mem4_label },
+                            Button::Normal,
+                            !busy,
+                        )
+                        .on_hover_text("Optional 4-frame-memory 512 px models (FP16 + FP32) from GitHub release ai-models-sam21-v1")
+                        .clicked()
+                        {
+                            action_download_mem4 = true;
                         }
                     } else {
                         kit::button(ui, "Installed", Button::Normal, false);
@@ -224,6 +233,9 @@ pub fn ai_pack_modal(app: &mut ScanCraftApp, ctx: &egui::Context) {
     }
     if action_download_512 {
         app.download_live_512_pack();
+    }
+    if action_download_mem4 {
+        app.download_mem4_live_pack();
     }
     if action_rebenchmark {
         app.rebenchmark_live_ai();

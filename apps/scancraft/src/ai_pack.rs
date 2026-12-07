@@ -9,32 +9,42 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Once};
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use serde::{Deserialize, Serialize};
 use scancraft_segment::manifest::{
-    DIRECTML_VERSION_PIN, ORT_VERSION_PIN, SAM21_TINY_HF_COMMIT, SAM21_TINY_HF_REPO,
-    configure_hash_cache, sha256_file,
+    DIRECTML_VERSION_PIN, GITHUB_AI_MODELS_RELEASE_BASE, ORT_VERSION_PIN, SAM21_TINY_HF_COMMIT,
+    SAM21_TINY_HF_REPO, configure_hash_cache, sha256_file,
 };
 use scancraft_segment::{
     ActiveProvider, ExecutionPreference, ModelFiles, ModelVariant, OrtRuntime, PostprocessConfig,
     RuntimeFiles, Sam2VideoSegmenter, SelfTestReport, enumerate_dxgi_adapters,
 };
 
-pub const ESTIMATED_MODELS_MB: f32 = 165.0;
+pub const ESTIMATED_MODELS_MB: f32 = 388.0;
 pub const ESTIMATED_RUNTIME_MB: f32 = 215.0;
-pub const LIVE_512_PACK_FILENAME: &str = "scancraft-sam21-512-v1.zip";
-pub const LIVE_512_PACK_SHA256: &str = "debd5f78c27615d8729de1d4b0dcaeb4ed9eea103b32e72860d05426189e16d6";
-pub const LIVE_512_ESTIMATED_MB: f32 = 241.61;
-/// Set once the 512 px archive host (GitHub release asset or Hugging Face) is chosen by the user.
-pub const LIVE_512_DOWNLOAD_URL: Option<&str> = None;
+pub const LIVE_512_ESTIMATED_MB: f32 = 242.0;
 
-pub fn live_512_download_url() -> Option<String> {
-    if let Ok(url) = std::env::var("SCANCRAFT_SAM2_LIVE_URL") {
-        let trimmed = url.trim();
+/// Default live 512 px models installed alongside the 1024 px post-scan model (`mem2` FP16 + FP32).
+pub const DEFAULT_LIVE_VARIANTS: [ModelVariant; 2] = [
+    ModelVariant::Sam21Tiny512Mem2Fp16,
+    ModelVariant::Sam21Tiny512Mem2Fp32,
+];
+
+/// Optional 4-frame-memory 512 px models installed on user request (`mem4` FP16 + FP32).
+pub const OPTIONAL_MEM4_VARIANTS: [ModelVariant; 2] = [
+    ModelVariant::Sam21Tiny512Mem4Fp16,
+    ModelVariant::Sam21Tiny512Mem4Fp32,
+];
+
+pub fn release_base_url() -> String {
+    if let Ok(url) = std::env::var("SCANCRAFT_SAM2_RELEASE_BASE") {
+        let trimmed = url.trim().trim_end_matches('/');
         if !trimmed.is_empty() {
-            return Some(trimmed.to_string());
+            return trimmed.to_string();
         }
     }
-    LIVE_512_DOWNLOAD_URL.map(str::to_string)
+    GITHUB_AI_MODELS_RELEASE_BASE.to_string()
 }
 
 static HASH_CACHE_INIT: Once = Once::new();
@@ -54,7 +64,7 @@ pub const PURPOSE_SENTENCE: &str =
 /// diagnostics notice, which the consent dialog shows in full (do not claim "nothing is sent"
 /// while that notice is on the same screen).
 pub const DOWNLOAD_SENTENCE: &str =
-    "It downloads about 380 MB once (SAM 2.1 models and the ONNX Runtime/DirectML libraries) and runs on this PC: your scans and images are not uploaded. The Microsoft DirectML component has its own licence and diagnostics notice.";
+    "It downloads about 600 MB once (SAM 2.1 models and the ONNX Runtime/DirectML libraries) and runs on this PC: your scans and images are not uploaded. The Microsoft DirectML component has its own licence and diagnostics notice.";
 
 /// The label of the download job (the status line shows it while it runs).
 pub const DOWNLOAD_JOB_LABEL: &str = "Downloading AI models";
@@ -62,9 +72,9 @@ pub const DOWNLOAD_JOB_LABEL: &str = "Downloading AI models";
 /// The AI Segment ribbon button's tooltip before the models are installed (one static string:
 /// ribbon tooltips are `&'static str`).
 pub const INSTALL_TOOLTIP: &str =
-    "AI segmentation picks the object to keep with one click in Clean. The AI models are not installed: click to install them (about 380 MB once, runs on this PC; your scans and images are not uploaded. The Microsoft DirectML component has its own licence and diagnostics notice).";
+    "AI segmentation picks the object to keep with one click in Clean. The AI models are not installed: click to install them (about 600 MB once, runs on this PC; your scans and images are not uploaded. The Microsoft DirectML component has its own licence and diagnostics notice).";
 
-/// The marker file the Windows installer writes when "Download the AI models (about 380 MB) on
+/// The marker file the Windows installer writes when "Download the AI models (about 600 MB) on
 /// first start" was ticked (see `packaging/windows/scancraft.iss`). The app takes it away when it
 /// starts that download; it holds no data, its presence is the request.
 pub const STARTUP_DOWNLOAD_MARKER: &str = "ai-download-requested";
@@ -129,6 +139,7 @@ pub struct AiPackStatus {
     pub live_models_bytes: u64,
     pub live_variant_summary: String,
     pub installed_live_variants: Vec<ModelVariant>,
+    pub mem4_models_ready: bool,
     pub active_live_variant: Option<ModelVariant>,
     pub live_variant_override: Option<ModelVariant>,
     pub live_download_available: bool,
@@ -779,6 +790,7 @@ pub fn inspect_pack_in(models_dir: &Path, runtime_dir: &Path, engine: Option<&Sh
         }
     }
     let live_models_ready = !installed_fast.is_empty();
+    let mem4_models_ready = OPTIONAL_MEM4_VARIANTS.iter().all(|v| installed_fast.contains(v));
     let live_variant_override = cache
         .as_ref()
         .and_then(|c| c.user_override_variant.as_deref())
@@ -796,7 +808,7 @@ pub fn inspect_pack_in(models_dir: &Path, runtime_dir: &Path, engine: Option<&Sh
         .or_else(|| installed_fast.first().copied())
         .or_else(|| models_ready.then_some(ModelVariant::Sam21Tiny1024Fp32));
     let live_warming_up = engine.is_some_and(SharedAiEngine::is_live_warming_up);
-    let live_download_available = live_512_download_url().is_some();
+    let live_download_available = true;
 
     let live_variant_summary = engine
         .and_then(SharedAiEngine::live_summary)
@@ -843,6 +855,7 @@ pub fn inspect_pack_in(models_dir: &Path, runtime_dir: &Path, engine: Option<&Sh
         live_models_bytes,
         live_variant_summary,
         installed_live_variants: installed_fast,
+        mem4_models_ready,
         active_live_variant,
         live_variant_override,
         live_download_available,
@@ -974,28 +987,122 @@ fn verify_candidate(path: &Path, expected_sha256: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Downloads the pinned SAM 2.1 models and ONNX Runtime + DirectML NuGet packages after user
-/// consent, extracts the DLLs and notices, and verifies every SHA-256 checksum.
-pub fn download_pack() -> Result<AiPackStatus, String> {
-    let models_dir = effective_models_dir();
-    let runtime_dir = effective_runtime_dir();
-    std::fs::create_dir_all(&models_dir).map_err(|e| e.to_string())?;
-    std::fs::create_dir_all(&runtime_dir).map_err(|e| e.to_string())?;
+fn unique_suffix() -> String {
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    format!("{}-{nanos}", std::process::id())
+}
 
-    for file in MODEL_DOWNLOAD_FILES {
-        let dest = models_dir.join(file);
-        let url = format!("https://huggingface.co/{SAM21_TINY_HF_REPO}/resolve/{SAM21_TINY_HF_COMMIT}/{file}");
-        run_curl(&url, &dest)?;
+fn same_volume_staging_dir(target_dir: &Path, tag: &str) -> Result<PathBuf, String> {
+    let parent = target_dir.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent).map_err(|e| format!("create parent {}: {e}", parent.display()))?;
+    let dir = parent.join(format!(".scancraft-{tag}-{}", unique_suffix()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("create staging {}: {e}", dir.display()))?;
+    Ok(dir)
+}
+
+fn atomic_replace_dir(staged_dir: &Path, dest_dir: &Path) -> Result<(), String> {
+    let parent = dest_dir.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent).map_err(|e| format!("create parent {}: {e}", parent.display()))?;
+    let name = dest_dir.file_name().and_then(|s| s.to_str()).unwrap_or("ai-pack");
+    let backup = parent.join(format!(".{name}.backup-{}", unique_suffix()));
+    let had_existing = dest_dir.exists();
+    if had_existing {
+        std::fs::rename(dest_dir, &backup)
+            .map_err(|e| format!("back up {} before replace: {e}", dest_dir.display()))?;
     }
+    if let Err(e) = std::fs::rename(staged_dir, dest_dir) {
+        if had_existing {
+            let _ = std::fs::rename(&backup, dest_dir);
+        }
+        return Err(format!("move staged folder into {}: {e}", dest_dir.display()));
+    }
+    if had_existing {
+        let _ = std::fs::remove_dir_all(&backup);
+    }
+    Ok(())
+}
 
-    let tmp_root = std::env::temp_dir().join(format!("scancraft-ai-dl-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp_root);
+/// Verifies byte size and SHA-256 of a `.tar.gz` archive from GitHub release `ai-models-sam21-v1`,
+/// unpacks into a same-volume staging directory, verifies all model files inside, and moves the
+/// variant folder atomically into `dest_dir`.
+pub fn install_release_archive_into(archive: &Path, variant: ModelVariant, dest_dir: &Path) -> Result<(), String> {
+    if !archive.is_file() {
+        return Err(format!("AI model archive {} does not exist", archive.display()));
+    }
+    let meta = variant.release_archive();
+    let actual_bytes = std::fs::metadata(archive)
+        .map_err(|e| format!("inspect {}: {e}", archive.display()))?
+        .len();
+    if actual_bytes != meta.bytes {
+        return Err(format!(
+            "Archive size mismatch for {}: expected {} bytes, got {} bytes",
+            meta.filename, meta.bytes, actual_bytes
+        ));
+    }
+    verify_candidate(archive, meta.sha256)?;
+
+    let staging = same_volume_staging_dir(dest_dir, &format!("stage-{}", variant.dir_name()))?;
+    let res = (|| -> Result<(), String> {
+        run_tar_extract(archive, &staging)?;
+        let extracted = staging.join(variant.dir_name());
+        if !extracted.is_dir() {
+            return Err(format!(
+                "Archive {} did not contain expected folder {}",
+                meta.filename,
+                variant.dir_name()
+            ));
+        }
+        ModelFiles::for_variant(variant, &extracted)
+            .verify_all()
+            .map_err(|e| format!("Extracted {} checksum verification failed: {e}", variant.dir_name()))?;
+        atomic_replace_dir(&extracted, dest_dir)
+    })();
+    let _ = std::fs::remove_dir_all(&staging);
+    res
+}
+
+fn download_variant_from_github(variant: ModelVariant, dest_dir: &Path, base_url: &str) -> Result<(), String> {
+    let dl_dir = same_volume_staging_dir(dest_dir, &format!("dl-{}", variant.dir_name()))?;
+    let meta = variant.release_archive();
+    let archive = dl_dir.join(meta.filename);
+    let url = variant.release_url(base_url);
+    let res = (|| {
+        run_curl(&url, &archive)?;
+        install_release_archive_into(&archive, variant, dest_dir)
+    })();
+    let _ = std::fs::remove_dir_all(&dl_dir);
+    res
+}
+
+fn download_1024_from_huggingface(models_dir: &Path) -> Result<(), String> {
+    let staged = same_volume_staging_dir(models_dir, "hf-1024")?;
+    let res = (|| -> Result<(), String> {
+        for file in MODEL_DOWNLOAD_FILES {
+            let dest = staged.join(file);
+            let url = format!("https://huggingface.co/{SAM21_TINY_HF_REPO}/resolve/{SAM21_TINY_HF_COMMIT}/{file}");
+            run_curl(&url, &dest)?;
+        }
+        ModelFiles::sam21_tiny_from_dir(&staged)
+            .verify_all()
+            .map_err(|e| format!("Hugging Face SAM 2.1 checksum verification failed: {e}"))?;
+        atomic_replace_dir(&staged, models_dir)
+    })();
+    let _ = std::fs::remove_dir_all(&staged);
+    res
+}
+
+fn download_runtime_nuget(runtime_dir: &Path) -> Result<(), String> {
+    let tmp_root = same_volume_staging_dir(runtime_dir, "ort-dml")?;
     let ort_dir = tmp_root.join("ort");
     let dml_dir = tmp_root.join("dml");
-    std::fs::create_dir_all(&ort_dir).map_err(|e| e.to_string())?;
-    std::fs::create_dir_all(&dml_dir).map_err(|e| e.to_string())?;
+    let staged_runtime = tmp_root.join("runtime");
 
     let dl_res = (|| -> Result<(), String> {
+        std::fs::create_dir_all(&ort_dir).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(&dml_dir).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(&staged_runtime).map_err(|e| e.to_string())?;
+
         let ort_pkg = tmp_root.join("ort.nupkg");
         let dml_pkg = tmp_root.join("dml.nupkg");
         run_curl(
@@ -1009,21 +1116,46 @@ pub fn download_pack() -> Result<AiPackStatus, String> {
         run_tar_extract(&ort_pkg, &ort_dir)?;
         run_tar_extract(&dml_pkg, &dml_dir)?;
 
-        copy_required(&ort_dir.join("runtimes/win-x64/native/onnxruntime.dll"), &runtime_dir.join("onnxruntime.dll"))?;
+        copy_required(&ort_dir.join("runtimes/win-x64/native/onnxruntime.dll"), &staged_runtime.join("onnxruntime.dll"))?;
         copy_required(
             &ort_dir.join("runtimes/win-x64/native/onnxruntime_providers_shared.dll"),
-            &runtime_dir.join("onnxruntime_providers_shared.dll"),
+            &staged_runtime.join("onnxruntime_providers_shared.dll"),
         )?;
-        let _ = copy_optional(&ort_dir.join("LICENSE.txt"), &runtime_dir.join("LICENSE-ORT.txt"));
-        let _ = copy_optional(&ort_dir.join("ThirdPartyNotices.txt"), &runtime_dir.join("ThirdPartyNotices-ORT.txt"));
+        let _ = copy_optional(&ort_dir.join("LICENSE.txt"), &staged_runtime.join("LICENSE-ORT.txt"));
+        let _ = copy_optional(&ort_dir.join("ThirdPartyNotices.txt"), &staged_runtime.join("ThirdPartyNotices-ORT.txt"));
 
-        copy_required(&dml_dir.join("bin/x64-win/DirectML.dll"), &runtime_dir.join("DirectML.dll"))?;
-        let _ = copy_optional(&dml_dir.join("LICENSE.txt"), &runtime_dir.join("LICENSE-DirectML.txt"));
-        let _ = copy_optional(&dml_dir.join("ThirdPartyNotices.txt"), &runtime_dir.join("ThirdPartyNotices-DirectML.txt"));
-        Ok(())
+        copy_required(&dml_dir.join("bin/x64-win/DirectML.dll"), &staged_runtime.join("DirectML.dll"))?;
+        let _ = copy_optional(&dml_dir.join("LICENSE.txt"), &staged_runtime.join("LICENSE-DirectML.txt"));
+        let _ = copy_optional(&dml_dir.join("ThirdPartyNotices.txt"), &staged_runtime.join("ThirdPartyNotices-DirectML.txt"));
+
+        RuntimeFiles::ort_1244_dml_from_dir(&staged_runtime)
+            .verify_all()
+            .map_err(|e| format!("Downloaded ONNX Runtime checksum verification failed: {e}"))?;
+        atomic_replace_dir(&staged_runtime, runtime_dir)
     })();
     let _ = std::fs::remove_dir_all(&tmp_root);
-    dl_res?;
+    dl_res
+}
+
+/// Downloads the pinned SAM 2.1 models (1024 px + default 512 px `mem2` FP16/FP32 from GitHub
+/// release `ai-models-sam21-v1`, with Hugging Face fallback for 1024 px) and ONNX Runtime +
+/// DirectML NuGet packages after user consent, and verifies every SHA-256 checksum.
+pub fn download_pack() -> Result<AiPackStatus, String> {
+    let models_dir = effective_models_dir();
+    let runtime_dir = effective_runtime_dir();
+    let live_root = live_models_root(&models_dir);
+    let base_url = release_base_url();
+
+    if let Err(gh_err) = download_variant_from_github(ModelVariant::Sam21Tiny1024Fp32, &models_dir, &base_url) {
+        download_1024_from_huggingface(&models_dir).map_err(|hf_err| {
+            format!("GitHub AI model download failed ({gh_err}); Hugging Face fallback failed ({hf_err})")
+        })?;
+    }
+    for &variant in &DEFAULT_LIVE_VARIANTS {
+        let dest = live_root.join(variant.dir_name());
+        download_variant_from_github(variant, &dest, &base_url)?;
+    }
+    download_runtime_nuget(&runtime_dir)?;
 
     ModelFiles::sam21_tiny_from_dir(&models_dir)
         .verify_all()
@@ -1031,57 +1163,37 @@ pub fn download_pack() -> Result<AiPackStatus, String> {
     RuntimeFiles::ort_1244_dml_from_dir(&runtime_dir)
         .verify_all()
         .map_err(|e| format!("Downloaded ONNX Runtime checksum verification failed: {e}"))?;
+    for &variant in &DEFAULT_LIVE_VARIANTS {
+        ModelFiles::for_variant(variant, live_root.join(variant.dir_name()))
+            .verify_all()
+            .map_err(|e| format!("Downloaded {} checksum verification failed: {e}", variant.dir_name()))?;
+    }
 
     Ok(inspect_pack_in(&models_dir, &runtime_dir, None))
 }
 
-/// Verifies (when `expected_sha256` is given), extracts, and installs the fast 512 px live SAM 2.1
-/// variants from a local zip archive.
-pub fn install_live_512_archive_into(
-    archive: &Path,
-    expected_sha256: Option<&str>,
-    models_dir: &Path,
-    runtime_dir: &Path,
-) -> Result<AiPackStatus, String> {
-    if !archive.is_file() {
-        return Err(format!("Live AI pack archive {} does not exist", archive.display()));
+fn download_live_variants(variants: &[ModelVariant]) -> Result<AiPackStatus, String> {
+    let models_dir = effective_models_dir();
+    let runtime_dir = effective_runtime_dir();
+    let live_root = live_models_root(&models_dir);
+    let base_url = release_base_url();
+    for &variant in variants {
+        let dest = live_root.join(variant.dir_name());
+        download_variant_from_github(variant, &dest, &base_url)?;
     }
-    if let Some(expected) = expected_sha256 {
-        verify_candidate(archive, expected)?;
-    }
-    let tmp = std::env::temp_dir().join(format!("scancraft-ai-512-extract-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
-    std::fs::create_dir_all(&tmp).map_err(|e| format!("create temp dir: {e}"))?;
-    let res = (|| {
-        run_tar_extract(archive, &tmp)?;
-        install_from_folder_into(&tmp, models_dir, runtime_dir)
-    })();
-    let _ = std::fs::remove_dir_all(&tmp);
-    res
+    Ok(inspect_pack_in(&models_dir, &runtime_dir, None))
 }
 
-/// Downloads, SHA-256-verifies, and installs the 512 px Live AI Pack once a host URL is configured.
+/// Downloads, verifies, and installs the default 512 px Live AI models (`mem2` FP16 + FP32) from
+/// GitHub release `ai-models-sam21-v1`.
 pub fn download_live_512_pack() -> Result<AiPackStatus, String> {
-    let url = live_512_download_url().ok_or_else(|| {
-        format!(
-            "No download URL configured for {LIVE_512_PACK_FILENAME}; use \"From folder…\" to install locally"
-        )
-    })?;
-    let tmp_root = std::env::temp_dir().join(format!("scancraft-ai-512-dl-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp_root);
-    std::fs::create_dir_all(&tmp_root).map_err(|e| format!("create temp dir: {e}"))?;
-    let archive = tmp_root.join(LIVE_512_PACK_FILENAME);
-    let res = (|| {
-        run_curl(&url, &archive)?;
-        install_live_512_archive_into(
-            &archive,
-            Some(LIVE_512_PACK_SHA256),
-            &effective_models_dir(),
-            &effective_runtime_dir(),
-        )
-    })();
-    let _ = std::fs::remove_dir_all(&tmp_root);
-    res
+    download_live_variants(&DEFAULT_LIVE_VARIANTS)
+}
+
+/// Downloads, verifies, and installs the optional 4-frame-memory 512 px models (`mem4` FP16 + FP32)
+/// from GitHub release `ai-models-sam21-v1`.
+pub fn download_mem4_live_pack() -> Result<AiPackStatus, String> {
+    download_live_variants(&OPTIONAL_MEM4_VARIANTS)
 }
 
 fn copy_required(src: &Path, dst: &Path) -> Result<(), String> {
@@ -1132,8 +1244,15 @@ pub fn remove_pack(engine: &SharedAiEngine) -> Result<AiPackStatus, String> {
     engine.unload();
     let models_dir = effective_models_dir();
     let runtime_dir = effective_runtime_dir();
+    let live_root = live_models_root(&models_dir);
     if models_dir.exists() {
         std::fs::remove_dir_all(&models_dir).map_err(|e| format!("Remove {}: {e}", models_dir.display()))?;
+    }
+    for &variant in ModelVariant::all_live_fast() {
+        let dir = live_root.join(variant.dir_name());
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir).map_err(|e| format!("Remove {}: {e}", dir.display()))?;
+        }
     }
     if runtime_dir.exists() {
         std::fs::remove_dir_all(&runtime_dir).map_err(|e| format!("Remove {}: {e}", runtime_dir.display()))?;
@@ -1212,7 +1331,9 @@ mod tests {
     #[test]
     fn the_plain_words_download_size_matches_the_estimates() {
         let mb = ESTIMATED_MODELS_MB + ESTIMATED_RUNTIME_MB;
-        assert!((mb - 380.0).abs() < 1.0, "the wording says about 380 MB, the estimates say {mb}");
+        assert!((mb - 600.0).abs() < 10.0, "the wording says about 600 MB, the estimates say {mb}");
+        assert!(DOWNLOAD_SENTENCE.contains("about 600 MB"), "{DOWNLOAD_SENTENCE}");
+        assert!(INSTALL_TOOLTIP.contains("about 600 MB"), "{INSTALL_TOOLTIP}");
     }
 
     #[test]
@@ -1302,20 +1423,20 @@ mod tests {
     }
 
     #[test]
-    fn install_live_512_archive_rejects_bad_sha256() {
-        let dir = std::env::temp_dir().join(format!("scancraft-512-arch-{}", std::process::id()));
+    fn install_release_archive_rejects_bad_size_without_touching_dest() {
+        let dir = std::env::temp_dir().join(format!("scancraft-rel-arch-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let fake_zip = dir.join("pack.zip");
-        std::fs::write(&fake_zip, b"not-a-valid-pack").unwrap();
-        let err = install_live_512_archive_into(
-            &fake_zip,
-            Some(LIVE_512_PACK_SHA256),
-            &dir.join("models/sam21-tiny-video-onnx"),
-            &dir.join("runtime"),
-        )
-        .unwrap_err();
-        assert!(err.contains("SHA-256 mismatch"), "{err}");
+        let dest = dir.join("models/sam21-tiny-512-mem2-fp16");
+        std::fs::create_dir_all(&dest).unwrap();
+        let sentinel = dest.join("keep.txt");
+        std::fs::write(&sentinel, b"existing-ok").unwrap();
+
+        let fake_tar = dir.join("scancraft-ai-sam21-tiny-512-mem2-fp16.tar.gz");
+        std::fs::write(&fake_tar, b"not-a-valid-tar-gz").unwrap();
+        let err = install_release_archive_into(&fake_tar, ModelVariant::Sam21Tiny512Mem2Fp16, &dest).unwrap_err();
+        assert!(err.contains("Archive size mismatch"), "{err}");
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"existing-ok");
+        assert!(release_base_url().starts_with("https://github.com/Pixelplanet/scancraft/releases/download/"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

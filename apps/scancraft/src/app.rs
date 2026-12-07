@@ -3476,6 +3476,25 @@ impl ScanCraftApp {
         });
     }
 
+    pub fn download_mem4_live_pack(&mut self) {
+        if self.busy.is_some() {
+            return;
+        }
+        self.ai_engine.unload();
+        self.spawn_job("Downloading 512 px mem4 AI models", || match crate::ai_pack::download_mem4_live_pack() {
+            Ok(status) => JobResult::AiPackUpdated {
+                ok: status.mem4_models_ready,
+                message: if status.mem4_models_ready {
+                    format!("Optional 512 px mem4 AI models verified ({:.0} MB total)", status.total_mb())
+                } else {
+                    "Downloaded archive did not install the verified 512 px mem4 models".to_string()
+                },
+                status,
+            },
+            Err(e) => JobResult::Failed(e),
+        });
+    }
+
     pub fn set_live_ai_variant(&mut self, variant: Option<scancraft_segment::ModelVariant>) {
         if self.busy.is_some() {
             return;
@@ -13296,7 +13315,7 @@ mod tests {
         let text = texts.join(" | ");
         assert!(text.contains("Install AI Models…"), "the card offers the install: {text}");
         assert!(text.contains("pick the object to keep with one click"), "and says what the models are for: {text}");
-        assert!(text.contains("about 380 MB"), "and what it costs to download: {text}");
+        assert!(text.contains("about 600 MB"), "and what it costs to download: {text}");
         let update = out.platform_output.accesskit_update.expect("AccessKit is on");
         let bounds = update
             .nodes
