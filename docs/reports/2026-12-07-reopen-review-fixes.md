@@ -104,3 +104,11 @@ beyond 20 frames.
 - `object.bin` v5 still scales with the surfel count (6 bytes each).
 - A lock whose owner's pid was taken over by another user's process after the owner ended stays until deleted by hand
   (named in the message): that is the price of never breaking a live one.
+
+## Verification
+- `cargo test --release --workspace -j4` on `d414393` (+ this report): 1206 passed, 0 failed, 33 ignored (the real-data
+  tests, which need `SCANCRAFT_*` sets). Only warning: `connect_lock` unused in `scancraft-driver-revopoint`, not touched.
+- The new tests fail when the old behaviour is put back (mutation run on a scratch worktree): `Unverifiable` -> `Unknown`
+  (lock tests), no `coarse_voxels` clamp (views test), fixed 0.5 mm radius / index reuse / no unmatched limit (three
+  isolation tests). The tab test fails to compile against the old `tab_widths` signature; the old widened sum for its
+  case is 1169.6000000000001 > room by one ulp (reviewer's finding).
