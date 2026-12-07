@@ -55,6 +55,15 @@ pass on `revo-shell-v1`), live SAM 2.1, synthetic-scene sweeps.
   | Cross Lines + Color | offered; captures, Stop / Continue and saves at ~14 fps; tracking of a moving object not tested (the turntable test tracks the static desk) |
   | VCSEL Rapid | runs (stereo geometry in every frame) but ~1.9 fps, device-limited; not offered |
 
+- **Wi-Fi unchanged (2026-12-07, cable unplugged):** every Wi-Fi mode streams with geometry on
+  this branch, frame rates as on 2026-11-10, all 14 Full-field health checks after VCSEL /
+  Hybrid / laser runs passed. Cross Lines has line geometry in only ~20 % of frames on the
+  turntable scene, the same with `origin/dev`'s build (open).
+  [scan-modes.md](architecture/scan-modes.md) "Wi-Fi regression check".
+- **Replays** of the USB app runs give the live poses exactly for marker and Feature tracking,
+  after a fix: a continued pass lost the laser planes its first session started with
+  (`capture.rs`; not USB-specific). Colour-tracked passes cannot replay exactly (pairing not
+  logged). HID note §8.
 - The phase 3 review's 3 medium findings and most low ones are fixed (reopen pause, stable
   connect order, `connect:<text>`, disconnect + quit waits, stop waits for the reader, a silent
   or unplugged source ends the stream after 30 s and the app says so, script read-back before

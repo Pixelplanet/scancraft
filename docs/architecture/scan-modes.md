@@ -70,6 +70,39 @@ Normal / Dark / Face; lines Normal / Dark / Shiny / Outdoor.
 
 (`mode_check` computes the geometry twice per frame, so its ms/frame is about double the app's.)
 
+### Wi-Fi regression check (2026-12-07, branch `agent/usb-modes`, USB cable unplugged)
+
+`mode_check` over Wi-Fi on the current code, General preset unless said otherwise, 40 frames
+(lasers 100). Another PC and scene than 2026-11-10: the marker turntable turning, so depth
+coverage and points per frame are not comparable with the table above (Full-field gives the same
+2.6 % over USB on this scene). A Full-field health check after every VCSEL, Hybrid and laser run:
+all 14 passed (20 of 20 tracked), so Full-field after VCSEL is fine over Wi-Fi too.
+Logs: `<data>/eval/2026-12-07-wifi-matrix/`.
+
+| Combination | Frames | Geometry | Points / frame | Tracking (static check) |
+| --- | --- | --- | --- | --- |
+| Full-field + Feature, Normal | 12.6 fps | 40/40 | 7.3k | 40 tracked |
+| Full-field + Feature, Dark | 12.5 fps | 40/40 | 13.9k | 40 tracked |
+| Full-field + Marker | 12.7 fps | 40/40 | 6.9k | 20 tracked (every second frame repeats) |
+| Full-field + Global Marker | 12.7 fps | 40/40 | 7.0k | 20 tracked |
+| Full-field + Color | 14.0 fps | 40/40 | 7.3k | 40 tracked, colour 33/40 |
+| VCSEL + Feature, Normal | 10.7 fps | 40/40 | 15.8k | 40 tracked |
+| VCSEL + Feature, Dark | 10.9 fps | 40/40 | 25.0k | 5 tracked, 35 lost (turning object fills more of the view) |
+| VCSEL + Color | 10.5 fps | 40/40 | 20.7k | 40 tracked, colour 34/40 |
+| Hybrid + Feature | 12.2 fps | 40/40 | 19.9k | 40 tracked |
+| Hybrid + Color | 11.3 fps | 40/40 | 22.5k | 40 tracked, colour 19/40 |
+| Cross Lines + Marker | 25.7-27.2 fps | 35/100, 67/300 | 160-200 | 95 %, 295/300 tracked |
+| Cross Lines + Color | 18.5 fps | 80/100 | 185 | 95 tracked, colour 94/100 |
+| Single Line + Marker | 30.4 fps | 97/100 | 165 | 94 tracked |
+
+Frame rates match or beat 2026-11-10. Cross Lines + Marker has line geometry in only ~20 % of
+frames on this scene; `origin/dev`'s build gives the same (34/300) and tracks only 29 of 300
+there, so it is not a regression of this branch (which tracks 295 of 300 through the pose-led
+path). Neither the frame time (33000 instead of 11000: 40/300) nor fresh online planes (57/300,
+but 490 points per geometry frame instead of ~180) change the share; the plane cache of this PC
+holds 5 cross planes, calibrated over USB on 2026-12-04. Open: why most cross frames give no
+geometry on this scene.
+
 ### Over USB (state 2026-12-07)
 
 What `pop4_modes_usb()` offers over the USB link and what was measured there
