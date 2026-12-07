@@ -501,6 +501,13 @@ impl Script {
                 app.start_scan();
             }
             "stop" => app.stop_scan(),
+            // Continue Pass on the newest pass (a Stop then Continue for hardware checks).
+            "continue" => {
+                if let Some(id) = app.passes.iter().map(|p| p.id).max() {
+                    app.stage = Stage::Scan;
+                    app.continue_scan(id);
+                }
+            }
             // `mode:<light>/<tracking>/<object>` by their enum names, any case (e.g.
             // `mode:crosslines/marker/general`): sets the scan mode for hardware checks without
             // the menus; the start itself still goes through the driver's capability check.

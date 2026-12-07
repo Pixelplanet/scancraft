@@ -925,6 +925,9 @@ pR: !!opencv-matrix
         let _frames = dev.start_scan(&ScanConfig::default()).await.expect("the fake scanner streams");
         let commands: Vec<String> = dev.last_stream["commands"].as_array().unwrap().iter().map(|c| c.as_str().unwrap().to_string()).collect();
         assert!(sent(&commands, "0x911", "8000"), "exposure not in the setup: {commands:?}");
+        // The projector type a VCSEL run would have left on speckle is selected first.
+        let first_dsp = commands.iter().find(|c| c.contains("rk_preisp")).expect("DSP messages in the setup");
+        assert!(first_dsp.contains("0x3001%206"), "Full-field starts by selecting its projector: {commands:?}");
         assert!(sent(&commands, "0x903", "0x40"), "gain not in the setup: {commands:?}");
         assert!(dev.held_camera.is_empty(), "kept values are used once");
         let _ = dev.stop_scan().await;

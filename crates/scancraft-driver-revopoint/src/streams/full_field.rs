@@ -28,6 +28,15 @@ pub struct FullField {
     calibration: Arc<DeviceCalibration>,
 }
 
+/// Selects the Full-field projector type (`projector_init` 6, `ZX_ELECTROSTATIC`), the type the
+/// DSP lists for format 3. Revo's Full-field start does not send it, but a VCSEL run's `0x3001 12`
+/// (speckle) outlives the format change: over USB on 2026-12-07 every Full-field start after a
+/// VCSEL run streamed with no depth (0 of 20 frames, dimmer IR) until a laser setup or this
+/// message selected another type; `0x48d 255` alone did not bring it back, `0x3001 6` alone did
+/// (`docs/protocol/captures/2026-12-07-usb-hid-commands.md` §6). Sent first by Full-field and
+/// marker setups.
+pub(crate) const SELECT_PROJECTOR: &str = "0x3001 6";
+
 impl FullField {
     /// The stream layout of this mode (what [`super::layout_for`] reports for it).
     pub const LAYOUT: FrameLayout = FrameLayout::DepthIrPair;
@@ -63,12 +72,14 @@ impl ModeStream for FullField {
     /// (`docs/protocol/modes.md` section 2.1): depth window, exposure, gain, frame time,
     /// threshold, multi-frame fusion; IR fill LED and VCSEL off. The firmware drives the coded
     /// pattern projector itself in this stream format.
+    /// Revo's order (below), after [`SELECT_PROJECTOR`].
     async fn configure(&self, ctl: &Control) -> Result<(), DriverError> {
         // Revo Scan 6 on firmware v5.3.99 (sdk.log 2026-11-07 15:22:35..38, same on v5.3.94).
         // The DSP's names: 0x488 projector return-scan control, 0xb11 RGB-LED exposure, 0x911/0x910
         // exposure / frame time, 0x903 gain, 0xb07 IR fill-LED level, 0x707 depth window, 0x705
         // background threshold, 0xb03 white LED, 0xb04 laser-diode (projector) enable.
         let p = &self.preset;
+        ctl.preisp(SELECT_PROJECTOR).await?;
         ctl.preisp("0x488 0").await?;
         ctl.preisp("0xb11 11000").await?;
         ctl.preisp(&format!("0x911 {}", p.exposure_us)).await?;

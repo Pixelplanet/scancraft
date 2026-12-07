@@ -65,7 +65,8 @@ us, [I] inference.
 Only part of that page was read verbatim; the rest came through a summary. Treat as leads.
 
 - Interfaces 0/2 are UVC VideoControl (depth / RGB), 1/3 VideoStreaming, 4 HID (interrupt OUT
-  `0x01`, IN `0x83`). The HID channel answered nothing they tried.
+  `0x01`, IN `0x83`). The HID channel answered nothing they tried. (It takes Revo's shell-command
+  reports, which ask for no answer: see "HID commands" below.)
 - **Vendor control = UVC extension unit**, GUID `C2211A6D-787E-3C4A-AC06-7E434B676F9A`, unit id 4,
   on interfaces 0 and 2:
   - selector 7 (60 bytes, NUL-padded ASCII): command channel. Register writes are
@@ -89,6 +90,15 @@ Only part of that page was read verbatim; the rest came through a summary. Treat
   `0xb04 1` only takes effect about five frames after stream start; open/start can "succeed" on a
   dying device (wait for a first frame); leaving blue/speckle mode or a USB reset re-enumerates
   the device (40–45 s); the XU can be missing for a few seconds after plug-in.
+
+### HID commands: Revo's route for a POP 4 (2026-12-07) [C]
+Revo Scan never uses selector 7 for a POP 4: every shell command of up to 60 characters goes to
+the HID interface (`MI_04`) as one `TRANS_CMD` output report (magic `5A5A5A5A`, `0x10000101` =
+command with "no response", length, NUL-terminated text, padded to the 1025-byte output report);
+selector 7 is its route for cameras without HID support. The driver now does the same
+(`usb/hid.rs`, `usb/windows.rs::HidCommands`); file reads stay on selectors 1/2. Laser starts that
+wedged the extension unit about one run in four over selector 7 ran 12 of 12 clean over HID.
+Evidence and results: `docs/protocol/captures/2026-12-07-usb-hid-commands.md`.
 
 ### Revo Scan [C from earlier analysis, `docs/protocol/overview.md`]
 Revo Scan 6 drives USB on Windows through Media Foundation (`sensor-windows.cpp`) and reads XU
@@ -206,7 +216,9 @@ never persistently (nothing written under `/data`).
 - The scanner safety rules in `docs/HANDOFF.md` §3 apply unchanged: one client (Revo Scan
   closed, ScanCraft disconnected; the probe takes `scanner_lock`), never kill a streaming process,
   end streams by closing the reader.
-- Never SET XU selectors 4 or 5; no HID fuzzing; no write through the file channel.
+- Never SET XU selectors 4 or 5 (nor 17, the serial); no write through the file channel.
+- HID: only Revo's `TRANS_CMD` command reports (no response flag, at most 60 characters, one at a
+  time); nothing else is written to the HID interface and nothing is read from it (no probing).
 - Register writes one at a time, with frames in between (`0x911` at least 6 frames apart).
 - Do not leave blue / speckle mode with `0x3001 7`; expect a 40–45 s re-enumeration after any
   reset and re-find the device by serial, not by index.

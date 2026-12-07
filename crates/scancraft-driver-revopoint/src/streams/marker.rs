@@ -99,6 +99,8 @@ impl ModeStream for MarkerStream {
         // the IR fill LED (0xb07 level, 0xb13 wavelength switch, 0xb01 enable) that lights the
         // retro-reflective markers, and the projector's white pattern off (0xb05 0).
         let p = &self.preset;
+        // Full-field's projector type, which a VCSEL run leaves on speckle (`full_field::SELECT_PROJECTOR`).
+        ctl.preisp(super::full_field::SELECT_PROJECTOR).await?;
         ctl.preisp("0x488 0").await?;
         ctl.preisp("0xb11 11000").await?;
         ctl.preisp(&format!("0x911 {}", p.exposure_us)).await?;
