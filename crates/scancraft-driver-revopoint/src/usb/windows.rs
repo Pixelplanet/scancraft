@@ -31,7 +31,7 @@ use tokio::task::JoinHandle;
 use ::windows::core::{Interface, GUID, PCWSTR, PWSTR};
 use ::windows::Win32::Devices::DeviceAndDriverInstallation::{
     CM_Get_Device_IDW, CM_Get_Device_Interface_ListW, CM_Get_Device_Interface_List_SizeW, CM_Get_Parent, CM_Locate_DevNodeW, CM_GET_DEVICE_INTERFACE_LIST_PRESENT,
-    CM_LOCATE_DEVNODE_NORMAL, CR_SUCCESS,
+    CM_LOCATE_DEVNODE_NORMAL, CR_BUFFER_SMALL, CR_SUCCESS,
 };
 use ::windows::Win32::Devices::HumanInterfaceDevice::{HidD_FreePreparsedData, HidD_GetPreparsedData, HidP_GetCaps, HIDP_CAPS, HIDP_STATUS_SUCCESS, PHIDP_PREPARSED_DATA};
 use ::windows::Win32::Foundation::{CloseHandle, ERROR_IO_PENDING, GENERIC_READ, GENERIC_WRITE, HANDLE, WAIT_OBJECT_0};
@@ -389,19 +389,29 @@ const HID_INTERFACE: GUID = GUID::from_u128(0x4D1E55B2_F16F_11CF_88CB_0011110000
 /// How long one HID report may take to go out (hidapi's `hid_write` in Revo's build waits 5 s).
 const HID_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Every present HID device interface path.
-fn hid_paths() -> Vec<String> {
-    unsafe {
-        let mut len = 0u32;
-        if CM_Get_Device_Interface_List_SizeW(&mut len, &HID_INTERFACE, PCWSTR::null(), CM_GET_DEVICE_INTERFACE_LIST_PRESENT) != CR_SUCCESS || len < 2 {
-            return Vec::new();
+/// Every present HID device interface path. The list can grow between the size query and the
+/// read (a HID device arriving, the scanner's own interfaces right after power-up): retried as
+/// Microsoft documents.
+fn hid_paths() -> io::Result<Vec<String>> {
+    for _ in 0..5 {
+        unsafe {
+            let mut len = 0u32;
+            let r = CM_Get_Device_Interface_List_SizeW(&mut len, &HID_INTERFACE, PCWSTR::null(), CM_GET_DEVICE_INTERFACE_LIST_PRESENT);
+            if r != CR_SUCCESS {
+                return Err(io_err("listing HID interfaces", format!("CONFIGRET {}", r.0)));
+            }
+            let mut buf = vec![0u16; len.max(1) as usize];
+            let r = CM_Get_Device_Interface_ListW(&HID_INTERFACE, PCWSTR::null(), &mut buf, CM_GET_DEVICE_INTERFACE_LIST_PRESENT);
+            if r == CR_BUFFER_SMALL {
+                continue;
+            }
+            if r != CR_SUCCESS {
+                return Err(io_err("listing HID interfaces", format!("CONFIGRET {}", r.0)));
+            }
+            return Ok(buf.split(|&c| c == 0).filter(|s| !s.is_empty()).map(String::from_utf16_lossy).collect());
         }
-        let mut buf = vec![0u16; len as usize];
-        if CM_Get_Device_Interface_ListW(&HID_INTERFACE, PCWSTR::null(), &mut buf, CM_GET_DEVICE_INTERFACE_LIST_PRESENT) != CR_SUCCESS {
-            return Vec::new();
-        }
-        buf.split(|&c| c == 0).filter(|s| !s.is_empty()).map(String::from_utf16_lossy).collect()
     }
+    Err(io_err("listing HID interfaces", "the list kept changing"))
 }
 
 /// The scanner's HID interface (`MI_04`, interrupt OUT `0x01`), opened for Revo's `TRANS_CMD`
@@ -421,7 +431,7 @@ impl HidCommands {
     /// Opens the HID interface of the composite device `composite` (an instance id from
     /// [`composite_id`]; the only POP 4 HID interface when `None`). Blocking.
     pub fn open(composite: Option<&str>) -> io::Result<HidCommands> {
-        let candidates: Vec<String> = hid_paths().into_iter().filter(|p| p.to_ascii_lowercase().contains("vid_2207&pid_110c&mi_04")).collect();
+        let candidates: Vec<String> = hid_paths()?.into_iter().filter(|p| p.to_ascii_lowercase().contains("vid_2207&pid_110c&mi_04")).collect();
         let path = match composite {
             Some(c) => candidates
                 .iter()

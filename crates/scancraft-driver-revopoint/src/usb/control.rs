@@ -22,7 +22,8 @@ const CGI_TIMEOUT: Duration = Duration::from_secs(10);
 const PREISP_GAP: Duration = Duration::from_millis(150);
 #[cfg(test)]
 const PREISP_GAP: Duration = Duration::ZERO;
-/// Revo's `Sleep(200)` before and after the laser gate `0xb04` (`Camera::laserEnableCtrl`).
+/// Revo's `Sleep(200)` before and after enabling the laser gate (`0xb04 1`,
+/// `Camera::laserEnableCtrl`; its sdk.log shows ~250 ms around `0xb04 1` and ~50 ms around `0xb04 0`).
 #[cfg(not(test))]
 const LASER_GATE_GAP: Duration = Duration::from_millis(200);
 #[cfg(test)]
@@ -130,14 +131,15 @@ impl<C: XuChannel + 'static> ControlTransport for UsbControl<C> {
     /// block. Laser starts over selector 7 wedged the extension unit about one run in four on
     /// 2026-12-06 (capture note §10), with CGI queries and with single blocks alike. No reply:
     /// the CGI's only said the shell ran. The device runs commands asynchronously, so the next
-    /// message waits [`PREISP_GAP`] to keep the order; the laser gate `0xb04` gets Revo's 200 ms
-    /// before and after.
+    /// message waits [`PREISP_GAP`] to keep the order; enabling the laser gate (`0xb04` with a
+    /// non-zero value) gets Revo's 200 ms before and after.
     async fn preisp_direct(&self, args: &str) -> Option<Result<(), DriverError>> {
         let cmd = format!("echo s {args} > /dev/rk_preisp");
         if cmd.len() >= super::shell::BLOCK || args.contains(['\'', ';', '&', '|', '`', '$', '\n']) {
             return None;
         }
-        let gate = args.split_whitespace().next().is_some_and(|id| id.eq_ignore_ascii_case("0xb04"));
+        let mut words = args.split_whitespace();
+        let gate = words.next().is_some_and(|id| id.eq_ignore_ascii_case("0xb04")) && words.next().is_some_and(|v| v != "0");
         if gate {
             tokio::time::sleep(LASER_GATE_GAP).await;
         }

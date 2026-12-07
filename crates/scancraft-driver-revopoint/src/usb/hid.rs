@@ -32,8 +32,11 @@ const MAGIC: [u8; 4] = [0x5A; 4];
 const TRANS_CMD_NO_RESPONSE: u32 = 0x1000_0101;
 /// Offset of the command text (and size of the header before it, report id included).
 pub const HEADER: usize = 0x2D;
-/// Longest command Revo copies (`memcpy` of 0x1e5 bytes including the NUL).
-pub const MAX_COMMAND: usize = 0x1E5 - 1;
+/// Longest command sent as one report. Revo's `executeCommand` sends only commands of up to 60
+/// characters over HID (`cmp rax,3Ch; jbe` at 0x18133950a; longer ones go through a script); the
+/// 0x1e5-byte `memcpy` in `hidExecuteCommandImpl` is a fixed copy size, not a limit. A longer
+/// report has never reached the device, so none is sent.
+pub const MAX_COMMAND: usize = 0x3C;
 
 /// Builds one `TRANS_CMD` output report for `cmd`, `report_len` bytes long (the HID interface's
 /// output report length, report id byte included).
@@ -89,8 +92,8 @@ mod tests {
     fn a_command_that_does_not_fit_is_refused() {
         assert!(trans_cmd_report("x", HEADER + 1).is_err(), "no room for the NUL");
         assert!(trans_cmd_report("x", HEADER + 2).is_ok());
-        assert!(trans_cmd_report(&"x".repeat(MAX_COMMAND + 1), 4096).is_err());
-        assert!(trans_cmd_report(&"x".repeat(MAX_COMMAND), 4096).is_ok());
+        assert!(trans_cmd_report(&"x".repeat(61), 4096).is_err(), "Revo sends at most 60 characters");
+        assert!(trans_cmd_report(&"x".repeat(60), 4096).is_ok());
         assert!(trans_cmd_report("", 512).is_err());
         assert!(trans_cmd_report("a\0b", 512).is_err());
         assert!(trans_cmd_report("é", 512).is_err());
