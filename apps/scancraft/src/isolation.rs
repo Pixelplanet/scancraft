@@ -86,24 +86,31 @@ const MASK_MAGIC: &[u8; 4] = b"SCOB";
 /// isolated again by the current rules. Version 3: what "unsure" and "kept whole" mean changed
 /// (a bare table is no longer unsure, an unsure plane that would cut most of a pass keeps the
 /// whole pass), so masks of version 2 are computed again.
-/// Version 4 adds optional captured-pass `kf_key` and surfel positions for nearest-neighbour
-/// label transfer across rebuilds; version 3 files are still read (without `kf_key`).
+/// Version 4 adds optional captured-pass `kf_key` and surfel positions (12 bytes each) for
+/// nearest-neighbour label transfer across rebuilds; version 3 files are still read (without
+/// `kf_key`). Version 5 stores those positions quantised (3 x u16 inside the bounding box, 6
+/// bytes each, the step is at most the box's extent / 65535, i.e. 0.006 mm on a 400 mm part).
+/// A mask without positions is still written as version 4 (readable by a version 4 reader); one
+/// with them as version 5 (a version 4 reader computes the isolation again, nothing is lost).
 const MASK_VERSION_V3: u32 = 3;
-const MASK_VERSION: u32 = 4;
+const MASK_VERSION_V4: u32 = 4;
+const MASK_VERSION: u32 = 5;
 
 impl ObjectMask {
     /// The mask as stored in a project (`pass-<id>/object.bin`): magic, version, fingerprint,
     /// point count, fallback flag, table plane (flag, normal, d), unsure state (0 none, 1 plate
 /// edge, 2 only the plane, 3 close call, 4 lying flat), then one bit per surfel.
     pub fn to_bytes(&self) -> Vec<u8> {
-        let extra = match (self.kf_key, &self.positions) {
-            (Some(_), Some(pos)) if pos.len() == self.object.len() => 17 + pos.len() * 12,
-            (Some(_), _) => 17,
+        let quantised = self.kf_key.and_then(|_| self.positions.as_deref().filter(|p| p.len() == self.object.len()).and_then(quantise_positions));
+        let extra = match (self.kf_key, &quantised) {
+            (Some(_), Some(q)) => 17 + 24 + q.codes.len() * 6,
+            (Some(_), None) => 17,
             (None, _) => 1,
         };
+        let version = if quantised.is_some() { MASK_VERSION } else { MASK_VERSION_V4 };
         let mut b = Vec::with_capacity(43 + self.object.len().div_ceil(8) + extra);
         b.extend_from_slice(MASK_MAGIC);
-        b.extend_from_slice(&MASK_VERSION.to_le_bytes());
+        b.extend_from_slice(&version.to_le_bytes());
         b.extend_from_slice(&self.key.to_le_bytes());
         b.extend_from_slice(&(self.object.len() as u64).to_le_bytes());
         b.push(self.fallback as u8);
@@ -143,14 +150,19 @@ impl ObjectMask {
             Some(kf_key) => {
                 b.push(1);
                 b.extend_from_slice(&kf_key.to_le_bytes());
-                let valid_pos = self.positions.as_ref().filter(|p| p.len() == self.object.len());
-                b.extend_from_slice(&(valid_pos.map_or(0, |p| p.len()) as u64).to_le_bytes());
-                if let Some(pos) = valid_pos {
-                    for [x, y, z] in pos {
-                        b.extend_from_slice(&x.to_le_bytes());
-                        b.extend_from_slice(&y.to_le_bytes());
-                        b.extend_from_slice(&z.to_le_bytes());
+                match &quantised {
+                    Some(q) => {
+                        b.extend_from_slice(&(q.codes.len() as u64).to_le_bytes());
+                        for v in q.origin.into_iter().chain(q.step) {
+                            b.extend_from_slice(&v.to_le_bytes());
+                        }
+                        for code in &q.codes {
+                            for c in code {
+                                b.extend_from_slice(&c.to_le_bytes());
+                            }
+                        }
                     }
+                    None => b.extend_from_slice(&0u64.to_le_bytes()),
                 }
             }
             None => b.push(0),
@@ -158,7 +170,7 @@ impl ObjectMask {
         b
     }
 
-    /// Reads [`to_bytes`](Self::to_bytes) (version 3 or 4); `None` for anything else (an older or
+    /// Reads [`to_bytes`](Self::to_bytes) (version 3, 4 or 5); `None` for anything else (an older or
     /// damaged file is simply computed again).
     pub fn from_bytes(b: &[u8]) -> Option<Self> {
         let u32_at = |s: &[u8], i: usize| s.get(i..i + 4).map(|x| u32::from_le_bytes(x.try_into().unwrap()));
@@ -168,7 +180,7 @@ impl ObjectMask {
             return None;
         }
         let version = u32_at(b, 4)?;
-        if version != MASK_VERSION_V3 && version != MASK_VERSION {
+        if !matches!(version, MASK_VERSION_V3 | MASK_VERSION_V4 | MASK_VERSION) {
             return None;
         }
         let key = u64_at(b, 8)?;
@@ -212,7 +224,7 @@ impl ObjectMask {
                             return None;
                         }
                         None
-                    } else if pos_len == len {
+                    } else if pos_len == len && version == MASK_VERSION_V4 {
                         let expected_bytes = pos_len.checked_mul(12)?.checked_add(17)?;
                         if tail.len() != expected_bytes {
                             return None;
@@ -221,6 +233,24 @@ impl ObjectMask {
                         for i in 0..pos_len {
                             let off = 17 + i * 12;
                             pts.push([f32_at(tail, off)?, f32_at(tail, off + 4)?, f32_at(tail, off + 8)?]);
+                        }
+                        Some(pts)
+                    } else if pos_len == len {
+                        let expected_bytes = pos_len.checked_mul(6)?.checked_add(17 + 24)?;
+                        if tail.len() != expected_bytes {
+                            return None;
+                        }
+                        let origin = [f32_at(tail, 17)?, f32_at(tail, 21)?, f32_at(tail, 25)?];
+                        let step = [f32_at(tail, 29)?, f32_at(tail, 33)?, f32_at(tail, 37)?];
+                        if origin.iter().chain(&step).any(|v| !v.is_finite()) {
+                            return None;
+                        }
+                        let u16_at = |i: usize| u16::from_le_bytes([tail[i], tail[i + 1]]);
+                        let mut pts = Vec::with_capacity(pos_len);
+                        for i in 0..pos_len {
+                            let off = 41 + i * 6;
+                            let c = [u16_at(off), u16_at(off + 2), u16_at(off + 4)];
+                            pts.push([0, 1, 2].map(|a| origin[a] + c[a] as f32 * step[a]));
                         }
                         Some(pts)
                     } else {
@@ -233,6 +263,36 @@ impl ObjectMask {
         };
         Some(ObjectMask { key, object, support, kept, fallback, unsure, kf_key, positions })
     }
+}
+
+/// Positions as `origin + code * step` per axis, codes in 0..=65535.
+struct QuantisedPositions {
+    origin: [f32; 3],
+    step: [f32; 3],
+    codes: Vec<[u16; 3]>,
+}
+
+/// `positions` quantised inside their bounding box; `None` when one is not finite or there are
+/// none.
+fn quantise_positions(positions: &[[f32; 3]]) -> Option<QuantisedPositions> {
+    if positions.is_empty() || positions.iter().flatten().any(|v| !v.is_finite()) {
+        return None;
+    }
+    let mut min = [f32::MAX; 3];
+    let mut max = [f32::MIN; 3];
+    for p in positions {
+        for a in 0..3 {
+            min[a] = min[a].min(p[a]);
+            max[a] = max[a].max(p[a]);
+        }
+    }
+    let step = [0, 1, 2].map(|a| (max[a] - min[a]) / 65535.0);
+    if step.iter().any(|s| !s.is_finite()) {
+        return None;
+    }
+    let code = |v: f32, a: usize| if step[a] > 0.0 { ((v - min[a]) / step[a]).round().clamp(0.0, 65535.0) as u16 } else { 0 };
+    let codes = positions.iter().map(|p| [code(p[0], 0), code(p[1], 1), code(p[2], 2)]).collect();
+    Some(QuantisedPositions { origin: min, step, codes })
 }
 
 /// One pass's cached isolation and the Plane Cut it was cut by (pass frame), if any.
@@ -248,8 +308,9 @@ pub struct MaskSlot {
     expected_kf_key: Mutex<Option<u64>>,
     /// Current surface position+table key (`surface_key`) expected by this slot, when checked.
     expected_pos_key: Mutex<Option<u64>>,
-    /// Fusion voxel pitch in mm for nearest-neighbour label transfer across rebuild differences.
-    fusion_voxel_mm: f32,
+    /// The pass's point pitch in mm (its accuracy preset): the scale of the nearest-neighbour
+    /// label transfer across rebuild differences.
+    pitch_mm: Mutex<f32>,
 }
 
 impl Default for MaskSlot {
@@ -260,7 +321,7 @@ impl Default for MaskSlot {
             object_set: false,
             expected_kf_key: Mutex::new(None),
             expected_pos_key: Mutex::new(None),
-            fusion_voxel_mm: 0.5,
+            pitch_mm: Mutex::new(DEFAULT_PITCH_MM),
         }
     }
 }
@@ -281,7 +342,7 @@ pub type MaskCache = Arc<MaskSlot>;
 /// A cache holding `mask` (a pass opened with its saved object labels) for a pass cut by
 /// `table`, whose object the user set (`object_set`) or not.
 pub fn cache_with(mask: Option<Arc<ObjectMask>>, table: Option<KnownTable>, object_set: bool) -> MaskCache {
-    cache_with_keys(mask, table, object_set, None, None)
+    cache_with_keys(mask, table, object_set, None, None, DEFAULT_PITCH_MM)
 }
 
 /// Like [`cache_with`], registering the pass's current keyframe identity and/or surface key so the
@@ -292,6 +353,7 @@ pub fn cache_with_keys(
     object_set: bool,
     expected_kf_key: Option<u64>,
     expected_pos_key: Option<u64>,
+    pitch_mm: f32,
 ) -> MaskCache {
     Arc::new(MaskSlot {
         mask: Mutex::new(mask),
@@ -299,12 +361,15 @@ pub fn cache_with_keys(
         object_set,
         expected_kf_key: Mutex::new(expected_kf_key),
         expected_pos_key: Mutex::new(expected_pos_key),
-        fusion_voxel_mm: 0.5,
+        pitch_mm: Mutex::new(pitch_mm),
     })
 }
 
 /// Updates the current pass identity / surface key expected by `cache` without clearing the cached mask.
-pub fn set_pass_keys(cache: &MaskCache, expected_kf_key: Option<u64>, expected_pos_key: Option<u64>) {
+pub fn set_pass_keys(cache: &MaskCache, expected_kf_key: Option<u64>, expected_pos_key: Option<u64>, pitch_mm: f32) {
+    if let Ok(mut p) = cache.pitch_mm.lock() {
+        *p = pitch_mm;
+    }
     if let Ok(mut k) = cache.expected_kf_key.lock() {
         *k = expected_kf_key;
     }
@@ -328,14 +393,40 @@ pub fn new_cache() -> MaskCache {
     cache_after_cut(None)
 }
 
-/// Stable key for a captured pass's kept/discarded keyframes (id, discarded, pose) + table cut.
-pub fn keyframe_identity(keyframes: impl IntoIterator<Item = (u64, bool, scancraft_core::Transform)>, table: Option<&KnownTable>) -> u64 {
+/// Bump when the tracker's rebuild changes what a pass's surfels are (fusion, carving, support
+/// filter), so labels saved before are not carried over by index or position.
+const TRACKER_FORMAT_VERSION: u32 = 1;
+
+/// The point pitch assumed when a pass does not say (the Standard preset).
+pub const DEFAULT_PITCH_MM: f32 = 0.5;
+
+/// What a rebuild of a keyframe depends on besides its points: whether it carries its free-space
+/// view and the coarse-cell width it was captured with.
+pub type RebuildInputs = (bool, Option<i32>);
+
+/// Radius of the label transfer in pitches: a rebuilt surfel is matched to a saved one within
+/// this many point pitches.
+const TRANSFER_RADIUS_PITCHES: f32 = 1.5;
+/// More than this share of surfels without a saved neighbour: segment again instead.
+const MAX_UNMATCHED_SHARE: f32 = 0.05;
+
+/// [`keyframe_identity`] of a tracker's keyframes, with what their rebuild depends on.
+pub fn tracker_identity(tracker: &scancraft_slam::Tracker, table: Option<&KnownTable>, pitch_mm: f32) -> u64 {
+    keyframe_identity(tracker.keyframes().iter().map(|k| (k.id, k.discarded, k.pose, (k.has_view(), k.coarse_voxels()))), table, pitch_mm)
+}
+
+/// Stable key for a captured pass's kept/discarded keyframes (id, discarded, pose, rebuild inputs)
+/// + table cut + point pitch. Saved labels are only reused for a pass whose key is the same.
+pub fn keyframe_identity(keyframes: impl IntoIterator<Item = (u64, bool, scancraft_core::Transform, RebuildInputs)>, table: Option<&KnownTable>, pitch_mm: f32) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     MASK_VERSION.hash(&mut h);
+    TRACKER_FORMAT_VERSION.hash(&mut h);
+    pitch_mm.to_bits().hash(&mut h);
     let mut n = 0usize;
-    for (id, discarded, pose) in keyframes {
+    for (id, discarded, pose, rebuild) in keyframes {
         id.hash(&mut h);
         discarded.hash(&mut h);
+        rebuild.hash(&mut h);
         pose.rotation.to_array().map(f32::to_bits).hash(&mut h);
         pose.translation.to_array().map(f32::to_bits).hash(&mut h);
         n += 1;
@@ -465,11 +556,11 @@ fn from_segmentation(key: u64, seg: &Segmentation, unsure: Option<Unsure>) -> Ob
     ObjectMask { key, object, support, kept, fallback: false, unsure, kf_key: None, positions: None }
 }
 
-/// Transfers object labels from `saved_positions` onto `points` by nearest neighbour within one
-/// fusion voxel (`voxel_mm`). Points with no neighbour within `voxel_mm` fall back to
-/// `prior.fallback`.
-fn transfer_by_nearest(points: &[Oriented], prior: &ObjectMask, saved_positions: &[[f32; 3]], pos_key: u64, kf_key: u64, voxel_mm: f32) -> ObjectMask {
-    let cell = voxel_mm.max(1e-3);
+/// Transfers object labels from `saved_positions` onto `points` by nearest neighbour within
+/// `radius_mm`, and the share of `points` that had no saved neighbour that close (they get
+/// `prior.fallback`; the caller segments again when the share is not small).
+fn transfer_by_nearest(points: &[Oriented], prior: &ObjectMask, saved_positions: &[[f32; 3]], pos_key: u64, kf_key: u64, radius_mm: f32) -> (ObjectMask, f32) {
+    let cell = radius_mm.max(1e-3);
     let inv = 1.0 / cell;
     let max_d2 = cell * cell;
     let bin = |p: Vec3| [(p.x * inv).floor() as i32, (p.y * inv).floor() as i32, (p.z * inv).floor() as i32];
@@ -480,6 +571,7 @@ fn transfer_by_nearest(points: &[Oriented], prior: &ObjectMask, saved_positions:
     }
     let mut object = Vec::with_capacity(points.len());
     let mut positions = Vec::with_capacity(points.len());
+    let mut unmatched = 0usize;
     for &(p, _) in points {
         let [bx, by, bz] = bin(p);
         let mut best: Option<(f32, bool)> = None;
@@ -496,11 +588,13 @@ fn transfer_by_nearest(points: &[Oriented], prior: &ObjectMask, saved_positions:
                 }
             }
         }
+        unmatched += best.is_none() as usize;
         object.push(best.map_or(prior.fallback, |(_, label)| label));
         positions.push(p.to_array());
     }
     let kept = object.iter().filter(|o| **o).count();
-    ObjectMask {
+    let share = unmatched as f32 / points.len().max(1) as f32;
+    let mask = ObjectMask {
         key: pos_key,
         object,
         support: prior.support,
@@ -509,13 +603,23 @@ fn transfer_by_nearest(points: &[Oriented], prior: &ObjectMask, saved_positions:
         unsure: prior.unsure,
         kf_key: Some(kf_key),
         positions: Some(positions),
-    }
+    };
+    (mask, share)
+}
+
+/// Whether every surfel of `points` lies within `radius_mm` of the saved position of the same
+/// index: then the saved labels can be taken index by index.
+fn positions_correspond(points: &[Oriented], saved_positions: &[[f32; 3]], radius_mm: f32) -> bool {
+    points.len() == saved_positions.len() && points.iter().zip(saved_positions).all(|(&(p, _), q)| p.distance_squared(Vec3::from(*q)) <= radius_mm * radius_mm)
 }
 
 /// The mask for `points` from `cache`, segmenting (and caching) when the cached one was made for
 /// other surfels. A captured pass whose `kf_key` matches reuses or transfers its saved labels across
-/// tiny rebuild differences instead of segmenting again. A pass whose object the user set keeps
-/// every surfel (with its cut table as the support plane) and is never segmented.
+/// tiny rebuild differences instead of segmenting again: by index when the surfels are the same
+/// ones (checked by position), else by nearest saved surfel within 1.5 point pitches; when more
+/// than 5 % of the surfels have none that close the pass is segmented again. A pass whose object
+/// the user set keeps every surfel (with its cut table as the support plane) and is never
+/// segmented.
 pub fn mask_for(cache: &MaskCache, points: &[Oriented]) -> Arc<ObjectMask> {
     let table = cache.table.as_ref();
     let pos_key = mask_key(points.iter().map(|p| p.0), table);
@@ -528,10 +632,15 @@ pub fn mask_for(cache: &MaskCache, points: &[Oriented]) -> Arc<ObjectMask> {
     if let Some(m) = existing.as_ref().filter(|m| m.key == pos_key && m.object.len() == points.len()) {
         return Arc::clone(m);
     }
+    let own_positions = || Some(points.iter().map(|(p, _)| p.to_array()).collect::<Vec<_>>());
     if let (Some(kfk), Some(prior)) = (slot_kf_key, existing.as_ref()) {
         if prior.kf_key == Some(kfk) {
-            let mask = if prior.object.len() == points.len() {
-                Arc::new(ObjectMask {
+            let pitch = cache.pitch_mm.lock().ok().map_or(DEFAULT_PITCH_MM, |p| *p).max(0.05);
+            let radius = TRANSFER_RADIUS_PITCHES * pitch;
+            let saved = prior.positions.as_ref().filter(|p| p.len() == prior.object.len());
+            let transferred = match saved {
+                // The same surfels (checked by position): the labels stay by index.
+                Some(saved) if positions_correspond(points, saved, radius) => Some(ObjectMask {
                     key: pos_key,
                     object: prior.object.clone(),
                     support: prior.support,
@@ -539,16 +648,31 @@ pub fn mask_for(cache: &MaskCache, points: &[Oriented]) -> Arc<ObjectMask> {
                     fallback: prior.fallback,
                     unsure: prior.unsure,
                     kf_key: Some(kfk),
-                    positions: Some(points.iter().map(|(p, _)| p.to_array()).collect()),
-                })
-            } else if let Some(saved_pos) = prior.positions.as_ref().filter(|p| p.len() == prior.object.len()) {
-                Arc::new(transfer_by_nearest(points, prior, saved_pos, pos_key, kfk, cache.fusion_voxel_mm))
-            } else {
+                    positions: own_positions(),
+                }),
+                Some(saved) => {
+                    let (mask, unmatched) = transfer_by_nearest(points, prior, saved, pos_key, kfk, radius);
+                    (unmatched <= MAX_UNMATCHED_SHARE).then_some(mask)
+                }
+                // Nothing to check against (no positions saved): the same count under the same
+                // key is taken as the same surfels, anything else is segmented again.
+                None => (prior.object.len() == points.len()).then(|| ObjectMask {
+                    key: pos_key,
+                    object: prior.object.clone(),
+                    support: prior.support,
+                    kept: prior.kept,
+                    fallback: prior.fallback,
+                    unsure: prior.unsure,
+                    kf_key: Some(kfk),
+                    positions: own_positions(),
+                }),
+            };
+            let mask = Arc::new(transferred.unwrap_or_else(|| {
                 let mut seg = segment(points, table);
                 seg.kf_key = Some(kfk);
-                seg.positions = Some(points.iter().map(|(p, _)| p.to_array()).collect());
-                Arc::new(seg)
-            };
+                seg.positions = own_positions();
+                seg
+            }));
             if let Ok(mut c) = cache.lock() {
                 *c = Some(Arc::clone(&mask));
             }
@@ -557,7 +681,7 @@ pub fn mask_for(cache: &MaskCache, points: &[Oriented]) -> Arc<ObjectMask> {
     }
     let mut computed = segment(points, table);
     computed.kf_key = slot_kf_key;
-    computed.positions = slot_kf_key.map(|_| points.iter().map(|(p, _)| p.to_array()).collect());
+    computed.positions = slot_kf_key.and_then(|_| own_positions());
     let mask = Arc::new(computed);
     if let Ok(mut c) = cache.lock() {
         *c = Some(Arc::clone(&mask));
@@ -823,7 +947,10 @@ mod tests {
             kf_key: Some(0x1234_5678),
             positions: Some((0..37).map(|i| [i as f32 * 0.5, 1.0, 2.0]).collect()),
         };
-        assert_eq!(ObjectMask::from_bytes(&with_kf.to_bytes()), Some(with_kf));
+        let back = ObjectMask::from_bytes(&with_kf.to_bytes()).expect("version 5 reads back");
+        assert_eq!(ObjectMask { positions: None, ..back.clone() }, ObjectMask { positions: None, ..with_kf.clone() });
+        let (a, b) = (with_kf.positions.as_ref().unwrap(), back.positions.as_ref().unwrap());
+        assert!(a.iter().zip(b).all(|(p, q)| (0..3).all(|i| (p[i] - q[i]).abs() < 0.001)), "positions kept to a fraction of a micrometre per metre");
         // Version 1 (before the unsure state; made by the isolation that cut clean plates).
         let mut old = ObjectMask::everything(5, 20).to_bytes();
         old[4..8].copy_from_slice(&1u32.to_le_bytes());
@@ -833,16 +960,54 @@ mod tests {
         assert_eq!(ObjectMask::from_bytes(&old), None);
     }
 
+    /// The saved positions take 6 bytes a surfel (they took 12), and a file with the old layout
+    /// (version 4) is still read; a mask without positions is still written as version 4.
+    #[test]
+    fn saved_positions_are_quantised_and_version_4_files_are_still_read() {
+        let n = 10_000usize;
+        let positions: Vec<[f32; 3]> = (0..n).map(|i| [(i % 100) as f32 * 3.0 - 150.0, (i / 100) as f32 * 2.0 - 100.0, (i % 7) as f32 * 0.37]).collect();
+        let mask = ObjectMask { key: 1, object: (0..n).map(|i| i % 3 == 0).collect(), support: None, kept: n.div_ceil(3), fallback: false, unsure: None, kf_key: Some(9), positions: Some(positions.clone()) };
+        let bytes = mask.to_bytes();
+        assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), MASK_VERSION);
+        assert!(bytes.len() < 43 + n / 8 + 41 + n * 6 + 8, "{} bytes", bytes.len());
+        let back = ObjectMask::from_bytes(&bytes).unwrap();
+        assert_eq!(back.object, mask.object);
+        let worst = positions.iter().zip(back.positions.as_ref().unwrap()).map(|(p, q)| (0..3).map(|i| (p[i] - q[i]).abs()).fold(0.0f32, f32::max)).fold(0.0f32, f32::max);
+        assert!(worst < 0.005, "worst error {worst} mm");
+        // A mask without positions stays version 4.
+        let plain = ObjectMask { kf_key: Some(9), positions: None, ..mask.clone() };
+        assert_eq!(u32::from_le_bytes(plain.to_bytes()[4..8].try_into().unwrap()), MASK_VERSION_V4);
+        assert_eq!(ObjectMask::from_bytes(&plain.to_bytes()), Some(plain));
+        // The version 4 layout (12 bytes a surfel) written by the previous build.
+        let mut v4 = ObjectMask { positions: None, kf_key: None, ..mask.clone() }.to_bytes();
+        v4.pop();
+        v4.push(1);
+        v4.extend_from_slice(&9u64.to_le_bytes());
+        v4.extend_from_slice(&(n as u64).to_le_bytes());
+        for p in &positions {
+            for v in p {
+                v4.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        let old = ObjectMask::from_bytes(&v4).expect("a version 4 file");
+        assert_eq!((old.kf_key, old.positions.as_ref()), (Some(9), Some(&positions)));
+        // Damaged: a short file is refused.
+        assert!(ObjectMask::from_bytes(&bytes[..bytes.len() - 3]).is_none());
+        // Positions that are not finite are not stored at all.
+        let nan = ObjectMask { positions: Some(vec![[f32::NAN, 0.0, 0.0]; n]), ..mask };
+        assert_eq!(ObjectMask::from_bytes(&nan.to_bytes()).map(|m| m.positions), Some(None));
+    }
+
     #[test]
     fn captured_pass_reuses_and_transfers_labels_on_keyframe_identity_without_resegmenting() {
         let points = scene();
-        let kf_key = keyframe_identity([(0, false, scancraft_core::Transform::default())], None);
-        let cache = cache_with_keys(None, None, false, Some(kf_key), None);
+        let kf_key = keyframe_identity([(0, false, scancraft_core::Transform::default(), (true, Some(4)))], None, 0.5);
+        let cache = cache_with_keys(None, None, false, Some(kf_key), None, 0.5);
         let first = mask_for(&cache, &points);
         assert_eq!(first.kf_key, Some(kf_key));
         // Reloaded with identical kf_key + a minor surfel removal and shifted position within one fusion voxel.
         let reloaded = ObjectMask::from_bytes(&first.to_bytes()).unwrap();
-        let cache2 = cache_with_keys(Some(Arc::new(reloaded)), None, false, Some(kf_key), None);
+        let cache2 = cache_with_keys(Some(Arc::new(reloaded)), None, false, Some(kf_key), None, 0.5);
         assert!(cached_matching(&cache2).is_some());
         let mut slightly_different: Vec<Oriented> = points.iter().map(|&(p, n)| (p + Vec3::new(0.1, 0.0, 0.0), n)).collect();
         slightly_different.pop();
@@ -853,8 +1018,83 @@ mod tests {
         assert_eq!(transferred.object[..50], first.object[..50]);
 
         // Mismatched kf_key is rejected by cached_matching (Object row must not show stale labels).
-        set_pass_keys(&cache2, Some(kf_key ^ 1), None);
+        set_pass_keys(&cache2, Some(kf_key ^ 1), None, 0.5);
         assert!(cached_matching(&cache2).is_none());
+    }
+
+    /// A reopened pass: the saved mask of a captured pass, as a slot for `kf_key` / `pitch`.
+    fn reopened(first: &ObjectMask, kf_key: u64, pitch: f32) -> MaskCache {
+        let saved = ObjectMask::from_bytes(&first.to_bytes()).unwrap();
+        cache_with_keys(Some(Arc::new(saved)), None, false, Some(kf_key), None, pitch)
+    }
+
+    fn captured_scene() -> (Vec<Oriented>, ObjectMask, u64) {
+        let points = scene();
+        let kf_key = keyframe_identity([(0, false, scancraft_core::Transform::default(), (true, Some(4)))], None, 1.0);
+        let first = (*mask_for(&cache_with_keys(None, None, false, Some(kf_key), None, 1.0), &points)).clone();
+        (points, first, kf_key)
+    }
+
+    /// The transfer radius follows the pass's pitch: a 1.0 mm pass whose rebuilt surfels moved
+    /// 0.7 mm still finds its labels (the fixed 0.5 mm radius found none and gave every surfel
+    /// the fallback label); the same shift with a 0.3 mm pitch is a real change and segments again.
+    #[test]
+    fn the_label_transfer_radius_follows_the_passs_point_pitch() {
+        let (points, first, kf_key) = captured_scene();
+        assert!(!first.fallback && first.kept < first.object.len(), "the scene has a table to tell apart");
+        let mut shifted: Vec<Oriented> = points.iter().map(|&(p, n)| (p + Vec3::new(0.7, 0.0, 0.0), n)).collect();
+        shifted.pop();
+        let coarse = mask_for(&reopened(&first, kf_key, 1.0), &shifted);
+        assert_eq!(coarse.kf_key, Some(kf_key));
+        assert!(first.kept > 1000 && coarse.kept + 2 >= first.kept, "the object's labels carried over by position: {} of {}", coarse.kept, first.kept);
+        // A 0.3 mm pitch (0.45 mm radius): the same shift is a change; the pass is segmented again.
+        let fine = mask_for(&reopened(&first, kf_key, 0.3), &shifted);
+        assert_eq!(fine.object, segment(&shifted, None).object);
+    }
+
+    /// Surfels with no saved neighbour (the model moved on) are not given the fallback label: the
+    /// pass is segmented again.
+    #[test]
+    fn a_transfer_with_many_unmatched_surfels_segments_again() {
+        let (points, first, kf_key) = captured_scene();
+        // Everything moved 3 mm: nothing within 1.5 pitches (1.5 mm) of a saved surfel.
+        let mut moved: Vec<Oriented> = points.iter().map(|&(p, n)| (p + Vec3::new(3.0, 0.0, 0.0), n)).collect();
+        moved.pop();
+        let mask = mask_for(&reopened(&first, kf_key, 1.0), &moved);
+        let fresh = segment(&moved, None);
+        assert_eq!(mask.object, fresh.object, "segmented again, not filled with the fallback label");
+        assert_eq!(mask.kf_key, Some(kf_key));
+    }
+
+    /// The same count of surfels is not enough: their positions are checked before the saved
+    /// labels are taken index by index.
+    #[test]
+    fn equal_counts_with_other_positions_do_not_reuse_labels_by_index() {
+        let (points, first, kf_key) = captured_scene();
+        // Same count, reversed order: by index every label would be wrong.
+        let mut reversed = points.clone();
+        reversed.reverse();
+        let mask = mask_for(&reopened(&first, kf_key, 1.0), &reversed);
+        let mut expected = first.object.clone();
+        expected.reverse();
+        assert_eq!(mask.object, expected, "labels follow the positions");
+        // Unmoved: by index (positions saved with the mask match).
+        let same = mask_for(&reopened(&first, kf_key, 1.0), &points);
+        assert_eq!(same.object, first.object);
+    }
+
+    /// What the rebuild depends on is part of the key: a pass reopened without its free-space
+    /// views (an older file), another coarse width, pitch or tracker version is another pass.
+    #[test]
+    fn the_keyframe_key_covers_what_a_rebuild_depends_on() {
+        let t = scancraft_core::Transform::default();
+        let key = |views: bool, coarse: Option<i32>, pitch: f32| keyframe_identity([(0, false, t, (views, coarse))], None, pitch);
+        let base = key(true, Some(4), 0.5);
+        assert_eq!(base, key(true, Some(4), 0.5));
+        assert_ne!(base, key(false, Some(4), 0.5));
+        assert_ne!(base, key(true, Some(5), 0.5));
+        assert_ne!(base, key(true, None, 0.5));
+        assert_ne!(base, key(true, Some(4), 1.0));
     }
 
     #[test]

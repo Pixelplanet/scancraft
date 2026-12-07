@@ -144,6 +144,17 @@ impl Keyframe {
         self.centroid
     }
 
+    /// Whether the frame carries the free space it observed (a rebuild then carves as live
+    /// fusion did).
+    pub fn has_view(&self) -> bool {
+        self.view.is_some()
+    }
+
+    /// Coarse-cell width active when the frame was captured, if known.
+    pub fn coarse_voxels(&self) -> Option<i32> {
+        self.coarse_voxels
+    }
+
     /// IMU orientation when the frame was stored.
     pub fn imu(&self) -> Option<Quat> {
         self.imu
@@ -337,6 +348,9 @@ impl Default for TrackerConfig {
     }
 }
 
+/// The widest coarse support cell (fusion voxels) a rebuild accepts from stored keyframes (the
+/// default is 4, adapted widths are a few); the project reader limits it the same.
+const MAX_COARSE_VOXELS: i32 = 64;
 /// Fewest registration surfels a frame needs to be aligned by ICP.
 const MIN_ALIGN_SURFELS: usize = 50;
 /// Fewest registration surfels a frame with a fixed pose (dot pattern, markers) needs to be
@@ -411,7 +425,8 @@ impl Tracker {
     /// A tracker holding saved keyframes (e.g. a pass loaded from a project), with its model
     /// rebuilt from the kept ones. Capture can continue from the last kept keyframe.
     pub fn from_keyframes(mut config: TrackerConfig, keyframes: Vec<Keyframe>) -> Self {
-        if let Some(c) = keyframes.iter().filter_map(|k| k.coarse_voxels).max() {
+        // A keyframe from a damaged file may carry any width: keep it within a sane range.
+        if let Some(c) = keyframes.iter().filter_map(|k| k.coarse_voxels).map(|c| c.clamp(1, MAX_COARSE_VOXELS)).max() {
             config.noise.surface.coarse_voxels = config.noise.surface.coarse_voxels.max(c);
         }
         let mut t = Self::with_config(config);
@@ -1792,6 +1807,27 @@ mod tests {
         // Every pixel becomes a point (64 x 48 pixels, each in its own fusion voxel).
         assert_eq!(tracker.fused_points().len(), 64 * 48);
         assert_eq!(Tracker::new().config.noise, NoiseConfig::default());
+    }
+
+    /// A keyframe of a damaged file may claim any coarse-cell width; the rebuild keeps it sane
+    /// (a billion voxels per cell would make every surfel "supported" by the whole model).
+    #[test]
+    fn from_keyframes_limits_a_stored_coarse_width() {
+        let s = scene();
+        let mut tracker = Tracker::new();
+        for k in 0..3 {
+            tracker.register_frame(&observe(&s, &pose_at(k * 2), k as u32 + 1));
+        }
+        tracker.flush();
+        let widen = |c: Option<i32>| {
+            let kfs: Vec<Keyframe> = tracker.keyframes().iter().map(|k| Keyframe::from_data(KeyframeData { coarse_voxels: c, ..k.to_data() })).collect();
+            Tracker::from_keyframes(TrackerConfig::default(), kfs).config.noise.surface.coarse_voxels
+        };
+        assert_eq!(widen(Some(1_000_000_000)), MAX_COARSE_VOXELS);
+        assert_eq!(widen(Some(i32::MAX)), MAX_COARSE_VOXELS);
+        assert_eq!(widen(Some(6)), 6.max(TrackerConfig::default().noise.surface.coarse_voxels));
+        assert_eq!(widen(Some(-5)), TrackerConfig::default().noise.surface.coarse_voxels);
+        assert_eq!(widen(None), TrackerConfig::default().noise.surface.coarse_voxels);
     }
 
     #[test]

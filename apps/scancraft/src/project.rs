@@ -950,7 +950,8 @@ pub fn save_carrying(dir: &Path, project: &StoredProject, previous: Option<&Path
                 if let Some(parent) = path.parent() {
                     std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
                 }
-                std::fs::write(path, mask.to_bytes()).map_err(|e| e.to_string())?;
+                // Atomic (a crash keeps the old file): the mask holds the surfel positions and is large.
+                scancraft_io::fsutil::atomic_write(&path, &mask.to_bytes()).map_err(|e| e.to_string())?;
             }
             None => {
                 let _ = std::fs::remove_file(dir.join(mask_path(p.id)));

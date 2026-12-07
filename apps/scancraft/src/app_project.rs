@@ -594,10 +594,10 @@ pub fn listed_markers(input: SolidInput) -> Result<Vec<scancraft_mesh::solid::ma
 /// A pass read from a project (opened or added), shown by `layer`.
 fn loaded_pass(lp: LoadedPass, layer: CloudLayer) -> ScanPass {
     let table_cut = lp.stored.meta.table_cut;
+    let pitch_mm = lp.stored.meta.scan_config.accuracy.point_pitch_mm();
     let is_fixed_or_edited = lp.stored.edit.is_some() || lp.stored.surface.is_some();
     let (expected_kf_key, expected_pos_key) = if !is_fixed_or_edited {
-        let kf_key = (!lp.tracker.keyframes().is_empty())
-            .then(|| isolation::keyframe_identity(lp.tracker.keyframes().iter().map(|k| (k.id, k.discarded, k.pose)), table_cut.as_ref()));
+        let kf_key = (!lp.tracker.keyframes().is_empty()).then(|| isolation::tracker_identity(&lp.tracker, table_cut.as_ref(), pitch_mm));
         let pos_key = if lp.stored.mask.as_ref().is_some_and(|m| m.kf_key.is_none()) {
             Some(isolation::surface_key(lp.tracker.fused_surfels().iter().map(|s| s.position), table_cut.as_ref()))
         } else {
@@ -611,7 +611,7 @@ fn loaded_pass(lp: LoadedPass, layer: CloudLayer) -> ScanPass {
             .map(|c| isolation::surface_key(c.points.iter().map(|p| Vec3::from(p.position)), table_cut.as_ref()));
         (None, pos_key)
     };
-    let mask = isolation::cache_with_keys(lp.stored.mask, table_cut, lp.stored.meta.object_set, expected_kf_key, expected_pos_key);
+    let mask = isolation::cache_with_keys(lp.stored.mask, table_cut, lp.stored.meta.object_set, expected_kf_key, expected_pos_key, pitch_mm);
     ScanPass {
         id: lp.stored.id,
         name: lp.stored.name,

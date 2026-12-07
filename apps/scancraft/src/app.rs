@@ -4289,10 +4289,9 @@ impl ScanCraftApp {
                             let visible = p.layer.visible;
                             p.layer = CloudLayer::new(PointCloud::from_points(points), g);
                             p.layer.visible = visible;
-                            let kf_key = p.tracker.try_lock().ok().filter(|t| !t.keyframes().is_empty()).map(|t| {
-                                isolation::keyframe_identity(t.keyframes().iter().map(|k| (k.id, k.discarded, k.pose)), p.meta.table_cut.as_ref())
-                            });
-                            p.mask = isolation::cache_with_keys(None, p.meta.table_cut, p.meta.object_set, kf_key, None);
+                            let pitch = p.meta.scan_config.accuracy.point_pitch_mm();
+                            let kf_key = p.tracker.try_lock().ok().filter(|t| !t.keyframes().is_empty()).map(|t| isolation::tracker_identity(&t, p.meta.table_cut.as_ref(), pitch));
+                            p.mask = isolation::cache_with_keys(None, p.meta.table_cut, p.meta.object_set, kf_key, None, pitch);
                         }
                         p.keyframes = keyframes;
                     }
@@ -4631,10 +4630,9 @@ impl ScanCraftApp {
             let points = project::place(tracker.fused_points(), &pass.meta.transform);
             pass.keyframes = tracker.keyframes().iter().map(KeyframeInfo::of).collect();
             if !pass.is_fixed() && pass.edit.is_none() {
-                let kf_key = (!tracker.keyframes().is_empty()).then(|| {
-                    isolation::keyframe_identity(tracker.keyframes().iter().map(|k| (k.id, k.discarded, k.pose)), pass.meta.table_cut.as_ref())
-                });
-                isolation::set_pass_keys(&pass.mask, kf_key, None);
+                let pitch = pass.meta.scan_config.accuracy.point_pitch_mm();
+                let kf_key = (!tracker.keyframes().is_empty()).then(|| isolation::tracker_identity(&tracker, pass.meta.table_cut.as_ref(), pitch));
+                isolation::set_pass_keys(&pass.mask, kf_key, None, pitch);
             }
             drop(tracker);
             let visible = pass.layer.visible;
@@ -7997,7 +7995,7 @@ mod tests {
         let object = row_value(&texts, "Object").expect("the object row");
         assert!(object.contains(" of ") && object.ends_with(" points"), "the computed choice: {object} ({texts:?})");
         // A stale mask saved for another keyframe set or surface must not show on the Object row.
-        crate::isolation::set_pass_keys(&app.passes[0].mask, Some(0xDEAD_BEEF_CAFE_BABE), Some(0xDEAD_BEEF_CAFE_BABE));
+        crate::isolation::set_pass_keys(&app.passes[0].mask, Some(0xDEAD_BEEF_CAFE_BABE), Some(0xDEAD_BEEF_CAFE_BABE), 0.5);
         let stale_texts = selection_texts(&mut app);
         assert_eq!(row_value(&stale_texts, "Object").as_deref(), Some("Not worked out yet"), "stale cached labels are ignored: {stale_texts:?}");
         release(&mut app);
@@ -10525,6 +10523,30 @@ mod tests {
         assert_eq!(other.passes.len(), 1, "{}", other.status);
         assert!(other.status.contains("taken over from") && other.status.contains(&format!("process {}", child.id())), "{}", other.status);
         assert!(holder(&LockFile::path_for(&folder)).unwrap().is_this_process());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Another Windows user's ScanCraft on this PC cannot be looked at (access denied, start time
+    /// unreadable): its lock is neither stale nor a question with a Take Over.
+    #[test]
+    fn a_process_of_another_user_on_this_pc_keeps_its_lock_without_a_question() {
+        use scancraft_io::lock::{holder, LockFile};
+        let dir = temp_dir("locked-other-user");
+        let folder = dir.join("Bracket");
+        let mut app = app();
+        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+        app.save_project(folder.clone());
+        finish_job(&mut app);
+        release(&mut app);
+        // The System process (Windows) / init (Unix): running, owned by someone else.
+        let other_users_pid = if cfg!(windows) { 4 } else { 1 };
+        foreign_lock(&folder, serde_json::json!({"app": "ScanCraft 0.3.0", "pid": other_users_pid, "host": scancraft_io::fsutil::host_name(), "process_started_ms": 5000u64, "since": 0, "token": "other-user"}));
+        let mut other = self::app();
+        other.open_project(folder.clone());
+        assert!(other.lock_prompt.is_none(), "no Take Over question for a process on this PC");
+        assert!(other.busy.is_none() && other.passes.is_empty());
+        assert!(other.status.contains("in use by") && other.status.contains("cannot be looked at"), "{}", other.status);
+        assert_eq!(holder(&LockFile::path_for(&folder)).unwrap().token, "other-user", "the lock stays");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
