@@ -39,6 +39,26 @@ results; `S1->S2` and `S2->S1` have the verdict Poor and are wrong placements (t
 share no surface). The set's own `README.md` still calls the folder "verified"; a published set
 is never changed, so this page carries the correction.
 
+### `usb-pop4-v1`
+
+Three capture passes ScanCraft recorded from a Revopoint POP 4 over **USB** on 2026-12-07
+(firmware v5.3.99, shell commands as HID reports): Cross Lines + Marker, Single Line + Marker and
+VCSEL Rapid + Feature, the scanner still in front of a marker turntable turning at ~1.7 deg/s.
+Release `testdata-usb-pop4-v1` (pre-release), asset `scancraft-testdata-usb-pop4-v1.tar.gz`,
+350.8 MB.
+
+| Folder | Mode | Live frames processed | Covers |
+| --- | --- | --- | --- |
+| `cross-marker/pass-2` | Cross Lines + Marker | 120 | USB YUY2 raw-pair decoding, cross-line geometry, marker tracking of a moving scene |
+| `single-marker/pass-2` | Single Line + Marker | 117 | the same for the single line |
+| `vcsel-feature/pass-2` | VCSEL Rapid + Feature | 20 | USB VCSEL slot pairs, host stereo |
+
+Each folder is a pass folder as the app saves it, without the project file: `raw.bin` (infrared
+images only), `capture.json`, `tracking.csv` (the live poses), `calibration/` (serial blanked; the
+laser passes also hold the planes they started with) and the set's own `README.md`. The VCSEL
+pass's colour stream is left out (it shows the room); Feature tracking does not read it. Notes on
+the recordings: `docs/protocol/captures/2026-12-07-usb-hid-commands.md` §7-8.
+
 ## Fetching
 
 ```bash
@@ -58,12 +78,14 @@ folder `.<set>.lock`): a second run waits for the first (up to 10 minutes) and s
 the first one fetched it. Only a
 run killed outright (`kill -9`, power loss) leaves the lock behind; the waiting run names it, and
 it can be deleted when no fetch is running. It ends with the set folders and, for
-`revo-shell-v1`, the line to use (in Git Bash the path is printed in the `E:/...` form Windows
-programs read):
+`revo-shell-v1` and `usb-pop4-v1`, the line to use (in Git Bash the path is printed in the
+`E:/...` form Windows programs read):
 
 ```text
 revo-shell-v1: /home/me/scancraft-testdata/revo-shell-v1
 SCANCRAFT_ALIGN_DATA=/home/me/scancraft-testdata/revo-shell-v1/list.txt
+usb-pop4-v1: /home/me/scancraft-testdata/usb-pop4-v1
+SCANCRAFT_USB_DATA=/home/me/scancraft-testdata/usb-pop4-v1
 ```
 
 Without the script: download the asset from the URL in `sets.txt`, compare `sha256sum` with the
@@ -157,6 +179,20 @@ cargo run --release -p scancraft-mesh --example stray_dump -- $D/S3/raw_preview.
 In the app, Import Scan on the three `raw_preview.ply` files brings Revo's markers along from
 the `marker_framework.mkf` beside each file. `mesh_project` reads only the old `project.json`
 project folders, so it does not open the `project/` the Make Solid test writes.
+
+## What uses `usb-pop4-v1`
+
+**Replay regression** (`usb_recordings_replay_to_the_live_poses` in `apps/scancraft/src/replay.rs`:
+each pass replayed headless must give the live run's frames, states and poses, within 0.1 mm /
+0.05 deg; on Windows the marker passes come out within 0.0001 mm, VCSEL within 0.01 mm; ~10 s):
+
+```bash
+export SCANCRAFT_USB_DATA=$HOME/scancraft-testdata/usb-pop4-v1
+cargo test -p scancraft --release usb_recordings_replay -- --ignored --nocapture
+```
+
+One pass by hand: `scancraft --replay-pass $SCANCRAFT_USB_DATA/cross-marker 2 --out $OUT/replay`
+(prints the comparison with the live run, writes the replayed poses and points).
 
 ## Rules for sets
 

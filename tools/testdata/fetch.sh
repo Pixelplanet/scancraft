@@ -217,5 +217,6 @@ for i in "${selected[@]}"; do
     echo "$name: $(shown "$dest/$name")"
     case "$name" in
         revo-shell-v*) echo "SCANCRAFT_ALIGN_DATA=$(shown "$dest/$name")/list.txt" ;;
+        usb-pop4-v*) echo "SCANCRAFT_USB_DATA=$(shown "$dest/$name")" ;;
     esac
 done

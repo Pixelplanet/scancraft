@@ -750,4 +750,29 @@ mod tests {
         assert!(b.missing == 0 && c.frames + 2 >= a.rows.len() && c.max_translation_mm < 0.05 && c.state_differs == 0, "{c:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// The `usb-pop4-v1` test set (`testdata/README.md`): three passes the app recorded over USB on
+    /// a turning turntable replay to the poses of the live run. Covers the USB frame decoding of the
+    /// laser (YUY2 raw pair) and VCSEL (slot pair) streams, line geometry, the marker tracker on a
+    /// moving scene and host stereo. On Windows the marker passes replay within 0.0001 mm and VCSEL
+    /// within 0.01 mm / 0.003 deg (host stereo); the limits
+    /// leave room for another platform's floating point.
+    #[test]
+    #[ignore = "needs the usb-pop4-v1 test set: SCANCRAFT_USB_DATA"]
+    fn usb_recordings_replay_to_the_live_poses() {
+        let Some(set) = std::env::var_os("SCANCRAFT_USB_DATA").map(PathBuf::from) else {
+            eprintln!("SCANCRAFT_USB_DATA is not set (tools/testdata/fetch.sh usb-pop4-v1): skipped");
+            return;
+        };
+        // (folder, pass, frames the live run processed)
+        for (name, pass, frames) in [("cross-marker", 2, 120), ("single-marker", 2, 117), ("vcsel-feature", 2, 20)] {
+            let r = replay_pass(&set.join(name), pass, ReplayFrames::Logged).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let c = r.comparison.unwrap_or_else(|| panic!("{name}: no live log to compare with"));
+            println!("{name}: {c:?}, {} missing", r.missing);
+            assert_eq!(r.missing, 0, "{name}: logged frames missing from the recording");
+            assert_eq!(c.frames, frames, "{name}: frames compared");
+            assert_eq!(c.state_differs, 0, "{name}: {c:?}");
+            assert!(c.max_translation_mm < 0.1 && c.max_rotation_deg < 0.05, "{name}: {c:?}");
+        }
+    }
 }
