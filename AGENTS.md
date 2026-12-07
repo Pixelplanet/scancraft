@@ -802,7 +802,8 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   in `pass-<id>/views.bin`, registration sample + adapted `coarse_voxels` persisted, quantised live
   fusion, `ObjectMask` v4 `kf_key` nearest-neighbour label transfer + `cached_matching` `Object`
   row check, strict `< 0.05 mm` + `reloaded_fused == live_fused` 20/20 under load, `eval` 0 of
-  2,562 numbers changed); fixed Plane Cut `Deletes` `status_row` and renamed duplicate `"Captured
-  with"` row to `"Software"`; verified all §3.5 UI items in Windows `--auto` screenshots (`revo-shell-v1`)
-  and measured Radeon 890M GPU frame time (`Remove Outliers` 17.68 ms/f at 683k pts). Report:
+  2,562 numbers changed); fixed Plane Cut `Deletes` `status_row`, renamed duplicate `"Captured
+  with"` row to `"Software"`, and expanded long tabs into free strip room (`ui_shell.rs`); verified
+  all §3.5 UI items in Windows `--auto` screenshots (`revo-shell-v1`) and measured Radeon 890M GPU
+  frame time (`Remove Outliers` 17.68 ms/f at 683k pts). Report:
   `docs/reports/2026-12-06-ui-residues-flaky.md`.

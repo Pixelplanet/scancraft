@@ -123,17 +123,65 @@ pub fn app_bar(app: &mut ScanCraftApp, root: &mut egui::Ui) {
     });
 }
 
-/// The width a tab needs for a name `text_w` wide: its insets, the unsaved dot, the close
-/// button, and the small box in front of a bundle's name (without that room the name was
-/// ellipsised although the tab had space). 96–220 pt.
+const TAB_MIN_W: f32 = 96.0;
+const TAB_CAP_W: f32 = 220.0;
+
+/// Natural width a tab needs to fit a name `text_w` wide without ellipsis: insets, unsaved dot,
+/// close button, and the small box in front of a bundle's name (at least `TAB_MIN_W`).
+fn tab_natural_width(text_w: f32, bundle: bool) -> f32 {
+    (text_w + 12.0 + 12.0 + 18.0 + 6.0 + if bundle { 13.0 } else { 0.0 }).max(TAB_MIN_W)
+}
+
+/// Baseline capped width for crowded tab strips (`TAB_MIN_W`–`TAB_CAP_W`).
+#[cfg(test)]
 fn tab_width(text_w: f32, bundle: bool) -> f32 {
-    (text_w + 12.0 + 12.0 + 18.0 + 6.0 + if bundle { 13.0 } else { 0.0 }).clamp(96.0, 220.0)
+    tab_natural_width(text_w, bundle).min(TAB_CAP_W)
+}
+
+/// Allocates tab widths across `room`: each tab starts up to `TAB_CAP_W`; when the strip has free
+/// room, remaining space is distributed evenly among tabs whose natural width exceeds `TAB_CAP_W`
+/// so long names are shown in full instead of ellipsising unnecessarily. When crowded, tabs keep
+/// the `TAB_CAP_W` ceiling so multiple tabs stay visible beside the overflow menu.
+fn tab_widths(desired: &[f32], room: f32, gap: f32) -> Vec<f32> {
+    let mut widths: Vec<f32> = desired.iter().map(|&w| w.min(TAB_CAP_W)).collect();
+    if desired.is_empty() {
+        return widths;
+    }
+    let gaps = gap * desired.len().saturating_sub(1) as f32;
+    let used = widths.iter().sum::<f32>() + gaps;
+    if used >= room {
+        return widths;
+    }
+    let mut remaining = room - used;
+    while remaining > 0.5 {
+        let needy: Vec<usize> = desired
+            .iter()
+            .zip(&widths)
+            .enumerate()
+            .filter_map(|(i, (&d, &w))| (d - w > 0.5).then_some(i))
+            .collect();
+        if needy.is_empty() {
+            break;
+        }
+        let share = remaining / needy.len() as f32;
+        let mut spent = 0.0f32;
+        for i in needy {
+            let give = (desired[i] - widths[i]).min(share);
+            widths[i] += give;
+            spent += give;
+        }
+        if spent <= 1e-3 {
+            break;
+        }
+        remaining = (remaining - spent).max(0.0);
+    }
+    widths
 }
 
 /// The tab strip between `left` and `right`: click a tab to switch to it, × to close it (asks
-/// first if it has unsaved changes). A tab keeps its own width (96–220 pt, the name ellipsised);
-/// when they do not all fit, the run of whole tabs around the active one shows and a chevron at
-/// the right end opens the full list.
+/// first if it has unsaved changes). Tabs expand beyond `TAB_CAP_W` when the strip has free room;
+/// when they do not all fit, each tab stays within `TAB_CAP_W`, the run of whole tabs around the
+/// active one shows, and a chevron at the right end opens the full list.
 fn project_tabs(app: &mut ScanCraftApp, ui: &mut egui::Ui, bar: Rect, left: f32, right: f32) {
     let t = Tokens::get();
     let labels = app.tab_labels();
@@ -141,11 +189,12 @@ fn project_tabs(app: &mut ScanCraftApp, ui: &mut egui::Ui, bar: Rect, left: f32,
     let (gap, close_w, dot_w, pad) = (4.0, 18.0, 12.0, 12.0);
     let overflow_w = 28.0;
     let font = fonts::semibold(t.font_label);
-    let widths: Vec<f32> = labels
-        .iter()
-        .map(|l| tab_width(ui.painter().layout_no_wrap(l.name.clone(), font.clone(), t.app_bar_text).size().x, l.work_dir.is_some()))
-        .collect();
     let room = (right - left).max(0.0);
+    let desired: Vec<f32> = labels
+        .iter()
+        .map(|l| tab_natural_width(ui.painter().layout_no_wrap(l.name.clone(), font.clone(), t.app_bar_text).size().x, l.work_dir.is_some()))
+        .collect();
+    let widths = tab_widths(&desired, room, gap);
     let fits = widths.iter().sum::<f32>() + gap * labels.len().saturating_sub(1) as f32 <= room;
     // When they do not all fit the last `overflow_w` points hold the list button; the tabs must
     // stay inside [left, tabs_right].
@@ -961,8 +1010,16 @@ mod tests {
         // ellipsised although the tab has space (it was).
         assert_eq!(tab_width(120.0, true), tab_width(120.0, false) + 13.0);
         assert!(tab_width(120.0, true) >= 120.0 + 12.0 + 13.0 + 12.0 + 18.0 + 6.0);
-        // Tabs still stay within 96–220 pt.
+        // Crowded helper stays within 96–220 pt.
         assert_eq!(tab_width(500.0, true), 220.0);
         assert_eq!(tab_width(1.0, true), 96.0);
+    }
+
+    #[test]
+    fn long_tabs_expand_into_free_strip_room_and_keep_the_cap_when_crowded() {
+        assert_eq!(tab_widths(&[320.0], 900.0, 4.0), vec![320.0]);
+        assert_eq!(tab_widths(&[100.0, 340.0], 900.0, 4.0), vec![100.0, 340.0]);
+        assert_eq!(tab_widths(&[1200.0], 900.0, 4.0), vec![900.0]);
+        assert_eq!(tab_widths(&[300.0; 5], 800.0, 4.0), vec![220.0; 5]);
     }
 }

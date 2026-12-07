@@ -918,8 +918,7 @@ Status 2026-12-03 after [UI round](reports/2026-12-01-ui-round.md),
   - Fixed load-flaky lock/recovery tests (`dead_pid()` replaced by `NEVER_A_PID` and kept `process_started_ms`; `liveness_from` maps unreadable live start times to `Unknown`; 20/20 under load).
   - Exact reopen of scanned passes (`views.bin` persists quantised `FreeSpaceView`, registration sample and adapted `coarse_voxels`; live fusion fuses quantised surfels; `ObjectMask` v4 keys captured passes by keyframe identity with nearest-neighbour label transfer and key-checked `Object` row). Older projects without `views.bin` still open and rebuild cleanly. Both reopen/continue tests pass 20/20 under concurrent workspace load (`< 0.05 mm` and `reloaded_fused == live_fused`).
   - Verified all remaining UI round 4 / §3.5 items in Windows `--auto` windows (`revo-shell-v1` 3-pass Align All `"composed via ..."`, `Plane Cut` at `1600x1000` & `1280x720`, History, bundle tab, Selected pass rows, and Radeon 890M GPU frame times for `Remove Outliers`: `17.68 ms/f` / `56.6 fps` on 683k points).
-  - Fixed the Plane Cut `"Deletes"` row to use growing `kit::status_row` and renamed the capture-details `"Captured with"` row to `"Software"`.
-  - **Open user question:** bundle tabs reserve the bundle icon width, and long tab names still stop at the `220 pt` cap (`ui_shell.rs:130`) even when the tab strip has free room — waiting on user decision whether to let tabs widen when space allows.
+  - Fixed the Plane Cut `"Deletes"` row to use growing `kit::status_row`, renamed the capture-details `"Captured with"` row to `"Software"`, and let tabs expand beyond `220 pt` into free strip room (`tab_widths` in `ui_shell.rs`, verified on `"Shell part outside long bundle name"` without ellipsis).
 
 ## 4. Planned for later
 
