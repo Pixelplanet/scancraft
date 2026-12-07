@@ -328,6 +328,11 @@ These are not style preferences; breaking them hangs the scanner's media server.
   USB scan for the next start (Full-field HD only), the laser auto exposure is off over USB, a new
   start sends the stop sequence before it drops a running stream, and a USB connect and the USB
   shell tools take the scanner lock (a second client is refused while one streams). Details: [protocol/captures/2026-12-04-usb-modes.md](protocol/captures/2026-12-04-usb-modes.md) §6a.
+- **USB: shell commands go over HID (2026-12-07).** Revo Scan sends every shell command to a POP 4
+  as a `TRANS_CMD` report on the HID interface, never over extension-unit selector 7; the driver
+  does the same, and the laser-start wedges stopped. Only those reports go to the HID interface
+  (no probing). `SCANCRAFT_USB_COMMANDS=xu` brings selector 7 back for comparison only.
+  [protocol/captures/2026-12-07-usb-hid-commands.md](protocol/captures/2026-12-07-usb-hid-commands.md).
 - **Scanner Wi-Fi changes** (own network / join a network) take effect only after a restart, and
   the scanner keeps its Wi-Fi off while the USB data cable is connected. USB stays the way back
   whatever the Wi-Fi settings; never turn both modes off (the app refuses).
@@ -425,13 +430,13 @@ the frame rates in the status bar, and for marker modes the marker overlay (gree
 A recording plus the mode and what was done is enough to analyse afterwards — but note the gap
 in the next section: only Full-field recordings can be replayed through the pipeline today.
 
-**USB** is a separate track now: phases 0-2 work (control, calibration, Full-field depth at
-12.4-12.7 fps over Windows' own drivers, `crates/scancraft-driver-revopoint/src/usb/`), and
-phase 3 (2026-12-03) adds discovery, connect and Full-field HD streaming on Windows, and a
-scripted app run over USB worked (find, connect, preview, scan, save, exact replay). Next: plug /
-unplug and a scan with a moving scanner over USB, then repeat this section's list over USB; the
-review findings ([report](reports/2026-12-03-usb-phase3-review.md)) are for the USB session;
-colour and Hybrid 640x2560 are open on the device side ([architecture/usb-transport.md](architecture/usb-transport.md)).
+**USB** runs every POP 4 mode the app offers over Wi-Fi except VCSEL (device-limited to ~1.9 fps
+over USB): Full-field HD, Hybrid HD, Cross Lines + Marker / Global Marker / Color and Single Line
++ Marker / Global Marker, with the shell commands on HID since 2026-12-07. The laser modes ran
+live in the app on a rotating turntable with Stop, Continue and a second pass (marker modes
+97-99 % tracked, [HID note](protocol/captures/2026-12-07-usb-hid-commands.md) §7). That moved the
+object, not the scanner: next is this section's list with a moving scanner over USB, then plug /
+unplug while the app runs ([architecture/usb-transport.md](architecture/usb-transport.md)).
 
 ## 6. Known gaps and traps
 
@@ -462,11 +467,13 @@ colour and Hybrid 640x2560 are open on the device side ([architecture/usb-transp
 - **Exposure and gain** work in Full-field HD since the register fix and the sliders are enabled
   again (`manual_exposure: true`); the app UI around them was last checked while they were hidden.
 - **Presets other than Normal and Dark** (Face, Shiny, Outdoor) are untested.
-- **USB** has phases 0-3 on Windows (Full-field HD only, no colour; a scripted app run worked, plug/unplug untested).
-  Colour, VCSEL, Hybrid 640x2560, the lasers and a flat-target check are open on the device side.
-  Long-command scripts now remove themselves:
+- **USB** (Windows only): every mode except VCSEL is offered (see §5); plug / unplug while the app
+  runs, a flat-target check and Color / Feature tracking with a moving scanner are untested. After
+  a VCSEL run Full-field had no depth until `0x3001 6` selected its projector type again (sent by
+  the Full-field and marker setups since 2026-12-07); Hybrid after VCSEL is not checked. Revo's
+  stop sends a `stream_notify_param` we do not send (format unknown):
   [architecture/usb-transport.md](architecture/usb-transport.md),
-  [protocol/captures/2026-12-03-usb-phase3.md](protocol/captures/2026-12-03-usb-phase3.md).
+  [protocol/captures/2026-12-07-usb-hid-commands.md](protocol/captures/2026-12-07-usb-hid-commands.md).
 - `mode_check` computes the geometry twice per frame, so its ms/frame is about double the app's.
 - Test data paths in the notes (`E:\Claude\…`) are from the original PC. Use any folder outside
   the repository; nothing in the code depends on that path. The Revo shell scans those notes

@@ -93,3 +93,59 @@ separated; what changed is the route, and the route is Revo's.
   interface cannot be opened the link logs a warning and uses selector 7.
 - The USB rule (`2026-12-04-usb-modes.md` §6a) is unchanged: no control traffic during a stream
   beyond the start and stop sequences, whatever the route.
+
+## 6. Full-field after VCSEL: no depth until the projector type is selected [C]
+
+The first app runs of VCSEL over USB were followed by Full-field health checks that streamed
+(20 of 20 frames, the extension unit and HID fine) but with **no depth** (geometry in 0 of 20,
+IR mean ~30 instead of ~45). It lasted across starts until a Cross Lines run. Isolated with
+one-message variants before the Full-field setup, each after a fresh VCSEL run:
+
+| Before the Full-field setup | IR mean | Depth |
+| --- | --- | --- |
+| nothing | 30 | 0 / 20 |
+| `0x48d 255` | 63 (7 % saturated) | 0 / 20 |
+| `0x3001 6` | 46 | 20 / 20 |
+| `0x3001 6` alone (new VCSEL run first) | 46 | 20 / 20 |
+
+So VCSEL's `0x3001 12` (`ZX_SPECKLE`) survives the change to format 3, whose own type is 6
+(`ZX_ELECTROSTATIC`, `device-internals.md` §3); Revo's Full-field start does not select it. The
+Full-field and marker setups now send `0x3001 6` first (`streams/full_field.rs::SELECT_PROJECTOR`);
+checked live: VCSEL, then a plain Full-field start, 20 of 20 frames with depth. Probably the same
+over Wi-Fi (the DSP is the same); not checked there. Hybrid after VCSEL not checked.
+
+## 7. Live app runs of every laser and VCSEL mode over HID (rotating turntable) [C]
+
+`scancraft --auto`: connect over USB, set the mode, first pass, Stop, Continue, Stop, a second
+pass, Stop, save; a Full-field health check before the first run and after each. Turntable
+turning (~1.7°/s), markers on it, unmarked objects on it, static desk around. Raw recordings
+kept outside the repo: `<data>/recordings/2026-12-07-usb-hid/modes` and `modes2` (about 10 GB).
+The Cross Lines + Color and VCSEL runs of `modes` used 25 s segments, shorter than their ~25 s
+setup, and captured nothing; `modes2` repeated them with 50 s segments.
+
+| Mode | Pass 1 (with Continue) | Pass 2 | Tracked | Pose rotation, pass 1 |
+| --- | --- | --- | --- | --- |
+| Cross Lines + Marker | 192 frames | 120 | 99 % / 98 % | 35.5° |
+| Cross Lines + Global Marker | 173 | 111 | 98 % / 98 % | 34.2° |
+| Cross Lines + Color | 269 | 133 | 100 % / 100 % | 0.4° |
+| Single Line + Marker | 197 | 117 | 98 % / 97 % | 35.4° |
+| Single Line + Global Marker | 187 | 124 | 97 % / 97 % | 34.9° |
+| VCSEL + Feature | 41 | 20 | 100 % / 100 % | 1.1° |
+| VCSEL + Color | 44 | 22 | 100 % / 100 % | 0.1° |
+
+Every health check passed (20 of 20 tracked); no wedge in any of the seven runs, the 12-run test
+(§3) or the projector tests (§6): about 30 laser / VCSEL starts and stops over HID on 2026-12-07
+without one.
+
+What the table shows and what it does not:
+- The marker modes track the turntable: the markers turn with it, and the poses turn ~35° in the
+  21 s of pass 1, as the turntable does.
+- Color and Feature tracking align against the static desk, so their poses stay still while the
+  object turns. These runs show that the modes capture, Stop / Continue and save over USB, not that
+  they track a moving object: that needs a moving scanner (not tested over USB). The fused clouds
+  of these passes are scattered strokes or blobs, as expected for a turning object.
+- VCSEL over USB delivers ~1.9 fps (device-limited, §4 of `2026-12-04-usb-modes.md`): stereo
+  geometry in 60 of 60 frames (25-31 k points per frame) in `mode_check`, but too slow for a moving
+  scene. It stays off over USB in the capability table (`modes::pop4_modes_usb`).
+- From these runs Cross Lines and Single Line are offered over USB (`modes::USB_AWAITING_LIVE_CHECK`
+  is empty).

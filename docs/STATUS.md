@@ -37,17 +37,23 @@ pass on `revo-shell-v1`), live SAM 2.1, synthetic-scene sweeps.
   extension unit, calibration over the file channel, Media Foundation binding, USB discovery,
   connect, preview and scan on one connection, recording and exact replay. A scripted app run
   over USB worked (find, connect, preview, scan, save, replay).
-- Per mode ([capture note](protocol/captures/2026-12-04-usb-modes.md) §2-3, §6-8):
+- **Shell commands go over the HID interface since 2026-12-07**, as Revo Scan sends them to a
+  POP 4 (it never uses extension-unit selector 7 for this model). Over selector 7 about one laser
+  start in four wedged the extension unit until a power cycle; over HID 12 of 12 repeated laser
+  runs and ~30 starts in all were clean.
+  [HID capture note](protocol/captures/2026-12-07-usb-hid-commands.md).
+- Per mode ([capture note](protocol/captures/2026-12-04-usb-modes.md) §2-3, §6-8; app runs on a
+  rotating turntable in the HID note §7):
 
   | Mode over USB | State |
   | --- | --- |
   | Full-field HD + Feature / Marker / Color | works, 12.2-14.6 fps (Wi-Fi 6.5) |
   | Hybrid HD + Feature / Color | works, ~10.6 fps (Wi-Fi ~8) |
   | Colour (RGB camera) | works next to a depth stream, pairs like Wi-Fi |
-  | Cross Lines + Marker | tracks on a static scene (markers found between the lines, fill LED 120) |
-  | Single Line + Marker | tracks on a static scene since 2026-12-06 (pose guard; 674 fixed poses, max 1.1 mm off) |
-  | Cross Lines + Color | frames and colour arrive; host-side tracking fix found offline (sparse frames with a fixed pose), not re-run live |
-  | VCSEL Rapid | frames at ~2.3 fps in another layout; not enabled |
+  | Cross Lines + Marker / Global Marker | offered; app runs on a rotating turntable 98-99 % tracked, poses follow the rotation |
+  | Single Line + Marker / Global Marker | offered; app runs on a rotating turntable 97-98 % tracked |
+  | Cross Lines + Color | offered; captures, Stop / Continue and saves at ~14 fps; tracking of a moving object not tested (the turntable test tracks the static desk) |
+  | VCSEL Rapid | runs (stereo geometry in every frame) but ~1.9 fps, device-limited; not offered |
 
 - The phase 3 review's 3 medium findings and most low ones are fixed (reopen pause, stable
   connect order, `connect:<text>`, disconnect + quit waits, stop waits for the reader, a silent
@@ -126,11 +132,13 @@ started.
    then VCSEL / Hybrid, then Cross / Single Line + Marker, then Color tracking; over Wi-Fi and USB.
    Needs B1 first for analysing the recordings.
 2. **USB robustness:** plug / unplug while the app runs (the 30 s give-up path is untested live);
-   the extension unit that dies until a power cycle (`0x800703E3`) after some laser starts, cause
-   open (capture note §6); USB restart works since 2026-12-06 (`sync; reboot` over the USB shell,
-   app: Restart Scanner), not yet tried as recovery of a hung media server.
-3. **USB modes still to check live:** Cross Lines + Color with the tracking fix, VCSEL over USB
-   (layout and rate), a flat-target accuracy check, the transport shown in the device list in a
+   the extension-unit wedge after laser starts has not recurred since the commands moved to HID
+   (2026-12-07), but ~30 clean starts are not proof; USB restart works since 2026-12-06
+   (`sync; reboot` over the USB shell, app: Restart Scanner), not yet tried as recovery of a hung
+   media server.
+3. **USB modes still to check:** Color and Feature tracking (Cross Lines + Color, Full-field,
+   Hybrid) with a moving scanner; a faster VCSEL format; Hybrid after a VCSEL run (the projector
+   type, HID note §6); a flat-target accuracy check; the transport shown in the device list in a
    window.
 4. **Laser lines:** a full plane calibration (17 of 30 cross planes) or decoding the factory model
    `metroExtra.bin` ([protocol/laser.md](protocol/laser.md) §4); the app does not say when
