@@ -142,15 +142,20 @@ fn tab_width(text_w: f32, bundle: bool) -> f32 {
 /// room, remaining space is distributed evenly among tabs whose natural width exceeds `TAB_CAP_W`
 /// so long names are shown in full instead of ellipsising unnecessarily. When crowded, tabs keep
 /// the `TAB_CAP_W` ceiling so multiple tabs stay visible beside the overflow menu.
-fn tab_widths(desired: &[f32], room: f32, gap: f32) -> Vec<f32> {
+///
+/// Returns the widths and whether all tabs fit (decided on the capped widths, before widening, so
+/// f32 rounding of the widened sum can never flip it): when they do not, the widths are the capped
+/// ones and the caller shows a run of tabs beside the overflow button. When they fit, the widths
+/// add up to at most `room` (the last tab takes any rounding excess).
+fn tab_widths(desired: &[f32], room: f32, gap: f32) -> (Vec<f32>, bool) {
     let mut widths: Vec<f32> = desired.iter().map(|&w| w.min(TAB_CAP_W)).collect();
     if desired.is_empty() {
-        return widths;
+        return (widths, true);
     }
     let gaps = gap * desired.len().saturating_sub(1) as f32;
     let used = widths.iter().sum::<f32>() + gaps;
     if used >= room {
-        return widths;
+        return (widths, used <= room);
     }
     let mut remaining = room - used;
     while remaining > 0.5 {
@@ -175,7 +180,14 @@ fn tab_widths(desired: &[f32], room: f32, gap: f32) -> Vec<f32> {
         }
         remaining = (remaining - spent).max(0.0);
     }
-    widths
+    // Rounding must not push the sum past the room.
+    let excess = widths.iter().sum::<f32>() + gaps - room;
+    if excess > 0.0 {
+        if let Some(last) = widths.last_mut() {
+            *last = (*last - excess).max(0.0);
+        }
+    }
+    (widths, true)
 }
 
 /// The tab strip between `left` and `right`: click a tab to switch to it, × to close it (asks
@@ -194,8 +206,11 @@ fn project_tabs(app: &mut ScanCraftApp, ui: &mut egui::Ui, bar: Rect, left: f32,
         .iter()
         .map(|l| tab_natural_width(ui.painter().layout_no_wrap(l.name.clone(), font.clone(), t.app_bar_text).size().x, l.work_dir.is_some()))
         .collect();
-    let widths = tab_widths(&desired, room, gap);
-    let fits = widths.iter().sum::<f32>() + gap * labels.len().saturating_sub(1) as f32 <= room;
+    let (mut widths, fits) = tab_widths(&desired, room, gap);
+    if !fits {
+        // Crowded: the cap holds (widening only happens when everything fits).
+        widths.iter_mut().for_each(|w| *w = w.min(TAB_CAP_W));
+    }
     // When they do not all fit the last `overflow_w` points hold the list button; the tabs must
     // stay inside [left, tabs_right].
     let tabs_right = if fits { right } else { right - overflow_w - gap };
@@ -1021,9 +1036,37 @@ mod tests {
 
     #[test]
     fn long_tabs_expand_into_free_strip_room_and_keep_the_cap_when_crowded() {
-        assert_eq!(tab_widths(&[320.0], 900.0, 4.0), vec![320.0]);
-        assert_eq!(tab_widths(&[100.0, 340.0], 900.0, 4.0), vec![100.0, 340.0]);
-        assert_eq!(tab_widths(&[1200.0], 900.0, 4.0), vec![900.0]);
-        assert_eq!(tab_widths(&[300.0; 5], 800.0, 4.0), vec![220.0; 5]);
+        assert_eq!(tab_widths(&[320.0], 900.0, 4.0), (vec![320.0], true));
+        assert_eq!(tab_widths(&[100.0, 340.0], 900.0, 4.0), (vec![100.0, 340.0], true));
+        assert_eq!(tab_widths(&[1200.0], 900.0, 4.0), (vec![900.0], true));
+        assert_eq!(tab_widths(&[300.0; 5], 800.0, 4.0), (vec![220.0; 5], false));
+    }
+
+    /// Fractional room (DPI scaling) must not start overflow mode for tabs that fit: the widened
+    /// widths summed one ulp past `room` and hid a tab (reviewer's case).
+    #[test]
+    fn tabs_that_fit_stay_whole_on_fractional_room() {
+        let (widths, fits) = tab_widths(&[400.0; 3], 1169.6, 4.0);
+        assert!(fits);
+        assert!(widths.iter().sum::<f32>() + 8.0 <= 1169.6, "{widths:?}");
+        assert!(widths.iter().all(|&w| w > 380.0 && w <= 400.0), "{widths:?}");
+        // Any room on a fine grid: when the capped tabs fit, they all fit, and never past the room.
+        for k in 0..4000 {
+            let room = 668.0 + 0.1 * k as f32 + 0.0137;
+            for n in [2usize, 3, 5, 7] {
+                let desired = vec![400.0f32; n];
+                let capped = 220.0 * n as f32 + 4.0 * (n - 1) as f32;
+                let (widths, fits) = tab_widths(&desired, room, 4.0);
+                assert_eq!(fits, capped <= room, "n={n} room={room}");
+                if fits {
+                    assert!(widths.iter().sum::<f32>() + 4.0 * (n - 1) as f32 <= room, "n={n} room={room} {widths:?}");
+                } else {
+                    assert!(widths.iter().all(|&w| w <= TAB_CAP_W), "{widths:?}");
+                }
+            }
+        }
+        // Crowded: capped.
+        let (widths, fits) = tab_widths(&[400.0; 3], 600.0, 4.0);
+        assert!(!fits && widths == vec![220.0; 3]);
     }
 }
