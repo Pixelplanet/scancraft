@@ -431,6 +431,8 @@ pub async fn scan_worker(
             if let Some((c, seg)) = capture.as_ref() {
                 if let Some(s) = c.lock().ok().as_mut().and_then(|l| l.record.captures.get_mut(*seg)) {
                     s.frames.ai_held += 1;
+                    // No tracking-log row for this frame: its colour pairing goes into the record.
+                    s.track_only_color.push((frame.timestamp_ms, frame.color.as_ref().map(|c| c.timestamp_ms)));
                 }
             }
         } else if !paused.load(Ordering::Relaxed) && !hold_for_ai {
@@ -559,6 +561,7 @@ fn log_frame(
         translation: pose.translation.to_array(),
         imu: frame.imu.map(|i| i.orientation.to_array()),
         proc_ms,
+        color: scancraft_io::capture::ColorPairing::of(frame.color.as_ref().map(|c| c.timestamp_ms)),
     };
     log.rows.push(row);
     let Some(f) = log.record.captures.get_mut(segment).map(|s| &mut s.frames) else { return };

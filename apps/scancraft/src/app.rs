@@ -4742,6 +4742,7 @@ mod tests {
     use crate::project::PassMarker;
     use glam::{Vec2, Vec3};
     use scancraft_align::{Alignment, Quality, Verdict};
+    use scancraft_io::capture::ColorPairing;
     use scancraft_core::{Mesh, Point3D, Transform};
 
     fn app() -> ScanCraftApp {
@@ -11609,13 +11610,24 @@ mod tests {
 
     #[test]
     fn an_ai_masked_simulator_pass_records_live_masks_and_replays_identically() {
-        let dir = temp_dir("ai-mask-replay");
+        ai_masked_pass_replays_identically("ai-mask-replay", scancraft_driver::mock::MockMotion { period_ms: 40, ..Default::default() });
+    }
+
+    #[test]
+    fn an_ai_masked_pass_whose_colour_came_late_replays_identically() {
+        // Every 4th frame has no colour live (it arrives late): such a frame cannot be masked and
+        // is held; the others replay with the colour frame they had.
+        ai_masked_pass_replays_identically("ai-mask-late-colour", scancraft_driver::mock::MockMotion { period_ms: 40, late_color_every: Some(4), ..Default::default() });
+    }
+
+    fn ai_masked_pass_replays_identically(name: &str, motion: scancraft_driver::mock::MockMotion) {
+        let dir = temp_dir(name);
         let folder = dir.join("AiMaskedProj");
         let mut app = app();
         app.prefs.work_root = Some(dir.join("work"));
         app.record_simulator = true;
         app.min_free_to_record = (200 << 20, 100 << 20);
-        simulator(&mut app, scancraft_driver::mock::MockMotion { period_ms: 40, ..Default::default() });
+        simulator(&mut app, motion);
         let fake = crate::live_ai::fake::FakeBackend::new([0.3, 0.3, 0.7, 0.7]);
         app.live_ai = Arc::new(crate::worker::LiveAiState::with_backend(fake));
         app.live_ai.set_lockstep(true);
@@ -11647,6 +11659,48 @@ mod tests {
         let c = r.comparison.expect("comparison available");
         assert_eq!((r.rows.len(), r.missing), (live_rows, 0));
         assert!(c.max_translation_mm < 0.05 && c.max_rotation_deg < 0.01 && c.state_differs == 0, "{c:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_pass_whose_colour_frames_came_late_replays_with_the_colour_frames_it_had_live() {
+        // The simulator's colour stream lags on every 3rd frame: live, that frame is delivered
+        // without colour, yet its colour frame is in the recording. Replaying must give the frame
+        // no colour too (it used to pair the whole colour recording and gave it the late frame).
+        let dir = temp_dir("late-colour-replay");
+        let folder = dir.join("LateColour");
+        let mut app = recording_app_motion(&dir, scancraft_driver::mock::MockMotion { period_ms: 40, late_color_every: Some(3), ..Default::default() });
+        let id = capture_pass(&mut app, ScanConfig { color_texture: true, ..ScanConfig::default() }, 24);
+        let live: Vec<_> = capture_of(&app, id).lock().unwrap().rows.clone();
+        assert!(live.iter().any(|r| r.color == ColorPairing::None), "some frames had no colour live");
+        assert!(live.iter().any(|r| matches!(r.color, ColorPairing::Frame(ts) if ts == r.device_ms)), "others had their own");
+        app.save_project(folder.clone());
+        wait_for_jobs(&mut app, Duration::from_secs(60));
+        release(&mut app);
+
+        // The log is saved with the pairing and read back.
+        let saved = scancraft_io::capture::read_tracking_log(&folder.join(scancraft_io::capture::tracking_log_path(id))).unwrap();
+        assert_eq!(saved.iter().map(|r| r.color).collect::<Vec<_>>(), live.iter().map(|r| r.color).collect::<Vec<_>>());
+
+        let r = crate::replay::replay_pass(&folder, id, crate::replay::ReplayFrames::Logged).unwrap();
+        let c = r.comparison.unwrap();
+        assert_eq!((r.rows.len(), r.missing), (live.len(), 0));
+        assert_eq!(c.color_differs, 0, "every frame got the colour frame it had live: {c:?}");
+        assert_eq!((r.color_logged, r.color_by_rule), (live.len(), 0));
+        assert_eq!(r.rows.iter().map(|x| x.color).collect::<Vec<_>>(), live.iter().map(|x| x.color).collect::<Vec<_>>());
+        assert!(c.max_translation_mm < 0.0001 && c.max_rotation_deg < 0.001 && c.state_differs == 0, "{c:?}");
+
+        // A pass recorded before the pairing was logged (no colour column) falls back to the
+        // whole-recording pairing, says so, and pairs the late frames with colour the live run lacked.
+        let log = folder.join(scancraft_io::capture::tracking_log_path(id));
+        let text = std::fs::read_to_string(&log).unwrap();
+        let old: Vec<String> = text.lines().map(|l| if l.starts_with('#') || l.starts_with("segment,") { l.replace(",color_ms", "") } else { l.rsplit_once(',').unwrap().0.to_string() }).collect();
+        std::fs::write(&log, old.join("\n")).unwrap();
+        let old_replay = crate::replay::replay_pass(&folder, id, crate::replay::ReplayFrames::Logged).unwrap();
+        assert_eq!((old_replay.color_logged, old_replay.color_by_rule), (0, live.len()));
+        let paired_late = old_replay.rows.iter().zip(&live).filter(|(a, b)| b.color == ColorPairing::None && matches!(a.color, ColorPairing::Frame(_))).count();
+        assert!(paired_late > 0, "the old pairing gives frames a colour frame they did not have live");
+        assert_eq!(old_replay.comparison.unwrap().color_differs, 0, "an unlogged pairing is not compared");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

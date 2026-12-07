@@ -689,12 +689,16 @@ pub struct MockMotion {
     /// does not see: the tracker must refuse those frames. It returns to its normal path after
     /// them (the scene is still the same, so it can lock onto it again).
     pub disturb_frames: Option<(u64, u64)>,
+    /// Tests: every n-th frame's colour frame arrives after its depth frame, so the frame is
+    /// delivered without colour while the colour frame is still recorded (as a real scanner's
+    /// colour stream does when it lags). A recording alone cannot tell which frames those were.
+    pub late_color_every: Option<u64>,
 }
 
 impl Default for MockMotion {
     fn default() -> Self {
         // A manual turntable turned by hand: ~18 degrees a second (a turn in 20 s) at 15 fps.
-        Self { orbit_step_rad: ORBIT_STEP_RAD, turntable_step_rad: 1.2f32.to_radians(), period_ms: 66, disturb_frames: None }
+        Self { orbit_step_rad: ORBIT_STEP_RAD, turntable_step_rad: 1.2f32.to_radians(), period_ms: 66, disturb_frames: None, late_color_every: None }
     }
 }
 
@@ -1113,7 +1117,20 @@ fn decode_rgb(payload: &[u8], cal: &MockCalibration) -> Option<ColorFrame> {
 /// Decodes a recording of the simulator: `calibration` is its `mock.json`, `main` the main
 /// stream, `rgb` the colour stream (paired to depth frames by timestamp). Frames come in recorded
 /// order through `each`; returning `false` stops.
-pub fn decode_recording(calibration: &[u8], main: &[u8], rgb: Option<&[u8]>, mut each: impl FnMut(SensorFrame) -> bool) -> Result<usize, String> {
+pub fn decode_recording(calibration: &[u8], main: &[u8], rgb: Option<&[u8]>, each: impl FnMut(SensorFrame) -> bool) -> Result<usize, String> {
+    decode_recording_paired(calibration, main, rgb, &|_| crate::ColorPick::Rule, each)
+}
+
+/// [`decode_recording`] with the colour pairing of the live run: `pairing` gives, per depth
+/// frame's device time stamp, the colour frame it had (or none). `ColorPick::Rule` pairs the
+/// colour frame with the same time stamp.
+pub fn decode_recording_paired(
+    calibration: &[u8],
+    main: &[u8],
+    rgb: Option<&[u8]>,
+    pairing: &dyn Fn(u64) -> crate::ColorPick,
+    mut each: impl FnMut(SensorFrame) -> bool,
+) -> Result<usize, String> {
     let cal: MockCalibration = serde_json::from_slice(calibration).map_err(|e| format!("{MOCK_CALIBRATION_FILE}: {e}"))?;
     let colours: std::collections::HashMap<u64, &[u8]> = rgb
         .map(|b| Records { bytes: b, at: 0, magic: RGB_MAGIC }.filter_map(|p| Some((u64::from_le_bytes(p.get(1..9)?.try_into().ok()?), p))).collect())
@@ -1121,7 +1138,12 @@ pub fn decode_recording(calibration: &[u8], main: &[u8], rgb: Option<&[u8]>, mut
     let mut n = 0;
     for payload in (Records { bytes: main, at: 0, magic: MAIN_MAGIC }) {
         let Some(mut frame) = decode_main(payload, &cal) else { continue };
-        frame.color = colours.get(&frame.timestamp_ms).and_then(|p| decode_rgb(p, &cal));
+        let wanted = match pairing(frame.timestamp_ms) {
+            crate::ColorPick::Rule => Some(frame.timestamp_ms),
+            crate::ColorPick::NoColor => None,
+            crate::ColorPick::Frame(ts) => Some(ts),
+        };
+        frame.color = wanted.and_then(|ts| colours.get(&ts)).and_then(|p| decode_rgb(p, &cal));
         n += 1;
         if !each(frame) {
             break;
@@ -1246,6 +1268,10 @@ impl ScannerDevice for MockDevice {
                 }
                 if let (Some(rec), Some(c)) = (&rgb, &raw_frame.color) {
                     rec.push(encode_rgb_record(c));
+                }
+                let mut raw_frame = raw_frame;
+                if motion.late_color_every.is_some_and(|n| n > 0 && frame_idx % n == 0) {
+                    raw_frame.color = None;
                 }
                 if tx.send(raw_frame).await.is_err() {
                     break;
@@ -1445,6 +1471,30 @@ mod recording_tests {
     use super::*;
     use crate::modes::TrackingMode;
     use crate::types::TurntableMode;
+
+    #[test]
+    fn a_logged_colour_pairing_decides_which_colour_frame_a_replay_gives() {
+        use crate::ColorPick;
+        let config = ScanConfig { color_texture: true, ..ScanConfig::default() };
+        let motion = MockMotion::default();
+        let frames: Vec<_> = (1..=3).map(|i| MockDevice::scan_frame(&config, &motion, i)).collect();
+        let main: Vec<u8> = frames.iter().flat_map(encode_main_record).collect();
+        let rgb: Vec<u8> = frames.iter().flat_map(|f| encode_rgb_record(f.color.as_ref().unwrap())).collect();
+        let cal = serde_json::to_vec(&MockDevice::calibration()).unwrap();
+        let t = |i: usize| frames[i].timestamp_ms;
+        let run = |pairing: &dyn Fn(u64) -> ColorPick| {
+            let mut got = Vec::new();
+            decode_recording_paired(&cal, &main, Some(&rgb), pairing, |f| {
+                got.push(f.color.map(|c| c.timestamp_ms));
+                true
+            })
+            .unwrap();
+            got
+        };
+        assert_eq!(run(&|_| ColorPick::Rule), [Some(t(0)), Some(t(1)), Some(t(2))], "no log: the same time stamp");
+        let logged = |ts: u64| if ts == t(0) { ColorPick::NoColor } else if ts == t(1) { ColorPick::Frame(t(0)) } else { ColorPick::Rule };
+        assert_eq!(run(&logged), [None, Some(t(0)), Some(t(2))], "none, an older colour frame, the rule");
+    }
 
     #[test]
     fn a_recorded_frame_decodes_to_the_frame_sent() {

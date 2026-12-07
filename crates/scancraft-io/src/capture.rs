@@ -24,7 +24,7 @@ use crate::project::pass_dir;
 use crate::{fsutil, IoError};
 
 pub const CAPTURE_FORMAT: u32 = 1;
-const TRACKING_HEADER: &str = "segment,frame,device_ms,host_ms,state,relocalized,inliers,rmse_mm,conflict,keyframe,new_points,total_points,qx,qy,qz,qw,tx,ty,tz,imu_qx,imu_qy,imu_qz,imu_qw,proc_ms";
+const TRACKING_HEADER: &str = "segment,frame,device_ms,host_ms,state,relocalized,inliers,rmse_mm,conflict,keyframe,new_points,total_points,qx,qy,qz,qw,tx,ty,tz,imu_qx,imu_qy,imu_qz,imu_qw,proc_ms,color_ms";
 const TRACKING_MAGIC: &str = "# scancraft tracking log v1";
 
 /// A pass's capture record, relative to the project folder.
@@ -289,6 +289,11 @@ pub struct CaptureSegment {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub live_ai_summary: Option<LiveAiSummary>,
     pub events: Vec<CaptureEvent>,
+    /// Live AI masking: frames that moved the tracker without being fused have no row in the
+    /// tracking log; this is their colour pairing, `(device time stamp, colour frame time stamp
+    /// or null for none)`, so a replay pairs them as the live run did ([`ColorPairing`]).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub track_only_color: Vec<(u64, Option<u64>)>,
     #[serde(flatten)]
     pub other: serde_json::Map<String, serde_json::Value>,
 }
@@ -375,6 +380,43 @@ pub fn read_capture(path: &Path) -> Result<CaptureRecord, IoError> {
     Ok(record)
 }
 
+/// Which colour frame a depth frame was paired with in a live run (`tracking.csv` column
+/// `color_ms`). A replay gives the frame the same colour frame, or none, instead of pairing the
+/// whole colour recording again: live, only colour frames that had *arrived* could be used.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ColorPairing {
+    /// Not logged (a pass recorded before the column existed, or a frame the log does not know).
+    #[default]
+    Unlogged,
+    /// The frame had no colour frame.
+    None,
+    /// The colour frame with this device time stamp (ms).
+    Frame(u64),
+}
+
+impl ColorPairing {
+    /// The pairing of a frame as it was delivered: the time stamp of its colour frame, if any.
+    pub fn of(color_timestamp_ms: Option<u64>) -> Self {
+        color_timestamp_ms.map_or(Self::None, Self::Frame)
+    }
+
+    fn csv(self) -> String {
+        match self {
+            Self::Unlogged => String::new(),
+            Self::None => "-".into(),
+            Self::Frame(ms) => ms.to_string(),
+        }
+    }
+
+    fn parse(field: Option<&str>) -> Self {
+        match field.map(str::trim) {
+            None | Some("") => Self::Unlogged,
+            Some("-") => Self::None,
+            Some(v) => v.parse().map_or(Self::Unlogged, Self::Frame),
+        }
+    }
+}
+
 /// One frame the live tracker processed.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct TrackRow {
@@ -402,6 +444,8 @@ pub struct TrackRow {
     pub imu: Option<[f32; 4]>,
     /// Time the pipeline took for the frame, ms.
     pub proc_ms: f32,
+    /// The colour frame the frame was paired with.
+    pub color: ColorPairing,
 }
 
 impl TrackRow {
@@ -414,7 +458,7 @@ impl TrackRow {
         let opt = |v: Option<f32>| v.map_or(String::new(), |v| format!("{v:.7}"));
         let imu = self.imu.map_or([None; 4], |q| q.map(Some));
         format!(
-            "{},{},{},{},{},{},{},{:.4},{:.4},{},{},{},{:.7},{:.7},{:.7},{:.7},{:.4},{:.4},{:.4},{},{},{},{},{:.1}",
+            "{},{},{},{},{},{},{},{:.4},{:.4},{},{},{},{:.7},{:.7},{:.7},{:.7},{:.4},{:.4},{:.4},{},{},{},{},{:.1},{}",
             self.segment,
             self.frame,
             self.device_ms,
@@ -438,7 +482,8 @@ impl TrackRow {
             opt(imu[1]),
             opt(imu[2]),
             opt(imu[3]),
-            self.proc_ms
+            self.proc_ms,
+            self.color.csv()
         )
     }
 
@@ -470,6 +515,7 @@ impl TrackRow {
             translation: [num(16)?, num(17)?, num(18)?],
             imu,
             proc_ms: num(23).unwrap_or(0.0),
+            color: ColorPairing::parse(f.get(24).copied()),
         })
     }
 }
@@ -590,8 +636,9 @@ mod tests {
                 imu: Some([0.0, 0.0, 0.7071068, 0.7071068]),
                 relocalized: true,
                 proc_ms: 41.5,
+                color: ColorPairing::Frame(131),
             },
-            TrackRow { segment: 1, frame: 3, device_ms: 198, state: "lost".into(), rmse_mm: f32::INFINITY, rotation: [0.0, 0.0, 0.0, 1.0], ..Default::default() },
+            TrackRow { segment: 1, frame: 3, device_ms: 198, state: "lost".into(), rmse_mm: f32::INFINITY, rotation: [0.0, 0.0, 0.0, 1.0], color: ColorPairing::None, ..Default::default() },
         ];
         let log = dir.join(tracking_log_path(3));
         write_tracking_log(&log, &rows).unwrap();
@@ -605,6 +652,35 @@ mod tests {
         assert!(!dir.join("pass-3/escape").exists() && !dir.join("escape").exists());
         let cal = read_calibration(&dir.join(calibration_dir(3)), &["camparam.yaml".into(), "missing.bin".into()]);
         assert_eq!(cal, vec![("camparam.yaml".to_string(), b"%YAML".to_vec())]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_tracking_log_without_the_colour_column_reads_as_not_logged() {
+        let dir = temp("old-log");
+        let row = TrackRow { segment: 0, frame: 5, device_ms: 330, state: "tracking".into(), rotation: [0.0, 0.0, 0.0, 1.0], color: ColorPairing::Frame(331), ..Default::default() };
+        let log = dir.join("tracking.csv");
+        write_tracking_log(&log, &[row.clone(), TrackRow { color: ColorPairing::None, ..row.clone() }, TrackRow { color: ColorPairing::Unlogged, ..row.clone() }]).unwrap();
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert!(text.contains(",proc_ms,color_ms\n"), "{text}");
+        // The same file as an older version wrote it: no 25th column.
+        let old: String = text.lines().map(|l| if l.starts_with('#') || l.starts_with("segment,") { l.to_string() } else { l.rsplit_once(',').unwrap().0.to_string() }).collect::<Vec<_>>().join("\n");
+        std::fs::write(&log, old).unwrap();
+        let back = read_tracking_log(&log).unwrap();
+        assert_eq!(back.len(), 3, "an older log still reads");
+        assert!(back.iter().all(|r| r.color == ColorPairing::Unlogged && r.device_ms == 330));
+        // And the new log reads back with all three kinds.
+        write_tracking_log(&log, &[row.clone(), TrackRow { color: ColorPairing::None, ..row.clone() }, TrackRow { color: ColorPairing::Unlogged, ..row }]).unwrap();
+        let kinds: Vec<_> = read_tracking_log(&log).unwrap().iter().map(|r| r.color).collect();
+        assert_eq!(kinds, [ColorPairing::Frame(331), ColorPairing::None, ColorPairing::Unlogged]);
+        assert_eq!(ColorPairing::of(Some(7)), ColorPairing::Frame(7));
+        assert_eq!(ColorPairing::of(None), ColorPairing::None);
+        // The track-only pairing rides in capture.json and an older record has none.
+        let mut seg = CaptureSegment::default();
+        assert!(!serde_json::to_string(&seg).unwrap().contains("track_only_color"));
+        seg.track_only_color = vec![(10, Some(11)), (20, None)];
+        let json = serde_json::to_string(&seg).unwrap();
+        assert_eq!(serde_json::from_str::<CaptureSegment>(&json).unwrap().track_only_color, seg.track_only_color);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
