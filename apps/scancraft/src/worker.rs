@@ -660,6 +660,7 @@ impl PoseHistory {
         self.started
     }
 
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.poses.is_empty()
     }
@@ -820,6 +821,45 @@ pub async fn preview_worker(mut frames: mpsc::Receiver<PreviewFrame>, ui: mpsc::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn status(state: scancraft_slam::TrackingState, inliers: usize, x: f32) -> scancraft_slam::TrackingStatus {
+        scancraft_slam::TrackingStatus {
+            state,
+            current_pose: Transform { translation: glam::Vec3::new(x, 0.0, 0.0), ..Default::default() },
+            inliers,
+            rmse_mm: 0.1,
+            total_points_fused: 0,
+            visibility_conflict: 0.0,
+            keyframe: None,
+            relocalized: false,
+            pose_without_points: false,
+        }
+    }
+
+    #[test]
+    fn a_lost_frame_drops_the_pose_history_but_not_the_fact_that_tracking_started() {
+        use scancraft_slam::TrackingState::{Idle, Lost, Tracking};
+        let mut h = PoseHistory::new();
+        assert!(!h.started() && h.is_empty());
+        // No status, or a frame that found no pose, adds nothing.
+        h.observe(1, None);
+        h.observe(2, Some(&status(Idle, 0, 0.0)));
+        assert!(!h.started() && h.is_empty());
+        h.observe(3, Some(&status(Tracking, 500, 0.0)));
+        h.observe(4, Some(&status(Tracking, 500, 2.0)));
+        assert!(h.started() && !h.is_empty());
+        let rel = h.predict_rel(3, 4).expect("two poses give a motion");
+        assert!((rel.w_axis.truncate().length() - 2.0).abs() < 1e-4, "{rel:?}");
+        // A loss forgets the poses: nothing is predicted over it, and the pass still counts as started.
+        h.observe(5, Some(&status(Lost, 0, 9.0)));
+        assert!(h.is_empty() && h.started());
+        assert!(h.predict_rel(3, 5).is_none() && h.predict_rel(4, 5).is_none());
+        // Tracking again builds a new history; the old poses do not come back.
+        h.observe(6, Some(&status(Tracking, 400, 10.0)));
+        assert!(h.predict_rel(4, 6).is_none());
+        h.observe(7, Some(&status(Tracking, 400, 11.0)));
+        assert!(h.predict_rel(6, 7).is_some());
+    }
 
     #[test]
     fn a_panicking_worker_still_ends_its_registry_entry_and_tells_the_app() {

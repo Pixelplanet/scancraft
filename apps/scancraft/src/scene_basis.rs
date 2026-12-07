@@ -78,22 +78,16 @@ pub struct SceneDetector {
     since_reference: u32,
     min_mm: f32,
     max_mm: f32,
-    last: Option<Evidence>,
 }
 
 impl SceneDetector {
     /// Starts on `start`: the scan settings say whether the object moves (a turntable mode).
     pub fn new(start: TrackBasis, min_mm: f32, max_mm: f32) -> Self {
-        Self { basis: start, score: 0, reference: None, since_reference: 0, min_mm, max_mm, last: None }
+        Self { basis: start, score: 0, reference: None, since_reference: 0, min_mm, max_mm }
     }
 
     pub fn basis(&self) -> TrackBasis {
         self.basis
-    }
-
-    /// The newest comparison (for the log and the tests).
-    pub fn last_evidence(&self) -> Option<Evidence> {
-        self.last
     }
 
     /// Takes one frame: its whole depth image and the same cut to the object (`None` while there
@@ -122,7 +116,7 @@ impl SceneDetector {
         let evidence = compare(reference, &scene_pts, &object_pts);
         self.reference = Some(snapshot(&scene_pts, &object_pts));
         self.since_reference = 0;
-        self.last = Some(evidence);
+        log::debug!("scene detector: {evidence:?} score {} basis {:?}", self.score, self.basis);
         match evidence.vote {
             Vote::ObjectMoves => self.score += 1,
             Vote::SceneMoves => self.score -= 1,
@@ -244,13 +238,17 @@ mod tests {
     fn an_object_turning_in_front_of_a_still_background_is_an_object_that_moves() {
         let config = ScanConfig { turntable_mode: TurntableMode::TurntableContinuous, ..ScanConfig::default() };
         let scene = SimScene::new("turntable", config, MockMotion { turntable_step_rad: 1.2f32.to_radians(), period_ms: 66, ..Default::default() }, 40);
+        // The block shows its turn; the detector moves from the scene to the object and stays.
+        let seen = bases(&scene, MockObject::Block, TrackBasis::Scene);
+        assert_eq!(*seen.last().unwrap(), TrackBasis::Object, "{seen:?}");
+        let at = seen.iter().position(|b| *b == TrackBasis::Object).unwrap();
+        assert!(seen[at..].iter().all(|b| *b == TrackBasis::Object), "{seen:?}");
+        assert!(at <= 30, "switched at frame {at}");
+        // A vase or a can turning about its own axis looks the same in every frame: nothing in the
+        // depth says it moves, so the start stands (the scan modes start the turntable on the object).
         for object in [MockObject::Vase, MockObject::Canister] {
-            let seen = bases(&scene, object, TrackBasis::Scene);
-            assert_eq!(*seen.last().unwrap(), TrackBasis::Object, "{object:?}: {seen:?}");
-            // And stays there once it has switched.
-            let at = seen.iter().position(|b| *b == TrackBasis::Object).unwrap();
-            assert!(seen[at..].iter().all(|b| *b == TrackBasis::Object), "{object:?}: {seen:?}");
-            assert!(at <= 25, "{object:?} switched at frame {at}");
+            let seen = bases(&scene, object, TrackBasis::Object);
+            assert!(seen.iter().all(|b| *b == TrackBasis::Object), "{object:?}: {seen:?}");
         }
     }
 

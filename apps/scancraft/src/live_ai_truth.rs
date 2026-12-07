@@ -281,7 +281,7 @@ pub fn run_full(spec: &RunSpec) -> Finished {
     state.set_enabled(true);
     let (nx, ny) = scene.click_on(spec.object, spec.click_frame).expect("the object is in view on the click frame");
 
-    let worker_cfg = WorkerConfig { point_pitch_mm: 0.8, min_mm: 150.0, max_mm: 600.0, imu_to_sensor: None };
+    let worker_cfg = WorkerConfig { point_pitch_mm: scene.config.accuracy.point_pitch_mm(), min_mm: 150.0, max_mm: 600.0, imu_to_sensor: None };
     let tracker = new_tracker(&worker_cfg);
     let capture = CaptureLog::shared();
     capture.lock().unwrap().begin(SessionStart {
@@ -589,10 +589,14 @@ mod tests {
         // Automatic on a turntable pass starts on the object and stays there.
         let f = replays_exactly("auto-turntable", &RunSpec::new(&scene, MockObject::Vase, SceneChoice::Automatic, 1, 0));
         assert!(f.result.object_frames > 20, "{:?}", f.result);
-        // The user changes the choice in the middle of the pass: the recorded decision of each
-        // frame is what the replay follows.
-        let mut spec = RunSpec::new(&scene, MockObject::Vase, SceneChoice::ScannerMoves, 1, 0);
-        spec.switch_at = Some((24, SceneChoice::ObjectMoves));
+        // A turntable pass cannot track on the whole frame (the turntable filter finds its volume
+        // itself): "Scanner moves" stays on the object there.
+        let f = replays_exactly("turntable-scene-choice", &RunSpec::new(&scene, MockObject::Vase, SceneChoice::ScannerMoves, 1, 0));
+        assert!(f.result.object_frames > 20 && f.result.scene_frames == 0, "{:?}", f.result);
+        // The user changes the choice in the middle of a handheld pass: the recorded decision of
+        // each frame is what the replay follows.
+        let mut spec = RunSpec::new(&orbit_scene(), MockObject::Vase, SceneChoice::ObjectMoves, 1, 0);
+        spec.switch_at = Some((24, SceneChoice::ScannerMoves));
         let f = replays_exactly("switch", &spec);
         let bases: Vec<TrackBasis> = f
             .capture
@@ -605,7 +609,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        let at = bases.iter().position(|b| *b == TrackBasis::Object).expect("the switch is recorded");
-        assert!(at > 5 && bases[..at].iter().all(|b| *b == TrackBasis::Scene) && bases[at..].iter().all(|b| *b == TrackBasis::Object), "{bases:?}");
+        let at = bases.iter().position(|b| *b == TrackBasis::Scene).expect("the switch is recorded");
+        assert!(at > 5 && bases[..at].iter().all(|b| *b == TrackBasis::Object) && bases[at..].iter().all(|b| *b == TrackBasis::Scene), "{bases:?}");
     }
 }

@@ -1978,6 +1978,74 @@ mod tests {
         let _ = (ColorCamera::scaled, Transform::default());
     }
 
+    fn cap_frame() -> scancraft_core::SensorFrame {
+        use scancraft_driver::mock::{MockDevice, MockMotion};
+        MockDevice::scan_frame(&scancraft_driver::ScanConfig { color_texture: true, ..Default::default() }, &MockMotion::default(), 10)
+    }
+
+    #[test]
+    fn a_second_mask_of_the_same_frame_is_recorded_with_its_own_number() {
+        use scancraft_io::live_mask::{GateDecision, LiveMaskEvent};
+        let frame = cap_frame();
+        let rgb = frame.color.as_ref().map(|c| &c.image);
+        let state = Arc::new(LiveAiState::with_backend(fake::FakeBackend::new([0.3, 0.3, 0.7, 0.7])));
+        state.set_enabled(true);
+        state.set_lockstep(true);
+        let mut runner = LiveAiRunner::new(Arc::clone(&state));
+        for i in 10..13 {
+            runner.step(i, i * 66, rgb);
+        }
+        state.act_on_frame(LiveAction::Include { nx: 0.5, ny: 0.5 }, Some(10));
+        runner.step(13, 13 * 66, rgb);
+        assert!(matches!(runner.gate(frame.depth.as_ref(), frame.color.as_ref(), 13, 13 * 66, true, Some(glam::Mat4::IDENTITY), None), Gate::Masked(_)));
+        // A correction of the same frame: the AI answers frame 10 again.
+        state.act_on_frame(LiveAction::Exclude { nx: 0.65, ny: 0.5 }, Some(10));
+        runner.step(14, 14 * 66, rgb);
+        assert!(matches!(runner.gate(frame.depth.as_ref(), frame.color.as_ref(), 14, 14 * 66, true, Some(glam::Mat4::IDENTITY), None), Gate::Masked(_)));
+        let events = runner.take_recorded_events(0);
+        let masks: Vec<(u64, u64)> = events
+            .iter()
+            .filter_map(|e| match e {
+                LiveMaskEvent::Mask { seq, device_index, .. } => Some((*seq, *device_index)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(masks, vec![(0, 10), (1, 10)], "two masks of frame 10, numbered in order");
+        let gates: Vec<(u64, u64)> = events
+            .iter()
+            .filter_map(|e| match e {
+                LiveMaskEvent::Gate { frame_index, mask_seq, decision: GateDecision::Masked, .. } => Some((*frame_index, *mask_seq)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(gates, vec![(13, 0), (14, 1)], "each gate names the mask it used, not just the device frame");
+    }
+
+    #[test]
+    fn a_mask_that_cannot_be_warped_after_tracking_started_steers_but_never_fuses() {
+        let frame = cap_frame();
+        let rgb = frame.color.as_ref().map(|c| &c.image);
+        let state = Arc::new(LiveAiState::with_backend(fake::FakeBackend::new([0.3, 0.3, 0.7, 0.7])));
+        state.set_enabled(true);
+        state.set_lockstep(true);
+        let mut runner = LiveAiRunner::new(Arc::clone(&state));
+        runner.step(10, 660, rgb);
+        state.act(LiveAction::Include { nx: 0.5, ny: 0.5 });
+        runner.step(11, 726, rgb);
+        let gate = |r: &mut LiveAiRunner, rel: Option<glam::Mat4>| r.gate(frame.depth.as_ref(), frame.color.as_ref(), 12, 792, true, rel, None);
+        // Before the tracker ever had a pose a plain old mask is all there is: it fuses (as it always did).
+        assert!(matches!(gate(&mut runner, None), Gate::Masked(_)));
+        // The tracker had poses, then lost them: the same mask only steers.
+        runner.set_tracking_started(true);
+        assert!(matches!(gate(&mut runner, None), Gate::TrackOnly(_)));
+        assert_eq!(state.hud().phase, LivePhase::Lagging);
+        // Where the history gives a motion, it fuses again.
+        assert!(matches!(gate(&mut runner, Some(glam::Mat4::IDENTITY)), Gate::Masked(_)));
+        // A frame the mask was made on (age 0) needs no warp at all.
+        let (dev, ts) = runner.latest().map(|m| (m.device_index, m.timestamp_ms)).unwrap();
+        assert!(matches!(runner.gate(frame.depth.as_ref(), frame.color.as_ref(), dev, ts, true, None, None), Gate::Masked(_)));
+    }
+
     #[test]
     fn click_to_frame_maps_prompt_to_displayed_frame_in_ring_buffer() {
         let backend = fake::FakeBackend::new([0.3, 0.3, 0.7, 0.7]);
