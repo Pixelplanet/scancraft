@@ -102,6 +102,19 @@ pub struct FrameStats {
     pub matched_chains: usize,
     pub ambiguous_chains: usize,
     pub points: usize,
+    /// Left chains with a positive / negative image slope (the two cross-line families).
+    pub left_chains_by_family: [usize; 2],
+    /// Left chains with at least one pairing (`candidates` counts the pairings).
+    pub left_chains_paired: usize,
+    /// Paired left chains none of whose pairings fits a calibrated plane (of the chain's family)
+    /// closely enough: the "not matched to a plane" loss.
+    pub no_plane_chains: usize,
+    /// Left chains per family (as `left_chains_by_family`) matched to a plane.
+    pub matched_by_family: [usize; 2],
+    /// Matched chains per calibrated plane (index into the plane set).
+    pub plane_hits: Vec<u32>,
+    /// Chain pairs dropped by the pairing checks.
+    pub rejects: stereo::CandidateRejects,
 }
 
 /// One frame's laser geometry.
@@ -248,7 +261,7 @@ impl LaserLineDepth {
         let rc = chains::link(&rp, w, h, cam_r, p.link_px, p.min_chain);
         let t2 = std::time::Instant::now();
         let geo = Rectified::from_rig(rig);
-        let cands = stereo::candidates(&lc, &rc, &geo, p.z_min, p.z_max, p.min_chain / 2, self.pattern == Pattern::Cross);
+        let (cands, rejects) = stereo::candidates_with_rejects(&lc, &rc, &geo, p.z_min, p.z_max, p.min_chain / 2, self.pattern == Pattern::Cross);
         let ms = |a: std::time::Instant, b: std::time::Instant| (b - a).as_secs_f64() * 1e3;
         log::debug!(
             "laser lines: {} + {} samples, {} + {} chains, {} candidates; extract {:.0} ms, link {:.0}, pair {:.0}",
@@ -267,6 +280,9 @@ impl LaserLineDepth {
             left_chains: lc.len(),
             right_chains: rc.len(),
             candidates: cands.len(),
+            left_chains_by_family: [lc.iter().filter(|c| c.slope > 0.0).count(), lc.iter().filter(|c| c.slope <= 0.0).count()],
+            left_chains_paired: cands.iter().map(|c| c.left).collect::<std::collections::BTreeSet<_>>().len(),
+            rejects,
             ..Default::default()
         };
         Some(FrameLines { left: lc, right: rc, candidates: cands, geometry: geo, stats })
@@ -370,8 +386,13 @@ impl LaserLineDepth {
             }
         }
         let mut chosen = Vec::new();
-        for options in per_left.iter_mut() {
+        stats.plane_hits = vec![0; planes.planes.len()];
+        let paired: std::collections::BTreeSet<usize> = cands.iter().map(|c| c.left).collect();
+        for (li, options) in per_left.iter_mut().enumerate() {
             if options.is_empty() {
+                if paired.contains(&li) {
+                    stats.no_plane_chains += 1;
+                }
                 continue;
             }
             options.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.2.total_cmp(&b.2)));
@@ -379,6 +400,8 @@ impl LaserLineDepth {
                 stats.ambiguous_chains += 1;
                 continue;
             }
+            stats.plane_hits[options[0].3] += 1;
+            stats.matched_by_family[usize::from(lc[li].slope <= 0.0)] += 1;
             chosen.push(options[0]);
         }
         stats.matched_chains = chosen.len();
