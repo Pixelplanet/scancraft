@@ -304,6 +304,11 @@ pub async fn scan_worker(
     // points from a cut of the depth image (the turntable filter, host stereo) always registers
     // the cut.
     let can_split = pipeline.can_split();
+    // The turntable filter finds the table and the object in the whole frame: it always gets the
+    // whole depth image, and the mask only narrows what is fused. Registering "the scene" is no
+    // option there (the table and the wall do not move).
+    let volume = pipeline.selects_volume();
+    let can_scene = can_split && !volume;
     let mut detector = SceneDetector::new(
         if scan_config.turntable_mode == scancraft_driver::TurntableMode::HandheldFreeform { TrackBasis::Scene } else { TrackBasis::Object },
         config.min_mm,
@@ -357,26 +362,27 @@ pub async fn scan_worker(
             ai.step(frame.frame_index, frame.timestamp_ms, frame.color.as_ref().map(|c| &c.image));
             let automatic = live_ai.scene_choice() == SceneChoice::Automatic;
             let basis = match live_ai.scene_choice() {
-                SceneChoice::ScannerMoves if can_split => TrackBasis::Scene,
-                SceneChoice::Automatic if can_split => detector.basis(),
+                SceneChoice::ScannerMoves if can_scene => TrackBasis::Scene,
+                SceneChoice::Automatic if can_scene => detector.basis(),
                 _ => TrackBasis::Object,
             };
             ai.set_basis(basis);
-            ai.set_basis_auto(automatic && can_split);
+            ai.set_basis_auto(automatic && can_scene);
             ai.set_tracking_started(history.started());
             let mask_dev_needed = ai.needs_warp_pose(frame.frame_index, frame.timestamp_ms);
             rel_pose = mask_dev_needed.and_then(|mask_dev| history.predict_rel(mask_dev, frame.frame_index));
             let mask_depth = mask_dev_needed.and_then(|mask_dev| depth_history.iter().rfind(|&&(idx, _)| idx == mask_dev).map(|(_, d)| d));
             match ai.gate(frame.depth.as_ref(), frame.color.as_ref(), frame.frame_index, frame.timestamp_ms, cuts_depth, rel_pose, mask_depth) {
                 Gate::Masked(cut) => {
-                    if automatic && can_split {
+                    if automatic && can_scene {
                         if let Some(whole) = frame.depth.as_ref() {
                             detector.observe(whole, Some(&cut));
                         }
                     }
-                    match basis {
-                        TrackBasis::Scene => fuse_depth = Some(cut),
-                        TrackBasis::Object => frame.depth = Some(cut),
+                    if crate::worker::cut_replaces_depth(basis, volume) {
+                        frame.depth = Some(cut);
+                    } else {
+                        fuse_depth = Some(cut);
                     }
                 }
                 Gate::TrackOnly(cut) => {
@@ -384,13 +390,13 @@ pub async fn scan_worker(
                     track_only = true;
                     // The mask of a track-only frame is old or doubtful: it steers an object-only
                     // track, and says nothing about who moves.
-                    if basis == TrackBasis::Object {
+                    if crate::worker::cut_replaces_depth(basis, volume) {
                         frame.depth = Some(cut);
                     }
                 }
                 Gate::Hold => {
                     hold_for_ai = true;
-                    if automatic && can_split {
+                    if automatic && can_scene {
                         if let Some(whole) = frame.depth.as_ref() {
                             detector.observe(whole, None);
                         }
@@ -621,6 +627,13 @@ fn log_frame(
 }
 
 const POSE_HISTORY_CAP: usize = 64;
+
+/// Whether the cut of the depth image replaces the frame's depth (the tracker registers the
+/// object only) or is only what is fused (the frame stays whole: the scene basis, and a turntable
+/// filter, which needs the whole image to find the table). Shared by the worker and the replay.
+pub(crate) fn cut_replaces_depth(basis: TrackBasis, selects_volume: bool) -> bool {
+    basis == TrackBasis::Object && !selects_volume
+}
 
 /// The poses the tracker found for recent frames, for placing an older live mask on a newer
 /// frame. The worker and the replay both build it through [`PoseHistory::observe`], so a replay

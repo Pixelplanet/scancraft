@@ -444,11 +444,13 @@ pub fn replay_pass(dir: &std::path::Path, id: u32, which: ReplayFrames) -> Resul
                 let md = depth_history.iter().rfind(|&&(idx, _)| idx == mask_dev).map(|(_, d)| d);
                 let (Some(d), Some(cam)) = (frame.depth.as_ref(), frame.color.as_ref().and_then(|c| c.camera.as_deref())) else { return true };
                 let Some(cut) = crate::live_ai::mask_depth_map_warped(d, cam, &eff_mask, rel, md) else { return true };
-                match (gate.basis, is_track_only) {
-                    (scancraft_io::live_mask::TrackBasis::Scene, false) => fuse_depth = Some(cut),
-                    // A whole-scene track-only frame never looks at the mask.
-                    (scancraft_io::live_mask::TrackBasis::Scene, true) => {}
-                    (scancraft_io::live_mask::TrackBasis::Object, _) => frame.depth = Some(cut),
+                // As the worker did: the cut replaces the depth (object basis), or only narrows what is
+                // fused (scene basis, turntable). A track-only frame that keeps the whole frame
+                // never looks at the mask.
+                match (crate::worker::cut_replaces_depth(gate.basis, pipeline.selects_volume()), is_track_only) {
+                    (true, _) => frame.depth = Some(cut),
+                    (false, false) => fuse_depth = Some(cut),
+                    (false, true) => {}
                 }
             }
             if is_track_only {

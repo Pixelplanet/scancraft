@@ -37,7 +37,9 @@ const MIN_MOTION_MM: f32 = 1.5;
 /// Evidence for the object moving that switches from the scene to the object, and the other way.
 const SWITCH_TO_OBJECT: i32 = 2;
 const SWITCH_TO_SCENE: i32 = -3;
-const GATES_MM: [f32; 3] = [20.0, 8.0, 3.0];
+const GATES_MM: [f32; 4] = [30.0, 15.0, 6.0, 3.0];
+/// Gauss-Newton steps per gate.
+const ITERATIONS: usize = 10;
 
 /// What one comparison of two frames found.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -168,8 +170,8 @@ fn compare(reference: &Snapshot, scene_pts: &Oriented, object_pts: &Oriented) ->
     let scene_src = strided(scene_pts, MAX_SOURCE);
     let object_src = strided(object_pts, MAX_SOURCE);
     let centroid = object_pts.iter().map(|p| p.0).sum::<Vec3>() / object_pts.len() as f32;
-    let scene_pose = align(&scene_src, &reference.scene, Transform::default(), &GATES_MM, 4).pose;
-    let own = align(&object_src, &reference.object, Transform::default(), &GATES_MM, 4);
+    let scene_pose = align(&scene_src, &reference.scene, Transform::default(), &GATES_MM, ITERATIONS).pose;
+    let own = align(&object_src, &reference.object, Transform::default(), &GATES_MM, ITERATIONS);
     let fit_own = fit(&object_src, &reference.object, own.pose);
     let fit_scene = fit(&object_src, &reference.object, scene_pose);
     let motion = |pose: &Transform| (pose.transform_point3(centroid) - centroid).length();
@@ -232,6 +234,17 @@ mod tests {
         assert!(seen.iter().all(|b| *b == TrackBasis::Scene), "{seen:?}");
         let seen = bases(&scene, MockObject::Block, TrackBasis::Scene);
         assert!(seen.iter().all(|b| *b == TrackBasis::Scene), "{seen:?}");
+    }
+
+    #[test]
+    fn a_slow_scanner_with_big_steps_between_frames_stays_on_the_scene() {
+        // The POP 4 over Wi-Fi: 6.5 fps, so twice the motion between two frames.
+        let config = ScanConfig { turntable_mode: TurntableMode::HandheldFreeform, ..ScanConfig::default() };
+        let scene = SimScene::new("pop4", config, MockMotion { orbit_step_rad: 0.025, period_ms: 154, ..Default::default() }, 40);
+        for object in [MockObject::Canister, MockObject::Block, MockObject::Vase] {
+            let seen = bases(&scene, object, TrackBasis::Scene);
+            assert!(seen.iter().all(|b| *b == TrackBasis::Scene), "{object:?}: {seen:?}");
+        }
     }
 
     #[test]

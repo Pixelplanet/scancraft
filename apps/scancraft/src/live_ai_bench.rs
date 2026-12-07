@@ -5,7 +5,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use glam::{Mat4, Quat, Vec3};
+use glam::Vec3;
 use scancraft_core::ColorCamera;
 use scancraft_driver::mock::{MockDevice, MockMotion};
 use scancraft_driver::types::TurntableMode;
@@ -83,6 +83,15 @@ enum TargetObject {
 }
 
 impl TargetObject {
+    fn mock(self) -> scancraft_driver::mock::MockObject {
+        use scancraft_driver::mock::MockObject;
+        match self {
+            Self::Vase => MockObject::Vase,
+            Self::Canister => MockObject::Canister,
+            Self::Block => MockObject::Block,
+        }
+    }
+
     fn center_turntable(self) -> Vec3 {
         match self {
             Self::Vase => Vec3::new(0.0, 0.0, 55.0),
@@ -140,16 +149,11 @@ pub(crate) fn is_block(p: Vec3, tol_mm: f32) -> bool {
     lx.abs() <= 18.0 + tol_mm && ly.abs() <= 15.0 + tol_mm && rel.z.abs() <= 24.0 + tol_mm
 }
 
-pub(crate) fn is_turntable(p: Vec3, tol_mm: f32) -> bool {
-    (p.x * p.x + p.y * p.y).sqrt() <= 105.0 + tol_mm && p.z >= -8.0 - tol_mm && p.z <= tol_mm
-}
-
 #[derive(Default)]
 struct LeakCounts {
     total: usize,
     target: usize,
     other_objects: usize,
-    turntable: usize,
     table_or_wall: usize,
 }
 
@@ -164,32 +168,6 @@ impl LeakCounts {
             self.leak_total() as f32 * 100.0 / self.total as f32
         }
     }
-}
-
-fn classify_fused_points(points: &[scancraft_core::Point3D], t_truth_from_tracker: Mat4, target: TargetObject) -> LeakCounts {
-    const TOL: f32 = 3.0;
-    let mut c = LeakCounts { total: points.len(), ..Default::default() };
-    for pt in points {
-        let p = t_truth_from_tracker.transform_point3(Vec3::from(pt.position));
-        let on_vase = is_vase(p, TOL);
-        let on_canister = is_canister(p, TOL);
-        let on_block = is_block(p, TOL);
-        let is_target = match target {
-            TargetObject::Vase => on_vase,
-            TargetObject::Canister => on_canister,
-            TargetObject::Block => on_block,
-        };
-        if is_target {
-            c.target += 1;
-        } else if on_vase || on_canister || on_block {
-            c.other_objects += 1;
-        } else if is_turntable(p, TOL) {
-            c.turntable += 1;
-        } else {
-            c.table_or_wall += 1;
-        }
-    }
-    c
 }
 
 fn run_simulator_scenario(
@@ -277,49 +255,29 @@ fn run_simulator_scenario(
         let _ = drain.await;
     });
 
-    let fused = tracker.lock().unwrap().fused_points();
-    let (summary, first_pose_row, last_pose_row, received, ai_held) = {
+    let (summary, received, ai_held) = {
         let log = capture.lock().unwrap();
         let seg = &log.record.captures[0];
-        let first_kf_row = log
-            .rows
-            .iter()
-            .find(|r| r.keyframe.is_some())
-            .or_else(|| log.rows.first())
-            .cloned();
-        let last_kf_row = log.rows.iter().rev().find(|r| r.inliers > 0).cloned();
-        (
-            seg.live_ai_summary.clone().unwrap_or_default(),
-            first_kf_row,
-            last_kf_row,
-            seg.frames.received,
-            seg.frames.ai_held,
-        )
+        (seg.live_ai_summary.clone().unwrap_or_default(), seg.frames.received, seg.frames.ai_held)
     };
 
-    let (counts, pose_err_mm) = if let Some(row) = first_pose_row {
-        let pose = scancraft_core::Transform::from_rotation_translation(
-            Quat::from_array(row.rotation).normalize(),
-            Vec3::from_array(row.translation),
-        );
-        let truth = MockDevice::scan_truth(&scan_config, &motion, row.frame);
-        let t_truth_from_tracker = truth.to_mat4() * pose.inverse().to_mat4();
-        let drift_mm = last_pose_row.map_or(0.0, |lr| {
-            let lp = scancraft_core::Transform::from_rotation_translation(
-                Quat::from_array(lr.rotation).normalize(),
-                Vec3::from_array(lr.translation),
-            );
-            let lt = MockDevice::scan_truth(&scan_config, &motion, lr.frame);
-            (t_truth_from_tracker.transform_point3(lp.translation) - lt.translation).length()
-        });
-        (classify_fused_points(&fused, t_truth_from_tracker, target), drift_mm)
-    } else {
-        (LeakCounts::default(), 0.0)
+    // Every keyframe's points are judged with the truth pose of their own frame: what lies off the
+    // target is the mask's leak, what the poses got wrong is drift (a separate column). The old
+    // judgement used one transform for the whole model and so counted drift as leak.
+    let mut scored = crate::live_ai_truth::RunResult::default();
+    let log_rows = capture.lock().unwrap().rows.clone();
+    crate::live_ai_truth::score_tracking(&scan_config, &motion, target.mock(), &log_rows, &tracker.lock().unwrap(), &mut scored);
+    let pose_err_mm = scored.pose_max_mm;
+    let counts = LeakCounts {
+        total: scored.fused,
+        target: scored.fused - scored.off_object,
+        other_objects: scored.on_other_objects,
+        table_or_wall: scored.off_object - scored.on_other_objects,
     };
 
     let held_frac = if received > 0 { ai_held as f32 * 100.0 / received as f32 } else { 0.0 };
     println!(
-        "[{label}] variant={} provider={} recv={} seg={} skipped={} held={} ({:.1}%) fused={} target={} leak={} ({:.1}%: obj={}, tt={}, table={}) pose_err={:.2}mm sam={:.1}ms (pre={:.1} vis={:.1} mem_attn={:.1} dec={:.1} mem_enc={:.1} post={:.1}) clone={:.2}ms anchor={:.2}ms overlay={:.2}ms mask_depth={:.2}ms age_mean={:.2} age_max={} held_reasons={:?}",
+        "[{label}] variant={} provider={} recv={} seg={} skipped={} held={} ({:.1}%) fused={} target={} leak={} ({:.1}%: obj={}, other={}) drift={:.2}mm (max pose error vs truth, separate from the leak) sam={:.1}ms (pre={:.1} vis={:.1} mem_attn={:.1} dec={:.1} mem_enc={:.1} post={:.1}) clone={:.2}ms anchor={:.2}ms overlay={:.2}ms mask_depth={:.2}ms age_mean={:.2} age_max={} held_reasons={:?}",
         summary.variant.as_deref().unwrap_or("-"),
         summary.provider.as_deref().unwrap_or("-"),
         received,
@@ -332,7 +290,6 @@ fn run_simulator_scenario(
         counts.leak_total(),
         counts.leak_pct(),
         counts.other_objects,
-        counts.turntable,
         counts.table_or_wall,
         pose_err_mm,
         summary.sam_mean_ms,

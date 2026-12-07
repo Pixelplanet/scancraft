@@ -244,6 +244,56 @@ impl RunSpec {
     }
 }
 
+/// Judges a finished pass against the simulator's truth: the pose of every aligned frame (in the
+/// frame of the first aligned one: the tracker's world is arbitrary) and where each keyframe's
+/// points lie. A point is judged with the truth pose of **its own frame**, so a pose that drifted
+/// or a turntable that turned moves nothing between "on the object" and "off it": what lies off
+/// the object is leaked by the mask, what is misplaced is drift (`pose_*`). Fills `aligned`,
+/// `lost`, `pose_*`, `rot_max_deg`, `fused`, `off_object` and `on_other_objects` of `out`.
+pub fn score_tracking(config: &ScanConfig, motion: &MockMotion, object: MockObject, rows: &[scancraft_io::capture::TrackRow], tracker: &scancraft_slam::Tracker, out: &mut RunResult) {
+    let truth = |f: u64| MockDevice::scan_truth(config, motion, f).to_mat4();
+    // The tracker's world is the first aligned frame's sensor frame: `g` takes it to the truth frame.
+    let mut g: Option<Mat4> = None;
+    let (mut sum, mut n) = (0.0f64, 0usize);
+    let mut kf_frame: HashMap<u64, u64> = HashMap::new();
+    for r in rows {
+        match r.state.as_str() {
+            "tracking" | "slow" => {
+                out.aligned += 1;
+                let p = pose_mat(r.rotation, r.translation);
+                let g = *g.get_or_insert_with(|| truth(r.frame) * p.inverse());
+                let (est, tru) = (g * p, truth(r.frame));
+                let dt = (est.w_axis.truncate() - tru.w_axis.truncate()).length();
+                let dr = Quat::from_mat4(&est).normalize().angle_between(Quat::from_mat4(&tru).normalize()).to_degrees();
+                sum += dt as f64;
+                n += 1;
+                out.pose_max_mm = out.pose_max_mm.max(dt);
+                out.rot_max_deg = out.rot_max_deg.max(dr);
+            }
+            "lost" => out.lost += 1,
+            _ => {}
+        }
+        if let Some(id) = r.keyframe {
+            kf_frame.insert(id, r.frame);
+        }
+    }
+    out.pose_mean_mm = if n > 0 { (sum / n as f64) as f32 } else { 0.0 };
+    for kf in tracker.keyframes() {
+        let Some(&f) = kf_frame.get(&kf.id) else { continue };
+        let t = truth(f);
+        for (s, _) in kf.sensor_points() {
+            let p = t.transform_point3(s);
+            out.fused += 1;
+            if !on_target(object, p, 3.0) {
+                out.off_object += 1;
+                if crate::live_ai_bench::is_vase(p, 3.0) || crate::live_ai_bench::is_canister(p, 3.0) || crate::live_ai_bench::is_block(p, 3.0) {
+                    out.on_other_objects += 1;
+                }
+            }
+        }
+    }
+}
+
 fn on_target(object: MockObject, p: Vec3, tol: f32) -> bool {
     use crate::live_ai_bench::{is_block, is_canister, is_vase};
     match object {
@@ -348,50 +398,10 @@ pub fn run_full(spec: &RunSpec) -> Finished {
             }
         }
     }
-    let truth = |f: u64| MockDevice::scan_truth(&scene.config, &scene.motion, f).to_mat4();
-    // The tracker's world is the first aligned frame's sensor frame: `g` takes it to the truth frame.
-    let mut g: Option<Mat4> = None;
-    let (mut sum, mut n) = (0.0f64, 0usize);
-    let mut kf_frame: HashMap<u64, u64> = HashMap::new();
-    for r in &log.rows {
-        match r.state.as_str() {
-            "tracking" | "slow" => {
-                out.aligned += 1;
-                let p = pose_mat(r.rotation, r.translation);
-                let g = *g.get_or_insert_with(|| truth(r.frame) * p.inverse());
-                let (est, tru) = (g * p, truth(r.frame));
-                let dt = (est.w_axis.truncate() - tru.w_axis.truncate()).length();
-                let dr = Quat::from_mat4(&est).normalize().angle_between(Quat::from_mat4(&tru).normalize()).to_degrees();
-                sum += dt as f64;
-                n += 1;
-                out.pose_max_mm = out.pose_max_mm.max(dt);
-                out.rot_max_deg = out.rot_max_deg.max(dr);
-            }
-            "lost" => out.lost += 1,
-            _ => {}
-        }
-        if let Some(id) = r.keyframe {
-            kf_frame.insert(id, r.frame);
-        }
-    }
-    out.pose_mean_mm = if n > 0 { (sum / n as f64) as f32 } else { 0.0 };
+    score_tracking(&scene.config, &scene.motion, spec.object, &log.rows, &tracker.lock().unwrap(), &mut out);
     drop(log);
     let tracked = Arc::clone(&tracker);
     let tracker = tracker.lock().unwrap();
-    for kf in tracker.keyframes() {
-        let Some(&f) = kf_frame.get(&kf.id) else { continue };
-        let t = truth(f);
-        for (s, _) in kf.sensor_points() {
-            let p = t.transform_point3(s);
-            out.fused += 1;
-            if !on_target(spec.object, p, 3.0) {
-                out.off_object += 1;
-                if crate::live_ai_bench::is_vase(p, 3.0) || crate::live_ai_bench::is_canister(p, 3.0) || crate::live_ai_bench::is_block(p, 3.0) {
-                    out.on_other_objects += 1;
-                }
-            }
-        }
-    }
     out.model_points = tracker.fused_points().len();
     drop(tracker);
     Finished { result: out, capture, tracker: tracked }

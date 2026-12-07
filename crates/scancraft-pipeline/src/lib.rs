@@ -68,6 +68,12 @@ pub trait DepthSource: Send {
     fn splits_fusion(&self) -> bool {
         false
     }
+    /// True if this source picks the part of the scene to track itself (the turntable filter: the
+    /// object's capture volume). Such a source must see the whole depth image, also while an AI
+    /// mask is on, or it finds no table; the mask then only narrows what is fused.
+    fn selects_volume(&self) -> bool {
+        false
+    }
 }
 
 /// How a laser-line pipeline gets its planes.
@@ -302,6 +308,13 @@ impl PassPipeline {
     /// frames must not be pose-led (laser lines).
     pub fn can_split(&self) -> bool {
         !self.depth.pose_led() && self.depth.splits_fusion()
+    }
+
+    /// Whether the depth source selects the tracked volume itself (turntable capture): it is given
+    /// the whole depth image and an object mask only narrows what is fused (`process_split`),
+    /// instead of replacing the depth image.
+    pub fn selects_volume(&self) -> bool {
+        self.depth.selects_volume()
     }
 
     /// Like [`process`](Self::process), but the pose is found on `frame` as it is (the whole
