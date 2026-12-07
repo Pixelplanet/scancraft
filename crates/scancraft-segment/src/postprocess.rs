@@ -17,6 +17,12 @@ pub struct PostprocessConfig {
     pub min_object_score: f32,
     /// Minimum foreground pixel count before reporting [`LostReason::EmptyMask`].
     pub min_foreground_pixels: usize,
+    /// When `true`, a tracked frame whose object score or predicted IoU is too low is not written
+    /// to the memory bank (a real-time shortcut). SAM 2 itself writes every frame, with the
+    /// object-absent embedding for a low score, and the PyTorch parity check
+    /// (`tools/sam2/validate_sam2_video.py`) validates that behaviour, so the default is `false`.
+    /// Prompted frames are always written.
+    pub skip_low_quality_memory: bool,
 }
 
 impl Default for PostprocessConfig {
@@ -28,6 +34,7 @@ impl Default for PostprocessConfig {
             min_stability: 0.7,
             min_object_score: 0.0,
             min_foreground_pixels: 16,
+            skip_low_quality_memory: false,
         }
     }
 }

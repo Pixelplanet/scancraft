@@ -12,7 +12,9 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
 
-const VISION_CACHE_CAP: usize = 32;
+/// Default number of per-frame vision encoder results kept (post-scan clicks hit it; about 5 MB
+/// per entry at 512 px and 20 MB at 1024 px).
+pub const DEFAULT_VISION_CACHE_CAP: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct VisionCacheKey {
@@ -65,8 +67,72 @@ pub struct Sam2VideoSegmenter {
     bank: MemoryBank,
     config: PostprocessConfig,
     resize_mode: ResizeMode,
-    vision_cache: HashMap<VisionCacheKey, (ImageTransform, Arc<VisionFeatures>)>,
-    vision_cache_order: VecDeque<VisionCacheKey>,
+    vision_cache: VisionCache,
+}
+
+/// Bounded FIFO cache of encoded frames; capacity 0 stores nothing.
+struct VisionCache {
+    map: HashMap<VisionCacheKey, (ImageTransform, Arc<VisionFeatures>)>,
+    order: VecDeque<VisionCacheKey>,
+    cap: usize,
+}
+
+impl VisionCache {
+    fn new(cap: usize) -> Self {
+        Self { map: HashMap::new(), order: VecDeque::new(), cap }
+    }
+
+    fn get(&self, key: &VisionCacheKey) -> Option<(ImageTransform, Arc<VisionFeatures>)> {
+        self.map.get(key).cloned()
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+        self.order.clear();
+    }
+
+    fn set_capacity(&mut self, cap: usize) {
+        self.cap = cap;
+        while self.order.len() > cap {
+            if let Some(oldest) = self.order.pop_front() {
+                self.map.remove(&oldest);
+            }
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    fn push(&mut self, key: VisionCacheKey, tf: ImageTransform, vfeats: Arc<VisionFeatures>) {
+        if self.cap == 0 {
+            return;
+        }
+        if let Some(entry) = self.map.get_mut(&key) {
+            *entry = (tf, vfeats);
+            return;
+        }
+        while self.order.len() >= self.cap {
+            if let Some(oldest) = self.order.pop_front() {
+                self.map.remove(&oldest);
+            }
+        }
+        self.order.push_back(key);
+        self.map.insert(key, (tf, vfeats));
+    }
+}
+
+/// Whether a frame's memory is encoded and written to the bank: prompted frames always; others
+/// when the caller stores them and, with `skip_low_quality_memory`, only if the object score and
+/// predicted IoU are good enough.
+fn should_write_memory(is_from_pts: bool, store_in_memory: bool, object_score_logit: f32, iou_score: f32, cfg: &PostprocessConfig) -> bool {
+    if is_from_pts {
+        return true;
+    }
+    if !store_in_memory {
+        return false;
+    }
+    !cfg.skip_low_quality_memory || (object_score_logit > cfg.min_object_score && iou_score >= cfg.min_iou)
 }
 
 impl Sam2VideoSegmenter {
@@ -168,8 +234,7 @@ impl Sam2VideoSegmenter {
             bank,
             config,
             resize_mode: ResizeMode::DirectResize,
-            vision_cache: HashMap::new(),
-            vision_cache_order: VecDeque::new(),
+            vision_cache: VisionCache::new(DEFAULT_VISION_CACHE_CAP),
         }
     }
 
@@ -279,21 +344,17 @@ impl Sam2VideoSegmenter {
     /// Drops cached per-frame vision encoder features (call when finishing a segmentation session).
     pub fn clear_vision_cache(&mut self) {
         self.vision_cache.clear();
-        self.vision_cache_order.clear();
     }
 
-    fn push_vision_cache(&mut self, key: VisionCacheKey, tf: ImageTransform, vfeats: Arc<VisionFeatures>) {
-        if let Some(entry) = self.vision_cache.get_mut(&key) {
-            *entry = (tf, vfeats);
-            return;
-        }
-        while self.vision_cache_order.len() >= VISION_CACHE_CAP {
-            if let Some(oldest) = self.vision_cache_order.pop_front() {
-                self.vision_cache.remove(&oldest);
-            }
-        }
-        self.vision_cache_order.push_back(key);
-        self.vision_cache.insert(key, (tf, vfeats));
+    /// Sets how many encoded frames are kept (`0` keeps none: the live mask never sees a frame
+    /// twice, so caching only costs memory there). Excess entries are dropped at once.
+    pub fn set_vision_cache_capacity(&mut self, cap: usize) {
+        self.vision_cache.set_capacity(cap);
+    }
+
+    /// Number of encoded frames currently cached.
+    pub fn vision_cache_len(&self) -> usize {
+        self.vision_cache.len()
     }
 
     /// Segments `image` at `frame_index` using `prompt` (initial prompt or mid-sequence re-prompt),
@@ -343,7 +404,7 @@ impl Sam2VideoSegmenter {
         };
         let empty = FramePrompt::default();
         let (tf, vfeats, input_points, input_labels, preprocess_ms, vision_encoder_ms) =
-            if let Some((cached_tf, cached_feats)) = self.vision_cache.get(&cache_key).cloned() {
+            if let Some((cached_tf, cached_feats)) = self.vision_cache.get(&cache_key) {
                 let t0 = Instant::now();
                 let (pts, lbls) = prompt.unwrap_or(&empty).encode(&cached_tf);
                 (cached_tf, cached_feats, pts, lbls, t0.elapsed().as_secs_f32() * 1000.0, 0.0)
@@ -356,7 +417,7 @@ impl Sam2VideoSegmenter {
                 let t1 = Instant::now();
                 let encoded = Arc::new(self.graphs.encode_image(&pixel_values)?);
                 let vision_encoder_ms = t1.elapsed().as_secs_f32() * 1000.0;
-                self.push_vision_cache(cache_key, tf, Arc::clone(&encoded));
+                self.vision_cache.push(cache_key, tf, Arc::clone(&encoded));
                 (tf, encoded, pts, lbls, preprocess_ms, vision_encoder_ms)
             };
 
@@ -393,9 +454,7 @@ impl Sam2VideoSegmenter {
         let mask_decoder_ms = t3.elapsed().as_secs_f32() * 1000.0;
 
         let is_from_pts = prompt.is_some();
-        let good_enough_for_memory = decoded.object_score_logit > self.config.min_object_score
-            && decoded.iou_score >= self.config.min_iou;
-        let encode_this = is_from_pts || (store_in_memory && good_enough_for_memory);
+        let encode_this = should_write_memory(is_from_pts, store_in_memory, decoded.object_score_logit, decoded.iou_score, &self.config);
         let memory_encoder_ms = if encode_this {
             let t4 = Instant::now();
             let (memory_tokens, memory_pos_enc) = self.graphs.encode_memory(
@@ -526,35 +585,78 @@ fn compare_self_test(provider: ActiveProvider, cpu: &ClipOutput, cand: &ClipOutp
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ndarray::Array4;
+
+    fn key(i: u64) -> VisionCacheKey {
+        VisionCacheKey { frame_index: i, width: 32, height: 32, channels: 3, resize_tag: 0, fingerprint: i }
+    }
+
+    fn feats() -> Arc<VisionFeatures> {
+        let z = || Array4::<f32>::zeros((1, 1, 1, 1));
+        Arc::new(VisionFeatures { feats0: z(), feats1: z(), feats2: z(), pos2: z() })
+    }
+
+    fn tf() -> ImageTransform {
+        ImageTransform::new(32, 32, 64, ResizeMode::DirectResize).unwrap()
+    }
 
     #[test]
-    fn fast_rgb_fingerprint_distinguishes_images_and_cache_caps_at_limit() {
+    fn fast_rgb_fingerprint_distinguishes_images() {
         let img_a = RgbImage { width: 32, height: 32, channels: 3, data: vec![10; 32 * 32 * 3] };
         let mut img_b = img_a.clone();
         img_b.data[300] = 200;
         assert_ne!(fast_rgb_fingerprint(&img_a.data), fast_rgb_fingerprint(&img_b.data));
+    }
 
-        let mut order = VecDeque::new();
-        let mut map = HashMap::new();
-        for i in 0..(VISION_CACHE_CAP + 5) {
-            let k = VisionCacheKey {
-                frame_index: i as u64,
-                width: 32,
-                height: 32,
-                channels: 3,
-                resize_tag: 0,
-                fingerprint: i as u64,
-            };
-            while order.len() >= VISION_CACHE_CAP {
-                if let Some(old) = order.pop_front() {
-                    map.remove(&old);
-                }
-            }
-            order.push_back(k);
-            map.insert(k, i);
+    #[test]
+    fn vision_cache_is_bounded_fifo() {
+        let mut cache = VisionCache::new(DEFAULT_VISION_CACHE_CAP);
+        for i in 0..(DEFAULT_VISION_CACHE_CAP + 5) as u64 {
+            cache.push(key(i), tf(), feats());
         }
-        assert_eq!(map.len(), VISION_CACHE_CAP);
-        assert!(!map.keys().any(|k| k.frame_index == 0));
-        assert!(map.keys().any(|k| k.frame_index == (VISION_CACHE_CAP + 4) as u64));
+        assert_eq!(cache.len(), DEFAULT_VISION_CACHE_CAP);
+        assert!(cache.get(&key(0)).is_none());
+        assert!(cache.get(&key(DEFAULT_VISION_CACHE_CAP as u64 + 4)).is_some());
+    }
+
+    #[test]
+    fn vision_cache_of_capacity_zero_stores_nothing_and_shrinking_drops_entries() {
+        // The live mask never sees a frame twice: its segmenter runs with capacity 0.
+        let mut cache = VisionCache::new(0);
+        for i in 0..10 {
+            cache.push(key(i), tf(), feats());
+        }
+        assert_eq!(cache.len(), 0);
+        assert!(cache.get(&key(3)).is_none());
+
+        let mut cache = VisionCache::new(8);
+        for i in 0..8 {
+            cache.push(key(i), tf(), feats());
+        }
+        cache.set_capacity(2);
+        assert_eq!(cache.len(), 2);
+        assert!(cache.get(&key(7)).is_some() && cache.get(&key(6)).is_some() && cache.get(&key(0)).is_none());
+        cache.set_capacity(0);
+        assert_eq!(cache.len(), 0);
+        cache.push(key(9), tf(), feats());
+        assert_eq!(cache.len(), 0);
+    }
+
+    #[test]
+    fn memory_is_written_for_every_frame_unless_the_gate_is_on() {
+        // Default (the PyTorch-validated behaviour): a low object score or IoU still writes memory.
+        let cfg = PostprocessConfig::default();
+        assert!(!cfg.skip_low_quality_memory);
+        assert!(should_write_memory(false, true, -3.0, 0.1, &cfg), "default must write absent-object frames like SAM 2");
+        assert!(should_write_memory(false, true, 5.0, 0.9, &cfg));
+        assert!(!should_write_memory(false, false, 5.0, 0.9, &cfg), "the caller can still ask not to store");
+
+        let gated = PostprocessConfig { skip_low_quality_memory: true, ..PostprocessConfig::default() };
+        assert!(!should_write_memory(false, true, -3.0, 0.9, &gated), "absent object skipped with the gate");
+        assert!(!should_write_memory(false, true, 5.0, 0.1, &gated), "low IoU skipped with the gate");
+        assert!(should_write_memory(false, true, 5.0, 0.9, &gated));
+        // A prompted frame is always written, gate or not.
+        assert!(should_write_memory(true, true, -3.0, 0.1, &gated));
+        assert!(should_write_memory(true, false, -3.0, 0.1, &gated));
     }
 }
