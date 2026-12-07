@@ -4,8 +4,9 @@ Branch `agent/j-20261207-220036-592a` (agent pool job j-20261207-220036-592a), o
 `cad67bb`. Commits: `0dd97ed` (tracker / pipeline / simulator pieces), `10130d2` (live mask: basis,
 detector, truth backend, `live_mask.bin` v2, replay), `b1da610` (tests), `8812c3d` (turntable
 filter, detector tuning, shared scoring). Measurements below come from the code at `b1da610`
-("before" = the *Object moves* setting, which is the old behaviour: the tracker only sees the masked
-depth) and `8812c3d` ("after").
+("before" = the *Object moves* setting, in which the tracker only sees the masked depth, as in the
+old code; but it is **not** the `cad67bb` behaviour itself: it already has this branch's stale-mask
+hold, the pose-history clear on Lost and the recorded preview lock) and `8812c3d` ("after").
 
 ## 1. The problem
 
@@ -63,7 +64,7 @@ removes the constraint, not the can's symmetry as such, and the whole scene fixe
 | The 2026-12-06 canister note | Section 7 |
 
 `live_mask.bin` is version 2 and **backward compatible**: version 1 files are read (masks numbered by
-position, a gate mapped to the newest mask of its device frame, basis = Object). Each gate event also
+position, a gate mapped to the newest mask of its device frame, basis = Legacy: the cut is always the tracker's depth). Each gate event also
 records the **basis** and the **erosion** the frame used, so a replay does exactly what the live pass
 did also when the user changed the setting mid-pass or the detector switched. Replay tests
 (`live_ai_truth.rs`): a scene-basis pass with a fresh and with a late, eroded mask; an object-basis pass
@@ -77,7 +78,7 @@ turntable 15 fps (45 frames). The AI answers `lag` frames late (the mask is then
 poses and eroded with age) and has an edge error of `edge px`. *Pose err* = distance of the estimated
 sensor position from the truth, mean / worst over the aligned frames; *rot* = worst rotation error.
 *Off-object* = fused points more than 3 mm off the target object (judged per frame, 3 mm tolerance).
-"Before" = *Object moves* (old behaviour), "after" = *Automatic*.
+"Before" = *Object moves* (the old tracking input, run on this branch's code, see the top), "after" = *Automatic*.
 
 | Scene · object | lag | edge px | before: aligned · pose err mean/max mm · rot° · off-object | after (Automatic): aligned · pose err mean/max mm · rot° · off-object |
 |---|---|---|---|---|
@@ -140,7 +141,11 @@ Reading the table:
 * **Handheld, drift:** the old behaviour drifts by 0.1 to 3.2 mm on the 15 fps Vase (worst case per run), 4 to 31 mm on the
   15 fps Block, 5 to 62 mm on the POP 4 Block and 190 to 274 mm (50 to 75 deg) on the POP 4 Canister
   (lag 5: seven aligned frames only); with the whole scene tracked every
-  case stays at **0.03 to 0.11 mm and 0.04 deg**, the noise of the simulator's depth.
+  case stays at **0.03 to 0.11 mm and 0.04 deg**, the noise of the simulator's depth. Read the rows
+  with few aligned frames for what they are: the POP 4 lag-5 rows align **7 of 40 frames** (82 % held), and
+  0.03 to 0.04 mm over seven frames says little about drift; the drift figures are the rows with 31 to 60
+  aligned frames. The "5 mm" low end for the POP 4 Block "before" is the mean of its lag-5 / 3 px row
+  (worst case 7.07 mm).
 * **Handheld, leak:** with a fresh mask (lag 0) and no edge error, 0.2 to 1.1 % of the fused points are
   off the object. That is the colour camera sitting 12 mm beside the depth camera (about 28 px of
   parallax: the exact silhouette in the colour image still takes in a rim of the surface behind the
@@ -157,8 +162,9 @@ Reading the table:
 * **Automatic = Scanner moves on every handheld row** (the same few hundredths of a mm)
   after the detector fix described in section 6; on the turntable it is the object volume.
 
-Full logs: `tracking_matrix` output kept by the job (`matrix.log`: first run, all scenes, "before"
-and the three choices; `matrix-handheld-after.log`, `matrix-turntable-after.log`).
+The raw `tracking_matrix` output (`matrix.log`, `matrix-handheld-after.log`, `matrix-turntable-after.log`)
+stayed in the job sandbox and is not in the repository; the table above is its condensed form, and
+section 5 reruns it.
 
 ## 5. How to rerun
 
@@ -204,5 +210,24 @@ quality" is wrong for the scene choice and right for a pass that sees nothing bu
 * Laser-line and host-stereo depth sources cannot split (`can_split` false) and keep tracking on the cut.
 * In the scene basis the keyframes' registration samples include the background (larger keyframes);
   fusion is unchanged.
-* The Automatic detector costs two point-to-plane registrations of at most 4000 points every fifth
-  frame (not measured on the app's frame budget).
+* The Automatic detector costs two point-to-plane registrations of at most 4000 points on every fifth
+  frame; measured in section 9.
+
+## 9. Review fixes (run 3)
+
+The code review of `e6ccf33` (1 medium, 6 low, no high) was checked against the code. All seven held in
+some form; verdicts:
+
+| # | Finding | Verdict |
+|---|---|---|
+| 1 | `SceneDetector::observe` built two point clouds with normals and voxel maps from whole depth images on every masked frame, though only the reference and every 5th frame use them | **Fixed.** The frames between two comparisons only count (`since_reference`) and return before `sample()`. Measured in the simulator (640x512, 1 CPU sandbox, release): reference frame 18 ms, comparison frame 57 ms (sampling and both ICPs), the four frames between ~0.0005 ms; before, each of them paid the sampling. Amortised about 11 ms per frame, 57 ms on every fifth; at 15 fps (66 ms) the compare frame is inside the budget on this slow CPU, and the work is once per five frames. Tests `the_frames_between_two_comparisons_are_not_sampled`, `detector_cost` (ignored measurement) |
+| 2 | Nothing checked that tracking survives a mid-pass change of basis | **Held and was worse than described: fixed.** Object to Scene mid-pass: 22 of 40 frames aligned, 16 track-only, 1 lost, against 39 of 40 for either basis alone. The model made on the cut has no background, so the whole frame finds only the object's share (below `min_inlier_ratio` 0.4). Scene to Object is fine (the cut is part of a model of whole frames). Fix: a pass whose model began on the object stays on it (`worker.rs`, `model_basis`): neither the user's *Scanner moves* nor Automatic switch it, the HUD row "Tracking on" says "object only", the tooltip says so, and the detector is told the basis in force. Test `a_pass_that_switches_its_basis_...` now asserts aligned >= 36, no lost frame, pose error < 3 mm for Scene to Object and that Object stays Object for both choices (exact replays) |
+| 3 | A version-1 turntable pass replays with the cut no longer the tracker's depth | **Fixed.** New `TrackBasis::Legacy` (value 2, read from version 1 files, never written by the app): `cut_replaces_depth(Legacy, _)` is always true, so a v1 replay shows the tracker the cut as the old live pass did. Tests `the_cut_replaces_the_depth_by_basis_...`, the v1 read test expects `Legacy` |
+| 4 | Point spacing taken from the whole frame's median depth | **Fixed.** `register_with_fusion` records the median depth of the fused cut and `start_world` uses it. Test `a_fused_cut_sets_the_point_spacing_from_the_cut_not_from_the_whole_frame` (block at 200 mm on a wall at 600 mm: the spacing equals that of the block alone and differs from the whole frame's) |
+| 5 | `new_points` of a split keyframe counted every fused point | **Fixed.** It is the cut's point count times the share of the registration sample that was new (the same estimate the plain path makes from the coarse model). Test `the_new_point_count_of_a_fused_cut_is_the_share_of_the_cut_that_is_new` (first frame: all new) |
+| 6 | The detector only saw frames while Automatic; a fixed choice left it with a stale basis; a hand-turned object needs ~10 frames | **Fixed** for the first two: the detector is fed in every mode and adopts the basis in force when a fixed choice is made (`SceneDetector::adopt`, test `a_detector_resumes_from_the_basis_that_was_in_force`); the third is documented in the Automatic tooltip ("choose Object moves from the start when you turn the object by hand"). The delay itself stays (two votes, section 6) |
+| 7 | Report definitions and wording | **Fixed** in sections 4 and 8 and the file references above |
+
+Known limitation left: a pass that began on the object only cannot move to the scene basis (finding 2),
+the way out is a new pass. A joining step (track on the cut, add the whole frame to the model) would
+remove it; not built.

@@ -69,13 +69,15 @@ impl GateDecision {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 #[repr(u8)]
 pub enum TrackBasis {
-    /// The depth cut to the object (the object moves, the background is static: a turntable; also
-    /// what every file of version 1 recorded).
+    /// The depth cut to the object (the object moves, the background is static: a turntable).
     #[default]
     Object = 0,
     /// The whole depth image; only the fused geometry is cut to the object (the scanner moves in
     /// a static scene).
     Scene = 1,
+    /// What every file of version 1 recorded (it knew no choice): the cut always replaced the
+    /// depth the tracker saw, also with a turntable filter. Only read from old files, never written.
+    Legacy = 2,
 }
 
 impl TrackBasis {
@@ -83,6 +85,7 @@ impl TrackBasis {
         match v {
             0 => Ok(Self::Object),
             1 => Ok(Self::Scene),
+            2 => Ok(Self::Legacy),
             other => Err(IoError::Parse(format!("unknown live mask track basis {other}"))),
         }
     }
@@ -300,7 +303,7 @@ pub fn read_live_masks(path: &Path) -> Result<Vec<LiveMaskEvent>, IoError> {
                 } else {
                     let erode_px = read_u8(&mut r)?;
                     let seq = newest_of_frame.get(&(segment, mask_device_index)).copied().unwrap_or(NO_MASK_SEQ);
-                    (seq, erode_px, TrackBasis::Object)
+                    (seq, erode_px, TrackBasis::Legacy)
                 };
                 out.push(LiveMaskEvent::Gate { segment, frame_index, decision, mask_device_index, mask_seq, erode_px, basis });
             }
@@ -427,7 +430,7 @@ mod tests {
     }
 
     #[test]
-    fn a_version_1_file_still_reads_with_numbered_masks_and_the_masked_basis() {
+    fn a_version_1_file_still_reads_with_numbered_masks_and_the_legacy_basis() {
         let path = temp_file("v1");
         version_1_file(&path);
         let events = read_live_masks(&path).unwrap();
@@ -437,7 +440,7 @@ mod tests {
         // The gate names the newest mask of its device frame, and tracked on the masked depth.
         assert_eq!(
             events[3],
-            LiveMaskEvent::Gate { segment: 0, frame_index: 4, decision: GateDecision::Masked, mask_device_index: 3, mask_seq: 1, erode_px: 2, basis: TrackBasis::Object }
+            LiveMaskEvent::Gate { segment: 0, frame_index: 4, decision: GateDecision::Masked, mask_device_index: 3, mask_seq: 1, erode_px: 2, basis: TrackBasis::Legacy }
         );
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }

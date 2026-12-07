@@ -104,7 +104,7 @@ impl SceneChoice {
 pub fn basis_label(basis: TrackBasis) -> &'static str {
     match basis {
         TrackBasis::Scene => "whole scene",
-        TrackBasis::Object => "object only",
+        TrackBasis::Object | TrackBasis::Legacy => "object only",
     }
 }
 

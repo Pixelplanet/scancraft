@@ -92,6 +92,15 @@ impl SceneDetector {
         self.basis
     }
 
+    /// Starts from `basis` (the one in force while a fixed choice was made): no evidence is kept
+    /// for or against it.
+    pub fn adopt(&mut self, basis: TrackBasis) {
+        if self.basis != basis {
+            self.basis = basis;
+            self.score = 0;
+        }
+    }
+
     /// Takes one frame: its whole depth image and the same cut to the object (`None` while there
     /// is no mask). Returns the basis for the following frames.
     pub fn observe(&mut self, scene: &DepthMap, object: Option<&DepthMap>) -> TrackBasis {
@@ -100,6 +109,13 @@ impl SceneDetector {
             self.reference = None;
             return self.basis;
         };
+        // Between two comparisons nothing is sampled: building the points, normals and voxel maps of
+        // two whole depth images is the expensive part and only the reference and the compared frame
+        // use it.
+        if self.reference.is_some() && self.since_reference + 1 < COMPARE_EVERY_FRAMES {
+            self.since_reference += 1;
+            return self.basis;
+        }
         let (scene_pts, object_pts) = (self.sample(scene), self.sample(object));
         if object_pts.len() < MIN_OBJECT_POINTS || scene_pts.len() < MIN_OBJECT_POINTS {
             self.reference = None;
@@ -111,10 +127,6 @@ impl SceneDetector {
             self.since_reference = 0;
             return self.basis;
         };
-        self.since_reference += 1;
-        if self.since_reference < COMPARE_EVERY_FRAMES {
-            return self.basis;
-        }
         let evidence = compare(reference, &scene_pts, &object_pts);
         self.reference = Some(snapshot(&scene_pts, &object_pts));
         self.since_reference = 0;
@@ -138,7 +150,7 @@ impl SceneDetector {
         // Evidence for the side already in use is not kept (it would have to be unlearned first).
         match self.basis {
             TrackBasis::Scene => self.score = self.score.max(0).min(SWITCH_TO_OBJECT),
-            TrackBasis::Object => self.score = self.score.min(0).max(SWITCH_TO_SCENE),
+            TrackBasis::Object | TrackBasis::Legacy => self.score = self.score.min(0).max(SWITCH_TO_SCENE),
         }
         self.basis
     }
@@ -220,6 +232,70 @@ mod tests {
     fn handheld(orbit_step_rad: f32, frames: u64) -> Arc<SimScene> {
         let config = ScanConfig { turntable_mode: TurntableMode::HandheldFreeform, ..ScanConfig::default() };
         SimScene::new("orbit", config, MockMotion { orbit_step_rad, period_ms: 66, ..Default::default() }, frames)
+    }
+
+    /// What one `observe` costs per frame, to hold against the frame budget (66 ms at 15 fps).
+    /// `cargo test --release -p scancraft scene_basis -- --ignored --nocapture detector_cost`.
+    #[test]
+    #[ignore = "a measurement"]
+    fn detector_cost() {
+        let scene = handheld(0.012, 20);
+        let mut d = SceneDetector::new(TrackBasis::Scene, 150.0, 600.0);
+        let mut times = Vec::new();
+        for f in &scene.frames {
+            let depth = f.depth.as_ref().unwrap();
+            let cam = f.color.as_ref().unwrap().camera.as_deref().unwrap();
+            let img = scene.image(f.frame_index);
+            let mask = Mask2D { width: img.width, height: img.height, data: img.mask_of(MockObject::Vase, 0) };
+            let cut = crate::live_ai::mask_depth_map(depth, cam, &mask).unwrap();
+            let t = std::time::Instant::now();
+            d.observe(depth, Some(&cut));
+            times.push(t.elapsed().as_secs_f32() * 1000.0);
+        }
+        println!("observe ms per frame ({}x{}): {:?}", scene.frames[0].depth.as_ref().unwrap().width, scene.frames[0].depth.as_ref().unwrap().height, times);
+    }
+
+    #[test]
+    fn the_frames_between_two_comparisons_are_not_sampled() {
+        let scene = handheld(0.012, 14);
+        let mut d = SceneDetector::new(TrackBasis::Scene, 150.0, 600.0);
+        let mut ms = Vec::new();
+        for f in &scene.frames {
+            let depth = f.depth.as_ref().unwrap();
+            let cam = f.color.as_ref().unwrap().camera.as_deref().unwrap();
+            let img = scene.image(f.frame_index);
+            let mask = Mask2D { width: img.width, height: img.height, data: img.mask_of(MockObject::Vase, 0) };
+            let cut = crate::live_ai::mask_depth_map(depth, cam, &mask).unwrap();
+            let t = std::time::Instant::now();
+            d.observe(depth, Some(&cut));
+            ms.push(t.elapsed().as_secs_f32() * 1000.0);
+        }
+        // Frame 0 sets the reference, frames 1-4 only count, frame 5 compares and sets the next
+        // reference, 6-9 count: the counting frames cost next to nothing against the others.
+        let work = [ms[0], ms[5], ms[10]].iter().sum::<f32>() / 3.0;
+        let idle = [1, 2, 3, 4, 6, 7, 8, 9, 11, 12, 13].iter().map(|&i| ms[i]).fold(0.0, f32::max);
+        assert!(idle * 20.0 < work, "idle {idle} ms against {work} ms: {ms:?}");
+    }
+
+    #[test]
+    fn a_detector_resumes_from_the_basis_that_was_in_force() {
+        let scene = handheld(0.012, 40);
+        let mut d = SceneDetector::new(TrackBasis::Scene, 150.0, 600.0);
+        d.adopt(TrackBasis::Object);
+        assert_eq!(d.basis(), TrackBasis::Object);
+        // Watching in a fixed mode keeps its reference; the scanner orbits a still scene, so once
+        // Automatic is chosen again it goes back to the scene by its votes, from the adopted start.
+        let mut seen = Vec::new();
+        for f in &scene.frames {
+            let depth = f.depth.as_ref().unwrap();
+            let cam = f.color.as_ref().unwrap().camera.as_deref().unwrap();
+            let img = scene.image(f.frame_index);
+            let mask = Mask2D { width: img.width, height: img.height, data: img.mask_of(MockObject::Canister, 0) };
+            let cut = crate::live_ai::mask_depth_map(depth, cam, &mask).unwrap();
+            seen.push(d.observe(depth, Some(&cut)));
+        }
+        assert_eq!(seen[0], TrackBasis::Object, "no evidence yet: the adopted basis stands");
+        assert_eq!(*seen.last().unwrap(), TrackBasis::Scene, "{seen:?}");
     }
 
     #[test]

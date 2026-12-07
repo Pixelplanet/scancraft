@@ -606,8 +606,8 @@ fn scene_choice_rows(app: &mut ScanCraftApp, ui: &mut egui::Ui, hud: &crate::liv
 fn scene_choice_tip(choice: crate::live_ai::SceneChoice) -> &'static str {
     use crate::live_ai::SceneChoice;
     match choice {
-        SceneChoice::ScannerMoves => "The scanner moves around a still object: the whole scene (desk, wall) keeps the position steady, and only the locked object is captured. Not available with a turntable scan mode (that follows the object).",
+        SceneChoice::ScannerMoves => "The scanner moves around a still object: the whole scene (desk, wall) keeps the position steady, and only the locked object is captured. Not available with a turntable scan mode (that follows the object). A pass that began on the object only stays on it: its model has no background to hold on to.",
         SceneChoice::ObjectMoves => "The object moves in front of a still background (a turntable): the scanner follows the object only, so the still background cannot hold it in place.",
-        SceneChoice::Automatic => "Starts as the scan settings say (a turntable mode: the object moves) and switches when the object and the rest of the picture move differently.",
+        SceneChoice::Automatic => "Starts as the scan settings say (a turntable mode: the object moves) and switches when the object and the rest of the picture move differently (this takes about ten frames). If you turn the object by hand, choose Object moves from the start.",
     }
 }

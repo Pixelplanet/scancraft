@@ -377,6 +377,9 @@ pub struct Tracker {
     /// kept as the keyframe's display points) when the frame becomes a keyframe, instead of the
     /// registered ones.
     fusion_points: Option<Vec<(Vec3, Vec3)>>,
+    /// Median depth (mm) of `fusion_points`, for the point spacing of a model that fuses only a
+    /// cut of the frame (the registered depth image also holds the desk and the wall).
+    fusion_depth_mm: Option<f32>,
 }
 
 impl Default for Tracker {
@@ -410,6 +413,7 @@ impl Tracker {
             track_only: false,
             pose_led: false,
             fusion_points: None,
+            fusion_depth_mm: None,
         }
     }
 
@@ -663,11 +667,16 @@ impl Tracker {
     /// the desk and wall as well as the object) and fuse only the object. An empty `fuse` fuses
     /// nothing from the frame but still tracks and keeps the keyframe.
     pub fn register_with_fusion(&mut self, frame: &PointCloud, depth: Option<&DepthMap>, hint: Option<PoseHint>, fuse: &PointCloud) -> TrackingStatus {
-        self.fusion_points = Some(
-            fuse.points.iter().map(|p| (Vec3::from(p.position), Vec3::from(p.normal))).filter(|(_, n)| n.length_squared() > 0.5).collect(),
-        );
+        let points: Vec<(Vec3, Vec3)> =
+            fuse.points.iter().map(|p| (Vec3::from(p.position), Vec3::from(p.normal))).filter(|(_, n)| n.length_squared() > 0.5).collect();
+        // Sensor frame: +Y is the depth along the optical axis.
+        let mut depths: Vec<f32> = points.iter().map(|(p, _)| p.y).filter(|&d| d > 0.0).collect();
+        let mid = depths.len() / 2;
+        self.fusion_depth_mm = (!depths.is_empty()).then(|| *depths.select_nth_unstable_by(mid, f32::total_cmp).1);
+        self.fusion_points = Some(points);
         let status = self.register_with(frame, depth, hint);
         self.fusion_points = None;
+        self.fusion_depth_mm = None;
         status
     }
 
@@ -885,6 +894,8 @@ impl Tracker {
             if !sample.is_empty() {
                 let mid = sample.len() / 2;
                 let median = *sample.select_nth_unstable(mid).1 as f32 * d.scale_mm;
+                // Fusing a cut: the spacing is that of the object, not of the whole frame.
+                let median = self.fusion_depth_mm.unwrap_or(median);
                 let mut fused = self.fused.lock();
                 fused.set_point_spacing(median / k.fx.max(1e-3));
                 self.config.noise.surface.coarse_voxels = fused.filter().coarse_voxels;
@@ -1128,7 +1139,13 @@ impl Tracker {
         // to the fusion pitch) so it is known immediately.
         let new_coarse = self.registration_model_add(&pose, &reg_points, view.as_ref());
         let ratio = self.config.registration_voxel_mm / self.config.fusion_voxel_mm.max(1e-3);
-        let new_points = if self.fusion_points.is_some() { points.len() } else { (new_coarse as f32 * ratio * ratio) as usize };
+        // With a cut fused apart from the registered frame, the share of the registration sample
+        // that is new says how much of the cut is.
+        let new_points = if self.fusion_points.is_some() {
+            (points.len() as f32 * new_coarse as f32 / reg_points.len().max(1) as f32).round().min(points.len() as f32) as usize
+        } else {
+            (new_coarse as f32 * ratio * ratio) as usize
+        };
         self.fused.submit(self.fuse_job(&pose, &points, view.clone()));
         let id = self.next_keyframe_id;
         self.next_keyframe_id += 1;
@@ -1500,6 +1517,52 @@ mod tests {
             }
         }
         DepthMap::new(64, 48, 0.01, data).with_intrinsics(k)
+    }
+
+    /// A wall at 600 mm with a 80 x 60 mm block face at 200 mm in front of it (what the
+    /// scanner sees); `only_block` leaves the wall out (the same depth image cut to the block).
+    fn block_on_wall(only_block: bool) -> DepthMap {
+        let k = PinholeIntrinsics { fx: 120.0, fy: 120.0, cx: 64.0, cy: 48.0 };
+        let (w, h) = (128usize, 96usize);
+        let mut data = vec![0u16; w * h];
+        for v in 0..h {
+            for u in 0..w {
+                let (x, z) = ((u as f32 - k.cx) * 200.0 / k.fx, -(v as f32 - k.cy) * 200.0 / k.fy);
+                let on_block = x.abs() < 40.0 && z.abs() < 30.0;
+                data[v * w + u] = if on_block { 20000 } else if only_block { 0 } else { 60000 };
+            }
+        }
+        DepthMap::new(w as u32, h as u32, 0.01, data).with_intrinsics(k)
+    }
+
+    #[test]
+    fn a_fused_cut_sets_the_point_spacing_from_the_cut_not_from_the_whole_frame() {
+        let (whole, block) = (block_on_wall(false), block_on_wall(true));
+        let cloud = |d: &DepthMap| d.to_point_cloud_with(&BackProjection::filtered(100.0, 700.0));
+        let mut split = Tracker::new();
+        let status = split.register_with_fusion(&cloud(&whole), Some(&whole), None, &cloud(&block));
+        assert_eq!(status.state, TrackingState::Tracking, "{status:?}");
+        let mut object_only = Tracker::new();
+        object_only.register_with(&cloud(&block), Some(&block), None);
+        let mut plain = Tracker::new();
+        plain.register_with(&cloud(&whole), Some(&whole), None);
+        let coarse = |t: &Tracker| t.keyframes()[0].to_data().coarse_voxels;
+        assert_eq!(coarse(&split), coarse(&object_only), "the spacing follows the object at 200 mm");
+        assert_ne!(coarse(&split), coarse(&plain), "the wall at 600 mm would give a coarser spacing");
+        // The spacing is not kept as a leftover: the next plain frame is not affected.
+        assert!(split.fusion_depth_mm.is_none());
+    }
+
+    #[test]
+    fn the_new_point_count_of_a_fused_cut_is_the_share_of_the_cut_that_is_new() {
+        let (whole, block) = (block_on_wall(false), block_on_wall(true));
+        let cloud = |d: &DepthMap| d.to_point_cloud_with(&BackProjection::filtered(100.0, 700.0));
+        let mut tracker = Tracker::new();
+        tracker.register_with_fusion(&cloud(&whole), Some(&whole), None, &cloud(&block));
+        let first = &tracker.keyframes()[0];
+        // The first frame is all new, so every fused point of the cut counts.
+        assert_eq!(first.new_points, first.points.len());
+        assert!(first.new_points > 0);
     }
 
     #[test]

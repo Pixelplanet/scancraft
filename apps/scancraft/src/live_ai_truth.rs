@@ -394,7 +394,7 @@ pub fn run_full(spec: &RunSpec) -> Finished {
         if *decision != GateDecision::Hold {
             match basis {
                 TrackBasis::Scene => out.scene_frames += 1,
-                TrackBasis::Object => out.object_frames += 1,
+                TrackBasis::Object | TrackBasis::Legacy => out.object_frames += 1,
             }
         }
     }
@@ -607,22 +607,37 @@ mod tests {
         let f = replays_exactly("turntable-scene-choice", &RunSpec::new(&scene, MockObject::Vase, SceneChoice::ScannerMoves, 1, 0));
         assert!(f.result.object_frames > 20 && f.result.scene_frames == 0, "{:?}", f.result);
         // The user changes the choice in the middle of a handheld pass: the recorded decision of
-        // each frame is what the replay follows.
-        let mut spec = RunSpec::new(&orbit_scene(), MockObject::Vase, SceneChoice::ObjectMoves, 1, 0);
-        spec.switch_at = Some((24, SceneChoice::ScannerMoves));
-        let f = replays_exactly("switch", &spec);
-        let bases: Vec<TrackBasis> = f
-            .capture
-            .lock()
-            .unwrap()
-            .live_masks
-            .iter()
-            .filter_map(|e| match e {
-                LiveMaskEvent::Gate { decision, basis, .. } if *decision != GateDecision::Hold => Some(*basis),
-                _ => None,
-            })
-            .collect();
-        let at = bases.iter().position(|b| *b == TrackBasis::Scene).expect("the switch is recorded");
-        assert!(at > 5 && bases[..at].iter().all(|b| *b == TrackBasis::Object) && bases[at..].iter().all(|b| *b == TrackBasis::Scene), "{bases:?}");
+        // each frame is what the replay follows. From the whole scene to the object works (the
+        // object is part of a model made from whole frames) and tracking holds through the switch.
+        let bases_of = |f: &Finished| -> Vec<TrackBasis> {
+            f.capture
+                .lock()
+                .unwrap()
+                .live_masks
+                .iter()
+                .filter_map(|e| match e {
+                    LiveMaskEvent::Gate { decision, basis, .. } if *decision != GateDecision::Hold => Some(*basis),
+                    _ => None,
+                })
+                .collect()
+        };
+        let mut spec = RunSpec::new(&orbit_scene(), MockObject::Vase, SceneChoice::ScannerMoves, 1, 0);
+        spec.switch_at = Some((24, SceneChoice::ObjectMoves));
+        let f = replays_exactly("switch-to-object", &spec);
+        let bases = bases_of(&f);
+        let at = bases.iter().position(|b| *b == TrackBasis::Object).expect("the switch is recorded");
+        assert!(at > 5 && bases[..at].iter().all(|b| *b == TrackBasis::Scene) && bases[at..].iter().all(|b| *b == TrackBasis::Object), "{bases:?}");
+        assert!(f.result.aligned >= 36 && f.result.lost == 0 && f.result.pose_max_mm < 3.0, "tracking holds through the switch: {:?}", f.result);
+        // From the object to the whole scene does not: the model has no background, a whole frame
+        // finds about the object's share of it (below the inlier ratio) and the pass would be lost
+        // (22 of 40 frames aligned in the first version). The pass stays on the object, also with
+        // Automatic, and the replay follows.
+        for (name, start, then) in [("stay-object", SceneChoice::ObjectMoves, SceneChoice::ScannerMoves), ("stay-object-auto", SceneChoice::ObjectMoves, SceneChoice::Automatic)] {
+            let mut spec = RunSpec::new(&orbit_scene(), MockObject::Vase, start, 1, 0);
+            spec.switch_at = Some((24, then));
+            let f = replays_exactly(name, &spec);
+            assert!(f.result.scene_frames == 0 && f.result.object_frames > 30, "{name}: {:?}", f.result);
+            assert!(f.result.aligned >= 36 && f.result.lost == 0, "{name}: {:?}", f.result);
+        }
     }
 }

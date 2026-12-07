@@ -309,6 +309,11 @@ pub async fn scan_worker(
     // option there (the table and the wall do not move).
     let volume = pipeline.selects_volume();
     let can_scene = can_split && !volume;
+    // The basis of the first frame fused. A model made from the cut alone holds no background, so
+    // a whole-frame registration (an inlier ratio of about the object's share of the frame) would
+    // fail against it and the pass would be lost for good: such a pass stays on the object. The
+    // other way round works (the cut is part of a model made from whole frames).
+    let mut model_basis: Option<TrackBasis> = None;
     let mut detector = SceneDetector::new(
         if scan_config.turntable_mode == scancraft_driver::TurntableMode::HandheldFreeform { TrackBasis::Scene } else { TrackBasis::Object },
         config.min_mm,
@@ -361,11 +366,12 @@ pub async fn scan_worker(
         if live_ai.is_enabled() {
             ai.step(frame.frame_index, frame.timestamp_ms, frame.color.as_ref().map(|c| &c.image));
             let automatic = live_ai.scene_choice() == SceneChoice::Automatic;
-            let basis = match live_ai.scene_choice() {
+            let wanted = match live_ai.scene_choice() {
                 SceneChoice::ScannerMoves if can_scene => TrackBasis::Scene,
                 SceneChoice::Automatic if can_scene => detector.basis(),
                 _ => TrackBasis::Object,
             };
+            let basis = if model_basis == Some(TrackBasis::Object) { TrackBasis::Object } else { wanted };
             ai.set_basis(basis);
             ai.set_basis_auto(automatic && can_scene);
             ai.set_tracking_started(history.started());
@@ -374,9 +380,15 @@ pub async fn scan_worker(
             let mask_depth = mask_dev_needed.and_then(|mask_dev| depth_history.iter().rfind(|&&(idx, _)| idx == mask_dev).map(|(_, d)| d));
             match ai.gate(frame.depth.as_ref(), frame.color.as_ref(), frame.frame_index, frame.timestamp_ms, cuts_depth, rel_pose, mask_depth) {
                 Gate::Masked(cut) => {
-                    if automatic && can_scene {
+                    model_basis.get_or_insert(basis);
+                    // The detector watches in every mode, so that Automatic, chosen later, resumes with
+                    // what it has seen; a fixed choice is what it then starts from.
+                    if can_scene {
                         if let Some(whole) = frame.depth.as_ref() {
                             detector.observe(whole, Some(&cut));
+                        }
+                        if !automatic || model_basis == Some(TrackBasis::Object) {
+                            detector.adopt(basis);
                         }
                     }
                     if crate::worker::cut_replaces_depth(basis, volume) {
@@ -396,9 +408,12 @@ pub async fn scan_worker(
                 }
                 Gate::Hold => {
                     hold_for_ai = true;
-                    if automatic && can_scene {
+                    if can_scene {
                         if let Some(whole) = frame.depth.as_ref() {
                             detector.observe(whole, None);
+                        }
+                        if !automatic || model_basis == Some(TrackBasis::Object) {
+                            detector.adopt(basis);
                         }
                     }
                 }
@@ -632,7 +647,12 @@ const POSE_HISTORY_CAP: usize = 64;
 /// object only) or is only what is fused (the frame stays whole: the scene basis, and a turntable
 /// filter, which needs the whole image to find the table). Shared by the worker and the replay.
 pub(crate) fn cut_replaces_depth(basis: TrackBasis, selects_volume: bool) -> bool {
-    basis == TrackBasis::Object && !selects_volume
+    match basis {
+        TrackBasis::Object => !selects_volume,
+        TrackBasis::Scene => false,
+        // A pass recorded before the choice existed: the cut was always what the tracker saw.
+        TrackBasis::Legacy => true,
+    }
 }
 
 /// The poses the tracker found for recent frames, for placing an older live mask on a newer
@@ -834,6 +854,19 @@ pub async fn preview_worker(mut frames: mpsc::Receiver<PreviewFrame>, ui: mpsc::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_cut_replaces_the_depth_by_basis_and_a_version_1_pass_always_tracked_on_the_cut() {
+        // (basis, turntable filter) -> does the tracker see the cut instead of the whole frame?
+        assert!(cut_replaces_depth(TrackBasis::Object, false));
+        assert!(!cut_replaces_depth(TrackBasis::Object, true), "the turntable filter needs the whole frame");
+        assert!(!cut_replaces_depth(TrackBasis::Scene, false));
+        assert!(!cut_replaces_depth(TrackBasis::Scene, true));
+        // What a file of version 1 recorded: the cut, also with a turntable filter, so that its
+        // replay shows the tracker what the live pass showed it.
+        assert!(cut_replaces_depth(TrackBasis::Legacy, false));
+        assert!(cut_replaces_depth(TrackBasis::Legacy, true));
+    }
 
     fn status(state: scancraft_slam::TrackingState, inliers: usize, x: f32) -> scancraft_slam::TrackingStatus {
         scancraft_slam::TrackingStatus {
