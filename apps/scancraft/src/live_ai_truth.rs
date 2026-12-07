@@ -1,0 +1,611 @@
+//! A truth mask source and a headless simulator runner for the live AI mask (tests and
+//! benchmarks only; nothing here is offered in the interface).
+//!
+//! SAM 2.1 needs a GPU and 100+ ms per frame, so measurements of what the mask does to tracking
+//! cannot run many times on the pool. [`TruthBackend`] stands in for it behind the same
+//! [`LiveBackend`] the real model uses: it answers a click with the exact silhouette of the
+//! simulated object under the click (`MockDevice::scan_object_image`), follows it with the exact
+//! silhouette of the following frames, and can grow the edge by `dilate_px` pixels (the loose edge
+//! of a real mask). The answer can come `lag` frames late and the AI is busy until then
+//! (`LiveAiState::set_sim_lag_frames`), so the pose warp, erosion and track-only paths run as they
+//! do with a model that needs that long. [`run`] feeds a simulated scan through the real
+//! `scan_worker` and measures pose error against the simulator's truth, fused points off the
+//! object (each frame's points judged by that frame's own truth pose, so drift is not counted as
+//! leak) and how often each basis was used.
+
+use std::collections::HashMap;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
+
+use glam::{Mat4, Quat, Vec3};
+use scancraft_driver::mock::{MockDevice, MockMotion, MockObject, ObjectImage};
+use scancraft_driver::ScanConfig;
+use scancraft_io::live_mask::{GateDecision, LiveMaskEvent, TrackBasis};
+use scancraft_segment::{FrameMask, FramePrompt, FrameTimings, LostReason, Mask2D, TrackingStatus};
+use tokio::sync::mpsc;
+
+use crate::capture::{CaptureLog, SessionStart};
+use crate::live_ai::{LiveAction, LiveAiState, LiveBackend, LiveBackendMeta, LiveSession, SceneChoice};
+use crate::worker::{new_tracker, scan_worker, WorkerConfig};
+use scancraft_core::{RgbImage, SensorFrame};
+
+/// A simulated scan: its frames, and the exact silhouettes of what they show (made on demand).
+pub struct SimScene {
+    pub name: String,
+    pub config: ScanConfig,
+    pub motion: MockMotion,
+    pub frames: Vec<SensorFrame>,
+    images: Mutex<HashMap<u64, Arc<ObjectImage>>>,
+}
+
+impl SimScene {
+    /// `frames` simulator frames (from 1) of `config` under `motion`, with the colour camera on.
+    pub fn new(name: &str, mut config: ScanConfig, motion: MockMotion, frames: u64) -> Arc<Self> {
+        config.color_texture = true;
+        let frames = (1..=frames).map(|i| MockDevice::scan_frame(&config, &motion, i)).collect();
+        Arc::new(Self { name: name.to_string(), config, motion, frames, images: Mutex::new(HashMap::new()) })
+    }
+
+    pub fn image(&self, frame_index: u64) -> Arc<ObjectImage> {
+        let mut images = self.images.lock().unwrap();
+        images.entry(frame_index).or_insert_with(|| Arc::new(MockDevice::scan_object_image(&self.config, &self.motion, frame_index))).clone()
+    }
+
+    /// A click on `object` in frame `frame_index`: the object pixel nearest the middle of its
+    /// silhouette, as fractions of the image (what `LiveAction::Include` takes).
+    pub fn click_on(&self, object: MockObject, frame_index: u64) -> Option<(f32, f32)> {
+        let img = self.image(frame_index);
+        let (w, h) = (img.width as usize, img.height as usize);
+        let m = img.mask_of(object, 0);
+        let (mut sx, mut sy, mut n) = (0.0f64, 0.0f64, 0u64);
+        for y in 0..h {
+            for x in 0..w {
+                if m[y * w + x] > 0 {
+                    sx += x as f64;
+                    sy += y as f64;
+                    n += 1;
+                }
+            }
+        }
+        if n == 0 {
+            return None;
+        }
+        let (cx, cy) = (sx / n as f64, sy / n as f64);
+        let (mut best, mut at) = (f64::INFINITY, (0usize, 0usize));
+        for y in 0..h {
+            for x in 0..w {
+                if m[y * w + x] > 0 {
+                    let d = (x as f64 - cx).powi(2) + (y as f64 - cy).powi(2);
+                    if d < best {
+                        best = d;
+                        at = (x, y);
+                    }
+                }
+            }
+        }
+        Some((at.0 as f32 / (w - 1) as f32, at.1 as f32 / (h - 1) as f32))
+    }
+}
+
+struct TruthState {
+    object: Option<MockObject>,
+    frame: u64,
+}
+
+/// Frames (inclusive, device indices) in which the truth backend reports the object lost.
+type LostWindow = Option<(u64, u64)>;
+
+/// Stands in for SAM 2.1: the exact silhouette of the clicked simulated object, `dilate_px` wider.
+pub struct TruthBackend {
+    scene: Arc<SimScene>,
+    dilate_px: u32,
+    lost: LostWindow,
+    state: Mutex<TruthState>,
+}
+
+impl TruthBackend {
+    pub fn new(scene: Arc<SimScene>, dilate_px: u32) -> Arc<Self> {
+        Self::with_lost_window(scene, dilate_px, None)
+    }
+
+    /// A backend that reports the object lost (IoU below the limit) for the frames of `lost`.
+    pub fn with_lost_window(scene: Arc<SimScene>, dilate_px: u32, lost: LostWindow) -> Arc<Self> {
+        Arc::new(Self { scene, dilate_px, lost, state: Mutex::new(TruthState { object: None, frame: 1 }) })
+    }
+}
+
+fn frame_mask(mask: Mask2D, lost: bool, idx: u64) -> FrameMask {
+    FrameMask {
+        frame_index: idx,
+        mask,
+        iou_score: if lost { 0.2 } else { 0.95 },
+        stability_score: 0.9,
+        object_score_logit: 1.0,
+        status: if lost { TrackingStatus::Lost { reason: LostReason::NoObjectScore } } else { TrackingStatus::Tracked },
+        timings: FrameTimings::default(),
+    }
+}
+
+impl LiveBackend for TruthBackend {
+    fn with_session(&self, op: &mut dyn FnMut(&mut dyn LiveSession, &LiveBackendMeta)) -> Result<(), String> {
+        struct S<'a>(&'a TruthBackend);
+        impl S<'_> {
+            fn mask(&self, idx: u64) -> FrameMask {
+                let st = self.0.state.lock().unwrap();
+                let img = self.0.scene.image(st.frame);
+                let lost = self.0.lost.is_some_and(|(a, b)| (a..=b).contains(&st.frame));
+                match st.object {
+                    Some(o) if lost => frame_mask(Mask2D { width: img.width, height: img.height, data: img.mask_of(o, self.0.dilate_px) }, true, idx),
+                    Some(o) => frame_mask(Mask2D { width: img.width, height: img.height, data: img.mask_of(o, self.0.dilate_px) }, false, idx),
+                    None => frame_mask(Mask2D { width: img.width, height: img.height, data: vec![0; (img.width * img.height) as usize] }, true, idx),
+                }
+            }
+        }
+        impl LiveSession for S<'_> {
+            fn note_device_frame(&mut self, device_index: u64) {
+                self.0.state.lock().unwrap().frame = device_index;
+            }
+            fn reset(&mut self) {
+                self.0.state.lock().unwrap().object = None;
+            }
+            fn add_prompt(&mut self, idx: u64, rgb: &RgbImage, prompt: &FramePrompt) -> Result<FrameMask, String> {
+                {
+                    let mut st = self.0.state.lock().unwrap();
+                    let img = self.0.scene.image(st.frame);
+                    let _ = rgb;
+                    // The object under the first positive point (or the middle of a box).
+                    let at = prompt
+                        .points
+                        .iter()
+                        .find(|p| p.positive)
+                        .map(|p| (p.x, p.y))
+                        .or_else(|| prompt.boxes.first().map(|b| ((b.x0 + b.x1) / 2.0, (b.y0 + b.y1) / 2.0)));
+                    if let Some((x, y)) = at {
+                        st.object = img.at(x.round().max(0.0) as u32, y.round().max(0.0) as u32);
+                    }
+                }
+                Ok(self.mask(idx))
+            }
+            fn propagate(&mut self, idx: u64, _rgb: &RgbImage) -> Result<FrameMask, String> {
+                Ok(self.mask(idx))
+            }
+        }
+        let meta = LiveBackendMeta { variant: "truth".into(), provider: "Truth".into(), summary: "truth".into(), load_ms: None };
+        op(&mut S(self), &meta);
+        Ok(())
+    }
+}
+
+// ----------------------------------------------------------------------------- measuring
+
+/// What one simulated scan measured.
+#[derive(Clone, Debug, Default)]
+pub struct RunResult {
+    pub frames: usize,
+    /// Frames held back from fusion (no mask yet, lost, waiting) and frames that only steered.
+    pub held: usize,
+    pub tracking_only: usize,
+    /// Frames the tracker aligned (state Tracking or Slow) and frames it lost.
+    pub aligned: usize,
+    pub lost: usize,
+    /// Pose of the sensor against the simulator's truth, in the frame of the first aligned frame:
+    /// translation mm and rotation deg, mean and worst over the aligned frames.
+    pub pose_mean_mm: f32,
+    pub pose_max_mm: f32,
+    pub rot_max_deg: f32,
+    /// Points the keyframes fused, and how many of them lie off the target object (judged with
+    /// each frame's own truth pose, 3 mm tolerance); and the part of those on other objects.
+    pub fused: usize,
+    pub off_object: usize,
+    pub on_other_objects: usize,
+    /// Frames each basis tracked on (frames that fused or steered with a mask).
+    pub scene_frames: usize,
+    pub object_frames: usize,
+    /// Fused points the tracker's model holds at the end.
+    pub model_points: usize,
+}
+
+impl RunResult {
+    pub fn off_pct(&self) -> f32 {
+        if self.fused == 0 {
+            0.0
+        } else {
+            self.off_object as f32 * 100.0 / self.fused as f32
+        }
+    }
+
+    pub fn held_pct(&self) -> f32 {
+        if self.frames == 0 {
+            0.0
+        } else {
+            self.held as f32 * 100.0 / self.frames as f32
+        }
+    }
+}
+
+pub struct RunSpec {
+    pub scene: Arc<SimScene>,
+    pub object: MockObject,
+    pub choice: SceneChoice,
+    /// Frames the (simulated) AI needs for an answer, and the mask edge error, px.
+    pub lag: u64,
+    pub dilate_px: u32,
+    /// The frame the click is made on (from 1).
+    pub click_frame: u64,
+    /// Frames in which the AI reports the object lost.
+    pub lost_frames: LostWindow,
+    /// The user changes the "Scene" choice before this frame.
+    pub switch_at: Option<(u64, SceneChoice)>,
+}
+
+impl RunSpec {
+    pub fn new(scene: &Arc<SimScene>, object: MockObject, choice: SceneChoice, lag: u64, dilate_px: u32) -> Self {
+        Self { scene: Arc::clone(scene), object, choice, lag, dilate_px, click_frame: 1, lost_frames: None, switch_at: None }
+    }
+}
+
+fn on_target(object: MockObject, p: Vec3, tol: f32) -> bool {
+    use crate::live_ai_bench::{is_block, is_canister, is_vase};
+    match object {
+        MockObject::Vase => is_vase(p, tol),
+        MockObject::Canister => is_canister(p, tol),
+        MockObject::Block => is_block(p, tol),
+        _ => false,
+    }
+}
+
+fn pose_mat(rotation: [f32; 4], translation: [f32; 3]) -> Mat4 {
+    Mat4::from_rotation_translation(Quat::from_array(rotation).normalize(), Vec3::from(translation))
+}
+
+/// A finished simulated scan: what was measured, the capture record (with the recorded live
+/// masks) and the tracker.
+pub struct Finished {
+    pub result: RunResult,
+    pub capture: crate::capture::SharedCapture,
+    pub tracker: crate::model::SharedTracker,
+}
+
+/// Feeds the scene through the real scan worker with the truth mask and measures the result.
+pub fn run(spec: &RunSpec) -> RunResult {
+    run_full(spec).result
+}
+
+pub fn run_full(spec: &RunSpec) -> Finished {
+    let scene = &spec.scene;
+    let backend = TruthBackend::with_lost_window(Arc::clone(scene), spec.dilate_px, spec.lost_frames);
+    let state = Arc::new(LiveAiState::with_backend(backend));
+    state.set_lockstep(true);
+    state.set_sim_lag_frames(spec.lag);
+    state.set_scene_choice(spec.choice);
+    state.set_enabled(true);
+    let (nx, ny) = scene.click_on(spec.object, spec.click_frame).expect("the object is in view on the click frame");
+
+    let worker_cfg = WorkerConfig { point_pitch_mm: 0.8, min_mm: 150.0, max_mm: 600.0, imu_to_sensor: None };
+    let tracker = new_tracker(&worker_cfg);
+    let capture = CaptureLog::shared();
+    capture.lock().unwrap().begin(SessionStart {
+        scan_config: &scene.config,
+        device: None,
+        capabilities: None,
+        settings: serde_json::json!({ "live_ai_segment": true, "min_mm": worker_cfg.min_mm, "max_mm": worker_cfg.max_mm }),
+        tracker: serde_json::json!({}),
+        info: None,
+        target: None,
+        pass_dir: None,
+        continued: false,
+        seeded: false,
+        live_ai: true,
+        not_recorded: Some("simulation".into()),
+    });
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (frame_tx, frame_rx) = mpsc::channel(4);
+    let (ui_tx, mut ui_rx) = mpsc::channel(64);
+    let handle = rt.spawn(scan_worker(
+        frame_rx,
+        ui_tx,
+        worker_cfg,
+        scene.config.clone(),
+        Arc::clone(&tracker),
+        Arc::new(AtomicBool::new(false)),
+        Arc::clone(&state),
+        Some((Arc::clone(&capture), 0)),
+    ));
+    rt.block_on(async {
+        for frame in &scene.frames {
+            if frame.frame_index == spec.click_frame {
+                state.act(LiveAction::Include { nx, ny });
+            }
+            if let Some((at, choice)) = spec.switch_at {
+                if frame.frame_index == at {
+                    state.set_scene_choice(choice);
+                }
+            }
+            frame_tx.send(frame.clone()).await.unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(120), ui_rx.recv()).await.expect("the worker answers").expect("the worker lives");
+        }
+        drop(frame_tx);
+        let _ = handle.await;
+    });
+
+    let mut out = RunResult { frames: scene.frames.len(), ..Default::default() };
+    let log = capture.lock().unwrap();
+    out.held = log.record.captures[0].frames.ai_held as usize;
+    let gates: Vec<(u64, GateDecision, TrackBasis)> = log
+        .live_masks
+        .iter()
+        .filter_map(|e| match e {
+            LiveMaskEvent::Gate { frame_index, decision, basis, .. } => Some((*frame_index, *decision, *basis)),
+            _ => None,
+        })
+        .collect();
+    out.tracking_only = gates.iter().filter(|g| g.1 == GateDecision::TrackOnly).count();
+    for (_, decision, basis) in &gates {
+        if *decision != GateDecision::Hold {
+            match basis {
+                TrackBasis::Scene => out.scene_frames += 1,
+                TrackBasis::Object => out.object_frames += 1,
+            }
+        }
+    }
+    let truth = |f: u64| MockDevice::scan_truth(&scene.config, &scene.motion, f).to_mat4();
+    // The tracker's world is the first aligned frame's sensor frame: `g` takes it to the truth frame.
+    let mut g: Option<Mat4> = None;
+    let (mut sum, mut n) = (0.0f64, 0usize);
+    let mut kf_frame: HashMap<u64, u64> = HashMap::new();
+    for r in &log.rows {
+        match r.state.as_str() {
+            "tracking" | "slow" => {
+                out.aligned += 1;
+                let p = pose_mat(r.rotation, r.translation);
+                let g = *g.get_or_insert_with(|| truth(r.frame) * p.inverse());
+                let (est, tru) = (g * p, truth(r.frame));
+                let dt = (est.w_axis.truncate() - tru.w_axis.truncate()).length();
+                let dr = Quat::from_mat4(&est).normalize().angle_between(Quat::from_mat4(&tru).normalize()).to_degrees();
+                sum += dt as f64;
+                n += 1;
+                out.pose_max_mm = out.pose_max_mm.max(dt);
+                out.rot_max_deg = out.rot_max_deg.max(dr);
+            }
+            "lost" => out.lost += 1,
+            _ => {}
+        }
+        if let Some(id) = r.keyframe {
+            kf_frame.insert(id, r.frame);
+        }
+    }
+    out.pose_mean_mm = if n > 0 { (sum / n as f64) as f32 } else { 0.0 };
+    drop(log);
+    let tracked = Arc::clone(&tracker);
+    let tracker = tracker.lock().unwrap();
+    for kf in tracker.keyframes() {
+        let Some(&f) = kf_frame.get(&kf.id) else { continue };
+        let t = truth(f);
+        for (s, _) in kf.sensor_points() {
+            let p = t.transform_point3(s);
+            out.fused += 1;
+            if !on_target(spec.object, p, 3.0) {
+                out.off_object += 1;
+                if crate::live_ai_bench::is_vase(p, 3.0) || crate::live_ai_bench::is_canister(p, 3.0) || crate::live_ai_bench::is_block(p, 3.0) {
+                    out.on_other_objects += 1;
+                }
+            }
+        }
+    }
+    out.model_points = tracker.fused_points().len();
+    drop(tracker);
+    Finished { result: out, capture, tracker: tracked }
+}
+
+/// Writes the finished scan as pass `id` of the project folder `dir`, with its raw recording, so
+/// that `replay::replay_pass` can replay it (what the app writes for a recorded simulator pass).
+pub fn save_pass(scene: &SimScene, finished: &Finished, dir: &std::path::Path, id: u32) {
+    let pass = dir.join(scancraft_io::project::pass_dir(id));
+    std::fs::create_dir_all(&pass).unwrap();
+    let main: Vec<u8> = scene.frames.iter().flat_map(scancraft_driver::mock::encode_main_record).collect();
+    let rgb: Vec<u8> = scene.frames.iter().filter_map(|f| f.color.as_ref()).flat_map(scancraft_driver::mock::encode_rgb_record).collect();
+    std::fs::write(pass.join("raw.bin"), &main).unwrap();
+    std::fs::write(pass.join("raw_rgb.bin"), &rgb).unwrap();
+    let mut log = finished.capture.lock().unwrap();
+    log.record.raw_main = Some("raw.bin".into());
+    log.record.raw_rgb = Some("raw_rgb.bin".into());
+    let seg = &mut log.record.captures[0];
+    seg.recorded = Some(true);
+    seg.rgb_recorded = Some(true);
+    seg.stream = serde_json::json!({ "format": scancraft_driver::mock::MOCK_STREAM_FORMAT });
+    let calibration = serde_json::to_vec_pretty(&MockDevice::calibration()).unwrap();
+    log.record.calibration.push(scancraft_driver::mock::MOCK_CALIBRATION_FILE.to_string());
+    log.calibration.push((scancraft_driver::mock::MOCK_CALIBRATION_FILE.to_string(), calibration));
+    crate::capture::write(dir, id, &mut log).unwrap();
+}
+
+/// A markdown table row for `r`.
+pub fn row(label: &str, r: &RunResult) -> String {
+    format!(
+        "| {label} | {}/{} | {} | {:.2} / {:.2} | {:.2} | {} ({:.2}%, other objects {}) | {}/{} |",
+        r.aligned,
+        r.frames,
+        format_args!("{} ({:.0}%)", r.held, r.held_pct()),
+        r.pose_mean_mm,
+        r.pose_max_mm,
+        r.rot_max_deg,
+        r.off_object,
+        r.off_pct(),
+        r.on_other_objects,
+        r.scene_frames,
+        r.object_frames,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use scancraft_driver::types::TurntableMode;
+
+    /// The scenes of `docs/reports/2026-12-06-ai-live-mask.md` §3.2.
+    pub(super) fn scenes() -> Vec<(Arc<SimScene>, Vec<MockObject>)> {
+        let hand = ScanConfig { turntable_mode: TurntableMode::HandheldFreeform, ..ScanConfig::default() };
+        let turn = ScanConfig { turntable_mode: TurntableMode::TurntableContinuous, ..ScanConfig::default() };
+        let all = vec![MockObject::Vase, MockObject::Canister, MockObject::Block];
+        let still = MockMotion { orbit_step_rad: 0.0, period_ms: 66, ..Default::default() };
+        let orbit15 = MockMotion { orbit_step_rad: 0.012, period_ms: 66, ..Default::default() };
+        let pop4 = MockMotion { orbit_step_rad: 0.025, period_ms: 154, ..Default::default() };
+        let turn15 = MockMotion { turntable_step_rad: 1.2f32.to_radians(), period_ms: 66, ..Default::default() };
+        vec![
+            (SimScene::new("handheld still", hand.clone(), still, 45), vec![MockObject::Vase]),
+            (SimScene::new("handheld orbit 15 fps", hand.clone(), orbit15, 60), all.clone()),
+            (SimScene::new("handheld orbit 6.5 fps (POP 4)", hand, pop4, 40), vec![MockObject::Canister, MockObject::Block]),
+            (SimScene::new("turntable 15 fps", turn, turn15, 45), all),
+        ]
+    }
+
+    #[test]
+    fn the_truth_backend_answers_with_the_exact_silhouette_and_the_lag_delays_it() {
+        let scene = SimScene::new(
+            "orbit",
+            ScanConfig { turntable_mode: TurntableMode::HandheldFreeform, ..ScanConfig::default() },
+            MockMotion { orbit_step_rad: 0.02, ..Default::default() },
+            8,
+        );
+        let backend = TruthBackend::new(Arc::clone(&scene), 0);
+        let state = Arc::new(LiveAiState::with_backend(backend));
+        state.set_lockstep(true);
+        state.set_sim_lag_frames(2);
+        state.set_enabled(true);
+        let (nx, ny) = scene.click_on(MockObject::Vase, 1).unwrap();
+        state.act(LiveAction::Include { nx, ny });
+        let mut runner = crate::live_ai::LiveAiRunner::new(Arc::clone(&state));
+        let mut seen = Vec::new();
+        for f in &scene.frames {
+            runner.step(f.frame_index, f.timestamp_ms, f.color.as_ref().map(|c| &c.image));
+            seen.push(runner.latest().map(|m| m.device_index));
+        }
+        // The click on frame 1 is answered when frame 3 arrives (2 frames late); the AI is busy
+        // until then and takes the frame it is free for (3), which comes back at 5, and so on.
+        assert_eq!(seen, vec![None, None, Some(1), Some(1), Some(3), Some(3), Some(5), Some(5)]);
+        // The mask is the silhouette of the vase in the frame it was made for.
+        let m = runner.latest().unwrap();
+        let truth = scene.image(m.device_index).mask_of(MockObject::Vase, 0);
+        assert_eq!(m.mask.data, truth);
+        assert_eq!(m.seq, 2, "the third mask taken");
+    }
+
+    /// The matrix of `docs/reports/2026-12-07-ai-mask-tracking.md`: every scene, object, tracking
+    /// basis, answer lag and edge error. `cargo test --release -p scancraft live_ai_truth -- --ignored --nocapture tracking_matrix`;
+    /// `MATRIX_SCENES=n,m` picks scenes by number, `MATRIX_LAGS=0,2,5`, `MATRIX_DILATE=0,3`.
+    #[test]
+    #[ignore = "a measurement, about ten minutes in release"]
+    fn tracking_matrix() {
+        let list = |name: &str, default: &[u64]| -> Vec<u64> {
+            std::env::var(name).ok().map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect()).unwrap_or_else(|| default.to_vec())
+        };
+        let (lags, dilates) = (list("MATRIX_LAGS", &[0, 2, 5]), list("MATRIX_DILATE", &[0, 3]));
+        let pick = list("MATRIX_SCENES", &[0, 1, 2, 3]);
+        for (i, (scene, objects)) in scenes().into_iter().enumerate() {
+            if !pick.contains(&(i as u64)) {
+                continue;
+            }
+            for object in objects {
+                println!("\n### {} · {:?}\n", scene.name, object);
+                println!("| run | aligned | held | pose err mean / max mm | rot max deg | off-object fused points | frames scene/object |");
+                println!("|---|---|---|---|---|---|---|");
+                for choice in [SceneChoice::ObjectMoves, SceneChoice::ScannerMoves, SceneChoice::Automatic] {
+                    for &lag in &lags {
+                        for &dilate in &dilates {
+                            let r = run(&RunSpec::new(&scene, object, choice, lag, dilate as u32));
+                            println!("{}", row(&format!("{} · lag {lag} · dilate {dilate} px", choice.label()), &r));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn temp(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("scancraft-truth-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    /// Runs `spec`, saves it as a pass and replays it: every live pose comes back.
+    fn replays_exactly(name: &str, spec: &RunSpec) -> Finished {
+        let finished = run_full(spec);
+        let dir = temp(name);
+        save_pass(&spec.scene, &finished, &dir, 1);
+        let r = crate::replay::replay_pass(&dir, 1, crate::replay::ReplayFrames::Logged).unwrap();
+        assert!(r.ai_masked_sessions.is_empty(), "{name}: the masks were not recorded");
+        let c = r.comparison.expect("a comparison");
+        let rows = finished.capture.lock().unwrap().rows.len();
+        assert_eq!((r.rows.len(), r.missing), (rows, 0), "{name}");
+        assert!(rows > 15, "{name}: only {rows} frames were processed");
+        assert!(c.max_translation_mm < 0.05 && c.max_rotation_deg < 0.01 && c.state_differs == 0, "{name}: {c:?}");
+        // The fused points are the same too.
+        r.tracker.flush();
+        let live = finished.tracker.lock().unwrap();
+        live.flush();
+        assert_eq!(r.tracker.fused_points().len(), live.fused_points().len(), "{name}");
+        drop(live);
+        let _ = std::fs::remove_dir_all(&dir);
+        finished
+    }
+
+    fn orbit_scene() -> Arc<SimScene> {
+        let config = ScanConfig { turntable_mode: TurntableMode::HandheldFreeform, ..ScanConfig::default() };
+        SimScene::new("orbit", config, MockMotion { orbit_step_rad: 0.012, period_ms: 66, ..Default::default() }, 40)
+    }
+
+    #[test]
+    fn a_pass_tracked_on_the_scene_replays_exactly_with_a_fresh_and_with_a_late_mask() {
+        let scene = orbit_scene();
+        let fresh = replays_exactly("scene-fresh", &RunSpec::new(&scene, MockObject::Vase, SceneChoice::ScannerMoves, 0, 0));
+        assert!(fresh.result.scene_frames > 15 && fresh.result.object_frames == 0, "{:?}", fresh.result);
+        // A mask 3 frames old with a loose edge: the pose warp, the erosion and the occlusion
+        // check all run in the live pass and again in the replay.
+        let late = replays_exactly("scene-late", &RunSpec::new(&scene, MockObject::Canister, SceneChoice::ScannerMoves, 3, 2));
+        assert!(late.result.scene_frames > 10, "{:?}", late.result);
+        let events = late.capture.lock().unwrap().live_masks.clone();
+        assert!(events.iter().any(|e| matches!(e, LiveMaskEvent::Gate { erode_px, .. } if *erode_px > 0)), "the late masks were trimmed");
+    }
+
+    #[test]
+    fn a_pass_tracked_on_the_object_replays_exactly_also_through_a_lost_mask() {
+        let scene = orbit_scene();
+        let mut spec = RunSpec::new(&scene, MockObject::Block, SceneChoice::ObjectMoves, 2, 1);
+        // The object is lost for a while: those frames only steer the tracker (track-only).
+        spec.lost_frames = Some((14, 22));
+        let f = replays_exactly("object-lost", &spec);
+        assert!(f.result.tracking_only >= 4, "{:?}", f.result);
+        assert!(f.result.object_frames > 10 && f.result.scene_frames == 0, "{:?}", f.result);
+        // Same through the whole scene: a track-only frame follows the whole depth.
+        spec.choice = SceneChoice::ScannerMoves;
+        let f = replays_exactly("scene-lost", &spec);
+        assert!(f.result.tracking_only >= 4, "{:?}", f.result);
+    }
+
+    #[test]
+    fn a_pass_that_switches_its_basis_replays_exactly_and_records_what_each_frame_used() {
+        let config = ScanConfig { turntable_mode: TurntableMode::TurntableContinuous, ..ScanConfig::default() };
+        let scene = SimScene::new("turn", config, MockMotion { turntable_step_rad: 1.2f32.to_radians(), period_ms: 66, ..Default::default() }, 45);
+        // Automatic on a turntable pass starts on the object and stays there.
+        let f = replays_exactly("auto-turntable", &RunSpec::new(&scene, MockObject::Vase, SceneChoice::Automatic, 1, 0));
+        assert!(f.result.object_frames > 20, "{:?}", f.result);
+        // The user changes the choice in the middle of the pass: the recorded decision of each
+        // frame is what the replay follows.
+        let mut spec = RunSpec::new(&scene, MockObject::Vase, SceneChoice::ScannerMoves, 1, 0);
+        spec.switch_at = Some((24, SceneChoice::ObjectMoves));
+        let f = replays_exactly("switch", &spec);
+        let bases: Vec<TrackBasis> = f
+            .capture
+            .lock()
+            .unwrap()
+            .live_masks
+            .iter()
+            .filter_map(|e| match e {
+                LiveMaskEvent::Gate { decision, basis, .. } if *decision != GateDecision::Hold => Some(*basis),
+                _ => None,
+            })
+            .collect();
+        let at = bases.iter().position(|b| *b == TrackBasis::Object).expect("the switch is recorded");
+        assert!(at > 5 && bases[..at].iter().all(|b| *b == TrackBasis::Scene) && bases[at..].iter().all(|b| *b == TrackBasis::Object), "{bases:?}");
+    }
+}

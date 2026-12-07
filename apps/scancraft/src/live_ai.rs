@@ -12,7 +12,7 @@
 //! (tests), where each frame is segmented before it is processed.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 use eframe::egui::{Color32, ColorImage};
 use scancraft_core::{ColorFrame, DepthMap, RgbImage};
 use scancraft_io::capture::{LiveAiHeldReasons, LiveAiSummary};
+pub use scancraft_io::live_mask::TrackBasis;
 use scancraft_segment::{FrameMask, FramePrompt, FrameTimings, Mask2D, PostprocessConfig, Sam2VideoSegmenter};
 
 use crate::ai_pack::{LiveEngineMeta, SharedAiEngine};
@@ -55,8 +56,63 @@ impl LiveAction {
     }
 }
 
+/// What the tracker registers while the live mask is on ("Scene" in the AI Mask section).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum SceneChoice {
+    /// The scanner moves in a static scene (the usual handheld scan): the tracker aligns the
+    /// whole depth image, so the desk and wall pin the pose down, and only the object is fused.
+    ScannerMoves,
+    /// The object moves in front of a static background (a turntable, an object turned by hand):
+    /// the tracker aligns the depth cut to the object, so the static background cannot hold the
+    /// pose still.
+    ObjectMoves,
+    /// Starts as the scan settings say (a turntable mode means the object moves) and switches
+    /// when the object and the rest of the frame disagree about the motion.
+    #[default]
+    Automatic,
+}
+
+impl SceneChoice {
+    pub const ALL: [SceneChoice; 3] = [Self::ScannerMoves, Self::ObjectMoves, Self::Automatic];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ScannerMoves => "Scanner moves",
+            Self::ObjectMoves => "Object moves (turntable)",
+            Self::Automatic => "Automatic",
+        }
+    }
+
+    fn to_u8(self) -> u8 {
+        match self {
+            Self::Automatic => 0,
+            Self::ScannerMoves => 1,
+            Self::ObjectMoves => 2,
+        }
+    }
+
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::ScannerMoves,
+            2 => Self::ObjectMoves,
+            _ => Self::Automatic,
+        }
+    }
+}
+
+/// What a frame is tracked on, in words.
+pub fn basis_label(basis: TrackBasis) -> &'static str {
+    match basis {
+        TrackBasis::Scene => "whole scene",
+        TrackBasis::Object => "object only",
+    }
+}
+
 /// One SAM 2.1 video session (what the live path needs from the segmenter).
 pub trait LiveSession {
+    /// Tells the session which device frame the next prompt or follow-up is for (a truth source
+    /// for the simulator needs it; SAM 2.1 does not).
+    fn note_device_frame(&mut self, _device_index: u64) {}
     /// Forgets the object and the memory of earlier frames.
     fn reset(&mut self);
     /// Segments `rgb` from a prompt (a first lock or a correction).
@@ -171,6 +227,10 @@ pub struct LiveHud {
     pub mask_age_frames: Option<u64>,
     pub sam_ms: Option<f32>,
     pub erode_px: usize,
+    /// What the tracker saw of the newest processed frame (`None` before one was).
+    pub basis: Option<TrackBasis>,
+    /// The basis was chosen by the automatic setting (not by the user).
+    pub basis_auto: bool,
 }
 
 impl Default for LiveHud {
@@ -185,6 +245,8 @@ impl Default for LiveHud {
             mask_age_frames: None,
             sam_ms: None,
             erode_px: 0,
+            basis: None,
+            basis_auto: false,
         }
     }
 }
@@ -240,6 +302,22 @@ pub struct LiveAiState {
     lockstep: AtomicBool,
     /// First frame index the next stream may use (the segmenter wants rising indices).
     index_floor: AtomicU64,
+    /// The user's "Scene" choice ([`SceneChoice`]).
+    choice: AtomicU8,
+    /// The prompts that made the current lock (a click or box, then corrections), as the preview
+    /// or capture that dispatched them recorded them. A capture that continues the lock writes
+    /// them as its own first events, so the post-scan tool can seed from them.
+    lock_prompts: Mutex<Vec<LockPrompt>>,
+    /// Tests: the AI answers this many frames late (see [`LiveAiRunner`]).
+    #[cfg(test)]
+    sim_lag_frames: AtomicU64,
+}
+
+/// One prompt of the lock, as it was recorded.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct LockPrompt {
+    kind: scancraft_io::live_mask::PromptKind,
+    coords: [f32; 4],
 }
 
 impl LiveAiState {
@@ -257,7 +335,27 @@ impl LiveAiState {
             hud: Mutex::new(LiveHud::default()),
             lockstep: AtomicBool::new(false),
             index_floor: AtomicU64::new(0),
+            choice: AtomicU8::new(SceneChoice::Automatic.to_u8()),
+            lock_prompts: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            sim_lag_frames: AtomicU64::new(0),
         }
+    }
+
+    /// What the user chose to track on.
+    pub fn scene_choice(&self) -> SceneChoice {
+        SceneChoice::from_u8(self.choice.load(Ordering::Relaxed))
+    }
+
+    pub fn set_scene_choice(&self, choice: SceneChoice) {
+        self.choice.store(choice.to_u8(), Ordering::SeqCst);
+    }
+
+    /// Tests and benchmarks: the AI answers each frame this many frames late and is busy until
+    /// then (lockstep only), as a real model that needs that long would be.
+    #[cfg(test)]
+    pub fn set_sim_lag_frames(&self, frames: u64) {
+        self.sim_lag_frames.store(frames, Ordering::SeqCst);
     }
 
     pub fn is_enabled(&self) -> bool {
@@ -305,6 +403,7 @@ impl LiveAiState {
         let mut p = lock(&self.pending);
         p.actions.clear();
         p.reset = true;
+        lock(&self.lock_prompts).clear();
     }
 
     /// The newest report of the worker.
@@ -348,6 +447,8 @@ struct Job {
 
 /// A segmentation result for one frame.
 pub struct LiveMaskOutput {
+    /// Counts the masks the runner took, in order (the mask a recorded gate names).
+    pub seq: u64,
     pub device_index: u64,
     pub timestamp_ms: u64,
     pub mask: Arc<Mask2D>,
@@ -408,6 +509,7 @@ fn run_job(seg: &mut dyn LiveSession, meta: &LiveBackendMeta, job: &Job, memo: &
             _ => {}
         }
     }
+    seg.note_device_frame(job.device_index);
     let result = if fresh {
         // A new object: forget the old one and the old memory.
         seg.reset();
@@ -454,6 +556,7 @@ fn run_job(seg: &mut dyn LiveSession, meta: &LiveBackendMeta, job: &Job, memo: &
                 !fm.status.is_lost()
             );
             Reply::Mask(LiveMaskOutput {
+                seq: 0,
                 device_index: job.device_index,
                 timestamp_ms: job.timestamp_ms,
                 tracking: !fm.status.is_lost(),
@@ -590,7 +693,20 @@ pub struct LiveAiRunner {
     recent_rgb: VecDeque<(u64, u64, RgbImage)>,
     eroded_cache: Option<(u64, usize, Arc<Mask2D>)>,
     pending_events: Vec<scancraft_io::live_mask::LiveMaskEvent>,
-    recorded_mask_keys: std::collections::HashSet<(u64, u64)>,
+    /// Numbers the masks taken ([`LiveMaskOutput::seq`]).
+    next_mask_seq: u64,
+    /// The newest mask a recorded event holds (masks are recorded once, when first used).
+    last_recorded_seq: Option<u64>,
+    /// Tests: answers held back until their frame is due (`LiveAiState::set_sim_lag_frames`).
+    delayed: VecDeque<(u64, u64, Reply)>,
+    /// What the tracker sees of the frame being gated (set by the worker before [`Self::gate`]).
+    basis: TrackBasis,
+    /// The tracker has followed this pass before (its pose history may have been dropped since).
+    tracking_started: bool,
+    /// The basis of the frame being gated was chosen by the automatic setting.
+    basis_auto: bool,
+    /// A lock made before this runner started (the preview's) was written as the first events.
+    lock_inherited: bool,
 }
 
 impl LiveAiRunner {
@@ -635,8 +751,30 @@ impl LiveAiRunner {
             recent_rgb: VecDeque::with_capacity(8),
             eroded_cache: None,
             pending_events: Vec::new(),
-            recorded_mask_keys: std::collections::HashSet::new(),
+            next_mask_seq: 0,
+            last_recorded_seq: None,
+            delayed: VecDeque::new(),
+            basis: TrackBasis::Object,
+            tracking_started: false,
+            basis_auto: false,
+            lock_inherited: false,
         }
+    }
+
+    /// What the tracker will register of the frames gated from now on.
+    pub fn set_basis(&mut self, basis: TrackBasis) {
+        self.basis = basis;
+    }
+
+    /// Whether the basis set for the next frame was chosen by the automatic setting (the HUD says so).
+    pub fn set_basis_auto(&mut self, auto: bool) {
+        self.basis_auto = auto;
+    }
+
+    /// Whether the tracker already followed this pass (a pose history that was dropped after a
+    /// loss still counts): a stale mask that cannot be warped then holds fusion back.
+    pub fn set_tracking_started(&mut self, started: bool) {
+        self.tracking_started = started;
     }
 
     fn map_index(&mut self, device_index: u64) -> u64 {
@@ -675,8 +813,10 @@ impl LiveAiRunner {
             return;
         }
         match reply {
-            Reply::Mask(out) => {
+            Reply::Mask(mut out) => {
                 self.pending_prompt = false;
+                out.seq = self.next_mask_seq;
+                self.next_mask_seq += 1;
                 self.latest = Some(Ok(out));
             }
             Reply::Failed(e) => {
@@ -695,11 +835,18 @@ impl LiveAiRunner {
             self.pending_prompt = false;
             self.recent_rgb.clear();
             self.eroded_cache = None;
+            self.delayed.clear();
             return;
         }
         let lockstep = self.state.lockstep.load(Ordering::SeqCst);
         while let Ok((epoch, reply)) = self.replies.try_recv() {
             self.take_reply(epoch, reply);
+        }
+        // Tests: an answer that is not due yet stays with the helper.
+        while self.delayed.front().is_some_and(|(due, _, _)| *due <= device_index) {
+            if let Some((_, epoch, reply)) = self.delayed.pop_front() {
+                self.take_reply(epoch, reply);
+            }
         }
         let (actions, reset) = {
             let mut p = lock(&self.state.pending);
@@ -726,6 +873,33 @@ impl LiveAiRunner {
             }
             return;
         };
+        #[cfg(test)]
+        if self.state.sim_lag_frames.load(Ordering::SeqCst) > 0 && !self.delayed.is_empty() {
+            // The simulated AI is still busy with an earlier frame: what was asked waits for it,
+            // as it does with a real one (`frames_skipped_busy`).
+            self.stats.frames_skipped_busy += 1;
+            if !actions.is_empty() || reset {
+                lock(&self.state.pending).requeue(actions, reset);
+            }
+            return;
+        }
+        // A capture that continues a lock the preview made starts its record with that lock's
+        // prompts (on its own first frame), so the post-scan tool can seed from them.
+        if !self.lock_inherited {
+            self.lock_inherited = true;
+            let makes_own_lock = actions.iter().any(|a| matches!(a.action, LiveAction::Include { .. } | LiveAction::Box { .. }));
+            if !makes_own_lock && !reset {
+                for lp in lock(&self.state.lock_prompts).clone() {
+                    self.pending_events.push(scancraft_io::live_mask::LiveMaskEvent::Prompt {
+                        segment: 0,
+                        frame_index: device_index,
+                        timestamp_ms,
+                        kind: lp.kind,
+                        coords: lp.coords,
+                    });
+                }
+            }
+        }
         let wants_prompt = actions.iter().any(|a| matches!(a.action, LiveAction::Include { .. } | LiveAction::Box { .. }));
         if wants_prompt {
             // A new lock: the old object's masks are no longer valid for the frames to come.
@@ -774,7 +948,7 @@ impl LiveAiRunner {
                 if let Some((fidx, ts, is_reset, sent_actions)) = dispatched_prompt {
                     use scancraft_io::live_mask::{LiveMaskEvent, PromptKind};
                     if is_reset {
-                        self.recorded_mask_keys.clear();
+                        lock(&self.state.lock_prompts).clear();
                         self.pending_events.push(LiveMaskEvent::Prompt {
                             segment: 0,
                             frame_index: fidx,
@@ -789,6 +963,14 @@ impl LiveAiRunner {
                             LiveAction::Exclude { nx, ny } => (PromptKind::Exclude, [nx, ny, 0.0, 0.0]),
                             LiveAction::Box { nx0, ny0, nx1, ny1 } => (PromptKind::Box, [nx0, ny0, nx1, ny1]),
                         };
+                        {
+                            // A new lock replaces the prompts of the old one; corrections add to it.
+                            let mut lp = lock(&self.state.lock_prompts);
+                            if matches!(kind, PromptKind::Include | PromptKind::Box) {
+                                lp.clear();
+                            }
+                            lp.push(LockPrompt { kind, coords });
+                        }
                         self.pending_events.push(LiveMaskEvent::Prompt {
                             segment: 0,
                             frame_index: fidx,
@@ -804,7 +986,15 @@ impl LiveAiRunner {
                 }
                 if lockstep {
                     if let Ok((epoch, reply)) = self.replies.recv_timeout(Duration::from_secs(10)) {
-                        self.take_reply(epoch, reply);
+                        #[cfg(test)]
+                        let lag = self.state.sim_lag_frames.load(Ordering::SeqCst);
+                        #[cfg(not(test))]
+                        let lag = 0u64;
+                        if lag > 0 {
+                            self.delayed.push_back((device_index + lag, epoch, reply));
+                        } else {
+                            self.take_reply(epoch, reply);
+                        }
                     }
                 }
             }
@@ -891,6 +1081,7 @@ impl LiveAiRunner {
         let mut hud_age_frames = None;
         let mut hud_erode_px = 0usize;
         let warped = rel_sensor_m_from_t.is_some();
+        let basis = self.basis;
 
         let (phase, masked) = match self.hold_reason(frame_index, frame_ts_ms) {
             None if !cuts_depth => (LivePhase::NoDepth, None),
@@ -932,6 +1123,15 @@ impl LiveAiRunner {
                     self.stats.mask_depth_count += 1;
                     mask_depth_ms_for_log = Some(dt);
                     match cut {
+                        // A mask older than the frame needs the scanner's (or the object's)
+                        // motion since to be placed on it. Where none can be predicted although
+                        // the tracker had a pose before (it was lost and its history dropped),
+                        // the mask may sit anywhere near the object: it can steer a track-only
+                        // frame, never fuse.
+                        Some(m) if age > 0 && !warped && self.tracking_started => {
+                            track_only = Some(m);
+                            (LivePhase::Lagging, None)
+                        }
                         Some(m) => {
                             self.stats.mask_age_sum += age;
                             self.stats.mask_age_count += 1;
@@ -972,6 +1172,7 @@ impl LiveAiRunner {
         );
         let mask_snapshot = self.latest().map(|ai| {
             (
+                ai.seq,
                 ai.device_index,
                 ai.timestamp_ms,
                 ai.tracking,
@@ -981,55 +1182,51 @@ impl LiveAiRunner {
                 Arc::clone(&ai.mask),
             )
         });
-        let (iou, provider, sam_ms, mask_event_data) = match mask_snapshot {
-            Some((ai_dev, ai_ts, ai_tracking, ai_iou, ai_prov, ai_ms, ai_mask)) => {
+        let used_mask = masked.is_some() || track_only.is_some();
+        let (iou, provider, sam_ms, gate_mask) = match mask_snapshot {
+            Some((seq, ai_dev, ai_ts, ai_tracking, ai_iou, ai_prov, ai_ms, ai_mask)) => {
                 if hud_age_frames.is_none() {
                     hud_age_frames = Some(frame_index.saturating_sub(ai_dev));
                     hud_age_ms = (frame_ts_ms > 0 && ai_ts > 0).then(|| frame_ts_ms.saturating_sub(ai_ts));
                 }
-                let need_mask = (masked.is_some() || track_only.is_some())
-                    && self.recorded_mask_keys.insert((ai_dev, ai_ts));
-                let ev = need_mask.then(|| scancraft_io::live_mask::LiveMaskEvent::Mask {
-                    segment: 0,
-                    device_index: ai_dev,
-                    timestamp_ms: ai_ts,
-                    tracking: ai_tracking,
-                    iou: ai_iou,
-                    width: ai_mask.width,
-                    height: ai_mask.height,
-                    mask_rle: scancraft_io::live_mask::encode_mask_rle(&ai_mask.data),
-                });
-                (Some(ai_iou), Some(ai_prov), Some(ai_ms), Some((ai_dev, ev)))
+                // A mask is recorded the first time a frame uses it. Its number (not its device
+                // frame) is what the gate names: a new click on a frame the AI already answered
+                // makes a second mask of that frame.
+                if used_mask && self.last_recorded_seq != Some(seq) {
+                    self.last_recorded_seq = Some(seq);
+                    self.pending_events.push(scancraft_io::live_mask::LiveMaskEvent::Mask {
+                        segment: 0,
+                        seq,
+                        device_index: ai_dev,
+                        timestamp_ms: ai_ts,
+                        tracking: ai_tracking,
+                        iou: ai_iou,
+                        width: ai_mask.width,
+                        height: ai_mask.height,
+                        mask_rle: scancraft_io::live_mask::encode_mask_rle(&ai_mask.data),
+                    });
+                }
+                (Some(ai_iou), Some(ai_prov), Some(ai_ms), used_mask.then_some((seq, ai_dev)))
             }
             None => (None, None, None, None),
         };
-        if let Some((mask_dev_id, maybe_mask_ev)) = mask_event_data {
-            if let Some(ev) = maybe_mask_ev {
-                self.pending_events.push(ev);
-            }
-            let decision = if masked.is_some() {
-                scancraft_io::live_mask::GateDecision::Masked
-            } else if track_only.is_some() {
-                scancraft_io::live_mask::GateDecision::TrackOnly
-            } else {
-                scancraft_io::live_mask::GateDecision::Hold
-            };
-            self.pending_events.push(scancraft_io::live_mask::LiveMaskEvent::Gate {
-                segment: 0,
-                frame_index,
-                decision,
-                mask_device_index: mask_dev_id,
-                erode_px: hud_erode_px.min(u8::MAX as usize) as u8,
-            });
+        let decision = if masked.is_some() {
+            scancraft_io::live_mask::GateDecision::Masked
+        } else if track_only.is_some() {
+            scancraft_io::live_mask::GateDecision::TrackOnly
         } else {
-            self.pending_events.push(scancraft_io::live_mask::LiveMaskEvent::Gate {
-                segment: 0,
-                frame_index,
-                decision: scancraft_io::live_mask::GateDecision::Hold,
-                mask_device_index: 0,
-                erode_px: 0,
-            });
-        }
+            scancraft_io::live_mask::GateDecision::Hold
+        };
+        let (mask_seq, mask_dev_id) = gate_mask.unwrap_or((scancraft_io::live_mask::NO_MASK_SEQ, 0));
+        self.pending_events.push(scancraft_io::live_mask::LiveMaskEvent::Gate {
+            segment: 0,
+            frame_index,
+            decision,
+            mask_device_index: mask_dev_id,
+            mask_seq,
+            erode_px: hud_erode_px.min(u8::MAX as usize) as u8,
+            basis: self.basis,
+        });
         let (held, masked_frames) = (self.held, self.masked);
         self.state.set_hud(|h| {
             *h = LiveHud {
@@ -1042,6 +1239,8 @@ impl LiveAiRunner {
                 mask_age_frames: hud_age_frames,
                 sam_ms,
                 erode_px: hud_erode_px,
+                basis: (used_mask).then_some(basis),
+                basis_auto: self.basis_auto,
             };
         });
         match (masked, track_only) {
@@ -1553,6 +1752,7 @@ mod tests {
         let backend = fake::FakeBackend::new([0.3, 0.3, 0.7, 0.7]);
         let mut runner = LiveAiRunner::new(Arc::new(LiveAiState::with_backend(backend)));
         let out = |device_index, timestamp_ms| LiveMaskOutput {
+            seq: 0,
             device_index,
             timestamp_ms,
             mask: Arc::new(Mask2D { width: 4, height: 4, data: vec![255; 16] }),
@@ -1575,7 +1775,8 @@ mod tests {
         assert_eq!(runner.hold_reason(30, 1_000 + MAX_MASK_LAG_MS - 1), None);
         assert_eq!(runner.hold_reason(15, 1_000 + MAX_MASK_LAG_MS), Some(LivePhase::Lagging));
         // An IoU below the limit is a lost mask however fresh it is.
-        runner.latest = Some(Ok(LiveMaskOutput { iou: 0.4, ..out(10, 1_000) }));
+        runner.latest = Some(Ok(LiveMaskOutput {
+            seq: 0, iou: 0.4, ..out(10, 1_000) }));
         assert_eq!(runner.hold_reason(10, 1_000), Some(LivePhase::Lost));
     }
 
@@ -1638,6 +1839,7 @@ mod tests {
         let backend = fake::FakeBackend::new([0.3, 0.3, 0.7, 0.7]);
         let mut runner = LiveAiRunner::new(Arc::new(LiveAiState::with_backend(backend)));
         runner.latest = Some(Ok(LiveMaskOutput {
+            seq: 0,
             device_index: 1,
             timestamp_ms: frame.timestamp_ms,
             mask: Arc::new(Mask2D { width: 4, height: 4, data: vec![255; 16] }),
@@ -1662,6 +1864,7 @@ mod tests {
         let mut runner = LiveAiRunner::new(Arc::new(LiveAiState::with_backend(backend)));
         runner.epoch = 3;
         let reply = || Reply::Mask(LiveMaskOutput {
+            seq: 0,
             device_index: 1,
             timestamp_ms: 66,
             mask: Arc::new(Mask2D { width: 1, height: 1, data: vec![255] }),

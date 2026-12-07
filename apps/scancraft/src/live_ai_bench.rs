@@ -113,7 +113,7 @@ fn vase_radius(z: f32, angle: f32) -> f32 {
     (contour + flutes).max(14.0)
 }
 
-fn is_vase(p: Vec3, tol_mm: f32) -> bool {
+pub(crate) fn is_vase(p: Vec3, tol_mm: f32) -> bool {
     if p.z < -tol_mm || p.z > 115.0 + tol_mm {
         return false;
     }
@@ -122,7 +122,7 @@ fn is_vase(p: Vec3, tol_mm: f32) -> bool {
     r <= vr + tol_mm
 }
 
-fn is_canister(p: Vec3, tol_mm: f32) -> bool {
+pub(crate) fn is_canister(p: Vec3, tol_mm: f32) -> bool {
     if p.z < -tol_mm || p.z > 76.0 + tol_mm {
         return false;
     }
@@ -131,7 +131,7 @@ fn is_canister(p: Vec3, tol_mm: f32) -> bool {
     (dx * dx + dy * dy).sqrt() <= 21.0 + tol_mm
 }
 
-fn is_block(p: Vec3, tol_mm: f32) -> bool {
+pub(crate) fn is_block(p: Vec3, tol_mm: f32) -> bool {
     let center = Vec3::new(-62.0, -14.0, 24.0);
     let (s, c) = (-22.0f32.to_radians()).sin_cos();
     let rel = p - center;
@@ -140,7 +140,7 @@ fn is_block(p: Vec3, tol_mm: f32) -> bool {
     lx.abs() <= 18.0 + tol_mm && ly.abs() <= 15.0 + tol_mm && rel.z.abs() <= 24.0 + tol_mm
 }
 
-fn is_turntable(p: Vec3, tol_mm: f32) -> bool {
+pub(crate) fn is_turntable(p: Vec3, tol_mm: f32) -> bool {
     (p.x * p.x + p.y * p.y).sqrt() <= 105.0 + tol_mm && p.z >= -8.0 - tol_mm && p.z <= tol_mm
 }
 

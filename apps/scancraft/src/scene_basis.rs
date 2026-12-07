@@ -1,0 +1,265 @@
+//! Which depth the tracker registers while the live AI mask is on: the whole scene, or the object
+//! only (`live_ai::SceneChoice`).
+//!
+//! * **Scanner moves** (a handheld scan of a static scene): the whole depth image is registered.
+//!   The desk and the wall pin the pose down as well as the object, so a small or rotationally
+//!   symmetric object (a can, a block) does not make the pose drift, and only the object is fused.
+//! * **Object moves** (an object on a turntable or turned by hand in front of a static
+//!   background): the depth cut to the object is registered. Registering the whole image would
+//!   lock onto the static background and the object's views would pile up unaligned.
+//!
+//! The automatic setting decides by comparing how the object and the whole frame move between two
+//! frames a few frames apart: both are registered against the older frame (point-to-plane ICP, no
+//! model), and the object's points are then checked under the whole frame's motion. A scanner
+//! moving in a static scene moves everything alike, so the whole frame's motion explains the
+//! object as well as its own does. An object moving in front of a static background does not:
+//! the whole frame stays (nearly) where it was, and the object's points do not fit that.
+
+use glam::Vec3;
+use scancraft_core::{BackProjection, DepthMap, EdgeFilter, Transform};
+use scancraft_io::live_mask::TrackBasis;
+use scancraft_slam::point_to_plane::{align, PlaneTarget};
+use scancraft_slam::VoxelMap;
+
+/// Frames between the reference and the frame compared with it.
+pub const COMPARE_EVERY_FRAMES: u32 = 5;
+/// The fewest object points (after thinning) that say anything about its motion.
+const MIN_OBJECT_POINTS: usize = 300;
+/// Thinning of the points the motions are estimated from, mm.
+const VOXEL_MM: f32 = 3.0;
+/// At most this many points of a frame go into the registrations (stride beyond that).
+const MAX_SOURCE: usize = 4000;
+const MAX_TARGET: usize = 12000;
+/// Correspondence distance at which a point "fits", mm.
+const FIT_GATE_MM: f32 = 2.5;
+/// Motion (at the object's centroid) below which a frame pair says nothing, mm.
+const MIN_MOTION_MM: f32 = 1.5;
+/// Evidence for the object moving that switches from the scene to the object, and the other way.
+const SWITCH_TO_OBJECT: i32 = 2;
+const SWITCH_TO_SCENE: i32 = -3;
+const GATES_MM: [f32; 3] = [20.0, 8.0, 3.0];
+
+/// What one comparison of two frames found.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Evidence {
+    /// Motion of the whole frame at the object's centroid, mm.
+    pub scene_motion_mm: f32,
+    /// Motion of the object alone at its centroid, mm.
+    pub object_motion_mm: f32,
+    /// Fraction of the object's points that fit the older frame's object under the object's own motion.
+    pub fit_own: f32,
+    /// The same under the whole frame's motion.
+    pub fit_scene: f32,
+    pub vote: Vote,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Vote {
+    /// The object moves differently from the frame.
+    ObjectMoves,
+    /// The frame moves and takes the object along.
+    SceneMoves,
+    /// Nothing moved, or the object's motion could not be measured.
+    None,
+}
+
+type Oriented = Vec<(Vec3, Vec3)>;
+
+struct Snapshot {
+    scene: PlaneTarget,
+    object: PlaneTarget,
+}
+
+/// Decides, frame by frame, what the tracker registers (see the module notes).
+pub struct SceneDetector {
+    basis: TrackBasis,
+    score: i32,
+    reference: Option<Snapshot>,
+    since_reference: u32,
+    min_mm: f32,
+    max_mm: f32,
+    last: Option<Evidence>,
+}
+
+impl SceneDetector {
+    /// Starts on `start`: the scan settings say whether the object moves (a turntable mode).
+    pub fn new(start: TrackBasis, min_mm: f32, max_mm: f32) -> Self {
+        Self { basis: start, score: 0, reference: None, since_reference: 0, min_mm, max_mm, last: None }
+    }
+
+    pub fn basis(&self) -> TrackBasis {
+        self.basis
+    }
+
+    /// The newest comparison (for the log and the tests).
+    pub fn last_evidence(&self) -> Option<Evidence> {
+        self.last
+    }
+
+    /// Takes one frame: its whole depth image and the same cut to the object (`None` while there
+    /// is no mask). Returns the basis for the following frames.
+    pub fn observe(&mut self, scene: &DepthMap, object: Option<&DepthMap>) -> TrackBasis {
+        let Some(object) = object else {
+            // No mask: the reference is no longer the frame before.
+            self.reference = None;
+            return self.basis;
+        };
+        let (scene_pts, object_pts) = (self.sample(scene), self.sample(object));
+        if object_pts.len() < MIN_OBJECT_POINTS || scene_pts.len() < MIN_OBJECT_POINTS {
+            self.reference = None;
+            return self.basis;
+        }
+        let snapshot = |scene_pts: &Oriented, object_pts: &Oriented| Snapshot { scene: target(scene_pts, MAX_TARGET), object: target(object_pts, MAX_TARGET) };
+        let Some(reference) = self.reference.as_ref() else {
+            self.reference = Some(snapshot(&scene_pts, &object_pts));
+            self.since_reference = 0;
+            return self.basis;
+        };
+        self.since_reference += 1;
+        if self.since_reference < COMPARE_EVERY_FRAMES {
+            return self.basis;
+        }
+        let evidence = compare(reference, &scene_pts, &object_pts);
+        self.reference = Some(snapshot(&scene_pts, &object_pts));
+        self.since_reference = 0;
+        self.last = Some(evidence);
+        match evidence.vote {
+            Vote::ObjectMoves => self.score += 1,
+            Vote::SceneMoves => self.score -= 1,
+            Vote::None => {}
+        }
+        match self.basis {
+            TrackBasis::Scene if self.score >= SWITCH_TO_OBJECT => {
+                self.basis = TrackBasis::Object;
+                self.score = 0;
+            }
+            TrackBasis::Object if self.score <= SWITCH_TO_SCENE => {
+                self.basis = TrackBasis::Scene;
+                self.score = 0;
+            }
+            _ => {}
+        }
+        // Evidence for the side already in use is not kept (it would have to be unlearned first).
+        match self.basis {
+            TrackBasis::Scene => self.score = self.score.max(0).min(SWITCH_TO_OBJECT),
+            TrackBasis::Object => self.score = self.score.min(0).max(SWITCH_TO_SCENE),
+        }
+        self.basis
+    }
+
+    fn sample(&self, depth: &DepthMap) -> Oriented {
+        let cloud = depth.to_point_cloud_with(&BackProjection { min_mm: self.min_mm, max_mm: self.max_mm, edge: Some(EdgeFilter::default()) });
+        let oriented = cloud.points.iter().map(|p| (Vec3::from(p.position), Vec3::from(p.normal))).filter(|(_, n)| n.length_squared() > 0.5);
+        VoxelMap::from_points(VOXEL_MM, oriented).surfels().iter().map(|s| (s.position, s.normal)).collect()
+    }
+}
+
+fn target(points: &Oriented, cap: usize) -> PlaneTarget {
+    let stride = (points.len() / cap).max(1);
+    let kept: Vec<&(Vec3, Vec3)> = points.iter().step_by(stride).collect();
+    PlaneTarget::new(kept.iter().map(|p| p.0).collect(), kept.iter().map(|p| p.1).collect())
+}
+
+fn strided(points: &Oriented, cap: usize) -> Oriented {
+    let stride = (points.len() / cap).max(1);
+    points.iter().step_by(stride).copied().collect()
+}
+
+fn fit(points: &[(Vec3, Vec3)], target: &PlaneTarget, pose: Transform) -> f32 {
+    align(points, target, pose, &[FIT_GATE_MM], 0).inlier_ratio
+}
+
+/// Registers the frame and the object in it against the older frame, and reads the evidence.
+fn compare(reference: &Snapshot, scene_pts: &Oriented, object_pts: &Oriented) -> Evidence {
+    let scene_src = strided(scene_pts, MAX_SOURCE);
+    let object_src = strided(object_pts, MAX_SOURCE);
+    let centroid = object_pts.iter().map(|p| p.0).sum::<Vec3>() / object_pts.len() as f32;
+    let scene_pose = align(&scene_src, &reference.scene, Transform::default(), &GATES_MM, 4).pose;
+    let own = align(&object_src, &reference.object, Transform::default(), &GATES_MM, 4);
+    let fit_own = fit(&object_src, &reference.object, own.pose);
+    let fit_scene = fit(&object_src, &reference.object, scene_pose);
+    let motion = |pose: &Transform| (pose.transform_point3(centroid) - centroid).length();
+    let (scene_motion_mm, object_motion_mm) = (motion(&scene_pose), motion(&own.pose));
+    let apart_mm = (scene_pose.transform_point3(centroid) - own.pose.transform_point3(centroid)).length();
+    let vote = if fit_own < 0.55 {
+        // The object's own motion is not well measured (too little shape, a bad mask).
+        Vote::None
+    } else if fit_scene + 0.2 <= fit_own && apart_mm >= MIN_MOTION_MM {
+        Vote::ObjectMoves
+    } else if scene_motion_mm >= MIN_MOTION_MM && fit_scene + 0.1 >= fit_own {
+        Vote::SceneMoves
+    } else {
+        Vote::None
+    };
+    Evidence { scene_motion_mm, object_motion_mm, fit_own, fit_scene, vote }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::live_ai_truth::SimScene;
+    use scancraft_driver::mock::{MockMotion, MockObject};
+    use scancraft_driver::types::TurntableMode;
+    use scancraft_driver::ScanConfig;
+    use scancraft_segment::Mask2D;
+    use std::sync::Arc;
+
+    /// Feeds the scene's frames with the exact object masks; the basis after each frame.
+    fn bases(scene: &Arc<SimScene>, object: MockObject, start: TrackBasis) -> Vec<TrackBasis> {
+        let mut d = SceneDetector::new(start, 150.0, 600.0);
+        scene
+            .frames
+            .iter()
+            .map(|f| {
+                let depth = f.depth.as_ref().unwrap();
+                let cam = f.color.as_ref().unwrap().camera.as_deref().unwrap();
+                let img = scene.image(f.frame_index);
+                let mask = Mask2D { width: img.width, height: img.height, data: img.mask_of(object, 0) };
+                let cut = crate::live_ai::mask_depth_map(depth, cam, &mask).unwrap();
+                d.observe(depth, Some(&cut))
+            })
+            .collect()
+    }
+
+    fn handheld(orbit_step_rad: f32, frames: u64) -> Arc<SimScene> {
+        let config = ScanConfig { turntable_mode: TurntableMode::HandheldFreeform, ..ScanConfig::default() };
+        SimScene::new("orbit", config, MockMotion { orbit_step_rad, period_ms: 66, ..Default::default() }, frames)
+    }
+
+    #[test]
+    fn a_scanner_orbiting_a_still_scene_is_a_scene_that_moves_even_for_a_symmetric_object() {
+        let scene = handheld(0.012, 40);
+        // Wrongly started on the object: the whole frame explains the can's motion as well as
+        // its own does, so the votes bring it back to the scene (a can alone cannot say its yaw).
+        let seen = bases(&scene, MockObject::Canister, TrackBasis::Object);
+        assert_eq!(*seen.last().unwrap(), TrackBasis::Scene, "{seen:?}");
+        // Started on the scene it never leaves it.
+        let seen = bases(&scene, MockObject::Canister, TrackBasis::Scene);
+        assert!(seen.iter().all(|b| *b == TrackBasis::Scene), "{seen:?}");
+        let seen = bases(&scene, MockObject::Block, TrackBasis::Scene);
+        assert!(seen.iter().all(|b| *b == TrackBasis::Scene), "{seen:?}");
+    }
+
+    #[test]
+    fn an_object_turning_in_front_of_a_still_background_is_an_object_that_moves() {
+        let config = ScanConfig { turntable_mode: TurntableMode::TurntableContinuous, ..ScanConfig::default() };
+        let scene = SimScene::new("turntable", config, MockMotion { turntable_step_rad: 1.2f32.to_radians(), period_ms: 66, ..Default::default() }, 40);
+        for object in [MockObject::Vase, MockObject::Canister] {
+            let seen = bases(&scene, object, TrackBasis::Scene);
+            assert_eq!(*seen.last().unwrap(), TrackBasis::Object, "{object:?}: {seen:?}");
+            // And stays there once it has switched.
+            let at = seen.iter().position(|b| *b == TrackBasis::Object).unwrap();
+            assert!(seen[at..].iter().all(|b| *b == TrackBasis::Object), "{object:?}: {seen:?}");
+            assert!(at <= 25, "{object:?} switched at frame {at}");
+        }
+    }
+
+    #[test]
+    fn nothing_moving_changes_nothing() {
+        let scene = handheld(0.0, 20);
+        for start in [TrackBasis::Scene, TrackBasis::Object] {
+            let seen = bases(&scene, MockObject::Vase, start);
+            assert!(seen.iter().all(|b| *b == start), "{start:?}: {seen:?}");
+        }
+    }
+}
