@@ -138,9 +138,15 @@ impl CaptureLog {
             r.turntable = turntable_json(s.scan_config, None);
         }
         if let Some(info) = s.info {
-            if !info.calibration.is_empty() {
-                r.calibration = info.calibration.iter().map(|(n, _)| n.clone()).collect();
-                self.calibration = info.calibration.clone();
+            // The device's files are merged in, not swapped in: earlier sessions' own files
+            // (`laser_planes-<n>.json`, the planes a session started with) stay, else a
+            // continued pass replays its first session without them (2026-12-07).
+            for (name, bytes) in &info.calibration {
+                self.calibration.retain(|(n, _)| n != name);
+                self.calibration.push((name.clone(), bytes.clone()));
+                if !r.calibration.contains(name) {
+                    r.calibration.push(name.clone());
+                }
             }
         }
         // Raw file names: relative to the pass folder when inside it, else as written.
@@ -442,5 +448,37 @@ mod sanitize_tests {
         assert!(!json.contains(serial), "{json}");
         let DeviceTransport::Usb { serial: Some(s), .. } = &d.active_transport else { panic!("transport changed") };
         assert_eq!(s, &d.serial_number);
+    }
+
+    #[test]
+    fn a_continued_session_keeps_the_planes_the_first_one_started_with() {
+        let config = ScanConfig::default();
+        let info = scancraft_driver::RecordingInfo { calibration: vec![("camparam.yaml".into(), b"a".to_vec())], ..Default::default() };
+        let start = |continued| SessionStart {
+            scan_config: &config,
+            device: None,
+            capabilities: None,
+            settings: serde_json::Value::Null,
+            tracker: serde_json::Value::Null,
+            info: Some(&info),
+            target: None,
+            pass_dir: None,
+            continued,
+            seeded: false,
+            live_ai: false,
+            not_recorded: None,
+        };
+        let planes = scancraft_laser::planes::LaserPlaneSet::default();
+        let mut log = CaptureLog::default();
+        let s0 = log.begin(start(false));
+        log.set_laser_planes(s0, &scancraft_laser::PlanesOrigin::Online, Some(&planes));
+        log.end();
+        let s1 = log.begin(start(true));
+        log.set_laser_planes(s1, &scancraft_laser::PlanesOrigin::Online, Some(&planes));
+        let names: Vec<&str> = log.calibration.iter().map(|(n, _)| n.as_str()).collect();
+        for name in ["camparam.yaml", "laser_planes-0.json", "laser_planes-1.json"] {
+            assert_eq!(names.iter().filter(|n| **n == name).count(), 1, "{name} once in {names:?}");
+            assert!(log.record.calibration.iter().any(|n| n == name), "{name} listed in the record");
+        }
     }
 }

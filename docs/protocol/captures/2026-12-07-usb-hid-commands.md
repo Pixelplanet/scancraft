@@ -149,3 +149,26 @@ What the table shows and what it does not:
   scene. It stays off over USB in the capability table (`modes::pop4_modes_usb`).
 - From these runs Cross Lines and Single Line are offered over USB (`modes::USB_AWAITING_LIVE_CHECK`
   is empty).
+
+## 8. Replays of the §7 recordings (`scancraft --replay-pass`) [C]
+
+All 14 passes of §7 replayed headless with the release build (output outside the repo:
+`<data>/eval/2026-12-07-usb-replay/`).
+
+- **Single-session passes with marker or Feature tracking** (the four marker modes' pass 2, VCSEL +
+  Feature pass 1 and 2): identical to the live run, 0.000 mm / 0.000° on every frame.
+- **Continued passes** (pass 1 with Stop / Continue) differed in their first session: the replay
+  stayed idle ~1.5 s longer, then 37-40 frames were in another state (up to 28 mm). Cause, not
+  USB-specific: every session start *replaced* the pass's calibration file list with the device's
+  files (`apps/scancraft/src/capture.rs`), so the Continue session dropped
+  `laser_planes-0.json`, the planes session 0 started with, and the replay calibrated them online.
+  Fixed (the device files are merged in) with the test
+  `a_continued_session_keeps_the_planes_the_first_one_started_with`. The four marker recordings
+  and Cross Lines + Color were repaired by hand (session 1's planes copied as
+  `laser_planes-0.json`, `capture.json.bak` kept): all four marker passes then replay identically,
+  0.000 mm on all 173-197 frames.
+- **Colour tracking** (Cross Lines + Color, VCSEL + Color) still differs: median 0-1.2 mm, max
+  4-26 mm, no frame in another state. Live, a depth frame gets the colour frame that has
+  *arrived* within the tolerance (`ColorSync`); the replay has the whole colour recording and can
+  pair one live did not have yet. `tracking.csv` does not log the colour time stamp used, so these
+  passes cannot replay exactly (open; not USB-specific).
