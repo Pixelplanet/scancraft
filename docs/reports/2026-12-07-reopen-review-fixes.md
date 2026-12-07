@@ -110,5 +110,5 @@ beyond 20 frames.
   tests, which need `SCANCRAFT_*` sets). Only warning: `connect_lock` unused in `scancraft-driver-revopoint`, not touched.
 - The new tests fail when the old behaviour is put back (mutation run on a scratch worktree): `Unverifiable` -> `Unknown`
   (lock tests), no `coarse_voxels` clamp (views test), fixed 0.5 mm radius / index reuse / no unmatched limit (three
-  isolation tests). The tab test fails to compile against the old `tab_widths` signature; the old widened sum for its
-  case is 1169.6000000000001 > room by one ulp (reviewer's finding).
+  isolation tests). The tab test does not compile against the old `tab_widths` signature (it returns a tuple now), so it was
+  not run against the old code; the one-ulp overshoot is the reviewer's finding, not re-measured here.
