@@ -17,11 +17,16 @@ const POLL_INTERVAL: Duration = Duration::from_millis(50);
 const CGI_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Pause after a one-block DSP message, so the device (which runs blocks asynchronously) runs
-/// them in order.
+/// them in order. Revo waits 10 ms after each laser setting; this is longer on purpose.
 #[cfg(not(test))]
 const PREISP_GAP: Duration = Duration::from_millis(150);
 #[cfg(test)]
 const PREISP_GAP: Duration = Duration::ZERO;
+/// Revo's `Sleep(200)` before and after the laser gate `0xb04` (`Camera::laserEnableCtrl`).
+#[cfg(not(test))]
+const LASER_GATE_GAP: Duration = Duration::from_millis(200);
+#[cfg(test)]
+const LASER_GATE_GAP: Duration = Duration::ZERO;
 
 /// The control plane over a [`UsbShell`]: the same queries as the HTTP [`crate::control::Control`],
 /// executed by running the scanner's CGI as a root-shell command.
@@ -119,19 +124,25 @@ impl<C: XuChannel + 'static> ControlTransport for UsbControl<C> {
         false
     }
 
-    /// A DSP message as one selector-7 block (`echo s <args> > /dev/rk_preisp`, run by the
-    /// device's shell) instead of a CGI round trip: one extension-unit transfer instead of ~20
-    /// during a stream's setup. Four of ~15 laser starts over USB wedged the extension unit on
-    /// 2026-12-06, each in the last setup messages, while every message went as a CGI query
-    /// (capture note §10). No reply: the CGI's only said the shell ran. The device runs blocks
-    /// asynchronously, so the next message waits [`PREISP_GAP`] to keep the order.
+    /// A DSP message as one shell block (`echo s <args> > /dev/rk_preisp`) instead of a CGI round
+    /// trip. With the HID interface open the block is one `TRANS_CMD` report, which is how Revo
+    /// Scan sends every DSP message to a POP 4 (`super::hid`); otherwise it is one selector-7
+    /// block. Laser starts over selector 7 wedged the extension unit about one run in four on
+    /// 2026-12-06 (capture note §10), with CGI queries and with single blocks alike. No reply:
+    /// the CGI's only said the shell ran. The device runs commands asynchronously, so the next
+    /// message waits [`PREISP_GAP`] to keep the order; the laser gate `0xb04` gets Revo's 200 ms
+    /// before and after.
     async fn preisp_direct(&self, args: &str) -> Option<Result<(), DriverError>> {
         let cmd = format!("echo s {args} > /dev/rk_preisp");
         if cmd.len() >= super::shell::BLOCK || args.contains(['\'', ';', '&', '|', '`', '$', '\n']) {
             return None;
         }
+        let gate = args.split_whitespace().next().is_some_and(|id| id.eq_ignore_ascii_case("0xb04"));
+        if gate {
+            tokio::time::sleep(LASER_GATE_GAP).await;
+        }
         let sent = self.run(&cmd).await;
-        tokio::time::sleep(PREISP_GAP).await;
+        tokio::time::sleep(if gate { LASER_GATE_GAP.max(PREISP_GAP) } else { PREISP_GAP }).await;
         Some(sent)
     }
 
@@ -230,6 +241,19 @@ mod tests {
         let before = xu.shell_blocks();
         let _ = ctl.preisp(&long).await;
         assert!(xu.shell_blocks() - before > 1);
+    }
+
+    #[tokio::test]
+    async fn with_hid_a_dsp_message_and_a_query_go_as_reports() {
+        let xu = FakeXu::new();
+        let shell = UsbShell::with_piece_delay(xu.clone(), Duration::ZERO).with_commands(Arc::new(crate::usb::fake::FakeHid(xu.clone())));
+        let ctl = crate::control::Control::with_transport(UsbControl::new(shell), "usb");
+        ctl.preisp("0xb04 1").await.unwrap();
+        assert!(String::from_utf8_lossy(&xu.read_path("/dev/rk_preisp")).contains("s 0xb04 1"));
+        xu.set_answer("cam_type=mipi&get_depth_output_fmt", r#"{"result":3}"#);
+        assert_eq!(ctl.cgi("cam_type=mipi&get_depth_output_fmt").await.unwrap(), r#"{"result":3}"#);
+        assert_eq!(xu.shell_blocks(), 0, "nothing on selector 7");
+        assert!(xu.hid_reports() >= 3);
     }
 
     #[tokio::test]

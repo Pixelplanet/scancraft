@@ -21,7 +21,7 @@ fn main() {
 
 #[cfg(windows)]
 fn main() {
-    use scancraft_driver_revopoint::usb::{windows, UsbShell};
+    use scancraft_driver_revopoint::usb::windows;
     use std::time::Duration;
 
     const AP: &str = "/data/hostapd.conf";
@@ -34,7 +34,7 @@ fn main() {
         std::process::exit(2);
     });
     let link = windows::open(None).expect("open the scanner over USB");
-    let shell = UsbShell::new(link.xu.clone());
+    let shell = link.shell();
 
     // Runs a script (written, read back, then run) whose output goes to /tmp/wifimode.txt.
     let run = |body: &str| -> String {

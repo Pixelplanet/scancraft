@@ -156,7 +156,7 @@ impl RevopointDevice {
             .map_err(|e| DriverError::ConnectionFailed(e.to_string()))?;
         let has_rgb = link.has_rgb();
         let media: Arc<dyn MediaTransport> = Arc::new(link.media());
-        let ctl = Control::with_transport(crate::usb::UsbControl::new(crate::usb::UsbShell::new(link.xu.clone())), "usb");
+        let ctl = Control::with_transport(crate::usb::UsbControl::new(link.shell()), "usb");
         let sn = ctl.cgi("get_sn").await.map_err(|e| DriverError::ConnectionFailed(format!("serial number over USB: {e}")))?.trim().to_string();
         // Selector 6 says "<firmware>|<algorithm>", the two versions the Wi-Fi announcement carries.
         let (firmware, algo_version) = match link.firmware.split_once('|') {

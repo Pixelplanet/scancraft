@@ -78,9 +78,9 @@ async fn main() {
 // After `main`, which takes the scanner lock before it calls this (test_examples_lock).
 #[cfg(windows)]
 fn usb_control() -> Control {
-    use scancraft_driver_revopoint::usb::{windows, UsbControl, UsbShell};
+    use scancraft_driver_revopoint::usb::{windows, UsbControl};
     let link = windows::open(None).expect("open the scanner over USB");
-    Control::with_transport(UsbControl::new(UsbShell::new(link.xu.clone())), "usb")
+    Control::with_transport(UsbControl::new(link.shell()), "usb")
 }
 
 #[cfg(not(windows))]

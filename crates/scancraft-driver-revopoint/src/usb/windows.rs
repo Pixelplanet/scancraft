@@ -9,9 +9,13 @@
 //!   [`XuChannel`]); [`UsbMedia`] streams the same camera through a source reader.
 //! - The colour camera (interface 2) sends no frames yet (`2026-12-01-usb-streams.md` §4): the USB
 //!   link reports no RGB camera.
+//! - [`HidCommands`] opens the scanner's HID interface (`MI_04`), which takes shell commands as
+//!   Revo's `TRANS_CMD` reports ([`super::hid`]); [`UsbLink::shell`] sends command blocks there
+//!   instead of extension-unit selector 7.
 
 use super::frames::{decode_uvc, uvc_format, UvcFormat};
-use super::XuChannel;
+use super::shell::{UsbShell, BLOCK};
+use super::{hid, CommandSink, XuChannel};
 use crate::media::wire_record;
 use crate::media::FrameLayout;
 use crate::streams::StreamSpec;
@@ -25,7 +29,15 @@ use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use ::windows::core::{Interface, GUID, PCWSTR, PWSTR};
-use ::windows::Win32::Devices::DeviceAndDriverInstallation::{CM_Get_Device_IDW, CM_Get_Parent, CM_Locate_DevNodeW, CM_LOCATE_DEVNODE_NORMAL, CR_SUCCESS};
+use ::windows::Win32::Devices::DeviceAndDriverInstallation::{
+    CM_Get_Device_IDW, CM_Get_Device_Interface_ListW, CM_Get_Device_Interface_List_SizeW, CM_Get_Parent, CM_Locate_DevNodeW, CM_GET_DEVICE_INTERFACE_LIST_PRESENT,
+    CM_LOCATE_DEVNODE_NORMAL, CR_SUCCESS,
+};
+use ::windows::Win32::Devices::HumanInterfaceDevice::{HidD_FreePreparsedData, HidD_GetPreparsedData, HidP_GetCaps, HIDP_CAPS, HIDP_STATUS_SUCCESS, PHIDP_PREPARSED_DATA};
+use ::windows::Win32::Foundation::{CloseHandle, ERROR_IO_PENDING, GENERIC_READ, GENERIC_WRITE, HANDLE, WAIT_OBJECT_0};
+use ::windows::Win32::Storage::FileSystem::{CreateFileW, WriteFile, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING};
+use ::windows::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
+use ::windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use ::windows::Win32::Media::KernelStreaming::{
     IKsControl, IKsTopologyInfo, KSIDENTIFIER, KSIDENTIFIER_0, KSIDENTIFIER_0_0, KSNODETYPE_DEV_SPECIFIC, KSPROPERTY_TYPE_GET, KSPROPERTY_TYPE_SET,
     KSPROPERTY_TYPE_TOPOLOGY, KSP_NODE,
@@ -125,10 +137,8 @@ fn instance_id(link: &str) -> Option<String> {
     Some(format!("{bus}\\{hw}\\{inst}").to_ascii_uppercase())
 }
 
-/// The USB serial of the composite device a camera interface belongs to: the last part of the
-/// parent's instance id (`USB\VID_2207&PID_110C\<serial>`).
-fn parent_serial(link: &str) -> Option<String> {
-    let id = instance_id(link)?;
+/// The device instance id of the parent of the device with instance id `id`.
+fn parent_id(id: &str) -> Option<String> {
     let wide: Vec<u16> = id.encode_utf16().chain(std::iter::once(0)).collect();
     unsafe {
         let mut node = 0u32;
@@ -144,11 +154,23 @@ fn parent_serial(link: &str) -> Option<String> {
             return None;
         }
         let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-        let parent_id = String::from_utf16_lossy(&buf[..len]);
-        let serial = parent_id.rsplit('\\').next()?.to_string();
-        // A device without a serial gets a generated id containing '&'.
-        (!serial.is_empty() && !serial.contains('&')).then_some(serial)
+        Some(String::from_utf16_lossy(&buf[..len]))
     }
+}
+
+/// The instance id of the composite USB device a camera interface belongs to
+/// (`USB\VID_2207&PID_110C\<serial>`).
+fn composite_id(link: &str) -> Option<String> {
+    parent_id(&instance_id(link)?)
+}
+
+/// The USB serial of the composite device a camera interface belongs to: the last part of the
+/// parent's instance id (`USB\VID_2207&PID_110C\<serial>`).
+fn parent_serial(link: &str) -> Option<String> {
+    let parent_id = composite_id(link)?;
+    let serial = parent_id.rsplit('\\').next()?.to_string();
+    // A device without a serial gets a generated id containing '&'.
+    (!serial.is_empty() && !serial.contains('&')).then_some(serial)
 }
 
 /// Every POP 4 on USB (blocking; call from a blocking thread). Opens no camera.
@@ -183,6 +205,9 @@ pub struct UsbLink {
     /// The depth camera's symbolic link; each stream opens its own source from it.
     link: String,
     pub xu: Arc<KsXu>,
+    /// The scanner's HID interface for shell commands ([`HidCommands`]); `None` when it could not
+    /// be opened or `SCANCRAFT_USB_COMMANDS=xu` asks for extension-unit selector 7.
+    pub hid: Option<Arc<HidCommands>>,
     /// Firmware string from extension-unit selector 6 (`v5.3.99.20261010|v102.0.4.0930`).
     pub firmware: String,
     /// The colour camera's symbolic link (interface 2 of the same device), if found.
@@ -213,13 +238,38 @@ pub fn open(serial: Option<&str>) -> io::Result<UsbLink> {
     // camera's (with one scanner plugged in, the only one).
     let parent = parent_serial(&link);
     let rgb_link = rgb_links.into_iter().find(|l| parent.is_none() || parent_serial(l) == parent);
-    Ok(UsbLink { source, link, xu, firmware, rgb_link })
+    let hid = if std::env::var("SCANCRAFT_USB_COMMANDS").is_ok_and(|v| v.eq_ignore_ascii_case("xu")) {
+        log::info!("POP 4 on USB: shell commands over extension-unit selector 7 (SCANCRAFT_USB_COMMANDS=xu)");
+        None
+    } else {
+        match HidCommands::open(composite_id(&link).as_deref()) {
+            Ok(h) => {
+                log::info!("POP 4 on USB: shell commands as HID reports ({}-byte output reports), as Revo Scan sends them", h.report_len);
+                Some(Arc::new(h))
+            }
+            Err(e) => {
+                log::warn!("POP 4 on USB: HID interface not usable ({e}); shell commands over extension-unit selector 7");
+                None
+            }
+        }
+    };
+    Ok(UsbLink { source, link, xu, hid, firmware, rgb_link })
 }
 
 impl UsbLink {
     /// The media transport of this link's depth camera.
     pub(crate) fn media(&self) -> UsbMedia {
         UsbMedia { control: self.source.clone(), link: self.link.clone(), rgb_link: self.rgb_link.clone(), hint: Hint::default(), readers: Readers::default() }
+    }
+
+    /// A shell on this link: command blocks as HID reports when the HID interface is open, else
+    /// on extension-unit selector 7; file reads through the extension unit's file channel.
+    pub fn shell(&self) -> UsbShell<Arc<KsXu>> {
+        let shell = UsbShell::new(self.xu.clone());
+        match &self.hid {
+            Some(h) => shell.with_commands(h.clone()),
+            None => shell,
+        }
     }
 
     /// Whether the colour camera was found.
@@ -330,6 +380,133 @@ impl XuChannel for KsXu {
                 }
                 Err(e) => return Err(io_err(&format!("extension unit SET {selector} (after {tries} retries)"), e)),
             }
+        }
+    }
+}
+
+/// `GUID_DEVINTERFACE_HID`.
+const HID_INTERFACE: GUID = GUID::from_u128(0x4D1E55B2_F16F_11CF_88CB_001111000030);
+/// How long one HID report may take to go out (hidapi's `hid_write` in Revo's build waits 5 s).
+const HID_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Every present HID device interface path.
+fn hid_paths() -> Vec<String> {
+    unsafe {
+        let mut len = 0u32;
+        if CM_Get_Device_Interface_List_SizeW(&mut len, &HID_INTERFACE, PCWSTR::null(), CM_GET_DEVICE_INTERFACE_LIST_PRESENT) != CR_SUCCESS || len < 2 {
+            return Vec::new();
+        }
+        let mut buf = vec![0u16; len as usize];
+        if CM_Get_Device_Interface_ListW(&HID_INTERFACE, PCWSTR::null(), &mut buf, CM_GET_DEVICE_INTERFACE_LIST_PRESENT) != CR_SUCCESS {
+            return Vec::new();
+        }
+        buf.split(|&c| c == 0).filter(|s| !s.is_empty()).map(String::from_utf16_lossy).collect()
+    }
+}
+
+/// The scanner's HID interface (`MI_04`, interrupt OUT `0x01`), opened for Revo's `TRANS_CMD`
+/// command reports ([`super::hid`]). Writes only: the reports ask for no response, and nothing
+/// else is ever sent to this interface (no probing; `docs/architecture/usb-transport.md` §5).
+pub struct HidCommands {
+    handle: Shared<HANDLE>,
+    /// Manual-reset event for the overlapped write.
+    event: Shared<HANDLE>,
+    /// Output report length, report id byte included (every report is padded to it).
+    pub report_len: usize,
+    /// One report at a time, like Revo's command lock.
+    mu: std::sync::Mutex<()>,
+}
+
+impl HidCommands {
+    /// Opens the HID interface of the composite device `composite` (an instance id from
+    /// [`composite_id`]; the only POP 4 HID interface when `None`). Blocking.
+    pub fn open(composite: Option<&str>) -> io::Result<HidCommands> {
+        let candidates: Vec<String> = hid_paths().into_iter().filter(|p| p.to_ascii_lowercase().contains("vid_2207&pid_110c&mi_04")).collect();
+        let path = match composite {
+            Some(c) => candidates
+                .iter()
+                .find(|p| instance_id(p).and_then(|i| parent_id(&i)).and_then(|i| parent_id(&i)).is_some_and(|g| g.eq_ignore_ascii_case(c)))
+                .cloned(),
+            None if candidates.len() == 1 => candidates.first().cloned(),
+            None => None,
+        }
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("no HID interface of this scanner ({} POP 4 HID interfaces present)", candidates.len())))?;
+        let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            let handle = CreateFileW(
+                PCWSTR(wide.as_ptr()),
+                GENERIC_READ.0 | GENERIC_WRITE.0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAG_OVERLAPPED,
+                None,
+            )
+            .map_err(|e| io_err("opening the HID interface", e))?;
+            let close = |e: io::Error| {
+                let _ = CloseHandle(handle);
+                e
+            };
+            let mut pp = PHIDP_PREPARSED_DATA::default();
+            if !HidD_GetPreparsedData(handle, &mut pp) {
+                return Err(close(io_err("HID interface", "no report descriptor")));
+            }
+            let mut caps = HIDP_CAPS::default();
+            let status = HidP_GetCaps(pp, &mut caps);
+            let _ = HidD_FreePreparsedData(pp);
+            if status != HIDP_STATUS_SUCCESS {
+                return Err(close(io_err("HID interface", format!("HidP_GetCaps {:#x}", status.0))));
+            }
+            let report_len = caps.OutputReportByteLength as usize;
+            // Room for the header and every block the shell sends (shorter than BLOCK, plus NUL).
+            if report_len < hid::HEADER + BLOCK {
+                return Err(close(io_err("HID interface", format!("output report of {report_len} bytes is too short for a command"))));
+            }
+            let event = CreateEventW(None, true, false, PCWSTR::null()).map_err(|e| close(io_err("HID write event", e)))?;
+            Ok(HidCommands { handle: Shared(handle), event: Shared(event), report_len, mu: std::sync::Mutex::new(()) })
+        }
+    }
+}
+
+impl CommandSink for HidCommands {
+    fn send(&self, cmd: &str) -> io::Result<()> {
+        let report = hid::trans_cmd_report(cmd, self.report_len)?;
+        let _one = self.mu.lock().map_err(|_| io::Error::other("HID command mutex poisoned"))?;
+        let (handle, event) = (self.handle.0, self.event.0);
+        unsafe {
+            ResetEvent(event).map_err(|e| io_err("HID write event", e))?;
+            let mut ov = OVERLAPPED { hEvent: event, ..Default::default() };
+            match WriteFile(handle, Some(&report), None, Some(&mut ov)) {
+                Ok(()) => {}
+                Err(e) if e.code() == ERROR_IO_PENDING.to_hresult() => {}
+                Err(e) => return Err(io_err("HID write", e)),
+            }
+            if WaitForSingleObject(event, HID_WRITE_TIMEOUT.as_millis() as u32) != WAIT_OBJECT_0 {
+                // The report buffer must outlive the write: cancel it and wait until it has ended.
+                let _ = CancelIoEx(handle, Some(&ov));
+                let mut n = 0u32;
+                let _ = GetOverlappedResult(handle, &ov, &mut n, true);
+                return Err(io::Error::new(io::ErrorKind::TimedOut, format!("HID write not taken within {} s", HID_WRITE_TIMEOUT.as_secs())));
+            }
+            let mut n = 0u32;
+            GetOverlappedResult(handle, &ov, &mut n, false).map_err(|e| io_err("HID write", e))?;
+            if n as usize != report.len() {
+                return Err(io_err("HID write", format!("{n} of {} bytes written", report.len())));
+            }
+        }
+        Ok(())
+    }
+
+    fn route(&self) -> &'static str {
+        "HID"
+    }
+}
+
+impl Drop for HidCommands {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.handle.0);
+            let _ = CloseHandle(self.event.0);
         }
     }
 }

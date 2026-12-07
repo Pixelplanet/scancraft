@@ -1,7 +1,9 @@
 //! A shell and a file reader over the extension unit's command (selector 7) and file (selectors
-//! 1/2) channels, mirroring `examples/usb_probe.rs::Xu`.
+//! 1/2) channels, mirroring `examples/usb_probe.rs::Xu`. With a [`CommandSink`] the command
+//! blocks go there instead of selector 7 (Revo's HID route on a POP 4, [`super::hid`]); file reads
+//! always use the file channel.
 
-use super::{instance_tag, XuChannel};
+use super::{instance_tag, CommandSink, XuChannel};
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -30,6 +32,8 @@ pub struct UsbShell<C: XuChannel> {
     next: AtomicU64,
     /// This instance's part of every script name ([`instance_tag`]).
     tag: String,
+    /// Where command blocks go instead of selector 7 (the HID interface), if set.
+    commands: Option<std::sync::Arc<dyn CommandSink>>,
 }
 
 impl<C: XuChannel> UsbShell<C> {
@@ -39,7 +43,28 @@ impl<C: XuChannel> UsbShell<C> {
 
     /// `piece_delay` overrides the sleep between long-command pieces (tests use `Duration::ZERO`).
     pub fn with_piece_delay(channel: C, piece_delay: Duration) -> Self {
-        Self { channel, mu: Mutex::new(()), piece_delay, next: AtomicU64::new(0), tag: instance_tag() }
+        Self { channel, mu: Mutex::new(()), piece_delay, next: AtomicU64::new(0), tag: instance_tag(), commands: None }
+    }
+
+    /// Sends every command block to `commands` (the HID interface) instead of selector 7.
+    pub fn with_commands(mut self, commands: std::sync::Arc<dyn CommandSink>) -> Self {
+        self.commands = Some(commands);
+        self
+    }
+
+    /// The route command blocks take, for logs ("HID" or "extension unit").
+    pub fn command_route(&self) -> &'static str {
+        self.commands.as_ref().map_or("extension unit", |c| c.route())
+    }
+
+    /// One command block (shorter than [`BLOCK`]): a HID report when a [`CommandSink`] is set,
+    /// else a NUL-padded selector-7 SET.
+    fn send_block(&self, text: &str) -> io::Result<()> {
+        let block = pad(text)?;
+        match &self.commands {
+            Some(c) => c.send(text),
+            None => self.channel.set(7, &block),
+        }
     }
 
     /// Runs one shell command (ASCII, no NUL). Commands of at most `BLOCK - 1` bytes go straight
@@ -55,7 +80,7 @@ impl<C: XuChannel> UsbShell<C> {
 
     fn command_locked(&self, text: &str) -> io::Result<()> {
         if text.len() < BLOCK {
-            return self.channel.set(7, &pad(text)?);
+            return self.send_block(text);
         }
         // A script file unique to this command: the device runs each block asynchronously, so two
         // long commands sharing one script would truncate and rewrite it after the first `sh` had
@@ -67,10 +92,10 @@ impl<C: XuChannel> UsbShell<C> {
         // anyway would be appended twice by the retry (`KsXu::set`), and the root shell would run
         // a corrupted command. Run the script only once it reads back exactly as written.
         if let Err(e) = self.wait_for_file(&script, text.as_bytes()) {
-            let _ = self.channel.set(7, &pad(&format!("rm -f {script}"))?);
+            let _ = self.send_block(&format!("rm -f {script}"));
             return Err(e);
         }
-        self.channel.set(7, &pad(&format!("sh {script}; rm -f {script}"))?)
+        self.send_block(&format!("sh {script}; rm -f {script}"))
     }
 
     /// Waits (the device runs each block asynchronously) until `path` holds exactly `expected`.
@@ -113,7 +138,7 @@ impl<C: XuChannel> UsbShell<C> {
     }
 
     fn write_locked(&self, path: &str, text: &str) -> io::Result<()> {
-        self.channel.set(7, &pad(&format!(": > {path}"))?)?;
+        self.send_block(&format!(": > {path}"))?;
         // Each piece, quote-escaped, must fit one block itself (no recursion).
         const PREFIX: &str = "printf %s '";
         let suffix = format!("' >> {path}");
@@ -134,7 +159,7 @@ impl<C: XuChannel> UsbShell<C> {
         for p in pieces {
             let line = format!("{PREFIX}{p}{suffix}");
             debug_assert!(line.len() < BLOCK);
-            self.channel.set(7, &pad(&line)?)?;
+            self.send_block(&line)?;
             if !self.piece_delay.is_zero() {
                 std::thread::sleep(self.piece_delay);
             }
@@ -286,6 +311,25 @@ mod tests {
         assert!(cmd.len() >= BLOCK, "the command must take the script path");
         shell.command(&cmd).unwrap();
         assert_eq!(xu.read_path("/tmp/quoted.txt"), format!("it's {long}").into_bytes());
+    }
+
+    #[test]
+    fn with_hid_every_command_block_is_a_report_and_none_goes_to_selector_7() {
+        let xu = FakeXu::new();
+        let shell = UsbShell::with_piece_delay(xu.clone(), Duration::ZERO).with_commands(std::sync::Arc::new(crate::usb::fake::FakeHid(xu.clone())));
+        assert_eq!(shell.command_route(), "HID");
+        shell.command("echo hi > /tmp/hi.txt").unwrap();
+        assert_eq!(xu.read_path("/tmp/hi.txt"), b"hi\n");
+        // A long command: script pieces, read-back through the file channel, `sh`, all over HID.
+        let cmd = format!("echo {} > /tmp/long.txt", "y".repeat(150));
+        shell.command(&cmd).unwrap();
+        assert_eq!(xu.read_path("/tmp/long.txt").len(), 151);
+        shell.write_file("/tmp/w.txt", "it's a file").unwrap();
+        assert_eq!(xu.read_path("/tmp/w.txt"), b"it's a file");
+        assert_eq!(xu.shell_blocks(), 0, "selector 7 never written");
+        assert!(xu.hid_reports() > 5);
+        // The block limit stays the same as on selector 7.
+        assert!(shell.send_block(&"x".repeat(BLOCK)).is_err());
     }
 
     #[test]

@@ -6,6 +6,11 @@
 //! read it, zeros close). The Windows Media Foundation / KS binding that supplies a concrete
 //! [`XuChannel`] and the depth stream is [`windows`] (phase 3, Windows only).
 //!
+//! On a POP 4, Revo Scan sends shell commands as HID output reports instead of selector 7
+//! ([`hid`]); [`UsbShell`] does the same when it is given a [`CommandSink`] (the Windows link opens
+//! the scanner's HID interface for it) and falls back to selector 7 only when none could be
+//! opened. File reads always use the file channel.
+//!
 //! On top of that channel this module builds:
 //! - [`UsbShell`] — run a shell command (short, or via a script written in pieces) and read a file;
 //! - [`UsbControl`] — a [`crate::control::ControlTransport`] that runs every `zx_cmd.cgi` query as
@@ -15,6 +20,7 @@
 
 mod control;
 pub mod frames;
+pub mod hid;
 mod shell;
 #[cfg(windows)]
 pub mod windows;
@@ -51,6 +57,15 @@ impl<T: XuChannel + ?Sized> XuChannel for std::sync::Arc<T> {
     fn set(&self, selector: u32, data: &[u8]) -> io::Result<()> {
         (**self).set(selector, data)
     }
+}
+
+/// Where the shell's command blocks go instead of extension-unit selector 7: Revo's HID
+/// `TRANS_CMD` reports on a POP 4 ([`hid`]). `send` is blocking and returns once the device took
+/// the report; it does not wait for the command to run.
+pub trait CommandSink: Send + Sync {
+    fn send(&self, cmd: &str) -> io::Result<()>;
+    /// For logs: which route the commands take ("HID").
+    fn route(&self) -> &'static str;
 }
 
 #[cfg(test)]

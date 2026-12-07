@@ -15,7 +15,7 @@ fn main() {
 
 #[cfg(windows)]
 fn main() {
-    use scancraft_driver_revopoint::usb::{windows, UsbShell};
+    use scancraft_driver_revopoint::usb::windows;
     use std::time::Duration;
 
     let extra: Vec<String> = std::env::args().skip(1).collect();
@@ -43,7 +43,7 @@ fn main() {
         std::process::exit(2);
     });
     let link = windows::open(None).expect("open the scanner over USB");
-    let shell = UsbShell::new(link.xu.clone());
+    let shell = link.shell();
     shell.command("rm -f /tmp/netinfo.sh /tmp/netinfo.txt").expect("command");
     std::thread::sleep(Duration::from_millis(300));
     shell.write_file("/tmp/netinfo.sh", &script).expect("write script");

@@ -13,7 +13,7 @@ fn main() {
 
 #[cfg(windows)]
 fn main() {
-    use scancraft_driver_revopoint::usb::{windows, UsbShell};
+    use scancraft_driver_revopoint::usb::windows;
     let what = std::env::args().nth(1).unwrap_or_default();
     // One client at a time (HANDOFF §3): not while the app or another tool holds the scanner.
     let _lock = scancraft_driver_revopoint::scanner_lock::ScannerLock::try_acquire("usb_dsplog").unwrap_or_else(|holder| {
@@ -21,7 +21,7 @@ fn main() {
         std::process::exit(2);
     });
     let link = windows::open(None).expect("open the scanner over USB");
-    let shell = UsbShell::new(link.xu.clone());
+    let shell = link.shell();
     match what.as_str() {
         "start" => {
             let script = "while true; do dmesg -c | grep -v -e algo_task -e trigger.end -e hold.status -e rk1608_dev_ -e send.msg.len >> /tmp/dsp.log; sleep 0.2; done\n";

@@ -22,11 +22,13 @@ struct State {
     read_error: bool,
     /// Blocks written to the shell selector (7).
     shell_blocks: usize,
+    /// Commands that came as HID `TRANS_CMD` reports ([`FakeHid`]).
+    hid_reports: usize,
 }
 
 impl FakeXu {
     pub(crate) fn new() -> Self {
-        Self { state: Arc::new(Mutex::new(State { fs: HashMap::new(), answers: HashMap::new(), open: None, read_error: false, shell_blocks: 0 })) }
+        Self { state: Arc::new(Mutex::new(State { fs: HashMap::new(), answers: HashMap::new(), open: None, read_error: false, shell_blocks: 0, hid_reports: 0 })) }
     }
 
     pub(crate) fn set_answer(&self, query: &str, answer: &str) {
@@ -48,6 +50,11 @@ impl FakeXu {
     /// How many blocks were written to the shell selector so far.
     pub(crate) fn shell_blocks(&self) -> usize {
         self.state.lock().unwrap().shell_blocks
+    }
+
+    /// How many commands came as HID reports so far.
+    pub(crate) fn hid_reports(&self) -> usize {
+        self.state.lock().unwrap().hid_reports
     }
 
     /// Every file path that exists now.
@@ -101,6 +108,23 @@ impl XuChannel for FakeXu {
             }
             _ => Ok(()),
         }
+    }
+}
+
+/// The scanner's HID interface on the same fake device: each command is built into a real
+/// `TRANS_CMD` report, parsed back and run like a selector-7 block.
+pub(crate) struct FakeHid(pub(crate) FakeXu);
+
+impl super::CommandSink for FakeHid {
+    fn send(&self, cmd: &str) -> io::Result<()> {
+        let report = super::hid::trans_cmd_report(cmd, 512)?;
+        let text = super::hid::parse_trans_cmd(&report).ok_or_else(|| io::Error::other("malformed TRANS_CMD report"))?;
+        let mut st = self.0.state.lock().unwrap();
+        st.hid_reports += 1;
+        exec_locked(&mut st, &text)
+    }
+    fn route(&self) -> &'static str {
+        "HID"
     }
 }
 
