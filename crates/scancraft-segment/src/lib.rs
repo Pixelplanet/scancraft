@@ -61,7 +61,7 @@ pub use postprocess::{FrameMask, FrameTimings, LostReason, Mask2D, PostprocessCo
 pub use preprocess::{BoxPrompt, FramePrompt, ImageTransform, PointPrompt, ResizeMode};
 pub use project3d::{ColorDepthBuffer, DepthMaskProjection, MultiViewVoter, PointLabel, Project3DConfig};
 pub use runtime::{ActiveProvider, ExecutionPreference, GpuAdapterInfo, OrtRuntime, SelfTestReport, enumerate_dxgi_adapters};
-pub use video::{Sam2VideoSegmenter, VariantBenchmark, VariantSelectionReport};
+pub use video::{DEFAULT_VISION_CACHE_CAP, Sam2VideoSegmenter, VariantBenchmark, VariantSelectionReport};
 
 /// Errors returned by `scancraft-segment`.
 #[derive(Debug, thiserror::Error)]

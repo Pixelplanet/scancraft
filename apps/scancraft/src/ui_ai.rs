@@ -82,6 +82,9 @@ pub fn ai_pack_modal(app: &mut ScanCraftApp, ctx: &egui::Context) {
                     });
                     kit::row(ui, "Backend", |ui| kit::value_text(ui, &status.provider_summary, !status.ready));
                     kit::row(ui, "Live tracking", |ui| kit::value_text(ui, &status.live_variant_summary, !status.live_models_ready));
+                    if let Some(why) = &status.live_models_error {
+                        kit::status_line(ui, &format!("Fast 512 px models missing: {why}"), t.warning);
+                    }
                     if status.ready {
                         kit::row(ui, "Live model", |ui| {
                             let selected_label = match status.live_variant_override {
