@@ -114,12 +114,21 @@ dots, not the lines), which is why the poses of the live scan are fine while the
   calibration (`lib.rs`, `enough`), so enabling it in the app would give **no geometry at all**
   (measured: `laser_marker_replay` shows the pipeline Idle in all 249 frames, 0 keyframes, where
   the default gives 169 tracking frames and 32 keyframes). It is therefore not the default.
-* The factory model (`metroExtra.bin`, 30 blocks x 88 doubles, one per plane) holds the planes.
-  Only a partial decode was found: with the layout (1 leading double, 10 records of v0, v1 and six
-  coefficients, 7 trailing) one block matches one line (block 3, family -) to 0.29 px under
-  `u_right = c0 v^2 + c1 v z + c2 z^2 + c3 v + c4 z + c5` (z = depth in mm in the rectified left
-  frame); the other lines do not, and the surfaces the model gives are not planar (rms about
-  2.5 mm). The layout assumption is wrong somewhere; this stays open (section 7).
+* The factory model (`metroExtra.bin`, 30 blocks x 88 doubles after a 36-byte header) probably holds
+  the planes, but it is **not decoded**. Evidence so far, from the 91 000 desk-true samples of the
+  reference plane (`pass-2`): a block is 1 leading double, 10 records of 8 doubles (v0, v1 and six
+  coefficients of a quadratic in two variables, 2 groups x 5 row bands of 204.8 rows), 7 trailing
+  doubles. Read as `v = c0 u^2 + c1 u z + c2 z^2 + c3 u + c4 z + c5` (u = right rectified column,
+  z = depth in mm, band chosen by v) it predicts the row of two desk lines
+  to under 1 px (178 of 2 027 desk chains; block 18 group 1 and block 6 group 0, both family -).
+  The others do not match any block: their residual runs smoothly through zero *between* two
+  blocks (fractional block index 2.1, 2.5, 3.0, 5.2 for lines 55 px apart), the blocks `k` and
+  `k + 15` repeat the same table in three of the four group combinations, and the planes one gets
+  by sampling the surface are curved (rms 0.1 mm over 10 mm of depth, 4 mm over 300 mm), so the
+  record layout or the meaning of a variable is still wrong. Sampled as planes the blocks do
+  follow the desk (several thousand desk samples within 0.5 mm of one block's surface, family
+  pure for blocks 5 to 8), which says the data is the right data; the planes are not usable
+  without the layout. Next step: the reader in `3DCamera.dll` (section 7, item 3).
 
 ## 6. What changed in the repository
 
@@ -189,6 +198,10 @@ ambiguous, cyan unpaired), `CSV=<file>`, `TOL`, `FRAC`, `ZMIN`, `ZMAX`, `HIST=1`
   158 / 167 frames, app pipeline Idle 80 / Track 169, 32 keyframes. With the reference-aware
   calibration as default the pipeline stayed Idle in 249 frames: that is why it is not the default.
 * New tests: `crates/scancraft-laser/tests/reference_plane.rs` (5; a synthetic static scene with ghost
-  pairings: reference plane found, ghosts classified, old calibration accepts ghost planes,
-  reference-aware does not), unit tests in `check.rs` and `reference.rs`. The workspace test result
-  is in the job's `result.md`.
+  pairings: reference plane found, ghosts classified, the default calibration accepts ghost planes,
+  the reference-aware one does not) and a unit test in `check.rs`. Workspace on Linux
+  (`cargo test --release --workspace`): 1 202 passed, 0 failed, 33 ignored; the replay test above
+  was run separately with `--include-ignored`. The only compiler warning (`connect_lock` unused in
+  the driver) is old and outside this job's scope.
+* Numbers in sections 2 to 4 were measured on the head of this branch (the commit that adds this
+  report); `laser_cross_classify` runs in 4 to 6 s per recording, `CALIBRATE_TO` in 77 to 105 s.
