@@ -435,10 +435,10 @@ pub fn run_full(spec: &RunSpec) -> Finished {
         reported
     };
     let end = scene.frames.last().map_or(0, |f| f.frame_index) + 1;
-    let mut reported_basis = None;
+    let reported_basis;
     match spec.continue_at {
         None => {
-            capture_frames(None, 0, 1, end);
+            reported_basis = capture_frames(None, 0, 1, end);
         }
         Some(c) => {
             reported_basis = capture_frames(None, 0, 1, c.frame);
@@ -802,6 +802,45 @@ mod tests {
         (SimScene::new("hand turn", config, motion, 85), motion)
     }
 
+    #[test]
+    fn a_pass_that_moved_onto_a_hand_turned_object_stays_on_it_when_the_scanner_moves_again() {
+        let (scene, motion) = hand_turn_scene();
+        // The pass begins on the scene (Scanner moves); the user turns the object by hand and
+        // chooses Object moves for it (the card says so); when the scanner moves again they leave
+        // the choice on Automatic. The pose was moved onto the object by the turn (36 deg): the
+        // table and wall in the model are off by that much, so a whole-frame registration cannot hold.
+        let mut spec = RunSpec::new(&scene, MockObject::Block, SceneChoice::ScannerMoves, 0, 0);
+        spec.switch_at = Some((10, SceneChoice::ObjectMoves));
+        spec.switch_then = Some((41, SceneChoice::Automatic));
+        let f = replays_exactly("hand-turn", &spec);
+        let bases: Vec<(u64, TrackBasis)> = f
+            .capture
+            .lock()
+            .unwrap()
+            .live_masks
+            .iter()
+            .filter_map(|e| match e {
+                LiveMaskEvent::Gate { frame_index, decision, basis, .. } if *decision != GateDecision::Hold => Some((*frame_index, *basis)),
+                _ => None,
+            })
+            .collect();
+        let at = bases.iter().position(|b| b.1 == TrackBasis::Object).expect("the pass moves onto the object");
+        assert_eq!(bases[at].0, 10);
+        assert!(bases[..at].iter().all(|b| b.1 == TrackBasis::Scene));
+        // From there it stays on the object: the scanner's later moves cannot take it back.
+        assert!(bases[at..].iter().all(|b| b.1 == TrackBasis::Object), "{bases:?}");
+        assert_eq!(f.reported_basis, Some(TrackBasis::Object));
+        // And the object keeps its place after the turn (judged against the truth; the pose is that
+        // of the sensor in the object's own frame). Measured 17.4 mm and 1.05 deg at worst; on the
+        // scene basis the tracker is lost within a few frames of the switch.
+        let rows = f.capture.lock().unwrap().rows.clone();
+        let errs: Vec<_> = pose_errors(&scene.config, &motion, &rows).into_iter().filter(|e| e.0 >= 41).collect();
+        assert_eq!(errs.len(), 45, "every frame after the turn is aligned: {:?}", f.result);
+        let worst = errs.iter().fold((0.0f32, 0.0f32), |a, e| (a.0.max(e.1), a.1.max(e.2)));
+        assert!(worst.0 < 25.0 && worst.1 < 2.0, "after the turn the pose is off by {worst:?} (mm, deg)");
+        assert_eq!(f.result.lost, 0, "{:?}", f.result);
+    }
+
     /// What a pass that began on the scene does when the object is turned by hand: the user
     /// chooses Object moves at the first turned frame (frame 10), or Automatic finds the turn by
     /// itself. Both lose tracking on the Block: the model made on whole frames holds the table and
@@ -812,16 +851,29 @@ mod tests {
     #[ignore = "a measurement"]
     fn hand_turned_object() {
         let (scene, motion) = hand_turn_scene();
-        for (label, choice, switch) in [("Automatic", SceneChoice::Automatic, None), ("Scanner moves, then Object moves at frame 10", SceneChoice::ScannerMoves, Some((10, SceneChoice::ObjectMoves)))] {
+        type Case = (&'static str, SceneChoice, Option<(u64, SceneChoice)>, Option<(u64, SceneChoice)>);
+        let cases: [Case; 3] = [
+            ("Automatic", SceneChoice::Automatic, None, None),
+            ("Scanner moves, Object moves from frame 10", SceneChoice::ScannerMoves, Some((10, SceneChoice::ObjectMoves)), None),
+            ("Scanner moves, Object moves from frame 10, Automatic from frame 41", SceneChoice::ScannerMoves, Some((10, SceneChoice::ObjectMoves)), Some((41, SceneChoice::Automatic))),
+        ];
+        for (label, choice, switch, then) in cases {
             for object in [MockObject::Block, MockObject::Vase] {
                 let mut spec = RunSpec::new(&scene, object, choice, 0, 0);
                 spec.switch_at = switch;
+                spec.switch_then = then;
                 let f = run_full(&spec);
                 let rows = f.capture.lock().unwrap().rows.clone();
                 let errs = pose_errors(&scene.config, &motion, &rows);
-                let after: Vec<_> = errs.iter().filter(|e| e.0 >= 45).collect();
                 println!("{label} · {object:?}: {}", row("", &f.result));
-                println!("   aligned after frame 45: {} of 41", after.len());
+                let by = |from: u64, to: u64| {
+                    let e: Vec<_> = errs.iter().filter(|e| (from..=to).contains(&e.0)).collect();
+                    (e.len(), e.iter().fold(0.0f32, |m, e| m.max(e.1)), e.iter().fold(0.0f32, |m, e| m.max(e.2)))
+                };
+                for (from, to) in [(1, 9), (10, 40), (41, 85)] {
+                    let (n, mm, deg) = by(from, to);
+                    println!("   frames {from}-{to}: {n} aligned, worst {mm:.1} mm / {deg:.2} deg");
+                }
             }
         }
     }
