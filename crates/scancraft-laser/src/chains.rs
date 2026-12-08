@@ -12,6 +12,8 @@ pub struct Chain {
     pub points: Vec<(f32, f32)>,
     /// Mean `du/dv` in the rectified frame; its sign tells the two cross-line families apart.
     pub slope: f32,
+    /// The same samples in image (unrectified) coordinates, for drawing; same order as `points`.
+    pub raw: Vec<(f32, f32)>,
 }
 
 impl Chain {
@@ -112,29 +114,36 @@ pub fn link(points: &[LinePoint], width: usize, height: usize, camera: Option<&R
         if idx.len() < min_points {
             continue;
         }
-        let mut pts: Vec<(f32, f32)> = idx
+        let mut pts: Vec<((f32, f32), (f32, f32))> = idx
             .iter()
             .map(|&i| {
                 let p = &points[i];
                 match camera {
                     Some(c) => {
                         let (u, v) = c.rectify(p.u as f64, p.v as f64);
-                        (u as f32, v as f32)
+                        ((u as f32, v as f32), (p.u, p.v))
                     }
-                    None => (p.u, p.v),
+                    None => ((p.u, p.v), (p.u, p.v)),
                 }
             })
             .collect();
-        pts.sort_by(|a, b| a.1.total_cmp(&b.1));
+        pts.sort_by(|a, b| a.0 .1.total_cmp(&b.0 .1));
         // One sample per 0.5 rows: Steger may report two neighbouring pixels of a thick line.
         let mut merged: Vec<(f32, f32)> = Vec::with_capacity(pts.len());
-        for p in pts {
+        let mut raw: Vec<(f32, f32)> = Vec::with_capacity(pts.len());
+        for (p, r) in pts {
             match merged.last_mut() {
                 Some(last) if p.1 - last.1 < 0.5 => {
                     last.0 = 0.5 * (last.0 + p.0);
                     last.1 = 0.5 * (last.1 + p.1);
+                    let lr = raw.last_mut().unwrap();
+                    lr.0 = 0.5 * (lr.0 + r.0);
+                    lr.1 = 0.5 * (lr.1 + r.1);
                 }
-                _ => merged.push(p),
+                _ => {
+                    merged.push(p);
+                    raw.push(r);
+                }
             }
         }
         if merged.len() < min_points / 2 + 2 {
@@ -142,7 +151,7 @@ pub fn link(points: &[LinePoint], width: usize, height: usize, camera: Option<&R
         }
         let (first, last) = (merged[0], merged[merged.len() - 1]);
         let slope = (last.0 - first.0) / (last.1 - first.1).max(1e-3);
-        chains.push(Chain { points: merged, slope });
+        chains.push(Chain { points: merged, slope, raw });
     }
     chains.sort_by(|a, b| a.points[0].1.total_cmp(&b.points[0].1));
     chains
