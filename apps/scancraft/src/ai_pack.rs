@@ -1922,14 +1922,22 @@ mod tests {
         assert_ne!(live, post, "AI Segment's clicks must not reset the live mask's SAM memory");
         assert_eq!(live, &engine.live as *const _);
 
-        // Holding the live mask's segmenter (a stream running) does not make AI Segment wait:
-        // it fails or loads on its own (no models here), but returns.
+        // Holding the live mask's segmenter (a stream running) does not make AI Segment wait.
+        // The loader fails at once, so the check does not depend on models installed on this PC
+        // (with them, a real load and self-test can take longer than the timeout).
         let engine = Arc::new(engine);
         let held = engine.live.cell.lock().unwrap();
         let e = Arc::clone(&engine);
-        let res = within_10s(move || e.with_post_scan_fast_segmenter_meta(|_, _| Ok(())));
+        let res = within_10s(move || {
+            e.fast_slot(FastSlotKind::PostScan).with(
+                &e.live_epoch,
+                |_| true,
+                || Err::<LoadedLiveEngine, String>("no models".into()),
+                |_| Ok(()),
+            )
+        });
         drop(held);
-        assert!(res.is_err(), "no models in the test environment");
+        assert!(res.is_err(), "the failing loader's error comes back");
     }
 
     #[test]
