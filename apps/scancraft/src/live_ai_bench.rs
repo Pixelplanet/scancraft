@@ -13,17 +13,36 @@ use scancraft_driver::ScanConfig;
 use scancraft_io::capture::LiveAiSummary;
 use scancraft_segment::{
     ExecutionPreference, FramePrompt, ModelFiles, ModelVariant, OrtRuntime,
-    PostprocessConfig, RuntimeFiles, Sam2VideoSegmenter,
+    RuntimeFiles, Sam2VideoSegmenter,
 };
 use tokio::sync::mpsc;
 
-use crate::ai_pack::{default_ai_root, effective_models_dir, effective_runtime_dir};
+use crate::ai_pack::{
+    default_ai_root, effective_models_dir, effective_runtime_dir, postprocess_config, FastSlotKind,
+};
 use crate::ai_segment::{decode_keyframe, propagate_and_project_3d, run_single_keyframe};
 use crate::capture::{CaptureLog, SessionStart};
 use crate::live_ai::{LiveAction, LiveAiState, LiveBackend, LiveBackendMeta, LiveSession};
 use crate::worker::{new_tracker, scan_worker, WorkerConfig};
 
+/// The live slot's memory gate as the bench runs it (`SCANCRAFT_SAM2_MEMORY_GATE`), for every
+/// result line, so a log says which side of the A/B it is.
+fn gate_label(kind: FastSlotKind) -> &'static str {
+    if postprocess_config(kind).skip_low_quality_memory { "gate=on" } else { "gate=off" }
+}
+
+/// Loads one variant exactly as the app's live slot does: its post-processing settings (memory
+/// gate from `SCANCRAFT_SAM2_MEMORY_GATE`) and its vision cache capacity (none).
+fn load_live_like(ort: &OrtRuntime, files: &ModelFiles) -> Sam2VideoSegmenter {
+    let (mut seg, _) =
+        Sam2VideoSegmenter::load(ort, files, ExecutionPreference::Auto, postprocess_config(FastSlotKind::Live))
+            .expect("load variant");
+    seg.set_vision_cache_capacity(FastSlotKind::Live.vision_cache_capacity());
+    seg
+}
+
 struct RealSingleBackend {
+    gate: &'static str,
     variant: String,
     provider: String,
     summary: String,
@@ -36,6 +55,7 @@ impl RealSingleBackend {
         let provider = seg.provider().to_string();
         let summary = format!("{} · {}", variant.display_name(), provider);
         Self {
+            gate: gate_label(FastSlotKind::Live),
             variant: variant.dir_name().to_string(),
             provider,
             summary,
@@ -189,6 +209,7 @@ fn run_simulator_scenario(
     let cam = frames[0].color.as_ref().unwrap().camera.as_ref().unwrap();
     let (nx, ny) = project_turntable_point_to_frame(target.center_turntable(), &scan_config, &motion, 1, cam);
 
+    let backend_gate = backend.gate;
     let state = Arc::new(LiveAiState::with_backend(backend));
     state.set_enabled(true);
     state.act(LiveAction::Include { nx, ny });
@@ -277,7 +298,8 @@ fn run_simulator_scenario(
 
     let held_frac = if received > 0 { ai_held as f32 * 100.0 / received as f32 } else { 0.0 };
     println!(
-        "[{label}] variant={} provider={} recv={} seg={} skipped={} held={} ({:.1}%) fused={} target={} leak={} ({:.1}%: obj={}, other={}) drift={:.2}mm (max pose error vs truth, separate from the leak) sam={:.1}ms (pre={:.1} vis={:.1} mem_attn={:.1} dec={:.1} mem_enc={:.1} post={:.1}) clone={:.2}ms anchor={:.2}ms overlay={:.2}ms mask_depth={:.2}ms age_mean={:.2} age_max={} held_reasons={:?}",
+        "[{label}] {} variant={} provider={} recv={} seg={} skipped={} held={} ({:.1}%) fused={} target={} leak={} ({:.1}%: obj={}, other={}) drift={:.2}mm (max pose error vs truth, separate from the leak) sam={:.1}ms (pre={:.1} vis={:.1} mem_attn={:.1} dec={:.1} mem_enc={:.1} post={:.1}) clone={:.2}ms anchor={:.2}ms overlay={:.2}ms mask_depth={:.2}ms age_mean={:.2} age_max={} held_reasons={:?}",
+        backend_gate,
         summary.variant.as_deref().unwrap_or("-"),
         summary.provider.as_deref().unwrap_or("-"),
         received,
@@ -335,12 +357,13 @@ fn baseline_first_load_times() {
             &ort,
             &candidates,
             ExecutionPreference::Auto,
-            PostprocessConfig::default(),
+            postprocess_config(FastSlotKind::Live),
         )
         .expect("load_fastest_variant");
         let load_ms = t_load.elapsed().as_secs_f32() * 1000.0;
         println!(
-            "[load] {label}: verify_all={hash_ms:.1} ms, load_fastest_variant={load_ms:.1} ms, total={:.1} ms, chosen={} on {} (bench={:.1} ms)",
+            "[load] {label} {}: verify_all={hash_ms:.1} ms, load_fastest_variant={load_ms:.1} ms, total={:.1} ms, chosen={} on {} (bench={:.1} ms)",
+            gate_label(FastSlotKind::Live),
             hash_ms + load_ms,
             rep.chosen.dir_name(),
             rep.provider,
@@ -367,13 +390,7 @@ fn baseline_simulator_live_mask() {
         let files = model_files_for(variant);
         files.verify_all().unwrap();
         let t0 = Instant::now();
-        let (seg, _rep) = Sam2VideoSegmenter::load(
-            &ort,
-            &files,
-            ExecutionPreference::Auto,
-            PostprocessConfig::default(),
-        )
-        .expect("load variant");
+        let seg = load_live_like(&ort, &files);
         let load_ms = t0.elapsed().as_secs_f32() * 1000.0;
         let backend = Arc::new(RealSingleBackend::new(variant, seg, load_ms));
 
@@ -423,8 +440,9 @@ fn baseline_simulator_live_mask() {
             ious.push(mi.iou_score);
         }
         println!(
-            "[{}-excl] fg_before={} fg_after_excl={} f4_iou={:.3} f4_logit={:.2} follow_ious={:?}",
+            "[{}-excl] {} fg_before={} fg_after_excl={} f4_iou={:.3} f4_logit={:.2} follow_ious={:?}",
             variant.dir_name(),
+            backend.gate,
             fg_before,
             fg_after_excl,
             m4.iou_score,
@@ -489,7 +507,8 @@ fn baseline_post_scan_ai_segment() {
     let (m_cached, _) = run_single_keyframe(&engine, &decoded[0].rgb, &prompt0_b, &picks0, kf0.id).expect("warm cached click");
     let warm_cached_ms = t_warm_cached.elapsed().as_secs_f32() * 1000.0;
     println!(
-        "[postscan 1024] cold_first_click={:.1} ms (sam={:.1} ms, vis={:.1} ms, iou={:.3}), warm_cached_click={:.1} ms (vis={:.1} ms, dec={:.1} ms)",
+        "[postscan 1024] {} cold_first_click={:.1} ms (sam={:.1} ms, vis={:.1} ms, iou={:.3}), warm_cached_click={:.1} ms (vis={:.1} ms, dec={:.1} ms)",
+        gate_label(FastSlotKind::PostScan),
         cold_click_ms,
         m_cold.timings.total_ms,
         m_cold.timings.vision_encoder_ms,
@@ -509,7 +528,8 @@ fn baseline_post_scan_ai_segment() {
     let sam_1024_mean = masks_1024.iter().map(|m| m.timings.total_ms).sum::<f32>() / masks_1024.len() as f32;
     let kept_1024 = labels_1024.iter().filter(|l| **l == scancraft_segment::PointLabel::Object).count();
     println!(
-        "[postscan 1024] propagate_and_project_3d total={:.1} ms, sam_mean={:.1} ms/kf, kept={}/{}, provider={}",
+        "[postscan 1024] {} propagate_and_project_3d total={:.1} ms, sam_mean={:.1} ms/kf, kept={}/{}, provider={}",
+        gate_label(FastSlotKind::PostScan),
         prop_1024_ms, sam_1024_mean, kept_1024, points.len(), prov_1024
     );
 
@@ -529,7 +549,8 @@ fn baseline_post_scan_ai_segment() {
     let min_iou = ious.iter().copied().fold(f32::INFINITY, f32::min);
     let label_agree = labels_1024.iter().zip(&labels_512).filter(|(a, b)| a == b).count();
     println!(
-        "[postscan 512] first_click={click_512_first_ms:.1} ms (iou={:.3}), cached_click={click_512_cached_ms:.1} ms (vis={:.1} ms, dec={:.1} ms), propagate_all18={prop_512_ms:.1} ms, kept={kept_512}/{}, provider={prov_512}, 2d_iou_vs_1024 mean={mean_iou:.4} min={min_iou:.4}, 3d_agree={label_agree}/{} ({:.2}%)",
+        "[postscan 512] {} first_click={click_512_first_ms:.1} ms (iou={:.3}), cached_click={click_512_cached_ms:.1} ms (vis={:.1} ms, dec={:.1} ms), propagate_all18={prop_512_ms:.1} ms, kept={kept_512}/{}, provider={prov_512}, 2d_iou_vs_1024 mean={mean_iou:.4} min={min_iou:.4}, 3d_agree={label_agree}/{} ({:.2}%)",
+        gate_label(FastSlotKind::PostScan),
         m_512_first.iou_score,
         m_512_cached.timings.vision_encoder_ms,
         m_512_cached.timings.mask_decoder_ms,
@@ -592,7 +613,8 @@ fn bench_step2_cached_load_times() {
     let live_cached_ms = t3.elapsed().as_secs_f32() * 1000.0;
     let h_live_cached = verify_hash_compute_count() - h2;
     println!(
-        "[step2] live engine cold={live_cold_ms:.1} ms ({:?}), cached_restart={live_cached_ms:.1} ms (hashes={h_live_cached}, {:?})",
+        "[step2] live engine {} cold={live_cold_ms:.1} ms ({:?}), cached_restart={live_cached_ms:.1} ms (hashes={h_live_cached}, {:?})",
+        gate_label(FastSlotKind::Live),
         cold_meta.as_ref().map(|m| &m.summary),
         cached_meta.as_ref().map(|m| &m.summary)
     );

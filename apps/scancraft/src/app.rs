@@ -778,6 +778,9 @@ pub struct ScanCraftApp {
     /// The running download was asked for by the installer's "on first start" checkbox, so the
     /// dialog also says where it came from.
     pub ai_startup_download: bool,
+    /// An action that replaces the AI engines is running as the current job; see
+    /// [`ScanCraftApp::spawn_engine_job`].
+    engine_replacement_pending: bool,
     pub live_ai: Arc<crate::worker::LiveAiState>,
     pub live_ai_status: Option<(f32, String)>,
     pub live_color_frame_index: Option<u64>,
@@ -1046,6 +1049,7 @@ impl ScanCraftApp {
             ai_status,
             ai_pack_modal: false,
             ai_startup_download: false,
+            engine_replacement_pending: false,
             live_ai,
             live_ai_status: None,
             live_color_frame_index: None,
@@ -3406,12 +3410,11 @@ impl ScanCraftApp {
     }
 
     pub fn download_ai_pack(&mut self) {
-        if self.busy.is_some() {
+        if !self.begin_engine_replacement() {
             return;
         }
-        self.drop_live_lock_for_engine_change();
         let engine = Arc::clone(&self.ai_engine);
-        self.spawn_job(crate::ai_pack::DOWNLOAD_JOB_LABEL, move || {
+        self.spawn_engine_job(crate::ai_pack::DOWNLOAD_JOB_LABEL, move || {
             // Off the UI thread: unloading waits for a model load or a running frame.
             engine.unload();
             match crate::ai_pack::download_pack() {
@@ -3431,6 +3434,39 @@ impl ScanCraftApp {
         if self.live_ai.is_enabled() {
             self.live_ai.reset();
         }
+    }
+
+    /// The start of every action that replaces the AI engines (download, install from a folder,
+    /// remove, variant change, benchmark). False when it must not start: another job runs, or a
+    /// live preview / capture is using the live segmenter (the message says so).
+    fn begin_engine_replacement(&mut self) -> bool {
+        if self.busy.is_some() {
+            return false;
+        }
+        if let Some(why) = self.live_model_change_blocked() {
+            self.say(Tone::Warning, why);
+            return false;
+        }
+        true
+    }
+
+    /// [`spawn_job`](Self::spawn_job) for a job that replaces the AI engines. When its result
+    /// arrives (success or failure: the job unloads the engines first) the live engines are marked
+    /// out of date and the live lock is dropped, see
+    /// [`finish_engine_replacement`](Self::finish_engine_replacement).
+    fn spawn_engine_job(&mut self, label: &str, job: impl FnOnce() -> JobResult + Send + 'static) {
+        self.engine_replacement_pending = true;
+        self.spawn_job(label, job);
+        if self.busy.is_none() {
+            self.engine_replacement_pending = false;
+        }
+    }
+
+    /// The engine was really replaced: the live slots reload on their next use and the object the
+    /// live mask had locked needs a new click.
+    fn finish_engine_replacement(&mut self) {
+        self.ai_engine.invalidate_live();
+        self.drop_live_lock_for_engine_change();
     }
 
     /// The installer's "Download the AI models (about 380 MB) on first start" task: its checkbox
@@ -3481,12 +3517,11 @@ impl ScanCraftApp {
     }
 
     pub fn install_ai_pack_from(&mut self, folder: std::path::PathBuf) {
-        if self.busy.is_some() {
+        if !self.begin_engine_replacement() {
             return;
         }
-        self.drop_live_lock_for_engine_change();
         let engine = Arc::clone(&self.ai_engine);
-        self.spawn_job("Installing AI models", move || {
+        self.spawn_engine_job("Installing AI models", move || {
             engine.unload();
             match crate::ai_pack::install_from_folder(&folder) {
                 Ok(status) => JobResult::AiPackUpdated {
@@ -3504,11 +3539,11 @@ impl ScanCraftApp {
     }
 
     pub fn remove_ai_pack(&mut self) {
-        if self.busy.is_some() {
+        if !self.begin_engine_replacement() {
             return;
         }
         let engine = Arc::clone(&self.ai_engine);
-        self.spawn_job("Removing AI models", move || match crate::ai_pack::remove_pack(&engine) {
+        self.spawn_engine_job("Removing AI models", move || match crate::ai_pack::remove_pack(&engine) {
             Ok(status) => JobResult::AiPackUpdated {
                 ok: true,
                 message: "Removed the downloaded AI models".to_string(),
@@ -3519,12 +3554,11 @@ impl ScanCraftApp {
     }
 
     pub fn download_live_512_pack(&mut self) {
-        if self.busy.is_some() {
+        if !self.begin_engine_replacement() {
             return;
         }
-        self.drop_live_lock_for_engine_change();
         let engine = Arc::clone(&self.ai_engine);
-        self.spawn_job("Downloading 512 px Live AI models", move || {
+        self.spawn_engine_job("Downloading 512 px Live AI models", move || {
             engine.unload();
             match crate::ai_pack::download_live_512_pack() {
                 Ok(status) => JobResult::AiPackUpdated {
@@ -3544,18 +3578,18 @@ impl ScanCraftApp {
     }
 
     pub fn download_mem4_live_pack(&mut self) {
-        if self.busy.is_some() {
+        if !self.begin_engine_replacement() {
             return;
         }
-        self.drop_live_lock_for_engine_change();
         let engine = Arc::clone(&self.ai_engine);
-        self.spawn_job("Downloading 512 px mem4 AI models", move || {
+        self.spawn_engine_job("Downloading 512 px mem4 AI models", move || {
             engine.unload();
             match crate::ai_pack::download_mem4_live_pack() {
                 Ok(status) => JobResult::AiPackUpdated {
-                    ok: status.mem4_models_ready && status.live_models_error.is_none(),
-                    message: if let Some(why) = &status.live_models_error {
-                        format!("Some 512 px mem4 AI models are missing: {why}")
+                    ok: status.mem4_models_ready && status.optional_models_error.is_none(),
+                    // Optional models: a note, not the live warning (live tracking runs on mem2).
+                    message: if let Some(why) = &status.optional_models_error {
+                        format!("Optional mem4 models missing: {why}")
                     } else if status.mem4_models_ready {
                         format!("Optional 512 px mem4 AI models verified ({:.0} MB total)", status.total_mb())
                     } else {
@@ -3572,21 +3606,17 @@ impl ScanCraftApp {
     /// loaded segmenter, so swapping it under a running Live Preview or capture would cut the mask.
     fn live_model_change_blocked(&self) -> Option<&'static str> {
         self.live_stream_running()
-            .then_some("Stop the live preview or scan before changing the live AI model")
+            .then_some("Stop the live preview or scan before changing the AI models")
     }
 
     pub fn set_live_ai_variant(&mut self, variant: Option<scancraft_segment::ModelVariant>) {
-        if self.busy.is_some() {
-            return;
-        }
-        if let Some(why) = self.live_model_change_blocked() {
-            self.say(Tone::Warning, why);
+        if !self.begin_engine_replacement() {
             return;
         }
         match self.ai_engine.set_live_variant_override(variant) {
             Ok(()) => {
                 let had_lock = self.live_ai.is_enabled();
-                self.drop_live_lock_for_engine_change();
+                self.finish_engine_replacement();
                 // The loaded engine is out of date now: load the chosen variant in the background
                 // instead of stalling the next stream's first frame.
                 self.ai_engine.warm_up_live();
@@ -3600,16 +3630,11 @@ impl ScanCraftApp {
     }
 
     pub fn rebenchmark_live_ai(&mut self) {
-        if self.busy.is_some() {
+        if !self.begin_engine_replacement() {
             return;
         }
-        if let Some(why) = self.live_model_change_blocked() {
-            self.say(Tone::Warning, why);
-            return;
-        }
-        self.drop_live_lock_for_engine_change();
         let engine = Arc::clone(&self.ai_engine);
-        self.spawn_job("Benchmarking live AI models", move || match engine.rebenchmark_live() {
+        self.spawn_engine_job("Benchmarking live AI models", move || match engine.rebenchmark_live() {
             Ok(status) => JobResult::AiPackUpdated {
                 ok: status.ready,
                 message: format!("Live AI benchmark: {}", status.live_variant_summary),
@@ -4319,6 +4344,11 @@ impl ScanCraftApp {
         }
         while let Ok(result) = self.job_rx.try_recv() {
             self.busy = None;
+            // One job at a time: a result that arrives while an engine replacement is pending is
+            // that job's (even a failed one has unloaded the engines already).
+            if std::mem::take(&mut self.engine_replacement_pending) {
+                self.finish_engine_replacement();
+            }
             // The state before the job goes on the undo stack only if the job changed it: a job
             // that failed or changed nothing leaves the history as it was.
             if let Some(snapshot) = self.pending_undo.take().filter(|_| Self::changes_geometry(&result)) {
