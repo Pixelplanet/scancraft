@@ -554,8 +554,8 @@ pub fn scan_live_ai_controls(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
         }
         let mut erode = app.settings.live_ai_erode;
         if ui
-            .checkbox(&mut erode, "Trim mask edge when lagging")
-            .on_hover_text("Shrinks stale masks by a few pixels to keep background points out during fast motion")
+            .checkbox(&mut erode, "Trim mask edge")
+            .on_hover_text("Shrinks the mask edge to keep background points out: 2 px when the mask is fresh, up to a few more when it lags behind the camera. Costs a thin rim of the object (about 5 % of the points); turn off to keep every edge point")
             .changed()
         {
             app.settings.live_ai_erode = erode;

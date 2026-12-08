@@ -169,7 +169,7 @@ pub struct Settings {
     pub add_project_path: String,
     /// Optional live SAM 2.1 segmentation of RGB frames while capturing.
     pub live_ai_segment: bool,
-    /// Erode stale live AI masks slightly with age when lagging behind the camera.
+    /// Erode live AI masks at the edge: 2 px when fresh, more with age when lagging behind the camera.
     pub live_ai_erode: bool,
 }
 

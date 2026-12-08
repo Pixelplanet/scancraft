@@ -13,7 +13,7 @@ the skip and a measurement; 5 is this report.
 
 | # | Finding | Verdict | Evidence |
 |---|---|---|---|
-| 1 | Automatic can switch back from Object to Scene after the object moved | **Held, fixed.** A pass that has fused one frame on the Object basis stays there: `worker::track_basis_after(model, frame)` is `Object` as soon as one frame was fused on the object, and whatever the choice (Automatic or Scanner moves) is afterwards, the worker keeps registering the cut (`pinned`). The detector no longer votes Scene on such a pass. | worker test `a_pass_that_fused_a_frame_on_the_object_stays_on_it_whatever_the_choice_is_after` (old: switches to Scene and loses the model); truth-harness test `a_pass_that_moved_onto_a_hand_turned_object_stays_on_it_when_the_scanner_moves_again` |
+| 1 | Automatic can switch back from Object to Scene after the object moved | **Held, partly fixed** (corrected after the code review, see "Review fixes"): fixed once a frame was fused on the object, **not** when the detector itself has to make the first switch Scene → Object on a hand-turned object (section 4). A pass that has fused one frame on the Object basis stays there: `worker::track_basis_after(model, frame)` is `Object` as soon as one frame was fused on the object, and whatever the choice (Automatic or Scanner moves) is afterwards, the worker keeps registering the cut (`pinned`). The detector no longer votes Scene on such a pass. | worker test `a_pass_that_fused_a_frame_on_the_object_stays_on_it_whatever_the_choice_is_after` (old: switches to Scene and loses the model); truth-harness test `a_pass_that_moved_onto_a_hand_turned_object_stays_on_it_when_the_scanner_moves_again` |
 | 2 | The model basis lives in the worker; Continue Pass and reopened passes lose it | **Held, fixed.** `ScanUpdate.track_basis` tells the app what the pass's model was made on; it is stored in `PassMeta.track_basis` and saved as the optional `track_basis` field of the pass record (old files have none; old programs ignore it). `PassMeta::model_basis()` falls back to folding the recorded gate events when the field is missing (`Legacy` gives `None`). Continue Pass hands it to `worker::scan_worker_in(.., model_basis)`. | project test `the_basis_a_pass_was_tracked_on_is_saved_and_old_files_have_none`; truth test `a_continued_pass_keeps_the_basis_its_model_was_made_on` (old: the second session starts on Scene); app test `continuing_a_pass_tracked_on_the_object_keeps_it_on_the_object_also_after_reopening` (capture, Continue, save, reopen, Continue again; with `model_basis = None` in the Continue path the second session logs `[Scene x5]`) |
 | 3 | The detector compares across track-only gaps | **Held, fixed.** `SceneDetector::observe(frame_index, scene, object)` works on the frames' own indices: a gap under 5 frames since the last comparison returns early; over 10 frames (several track-only or held frames) the stored reference is dropped and the frame becomes the new reference; a frame with too little object to compare is retried after 5 frames, not at every frame. `forget()` on a held frame. | scene_basis tests `frames_are_compared_by_their_index_and_a_gap_starts_a_new_reference`, `a_frame_with_too_little_to_compare_is_not_sampled_again_at_once` |
 | 4 | Detector cost in every mode | **Held, fixed; the report's "57 ms inside 66 ms" was wrong, see section 3.** The detector is skipped when it cannot matter (`detector_matters`: Automatic and not pinned, or a fixed choice that could still be switched; on a pinned Object pass it only adopts the basis) and builds clouds only for the reference and compare frames. | `detector_and_pipeline_cost` (ignored measurement) |
@@ -65,8 +65,9 @@ shows the tracker's own noise floor, not an effect of the AI; the AI only decide
 **Age-0 erosion (the optional point).** Adopted: `AGE0_ERODE_PX = 2` (`live_ai.rs`), applied to a mask that
 answers its own frame. The checkbox label "Trim mask edge when lagging" (`ui_ai.rs`) is now wrong in that
 it also trims at lag 0; I changed only the tooltip of Scanner moves, not the label (the AI status rows
-are out of scope). Cost of the 2 px: a mask that is exactly right loses a 2 px rim of the object
-(about 1-2 mm at the working distance).
+are out of scope; changed in the review fixes). Cost of the 2 px: a mask that is exactly right loses a 2 px rim of the object
+(about 1-2 mm at the working distance). Measured in "Review fixes" below: 4.5-8.7 % of the keyframe points and up to 17 % of the merged cloud.
+The checkbox label is now "Trim mask edge" (was "... when lagging") with a tooltip that says so.
 
 ## 3. Detector cost (finding 4), corrected
 
@@ -126,3 +127,54 @@ cargo test --release -p scancraft live_ai_truth -- --ignored --nocapture leak_by
 cargo test --release -p scancraft live_ai_truth -- --ignored --nocapture hand_turned_object # about 50 s
 cargo test --release -p scancraft scene_basis -- --ignored --nocapture detector_and_pipeline_cost
 ```
+
+## 7. Review fixes (code review of the branch, 2026-12-08)
+
+The reviewer found three issues; each was checked against the code first.
+
+**1. (medium) Finding 1 only partly fixed - holds.** The review is right: the pin helps only after a frame
+was fused on the Object basis; the truth tests that pass are driven by the *user* choosing Object moves at
+frame 10 (the first turned frame, so there is no offset to bridge). Automatic on the same scene still loses
+the Block (26 of 85 aligned, none after frame 45; rerun in this round at the same numbers) and the Vase stays
+on Scene (119 mm mean). The ~10 frames fused on the scene basis while the object was already turning (the
+smear) were not measured or discarded either. What was done:
+
+* The verdict table says "partly fixed" and section 4 stays the description of what is open.
+* Tried: switching on the first piece of evidence (`SWITCH_TO_OBJECT` 2 -> 1, i.e. after about one
+  comparison, a smaller turn): worse (Block 11 of 85, tracking lost after 2 aligned frames of the turn). So
+  the failure is not only the size of the turn at the switch: a registration of the object's cut against a
+  model that also holds the table and wall fails already at a few degrees. Reverted.
+* A real fix needs the tracker side (a pose hint accumulated from the detector's object motion, or the
+  model rebased on the object at the switch, and the same recorded for the replay): outside this job's files.
+* New ignored test `live_ai_truth::tests::automatic_follows_a_hand_turned_object` is the failing test of
+  the detector path (Automatic, nobody chooses anything): it fails now with the numbers above and is the one
+  a fix has to turn green. The stale doc comment of `hand_turned_object` (it said the user's choice loses
+  tracking too) is corrected.
+
+**2. (low) Age-0 erosion cost unmeasured - holds, measured.** `erosion_cost` (new ignored measurement,
+`cargo test --release -p scancraft live_ai_truth -- --ignored --nocapture erosion_cost`, 56 s) compares the
+fused points on the object with the erosion off and on, a mask that is exactly right (lag 0, no edge error,
+Scanner moves on handheld scenes, Object moves on the turntable):
+
+| scene | object | on-object keyframe points off / on | merged cloud off / on |
+|---|---|---|---|
+| handheld still | Vase | 28638 / 27282 (-4.7 %) | 16400 / 15480 (-5.6 %) |
+| handheld orbit 15 fps | Vase | 1725958 / 1642214 (-4.9 %) | 32456 / 26833 (-17.3 %) |
+| handheld orbit 15 fps | Canister | 917365 / 858668 (-6.4 %) | 20649 / 17463 (-15.4 %) |
+| handheld orbit 15 fps | Block | 511930 / 472930 (-7.6 %) | 8824 / 7720 (-12.5 %) |
+| handheld orbit 6.5 fps (POP 4) | Canister | 626621 / 587488 (-6.2 %) | 19423 / 16143 (-16.9 %) |
+| handheld orbit 6.5 fps (POP 4) | Block | 313524 / 286119 (-8.7 %) | 8180 / 7130 (-12.8 %) |
+| turntable 15 fps | Vase | 1035439 / 988435 (-4.5 %) | 27092 / 25489 (-5.9 %) |
+| turntable 15 fps | Canister | 305255 / 287523 (-5.8 %) | 13173 / 12080 (-8.3 %) |
+| turntable 15 fps | Block | 413134 / 391523 (-5.2 %) | 9318 / 8995 (-3.5 %) |
+
+Aligned frames are the same with and without it. So the default change costs 4.5-8.7 % of the keyframe
+points (a thin rim; the merged cloud, which also counts what other views add, shows 3.5-17 %) against the
+leak it stops (8 of 48 rows over 1 % off-object before, 2 after). Kept as the default because points off the
+object are what the user cannot see and cannot easily remove; the cost is visible and the checkbox turns the
+whole erosion off. Label and tooltip are renamed ("Trim mask edge"; the tooltip names the 2 px and the
+cost). Not measured: whether the lost rim matters for meshing.
+
+**3. (low) Last commit authored `agent-pool` - holds, cannot be changed.** `9786842` was committed with the
+sandbox's default identity and is already pushed; rewriting it needs a force-push, which the rules forbid.
+The commits of this round use the AGENTS.md author. Left as is; squash on merge into `dev` as usual.

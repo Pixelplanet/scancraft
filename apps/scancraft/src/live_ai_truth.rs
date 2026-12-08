@@ -561,6 +561,48 @@ mod tests {
         ]
     }
 
+    /// What the 2 px erosion of a mask that answers its own frame costs: the fused points on the
+    /// object (keyframe points, and the tracker's merged cloud) with and without it, on a mask that
+    /// is exactly right (lag 0, no edge error). Review of 2026-12-08, finding 2.
+    /// `cargo test --release -p scancraft live_ai_truth -- --ignored --nocapture erosion_cost`.
+    #[test]
+    #[ignore = "a measurement, about two minutes in release"]
+    fn erosion_cost() {
+        println!("\n| scene | object | choice | on-object keyframe points off / on | merged cloud off / on | aligned off / on |");
+        println!("|---|---|---|---|---|---|");
+        for (scene, objects) in scenes() {
+            for object in objects {
+                let choice = if scene.config.turntable_mode == TurntableMode::HandheldFreeform { SceneChoice::ScannerMoves } else { SceneChoice::ObjectMoves };
+                let mut got = Vec::new();
+                for erosion in [false, true] {
+                    let mut spec = RunSpec::new(&scene, object, choice, 0, 0);
+                    spec.no_erosion = !erosion;
+                    let f = run_full(&spec);
+                    let merged = {
+                        let t = f.tracker.lock().unwrap();
+                        t.flush();
+                        t.fused_points().len()
+                    };
+                    got.push((f.result.fused - f.result.off_object, merged, f.result.aligned));
+                }
+                let pct = |a: usize, b: usize| if a == 0 { 0.0 } else { (b as f32 - a as f32) * 100.0 / a as f32 };
+                println!(
+                    "| {} | {object:?} | {} | {} / {} ({:+.1}%) | {} / {} ({:+.1}%) | {} / {} |",
+                    scene.name,
+                    choice.label(),
+                    got[0].0,
+                    got[1].0,
+                    pct(got[0].0, got[1].0),
+                    got[0].1,
+                    got[1].1,
+                    pct(got[0].1, got[1].1),
+                    got[0].2,
+                    got[1].2
+                );
+            }
+        }
+    }
+
     /// Where the leak of an old mask is stopped (review of 2026-12-07, finding 5): the age erosion
     /// or the occlusion check of the warp, and what the tracker does without the AI at all.
     /// `cargo test --release -p scancraft live_ai_truth -- --ignored --nocapture leak_by_cause`.
@@ -841,11 +883,32 @@ mod tests {
         assert_eq!(f.result.lost, 0, "{:?}", f.result);
     }
 
+    /// Known failure (review of 2026-12-08, finding 1): Automatic, with no choice by the user, on a
+    /// pass whose object is turned by hand after 9 frames of scanner motion. The detector switches
+    /// to the object late, and the tracker is lost on the Block (26 of 85 frames aligned, none after
+    /// frame 45). The pin of `track_basis_after` does not help: no frame was fused on the object
+    /// before the switch. This is the test a fix of the switch (a pose hint, or a model rebased on
+    /// the object, both in the tracker) has to turn green.
+    #[test]
+    #[ignore = "known failure: the detector's switch to a hand-turned object loses tracking (report 2026-12-08-ai-track-fixes.md section 4)"]
+    fn automatic_follows_a_hand_turned_object() {
+        let (scene, motion) = hand_turn_scene();
+        let spec = RunSpec::new(&scene, MockObject::Block, SceneChoice::Automatic, 0, 0);
+        let f = run_full(&spec);
+        let rows = f.capture.lock().unwrap().rows.clone();
+        let errs = pose_errors(&scene.config, &motion, &rows);
+        let after = errs.iter().filter(|e| e.0 >= 41).count();
+        assert!(f.result.aligned >= 80 && after >= 40 && f.result.lost <= 2, "Automatic lost the hand-turned Block: {:?}", f.result);
+        let worst = errs.iter().filter(|e| e.0 >= 41).fold(0.0f32, |m, e| m.max(e.1));
+        assert!(worst < 25.0, "after the turn the pose is off by {worst} mm");
+    }
+
     /// What a pass that began on the scene does when the object is turned by hand: the user
-    /// chooses Object moves at the first turned frame (frame 10), or Automatic finds the turn by
-    /// itself. Both lose tracking on the Block: the model made on whole frames holds the table and
-    /// wall, the object-only registration finds them in front of it (visibility conflict) and the
-    /// tracker is lost within three frames; see the report (2026-12-08-ai-track-fixes.md §1).
+    /// chooses Object moves at the first turned frame (frame 10: tracking holds, 85 of 85 frames),
+    /// or Automatic finds the turn by itself (it does not: the detector switches only after 14-21
+    /// deg of turn, and the object-only registration then fails against a model that holds the
+    /// object at its old pose; Block 26 of 85, none after frame 45). See the report
+    /// (2026-12-08-ai-track-fixes.md §4) and `automatic_follows_a_hand_turned_object`.
     /// `cargo test --release -p scancraft live_ai_truth -- --ignored --nocapture hand_turned_object`.
     #[test]
     #[ignore = "a measurement"]
