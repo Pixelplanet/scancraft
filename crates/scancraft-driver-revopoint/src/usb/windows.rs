@@ -259,7 +259,21 @@ pub fn open(serial: Option<&str>) -> io::Result<UsbLink> {
 impl UsbLink {
     /// The media transport of this link's depth camera.
     pub(crate) fn media(&self) -> UsbMedia {
-        UsbMedia { control: self.source.clone(), link: self.link.clone(), rgb_link: self.rgb_link.clone(), hint: Hint::default(), readers: Readers::default() }
+        UsbMedia {
+            control: self.source.clone(),
+            link: self.link.clone(),
+            rgb_link: self.rgb_link.clone(),
+            commands_on_hid: self.commands_on_hid(),
+            hint: Hint::default(),
+            readers: Readers::default(),
+        }
+    }
+
+    /// Whether shell commands go as HID reports (Revo's route). Without it they go over
+    /// extension-unit selector 7, where laser starts wedged the extension unit about one run in
+    /// four, so the laser modes are not offered ([`crate::modes::pop4_modes_usb_for`]).
+    pub fn commands_on_hid(&self) -> bool {
+        self.hid.is_some()
     }
 
     /// A shell on this link: command blocks as HID reports when the HID interface is open, else
@@ -548,6 +562,8 @@ pub(crate) struct UsbMedia {
     control: Arc<Source>,
     link: String,
     rgb_link: Option<String>,
+    /// Shell commands go as HID reports (`UsbLink::commands_on_hid`); decides which modes open.
+    commands_on_hid: bool,
     /// Why the depth camera could not be opened for the current stream, if it could not.
     hint: Hint,
     /// Reader threads still running (a stopped stream's reader ends up to a few seconds later).
@@ -862,13 +878,14 @@ impl UsbMedia {
 }
 
 /// Why this link does not open a stream of `layout`: the capability table decides
-/// ([`crate::modes::usb_refusal`], from `pop4_modes_usb`); `experimental` (the
-/// `SCANCRAFT_EXPERIMENTAL_MODES` switch, as in `start_scan`) opens every layout it knows.
-fn refused_over_usb(layout: FrameLayout, experimental: bool) -> Option<String> {
+/// ([`crate::modes::usb_refusal_for`], from `pop4_modes_usb_for`, which depends on the command
+/// route); `experimental` (the `SCANCRAFT_EXPERIMENTAL_MODES` switch, as in `start_scan`) opens
+/// every layout it knows.
+fn refused_over_usb(layout: FrameLayout, commands_on_hid: bool, experimental: bool) -> Option<String> {
     if experimental {
         return None;
     }
-    crate::modes::usb_refusal(layout)
+    crate::modes::usb_refusal_for(layout, commands_on_hid)
 }
 
 /// `MJPG` (the colour camera's JPEG format).
@@ -902,7 +919,7 @@ fn read_frame(reader: &IMFSourceReader) -> Result<Option<Vec<u8>>, String> {
 
 impl MediaTransport for UsbMedia {
     fn supports(&self, spec: &StreamSpec) -> Result<(), String> {
-        if let Some(why) = refused_over_usb(spec.layout, crate::modes::experimental_modes()) {
+        if let Some(why) = refused_over_usb(spec.layout, self.commands_on_hid, crate::modes::experimental_modes()) {
             return Err(why);
         }
         match uvc_format(spec) {
@@ -1103,10 +1120,23 @@ mod tests {
     #[test]
     fn the_transport_opens_what_the_capability_table_offers() {
         for layout in [FrameLayout::DepthIrPair, FrameLayout::StripeSpeckle, FrameLayout::JpegIrPair, FrameLayout::DotsAndLines] {
-            assert_eq!(refused_over_usb(layout, false), None, "{layout:?} runs over USB");
+            assert_eq!(refused_over_usb(layout, true, false), None, "{layout:?} runs over USB");
         }
-        assert!(refused_over_usb(FrameLayout::IrSlotPairs, false).is_some(), "VCSEL is not offered over USB");
-        assert_eq!(refused_over_usb(FrameLayout::IrSlotPairs, true), None, "the experimental switch opens VCSEL for live checks");
+        assert!(refused_over_usb(FrameLayout::IrSlotPairs, true, false).is_some(), "VCSEL is not offered over USB");
+        assert_eq!(refused_over_usb(FrameLayout::IrSlotPairs, true, true), None, "the experimental switch opens VCSEL for live checks");
+    }
+
+    /// Without the HID command route the laser streams are refused, the others still open, and
+    /// the experimental switch is the explicit opt-in.
+    #[test]
+    fn without_the_hid_route_the_transport_refuses_the_laser_streams() {
+        for layout in [FrameLayout::JpegIrPair, FrameLayout::DotsAndLines] {
+            assert!(refused_over_usb(layout, false, false).is_some(), "{layout:?} without HID");
+            assert_eq!(refused_over_usb(layout, false, true), None, "{layout:?} with the experimental switch");
+        }
+        for layout in [FrameLayout::DepthIrPair, FrameLayout::StripeSpeckle] {
+            assert_eq!(refused_over_usb(layout, false, false), None, "{layout:?} without HID");
+        }
     }
 
     #[test]
