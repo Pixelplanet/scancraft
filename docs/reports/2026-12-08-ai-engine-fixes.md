@@ -79,6 +79,7 @@ print the gate state; the post-scan one always shows `gate=off`.
   was only compiled (`#[ignore]` tests).
 - The live runner still reads the epoch per frame inside `worker.rs` / `live_ai.rs` (out of scope); the lock
   reset is done by the app when the replacement finishes, as before, just at the right moment.
-- A stream cannot start while an engine job runs only if the start buttons honour `busy`; this was not
-  changed here. If one does start, the lock reset at the end of the job simply asks for a new click.
+- `start_preview` / `start_scan` do not check `busy` (grep found no check), so a stream can start while an
+  engine job runs; not changed here (outside scope). Then the lock reset at the end of the job only asks for
+  a new click, and the stream's next frame reloads the engine.
 - `load_engine` (1024 px) now saves through the locked update as well; its behaviour is otherwise unchanged.
