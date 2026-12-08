@@ -44,6 +44,34 @@ See result.md for the counts. New: `capture::tests::a_tracking_log_without_the_c
 `app::tests::an_ai_masked_pass_whose_colour_came_late_replays_identically` (the existing
 `an_ai_masked_simulator_pass_records_live_masks_and_replays_identically` shares its body).
 
-## 4. Open
+## 4. Measurements
 
-- Passes recorded before this change cannot be repaired: their pairing is not known.
+- Simulator pass, Feature tracking + colour texture, every 3rd frame's colour late
+  (`MockMotion { period_ms: 40, late_color_every: Some(3) }`, 25 processed frames):
+  with the logged pairing `color_differs 0`, translation max 0.00008 mm, rotation max 0.00001 deg,
+  0 frames in another state. With the replay's pairing forced back to the old rule (the only
+  change to the code, then reverted): `color_differs: 8` of 25 frames, test fails on the
+  assertion. Poses do not differ there because Feature tracking does not read the colour; the
+  simulator offers no Color tracking mode (its capabilities list Feature and Marker), so
+  the pose effect itself is **not reproduced here**, only the pairing difference. The real
+  Cross Lines + Color / VCSEL + Color passes (0-1.2 mm median, 4-26 mm max) were not re-run: they
+  are not in a published test set and have no pairing log.
+- AI-masked replay (`live_mask.bin`): `an_ai_masked_simulator_pass_records_live_masks_and_replays_identically`
+  and the new `an_ai_masked_pass_whose_colour_came_late_replays_identically` (every 4th frame has
+  no colour, so it is held) pass at < 0.0001 mm. The late-colour AI test also passes with the old
+  rule: held frames do not reach the tracker, so it guards the path rather than proving the fix.
+- `usb-pop4-v1` (`SCANCRAFT_USB_DATA`, `cargo test -p scancraft --release usb_recordings_replay -- --ignored`):
+  passes. cross-marker 120 frames max 0.00007 mm / 0.00001 deg, single-marker 117 frames
+  0.00008 mm, vcsel-feature 20 frames 0.0084 mm / 0.0031 deg, 0 frames in another state, 0 colour
+  differences (the passes have no colour; they predate the column, so their pairing reads as not logged).
+
+Measured on this branch's head (see result.md for the commit).
+
+## 5. Open
+
+- Passes recorded before this change cannot be repaired: their pairing is not known. The replay
+  says so (`colour pairing: ... paired by the driver's rule`).
+- Re-record one Cross Lines + Color pass on a real scanner and replay it: the expected result is
+  0.000 mm like the marker passes. Not possible in the pool.
+- Track-only pairing (live AI mask) is stored in `capture.json` and rewritten with it every 30 s;
+  a long masked scan adds about 20 bytes per held frame.
