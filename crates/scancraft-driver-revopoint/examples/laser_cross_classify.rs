@@ -15,7 +15,7 @@
 //! `PATTERN=single` for a Single Line recording, `LIVE_ONLY=<tracking.csv>` classify only the frames the
 //! app processed (the rows of the log), `PNG_DIR=<dir>` + `PNG_FRAMES=1,5,9` draw those frames
 //! (left image, chains: green matched, red paired but no plane, orange ambiguous, cyan unpaired),
-//! `CALIBRATE_TO=<file>` calibrate the planes once from all laser frames, write them and stop, `CAL_REF=1` calibrate with `CalibrationParams::reference_aware()` (distinct places, reference plane; the default is the app's calibration), `REFERENCE=1` find a reference plane and judge the planes in use against it, `CSV=<file>` per-frame table, `DUMP_CLOUD=<file>` every output point (optical frame), `DUMP_PLANES=<file>` write the planes in use at the end, `TOL=<mm>` / `FRAC=<0..1>` override the plane tolerance /
+//! `CALIBRATE_TO=<file>` calibrate the planes once from all laser frames, write them and stop, `CAL_REF=1` calibrate with `CalibrationParams::reference_aware()` (distinct places, reference plane; the default is the app's calibration), `VALIDATE=1` run the live stored-plane check, `REFERENCE=1` find a reference plane and judge the planes in use against it, `CSV=<file>` per-frame table, `DUMP_CLOUD=<file>` every output point (optical frame), `DUMP_PLANES=<file>` write the planes in use at the end, `TOL=<mm>` / `FRAC=<0..1>` override the plane tolerance /
 //! min plane fraction, `ZMIN` / `ZMAX` the depth window, `HIST=1` print the histogram of the best
 //! plane fraction of every paired chain.
 
@@ -216,7 +216,8 @@ fn ghost_check(frames: &[scancraft_laser::planes::FrameCandidates], reference: &
             dz[dz.len() / 10]
         );
     }
-    let again = scancraft_laser::reference::find_reference_plane(&rest, tol);
+    // The search without the margin: the question is whether such a plane exists at all.
+    let again = scancraft_laser::reference::search_reference_planes(&rest, tol).map(|s| s.best);
     println!("second search without the pairings on the reference plane (do the ghosts of both families share a plane?): {again:?}");
 }
 
@@ -295,6 +296,8 @@ fn main() {
     if std::env::var_os("CAL_REF").is_some() {
         laser.calibration = scancraft_laser::planes::CalibrationParams::reference_aware();
     }
+    // VALIDATE=1: the live stored-plane check / cache gate (off by default in the library).
+    laser.validate_stored_planes = std::env::var_os("VALIDATE").is_some();
     if let Some(v) = env_f32("TOL") {
         laser.params.plane_tolerance_mm = v;
     }
@@ -515,8 +518,22 @@ fn main() {
     if want_reference {
         let tol = laser.params.plane_tolerance_mm;
         let t = std::time::Instant::now();
-        let r = scancraft_laser::reference::find_reference_plane(&ref_frames, tol);
+        let search = scancraft_laser::reference::search_reference_planes(&ref_frames, tol);
+        let r = search.filter(|s| s.is_clear()).map(|s| s.best);
         println!("\nreference plane over {} laser frames ({:.2} s): {r:?}", ref_frames.len(), t.elapsed().as_secs_f32());
+        if let Some(s) = search {
+            println!("  best {:?}\n  runner-up {:?}\n  clear (best >= {}x runner-up in the weaker family): {}", s.best, s.runner_up, scancraft_laser::reference::CLEAR_MARGIN, s.is_clear());
+        }
+        if let Some(p) = laser.planes() {
+            println!("fit residuals of the planes in use (stretches matched to each plane over the laser frames):");
+            let (mut pts, mut sq) = (0usize, 0f64);
+            for r in scancraft_laser::reference::plane_fit_residuals(p, &ref_frames, tol, laser.params.min_plane_fraction) {
+                println!("  plane {:2} family {:+}: {:4} stretches, {:6} points, rms {:.3} mm (points within 2x tol: {:.3} mm)", r.plane, r.family, r.stretches, r.points, r.rms_mm, r.kept_rms_mm);
+                pts += r.points;
+                sq += (r.rms_mm as f64).powi(2) * r.points as f64;
+            }
+            println!("  all planes: {pts} points, rms {:.3} mm", (sq / pts.max(1) as f64).sqrt());
+        }
         if let Some(r) = r {
             ghost_check(&ref_frames, &r, tol);
         }
