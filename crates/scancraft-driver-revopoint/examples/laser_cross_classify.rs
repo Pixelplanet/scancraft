@@ -15,7 +15,7 @@
 //! `PATTERN=single` for a Single Line recording, `LIVE_ONLY=<tracking.csv>` classify only the frames the
 //! app processed (the rows of the log), `PNG_DIR=<dir>` + `PNG_FRAMES=1,5,9` draw those frames
 //! (left image, chains: green matched, red paired but no plane, orange ambiguous, cyan unpaired),
-//! `CSV=<file>` per-frame table, `DUMP_PLANES=<file>` write the planes in use at the end, `TOL=<mm>` / `FRAC=<0..1>` override the plane tolerance /
+//! `CSV=<file>` per-frame table, `DUMP_CLOUD=<file>` every output point (optical frame), `DUMP_PLANES=<file>` write the planes in use at the end, `TOL=<mm>` / `FRAC=<0..1>` override the plane tolerance /
 //! min plane fraction, `ZMIN` / `ZMAX` the depth window, `HIST=1` print the histogram of the best
 //! plane fraction of every paired chain.
 
@@ -160,6 +160,8 @@ fn main() {
     let png_dir = std::env::var("PNG_DIR").ok();
     let mut csv = std::env::var("CSV").ok().map(|_| String::from("frame,device_ms,stage,family_pos,family_neg,left_samples,right_samples,left_chains,right_chains,candidates,paired_chains,no_plane_chains,ambiguous,matched,matched_pos,matched_neg,points,plane_hits\n"));
     let hist = std::env::var_os("HIST").is_some();
+    // DUMP_CLOUD=<file.csv>: every output point as `frame,x,y,z` in the optical frame (mm).
+    let mut cloud_csv = std::env::var("DUMP_CLOUD").ok().map(|_| String::from("frame,x,y,z\n"));
 
     let mut per_stage: BTreeMap<&'static str, usize> = BTreeMap::new();
     let mut plane_hit_frames: BTreeMap<usize, usize> = BTreeMap::new();
@@ -170,6 +172,9 @@ fn main() {
     let mut frac_hist = [0usize; 11];
     let mut family_stage: BTreeMap<(&'static str, &'static str), usize> = BTreeMap::new();
     let mut prev_family = "";
+    // Crossing check: the previous frame's cloud and dominant family.
+    let mut prev_cloud: Option<(i8, scancraft_core::PointCloud)> = None;
+    let mut crossing_diffs: Vec<f32> = Vec::new();
     let mut runs: Vec<(String, usize)> = Vec::new();
     scancraft_driver_revopoint::offline::decode_recording(&config, Arc::new(calibration), main, None::<std::fs::File>, |frame| {
         let n = frame.frame_index as usize;
@@ -207,6 +212,12 @@ fn main() {
         if !in_live {
             return true;
         }
+        if let Some(c) = cloud_csv.as_mut() {
+            for p in &result.cloud.points {
+                let q = p.position; // scanner frame (x, y forward, z up) -> optical (x, -z, y)
+                c.push_str(&format!("{n},{:.2},{:.2},{:.2}\n", q[0], -q[2], q[1]));
+            }
+        }
         let s = &result.stats;
         let st = stage(s);
         total += 1;
@@ -228,6 +239,21 @@ fn main() {
         rejects.mid_depth_out += r.mid_depth_out;
         rejects.too_few_points += r.too_few_points;
         rejects.median_depth_out += r.median_depth_out;
+        let dom: i8 = match s.left_chains_by_family {
+            [p, n] if p > 2 * n => 1,
+            [p, n] if n > 2 * p => -1,
+            _ => 0,
+        };
+        if dom != 0 && !result.cloud.is_empty() {
+            if let Some((pf, pc)) = &prev_cloud {
+                if *pf == -dom {
+                    crossing_diffs.extend(scancraft_laser::check::crossing_depth_differences(pc, &result.cloud, 0.0007));
+                }
+            }
+            prev_cloud = Some((dom, result.cloud.clone()));
+        } else {
+            prev_cloud = None;
+        }
         chains_left += s.left_chains;
         chains_paired += s.left_chains_paired;
         chains_matched += s.matched_chains;
@@ -272,6 +298,9 @@ fn main() {
     if let (Ok(p), Some(c)) = (std::env::var("CSV"), csv) {
         std::fs::write(p, c).expect("csv");
     }
+    if let (Ok(path), Some(c)) = (std::env::var("DUMP_CLOUD"), cloud_csv) {
+        std::fs::write(path, c).expect("cloud dump");
+    }
     if let (Ok(path), Some(p)) = (std::env::var("DUMP_PLANES"), laser.planes()) {
         std::fs::write(path, serde_json::to_string_pretty(p).unwrap()).expect("planes dump");
     }
@@ -284,6 +313,15 @@ fn main() {
     println!("frames with geometry {geometry_frames}/{total}, {:.0} points per geometry frame", points_total as f32 / geometry_frames.max(1) as f32);
     println!("\nleft chains (all frames): {chains_left}; paired {chains_paired}; matched to a plane {chains_matched}; paired but no plane {chains_no_plane}; ambiguous {chains_ambiguous}");
     println!("chain-pair rejects: {rejects:?}");
+    let cr = scancraft_laser::check::CrossingReport::from_differences(crossing_diffs);
+    println!(
+        "crossing check (adjacent frames of opposite family, 1 px): {} crossings, {} within 0.5 mm ({:.0} %), {} within 2 mm, median |dz| {:.2} mm",
+        cr.crossings,
+        cr.within_0_5_mm,
+        cr.agreement() * 100.0,
+        cr.within_2_mm,
+        cr.median_mm
+    );
     println!("\nplane hits (frames with >= 1 matched chain / matched chains):");
     if let Some(p) = laser.planes() {
         for (k, pl) in p.planes.iter().enumerate() {

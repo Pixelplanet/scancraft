@@ -6,6 +6,7 @@
 //! Output is in the scanner frame (+X right, +Y forward, +Z up), mm, like
 //! `DepthMap::to_point_cloud`.
 
+pub mod check;
 pub mod chains;
 pub mod normals;
 pub mod planes;

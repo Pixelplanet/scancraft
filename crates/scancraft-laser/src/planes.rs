@@ -119,11 +119,14 @@ pub struct CalibrationParams {
     pub min_offset_mm: f32,
     /// Distinct supporting line stretches a plane needs.
     pub min_support: usize,
+    /// Stretches whose centroids are closer than this (mm) are one stretch: frames of a static
+    /// scene repeat them. 0 counts every candidate.
+    pub same_place_mm: f32,
 }
 
 impl Default for CalibrationParams {
     fn default() -> Self {
-        Self { tolerance_mm: 0.5, min_spread_mm: 0.15, min_offset_mm: 15.0, min_support: 4 }
+        Self { tolerance_mm: 0.5, min_spread_mm: 0.15, min_offset_mm: 15.0, min_support: 4, same_place_mm: 4.0 }
     }
 }
 
@@ -138,14 +141,34 @@ impl LaserPlaneSet {
     pub fn calibrate(frames: &[FrameCandidates], params: &CalibrationParams) -> Self {
         // Flatten: (frame, left chain) identifies a line stretch.
         struct Item<'a> {
-            stretch: (usize, usize),
+            /// (frame, left chain): all pairings of one chain are one stretch when claimed.
+            chain: (usize, usize),
             family: i8,
             points: &'a [Vec3],
+            /// Where the stretch is (camera frame): stretches within `same_place_mm` of each
+            /// other are one piece of evidence.
+            centroid: Vec3,
         }
+        /// Number of distinct places among the centroids, greedily (a stretch is new when it
+        /// is farther than `radius` from every one counted).
+        fn distinct_places(centroids: &[Vec3], radius: f32) -> usize {
+            let mut kept: Vec<Vec3> = Vec::new();
+            for c in centroids {
+                if radius <= 0.0 || kept.iter().all(|k| k.distance(*c) > radius) {
+                    kept.push(*c);
+                }
+            }
+            kept.len()
+        }
+        // Support counts distinct places, not frames: a stretch still in the same place in the
+        // next frame (a static scene) is the same evidence however many frames show it. Counted
+        // per frame, four frames of one stretch were enough for `min_support` and a plane that
+        // one wrong pairing of it defined became a "calibrated" plane.
         let mut items = Vec::new();
         for (fi, f) in frames.iter().enumerate() {
             for (c, &fam) in f.candidates.iter().zip(&f.families) {
-                items.push(Item { stretch: (fi, c.left), family: fam, points: &c.points });
+                let centroid = c.points.iter().copied().sum::<Vec3>() / c.points.len().max(1) as f32;
+                items.push(Item { chain: (fi, c.left), family: fam, points: &c.points, centroid });
             }
         }
         let mut hypotheses = Vec::new();
@@ -161,17 +184,16 @@ impl LaserPlaneSet {
         loop {
             let mut best: Option<(usize, Vec3, f32, i8)> = None;
             for &(n, d, fam) in &hypotheses {
-                let mut stretches = std::collections::HashSet::new();
-                for it in &items {
-                    if it.family != fam || used.contains(&it.stretch) || stretches.contains(&it.stretch) {
-                        continue;
-                    }
-                    if percentile_distance(it.points, n, d, 0.9) < params.tolerance_mm {
-                        stretches.insert(it.stretch);
-                    }
-                }
-                if best.as_ref().is_none_or(|b| stretches.len() > b.0) {
-                    best = Some((stretches.len(), n, d, fam));
+                // One place per chain: a chain's several pairings that fit are not more evidence.
+                let mut seen = std::collections::HashSet::new();
+                let places: Vec<Vec3> = items
+                    .iter()
+                    .filter(|it| it.family == fam && !used.contains(&it.chain) && percentile_distance(it.points, n, d, 0.9) < params.tolerance_mm && seen.insert(it.chain))
+                    .map(|it| it.centroid)
+                    .collect();
+                let count = distinct_places(&places, params.same_place_mm);
+                if best.as_ref().is_none_or(|b| count > b.0) {
+                    best = Some((count, n, d, fam));
                 }
             }
             let Some((count, n, d, fam)) = best else { break };
@@ -182,9 +204,9 @@ impl LaserPlaneSet {
             let mut pts = Vec::new();
             let mut claimed = Vec::new();
             for it in &items {
-                if it.family == fam && !used.contains(&it.stretch) && percentile_distance(it.points, n, d, 0.9) < params.tolerance_mm {
+                if it.family == fam && !used.contains(&it.chain) && percentile_distance(it.points, n, d, 0.9) < params.tolerance_mm {
                     pts.extend_from_slice(it.points);
-                    claimed.push(it.stretch);
+                    claimed.push(it.chain);
                 }
             }
             let (n2, d2, _, _) = fit_plane(&pts).unwrap_or((n, d, 0.0, 0.0));
