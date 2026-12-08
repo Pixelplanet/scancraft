@@ -180,17 +180,16 @@ fn matches_truth(set: &LaserPlaneSet) -> (usize, usize) {
 #[test]
 fn calibration_on_a_static_scene_gives_only_true_planes() {
     let frames = frames(24, true, &[5]);
-    let set = LaserPlaneSet::calibrate(&frames, &CalibrationParams::default());
+    let set = LaserPlaneSet::calibrate(&frames, &CalibrationParams::reference_aware());
     let (right, wrong) = matches_truth(&set);
     assert!(right >= 4, "only {right} true planes: {set:?}");
     assert_eq!(wrong, 0, "ghost planes calibrated: {set:?}");
 }
 
 #[test]
-fn calibration_as_before_counts_a_static_stretch_in_every_frame_and_accepts_ghost_planes() {
+fn the_default_calibration_counts_a_static_stretch_in_every_frame_and_accepts_ghost_planes() {
     let frames = frames(24, true, &[5]);
-    let old = CalibrationParams { same_place_mm: 0.0, use_reference: false, ..CalibrationParams::default() };
-    let set = LaserPlaneSet::calibrate(&frames, &old);
+    let set = LaserPlaneSet::calibrate(&frames, &CalibrationParams::default());
     let (_, wrong) = matches_truth(&set);
     assert!(wrong >= 1, "the old calibration is expected to accept ghost planes on this scene: {set:?}");
 }

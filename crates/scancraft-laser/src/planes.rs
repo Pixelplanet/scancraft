@@ -131,9 +131,28 @@ pub struct CalibrationParams {
     pub require_reference_line: bool,
 }
 
+/// The calibration the app has always run: every frame's stretch counts as evidence and there is
+/// no reference plane. Kept as the default so that the live result does not change; see
+/// [`CalibrationParams::reference_aware`] for the stricter one.
 impl Default for CalibrationParams {
     fn default() -> Self {
-        Self { tolerance_mm: 0.5, min_spread_mm: 0.15, min_offset_mm: 15.0, min_support: 4, same_place_mm: 4.0, use_reference: true, min_support_with_reference: 2, require_reference_line: true }
+        Self { tolerance_mm: 0.5, min_spread_mm: 0.15, min_offset_mm: 15.0, min_support: 4, same_place_mm: 0.0, use_reference: false, min_support_with_reference: 2, require_reference_line: true }
+    }
+}
+
+impl CalibrationParams {
+    /// Counts distinct places instead of frames and uses a reference plane (a surface both
+    /// families lie on) to drop ghost pairings, accepting only planes a reference line lies in
+    /// and that the reference plane does not contradict. Meant for a calibration over a whole
+    /// recording of a static scene (`laser_cross_classify` with `CAL_REF=1`), where the default
+    /// accepts ghost planes.
+    ///
+    /// Measured on `usb-pop4-v1` `cross-marker/pass-2`: it accepts 1 plane (the default 16 to 28,
+    /// mostly ghosts), far below the 4 the online path needs, so it is **not** the default and
+    /// changes nothing in the app. A static scene cannot give a full plane set; see
+    /// `docs/reports/2026-12-07-cross-lines-coverage.md`.
+    pub fn reference_aware() -> Self {
+        Self { same_place_mm: 4.0, use_reference: true, ..Self::default() }
     }
 }
 
@@ -260,6 +279,7 @@ impl LaserPlaneSet {
             planes.retain(|pl| {
                 let single = Self { planes: vec![*pl] };
                 let a = crate::reference::agreement(&single, frames, r, params.tolerance_mm, 0.85);
+                log::debug!("laser plane calibration: family {:+} support {} on reference chains: {} right, {} wrong", pl.family, pl.support, a.agree, a.contradict);
                 a.contradict * 10 <= a.agree + a.contradict
             });
             if planes.len() < before {

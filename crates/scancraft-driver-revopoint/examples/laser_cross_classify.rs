@@ -15,7 +15,7 @@
 //! `PATTERN=single` for a Single Line recording, `LIVE_ONLY=<tracking.csv>` classify only the frames the
 //! app processed (the rows of the log), `PNG_DIR=<dir>` + `PNG_FRAMES=1,5,9` draw those frames
 //! (left image, chains: green matched, red paired but no plane, orange ambiguous, cyan unpaired),
-//! `CALIBRATE_TO=<file>` calibrate the planes once from all laser frames, write them and stop, `CAL_OLD=1` calibrate online as before 2026-12-07 (every frame's stretch counts, no reference plane), `REFERENCE=1` find a reference plane and judge the planes in use against it, `CSV=<file>` per-frame table, `DUMP_CLOUD=<file>` every output point (optical frame), `DUMP_PLANES=<file>` write the planes in use at the end, `TOL=<mm>` / `FRAC=<0..1>` override the plane tolerance /
+//! `CALIBRATE_TO=<file>` calibrate the planes once from all laser frames, write them and stop, `CAL_REF=1` calibrate with `CalibrationParams::reference_aware()` (distinct places, reference plane; the default is the app's calibration), `REFERENCE=1` find a reference plane and judge the planes in use against it, `CSV=<file>` per-frame table, `DUMP_CLOUD=<file>` every output point (optical frame), `DUMP_PLANES=<file>` write the planes in use at the end, `TOL=<mm>` / `FRAC=<0..1>` override the plane tolerance /
 //! min plane fraction, `ZMIN` / `ZMAX` the depth window, `HIST=1` print the histogram of the best
 //! plane fraction of every paired chain.
 
@@ -139,10 +139,8 @@ fn main() {
         Some(p) => LaserLineDepth::with_planes(pattern, p.clone()),
         None => LaserLineDepth::without_cache(pattern),
     };
-    if std::env::var_os("CAL_OLD").is_some() {
-        // The calibration as it was before 2026-12-07: every frame's stretch counts, no reference plane.
-        laser.calibration.same_place_mm = 0.0;
-        laser.calibration.use_reference = false;
+    if std::env::var_os("CAL_REF").is_some() {
+        laser.calibration = scancraft_laser::planes::CalibrationParams::reference_aware();
     }
     if let Some(v) = env_f32("TOL") {
         laser.params.plane_tolerance_mm = v;
@@ -173,11 +171,7 @@ fn main() {
             true
         })
         .expect("replay");
-        let mut cp = laser.calibration;
-        if std::env::var_os("CAL_OLD").is_some() {
-            cp.same_place_mm = 0.0;
-            cp.use_reference = false;
-        }
+        let cp = laser.calibration;
         let t = std::time::Instant::now();
         let set = LaserPlaneSet::calibrate(&frames, &cp);
         println!("calibrated {} planes from {} laser frames in {:.1} s", set.planes.len(), frames.len(), t.elapsed().as_secs_f32());
