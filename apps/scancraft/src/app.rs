@@ -12117,7 +12117,9 @@ mod tests {
         let root = dir.join("work");
         let orphan = root.join("captures").join(format!("{}-1", dead_pid()));
         pump(&mut app, Duration::from_secs(10), "the capture files", &|_| crate::capture::read(&staging, 1).is_some_and(|l| l.rows.len() >= 5));
-        copy_tree(&staging, &orphan);
+        // The capture writer may still replace its files (written under a temporary name, then
+        // renamed) while we copy: copy again until one pass sees no file vanish.
+        assert!((0..20).any(|_| copy_tree(&staging, &orphan)), "the staging folder kept changing while copied");
         let mut next = self::app();
         next.prefs.work_root = Some(root.clone());
         next.check_leftovers();
@@ -12132,16 +12134,29 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
+    /// Copies a folder tree; `false` when a file or folder vanished while it was copied (a writer
+    /// replaced it under a temporary name), so the caller can copy again.
+    fn copy_tree(from: &std::path::Path, to: &std::path::Path) -> bool {
         std::fs::create_dir_all(to).unwrap();
-        for e in std::fs::read_dir(from).unwrap().flatten() {
+        let mut complete = true;
+        let entries = match std::fs::read_dir(from) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
+            Err(e) => panic!("reading {}: {e}", from.display()),
+        };
+        for e in entries.flatten() {
             let t = to.join(e.file_name());
             if e.path().is_dir() {
-                copy_tree(&e.path(), &t);
+                complete &= copy_tree(&e.path(), &t);
             } else {
-                std::fs::copy(e.path(), t).unwrap();
+                match std::fs::copy(e.path(), &t) {
+                    Ok(_) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => complete = false,
+                    Err(err) => panic!("copying {}: {err}", e.path().display()),
+                }
             }
         }
+        complete
     }
 
     #[test]
