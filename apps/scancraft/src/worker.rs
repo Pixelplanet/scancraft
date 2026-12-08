@@ -277,6 +277,23 @@ pub fn new_tracker(config: &WorkerConfig) -> SharedTracker {
 /// ended. The tracker belongs to the pass and outlives this worker; while `paused` is set frames
 /// are previewed but not registered, so the model only changes while the user is capturing.
 pub async fn scan_worker(
+    frames: mpsc::Receiver<SensorFrame>,
+    ui: mpsc::Sender<ScanUpdate>,
+    config: WorkerConfig,
+    scan_config: scancraft_driver::ScanConfig,
+    tracker: SharedTracker,
+    paused: Arc<AtomicBool>,
+    live_ai: Arc<LiveAiState>,
+    capture: Option<(crate::capture::SharedCapture, usize)>,
+) -> WorkerEndReason {
+    scan_worker_in(frames, ui, config, scan_config, tracker, paused, live_ai, capture, None).await
+}
+
+/// [`scan_worker`] for a pass whose model was begun earlier (Continue Pass, a reopened project):
+/// `model_basis` is what the tracker's model was made on (`PassMeta::track_basis`). A worker
+/// reports the basis it settled on in [`ScanUpdate::track_basis`], to be kept with the pass.
+#[allow(clippy::too_many_arguments)]
+pub async fn scan_worker_in(
     mut frames: mpsc::Receiver<SensorFrame>,
     ui: mpsc::Sender<ScanUpdate>,
     config: WorkerConfig,
@@ -285,6 +302,7 @@ pub async fn scan_worker(
     paused: Arc<AtomicBool>,
     live_ai: Arc<LiveAiState>,
     capture: Option<(crate::capture::SharedCapture, usize)>,
+    model_basis: Option<TrackBasis>,
 ) -> WorkerEndReason {
     // The scan mode decides how frames become geometry and poses (docs/architecture/scan-sessions.md).
     let mut pipeline = match scancraft_pipeline::pipeline_for(&scan_config, config.min_mm, config.max_mm) {
@@ -309,11 +327,19 @@ pub async fn scan_worker(
     // option there (the table and the wall do not move).
     let volume = pipeline.selects_volume();
     let can_scene = can_split && !volume;
-    // The basis of the first frame fused. A model made from the cut alone holds no background, so
-    // a whole-frame registration (an inlier ratio of about the object's share of the frame) would
-    // fail against it and the pass would be lost for good: such a pass stays on the object. The
-    // other way round works (the cut is part of a model made from whole frames).
-    let mut model_basis: Option<TrackBasis> = None;
+    // What the tracker's model was made on: the basis of the first frame fused, or of the pass's
+    // earlier captures. A model made from the cut alone holds no background, so a whole-frame
+    // registration (an inlier ratio of about the object's share of the frame) would fail against
+    // it and the pass would be lost for good: such a pass stays on the object. The other way round
+    // works (the cut is part of a model made from whole frames).
+    // A pass that began on the scene and then fused a frame on the object is on the object from
+    // there: its pose was moved onto the object (an object turned by hand), so the background of
+    // the early frames is off by the turn and a whole-frame registration would fail or lock onto
+    // it (`track_basis_after`).
+    let mut model_basis: Option<TrackBasis> = model_basis;
+    // The basis to report to the app (once, and again when it changes).
+    let mut reported_basis: Option<TrackBasis> = model_basis;
+    let mut carried_basis: Option<TrackBasis> = None;
     let mut detector = SceneDetector::new(
         if scan_config.turntable_mode == scancraft_driver::TurntableMode::HandheldFreeform { TrackBasis::Scene } else { TrackBasis::Object },
         config.min_mm,
@@ -371,26 +397,34 @@ pub async fn scan_worker(
                 SceneChoice::Automatic if can_scene => detector.basis(),
                 _ => TrackBasis::Object,
             };
-            let basis = if model_basis == Some(TrackBasis::Object) { TrackBasis::Object } else { wanted };
+            let pinned = model_basis == Some(TrackBasis::Object);
+            let basis = if pinned { TrackBasis::Object } else { wanted };
+            // Only Automatic with a basis still open needs the detector's answer.
+            let detector_matters = automatic && can_scene && !pinned;
             ai.set_basis(basis);
-            ai.set_basis_auto(automatic && can_scene);
+            ai.set_basis_auto(detector_matters);
             ai.set_tracking_started(history.started());
             let mask_dev_needed = ai.needs_warp_pose(frame.frame_index, frame.timestamp_ms);
             rel_pose = mask_dev_needed.and_then(|mask_dev| history.predict_rel(mask_dev, frame.frame_index));
             let mask_depth = mask_dev_needed.and_then(|mask_dev| depth_history.iter().rfind(|&&(idx, _)| idx == mask_dev).map(|(_, d)| d));
             match ai.gate(frame.depth.as_ref(), frame.color.as_ref(), frame.frame_index, frame.timestamp_ms, cuts_depth, rel_pose, mask_depth) {
                 Gate::Masked(cut) => {
-                    model_basis.get_or_insert(basis);
-                    // The detector watches in every mode, so that Automatic, chosen later, resumes with
-                    // what it has seen; a fixed choice is what it then starts from.
+                    // The detector only works while its answer can matter: Automatic, with the
+                    // pass not yet on the object. Otherwise it keeps no reference (that costs two
+                    // whole point clouds per comparison) and starts from the basis in force when
+                    // Automatic comes back.
                     if can_scene {
-                        if let Some(whole) = frame.depth.as_ref() {
-                            detector.observe(whole, Some(&cut));
-                        }
-                        if !automatic || model_basis == Some(TrackBasis::Object) {
-                            detector.adopt(basis);
+                        match frame.depth.as_ref() {
+                            Some(whole) if detector_matters => {
+                                detector.observe(frame.frame_index, whole, Some(&cut));
+                            }
+                            _ => {
+                                detector.forget();
+                                detector.adopt(basis);
+                            }
                         }
                     }
+                    model_basis = track_basis_after(model_basis, basis);
                     if crate::worker::cut_replaces_depth(basis, volume) {
                         frame.depth = Some(cut);
                     } else {
@@ -409,14 +443,16 @@ pub async fn scan_worker(
                 Gate::Hold => {
                     hold_for_ai = true;
                     if can_scene {
-                        if let Some(whole) = frame.depth.as_ref() {
-                            detector.observe(whole, None);
-                        }
-                        if !automatic || model_basis == Some(TrackBasis::Object) {
+                        detector.forget();
+                        if !detector_matters {
                             detector.adopt(basis);
                         }
                     }
                 }
+            }
+            if model_basis != reported_basis {
+                reported_basis = model_basis;
+                carried_basis = model_basis;
             }
             if let Some((c, seg)) = capture.as_ref() {
                 let evs = ai.take_recorded_events(*seg as u32);
@@ -571,10 +607,12 @@ pub async fn scan_worker(
             seed,
             overlay,
             rates,
+            track_basis: carried_basis.take(),
         };
         match ui.try_send(update) {
             Ok(()) => {}
             Err(mpsc::error::TrySendError::Full(update)) => {
+                carried_basis = update.track_basis;
                 carried_points = update.new_points;
                 carried_keyframes = update.keyframes;
                 carried_rgb_keyframes = update.rgb_keyframes;
@@ -645,6 +683,17 @@ fn log_frame(
 }
 
 const POSE_HISTORY_CAP: usize = 64;
+
+/// What a pass's model was made on after a frame fused on `frame`. The first frame sets it, and a
+/// frame on the object sets it for good (see `scan_worker_in`). Shared with the app, which keeps
+/// the answer with the pass.
+pub(crate) fn track_basis_after(model: Option<TrackBasis>, frame: TrackBasis) -> Option<TrackBasis> {
+    match (model, frame) {
+        (_, TrackBasis::Object) => Some(TrackBasis::Object),
+        (None, b) => Some(b),
+        (m, _) => m,
+    }
+}
 
 /// Whether the cut of the depth image replaces the frame's depth (the tracker registers the
 /// object only) or is only what is fused (the frame stays whole: the scene basis, and a turntable
@@ -846,6 +895,7 @@ pub async fn preview_worker(mut frames: mpsc::Receiver<PreviewFrame>, ui: mpsc::
             seed: None,
             overlay: None,
             rates: None,
+            track_basis: None,
         };
         match ui.try_send(update) {
             Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
@@ -965,11 +1015,14 @@ mod tests {
 
     impl Harness {
         fn new(backend: Arc<dyn LiveBackend>, enabled: bool) -> Self {
+            Self::with_config(backend, enabled, scancraft_driver::ScanConfig { color_texture: true, ..Default::default() })
+        }
+
+        fn with_config(backend: Arc<dyn LiveBackend>, enabled: bool, config: scancraft_driver::ScanConfig) -> Self {
             let rt = tokio::runtime::Runtime::new().unwrap();
             let live = Arc::new(LiveAiState::with_backend(backend));
             live.set_lockstep(true);
             live.set_enabled(enabled);
-            let config = scancraft_driver::ScanConfig { color_texture: true, ..Default::default() };
             let tracker = new_tracker(&worker_config());
             let (frames, rx) = mpsc::channel(4);
             let (tx, updates) = mpsc::channel(64);
@@ -1041,6 +1094,40 @@ mod tests {
             assert!(u.tracking.is_some());
         }
         assert!(h.fused() > 0);
+    }
+
+    #[test]
+    fn a_pass_that_fused_a_frame_on_the_object_stays_on_it_whatever_the_choice_is_after() {
+        use crate::live_ai::SceneChoice;
+        // A handheld pass begins on the scene; the object is then turned by hand (the user picks
+        // Object moves) and the tracker's pose follows the object, so the table and wall of the
+        // first frames are off by the turn: the pass cannot go back to registering whole frames,
+        // however the choice is set afterwards.
+        let config = scancraft_driver::ScanConfig { color_texture: true, turntable_mode: scancraft_driver::types::TurntableMode::HandheldFreeform, ..Default::default() };
+        let mut h = Harness::with_config(FakeBackend::new(OBJECT), true, config);
+        h.live.set_scene_choice(SceneChoice::ScannerMoves);
+        click(&h);
+        let mut bases = Vec::new();
+        let mut step = |h: &mut Harness, choice: SceneChoice, frames: usize| {
+            h.live.set_scene_choice(choice);
+            for _ in 0..frames {
+                h.feed();
+                bases.push((choice, h.live.hud().basis, h.live.hud().basis_auto));
+            }
+        };
+        step(&mut h, SceneChoice::ScannerMoves, 3);
+        step(&mut h, SceneChoice::ObjectMoves, 2);
+        step(&mut h, SceneChoice::ScannerMoves, 2);
+        step(&mut h, SceneChoice::Automatic, 2);
+        use scancraft_io::live_mask::TrackBasis::{Object, Scene};
+        let seen: Vec<_> = bases.iter().map(|b| b.1).collect();
+        assert_eq!(seen, [Some(Scene); 3].into_iter().chain([Some(Object); 6]).collect::<Vec<_>>(), "{bases:?}");
+        // The read-out says "object only" without "(automatic)": the detector no longer decides.
+        assert!(bases.iter().skip(3).all(|b| !b.2), "{bases:?}");
+        // The pass reports what it is on, for Continue Pass.
+        assert_eq!(super::track_basis_after(Some(Scene), Object), Some(Object));
+        assert_eq!(super::track_basis_after(Some(Object), Scene), Some(Object));
+        assert_eq!(super::track_basis_after(None, Scene), Some(Scene));
     }
 
     #[test]
@@ -1343,7 +1430,9 @@ mod tests {
         // still starts with it (on the capture's first frame), so the post-scan tool can seed from it.
         match events.first() {
             Some(LiveMaskEvent::Prompt { kind: PromptKind::Include, coords, frame_index, .. }) => {
-                assert_eq!(&coords[..2], &[0.5, 0.5]);
+                // Placed by the capture's own first mask: a point deep inside the object (the middle
+                // of the box the fake AI answers with), not the click's coordinates of the preview.
+                assert!((coords[0] - 0.5).abs() < 0.1 && (coords[1] - 0.5).abs() < 0.1, "{coords:?}");
                 assert_eq!(*frame_index, 1, "stamped with the capture's first frame");
             }
             other => panic!("the record starts with {other:?}"),

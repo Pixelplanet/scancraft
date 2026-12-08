@@ -77,7 +77,14 @@ pub struct SceneDetector {
     basis: TrackBasis,
     score: i32,
     reference: Option<Snapshot>,
-    since_reference: u32,
+    /// The frame index of the reference.
+    reference_frame: u64,
+    /// Comparisons made, and the (reference frame, frame) of the last one.
+    compared: u32,
+    last_compare: Option<(u64, u64)>,
+    /// No sampling before this frame index (a frame with too little to compare is not retried at
+    /// once: every retry builds two whole point clouds).
+    retry_from: u64,
     min_mm: f32,
     max_mm: f32,
 }
@@ -85,7 +92,7 @@ pub struct SceneDetector {
 impl SceneDetector {
     /// Starts on `start`: the scan settings say whether the object moves (a turntable mode).
     pub fn new(start: TrackBasis, min_mm: f32, max_mm: f32) -> Self {
-        Self { basis: start, score: 0, reference: None, since_reference: 0, min_mm, max_mm }
+        Self { basis: start, score: 0, reference: None, reference_frame: 0, retry_from: 0, compared: 0, last_compare: None, min_mm, max_mm }
     }
 
     pub fn basis(&self) -> TrackBasis {
@@ -101,35 +108,69 @@ impl SceneDetector {
         }
     }
 
-    /// Takes one frame: its whole depth image and the same cut to the object (`None` while there
-    /// is no mask). Returns the basis for the following frames.
-    pub fn observe(&mut self, scene: &DepthMap, object: Option<&DepthMap>) -> TrackBasis {
+    /// How many comparisons were made.
+    pub fn comparisons(&self) -> u32 {
+        self.compared
+    }
+
+    /// Drops the reference: the frames since are not the ones before it (no mask, a frame without
+    /// a result, or nobody asking for the answer).
+    pub fn forget(&mut self) {
+        self.reference = None;
+    }
+
+    /// Takes one frame: its device index, its whole depth image and the same cut to the object
+    /// (`None` while there is no mask). Returns the basis for the following frames.
+    ///
+    /// Frames are compared when their indices are [`COMPARE_EVERY_FRAMES`] apart. Frames taken
+    /// out in between (held, track-only, skipped as newer) do not count as observed ones: a
+    /// reference older than twice that is replaced, not compared against, because the motion
+    /// between two far-apart frames says little about who moved.
+    pub fn observe(&mut self, frame_index: u64, scene: &DepthMap, object: Option<&DepthMap>) -> TrackBasis {
         let Some(object) = object else {
             // No mask: the reference is no longer the frame before.
             self.reference = None;
             return self.basis;
         };
-        // Between two comparisons nothing is sampled: building the points, normals and voxel maps of
-        // two whole depth images is the expensive part and only the reference and the compared frame
-        // use it.
-        if self.reference.is_some() && self.since_reference + 1 < COMPARE_EVERY_FRAMES {
-            self.since_reference += 1;
+        let mut stale = false;
+        if self.reference.is_some() {
+            if frame_index < self.reference_frame {
+                // A new stream.
+                stale = true;
+            } else {
+                let gap = frame_index - self.reference_frame;
+                // Between two comparisons nothing is sampled: building the points, normals and
+                // voxel maps of two whole depth images is the expensive part and only the
+                // reference and the compared frame use it.
+                if gap < COMPARE_EVERY_FRAMES as u64 {
+                    return self.basis;
+                }
+                stale = gap > 2 * COMPARE_EVERY_FRAMES as u64;
+            }
+        }
+        if frame_index < self.retry_from && self.reference.is_none() {
             return self.basis;
         }
         let (scene_pts, object_pts) = (self.sample(scene), self.sample(object));
         if object_pts.len() < MIN_OBJECT_POINTS || scene_pts.len() < MIN_OBJECT_POINTS {
             self.reference = None;
+            self.retry_from = frame_index + COMPARE_EVERY_FRAMES as u64;
             return self.basis;
         }
         let snapshot = |scene_pts: &Oriented, object_pts: &Oriented| Snapshot { scene: target(scene_pts, MAX_TARGET), object: target(object_pts, MAX_TARGET) };
-        let Some(reference) = self.reference.as_ref() else {
-            self.reference = Some(snapshot(&scene_pts, &object_pts));
-            self.since_reference = 0;
-            return self.basis;
+        let reference = match self.reference.as_ref() {
+            Some(r) if !stale => r,
+            _ => {
+                self.reference = Some(snapshot(&scene_pts, &object_pts));
+                self.reference_frame = frame_index;
+                return self.basis;
+            }
         };
         let evidence = compare(reference, &scene_pts, &object_pts);
+        self.compared += 1;
+        self.last_compare = Some((self.reference_frame, frame_index));
         self.reference = Some(snapshot(&scene_pts, &object_pts));
-        self.since_reference = 0;
+        self.reference_frame = frame_index;
         log::debug!("scene detector: {evidence:?} score {} basis {:?}", self.score, self.basis);
         match evidence.vote {
             Vote::ObjectMoves => self.score += 1,
@@ -224,7 +265,7 @@ mod tests {
                 let img = scene.image(f.frame_index);
                 let mask = Mask2D { width: img.width, height: img.height, data: img.mask_of(object, 0) };
                 let cut = crate::live_ai::mask_depth_map(depth, cam, &mask).unwrap();
-                d.observe(depth, Some(&cut))
+                d.observe(f.frame_index, depth, Some(&cut))
             })
             .collect()
     }
@@ -249,10 +290,50 @@ mod tests {
             let mask = Mask2D { width: img.width, height: img.height, data: img.mask_of(MockObject::Vase, 0) };
             let cut = crate::live_ai::mask_depth_map(depth, cam, &mask).unwrap();
             let t = std::time::Instant::now();
-            d.observe(depth, Some(&cut));
+            d.observe(f.frame_index, depth, Some(&cut));
             times.push(t.elapsed().as_secs_f32() * 1000.0);
         }
         println!("observe ms per frame ({}x{}): {:?}", scene.frames[0].depth.as_ref().unwrap().width, scene.frames[0].depth.as_ref().unwrap().height, times);
+    }
+
+    /// What the detector costs next to the tracker on the frames of a handheld scan (the simulator's
+    /// 640x512 depth): per frame in ms, `observe` and `process_split` and their sum, for the frames
+    /// the detector works on (the reference frame and every fifth after it) and the rest.
+    /// `cargo test --release -p scancraft scene_basis -- --ignored --nocapture detector_and_pipeline_cost`.
+    #[test]
+    #[ignore = "a measurement"]
+    fn detector_and_pipeline_cost() {
+        let scene = handheld(0.012, 41);
+        let cfg = crate::worker::WorkerConfig { point_pitch_mm: scene.config.accuracy.point_pitch_mm(), min_mm: 150.0, max_mm: 600.0, imu_to_sensor: None };
+        let mut pipeline = scancraft_pipeline::pipeline_for(&scene.config, 150.0, 600.0).unwrap();
+        let tracker = crate::worker::new_tracker(&cfg);
+        let mut d = SceneDetector::new(TrackBasis::Scene, 150.0, 600.0);
+        let (mut det, mut proc) = (Vec::new(), Vec::new());
+        for (i, f) in scene.frames.iter().enumerate() {
+            let depth = f.depth.as_ref().unwrap();
+            let cam = f.color.as_ref().unwrap().camera.as_deref().unwrap();
+            let img = scene.image(f.frame_index);
+            let mask = Mask2D { width: img.width, height: img.height, data: img.mask_of(MockObject::Vase, 0) };
+            let cut = crate::live_ai::mask_depth_map(depth, cam, &mask).unwrap();
+            let t = std::time::Instant::now();
+            d.observe(f.frame_index, depth, Some(&cut));
+            det.push(t.elapsed().as_secs_f32() * 1000.0);
+            let t = std::time::Instant::now();
+            let _ = pipeline.process_split(f, &cut, &mut tracker.lock().unwrap());
+            proc.push(t.elapsed().as_secs_f32() * 1000.0);
+            let _ = i;
+        }
+        let mean = |v: &[f32]| v.iter().sum::<f32>() / v.len().max(1) as f32;
+        // Frame 0 is the reference, 5, 10, ... compare.
+        let work: Vec<usize> = (0..scene.frames.len()).filter(|i| i % 5 == 0).collect();
+        let idle: Vec<usize> = (0..scene.frames.len()).filter(|i| i % 5 != 0).collect();
+        let pick = |v: &[f32], at: &[usize]| at.iter().map(|&i| v[i]).collect::<Vec<f32>>();
+        println!("detector working frames: observe {:.1} ms, process {:.1} ms, together {:.1} ms (max {:.1})",
+            mean(&pick(&det, &work)), mean(&pick(&proc, &work)),
+            mean(&pick(&det, &work)) + mean(&pick(&proc, &work)),
+            work.iter().map(|&i| det[i] + proc[i]).fold(0.0, f32::max));
+        println!("other frames:            observe {:.3} ms, process {:.1} ms", mean(&pick(&det, &idle)), mean(&pick(&proc, &idle)));
+        println!("mean per frame: detector {:.1} ms + process {:.1} ms = {:.1} ms (a fixed choice: process only, {:.1} ms)", mean(&det), mean(&proc), mean(&det) + mean(&proc), mean(&proc));
     }
 
     #[test]
@@ -267,13 +348,64 @@ mod tests {
             let mask = Mask2D { width: img.width, height: img.height, data: img.mask_of(MockObject::Vase, 0) };
             let cut = crate::live_ai::mask_depth_map(depth, cam, &mask).unwrap();
             let t = std::time::Instant::now();
-            d.observe(depth, Some(&cut));
+            d.observe(f.frame_index, depth, Some(&cut));
             ms.push(t.elapsed().as_secs_f32() * 1000.0);
         }
         // Frame 0 sets the reference, frames 1-4 only count, frame 5 compares and sets the next
         // reference, 6-9 count: the counting frames cost next to nothing against the others.
         let work = [ms[0], ms[5], ms[10]].iter().sum::<f32>() / 3.0;
         let idle = [1, 2, 3, 4, 6, 7, 8, 9, 11, 12, 13].iter().map(|&i| ms[i]).fold(0.0, f32::max);
+        assert!(idle * 20.0 < work, "idle {idle} ms against {work} ms: {ms:?}");
+    }
+
+    #[test]
+    fn frames_are_compared_by_their_index_and_a_gap_starts_a_new_reference() {
+        let config = ScanConfig { turntable_mode: TurntableMode::TurntableContinuous, ..ScanConfig::default() };
+        let scene = SimScene::new("gap", config, MockMotion { turntable_step_rad: 2.0f32.to_radians(), period_ms: 66, ..Default::default() }, 60);
+        let feed = |d: &mut SceneDetector, i: usize| {
+            let f = &scene.frames[i];
+            let cam = f.color.as_ref().unwrap().camera.as_deref().unwrap();
+            let img = scene.image(f.frame_index);
+            let mask = Mask2D { width: img.width, height: img.height, data: img.mask_of(MockObject::Block, 0) };
+            let cut = crate::live_ai::mask_depth_map(f.depth.as_ref().unwrap(), cam, &mask).unwrap();
+            d.observe(f.frame_index, f.depth.as_ref().unwrap(), Some(&cut));
+        };
+        // Every frame observed: the reference is compared with the frame five later, and so on.
+        let mut steady = SceneDetector::new(TrackBasis::Scene, 150.0, 600.0);
+        (0..30).for_each(|i| {
+            feed(&mut steady, i);
+        });
+        assert_eq!(steady.comparisons(), 5);
+        assert_eq!(steady.last_compare, Some((21, 26)), "the last pair, by frame index (frames start at 1)");
+        // Frames 1-4 observed, then the pass spent 35 frames track-only (the detector never saw
+        // them) and frames 41 and on are observed. Counted by observed frames the fifth is 5 frames
+        // after the reference; by index the reference is 40 frames old: it is replaced, and the
+        // first comparison is between two frames five apart.
+        let mut gapped = SceneDetector::new(TrackBasis::Scene, 150.0, 600.0);
+        (0..4).chain(40..50).for_each(|i| {
+            feed(&mut gapped, i);
+        });
+        assert_eq!(gapped.comparisons(), 1, "{:?}", gapped.last_compare);
+        assert_eq!(gapped.last_compare, Some((41, 46)));
+    }
+
+    #[test]
+    fn a_frame_with_too_little_to_compare_is_not_sampled_again_at_once() {
+        let scene = handheld(0.012, 12);
+        let mut d = SceneDetector::new(TrackBasis::Scene, 150.0, 600.0);
+        // An empty cut: no object points.
+        let whole = scene.frames[0].depth.as_ref().unwrap();
+        let mut empty = whole.clone();
+        empty.data.iter_mut().for_each(|v| *v = 0);
+        let mut ms = Vec::new();
+        for i in 0..8usize {
+            let t = std::time::Instant::now();
+            d.observe(i as u64 + 1, scene.frames[i].depth.as_ref().unwrap(), Some(&empty));
+            ms.push(t.elapsed().as_secs_f32() * 1000.0);
+        }
+        // Frame 1 is sampled and fails; frames 2-5 wait; frame 6 tries again.
+        let work = (ms[0] + ms[5]) / 2.0;
+        let idle = ms[1..5].iter().cloned().fold(0.0, f32::max);
         assert!(idle * 20.0 < work, "idle {idle} ms against {work} ms: {ms:?}");
     }
 
@@ -292,7 +424,7 @@ mod tests {
             let img = scene.image(f.frame_index);
             let mask = Mask2D { width: img.width, height: img.height, data: img.mask_of(MockObject::Canister, 0) };
             let cut = crate::live_ai::mask_depth_map(depth, cam, &mask).unwrap();
-            seen.push(d.observe(depth, Some(&cut)));
+            seen.push(d.observe(f.frame_index, depth, Some(&cut)));
         }
         assert_eq!(seen[0], TrackBasis::Object, "no evidence yet: the adopted basis stands");
         assert_eq!(*seen.last().unwrap(), TrackBasis::Scene, "{seen:?}");

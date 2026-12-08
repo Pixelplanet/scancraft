@@ -318,6 +318,10 @@ pub struct LiveAiState {
 pub(crate) struct LockPrompt {
     kind: scancraft_io::live_mask::PromptKind,
     coords: [f32; 4],
+    /// The frame the prompt was made on (the preview's or capture's own device index) and its
+    /// time stamp: where the coordinates lie on the object.
+    frame_index: u64,
+    timestamp_ms: u64,
 }
 
 impl LiveAiState {
@@ -705,8 +709,11 @@ pub struct LiveAiRunner {
     tracking_started: bool,
     /// The basis of the frame being gated was chosen by the automatic setting.
     basis_auto: bool,
-    /// A lock made before this runner started (the preview's) was written as the first events.
+    /// A lock made before this runner started (the preview's) was taken over.
     lock_inherited: bool,
+    /// The prompts of that lock, until the runner has a mask of its own to place them with
+    /// ([`Self::resolve_inherited_lock`]), and the frames waited so far.
+    inherited_lock: Option<(Vec<LockPrompt>, u32)>,
 }
 
 impl LiveAiRunner {
@@ -758,6 +765,7 @@ impl LiveAiRunner {
             tracking_started: false,
             basis_auto: false,
             lock_inherited: false,
+            inherited_lock: None,
         }
     }
 
@@ -883,24 +891,26 @@ impl LiveAiRunner {
             }
             return;
         }
-        // A capture that continues a lock the preview made starts its record with that lock's
-        // prompts (on its own first frame), so the post-scan tool can seed from them.
+        // A capture that continues a lock the preview made starts its record with that lock, so the
+        // post-scan tool can seed from it. The click's coordinates lie on the object in the
+        // preview's frame; the scanner may have moved since, so the record gets a point of the
+        // object's mask in the capture's own frame as soon as there is one
+        // ([`Self::resolve_inherited_lock`]).
         if !self.lock_inherited {
             self.lock_inherited = true;
             let makes_own_lock = actions.iter().any(|a| matches!(a.action, LiveAction::Include { .. } | LiveAction::Box { .. }));
             if !makes_own_lock && !reset {
-                for lp in lock(&self.state.lock_prompts).clone() {
-                    self.pending_events.push(scancraft_io::live_mask::LiveMaskEvent::Prompt {
-                        segment: 0,
-                        frame_index: device_index,
-                        timestamp_ms,
-                        kind: lp.kind,
-                        coords: lp.coords,
-                    });
+                let prompts = lock(&self.state.lock_prompts).clone();
+                if !prompts.is_empty() {
+                    self.inherited_lock = Some((prompts, 0));
                 }
             }
         }
         let wants_prompt = actions.iter().any(|a| matches!(a.action, LiveAction::Include { .. } | LiveAction::Box { .. }));
+        if wants_prompt || reset {
+            // A lock of this stream's own replaces the inherited one.
+            self.inherited_lock = None;
+        }
         if wants_prompt {
             // A new lock: the old object's masks are no longer valid for the frames to come.
             self.epoch += 1;
@@ -969,7 +979,7 @@ impl LiveAiRunner {
                             if matches!(kind, PromptKind::Include | PromptKind::Box) {
                                 lp.clear();
                             }
-                            lp.push(LockPrompt { kind, coords });
+                            lp.push(LockPrompt { kind, coords, frame_index: fidx, timestamp_ms: ts });
                         }
                         self.pending_events.push(LiveMaskEvent::Prompt {
                             segment: 0,
@@ -1074,6 +1084,7 @@ impl LiveAiRunner {
         rel_sensor_m_from_t: Option<glam::Mat4>,
         mask_depth: Option<&DepthMap>,
     ) -> Gate {
+        self.resolve_inherited_lock();
         let mut track_only = None;
         let mut mask_age_for_log = None;
         let mut mask_depth_ms_for_log = None;
@@ -1250,6 +1261,30 @@ impl LiveAiRunner {
         }
     }
 
+    /// Writes the inherited lock (the preview's) into the record once the runner has a mask of its
+    /// own: an Include prompt at the deepest point of that mask, stamped with the frame the mask
+    /// answers, so the post-scan tool seeds on the object where it is in the capture. Without such
+    /// a mask after [`INHERITED_LOCK_WAIT_FRAMES`] frames the preview's prompts are written as they
+    /// were made, stamped with the frame and time they were made on.
+    fn resolve_inherited_lock(&mut self) {
+        use scancraft_io::live_mask::{LiveMaskEvent, PromptKind};
+        let Some((prompts, waited)) = self.inherited_lock.take() else { return };
+        let min_iou = self.min_iou;
+        let placed = self
+            .latest()
+            .filter(|ai| ai.tracking && ai.iou >= min_iou)
+            .and_then(|ai| deepest_point(&ai.mask).map(|(nx, ny)| (ai.device_index, ai.timestamp_ms, nx, ny)));
+        if let Some((frame_index, timestamp_ms, nx, ny)) = placed {
+            self.pending_events.push(LiveMaskEvent::Prompt { segment: 0, frame_index, timestamp_ms, kind: PromptKind::Include, coords: [nx, ny, 0.0, 0.0] });
+        } else if waited + 1 >= INHERITED_LOCK_WAIT_FRAMES {
+            for lp in prompts {
+                self.pending_events.push(LiveMaskEvent::Prompt { segment: 0, frame_index: lp.frame_index, timestamp_ms: lp.timestamp_ms, kind: lp.kind, coords: lp.coords });
+            }
+        } else {
+            self.inherited_lock = Some((prompts, waited + 1));
+        }
+    }
+
     /// Records the time spent building the inset overlay for capture summary statistics.
     pub fn record_overlay_ms(&mut self, overlay_ms: f32) {
         self.stats.overlay_sum_ms += overlay_ms as f64;
@@ -1306,6 +1341,52 @@ fn is_lagging(frame_index: u64, frame_ts_ms: u64, ai_index: u64, ai_ts_ms: u64) 
     } else {
         frame_index.saturating_sub(ai_index) >= MAX_MASK_LAG_FRAMES
     }
+}
+
+/// Frames a capture waits for its own mask before it records the preview's lock as it was made.
+const INHERITED_LOCK_WAIT_FRAMES: u32 = 30;
+
+/// A point well inside the mask, as fractions of the image (`LiveAction::Include`): the pixel
+/// farthest from the border of the mask (3-4 chamfer distance; the image edge counts as border).
+/// `None` for an empty mask.
+pub(crate) fn deepest_point(mask: &Mask2D) -> Option<(f32, f32)> {
+    let (w, h) = (mask.width as usize, mask.height as usize);
+    if w < 2 || h < 2 || mask.data.len() != w * h {
+        return None;
+    }
+    let mut d: Vec<u32> = mask.data.iter().map(|&v| if v > 127 { u32::MAX / 2 } else { 0 }).collect();
+    let at = |d: &[u32], x: isize, y: isize| -> u32 {
+        if x < 0 || y < 0 || x >= w as isize || y >= h as isize {
+            0
+        } else {
+            d[y as usize * w + x as usize]
+        }
+    };
+    for y in 0..h as isize {
+        for x in 0..w as isize {
+            let i = y as usize * w + x as usize;
+            if d[i] == 0 {
+                continue;
+            }
+            d[i] = d[i].min(at(&d, x - 1, y) + 3).min(at(&d, x, y - 1) + 3).min(at(&d, x - 1, y - 1) + 4).min(at(&d, x + 1, y - 1) + 4);
+        }
+    }
+    for y in (0..h as isize).rev() {
+        for x in (0..w as isize).rev() {
+            let i = y as usize * w + x as usize;
+            if d[i] == 0 {
+                continue;
+            }
+            d[i] = d[i].min(at(&d, x + 1, y) + 3).min(at(&d, x, y + 1) + 3).min(at(&d, x + 1, y + 1) + 4).min(at(&d, x - 1, y + 1) + 4);
+        }
+    }
+    let mut best = (0u32, 0usize);
+    for (i, &v) in d.iter().enumerate() {
+        if v > best.0 {
+            best = (v, i);
+        }
+    }
+    (best.0 > 0).then(|| ((best.1 % w) as f32 / (w - 1) as f32, (best.1 / w) as f32 / (h - 1) as f32))
 }
 
 /// Mask border erosion radius in pixels for `age_frames` (`0` when fresh).

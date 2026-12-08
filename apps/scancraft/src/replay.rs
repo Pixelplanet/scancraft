@@ -336,6 +336,15 @@ pub fn replay_pass(dir: &std::path::Path, id: u32, which: ReplayFrames) -> Resul
         /// `(device frame, mask number)` of the masks in recording order.
         in_order: Vec<(u64, u64)>,
         gates: std::collections::HashMap<u64, GateRecord>,
+        /// The basis of every gate in recording order (`(frame, basis)`), for a frame without one.
+        bases: Vec<(u64, scancraft_io::live_mask::TrackBasis)>,
+    }
+    impl ReplaySessionMasks {
+        /// The basis of the latest gate at or before `frame` (the first gate's before any).
+        fn basis_at(&self, frame: u64) -> scancraft_io::live_mask::TrackBasis {
+            let at = self.bases.iter().rev().find(|&&(f, _)| f <= frame).or_else(|| self.bases.first());
+            at.map_or(scancraft_io::live_mask::TrackBasis::Object, |&(_, b)| b)
+        }
     }
     #[derive(Clone, Copy)]
     struct GateRecord {
@@ -348,7 +357,7 @@ pub fn replay_pass(dir: &std::path::Path, id: u32, which: ReplayFrames) -> Resul
     for ev in &log.live_masks {
         use scancraft_io::live_mask::{decode_mask_rle, LiveMaskEvent};
         let entry = |seg: u32, map: &mut std::collections::HashMap<usize, ReplaySessionMasks>| {
-            let _ = map.entry(seg as usize).or_insert_with(|| ReplaySessionMasks { masks: Default::default(), in_order: Vec::new(), gates: Default::default() });
+            let _ = map.entry(seg as usize).or_insert_with(|| ReplaySessionMasks { masks: Default::default(), in_order: Vec::new(), gates: Default::default(), bases: Vec::new() });
         };
         match ev {
             LiveMaskEvent::Mask { segment, seq, device_index, width, height, mask_rle, .. } => {
@@ -362,6 +371,7 @@ pub fn replay_pass(dir: &std::path::Path, id: u32, which: ReplayFrames) -> Resul
                 entry(*segment, &mut masks_by_session);
                 if let Some(sm) = masks_by_session.get_mut(&(*segment as usize)) {
                     sm.gates.insert(*frame_index, GateRecord { decision: *decision, mask_seq: *mask_seq, erode_px: *erode_px, basis: *basis });
+                    sm.bases.push((*frame_index, *basis));
                 }
             }
             LiveMaskEvent::Prompt { .. } => {}
@@ -460,10 +470,21 @@ pub fn replay_pass(dir: &std::path::Path, id: u32, which: ReplayFrames) -> Resul
                 let gate = match recorded_gate {
                     Some(g) => g,
                     None => {
-                        // ReplayFrames::All on a frame skipped as newer live: fall back to the latest prior mask.
+                        // ReplayFrames::All on a frame skipped as newer live: the latest prior mask,
+                        // on the basis the live pass was on at that point (the latest gate at or
+                        // before the frame; before the first gate, the first one's) and eroded by
+                        // the mask's age as the live pass did.
                         match sm.in_order.iter().rfind(|&&(dev, _)| dev <= frame.frame_index) {
-                            Some(&(_, seq)) => GateRecord { decision: GateDecision::Masked, mask_seq: seq, erode_px: 0, basis: scancraft_io::live_mask::TrackBasis::Object },
-                            None => GateRecord { decision: GateDecision::Hold, mask_seq: scancraft_io::live_mask::NO_MASK_SEQ, erode_px: 0, basis: scancraft_io::live_mask::TrackBasis::Object },
+                            Some(&(dev, seq)) => {
+                                let basis = sm.basis_at(frame.frame_index);
+                                let age = frame.frame_index.saturating_sub(dev);
+                                // Whether the live pass could warp this mask is only known from the
+                                // pose history, below: the unwarped radius is the larger, safe one.
+                                let warped = history.predict_rel(dev, frame.frame_index).is_some();
+                                let erode_px = crate::live_ai::age_erode_radius(age, warped, sm.masks.get(&seq).map_or(640, |m| m.width)).min(u8::MAX as usize) as u8;
+                                GateRecord { decision: GateDecision::Masked, mask_seq: seq, erode_px, basis }
+                            }
+                            None => GateRecord { decision: GateDecision::Hold, mask_seq: scancraft_io::live_mask::NO_MASK_SEQ, erode_px: 0, basis: sm.basis_at(frame.frame_index) },
                         }
                     }
                 };

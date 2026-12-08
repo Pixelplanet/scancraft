@@ -26,7 +26,7 @@ use tokio::sync::mpsc;
 
 use crate::capture::{CaptureLog, SessionStart};
 use crate::live_ai::{LiveAction, LiveAiState, LiveBackend, LiveBackendMeta, LiveSession, SceneChoice};
-use crate::worker::{new_tracker, scan_worker, WorkerConfig};
+use crate::worker::{new_tracker, WorkerConfig};
 use scancraft_core::{RgbImage, SensorFrame};
 
 /// A simulated scan: its frames, and the exact silhouettes of what they show (made on demand).
@@ -236,11 +236,37 @@ pub struct RunSpec {
     pub lost_frames: LostWindow,
     /// The user changes the "Scene" choice before this frame.
     pub switch_at: Option<(u64, SceneChoice)>,
+    /// ... and again before this frame.
+    pub switch_then: Option<(u64, SceneChoice)>,
+    /// The capture stops before this frame and a new one continues the pass (same tracker, a new
+    /// worker, the capture record's next session).
+    pub continue_at: Option<Continue>,
+}
+
+/// Continue Pass in a simulated scan.
+#[derive(Clone, Copy, Debug)]
+pub struct Continue {
+    /// The first frame of the continuing capture.
+    pub frame: u64,
+    /// The "Scene" choice the user has by then.
+    pub choice: SceneChoice,
+    /// Where the continuing worker takes its model basis from.
+    pub basis: ContinueBasis,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ContinueBasis {
+    /// Nothing: the behaviour before the basis was kept with the pass.
+    Nothing,
+    /// What the first capture's updates reported (`PassMeta::track_basis` after the capture).
+    Reported,
+    /// What the capture record's gates say (`PassMeta::model_basis` of a pass saved before the field).
+    FromRecord,
 }
 
 impl RunSpec {
     pub fn new(scene: &Arc<SimScene>, object: MockObject, choice: SceneChoice, lag: u64, dilate_px: u32) -> Self {
-        Self { scene: Arc::clone(scene), object, choice, lag, dilate_px, click_frame: 1, lost_frames: None, switch_at: None }
+        Self { scene: Arc::clone(scene), object, choice, lag, dilate_px, click_frame: 1, lost_frames: None, switch_at: None, switch_then: None, continue_at: None }
     }
 }
 
@@ -294,6 +320,23 @@ pub fn score_tracking(config: &ScanConfig, motion: &MockMotion, object: MockObje
     }
 }
 
+/// The pose error of every aligned row: `(frame, translation mm, rotation deg)`, in the frame of
+/// the first aligned frame (as [`score_tracking`] judges it).
+pub fn pose_errors(config: &ScanConfig, motion: &MockMotion, rows: &[scancraft_io::capture::TrackRow]) -> Vec<(u64, f32, f32)> {
+    let truth = |f: u64| MockDevice::scan_truth(config, motion, f).to_mat4();
+    let mut g: Option<Mat4> = None;
+    let mut out = Vec::new();
+    for r in rows.iter().filter(|r| matches!(r.state.as_str(), "tracking" | "slow")) {
+        let p = pose_mat(r.rotation, r.translation);
+        let g = *g.get_or_insert_with(|| truth(r.frame) * p.inverse());
+        let (est, tru) = (g * p, truth(r.frame));
+        let dt = (est.w_axis.truncate() - tru.w_axis.truncate()).length();
+        let dr = Quat::from_mat4(&est).normalize().angle_between(Quat::from_mat4(&tru).normalize()).to_degrees();
+        out.push((r.frame, dt, dr));
+    }
+    out
+}
+
 fn on_target(object: MockObject, p: Vec3, tol: f32) -> bool {
     use crate::live_ai_bench::{is_block, is_canister, is_vase};
     match object {
@@ -314,6 +357,8 @@ pub struct Finished {
     pub result: RunResult,
     pub capture: crate::capture::SharedCapture,
     pub tracker: crate::model::SharedTracker,
+    /// What the worker told the app the pass's model was made on (`ScanUpdate::track_basis`).
+    pub reported_basis: Option<TrackBasis>,
 }
 
 /// Feeds the scene through the real scan worker with the truth mask and measures the result.
@@ -349,38 +394,80 @@ pub fn run_full(spec: &RunSpec) -> Finished {
         not_recorded: Some("simulation".into()),
     });
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let (frame_tx, frame_rx) = mpsc::channel(4);
-    let (ui_tx, mut ui_rx) = mpsc::channel(64);
-    let handle = rt.spawn(scan_worker(
-        frame_rx,
-        ui_tx,
-        worker_cfg,
-        scene.config.clone(),
-        Arc::clone(&tracker),
-        Arc::new(AtomicBool::new(false)),
-        Arc::clone(&state),
-        Some((Arc::clone(&capture), 0)),
-    ));
-    rt.block_on(async {
-        for frame in &scene.frames {
-            if frame.frame_index == spec.click_frame {
-                state.act(LiveAction::Include { nx, ny });
-            }
-            if let Some((at, choice)) = spec.switch_at {
-                if frame.frame_index == at {
-                    state.set_scene_choice(choice);
+    // One capture: the frames `from..to`, answered one by one. Returns the basis its updates reported.
+    let capture_frames = |model_basis: Option<TrackBasis>, segment: usize, from: u64, to: u64| -> Option<TrackBasis> {
+        let (frame_tx, frame_rx) = mpsc::channel(4);
+        let (ui_tx, mut ui_rx) = mpsc::channel(64);
+        let handle = rt.spawn(crate::worker::scan_worker_in(
+            frame_rx,
+            ui_tx,
+            worker_cfg,
+            scene.config.clone(),
+            Arc::clone(&tracker),
+            Arc::new(AtomicBool::new(false)),
+            Arc::clone(&state),
+            Some((Arc::clone(&capture), segment)),
+            model_basis,
+        ));
+        let mut reported = None;
+        rt.block_on(async {
+            for frame in scene.frames.iter().filter(|f| (from..to).contains(&f.frame_index)) {
+                if frame.frame_index == spec.click_frame {
+                    state.act(LiveAction::Include { nx, ny });
                 }
+                for (at, choice) in spec.switch_at.into_iter().chain(spec.switch_then) {
+                    if frame.frame_index == at {
+                        state.set_scene_choice(choice);
+                    }
+                }
+                frame_tx.send(frame.clone()).await.unwrap();
+                let update = tokio::time::timeout(std::time::Duration::from_secs(120), ui_rx.recv()).await.expect("the worker answers").expect("the worker lives");
+                reported = update.track_basis.or(reported);
             }
-            frame_tx.send(frame.clone()).await.unwrap();
-            tokio::time::timeout(std::time::Duration::from_secs(120), ui_rx.recv()).await.expect("the worker answers").expect("the worker lives");
+            drop(frame_tx);
+            let _ = handle.await;
+        });
+        reported
+    };
+    let end = scene.frames.last().map_or(0, |f| f.frame_index) + 1;
+    let mut reported_basis = None;
+    match spec.continue_at {
+        None => {
+            capture_frames(None, 0, 1, end);
         }
-        drop(frame_tx);
-        let _ = handle.await;
-    });
+        Some(c) => {
+            reported_basis = capture_frames(None, 0, 1, c.frame);
+            // The pass as the app holds it after the stop: what the worker reported, and the record.
+            let mut meta = crate::project::PassMeta::imported("simulated".into());
+            if c.basis == ContinueBasis::Reported {
+                meta.track_basis = reported_basis;
+            }
+            if c.basis == ContinueBasis::FromRecord {
+                meta.capture = Some(Arc::clone(&capture));
+            }
+            let model_basis = if c.basis == ContinueBasis::Nothing { None } else { meta.model_basis() };
+            let segment = capture.lock().unwrap().begin(SessionStart {
+                scan_config: &scene.config,
+                device: None,
+                capabilities: None,
+                settings: serde_json::json!({ "live_ai_segment": true, "min_mm": worker_cfg.min_mm, "max_mm": worker_cfg.max_mm }),
+                tracker: serde_json::json!({}),
+                info: None,
+                target: None,
+                pass_dir: None,
+                continued: true,
+                seeded: false,
+                live_ai: true,
+                not_recorded: Some("simulation".into()),
+            });
+            state.set_scene_choice(c.choice);
+            capture_frames(model_basis, segment, c.frame, end);
+        }
+    }
 
     let mut out = RunResult { frames: scene.frames.len(), ..Default::default() };
     let log = capture.lock().unwrap();
-    out.held = log.record.captures[0].frames.ai_held as usize;
+    out.held = log.record.captures.iter().map(|c| c.frames.ai_held as usize).sum();
     let gates: Vec<(u64, GateDecision, TrackBasis)> = log
         .live_masks
         .iter()
@@ -404,7 +491,7 @@ pub fn run_full(spec: &RunSpec) -> Finished {
     let tracker = tracker.lock().unwrap();
     out.model_points = tracker.fused_points().len();
     drop(tracker);
-    Finished { result: out, capture, tracker: tracked }
+    Finished { result: out, capture, tracker: tracked, reported_basis }
 }
 
 /// Writes the finished scan as pass `id` of the project folder `dir`, with its raw recording, so
@@ -639,5 +726,157 @@ mod tests {
             assert!(f.result.scene_frames == 0 && f.result.object_frames > 30, "{name}: {:?}", f.result);
             assert!(f.result.aligned >= 36 && f.result.lost == 0, "{name}: {:?}", f.result);
         }
+    }
+
+    /// A handheld pass that begins on the scene: the scanner orbits for 9 frames, then the user
+    /// turns the object by hand in front of the still table and wall (frames 10-40, 1.2 deg a
+    /// frame), then the scanner moves again (frames 41-85).
+    fn hand_turn_scene() -> (Arc<SimScene>, MockMotion) {
+        let config = ScanConfig { turntable_mode: TurntableMode::HandheldFreeform, ..ScanConfig::default() };
+        let motion = MockMotion { orbit_step_rad: 0.012, turntable_step_rad: 1.2f32.to_radians(), period_ms: 66, hand_turn: Some((10, 40)), ..Default::default() };
+        (SimScene::new("hand turn", config, motion, 85), motion)
+    }
+
+    /// What a pass that began on the scene does when the object is turned by hand: the user
+    /// chooses Object moves at the first turned frame (frame 10), or Automatic finds the turn by
+    /// itself. Both lose tracking on the Block: the model made on whole frames holds the table and
+    /// wall, the object-only registration finds them in front of it (visibility conflict) and the
+    /// tracker is lost within three frames; see the report (2026-12-08-ai-track-fixes.md §1).
+    /// `cargo test --release -p scancraft live_ai_truth -- --ignored --nocapture hand_turned_object`.
+    #[test]
+    #[ignore = "a measurement"]
+    fn hand_turned_object() {
+        let (scene, motion) = hand_turn_scene();
+        for (label, choice, switch) in [("Automatic", SceneChoice::Automatic, None), ("Scanner moves, then Object moves at frame 10", SceneChoice::ScannerMoves, Some((10, SceneChoice::ObjectMoves)))] {
+            for object in [MockObject::Block, MockObject::Vase] {
+                let mut spec = RunSpec::new(&scene, object, choice, 0, 0);
+                spec.switch_at = switch;
+                let f = run_full(&spec);
+                let rows = f.capture.lock().unwrap().rows.clone();
+                let errs = pose_errors(&scene.config, &motion, &rows);
+                let after: Vec<_> = errs.iter().filter(|e| e.0 >= 45).collect();
+                println!("{label} · {object:?}: {}", row("", &f.result));
+                println!("   aligned after frame 45: {} of 41", after.len());
+            }
+        }
+    }
+
+    /// A preview runner that clicks `object` in frame 1 and sees frame 2, then a capture runner
+    /// (a new one on the same state, as the app starts it) that steps and gates frames
+    /// `from..=to`; the events the capture recorded.
+    fn preview_click_then_capture(scene: &Arc<SimScene>, click: (f32, f32), lost: LostWindow, from: u64, to: u64) -> Vec<LiveMaskEvent> {
+        let backend = TruthBackend::with_lost_window(Arc::clone(scene), 0, lost);
+        let state = Arc::new(LiveAiState::with_backend(backend));
+        state.set_lockstep(true);
+        state.set_enabled(true);
+        let (nx, ny) = click;
+        let mut preview = crate::live_ai::LiveAiRunner::new(Arc::clone(&state));
+        state.act(LiveAction::Include { nx, ny });
+        for f in &scene.frames[..2] {
+            preview.step(f.frame_index, f.timestamp_ms, f.color.as_ref().map(|c| &c.image));
+        }
+        drop(preview);
+        let mut capture = crate::live_ai::LiveAiRunner::new(Arc::clone(&state));
+        for f in &scene.frames[(from - 1) as usize..to as usize] {
+            capture.step(f.frame_index, f.timestamp_ms, f.color.as_ref().map(|c| &c.image));
+            capture.gate(f.depth.as_ref(), f.color.as_ref(), f.frame_index, f.timestamp_ms, true, None, None);
+        }
+        capture.take_recorded_events(0)
+    }
+
+    /// A click on the right-hand edge of the can in frame 1 (6 px inside it).
+    fn click_near_the_edge_of_the_can(scene: &SimScene) -> (f32, f32) {
+        let img = scene.image(1);
+        let (w, h) = (img.width as usize, img.height as usize);
+        let m = img.mask_of(MockObject::Canister, 0);
+        let (cx, cy) = scene.click_on(MockObject::Canister, 1).map(|(x, y)| ((x * (w - 1) as f32) as usize, (y * (h - 1) as f32) as usize)).unwrap();
+        let right = (cx..w).take_while(|&x| m[cy * w + x] > 0).last().unwrap();
+        ((right - 6) as f32 / (w - 1) as f32, cy as f32 / (h - 1) as f32)
+    }
+
+    #[test]
+    fn the_lock_from_live_preview_is_placed_on_the_object_in_the_captures_own_first_frame() {
+        let config = ScanConfig { turntable_mode: TurntableMode::HandheldFreeform, ..ScanConfig::default() };
+        let scene = SimScene::new("moved", config, MockMotion { orbit_step_rad: 0.02, period_ms: 66, ..Default::default() }, 60);
+        let (nx, ny) = click_near_the_edge_of_the_can(&scene);
+        let (w, h) = (scene.image(1).width as f32 - 1.0, scene.image(1).height as f32 - 1.0);
+        let on = |frame: u64, x: f32, y: f32| scene.image(frame).at((x * w).round() as u32, (y * h).round() as u32);
+        assert_eq!(on(1, nx, ny), Some(MockObject::Canister));
+        // The scanner moved between the click (frame 1) and the capture's first frame: the click's
+        // coordinates no longer lie on the can, which is still in view.
+        let start = (5..=56).find(|&f| on(f, nx, ny) != Some(MockObject::Canister) && scene.image(f).mask_of(MockObject::Canister, 0).iter().any(|&v| v > 0)).expect("the click misses the can in some frame");
+        let events = preview_click_then_capture(&scene, (nx, ny), None, start, start + 4);
+        let prompt = events.iter().find_map(|e| match e {
+            LiveMaskEvent::Prompt { kind: scancraft_io::live_mask::PromptKind::Include, coords, frame_index, timestamp_ms, .. } => Some((*coords, *frame_index, *timestamp_ms)),
+            _ => None,
+        });
+        let (coords, frame_index, timestamp_ms) = prompt.expect("the capture's record holds the inherited lock");
+        assert_eq!(frame_index, start, "stamped with the frame it was placed in");
+        assert_eq!(timestamp_ms, scene.frames[(start - 1) as usize].timestamp_ms);
+        assert_eq!(on(frame_index, coords[0], coords[1]), Some(MockObject::Canister), "{coords:?} lies on the can in frame {frame_index}");
+    }
+
+    #[test]
+    fn a_lock_without_a_mask_in_the_capture_is_recorded_as_it_was_clicked() {
+        let config = ScanConfig { turntable_mode: TurntableMode::HandheldFreeform, ..ScanConfig::default() };
+        let scene = SimScene::new("lost", config, MockMotion { orbit_step_rad: 0.015, period_ms: 66, ..Default::default() }, 60);
+        let (nx, ny) = scene.click_on(MockObject::Canister, 1).unwrap();
+        // The AI reports the object lost for the whole capture: no mask to place the lock with.
+        let events = preview_click_then_capture(&scene, (nx, ny), Some((30, 60)), 30, 60);
+        let prompts: Vec<_> = events.iter().filter_map(|e| match e {
+            LiveMaskEvent::Prompt { kind: scancraft_io::live_mask::PromptKind::Include, coords, frame_index, timestamp_ms, .. } => Some((*coords, *frame_index, *timestamp_ms)),
+            _ => None,
+        }).collect();
+        assert_eq!(prompts.len(), 1, "{events:?}");
+        assert_eq!((prompts[0].0[0], prompts[0].0[1]), (nx, ny));
+        assert_eq!((prompts[0].1, prompts[0].2), (1, scene.frames[0].timestamp_ms), "the click's own frame and time");
+    }
+
+    #[test]
+    fn the_deepest_point_of_a_mask_is_inside_it_also_when_the_centre_is_not() {
+        // A "C": its centroid lies in the opening.
+        let (w, h) = (40usize, 40usize);
+        let mut data = vec![0u8; w * h];
+        for y in 5..35 {
+            for x in 5..35 {
+                let inner = (13..35).contains(&x) && (13..27).contains(&y);
+                if !inner {
+                    data[y * w + x] = 255;
+                }
+            }
+        }
+        let mask = Mask2D { width: w as u32, height: h as u32, data };
+        let (nx, ny) = crate::live_ai::deepest_point(&mask).unwrap();
+        let (x, y) = ((nx * (w - 1) as f32).round() as usize, (ny * (h - 1) as f32).round() as usize);
+        assert!(mask.data[y * w + x] > 0, "({x}, {y}) is outside");
+        // Well inside: no background pixel within 4 px (the bars are 8 px thick), where the pixel
+        // nearest the centroid (the old anchor) lies in the opening or on an edge.
+        let near_background = (0..h).any(|j| (0..w).any(|i| mask.data[j * w + i] == 0 && (i as f32 - x as f32).hypot(j as f32 - y as f32) < 4.0));
+        assert!(!near_background, "({x}, {y}) is close to the edge");
+        assert!(crate::live_ai::deepest_point(&Mask2D { width: 4, height: 4, data: vec![0; 16] }).is_none());
+    }
+
+    #[test]
+    fn a_continued_pass_keeps_the_basis_its_model_was_made_on() {
+        let scene = orbit_scene();
+        // The first capture tracks on the object (Object moves); the user then picks Scanner
+        // moves and continues the pass. The model holds no background: a whole-frame registration
+        // would find only the object's share of it.
+        let run = |basis: ContinueBasis| {
+            let mut spec = RunSpec::new(&scene, MockObject::Vase, SceneChoice::ObjectMoves, 1, 0);
+            spec.continue_at = Some(Continue { frame: 22, choice: SceneChoice::ScannerMoves, basis });
+            run_full(&spec)
+        };
+        for basis in [ContinueBasis::Reported, ContinueBasis::FromRecord] {
+            let f = run(basis);
+            assert_eq!(f.reported_basis, Some(TrackBasis::Object), "{basis:?}");
+            let r = &f.result;
+            assert!(r.scene_frames == 0 && r.object_frames > 30, "{basis:?}: every masked frame stays on the object: {r:?}");
+            assert!(r.aligned >= 36 && r.lost == 0 && r.pose_max_mm < 3.0, "{basis:?}: {r:?}");
+        }
+        // Without it (what Continue Pass did before) the continued capture registers whole frames
+        // against the object-only model.
+        let r = run(ContinueBasis::Nothing).result;
+        assert!(r.scene_frames > 10 && (r.aligned < 36 || r.lost > 0), "{r:?}");
     }
 }

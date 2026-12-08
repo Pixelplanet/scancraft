@@ -767,12 +767,17 @@ pub struct MockMotion {
     /// delivered without colour while the colour frame is still recorded (as a real scanner's
     /// colour stream does when it lags). A recording alone cannot tell which frames those were.
     pub late_color_every: Option<u64>,
+    /// Tests, handheld passes: in these frames (inclusive) the object is turned by hand
+    /// (`turntable_step_rad` a frame, the scanner stands still), in every other frame the scanner
+    /// orbits as usual. The scene has the static table and wall of the turntable scenes, so there
+    /// is a background that does not move with the object.
+    pub hand_turn: Option<(u64, u64)>,
 }
 
 impl Default for MockMotion {
     fn default() -> Self {
         // A manual turntable turned by hand: ~18 degrees a second (a turn in 20 s) at 15 fps.
-        Self { orbit_step_rad: ORBIT_STEP_RAD, turntable_step_rad: 1.2f32.to_radians(), period_ms: 66, disturb_frames: None, late_color_every: None }
+        Self { orbit_step_rad: ORBIT_STEP_RAD, turntable_step_rad: 1.2f32.to_radians(), period_ms: 66, disturb_frames: None, late_color_every: None, hand_turn: None }
     }
 }
 
@@ -980,7 +985,15 @@ impl MockDevice {
     fn scan_view(config: &ScanConfig, motion: &MockMotion, frame_index: u64) -> (CameraRig, SceneState, bool) {
         let step = frame_index.saturating_sub(1) as f32;
         let (mut rig, scene, turntable) = if config.turntable_mode == crate::types::TurntableMode::HandheldFreeform {
-            (CameraRig::new(640, 512, step * motion.orbit_step_rad), SceneState::default(), false)
+            match motion.hand_turn {
+                Some((from, to)) => {
+                    // Every frame after the first is a step of the scanner or, in the window, of the hand.
+                    let turned = (2..=frame_index).filter(|f| (from..=to).contains(f)).count() as f32;
+                    let scene = SceneState { angle: turned * motion.turntable_step_rad, static_table: true };
+                    (CameraRig::new(640, 512, (step - turned) * motion.orbit_step_rad), scene, false)
+                }
+                None => (CameraRig::new(640, 512, step * motion.orbit_step_rad), SceneState::default(), false),
+            }
         } else {
             let scene = SceneState { angle: step * motion.turntable_step_rad, static_table: true };
             (CameraRig::looking(640, 512, 0.0, TURNTABLE_ELEVATION_DEG, TURNTABLE_DISTANCE_MM), scene, true)

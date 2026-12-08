@@ -1995,6 +1995,7 @@ impl ScanCraftApp {
                     let config = self.worker_config();
                     let continued = self.continue_pass.take().and_then(|id| self.passes.iter_mut().find(|p| p.id == id));
                     let mut dropped_choice: Option<String> = None;
+                    let mut model_basis = None;
                     let (id, tracker, verb) = match continued {
                         Some(pass) => {
                             pass.layer.visible = true;
@@ -2009,6 +2010,8 @@ impl ScanCraftApp {
                                 dropped_choice = Some(pass.name.clone());
                             }
                             self.capture_markers = pass.markers.iter().map(|m| project::PassMarker { matched: false, ..*m }).collect();
+                            // The live mask keeps to what the pass's model was made on.
+                            model_basis = pass.meta.model_basis();
                             (pass.id, pass.tracker.clone(), "Continuing")
                         }
                         None => {
@@ -2076,7 +2079,7 @@ impl ScanCraftApp {
                     let (tx, urx) = mpsc::channel(4);
                     self.updates = Some(urx);
                     self.fps.clear();
-                    let worker = worker::scan_worker(rx, tx, config, scan_config, tracker, self.paused_flag.clone(), Arc::clone(&self.live_ai), session.clone());
+                    let worker = worker::scan_worker_in(rx, tx, config, scan_config, tracker, self.paused_flag.clone(), Arc::clone(&self.live_ai), session.clone(), model_basis);
                     // The worker may still log the frame it had queued after the stop wrote the
                     // pass's capture files: write them once more when it ends, and let a save
                     // wait for it (`worker::ScanWorkers`). The event tells the app when a stream
@@ -2243,6 +2246,15 @@ impl ScanCraftApp {
             }
             if let Some(seed) = u.seed {
                 self.seed_progress(seed);
+            }
+            if let Some(basis) = u.track_basis {
+                if let Some(pass) = self.active_pass.and_then(|id| self.passes.iter_mut().find(|p| p.id == id)) {
+                    if pass.meta.track_basis != Some(basis) {
+                        pass.meta.track_basis = Some(basis);
+                        // Saved with the pass: a project change.
+                        let _ = self.generation();
+                    }
+                }
             }
             // Whatever the tracker fused belongs in the pass, even if it arrives just after a
             // pause; the worker stops registering while paused.
