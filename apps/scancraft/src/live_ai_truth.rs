@@ -238,6 +238,10 @@ pub struct RunSpec {
     pub switch_at: Option<(u64, SceneChoice)>,
     /// ... and again before this frame.
     pub switch_then: Option<(u64, SceneChoice)>,
+    /// Tests of what the mask does: the live AI is off (the tracker sees every frame whole, as
+    /// without the feature), or the age erosion of old masks is off.
+    pub ai_off: bool,
+    pub no_erosion: bool,
     /// The capture stops before this frame and a new one continues the pass (same tracker, a new
     /// worker, the capture record's next session).
     pub continue_at: Option<Continue>,
@@ -266,7 +270,7 @@ pub enum ContinueBasis {
 
 impl RunSpec {
     pub fn new(scene: &Arc<SimScene>, object: MockObject, choice: SceneChoice, lag: u64, dilate_px: u32) -> Self {
-        Self { scene: Arc::clone(scene), object, choice, lag, dilate_px, click_frame: 1, lost_frames: None, switch_at: None, switch_then: None, continue_at: None }
+        Self { scene: Arc::clone(scene), object, choice, lag, dilate_px, click_frame: 1, lost_frames: None, switch_at: None, switch_then: None, ai_off: false, no_erosion: false, continue_at: None }
     }
 }
 
@@ -373,7 +377,8 @@ pub fn run_full(spec: &RunSpec) -> Finished {
     state.set_lockstep(true);
     state.set_sim_lag_frames(spec.lag);
     state.set_scene_choice(spec.choice);
-    state.set_enabled(true);
+    state.set_erode_enabled(!spec.no_erosion);
+    state.set_enabled(!spec.ai_off);
     let (nx, ny) = scene.click_on(spec.object, spec.click_frame).expect("the object is in view on the click frame");
 
     let worker_cfg = WorkerConfig { point_pitch_mm: scene.config.accuracy.point_pitch_mm(), min_mm: 150.0, max_mm: 600.0, imu_to_sensor: None };
@@ -412,7 +417,7 @@ pub fn run_full(spec: &RunSpec) -> Finished {
         let mut reported = None;
         rt.block_on(async {
             for frame in scene.frames.iter().filter(|f| (from..to).contains(&f.frame_index)) {
-                if frame.frame_index == spec.click_frame {
+                if frame.frame_index == spec.click_frame && !spec.ai_off {
                     state.act(LiveAction::Include { nx, ny });
                 }
                 for (at, choice) in spec.switch_at.into_iter().chain(spec.switch_then) {
@@ -554,6 +559,45 @@ mod tests {
             (SimScene::new("handheld orbit 6.5 fps (POP 4)", hand, pop4, 40), vec![MockObject::Canister, MockObject::Block]),
             (SimScene::new("turntable 15 fps", turn, turn15, 45), all),
         ]
+    }
+
+    /// Where the leak of an old mask is stopped (review of 2026-12-07, finding 5): the age erosion
+    /// or the occlusion check of the warp, and what the tracker does without the AI at all.
+    /// `cargo test --release -p scancraft live_ai_truth -- --ignored --nocapture leak_by_cause`.
+    #[test]
+    #[ignore = "a measurement, about ten minutes in release"]
+    fn leak_by_cause() {
+        let all = scenes();
+        println!("\n### Leak by cause (Automatic: Scanner moves on every handheld scene)\n");
+        println!("| scene | object | lag | edge px | edge erosion | off-object fused points | aligned |");
+        println!("|---|---|---|---|---|---|---|");
+        for (scene, objects) in [(&all[0].0, vec![MockObject::Vase]), (&all[1].0, all[1].1.clone()), (&all[2].0, all[2].1.clone())] {
+            for object in objects {
+                for (lag, dilate) in [(0u64, 0u32), (0, 3), (2, 0), (2, 3)] {
+                    if std::env::var("LEAK_LAGS").is_ok_and(|v| !v.split(',').any(|l| l.trim() == lag.to_string())) {
+                        continue;
+                    }
+                    for erosion in [true, false] {
+                        let mut spec = RunSpec::new(scene, object, SceneChoice::Automatic, lag, dilate);
+                        spec.no_erosion = !erosion;
+                        let r = run(&spec);
+                        println!("| {} | {object:?} | {lag} | {dilate} | {} | {} ({:.2}%) | {}/{} |", scene.name, if erosion { "on" } else { "off" }, r.off_object, r.off_pct(), r.aligned, r.frames);
+                    }
+                }
+            }
+        }
+        if std::env::var("LEAK_LAGS").is_ok() {
+            return;
+        }
+        println!("\n### The tracker without the AI (every frame whole, nothing masked)\n");
+        println!("| scene | aligned | pose err mean / max mm | rot max deg |");
+        println!("|---|---|---|---|");
+        for (scene, objects) in scenes().into_iter().take(3) {
+            let mut spec = RunSpec::new(&scene, objects[0], SceneChoice::Automatic, 0, 0);
+            spec.ai_off = true;
+            let r = run(&spec);
+            println!("| {} | {}/{} | {:.2} / {:.2} | {:.2} |", scene.name, r.aligned, r.frames, r.pose_mean_mm, r.pose_max_mm, r.rot_max_deg);
+        }
     }
 
     #[test]

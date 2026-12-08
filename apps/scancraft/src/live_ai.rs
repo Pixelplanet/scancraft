@@ -1054,7 +1054,7 @@ impl LiveAiRunner {
     }
 
     fn effective_mask(&mut self, ai_device_index: u64, mask: &Arc<Mask2D>, age_frames: u64, warped: bool) -> (Arc<Mask2D>, usize) {
-        if !self.state.is_erode_enabled() || age_frames == 0 {
+        if !self.state.is_erode_enabled() {
             return (Arc::clone(mask), 0);
         }
         let radius = age_erode_radius(age_frames, warped, mask.width);
@@ -1343,6 +1343,9 @@ fn is_lagging(frame_index: u64, frame_ts_ms: u64, ai_index: u64, ai_ts_ms: u64) 
     }
 }
 
+/// Border erosion of a mask that answers the frame itself, px (at 640 px width).
+const AGE0_ERODE_PX: usize = 2;
+
 /// Frames a capture waits for its own mask before it records the preview's lock as it was made.
 const INHERITED_LOCK_WAIT_FRAMES: u32 = 30;
 
@@ -1391,11 +1394,10 @@ pub(crate) fn deepest_point(mask: &Mask2D) -> Option<(f32, f32)> {
 
 /// Mask border erosion radius in pixels for `age_frames` (`0` when fresh).
 pub fn age_erode_radius(age_frames: u64, warped: bool, mask_width: u32) -> usize {
-    if age_frames == 0 {
-        return 0;
-    }
     let scale = (mask_width / 640).max(1) as usize;
-    let base = if warped {
+    let base = if age_frames == 0 {
+        AGE0_ERODE_PX
+    } else if warped {
         ((age_frames + 1) / 2).min(3) as usize
     } else {
         (age_frames * 2).min(8) as usize
