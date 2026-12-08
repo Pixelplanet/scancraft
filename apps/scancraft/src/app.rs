@@ -11783,6 +11783,89 @@ mod tests {
     }
 
     #[test]
+    fn continuing_a_pass_tracked_on_the_object_keeps_it_on_the_object_also_after_reopening() {
+        use crate::live_ai::SceneChoice;
+        use scancraft_io::live_mask::{GateDecision, LiveMaskEvent, TrackBasis};
+        let dir = temp_dir("continue-basis");
+        let folder = dir.join("ObjectPass");
+        let live_ai_app = |dir: &std::path::Path| {
+            let mut app = recording_app(dir);
+            app.live_ai = Arc::new(crate::worker::LiveAiState::with_backend(crate::live_ai::fake::FakeBackend::new([0.3, 0.3, 0.7, 0.7])));
+            app.live_ai.set_lockstep(true);
+            app.settings.live_ai_segment = true;
+            app.sync_live_ai_setting();
+            app.scan_config.color_texture = true;
+            app.scan_config.turntable_mode = scancraft_driver::types::TurntableMode::HandheldFreeform;
+            app
+        };
+        // A continued session starts without a lock: click on the object, then collect masked frames.
+        let continue_with_click = |app: &mut ScanCraftApp, id: u32, frames: usize| {
+            let before = logged(app, id);
+            app.continue_scan(id);
+            pump(app, Duration::from_secs(60), "the capture to continue", &|a| a.capture == Capture::Running);
+            app.trigger_live_ai(crate::live_ai::LiveAction::Include { nx: 0.5, ny: 0.5 });
+            pump(app, Duration::from_secs(120), "frames to be tracked", &|a| logged(a, id) >= before + frames);
+            app.stop_scan();
+            pump(app, Duration::from_secs(60), "the capture to stop", &|a| a.capture == Capture::Idle);
+            settle_capture(app, id);
+        };
+        let mut app = live_ai_app(&dir);
+        // The first capture tracks on the object (Object moves).
+        app.live_ai.set_scene_choice(SceneChoice::ObjectMoves);
+        app.start_scan();
+        pump(&mut app, Duration::from_secs(60), "capture running", &|a| a.capture == Capture::Running);
+        let id = app.active_pass.unwrap();
+        pump(&mut app, Duration::from_secs(60), "pre-click held", &|a| capture_of(a, id).lock().unwrap().record.total_frames().ai_held >= 2);
+        app.trigger_live_ai(crate::live_ai::LiveAction::Include { nx: 0.5, ny: 0.5 });
+        pump(&mut app, Duration::from_secs(60), "masked frames", &|a| logged(a, id) >= 4);
+        app.stop_scan();
+        pump(&mut app, Duration::from_secs(60), "capture stopped", &|a| a.capture == Capture::Idle);
+        settle_capture(&mut app, id);
+        let pass_basis = |app: &ScanCraftApp| app.passes.iter().find(|p| p.id == id).and_then(|p| p.meta.track_basis);
+        assert_eq!(pass_basis(&app), Some(TrackBasis::Object), "the worker told the app what the model was made on");
+        // The user picks Scanner moves and continues the pass: its model has no background, so every
+        // masked frame of the new session stays on the object.
+        app.live_ai.set_scene_choice(SceneChoice::ScannerMoves);
+        let masked_bases = |app: &ScanCraftApp, session: u32| -> Vec<TrackBasis> {
+            capture_of(app, id)
+                .lock()
+                .unwrap()
+                .live_masks
+                .iter()
+                .filter_map(|e| match e {
+                    LiveMaskEvent::Gate { segment, decision: GateDecision::Masked, basis, .. } if *segment == session => Some(*basis),
+                    _ => None,
+                })
+                .collect()
+        };
+        let first = masked_bases(&app, 0);
+        assert!(!first.is_empty() && first.iter().all(|b| *b == TrackBasis::Object), "{first:?}");
+        continue_with_click(&mut app, id, 4);
+        let second = masked_bases(&app, 1);
+        assert!(second.len() >= 3 && second.iter().all(|b| *b == TrackBasis::Object), "the continued session: {second:?}");
+
+        // Saved and reopened: the field comes back, and without it the recorded gates say the same.
+        app.save_project(folder.clone());
+        wait_for_jobs(&mut app, Duration::from_secs(60));
+        release(&mut app);
+        app.disconnect();
+        drop(app);
+        let mut again = live_ai_app(&dir);
+        again.open_project(folder.clone());
+        wait_for_jobs(&mut again, Duration::from_secs(60));
+        assert_eq!(pass_basis(&again), Some(TrackBasis::Object), "{}", again.status);
+        let pass = again.passes.iter_mut().find(|p| p.id == id).unwrap();
+        pass.meta.track_basis = None;
+        assert_eq!(pass.meta.model_basis(), Some(TrackBasis::Object), "a pass saved before the field: from its gates");
+        again.live_ai.set_scene_choice(SceneChoice::ScannerMoves);
+        continue_with_click(&mut again, id, 3);
+        let third = masked_bases(&again, 2);
+        assert!(third.len() >= 2 && third.iter().all(|b| *b == TrackBasis::Object), "the reopened pass, continued: {third:?}");
+        release(&mut again);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_pass_whose_colour_frames_came_late_replays_with_the_colour_frames_it_had_live() {
         // The simulator's colour stream lags on every 3rd frame: live, that frame is delivered
         // without colour, yet its colour frame is in the recording. Replaying must give the frame
