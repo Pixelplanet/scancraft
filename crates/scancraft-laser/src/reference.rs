@@ -51,27 +51,12 @@ impl ReferencePlane {
     pub fn weaker_support(&self) -> usize {
         self.chains[0].min(self.chains[1])
     }
-
-    /// Whether `other` is the same plane (normals within [`SAME_ANGLE_DEG`] and offsets along the
-    /// normal within [`SAME_OFFSET_MM`]); a plane found again from another stretch, or a refit
-    /// of it, is not a competitor.
-    pub fn same_plane_as(&self, other: &ReferencePlane) -> bool {
-        same_plane(self.normal, self.offset, other.normal, other.offset)
-    }
-}
-
-/// Two planes are the same when their normals are within this angle ...
-pub const SAME_ANGLE_DEG: f32 = 2.0;
-/// ... and their offsets along the normal within this distance, mm.
-pub const SAME_OFFSET_MM: f32 = 5.0;
-
-fn same_plane(n1: Vec3, d1: f32, n2: Vec3, d2: f32) -> bool {
-    let cos = n1.dot(n2);
-    cos.abs() >= SAME_ANGLE_DEG.to_radians().cos() && (d1 - d2 * cos.signum()).abs() <= SAME_OFFSET_MM
 }
 
 /// Two planes that lie on at least this share of the same pairings (of the one with fewer) are
-/// the same surface, whatever their fitted tilt.
+/// the same surface, whatever their fitted tilt; planes that share fewer pairings are rivals,
+/// however close their angle and offset (a ghost plane of a desk can lie 1 mm and 1 deg from it,
+/// measured on the real recording: it is made of the other pairings of the same chains).
 pub const SAME_PAIRINGS: f32 = 0.5;
 
 /// The best plane must carry at least this many times the weaker-family support of the best
@@ -86,8 +71,8 @@ pub const CLEAR_MARGIN: f32 = 1.5;
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ReferenceSearch {
     pub best: ReferencePlane,
-    /// The best plane that is not [`ReferencePlane::same_plane_as`] the best one and does not lie
-    /// on [`SAME_PAIRINGS`] of its pairings (any support, also one below the acceptance rule).
+    /// The best plane that shares fewer than [`SAME_PAIRINGS`] of its pairings with the best one
+    /// (any support, also one below the acceptance rule).
     pub runner_up: Option<ReferencePlane>,
 }
 
@@ -335,9 +320,9 @@ pub fn search_reference_planes(frames: &[FrameCandidates], tol_mm: f32) -> Optio
     }
     ranked.sort_by(|a, b| (b.plane.weaker_support(), b.total).cmp(&(a.plane.weaker_support(), a.total)));
     let best = ranked.first()?;
-    // A competitor explains the scene differently: another plane (angle / offset) that does not
-    // lie on mostly the same pairings. A plane 3 deg off that carries 96 % of the same pairings
-    // is the same surface seen through the noise (measured on the real recording), not a rival.
+    // A competitor explains the scene differently: a plane that does not lie on mostly the same
+    // pairings, whatever its angle and offset. A refit of the same stretches (a plane 1 deg off
+    // carrying 97 % of the same pairings) is the same surface seen through the noise, not a rival.
     let overlap = |a: &Ranked, b: &Ranked| {
         let both = a.on.iter().zip(&b.on).filter(|(x, y)| **x && **y).count();
         both as f32 / a.on.iter().filter(|x| **x).count().min(b.on.iter().filter(|x| **x).count()).max(1) as f32
@@ -354,7 +339,7 @@ pub fn search_reference_planes(frames: &[FrameCandidates], tol_mm: f32) -> Optio
             overlap(best, r) * 100.0
         );
     }
-    let runner_up = ranked.iter().find(|r| !best.plane.same_plane_as(&r.plane) && overlap(best, r) < SAME_PAIRINGS).map(|r| r.plane);
+    let runner_up = ranked.iter().find(|r| overlap(best, r) < SAME_PAIRINGS).map(|r| r.plane);
     let best = best.plane;
     log::debug!(
         "reference plane search: {} candidates, {} straight, best n {:?} d {:.1}, chains {:?} in {frames_used:?} frames; runner-up {:?}",

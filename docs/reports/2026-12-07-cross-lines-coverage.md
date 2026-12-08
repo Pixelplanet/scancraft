@@ -1,5 +1,7 @@
 # Cross Lines: why most frames give no (or wrong) geometry, 2026-12-07
 
+> **Review corrections: `docs/reports/2026-12-08-cross-lines-fixes.md`** (the reference-plane choice has no clear margin on this recording and the live check is now off by default; the "18 mm", "0.29 px", "live log cannot tell", stereo-check and "0 of 473" statements are corrected there).
+
 Job of the agent pool on branch `agent/j-20261207-220115-3131` (base `dev`). Linux worker, no
 scanner, no GPU. All numbers come from the published test set `usb-pop4-v1`
 (`cross-marker/pass-2`, 249 recorded frames, 120 processed live) and can be reproduced with the
