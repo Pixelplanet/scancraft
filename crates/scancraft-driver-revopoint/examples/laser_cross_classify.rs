@@ -15,7 +15,7 @@
 //! `PATTERN=single` for a Single Line recording, `LIVE_ONLY=<tracking.csv>` classify only the frames the
 //! app processed (the rows of the log), `PNG_DIR=<dir>` + `PNG_FRAMES=1,5,9` draw those frames
 //! (left image, chains: green matched, red paired but no plane, orange ambiguous, cyan unpaired),
-//! `CSV=<file>` per-frame table, `DUMP_CLOUD=<file>` every output point (optical frame), `DUMP_PLANES=<file>` write the planes in use at the end, `TOL=<mm>` / `FRAC=<0..1>` override the plane tolerance /
+//! `CALIBRATE_TO=<file>` calibrate the planes once from all laser frames, write them and stop, `CAL_OLD=1` calibrate online as before 2026-12-07 (every frame's stretch counts, no reference plane), `REFERENCE=1` find a reference plane and judge the planes in use against it, `CSV=<file>` per-frame table, `DUMP_CLOUD=<file>` every output point (optical frame), `DUMP_PLANES=<file>` write the planes in use at the end, `TOL=<mm>` / `FRAC=<0..1>` override the plane tolerance /
 //! min plane fraction, `ZMIN` / `ZMAX` the depth window, `HIST=1` print the histogram of the best
 //! plane fraction of every paired chain.
 
@@ -139,6 +139,11 @@ fn main() {
         Some(p) => LaserLineDepth::with_planes(pattern, p.clone()),
         None => LaserLineDepth::without_cache(pattern),
     };
+    if std::env::var_os("CAL_OLD").is_some() {
+        // The calibration as it was before 2026-12-07: every frame's stretch counts, no reference plane.
+        laser.calibration.same_place_mm = 0.0;
+        laser.calibration.use_reference = false;
+    }
     if let Some(v) = env_f32("TOL") {
         laser.params.plane_tolerance_mm = v;
     }
@@ -151,6 +156,37 @@ fn main() {
     if let Some(v) = env_f32("ZMAX") {
         laser.params.z_max = v;
     }
+    if let Ok(out) = std::env::var("CALIBRATE_TO") {
+        // Calibrate the planes once from every laser frame of the recording (like a calibration
+        // scan), write them to `out` and stop. Use them with PLANES=<out>.
+        let mut frames: Vec<scancraft_laser::planes::FrameCandidates> = Vec::new();
+        let cal_laser = LaserLineDepth::without_cache(pattern);
+        let cal_main = std::fs::File::open(&args[1]).expect("recording");
+        let cal_calibration = scancraft_driver_revopoint::offline::calibration_from_files(&calibration_files(cal_dir)).expect("calibration");
+        scancraft_driver_revopoint::offline::decode_recording(&config, Arc::new(cal_calibration), cal_main, None::<std::fs::File>, |frame| {
+            if let Some(fl) = cal_laser.candidates(&frame) {
+                if fl.candidates.len() >= 5 {
+                    let families = fl.candidates.iter().map(|c| if fl.left[c.left].slope > 0.0 { 1 } else { -1 }).collect();
+                    frames.push(scancraft_laser::planes::FrameCandidates { candidates: fl.candidates, families });
+                }
+            }
+            true
+        })
+        .expect("replay");
+        let mut cp = laser.calibration;
+        if std::env::var_os("CAL_OLD").is_some() {
+            cp.same_place_mm = 0.0;
+            cp.use_reference = false;
+        }
+        let t = std::time::Instant::now();
+        let set = LaserPlaneSet::calibrate(&frames, &cp);
+        println!("calibrated {} planes from {} laser frames in {:.1} s", set.planes.len(), frames.len(), t.elapsed().as_secs_f32());
+        for p in &set.planes {
+            println!("  family {:+} support {:3} normal {:.4?} offset {:.2}", p.family, p.support, p.normal, p.offset);
+        }
+        std::fs::write(out, serde_json::to_string_pretty(&set).unwrap()).expect("write planes");
+        return;
+    }
     let live: Option<std::collections::BTreeSet<usize>> = std::env::var("LIVE_ONLY").ok().map(|p| {
         // tracking.csv: `segment,frame,...`; the frame number is the 1-based index of the
         // decoded frame as the replay counts it.
@@ -160,6 +196,10 @@ fn main() {
     let png_dir = std::env::var("PNG_DIR").ok();
     let mut csv = std::env::var("CSV").ok().map(|_| String::from("frame,device_ms,stage,family_pos,family_neg,left_samples,right_samples,left_chains,right_chains,candidates,paired_chains,no_plane_chains,ambiguous,matched,matched_pos,matched_neg,points,plane_hits\n"));
     let hist = std::env::var_os("HIST").is_some();
+    // REFERENCE=1: look for a reference plane (a surface both families lie on) in the laser
+    // frames and report how the planes in use agree with it.
+    let want_reference = std::env::var_os("REFERENCE").is_some();
+    let mut ref_frames: Vec<scancraft_laser::planes::FrameCandidates> = Vec::new();
     // DUMP_CLOUD=<file.csv>: every output point as `frame,x,y,z` in the optical frame (mm).
     let mut cloud_csv = std::env::var("DUMP_CLOUD").ok().map(|_| String::from("frame,x,y,z\n"));
 
@@ -205,6 +245,14 @@ fn main() {
                 }
                 for f in best.values() {
                     frac_hist[(f * 10.0).round() as usize] += 1;
+                }
+            }
+        }
+        if want_reference {
+            if let Some(fl) = laser.candidates(&frame) {
+                if fl.candidates.len() >= 5 {
+                    let families = fl.candidates.iter().map(|c| if fl.left[c.left].slope > 0.0 { 1 } else { -1 }).collect();
+                    ref_frames.push(scancraft_laser::planes::FrameCandidates { candidates: fl.candidates, families });
                 }
             }
         }
@@ -303,6 +351,16 @@ fn main() {
     }
     if let (Ok(path), Some(p)) = (std::env::var("DUMP_PLANES"), laser.planes()) {
         std::fs::write(path, serde_json::to_string_pretty(p).unwrap()).expect("planes dump");
+    }
+    if want_reference {
+        let tol = laser.params.plane_tolerance_mm;
+        let t = std::time::Instant::now();
+        let r = scancraft_laser::reference::find_reference_plane(&ref_frames, tol);
+        println!("\nreference plane over {} laser frames ({:.2} s): {r:?}", ref_frames.len(), t.elapsed().as_secs_f32());
+        if let (Some(r), Some(p)) = (r, laser.planes()) {
+            let a = scancraft_laser::reference::agreement(p, &ref_frames, &r, tol, laser.params.min_plane_fraction);
+            println!("planes in use on the chains the reference plane explains: {} right, {} wrong ({a:?}; judged wrong: {})", a.agree, a.contradict, a.is_wrong());
+        }
     }
     let planes_used = laser.planes().map_or(0, |p| p.planes.len());
     println!("frames classified: {total}; planes in use: {planes_used}");

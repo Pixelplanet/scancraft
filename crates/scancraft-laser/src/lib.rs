@@ -10,6 +10,7 @@ pub mod check;
 pub mod chains;
 pub mod normals;
 pub mod planes;
+pub mod reference;
 pub mod steger;
 pub mod stereo;
 
@@ -174,6 +175,15 @@ pub fn single_plane_plausible(set: &LaserPlaneSet, baseline_mm: f32) -> bool {
 /// Turns IR pairs with laser lines into sparse point clouds.
 pub struct LaserLineDepth {
     pub params: LaserParams,
+    /// How the planes are calibrated online (`planes.rs`).
+    pub calibration: CalibrationParams,
+    /// Check stored planes against a flat surface in view and warn if they disagree
+    /// ([`reference`]).
+    pub validate_stored_planes: bool,
+    /// Candidates of the first laser frames, kept while the stored planes are checked.
+    validation: Vec<FrameCandidates>,
+    /// Checks done (a check without a reference plane in view is repeated a few times).
+    validation_attempts: u8,
     pattern: Pattern,
     planes: Option<LaserPlaneSet>,
     pending: Vec<FrameCandidates>,
@@ -208,17 +218,17 @@ impl LaserLineDepth {
             (Some(_), Some(f)) => PlanesOrigin::Env(f.clone()),
             _ => PlanesOrigin::Unknown,
         };
-        Self { params: LaserParams::default(), pattern, start_planes: planes.clone(), planes, pending: Vec::new(), planes_file, use_cache: true, origin, single_checked: false, overwrite_cache: false }
+        Self { params: LaserParams::default(), calibration: CalibrationParams::default(), validate_stored_planes: true, validation: Vec::new(), validation_attempts: 0, pattern, start_planes: planes.clone(), planes, pending: Vec::new(), planes_file, use_cache: true, origin, single_checked: false, overwrite_cache: false }
     }
 
     pub fn with_planes(pattern: Pattern, planes: LaserPlaneSet) -> Self {
-        Self { params: LaserParams::default(), pattern, start_planes: Some(planes.clone()), planes: Some(planes), pending: Vec::new(), planes_file: None, use_cache: false, origin: PlanesOrigin::Given, single_checked: false, overwrite_cache: false }
+        Self { params: LaserParams::default(), calibration: CalibrationParams::default(), validate_stored_planes: true, validation: Vec::new(), validation_attempts: 0, pattern, start_planes: Some(planes.clone()), planes: Some(planes), pending: Vec::new(), planes_file: None, use_cache: false, origin: PlanesOrigin::Given, single_checked: false, overwrite_cache: false }
     }
 
     /// Calibrates the planes online from the first frames and never reads or writes the
     /// per-scanner cache or [`PLANES_ENV`]: a replay of a session that calibrated online.
     pub fn without_cache(pattern: Pattern) -> Self {
-        Self { params: LaserParams::default(), pattern, planes: None, pending: Vec::new(), planes_file: None, use_cache: false, origin: PlanesOrigin::Unknown, start_planes: None, single_checked: false, overwrite_cache: false }
+        Self { params: LaserParams::default(), calibration: CalibrationParams::default(), validate_stored_planes: true, validation: Vec::new(), validation_attempts: 0, pattern, planes: None, pending: Vec::new(), planes_file: None, use_cache: false, origin: PlanesOrigin::Unknown, start_planes: None, single_checked: false, overwrite_cache: false }
     }
 
     /// Where the planes this started with came from.
@@ -289,6 +299,40 @@ impl LaserLineDepth {
         Some(FrameLines { left: lc, right: rc, candidates: cands, geometry: geo, stats })
     }
 
+    /// Collects the candidates of the first laser frames and, with enough of them, looks for a
+    /// flat surface both cross-line families lie on (a desk under a scanner that stands still).
+    /// If there is one and the stored planes pair the lines on it wrongly, says so: they are not
+    /// the planes of this scanner, and the points of the lines they match are misplaced
+    /// (measured on a USB recording: 18 mm). Only a warning; the planes stay in use.
+    fn check_stored_planes(&mut self, cands: &[stereo::Candidate], families: &[i8]) {
+        if cands.len() >= 5 {
+            self.validation.push(FrameCandidates { candidates: cands.to_vec(), families: families.to_vec() });
+        }
+        if self.validation.len() < self.params.calibration_frames {
+            return;
+        }
+        self.validation_attempts += 1;
+        let frames = std::mem::take(&mut self.validation);
+        let tol = self.params.plane_tolerance_mm;
+        let Some(reference) = reference::find_reference_plane(&frames, tol) else {
+            log::debug!("laser planes: no flat surface in view to check the stored planes against (attempt {})", self.validation_attempts);
+            return;
+        };
+        self.validation_attempts = 3; // answered
+        let Some(planes) = self.planes.as_ref() else { return };
+        let a = reference::agreement(planes, &frames, &reference, tol, self.params.min_plane_fraction);
+        if a.is_wrong() {
+            log::warn!(
+                "laser planes: the stored planes pair {} of {} line stretches on the flat surface in view wrongly; they are probably not this scanner's light planes (delete the plane cache file{} to calibrate again)",
+                a.contradict,
+                a.contradict + a.agree,
+                self.planes_file.as_ref().map(|p| format!(" {}", p.display())).unwrap_or_default()
+            );
+        } else {
+            log::info!("laser planes: checked against a flat surface in view: {} line stretches right, {} wrong", a.agree, a.contradict);
+        }
+    }
+
     /// Full processing of one frame. `None` if the frame has no IR pair or no rig; an empty cloud
     /// while the planes are still being calibrated.
     pub fn process(&mut self, frame: &SensorFrame) -> Option<LaserFrame> {
@@ -340,8 +384,8 @@ impl LaserLineDepth {
                 }
                 let started = std::time::Instant::now();
                 let set = match self.pattern {
-                    Pattern::Cross => LaserPlaneSet::calibrate(&self.pending, &CalibrationParams::default()),
-                    Pattern::Single => LaserPlaneSet::calibrate_single(&self.pending, &CalibrationParams::default()),
+                    Pattern::Cross => LaserPlaneSet::calibrate(&self.pending, &self.calibration),
+                    Pattern::Single => LaserPlaneSet::calibrate_single(&self.pending, &self.calibration),
                 };
                 log::debug!("laser plane calibration took {:.1} s", started.elapsed().as_secs_f32());
                 let enough = match self.pattern {
@@ -374,6 +418,9 @@ impl LaserLineDepth {
                 }
             }
             return Some(LaserFrame { cloud: PointCloud::new(), stats });
+        }
+        if self.validate_stored_planes && self.pattern == Pattern::Cross && self.validation_attempts < 3 && !matches!(self.origin, PlanesOrigin::Online) {
+            self.check_stored_planes(&cands, &families);
         }
         let planes = self.planes.as_ref().unwrap();
 
