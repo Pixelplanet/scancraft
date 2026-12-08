@@ -203,8 +203,9 @@ pub struct LaserLineDepth {
     /// Check stored planes against a flat surface in view and warn if they disagree, and judge a
     /// fresh online calibration before it is written to the per-scanner cache ([`reference`],
     /// [`should_save`]). **Off by default**: on the one real Cross Lines recording (`usb-pop4-v1`)
-    /// the flat surface cannot be told from its ghost pairings (the runner-up carries 96 to 99 %
-    /// of the best plane's support in all three windows the live check uses), so the check has no
+    /// the flat surface cannot be told from its ghost pairings (the runner-up carries 98 to 99 %
+    /// of the best plane's support in all three windows the live check uses, 96 % in the
+    /// all-frames search), so the check has no
     /// verdict there; it is kept for scenes where it has one and for experiments. Turning it on
     /// never changes which planes are used or what geometry comes out: it can only log a warning
     /// and skip the cache write. See `docs/reports/2026-12-08-cross-lines-fixes.md`.

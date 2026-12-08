@@ -109,6 +109,13 @@ against `needed / items`). With the check off by default the live path pays noth
 at most about 0.5 s once per session (three attempts plus the calibration's judgement). Running
 it off-thread was not done: nothing waits on it any more.
 
+The early exit's limit was checked on a sparse desk too (review of this branch): a synthetic scene
+with two desk stretches per frame among 18 straight stretches on no common plane (10 % of the
+candidates, 24 desk chains per family against the 24 the rule needs for 12 frames) is still found
+(`a_sparse_desk_among_clutter_is_still_found_by_the_early_exit_search`). The quarter factor leaves
+room: a plane that just meets the rule is at 4x the threshold, and the 200 seeds still draw its
+stretches many times.
+
 ## 5. Corrections to the 2026-12-07 report
 
 1. **"18 mm"** (section 4, "Consequences"; `check_stored_planes` doc): not reproducible, removed.
@@ -225,3 +232,12 @@ cargo test --release -p scancraft-laser
   and `enough` are unchanged; the user decides whether the cache should be written at all for a
   set no check can vouch for.
 * The metroExtra partial decode is a hypothesis without a committed evaluation.
+
+## 10. Review fixes
+
+* **Early exit could miss a sparse desk (low): not a problem, now pinned by a test.** A desk that
+  just meets the acceptance rule scores 4x the exit threshold, so `viable` is true long before 200
+  seeds; the new synthetic test (10 % desk share, rule exactly met) finds the desk at the right
+  normal and offset.
+* **Doc said 96-99 % for all three windows (low): fixed.** The doc of `validate_stored_planes` now
+  says 98 to 99 % in the windows and 96 % in the all-frames search, as in section 1.

@@ -326,3 +326,47 @@ fn a_moving_scanner_gives_no_reference_plane_and_the_gate_saves_the_set() {
     assert!(search_reference_planes(&frames, 0.5).is_none());
     assert!(should_save(&rival_set(), &frames, &params()));
 }
+
+/// A true but sparse desk: two desk stretches per frame (about 10 % of the candidates, the
+/// acceptance rule's 2 chains per frame just met) among many straight stretches that lie on no
+/// common plane. The early exit of the search must not mistake this for "no desk in view".
+fn sparse_desk_scene(count: usize) -> Vec<FrameCandidates> {
+    let mut seed = 99u32;
+    let mut rnd = move || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (seed >> 8) as f32 / 16_777_216.0
+    };
+    let mut out = Vec::new();
+    for f in 0..count {
+        let family: i8 = if f % 2 == 0 { 1 } else { -1 };
+        let mut candidates = Vec::new();
+        let push = |pts: Vec<Vec3>, candidates: &mut Vec<Candidate>| {
+            let chain = candidates.len();
+            candidates.push(Candidate { left: chain, right: 0, pixels: vec![(0.0, 0.0); pts.len()], points: pts });
+        };
+        // The desk: lines of the first two light planes (shifted per frame so that chains differ).
+        for (n, d) in light_planes(family, 2) {
+            let pts = desk_line(n, d).into_iter().map(|p| p + Vec3::new(rnd() - 0.5, rnd() - 0.5, rnd() - 0.5) * 0.04).collect();
+            push(pts, &mut candidates);
+        }
+        // Straight clutter in random places and directions, none on the desk plane.
+        for _ in 0..18 {
+            let c = Vec3::new(40.0 * (rnd() - 0.5), 40.0 * (rnd() - 0.5), 150.0 + 120.0 * rnd());
+            let dir = unit(Vec3::new(rnd() - 0.5, rnd() - 0.5, rnd() - 0.5));
+            let pts = (-30..=30).map(|i| c + dir * (1.5 * i as f32)).collect();
+            push(pts, &mut candidates);
+        }
+        let families = vec![family; candidates.len()];
+        out.push(FrameCandidates { candidates, families });
+    }
+    out
+}
+
+#[test]
+fn a_sparse_desk_among_clutter_is_still_found_by_the_early_exit_search() {
+    let frames = sparse_desk_scene(24);
+    let found = search_reference_planes(&frames, 0.5).expect("the desk passes the acceptance rule, the search must not stop early");
+    let r = &found.best;
+    assert!(r.normal.dot(DESK_N).abs() > 0.9995, "normal {:?}", r.normal);
+    assert!((r.offset.abs() - DESK_D).abs() < 0.5, "offset {}", r.offset);
+}
