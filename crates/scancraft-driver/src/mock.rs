@@ -675,6 +675,80 @@ fn ir_pixel(rig: &CameraRig, origin: Vec3, x: u32, y: u32, cx_offset: f32, scene
     (sum / 9) as u8
 }
 
+/// The things the simulated scene is made of, as the truth of what is seen where
+/// ([`MockDevice::scan_object_image`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum MockObject {
+    Turntable = 1,
+    Vase = 2,
+    Canister = 3,
+    Block = 4,
+    /// The static table and wall of the turntable scene.
+    Table = 5,
+}
+
+impl MockObject {
+    fn of(material: SceneMaterial) -> Self {
+        match material {
+            SceneMaterial::Turntable => Self::Turntable,
+            SceneMaterial::Vase => Self::Vase,
+            SceneMaterial::Canister => Self::Canister,
+            SceneMaterial::Block => Self::Block,
+            SceneMaterial::Table => Self::Table,
+        }
+    }
+
+    fn from_id(id: u8) -> Option<Self> {
+        [Self::Turntable, Self::Vase, Self::Canister, Self::Block, Self::Table].into_iter().find(|o| *o as u8 == id)
+    }
+}
+
+/// What the colour camera of one simulated frame sees at each pixel: the exact silhouette of every
+/// object (a truth source for masks; nothing a real scanner delivers).
+#[derive(Clone, Debug)]
+pub struct ObjectImage {
+    pub width: u32,
+    pub height: u32,
+    /// Row-major [`MockObject`] ids, 0 where the ray hits nothing.
+    ids: Vec<u8>,
+}
+
+impl ObjectImage {
+    /// The object seen at pixel (x, y).
+    pub fn at(&self, x: u32, y: u32) -> Option<MockObject> {
+        if x >= self.width || y >= self.height {
+            return None;
+        }
+        MockObject::from_id(self.ids[(y * self.width + x) as usize])
+    }
+
+    /// 255 where `object` is seen, else 0 (row-major, `width * height`), optionally grown by
+    /// `dilate_px` pixels (a square structuring element, as a mask with a loose edge).
+    pub fn mask_of(&self, object: MockObject, dilate_px: u32) -> Vec<u8> {
+        let (w, h) = (self.width as usize, self.height as usize);
+        let mut m: Vec<u8> = self.ids.iter().map(|&id| if id == object as u8 { 255 } else { 0 }).collect();
+        for _ in 0..dilate_px {
+            // Separable one-pixel growth: rows, then columns.
+            let src = m.clone();
+            for y in 0..h {
+                for x in 0..w {
+                    let on = src[y * w + x] > 0 || (x > 0 && src[y * w + x - 1] > 0) || (x + 1 < w && src[y * w + x + 1] > 0);
+                    m[y * w + x] = if on { 255 } else { 0 };
+                }
+            }
+            let src = m.clone();
+            for y in 0..h {
+                for x in 0..w {
+                    let on = src[y * w + x] > 0 || (y > 0 && src[(y - 1) * w + x] > 0) || (y + 1 < h && src[(y + 1) * w + x] > 0);
+                    m[y * w + x] = if on { 255 } else { 0 };
+                }
+            }
+        }
+        m
+    }
+}
+
 /// How the simulated scene moves from one frame to the next.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MockMotion {
@@ -945,6 +1019,22 @@ impl MockDevice {
         frame.ir = Some(IrImages { left: ir, right, rectified: true, rig: Some(Arc::new(rig.stereo_rig())) });
         frame.imu = Some(imu_sample);
         frame
+    }
+
+    /// Which object the colour camera sees at each pixel of scan frame `frame_index` (from 1):
+    /// the exact silhouettes, for truth masks in tests and benchmarks of the live AI mask.
+    pub fn scan_object_image(config: &ScanConfig, motion: &MockMotion, frame_index: u64) -> ObjectImage {
+        let (rig, scene, _) = Self::scan_view(config, motion, frame_index);
+        let (w, h) = (rig.width, rig.height);
+        let mut ids = vec![0u8; (w * h) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                if let Some(hit) = trace_scene_at(rig.color_origin, rig.ray_dir(x, y), &scene) {
+                    ids[(y * w + x) as usize] = MockObject::of(hit.material) as u8;
+                }
+            }
+        }
+        ObjectImage { width: w, height: h, ids }
     }
 
     /// The calibration a recording of this simulator needs ([`decode_recording`]).
@@ -1499,5 +1589,35 @@ mod recording_tests {
         let hand = MockDevice::scan_frame(&ScanConfig::default(), &motion, 31);
         assert!(hand.imu.unwrap().angular_velocity.z > 0.0);
         assert!(hand.ir.as_ref().unwrap().right.is_none(), "an IR pair only for marker tracking");
+    }
+
+    #[test]
+    fn the_object_image_is_the_exact_silhouette_of_what_the_depth_sees() {
+        let config = ScanConfig { color_texture: true, ..ScanConfig::default() };
+        let motion = MockMotion::default();
+        let frame = MockDevice::scan_frame(&config, &motion, 5);
+        let img = MockDevice::scan_object_image(&config, &motion, 5);
+        let depth = frame.depth.as_ref().unwrap();
+        assert_eq!((img.width, img.height), (depth.width, depth.height));
+        // The colour camera sits 12 mm beside the depth camera (about 28 px of parallax), so the
+        // silhouettes are the colour camera's own.
+        let count = |o: MockObject| img.mask_of(o, 0).iter().filter(|&&v| v > 0).count();
+        for o in [MockObject::Vase, MockObject::Canister, MockObject::Block, MockObject::Turntable] {
+            assert!(count(o) > 500, "{o:?}: {} px", count(o));
+        }
+        assert_eq!(count(MockObject::Table), 0, "the handheld scene has no static table");
+        // Dilation grows a mask by the given pixels in every direction.
+        let vase = img.mask_of(MockObject::Vase, 0);
+        let grown = img.mask_of(MockObject::Vase, 3);
+        assert!(grown.iter().zip(&vase).all(|(g, v)| *g >= *v));
+        let (a, b) = (vase.iter().filter(|&&v| v > 0).count(), grown.iter().filter(|&&v| v > 0).count());
+        assert!(b > a + 3 * 100, "{a} -> {b}");
+        // The turntable scene has its table and wall.
+        let turn = ScanConfig { turntable_mode: TurntableMode::TurntableContinuous, color_texture: true, ..ScanConfig::default() };
+        let t = MockDevice::scan_object_image(&turn, &motion, 1);
+        assert!(t.mask_of(MockObject::Table, 0).iter().filter(|&&v| v > 0).count() > 10_000);
+        // Frames later the vase moved with the turntable.
+        let t31 = MockDevice::scan_object_image(&turn, &motion, 31);
+        assert_ne!(t.mask_of(MockObject::Vase, 0), t31.mask_of(MockObject::Vase, 0));
     }
 }
