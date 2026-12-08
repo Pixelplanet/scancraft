@@ -79,7 +79,13 @@ print the gate state; the post-scan one always shows `gate=off`.
   was only compiled (`#[ignore]` tests).
 - The live runner still reads the epoch per frame inside `worker.rs` / `live_ai.rs` (out of scope); the lock
   reset is done by the app when the replacement finishes, as before, just at the right moment.
-- `start_preview` / `start_scan` do not check `busy` (grep found no check), so a stream can start while an
-  engine job runs; not changed here (outside scope). Then the lock reset at the end of the job only asks for
-  a new click, and the stream's next frame reloads the engine.
+- A stream starting while an engine job runs is refused since the review fixes (§5, finding 2).
 - `load_engine` (1024 px) now saves through the locked update as well; its behaviour is otherwise unchanged.
+
+## 5. Review fixes (second review, 3 low findings)
+
+| # | finding | verdict | change |
+| --- | --- | --- | --- |
+| 1 | the rebenchmark job loads the live engine, then `finish_engine_replacement` bumps the epoch again, so the engine just benchmarked reads stale and reloads on the next stream's first frame | **fixed** (held: `rebenchmark_live` bumps in `rebenchmark_live_at`, loads via `with_live_segmenter_meta`, then `poll_jobs` bumps again; `set_live_ai_variant` warmed up, the job path did not) | `ScanCraftApp::engine_replacement_rewarm` is set by `rebenchmark_live_ai`; `poll_jobs` calls `ai_engine.warm_up_live()` right after `finish_engine_replacement`. Download / install / remove jobs only unload, so they need no warm-up and do not set it. Test `a_finished_benchmark_job_asks_for_a_new_warm_up_because_its_own_load_is_stale` (via a new `SharedAiEngine::warm_up_requests` counter). |
+| 2 | `start_preview` / `begin_capture` ignore a running engine job; its end then drops the lock and bumps the epoch under the running stream | **fixed** (held: neither checked `busy` or `engine_replacement_pending`) | `engine_replacement_blocks_stream()` refuses both with "Wait for the AI model job to finish before starting a live preview or scan". Test `a_stream_cannot_start_while_an_ai_model_job_replaces_the_engines`. |
+| 3 | the mem4 test never touched the mem4 message | **fixed** (held: it called only `download_result_message`) | The message moved into `mem4_result_message(&status)`; the test asserts the note text (cause named, not the live-warning wording), the verified and the "did not install" cases. |

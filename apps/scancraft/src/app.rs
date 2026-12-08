@@ -781,6 +781,9 @@ pub struct ScanCraftApp {
     /// An action that replaces the AI engines is running as the current job; see
     /// [`ScanCraftApp::spawn_engine_job`].
     engine_replacement_pending: bool,
+    /// The pending engine job loads the live engine itself (a benchmark): reload it after the
+    /// epoch bump of its end so the next stream does not stall.
+    engine_replacement_rewarm: bool,
     pub live_ai: Arc<crate::worker::LiveAiState>,
     pub live_ai_status: Option<(f32, String)>,
     pub live_color_frame_index: Option<u64>,
@@ -1050,6 +1053,7 @@ impl ScanCraftApp {
             ai_pack_modal: false,
             ai_startup_download: false,
             engine_replacement_pending: false,
+            engine_replacement_rewarm: false,
             live_ai,
             live_ai_status: None,
             live_color_frame_index: None,
@@ -1467,10 +1471,13 @@ impl ScanCraftApp {
     }
 
     pub fn start_preview(&mut self) {
-        let Some(conn) = &self.connection else { return };
-        if self.previewing || self.preview_starting || self.capture != Capture::Idle {
+        if self.connection.is_none() || self.previewing || self.preview_starting || self.capture != Capture::Idle {
             return;
         }
+        if self.engine_replacement_blocks_stream() {
+            return;
+        }
+        let Some(conn) = &self.connection else { return };
         self.preview_starting = true;
         if self.settings.live_ai_segment && self.ai_status.ready && self.ai_status.models_dir.is_dir() && self.ai_status.runtime_dir.is_dir() {
             self.ai_engine.warm_up_live();
@@ -1577,16 +1584,20 @@ impl ScanCraftApp {
     }
 
     fn begin_capture(&mut self) {
-        let Some(conn) = &self.connection else {
+        if self.connection.is_none() {
             self.say(Tone::Warning, "Connect a scanner first");
             return;
-        };
+        }
         if self.capture != Capture::Idle {
             if self.capture == Capture::Stopping {
                 self.say(Tone::Warning, "Wait for the capture to stop, then start again");
             }
             return;
         }
+        if self.engine_replacement_blocks_stream() {
+            return;
+        }
+        let Some(conn) = &self.connection else { return };
         let device = conn.device.clone();
         // SCANCRAFT_EXPERIMENTAL_MODES (live checks of modes not offered yet): the driver's own
         // capability check decides, opened by the same switch.
@@ -3450,6 +3461,17 @@ impl ScanCraftApp {
         true
     }
 
+    /// The other half of [`begin_engine_replacement`](Self::begin_engine_replacement): a stream
+    /// must not start while a job replaces the AI engines, or the job's end (engine reload, live
+    /// lock dropped) would cut the running mask. Says why.
+    fn engine_replacement_blocks_stream(&mut self) -> bool {
+        if self.engine_replacement_pending {
+            self.say(Tone::Warning, "Wait for the AI model job to finish before starting a live preview or scan");
+            return true;
+        }
+        false
+    }
+
     /// [`spawn_job`](Self::spawn_job) for a job that replaces the AI engines. When its result
     /// arrives (success or failure: the job unloads the engines first) the live engines are marked
     /// out of date and the live lock is dropped, see
@@ -3459,6 +3481,7 @@ impl ScanCraftApp {
         self.spawn_job(label, job);
         if self.busy.is_none() {
             self.engine_replacement_pending = false;
+            self.engine_replacement_rewarm = false;
         }
     }
 
@@ -3588,13 +3611,7 @@ impl ScanCraftApp {
                 Ok(status) => JobResult::AiPackUpdated {
                     ok: status.mem4_models_ready && status.optional_models_error.is_none(),
                     // Optional models: a note, not the live warning (live tracking runs on mem2).
-                    message: if let Some(why) = &status.optional_models_error {
-                        format!("Optional mem4 models missing: {why}")
-                    } else if status.mem4_models_ready {
-                        format!("Optional 512 px mem4 AI models verified ({:.0} MB total)", status.total_mb())
-                    } else {
-                        "Downloaded archive did not install the verified 512 px mem4 models".to_string()
-                    },
+                    message: mem4_result_message(&status),
                     status,
                 },
                 Err(e) => JobResult::Failed(e),
@@ -3634,6 +3651,7 @@ impl ScanCraftApp {
             return;
         }
         let engine = Arc::clone(&self.ai_engine);
+        self.engine_replacement_rewarm = true;
         self.spawn_engine_job("Benchmarking live AI models", move || match engine.rebenchmark_live() {
             Ok(status) => JobResult::AiPackUpdated {
                 ok: status.ready,
@@ -4348,6 +4366,10 @@ impl ScanCraftApp {
             // that job's (even a failed one has unloaded the engines already).
             if std::mem::take(&mut self.engine_replacement_pending) {
                 self.finish_engine_replacement();
+                // The job loaded the live engine under the epoch it just made stale.
+                if std::mem::take(&mut self.engine_replacement_rewarm) {
+                    self.ai_engine.warm_up_live();
+                }
             }
             // The state before the job goes on the undo stack only if the job changed it: a job
             // that failed or changed nothing leaves the history as it was.
@@ -4830,6 +4852,18 @@ impl ScanCraftApp {
         self.next_generation += 1;
         self.fit_view();
         (points, kept_empty)
+    }
+}
+
+/// The status line after the optional mem4 download: a failure is a note about the optional
+/// models, never the live warning (live tracking runs on mem2).
+fn mem4_result_message(status: &crate::ai_pack::AiPackStatus) -> String {
+    if let Some(why) = &status.optional_models_error {
+        format!("Optional mem4 models missing: {why}")
+    } else if status.mem4_models_ready {
+        format!("Optional 512 px mem4 AI models verified ({:.0} MB total)", status.total_mb())
+    } else {
+        "Downloaded archive did not install the verified 512 px mem4 models".to_string()
     }
 }
 
@@ -13754,6 +13788,51 @@ mod tests {
         assert!(status.live_models_error.is_none());
         let (ok, msg) = download_result_message(&status);
         assert!(ok && msg.starts_with("AI models verified and ready"), "{msg}");
+        // The mem4 job's own line is the note, naming the cause, never the live warning text.
+        let msg = mem4_result_message(&status);
+        assert!(msg.starts_with("Optional mem4 models missing: ") && msg.contains("exit 6"), "{msg}");
+        assert!(!msg.contains("live models are missing"), "{msg}");
+        status.optional_models_error = None;
+        status.mem4_models_ready = true;
+        assert!(mem4_result_message(&status).starts_with("Optional 512 px mem4 AI models verified"));
+        status.mem4_models_ready = false;
+        assert!(mem4_result_message(&status).starts_with("Downloaded archive did not install"));
+    }
+
+    #[test]
+    fn a_stream_cannot_start_while_an_ai_model_job_replaces_the_engines() {
+        for start in [|a: &mut ScanCraftApp| a.start_preview(), |a: &mut ScanCraftApp| a.begin_capture()] {
+            let mut app = app();
+            let device = Arc::new(tokio::sync::Mutex::new(Box::new(scancraft_driver::MockDevice::new(DeviceTransport::Virtual { name: "m".into() })) as Box<dyn scancraft_driver::ScannerDevice>));
+            let (info, capabilities) = {
+                let d = app.rt.block_on(device.lock());
+                (d.info().clone(), d.capabilities().clone())
+            };
+            app.connection = Some(Connection { device, info, capabilities, driver_id: "test".into() });
+            app.engine_replacement_pending = true;
+            start(&mut app);
+            assert!(app.status.contains("Wait for the AI model job"), "{}", app.status);
+            assert!(!app.preview_starting && app.capture == Capture::Idle);
+            // Without a job the same call goes on.
+            app.engine_replacement_pending = false;
+            app.status.clear();
+            start(&mut app);
+            assert!(!app.status.contains("Wait for the AI model job"), "{}", app.status);
+        }
+    }
+
+    #[test]
+    fn a_finished_benchmark_job_asks_for_a_new_warm_up_because_its_own_load_is_stale() {
+        let mut app = app();
+        let before = app.ai_engine.warm_up_requests_for_tests();
+        app.spawn_engine_job("Removing AI models", || JobResult::Failed("x".into()));
+        wait_for_jobs(&mut app, Duration::from_secs(20));
+        assert_eq!(app.ai_engine.warm_up_requests_for_tests(), before, "a job that loaded nothing needs no warm-up");
+        app.engine_replacement_rewarm = true;
+        app.spawn_engine_job("Benchmarking live AI models", || JobResult::Failed("x".into()));
+        wait_for_jobs(&mut app, Duration::from_secs(20));
+        assert_eq!(app.ai_engine.warm_up_requests_for_tests(), before + 1);
+        assert!(!app.engine_replacement_rewarm);
     }
 
     #[test]

@@ -301,6 +301,7 @@ pub struct SharedAiEngine {
     warming_live: AtomicBool,
     /// Set when a warm-up was asked for while one was running: it goes round once more.
     rewarm_requested: AtomicBool,
+    warm_up_requests: AtomicU64,
 }
 
 struct LoadedAiEngine {
@@ -362,6 +363,7 @@ impl SharedAiEngine {
     }
 
     fn warm_up_live_with(self: &Arc<Self>, load: impl Fn(&SharedAiEngine) -> Result<(), String> + Send + 'static) {
+        self.warm_up_requests.fetch_add(1, Ordering::Relaxed);
         if self.warming_live.load(Ordering::SeqCst) {
             self.rewarm_requested.store(true, Ordering::SeqCst);
             // The running warm-up may have decided to stop just now: it looks at the flag again
@@ -441,6 +443,11 @@ impl SharedAiEngine {
         }
         self.invalidate_live();
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn warm_up_requests_for_tests(&self) -> u64 {
+        self.warm_up_requests.load(Ordering::Relaxed)
     }
 
     #[cfg(test)]
