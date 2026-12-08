@@ -1,3 +1,5 @@
+> **2026-12-08:** the review findings on this report (pin on Object, basis kept with the pass, detector by frame index, cost, the lock stamp, replay fallback) and corrections of its measurements and the "57 ms inside 66 ms" claim are in `2026-12-08-ai-track-fixes.md`.
+
 # Live AI mask: track on the scene, fuse the object (2026-12-07)
 
 Branch `agent/j-20261207-220036-592a` (agent pool job j-20261207-220036-592a), on top of `dev` at
