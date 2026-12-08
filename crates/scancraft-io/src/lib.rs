@@ -49,15 +49,25 @@ pub enum IoError {
     Conflict(String),
 }
 
+fn is_lock_file(path: &std::path::Path) -> bool {
+    path.extension().is_some_and(|e| e == "lock") || path.file_name().is_some_and(|n| n == lock::FOLDER_LOCK_FILE)
+}
+
 fn locked_message(path: &std::path::Path, owner: Option<&lock::Owner>) -> String {
     let what = lock::locked_target(path);
     let what = what.display();
     match owner {
         Some(o) if o.is_this_process() => format!("{what} is already open in this window"),
         Some(o) if !o.on_another_host() && o.liveness() == lock::Liveness::Unverifiable => format!(
-            "{what} is in use by {}. A ScanCraft process with that id runs on this computer but cannot be checked, so the project is not taken over. If ScanCraft is not running (for any user), delete {}",
+            "{what} is in use by {}. A ScanCraft process with that id runs on this computer but cannot be checked, so the project is not taken over. {}",
             o.describe(),
-            path.display()
+            // Only a lock file may be deleted. `path` is also a bundle's working folder (recover /
+            // discard): that holds unsaved edits, so it is never named as something to delete.
+            if is_lock_file(path) {
+                format!("If ScanCraft is not running (for any user), delete {}", path.display())
+            } else {
+                "Close ScanCraft there, then try again.".to_string()
+            }
         ),
         Some(o) => format!("{what} is in use by {}", o.describe()),
         None => format!("{what} is being opened by another ScanCraft right now"),

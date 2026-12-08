@@ -78,3 +78,15 @@ All of them use stubs for foreign processes, so they must pass in both modes. Ma
 
 `cargo test --release -p scancraft-io -p scancraft` on Linux: scancraft 462 passed, 0 failed, 15 ignored; scancraft-io 78 + 1 passed, 0 failed (1 ignored doc/real-data).
 No new compiler warnings (the one remaining, `connect_lock` unused in `scancraft-driver-revopoint`, is old and outside this task). Full workspace test not run: only `scancraft-io` and the app changed.
+
+## Review fixes
+
+- **Finding 1 (medium) — fixed.** Held. `IoError::Locked` is also built with a bundle's working folder as `path` (`workdir.rs` `recover` / `discard`), and the reworded
+  message named `path` unconditionally after "delete", so an unverifiable owner of a leftover working folder would have told the user to delete unsaved edits.
+  `locked_message` (`scancraft-io/src/lib.rs`) names a path to delete only when it is a lock file (`*.lock` or `FOLDER_LOCK_FILE`, as before); otherwise it says
+  "Close ScanCraft there, then try again.". New test `lock::the_locked_message_never_says_to_delete_a_working_folder` (working-folder path: no "delete"; lock-file path: "delete <path>").
+- **Finding 2 (low) — not changed, noted.** `app.rs::orphaned_captures` still calls `process_alive`, which counts an unopenable process that the snapshot finds as running.
+  After a reboot a staging folder `<pid>-<ms>` whose pid a service took is therefore not offered for recovery (same bug class, outside this task's scope, not a regression).
+  A later `process_may_be_scancraft(pid)` helper (program-name check, like `liveness_from`) would close it.
+- The `cargo test --workspace` gate's failure was `sccache: Compile terminated by signal 9` while compiling the `scancraft-splat` test `export_roundtrip` (thin-LTO test build killed,
+  most likely out of memory on this 7 GB sandbox); no test failed and the crate is untouched. Re-run with `-j2`: `scancraft-io` 79 passed; app tests filtered on `lock` / `open_project` / `take_over` passed.

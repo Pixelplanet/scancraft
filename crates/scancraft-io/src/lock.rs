@@ -799,6 +799,23 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// `IoError::Locked` is also raised for a bundle's working folder (recover / discard), which
+    /// holds unsaved edits: its message never tells the user to delete it.
+    #[test]
+    fn the_locked_message_never_says_to_delete_a_working_folder() {
+        let _g = override_probe(|_| ProcessProbe::unreadable(Some("scancraft.exe")));
+        let work_dir = temp("unverifiable-workdir").join("Part-1a2b3c");
+        let owner = owner_on_this_pc(31_337, Some(5_000), "other-user");
+        let message = IoError::Locked { path: work_dir.clone(), owner: Some(Box::new(owner.clone())) }.to_string();
+        assert!(message.contains("cannot be checked"), "{message}");
+        assert!(!message.contains("delete"), "{message}");
+        // A lock file may be deleted, and is named.
+        let lock_path = work_dir.join("Part.scancraftz.lock");
+        let message = IoError::Locked { path: lock_path.clone(), owner: Some(Box::new(owner)) }.to_string();
+        assert!(message.contains(&format!("delete {}", lock_path.display())), "{message}");
+        let _ = fs::remove_dir_all(work_dir.parent().unwrap());
+    }
+
     /// The crash case: the lock's process id now belongs to a service or another program that
     /// cannot be opened. The lock is stale: taken over without a question, not refused.
     #[test]
