@@ -13646,8 +13646,14 @@ mod tests {
 
         // Engine replaced (what a variant change / install / download does): the next frame starts
         // from nothing and nothing is followed until the user clicks again.
+        // A real engine replacement (a download job here, with the network stubbed out): the lock
+        // is dropped when the job's result arrives, not before.
         let resets = fake.script.lock().unwrap().resets;
-        app.drop_live_lock_for_engine_change();
+        app.previewing = false;
+        app.spawn_engine_job("Downloading AI models", || JobResult::Failed("test download".into()));
+        assert_eq!(fake.script.lock().unwrap().resets, resets, "nothing dropped while the job runs");
+        wait_for_jobs(&mut app, Duration::from_secs(20));
+        assert_eq!(app.ai_engine.live_epoch_for_tests(), 1, "the live engines are out of date");
         runner.step(4, 264, Some(&rgb));
         assert!(runner.latest().is_none(), "no mask from a lock that lived in the old segmenter");
         assert_eq!(fake.script.lock().unwrap().resets, resets + 1);
@@ -13658,6 +13664,96 @@ mod tests {
         app.live_ai.act(LiveAction::Include { nx: 0.5, ny: 0.5 });
         runner.step(6, 396, Some(&rgb));
         assert!(runner.latest().is_some_and(|m| m.tracking), "a new click locks again");
+    }
+
+    #[test]
+    fn every_ai_download_install_remove_and_model_entry_point_refuses_while_a_stream_runs() {
+        use scancraft_segment::ModelVariant;
+        // Each entry point that replaces the AI engines, called while a live preview runs: all
+        // go through `begin_engine_replacement`, which says why and starts nothing.
+        type Entry = (&'static str, fn(&mut ScanCraftApp));
+        let entries: [Entry; 7] = [
+            ("download_ai_pack", |a| a.download_ai_pack()),
+            ("install_ai_pack_from", |a| a.install_ai_pack_from(std::path::PathBuf::from("/nonexistent/scancraft-ai-folder"))),
+            ("remove_ai_pack", |a| a.remove_ai_pack()),
+            ("download_live_512_pack", |a| a.download_live_512_pack()),
+            ("download_mem4_live_pack", |a| a.download_mem4_live_pack()),
+            ("set_live_ai_variant", |a| a.set_live_ai_variant(Some(ModelVariant::Sam21Tiny512Mem2Fp32))),
+            ("rebenchmark_live_ai", |a| a.rebenchmark_live_ai()),
+        ];
+        for streaming in [Capture::Running, Capture::Paused, Capture::Starting] {
+            for (name, entry) in entries {
+                for previewing in [true, false] {
+                    if previewing && streaming != Capture::Running {
+                        continue;
+                    }
+                    let mut app = app();
+                    app.previewing = previewing;
+                    app.capture = if previewing { Capture::Idle } else { streaming };
+                    let epoch = app.ai_engine.live_epoch_for_tests();
+                    entry(&mut app);
+                    assert!(app.status.contains("Stop the live preview or scan"), "{name} ({streaming:?}, preview {previewing}): {}", app.status);
+                    assert!(app.busy.is_none() && !app.engine_replacement_pending, "{name} started a job during a stream");
+                    assert_eq!(app.ai_engine.live_epoch_for_tests(), epoch, "{name} touched the engine during a stream");
+                }
+            }
+        }
+        // While another job runs they all do nothing, and say nothing.
+        let mut app = app();
+        stub_ai_download(&mut app);
+        let status = app.status.clone();
+        for (name, entry) in entries {
+            entry(&mut app);
+            assert_eq!(app.status, status, "{name} while busy");
+            assert!(!app.engine_replacement_pending, "{name}");
+        }
+        wait_for_jobs(&mut app, Duration::from_secs(20));
+    }
+
+    #[test]
+    fn a_finished_engine_replacement_marks_the_live_engines_out_of_date_and_drops_the_lock_even_when_it_failed() {
+        use crate::live_ai::{fake::FakeBackend, LiveAction, LiveAiRunner};
+        let fake = FakeBackend::new([0.3, 0.3, 0.7, 0.7]);
+        let mut app = app();
+        app.live_ai = Arc::new(crate::worker::LiveAiState::with_backend(fake.clone()));
+        app.live_ai.set_lockstep(true);
+        app.live_ai.set_enabled(true);
+        let mut runner = LiveAiRunner::new(Arc::clone(&app.live_ai));
+        let rgb = scancraft_core::RgbImage { width: 8, height: 8, channels: 3, data: vec![0; 8 * 8 * 3] };
+        app.live_ai.act(LiveAction::Include { nx: 0.5, ny: 0.5 });
+        runner.step(1, 66, Some(&rgb));
+        runner.step(2, 132, Some(&rgb));
+        assert!(runner.latest().is_some_and(|m| m.tracking));
+        let resets = fake.script.lock().unwrap().resets;
+
+        // Remove AI models (the real entry point: with the folders pointing nowhere it deletes
+        // nothing) resets the lock when it is done; a job that is not an engine job does not.
+        let epoch = app.ai_engine.live_epoch_for_tests();
+        app.spawn_job("Something else", || JobResult::Failed("x".into()));
+        wait_for_jobs(&mut app, Duration::from_secs(20));
+        runner.step(3, 198, Some(&rgb));
+        assert_eq!(fake.script.lock().unwrap().resets, resets, "an unrelated job leaves the lock");
+        assert_eq!(app.ai_engine.live_epoch_for_tests(), epoch);
+
+        app.spawn_engine_job("Removing AI models", || JobResult::Failed("could not remove".into()));
+        assert!(app.engine_replacement_pending);
+        wait_for_jobs(&mut app, Duration::from_secs(20));
+        assert!(!app.engine_replacement_pending);
+        assert_eq!(app.ai_engine.live_epoch_for_tests(), epoch + 1);
+        runner.step(4, 264, Some(&rgb));
+        assert!(runner.latest().is_none(), "a failed replacement has unloaded the engines: the lock is gone");
+        assert_eq!(fake.script.lock().unwrap().resets, resets + 1);
+    }
+
+    #[test]
+    fn a_failed_optional_mem4_download_is_a_note_and_not_the_live_warning() {
+        let mut status = ai_not_installed();
+        status.ready = true;
+        status.optional_models_error = Some("512 px mem4 FP16 could not be downloaded from GitHub (exit 6)".into());
+        // The live warning (`live_models_error`) is untouched: mem2 runs.
+        assert!(status.live_models_error.is_none());
+        let (ok, msg) = download_result_message(&status);
+        assert!(ok && msg.starts_with("AI models verified and ready"), "{msg}");
     }
 
     #[test]

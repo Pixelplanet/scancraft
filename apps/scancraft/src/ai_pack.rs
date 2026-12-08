@@ -443,6 +443,11 @@ impl SharedAiEngine {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(crate) fn live_epoch_for_tests(&self) -> u64 {
+        self.live_epoch.load(Ordering::SeqCst)
+    }
+
     /// Marks every loaded fast engine out of date: each reloads on its next use.
     pub fn invalidate_live(&self) {
         self.live_epoch.fetch_add(1, Ordering::SeqCst);
