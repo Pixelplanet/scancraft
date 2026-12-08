@@ -1915,8 +1915,10 @@ impl ScanCraftApp {
     /// Opens a project folder, project file or bundle in a new tab (or in the current one when it
     /// is empty). A project that is open in a tab already is switched to. The project is locked
     /// while open. One open in another app on this computer is refused; one open on another
-    /// computer is asked about (`lock_prompt`: Take Over, Open Read-Only or Cancel). A lock left
-    /// by a ScanCraft that has ended is taken over, and the status says so. A bundle is unpacked
+    /// computer is asked about (`lock_prompt`: Take Over, Open Read-Only or Cancel), and so is one held
+    /// by a ScanCraft on this computer that cannot be looked at (another Windows user's): the same
+    /// question with Take Over disabled. A lock left by a ScanCraft that has ended (also one whose
+    /// process id another program has taken since) is taken over, and the status says so. A bundle is unpacked
     /// into a working folder (under the working-folder root) and the tab works there.
     pub fn open_project(&mut self, path: PathBuf) {
         if !self.can_edit() {
@@ -1936,7 +1938,7 @@ impl ScanCraftApp {
         }
         match LockFile::lock_project(target.path()) {
             Ok(lock) => self.open_locked(target, lock),
-            Err(scancraft_io::IoError::Locked { owner: Some(owner), .. }) if owner.may_be_taken_over() => {
+            Err(scancraft_io::IoError::Locked { owner: Some(owner), .. }) if owner.lock_question_applies() => {
                 self.lock_prompt = Some(crate::storage::LockPrompt { target, owner: *owner });
             }
             Err(e) => self.say(Tone::Error, format!("Could not open the project: {e}")),
@@ -2004,6 +2006,14 @@ impl ScanCraftApp {
     /// The lock question's message: who has the project, and what each answer does.
     pub fn lock_prompt_message(&self) -> String {
         let Some(p) = &self.lock_prompt else { return String::new() };
+        if !p.owner.may_be_taken_over() {
+            return format!(
+                "{} is in use by {}.\nA ScanCraft process with that id runs on this computer but cannot be checked (probably another Windows user's), so Take Over is not offered: if both saved, one would lose its changes. Open Read-Only opens a copy here; Save then asks for a new place. If ScanCraft is not running, delete {}.",
+                p.target.path().display(),
+                p.owner.describe(),
+                LockFile::path_for(p.target.path()).display()
+            );
+        }
         format!(
             "{} is in use by {}.\nTake Over only if that ScanCraft is no longer running or has the project open by mistake: if both save, one loses its changes. Open Read-Only opens a copy here; Save then asks for a new place.",
             p.target.path().display(),
@@ -2011,9 +2021,18 @@ impl ScanCraftApp {
         )
     }
 
+    /// Whether the lock question's Take Over is offered: only for a holder on another computer
+    /// (never for a ScanCraft on this one, which cannot be looked at but may well be running).
+    pub fn lock_prompt_take_over_allowed(&self) -> bool {
+        self.lock_prompt.as_ref().is_some_and(|p| p.owner.may_be_taken_over())
+    }
+
     /// The lock question's Take Over: takes the lock from the holder shown (refused when someone
     /// else holds it by now) and opens the project.
     pub fn take_over_and_open(&mut self) {
+        if !self.lock_prompt_take_over_allowed() {
+            return;
+        }
         let Some(p) = self.lock_prompt.take() else { return };
         if !self.can_edit() {
             return;

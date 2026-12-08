@@ -55,9 +55,9 @@ fn locked_message(path: &std::path::Path, owner: Option<&lock::Owner>) -> String
     match owner {
         Some(o) if o.is_this_process() => format!("{what} is already open in this window"),
         Some(o) if !o.on_another_host() && o.liveness() == lock::Liveness::Unverifiable => format!(
-            "{what} is in use by {}. That process runs on this computer but cannot be looked at (probably another Windows user's ScanCraft), so it is not taken over. Close it there{}",
+            "{what} is in use by {}. A ScanCraft process with that id runs on this computer but cannot be checked, so the project is not taken over. If ScanCraft is not running (for any user), delete {}",
             o.describe(),
-            if path.extension().is_some_and(|e| e == "lock") || path.file_name().is_some_and(|n| n == lock::FOLDER_LOCK_FILE) { format!("; if it is not running, delete {}", path.display()) } else { String::new() }
+            path.display()
         ),
         Some(o) => format!("{what} is in use by {}", o.describe()),
         None => format!("{what} is being opened by another ScanCraft right now"),
