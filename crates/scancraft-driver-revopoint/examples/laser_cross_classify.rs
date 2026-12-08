@@ -524,6 +524,16 @@ fn main() {
         if let Some(s) = search {
             println!("  best {:?}\n  runner-up {:?}\n  clear (best >= {}x runner-up in the weaker family): {}", s.best, s.runner_up, scancraft_laser::reference::CLEAR_MARGIN, s.is_clear());
         }
+        if let (Some(s), Some(p)) = (search, laser.planes()) {
+            // The headline "planes in use put N of M desk stretches on the desk" depends on which
+            // plane is the desk: the same judgement against the best plane and against the runner-up.
+            for (name, r) in [("best", Some(s.best)), ("runner-up", s.runner_up)] {
+                if let Some(r) = r {
+                    let a = scancraft_laser::reference::agreement(p, &ref_frames, &r, tol, laser.params.min_plane_fraction);
+                    println!("  planes in use against the {name} plane (chains {:?}): {} right, {} wrong", r.chains, a.agree, a.contradict);
+                }
+            }
+        }
         if let Some(p) = laser.planes() {
             println!("fit residuals of the planes in use (stretches matched to each plane over the laser frames):");
             let (mut pts, mut sq) = (0usize, 0f64);
