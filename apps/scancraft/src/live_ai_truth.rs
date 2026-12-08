@@ -680,6 +680,27 @@ mod tests {
     }
 
     #[test]
+    fn replaying_all_frames_gives_a_frame_without_a_gate_the_basis_and_erosion_of_the_pass() {
+        // A pass tracked on the scene with a late, loose mask. Frames the live run skipped as newer
+        // have no gate: drop the gates of frames 20-24 to make the replay decide for them.
+        let scene = orbit_scene();
+        let spec = RunSpec::new(&scene, MockObject::Canister, SceneChoice::ScannerMoves, 3, 2);
+        let finished = run_full(&spec);
+        assert!(finished.result.scene_frames > 30 && finished.result.object_frames == 0, "{:?}", finished.result);
+        let before = finished.capture.lock().unwrap().live_masks.len();
+        finished.capture.lock().unwrap().live_masks.retain(|e| !matches!(e, LiveMaskEvent::Gate { frame_index, .. } if (20..=24).contains(frame_index)));
+        assert_eq!(finished.capture.lock().unwrap().live_masks.len(), before - 5);
+        let dir = temp("replay-all");
+        save_pass(&scene, &finished, &dir, 1);
+        let r = crate::replay::replay_pass(&dir, 1, crate::replay::ReplayFrames::All).unwrap();
+        let c = r.comparison.expect("a comparison");
+        // The frames without a gate follow the scene basis with the age erosion (the tracker saw the
+        // whole frame live); on the object basis with no erosion the cut would have been its depth.
+        assert!(c.max_translation_mm < 0.05 && c.max_rotation_deg < 0.01 && c.state_differs == 0, "{c:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_pass_that_switches_its_basis_replays_exactly_and_records_what_each_frame_used() {
         let config = ScanConfig { turntable_mode: TurntableMode::TurntableContinuous, ..ScanConfig::default() };
         let scene = SimScene::new("turn", config, MockMotion { turntable_step_rad: 1.2f32.to_radians(), period_ms: 66, ..Default::default() }, 45);
