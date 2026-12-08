@@ -300,3 +300,29 @@ fn fit_residuals_measure_how_tightly_the_matches_lie_on_their_planes() {
     let loose = plane_fit_residuals(&off, &frames, 0.5, 0.85);
     assert!(loose.iter().all(|r| r.stretches > 0 && (r.rms_mm - 0.3).abs() < 0.05), "{loose:?}");
 }
+
+/// The same scene seen by a scanner that moves between frames: every frame's points are
+/// carried by its own rigid motion, so the desk is a different plane in every frame.
+fn moving_scene(count: usize) -> Vec<FrameCandidates> {
+    let mut out = frames(count, true, &[5]);
+    for (i, f) in out.iter_mut().enumerate() {
+        let a = 0.045 * i as f32;
+        let rot = glam::Mat3::from_rotation_y(a) * glam::Mat3::from_rotation_x(0.6 * a);
+        let shift = Vec3::new(9.0 * (a * 3.0).sin(), 7.0 * (a * 2.0).cos(), 14.0 * a);
+        for c in f.candidates.iter_mut() {
+            for p in c.points.iter_mut() {
+                *p = rot * *p + shift;
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn a_moving_scanner_gives_no_reference_plane_and_the_gate_saves_the_set() {
+    let frames = moving_scene(24);
+    // The search gives up after 200 seeds (8 ms instead of 100 ms here, same answer).
+    assert!(find_reference_plane(&frames, 0.5).is_none());
+    assert!(search_reference_planes(&frames, 0.5).is_none());
+    assert!(should_save(&rival_set(), &frames, &params()));
+}
