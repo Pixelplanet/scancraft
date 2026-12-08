@@ -11694,6 +11694,18 @@ mod tests {
         // whole-recording pairing, says so, and pairs the late frames with colour the live run lacked.
         let log = folder.join(scancraft_io::capture::tracking_log_path(id));
         let text = std::fs::read_to_string(&log).unwrap();
+
+        // Frames the live run never processed have no row and no pairing; they are decoded but not
+        // replayed, so they are not "paired by the driver's rule" and raise no warning.
+        let rows_at: Vec<usize> = text.lines().enumerate().filter(|(_, l)| !l.starts_with('#') && !l.starts_with("segment,") && !l.is_empty()).map(|(i, _)| i).collect();
+        assert!(rows_at.len() > 6);
+        let skipped = [rows_at[3], rows_at[4]];
+        let thinned: Vec<&str> = text.lines().enumerate().filter(|(i, _)| !skipped.contains(i)).map(|(_, l)| l).collect();
+        std::fs::write(&log, thinned.join("\n")).unwrap();
+        let thin = crate::replay::replay_pass(&folder, id, crate::replay::ReplayFrames::Logged).unwrap();
+        assert_eq!((thin.color_logged, thin.color_by_rule), (live.len() - 2, 0), "frames without a row are not counted as paired by the rule");
+        std::fs::write(&log, &text).unwrap();
+
         let old: Vec<String> = text.lines().map(|l| if l.starts_with('#') || l.starts_with("segment,") { l.replace(",color_ms", "") } else { l.rsplit_once(',').unwrap().0.to_string() }).collect();
         std::fs::write(&log, old.join("\n")).unwrap();
         let old_replay = crate::replay::replay_pass(&folder, id, crate::replay::ReplayFrames::Logged).unwrap();

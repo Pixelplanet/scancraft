@@ -406,7 +406,14 @@ pub fn replay_pass(dir: &std::path::Path, id: u32, which: ReplayFrames) -> Resul
             if has_rgb {
                 if pairs.contains_key(&frame.timestamp_ms) {
                     color_logged += 1;
-                } else {
+                } else if which == ReplayFrames::All
+                    || logged.is_empty()
+                    || logged.binary_search(&frame.timestamp_ms).is_ok()
+                    || matches!(session_masks.and_then(|sm| sm.gates.get(&frame.frame_index)), Some((GateDecision::TrackOnly, _, _)))
+                {
+                    // A frame the replay feeds the tracker without a logged pairing. Frames the
+                    // live run never processed (held, skipped as newer) are not counted: they are
+                    // not replayed in the logged mode, so the rule never decides their colour.
                     color_by_rule += 1;
                 }
             }

@@ -37,7 +37,8 @@ the pairing.
 
 ## 3. Tests
 
-See result.md for the counts. New: `capture::tests::a_tracking_log_without_the_colour_column_reads_as_not_logged`,
+Workspace on `c33f9af` (before the review fix below): 1190 passed, 0 failed, 31 ignored
+(`cargo test --release --workspace`, `scancraft-splat` excluded in the author's run). New: `capture::tests::a_tracking_log_without_the_colour_column_reads_as_not_logged`,
 `mock::recording_tests::a_logged_colour_pairing_decides_which_colour_frame_a_replay_gives`,
 `offline::tests::a_logged_pairing_gives_the_colour_frame_the_live_run_had_or_none`,
 `app::tests::a_pass_whose_colour_frames_came_late_replays_with_the_colour_frames_it_had_live`,
@@ -65,7 +66,8 @@ See result.md for the counts. New: `capture::tests::a_tracking_log_without_the_c
   0.00008 mm, vcsel-feature 20 frames 0.0084 mm / 0.0031 deg, 0 frames in another state, 0 colour
   differences (the passes have no colour; they predate the column, so their pairing reads as not logged).
 
-Measured on this branch's head (see result.md for the commit).
+Measured on `c33f9af`; the review fix after it only changes the replay's colour-pairing count and
+its test (see "Review fix" below).
 
 ## 5. Open
 
@@ -75,3 +77,13 @@ Measured on this branch's head (see result.md for the commit).
   0.000 mm like the marker passes. Not possible in the pool.
 - Track-only pairing (live AI mask) is stored in `capture.json` and rewritten with it every 30 s;
   a long masked scan adds about 20 bytes per held frame.
+
+## 6. Review fix
+
+The review found that the "paired by the driver's rule" count included frames the live run never
+processed (held by the live AI mask without track-only, skipped as newer live). They have no row and
+no pairing, are not replayed in the logged mode and never reach the tracker, so an AI-masked pass with
+fully logged colour printed a warning that its colour-tracked poses may differ. Now only frames the
+replay feeds to the tracker without a logged pairing are counted (all decoded frames in the
+`All` mode, frames with a row, and recorded track-only frames); the late-colour app test drops two log
+rows and checks they are not counted.
