@@ -415,7 +415,7 @@ pub fn replay_pass(dir: &std::path::Path, id: u32, which: ReplayFrames) -> Resul
                 } else if which == ReplayFrames::All
                     || logged.is_empty()
                     || logged.binary_search(&frame.timestamp_ms).is_ok()
-                    || matches!(session_masks.and_then(|sm| sm.gates.get(&frame.frame_index)), Some((GateDecision::TrackOnly, _, _)))
+                    || matches!(session_masks.and_then(|sm| sm.gates.get(&frame.frame_index)), Some(GateRecord { decision: GateDecision::TrackOnly, .. }))
                 {
                     // A frame the replay feeds the tracker without a logged pairing. Frames the
                     // live run never processed (held, skipped as newer) are not counted: they are
