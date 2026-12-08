@@ -149,8 +149,17 @@ impl ScannerDevice for ReplayDevice {
 
 // ------------------------------------------------------------------ replay of a project's pass
 
-use scancraft_io::capture::TrackRow;
+use scancraft_io::capture::{ColorPairing, TrackRow};
 use scancraft_slam::Tracker;
+
+/// The decoder's pairing for a logged one (`None`: not logged, pair by the driver's rule).
+fn pick_of(logged: ColorPairing) -> Option<scancraft_driver::ColorPick> {
+    match logged {
+        ColorPairing::Unlogged => None,
+        ColorPairing::None => Some(scancraft_driver::ColorPick::NoColor),
+        ColorPairing::Frame(ts) => Some(scancraft_driver::ColorPick::Frame(ts)),
+    }
+}
 
 /// Which frames of a recorded pass a replay processes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -172,6 +181,9 @@ pub struct PoseComparison {
     pub max_rotation_deg: f32,
     /// Frames whose state (tracking / slow / lost / no geometry) differs.
     pub state_differs: usize,
+    /// Frames the replay paired with another colour frame than the live run did (only frames
+    /// whose live pairing was logged are compared).
+    pub color_differs: usize,
 }
 
 /// What a replay of a pass gives.
@@ -187,6 +199,10 @@ pub struct PassReplay {
     /// Sessions that ran with the live AI mask on without a recorded `live_mask.bin`: their
     /// replay sees the unmasked depth (background included) and differs from the live poses.
     pub ai_masked_sessions: Vec<usize>,
+    /// Colour pairing: frames of sessions with a colour recording that got the live run's colour
+    /// frame (logged) and frames paired by the driver's rule because the pass did not log it.
+    pub color_logged: usize,
+    pub color_by_rule: usize,
 }
 
 /// A recording's file, relative to the pass folder or absolute.
@@ -310,6 +326,7 @@ pub fn replay_pass(dir: &std::path::Path, id: u32, which: ReplayFrames) -> Resul
     let mut tracker = Tracker::with_config(crate::project::tracker_config(&first_config, device.as_ref()));
     let mut rows: Vec<TrackRow> = Vec::new();
     let (mut decoded, mut missing) = (0usize, 0usize);
+    let (mut color_logged, mut color_by_rule) = (0usize, 0usize);
 
     // Optional per-session recorded live masks from `pass-<id>/live_mask.bin`. The events are
     // read in the order they were recorded: a mask is found by its number (two masks may answer
@@ -368,6 +385,20 @@ pub fn replay_pass(dir: &std::path::Path, id: u32, which: ReplayFrames) -> Resul
         let (min_mm, max_mm) = window(s.map(|s| &s.settings).filter(|v| !v.is_null()).unwrap_or(&record.settings));
         let options = scancraft_pipeline::PipelineOptions { laser: laser_choice(s, &log.calibration), ..Default::default() };
         let mut pipeline = scancraft_pipeline::pipeline_with(&config, min_mm, max_mm, &options)?;
+        // The colour frame each depth frame had live (device time stamp -> pick): the processed
+        // frames' rows and the track-only frames of the live AI mask. What was not logged is
+        // paired by the driver's rule.
+        let mut pairs: std::collections::HashMap<u64, scancraft_driver::ColorPick> = std::collections::HashMap::new();
+        for r in log.rows.iter().filter(|r| r.segment as usize == seg) {
+            if let Some(pick) = pick_of(r.color) {
+                pairs.insert(r.device_ms, pick);
+            }
+        }
+        for &(dev, col) in s.map_or(&[][..], |s| &s.track_only_color[..]) {
+            pairs.insert(dev, col.map_or(scancraft_driver::ColorPick::NoColor, scancraft_driver::ColorPick::Frame));
+        }
+        let pairing = |ts: u64| pairs.get(&ts).copied().unwrap_or_default();
+        let has_rgb = rgb_span.is_some();
         let format = s.and_then(|s| s.stream.get("format")).and_then(|f| f.as_str()).unwrap_or(scancraft_driver_revopoint::offline::STREAM_FORMAT).to_string();
         let mut next = 0usize;
         let t0 = std::time::Instant::now();
@@ -378,6 +409,20 @@ pub fn replay_pass(dir: &std::path::Path, id: u32, which: ReplayFrames) -> Resul
         let mut each = |mut frame: SensorFrame| -> bool {
             use scancraft_io::live_mask::GateDecision;
             decoded += 1;
+            if has_rgb {
+                if pairs.contains_key(&frame.timestamp_ms) {
+                    color_logged += 1;
+                } else if which == ReplayFrames::All
+                    || logged.is_empty()
+                    || logged.binary_search(&frame.timestamp_ms).is_ok()
+                    || matches!(session_masks.and_then(|sm| sm.gates.get(&frame.frame_index)), Some((GateDecision::TrackOnly, _, _)))
+                {
+                    // A frame the replay feeds the tracker without a logged pairing. Frames the
+                    // live run never processed (held, skipped as newer) are not counted: they are
+                    // not replayed in the logged mode, so the rule never decides their colour.
+                    color_by_rule += 1;
+                }
+            }
             if has_live_mask {
                 if let Some(d) = frame.depth.as_ref() {
                     if depth_history.len() == 24 {
@@ -483,6 +528,7 @@ pub fn replay_pass(dir: &std::path::Path, id: u32, which: ReplayFrames) -> Resul
                 translation: pose.translation.to_array(),
                 imu: frame.imu.map(|i| i.orientation.to_array()),
                 proc_ms: started.elapsed().as_secs_f32() * 1000.0,
+                color: ColorPairing::of(frame.color.as_ref().map(|c| c.timestamp_ms)),
             });
             true
         };
@@ -496,11 +542,11 @@ pub fn replay_pass(dir: &std::path::Path, id: u32, which: ReplayFrames) -> Resul
                 let cal = log.calibration.iter().find(|(n, _)| n == scancraft_driver::mock::MOCK_CALIBRATION_FILE).map(|(_, b)| b.clone()).ok_or("the simulator's calibration file is missing")?;
                 let main_bytes = read_all(main_reader)?;
                 let rgb_bytes = rgb_reader.map(read_all).transpose()?;
-                scancraft_driver::mock::decode_recording(&cal, &main_bytes, rgb_bytes.as_deref(), &mut each)?;
+                scancraft_driver::mock::decode_recording_paired(&cal, &main_bytes, rgb_bytes.as_deref(), &pairing, &mut each)?;
             }
             scancraft_driver_revopoint::offline::STREAM_FORMAT => {
                 let calibration = Arc::new(scancraft_driver_revopoint::offline::calibration_from_files(&log.calibration)?);
-                scancraft_driver_revopoint::offline::decode_recording(&config, calibration, main_reader, rgb_reader, &mut each)?;
+                scancraft_driver_revopoint::offline::decode_recording_paired(&config, calibration, main_reader, rgb_reader, &pairing, &mut each)?;
             }
             other => return Err(format!("pass {id}: recorded stream format {other} is not known to this version")),
         }
@@ -516,7 +562,7 @@ pub fn replay_pass(dir: &std::path::Path, id: u32, which: ReplayFrames) -> Resul
         .filter(|(seg, c)| c.live_ai && !masks_by_session.contains_key(seg) && spans.get(*seg).is_some_and(|(m, _)| m.is_some()))
         .map(|(seg, _)| seg)
         .collect();
-    Ok(PassReplay { rows, tracker, decoded, missing, comparison, ai_masked_sessions })
+    Ok(PassReplay { rows, tracker, decoded, missing, comparison, ai_masked_sessions, color_logged, color_by_rule })
 }
 
 /// The replayed poses against the live ones, frame by frame (by session and device time stamp).
@@ -528,6 +574,9 @@ pub fn compare(live: &[TrackRow], replayed: &[TrackRow]) -> PoseComparison {
         let Some(l) = by_key.get(&(r.segment, r.device_ms)) else { continue };
         if l.state != r.state {
             c.state_differs += 1;
+        }
+        if l.color != ColorPairing::Unlogged && l.color != r.color {
+            c.color_differs += 1;
         }
         if !l.has_pose() || !r.has_pose() {
             continue;
@@ -607,13 +656,21 @@ pub fn replay_pass_cli(project: &std::path::Path, id: u32, all: bool, out: Optio
             r.ai_masked_sessions
         );
     }
+    if r.color_by_rule > 0 {
+        println!(
+            "  colour pairing: {} frames with the colour frame the live run used, {} paired by the driver's rule (not logged: an older recording, or frames the live run did not log); the rule can pair a colour frame the live run had not received yet, so colour-tracked poses may differ",
+            r.color_logged, r.color_by_rule
+        );
+    } else if r.color_logged > 0 {
+        println!("  colour pairing: all {} frames with the colour frame the live run used (logged)", r.color_logged);
+    }
     if r.missing > 0 {
         println!("  {} frames of the live run are not in the recording (dropped while recording)", r.missing);
     }
     if let Some(c) = r.comparison {
         println!(
-            "  against the live run: {} frames compared, translation max {:.3} mm (median {:.3}), rotation max {:.3} deg, {} frames in another state",
-            c.frames, c.max_translation_mm, c.median_translation_mm, c.max_rotation_deg, c.state_differs
+            "  against the live run: {} frames compared, translation max {:.3} mm (median {:.3}), rotation max {:.3} deg, {} frames in another state, {} with another colour frame",
+            c.frames, c.max_translation_mm, c.median_translation_mm, c.max_rotation_deg, c.state_differs, c.color_differs
         );
     }
     if let Some(out) = out {
