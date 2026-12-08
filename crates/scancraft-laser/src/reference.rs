@@ -4,10 +4,24 @@
 //! the scanner looks at a flat surface, the true pairings of all the lines on it lie on one
 //! plane. The wrong pairings do too, if they are all wrong in the same way (every line paired
 //! with its neighbour on the right: a "ghost plane" at another depth), so one frame cannot tell.
-//! The two cross-line families can: their ghosts differ, and only the real surface carries the
-//! lines of **both**. A plane that many stretches of both families lie on, in a scene that
-//! stands still, is therefore real; a chain that has a pairing on it is explained, and every
-//! other pairing of that chain is wrong.
+//!
+//! What a static scene can and cannot show (measured on the `usb-pop4-v1` recording, report
+//! `docs/reports/2026-12-07-cross-lines-coverage.md` section 4b):
+//!
+//! * The ghosts of the two cross-line families are **not** guaranteed to differ: both families
+//!   have nearly the same line pitch, so ghost planes of both can nearly coincide, and "both
+//!   families lie on it" does not prove that a plane is real. After the desk pairings were
+//!   removed from that recording, a second plane that both families lie on was found (73 and 129
+//!   chains against 111 and 108 for the desk).
+//! * What the search does is pick the plane with the most support in the **weaker** family, over
+//!   frames spread over the recording. That is the desk there, and an independent depth (host
+//!   stereo of the same scene, marker dots) agrees with it within the limits given in the report,
+//!   but it is a choice by support, not a proof. A result is therefore a *warning* only: nothing
+//!   here changes which planes are used.
+//!
+//! Only a plane that a measurement independent of the line pairings confirms is certain. The
+//! checks that are independent of this module are `check.rs` (crossings of the two families) and
+//! the `desk_depth_check` / `DOTS=1` parts of the examples.
 //!
 //! This is what the laser plane calibration lacked: on a static scene (a scanner standing in
 //! front of a turntable) it counted the same stretch in every frame as new evidence and accepted
@@ -275,6 +289,15 @@ impl Agreement {
     pub fn is_wrong(&self) -> bool {
         self.contradict >= 6 && self.contradict > self.agree
     }
+}
+
+/// Judges a plane set against the flat surface in view: finds a reference plane in `frames` and
+/// returns how the set pairs the chains on it, or `None` when there is no such surface (a moving
+/// scanner, no flat surface, too few frames).
+pub fn judge(planes: &crate::planes::LaserPlaneSet, frames: &[FrameCandidates], tol_mm: f32, min_fraction: f32) -> Option<(ReferencePlane, Agreement)> {
+    let reference = find_reference_plane(frames, tol_mm)?;
+    let a = agreement(planes, frames, &reference, tol_mm, min_fraction);
+    Some((reference, a))
 }
 
 /// The pairings a plane set would choose (a candidate with at least `min_fraction` of its points

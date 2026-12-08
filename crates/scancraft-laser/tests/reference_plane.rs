@@ -9,7 +9,7 @@
 
 use glam::Vec3;
 use scancraft_laser::planes::{CalibrationParams, FrameCandidates, LaserPlane, LaserPlaneSet};
-use scancraft_laser::reference::{agreement, classify, find_reference_plane, Pairing};
+use scancraft_laser::reference::{agreement, classify, find_reference_plane, judge, Pairing};
 use scancraft_laser::stereo::Candidate;
 
 const DESK_N: Vec3 = Vec3::new(0.0724, 0.9134, 0.4006);
@@ -192,4 +192,23 @@ fn the_default_calibration_counts_a_static_stretch_in_every_frame_and_accepts_gh
     let set = LaserPlaneSet::calibrate(&frames, &CalibrationParams::default());
     let (_, wrong) = matches_truth(&set);
     assert!(wrong >= 1, "the old calibration is expected to accept ghost planes on this scene: {set:?}");
+}
+
+#[test]
+fn the_judgement_before_saving_a_calibration_flags_a_ghost_set_and_spares_a_true_one() {
+    // What `LaserLineDepth::process` does before it writes an online calibration to the cache.
+    let frames = frames(24, true, &[5]);
+    let ghosts = LaserPlaneSet { planes: truth().planes.iter().map(|p| LaserPlane { offset: p.offset * 0.93, ..*p }).collect() };
+    let (_, bad) = judge(&ghosts, &frames, 0.5, 0.85).expect("a reference plane in view");
+    assert!(bad.is_wrong(), "{bad:?}");
+    let (_, good) = judge(&truth(), &frames, 0.5, 0.85).expect("a reference plane in view");
+    assert!(!good.is_wrong() && good.agree >= 100, "{good:?}");
+    // A set that mixes true and ghost planes (what the default calibration makes here) picks the
+    // true pairing of most desk chains, so it is not flagged: the judgement catches sets that are
+    // mostly ghosts, not every impurity.
+    let mixed = LaserPlaneSet::calibrate(&frames, &CalibrationParams::default());
+    let (_, m) = judge(&mixed, &frames, 0.5, 0.85).expect("a reference plane in view");
+    assert!(m.agree > m.contradict, "{m:?}");
+    // No flat surface of both families (moving scanner): no verdict, so the set is saved as before.
+    assert!(judge(&ghosts, &frames[..2], 0.5, 0.85).is_none());
 }

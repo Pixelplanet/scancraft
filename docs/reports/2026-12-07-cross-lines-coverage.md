@@ -16,7 +16,10 @@ commands in section 6.
   (21 %) fit a stored plane, and the ones that do are **in the wrong place**: on the desk, which is
   a flat surface, the stored planes put 0 of 473 desk stretches on the desk (section 4).
 * The cause is the light-plane set, not the host pipeline's thresholds. The stored set has 5 planes
-  of about 30 and does not describe this scanner's light planes; the online calibration
+  of about 30 and does not describe this scanner's light planes (independent of any reference plane:
+  none of the 73 line chains that pass through a stereo-triangulated marker dot fits a stored
+  plane, section 4b; that the stored planes pair the *desk* wrongly rests on the reference plane
+  and is supported, not proven); the online calibration
   (`LaserPlaneSet::calibrate`) makes 16 to 28 planes from a static scene, and most are ghosts
   (planes of a wrong left/right pairing, which is also self-consistent).
 * **Host side fix: not possible from this recording alone.** A static scene cannot calibrate a full
@@ -94,6 +97,46 @@ Consequences: with the stored planes the geometry exists but is mostly misplaced
 on the desk was measured while developing the check). Marker tracking is not affected (it tracks the
 dots, not the lines), which is why the poses of the live scan are fine while the lines are not.
 
+### 4b. Is the reference plane real? Independent checks (review round 1, finding 1)
+
+The numbers of the table above are relative to the reference plane. Ghost pairings are
+self-consistent, so the question is fair: could the reference plane be a ghost surface that both
+families share? Three checks, none of which uses the laser pairing of the desk chains:
+
+1. **Ghosts of both families do share planes (the module doc said they differ: wrong, corrected).**
+   `laser_cross_classify` with `REFERENCE=1` now runs the plane search a second time without every
+   pairing within 20 mm of the reference plane. It still finds a plane that both families lie on
+   (73 and 129 chains, against 111 and 108 for the reference plane; normal 11 deg off). So "both families lie on it" does not identify the real surface by
+   itself; the search picks by the support of the weaker family, which is a choice, not a proof.
+   Ghost spacing on this scene: the other pairings of a desk chain are a median of 33 mm
+   (10th percentile 10 mm) away in depth from the on-desk pairing (22 606 ghost pairings).
+2. **Host stereo depth of the same scene (`desk_depth_check`).** `vcsel-feature/pass-2` (the same
+   session, host stereo on the VCSEL dot pattern, no laser lines) gives 918 654 points in 36 frames.
+   The plane through the biggest flat part facing like the reference (within 30 deg; 158 650 points
+   within 4.5 mm, rms 1.74 mm) is 10.5 deg from the reference plane's normal. Along the viewing
+   rays the reference plane is 20.6 mm in front of the stereo desk (10th to 90th percentile
+   -24.4 to +25.4 mm, 52 884 rays); the other both-family plane of item 1 is +15.8 mm
+   (+10.0 to +160.9). That is closer than the typical ghost spacing and the right orientation,
+   but not within the stereo noise, and it is a different pass (the scanner may have been moved
+   between passes), so it supports the reference plane being the desk and does **not** prove it to
+   a millimetre. **Not verified:** a stereo or dot depth in the same pass as the lines.
+3. **Marker dots in the same recording (`DOTS=1`).** Markers are triangulated from the left and right
+   dot centres only. Of the 73 chains that pass within 6 px of a dot (a turntable object, not the
+   desk), exactly one pairing agrees with the dot's depth (4 mm) in 13. In those 13 and in all 73
+   the **stored planes fit no pairing at all**, so the stored set does not contain the planes of the
+   lines on the turntable, whether it is "wrong" or "incomplete" there. For the online calibration
+   (`PLANES=online`): 20 chains have a pairing that fits a plane and **all 20 have a depth
+   different from the dot's** (0 agree), 43 fit none. That is an independent confirmation that
+   the online set is made of ghosts. The pairings near the dots lie a median of 44 mm in front of
+   the dot (10th percentile -62 mm), the same order as the ghost spacing in item 1.
+
+What this changes in the claims above: "the online calibration builds planes from ghosts" is
+confirmed independently (item 3). "The stored planes do not describe this scanner's light planes"
+is confirmed independently for the lines at the dots (73 of 73 fit nothing). "The stored planes put
+0 of 473 desk stretches on the desk" stays what it is: a statement relative to the reference
+plane, which item 2 supports to about 20 mm and item 1 shows is selected by support. Because of
+that, the stored planes are only **warned about**, never replaced, and the warning says "may".
+
 ## 5. Why the host cannot repair this from the recording
 
 * **Ghost pairings are self-consistent.** Pairing a chain with a neighbouring right line scales its
@@ -141,14 +184,31 @@ Library `scancraft-laser` (live behaviour unchanged by default, see below):
 * `reference.rs`: `find_reference_plane`, `classify` and `agreement` (the desk analysis above).
 * `check.rs`: `crossing_depth_differences` / `CrossingReport` (the independent check).
 * `LaserLineDepth::check_stored_planes`: with enough laser frames and a flat surface in view the
-  stored planes are compared to it; if they pair its stretches wrongly a **warning** is logged (the
-  planes stay in use). `validate_stored_planes` switches it off.
+  stored planes are compared to it; if they pair its stretches differently from it a **warning** is
+  logged that they *may* not be this scanner's planes (the planes stay in use). The warning names the
+  diagnostic example and mentions deleting the plane cache file only when the planes came from that
+  cache (never for a file named in `PLANES_ENV`, which is the user's own); it also says that an
+  online calibration of a still scene is no better. `validate_stored_planes` switches it off.
+* **Online calibration and the per-scanner cache** (review finding 3). Today's rule: an online set
+  is accepted when it has 4 to 60 planes (`enough`; nothing checks that they are true planes) and is
+  written to the cache only if no cache file exists (or after the single-line implausibility
+  check, which sets `overwrite_cache`), so a good existing cache is never overwritten by a later
+  calibration. New: before the first write, the fresh set is judged on the frames it was made from
+  (`reference::judge`); a set judged wrong (more contradictions than agreements, at least 6) is
+  **used for the scan as before but not saved**, with a warning, so a ghost set made from a still
+  scene does not become next session's "stored planes". On the recording: the online set (16 planes)
+  contradicts the reference plane in 156 of 175 stretches and would not be saved. With no flat
+  surface in view (a moving scanner) nothing is judged and the set is saved as before. The judgement
+  catches sets that are mostly ghosts; a mixed set that still picks the true pairing of most desk
+  chains passes (test).
 * `CalibrationParams::reference_aware()` and the fields `same_place_mm`, `use_reference`,
   `min_support_with_reference`, `require_reference_line`. `Default` is **the calibration as before**
   (bit for bit: `laser_marker_replay` output identical to `cad67bb`).
 
 Examples (`scancraft-driver-revopoint`): new `laser_cross_classify`, the stage / plane / crossing /
-reference report with CSV, PNG and cloud dumps.
+reference report with CSV, PNG and cloud dumps (stages: frames that only fed the online
+calibration are `calibrating (no planes yet)`, not "no plane match": 19 frames of the online run),
+and `desk_depth_check` (the desk plane from host stereo of a VCSEL recording; section 4b).
 
 ```
 cargo run --release -p scancraft-driver-revopoint --example laser_cross_classify -- \
@@ -158,7 +218,7 @@ cargo run --release -p scancraft-driver-revopoint --example laser_cross_classify
 Environment: `PLANES=<json|online>`, `PATTERN=single`, `LIVE_ONLY=<tracking.csv>`,
 `PNG_DIR=<dir>` + `PNG_FRAMES=100,101,150` (green matched, red paired but no plane, orange
 ambiguous, cyan unpaired), `CSV=<file>`, `TOL`, `FRAC`, `ZMIN`, `ZMAX`, `HIST=1`, `REFERENCE=1`,
-`CAL_REF=1`, `CALIBRATE_TO=<file>`, `DUMP_PLANES`, `DUMP_CLOUD`. The numbers above are from
+`CAL_REF=1`, `CALIBRATE_TO=<file>`, `DUMP_PLANES`, `DUMP_CLOUD`, `DOTS=1` (pairings against marker dots, 4b item 3; with `REFERENCE=1` also the ghost spacing and the second plane search, 4b item 1). The numbers above are from
 `PLANES` unset (stored), `PLANES=online`, `PLANES=online CAL_REF=1 REFERENCE=1`,
 `CAL_REF=1 CALIBRATE_TO=<f>` then `PLANES=<f> REFERENCE=1`, with
 `<pass>` = `testdata/usb-pop4-v1/cross-marker/pass-2`. Example images (not in the repository, 1280 x
@@ -205,3 +265,44 @@ ambiguous, cyan unpaired), `CSV=<file>`, `TOL`, `FRAC`, `ZMIN`, `ZMAX`, `HIST=1`
   the driver) is old and outside this job's scope.
 * Numbers in sections 2 to 4 were measured on the head of this branch (the commit that adds this
   report); `laser_cross_classify` runs in 4 to 6 s per recording, `CALIBRATE_TO` in 77 to 105 s.
+
+## 9. Review fixes (round 1)
+
+Reviewer findings and what was done. Numbers are from the head of this branch after the fixes.
+
+1. **medium, the reference plane's headline claim has no independent check; doc and report
+   contradict.** Held. `reference.rs` said the ghosts of the two families differ; section 5 said they
+   nearly coincide. Measured: they do share planes (4b item 1), so the module doc is corrected and the
+   claim reduced to what is shown. Independent checks added (4b): host stereo depth of the same
+   scene (supports the reference plane to about 20 mm, not to the stereo noise, different pass),
+   marker dots in the same recording (the stored planes fit none of 73 chains at dots; the online set
+   is wrong in 20 of 20 choices). The reference plane is still chosen by support, so the stored
+   planes are only warned about. Reproduce:
+   ```
+   P=testdata/usb-pop4-v1
+   REFERENCE=1 DOTS=1 cargo run --release -p scancraft-driver-revopoint --example laser_cross_classify -- $P/cross-marker/pass-2/raw.bin $P/cross-marker/pass-2/calibration
+   PLANES=online DOTS=1 ... (same command)
+   cargo run --release -p scancraft-driver-revopoint --example desk_depth_check -- $P/vcsel-feature/pass-2/raw.bin $P/vcsel-feature/pass-2/calibration/camparam.yaml \
+       -0.06358562,-0.9125217,-0.4040557,-123.82731 -0.083894275,-0.946709,-0.31097272,-130.18213
+   ```
+   (the planes are the `normal, offset` printed by the `REFERENCE=1` run; the second one is the
+   plane of its second search). **Still open:** a depth measured in the same pass as the lines
+   (needs a recording with both a stereo depth and laser lines, e.g. a Hybrid-style capture, or the
+   calibration scan of section 7).
+2. **low, the warning advised deleting the cache file.** Held. Fixed: the warning says the planes
+   "may" not be this scanner's, names the diagnostic, and mentions deleting the file only for
+   `PlanesOrigin::Cache`, with the remark that an online calibration of a still scene is no better.
+   Nothing is printed about a `PLANES_ENV` file's path.
+3. **low, the online calibration and the cache were not answered, and a ghost set was cached
+   unchecked.** Held. Answer is in section 6 (today's rule, `enough`, cache write rule). Fixed: a
+   freshly calibrated cross set is judged on its own frames before it is saved
+   (`reference::judge`); one judged wrong is used but not saved. Test:
+   `the_judgement_before_saving_a_calibration_flags_a_ghost_set_and_spares_a_true_one`. The glue in
+   `process` (gate on `doubtful`) is exercised by the recording run only (log lines in section 6),
+   not by a unit test: `process` needs rendered line images.
+4. **low, frames that only fed the online calibration counted as "no plane match".** Held. Fixed in
+   `laser_cross_classify` (stage "calibrating (no planes yet)"): the online run now shows 19 such
+   frames and no "no plane match" frame; the stored-plane table is unchanged.
+
+Also noted by the reviewer: `the_default_calibration_counts_a_static_stretch_…` pins the old
+(defective) behaviour and has to be updated when the default calibration is fixed.

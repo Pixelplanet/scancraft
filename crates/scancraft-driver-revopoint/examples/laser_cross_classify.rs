@@ -47,8 +47,12 @@ fn env_f32(name: &str) -> Option<f32> {
     std::env::var(name).ok().and_then(|v| v.parse().ok())
 }
 
-fn stage(s: &scancraft_laser::FrameStats) -> &'static str {
-    if s.left_samples == 0 || s.right_samples == 0 {
+/// `calibrating`: the laser had no planes when the frame came (`PLANES=online`); such a frame
+/// only feeds the calibration and never matches a plane, whatever its lines look like.
+fn stage(s: &scancraft_laser::FrameStats, calibrating: bool) -> &'static str {
+    if calibrating && s.left_samples > 0 && s.right_samples > 0 && s.left_chains > 0 && s.right_chains > 0 && s.candidates > 0 {
+        "calibrating (no planes yet)"
+    } else if s.left_samples == 0 || s.right_samples == 0 {
         "no line pixels"
     } else if s.left_chains == 0 || s.right_chains == 0 {
         "no chains"
@@ -65,6 +69,155 @@ fn stage(s: &scancraft_laser::FrameStats) -> &'static str {
     } else {
         "geometry"
     }
+}
+
+/// Does the reference plane stand out from the ghosts? Answers "could the reference plane be a
+/// surface of ghost pairings that both families share?" from the recording itself:
+///
+/// 1. Depth between the on-plane pairing of a chain and its other pairings (the ghosts): how far
+///    apart they are along the viewing direction.
+/// 2. The same search again with every pairing within `BAND_MM` (20 mm) of the reference plane removed. If the ghosts of
+///    both families also lay on a common plane (the failure case), it would be found here.
+/// Depth of the pairings of line chains that pass through a marker dot, against the dot's own
+/// stereo depth (marker positions are in the scanner frame, depth = y). The dot is triangulated from the left and right dot centres, with no line
+/// pairing in it, so it says which pairing of the chain is true. A pairing agrees when its point
+/// nearest to the dot is within `DOT_AGREE_MM` of the dot's depth.
+#[derive(Default)]
+struct DotCheck {
+    /// (frame) chains with a candidate within `DOT_PX` of a dot.
+    chains_near: usize,
+    /// Of those, chains where exactly one pairing agrees with the dot.
+    one_agrees: usize,
+    /// Of those: the planes choose that pairing / another pairing / no pairing of the chain.
+    planes_right: usize,
+    planes_wrong: usize,
+    planes_none: usize,
+    /// Every chain near a dot: the pairing the planes choose has the dot's depth / does not / none fits.
+    chosen_agree: usize,
+    chosen_disagree: usize,
+    chosen_none: usize,
+    /// Depth of every pairing near a dot minus the dot's depth, mm.
+    dz_all: Vec<f32>,
+}
+
+const DOT_PX: f32 = 6.0;
+const DOT_AGREE_MM: f32 = 4.0;
+
+impl DotCheck {
+    fn add(&mut self, fl: &scancraft_laser::FrameLines, markers: &[scancraft_markers::stereo::Marker3D], planes: Option<&LaserPlaneSet>, tol: f32, frac_min: f32) {
+        // Per left chain: (candidate index, depth difference to the dot) of the pairings near a dot.
+        let mut near: BTreeMap<usize, Vec<(usize, f32)>> = BTreeMap::new();
+        for m in markers.iter().filter(|m| m.epipolar_error.abs() < 1.0) {
+            for (ci, c) in fl.candidates.iter().enumerate() {
+                let nearest = c.pixels.iter().enumerate().map(|(k, &(u, v))| (k, (u - m.left.x).hypot(v - m.left.y))).min_by(|a, b| a.1.total_cmp(&b.1));
+                if let Some((k, d)) = nearest {
+                    if d < DOT_PX {
+                        near.entry(c.left).or_default().push((ci, c.points[k].z - m.position.y));
+                    }
+                }
+            }
+        }
+        for (_, list) in near {
+            self.chains_near += 1;
+            self.dz_all.extend(list.iter().map(|x| x.1));
+            // The pairing the planes choose for the chain (any chain near a dot), against the dot.
+            if let Some(set) = planes {
+                let mut chosen: Option<(f32, f32)> = None;
+                for &(ci, dz) in &list {
+                    let c = &fl.candidates[ci];
+                    let fam = if fl.left[c.left].slope > 0.0 { 1 } else { -1 };
+                    if let Some((_, f, _)) = set.best_fit(fam, &c.points, tol) {
+                        if f >= frac_min && chosen.is_none_or(|b| f > b.0) {
+                            chosen = Some((f, dz));
+                        }
+                    }
+                }
+                match chosen {
+                    Some((_, dz)) if dz.abs() < DOT_AGREE_MM => self.chosen_agree += 1,
+                    Some(_) => self.chosen_disagree += 1,
+                    None => self.chosen_none += 1,
+                }
+            }
+            let agreeing: Vec<usize> = list.iter().filter(|x| x.1.abs() < DOT_AGREE_MM).map(|x| x.0).collect();
+            if agreeing.len() != 1 {
+                continue;
+            }
+            self.one_agrees += 1;
+            // What the planes choose among the pairings of this chain.
+            let chain = fl.candidates[agreeing[0]].left;
+            let mut best: Option<(f32, usize)> = None;
+            if let Some(set) = planes {
+                for (ci, c) in fl.candidates.iter().enumerate().filter(|(_, c)| c.left == chain) {
+                    let fam = if fl.left[c.left].slope > 0.0 { 1 } else { -1 };
+                    if let Some((_, f, _)) = set.best_fit(fam, &c.points, tol) {
+                        if f >= frac_min && best.is_none_or(|b| f > b.0) {
+                            best = Some((f, ci));
+                        }
+                    }
+                }
+            }
+            match best {
+                Some((_, ci)) if ci == agreeing[0] => self.planes_right += 1,
+                Some(_) => self.planes_wrong += 1,
+                None => self.planes_none += 1,
+            }
+        }
+    }
+
+    fn print(&self) {
+        println!("\ndot check (marker dots from stereo against the pairings of chains within {DOT_PX} px):");
+        println!("  chains near a dot: {}; exactly one pairing within {DOT_AGREE_MM} mm of the dot's depth: {}", self.chains_near, self.one_agrees);
+        println!("  of those, the planes in use choose that pairing: {}, another pairing: {}, none fits: {}", self.planes_right, self.planes_wrong, self.planes_none);
+        println!("  every chain near a dot: the planes' pairing has the dot's depth (within {DOT_AGREE_MM} mm): {}, a different depth: {}, no plane fits: {}", self.chosen_agree, self.chosen_disagree, self.chosen_none);
+        let mut v = self.dz_all.clone();
+        v.sort_by(|a, b| a.total_cmp(b));
+        if !v.is_empty() {
+            println!("  depth of every pairing near a dot minus the dot's: 10th {:+.1}, median {:+.1}, 90th {:+.1} mm ({} pairings)", v[v.len() / 10], v[v.len() / 2], v[v.len() * 9 / 10], v.len());
+        }
+    }
+}
+
+/// Pairings with most of their points this close to the reference plane count as the desk.
+const BAND_MM: f32 = 20.0;
+
+fn ghost_check(frames: &[scancraft_laser::planes::FrameCandidates], reference: &scancraft_laser::reference::ReferencePlane, tol: f32) {
+    use scancraft_laser::reference::{classify, Pairing};
+    let classes = classify(frames, reference, tol);
+    let mut dz = Vec::new();
+    let mut rest = Vec::new();
+    for (f, cls) in frames.iter().zip(&classes) {
+        let mut kept = scancraft_laser::planes::FrameCandidates { candidates: Vec::new(), families: Vec::new() };
+        for (i, c) in f.candidates.iter().enumerate() {
+            let med = |c: &scancraft_laser::stereo::Candidate| {
+                let mut z: Vec<f32> = c.points.iter().map(|p| p.z).collect();
+                z.sort_by(|a, b| a.total_cmp(b));
+                z[z.len() / 2]
+            };
+            if cls[i] == Pairing::Ghost && !c.points.is_empty() {
+                // The on-plane pairing of the same chain.
+                if let Some(j) = (0..f.candidates.len()).find(|&j| cls[j] == Pairing::OnReference && f.candidates[j].left == c.left && !f.candidates[j].points.is_empty()) {
+                    dz.push((med(c) - med(&f.candidates[j])).abs());
+                }
+            }
+            // Anything near the desk is removed (a wide band), so the desk itself cannot be found again.
+            let near = c.points.iter().filter(|p| reference.distance(**p).abs() < BAND_MM).count() * 2 > c.points.len();
+            if cls[i] != Pairing::OnReference && !near {
+                kept.candidates.push(c.clone());
+                kept.families.push(f.families[i]);
+            }
+        }
+        rest.push(kept);
+    }
+    dz.sort_by(|a, b| a.total_cmp(b));
+    if let Some(&m) = dz.get(dz.len() / 2) {
+        println!(
+            "ghost spacing: {} ghost pairings of desk chains; median depth difference to the on-desk pairing {m:.0} mm (10th percentile {:.0} mm)",
+            dz.len(),
+            dz[dz.len() / 10]
+        );
+    }
+    let again = scancraft_laser::reference::find_reference_plane(&rest, tol);
+    println!("second search without the pairings on the reference plane (do the ghosts of both families share a plane?): {again:?}");
 }
 
 fn draw(frame: &scancraft_core::SensorFrame, laser: &LaserLineDepth, planes: &LaserPlaneSet, tol: f32, frac_min: f32, path: &Path) {
@@ -210,6 +363,8 @@ fn main() {
     let mut prev_cloud: Option<(i8, scancraft_core::PointCloud)> = None;
     let mut crossing_diffs: Vec<f32> = Vec::new();
     let mut runs: Vec<(String, usize)> = Vec::new();
+    // DOTS=1: depth check of the pairings against the triangulated marker dots (stereo, no laser).
+    let mut dots = std::env::var_os("DOTS").map(|_| (scancraft_markers::tracker::MarkerTracker::new(scancraft_markers::tracker::MarkerTrackerConfig::default()), DotCheck::default()));
     scancraft_driver_revopoint::offline::decode_recording(&config, Arc::new(calibration), main, None::<std::fs::File>, |frame| {
         let n = frame.frame_index as usize;
         if n < first {
@@ -242,6 +397,13 @@ fn main() {
                 }
             }
         }
+        if let Some((tracker, check)) = dots.as_mut() {
+            // The planes the pipeline would use for this frame (stored, or what it calibrated so far).
+            let used = laser.planes().cloned().or(planes.clone());
+            if let (Some(fl), Some(markers)) = (laser.candidates(&frame), tracker.detect(&frame)) {
+                check.add(&fl, &markers, used.as_ref(), laser.params.plane_tolerance_mm, laser.params.min_plane_fraction);
+            }
+        }
         if want_reference {
             if let Some(fl) = laser.candidates(&frame) {
                 if fl.candidates.len() >= 5 {
@@ -250,6 +412,7 @@ fn main() {
                 }
             }
         }
+        let calibrating = laser.planes().is_none();
         let Some(result) = laser.process(&frame) else { return true };
         if !in_live {
             return true;
@@ -261,7 +424,7 @@ fn main() {
             }
         }
         let s = &result.stats;
-        let st = stage(s);
+        let st = stage(s, calibrating);
         total += 1;
         *per_stage.entry(st).or_default() += 1;
         points_total += s.points;
@@ -346,11 +509,17 @@ fn main() {
     if let (Ok(path), Some(p)) = (std::env::var("DUMP_PLANES"), laser.planes()) {
         std::fs::write(path, serde_json::to_string_pretty(p).unwrap()).expect("planes dump");
     }
+    if let Some((_, check)) = &dots {
+        check.print();
+    }
     if want_reference {
         let tol = laser.params.plane_tolerance_mm;
         let t = std::time::Instant::now();
         let r = scancraft_laser::reference::find_reference_plane(&ref_frames, tol);
         println!("\nreference plane over {} laser frames ({:.2} s): {r:?}", ref_frames.len(), t.elapsed().as_secs_f32());
+        if let Some(r) = r {
+            ghost_check(&ref_frames, &r, tol);
+        }
         if let (Some(r), Some(p)) = (r, laser.planes()) {
             let a = scancraft_laser::reference::agreement(p, &ref_frames, &r, tol, laser.params.min_plane_fraction);
             println!("planes in use on the chains the reference plane explains: {} right, {} wrong ({a:?}; judged wrong: {})", a.agree, a.contradict, a.is_wrong());

@@ -314,19 +314,22 @@ impl LaserLineDepth {
         self.validation_attempts += 1;
         let frames = std::mem::take(&mut self.validation);
         let tol = self.params.plane_tolerance_mm;
-        let Some(reference) = reference::find_reference_plane(&frames, tol) else {
+        let Some(planes) = self.planes.as_ref() else { return };
+        let Some((_, a)) = reference::judge(planes, &frames, tol, self.params.min_plane_fraction) else {
             log::debug!("laser planes: no flat surface in view to check the stored planes against (attempt {})", self.validation_attempts);
             return;
         };
         self.validation_attempts = 3; // answered
-        let Some(planes) = self.planes.as_ref() else { return };
-        let a = reference::agreement(planes, &frames, &reference, tol, self.params.min_plane_fraction);
         if a.is_wrong() {
+            // Only a Cache file is ours to delete; a file named in PLANES_ENV is the user's own.
+            let hint = match &self.origin {
+                PlanesOrigin::Cache(p) => format!("; if they are wrong, deleting the plane cache file {} makes the next scan calibrate again (an online calibration from a still scene is no better: see the report)", p.display()),
+                _ => String::new(),
+            };
             log::warn!(
-                "laser planes: the stored planes pair {} of {} line stretches on the flat surface in view wrongly; they are probably not this scanner's light planes (delete the plane cache file{} to calibrate again)",
+                "laser planes: the stored planes pair {} of {} line stretches on the flat surface in view differently from a plane both line families lie on; they may not be this scanner's light planes and the points of the lines they match may be misplaced (check with the laser_cross_classify example, docs/reports/2026-12-07-cross-lines-coverage.md){hint}",
                 a.contradict,
                 a.contradict + a.agree,
-                self.planes_file.as_ref().map(|p| format!(" {}", p.display())).unwrap_or_default()
             );
         } else {
             log::info!("laser planes: checked against a flat surface in view: {} line stretches right, {} wrong", a.agree, a.contradict);
@@ -396,8 +399,24 @@ impl LaserLineDepth {
                     }
                 };
                 log::info!("laser planes calibrated online: {} planes from {} frames", set.planes.len(), self.pending.len());
+                // A set made from a still scene can consist of ghost planes. Judge it on the very
+                // frames it was made from; one judged wrong is used for this scan (as before) but
+                // not written to the per-scanner cache, so it does not outlive the scene.
+                let doubtful = enough
+                    && self.validate_stored_planes
+                    && self.pattern == Pattern::Cross
+                    && reference::judge(&set, &self.pending, self.params.plane_tolerance_mm, self.params.min_plane_fraction).is_some_and(|(_, a)| {
+                        if a.is_wrong() {
+                            log::warn!(
+                                "laser planes calibrated online pair {} of {} line stretches on the flat surface in view differently from a plane both line families lie on; using them for this scan but not saving them to the plane cache",
+                                a.contradict,
+                                a.contradict + a.agree
+                            );
+                        }
+                        a.is_wrong()
+                    });
                 if enough {
-                    if let Some(path) = &self.planes_file {
+                    if let Some(path) = self.planes_file.as_ref().filter(|_| !doubtful) {
                         if !path.exists() || self.overwrite_cache {
                             if let Ok(json) = serde_json::to_string_pretty(&set) {
                                 if let Some(dir) = path.parent() {
