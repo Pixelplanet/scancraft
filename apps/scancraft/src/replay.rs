@@ -378,6 +378,13 @@ pub fn replay_pass(dir: &std::path::Path, id: u32, which: ReplayFrames) -> Resul
         }
     }
 
+    // The scanner's factory laser model, if the recording kept it (`camparam_blue/metroExtra.bin`);
+    // `SCANCRAFT_LASER_PAIRING=metro|metro+planes` then pairs the lines from it.
+    let metro = log
+        .calibration
+        .iter()
+        .find(|(n, _)| n == "camparam_blue/metroExtra.bin")
+        .and_then(|(_, bytes)| scancraft_laser::metro::MetroModel::parse(bytes).ok());
     for (seg, (main_span, rgb_span)) in spans.iter().enumerate() {
         let s = record.captures.get(seg);
         let session_masks = masks_by_session.get(&seg);
@@ -398,7 +405,7 @@ pub fn replay_pass(dir: &std::path::Path, id: u32, which: ReplayFrames) -> Resul
             Ok(map) if config.tracking == scancraft_driver::TrackingMode::GlobalMarker => scancraft_pipeline::GlobalMarkerStep::Track(map.map),
             _ => scancraft_pipeline::GlobalMarkerStep::Build,
         };
-        let options = scancraft_pipeline::PipelineOptions { laser: laser_choice(s, &log.calibration), global_markers, ..Default::default() };
+        let options = scancraft_pipeline::PipelineOptions { laser: laser_choice(s, &log.calibration), laser_metro: metro.clone(), global_markers, ..Default::default() };
         let mut pipeline = scancraft_pipeline::pipeline_with(&config, min_mm, max_mm, &options)?;
         // The colour frame each depth frame had live (device time stamp -> pick): the processed
         // frames' rows and the track-only frames of the live AI mask. What was not logged is

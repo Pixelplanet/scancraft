@@ -406,7 +406,7 @@ pub fn run_full(spec: &RunSpec) -> Finished {
         let handle = rt.spawn(crate::worker::scan_worker_in(
             frame_rx,
             ui_tx,
-            worker_cfg,
+            worker_cfg.clone(),
             scene.config.clone(),
             Arc::clone(&tracker),
             Arc::new(AtomicBool::new(false)),
