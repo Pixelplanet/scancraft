@@ -70,6 +70,14 @@ fn main() {
     if let Some(p) = planes {
         depth = LaserLineDepth::with_planes(pattern, p);
     }
+    // The factory UV-to-UV model, if this calibration folder has it: `SCANCRAFT_LASER_PAIRING=metro`
+    // then pairs the lines from it (no plane calibration needed).
+    if let Some(model) = scancraft_laser::metro::MetroModel::parse(&blue.metro_extra).ok() {
+        depth.set_metro(model);
+    } else {
+        eprintln!("metroExtra.bin could not be parsed; the factory pairing model is unavailable");
+    }
+    let metro_only = depth.pairing_mode() == scancraft_laser::PairingMode::Metro;
 
     let (mut t_depth, mut n_frames, mut n_points) = (0f64, 0usize, 0usize);
     let (mut dz_sum, mut dz_n, mut dz_ok) = (0f64, 0usize, 0usize);
@@ -81,7 +89,7 @@ fn main() {
         let t0 = std::time::Instant::now();
         let Some(result) = depth.process(f) else { continue };
         let dt = t0.elapsed().as_secs_f64();
-        if !had_planes {
+        if !had_planes && !metro_only {
             if depth.planes().is_some() {
                 println!("planes calibrated online at frame {}", f.frame_index);
             }
