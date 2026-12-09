@@ -84,9 +84,15 @@ const MARKER_CHECK_MIN_RATE: f32 = 0.5;
 /// older half is dropped beyond this (bounds memory and the cost of each attempt).
 const MARKER_MAX_PAIRINGS: usize = 2 * MARKER_FINAL_PAIRINGS;
 
-/// Stored pairings are written again after this many new ones (both families together), so a pass
-/// that ends between refinements keeps what it verified.
+/// Stored pairings are written again after this many new ones (both families together), so a long
+/// pass that ends between refinements keeps what it verified; the pass end writes whatever is left
+/// ([`LaserLineDepth::finish`], at most [`PAIRINGS_SAVE_EVERY`] - 1 pairings).
 const PAIRINGS_SAVE_EVERY: usize = 40;
+
+/// How long [`LaserLineDepth::finish`] waits for a refinement still running on its worker thread
+/// (a few seconds at most). If it is not done in time the set stays "not final" and the next pass
+/// refines it again.
+const FINISH_REFINEMENT_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Pairings per family the next refinement waits for: [`MARKER_REFINE_STEP`] more than the
 /// smaller family has, never beyond [`MARKER_FINAL_PAIRINGS`] (a family stops taking pairings
@@ -553,6 +559,49 @@ impl LaserLineDepth {
         self.save_pairings();
     }
 
+    /// Writes the stored pairings synchronously (the pass is ending; the process may too).
+    fn save_pairings_now(&mut self) {
+        let Some(file) = &self.pairings_file else { return };
+        match pairings::save(file, &self.markers.verified, false) {
+            Ok(()) => self.pairings_saved = self.markers.per_family.iter().sum(),
+            Err(e) => log::warn!("laser planes: pairings not saved to {}: {e}", file.display()),
+        }
+    }
+
+    /// Ends a pass: writes the marker-verified pairings collected since the last save, and waits
+    /// (bounded, [`FINISH_REFINEMENT_WAIT`]) for a refinement still running on its worker thread,
+    /// applying and storing its set. Without this a pass that ends before
+    /// [`PAIRINGS_SAVE_EVERY`] more pairings were collected lost them (2026-12-09: the first of
+    /// two 55 s passes). Nothing is written by a replay
+    /// ([`with_planes`](Self::with_planes), [`without_cache`](Self::without_cache)) or a
+    /// [`PLANES_ENV`] file: they never keep pairings.
+    pub fn finish(&mut self) {
+        if !self.keep_pairings {
+            return;
+        }
+        if let Some((handle, counts)) = self.markers.job.take() {
+            let started = std::time::Instant::now();
+            while !handle.is_finished() && started.elapsed() < FINISH_REFINEMENT_WAIT {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            if handle.is_finished() {
+                if let Ok(set) = handle.join() {
+                    self.apply_refined(set, counts);
+                }
+            } else {
+                // Dropping the handle detaches the thread. The stored set stays "not final" (it
+                // is written with `complete: false`), so the next pass refines it again.
+                log::info!("laser planes: the refinement still running when the pass ended was not applied; the stored set stays not final and is refined next pass");
+            }
+        }
+        if self.markers.per_family.iter().sum::<usize>() > self.pairings_saved {
+            self.save_pairings_now();
+        }
+        // Saves issued above (`apply_refined`, marking the set final) run on worker threads; a
+        // quit right after the pass must not lose them.
+        pairings::wait_for_writes();
+    }
+
     /// Counts a frame with markers while calibrating; at the end of each stall window, whether a
     /// family that still needs lines gained too few.
     fn observe_calibration_frame(&mut self) {
@@ -966,14 +1015,7 @@ impl LaserLineDepth {
         // judge the pruning, which is for stored sets).
         let usable = [-1i8, 1].iter().all(|&f| (MIN_PLANES_PER_FAMILY..=MAX_PLANES_PER_FAMILY).contains(&set.family_count(f)));
         if refining {
-            // Kept if it knows at least as many lines as the set in use (more pairings fit the
-            // same planes better).
-            let current = self.planes.as_ref().map_or(0, |p| p.planes.len());
-            if usable && set.planes.len() >= current {
-                self.planes = Some(set);
-            }
-            self.save_planes_and_pairings();
-            self.after_marker_calibration(counts);
+            self.apply_refined(set, counts);
             return;
         }
         if !usable {
@@ -995,6 +1037,19 @@ impl LaserLineDepth {
         }
         // Used and stored at once; refined from more pairings in this and later passes.
         self.planes = Some(set);
+        self.save_planes_and_pairings();
+        self.after_marker_calibration(counts);
+    }
+
+    /// Applies a set refined from marker pairings: kept if it knows at least as many lines as the
+    /// set in use (more pairings fit the same planes better); the pairings it came from are
+    /// stored, and the next refinement is scheduled (or the set marked final).
+    fn apply_refined(&mut self, set: LaserPlaneSet, counts: [usize; 2]) {
+        let usable = [-1i8, 1].iter().all(|&f| (MIN_PLANES_PER_FAMILY..=MAX_PLANES_PER_FAMILY).contains(&set.family_count(f)));
+        let current = self.planes.as_ref().map_or(0, |p| p.planes.len());
+        if usable && set.planes.len() >= current {
+            self.planes = Some(set);
+        }
         self.save_planes_and_pairings();
         self.after_marker_calibration(counts);
     }
@@ -1297,5 +1352,106 @@ mod marker_progress_tests {
         depth.planes = Some(LaserPlaneSet::default());
         depth.markers.stalled = true;
         assert!(!depth.lines_too_faint(), "calibrated");
+    }
+}
+
+#[cfg(test)]
+mod finish_tests {
+    use super::*;
+    use crate::planes::LaserPlane;
+    use crate::stereo::Candidate;
+    use std::time::{Duration, Instant};
+
+    fn dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("scancraft-laser-finish-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn line(z: f32) -> Candidate {
+        Candidate { left: 0, right: 0, points: vec![Vec3::new(0.0, 0.0, z)], pixels: vec![(1.0, 1.0)] }
+    }
+
+    fn verified(lines: usize) -> Vec<FrameCandidates> {
+        // Families alternate (+1 on even lines), so the counts match `per_family`.
+        vec![FrameCandidates {
+            candidates: (0..lines).map(|k| line(200.0 + k as f32)).collect(),
+            families: (0..lines).map(|k| if k % 2 == 0 { 1 } else { -1 }).collect(),
+        }]
+    }
+
+    /// Six planes per family: a set `apply_refined` accepts.
+    fn six_and_six() -> LaserPlaneSet {
+        let n = Vec3::new(0.0, -1.0, 0.0);
+        let planes = [-1i8, 1]
+            .into_iter()
+            .flat_map(|family| (0..6).map(move |k| LaserPlane { normal: n.to_array(), offset: 250.0 + k as f32, family, support: 20 }))
+            .collect();
+        LaserPlaneSet { planes }
+    }
+
+    #[test]
+    fn ending_a_pass_writes_the_pairings_it_collected_since_the_last_save() {
+        let dir = dir("leftover");
+        let path = dir.join("laser_pairings_cross_test.json");
+        let mut depth = LaserLineDepth::new(Pattern::Cross);
+        depth.pairings_file = Some(path.clone());
+        depth.markers.verified = verified(39);
+        depth.markers.per_family = [19, 20];
+        depth.pairings_saved = 0;
+        depth.finish();
+        let (frames, complete) = pairings::load(&path).expect("pairings written at the pass end");
+        assert_eq!(pairings::count(&frames), [19, 20]);
+        assert!(!complete, "a set from these pairings is not final yet");
+        assert_eq!(depth.pairings_saved, 39, "a second finish writes nothing new");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_replay_never_writes_pairings_at_the_pass_end() {
+        let dir = dir("replay");
+        let path = dir.join("laser_pairings_cross_test.json");
+        for mut depth in [
+            LaserLineDepth::with_planes(Pattern::Cross, LaserPlaneSet::default()),
+            LaserLineDepth::without_cache(Pattern::Cross),
+        ] {
+            // Even if a caller had handed a file to it, a replay must not write.
+            depth.pairings_file = Some(path.clone());
+            depth.markers.verified = verified(3);
+            depth.markers.per_family = [1, 2];
+            depth.finish();
+            assert!(!path.exists(), "a replay wrote pairings");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ending_a_pass_waits_for_a_running_refinement_and_stores_its_set() {
+        let dir = dir("refine");
+        let path = dir.join("laser_pairings_cross_test.json");
+        let mut depth = LaserLineDepth::new(Pattern::Cross);
+        depth.pairings_file = Some(path.clone());
+        depth.markers.verified = verified(14);
+        depth.markers.per_family = [7, 7];
+        depth.pairings_saved = 14;
+        depth.planes = Some(LaserPlaneSet { planes: Vec::new() });
+        // A refinement that is still running when the pass ends: it takes 100 ms and knows 6 + 6
+        // lines, more than the empty set in use.
+        let handle = std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(100));
+            six_and_six()
+        });
+        depth.markers.job = Some((handle, [7, 7]));
+        let started = Instant::now();
+        depth.finish();
+        assert!(started.elapsed() >= Duration::from_millis(80), "the pass end waited for the refinement");
+        let set = depth.planes.as_ref().expect("planes");
+        assert_eq!((set.family_count(-1), set.family_count(1)), (6, 6), "the refined set is in use");
+        let (frames, complete) = pairings::load(&path).expect("pairings stored with the set");
+        assert_eq!(pairings::count(&frames), [7, 7]);
+        assert!(!complete);
+        assert!(depth.markers.refine, "not final: the next pass refines it again");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1110,6 +1110,17 @@ steps `4fa5cfa`.
     Open: strays from wrong pairings while the set is still unfinished (a cross-frame check, a
     wrong pairing repeats consistently); the stray tool `cloud_vs_reference` (branch
     `agent/stray-metric`) needs a reference scan of the same object.
+    - *Fix (2026-12-09, branch `agent/j-20261209-193750-8db5`):* the fusion output of a pose-led
+      (laser-line) pass now needs its 3 x 3 x 3 coarse neighbourhood observed from scanner
+      positions at least 4 mm apart (`SurfaceFilter::min_view_spread_mm`,
+      `scancraft_slam::POSE_LED_MIN_VIEW_SPREAD_MM`), in addition to confidence/support. A dense
+      wrong-pairing sheet from one viewpoint no longer confirms itself with its own neighbours,
+      and a scanner held still adds nothing however many frames it repeats. Dense depth sources
+      (Full-field HD, VCSEL, Hybrid) keep exactly the old output (the rule is off for them,
+      tested). Also, ending a pass writes the marker-verified pairings collected since the last
+      save (`PAIRINGS_SAVE_EVERY` was the only writer, so a pass that collected fewer lost them);
+      a refinement still running is waited for (up to 10 s) and applied, else the stored set
+      stays not final and the next pass refines it. Real-data check on the recordings open.
   - *Setup could not close ScanCraft* while its Save question was open: the question stayed
     behind Setup. A refused close request now brings the window to the front (restore, a
     topmost toggle, focus, taskbar flash: `main.rs::come_forward`). Not yet tried with Setup.

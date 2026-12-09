@@ -576,6 +576,8 @@ pub fn replay_pass(dir: &std::path::Path, id: u32, which: ReplayFrames) -> Resul
             }
             other => return Err(format!("pass {id}: recorded stream format {other} is not known to this version")),
         }
+        // Same ending as the live pass; a replay's `Given` / `Online` planes never write.
+        pipeline.finish();
         if which == ReplayFrames::Logged {
             missing += logged.len().saturating_sub(next);
         }

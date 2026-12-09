@@ -132,6 +132,10 @@ impl DepthSource for TurntableFilter {
         self.inner.observe_markers(markers);
     }
 
+    fn finish(&mut self) {
+        self.inner.finish();
+    }
+
     fn calibrating(&self) -> bool {
         self.inner.calibrating()
     }
