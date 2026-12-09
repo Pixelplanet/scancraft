@@ -12,8 +12,10 @@
 //! process id now belongs to a later process) is stale and taken over; a live one is refused with
 //! who holds it ([`IoError::Locked`]). A lock from another host cannot be checked and counts as
 //! live; [`LockFile::take_over_from`] breaks it once the user confirmed (only from the holder the
-//! user was shown, never from a process running on this computer, including one that cannot be
-//! looked at, such as another Windows user's: [`Liveness::Unverifiable`]). A taken-over lock remembers
+//! user was shown, never from a process running on this computer, including a ScanCraft that cannot
+//! be looked at, such as another Windows user's: [`Liveness::Unverifiable`]). A process id that
+//! cannot be opened is looked up by name instead ([`ProcessProbe`]): a lock left by a crash whose
+//! id a service or another program has taken since is stale. A taken-over lock remembers
 //! whose it was ([`LockFile::replaced`]) so the app can say so. The lock is removed when its
 //! [`LockFile`] is dropped (only if it is still ours).
 
@@ -57,10 +59,11 @@ pub enum Liveness {
     Dead,
     /// On another host: cannot be checked from here.
     Unknown,
-    /// On this computer, a process with the owner's id runs, but it cannot be looked at (another
-    /// Windows user's process: access denied), so a reused process id cannot be ruled out. Never
-    /// taken over (it may well be a running ScanCraft), never counted as ended: the lock stays
-    /// until that process ends or its lock file is deleted by hand.
+    /// On this computer, a ScanCraft process with the owner's id runs, but it cannot be looked at
+    /// (another Windows user's ScanCraft: access denied), so a reused process id cannot be ruled
+    /// out. Never taken over (it may well be the owner), never counted as ended: the lock stays
+    /// until that process ends or its lock file is deleted by hand. A process of another program
+    /// under that id is [`Liveness::Dead`] (the id was reused).
     Unverifiable,
 }
 
@@ -71,6 +74,15 @@ impl Owner {
     /// (its lock is taken over without asking, see [`LockFile::acquire`]).
     pub fn may_be_taken_over(&self) -> bool {
         self.on_another_host()
+    }
+
+    /// Whether opening a project this owner holds shows the lock question (Open Read-Only /
+    /// Cancel, and Take Over where [`Owner::may_be_taken_over`]): the holder is on another
+    /// computer or a ScanCraft on this one that cannot be looked at. A holder that is running and
+    /// readable (an instance that is really there) is refused without a question, an ended one
+    /// is taken over without.
+    pub fn lock_question_applies(&self) -> bool {
+        self.on_another_host() || self.liveness() == Liveness::Unverifiable
     }
 
     /// Whether the owner runs on another computer.
@@ -99,13 +111,17 @@ impl Owner {
     }
 
     pub fn liveness(&self) -> Liveness {
+        self.liveness_with(&current_probe)
+    }
+
+    /// [`Owner::liveness`] with the process looked at by `probe` (what is known about a process
+    /// id on this computer): the decision is [`liveness_from`], so every case can be driven
+    /// without a real foreign process.
+    pub fn liveness_with(&self, probe: &dyn Fn(u32) -> ProcessProbe) -> Liveness {
         if self.on_another_host() {
             return Liveness::Unknown;
         }
-        if !process_alive(self.pid) {
-            return Liveness::Dead;
-        }
-        liveness_from(true, self.process_started_ms, process_started_ms(self.pid))
+        liveness_from(&probe(self.pid), self.process_started_ms, &scancraft_exe_names())
     }
 
     /// "ScanCraft 0.2.0 (process 1234 on PC-2, since 2026-11-26 10:15 UTC)".
@@ -122,16 +138,70 @@ fn same_start(recorded: Option<u64>, now: Option<u64>) -> bool {
     }
 }
 
-fn liveness_from(alive: bool, recorded: Option<u64>, now: Option<u64>) -> Liveness {
-    if !alive {
+/// What the system tells about a process id on this computer.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ProcessProbe {
+    /// A process with this id exists (also one that could not be opened).
+    pub alive: bool,
+    /// Its start time (ms since 1970); `None` when it cannot be read (no right to open it).
+    pub started_ms: Option<u64>,
+    /// The file name of its program (`scancraft.exe`), where the system tells it without a right
+    /// to open the process (Windows: the process snapshot).
+    pub exe_name: Option<String>,
+}
+
+impl ProcessProbe {
+    pub fn gone() -> ProcessProbe {
+        ProcessProbe::default()
+    }
+
+    /// A readable process.
+    pub fn readable(started_ms: Option<u64>) -> ProcessProbe {
+        ProcessProbe { alive: true, started_ms, exe_name: None }
+    }
+
+    /// A process that cannot be opened, found by name.
+    pub fn unreadable(exe_name: Option<&str>) -> ProcessProbe {
+        ProcessProbe { alive: true, started_ms: None, exe_name: exe_name.map(str::to_string) }
+    }
+}
+
+/// File names a ScanCraft program can have: `scancraft.exe` and the running program's own name
+/// (a renamed build).
+pub fn scancraft_exe_names() -> Vec<String> {
+    let mut names = vec!["scancraft.exe".to_string(), "scancraft".to_string()];
+    if let Some(own) = std::env::current_exe().ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string())) {
+        names.push(own);
+    }
+    names
+}
+
+/// The decision, from what was probed: whether the process with the owner's id is the owner.
+/// `recorded` is the start time the lock names, `scancraft` the program names that count as
+/// ScanCraft (compared without case).
+pub fn liveness_from(probe: &ProcessProbe, recorded: Option<u64>, scancraft: &[String]) -> Liveness {
+    if !probe.alive {
         return Liveness::Dead;
     }
-    match (recorded, now) {
+    match (recorded, probe.started_ms) {
         // A running process with the owner's id that started at another time is a later
         // process that got the id after the owner ended.
-        (Some(a), Some(b)) if a.abs_diff(b) > 1000 => Liveness::Dead,
-        // A recorded start time that can no longer be read (another user's process) means we
-        // cannot tell whether the id was reused: not "ended", and not a question for the user.
+        (Some(a), Some(b)) if a.abs_diff(b) > 1000 => return Liveness::Dead,
+        (Some(_), Some(_)) => return Liveness::Alive,
+        _ => {}
+    }
+    // The start time cannot be compared (the process cannot be opened, or the lock names none):
+    // the program name still tells a process of another program (a service that got the id after
+    // a crash and a reboot) from a ScanCraft.
+    if let Some(name) = &probe.exe_name {
+        if !scancraft.iter().any(|n| n.eq_ignore_ascii_case(name)) {
+            return Liveness::Dead;
+        }
+    }
+    match (recorded, probe.started_ms) {
+        // A recorded start time that can no longer be read (another user's ScanCraft, or a
+        // process whose program cannot be named): we cannot tell whether the id was reused: not
+        // "ended", and no Take Over.
         (Some(_), None) => Liveness::Unverifiable,
         _ => Liveness::Alive,
     }
@@ -337,38 +407,125 @@ fn break_lock(path: &Path) -> Result<(), IoError> {
     }
 }
 
-/// Whether a process with this id is running on this computer. When that cannot be told (no
-/// right to look at it), it counts as running.
-#[cfg(windows)]
+std::thread_local! {
+    static PROBE_OVERRIDE: std::cell::RefCell<Option<std::rc::Rc<dyn Fn(u32) -> ProcessProbe>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The probe in use: the system's, or the one [`override_probe`] put in place on this thread.
+fn current_probe(pid: u32) -> ProcessProbe {
+    match PROBE_OVERRIDE.with(|p| p.borrow().clone()) {
+        Some(probe) => probe(pid),
+        None => probe_process(pid),
+    }
+}
+
+/// Puts `probe` in the place of the system's for [`Owner::liveness`] and [`process_alive`] on
+/// this thread until the returned guard is dropped. For tests that need a process another user
+/// owns, a service or a reused id (what is real depends on the PC and on being elevated).
+#[doc(hidden)]
+pub fn override_probe(probe: impl Fn(u32) -> ProcessProbe + 'static) -> ProbeOverride {
+    let previous = PROBE_OVERRIDE.with(|p| p.borrow_mut().replace(std::rc::Rc::new(probe)));
+    ProbeOverride { previous }
+}
+
+/// Restores the earlier probe when dropped ([`override_probe`]).
+#[doc(hidden)]
+pub struct ProbeOverride {
+    previous: Option<std::rc::Rc<dyn Fn(u32) -> ProcessProbe>>,
+}
+
+impl Drop for ProbeOverride {
+    fn drop(&mut self) {
+        PROBE_OVERRIDE.with(|p| *p.borrow_mut() = self.previous.take());
+    }
+}
+
+/// Whether a process with this id is running on this computer. A process that cannot be opened
+/// counts as running unless the system's process list does not have it.
 pub fn process_alive(pid: u32) -> bool {
+    current_probe(pid).alive
+}
+
+/// What the system tells about the process `pid`.
+#[cfg(windows)]
+fn probe_process(pid: u32) -> ProcessProbe {
     use windows_sys::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, STILL_ACTIVE};
     use windows_sys::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
     // SAFETY: plain Win32 calls; the handle is closed before returning.
     unsafe {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if h.is_null() {
-            return io::Error::last_os_error().raw_os_error() != Some(ERROR_INVALID_PARAMETER as i32);
+            if io::Error::last_os_error().raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
+                return ProcessProbe::gone();
+            }
+            // Access denied (a service, an elevated process, another user's): no right to open
+            // it, but the process list needs none.
+            return match exe_name_in_snapshot(pid) {
+                SnapshotLookup::Found(name) => ProcessProbe::unreadable(Some(&name)),
+                SnapshotLookup::Absent => ProcessProbe::gone(),
+                SnapshotLookup::Failed => ProcessProbe::unreadable(None),
+            };
         }
         let mut code = 0u32;
         let ok = GetExitCodeProcess(h, &mut code);
         CloseHandle(h);
-        ok == 0 || code == STILL_ACTIVE as u32
+        if ok != 0 && code != STILL_ACTIVE as u32 {
+            return ProcessProbe::gone();
+        }
+    }
+    ProcessProbe::readable(process_started_ms(pid))
+}
+
+/// What the process list says about one process id.
+#[cfg(windows)]
+enum SnapshotLookup {
+    Found(String),
+    Absent,
+    /// The list could not be taken: nothing is known.
+    Failed,
+}
+
+/// The program file name of `pid` from a Toolhelp process snapshot (needs no right to open the
+/// process).
+#[cfg(windows)]
+fn exe_name_in_snapshot(pid: u32) -> SnapshotLookup {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
+    // SAFETY: plain Win32 calls; the entry is plain data with `dwSize` set as the API asks, the
+    // snapshot handle is closed before returning.
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snapshot == INVALID_HANDLE_VALUE || snapshot.is_null() {
+            return SnapshotLookup::Failed;
+        }
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut found = SnapshotLookup::Absent;
+        let mut more = Process32FirstW(snapshot, &mut entry);
+        while more != 0 {
+            if entry.th32ProcessID == pid {
+                let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
+                found = SnapshotLookup::Found(String::from_utf16_lossy(&entry.szExeFile[..len]));
+                break;
+            }
+            more = Process32NextW(snapshot, &mut entry);
+        }
+        CloseHandle(snapshot);
+        found
     }
 }
 
 #[cfg(unix)]
-pub fn process_alive(pid: u32) -> bool {
-    let Ok(pid) = i32::try_from(pid) else { return false };
+fn probe_process(pid: u32) -> ProcessProbe {
+    let Ok(id) = i32::try_from(pid) else { return ProcessProbe::gone() };
     // SAFETY: signal 0 only checks that the process exists.
-    if unsafe { libc::kill(pid, 0) } == 0 {
-        return true;
-    }
-    io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    let alive = unsafe { libc::kill(id, 0) } == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+    ProcessProbe { alive, started_ms: process_started_ms(pid), exe_name: None }
 }
 
 #[cfg(not(any(windows, unix)))]
-pub fn process_alive(_pid: u32) -> bool {
-    true
+fn probe_process(_pid: u32) -> ProcessProbe {
+    ProcessProbe::unreadable(None)
 }
 
 /// Start time of a running process in ms since 1970, where the platform tells it.
@@ -539,45 +696,143 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn never_a_pid_is_not_alive_and_unreadable_start_time_is_unknown() {
-        assert!(!process_alive(NEVER_A_PID));
-        assert_eq!(liveness_from(false, Some(1000), None), Liveness::Dead);
-        assert_eq!(liveness_from(true, Some(1000), None), Liveness::Unverifiable);
-        assert_eq!(liveness_from(true, Some(1000), Some(1500)), Liveness::Alive);
-        assert_eq!(liveness_from(true, Some(1000), Some(61_000)), Liveness::Dead);
-        assert_eq!(liveness_from(true, None, None), Liveness::Alive);
+    fn names() -> Vec<String> {
+        vec!["scancraft.exe".into(), "My-Renamed-Build.exe".into()]
     }
 
-    /// A process of another Windows user on this PC: running, but its start time cannot be read
-    /// (the lock recorded one). Nothing may break that lock, and no question offers to.
     #[test]
-    fn an_unreadable_process_on_this_pc_is_never_taken_over() {
+    fn never_a_pid_is_not_alive() {
+        assert!(!process_alive(NEVER_A_PID));
+        assert!(!probe_process(NEVER_A_PID).alive);
+    }
+
+    /// The decision for every kind of process the system can show for the owner's id.
+    #[test]
+    fn what_holds_the_process_id_decides_the_liveness() {
+        let n = names();
+        // Gone.
+        assert_eq!(liveness_from(&ProcessProbe::gone(), Some(1000), &n), Liveness::Dead);
+        assert_eq!(liveness_from(&ProcessProbe::gone(), None, &n), Liveness::Dead);
+        // Readable: by start time (within a second = the owner, otherwise a reused id).
+        assert_eq!(liveness_from(&ProcessProbe::readable(Some(1500)), Some(1000), &n), Liveness::Alive);
+        assert_eq!(liveness_from(&ProcessProbe::readable(Some(61_000)), Some(1000), &n), Liveness::Dead);
+        assert_eq!(liveness_from(&ProcessProbe::readable(None), None, &n), Liveness::Alive);
+        // The start time wins over the name (a probe that knows both).
+        let readable_named = ProcessProbe { alive: true, started_ms: Some(1000), exe_name: Some("svchost.exe".into()) };
+        assert_eq!(liveness_from(&readable_named, Some(1000), &n), Liveness::Alive);
+        // Not openable: another program under the id (a service after a reboot) is a reused id,
+        // whatever the case of its name; the lock may record a start time or not (old locks).
+        for recorded in [Some(1000), None] {
+            assert_eq!(liveness_from(&ProcessProbe::unreadable(Some("svchost.exe")), recorded, &n), Liveness::Dead);
+            assert_eq!(liveness_from(&ProcessProbe::unreadable(Some("MsMpEng.exe")), recorded, &n), Liveness::Dead);
+        }
+        // Not openable and a ScanCraft (by name in any case, or the renamed running exe): it
+        // cannot be told from the owner.
+        for name in ["scancraft.exe", "ScanCraft.EXE", "my-renamed-build.exe"] {
+            assert_eq!(liveness_from(&ProcessProbe::unreadable(Some(name)), Some(1000), &n), Liveness::Unverifiable, "{name}");
+            assert_eq!(liveness_from(&ProcessProbe::unreadable(Some(name)), None, &n), Liveness::Alive, "{name}");
+        }
+        // Not openable and not named (the list could not be taken): not ended.
+        assert_eq!(liveness_from(&ProcessProbe::unreadable(None), Some(1000), &n), Liveness::Unverifiable);
+        assert_eq!(liveness_from(&ProcessProbe::unreadable(None), None, &n), Liveness::Alive);
+    }
+
+    fn owner_on_this_pc(pid: u32, started: Option<u64>, token: &str) -> Owner {
+        let mut o = Owner::this_process();
+        o.pid = pid;
+        o.process_started_ms = started;
+        o.token = token.into();
+        o
+    }
+
+    /// Every case through `Owner::liveness_with`, with stubs standing in for the system, so the
+    /// result does not depend on the PC or on being elevated.
+    #[test]
+    fn owner_liveness_follows_the_probe_not_the_pc() {
+        let owner = owner_on_this_pc(7777, Some(5_000), "t");
+        assert_eq!(owner.liveness_with(&|_| ProcessProbe::gone()), Liveness::Dead);
+        assert_eq!(owner.liveness_with(&|_| ProcessProbe::readable(Some(5_200))), Liveness::Alive);
+        assert_eq!(owner.liveness_with(&|_| ProcessProbe::readable(Some(500_000))), Liveness::Dead, "reused id, by start time");
+        assert_eq!(owner.liveness_with(&|_| ProcessProbe::unreadable(Some("svchost.exe"))), Liveness::Dead, "reused id, by program");
+        assert_eq!(owner.liveness_with(&|_| ProcessProbe::unreadable(Some("scancraft.exe"))), Liveness::Unverifiable);
+        // The id asked about is the owner's.
+        assert_eq!(owner.liveness_with(&|pid| if pid == 7777 { ProcessProbe::gone() } else { ProcessProbe::readable(None) }), Liveness::Dead);
+        // Another host is never probed.
+        let mut remote = owner.clone();
+        remote.host = "SOME-OTHER-PC".into();
+        assert_eq!(remote.liveness_with(&|_| panic!("probed")), Liveness::Unknown);
+        // The hook behind `liveness()`: restored when the guard goes.
+        {
+            let _g = override_probe(|_| ProcessProbe::unreadable(Some("scancraft.exe")));
+            assert_eq!(owner.liveness(), Liveness::Unverifiable);
+            assert!(process_alive(7777));
+            let _inner = override_probe(|_| ProcessProbe::gone());
+            assert_eq!(owner.liveness(), Liveness::Dead);
+        }
+        assert_eq!(owner.liveness(), owner.liveness_with(&probe_process), "the system's probe is back");
+    }
+
+    /// A ScanCraft of another Windows user on this PC (running, not openable, recorded start
+    /// time): nothing may break that lock, the lock question applies without a Take Over.
+    #[test]
+    fn an_unreadable_scancraft_on_this_pc_is_never_taken_over() {
+        let _g = override_probe(|_| ProcessProbe::unreadable(Some("scancraft.exe")));
         let dir = temp("unverifiable");
         let path = dir.join(FOLDER_LOCK_FILE);
-        // Same host, a live pid that cannot be looked at, and a recorded start time.
-        assert_eq!(liveness_from(true, Some(5_000), None), Liveness::Unverifiable);
-        let mut other_user = Owner::this_process();
-        other_user.pid = if cfg!(windows) { 4 } else { 1 }; // System / init: alive, start time not ours to read
-        other_user.process_started_ms = Some(5_000);
-        other_user.token = "other-user".into();
-        assert!(!other_user.may_be_taken_over(), "same PC: no Take Over question");
+        let other_user = owner_on_this_pc(31_337, Some(5_000), "other-user");
+        assert!(!other_user.may_be_taken_over(), "same PC: no Take Over");
         assert!(!other_user.on_another_host());
         fs::write(&path, serde_json::to_vec(&other_user).unwrap()).unwrap();
         assert_eq!(other_user.liveness(), Liveness::Unverifiable);
-        {
-            assert!(matches!(LockFile::acquire(&path), Err(IoError::Locked { owner: Some(_), .. })), "not taken as stale");
-            assert!(matches!(LockFile::take_over_from(&path, &other_user), Err(IoError::Locked { .. })), "not broken on request");
-            assert!(path.is_file());
-            assert!(check_not_held_by_other(&path).is_err());
-            let message = IoError::Locked { path: path.clone(), owner: Some(Box::new(other_user.clone())) }.to_string();
-            assert!(message.contains("cannot be looked at") && message.contains("delete"), "{message}");
-        }
+        assert!(other_user.lock_question_applies(), "the question (read-only / cancel) is shown");
+        assert!(matches!(LockFile::acquire(&path), Err(IoError::Locked { owner: Some(_), .. })), "not taken as stale");
+        assert!(matches!(LockFile::take_over_from(&path, &other_user), Err(IoError::Locked { .. })), "not broken on request");
+        assert!(path.is_file());
+        assert!(check_not_held_by_other(&path).is_err());
+        let message = IoError::Locked { path: path.clone(), owner: Some(Box::new(other_user.clone())) }.to_string();
+        assert!(message.contains("cannot be checked") && message.contains(&format!("delete {}", path.display())) && !message.contains("another Windows user"), "{message}");
         // Another host stays the only case that may be taken over.
         let mut remote = other_user.clone();
         remote.host = "SOME-OTHER-PC".into();
         remote.token = "remote".into();
-        assert!(remote.may_be_taken_over() && remote.liveness() == Liveness::Unknown);
+        assert!(remote.may_be_taken_over() && remote.lock_question_applies() && remote.liveness() == Liveness::Unknown);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `IoError::Locked` is also raised for a bundle's working folder (recover / discard), which
+    /// holds unsaved edits: its message never tells the user to delete it.
+    #[test]
+    fn the_locked_message_never_says_to_delete_a_working_folder() {
+        let _g = override_probe(|_| ProcessProbe::unreadable(Some("scancraft.exe")));
+        let work_dir = temp("unverifiable-workdir").join("Part-1a2b3c");
+        let owner = owner_on_this_pc(31_337, Some(5_000), "other-user");
+        let message = IoError::Locked { path: work_dir.clone(), owner: Some(Box::new(owner.clone())) }.to_string();
+        assert!(message.contains("cannot be checked"), "{message}");
+        assert!(!message.contains("delete"), "{message}");
+        // A lock file may be deleted, and is named.
+        let lock_path = work_dir.join("Part.scancraftz.lock");
+        let message = IoError::Locked { path: lock_path.clone(), owner: Some(Box::new(owner)) }.to_string();
+        assert!(message.contains(&format!("delete {}", lock_path.display())), "{message}");
+        let _ = fs::remove_dir_all(work_dir.parent().unwrap());
+    }
+
+    /// The crash case: the lock's process id now belongs to a service or another program that
+    /// cannot be opened. The lock is stale: taken over without a question, not refused.
+    #[test]
+    fn a_crash_left_lock_whose_id_a_service_took_is_taken_over() {
+        let _g = override_probe(|_| ProcessProbe::unreadable(Some("svchost.exe")));
+        let dir = temp("service");
+        let path = dir.join(FOLDER_LOCK_FILE);
+        for started in [Some(5_000), None] {
+            let crashed = owner_on_this_pc(31_337, started, "crashed");
+            fs::write(&path, serde_json::to_vec(&crashed).unwrap()).unwrap();
+            assert_eq!(crashed.liveness(), Liveness::Dead);
+            assert!(!crashed.lock_question_applies());
+            assert!(check_not_held_by_other(&path).is_ok());
+            let lock = LockFile::acquire(&path).unwrap();
+            assert_eq!(lock.replaced().map(|o| o.token.as_str()), Some("crashed"));
+            assert!(lock.is_held());
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

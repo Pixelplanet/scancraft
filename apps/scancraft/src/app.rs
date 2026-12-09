@@ -10690,10 +10690,12 @@ mod tests {
     }
 
     /// Another Windows user's ScanCraft on this PC cannot be looked at (access denied, start time
-    /// unreadable): its lock is neither stale nor a question with a Take Over.
+    /// unreadable): its lock is neither stale nor takeable. The lock question is shown with Take
+    /// Over disabled; Open Read-Only and Cancel work. The process is a stub (`override_probe`), so
+    /// the test does not depend on the PC, the user, or being elevated.
     #[test]
-    fn a_process_of_another_user_on_this_pc_keeps_its_lock_without_a_question() {
-        use scancraft_io::lock::{holder, LockFile};
+    fn a_scancraft_of_another_user_on_this_pc_keeps_its_lock_and_asks_without_take_over() {
+        use scancraft_io::lock::{holder, override_probe, LockFile, ProcessProbe};
         let dir = temp_dir("locked-other-user");
         let folder = dir.join("Bracket");
         let mut app = app();
@@ -10701,15 +10703,54 @@ mod tests {
         app.save_project(folder.clone());
         finish_job(&mut app);
         release(&mut app);
-        // The System process (Windows) / init (Unix): running, owned by someone else.
-        let other_users_pid = if cfg!(windows) { 4 } else { 1 };
-        foreign_lock(&folder, serde_json::json!({"app": "ScanCraft 0.3.0", "pid": other_users_pid, "host": scancraft_io::fsutil::host_name(), "process_started_ms": 5000u64, "since": 0, "token": "other-user"}));
+        let _probe = override_probe(|_| ProcessProbe::unreadable(Some("ScanCraft.exe")));
+        foreign_lock(&folder, serde_json::json!({"app": "ScanCraft 0.3.0", "pid": 31337, "host": scancraft_io::fsutil::host_name(), "process_started_ms": 5000u64, "since": 0, "token": "other-user"}));
         let mut other = self::app();
         other.open_project(folder.clone());
-        assert!(other.lock_prompt.is_none(), "no Take Over question for a process on this PC");
         assert!(other.busy.is_none() && other.passes.is_empty());
-        assert!(other.status.contains("in use by") && other.status.contains("cannot be looked at"), "{}", other.status);
+        let prompt = other.lock_prompt.clone().expect("the lock question is shown");
+        assert_eq!(prompt.owner.token, "other-user");
+        assert!(!other.lock_prompt_take_over_allowed(), "Take Over is disabled");
+        let message = other.lock_prompt_message();
+        assert!(message.contains("cannot be checked") && message.contains("Take Over is not offered") && message.contains("Open Read-Only") && message.contains("delete"), "{message}");
+        // Take Over (a click on a disabled button cannot happen; the call itself refuses too).
+        other.take_over_and_open();
+        assert!(other.lock_prompt.is_some() && other.busy.is_none() && other.passes.is_empty());
         assert_eq!(holder(&LockFile::path_for(&folder)).unwrap().token, "other-user", "the lock stays");
+        // Cancel.
+        other.cancel_lock_prompt();
+        assert!(other.lock_prompt.is_none());
+        // Open Read-Only works and leaves the lock.
+        other.open_project(folder.clone());
+        other.open_read_only();
+        finish_job(&mut other);
+        assert_eq!(other.passes.len(), 1, "{}", other.status);
+        assert!(other.project.path.is_none() && other.project.name.ends_with("(read-only)"), "{}", other.project.name);
+        assert_eq!(holder(&LockFile::path_for(&folder)).unwrap().token, "other-user");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A crash left a lock; after the reboot its process id belongs to a service that cannot be
+    /// opened (reading it is refused). The lock is stale: no question, no refusal.
+    #[test]
+    fn a_lock_whose_process_id_a_service_has_taken_is_taken_over_without_a_question() {
+        use scancraft_io::lock::{holder, override_probe, LockFile, ProcessProbe};
+        let dir = temp_dir("locked-service-id");
+        let folder = dir.join("Bracket");
+        let mut app = app();
+        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+        app.save_project(folder.clone());
+        finish_job(&mut app);
+        release(&mut app);
+        let _probe = override_probe(|_| ProcessProbe::unreadable(Some("svchost.exe")));
+        foreign_lock(&folder, serde_json::json!({"app": "ScanCraft 0.3.0", "pid": 31337, "host": scancraft_io::fsutil::host_name(), "process_started_ms": 5000u64, "since": 0, "token": "crashed"}));
+        let mut other = self::app();
+        other.open_project(folder.clone());
+        assert!(other.lock_prompt.is_none(), "no question for a stale lock");
+        finish_job(&mut other);
+        assert_eq!(other.passes.len(), 1, "{}", other.status);
+        assert!(other.status.contains("taken over from") && other.status.contains("process 31337"), "{}", other.status);
+        assert!(holder(&LockFile::path_for(&folder)).unwrap().is_this_process());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

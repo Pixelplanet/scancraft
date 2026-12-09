@@ -399,7 +399,8 @@ pub fn close_prompt(app: &mut ScanCraftApp, ctx: &egui::Context) {
     }
 }
 
-/// The lock question (`kit::confirm_modal`): a project another computer has open. Take Over
+/// The lock question (`kit::confirm_modal`): a project another computer has open (or a ScanCraft
+/// on this one that cannot be looked at: Take Over disabled, the message says why). Take Over
 /// (destructive, apart at the left) takes its lock from the holder named; Open Read-Only opens a
 /// copy; Cancel (also the header's ×, a click outside, Esc) leaves it.
 pub fn lock_prompt(app: &mut ScanCraftApp, ctx: &egui::Context) {
@@ -407,7 +408,7 @@ pub fn lock_prompt(app: &mut ScanCraftApp, ctx: &egui::Context) {
         return;
     }
     let message = app.lock_prompt_message();
-    let actions = kit::Actions { primary: Some(("Open Read-Only", true)), cancel: Some("Cancel"), destructive: Some(("Take Over", true)), ..Default::default() };
+    let actions = kit::Actions { primary: Some(("Open Read-Only", true)), cancel: Some("Cancel"), destructive: Some(("Take Over", app.lock_prompt_take_over_allowed())), ..Default::default() };
     match kit::confirm_modal(ctx, egui::Id::new("lock_prompt"), warning_icon(), "Project in Use", &message, &actions) {
         Some(kit::Choice::Primary) => app.open_read_only(),
         Some(kit::Choice::Destructive) => app.take_over_and_open(),

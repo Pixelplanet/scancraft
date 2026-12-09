@@ -729,6 +729,33 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// Leftover working folders whose owner's id is held by a process that cannot be opened:
+    /// a service (reused id) is an orphan to recover, a ScanCraft is in use. Stubs, not real
+    /// processes.
+    #[test]
+    fn a_leftover_whose_id_a_service_took_is_an_orphan_but_an_unreadable_scancraft_is_in_use() {
+        let dir = temp("leftover-probe");
+        let bundle_path = sample_bundle(&dir);
+        let root = dir.join("root");
+        let work = WorkFolder::open(&bundle_path, &root).unwrap();
+        let wd = work.dir().to_path_buf();
+        std::mem::forget(work);
+        let mut state = read_state(&wd).unwrap();
+        state.owner.pid = 31_337;
+        state.owner.process_started_ms = Some(5_000);
+        write_state(&wd, &state).unwrap();
+        {
+            let _g = lock::override_probe(|_| lock::ProcessProbe::unreadable(Some("svchost.exe")));
+            assert!(matches!(leftovers(&root)[0].status, LeftoverStatus::Orphaned { .. }), "{:?}", leftovers(&root)[0].status);
+        }
+        {
+            let _g = lock::override_probe(|_| lock::ProcessProbe::unreadable(Some("scancraft.exe")));
+            assert!(matches!(&leftovers(&root)[0].status, LeftoverStatus::InUse(o) if o.pid == 31_337));
+            assert!(matches!(discard(&wd), Err(IoError::Locked { .. })), "never discarded while a ScanCraft may hold it");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn leftovers_after_a_crash_are_recovered_or_discarded() {
         let dir = temp("leftover");
