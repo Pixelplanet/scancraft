@@ -304,7 +304,7 @@ mod tests {
     #[ignore = "a measurement"]
     fn detector_and_pipeline_cost() {
         let scene = handheld(0.012, 41);
-        let cfg = crate::worker::WorkerConfig { point_pitch_mm: scene.config.accuracy.point_pitch_mm(), min_mm: 150.0, max_mm: 600.0, imu_to_sensor: None };
+        let cfg = crate::worker::WorkerConfig { point_pitch_mm: scene.config.accuracy.point_pitch_mm(), min_mm: 150.0, max_mm: 600.0, imu_to_sensor: None, laser_metro: None };
         let mut pipeline = scancraft_pipeline::pipeline_for(&scene.config, 150.0, 600.0).unwrap();
         let tracker = crate::worker::new_tracker(&cfg);
         let mut d = SceneDetector::new(TrackBasis::Scene, 150.0, 600.0);

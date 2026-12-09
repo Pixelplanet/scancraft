@@ -1947,6 +1947,7 @@ impl ScanCraftApp {
             max_mm: self.settings.max_mm,
             point_pitch_mm: self.scan_config.accuracy.point_pitch_mm(),
             imu_to_sensor: self.connection.as_ref().and_then(|c| c.info.imu_to_sensor),
+            laser_metro: None,
         }
     }
 
@@ -2015,7 +2016,16 @@ impl ScanCraftApp {
                     }
                     self.capture = Capture::Running;
                     self.budget_reached = false;
-                    let config = self.worker_config();
+                    let mut config = self.worker_config();
+                    // The scanner's factory laser model rides in the calibration the driver reports
+                    // at start; the laser depth source uses it when SCANCRAFT_LASER_PAIRING asks
+                    // for a metro mode (the default `planes` ignores it).
+                    if let Some((_, bytes)) = start.info.as_ref().and_then(|i| i.calibration.iter().find(|(n, _)| n == "camparam_blue/metroExtra.bin")) {
+                        match scancraft_laser::metro::MetroModel::parse(bytes) {
+                            Ok(model) => config.laser_metro = Some(model),
+                            Err(e) => log::warn!("factory laser model metroExtra.bin could not be parsed: {e}"),
+                        }
+                    }
                     let continued = self.continue_pass.take().and_then(|id| self.passes.iter_mut().find(|p| p.id == id));
                     let mut dropped_choice: Option<String> = None;
                     let mut model_basis = None;

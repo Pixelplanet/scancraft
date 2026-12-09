@@ -538,6 +538,14 @@ pub struct PipelineOptions {
     pub turntable: TurntableConfig,
     /// Laser-line modes: where the planes come from.
     pub laser: LaserPlanesChoice,
+    /// Laser-line modes: the scanner's factory UV-to-UV model (`metroExtra.bin`), needed by
+    /// `PairingMode::Metro` / `MetroPlusPlanes`. A recording keeps the file in its calibration,
+    /// and the replay tools parse it from there. `None` leaves the model unset (the pairing mode
+    /// then falls back to the planes).
+    pub laser_metro: Option<scancraft_laser::metro::MetroModel>,
+    /// Laser-line pairing mode; `None` reads `SCANCRAFT_LASER_PAIRING`
+    /// ([`scancraft_laser::PairingMode::from_env`]) when the depth source is made.
+    pub laser_pairing: Option<scancraft_laser::PairingMode>,
     /// Global Marker tracking: which step of the workflow this pass is.
     pub global_markers: GlobalMarkerStep,
 }
@@ -562,12 +570,19 @@ pub fn pipeline_for(config: &ScanConfig, min_mm: f32, max_mm: f32) -> Result<Pas
     pipeline_with(config, min_mm, max_mm, &PipelineOptions::default())
 }
 
-fn laser_depth(pattern: scancraft_laser::Pattern, choice: &LaserPlanesChoice) -> scancraft_laser::LaserLineDepth {
-    match choice {
+fn laser_depth(pattern: scancraft_laser::Pattern, choice: &LaserPlanesChoice, options: &PipelineOptions) -> scancraft_laser::LaserLineDepth {
+    let mut depth = match choice {
         LaserPlanesChoice::Live => scancraft_laser::LaserLineDepth::new(pattern),
         LaserPlanesChoice::Given(planes) => scancraft_laser::LaserLineDepth::with_planes(pattern, planes.clone()),
         LaserPlanesChoice::Online => scancraft_laser::LaserLineDepth::without_cache(pattern),
+    };
+    if let Some(pairing) = options.laser_pairing {
+        depth.params.pairing = pairing;
     }
+    if let Some(model) = options.laser_metro.clone() {
+        depth.set_metro(model);
+    }
+    depth
 }
 
 /// VCSEL Rapid working range, mm: Revo Scan 6 sends `0x707 200 600` for it (capture 2026-11-01).
@@ -577,8 +592,8 @@ pub const VCSEL_RANGE_MM: (f32, f32) = (200.0, 600.0);
 pub fn pipeline_with(config: &ScanConfig, min_mm: f32, max_mm: f32, options: &PipelineOptions) -> Result<PassPipeline, String> {
     let depth: Box<dyn DepthSource> = match config.light {
         LightSource::FullFieldHd => Box::new(OnDeviceDepth::new(min_mm, max_mm)),
-        LightSource::CrossLines => Box::new(LaserLines(laser_depth(scancraft_laser::Pattern::Cross, &options.laser))),
-        LightSource::SingleLine => Box::new(LaserLines(laser_depth(scancraft_laser::Pattern::Single, &options.laser))),
+        LightSource::CrossLines => Box::new(LaserLines(laser_depth(scancraft_laser::Pattern::Cross, &options.laser, options))),
+        LightSource::SingleLine => Box::new(LaserLines(laser_depth(scancraft_laser::Pattern::Single, &options.laser, options))),
         LightSource::VcselRapid => {
             // The stereo search covers the VCSEL working range (`VCSEL_RANGE_MM`) at most:
             // a wider window (the app's default near limit is 150 mm) doubles the matcher cost.
@@ -766,5 +781,53 @@ mod tests {
         // Sources that cannot make points from a cut do not split: they fuse the cut, as before.
         let vcsel = pipeline_for(&ScanConfig { light: LightSource::VcselRapid, ..ScanConfig::default() }, 300.0, 800.0).unwrap();
         assert!(!vcsel.can_split());
+    }
+
+    /// The laser options reach the depth source: the factory model and an explicit pairing mode
+    /// (an environment variable is only read when the mode is not given).
+    #[test]
+    fn laser_options_reach_the_depth_source() {
+        use scancraft_laser::{metro::MetroModel, PairingMode, Pattern};
+        // A structurally valid `metroExtra.bin`: two sections of 15 zero-coefficient blocks and
+        // the single-line record (enough to be parsed; the pairing is not exercised here).
+        fn tiny_metro() -> MetroModel {
+            let mut out = Vec::new();
+            out.extend_from_slice(&[0u8; 18]);
+            out.extend_from_slice(b"20260619142306");
+            out.extend_from_slice(&9u32.to_le_bytes());
+            for direction in 0..2u8 {
+                if direction > 0 {
+                    out.extend_from_slice(&[0x0a, 0x00]);
+                }
+                out.extend_from_slice(&[0u8; 8]);
+                for _ in 0..15 {
+                    for _group in 0..2 {
+                        for seg in 0..5 {
+                            out.extend_from_slice(&(seg as f64 * 204.8).to_le_bytes());
+                            out.extend_from_slice(&((seg as f64 + 1.0) * 204.8).to_le_bytes());
+                            for _ in 0..6 {
+                                out.extend_from_slice(&0.0f64.to_le_bytes());
+                            }
+                        }
+                    }
+                    for _ in 0..8 {
+                        out.extend_from_slice(&0.0f64.to_le_bytes());
+                    }
+                }
+            }
+            out.extend_from_slice(&[0x0a, 0x00]);
+            out.extend_from_slice(&[0u8; 8]);
+            for _ in 0..40 {
+                out.extend_from_slice(&0.0f64.to_le_bytes());
+            }
+            MetroModel::parse(&out).unwrap()
+        }
+        let options = PipelineOptions { laser: LaserPlanesChoice::Online, laser_metro: Some(tiny_metro()), laser_pairing: Some(PairingMode::Metro), ..Default::default() };
+        let depth = laser_depth(Pattern::Cross, &options.laser, &options);
+        assert!(depth.metro().is_some());
+        assert_eq!(depth.pairing_mode(), PairingMode::Metro);
+        // Without options nothing changes: the planes, as before.
+        let depth = laser_depth(Pattern::Cross, &LaserPlanesChoice::Online, &PipelineOptions::default());
+        assert_eq!(depth.pairing_mode(), PairingMode::Planes);
     }
 }

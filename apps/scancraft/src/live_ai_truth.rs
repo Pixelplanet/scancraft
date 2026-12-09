@@ -381,7 +381,7 @@ pub fn run_full(spec: &RunSpec) -> Finished {
     state.set_enabled(!spec.ai_off);
     let (nx, ny) = scene.click_on(spec.object, spec.click_frame).expect("the object is in view on the click frame");
 
-    let worker_cfg = WorkerConfig { point_pitch_mm: scene.config.accuracy.point_pitch_mm(), min_mm: 150.0, max_mm: 600.0, imu_to_sensor: None };
+    let worker_cfg = WorkerConfig { point_pitch_mm: scene.config.accuracy.point_pitch_mm(), min_mm: 150.0, max_mm: 600.0, imu_to_sensor: None, laser_metro: None };
     let tracker = new_tracker(&worker_cfg);
     let capture = CaptureLog::shared();
     capture.lock().unwrap().begin(SessionStart {

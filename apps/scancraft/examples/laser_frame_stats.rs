@@ -38,14 +38,27 @@ fn main() {
     let planes: Option<scancraft_laser::planes::LaserPlaneSet> = files.iter().find(|(n, _)| n == "laser_planes-0.json").map(|(_, b)| serde_json::from_slice(b).unwrap());
     // PLANES=<file>: replay with that plane set instead (laser planes are scanner geometry).
     let planes = std::env::var("PLANES").ok().map(|f| serde_json::from_slice(&std::fs::read(f).unwrap()).unwrap()).or(planes);
+    // The scanner's factory laser model travels with the recording (`camparam_blue/metroExtra.bin`);
+    // `SCANCRAFT_LASER_PAIRING=metro|metro+planes` makes the depth source use it.
+    let metro = cal.blue.as_ref().and_then(|b| scancraft_laser::metro::MetroModel::parse(&b.metro_extra).ok());
+    let pairing = scancraft_laser::PairingMode::from_env();
+    println!(
+        "laser pairing: {pairing:?}{}",
+        match (&metro, pairing) {
+            (None, scancraft_laser::PairingMode::Planes) => "",
+            (None, _) => " (no factory model in the recording: the planes are used)",
+            (Some(_), _) => " (factory model loaded)",
+        }
+    );
     let choice = || match (&planes, online) {
         (Some(p), false) => LaserPlanesChoice::Given(p.clone()),
         _ => LaserPlanesChoice::Online,
     };
+    let options = || PipelineOptions { laser: choice(), laser_metro: metro.clone(), ..Default::default() };
     let get = |k: &str, d: f32| rec["settings"].get(k).and_then(|v| v.as_f64()).map_or(d, |v| v as f32);
     let (min_mm, max_mm) = (get("min_mm", 150.0), get("max_mm", 450.0));
-    let mut probe = pipeline_with(&config, min_mm, max_mm, &PipelineOptions { laser: choice(), ..Default::default() }).unwrap();
-    let mut pipe = pipeline_with(&config, min_mm, max_mm, &PipelineOptions { laser: choice(), ..Default::default() }).unwrap();
+    let mut probe = pipeline_with(&config, min_mm, max_mm, &options()).unwrap();
+    let mut pipe = pipeline_with(&config, min_mm, max_mm, &options()).unwrap();
     let mut tracker = Tracker::with_config(TrackerConfig { fusion_voxel_mm: config.accuracy.point_pitch_mm(), ..TrackerConfig::default() });
     let logged: std::collections::HashSet<u64> = std::fs::read_to_string(pass.join("tracking.csv"))
         .unwrap()

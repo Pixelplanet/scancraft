@@ -166,7 +166,7 @@ impl RateWindow {
 }
 
 /// Settings the worker needs.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct WorkerConfig {
     pub min_mm: f32,
     pub max_mm: f32,
@@ -174,6 +174,9 @@ pub struct WorkerConfig {
     pub point_pitch_mm: f32,
     /// IMU mounting reported by the device, for the tracker's motion prior.
     pub imu_to_sensor: Option<[f32; 4]>,
+    /// The scanner's factory laser model (`metroExtra.bin`, parsed from the calibration the
+    /// driver reported at start), for `SCANCRAFT_LASER_PAIRING=metro|metro+planes`.
+    pub laser_metro: Option<scancraft_laser::metro::MetroModel>,
 }
 
 /// Grey preview of an 8-bit IR (or RGB) image, at most `max_w` wide.
@@ -324,7 +327,7 @@ pub async fn scan_worker_in(
     // A marker map capture fuses no surface: the live AI mask has nothing to cut and must not hold
     // frames or send them to surface tracking.
     let ai_enabled = || live_ai.is_enabled() && !map_capture;
-    let options = scancraft_pipeline::PipelineOptions { global_markers: markers.step, ..Default::default() };
+    let options = scancraft_pipeline::PipelineOptions { global_markers: markers.step, laser_metro: config.laser_metro.clone(), ..Default::default() };
     let mut pipeline = match scancraft_pipeline::pipeline_with(&scan_config, config.min_mm, config.max_mm, &options) {
         Ok(p) => p,
         Err(e) => {
@@ -1043,7 +1046,7 @@ mod tests {
     }
 
     fn worker_config() -> WorkerConfig {
-        WorkerConfig { min_mm: 150.0, max_mm: 420.0, point_pitch_mm: 1.0, imu_to_sensor: None }
+        WorkerConfig { min_mm: 150.0, max_mm: 420.0, point_pitch_mm: 1.0, imu_to_sensor: None, laser_metro: None }
     }
 
     impl Harness {
