@@ -1054,6 +1054,54 @@ pub async fn preview_worker(mut frames: mpsc::Receiver<PreviewFrame>, ui: mpsc::
 mod tests {
     use super::*;
 
+    /// A preparer that does nothing, for the feed's ordering.
+    struct Nothing;
+    impl scancraft_pipeline::FramePreparer for Nothing {
+        fn prepare(&self, _frame: &SensorFrame) -> Option<scancraft_pipeline::PreparedFrame> {
+            None
+        }
+    }
+
+    fn feed_frames(n: u64) -> mpsc::Receiver<SensorFrame> {
+        let (tx, rx) = mpsc::channel(32);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            for i in 0..n {
+                tx.send(SensorFrame::new(i, i * 10)).await.unwrap();
+            }
+        });
+        drop(tx);
+        rx
+    }
+
+    #[test]
+    fn the_feed_per_frame_keeps_only_the_newest_frame_like_the_old_loop() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut frames = feed_frames(6);
+        let mut feed = FrameFeed::new(None);
+        let first = rt.block_on(feed.next(&mut frames, None)).expect("a frame");
+        assert_eq!(first.frame.frame_index, 5, "the newest waiting frame");
+        assert_eq!(first.received, 6, "all six arrived for this one");
+        assert!(rt.block_on(feed.next(&mut frames, None)).is_none(), "the stream ended");
+    }
+
+    #[test]
+    fn the_feed_keeps_a_window_of_frames_in_order_and_drops_the_oldest_backlog() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut frames = feed_frames(8);
+        let pool = scancraft_pipeline::ParallelFrames::new(Box::new(Nothing), 2, 3, "test-feed");
+        let mut feed = FrameFeed::new(Some(pool));
+        // Eight arrived, the window holds three: the newest three are kept, in order.
+        let mut seen = Vec::new();
+        let mut received = 0;
+        while let Some(f) = rt.block_on(feed.next(&mut frames, None)) {
+            received += f.received;
+            seen.push(f.frame.frame_index);
+        }
+        assert_eq!(seen, vec![5, 6, 7], "the newest three, oldest first");
+        assert_eq!(received, 8, "every arrival is counted once");
+    }
+
     #[test]
     fn the_cut_replaces_the_depth_by_basis_and_a_version_1_pass_always_tracked_on_the_cut() {
         // (basis, turntable filter) -> does the tracker see the cut instead of the whole frame?
