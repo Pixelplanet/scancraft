@@ -6,7 +6,7 @@
 //! fine surface is merged here, on its own thread, and shows up a moment later.
 
 use crate::carve::FreeSpaceView;
-use crate::surface::SurfaceModel;
+use crate::surface::{SurfaceModel, View};
 use glam::Vec3;
 use scancraft_core::{Point3D, Transform};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -35,6 +35,10 @@ pub(crate) fn fuse_into(model: &mut SurfaceModel, job: &FuseJob) -> usize {
 /// Inserts points (sensor frame) at `pose`, growing `bounds` (the world-space box this view
 /// saw, sensor to measured surface). Returns the number of new surfels.
 fn insert_points(model: &mut SurfaceModel, pose: &Transform, points: &[(Vec3, Vec3)], bounds: &mut (Vec3, Vec3)) -> usize {
+    // Pose-led passes require each surfel to have been seen from spread-out viewpoints
+    // (`SurfaceFilter::min_view_spread_mm`). The rule is off for dense depth sources: they then
+    // pay no per-point work and their model is byte-identical to before.
+    let view = (model.filter().min_view_spread_mm > 0.0).then(|| View { position: pose.translation, forward: pose.rotation * Vec3::Y });
     let mut new_points = 0;
     for &(p, n) in points {
         // Squarely seen surface is measured better than surface seen at a grazing angle.
@@ -42,9 +46,7 @@ fn insert_points(model: &mut SurfaceModel, pose: &Transform, points: &[(Vec3, Ve
         let w = pose.transform_point3(p);
         bounds.0 = bounds.0.min(w);
         bounds.1 = bounds.1.max(w);
-        // The scanner position: the output filter can require surface seen from spread-out
-        // viewpoints (pose-led passes, `SurfaceFilter::min_view_spread_mm`).
-        if model.insert_observed(w, pose.rotation * n, view_cos, Some(pose.translation)).is_some() {
+        if model.insert_observed(w, pose.rotation * n, view_cos, view).is_some() {
             new_points += 1;
         }
     }

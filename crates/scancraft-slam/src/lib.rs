@@ -23,7 +23,7 @@ pub use icp::{Icp, IcpConfig, IcpResult};
 use point_to_plane::{align, PlaneTarget};
 pub use carve::FreeSpaceView;
 use scancraft_core::{BackProjection, DepthMap, EdgeFilter, ImuSample, PinholeIntrinsics, Point3D, PointCloud, Transform};
-pub use surface::{SurfaceFilter, SurfaceModel, SurfaceUpdate};
+pub use surface::{SurfaceFilter, SurfaceModel, SurfaceUpdate, View, VIEW_ROTATION_MM_PER_RAD};
 pub use voxel_map::{Surfel, VoxelMap};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -360,14 +360,16 @@ impl Default for TrackerConfig {
 const MAX_COARSE_VOXELS: i32 = 64;
 /// Fewest registration surfels a frame needs to be aligned by ICP.
 const MIN_ALIGN_SURFELS: usize = 50;
-/// Scanner travel (mm) over which a surface must have been observed before a pose-led
-/// (laser-line) pass outputs it (`SurfaceFilter::min_view_spread_mm`). A wrong line pairing
+/// Spread (mm) a surfel's own observations must reach before a pose-led (laser-line) pass outputs
+/// it (`SurfaceFilter::min_view_spread_mm`): the farthest scanner position from the first one plus
+/// [`VIEW_ROTATION_MM_PER_RAD`] times the largest viewing-direction change. A wrong line pairing
 /// produces a *dense* sheet from one viewpoint that passes the support rule by itself, and it
 /// repeats over consecutive frames with a similar pose; only a real surface, which stays put in
-/// the world while the scanner moves, gains observations from spread-out positions. 4 mm is above
-/// the 3 mm keyframe spacing (`TrackerConfig::keyframe_translation_mm`), so a sheet from one
-/// keyframe, or from two at the minimum spacing, is not confirmed. Pose travel rather than frame
-/// count: a scanner held still repeats the same wrong pairing for any number of frames.
+/// the world while the scanner moves, gains observations from spread-out viewpoints. The spread is
+/// per surfel, not over the neighbourhood: real surface next to a sheet does not vouch for it.
+/// 4 mm is above the 3 mm keyframe spacing (`TrackerConfig::keyframe_translation_mm`), so a sheet
+/// from one keyframe, or from two at the minimum spacing, is not confirmed. Pose travel rather
+/// than frame count: a scanner held still repeats the same wrong pairing for any number of frames.
 pub const POSE_LED_MIN_VIEW_SPREAD_MM: f32 = 4.0;
 /// Fewest registration surfels a frame with a fixed pose (dot pattern, markers) needs to be
 /// fused: laser-line frames have a few dozen.
@@ -742,10 +744,10 @@ impl Tracker {
         status
     }
 
-    /// A pose-led pass outputs only surface confirmed from spread-out scanner positions
-    /// ([`POSE_LED_MIN_VIEW_SPREAD_MM`]). Done once per pass, also for a tracker rebuilt from
-    /// saved keyframes (its model is re-evaluated); dense depth sources never come here and keep
-    /// exactly the old output.
+    /// A pose-led pass outputs only surface whose own observations came from spread-out
+    /// viewpoints ([`POSE_LED_MIN_VIEW_SPREAD_MM`]). Done once per pass, also for a tracker
+    /// rebuilt from saved keyframes (its model is re-evaluated); dense depth sources never come
+    /// here and keep exactly the old output.
     fn require_pose_spread_output(&mut self) {
         if self.config.noise.surface.min_view_spread_mm >= POSE_LED_MIN_VIEW_SPREAD_MM {
             return;
