@@ -1094,6 +1094,22 @@ steps `4fa5cfa`.
     table, seen 10-29 times each (the markers seen 30 times or more are all on it): very probably
     a block of markers placed by a wrong pose after a tracking loss. Open, together with the Dark
     preset check.
+  - *Third live check (user, 2026-12-09):* the calibration finished, but slowly, the percentage
+    fell from over 90 % to about 80 % several times, and the scan is full of strays. The stored set
+    had 9 + 8 planes (from 181 + 272 pairings; the scraper scan's 4 300 give 23 + 25): the one
+    refinement of that time waited 1 500 frames and then stored what it had for good. A line
+    whose plane is missing takes a partner that fits another plane, and the same wrong pairing
+    repeats over several frames, so the strays come in sheets that the surface filter keeps.
+    Single-frame points in passes 3/4 of that session: stored set 14.5 %, a 27 + 45 set from all of
+    pass 2's markers 10-11 %. Now (branch `agent/laser-planes-keep`): the marker-verified pairings
+    are kept per scanner beside the plane cache (`laser_pairings_cross_<key>.json`,
+    `scancraft_laser::pairings`, 24 points per line); a set is refined every 100 more pairings per
+    family, also in later marker passes, and is final at 800 per family (then only loaded); a
+    stored set without the pairings file counts as unfinished. The shown percentage never goes
+    back (the first attempt fills 90 %, lines needed after a refused attempt the rest up to 99 %).
+    Open: strays from wrong pairings while the set is still unfinished (a cross-frame check, a
+    wrong pairing repeats consistently); the stray tool `cloud_vs_reference` (branch
+    `agent/stray-metric`) needs a reference scan of the same object.
   - *Setup could not close ScanCraft* while its Save question was open: the question stayed
     behind Setup. A refused close request now brings the window to the front (restore, a
     topmost toggle, focus, taskbar flash: `main.rs::come_forward`). Not yet tried with Setup.

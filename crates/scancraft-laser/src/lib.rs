@@ -9,6 +9,7 @@
 pub mod check;
 pub mod chains;
 pub mod normals;
+pub mod pairings;
 pub mod planes;
 pub mod reference;
 pub mod steger;
@@ -37,10 +38,21 @@ pub const MAX_PLANES_PER_FAMILY: usize = 40;
 pub const MIN_PLANES_PER_FAMILY: usize = 6;
 
 /// Marker-verified line pairings per family collected before the cross-line planes are first
-/// calibrated from markers (a marker scene gives ~1.5 per family and frame), and before the one
-/// refinement that adds the lines that had not crossed a marker yet.
+/// calibrated from markers (a marker scene gives ~1.5 per family and frame).
 pub const MARKER_CALIBRATION_PAIRINGS: usize = 80;
-pub const MARKER_REFINE_PAIRINGS: usize = 400;
+
+/// The set is refined from all marker-verified pairings (kept between scans, [`pairings`]) every
+/// [`MARKER_REFINE_STEP`] more per family, also in later passes, until each family has
+/// [`MARKER_FINAL_PAIRINGS`]; that set is final and is only loaded from then on. A first set knows
+/// only the lines that crossed markers often (2026-12-09: 9 + 8 planes from 181 + 272 pairings,
+/// stored for good by the one refinement of that time; the scraper scan's 4 300 pairings gave
+/// 23 + 25), and a line without its plane may take a wrong partner that fits another plane.
+pub const MARKER_FINAL_PAIRINGS: usize = 800;
+pub const MARKER_REFINE_STEP: usize = 100;
+
+/// Share of the shown calibration progress the first attempt fills; lines needed after an attempt
+/// whose set was refused fill the rest up to 99 % (the shown value never goes back).
+const FIRST_ATTEMPT_SHARE: f32 = 0.9;
 
 /// A marker centre within this share of the image width of a line sample counts as on the line
 /// (10 px at 1280).
@@ -68,13 +80,13 @@ const MARKER_DEPTH_TOL_MM: f32 = 1.0;
 const MARKER_CHECK_WINDOW: usize = 150;
 const MARKER_CHECK_MIN_RATE: f32 = 0.5;
 
-/// Frames the refinement waits for its pairings; after that it runs with what it has, or is
-/// skipped (counted in frames with markers, so a replay ends the same way).
-const MARKER_REFINE_MAX_FRAMES: usize = 1500;
-
 /// Most marker-verified pairings kept per family while the first calibration keeps failing: the
 /// older half is dropped beyond this (bounds memory and the cost of each attempt).
-const MARKER_MAX_PAIRINGS: usize = 2 * MARKER_REFINE_PAIRINGS;
+const MARKER_MAX_PAIRINGS: usize = 2 * MARKER_FINAL_PAIRINGS;
+
+/// Stored pairings are written again after this many new ones (both families together), so a pass
+/// that ends between refinements keeps what it verified.
+const PAIRINGS_SAVE_EVERY: usize = 40;
 
 /// A marker seen in the current frame: centre in the rectified left image (px, rig resolution)
 /// and depth (optical z = sensor +Y, mm). The marker tracker detects them after the laser lines
@@ -101,10 +113,11 @@ struct MarkerCalibration {
     per_family: [usize; 2],
     /// Pairings per family needed before the next calibration attempt.
     next_attempt: usize,
-    /// The planes in use were calibrated from markers in this pass and may be refined once.
+    /// The planes in use are not final yet ([`MARKER_FINAL_PAIRINGS`]): marker frames keep adding
+    /// verified pairings and the set is calibrated again every [`MARKER_REFINE_STEP`] per family.
     refine: bool,
-    /// Frames with markers seen while waiting for the refinement.
-    refine_frames: usize,
+    /// Calibration progress shown so far (never goes back, [`LaserLineDepth::marker_calibration_progress`]).
+    shown: f32,
     checks: usize,
     matches: usize,
     /// Frames with markers while calibrating, and the pairings per family at the start of the
@@ -359,6 +372,13 @@ pub struct LaserLineDepth {
     keep_env_file: bool,
     /// Line pairings of the newest frames while calibrating ([`Self::lines_too_faint`]).
     faint: FaintLines,
+    /// The marker-verified pairings kept beside the per-scanner cache ([`pairings`]); `None` off
+    /// the cache (replays, a file named in [`PLANES_ENV`]).
+    pairings_file: Option<PathBuf>,
+    /// Pairings (both families) in the file as last written.
+    pairings_saved: usize,
+    /// The stored pairings were read (first frame).
+    pairings_loaded: bool,
 }
 
 impl Default for LaserLineDepth {
@@ -381,17 +401,17 @@ impl LaserLineDepth {
             _ => PlanesOrigin::Unknown,
         };
         let keep_env_file = planes_file.as_ref().is_some_and(|p| p.exists());
-        Self { params: LaserParams::default(), calibration: CalibrationParams::default(), validate_stored_planes: false, validation: Vec::new(), validation_attempts: 0, pattern, start_planes: planes.clone(), planes, pending: Vec::new(), planes_file, use_cache: true, origin, single_checked: false, overwrite_cache: false, cross_checked: false, markers: MarkerCalibration::default(), baseline_mm: 0.0, keep_env_file, faint: FaintLines::default() }
+        Self { params: LaserParams::default(), calibration: CalibrationParams::default(), validate_stored_planes: false, validation: Vec::new(), validation_attempts: 0, pattern, start_planes: planes.clone(), planes, pending: Vec::new(), planes_file, use_cache: true, origin, single_checked: false, overwrite_cache: false, cross_checked: false, markers: MarkerCalibration::default(), baseline_mm: 0.0, keep_env_file, faint: FaintLines::default(), pairings_file: None, pairings_saved: 0, pairings_loaded: false }
     }
 
     pub fn with_planes(pattern: Pattern, planes: LaserPlaneSet) -> Self {
-        Self { params: LaserParams::default(), calibration: CalibrationParams::default(), validate_stored_planes: false, validation: Vec::new(), validation_attempts: 0, pattern, start_planes: Some(planes.clone()), planes: Some(planes), pending: Vec::new(), planes_file: None, use_cache: false, origin: PlanesOrigin::Given, single_checked: false, overwrite_cache: false, cross_checked: false, markers: MarkerCalibration::default(), baseline_mm: 0.0, keep_env_file: false, faint: FaintLines::default() }
+        Self { params: LaserParams::default(), calibration: CalibrationParams::default(), validate_stored_planes: false, validation: Vec::new(), validation_attempts: 0, pattern, start_planes: Some(planes.clone()), planes: Some(planes), pending: Vec::new(), planes_file: None, use_cache: false, origin: PlanesOrigin::Given, single_checked: false, overwrite_cache: false, cross_checked: false, markers: MarkerCalibration::default(), baseline_mm: 0.0, keep_env_file: false, faint: FaintLines::default(), pairings_file: None, pairings_saved: 0, pairings_loaded: false }
     }
 
     /// Calibrates the planes online from the first frames and never reads or writes the
     /// per-scanner cache or [`PLANES_ENV`]: a replay of a session that calibrated online.
     pub fn without_cache(pattern: Pattern) -> Self {
-        Self { params: LaserParams::default(), calibration: CalibrationParams::default(), validate_stored_planes: false, validation: Vec::new(), validation_attempts: 0, pattern, planes: None, pending: Vec::new(), planes_file: None, use_cache: false, origin: PlanesOrigin::Unknown, start_planes: None, single_checked: false, overwrite_cache: false, cross_checked: false, markers: MarkerCalibration::default(), baseline_mm: 0.0, keep_env_file: false, faint: FaintLines::default() }
+        Self { params: LaserParams::default(), calibration: CalibrationParams::default(), validate_stored_planes: false, validation: Vec::new(), validation_attempts: 0, pattern, planes: None, pending: Vec::new(), planes_file: None, use_cache: false, origin: PlanesOrigin::Unknown, start_planes: None, single_checked: false, overwrite_cache: false, cross_checked: false, markers: MarkerCalibration::default(), baseline_mm: 0.0, keep_env_file: false, faint: FaintLines::default(), pairings_file: None, pairings_saved: 0, pairings_loaded: false }
     }
 
     /// Where the planes this started with came from.
@@ -432,13 +452,69 @@ impl LaserLineDepth {
     /// so far, of the number the next attempt needs, both families together (each counts up to
     /// its share; 1 when both have enough). Falls back after an attempt whose planes failed the
     /// checks (that attempt needs more lines). `None` without planes to calibrate from markers.
+    /// The first attempt fills [`FIRST_ATTEMPT_SHARE`]; after an attempt whose set was refused (it
+    /// then needs more lines) the rest up to 99 %, and the value never goes back (2026-12-09: it
+    /// fell from over 90 % to about 80 % at every refused attempt).
     pub fn marker_calibration_progress(&self) -> Option<f32> {
         if self.planes.is_some() || !self.markers.seen {
             return None;
         }
+        Some(self.markers.shown)
+    }
+
+    /// The progress of the current attempt, before the never-back rule.
+    fn raw_calibration_progress(&self) -> f32 {
         let need = self.markers.next_attempt.max(MARKER_CALIBRATION_PAIRINGS);
         let have: usize = self.markers.per_family.iter().map(|&n| n.min(need)).sum();
-        Some(have as f32 / (2 * need) as f32)
+        let share = have as f32 / (2 * need) as f32;
+        if self.markers.next_attempt == 0 {
+            FIRST_ATTEMPT_SHARE * share
+        } else {
+            FIRST_ATTEMPT_SHARE + (0.99 - FIRST_ATTEMPT_SHARE) * share
+        }
+    }
+
+    /// Reads the stored marker-verified pairings beside the per-scanner cache (first frame of a
+    /// cross-line pass) and decides whether a stored set is still refined.
+    fn load_pairings(&mut self) {
+        self.pairings_loaded = true;
+        if self.pattern != Pattern::Cross || !self.use_cache || !matches!(self.origin, PlanesOrigin::Cache(_) | PlanesOrigin::Online | PlanesOrigin::Unknown) {
+            return;
+        }
+        let Some(file) = self.planes_file.as_ref().map(|p| pairings::pairings_file(p)) else { return };
+        if let Some(frames) = pairings::load(&file) {
+            let n = pairings::count(&frames);
+            log::info!("laser planes: {} + {} marker-verified pairings loaded from {}", n[0], n[1], file.display());
+            self.markers.verified = frames;
+            self.markers.per_family = n;
+            self.pairings_saved = n[0] + n[1];
+        }
+        self.pairings_file = Some(file);
+        let have = self.markers.per_family;
+        if self.planes.is_some() && have.iter().any(|&n| n < MARKER_FINAL_PAIRINGS) {
+            // A stored set that is not final yet is used at once and refined in marker passes.
+            self.markers.refine = true;
+            self.markers.next_attempt = have.iter().copied().min().unwrap_or(0) + MARKER_REFINE_STEP;
+            log::info!("laser planes: the stored set is refined while scanning over markers ({} + {} of {MARKER_FINAL_PAIRINGS} pairings per family)", have[0], have[1]);
+        }
+    }
+
+    /// Writes the stored pairings (per-scanner cache only).
+    fn save_pairings(&mut self) {
+        let Some(file) = &self.pairings_file else { return };
+        match pairings::save(file, &self.markers.verified) {
+            Ok(()) => self.pairings_saved = self.markers.per_family.iter().sum(),
+            Err(e) => log::warn!("laser planes: pairings not saved to {}: {e}", file.display()),
+        }
+    }
+
+    /// Writes the planes in use and the pairings they came from to the per-scanner cache.
+    fn save_planes_and_pairings(&mut self) {
+        if let Some(set) = self.planes.clone() {
+            self.overwrite_cache = true;
+            self.save_to_cache(&set);
+        }
+        self.save_pairings();
     }
 
     /// Counts a frame with markers while calibrating; at the end of each stall window, whether a
@@ -597,6 +673,9 @@ impl LaserLineDepth {
                 self.start_planes = None;
                 self.origin = PlanesOrigin::Online;
             }
+        }
+        if !self.pairings_loaded {
+            self.load_pairings();
         }
         if self.origin == PlanesOrigin::Unknown {
             self.origin = PlanesOrigin::Online;
@@ -757,11 +836,13 @@ impl LaserLineDepth {
             }
             self.collect_verified(hints, cands, families, width);
             self.try_marker_calibration();
+            if self.planes.is_none() {
+                self.markers.shown = self.markers.shown.max(self.raw_calibration_progress());
+            }
         } else {
             self.check_planes(hints);
             if self.markers.refine && self.planes.is_some() {
                 if let Some((cands, families, width)) = self.markers.last_frame.take() {
-                    self.markers.refine_frames += 1;
                     self.collect_verified(hints, cands, families, width);
                     self.try_marker_calibration();
                 }
@@ -803,18 +884,15 @@ impl LaserLineDepth {
             candidates: keep.iter().map(|&i| taken[i].take().expect("each pairing kept once")).collect(),
             families: keep.iter().map(|&i| families[i]).collect(),
         });
+        if self.markers.per_family.iter().sum::<usize>() >= self.pairings_saved + PAIRINGS_SAVE_EVERY {
+            self.save_pairings();
+        }
     }
 
     fn try_marker_calibration(&mut self) {
         let refining = self.planes.is_some();
-        let need = self.markers.next_attempt.max(if refining { MARKER_REFINE_PAIRINGS } else { MARKER_CALIBRATION_PAIRINGS });
-        let waited_out = refining && self.markers.refine_frames >= MARKER_REFINE_MAX_FRAMES;
-        if self.markers.per_family.iter().any(|&n| n < need) && !waited_out {
-            return;
-        }
-        if waited_out && self.markers.per_family.iter().any(|&n| n < 2 * MARKER_CALIBRATION_PAIRINGS) {
-            // Too few new lines crossed markers to refine: keep the first set.
-            self.finish_refinement();
+        let need = if refining { self.markers.next_attempt } else { self.markers.next_attempt.max(MARKER_CALIBRATION_PAIRINGS) };
+        if self.markers.per_family.iter().any(|&n| n < need) {
             return;
         }
         let params = CalibrationParams { baseline_mm: self.baseline_mm, ..CalibrationParams::default() };
@@ -834,12 +912,14 @@ impl LaserLineDepth {
         // judge the pruning, which is for stored sets).
         let usable = [-1i8, 1].iter().all(|&f| (MIN_PLANES_PER_FAMILY..=MAX_PLANES_PER_FAMILY).contains(&set.family_count(f)));
         if refining {
-            // One refinement: kept if it knows more lines than the first set.
+            // Kept if it knows at least as many lines as the set in use (more pairings fit the
+            // same planes better).
             let current = self.planes.as_ref().map_or(0, |p| p.planes.len());
-            if usable && set.planes.len() > current {
+            if usable && set.planes.len() >= current {
                 self.planes = Some(set);
             }
-            self.finish_refinement();
+            self.save_planes_and_pairings();
+            self.after_marker_calibration();
             return;
         }
         if !usable {
@@ -849,12 +929,7 @@ impl LaserLineDepth {
                 let half = self.markers.verified.len() / 2;
                 self.markers.verified.drain(..half);
                 let before = self.markers.per_family;
-                self.markers.per_family = [0, 0];
-                for f in &self.markers.verified {
-                    for &fam in &f.families {
-                        self.markers.per_family[usize::from(fam > 0)] += 1;
-                    }
-                }
+                self.markers.per_family = pairings::count(&self.markers.verified);
                 // The stall window counts gains: its start drops with the pairings dropped.
                 for f in 0..2 {
                     let dropped = before[f] - self.markers.per_family[f];
@@ -864,21 +939,23 @@ impl LaserLineDepth {
             self.markers.next_attempt = self.markers.per_family.iter().copied().min().unwrap_or(0) + MARKER_CALIBRATION_PAIRINGS / 2;
             return;
         }
-        // Used at once; stored only after the refinement (a pass that ends before it calibrates
-        // again next time rather than keeping a coarse set for good).
+        // Used and stored at once; refined from more pairings in this and later passes.
         self.planes = Some(set);
-        self.markers.refine = true;
-        self.markers.next_attempt = 0;
+        self.save_planes_and_pairings();
+        self.after_marker_calibration();
     }
 
-    /// Ends the one refinement: the planes in use (first or refined set) go to the cache.
-    fn finish_refinement(&mut self) {
-        if let Some(set) = self.planes.clone() {
-            // The cache was missing or rejected, else no marker calibration would have run.
-            self.overwrite_cache = true;
-            self.save_to_cache(&set);
+    /// After a set from markers is in use: refined again after [`MARKER_REFINE_STEP`] more
+    /// pairings per family, or final once each family has [`MARKER_FINAL_PAIRINGS`].
+    fn after_marker_calibration(&mut self) {
+        let have = self.markers.per_family;
+        if have.iter().all(|&n| n >= MARKER_FINAL_PAIRINGS) {
+            log::info!("laser planes: final set ({} planes from {} + {} pairings)", self.planes.as_ref().map_or(0, |p| p.planes.len()), have[0], have[1]);
+            self.markers = MarkerCalibration { seen: true, ..MarkerCalibration::default() };
+        } else {
+            self.markers.refine = true;
+            self.markers.next_attempt = have.iter().copied().min().unwrap_or(0) + MARKER_REFINE_STEP;
         }
-        self.markers = MarkerCalibration { seen: true, ..MarkerCalibration::default() };
     }
 
     /// Counts line/marker crossings of the chosen pairings; too few at the marker depth drops the
@@ -980,17 +1057,84 @@ mod marker_progress_tests {
     /// Progress counts each family up to the attempt's need and is `None` once planes exist or
     /// without markers.
     #[test]
-    fn calibration_progress_counts_both_families_up_to_the_need() {
+    fn calibration_progress_never_goes_back_after_a_refused_attempt() {
         let mut depth = LaserLineDepth::without_cache(Pattern::Cross);
         assert_eq!(depth.marker_calibration_progress(), None, "no markers seen");
-        depth.markers.seen = true;
+        let frame = |d: &mut LaserLineDepth| {
+            d.markers.last_frame = Some((Vec::new(), Vec::new(), 1280.0));
+            d.observe_markers(&[]);
+        };
+        frame(&mut depth);
         assert_eq!(depth.marker_calibration_progress(), Some(0.0));
         depth.markers.per_family = [MARKER_CALIBRATION_PAIRINGS * 3, MARKER_CALIBRATION_PAIRINGS / 2];
-        assert_eq!(depth.marker_calibration_progress(), Some(0.75), "the full family counts only its share");
+        frame(&mut depth);
+        let first = depth.marker_calibration_progress().unwrap();
+        assert!((first - FIRST_ATTEMPT_SHARE * 0.75).abs() < 1e-6, "the full family counts only its share: {first}");
+        // An attempt was refused: more lines are needed, and the shown value does not fall.
+        depth.markers.per_family = [MARKER_CALIBRATION_PAIRINGS, MARKER_CALIBRATION_PAIRINGS];
         depth.markers.next_attempt = MARKER_CALIBRATION_PAIRINGS * 2;
-        assert_eq!(depth.marker_calibration_progress(), Some((MARKER_CALIBRATION_PAIRINGS * 2 + MARKER_CALIBRATION_PAIRINGS / 2) as f32 / (4 * MARKER_CALIBRATION_PAIRINGS) as f32));
+        frame(&mut depth);
+        let after = depth.marker_calibration_progress().unwrap();
+        assert!(after >= first && after > FIRST_ATTEMPT_SHARE && after < 0.99, "{first} -> {after}");
+        depth.markers.per_family = [MARKER_CALIBRATION_PAIRINGS * 2 - 1, MARKER_CALIBRATION_PAIRINGS * 2 - 1];
+        frame(&mut depth);
+        assert!(depth.marker_calibration_progress().unwrap() < 0.99, "never 100 % while calibrating");
         depth.planes = Some(LaserPlaneSet::default());
         assert_eq!(depth.marker_calibration_progress(), None);
+    }
+
+    fn stored(n: [usize; 2]) -> Vec<FrameCandidates> {
+        let line = |z: f32| stereo::Candidate { left: 0, right: 0, points: (0..30).map(|i| glam::Vec3::new(i as f32, 0.0, z)).collect(), pixels: vec![(0.0, 0.0); 30] };
+        let mut frames = Vec::new();
+        for (f, fam) in [(0usize, -1i8), (1, 1)] {
+            for _ in 0..n[f] {
+                frames.push(FrameCandidates { candidates: vec![line(200.0)], families: vec![fam] });
+            }
+        }
+        frames
+    }
+
+    /// A stored set that is not final is used at once and refined in marker passes, from the
+    /// pairings kept beside it; a final one only loaded. Pairings are written back.
+    #[test]
+    fn a_stored_set_is_refined_from_kept_pairings_until_final() {
+        let dir = std::env::temp_dir().join(format!("scancraft-keep-{}", std::process::id()));
+        let planes_file = dir.join("laser_planes_cross_0123.json");
+        let setup = |n: [usize; 2]| {
+            pairings::save(&pairings::pairings_file(&planes_file), &stored(n)).unwrap();
+            let mut d = LaserLineDepth::without_cache(Pattern::Cross);
+            d.use_cache = true;
+            d.planes_file = Some(planes_file.clone());
+            d.planes = Some(LaserPlaneSet::default());
+            d.origin = PlanesOrigin::Cache(planes_file.clone());
+            d.load_pairings();
+            d
+        };
+        let d = setup([300, 250]);
+        assert_eq!(d.markers.per_family, [300, 250]);
+        assert!(d.markers.refine, "not final: refined");
+        assert_eq!(d.markers.next_attempt, 250 + MARKER_REFINE_STEP);
+        let d = setup([MARKER_FINAL_PAIRINGS, MARKER_FINAL_PAIRINGS + 5]);
+        assert!(!d.markers.refine, "final: only loaded");
+        // No pairings file (sets stored before 2026-12-09): refined from nothing.
+        let _ = std::fs::remove_file(pairings::pairings_file(&planes_file));
+        let mut d = LaserLineDepth::without_cache(Pattern::Cross);
+        d.use_cache = true;
+        d.planes_file = Some(planes_file.clone());
+        d.planes = Some(LaserPlaneSet::default());
+        d.origin = PlanesOrigin::Cache(planes_file.clone());
+        d.load_pairings();
+        assert!(d.markers.refine && d.markers.next_attempt == MARKER_REFINE_STEP);
+        // New verified pairings are written back.
+        d.markers.verified = stored([30, 20]);
+        d.markers.per_family = [30, 20];
+        d.save_pairings();
+        assert_eq!(pairings::count(&pairings::load(&pairings::pairings_file(&planes_file)).unwrap()), [30, 20]);
+        // A replay off the cache never reads or writes them.
+        let mut r = LaserLineDepth::without_cache(Pattern::Cross);
+        r.load_pairings();
+        assert!(r.pairings_file.is_none() && r.markers.verified.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A window of marker frames in which a family that still needs lines gains almost none

@@ -36,6 +36,8 @@ fn main() {
     let config: scancraft_driver::ScanConfig = serde_json::from_value(rec["scan_config"].clone()).unwrap();
     let cal = Arc::new(scancraft_driver_revopoint::offline::calibration_from_files(&files).unwrap());
     let planes: Option<scancraft_laser::planes::LaserPlaneSet> = files.iter().find(|(n, _)| n == "laser_planes-0.json").map(|(_, b)| serde_json::from_slice(b).unwrap());
+    // PLANES=<file>: replay with that plane set instead (laser planes are scanner geometry).
+    let planes = std::env::var("PLANES").ok().map(|f| serde_json::from_slice(&std::fs::read(f).unwrap()).unwrap()).or(planes);
     let choice = || match (&planes, online) {
         (Some(p), false) => LaserPlanesChoice::Given(p.clone()),
         _ => LaserPlanesChoice::Online,

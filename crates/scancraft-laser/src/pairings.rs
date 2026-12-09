@@ -1,0 +1,124 @@
+//! Marker-verified line pairings kept between scans, next to the per-scanner plane cache.
+//!
+//! Cross-line planes are calibrated from pairings whose line passed a marker at the marker's
+//! depth. Those pairings do not depend on the planes or the pose, so they stay valid for the
+//! scanner: every marker pass adds to them, and the plane set is calibrated again from all of them
+//! until it is final ([`crate::MARKER_FINAL_PAIRINGS`] per family). Before 2026-12-09 only one
+//! pass's pairings were used, and a set from 181 + 272 pairings (9 + 8 planes, against 23 + 25 from
+//! the scraper scan's 4 300) was stored for good; lines whose plane was missing were paired wrongly
+//! (strays).
+//!
+//! Stored per line: its family and up to [`STORED_POINTS_PER_LINE`] of its points (the plane fit
+//! needs a few points along the line, not every sample); `left` is renumbered per frame.
+
+use crate::planes::FrameCandidates;
+use crate::stereo::Candidate;
+use glam::Vec3;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+/// Points kept per line in the file (evenly spread, both ends included).
+pub const STORED_POINTS_PER_LINE: usize = 24;
+
+#[derive(Serialize, Deserialize)]
+struct Stored {
+    version: u32,
+    frames: Vec<Vec<StoredLine>>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredLine {
+    family: i8,
+    points: Vec<[f32; 3]>,
+}
+
+/// The pairings file beside a plane cache file: `laser_planes_<pattern>_<key>.json` ->
+/// `laser_pairings_<pattern>_<key>.json`.
+pub fn pairings_file(planes_file: &Path) -> PathBuf {
+    let name = planes_file.file_name().map(|n| n.to_string_lossy().replacen("laser_planes_", "laser_pairings_", 1)).unwrap_or_else(|| "laser_pairings.json".into());
+    planes_file.with_file_name(name)
+}
+
+/// Pairings per family (index 0: family -1, 1: family +1).
+pub fn count(frames: &[FrameCandidates]) -> [usize; 2] {
+    let mut n = [0usize; 2];
+    for f in frames {
+        for &fam in &f.families {
+            n[usize::from(fam > 0)] += 1;
+        }
+    }
+    n
+}
+
+fn thin(points: &[Vec3]) -> Vec<[f32; 3]> {
+    if points.len() <= STORED_POINTS_PER_LINE {
+        return points.iter().map(|p| p.to_array()).collect();
+    }
+    let last = points.len() - 1;
+    (0..STORED_POINTS_PER_LINE).map(|k| points[k * last / (STORED_POINTS_PER_LINE - 1)].to_array()).collect()
+}
+
+/// Reads stored pairings; `None` when the file is missing or unreadable.
+pub fn load(path: &Path) -> Option<Vec<FrameCandidates>> {
+    let stored: Stored = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
+    if stored.version != 1 {
+        return None;
+    }
+    Some(
+        stored
+            .frames
+            .into_iter()
+            .map(|lines| FrameCandidates {
+                families: lines.iter().map(|l| l.family).collect(),
+                candidates: lines
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, l)| {
+                        let points: Vec<Vec3> = l.points.into_iter().map(Vec3::from_array).collect();
+                        Candidate { left: i, right: i, pixels: vec![(0.0, 0.0); points.len()], points }
+                    })
+                    .collect(),
+            })
+            .collect(),
+    )
+}
+
+/// Writes the pairings (thinned), through a temporary file so a crash never leaves half a file.
+pub fn save(path: &Path, frames: &[FrameCandidates]) -> std::io::Result<()> {
+    let stored = Stored {
+        version: 1,
+        frames: frames.iter().map(|f| f.candidates.iter().zip(&f.families).map(|(c, &family)| StoredLine { family, points: thin(&c.points) }).collect()).collect(),
+    };
+    let json = serde_json::to_string(&stored).map_err(std::io::Error::other)?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, json)?;
+    std::fs::rename(&tmp, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pairings_round_trip_thinned_beside_the_plane_file() {
+        let dir = std::env::temp_dir().join(format!("scancraft-pairings-{}", std::process::id()));
+        let planes = dir.join("laser_planes_cross_00ff.json");
+        let path = pairings_file(&planes);
+        assert_eq!(path.file_name().unwrap(), "laser_pairings_cross_00ff.json");
+        let line = |n: usize, z: f32| Candidate { left: 7, right: 3, points: (0..n).map(|i| Vec3::new(i as f32, 0.0, z)).collect(), pixels: vec![(1.0, 2.0); n] };
+        let frames = vec![FrameCandidates { candidates: vec![line(100, 200.0), line(5, 210.0)], families: vec![1, -1] }, FrameCandidates { candidates: vec![line(30, 220.0)], families: vec![1] }];
+        save(&path, &frames).unwrap();
+        let back = load(&path).unwrap();
+        assert_eq!(count(&back), [1, 2]);
+        assert_eq!(back[0].candidates[0].points.len(), STORED_POINTS_PER_LINE);
+        assert_eq!(back[0].candidates[0].points[0], Vec3::new(0.0, 0.0, 200.0));
+        assert_eq!(*back[0].candidates[0].points.last().unwrap(), Vec3::new(99.0, 0.0, 200.0), "both ends kept");
+        assert_eq!(back[0].candidates[1].points.len(), 5);
+        assert_ne!(back[0].candidates[0].left, back[0].candidates[1].left, "lines of a frame stay apart");
+        assert!(load(&dir.join("missing.json")).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
