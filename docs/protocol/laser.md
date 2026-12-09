@@ -163,8 +163,8 @@ cross-line directions of the log's `calibrateSegmentLaserPlaneCheckByIndex laser
 The third record is the **single line** (direction 2): left initial plane, left fitted plane, four
 anchors, right initial plane, right fitted plane, four anchors. Each plane is
 `X = c0*Y^2 + c1*Y*Z + c2*Z^2 + c3*Y + c4*Z + c5`, mm in the rectified blue left optical frame
-[C: the file's single-line left plane equals the app's independent D2 plane to 0.04 mm and
-0.02 % slope; intersecting the `chkD2` left line with it and projecting into the right image put
+[C: the file's single-line left plane is within 0.3 mm in offset and 0.7 % in slope of the
+app's independent D2 plane; intersecting the `chkD2` left line with it and projecting into the right image put
 85 % of samples on the right laser line, at the observed column].
 
 **Duplicated blocks.** Every section has 30 blocks, but blocks 15–29 repeat blocks 0–14's first
@@ -182,7 +182,7 @@ line pixels (chance); the raw coefficients read directly as metric planes
 `X = c0*Y^2 + … + c5` miss the projector by hundreds of mm and give chance-level right-image
 agreement; the same coefficients as a polynomial in `(u, disparity)` or `(u, depth)` also fail. A
 global affine fit of the line positions does not reproduce the lines' slopes (the bands' slopes
-vary 1.1–1.6 while the image lines are parallel to ±5 %), which is what led to the UV-to-UV
+vary 1.1–1.6 while the detected lines' slopes vary only ±10 %), which is what led to the UV-to-UV
 reading.
 
 **Validation against the calibration images.** Steger centres + chains in the rectified images,

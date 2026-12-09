@@ -136,7 +136,7 @@ scanner from a real scan; 23 + 25 planes):
 - family signs agree: direction 0 → family −1, direction 1 → family +1 (the app's
   rectified-slope convention).
 
-The single-line record's left plane agrees with the app's D2 plane to 0.04 mm and 0.02 % slope.
+The single-line record's left plane agrees with the app's independent D2 plane (normal (-1, 0.021, 0.001), offset -59.07 mm) to 0.26 mm in offset and 0.7 % in the Y slope.
 
 ## 6. Code and tool
 
