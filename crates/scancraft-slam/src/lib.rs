@@ -59,6 +59,8 @@ pub struct TrackingStatus {
     /// The depth source is still calibrating (laser lines: the light planes, from markers in a
     /// marker pass); set by the pipeline, frames give no points meanwhile.
     pub laser_calibrating: bool,
+    /// Calibrating, and the laser lines are too faint for it to finish (set by the pipeline).
+    pub laser_faint: bool,
 }
 
 /// A pose for the next frame from another source (marker or colour tracking).
@@ -1265,6 +1267,7 @@ impl Tracker {
             relocalized,
             pose_without_points: false,
             laser_calibrating: false,
+            laser_faint: false,
         }
     }
 

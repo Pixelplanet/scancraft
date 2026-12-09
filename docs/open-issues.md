@@ -1062,6 +1062,23 @@ steps `4fa5cfa`.
   marker-verified pairings and reject collapsed sets: median 0.21 mm from Revo on the replayed
   scraper scan. [Report](reports/2026-12-08-laser-planes-usb.md). Open: the live check, Cross
   Lines + Color (no markers) on the old calibration, the Wi-Fi geometry share.
+- **Live check of that fix (user, 2026-12-09), Cross Lines + Marker over a dark table:**
+  - *Never left "Calibrating the laser lines".* The lines were too faint on the dark table with
+    the General preset (median 5 line pairings per frame; the scraper scan with the same settings:
+    749); only 3 marker sightings in 1 700 frames had a line near them, and the calibration needs
+    80 per family. Over USB the laser exposure stays at the preset's start value (the automatic
+    exposure hangs the scanner). Now the pill says "Laser lines too faint to calibrate · use the
+    Dark preset or a lighter surface" (`LaserLineDepth::lines_too_faint`, `TrackingStatus::laser_faint`).
+    Open: whether the Dark preset is enough there, and a laser exposure the user can set for a USB
+    scan.
+  - *Floating markers:* wrong left/right pairings joined the marker map on their first sighting
+    (121 of 207 map markers more than 3 mm off the table, up to 109 mm; the 61 markers seen 30 times
+    or more were all within 2 mm, so no drift). A new marker now joins after 5 sightings at the
+    same place, each after the scanner moved (`MarkerTrackerConfig::new_marker_sightings`): 7 of 69 off on the replay.
+  - *USB command channel hung* at the first start ("HID write not taken within 5 s") and later
+    "device not connected"; Disconnect and Connect in the app brought it back. **User request:**
+    a lost or hung USB connection must recover by itself (reconnect without manual steps).
+    Not started.
 
 ### 4.4 AI agent tool catalogue (MCP) (2026-12-02) — design, not built
 

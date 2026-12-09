@@ -960,6 +960,7 @@ mod tests {
             relocalized: false,
             pose_without_points: false,
             laser_calibrating: false,
+            laser_faint: false,
         }
     }
 

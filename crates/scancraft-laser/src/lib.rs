@@ -263,6 +263,44 @@ pub fn should_save(set: &LaserPlaneSet, frames: &[FrameCandidates], params: &Las
     }
 }
 
+/// Frames over which [`LaserLineDepth::lines_too_faint`] judges the line pairings.
+pub const FAINT_WINDOW_FRAMES: usize = 60;
+/// Median line pairings per frame below which the lines count as too faint to calibrate.
+pub const FAINT_PAIRINGS: usize = 40;
+
+/// Line pairings per frame of the newest calibration frames ([`LaserLineDepth::lines_too_faint`]).
+#[derive(Debug, Clone, Default)]
+struct FaintLines {
+    recent: std::collections::VecDeque<usize>,
+    warned: bool,
+}
+
+impl FaintLines {
+    fn observe(&mut self, pairings: usize) {
+        if self.recent.len() == FAINT_WINDOW_FRAMES {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(pairings);
+        if !self.warned && self.too_faint() {
+            self.warned = true;
+            log::warn!(
+                "laser planes: the laser lines are too faint to calibrate (median {} line pairings per frame over {FAINT_WINDOW_FRAMES} frames, at least {FAINT_PAIRINGS} needed); a dark surface needs the Dark preset",
+                self.median()
+            );
+        }
+    }
+
+    fn median(&self) -> usize {
+        let mut v: Vec<usize> = self.recent.iter().copied().collect();
+        v.sort_unstable();
+        v.get(v.len() / 2).copied().unwrap_or(0)
+    }
+
+    fn too_faint(&self) -> bool {
+        self.recent.len() == FAINT_WINDOW_FRAMES && self.median() < FAINT_PAIRINGS
+    }
+}
+
 /// Turns IR pairs with laser lines into sparse point clouds.
 pub struct LaserLineDepth {
     pub params: LaserParams,
@@ -302,6 +340,8 @@ pub struct LaserLineDepth {
     baseline_mm: f32,
     /// [`PLANES_ENV`] named a file that existed at the start: the user's file is never rewritten.
     keep_env_file: bool,
+    /// Line pairings of the newest frames while calibrating ([`Self::lines_too_faint`]).
+    faint: FaintLines,
 }
 
 impl Default for LaserLineDepth {
@@ -324,17 +364,17 @@ impl LaserLineDepth {
             _ => PlanesOrigin::Unknown,
         };
         let keep_env_file = planes_file.as_ref().is_some_and(|p| p.exists());
-        Self { params: LaserParams::default(), calibration: CalibrationParams::default(), validate_stored_planes: false, validation: Vec::new(), validation_attempts: 0, pattern, start_planes: planes.clone(), planes, pending: Vec::new(), planes_file, use_cache: true, origin, single_checked: false, overwrite_cache: false, cross_checked: false, markers: MarkerCalibration::default(), baseline_mm: 0.0, keep_env_file }
+        Self { params: LaserParams::default(), calibration: CalibrationParams::default(), validate_stored_planes: false, validation: Vec::new(), validation_attempts: 0, pattern, start_planes: planes.clone(), planes, pending: Vec::new(), planes_file, use_cache: true, origin, single_checked: false, overwrite_cache: false, cross_checked: false, markers: MarkerCalibration::default(), baseline_mm: 0.0, keep_env_file, faint: FaintLines::default() }
     }
 
     pub fn with_planes(pattern: Pattern, planes: LaserPlaneSet) -> Self {
-        Self { params: LaserParams::default(), calibration: CalibrationParams::default(), validate_stored_planes: false, validation: Vec::new(), validation_attempts: 0, pattern, start_planes: Some(planes.clone()), planes: Some(planes), pending: Vec::new(), planes_file: None, use_cache: false, origin: PlanesOrigin::Given, single_checked: false, overwrite_cache: false, cross_checked: false, markers: MarkerCalibration::default(), baseline_mm: 0.0, keep_env_file: false }
+        Self { params: LaserParams::default(), calibration: CalibrationParams::default(), validate_stored_planes: false, validation: Vec::new(), validation_attempts: 0, pattern, start_planes: Some(planes.clone()), planes: Some(planes), pending: Vec::new(), planes_file: None, use_cache: false, origin: PlanesOrigin::Given, single_checked: false, overwrite_cache: false, cross_checked: false, markers: MarkerCalibration::default(), baseline_mm: 0.0, keep_env_file: false, faint: FaintLines::default() }
     }
 
     /// Calibrates the planes online from the first frames and never reads or writes the
     /// per-scanner cache or [`PLANES_ENV`]: a replay of a session that calibrated online.
     pub fn without_cache(pattern: Pattern) -> Self {
-        Self { params: LaserParams::default(), calibration: CalibrationParams::default(), validate_stored_planes: false, validation: Vec::new(), validation_attempts: 0, pattern, planes: None, pending: Vec::new(), planes_file: None, use_cache: false, origin: PlanesOrigin::Unknown, start_planes: None, single_checked: false, overwrite_cache: false, cross_checked: false, markers: MarkerCalibration::default(), baseline_mm: 0.0, keep_env_file: false }
+        Self { params: LaserParams::default(), calibration: CalibrationParams::default(), validate_stored_planes: false, validation: Vec::new(), validation_attempts: 0, pattern, planes: None, pending: Vec::new(), planes_file: None, use_cache: false, origin: PlanesOrigin::Unknown, start_planes: None, single_checked: false, overwrite_cache: false, cross_checked: false, markers: MarkerCalibration::default(), baseline_mm: 0.0, keep_env_file: false, faint: FaintLines::default() }
     }
 
     /// Where the planes this started with came from.
@@ -359,6 +399,16 @@ impl LaserLineDepth {
     /// marker pass) is done.
     pub fn calibrating(&self) -> bool {
         self.planes.is_none()
+    }
+
+    /// Still calibrating, and the lines are too faint for it: over the last
+    /// [`FAINT_WINDOW_FRAMES`] frames the median line pairings per frame stayed below
+    /// [`FAINT_PAIRINGS`]. A calibration then never finishes (2026-12-09: Cross Lines with the
+    /// General preset over a dark table, median 5 pairings per frame and 3 marker sightings with a
+    /// line near them in 1 700 frames; the same settings on a sprayed part gave 749).
+    /// Cross lines only.
+    pub fn lines_too_faint(&self) -> bool {
+        self.planes.is_none() && self.pattern == Pattern::Cross && self.faint.too_faint()
     }
 
     /// Lines in both images, linked and rectified, plus all geometrically possible pairings.
@@ -506,6 +556,10 @@ impl LaserLineDepth {
         }
         let FrameLines { left: lc, candidates: cands, mut stats, geometry, .. } = self.candidates(frame)?;
         self.baseline_mm = geometry.baseline_mm;
+        // Cross lines only: one single line gives a few pairings per frame however bright it is.
+        if self.planes.is_none() && self.pattern == Pattern::Cross {
+            self.faint.observe(cands.len());
+        }
         let families: Vec<i8> = cands.iter().map(|c| if lc[c.left].slope > 0.0 { 1 } else { -1 }).collect();
 
         if self.pattern == Pattern::Cross && self.markers.seen && (self.planes.is_none() || self.markers.refine) {
@@ -827,5 +881,38 @@ impl LaserLineDepth {
             Err(e) => log::warn!("laser planes not saved: {e}"),
         }
         self.overwrite_cache = false;
+    }
+}
+
+#[cfg(test)]
+mod faint_tests {
+    use super::*;
+
+    /// Faint only after a full window with a low median; frames with many pairings end it.
+    #[test]
+    fn lines_count_as_too_faint_only_over_a_full_window_with_few_pairings() {
+        let mut f = FaintLines::default();
+        for _ in 0..FAINT_WINDOW_FRAMES - 1 {
+            f.observe(5);
+        }
+        assert!(!f.too_faint(), "not judged before the window is full");
+        f.observe(5);
+        assert!(f.too_faint());
+        for _ in 0..FAINT_WINDOW_FRAMES / 2 + 1 {
+            f.observe(700);
+        }
+        assert!(!f.too_faint(), "bright frames in the majority end it");
+        let mut depth = LaserLineDepth::without_cache(Pattern::Cross);
+        depth.faint = f.clone();
+        assert!(!depth.lines_too_faint());
+        for _ in 0..FAINT_WINDOW_FRAMES {
+            depth.faint.observe(0);
+        }
+        assert!(depth.lines_too_faint());
+        depth.planes = Some(LaserPlaneSet::default());
+        assert!(!depth.lines_too_faint(), "calibrated: nothing to wait for");
+        let mut single = LaserLineDepth::without_cache(Pattern::Single);
+        single.faint = depth.faint.clone();
+        assert!(!single.lines_too_faint(), "a single line always gives few pairings");
     }
 }

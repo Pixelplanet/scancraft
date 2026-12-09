@@ -1351,6 +1351,10 @@ fn pose_led(config: &scancraft_driver::ScanConfig) -> bool {
     matches!(config.light, scancraft_driver::LightSource::CrossLines | scancraft_driver::LightSource::SingleLine)
 }
 
+/// Status while the laser planes cannot calibrate because the lines are too faint
+/// (`TrackingStatus::laser_faint`).
+pub(crate) const FAINT_LINES: &str = "Laser lines too faint to calibrate · use the Dark preset or a lighter surface";
+
 /// What a pose-led mode waits for before its first pose (`None` for other modes, which start
 /// on the first frame with geometry). `pose_without_points`: the pose source placed the frame but
 /// the laser lines gave too few points to start the model (planes still calibrating, the line on
@@ -1383,6 +1387,10 @@ pub(crate) fn tracking_pill(status: Option<&scancraft_slam::TrackingStatus>, con
     let markers = matches!(config.tracking, TrackingMode::Marker | TrackingMode::GlobalMarker);
     let status = status?;
     match status.state {
+        // Too faint to calibrate: waiting and sweeping does not help, a brighter preset does.
+        TrackingState::Idle | TrackingState::Tracking | TrackingState::Slow if pose_led(config) && status.laser_calibrating && status.laser_faint => {
+            Some((Tone::Error, FAINT_LINES))
+        }
         // The light planes are calibrated from lines crossing markers (once per scanner).
         TrackingState::Idle | TrackingState::Tracking | TrackingState::Slow if pose_led(config) && status.laser_calibrating && markers && config.light == scancraft_driver::LightSource::CrossLines => {
             Some((Tone::Warning, "Calibrating the laser lines · sweep slowly over the markers"))
@@ -1422,6 +1430,7 @@ mod tests {
             relocalized: false,
             pose_without_points: false,
             laser_calibrating: false,
+            laser_faint: false,
         };
         let pill = |state, config: &ScanConfig| tracking_pill(Some(&st(state)), config);
         let cross_marker = mode(LightSource::CrossLines, TrackingMode::Marker);
@@ -1458,6 +1467,7 @@ mod tests {
             relocalized: false,
             pose_without_points: true,
             laser_calibrating: false,
+            laser_faint: false,
         };
         for tracking in [TrackingMode::Marker, TrackingMode::GlobalMarker, TrackingMode::Color] {
             let config = ScanConfig { light: LightSource::CrossLines, tracking, ..ScanConfig::default() };
@@ -1483,6 +1493,7 @@ mod tests {
             relocalized: false,
             pose_without_points: true,
             laser_calibrating: true,
+            laser_faint: false,
         };
         let marker = ScanConfig { light: LightSource::CrossLines, tracking: TrackingMode::Marker, ..ScanConfig::default() };
         let color = ScanConfig { light: LightSource::CrossLines, tracking: TrackingMode::Color, ..ScanConfig::default() };
@@ -1493,6 +1504,11 @@ mod tests {
         }
         assert_eq!(tracking_pill(Some(&status(TrackingState::Lost)), &marker), Some((Tone::Error, "Tracking lost · aim back at the markers")));
         assert_eq!(waiting_for(&marker, true, true), Some("Calibrating the laser lines"));
+        // Lines too faint to calibrate: says so instead of asking to keep sweeping.
+        for state in [TrackingState::Idle, TrackingState::Tracking] {
+            let faint = TrackingStatus { laser_faint: true, ..status(state) };
+            assert_eq!(tracking_pill(Some(&faint), &marker), Some((Tone::Error, FAINT_LINES)));
+        }
         // Single Line calibrates its one plane without markers: no request to sweep over them.
         let single = ScanConfig { light: LightSource::SingleLine, tracking: TrackingMode::Marker, ..ScanConfig::default() };
         assert_eq!(tracking_pill(Some(&status(TrackingState::Idle)), &single), Some((Tone::Warning, "Calibrating the laser lines")));

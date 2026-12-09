@@ -55,6 +55,20 @@ pub struct MarkerTrackerConfig {
     pub reloc_verify_frames: u32,
     /// New markers closer than this to an existing one are treated as the same marker, mm.
     pub merge_mm: f32,
+    /// A marker not yet in the map joins it only after it was seen at the same place (within
+    /// `merge_mm`) in this many frames that grow the map, with no more than
+    /// `new_marker_gap_frames` frames between two sightings. A wrong left/right pairing lands
+    /// somewhere else in every frame; added on its first sighting it stayed in the map as a
+    /// floating marker (2026-12-09, Cross Lines over a flat table: of 207 map markers the 61
+    /// seen 30 times or more were all within 2 mm of the table, the 121 more than 3 mm off,
+    /// up to 109 mm, were nearly all seen once or twice; replayed with 3 sightings 17 of 79
+    /// markers were off, with 5 sightings 6 of 68, and with 5 sightings that each moved
+    /// `NEWCOMER_MIN_SHIFT_MM` in the sensor frame 7 of 69; the same frames fixed). 1 adds on the first
+    /// sighting.
+    #[serde(default = "default_new_marker_sightings")]
+    pub new_marker_sightings: u32,
+    #[serde(default = "default_new_marker_gap_frames")]
+    pub new_marker_gap_frames: u64,
     /// Also grow the map from `Prior` frames whose residual is below this, mm. With only three
     /// shared markers the pose is still exact enough to place new ones, and without it a pass
     /// that moves on to new markers loses the map (seen on a 90 deg orbit around a turntable).
@@ -153,6 +167,17 @@ fn default_reloc_verify_frames() -> u32 {
     10
 }
 
+fn default_new_marker_sightings() -> u32 {
+    NEW_MARKER_SIGHTINGS
+}
+
+fn default_new_marker_gap_frames() -> u64 {
+    10
+}
+
+/// Default of [`MarkerTrackerConfig::new_marker_sightings`].
+pub const NEW_MARKER_SIGHTINGS: u32 = 5;
+
 impl MarkerTrackerConfig {
     /// Single Line + Marker: the IR fill LED must stay at 38 (the line goes dark above), so the
     /// markers are dim, and the right camera sees oblique ones at about half the left brightness
@@ -189,6 +214,8 @@ impl Default for MarkerTrackerConfig {
             reloc_confirm_frames: default_reloc_confirm_frames(),
             reloc_verify_frames: default_reloc_verify_frames(),
             merge_mm: 5.0,
+            new_marker_sightings: default_new_marker_sightings(),
+            new_marker_gap_frames: default_new_marker_gap_frames(),
             grow_max_rms_mm: 0.3,
             record_observations: false,
             raw_line_suppress_px: default_raw_line_suppress_px(),
@@ -314,6 +341,8 @@ pub struct MarkerTracker {
     /// turns to mapped markers), a strong pose comes, or `reloc_verify_frames` fixed frames
     /// followed (a scanner moving on into unmapped markers must be able to add them).
     unverified: Option<(Vec<u32>, u32)>,
+    /// Markers seen but not yet in the map (`MarkerTrackerConfig::new_marker_sightings`).
+    newcomers: Vec<Newcomer>,
     observations: SharedObservations,
     last_markers: Vec<Marker3D>,
     last_ir_fingerprint: Option<u64>,
@@ -322,6 +351,27 @@ pub struct MarkerTracker {
     /// For each marker of `last_markers`, its dot in `state.dots`.
     marker_dots: Vec<Option<usize>>,
 }
+
+/// A marker seen in frames that grow the map but not yet added to it: mean world position and
+/// diameter of its sightings, how many, and the `frames_seen` of the last one.
+#[derive(Debug, Clone)]
+struct Newcomer {
+    position: Vec3,
+    diameter_mm: f32,
+    sightings: u32,
+    last_frame: u64,
+    /// Position in the sensor frame at the last counted sighting.
+    last_sensor: Vec3,
+    /// Frame index and sensor-frame position of every counted sighting, for the observations
+    /// recorded for Global Marker refinement once the marker joins the map.
+    seen_in: Vec<(u64, Vec3)>,
+}
+
+/// A newcomer's sighting counts only when it is at least this far, in the sensor frame, from
+/// the last counted one: a wrong left/right pairing repeats at the same place while the scanner
+/// is held still, and would otherwise join the map after half a second; once the scanner moves
+/// it lands somewhere else in the world.
+const NEWCOMER_MIN_SHIFT_MM: f32 = 1.0;
 
 fn ir_fingerprint(ir: &scancraft_core::IrImages) -> u64 {
     let mut h = 0xcbf29ce484222325u64;
@@ -359,6 +409,7 @@ impl MarkerTracker {
             candidate: None,
             off_track_frames: 0,
             unverified: None,
+            newcomers: Vec::new(),
             observations: Arc::new(Mutex::new(Vec::new())),
             last_markers: Vec::new(),
             last_ir_fingerprint: None,
@@ -721,11 +772,70 @@ impl MarkerTracker {
                 }
             }
             if self.mode == MapMode::Build {
+                let frame_no = self.frames_seen;
+                let gap = self.config.new_marker_gap_frames.max(1);
+                self.newcomers.retain(|n| frame_no - n.last_frame <= gap);
+                let need = self.config.new_marker_sightings.max(1);
                 for (s, mk) in markers.iter().enumerate().filter(|(s, _)| !matched[*s]) {
                     let w = m.transform.transform_point3(mk.position);
-                    if map.markers.iter().all(|e| e.pos().distance(w) > self.config.merge_mm) {
-                        let id = map.add(w, mk.diameter_mm);
+                    if map.markers.iter().any(|e| e.pos().distance(w) <= self.config.merge_mm) {
+                        continue;
+                    }
+                    // The nearest newcomer within merge_mm not seen yet in this frame.
+                    let near = self
+                        .newcomers
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, n)| n.last_frame != frame_no && n.position.distance(w) <= self.config.merge_mm)
+                        .min_by(|a, b| a.1.position.distance(w).total_cmp(&b.1.position.distance(w)))
+                        .map(|(i, _)| i);
+                    let i = match near {
+                        Some(i) => {
+                            let n = &mut self.newcomers[i];
+                            n.last_frame = frame_no;
+                            if n.last_sensor.distance(mk.position) < NEWCOMER_MIN_SHIFT_MM {
+                                // Seen again from (nearly) the same place: kept alive, not counted.
+                                continue;
+                            }
+                            let k = n.sightings as f32;
+                            n.position = (n.position * k + w) / (k + 1.0);
+                            n.diameter_mm = (n.diameter_mm * k + mk.diameter_mm) / (k + 1.0);
+                            n.sightings += 1;
+                            n.last_sensor = mk.position;
+                            n.seen_in.push((frame.frame_index, mk.position));
+                            i
+                        }
+                        None => {
+                            self.newcomers.push(Newcomer {
+                                position: w,
+                                diameter_mm: mk.diameter_mm,
+                                sightings: 1,
+                                last_frame: frame_no,
+                                last_sensor: mk.position,
+                                seen_in: vec![(frame.frame_index, mk.position)],
+                            });
+                            self.newcomers.len() - 1
+                        }
+                    };
+                    if self.newcomers[i].sightings >= need {
+                        let n = self.newcomers.swap_remove(i);
+                        let id = map.add(n.position, n.diameter_mm);
+                        // It was seen that often: the count weights later observations, and the
+                        // refinement prunes markers with few.
+                        if let Some(last) = map.markers.last_mut() {
+                            last.observations = n.sightings;
+                        }
                         obs.push((id, markers[s].position));
+                        if self.config.record_observations {
+                            // The earlier sightings' frames were recorded already; add the marker
+                            // to them (the current frame is recorded below).
+                            let mut recorded = self.observations.lock().unwrap();
+                            for &(fi, p) in n.seen_in.iter().filter(|(fi, _)| *fi != frame.frame_index) {
+                                if let Some(o) = recorded.iter_mut().rev().find(|o| o.frame_index == fi) {
+                                    o.markers.push((id, p));
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1141,7 +1251,8 @@ pub(crate) mod tests {
         // Build mode: ten markers mapped, then twelve frames without markers, and the scanner
         // comes back about 70 mm from the own prediction, moving at 10 mm per frame, seeing six
         // of the mapped markers and two new ones. Fixed by confirmation, but the new ones are not added until a frame
-        // also matches a mapped marker outside the six (then they are).
+        // also matches a mapped marker outside the six (then they are, once seen in
+        // `new_marker_sightings` such frames).
         let world = constellation(8, 20);
         let cfg = MarkerTrackerConfig { right_cx_offset: Some(OFFSET), reloc_min_inliers: 100, ..Default::default() };
         let mut tracker = MarkerTracker::new(cfg);
@@ -1149,7 +1260,8 @@ pub(crate) mod tests {
         let at = |i: usize| if i < 3 { Vec3::new(-6.0 + 3.0 * i as f32, 0.0, 0.0) } else { Vec3::new(-50.0, 0.0, -30.0 + 10.0 * (i as f32 - 15.0)) };
         let mut sizes = Vec::new();
         let mut kinds = Vec::new();
-        for i in 0..23usize {
+        let frames = 21 + NEW_MARKER_SIGHTINGS as usize + 1;
+        for i in 0..frames {
             let markers: Vec<Vec3> = if i < 3 {
                 world[..10].to_vec()
             } else if i < 15 {
@@ -1169,7 +1281,92 @@ pub(crate) mod tests {
         let mapped = sizes[2];
         assert!(kinds[17..].iter().all(|k| *k == Some(HintKind::Fixed)), "{kinds:?}");
         assert!(sizes[15..21].iter().all(|s| *s == mapped), "no growth while unverified: {sizes:?}");
-        assert!(sizes[22] > mapped, "growth once a mapped marker outside the set matched: {sizes:?}");
+        let first = 21 + NEW_MARKER_SIGHTINGS as usize - 1;
+        assert!(sizes[first - 1] == mapped && sizes[first] > mapped, "growth once a mapped marker outside the set matched, after the sightings: {sizes:?}");
+    }
+
+    /// A false marker (a wrong left/right pairing) lands somewhere else in every frame and never
+    /// joins the map; a real new marker joins once seen `new_marker_sightings` times, and one
+    /// seen with too long a gap between sightings starts counting again.
+    #[test]
+    fn a_new_marker_joins_the_map_only_after_repeated_sightings() {
+        let world = constellation(8, 20);
+        // In view, clear of the ten mapped markers.
+        let real = [Vec3::new(0.0, 300.0, 0.0), Vec3::new(30.0, 320.0, -20.0), Vec3::new(-30.0, 280.0, 20.0)]
+            .into_iter()
+            .find(|p| world[..10].iter().all(|q| q.distance(*p) > 15.0))
+            .expect("a free place");
+        let cfg = MarkerTrackerConfig { right_cx_offset: Some(OFFSET), ..Default::default() };
+        let mut tracker = MarkerTracker::new(cfg.clone());
+        let mut slam = Transform::default();
+        let mut sizes = Vec::new();
+        for i in 0..12usize {
+            // Frames 0-1 map the markers in view; from frame 2 a new real marker is in view, and
+            // a false one at a new place each frame.
+            let mut markers = world[..10].to_vec();
+            if i >= 2 {
+                markers.push(real);
+                markers.push(Vec3::new(-40.0 + 8.0 * i as f32, 330.0 - 4.0 * i as f32, 30.0 - 5.0 * i as f32));
+            }
+            let at = Vec3::new(1.5 * i as f32, 0.0, 0.0);
+            let hint = tracker.estimate(&render(&markers, &pose(0.0, 0.0, 0.0, at), i as u64), &slam);
+            if let Some(h) = hint.filter(|h| h.kind == HintKind::Fixed) {
+                slam = h.pose;
+            }
+            sizes.push(tracker.report().map_size);
+        }
+        let mapped = sizes[1];
+        let joined = 2 + cfg.new_marker_sightings as usize - 1;
+        assert!(sizes[..joined].iter().all(|s| *s == mapped), "{sizes:?}");
+        // Not every frame grows the map (the first frames with the new markers are matched as
+        // priors), so the real one joins at the earliest after `joined` frames.
+        assert!(sizes.iter().all(|s| *s <= mapped + 1) && sizes[11] == mapped + 1, "the real marker joins, the false ones never: {sizes:?}");
+        let map = tracker.map();
+        let map = map.lock().unwrap();
+        assert!(map.markers.iter().any(|m| m.pos().distance(real) < 1.0), "the joined marker is the real one");
+
+        // Seen every other frame with a gap allowed of one frame: it never joins.
+        let mut tracker = MarkerTracker::new(MarkerTrackerConfig { new_marker_gap_frames: 1, ..cfg.clone() });
+        let mut slam = Transform::default();
+        for i in 0..12usize {
+            let mut markers = world[..10].to_vec();
+            if i >= 2 && i % 3 == 0 {
+                markers.push(real);
+            }
+            let hint = tracker.estimate(&render(&markers, &pose(0.0, 0.0, 0.0, Vec3::new(1.5 * i as f32, 0.0, 0.0)), i as u64), &slam);
+            if let Some(h) = hint.filter(|h| h.kind == HintKind::Fixed) {
+                slam = h.pose;
+            }
+        }
+        assert_eq!(tracker.report().map_size, mapped, "sightings further apart than the gap do not add up");
+
+        // A scanner held still: the same marker at the same place in every frame (as a wrong
+        // pairing that repeats) never joins; once the scanner moves, the real one does, with all
+        // its counted sightings in the count and in the observations for the refinement.
+        let mut tracker = MarkerTracker::new(MarkerTrackerConfig { record_observations: true, ..cfg.clone() });
+        let mut slam = Transform::default();
+        let mut sizes = Vec::new();
+        for i in 0..24usize {
+            let mut markers = world[..10].to_vec();
+            if i >= 2 {
+                markers.push(real);
+            }
+            let at = if i < 14 { Vec3::ZERO } else { Vec3::new(1.5 * (i - 13) as f32, 0.0, 0.0) };
+            let hint = tracker.estimate(&render(&markers, &pose(0.0, 0.0, 0.0, at), i as u64), &slam);
+            if let Some(h) = hint.filter(|h| h.kind == HintKind::Fixed) {
+                slam = h.pose;
+            }
+            sizes.push(tracker.report().map_size);
+        }
+        assert!(sizes[..14].iter().all(|s| *s == mapped), "no join while the scanner is still: {sizes:?}");
+        assert_eq!(sizes[23], mapped + 1, "joins once the scanner moves: {sizes:?}");
+        let map = tracker.map();
+        let map = map.lock().unwrap();
+        let joined = map.markers.iter().find(|m| m.pos().distance(real) < 1.0).expect("the real marker joined");
+        assert!(joined.observations >= cfg.new_marker_sightings, "count {} carries the sightings", joined.observations);
+        let obs = tracker.observations();
+        let frames_with_it = obs.lock().unwrap().iter().filter(|o| o.markers.iter().any(|(id, _)| *id == joined.id)).count();
+        assert!(frames_with_it as u32 >= cfg.new_marker_sightings, "the earlier sightings are in the observations: {frames_with_it}");
     }
 
     #[test]
