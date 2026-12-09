@@ -831,3 +831,12 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   map" without Align; the pass keeps `pass-<id>/marker_map.json`. `refine_map` leaves out
   observations millimetres off (map 0.57 → 0.06 mm RMS against the simulator's stickers). App
   test: two passes 0.34° / 1.13 mm and 0.21° / 0.91 mm worst against the simulator truth.
+- 2026-12-09 — **Integration into `dev`:** the laser-plane fix (Cross Lines + Marker calibrates its
+  planes from marker-verified pairings, `docs/reports/2026-12-08-laser-planes-usb.md`),
+  `agent/night-1207` with the four 2026-12-08 review-fix jobs (live AI mask with split fusion, AI
+  engine, lock/tabs, laser reference-plane check off by default) and `agent/global-markers`
+  (record a marker map, track later passes against it, Revo import). Conflicts kept both sides;
+  a review of the resolutions found three interaction bugs, fixed: a marker map capture ignores the
+  live AI mask (test), a marker check that drops stored planes marks them online, and
+  `laser_cross_classify CALIBRATE_TO` calibrates like the app. Workspace tests pass (app 491); the
+  scraper replay is unchanged (median 0.21 mm from Revo's cloud). Live scanner checks still open.

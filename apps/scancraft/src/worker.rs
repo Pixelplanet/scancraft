@@ -321,6 +321,9 @@ pub async fn scan_worker_in(
     // The scan mode decides how frames become geometry and poses (docs/architecture/scan-sessions.md).
     // A marker map capture (Global Marker step 1) only follows the markers: no surface.
     let map_capture = markers.step == scancraft_pipeline::GlobalMarkerStep::CaptureMap && scan_config.tracking == scancraft_driver::TrackingMode::GlobalMarker;
+    // A marker map capture fuses no surface: the live AI mask has nothing to cut and must not hold
+    // frames or send them to surface tracking.
+    let ai_enabled = || live_ai.is_enabled() && !map_capture;
     let options = scancraft_pipeline::PipelineOptions { global_markers: markers.step, ..Default::default() };
     let mut pipeline = match scancraft_pipeline::pipeline_with(&scan_config, config.min_mm, config.max_mm, &options) {
         Ok(p) => p,
@@ -402,14 +405,14 @@ pub async fn scan_worker_in(
         let mut rel_pose: Option<glam::Mat4> = None;
         // Scene basis: the depth cut to the object, fused while the tracker registers the whole frame.
         let mut fuse_depth: Option<DepthMap> = None;
-        let raw_depth = if live_ai.is_enabled() { frame.depth.clone() } else { None };
+        let raw_depth = if ai_enabled() { frame.depth.clone() } else { None };
         if let Some(d) = raw_depth.as_ref() {
             if depth_history.len() == 24 {
                 depth_history.pop_front();
             }
             depth_history.push_back((frame.frame_index, d.clone()));
         }
-        if live_ai.is_enabled() {
+        if ai_enabled() {
             ai.step(frame.frame_index, frame.timestamp_ms, frame.color.as_ref().map(|c| &c.image));
             let automatic = live_ai.scene_choice() == SceneChoice::Automatic;
             let wanted = match live_ai.scene_choice() {
@@ -498,7 +501,7 @@ pub async fn scan_worker_in(
         let color_frame_index = frame.color.as_ref().map(|_| frame.frame_index);
         let mut overlay_ms_to_record: Option<f32> = None;
         let (ai_mask_overlay, ai_status) = match (ai.latest(), frame.color.as_ref()) {
-            (Some(m), Some(col)) if live_ai.is_enabled() => {
+            (Some(m), Some(col)) if ai_enabled() => {
                 let key = (frame.frame_index, m.device_index);
                 let overlay = if last_overlay_key != Some(key) {
                     last_overlay_key = Some(key);
@@ -518,7 +521,7 @@ pub async fn scan_worker_in(
                 };
                 (overlay, Some((m.iou, m.provider.clone())))
             }
-            (Some(m), None) if live_ai.is_enabled() => (None, Some((m.iou, m.provider.clone()))),
+            (Some(m), None) if ai_enabled() => (None, Some((m.iou, m.provider.clone()))),
             _ => {
                 last_overlay_key = None;
                 (None, None)
@@ -1379,6 +1382,36 @@ mod tests {
         });
         assert!(u.tracking.is_some(), "the capture continues the preview's lock");
         assert!(!tracker.lock().unwrap().fused_points().is_empty());
+    }
+
+    #[test]
+    fn a_marker_map_capture_ignores_the_live_ai_mask() {
+        // Global Marker step 1 fuses no surface. With the live mask on and no object clicked the
+        // gate would hold every frame; a map capture must follow the markers regardless.
+        let backend = FakeBackend::new(OBJECT);
+        let live = Arc::new(LiveAiState::with_backend(backend));
+        live.set_lockstep(true);
+        live.set_enabled(true);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let cfg = scancraft_driver::ScanConfig { tracking: scancraft_driver::TrackingMode::GlobalMarker, color_texture: true, ..Default::default() };
+        let motion = MockMotion::default();
+        let tracker = new_tracker(&worker_config());
+        let (ftx, frx) = mpsc::channel(4);
+        let (utx, mut urx) = mpsc::channel(16);
+        let plan = MarkerPlan { step: scancraft_pipeline::GlobalMarkerStep::CaptureMap, slot: None };
+        rt.spawn(scan_worker(frx, utx, worker_config(), cfg.clone(), tracker.clone(), Arc::new(AtomicBool::new(false)), live.clone(), None, plan));
+        let tracked = rt.block_on(async {
+            let mut tracked = 0;
+            for i in 1..=6 {
+                ftx.send(MockDevice::scan_frame(&cfg, &motion, i)).await.unwrap();
+                if urx.recv().await.unwrap().tracking.is_some() {
+                    tracked += 1;
+                }
+            }
+            tracked
+        });
+        assert!(tracked > 0, "the map capture followed the markers although the live mask had no object");
+        assert!(tracker.lock().unwrap().fused_points().is_empty(), "a map capture fuses no surface");
     }
 
     /// Preview with a click (or none), then a capture that records into `live_mask.bin`; the

@@ -314,11 +314,13 @@ fn main() {
         // Calibrate the planes once from every laser frame of the recording (like a calibration
         // scan), write them to `out` and stop. Use them with PLANES=<out>.
         let mut frames: Vec<scancraft_laser::planes::FrameCandidates> = Vec::new();
+        let mut baseline_mm = 0.0f32;
         let cal_laser = LaserLineDepth::without_cache(pattern);
         let cal_main = std::fs::File::open(&args[1]).expect("recording");
         let cal_calibration = scancraft_driver_revopoint::offline::calibration_from_files(&calibration_files(cal_dir)).expect("calibration");
         scancraft_driver_revopoint::offline::decode_recording(&config, Arc::new(cal_calibration), cal_main, None::<std::fs::File>, |frame| {
             if let Some(fl) = cal_laser.candidates(&frame) {
+                baseline_mm = fl.geometry.baseline_mm;
                 if fl.candidates.len() >= 5 {
                     let families = fl.candidates.iter().map(|c| if fl.left[c.left].slope > 0.0 { 1 } else { -1 }).collect();
                     frames.push(scancraft_laser::planes::FrameCandidates { candidates: fl.candidates, families });
@@ -327,9 +329,13 @@ fn main() {
             true
         })
         .expect("replay");
-        let cp = laser.calibration;
+        // As the app's online calibration: with the baseline (degenerate planes), pruned to fans.
+        let cp = scancraft_laser::planes::CalibrationParams { baseline_mm, ..laser.calibration };
         let t = std::time::Instant::now();
-        let set = LaserPlaneSet::calibrate(&frames, &cp);
+        let set = match pattern {
+            Pattern::Cross => LaserPlaneSet::calibrate(&frames, &cp).prune_to_fans(scancraft_laser::planes::FAN_MAX_OFFSET_MM, scancraft_laser::planes::FAN_MAX_TILT_DEG),
+            Pattern::Single => LaserPlaneSet::calibrate_single(&frames, &cp),
+        };
         println!("calibrated {} planes from {} laser frames in {:.1} s", set.planes.len(), frames.len(), t.elapsed().as_secs_f32());
         for p in &set.planes {
             println!("  family {:+} support {:3} normal {:.4?} offset {:.2}", p.family, p.support, p.normal, p.offset);

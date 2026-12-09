@@ -794,6 +794,8 @@ impl LaserLineDepth {
             log::warn!("laser planes: only {:.0} % of line/marker crossings at the marker depth; calibrating the planes again from markers", 100.0 * rate);
             self.overwrite_cache = self.planes_file.is_some();
             self.planes = None;
+            self.start_planes = None;
+            self.origin = PlanesOrigin::Online;
             // Marker-verified pairings do not depend on the planes: the next calibration starts
             // with the ones collected so far.
             let verified = std::mem::take(&mut self.markers.verified);
