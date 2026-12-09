@@ -64,6 +64,10 @@ second group is that first group shifted by ~1.2 px in `c5`, and their anchor po
 (shifted in `u`). That matches the log's two
 calibration stages ("origin"/"returned"); the usable model is the first 15 blocks.
 
+Blocks 0–14 of a section are the 15 lines ordered by their left column at mid-height (about
+one line pitch apart; monotonic for both directions on this scanner), so a detected line's index
+is its rank across the image.
+
 The single-line record is: left initial plane, left fitted plane, four anchors, right initial
 plane, right fitted plane, four anchors. A plane is
 `X = c0*Y^2 + c1*Y*Z + c2*Z^2 + c3*Y + c4*Z + c5` in mm, rectified blue left frame.

@@ -167,6 +167,10 @@ anchors, right initial plane, right fitted plane, four anchors. Each plane is
 app's independent D2 plane; intersecting the `chkD2` left line with it and projecting into the right image put
 85 % of samples on the right laser line, at the observed column].
 
+**Line order.** Blocks 0–14 of a section are the 15 lines ordered by their left column at
+mid-height (about one line pitch apart); on the calibrations of this scanner that order was
+monotonic for both directions [C].
+
 **Duplicated blocks.** Every section has 30 blocks, but blocks 15–29 repeat blocks 0–14's first
 group bit-for-bit; their second group is that first group shifted by ~1.2 px (`c5`) and their
 anchor points are shifted in `u`. This matches the

@@ -278,8 +278,9 @@ impl MetroModel {
     }
 
     /// The first block of every line of a section. Blocks 15-29 of a section repeat the first
-    /// group of blocks 0-14 (the calibration's second pass), so only the first 15 are used.
-    /// `None` if the section has fewer than [`LINES_PER_DIRECTION`] blocks.
+    /// group of blocks 0-14 (the calibration's second pass), so only the first 15 are used; they
+    /// are ordered by the line's left column (increasing). `None` if the section has fewer than
+    /// [`LINES_PER_DIRECTION`] blocks.
     pub fn line(&self, direction: usize, line: usize) -> Option<&MetroBlock> {
         if line >= LINES_PER_DIRECTION {
             return None;
