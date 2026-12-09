@@ -360,6 +360,15 @@ impl Default for TrackerConfig {
 const MAX_COARSE_VOXELS: i32 = 64;
 /// Fewest registration surfels a frame needs to be aligned by ICP.
 const MIN_ALIGN_SURFELS: usize = 50;
+/// Scanner travel (mm) over which a surface must have been observed before a pose-led
+/// (laser-line) pass outputs it (`SurfaceFilter::min_view_spread_mm`). A wrong line pairing
+/// produces a *dense* sheet from one viewpoint that passes the support rule by itself, and it
+/// repeats over consecutive frames with a similar pose; only a real surface, which stays put in
+/// the world while the scanner moves, gains observations from spread-out positions. 4 mm is above
+/// the 3 mm keyframe spacing (`TrackerConfig::keyframe_translation_mm`), so a sheet from one
+/// keyframe, or from two at the minimum spacing, is not confirmed. Pose travel rather than frame
+/// count: a scanner held still repeats the same wrong pairing for any number of frames.
+pub const POSE_LED_MIN_VIEW_SPREAD_MM: f32 = 4.0;
 /// Fewest registration surfels a frame with a fixed pose (dot pattern, markers) needs to be
 /// fused: laser-line frames have a few dozen.
 const MIN_FIXED_SURFELS: usize = 10;
@@ -726,10 +735,24 @@ impl Tracker {
     /// the app kept saying "Tracking" while no pose came (STATUS B2). An empty `frame` is fine:
     /// a fixed pose is then followed without fusing anything.
     pub fn register_pose_led(&mut self, frame: &PointCloud, depth: Option<&DepthMap>, hint: Option<PoseHint>, fuse: bool) -> TrackingStatus {
+        self.require_pose_spread_output();
         self.pose_led = true;
         let status = if fuse { self.register_with(frame, depth, hint) } else { self.register_track_only(frame, depth, hint) };
         self.pose_led = false;
         status
+    }
+
+    /// A pose-led pass outputs only surface confirmed from spread-out scanner positions
+    /// ([`POSE_LED_MIN_VIEW_SPREAD_MM`]). Done once per pass, also for a tracker rebuilt from
+    /// saved keyframes (its model is re-evaluated); dense depth sources never come here and keep
+    /// exactly the old output.
+    fn require_pose_spread_output(&mut self) {
+        if self.config.noise.surface.min_view_spread_mm >= POSE_LED_MIN_VIEW_SPREAD_MM {
+            return;
+        }
+        self.config.noise.surface.min_view_spread_mm = POSE_LED_MIN_VIEW_SPREAD_MM;
+        let mut model = self.fused.lock();
+        model.set_min_view_spread_mm(POSE_LED_MIN_VIEW_SPREAD_MM);
     }
 
     /// True once the first frame has started the model (the world frame is defined).
@@ -1360,6 +1383,42 @@ mod tests {
 
     fn fixed(pose: Transform) -> Option<PoseHint> {
         Some(PoseHint { pose, kind: HintKind::Fixed })
+    }
+
+    /// A dense 24 x 24 mm patch on the world plane y = 100, as seen from a scanner at `t`.
+    fn plane_seen_from(t: Vec3) -> PointCloud {
+        let mut cloud = PointCloud::new();
+        for i in 0..40 {
+            for j in 0..40 {
+                cloud.push(Point3D::new([i as f32 * 0.6 - t.x, 100.0, j as f32 * 0.6 - t.z]).with_normal([0.0, -1.0, 0.0]));
+            }
+        }
+        cloud
+    }
+
+    #[test]
+    fn pose_led_output_needs_a_spread_out_view_but_depth_tracking_does_not() {
+        let start = Transform::default();
+        // Dense depth tracking (Full-field HD, VCSEL, Hybrid): the first keyframe is output at
+        // once, exactly as before; the pose-spread rule never turns on.
+        let mut depth = Tracker::new();
+        depth.register_with(&plane_seen_from(start.translation), None, fixed(start));
+        depth.flush();
+        assert!(!depth.fused_points().is_empty(), "depth frames keep their old output");
+        assert_eq!(depth.config.noise.surface.min_view_spread_mm, 0.0);
+
+        // Pose-led (laser lines): one viewpoint is not confirmation...
+        let mut laser = Tracker::new();
+        laser.register_pose_led(&plane_seen_from(start.translation), None, fixed(start), true);
+        laser.flush();
+        assert_eq!(laser.config.noise.surface.min_view_spread_mm, POSE_LED_MIN_VIEW_SPREAD_MM);
+        assert!(laser.fused_points().is_empty(), "a single viewpoint is not confirmed surface");
+
+        // ...until the scanner has moved far enough for the same surface to be seen from there.
+        let moved = Transform::from_translation(Vec3::new(-5.0, 0.0, 0.0));
+        laser.register_pose_led(&plane_seen_from(moved.translation), None, fixed(moved), true);
+        laser.flush();
+        assert!(!laser.fused_points().is_empty(), "surface seen from two spread-out positions is output");
     }
 
     #[test]

@@ -10,6 +10,12 @@
 //! Support is evaluated on a coarse grid (`coarse_voxels` fusion voxels per cell): a surfel's
 //! support is the summed confidence of the 3 x 3 x 3 coarse cells around it. Visibility is kept up
 //! to date incrementally: only cells whose content changed (and their neighbours) are re-evaluated.
+//!
+//! Pose-led passes (laser lines) additionally require the neighbourhood to have been seen from
+//! spread-out scanner positions ([`SurfaceFilter::min_view_spread_mm`]): a wrong line pairing
+//! makes a *dense* sheet from a single viewpoint, which passes the support rule on its own, and
+//! repeating it over a short run of frames at a similar pose adds nothing new. A real surface
+//! stays put in the world while the scanner moves, so its observations spread out.
 
 use crate::voxel_map::Surfel;
 use glam::Vec3;
@@ -28,11 +34,17 @@ pub struct SurfaceFilter {
     pub min_support: f32,
     /// Fusion voxels per coarse cell edge.
     pub coarse_voxels: i32,
+    /// Spread (mm) the scanner positions that observed a coarse neighbourhood must reach for its
+    /// surfels to be output, *in addition to* confidence or support. `0` disables the rule, which
+    /// is what dense depth sources (Full-field HD, VCSEL, Hybrid) use; pose-led passes (laser
+    /// lines) set it so that a dense sheet from one viewpoint is not confirmed by its own
+    /// neighbours, however many of them there are.
+    pub min_view_spread_mm: f32,
 }
 
 impl Default for SurfaceFilter {
     fn default() -> Self {
-        Self { enabled: true, min_confidence: 2.5, min_support: 24.0, coarse_voxels: 4 }
+        Self { enabled: true, min_confidence: 2.5, min_support: 24.0, coarse_voxels: 4, min_view_spread_mm: 0.0 }
     }
 }
 
@@ -52,10 +64,27 @@ struct Info {
     reported: bool,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 struct Coarse {
     members: Vec<u32>,
     confidence: f32,
+    /// Bounding box of the scanner positions that observed anything in this cell (world frame);
+    /// inverted (`+inf` / `-inf`) while nothing did. Only read when the pose-spread rule is on.
+    view_min: Vec3,
+    view_max: Vec3,
+}
+
+impl Default for Coarse {
+    fn default() -> Self {
+        Self { members: Vec::new(), confidence: 0.0, view_min: Vec3::splat(f32::INFINITY), view_max: Vec3::splat(f32::NEG_INFINITY) }
+    }
+}
+
+impl Coarse {
+    fn note_view(&mut self, view: Vec3) {
+        self.view_min = self.view_min.min(view);
+        self.view_max = self.view_max.max(view);
+    }
 }
 
 /// What changed in the output surface since the consumer last asked
@@ -137,6 +166,18 @@ impl SurfaceModel {
         &self.filter
     }
 
+    /// Turns the pose-spread requirement on (`mm` > 0) or off (`0`), and re-evaluates every
+    /// stored cell (the rule applies to surfels already fused, not only to new ones).
+    pub fn set_min_view_spread_mm(&mut self, mm: f32) {
+        let mm = if mm.is_finite() && mm > 0.0 { mm } else { 0.0 };
+        if self.filter.min_view_spread_mm == mm {
+            return;
+        }
+        self.filter.min_view_spread_mm = mm;
+        self.dirty.extend(self.coarse.keys().copied());
+        self.refresh();
+    }
+
     /// Removes everything. Points handed out so far are withdrawn (the revision increases) and
     /// what is fused next counts as already handed out until [`mark_all_reported`] says otherwise.
     /// Adapts the support neighbourhood to the sampling density of the source: coarse cells become
@@ -173,6 +214,13 @@ impl SurfaceModel {
     /// normal and the viewing ray. Merges into the nearest surfel within one voxel size. Returns
     /// the index of a newly created surfel.
     pub fn insert(&mut self, position: Vec3, normal: Vec3, view_cos: f32) -> Option<usize> {
+        self.insert_observed(position, normal, view_cos, None)
+    }
+
+    /// [`insert`](Self::insert) with the scanner position that observed the point (world frame).
+    /// The positions feed [`SurfaceFilter::min_view_spread_mm`]; `None` behaves exactly like
+    /// [`insert`](Self::insert) (dense depth sources do not need the pose-spread rule).
+    pub fn insert_observed(&mut self, position: Vec3, normal: Vec3, view_cos: f32, view: Option<Vec3>) -> Option<usize> {
         let key = self.key(position);
         let [kx, ky, kz] = key;
         let mut best: Option<(f32, u32)> = None;
@@ -193,7 +241,7 @@ impl SurfaceModel {
             _ => self.cells.get(&key).copied(),
         };
         if let Some(i) = target {
-            self.merge(i as usize, position, normal, view_cos);
+            self.merge(i as usize, position, normal, view_cos, view);
             return None;
         }
         let i = self.surfels.len();
@@ -211,12 +259,16 @@ impl SurfaceModel {
             visible: false,
             reported: false,
         });
-        self.coarse.entry(coarse).or_default().members.push(i as u32);
+        let cell = self.coarse.entry(coarse).or_default();
+        cell.members.push(i as u32);
+        if let Some(view) = view {
+            cell.note_view(view);
+        }
         self.update_confidence(i);
         Some(i)
     }
 
-    fn merge(&mut self, i: usize, position: Vec3, normal: Vec3, view_cos: f32) {
+    fn merge(&mut self, i: usize, position: Vec3, normal: Vec3, view_cos: f32, view: Option<Vec3>) {
         let s = &mut self.surfels[i];
         s.count += 1;
         let w = 1.0 / s.count as f32;
@@ -227,6 +279,12 @@ impl SurfaceModel {
         info.view_weight += view_cos;
         info.normal_sum += n;
         self.update_confidence(i);
+        if let Some(view) = view {
+            let coarse = self.info[i].coarse;
+            if let Some(cell) = self.coarse.get_mut(&coarse) {
+                cell.note_view(view);
+            }
+        }
     }
 
     /// Observations weighted by viewing angle, times normal agreement (1 when all observations
@@ -316,22 +374,32 @@ impl SurfaceModel {
         let mut withdrawn = false;
         for c in region {
             let mut support = 0.0;
+            // Extent of the scanner positions over the whole neighbourhood: one observation's
+            // cell bounds are not enough, the spread is over everything around the surfel.
+            let (mut view_lo, mut view_hi) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
             for dx in -1..=1 {
                 for dy in -1..=1 {
                     for dz in -1..=1 {
                         if let Some(cell) = self.coarse.get(&[c[0] + dx, c[1] + dy, c[2] + dz]) {
                             support += cell.confidence;
+                            view_lo = view_lo.min(cell.view_min);
+                            view_hi = view_hi.max(cell.view_max);
                         }
                     }
                 }
             }
+            let spread_ok = if self.filter.min_view_spread_mm > 0.0 {
+                let extent = view_hi - view_lo;
+                extent.is_finite() && extent.length() >= self.filter.min_view_spread_mm
+            } else {
+                true
+            };
             let cell = &self.coarse[&c];
             for &i in &cell.members {
                 let info = &mut self.info[i as usize];
                 let show = !info.carved
                     && (!self.filter.enabled
-                        || info.confidence >= self.filter.min_confidence
-                        || support >= self.filter.min_support);
+                        || (spread_ok && (info.confidence >= self.filter.min_confidence || support >= self.filter.min_support)));
                 if show && !info.visible {
                     info.visible = true;
                     self.visible += 1;
@@ -411,6 +479,19 @@ mod tests {
         }
     }
 
+    /// The same patch, with the scanner position each observation was made from.
+    fn patch_seen_from(model: &mut SurfaceModel, origin: Vec3, n: i32, pitch: f32, view: Vec3) {
+        for i in 0..n {
+            for j in 0..n {
+                model.insert_observed(origin + Vec3::new(i as f32 * pitch, 0.0, j as f32 * pitch), -Vec3::Y, 1.0, Some(view));
+            }
+        }
+    }
+
+    fn spread_filter() -> SurfaceFilter {
+        SurfaceFilter { min_view_spread_mm: 4.0, ..SurfaceFilter::default() }
+    }
+
     #[test]
     fn isolated_single_observations_are_hidden_supported_ones_shown() {
         let mut m = SurfaceModel::new(0.5, SurfaceFilter::default());
@@ -444,6 +525,71 @@ mod tests {
         }
         m.refresh();
         assert_eq!(m.len(), 1, "three agreeing ones are");
+    }
+
+    #[test]
+    fn pose_led_output_needs_observations_from_spread_out_scanner_positions() {
+        let mut m = SurfaceModel::new(0.5, spread_filter());
+        // A real plane, seen while the scanner moved 8 mm.
+        patch_seen_from(&mut m, Vec3::new(0.0, 100.0, 0.0), 30, 0.6, Vec3::new(0.0, 0.0, 0.0));
+        patch_seen_from(&mut m, Vec3::new(0.0, 100.0, 0.0), 30, 0.6, Vec3::new(8.0, 0.0, 0.0));
+        // A stray sheet: dense enough to be supported on its own, but seen over three consecutive
+        // frames from nearly the same place (it moves with the scanner, not with the world).
+        for view in [Vec3::ZERO, Vec3::new(0.3, 0.0, 0.0), Vec3::new(0.0, 0.3, 0.0)] {
+            patch_seen_from(&mut m, Vec3::new(0.0, 50.0, 0.0), 30, 0.6, view);
+        }
+        m.refresh();
+        assert_eq!(m.len(), 900, "the plane is output, the single-view sheet is not");
+    }
+
+    #[test]
+    fn a_dense_stray_sheet_held_still_never_becomes_confirmed_surface() {
+        let mut m = SurfaceModel::new(0.5, spread_filter());
+        // 50 frames from one place: the confidence path alone would show this sheet long before.
+        for _ in 0..50 {
+            patch_seen_from(&mut m, Vec3::new(0.0, 50.0, 0.0), 30, 0.6, Vec3::ZERO);
+        }
+        m.refresh();
+        assert_eq!(m.len(), 0, "a still scanner repeats the same wrong pairing: no confirmation");
+    }
+
+    #[test]
+    fn a_real_surface_seen_briefly_from_two_far_apart_positions_is_output() {
+        let mut m = SurfaceModel::new(0.5, spread_filter());
+        patch_seen_from(&mut m, Vec3::new(0.0, 100.0, 0.0), 30, 0.6, Vec3::new(0.0, 0.0, 0.0));
+        patch_seen_from(&mut m, Vec3::new(0.0, 100.0, 0.0), 30, 0.6, Vec3::new(-8.0, 0.0, 0.0));
+        m.refresh();
+        assert_eq!(m.len(), 900, "two spread-out views are enough");
+    }
+
+    #[test]
+    fn without_the_spread_rule_the_scanner_position_changes_nothing() {
+        // Dense depth sources (full-field, VCSEL, Hybrid) keep the exact output they had: the
+        // pose record is only read when `min_view_spread_mm` is set.
+        let mut plain = SurfaceModel::new(0.5, SurfaceFilter::default());
+        let mut with_views = SurfaceModel::new(0.5, SurfaceFilter::default());
+        for (k, view) in [Vec3::ZERO, Vec3::new(3.0, 0.0, 0.0), Vec3::new(-4.0, 2.0, 0.0)].into_iter().enumerate() {
+            let origin = Vec3::new(k as f32, 100.0, 0.0);
+            patch(&mut plain, origin, 30, 0.6);
+            patch_seen_from(&mut with_views, origin, 30, 0.6, view);
+        }
+        plain.refresh();
+        with_views.refresh();
+        assert_eq!(plain.points(), with_views.points());
+        assert_eq!(with_views.filter().min_view_spread_mm, 0.0);
+    }
+
+    #[test]
+    fn turning_the_spread_rule_on_hides_surface_already_fused() {
+        let mut m = SurfaceModel::new(0.5, SurfaceFilter::default());
+        patch_seen_from(&mut m, Vec3::new(0.0, 100.0, 0.0), 30, 0.6, Vec3::ZERO);
+        m.refresh();
+        assert_eq!(m.take_new().len(), 900, "handed out while the rule is off");
+        m.set_min_view_spread_mm(4.0);
+        assert_eq!(m.len(), 0, "one viewpoint does not confirm a surface once the rule is on");
+        assert_eq!(m.revision(), 1, "the withdrawn points are reported");
+        m.set_min_view_spread_mm(0.0);
+        assert_eq!(m.len(), 900, "and turning it off restores them");
     }
 
     #[test]

@@ -42,7 +42,9 @@ fn insert_points(model: &mut SurfaceModel, pose: &Transform, points: &[(Vec3, Ve
         let w = pose.transform_point3(p);
         bounds.0 = bounds.0.min(w);
         bounds.1 = bounds.1.max(w);
-        if model.insert(w, pose.rotation * n, view_cos).is_some() {
+        // The scanner position: the output filter can require surface seen from spread-out
+        // viewpoints (pose-led passes, `SurfaceFilter::min_view_spread_mm`).
+        if model.insert_observed(w, pose.rotation * n, view_cos, Some(pose.translation)).is_some() {
             new_points += 1;
         }
     }
