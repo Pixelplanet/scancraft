@@ -1055,8 +1055,8 @@ steps `4fa5cfa`.
   now flagged ambiguous; `align_rim_trimmed` still rejected); Make Solid of the Revo scans genus
   10 as before. Workspace tests 1107 passed, 0 failed.
 
-- **Cross Lines + Marker over USB gave scattered points (user, 2026-12-08) — fixed on
-  `agent/laser-depth`, live check open.** The 2026-12-04/07 USB laser checks judged tracking only.
+- **Cross Lines + Marker over USB gave scattered points (user, 2026-12-08) — fixed in
+  `dev` (2026-12-09), live check open.** The 2026-12-04/07 USB laser checks judged tracking only.
   The cached cross plane set had collapsed to 2 real planes and paired most lines wrongly (18 % of
   the line points within 10 mm of Revo's cloud). Marker passes now calibrate the full fan from
   marker-verified pairings and reject collapsed sets: median 0.21 mm from Revo on the replayed
