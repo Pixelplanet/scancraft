@@ -347,6 +347,31 @@ impl MetroModel {
             .collect()
     }
 
+    /// The single-line (direction 2) light plane as the existing plane-pairing path uses it, in
+    /// the rectified blue left optical frame (mm). The record's fitted left surface
+    /// `X = c0*Y^2 + c1*Y*Z + c2*Z^2 + c3*Y + c4*Z + c5` is sampled over the working range and a
+    /// linear plane is fitted to it: the app's own independently calibrated D2 plane lies within
+    /// 0.3 mm in offset and 0.7 % in slope of that surface (`docs/protocol/laser.md` §4). `None`
+    /// when the file has no single-line record.
+    pub fn single_plane(&self) -> Option<LaserPlane> {
+        let single = self.single.as_ref()?;
+        let c = single.left;
+        let mut points = Vec::with_capacity(25);
+        // Working range at ~250-400 mm: rows map to about -100..+110 mm across at 300 mm.
+        for zi in 0..5 {
+            let z = 160.0 + 60.0 * zi as f64;
+            for yi in 0..5 {
+                let y = -90.0 + 45.0 * yi as f64;
+                let x = c[0] * y * y + c[1] * y * z + c[2] * z * z + c[3] * y + c[4] * z + c[5];
+                points.push(glam::Vec3::new(x as f32, y as f32, z as f32));
+            }
+        }
+        let (normal, offset, _, _) = fit_plane(&points)?;
+        // Calibrated planes are normalised with a positive offset; keep the same convention.
+        let (normal, offset) = if offset < 0.0 { (-normal, -offset) } else { (normal, offset) };
+        Some(LaserPlane { normal: normal.to_array(), offset, family: 0, support: points.len() as u32 })
+    }
+
     /// Fits one 3D light plane per line of every section, in the rectified blue left optical
     /// frame (mm), ready for [`crate::planes::LaserPlaneSet`].
     ///

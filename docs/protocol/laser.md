@@ -238,11 +238,18 @@ before. Depth is still the stereo triangulation of the chosen pair (samples furt
 from the chosen line's prediction are not fused, the analogue of the plane path's 2×band).
 `SCANCRAFT_LASER_PAIRING` selects the mode, read when the depth source is made:
 
-- `planes` — ScanCraft's calibrated planes, the default and unchanged behaviour;
-- `metro` — the model only; a line outside Revo's 15 is dropped and the plane/marker calibration
-  is skipped;
+- `planes` — ScanCraft's calibrated planes (used when no factory model was loaded, or chosen
+  explicitly);
+- `metro` — the model only, and the default since 2026-12-09 when the scanner gives the model; a
+  line outside Revo's 15 is dropped and the plane/marker calibration is skipped. A stored plane
+  set is then not checked, replaced or written, and no pairings file is written: frames give
+  points from the first one. The single line uses the model's single-line record
+  (`MetroModel::single_plane`, its fitted left surface sampled over the working range and fitted
+  as a linear `LaserPlane`), so it needs no calibration either; a file without the record, or
+  `planes`, keeps the calibrated single plane as the fallback;
 - `metro+planes` — the model first, then the calibrated planes that are **not** within 1° / 1 mm
-  of a model plane, for the lines the model does not explain.
+  of a model plane, for the lines the model does not explain. This mode still calibrates and
+  keeps planes, so it behaves like `planes` towards the cache.
 
 The parsed model travels in `PipelineOptions::laser_metro`; the live app parses it from the
 calibration the driver reports at scan start, and the replay tools from the recording's

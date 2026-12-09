@@ -29,10 +29,10 @@ use stereo::Rectified;
 pub const PLANES_ENV: &str = "SCANCRAFT_LASER_PLANES";
 
 /// Environment variable choosing how a left line gets its right partner in Cross Lines:
-/// `planes` (ScanCraft's calibrated light planes, the default), `metro` (the factory model
-/// `metroExtra.bin` only) or `metro+planes` (the model first, calibrated planes that are not near
-/// a model plane for the lines the model does not explain). Read when a [`LaserLineDepth`] is
-/// made; [`LaserParams::pairing`] can also be set directly.
+/// `planes` (ScanCraft's calibrated light planes), `metro` (the factory model `metroExtra.bin`
+/// only, the default when the scanner gives the model) or `metro+planes` (the model first,
+/// calibrated planes that are not near a model plane for the lines the model does not explain).
+/// Read when a [`LaserLineDepth`] is made; [`LaserParams::pairing`] can also be set directly.
 pub const PAIRING_ENV: &str = "SCANCRAFT_LASER_PAIRING";
 
 /// How a left line gets its right partner (Cross Lines; the single-line pattern always uses its
@@ -65,8 +65,8 @@ impl PairingMode {
         }
     }
 
-    /// The mode named in [`PAIRING_ENV`], or [`Planes`](Self::Planes) when the variable is unset
-    /// or names no mode.
+    /// The mode named in [`PAIRING_ENV`], or the default ([`Metro`](Self::Metro) since
+    /// 2026-12-09) when the variable is unset or names no mode.
     pub fn from_env() -> Self {
         std::env::var(PAIRING_ENV).ok().and_then(|v| Self::parse(&v)).unwrap_or_default()
     }
@@ -453,6 +453,10 @@ pub enum PlanesOrigin {
     Cache(PathBuf),
     /// None at the start: calibrated online from the first frames.
     Online,
+    /// The scanner's factory model (`metroExtra.bin`) decides the pairing (cross lines,
+    /// [`PairingMode::Metro`]) or supplies the single line's plane; no planes were calibrated and
+    /// none are read from or written to the cache.
+    Model,
 }
 
 /// How far (mm) the single line's plane may pass from the middle of the stereo baseline: the
@@ -674,10 +678,21 @@ impl LaserLineDepth {
         self.pairing_mode() == PairingMode::Metro
     }
 
+    /// The factory model supplies the single line's light plane (its record is present and the
+    /// rectified frame is the model's own): the single line then needs no calibration either.
+    /// The calibrated plane stays the fallback when the record is missing.
+    fn single_from_model(&self) -> bool {
+        self.pattern == Pattern::Single
+            && self.params.pairing != PairingMode::Planes
+            && self.metro_rig_ok != Some(false)
+            && self.metro.as_ref().is_some_and(|m| m.single_plane().is_some())
+    }
+
     /// No planes yet: frames give no points until the calibration (online, or from markers in a
-    /// marker pass) is done. False in [`PairingMode::Metro`], which needs no planes.
+    /// marker pass) is done. False in [`PairingMode::Metro`] and for a single line whose plane
+    /// the factory model supplies, which need no planes.
     pub fn calibrating(&self) -> bool {
-        self.planes.is_none() && !self.metro_only()
+        self.planes.is_none() && !self.metro_only() && !self.single_from_model()
     }
 
     /// Still calibrating, and the lines are too faint for it: over the last
@@ -687,7 +702,7 @@ impl LaserLineDepth {
     /// line near them in 1 700 frames; the same settings on a sprayed part gave 749).
     /// Cross lines only.
     pub fn lines_too_faint(&self) -> bool {
-        self.planes.is_none() && !self.metro_only() && self.pattern == Pattern::Cross && (self.faint.too_faint() || self.markers.stalled)
+        self.planes.is_none() && !self.metro_only() && !self.single_from_model() && self.pattern == Pattern::Cross && (self.faint.too_faint() || self.markers.stalled)
     }
 
     /// How far the calibration from markers is, 0..=1: lines that crossed a marker at its depth
@@ -698,7 +713,7 @@ impl LaserLineDepth {
     /// then needs more lines) the rest up to 99 %, and the value never goes back (2026-12-09: it
     /// fell from over 90 % to about 80 % at every refused attempt).
     pub fn marker_calibration_progress(&self) -> Option<f32> {
-        if self.planes.is_some() || !self.markers.seen || self.metro_only() {
+        if self.planes.is_some() || !self.markers.seen || self.metro_only() || self.single_from_model() {
             return None;
         }
         Some(self.markers.shown)
@@ -1073,7 +1088,39 @@ impl LaserLineDepth {
     /// Full processing of one frame. `None` if the frame has no IR pair or no rig; an empty cloud
     /// while the planes are still being calibrated.
     pub fn process(&mut self, frame: &SensorFrame) -> Option<LaserFrame> {
-        if self.use_cache && self.planes.is_none() && self.planes_file.is_none() {
+        // Whether the factory model applies is scanner geometry, known at the first frame: its
+        // quadratics are in the pixels of Revo's 1280x1024 rectified blue frame.
+        if self.metro_rig_ok.is_none() {
+            if let Some(ir) = frame.ir.as_ref() {
+                let ok = ir.left.width as usize == metro::MODEL_WIDTH && ir.left.height as usize == metro::MODEL_HEIGHT;
+                self.metro_rig_ok = Some(ok);
+                if !ok && self.metro.is_some() && self.params.pairing != PairingMode::Planes {
+                    log::warn!(
+                        "laser pairing: the factory model is defined at {}x{}, this stream is {}x{}; using the calibrated planes",
+                        metro::MODEL_WIDTH,
+                        metro::MODEL_HEIGHT,
+                        ir.left.width,
+                        ir.left.height
+                    );
+                }
+            }
+        }
+        let metro_only = self.metro_only();
+        // The factory model carries the single line's plane too: with it there is no calibration
+        // and the plane cache is neither read nor written.
+        let single_from_model = self.single_from_model();
+        if single_from_model && self.planes.is_none() {
+            if let Some(plane) = self.metro.as_ref().and_then(|m| m.single_plane()) {
+                let set = LaserPlaneSet { planes: vec![plane] };
+                self.planes = Some(set.clone());
+                self.start_planes = Some(set);
+                self.origin = PlanesOrigin::Model;
+            }
+        }
+        // Pure Metro pairs every line from the model and needs no planes at all: it must not even
+        // look at a stored set (that is the path that used to check it, refuse it and calibrate).
+        let needs_planes = !metro_only && !single_from_model;
+        if needs_planes && self.use_cache && self.planes.is_none() && self.planes_file.is_none() {
             // First frame: the planes calibrated earlier for this scanner, if any.
             self.planes_file = frame.ir.as_ref().and_then(|ir| ir.rig.as_ref()).and_then(|rig| planes_cache_file(self.pattern, rig));
             self.planes = self.planes_file.as_ref().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|s| serde_json::from_str(&s).ok());
@@ -1123,28 +1170,11 @@ impl LaserLineDepth {
                 self.params.pairing
             );
         }
-        if self.metro_rig_ok.is_none() {
-            if let Some(ir) = frame.ir.as_ref() {
-                // The model's quadratic is in the pixels of Revo's 1280x1024 rectified blue frame.
-                let ok = ir.left.width as usize == metro::MODEL_WIDTH && ir.left.height as usize == metro::MODEL_HEIGHT;
-                self.metro_rig_ok = Some(ok);
-                if !ok && self.metro.is_some() && self.params.pairing != PairingMode::Planes {
-                    log::warn!(
-                        "laser pairing: the factory model is defined at {}x{}, this stream is {}x{}; using the calibrated planes",
-                        metro::MODEL_WIDTH,
-                        metro::MODEL_HEIGHT,
-                        ir.left.width,
-                        ir.left.height
-                    );
-                }
-            }
-        }
-        let metro_only = self.metro_only();
-        if !metro_only && !self.pairings_loaded && (self.planes_file.is_some() || !self.use_cache) {
+        if needs_planes && !self.pairings_loaded && (self.planes_file.is_some() || !self.use_cache) {
             self.load_pairings();
         }
         if self.origin == PlanesOrigin::Unknown {
-            self.origin = PlanesOrigin::Online;
+            self.origin = if metro_only || single_from_model { PlanesOrigin::Model } else { PlanesOrigin::Online };
         }
         let FrameLines { left: lc, right: rc, candidates: cands, mut stats, geometry, .. } = self.candidates(frame)?;
         self.baseline_mm = geometry.baseline_mm;

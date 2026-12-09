@@ -248,6 +248,7 @@ impl CaptureLog {
             O::Env(_) => "env",
             O::Cache(_) => "cache",
             O::Online => "online",
+            O::Model => "model",
         };
         let file = start.and_then(|p| serde_json::to_vec_pretty(p).ok()).map(|bytes| {
             let name = format!("laser_planes-{segment}.json");

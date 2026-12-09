@@ -1139,6 +1139,29 @@ steps `4fa5cfa`.
     "device not connected"; Disconnect and Connect in the app brought it back. **User request:**
     a lost or hung USB connection must recover by itself (reconnect without manual steps).
     Not started.
+  - *Every laser frame fused, and no calibration in factory-model mode (2026-12-09, branch
+    `agent/j-20261209-215813-663d`).* Live: Single Line processed 2 046 frames in 86 s but only
+    631 added points (Cross Lines 1 144 of 2 011); the tracker fused keyframes only (3 mm / 2°
+    gate), and a laser frame shows a new line, so every skipped frame lost a line. Now pose-led
+    passes fuse and store **every** tracked frame; keyframes stay the 3 mm / 2° subset and are
+    still what re-location, seed views and a reopened project's views use. The fused non-keyframe
+    frames are saved in `keyframes.bin` (new flag bit, old readers see them as keyframes) and
+    rebuilt on open, so a reopened pass has the same model. Dense depth modes are unchanged
+    (tested). Measured tracking + fusion: 0.47 ms per frame (600 points, fusion flushed), so the
+    2046-frame pass adds about one second in total. In `PairingMode::Metro` the stored-set check,
+    the "calibrating it again" path and every plane/pairings write are skipped; frames give points
+    from the first one. Single Line uses the model's single-line record (`MetroModel::single_plane`)
+    for its plane when the model has it, with the calibrated plane as the fallback. Tests:
+    `pose_led_passes_store_every_fused_frame_but_only_keyframes_on_the_gate`,
+    `dense_depth_passes_still_store_keyframes_only`,
+    `a_pose_led_frame_fuses_well_inside_a_frame_interval`, and
+    `metro_no_calibration::metro_mode_needs_no_calibration_and_writes_nothing` (synthetic lines).
+    **To check on the user's PC:** replay a Single Line and a Cross Lines pass and compare frames
+    that add points and points per second (before: about 31 % and 57 %), and a live Metro pass:
+    the first frame must give points, and no "Calibrating" message may appear.
+    Memory: a long laser pass now stores its whole cloud in the project's keyframes file (about
+    16 bytes per point; 2 000 frames of 500 points is ~16 MB per pass) and for very long passes the
+    stored-frame list grows on the tracking thread — watch it on an hour-long scan.
 
 ### 4.4 AI agent tool catalogue (MCP) (2026-12-02) — design, not built
 
