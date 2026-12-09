@@ -83,19 +83,60 @@ pub fn load(path: &Path) -> Option<Vec<FrameCandidates>> {
     )
 }
 
-/// Writes the pairings (thinned), through a temporary file so a crash never leaves half a file.
-pub fn save(path: &Path, frames: &[FrameCandidates]) -> std::io::Result<()> {
-    let stored = Stored {
-        version: 1,
-        frames: frames.iter().map(|f| f.candidates.iter().zip(&f.families).map(|(c, &family)| StoredLine { family, points: thin(&c.points) }).collect()).collect(),
-    };
-    let json = serde_json::to_string(&stored).map_err(std::io::Error::other)?;
+fn thinned(frames: &[FrameCandidates]) -> Stored {
+    Stored { version: 1, frames: frames.iter().map(|f| f.candidates.iter().zip(&f.families).map(|(c, &family)| StoredLine { family, points: thin(&c.points) }).collect()).collect() }
+}
+
+/// One writer at a time (they share the temporary file), and never an older list over a newer
+/// one: the lock holds the sequence number of the last list written.
+static WRITTEN: std::sync::Mutex<u64> = std::sync::Mutex::new(0);
+static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static PENDING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn write(path: &Path, stored: &Stored, seq: u64) -> std::io::Result<()> {
+    let mut written = WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+    if seq < *written {
+        return Ok(());
+    }
+    *written = seq;
+    let json = serde_json::to_vec(stored).map_err(std::io::Error::other)?;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
     let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, json)?;
+    {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(&json)?;
+        f.sync_all()?;
+    }
     std::fs::rename(&tmp, path)
+}
+
+/// Writes the pairings (thinned) through a temporary file, so a crash or power loss never leaves
+/// half a file.
+pub fn save(path: &Path, frames: &[FrameCandidates]) -> std::io::Result<()> {
+    write(path, &thinned(frames), NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst))
+}
+
+/// [`save`] on a worker thread (the list is thinned and numbered here, on the caller's thread).
+pub fn save_in_background(path: PathBuf, frames: &[FrameCandidates]) {
+    let stored = thinned(frames);
+    let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    PENDING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    std::thread::spawn(move || {
+        if let Err(e) = write(&path, &stored, seq) {
+            log::warn!("laser planes: pairings not saved to {}: {e}", path.display());
+        }
+        PENDING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    });
+}
+
+/// Waits until background writes are done (tests, end of a replay).
+pub fn wait_for_writes() {
+    while PENDING.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
 }
 
 #[cfg(test)]

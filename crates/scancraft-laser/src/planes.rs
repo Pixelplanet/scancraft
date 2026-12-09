@@ -104,6 +104,7 @@ pub fn eigen_sym3(mut a: [[f32; 3]; 3]) -> ([f32; 3], [Vec3; 3]) {
 }
 
 /// Pairing candidates of one frame, with the family of each candidate's left chain.
+#[derive(Clone)]
 pub struct FrameCandidates {
     pub candidates: Vec<Candidate>,
     pub families: Vec<i8>,
