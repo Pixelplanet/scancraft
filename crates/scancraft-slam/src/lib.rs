@@ -1303,6 +1303,20 @@ mod tests {
     }
 
     #[test]
+    fn follow_pose_moves_on_fixed_poses_only_and_keeps_nothing() {
+        let mut t = Tracker::new();
+        let prior = Some(PoseHint { pose: Transform::from_translation(Vec3::X), kind: HintKind::Prior });
+        assert_eq!(t.follow_pose(prior).state, TrackingState::Idle, "nothing tracked yet: idle, not lost");
+        let a = Transform::from_translation(Vec3::new(5.0, 0.0, 0.0));
+        let s = t.follow_pose(fixed(a));
+        assert_eq!((s.state, s.current_pose), (TrackingState::Tracking, a));
+        let s = t.follow_pose(prior);
+        assert_eq!((s.state, s.current_pose), (TrackingState::Lost, a), "a prior does not move the pose");
+        assert_eq!(t.follow_pose(None).state, TrackingState::Lost);
+        assert!(!t.has_model() && t.fused_points().is_empty() && t.keyframes().is_empty());
+    }
+
+    #[test]
     fn a_sparse_frame_with_a_fixed_pose_starts_the_world_and_leaves_lost() {
         let cloud = sparse_cross(Vec3::ZERO);
         let surfels = VoxelMap::from_points(TrackerConfig::default().registration_voxel_mm, cloud.points.iter().map(|p| (Vec3::from(p.position), Vec3::from(p.normal)))).surfels().len();

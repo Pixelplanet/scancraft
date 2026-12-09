@@ -38,14 +38,7 @@ fn capture_map(frames: std::ops::RangeInclusive<u64>, motion: &MockMotion) -> (S
     for i in frames {
         let frame = MockDevice::scan_frame(&config(), motion, i);
         match pipeline.markers_only(&frame, &mut tracker) {
-            Some(s) => {
-                fixed += usize::from(s.state == TrackingState::Tracking);
-                if std::env::var_os("GM_DEBUG").is_some() {
-                    let st = pipeline.overlay().map(|o| (o.count(scancraft_pipeline::OverlayKind::Tracking), o.points.len()));
-                    let r = pipeline.pose.as_ref().and_then(|p| p.marker_tracker()).map(|m| m.report().clone());
-                    eprintln!("frame {i}: {:?} overlay {st:?} {r:?}", s.state);
-                }
-            }
+            Some(s) => fixed += usize::from(s.state == TrackingState::Tracking),
             None => eprintln!("frame {i}: no status"),
         }
     }

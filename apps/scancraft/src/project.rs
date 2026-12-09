@@ -25,6 +25,9 @@ pub enum AlignMethod {
     Refined,
     /// Placed by Align All (every pass against every other).
     AllPasses,
+    /// Tracked against the same stored marker map as a placed pass (Global Marker step 2): it is
+    /// in that pass's frame from its first frame on, no alignment ran.
+    MarkerMap,
 }
 
 impl AlignMethod {
@@ -36,6 +39,7 @@ impl AlignMethod {
             AlignMethod::SamePosition => "Same position",
             AlignMethod::Refined => "Refined",
             AlignMethod::AllPasses => "Align all",
+            AlignMethod::MarkerMap => "Marker map",
         }
     }
 
@@ -47,6 +51,7 @@ impl AlignMethod {
             AlignMethod::SamePosition => "same_position",
             AlignMethod::Refined => "refined",
             AlignMethod::AllPasses => "align_all",
+            AlignMethod::MarkerMap => "marker_map",
         }
     }
 
@@ -57,6 +62,7 @@ impl AlignMethod {
             "same_position" => AlignMethod::SamePosition,
             "refined" => AlignMethod::Refined,
             "align_all" => AlignMethod::AllPasses,
+            "marker_map" => AlignMethod::MarkerMap,
             _ => AlignMethod::Auto,
         }
     }
@@ -244,6 +250,10 @@ pub struct PassMeta {
     /// its object again. Saved as the pass field `object_set`; older projects have none (the
     /// object is isolated automatically, as before). Reset Cleaning clears it.
     pub object_set: bool,
+    /// Global Marker step 2: the stored marker map the pass was tracked against (its world is
+    /// the map's frame). Saved with the pass as `pass-<id>/marker_map.json`, so the project
+    /// keeps the map even when the library loses it.
+    pub marker_map: Option<Arc<scancraft_markers::StoredMarkerMap>>,
 }
 
 impl PassMeta {
@@ -261,6 +271,7 @@ impl PassMeta {
             capture: None,
             table_cut: None,
             object_set: false,
+            marker_map: None,
         }
     }
 
@@ -960,6 +971,13 @@ pub fn save_carrying(dir: &Path, project: &StoredProject, previous: Option<&Path
             let mut log = capture.lock().map_err(|_| "a capture record is unavailable".to_string())?;
             crate::capture::write(dir, p.id, &mut log)?;
         }
+        let marker_map = dir.join(marker_map_path(p.id));
+        match &p.meta.marker_map {
+            Some(map) => write_marker_map(&marker_map, map)?,
+            None => {
+                let _ = std::fs::remove_file(&marker_map);
+            }
+        }
         let markers = dir.join(files::markers_path(p.id));
         if p.markers.is_empty() {
             let _ = std::fs::remove_file(markers);
@@ -1055,6 +1073,7 @@ pub fn load(path: &Path) -> Result<StoredProject, String> {
                         // Empty: written by a build that did not record the basis; kept.
                         None => record.other.get(OBJECT_SET_SURFACE_FIELD).and_then(|v| v.as_str()).is_none_or(|f| f.is_empty() || f == whole_basis_now),
                     },
+                marker_map: read_marker_map(dir, record.id),
             },
             keyframes: {
                 let mut kf: Vec<KeyframeData> = kfs.into_iter().map(from_record).collect();
@@ -1083,6 +1102,36 @@ pub fn load(path: &Path) -> Result<StoredProject, String> {
     let mesh = output("mesh").and_then(|o| files::resolve(dir, &o.file).ok()).and_then(|f| scancraft_io::load_ply(f).ok()).and_then(|(_, m)| m);
     let merged_table_cut = file.merged_table_cut.as_ref().and_then(known_table);
     Ok(StoredProject { name: file.name, reference: file.reference_pass, next_pass_id: file.next_pass_id, passes, merged, merged_table_cut, cleaned, mesh, settings: file.settings, notes: file.notes })
+}
+
+/// Where a pass keeps the stored marker map it was tracked against (Global Marker step 2).
+pub fn marker_map_path(id: u32) -> String {
+    format!("{}/marker_map.json", scancraft_io::project::pass_dir(id))
+}
+
+fn write_marker_map(path: &Path, map: &scancraft_markers::StoredMarkerMap) -> Result<(), String> {
+    let parent = path.parent().ok_or_else(|| format!("{} has no folder", path.display()))?;
+    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let json = serde_json::to_string_pretty(map).map_err(|e| e.to_string())?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, json).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
+/// A pass's stored marker map; a missing or unreadable file means none (the pass keeps its
+/// placement, which is all the project needs; the map only matters for continuing the pass).
+fn read_marker_map(dir: &Path, id: u32) -> Option<Arc<scancraft_markers::StoredMarkerMap>> {
+    let path = dir.join(marker_map_path(id));
+    if !path.is_file() {
+        return None;
+    }
+    match scancraft_markers::StoredMarkerMap::load(&path) {
+        Ok(m) => Some(Arc::new(m)),
+        Err(e) => {
+            log::warn!("the marker map of pass {id} is ignored: {e}");
+            None
+        }
+    }
 }
 
 /// A Plane Cut as the project file keeps it.

@@ -2455,6 +2455,7 @@ impl ScanCraftApp {
                 None => notice,
             });
         }
+        self.know_project_marker_maps();
         if opened.recovered {
             match opened.notice {
                 Some(notice) => self.say(Tone::Warning, format!("Recovered {} · {passes} · {notice}", self.project.name)),

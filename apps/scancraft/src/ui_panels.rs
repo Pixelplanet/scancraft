@@ -1614,6 +1614,7 @@ fn scan_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     if next != choice {
         app.set_mode_choice(next);
     }
+    crate::ui_marker_maps::marker_map_section(app, ui);
     if app.connection.is_none() {
         kit::note(ui, "Connect a scanner to see what it offers and to capture.");
     } else if let Some(reason) = app.mode_blocked() {

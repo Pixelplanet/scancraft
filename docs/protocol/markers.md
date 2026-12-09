@@ -86,14 +86,20 @@ shared change: add the right principal point to `StereoRig` (other stereo work h
    inliers and RMS ≤ 2 mm, else none. The first frame defines the world frame (Fixed at the
    tracker's pose); the map grows with Fixed frames (running mean, merge within 3 mm).
 5. `global`: Global Marker phase 1 records observations; `refine_map` alternates per-frame Kabsch
-   and per-marker averaging (3D bundle adjustment), prunes markers seen < 2 times, re-anchors to
-   the original frame; JSON save/load; phase 2 tracks against the fixed map.
+   and per-marker averaging (3D bundle adjustment), leaves out observations farther than
+   max(0.3 mm, 4 × median) from their marker (partly hidden stickers), prunes markers seen < 2
+   times, re-anchors to the original frame; JSON save/load; phase 2 tracks against the fixed map.
+   `library::StoredMarkerMap` is what the app keeps (name, origin, map; one JSON per map). The app
+   side (Capture Marker Map, library, Revo import, step 2 placement):
+   `docs/reports/2026-12-09-global-marker-workflow.md`.
 6. `map`: tags `Environment` (default) / `OnObject`, `MarkerSet` snapshots and
    `align_marker_sets(source, target, TagFilter::OnObject, ..)` for pass alignment.
 
 ### Using it
 
 ```rust
+// The app chooses the step with PipelineOptions::global_markers (GlobalMarkerStep::Build /
+// CaptureMap / Track(map)); below is the library underneath.
 // Marker / Global Marker phase 1: what scancraft_pipeline::pipeline_for builds.
 let tracker = scancraft_markers::GlobalMarkerSession::phase1(Default::default());
 let (map, observations) = (tracker.map(), tracker.observations()); // handles, before boxing

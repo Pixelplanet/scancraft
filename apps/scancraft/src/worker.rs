@@ -272,6 +272,18 @@ pub fn new_tracker(config: &WorkerConfig) -> SharedTracker {
     })))
 }
 
+/// Where a scan worker leaves its marker tracker's map and observations (Marker / Global Marker
+/// tracking), for the app to refine and store when a marker map capture ends.
+pub type MarkerSlot = Arc<Mutex<Option<(scancraft_markers::SharedMarkerMap, scancraft_markers::SharedObservations)>>>;
+
+/// The Global Marker side of a scan worker: which step of the workflow it runs, and where it
+/// leaves its marker tracker's handles.
+#[derive(Default)]
+pub struct MarkerPlan {
+    pub step: scancraft_pipeline::GlobalMarkerStep,
+    pub slot: Option<MarkerSlot>,
+}
+
 /// Process scan frames until the channel closes or the UI drops its receiver, and say why it
 /// ended. The tracker belongs to the pass and outlives this worker; while `paused` is set frames
 /// are previewed but not registered, so the model only changes while the user is capturing.
@@ -284,15 +296,22 @@ pub async fn scan_worker(
     paused: Arc<AtomicBool>,
     live_ai: Arc<LiveAiState>,
     capture: Option<(crate::capture::SharedCapture, usize)>,
+    markers: MarkerPlan,
 ) -> WorkerEndReason {
     // The scan mode decides how frames become geometry and poses (docs/architecture/scan-sessions.md).
-    let mut pipeline = match scancraft_pipeline::pipeline_for(&scan_config, config.min_mm, config.max_mm) {
+    // A marker map capture (Global Marker step 1) only follows the markers: no surface.
+    let map_capture = markers.step == scancraft_pipeline::GlobalMarkerStep::CaptureMap && scan_config.tracking == scancraft_driver::TrackingMode::GlobalMarker;
+    let options = scancraft_pipeline::PipelineOptions { global_markers: markers.step, ..Default::default() };
+    let mut pipeline = match scancraft_pipeline::pipeline_with(&scan_config, config.min_mm, config.max_mm, &options) {
         Ok(p) => p,
         Err(e) => {
             log::error!("scan worker: {e}");
             return WorkerEndReason::Failed;
         }
     };
+    if let Some(slot) = &markers.slot {
+        *slot.lock().unwrap_or_else(|e| e.into_inner()) = pipeline.marker_handles();
+    }
     let mut ai = LiveAiRunner::new(Arc::clone(&live_ai));
     let mut pose_history: VecDeque<(u64, Transform)> = VecDeque::with_capacity(64);
     let mut depth_history: VecDeque<(u64, DepthMap)> = VecDeque::with_capacity(24);
@@ -436,7 +455,7 @@ pub async fn scan_worker(
         } else if !paused.load(Ordering::Relaxed) && !hold_for_ai {
             let Ok(mut tracker) = tracker.lock() else { break WorkerEndReason::Failed };
             let t0 = std::time::Instant::now();
-            let status = pipeline.process(&frame, &mut tracker);
+            let status = if map_capture { pipeline.markers_only(&frame, &mut tracker) } else { pipeline.process(&frame, &mut tracker) };
             let proc_ms = t0.elapsed().as_secs_f32() * 1000.0;
             if let Some(status) = status {
                 if status.state != scancraft_slam::TrackingState::Lost {
@@ -795,7 +814,7 @@ mod tests {
             let tracker = new_tracker(&worker_config());
             let (frames, rx) = mpsc::channel(4);
             let (tx, updates) = mpsc::channel(64);
-            rt.spawn(scan_worker(rx, tx, worker_config(), config.clone(), tracker.clone(), Arc::new(AtomicBool::new(false)), live.clone(), None));
+            rt.spawn(scan_worker(rx, tx, worker_config(), config.clone(), tracker.clone(), Arc::new(AtomicBool::new(false)), live.clone(), None, MarkerPlan::default()));
             Self { rt, frames, updates, live, tracker, config, motion: MockMotion::default(), next: 1 }
         }
 
@@ -1082,7 +1101,7 @@ mod tests {
         let tracker = new_tracker(&worker_config());
         let (ftx, frx) = mpsc::channel(4);
         let (utx, mut urx) = mpsc::channel(16);
-        rt.spawn(scan_worker(frx, utx, worker_config(), cfg.clone(), tracker.clone(), Arc::new(AtomicBool::new(false)), live.clone(), None));
+        rt.spawn(scan_worker(frx, utx, worker_config(), cfg.clone(), tracker.clone(), Arc::new(AtomicBool::new(false)), live.clone(), None, MarkerPlan::default()));
         let u = rt.block_on(async {
             ftx.send(MockDevice::scan_frame(&cfg, &motion, 1)).await.unwrap();
             urx.recv().await.unwrap()
@@ -1111,7 +1130,7 @@ mod tests {
         let tracker = new_tracker(&worker_config());
         let (ftx, frx) = mpsc::channel(4);
         let (utx, mut urx) = mpsc::channel(64);
-        rt.spawn(scan_worker(frx, utx, worker_config(), cfg.clone(), tracker.clone(), Arc::new(AtomicBool::new(false)), live.clone(), None));
+        rt.spawn(scan_worker(frx, utx, worker_config(), cfg.clone(), tracker.clone(), Arc::new(AtomicBool::new(false)), live.clone(), None, MarkerPlan::default()));
         let motion = MockMotion::default();
         live.act(LiveAction::Include { nx: 0.5, ny: 0.5 });
         let mut first_fused = None;
@@ -1196,6 +1215,7 @@ mod tests {
             Arc::new(AtomicBool::new(false)),
             live.clone(),
             None,
+            MarkerPlan::default(),
         ));
         live.act(LiveAction::Include { nx: 0.5, ny: 0.5 });
         let mut tracked_any = false;

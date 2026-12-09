@@ -465,8 +465,10 @@ unplug while the app runs ([architecture/usb-transport.md](architecture/usb-tran
   The app does not yet tell the user that calibration is running or was refused; it shows no points.
 - **Cross Lines + Color** keeps a second, dense model inside its pose estimator
   (`pipeline/src/dots.rs`); memory on long scans is untested.
-- **Global Marker** runs only its first phase; the scan-markers-then-object workflow and the
-  marker library are not built. **Auto Turntable** (Bluetooth) is not built.
+- **Global Marker**: the two-step workflow (Capture Marker Map or Import Revo Markers…, then
+  captures that track against the chosen map and share its frame) is built and tested on the
+  simulator only (2026-12-09, `docs/reports/2026-12-09-global-marker-workflow.md`); a POP 4 test
+  is next. **Auto Turntable** (Bluetooth) is not built.
 - **Exposure and gain** work in Full-field HD since the register fix and the sliders are enabled
   again (`manual_exposure: true`); the app UI around them was last checked while they were hidden.
 - **Presets other than Normal and Dark** (Face, Shiny, Outdoor) are untested.

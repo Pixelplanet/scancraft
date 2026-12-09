@@ -159,8 +159,11 @@ scanned handheld, on firmware v5.3.94), and the Face / Outdoor presets.
    waiting frame, whose colour partner was already gone; it now hands over the newest.
 4. **IMU.** Off on firmware v5.3.99 (the scanner reports status 0, also to Revo Scan). Tracking
    works without it but loses the motion prior.
-5. **Global Marker workflow** (scan the marker frame first, then the object) and the **Auto
-   Turntable** light source are not built.
+5. ~~**Global Marker workflow**~~ built 2026-12-09 (simulator only, no scanner test yet):
+   Capture Marker Map / Import Revo Markers… keep a marker map in the user's library; Global
+   Marker captures track against the chosen map and share its frame without Align
+   (`docs/reports/2026-12-09-global-marker-workflow.md`). The **Auto Turntable** light source is
+   not built.
 6. **Handheld tests** of VCSEL, Hybrid and Color tracking.
 
 ## 5. How a mode is started (all modes, driver `device.rs::start_stream`)

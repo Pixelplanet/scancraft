@@ -30,6 +30,8 @@ pub(crate) use orient_ops::with_real_normals;
 pub(crate) mod project_ops;
 #[path = "app_tabs.rs"]
 mod tab_ops;
+#[path = "app_marker_maps.rs"]
+pub(crate) mod marker_map_ops;
 pub use orient_ops::{DatumKind, DatumPicking, OrientPreview, ScalePicking};
 pub use project_ops::MarkerUse;
 pub use tab_ops::{ClosePrompt, ProjectTab};
@@ -838,6 +840,9 @@ pub struct ScanCraftApp {
     /// The marker map the running capture's pass had when the capture started (Continue Pass):
     /// the new capture's marker tracker starts empty, so its map is merged into this one.
     capture_markers: Vec<project::PassMarker>,
+    /// Global Marker workflow: the marker map library, the map Global Marker passes track
+    /// against, and a running marker map capture (`app_marker_maps.rs`).
+    pub marker_maps: marker_map_ops::MarkerMaps,
     /// Per pass: which of its markers Make Solid would use (see `marker_use`).
     marker_use: std::sync::Mutex<HashMap<u32, Arc<MarkerUse>>>,
     /// The selected keyframe's points, drawn over the model.
@@ -1058,6 +1063,7 @@ impl ScanCraftApp {
             paused_flag: Arc::new(AtomicBool::new(false)),
             continue_pass: None,
             capture_markers: Vec::new(),
+            marker_maps: marker_map_ops::MarkerMaps::open(marker_map_ops::default_dir()),
             marker_use: Default::default(),
             highlight: None,
             relocated_at: None,
@@ -1589,7 +1595,9 @@ impl ScanCraftApp {
                 id
             }
         };
-        let (target, pass_dir, mut not_recorded) = match self.recording_target(pass) {
+        // A marker map capture keeps only the map: no raw streams.
+        let recording = if self.marker_maps.capturing() { Ok(None) } else { self.recording_target(pass) };
+        let (target, pass_dir, mut not_recorded) = match recording {
             Ok(Some((t, dir))) => (Some(t), Some(dir), None),
             Ok(None) => (None, None, None),
             Err(why) => (None, None, Some(why)),
@@ -2000,8 +2008,16 @@ impl ScanCraftApp {
                             let tracker = worker::new_tracker(&config);
                             let device = self.connection.as_ref().map(|c| c.info.clone());
                             let first = !self.passes.iter().any(|p| p.meta.alignment.is_placed());
-                            let mut meta = PassMeta::new(scan_config.clone(), device, if first { PassStart::Moved } else { self.next_start });
-                            meta.alignment = if first {
+                            // Global Marker step 2: the pass is in the chosen marker map's frame,
+                            // so it shares the placement of every pass tracked against that map.
+                            let marker_map = self.marker_map_for_capture(&scan_config);
+                            let same_map = marker_map.as_ref().and_then(|m| self.placed_pass_on_map(&m.id));
+                            let mut meta = PassMeta::new(scan_config.clone(), device, if first || marker_map.is_some() { PassStart::Moved } else { self.next_start });
+                            meta.marker_map = marker_map;
+                            meta.alignment = if let Some(transform) = same_map {
+                                meta.transform = transform;
+                                AlignState::aligned(project::AlignMethod::MarkerMap, None)
+                            } else if first {
                                 AlignState::Reference
                             } else if meta.start == PassStart::SamePosition {
                                 if self.seed_tracker(&tracker) {
@@ -2013,9 +2029,10 @@ impl ScanCraftApp {
                             } else {
                                 AlignState::Unaligned
                             };
+                            let name = if self.marker_maps.capturing() { "Marker map capture".to_string() } else { format!("Pass {id}") };
                             self.passes.push(ScanPass {
                                 id,
-                                name: format!("Pass {id}"),
+                                name,
                                 layer: CloudLayer::new(PointCloud::new(), generation),
                                 frames: 0,
                                 tracker: tracker.clone(),
@@ -2043,7 +2060,8 @@ impl ScanCraftApp {
                     self.live_ai_status = None;
                     self.live_color_frame_index = None;
                     // The capture record of the pass: one session per capture.
-                    let session = self.begin_capture_record(id, &scan_config, &config, &start, verb == "Continuing");
+                    // A marker map capture keeps no pass and no capture record (only the map).
+                    let session = if self.marker_maps.capturing() { None } else { self.begin_capture_record(id, &scan_config, &config, &start, verb == "Continuing") };
                     self.active_segment = session.as_ref().map(|(_, seg)| *seg);
                     // The recording describes itself from the start (calibration, stream layout,
                     // offsets): after a crash it can still be decoded.
@@ -2054,7 +2072,8 @@ impl ScanCraftApp {
                     let (tx, urx) = mpsc::channel(4);
                     self.updates = Some(urx);
                     self.fps.clear();
-                    let worker = worker::scan_worker(rx, tx, config, scan_config, tracker, self.paused_flag.clone(), Arc::clone(&self.live_ai), session.clone());
+                    let markers = self.marker_plan(id, &scan_config);
+                    let worker = worker::scan_worker(rx, tx, config, scan_config, tracker, self.paused_flag.clone(), Arc::clone(&self.live_ai), session.clone(), markers);
                     // The worker may still log the frame it had queued after the stop wrote the
                     // pass's capture files: write them once more when it ends, and let a save
                     // wait for it (`worker::ScanWorkers`). The event tells the app when a stream
@@ -2078,6 +2097,7 @@ impl ScanCraftApp {
                         // `ended` drops here: the registry entry goes and the app is told.
                     });
                     match &start.not_recorded {
+                        _ if self.marker_maps.capturing() => self.say(Tone::Normal, "Capturing a marker map · move around the work area so every marker is seen from several sides"),
                         Some(why) => self.say(Tone::Warning, format!("{verb} pass {id} · raw streams not recorded: {why}")),
                         None if start.target.is_some() => self.say(Tone::Normal, format!("{verb} pass {id} · recording the raw stream")),
                         None => self.say(Tone::Normal, format!("{verb} pass {id}")),
@@ -2088,12 +2108,16 @@ impl ScanCraftApp {
                         self.capture = Capture::Idle;
                         self.continue_pass = None;
                         self.reserved_pass = None;
+                        self.marker_maps.end_capture();
                     }
                     self.say(Tone::Error, format!("Capture failed: {e}"));
                 }
                 DeviceEvent::ScanStopped => {
+                    let map_capture = self.marker_maps.end_capture();
                     let (points, kept_empty) = self.finish_capture();
-                    if kept_empty {
+                    if let Some(slot) = map_capture {
+                        self.store_captured_marker_map(&slot);
+                    } else if kept_empty {
                         self.say(Tone::Warning, "Capture stopped · no points; the pass is kept for its raw recording (unplaced, not merged)");
                     } else {
                         self.say(Tone::Normal, format!("Capture stopped · {}", point_count(points)));
@@ -2109,7 +2133,12 @@ impl ScanCraftApp {
                     // event still in the queue) is not the running one.
                     self.refresh_pending_final(Some(pass));
                     if self.active_pass == Some(pass) && self.active_segment == Some(segment) && matches!(self.capture, Capture::Running | Capture::Paused) {
+                        let map_capture = self.marker_maps.end_capture();
                         let (points, kept_empty) = self.finish_capture();
+                        if let Some(slot) = map_capture {
+                            // What was seen until the stream ended is still a marker map.
+                            self.store_captured_marker_map(&slot);
+                        }
                         if let Some(conn) = &self.connection {
                             let device = conn.device.clone();
                             self.rt.spawn(async move {
@@ -4113,6 +4142,12 @@ impl ScanCraftApp {
             }
             P::WorkRoot => self.prefs.work_root().display().to_string(),
             P::AiPackFolder => crate::ai_pack::effective_models_dir().parent().map(|d| d.display().to_string()).unwrap_or_default(),
+            // Revo Scan keeps its projects (each with a marker_framework.mkf) under %APPDATA%.
+            P::ImportMarkers => std::env::var_os("APPDATA")
+                .map(|a| std::path::PathBuf::from(a).join("Revopoint").join("RevoScan6").join("Projects"))
+                .filter(|d| d.is_dir())
+                .map(|d| d.display().to_string())
+                .unwrap_or_else(|| self.settings.import_path.clone()),
             P::ExportFile => {
                 self.export_target().display().to_string()
             }
@@ -4151,6 +4186,7 @@ impl ScanCraftApp {
                 self.settings.import_path = first.display().to_string();
                 self.queue_imports(picked.paths);
             }
+            P::ImportMarkers => self.import_revo_markers(&first),
             P::AddProjects | P::AddProjectFolders => {
                 self.settings.add_project_path = first.display().to_string();
                 let (projects, others): (Vec<_>, Vec<_>) = picked.paths.into_iter().partition(|p| crate::storage::OpenTarget::of(p).is_some());
@@ -12765,6 +12801,212 @@ mod tests {
         app.min_free_to_record = (200 << 20, 100 << 20);
         simulator(&mut app, motion);
         app
+    }
+
+    /// world (simulator) <- marker map frame: the map's markers matched to the simulator's true
+    /// sticker centres (Kabsch), from `guess`; and the RMS of the matched markers, mm.
+    fn marker_map_to_world(map: &scancraft_markers::StoredMarkerMap, guess: &Transform) -> (Transform, f32) {
+        let truth: Vec<Vec3> = scancraft_driver::mock::MOCK_MARKERS.iter().map(|m| Vec3::new(m[0], m[1], 0.0)).collect();
+        // Without a guess first (the capture's first processed frame need not be frame 1).
+        let mut tf = scancraft_markers::register(&map.map.positions(), &truth, &scancraft_markers::MatchConfig::default(), None).map_or(*guess, |m| m.transform);
+        let mut rms = f32::INFINITY;
+        for _ in 0..5 {
+            let (src, tgt): (Vec<Vec3>, Vec<Vec3>) = map
+                .map
+                .positions()
+                .into_iter()
+                .filter_map(|p| {
+                    let w = tf.transform_point3(p);
+                    let near = truth.iter().copied().min_by(|a, b| a.distance(w).total_cmp(&b.distance(w)))?;
+                    (near.distance(w) < 8.0).then_some((p, near))
+                })
+                .unzip();
+            let (q, t) = scancraft_slam::kabsch::kabsch_align(&src, &tgt).expect("matched markers");
+            tf = Transform::from_rotation_translation(q, t);
+            rms = (src.iter().zip(&tgt).map(|(s, g)| tf.transform_point3(*s).distance_squared(*g)).sum::<f32>() / src.len() as f32).sqrt();
+        }
+        for p in map.map.positions() {
+            let w = tf.transform_point3(p);
+            let d = truth.iter().map(|t| t.distance(w)).fold(f32::INFINITY, f32::min);
+            if d > 0.3 {
+                println!("  map marker at {w:?}: {d:.3} mm from the nearest sticker");
+            }
+        }
+        (tf, rms)
+    }
+
+    /// Worst rotation (deg) and translation (mm) error of a pass's logged poses, in the project
+    /// frame, against the simulator truth mapped by `project_from_world`; and the frames compared.
+    fn pass_pose_error(app: &ScanCraftApp, id: u32, config: &ScanConfig, motion: &scancraft_driver::mock::MockMotion, project_from_world: &Transform) -> (f32, f32, usize) {
+        let pass = app.passes.iter().find(|p| p.id == id).unwrap();
+        let log = pass.meta.capture.as_ref().unwrap().lock().unwrap();
+        let (mut rot, mut trans, mut n) = (0.0f32, 0.0f32, 0usize);
+        for row in log.rows.iter().filter(|r| r.state == "tracking" || r.state == "slow") {
+            let pose = Transform::from_rotation_translation(glam::Quat::from_array(row.rotation), Vec3::from(row.translation));
+            let got = scancraft_align::compose(&pass.meta.transform, &pose);
+            let want = scancraft_align::compose(project_from_world, &scancraft_driver::MockDevice::scan_truth(config, motion, row.frame));
+            rot = rot.max(want.rotation.angle_between(got.rotation).to_degrees());
+            trans = trans.max(want.translation.distance(got.translation));
+            n += 1;
+        }
+        (rot, trans, n)
+    }
+
+    #[test]
+    fn a_captured_marker_map_is_saved_reopened_and_two_global_marker_passes_land_in_its_frame() {
+        use scancraft_driver::mock::MockMotion;
+        let dir = temp_dir("global-marker");
+        let library = dir.join("marker-maps");
+        let mut app = app();
+        app.marker_maps = marker_map_ops::MarkerMaps::open(library.clone());
+        app.prefs.work_root = Some(dir.join("work"));
+        // Each capture carries on round the scene where the previous one stopped. (At 0.02 rad a
+        // frame the growing map drifted by up to 2.7 mm and took one sticker twice; the default
+        // 0.012 rad keeps it within a few tenths.)
+        let motion = MockMotion::default();
+        simulator_device(&mut app, scancraft_driver::MockDevice::new(DeviceTransport::Virtual { name: "simulated_scanner_0".into() }).with_motion(motion).with_continuing_orbit());
+        let config = ScanConfig { turntable_mode: scancraft_driver::TurntableMode::HandheldFreeform, tracking: scancraft_driver::TrackingMode::GlobalMarker, color_texture: false, ..ScanConfig::default() };
+        app.scan_config.turntable_mode = config.turntable_mode;
+        app.scan_config.tracking = config.tracking;
+        app.scan_config.color_texture = false;
+
+        // Step 1: Capture Marker Map; nothing is fused and no pass is kept, the map is saved.
+        app.marker_maps.next_name = "Desk".into();
+        app.capture_marker_map();
+        pump(&mut app, Duration::from_secs(60), "the marker map capture to start", &|a| a.capture == Capture::Running);
+        assert!(app.marker_maps.capturing());
+        pump(&mut app, Duration::from_secs(240), "marker frames", &|a| a.marker_maps.captured_frames() >= 90);
+        let capture_pass_id = app.active_pass.unwrap();
+        app.stop_scan();
+        pump(&mut app, Duration::from_secs(60), "the capture to stop", &|a| a.capture == Capture::Idle);
+        settle_capture(&mut app, capture_pass_id);
+        assert!(app.passes.is_empty(), "a marker map capture keeps no pass: {}", app.status);
+        assert!(!app.marker_maps.capturing());
+        assert_eq!(app.marker_maps.maps.len(), 1, "{}", app.status);
+        let stored = app.marker_maps.maps[0].clone();
+        assert_eq!(stored.name, "Desk");
+        assert!(stored.len() >= 10, "{} markers: {}", stored.len(), app.status);
+        assert_eq!(app.marker_maps.chosen.as_deref(), Some(stored.id.as_str()));
+        assert!(library.join(stored.file_name()).is_file());
+        assert!(app.status.starts_with("Desk saved"), "{}", app.status);
+        // Accuracy of the map against the simulator's stickers (its frame is the sensor's at the
+        // capture's first frame).
+        let (world_from_map, map_rms) = marker_map_to_world(&stored, &scancraft_driver::MockDevice::scan_truth(&config, &motion, 1));
+        println!("marker map: {} markers, {:.3} mm RMS against the true stickers ({})", stored.len(), map_rms, app.status);
+        assert!(map_rms < 0.3, "map RMS {map_rms} mm");
+
+        // Reopened from the library (as at the next start of the app), and chosen.
+        app.marker_maps = marker_map_ops::MarkerMaps::open(library.clone());
+        assert_eq!(app.marker_maps.maps.len(), 1);
+        assert_eq!(*app.marker_maps.maps[0], *stored, "the library file gives the same map back");
+        assert_eq!(app.marker_maps.chosen, None);
+        app.choose_marker_map(Some(stored.id.clone()));
+
+        // Step 2: two passes, the scanner moving on between them. The first is the reference, the
+        // second takes its placement: no Align.
+        let a = capture_pass(&mut app, config.clone(), 25);
+        let b = capture_pass(&mut app, config.clone(), 25);
+        let pa = app.passes.iter().find(|p| p.id == a).unwrap();
+        let pb = app.passes.iter().find(|p| p.id == b).unwrap();
+        assert_eq!(pa.meta.alignment, AlignState::Reference);
+        assert_eq!(pb.meta.alignment, AlignState::aligned(project::AlignMethod::MarkerMap, None), "{}", app.status);
+        assert_eq!(pb.meta.transform, pa.meta.transform);
+        assert!(pa.meta.marker_map.as_ref().is_some_and(|m| m.id == stored.id) && pb.meta.marker_map.as_ref().is_some_and(|m| m.id == stored.id));
+        assert!(pa.layer.len() > 5_000 && pb.layer.len() > 5_000, "{} / {} points", pa.layer.len(), pb.layer.len());
+        let frames_a = pa.meta.capture.as_ref().unwrap().lock().unwrap().rows.iter().map(|r| r.frame).min().unwrap();
+        let frames_b = pb.meta.capture.as_ref().unwrap().lock().unwrap().rows.iter().map(|r| r.frame).min().unwrap();
+        assert!(frames_b > frames_a + 20, "the second pass sees another part of the orbit ({frames_a}, {frames_b})");
+        let project_from_world = scancraft_align::compose(&pa.meta.transform, &world_from_map.inverse());
+        for (name, id) in [("first", a), ("second", b)] {
+            let (rot, trans, n) = pass_pose_error(&app, id, &config, &motion, &project_from_world);
+            println!("{name} pass: {n} tracked frames, pose error max {rot:.3} deg / {trans:.3} mm against the simulator truth");
+            assert!(n >= 20, "{name}: {n} tracked frames");
+            assert!(rot < 0.5 && trans < 1.5, "{name}: {rot} deg / {trans} mm");
+        }
+
+        // Saved and opened again: the passes keep their map and placement, and the map is listed
+        // even where the library lost it.
+        let folder = dir.join("Desk project");
+        app.save_project(folder.clone());
+        wait_for_jobs(&mut app, Duration::from_secs(60));
+        assert!(folder.join(project::marker_map_path(a)).is_file() && folder.join(project::marker_map_path(b)).is_file(), "{}", app.status);
+        release(&mut app);
+        std::fs::remove_dir_all(&library).unwrap();
+        let mut other = self::app();
+        other.marker_maps = marker_map_ops::MarkerMaps::open(library.clone());
+        other.prefs.work_root = Some(dir.join("work"));
+        other.open_project(folder.clone());
+        wait_for_jobs(&mut other, Duration::from_secs(60));
+        assert_eq!(other.passes.len(), 2, "{}", other.status);
+        let ob = other.passes.iter().find(|p| p.id == b).unwrap();
+        assert_eq!(ob.meta.alignment, AlignState::aligned(project::AlignMethod::MarkerMap, None));
+        assert_eq!(ob.meta.marker_map.as_deref(), Some(&*stored));
+        assert!(other.marker_maps.get(&stored.id).is_some(), "the project's map is listed");
+        release(&mut other);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A Revo Scan `marker_framework.mkf` (version 3, 104-byte records) with these centres.
+    fn write_mkf(path: &std::path::Path, centres: &[[f64; 3]]) {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&3u32.to_le_bytes());
+        bytes.extend_from_slice(&(centres.len() as u32).to_le_bytes());
+        for c in centres {
+            let mut rec = [0u8; 104];
+            for (k, v) in c.iter().chain([0.0, 0.0, 1.0].iter()).enumerate() {
+                rec[k * 8..k * 8 + 8].copy_from_slice(&v.to_le_bytes());
+            }
+            rec[48..52].copy_from_slice(&(-1i32).to_le_bytes());
+            rec[92..96].copy_from_slice(&3.0f32.to_le_bytes());
+            bytes.extend_from_slice(&rec);
+        }
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn revo_markers_import_as_a_marker_map_named_after_their_project() {
+        let dir = temp_dir("revo-markers");
+        let mut app = app();
+        app.marker_maps = marker_map_ops::MarkerMaps::open(dir.join("library"));
+        let centres = [[10.0, 0.0, 0.0], [60.0, 5.0, 1.0], [30.0, 50.0, 0.0], [-20.0, 40.0, 2.0], [-35.0, -10.0, 0.5], [5.0, -45.0, 0.0]];
+        let file = dir.join("Bracket").join("marker_framework.mkf");
+        write_mkf(&file, &centres);
+        app.import_revo_markers(&file);
+        assert_eq!(app.marker_maps.maps.len(), 1, "{}", app.status);
+        let map = app.marker_maps.maps[0].clone();
+        assert_eq!(map.name, "Bracket");
+        assert_eq!(map.origin, scancraft_markers::MapOrigin::Imported { file: "marker_framework.mkf".into() }, "only the file name, no path");
+        assert_eq!(map.map.positions(), centres.iter().map(|c| Vec3::new(c[0] as f32, c[1] as f32, c[2] as f32)).collect::<Vec<_>>());
+        assert!((map.map.markers[0].diameter_mm - 6.0).abs() < 1e-6);
+        assert_eq!(app.marker_maps.chosen.as_deref(), Some(map.id.as_str()));
+        assert!(app.marker_maps.in_library(&map));
+        // A typed name wins; too few markers are refused; a broken file is refused.
+        app.marker_maps.next_name = "Wall".into();
+        write_mkf(&dir.join("x").join("few.mkf"), &centres[..3]);
+        app.import_revo_markers(&dir.join("x").join("few.mkf"));
+        assert_eq!(app.marker_maps.maps.len(), 1);
+        assert!(app.status.contains("3 markers"), "{}", app.status);
+        std::fs::write(dir.join("x").join("broken.mkf"), [1u8, 2, 3]).unwrap();
+        app.import_revo_markers(&dir.join("x").join("broken.mkf"));
+        assert_eq!(app.marker_maps.maps.len(), 1);
+        assert!(app.status.starts_with("Not imported"), "{}", app.status);
+        app.import_revo_markers(&file);
+        assert_eq!(app.marker_maps.maps.last().unwrap().name, "Wall");
+        // Delete Marker Map removes the chosen one from the library folder.
+        let wall = app.marker_maps.chosen.clone().unwrap();
+        let path = app.marker_maps.dir.join(app.marker_maps.get(&wall).unwrap().file_name());
+        app.delete_marker_map(&wall);
+        assert!(!path.exists() && app.marker_maps.get(&wall).is_none() && app.marker_maps.chosen.is_none());
+        // A map chosen for Global Marker tracking makes a capture track against it; other modes
+        // and no choice do not.
+        app.choose_marker_map(Some(map.id.clone()));
+        let gm = ScanConfig { tracking: scancraft_driver::TrackingMode::GlobalMarker, ..ScanConfig::default() };
+        assert!(app.marker_map_for_capture(&gm).is_some());
+        assert!(app.marker_map_for_capture(&ScanConfig { tracking: scancraft_driver::TrackingMode::Marker, ..ScanConfig::default() }).is_none());
+        app.choose_marker_map(None);
+        assert!(app.marker_map_for_capture(&gm).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn simulator_device(app: &mut ScanCraftApp, device: scancraft_driver::MockDevice) {

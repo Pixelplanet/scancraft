@@ -43,6 +43,7 @@ mod single_instance;
 mod storage;
 mod ui_ai;
 mod ui_history;
+mod ui_marker_maps;
 mod ui_orient;
 mod ui_panels;
 mod ui_shell;
@@ -450,6 +451,7 @@ impl eframe::App for ScanCraft {
         ui_shell::orphan_captures_prompt(&mut self.app, &ctx);
         ui_shell::lock_prompt(&mut self.app, &ctx);
         ui_shell::conflict_prompt(&mut self.app, &ctx);
+        ui_marker_maps::delete_prompt(&mut self.app, &ctx);
         ui_shell::close_prompt(&mut self.app, &ctx);
         ui_panels::save_project_modal(&mut self.app, &ctx);
         // Save All on quit has saved everything: close, once a capture (if any) has ended through

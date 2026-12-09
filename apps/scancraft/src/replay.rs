@@ -360,7 +360,12 @@ pub fn replay_pass(dir: &std::path::Path, id: u32, which: ReplayFrames) -> Resul
         };
         let config: ScanConfig = s.and_then(|s| serde_json::from_value(s.scan_config.clone()).ok()).unwrap_or_else(|| first_config.clone());
         let (min_mm, max_mm) = window(s.map(|s| &s.settings).filter(|v| !v.is_null()).unwrap_or(&record.settings));
-        let options = scancraft_pipeline::PipelineOptions { laser: laser_choice(s, &log.calibration), ..Default::default() };
+        // A pass tracked against a stored marker map (Global Marker step 2) replays against it.
+        let global_markers = match scancraft_markers::StoredMarkerMap::load(&dir.join(crate::project::marker_map_path(id))) {
+            Ok(map) if config.tracking == scancraft_driver::TrackingMode::GlobalMarker => scancraft_pipeline::GlobalMarkerStep::Track(map.map),
+            _ => scancraft_pipeline::GlobalMarkerStep::Build,
+        };
+        let options = scancraft_pipeline::PipelineOptions { laser: laser_choice(s, &log.calibration), global_markers, ..Default::default() };
         let mut pipeline = scancraft_pipeline::pipeline_with(&config, min_mm, max_mm, &options)?;
         let format = s.and_then(|s| s.stream.get("format")).and_then(|f| f.as_str()).unwrap_or(scancraft_driver_revopoint::offline::STREAM_FORMAT).to_string();
         let mut next = 0usize;
