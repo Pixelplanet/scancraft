@@ -101,7 +101,12 @@ drops pixels with a depth step > 1.5 mm + 0.4 % of depth per pixel within 2 px, 
 holes (used by `OnDeviceDepth` and `Tracker::register_depth`). The fused model
 (`scancraft_slam::SurfaceModel`) keeps per surfel `Σ|cos view angle|` and the normal agreement;
 confidence = their product. A surfel is output if confidence >= 2.5 or the summed confidence of its
-3 x 3 x 3 coarse cells (4 point spacings wide) is >= 24. Each keyframe stores a 1/4-resolution
+3 x 3 x 3 coarse cells (4 point spacings wide) is >= 24. Pose-led passes (laser lines) additionally
+require that neighbourhood to have been seen from scanner positions at least 4 mm apart
+(`SurfaceFilter::min_view_spread_mm`): a wrong line pairing makes a dense sheet from one viewpoint
+that the support rule alone would keep, while a real surface stays put in the world as the scanner
+moves. Dense depth sources (Full-field HD, VCSEL, Hybrid) leave the rule off and keep their output
+unchanged. Each keyframe stores a 1/4-resolution
 conservative free-space view (`FreeSpaceView`, 40 KB) and carves both the fused and the registration
 model; rebuilds replay the same carving. Outputs can now shrink: `Tracker::model_revision()` /
 `take_update()` (Append | Replace) / `SurfaceModel::withdrawn_pending()` tell consumers when to

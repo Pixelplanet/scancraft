@@ -647,6 +647,9 @@ pub async fn scan_worker_in(
             Err(mpsc::error::TrySendError::Closed(_)) => break WorkerEndReason::Failed,
         }
     };
+    // The pass is over: laser lines write the marker-verified pairings they collected since the
+    // last save (and apply a refinement still running), so nothing collected is lost.
+    pipeline.finish();
     if let (Some((c, seg)), Some(summary)) = (capture.as_ref(), ai.summary()) {
         if let Ok(mut log) = c.lock() {
             if let Some(s) = log.record.captures.get_mut(*seg) {

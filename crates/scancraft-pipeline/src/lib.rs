@@ -32,6 +32,9 @@ pub trait DepthSource: Send {
     fn name(&self) -> &'static str;
     /// `None` if the frame yields no usable geometry.
     fn process(&mut self, frame: &SensorFrame) -> Option<FrameGeometry>;
+    /// Ends the pass: sources that keep state between passes write it here (laser lines keep the
+    /// marker-verified pairings; a replay of a pass never writes anything).
+    fn finish(&mut self) {}
     /// True if the sensor stays still while the object moves (turntable capture). The pipeline
     /// then gives the tracker no IMU motion prior: the IMU measures the scanner, not the object.
     fn sensor_static(&self) -> bool {
@@ -286,6 +289,10 @@ impl DepthSource for LaserLines {
         (!result.cloud.is_empty()).then_some(FrameGeometry { cloud: result.cloud, depth: None })
     }
 
+    fn finish(&mut self) {
+        self.0.finish();
+    }
+
     fn laser_planes(&self) -> Option<(&scancraft_laser::PlanesOrigin, Option<&scancraft_laser::planes::LaserPlaneSet>)> {
         Some((self.0.origin(), self.0.start_planes()))
     }
@@ -371,6 +378,13 @@ impl PassPipeline {
     /// instead of replacing the depth image.
     pub fn selects_volume(&self) -> bool {
         self.depth.selects_volume()
+    }
+
+    /// Ends the pass: lets the depth source write what it keeps between passes (laser lines: the
+    /// marker-verified pairings, [`scancraft_laser::LaserLineDepth::finish`]). Called when the
+    /// frames stop, live; a replay uses `Given` / `Online` planes, which never write.
+    pub fn finish(&mut self) {
+        self.depth.finish();
     }
 
     /// Like [`process`](Self::process), but the pose is found on `frame` as it is (the whole

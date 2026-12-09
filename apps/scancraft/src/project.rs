@@ -9,7 +9,7 @@ use scancraft_align::{PassCloud, Quality, View};
 use scancraft_core::{Mesh, Point3D, PointCloud, Transform};
 use scancraft_driver::{DeviceInfo, LightSource, ScanConfig};
 use scancraft_io::project::{self as files, AlignmentRecord, KeyframeRecord, MarkerRecord, OutputRecord, PassRecord, ProjectFile};
-use scancraft_slam::{Keyframe, KeyframeData, SeedView, Tracker, TrackerConfig};
+use scancraft_slam::{Keyframe, KeyframeData, NoiseConfig, SeedView, SurfaceFilter, Tracker, TrackerConfig, POSE_LED_MIN_VIEW_SPREAD_MM};
 
 use crate::model::{AlignCheck, KeyframeInfo, SharedTracker};
 
@@ -389,9 +389,20 @@ pub fn default_weight(light: LightSource) -> f32 {
 
 /// The tracker settings of a pass captured with `scan_config` on `device`.
 pub fn tracker_config(scan_config: &ScanConfig, device: Option<&DeviceInfo>) -> TrackerConfig {
+    // Pose-led (laser-line) passes output only surface confirmed from spread-out scanner
+    // positions; a rebuilt tracker (an opened or replayed pass) must start with the same rule.
+    // Live passes set it at their first pose-led frame (`Tracker::register_pose_led`).
+    let pose_led = matches!(scan_config.light, LightSource::CrossLines | LightSource::SingleLine);
     TrackerConfig {
         fusion_voxel_mm: scan_config.accuracy.point_pitch_mm(),
         imu_to_sensor: device.and_then(|d| d.imu_to_sensor).map(Quat::from_array),
+        noise: NoiseConfig {
+            surface: SurfaceFilter {
+                min_view_spread_mm: if pose_led { POSE_LED_MIN_VIEW_SPREAD_MM } else { 0.0 },
+                ..SurfaceFilter::default()
+            },
+            ..NoiseConfig::default()
+        },
         ..TrackerConfig::default()
     }
 }
@@ -1410,6 +1421,22 @@ mod tests {
     use scancraft_core::PointCloud;
 
     /// A tracker fed with synthetic views of the test object.
+    #[test]
+    fn a_laser_pass_tracker_starts_with_the_pose_spread_output_rule() {
+        for light in [LightSource::CrossLines, LightSource::SingleLine] {
+            let config = ScanConfig { light, ..ScanConfig::default() };
+            assert_eq!(
+                tracker_config(&config, None).noise.surface.min_view_spread_mm,
+                POSE_LED_MIN_VIEW_SPREAD_MM,
+                "{light:?} is pose-led"
+            );
+        }
+        for light in [LightSource::FullFieldHd, LightSource::VcselRapid, LightSource::HybridHd] {
+            let config = ScanConfig { light, ..ScanConfig::default() };
+            assert_eq!(tracker_config(&config, None).noise.surface.min_view_spread_mm, 0.0, "{light:?} is dense depth");
+        }
+    }
+
     fn tracker_for(views: &[Transform]) -> Tracker {
         let obj = synthetic::object(1.0);
         let mut rng = scancraft_align::cloud::Rng::new(1);
