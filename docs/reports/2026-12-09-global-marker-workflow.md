@@ -120,6 +120,12 @@ left out (unit test `refinement_leaves_out_observations_millimetres_off`).
 6. Maps are per user, not shared between PCs; a project carries copies of the maps its passes
    used.
 
+**Storage for the planned additions (open-issues §4.9).** Maps are named library entries with a
+stable id (`<library>/<id>.markermap.json`), and each pass records the map it used (a full copy
+with that id in `pass-<id>/marker_map.json`). Unknown fields are ignored on load, so optional
+setup geometry (table, board, marker blocks) for the planned Clean subtraction can be added beside
+the markers later.
+
 ## 5. Screenshots
 
 One `--auto` run of the debug build on the simulator (1500 × 950 points; screenshots outside the

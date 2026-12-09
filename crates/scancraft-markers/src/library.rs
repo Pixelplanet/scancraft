@@ -37,6 +37,11 @@ pub enum MapOrigin {
 }
 
 /// One marker map of the library.
+///
+/// Room for later (open-issues §4.9): unknown fields are ignored on load, so the geometry of a
+/// setup (table or board surface, marker blocks) can be added as an optional field beside `map`
+/// without a format change; every pass keeps its own copy (`pass-<id>/marker_map.json`) with the
+/// id of the library entry it used.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StoredMarkerMap {
     #[serde(default = "stored_version")]
