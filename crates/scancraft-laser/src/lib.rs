@@ -1518,6 +1518,32 @@ impl LaserLineDepth {
 }
 
 #[cfg(test)]
+mod metro_plane_tests {
+    use super::*;
+
+    fn plane_at(normal: Vec3, offset: f32) -> planes::LaserPlane {
+        planes::LaserPlane { normal: normal.to_array(), offset, family: 1, support: 20 }
+    }
+
+    /// The MetroPlusPlanes duplicate test: same line within 1 deg and 1 mm, not beyond, and the
+    /// same plane with the opposite normal sign counts once.
+    #[test]
+    fn a_plane_counts_as_a_model_plane_within_one_degree_and_one_millimetre() {
+        let n = Vec3::new(1.0, -0.5, 0.1).normalize();
+        let base = plane_at(n, 52.0);
+        assert!(planes_near(&base, &base));
+        let (e, _) = n.any_orthonormal_pair();
+        let turned = |deg: f32| (n + e * deg.to_radians().tan()).normalize();
+        assert!(planes_near(&base, &plane_at(turned(0.5), 52.0)), "0.5 deg");
+        assert!(!planes_near(&base, &plane_at(turned(2.0), 52.0)), "2 deg");
+        assert!(planes_near(&base, &plane_at(n, 52.8)), "0.8 mm");
+        assert!(!planes_near(&base, &plane_at(n, 54.0)), "2 mm");
+        let flipped = planes::LaserPlane { normal: (-n).to_array(), offset: -52.0, ..base };
+        assert!(planes_near(&base, &flipped), "the other normal sign is the same plane");
+    }
+}
+
+#[cfg(test)]
 mod faint_tests {
     use super::*;
 
