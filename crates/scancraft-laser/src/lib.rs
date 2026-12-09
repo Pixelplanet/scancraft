@@ -527,6 +527,76 @@ impl FaintLines {
     }
 }
 
+/// Lines in both images of a frame, linked and rectified, plus all geometrically possible
+/// pairings. Stateless: only `params` and `pattern` are read, so several frames can be extracted
+/// on worker threads at once (`scancraft-pipeline`'s `FramePreparer`).
+pub fn extract_lines(frame: &SensorFrame, params: &LaserParams, pattern: Pattern) -> Option<FrameLines> {
+    extract_lines_with(frame, params, pattern, false)
+}
+
+/// [`extract_lines`], with the left and right images extracted on two threads. Worth it when
+/// this is the only extraction thread; with several frames in flight the frame pool already
+/// fills the cores, and the extra threads only fight over them.
+pub fn extract_lines_split(frame: &SensorFrame, params: &LaserParams, pattern: Pattern) -> Option<FrameLines> {
+    extract_lines_with(frame, params, pattern, true)
+}
+
+fn extract_lines_with(frame: &SensorFrame, params: &LaserParams, pattern: Pattern, split_sides: bool) -> Option<FrameLines> {
+    let ir = frame.ir.as_ref()?;
+    let right = ir.right.as_ref()?;
+    let rig = ir.rig.as_ref()?;
+    let (w, h) = (ir.left.width as usize, ir.left.height as usize);
+    if ir.left.channels != 1 || right.channels != 1 || ir.left.data.len() != w * h || right.data.len() != w * h {
+        return None;
+    }
+    let (cam_l, cam_r) = match (&rig.rectification, ir.rectified) {
+        (Some(r), false) => (Some(&r.left), Some(&r.right)),
+        (_, true) => (None, None),
+        (None, false) => return None,
+    };
+    let p = params;
+    let t0 = std::time::Instant::now();
+    let (lp, rp) = if split_sides {
+        std::thread::scope(|scope| {
+            let r = scope.spawn(|| steger::extract(&right.data, w, h, &p.steger, 0));
+            let l = steger::extract(&ir.left.data, w, h, &p.steger, 0);
+            (l, r.join().expect("laser line extraction thread"))
+        })
+    } else {
+        (steger::extract(&ir.left.data, w, h, &p.steger, 0), steger::extract(&right.data, w, h, &p.steger, 0))
+    };
+    let t1 = std::time::Instant::now();
+    let lc = chains::link(&lp, w, h, cam_l, p.link_px, p.min_chain);
+    let rc = chains::link(&rp, w, h, cam_r, p.link_px, p.min_chain);
+    let t2 = std::time::Instant::now();
+    let geo = Rectified::from_rig(rig);
+    let (cands, rejects) = stereo::candidates_with_rejects(&lc, &rc, &geo, p.z_min, p.z_max, p.min_chain / 2, pattern == Pattern::Cross);
+    let ms = |a: std::time::Instant, b: std::time::Instant| (b - a).as_secs_f64() * 1e3;
+    log::debug!(
+        "laser lines: {} + {} samples, {} + {} chains, {} candidates; extract {:.0} ms, link {:.0}, pair {:.0}",
+        lp.len(),
+        rp.len(),
+        lc.len(),
+        rc.len(),
+        cands.len(),
+        ms(t0, t1),
+        ms(t1, t2),
+        ms(t2, std::time::Instant::now())
+    );
+    let stats = FrameStats {
+        left_samples: lp.len(),
+        right_samples: rp.len(),
+        left_chains: lc.len(),
+        right_chains: rc.len(),
+        candidates: cands.len(),
+        left_chains_by_family: [lc.iter().filter(|c| c.slope > 0.0).count(), lc.iter().filter(|c| c.slope <= 0.0).count()],
+        left_chains_paired: cands.iter().map(|c| c.left).collect::<std::collections::BTreeSet<_>>().len(),
+        rejects,
+        ..Default::default()
+    };
+    Some(FrameLines { left: lc, right: rc, candidates: cands, geometry: geo, stats })
+}
+
 /// Turns IR pairs with laser lines into sparse point clouds.
 pub struct LaserLineDepth {
     pub params: LaserParams,
@@ -827,52 +897,7 @@ impl LaserLineDepth {
 
     /// Lines in both images, linked and rectified, plus all geometrically possible pairings.
     pub fn candidates(&self, frame: &SensorFrame) -> Option<FrameLines> {
-        let ir = frame.ir.as_ref()?;
-        let right = ir.right.as_ref()?;
-        let rig = ir.rig.as_ref()?;
-        let (w, h) = (ir.left.width as usize, ir.left.height as usize);
-        if ir.left.channels != 1 || right.channels != 1 || ir.left.data.len() != w * h || right.data.len() != w * h {
-            return None;
-        }
-        let (cam_l, cam_r) = match (&rig.rectification, ir.rectified) {
-            (Some(r), false) => (Some(&r.left), Some(&r.right)),
-            (_, true) => (None, None),
-            (None, false) => return None,
-        };
-        let p = &self.params;
-        let t0 = std::time::Instant::now();
-        let lp = steger::extract(&ir.left.data, w, h, &p.steger, 0);
-        let rp = steger::extract(&right.data, w, h, &p.steger, 0);
-        let t1 = std::time::Instant::now();
-        let lc = chains::link(&lp, w, h, cam_l, p.link_px, p.min_chain);
-        let rc = chains::link(&rp, w, h, cam_r, p.link_px, p.min_chain);
-        let t2 = std::time::Instant::now();
-        let geo = Rectified::from_rig(rig);
-        let (cands, rejects) = stereo::candidates_with_rejects(&lc, &rc, &geo, p.z_min, p.z_max, p.min_chain / 2, self.pattern == Pattern::Cross);
-        let ms = |a: std::time::Instant, b: std::time::Instant| (b - a).as_secs_f64() * 1e3;
-        log::debug!(
-            "laser lines: {} + {} samples, {} + {} chains, {} candidates; extract {:.0} ms, link {:.0}, pair {:.0}",
-            lp.len(),
-            rp.len(),
-            lc.len(),
-            rc.len(),
-            cands.len(),
-            ms(t0, t1),
-            ms(t1, t2),
-            ms(t2, std::time::Instant::now())
-        );
-        let stats = FrameStats {
-            left_samples: lp.len(),
-            right_samples: rp.len(),
-            left_chains: lc.len(),
-            right_chains: rc.len(),
-            candidates: cands.len(),
-            left_chains_by_family: [lc.iter().filter(|c| c.slope > 0.0).count(), lc.iter().filter(|c| c.slope <= 0.0).count()],
-            left_chains_paired: cands.iter().map(|c| c.left).collect::<std::collections::BTreeSet<_>>().len(),
-            rejects,
-            ..Default::default()
-        };
-        Some(FrameLines { left: lc, right: rc, candidates: cands, geometry: geo, stats })
+        extract_lines(frame, &self.params, self.pattern)
     }
 
     /// Collects the candidates of the first laser frames and, with enough of them, looks for a
@@ -1073,6 +1098,15 @@ impl LaserLineDepth {
     /// Full processing of one frame. `None` if the frame has no IR pair or no rig; an empty cloud
     /// while the planes are still being calibrated.
     pub fn process(&mut self, frame: &SensorFrame) -> Option<LaserFrame> {
+        let lines = self.candidates(frame)?;
+        self.process_prepared(frame, lines)
+    }
+
+    /// Everything [`process`](Self::process) does before the frame's images are used: loads the
+    /// plane cache and the stored pairings, and checks the stored planes against this rig. The
+    /// frame's lines may already have been extracted on a worker thread; none of this state
+    /// affects the extraction (it only reads [`LaserParams`] and the pattern).
+    fn prepare_frame(&mut self, frame: &SensorFrame) {
         if self.use_cache && self.planes.is_none() && self.planes_file.is_none() {
             // First frame: the planes calibrated earlier for this scanner, if any.
             self.planes_file = frame.ir.as_ref().and_then(|ir| ir.rig.as_ref()).and_then(|rig| planes_cache_file(self.pattern, rig));
@@ -1146,7 +1180,16 @@ impl LaserLineDepth {
         if self.origin == PlanesOrigin::Unknown {
             self.origin = PlanesOrigin::Online;
         }
-        let FrameLines { left: lc, right: rc, candidates: cands, mut stats, geometry, .. } = self.candidates(frame)?;
+    }
+
+    /// [`process`](Self::process) for a frame whose lines were extracted already
+    /// ([`extract_lines`], e.g. on a worker thread ahead of this sequential stage). The result
+    /// is identical to [`process`](Self::process): extraction only reads `params` and the
+    /// pattern, which the frame-by-frame state here never changes.
+    pub fn process_prepared(&mut self, frame: &SensorFrame, lines: FrameLines) -> Option<LaserFrame> {
+        self.prepare_frame(frame);
+        let FrameLines { left: lc, right: rc, candidates: cands, mut stats, geometry, .. } = lines;
+        let metro_only = self.metro_only();
         self.baseline_mm = geometry.baseline_mm;
         // Cross lines only: one single line gives a few pairings per frame however bright it is.
         if !metro_only && self.planes.is_none() && self.pattern == Pattern::Cross {
