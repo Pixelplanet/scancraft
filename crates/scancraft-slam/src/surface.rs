@@ -534,9 +534,10 @@ mod tests {
         patch_seen_from(&mut m, Vec3::new(0.0, 100.0, 0.0), 30, 0.6, Vec3::new(0.0, 0.0, 0.0));
         patch_seen_from(&mut m, Vec3::new(0.0, 100.0, 0.0), 30, 0.6, Vec3::new(8.0, 0.0, 0.0));
         // A stray sheet: dense enough to be supported on its own, but seen over three consecutive
-        // frames from nearly the same place (it moves with the scanner, not with the world).
+        // frames from nearly the same place; the sheet moves with the scanner (a wrong depth moves
+        // the world point with the viewpoint), so it stays in the same neighbourhood.
         for view in [Vec3::ZERO, Vec3::new(0.3, 0.0, 0.0), Vec3::new(0.0, 0.3, 0.0)] {
-            patch_seen_from(&mut m, Vec3::new(0.0, 50.0, 0.0), 30, 0.6, view);
+            patch_seen_from(&mut m, Vec3::new(0.0, 50.0, 0.0) + view, 30, 0.6, view);
         }
         m.refresh();
         assert_eq!(m.len(), 900, "the plane is output, the single-view sheet is not");
