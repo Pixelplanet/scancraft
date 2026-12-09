@@ -5,7 +5,7 @@ use glam::Vec3;
 use scancraft_core::StereoRig;
 
 /// Rectified pair geometry (full precision copy of what triangulation needs).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Rectified {
     pub f: f32,
     pub cx_left: f32,

@@ -517,9 +517,15 @@ impl LaserPlaneSet {
     /// Best plane for a candidate: (plane index, fraction of points within `tol_mm`, rms).
     /// Planes of family 0 (single line) match candidates of either slope.
     pub fn best_fit(&self, family: i8, points: &[Vec3], tol_mm: f32) -> Option<(usize, f32, f32)> {
+        self.best_fit_where(family, points, tol_mm, |_, _| true)
+    }
+
+    /// [`best_fit`](Self::best_fit) among planes the predicate accepts; the returned index is
+    /// into this set (also for planes the predicate rejects).
+    pub fn best_fit_where(&self, family: i8, points: &[Vec3], tol_mm: f32, keep: impl Fn(usize, &LaserPlane) -> bool) -> Option<(usize, f32, f32)> {
         let mut best: Option<(usize, f32, f32)> = None;
         for (k, pl) in self.planes.iter().enumerate() {
-            if pl.family != family && pl.family != 0 {
+            if (pl.family != family && pl.family != 0) || !keep(k, pl) {
                 continue;
             }
             let mut inl = 0usize;

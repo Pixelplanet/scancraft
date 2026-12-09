@@ -28,6 +28,72 @@ use stereo::Rectified;
 /// planes are kept per scanner in the user's data directory ([`planes_cache_file`]).
 pub const PLANES_ENV: &str = "SCANCRAFT_LASER_PLANES";
 
+/// Environment variable choosing how a left line gets its right partner in Cross Lines:
+/// `planes` (ScanCraft's calibrated light planes, the default), `metro` (the factory model
+/// `metroExtra.bin` only) or `metro+planes` (the model first, calibrated planes that are not near
+/// a model plane for the lines the model does not explain). Read when a [`LaserLineDepth`] is
+/// made; [`LaserParams::pairing`] can also be set directly.
+pub const PAIRING_ENV: &str = "SCANCRAFT_LASER_PAIRING";
+
+/// How a left line gets its right partner (Cross Lines; the single-line pattern always uses its
+/// one light plane).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PairingMode {
+    /// ScanCraft's calibrated light planes (the default, unchanged behaviour).
+    #[default]
+    Planes,
+    /// The scanner's own UV-to-UV model (`metroExtra.bin`): a candidate fits if its right samples
+    /// land on the column the model predicts for one of the 15 lines. Lines the model does not
+    /// explain are dropped.
+    Metro,
+    /// The model first; a candidate no model line explains is tested against the calibrated planes
+    /// that are not within [`METRO_PLANE_TOL_DEG`] / [`METRO_PLANE_TOL_MM`] of a model plane.
+    MetroPlusPlanes,
+}
+
+impl PairingMode {
+    /// Parses [`PAIRING_ENV`]'s value (`planes`, `metro`, `metro+planes`; case-insensitive).
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().replace(' ', "").as_str() {
+            "planes" | "plane" => Some(Self::Planes),
+            "metro" => Some(Self::Metro),
+            "metro+planes" | "metroplanes" | "metroplusplanes" => Some(Self::MetroPlusPlanes),
+            _ => None,
+        }
+    }
+
+    /// The mode named in [`PAIRING_ENV`], or [`Planes`](Self::Planes) when the variable is unset
+    /// or names no mode.
+    pub fn from_env() -> Self {
+        std::env::var(PAIRING_ENV).ok().and_then(|v| Self::parse(&v)).unwrap_or_default()
+    }
+}
+
+/// Largest median |predicted - detected| right column for a candidate to fit a model line, px.
+/// The decode measured 0.35-0.61 px medians on Revo's calibration images (90 % of chains within
+/// 1.26 px); the neighbouring line is ~25-80 px away over the working range, so there is ample
+/// room. Generous on purpose: the model is extrapolated past the rows Revo checked, and a wrong
+/// pairing misses by tens of pixels.
+pub const METRO_TOLERANCE_PX: f32 = 1.5;
+
+/// Share of a candidate's samples that must be within [`METRO_TOLERANCE_PX`] of a model line's
+/// prediction (a ragged chain whose median passes can still be two lines' fragments).
+pub const METRO_MIN_FRACTION: f32 = 0.75;
+
+/// Fewest samples a model-line test needs.
+pub const METRO_MIN_SAMPLES: usize = 8;
+
+/// A chosen model pairing keeps its samples up to this multiple of [`METRO_TOLERANCE_PX`] (like
+/// the plane path's `2 * plane_tolerance_mm` band, it drops samples whose right match is off).
+pub const METRO_KEEP_FACTOR: f32 = 2.0;
+
+/// A calibrated plane within this angle of a model plane (and [`METRO_PLANE_TOL_MM`]) is that
+/// model line, and is not used again by [`PairingMode::MetroPlusPlanes`], degrees.
+pub const METRO_PLANE_TOL_DEG: f32 = 1.0;
+
+/// Offset difference within which a calibrated plane is a model plane, mm.
+pub const METRO_PLANE_TOL_MM: f32 = 1.0;
+
 /// Most planes per family a cross-line calibration may find. The POP 4 shows ~30 parallel lines
 /// per family (`docs/protocol/laser.md`), about 15 of them in the working range; over 40 means
 /// lines were split into duplicates (seen with over-bright frames).
@@ -207,6 +273,10 @@ pub struct LaserParams {
     pub normal_radius_mm: f32,
     /// Frames collected before the planes are calibrated online.
     pub calibration_frames: usize,
+    /// How a left line gets its right partner (cross lines). Set from [`PAIRING_ENV`] by the
+    /// constructors unless a caller overrides it; a mode that needs the factory model falls back
+    /// to [`PairingMode::Planes`] when no model was given ([`LaserLineDepth::set_metro`]).
+    pub pairing: PairingMode,
 }
 
 impl Default for LaserParams {
@@ -221,8 +291,22 @@ impl Default for LaserParams {
             plane_tolerance_mm: 0.6,
             normal_radius_mm: 12.0,
             calibration_frames: 40,
+            pairing: PairingMode::Planes,
         }
     }
+}
+
+/// [`LaserParams::default`] with [`PAIRING_ENV`] applied (the constructors of
+/// [`LaserLineDepth`] use this; the environment is read once per depth source).
+fn params_from_env() -> LaserParams {
+    let mut params = LaserParams::default();
+    if let Ok(value) = std::env::var(PAIRING_ENV) {
+        match PairingMode::parse(&value) {
+            Some(mode) => params.pairing = mode,
+            None => log::warn!("{PAIRING_ENV}={value:?} ignored (expected planes, metro or metro+planes)"),
+        }
+    }
+    params
 }
 
 /// Per-frame statistics, for logging and the verification tools.
@@ -247,6 +331,8 @@ pub struct FrameStats {
     pub matched_by_family: [usize; 2],
     /// Matched chains per calibrated plane (index into the plane set).
     pub plane_hits: Vec<u32>,
+    /// Chosen pairings the factory model (`metroExtra.bin`) made (cross lines, metro modes).
+    pub metro_chains: usize,
     /// Chain pairs dropped by the pairing checks.
     pub rejects: stereo::CandidateRejects,
 }
@@ -265,6 +351,79 @@ pub struct FrameLines {
     pub candidates: Vec<stereo::Candidate>,
     pub geometry: Rectified,
     pub stats: FrameStats,
+}
+
+/// One left chain's chosen right partner in a frame, and what chose it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChosenPairing {
+    /// Index into the frame's candidate list.
+    pub candidate: usize,
+    /// The factory model line (0..15) that matched, when the model chose this pairing.
+    pub model_line: Option<usize>,
+    /// Index into the laser-plane set, when a light plane chose this pairing.
+    pub plane: Option<usize>,
+}
+
+/// What explains one candidate: a calibrated light plane or a factory-model line.
+#[derive(Debug, Clone, Copy)]
+enum Fit {
+    Plane { plane: usize, frac: f32, rms: f32 },
+    Model { line: usize, median_px: f32 },
+}
+
+impl Fit {
+    fn frac(&self) -> f32 {
+        match self {
+            Self::Plane { frac, .. } => *frac,
+            Self::Model { median_px, .. } => 1.0 - median_px / METRO_TOLERANCE_PX,
+        }
+    }
+    fn rms(&self) -> f32 {
+        match self {
+            Self::Plane { rms, .. } => *rms,
+            Self::Model { median_px, .. } => *median_px,
+        }
+    }
+    fn plane(&self) -> Option<usize> {
+        match self {
+            Self::Plane { plane, .. } => Some(*plane),
+            Self::Model { .. } => None,
+        }
+    }
+}
+
+/// The factory model's verdict on one candidate.
+enum ModelFit {
+    None,
+    One { line: usize, median_px: f32 },
+    Ambiguous,
+}
+
+/// Whether two planes are the same light line: normal within [`METRO_PLANE_TOL_DEG`] and offset
+/// within [`METRO_PLANE_TOL_MM`] (offsets compared with the normals aligned).
+fn planes_near(a: &planes::LaserPlane, b: &planes::LaserPlane) -> bool {
+    let (na, nb) = (Vec3::from(a.normal), Vec3::from(b.normal));
+    let dot = na.dot(nb);
+    let angle = dot.abs().clamp(0.0, 1.0).acos().to_degrees();
+    let b_offset = if dot < 0.0 { -b.offset } else { b.offset };
+    angle <= METRO_PLANE_TOL_DEG && (a.offset - b_offset).abs() <= METRO_PLANE_TOL_MM
+}
+
+/// The pairing of one frame's candidate chains (`LaserLineDepth::pair_candidates`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FramePairing {
+    /// One entry per left chain that got a partner.
+    pub chosen: Vec<ChosenPairing>,
+    /// Left chains with more than one accepted partner: dropped, as before.
+    pub ambiguous_chains: usize,
+    /// Candidates that fit more than one model line: dropped.
+    pub ambiguous_candidates: usize,
+    /// Left chains that had candidates but none fit a model line or a plane.
+    pub unmatched_chains: usize,
+    /// Chosen pairings made by the factory model.
+    pub model_chains: usize,
+    /// Matched chains per plane (index into the plane set; empty without planes).
+    pub plane_hits: Vec<u32>,
 }
 
 /// Which line pattern the frames show.
@@ -415,6 +574,17 @@ pub struct LaserLineDepth {
     pairings_saved: usize,
     /// The stored pairings were read (first frame).
     pairings_loaded: bool,
+    /// The factory laser model `metroExtra.bin`, when the caller has it (a recording keeps it):
+    /// used by [`PairingMode::Metro`] and [`PairingMode::MetroPlusPlanes`].
+    metro: Option<metro::MetroModel>,
+    /// [`metro::MetroModel::planes`] at the frame's rig (cached: the model planes are scanner
+    /// geometry, the frame does not change them).
+    metro_planes: Option<(Rectified, Vec<planes::LaserPlane>)>,
+    /// Whether the frame's rectified images are the model's own 1280x1024 frame (checked at the
+    /// first frame; `None` before it and for a directly-paired test frame).
+    metro_rig_ok: Option<bool>,
+    /// A mode that needs the model was chosen but no model is loaded (warned once).
+    warned_no_model: bool,
 }
 
 impl Default for LaserLineDepth {
@@ -438,17 +608,17 @@ impl LaserLineDepth {
             _ => PlanesOrigin::Unknown,
         };
         let keep_env_file = planes_file.as_ref().is_some_and(|p| p.exists());
-        Self { params: LaserParams::default(), calibration: CalibrationParams::default(), validate_stored_planes: false, validation: Vec::new(), validation_attempts: 0, pattern, start_planes: planes.clone(), planes, pending: Vec::new(), planes_file, use_cache: true, origin, single_checked: false, overwrite_cache: false, cross_checked: false, markers: MarkerCalibration::default(), baseline_mm: 0.0, keep_env_file, faint: FaintLines::default(), keep_pairings: !from_env, pairings_file: None, pairings_saved: 0, pairings_loaded: false }
+        Self { params: params_from_env(), calibration: CalibrationParams::default(), validate_stored_planes: false, validation: Vec::new(), validation_attempts: 0, pattern, start_planes: planes.clone(), planes, pending: Vec::new(), planes_file, use_cache: true, origin, single_checked: false, overwrite_cache: false, cross_checked: false, markers: MarkerCalibration::default(), baseline_mm: 0.0, keep_env_file, faint: FaintLines::default(), keep_pairings: !from_env, pairings_file: None, pairings_saved: 0, pairings_loaded: false, metro: None, metro_planes: None, metro_rig_ok: None, warned_no_model: false }
     }
 
     pub fn with_planes(pattern: Pattern, planes: LaserPlaneSet) -> Self {
-        Self { params: LaserParams::default(), calibration: CalibrationParams::default(), validate_stored_planes: false, validation: Vec::new(), validation_attempts: 0, pattern, start_planes: Some(planes.clone()), planes: Some(planes), pending: Vec::new(), planes_file: None, use_cache: false, origin: PlanesOrigin::Given, single_checked: false, overwrite_cache: false, cross_checked: false, markers: MarkerCalibration::default(), baseline_mm: 0.0, keep_env_file: false, faint: FaintLines::default(), keep_pairings: false, pairings_file: None, pairings_saved: 0, pairings_loaded: false }
+        Self { params: params_from_env(), calibration: CalibrationParams::default(), validate_stored_planes: false, validation: Vec::new(), validation_attempts: 0, pattern, start_planes: Some(planes.clone()), planes: Some(planes), pending: Vec::new(), planes_file: None, use_cache: false, origin: PlanesOrigin::Given, single_checked: false, overwrite_cache: false, cross_checked: false, markers: MarkerCalibration::default(), baseline_mm: 0.0, keep_env_file: false, faint: FaintLines::default(), keep_pairings: false, pairings_file: None, pairings_saved: 0, pairings_loaded: false, metro: None, metro_planes: None, metro_rig_ok: None, warned_no_model: false }
     }
 
     /// Calibrates the planes online from the first frames and never reads or writes the
     /// per-scanner cache or [`PLANES_ENV`]: a replay of a session that calibrated online.
     pub fn without_cache(pattern: Pattern) -> Self {
-        Self { params: LaserParams::default(), calibration: CalibrationParams::default(), validate_stored_planes: false, validation: Vec::new(), validation_attempts: 0, pattern, planes: None, pending: Vec::new(), planes_file: None, use_cache: false, origin: PlanesOrigin::Unknown, start_planes: None, single_checked: false, overwrite_cache: false, cross_checked: false, markers: MarkerCalibration::default(), baseline_mm: 0.0, keep_env_file: false, faint: FaintLines::default(), keep_pairings: false, pairings_file: None, pairings_saved: 0, pairings_loaded: false }
+        Self { params: params_from_env(), calibration: CalibrationParams::default(), validate_stored_planes: false, validation: Vec::new(), validation_attempts: 0, pattern, planes: None, pending: Vec::new(), planes_file: None, use_cache: false, origin: PlanesOrigin::Unknown, start_planes: None, single_checked: false, overwrite_cache: false, cross_checked: false, markers: MarkerCalibration::default(), baseline_mm: 0.0, keep_env_file: false, faint: FaintLines::default(), keep_pairings: false, pairings_file: None, pairings_saved: 0, pairings_loaded: false, metro: None, metro_planes: None, metro_rig_ok: None, warned_no_model: false }
     }
 
     /// Where the planes this started with came from.
@@ -469,10 +639,42 @@ impl LaserLineDepth {
         self.planes.as_ref()
     }
 
+    /// Gives the depth source the scanner's factory laser model (`metroExtra.bin`, parsed):
+    /// [`PairingMode::Metro`] / [`PairingMode::MetroPlusPlanes`] use it; the default
+    /// [`PairingMode::Planes`] ignores it.
+    pub fn set_metro(&mut self, model: metro::MetroModel) {
+        self.metro = Some(model);
+        self.metro_planes = None;
+        self.metro_rig_ok = None;
+        self.warned_no_model = false;
+    }
+
+    /// The factory model in use, if one was given.
+    pub fn metro(&self) -> Option<&metro::MetroModel> {
+        self.metro.as_ref()
+    }
+
+    /// The pairing mode in effect: [`LaserParams::pairing`] for cross lines, [`PairingMode::Planes`]
+    /// for the single line and for a metro mode without the factory model (the rig's resolution is
+    /// checked at the first frame, [`metro_rig_ok`]).
+    pub fn pairing_mode(&self) -> PairingMode {
+        if self.pattern != Pattern::Cross || self.metro.is_none() || self.metro_rig_ok == Some(false) {
+            PairingMode::Planes
+        } else {
+            self.params.pairing
+        }
+    }
+
+    /// The model alone decides the pairing: no plane calibration (and no marker calibration of
+    /// planes) is needed.
+    fn metro_only(&self) -> bool {
+        self.pairing_mode() == PairingMode::Metro
+    }
+
     /// No planes yet: frames give no points until the calibration (online, or from markers in a
-    /// marker pass) is done.
+    /// marker pass) is done. False in [`PairingMode::Metro`], which needs no planes.
     pub fn calibrating(&self) -> bool {
-        self.planes.is_none()
+        self.planes.is_none() && !self.metro_only()
     }
 
     /// Still calibrating, and the lines are too faint for it: over the last
@@ -482,7 +684,7 @@ impl LaserLineDepth {
     /// line near them in 1 700 frames; the same settings on a sprayed part gave 749).
     /// Cross lines only.
     pub fn lines_too_faint(&self) -> bool {
-        self.planes.is_none() && self.pattern == Pattern::Cross && (self.faint.too_faint() || self.markers.stalled)
+        self.planes.is_none() && !self.metro_only() && self.pattern == Pattern::Cross && (self.faint.too_faint() || self.markers.stalled)
     }
 
     /// How far the calibration from markers is, 0..=1: lines that crossed a marker at its depth
@@ -493,7 +695,7 @@ impl LaserLineDepth {
     /// then needs more lines) the rest up to 99 %, and the value never goes back (2026-12-09: it
     /// fell from over 90 % to about 80 % at every refused attempt).
     pub fn marker_calibration_progress(&self) -> Option<f32> {
-        if self.planes.is_some() || !self.markers.seen {
+        if self.planes.is_some() || !self.markers.seen || self.metro_only() {
             return None;
         }
         Some(self.markers.shown)
@@ -714,6 +916,157 @@ impl LaserLineDepth {
         }
     }
 
+    /// The right chain's column at every sample row of a candidate (`None` across a gap).
+    fn observed_columns(cand: &stereo::Candidate, right: &chains::Chain) -> Vec<Option<f32>> {
+        cand.pixels.iter().map(|&(_, v)| right.u_at(v, 3.0)).collect()
+    }
+
+    /// |predicted - detected| right column for every sample of a candidate against one model
+    /// line; `INFINITY` where the right chain has no sample at that row.
+    fn column_errors(block: &metro::MetroBlock, cand: &stereo::Candidate, observed: &[Option<f32>]) -> Vec<f32> {
+        cand.pixels
+            .iter()
+            .zip(observed)
+            .map(|(&(u, v), observed)| match observed {
+                Some(u_right) => {
+                    let predicted = block
+                        .right_from_left_refined(u as f64, v as f64)
+                        .unwrap_or_else(|| block.right_from_left(u as f64, v as f64)) as f32;
+                    if predicted.is_finite() {
+                        (predicted - u_right).abs()
+                    } else {
+                        f32::INFINITY
+                    }
+                }
+                None => f32::INFINITY,
+            })
+            .collect()
+    }
+
+    /// Whether a candidate's right samples land on one of the 15 model lines of its direction:
+    /// the line whose predicted columns have a small median error and enough samples within
+    /// [`METRO_TOLERANCE_PX`]. `Ambiguous` when two lines fit (the candidate is dropped).
+    fn model_fit(model: &metro::MetroModel, family: i8, cand: &stereo::Candidate, right: &chains::Chain) -> ModelFit {
+        let Some(direction) = metro::MetroModel::direction_for_family(family) else {
+            return ModelFit::None;
+        };
+        let observed = Self::observed_columns(cand, right);
+        let mut fits: Vec<(usize, f32)> = Vec::new();
+        for line in 0..metro::LINES_PER_DIRECTION {
+            let Some(block) = model.line(direction, line) else { continue };
+            let errors = Self::column_errors(block, cand, &observed);
+            let mut finite: Vec<f32> = errors.iter().copied().filter(|e| e.is_finite()).collect();
+            if finite.len() < METRO_MIN_SAMPLES {
+                continue;
+            }
+            let within = finite.iter().filter(|&&e| e <= METRO_TOLERANCE_PX).count();
+            if within as f32 / (finite.len() as f32) < METRO_MIN_FRACTION {
+                continue;
+            }
+            finite.sort_by(f32::total_cmp);
+            let median = finite[finite.len() / 2];
+            if median <= METRO_TOLERANCE_PX {
+                fits.push((line, median));
+            }
+        }
+        match fits.len() {
+            0 => ModelFit::None,
+            1 => ModelFit::One { line: fits[0].0, median_px: fits[0].1 },
+            _ => ModelFit::Ambiguous,
+        }
+    }
+
+    fn model_planes(&mut self, geo: &Rectified) -> Vec<planes::LaserPlane> {
+        if let Some((cached, model_planes)) = &self.metro_planes {
+            if cached == geo {
+                return model_planes.clone();
+            }
+        }
+        let model_planes = self.metro.as_ref().map(|m| m.planes(geo)).unwrap_or_default();
+        self.metro_planes = Some((*geo, model_planes.clone()));
+        model_planes
+    }
+
+    /// Pairs one frame's candidate chains: by the calibrated planes (the default and the old
+    /// behaviour), by the factory model, or by the model first and the remaining planes
+    /// ([`PairingMode`]). One partner per left chain; a chain with two accepted partners and a
+    /// candidate that fits two model lines are dropped.
+    pub fn pair_candidates(&mut self, left: &[chains::Chain], right: &[chains::Chain], cands: &[stereo::Candidate], families: &[i8], geo: &Rectified) -> FramePairing {
+        let mode = self.pairing_mode();
+        debug_assert_eq!(cands.len(), families.len());
+        // Model planes at this rig, for MetroPlusPlanes only (cached: scanner geometry).
+        let model_planes = if mode == PairingMode::MetroPlusPlanes { self.model_planes(geo) } else { Vec::new() };
+        let model = self.metro.as_ref().filter(|_| mode != PairingMode::Planes);
+        let planes = self.planes.as_ref();
+        let tolerance = self.params.plane_tolerance_mm;
+        let min_fraction = self.params.min_plane_fraction;
+        let plane_fit = |set: &LaserPlaneSet, family: i8, c: &stereo::Candidate| -> Option<Fit> {
+            // MetroPlusPlanes: a model line's own plane is not used for the lines the model did
+            // not explain (it would re-test the pairing the model just rejected).
+            let keep = |_: usize, p: &planes::LaserPlane| !model_planes.iter().any(|m| m.family == p.family && planes_near(p, m));
+            let (plane, frac, rms) = set.best_fit_where(family, &c.points, tolerance, keep)?;
+            (frac >= min_fraction).then_some(Fit::Plane { plane, frac, rms })
+        };
+        let mut per_left: Vec<Vec<(usize, Fit)>> = vec![Vec::new(); left.len()];
+        let mut out = FramePairing { plane_hits: planes.map_or(Vec::new(), |p| vec![0; p.planes.len()]), ..Default::default() };
+        let mut paired = std::collections::BTreeSet::new();
+        for (ci, c) in cands.iter().enumerate() {
+            paired.insert(c.left);
+            let family = families[ci];
+            let fit = match mode {
+                PairingMode::Planes => planes.and_then(|set| plane_fit(set, family, c)),
+                PairingMode::Metro | PairingMode::MetroPlusPlanes => match model.map(|m| Self::model_fit(m, family, c, &right[c.right])) {
+                    Some(ModelFit::One { line, median_px }) => Some(Fit::Model { line, median_px }),
+                    Some(ModelFit::Ambiguous) => {
+                        out.ambiguous_candidates += 1;
+                        None
+                    }
+                    Some(ModelFit::None) | None if mode == PairingMode::MetroPlusPlanes => planes.and_then(|set| plane_fit(set, family, c)),
+                    _ => None,
+                },
+            };
+            if let Some(fit) = fit {
+                per_left[c.left].push((ci, fit));
+            }
+        }
+        for (li, options) in per_left.iter_mut().enumerate() {
+            if options.is_empty() {
+                if paired.contains(&li) {
+                    out.unmatched_chains += 1;
+                }
+                continue;
+            }
+            if mode == PairingMode::Planes {
+                // The old rule: the best-fitting plane, unless the runner-up fits almost as much
+                // and about as well (a line two planes explain is ambiguous).
+                options.sort_by(|a, b| b.1.frac().total_cmp(&a.1.frac()).then(a.1.rms().total_cmp(&b.1.rms())));
+                if options.len() > 1 && options[1].1.frac() >= options[0].1.frac() - 0.05 && options[1].1.rms() < options[0].1.rms() * 2.0 {
+                    out.ambiguous_chains += 1;
+                    continue;
+                }
+                let (ci, fit) = options[0];
+                out.plane_hits[fit.plane().expect("plane fit")] += 1;
+                out.chosen.push(ChosenPairing { candidate: ci, model_line: None, plane: fit.plane() });
+            } else if options.len() > 1 {
+                // A left chain two partners fit: dropped (as with planes).
+                out.ambiguous_chains += 1;
+            } else {
+                let (ci, fit) = options[0];
+                match fit {
+                    Fit::Model { line, .. } => {
+                        out.model_chains += 1;
+                        out.chosen.push(ChosenPairing { candidate: ci, model_line: Some(line), plane: None });
+                    }
+                    Fit::Plane { plane, .. } => {
+                        out.plane_hits[plane] += 1;
+                        out.chosen.push(ChosenPairing { candidate: ci, model_line: None, plane: Some(plane) });
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// Full processing of one frame. `None` if the frame has no IR pair or no rig; an empty cloud
     /// while the planes are still being calibrated.
     pub fn process(&mut self, frame: &SensorFrame) -> Option<LaserFrame> {
@@ -760,21 +1113,45 @@ impl LaserLineDepth {
                 self.origin = PlanesOrigin::Online;
             }
         }
-        if !self.pairings_loaded && (self.planes_file.is_some() || !self.use_cache) {
+        if self.pattern == Pattern::Cross && self.params.pairing != PairingMode::Planes && self.metro.is_none() && !self.warned_no_model {
+            self.warned_no_model = true;
+            log::warn!(
+                "laser pairing {:?} needs the factory model metroExtra.bin, which was not loaded; using the calibrated planes instead",
+                self.params.pairing
+            );
+        }
+        if self.metro_rig_ok.is_none() {
+            if let Some(ir) = frame.ir.as_ref() {
+                // The model's quadratic is in the pixels of Revo's 1280x1024 rectified blue frame.
+                let ok = ir.left.width as usize == metro::MODEL_WIDTH && ir.left.height as usize == metro::MODEL_HEIGHT;
+                self.metro_rig_ok = Some(ok);
+                if !ok && self.metro.is_some() && self.params.pairing != PairingMode::Planes {
+                    log::warn!(
+                        "laser pairing: the factory model is defined at {}x{}, this stream is {}x{}; using the calibrated planes",
+                        metro::MODEL_WIDTH,
+                        metro::MODEL_HEIGHT,
+                        ir.left.width,
+                        ir.left.height
+                    );
+                }
+            }
+        }
+        let metro_only = self.metro_only();
+        if !metro_only && !self.pairings_loaded && (self.planes_file.is_some() || !self.use_cache) {
             self.load_pairings();
         }
         if self.origin == PlanesOrigin::Unknown {
             self.origin = PlanesOrigin::Online;
         }
-        let FrameLines { left: lc, candidates: cands, mut stats, geometry, .. } = self.candidates(frame)?;
+        let FrameLines { left: lc, right: rc, candidates: cands, mut stats, geometry, .. } = self.candidates(frame)?;
         self.baseline_mm = geometry.baseline_mm;
         // Cross lines only: one single line gives a few pairings per frame however bright it is.
-        if self.planes.is_none() && self.pattern == Pattern::Cross {
+        if !metro_only && self.planes.is_none() && self.pattern == Pattern::Cross {
             self.faint.observe(cands.len());
         }
         let families: Vec<i8> = cands.iter().map(|c| if lc[c.left].slope > 0.0 { 1 } else { -1 }).collect();
 
-        if self.pattern == Pattern::Cross && self.markers.seen && (self.planes.is_none() || self.markers.refine) {
+        if !metro_only && self.pattern == Pattern::Cross && self.markers.seen && (self.planes.is_none() || self.markers.refine) {
             // Marker pass: the frame's pairings wait for its markers (`observe_markers`).
             let width = frame.ir.as_ref().map_or(0.0, |ir| ir.left.width as f32);
             self.markers.last_frame = Some((cands.clone(), families.clone(), width));
@@ -782,7 +1159,7 @@ impl LaserLineDepth {
                 return Some(LaserFrame { cloud: PointCloud::new(), stats });
             }
         }
-        if self.planes.is_none() {
+        if !metro_only && self.planes.is_none() {
             self.pending.push(FrameCandidates { candidates: cands, families });
             if self.pending.len() >= self.params.calibration_frames {
                 // Over-bright frames (Dark preset on a light scene) give several times the
@@ -832,51 +1209,53 @@ impl LaserLineDepth {
             }
             return Some(LaserFrame { cloud: PointCloud::new(), stats });
         }
-        if self.validate_stored_planes && self.pattern == Pattern::Cross && self.validation_attempts < 3 && !matches!(self.origin, PlanesOrigin::Online) {
+        if !metro_only && self.validate_stored_planes && self.pattern == Pattern::Cross && self.validation_attempts < 3 && !matches!(self.origin, PlanesOrigin::Online) {
             self.check_stored_planes(&cands, &families);
         }
-        let planes = self.planes.as_ref().unwrap();
 
-        // Best pairing per left chain; a chain whose best two pairings both fit a plane is ambiguous.
-        let mut per_left: Vec<Vec<(usize, f32, f32, usize)>> = vec![Vec::new(); lc.len()];
-        for (ci, (c, fam)) in cands.iter().zip(&families).enumerate() {
-            if let Some((plane, frac, rms)) = planes.best_fit(*fam, &c.points, self.params.plane_tolerance_mm) {
-                if frac >= self.params.min_plane_fraction {
-                    per_left[c.left].push((ci, frac, rms, plane));
-                }
-            }
+        let pairing = self.pair_candidates(&lc, &rc, &cands, &families, &geometry);
+        stats.ambiguous_chains = pairing.ambiguous_chains;
+        stats.no_plane_chains = pairing.unmatched_chains;
+        stats.plane_hits = pairing.plane_hits.clone();
+        stats.metro_chains = pairing.model_chains;
+        stats.matched_chains = pairing.chosen.len();
+        for ch in &pairing.chosen {
+            stats.matched_by_family[usize::from(lc[cands[ch.candidate].left].slope <= 0.0)] += 1;
         }
-        let mut chosen = Vec::new();
-        stats.plane_hits = vec![0; planes.planes.len()];
-        let paired: std::collections::BTreeSet<usize> = cands.iter().map(|c| c.left).collect();
-        for (li, options) in per_left.iter_mut().enumerate() {
-            if options.is_empty() {
-                if paired.contains(&li) {
-                    stats.no_plane_chains += 1;
-                }
-                continue;
-            }
-            options.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.2.total_cmp(&b.2)));
-            if options.len() > 1 && options[1].1 >= options[0].1 - 0.05 && options[1].2 < options[0].2 * 2.0 {
-                stats.ambiguous_chains += 1;
-                continue;
-            }
-            stats.plane_hits[options[0].3] += 1;
-            stats.matched_by_family[usize::from(lc[li].slope <= 0.0)] += 1;
-            chosen.push(options[0]);
-        }
-        stats.matched_chains = chosen.len();
-        if self.markers.seen {
+        if self.markers.seen && !metro_only {
             self.markers.last_width = frame.ir.as_ref().map_or(0.0, |ir| ir.left.width as f32);
-            self.markers.last_chosen = chosen.iter().map(|(ci, ..)| (cands[*ci].pixels.clone(), cands[*ci].points.iter().map(|p| p.z).collect())).collect();
+            self.markers.last_chosen = pairing
+                .chosen
+                .iter()
+                .map(|ch| {
+                    let c = &cands[ch.candidate];
+                    (c.pixels.clone(), c.points.iter().map(|p| p.z).collect())
+                })
+                .collect();
         }
 
         let mut pts: Vec<(Vec3, usize)> = Vec::new();
-        for (ci, _, _, plane) in &chosen {
-            let pl = &planes.planes[*plane];
-            for p in &cands[*ci].points {
-                if pl.distance(*p).abs() < self.params.plane_tolerance_mm * 2.0 {
-                    pts.push((*p, *ci));
+        let model = self.metro.as_ref();
+        let planes = self.planes.as_ref();
+        for ch in &pairing.chosen {
+            let cand = &cands[ch.candidate];
+            if let Some(line) = ch.model_line {
+                let direction = metro::MetroModel::direction_for_family(if lc[cand.left].slope > 0.0 { 1 } else { -1 });
+                let Some(block) = model.and_then(|m| direction.and_then(|d| m.line(d, line))) else { continue };
+                let observed = Self::observed_columns(cand, &rc[cand.right]);
+                let errors = Self::column_errors(block, cand, &observed);
+                let limit = METRO_TOLERANCE_PX * METRO_KEEP_FACTOR;
+                for (k, p) in cand.points.iter().enumerate() {
+                    if errors.get(k).is_some_and(|e| *e <= limit) {
+                        pts.push((*p, ch.candidate));
+                    }
+                }
+            } else if let Some(plane) = ch.plane {
+                let pl = &planes.expect("a plane pairing without the plane set").planes[plane];
+                for p in &cand.points {
+                    if pl.distance(*p).abs() < self.params.plane_tolerance_mm * 2.0 {
+                        pts.push((*p, ch.candidate));
+                    }
                 }
             }
         }
@@ -900,14 +1279,14 @@ impl LaserLineDepth {
     /// The pass tracks markers: the cross-line planes, if needed, are calibrated from markers
     /// only (also while the first frames show none), never from all pairings.
     pub fn expect_markers(&mut self) {
-        if self.pattern == Pattern::Cross {
+        if self.pattern == Pattern::Cross && !self.metro_only() {
             self.markers.seen = true;
             self.pending.clear();
         }
     }
 
     pub fn observe_markers(&mut self, hints: &[MarkerHint]) {
-        if self.pattern != Pattern::Cross {
+        if self.pattern != Pattern::Cross || self.metro_only() {
             return;
         }
         if !self.markers.seen {

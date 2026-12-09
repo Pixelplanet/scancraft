@@ -209,7 +209,9 @@ app's rectified-slope convention).
 unit tests. `MetroModel::right_candidates` / `left_candidates` give the predicted partner column
 for each of the 15 lines — what line pairing needs instead of the plane test.
 `MetroModel::planes(&Rectified)` returns one `LaserPlane` per line for the existing
-`LaserPlaneSet` path. Not wired into the app yet. Verification tool:
+`LaserPlaneSet` path. Direct pairing from the model is wired as an option
+(`SCANCRAFT_LASER_PAIRING`, see the 2026-12-09 paragraph below), not the default. Verification
+tool:
 
 ```bash
 cargo run -p scancraft-driver-revopoint --example metro_extra -- <calibration folder>
@@ -223,6 +225,33 @@ It prints the decoded model, the model planes, their agreement with `scancraft_p
 mechanism is a hypothesis. The model's quadratic is only *tested* near the detected lines (the
 plane fit evaluates it on a grid and agrees, but live use should compare with marker-verified
 planes before it replaces them).
+
+**Line pairing from the model (2026-12-09).** `LaserLineDepth` can pair lines directly from the
+model. For a candidate (left chain, right chain) of a family, each of the 15 model lines of that
+direction predicts the right column of the same 3D point at the candidate's left samples (group 0
+inverted, `right_from_left_refined`); the candidate fits a line when the median
+|predicted − detected| is at most **1.5 px** and at least **75 %** of its samples are within
+1.5 px. The decode measured 0.35–0.61 px medians with 90 % of chains within 1.26 px, and the
+neighbouring line is 25–80 px away over the working range, so the tolerance is generous on
+purpose. Two lines fitting one candidate, or one left chain fitting two partners, are dropped as
+before. Depth is still the stereo triangulation of the chosen pair (samples further than 3 px
+from the chosen line's prediction are not fused, the analogue of the plane path's 2×band).
+`SCANCRAFT_LASER_PAIRING` selects the mode, read when the depth source is made:
+
+- `planes` — ScanCraft's calibrated planes, the default and unchanged behaviour;
+- `metro` — the model only; a line outside Revo's 15 is dropped and the plane/marker calibration
+  is skipped;
+- `metro+planes` — the model first, then the calibrated planes that are **not** within 1° / 1 mm
+  of a model plane, for the lines the model does not explain.
+
+The parsed model travels in `PipelineOptions::laser_metro`; the replay tools parse it from the
+recording's `camparam_blue/metroExtra.bin` (kept in `pass-<id>/calibration/`), and
+`apps/scancraft/examples/laser_frame_stats` replays a pass in any mode. Synthetic tests (model
+lines from known planes, a wrong pairing, a duplicated line, a line outside the model, and the
+unchanged plane result): `crates/scancraft-laser/tests/metro_pairing.rs`. This replaces the idea
+of feeding `MetroModel::planes()` into the plane path: those flattened planes differ from the
+48-plane set by a median 0.24° (max 2.2°), about 1.3 mm at 300 mm — more than the 0.6 mm plane
+tolerance — so wrong pairings fit them.
 
 Why cross-line geometry was mostly missing and wrong on the recorded USB scene, what the
 reference-plane tooling can and cannot show (its flat-surface check has no clear verdict on that

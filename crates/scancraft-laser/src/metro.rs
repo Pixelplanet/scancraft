@@ -71,6 +71,14 @@ pub const SEGMENT_ROWS: f64 = 204.8;
 /// Total height covered by the segments.
 pub const IMAGE_ROWS: f64 = SEGMENT_ROWS * SEGMENTS as f64;
 
+/// Width of the rectified blue frame the model is defined in, px. The decode only measured the
+/// row bands (0..[`IMAGE_ROWS`]); the calibration images (`chkD0`/`chkD1`) are 1280 wide, which is
+/// also the laser stream's width, so the model's columns are taken as 1280-frame pixels.
+pub const MODEL_WIDTH: usize = 1280;
+
+/// Height of the rectified blue frame the model is defined in, px ([`IMAGE_ROWS`]).
+pub const MODEL_HEIGHT: usize = IMAGE_ROWS as usize;
+
 const HEADER_LEN: usize = 44;
 const BLOCK_BYTES: usize = BLOCK_DOUBLES * 8;
 const SINGLE_DOUBLES: usize = 40;
@@ -291,6 +299,17 @@ impl MetroModel {
     /// Whether the header had a non-blank serial field (the value itself is never exposed).
     pub fn has_serial(&self) -> bool {
         self.serial_present
+    }
+
+    /// The cross-line direction (section index) of the app's rectified-slope family: +1 lines
+    /// (positive `du/dv`) are direction 1, -1 lines are direction 0 (both on the development
+    /// scanner, `docs/protocol/laser.md` §4). `None` for any other family.
+    pub fn direction_for_family(family: i8) -> Option<usize> {
+        match family {
+            1 => Some(1),
+            -1 => Some(0),
+            _ => None,
+        }
     }
 
     /// For a left-image point, the predicted right-image column for each of the 15 lines of a
