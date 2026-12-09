@@ -90,6 +90,10 @@ fn run(root: &Path) -> Result<(), String> {
     // Planes from the model, and their agreement with the reference set if present.
     let rig = Rectified::from_rig(&blue.rig());
     let planes = model.planes(&rig);
+    if let Ok(out) = std::env::var("PLANES_OUT") {
+        std::fs::write(&out, serde_json::to_string_pretty(&LaserPlaneSet { planes: planes.clone() }).unwrap()).unwrap();
+        println!("planes written to {out}");
+    }
     println!("\nplanes from the model (one per line, rectified blue left optical frame):");
     for (i, p) in planes.iter().enumerate() {
         let (d, l) = (i / 15, i % 15);

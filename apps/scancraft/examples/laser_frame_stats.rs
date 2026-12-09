@@ -94,5 +94,18 @@ fn main() {
         let t = *f as f32 / n.max(1) as f32;
         writeln!(ply, "{} {} {} {} {} {}", p[0], p[1], p[2], (255.0 * t) as u8, 80, (255.0 * (1.0 - t)) as u8).unwrap();
     }
+    let surface = tracker.surface().points();
+    let mut ply = std::io::BufWriter::new(std::fs::File::create(out.join("surface.ply")).unwrap());
+    writeln!(ply, "ply
+format ascii 1.0
+element vertex {}
+property float x
+property float y
+property float z
+end_header", surface.len()).unwrap();
+    for p in &surface {
+        writeln!(ply, "{} {} {}", p.position[0], p.position[1], p.position[2]).unwrap();
+    }
+    println!("{} output surface points", surface.len());
     println!("{n} logged frames, {with} with line points, {} fused points", fused.len());
 }
