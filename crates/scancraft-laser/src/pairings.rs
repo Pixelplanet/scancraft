@@ -23,6 +23,11 @@ pub const STORED_POINTS_PER_LINE: usize = 24;
 #[derive(Serialize, Deserialize)]
 struct Stored {
     version: u32,
+    /// The plane set stored beside was calibrated from these pairings when they were all there:
+    /// it is final. Unset while it is refined (a pass may end before the set from the newest
+    /// pairings is in use).
+    #[serde(default)]
+    complete: bool,
     frames: Vec<Vec<StoredLine>>,
 }
 
@@ -58,13 +63,15 @@ fn thin(points: &[Vec3]) -> Vec<[f32; 3]> {
     (0..STORED_POINTS_PER_LINE).map(|k| points[k * last / (STORED_POINTS_PER_LINE - 1)].to_array()).collect()
 }
 
-/// Reads stored pairings; `None` when the file is missing or unreadable.
-pub fn load(path: &Path) -> Option<Vec<FrameCandidates>> {
+/// Reads stored pairings and whether the set beside them is final; `None` when the file is
+/// missing or unreadable.
+pub fn load(path: &Path) -> Option<(Vec<FrameCandidates>, bool)> {
     let stored: Stored = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
     if stored.version != 1 {
         return None;
     }
-    Some(
+    let complete = stored.complete;
+    Some((
         stored
             .frames
             .into_iter()
@@ -80,25 +87,27 @@ pub fn load(path: &Path) -> Option<Vec<FrameCandidates>> {
                     .collect(),
             })
             .collect(),
-    )
+        complete,
+    ))
 }
 
-fn thinned(frames: &[FrameCandidates]) -> Stored {
-    Stored { version: 1, frames: frames.iter().map(|f| f.candidates.iter().zip(&f.families).map(|(c, &family)| StoredLine { family, points: thin(&c.points) }).collect()).collect() }
+fn thinned(frames: &[FrameCandidates], complete: bool) -> Stored {
+    Stored { version: 1, complete, frames: frames.iter().map(|f| f.candidates.iter().zip(&f.families).map(|(c, &family)| StoredLine { family, points: thin(&c.points) }).collect()).collect() }
 }
 
 /// One writer at a time (they share the temporary file), and never an older list over a newer
-/// one: the lock holds the sequence number of the last list written.
-static WRITTEN: std::sync::Mutex<u64> = std::sync::Mutex::new(0);
+/// one: the lock holds the sequence number of the last list written per file.
+static WRITTEN: std::sync::Mutex<Vec<(PathBuf, u64)>> = std::sync::Mutex::new(Vec::new());
 static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 static PENDING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 fn write(path: &Path, stored: &Stored, seq: u64) -> std::io::Result<()> {
     let mut written = WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
-    if seq < *written {
-        return Ok(());
+    match written.iter_mut().find(|(p, _)| p == path) {
+        Some((_, last)) if seq < *last => return Ok(()),
+        Some((_, last)) => *last = seq,
+        None => written.push((path.to_path_buf(), seq)),
     }
-    *written = seq;
     let json = serde_json::to_vec(stored).map_err(std::io::Error::other)?;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
@@ -115,13 +124,13 @@ fn write(path: &Path, stored: &Stored, seq: u64) -> std::io::Result<()> {
 
 /// Writes the pairings (thinned) through a temporary file, so a crash or power loss never leaves
 /// half a file.
-pub fn save(path: &Path, frames: &[FrameCandidates]) -> std::io::Result<()> {
-    write(path, &thinned(frames), NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst))
+pub fn save(path: &Path, frames: &[FrameCandidates], complete: bool) -> std::io::Result<()> {
+    write(path, &thinned(frames, complete), NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst))
 }
 
 /// [`save`] on a worker thread (the list is thinned and numbered here, on the caller's thread).
-pub fn save_in_background(path: PathBuf, frames: &[FrameCandidates]) {
-    let stored = thinned(frames);
+pub fn save_in_background(path: PathBuf, frames: &[FrameCandidates], complete: bool) {
+    let stored = thinned(frames, complete);
     let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     PENDING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     std::thread::spawn(move || {
@@ -151,8 +160,9 @@ mod tests {
         assert_eq!(path.file_name().unwrap(), "laser_pairings_cross_00ff.json");
         let line = |n: usize, z: f32| Candidate { left: 7, right: 3, points: (0..n).map(|i| Vec3::new(i as f32, 0.0, z)).collect(), pixels: vec![(1.0, 2.0); n] };
         let frames = vec![FrameCandidates { candidates: vec![line(100, 200.0), line(5, 210.0)], families: vec![1, -1] }, FrameCandidates { candidates: vec![line(30, 220.0)], families: vec![1] }];
-        save(&path, &frames).unwrap();
-        let back = load(&path).unwrap();
+        save(&path, &frames, true).unwrap();
+        let (back, complete) = load(&path).unwrap();
+        assert!(complete);
         assert_eq!(count(&back), [1, 2]);
         assert_eq!(back[0].candidates[0].points.len(), STORED_POINTS_PER_LINE);
         assert_eq!(back[0].candidates[0].points[0], Vec3::new(0.0, 0.0, 200.0));
