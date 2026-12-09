@@ -9,3 +9,4 @@
 # name         sha256                                                            bytes     url
 revo-shell-v1  c71302363df3e5c76f7a9abc6fb54dc1804561efc60cb4d406563db3c895cb8f  46519939  https://github.com/Pixelplanet/scancraft/releases/download/testdata-revo-shell-v1/scancraft-testdata-revo-shell-v1.tar.gz
 usb-pop4-v1    62e6c352af33c83d26e12885590f5db5ebcc87b2ad29a47ad65a0d8c6ab3715c  350797105 https://github.com/Pixelplanet/scancraft/releases/download/testdata-usb-pop4-v1/scancraft-testdata-usb-pop4-v1.tar.gz
+revo-scraper-v1 2388f6a771f68535c395a8e90e51dab4e3800932e52d14a2fdba94d6cd92f0d7  33155305  https://github.com/Pixelplanet/scancraft/releases/download/testdata-revo-scraper-v1/scancraft-testdata-revo-scraper-v1.tar.gz

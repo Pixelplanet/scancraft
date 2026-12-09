@@ -845,6 +845,19 @@ point; later merges raised it, see the latest report's test counts).
      instant after Stop could miss the last capture-log row (harmless, every later write and save
      sees it).
 
+### 2.10 Align flips one of the scraper scans by 180° (user, 2026-12-08) — open, not started
+
+On the three Revo scans of the ice scraper (test set `revo-scraper-v1`, R1-R3), after cleaning
+the point clouds, two scans align and the third always lands flipped by 180° and fails to align.
+The user saw this in the app. It is not measured yet: run `align_robust` / Align All on the set
+(cleaned and uncleaned), compare against Revo's markers (`.mkf`, as in `real_data.rs`), and find
+out why the flipped placement scores higher. If the part is close to symmetric under that turn,
+so `RobustAlignment::alternatives` / ambiguity (§2.8) should flag it. Add the set to `real_data`
+style tests once it is understood.
+
+**Requested with it (user): a manual Flip tool** on the Align stage that turns a pass by 180°
+about a chosen axis (and lets alignment refine from there), for exactly this case.
+
 ## 3. Found by the user in the app
 
 ### 3.1 New Project throws away the open project without asking

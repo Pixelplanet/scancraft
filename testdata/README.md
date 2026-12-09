@@ -59,6 +59,28 @@ laser passes also hold the planes they started with) and the set's own `README.m
 pass's colour stream is left out (it shows the room); Feature tracking does not read it. Notes on
 the recordings: `docs/protocol/captures/2026-12-07-usb-hid-commands.md` §7-8.
 
+### `revo-scraper-v1`
+
+Three Revo Scan 6 scans (Revopoint POP 4, firmware v5.3.99, 2026-12-08) of a plastic ice scraper
+lying on a marker turntable with marker blocks around it. They are real-world cases for object
+isolation (a small, flat part on a busy table) and for alignment. ScanCraft's Align flipped one of
+the three scans by 180° after cleaning ([open-issues](../docs/open-issues.md) §2.10). Release
+`testdata-revo-scraper-v1` (pre-release), asset `scancraft-testdata-revo-scraper-v1.tar.gz`,
+33.2 MB.
+
+| Folder | What | Files |
+| --- | --- | --- |
+| `R1` | first scan, uncropped: part, turntable, table and marker blocks | `raw_preview.ply` (295 421 points), `marker_framework.mkf` (58 markers), `preview.png` |
+| `R2` | second scan; Revo's preview was cropped to the part | `raw_preview.ply` (23 418), `fused_0.30mm.ply` (Revo's Fused export, 821 815), `marker_framework.mkf` (63), `preview.png` |
+| `R3` | third scan: part, turntable and some of the table | `raw_preview.ply` (381 536), `fused_0.33mm.ply` (109 827), `marker_framework.mkf` (58), `preview.png` |
+
+The formats are as in `revo-shell-v1`: each scan is in its own frame, a fused cloud is in its
+scan's frame, and the `.mkf` is Revo's marker list in that frame. `preview.png` is Revo's
+thumbnail. `list.txt` (keys `R1`-`R3`, `R2_fused`, `R3_fused`) is ready for
+`SCANCRAFT_ALIGN_DATA`. There is no ground truth: the markers are the reference. Left out of the
+set: Revo's frame cache, its project file and the `param/` folder (they hold the device serial),
+and Revo's meshes. No test reads the set yet.
+
 ## Fetching
 
 ```bash
