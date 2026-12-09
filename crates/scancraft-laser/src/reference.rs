@@ -46,6 +46,41 @@ impl ReferencePlane {
     pub fn distance(&self, p: Vec3) -> f32 {
         self.normal.dot(p) - self.offset
     }
+
+    /// Chains of the weaker family: the support the search ranks by.
+    pub fn weaker_support(&self) -> usize {
+        self.chains[0].min(self.chains[1])
+    }
+}
+
+/// Two planes that lie on at least this share of the same pairings (of the one with fewer) are
+/// the same surface, whatever their fitted tilt; planes that share fewer pairings are rivals,
+/// however close their angle and offset (a ghost plane of a desk can lie 1 mm and 1 deg from it,
+/// measured on the real recording: it is made of the other pairings of the same chains).
+pub const SAME_PAIRINGS: f32 = 0.5;
+
+/// The best plane must carry at least this many times the weaker-family support of the best
+/// *different* plane, or no verdict is given. Measured on `usb-pop4-v1` (see
+/// `docs/reports/2026-12-08-cross-lines-fixes.md`); the search draws at most 12 frames per
+/// family, so a support is a count of about 6 to 130 chains and 1.5 means "at least half as
+/// many again": a runner-up with two thirds of the best's support is too close to call.
+pub const CLEAR_MARGIN: f32 = 1.5;
+
+/// The result of [`search_reference_planes`]: the plane with the most support and the best
+/// distinct competitor.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ReferenceSearch {
+    pub best: ReferencePlane,
+    /// The best plane that shares fewer than [`SAME_PAIRINGS`] of its pairings with the best one
+    /// (any support, also one below the acceptance rule).
+    pub runner_up: Option<ReferencePlane>,
+}
+
+impl ReferenceSearch {
+    /// The best plane beats the runner-up by [`CLEAR_MARGIN`] in the weaker family's support.
+    pub fn is_clear(&self) -> bool {
+        self.runner_up.is_none_or(|r| self.best.weaker_support() as f32 >= CLEAR_MARGIN * r.weaker_support() as f32)
+    }
 }
 
 /// Which side of the reference plane a pairing is on.
@@ -67,6 +102,10 @@ const MIN_POINTS: usize = 12;
 const MAX_FRAMES_PER_FAMILY: usize = 12;
 /// Hypotheses refined and scored on all candidates.
 const TOP: usize = 24;
+/// Seeds (straight stretches) of the search, 16 hypotheses each.
+const SEEDS: usize = 2500;
+/// Seeds after which a search with no hypothesis near the acceptance rule stops.
+const EARLY_SEEDS: usize = 200;
 
 fn fraction_within(points: &[Vec3], n: Vec3, d: f32, tol: f32) -> f32 {
     points.iter().filter(|p| (n.dot(**p) - d).abs() < tol).count() as f32 / points.len().max(1) as f32
@@ -140,12 +179,34 @@ fn support(items: &[Item<'_>], n: Vec3, d: f32, tol: f32) -> [usize; 2] {
 
 /// Looks for a plane that many line stretches of **both** cross-line families lie on in the
 /// given frames (a scene that stands still: the frames are compared as they are, in the camera
-/// frame). `None` when there is no such plane: a moving scanner, no flat surface in view, or
-/// too few frames.
+/// frame), and **clearly** more than on any other plane ([`CLEAR_MARGIN`]). `None` when there is
+/// no such plane: a moving scanner, no flat surface in view, too few frames, or two planes that
+/// are about equally supported (then the choice would be a coin flip: see
+/// [`search_reference_planes`] for both).
+pub fn find_reference_plane(frames: &[FrameCandidates], tol_mm: f32) -> Option<ReferencePlane> {
+    let s = search_reference_planes(frames, tol_mm)?;
+    if !s.is_clear() {
+        if let Some(r) = s.runner_up {
+            log::info!(
+                "reference plane: no verdict, the best plane (chains {:?}) is not clearly better than another (chains {:?}, normal {:.1} deg away, {:.1} mm apart)",
+                s.best.chains,
+                r.chains,
+                s.best.normal.dot(r.normal).abs().min(1.0).acos().to_degrees(),
+                (s.best.offset - r.offset * s.best.normal.dot(r.normal).signum()).abs()
+            );
+        }
+        return None;
+    }
+    Some(s.best)
+}
+
+/// The search behind [`find_reference_plane`]: the best plane that passes the support rule (both
+/// families, at least 4 chains and twice their frame count) and the best distinct competitor,
+/// without judging the margin. `None` when there is no plane that passes the rule.
 ///
 /// Hypotheses come from one straight stretch and one point of another, scored on a sample first
 /// and on all candidates for the best few. Deterministic.
-pub fn find_reference_plane(frames: &[FrameCandidates], tol_mm: f32) -> Option<ReferencePlane> {
+pub fn search_reference_planes(frames: &[FrameCandidates], tol_mm: f32) -> Option<ReferenceSearch> {
     let (by_family, subset) = pick_frames(frames);
     if by_family[0].len() < 3 || by_family[1].len() < 3 {
         return None;
@@ -155,6 +216,9 @@ pub fn find_reference_plane(frames: &[FrameCandidates], tol_mm: f32) -> Option<R
     if straight.len() < 20 {
         return None;
     }
+    let frames_used = [by_family[0].len(), by_family[1].len()];
+    // What the acceptance rule needs of each family (chains on the plane).
+    let needed = [0, 1].map(|f| 4usize.max((2.0 * frames_used[f] as f32).ceil() as usize));
     let mut seed = 0x2545f4914f6cdd1du64;
     let mut rnd = |n: usize| {
         seed ^= seed << 13;
@@ -170,18 +234,46 @@ pub fn find_reference_plane(frames: &[FrameCandidates], tol_mm: f32) -> Option<R
             (usize::from(it.family < 0), [0, 1, 2, 3, 4, 5].map(|k| it.points[k * (n - 1) / 5]))
         })
         .collect();
-    // Both families must be on the plane: the score is the smaller of their counts.
+    let sample_per_family = [0, 1].map(|f| sample.iter().filter(|s| s.0 == f).count());
+    let items_per_family = [0, 1].map(|f| all.iter().filter(|it| usize::from(it.family < 0) == f).count());
+    // A sampled candidate is on the plane when 5 of its 6 points are. A candidate passes the
+    // acceptance rule's 90 % test only if it is within that for nearly every sample, so this is
+    // the more lenient test; it stops at the second miss (the result is the same, most
+    // hypotheses fail within two or three points).
     let quick = |n: Vec3, d: f32| {
         let mut c = [0usize; 2];
         for (f, s) in &sample {
-            if s.iter().filter(|p| (n.dot(**p) - d).abs() < tol_mm).count() >= 5 {
+            let mut misses = 0;
+            for p in s {
+                if (n.dot(*p) - d).abs() >= tol_mm {
+                    misses += 1;
+                    if misses > 1 {
+                        break;
+                    }
+                }
+            }
+            if misses <= 1 {
                 c[*f] += 1;
             }
         }
-        c[0].min(c[1]) * 4 + c[0] + c[1]
+        c
+    };
+    // Could a plane with these sample counts reach the acceptance rule? It needs `needed[f]`
+    // of the `items_per_family[f]` candidates of each family; the sample sees that share, give
+    // or take chance, so a plane at a quarter of it or less in some family is hopeless.
+    let viable = |c: [usize; 2]| {
+        (0..2).all(|f| {
+            let share = needed[f] as f32 / items_per_family[f].max(1) as f32;
+            c[f] as f32 >= 0.25 * share * sample_per_family[f] as f32
+        })
     };
     let mut top: Vec<(usize, Vec3, f32)> = Vec::new();
-    for _ in 0..2500 {
+    let mut any_viable = false;
+    for seed_no in 0..SEEDS {
+        if seed_no == EARLY_SEEDS && !any_viable {
+            log::debug!("reference plane search: no hypothesis comes near the acceptance rule after {EARLY_SEEDS} of {SEEDS} seeds, stopped");
+            return None;
+        }
         let (_, c, dir) = straight[rnd(straight.len())];
         for _ in 0..16 {
             let other = &all[rnd(all.len())];
@@ -194,7 +286,10 @@ pub fn find_reference_plane(frames: &[FrameCandidates], tol_mm: f32) -> Option<R
             if d.abs() < 30.0 {
                 continue; // through (or near) the camera: the degenerate back-projection planes
             }
-            let score = quick(n, d);
+            // Both families must be on the plane: the score is the smaller of their counts.
+            let counts = quick(n, d);
+            any_viable |= viable(counts);
+            let score = counts[0].min(counts[1]) * 4 + counts[0] + counts[1];
             // Distinct planes only (a plane found again from another stretch is the same one).
             if let Some(same) = top.iter_mut().find(|t| t.1.dot(n).abs() > 0.9995 && (t.2 * t.1.dot(n).signum() - d).abs() < 1.0) {
                 if score > same.0 {
@@ -207,23 +302,57 @@ pub fn find_reference_plane(frames: &[FrameCandidates], tol_mm: f32) -> Option<R
             top.truncate(TOP);
         }
     }
-    let mut best: Option<(usize, usize, Vec3, f32, [usize; 2])> = None;
+    // Refine each on its inlier points, score both families on all candidates, rank by the
+    // weaker family's support (stable: the first of equals wins, as before the runner-up).
+    struct Ranked {
+        plane: ReferencePlane,
+        total: usize,
+        /// Which candidates (indices into `all`) lie on the plane.
+        on: Vec<bool>,
+    }
+    let mut ranked: Vec<Ranked> = Vec::new();
     for &(_, n, d) in &top {
-        // Refine on the inlier points, then score both families.
         let pts: Vec<Vec3> = all.iter().filter(|it| fraction_within(it.points, n, d, tol_mm) >= ON_PLANE_FRACTION).flat_map(|it| it.points.iter().copied()).collect();
         let (n2, d2) = refit(&pts).map(|(a, b)| if a.dot(n) < 0.0 { (-a, -b) } else { (a, b) }).unwrap_or((n, d));
         let s = support(&all, n2, d2, tol_mm);
-        let (lo, total) = (s[0].min(s[1]), s[0] + s[1]);
-        if best.is_none_or(|b| (lo, total) > (b.0, b.1)) {
-            best = Some((lo, total, n2, d2, s));
-        }
+        let on = all.iter().map(|it| fraction_within(it.points, n2, d2, tol_mm) >= ON_PLANE_FRACTION).collect();
+        ranked.push(Ranked { plane: ReferencePlane { normal: n2, offset: d2, chains: s, frames: frames_used }, total: s[0] + s[1], on });
     }
-    let (_, _, normal, offset, chains) = best?;
-    let frames_used = [by_family[0].len(), by_family[1].len()];
+    ranked.sort_by(|a, b| (b.plane.weaker_support(), b.total).cmp(&(a.plane.weaker_support(), a.total)));
+    let best = ranked.first()?;
+    // A competitor explains the scene differently: a plane that does not lie on mostly the same
+    // pairings, whatever its angle and offset. A refit of the same stretches (a plane 1 deg off
+    // carrying 97 % of the same pairings) is the same surface seen through the noise, not a rival.
+    let overlap = |a: &Ranked, b: &Ranked| {
+        let both = a.on.iter().zip(&b.on).filter(|(x, y)| **x && **y).count();
+        both as f32 / a.on.iter().filter(|x| **x).count().min(b.on.iter().filter(|x| **x).count()).max(1) as f32
+    };
+    for r in ranked.iter().take(8) {
+        log::debug!(
+            "reference plane candidate: chains {:?}, {} pairings on it, n {:?} d {:.1}; {:.1} deg / {:.1} mm from the best, {:.0} % of its pairings shared with the best",
+            r.plane.chains,
+            r.on.iter().filter(|x| **x).count(),
+            r.plane.normal,
+            r.plane.offset,
+            best.plane.normal.dot(r.plane.normal).abs().min(1.0).acos().to_degrees(),
+            (best.plane.offset - r.plane.offset * best.plane.normal.dot(r.plane.normal).signum()).abs(),
+            overlap(best, r) * 100.0
+        );
+    }
+    let runner_up = ranked.iter().find(|r| overlap(best, r) < SAME_PAIRINGS).map(|r| r.plane);
+    let best = best.plane;
+    log::debug!(
+        "reference plane search: {} candidates, {} straight, best n {:?} d {:.1}, chains {:?} in {frames_used:?} frames; runner-up {:?}",
+        all.len(),
+        straight.len(),
+        best.normal,
+        best.offset,
+        best.chains,
+        runner_up.map(|r| (r.normal, r.offset, r.chains))
+    );
     // Both families on it, in most of their frames (a scene that moved shows it in few).
-    log::debug!("reference plane search: {} candidates, {} straight, best n {normal:?} d {offset:.1}, chains {chains:?} in {frames_used:?} frames", all.len(), straight.len());
-    let ok = (0..2).all(|f| chains[f] >= 4 && chains[f] as f32 >= 2.0 * frames_used[f] as f32);
-    ok.then_some(ReferencePlane { normal, offset, chains, frames: frames_used })
+    let ok = (0..2).all(|f| best.chains[f] >= 4 && best.chains[f] as f32 >= 2.0 * frames_used[f] as f32);
+    ok.then_some(ReferenceSearch { best, runner_up })
 }
 
 fn refit(points: &[Vec3]) -> Option<(Vec3, f32)> {
@@ -323,6 +452,61 @@ pub fn agreement(planes: &crate::planes::LaserPlaneSet, frames: &[FrameCandidate
                 _ => out.contradict += 1,
             }
         }
+    }
+    out
+}
+
+/// How tightly the stretches matched to one plane lie on it.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct PlaneResidual {
+    /// Index into the plane set.
+    pub plane: usize,
+    pub family: i8,
+    /// Stretches (frame, left chain) whose best pairing matched this plane (fraction of points
+    /// within the tolerance at least `min_fraction`).
+    pub stretches: usize,
+    pub points: usize,
+    /// RMS distance of the matched stretches' points to the plane, mm (all points of the
+    /// matched pairings).
+    pub rms_mm: f32,
+    /// RMS over the points within twice the tolerance only, the points the pipeline keeps.
+    pub kept_rms_mm: f32,
+}
+
+/// Per plane, the RMS distance of the points of the stretches matched to it (the pairing with
+/// the highest fit per chain, as `LaserLineDepth::process` chooses; ambiguous chains are
+/// included). Tells whether a plane set's matches are tight (a true plane: the noise of the
+/// line extraction) or loose (a plane that fits ghosts, or the wrong plane).
+pub fn plane_fit_residuals(planes: &crate::planes::LaserPlaneSet, frames: &[FrameCandidates], tol_mm: f32, min_fraction: f32) -> Vec<PlaneResidual> {
+    let mut out: Vec<PlaneResidual> = planes.planes.iter().enumerate().map(|(k, p)| PlaneResidual { plane: k, family: p.family, ..Default::default() }).collect();
+    let mut sq = vec![0f64; out.len()];
+    let mut kept_sq = vec![0f64; out.len()];
+    let mut kept_n = vec![0usize; out.len()];
+    for f in frames {
+        let mut best: std::collections::HashMap<usize, (f32, usize, usize)> = std::collections::HashMap::new();
+        for (ci, (c, &fam)) in f.candidates.iter().zip(&f.families).enumerate() {
+            if let Some((k, frac, _)) = planes.best_fit(fam, &c.points, tol_mm) {
+                if frac >= min_fraction && best.get(&c.left).is_none_or(|b| frac > b.0) {
+                    best.insert(c.left, (frac, k, ci));
+                }
+            }
+        }
+        for (_, k, ci) in best.into_values() {
+            out[k].stretches += 1;
+            for p in &f.candidates[ci].points {
+                let d = planes.planes[k].distance(*p) as f64;
+                out[k].points += 1;
+                sq[k] += d * d;
+                if d.abs() < 2.0 * tol_mm as f64 {
+                    kept_n[k] += 1;
+                    kept_sq[k] += d * d;
+                }
+            }
+        }
+    }
+    for (k, r) in out.iter_mut().enumerate() {
+        r.rms_mm = (sq[k] / r.points.max(1) as f64).sqrt() as f32;
+        r.kept_rms_mm = (kept_sq[k] / kept_n[k].max(1) as f64).sqrt() as f32;
     }
     out
 }

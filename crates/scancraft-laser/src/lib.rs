@@ -240,13 +240,43 @@ pub fn single_plane_plausible(set: &LaserPlaneSet, baseline_mm: f32) -> bool {
     set.planes.len() == 1 && set.planes[0].distance(Vec3::new(baseline_mm * 0.5, 0.0, 0.0)).abs() <= SINGLE_PLANE_MAX_OFFSET_MM
 }
 
+/// Whether a freshly calibrated cross-line plane set may be written to the per-scanner cache.
+///
+/// A set made from a still scene can consist of ghost planes (planes of a wrong left/right
+/// pairing, which are self-consistent). It is judged on the frames it was made from against a
+/// flat surface in view ([`reference::judge`]): `false` only when there is such a surface, found
+/// **clearly** ([`reference::CLEAR_MARGIN`]), and the set pairs the chains on it wrongly
+/// ([`reference::Agreement::is_wrong`]). With no verdict (too few frames, no flat surface, a
+/// moving scanner, two about equally supported surfaces) the set is saved as it always was.
+/// A set judged wrong is still used for the scan; it is only not saved.
+pub fn should_save(set: &LaserPlaneSet, frames: &[FrameCandidates], params: &LaserParams) -> bool {
+    match reference::judge(set, frames, params.plane_tolerance_mm, params.min_plane_fraction) {
+        Some((_, a)) if a.is_wrong() => {
+            log::warn!(
+                "laser planes calibrated online pair {} of {} line stretches on the flat surface in view differently from a plane both line families lie on; using them for this scan but not saving them to the plane cache",
+                a.contradict,
+                a.contradict + a.agree
+            );
+            false
+        }
+        _ => true,
+    }
+}
+
 /// Turns IR pairs with laser lines into sparse point clouds.
 pub struct LaserLineDepth {
     pub params: LaserParams,
     /// How the planes are calibrated online (`planes.rs`).
     pub calibration: CalibrationParams,
-    /// Check stored planes against a flat surface in view and warn if they disagree
-    /// ([`reference`]).
+    /// Check stored planes against a flat surface in view and warn if they disagree, and judge a
+    /// fresh online calibration before it is written to the per-scanner cache ([`reference`],
+    /// [`should_save`]). **Off by default**: on the one real Cross Lines recording (`usb-pop4-v1`)
+    /// the flat surface cannot be told from its ghost pairings (the runner-up carries 98 to 99 %
+    /// of the best plane's support in all three windows the live check uses, 96 % in the
+    /// all-frames search), so the check has no
+    /// verdict there; it is kept for scenes where it has one and for experiments. Turning it on
+    /// never changes which planes are used or what geometry comes out: it can only log a warning
+    /// and skip the cache write. See `docs/reports/2026-12-08-cross-lines-fixes.md`.
     pub validate_stored_planes: bool,
     /// Candidates of the first laser frames, kept while the stored planes are checked.
     validation: Vec<FrameCandidates>,
@@ -294,17 +324,17 @@ impl LaserLineDepth {
             _ => PlanesOrigin::Unknown,
         };
         let keep_env_file = planes_file.as_ref().is_some_and(|p| p.exists());
-        Self { params: LaserParams::default(), calibration: CalibrationParams::default(), validate_stored_planes: true, validation: Vec::new(), validation_attempts: 0, pattern, start_planes: planes.clone(), planes, pending: Vec::new(), planes_file, use_cache: true, origin, single_checked: false, overwrite_cache: false, cross_checked: false, markers: MarkerCalibration::default(), baseline_mm: 0.0, keep_env_file }
+        Self { params: LaserParams::default(), calibration: CalibrationParams::default(), validate_stored_planes: false, validation: Vec::new(), validation_attempts: 0, pattern, start_planes: planes.clone(), planes, pending: Vec::new(), planes_file, use_cache: true, origin, single_checked: false, overwrite_cache: false, cross_checked: false, markers: MarkerCalibration::default(), baseline_mm: 0.0, keep_env_file }
     }
 
     pub fn with_planes(pattern: Pattern, planes: LaserPlaneSet) -> Self {
-        Self { params: LaserParams::default(), calibration: CalibrationParams::default(), validate_stored_planes: true, validation: Vec::new(), validation_attempts: 0, pattern, start_planes: Some(planes.clone()), planes: Some(planes), pending: Vec::new(), planes_file: None, use_cache: false, origin: PlanesOrigin::Given, single_checked: false, overwrite_cache: false, cross_checked: false, markers: MarkerCalibration::default(), baseline_mm: 0.0, keep_env_file: false }
+        Self { params: LaserParams::default(), calibration: CalibrationParams::default(), validate_stored_planes: false, validation: Vec::new(), validation_attempts: 0, pattern, start_planes: Some(planes.clone()), planes: Some(planes), pending: Vec::new(), planes_file: None, use_cache: false, origin: PlanesOrigin::Given, single_checked: false, overwrite_cache: false, cross_checked: false, markers: MarkerCalibration::default(), baseline_mm: 0.0, keep_env_file: false }
     }
 
     /// Calibrates the planes online from the first frames and never reads or writes the
     /// per-scanner cache or [`PLANES_ENV`]: a replay of a session that calibrated online.
     pub fn without_cache(pattern: Pattern) -> Self {
-        Self { params: LaserParams::default(), calibration: CalibrationParams::default(), validate_stored_planes: true, validation: Vec::new(), validation_attempts: 0, pattern, planes: None, pending: Vec::new(), planes_file: None, use_cache: false, origin: PlanesOrigin::Unknown, start_planes: None, single_checked: false, overwrite_cache: false, cross_checked: false, markers: MarkerCalibration::default(), baseline_mm: 0.0, keep_env_file: false }
+        Self { params: LaserParams::default(), calibration: CalibrationParams::default(), validate_stored_planes: false, validation: Vec::new(), validation_attempts: 0, pattern, planes: None, pending: Vec::new(), planes_file: None, use_cache: false, origin: PlanesOrigin::Unknown, start_planes: None, single_checked: false, overwrite_cache: false, cross_checked: false, markers: MarkerCalibration::default(), baseline_mm: 0.0, keep_env_file: false }
     }
 
     /// Where the planes this started with came from.
@@ -384,8 +414,12 @@ impl LaserLineDepth {
     /// Collects the candidates of the first laser frames and, with enough of them, looks for a
     /// flat surface both cross-line families lie on (a desk under a scanner that stands still).
     /// If there is one and the stored planes pair the lines on it wrongly, says so: they are not
-    /// the planes of this scanner, and the points of the lines they match are misplaced
-    /// (measured on a USB recording: 18 mm). Only a warning; the planes stay in use.
+    /// the planes of this scanner, and the points of the lines they match may be misplaced (on
+    /// the USB recording the crossing check of the two families' lines gives a median depth
+    /// difference of 14.6 mm over 40 crossings, `laser_cross_classify`). Only a warning; the
+    /// planes stay in use. Off unless `validate_stored_planes` is set; the flat surface must be
+    /// found clearly ([`reference::CLEAR_MARGIN`]), else there is no verdict and the check is
+    /// repeated with the next frames, at most three times.
     fn check_stored_planes(&mut self, cands: &[stereo::Candidate], families: &[i8]) {
         if cands.len() >= 5 {
             self.validation.push(FrameCandidates { candidates: cands.to_vec(), families: families.to_vec() });
@@ -397,8 +431,11 @@ impl LaserLineDepth {
         let frames = std::mem::take(&mut self.validation);
         let tol = self.params.plane_tolerance_mm;
         let Some(planes) = self.planes.as_ref() else { return };
-        let Some((_, a)) = reference::judge(planes, &frames, tol, self.params.min_plane_fraction) else {
-            log::debug!("laser planes: no flat surface in view to check the stored planes against (attempt {})", self.validation_attempts);
+        let started = std::time::Instant::now();
+        let verdict = reference::judge(planes, &frames, tol, self.params.min_plane_fraction);
+        log::debug!("laser planes: stored-plane check took {:.0} ms (attempt {})", started.elapsed().as_secs_f64() * 1e3, self.validation_attempts);
+        let Some((_, a)) = verdict else {
+            log::debug!("laser planes: no clear flat surface in view to check the stored planes against (attempt {})", self.validation_attempts);
             return;
         };
         self.validation_attempts = 3; // answered
@@ -515,19 +552,7 @@ impl LaserLineDepth {
                 // A set made from a still scene can consist of ghost planes. Judge it on the very
                 // frames it was made from; one judged wrong is used for this scan (as before) but
                 // not written to the per-scanner cache, so it does not outlive the scene.
-                let doubtful = enough
-                    && self.validate_stored_planes
-                    && self.pattern == Pattern::Cross
-                    && reference::judge(&set, &self.pending, self.params.plane_tolerance_mm, self.params.min_plane_fraction).is_some_and(|(_, a)| {
-                        if a.is_wrong() {
-                            log::warn!(
-                                "laser planes calibrated online pair {} of {} line stretches on the flat surface in view differently from a plane both line families lie on; using them for this scan but not saving them to the plane cache",
-                                a.contradict,
-                                a.contradict + a.agree
-                            );
-                        }
-                        a.is_wrong()
-                    });
+                let doubtful = enough && self.validate_stored_planes && self.pattern == Pattern::Cross && !should_save(&set, &self.pending, &self.params);
                 if enough {
                     if !doubtful {
                         self.save_to_cache(&set);

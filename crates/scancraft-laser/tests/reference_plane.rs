@@ -9,7 +9,8 @@
 
 use glam::Vec3;
 use scancraft_laser::planes::{CalibrationParams, FrameCandidates, LaserPlane, LaserPlaneSet};
-use scancraft_laser::reference::{agreement, classify, find_reference_plane, judge, Pairing};
+use scancraft_laser::reference::{agreement, classify, find_reference_plane, judge, plane_fit_residuals, search_reference_planes, Pairing};
+use scancraft_laser::{should_save, LaserParams};
 use scancraft_laser::stereo::Candidate;
 
 const DESK_N: Vec3 = Vec3::new(0.0724, 0.9134, 0.4006);
@@ -62,6 +63,14 @@ fn ball_arc(n: Vec3, d: f32) -> Vec<Vec3> {
 
 /// `hidden`: planes (by index) whose true right line is not visible: only ghost pairings exist.
 fn frames(count: usize, with_ghosts: bool, hidden: &[usize]) -> Vec<FrameCandidates> {
+    frames_with_rival(count, with_ghosts, hidden, None)
+}
+
+/// As [`frames`]; `rival = Some((scale, percent))` adds, for `percent` of the desk stretches, one
+/// more pairing with the depth scaled about the camera by `scale`. The rival's plane (the desk
+/// plane's offset times `scale`) then carries about `percent` of the desk's support: the case
+/// where a ghost plane is nearly as well supported as the real surface.
+fn frames_with_rival(count: usize, with_ghosts: bool, hidden: &[usize], rival: Option<(f32, usize)>) -> Vec<FrameCandidates> {
     let mut seed = 7u32;
     let mut noise = move || {
         seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
@@ -83,6 +92,11 @@ fn frames(count: usize, with_ghosts: bool, hidden: &[usize]) -> Vec<FrameCandida
                 };
                 if !hidden.contains(&k) {
                     push(points.clone(), &mut candidates);
+                }
+                if let (Some((scale, percent)), 0) = (rival, kind) {
+                    if (chain * 37 + f * 11) % 100 < percent {
+                        push(points.iter().map(|p| *p * scale).collect(), &mut candidates);
+                    }
                 }
                 if with_ghosts {
                     // Neighbouring right lines: depth scaled about the camera. The true pairing
@@ -211,4 +225,148 @@ fn the_judgement_before_saving_a_calibration_flags_a_ghost_set_and_spares_a_true
     assert!(m.agree > m.contradict, "{m:?}");
     // No flat surface of both families (moving scanner): no verdict, so the set is saved as before.
     assert!(judge(&ghosts, &frames[..2], 0.5, 0.85).is_none());
+}
+
+fn params() -> LaserParams {
+    LaserParams { plane_tolerance_mm: 0.5, min_plane_fraction: 0.85, ..LaserParams::default() }
+}
+
+/// The ghost plane of the desk at `RIVAL_SCALE`, as a plane set a still-scene calibration might
+/// produce: every desk line pairs with its rival.
+const RIVAL_SCALE: f32 = 0.9;
+
+fn rival_set() -> LaserPlaneSet {
+    LaserPlaneSet { planes: truth().planes.iter().map(|p| LaserPlane { offset: p.offset * RIVAL_SCALE, ..*p }).collect() }
+}
+
+#[test]
+fn the_cache_gate_refuses_a_ghost_set_and_saves_a_true_one() {
+    let frames = frames(24, true, &[5]);
+    let ghosts = LaserPlaneSet { planes: truth().planes.iter().map(|p| LaserPlane { offset: p.offset * 0.93, ..*p }).collect() };
+    assert!(!should_save(&ghosts, &frames, &params()), "a ghost set made from a still scene must not be cached");
+    assert!(should_save(&truth(), &frames, &params()));
+}
+
+#[test]
+fn the_cache_gate_saves_when_there_are_too_few_frames_or_no_flat_surface() {
+    let ghosts = LaserPlaneSet { planes: truth().planes.iter().map(|p| LaserPlane { offset: p.offset * 0.93, ..*p }).collect() };
+    let few = frames(24, true, &[5]);
+    // Two frames: too few of each family for a search, so no verdict and the set is saved as before.
+    assert!(should_save(&ghosts, &few[..2], &params()));
+    assert!(should_save(&ghosts, &[], &params()));
+    // Only the ball (no flat surface of both families): no verdict.
+    let mut ball = frames(24, true, &[]);
+    for fr in ball.iter_mut() {
+        let keep: Vec<usize> = (0..fr.candidates.len()).filter(|&i| fr.candidates[i].left % 2 == 1).collect();
+        fr.candidates = keep.iter().map(|&i| fr.candidates[i].clone()).collect();
+        fr.families = keep.iter().map(|&i| fr.families[i]).collect();
+    }
+    assert!(should_save(&ghosts, &ball, &params()));
+}
+
+#[test]
+fn a_rival_plane_with_most_of_the_desks_support_gives_no_verdict_and_the_set_is_saved_unflagged() {
+    for percent in [100, 90, 80] {
+        let frames = frames_with_rival(24, true, &[5], Some((RIVAL_SCALE, percent)));
+        let s = search_reference_planes(&frames, 0.5).expect("the support rule is met by both planes");
+        let r = s.runner_up.expect("the rival plane is found as the runner-up");
+        assert!((r.offset.abs() - DESK_D * RIVAL_SCALE).abs() < 1.0 || (s.best.offset.abs() - DESK_D * RIVAL_SCALE).abs() < 1.0, "{s:?}");
+        let ratio = s.best.weaker_support() as f32 / r.weaker_support() as f32;
+        assert!(ratio < 1.5, "{percent} %: ratio {ratio} ({s:?})");
+        assert!(!s.is_clear(), "{percent} %: {s:?}");
+        assert!(find_reference_plane(&frames, 0.5).is_none(), "{percent} %");
+        assert!(judge(&rival_set(), &frames, 0.5, 0.85).is_none(), "{percent} %: no verdict, so not flagged");
+        assert!(should_save(&rival_set(), &frames, &params()), "{percent} %: no verdict, saved as before");
+    }
+}
+
+#[test]
+fn a_rival_plane_with_half_the_support_loses_clearly() {
+    let frames = frames_with_rival(24, true, &[5], Some((RIVAL_SCALE, 40)));
+    let s = search_reference_planes(&frames, 0.5).unwrap();
+    assert!(s.is_clear(), "{s:?}");
+    assert!(s.best.normal.dot(DESK_N).abs() > 0.9995 && (s.best.offset.abs() - DESK_D).abs() < 0.5, "{s:?}");
+    // With a clear desk the rival set is judged (and refused).
+    assert!(!should_save(&rival_set(), &frames, &params()));
+}
+
+#[test]
+fn fit_residuals_measure_how_tightly_the_matches_lie_on_their_planes() {
+    let frames = frames(12, false, &[]);
+    let tight = plane_fit_residuals(&truth(), &frames, 0.5, 0.85);
+    assert!(tight.iter().all(|r| r.stretches > 0 && r.rms_mm < 0.05), "{tight:?}");
+    // Every plane 0.3 mm off: the matches still pass the tolerance but the residual shows it.
+    let off = LaserPlaneSet { planes: truth().planes.iter().map(|p| LaserPlane { offset: p.offset + 0.3, ..*p }).collect() };
+    let loose = plane_fit_residuals(&off, &frames, 0.5, 0.85);
+    assert!(loose.iter().all(|r| r.stretches > 0 && (r.rms_mm - 0.3).abs() < 0.05), "{loose:?}");
+}
+
+/// The same scene seen by a scanner that moves between frames: every frame's points are
+/// carried by its own rigid motion, so the desk is a different plane in every frame.
+fn moving_scene(count: usize) -> Vec<FrameCandidates> {
+    let mut out = frames(count, true, &[5]);
+    for (i, f) in out.iter_mut().enumerate() {
+        let a = 0.045 * i as f32;
+        let rot = glam::Mat3::from_rotation_y(a) * glam::Mat3::from_rotation_x(0.6 * a);
+        let shift = Vec3::new(9.0 * (a * 3.0).sin(), 7.0 * (a * 2.0).cos(), 14.0 * a);
+        for c in f.candidates.iter_mut() {
+            for p in c.points.iter_mut() {
+                *p = rot * *p + shift;
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn a_moving_scanner_gives_no_reference_plane_and_the_gate_saves_the_set() {
+    let frames = moving_scene(24);
+    // The search gives up after 200 seeds (8 ms instead of 100 ms here, same answer).
+    assert!(find_reference_plane(&frames, 0.5).is_none());
+    assert!(search_reference_planes(&frames, 0.5).is_none());
+    assert!(should_save(&rival_set(), &frames, &params()));
+}
+
+/// A true but sparse desk: two desk stretches per frame (about 10 % of the candidates, the
+/// acceptance rule's 2 chains per frame just met) among many straight stretches that lie on no
+/// common plane. The early exit of the search must not mistake this for "no desk in view".
+fn sparse_desk_scene(count: usize) -> Vec<FrameCandidates> {
+    let mut seed = 99u32;
+    let mut rnd = move || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (seed >> 8) as f32 / 16_777_216.0
+    };
+    let mut out = Vec::new();
+    for f in 0..count {
+        let family: i8 = if f % 2 == 0 { 1 } else { -1 };
+        let mut candidates = Vec::new();
+        let push = |pts: Vec<Vec3>, candidates: &mut Vec<Candidate>| {
+            let chain = candidates.len();
+            candidates.push(Candidate { left: chain, right: 0, pixels: vec![(0.0, 0.0); pts.len()], points: pts });
+        };
+        // The desk: lines of the first two light planes (shifted per frame so that chains differ).
+        for (n, d) in light_planes(family, 2) {
+            let pts = desk_line(n, d).into_iter().map(|p| p + Vec3::new(rnd() - 0.5, rnd() - 0.5, rnd() - 0.5) * 0.04).collect();
+            push(pts, &mut candidates);
+        }
+        // Straight clutter in random places and directions, none on the desk plane.
+        for _ in 0..18 {
+            let c = Vec3::new(40.0 * (rnd() - 0.5), 40.0 * (rnd() - 0.5), 150.0 + 120.0 * rnd());
+            let dir = unit(Vec3::new(rnd() - 0.5, rnd() - 0.5, rnd() - 0.5));
+            let pts = (-30..=30).map(|i| c + dir * (1.5 * i as f32)).collect();
+            push(pts, &mut candidates);
+        }
+        let families = vec![family; candidates.len()];
+        out.push(FrameCandidates { candidates, families });
+    }
+    out
+}
+
+#[test]
+fn a_sparse_desk_among_clutter_is_still_found_by_the_early_exit_search() {
+    let frames = sparse_desk_scene(24);
+    let found = search_reference_planes(&frames, 0.5).expect("the desk passes the acceptance rule, the search must not stop early");
+    let r = &found.best;
+    assert!(r.normal.dot(DESK_N).abs() > 0.9995, "normal {:?}", r.normal);
+    assert!((r.offset.abs() - DESK_D).abs() < 0.5, "offset {}", r.offset);
 }

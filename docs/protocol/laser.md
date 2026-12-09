@@ -129,6 +129,12 @@ and the 15 linear plane models do not share a common axis — so the meaning is 
 second half of the file (from double 2641) is not doubles. Decoding it would replace the online
 plane calibration and fix cross-line identification.
 
+Why cross-line geometry is mostly missing and wrong on the recorded USB scene, what the
+reference-plane tooling can and cannot show (its flat-surface check has no clear verdict on that
+recording and is off by default) and what is needed to finish it:
+`docs/reports/2026-12-07-cross-lines-coverage.md`, with the corrections in
+`docs/reports/2026-12-08-cross-lines-fixes.md`.
+
 ## 5. What is wired up
 
 - Driver: `streams::for_light` → `LaserLines` for `CrossLines`/`SingleLine`; blue set downloaded
