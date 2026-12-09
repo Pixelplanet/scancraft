@@ -30,11 +30,11 @@ Little-endian; `[C]` on the 42 624-byte version on this scanner.
 |---|---|
 | 0 | 18 B serial, NUL padded (never printed, never committed) |
 | 18 | 14 B timestamp, ASCII digits `20260619142306` |
-| 32 | `u32` `0x000a0309` (bytes `09 03 0a 00`; the low byte is the log's `extraParamVersion 9`) |
-| 36 | 8 B section header of direction 0 (`80 52 01 0f 58 00 02 04`) |
+| 32 | `u32` `0x000a0309` (its low byte is the log's `extraParamVersion 9`) |
+| 36 | 8 B opaque section header of direction 0 |
 | 44 | 30 blocks × 704 B |
 | — | 10 B separator `0x0a 0x00` + 8 B header of the next section |
-| — | 30 blocks × 704 B (direction 1, header `… 58 01 …`) |
+| — | 30 blocks × 704 B (direction 1, its own 8 B header) |
 | — | 10 B separator `0x0a 0x00` + 8 B header of the single-line record |
 | 42 304 | 320 B: 40 `f64` single-line record (direction 2) |
 
@@ -61,7 +61,7 @@ the left column from a right column, group 1 the right column from a left column
 
 Every section has 30 blocks, but blocks 15–29 repeat blocks 0–14's first group bit-for-bit; their
 second group is that first group shifted by ~1.2 px in `c5`, and their anchor points are shifted
-(`u` +170.56 on the first two points, −299.24 on the last two). That matches the log's two
+(shifted in `u`). That matches the log's two
 calibration stages ("origin"/"returned"); the usable model is the first 15 blocks.
 
 The single-line record is: left initial plane, left fitted plane, four anchors, right initial
@@ -92,12 +92,21 @@ plane, right fitted plane, four anchors. A plane is
 
 Method: Steger centres (`scancraft_laser::steger`) linked into chains, rectified with the file's
 `mapparamL/R.bin`; for each left chain the model predicts the right column for every line, and the
-closest right chain is taken as the partner. `chkD0`/`chkD1` image 0, chains ≥50 points.
+closest right chain is taken as the partner. Chains ≥50 points, all three plate poses of each
+direction (Revo's `Image{0,1,2}`):
 
-| | chains ≤3 px | median | 90 % | outliers (fragments) |
-|---|---|---|---|---|
-| direction 0 (`chkD0`) | 49 | **0.61 px** | 1.26 px | 12 |
-| direction 1 (`chkD1`) | 44 | **0.35 px** | 0.88 px | 20 |
+| direction | image | chains ≤3 px | median | 90 % | outliers |
+|---|---|---|---|---|---|
+| 0 (`chkD0`) | 0 | 49 | **0.61 px** | 1.26 px | 12 |
+| 0 | 1 | 42 | **0.61 px** | 0.83 px | 6 |
+| 0 | 2 | 11 | **0.58 px** | 0.74 px | 4 |
+| 1 (`chkD1`) | 0 | 44 | **0.35 px** | 0.88 px | 20 |
+| 1 | 1 | 20 | **0.40 px** | 0.81 px | 10 |
+| 1 | 2 | 4 | **0.54 px** | 0.81 px | 6 |
+
+The residuals are the same at all three plate distances/poses, which is the point of a UV-to-UV
+model: it does not depend on the object. Images 1–2 simply show fewer long chains (part of each
+line leaves the frame).
 
 The longer chains reach 0.15–0.3 px; a group-1 prediction as stored has a constant bias of
 ~1.7 px (direction 0) / ~0.4 px (direction 1), so the tool inverts group 0 numerically (the
@@ -156,8 +165,8 @@ Not wired into the live app: `docs/STATUS.md`/open issues stay as they are for t
 - The four anchor points per block are undecoded. They do not lie on the detected lines in raw or
   rectified coordinates; most likely they are the fit's initial samples ("initial parameters" in
   the log). Not used.
-- The 8-byte section headers differ per direction (`…58 00…`, `…58 01…`, and
-  `40 01 02 01 14 02 02 04` for the single line) but are not further decoded.
+- The 8-byte section headers differ per direction (one byte distinguishes the two cross
+  directions and the single-line record) but are not further decoded.
 - The duplication of blocks 0–14 as 15–29 is a fact; calling the two sets the calibration's
   "origin" and "returned" stages is a hypothesis consistent with the log.
 - The quadratic is verified against detections only near the laser lines. The plane fit samples a

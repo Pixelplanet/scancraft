@@ -146,97 +146,105 @@ fn run(root: &Path) -> Result<(), String> {
     // Residuals against the scanner's calibration images, if they are there.
     for (d, name) in [(0usize, "chkD0"), (1, "chkD1")] {
         let dir = root.join("laserPlane").join(name);
-        if !dir.join("ImageL0.bmp").exists() {
+        let Some(section) = model.sections.get(d) else {
             continue;
-        }
-        let left = load_image(&dir.join("ImageL0.bmp"))?;
-        let right = load_image(&dir.join("ImageR0.bmp"))?;
-        let (w, h) = (left.width() as usize, left.height() as usize);
-        let params = StegerParams::default();
-        let lp = steger::extract(left.as_raw(), w, h, &params, 0);
-        let rp = steger::extract(right.as_raw(), w, h, &params, 0);
-        let lc = chains::link(&lp, w, h, Some(&blue.rectification.left), 2.0, 25);
-        let rc = chains::link(&rp, w, h, Some(&blue.rectification.right), 2.0, 25);
-        println!(
-            "\n{} residuals ({name}: {} left / {} right chains, {} / {} centres)",
-            direction_label(d),
-            lc.len(),
-            rc.len(),
-            lp.len(),
-            rp.len()
-        );
-        let section = match model.sections.get(d) {
-            Some(s) => s,
-            None => continue,
         };
-        let mut all = Vec::new();
-        let mut outliers = 0usize;
-        for (ci, chain) in lc.iter().enumerate() {
-            if chain.points.len() < 50 {
+        for imgi in 0..3usize {
+            let left_path = dir.join(format!("ImageL{imgi}.bmp"));
+            if !left_path.exists() {
                 continue;
             }
-            let mut best: Option<(f32, usize, usize, usize, f32)> = None; // median, line, right, n, raw median
-            for (line, block) in section.blocks.iter().take(15).enumerate() {
-                for (ri, candidate) in rc.iter().enumerate() {
-                    let mut d = Vec::new();
-                    let mut raw = Vec::new();
-                    for &(u, v) in chain.points.iter().step_by(3) {
-                        let Some(ur) = candidate.u_at(v, 6.0) else {
-                            continue;
-                        };
-                        let Some(pred) = block.right_from_left_refined(u as f64, v as f64) else {
-                            continue;
-                        };
-                        if !(-500.0..1600.0).contains(&pred) {
+            let verbose = imgi == 0;
+            let left = load_image(&left_path)?;
+            let right = load_image(&dir.join(format!("ImageR{imgi}.bmp")))?;
+            let (w, h) = (left.width() as usize, left.height() as usize);
+            let params = StegerParams::default();
+            let lp = steger::extract(left.as_raw(), w, h, &params, 0);
+            let rp = steger::extract(right.as_raw(), w, h, &params, 0);
+            let lc = chains::link(&lp, w, h, Some(&blue.rectification.left), 2.0, 25);
+            let rc = chains::link(&rp, w, h, Some(&blue.rectification.right), 2.0, 25);
+            if verbose {
+                println!(
+                    "\n{} residuals ({name} image {imgi}: {} left / {} right chains, {} / {} centres)",
+                    direction_label(d),
+                    lc.len(),
+                    rc.len(),
+                    lp.len(),
+                    rp.len()
+                );
+            }
+            let mut all = Vec::new();
+            let mut outliers = 0usize;
+            for (ci, chain) in lc.iter().enumerate() {
+                if chain.points.len() < 50 {
+                    continue;
+                }
+                let mut best: Option<(f32, usize, usize, usize, f32)> = None; // median, line, right, n, as-stored median
+                for (line, block) in section.blocks.iter().take(15).enumerate() {
+                    for (ri, candidate) in rc.iter().enumerate() {
+                        let mut refined = Vec::new();
+                        let mut stored = Vec::new();
+                        for &(u, v) in chain.points.iter().step_by(3) {
+                            let Some(ur) = candidate.u_at(v, 6.0) else {
+                                continue;
+                            };
+                            let Some(pred) = block.right_from_left_refined(u as f64, v as f64) else {
+                                continue;
+                            };
+                            if !(-500.0..1600.0).contains(&pred) {
+                                continue;
+                            }
+                            refined.push((pred as f32 - ur).abs());
+                            stored.push((block.right_from_left(u as f64, v as f64) as f32 - ur).abs());
+                        }
+                        if refined.len() < 10 {
                             continue;
                         }
-                        d.push((pred as f32 - ur).abs());
-                        raw.push((block.right_from_left(u as f64, v as f64) as f32 - ur).abs());
+                        refined.sort_by(f32::total_cmp);
+                        stored.sort_by(f32::total_cmp);
+                        let median = refined[refined.len() / 2];
+                        if best.map_or(true, |b| median < b.0) {
+                            best = Some((median, line, ri, refined.len(), stored[stored.len() / 2]));
+                        }
                     }
-                    if d.len() < 10 {
-                        continue;
+                }
+                match best {
+                    Some((median, line, _, n, stored)) if median < 3.0 => {
+                        if verbose {
+                            println!(
+                                "  chain {ci:2} ({:3} pts): line {line:2}, {n:3} samples, refined median {median:.2} px (as-stored {stored:.2} px)",
+                                chain.points.len()
+                            );
+                        }
+                        all.push(median);
                     }
-                    d.sort_by(f32::total_cmp);
-                    let median = d[d.len() / 2];
-                    raw.sort_by(f32::total_cmp);
-                    if best.map_or(true, |b| median < b.0) {
-                        best = Some((median, line, ri, d.len(), raw[raw.len() / 2]));
+                    Some((median, ..)) => {
+                        outliers += 1;
+                        if verbose {
+                            println!(
+                                "  chain {ci:2} ({:3} pts): outlier, best median {median:.1} px",
+                                chain.points.len()
+                            );
+                        }
+                    }
+                    None => {
+                        outliers += 1;
+                        if verbose {
+                            println!("  chain {ci:2} ({:3} pts): no line fits", chain.points.len());
+                        }
                     }
                 }
             }
-            match best {
-                Some((median, line, _, n, raw)) if median < 3.0 => {
-                    println!(
-                        "  chain {ci:2} ({:3} pts): line {line:2}, {n:3} samples, \
-                        refined median {median:.2} px (as-stored {raw:.2} px)",
-                        chain.points.len()
-                    );
-                    all.push(median);
-                }
-                Some((median, ..)) => {
-                    outliers += 1;
-                    println!(
-                        "  chain {ci:2} ({:3} pts): outlier, best median {median:.1} px",
-                        chain.points.len()
-                    );
-                }
-                None => {
-                    outliers += 1;
-                    println!(
-                        "  chain {ci:2} ({:3} pts): no line fits",
-                        chain.points.len()
-                    );
-                }
+            all.sort_by(f32::total_cmp);
+            if !all.is_empty() {
+                println!(
+                    "  {} image {imgi}: {} chains within 3 px, median {:.2} px, 90 % {:.2} px; {outliers} outliers",
+                    direction_label(d),
+                    all.len(),
+                    all[all.len() / 2],
+                    all[all.len() * 9 / 10]
+                );
             }
-        }
-        all.sort_by(f32::total_cmp);
-        if !all.is_empty() {
-            println!(
-                "  {} chains within 3 px: median {:.2} px, 90 % {:.2} px; {outliers} outliers",
-                all.len(),
-                all[all.len() / 2],
-                all[all.len() * 9 / 10]
-            );
         }
     }
     Ok(())

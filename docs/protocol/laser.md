@@ -130,8 +130,8 @@ disparity/depth interpretations are off by tens to hundreds of px, see the ruled
 ```text
 0    18  serial (NUL padded; never put the value in the repo)
 18   14  timestamp YYYYMMDDhhmmss — "20260619142306", matches RPACalibLaserLog.txt
-32    4  u32 0x000a0309 (bytes 09 03 0a 00; the low byte is the log's extraParamVersion 9)
-36    8  section header, direction 0 (80 52 01 0f 58 00 02 04)
+32    4  u32 0x000a0309 (its low byte is the log's extraParamVersion 9)
+36    8  section header, direction 0 (an opaque per-direction 8-byte header)
 44      30 blocks of 88 f64 (704 B)
         10  separator: 0x0a 0x00 + the 8-byte header of the next section
             ... same for direction 1 ...
@@ -169,7 +169,7 @@ anchors, right initial plane, right fitted plane, four anchors. Each plane is
 
 **Duplicated blocks.** Every section has 30 blocks, but blocks 15–29 repeat blocks 0–14's first
 group bit-for-bit; their second group is that first group shifted by ~1.2 px (`c5`) and their
-anchor points are shifted (`u` +170.56 on the first two, −299.24 on the last two). This matches the
+anchor points are shifted in `u`. This matches the
 log's two calibration stages ("origin" and "returned") [C for the duplication, H for the naming];
 the usable model is the first 15 blocks.
 
@@ -188,8 +188,10 @@ reading.
 **Validation against the calibration images.** Steger centres + chains in the rectified images,
 pairing each left chain with the right chain its predicted column lands on: per-chain median
 |predicted − detected| **0.61 px** (direction 0, 49 chains, 90 % ≤ 1.26 px) and **0.35 px**
-(direction 1, 44 chains, 90 % ≤ 0.88 px); the longer chains reach 0.15–0.3 px. Outliers are short
-fragments that found a neighbouring line's partner. The four anchor points were excluded.
+(direction 1, 44 chains, 90 % ≤ 0.88 px) on the first plate pose, and 0.58–0.61 px / 0.40–0.54 px
+on the other two poses (fewer long chains there); the longer chains reach 0.15–0.3 px. Outliers
+are short fragments that found a neighbouring line's partner. The four anchor points were
+excluded.
 
 **Validation against the 48-plane set.** Sampling the model on a `(u, v)` grid, triangulating and
 fitting a plane per line gives 15 planes per direction that form an exact fan: common point
