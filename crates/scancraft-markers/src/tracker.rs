@@ -382,6 +382,150 @@ fn ir_fingerprint(ir: &scancraft_core::IrImages) -> u64 {
     h
 }
 
+/// What marker detection found in one frame, before the tracker's pose logic sees it.
+#[derive(Debug, Clone)]
+pub struct FrameDetection {
+    /// Markers triangulated in this frame (sensor frame).
+    pub markers: Vec<Marker3D>,
+    /// Dots found in the left image as delivered (raw coordinates for raw pairs).
+    pub dots: Vec<DotState>,
+    /// For each marker in `markers`, its dot in `dots`.
+    pub marker_dots: Vec<Option<usize>>,
+    pub detected_left: usize,
+    pub detected_right: usize,
+    pub image_size: (u32, u32),
+    /// The right principal-point correction the geometry used, px.
+    pub right_cx_offset: f32,
+}
+
+/// Finds one frame's markers without the tracker's state, so a worker thread can do it while
+/// the tracker's pose logic stays sequential (`MarkerTracker::estimate_detected`). Holds a
+/// copy of the tracker's configuration and its principal-point correction, if already known;
+/// otherwise the correction is derived from the rig, and `detect` returns `None` while it would
+/// have to be estimated from on-device depth (that estimate is stateful).
+#[derive(Debug, Clone)]
+pub struct MarkerDetection {
+    config: MarkerTrackerConfig,
+    right_cx_offset: Option<f32>,
+}
+
+impl MarkerDetection {
+    pub fn new(config: MarkerTrackerConfig, right_cx_offset: Option<f32>) -> Self {
+        Self { config, right_cx_offset }
+    }
+
+    /// `None` without a usable IR pair, or while the right principal point offset is unknown.
+    pub fn detect(&self, frame: &SensorFrame) -> Option<FrameDetection> {
+        self.detect_with(frame, false)
+    }
+
+    /// [`detect`](Self::detect); `split_sides` runs the two images on two threads (the tracker
+    /// does; a frame pool preparing several frames at once should not, the pool fills the cores).
+    pub fn detect_with(&self, frame: &SensorFrame, split_sides: bool) -> Option<FrameDetection> {
+        let ir = frame.ir.as_ref()?;
+        ir.right.as_ref()?;
+        let rig = ir.rig.as_ref()?;
+        let raw_cameras = match (ir.rectified, rig.rectification.as_ref()) {
+            (true, _) => None,
+            (false, Some(r)) => Some(r),
+            (false, None) => return None,
+        };
+        let offset = self
+            .right_cx_offset
+            .or_else(|| raw_cameras.map(|r| r.right_cx as f32 - rig.intrinsics.cx))
+            .or((rig.disparity_offset_px != 0.0).then_some(rig.disparity_offset_px))?;
+        run_detection(frame, ir, rig, raw_cameras, offset, &self.config, split_sides)
+    }
+}
+
+/// Detection and stereo for one frame with explicit settings (no tracker state).
+fn run_detection(
+    frame: &SensorFrame,
+    ir: &scancraft_core::IrImages,
+    rig: &scancraft_core::StereoRig,
+    raw_cameras: Option<&scancraft_core::stereo::StereoRectification>,
+    right_cx_offset: f32,
+    config: &MarkerTrackerConfig,
+    split_sides: bool,
+) -> Option<FrameDetection> {
+    let right = ir.right.as_ref()?;
+    let geo = StereoGeometry::from_rig(rig, right_cx_offset);
+    // The detector's size limits are for the 640-wide images; scale them with the image.
+    let scale = (ir.left.width as f32 / 640.0).max(1.0);
+    let mut detector = if scale > 1.0 {
+        let mut d = config.detector.clone();
+        d.min_area = (d.min_area as f32 * scale * scale) as usize;
+        d.max_area = (d.max_area as f32 * scale * scale) as usize;
+        d.background_radius = (d.background_radius as f32 * scale) as usize;
+        d
+    } else {
+        config.detector.clone()
+    };
+    if raw_cameras.is_some() {
+        if detector.suppress_lines_px == 0 {
+            detector.suppress_lines_px = config.raw_line_suppress_px;
+        }
+        detector.min_peak = detector.min_peak.min(config.raw_min_peak);
+        detector.min_contrast = detector.min_contrast.min(config.raw_min_contrast);
+        detector.max_elongation = detector.max_elongation.max(config.raw_max_elongation);
+        detector.max_bright_ring = detector.max_bright_ring.max(config.raw_max_bright_ring);
+        detector.smooth_px = detector.smooth_px.max(config.raw_smooth_px);
+    }
+    // Left and right in parallel by default: on the 1280x1024 laser pairs each takes ~10 ms.
+    let detect_both = |detector: &DetectorConfig| -> (Vec<crate::detect::Marker2D>, Vec<crate::detect::Marker2D>) {
+        if split_sides {
+            std::thread::scope(|scope| {
+                let other = scope.spawn(|| detect_markers(right, detector));
+                let left = detect_markers(&ir.left, detector);
+                (left, other.join().expect("marker detection thread"))
+            })
+        } else {
+            (detect_markers(&ir.left, detector), detect_markers(right, detector))
+        }
+    };
+    let (raw_left, mut right_dots) = detect_both(&detector);
+    let mut left = raw_left.clone();
+    if let Some(r) = raw_cameras {
+        for (dots, camera) in [(&mut left, &r.left), (&mut right_dots, &r.right)] {
+            for d in dots.iter_mut() {
+                let (u, v) = camera.rectify(d.x as f64, d.y as f64);
+                (d.x, d.y) = (u as f32, v as f32);
+            }
+        }
+    }
+    let stereo = match raw_cameras {
+        Some(_) => StereoConfig {
+            max_area_ratio: config.stereo.max_area_ratio.max(config.raw_max_area_ratio),
+            max_depth_mm: config.stereo.max_depth_mm.min(config.raw_max_depth_mm),
+            max_diameter_mm: config.stereo.max_diameter_mm.min(config.raw_max_diameter_mm),
+            ..config.stereo.clone()
+        },
+        None => config.stereo.clone(),
+    };
+    let markers = match_stereo(&left, &right_dots, &geo, &stereo, frame.depth.as_ref());
+    let mut dots: Vec<DotState> =
+        raw_left.iter().map(|d| DotState { x: d.x, y: d.y, radius: d.major.max(d.minor), triangulated: false, tracking: false }).collect();
+    let marker_dots = markers
+        .iter()
+        .map(|m| {
+            let i = left.iter().position(|d| (d.x - m.left.x).abs() < 1e-3 && (d.y - m.left.y).abs() < 1e-3);
+            if let Some(i) = i {
+                dots[i].triangulated = true;
+            }
+            i
+        })
+        .collect();
+    Some(FrameDetection {
+        markers,
+        dots,
+        marker_dots,
+        detected_left: left.len(),
+        detected_right: right_dots.len(),
+        image_size: (ir.left.width, ir.left.height),
+        right_cx_offset,
+    })
+}
+
 impl MarkerTracker {
     /// Marker tracking / Global Marker phase 1: starts with an empty map that grows.
     pub fn new(config: MarkerTrackerConfig) -> Self {
@@ -473,7 +617,7 @@ impl MarkerTracker {
     /// Detection + stereo for one frame, in the sensor frame. `None` if the frame has no IR pair.
     pub fn detect(&mut self, frame: &SensorFrame) -> Option<Vec<Marker3D>> {
         let ir = frame.ir.as_ref()?;
-        let right = ir.right.as_ref()?;
+        ir.right.as_ref()?;
         let rig = ir.rig.as_ref()?;
         // Raw (unrectified) pairs, as the laser-line modes deliver them, need the raw camera
         // models: dots are found in the raw images and only their centres are rectified.
@@ -508,71 +652,23 @@ impl MarkerTracker {
                 self.offset_attempts = u32::MAX;
             }
         }
-        let geo = StereoGeometry::from_rig(rig, self.right_cx_offset.unwrap_or(0.0));
-        // The detector's size limits are for the 640-wide images; scale them with the image.
-        let scale = (ir.left.width as f32 / 640.0).max(1.0);
-        let detector = if scale > 1.0 {
-            let mut d = self.config.detector.clone();
-            d.min_area = (d.min_area as f32 * scale * scale) as usize;
-            d.max_area = (d.max_area as f32 * scale * scale) as usize;
-            d.background_radius = (d.background_radius as f32 * scale) as usize;
-            d
-        } else {
-            self.config.detector.clone()
+        let detection = run_detection(frame, ir, rig, raw_cameras, self.right_cx_offset.unwrap_or(0.0), &self.config, true)?;
+        Some(self.apply_detection(detection))
+    }
+
+    /// Applies a [`FrameDetection`] (made here, or by a [`MarkerDetection`] snapshot on a worker
+    /// thread): sets the report and the overlay state and returns the markers.
+    fn apply_detection(&mut self, detection: FrameDetection) -> Vec<Marker3D> {
+        self.report = FrameReport {
+            detected_left: detection.detected_left,
+            detected_right: detection.detected_right,
+            triangulated: detection.markers.len(),
+            ..Default::default()
         };
-        let mut detector = detector;
-        if raw_cameras.is_some() {
-            if detector.suppress_lines_px == 0 {
-                detector.suppress_lines_px = self.config.raw_line_suppress_px;
-            }
-            detector.min_peak = detector.min_peak.min(self.config.raw_min_peak);
-            detector.min_contrast = detector.min_contrast.min(self.config.raw_min_contrast);
-            detector.max_elongation = detector.max_elongation.max(self.config.raw_max_elongation);
-            detector.max_bright_ring = detector.max_bright_ring.max(self.config.raw_max_bright_ring);
-            detector.smooth_px = detector.smooth_px.max(self.config.raw_smooth_px);
-        }
-        // Left and right in parallel: on the 1280x1024 laser pairs each takes ~10 ms.
-        let (raw_left, mut right) = std::thread::scope(|scope| {
-            let other = scope.spawn(|| detect_markers(right, &detector));
-            let left = detect_markers(&ir.left, &detector);
-            (left, other.join().expect("marker detection thread"))
-        });
-        let mut left = raw_left.clone();
-        if let Some(r) = raw_cameras {
-            for (dots, camera) in [(&mut left, &r.left), (&mut right, &r.right)] {
-                for d in dots.iter_mut() {
-                    let (u, v) = camera.rectify(d.x as f64, d.y as f64);
-                    (d.x, d.y) = (u as f32, v as f32);
-                }
-            }
-        }
-        let stereo = match raw_cameras {
-            Some(_) => StereoConfig {
-                max_area_ratio: self.config.stereo.max_area_ratio.max(self.config.raw_max_area_ratio),
-                max_depth_mm: self.config.stereo.max_depth_mm.min(self.config.raw_max_depth_mm),
-                max_diameter_mm: self.config.stereo.max_diameter_mm.min(self.config.raw_max_diameter_mm),
-                ..self.config.stereo.clone()
-            },
-            None => self.config.stereo.clone(),
-        };
-        let markers = match_stereo(&left, &right, &geo, &stereo, frame.depth.as_ref());
-        self.report = FrameReport { detected_left: left.len(), detected_right: right.len(), triangulated: markers.len(), ..Default::default() };
-        // Which left dot each triangulated marker came from (its left centre is that dot's).
-        // Drawn over the left image as delivered (raw coordinates for raw pairs).
-        let mut dots: Vec<DotState> = raw_left.iter().map(|d| DotState { x: d.x, y: d.y, radius: d.major.max(d.minor), triangulated: false, tracking: false }).collect();
-        self.marker_dots = markers
-            .iter()
-            .map(|m| {
-                let i = left.iter().position(|d| (d.x - m.left.x).abs() < 1e-3 && (d.y - m.left.y).abs() < 1e-3);
-                if let Some(i) = i {
-                    dots[i].triangulated = true;
-                }
-                i
-            })
-            .collect();
-        self.state = MarkerFrameState { image_size: (ir.left.width, ir.left.height), dots, matched_map: Vec::new(), stale: false };
-        self.last_markers = markers.clone();
-        Some(markers)
+        self.marker_dots = detection.marker_dots;
+        self.state = MarkerFrameState { image_size: detection.image_size, dots: detection.dots, matched_map: Vec::new(), stale: false };
+        self.last_markers = detection.markers.clone();
+        detection.markers
     }
 
     /// Pose hint for this frame. `last_pose` is the tracker's latest accepted pose
@@ -587,6 +683,26 @@ impl MarkerTracker {
             return None;
         }
         let markers = self.detect(frame)?;
+        self.estimate_markers(frame, markers, last_pose)
+    }
+
+    /// [`estimate`](Self::estimate) with the frame's dots already found ([`MarkerDetection`] on
+    /// a worker thread). The result is identical: the detection reads the tracker's
+    /// configuration and the rig, never its pose state.
+    pub fn estimate_detected(&mut self, frame: &SensorFrame, detection: FrameDetection, last_pose: &Transform) -> Option<PoseHint> {
+        let fp = ir_fingerprint(frame.ir.as_ref()?);
+        if self.last_ir_fingerprint.replace(fp) == Some(fp) {
+            self.report = FrameReport { stale_ir: true, map_size: self.map.lock().unwrap().len(), ..Default::default() };
+            self.state.stale = true;
+            self.last_markers.clear();
+            return None;
+        }
+        let markers = self.apply_detection(detection);
+        self.estimate_markers(frame, markers, last_pose)
+    }
+
+    /// The pose logic after a frame's markers are known.
+    fn estimate_markers(&mut self, frame: &SensorFrame, markers: Vec<Marker3D>, last_pose: &Transform) -> Option<PoseHint> {
         self.frames_seen += 1;
         let mut map = self.map.lock().unwrap();
         self.report.map_size = map.len();
