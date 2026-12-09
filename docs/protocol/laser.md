@@ -38,7 +38,7 @@ Downloaded by Revo at connect (`sdk.log_back` 2026-07-05 18:37:43) with
 |---|---|
 | `/data/camparam_blue/camparam.yaml` | OpenCV stereo calibration: raw K/dist per camera, R/T, rectified `pL`, `pR`, `Q`. Rectified f = 1482.669, cxL = 340.440, cxR = 950.008, cy = 485.670, baseline 118.63 mm [C] |
 | `/data/camparam_blue/mapparamL.bin`, `mapparamR.bin` | 148 B: `i32 h, w, n_dist`, `f32 R[9]` (identity), `f32 cx, cy, fx, fy`, `f32 dist[12]`, `f32 iR[9]` = `(P_rect·R_rect)⁻¹` (OpenCV `initUndistortRectifyMap`) [C: values equal the yaml; `K_rect⁻¹·iR⁻¹` is orthonormal to 1e-7, ~10° rotation per camera] |
-| `/data/camparam_blue/metroExtra.bin` | 42 624 B laser-line model, see §4 |
+| `/data/camparam_blue/metroExtra.bin` | 42 624 B per-line UV-to-UV laser model, decoded in §4 |
 | `/data/brightnessGainMap.json` | IR fill LED level per gain for `lineGeneral/Dark/Reflect/Outdoor` [C: Revo sent exactly these `0xb07` values 60/30/20/11/9] |
 
 The blue and red rectified left frames differ by 0.009° (from both `mapparamL.bin`) [C], so laser
@@ -116,24 +116,114 @@ mean laser↔Full-field distance. `examples/laser_offline.rs` computes both when
 recording of the same scene (`ff.bin` argument); the Full-field captures taken after the laser
 session had an all-zero depth plane.
 
-### metroExtra.bin (not decoded)
+### metroExtra.bin — decoded (2026-12-10)
 
-Header: 18 B serial + 14 B timestamp `20260619142306`, then `i32` (656137) and little-endian
-`f64` from offset 36. Structure found [C]: 30 blocks of 88 doubles; each block = 2 groups × 5
-row bands (`v` 0–204.8–…–1024) × `(v0, v1, c0..c5)` plus 8 doubles (4 image points sharing the `v`
-coordinates 111.4, 718.9, 968.4, −289.2 across blocks k and k+15). Blocks 15–29 repeat 0–14 (group
-B ≈ group A + 1 px). `RPACalibLaserLog.txt` says `paramType: X_YZ`, `baseline horiztal: true`.
-Interpreting a band as `u = c0v² + c1vw + c2w² + c3v + c4w + c5` with w = disparity, total
-disparity, depth or right column (raw or rectified) gives chance-level stereo agreement (15–25 %),
-and the 15 linear plane models do not share a common axis — so the meaning is still open. The
-second half of the file (from double 2641) is not doubles. Decoding it would replace the online
-plane calibration and fix cross-line identification.
+**What it is.** Not a set of light planes but, per laser line and per row band, a **UV-to-UV
+model**: a quadratic that gives the column of the same 3D point in the other camera at the same
+row. It works in the **rectified blue frame** of `mapparamL.bin` / `mapparamR.bin` (principal
+points from `pL` / `pR`); `v` is the rectified row and `v_R = v_L` [C: with this frame the model
+reproduces the calibration images' right lines to 0.15–0.6 px; raw-pixel and
+disparity/depth interpretations are off by tens to hundreds of px, see the ruled-out list below].
 
-Why cross-line geometry is mostly missing and wrong on the recorded USB scene, what the
+**Layout** (little-endian, the 42 624-byte version on the 2026-06-19 scanner; `[C]`):
+
+```text
+0    18  serial (NUL padded; never put the value in the repo)
+18   14  timestamp YYYYMMDDhhmmss — "20260619142306", matches RPACalibLaserLog.txt
+32    4  u32 0x000a0309 (bytes 09 03 0a 00; the low byte is the log's extraParamVersion 9)
+36    8  section header, direction 0 (80 52 01 0f 58 00 02 04)
+44      30 blocks of 88 f64 (704 B)
+        10  separator: 0x0a 0x00 + the 8-byte header of the next section
+            ... same for direction 1 ...
+        10  separator: 0x0a 0x00 + the 8-byte header of the single-line record
+      320  single-line record: 40 f64
+```
+
+The former "the second half is not doubles" was an alignment artefact: the 10-byte separators
+shift the following doubles by 2 bytes. After each separator the doubles are contiguous again.
+
+A **block** is 88 f64: rows 0–4 are five `(v0, v1, c0..c5)` bands of the *first* group, rows 5–9
+the five bands of the *second* group, and doubles 80–87 are four `(u, v)` anchor points. The five
+bands partition the row: `v ∈ 0–204.8`, `204.8–409.6`, …, `819.2–1024.0`. A band evaluates
+
+```text
+x' = c0*x^2 + c1*x*v + c2*v^2 + c3*x + c4*v + c5
+```
+
+where `x` is the column in the *other* image and `v` the row, both rectified pixels.
+
+**Groups.** Group 0 gives the left column from a right column (`u_L = f(u_R, v)`); group 1 gives
+the right column from a left column (`u_R = g(u_L, v)`). Group 0 is the accurate direction
+(0.15–0.6 px against the Steger-detected lines); group 1 as stored has a constant bias of ~1.7 px
+for direction 0 and ~0.4 px for direction 1, so inverting group 0 (the quadratic in `u_R`) is the
+better left→right map [C].
+
+**Sections.** Section 0 matches the `chkD0` images, section 1 the `chkD1` images — the two
+cross-line directions of the log's `calibrateSegmentLaserPlaneCheckByIndex laserDirection 0/1`.
+The third record is the **single line** (direction 2): left initial plane, left fitted plane, four
+anchors, right initial plane, right fitted plane, four anchors. Each plane is
+`X = c0*Y^2 + c1*Y*Z + c2*Z^2 + c3*Y + c4*Z + c5`, mm in the rectified blue left optical frame
+[C: the file's single-line left plane equals the app's independent D2 plane to 0.04 mm and
+0.02 % slope; intersecting the `chkD2` left line with it and projecting into the right image put
+85 % of samples on the right laser line, at the observed column].
+
+**Duplicated blocks.** Every section has 30 blocks, but blocks 15–29 repeat blocks 0–14's first
+group bit-for-bit; their second group is that first group shifted by ~1.2 px (`c5`) and their
+anchor points are shifted (`u` +170.56 on the first two, −299.24 on the last two). This matches the
+log's two calibration stages ("origin" and "returned") [C for the duplication, H for the naming];
+the usable model is the first 15 blocks.
+
+**Anchor points (undecoded).** The four `(u, v)` pairs per block do not lie on the detected laser
+lines in raw or rectified coordinates (sampled intensity is background) and are not used. They are
+probably the fit's initial samples ("initial parameters" in the log) [H].
+
+**Ruled out.** A conic `f(u,v)=0` in raw or rectified pixels put ≲4 % of its samples on bright
+line pixels (chance); the raw coefficients read directly as metric planes
+`X = c0*Y^2 + … + c5` miss the projector by hundreds of mm and give chance-level right-image
+agreement; the same coefficients as a polynomial in `(u, disparity)` or `(u, depth)` also fail. A
+global affine fit of the line positions does not reproduce the lines' slopes (the bands' slopes
+vary 1.1–1.6 while the image lines are parallel to ±5 %), which is what led to the UV-to-UV
+reading.
+
+**Validation against the calibration images.** Steger centres + chains in the rectified images,
+pairing each left chain with the right chain its predicted column lands on: per-chain median
+|predicted − detected| **0.61 px** (direction 0, 49 chains, 90 % ≤ 1.26 px) and **0.35 px**
+(direction 1, 44 chains, 90 % ≤ 0.88 px); the longer chains reach 0.15–0.3 px. Outliers are short
+fragments that found a neighbouring line's partner. The four anchor points were excluded.
+
+**Validation against the 48-plane set.** Sampling the model on a `(u, v)` grid, triangulating and
+fitting a plane per line gives 15 planes per direction that form an exact fan: common point
+(47.3, 7.0, −0.6) mm, residual rms 0.10 mm (direction 0) and (51.2, 0.0, 0.1) mm, rms 0.10 mm
+(direction 1) — the projector apex. Against `scancraft_planes_48.json` (ScanCraft's calibration of
+the same scanner from a real scan): normal median **0.24°** (max 2.18°), offset median **0.22 mm**
+(max 1.48 mm) over 30 planes; families agree (direction 0 → family −1, direction 1 → +1 by the
+app's rectified-slope convention).
+
+**Where it lives.** `crates/scancraft-laser/src/metro.rs` (`MetroModel::parse`), with synthetic
+unit tests. `MetroModel::right_candidates` / `left_candidates` give the predicted partner column
+for each of the 15 lines — what line pairing needs instead of the plane test.
+`MetroModel::planes(&Rectified)` returns one `LaserPlane` per line for the existing
+`LaserPlaneSet` path. Not wired into the app yet. Verification tool:
+
+```bash
+cargo run -p scancraft-driver-revopoint --example metro_extra -- <calibration folder>
+```
+
+It prints the decoded model, the model planes, their agreement with `scancraft_planes_48.json`
+(if present) and the residuals on `laserPlane/chkD0|chkD1` (if present); the folder is Revo's
+`BLUE` calibration folder (or its parent). The serial is never printed.
+
+**Open.** The anchor points and the 8-byte section headers are not decoded, and the duplication
+mechanism is a hypothesis. The model's quadratic is only *tested* near the detected lines (the
+plane fit evaluates it on a grid and agrees, but live use should compare with marker-verified
+planes before it replaces them).
+
+Why cross-line geometry was mostly missing and wrong on the recorded USB scene, what the
 reference-plane tooling can and cannot show (its flat-surface check has no clear verdict on that
-recording and is off by default) and what is needed to finish it:
+recording and is off by default) and what was needed to finish it:
 `docs/reports/2026-12-07-cross-lines-coverage.md`, with the corrections in
-`docs/reports/2026-12-08-cross-lines-fixes.md`.
+`docs/reports/2026-12-08-cross-lines-fixes.md`. The decode itself:
+`docs/reports/2026-12-10-metroextra-decode.md`.
 
 ## 5. What is wired up
 
@@ -149,7 +239,7 @@ recording and is off by default) and what is needed to finish it:
 - Full-field HD recording of the same static scene **after** `0x701 1` to measure laser accuracy
   and cross-line identification against ground truth (and to calibrate cross planes from it).
 - A moving recording with markers for end-to-end laser passes.
-- Decode `metroExtra.bin` (§4) or calibrate cross planes from ground truth.
+- Use the decoded factory model `metroExtra.bin` (§4) for line pairing / planes, or calibrate cross planes from ground truth; compare both on a live recording before replacing the marker-verified planes.
 
 ## Laser gate and Full-field HD (integrator test, 2026-11-01)
 
@@ -252,7 +342,7 @@ Two separate causes made Cross Lines + Dark unusable (2-5 s per frame, most fram
 After both: Cross + Marker + Dark 56/56 frames tracked at 86 ms per frame; Single + Marker + Dark
 46/46. The stored cross set has 17 planes (calibrated on a mug scene); lines that scene did not
 show well are missing until a better calibration scene is used. Decoding the factory model in
-`metroExtra.bin` (section 4) would make the calibration unnecessary.
+The factory model in `metroExtra.bin` (section 4) is now decoded; wiring `MetroModel` in would make the online calibration unnecessary, but it is not done yet.
 
 ### Cross Lines + Color on the lines + dots stream (2026-11-10)
 
