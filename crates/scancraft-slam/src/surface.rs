@@ -82,39 +82,50 @@ struct Info {
     carved: bool,
     visible: bool,
     reported: bool,
-    /// Whether an observation with a [`View`] reached this surfel; without one the spread is 0.
-    has_view: bool,
-    /// The scanner position of the first such observation.
-    first_view: Vec3,
+}
+
+/// The spread of one surfel's own observation viewpoints (pose-led passes only; the parallel
+/// vector [`SurfaceModel::views`] is absent while the rule is off, so dense depth models keep
+/// their old size). 32 bytes per surfel.
+#[derive(Debug, Clone, Copy)]
+struct ViewSpread {
+    /// The scanner position of the first observation.
+    first_position: Vec3,
     /// Its viewing direction.
     first_forward: Vec3,
-    /// Farthest scanner position from `first_view` over all its observations, mm.
+    /// Farthest scanner position from `first_position` over all observations, mm; negative while
+    /// no observation carried a viewpoint.
     farthest_mm: f32,
     /// Smallest dot product of an observation's viewing direction with `first_forward` (the
     /// largest direction change is `acos` of this).
     min_forward_dot: f32,
 }
 
-impl Info {
-    /// Merges one observation's viewpoint into the surfel's spread.
-    fn note_view(&mut self, view: View) {
+impl Default for ViewSpread {
+    fn default() -> Self {
+        Self { first_position: Vec3::ZERO, first_forward: Vec3::Y, farthest_mm: -1.0, min_forward_dot: 1.0 }
+    }
+}
+
+impl ViewSpread {
+    /// Merges one observation's viewpoint into the spread.
+    fn note(&mut self, view: View) {
         let forward = view.forward.normalize_or(Vec3::Y);
-        if !self.has_view {
-            self.has_view = true;
-            self.first_view = view.position;
+        if self.farthest_mm < 0.0 {
+            self.first_position = view.position;
             self.first_forward = forward;
             self.farthest_mm = 0.0;
             self.min_forward_dot = 1.0;
             return;
         }
-        self.farthest_mm = self.farthest_mm.max(self.first_view.distance(view.position));
+        self.farthest_mm = self.farthest_mm.max(self.first_position.distance(view.position));
         self.min_forward_dot = self.min_forward_dot.min(self.first_forward.dot(forward));
     }
 
-    /// How spread out this surfel's own observations are, mm: the farthest scanner position from
+    /// How spread out the surfel's own observations are, mm: the farthest scanner position from
     /// the first one plus [`VIEW_ROTATION_MM_PER_RAD`] times the largest viewing-direction change.
-    fn view_spread_mm(&self) -> f32 {
-        if !self.has_view {
+    fn spread_mm(&self) -> f32 {
+        if self.farthest_mm < 0.0 {
             return 0.0;
         }
         let angle = self.min_forward_dot.clamp(-1.0, 1.0).acos();
@@ -144,6 +155,9 @@ pub struct SurfaceModel {
     filter: SurfaceFilter,
     surfels: Vec<Surfel>,
     info: Vec<Info>,
+    /// Per-surfel viewpoint spread, one entry per surfel, allocated only once an observation
+    /// carries a [`View`] (pose-led passes). `None` otherwise: dense depth models pay nothing.
+    views: Option<Vec<ViewSpread>>,
     cells: HashMap<[i32; 3], u32>,
     coarse: HashMap<[i32; 3], Coarse>,
     dirty: HashSet<[i32; 3]>,
@@ -165,6 +179,7 @@ impl SurfaceModel {
             filter,
             surfels: Vec::new(),
             info: Vec::new(),
+            views: None,
             cells: HashMap::new(),
             coarse: HashMap::new(),
             dirty: HashSet::new(),
@@ -299,14 +314,17 @@ impl SurfaceModel {
             carved: false,
             visible: false,
             reported: false,
-            has_view: false,
-            first_view: Vec3::ZERO,
-            first_forward: Vec3::Y,
-            farthest_mm: 0.0,
-            min_forward_dot: 1.0,
         });
-        if let Some(view) = view {
-            self.info[i].note_view(view);
+        // The spread vector appears with the first viewpoint (pose-led passes); `i` is the new
+        // surfel, so `views` first gets one default per surfel already present.
+        if view.is_some() && self.views.is_none() {
+            self.views = Some(vec![ViewSpread::default(); i]);
+        }
+        if let Some(views) = self.views.as_mut() {
+            views.push(ViewSpread::default());
+            if let Some(view) = view {
+                views[i].note(view);
+            }
         }
         self.coarse.entry(coarse).or_default().members.push(i as u32);
         self.update_confidence(i);
@@ -323,8 +341,8 @@ impl SurfaceModel {
         let info = &mut self.info[i];
         info.view_weight += view_cos;
         info.normal_sum += n;
-        if let Some(view) = view {
-            info.note_view(view);
+        if let (Some(views), Some(view)) = (self.views.as_mut(), view) {
+            views[i].note(view);
         }
         self.update_confidence(i);
     }
@@ -431,7 +449,8 @@ impl SurfaceModel {
                 let info = &mut self.info[i as usize];
                 // The spread is the surfel's own (real surface next to a sheet does not vouch
                 // for it); support stays a neighbourhood matter as before.
-                let spread_ok = min_spread <= 0.0 || info.view_spread_mm() >= min_spread;
+                let spread_ok = min_spread <= 0.0
+                    || self.views.as_ref().is_some_and(|views| views[i as usize].spread_mm() >= min_spread);
                 let show = !info.carved
                     && (!self.filter.enabled
                         || (spread_ok && (info.confidence >= self.filter.min_confidence || support >= self.filter.min_support)));
