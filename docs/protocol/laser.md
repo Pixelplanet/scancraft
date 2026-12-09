@@ -252,7 +252,9 @@ lines from known planes, a wrong pairing, a duplicated line, a line outside the 
 unchanged plane result): `crates/scancraft-laser/tests/metro_pairing.rs`. This replaces the idea
 of feeding `MetroModel::planes()` into the plane path: those flattened planes differ from the
 48-plane set by a median 0.24° (max 2.2°), about 1.3 mm at 300 mm — more than the 0.6 mm plane
-tolerance — so wrong pairings fit them.
+tolerance — so wrong pairings fit them. On the user's two Cross Lines recordings that showed as
+17.2 % / 11.2 % single-frame fused points with the model's 30 planes, against 6.8 % / 5.7 % with
+the 48-plane set; pairing directly from the model is what this path measures instead.
 
 Why cross-line geometry was mostly missing and wrong on the recorded USB scene, what the
 reference-plane tooling can and cannot show (its flat-surface check has no clear verdict on that
