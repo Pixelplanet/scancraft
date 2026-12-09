@@ -5,8 +5,9 @@
 //! segment, in the *rectified blue stereo frame* (`mapparamL.bin` / `mapparamR.bin`, principal
 //! points from `pL` / `pR`). For a point on a laser line, a quadratic gives the column of the same
 //! 3D point in the other camera at the same (rectified) row. The decoded planes (fit through
-//! sampled left/right correspondences) reproduce Revo's own plane set to ~0.1-1 deg and
-//! ~0.1-1 mm; the layout and the evidence are in `docs/protocol/laser.md` §4.
+//! sampled left/right correspondences) match ScanCraft's independently calibrated set to a
+//! median of 0.24 deg / 0.22 mm (worst 2.18 deg / 1.48 mm); the layout and the evidence are in
+//! `docs/protocol/laser.md` §4.
 //!
 //! # File layout (version 8/9)
 //!
