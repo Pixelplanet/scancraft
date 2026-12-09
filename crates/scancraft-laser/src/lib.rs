@@ -294,7 +294,7 @@ impl Default for LaserParams {
             plane_tolerance_mm: 0.6,
             normal_radius_mm: 12.0,
             calibration_frames: 40,
-            pairing: PairingMode::Planes,
+            pairing: PairingMode::default(),
         }
     }
 }
