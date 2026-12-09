@@ -683,6 +683,38 @@ impl Tracker {
         status
     }
 
+    /// True once the first frame has started the model (the world frame is defined).
+    pub fn has_model(&self) -> bool {
+        !self.registration_model.is_empty()
+    }
+
+    /// Follows a pose from another source without any geometry: nothing is aligned, fused or
+    /// stored. For captures that only want the scanner's path (the marker map capture of the
+    /// Global Marker workflow, which keeps markers and no surface). A fixed hint moves the pose
+    /// and counts as tracked; a prior or no hint leaves the pose where it was and counts as lost
+    /// once anything was tracked (`Idle` before).
+    pub fn follow_pose(&mut self, hint: Option<PoseHint>) -> TrackingStatus {
+        match hint {
+            Some(PoseHint { pose, kind: HintKind::Fixed }) => {
+                self.velocity = compose(&pose, &self.current_pose.inverse());
+                self.current_pose = pose;
+                self.imu_at_pose = self.latest_imu.map(|s| s.orientation.normalize());
+                self.unconfirmed = None;
+                self.lost_frames = 0;
+                self.state = TrackingState::Tracking;
+                self.status(0, 0.0, 0.0, None, false)
+            }
+            _ => {
+                if self.state != TrackingState::Idle {
+                    self.lost_frames += 1;
+                    self.state = TrackingState::Lost;
+                }
+                self.velocity = Transform::default();
+                self.status(0, if self.state == TrackingState::Lost { f32::INFINITY } else { 0.0 }, 0.0, None, false)
+            }
+        }
+    }
+
     /// Counts a frame as having no pose without trying to align it: for frames whose pose source
     /// (dot pattern, markers) could not place them and whose own geometry is too sparse to be
     /// aligned safely. Nothing is fused. Before the model exists nothing was tracked yet, so the

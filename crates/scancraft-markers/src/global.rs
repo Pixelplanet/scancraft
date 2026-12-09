@@ -18,30 +18,45 @@ use std::path::Path;
 pub struct RefineReport {
     /// RMS distance between each observation (mapped by its frame pose) and its marker, mm.
     pub rms_before_mm: f32,
+    /// The same over the observations kept (outliers left out), mm.
     pub rms_after_mm: f32,
     pub iterations: usize,
-    /// Markers with fewer than `min_observations` that were removed.
+    /// Markers removed: seen fewer than `min_observations` times, before or after the outliers
+    /// were left out.
     pub pruned: usize,
+    /// Observations left out as outliers (a sticker partly hidden or seen at a grazing angle
+    /// measures its centre millimetres off).
+    pub outliers: usize,
 }
+
+/// Least outlier limit, mm: an observation farther than this and than
+/// [`OUTLIER_MEDIANS`] times the median residual from its marker is left out.
+pub const OUTLIER_MIN_MM: f32 = 0.3;
+pub const OUTLIER_MEDIANS: f32 = 4.0;
 
 /// Joint refinement of marker positions and frame poses ("3D bundle adjustment"): alternates
 /// (a) every frame pose = Kabsch fit of its observations to the current marker positions and
 /// (b) every marker position = mean of its observations mapped by the frame poses, until the
-/// residual stops improving. The result is re-anchored to the original map frame (Kabsch over
-/// all markers) so the pass frame does not drift. Markers seen fewer than `min_observations`
-/// times are removed first.
+/// residual stops improving. From the second round on, observations farther than
+/// max([`OUTLIER_MIN_MM`], [`OUTLIER_MEDIANS`] x median residual) from their marker are left out
+/// of both steps: on the simulator a partly hidden sticker measured up to 2.8 mm off, and one
+/// such observation added a marker in the wrong place that spoiled every later fit (2026-12-09).
+/// The result is re-anchored to the original map frame (Kabsch over all markers) so the pass
+/// frame does not drift. Markers seen fewer than `min_observations` times (counting kept
+/// observations) are removed.
 pub fn refine_map(map: &mut MarkerMap, frames: &mut [FrameObservation], min_observations: u32, max_iterations: usize) -> RefineReport {
     let before = map.len();
     map.prune(min_observations);
-    let pruned = before - map.len();
     let index: HashMap<u32, usize> = map.markers.iter().enumerate().map(|(i, m)| (m.id, i)).collect();
     let original: Vec<Vec3> = map.positions();
     let mut positions = original.clone();
-    let residual = |positions: &[Vec3], frames: &[FrameObservation]| -> f32 {
+    // Kept flag per observation, in frame order.
+    let mut kept: Vec<Vec<bool>> = frames.iter().map(|f| vec![true; f.markers.len()]).collect();
+    let residual = |positions: &[Vec3], frames: &[FrameObservation], kept: &[Vec<bool>]| -> f32 {
         let (mut sq, mut n) = (0.0f64, 0usize);
-        for f in frames {
-            for (id, p) in &f.markers {
-                if let Some(&i) = index.get(id) {
+        for (f, k) in frames.iter().zip(kept) {
+            for ((id, p), keep) in f.markers.iter().zip(k) {
+                if let (Some(&i), true) = (index.get(id), *keep) {
                     sq += f.pose.transform_point3(*p).distance_squared(positions[i]) as f64;
                     n += 1;
                 }
@@ -49,14 +64,37 @@ pub fn refine_map(map: &mut MarkerMap, frames: &mut [FrameObservation], min_obse
         }
         if n == 0 { 0.0 } else { (sq / n as f64).sqrt() as f32 }
     };
-    let rms_before = residual(&positions, frames);
+    let rms_before = residual(&positions, frames, &kept);
     let mut rms = rms_before;
     let mut iterations = 0;
-    for _ in 0..max_iterations {
+    for round in 0..max_iterations {
         iterations += 1;
+        if round > 0 {
+            // Outliers against the current solution; a frame keeps at least three observations
+            // only if they are inliers (otherwise its pose is not trusted at all).
+            let mut all: Vec<f32> = Vec::new();
+            for f in frames.iter() {
+                for (id, p) in &f.markers {
+                    if let Some(&i) = index.get(id) {
+                        all.push(f.pose.transform_point3(*p).distance(positions[i]));
+                    }
+                }
+            }
+            if !all.is_empty() {
+                let mid = all.len() / 2;
+                let median = *all.select_nth_unstable_by(mid, f32::total_cmp).1;
+                let limit = OUTLIER_MIN_MM.max(OUTLIER_MEDIANS * median);
+                for (f, k) in frames.iter().zip(kept.iter_mut()) {
+                    for ((id, p), keep) in f.markers.iter().zip(k.iter_mut()) {
+                        *keep = index.get(id).is_some_and(|&i| f.pose.transform_point3(*p).distance(positions[i]) <= limit);
+                    }
+                }
+            }
+        }
         // (a) poses.
-        for f in frames.iter_mut() {
-            let (src, tgt): (Vec<Vec3>, Vec<Vec3>) = f.markers.iter().filter_map(|(id, p)| index.get(id).map(|&i| (*p, positions[i]))).unzip();
+        for (f, k) in frames.iter_mut().zip(&kept) {
+            let (src, tgt): (Vec<Vec3>, Vec<Vec3>) =
+                f.markers.iter().zip(k).filter(|(_, keep)| **keep).filter_map(|((id, p), _)| index.get(id).map(|&i| (*p, positions[i]))).unzip();
             // Keep the old pose unless the fit really is better: with few, nearly collinear
             // points the SVD-based Kabsch can return a poor rotation.
             if let Some((q, t)) = kabsch_align(&src, &tgt) {
@@ -69,9 +107,9 @@ pub fn refine_map(map: &mut MarkerMap, frames: &mut [FrameObservation], min_obse
         }
         // (b) positions.
         let mut sum = vec![(Vec3::ZERO, 0u32); positions.len()];
-        for f in frames.iter() {
-            for (id, p) in &f.markers {
-                if let Some(&i) = index.get(id) {
+        for (f, k) in frames.iter().zip(&kept) {
+            for ((id, p), keep) in f.markers.iter().zip(k) {
+                if let (Some(&i), true) = (index.get(id), *keep) {
                     sum[i].0 += f.pose.transform_point3(*p);
                     sum[i].1 += 1;
                 }
@@ -82,26 +120,41 @@ pub fn refine_map(map: &mut MarkerMap, frames: &mut [FrameObservation], min_obse
                 positions[i] = *s / *n as f32;
             }
         }
-        let next = residual(&positions, frames);
+        let next = residual(&positions, frames, &kept);
         log::debug!("refine iteration {iterations}: rms {next:.4} mm");
-        let converged = rms - next < 1e-4;
+        // The first round only sets up the outlier test: always go on to the second.
+        let converged = round > 0 && (rms - next).abs() < 1e-4;
         rms = next;
         if converged {
             break;
         }
     }
-    // Re-anchor to the original frame.
-    if let Some((q, t)) = kabsch_align(&positions, &original) {
+    // Kept observations per marker: markers left with too few are removed.
+    let mut counts = vec![0u32; positions.len()];
+    for (f, k) in frames.iter().zip(&kept) {
+        for ((id, _), keep) in f.markers.iter().zip(k) {
+            if let (Some(&i), true) = (index.get(id), *keep) {
+                counts[i] += 1;
+            }
+        }
+    }
+    let outliers = kept.iter().flatten().filter(|k| !**k).count();
+    // Re-anchor to the original frame (over the markers that stay).
+    let stays: Vec<usize> = (0..positions.len()).filter(|&i| counts[i] >= min_observations).collect();
+    let (src, tgt): (Vec<Vec3>, Vec<Vec3>) = stays.iter().map(|&i| (positions[i], original[i])).unzip();
+    if let Some((q, t)) = kabsch_align(&src, &tgt) {
         let anchor = Transform::from_rotation_translation(q, t);
         positions.iter_mut().for_each(|p| *p = anchor.transform_point3(*p));
         for f in frames.iter_mut() {
             f.pose = crate::constellation::compose(&anchor, &f.pose);
         }
     }
-    for (m, p) in map.markers.iter_mut().zip(&positions) {
+    for ((m, p), n) in map.markers.iter_mut().zip(&positions).zip(&counts) {
         m.position = p.to_array();
+        m.observations = *n;
     }
-    RefineReport { rms_before_mm: rms_before, rms_after_mm: residual(&positions, frames), iterations, pruned }
+    map.prune(min_observations);
+    RefineReport { rms_before_mm: rms_before, rms_after_mm: residual(&positions, frames, &kept), iterations, pruned: before - map.len(), outliers }
 }
 
 /// Convenience wrapper for the two phases.
@@ -128,6 +181,11 @@ impl GlobalMarkerSession {
     /// Phase 2 tracker: the saved map, unchanged while scanning.
     pub fn phase2(config: MarkerTrackerConfig, path: &Path) -> std::io::Result<MarkerTracker> {
         Ok(MarkerTracker::with_fixed_map(config, MarkerMap::load_json(path)?))
+    }
+
+    /// Phase 2 tracker on a map already in memory (a [`crate::StoredMarkerMap`]'s).
+    pub fn phase2_with(config: MarkerTrackerConfig, map: MarkerMap) -> MarkerTracker {
+        MarkerTracker::with_fixed_map(config, map)
     }
 }
 
@@ -200,5 +258,45 @@ mod tests {
             }
         }
         assert!(worst < 0.15, "worst distance error {worst} mm");
+    }
+
+    #[test]
+    fn refinement_leaves_out_observations_millimetres_off() {
+        // 20 markers, 30 frames with 0.05 mm noise; every 7th observation is 2 mm off (a sticker
+        // partly hidden). Averaging them in put markers ~0.3 mm off; left out, they do not count.
+        let truth_world = constellation(5, 20);
+        let mut rng = Lcg(3);
+        let mut noise = || Vec3::new(rng.next_f32() - 0.5, rng.next_f32() - 0.5, rng.next_f32() - 0.5);
+        let mut map = MarkerMap::new();
+        for p in &truth_world {
+            map.add(*p + noise() * 0.4, 6.0);
+        }
+        map.markers.iter_mut().for_each(|m| m.observations = 30);
+        let mut frames = Vec::new();
+        let mut k = 0u32;
+        for f in 0..30u64 {
+            let t = f as f32 * 0.1;
+            let truth = pose(0.05 * t.sin(), 0.04 * t, 0.1 * t.cos(), Vec3::new(8.0 * t, 3.0 * t.sin(), 1.0));
+            let markers = truth_world
+                .iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    k += 1;
+                    let off = if k % 7 == 0 { Vec3::new(2.0, 0.0, 0.0) } else { Vec3::ZERO };
+                    (i as u32, truth.inverse().transform_point3(*p) + noise() * 0.1 + off)
+                })
+                .collect();
+            frames.push(FrameObservation { frame_index: f, pose: truth, markers });
+        }
+        let report = refine_map(&mut map, &mut frames, 2, 100);
+        assert!(report.outliers >= 80, "{report:?}");
+        assert!(report.rms_after_mm < 0.08, "{report:?}");
+        let mut worst = 0.0f32;
+        for i in 0..truth_world.len() {
+            for j in i + 1..truth_world.len() {
+                worst = worst.max((truth_world[i].distance(truth_world[j]) - map.markers[i].pos().distance(map.markers[j].pos())).abs());
+            }
+        }
+        assert!(worst < 0.1, "worst distance error {worst} mm");
     }
 }

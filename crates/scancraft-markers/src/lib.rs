@@ -9,7 +9,8 @@
 //!    (guess-based association, else triangle-signature RANSAC; Kabsch on all inliers);
 //! 4. [`tracker::MarkerTracker`]: turns the registration into a `PoseHint` for the geometric
 //!    tracker (`Fixed` when well constrained, `Prior` otherwise) and grows the [`map::MarkerMap`];
-//! 5. [`global`]: two-phase Global Marker workflow with joint map refinement and JSON storage.
+//! 5. [`global`]: two-phase Global Marker workflow with joint map refinement and JSON storage;
+//!    [`library`]: stored marker maps (captured or imported) for its second step.
 //!
 //! Marker maps carry an environment / on-object tag per marker; [`map::align_marker_sets`]
 //! registers the marker sets of two passes for the alignment stage.
@@ -17,6 +18,7 @@
 pub mod constellation;
 pub mod detect;
 pub mod global;
+pub mod library;
 pub mod map;
 pub mod stereo;
 pub mod tracker;
@@ -24,6 +26,7 @@ pub mod tracker;
 pub use constellation::{register, MatchConfig, RigidMatch};
 pub use detect::{detect_markers, DetectorConfig, Marker2D};
 pub use global::{refine_map, GlobalMarkerSession, RefineReport};
+pub use library::{MapOrigin, StoredMarkerMap, MIN_MAP_MARKERS};
 pub use map::{align_marker_sets, MapMarker, MarkerMap, MarkerSet, MarkerSetAlignment, MarkerTag, SharedMarkerMap, TagFilter};
 pub use stereo::{estimate_right_cx_offset, match_stereo, Marker3D, StereoConfig, StereoGeometry};
 pub use tracker::{DotState, FrameObservation, FrameReport, MapMode, MarkerFrameState, MarkerTracker, MarkerTrackerConfig, SharedObservations};
