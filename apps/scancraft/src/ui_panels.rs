@@ -252,7 +252,7 @@ fn tree(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                     p.meta.scan_config.light.label(),
                     if imported { format!("\n{}", p.meta.origin.label()) } else { String::new() },
                     p.frames,
-                    p.keyframes.len()
+                    p.shown_frames().count()
                 )
             };
             let frame_selected = matches!(sel, Some(Node::Frame(id, _)) if id == p.id);
@@ -341,9 +341,10 @@ fn tree(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
             // Its stored keyframes.
             let frames_key = format!("frames:{}", p.id);
             let frames_open = app.folded(&frames_key, false);
-            let kept = p.kept_frames();
-            let frames_label = format!("Frames ({})", p.keyframes.len());
-            let frames_count = if kept == p.keyframes.len() { String::new() } else { format!("{kept} kept") };
+            let total = p.shown_frames().count();
+            let kept = p.kept_keyframes();
+            let frames_label = format!("Frames ({total})");
+            let frames_count = if kept == total { String::new() } else { format!("{kept} kept") };
             let r = kit::tree_row(
                 ui,
                 egui::Id::new(("row_frames", p.id)),
@@ -353,7 +354,7 @@ fn tree(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                     icon: "list",
                     label: &frames_label,
                     count: &frames_count,
-                    dim: p.keyframes.is_empty(),
+                    dim: total == 0,
                     mark: branch(frame_selected),
                     tip: Some("Frames the tracker stored as it moved. Select one to see where it landed; discard frames that landed wrong."),
                     ..Default::default()
@@ -365,10 +366,10 @@ fn tree(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
             if !frames_open {
                 continue;
             }
-            if p.keyframes.is_empty() {
+            if total == 0 {
                 empty_row_at(ui, 3, "No keyframes stored yet");
             }
-            for k in &p.keyframes {
+            for k in p.shown_frames() {
                 let node = Node::Frame(p.id, k.id);
                 let quality = k.quality(limits.max_rmse_mm, limits.max_visibility_conflict);
                 let dot = if k.discarded {
@@ -2233,8 +2234,8 @@ fn selection_section(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
             } else {
                 kit::row(ui, "Size", |ui| kit::value_text(ui, &size, false));
                 kit::row(ui, "Frames", |ui| kit::value_text(ui, &thousands(p.frames as usize), false));
-                let kept = p.kept_frames();
-                let stored = p.keyframes.len();
+                let kept = p.kept_keyframes();
+                let stored = p.shown_frames().count();
                 kit::row(ui, "Keyframes", |ui| kit::value_text(ui, &if kept == stored { thousands(stored) } else { format!("{} of {} kept", thousands(kept), thousands(stored)) }, false));
                 kit::row(ui, "Mode", |ui| kit::value_text(ui, &format!("{} · {}", p.meta.scan_config.light.label(), p.meta.scan_config.tracking.label()), false));
                 capture_rows(app, ui, p);

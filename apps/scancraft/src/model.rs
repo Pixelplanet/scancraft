@@ -246,11 +246,28 @@ pub struct KeyframeInfo {
     pub new_points: usize,
     pub points: usize,
     pub discarded: bool,
+    /// Also a keyframe (re-location, seed views). A pose-led (laser-line) pass stores every fused
+    /// frame so a rebuild keeps its points, but the browser lists the keyframes only.
+    pub keyframe: bool,
 }
 
 impl KeyframeInfo {
     pub fn of(k: &scancraft_slam::Keyframe) -> Self {
-        KeyframeInfo { id: k.id, rmse_mm: k.rmse_mm, visibility_conflict: k.visibility_conflict, new_points: k.new_points, points: k.point_count(), discarded: k.discarded }
+        KeyframeInfo {
+            id: k.id,
+            rmse_mm: k.rmse_mm,
+            visibility_conflict: k.visibility_conflict,
+            new_points: k.new_points,
+            points: k.point_count(),
+            discarded: k.discarded,
+            keyframe: k.is_keyframe(),
+        }
+    }
+
+    /// Every stored frame the tracker keeps, with its keyframe flag (undo history restores the
+    /// discarded state of all of them; the browser shows the keyframes).
+    pub fn list(tracker: &scancraft_slam::Tracker) -> Vec<Self> {
+        tracker.keyframes().iter().map(Self::of).collect()
     }
 
     /// How well the frame fitted, from its alignment error and how much known surface it saw
@@ -327,8 +344,14 @@ impl ScanPass {
         self.is_cleaned() || self.meta.object_set
     }
 
-    pub fn kept_frames(&self) -> usize {
-        self.keyframes.iter().filter(|k| !k.discarded).count()
+    /// The frames the browser's frame list shows: keyframes only.
+    pub fn shown_frames(&self) -> impl Iterator<Item = &KeyframeInfo> {
+        self.keyframes.iter().filter(|k| k.keyframe)
+    }
+
+    /// Kept keyframes (pose-led passes also store fused non-keyframe frames, not listed).
+    pub fn kept_keyframes(&self) -> usize {
+        self.shown_frames().filter(|k| !k.discarded).count()
     }
 
     /// A fixed surface (an imported scan) rather than a tracked capture.

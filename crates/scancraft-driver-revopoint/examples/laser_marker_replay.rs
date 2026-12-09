@@ -115,8 +115,10 @@ fn main() {
             s.frames
         );
     }
-    println!("app pipeline: {states:?}, keyframes {}", tracker.keyframes().len());
-    for k in tracker.keyframes() {
+    // A pose-led pass stores every fused frame; the keyframes are the ones re-location uses.
+    let keyframes = || tracker.keyframes().iter().filter(|k| k.is_keyframe());
+    println!("app pipeline: {states:?}, {} stored frames, {} keyframes", tracker.keyframes().len(), keyframes().count());
+    for k in keyframes() {
         let t = k.pose.translation;
         println!("  keyframe {}: at ({:.2}, {:.2}, {:.2}) mm, turned {:.2} deg{}", k.id, t.x, t.y, t.z, k.pose.rotation.angle_between(glam::Quat::IDENTITY).to_degrees(), if k.discarded { ", discarded" } else { "" });
     }

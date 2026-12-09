@@ -2483,7 +2483,10 @@ impl ScanCraftApp {
                     layer: p.layer.clone(),
                     frames: p.frames,
                     tracker: p.tracker.clone(),
-                    keyframes: p.keyframes.clone(),
+                    // The tracker's full stored-frame list, when it is free: a pose-led pass also
+                    // stores fused frames that are not keyframes, and undo has to restore their
+                    // discarded state too. Busy (the worker holds it): the copy the app has.
+                    keyframes: p.tracker.try_lock().map(|t| KeyframeInfo::list(&t)).unwrap_or_else(|_| p.keyframes.clone()),
                     meta: p.meta.clone(),
                     mask: p.mask.clone(),
                     surface: p.surface.clone(),
@@ -2681,7 +2684,7 @@ impl ScanCraftApp {
                 .map(|(pass, tracker, flags)| match tracker.lock() {
                     Ok(mut t) => {
                         t.set_discarded_many(&flags);
-                        JobResult::Rebuilt { pass, points: t.fused_points(), keyframes: t.keyframes().iter().map(KeyframeInfo::of).collect(), message: "Restored the frames".into() }
+                        JobResult::Rebuilt { pass, points: t.fused_points(), keyframes: KeyframeInfo::list(&t), message: "Restored the frames".into() }
                     }
                     Err(_) => JobResult::Failed("The pass's tracker is unavailable".into()),
                 })
@@ -2724,7 +2727,7 @@ impl ScanCraftApp {
             let result = match tracker.lock() {
                 Ok(mut t) => {
                     let message = op(&mut t);
-                    JobResult::Rebuilt { pass, points: t.fused_points(), keyframes: t.keyframes().iter().map(KeyframeInfo::of).collect(), message }
+                    JobResult::Rebuilt { pass, points: t.fused_points(), keyframes: KeyframeInfo::list(&t), message }
                 }
                 Err(_) => JobResult::Failed("The pass's tracker is unavailable".into()),
             };
@@ -2779,10 +2782,12 @@ impl ScanCraftApp {
             return;
         }
         let tracker = p.tracker.clone();
-        let n = p.keyframes.iter().filter(|k| k.id >= frame && !k.discarded).count();
         self.record(self.snapshot(&format!("Discard Frames from {frame}")));
         self.take_back_whole_pass_object(pass);
         self.spawn_tracker_job("Discarding frames", pass, tracker, move |t| {
+            // Counted on the tracker: a pose-led pass also stores the fused frames that are not
+            // keyframes, and this discards them too.
+            let n = t.keyframes().iter().filter(|k| k.id >= frame && !k.discarded).count();
             t.discard_from(frame);
             format!("Discarded {n} frame{} from frame {frame} on", if n == 1 { "" } else { "s" })
         });
@@ -4855,7 +4860,7 @@ impl ScanCraftApp {
         if let Ok(tracker) = pass.tracker.try_lock() {
             locked = true;
             let points = project::place(tracker.fused_points(), &pass.meta.transform);
-            pass.keyframes = tracker.keyframes().iter().map(KeyframeInfo::of).collect();
+            pass.keyframes = KeyframeInfo::list(&tracker);
             if !pass.is_fixed() && pass.edit.is_none() {
                 let pitch = pass.meta.scan_config.accuracy.point_pitch_mm();
                 let kf_key = (!tracker.keyframes().is_empty()).then(|| isolation::tracker_identity(&tracker, pass.meta.table_cut.as_ref(), pitch));
@@ -8342,6 +8347,47 @@ mod tests {
         app.set_frame_discarded(id, frame, true);
         wait_for_jobs(&mut app, Duration::from_secs(120));
         assert!(crate::isolation::cached(&app.passes[0].mask).is_none(), "labels for the old points are gone");
+        release(&mut app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_pose_led_pass_lists_keyframes_but_undo_restores_its_fused_frames_too() {
+        // A laser pass stores every fused frame and only some are keyframes. The browser lists the
+        // keyframes; a discard from a keyframe marks all stored frames, and undo must bring the
+        // fused (non-keyframe) ones back as well.
+        let dir = temp_dir("pose-led-frame-flags");
+        let mut app = app();
+        app.prefs.work_root = Some(dir.join("work"));
+        simulator(&mut app, scancraft_driver::mock::MockMotion { period_ms: 40, ..Default::default() });
+        let id = capture_pass(&mut app, ScanConfig { color_texture: false, ..Default::default() }, 20);
+        // Turn every stored frame after the first into a fused-only one, as a pose-led pass does.
+        let mut data: Vec<scancraft_slam::KeyframeData> = {
+            let t = app.passes[0].tracker.lock().unwrap();
+            t.keyframes().iter().map(scancraft_slam::Keyframe::to_data).collect()
+        };
+        assert!(data.len() >= 2, "the moving simulator stores several frames ({})", data.len());
+        let stored = data.len();
+        for k in data.iter_mut().skip(1) {
+            k.keyframe = false;
+        }
+        let config = crate::project::tracker_config(&app.passes[0].meta.scan_config, app.passes[0].meta.device.as_ref());
+        let rebuilt = scancraft_slam::Tracker::from_keyframes(config, data.into_iter().map(scancraft_slam::Keyframe::from_data).collect());
+        app.passes[0].tracker = Arc::new(std::sync::Mutex::new(rebuilt));
+        app.take_tracker_state(id);
+        assert_eq!(app.passes[0].shown_frames().count(), 1, "the browser lists the keyframe only");
+        assert_eq!(app.passes[0].keyframes.len(), stored, "every stored frame is in the app's copy");
+
+        let first = app.passes[0].keyframes.first().expect("the keyframe").id;
+        app.discard_frames_from(id, first);
+        wait_for_jobs(&mut app, JOB_LIMIT);
+        assert!(app.passes[0].tracker.lock().unwrap().keyframes().iter().all(|k| k.discarded), "discard from the keyframe marks every stored frame");
+        app.undo();
+        wait_for_jobs(&mut app, JOB_LIMIT);
+        assert!(
+            app.passes[0].tracker.lock().unwrap().keyframes().iter().all(|k| !k.discarded),
+            "undo restored the fused frames too, not just the keyframes"
+        );
         release(&mut app);
         let _ = std::fs::remove_dir_all(&dir);
     }

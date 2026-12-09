@@ -93,6 +93,11 @@ pub struct Keyframe {
     /// Surface voxels this frame added to the model when it was fused.
     pub new_points: usize,
     pub discarded: bool,
+    /// Whether this stored frame is also a keyframe: one the tracker re-locates against, uses as
+    /// a seed view and gates the next keyframe on. Pose-led (laser-line) passes store *every*
+    /// fused frame, because each shows a new line on the surface, but only frames the scanner
+    /// moved far enough for are keyframes. Dense depth passes store only keyframes.
+    pub keyframe: bool,
     imu: Option<Quat>,
     centroid: Vec3,
     points: Vec<PackedPoint>,
@@ -124,6 +129,12 @@ impl PackedPoint {
 impl Keyframe {
     pub fn point_count(&self) -> usize {
         self.points.len()
+    }
+
+    /// Whether the tracker also treats this stored frame as a keyframe (re-location, seed views,
+    /// the keyframe gate). Pose-led passes store fused non-keyframe frames too (see the field).
+    pub fn is_keyframe(&self) -> bool {
+        self.keyframe
     }
 
     /// The frame's points placed in the world at its pose (e.g. to highlight it).
@@ -176,6 +187,7 @@ impl Keyframe {
             visibility_conflict: self.visibility_conflict,
             new_points: self.new_points,
             discarded: self.discarded,
+            keyframe: self.keyframe,
             imu: self.imu,
             centroid: self.centroid,
             points: self.points.iter().map(|p| (p.p, p.n)).collect(),
@@ -194,6 +206,7 @@ impl Keyframe {
             visibility_conflict: d.visibility_conflict,
             new_points: d.new_points,
             discarded: d.discarded,
+            keyframe: d.keyframe,
             imu: d.imu,
             centroid: d.centroid,
             points: d.points.into_iter().map(|(p, n)| PackedPoint { p, n }).collect(),
@@ -214,6 +227,9 @@ pub struct KeyframeData {
     pub visibility_conflict: f32,
     pub new_points: usize,
     pub discarded: bool,
+    /// Also a keyframe (see [`Keyframe::keyframe`]); `true` for everything saved before
+    /// pose-led passes began storing every fused frame.
+    pub keyframe: bool,
     pub imu: Option<Quat>,
     pub centroid: Vec3,
     pub points: Vec<([f32; 3], [i8; 3])>,
@@ -573,7 +589,8 @@ impl Tracker {
         let visible = model.len();
         drop(model);
         self.fused.set_visible(visible);
-        // Continue from the last kept keyframe; if none are left, start over with the next frame.
+        // Continue from the last kept frame (a pose-led pass stores every fused frame, so this is
+        // the latest pose); if none are left, start over with the next frame.
         match self.keyframes.iter().rev().find(|k| !k.discarded) {
             Some(kf) => {
                 self.current_pose = kf.pose;
@@ -960,9 +977,12 @@ impl Tracker {
         } else {
             TrackingState::Tracking
         };
-        let keyframe = (!self.track_only && self.is_new_keyframe())
-            .then(|| self.store_keyframe(&oriented, &source, result.rmse_mm, conflict, depth.map(|(d, _)| d)));
-        self.status(result.inliers, result.rmse_mm, conflict, keyframe, false)
+        // Dense depth: only keyframes are fused. Pose-led (laser lines): every tracked frame is,
+        // because each frame shows a new line on the surface; keyframes stay on their old gate.
+        let is_keyframe = !self.track_only && self.is_new_keyframe();
+        let stored = (!self.track_only && (is_keyframe || self.pose_led))
+            .then(|| self.store_frame(&oriented, &source, result.rmse_mm, conflict, depth.map(|(d, _)| d), is_keyframe));
+        self.status(result.inliers, result.rmse_mm, conflict, stored.filter(|_| is_keyframe), false)
     }
 
     /// The first frame defines the world (at the hint's pose, if any) and becomes keyframe 0.
@@ -1002,8 +1022,10 @@ impl Tracker {
         self.unconfirmed = None;
         self.lost_frames = 0;
         self.state = TrackingState::Tracking;
-        let keyframe = (keep && !self.track_only && self.is_new_keyframe()).then(|| self.store_keyframe(oriented, source, 0.0, conflict, depth.map(|(d, _)| d)));
-        self.status(source.len(), 0.0, conflict, keyframe, false)
+        let is_keyframe = keep && !self.track_only && self.is_new_keyframe();
+        let stored = (keep && !self.track_only && (is_keyframe || self.pose_led))
+            .then(|| self.store_frame(oriented, source, 0.0, conflict, depth.map(|(d, _)| d), is_keyframe));
+        self.status(source.len(), 0.0, conflict, stored.filter(|_| is_keyframe), false)
     }
 
     /// While a seed is pending: tries to locate the frame in the seed from its stored views.
@@ -1117,7 +1139,9 @@ impl Tracker {
     }
 
     fn is_new_keyframe(&self) -> bool {
-        let Some(last) = self.keyframes.iter().rev().find(|k| !k.discarded) else { return true };
+        // Measured from the last *keyframe*: pose-led passes store every frame in between, and
+        // those must not reset the gate to the previous frame (it would never fire again).
+        let Some(last) = self.keyframes.iter().rev().find(|k| !k.discarded && k.keyframe) else { return true };
         let step = compose(&self.current_pose, &last.pose.inverse());
         step.translation.length() >= self.config.keyframe_translation_mm
             || step.rotation.angle_between(Quat::IDENTITY) >= self.config.keyframe_rotation_rad
@@ -1128,7 +1152,9 @@ impl Tracker {
     /// matching the frame's centroid to the keyframe's.
     fn relocalization_guesses(&self, source: &[(Vec3, Vec3)]) -> Vec<(Transform, bool)> {
         let centroid = source.iter().map(|(p, _)| *p).sum::<Vec3>() / source.len() as f32;
-        let kept: Vec<&Keyframe> = self.keyframes.iter().filter(|k| !k.discarded).collect();
+        // Re-location goes by keyframes only: a pose-led pass stores every frame, and hundreds
+        // of fused-only frames a few millimetres apart would be near-duplicates of each other.
+        let kept: Vec<&Keyframe> = self.keyframes.iter().filter(|k| !k.discarded && k.keyframe).collect();
         if kept.is_empty() {
             return Vec::new();
         }
@@ -1203,6 +1229,21 @@ impl Tracker {
         conflict: f32,
         depth: Option<&DepthMap>,
     ) -> u64 {
+        self.store_frame(dense, sample, rmse_mm, conflict, depth, true)
+    }
+
+    /// Fuses the frame at the current pose and keeps it. `keyframe` marks it for re-location and
+    /// as a seed view; pose-led passes pass `false` for the frames between keyframes, whose
+    /// points are still fused and stored (so a rebuild keeps them). Returns its id.
+    fn store_frame(
+        &mut self,
+        dense: &[(Vec3, Vec3)],
+        sample: &[(Vec3, Vec3)],
+        rmse_mm: f32,
+        conflict: f32,
+        depth: Option<&DepthMap>,
+        keyframe: bool,
+    ) -> u64 {
         let pose = self.current_pose;
         let dense = self.fusion_points.as_deref().unwrap_or(dense);
         let view = if self.config.noise.carve { depth.and_then(|d| FreeSpaceView::from_depth(d, self.config.noise.carve_block_px)) } else { None };
@@ -1236,6 +1277,7 @@ impl Tracker {
             visibility_conflict: conflict,
             new_points,
             discarded: false,
+            keyframe,
             imu: self.latest_imu.map(|s| s.orientation.normalize()),
             centroid,
             points: packed,
@@ -1396,6 +1438,104 @@ mod tests {
             }
         }
         cloud
+    }
+
+    /// A dense 24 x 24 mm patch on the world plane y = 100, shifted along world x by `ox`, as
+    /// seen from a scanner at `t` (so the content changes while the pose barely moves).
+    fn patch_seen_from(t: Vec3, ox: f32) -> PointCloud {
+        let mut cloud = PointCloud::new();
+        for i in 0..40 {
+            for j in 0..40 {
+                cloud.push(Point3D::new([ox + i as f32 * 0.6 - t.x, 100.0 - t.y, j as f32 * 0.6 - t.z]).with_normal([0.0, -1.0, 0.0]));
+            }
+        }
+        cloud
+    }
+
+    /// 600 points on a 0.6 mm grid, a busy laser frame's worth, on a fresh patch every frame.
+    fn busy_laser_frame(t: Vec3, ox: f32) -> PointCloud {
+        let mut cloud = PointCloud::new();
+        for i in 0..25 {
+            for j in 0..24 {
+                cloud.push(Point3D::new([ox + i as f32 * 0.6 - t.x, 100.0 - t.y, j as f32 * 0.6 - t.z]).with_normal([0.0, -1.0, 0.0]));
+            }
+        }
+        cloud
+    }
+
+    #[test]
+    fn pose_led_passes_store_every_fused_frame_but_only_keyframes_on_the_gate() {
+        // A laser line shows a new strip of surface in every frame, so every tracked frame is
+        // fused and stored; the 3 mm / 2 deg keyframe gate must still decide what a keyframe is
+        // (re-location, seed views, a reopened project's views). Before 2026-12-09 only the
+        // keyframes were fused, so roughly every second frame's line was lost.
+        let mut laser = Tracker::new();
+        for k in 0..6 {
+            let pose = Transform::from_translation(Vec3::new(0.5 * k as f32, 0.0, 0.0));
+            laser.register_pose_led(&patch_seen_from(pose.translation, 40.0 * k as f32), None, fixed(pose), true);
+        }
+        laser.flush();
+        assert_eq!(laser.keyframes().len(), 6, "every pose-led frame is stored");
+        let keyframes: Vec<u64> = laser.keyframes().iter().filter(|k| k.is_keyframe()).map(|k| k.id).collect();
+        assert_eq!(keyframes, vec![0], "0.5 mm steps stay under the keyframe gate");
+        let stored = laser.surface().stored();
+        assert!(stored > 5 * 1000, "every frame's points reached the model, not only the keyframe's ({stored})");
+
+        // A rebuild from the saved frames keeps the non-keyframes' points too (the project only
+        // stores keyframe data), and the keyframes stay what they were.
+        let data: Vec<KeyframeData> = laser.keyframes().iter().map(Keyframe::to_data).collect();
+        // The app rebuilds a laser pass with the pose-spread output rule on (`tracker_config`).
+        let config = TrackerConfig { noise: NoiseConfig { surface: SurfaceFilter { min_view_spread_mm: POSE_LED_MIN_VIEW_SPREAD_MM, ..SurfaceFilter::default() }, ..NoiseConfig::default() }, ..TrackerConfig::default() };
+        let rebuilt = Tracker::from_keyframes(config, data.into_iter().map(Keyframe::from_data).collect());
+        assert_eq!(rebuilt.keyframes().len(), 6, "every stored frame is rebuilt");
+        assert_eq!(rebuilt.keyframes().iter().filter(|k| k.is_keyframe()).count(), 1, "the keyframe set survives a rebuild");
+        assert_eq!(rebuilt.surface().stored(), stored, "a reopened pass has the same model");
+        assert_eq!(rebuilt.fused_points().len(), laser.fused_points().len());
+
+        // A scanner held still over already-scanned surface repeats the same line: every frame
+        // is now fused, but each surfel's own observations all come from one place, so the
+        // pose-led output rule still confirms nothing (this is what keeps wrong pairings out).
+        let mut still = Tracker::new();
+        for _ in 0..6 {
+            still.register_pose_led(&patch_seen_from(Vec3::ZERO, 0.0), None, fixed(Transform::default()), true);
+        }
+        still.flush();
+        assert_eq!(still.keyframes().len(), 6, "every frame is stored");
+        assert!(still.surface().stored() > 1000, "and fused");
+        assert!(still.fused_points().is_empty(), "one viewpoint is still not confirmation");
+    }
+
+    #[test]
+    fn dense_depth_passes_still_store_keyframes_only() {
+        // Full-field HD, VCSEL and Hybrid see the same surface again: nothing changes for them;
+        // a frame that does not cross the gate is neither fused nor stored.
+        let mut depth = Tracker::new();
+        for k in 0..6 {
+            let pose = Transform::from_translation(Vec3::new(0.5 * k as f32, 0.0, 0.0));
+            depth.register_with(&patch_seen_from(pose.translation, 40.0 * k as f32), None, fixed(pose));
+        }
+        depth.flush();
+        assert_eq!(depth.keyframes().len(), 1, "a dense pass stores only keyframes");
+        assert!(depth.keyframes().iter().all(|k| k.is_keyframe()));
+        let stored = depth.surface().stored();
+        assert!((1000..2500).contains(&stored), "only the first frame was fused ({stored})");
+    }
+
+    #[test]
+    fn a_pose_led_frame_fuses_well_inside_a_frame_interval() {
+        // Fusing every laser frame must stay cheap: 600 points a frame, 60 frames. The scanner's
+        // frames arrive every ~35 ms; before, the same work happened only for keyframes (about
+        // every second frame). Generous bound: the measured value is printed for the report.
+        let mut laser = Tracker::new();
+        let started = std::time::Instant::now();
+        for k in 0..60 {
+            let pose = Transform::from_translation(Vec3::new(0.5 * k as f32, 0.0, 0.0));
+            laser.register_pose_led(&busy_laser_frame(pose.translation, 6.0 * k as f32), None, fixed(pose), true);
+        }
+        laser.flush();
+        let per_frame = started.elapsed().as_secs_f64() * 1e3 / 60.0;
+        println!("pose-led tracking + fusion: {per_frame:.2} ms per frame (600 points, fusion flushed each frame)");
+        assert!(per_frame < 20.0, "{per_frame:.2} ms per frame would not keep up with the scanner");
     }
 
     #[test]

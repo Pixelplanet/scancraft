@@ -211,6 +211,9 @@ pub struct KeyframeRecord {
     pub visibility_conflict: f32,
     pub new_points: u64,
     pub discarded: bool,
+    /// Whether the frame is also a keyframe (re-location, seed views). Pose-led passes store
+    /// every fused frame; readers that predate this flag saw them all as keyframes.
+    pub keyframe: bool,
     pub imu: Option<[f32; 4]>,
     pub centroid: [f32; 3],
     pub points: Vec<([f32; 3], [i8; 3])>,
@@ -385,7 +388,9 @@ fn write_keyframes_to(w: &mut impl Write, keyframes: &[KeyframeRecord]) -> Resul
         w.write_f32::<LittleEndian>(k.rmse_mm)?;
         w.write_f32::<LittleEndian>(k.visibility_conflict)?;
         w.write_u64::<LittleEndian>(k.new_points)?;
-        w.write_u8(k.discarded as u8 | (k.imu.is_some() as u8) << 1)?;
+        // Bit 2 set: a stored fused frame that is not a keyframe. Zero for old files and dense
+        // depth passes, so readers that do not know the bit keep treating every frame as one.
+        w.write_u8(k.discarded as u8 | (k.imu.is_some() as u8) << 1 | (!k.keyframe as u8) << 2)?;
         for v in k.imu.unwrap_or([0.0, 0.0, 0.0, 1.0]).iter().chain(&k.centroid) {
             w.write_f32::<LittleEndian>(*v)?;
         }
@@ -439,6 +444,7 @@ pub fn read_keyframes(path: &Path) -> Result<Vec<KeyframeRecord>, IoError> {
             visibility_conflict,
             new_points,
             discarded: flags & 1 != 0,
+            keyframe: flags & 4 == 0,
             imu: (flags & 2 != 0).then(|| [rest[0], rest[1], rest[2], rest[3]]),
             centroid: [rest[4], rest[5], rest[6]],
             points,
@@ -873,6 +879,7 @@ mod tests {
             visibility_conflict: 0.03,
             new_points: 1234,
             discarded: id.is_multiple_of(3),
+            keyframe: true,
             imu: id.is_multiple_of(2).then_some([0.0, 0.0, 0.38268343, 0.9238795]),
             centroid: [1.0, 250.0, -3.0],
             points: (0..n).map(|i| ([i as f32 * 0.5, 250.0, -(i as f32)], [0, -127, (i % 7) as i8])).collect(),
@@ -1097,6 +1104,28 @@ mod tests {
         fs::write(&path, r#"{"format": 1, "markers": [{"centre": [null, 1.0, 2.0]}, {"centre": [1.0, 2.0, 3.0]}, {"centre": [1e300, 0, 0]}]}"#).unwrap();
         assert_eq!(read_markers(&path).unwrap(), vec![MarkerRecord { centre: [1.0, 2.0, 3.0], normal: None, radius_mm: None }]);
         let _ = fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    #[test]
+    fn keyframe_records_round_trip_the_keyframe_flag() {
+        // A pose-led pass stores fused frames that are not keyframes; the flag must survive the
+        // file, and a file written before the flag existed must read every frame as a keyframe.
+        let path = std::env::temp_dir().join(format!("scancraft-kf-flags-{}.bin", std::process::id()));
+        let mut fused_only = keyframe(1, 3);
+        fused_only.keyframe = false;
+        let kf = keyframe(2, 2);
+        write_keyframes(&path, &[fused_only.clone(), kf.clone()]).unwrap();
+        assert_eq!(read_keyframes(&path).unwrap(), vec![fused_only.clone(), kf.clone()]);
+
+        // Clear bit 2 of the first record's flags byte: what an older writer produced.
+        let mut bytes = fs::read(&path).unwrap();
+        let flags = 4 + 4 + 8 + 8 + 7 * 4 + 4 + 4 + 8; // magic, version, count, then the record
+        assert_eq!(bytes[flags], 4, "the fused-only frame's flags");
+        bytes[flags] = 0;
+        fs::write(&path, &bytes).unwrap();
+        fused_only.keyframe = true;
+        assert_eq!(read_keyframes(&path).unwrap(), vec![fused_only, kf], "an old file has only keyframes");
+        let _ = fs::remove_file(&path);
     }
 
     #[test]

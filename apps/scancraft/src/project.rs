@@ -462,7 +462,7 @@ pub fn place(points: Vec<Point3D>, t: &Transform) -> Vec<Point3D> {
 /// kept keyframes as views (for the visibility check).
 pub fn pass_cloud(tracker: &Tracker) -> PassCloud {
     let points = tracker.fused_surfels().iter().map(|s| (s.position, s.normal.normalize_or_zero())).collect();
-    let kept: Vec<&Keyframe> = tracker.keyframes().iter().filter(|k| !k.discarded).collect();
+    let kept: Vec<&Keyframe> = tracker.keyframes().iter().filter(|k| !k.discarded && k.is_keyframe()).collect();
     let stride = (kept.len() / 32).max(1);
     let views = kept
         .iter()
@@ -580,7 +580,7 @@ pub fn seed_from(passes: &[(Transform, &Tracker)]) -> (Vec<(Vec3, Vec3)>, Vec<Se
 
 /// A pass's kept keyframes as seed views in the project frame.
 pub fn seed_views(t: &Transform, tracker: &Tracker) -> Vec<SeedView> {
-    tracker.keyframes().iter().filter(|k| !k.discarded).map(|k| SeedView { pose: scancraft_align::compose(t, &k.pose), imu: k.imu(), centroid: k.centroid() }).collect()
+    tracker.keyframes().iter().filter(|k| !k.discarded && k.is_keyframe()).map(|k| SeedView { pose: scancraft_align::compose(t, &k.pose), imu: k.imu(), centroid: k.centroid() }).collect()
 }
 
 // ---------------------------------------------------------------------- persistence
@@ -633,6 +633,7 @@ fn to_record(k: &KeyframeData) -> KeyframeRecord {
         visibility_conflict: k.visibility_conflict,
         new_points: k.new_points as u64,
         discarded: k.discarded,
+        keyframe: k.keyframe,
         imu: k.imu.map(|q| q.to_array()),
         centroid: k.centroid.to_array(),
         points: k.points.clone(),
@@ -647,6 +648,7 @@ fn from_record(r: KeyframeRecord) -> KeyframeData {
         visibility_conflict: r.visibility_conflict,
         new_points: r.new_points as usize,
         discarded: r.discarded,
+        keyframe: r.keyframe,
         imu: r.imu.map(Quat::from_array),
         centroid: Vec3::from(r.centroid),
         points: r.points,
@@ -1410,7 +1412,9 @@ pub fn rebuild(mut stored: StoredPass) -> LoadedPass {
         (None, None) => tracker.fused_points(),
     };
     let points = place(own, &stored.meta.transform);
-    let keyframes = tracker.keyframes().iter().map(KeyframeInfo::of).collect();
+    // The browser's frame list shows keyframes; a pose-led pass also stores every fused frame
+    // (its points are needed for the rebuild) and those are not listed.
+    let keyframes = KeyframeInfo::list(&tracker);
     LoadedPass { stored, tracker, points, keyframes }
 }
 
