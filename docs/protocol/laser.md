@@ -92,6 +92,11 @@ by the table's `exposure` ratio for the others (dark ×2, outdoor ×0.2) [I].
    frames (or loaded from `SCANCRAFT_LASER_PLANES`): single line = RANSAC for the one plane over all
    pairings; cross lines = greedy RANSAC over hypotheses from curved stretches, a plane needing ≥ 4
    distinct supporting stretches, planes through the camera centre rejected.
+   Since 2026-12-08 marker passes use `calibrate_pairs` instead: planes from pairs of
+   marker-verified stretches of one family in different frames, planes through either camera
+   centre or > 30 mm from the baseline middle rejected, then `prune_to_fans` (one axis per family,
+   1.5 mm / 1.5°). Measured fan on the POP 4: offsets ~44.5 mm, nz −0.21…+0.21 in ~0.03 steps,
+   axis ~6 mm from the baseline middle ([report](../reports/2026-12-08-laser-planes-usb.md)).
 5. **Output**: stereo-triangulated points of identified pairings (within 1.2 mm of their plane),
    normals by PCA over neighbouring lines within 12 mm (fallback: towards the sensor, orthogonal to
    the line), oriented to the sensor; scanner frame (+X right, +Y forward, +Z up).
@@ -233,6 +238,10 @@ Two separate causes made Cross Lines + Dark unusable (2-5 s per frame, most fram
    (`scancraft_laser::planes_cache_file`; `SCANCRAFT_LASER_PLANES` still overrides). A calibration
    is rejected if it finds more than 15 planes per family, and not attempted on frames with more
    than 300 line pairings (a warning asks for one scan with the Normal preset first).
+   **Superseded 2026-12-08** ([report](../reports/2026-12-08-laser-planes-usb.md)): the 15-plane
+   cap was wrong (the projector has ~30 lines per family) and the 300-pairing limit blocked every
+   USB frame (~900). Marker passes now calibrate from pairings verified by marker depth, the
+   planes must form one fan per family (6-40 planes), and a collapsed stored set is rejected.
 
 After both: Cross + Marker + Dark 56/56 frames tracked at 86 ms per frame; Single + Marker + Dark
 46/46. The stored cross set has 17 planes (calibrated on a mug scene); lines that scene did not

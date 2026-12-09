@@ -6922,6 +6922,7 @@ dependencies = [
  "scancraft-fusion",
  "scancraft-io",
  "scancraft-laser",
+ "scancraft-markers",
  "scancraft-mesh",
  "scancraft-pipeline",
  "scancraft-render",

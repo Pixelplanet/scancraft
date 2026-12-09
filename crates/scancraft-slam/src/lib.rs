@@ -56,6 +56,9 @@ pub struct TrackingStatus {
     /// start the model (laser lines: plane calibration still running, the line on a dark patch
     /// or out of range). The state stays `Idle`; the pass waits for points, not for a pose.
     pub pose_without_points: bool,
+    /// The depth source is still calibrating (laser lines: the light planes, from markers in a
+    /// marker pass); set by the pipeline, frames give no points meanwhile.
+    pub laser_calibrating: bool,
 }
 
 /// A pose for the next frame from another source (marker or colour tracking).
@@ -1175,6 +1178,7 @@ impl Tracker {
             keyframe,
             relocalized,
             pose_without_points: false,
+            laser_calibrating: false,
         }
     }
 

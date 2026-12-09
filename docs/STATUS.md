@@ -50,7 +50,7 @@ pass on `revo-shell-v1`), live SAM 2.1, synthetic-scene sweeps.
   | Full-field HD + Feature / Marker / Color | works, 12.2-14.6 fps (Wi-Fi 6.5) |
   | Hybrid HD + Feature / Color | works, ~10.6 fps (Wi-Fi ~8) |
   | Colour (RGB camera) | works next to a depth stream, pairs like Wi-Fi |
-  | Cross Lines + Marker / Global Marker | offered; app runs on a rotating turntable 98-99 % tracked, poses follow the rotation |
+  | Cross Lines + Marker / Global Marker | offered; app runs on a rotating turntable 98-99 % tracked, poses follow the rotation. Those runs checked tracking only: the line geometry was wrong (collapsed plane cache) until the 2026-12-08 fix, which gives a median 0.21 mm from Revo's cloud on a replayed handheld scan ([report](reports/2026-12-08-laser-planes-usb.md)); live check open |
   | Single Line + Marker / Global Marker | offered; app runs on a rotating turntable 97-98 % tracked |
   | Cross Lines + Color | offered; captures, Stop / Continue and saves at ~14 fps; tracking of a moving object not tested (the turntable test tracks the static desk) |
   | VCSEL Rapid | runs (stereo geometry in every frame) but ~1.9 fps, device-limited; not offered |
@@ -149,9 +149,10 @@ started.
    Hybrid) with a moving scanner; a faster VCSEL format; Hybrid after a VCSEL run (the projector
    type, HID note §6); a flat-target accuracy check; the transport shown in the device list in a
    window.
-4. **Laser lines:** a full plane calibration (17 of 30 cross planes) or decoding the factory model
-   `metroExtra.bin` ([protocol/laser.md](protocol/laser.md) §4); the app does not say when
-   calibration runs or is refused; Cross Lines + Color's dot pose is in the red-rectified frame and
+4. **Laser lines:** marker passes calibrate the full cross fan from marker-verified pairings since
+   2026-12-08 ([report](reports/2026-12-08-laser-planes-usb.md)); live check open, Cross Lines +
+   Color (no markers) still uses the older calibration; decoding `metroExtra.bin`
+   ([protocol/laser.md](protocol/laser.md) §4) would remove calibration; Cross Lines + Color's dot pose is in the red-rectified frame and
    the lines in the blue one, which must be converted for a moving scan (capture note §6).
 5. **Single Line + Marker map drift** with only 5-6 markers (up to 2.6 mm on `default120`).
 6. **IMU** is off on firmware v5.3.99; tracking has no motion prior.

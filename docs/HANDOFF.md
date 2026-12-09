@@ -299,7 +299,10 @@ finished in `scancraft-mesh`) and the AI segmentation work in the order of merge
    scanner and stored in the user's data directory (`%LOCALAPPDATA%\ScanCraft\laser_planes_*.json`),
    so a new machine has none. Run one Cross Lines and one Single Line scan with the **Normal**
    preset on a matte scene first (about 40 frames, a few seconds); the Dark preset refuses to
-   calibrate. See §5 for the quality of that calibration.
+   calibrate. See §5 for the quality of that calibration. Since 2026-12-08 a Cross Lines +
+   Marker pass calibrates itself from the markers ("Calibrating the laser lines · sweep slowly
+   over the markers", a few hundred frames) and rejects a collapsed stored set
+   ([report](reports/2026-12-08-laser-planes-usb.md)).
 
 ## 3. Rules for talking to the scanner
 

@@ -128,6 +128,18 @@ impl DepthSource for TurntableFilter {
         self.inner.pose_led()
     }
 
+    fn observe_markers(&mut self, markers: &[scancraft_laser::MarkerHint]) {
+        self.inner.observe_markers(markers);
+    }
+
+    fn calibrating(&self) -> bool {
+        self.inner.calibrating()
+    }
+
+    fn expect_markers(&mut self) {
+        self.inner.expect_markers();
+    }
+
     fn process(&mut self, frame: &SensorFrame) -> Option<FrameGeometry> {
         let geometry = self.inner.process(frame)?;
         if self.region.is_none() {

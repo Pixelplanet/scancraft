@@ -56,6 +56,16 @@ pub trait DepthSource: Send {
     fn pose_led(&self) -> bool {
         false
     }
+    /// The markers the pose estimator found in the frame just processed (marker passes). Laser
+    /// lines calibrate and check their light planes with them.
+    fn observe_markers(&mut self, _markers: &[scancraft_laser::MarkerHint]) {}
+    /// Still calibrating (laser planes): frames give no points meanwhile.
+    fn calibrating(&self) -> bool {
+        false
+    }
+    /// The pass tracks markers: [`observe_markers`](Self::observe_markers) will follow every
+    /// frame with markers (laser lines then calibrate from markers only).
+    fn expect_markers(&mut self) {}
 }
 
 /// How a laser-line pipeline gets its planes.
@@ -159,6 +169,11 @@ pub trait PoseEstimator: Send {
     fn pose_required(&self) -> bool {
         false
     }
+    /// Markers found in the frame last passed to `estimate`: centre in the rectified left image
+    /// and depth (empty for estimators without markers).
+    fn marker_hints(&self) -> Vec<scancraft_laser::MarkerHint> {
+        Vec::new()
+    }
 }
 
 impl PoseEstimator for scancraft_markers::MarkerTracker {
@@ -179,6 +194,11 @@ impl PoseEstimator for scancraft_markers::MarkerTracker {
 
     fn overlay(&self) -> Option<ImageOverlay> {
         Some(marker_overlay(self))
+    }
+
+    fn marker_hints(&self) -> Vec<scancraft_laser::MarkerHint> {
+        // Sensor frame: +Y forward = optical z.
+        self.last_markers().iter().map(|m| scancraft_laser::MarkerHint { u: m.left.x, v: m.left.y, depth_mm: m.position.y }).collect()
     }
 }
 
@@ -229,6 +249,18 @@ impl DepthSource for LaserLines {
 
     fn pose_led(&self) -> bool {
         true
+    }
+
+    fn observe_markers(&mut self, markers: &[scancraft_laser::MarkerHint]) {
+        self.0.observe_markers(markers);
+    }
+
+    fn calibrating(&self) -> bool {
+        self.0.calibrating()
+    }
+
+    fn expect_markers(&mut self) {
+        self.0.expect_markers();
     }
 }
 
@@ -291,6 +323,12 @@ impl PassPipeline {
             None => return None,
         };
         let hint = self.pose.as_mut().and_then(|p| p.estimate(frame, &geometry, &tracker.current_pose));
+        if let Some(p) = self.pose.as_ref() {
+            let markers = p.marker_hints();
+            if !markers.is_empty() {
+                self.depth.observe_markers(&markers);
+            }
+        }
         let status = if hint.is_none() && self.pose.as_ref().is_some_and(|p| p.pose_required()) {
             tracker.skip_frame_as_lost()
         } else if pose_led {
@@ -300,6 +338,8 @@ impl PassPipeline {
         } else {
             tracker.register_track_only(&geometry.cloud, geometry.depth.as_ref(), hint)
         };
+        let mut status = status;
+        status.laser_calibrating = self.depth.calibrating();
         if let Some(p) = self.pose.as_mut() {
             p.observe(frame, &status);
         }
@@ -399,6 +439,10 @@ pub fn pipeline_with(config: &ScanConfig, min_mm: f32, max_mm: f32, options: &Pi
         LightSource::HybridHd => Box::new(hybrid::HybridStereoDepth::new(min_mm, max_mm)),
         other => return Err(format!("no depth source for {} yet", other.label())),
     };
+    let mut depth = depth;
+    if matches!(config.tracking, TrackingMode::Marker | TrackingMode::GlobalMarker) {
+        depth.expect_markers();
+    }
     // Turntable capture: only the object on the turntable is tracked and fused.
     let depth: Box<dyn DepthSource> = match config.turntable_mode {
         TurntableMode::HandheldFreeform => depth,

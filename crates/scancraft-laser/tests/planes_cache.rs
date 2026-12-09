@@ -5,7 +5,8 @@
 //! One test in this file: it sets `LOCALAPPDATA`, which is process-wide.
 
 use scancraft_core::frame::*;
-use scancraft_laser::planes::LaserPlaneSet;
+use glam::Vec3;
+use scancraft_laser::planes::{LaserPlane, LaserPlaneSet};
 use scancraft_laser::{planes_cache_file, LaserLineDepth, Pattern, PlanesOrigin};
 use std::sync::Arc;
 
@@ -28,6 +29,21 @@ fn frame(i: u64, rig: &Arc<StereoRig>) -> SensorFrame {
     f
 }
 
+/// 12 planes per family around one axis: a set that passes `plausible_cross`.
+fn fans() -> LaserPlaneSet {
+    let centre = Vec3::new(25.0, -2.0, 0.0);
+    let mut planes = Vec::new();
+    for family in [-1i8, 1] {
+        let e1 = Vec3::new(0.86, -0.51 * family as f32, 0.0).normalize();
+        for k in 0..12 {
+            let a = (k as f32 - 5.5) * 0.03;
+            let n = (e1 * a.cos() + Vec3::Z * a.sin()).normalize();
+            planes.push(LaserPlane { normal: n.to_array(), offset: n.dot(centre), family, support: 20 });
+        }
+    }
+    LaserPlaneSet { planes }
+}
+
 #[test]
 fn a_replay_does_not_depend_on_the_plane_cache_of_the_computer() {
     let root = std::env::temp_dir().join(format!("scancraft-laser-cache-{}", std::process::id()));
@@ -35,7 +51,7 @@ fn a_replay_does_not_depend_on_the_plane_cache_of_the_computer() {
     std::env::remove_var(scancraft_laser::PLANES_ENV);
     std::env::set_var("LOCALAPPDATA", &root);
     let rig = Arc::new(rig());
-    let cached = LaserPlaneSet::default();
+    let cached = fans();
     let path = planes_cache_file(Pattern::Cross, &rig).unwrap();
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(&path, serde_json::to_string(&cached).unwrap()).unwrap();
@@ -59,5 +75,14 @@ fn a_replay_does_not_depend_on_the_plane_cache_of_the_computer() {
     given.process(&frame(1, &rig)).unwrap();
     assert_eq!((given.planes(), given.origin()), (Some(&cached), &PlanesOrigin::Given));
     assert!(!path.exists(), "a replay writes nothing into the cache");
+
+    // A cached cross set that cannot be right (here: two planes in all) is not used: the planes
+    // are calibrated again and the new ones replace the file.
+    let collapsed = LaserPlaneSet { planes: fans().planes.into_iter().step_by(12).collect() };
+    std::fs::write(&path, serde_json::to_string(&collapsed).unwrap()).unwrap();
+    let mut live = LaserLineDepth::new(Pattern::Cross);
+    live.process(&frame(1, &rig)).unwrap();
+    assert!(live.planes().is_none() && live.start_planes().is_none(), "the collapsed set was used");
+    assert_eq!(live.origin(), &PlanesOrigin::Online);
     let _ = std::fs::remove_dir_all(&root);
 }

@@ -47,3 +47,5 @@ winresource = "0.1"
 [dev-dependencies]
 # The Clean stage's measurements on the synthetic scenes (ignored tests in `clean_eval.rs`).
 scancraft-synth = { path = "../../crates/scancraft-synth" }
+# Marker diagnostics (examples/marker_vs_revo.rs).
+scancraft-markers.workspace = true
