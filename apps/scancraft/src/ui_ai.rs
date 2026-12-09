@@ -85,6 +85,9 @@ pub fn ai_pack_modal(app: &mut ScanCraftApp, ctx: &egui::Context) {
                     if let Some(why) = &status.live_models_error {
                         kit::status_line(ui, &format!("Fast 512 px models missing: {why}"), t.warning);
                     }
+                    if let Some(why) = &status.optional_models_error {
+                        kit::note(ui, &format!("Optional mem4 models missing: {why}"));
+                    }
                     if status.ready {
                         kit::row(ui, "Live model", |ui| {
                             let selected_label = match status.live_variant_override {
