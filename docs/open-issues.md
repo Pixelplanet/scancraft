@@ -1075,6 +1075,28 @@ steps `4fa5cfa`.
     (121 of 207 map markers more than 3 mm off the table, up to 109 mm; the 61 markers seen 30 times
     or more were all within 2 mm, so no drift). A new marker now joins after 5 sightings at the
     same place, each after the scanner moved (`MarkerTrackerConfig::new_marker_sightings`): 7 of 69 off on the replay.
+  - *Second live check (user, 2026-12-09, build with the two fixes above):* markers almost all in
+    place (about 3 wrong after a tracking loss), but the calibration again never finished, and
+    nothing showed how far it was. Replay of that pass (General preset, dark table): 3 900 frames,
+    one line family stuck at 31 of 80 marker-verified pairings from frame 300 on. Lines reached a
+    marker 1 400 times (24 000 times in 1 800 frames on the scraper); where they did, the depths
+    agree (no bias), so the light is the limit, not the check. Three wider checks were measured and
+    **not** kept (a line seen only beside the marker disc: interpolated across it, carried over the
+    gap from one side, two chain pieces joined across the marker): at most 306 instead of 227
+    pairings, and the one-sided and joined variants gave poor planes (1.1-1.3 mm median against
+    Revo's scraper scan instead of 0.24 mm; diff kept outside the repo,
+    `eval/2026-12-09-flat-table/marker-crossing-experiment.diff`). Now the pill and the status bar
+    show the progress ("Calibrating the laser lines 45 % · sweep slowly over the markers",
+    `TrackingStatus::laser_progress`), and a calibration whose missing family gains fewer than 5
+    pairings in 300 frames with markers counts as too faint ("Laser lines too faint to calibrate
+    (45 %) · use the Dark preset or a lighter surface"); on the replay that shows from frame 600,
+    the scraper never shows it. The replay's marker map also holds 5-12 markers ~110 mm off the
+    table, seen 10-29 times each (the markers seen 30 times or more are all on it): very probably
+    a block of markers placed by a wrong pose after a tracking loss. Open, together with the Dark
+    preset check.
+  - *Setup could not close ScanCraft* while its Save question was open: the question stayed
+    behind Setup. A refused close request now brings the window to the front (restore, a
+    topmost toggle, focus, taskbar flash: `main.rs::come_forward`). Not yet tried with Setup.
   - *USB command channel hung* at the first start ("HID write not taken within 5 s") and later
     "device not connected"; Disconnect and Connect in the app brought it back. **User request:**
     a lost or hung USB connection must recover by itself (reconnect without manual steps).

@@ -140,6 +140,10 @@ impl DepthSource for TurntableFilter {
         self.inner.too_faint()
     }
 
+    fn calibration_progress(&self) -> Option<f32> {
+        self.inner.calibration_progress()
+    }
+
     fn expect_markers(&mut self) {
         self.inner.expect_markers();
     }

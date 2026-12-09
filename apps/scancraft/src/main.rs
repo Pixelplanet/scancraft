@@ -308,6 +308,9 @@ impl ScanCraft {
         let state = self.session_state();
         let response = session_close::response(kind, session_close::hold(kind, state), ended);
         log::info!("session end ({kind:?}, {}): {state}, capture {:?} -> {response:?}", if ended { "WM_ENDSESSION" } else { "refused query" }, self.app.capture);
+        if response != session_close::Response::Quit {
+            come_forward(ctx);
+        }
         match response {
             session_close::Response::Quit => self.app.quit_without_saving(),
             session_close::Response::CloseFlow => self.close_flow(ctx, false),
@@ -698,4 +701,17 @@ mod tests {
         // Asked for GL already (WGPU_BACKEND): unchanged.
         assert_eq!(backends_after_probe(gl, &[], never), gl);
     }
+}
+
+/// Brings the window in front of the program that asked it to close (Setup's "close
+/// applications" page, 2026-12-09: the Save question stayed hidden behind Setup, which then
+/// reported that ScanCraft would not close): restored if minimised, lifted above other windows
+/// (a topmost/normal toggle, which works from a background process), focused where Windows lets
+/// it, and the taskbar button flashes until the user looks.
+fn come_forward(ctx: &egui::Context) {
+    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+    ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop));
+    ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(egui::WindowLevel::Normal));
+    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Critical));
 }

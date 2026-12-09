@@ -24,6 +24,7 @@ fn pct(v: &mut [f32], p: f32) -> f32 {
 }
 
 fn main() {
+    let _ = env_logger::try_init();
     let args: Vec<String> = std::env::args().collect();
     let pass = PathBuf::from(&args[1]);
     let out = PathBuf::from(&args[2]);

@@ -67,6 +67,10 @@ pub trait DepthSource: Send {
     fn too_faint(&self) -> bool {
         false
     }
+    /// Progress of a calibration from markers, 0..=1 (laser lines in a marker pass).
+    fn calibration_progress(&self) -> Option<f32> {
+        None
+    }
     /// The pass tracks markers: [`observe_markers`](Self::observe_markers) will follow every
     /// frame with markers (laser lines then calibrate from markers only).
     fn expect_markers(&mut self) {}
@@ -302,6 +306,10 @@ impl DepthSource for LaserLines {
         self.0.lines_too_faint()
     }
 
+    fn calibration_progress(&self) -> Option<f32> {
+        self.0.marker_calibration_progress()
+    }
+
     fn expect_markers(&mut self) {
         self.0.expect_markers();
     }
@@ -424,6 +432,7 @@ impl PassPipeline {
         let mut status = status;
         status.laser_calibrating = self.depth.calibrating();
         status.laser_faint = self.depth.too_faint();
+        status.laser_progress = self.depth.calibration_progress();
         if let Some(p) = self.pose.as_mut() {
             p.observe(frame, &status);
         }

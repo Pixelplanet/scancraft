@@ -308,8 +308,8 @@ pub fn central(app: &mut ScanCraftApp, root: &mut egui::Ui) {
             }
             (None, Capture::Running) if ai_pill.is_some() => ai_pill.map(|m| (t.warning, m)),
             (None, Capture::Running) => match tracking_pill(app.tracking.as_ref(), &app.scan_config) {
-                Some((Tone::Error, text)) => Some((t.error, text.to_string())),
-                Some((_, text)) => Some((t.warning, text.to_string())),
+                Some((Tone::Error, text)) => Some((t.error, with_calibration_progress(text, app.tracking.as_ref()))),
+                Some((_, text)) => Some((t.warning, with_calibration_progress(text, app.tracking.as_ref()))),
                 None => Some((t.error, format!("Recording · {}", app.active_pass.map(|i| format!("Pass {i}")).unwrap_or_default()))),
             },
             (None, Capture::Paused) => Some((t.warning, "Paused".to_string())),
@@ -1355,6 +1355,26 @@ fn pose_led(config: &scancraft_driver::ScanConfig) -> bool {
 /// (`TrackingStatus::laser_faint`).
 pub(crate) const FAINT_LINES: &str = "Laser lines too faint to calibrate · use the Dark preset or a lighter surface";
 
+const CALIBRATING: &str = "Calibrating the laser lines";
+
+const TOO_FAINT: &str = "Laser lines too faint to calibrate";
+
+/// A calibrating message with the calibration's progress after its first words ("Calibrating the
+/// laser lines 35 % · sweep slowly over the markers", "Laser lines too faint to calibrate (35 %)
+/// · …"), so the user sees how much sweeping is left and whether it still moves; other messages,
+/// and calibrations without a progress value, unchanged. Never 100 % while calibrating.
+pub(crate) fn with_calibration_progress(text: &str, status: Option<&scancraft_slam::TrackingStatus>) -> String {
+    let Some(p) = status.and_then(|s| s.laser_progress) else { return text.to_string() };
+    let percent = (100.0 * p).clamp(0.0, 99.0).floor();
+    if let Some(rest) = text.strip_prefix(CALIBRATING) {
+        format!("{CALIBRATING} {percent:.0} %{rest}")
+    } else if let Some(rest) = text.strip_prefix(TOO_FAINT) {
+        format!("{TOO_FAINT} ({percent:.0} %){rest}")
+    } else {
+        text.to_string()
+    }
+}
+
 /// What a pose-led mode waits for before its first pose (`None` for other modes, which start
 /// on the first frame with geometry). `pose_without_points`: the pose source placed the frame but
 /// the laser lines gave too few points to start the model (planes still calibrating, the line on
@@ -1431,6 +1451,7 @@ mod tests {
             pose_without_points: false,
             laser_calibrating: false,
             laser_faint: false,
+            laser_progress: None,
         };
         let pill = |state, config: &ScanConfig| tracking_pill(Some(&st(state)), config);
         let cross_marker = mode(LightSource::CrossLines, TrackingMode::Marker);
@@ -1468,6 +1489,7 @@ mod tests {
             pose_without_points: true,
             laser_calibrating: false,
             laser_faint: false,
+            laser_progress: None,
         };
         for tracking in [TrackingMode::Marker, TrackingMode::GlobalMarker, TrackingMode::Color] {
             let config = ScanConfig { light: LightSource::CrossLines, tracking, ..ScanConfig::default() };
@@ -1494,6 +1516,7 @@ mod tests {
             pose_without_points: true,
             laser_calibrating: true,
             laser_faint: false,
+            laser_progress: None,
         };
         let marker = ScanConfig { light: LightSource::CrossLines, tracking: TrackingMode::Marker, ..ScanConfig::default() };
         let color = ScanConfig { light: LightSource::CrossLines, tracking: TrackingMode::Color, ..ScanConfig::default() };
@@ -1509,6 +1532,14 @@ mod tests {
             let faint = TrackingStatus { laser_faint: true, ..status(state) };
             assert_eq!(tracking_pill(Some(&faint), &marker), Some((Tone::Error, FAINT_LINES)));
         }
+        // Progress of a calibration from markers goes after the first words; never 100 % while
+        // still calibrating.
+        let at = |p| TrackingStatus { laser_progress: Some(p), ..status(TrackingState::Idle) };
+        assert_eq!(with_calibration_progress("Calibrating the laser lines · sweep slowly over the markers", Some(&at(0.354))), "Calibrating the laser lines 35 % · sweep slowly over the markers");
+        assert_eq!(with_calibration_progress("Calibrating the laser lines", Some(&at(1.0))), "Calibrating the laser lines 99 %");
+        assert_eq!(with_calibration_progress("Calibrating the laser lines", Some(&status(TrackingState::Idle))), "Calibrating the laser lines");
+        assert_eq!(with_calibration_progress("Tracking lost · aim back at the markers", Some(&at(0.5))), "Tracking lost · aim back at the markers");
+        assert_eq!(with_calibration_progress(FAINT_LINES, Some(&at(0.45))), "Laser lines too faint to calibrate (45 %) · use the Dark preset or a lighter surface");
         // Single Line calibrates its one plane without markers: no request to sweep over them.
         let single = ScanConfig { light: LightSource::SingleLine, tracking: TrackingMode::Marker, ..ScanConfig::default() };
         assert_eq!(tracking_pill(Some(&status(TrackingState::Idle)), &single), Some((Tone::Warning, "Calibrating the laser lines")));

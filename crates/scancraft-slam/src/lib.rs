@@ -61,6 +61,8 @@ pub struct TrackingStatus {
     pub laser_calibrating: bool,
     /// Calibrating, and the laser lines are too faint for it to finish (set by the pipeline).
     pub laser_faint: bool,
+    /// Progress of the light-plane calibration from markers, 0..=1 (set by the pipeline).
+    pub laser_progress: Option<f32>,
 }
 
 /// A pose for the next frame from another source (marker or colour tracking).
@@ -1268,6 +1270,7 @@ impl Tracker {
             pose_without_points: false,
             laser_calibrating: false,
             laser_faint: false,
+            laser_progress: None,
         }
     }
 

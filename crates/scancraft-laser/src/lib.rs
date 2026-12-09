@@ -46,6 +46,17 @@ pub const MARKER_REFINE_PAIRINGS: usize = 400;
 /// (10 px at 1280).
 const MARKER_NEAR_FRACTION: f32 = 0.008;
 
+/// Calibration from markers counts as stalled when, over this many frames with markers, a family
+/// that still needs lines gained fewer than [`STALL_MIN_GAIN`] marker-verified pairings
+/// ([`LaserLineDepth::lines_too_faint`]). Measured 2026-12-09 on a recording of Cross Lines over
+/// a dark table with the General preset: 0 gained per family from frame 300 to 800, and the
+/// calibration never finished in 3 900 frames, while the scraper (sprayed part, same settings)
+/// gains ~1.5 per family and frame. Lines rarely reached a marker on that table (1 400
+/// line/marker crossings in 3 900 frames, against 24 000 in 1 800 on the scraper): mostly too
+/// faint, so the faint message applies.
+const STALL_WINDOW_FRAMES: usize = 300;
+const STALL_MIN_GAIN: usize = 5;
+
 /// A pairing gives a marker's depth if it is within this distance there, mm (marker centres:
 /// ~0.1-0.2 mm, laser samples ~0.1 mm).
 const MARKER_DEPTH_TOL_MM: f32 = 1.0;
@@ -96,6 +107,12 @@ struct MarkerCalibration {
     refine_frames: usize,
     checks: usize,
     matches: usize,
+    /// Frames with markers while calibrating, and the pairings per family at the start of the
+    /// current stall window ([`STALL_WINDOW_FRAMES`]).
+    frames_observed: usize,
+    window_start: [usize; 2],
+    /// The last full window gained too few pairings.
+    stalled: bool,
 }
 
 /// Most line pairings per frame (average over the calibration frames) a cross-line calibration is
@@ -408,7 +425,37 @@ impl LaserLineDepth {
     /// line near them in 1 700 frames; the same settings on a sprayed part gave 749).
     /// Cross lines only.
     pub fn lines_too_faint(&self) -> bool {
-        self.planes.is_none() && self.pattern == Pattern::Cross && self.faint.too_faint()
+        self.planes.is_none() && self.pattern == Pattern::Cross && (self.faint.too_faint() || self.markers.stalled)
+    }
+
+    /// How far the calibration from markers is, 0..=1: lines that crossed a marker at its depth
+    /// so far, of the number the next attempt needs, both families together (each counts up to
+    /// its share; 1 when both have enough). Falls back after an attempt whose planes failed the
+    /// checks (that attempt needs more lines). `None` without planes to calibrate from markers.
+    pub fn marker_calibration_progress(&self) -> Option<f32> {
+        if self.planes.is_some() || !self.markers.seen {
+            return None;
+        }
+        let need = self.markers.next_attempt.max(MARKER_CALIBRATION_PAIRINGS);
+        let have: usize = self.markers.per_family.iter().map(|&n| n.min(need)).sum();
+        Some(have as f32 / (2 * need) as f32)
+    }
+
+    /// Counts a frame with markers while calibrating; at the end of each stall window, whether a
+    /// family that still needs lines gained too few.
+    fn observe_calibration_frame(&mut self) {
+        let m = &mut self.markers;
+        m.frames_observed += 1;
+        if m.frames_observed % STALL_WINDOW_FRAMES != 0 {
+            return;
+        }
+        let need = m.next_attempt.max(MARKER_CALIBRATION_PAIRINGS);
+        let gained = [m.per_family[0].saturating_sub(m.window_start[0]), m.per_family[1].saturating_sub(m.window_start[1])];
+        m.stalled = (0..2).any(|f| m.per_family[f] < need && gained[f] < STALL_MIN_GAIN);
+        if m.stalled {
+            log::warn!("laser planes: calibration from markers stalled ({} + {} of {need} pairings per family, {} + {} in the last {STALL_WINDOW_FRAMES} frames with markers)", m.per_family[0], m.per_family[1], gained[0], gained[1]);
+        }
+        m.window_start = m.per_family;
     }
 
     /// Lines in both images, linked and rectified, plus all geometrically possible pairings.
@@ -705,6 +752,9 @@ impl LaserLineDepth {
         }
         if self.planes.is_none() {
             let Some((cands, families, width)) = self.markers.last_frame.take() else { return };
+            if !hints.is_empty() {
+                self.observe_calibration_frame();
+            }
             self.collect_verified(hints, cands, families, width);
             self.try_marker_calibration();
         } else {
@@ -798,11 +848,17 @@ impl LaserLineDepth {
             if self.markers.per_family.iter().any(|&n| n > MARKER_MAX_PAIRINGS) {
                 let half = self.markers.verified.len() / 2;
                 self.markers.verified.drain(..half);
+                let before = self.markers.per_family;
                 self.markers.per_family = [0, 0];
                 for f in &self.markers.verified {
                     for &fam in &f.families {
                         self.markers.per_family[usize::from(fam > 0)] += 1;
                     }
+                }
+                // The stall window counts gains: its start drops with the pairings dropped.
+                for f in 0..2 {
+                    let dropped = before[f] - self.markers.per_family[f];
+                    self.markers.window_start[f] = self.markers.window_start[f].saturating_sub(dropped);
                 }
             }
             self.markers.next_attempt = self.markers.per_family.iter().copied().min().unwrap_or(0) + MARKER_CALIBRATION_PAIRINGS / 2;
@@ -914,5 +970,70 @@ mod faint_tests {
         let mut single = LaserLineDepth::without_cache(Pattern::Single);
         single.faint = depth.faint.clone();
         assert!(!single.lines_too_faint(), "a single line always gives few pairings");
+    }
+}
+
+#[cfg(test)]
+mod marker_progress_tests {
+    use super::*;
+
+    /// Progress counts each family up to the attempt's need and is `None` once planes exist or
+    /// without markers.
+    #[test]
+    fn calibration_progress_counts_both_families_up_to_the_need() {
+        let mut depth = LaserLineDepth::without_cache(Pattern::Cross);
+        assert_eq!(depth.marker_calibration_progress(), None, "no markers seen");
+        depth.markers.seen = true;
+        assert_eq!(depth.marker_calibration_progress(), Some(0.0));
+        depth.markers.per_family = [MARKER_CALIBRATION_PAIRINGS * 3, MARKER_CALIBRATION_PAIRINGS / 2];
+        assert_eq!(depth.marker_calibration_progress(), Some(0.75), "the full family counts only its share");
+        depth.markers.next_attempt = MARKER_CALIBRATION_PAIRINGS * 2;
+        assert_eq!(depth.marker_calibration_progress(), Some((MARKER_CALIBRATION_PAIRINGS * 2 + MARKER_CALIBRATION_PAIRINGS / 2) as f32 / (4 * MARKER_CALIBRATION_PAIRINGS) as f32));
+        depth.planes = Some(LaserPlaneSet::default());
+        assert_eq!(depth.marker_calibration_progress(), None);
+    }
+
+    /// A window of marker frames in which a family that still needs lines gains almost none
+    /// counts as too faint; gaining again, or that family having enough, ends it.
+    #[test]
+    fn a_calibration_that_stops_gaining_counts_as_too_faint() {
+        let mut depth = LaserLineDepth::without_cache(Pattern::Cross);
+        depth.markers.seen = true;
+        let window = |d: &mut LaserLineDepth, gain: [usize; 2]| {
+            for k in 0..STALL_WINDOW_FRAMES {
+                if k == 0 {
+                    d.markers.per_family[0] += gain[0];
+                    d.markers.per_family[1] += gain[1];
+                }
+                d.observe_calibration_frame();
+            }
+        };
+        window(&mut depth, [30, 40]);
+        assert!(!depth.lines_too_faint());
+        window(&mut depth, [STALL_MIN_GAIN - 1, 30]);
+        assert!(depth.lines_too_faint(), "one family stalled");
+        window(&mut depth, [STALL_MIN_GAIN, STALL_MIN_GAIN]);
+        assert!(!depth.lines_too_faint(), "gaining again");
+        depth.markers.per_family = [MARKER_CALIBRATION_PAIRINGS, depth.markers.per_family[1]];
+        depth.markers.window_start = depth.markers.per_family;
+        window(&mut depth, [0, STALL_MIN_GAIN]);
+        assert!(!depth.lines_too_faint(), "the family without gain has enough");
+        // Dropping old pairings (repeated failed attempts) is no stall: the window start drops
+        // with them.
+        let mut busy = LaserLineDepth::without_cache(Pattern::Cross);
+        busy.markers.seen = true;
+        busy.markers.verified = (0..2 * MARKER_MAX_PAIRINGS + 2).map(|i| FrameCandidates { candidates: Vec::new(), families: vec![if i % 2 == 0 { 1 } else { -1 }] }).collect();
+        busy.markers.per_family = [MARKER_MAX_PAIRINGS + 1, MARKER_MAX_PAIRINGS + 1];
+        let start = [MARKER_MAX_PAIRINGS - 100, MARKER_MAX_PAIRINGS - 120];
+        busy.markers.window_start = start;
+        busy.try_marker_calibration();
+        let after = busy.markers.per_family;
+        assert!(after.iter().all(|&n| n <= MARKER_MAX_PAIRINGS / 2 + 1), "trimmed: {after:?}");
+        for f in 0..2 {
+            assert_eq!(busy.markers.window_start[f], start[f] - (MARKER_MAX_PAIRINGS + 1 - after[f]));
+        }
+        depth.planes = Some(LaserPlaneSet::default());
+        depth.markers.stalled = true;
+        assert!(!depth.lines_too_faint(), "calibrated");
     }
 }
