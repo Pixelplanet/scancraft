@@ -8,6 +8,7 @@
 
 pub mod check;
 pub mod chains;
+pub mod metro;
 pub mod normals;
 pub mod pairings;
 pub mod planes;
