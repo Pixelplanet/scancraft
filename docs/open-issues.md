@@ -1150,3 +1150,19 @@ wirelessly where no network is nearby. To find out:
 - What the access-point mode's address and discovery look like for the driver (UDP discovery,
   `Control::new(ip)`), and whether it keeps the media rates of station mode.
 - Public repository: no network names, passwords or MAC addresses in commits or notes.
+
+### 4.9 Global Marker setups: several saved, and subtracted in Clean (user, 2026-12-09) — planned, after the basic workflow
+
+Follows the basic Global Marker workflow (record a marker frame, track later passes against it;
+in progress in its own session, 2026-12-09). Two additions for later:
+
+- **Several saved setups.** Users with more than one scan area they use regularly (a turntable
+  board, a bench, a fixture) need a named library of marker frames to pick from, plus rename,
+  delete and import (for example Revo's `marker_framework.mkf` or GlobalMarkerLibrary). The scan
+  should say which setup a pass used, and perhaps suggest one when the visible markers match it.
+- **Clean subtracts the whole setup.** A saved setup also keeps the geometry of the setup itself
+  (the table or board surface, marker blocks, fixtures), recorded once with it. The Clean step can
+  then remove it from every pass tracked against that setup in one step: the table surface and the
+  marker carriers, not only the sticker sites. This needs a margin rule so the part's underside
+  that touches the table is kept, and it should be one undoable step with the red removal preview
+  like the other Clean tools.
