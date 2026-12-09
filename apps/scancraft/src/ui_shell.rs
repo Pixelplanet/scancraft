@@ -526,6 +526,9 @@ pub fn status_bar(app: &mut ScanCraftApp, root: &mut egui::Ui) {
     };
     let (dot, tracking) = match (&app.tracking, app.capture) {
         (Some(s), Capture::Running | Capture::Paused) => match s.state {
+            scancraft_slam::TrackingState::Idle | scancraft_slam::TrackingState::Tracking | scancraft_slam::TrackingState::Slow if s.laser_calibrating && s.laser_faint => {
+                (t.error, "Laser lines too faint to calibrate".to_string())
+            }
             scancraft_slam::TrackingState::Tracking | scancraft_slam::TrackingState::Slow if s.laser_calibrating => (t.warning, "Calibrating the laser lines".to_string()),
             scancraft_slam::TrackingState::Tracking => (t.agent_ok, "Tracking".to_string()),
             scancraft_slam::TrackingState::Slow => (t.warning, "Tracking (slow down)".to_string()),

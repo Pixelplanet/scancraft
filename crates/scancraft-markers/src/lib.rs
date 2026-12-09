@@ -29,4 +29,4 @@ pub use global::{refine_map, GlobalMarkerSession, RefineReport};
 pub use library::{MapOrigin, StoredMarkerMap, MIN_MAP_MARKERS};
 pub use map::{align_marker_sets, MapMarker, MarkerMap, MarkerSet, MarkerSetAlignment, MarkerTag, SharedMarkerMap, TagFilter};
 pub use stereo::{estimate_right_cx_offset, match_stereo, Marker3D, StereoConfig, StereoGeometry};
-pub use tracker::{DotState, FrameObservation, FrameReport, MapMode, MarkerFrameState, MarkerTracker, MarkerTrackerConfig, SharedObservations};
+pub use tracker::{DotState, FrameObservation, FrameReport, MapMode, MarkerFrameState, MarkerTracker, MarkerTrackerConfig, SharedObservations, NEW_MARKER_SIGHTINGS};
