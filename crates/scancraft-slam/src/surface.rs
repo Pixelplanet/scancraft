@@ -553,6 +553,14 @@ mod tests {
     }
 
     #[test]
+    fn the_per_surfel_view_spread_keeps_its_documented_size() {
+        // 32 bytes per surfel, allocated only while the pose-spread rule is on (see the module
+        // docs and result notes); dense depth models do not carry it at all.
+        assert_eq!(std::mem::size_of::<ViewSpread>(), 32);
+        assert_eq!(std::mem::size_of::<Info>(), 52, "the dense-source per-surfel state is unchanged");
+    }
+
+    #[test]
     fn isolated_single_observations_are_hidden_supported_ones_shown() {
         let mut m = SurfaceModel::new(0.5, SurfaceFilter::default());
         patch(&mut m, Vec3::new(0.0, 100.0, 0.0), 30, 0.6); // a surface seen once
