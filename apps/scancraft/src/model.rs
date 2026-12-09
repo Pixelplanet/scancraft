@@ -643,6 +643,9 @@ pub struct ScanUpdate {
     pub overlay: Option<scancraft_pipeline::ImageOverlay>,
     /// How many frames arrive and how many carry new information, per second.
     pub rates: Option<FrameRates>,
+    /// What the pass's tracker model is made on, sent when the worker first knows and when it
+    /// changes (`PassMeta::track_basis`, kept for Continue Pass).
+    pub track_basis: Option<scancraft_io::live_mask::TrackBasis>,
 }
 
 /// Frame rates measured by the scan worker over the last two seconds.

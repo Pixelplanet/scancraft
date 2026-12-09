@@ -11,7 +11,8 @@ use scancraft_slam::{Tracker, TrackerConfig};
 use tokio::sync::mpsc;
 
 pub use crate::live_ai::LiveAiState;
-use crate::live_ai::{Gate, LiveAiRunner};
+use crate::live_ai::{Gate, LiveAiRunner, SceneChoice, TrackBasis};
+use crate::scene_basis::SceneDetector;
 use crate::model::{DeviceEvent, FrameRates, KeyframeInfo, ScanUpdate, SharedTracker, WorkerEndReason};
 
 /// The scan workers the app started, by pass. A Stop ends the capture from the event loop while
@@ -276,6 +277,23 @@ pub fn new_tracker(config: &WorkerConfig) -> SharedTracker {
 /// ended. The tracker belongs to the pass and outlives this worker; while `paused` is set frames
 /// are previewed but not registered, so the model only changes while the user is capturing.
 pub async fn scan_worker(
+    frames: mpsc::Receiver<SensorFrame>,
+    ui: mpsc::Sender<ScanUpdate>,
+    config: WorkerConfig,
+    scan_config: scancraft_driver::ScanConfig,
+    tracker: SharedTracker,
+    paused: Arc<AtomicBool>,
+    live_ai: Arc<LiveAiState>,
+    capture: Option<(crate::capture::SharedCapture, usize)>,
+) -> WorkerEndReason {
+    scan_worker_in(frames, ui, config, scan_config, tracker, paused, live_ai, capture, None).await
+}
+
+/// [`scan_worker`] for a pass whose model was begun earlier (Continue Pass, a reopened project):
+/// `model_basis` is what the tracker's model was made on (`PassMeta::track_basis`). A worker
+/// reports the basis it settled on in [`ScanUpdate::track_basis`], to be kept with the pass.
+#[allow(clippy::too_many_arguments)]
+pub async fn scan_worker_in(
     mut frames: mpsc::Receiver<SensorFrame>,
     ui: mpsc::Sender<ScanUpdate>,
     config: WorkerConfig,
@@ -284,6 +302,7 @@ pub async fn scan_worker(
     paused: Arc<AtomicBool>,
     live_ai: Arc<LiveAiState>,
     capture: Option<(crate::capture::SharedCapture, usize)>,
+    model_basis: Option<TrackBasis>,
 ) -> WorkerEndReason {
     // The scan mode decides how frames become geometry and poses (docs/architecture/scan-sessions.md).
     let mut pipeline = match scancraft_pipeline::pipeline_for(&scan_config, config.min_mm, config.max_mm) {
@@ -294,11 +313,38 @@ pub async fn scan_worker(
         }
     };
     let mut ai = LiveAiRunner::new(Arc::clone(&live_ai));
-    let mut pose_history: VecDeque<(u64, Transform)> = VecDeque::with_capacity(64);
+    let mut history = PoseHistory::new();
     let mut depth_history: VecDeque<(u64, DepthMap)> = VecDeque::with_capacity(24);
     let mut last_overlay_key: Option<(u64, u64)> = None;
     let cuts_depth = pipeline.depth.name() == "on-device depth"
         || (pipeline.depth.name() == "turntable" && scan_config.light == scancraft_driver::LightSource::FullFieldHd);
+    // What the tracker registers while the mask is on (`scene_basis.rs`). A source that cannot make
+    // points from a cut of the depth image (the turntable filter, host stereo) always registers
+    // the cut.
+    let can_split = pipeline.can_split();
+    // The turntable filter finds the table and the object in the whole frame: it always gets the
+    // whole depth image, and the mask only narrows what is fused. Registering "the scene" is no
+    // option there (the table and the wall do not move).
+    let volume = pipeline.selects_volume();
+    let can_scene = can_split && !volume;
+    // What the tracker's model was made on: the basis of the first frame fused, or of the pass's
+    // earlier captures. A model made from the cut alone holds no background, so a whole-frame
+    // registration (an inlier ratio of about the object's share of the frame) would fail against
+    // it and the pass would be lost for good: such a pass stays on the object. The other way round
+    // works (the cut is part of a model made from whole frames).
+    // A pass that began on the scene and then fused a frame on the object is on the object from
+    // there: its pose was moved onto the object (an object turned by hand), so the background of
+    // the early frames is off by the turn and a whole-frame registration would fail or lock onto
+    // it (`track_basis_after`).
+    let mut model_basis: Option<TrackBasis> = model_basis;
+    // The basis to report to the app (once, and again when it changes).
+    let mut reported_basis: Option<TrackBasis> = model_basis;
+    let mut carried_basis: Option<TrackBasis> = None;
+    let mut detector = SceneDetector::new(
+        if scan_config.turntable_mode == scancraft_driver::TurntableMode::HandheldFreeform { TrackBasis::Scene } else { TrackBasis::Object },
+        config.min_mm,
+        config.max_mm,
+    );
 
     // Points and keyframes are handed over once; an update the interface could not take yet
     // carries them into the next one.
@@ -334,6 +380,8 @@ pub async fn scan_worker(
         let mut hold_for_ai = false;
         let mut track_only = false;
         let mut rel_pose: Option<glam::Mat4> = None;
+        // Scene basis: the depth cut to the object, fused while the tracker registers the whole frame.
+        let mut fuse_depth: Option<DepthMap> = None;
         let raw_depth = if live_ai.is_enabled() { frame.depth.clone() } else { None };
         if let Some(d) = raw_depth.as_ref() {
             if depth_history.len() == 24 {
@@ -343,17 +391,68 @@ pub async fn scan_worker(
         }
         if live_ai.is_enabled() {
             ai.step(frame.frame_index, frame.timestamp_ms, frame.color.as_ref().map(|c| &c.image));
+            let automatic = live_ai.scene_choice() == SceneChoice::Automatic;
+            let wanted = match live_ai.scene_choice() {
+                SceneChoice::ScannerMoves if can_scene => TrackBasis::Scene,
+                SceneChoice::Automatic if can_scene => detector.basis(),
+                _ => TrackBasis::Object,
+            };
+            let pinned = model_basis == Some(TrackBasis::Object);
+            let basis = if pinned { TrackBasis::Object } else { wanted };
+            // Only Automatic with a basis still open needs the detector's answer.
+            let detector_matters = automatic && can_scene && !pinned;
+            ai.set_basis(basis);
+            ai.set_basis_auto(detector_matters);
+            ai.set_tracking_started(history.started());
             let mask_dev_needed = ai.needs_warp_pose(frame.frame_index, frame.timestamp_ms);
-            rel_pose = mask_dev_needed.and_then(|mask_dev| predict_rel_sensor_m_from_t(&pose_history, mask_dev, frame.frame_index));
+            rel_pose = mask_dev_needed.and_then(|mask_dev| history.predict_rel(mask_dev, frame.frame_index));
             let mask_depth = mask_dev_needed.and_then(|mask_dev| depth_history.iter().rfind(|&&(idx, _)| idx == mask_dev).map(|(_, d)| d));
             match ai.gate(frame.depth.as_ref(), frame.color.as_ref(), frame.frame_index, frame.timestamp_ms, cuts_depth, rel_pose, mask_depth) {
-                Gate::Masked(depth) => frame.depth = Some(depth),
-                Gate::TrackOnly(depth) => {
-                    frame.depth = Some(depth);
+                Gate::Masked(cut) => {
+                    // The detector only works while its answer can matter: Automatic, with the
+                    // pass not yet on the object. Otherwise it keeps no reference (that costs two
+                    // whole point clouds per comparison) and starts from the basis in force when
+                    // Automatic comes back.
+                    if can_scene {
+                        match frame.depth.as_ref() {
+                            Some(whole) if detector_matters => {
+                                detector.observe(frame.frame_index, whole, Some(&cut));
+                            }
+                            _ => {
+                                detector.forget();
+                                detector.adopt(basis);
+                            }
+                        }
+                    }
+                    model_basis = track_basis_after(model_basis, basis);
+                    if crate::worker::cut_replaces_depth(basis, volume) {
+                        frame.depth = Some(cut);
+                    } else {
+                        fuse_depth = Some(cut);
+                    }
+                }
+                Gate::TrackOnly(cut) => {
                     hold_for_ai = true;
                     track_only = true;
+                    // The mask of a track-only frame is old or doubtful: it steers an object-only
+                    // track, and says nothing about who moves.
+                    if crate::worker::cut_replaces_depth(basis, volume) {
+                        frame.depth = Some(cut);
+                    }
                 }
-                Gate::Hold => hold_for_ai = true,
+                Gate::Hold => {
+                    hold_for_ai = true;
+                    if can_scene {
+                        detector.forget();
+                        if !detector_matters {
+                            detector.adopt(basis);
+                        }
+                    }
+                }
+            }
+            if model_basis != reported_basis {
+                reported_basis = model_basis;
+                carried_basis = model_basis;
             }
             if let Some((c, seg)) = capture.as_ref() {
                 let evs = ai.take_recorded_events(*seg as u32);
@@ -421,27 +520,28 @@ pub async fn scan_worker(
             let Ok(mut tracker) = tracker.lock() else { break WorkerEndReason::Failed };
             // A frame the tracker could not use at all (no model, an empty mask) is no update.
             tracking = pipeline.track_only(&frame, &mut tracker).filter(|s| s.state == scancraft_slam::TrackingState::Lost || s.inliers > 0);
-            if let Some(status) = &tracking {
-                if status.state != scancraft_slam::TrackingState::Lost {
-                    push_pose_history(&mut pose_history, frame.frame_index, status.current_pose);
-                }
+            history.observe(frame.frame_index, tracking.as_ref());
+            if tracking.is_some() {
                 seed = Some(tracker.seed_state()).filter(|s| *s != scancraft_slam::SeedState::None);
             }
             drop(tracker);
             if let Some((c, seg)) = capture.as_ref() {
                 if let Some(s) = c.lock().ok().as_mut().and_then(|l| l.record.captures.get_mut(*seg)) {
                     s.frames.ai_held += 1;
+                    // No tracking-log row for this frame: its colour pairing goes into the record.
+                    s.track_only_color.push((frame.timestamp_ms, frame.color.as_ref().map(|c| c.timestamp_ms)));
                 }
             }
         } else if !paused.load(Ordering::Relaxed) && !hold_for_ai {
             let Ok(mut tracker) = tracker.lock() else { break WorkerEndReason::Failed };
             let t0 = std::time::Instant::now();
-            let status = pipeline.process(&frame, &mut tracker);
+            let status = match fuse_depth.as_ref() {
+                Some(cut) => pipeline.process_split(&frame, cut, &mut tracker),
+                None => pipeline.process(&frame, &mut tracker),
+            };
             let proc_ms = t0.elapsed().as_secs_f32() * 1000.0;
+            history.observe(frame.frame_index, status.as_ref());
             if let Some(status) = status {
-                if status.state != scancraft_slam::TrackingState::Lost {
-                    push_pose_history(&mut pose_history, frame.frame_index, status.current_pose);
-                }
                 new_points = tracker.take_new_points();
                 pipeline.colorize(&mut new_points);
                 keyframe = status.keyframe.and_then(|id| tracker.keyframes().iter().find(|k| k.id == id)).map(KeyframeInfo::of);
@@ -507,10 +607,12 @@ pub async fn scan_worker(
             seed,
             overlay,
             rates,
+            track_basis: carried_basis.take(),
         };
         match ui.try_send(update) {
             Ok(()) => {}
             Err(mpsc::error::TrySendError::Full(update)) => {
+                carried_basis = update.track_basis;
                 carried_points = update.new_points;
                 carried_keyframes = update.keyframes;
                 carried_rgb_keyframes = update.rgb_keyframes;
@@ -559,6 +661,7 @@ fn log_frame(
         translation: pose.translation.to_array(),
         imu: frame.imu.map(|i| i.orientation.to_array()),
         proc_ms,
+        color: scancraft_io::capture::ColorPairing::of(frame.color.as_ref().map(|c| c.timestamp_ms)),
     };
     log.rows.push(row);
     let Some(f) = log.record.captures.get_mut(segment).map(|s| &mut s.frames) else { return };
@@ -580,6 +683,78 @@ fn log_frame(
 }
 
 const POSE_HISTORY_CAP: usize = 64;
+
+/// What a pass's model was made on after a frame fused on `frame`. The first frame sets it, and a
+/// frame on the object sets it for good (see `scan_worker_in`). Shared with the app, which keeps
+/// the answer with the pass.
+pub(crate) fn track_basis_after(model: Option<TrackBasis>, frame: TrackBasis) -> Option<TrackBasis> {
+    match (model, frame) {
+        (_, TrackBasis::Object) => Some(TrackBasis::Object),
+        (None, b) => Some(b),
+        (m, _) => m,
+    }
+}
+
+/// Whether the cut of the depth image replaces the frame's depth (the tracker registers the
+/// object only) or is only what is fused (the frame stays whole: the scene basis, and a turntable
+/// filter, which needs the whole image to find the table). Shared by the worker and the replay.
+pub(crate) fn cut_replaces_depth(basis: TrackBasis, selects_volume: bool) -> bool {
+    match basis {
+        TrackBasis::Object => !selects_volume,
+        TrackBasis::Scene => false,
+        // A pass recorded before the choice existed: the cut was always what the tracker saw.
+        TrackBasis::Legacy => true,
+    }
+}
+
+/// The poses the tracker found for recent frames, for placing an older live mask on a newer
+/// frame. The worker and the replay both build it through [`PoseHistory::observe`], so a replay
+/// predicts the same warps as the live run did.
+#[derive(Default)]
+pub(crate) struct PoseHistory {
+    poses: VecDeque<(u64, Transform)>,
+    /// A pose was ever recorded (the history itself is dropped after a loss).
+    started: bool,
+}
+
+impl PoseHistory {
+    pub fn new() -> Self {
+        Self { poses: VecDeque::with_capacity(POSE_HISTORY_CAP), started: false }
+    }
+
+    /// Takes the result of registering frame `frame_index` (`None`: the pipeline gave no status).
+    /// A frame that found no pose (no model yet, nothing to align) adds nothing; a lost frame
+    /// drops what is known: the poses before the loss say nothing about where the scanner is,
+    /// and extrapolating from them would place the next mask where the scanner was.
+    pub fn observe(&mut self, frame_index: u64, status: Option<&scancraft_slam::TrackingStatus>) {
+        let Some(status) = status else { return };
+        if status.state == scancraft_slam::TrackingState::Lost {
+            self.poses.clear();
+        } else if status.inliers > 0 {
+            self.push(frame_index, status.current_pose);
+        }
+    }
+
+    pub fn push(&mut self, frame_index: u64, pose: Transform) {
+        self.started = true;
+        push_pose_history(&mut self.poses, frame_index, pose);
+    }
+
+    /// Whether the tracker has followed the pass at all (also after the poses were dropped).
+    pub fn started(&self) -> bool {
+        self.started
+    }
+
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.poses.is_empty()
+    }
+
+    /// See [`predict_rel_sensor_m_from_t`].
+    pub fn predict_rel(&self, mask_dev: u64, frame_index: u64) -> Option<glam::Mat4> {
+        predict_rel_sensor_m_from_t(&self.poses, mask_dev, frame_index)
+    }
+}
 
 pub(crate) fn push_pose_history(history: &mut VecDeque<(u64, Transform)>, frame_index: u64, pose: Transform) {
     if history.back().is_some_and(|&(idx, _)| idx == frame_index) {
@@ -720,6 +895,7 @@ pub async fn preview_worker(mut frames: mpsc::Receiver<PreviewFrame>, ui: mpsc::
             seed: None,
             overlay: None,
             rates: None,
+            track_basis: None,
         };
         match ui.try_send(update) {
             Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
@@ -731,6 +907,58 @@ pub async fn preview_worker(mut frames: mpsc::Receiver<PreviewFrame>, ui: mpsc::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_cut_replaces_the_depth_by_basis_and_a_version_1_pass_always_tracked_on_the_cut() {
+        // (basis, turntable filter) -> does the tracker see the cut instead of the whole frame?
+        assert!(cut_replaces_depth(TrackBasis::Object, false));
+        assert!(!cut_replaces_depth(TrackBasis::Object, true), "the turntable filter needs the whole frame");
+        assert!(!cut_replaces_depth(TrackBasis::Scene, false));
+        assert!(!cut_replaces_depth(TrackBasis::Scene, true));
+        // What a file of version 1 recorded: the cut, also with a turntable filter, so that its
+        // replay shows the tracker what the live pass showed it.
+        assert!(cut_replaces_depth(TrackBasis::Legacy, false));
+        assert!(cut_replaces_depth(TrackBasis::Legacy, true));
+    }
+
+    fn status(state: scancraft_slam::TrackingState, inliers: usize, x: f32) -> scancraft_slam::TrackingStatus {
+        scancraft_slam::TrackingStatus {
+            state,
+            current_pose: Transform { translation: glam::Vec3::new(x, 0.0, 0.0), ..Default::default() },
+            inliers,
+            rmse_mm: 0.1,
+            total_points_fused: 0,
+            visibility_conflict: 0.0,
+            keyframe: None,
+            relocalized: false,
+            pose_without_points: false,
+        }
+    }
+
+    #[test]
+    fn a_lost_frame_drops_the_pose_history_but_not_the_fact_that_tracking_started() {
+        use scancraft_slam::TrackingState::{Idle, Lost, Tracking};
+        let mut h = PoseHistory::new();
+        assert!(!h.started() && h.is_empty());
+        // No status, or a frame that found no pose, adds nothing.
+        h.observe(1, None);
+        h.observe(2, Some(&status(Idle, 0, 0.0)));
+        assert!(!h.started() && h.is_empty());
+        h.observe(3, Some(&status(Tracking, 500, 0.0)));
+        h.observe(4, Some(&status(Tracking, 500, 2.0)));
+        assert!(h.started() && !h.is_empty());
+        let rel = h.predict_rel(3, 4).expect("two poses give a motion");
+        assert!((rel.w_axis.truncate().length() - 2.0).abs() < 1e-4, "{rel:?}");
+        // A loss forgets the poses: nothing is predicted over it, and the pass still counts as started.
+        h.observe(5, Some(&status(Lost, 0, 9.0)));
+        assert!(h.is_empty() && h.started());
+        assert!(h.predict_rel(3, 5).is_none() && h.predict_rel(4, 5).is_none());
+        // Tracking again builds a new history; the old poses do not come back.
+        h.observe(6, Some(&status(Tracking, 400, 10.0)));
+        assert!(h.predict_rel(4, 6).is_none());
+        h.observe(7, Some(&status(Tracking, 400, 11.0)));
+        assert!(h.predict_rel(6, 7).is_some());
+    }
 
     #[test]
     fn a_panicking_worker_still_ends_its_registry_entry_and_tells_the_app() {
@@ -787,11 +1015,14 @@ mod tests {
 
     impl Harness {
         fn new(backend: Arc<dyn LiveBackend>, enabled: bool) -> Self {
+            Self::with_config(backend, enabled, scancraft_driver::ScanConfig { color_texture: true, ..Default::default() })
+        }
+
+        fn with_config(backend: Arc<dyn LiveBackend>, enabled: bool, config: scancraft_driver::ScanConfig) -> Self {
             let rt = tokio::runtime::Runtime::new().unwrap();
             let live = Arc::new(LiveAiState::with_backend(backend));
             live.set_lockstep(true);
             live.set_enabled(enabled);
-            let config = scancraft_driver::ScanConfig { color_texture: true, ..Default::default() };
             let tracker = new_tracker(&worker_config());
             let (frames, rx) = mpsc::channel(4);
             let (tx, updates) = mpsc::channel(64);
@@ -863,6 +1094,40 @@ mod tests {
             assert!(u.tracking.is_some());
         }
         assert!(h.fused() > 0);
+    }
+
+    #[test]
+    fn a_pass_that_fused_a_frame_on_the_object_stays_on_it_whatever_the_choice_is_after() {
+        use crate::live_ai::SceneChoice;
+        // A handheld pass begins on the scene; the object is then turned by hand (the user picks
+        // Object moves) and the tracker's pose follows the object, so the table and wall of the
+        // first frames are off by the turn: the pass cannot go back to registering whole frames,
+        // however the choice is set afterwards.
+        let config = scancraft_driver::ScanConfig { color_texture: true, turntable_mode: scancraft_driver::types::TurntableMode::HandheldFreeform, ..Default::default() };
+        let mut h = Harness::with_config(FakeBackend::new(OBJECT), true, config);
+        h.live.set_scene_choice(SceneChoice::ScannerMoves);
+        click(&h);
+        let mut bases = Vec::new();
+        let mut step = |h: &mut Harness, choice: SceneChoice, frames: usize| {
+            h.live.set_scene_choice(choice);
+            for _ in 0..frames {
+                h.feed();
+                bases.push((choice, h.live.hud().basis, h.live.hud().basis_auto));
+            }
+        };
+        step(&mut h, SceneChoice::ScannerMoves, 3);
+        step(&mut h, SceneChoice::ObjectMoves, 2);
+        step(&mut h, SceneChoice::ScannerMoves, 2);
+        step(&mut h, SceneChoice::Automatic, 2);
+        use scancraft_io::live_mask::TrackBasis::{Object, Scene};
+        let seen: Vec<_> = bases.iter().map(|b| b.1).collect();
+        assert_eq!(seen, [Some(Scene); 3].into_iter().chain([Some(Object); 6]).collect::<Vec<_>>(), "{bases:?}");
+        // The read-out says "object only" without "(automatic)": the detector no longer decides.
+        assert!(bases.iter().skip(3).all(|b| !b.2), "{bases:?}");
+        // The pass reports what it is on, for Continue Pass.
+        assert_eq!(super::track_basis_after(Some(Scene), Object), Some(Object));
+        assert_eq!(super::track_basis_after(Some(Object), Scene), Some(Object));
+        assert_eq!(super::track_basis_after(None, Scene), Some(Scene));
     }
 
     #[test]
@@ -1089,6 +1354,99 @@ mod tests {
         });
         assert!(u.tracking.is_some(), "the capture continues the preview's lock");
         assert!(!tracker.lock().unwrap().fused_points().is_empty());
+    }
+
+    /// Preview with a click (or none), then a capture that records into `live_mask.bin`; the
+    /// events the capture recorded, as read back from the saved file.
+    fn preview_then_capture_events(click_in_preview: bool, reset_before_capture: bool) -> Vec<scancraft_io::live_mask::LiveMaskEvent> {
+        use crate::capture::{CaptureLog, SessionStart};
+        let backend = FakeBackend::new(OBJECT);
+        let live = Arc::new(LiveAiState::with_backend(backend));
+        live.set_lockstep(true);
+        live.set_enabled(true);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (ptx, prx) = mpsc::channel(4);
+        let (utx, mut urx) = mpsc::channel(16);
+        rt.spawn(preview_worker(prx, utx, live.clone()));
+        let cfg = scancraft_driver::ScanConfig { color_texture: true, ..Default::default() };
+        let motion = MockMotion::default();
+        let preview = |i: u64| {
+            let f = MockDevice::scan_frame(&cfg, &motion, i);
+            PreviewFrame { frame_index: i, timestamp_ms: f.timestamp_ms, ir_image: f.ir.map(|ir| ir.left), rgb_image: f.color.map(|c| c.image), average_distance_mm: None, imu: None }
+        };
+        rt.block_on(async {
+            ptx.send(preview(1)).await.unwrap();
+            urx.recv().await.unwrap();
+        });
+        if click_in_preview {
+            live.act(LiveAction::Include { nx: 0.5, ny: 0.5 });
+        }
+        rt.block_on(async {
+            ptx.send(preview(2)).await.unwrap();
+            urx.recv().await.unwrap();
+        });
+        if reset_before_capture {
+            live.reset();
+        }
+        drop(ptx);
+        let capture = CaptureLog::shared();
+        capture.lock().unwrap().begin(SessionStart {
+            scan_config: &cfg,
+            device: None,
+            capabilities: None,
+            settings: serde_json::json!({}),
+            tracker: serde_json::json!({}),
+            info: None,
+            target: None,
+            pass_dir: None,
+            continued: false,
+            seeded: false,
+            live_ai: true,
+            not_recorded: Some("test".into()),
+        });
+        let tracker = new_tracker(&worker_config());
+        let (ftx, frx) = mpsc::channel(4);
+        let (utx, mut urx) = mpsc::channel(16);
+        rt.spawn(scan_worker(frx, utx, worker_config(), cfg.clone(), tracker, Arc::new(AtomicBool::new(false)), live, Some((capture.clone(), 0))));
+        rt.block_on(async {
+            for i in 1..=3 {
+                ftx.send(MockDevice::scan_frame(&cfg, &motion, i)).await.unwrap();
+                urx.recv().await.unwrap();
+            }
+        });
+        let dir = std::env::temp_dir().join(format!("scancraft-preview-lock-{}-{click_in_preview}-{reset_before_capture}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        crate::capture::write(&dir, 1, &mut capture.lock().unwrap()).unwrap();
+        let events = scancraft_io::live_mask::read_live_masks(&dir.join(scancraft_io::project::live_mask_path(1))).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        events
+    }
+
+    #[test]
+    fn the_lock_clicked_in_live_preview_is_the_first_event_of_the_capture_record() {
+        use scancraft_io::live_mask::{LiveMaskEvent, PromptKind};
+        let events = preview_then_capture_events(true, false);
+        // The click was made in the preview, before any capture existed: the capture's record
+        // still starts with it (on the capture's first frame), so the post-scan tool can seed from it.
+        match events.first() {
+            Some(LiveMaskEvent::Prompt { kind: PromptKind::Include, coords, frame_index, .. }) => {
+                // Placed by the capture's own first mask: a point deep inside the object (the middle
+                // of the box the fake AI answers with), not the click's coordinates of the preview.
+                assert!((coords[0] - 0.5).abs() < 0.1 && (coords[1] - 0.5).abs() < 0.1, "{coords:?}");
+                assert_eq!(*frame_index, 1, "stamped with the capture's first frame");
+            }
+            other => panic!("the record starts with {other:?}"),
+        }
+        assert!(events.iter().any(|e| matches!(e, LiveMaskEvent::Mask { .. })), "the masks the capture used follow");
+    }
+
+    #[test]
+    fn a_capture_without_a_lock_or_after_a_reset_inherits_no_prompt() {
+        use scancraft_io::live_mask::LiveMaskEvent;
+        for (click, reset) in [(false, false), (true, true)] {
+            let events = preview_then_capture_events(click, reset);
+            assert!(!events.iter().any(|e| matches!(e, LiveMaskEvent::Prompt { kind, .. } if *kind != scancraft_io::live_mask::PromptKind::Reset)), "click {click} reset {reset}: {events:?}");
+        }
     }
 
     #[test]

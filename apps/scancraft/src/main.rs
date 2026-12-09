@@ -30,6 +30,8 @@ mod isolation;
 mod live_ai;
 #[cfg(test)]
 mod live_ai_bench;
+#[cfg(test)]
+mod live_ai_truth;
 mod logfile;
 mod model;
 mod plane_cut;
@@ -37,6 +39,7 @@ mod removal;
 mod project;
 mod replay;
 mod scan_modes;
+mod scene_basis;
 mod scanner_wifi;
 mod session_close;
 mod single_instance;

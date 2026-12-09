@@ -41,7 +41,7 @@
 //! A bundle (`<name>.scancraftz`, [`crate::bundle`]) is the same layout in one ZIP file.
 
 use std::fs::{self, File};
-use std::io::{BufReader, Read, Write};
+use std::io::{BufReader, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
@@ -498,9 +498,22 @@ fn write_keyframe_views_to(w: &mut impl Write, views: &[KeyframeViewRecord]) -> 
     Ok(())
 }
 
+/// The widest coarse support cell (in fusion voxels) read from a project; the tracker's default is 4
+/// and it widens with the focal length and depth, a few at most.
+pub const MAX_COARSE_VOXELS: i32 = 64;
+
 /// Reads optional per-keyframe free-space views and registration samples (`pass-<id>/views.bin`).
+///
+/// Counts read from the file are checked against the bytes left before anything is allocated
+/// for them, and the coarse-cell width is limited to [`MAX_COARSE_VOXELS`], so a damaged or
+/// hostile file cannot make the reader allocate gigabytes or the tracker build absurd cells.
 pub fn read_keyframe_views(path: &Path) -> Result<Vec<KeyframeViewRecord>, IoError> {
-    let mut r = BufReader::new(File::open(path)?);
+    let file = File::open(path)?;
+    let total = file.metadata()?.len();
+    let mut r = BufReader::new(file);
+    // Bytes of the file not read yet.
+    let left = |r: &mut BufReader<File>| -> u64 { total.saturating_sub(r.stream_position().unwrap_or(total)) };
+    let too_big = |what: &str, n: u64, need: u64, have: u64| IoError::Truncated(format!("{what} {n} needs {need} bytes, the file has {have} left"));
     let mut magic = [0u8; 4];
     r.read_exact(&mut magic)?;
     if &magic != VIEWS_MAGIC {
@@ -513,6 +526,10 @@ pub fn read_keyframe_views(path: &Path) -> Result<Vec<KeyframeViewRecord>, IoErr
     let count = r.read_u64::<LittleEndian>()?;
     if count > 1_000_000 {
         return Err(IoError::Parse(format!("implausible view record count {count}")));
+    }
+    // Smallest record: id (8), no view (1), no registration (8), coarse width (4).
+    if count.saturating_mul(21) > left(&mut r) {
+        return Err(too_big("view record count", count, count.saturating_mul(21), left(&mut r)));
     }
     let mut out = Vec::with_capacity(count as usize);
     for _ in 0..count {
@@ -529,6 +546,9 @@ pub fn read_keyframe_views(path: &Path) -> Result<Vec<KeyframeViewRecord>, IoErr
                 let cx = r.read_f32::<LittleEndian>()?;
                 let cy = r.read_f32::<LittleEndian>()?;
                 let scale_mm = r.read_f32::<LittleEndian>()?;
+                if (cells as u64) * 2 > left(&mut r) {
+                    return Err(too_big("free-space view cells", cells as u64, cells as u64 * 2, left(&mut r)));
+                }
                 let mut near_u16 = Vec::with_capacity(cells);
                 for _ in 0..cells {
                     near_u16.push(r.read_u16::<LittleEndian>()?);
@@ -541,6 +561,9 @@ pub fn read_keyframe_views(path: &Path) -> Result<Vec<KeyframeViewRecord>, IoErr
         if reg_n > 16_000_000 {
             return Err(IoError::Parse(format!("implausible registration sample size {reg_n}")));
         }
+        if reg_n * 15 > left(&mut r) {
+            return Err(too_big("registration sample size", reg_n, reg_n * 15, left(&mut r)));
+        }
         let mut registration = Vec::with_capacity(reg_n as usize);
         for _ in 0..reg_n {
             let p = [r.read_f32::<LittleEndian>()?, r.read_f32::<LittleEndian>()?, r.read_f32::<LittleEndian>()?];
@@ -548,7 +571,7 @@ pub fn read_keyframe_views(path: &Path) -> Result<Vec<KeyframeViewRecord>, IoErr
             registration.push((p, n));
         }
         let cv = r.read_i32::<LittleEndian>()?;
-        let coarse_voxels = (cv > 0).then_some(cv);
+        let coarse_voxels = (cv > 0).then(|| cv.min(MAX_COARSE_VOXELS));
         out.push(KeyframeViewRecord { keyframe_id, view, registration, coarse_voxels });
     }
     Ok(out)
@@ -1108,6 +1131,47 @@ mod tests {
         ];
         write_keyframe_views(&path, &records).unwrap();
         assert_eq!(read_keyframe_views(&path).unwrap(), records);
+        let _ = fs::remove_file(path);
+    }
+
+    /// A damaged `views.bin`: counts larger than the file, or an absurd coarse-cell width.
+    #[test]
+    fn a_damaged_views_file_is_refused_before_allocating_and_clamps_coarse_voxels() {
+        use byteorder::WriteBytesExt;
+        let path = std::env::temp_dir().join(format!("scancraft-views-bad-{}.bin", std::process::id()));
+        let header = |count: u64| {
+            let mut b = Vec::new();
+            b.extend_from_slice(VIEWS_MAGIC);
+            b.write_u32::<LittleEndian>(VIEWS_VERSION).unwrap();
+            b.write_u64::<LittleEndian>(count).unwrap();
+            b
+        };
+        // More records than bytes.
+        fs::write(&path, header(900_000)).unwrap();
+        assert!(matches!(read_keyframe_views(&path), Err(IoError::Truncated(_))), "{:?}", read_keyframe_views(&path));
+        // A view of 16 M cells in a file of a few bytes.
+        let mut b = header(1);
+        b.write_u64::<LittleEndian>(1).unwrap();
+        b.write_u8(1).unwrap();
+        b.write_u32::<LittleEndian>(4000).unwrap();
+        b.write_u32::<LittleEndian>(4000).unwrap();
+        for f in [1.0f32; 5] {
+            b.write_f32::<LittleEndian>(f).unwrap();
+        }
+        fs::write(&path, &b).unwrap();
+        assert!(matches!(read_keyframe_views(&path), Err(IoError::Truncated(_))), "{:?}", read_keyframe_views(&path));
+        // A registration sample larger than the file.
+        let mut b = header(1);
+        b.write_u64::<LittleEndian>(1).unwrap();
+        b.write_u8(0).unwrap();
+        b.write_u64::<LittleEndian>(10_000_000).unwrap();
+        fs::write(&path, &b).unwrap();
+        assert!(matches!(read_keyframe_views(&path), Err(IoError::Truncated(_))), "{:?}", read_keyframe_views(&path));
+        // A coarse width of a billion cells is limited; a plain one is kept; zero is none.
+        let records: Vec<KeyframeViewRecord> = [1_000_000_000, 5, 0, -3].iter().enumerate().map(|(i, &c)| KeyframeViewRecord { keyframe_id: i as u64, view: None, registration: Vec::new(), coarse_voxels: Some(c) }).collect();
+        write_keyframe_views(&path, &records).unwrap();
+        let read: Vec<Option<i32>> = read_keyframe_views(&path).unwrap().iter().map(|r| r.coarse_voxels).collect();
+        assert_eq!(read, vec![Some(MAX_COARSE_VOXELS), Some(5), None, None]);
         let _ = fs::remove_file(path);
     }
 

@@ -48,27 +48,58 @@ pub struct Candidate {
     pub pixels: Vec<(f32, f32)>,
 }
 
+/// Why left/right chain pairs were not turned into candidates (counts of pairs, not chains).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CandidateRejects {
+    /// Pairs of chains whose image slopes have opposite signs (the other cross-line family).
+    pub other_family: usize,
+    /// Same family but the rows of the two chains do not overlap enough.
+    pub no_overlap: usize,
+    /// Rows overlap but no sample exists in both at the middle row (gap wider than 6 rows).
+    pub no_mid_sample: usize,
+    /// Triangulated at the middle row: disparity too small, or depth outside `0.8 z_min..1.2 z_max`.
+    pub mid_depth_out: usize,
+    /// Fewer than `min_overlap` samples triangulate.
+    pub too_few_points: usize,
+    /// The median depth of all samples lies outside `z_min..z_max`.
+    pub median_depth_out: usize,
+}
+
 /// All pairings of each left chain with right chains of the same family whose overlap is at
 /// least `min_overlap` samples and whose median depth lies in `[z_min, z_max]` mm.
 /// `same_family`: only pair chains whose image slopes have the same sign (cross lines).
 pub fn candidates(left: &[Chain], right: &[Chain], geo: &Rectified, z_min: f32, z_max: f32, min_overlap: usize, same_family: bool) -> Vec<Candidate> {
+    candidates_with_rejects(left, right, geo, z_min, z_max, min_overlap, same_family).0
+}
+
+/// [`candidates`] plus the count of pairs dropped at each check.
+pub fn candidates_with_rejects(left: &[Chain], right: &[Chain], geo: &Rectified, z_min: f32, z_max: f32, min_overlap: usize, same_family: bool) -> (Vec<Candidate>, CandidateRejects) {
     let mut out = Vec::new();
+    let mut rej = CandidateRejects::default();
     for (i, lc) in left.iter().enumerate() {
         let (l0, l1) = lc.v_range();
         for (j, rc) in right.iter().enumerate() {
             if same_family && (lc.slope > 0.0) != (rc.slope > 0.0) {
+                rej.other_family += 1;
                 continue;
             }
             let (r0, r1) = rc.v_range();
             if r1 < l0 || r0 > l1 || (r1.min(l1) - r0.max(l0)) < min_overlap as f32 * 0.5 {
+                rej.no_overlap += 1;
                 continue;
             }
             // Quick depth check at the middle of the overlap before triangulating everything.
             let vm = 0.5 * (r0.max(l0) + r1.min(l1));
-            let (Some(ul), Some(ur)) = (lc.u_at(vm, 6.0), rc.u_at(vm, 6.0)) else { continue };
+            let (Some(ul), Some(ur)) = (lc.u_at(vm, 6.0), rc.u_at(vm, 6.0)) else {
+                rej.no_mid_sample += 1;
+                continue;
+            };
             match geo.triangulate(ul, vm, ur) {
                 Some(p) if p.z >= z_min * 0.8 && p.z <= z_max * 1.2 => {}
-                _ => continue,
+                _ => {
+                    rej.mid_depth_out += 1;
+                    continue;
+                }
             }
             let mut points = Vec::new();
             let mut pixels = Vec::new();
@@ -80,18 +111,20 @@ pub fn candidates(left: &[Chain], right: &[Chain], geo: &Rectified, z_min: f32, 
                 }
             }
             if points.len() < min_overlap {
+                rej.too_few_points += 1;
                 continue;
             }
             let mut zs: Vec<f32> = points.iter().map(|p| p.z).collect();
             let mid = zs.len() / 2;
             let z_med = *zs.select_nth_unstable_by(mid, f32::total_cmp).1;
             if z_med < z_min || z_med > z_max {
+                rej.median_depth_out += 1;
                 continue;
             }
             out.push(Candidate { left: i, right: j, points, pixels });
         }
     }
-    out
+    (out, rej)
 }
 
 #[cfg(test)]

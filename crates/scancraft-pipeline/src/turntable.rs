@@ -140,6 +140,26 @@ impl DepthSource for TurntableFilter {
         self.inner.expect_markers();
     }
 
+    fn selects_volume(&self) -> bool {
+        true
+    }
+
+    fn splits_fusion(&self) -> bool {
+        self.inner.splits_fusion()
+    }
+
+    /// The points of a cut of the depth image that lie in the capture volume (`None` while the
+    /// volume is not estimated yet).
+    fn cloud_of_depth(&self, depth: &scancraft_core::DepthMap) -> Option<PointCloud> {
+        let region = self.region?;
+        let cloud = self.inner.cloud_of_depth(depth)?;
+        let mut kept = PointCloud::new();
+        for p in cloud.points.iter().filter(|p| region.contains(Vec3::from(p.position))) {
+            kept.push(*p);
+        }
+        Some(kept)
+    }
+
     fn process(&mut self, frame: &SensorFrame) -> Option<FrameGeometry> {
         let geometry = self.inner.process(frame)?;
         if self.region.is_none() {

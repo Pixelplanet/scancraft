@@ -12,7 +12,8 @@
 //! process id now belongs to a later process) is stale and taken over; a live one is refused with
 //! who holds it ([`IoError::Locked`]). A lock from another host cannot be checked and counts as
 //! live; [`LockFile::take_over_from`] breaks it once the user confirmed (only from the holder the
-//! user was shown, never from a process running on this computer). A taken-over lock remembers
+//! user was shown, never from a process running on this computer, including one that cannot be
+//! looked at, such as another Windows user's: [`Liveness::Unverifiable`]). A taken-over lock remembers
 //! whose it was ([`LockFile::replaced`]) so the app can say so. The lock is removed when its
 //! [`LockFile`] is dropped (only if it is still ours).
 
@@ -56,15 +57,25 @@ pub enum Liveness {
     Dead,
     /// On another host: cannot be checked from here.
     Unknown,
+    /// On this computer, a process with the owner's id runs, but it cannot be looked at (another
+    /// Windows user's process: access denied), so a reused process id cannot be ruled out. Never
+    /// taken over (it may well be a running ScanCraft), never counted as ended: the lock stays
+    /// until that process ends or its lock file is deleted by hand.
+    Unverifiable,
 }
 
 impl Owner {
     /// Whether the user may be offered to take a lock of this owner over: it is on another
-    /// computer (which cannot be checked from here). An owner on this computer is either running
-    /// (never taken over) or ended (its lock is taken over without asking, see
-    /// [`LockFile::acquire`]).
+    /// computer (which cannot be checked from here). An owner on this computer is running or
+    /// cannot be looked at (never taken over: two instances on one PC would both save) or ended
+    /// (its lock is taken over without asking, see [`LockFile::acquire`]).
     pub fn may_be_taken_over(&self) -> bool {
-        self.liveness() == Liveness::Unknown
+        self.on_another_host()
+    }
+
+    /// Whether the owner runs on another computer.
+    pub fn on_another_host(&self) -> bool {
+        !self.host.eq_ignore_ascii_case(&fsutil::host_name())
     }
 
     /// This process, now.
@@ -88,7 +99,7 @@ impl Owner {
     }
 
     pub fn liveness(&self) -> Liveness {
-        if !self.host.eq_ignore_ascii_case(&fsutil::host_name()) {
+        if self.on_another_host() {
             return Liveness::Unknown;
         }
         if !process_alive(self.pid) {
@@ -119,8 +130,9 @@ fn liveness_from(alive: bool, recorded: Option<u64>, now: Option<u64>) -> Livene
         // A running process with the owner's id that started at another time is a later
         // process that got the id after the owner ended.
         (Some(a), Some(b)) if a.abs_diff(b) > 1000 => Liveness::Dead,
-        // A recorded start time that can no longer be read means we cannot tell if the PID was reused.
-        (Some(_), None) => Liveness::Unknown,
+        // A recorded start time that can no longer be read (another user's process) means we
+        // cannot tell whether the id was reused: not "ended", and not a question for the user.
+        (Some(_), None) => Liveness::Unverifiable,
         _ => Liveness::Alive,
     }
 }
@@ -205,7 +217,7 @@ impl LockFile {
         match read_holder(path) {
             Holder::Gone => {}
             Holder::Owner(now) if now.token == expected.token && now.pid == expected.pid && now.host == expected.host => {
-                if now.is_this_process() || now.liveness() == Liveness::Alive {
+                if now.is_this_process() || matches!(now.liveness(), Liveness::Alive | Liveness::Unverifiable) {
                     return Err(IoError::Locked { path: path.to_path_buf(), owner: Some(Box::new(now)) });
                 }
                 log::warn!("taking over the lock {} of {} (confirmed by the user)", path.display(), now.describe());
@@ -531,9 +543,41 @@ mod tests {
     fn never_a_pid_is_not_alive_and_unreadable_start_time_is_unknown() {
         assert!(!process_alive(NEVER_A_PID));
         assert_eq!(liveness_from(false, Some(1000), None), Liveness::Dead);
-        assert_eq!(liveness_from(true, Some(1000), None), Liveness::Unknown);
+        assert_eq!(liveness_from(true, Some(1000), None), Liveness::Unverifiable);
         assert_eq!(liveness_from(true, Some(1000), Some(1500)), Liveness::Alive);
         assert_eq!(liveness_from(true, Some(1000), Some(61_000)), Liveness::Dead);
         assert_eq!(liveness_from(true, None, None), Liveness::Alive);
+    }
+
+    /// A process of another Windows user on this PC: running, but its start time cannot be read
+    /// (the lock recorded one). Nothing may break that lock, and no question offers to.
+    #[test]
+    fn an_unreadable_process_on_this_pc_is_never_taken_over() {
+        let dir = temp("unverifiable");
+        let path = dir.join(FOLDER_LOCK_FILE);
+        // Same host, a live pid that cannot be looked at, and a recorded start time.
+        assert_eq!(liveness_from(true, Some(5_000), None), Liveness::Unverifiable);
+        let mut other_user = Owner::this_process();
+        other_user.pid = if cfg!(windows) { 4 } else { 1 }; // System / init: alive, start time not ours to read
+        other_user.process_started_ms = Some(5_000);
+        other_user.token = "other-user".into();
+        assert!(!other_user.may_be_taken_over(), "same PC: no Take Over question");
+        assert!(!other_user.on_another_host());
+        fs::write(&path, serde_json::to_vec(&other_user).unwrap()).unwrap();
+        assert_eq!(other_user.liveness(), Liveness::Unverifiable);
+        {
+            assert!(matches!(LockFile::acquire(&path), Err(IoError::Locked { owner: Some(_), .. })), "not taken as stale");
+            assert!(matches!(LockFile::take_over_from(&path, &other_user), Err(IoError::Locked { .. })), "not broken on request");
+            assert!(path.is_file());
+            assert!(check_not_held_by_other(&path).is_err());
+            let message = IoError::Locked { path: path.clone(), owner: Some(Box::new(other_user.clone())) }.to_string();
+            assert!(message.contains("cannot be looked at") && message.contains("delete"), "{message}");
+        }
+        // Another host stays the only case that may be taken over.
+        let mut remote = other_user.clone();
+        remote.host = "SOME-OTHER-PC".into();
+        remote.token = "remote".into();
+        assert!(remote.may_be_taken_over() && remote.liveness() == Liveness::Unknown);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

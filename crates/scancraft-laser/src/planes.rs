@@ -124,11 +124,24 @@ pub struct CalibrationParams {
     /// which passes through the right camera centre: planes closer than `min_offset_mm` to it are
     /// as degenerate as those through the left centre. 0 = unknown, not checked.
     pub baseline_mm: f32,
+    /// Stretches whose centroids are closer than this (mm) are one stretch: frames of a static
+    /// scene repeat them. 0 counts every candidate.
+    pub same_place_mm: f32,
+    /// Look for a reference plane (a surface both families lie on) and drop the ghost pairings
+    /// it exposes.
+    pub use_reference: bool,
+    /// Places a plane needs when a line on the reference plane lies in it.
+    pub min_support_with_reference: usize,
+    /// With a reference plane, accept only planes a reference line lies in.
+    pub require_reference_line: bool,
 }
 
+/// The calibration the app has always run: every frame's stretch counts as evidence and there is
+/// no reference plane. Kept as the default so that the live result does not change; see
+/// [`CalibrationParams::reference_aware`] for the stricter one.
 impl Default for CalibrationParams {
     fn default() -> Self {
-        Self { tolerance_mm: 0.5, min_spread_mm: 0.15, min_offset_mm: 15.0, min_support: 4, baseline_mm: 0.0 }
+        Self { tolerance_mm: 0.5, min_spread_mm: 0.15, min_offset_mm: 15.0, min_support: 4, baseline_mm: 0.0, same_place_mm: 0.0, use_reference: false, min_support_with_reference: 2, require_reference_line: true }
     }
 }
 
@@ -149,6 +162,20 @@ impl CalibrationParams {
         // on (e.g. stretches at one depth: a plane facing the camera).
         self.baseline_mm > 0.0 && (normal.x * self.baseline_mm * 0.5 - offset).abs() > MAX_PROJECTOR_DISTANCE_MM
     }
+
+    /// Counts distinct places instead of frames and uses a reference plane (a surface both
+    /// families lie on) to drop ghost pairings, accepting only planes a reference line lies in
+    /// and that the reference plane does not contradict. Meant for a calibration over a whole
+    /// recording of a static scene (`laser_cross_classify` with `CAL_REF=1`), where the default
+    /// accepts ghost planes.
+    ///
+    /// Measured on `usb-pop4-v1` `cross-marker/pass-2`: it accepts 1 plane (the default 16 to 28,
+    /// mostly ghosts), far below the 4 the online path needs, so it is **not** the default and
+    /// changes nothing in the app. A static scene cannot give a full plane set; see
+    /// `docs/reports/2026-12-07-cross-lines-coverage.md`.
+    pub fn reference_aware() -> Self {
+        Self { same_place_mm: 4.0, use_reference: true, ..Self::default() }
+    }
 }
 
 fn percentile_distance(points: &[Vec3], normal: Vec3, offset: f32, pct: f32) -> f32 {
@@ -162,14 +189,48 @@ impl LaserPlaneSet {
     pub fn calibrate(frames: &[FrameCandidates], params: &CalibrationParams) -> Self {
         // Flatten: (frame, left chain) identifies a line stretch.
         struct Item<'a> {
-            stretch: (usize, usize),
+            /// (frame, left chain): all pairings of one chain are one stretch when claimed.
+            chain: (usize, usize),
             family: i8,
             points: &'a [Vec3],
+            /// Where the stretch is (camera frame): stretches within `same_place_mm` of each
+            /// other are one piece of evidence.
+            centroid: Vec3,
+            /// A pairing on the reference plane (a surface both families see).
+            on_reference: bool,
+        }
+        /// Number of distinct places among the centroids, greedily (a stretch is new when it
+        /// is farther than `radius` from every one counted).
+        fn distinct_places(centroids: &[Vec3], radius: f32) -> usize {
+            let mut kept: Vec<Vec3> = Vec::new();
+            for c in centroids {
+                if radius <= 0.0 || kept.iter().all(|k| k.distance(*c) > radius) {
+                    kept.push(*c);
+                }
+            }
+            kept.len()
+        }
+        // Support counts distinct places, not frames: a stretch still in the same place in the
+        // next frame (a static scene) is the same evidence however many frames show it. Counted
+        // per frame, four frames of one stretch were enough for `min_support` and a plane that
+        // one wrong pairing of it defined became a "calibrated" plane.
+        //
+        // A reference plane (`reference.rs`) removes the ghosts: every pairing of a chain that
+        // has one on the reference plane is wrong and neither defines nor supports a plane.
+        let reference = params.use_reference.then(|| crate::reference::find_reference_plane(frames, params.tolerance_mm)).flatten();
+        let classes = reference.as_ref().map(|r| crate::reference::classify(frames, r, params.tolerance_mm));
+        if let Some(r) = &reference {
+            log::info!("laser plane calibration: reference plane found ({} + {} chains in {} + {} frames)", r.chains[0], r.chains[1], r.frames[0], r.frames[1]);
         }
         let mut items = Vec::new();
         for (fi, f) in frames.iter().enumerate() {
-            for (c, &fam) in f.candidates.iter().zip(&f.families) {
-                items.push(Item { stretch: (fi, c.left), family: fam, points: &c.points });
+            for (ci, (c, &fam)) in f.candidates.iter().zip(&f.families).enumerate() {
+                let class = classes.as_ref().map(|cl| cl[fi][ci]);
+                if class == Some(crate::reference::Pairing::Ghost) {
+                    continue;
+                }
+                let centroid = c.points.iter().copied().sum::<Vec3>() / c.points.len().max(1) as f32;
+                items.push(Item { chain: (fi, c.left), family: fam, points: &c.points, centroid, on_reference: class == Some(crate::reference::Pairing::OnReference) });
             }
         }
         let mut hypotheses = Vec::new();
@@ -183,32 +244,48 @@ impl LaserPlaneSet {
         let mut used = std::collections::HashSet::new();
         let mut planes = Vec::new();
         loop {
-            let mut best: Option<(usize, Vec3, f32, i8)> = None;
+            // (count, plane, family, a stretch on the reference plane lies in it)
+            let mut best: Option<(usize, Vec3, f32, i8, bool)> = None;
             for &(n, d, fam) in &hypotheses {
-                let mut stretches = std::collections::HashSet::new();
-                for it in &items {
-                    if it.family != fam || used.contains(&it.stretch) || stretches.contains(&it.stretch) {
-                        continue;
-                    }
-                    if percentile_distance(it.points, n, d, 0.9) < params.tolerance_mm {
-                        stretches.insert(it.stretch);
-                    }
-                }
-                if best.as_ref().is_none_or(|b| stretches.len() > b.0) {
-                    best = Some((stretches.len(), n, d, fam));
+                // One place per chain: a chain's several pairings that fit are not more evidence.
+                let mut seen = std::collections::HashSet::new();
+                let mut has_reference = false;
+                let places: Vec<Vec3> = items
+                    .iter()
+                    .filter(|it| it.family == fam && !used.contains(&it.chain) && percentile_distance(it.points, n, d, 0.9) < params.tolerance_mm && seen.insert(it.chain))
+                    .map(|it| {
+                        has_reference |= it.on_reference;
+                        it.centroid
+                    })
+                    .collect();
+                let count = distinct_places(&places, params.same_place_mm);
+                // A line on the reference plane that lies in the plane is a second, independent
+                // constraint (the plane must contain that line): two places are then enough.
+                // With a reference plane in the frames, a plane no line of it lies in is
+                // unchecked and not accepted: ghosts of the other surfaces define such planes.
+                let needed = if has_reference {
+                    params.min_support_with_reference
+                } else if reference.is_some() && params.require_reference_line {
+                    usize::MAX
+                } else {
+                    params.min_support
+                };
+                let score = if count >= needed { count } else { 0 };
+                if best.as_ref().is_none_or(|b| score > b.0) {
+                    best = Some((score, n, d, fam, has_reference));
                 }
             }
-            let Some((count, n, d, fam)) = best else { break };
-            if count < params.min_support {
+            let Some((count, n, d, fam, _)) = best else { break };
+            if count == 0 {
                 break;
             }
             // Refit on the supporting points, then claim those stretches.
             let mut pts = Vec::new();
             let mut claimed = Vec::new();
             for it in &items {
-                if it.family == fam && !used.contains(&it.stretch) && percentile_distance(it.points, n, d, 0.9) < params.tolerance_mm {
+                if it.family == fam && !used.contains(&it.chain) && percentile_distance(it.points, n, d, 0.9) < params.tolerance_mm {
                     pts.extend_from_slice(it.points);
-                    claimed.push(it.stretch);
+                    claimed.push(it.chain);
                 }
             }
             let (n2, d2, _, _) = fit_plane(&pts).unwrap_or((n, d, 0.0, 0.0));
@@ -216,6 +293,20 @@ impl LaserPlaneSet {
             used.extend(claimed);
             planes.push(LaserPlane { normal: n2.to_array(), offset: d2, family: fam, support: count as u32 });
             hypotheses.retain(|&(hn, hd, hf)| hf != fam || !(hn.dot(n2).abs() > 0.9995 && (hd * hn.dot(n2).signum() - d2).abs() < 1.0));
+        }
+        if let Some(r) = &reference {
+            // A plane that picks ghost pairings of chains the reference plane explains is not a
+            // light plane, whatever supported it: drop it.
+            let before = planes.len();
+            planes.retain(|pl| {
+                let single = Self { planes: vec![*pl] };
+                let a = crate::reference::agreement(&single, frames, r, params.tolerance_mm, 0.85);
+                log::debug!("laser plane calibration: family {:+} support {} on reference chains: {} right, {} wrong", pl.family, pl.support, a.agree, a.contradict);
+                a.contradict * 10 <= a.agree + a.contradict
+            });
+            if planes.len() < before {
+                log::info!("laser plane calibration: {} of {} planes contradict the reference plane and were dropped", before - planes.len(), before);
+            }
         }
         Self { planes }
     }

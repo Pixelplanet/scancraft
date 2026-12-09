@@ -6,9 +6,11 @@
 //! Output is in the scanner frame (+X right, +Y forward, +Z up), mm, like
 //! `DepthMap::to_point_cloud`.
 
+pub mod check;
 pub mod chains;
 pub mod normals;
 pub mod planes;
+pub mod reference;
 pub mod steger;
 pub mod stereo;
 
@@ -170,6 +172,19 @@ pub struct FrameStats {
     pub matched_chains: usize,
     pub ambiguous_chains: usize,
     pub points: usize,
+    /// Left chains with a positive / negative image slope (the two cross-line families).
+    pub left_chains_by_family: [usize; 2],
+    /// Left chains with at least one pairing (`candidates` counts the pairings).
+    pub left_chains_paired: usize,
+    /// Paired left chains none of whose pairings fits a calibrated plane (of the chain's family)
+    /// closely enough: the "not matched to a plane" loss.
+    pub no_plane_chains: usize,
+    /// Left chains per family (as `left_chains_by_family`) matched to a plane.
+    pub matched_by_family: [usize; 2],
+    /// Matched chains per calibrated plane (index into the plane set).
+    pub plane_hits: Vec<u32>,
+    /// Chain pairs dropped by the pairing checks.
+    pub rejects: stereo::CandidateRejects,
 }
 
 /// One frame's laser geometry.
@@ -228,6 +243,15 @@ pub fn single_plane_plausible(set: &LaserPlaneSet, baseline_mm: f32) -> bool {
 /// Turns IR pairs with laser lines into sparse point clouds.
 pub struct LaserLineDepth {
     pub params: LaserParams,
+    /// How the planes are calibrated online (`planes.rs`).
+    pub calibration: CalibrationParams,
+    /// Check stored planes against a flat surface in view and warn if they disagree
+    /// ([`reference`]).
+    pub validate_stored_planes: bool,
+    /// Candidates of the first laser frames, kept while the stored planes are checked.
+    validation: Vec<FrameCandidates>,
+    /// Checks done (a check without a reference plane in view is repeated a few times).
+    validation_attempts: u8,
     pattern: Pattern,
     planes: Option<LaserPlaneSet>,
     pending: Vec<FrameCandidates>,
@@ -270,17 +294,17 @@ impl LaserLineDepth {
             _ => PlanesOrigin::Unknown,
         };
         let keep_env_file = planes_file.as_ref().is_some_and(|p| p.exists());
-        Self { params: LaserParams::default(), pattern, start_planes: planes.clone(), planes, pending: Vec::new(), planes_file, use_cache: true, origin, single_checked: false, overwrite_cache: false, cross_checked: false, markers: MarkerCalibration::default(), baseline_mm: 0.0, keep_env_file }
+        Self { params: LaserParams::default(), calibration: CalibrationParams::default(), validate_stored_planes: true, validation: Vec::new(), validation_attempts: 0, pattern, start_planes: planes.clone(), planes, pending: Vec::new(), planes_file, use_cache: true, origin, single_checked: false, overwrite_cache: false, cross_checked: false, markers: MarkerCalibration::default(), baseline_mm: 0.0, keep_env_file }
     }
 
     pub fn with_planes(pattern: Pattern, planes: LaserPlaneSet) -> Self {
-        Self { params: LaserParams::default(), pattern, start_planes: Some(planes.clone()), planes: Some(planes), pending: Vec::new(), planes_file: None, use_cache: false, origin: PlanesOrigin::Given, single_checked: false, overwrite_cache: false, cross_checked: false, markers: MarkerCalibration::default(), baseline_mm: 0.0, keep_env_file: false }
+        Self { params: LaserParams::default(), calibration: CalibrationParams::default(), validate_stored_planes: true, validation: Vec::new(), validation_attempts: 0, pattern, start_planes: Some(planes.clone()), planes: Some(planes), pending: Vec::new(), planes_file: None, use_cache: false, origin: PlanesOrigin::Given, single_checked: false, overwrite_cache: false, cross_checked: false, markers: MarkerCalibration::default(), baseline_mm: 0.0, keep_env_file: false }
     }
 
     /// Calibrates the planes online from the first frames and never reads or writes the
     /// per-scanner cache or [`PLANES_ENV`]: a replay of a session that calibrated online.
     pub fn without_cache(pattern: Pattern) -> Self {
-        Self { params: LaserParams::default(), pattern, planes: None, pending: Vec::new(), planes_file: None, use_cache: false, origin: PlanesOrigin::Unknown, start_planes: None, single_checked: false, overwrite_cache: false, cross_checked: false, markers: MarkerCalibration::default(), baseline_mm: 0.0, keep_env_file: false }
+        Self { params: LaserParams::default(), calibration: CalibrationParams::default(), validate_stored_planes: true, validation: Vec::new(), validation_attempts: 0, pattern, planes: None, pending: Vec::new(), planes_file: None, use_cache: false, origin: PlanesOrigin::Unknown, start_planes: None, single_checked: false, overwrite_cache: false, cross_checked: false, markers: MarkerCalibration::default(), baseline_mm: 0.0, keep_env_file: false }
     }
 
     /// Where the planes this started with came from.
@@ -330,7 +354,7 @@ impl LaserLineDepth {
         let rc = chains::link(&rp, w, h, cam_r, p.link_px, p.min_chain);
         let t2 = std::time::Instant::now();
         let geo = Rectified::from_rig(rig);
-        let cands = stereo::candidates(&lc, &rc, &geo, p.z_min, p.z_max, p.min_chain / 2, self.pattern == Pattern::Cross);
+        let (cands, rejects) = stereo::candidates_with_rejects(&lc, &rc, &geo, p.z_min, p.z_max, p.min_chain / 2, self.pattern == Pattern::Cross);
         let ms = |a: std::time::Instant, b: std::time::Instant| (b - a).as_secs_f64() * 1e3;
         log::debug!(
             "laser lines: {} + {} samples, {} + {} chains, {} candidates; extract {:.0} ms, link {:.0}, pair {:.0}",
@@ -349,9 +373,49 @@ impl LaserLineDepth {
             left_chains: lc.len(),
             right_chains: rc.len(),
             candidates: cands.len(),
+            left_chains_by_family: [lc.iter().filter(|c| c.slope > 0.0).count(), lc.iter().filter(|c| c.slope <= 0.0).count()],
+            left_chains_paired: cands.iter().map(|c| c.left).collect::<std::collections::BTreeSet<_>>().len(),
+            rejects,
             ..Default::default()
         };
         Some(FrameLines { left: lc, right: rc, candidates: cands, geometry: geo, stats })
+    }
+
+    /// Collects the candidates of the first laser frames and, with enough of them, looks for a
+    /// flat surface both cross-line families lie on (a desk under a scanner that stands still).
+    /// If there is one and the stored planes pair the lines on it wrongly, says so: they are not
+    /// the planes of this scanner, and the points of the lines they match are misplaced
+    /// (measured on a USB recording: 18 mm). Only a warning; the planes stay in use.
+    fn check_stored_planes(&mut self, cands: &[stereo::Candidate], families: &[i8]) {
+        if cands.len() >= 5 {
+            self.validation.push(FrameCandidates { candidates: cands.to_vec(), families: families.to_vec() });
+        }
+        if self.validation.len() < self.params.calibration_frames {
+            return;
+        }
+        self.validation_attempts += 1;
+        let frames = std::mem::take(&mut self.validation);
+        let tol = self.params.plane_tolerance_mm;
+        let Some(planes) = self.planes.as_ref() else { return };
+        let Some((_, a)) = reference::judge(planes, &frames, tol, self.params.min_plane_fraction) else {
+            log::debug!("laser planes: no flat surface in view to check the stored planes against (attempt {})", self.validation_attempts);
+            return;
+        };
+        self.validation_attempts = 3; // answered
+        if a.is_wrong() {
+            // Only a Cache file is ours to delete; a file named in PLANES_ENV is the user's own.
+            let hint = match &self.origin {
+                PlanesOrigin::Cache(p) => format!("; if they are wrong, deleting the plane cache file {} makes the next scan calibrate again (an online calibration from a still scene is no better: see the report)", p.display()),
+                _ => String::new(),
+            };
+            log::warn!(
+                "laser planes: the stored planes pair {} of {} line stretches on the flat surface in view differently from a plane both line families lie on; they may not be this scanner's light planes and the points of the lines they match may be misplaced (check with the laser_cross_classify example, docs/reports/2026-12-07-cross-lines-coverage.md){hint}",
+                a.contradict,
+                a.contradict + a.agree,
+            );
+        } else {
+            log::info!("laser planes: checked against a flat surface in view: {} line stretches right, {} wrong", a.agree, a.contradict);
+        }
     }
 
     /// Full processing of one frame. `None` if the frame has no IR pair or no rig; an empty cloud
@@ -430,7 +494,7 @@ impl LaserLineDepth {
                 }
                 let started = std::time::Instant::now();
                 let baseline_mm = frame.ir.as_ref().and_then(|ir| ir.rig.as_ref()).map_or(0.0, |r| r.baseline_mm);
-                let params = CalibrationParams { baseline_mm, ..CalibrationParams::default() };
+                let params = CalibrationParams { baseline_mm, ..self.calibration };
                 let set = match self.pattern {
                     Pattern::Cross => LaserPlaneSet::calibrate(&self.pending, &params),
                     Pattern::Single => LaserPlaneSet::calibrate_single(&self.pending, &params),
@@ -448,8 +512,26 @@ impl LaserLineDepth {
                     }
                 };
                 log::info!("laser planes calibrated online: {} planes from {} frames", set.planes.len(), self.pending.len());
+                // A set made from a still scene can consist of ghost planes. Judge it on the very
+                // frames it was made from; one judged wrong is used for this scan (as before) but
+                // not written to the per-scanner cache, so it does not outlive the scene.
+                let doubtful = enough
+                    && self.validate_stored_planes
+                    && self.pattern == Pattern::Cross
+                    && reference::judge(&set, &self.pending, self.params.plane_tolerance_mm, self.params.min_plane_fraction).is_some_and(|(_, a)| {
+                        if a.is_wrong() {
+                            log::warn!(
+                                "laser planes calibrated online pair {} of {} line stretches on the flat surface in view differently from a plane both line families lie on; using them for this scan but not saving them to the plane cache",
+                                a.contradict,
+                                a.contradict + a.agree
+                            );
+                        }
+                        a.is_wrong()
+                    });
                 if enough {
-                    self.save_to_cache(&set);
+                    if !doubtful {
+                        self.save_to_cache(&set);
+                    }
                     self.planes = Some(set);
                     self.pending.clear();
                 } else {
@@ -458,6 +540,9 @@ impl LaserLineDepth {
                 }
             }
             return Some(LaserFrame { cloud: PointCloud::new(), stats });
+        }
+        if self.validate_stored_planes && self.pattern == Pattern::Cross && self.validation_attempts < 3 && !matches!(self.origin, PlanesOrigin::Online) {
+            self.check_stored_planes(&cands, &families);
         }
         let planes = self.planes.as_ref().unwrap();
 
@@ -471,8 +556,13 @@ impl LaserLineDepth {
             }
         }
         let mut chosen = Vec::new();
-        for options in per_left.iter_mut() {
+        stats.plane_hits = vec![0; planes.planes.len()];
+        let paired: std::collections::BTreeSet<usize> = cands.iter().map(|c| c.left).collect();
+        for (li, options) in per_left.iter_mut().enumerate() {
             if options.is_empty() {
+                if paired.contains(&li) {
+                    stats.no_plane_chains += 1;
+                }
                 continue;
             }
             options.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.2.total_cmp(&b.2)));
@@ -480,6 +570,8 @@ impl LaserLineDepth {
                 stats.ambiguous_chains += 1;
                 continue;
             }
+            stats.plane_hits[options[0].3] += 1;
+            stats.matched_by_family[usize::from(lc[li].slope <= 0.0)] += 1;
             chosen.push(options[0]);
         }
         stats.matched_chains = chosen.len();

@@ -147,6 +147,17 @@ impl Keyframe {
         self.centroid
     }
 
+    /// Whether the frame carries the free space it observed (a rebuild then carves as live
+    /// fusion did).
+    pub fn has_view(&self) -> bool {
+        self.view.is_some()
+    }
+
+    /// Coarse-cell width active when the frame was captured, if known.
+    pub fn coarse_voxels(&self) -> Option<i32> {
+        self.coarse_voxels
+    }
+
     /// IMU orientation when the frame was stored.
     pub fn imu(&self) -> Option<Quat> {
         self.imu
@@ -340,6 +351,9 @@ impl Default for TrackerConfig {
     }
 }
 
+/// The widest coarse support cell (fusion voxels) a rebuild accepts from stored keyframes (the
+/// default is 4, adapted widths are a few); the project reader limits it the same.
+const MAX_COARSE_VOXELS: i32 = 64;
 /// Fewest registration surfels a frame needs to be aligned by ICP.
 const MIN_ALIGN_SURFELS: usize = 50;
 /// Fewest registration surfels a frame with a fixed pose (dot pattern, markers) needs to be
@@ -376,6 +390,13 @@ pub struct Tracker {
     /// too sparse to align that has no fixed pose is counted as a frame without a pose instead of
     /// leaving the state as it was.
     pose_led: bool,
+    /// Set while a frame is registered by `register_with_fusion`: the points that are fused (and
+    /// kept as the keyframe's display points) when the frame becomes a keyframe, instead of the
+    /// registered ones.
+    fusion_points: Option<Vec<(Vec3, Vec3)>>,
+    /// Median depth (mm) of `fusion_points`, for the point spacing of a model that fuses only a
+    /// cut of the frame (the registered depth image also holds the desk and the wall).
+    fusion_depth_mm: Option<f32>,
 }
 
 impl Default for Tracker {
@@ -408,13 +429,16 @@ impl Tracker {
             seed_state: SeedState::None,
             track_only: false,
             pose_led: false,
+            fusion_points: None,
+            fusion_depth_mm: None,
         }
     }
 
     /// A tracker holding saved keyframes (e.g. a pass loaded from a project), with its model
     /// rebuilt from the kept ones. Capture can continue from the last kept keyframe.
     pub fn from_keyframes(mut config: TrackerConfig, keyframes: Vec<Keyframe>) -> Self {
-        if let Some(c) = keyframes.iter().filter_map(|k| k.coarse_voxels).max() {
+        // A keyframe from a damaged file may carry any width: keep it within a sane range.
+        if let Some(c) = keyframes.iter().filter_map(|k| k.coarse_voxels).map(|c| c.clamp(1, MAX_COARSE_VOXELS)).max() {
             config.noise.surface.coarse_voxels = config.noise.surface.coarse_voxels.max(c);
         }
         let mut t = Self::with_config(config);
@@ -653,6 +677,27 @@ impl Tracker {
         status
     }
 
+    /// Like [`register_with`](Self::register_with), but what is fused is not what is aligned:
+    /// `frame` (and `depth`, for the visibility check) find the pose and become the keyframe's
+    /// registration sample, while `fuse` (the same frame's points, cut to what the model is
+    /// about) is what the fused surface and the keyframe's display points receive. The live AI
+    /// mask uses it to track on the whole scene (a scanner moving in a static scene is pinned by
+    /// the desk and wall as well as the object) and fuse only the object. An empty `fuse` fuses
+    /// nothing from the frame but still tracks and keeps the keyframe.
+    pub fn register_with_fusion(&mut self, frame: &PointCloud, depth: Option<&DepthMap>, hint: Option<PoseHint>, fuse: &PointCloud) -> TrackingStatus {
+        let points: Vec<(Vec3, Vec3)> =
+            fuse.points.iter().map(|p| (Vec3::from(p.position), Vec3::from(p.normal))).filter(|(_, n)| n.length_squared() > 0.5).collect();
+        // Sensor frame: +Y is the depth along the optical axis.
+        let mut depths: Vec<f32> = points.iter().map(|(p, _)| p.y).filter(|&d| d > 0.0).collect();
+        let mid = depths.len() / 2;
+        self.fusion_depth_mm = (!depths.is_empty()).then(|| *depths.select_nth_unstable_by(mid, f32::total_cmp).1);
+        self.fusion_points = Some(points);
+        let status = self.register_with(frame, depth, hint);
+        self.fusion_points = None;
+        self.fusion_depth_mm = None;
+        status
+    }
+
     /// Like [`register_with`](Self::register_with), but only follows the pose: the frame is aligned
     /// against the model that exists, and nothing from it is fused, stored as a keyframe or used
     /// to start a model. For frames whose geometry may not be added (the live AI mask is not
@@ -867,6 +912,8 @@ impl Tracker {
             if !sample.is_empty() {
                 let mid = sample.len() / 2;
                 let median = *sample.select_nth_unstable(mid).1 as f32 * d.scale_mm;
+                // Fusing a cut: the spacing is that of the object, not of the whole frame.
+                let median = self.fusion_depth_mm.unwrap_or(median);
                 let mut fused = self.fused.lock();
                 fused.set_point_spacing(median / k.fx.max(1e-3));
                 self.config.noise.surface.coarse_voxels = fused.filter().coarse_voxels;
@@ -1096,6 +1143,7 @@ impl Tracker {
         depth: Option<&DepthMap>,
     ) -> u64 {
         let pose = self.current_pose;
+        let dense = self.fusion_points.as_deref().unwrap_or(dense);
         let view = if self.config.noise.carve { depth.and_then(|d| FreeSpaceView::from_depth(d, self.config.noise.carve_block_px)) } else { None };
         let thinned = VoxelMap::from_points(self.config.fusion_voxel_mm, dense.iter().copied());
         // Quantise normals before both live fusion and storage so a rebuilt model gets the exact
@@ -1109,7 +1157,13 @@ impl Tracker {
         // to the fusion pitch) so it is known immediately.
         let new_coarse = self.registration_model_add(&pose, &reg_points, view.as_ref());
         let ratio = self.config.registration_voxel_mm / self.config.fusion_voxel_mm.max(1e-3);
-        let new_points = (new_coarse as f32 * ratio * ratio) as usize;
+        // With a cut fused apart from the registered frame, the share of the registration sample
+        // that is new says how much of the cut is.
+        let new_points = if self.fusion_points.is_some() {
+            (points.len() as f32 * new_coarse as f32 / reg_points.len().max(1) as f32).round().min(points.len() as f32) as usize
+        } else {
+            (new_coarse as f32 * ratio * ratio) as usize
+        };
         self.fused.submit(self.fuse_job(&pose, &points, view.clone()));
         let id = self.next_keyframe_id;
         self.next_keyframe_id += 1;
@@ -1484,6 +1538,52 @@ mod tests {
         DepthMap::new(64, 48, 0.01, data).with_intrinsics(k)
     }
 
+    /// A wall at 600 mm with a 80 x 60 mm block face at 200 mm in front of it (what the
+    /// scanner sees); `only_block` leaves the wall out (the same depth image cut to the block).
+    fn block_on_wall(only_block: bool) -> DepthMap {
+        let k = PinholeIntrinsics { fx: 120.0, fy: 120.0, cx: 64.0, cy: 48.0 };
+        let (w, h) = (128usize, 96usize);
+        let mut data = vec![0u16; w * h];
+        for v in 0..h {
+            for u in 0..w {
+                let (x, z) = ((u as f32 - k.cx) * 200.0 / k.fx, -(v as f32 - k.cy) * 200.0 / k.fy);
+                let on_block = x.abs() < 40.0 && z.abs() < 30.0;
+                data[v * w + u] = if on_block { 20000 } else if only_block { 0 } else { 60000 };
+            }
+        }
+        DepthMap::new(w as u32, h as u32, 0.01, data).with_intrinsics(k)
+    }
+
+    #[test]
+    fn a_fused_cut_sets_the_point_spacing_from_the_cut_not_from_the_whole_frame() {
+        let (whole, block) = (block_on_wall(false), block_on_wall(true));
+        let cloud = |d: &DepthMap| d.to_point_cloud_with(&BackProjection::filtered(100.0, 700.0));
+        let mut split = Tracker::new();
+        let status = split.register_with_fusion(&cloud(&whole), Some(&whole), None, &cloud(&block));
+        assert_eq!(status.state, TrackingState::Tracking, "{status:?}");
+        let mut object_only = Tracker::new();
+        object_only.register_with(&cloud(&block), Some(&block), None);
+        let mut plain = Tracker::new();
+        plain.register_with(&cloud(&whole), Some(&whole), None);
+        let coarse = |t: &Tracker| t.keyframes()[0].to_data().coarse_voxels;
+        assert_eq!(coarse(&split), coarse(&object_only), "the spacing follows the object at 200 mm");
+        assert_ne!(coarse(&split), coarse(&plain), "the wall at 600 mm would give a coarser spacing");
+        // The spacing is not kept as a leftover: the next plain frame is not affected.
+        assert!(split.fusion_depth_mm.is_none());
+    }
+
+    #[test]
+    fn the_new_point_count_of_a_fused_cut_is_the_share_of_the_cut_that_is_new() {
+        let (whole, block) = (block_on_wall(false), block_on_wall(true));
+        let cloud = |d: &DepthMap| d.to_point_cloud_with(&BackProjection::filtered(100.0, 700.0));
+        let mut tracker = Tracker::new();
+        tracker.register_with_fusion(&cloud(&whole), Some(&whole), None, &cloud(&block));
+        let first = &tracker.keyframes()[0];
+        // The first frame is all new, so every fused point of the cut counts.
+        assert_eq!(first.new_points, first.points.len());
+        assert!(first.new_points > 0);
+    }
+
     #[test]
     fn frame_contradicting_visible_model_is_rejected() {
         let mut tracker = Tracker::new();
@@ -1798,6 +1898,27 @@ mod tests {
         assert_eq!(Tracker::new().config.noise, NoiseConfig::default());
     }
 
+    /// A keyframe of a damaged file may claim any coarse-cell width; the rebuild keeps it sane
+    /// (a billion voxels per cell would make every surfel "supported" by the whole model).
+    #[test]
+    fn from_keyframes_limits_a_stored_coarse_width() {
+        let s = scene();
+        let mut tracker = Tracker::new();
+        for k in 0..3 {
+            tracker.register_frame(&observe(&s, &pose_at(k * 2), k as u32 + 1));
+        }
+        tracker.flush();
+        let widen = |c: Option<i32>| {
+            let kfs: Vec<Keyframe> = tracker.keyframes().iter().map(|k| Keyframe::from_data(KeyframeData { coarse_voxels: c, ..k.to_data() })).collect();
+            Tracker::from_keyframes(TrackerConfig::default(), kfs).config.noise.surface.coarse_voxels
+        };
+        assert_eq!(widen(Some(1_000_000_000)), MAX_COARSE_VOXELS);
+        assert_eq!(widen(Some(i32::MAX)), MAX_COARSE_VOXELS);
+        assert_eq!(widen(Some(6)), 6.max(TrackerConfig::default().noise.surface.coarse_voxels));
+        assert_eq!(widen(Some(-5)), TrackerConfig::default().noise.surface.coarse_voxels);
+        assert_eq!(widen(None), TrackerConfig::default().noise.surface.coarse_voxels);
+    }
+
     #[test]
     fn from_keyframes_matches_live_fused_points_and_registration_model_exactly() {
         // 1. Depth capture with carving (fixed poses avoid flat-plane kiddo ties): live and
@@ -1855,5 +1976,51 @@ mod tests {
         let p_resumed = resumed.register_frame(&next).current_pose;
         assert!((p_live.translation - p_resumed.translation).length() < 1e-3, "{p_live:?} vs {p_resumed:?}");
         assert!(p_live.rotation.angle_between(p_resumed.rotation) < 1e-4);
+    }
+
+    /// Tracking on the whole frame while fusing only part of it: the poses are those of plain
+    /// registration, the fused model holds the chosen part only, and a model rebuilt from the
+    /// keyframes is the same (the registration sample keeps the whole frame).
+    #[test]
+    fn register_with_fusion_tracks_on_the_whole_frame_and_fuses_the_chosen_part() {
+        let s = scene();
+        let object: Vec<(Vec3, Vec3)> = s.iter().copied().filter(|(p, _)| p.x > 10.0).collect();
+        assert!(object.len() > 2000 && object.len() < s.len() / 2);
+        let (mut plain, mut split) = (Tracker::new(), Tracker::new());
+        for k in 0..8 {
+            let pose = pose_at(k * 2);
+            let full = observe(&s, &pose, k as u32 + 1);
+            let part = observe(&object, &pose, k as u32 + 1);
+            let a = plain.register_frame(&full);
+            let b = split.register_with_fusion(&full, None, None, &part);
+            assert_eq!(a.state, b.state, "frame {k}");
+            assert!((a.current_pose.translation - b.current_pose.translation).length() < 1e-4, "frame {k}: {a:?} vs {b:?}");
+            assert_eq!(a.keyframe.is_some(), b.keyframe.is_some(), "the keyframes are the same");
+        }
+        plain.flush();
+        split.flush();
+        let (all, only) = (plain.fused_points(), split.fused_points());
+        assert!(!only.is_empty() && only.len() < all.len() * 2 / 3, "{} of {}", only.len(), all.len());
+        // Fused points are on the object's side of the scene (the sensor saw the frame from
+        // poses moving along x, so allow the voxel size around the cut).
+        assert!(only.iter().all(|p| p.position[0] > 10.0 - 3.0 - 16.0), "a point of the other part was fused");
+        let far = only.iter().filter(|p| p.position[0] < 10.0 - 3.0).count();
+        assert!(far * 20 < only.len(), "{far} of {} fused points lie on the rest of the scene", only.len());
+        // The registration model still holds the whole frame: tracking can lock on the rest.
+        assert!(split.registration_model.len() > plain.registration_model.len() * 9 / 10);
+
+        // An empty part fuses nothing from the frame but tracks it.
+        let before = split.fused_points().len();
+        let pose = pose_at(40);
+        let status = split.register_with_fusion(&observe(&s, &pose, 99), None, None, &PointCloud::new());
+        assert_ne!(status.state, TrackingState::Lost);
+        split.flush();
+        assert_eq!(split.fused_points().len(), before);
+
+        // Rebuilt from the keyframes it is the same model.
+        let data: Vec<KeyframeData> = split.keyframes().iter().map(Keyframe::to_data).collect();
+        let rebuilt = Tracker::from_keyframes(TrackerConfig::default(), data.into_iter().map(Keyframe::from_data).collect());
+        assert_eq!(rebuilt.fused_points().len(), split.fused_points().len());
+        assert_eq!(rebuilt.registration_model.len(), split.registration_model.len());
     }
 }

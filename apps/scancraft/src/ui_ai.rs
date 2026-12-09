@@ -82,6 +82,9 @@ pub fn ai_pack_modal(app: &mut ScanCraftApp, ctx: &egui::Context) {
                     });
                     kit::row(ui, "Backend", |ui| kit::value_text(ui, &status.provider_summary, !status.ready));
                     kit::row(ui, "Live tracking", |ui| kit::value_text(ui, &status.live_variant_summary, !status.live_models_ready));
+                    if let Some(why) = &status.live_models_error {
+                        kit::status_line(ui, &format!("Fast 512 px models missing: {why}"), t.warning);
+                    }
                     if status.ready {
                         kit::row(ui, "Live model", |ui| {
                             let selected_label = match status.live_variant_override {
@@ -551,13 +554,14 @@ pub fn scan_live_ai_controls(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
         }
         let mut erode = app.settings.live_ai_erode;
         if ui
-            .checkbox(&mut erode, "Trim mask edge when lagging")
-            .on_hover_text("Shrinks stale masks by a few pixels to keep background points out during fast motion")
+            .checkbox(&mut erode, "Trim mask edge")
+            .on_hover_text("Shrinks the mask edge to keep background points out: 2 px when the mask is fresh, up to a few more when it lags behind the camera. Costs a thin rim of the object (about 5 % of the points); turn off to keep every edge point")
             .changed()
         {
             app.settings.live_ai_erode = erode;
             app.sync_live_ai_setting();
         }
+        scene_choice_rows(app, ui, &hud);
         if hud.held_frames > 0 {
             kit::row(ui, "Held back", |ui| kit::value_text(ui, &format!("{} frames not captured", thousands(hud.held_frames as usize)), true));
         }
@@ -572,4 +576,41 @@ pub fn scan_live_ai_controls(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
         kit::note(ui, "In the colour view: click = object · Shift or right click = background · drag = box round the object.");
         ui.add_space(t.space_2);
     });
+}
+
+/// "Scene": what the tracker registers while the mask is on (`scene_basis.rs`), and what it is
+/// registering now.
+fn scene_choice_rows(app: &mut ScanCraftApp, ui: &mut egui::Ui, hud: &crate::live_ai::LiveHud) {
+    use crate::live_ai::SceneChoice;
+    let current = app.live_ai.scene_choice();
+    let mut chosen = current;
+    kit::row(ui, "Scene", |ui| {
+        egui::ComboBox::from_id_salt("live_ai_scene")
+            .selected_text(current.label())
+            .show_ui(ui, |ui| {
+                for c in SceneChoice::ALL {
+                    ui.selectable_value(&mut chosen, c, c.label()).on_hover_text(scene_choice_tip(c));
+                }
+            })
+            .response
+            .on_hover_text(scene_choice_tip(current));
+    });
+    if chosen != current {
+        app.live_ai.set_scene_choice(chosen);
+    }
+    if let Some(basis) = hud.basis {
+        kit::row(ui, "Tracking on", |ui| {
+            let auto = if hud.basis_auto { " (automatic)" } else { "" };
+            kit::value_text(ui, &format!("{}{auto}", crate::live_ai::basis_label(basis)), false);
+        });
+    }
+}
+
+fn scene_choice_tip(choice: crate::live_ai::SceneChoice) -> &'static str {
+    use crate::live_ai::SceneChoice;
+    match choice {
+        SceneChoice::ScannerMoves => "The scanner moves around a still object: the whole scene (desk, wall) keeps the position steady, and only the locked object is captured. Not available with a turntable scan mode (that follows the object). A pass whose model was made on the object (it began there, or the object was turned and followed) stays on it: its model has no background to hold on to, and the Tracking on line says so.",
+        SceneChoice::ObjectMoves => "The object moves in front of a still background (a turntable): the scanner follows the object only, so the still background cannot hold it in place.",
+        SceneChoice::Automatic => "Starts as the scan settings say (a turntable mode: the object moves) and switches when the object and the rest of the picture move differently (this takes about ten frames). If you turn the object by hand, choose Object moves from the start.",
+    }
 }

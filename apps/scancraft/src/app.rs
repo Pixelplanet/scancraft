@@ -169,7 +169,7 @@ pub struct Settings {
     pub add_project_path: String,
     /// Optional live SAM 2.1 segmentation of RGB frames while capturing.
     pub live_ai_segment: bool,
-    /// Erode stale live AI masks slightly with age when lagging behind the camera.
+    /// Erode live AI masks at the edge: 2 px when fresh, more with age when lagging behind the camera.
     pub live_ai_erode: bool,
 }
 
@@ -910,6 +910,27 @@ impl Drop for TestWorkRoot {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+/// Marks the connect message that says the laser modes are off over this USB link.
+const LASER_OFF_OVER_USB: &str = "Cross Lines and Single Line are not available";
+
+/// "Connected to POP 4 (USB)", with the reason when the link leaves out the laser modes the
+/// scanner has over Wi-Fi (USB without its HID command route): the user sees why they are
+/// greyed out, not only the log.
+fn connect_message(info: &scancraft_driver::DeviceInfo, capabilities: &scancraft_driver::ScannerCapabilities) -> String {
+    use scancraft_driver::{Availability, LightSource};
+    let mut message = format!("Connected to {} ({})", info.model, info.active_transport.description());
+    if matches!(info.active_transport, scancraft_driver::DeviceTransport::Usb { .. }) {
+        let off = |light| match capabilities.modes.light(light) {
+            Availability::NotImplemented(why) => Some(why),
+            _ => None,
+        };
+        if let (Some(why), Some(_)) = (off(LightSource::CrossLines), off(LightSource::SingleLine)) {
+            message = format!("{message} · {LASER_OFF_OVER_USB} over this USB link: {why}");
+        }
+    }
+    message
 }
 
 impl ScanCraftApp {
@@ -1925,7 +1946,8 @@ impl ScanCraftApp {
                 }
                 DeviceEvent::Connected { device, info, capabilities, driver_id } => {
                     self.connecting = false;
-                    let message = format!("Connected to {} ({})", info.model, info.active_transport.description());
+                    let message = connect_message(&info, &capabilities);
+                    let tone = if message.contains(LASER_OFF_OVER_USB) { Tone::Warning } else { Tone::Success };
                     let conn = Connection { device, info, capabilities, driver_id };
                     self.scanner_wifi = Default::default();
                     self.settings.min_mm = conn.info.recommended_distance_range_mm.0.min(self.settings.min_mm);
@@ -1939,7 +1961,7 @@ impl ScanCraftApp {
                     self.scan_config.color_texture = has_rgb;
                     self.apply_preset();
                     self.selection = Some(Node::Device);
-                    self.say(Tone::Success, message);
+                    self.say(tone, message);
                     if self.stage == Stage::Connect {
                         self.stage = Stage::Scan;
                     }
@@ -1973,6 +1995,7 @@ impl ScanCraftApp {
                     let config = self.worker_config();
                     let continued = self.continue_pass.take().and_then(|id| self.passes.iter_mut().find(|p| p.id == id));
                     let mut dropped_choice: Option<String> = None;
+                    let mut model_basis = None;
                     let (id, tracker, verb) = match continued {
                         Some(pass) => {
                             pass.layer.visible = true;
@@ -1987,6 +2010,8 @@ impl ScanCraftApp {
                                 dropped_choice = Some(pass.name.clone());
                             }
                             self.capture_markers = pass.markers.iter().map(|m| project::PassMarker { matched: false, ..*m }).collect();
+                            // The live mask keeps to what the pass's model was made on.
+                            model_basis = pass.meta.model_basis();
                             (pass.id, pass.tracker.clone(), "Continuing")
                         }
                         None => {
@@ -2054,7 +2079,7 @@ impl ScanCraftApp {
                     let (tx, urx) = mpsc::channel(4);
                     self.updates = Some(urx);
                     self.fps.clear();
-                    let worker = worker::scan_worker(rx, tx, config, scan_config, tracker, self.paused_flag.clone(), Arc::clone(&self.live_ai), session.clone());
+                    let worker = worker::scan_worker_in(rx, tx, config, scan_config, tracker, self.paused_flag.clone(), Arc::clone(&self.live_ai), session.clone(), model_basis);
                     // The worker may still log the frame it had queued after the stop wrote the
                     // pass's capture files: write them once more when it ends, and let a save
                     // wait for it (`worker::ScanWorkers`). The event tells the app when a stream
@@ -2221,6 +2246,15 @@ impl ScanCraftApp {
             }
             if let Some(seed) = u.seed {
                 self.seed_progress(seed);
+            }
+            if let Some(basis) = u.track_basis {
+                if let Some(pass) = self.active_pass.and_then(|id| self.passes.iter_mut().find(|p| p.id == id)) {
+                    if pass.meta.track_basis != Some(basis) {
+                        pass.meta.track_basis = Some(basis);
+                        // Saved with the pass: a project change.
+                        let _ = self.generation();
+                    }
+                }
             }
             // Whatever the tracker fused belongs in the pass, even if it arrives just after a
             // pause; the worker stops registering while paused.
@@ -3379,26 +3413,36 @@ impl ScanCraftApp {
     // ------------------------------------------------------------------ AI segment & AI Pack
 
     pub fn refresh_ai_status(&mut self) {
-        self.ai_status = crate::ai_pack::inspect_pack(Some(&self.ai_engine));
+        let fresh = crate::ai_pack::inspect_pack(Some(&self.ai_engine));
+        self.ai_status = crate::ai_pack::carry_live_models_error(&self.ai_status, fresh);
     }
 
     pub fn download_ai_pack(&mut self) {
         if self.busy.is_some() {
             return;
         }
-        self.ai_engine.unload();
-        self.spawn_job(crate::ai_pack::DOWNLOAD_JOB_LABEL, || match crate::ai_pack::download_pack() {
-            Ok(status) => JobResult::AiPackUpdated {
-                ok: status.ready,
-                message: if status.ready {
-                    format!("AI models verified and ready ({:.0} MB)", status.total_mb())
-                } else {
-                    "Downloaded files did not complete the AI model checks".to_string()
-                },
-                status,
-            },
-            Err(e) => JobResult::Failed(e),
+        self.drop_live_lock_for_engine_change();
+        let engine = Arc::clone(&self.ai_engine);
+        self.spawn_job(crate::ai_pack::DOWNLOAD_JOB_LABEL, move || {
+            // Off the UI thread: unloading waits for a model load or a running frame.
+            engine.unload();
+            match crate::ai_pack::download_pack() {
+                Ok(status) => {
+                    let (ok, message) = download_result_message(&status);
+                    JobResult::AiPackUpdated { ok, message, status }
+                }
+                Err(e) => JobResult::Failed(e),
+            }
         });
+    }
+
+    /// The loaded segmenters are about to be dropped or replaced: the object the live mask had
+    /// locked lives in the old one's SAM memory, so it needs a new click (the next stream would
+    /// otherwise propagate on an empty memory or on another tool's).
+    fn drop_live_lock_for_engine_change(&mut self) {
+        if self.live_ai.is_enabled() {
+            self.live_ai.reset();
+        }
     }
 
     /// The installer's "Download the AI models (about 380 MB) on first start" task: its checkbox
@@ -3452,18 +3496,22 @@ impl ScanCraftApp {
         if self.busy.is_some() {
             return;
         }
-        self.ai_engine.unload();
-        self.spawn_job("Installing AI models", move || match crate::ai_pack::install_from_folder(&folder) {
-            Ok(status) => JobResult::AiPackUpdated {
-                ok: status.ready,
-                message: if status.ready {
-                    format!("AI models installed & verified ({:.0} MB)", status.total_mb())
-                } else {
-                    "Copied matching files; still waiting for the remaining AI model files".to_string()
+        self.drop_live_lock_for_engine_change();
+        let engine = Arc::clone(&self.ai_engine);
+        self.spawn_job("Installing AI models", move || {
+            engine.unload();
+            match crate::ai_pack::install_from_folder(&folder) {
+                Ok(status) => JobResult::AiPackUpdated {
+                    ok: status.ready,
+                    message: if status.ready {
+                        format!("AI models installed & verified ({:.0} MB)", status.total_mb())
+                    } else {
+                        "Copied matching files; still waiting for the remaining AI model files".to_string()
+                    },
+                    status,
                 },
-                status,
-            },
-            Err(e) => JobResult::Failed(e),
+                Err(e) => JobResult::Failed(e),
+            }
         });
     }
 
@@ -3486,18 +3534,24 @@ impl ScanCraftApp {
         if self.busy.is_some() {
             return;
         }
-        self.ai_engine.unload();
-        self.spawn_job("Downloading 512 px Live AI models", || match crate::ai_pack::download_live_512_pack() {
-            Ok(status) => JobResult::AiPackUpdated {
-                ok: status.live_models_ready,
-                message: if status.live_models_ready {
-                    format!("Fast 512 px live AI models verified ({:.0} MB total)", status.total_mb())
-                } else {
-                    "Downloaded archive did not install a verified 512 px live model".to_string()
+        self.drop_live_lock_for_engine_change();
+        let engine = Arc::clone(&self.ai_engine);
+        self.spawn_job("Downloading 512 px Live AI models", move || {
+            engine.unload();
+            match crate::ai_pack::download_live_512_pack() {
+                Ok(status) => JobResult::AiPackUpdated {
+                    ok: status.live_models_ready && status.live_models_error.is_none(),
+                    message: if let Some(why) = &status.live_models_error {
+                        format!("Some 512 px live AI models are missing: {why}")
+                    } else if status.live_models_ready {
+                        format!("Fast 512 px live AI models verified ({:.0} MB total)", status.total_mb())
+                    } else {
+                        "Downloaded archive did not install a verified 512 px live model".to_string()
+                    },
+                    status,
                 },
-                status,
-            },
-            Err(e) => JobResult::Failed(e),
+                Err(e) => JobResult::Failed(e),
+            }
         });
     }
 
@@ -3505,30 +3559,53 @@ impl ScanCraftApp {
         if self.busy.is_some() {
             return;
         }
-        self.ai_engine.unload();
-        self.spawn_job("Downloading 512 px mem4 AI models", || match crate::ai_pack::download_mem4_live_pack() {
-            Ok(status) => JobResult::AiPackUpdated {
-                ok: status.mem4_models_ready,
-                message: if status.mem4_models_ready {
-                    format!("Optional 512 px mem4 AI models verified ({:.0} MB total)", status.total_mb())
-                } else {
-                    "Downloaded archive did not install the verified 512 px mem4 models".to_string()
+        self.drop_live_lock_for_engine_change();
+        let engine = Arc::clone(&self.ai_engine);
+        self.spawn_job("Downloading 512 px mem4 AI models", move || {
+            engine.unload();
+            match crate::ai_pack::download_mem4_live_pack() {
+                Ok(status) => JobResult::AiPackUpdated {
+                    ok: status.mem4_models_ready && status.live_models_error.is_none(),
+                    message: if let Some(why) = &status.live_models_error {
+                        format!("Some 512 px mem4 AI models are missing: {why}")
+                    } else if status.mem4_models_ready {
+                        format!("Optional 512 px mem4 AI models verified ({:.0} MB total)", status.total_mb())
+                    } else {
+                        "Downloaded archive did not install the verified 512 px mem4 models".to_string()
+                    },
+                    status,
                 },
-                status,
-            },
-            Err(e) => JobResult::Failed(e),
+                Err(e) => JobResult::Failed(e),
+            }
         });
+    }
+
+    /// Why the live model cannot change right now: the live mask follows its object inside the
+    /// loaded segmenter, so swapping it under a running Live Preview or capture would cut the mask.
+    fn live_model_change_blocked(&self) -> Option<&'static str> {
+        self.live_stream_running()
+            .then_some("Stop the live preview or scan before changing the live AI model")
     }
 
     pub fn set_live_ai_variant(&mut self, variant: Option<scancraft_segment::ModelVariant>) {
         if self.busy.is_some() {
             return;
         }
+        if let Some(why) = self.live_model_change_blocked() {
+            self.say(Tone::Warning, why);
+            return;
+        }
         match self.ai_engine.set_live_variant_override(variant) {
             Ok(()) => {
+                let had_lock = self.live_ai.is_enabled();
+                self.drop_live_lock_for_engine_change();
+                // The loaded engine is out of date now: load the chosen variant in the background
+                // instead of stalling the next stream's first frame.
+                self.ai_engine.warm_up_live();
                 self.refresh_ai_status();
                 let name = variant.map_or("Auto (fastest)".to_string(), |v| v.display_name().to_string());
-                self.say(Tone::Normal, format!("Live AI model set to {name}"));
+                let hint = if had_lock { " · click the object again to lock it" } else { "" };
+                self.say(Tone::Normal, format!("Live AI model set to {name}{hint}"));
             }
             Err(e) => self.say(Tone::Error, format!("Could not save live AI model choice: {e}")),
         }
@@ -3538,6 +3615,11 @@ impl ScanCraftApp {
         if self.busy.is_some() {
             return;
         }
+        if let Some(why) = self.live_model_change_blocked() {
+            self.say(Tone::Warning, why);
+            return;
+        }
+        self.drop_live_lock_for_engine_change();
         let engine = Arc::clone(&self.ai_engine);
         self.spawn_job("Benchmarking live AI models", move || match engine.rebenchmark_live() {
             Ok(status) => JobResult::AiPackUpdated {
@@ -4289,10 +4371,9 @@ impl ScanCraftApp {
                             let visible = p.layer.visible;
                             p.layer = CloudLayer::new(PointCloud::from_points(points), g);
                             p.layer.visible = visible;
-                            let kf_key = p.tracker.try_lock().ok().filter(|t| !t.keyframes().is_empty()).map(|t| {
-                                isolation::keyframe_identity(t.keyframes().iter().map(|k| (k.id, k.discarded, k.pose)), p.meta.table_cut.as_ref())
-                            });
-                            p.mask = isolation::cache_with_keys(None, p.meta.table_cut, p.meta.object_set, kf_key, None);
+                            let pitch = p.meta.scan_config.accuracy.point_pitch_mm();
+                            let kf_key = p.tracker.try_lock().ok().filter(|t| !t.keyframes().is_empty()).map(|t| isolation::tracker_identity(&t, p.meta.table_cut.as_ref(), pitch));
+                            p.mask = isolation::cache_with_keys(None, p.meta.table_cut, p.meta.object_set, kf_key, None, pitch);
                         }
                         p.keyframes = keyframes;
                     }
@@ -4631,10 +4712,9 @@ impl ScanCraftApp {
             let points = project::place(tracker.fused_points(), &pass.meta.transform);
             pass.keyframes = tracker.keyframes().iter().map(KeyframeInfo::of).collect();
             if !pass.is_fixed() && pass.edit.is_none() {
-                let kf_key = (!tracker.keyframes().is_empty()).then(|| {
-                    isolation::keyframe_identity(tracker.keyframes().iter().map(|k| (k.id, k.discarded, k.pose)), pass.meta.table_cut.as_ref())
-                });
-                isolation::set_pass_keys(&pass.mask, kf_key, None);
+                let pitch = pass.meta.scan_config.accuracy.point_pitch_mm();
+                let kf_key = (!tracker.keyframes().is_empty()).then(|| isolation::tracker_identity(&tracker, pass.meta.table_cut.as_ref(), pitch));
+                isolation::set_pass_keys(&pass.mask, kf_key, None, pitch);
             }
             drop(tracker);
             let visible = pass.layer.visible;
@@ -4735,6 +4815,22 @@ impl ScanCraftApp {
     }
 }
 
+/// The status line after a full AI download: ready or not, and which live models are missing.
+fn download_result_message(status: &crate::ai_pack::AiPackStatus) -> (bool, String) {
+    if !status.ready {
+        return (false, "Downloaded files did not complete the AI model checks".to_string());
+    }
+    match &status.live_models_error {
+        Some(why) => (
+            true,
+            format!(
+                "AI models ready, but the fast 512 px live models are missing ({why}). Live masking uses the slower 1024 px model; install the 512 px live models again later from the AI dialog."
+            ),
+        ),
+        None => (true, format!("AI models verified and ready ({:.0} MB)", status.total_mb())),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4742,6 +4838,7 @@ mod tests {
     use crate::project::PassMarker;
     use glam::{Vec2, Vec3};
     use scancraft_align::{Alignment, Quality, Verdict};
+    use scancraft_io::capture::ColorPairing;
     use scancraft_core::{Mesh, Point3D, Transform};
 
     fn app() -> ScanCraftApp {
@@ -7997,7 +8094,7 @@ mod tests {
         let object = row_value(&texts, "Object").expect("the object row");
         assert!(object.contains(" of ") && object.ends_with(" points"), "the computed choice: {object} ({texts:?})");
         // A stale mask saved for another keyframe set or surface must not show on the Object row.
-        crate::isolation::set_pass_keys(&app.passes[0].mask, Some(0xDEAD_BEEF_CAFE_BABE), Some(0xDEAD_BEEF_CAFE_BABE));
+        crate::isolation::set_pass_keys(&app.passes[0].mask, Some(0xDEAD_BEEF_CAFE_BABE), Some(0xDEAD_BEEF_CAFE_BABE), 0.5);
         let stale_texts = selection_texts(&mut app);
         assert_eq!(row_value(&stale_texts, "Object").as_deref(), Some("Not worked out yet"), "stale cached labels are ignored: {stale_texts:?}");
         release(&mut app);
@@ -10528,6 +10625,30 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Another Windows user's ScanCraft on this PC cannot be looked at (access denied, start time
+    /// unreadable): its lock is neither stale nor a question with a Take Over.
+    #[test]
+    fn a_process_of_another_user_on_this_pc_keeps_its_lock_without_a_question() {
+        use scancraft_io::lock::{holder, LockFile};
+        let dir = temp_dir("locked-other-user");
+        let folder = dir.join("Bracket");
+        let mut app = app();
+        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+        app.save_project(folder.clone());
+        finish_job(&mut app);
+        release(&mut app);
+        // The System process (Windows) / init (Unix): running, owned by someone else.
+        let other_users_pid = if cfg!(windows) { 4 } else { 1 };
+        foreign_lock(&folder, serde_json::json!({"app": "ScanCraft 0.3.0", "pid": other_users_pid, "host": scancraft_io::fsutil::host_name(), "process_started_ms": 5000u64, "since": 0, "token": "other-user"}));
+        let mut other = self::app();
+        other.open_project(folder.clone());
+        assert!(other.lock_prompt.is_none(), "no Take Over question for a process on this PC");
+        assert!(other.busy.is_none() && other.passes.is_empty());
+        assert!(other.status.contains("in use by") && other.status.contains("cannot be looked at"), "{}", other.status);
+        assert_eq!(holder(&LockFile::path_for(&folder)).unwrap().token, "other-user", "the lock stays");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_bundle_open_on_another_pc_opens_read_only_or_taken_over() {
         use scancraft_io::lock::{holder, LockFile};
@@ -11609,13 +11730,24 @@ mod tests {
 
     #[test]
     fn an_ai_masked_simulator_pass_records_live_masks_and_replays_identically() {
-        let dir = temp_dir("ai-mask-replay");
+        ai_masked_pass_replays_identically("ai-mask-replay", scancraft_driver::mock::MockMotion { period_ms: 40, ..Default::default() });
+    }
+
+    #[test]
+    fn an_ai_masked_pass_whose_colour_came_late_replays_identically() {
+        // Every 4th frame has no colour live (it arrives late): such a frame cannot be masked and
+        // is held; the others replay with the colour frame they had.
+        ai_masked_pass_replays_identically("ai-mask-late-colour", scancraft_driver::mock::MockMotion { period_ms: 40, late_color_every: Some(4), ..Default::default() });
+    }
+
+    fn ai_masked_pass_replays_identically(name: &str, motion: scancraft_driver::mock::MockMotion) {
+        let dir = temp_dir(name);
         let folder = dir.join("AiMaskedProj");
         let mut app = app();
         app.prefs.work_root = Some(dir.join("work"));
         app.record_simulator = true;
         app.min_free_to_record = (200 << 20, 100 << 20);
-        simulator(&mut app, scancraft_driver::mock::MockMotion { period_ms: 40, ..Default::default() });
+        simulator(&mut app, motion);
         let fake = crate::live_ai::fake::FakeBackend::new([0.3, 0.3, 0.7, 0.7]);
         app.live_ai = Arc::new(crate::worker::LiveAiState::with_backend(fake));
         app.live_ai.set_lockstep(true);
@@ -11647,6 +11779,143 @@ mod tests {
         let c = r.comparison.expect("comparison available");
         assert_eq!((r.rows.len(), r.missing), (live_rows, 0));
         assert!(c.max_translation_mm < 0.05 && c.max_rotation_deg < 0.01 && c.state_differs == 0, "{c:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn continuing_a_pass_tracked_on_the_object_keeps_it_on_the_object_also_after_reopening() {
+        use crate::live_ai::SceneChoice;
+        use scancraft_io::live_mask::{GateDecision, LiveMaskEvent, TrackBasis};
+        let dir = temp_dir("continue-basis");
+        let folder = dir.join("ObjectPass");
+        let live_ai_app = |dir: &std::path::Path| {
+            let mut app = recording_app(dir);
+            app.live_ai = Arc::new(crate::worker::LiveAiState::with_backend(crate::live_ai::fake::FakeBackend::new([0.3, 0.3, 0.7, 0.7])));
+            app.live_ai.set_lockstep(true);
+            app.settings.live_ai_segment = true;
+            app.sync_live_ai_setting();
+            app.scan_config.color_texture = true;
+            app.scan_config.turntable_mode = scancraft_driver::types::TurntableMode::HandheldFreeform;
+            app
+        };
+        // A continued session starts without a lock: click on the object, then collect masked frames.
+        let continue_with_click = |app: &mut ScanCraftApp, id: u32, frames: usize| {
+            let before = logged(app, id);
+            app.continue_scan(id);
+            pump(app, Duration::from_secs(60), "the capture to continue", &|a| a.capture == Capture::Running);
+            app.trigger_live_ai(crate::live_ai::LiveAction::Include { nx: 0.5, ny: 0.5 });
+            pump(app, Duration::from_secs(120), "frames to be tracked", &|a| logged(a, id) >= before + frames);
+            app.stop_scan();
+            pump(app, Duration::from_secs(60), "the capture to stop", &|a| a.capture == Capture::Idle);
+            settle_capture(app, id);
+        };
+        let mut app = live_ai_app(&dir);
+        // The first capture tracks on the object (Object moves).
+        app.live_ai.set_scene_choice(SceneChoice::ObjectMoves);
+        app.start_scan();
+        pump(&mut app, Duration::from_secs(60), "capture running", &|a| a.capture == Capture::Running);
+        let id = app.active_pass.unwrap();
+        pump(&mut app, Duration::from_secs(60), "pre-click held", &|a| capture_of(a, id).lock().unwrap().record.total_frames().ai_held >= 2);
+        app.trigger_live_ai(crate::live_ai::LiveAction::Include { nx: 0.5, ny: 0.5 });
+        pump(&mut app, Duration::from_secs(60), "masked frames", &|a| logged(a, id) >= 4);
+        app.stop_scan();
+        pump(&mut app, Duration::from_secs(60), "capture stopped", &|a| a.capture == Capture::Idle);
+        settle_capture(&mut app, id);
+        let pass_basis = |app: &ScanCraftApp| app.passes.iter().find(|p| p.id == id).and_then(|p| p.meta.track_basis);
+        assert_eq!(pass_basis(&app), Some(TrackBasis::Object), "the worker told the app what the model was made on");
+        // The user picks Scanner moves and continues the pass: its model has no background, so every
+        // masked frame of the new session stays on the object.
+        app.live_ai.set_scene_choice(SceneChoice::ScannerMoves);
+        let masked_bases = |app: &ScanCraftApp, session: u32| -> Vec<TrackBasis> {
+            capture_of(app, id)
+                .lock()
+                .unwrap()
+                .live_masks
+                .iter()
+                .filter_map(|e| match e {
+                    LiveMaskEvent::Gate { segment, decision: GateDecision::Masked, basis, .. } if *segment == session => Some(*basis),
+                    _ => None,
+                })
+                .collect()
+        };
+        let first = masked_bases(&app, 0);
+        assert!(!first.is_empty() && first.iter().all(|b| *b == TrackBasis::Object), "{first:?}");
+        continue_with_click(&mut app, id, 4);
+        let second = masked_bases(&app, 1);
+        assert!(second.len() >= 3 && second.iter().all(|b| *b == TrackBasis::Object), "the continued session: {second:?}");
+
+        // Saved and reopened: the field comes back, and without it the recorded gates say the same.
+        app.save_project(folder.clone());
+        wait_for_jobs(&mut app, Duration::from_secs(60));
+        release(&mut app);
+        app.disconnect();
+        drop(app);
+        let mut again = live_ai_app(&dir);
+        again.open_project(folder.clone());
+        wait_for_jobs(&mut again, Duration::from_secs(60));
+        assert_eq!(pass_basis(&again), Some(TrackBasis::Object), "{}", again.status);
+        let pass = again.passes.iter_mut().find(|p| p.id == id).unwrap();
+        pass.meta.track_basis = None;
+        assert_eq!(pass.meta.model_basis(), Some(TrackBasis::Object), "a pass saved before the field: from its gates");
+        again.live_ai.set_scene_choice(SceneChoice::ScannerMoves);
+        continue_with_click(&mut again, id, 3);
+        let third = masked_bases(&again, 2);
+        assert!(third.len() >= 2 && third.iter().all(|b| *b == TrackBasis::Object), "the reopened pass, continued: {third:?}");
+        release(&mut again);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_pass_whose_colour_frames_came_late_replays_with_the_colour_frames_it_had_live() {
+        // The simulator's colour stream lags on every 3rd frame: live, that frame is delivered
+        // without colour, yet its colour frame is in the recording. Replaying must give the frame
+        // no colour too (it used to pair the whole colour recording and gave it the late frame).
+        let dir = temp_dir("late-colour-replay");
+        let folder = dir.join("LateColour");
+        let mut app = recording_app_motion(&dir, scancraft_driver::mock::MockMotion { period_ms: 40, late_color_every: Some(3), ..Default::default() });
+        let id = capture_pass(&mut app, ScanConfig { color_texture: true, ..ScanConfig::default() }, 24);
+        let live: Vec<_> = capture_of(&app, id).lock().unwrap().rows.clone();
+        assert!(live.iter().any(|r| r.color == ColorPairing::None), "some frames had no colour live");
+        assert!(live.iter().any(|r| matches!(r.color, ColorPairing::Frame(ts) if ts == r.device_ms)), "others had their own");
+        app.save_project(folder.clone());
+        wait_for_jobs(&mut app, Duration::from_secs(60));
+        release(&mut app);
+
+        // The log is saved with the pairing and read back.
+        let saved = scancraft_io::capture::read_tracking_log(&folder.join(scancraft_io::capture::tracking_log_path(id))).unwrap();
+        assert_eq!(saved.iter().map(|r| r.color).collect::<Vec<_>>(), live.iter().map(|r| r.color).collect::<Vec<_>>());
+
+        let r = crate::replay::replay_pass(&folder, id, crate::replay::ReplayFrames::Logged).unwrap();
+        let c = r.comparison.unwrap();
+        assert_eq!((r.rows.len(), r.missing), (live.len(), 0));
+        assert_eq!(c.color_differs, 0, "every frame got the colour frame it had live: {c:?}");
+        assert_eq!((r.color_logged, r.color_by_rule), (live.len(), 0));
+        assert_eq!(r.rows.iter().map(|x| x.color).collect::<Vec<_>>(), live.iter().map(|x| x.color).collect::<Vec<_>>());
+        assert!(c.max_translation_mm < 0.0001 && c.max_rotation_deg < 0.001 && c.state_differs == 0, "{c:?}");
+
+        // A pass recorded before the pairing was logged (no colour column) falls back to the
+        // whole-recording pairing, says so, and pairs the late frames with colour the live run lacked.
+        let log = folder.join(scancraft_io::capture::tracking_log_path(id));
+        let text = std::fs::read_to_string(&log).unwrap();
+
+        // Frames the live run never processed have no row and no pairing; they are decoded but not
+        // replayed, so they are not "paired by the driver's rule" and raise no warning.
+        let rows_at: Vec<usize> = text.lines().enumerate().filter(|(_, l)| !l.starts_with('#') && !l.starts_with("segment,") && !l.is_empty()).map(|(i, _)| i).collect();
+        assert!(rows_at.len() > 6);
+        let skipped = [rows_at[3], rows_at[4]];
+        let thinned: Vec<&str> = text.lines().enumerate().filter(|(i, _)| !skipped.contains(i)).map(|(_, l)| l).collect();
+        std::fs::write(&log, thinned.join("\n")).unwrap();
+        let thin = crate::replay::replay_pass(&folder, id, crate::replay::ReplayFrames::Logged).unwrap();
+        assert_eq!((thin.color_logged, thin.color_by_rule), (live.len() - 2, 0), "frames without a row are not counted as paired by the rule");
+        std::fs::write(&log, &text).unwrap();
+
+        let old: Vec<String> = text.lines().map(|l| if l.starts_with('#') || l.starts_with("segment,") { l.replace(",color_ms", "") } else { l.rsplit_once(',').unwrap().0.to_string() }).collect();
+        std::fs::write(&log, old.join("\n")).unwrap();
+        let old_replay = crate::replay::replay_pass(&folder, id, crate::replay::ReplayFrames::Logged).unwrap();
+        assert_eq!((old_replay.color_logged, old_replay.color_by_rule), (0, live.len()));
+        let paired_late = old_replay.rows.iter().zip(&live).filter(|(a, b)| b.color == ColorPairing::None && matches!(a.color, ColorPairing::Frame(_))).count();
+        assert!(paired_late > 0, "the old pairing gives frames a colour frame they did not have live");
+        assert_eq!(old_replay.comparison.unwrap().color_differs, 0, "an unlogged pairing is not compared");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -11943,7 +12212,9 @@ mod tests {
         let root = dir.join("work");
         let orphan = root.join("captures").join(format!("{}-1", dead_pid()));
         pump(&mut app, Duration::from_secs(10), "the capture files", &|_| crate::capture::read(&staging, 1).is_some_and(|l| l.rows.len() >= 5));
-        copy_tree(&staging, &orphan);
+        // The capture writer may still replace its files (written under a temporary name, then
+        // renamed) while we copy: copy again until one pass sees no file vanish.
+        assert!((0..20).any(|_| copy_tree(&staging, &orphan)), "the staging folder kept changing while copied");
         let mut next = self::app();
         next.prefs.work_root = Some(root.clone());
         next.check_leftovers();
@@ -11958,16 +12229,29 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
+    /// Copies a folder tree; `false` when a file or folder vanished while it was copied (a writer
+    /// replaced it under a temporary name), so the caller can copy again.
+    fn copy_tree(from: &std::path::Path, to: &std::path::Path) -> bool {
         std::fs::create_dir_all(to).unwrap();
-        for e in std::fs::read_dir(from).unwrap().flatten() {
+        let mut complete = true;
+        let entries = match std::fs::read_dir(from) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
+            Err(e) => panic!("reading {}: {e}", from.display()),
+        };
+        for e in entries.flatten() {
             let t = to.join(e.file_name());
             if e.path().is_dir() {
-                copy_tree(&e.path(), &t);
+                complete &= copy_tree(&e.path(), &t);
             } else {
-                std::fs::copy(e.path(), t).unwrap();
+                match std::fs::copy(e.path(), &t) {
+                    Ok(_) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => complete = false,
+                    Err(err) => panic!("copying {}: {err}", e.path().display()),
+                }
             }
         }
+        complete
     }
 
     #[test]
@@ -13398,6 +13682,63 @@ mod tests {
     }
 
     #[test]
+    fn a_live_model_change_makes_the_live_lock_need_a_new_click_and_is_refused_while_streaming() {
+        use crate::live_ai::{fake::FakeBackend, LiveAction, LiveAiRunner};
+        let fake = FakeBackend::new([0.3, 0.3, 0.7, 0.7]);
+        let mut app = app();
+        app.live_ai = Arc::new(crate::worker::LiveAiState::with_backend(fake.clone()));
+        app.live_ai.set_lockstep(true);
+        app.live_ai.set_enabled(true);
+        let mut runner = LiveAiRunner::new(Arc::clone(&app.live_ai));
+        let rgb = scancraft_core::RgbImage { width: 8, height: 8, channels: 3, data: vec![0; 8 * 8 * 3] };
+
+        // The object is locked and followed.
+        app.live_ai.act(LiveAction::Include { nx: 0.5, ny: 0.5 });
+        runner.step(1, 66, Some(&rgb));
+        runner.step(2, 132, Some(&rgb));
+        assert!(runner.latest().is_some_and(|m| m.tracking), "locked and tracking before the change");
+        let propagated = fake.script.lock().unwrap().propagated;
+        assert!(propagated >= 1);
+
+        // A running stream refuses the change and keeps the lock.
+        app.previewing = true;
+        app.set_live_ai_variant(Some(scancraft_segment::ModelVariant::Sam21Tiny512Mem2Fp32));
+        assert!(app.status.contains("Stop the live preview or scan"), "{}", app.status);
+        app.rebenchmark_live_ai();
+        assert!(app.status.contains("Stop the live preview or scan") && app.busy.is_none(), "{}", app.status);
+        runner.step(3, 198, Some(&rgb));
+        assert!(runner.latest().is_some_and(|m| m.tracking), "the refused change must not touch the lock");
+
+        // Engine replaced (what a variant change / install / download does): the next frame starts
+        // from nothing and nothing is followed until the user clicks again.
+        let resets = fake.script.lock().unwrap().resets;
+        app.drop_live_lock_for_engine_change();
+        runner.step(4, 264, Some(&rgb));
+        assert!(runner.latest().is_none(), "no mask from a lock that lived in the old segmenter");
+        assert_eq!(fake.script.lock().unwrap().resets, resets + 1);
+        let after = fake.script.lock().unwrap().propagated;
+        runner.step(5, 330, Some(&rgb));
+        assert!(runner.latest().is_none());
+        assert_eq!(fake.script.lock().unwrap().propagated, after, "no propagation without a click");
+        app.live_ai.act(LiveAction::Include { nx: 0.5, ny: 0.5 });
+        runner.step(6, 396, Some(&rgb));
+        assert!(runner.latest().is_some_and(|m| m.tracking), "a new click locks again");
+    }
+
+    #[test]
+    fn the_download_status_line_names_missing_live_models() {
+        let mut status = ai_not_installed();
+        assert_eq!(download_result_message(&status), (false, "Downloaded files did not complete the AI model checks".to_string()));
+        status.ready = true;
+        let (ok, msg) = download_result_message(&status);
+        assert!(ok && msg.starts_with("AI models verified and ready"), "{msg}");
+        status.live_models_error = Some("512 px mem2 FP16 could not be downloaded from GitHub (exit 6)".into());
+        let (ok, msg) = download_result_message(&status);
+        assert!(ok, "AI itself works on the 1024 px model");
+        assert!(msg.contains("512 px live models are missing") && msg.contains("exit 6") && msg.contains("1024 px"), "{msg}");
+    }
+
+    #[test]
     fn every_app_bar_element_takes_the_click_where_it_is_drawn() {
         // The removed "AI Ready" pill shared its egui id with the scanner pill: a click on the
         // scanner pill opened the AI dialog, and the spot of the AI pill acted like the scanner.
@@ -13889,5 +14230,32 @@ mod tests {
         assert_eq!(after_unsure, before_unsure, "the unsure flag is the one that was saved");
         assert_eq!(labels(&reopened), before_labels, "the saved object labels come back, point for point");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_connect_message_says_why_the_laser_modes_are_off_over_usb() {
+        use scancraft_driver::{DeviceTransport, MockDevice, ScannerDevice};
+        let usb = DeviceTransport::Usb { vid: 0x2207, pid: 0x110c, serial: None, control_interface: 0, stream_endpoint: 0 };
+        let dev = MockDevice::new(usb.clone());
+        let mut info = dev.info().clone();
+        info.active_transport = usb;
+        let mut caps = dev.capabilities().clone();
+        // Laser modes on: the plain message.
+        let plain = connect_message(&info, &caps);
+        assert!(!plain.contains(LASER_OFF_OVER_USB), "{plain}");
+        // Without the HID command route the driver marks them NotImplemented: the reason is said.
+        let why = "no HID".to_string();
+        for light in [scancraft_driver::LightSource::CrossLines, scancraft_driver::LightSource::SingleLine] {
+            if let Some(entry) = caps.modes.light_sources.iter_mut().find(|(l, _)| *l == light) {
+                entry.1 = scancraft_driver::Availability::NotImplemented(why.clone());
+            } else {
+                caps.modes.light_sources.push((light, scancraft_driver::Availability::NotImplemented(why.clone())));
+            }
+        }
+        let msg = connect_message(&info, &caps);
+        assert!(msg.contains(LASER_OFF_OVER_USB) && msg.contains("no HID"), "{msg}");
+        // Over Wi-Fi the same table is no USB matter.
+        info.active_transport = DeviceTransport::WiFi { ip: "10.0.0.2".into(), control_port: 80, data_port: 1, imu_port: 2 };
+        assert!(!connect_message(&info, &caps).contains(LASER_OFF_OVER_USB));
     }
 }

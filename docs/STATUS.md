@@ -117,6 +117,9 @@ pass on `revo-shell-v1`), live SAM 2.1, synthetic-scene sweeps.
 
 - SAM 2.1 segmentation on ONNX Runtime + DirectML (fast 512 px variant for iGPUs), post-scan AI
   Segment tool, live AI mask in the Scan stage with gating, model install with consent.
+  The live mask tracks on the whole scene and fuses only the object (the turntable filter sees the
+  whole frame; a "Scene" choice, automatic by default); simulator truth masks measure it without a GPU
+  ([reports/2026-12-07-ai-mask-tracking.md](reports/2026-12-07-ai-mask-tracking.md)).
   [open-issues.md](open-issues.md) §3.4, §4.6; MCP agent tool catalogue is a design only (§4.4).
 
 ### 1.10 App, packaging, tooling
@@ -158,7 +161,8 @@ started.
 6. **IMU** is off on firmware v5.3.99; tracking has no motion prior.
 7. **Presets** Face, Shiny, Outdoor untested.
 8. **Live AI mask** on a real POP 4 hardware scan with colour enabled (real SAM 2.1 GPU run,
-   `live_mask.bin` replay, and `--auto` simulator run done 2026-12-06; POP 4 + host-depth modes open).
+   `live_mask.bin` replay, and `--auto` simulator run done 2026-12-06; POP 4 + host-depth modes open;
+   the scene/object tracking choice is measured on simulator truth masks only, 2026-12-07).
 
 ### B. Code work that needs no scanner
 

@@ -66,6 +66,24 @@ pub trait DepthSource: Send {
     /// The pass tracks markers: [`observe_markers`](Self::observe_markers) will follow every
     /// frame with markers (laser lines then calibrate from markers only).
     fn expect_markers(&mut self) {}
+    /// The points of `depth` (a cut of a frame's depth image) as this source would fuse them, or
+    /// `None` if its geometry cannot be made from a depth image alone (host stereo, laser lines,
+    /// the turntable filter, which finds its capture volume from whole frames). Sources that can
+    /// are used with [`PassPipeline::process_split`]: the pose is found on one depth image and a
+    /// cut of it is fused.
+    fn cloud_of_depth(&self, _depth: &DepthMap) -> Option<PointCloud> {
+        None
+    }
+    /// True if [`cloud_of_depth`](Self::cloud_of_depth) works for frames of this source.
+    fn splits_fusion(&self) -> bool {
+        false
+    }
+    /// True if this source picks the part of the scene to track itself (the turntable filter: the
+    /// object's capture volume). Such a source must see the whole depth image, also while an AI
+    /// mask is on, or it finds no table; the mask then only narrows what is fused.
+    fn selects_volume(&self) -> bool {
+        false
+    }
 }
 
 /// How a laser-line pipeline gets its planes.
@@ -227,6 +245,15 @@ impl DepthSource for OnDeviceDepth {
         let cloud = depth.to_point_cloud_with(&BackProjection { min_mm: self.min_mm, max_mm: self.max_mm, edge: self.edge });
         (!cloud.is_empty()).then(|| FrameGeometry { cloud, depth: Some(depth.clone()) })
     }
+
+    fn splits_fusion(&self) -> bool {
+        true
+    }
+
+    fn cloud_of_depth(&self, depth: &DepthMap) -> Option<PointCloud> {
+        depth.intrinsics?;
+        Some(depth.to_point_cloud_with(&BackProjection { min_mm: self.min_mm, max_mm: self.max_mm, edge: self.edge }))
+    }
 }
 
 /// Blue laser lines triangulated on the host (`scancraft-laser`). Sparse points; tracking needs a
@@ -308,7 +335,39 @@ impl PassPipeline {
         self.run(frame, tracker, false)
     }
 
+    /// Whether [`process_split`](Self::process_split) can fuse something other than what it tracks
+    /// on: the depth source must be able to make points from a cut of the depth image, and the
+    /// frames must not be pose-led (laser lines).
+    pub fn can_split(&self) -> bool {
+        !self.depth.pose_led() && self.depth.splits_fusion()
+    }
+
+    /// Whether the depth source selects the tracked volume itself (turntable capture): it is given
+    /// the whole depth image and an object mask only narrows what is fused (`process_split`),
+    /// instead of replacing the depth image.
+    pub fn selects_volume(&self) -> bool {
+        self.depth.selects_volume()
+    }
+
+    /// Like [`process`](Self::process), but the pose is found on `frame` as it is (the whole
+    /// scene: a desk and a wall pin a moving scanner down far better than a small object) and
+    /// only `fuse_depth` (the same frame's depth cut to the object) is fused. Falls back to
+    /// [`process`](Self::process) with `fuse_depth` as the frame's depth when the source cannot
+    /// split ([`can_split`](Self::can_split)).
+    pub fn process_split(&mut self, frame: &SensorFrame, fuse_depth: &DepthMap, tracker: &mut Tracker) -> Option<TrackingStatus> {
+        if !self.can_split() {
+            let mut cut = frame.clone();
+            cut.depth = Some(fuse_depth.clone());
+            return self.run(&cut, tracker, true);
+        }
+        self.run_with(frame, tracker, true, Some(fuse_depth))
+    }
+
     fn run(&mut self, frame: &SensorFrame, tracker: &mut Tracker, fuse: bool) -> Option<TrackingStatus> {
+        self.run_with(frame, tracker, fuse, None)
+    }
+
+    fn run_with(&mut self, frame: &SensorFrame, tracker: &mut Tracker, fuse: bool, fuse_depth: Option<&DepthMap>) -> Option<TrackingStatus> {
         if let Some(imu) = frame.imu.filter(|_| !self.depth.sensor_static()) {
             tracker.update_imu(imu);
         }
@@ -333,6 +392,8 @@ impl PassPipeline {
             tracker.skip_frame_as_lost()
         } else if pose_led {
             tracker.register_pose_led(&geometry.cloud, geometry.depth.as_ref(), hint, fuse)
+        } else if let Some(cloud) = fuse.then(|| fuse_depth.and_then(|d| self.depth.cloud_of_depth(d))).flatten() {
+            tracker.register_with_fusion(&geometry.cloud, geometry.depth.as_ref(), hint, &cloud)
         } else if fuse {
             tracker.register_with(&geometry.cloud, geometry.depth.as_ref(), hint)
         } else {
@@ -576,5 +637,43 @@ mod tests {
             assert_eq!(p.depth.name(), "turntable");
             assert!(p.depth.sensor_static());
         }
+    }
+
+    #[test]
+    fn a_split_frame_is_tracked_whole_and_fused_cut() {
+        let handheld = ScanConfig { turntable_mode: TurntableMode::HandheldFreeform, ..ScanConfig::default() };
+        let k = PinholeIntrinsics { fx: 80.0, fy: 80.0, cx: 32.0, cy: 24.0 };
+        let mut data = vec![30000u16; 64 * 48];
+        let mut cut = vec![0u16; 64 * 48];
+        for v in 10..30 {
+            for u in 20..44 {
+                data[v * 64 + u] = 27000; // a box in front of a wall
+                cut[v * 64 + u] = 27000;
+            }
+        }
+        let mut frame = SensorFrame::new(1, 0);
+        frame.depth = Some(DepthMap::new(64, 48, 0.01, data).with_intrinsics(k));
+        let cut = DepthMap::new(64, 48, 0.01, cut).with_intrinsics(k);
+
+        let mut whole = pipeline_for(&handheld, 150.0, 400.0).unwrap();
+        let mut split = pipeline_for(&handheld, 150.0, 400.0).unwrap();
+        assert!(split.can_split());
+        let (mut a, mut b) = (Tracker::new(), Tracker::new());
+        let sa = whole.process(&frame, &mut a).unwrap();
+        let sb = split.process_split(&frame, &cut, &mut b).unwrap();
+        a.flush();
+        b.flush();
+        assert_eq!((sa.state, sb.state), (TrackingState::Tracking, TrackingState::Tracking));
+        let (all, part) = (a.fused_points().len(), b.fused_points().len());
+        assert!(part > 100 && part * 3 < all * 2, "the box is {part} of {all} points");
+        assert!(b.keyframes()[0].sensor_points().len() > 0 && b.keyframes()[0].point_count() * 3 < a.keyframes()[0].point_count() * 2, "the keyframe shows the box only");
+
+        // The turntable filter splits too, but selects its volume itself: the worker gives it the
+        // whole frame and the cut only narrows what is fused (the scene is not "tracked" there).
+        let turntable = pipeline_for(&ScanConfig { turntable_mode: TurntableMode::TurntableContinuous, ..ScanConfig::default() }, 150.0, 400.0).unwrap();
+        assert!(turntable.can_split() && turntable.selects_volume() && !split.selects_volume());
+        // Sources that cannot make points from a cut do not split: they fuse the cut, as before.
+        let vcsel = pipeline_for(&ScanConfig { light: LightSource::VcselRapid, ..ScanConfig::default() }, 300.0, 800.0).unwrap();
+        assert!(!vcsel.can_split());
     }
 }

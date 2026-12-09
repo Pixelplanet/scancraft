@@ -244,9 +244,34 @@ pub struct PassMeta {
     /// its object again. Saved as the pass field `object_set`; older projects have none (the
     /// object is isolated automatically, as before). Reset Cleaning clears it.
     pub object_set: bool,
+    /// What the pass's tracker model was made on while the live AI mask was on (the whole scene
+    /// or the object only): a capture that continues the pass keeps to it, because a model made
+    /// on the object has no background to register a whole frame against. `None` for a pass
+    /// that never fused a masked frame. Saved as the optional pass field `track_basis`; for
+    /// passes saved before it, [`PassMeta::model_basis`] reads it from the recorded gates.
+    pub track_basis: Option<scancraft_io::live_mask::TrackBasis>,
 }
 
 impl PassMeta {
+    /// What a capture that continues this pass starts its model basis from: the saved field and,
+    /// on top of it, the masked frames of the pass's recorded gates (a pass saved before the
+    /// field has only those; the last update of a worker may also not have reached the field).
+    /// The first masked frame sets the basis and a frame on the object sets it for good
+    /// (`worker::track_basis_after`). `Legacy` (version 1 records) gives `None`: such a pass
+    /// behaves as it always did.
+    pub fn model_basis(&self) -> Option<scancraft_io::live_mask::TrackBasis> {
+        use scancraft_io::live_mask::{GateDecision, LiveMaskEvent, TrackBasis};
+        let mut basis = self.track_basis;
+        if let Some(log) = self.capture.as_ref().and_then(|c| c.lock().ok()) {
+            for e in &log.live_masks {
+                if let LiveMaskEvent::Gate { decision: GateDecision::Masked, basis: frame, .. } = e {
+                    basis = crate::worker::track_basis_after(basis, *frame);
+                }
+            }
+        }
+        basis.filter(|b| *b != TrackBasis::Legacy)
+    }
+
     pub fn new(scan_config: ScanConfig, device: Option<DeviceInfo>, start: PassStart) -> Self {
         PassMeta {
             weight: default_weight(scan_config.light),
@@ -261,6 +286,7 @@ impl PassMeta {
             capture: None,
             table_cut: None,
             object_set: false,
+            track_basis: None,
         }
     }
 
@@ -918,6 +944,14 @@ pub fn save_carrying(dir: &Path, project: &StoredProject, previous: Option<&Path
                 let mut other = object_set_fields(p.meta.object_set, p.edit.as_deref(), &whole_pass_basis(p.frames, p.keyframes.iter().filter(|k| !k.discarded).count(), p.surface.as_ref().map_or(0, |s| s.points.len())));
                 other.insert(PLACEMENT_DOUBT_FIELD.to_string(), placement_doubt_value(p.meta.alignment, &p.meta.transform));
                 other.insert(ALIGN_CHECK_FIELD.to_string(), align_check_value(p.meta.alignment, &p.meta.transform));
+                match p.meta.track_basis.and_then(track_basis_name) {
+                    Some(name) => {
+                        other.insert(TRACK_BASIS_FIELD.to_string(), serde_json::Value::String(name.into()));
+                    }
+                    None => {
+                        other.remove(TRACK_BASIS_FIELD);
+                    }
+                }
                 other
             },
         })
@@ -950,7 +984,8 @@ pub fn save_carrying(dir: &Path, project: &StoredProject, previous: Option<&Path
                 if let Some(parent) = path.parent() {
                     std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
                 }
-                std::fs::write(path, mask.to_bytes()).map_err(|e| e.to_string())?;
+                // Atomic (a crash keeps the old file): the mask holds the surfel positions and is large.
+                scancraft_io::fsutil::atomic_write(&path, &mask.to_bytes()).map_err(|e| e.to_string())?;
             }
             None => {
                 let _ = std::fs::remove_file(dir.join(mask_path(p.id)));
@@ -1049,6 +1084,7 @@ pub fn load(path: &Path) -> Result<StoredProject, String> {
                 // set for the whole pass (nothing had to be removed, so there is no cleaned
                 // surface) stays set while the pass has none: it cannot have been cleaned by a
                 // version that does not know the flag.
+                track_basis: record.other.get(TRACK_BASIS_FIELD).and_then(|v| v.as_str()).and_then(track_basis_from_name),
                 object_set: record.other.get(OBJECT_SET_FIELD).and_then(|v| v.as_bool()).unwrap_or(false)
                     && match edit.as_deref() {
                         Some(e) => record.other.get(OBJECT_SET_SURFACE_FIELD).and_then(|v| v.as_str()) == Some(surface_fingerprint(e).as_str()),
@@ -1101,6 +1137,29 @@ pub const OBJECT_SET_SURFACE_FIELD: &str = "object_set_surface";
 /// a project file carries a field the new record lacks over from the old file
 /// (`carry_unknown_fields`), which would bring back a doubt the user has since resolved.
 pub const PLACEMENT_DOUBT_FIELD: &str = "placement_doubt";
+
+/// The pass field that holds what the live mask's tracker model was made on
+/// ([`PassMeta::track_basis`]): `"scene"` or `"object"`. Optional; older files have none.
+pub const TRACK_BASIS_FIELD: &str = "track_basis";
+
+fn track_basis_name(basis: scancraft_io::live_mask::TrackBasis) -> Option<&'static str> {
+    use scancraft_io::live_mask::TrackBasis;
+    match basis {
+        TrackBasis::Scene => Some("scene"),
+        TrackBasis::Object => Some("object"),
+        // Only read from version 1 files: nothing to keep.
+        TrackBasis::Legacy => None,
+    }
+}
+
+fn track_basis_from_name(name: &str) -> Option<scancraft_io::live_mask::TrackBasis> {
+    use scancraft_io::live_mask::TrackBasis;
+    match name {
+        "scene" => Some(TrackBasis::Scene),
+        "object" => Some(TrackBasis::Object),
+        _ => None,
+    }
+}
 
 /// The pass field that keeps the accepted placement's direction check ("Both ways") with its
 /// pose, the way Align All's `GraphEdge` keeps its `reverse_check`: `{"pose": [...], "check":
@@ -1565,6 +1624,65 @@ mod tests {
         assert!(json["passes"][1][PLACEMENT_DOUBT_FIELD].is_null(), "{}", json["passes"][1]);
         assert_eq!(load(&dir).unwrap().passes[1].meta.alignment.doubt(), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_basis_a_pass_was_tracked_on_is_saved_and_old_files_have_none() {
+        use scancraft_io::live_mask::{GateDecision, LiveMaskEvent, TrackBasis};
+        let dir = std::env::temp_dir().join(format!("scancraft-app-basis-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let s = surface();
+        let pass = |id: u32, basis: Option<TrackBasis>| {
+            let mut meta = PassMeta::imported(format!("{id}.ply"));
+            meta.track_basis = basis;
+            StoredPass { id, name: format!("p{id}"), frames: 0, visible: true, meta, keyframes: Vec::new(), surface: Some(Arc::clone(&s)), edit: None, rgb_keyframes: Vec::new(), mask: None, markers: Vec::new() }
+        };
+        let project = StoredProject {
+            name: "Basis".into(),
+            reference: Some(1),
+            next_pass_id: 4,
+            passes: vec![pass(1, Some(TrackBasis::Object)), pass(2, Some(TrackBasis::Scene)), pass(3, None)],
+            merged: None,
+            merged_table_cut: None,
+            cleaned: None,
+            mesh: None,
+            settings: serde_json::json!({}),
+            notes: String::new(),
+        };
+        save(&dir, &project).unwrap();
+        let loaded = load(&dir).unwrap();
+        let bases: Vec<_> = loaded.passes.iter().map(|p| p.meta.track_basis).collect();
+        assert_eq!(bases, vec![Some(TrackBasis::Object), Some(TrackBasis::Scene), None]);
+        // An older file has no field.
+        let file = files::locate(&dir).unwrap().file;
+        let mut json: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        for p in json["passes"].as_array_mut().unwrap() {
+            p.as_object_mut().unwrap().remove(TRACK_BASIS_FIELD);
+        }
+        std::fs::write(&file, serde_json::to_vec_pretty(&json).unwrap()).unwrap();
+        assert!(load(&dir).unwrap().passes.iter().all(|p| p.meta.track_basis.is_none()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // A pass saved before the field: the model basis is read from its recorded gates. The
+        // first masked frame sets it and a frame on the object sets it for good.
+        let gate = |frame_index: u64, decision: GateDecision, basis: TrackBasis| LiveMaskEvent::Gate { segment: 0, frame_index, decision, mask_device_index: frame_index, mask_seq: 0, erode_px: 0, basis };
+        let with_log = |events: Vec<LiveMaskEvent>| {
+            let mut meta = PassMeta::imported("x.ply".into());
+            let mut log = crate::capture::CaptureLog::default();
+            log.live_masks = events;
+            meta.capture = Some(Arc::new(std::sync::Mutex::new(log)));
+            meta
+        };
+        use GateDecision::{Hold, Masked, TrackOnly};
+        assert_eq!(PassMeta::imported("x".into()).model_basis(), None, "no mask, no basis");
+        assert_eq!(with_log(vec![gate(1, Hold, TrackBasis::Scene)]).model_basis(), None, "a held frame fused nothing");
+        assert_eq!(with_log(vec![gate(1, Masked, TrackBasis::Object), gate(2, Masked, TrackBasis::Scene)]).model_basis(), Some(TrackBasis::Object));
+        assert_eq!(with_log(vec![gate(1, Masked, TrackBasis::Scene), gate(2, TrackOnly, TrackBasis::Object)]).model_basis(), Some(TrackBasis::Scene), "a track-only frame fuses nothing");
+        assert_eq!(with_log(vec![gate(1, Masked, TrackBasis::Scene), gate(9, Masked, TrackBasis::Object), gate(20, Masked, TrackBasis::Scene)]).model_basis(), Some(TrackBasis::Object), "the pass moved onto the object");
+        assert_eq!(with_log(vec![gate(1, Masked, TrackBasis::Legacy)]).model_basis(), None, "a version 1 record: as it always was");
+        let mut meta = with_log(vec![gate(1, Masked, TrackBasis::Scene), gate(9, Masked, TrackBasis::Object)]);
+        meta.track_basis = Some(TrackBasis::Scene);
+        assert_eq!(meta.model_basis(), Some(TrackBasis::Object), "the field is behind the log's last frames: the log wins where it knows more");
     }
 
     #[test]

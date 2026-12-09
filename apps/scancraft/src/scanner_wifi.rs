@@ -72,14 +72,34 @@ impl ScannerWifi {
     /// gets there: a typo in the network name or password, or a network that is out of reach,
     /// then leaves only the USB cable (the firmware does not fall back to its access point when
     /// joining fails, `docs/protocol/wifi-modes.md` §3).
+    ///
+    /// The other case: the scanner's own network is the only mode left on and the form gives it a
+    /// new password. The host is joined with the old one, so a typo in the new one is the only way
+    /// back in as well ([`ScannerWifi::lockout_kind`]).
     pub fn lockout_risk(&self) -> bool {
-        let Some(cur) = &self.current else { return false };
+        self.lockout_kind().is_some()
+    }
+
+    /// Which of the two lock-out cases the form is in, if any.
+    pub fn lockout_kind(&self) -> Option<Lockout> {
+        let cur = self.current.as_ref()?;
+        if self.ap_on && !self.station_on {
+            return (!self.ap_open && !self.ap_password.is_empty()).then_some(Lockout::AccessPointPassword);
+        }
         if self.ap_on || !self.station_on {
-            return false;
+            return None;
         }
         let ssid_changed = cur.station.ssid.as_deref() != Some(self.station_ssid.trim());
         let new_password = self.station_open || !self.station_password.is_empty();
-        cur.access_point.enabled || !cur.station.enabled || ssid_changed || new_password
+        (cur.access_point.enabled || !cur.station.enabled || ssid_changed || new_password).then_some(Lockout::Station)
+    }
+
+    /// Why Apply waits for the confirmation over Wi-Fi, for the lock-out case the form is in.
+    fn lockout_reason(&self) -> &'static str {
+        match self.lockout_kind() {
+            Some(Lockout::AccessPointPassword) => LOCKOUT_AP_PASSWORD,
+            _ => LOCKOUT_RISK,
+        }
     }
 
     /// The change the form describes against what was read, or a sentence why it cannot be
@@ -120,11 +140,23 @@ impl ScannerWifi {
             return Err("Keep at least one mode on, or the scanner can only be reached over USB".into());
         }
         if !change.is_empty() && self.lockout_risk() && !self.over_usb && !self.lockout_confirmed {
-            return Err(LOCKOUT_RISK.into());
+            return Err(self.lockout_reason().into());
         }
         Ok((!change.is_empty()).then_some(change))
     }
 }
+
+/// The two ways a Wi-Fi settings change can leave the USB cable as the only way back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lockout {
+    /// Only a joined network is left (name or password may be wrong, or out of reach).
+    Station,
+    /// Only the scanner's own network is left, with a new password typed into the form.
+    AccessPointPassword,
+}
+
+/// Why Apply waits for the confirmation over Wi-Fi when the access point's password changes.
+const LOCKOUT_AP_PASSWORD: &str = "A typo in the new password of the scanner's own network leaves only the USB cable to reach the scanner: connect it over USB, re-check the password (Show passwords), or tick the box above";
 
 /// Why Apply waits for the confirmation over Wi-Fi.
 const LOCKOUT_RISK: &str = "With its own network off, a wrong network name or password leaves only the USB cable to reach the scanner: connect it over USB, keep its own network on, or tick the box above";
@@ -334,13 +366,30 @@ fn wifi_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
         w.lockout_confirmed = false;
     } else {
         ui.add_space(t.space_6);
+        let ap_password = w.lockout_kind() == Some(Lockout::AccessPointPassword);
         if w.over_usb {
-            kit::note(ui, "Its own network will be off: if the scanner cannot join this network, reach it over the USB cable.");
+            kit::note(
+                ui,
+                if ap_password {
+                    "If the new password of its own network is mistyped, reach the scanner over the USB cable."
+                } else {
+                    "Its own network will be off: if the scanner cannot join this network, reach it over the USB cable."
+                },
+            );
         } else {
             ui.add_enabled_ui(editable, |ui| {
-                kit::checkbox(ui, "I have a USB cable at hand if it cannot join", &mut w.lockout_confirmed).on_hover_text(
-                    "With its own network off, a wrong network name or password means the scanner can only be reached over the USB cable",
-                );
+                let (label, tip) = if ap_password {
+                    (
+                        "I have a USB cable at hand if the new password is wrong",
+                        "Your computer joined the scanner's own network with the old password: a typo in the new one means the scanner can only be reached over the USB cable",
+                    )
+                } else {
+                    (
+                        "I have a USB cable at hand if it cannot join",
+                        "With its own network off, a wrong network name or password means the scanner can only be reached over the USB cable",
+                    )
+                };
+                kit::checkbox(ui, label, &mut w.lockout_confirmed).on_hover_text(tip);
             });
         }
     }
@@ -410,6 +459,9 @@ mod tests {
         w.ap_on = true;
         w.station_on = false;
         w.ap_password = "12345678".into();
+        // Its own network becomes the only way in with a new password: needs the confirmation.
+        assert!(w.change().is_err());
+        w.lockout_confirmed = true;
         let c = w.change().unwrap().unwrap();
         assert_eq!(c.access_point_enabled, Some(true));
         assert_eq!(c.station_enabled, Some(false));
@@ -487,6 +539,32 @@ mod tests {
         w.station_password = "newpassword".into();
         assert!(w.lockout_risk());
         assert!(w.change().is_err());
+    }
+
+    #[test]
+    fn a_new_access_point_password_as_the_only_way_back_needs_usb_or_a_confirmation() {
+        // Own network on, joining off, connected over Wi-Fi: a typo in the new password locks out.
+        let mut w = read(true, false);
+        assert!(!w.lockout_risk(), "nothing changed");
+        w.ap_password = "12345678".into();
+        assert!(w.lockout_risk());
+        assert_eq!(w.lockout_kind(), Some(Lockout::AccessPointPassword));
+        let err = w.change().expect_err("over Wi-Fi without confirmation");
+        assert_eq!(err, LOCKOUT_AP_PASSWORD);
+        assert!(err.contains("own network"), "names the access point's password: {err}");
+        assert_ne!(err, LOCKOUT_RISK);
+        w.lockout_confirmed = true;
+        assert!(w.change().unwrap().is_some());
+        w.lockout_confirmed = false;
+        w.over_usb = true;
+        assert!(w.change().unwrap().is_some(), "over USB the cable is the way back");
+        // Making the network open needs no password to get back in; the joined network is another way.
+        let mut w = read(true, false);
+        w.ap_open = true;
+        assert!(!w.lockout_risk());
+        let mut w = read(true, true);
+        w.ap_password = "12345678".into();
+        assert!(!w.lockout_risk(), "the joined network stays a way in");
     }
 
     #[test]

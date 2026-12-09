@@ -675,6 +675,80 @@ fn ir_pixel(rig: &CameraRig, origin: Vec3, x: u32, y: u32, cx_offset: f32, scene
     (sum / 9) as u8
 }
 
+/// The things the simulated scene is made of, as the truth of what is seen where
+/// ([`MockDevice::scan_object_image`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum MockObject {
+    Turntable = 1,
+    Vase = 2,
+    Canister = 3,
+    Block = 4,
+    /// The static table and wall of the turntable scene.
+    Table = 5,
+}
+
+impl MockObject {
+    fn of(material: SceneMaterial) -> Self {
+        match material {
+            SceneMaterial::Turntable => Self::Turntable,
+            SceneMaterial::Vase => Self::Vase,
+            SceneMaterial::Canister => Self::Canister,
+            SceneMaterial::Block => Self::Block,
+            SceneMaterial::Table => Self::Table,
+        }
+    }
+
+    fn from_id(id: u8) -> Option<Self> {
+        [Self::Turntable, Self::Vase, Self::Canister, Self::Block, Self::Table].into_iter().find(|o| *o as u8 == id)
+    }
+}
+
+/// What the colour camera of one simulated frame sees at each pixel: the exact silhouette of every
+/// object (a truth source for masks; nothing a real scanner delivers).
+#[derive(Clone, Debug)]
+pub struct ObjectImage {
+    pub width: u32,
+    pub height: u32,
+    /// Row-major [`MockObject`] ids, 0 where the ray hits nothing.
+    ids: Vec<u8>,
+}
+
+impl ObjectImage {
+    /// The object seen at pixel (x, y).
+    pub fn at(&self, x: u32, y: u32) -> Option<MockObject> {
+        if x >= self.width || y >= self.height {
+            return None;
+        }
+        MockObject::from_id(self.ids[(y * self.width + x) as usize])
+    }
+
+    /// 255 where `object` is seen, else 0 (row-major, `width * height`), optionally grown by
+    /// `dilate_px` pixels (a square structuring element, as a mask with a loose edge).
+    pub fn mask_of(&self, object: MockObject, dilate_px: u32) -> Vec<u8> {
+        let (w, h) = (self.width as usize, self.height as usize);
+        let mut m: Vec<u8> = self.ids.iter().map(|&id| if id == object as u8 { 255 } else { 0 }).collect();
+        for _ in 0..dilate_px {
+            // Separable one-pixel growth: rows, then columns.
+            let src = m.clone();
+            for y in 0..h {
+                for x in 0..w {
+                    let on = src[y * w + x] > 0 || (x > 0 && src[y * w + x - 1] > 0) || (x + 1 < w && src[y * w + x + 1] > 0);
+                    m[y * w + x] = if on { 255 } else { 0 };
+                }
+            }
+            let src = m.clone();
+            for y in 0..h {
+                for x in 0..w {
+                    let on = src[y * w + x] > 0 || (y > 0 && src[(y - 1) * w + x] > 0) || (y + 1 < h && src[(y + 1) * w + x] > 0);
+                    m[y * w + x] = if on { 255 } else { 0 };
+                }
+            }
+        }
+        m
+    }
+}
+
 /// How the simulated scene moves from one frame to the next.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MockMotion {
@@ -689,12 +763,21 @@ pub struct MockMotion {
     /// does not see: the tracker must refuse those frames. It returns to its normal path after
     /// them (the scene is still the same, so it can lock onto it again).
     pub disturb_frames: Option<(u64, u64)>,
+    /// Tests: every n-th frame's colour frame arrives after its depth frame, so the frame is
+    /// delivered without colour while the colour frame is still recorded (as a real scanner's
+    /// colour stream does when it lags). A recording alone cannot tell which frames those were.
+    pub late_color_every: Option<u64>,
+    /// Tests, handheld passes: in these frames (inclusive) the object is turned by hand
+    /// (`turntable_step_rad` a frame, the scanner stands still), in every other frame the scanner
+    /// orbits as usual. The scene has the static table and wall of the turntable scenes, so there
+    /// is a background that does not move with the object.
+    pub hand_turn: Option<(u64, u64)>,
 }
 
 impl Default for MockMotion {
     fn default() -> Self {
         // A manual turntable turned by hand: ~18 degrees a second (a turn in 20 s) at 15 fps.
-        Self { orbit_step_rad: ORBIT_STEP_RAD, turntable_step_rad: 1.2f32.to_radians(), period_ms: 66, disturb_frames: None }
+        Self { orbit_step_rad: ORBIT_STEP_RAD, turntable_step_rad: 1.2f32.to_radians(), period_ms: 66, disturb_frames: None, late_color_every: None, hand_turn: None }
     }
 }
 
@@ -902,7 +985,15 @@ impl MockDevice {
     fn scan_view(config: &ScanConfig, motion: &MockMotion, frame_index: u64) -> (CameraRig, SceneState, bool) {
         let step = frame_index.saturating_sub(1) as f32;
         let (mut rig, scene, turntable) = if config.turntable_mode == crate::types::TurntableMode::HandheldFreeform {
-            (CameraRig::new(640, 512, step * motion.orbit_step_rad), SceneState::default(), false)
+            match motion.hand_turn {
+                Some((from, to)) => {
+                    // Every frame after the first is a step of the scanner or, in the window, of the hand.
+                    let turned = (2..=frame_index).filter(|f| (from..=to).contains(f)).count() as f32;
+                    let scene = SceneState { angle: turned * motion.turntable_step_rad, static_table: true };
+                    (CameraRig::new(640, 512, (step - turned) * motion.orbit_step_rad), scene, false)
+                }
+                None => (CameraRig::new(640, 512, step * motion.orbit_step_rad), SceneState::default(), false),
+            }
         } else {
             let scene = SceneState { angle: step * motion.turntable_step_rad, static_table: true };
             (CameraRig::looking(640, 512, 0.0, TURNTABLE_ELEVATION_DEG, TURNTABLE_DISTANCE_MM), scene, true)
@@ -945,6 +1036,22 @@ impl MockDevice {
         frame.ir = Some(IrImages { left: ir, right, rectified: true, rig: Some(Arc::new(rig.stereo_rig())) });
         frame.imu = Some(imu_sample);
         frame
+    }
+
+    /// Which object the colour camera sees at each pixel of scan frame `frame_index` (from 1):
+    /// the exact silhouettes, for truth masks in tests and benchmarks of the live AI mask.
+    pub fn scan_object_image(config: &ScanConfig, motion: &MockMotion, frame_index: u64) -> ObjectImage {
+        let (rig, scene, _) = Self::scan_view(config, motion, frame_index);
+        let (w, h) = (rig.width, rig.height);
+        let mut ids = vec![0u8; (w * h) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                if let Some(hit) = trace_scene_at(rig.color_origin, rig.ray_dir(x, y), &scene) {
+                    ids[(y * w + x) as usize] = MockObject::of(hit.material) as u8;
+                }
+            }
+        }
+        ObjectImage { width: w, height: h, ids }
     }
 
     /// The calibration a recording of this simulator needs ([`decode_recording`]).
@@ -1113,7 +1220,20 @@ fn decode_rgb(payload: &[u8], cal: &MockCalibration) -> Option<ColorFrame> {
 /// Decodes a recording of the simulator: `calibration` is its `mock.json`, `main` the main
 /// stream, `rgb` the colour stream (paired to depth frames by timestamp). Frames come in recorded
 /// order through `each`; returning `false` stops.
-pub fn decode_recording(calibration: &[u8], main: &[u8], rgb: Option<&[u8]>, mut each: impl FnMut(SensorFrame) -> bool) -> Result<usize, String> {
+pub fn decode_recording(calibration: &[u8], main: &[u8], rgb: Option<&[u8]>, each: impl FnMut(SensorFrame) -> bool) -> Result<usize, String> {
+    decode_recording_paired(calibration, main, rgb, &|_| crate::ColorPick::Rule, each)
+}
+
+/// [`decode_recording`] with the colour pairing of the live run: `pairing` gives, per depth
+/// frame's device time stamp, the colour frame it had (or none). `ColorPick::Rule` pairs the
+/// colour frame with the same time stamp.
+pub fn decode_recording_paired(
+    calibration: &[u8],
+    main: &[u8],
+    rgb: Option<&[u8]>,
+    pairing: &dyn Fn(u64) -> crate::ColorPick,
+    mut each: impl FnMut(SensorFrame) -> bool,
+) -> Result<usize, String> {
     let cal: MockCalibration = serde_json::from_slice(calibration).map_err(|e| format!("{MOCK_CALIBRATION_FILE}: {e}"))?;
     let colours: std::collections::HashMap<u64, &[u8]> = rgb
         .map(|b| Records { bytes: b, at: 0, magic: RGB_MAGIC }.filter_map(|p| Some((u64::from_le_bytes(p.get(1..9)?.try_into().ok()?), p))).collect())
@@ -1121,7 +1241,12 @@ pub fn decode_recording(calibration: &[u8], main: &[u8], rgb: Option<&[u8]>, mut
     let mut n = 0;
     for payload in (Records { bytes: main, at: 0, magic: MAIN_MAGIC }) {
         let Some(mut frame) = decode_main(payload, &cal) else { continue };
-        frame.color = colours.get(&frame.timestamp_ms).and_then(|p| decode_rgb(p, &cal));
+        let wanted = match pairing(frame.timestamp_ms) {
+            crate::ColorPick::Rule => Some(frame.timestamp_ms),
+            crate::ColorPick::NoColor => None,
+            crate::ColorPick::Frame(ts) => Some(ts),
+        };
+        frame.color = wanted.and_then(|ts| colours.get(&ts)).and_then(|p| decode_rgb(p, &cal));
         n += 1;
         if !each(frame) {
             break;
@@ -1246,6 +1371,10 @@ impl ScannerDevice for MockDevice {
                 }
                 if let (Some(rec), Some(c)) = (&rgb, &raw_frame.color) {
                     rec.push(encode_rgb_record(c));
+                }
+                let mut raw_frame = raw_frame;
+                if motion.late_color_every.is_some_and(|n| n > 0 && frame_idx % n == 0) {
+                    raw_frame.color = None;
                 }
                 if tx.send(raw_frame).await.is_err() {
                     break;
@@ -1447,6 +1576,30 @@ mod recording_tests {
     use crate::types::TurntableMode;
 
     #[test]
+    fn a_logged_colour_pairing_decides_which_colour_frame_a_replay_gives() {
+        use crate::ColorPick;
+        let config = ScanConfig { color_texture: true, ..ScanConfig::default() };
+        let motion = MockMotion::default();
+        let frames: Vec<_> = (1..=3).map(|i| MockDevice::scan_frame(&config, &motion, i)).collect();
+        let main: Vec<u8> = frames.iter().flat_map(encode_main_record).collect();
+        let rgb: Vec<u8> = frames.iter().flat_map(|f| encode_rgb_record(f.color.as_ref().unwrap())).collect();
+        let cal = serde_json::to_vec(&MockDevice::calibration()).unwrap();
+        let t = |i: usize| frames[i].timestamp_ms;
+        let run = |pairing: &dyn Fn(u64) -> ColorPick| {
+            let mut got = Vec::new();
+            decode_recording_paired(&cal, &main, Some(&rgb), pairing, |f| {
+                got.push(f.color.map(|c| c.timestamp_ms));
+                true
+            })
+            .unwrap();
+            got
+        };
+        assert_eq!(run(&|_| ColorPick::Rule), [Some(t(0)), Some(t(1)), Some(t(2))], "no log: the same time stamp");
+        let logged = |ts: u64| if ts == t(0) { ColorPick::NoColor } else if ts == t(1) { ColorPick::Frame(t(0)) } else { ColorPick::Rule };
+        assert_eq!(run(&logged), [None, Some(t(0)), Some(t(2))], "none, an older colour frame, the rule");
+    }
+
+    #[test]
     fn a_recorded_frame_decodes_to_the_frame_sent() {
         let config = ScanConfig { turntable_mode: TurntableMode::TurntableContinuous, tracking: TrackingMode::Marker, color_texture: true, ..ScanConfig::default() };
         let motion = MockMotion::default();
@@ -1499,5 +1652,35 @@ mod recording_tests {
         let hand = MockDevice::scan_frame(&ScanConfig::default(), &motion, 31);
         assert!(hand.imu.unwrap().angular_velocity.z > 0.0);
         assert!(hand.ir.as_ref().unwrap().right.is_none(), "an IR pair only for marker tracking");
+    }
+
+    #[test]
+    fn the_object_image_is_the_exact_silhouette_of_what_the_depth_sees() {
+        let config = ScanConfig { color_texture: true, ..ScanConfig::default() };
+        let motion = MockMotion::default();
+        let frame = MockDevice::scan_frame(&config, &motion, 5);
+        let img = MockDevice::scan_object_image(&config, &motion, 5);
+        let depth = frame.depth.as_ref().unwrap();
+        assert_eq!((img.width, img.height), (depth.width, depth.height));
+        // The colour camera sits 12 mm beside the depth camera (about 28 px of parallax), so the
+        // silhouettes are the colour camera's own.
+        let count = |o: MockObject| img.mask_of(o, 0).iter().filter(|&&v| v > 0).count();
+        for o in [MockObject::Vase, MockObject::Canister, MockObject::Block, MockObject::Turntable] {
+            assert!(count(o) > 500, "{o:?}: {} px", count(o));
+        }
+        assert_eq!(count(MockObject::Table), 0, "the handheld scene has no static table");
+        // Dilation grows a mask by the given pixels in every direction.
+        let vase = img.mask_of(MockObject::Vase, 0);
+        let grown = img.mask_of(MockObject::Vase, 3);
+        assert!(grown.iter().zip(&vase).all(|(g, v)| *g >= *v));
+        let (a, b) = (vase.iter().filter(|&&v| v > 0).count(), grown.iter().filter(|&&v| v > 0).count());
+        assert!(b > a + 3 * 100, "{a} -> {b}");
+        // The turntable scene has its table and wall.
+        let turn = ScanConfig { turntable_mode: TurntableMode::TurntableContinuous, color_texture: true, ..ScanConfig::default() };
+        let t = MockDevice::scan_object_image(&turn, &motion, 1);
+        assert!(t.mask_of(MockObject::Table, 0).iter().filter(|&&v| v > 0).count() > 10_000);
+        // Frames later the vase moved with the turntable.
+        let t31 = MockDevice::scan_object_image(&turn, &motion, 31);
+        assert_ne!(t.mask_of(MockObject::Vase, 0), t31.mask_of(MockObject::Vase, 0));
     }
 }

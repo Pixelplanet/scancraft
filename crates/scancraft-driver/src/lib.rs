@@ -17,3 +17,18 @@ pub use types::{
     AccuracyPreset, CameraControl, DeviceInfo, DeviceParam, DeviceTransport, DiscoveredDevice, DriverError,
     ScanConfig, ScannerCapabilities, TurntableMode,
 };
+
+/// Which colour frame a replay gives a depth frame (a recording holds both streams; live, a
+/// depth frame only got the colour frame that had *arrived* in time, which the recording alone
+/// cannot tell). Decoders of recordings take a pairing function `device time stamp -> ColorPick`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ColorPick {
+    /// Nothing logged: pair as the driver's own rule does (`ColorSync` on the POP 4, the same
+    /// time stamp on the simulator).
+    #[default]
+    Rule,
+    /// The live run gave the frame no colour frame.
+    NoColor,
+    /// The live run gave the frame the colour frame with this device time stamp (ms).
+    Frame(u64),
+}
