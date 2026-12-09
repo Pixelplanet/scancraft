@@ -1154,9 +1154,11 @@ wirelessly where no network is nearby. To find out:
 ### 4.9 Global Marker setups: several saved, and subtracted in Clean (user, 2026-12-09) — planned, after the basic workflow
 
 Follows the basic Global Marker workflow (record a marker frame, track later passes against it;
-in progress in its own session, 2026-12-09). Two additions for later:
+built on the simulator, §4.10). Two additions for later:
 
-- **Several saved setups.** Users with more than one scan area they use regularly (a turntable
+- **Several saved setups.** (Partly built in §4.10: a library of named marker maps to pick
+  from, delete and Revo `marker_framework.mkf` import; rename, GlobalMarkerLibrary import and a
+  suggestion from the visible markers are still open.) Users with more than one scan area they use regularly (a turntable
   board, a bench, a fixture) need a named library of marker frames to pick from, plus rename,
   delete and import (for example Revo's `marker_framework.mkf` or GlobalMarkerLibrary). The scan
   should say which setup a pass used, and perhaps suggest one when the visible markers match it.
@@ -1166,3 +1168,17 @@ in progress in its own session, 2026-12-09). Two additions for later:
   marker carriers, not only the sticker sites. This needs a margin rule so the part's underside
   that touches the table is kept, and it should be one undoable step with the red removal preview
   like the other Clean tools.
+
+### 4.10 Global Marker workflow: a marker map for later scans (user, 2026-12-09) — built on the simulator, scanner test open
+
+Capture Marker Map / Import Revo Markers… keep a marker map in the user's library; Global Marker
+captures track against the chosen map, and later passes on the same map take the first one's
+placement without Align. Report: `docs/reports/2026-12-09-global-marker-workflow.md`. Open:
+
+- a POP 4 test with the user (map of a board with stickers, two passes of an object on it);
+- about half the frames of a marker map capture are lost in the simulator's orbit (a sticker
+  entered off its place keeps nearby fits a prior until the refinement; report §4.2);
+- the growing map drifts and takes a sticker twice when the capture moves fast (report §4.3): a
+  loop-closing merge of near-duplicate markers before refining;
+- Revo's Global Markers Library entries (format unknown, the library on this PC is empty); export
+  to Revo; renaming a library map.

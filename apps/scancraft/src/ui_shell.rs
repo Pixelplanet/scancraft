@@ -433,7 +433,7 @@ pub fn conflict_prompt(app: &mut ScanCraftApp, ctx: &egui::Context) {
 }
 
 /// The warning icon of the theme (an older icon set calls it "alert").
-fn warning_icon() -> &'static str {
+pub(crate) fn warning_icon() -> &'static str {
     if scancraft_ui::icons::exists("warning") {
         "warning"
     } else if scancraft_ui::icons::exists("alert") {

@@ -258,6 +258,7 @@ fn run_simulator_scenario(
             paused,
             Arc::clone(&state),
             capture_w,
+            crate::worker::MarkerPlan::default(),
         ));
         let drain = tokio::spawn(async move {
             while let Some(_u) = ui_rx.recv().await {}

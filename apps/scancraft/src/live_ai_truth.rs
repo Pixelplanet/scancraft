@@ -413,6 +413,7 @@ pub fn run_full(spec: &RunSpec) -> Finished {
             Arc::clone(&state),
             Some((Arc::clone(&capture), segment)),
             model_basis,
+            crate::worker::MarkerPlan::default(),
         ));
         let mut reported = None;
         rt.block_on(async {

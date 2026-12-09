@@ -91,6 +91,9 @@ pub struct MockDevice {
     fail_after_frames: Option<u64>,
     /// Tests: mirrors whether a scan stream was opened and not stopped since (`with_stream_probe`).
     stream_probe: Option<Arc<AtomicBool>>,
+    /// Tests: the last frame index sent, carried into the next scan stream
+    /// (`with_continuing_orbit`).
+    orbit_frames: Option<Arc<std::sync::atomic::AtomicU64>>,
 }
 
 /// One rendered synthetic multi-object view from [`MockDevice::render_synthetic_frame`].
@@ -833,10 +836,12 @@ impl MockDevice {
                 camera_control: Vec::new(),
                 modes: crate::modes::ModeSupport {
                     light_sources: vec![(crate::modes::LightSource::FullFieldHd, crate::modes::Availability::Available)],
-                    // Marker tracking: the stickers on the turntable, seen by a rectified IR pair.
+                    // Marker and Global Marker tracking: the stickers on the turntable, seen by a
+                    // rectified IR pair.
                     tracking_modes: vec![
                         (crate::modes::TrackingMode::Feature, crate::modes::Availability::Available),
                         (crate::modes::TrackingMode::Marker, crate::modes::Availability::Available),
+                        (crate::modes::TrackingMode::GlobalMarker, crate::modes::Availability::Available),
                     ],
                     object_types: vec![(crate::modes::ObjectType::General, crate::modes::Availability::Available)],
                     combinations: Vec::new(),
@@ -850,6 +855,7 @@ impl MockDevice {
             motion: MockMotion::default(),
             fail_after_frames: None,
             stream_probe: None,
+            orbit_frames: None,
         }
     }
 
@@ -870,6 +876,15 @@ impl MockDevice {
     /// device error, a dropped connection, a wedged stream): the frame channel simply closes.
     pub fn with_frame_limit(mut self, frames: u64) -> Self {
         self.fail_after_frames = Some(frames);
+        self
+    }
+
+    /// Tests: each scan stream carries on where the previous one stopped (frame indices, so the
+    /// handheld orbit and the turntable keep moving between captures, as a scanner in a hand
+    /// does) instead of starting again at frame 1. Truth: [`MockDevice::scan_truth`] of the
+    /// frame index the frame carries.
+    pub fn with_continuing_orbit(mut self) -> Self {
+        self.orbit_frames = Some(Arc::new(std::sync::atomic::AtomicU64::new(0)));
         self
     }
 
@@ -1350,14 +1365,19 @@ impl ScannerDevice for MockDevice {
         let rgb = target.as_ref().filter(|_| emit_color).and_then(|t| open_recorder(&t.rgb, t.append, &t.rgb_stats, t.queue_bytes));
         self.recording_files = main.iter().chain(rgb.iter()).map(|r| r.path().to_path_buf()).collect();
 
+        let orbit = self.orbit_frames.clone();
         tokio::spawn(async move {
             let mut ticker = interval(Duration::from_millis(motion.period_ms.max(1)));
-            let mut frame_idx = 0u64;
+            let first = orbit.as_ref().map_or(0, |o| o.load(Ordering::SeqCst));
+            let mut frame_idx = first;
             while streaming.load(Ordering::Relaxed) {
                 ticker.tick().await;
                 frame_idx += 1;
+                if let Some(o) = &orbit {
+                    o.store(frame_idx, Ordering::SeqCst);
+                }
                 // A device error: the stream ends by itself (the frame channel closes).
-                if fail_after.is_some_and(|n| frame_idx > n) {
+                if fail_after.is_some_and(|n| frame_idx - first > n) {
                     break;
                 }
                 // Paused like the POP 4: nothing is sent or recorded, the scene keeps moving.

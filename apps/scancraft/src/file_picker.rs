@@ -40,6 +40,8 @@ pub enum PickPurpose {
     ExportFile,
     /// A folder holding pre-downloaded AI pack files (models and/or ONNX Runtime DLLs).
     AiPackFolder,
+    /// Revo Scan's marker file (`marker_framework.mkf`), imported as a marker map.
+    ImportMarkers,
 }
 
 /// A dialog's answer: the purpose and the chosen paths (empty when cancelled).
@@ -108,6 +110,13 @@ impl FilePicker {
                     .add_filter("All files", &["*"])
                     .pick_files()
                     .unwrap_or_default(),
+                PickPurpose::ImportMarkers => dialog
+                    .set_title("Import Revo Markers")
+                    .add_filter("Revo Scan marker files (marker_framework.mkf)", &["mkf"])
+                    .add_filter("All files", &["*"])
+                    .pick_file()
+                    .into_iter()
+                    .collect(),
                 PickPurpose::AddProjects => dialog
                     .set_title("Add ScanCraft Projects")
                     .add_filter("ScanCraft projects and bundles", &["scancraft", "scancraftz", "json"])

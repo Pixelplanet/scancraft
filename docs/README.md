@@ -30,6 +30,7 @@ documents disagree, the one higher in this list wins.
 | [reports/2026-12-03-usb-phase3-review.md](reports/2026-12-03-usb-phase3-review.md) | Post-merge review of USB phase 3: 3 medium, 9 low findings, for the USB session |
 | 2026-12-03 reports: [solid-surgery](reports/2026-12-03-solid-surgery.md), [align-rim-slide](reports/2026-12-03-align-rim-slide.md), [align-two-face](reports/2026-12-03-align-two-face.md), [ui-round-3](reports/2026-12-03-ui-round-3.md), [ui-round-4](reports/2026-12-03-ui-round-4.md), [live-ai-mask](reports/2026-12-03-live-ai-mask.md), [eval-coverage](reports/2026-12-03-eval-coverage.md), [scanner-guide](reports/2026-12-03-scanner-guide.md), [msvc-cross-build](reports/2026-12-03-msvc-cross-build.md), [docs-refresh](reports/2026-12-03-docs-refresh.md) | What each job changed, measured and left open |
 | 2026-12-04 reports: [docs-refresh](reports/2026-12-04-docs-refresh.md) | Status documents refreshed after the 2026-12-03 merges, with its review fixes |
+| [reports/2026-12-09-global-marker-workflow.md](reports/2026-12-09-global-marker-workflow.md) | Global Marker two-step workflow: marker map capture, library, Revo import, passes in the map's frame (simulator) |
 | [reports/](reports/) | Dated task reports: what was measured, on which commit, and what stayed open. Current at their date; the status documents above are the merged summary |
 
 ## Per-mode notebooks (current at the end, history above)

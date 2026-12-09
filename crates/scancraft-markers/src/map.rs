@@ -122,8 +122,14 @@ impl MarkerMap {
 
     pub fn load_json(path: &Path) -> std::io::Result<Self> {
         let mut map: Self = serde_json::from_str(&std::fs::read_to_string(path)?).map_err(std::io::Error::other)?;
-        map.next_id = map.markers.iter().map(|m| m.id + 1).max().unwrap_or(0).max(map.next_id);
+        map.continue_ids();
         Ok(map)
+    }
+
+    /// Makes ids of markers added later continue after every id in the map (after reading a map
+    /// written by another program or by hand).
+    pub fn continue_ids(&mut self) {
+        self.next_id = self.markers.iter().map(|m| m.id + 1).max().unwrap_or(0).max(self.next_id);
     }
 
     /// Snapshot for pass alignment: positions in the pass frame plus tags.

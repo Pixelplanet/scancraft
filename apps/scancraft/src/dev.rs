@@ -39,7 +39,13 @@
 //!   `rename:<project name>`, `askquit` (the unsaved-changes quit question),
 //!   `drag:<x>,<y>,<dx>,<dy>` (a left-button drag in points, injected as egui input so it works
 //!   without window focus), `rclick:<x>,<y>` (a right-button click, for context menus),
-//!   `hover:<x>,<y>` (just the pointer, for tooltips), `shot:<png path>`, `quit`.
+//!   `hover:<x>,<y>` (just the pointer, for tooltips), `shot:<png path>`, `quit`;
+//!   Global Marker (`app_marker_maps.rs`): `markermap:dir:<folder>` (use that folder as the
+//!   marker map library, for screenshots that must not touch the user's), `markermap:name:<text>`
+//!   (the next map's name), `markermap:capture` (Capture Marker Map; `stop` ends it, refines and
+//!   saves), `markermap:use:<n|none>` (the map to track against: n-th in the list, from 1),
+//!   `markermap:import:<mkf file>` (Import Revo Markers), `markermap:delete` (asks to delete the
+//!   chosen map), `markermap:reload` (reads the library folder again).
 
 use std::collections::VecDeque;
 use std::path::Path;
@@ -501,6 +507,26 @@ impl Script {
                 app.start_scan();
             }
             "stop" => app.stop_scan(),
+            "markermap" => {
+                let (what, value) = arg.split_once(':').unwrap_or((arg, ""));
+                match what {
+                    "dir" => app.marker_maps = crate::app::marker_map_ops::MarkerMaps::open(std::path::PathBuf::from(value)),
+                    "name" => app.marker_maps.next_name = value.to_string(),
+                    "capture" => {
+                        app.stage = Stage::Scan;
+                        app.capture_marker_map();
+                    }
+                    "use" => {
+                        let id = value.parse::<usize>().ok().and_then(|n| n.checked_sub(1)).and_then(|i| app.marker_maps.maps.get(i)).map(|m| m.id.clone());
+                        app.choose_marker_map(id);
+                    }
+                    "import" => app.import_revo_markers(std::path::Path::new(value)),
+                    "delete" => app.marker_maps.confirm_delete = app.marker_maps.chosen.clone(),
+                    "reload" => app.marker_maps.reload(),
+                    other => eprintln!("auto: unknown markermap step {other}"),
+                }
+                eprintln!("auto: marker maps {:?}, chosen {:?}", app.marker_maps.maps.iter().map(|m| (m.name.as_str(), m.len())).collect::<Vec<_>>(), app.marker_maps.chosen);
+            }
             // Continue Pass on the newest pass (a Stop then Continue for hardware checks).
             "continue" => {
                 if let Some(id) = app.passes.iter().map(|p| p.id).max() {

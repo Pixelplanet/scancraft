@@ -823,3 +823,11 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   (`92.7 ms` 1024 / `35.0 ms` 512 warm clicks), click queueing while busy, live-mask seeding,
   `512`/`1024` toggle (`2.6 s` Propagate All, `99.91%` 3D agreement), Cancel + progress. Verified
   with `--auto` screenshots and full workspace tests.
+- 2026-12-09 (branch `agent/global-markers`, simulator only) — **Global Marker two-step workflow**
+  (`docs/reports/2026-12-09-global-marker-workflow.md`): Capture Marker Map (markers only,
+  refined over every observation, saved in `%LOCALAPPDATA%\ScanCraft\marker-maps`), Import Revo
+  Markers… (`marker_framework.mkf`), Track against a chosen map (`GlobalMarkerStep::Track`, the
+  model starts only on a fixed marker pose); later passes on the same map are placed as "Marker
+  map" without Align; the pass keeps `pass-<id>/marker_map.json`. `refine_map` leaves out
+  observations millimetres off (map 0.57 → 0.06 mm RMS against the simulator's stickers). App
+  test: two passes 0.34° / 1.13 mm and 0.21° / 0.91 mm worst against the simulator truth.

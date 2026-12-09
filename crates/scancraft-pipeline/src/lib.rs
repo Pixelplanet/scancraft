@@ -14,7 +14,7 @@ pub mod turntable;
 
 use scancraft_core::{BackProjection, DepthMap, EdgeFilter, Point3D, PointCloud, SensorFrame, Transform};
 use scancraft_driver::{LightSource, ScanConfig, TrackingMode, TurntableMode};
-use scancraft_slam::{PoseHint, Tracker, TrackingState, TrackingStatus};
+use scancraft_slam::{HintKind, PoseHint, Tracker, TrackingState, TrackingStatus};
 pub use turntable::{TurntableConfig, TurntableFilter, TurntableRegion};
 
 /// What a depth source extracts from one frame, in the sensor frame (+X right, +Y forward, +Z up).
@@ -192,6 +192,10 @@ pub trait PoseEstimator: Send {
     fn marker_hints(&self) -> Vec<scancraft_laser::MarkerHint> {
         Vec::new()
     }
+    /// The marker tracker behind this estimator, if it is one (Marker / Global Marker tracking).
+    fn marker_tracker(&self) -> Option<&scancraft_markers::MarkerTracker> {
+        None
+    }
 }
 
 impl PoseEstimator for scancraft_markers::MarkerTracker {
@@ -217,6 +221,10 @@ impl PoseEstimator for scancraft_markers::MarkerTracker {
     fn marker_hints(&self) -> Vec<scancraft_laser::MarkerHint> {
         // Sensor frame: +Y forward = optical z.
         self.last_markers().iter().map(|m| scancraft_laser::MarkerHint { u: m.left.x, v: m.left.y, depth_mm: m.position.y }).collect()
+    }
+
+    fn marker_tracker(&self) -> Option<&scancraft_markers::MarkerTracker> {
+        Some(self)
     }
 }
 
@@ -388,7 +396,13 @@ impl PassPipeline {
                 self.depth.observe_markers(&markers);
             }
         }
-        let status = if hint.is_none() && self.pose.as_ref().is_some_and(|p| p.pose_required()) {
+        // Tracking against a stored marker map (Global Marker, step 2): the pass's world is the
+        // map's frame, so the model starts only on a pose the map fixes. A prior (a far pose not
+        // confirmed yet) or a frame without markers would start a world of its own.
+        let waits_for_map = self.tracks_marker_map() && !tracker.has_model() && !hint.is_some_and(|h| h.kind == HintKind::Fixed);
+        let status = if waits_for_map {
+            tracker.skip_frame_as_lost()
+        } else if hint.is_none() && self.pose.as_ref().is_some_and(|p| p.pose_required()) {
             tracker.skip_frame_as_lost()
         } else if pose_led {
             tracker.register_pose_led(&geometry.cloud, geometry.depth.as_ref(), hint, fuse)
@@ -411,6 +425,32 @@ impl PassPipeline {
             c.observe(frame, &pose);
         }
         Some(status)
+    }
+
+    /// Marker map capture (Global Marker, step 1): only the marker tracker sees the frame; its
+    /// map grows and every observation is kept for the refinement, the scanner's path is
+    /// followed from the fixed marker poses, and no surface is computed or fused. `None` for a
+    /// repeated IR pair or without a marker tracker.
+    pub fn markers_only(&mut self, frame: &SensorFrame, tracker: &mut Tracker) -> Option<TrackingStatus> {
+        let pose = self.pose.as_mut().filter(|p| p.marker_tracker().is_some())?;
+        if pose.repeats_previous(frame) {
+            return None;
+        }
+        let hint = pose.estimate(frame, &FrameGeometry::default(), &tracker.current_pose);
+        let status = tracker.follow_pose(hint);
+        pose.observe(frame, &status);
+        Some(status)
+    }
+
+    /// True if this pipeline tracks against a stored marker map (a fixed map).
+    pub fn tracks_marker_map(&self) -> bool {
+        self.pose.as_ref().and_then(|p| p.marker_tracker()).is_some_and(|m| m.mode() == scancraft_markers::MapMode::Fixed)
+    }
+
+    /// The marker tracker's map and recorded observations (Marker / Global Marker tracking), for
+    /// the app to show the map and to refine it when a marker map capture ends.
+    pub fn marker_handles(&self) -> Option<(scancraft_markers::SharedMarkerMap, scancraft_markers::SharedObservations)> {
+        self.pose.as_ref().and_then(|p| p.marker_tracker()).map(|m| (m.map(), m.observations()))
     }
 
     /// Gives freshly fused points (`Tracker::take_new_points`) the colour of the frame that
@@ -466,6 +506,23 @@ pub struct PipelineOptions {
     pub turntable: TurntableConfig,
     /// Laser-line modes: where the planes come from.
     pub laser: LaserPlanesChoice,
+    /// Global Marker tracking: which step of the workflow this pass is.
+    pub global_markers: GlobalMarkerStep,
+}
+
+/// The step of the Global Marker workflow a pass with Global Marker tracking runs
+/// (`docs/architecture/scan-modes.md` section 4).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub enum GlobalMarkerStep {
+    /// No stored map chosen: a growing map with every observation recorded, the surface fused
+    /// as in Marker tracking (Global Marker step 1 without a separate capture).
+    #[default]
+    Build,
+    /// Step 1, the marker map capture: the same growing map, markers only
+    /// ([`PassPipeline::markers_only`]); the app refines and stores the map when it ends.
+    CaptureMap,
+    /// Step 2: track against this stored map, unchanged; the pass lands in the map's frame.
+    Track(scancraft_markers::MarkerMap),
 }
 
 /// The pipeline for a scan configuration, or why there is none yet.
@@ -520,10 +577,12 @@ pub fn pipeline_with(config: &ScanConfig, min_mm: f32, max_mm: f32, options: &Pi
             Some(Box::new(dots::DotsPose::new(lo, hi, true)))
         }
         TrackingMode::Feature => None,
-        // Marker tracking; Global Marker defaults to phase 1 (build + record), phase 2 is built by
-        // the app from a saved map (`scancraft_markers::GlobalMarkerSession::phase2`).
+        // Marker tracking; Global Marker runs the step `options.global_markers` names.
         TrackingMode::Marker => Some(Box::new(scancraft_markers::MarkerTracker::new(marker_config(config.light)))),
-        TrackingMode::GlobalMarker => Some(Box::new(scancraft_markers::GlobalMarkerSession::phase1(marker_config(config.light)))),
+        TrackingMode::GlobalMarker => Some(Box::new(match &options.global_markers {
+            GlobalMarkerStep::Build | GlobalMarkerStep::CaptureMap => scancraft_markers::GlobalMarkerSession::phase1(marker_config(config.light)),
+            GlobalMarkerStep::Track(map) => scancraft_markers::GlobalMarkerSession::phase2_with(marker_config(config.light), map.clone()),
+        })),
         TrackingMode::Color => Some(Box::new(color::ColorPoseEstimator::new(min_mm, max_mm))),
     };
     // Color tracking implies colour recording (docs/architecture/scan-sessions.md section 4).
