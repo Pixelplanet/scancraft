@@ -61,6 +61,9 @@ ChangesAssociations=yes
 ; close, and a silent setup (/VERYSILENT) would abort instead of closing ScanCraft.
 ; The default CloseApplicationsFilter covers the .exe and .dll files Setup replaces.
 CloseApplications=yes
+; A log of every run in %TEMP% ("Setup Log <date> #<n>.txt"), so a failed or odd install can be
+; looked at afterwards (/LOG=<file> picks another place).
+SetupLogging=yes
 ; Do not silently start ScanCraft again after an update: only one program may use the scanner,
 ; and the user starts it when ready.
 RestartApplications=no
@@ -113,7 +116,16 @@ Root: HKA; Subkey: "Software\Classes\ScanCraft.Bundle\DefaultIcon"; ValueType: s
 Root: HKA; Subkey: "Software\Classes\ScanCraft.Bundle\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\scancraft.exe"" ""%1"""; Tasks: assoc
 
 [Run]
-Filename: "{app}\scancraft.exe"; Description: "Start ScanCraft"; Flags: nowait postinstall skipifsilent
+; For the current user Setup runs without elevation and starts ScanCraft itself. For all users
+; Setup runs elevated, and a postinstall entry normally starts the program as the user who
+; started Setup through Inno's spawn server (the first, non-elevated Setup process). On
+; 2026-12-09 that process was gone by the end of an all-users install ("Internal error:
+; CallSpawnServer: Unexpected response: $0" on the last page, cause unknown; its earlier calls
+; in PrepareToInstall worked). Explorer, started from the elevated Setup, hands the program to the
+; desktop's shell, so ScanCraft runs as the signed-in user, not as administrator, without the
+; spawn server.
+Filename: "{app}\scancraft.exe"; Description: "Start ScanCraft"; Flags: nowait postinstall skipifsilent; Check: not IsAdminInstallMode
+Filename: "{win}\explorer.exe"; Parameters: """{app}\scancraft.exe"""; Description: "Start ScanCraft"; Flags: nowait postinstall skipifsilent runascurrentuser; Check: IsAdminInstallMode
 
 [Code]
 const
