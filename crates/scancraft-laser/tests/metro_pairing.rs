@@ -262,7 +262,7 @@ fn pairing_mode_parses_the_environment_values() {
     assert_eq!(PairingMode::parse("metro+planes"), Some(PairingMode::MetroPlusPlanes));
     assert_eq!(PairingMode::parse("metro + planes"), Some(PairingMode::MetroPlusPlanes));
     assert_eq!(PairingMode::parse("off"), None);
-    assert_eq!(PairingMode::default(), PairingMode::Planes);
+    assert_eq!(PairingMode::default(), PairingMode::Metro, "the factory model is the default; planes only without it");
 }
 
 #[test]

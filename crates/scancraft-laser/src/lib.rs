@@ -39,12 +39,15 @@ pub const PAIRING_ENV: &str = "SCANCRAFT_LASER_PAIRING";
 /// one light plane).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PairingMode {
-    /// ScanCraft's calibrated light planes (the default, unchanged behaviour).
-    #[default]
+    /// ScanCraft's calibrated light planes (used when the scanner gives no factory model).
     Planes,
     /// The scanner's own UV-to-UV model (`metroExtra.bin`): a candidate fits if its right samples
     /// land on the column the model predicts for one of the 15 lines. Lines the model does not
-    /// explain are dropped.
+    /// explain are dropped. The default since 2026-12-09: on two real Cross Lines + Marker passes
+    /// (replayed with the per-surfel view-spread filter) it gave one consistent surface where the
+    /// best calibrated plane set gave a second, shifted copy in part of the pass, with 3-21 % more
+    /// points, and it needs no calibration from markers.
+    #[default]
     Metro,
     /// The model first; a candidate no model line explains is tested against the calibrated planes
     /// that are not within [`METRO_PLANE_TOL_DEG`] / [`METRO_PLANE_TOL_MM`] of a model plane.

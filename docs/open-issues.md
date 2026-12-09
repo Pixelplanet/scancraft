@@ -1124,6 +1124,14 @@ steps `4fa5cfa`.
       (`PAIRINGS_SAVE_EVERY` was the only writer, so a pass that collected fewer lost them); a
       refinement still running is waited for (up to 10 s) and applied, else the stored set stays
       not final and the next pass refines it. Real-data re-measurement on the recordings open.
+  - *Factory laser model (2026-12-09, later):* `metroExtra.bin` (written to the scanner by Revo's
+    one-time glass-plate calibration) is decoded (`scancraft_laser::metro`, laser.md §4) and pairs
+    the lines directly (`PairingMode::Metro`, now the default when the scanner gives the model; no
+    marker calibration needed). With the per-surfel view-spread output rule, replays of the two
+    passes of 2026-12-09 evening: model pairing one consistent surface (79 024 / 77 363 points),
+    the best plane set (48 planes) 76 870 / 63 767 points with a shifted second copy of the inner
+    ring in the late frames; before both changes 98 416 / 92 366 points with stray lines all round
+    (single-frame points 6.8 % / 5.7 %, now 0.5 %). Not yet tried live.
   - *Setup could not close ScanCraft* while its Save question was open: the question stayed
     behind Setup. A refused close request now brings the window to the front (restore, a
     topmost toggle, focus, taskbar flash: `main.rs::come_forward`). Not yet tried with Setup.
