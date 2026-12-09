@@ -843,6 +843,9 @@ pub struct ScanCraftApp {
     paused_flag: Arc<AtomicBool>,
     /// The pass the next capture continues, if any.
     continue_pass: Option<u32>,
+    /// What the running capture's start hid so only its new pass shows (`hide_for_new_pass`):
+    /// shown again only when the capture ends without keeping its pass.
+    hidden_for_capture: Option<HiddenForCapture>,
     /// The marker map the running capture's pass had when the capture started (Continue Pass):
     /// the new capture's marker tracker starts empty, so its map is merged into this one.
     capture_markers: Vec<project::PassMarker>,
@@ -1091,6 +1094,7 @@ impl ScanCraftApp {
             camera_from_preset: false,
             paused_flag: Arc::new(AtomicBool::new(false)),
             continue_pass: None,
+            hidden_for_capture: None,
             capture_markers: Vec::new(),
             marker_maps: marker_map_ops::MarkerMaps::open(marker_map_ops::default_dir()),
             marker_use: Default::default(),
@@ -2019,6 +2023,8 @@ impl ScanCraftApp {
                     let continued = self.continue_pass.take().and_then(|id| self.passes.iter_mut().find(|p| p.id == id));
                     let mut dropped_choice: Option<String> = None;
                     let mut model_basis = None;
+                    let mut hid_others = false;
+                    self.hidden_for_capture = None;
                     let (id, tracker, verb) = match continued {
                         Some(pass) => {
                             pass.layer.visible = true;
@@ -2069,6 +2075,15 @@ impl ScanCraftApp {
                             } else {
                                 AlignState::Unaligned
                             };
+                            // A pass in its own frame does not line up with the others until it
+                            // is aligned: only it is shown while it is scanned. A Same Position
+                            // pass that starts on the placed passes, and a Global Marker pass on
+                            // a map other placed passes share, are in the project frame: the
+                            // others stay. A marker map capture keeps no pass.
+                            let lines_up = same_map.is_some() || meta.alignment == AlignState::Locating;
+                            if !lines_up && !self.marker_maps.capturing() {
+                                hid_others = self.hide_for_new_pass();
+                            }
                             let name = if self.marker_maps.capturing() { "Marker map capture".to_string() } else { format!("Pass {id}") };
                             self.passes.push(ScanPass {
                                 id,
@@ -2136,11 +2151,12 @@ impl ScanCraftApp {
                         }
                         // `ended` drops here: the registry entry goes and the app is told.
                     });
+                    let hidden = if hid_others { HIDDEN_WHILE_SCANNING } else { "" };
                     match &start.not_recorded {
                         _ if self.marker_maps.capturing() => self.say(Tone::Normal, "Capturing a marker map · move around the work area so every marker is seen from several sides"),
-                        Some(why) => self.say(Tone::Warning, format!("{verb} pass {id} · raw streams not recorded: {why}")),
-                        None if start.target.is_some() => self.say(Tone::Normal, format!("{verb} pass {id} · recording the raw stream")),
-                        None => self.say(Tone::Normal, format!("{verb} pass {id}")),
+                        Some(why) => self.say(Tone::Warning, format!("{verb} pass {id} · raw streams not recorded: {why}{hidden}")),
+                        None if start.target.is_some() => self.say(Tone::Normal, format!("{verb} pass {id} · recording the raw stream{hidden}")),
+                        None => self.say(Tone::Normal, format!("{verb} pass {id}{hidden}")),
                     }
                 }
                 DeviceEvent::ScanFailed(e) => {
@@ -2587,6 +2603,31 @@ impl ScanCraftApp {
     /// the only thing shown, or a pass was deleted — the merged model comes back (if it remains),
     /// or else the passes. `remember_for_undo`: what was revealed this way (an undo), to hide it
     /// again when a later redo brings the mesh back; a plain step reveals without remembering.
+    /// A new pass in its own frame is starting: hides every shown pass, the merged model and the
+    /// mesh, so the live pass is seen alone (it would not line up with them). Remembers what it
+    /// hid in case the capture keeps no pass. Shown / hidden is no history step, so this is none
+    /// either. Returns whether anything was hidden.
+    fn hide_for_new_pass(&mut self) -> bool {
+        let mut hidden = HiddenForCapture::default();
+        if let Some(m) = self.merged.as_mut().filter(|m| m.layer.visible) {
+            m.layer.visible = false;
+            hidden.merged = true;
+        }
+        if let Some(m) = self.mesh.as_mut().filter(|m| m.visible) {
+            m.visible = false;
+            hidden.mesh = true;
+        }
+        for p in self.passes.iter_mut().filter(|p| p.layer.visible) {
+            p.layer.visible = false;
+            hidden.passes.push(p.id);
+        }
+        let any = hidden.merged || hidden.mesh || !hidden.passes.is_empty();
+        if any {
+            self.hidden_for_capture = Some(hidden);
+        }
+        any
+    }
+
     pub(crate) fn reveal_something(&mut self, remember_for_undo: bool) {
         let shown = self.mesh.as_ref().is_some_and(|m| m.visible) || self.merged.as_ref().is_some_and(|m| m.layer.visible) || self.passes.iter().any(|p| p.layer.visible);
         // What an earlier reveal showed is hidden again only when a redo brings the mesh back;
@@ -4891,6 +4932,26 @@ impl ScanCraftApp {
             }
         }
         self.passes.retain(|p| p.layer.len() > 0 || Some(p.id) != finished || kept_empty);
+        // What the start hid for the new pass stays hidden (the user shows it again when wanted),
+        // unless the pass is gone: then the view is as it was before the capture.
+        if let Some(hidden) = self.hidden_for_capture.take() {
+            if !finished.is_some_and(|id| self.passes.iter().any(|p| p.id == id)) {
+                if hidden.merged {
+                    if let Some(m) = &mut self.merged {
+                        m.layer.visible = true;
+                    }
+                }
+                if hidden.mesh {
+                    if let Some(m) = &mut self.mesh {
+                        m.visible = true;
+                    }
+                }
+                for p in self.passes.iter_mut().filter(|p| hidden.passes.contains(&p.id)) {
+                    p.layer.visible = true;
+                }
+            }
+        }
+        self.reveal_something(false);
         // A pass set aside as empty (or dropped) takes no late frame: it would be a pass with
         // points that the merge ignores and nothing placed.
         if let Some(id) = finished.filter(|id| !kept_empty && self.scan_workers.running(*id) > 0 && self.passes.iter().any(|p| p.id == *id)) {
@@ -4901,6 +4962,17 @@ impl ScanCraftApp {
         self.fit_view();
         (points, kept_empty)
     }
+}
+
+/// Added to the status line when a new pass's start hid the rest (`hide_for_new_pass`).
+const HIDDEN_WHILE_SCANNING: &str = " · earlier passes hidden while scanning; show them with the eye in the browser";
+
+/// What a capture's start hid so its new pass is seen alone.
+#[derive(Clone, Debug, Default)]
+struct HiddenForCapture {
+    merged: bool,
+    mesh: bool,
+    passes: Vec<u32>,
 }
 
 /// The status line after the optional mem4 download: a failure is a note about the optional
@@ -13601,6 +13673,99 @@ mod tests {
         settle_capture(&mut app, id);
         assert_eq!(app.passes.len(), 1);
         assert_eq!(capture_of(&app, id).lock().unwrap().record.captures.len(), 2, "one record, two sessions");
+    }
+
+    /// Starts a capture and waits for it to run; returns the pass it fills.
+    fn start_running(app: &mut ScanCraftApp, continue_id: Option<u32>) -> u32 {
+        match continue_id {
+            Some(id) => app.continue_scan(id),
+            None => app.start_scan(),
+        }
+        pump(app, Duration::from_secs(60), "the capture to start", &|a| a.capture == Capture::Running && a.active_pass.is_some());
+        app.active_pass.unwrap()
+    }
+
+    /// Waits for `frames` more tracked frames of pass `id`, then stops cleanly.
+    fn stop_after(app: &mut ScanCraftApp, id: u32, frames: usize) {
+        let before = logged(app, id);
+        pump(app, Duration::from_secs(120), "frames to be tracked", &|a| logged(a, id) >= before + frames);
+        app.stop_scan();
+        pump(app, Duration::from_secs(60), "the capture to stop", &|a| a.capture == Capture::Idle);
+        settle_capture(app, id);
+    }
+
+    fn shown(app: &ScanCraftApp, id: u32) -> bool {
+        app.passes.iter().find(|p| p.id == id).is_some_and(|p| p.layer.visible)
+    }
+
+    /// A new pass in its own frame (Moved) is scanned alone: the earlier passes are hidden at its
+    /// start, once said in the status line, without a history step, and stay hidden after the
+    /// stop. Continuing a pass hides nothing, and a Same Position pass (it starts on the placed
+    /// passes, so it lines up with them) keeps them shown.
+    #[test]
+    fn a_new_pass_hides_the_earlier_ones_but_continuing_and_same_position_do_not() {
+        let mut app = app();
+        simulator(&mut app, scancraft_driver::mock::MockMotion { period_ms: 60, ..Default::default() });
+        let first = start_running(&mut app, None);
+        assert!(!app.status.contains("earlier passes hidden"), "nothing to hide: {}", app.status);
+        stop_after(&mut app, first, 6);
+        assert!(shown(&app, first));
+
+        // A second pass, the object moved: only the live pass shows.
+        app.next_start = crate::project::PassStart::Moved;
+        let steps = app.history.timeline().len();
+        let second = start_running(&mut app, None);
+        assert_ne!(second, first);
+        assert!(!shown(&app, first) && shown(&app, second), "only the new pass is shown while scanning");
+        assert!(app.status.contains("earlier passes hidden while scanning"), "{}", app.status);
+        assert_eq!(app.history.timeline().len(), steps, "hiding is no history step");
+        stop_after(&mut app, second, 6);
+        assert!(!shown(&app, first) && shown(&app, second), "after the stop the passes stay as they are");
+
+        // Continuing the second pass with the first shown again: nothing new is hidden.
+        app.passes.iter_mut().find(|p| p.id == first).unwrap().layer.visible = true;
+        assert_eq!(start_running(&mut app, Some(second)), second);
+        assert!(shown(&app, first) && shown(&app, second), "Continue hides nothing");
+        assert!(!app.status.contains("earlier passes hidden"), "{}", app.status);
+        stop_after(&mut app, second, 4);
+
+        // A Same Position pass registers into the project frame: the others stay shown.
+        app.next_start = crate::project::PassStart::SamePosition;
+        let third = start_running(&mut app, None);
+        assert_eq!(app.passes.iter().find(|p| p.id == third).unwrap().meta.start, crate::project::PassStart::SamePosition);
+        assert!(shown(&app, first) && shown(&app, second) && shown(&app, third), "a Same Position pass lines up with the placed passes");
+        assert!(!app.status.contains("earlier passes hidden"), "{}", app.status);
+        stop_after(&mut app, third, 4);
+        assert!(app.passes.iter().all(|p| p.layer.visible));
+    }
+
+    /// The start hides the merged model and the mesh too; a capture that keeps no pass (nothing
+    /// caught, nothing recorded) shows again what it hid, so the view is never left empty.
+    #[test]
+    fn a_new_pass_hides_the_merged_model_and_mesh_and_a_dropped_pass_shows_them_again() {
+        let mut app = with_results();
+        let g = app.generation();
+        app.merged = Some(MergedLayer::new(PointCloud::from_points(vec![Point3D::new([0.0; 3])]), g, vec![1, 2], "Merged".into()));
+        app.merged.as_mut().unwrap().layer.visible = false;
+        app.passes[1].layer.visible = false;
+        assert!(app.hide_for_new_pass());
+        assert!(!app.mesh.as_ref().unwrap().visible && app.passes.iter().all(|p| !p.layer.visible));
+        // A new, empty pass that catches nothing is dropped at the stop.
+        add_pass(&mut app, 3, AlignState::Unaligned);
+        app.passes[2].layer = CloudLayer::new(PointCloud::new(), app.generation());
+        app.active_pass = Some(3);
+        app.capture = Capture::Running;
+        let (points, kept_empty) = app.finish_capture();
+        assert_eq!((points, kept_empty), (0, false));
+        assert!(!app.passes.iter().any(|p| p.id == 3));
+        assert!(app.mesh.as_ref().unwrap().visible && shown(&app, 1), "what was shown before is shown again");
+        assert!(!shown(&app, 2) && !app.merged.as_ref().unwrap().layer.visible, "what was hidden before stays hidden");
+        // Nothing shown at all to hide: nothing to say.
+        for p in &mut app.passes {
+            p.layer.visible = false;
+        }
+        app.mesh.as_mut().unwrap().visible = false;
+        assert!(!app.hide_for_new_pass());
     }
 
     #[test]
