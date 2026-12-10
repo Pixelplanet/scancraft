@@ -1209,8 +1209,9 @@ steps `4fa5cfa`.
     time over ±K poses (default K = 6; `SCANCRAFT_POSE_SMOOTH=0` off, `SCANCRAFT_POSE_SMOOTH_K`
     the lag) and `PassPipeline` holds the geometry of the last K frames: the live pose and the
     pose chain stay the raw marker pose, the points are fused K frames later at the smoothed one.
-    A gap or relocalisation ends the segment and `finish` flushes the held frames with one-sided
-    fits, so no frame is lost; dense depth passes are unchanged. Synthetic 0.2 mm step with the
+    A gap, a relocalisation or a device-time jump over 1 s (a pause) ends the segment and `finish`
+    flushes the held frames with one-sided fits, so no frame is lost; dense depth passes are
+    unchanged. Synthetic 0.2 mm step with the
     marker noise tuned to a 0.1 mm raw frame offset (5 seeds): offset std 0.100 → 0.055 / 0.047 /
     0.039 mm and step width 0.095 → 0.048 / 0.038 / 0.036 mm at 28 fps for K = 3 / 5 / 8 (80 fps:
     0.100 → 0.059 / 0.045 / 0.040 mm, 0.098 → 0.053 / 0.044 / 0.038 mm); a 90 deg/s fast turn
