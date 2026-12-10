@@ -80,6 +80,10 @@ fn main() {
     let noise_split = std::env::var("NOISE_SPLIT").is_ok_and(|v| v != "0");
     let raw_ply = raw_ply || noise_split;
     let mut raw_world: Vec<([f32; 3], u32)> = Vec::new();
+    // NOISE_SPLIT with smoothing: the raw pose each frame's points were placed with, and the
+    // pose the smoother fused the frame at, so the same points can be shown at both.
+    let mut raw_pose: std::collections::HashMap<u64, scancraft_core::Transform> = std::collections::HashMap::new();
+    let mut smoothed_pose: std::collections::HashMap<u64, scancraft_core::Transform> = std::collections::HashMap::new();
     let mut emitted_frames: Vec<u64> = Vec::new();
     let mut last_frame_index = 0u64;
     let (mut n, mut with) = (0usize, 0usize);
@@ -104,6 +108,9 @@ fn main() {
         let emitted = pipe.take_smoothed_poses();
         let fused_tag = emitted.first().map_or(frame.frame_index, |e| e.frame_index) as u32;
         emitted_frames.extend(emitted.iter().map(|e| e.frame_index));
+        for e in &emitted {
+            smoothed_pose.insert(e.frame_index, e.pose);
+        }
         last_frame_index = frame.frame_index;
         // Drained every frame so which frame the new points came from is known (a merge job
         // left running would otherwise land them with a later frame).
@@ -111,6 +118,7 @@ fn main() {
         let new = tracker.take_new_points();
         if raw_ply {
             if let Some(st) = status.as_ref().filter(|s| matches!(s.state, scancraft_slam::TrackingState::Tracking)) {
+                raw_pose.insert(frame.frame_index, st.current_pose);
                 for p in &pts {
                     let w = st.current_pose.transform_point3(glam::Vec3::from_array(*p));
                     raw_world.push((w.to_array(), frame.frame_index as u32));
@@ -135,7 +143,11 @@ fn main() {
     pipe.finish(&mut tracker);
     tracker.flush();
     let tail = tracker.take_new_points();
-    let tail_tag = pipe.take_smoothed_poses().first().map_or(last_frame_index, |e| e.frame_index) as u32;
+    let tail_emissions = pipe.take_smoothed_poses();
+    let tail_tag = tail_emissions.first().map_or(last_frame_index, |e| e.frame_index) as u32;
+    for e in &tail_emissions {
+        smoothed_pose.insert(e.frame_index, e.pose);
+    }
     for p in &tail {
         fused.push((p.position, tail_tag));
     }
@@ -174,6 +186,16 @@ end_header", surface.len()).unwrap();
     if noise_split {
         let fused_world: Vec<glam::Vec3> = fused.iter().map(|(p, _)| glam::Vec3::from_array(*p)).collect();
         let raw_tagged: Vec<(glam::Vec3, u64)> = raw_world.iter().map(|(p, f)| (glam::Vec3::from_array(*p), *f as u64)).collect();
+        // The same raw points placed with the pose the smoother fused the frame at (equal to the
+        // raw pose where there was nothing to smooth, or smoothing is off).
+        let raw_smoothed: Vec<(glam::Vec3, u64)> = raw_world
+            .iter()
+            .filter_map(|(p, f)| {
+                let (pr, ps) = (raw_pose.get(&(*f as u64))?, smoothed_pose.get(&(*f as u64))?);
+                let sensor = pr.inverse().transform_point3(glam::Vec3::from_array(*p));
+                Some((ps.transform_point3(sensor), *f as u64))
+            })
+            .collect();
         let fused_tagged: Vec<(glam::Vec3, u64)> = fused.iter().map(|(p, f)| (glam::Vec3::from_array(*p), *f as u64)).collect();
         let max_regions = std::env::var("REGIONS").ok().and_then(|v| v.parse().ok()).unwrap_or(3usize);
         let plane_tol = std::env::var("PLANE_TOL").ok().and_then(|v| v.parse().ok()).unwrap_or(0.08f32);
@@ -182,6 +204,7 @@ end_header", surface.len()).unwrap();
         println!("\n== NOISE_SPLIT: {} flat regions of the fused surface, mm ==", regions.len());
         for (i, r) in regions.iter().enumerate() {
             let raw = scancraft_pipeline::laser_noise::split_stats(r, &raw_tagged, min_points, 0.5);
+            let smooth = scancraft_pipeline::laser_noise::split_stats(r, &raw_smoothed, min_points, 0.5);
             let fus = scancraft_pipeline::laser_noise::split_stats(r, &fused_tagged, min_points, 0.5);
             println!(
                 "region {i}: {} fused points, quad rms {:.3}, u {:.1}..{:.1}, v {:.1}..{:.1}",
@@ -191,6 +214,12 @@ end_header", surface.len()).unwrap();
                 "  raw   : {} frames, inside one frame {:.4}, frame offset std {:.4} (median {:.4}, bias {:+.4})",
                 raw.frames, raw.inside_frame_mm, raw.frame_offset_std_mm, raw.frame_offset_median_mm, raw.frame_offset_bias_mm
             );
+            if !raw_smoothed.is_empty() {
+                println!(
+                    "  raw @ smoothed pose : {} frames, inside one frame {:.4}, frame offset std {:.4} (median {:.4}, bias {:+.4})",
+                    smooth.frames, smooth.inside_frame_mm, smooth.frame_offset_std_mm, smooth.frame_offset_median_mm, smooth.frame_offset_bias_mm
+                );
+            }
             println!(
                 "  fused : {} frames, inside one frame {:.4}, frame offset std {:.4} (median {:.4}, bias {:+.4})",
                 fus.frames, fus.inside_frame_mm, fus.frame_offset_std_mm, fus.frame_offset_median_mm, fus.frame_offset_bias_mm

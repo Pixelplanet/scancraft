@@ -56,7 +56,7 @@ pub struct SmoothedPose {
     pub device_ms: u64,
     /// World <- sensor, smoothed.
     pub pose: Transform,
-    /// Samples the (final) fit used.
+    /// Samples the fit's window held (of which `outliers` were left out of the fit).
     pub window: usize,
     /// Samples left out as outliers, 0 when none was.
     pub outliers: usize,
