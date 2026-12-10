@@ -81,6 +81,13 @@ project                       passes, alignments, outputs
 ```
 
 - Each light source is a **depth source** module; each tracking mode a **tracker** behind one trait. A pass instantiates the pair its mode requires. New vendors add drivers; new modes add a depth source or tracker without touching the others.
+- **Per-frame parallelism (2026-12-10):** the stateless, expensive parts of a frame (laser-line
+  extraction in both images, marker detection, dense-depth back-projection) run on a small worker
+  pool ahead of the sequential stage (`scancraft_pipeline::ParallelFrames`,
+  `DepthSource::preparer` / `PoseEstimator::preparer`). Pairing, pose solving, tracking and fusion
+  stay on one thread and see frames in arrival order, so results are identical to a sequential
+  run. The live worker drops the oldest waiting frames when the window is full (newest-frame
+  policy). Design, numbers and limits: `docs/reports/2026-12-10-parallel-frames.md`.
 - Driver work per mode: device setup sequence, stream format, decoding into `SensorFrame`. Host work: the depth source / tracker.
 - **Raw recordings** are kept per pass (`pass-<id>/raw.bin`, section 8) so a pass can be re-processed with improved algorithms; `SCANCRAFT_RECORD_DIR` still records elsewhere when the project's recording is off.
 

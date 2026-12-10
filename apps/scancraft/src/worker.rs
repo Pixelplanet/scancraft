@@ -291,6 +291,119 @@ pub struct MarkerPlan {
 /// Process scan frames until the channel closes or the UI drops its receiver, and say why it
 /// ended. The tracker belongs to the pass and outlives this worker; while `paused` is set frames
 /// are previewed but not registered, so the model only changes while the user is capturing.
+/// One frame handed to the scan worker, in arrival order.
+struct FeedFrame {
+    frame: SensorFrame,
+    /// Stateless work done ahead on the frame pool, if any ([`scancraft_pipeline::PreparedFrame`]).
+    prepared: Option<scancraft_pipeline::PreparedFrame>,
+    /// Capture-log time when the frame arrived (`tracking.csv`'s `host_ms`).
+    host_ms: Option<u64>,
+    /// Device frames received for this one (1 + those dropped for the newest-frame policy).
+    received: u64,
+}
+
+/// The worker's frame source: the device channel directly, or through a frame pool that prepares
+/// frames on worker threads while the sequential stage works on earlier ones.
+struct FrameFeed {
+    pool: Option<scancraft_pipeline::ParallelFrames>,
+    /// `host_ms` of submitted frames, in submission order (results come back in that order).
+    hosts: VecDeque<Option<u64>>,
+    /// Frames dropped for the newest-frame policy since the last returned frame.
+    pending_skipped: u64,
+}
+
+/// Adds `received` frames to the capture record, `skipped` of them dropped for a newer one, and
+/// returns the log time.
+fn record_arrival(capture: Option<&(crate::capture::SharedCapture, usize)>, received: u64, skipped: u64) -> Option<u64> {
+    let (c, seg) = capture?;
+    let mut log = c.lock().ok()?;
+    let ms = log.now_ms();
+    let f = &mut log.record.captures.get_mut(*seg)?.frames;
+    f.received += received;
+    f.skipped_for_newer += skipped;
+    Some(ms)
+}
+
+impl FrameFeed {
+    fn new(pool: Option<scancraft_pipeline::ParallelFrames>) -> Self {
+        Self { pool, hosts: VecDeque::new(), pending_skipped: 0 }
+    }
+
+    /// The next frame to process, waiting for the device if nothing is in flight. `None` when the
+    /// device channel has ended.
+    async fn next(&mut self, frames: &mut mpsc::Receiver<SensorFrame>, capture: Option<&(crate::capture::SharedCapture, usize)>) -> Option<FeedFrame> {
+        loop {
+            if let Some(pool) = self.pool.as_mut() {
+                // Take what the device has waiting without blocking. When more arrived than the
+                // window has room for, keep the newest (the live worker has always worked on the
+                // newest frame; the older ones are dropped and counted).
+                let mut waiting: Vec<SensorFrame> = Vec::new();
+                while let Ok(frame) = frames.try_recv() {
+                    waiting.push(frame);
+                }
+                let total = waiting.len();
+                let room = pool.window().saturating_sub(pool.inflight());
+                let kept = if total > room { waiting.split_off(total - room) } else { waiting };
+                let dropped = (total - kept.len()) as u64;
+                self.pending_skipped += dropped;
+                let now = record_arrival(capture, total as u64, dropped);
+                for frame in kept {
+                    self.hosts.push_back(now);
+                    if pool.try_submit(frame).is_none() {
+                        self.hosts.pop_back();
+                    }
+                }
+                if pool.inflight() > 0 {
+                    let input = pool.next()?;
+                    let host_ms = self.hosts.pop_front().flatten();
+                    let skipped = std::mem::take(&mut self.pending_skipped);
+                    return Some(FeedFrame { frame: input.frame, prepared: input.prepared, host_ms, received: 1 + skipped });
+                }
+            }
+            // Nothing in flight: take the next device frame, waiting if needed.
+            let Some(frame) = frames.recv().await else { return None };
+            match self.pool.as_mut() {
+                Some(pool) => {
+                    self.hosts.push_back(record_arrival(capture, 1, 0));
+                    if pool.try_submit(frame).is_none() {
+                        self.hosts.pop_back();
+                    }
+                }
+                None => {
+                    // Sequential: always work on the newest frame.
+                    let mut frame = frame;
+                    let mut skipped = 0u64;
+                    while let Ok(newer) = frames.try_recv() {
+                        frame = newer;
+                        skipped += 1;
+                    }
+                    let host_ms = record_arrival(capture, skipped + 1, skipped);
+                    return Some(FeedFrame { frame, prepared: None, host_ms, received: skipped + 1 });
+                }
+            }
+        }
+    }
+}
+
+/// The frame pool for a pipeline, sized from this machine's cores (test switches
+/// `SCANCRAFT_FRAME_WORKERS`, `SCANCRAFT_FRAME_WINDOW`). `None` for a pipeline with nothing to
+/// prepare (turntable filter, host stereo, dots).
+fn frame_pool(pipeline: &scancraft_pipeline::PassPipeline) -> Option<scancraft_pipeline::ParallelFrames> {
+    let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    // The laser modes spend most of a frame in line extraction and marker detection and get the
+    // whole machine; dense depth only has the back-projection, which a few threads already hide.
+    let heavy = pipeline.depth.name() == "laser lines";
+    let cap = if heavy { 12 } else { 4 };
+    let workers = std::env::var("SCANCRAFT_FRAME_WORKERS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or_else(|| cores.saturating_sub(2).clamp(1, cap));
+    // A second thread per frame only while it does not oversubscribe the machine (the sequential
+    // stage keeps a core of its own).
+    let split_sides = workers * 2 <= cores.saturating_sub(1);
+    let window = std::env::var("SCANCRAFT_FRAME_WINDOW").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(workers + 2).max(1);
+    let preparer = pipeline.preparer(split_sides)?;
+    log::info!("scan worker: frame pool: {workers} threads, window {window}, split images {split_sides}");
+    Some(scancraft_pipeline::ParallelFrames::new(preparer, workers, window, "scancraft-frame"))
+}
+
 pub async fn scan_worker(
     frames: mpsc::Receiver<SensorFrame>,
     ui: mpsc::Sender<ScanUpdate>,
@@ -380,24 +493,18 @@ pub async fn scan_worker_in(
     let (mut incoming, mut processed, mut marker) = (RateWindow::default(), RateWindow::default(), RateWindow::default());
     let mut region_logged = false;
     let mut planes_logged = false;
+    // Stateless per-frame work (line extraction, marker detection, depth back-projection) runs
+    // on a thread pool ahead of this sequential stage. Not with the live AI mask on at the start:
+    // the mask rewrites a frame's depth before this stage sees it (the loop below ignores prepared
+    // work while the mask is on).
+    let mut feed = FrameFeed::new((!map_capture && !live_ai.is_enabled()).then(|| frame_pool(&pipeline)).flatten());
     let reason = loop {
-        let Some(mut frame) = frames.recv().await else { break WorkerEndReason::StreamEnded };
-        incoming.tick(std::time::Instant::now());
-        let mut skipped = 0u64;
-        // Always work on the newest frame.
-        while let Ok(newer) = frames.try_recv() {
+        let Some(FeedFrame { mut frame, prepared, host_ms, received }) = feed.next(&mut frames, capture.as_ref()).await else {
+            break WorkerEndReason::StreamEnded;
+        };
+        for _ in 0..received {
             incoming.tick(std::time::Instant::now());
-            frame = newer;
-            skipped += 1;
         }
-        let host_ms = capture.as_ref().and_then(|(c, seg)| {
-            let mut log = c.lock().ok()?;
-            let ms = log.now_ms();
-            let f = &mut log.record.captures.get_mut(*seg)?.frames;
-            f.received += skipped + 1;
-            f.skipped_for_newer += skipped;
-            Some(ms)
-        });
         processed.tick(std::time::Instant::now());
 
         // Live AI mask: while it is on, a frame is fused only when its depth could be cut to the
@@ -566,6 +673,12 @@ pub async fn scan_worker_in(
             } else {
                 match fuse_depth.as_ref() {
                     Some(cut) => pipeline.process_split(&frame, cut, &mut tracker),
+                    // The live AI mask rewrites the frame's depth before this stage: work prepared
+                    // from the whole frame (dense depth) would be wrong, so it is not used then.
+                    None if !ai_enabled() => match prepared {
+                        Some(prepared) => pipeline.process_prepared(&frame, prepared, &mut tracker),
+                        None => pipeline.process(&frame, &mut tracker),
+                    },
                     None => pipeline.process(&frame, &mut tracker),
                 }
             };
@@ -940,6 +1053,54 @@ pub async fn preview_worker(mut frames: mpsc::Receiver<PreviewFrame>, ui: mpsc::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A preparer that does nothing, for the feed's ordering.
+    struct Nothing;
+    impl scancraft_pipeline::FramePreparer for Nothing {
+        fn prepare(&self, _frame: &SensorFrame) -> Option<scancraft_pipeline::PreparedFrame> {
+            None
+        }
+    }
+
+    fn feed_frames(n: u64) -> mpsc::Receiver<SensorFrame> {
+        let (tx, rx) = mpsc::channel(32);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            for i in 0..n {
+                tx.send(SensorFrame::new(i, i * 10)).await.unwrap();
+            }
+        });
+        drop(tx);
+        rx
+    }
+
+    #[test]
+    fn the_feed_per_frame_keeps_only_the_newest_frame_like_the_old_loop() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut frames = feed_frames(6);
+        let mut feed = FrameFeed::new(None);
+        let first = rt.block_on(feed.next(&mut frames, None)).expect("a frame");
+        assert_eq!(first.frame.frame_index, 5, "the newest waiting frame");
+        assert_eq!(first.received, 6, "all six arrived for this one");
+        assert!(rt.block_on(feed.next(&mut frames, None)).is_none(), "the stream ended");
+    }
+
+    #[test]
+    fn the_feed_keeps_a_window_of_frames_in_order_and_drops_the_oldest_backlog() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut frames = feed_frames(8);
+        let pool = scancraft_pipeline::ParallelFrames::new(Box::new(Nothing), 2, 3, "test-feed");
+        let mut feed = FrameFeed::new(Some(pool));
+        // Eight arrived, the window holds three: the newest three are kept, in order.
+        let mut seen = Vec::new();
+        let mut received = 0;
+        while let Some(f) = rt.block_on(feed.next(&mut frames, None)) {
+            received += f.received;
+            seen.push(f.frame.frame_index);
+        }
+        assert_eq!(seen, vec![5, 6, 7], "the newest three, oldest first");
+        assert_eq!(received, 8, "every arrival is counted once");
+    }
 
     #[test]
     fn the_cut_replaces_the_depth_by_basis_and_a_version_1_pass_always_tracked_on_the_cut() {

@@ -10,7 +10,10 @@
 pub mod color;
 pub mod dots;
 pub mod hybrid;
+pub mod parallel;
 pub mod turntable;
+
+pub use parallel::{ParallelFrames, PreparedInput};
 
 use scancraft_core::{BackProjection, DepthMap, EdgeFilter, Point3D, PointCloud, SensorFrame, Transform};
 use scancraft_driver::{LightSource, ScanConfig, TrackingMode, TurntableMode};
@@ -25,6 +28,66 @@ pub struct FrameGeometry {
     /// The dense depth image the points came from, with intrinsics, if there is one. Enables the
     /// tracker's visibility check.
     pub depth: Option<DepthMap>,
+}
+
+/// One frame's expensive, stateless work, done ahead of the sequential stage on a worker thread
+/// ([`FramePreparer`]). Only the parts that read nothing but the frame and a pipeline's fixed
+/// settings live here; pairing, pose solving, tracking and fusion stay sequential and see the
+/// frames in arrival order, so results do not depend on thread timing.
+pub struct PreparedFrame {
+    /// Whether the depth source has a preparer and it ran for this frame. Then `geometry: None`
+    /// means the frame carries no geometry (no IR pair / depth), not that nothing was prepared.
+    pub geometry_prepared: bool,
+    /// The depth source's work for this frame.
+    pub geometry: Option<PreparedGeometry>,
+    /// The pose estimator's image work for this frame (marker detection), if it has a preparer.
+    pub pose: Option<PreparedPose>,
+}
+
+/// What a [`GeometryPreparer`] extracted from a frame.
+pub enum PreparedGeometry {
+    /// Laser lines: both images extracted, linked and triangulated into candidates.
+    Lines(scancraft_laser::FrameLines),
+    /// Dense depth back-projected to a point cloud.
+    Cloud(PointCloud),
+}
+
+/// What a [`PosePreparer`] extracted from a frame.
+pub enum PreparedPose {
+    /// Marker dots found in both images and triangulated. The pose still needs the previous
+    /// pose, so it is solved on the sequential stage.
+    Markers(scancraft_markers::FrameDetection),
+}
+
+/// Stateless frame preparation that worker threads may run for several frames at once.
+pub trait FramePreparer: Send + Sync {
+    /// `None` if the frame carries nothing this pipeline can prepare; the sequential stage then
+    /// processes the frame as before.
+    fn prepare(&self, frame: &SensorFrame) -> Option<PreparedFrame>;
+}
+
+/// Stateless work of a [`DepthSource`] (see [`FramePreparer`]).
+pub trait GeometryPreparer: Send + Sync {
+    fn prepare(&self, frame: &SensorFrame) -> Option<PreparedGeometry>;
+}
+
+/// Stateless image work of a [`PoseEstimator`] (see [`FramePreparer`]).
+pub trait PosePreparer: Send + Sync {
+    fn prepare(&self, frame: &SensorFrame) -> Option<PreparedPose>;
+}
+
+/// A pipeline's preparers, run as one job per frame on the frame pool.
+struct PipelinePreparer {
+    geometry: Option<Box<dyn GeometryPreparer>>,
+    pose: Option<Box<dyn PosePreparer>>,
+}
+
+impl FramePreparer for PipelinePreparer {
+    fn prepare(&self, frame: &SensorFrame) -> Option<PreparedFrame> {
+        let geometry = self.geometry.as_ref().and_then(|g| g.prepare(frame));
+        let pose = self.pose.as_ref().and_then(|p| p.prepare(frame));
+        (geometry.is_some() || pose.is_some()).then_some(PreparedFrame { geometry_prepared: self.geometry.is_some(), geometry, pose })
+    }
 }
 
 /// Turns sensor frames into geometry: on-device depth, host stereo, laser-line triangulation.
@@ -94,6 +157,18 @@ pub trait DepthSource: Send {
     /// mask is on, or it finds no table; the mask then only narrows what is fused.
     fn selects_volume(&self) -> bool {
         false
+    }
+    /// A stateless extractor for frames of this source, run on worker threads ahead of this
+    /// sequential stage ([`FramePreparer`]). `None` (the default) keeps frames sequential.
+    /// `split_sides`: the frame pool is small enough that this job may use a second thread for
+    /// the other image.
+    fn preparer(&self, _split_sides: bool) -> Option<Box<dyn GeometryPreparer>> {
+        None
+    }
+    /// [`process`](Self::process) with a [`GeometryPreparer`]'s result. The default ignores it
+    /// and calls `process`, so a source without a preparer is never worse off.
+    fn process_prepared(&mut self, frame: &SensorFrame, _prepared: PreparedGeometry) -> Option<FrameGeometry> {
+        self.process(frame)
     }
 }
 
@@ -207,6 +282,24 @@ pub trait PoseEstimator: Send {
     fn marker_tracker(&self) -> Option<&scancraft_markers::MarkerTracker> {
         None
     }
+    /// A stateless preparer for the image work of this estimator (marker detection), run on a
+    /// worker thread ([`FramePreparer`]). `None` (the default) keeps the estimator sequential.
+    /// `split_sides`: see [`DepthSource::preparer`].
+    fn preparer(&self, _split_sides: bool) -> Option<Box<dyn PosePreparer>> {
+        None
+    }
+    /// [`estimate`](Self::estimate) with a [`PosePreparer`]'s result, or without one (the
+    /// default) when the preparation was not possible for this frame.
+    fn estimate_prepared(
+        &mut self,
+        frame: &SensorFrame,
+        geometry: &FrameGeometry,
+        last_pose: &Transform,
+        prepared: Option<PreparedPose>,
+    ) -> Option<PoseHint> {
+        let _ = prepared;
+        self.estimate(frame, geometry, last_pose)
+    }
 }
 
 impl PoseEstimator for scancraft_markers::MarkerTracker {
@@ -236,6 +329,35 @@ impl PoseEstimator for scancraft_markers::MarkerTracker {
 
     fn marker_tracker(&self) -> Option<&scancraft_markers::MarkerTracker> {
         Some(self)
+    }
+
+    fn preparer(&self, split_sides: bool) -> Option<Box<dyn PosePreparer>> {
+        Some(Box::new(MarkerPreparer { detect: scancraft_markers::MarkerDetection::new(self.config.clone(), self.right_cx_offset()), split_sides }))
+    }
+
+    fn estimate_prepared(
+        &mut self,
+        frame: &SensorFrame,
+        _geometry: &FrameGeometry,
+        last_pose: &Transform,
+        prepared: Option<PreparedPose>,
+    ) -> Option<PoseHint> {
+        match prepared {
+            Some(PreparedPose::Markers(detection)) => scancraft_markers::MarkerTracker::estimate_detected(self, frame, detection, last_pose),
+            None => scancraft_markers::MarkerTracker::estimate(self, frame, last_pose),
+        }
+    }
+}
+
+/// Marker detection on the frame pool, from a snapshot of the tracker's settings.
+struct MarkerPreparer {
+    detect: scancraft_markers::MarkerDetection,
+    split_sides: bool,
+}
+
+impl PosePreparer for MarkerPreparer {
+    fn prepare(&self, frame: &SensorFrame) -> Option<PreparedPose> {
+        self.detect.detect_with(frame, self.split_sides).map(PreparedPose::Markers)
     }
 }
 
@@ -272,6 +394,28 @@ impl DepthSource for OnDeviceDepth {
     fn cloud_of_depth(&self, depth: &DepthMap) -> Option<PointCloud> {
         depth.intrinsics?;
         Some(depth.to_point_cloud_with(&BackProjection { min_mm: self.min_mm, max_mm: self.max_mm, edge: self.edge }))
+    }
+
+    fn preparer(&self, _split_sides: bool) -> Option<Box<dyn GeometryPreparer>> {
+        Some(Box::new(DepthPreparer { projection: BackProjection { min_mm: self.min_mm, max_mm: self.max_mm, edge: self.edge } }))
+    }
+
+    fn process_prepared(&mut self, frame: &SensorFrame, prepared: PreparedGeometry) -> Option<FrameGeometry> {
+        let PreparedGeometry::Cloud(cloud) = prepared else { return self.process(frame) };
+        let depth = frame.depth.as_ref().filter(|d| d.intrinsics.is_some())?;
+        (!cloud.is_empty()).then(|| FrameGeometry { cloud, depth: Some(depth.clone()) })
+    }
+}
+
+/// On-device depth back-projected on the frame pool (the back-projection is stateless).
+struct DepthPreparer {
+    projection: BackProjection,
+}
+
+impl GeometryPreparer for DepthPreparer {
+    fn prepare(&self, frame: &SensorFrame) -> Option<PreparedGeometry> {
+        let depth = frame.depth.as_ref().filter(|d| d.intrinsics.is_some())?;
+        Some(PreparedGeometry::Cloud(depth.to_point_cloud_with(&self.projection)))
     }
 }
 
@@ -320,6 +464,35 @@ impl DepthSource for LaserLines {
     fn expect_markers(&mut self) {
         self.0.expect_markers();
     }
+
+    fn preparer(&self, split_sides: bool) -> Option<Box<dyn GeometryPreparer>> {
+        Some(Box::new(LaserPreparer { params: self.0.params.clone(), pattern: self.0.pattern(), split_sides }))
+    }
+
+    fn process_prepared(&mut self, frame: &SensorFrame, prepared: PreparedGeometry) -> Option<FrameGeometry> {
+        let PreparedGeometry::Lines(lines) = prepared else { return self.process(frame) };
+        let result = self.0.process_prepared(frame, lines)?;
+        (!result.cloud.is_empty()).then_some(FrameGeometry { cloud: result.cloud, depth: None })
+    }
+}
+
+/// Laser-line extraction on the frame pool: both images (Steger + chain linking), stateless
+/// (only the depth source's parameters and pattern are read).
+struct LaserPreparer {
+    params: scancraft_laser::LaserParams,
+    pattern: scancraft_laser::Pattern,
+    split_sides: bool,
+}
+
+impl GeometryPreparer for LaserPreparer {
+    fn prepare(&self, frame: &SensorFrame) -> Option<PreparedGeometry> {
+        let lines = if self.split_sides {
+            scancraft_laser::extract_lines_split(frame, &self.params, self.pattern)
+        } else {
+            scancraft_laser::extract_lines(frame, &self.params, self.pattern)
+        };
+        lines.map(PreparedGeometry::Lines)
+    }
 }
 
 /// Depth from host stereo matching of the IR pair (VCSEL Rapid; reusable for Hybrid HD).
@@ -366,6 +539,26 @@ impl PassPipeline {
         self.run(frame, tracker, false)
     }
 
+    /// A stateless per-frame preparer for this pipeline, to run on a frame pool ahead of the
+    /// sequential stage (`scancraft_pipeline::ParallelFrames`). `None` if neither the depth
+    /// source nor the pose estimator has one. `split_sides`: see [`DepthSource::preparer`].
+    ///
+    /// The preparer snapshots the depth source's parameters and the pose estimator's settings;
+    /// the app never changes those while a pass runs. All state that a frame changes (pairing,
+    /// calibration, pose, map) stays with the sequential [`process`](Self::process).
+    pub fn preparer(&self, split_sides: bool) -> Option<Box<dyn FramePreparer>> {
+        let geometry = self.depth.preparer(split_sides);
+        let pose = self.pose.as_ref().and_then(|p| p.preparer(split_sides));
+        (geometry.is_some() || pose.is_some()).then(|| Box::new(PipelinePreparer { geometry, pose }) as Box<dyn FramePreparer>)
+    }
+
+    /// [`process`](Self::process) with the frame's stateless work already done
+    /// ([`FramePreparer`]). Identical results: the sequential stage sees the frames in arrival
+    /// order and keeps every piece of state.
+    pub fn process_prepared(&mut self, frame: &SensorFrame, prepared: PreparedFrame, tracker: &mut Tracker) -> Option<TrackingStatus> {
+        self.run_with(frame, tracker, true, None, Some(prepared))
+    }
+
     /// Whether [`process_split`](Self::process_split) can fuse something other than what it tracks
     /// on: the depth source must be able to make points from a cut of the depth image, and the
     /// frames must not be pose-led (laser lines).
@@ -398,14 +591,21 @@ impl PassPipeline {
             cut.depth = Some(fuse_depth.clone());
             return self.run(&cut, tracker, true);
         }
-        self.run_with(frame, tracker, true, Some(fuse_depth))
+        self.run_with(frame, tracker, true, Some(fuse_depth), None)
     }
 
     fn run(&mut self, frame: &SensorFrame, tracker: &mut Tracker, fuse: bool) -> Option<TrackingStatus> {
-        self.run_with(frame, tracker, fuse, None)
+        self.run_with(frame, tracker, fuse, None, None)
     }
 
-    fn run_with(&mut self, frame: &SensorFrame, tracker: &mut Tracker, fuse: bool, fuse_depth: Option<&DepthMap>) -> Option<TrackingStatus> {
+    fn run_with(
+        &mut self,
+        frame: &SensorFrame,
+        tracker: &mut Tracker,
+        fuse: bool,
+        fuse_depth: Option<&DepthMap>,
+        prepared: Option<PreparedFrame>,
+    ) -> Option<TrackingStatus> {
         if let Some(imu) = frame.imu.filter(|_| !self.depth.sensor_static()) {
             tracker.update_imu(imu);
         }
@@ -413,13 +613,23 @@ impl PassPipeline {
             return None;
         }
         let pose_led = self.depth.pose_led();
-        let geometry = match self.depth.process(frame) {
+        let mut prepared = prepared;
+        let geometry = match prepared.as_mut() {
+            // The depth source's preparer ran; `None` means the frame carries nothing to track
+            // (no IR pair / depth).
+            Some(p) if p.geometry_prepared => p.geometry.take().and_then(|g| self.depth.process_prepared(frame, g)),
+            _ => self.depth.process(frame),
+        };
+        let geometry = match geometry {
             Some(g) => g,
             // No points, but the estimator must still see the frame (`DepthSource::pose_led`).
             None if pose_led && self.pose.is_some() => FrameGeometry::default(),
             None => return None,
         };
-        let hint = self.pose.as_mut().and_then(|p| p.estimate(frame, &geometry, &tracker.current_pose));
+        let hint = self.pose.as_mut().and_then(|p| {
+            let pose_prepared = prepared.as_mut().and_then(|pf| pf.pose.take());
+            p.estimate_prepared(frame, &geometry, &tracker.current_pose, pose_prepared)
+        });
         if let Some(p) = self.pose.as_ref() {
             let markers = p.marker_hints();
             if !markers.is_empty() {
