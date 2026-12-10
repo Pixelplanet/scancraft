@@ -2,7 +2,8 @@
 //! through the app's pipeline and reports, per processed frame, how many line points the depth
 //! source gives and where they lie in the camera frame (z percentiles), plus the world-frame
 //! spread of what the tracker fuses. Writes `frames.csv` and `fused_by_frame.ply` (points
-//! coloured by frame index) to the output folder.
+//! coloured by frame index), `surface.ply` and `surface_n.ply` (the output surfels, the latter
+//! with normals and observation counts) to the output folder.
 //!
 //! `cargo run --release -p scancraft --example laser_frame_stats -- <pass dir> <out dir> [--online]`
 //!   `--online` calibrates the laser planes from the recording instead of using the planes the
@@ -141,6 +142,15 @@ property float z
 end_header", surface.len()).unwrap();
     for p in &surface {
         writeln!(ply, "{} {} {}", p.position[0], p.position[1], p.position[2]).unwrap();
+    }
+    // The output surfels with normals and observation counts: what a pass's cloud carries into
+    // Reconstruct and Merge (`PassSource::surfels`).
+    let surfels = tracker.fused_surfels();
+    let mut ply = std::io::BufWriter::new(std::fs::File::create(out.join("surface_n.ply")).unwrap());
+    writeln!(ply, "ply\nformat ascii 1.0\nelement vertex {}\nproperty float x\nproperty float y\nproperty float z\nproperty float nx\nproperty float ny\nproperty float nz\nproperty uint count\nend_header", surfels.len()).unwrap();
+    for s in &surfels {
+        let n = s.normal.normalize_or_zero();
+        writeln!(ply, "{} {} {} {} {} {} {}", s.position.x, s.position.y, s.position.z, n.x, n.y, n.z, s.count).unwrap();
     }
     println!("{} output surface points", surface.len());
     println!("{n} logged frames, {with} with line points, {} fused points", fused.len());
