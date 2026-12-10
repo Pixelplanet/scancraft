@@ -640,6 +640,9 @@ pub struct CaptureStart {
     pub pass_dir: Option<std::path::PathBuf>,
     /// Why the raw streams are not recorded, when they are not (said to the user).
     pub not_recorded: Option<String>,
+    /// The driver's dropped-frame counters of this session (queue full, newest-frame slot
+    /// replaced), written into the capture record at the worker's end.
+    pub drops: Option<std::sync::Arc<scancraft_driver::FrameDropCounters>>,
 }
 
 /// One processed frame from the scan worker.

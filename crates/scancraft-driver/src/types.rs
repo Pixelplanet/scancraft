@@ -228,3 +228,51 @@ pub enum DeviceParam {
     TurntableSpeed(u8),
     TurntableRotationAngle(f32),
 }
+
+/// Frames a driver lost before they reached the app's scan worker. The app writes a snapshot
+/// into the capture record (`capture.json`, `frames`) and its log, so a pass that looks sparse
+/// says whether the scanner delivered fewer frames or the host dropped them.
+#[derive(Debug, Default)]
+pub struct FrameDropCounters {
+    device_unsent: std::sync::atomic::AtomicU64,
+    latest_replaced: std::sync::atomic::AtomicU64,
+}
+
+/// A [`FrameDropCounters`] reading.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FrameDrops {
+    /// Frames the driver's scan channel could not hand over because the app's queue was full
+    /// (the scan was not keeping up; the frame is lost, not merely skipped).
+    pub device_unsent: u64,
+    /// Decoded frames replaced in the newest-frame slot before the frame thread took them (only
+    /// the newest frame is turned into a sensor frame; an older one is dropped here).
+    pub latest_replaced: u64,
+}
+
+impl FrameDropCounters {
+    /// Zeroes both counters (a new stream start starts a new session).
+    pub fn reset(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.device_unsent.store(0, Relaxed);
+        self.latest_replaced.store(0, Relaxed);
+    }
+
+    /// One frame could not be sent to the app (queue full).
+    pub fn count_unsent(&self) {
+        self.device_unsent.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// One decoded frame was replaced in the newest-frame slot.
+    pub fn count_latest_replaced(&self) {
+        self.latest_replaced.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn snapshot(&self) -> FrameDrops {
+        use std::sync::atomic::Ordering::Relaxed;
+        FrameDrops {
+            device_unsent: self.device_unsent.load(Relaxed),
+            latest_replaced: self.latest_replaced.load(Relaxed),
+        }
+    }
+}

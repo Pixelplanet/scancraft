@@ -3,7 +3,7 @@ use crate::control::Control;
 use crate::imu::{parse_imu_packet, IMU_PACKET_SIZE};
 use crate::media::DecodedFrame;
 use crate::streams::{self, ModeStream};
-use crate::transport::{latest_slot, HttpMedia, MediaTransport};
+use crate::transport::{latest_slot_counted, HttpMedia, MediaTransport};
 use async_trait::async_trait;
 use glam::{Mat3, Quat, Vec3};
 use scancraft_core::{ImuSample, PinholeIntrinsics, PreviewFrame, SensorFrame};
@@ -50,6 +50,9 @@ pub struct RevopointDevice {
     held_camera: HeldCamera,
     /// Light source of the running (or last) stream: preview is Full-field HD.
     stream_light: LightSource,
+    /// Frames lost inside the driver before the app's scan worker (queue full, newest-frame
+    /// slot replaced), reset at each stream start and written to the capture record.
+    frame_drops: Arc<scancraft_driver::FrameDropCounters>,
 }
 
 /// Exposure / gain the user set during a USB stream, not sent then (a control query during a USB
@@ -298,6 +301,7 @@ impl RevopointDevice {
             last_stream: serde_json::Value::Null,
             held_camera: HeldCamera::default(),
             stream_light: LightSource::FullFieldHd,
+            frame_drops: Arc::new(scancraft_driver::FrameDropCounters::default()),
         })
     }
 
@@ -372,7 +376,8 @@ impl RevopointDevice {
         // sensor frames. The hand-off holds one frame and a newer one replaces it, so a slow
         // consumer always gets the latest frame (an older one would also have lost its colour
         // partner by then).
-        let (frame_tx, frame_rx) = latest_slot::<DecodedFrame>();
+        self.frame_drops.reset();
+        let (frame_tx, frame_rx) = latest_slot_counted::<DecodedFrame>(Some(Arc::clone(&self.frame_drops)));
         std::thread::spawn(move || {
             let mut index = 0u64;
             while let Some(decoded) = frame_rx.take() {
@@ -636,12 +641,21 @@ impl ScannerDevice for RevopointDevice {
         let (tx, rx) = mpsc::channel(4);
         let mut imu_rx = self.imu_tx.subscribe();
         self.stream_light = config.light;
+        let drops = Arc::clone(&self.frame_drops);
         self.start_stream(mode, main_rec, move |mut frame| {
             frame.imu = frame.imu.or_else(|| latest(&mut imu_rx));
             if let Some(sync) = &frame_sync {
                 frame.color = sync.take_match(frame.timestamp_ms, Duration::from_millis(120));
             }
-            !matches!(tx.try_send(frame), Err(mpsc::error::TrySendError::Closed(_)))
+            match tx.try_send(frame) {
+                Ok(()) => true,
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    // The app's queue was full: this frame is lost, not merely skipped.
+                    drops.count_unsent();
+                    true
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => false,
+            }
         })
         .await?;
         if let Some(sync) = color_sync {
@@ -763,6 +777,10 @@ impl ScannerDevice for RevopointDevice {
             map.insert("light".into(), config.light.label().into());
         }
         Some(scancraft_driver::RecordingInfo { stream, calibration: self.calibration_files.clone(), files: self.recording_files.clone() })
+    }
+
+    fn frame_drops(&self) -> Option<Arc<scancraft_driver::FrameDropCounters>> {
+        Some(Arc::clone(&self.frame_drops))
     }
 }
 

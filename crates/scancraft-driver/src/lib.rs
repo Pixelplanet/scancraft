@@ -15,7 +15,7 @@ pub use registry::DriverRegistry;
 pub use traits::{ScannerDevice, ScannerDriver};
 pub use types::{
     AccuracyPreset, CameraControl, DeviceInfo, DeviceParam, DeviceTransport, DiscoveredDevice, DriverError,
-    ScanConfig, ScannerCapabilities, TurntableMode,
+    FrameDropCounters, FrameDrops, ScanConfig, ScannerCapabilities, TurntableMode,
 };
 
 /// Which colour frame a replay gives a depth frame (a recording holds both streams; live, a

@@ -172,23 +172,37 @@ struct SlotState<T> {
 
 type Slot<T> = Arc<(Mutex<SlotState<T>>, Condvar)>;
 
-pub(crate) struct SlotSender<T>(Slot<T>);
+pub(crate) struct SlotSender<T> {
+    slot: Slot<T>,
+    /// Counts items replaced before the receiver took them (for the capture record).
+    replaced: Option<Arc<scancraft_driver::FrameDropCounters>>,
+}
 pub(crate) struct SlotReceiver<T>(Slot<T>);
 
 pub(crate) fn latest_slot<T>() -> (SlotSender<T>, SlotReceiver<T>) {
+    latest_slot_counted(None)
+}
+
+/// [`latest_slot`] with a counter for items a newer one replaced before they were taken.
+pub(crate) fn latest_slot_counted<T>(replaced: Option<Arc<scancraft_driver::FrameDropCounters>>) -> (SlotSender<T>, SlotReceiver<T>) {
     let slot: Slot<T> = Arc::new((Mutex::new(SlotState { item: None, closed: false }), Condvar::new()));
-    (SlotSender(slot.clone()), SlotReceiver(slot))
+    (SlotSender { slot: slot.clone(), replaced }, SlotReceiver(slot))
 }
 
 impl<T> SlotSender<T> {
     /// Stores `item`, dropping an unread older one. `false` once the receiver is gone.
     pub(crate) fn put(&self, item: T) -> bool {
-        let mut s = self.0 .0.lock().unwrap();
+        let mut s = self.slot.0.lock().unwrap();
         if s.closed {
             return false;
         }
+        if s.item.is_some() {
+            if let Some(c) = &self.replaced {
+                c.count_latest_replaced();
+            }
+        }
         s.item = Some(item);
-        self.0 .1.notify_one();
+        self.slot.1.notify_one();
         true
     }
 }
@@ -211,13 +225,47 @@ impl<T> SlotReceiver<T> {
 
 impl<T> Drop for SlotSender<T> {
     fn drop(&mut self) {
-        self.0 .0.lock().unwrap().closed = true;
-        self.0 .1.notify_all();
+        self.slot.0.lock().unwrap().closed = true;
+        self.slot.1.notify_all();
     }
 }
 
 impl<T> Drop for SlotReceiver<T> {
     fn drop(&mut self) {
         self.0 .0.lock().unwrap().closed = true;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A decoded frame replaced in the newest-frame slot is counted, not silently lost: the
+    /// capture record reports it (`Frames.latest_replaced`).
+    #[test]
+    fn the_newest_frame_slot_counts_the_frames_it_replaces() {
+        let counters = Arc::new(scancraft_driver::FrameDropCounters::default());
+        let (tx, rx) = latest_slot_counted::<u32>(Some(Arc::clone(&counters)));
+        assert!(tx.put(1));
+        assert_eq!(counters.snapshot().latest_replaced, 0, "nothing replaced yet");
+        assert!(tx.put(2), "the older frame is dropped, the newer one kept");
+        assert_eq!(counters.snapshot().latest_replaced, 1);
+        assert_eq!(rx.take(), Some(2), "the newest frame is the one delivered");
+        assert!(tx.put(3));
+        assert_eq!(counters.snapshot().latest_replaced, 1, "an empty slot replaces nothing");
+        drop(rx);
+        assert!(!tx.put(4), "the receiver is gone");
+        counters.reset();
+        assert_eq!(counters.snapshot(), scancraft_driver::FrameDrops::default());
+    }
+
+    #[test]
+    fn unsent_frames_are_counted() {
+        let counters = scancraft_driver::FrameDropCounters::default();
+        counters.count_unsent();
+        counters.count_unsent();
+        counters.count_latest_replaced();
+        let s = counters.snapshot();
+        assert_eq!((s.device_unsent, s.latest_replaced), (2, 1));
     }
 }

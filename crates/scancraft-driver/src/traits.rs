@@ -72,6 +72,13 @@ pub trait ScannerDevice: Send + Sync {
         None
     }
 
+    /// Frames this driver dropped before the app's scan worker saw them (queue full, newest-frame
+    /// slot replaced), for the capture record. `None` when the driver cannot say (the simulator,
+    /// a replay).
+    fn frame_drops(&self) -> Option<std::sync::Arc<crate::types::FrameDropCounters>> {
+        None
+    }
+
     /// The scanner's own network settings (access point, joining a network), when this device
     /// can read and change them; `Ok(None)` when it cannot. Only while nothing streams.
     async fn network_settings(&mut self) -> Result<Option<crate::network::NetworkSettings>, DriverError> {

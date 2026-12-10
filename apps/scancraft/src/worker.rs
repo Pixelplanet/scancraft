@@ -766,6 +766,11 @@ pub async fn scan_worker_in(
     // The pass is over: laser lines write the marker-verified pairings they collected since the
     // last save (and apply a refinement still running), so nothing collected is lost.
     pipeline.finish();
+    if let Some((c, seg)) = capture.as_ref() {
+        if let Ok(mut log) = c.lock() {
+            log.record_driver_drops(*seg);
+        }
+    }
     if let (Some((c, seg)), Some(summary)) = (capture.as_ref(), ai.summary()) {
         if let Ok(mut log) = c.lock() {
             if let Some(s) = log.record.captures.get_mut(*seg) {

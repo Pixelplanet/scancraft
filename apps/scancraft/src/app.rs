@@ -1675,7 +1675,8 @@ impl ScanCraftApp {
                         return;
                     }
                     let info = dev.recording_info(&config);
-                    let start = Box::new(crate::model::CaptureStart { info, target, pass_dir, not_recorded });
+                    let drops = dev.frame_drops();
+                    let start = Box::new(crate::model::CaptureStart { info, target, pass_dir, not_recorded, drops });
                     let _ = tx.send(DeviceEvent::ScanStarted(rx, config, start)).await;
                 }
                 Err(e) => {
@@ -4825,6 +4826,7 @@ impl ScanCraftApp {
             live_ai,
             not_recorded: start.not_recorded.clone(),
         });
+        log.drops = start.drops.clone();
         // The recording, as the project file names it (relative when inside the project).
         if let Some(raw) = log.record.raw_main.clone() {
             pass.meta.raw_recording = Some(if scancraft_io::fsutil::is_safe_relative(&raw) { format!("{}/{raw}", scancraft_io::project::pass_dir(id)) } else { raw });
