@@ -1189,3 +1189,139 @@ mod tests {
         assert_eq!(depth.pairing_mode(), PairingMode::Planes);
     }
 }
+
+#[cfg(test)]
+mod pose_smoothing_tests {
+    use super::*;
+    use glam::Vec3;
+
+    /// Deterministic noise, 0.577*sigma per axis.
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn next(&mut self) -> f32 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((self.0 >> 33) as f32 / (1u64 << 31) as f32) * 2.0 - 1.0
+        }
+
+        fn gauss(&mut self, sigma: f32) -> f32 {
+            (0..4).map(|_| self.next()).sum::<f32>() / 2.0 * sigma
+        }
+    }
+
+    type Truth = std::sync::Arc<dyn Fn(u64) -> Transform + Send + Sync>;
+
+    fn truth(i: u64) -> Transform {
+        Transform::from_translation(Vec3::new(i as f32 * 0.15, 0.0, 0.0))
+    }
+
+    /// A dense-enough laser stand-in: a 12 mm line on the world plane z = 0, in the sensor frame
+    /// of the frame's truth pose.
+    struct PlaneLines {
+        truth: Truth,
+    }
+
+    impl DepthSource for PlaneLines {
+        fn name(&self) -> &'static str {
+            "plane lines"
+        }
+
+        fn process(&mut self, frame: &SensorFrame) -> Option<FrameGeometry> {
+            let t = (self.truth)(frame.frame_index);
+            let mut cloud = PointCloud::new();
+            let mut x = -6.0f32;
+            while x <= 6.0 {
+                let w = Vec3::new(x, 0.0, 0.0);
+                let p = t.inverse().transform_point3(w);
+                cloud.push(Point3D::new(p.to_array()).with_normal((t.inverse().rotation * Vec3::Z).to_array()));
+                x += 0.1;
+            }
+            Some(FrameGeometry { cloud, depth: None })
+        }
+
+        fn pose_led(&self) -> bool {
+            true
+        }
+    }
+
+    /// Fixed hints with white pose noise, like a marker constellation of six markers.
+    struct NoisyMarkers {
+        truth: Truth,
+        rng: Lcg,
+        sigma_mm: f32,
+        /// Poses handed out, for the comparison with the pipeline's pose chain.
+        handed: std::sync::Arc<std::sync::Mutex<Vec<Transform>>>,
+    }
+
+    impl PoseEstimator for NoisyMarkers {
+        fn name(&self) -> &'static str {
+            "noisy markers"
+        }
+
+        fn estimate(&mut self, frame: &SensorFrame, _geometry: &FrameGeometry, _last: &Transform) -> Option<PoseHint> {
+            let t = (self.truth)(frame.frame_index);
+            let p = t.translation + Vec3::new(self.rng.gauss(self.sigma_mm), self.rng.gauss(self.sigma_mm), self.rng.gauss(self.sigma_mm));
+            let pose = Transform::from_translation(p);
+            self.handed.lock().unwrap().push(pose);
+            Some(PoseHint { pose, kind: HintKind::Fixed })
+        }
+
+        fn pose_quality(&self) -> Option<PoseQuality> {
+            Some(PoseQuality { inliers: 6, rms_mm: 0.1 })
+        }
+    }
+
+    fn rms(v: &[f32]) -> f32 {
+        (v.iter().map(|x| x * x).sum::<f32>() / v.len() as f32).sqrt()
+    }
+
+    #[test]
+    fn pose_led_frames_are_fused_at_smoothed_poses_and_the_pose_chain_stays_raw() {
+        let frames = 40u64;
+        let lag = 5;
+        let truth: Truth = std::sync::Arc::new(truth);
+        let handed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut pipeline = PassPipeline {
+            depth: Box::new(PlaneLines { truth: truth.clone() }),
+            pose: Some(Box::new(NoisyMarkers { truth: truth.clone(), rng: Lcg(7), sigma_mm: 0.06, handed: handed.clone() })),
+            color: None,
+            exported_rgb_keyframes: 0,
+            pose_lag: Some(PoseLag { smoother: PoseSmoother::new(lag), pending: Default::default() }),
+            smoothed: Vec::new(),
+        };
+        let mut tracker = Tracker::new();
+        let mut raw_errors = Vec::new();
+        let mut last_status = None;
+        let mut smoothed: Vec<SmoothedPose> = Vec::new();
+        for i in 0..frames {
+            let frame = SensorFrame::new(i, i * 12);
+            let status = pipeline.process(&frame, &mut tracker).expect("a pose-led frame always reports");
+            raw_errors.push((status.current_pose.translation - truth(i).translation).length());
+            last_status = Some(status);
+            let now = pipeline.take_smoothed_poses();
+            // A frame is fused only once `lag` newer poses exist: the lag itself. (The frame that
+            // starts the world has nothing to smooth with and is fused at once.)
+            assert!(
+                now.iter().all(|e| e.window == 1 || e.frame_index + lag as u64 == i),
+                "frame {i}: emitted {:?}",
+                now.iter().map(|e| (e.frame_index, e.window)).collect::<Vec<_>>()
+            );
+            smoothed.extend(now);
+        }
+        // The pose chain (live view) follows the raw marker pose of every frame, not the fit.
+        let handed = handed.lock().unwrap();
+        assert_eq!(handed.len(), frames as usize);
+        assert!((last_status.unwrap().current_pose.translation - handed.last().unwrap().translation).length() < 1e-5, "the pose chain is the raw pose");
+        assert_eq!(smoothed.len(), (frames - lag as u64) as usize, "the last lag frames are still held");
+
+        pipeline.finish(&mut tracker);
+        smoothed.extend(pipeline.take_smoothed_poses());
+        assert_eq!(smoothed.len(), frames as usize, "every held frame was fused at the pass end");
+        let smoothed_errors: Vec<f32> = smoothed.iter().map(|e| (e.pose.translation - truth(e.frame_index).translation).length()).collect();
+        let (r, s) = (rms(&raw_errors), rms(&smoothed_errors));
+        assert!(s < 0.6 * r, "raw {r:.4} mm, smoothed {s:.4} mm");
+        assert_eq!(smoothed[0].window, 1, "the frame that started the world is fused at its own pose");
+        tracker.flush();
+        assert_eq!(tracker.keyframes().len(), frames as usize, "every frame reached the model");
+    }
+}
