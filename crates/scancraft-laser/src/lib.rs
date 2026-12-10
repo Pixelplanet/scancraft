@@ -391,6 +391,9 @@ pub struct ChosenPairing {
     pub model_line: Option<usize>,
     /// Index into the laser-plane set, when a light plane chose this pairing.
     pub plane: Option<usize>,
+    /// Only part of the candidate lies within the plane band (a line crossing a relief edge):
+    /// keep just the in-plane part, not the wider 2x band a full fit uses.
+    pub partial: bool,
 }
 
 /// What explains one candidate: a calibrated light plane or a factory-model line.
@@ -1132,11 +1135,12 @@ impl LaserLineDepth {
                     out.same_plane_alternatives += 1;
                 }
                 let (ci, fit) = options[0];
-                if fit.frac() < min_fraction {
+                let partial = fit.frac() < min_fraction;
+                if partial {
                     out.partial_chains += 1;
                 }
                 out.plane_hits[fit.plane().expect("plane fit")] += 1;
-                out.chosen.push(ChosenPairing { candidate: ci, model_line: None, plane: fit.plane() });
+                out.chosen.push(ChosenPairing { candidate: ci, model_line: None, plane: fit.plane(), partial });
             } else if options.len() > 1 {
                 // A left chain two partners fit: dropped (as with planes).
                 out.ambiguous_chains += 1;
@@ -1145,11 +1149,15 @@ impl LaserLineDepth {
                 match fit {
                     Fit::Model { line, .. } => {
                         out.model_chains += 1;
-                        out.chosen.push(ChosenPairing { candidate: ci, model_line: Some(line), plane: None });
+                        out.chosen.push(ChosenPairing { candidate: ci, model_line: Some(line), plane: None, partial: false });
                     }
-                    Fit::Plane { plane, .. } => {
+                    Fit::Plane { plane, frac, .. } => {
+                        let partial = frac < min_fraction;
+                        if partial {
+                            out.partial_chains += 1;
+                        }
                         out.plane_hits[plane] += 1;
-                        out.chosen.push(ChosenPairing { candidate: ci, model_line: None, plane: Some(plane) });
+                        out.chosen.push(ChosenPairing { candidate: ci, model_line: None, plane: Some(plane), partial });
                     }
                 }
             }
@@ -1394,8 +1402,11 @@ impl LaserLineDepth {
                 }
             } else if let Some(plane) = ch.plane {
                 let pl = &planes.expect("a plane pairing without the plane set").planes[plane];
+                // A partial pairing keeps only the part within the band the pairing was judged
+                // on; a full one keeps the wider 2x band as before.
+                let band = if ch.partial { self.params.plane_tolerance_mm } else { self.params.plane_tolerance_mm * 2.0 };
                 for p in &cand.points {
-                    if pl.distance(*p).abs() < self.params.plane_tolerance_mm * 2.0 {
+                    if pl.distance(*p).abs() < band {
                         pts.push((*p, plane));
                     }
                 }

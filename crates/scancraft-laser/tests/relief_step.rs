@@ -231,6 +231,7 @@ fn a_candidate_is_kept_partly_when_only_part_of_it_lies_on_the_plane() {
     let pairing = depth.pair_candidates(&[chain(20.0)], &[chain(20.0)], &[cand(pts)], &[0], &geo());
     assert_eq!(pairing.chosen.len(), 1, "{pairing:?}");
     assert_eq!(pairing.partial_chains, 1);
+    assert!(pairing.chosen[0].partial, "only the in-plane band is kept for this pairing");
     // 6 of 45 points (13 %) on the plane: a wrong pairing, still rejected.
     let mut pts = on[..3].to_vec();
     pts.extend(off.iter().copied());
