@@ -659,6 +659,9 @@ pub async fn scan_worker_in(
             }
             drop(tracker);
             if let Some((c, seg)) = capture.as_ref() {
+                // A track-only frame holds back fusion but still ends a smoothing segment: what
+                // it flushed belongs to earlier frames.
+                record_smoothed_poses(c, *seg, &pipeline.take_smoothed_poses());
                 if let Some(s) = c.lock().ok().as_mut().and_then(|l| l.record.captures.get_mut(*seg)) {
                     s.frames.ai_held += 1;
                     // No tracking-log row for this frame: its colour pairing goes into the record.
@@ -683,16 +686,30 @@ pub async fn scan_worker_in(
                 }
             };
             let proc_ms = t0.elapsed().as_secs_f32() * 1000.0;
+            // The fixed-lag pose smoother fused a frame `lag` frames old during this step (pose-led
+            // passes): it is the one whose merged points `take_new_points` returns, and it may be
+            // a keyframe the live list should show.
+            let smoothed_now = pipeline.take_smoothed_poses();
             history.observe(frame.frame_index, status.as_ref());
             if let Some(status) = status {
                 new_points = tracker.take_new_points();
                 pipeline.colorize(&mut new_points);
                 keyframe = status.keyframe.and_then(|id| tracker.keyframes().iter().find(|k| k.id == id)).map(KeyframeInfo::of);
+                if keyframe.is_none() {
+                    keyframe = smoothed_now
+                        .iter()
+                        .rev()
+                        .find_map(|e| e.keyframe)
+                        .and_then(|id| tracker.keyframes().iter().find(|k| k.id == id))
+                        .map(KeyframeInfo::of);
+                }
                 tracking = Some(status);
                 seed = Some(tracker.seed_state()).filter(|s| *s != scancraft_slam::SeedState::None);
             }
             if let Some((c, seg)) = capture.as_ref() {
                 log_frame(c, *seg, &frame, tracking.as_ref(), new_points.len(), &tracker.current_pose, host_ms.unwrap_or(0), proc_ms);
+                // The frames the pose smoother fused during this step get their smoothed pose.
+                record_smoothed_poses(c, *seg, &smoothed_now);
                 // Laser lines: where the planes came from (known after the first frame).
                 if !planes_logged {
                     if let Some((origin, start)) = pipeline.depth.laser_planes().filter(|(o, _)| **o != scancraft_laser::PlanesOrigin::Unknown) {
@@ -763,9 +780,15 @@ pub async fn scan_worker_in(
             Err(mpsc::error::TrySendError::Closed(_)) => break WorkerEndReason::Failed,
         }
     };
-    // The pass is over: laser lines write the marker-verified pairings they collected since the
+    // The pass is over: the pose smoother fuses the frames it still holds (one-sided fits, so no
+    // frame is lost) and laser lines write the marker-verified pairings they collected since the
     // last save (and apply a refinement still running), so nothing collected is lost.
-    pipeline.finish();
+    if let Ok(mut t) = tracker.lock() {
+        pipeline.finish(&mut t);
+    }
+    if let Some((c, seg)) = capture.as_ref() {
+        record_smoothed_poses(c, *seg, &pipeline.take_smoothed_poses());
+    }
     if let Some((c, seg)) = capture.as_ref() {
         if let Ok(mut log) = c.lock() {
             log.record_driver_drops(*seg);
@@ -813,6 +836,10 @@ fn log_frame(
         imu: frame.imu.map(|i| i.orientation.to_array()),
         proc_ms,
         color: scancraft_io::capture::ColorPairing::of(frame.color.as_ref().map(|c| c.timestamp_ms)),
+        smoothed_rotation: None,
+        smoothed_translation: None,
+        smoothed_window: 0,
+        smoothed_outliers: 0,
     };
     log.rows.push(row);
     let Some(f) = log.record.captures.get_mut(segment).map(|s| &mut s.frames) else { return };
@@ -829,6 +856,27 @@ fn log_frame(
             }
             f.relocalized += s.relocalized as u64;
             f.keyframes += s.keyframe.is_some() as u64;
+        }
+    }
+}
+
+/// Fills in the smoothed pose of frames the pipeline's pose smoother has since fused (pose-led
+/// passes; `tracking.csv`'s smooth_* columns). The rows were written when the frame was tracked,
+/// `lag` frames before its pose could be fitted.
+fn record_smoothed_poses(capture: &crate::capture::SharedCapture, segment: usize, poses: &[scancraft_pipeline::SmoothedPose]) {
+    if poses.is_empty() {
+        return;
+    }
+    let Ok(mut log) = capture.lock() else { return };
+    for p in poses {
+        if let Some(row) = log.rows.iter_mut().rev().find(|r| r.segment == segment as u32 && r.frame == p.frame_index) {
+            row.smoothed_rotation = Some(p.pose.rotation.to_array());
+            row.smoothed_translation = Some(p.pose.translation.to_array());
+            row.smoothed_window = p.window as u32;
+            row.smoothed_outliers = p.outliers as u32;
+            if let Some(id) = p.keyframe {
+                row.keyframe = Some(id);
+            }
         }
     }
 }

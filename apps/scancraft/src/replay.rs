@@ -427,6 +427,9 @@ pub fn replay_pass(dir: &std::path::Path, id: u32, which: ReplayFrames) -> Resul
         let mut history = crate::worker::PoseHistory::new();
         let mut depth_history: std::collections::VecDeque<(u64, scancraft_core::DepthMap)> = std::collections::VecDeque::with_capacity(24);
         let mut eroded_cache: Option<(u64, u8, std::sync::Arc<scancraft_segment::Mask2D>)> = None;
+        // Smoothed poses the pipeline assigned as it went (pose-led passes): filled into the
+        // rows once the decode is over, like the live capture log.
+        let mut smoothed_poses: Vec<scancraft_pipeline::SmoothedPose> = Vec::new();
 
         let mut each = |mut frame: SensorFrame| -> bool {
             use scancraft_io::live_mask::GateDecision;
@@ -542,6 +545,7 @@ pub fn replay_pass(dir: &std::path::Path, id: u32, which: ReplayFrames) -> Resul
                 None => pipeline.process(&frame, &mut tracker),
             };
             history.observe(frame.frame_index, status.as_ref());
+            smoothed_poses.extend(pipeline.take_smoothed_poses());
             let new_points = tracker.take_new_points().len();
             let pose = status.as_ref().map_or(tracker.current_pose, |s| s.current_pose);
             rows.push(TrackRow {
@@ -562,6 +566,10 @@ pub fn replay_pass(dir: &std::path::Path, id: u32, which: ReplayFrames) -> Resul
                 imu: frame.imu.map(|i| i.orientation.to_array()),
                 proc_ms: started.elapsed().as_secs_f32() * 1000.0,
                 color: ColorPairing::of(frame.color.as_ref().map(|c| c.timestamp_ms)),
+                smoothed_rotation: None,
+                smoothed_translation: None,
+                smoothed_window: 0,
+                smoothed_outliers: 0,
             });
             true
         };
@@ -584,7 +592,19 @@ pub fn replay_pass(dir: &std::path::Path, id: u32, which: ReplayFrames) -> Resul
             other => return Err(format!("pass {id}: recorded stream format {other} is not known to this version")),
         }
         // Same ending as the live pass; a replay's `Given` / `Online` planes never write.
-        pipeline.finish();
+        pipeline.finish(&mut tracker);
+        smoothed_poses.extend(pipeline.take_smoothed_poses());
+        for p in &smoothed_poses {
+            if let Some(row) = rows.iter_mut().rev().find(|r| r.segment == seg as u32 && r.frame == p.frame_index) {
+                row.smoothed_rotation = Some(p.pose.rotation.to_array());
+                row.smoothed_translation = Some(p.pose.translation.to_array());
+                row.smoothed_window = p.window as u32;
+                row.smoothed_outliers = p.outliers as u32;
+                if let Some(id) = p.keyframe {
+                    row.keyframe = Some(id);
+                }
+            }
+        }
         if which == ReplayFrames::Logged {
             missing += logged.len().saturating_sub(next);
         }

@@ -73,7 +73,15 @@ fn main() {
     // fusion), as `raw_world.ply` (binary; x y z + frame index), to tell sensor detail from
     // what fusion keeps.
     let raw_ply = std::env::var("RAW_PLY").is_ok();
+    // NOISE_SPLIT=1: at the end, split the error of the raw frames and of the fused surface into
+    // the scatter inside one frame and the frame-to-frame offset, on the largest flat regions
+    // of the fused surface (see `scancraft_pipeline::laser_noise`). RAW_PLY is not needed: the
+    // raw points are collected anyway when NOISE_SPLIT is set.
+    let noise_split = std::env::var("NOISE_SPLIT").is_ok_and(|v| v != "0");
+    let raw_ply = raw_ply || noise_split;
     let mut raw_world: Vec<([f32; 3], u32)> = Vec::new();
+    let mut emitted_frames: Vec<u64> = Vec::new();
+    let mut last_frame_index = 0u64;
     let (mut n, mut with) = (0usize, 0usize);
     let main = std::fs::File::open(pass.join("raw.bin")).unwrap();
     scancraft_driver_revopoint::offline::decode_recording(&config, cal, std::io::BufReader::new(main), None::<std::fs::File>, |frame| {
@@ -91,12 +99,21 @@ fn main() {
         let mut y: Vec<f32> = pts.iter().map(|p| p[1]).collect();
         let (z5, z50, z95) = (pct(&mut z.clone(), 0.05), pct(&mut z.clone(), 0.5), pct(&mut z, 0.95));
         let status = pipe.process(&frame, &mut tracker);
+        // The fixed-lag smoother fuses a frame a few frames after it was tracked: the points
+        // fused now belong to the frame it emitted (empty when smoothing is off).
+        let emitted = pipe.take_smoothed_poses();
+        let fused_tag = emitted.first().map_or(frame.frame_index, |e| e.frame_index) as u32;
+        emitted_frames.extend(emitted.iter().map(|e| e.frame_index));
+        last_frame_index = frame.frame_index;
+        // Drained every frame so which frame the new points came from is known (a merge job
+        // left running would otherwise land them with a later frame).
+        tracker.flush();
         let new = tracker.take_new_points();
         if raw_ply {
             if let Some(st) = status.as_ref().filter(|s| matches!(s.state, scancraft_slam::TrackingState::Tracking)) {
                 for p in &pts {
                     let w = st.current_pose.transform_point3(glam::Vec3::from_array(*p));
-                    raw_world.push((w.to_array(), n as u32));
+                    raw_world.push((w.to_array(), frame.frame_index as u32));
                 }
             }
         }
@@ -107,17 +124,27 @@ fn main() {
             [s[0] / new.len() as f32, s[1] / new.len() as f32, s[2] / new.len() as f32]
         };
         for p in &new {
-            fused.push((p.position, n as u32));
+            fused.push((p.position, fused_tag));
         }
         let state = status.as_ref().map_or("none".to_string(), |s| format!("{:?}", s.state));
         writeln!(csv, "{},{},{},{:.1},{:.1},{:.1},{:.1},{:.1},{},{},{:.1},{:.1},{:.1}", frame.frame_index, frame.timestamp_ms, pts.len(), z5, z50, z95, pct(&mut x, 0.5), pct(&mut y, 0.5), state, new.len(), c[0], c[1], c[2]).unwrap();
         true
     })
     .unwrap();
+    // The pass end as the app does it: the smoother fuses the frames it still holds.
+    pipe.finish(&mut tracker);
+    tracker.flush();
+    let tail = tracker.take_new_points();
+    let tail_tag = pipe.take_smoothed_poses().first().map_or(last_frame_index, |e| e.frame_index) as u32;
+    for p in &tail {
+        fused.push((p.position, tail_tag));
+    }
+    emitted_frames.push(tail_tag as u64);
     let mut ply = std::io::BufWriter::new(std::fs::File::create(out.join("fused_by_frame.ply")).unwrap());
     writeln!(ply, "ply\nformat ascii 1.0\nelement vertex {}\nproperty float x\nproperty float y\nproperty float z\nproperty uchar red\nproperty uchar green\nproperty uchar blue\nend_header", fused.len()).unwrap();
+    let tag_max = fused.iter().map(|(_, f)| *f).max().unwrap_or(1).max(1) as f32;
     for (p, f) in &fused {
-        let t = *f as f32 / n.max(1) as f32;
+        let t = *f as f32 / tag_max;
         writeln!(ply, "{} {} {} {} {} {}", p[0], p[1], p[2], (255.0 * t) as u8, 80, (255.0 * (1.0 - t)) as u8).unwrap();
     }
     if raw_ply {
@@ -144,4 +171,30 @@ end_header", surface.len()).unwrap();
     }
     println!("{} output surface points", surface.len());
     println!("{n} logged frames, {with} with line points, {} fused points", fused.len());
+    if noise_split {
+        let fused_world: Vec<glam::Vec3> = fused.iter().map(|(p, _)| glam::Vec3::from_array(*p)).collect();
+        let raw_tagged: Vec<(glam::Vec3, u64)> = raw_world.iter().map(|(p, f)| (glam::Vec3::from_array(*p), *f as u64)).collect();
+        let fused_tagged: Vec<(glam::Vec3, u64)> = fused.iter().map(|(p, f)| (glam::Vec3::from_array(*p), *f as u64)).collect();
+        let max_regions = std::env::var("REGIONS").ok().and_then(|v| v.parse().ok()).unwrap_or(3usize);
+        let plane_tol = std::env::var("PLANE_TOL").ok().and_then(|v| v.parse().ok()).unwrap_or(0.08f32);
+        let min_points = std::env::var("MIN_FRAME_POINTS").ok().and_then(|v| v.parse().ok()).unwrap_or(20usize);
+        let regions = scancraft_pipeline::laser_noise::find_flat_regions(&fused_world, max_regions, 500, plane_tol);
+        println!("\n== NOISE_SPLIT: {} flat regions of the fused surface, mm ==", regions.len());
+        for (i, r) in regions.iter().enumerate() {
+            let raw = scancraft_pipeline::laser_noise::split_stats(r, &raw_tagged, min_points, 0.5);
+            let fus = scancraft_pipeline::laser_noise::split_stats(r, &fused_tagged, min_points, 0.5);
+            println!(
+                "region {i}: {} fused points, quad rms {:.3}, u {:.1}..{:.1}, v {:.1}..{:.1}",
+                r.points, r.rms_mm, r.u_range.0, r.u_range.1, r.v_range.0, r.v_range.1
+            );
+            println!(
+                "  raw   : {} frames, inside one frame {:.4}, frame offset std {:.4} (median {:.4}, bias {:+.4})",
+                raw.frames, raw.inside_frame_mm, raw.frame_offset_std_mm, raw.frame_offset_median_mm, raw.frame_offset_bias_mm
+            );
+            println!(
+                "  fused : {} frames, inside one frame {:.4}, frame offset std {:.4} (median {:.4}, bias {:+.4})",
+                fus.frames, fus.inside_frame_mm, fus.frame_offset_std_mm, fus.frame_offset_median_mm, fus.frame_offset_bias_mm
+            );
+        }
+    }
 }

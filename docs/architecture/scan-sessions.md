@@ -203,7 +203,10 @@ pass-<id>/capture.json     capture record: app (version, git commit, dirty, prof
 pass-<id>/tracking.csv     one row per frame the live tracker processed: session, frame, device
                            ms, host ms, state, relocalised, inliers, RMS, visibility conflict,
                            keyframe, new / total points, pose (quaternion, translation), IMU
-                           quaternion, processing ms
+                           quaternion, processing ms, colour frame; then, for pose-led (laser)
+                           passes, the pose the frame was actually fused at after fixed-lag pose
+                           smoothing (quaternion, translation), the fit's window and its outlier
+                           count
 pass-<id>/calibration/     the calibration files the driver downloaded (POP 4: camparam.yaml,
                            Prgb.bin, Distort.bin, LC_RT.bin, camparam_blue/*; serial blanked),
                            and for laser passes the planes each session started with

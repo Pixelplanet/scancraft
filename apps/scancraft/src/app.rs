@@ -12247,7 +12247,9 @@ mod tests {
         assert_eq!((thin.color_logged, thin.color_by_rule), (live.len() - 2, 0), "frames without a row are not counted as paired by the rule");
         std::fs::write(&log, &text).unwrap();
 
-        let old: Vec<String> = text.lines().map(|l| if l.starts_with('#') || l.starts_with("segment,") { l.replace(",color_ms", "") } else { l.rsplit_once(',').unwrap().0.to_string() }).collect();
+        // Before the colour column existed the log had 24 fields; the smoothed-pose columns came
+        // after it, so an old log is the first 24 fields of every line.
+        let old: Vec<String> = text.lines().map(|l| l.split(',').take(24).collect::<Vec<_>>().join(",")).collect();
         std::fs::write(&log, old.join("\n")).unwrap();
         let old_replay = crate::replay::replay_pass(&folder, id, crate::replay::ReplayFrames::Logged).unwrap();
         assert_eq!((old_replay.color_logged, old_replay.color_by_rule), (0, live.len()));

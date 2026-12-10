@@ -24,7 +24,7 @@ use crate::project::pass_dir;
 use crate::{fsutil, IoError};
 
 pub const CAPTURE_FORMAT: u32 = 1;
-const TRACKING_HEADER: &str = "segment,frame,device_ms,host_ms,state,relocalized,inliers,rmse_mm,conflict,keyframe,new_points,total_points,qx,qy,qz,qw,tx,ty,tz,imu_qx,imu_qy,imu_qz,imu_qw,proc_ms,color_ms";
+const TRACKING_HEADER: &str = "segment,frame,device_ms,host_ms,state,relocalized,inliers,rmse_mm,conflict,keyframe,new_points,total_points,qx,qy,qz,qw,tx,ty,tz,imu_qx,imu_qy,imu_qz,imu_qw,proc_ms,color_ms,smooth_qx,smooth_qy,smooth_qz,smooth_qw,smooth_tx,smooth_ty,smooth_tz,smooth_window,smooth_outliers";
 const TRACKING_MAGIC: &str = "# scancraft tracking log v1";
 
 /// A pass's capture record, relative to the project folder.
@@ -452,6 +452,15 @@ pub struct TrackRow {
     pub proc_ms: f32,
     /// The colour frame the frame was paired with.
     pub color: ColorPairing,
+    /// The pose the frame was actually fused at after fixed-lag smoothing (world <- sensor):
+    /// rotation (x, y, z, w), translation mm. `None` when the frame was not smoothed (dense
+    /// passes, smoothing off) or was fused at its raw pose; the pose columns above always hold
+    /// the raw pose the tracker followed.
+    pub smoothed_rotation: Option<[f32; 4]>,
+    pub smoothed_translation: Option<[f32; 3]>,
+    /// Frames the smoothed fit used (0 when not smoothed) and how many it left out as outliers.
+    pub smoothed_window: u32,
+    pub smoothed_outliers: u32,
 }
 
 impl TrackRow {
@@ -464,7 +473,7 @@ impl TrackRow {
         let opt = |v: Option<f32>| v.map_or(String::new(), |v| format!("{v:.7}"));
         let imu = self.imu.map_or([None; 4], |q| q.map(Some));
         format!(
-            "{},{},{},{},{},{},{},{:.4},{:.4},{},{},{},{:.7},{:.7},{:.7},{:.7},{:.4},{:.4},{:.4},{},{},{},{},{:.1},{}",
+            "{},{},{},{},{},{},{},{:.4},{:.4},{},{},{},{:.7},{:.7},{:.7},{:.7},{:.4},{:.4},{:.4},{},{},{},{},{:.1},{},{},{},{},{},{},{},{},{},{}",
             self.segment,
             self.frame,
             self.device_ms,
@@ -489,7 +498,16 @@ impl TrackRow {
             opt(imu[2]),
             opt(imu[3]),
             self.proc_ms,
-            self.color.csv()
+            self.color.csv(),
+            opt(self.smoothed_rotation.map(|q| q[0])),
+            opt(self.smoothed_rotation.map(|q| q[1])),
+            opt(self.smoothed_rotation.map(|q| q[2])),
+            opt(self.smoothed_rotation.map(|q| q[3])),
+            opt(self.smoothed_translation.map(|t| t[0])),
+            opt(self.smoothed_translation.map(|t| t[1])),
+            opt(self.smoothed_translation.map(|t| t[2])),
+            self.smoothed_window,
+            self.smoothed_outliers,
         )
     }
 
@@ -498,8 +516,8 @@ impl TrackRow {
         if f.len() < 24 {
             return None;
         }
-        let num = |i: usize| f[i].parse::<f32>().ok();
-        let int = |i: usize| f[i].parse::<u64>().ok();
+        let num = |i: usize| f.get(i).and_then(|v| v.parse::<f32>().ok());
+        let int = |i: usize| f.get(i).and_then(|v| v.parse::<u64>().ok());
         let imu = match (num(19), num(20), num(21), num(22)) {
             (Some(x), Some(y), Some(z), Some(w)) => Some([x, y, z, w]),
             _ => None,
@@ -522,6 +540,16 @@ impl TrackRow {
             imu,
             proc_ms: num(23).unwrap_or(0.0),
             color: ColorPairing::parse(f.get(24).copied()),
+            smoothed_rotation: match (num(25), num(26), num(27), num(28)) {
+                (Some(x), Some(y), Some(z), Some(w)) => Some([x, y, z, w]),
+                _ => None,
+            },
+            smoothed_translation: match (num(29), num(30), num(31)) {
+                (Some(x), Some(y), Some(z)) => Some([x, y, z]),
+                _ => None,
+            },
+            smoothed_window: int(32).unwrap_or(0) as u32,
+            smoothed_outliers: int(33).unwrap_or(0) as u32,
         })
     }
 }
@@ -643,6 +671,10 @@ mod tests {
                 relocalized: true,
                 proc_ms: 41.5,
                 color: ColorPairing::Frame(131),
+                smoothed_rotation: Some([0.1, 0.2, 0.3, 0.9273618]),
+                smoothed_translation: Some([1.4, -2.2, 300.0]),
+                smoothed_window: 13,
+                smoothed_outliers: 1,
             },
             TrackRow { segment: 1, frame: 3, device_ms: 198, state: "lost".into(), rmse_mm: f32::INFINITY, rotation: [0.0, 0.0, 0.0, 1.0], color: ColorPairing::None, ..Default::default() },
         ];
@@ -668,9 +700,22 @@ mod tests {
         let log = dir.join("tracking.csv");
         write_tracking_log(&log, &[row.clone(), TrackRow { color: ColorPairing::None, ..row.clone() }, TrackRow { color: ColorPairing::Unlogged, ..row.clone() }]).unwrap();
         let text = std::fs::read_to_string(&log).unwrap();
-        assert!(text.contains(",proc_ms,color_ms\n"), "{text}");
-        // The same file as an older version wrote it: no 25th column.
-        let old: String = text.lines().map(|l| if l.starts_with('#') || l.starts_with("segment,") { l.to_string() } else { l.rsplit_once(',').unwrap().0.to_string() }).collect::<Vec<_>>().join("\n");
+        assert!(text.contains(",proc_ms,color_ms,"), "{text}");
+        assert!(text.contains("smooth_qx"), "the smoothed-pose columns are written: {text}");
+        // The same file as an older version wrote it: it ends at the colour column.
+        let old: String = text
+            .lines()
+            .map(|l| {
+                if l.starts_with('#') {
+                    l.to_string()
+                } else {
+                    // Before the colour column existed there were 24 fields.
+                    let f: Vec<&str> = l.split(',').take(24).collect();
+                    f.join(",")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
         std::fs::write(&log, old).unwrap();
         let back = read_tracking_log(&log).unwrap();
         assert_eq!(back.len(), 3, "an older log still reads");
