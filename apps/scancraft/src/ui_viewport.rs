@@ -20,9 +20,10 @@ pub(crate) const INSET_MAX_W: f32 = 400.0;
 const GAUGE_W: f32 = 26.0;
 /// Height of the camera view's header row.
 const INSET_HEADER_H: f32 = 26.0;
-/// Settings block height assumed before it was first drawn, and that of its one-line summary.
+/// Settings block height assumed before it was first drawn, and that of the folded section
+/// (its header and the one-line summary).
 const INSET_CONTROLS_H_GUESS: f32 = 200.0;
-const INSET_SUMMARY_H: f32 = 40.0;
+pub(crate) const INSET_SUMMARY_H: f32 = 48.0;
 /// Inner margin left and right of the settings block.
 const INSET_SETTINGS_MARGIN: f32 = 6.0;
 /// Height of the marker legend under the camera image.
@@ -1094,8 +1095,9 @@ fn display_menu(app: &mut ScanCraftApp, ctx: &egui::Context, bar: Rect) {
 }
 
 /// The largest image width the camera view may take in a view `view_w` wide with `content_h`
-/// under the ribbon, and whether its settings must fold to a summary line this frame because not
-/// even the smallest image fits with them. The card stays within [`INSET_HEIGHT_SHARE`] of the
+/// under the ribbon, and whether its settings start folded this frame because not even the
+/// smallest image fits with them (the user can still open them; the card then grows past its
+/// share). The card stays within [`INSET_HEIGHT_SHARE`] of the
 /// height (the browser keeps the rest above it) and leaves the settings card its width.
 pub(crate) fn inset_size_limits(app: &ScanCraftApp, view_w: f32, content_h: f32) -> (f32, bool) {
     let room_w = view_w - ui_panels::PROPERTIES_WIDTH - 4.0 * kit::SHELL_GAP - GAUGE_W - 4.0 - 4.0 * kit::CARD_INSET;
@@ -1185,10 +1187,15 @@ fn camera_inset(app: &mut ScanCraftApp, ctx: &egui::Context, pos: egui::Pos2, ma
             egui::Frame::NONE.inner_margin(Margin { left: m, right: m, top: 0, bottom: 2 }).show(ui, |ui| {
                 kit::scope(ui, |ui| {
                     let summary = |app: &ScanCraftApp, ui: &mut egui::Ui| kit::note(ui, &crate::ui_panels::camera_summary(app));
-                    if collapse_settings {
-                        summary(app, ui).on_hover_text("The window is too small for the camera settings beside the image: make it taller to change them here");
-                    } else if kit::section(ui, "camera_view_settings", "Settings", true, |ui| crate::ui_panels::camera_controls(app, ui)).is_none() {
-                        let _ = summary(app, ui);
+                    // In a short window the settings start folded (their own open state, so
+                    // opening them here does not open them for a tall window and back); opened,
+                    // the card grows over the 3D view rather than hide them.
+                    let (id, open_default) = if collapse_settings { ("camera_view_settings_short", false) } else { ("camera_view_settings", true) };
+                    if kit::section(ui, id, "Settings", open_default, |ui| crate::ui_panels::camera_controls(app, ui)).is_none() {
+                        let line = summary(app, ui);
+                        if collapse_settings {
+                            line.on_hover_text("The window is short, so the settings start folded: open Settings to change them");
+                        }
                     }
                 });
             });
@@ -1271,13 +1278,13 @@ fn camera_inset(app: &mut ScanCraftApp, ctx: &egui::Context, pos: egui::Pos2, ma
         if hot {
             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeNeSw);
         }
-        response.on_hover_text("Drag to resize the camera view");
+        response.on_hover_text("Drag to resize the Camera View");
     });
     InsetLayout { card: rect, settings, image, fitted, legend, caption, live_action }
 }
 
 /// The camera view drawn headless for layout tests, as [`central`] places it in a view
-/// `view_w` x `content_h` (under the ribbon): width clamped, settings folded when they must be.
+/// `view_w` x `content_h` (under the ribbon): width clamped, settings folded when short.
 #[cfg(test)]
 pub(crate) fn camera_inset_for_test(app: &mut ScanCraftApp, ctx: &egui::Context, view_w: f32, content_h: f32) -> InsetLayout {
     let (max_w, collapse) = inset_size_limits(app, view_w, content_h);

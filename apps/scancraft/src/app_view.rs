@@ -52,7 +52,7 @@ pub struct ViewFollow {
     set_pose: Option<Pose>,
     ease: Option<Ease>,
     /// Shown points when the extent was last measured.
-    checked_at: usize,
+    pub(crate) checked_at: usize,
 }
 
 impl ViewFollow {
@@ -106,12 +106,16 @@ impl ScanCraftApp {
         (self.camera.eye, self.camera.target, self.camera.up)
     }
 
-    /// A capture starts (a new pass or Continue): the view is the app's to frame until the user
-    /// moves it. A new pass is framed on its first points; a continued one only when it grows
-    /// well past what is shown now, so Continue itself does not move the view.
-    pub(crate) fn begin_view_follow(&mut self, continued: bool) {
-        self.view_follow = ViewFollow { watching: true, touched: false, set_pose: Some(self.camera_pose()), ease: None, checked_at: 0 };
-        self.framed_radius = if continued { self.robust_view_bbox().map_or(0.0, |b| b.radius().max(1.0)) } else { 0.0 };
+    /// A capture starts (a new pass or Continue; call it after the start hid what does not line
+    /// up): the view is the app's to frame until the user moves it. When nothing is shown (a new
+    /// pass in its own frame) it is framed on its first points. When something is (Continue, a
+    /// Same Position pass on the placed passes, a Global Marker pass on a shared map) the view
+    /// the user had is kept and only reframed once the scan grows well past what is shown now,
+    /// so the start itself never moves the view.
+    pub(crate) fn begin_view_follow(&mut self) {
+        let shown = self.shown_points();
+        self.view_follow = ViewFollow { watching: true, touched: false, set_pose: Some(self.camera_pose()), ease: None, checked_at: shown };
+        self.framed_radius = self.robust_view_bbox().map_or(0.0, |b| b.radius().max(1.0));
     }
 
     /// Notices camera moves the automatic framing did not make: they cancel an ease and, during

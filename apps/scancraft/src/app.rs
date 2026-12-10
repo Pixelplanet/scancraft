@@ -2194,7 +2194,7 @@ impl ScanCraftApp {
                         self.show_toast(format!("{name}: the accepted object is taken back, because new frames are coming in. Accept it again, or isolate the object, after the scan."));
                     }
                     self.active_pass = Some(id);
-                    self.begin_view_follow(verb == "Continuing");
+                    self.begin_view_follow();
                     self.selection = Some(Node::Pass(id));
                     self.paused_flag = Arc::new(AtomicBool::new(false));
                     self.live_ai_status = None;
@@ -4740,8 +4740,11 @@ impl ScanCraftApp {
 
     // ------------------------------------------------------------------ view
 
+    /// Frames everything shown. During a capture on the robust extent (as the automatic framing
+    /// does), so a far stray or a misplaced frame cannot shrink the object to a few pixels.
     pub fn fit_view(&mut self) {
-        match self.data_bbox() {
+        let bbox = if self.capture != Capture::Idle { self.robust_view_bbox().or_else(|| self.data_bbox()) } else { self.data_bbox() };
+        match bbox {
             Some(b) => self.camera.fit_bounding_box(&b),
             None => {
                 self.camera.target = glam::Vec3::new(0.0, 250.0, 0.0);
@@ -5855,12 +5858,25 @@ mod tests {
         app.inset_width = 100.0;
         camera_view_frame(&mut app, &ctx, Vec::new(), 1600.0, 860.0);
         assert_eq!(app.inset_width, crate::ui_viewport::INSET_MIN_W);
-        // A short window: the settings fold to their summary rather than overflow.
+        // A short window: the settings start folded to their header and summary.
         let content_h = 520.0;
         let (l, out) = camera_view_frame(&mut app, &ctx, Vec::new(), 1600.0, content_h);
         assert!(slider_tracks(&out).is_empty(), "no sliders when folded");
-        assert!(l.settings.height() < 45.0, "one summary line: {:?}", l.settings);
+        assert!(l.settings.height() <= crate::ui_viewport::INSET_SUMMARY_H + 0.5, "header and summary line: {:?}", l.settings);
         assert!(l.card.height() <= content_h * 0.62 + 1.0, "{:?}", l.card);
+        // They can still be opened there (no other place sets exposure, gain, laser or range):
+        // click the header; the card then grows past its share, still inside the view.
+        let at = egui::pos2(l.settings.left() + 40.0, l.settings.top() + 12.0);
+        camera_view_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at), egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() }], 1600.0, content_h);
+        camera_view_frame(&mut app, &ctx, vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }], 1600.0, content_h);
+        let (open, out) = camera_view_frame(&mut app, &ctx, Vec::new(), 1600.0, content_h);
+        let tracks = slider_tracks(&out);
+        assert!(tracks.len() >= 4, "opened in a short window: exposure, gain, near and far: {tracks:?}");
+        assert!(tracks.iter().all(|r| r.bottom() <= open.image.top()), "above the image");
+        assert!(open.card.top() >= 0.0 && open.card.height() <= content_h, "inside the view: {:?}", open.card);
+        // A tall window keeps its own (open) state.
+        let (_, out) = camera_view_frame(&mut app, &ctx, Vec::new(), 1600.0, 1000.0);
+        assert!(slider_tracks(&out).len() >= 4);
     }
 
     #[test]
@@ -14720,7 +14736,7 @@ mod tests {
         app.passes.last_mut().unwrap().meta.alignment = AlignState::Unaligned;
         app.active_pass = Some(id);
         app.capture = Capture::Running;
-        app.begin_view_follow(false);
+        app.begin_view_follow();
         let (tx, rx) = mpsc::channel(16);
         app.updates = Some(rx);
         tx
@@ -14784,6 +14800,10 @@ mod tests {
         settle_view(&mut app);
         let framed = app.camera.clone();
         feed(&mut app, &tx, cube_points(3000, centre + Vec3::new(0.0, 400.0, 0.0), 30.0));
+        // More points on the object, so the extent is measured with the misplaced frame in it
+        // (about 2.8 % of the points; the raw box would be 2.5x the object's).
+        feed(&mut app, &tx, cube_points(3000, centre, 50.0));
+        assert_eq!(app.view_follow.checked_at, 107_050, "the extent was measured after the misplaced frame");
         settle_view(&mut app);
         assert!(app.camera.target.distance(framed.target) < 1.0 && (distance(&app.camera) - distance(&framed)).abs() < 1.0, "a misplaced frame moves nothing: {:?} vs {:?}", app.camera.target, framed.target);
         // A scan that really grows is followed.
@@ -14849,6 +14869,50 @@ mod tests {
         feed(&mut app, &tx, cube_points(729, centre, 20.0));
         settle_view(&mut app);
         assert!(app.camera.target.distance(centre) < 1.0, "pass 2 is framed at its start: {:?}", app.camera.target);
+    }
+
+    #[test]
+    fn a_pass_started_on_the_shown_project_keeps_the_view_the_user_set_before_start() {
+        let mut app = app();
+        // A placed pass of 200 000 points stays shown (Same Position / shared marker map).
+        let centre = Vec3::new(0.0, 0.0, 50.0);
+        add_fixed_pass(&mut app, 1, cube_points(200_000, centre, 150.0), Transform::default());
+        app.fit_view();
+        // The user zooms in on a gap before Start.
+        app.camera.target = centre + Vec3::new(100.0, 0.0, 0.0);
+        app.camera.eye = app.camera.target + Vec3::new(0.0, -120.0, 60.0);
+        let mine = app.camera.clone();
+        add_fixed_pass(&mut app, 2, Vec::new(), Transform::default());
+        app.active_pass = Some(2);
+        app.capture = Capture::Running;
+        app.begin_view_follow();
+        let (tx, rx) = mpsc::channel(16);
+        app.updates = Some(rx);
+        for _ in 0..5 {
+            feed(&mut app, &tx, cube_points(4000, centre + Vec3::new(100.0, 0.0, 0.0), 10.0));
+        }
+        settle_view(&mut app);
+        assert_eq!((app.camera.eye, app.camera.target), (mine.eye, mine.target), "the start and the first frames keep the view");
+        assert!(!app.view_follow.touched, "still the app's to follow if the scan grows well past it");
+    }
+
+    #[test]
+    fn fit_during_a_capture_frames_the_object_not_its_strays() {
+        let mut app = app();
+        let tx = start_view_capture(&mut app, 1);
+        let centre = Vec3::new(-200.0, 100.0, 40.0);
+        feed(&mut app, &tx, cube_points(20_000, centre, 50.0));
+        feed(&mut app, &tx, cube_points(100, centre + Vec3::new(0.0, 0.0, 900.0), 5.0));
+        settle_view(&mut app);
+        app.camera.orbit(0.3, 0.1);
+        app.fit_view();
+        assert!(app.camera.target.distance(centre) < 5.0, "the F key / double-click frame the object: {:?}", app.camera.target);
+        assert!(distance(&app.camera) < 400.0, "{}", distance(&app.camera));
+        app.finish_capture();
+        settle_view(&mut app);
+        // Idle, Fit still frames everything shown.
+        app.fit_view();
+        assert!(app.camera.target.distance(centre) > 100.0, "after the capture the plain box: {:?}", app.camera.target);
     }
 
     #[test]
