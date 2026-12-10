@@ -373,11 +373,33 @@ struct Newcomer {
 /// it lands somewhere else in the world.
 const NEWCOMER_MIN_SHIFT_MM: f32 = 1.0;
 
-fn ir_fingerprint(ir: &scancraft_core::IrImages) -> u64 {
-    let mut h = 0xcbf29ce484222325u64;
-    for &v in ir.left.data.iter().step_by(3).chain(ir.right.iter().flat_map(|r| r.data.iter().step_by(3))) {
-        h ^= v as u64;
-        h = h.wrapping_mul(0x100000001b3);
+/// A fingerprint of an IR pair, to tell a repeated pair from a new one: every third byte of both
+/// images, hashed in eight independent lanes (one dependent multiply per byte, as a single FNV
+/// chain, took ~1 ms on a 1280x1024 pair, twice per frame; the lanes run at the multiplier's
+/// throughput instead of its latency). Only compared with other fingerprints of the same run.
+pub fn ir_fingerprint(ir: &scancraft_core::IrImages) -> u64 {
+    const PRIME: u64 = 0x100000001b3;
+    const LANES: usize = 8;
+    let mut lanes = [0xcbf29ce484222325u64; LANES];
+    let mut tail = 0u64;
+    for data in std::iter::once(&ir.left.data).chain(ir.right.iter().map(|r| &r.data)) {
+        // 24 bytes per step: bytes 0, 3, 6, ... 21 go to lanes 0..8.
+        let mut blocks = data.chunks_exact(3 * LANES);
+        for block in &mut blocks {
+            for (i, lane) in lanes.iter_mut().enumerate() {
+                *lane = (*lane ^ block[3 * i] as u64).wrapping_mul(PRIME);
+            }
+        }
+        for &v in blocks.remainder().iter().step_by(3) {
+            tail = (tail ^ v as u64).wrapping_mul(PRIME);
+        }
+        // The two images stay distinguishable from each other (swapping them changes the hash).
+        tail = (tail ^ 0x9e3779b97f4a7c15).wrapping_mul(PRIME);
+    }
+    let mut h = tail;
+    for lane in lanes {
+        h = (h ^ lane).wrapping_mul(PRIME);
+        h ^= h >> 29;
     }
     h
 }
@@ -396,6 +418,9 @@ pub struct FrameDetection {
     pub image_size: (u32, u32),
     /// The right principal-point correction the geometry used, px.
     pub right_cx_offset: f32,
+    /// [`ir_fingerprint`] of the frame's IR pair, so the sequential stage need not hash the images
+    /// again (it asks whether the pair repeats the previous one).
+    pub fingerprint: u64,
 }
 
 /// Finds one frame's markers without the tracker's state, so a worker thread can do it while
@@ -483,7 +508,9 @@ fn run_detection(
             (detect_markers(&ir.left, detector), detect_markers(right, detector))
         }
     };
+    let _s = scancraft_core::prof::span("prep.markers.detect");
     let (raw_left, mut right_dots) = detect_both(&detector);
+    drop(_s);
     let mut left = raw_left.clone();
     if let Some(r) = raw_cameras {
         for (dots, camera) in [(&mut left, &r.left), (&mut right_dots, &r.right)] {
@@ -523,6 +550,10 @@ fn run_detection(
         detected_right: right_dots.len(),
         image_size: (ir.left.width, ir.left.height),
         right_cx_offset,
+        fingerprint: {
+            let _s = scancraft_core::prof::span("prep.markers.fingerprint");
+            ir_fingerprint(ir)
+        },
     })
 }
 
@@ -591,6 +622,12 @@ impl MarkerTracker {
     /// repeats the IR planes on every other packet): it carries no new marker information.
     pub fn is_repeated_ir(&self, frame: &SensorFrame) -> bool {
         frame.ir.as_ref().is_some_and(|ir| self.last_ir_fingerprint == Some(ir_fingerprint(ir)))
+    }
+
+    /// [`is_repeated_ir`](Self::is_repeated_ir) for a frame whose pair was fingerprinted already
+    /// ([`FrameDetection::fingerprint`]).
+    pub fn is_repeated_fingerprint(&self, fingerprint: u64) -> bool {
+        self.last_ir_fingerprint == Some(fingerprint)
     }
 
     pub fn frame_state(&self) -> &MarkerFrameState {
@@ -690,14 +727,18 @@ impl MarkerTracker {
     /// a worker thread). The result is identical: the detection reads the tracker's
     /// configuration and the rig, never its pose state.
     pub fn estimate_detected(&mut self, frame: &SensorFrame, detection: FrameDetection, last_pose: &Transform) -> Option<PoseHint> {
-        let fp = ir_fingerprint(frame.ir.as_ref()?);
+        frame.ir.as_ref()?;
+        let fp = detection.fingerprint;
         if self.last_ir_fingerprint.replace(fp) == Some(fp) {
             self.report = FrameReport { stale_ir: true, map_size: self.map.lock().unwrap().len(), ..Default::default() };
             self.state.stale = true;
             self.last_markers.clear();
             return None;
         }
+        let _s = scancraft_core::prof::span("markers.apply_detection");
         let markers = self.apply_detection(detection);
+        drop(_s);
+        let _s = scancraft_core::prof::span("markers.estimate_markers");
         self.estimate_markers(frame, markers, last_pose)
     }
 
@@ -1005,6 +1046,64 @@ pub(crate) mod tests {
         let mut f = SensorFrame::new(index, index * 150);
         f.ir = Some(IrImages { left: l, right: Some(r), rectified: true, rig: Some(rig) });
         f
+    }
+
+    #[test]
+    fn the_ir_fingerprint_tells_a_repeated_pair_from_a_new_one() {
+        let world: Vec<Vec3> = constellation(7, 20);
+        let a = render(&world, &pose(0.0, 0.0, 0.0, Vec3::ZERO), 0);
+        let same = render(&world, &pose(0.0, 0.0, 0.0, Vec3::ZERO), 1);
+        let moved = render(&world, &pose(0.0, 0.0, 0.05, Vec3::new(4.0, 0.0, 0.0)), 2);
+        let (fa, fs, fm) = (ir_fingerprint(a.ir.as_ref().unwrap()), ir_fingerprint(same.ir.as_ref().unwrap()), ir_fingerprint(moved.ir.as_ref().unwrap()));
+        assert_eq!(fa, fs, "the same pair, whatever the frame index");
+        assert_ne!(fa, fm, "a pair that moved");
+        // One sampled byte (every third) in the right image only; and the two images swapped.
+        let mut changed = a.clone();
+        changed.ir.as_mut().unwrap().right.as_mut().unwrap().data[3 * 1000] ^= 0x40;
+        assert_ne!(fa, ir_fingerprint(changed.ir.as_ref().unwrap()));
+        let mut swapped = a.clone();
+        let ir = swapped.ir.as_mut().unwrap();
+        let right = ir.right.take().unwrap();
+        ir.right = Some(std::mem::replace(&mut ir.left, right));
+        assert_ne!(fa, ir_fingerprint(swapped.ir.as_ref().unwrap()), "left and right are not interchangeable");
+        // Images whose length is no multiple of the lane block still hash every third byte.
+        let mut odd = a.clone();
+        let ir = odd.ir.as_mut().unwrap();
+        ir.left.data.truncate(ir.left.data.len() - 5);
+        let n = ir.left.data.len();
+        let before = ir_fingerprint(ir);
+        ir.left.data[n - 1 - (n - 1) % 3] ^= 1;
+        assert_ne!(before, ir_fingerprint(ir), "the tail is hashed");
+    }
+
+    #[test]
+    fn a_repeated_pair_is_skipped_the_same_way_with_the_detection_made_ahead() {
+        let world: Vec<Vec3> = constellation(11, 24);
+        let cfg = MarkerTrackerConfig { right_cx_offset: Some(OFFSET), ..Default::default() };
+        let mut ahead = MarkerTracker::new(cfg.clone());
+        let mut alone = MarkerTracker::new(cfg.clone());
+        let detect = MarkerDetection::new(cfg, Some(OFFSET));
+        let mut last = Transform::default();
+        // The view a frame shows: its own step, or (a repeat) the previous frame's.
+        let view = |step: u64| pose(0.0, 0.0, 0.02 * step as f32, Vec3::new(2.0 * step as f32, 0.0, 0.0));
+        let mut shown = 0u64;
+        for (i, repeat) in [(0u64, false), (1, false), (2, true), (3, false), (4, true), (5, true)] {
+            if !repeat {
+                shown = i;
+            }
+            let frame = render(&world, &view(shown), i);
+            let detection = detect.detect(&frame).expect("a detection");
+            assert_eq!(detection.fingerprint, ir_fingerprint(frame.ir.as_ref().unwrap()));
+            assert_eq!(ahead.is_repeated_fingerprint(detection.fingerprint), alone.is_repeated_ir(&frame), "frame {i}: asked before the frame is estimated");
+            let a = ahead.estimate_detected(&frame, detection, &last);
+            let b = alone.estimate(&frame, &last);
+            assert_eq!(a.map(|h| (h.pose, h.kind)), b.map(|h| (h.pose, h.kind)), "frame {i}");
+            assert_eq!(ahead.report().stale_ir, alone.report().stale_ir, "frame {i}");
+            assert_eq!(ahead.report().stale_ir, repeat && i > 0, "frame {i}: a repeat is stale");
+            if let Some(h) = a {
+                last = h.pose;
+            }
+        }
     }
 
     #[test]
