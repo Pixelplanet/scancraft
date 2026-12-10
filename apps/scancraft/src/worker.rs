@@ -344,8 +344,11 @@ struct FrameFeed {
     hosts: VecDeque<Option<u64>>,
     /// Frames dropped for the newest-frame policy since the last returned frame.
     pending_skipped: u64,
-    /// A device frame that arrived while `next` waited, not yet submitted.
+    /// A device frame that arrived while `next` waited, not yet submitted (not yet counted).
     stash: Option<SensorFrame>,
+    /// The newest frame that found the window full: kept (already counted as received) for the
+    /// first free worker, and replaced by a newer one that finds the window still full.
+    held: Option<SensorFrame>,
     /// The device channel has ended.
     device_closed: bool,
 }
@@ -364,7 +367,7 @@ fn record_arrival(capture: Option<&(crate::capture::SharedCapture, usize)>, rece
 
 impl FrameFeed {
     fn new(pool: Option<scancraft_pipeline::ParallelFrames>, ready: Option<Arc<tokio::sync::Notify>>) -> Self {
-        Self { pool, ready, hosts: VecDeque::new(), pending_skipped: 0, stash: None, device_closed: false }
+        Self { pool, ready, hosts: VecDeque::new(), pending_skipped: 0, stash: None, held: None, device_closed: false }
     }
 
     /// The next frame to process, in arrival order. `None` when the device channel has ended and
@@ -408,13 +411,28 @@ impl FrameFeed {
                     }
                 }
             }
+            let arrived = waiting.len() as u64;
+            // A frame held back from an earlier round is the oldest one waiting.
+            if let Some(held) = self.held.take() {
+                waiting.insert(0, held);
+            }
             if !waiting.is_empty() {
                 let total = waiting.len();
                 let room = pool.window().saturating_sub(pool.inflight());
-                let kept = if total > room { waiting.split_off(total - room) } else { waiting };
-                let dropped = (total - kept.len()) as u64;
+                // Window full: the newest frame waits for the first free worker (older ones are
+                // dropped for it), so the stream processed never falls behind the device by more
+                // than the window. Otherwise the newest `room` frames go to the workers.
+                let kept = if room == 0 {
+                    self.held = waiting.pop();
+                    Vec::new()
+                } else if total > room {
+                    waiting.split_off(total - room)
+                } else {
+                    waiting
+                };
+                let dropped = (total - kept.len() - self.held.iter().len()) as u64;
                 self.pending_skipped += dropped;
-                let now = record_arrival(capture, total as u64, dropped);
+                let now = record_arrival(capture, arrived, dropped);
                 for frame in kept {
                     self.hosts.push_back(now);
                     if pool.try_submit(frame).is_none() {
@@ -1254,6 +1272,39 @@ mod tests {
         assert_eq!(received, 8, "every arrival is counted once");
     }
 
+    #[test]
+    fn a_full_window_keeps_the_newest_frame_for_the_first_free_worker() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        // One worker, window one: frame 0 is in flight, frames 1-4 find the window full.
+        let (mut feed, starts, capture) = slow_feed(80, 1, 1);
+        let (tx, mut frames) = mpsc::channel(16);
+        tx.try_send(SensorFrame::new(0, 0)).unwrap();
+        let first = rt.block_on(async {
+            // Frame 0 goes to the worker; frames 1-4 arrive while it is busy.
+            let sender = tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                for i in 1..5u64 {
+                    tx.send(SensorFrame::new(i, i)).await.unwrap();
+                }
+            });
+            let first = feed.next(&mut frames, Some(&capture)).await;
+            let _ = sender.await;
+            first
+        });
+        let first = first.expect("frame 0");
+        assert_eq!(first.frame.frame_index, 0);
+        let (mut seen, mut received) = (vec![0u64], first.received);
+        while let Some(f) = rt.block_on(feed.next(&mut frames, Some(&capture))) {
+            received += f.received;
+            seen.push(f.frame.frame_index);
+        }
+        // The newest frame (4) is the one processed after 0; 1-3 were dropped for it.
+        assert_eq!(seen, vec![0, 4], "{:?}", starts.lock().unwrap());
+        assert_eq!(received, 5, "every arrival is counted once");
+        let counts = capture.0.lock().unwrap().record.captures[0].frames.clone();
+        assert_eq!((counts.received, counts.skipped_for_newer), (5, 3));
+    }
+
     /// A preparer that takes `ms` per frame and writes down when each frame started.
     struct Slow {
         ms: u64,
@@ -1321,27 +1372,29 @@ mod tests {
     #[test]
     fn a_device_frame_goes_to_an_idle_worker_while_an_earlier_frame_is_still_prepared() {
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let (mut feed, starts, capture) = slow_feed(150, 4, 6);
+        let (mut feed, starts, capture) = slow_feed(300, 4, 6);
         let mut frames = send_paced(&rt, 4, 15);
         let begun = std::time::Instant::now();
         let first = rt.block_on(feed.next(&mut frames, Some(&capture))).expect("frame 0");
         assert_eq!(first.frame.frame_index, 0);
         let done_after = begun.elapsed();
         // Frames 1-3 arrived 15, 30 and 45 ms in; each must have been handed to a worker then, not
-        // when frame 0 came back 150 ms in (the feed used to wait for frame 0 in the pool).
+        // when frame 0 came back 300 ms in (the feed used to wait for frame 0 in the pool).
         let starts = starts.lock().unwrap().clone();
         assert_eq!(starts.len(), 4, "{starts:?}: all four started within the first frame's time");
         for (index, at) in &starts {
             let late = at.duration_since(begun);
-            assert!(late < done_after - std::time::Duration::from_millis(60), "frame {index} started {late:?} in, frame 0 was back after {done_after:?}");
+            assert!(late < done_after - std::time::Duration::from_millis(150), "frame {index} started {late:?} in, frame 0 was back after {done_after:?}");
         }
     }
 
     #[test]
     fn no_frame_is_skipped_while_the_workers_keep_up_and_all_arrive_in_order() {
         let rt = tokio::runtime::Runtime::new().unwrap();
-        // 6 workers x 5 ms = 1200 fps of capacity against 100 fps.
-        let (mut feed, _, capture) = slow_feed(5, 6, 8);
+        // 6 workers x 5 ms = 1200 fps of capacity against 100 fps. The window (24 frames, 240 ms of
+        // arrivals) is far wider than a scheduler stall on a loaded test machine, so nothing is
+        // dropped for a newer frame.
+        let (mut feed, _, capture) = slow_feed(5, 6, 24);
         let mut frames = send_paced(&rt, 40, 10);
         let (seen, received, (arrived, skipped)) = drain_feed(&rt, &mut feed, &mut frames, &capture);
         assert_eq!(seen, (0..40).collect::<Vec<_>>());

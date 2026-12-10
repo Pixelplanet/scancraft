@@ -82,7 +82,10 @@ skipped, at 60 fps 57-142 skipped, depending on what the neighbours did to the C
    while workers were idle. It now waits for either a device frame or a finished frame (the pool
    wakes it, `ParallelFrames::with_wakeup` + `tokio::sync::Notify`) and gives each device frame to a
    worker at once. A frame is dropped for a newer one only when the window is full, i.e. when the
-   workers cannot keep up. The accounting is unchanged: every arrival counts once in
+   workers cannot keep up; then the newest frame is held for the first free worker and an older
+   held one is replaced by it (review fix: the first version dropped the newest instead, so the
+   processed stream lagged by about the window). `worker_speed` also prints the frames lost at the
+   32-slot device channel (not part of `skipped_for_newer`). The accounting is unchanged: every arrival counts once in
    `frames.received`, drops in `frames.skipped_for_newer`, a returned frame's `received` is
    1 + the drops since the last one. Controlled comparison with sleeping preparers (T = 60 ms,
    300 frames; old = blocking feed): 4 workers / window 6, arrival every 16 ms (utilisation 0.94):

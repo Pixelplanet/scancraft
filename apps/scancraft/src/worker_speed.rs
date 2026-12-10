@@ -30,6 +30,8 @@ use tokio::sync::mpsc;
 #[derive(Debug, Default, Clone)]
 pub struct SpeedReport {
     pub fed: u64,
+    /// Frames the 32-slot device channel refused because the worker was not taking them.
+    pub lost_at_channel: u64,
     pub received: u64,
     pub skipped_for_newer: u64,
     pub processed: u64,
@@ -92,7 +94,7 @@ pub fn run(
     let time_span = frames.last().map_or(0, |f| f.timestamp_ms) + 100;
     scancraft_core::prof::set_enabled(true);
     let started = Instant::now();
-    let (fed, with_tracking) = rt.block_on(async {
+    let (fed, lost_at_channel, with_tracking) = rt.block_on(async {
         let worker = tokio::spawn(scan_worker(
             frame_rx,
             ui_tx,
@@ -115,6 +117,7 @@ pub fn run(
         let period = Duration::from_secs_f64(1.0 / fps);
         let t0 = tokio::time::Instant::now();
         let mut fed = 0u64;
+        let mut lost_at_channel = 0u64;
         for l in 0..loops as u64 {
             for f in frames {
                 let mut f = f.clone();
@@ -123,17 +126,16 @@ pub fn run(
                 tokio::time::sleep_until(t0 + period * fed as u32).await;
                 // The driver's newest-frame hand-over never blocks the device: a full channel loses
                 // the frame (counted by the driver, not by the worker).
-                if frame_tx.try_send(f).is_ok() {
-                    fed += 1;
-                } else {
-                    fed += 1;
+                if frame_tx.try_send(f).is_err() {
+                    lost_at_channel += 1;
                 }
+                fed += 1;
             }
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
         drop(frame_tx);
         let _ = worker.await;
-        (fed, drain.await.unwrap_or(0))
+        (fed, lost_at_channel, drain.await.unwrap_or(0))
     });
     let wall_s = started.elapsed().as_secs_f64();
     scancraft_core::prof::set_enabled(false);
@@ -142,6 +144,7 @@ pub fn run(
     let iteration = spans.iter().find(|s| s.0 == "worker.iteration").map_or((0, 0.0), |s| (s.1, s.2));
     SpeedReport {
         fed,
+        lost_at_channel,
         received: counts.received,
         skipped_for_newer: counts.skipped_for_newer,
         processed: counts.processed,
@@ -168,8 +171,8 @@ mod tests {
         let (config, metro, frames) = load_recorded_pass(&set.join("cross-marker").join("pass-2")).expect("the recorded pass");
         let r = run(&config, metro, &frames, loops, fps);
         println!(
-            "fed {} frames at {fps:.0} fps in {:.1} s: received {}, skipped for newer {}, processed {}, updates with a pose {}",
-            r.fed, r.wall_s, r.received, r.skipped_for_newer, r.processed, r.updates_with_tracking
+            "fed {} frames at {fps:.0} fps in {:.1} s: received {}, lost at the channel {}, skipped for newer {}, processed {}, updates with a pose {}",
+            r.fed, r.wall_s, r.received, r.lost_at_channel, r.skipped_for_newer, r.processed, r.updates_with_tracking
         );
         println!("worker iteration (without waiting for a frame): mean {:.3} ms", r.iteration_mean_ms);
         println!("{:<34} {:>8} {:>10} {:>10}", "span", "calls", "total ms", "ms/call");
