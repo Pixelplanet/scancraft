@@ -414,6 +414,13 @@ impl LiveAiState {
         lock(&self.lock_prompts).clear();
     }
 
+    /// Whether an object is locked, or a click or box that locks one waits to be run (a reset
+    /// still waiting forgets the old lock).
+    pub fn holds_lock(&self) -> bool {
+        let p = lock(&self.pending);
+        p.has_lock() || (!p.reset && lock(&self.memo).locked)
+    }
+
     /// The newest report of the worker.
     pub fn hud(&self) -> LiveHud {
         lock(&self.hud).clone()

@@ -387,8 +387,11 @@ pub fn replay_pass(dir: &std::path::Path, id: u32, which: ReplayFrames) -> Resul
         .and_then(|(_, bytes)| scancraft_laser::metro::MetroModel::parse(bytes).ok());
     for (seg, (main_span, rgb_span)) in spans.iter().enumerate() {
         let s = record.captures.get(seg);
-        let session_masks = masks_by_session.get(&seg);
-        let has_live_mask = session_masks.is_some();
+        let all_masks = masks_by_session.get(&seg);
+        let has_live_mask = all_masks.is_some();
+        // From this device frame on the live run processed every frame unmasked (its safety net
+        // found no colour or depth image from the session's start, `worker.rs`): no gate records.
+        let mask_off_from = s.and_then(|s| s.live_mask_off_from);
         // The live frames of this session, in order, by device time stamp.
         let logged: Vec<u64> = log.rows.iter().filter(|r| r.segment as usize == seg).map(|r| r.device_ms).collect();
         let Some((main, start, end)) = main_span else {
@@ -431,6 +434,7 @@ pub fn replay_pass(dir: &std::path::Path, id: u32, which: ReplayFrames) -> Resul
         let mut each = |mut frame: SensorFrame| -> bool {
             use scancraft_io::live_mask::GateDecision;
             decoded += 1;
+            let session_masks = all_masks.filter(|_| mask_off_from.is_none_or(|from| frame.frame_index < from));
             if has_rgb {
                 if pairs.contains_key(&frame.timestamp_ms) {
                     color_logged += 1;

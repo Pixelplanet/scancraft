@@ -298,6 +298,11 @@ pub struct CaptureSegment {
     /// or null for none)`, so a replay pairs them as the live run did ([`ColorPairing`]).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub track_only_color: Vec<(u64, Option<u64>)>,
+    /// Live AI masking that the scan's own frames turned off for the rest of the session (no
+    /// colour or depth image arrived from its start): the device frame index from which every
+    /// frame was processed unmasked. Held frames before it have gate records; later ones none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub live_mask_off_from: Option<u64>,
     #[serde(flatten)]
     pub other: serde_json::Map<String, serde_json::Value>,
 }

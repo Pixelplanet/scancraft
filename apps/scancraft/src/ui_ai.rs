@@ -540,7 +540,11 @@ pub fn scan_live_ai_controls(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
         }
         if has_rgb {
             if pass_off {
-                kit::note(ui, "The locked object is kept for the next pass that can use the mask.");
+                if app.live_ai.holds_lock() {
+                    kit::note(ui, "The locked object is kept for the next pass that can use the mask.");
+                } else {
+                    kit::note(ui, "No object is locked: click it in the colour view before a pass that can use the mask.");
+                }
             } else if let Some(why) = (!capturing).then(|| app.live_mask_off_reason()).flatten() {
                 // Said before Start: the chosen mode cannot be masked, so its pass is captured whole.
                 kit::status_line(ui, &format!("Live mask off for the next pass · {why}"), t.warning);

@@ -182,12 +182,18 @@ pub struct WorkerConfig {
     pub live_mask_off: Option<String>,
 }
 
-/// A pass with the live AI mask on goes on unmasked after this many frames in a row that cannot
-/// be masked (no colour image, no depth image), or after [`MASK_STARVED_TIME`] of them (at least
-/// [`MASK_STARVED_MIN_FRAMES`]): holding them would capture nothing, for ever.
-const MASK_STARVED_FRAMES: u32 = 24;
+/// A pass with the live AI mask on whose frames cannot be masked from its start (no colour image
+/// or calibration, no depth image) goes on unmasked once that has lasted [`MASK_STARVED_TIME`] by
+/// the scanner's clock (frame time stamps) over at least [`MASK_STARVED_MIN_FRAMES`] frames, or
+/// [`MASK_STARVED_HOST_TIME`] by the host's (time stamps that do not move, a slow host):
+/// holding them would capture nothing, for ever.
+/// The wait is long enough for a colour stream that opens after the depth stream (the POP 4 opens
+/// colour only once depth runs; over USB a second Media Foundation source). Once a frame could be
+/// masked, colour and depth are known to work in this pass: a later gap is held, as a short
+/// Wi-Fi or reader stall, and masking goes on when the images come back.
 const MASK_STARVED_MIN_FRAMES: u32 = 5;
-const MASK_STARVED_TIME: std::time::Duration = std::time::Duration::from_secs(3);
+const MASK_STARVED_TIME: std::time::Duration = std::time::Duration::from_secs(6);
+const MASK_STARVED_HOST_TIME: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// Grey preview of an 8-bit IR (or RGB) image, at most `max_w` wide.
 pub fn ir_preview(img: &RgbImage, max_w: usize) -> Option<ColorImage> {
@@ -460,8 +466,10 @@ pub async fn scan_worker_in(
         .or_else(|| (!cuts_depth).then(|| format!("{} gives no depth image to cut", scan_config.light.label())));
     // Whether the HUD says so (again after the mask was turned off and on), and whether the record does.
     let (mut mask_off_said, mut mask_off_recorded) = (false, false);
-    // The run of frames in a row that could not be masked: since when, how many, and why.
-    let mut starved: Option<(std::time::Instant, u32, &'static str)> = None;
+    // The run of frames from the start that could not be masked: since when (host clock, device
+    // time stamp), how many, and why; and whether any frame of this pass could be masked.
+    let mut starved: Option<(std::time::Instant, u64, u32, &'static str)> = None;
+    let mut maskable_seen = false;
     let options = scancraft_pipeline::PipelineOptions { global_markers: markers.step, laser_metro: config.laser_metro.clone(), ..Default::default() };
     let mut pipeline = match scancraft_pipeline::pipeline_with(&scan_config, config.min_mm, config.max_mm, &options) {
         Ok(p) => p,
@@ -528,24 +536,38 @@ pub async fn scan_worker_in(
         processed.tick(std::time::Instant::now());
 
         // Safety net: a scan whose frames cannot be masked (no colour image or calibration, no
-        // depth image) would hold every frame for ever. After a short run of them the pass goes
-        // on unmasked and says why.
-        if live_ai.is_enabled() && !map_capture && mask_off.is_none() {
+        // depth image) would hold every frame for ever. When that lasts from the start of the pass,
+        // the pass goes on unmasked and says why (`MASK_STARVED_TIME`).
+        if live_ai.is_enabled() && !map_capture && mask_off.is_none() && !maskable_seen {
             let missing = match (frame.color.as_ref(), frame.depth.as_ref()) {
                 (None, _) => Some("no colour images arrive"),
                 (Some(c), _) if c.camera.is_none() => Some("the colour images have no calibration"),
                 (_, None) => Some("no depth images arrive"),
                 _ => None,
             };
-            starved = missing.map(|why| match starved {
-                Some((since, n, _)) => (since, n + 1, why),
-                None => (std::time::Instant::now(), 1, why),
-            });
-            if let Some((since, n, why)) = starved {
-                if n >= MASK_STARVED_FRAMES || (n >= MASK_STARVED_MIN_FRAMES && since.elapsed() >= MASK_STARVED_TIME) {
-                    log::warn!("scan worker: live AI mask off for this pass after {n} frames: {why}");
-                    mask_off = Some(why.to_string());
+            match missing {
+                None => {
+                    maskable_seen = true;
                     starved = None;
+                }
+                Some(why) => {
+                    let (since, since_ms, n, _) = starved.unwrap_or((std::time::Instant::now(), frame.timestamp_ms, 0, why));
+                    let n = n + 1;
+                    starved = Some((since, since_ms, n, why));
+                    let device = std::time::Duration::from_millis(frame.timestamp_ms.saturating_sub(since_ms));
+                    if n >= MASK_STARVED_MIN_FRAMES && (device >= MASK_STARVED_TIME || since.elapsed() >= MASK_STARVED_HOST_TIME) {
+                        log::warn!("scan worker: live AI mask off for this pass after {n} frames: {why}");
+                        mask_off = Some(why.to_string());
+                        starved = None;
+                        // The replay processes this frame and every later one of the session unmasked.
+                        if let Some((c, seg)) = capture.as_ref() {
+                            if let Ok(mut log) = c.lock() {
+                                if let Some(s) = log.record.captures.get_mut(*seg) {
+                                    s.live_mask_off_from = Some(frame.frame_index);
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1296,7 +1318,13 @@ mod tests {
 
         /// Sends the next simulator frame and waits for its update.
         fn feed(&mut self) -> ScanUpdate {
-            let frame = MockDevice::scan_frame(&self.config, &self.motion, self.next);
+            self.feed_with(|_| {})
+        }
+
+        /// Sends the next simulator frame, changed by `change`, and waits for its update.
+        fn feed_with(&mut self, change: impl FnOnce(&mut SensorFrame)) -> ScanUpdate {
+            let mut frame = MockDevice::scan_frame(&self.config, &self.motion, self.next);
+            change(&mut frame);
             self.next += 1;
             self.rt.block_on(async {
                 self.frames.send(frame).await.unwrap();
@@ -1624,26 +1652,79 @@ mod tests {
     fn a_pass_without_colour_frames_goes_on_unmasked_after_a_short_wait() {
         // The mask is on, but the scan sends no colour (a link that turns it off in this mode,
         // without the app having been told): the worker must not hold every frame for ever.
+        // One frame a second: the wait is measured on the scanner's clock.
         let mut h = Harness::with_config(FakeBackend::new(OBJECT), true, scancraft_driver::ScanConfig { color_texture: false, ..Default::default() });
+        h.motion.period_ms = 1000;
         let first = h.feed();
         assert!(first.tracking.is_none(), "the first frames wait for colour");
         assert_eq!(h.live.hud().phase, LivePhase::NoColour, "no colour view to click in: not \"click the object\"");
+        let wait_frames = (MASK_STARVED_TIME.as_millis() as u64 / h.motion.period_ms) as u32 + 1;
         let mut held = 1;
         let mut tracked = 0;
-        for _ in 0..MASK_STARVED_FRAMES + 4 {
+        for _ in 0..wait_frames + 4 {
             if h.feed().tracking.is_some() {
                 tracked += 1;
             } else if tracked == 0 {
                 held += 1;
             }
         }
-        assert!(held < MASK_STARVED_FRAMES, "{held} frames held");
+        assert!(held <= wait_frames, "{held} frames held");
         assert!(tracked >= 4, "only {tracked} frames tracked after the wait");
         assert!(h.fused() > 0, "the unmasked pass fuses");
         let phase = h.live.hud().phase;
         assert_eq!(phase, LivePhase::PassOff("no colour images arrive".into()));
         assert_eq!(phase.message().as_deref(), Some("Live mask off for this pass · no colour images arrive"));
         assert!(h.live.is_enabled(), "the setting stays on for the next pass");
+    }
+
+    #[test]
+    fn a_colour_stream_that_opens_after_the_depth_stream_keeps_the_mask() {
+        // The POP 4 opens colour only once depth runs (over USB a second Media Foundation source):
+        // the first frames of a masked pass have no colour. More of them than the old 24-frame
+        // limit (about 2 s at the USB rate) must not turn the mask off for the whole pass.
+        let mut h = Harness::new(FakeBackend::new(OBJECT), true);
+        click(&h);
+        for i in 0..30 {
+            let u = h.feed_with(|f| f.color = None);
+            assert!(u.tracking.is_none(), "frame {i} without colour was fused although the mask is on");
+        }
+        assert_eq!(h.live.hud().phase, LivePhase::NoColour);
+        let mut tracked = 0;
+        for _ in 0..4 {
+            if h.feed().tracking.is_some() {
+                tracked += 1;
+            }
+        }
+        assert!(tracked >= 3, "only {tracked} masked frames once colour came");
+        assert!(!matches!(h.live.hud().phase, LivePhase::PassOff(_)), "the mask was turned off: {:?}", h.live.hud().phase);
+        assert!(h.fused() > 0);
+    }
+
+    #[test]
+    fn a_colour_gap_in_the_middle_of_a_masked_pass_is_held_and_masking_goes_on() {
+        // Colour worked in this pass: a later gap (a Wi-Fi or reader stall), even one far longer
+        // than the start wait, holds the frames, and masking goes on when colour returns.
+        let mut h = Harness::new(FakeBackend::new(OBJECT), true);
+        h.motion.period_ms = 1000;
+        click(&h);
+        assert!(h.feed().tracking.is_some(), "the click locks");
+        assert!(h.feed().tracking.is_some());
+        let fused = h.fused();
+        let gap = (MASK_STARVED_TIME.as_millis() as u64 / h.motion.period_ms) as u32 * 2 + MASK_STARVED_MIN_FRAMES;
+        for i in 0..gap {
+            let u = h.feed_with(|f| f.color = None);
+            assert!(u.tracking.is_none(), "gap frame {i} was fused unmasked");
+        }
+        assert_eq!(h.fused(), fused, "nothing fused during the gap");
+        assert_eq!(h.live.hud().phase, LivePhase::NoColour);
+        let mut tracked = 0;
+        for _ in 0..4 {
+            if h.feed().tracking.is_some() {
+                tracked += 1;
+            }
+        }
+        assert!(tracked >= 3, "only {tracked} masked frames after the gap");
+        assert!(!matches!(h.live.hud().phase, LivePhase::PassOff(_)), "{:?}", h.live.hud().phase);
     }
 
     #[test]

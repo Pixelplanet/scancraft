@@ -12180,6 +12180,52 @@ mod tests {
         ai_masked_pass_replays_identically("ai-mask-late-colour", scancraft_driver::mock::MockMotion { period_ms: 40, late_color_every: Some(4), ..Default::default() });
     }
 
+    #[test]
+    fn a_masked_pass_that_never_got_colour_replays_its_unmasked_frames() {
+        // The scanner did not say this pass has no colour, so the mask starts on, holds the first
+        // frames and then the worker's safety net turns it off: the later frames were tracked and
+        // fused whole. The replay must process them the same way, not hold or mask them.
+        let dir = temp_dir("ai-mask-net-replay");
+        let folder = dir.join("NetProj");
+        let mut app = app();
+        app.prefs.work_root = Some(dir.join("work"));
+        app.record_simulator = true;
+        app.min_free_to_record = (200 << 20, 100 << 20);
+        // Every frame's colour is dropped on the way (recorded, never delivered).
+        simulator(&mut app, scancraft_driver::mock::MockMotion { period_ms: 250, late_color_every: Some(1), ..Default::default() });
+        app.live_ai = Arc::new(crate::worker::LiveAiState::with_backend(crate::live_ai::fake::FakeBackend::new([0.3, 0.3, 0.7, 0.7])));
+        app.live_ai.set_lockstep(true);
+        app.settings.live_ai_segment = true;
+        app.sync_live_ai_setting();
+        app.scan_config.color_texture = true;
+        app.start_scan();
+        pump(&mut app, Duration::from_secs(60), "capture running", &|a| a.capture == Capture::Running);
+        let id = app.active_pass.unwrap();
+        pump(&mut app, Duration::from_secs(120), "unmasked frames after the safety net", &|a| logged(a, id) >= 6);
+        app.stop_scan();
+        pump(&mut app, Duration::from_secs(60), "capture stopped", &|a| a.capture == Capture::Idle);
+        settle_capture(&mut app, id);
+        let live_rows = logged(&app, id);
+        {
+            let capture = capture_of(&app, id);
+            let log = capture.lock().unwrap();
+            let session = &log.record.captures[0];
+            assert!(session.frames.ai_held > 0, "the first frames were held");
+            assert!(session.live_mask_off_from.is_some(), "the record says from where the pass ran unmasked");
+            assert!(session.events.iter().any(|e| e.what.starts_with("live AI mask off for this pass")));
+        }
+        app.save_project(folder.clone());
+        wait_for_jobs(&mut app, Duration::from_secs(60));
+        release(&mut app);
+        let r = crate::replay::replay_pass(&folder, id, crate::replay::ReplayFrames::Logged).unwrap();
+        let c = r.comparison.expect("comparison available");
+        println!("net replay: {} rows of {live_rows}, {} missing; {c:?}", r.rows.len(), r.missing);
+        assert_eq!((r.rows.len(), r.missing), (live_rows, 0));
+        assert!(c.max_translation_mm < 0.05 && c.max_rotation_deg < 0.01 && c.state_differs == 0, "{c:?}");
+        assert!(!r.tracker.fused_points().is_empty(), "the replay fused the unmasked frames");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn ai_masked_pass_replays_identically(name: &str, motion: scancraft_driver::mock::MockMotion) {
         let dir = temp_dir(name);
         let folder = dir.join("AiMaskedProj");

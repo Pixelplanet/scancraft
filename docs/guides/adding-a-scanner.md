@@ -182,8 +182,16 @@ pub struct ScannerCapabilities {
     pub supported_transports: Vec<String>, // "WiFi", "USB", "Virtual", ...
     pub modes: ModeSupport,
     pub manual_exposure: bool,             // do DepthExposure / DepthGain change the images?
+    pub color_off: Vec<(LightSource, TrackingMode, String)>, // modes that stream no colour, and why
 }
 ```
+
+`color_off` lists the light × tracking pairs whose scan sends no colour frames on the current
+link even with `color_texture` (the POP 4 over USB with Cross Lines or Single Line, unless
+Color tracking), with the reason the app shows. The app reads it before Start (`scan_color_refusal`): with the
+live AI mask on, such a pass is captured unmasked instead of waiting for a colour view. Keep it
+in step with what `start_scan` really streams; a missing entry makes a masked pass hold its first
+frames for about 6 s before it goes on unmasked. The conformance kit does not check it yet.
 
 `ModeSupport` maps the vendor's modes onto ScanCraft's vocabulary (Revo's values are the
 discriminants, but any vendor can use them):
