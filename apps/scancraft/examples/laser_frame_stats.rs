@@ -76,8 +76,11 @@ fn main() {
     let mut raw_world: Vec<([f32; 3], u32)> = Vec::new();
     let (mut n, mut with) = (0usize, 0usize);
     let main = std::fs::File::open(pass.join("raw.bin")).unwrap();
+    // ALL_FRAMES=1: every recorded frame, not only those the live app got to (it skips frames
+    // for newer ones when it falls behind): what the scan would give with time for all of them.
+    let all_frames = std::env::var("ALL_FRAMES").is_ok_and(|v| v == "1");
     scancraft_driver_revopoint::offline::decode_recording(&config, cal, std::io::BufReader::new(main), None::<std::fs::File>, |frame| {
-        if !logged.contains(&frame.timestamp_ms) {
+        if !all_frames && !logged.contains(&frame.timestamp_ms) {
             return true;
         }
         n += 1;
