@@ -1724,11 +1724,13 @@ impl ScanCraftApp {
         if self.busy.is_some() {
             return Some("Another operation is running".into());
         }
-        // The same scanner: calibration and laser planes belong to one device. A saved project
-        // keeps no serial number (it is blanked), so the model decides there.
+        // The same scanner: calibration and laser planes belong to one device. A pass of this
+        // session keeps the plain serial; one from a saved project keeps an anonymous hash made
+        // with the key of the PC that saved it. A hash cannot be compared with a plain serial (and
+        // another PC's cannot be told from another scanner's), so the model decides then.
         if let (Some(then), now) = (pass.meta.device.as_ref(), &conn.info) {
-            let serials_differ = !then.serial_number.is_empty() && !now.serial_number.is_empty() && then.serial_number != now.serial_number;
-            if serials_differ || then.model != now.model {
+            let serial_differs = !then.serial_number.is_empty() && !now.serial_number.is_empty() && !scancraft_io::capture::is_serial_hash(&then.serial_number) && then.serial_number != now.serial_number;
+            if serial_differs || then.model != now.model {
                 return Some(format!("Pass {id} was captured with another scanner ({}): continue it with that one", then.model));
             }
         }
@@ -15723,6 +15725,10 @@ mod tests {
         app.continue_scan(id);
         assert!(app.status.starts_with("Cannot continue"), "{}", app.status);
         assert_eq!(app.capture, Capture::Idle);
+        // A reopened project keeps an anonymous hash instead of the serial: the model decides.
+        let hashed = crate::capture::sanitized_device(&app.connection.as_ref().unwrap().info).serial_number;
+        app.passes.iter_mut().find(|p| p.id == id).unwrap().meta.device.as_mut().unwrap().serial_number = hashed;
+        assert_eq!(app.continue_refusal(id), None);
         // Its own mode must be startable now.
         app.passes.iter_mut().find(|p| p.id == id).unwrap().meta.device.as_mut().unwrap().serial_number = "THIS-SERIAL".into();
         app.passes.iter_mut().find(|p| p.id == id).unwrap().meta.scan_config.light = LightSource::HybridHd;

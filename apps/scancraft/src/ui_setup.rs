@@ -1140,3 +1140,119 @@ fn thousands(n: usize) -> String {
     }
     out.chars().rev().collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use scancraft_driver_revopoint::modes::pop4_modes;
+
+    /// Every choice worth laying out: the default, each tracking mode with each scan mode, and
+    /// the shiny / dark presets (so greyed tiles with a reason and a fix are all there).
+    fn choices(m: &ModeSupport) -> Vec<Choice> {
+        let mut out = Vec::new();
+        for l in m.light_sources.iter().map(|(l, _)| *l) {
+            for t in m.tracking_modes.iter().map(|(t, _)| *t) {
+                for o in m.object_types.iter().map(|(o, _)| *o) {
+                    out.push(Choice { light: l, tracking: t, object: o });
+                }
+            }
+        }
+        out
+    }
+
+    fn all_specs(m: &ModeSupport, c: Choice, locked: bool) -> Vec<Vec<TileSpec>> {
+        let o = scan_modes::options(Some(m), c);
+        vec![tracking_tiles(Some(m), &o.tracking, c.tracking, locked), light_tiles(Some(m), &o.lights, c.light, locked), object_tiles(Some(m), &o.objects, c.object, locked)]
+    }
+
+    fn ctx() -> egui::Context {
+        let ctx = egui::Context::default();
+        fonts::install(&ctx);
+        ctx
+    }
+
+    #[test]
+    fn tiles_never_clip_or_overlap_at_the_smallest_and_largest_dialog() {
+        let m = pop4_modes();
+        let ctx = ctx();
+        // The body's width: the dialog is window - 80 (at most 1060), less the card margins.
+        // 1100 x 680 -> 1020 - 24, 1440 x 900 -> 1060 - 24, the narrowest dialog 520 - 24.
+        let widths = [496.0_f32, 700.0, 996.0, 1036.0];
+        let mut worst_h = 0.0_f32;
+        let mut n = 0;
+        for _ in 0..2 {
+            crate::test_frame::run_ui(&ctx, egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1440.0, 900.0))), ..Default::default() }, |ui| {
+                for c in choices(&m) {
+                    for specs in all_specs(&m, c, false) {
+                        for &width in &widths {
+                            let cols = tile_columns(width, specs.len());
+                            let w = (width - TILE_GAP * (cols as f32 - 1.0)) / cols as f32;
+                            let layouts: Vec<TileLayout> = specs.iter().map(|s| layout_tile(ui, s, w, s.reason.is_none())).collect();
+                            let heights: Vec<f32> = layouts.iter().map(|l| l.height).collect();
+                            let rects = grid_rects(pos2(0.0, 0.0), width, cols, &heights);
+                            for (i, a) in rects.iter().enumerate() {
+                                assert!(a.width() >= 20.0 && a.right() <= width + 0.01, "tile {i} leaves the row: {a:?} in {width}");
+                                for b in &rects[i + 1..] {
+                                    assert!(!a.intersects(*b), "tiles overlap at {width}: {a:?} {b:?}");
+                                }
+                            }
+                            let inner = w - 2.0 * PAD;
+                            for (s, l) in specs.iter().zip(&layouts) {
+                                // Each text is wrapped to the tile's inner width, and the tile is as tall as all of them.
+                                for g in [Some(&l.title), l.body.as_ref(), l.needs.as_ref(), l.reason.as_ref(), l.fix.as_ref()].into_iter().flatten() {
+                                    assert!(g.size().x <= inner + 0.5, "{} is {} wide in {inner}: {:?}", s.title, g.size().x, g.text());
+                                }
+                                let texts: f32 = [Some(&l.title), l.body.as_ref(), l.needs.as_ref(), l.reason.as_ref(), l.fix.as_ref()].into_iter().flatten().map(|g| g.size().y).sum();
+                                assert!(l.height >= texts + 2.0 * PAD, "{} is clipped: {} < {}", s.title, l.height, texts + 2.0 * PAD);
+                                worst_h = worst_h.max(l.height);
+                                n += 1;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+        assert!(n > 1000, "laid out {n} tiles");
+        assert!(worst_h < 330.0, "a tile is {worst_h} tall: the dialog would not show a row");
+    }
+
+    #[test]
+    fn a_tile_grid_is_drawn_in_the_room_it_has() {
+        let m = pop4_modes();
+        let ctx = ctx();
+        let c = Choice { light: LightSource::CrossLines, tracking: TrackingMode::Marker, object: ObjectType::Reflective };
+        for width in [496.0_f32, 1036.0] {
+            for specs in all_specs(&m, c, false) {
+                let enabled: Vec<bool> = specs.iter().map(|s| s.reason.is_none()).collect();
+                let mut below = 0.0;
+                crate::test_frame::run_ui(&ctx, egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1440.0, 900.0))), ..Default::default() }, |ui| {
+                    ui.set_width(width);
+                    let before = ui.cursor().min.y;
+                    let clicks = tile_grid(ui, &specs, &enabled);
+                    assert_eq!(clicks.len(), specs.len());
+                    below = ui.cursor().min.y - before;
+                });
+                assert!(below > 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn the_tile_texts_use_the_users_words() {
+        // No wire or firmware jargon on a tile, tooltip, reason or fix; a pass is never a "scan".
+        let m = pop4_modes();
+        let banned = ["fmt", "dsp", "firmware", "cgi", "register", "0x", "frame time"];
+        for c in choices(&m) {
+            for specs in all_specs(&m, c, false) {
+                for s in specs {
+                    for text in [&s.title, &s.body, &s.needs, &s.tip, &s.right].into_iter().chain(s.reason.iter()).chain(s.fix.iter()).chain(s.badge.as_ref().map(|(t, _)| t)) {
+                        let low = text.to_lowercase();
+                        for w in banned {
+                            assert!(!low.contains(w), "{:?} contains {w:?}: {text}", s.id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

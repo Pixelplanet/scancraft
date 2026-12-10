@@ -45,7 +45,15 @@
 //!   (the next map's name), `markermap:capture` (Capture Marker Map; `stop` ends it, refines and
 //!   saves), `markermap:use:<n|none>` (the map to track against: n-th in the list, from 1),
 //!   `markermap:import:<mkf file>` (Import Revo Markers), `markermap:delete` (asks to delete the
-//!   chosen map), `markermap:reload` (reads the library folder again).
+//!   chosen map), `markermap:reload` (reads the library folder again);
+//!   Scan Setup (`ui_setup.rs`): `scansetup` (opens the dialog), `closesetup`, `setupscroll:<px>`,
+//!   `setuptile:<tracking|light|object>:<name>` (as a click on the tile: the choice is reconciled
+//!   and the notice shown; a greyed tile is refused), `setupfix:<row>:<name>` (the same through the
+//!   fix a greyed tile offers), `setupdetail:<0.3|0.5|1.0>`, `setupmotion:<handheld|turntable|step>`,
+//!   `setupcolour:<on|off>`, `setupreset` (the notice's Reset), `setupstart` (the dialog's Start
+//!   Capture), `space` (the Space key: the first capture opens the setup), `strip:<continue|same|other>`
+//!   (the Scan card's pass strip buttons). `mode:<light>,<tracking>,<object>` still sets the three
+//!   choices as they are.
 
 use std::collections::VecDeque;
 use std::path::Path;

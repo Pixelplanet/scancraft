@@ -247,12 +247,13 @@ fn tree(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                 format!("{} · {}{left_out}\n{} points · a fixed surface: no frames, not continued", p.meta.alignment.label(), p.meta.origin.label(), thousands(p.layer.len()))
             } else {
                 format!(
-                    "{} · {}{left_out}{}\n{} frames captured · {} keyframes stored",
+                    "{} · {}{left_out}{}\n{} frames captured · {} keyframes stored{}",
                     p.meta.alignment.label(),
-                    p.meta.scan_config.light.label(),
+                    crate::scan_modes::summary(&p.meta.scan_config, app.modes(), p.meta.scan_config.color_texture),
                     if imported { format!("\n{}", p.meta.origin.label()) } else { String::new() },
                     p.frames,
-                    p.shown_frames().count()
+                    p.shown_frames().count(),
+                    if app.mixed_settings(p.id).is_some() { "\nMixed settings: sessions of this pass differ" } else { "" }
                 )
             };
             let frame_selected = matches!(sel, Some(Node::Frame(id, _)) if id == p.id);
@@ -285,18 +286,8 @@ fn tree(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
             }
             if let Some(resp) = r.response {
                 resp.context_menu(|ui| {
-                    let continue_why = if p.is_fixed() {
-                        "An imported pass cannot be continued"
-                    } else if app.connection.is_none() {
-                        "Connect a scanner first"
-                    } else if app.capture != Capture::Idle {
-                        "Stop the capture first"
-                    } else if app.busy.is_some() {
-                        "Another operation is running"
-                    } else {
-                        "A cleaned pass cannot be continued: reset its cleaning first"
-                    };
-                    if kit::menu_item(ui, "Continue Pass", Button::Normal, can_continue && !p.is_fixed() && !p.is_cleaned(), continue_why) {
+                    let refusal = app.continue_refusal(p.id);
+                    if kit::menu_item(ui, "Continue Pass", Button::Normal, refusal.is_none(), refusal.as_deref().unwrap_or("")) {
                         actions.push(BrowserAction::Continue(p.id));
                     }
                     let reset_why = if !p.has_cleaning_to_reset() { "Not cleaned" } else { app.edit_blocked().unwrap_or("") };
@@ -2189,7 +2180,11 @@ fn selection_section(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                 let kept = p.kept_keyframes();
                 let stored = p.shown_frames().count();
                 kit::row(ui, "Keyframes", |ui| kit::value_text(ui, &if kept == stored { thousands(stored) } else { format!("{} of {} kept", thousands(kept), thousands(stored)) }, false));
-                kit::row(ui, "Mode", |ui| kit::value_text(ui, &format!("{} · {}", p.meta.scan_config.light.label(), p.meta.scan_config.tracking.label()), false));
+                let setup = crate::scan_modes::summary(&p.meta.scan_config, app.modes(), p.meta.scan_config.color_texture);
+                kit::row(ui, "Setup", |ui| kit::value_text(ui, &setup, false)).on_hover_text("The settings this pass was captured with");
+                if let Some(lines) = app.mixed_settings(p.id) {
+                    kit::row(ui, "Mixed settings", |ui| kit::value_text(ui, &format!("{} sessions differ", lines.len()), false)).on_hover_text(lines.join("\n"));
+                }
                 capture_rows(app, ui, p);
             }
             let t = Tokens::get();
@@ -2251,18 +2246,8 @@ fn selection_section(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
             }
             ui.add_space(Tokens::get().space_4);
             if !p.is_fixed() {
-                let can_continue = app.connection.is_some() && app.capture == Capture::Idle && app.busy.is_none() && !p.is_cleaned();
-                let why = if app.connection.is_none() {
-                    Some("Connect a scanner first")
-                } else if app.capture != Capture::Idle {
-                    Some("Stop the capture first")
-                } else if app.busy.is_some() {
-                    Some("Another operation is running")
-                } else if p.is_cleaned() {
-                    Some("A cleaned pass cannot be continued: reset its cleaning first")
-                } else {
-                    None
-                };
+                let refusal = app.continue_refusal(id);
+                let (can_continue, why) = (refusal.is_none(), refusal.as_deref());
                 if kit::wide_button(ui, "Continue Pass", Button::Normal, can_continue).on_hover_text(why.unwrap_or("Capture more into this pass, carrying on from its last kept frame")).clicked() {
                     continue_pass = Some(id);
                 }
