@@ -846,6 +846,7 @@ impl MockDevice {
                     ],
                     object_types: vec![(crate::modes::ObjectType::General, crate::modes::Availability::Available)],
                     combinations: Vec::new(),
+                    info: Default::default(),
                 },
             },
             streaming: Arc::new(AtomicBool::new(false)),

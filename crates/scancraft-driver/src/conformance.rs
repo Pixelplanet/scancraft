@@ -454,6 +454,36 @@ async fn check_capabilities(device: &mut dyn ScannerDevice, _options: &Conforman
         bad.push("Feature tracking is available but supports_feature_tracking is false".into());
     }
 
+    // Texts for the Scan Setup dialog are optional. When a driver gives some: they name listed
+    // options only, the "use for" line is never empty, and the recommended start can be started.
+    let texts = &caps.modes.info;
+    for (light, t) in &texts.lights {
+        if !caps.modes.light_sources.iter().any(|(x, _)| x == light) {
+            bad.push(format!("mode text for unlisted light source {}", light.label()));
+        } else if t.use_for.trim().is_empty() {
+            bad.push(format!("the text of light source {} has no use_for line", light.label()));
+        }
+    }
+    for (tracking, t) in &texts.tracking {
+        if !caps.modes.tracking_modes.iter().any(|(x, _)| x == tracking) {
+            bad.push(format!("mode text for unlisted tracking mode {}", tracking.label()));
+        } else if t.use_for.trim().is_empty() {
+            bad.push(format!("the text of tracking mode {} has no use_for line", tracking.label()));
+        }
+    }
+    for (object, t) in &texts.objects {
+        if !caps.modes.object_types.iter().any(|(x, _)| x == object) {
+            bad.push(format!("mode text for unlisted object preset {}", object.label()));
+        } else if t.use_for.trim().is_empty() {
+            bad.push(format!("the text of object preset {} has no use_for line", object.label()));
+        }
+    }
+    if let Some(r) = &texts.recommended {
+        if !caps.modes.can_scan(r.light, r.tracking, r.object) {
+            bad.push(format!("the recommended start ({} / {} / {}) cannot be started", r.light.label(), r.tracking.label(), r.object.label()));
+        }
+    }
+
     if bad.is_empty() {
         Step::Pass(format!(
             "{} light source(s), {} tracking mode(s), {} object preset(s); transports {:?}",

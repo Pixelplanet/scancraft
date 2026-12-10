@@ -144,6 +144,10 @@ pub struct ModeSupport {
     /// Valid (light, tracking, object) combinations; empty means "any combination of available
     /// options".
     pub combinations: Vec<(LightSource, TrackingMode, ObjectType)>,
+    /// Texts for the Scan Setup dialog (what each option is for). Optional: empty for a driver
+    /// that describes nothing.
+    #[serde(default)]
+    pub info: crate::mode_info::ModeInfo,
 }
 
 impl ModeSupport {
@@ -194,6 +198,7 @@ mod tests {
                 (LightSource::FullFieldHd, TrackingMode::Feature, ObjectType::General),
                 (LightSource::FullFieldHd, TrackingMode::Feature, ObjectType::Dark),
             ],
+            info: Default::default(),
         };
         assert!(support.can_scan(LightSource::FullFieldHd, TrackingMode::Feature, ObjectType::Dark));
         assert!(!support.can_scan(LightSource::CrossLines, TrackingMode::Feature, ObjectType::General));
