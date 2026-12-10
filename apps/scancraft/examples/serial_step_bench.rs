@@ -12,6 +12,8 @@
 //! `cargo run --release -p scancraft --example serial_step_bench -- <pass dir> [--loops N] [--fps F]`
 //!   `--loops N`  how often the recording is fed (default 4)
 //!   `--fps F`    the frame rate to judge against (default 100): the budget is 1000 / F ms
+//!   `--sequential`  no frame pool: every frame through `PassPipeline::process` (what a replay
+//!                   does); with `DUMP_POSES` it shows the pooled run gives the same poses
 //! Env: `SCANCRAFT_LASER_PAIRING` as in the app; `DUMP_POSES=<file>` writes every frame's pose and
 //! the fused point count (for before/after equivalence checks); `FUSED_HASH=1` prints an
 //! order-independent hash of the final surface.
@@ -45,6 +47,7 @@ fn main() {
     let flag = |name: &str, default: f64| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).and_then(|v| v.parse::<f64>().ok()).unwrap_or(default);
     let loops = flag("--loops", 4.0) as usize;
     let fps = flag("--fps", 100.0);
+    let sequential = args.iter().any(|a| a == "--sequential");
 
     let rec: serde_json::Value = serde_json::from_slice(&std::fs::read(pass.join("capture.json")).unwrap()).unwrap();
     let names: Vec<String> = serde_json::from_value(rec["calibration"].clone()).unwrap();
@@ -97,8 +100,15 @@ fn main() {
     scancraft_core::prof::set_enabled(true);
     let wall = Instant::now();
     for l in 0..loops {
+        let loop_start = serial_ms.len();
         for (i, f) in frames.iter_mut().enumerate() {
-            let prep = if l == 0 { prepared[i].take() } else { preparer.prepare(f) };
+            let prep = if sequential {
+                None
+            } else if l == 0 {
+                prepared[i].take()
+            } else {
+                preparer.prepare(f)
+            };
             f.frame_index += if l == 0 { 0 } else { index_span };
             f.timestamp_ms += if l == 0 { 0 } else { span };
             let t0 = Instant::now();
@@ -124,6 +134,10 @@ fn main() {
                 writeln!(d, "{} {} {:?} {:?}", l, f.frame_index, s.current_pose.translation.to_array(), s.current_pose.rotation.to_array()).unwrap();
             }
         }
+        // How the step scales with the model (the pass fills up, every frame is stored).
+        let mut this: Vec<f64> = serial_ms[loop_start..].to_vec();
+        this.sort_by(|a, b| a.total_cmp(b));
+        eprintln!("loop {l}: serial median {:.3} ms, p90 {:.3} ms, max {:.3} ms ({} frames so far)", pct(&this, 0.5), pct(&this, 0.9), pct(&this, 1.0), serial_ms.len());
     }
     let wall = wall.elapsed().as_secs_f64();
     tracker.flush();

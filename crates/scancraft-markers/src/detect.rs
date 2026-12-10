@@ -197,7 +197,10 @@ pub struct LineRemoval {
 /// oblique) on `filled`.
 pub fn remove_thin_lines(img: &[u8], w: usize, h: usize, r: usize) -> LineRemoval {
     let img = &img[..w * h];
+    let _s = scancraft_core::prof::span("det.opening");
     let opened = grey_opening(img, w, h, r);
+    drop(_s);
+    let _s = scancraft_core::prof::span("det.mask_pieces");
     let mask: Vec<bool> = img.iter().zip(&opened).map(|(&v, &o)| v.saturating_sub(o) > LINE_MIN_EXCESS).collect();
     let mut cleaned = opened.clone();
     let mut filled = img.to_vec();
@@ -265,6 +268,8 @@ pub fn remove_thin_lines(img: &[u8], w: usize, h: usize, r: usize) -> LineRemova
     // Fill each line pixel across the line: find the gap of masked pixels around it along the
     // row and the column (each side scanned up to `MAX_GAP`, longer counts as no end), take the
     // shorter one and interpolate between its ends.
+    drop(_s);
+    let _s = scancraft_core::prof::span("det.fill_lines");
     const MAX_GAP: usize = 32;
     let side = |i: usize, step: isize, count: usize| -> Option<usize> {
         // Distance to the first unmasked pixel in direction `step`, at most `count` steps away.
@@ -324,15 +329,22 @@ pub fn detect_markers(image: &RgbImage, config: &DetectorConfig) -> Vec<Marker2D
         }
         return detect_in(img, &box_mean(img, w, h, config.background_radius), w, h, config);
     }
+    let _s = scancraft_core::prof::span("det.remove_thin_lines");
     let mut removal = remove_thin_lines(&image.data[..w * h], w, h, config.suppress_lines_px);
+    drop(_s);
+    let _s = scancraft_core::prof::span("det.smooth");
     if config.smooth_px > 0 {
         removal.cleaned = smooth(&removal.cleaned);
         removal.filled = smooth(&removal.filled);
     }
+    drop(_s);
+    let _s = scancraft_core::prof::span("det.box_mean");
     // One local mean for both passes: the two images differ only by beads and small markers,
     // which hardly move a mean over a (2 * background_radius + 1)² window.
     let mean = box_mean(&removal.cleaned, w, h, config.background_radius);
+    drop(_s);
     let lines = &removal.lines;
+    let _s = scancraft_core::prof::span("det.detect_in_cleaned");
     // A saturated region the opening kept where three or more line arms meet is a crossing of
     // lines (their union holds the opening's square), not a marker; a marker crossed by one line
     // has two arms. (Lines crossing at a shallow angle overlap over a strip with two arms and
@@ -347,6 +359,8 @@ pub fn detect_markers(image: &RgbImage, config: &DetectorConfig) -> Vec<Marker2D
     // a plateau of the opening (a bead cluster of a marker the first pass missed: the markers
     // this pass is for were removed by the opening and left none).
     let primary = kept.len();
+    drop(_s);
+    let _s = scancraft_core::prof::span("det.detect_in_filled");
     for m in detect_in(&removal.filled, &mean, w, h, config) {
         let near = (0..primary).find(|&i| (kept[i].x - m.x).hypot(kept[i].y - m.y) <= kept[i].major.max(m.major).max(1.5));
         match near {
@@ -656,23 +670,43 @@ fn box_blur(img: &[u8], w: usize, h: usize, r: usize) -> Vec<u8> {
 }
 
 fn box_mean(img: &[u8], w: usize, h: usize, r: usize) -> Vec<f32> {
-    let mut integral = vec![0u32; (w + 1) * (h + 1)];
+    let stride = w + 1;
+    let mut integral = vec![0u32; stride * (h + 1)];
     for y in 0..h {
         let mut row = 0u32;
-        for x in 0..w {
-            row += img[y * w + x] as u32;
-            integral[(y + 1) * (w + 1) + x + 1] = integral[y * (w + 1) + x + 1] + row;
+        let (above, this) = integral.split_at_mut((y + 1) * stride);
+        let above = &above[y * stride + 1..];
+        for ((cell, &up), &v) in this[1..stride].iter_mut().zip(above).zip(&img[y * w..(y + 1) * w]) {
+            row += v as u32;
+            *cell = up + row;
         }
     }
     let mut out = vec![0f32; w * h];
+    // The columns whose whole window lies inside the image have one area: there the four corner
+    // sums are plain contiguous slices, and a loop over them vectorises (the same integer sum and
+    // the same f32 division as the edge columns below, so the result is bit for bit the same).
+    let (inner_a, inner_b) = (r.min(w), w.saturating_sub(r).max(r.min(w)));
     for y in 0..h {
         let (ya, yb) = (y.saturating_sub(r), (y + r + 1).min(h));
-        for x in 0..w {
+        let (top, bottom) = (&integral[ya * stride..(ya + 1) * stride], &integral[yb * stride..(yb + 1) * stride]);
+        let row = &mut out[y * w..(y + 1) * w];
+        let mean_at = |x: usize| -> f32 {
             let (xa, xb) = (x.saturating_sub(r), (x + r + 1).min(w));
-            let s = integral[yb * (w + 1) + xb] + integral[ya * (w + 1) + xa]
-                - integral[ya * (w + 1) + xb]
-                - integral[yb * (w + 1) + xa];
-            out[y * w + x] = s as f32 / ((yb - ya) * (xb - xa)) as f32;
+            let s = bottom[xb] + top[xa] - top[xb] - bottom[xa];
+            s as f32 / ((yb - ya) * (xb - xa)) as f32
+        };
+        for x in (0..inner_a).chain(inner_b..w) {
+            row[x] = mean_at(x);
+        }
+        if inner_b > inner_a {
+            let area = ((yb - ya) * (2 * r + 1)) as f32;
+            let n = inner_b - inner_a;
+            let (x0, x1) = (inner_a - r, inner_a + r + 1);
+            let (b_lo, b_hi) = (&bottom[x0..x0 + n], &bottom[x1..x1 + n]);
+            let (t_lo, t_hi) = (&top[x0..x0 + n], &top[x1..x1 + n]);
+            for ((o, (bl, bh)), (tl, th)) in row[inner_a..inner_b].iter_mut().zip(b_lo.iter().zip(b_hi)).zip(t_lo.iter().zip(t_hi)) {
+                *o = (bh + tl - th - bl) as f32 / area;
+            }
         }
     }
     out
@@ -813,6 +847,48 @@ pub(crate) mod tests {
                 out
             };
             assert_eq!(grey_opening(&img, w, h, r), plain(&plain(&img, true), false), "{w}x{h} r {r}");
+        }
+    }
+
+    /// The window mean as it was written before the vectorised interior: every pixel by the
+    /// general formula.
+    fn box_mean_reference(img: &[u8], w: usize, h: usize, r: usize) -> Vec<f32> {
+        let mut integral = vec![0u32; (w + 1) * (h + 1)];
+        for y in 0..h {
+            let mut row = 0u32;
+            for x in 0..w {
+                row += img[y * w + x] as u32;
+                integral[(y + 1) * (w + 1) + x + 1] = integral[y * (w + 1) + x + 1] + row;
+            }
+        }
+        let mut out = vec![0f32; w * h];
+        for y in 0..h {
+            let (ya, yb) = (y.saturating_sub(r), (y + r + 1).min(h));
+            for x in 0..w {
+                let (xa, xb) = (x.saturating_sub(r), (x + r + 1).min(w));
+                let s = integral[yb * (w + 1) + xb] + integral[ya * (w + 1) + xa] - integral[ya * (w + 1) + xb] - integral[yb * (w + 1) + xa];
+                out[y * w + x] = s as f32 / ((yb - ya) * (xb - xa)) as f32;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn box_mean_is_bit_for_bit_the_general_window_mean_at_every_size() {
+        let mut state = 0x9e3779b97f4a7c15u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 24) as u8
+        };
+        // Images narrower and shorter than the window, exactly as wide as it, and ordinary ones.
+        for (w, h) in [(1usize, 1usize), (2, 9), (9, 2), (7, 7), (15, 15), (16, 3), (31, 40), (64, 33), (130, 71)] {
+            let img: Vec<u8> = (0..w * h).map(|_| next()).collect();
+            for r in [0usize, 1, 2, 3, 7, 8, 40, 100] {
+                let (got, want) = (box_mean(&img, w, h, r), box_mean_reference(&img, w, h, r));
+                assert!(got.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()), "{w}x{h}, r {r}");
+            }
         }
     }
 
