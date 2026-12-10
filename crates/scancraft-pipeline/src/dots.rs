@@ -61,6 +61,8 @@ pub struct DotsPose {
     min_points: Arc<AtomicUsize>,
     /// State of the inner tracker for the last frame (for diagnostics).
     pub last_state: Option<TrackingState>,
+    /// The inner tracker placed the last frame by re-locating (for the pose smoother).
+    last_relocalized: bool,
 }
 
 impl DotsPose {
@@ -69,7 +71,7 @@ impl DotsPose {
         let pose: Option<Box<dyn PoseEstimator>> = if color { Some(Box::new(crate::color::ColorPoseEstimator::new(min_mm, max_mm))) } else { None };
         let min_points = Arc::new(AtomicUsize::new(MIN_DOT_POINTS_TO_START));
         let depth = Box::new(DotsDepth::gated(min_mm, max_mm, min_points.clone()));
-        Self { inner: PassPipeline::bare(depth, pose), tracker: Tracker::new(), min_points, last_state: None }
+        Self { inner: PassPipeline::bare(depth, pose), tracker: Tracker::new(), min_points, last_state: None, last_relocalized: false }
     }
 }
 
@@ -83,6 +85,7 @@ impl PoseEstimator for DotsPose {
         let started = self.tracker.keyframes().iter().any(|k| !k.discarded);
         self.min_points.store(if started { 0 } else { MIN_DOT_POINTS_TO_START }, Ordering::Relaxed);
         self.last_state = status.as_ref().map(|s| s.state);
+        self.last_relocalized = status.as_ref().is_some_and(|s| s.relocalized);
         let status = status?;
         // Only a pose the inner tracker stands behind; while it is lost the outer tracker gets
         // no hint and reports the loss itself.
@@ -94,6 +97,10 @@ impl PoseEstimator for DotsPose {
 
     fn pose_required(&self) -> bool {
         true
+    }
+
+    fn pose_relocalized(&self) -> bool {
+        self.last_relocalized
     }
 }
 

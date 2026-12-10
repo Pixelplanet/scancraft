@@ -312,9 +312,9 @@ mod tests {
         }
     }
 
-    /// A gently curved face (sphere cap, 1 m radius) sampled by laser lines: each frame is a
+    /// A gently curved face (sphere cap, 3 m radius) sampled by laser lines: each frame is a
     /// strip across the face at a moving height, with a known pose offset per frame and known
-    /// scatter inside the frame.
+    /// scatter inside the frame. The quadratic height field is what makes the region flat.
     fn synthetic(frames: u64, inside_mm: f32, offset_mm: f32, seed: u64) -> Vec<(Vec3, u64)> {
         let mut rng = Rng(seed | 1);
         let mut out = Vec::new();
@@ -324,7 +324,8 @@ mod tests {
             for k in 0..40 {
                 let y = -25.0 + 50.0 * k as f32 / 39.0;
                 let x = x0 + 0.5 * (y * 0.2).sin();
-                let p = Vec3::new(x + rng.gauss(inside_mm), y + rng.gauss(inside_mm), rng.gauss(inside_mm)) + off;
+                let z = -(x * x + y * y) / 6000.0;
+                let p = Vec3::new(x + rng.gauss(inside_mm), y + rng.gauss(inside_mm), z + rng.gauss(inside_mm)) + off;
                 out.push((p, f));
             }
         }
