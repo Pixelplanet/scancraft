@@ -17,18 +17,25 @@ Status: adopted 2026-11-01 after review. This is the model the scan-mode work bu
 
 1. **One pass = one scan mode.** Changing light source, tracking mode, object preset or colour on/off ends the pass. Reasons: the device needs ~2 s to switch stream formats; modes differ in resolution, noise, calibration set (laser modes use the *blue* calibration, the others *red*), and tracking method (laser lines cannot track by geometry on the POP 4). Revo Scan also fixes the mode per scan.
 2. **Exposure, gain, depth window** may change inside a pass (they don't change what the data is).
-   **Pause / continue** keeps the pass (same mode, same tracker); continuing after Stop is allowed as
-   long as the object has not moved relative to whatever the tracker locks onto.
+   **Pause / continue** keeps the pass (same mode, same tracker). **Continue Pass** after Stop is
+   only for an object that has not moved (if it moved, start a new pass with Object moved): the
+   capture first *locates* the scanner on the pass's data (its markers in Marker modes, its
+   surface in Feature / Color, confirmed by a second fit from an independent start) and fuses
+   nothing until it has; it never carries on from the last pose.
 3. **A new pass starts in one of two ways:**
    - **Object moved** (flipped, repositioned): the pass gets its own frame; it is *unaligned* until the user aligns it.
-   - **Same position** (object untouched): the new pass starts already registered to the project
-     frame. This is how a user "switches mode" for a detail without an alignment step. How it
+   - **Same position** (object untouched): the new pass first locates itself in the project
+     frame, then captures there. This is how a user "switches mode" for a detail without an alignment step. How it
      registers depends on the new pass's tracking mode:
      - geometry (Feature) with dense depth: re-locate against the project model;
      - Marker / Global Marker: match observed markers against the project's marker map;
      - laser lines are too sparse for geometric re-location and need markers;
-     - if registration does not succeed within a few seconds the pass falls back to *unaligned* and
-       is aligned afterwards like any other.
+     - the seed is the current set-up: the placed passes back to the newest Object moved pass.
+       Same position is refused while that pass is not aligned yet (the passes before it show
+       the object where it was), and in laser modes when the set-up has fewer than 4 markers;
+     - until it locates, nothing is fused and after 5 s the status line says where to aim (or to
+       use Object moved). It never falls back to a frame of its own; Stop leaves an empty
+       unaligned pass (kept for its recording).
 4. **Alignment happens between passes, never inside one.** Inside a pass, tracking (+ keyframe discard) is responsible for consistency.
 5. **Outputs never destroy inputs.** Merge, mesh, texture and splat are derived; passes, keyframes and alignments stay editable.
 

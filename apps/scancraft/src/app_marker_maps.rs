@@ -319,20 +319,38 @@ impl ScanCraftApp {
     /// passes captured in the same set-up, i.e. the placed passes from the newest back to the
     /// last one started with "Object moved" (that one included). Markers on the table or on
     /// blocks are only where they were relative to the object within one set-up; an earlier
-    /// set-up's markers moved into the project frame would be false markers there.
+    /// set-up's markers moved into the project frame would be false markers there. Empty when
+    /// the set-up's first pass is not placed ([`same_setup_unplaced`](Self::same_setup_unplaced)).
     pub(super) fn same_setup_markers(&self) -> Vec<(Vec3, Option<f32>)> {
         let mut out = Vec::new();
         for p in self.passes.iter().rev() {
-            if !p.meta.alignment.is_placed() {
+            // An imported scan is no set-up of this capture session.
+            if matches!(p.meta.origin, crate::project::PassOrigin::File { .. }) {
                 continue;
             }
-            let t = p.meta.transform;
-            out.extend(p.markers.iter().map(|m| (t.transform_point3(m.centre), m.radius_mm)));
-            if p.meta.start == crate::project::PassStart::Moved {
+            let begins_setup = p.meta.start == crate::project::PassStart::Moved;
+            if p.meta.alignment.is_placed() {
+                let t = p.meta.transform;
+                out.extend(p.markers.iter().map(|m| (t.transform_point3(m.centre), m.radius_mm)));
+            } else if begins_setup {
+                // The set-up's first pass is in a frame of its own: what lies before it is
+                // another set-up, never this one's markers.
+                return Vec::new();
+            }
+            if begins_setup {
                 break;
             }
         }
         out
+    }
+
+    /// The captured pass that began the current set-up ("Object moved") when it is not placed
+    /// yet: a Same Position pass would then locate on the set-up before it, where the object no
+    /// longer is (2026-12-10 review: table markers that stayed put matched, and the pass was
+    /// fused over the earlier set-up). `None` when the set-up is placed.
+    pub(super) fn same_setup_unplaced(&self) -> Option<String> {
+        let first = self.passes.iter().rev().filter(|p| !matches!(p.meta.origin, crate::project::PassOrigin::File { .. })).find(|p| p.meta.start == crate::project::PassStart::Moved)?;
+        (!first.meta.alignment.is_placed()).then(|| first.name.clone())
     }
 
     /// Whether a capture that has to find its place by markers lacks the markers to do it:
@@ -345,6 +363,12 @@ impl ScanCraftApp {
             Some(id) => self.passes.iter().find(|p| p.id == id).is_some_and(|p| p.meta.marker_map.is_some()),
             None => self.marker_map_for_capture(config).is_some(),
         };
+        // Same Position only follows a set-up whose first pass is placed, in every mode.
+        if continue_pass.is_none() && self.next_start == crate::project::PassStart::SamePosition && !self.marker_maps.capturing() && self.marker_map_for_capture(config).is_none() && self.passes.iter().any(|p| p.meta.alignment.is_placed()) {
+            if let Some(name) = self.same_setup_unplaced() {
+                return Some(format!("Same position cannot be used: {name} (Object moved) is not aligned yet, and the passes before it show the object where it was. Align {name} first, or choose Object moved."));
+            }
+        }
         let by_markers = config.tracking == TrackingMode::Marker || (config.tracking == TrackingMode::GlobalMarker && !stored_map);
         if !crate::ui_viewport::pose_led(config) || !by_markers || self.marker_maps.capturing() {
             return None;

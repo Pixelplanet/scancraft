@@ -1684,7 +1684,7 @@ fn scan_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
         });
         let help = match app.next_start {
             PassStart::Moved => "The object was flipped or moved: the new pass is aligned afterwards on the Align tab.",
-            PassStart::SamePosition => "Only if the object was not touched: the new pass first finds its place on the scanned passes (nothing is added until it does), then captures, e.g. another mode for a detail. If you moved the object, choose Object moved.",
+            PassStart::SamePosition => "Only if the object was not touched: the pass first finds its place on the scanned passes. Moved it? Choose Object moved.",
         };
         kit::note(ui, help);
         ui.add_space(t.space_6);

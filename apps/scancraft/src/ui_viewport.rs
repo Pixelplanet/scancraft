@@ -314,7 +314,7 @@ pub fn central(app: &mut ScanCraftApp, root: &mut egui::Ui) {
                 Some((t.agent_busy, "Re-locating…".to_string()))
             }
             (None, Capture::Running) if ai_pill.is_some() => ai_pill.map(|m| (t.warning, m)),
-            (None, Capture::Running) => match tracking_pill(app.tracking.as_ref(), &app.scan_config) {
+            (None, Capture::Running) => match tracking_pill_locating(app.tracking.as_ref(), &app.scan_config, app.locate_by_markers) {
                 Some((Tone::Error, text)) => Some((t.error, with_calibration_progress(text, app.tracking.as_ref()))),
                 Some((_, text)) => Some((t.warning, with_calibration_progress(text, app.tracking.as_ref()))),
                 None => Some((t.error, format!("Recording · {}", app.active_pass.map(|i| format!("Pass {i}")).unwrap_or_default()))),
@@ -1492,14 +1492,22 @@ pub(crate) const LOCATING_SURFACE: &str = "Locating · aim at the scanned area";
 /// Laser modes report `Idle` until the first pose (STATUS B2: they used to say nothing, and the
 /// status bar kept "Tracking" while no pose came); a frame that has a pose but no line points to
 /// start the model asks for the lines instead.
+#[cfg(test)]
 pub(crate) fn tracking_pill(status: Option<&scancraft_slam::TrackingStatus>, config: &scancraft_driver::ScanConfig) -> Option<(Tone, &'static str)> {
+    use scancraft_driver::TrackingMode;
+    tracking_pill_locating(status, config, matches!(config.tracking, TrackingMode::Marker | TrackingMode::GlobalMarker))
+}
+
+/// [`tracking_pill`] with how the capture locates: `locate_by_markers` only when it has markers
+/// to locate against (a Marker pass with fewer than 4 markers locates by its surface).
+pub(crate) fn tracking_pill_locating(status: Option<&scancraft_slam::TrackingStatus>, config: &scancraft_driver::ScanConfig, locate_by_markers: bool) -> Option<(Tone, &'static str)> {
     use scancraft_driver::TrackingMode;
     use scancraft_slam::TrackingState;
     let markers = matches!(config.tracking, TrackingMode::Marker | TrackingMode::GlobalMarker);
     let status = status?;
     match status.state {
         // Continue Pass / Same Position: nothing is fused until the scanner has found its place.
-        TrackingState::Lost | TrackingState::Idle if status.locating && markers => Some((Tone::Warning, LOCATING_MARKERS)),
+        TrackingState::Lost | TrackingState::Idle if status.locating && locate_by_markers => Some((Tone::Warning, LOCATING_MARKERS)),
         TrackingState::Lost | TrackingState::Idle if status.locating => Some((Tone::Warning, LOCATING_SURFACE)),
         // Too faint to calibrate: waiting and sweeping does not help, a brighter preset does.
         TrackingState::Idle | TrackingState::Tracking | TrackingState::Slow if pose_led(config) && status.laser_calibrating && status.laser_faint => {
@@ -1552,6 +1560,8 @@ mod tests {
         for state in [TrackingState::Lost, TrackingState::Idle] {
             assert_eq!(tracking_pill(Some(&status(state)), &cross_marker), Some((Tone::Warning, LOCATING_MARKERS)));
             assert_eq!(tracking_pill(Some(&status(state)), &full), Some((Tone::Warning, LOCATING_SURFACE)));
+            // A Marker pass without markers to locate against locates by its surface.
+            assert_eq!(tracking_pill_locating(Some(&status(state)), &cross_marker, false), Some((Tone::Warning, LOCATING_SURFACE)));
         }
         let located = TrackingStatus { locating: false, ..status(TrackingState::Tracking) };
         assert_eq!(tracking_pill(Some(&located), &full), None);

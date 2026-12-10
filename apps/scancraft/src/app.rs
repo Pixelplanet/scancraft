@@ -905,6 +905,9 @@ pub struct ScanCraftApp {
     /// status line has said what to do after it took long.
     locating_since: Option<Instant>,
     locating_hint_said: bool,
+    /// The capture locates by markers (a marker seed or stored map): the locating hints ask for
+    /// the markers; otherwise for the scanned area, whatever the tracking mode.
+    pub locate_by_markers: bool,
     /// The last frame's markers (or other features) while capturing.
     pub overlay: Option<scancraft_pipeline::ImageOverlay>,
     /// Frame rates reported by the scan worker while capturing.
@@ -1155,6 +1158,7 @@ impl ScanCraftApp {
             relocated_at: None,
             locating_since: None,
             locating_hint_said: false,
+            locate_by_markers: false,
             overlay: None,
             rates: None,
             inset_width: crate::ui_viewport::INSET_DEFAULT_W,
@@ -2239,6 +2243,7 @@ impl ScanCraftApp {
                     self.updates = Some(urx);
                     self.fps.clear();
                     let mut markers = self.marker_plan(id, &scan_config);
+                    self.locate_by_markers = marker_seed.is_some() && matches!(scan_config.tracking, scancraft_driver::TrackingMode::Marker | scancraft_driver::TrackingMode::GlobalMarker);
                     markers.seed = marker_seed;
                     markers.locate = verb == "Continuing";
                     let worker = worker::scan_worker_in(rx, tx, config, scan_config, tracker, self.paused_flag.clone(), Arc::clone(&self.live_ai), session.clone(), model_basis, markers);
@@ -2356,7 +2361,7 @@ impl ScanCraftApp {
             let since = *self.locating_since.get_or_insert_with(Instant::now);
             if !self.locating_hint_said && since.elapsed() >= LOCATING_HINT_AFTER {
                 self.locating_hint_said = true;
-                let aim = if matches!(self.scan_config.tracking, scancraft_driver::TrackingMode::Marker | scancraft_driver::TrackingMode::GlobalMarker) {
+                let aim = if self.locate_by_markers {
                     "the markers scanned before"
                 } else {
                     "the area scanned before"
@@ -5039,8 +5044,13 @@ impl ScanCraftApp {
         let mut locked = false;
         let visible_gen = self.next_generation + 1;
         let Some(pass) = self.passes.iter_mut().find(|p| p.id == id) else { return true };
-        if let Ok(tracker) = pass.tracker.try_lock() {
+        if let Ok(mut tracker) = pass.tracker.try_lock() {
             locked = true;
+            // Stopped while locating in the project: the pass stays unaligned in a frame of its
+            // own, so a Continue of it must not register into the project seed.
+            if pass.meta.alignment == AlignState::Locating {
+                tracker.drop_seed();
+            }
             let points = project::place(tracker.fused_points(), &pass.meta.transform);
             pass.keyframes = KeyframeInfo::list(&tracker);
             if !pass.is_fixed() && pass.edit.is_none() {
@@ -14011,6 +14021,46 @@ mod tests {
         assert!(d.len() > 1000 && median < 0.5, "{} points, median {median} mm", d.len());
     }
 
+    /// 2026-12-10 review: Same Position after an "Object moved" pass that is not aligned yet
+    /// walked past it and located on the set-up before (markers on the table that stayed put
+    /// while the object was flipped matched), fusing the new pass over the old set-up. It is
+    /// refused until that pass is placed; then only its set-up's markers are the seed.
+    #[test]
+    fn same_position_after_an_unaligned_object_moved_pass_is_refused() {
+        let dir = temp_dir("same-setup-unplaced").join("Demo");
+        crate::dev::write_demo_project(&dir).unwrap();
+        let mut app = app();
+        app.open_project(dir.clone());
+        finish_job(&mut app);
+        assert_eq!(app.passes.len(), 2, "{}", app.status);
+        let grid = |x0: f32| (0..6).map(|i| project::PassMarker::tracked([x0 + 20.0 * i as f32, 0.0, 0.0], false)).collect::<Vec<_>>();
+        app.passes[0].markers = grid(0.0);
+        app.passes[1].markers = grid(500.0);
+        assert!(app.passes[0].meta.alignment.is_placed() && app.passes[1].meta.start == PassStart::Moved && !app.passes[1].meta.alignment.is_placed());
+        app.next_start = PassStart::SamePosition;
+        assert!(app.same_setup_markers().is_empty(), "never the set-up before the unaligned pass");
+        assert_eq!(app.same_setup_unplaced().as_deref(), Some("Pass 2 (flipped)"));
+        for tracking in [scancraft_driver::TrackingMode::Feature, scancraft_driver::TrackingMode::Marker] {
+            app.scan_config.tracking = tracking;
+            let why = app.locate_blocked(None).unwrap_or_default();
+            assert!(why.contains("Pass 2 (flipped)") && why.contains("not aligned"), "{tracking:?}: {why}");
+        }
+        // Continue Pass and Object moved are not concerned.
+        app.scan_config.tracking = scancraft_driver::TrackingMode::Feature;
+        assert_eq!(app.locate_blocked(Some(app.passes[1].id)), None);
+        app.next_start = PassStart::Moved;
+        assert_eq!(app.locate_blocked(None), None);
+        // Placed, the set-up is that pass alone.
+        app.next_start = PassStart::SamePosition;
+        app.passes[1].meta.alignment = AlignState::aligned(project::AlignMethod::Auto, None);
+        assert_eq!(app.same_setup_unplaced(), None);
+        assert_eq!(app.locate_blocked(None), None);
+        let seed = app.same_setup_markers();
+        assert_eq!(seed.len(), 6);
+        assert!(seed.iter().all(|(c, _)| c.x >= 499.0), "only the newest set-up's markers: {seed:?}");
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
     /// Continue Pass of a Feature (surface) pass after the scanner moved: located on the pass's
     /// model with the strict gates and a confirming frame before anything is fused.
     #[test]
@@ -14574,10 +14624,15 @@ mod tests {
         assert!(!app.status.contains("earlier passes hidden"), "{}", app.status);
         stop_after(&mut app, second, 4);
 
-        // A Same Position pass registers into the project frame: the placed first pass stays
-        // shown; the second (Moved, never aligned, in its own frame) is hidden.
+        // Same Position right after an Object moved pass that is not aligned is refused (its
+        // set-up's first pass is in a frame of its own; 2026-12-10 review).
         assert_eq!(app.passes.iter().find(|p| p.id == second).unwrap().meta.alignment, AlignState::Unaligned);
         app.next_start = crate::project::PassStart::SamePosition;
+        assert!(app.locate_blocked(None).is_some_and(|why| why.contains("not aligned yet")));
+        // A Same Position pass registers into the project frame: the placed first pass stays
+        // shown; an unaligned pass in a frame of its own (here the second as a Same Position
+        // pass stopped before it located) is hidden.
+        app.passes.iter_mut().find(|p| p.id == second).unwrap().meta.start = crate::project::PassStart::SamePosition;
         let third = start_running(&mut app, None);
         let meta = &app.passes.iter().find(|p| p.id == third).unwrap().meta;
         assert_eq!(meta.start, crate::project::PassStart::SamePosition);
