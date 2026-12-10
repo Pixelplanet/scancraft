@@ -1258,6 +1258,11 @@ pub fn decode_recording_paired(
     mut each: impl FnMut(SensorFrame) -> bool,
 ) -> Result<usize, String> {
     let cal: MockCalibration = serde_json::from_slice(calibration).map_err(|e| format!("{MOCK_CALIBRATION_FILE}: {e}"))?;
+    // A compressed recording (`recording::container`) is unpacked first; a plain one is used as it is.
+    let main = crate::recording::container::unpack(main).map_err(|e| format!("the main recording: {e}"))?;
+    let main: &[u8] = main.as_ref();
+    let rgb = rgb.map(crate::recording::container::unpack).transpose().map_err(|e| format!("the colour recording: {e}"))?;
+    let rgb: Option<&[u8]> = rgb.as_deref();
     let colours: std::collections::HashMap<u64, &[u8]> = rgb
         .map(|b| Records { bytes: b, at: 0, magic: RGB_MAGIC }.filter_map(|p| Some((u64::from_le_bytes(p.get(1..9)?.try_into().ok()?), p))).collect())
         .unwrap_or_default();
@@ -1657,6 +1662,44 @@ mod recording_tests {
         assert_eq!(run(&|_| ColorPick::Rule), [Some(t(0)), Some(t(1)), Some(t(2))], "no log: the same time stamp");
         let logged = |ts: u64| if ts == t(0) { ColorPick::NoColor } else if ts == t(1) { ColorPick::Frame(t(0)) } else { ColorPick::Rule };
         assert_eq!(run(&logged), [None, Some(t(0)), Some(t(2))], "none, an older colour frame, the rule");
+    }
+
+    #[test]
+    fn a_compressed_recording_decodes_like_a_plain_one() {
+        use crate::recording::{wait_finished, RawRecorder, RecordStats};
+        let config = ScanConfig { color_texture: true, ..ScanConfig::default() };
+        let motion = MockMotion::default();
+        let frames: Vec<_> = (1..=4).map(|i| MockDevice::scan_frame(&config, &motion, i)).collect();
+        let cal = serde_json::to_vec(&MockDevice::calibration()).unwrap();
+        let dir = std::env::temp_dir().join(format!("scancraft-mock-rec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (main_path, rgb_path) = (dir.join("raw.bin"), dir.join("raw_rgb.bin"));
+        let (ms, rs) = (RecordStats::new(), RecordStats::new());
+        let (m, r) = (RawRecorder::open(&main_path, false, ms.clone(), 64 << 20).unwrap(), RawRecorder::open(&rgb_path, false, rs.clone(), 64 << 20).unwrap());
+        for f in &frames {
+            m.push(encode_main_record(f));
+            r.push(encode_rgb_record(f.color.as_ref().unwrap()));
+        }
+        drop((m, r));
+        assert!(wait_finished(&[ms.clone(), rs.clone()], std::time::Duration::from_secs(30)));
+        let (main, rgb) = (std::fs::read(&main_path).unwrap(), std::fs::read(&rgb_path).unwrap());
+        assert_eq!(&main[..8], &crate::recording::container::MAGIC, "the simulator's recording is the compressed form");
+        let plain_main: Vec<u8> = frames.iter().flat_map(encode_main_record).collect();
+        let plain_rgb: Vec<u8> = frames.iter().flat_map(|f| encode_rgb_record(f.color.as_ref().unwrap())).collect();
+        let run = |main: &[u8], rgb: &[u8]| {
+            let mut got = Vec::new();
+            decode_recording(&cal, main, Some(rgb), |f| {
+                got.push((f.frame_index, f.depth.map(|d| d.data), f.color.map(|c| c.image.data)));
+                true
+            })
+            .unwrap();
+            got
+        };
+        let (packed, plain) = (run(&main, &rgb), run(&plain_main, &plain_rgb));
+        assert_eq!(plain.len(), 4);
+        assert!(packed == plain, "the same frames, bit for bit");
+        assert!((main.len() as u64) < ms.snapshot().bytes_in.unwrap(), "the simulator's depth records compress");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

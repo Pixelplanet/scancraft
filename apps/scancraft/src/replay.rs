@@ -215,12 +215,12 @@ fn raw_file(pass_dir: &std::path::Path, name: &str) -> PathBuf {
     }
 }
 
-/// `len` bytes of `path` from `offset`.
+/// `len` bytes of the recording `path` from `offset` (file bytes, as the capture record gives
+/// them), as the plain stream of records: a compressed recording is decoded, an old plain one
+/// read as it is (`scancraft_driver::recording::open_span`).
 fn segment_reader(path: &std::path::Path, offset: u64, len: u64) -> Result<Box<dyn std::io::Read>, String> {
-    use std::io::{Read, Seek};
-    let mut f = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    f.seek(std::io::SeekFrom::Start(offset)).map_err(|e| e.to_string())?;
-    Ok(Box::new(std::io::BufReader::with_capacity(4 << 20, f).take(len)))
+    let r = scancraft_driver::recording::open_span(path, offset, len).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(r)
 }
 
 fn read_all(mut r: Box<dyn std::io::Read>) -> Result<Vec<u8>, String> {

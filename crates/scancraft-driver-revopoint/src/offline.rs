@@ -10,6 +10,7 @@ use crate::color_stream::{RgbPacketParser, MATCH_TOLERANCE_MS};
 use crate::media::{FrameDecoder, PacketParser};
 use crate::{DeviceCalibration, StereoCalibration};
 use scancraft_core::{ColorFrame, SensorFrame};
+use scancraft_driver::recording::container::RecordReader;
 use scancraft_driver::{ColorPick, ScanConfig};
 use std::collections::VecDeque;
 use std::io::Read;
@@ -122,11 +123,15 @@ pub fn decode_recording<R: Read, C: Read>(
 pub fn decode_recording_paired<R: Read, C: Read>(
     config: &ScanConfig,
     calibration: Arc<DeviceCalibration>,
-    mut main: R,
+    main: R,
     rgb: Option<C>,
     pairing: &dyn Fn(u64) -> ColorPick,
     mut each: impl FnMut(SensorFrame) -> bool,
 ) -> Result<usize, String> {
+    // Compressed recordings (`scancraft_driver::recording::container`) are unpacked on the way;
+    // plain ones (every recording before the compression) pass through unchanged.
+    let mut main = RecordReader::new(main).map_err(|e| format!("reading the recording: {e}"))?;
+    let rgb = rgb.map(RecordReader::new).transpose().map_err(|e| format!("reading the colour recording: {e}"))?;
     let mut stream = crate::streams::for_config(config, &calibration).map_err(|e| e.to_string())?;
     let spec = stream.spec();
     let mut decoder = FrameDecoder::new(spec.layout, spec.width, spec.height);

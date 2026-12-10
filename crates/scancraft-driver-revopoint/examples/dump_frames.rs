@@ -12,7 +12,7 @@ fn main() {
     let max: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(usize::MAX);
     std::fs::create_dir_all(&out).unwrap();
     let mut parser = PacketParser::default();
-    parser.push(&std::fs::read(input).unwrap());
+    parser.push(&scancraft_driver::recording::read_file(input).unwrap());
     let mut qlz = QuickLzDecompressor::new();
     let mut buf = vec![0u8; 8 << 20];
     let (mut n, mut errors) = (0usize, 0usize);
