@@ -69,7 +69,7 @@ impl DotsPose {
         let pose: Option<Box<dyn PoseEstimator>> = if color { Some(Box::new(crate::color::ColorPoseEstimator::new(min_mm, max_mm))) } else { None };
         let min_points = Arc::new(AtomicUsize::new(MIN_DOT_POINTS_TO_START));
         let depth = Box::new(DotsDepth::gated(min_mm, max_mm, min_points.clone()));
-        Self { inner: PassPipeline { depth, pose, color: None, exported_rgb_keyframes: 0 }, tracker: Tracker::new(), min_points, last_state: None }
+        Self { inner: PassPipeline { depth, pose, color: None, exported_rgb_keyframes: 0, withhold_pose: false, pose_leads: false }, tracker: Tracker::new(), min_points, last_state: None }
     }
 }
 
@@ -94,6 +94,22 @@ impl PoseEstimator for DotsPose {
 
     fn pose_required(&self) -> bool {
         true
+    }
+
+    /// The outer tracker locates (Continue Pass, Same Position): the dot tracker is seeded with
+    /// its model, so the dot frames are located in the outer world (the two share it: the outer
+    /// pose is the dot pose moved by `dots_to_ir`). Until the dot tracker has registered into the
+    /// seed it is `Lost` and gives no pose, so the outer tracker fuses nothing. Without this the
+    /// dot tracker started a world of its own at the first dot frame and the outer tracker took
+    /// its poses as fixed (the continued pass landed at the first session's start pose).
+    fn locate_in(&mut self, tracker: &Tracker) -> bool {
+        if self.tracker.keyframes().iter().any(|k| !k.discarded) {
+            return false;
+        }
+        let points = tracker.model_points();
+        // The stored views are `ir` poses; as starting guesses the small rotation to the dot
+        // pair's frame does not matter.
+        self.tracker.seed_model(&points, &tracker.model_views())
     }
 }
 
@@ -199,7 +215,7 @@ mod tests {
         let mut dots = DotsPose::new(200.0, 600.0, true);
         dots.inner.depth = Box::new(DensePatch);
         dots.inner.pose = Some(Box::new(TruePose));
-        let mut p = PassPipeline { depth: Box::new(Lines), pose: Some(Box::new(dots)), color: Some(scancraft_color::ColorRecorder::default()), exported_rgb_keyframes: 0 };
+        let mut p = PassPipeline { depth: Box::new(Lines), pose: Some(Box::new(dots)), color: Some(scancraft_color::ColorRecorder::default()), exported_rgb_keyframes: 0, withhold_pose: false, pose_leads: false };
         let mut tracker = Tracker::new();
         let mut worst = 0.0f32;
         for i in 1..=8u64 {

@@ -1519,9 +1519,15 @@ mod tests {
         let obj = synthetic::object(1.0);
         let mut rng = scancraft_align::cloud::Rng::new(9);
         let view = views[5];
-        let seen = synthetic::observe(&obj, &view, 0.1, &mut rng);
-        let cloud = PointCloud::from_points(seen.iter().map(|(p, n)| Point3D::new(p.to_array()).with_normal(n.to_array())).collect());
-        let status = next.register_frame(&cloud);
+        let frame = |rng: &mut scancraft_align::cloud::Rng| {
+            let seen = synthetic::observe(&obj, &view, 0.1, rng);
+            PointCloud::from_points(seen.iter().map(|(p, n)| Point3D::new(p.to_array()).with_normal(n.to_array())).collect())
+        };
+        // The first fit is only a candidate: nothing is fused until the next frame confirms it.
+        next.register_frame(&frame(&mut rng));
+        assert!(matches!(next.seed_state(), scancraft_slam::SeedState::Pending { .. }));
+        assert!(next.take_new_points().is_empty(), "nothing fused before the lock");
+        let status = next.register_frame(&frame(&mut rng));
         assert_eq!(next.seed_state(), scancraft_slam::SeedState::Registered);
         // The earlier tracker's world is its first view's sensor frame; the project frame is
         // that world moved by `t`.

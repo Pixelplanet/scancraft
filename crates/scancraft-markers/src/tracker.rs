@@ -178,6 +178,10 @@ fn default_new_marker_gap_frames() -> u64 {
 /// Default of [`MarkerTrackerConfig::new_marker_sightings`].
 pub const NEW_MARKER_SIGHTINGS: u32 = 5;
 
+/// Observations a seeded marker counts as ([`MarkerTracker::seed_map`]): the weight cap of
+/// `MarkerMap::observe`, so the markers the pass already had move only slowly.
+pub const SEED_OBSERVATIONS: u32 = 50;
+
 impl MarkerTrackerConfig {
     /// Single Line + Marker: the IR fill LED must stay at 38 (the line goes dark above), so the
     /// markers are dim, and the right camera sees oblique ones at about half the left brightness
@@ -343,6 +347,11 @@ pub struct MarkerTracker {
     unverified: Option<(Vec<u32>, u32)>,
     /// Markers seen but not yet in the map (`MarkerTrackerConfig::new_marker_sightings`).
     newcomers: Vec<Newcomer>,
+    /// The map was seeded with markers captured earlier in the same set-up (Continue Pass, a
+    /// Same Position pass; [`MarkerTracker::seed_map`]): until the first pose on the track the
+    /// scanner is located against it ([`MarkerTracker::located`]), never assumed to be where the
+    /// slam tracker's last pose says.
+    seeded: bool,
     observations: SharedObservations,
     last_markers: Vec<Marker3D>,
     last_ir_fingerprint: Option<u64>,
@@ -554,6 +563,7 @@ impl MarkerTracker {
             off_track_frames: 0,
             unverified: None,
             newcomers: Vec::new(),
+            seeded: false,
             observations: Arc::new(Mutex::new(Vec::new())),
             last_markers: Vec::new(),
             last_ir_fingerprint: None,
@@ -561,6 +571,67 @@ impl MarkerTracker {
             state: MarkerFrameState::default(),
             marker_dots: Vec::new(),
         }
+    }
+
+    /// Starts a growing map (Marker tracking, Global Marker without a stored map) from markers
+    /// the same set-up was captured with: the pass's own map when a pass is continued, the
+    /// placed passes' markers in the project frame for a Same Position pass. `map` is in the frame
+    /// the slam tracker works in (pass frame, or project frame for a seeded tracker).
+    ///
+    /// The scanner has been put down and picked up since: until the first pose on the track the
+    /// last slam pose is no guess at all. The first frames are matched against the whole map
+    /// (`register_global`) and a pose is `Fixed` only when it is strong (at least
+    /// `reloc_min_inliers` markers, `reloc_min_fraction` of those seen) or was confirmed over
+    /// `reloc_confirm_frames` frames in a row, as any relocalisation; nothing is anchored at the
+    /// last pose. A fresh map's first frame used to define the map at that last pose, so a
+    /// continued pass fused its first frames where the previous session had ended (2026-12-10,
+    /// Cross Lines + Marker over USB, ten minutes and a moved scanner later). Once located the
+    /// map grows as usual; the seeded markers carry [`SEED_OBSERVATIONS`] observations so new
+    /// sightings refine them only slowly. A fixed map (Global Marker step 2) is left alone.
+    pub fn seed_map(&mut self, mut map: MarkerMap) {
+        if self.mode != MapMode::Build {
+            return;
+        }
+        for m in &mut map.markers {
+            m.observations = m.observations.max(SEED_OBSERVATIONS);
+        }
+        map.continue_ids();
+        *self.map.lock().unwrap_or_else(|e| e.into_inner()) = map;
+        self.seeded = true;
+        self.pending = None;
+        self.track = [None, None];
+        self.candidate = None;
+    }
+
+    /// True if the map was seeded ([`seed_map`](Self::seed_map)).
+    pub fn is_seeded(&self) -> bool {
+        self.seeded
+    }
+
+    /// False while a seeded map has not given a pose on the track yet: its poses are then
+    /// relocalisations that must be strong or confirmed to be `Fixed`.
+    pub fn located(&self) -> bool {
+        !self.seeded || self.track[0].is_some()
+    }
+
+    /// Starts an unseeded growing map over once the slam tracker has located itself without
+    /// this tracker (Continue Pass or Same Position with too few markers to seed a map, dense
+    /// depth): whatever was anchored at a stale pose is dropped, and the next frame's markers are
+    /// placed only once that frame's pose is known (as on the second frame of a pass), never at
+    /// the previous frame's pose.
+    pub fn restart_map(&mut self) {
+        if self.mode != MapMode::Build || self.seeded {
+            return;
+        }
+        *self.map.lock().unwrap_or_else(|e| e.into_inner()) = MarkerMap::new();
+        self.frames_seen = 1;
+        self.pending = None;
+        self.previous_pose = None;
+        self.track = [None, None];
+        self.candidate = None;
+        self.off_track_frames = 0;
+        self.unverified = None;
+        self.newcomers.clear();
     }
 
     /// Handle to the live map (keep it before boxing the tracker into a pipeline).
@@ -720,8 +791,10 @@ impl MarkerTracker {
         if markers.len() < 3 {
             return None;
         }
+        // A seeded map before its first pose on the track: the slam tracker's pose is stale.
+        let seeking = self.seeded && self.track[0].is_none();
         if map.is_empty() {
-            if self.mode == MapMode::Fixed {
+            if self.mode == MapMode::Fixed || self.seeded {
                 return None;
             }
             // A map seeded from fewer markers than a fixed pose needs can never give one, and in
@@ -781,7 +854,8 @@ impl MarkerTracker {
         // Nearby solutions first (the slam guess, this tracker's own prediction, the last slam
         // pose), the global search only when none fits: a stale slam guess must not hand the
         // choice to the global search while the right pose is next to the own prediction.
-        let near = |g: &Transform| register_near(&positions, &world, &self.config.matching, g);
+        // A seeded map that has not located the scanner yet searches the whole map only.
+        let near = |g: &Transform| if seeking { None } else { register_near(&positions, &world, &self.config.matching, g) };
         let nearby = near(&guess).or_else(|| own.as_ref().and_then(|(p, _)| near(p))).or_else(|| near(last_pose));
         let found_nearby = nearby.is_some();
         let m: RigidMatch = nearby.or_else(|| register_global(&positions, &world, &self.config.matching))?;
@@ -798,8 +872,9 @@ impl MarkerTracker {
             m.transform.translation.distance(g.translation) > self.config.matching.guess_gate_mm * frames as f32
                 || rotation_delta(&m.transform, g).to_degrees() > self.config.reloc_max_turn_deg * frames as f32
         };
-        let beyond = !locating && off(&guess, 1) && own.as_ref().is_none_or(|(p, frames)| off(p, *frames));
-        let one_frame_near = !off(&guess, 1) || own.as_ref().is_some_and(|(p, frames)| *frames == 1 && !off(p, 1));
+        // Seeking: every pose is a relocalisation (strong or confirmed to be fixed).
+        let beyond = seeking || (!locating && off(&guess, 1) && own.as_ref().is_none_or(|(p, frames)| off(p, *frames)));
+        let one_frame_near = !seeking && (!off(&guess, 1) || own.as_ref().is_some_and(|(p, frames)| *frames == 1 && !off(p, 1)));
         // Within the gates only because frames without a pose widened them.
         let widened = !locating && !beyond && !one_frame_near;
         // Close to the one-frame prediction: only such a prior may anchor the track or grow the map.
@@ -816,7 +891,9 @@ impl MarkerTracker {
         // itself from a stale prediction, when the markers move less than the scanner.)
         // A pose accepted only through widened gates is checked the same way, and if contradicted
         // it is far (a short dropout on a static scanner must not let a wrong match in).
-        let contested = (beyond || widened)
+        // (Not while seeking: the guesses are stale, a fit next to them says nothing.)
+        let contested = !seeking
+            && (beyond || widened)
             && [Some(guess), own.map(|(p, _)| p), Some(*last_pose)].iter().flatten().any(|g| {
                 // Half the guess gate: with the full one a false dot can pair with a map marker
                 // next to it and spoil the three-marker fit.
@@ -1648,5 +1725,92 @@ pub(crate) mod tests {
         assert_eq!(hint.kind, HintKind::Fixed);
         assert!(hint.pose.translation.distance(truth.translation) < 0.5);
         assert_eq!(tracker.map().lock().unwrap().len(), 20, "fixed map does not grow");
+    }
+
+    /// A continued pass: the map of the first session, the scanner put down and picked up again
+    /// 100 mm and 30 deg away from where that session ended.
+    #[test]
+    fn a_seeded_map_locates_a_moved_scanner_and_never_anchors_at_the_last_pose() {
+        let world: Vec<Vec3> = constellation(42, 40).into_iter().map(|p| Vec3::new(p.x * 1.5, p.y, p.z)).collect();
+        let cfg = MarkerTrackerConfig { right_cx_offset: Some(OFFSET), ..Default::default() };
+        let mut seed = MarkerMap::new();
+        for p in world.iter().filter(|p| p.x < 30.0) {
+            seed.add(*p, 6.0);
+        }
+        let seeded = seed.len();
+        let mut tracker = MarkerTracker::new(cfg);
+        tracker.seed_map(seed);
+        assert!(tracker.is_seeded() && !tracker.located());
+        // Where the first session ended: the slam tracker's pose when the continued one starts.
+        let stale = pose(0.0, 0.0, -0.52, Vec3::new(-70.0, -60.0, 10.0));
+        let mut last = stale;
+        let mut fixed_at = None;
+        for i in 0..30u64 {
+            let t = i as f32 * 0.04;
+            let truth = pose(0.05 * t.sin(), 0.0, 0.25 * t, Vec3::new(30.0 * t, 8.0 * t, 3.0 * t.sin()));
+            let hint = tracker.estimate(&render(&world, &truth, i), &last);
+            if let Some(h) = hint.filter(|h| h.kind == HintKind::Fixed) {
+                fixed_at.get_or_insert(i);
+                assert!(h.pose.translation.distance(truth.translation) < 0.8, "frame {i}: a fixed pose off the truth: {:?}", h.pose);
+                assert!(rotation_delta(&h.pose, &truth) < 0.006, "frame {i}");
+                last = h.pose;
+            }
+            assert_ne!(hint.map(|h| h.pose), Some(stale), "frame {i}: nothing is anchored at the stale pose");
+        }
+        let fixed_at = fixed_at.expect("located");
+        assert!(fixed_at < reloc_frames(&tracker.config), "located within the confirmation frames: {fixed_at}");
+        assert!(tracker.located());
+        let map = tracker.map();
+        let map = map.lock().unwrap();
+        assert!(map.len() > seeded, "markers first seen in this session join the map once located: {} of {seeded}", map.len());
+        // The seeded markers stay where they were.
+        for m in map.markers.iter().take(seeded) {
+            let truth = world.iter().map(|w| w.distance(m.pos())).fold(f32::INFINITY, f32::min);
+            assert!(truth < 0.5, "seeded marker {} moved {truth:.2} mm", m.id);
+        }
+    }
+
+    fn reloc_frames(c: &MarkerTrackerConfig) -> u64 {
+        c.reloc_confirm_frames as u64 + 1
+    }
+
+    #[test]
+    fn a_seeded_map_that_does_not_match_gives_no_fixed_pose() {
+        // The markers of another set-up: nothing in view fits the seed.
+        let world = constellation(8, 20);
+        let other: Vec<Vec3> = constellation(99, 20).into_iter().map(|p| p + Vec3::new(400.0, 0.0, 0.0)).collect();
+        let mut seed = MarkerMap::new();
+        for p in &other {
+            seed.add(*p, 6.0);
+        }
+        let mut tracker = MarkerTracker::new(MarkerTrackerConfig { right_cx_offset: Some(OFFSET), ..Default::default() });
+        tracker.seed_map(seed);
+        let mut last = Transform::default();
+        for i in 0..10u64 {
+            let truth = pose(0.0, 0.0, 0.02 * i as f32, Vec3::new(2.0 * i as f32, 0.0, 0.0));
+            let hint = tracker.estimate(&render(&world, &truth, i), &last);
+            assert!(hint.is_none_or(|h| h.kind != HintKind::Fixed), "frame {i}: {:?}", tracker.report());
+            last = truth;
+        }
+        assert!(!tracker.located());
+        assert_eq!(tracker.map().lock().unwrap().len(), 20, "an unlocated seeded map does not grow");
+    }
+
+    #[test]
+    fn a_restarted_map_places_the_next_markers_at_their_own_frame_pose() {
+        let world = constellation(8, 20);
+        let mut tracker = MarkerTracker::new(MarkerTrackerConfig { right_cx_offset: Some(OFFSET), ..Default::default() });
+        // Anchored at a stale pose first.
+        let stale = pose(0.0, 0.0, 0.4, Vec3::new(50.0, 0.0, 0.0));
+        assert!(tracker.estimate(&render(&world, &Transform::default(), 0), &stale).is_some());
+        tracker.restart_map();
+        assert!(tracker.map().lock().unwrap().is_empty());
+        let at = pose(0.0, 0.0, 0.05, Vec3::new(5.0, 0.0, 0.0));
+        assert!(tracker.estimate(&render(&world, &at, 1), &stale).is_none(), "waits for the frame's own pose");
+        // The slam tracker placed frame 1 at `at`; frame 2 is a little further.
+        let next = pose(0.0, 0.0, 0.06, Vec3::new(6.0, 0.0, 0.0));
+        let hint = tracker.estimate(&render(&world, &next, 2), &at).expect("pose");
+        assert_eq!(hint.kind, HintKind::Fixed);
+        assert!(hint.pose.translation.distance(next.translation) < 0.5, "{:?}", hint.pose);
     }
 }

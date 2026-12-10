@@ -438,6 +438,16 @@ pub fn read(dir: &Path, id: u32) -> Option<CaptureLog> {
 }
 
 /// The state name of a tracking status in the tracking log.
+/// The tracking-log state of a frame: [`state_name`], or `locating` for a frame that is lost
+/// because the session is still finding its place in the model (Continue Pass, Same Position).
+pub fn status_name(status: &scancraft_slam::TrackingStatus) -> &'static str {
+    if status.locating && matches!(status.state, scancraft_slam::TrackingState::Lost | scancraft_slam::TrackingState::Idle) {
+        "locating"
+    } else {
+        state_name(status.state)
+    }
+}
+
 pub fn state_name(state: scancraft_slam::TrackingState) -> &'static str {
     match state {
         scancraft_slam::TrackingState::Idle => "idle",

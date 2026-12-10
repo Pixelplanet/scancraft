@@ -174,10 +174,10 @@ impl ScanCraftApp {
             return MarkerPlan::default();
         }
         if let Some(slot) = &self.marker_maps.capture {
-            return MarkerPlan { step: GlobalMarkerStep::CaptureMap, slot: Some(Arc::clone(slot)) };
+            return MarkerPlan { step: GlobalMarkerStep::CaptureMap, slot: Some(Arc::clone(slot)), ..Default::default() };
         }
         match self.passes.iter().find(|p| p.id == pass).and_then(|p| p.meta.marker_map.as_ref()) {
-            Some(map) => MarkerPlan { step: GlobalMarkerStep::Track(map.map.clone()), slot: None },
+            Some(map) => MarkerPlan { step: GlobalMarkerStep::Track(map.map.clone()), slot: None, ..Default::default() },
             None => MarkerPlan::default(),
         }
     }
@@ -282,6 +282,91 @@ impl ScanCraftApp {
         let maps: Vec<Arc<StoredMarkerMap>> = self.passes.iter().filter_map(|p| p.meta.marker_map.clone()).collect();
         for m in &maps {
             self.marker_maps.know(m);
+        }
+    }
+}
+
+// ------------------------------------------------------------------ locating by markers
+
+/// Fewest markers a capture that must find its place by markers (Continue Pass, Same Position)
+/// needs to locate against: a fixed marker pose takes four (`MarkerTrackerConfig::fixed_min_inliers`).
+pub(crate) const LOCATE_MIN_MARKERS: usize = MIN_MAP_MARKERS;
+
+/// A marker map to seed a capture's marker tracker with (`PipelineOptions::marker_seed`): the
+/// markers' centres and diameters (twice the radius where known, else Revo's 6 mm stickers),
+/// markers within `project::SAME_MARKER_MM` of an earlier one left out. `None` with fewer than
+/// [`LOCATE_MIN_MARKERS`].
+pub(crate) fn marker_seed(markers: impl IntoIterator<Item = (Vec3, Option<f32>)>) -> Option<scancraft_markers::MarkerMap> {
+    let near = crate::project::SAME_MARKER_MM;
+    let mut kept: Vec<(Vec3, f32)> = Vec::new();
+    for (c, radius) in markers {
+        if c.is_finite() && !kept.iter().any(|(k, _)| k.distance(c) < near) {
+            kept.push((c, radius.filter(|r| *r > 0.0).map_or(6.0, |r| 2.0 * r)));
+        }
+    }
+    if kept.len() < LOCATE_MIN_MARKERS {
+        return None;
+    }
+    let mut map = scancraft_markers::MarkerMap::new();
+    for (c, d) in kept {
+        map.add(c, d);
+    }
+    Some(map)
+}
+
+impl ScanCraftApp {
+    /// The markers a new Same Position pass locates against, in the project frame: those of the
+    /// passes captured in the same set-up, i.e. the placed passes from the newest back to the
+    /// last one started with "Object moved" (that one included). Markers on the table or on
+    /// blocks are only where they were relative to the object within one set-up; an earlier
+    /// set-up's markers moved into the project frame would be false markers there.
+    pub(super) fn same_setup_markers(&self) -> Vec<(Vec3, Option<f32>)> {
+        let mut out = Vec::new();
+        for p in self.passes.iter().rev() {
+            if !p.meta.alignment.is_placed() {
+                continue;
+            }
+            let t = p.meta.transform;
+            out.extend(p.markers.iter().map(|m| (t.transform_point3(m.centre), m.radius_mm)));
+            if p.meta.start == crate::project::PassStart::Moved {
+                break;
+            }
+        }
+        out
+    }
+
+    /// Whether a capture that has to find its place by markers lacks the markers to do it:
+    /// laser lines with Marker tracking (or Global Marker without a stored map) are placed by
+    /// markers only. `continue_pass`: the pass to continue; `None`: a new pass, which locates
+    /// only when started with Same Position on placed passes.
+    pub(super) fn locate_blocked(&self, continue_pass: Option<u32>) -> Option<String> {
+        let config = &self.scan_config;
+        let stored_map = match continue_pass {
+            Some(id) => self.passes.iter().find(|p| p.id == id).is_some_and(|p| p.meta.marker_map.is_some()),
+            None => self.marker_map_for_capture(config).is_some(),
+        };
+        let by_markers = config.tracking == TrackingMode::Marker || (config.tracking == TrackingMode::GlobalMarker && !stored_map);
+        if !crate::ui_viewport::pose_led(config) || !by_markers || self.marker_maps.capturing() {
+            return None;
+        }
+        match continue_pass {
+            Some(id) => {
+                let p = self.passes.iter().find(|p| p.id == id)?;
+                let n = marker_seed(p.markers.iter().map(|m| (m.centre, m.radius_mm))).map_or(0, |m| m.len());
+                (n < LOCATE_MIN_MARKERS).then(|| {
+                    format!("{} cannot be continued: it has {n} markers, the scanner needs {LOCATE_MIN_MARKERS} to find its place again. Start a new pass instead.", p.name)
+                })
+            }
+            None => {
+                let same = self.next_start == crate::project::PassStart::SamePosition && self.passes.iter().any(|p| p.meta.alignment.is_placed());
+                if !same {
+                    return None;
+                }
+                let n = marker_seed(self.same_setup_markers()).map_or(0, |m| m.len());
+                (n < LOCATE_MIN_MARKERS).then(|| {
+                    format!("Same position cannot be used: the passes before have {n} markers, the scanner needs {LOCATE_MIN_MARKERS} to find its place. Choose Object moved (the pass is aligned afterwards).")
+                })
+            }
         }
     }
 }

@@ -1684,12 +1684,16 @@ fn scan_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
         });
         let help = match app.next_start {
             PassStart::Moved => "The object was flipped or moved: the new pass is aligned afterwards on the Align tab.",
-            PassStart::SamePosition => "The object was not touched: the new pass places itself in the project as it starts (e.g. another mode for a detail).",
+            PassStart::SamePosition => "Only if the object was not touched: the new pass first finds its place on the scanned passes (nothing is added until it does), then captures, e.g. another mode for a detail. If you moved the object, choose Object moved.",
         };
         kit::note(ui, help);
         ui.add_space(t.space_6);
     }
 }
+
+/// Hover text of Continue Pass: it is for an object that has not moved.
+pub(crate) const CONTINUE_HELP: &str =
+    "Capture more into this pass. Only if the object has not moved: the scanner first finds its place on the scanned part (nothing is added until it does). If you moved the object, start a new pass with Object moved.";
 
 /// Start / Stop Capture: pinned under the Scan Settings card's scroll area, so it never scrolls out.
 fn capture_button(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
@@ -2318,7 +2322,7 @@ fn selection_section(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                 } else {
                     None
                 };
-                if kit::wide_button(ui, "Continue Pass", Button::Normal, can_continue).on_hover_text(why.unwrap_or("Capture more into this pass, carrying on from its last kept frame")).clicked() {
+                if kit::wide_button(ui, "Continue Pass", Button::Normal, can_continue).on_hover_text(why.unwrap_or(CONTINUE_HELP)).clicked() {
                     continue_pass = Some(id);
                 }
             }

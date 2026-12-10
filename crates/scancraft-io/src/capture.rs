@@ -303,6 +303,18 @@ pub struct CaptureSegment {
     /// frame was processed unmasked. Held frames before it have gate records; later ones none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub live_mask_off_from: Option<u64>,
+    /// The session first located the scanner in the model it continues (Continue Pass) or in
+    /// the placed passes (Same Position) and fused nothing before: its rows say `locating` until
+    /// then, and `located_frame` is the device frame of the lock (`None`: it never located, so
+    /// the session added nothing).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub locating: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub located_frame: Option<u64>,
+    /// The marker map the session's marker tracker was seeded with to locate against, in the
+    /// tracker's frame: x, y, z and diameter, mm. A replay seeds its marker tracker the same.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub seed_markers: Vec<[f32; 4]>,
     #[serde(flatten)]
     pub other: serde_json::Map<String, serde_json::Value>,
 }
@@ -439,7 +451,9 @@ pub struct TrackRow {
     pub device_ms: u64,
     /// When the app received it, ms since the session started.
     pub host_ms: u64,
-    /// "tracking", "slow", "lost", "idle", or "no_geometry" (nothing usable: no pose).
+    /// "tracking", "slow", "lost", "idle", "locating" (lost while the session still looks for
+    /// its place in the model, [`CaptureSegment::locating`]) or "no_geometry" (nothing usable: no
+    /// pose).
     pub state: String,
     pub relocalized: bool,
     pub inliers: u64,

@@ -901,6 +901,10 @@ pub struct ScanCraftApp {
     pub highlight: Option<Highlight>,
     /// When the tracker last reported a re-location.
     pub relocated_at: Option<Instant>,
+    /// Since when the capture has been locating (Continue Pass, Same Position), and whether the
+    /// status line has said what to do after it took long.
+    locating_since: Option<Instant>,
+    locating_hint_said: bool,
     /// The last frame's markers (or other features) while capturing.
     pub overlay: Option<scancraft_pipeline::ImageOverlay>,
     /// Frame rates reported by the scan worker while capturing.
@@ -1149,6 +1153,8 @@ impl ScanCraftApp {
             marker_use: Default::default(),
             highlight: None,
             relocated_at: None,
+            locating_since: None,
+            locating_hint_said: false,
             overlay: None,
             rates: None,
             inset_width: crate::ui_viewport::INSET_DEFAULT_W,
@@ -1644,8 +1650,13 @@ impl ScanCraftApp {
         self.begin_capture();
     }
 
-    /// Start capturing into an existing pass, with its tracker: the scan carries on from that
-    /// pass's last kept frame.
+    /// Start capturing into an existing pass, with its tracker. Continue Pass is for an object that
+    /// has not moved (a moved object gets a new pass, "Object moved", aligned afterwards): only
+    /// the scanner was put down and picked up, so the capture first finds the scanner's place on
+    /// the pass's model, by its markers in the marker modes (`MarkerPlan::seed`) or by its surface,
+    /// and fuses nothing until it has (`Tracker::begin_locating`). It no longer carries on from
+    /// the last pose: that put a continued marker pass where the previous session had ended
+    /// (2026-12-10).
     pub fn continue_scan(&mut self, pass: u32) {
         if !self.passes.iter().any(|p| p.id == pass && !p.is_fixed() && !p.is_cleaned()) {
             return;
@@ -1675,6 +1686,13 @@ impl ScanCraftApp {
         let experimental = std::env::var_os("SCANCRAFT_EXPERIMENTAL_MODES").is_some();
         if let Some(reason) = self.mode_blocked().filter(|_| !experimental) {
             self.say(Tone::Error, format!("Cannot start: {reason}"));
+            return;
+        }
+        // Continue Pass and Same Position find their place before they fuse anything; in the
+        // laser modes only markers can place a frame.
+        if let Some(why) = self.locate_blocked(self.continue_pass) {
+            self.continue_pass = None;
+            self.say(Tone::Warning, why);
             return;
         }
         self.stop_preview();
@@ -2102,11 +2120,17 @@ impl ScanCraftApp {
                             Err(e) => log::warn!("factory laser model metroExtra.bin could not be parsed: {e}"),
                         }
                     }
+                    let same_setup = self.same_setup_markers();
                     let continued = self.continue_pass.take().and_then(|id| self.passes.iter_mut().find(|p| p.id == id));
                     let mut dropped_choice: Option<String> = None;
                     let mut model_basis = None;
                     let mut hid_others: Option<&'static str> = None;
+                    // The markers this capture locates against (Continue Pass: the pass's own, in
+                    // its frame; Same Position: the set-up's, in the project frame).
+                    let mut marker_seed: Option<scancraft_markers::MarkerMap> = None;
                     self.hidden_for_capture = None;
+                    self.locating_since = None;
+                    self.locating_hint_said = false;
                     let (id, tracker, verb) = match continued {
                         Some(pass) => {
                             pass.layer.visible = true;
@@ -2121,6 +2145,7 @@ impl ScanCraftApp {
                                 dropped_choice = Some(pass.name.clone());
                             }
                             self.capture_markers = pass.markers.iter().map(|m| project::PassMarker { matched: false, ..*m }).collect();
+                            marker_seed = marker_map_ops::marker_seed(pass.markers.iter().map(|m| (m.centre, m.radius_mm)));
                             // The live mask keeps to what the pass's model was made on.
                             model_basis = pass.meta.model_basis();
                             (pass.id, pass.tracker.clone(), "Continuing")
@@ -2149,6 +2174,7 @@ impl ScanCraftApp {
                                 AlignState::Reference
                             } else if meta.start == PassStart::SamePosition {
                                 if self.seed_tracker(&tracker) {
+                                    marker_seed = marker_map_ops::marker_seed(same_setup.iter().copied());
                                     AlignState::Locating
                                 } else {
                                     self.show_toast("Same Position: the placed passes could not be loaded as a starting model; this pass starts unaligned (Align All places it afterwards)");
@@ -2212,7 +2238,9 @@ impl ScanCraftApp {
                     let (tx, urx) = mpsc::channel(4);
                     self.updates = Some(urx);
                     self.fps.clear();
-                    let markers = self.marker_plan(id, &scan_config);
+                    let mut markers = self.marker_plan(id, &scan_config);
+                    markers.seed = marker_seed;
+                    markers.locate = verb == "Continuing";
                     let worker = worker::scan_worker_in(rx, tx, config, scan_config, tracker, self.paused_flag.clone(), Arc::clone(&self.live_ai), session.clone(), model_basis, markers);
                     // The worker may still log the frame it had queued after the stop wrote the
                     // pass's capture files: write them once more when it ends, and let a save
@@ -2257,9 +2285,14 @@ impl ScanCraftApp {
                 }
                 DeviceEvent::ScanStopped => {
                     let map_capture = self.marker_maps.end_capture();
+                    // Still looking for its place: nothing of this capture was fused.
+                    let unlocated = self.locating_since.take().is_some();
                     let (points, kept_empty) = self.finish_capture();
                     if let Some(slot) = map_capture {
                         self.store_captured_marker_map(&slot);
+                    } else if unlocated {
+                        let kept = if kept_empty { "; the empty pass is kept for its raw recording" } else { "" };
+                        self.say(Tone::Warning, format!("Capture stopped before the scanner found its place · nothing was added{kept}"));
                     } else if kept_empty {
                         self.say(Tone::Warning, "Capture stopped · no points; the pass is kept for its raw recording (unplaced, not merged)");
                     } else {
@@ -2315,6 +2348,32 @@ impl ScanCraftApp {
 
     /// The running capture's marker tracker map (pass frame), merged into the markers its pass had
     /// when the capture started (see [`project::PassMarker::merged`]).
+    /// Continue Pass / Same Position: says when the capture found its place, and what to do when
+    /// it takes long (nothing is fused meanwhile).
+    fn locating_progress(&mut self, locating: bool, state: scancraft_slam::TrackingState) {
+        let name = self.active_pass.map(|id| self.pass_name(id)).unwrap_or_default();
+        if locating {
+            let since = *self.locating_since.get_or_insert_with(Instant::now);
+            if !self.locating_hint_said && since.elapsed() >= LOCATING_HINT_AFTER {
+                self.locating_hint_said = true;
+                let aim = if matches!(self.scan_config.tracking, scancraft_driver::TrackingMode::Marker | scancraft_driver::TrackingMode::GlobalMarker) {
+                    "the markers scanned before"
+                } else {
+                    "the area scanned before"
+                };
+                self.say(Tone::Warning, format!("{name} has not found its place yet: aim at {aim}. Nothing is added until it does. If the object was moved, stop and start a new pass with Object moved."));
+            }
+            return;
+        }
+        if self.locating_since.take().is_some() && matches!(state, scancraft_slam::TrackingState::Tracking | scancraft_slam::TrackingState::Slow) {
+            let same_position = self.active_pass.and_then(|id| self.passes.iter().find(|p| p.id == id)).is_some_and(|p| p.meta.alignment == AlignState::Locating);
+            // A Same Position pass says so when its seed registers (`seed_progress`).
+            if !same_position {
+                self.say(Tone::Success, format!("{name} found its place again; capturing on the scanned part"));
+            }
+        }
+    }
+
     fn apply_capture_marker_map(&mut self, map: &[([f32; 3], bool)]) {
         if map.is_empty() {
             return;
@@ -2373,9 +2432,10 @@ impl ScanCraftApp {
                 }
             }
             if let Some(t) = &u.tracking {
-                if t.relocalized {
+                if t.relocalized && !t.locating {
                     self.relocated_at = Some(Instant::now());
                 }
+                self.locating_progress(t.locating, t.state);
             }
             if u.tracking.is_some() {
                 self.tracking = u.tracking;
@@ -4903,6 +4963,9 @@ pub(crate) fn remove_staging(dir: Option<std::path::PathBuf>) {
         }
     }
 }
+
+/// How long a capture may look for its place before the status line says what to do.
+const LOCATING_HINT_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
 
 impl ScanCraftApp {
     /// Starts the capture record session of pass `id` (see `crate::capture`) and returns what the
@@ -10401,7 +10464,7 @@ mod tests {
     }
 
     #[test]
-    fn continue_pass_adds_to_the_pass_marker_map_instead_of_replacing_it() {
+    fn continue_pass_merges_the_capture_map_into_the_pass_marker_list() {
         let mut app = app();
         app.connect_mock();
         let wait = |app: &mut ScanCraftApp, done: &dyn Fn(&ScanCraftApp) -> bool, what: &str| {
@@ -13794,6 +13857,259 @@ mod tests {
 
     /// world (simulator) <- marker map frame: the map's markers matched to the simulator's true
     /// sticker centres (Kabsch), from `guess`; and the RMS of the matched markers, mm.
+    /// pass <- desk scene of a simulator pass, from its first tracked frame.
+    fn pass_from_desk(app: &ScanCraftApp, id: u32, config: &ScanConfig, motion: &scancraft_driver::mock::MockMotion) -> Transform {
+        let pass = app.passes.iter().find(|p| p.id == id).unwrap();
+        let log = pass.meta.capture.as_ref().unwrap().lock().unwrap();
+        let row = log.rows.iter().find(|r| r.segment == 0 && (r.state == "tracking" || r.state == "slow")).expect("a tracked frame");
+        let pose = Transform::from_rotation_translation(glam::Quat::from_array(row.rotation), Vec3::from(row.translation));
+        scancraft_align::compose(&pose, &scancraft_driver::MockDevice::scan_truth(config, motion, row.frame).inverse())
+    }
+
+    /// Continue Pass after the scanner was put down and picked up elsewhere on its orbit (the
+    /// object has not moved): the continued capture finds its place on the pass's markers before
+    /// it fuses anything, then its poses, points and markers land on the first capture's. Live on
+    /// 2026-12-10 a continued marker pass instead fused its first frames where the previous
+    /// session had ended.
+    #[test]
+    fn continue_pass_locates_the_moved_scanner_on_the_pass_markers_before_it_fuses() {
+        use scancraft_driver::mock::MockMotion;
+        let mut app = app();
+        let motion = MockMotion::default();
+        let orbit = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        simulator_device(&mut app, scancraft_driver::MockDevice::new(DeviceTransport::Virtual { name: "simulated_scanner_0".into() }).with_motion(motion).with_orbit_counter(orbit.clone()));
+        let config = ScanConfig { turntable_mode: scancraft_driver::TurntableMode::HandheldFreeform, tracking: scancraft_driver::TrackingMode::Marker, color_texture: false, ..ScanConfig::default() };
+        let id = capture_pass(&mut app, config.clone(), 40);
+        let w = pass_from_desk(&app, id, &config, &motion);
+        let (stored0, markers0, last0) = {
+            let pass = app.passes.iter().find(|p| p.id == id).unwrap();
+            let rows = pass.meta.capture.as_ref().unwrap().lock().unwrap().rows.clone();
+            (pass.tracker.lock().unwrap().keyframes().len(), pass.markers.len(), rows.iter().map(|r| r.frame).max().unwrap())
+        };
+        assert!(markers0 >= marker_map_ops::LOCATE_MIN_MARKERS, "{markers0} markers in the first capture");
+        // Put down, picked up 70 frames (0.84 rad) further round the orbit.
+        orbit.fetch_add(70, std::sync::atomic::Ordering::SeqCst);
+        app.continue_scan(id);
+        pump(&mut app, Duration::from_secs(60), "Continue Pass", &|a| a.capture == Capture::Running);
+        let located = |a: &ScanCraftApp| {
+            let log = capture_of(a, id);
+            let log = log.lock().unwrap();
+            log.record.captures.get(1).and_then(|s| s.located_frame).is_some_and(|f| log.rows.iter().filter(|r| r.segment == 1 && r.frame > f).count() >= 20)
+        };
+        pump(&mut app, Duration::from_secs(180), "the continued capture to locate and track", &located);
+        app.stop_scan();
+        pump(&mut app, Duration::from_secs(60), "the capture to stop", &|a| a.capture == Capture::Idle);
+        settle_capture(&mut app, id);
+
+        let log = capture_of(&app, id).lock().unwrap().clone();
+        let session = &log.record.captures[1];
+        assert!(session.continued && session.locating, "{session:?}");
+        assert_eq!(session.seed_markers.len(), markers0, "located against the pass's own markers");
+        let lock = session.located_frame.expect("located");
+        let rows: Vec<&scancraft_io::capture::TrackRow> = log.rows.iter().filter(|r| r.segment == 1).collect();
+        assert!(rows[0].frame > last0 + 60, "the scanner was elsewhere: frames {} -> {}", last0, rows[0].frame);
+        let before: Vec<_> = rows.iter().filter(|r| r.frame < lock).collect();
+        println!("continued: {} rows before the lock at frame {lock} ({:?})", before.len(), before.iter().map(|r| r.state.as_str()).collect::<Vec<_>>());
+        assert!(before.iter().all(|r| r.state == "locating" && r.new_points == 0 && r.keyframe.is_none()), "nothing fused before the lock");
+        // The poses after the lock: on the simulator's truth in the pass's frame.
+        let (mut rot, mut trans, mut n) = (0.0f32, 0.0f32, 0usize);
+        for r in rows.iter().filter(|r| r.frame >= lock && (r.state == "tracking" || r.state == "slow")) {
+            let got = Transform::from_rotation_translation(glam::Quat::from_array(r.rotation), Vec3::from(r.translation));
+            let want = scancraft_align::compose(&w, &scancraft_driver::MockDevice::scan_truth(&config, &motion, r.frame));
+            rot = rot.max(want.rotation.angle_between(got.rotation).to_degrees());
+            trans = trans.max(want.translation.distance(got.translation));
+            n += 1;
+        }
+        // The first capture's own error against the truth (the marker map's accuracy).
+        let (first_rot, first) = log.rows.iter().filter(|r| r.segment == 0).fold((0.0f32, 0.0f32), |(a, m), r| {
+            let got = Transform::from_rotation_translation(glam::Quat::from_array(r.rotation), Vec3::from(r.translation));
+            let want = scancraft_align::compose(&w, &scancraft_driver::MockDevice::scan_truth(&config, &motion, r.frame));
+            (a.max(want.rotation.angle_between(got.rotation).to_degrees()), m.max(want.translation.distance(got.translation)))
+        });
+        println!("continued: {n} tracked frames, pose error max {rot:.3} deg / {trans:.3} mm, first capture {first_rot:.3} deg / {first:.3} mm (the scanner moved {:.0} mm)", {
+            let a = Vec3::from(log.rows.iter().rfind(|r| r.segment == 0).unwrap().translation);
+            a.distance(Vec3::from(rows.iter().find(|r| r.frame >= lock).unwrap().translation))
+        });
+        // Within the simulator marker map's own accuracy (the first capture's error) plus a little.
+        assert!(n >= 20 && rot < first_rot + 0.5 && trans < first + 1.0, "{n} frames, {rot} deg / {trans} mm (first capture {first_rot} deg / {first} mm)");
+        // The new points on the old ones.
+        let pass = app.passes.iter().find(|p| p.id == id).unwrap();
+        let tracker = pass.tracker.lock().unwrap();
+        let world = |k: &[scancraft_slam::Keyframe]| -> Vec<Vec3> { k.iter().filter(|k| !k.discarded).flat_map(|k| k.world_points()).map(|p| Vec3::from(p.position)).collect() };
+        let (old, new) = (world(&tracker.keyframes()[..stored0]), world(&tracker.keyframes()[stored0..]));
+        drop(tracker);
+        let (d, far) = crate::replay::nearest_distances(&new, &old, 3.0);
+        let median = d.get(d.len() / 2).copied().unwrap_or(f32::NAN);
+        println!("continued surface: {} of {} new points within 3 mm of the first capture's, median {median:.3} mm", d.len(), new.len());
+        assert!(d.len() > 1000 && median < 0.5, "{} overlapping points ({far} farther), median {median} mm", d.len());
+        // The markers: the pass's own, refined, plus new ones where stickers are; no second set
+        // displaced by the scanner's move (within the map's own drift of a few tenths of a degree,
+        // and never two for one sticker; the stickers are 25 mm or more apart).
+        let truth: Vec<Vec3> = scancraft_driver::mock::MOCK_MARKERS.iter().map(|m| w.transform_point3(Vec3::new(m[0], m[1], 0.0))).collect();
+        for (i, m) in pass.markers.iter().enumerate() {
+            let off = truth.iter().map(|t| t.distance(m.centre)).fold(f32::INFINITY, f32::min);
+            assert!(off < 3.0, "a pass marker {off:.2} mm from every sticker: {:?}", m.centre);
+            assert!(pass.markers[..i].iter().all(|o| o.centre.distance(m.centre) > 10.0), "two markers for one sticker at {:?}", m.centre);
+        }
+        assert!(pass.markers.len() >= markers0 && pass.markers.len() <= truth.len(), "{} markers", pass.markers.len());
+    }
+
+    /// A Same Position pass (the object not touched) started with the scanner elsewhere on its
+    /// orbit: it finds its place on the placed pass's markers before it fuses anything and lands
+    /// on it, in the project frame. On 2026-12-10 a Same Position pass landed in another place.
+    #[test]
+    fn same_position_locates_on_the_placed_passes_before_it_fuses() {
+        use scancraft_driver::mock::MockMotion;
+        let mut app = app();
+        let motion = MockMotion::default();
+        let orbit = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        simulator_device(&mut app, scancraft_driver::MockDevice::new(DeviceTransport::Virtual { name: "simulated_scanner_0".into() }).with_motion(motion).with_orbit_counter(orbit.clone()));
+        let config = ScanConfig { turntable_mode: scancraft_driver::TurntableMode::HandheldFreeform, tracking: scancraft_driver::TrackingMode::Marker, color_texture: false, ..ScanConfig::default() };
+        let a = capture_pass(&mut app, config.clone(), 40);
+        let w = scancraft_align::compose(&app.passes.iter().find(|p| p.id == a).unwrap().meta.transform, &pass_from_desk(&app, a, &config, &motion));
+        let markers_a = app.passes.iter().find(|p| p.id == a).unwrap().markers.len();
+        orbit.fetch_add(70, std::sync::atomic::Ordering::SeqCst);
+        app.next_start = PassStart::SamePosition;
+        app.start_scan();
+        pump(&mut app, Duration::from_secs(60), "the Same Position capture", &|a| a.capture == Capture::Running);
+        let b = app.active_pass.unwrap();
+        assert_eq!(app.passes.iter().find(|p| p.id == b).unwrap().meta.alignment, AlignState::Locating);
+        let placed = |app: &ScanCraftApp| {
+            let p = app.passes.iter().find(|p| p.id == b).unwrap();
+            let log = p.meta.capture.as_ref().unwrap().lock().unwrap();
+            p.meta.alignment.is_placed() && log.record.captures[0].located_frame.is_some_and(|f| log.rows.iter().filter(|r| r.frame > f).count() >= 20)
+        };
+        pump(&mut app, Duration::from_secs(180), "the pass to find its place and track", &placed);
+        app.stop_scan();
+        pump(&mut app, Duration::from_secs(60), "the capture to stop", &|a| a.capture == Capture::Idle);
+        settle_capture(&mut app, b);
+        let pass = app.passes.iter().find(|p| p.id == b).unwrap();
+        assert_eq!(pass.meta.alignment, AlignState::aligned(project::AlignMethod::SamePosition, None));
+        assert_eq!(pass.meta.transform, Transform::default(), "the pass is in the project frame");
+        let log = pass.meta.capture.as_ref().unwrap().lock().unwrap().clone();
+        let session = &log.record.captures[0];
+        assert!(session.seeded && session.locating, "{session:?}");
+        assert_eq!(session.seed_markers.len(), markers_a, "located against the placed pass's markers");
+        let lock = session.located_frame.unwrap();
+        let before: Vec<_> = log.rows.iter().filter(|r| r.frame < lock).collect();
+        println!("same position: {} rows before the lock at frame {lock}", before.len());
+        assert!(before.iter().all(|r| r.state == "locating" && r.new_points == 0 && r.keyframe.is_none()));
+        let (mut rot, mut trans, mut n) = (0.0f32, 0.0f32, 0usize);
+        for r in log.rows.iter().filter(|r| r.frame >= lock && (r.state == "tracking" || r.state == "slow")) {
+            let got = Transform::from_rotation_translation(glam::Quat::from_array(r.rotation), Vec3::from(r.translation));
+            let want = scancraft_align::compose(&w, &scancraft_driver::MockDevice::scan_truth(&config, &motion, r.frame));
+            rot = rot.max(want.rotation.angle_between(got.rotation).to_degrees());
+            trans = trans.max(want.translation.distance(got.translation));
+            n += 1;
+        }
+        println!("same position: {n} tracked frames, pose error max {rot:.3} deg / {trans:.3} mm in the project frame");
+        assert!(n >= 20 && rot < 1.0 && trans < 3.0, "{n} frames, {rot} deg / {trans} mm");
+        let points = |id: u32| app.passes.iter().find(|p| p.id == id).unwrap().layer.cloud.points.iter().map(|p| Vec3::from(p.position)).collect::<Vec<_>>();
+        let (d, _) = crate::replay::nearest_distances(&points(b), &points(a), 3.0);
+        let median = d.get(d.len() / 2).copied().unwrap_or(f32::NAN);
+        println!("same position surface: {} points within 3 mm of the placed pass, median {median:.3} mm", d.len());
+        assert!(d.len() > 1000 && median < 0.5, "{} points, median {median} mm", d.len());
+    }
+
+    /// Continue Pass of a Feature (surface) pass after the scanner moved: located on the pass's
+    /// model with the strict gates and a confirming frame before anything is fused.
+    #[test]
+    fn continue_pass_locates_a_feature_pass_on_its_surface_before_it_fuses() {
+        use scancraft_driver::mock::MockMotion;
+        let mut app = app();
+        let motion = MockMotion::default();
+        let orbit = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        simulator_device(&mut app, scancraft_driver::MockDevice::new(DeviceTransport::Virtual { name: "simulated_scanner_0".into() }).with_motion(motion).with_orbit_counter(orbit.clone()));
+        let config = ScanConfig { turntable_mode: scancraft_driver::TurntableMode::HandheldFreeform, tracking: scancraft_driver::TrackingMode::Feature, color_texture: false, ..ScanConfig::default() };
+        let id = capture_pass(&mut app, config.clone(), 40);
+        let w = pass_from_desk(&app, id, &config, &motion);
+        let stored0 = app.passes.iter().find(|p| p.id == id).unwrap().tracker.lock().unwrap().keyframes().len();
+        // Picked up again at frame 8's place on the orbit (0.4 rad and about 100 mm from where the
+        // capture ended), aimed at the scanned area: the orbit goes on over it.
+        orbit.store(8, std::sync::atomic::Ordering::SeqCst);
+        app.continue_scan(id);
+        pump(&mut app, Duration::from_secs(60), "Continue Pass", &|a| a.capture == Capture::Running);
+        let located = |a: &ScanCraftApp| {
+            let log = capture_of(a, id);
+            let log = log.lock().unwrap();
+            log.record.captures.get(1).and_then(|s| s.located_frame).is_some_and(|f| log.rows.iter().filter(|r| r.segment == 1 && r.frame > f).count() >= 15)
+        };
+        pump(&mut app, Duration::from_secs(180), "the continued capture to locate and track", &located);
+        app.stop_scan();
+        pump(&mut app, Duration::from_secs(60), "the capture to stop", &|a| a.capture == Capture::Idle);
+        settle_capture(&mut app, id);
+        let log = capture_of(&app, id).lock().unwrap().clone();
+        let lock = log.record.captures[1].located_frame.unwrap();
+        let rows: Vec<_> = log.rows.iter().filter(|r| r.segment == 1).collect();
+        let before: Vec<_> = rows.iter().filter(|r| r.frame < lock).collect();
+        assert!(!before.is_empty(), "a surface lock waits for a confirming frame");
+        assert!(before.iter().all(|r| r.state == "locating" && r.new_points == 0 && r.keyframe.is_none()));
+        let (mut trans, mut n) = (0.0f32, 0usize);
+        for r in rows.iter().filter(|r| r.frame >= lock && (r.state == "tracking" || r.state == "slow")) {
+            let got = Vec3::from(r.translation);
+            let want = scancraft_align::compose(&w, &scancraft_driver::MockDevice::scan_truth(&config, &motion, r.frame)).translation;
+            trans = trans.max(want.distance(got));
+            n += 1;
+        }
+        let pass = app.passes.iter().find(|p| p.id == id).unwrap();
+        let tracker = pass.tracker.lock().unwrap();
+        let world = |k: &[scancraft_slam::Keyframe]| -> Vec<Vec3> { k.iter().filter(|k| !k.discarded).flat_map(|k| k.world_points()).map(|p| Vec3::from(p.position)).collect() };
+        let (old, new) = (world(&tracker.keyframes()[..stored0]), world(&tracker.keyframes()[stored0..]));
+        drop(tracker);
+        let (d, _) = crate::replay::nearest_distances(&new, &old, 3.0);
+        let median = d.get(d.len() / 2).copied().unwrap_or(f32::NAN);
+        println!("feature continue: {} rows before the lock, {n} tracked frames, pose error max {trans:.3} mm, surface median {median:.3} mm over {} points", before.len(), d.len());
+        assert!(n >= 15 && trans < 5.0, "{n} frames, {trans} mm");
+        assert!(d.len() > 1000 && median < 0.5, "{} points, median {median} mm", d.len());
+    }
+
+    /// Continue Pass on a model the scanner cannot find (as if the object had been taken away):
+    /// the capture keeps locating, fuses nothing, says what to do, and Stop leaves the pass as it was.
+    #[test]
+    fn continue_pass_that_finds_no_place_fuses_nothing_and_says_so() {
+        let mut app = app();
+        simulator(&mut app, scancraft_driver::mock::MockMotion::default());
+        let config = ScanConfig { turntable_mode: scancraft_driver::TurntableMode::HandheldFreeform, tracking: scancraft_driver::TrackingMode::Marker, color_texture: false, ..ScanConfig::default() };
+        let id = capture_pass(&mut app, config, 10);
+        // The pass's model and markers: something the simulator's scene does not have (a rippled
+        // sheet, stickers 400 mm off).
+        let mut sheet = PointCloud::new();
+        for i in 0..120 {
+            for j in 0..120 {
+                let (x, z) = (i as f32 - 60.0, j as f32 - 60.0);
+                let y = 300.0 + 6.0 * (x * 0.6).sin() * (z * 0.6).cos();
+                sheet.push(scancraft_core::Point3D::new([x, y, z]).with_normal([0.0, -1.0, 0.0]));
+            }
+        }
+        let mut other = scancraft_slam::Tracker::new();
+        other.register_frame(&sheet);
+        other.flush();
+        let (stored, fused) = (other.keyframes().len(), other.fused_points().len());
+        {
+            let pass = app.passes.iter_mut().find(|p| p.id == id).unwrap();
+            *pass.tracker.lock().unwrap() = other;
+            pass.markers = (0..6).map(|i| PassMarker::tracked([400.0 + 25.0 * i as f32, 300.0, (i % 2) as f32 * 30.0], false)).collect();
+        }
+        app.continue_scan(id);
+        pump(&mut app, Duration::from_secs(60), "Continue Pass", &|a| a.capture == Capture::Running);
+        pump(&mut app, Duration::from_secs(120), "the hint to aim at the scanned markers", &|a| a.status.contains("has not found its place yet"));
+        assert!(app.status.contains("Object moved"), "{}", app.status);
+        assert_eq!(app.tracking.as_ref().map(|t| t.locating), Some(true));
+        app.stop_scan();
+        pump(&mut app, Duration::from_secs(60), "the capture to stop", &|a| a.capture == Capture::Idle);
+        settle_capture(&mut app, id);
+        assert!(app.status.starts_with("Capture stopped before the scanner found its place"), "{}", app.status);
+        let log = capture_of(&app, id).lock().unwrap().clone();
+        let session = &log.record.captures[1];
+        assert!(session.locating && session.located_frame.is_none());
+        let rows: Vec<_> = log.rows.iter().filter(|r| r.segment == 1).collect();
+        assert!(rows.len() >= 10 && rows.iter().all(|r| (r.state == "locating" || r.state == "no_geometry") && r.new_points == 0 && r.keyframe.is_none()), "{:?}", rows.iter().map(|r| r.state.as_str()).collect::<Vec<_>>());
+        let pass = app.passes.iter().find(|p| p.id == id).unwrap();
+        let tracker = pass.tracker.lock().unwrap();
+        assert_eq!((tracker.keyframes().len(), tracker.fused_points().len()), (stored, fused), "the pass is as it was");
+        assert_eq!(pass.markers.len(), 6);
+    }
+
     fn marker_map_to_world(map: &scancraft_markers::StoredMarkerMap, guess: &Transform) -> (Transform, f32) {
         let truth: Vec<Vec3> = scancraft_driver::mock::MOCK_MARKERS.iter().map(|m| Vec3::new(m[0], m[1], 0.0)).collect();
         // Without a guess first (the capture's first processed frame need not be frame 1).
