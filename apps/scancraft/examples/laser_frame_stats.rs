@@ -69,6 +69,11 @@ fn main() {
     let mut csv = std::fs::File::create(out.join("frames.csv")).unwrap();
     writeln!(csv, "frame,device_ms,points,cam_z_p5,cam_z_p50,cam_z_p95,cam_x_p50,cam_y_p50,state,new_world,world_x,world_y,world_z").unwrap();
     let mut fused: Vec<([f32; 3], u32)> = Vec::new();
+    // RAW_PLY=1: also every frame's own line points placed with the tracker's pose (before
+    // fusion), as `raw_world.ply` (binary; x y z + frame index), to tell sensor detail from
+    // what fusion keeps.
+    let raw_ply = std::env::var("RAW_PLY").is_ok();
+    let mut raw_world: Vec<([f32; 3], u32)> = Vec::new();
     let (mut n, mut with) = (0usize, 0usize);
     let main = std::fs::File::open(pass.join("raw.bin")).unwrap();
     scancraft_driver_revopoint::offline::decode_recording(&config, cal, std::io::BufReader::new(main), None::<std::fs::File>, |frame| {
@@ -87,6 +92,14 @@ fn main() {
         let (z5, z50, z95) = (pct(&mut z.clone(), 0.05), pct(&mut z.clone(), 0.5), pct(&mut z, 0.95));
         let status = pipe.process(&frame, &mut tracker);
         let new = tracker.take_new_points();
+        if raw_ply {
+            if let Some(st) = status.as_ref().filter(|s| matches!(s.state, scancraft_slam::TrackingState::Tracking)) {
+                for p in &pts {
+                    let w = st.current_pose.transform_point3(glam::Vec3::from_array(*p));
+                    raw_world.push((w.to_array(), n as u32));
+                }
+            }
+        }
         let c = if new.is_empty() {
             [f32::NAN; 3]
         } else {
@@ -106,6 +119,16 @@ fn main() {
     for (p, f) in &fused {
         let t = *f as f32 / n.max(1) as f32;
         writeln!(ply, "{} {} {} {} {} {}", p[0], p[1], p[2], (255.0 * t) as u8, 80, (255.0 * (1.0 - t)) as u8).unwrap();
+    }
+    if raw_ply {
+        let mut ply = std::io::BufWriter::new(std::fs::File::create(out.join("raw_world.ply")).unwrap());
+        write!(ply, "ply\nformat binary_little_endian 1.0\nelement vertex {}\nproperty float x\nproperty float y\nproperty float z\nproperty uint frame\nend_header\n", raw_world.len()).unwrap();
+        for (p, f) in &raw_world {
+            for v in p {
+                ply.write_all(&v.to_le_bytes()).unwrap();
+            }
+            ply.write_all(&f.to_le_bytes()).unwrap();
+        }
     }
     let surface = tracker.surface().points();
     let mut ply = std::io::BufWriter::new(std::fs::File::create(out.join("surface.ply")).unwrap());
