@@ -168,6 +168,10 @@ pub struct FrameCounts {
     pub received: u64,
     /// Frames skipped because a newer one was waiting (the app always works on the newest).
     pub skipped_for_newer: u64,
+    /// Frames the driver could not hand to the app because its queue was full (lost).
+    pub device_unsent: u64,
+    /// Decoded frames replaced in the driver's newest-frame slot before they were taken (lost).
+    pub latest_replaced: u64,
     /// Frames received while paused (shown, not tracked).
     pub paused: u64,
     /// Frames held back from fusion by the live AI mask (no object locked, object lost, ...).
@@ -348,6 +352,8 @@ impl CaptureRecord {
             let f = &c.frames;
             t.received += f.received;
             t.skipped_for_newer += f.skipped_for_newer;
+            t.device_unsent += f.device_unsent;
+            t.latest_replaced += f.latest_replaced;
             t.paused += f.paused;
             t.ai_held += f.ai_held;
             t.processed += f.processed;

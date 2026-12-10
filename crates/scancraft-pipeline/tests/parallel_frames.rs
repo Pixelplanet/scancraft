@@ -123,6 +123,17 @@ struct Row {
     new_points: usize,
 }
 
+impl Row {
+    /// Everything except the asynchronously delivered fusion counters: `total_points_fused` and
+    /// `take_new_points` document that points merged in the background arrive with a later call,
+    /// so which frame row carries them depends on thread timing (2026-12-10: keeping the laser
+    /// samples made the merge job big enough to land one frame later in the parallel run). The
+    /// final fused set and the total delivered are compared instead.
+    fn same_geometry(&self, other: &Self) -> bool {
+        self.state == other.state && self.pose == other.pose && self.inliers == other.inliers && self.keyframe == other.keyframe
+    }
+}
+
 const FRAMES: u64 = 24;
 
 #[test]
@@ -134,6 +145,7 @@ fn the_parallel_pipeline_computes_what_the_sequential_one_does() {
         let mut pipeline = pipeline();
         let mut tracker = scancraft_slam::Tracker::new();
         let mut rows = Vec::new();
+        let mut delivered = 0usize;
         if parallel {
             let prep = pipeline.preparer(false).expect("a preparer");
             let mut pool = ParallelFrames::new(prep, 3, 5, "test-frame");
@@ -149,6 +161,7 @@ fn the_parallel_pipeline_computes_what_the_sequential_one_does() {
                 };
                 if let Some(status) = status {
                     let new = tracker.take_new_points().len();
+                    delivered += new;
                     rows.push(Row {
                         state: format!("{:?}", status.state),
                         pose: [status.current_pose.translation.x, status.current_pose.translation.y, status.current_pose.translation.z, status.current_pose.rotation.x, status.current_pose.rotation.y, status.current_pose.rotation.z, status.current_pose.rotation.w],
@@ -163,6 +176,7 @@ fn the_parallel_pipeline_computes_what_the_sequential_one_does() {
             for f in &frames {
                 if let Some(status) = pipeline.process(f, &mut tracker) {
                     let new = tracker.take_new_points().len();
+                    delivered += new;
                     rows.push(Row {
                         state: format!("{:?}", status.state),
                         pose: [status.current_pose.translation.x, status.current_pose.translation.y, status.current_pose.translation.z, status.current_pose.rotation.x, status.current_pose.rotation.y, status.current_pose.rotation.z, status.current_pose.rotation.w],
@@ -175,23 +189,26 @@ fn the_parallel_pipeline_computes_what_the_sequential_one_does() {
             }
         }
         tracker.flush();
+        // Everything still queued is delivered now, so the total does not depend on timing.
+        delivered += tracker.take_new_points().len();
         // Fusion runs on its own threads, so the points' order is not part of the result; the
         // set is.
         let mut fused: Vec<[f32; 3]> = tracker.fused_points().iter().map(|p| p.position).collect();
         fused.sort_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])).then(a[2].total_cmp(&b[2])));
-        (rows, fused)
+        (rows, fused, delivered)
     };
 
-    let (seq_rows, seq_fused) = run(false);
+    let (seq_rows, seq_fused, seq_delivered) = run(false);
     // The synthetic scene must exercise the pipeline, not produce a lost-frame row for every
     // frame: some markers are seen and the lines give points that pass the pose-led view-spread
     // filter (the scanner moves, so later frames add surface).
     assert!(seq_rows.iter().any(|r| r.inliers > 0), "the synthetic frames gave no pose: {seq_rows:?}");
     assert!(!seq_fused.is_empty(), "the synthetic frames fused no points");
-    let (par_rows, par_fused) = run(true);
+    let (par_rows, par_fused, par_delivered) = run(true);
     assert_eq!(seq_rows.len(), par_rows.len(), "the runs returned a different number of frames");
     for (i, (a, b)) in seq_rows.iter().zip(&par_rows).enumerate() {
-        assert_eq!(a, b, "frame {i} differs between sequential and parallel");
+        assert!(a.same_geometry(b), "frame {i} differs between sequential and parallel: {a:?} vs {b:?}");
     }
+    assert_eq!(seq_delivered, par_delivered, "the runs delivered a different number of fused points");
     assert_eq!(seq_fused, par_fused, "the fused points differ");
 }

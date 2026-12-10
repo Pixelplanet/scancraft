@@ -84,6 +84,8 @@ pub struct CaptureLog {
     /// raw streams into: its capture files are written there too, at the start, while
     /// recording and at the end, so a recording describes itself even after a crash.
     pub record_root: Option<PathBuf>,
+    /// The driver's dropped-frame counters of the running session (set when the session begins).
+    pub drops: Option<Arc<scancraft_driver::FrameDropCounters>>,
     /// When the running session started (host clock), for row and event times.
     session_start: Option<Instant>,
 }
@@ -235,6 +237,24 @@ impl CaptureLog {
             seg.duration_s = (duration * 10.0).round() / 10.0;
         }
         self.refresh();
+    }
+
+    /// Copies the driver's dropped-frame counters into the session's frame counts and the log.
+    /// Called once when the scan worker ends: a new stream start resets the counters, and the
+    /// worker's own newest-frame skips are already counted as `skipped_for_newer`.
+    pub fn record_driver_drops(&mut self, segment: usize) {
+        let Some(d) = self.drops.as_ref().map(|c| c.snapshot()) else { return };
+        if let Some(s) = self.record.captures.get_mut(segment) {
+            s.frames.device_unsent = d.device_unsent;
+            s.frames.latest_replaced = d.latest_replaced;
+        }
+        if d.device_unsent + d.latest_replaced > 0 {
+            log::warn!(
+                "frames dropped in the driver: {} not handed to the app (queue full), {} replaced in the newest-frame slot before they were processed",
+                d.device_unsent,
+                d.latest_replaced
+            );
+        }
     }
 
     /// Laser lines: where session `segment`'s planes came from; the planes it started with are
@@ -412,6 +432,7 @@ pub fn read(dir: &Path, id: u32) -> Option<CaptureLog> {
         live: Vec::new(),
         live_masks,
         record_root: None,
+        drops: None,
         session_start: None,
     })
 }
@@ -449,6 +470,26 @@ mod sanitize_tests {
         assert!(!json.contains(serial), "{json}");
         let DeviceTransport::Usb { serial: Some(s), .. } = &d.active_transport else { panic!("transport changed") };
         assert_eq!(s, &d.serial_number);
+    }
+
+    #[test]
+    fn frames_the_driver_dropped_reach_the_capture_record() {
+        let counters = Arc::new(scancraft_driver::FrameDropCounters::default());
+        counters.count_unsent();
+        counters.count_latest_replaced();
+        counters.count_latest_replaced();
+        let mut log = CaptureLog::default();
+        log.record.captures.push(Default::default());
+        log.drops = Some(counters);
+        log.record_driver_drops(0);
+        let f = &log.record.captures[0].frames;
+        assert_eq!((f.device_unsent, f.latest_replaced), (1, 2));
+        // A session without a driver counter (simulator, replay) writes nothing.
+        let mut plain = CaptureLog::default();
+        plain.record.captures.push(Default::default());
+        plain.record_driver_drops(0);
+        let f = &plain.record.captures[0].frames;
+        assert_eq!((f.device_unsent, f.latest_replaced), (0, 0));
     }
 
     #[test]

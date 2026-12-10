@@ -102,7 +102,23 @@ fn main() {
             let ge60 = d.iter().filter(|&&v| v >= 60).count();
             let extra = laser.as_mut().and_then(|l| l.process(&frame)).map_or(String::new(), |f| {
                 let s = f.stats;
-                format!(" {} {} {} {} {} {} {} {}", s.left_samples, s.right_samples, s.left_chains, s.right_chains, s.candidates, s.matched_chains, s.ambiguous_chains, s.points)
+                // The existing columns, then the relief-edge counters: joined right chains,
+                // partial plane pairings, same-plane alternatives and ambiguous candidates.
+                format!(
+                    " {} {} {} {} {} {} {} {} {} {} {} {}",
+                    s.left_samples,
+                    s.right_samples,
+                    s.left_chains,
+                    s.right_chains,
+                    s.candidates,
+                    s.matched_chains,
+                    s.ambiguous_chains,
+                    s.points,
+                    s.right_chains_joined,
+                    s.partial_chains,
+                    s.same_plane_alternatives,
+                    s.ambiguous_candidates
+                )
             });
             println!("{n} {} {mean:.1} {ge150} {ge60}{extra}", frame.timestamp_ms);
         }

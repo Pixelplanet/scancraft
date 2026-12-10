@@ -383,41 +383,44 @@ impl MetroModel {
         let mut out = Vec::new();
         for section in &self.sections {
             for block in section.blocks.iter().take(LINES_PER_DIRECTION) {
-                let mut points = Vec::new();
-                for i in 0..16 {
-                    let v = 80.0 + 880.0 * i as f64 / 15.0;
-                    for j in 0..12 {
-                        let u_right = 150.0 + 1000.0 * j as f64 / 11.0;
-                        let u_left = block.left_from_right(u_right, v);
-                        if !u_left.is_finite() || !(-300.0..1600.0).contains(&u_left) {
-                            continue;
-                        }
-                        if let Some(p) = rig.triangulate(u_left as f32, v as f32, u_right as f32) {
-                            if (50.0..3000.0).contains(&p.z) {
-                                points.push(p);
-                            }
-                        }
-                    }
-                }
-                if let Some((normal, offset, _, _)) = fit_plane(&points) {
-                    let (n, d) = if offset < 0.0 {
-                        (-normal, -offset)
-                    } else {
-                        (normal, offset)
-                    };
-                    let family = if n.y > 0.0 { -1 } else { 1 };
-                    // The family convention above is what `LaserPlaneSet::prune_to_fans` expects.
-                    out.push(LaserPlane {
-                        normal: n.to_array(),
-                        offset: d,
-                        family,
-                        support: points.len() as u32,
-                    });
+                if let Some(plane) = plane_of_block(block, rig) {
+                    out.push(plane);
                 }
             }
         }
         out
     }
+
+    /// The light plane of one model line (direction 0 or 1, line 0..15) at `rig`, if its UV
+    /// model can be fitted: for normals, which must never be the light sheet's own normal.
+    pub fn line_plane(&self, rig: &Rectified, direction: usize, line: usize) -> Option<LaserPlane> {
+        plane_of_block(self.line(direction, line)?, rig)
+    }
+}
+
+/// The light plane through one model block, fitted from its UV-to-UV model at `rig`.
+fn plane_of_block(block: &MetroBlock, rig: &Rectified) -> Option<LaserPlane> {
+    let mut points = Vec::new();
+    for i in 0..16 {
+        let v = 80.0 + 880.0 * i as f64 / 15.0;
+        for j in 0..12 {
+            let u_right = 150.0 + 1000.0 * j as f64 / 11.0;
+            let u_left = block.left_from_right(u_right, v);
+            if !u_left.is_finite() || !(-300.0..1600.0).contains(&u_left) {
+                continue;
+            }
+            if let Some(p) = rig.triangulate(u_left as f32, v as f32, u_right as f32) {
+                if (50.0..3000.0).contains(&p.z) {
+                    points.push(p);
+                }
+            }
+        }
+    }
+    let (normal, offset, _, _) = fit_plane(&points)?;
+    let (n, d) = if offset < 0.0 { (-normal, -offset) } else { (normal, offset) };
+    let family = if n.y > 0.0 { -1 } else { 1 };
+    // The family convention above is what `LaserPlaneSet::prune_to_fans` expects.
+    Some(LaserPlane { normal: n.to_array(), offset: d, family, support: points.len() as u32 })
 }
 
 fn is_separator(bytes: &[u8]) -> bool {

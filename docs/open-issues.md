@@ -1163,6 +1163,30 @@ steps `4fa5cfa`.
     16 bytes per point; 2 000 frames of 500 points is ~16 MB per pass) and for very long passes the
     stored-frame list grows on the tracking thread — watch it on an hour-long scan.
 
+  - *Small relief edges on laser lines (2026-12-10, branch `agent/j-20261210-125247-9161`).*
+    Single Line was losing the fine detail it should give. Found and fixed: a split right line
+    gave a left chain two partners on the *same* plane and the chain was dropped
+    (`ambiguous_chains`); a candidate only partly on its light plane was rejected whole; the
+    candidate's middle-row probe failed when the break fell on the middle row (so the pair was
+    dropped); Single Line normals could come from the light sheet; pose-led frames under 10
+    registration voxels
+    were not fused, and every frame was thinned to 0.3 mm cubes in the sensor frame. Now:
+    collinear right-chain halves are joined (gap <= 8 rows, continuation within 2 px of the
+    chain's slope), same-plane alternatives keep the better half, >= 35 % of a candidate on the
+    plane keeps the in-plane part (only that band is kept), the middle-row probe looks up to 8
+    rows past a break, a joined break wider than 3 rows is no longer bridged by `Chain::u_at`,
+    normals
+    are grouped per light line and a PCA normal within 25 deg of the sheet is vetoed, a trace
+    >= 5 mm with a marker pose is fused, laser frames keep their samples, and the driver's lost
+    frames (full app queue, replaced newest-frame slot) are written to `capture.json`
+    (`frames.device_unsent`, `frames.latest_replaced`) and the log. Synthetic 0.25 mm step:
+    joined trace 139 points (63 + 64 on the two levels), median step 0.245 mm, 2 ramped points;
+    without joining one half is kept (69 points). Steger 1.5/1.5, 1.5/1.0 and 1.0/1.0 all ramp
+    the jog over 1.3 rows, centre noise 0.011 / 0.013 / 0.018 px, so the default stays 1.5/1.5.
+    **To check on the user's PC:** replay the Single Line pass with `laser_frame_stats`
+    (`RAW_PLY=1`): G depth and edge width in `raw_world.ply` and `surface.ply`, chains dropped
+    per frame (`ambiguous_chains`), and that a short-trace pass now fuses.
+
 ### 4.4 AI agent tool catalogue (MCP) (2026-12-02) — design, not built
 
 [architecture/ai-agent-tools.md](architecture/ai-agent-tools.md) and

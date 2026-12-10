@@ -226,13 +226,14 @@ fn flat_chain() -> Chain {
 }
 
 #[test]
-fn planes_mode_gives_the_old_result() {
+fn two_partners_on_the_same_plane_keep_the_better_one() {
     let p0 = plane(b_line(0));
     let p1 = plane(b_line(1));
     let n0 = Vec3::from(p0.normal);
     let n1 = Vec3::from(p1.normal);
-    // Left chain 0: a good pairing on p0 and a nearly-as-good one (old rule: ambiguous).
-    // Left chain 1: its pairing on p1.
+    // Left chain 0: two right chains that both fit p0 about equally well (a split right line the
+    // joining did not catch). Left chain 1: its pairing on p1. The same-plane pair keeps the
+    // better half; the chain is no longer dropped whole (2026-12-10).
     let good = Candidate { left: 0, right: 0, points: points_on(n0, p0.offset + 0.05, 40), pixels: vec![(0.0, 0.0); 40] };
     let noisy = Candidate {
         left: 0,
@@ -246,12 +247,30 @@ fn planes_mode_gives_the_old_result() {
     let cands = vec![good, noisy, other];
     let mut depth = depth(PairingMode::Planes, LaserPlaneSet { planes: vec![p0, p1] });
     let pairing = depth.pair_candidates(&left, &right, &cands, &[FAMILY, FAMILY, FAMILY], &rig());
-    // Chain 0 has two candidates that both fit p0 about equally well: the old rule drops it.
-    assert_eq!(pairing.ambiguous_chains, 1, "{pairing:?}");
-    assert_eq!(pairing.chosen.len(), 1, "{pairing:?}");
-    assert_eq!(pairing.chosen[0].candidate, 2);
-    assert_eq!(pairing.chosen[0].plane, Some(1));
-    assert_eq!(pairing.chosen[0].model_line, None);
+    assert_eq!(pairing.ambiguous_chains, 0, "{pairing:?}");
+    assert_eq!(pairing.same_plane_alternatives, 1, "{pairing:?}");
+    assert_eq!(pairing.chosen.len(), 2, "{pairing:?}");
+    assert_eq!(pairing.chosen[0].candidate, 0, "the better fit of the two halves");
+    assert_eq!(pairing.chosen[0].plane, Some(0));
+    assert_eq!(pairing.chosen[1].candidate, 2);
+    assert_eq!(pairing.chosen[1].plane, Some(1));
+    assert_eq!(pairing.chosen[1].model_line, None);
+}
+
+#[test]
+fn two_partners_on_different_planes_still_drop_the_chain() {
+    let p0 = plane(b_line(0));
+    let p1 = plane(b_line(1));
+    let n0 = Vec3::from(p0.normal);
+    let n1 = Vec3::from(p1.normal);
+    // The same left chain explained about as well by two different light lines: a real
+    // ambiguity, still dropped (the plane band stays the filter for a wrong pairing).
+    let a = Candidate { left: 0, right: 0, points: points_on(n0, p0.offset, 40), pixels: vec![(0.0, 0.0); 40] };
+    let b = Candidate { left: 0, right: 1, points: points_on(n1, p1.offset, 40), pixels: vec![(0.0, 0.0); 40] };
+    let mut depth = depth(PairingMode::Planes, LaserPlaneSet { planes: vec![p0, p1] });
+    let pairing = depth.pair_candidates(&[flat_chain()], &[flat_chain()], &[a, b], &[FAMILY, FAMILY], &rig());
+    assert!(pairing.chosen.is_empty(), "{pairing:?}");
+    assert_eq!(pairing.ambiguous_chains, 1);
 }
 
 
