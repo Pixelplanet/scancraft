@@ -104,12 +104,39 @@ pub struct ScannerCapabilities {
     /// [`CameraControl::Live`]; read it with [`ScannerCapabilities::camera_control`].
     #[serde(default)]
     pub camera_control: Vec<(crate::modes::LightSource, CameraControl)>,
+    /// Light source + tracking pairs that scan without colour frames on this link although the
+    /// device has a colour camera, each with the reason in the user's words (to follow a "·",
+    /// e.g. "Cross Lines + Marker over USB sends no colour"). Read it with
+    /// [`ScannerCapabilities::scan_color_refusal`]; the app decides before a scan starts whether
+    /// anything that needs colour (the live AI mask) can work, instead of waiting for frames.
+    #[serde(default)]
+    pub color_off: Vec<(crate::modes::LightSource, crate::modes::TrackingMode, String)>,
 }
 
 impl ScannerCapabilities {
     /// When a change of exposure / gain reaches the depth images in `light`.
     pub fn camera_control(&self, light: crate::modes::LightSource) -> CameraControl {
         self.camera_control.iter().find(|(l, _)| *l == light).map_or(CameraControl::Live, |(_, c)| c.clone())
+    }
+
+    /// Why `light` with `tracking` scans without colour frames on this link (`color_off`), if it does.
+    pub fn color_off_reason(&self, light: crate::modes::LightSource, tracking: crate::modes::TrackingMode) -> Option<&str> {
+        self.color_off.iter().find(|(l, t, _)| *l == light && *t == tracking).map(|(_, _, why)| why.as_str())
+    }
+
+    /// `None` when a scan with `config` delivers colour frames (`SensorFrame::color`), else why
+    /// not, in the user's words (to follow a "·").
+    pub fn scan_color_refusal(&self, config: &ScanConfig) -> Option<String> {
+        if !self.has_rgb_camera {
+            return Some("this scanner has no colour camera".to_string());
+        }
+        if let Some(why) = self.color_off_reason(config.light, config.tracking) {
+            return Some(why.to_string());
+        }
+        if !(config.color_texture || config.tracking == crate::modes::TrackingMode::Color) {
+            return Some("colour is off for this scan".to_string());
+        }
+        None
     }
 }
 

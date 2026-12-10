@@ -279,6 +279,7 @@ impl RevopointDevice {
             // (The 2026-11-01 "no effect" result predates the fix of the register writes.)
             manual_exposure: true,
             camera_control: camera_control(ctl.safe_during_stream()),
+            color_off: color_off(ctl.safe_during_stream()),
         };
 
         Ok(Self {
@@ -627,8 +628,10 @@ impl ScannerDevice for RevopointDevice {
 
         // Colour scans and Color tracking add the RGB stream; each depth frame gets the colour
         // frame taken at the same instant (docs/protocol/color.md).
-        let wants_color = (config.color_texture && !laser_texture_off_over_usb(config, self.ctl.safe_during_stream()))
-            || config.tracking == TrackingMode::Color;
+        // `color_off` (built from `laser_texture_off_over_usb`) is what the app was told before the
+        // start: the stream must follow it.
+        let wants_color =
+            (config.color_texture && self.capabilities.color_off_reason(config.light, config.tracking).is_none()) || config.tracking == TrackingMode::Color;
         if config.color_texture && !wants_color {
             log::info!("colour texture off: no RGB stream next to a laser marker stream over USB (2026-12-06 wedge)");
         }
@@ -833,6 +836,18 @@ fn latest(rx: &mut broadcast::Receiver<ImuSample>) -> Option<ImuSample> {
 /// every USB run (capture note §7).
 fn laser_texture_off_over_usb(config: &ScanConfig, safe_during_stream: bool) -> bool {
     !safe_during_stream && matches!(config.light, LightSource::CrossLines | LightSource::SingleLine) && config.tracking != TrackingMode::Color
+}
+
+/// The light source + tracking pairs that scan without colour on this link
+/// (`ScannerCapabilities::color_off`): every pair [`laser_texture_off_over_usb`] turns colour off
+/// for, so the answer the app gets before a scan and the stream it then gets cannot disagree.
+fn color_off(safe_during_stream: bool) -> Vec<(LightSource, TrackingMode, String)> {
+    LightSource::ALL
+        .into_iter()
+        .flat_map(|light| TrackingMode::ALL.into_iter().map(move |tracking| (light, tracking)))
+        .filter(|&(light, tracking)| laser_texture_off_over_usb(&ScanConfig { light, tracking, color_texture: true, ..Default::default() }, safe_during_stream))
+        .map(|(light, tracking)| (light, tracking, format!("{} + {} over USB sends no colour", light.label(), tracking.label())))
+        .collect()
 }
 
 #[cfg(test)]
@@ -1218,6 +1233,24 @@ pR: !!opencv-matrix
         assert!(!laser_texture_off_over_usb(&color, false));
         let ff = ScanConfig { light: LightSource::FullFieldHd, tracking: TrackingMode::Marker, color_texture: true, ..Default::default() };
         assert!(!laser_texture_off_over_usb(&ff, false));
+    }
+
+    #[test]
+    fn the_colour_answer_before_a_scan_follows_the_usb_laser_rule() {
+        // Every pair the stream turns colour off for is listed, and nothing else.
+        for safe in [false, true] {
+            let caps = ScannerCapabilities { has_rgb_camera: true, color_off: color_off(safe), ..Default::default() };
+            for light in LightSource::ALL {
+                for tracking in TrackingMode::ALL {
+                    let c = ScanConfig { light, tracking, color_texture: true, ..Default::default() };
+                    assert_eq!(caps.scan_color_refusal(&c).is_some(), laser_texture_off_over_usb(&c, safe), "{light:?} {tracking:?} safe {safe}");
+                }
+            }
+        }
+        let usb = ScannerCapabilities { has_rgb_camera: true, color_off: color_off(false), ..Default::default() };
+        let c = ScanConfig { light: LightSource::CrossLines, tracking: TrackingMode::Marker, color_texture: true, ..Default::default() };
+        assert_eq!(usb.scan_color_refusal(&c).as_deref(), Some("Cross Lines + Marker over USB sends no colour"));
+        assert!(color_off(true).is_empty(), "Wi-Fi scans every mode with colour");
     }
 
     #[test]

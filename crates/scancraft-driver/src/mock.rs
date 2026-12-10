@@ -834,6 +834,7 @@ impl MockDevice {
                 supported_transports: vec!["Virtual".to_string()],
                 manual_exposure: true,
                 camera_control: Vec::new(),
+                color_off: Vec::new(),
                 modes: crate::modes::ModeSupport {
                     light_sources: vec![(crate::modes::LightSource::FullFieldHd, crate::modes::Availability::Available)],
                     // Marker and Global Marker tracking: the stickers on the turntable, seen by a
@@ -869,6 +870,13 @@ impl MockDevice {
     /// development override; the conformance kit keeps the honest default).
     pub fn with_mode_support(mut self, modes: crate::modes::ModeSupport) -> Self {
         self.capabilities.modes = modes;
+        self
+    }
+
+    /// Tests: `light` with `tracking` scans without colour frames, as some modes do on some links
+    /// (`ScannerCapabilities::color_off`), with `why` as the reason the device gives.
+    pub fn with_color_off(mut self, light: crate::modes::LightSource, tracking: crate::modes::TrackingMode, why: &str) -> Self {
+        self.capabilities.color_off.push((light, tracking, why.to_string()));
         self
     }
 
@@ -1354,7 +1362,11 @@ impl ScannerDevice for MockDevice {
         }
         let paused = self.paused.clone();
         paused.store(false, Ordering::SeqCst);
-        let config = config.clone();
+        let mut config = config.clone();
+        // A mode the capabilities list as scanning without colour sends none, as a real driver does.
+        if self.capabilities.color_off_reason(config.light, config.tracking).is_some() {
+            config.color_texture = false;
+        }
         let motion = self.motion;
         let fail_after = self.fail_after_frames;
         let emit_color = config.color_texture || config.tracking == crate::modes::TrackingMode::Color;
@@ -1585,6 +1597,34 @@ mod mode_table_tests {
         assert!(device.capabilities().modes.can_scan(config.light, config.tracking, config.object));
         let mut frames = device.start_scan(&config).await.expect("the reported mode table promises this mode");
         assert!(frames.recv().await.is_some(), "an overridden mode still streams frames");
+        device.stop_scan().await.unwrap();
+    }
+
+    /// A mode listed in `color_off` is answered as colourless before the start, and its stream
+    /// then carries no colour, though colour was asked for: the answer and the stream agree.
+    #[tokio::test]
+    async fn a_mode_listed_without_colour_streams_none_and_says_why() {
+        use crate::modes::TrackingMode;
+        let transport = DeviceTransport::Virtual { name: "colour-off".into() };
+        let config = ScanConfig { color_texture: true, ..ScanConfig::default() };
+        let plain = MockDevice::new(transport.clone());
+        assert_eq!(plain.capabilities().scan_color_refusal(&config), None);
+        assert_eq!(
+            plain.capabilities().scan_color_refusal(&ScanConfig { color_texture: false, ..config.clone() }).as_deref(),
+            Some("colour is off for this scan")
+        );
+        let no_rgb = ScannerCapabilities::default();
+        assert_eq!(no_rgb.scan_color_refusal(&config).as_deref(), Some("this scanner has no colour camera"));
+
+        let mut device = MockDevice::new(transport).with_color_off(LightSource::FullFieldHd, TrackingMode::Feature, "Full-field HD over this link sends no colour");
+        assert_eq!(device.capabilities().scan_color_refusal(&config).as_deref(), Some("Full-field HD over this link sends no colour"));
+        // Other pairs are not affected.
+        assert_eq!(device.capabilities().color_off_reason(LightSource::FullFieldHd, TrackingMode::Marker), None);
+        let mut frames = device.start_scan(&config).await.unwrap();
+        for _ in 0..3 {
+            let f = frames.recv().await.expect("frames");
+            assert!(f.depth.is_some() && f.color.is_none(), "frame {} carries colour", f.frame_index);
+        }
         device.stop_scan().await.unwrap();
     }
 }

@@ -775,6 +775,15 @@ pub enum GlobalMarkerStep {
     Track(scancraft_markers::MarkerMap),
 }
 
+/// Whether the live AI mask can cut the geometry of a scan with `config`. The mask cuts the
+/// scanner's own depth image (`SensorFrame::depth`), which only Full-field HD delivers (also
+/// through the turntable filter); laser lines, host stereo (VCSEL Rapid, Hybrid HD) and the dots
+/// make their geometry inside the pipeline, with no depth image to cut. The app asks this before
+/// a scan starts; the scan worker gates by it.
+pub fn live_mask_can_cut(config: &ScanConfig) -> bool {
+    config.light == LightSource::FullFieldHd
+}
+
 /// The pipeline for a scan configuration, or why there is none yet.
 pub fn pipeline_for(config: &ScanConfig, min_mm: f32, max_mm: f32) -> Result<PassPipeline, String> {
     pipeline_with(config, min_mm, max_mm, &PipelineOptions::default())
@@ -869,6 +878,20 @@ mod tests {
 
     use super::*;
     use scancraft_core::PinholeIntrinsics;
+
+    #[test]
+    fn the_live_mask_cuts_only_the_depth_sources_with_a_depth_image() {
+        // The pipeline's depth source must agree with what the app was told before the start.
+        for light in LightSource::ALL {
+            for turntable_mode in [TurntableMode::HandheldFreeform, TurntableMode::TurntableContinuous] {
+                let config = ScanConfig { light, turntable_mode, ..ScanConfig::default() };
+                let Ok(p) = pipeline_for(&config, 150.0, 400.0) else { continue };
+                let device_depth = p.depth.name() == "on-device depth" || (p.depth.name() == "turntable" && light == LightSource::FullFieldHd);
+                assert_eq!(live_mask_can_cut(&config), device_depth, "{light:?} {turntable_mode:?}: {}", p.depth.name());
+            }
+        }
+        assert!(!live_mask_can_cut(&ScanConfig { light: LightSource::CrossLines, ..ScanConfig::default() }));
+    }
 
     #[test]
     fn full_field_feature_pipeline_tracks_on_device_depth() {

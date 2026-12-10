@@ -139,6 +139,8 @@ impl TemplateDevice {
             supported_transports,
             manual_exposure: false,
             camera_control: Vec::new(),
+            // Modes that scan without colour frames although the device has a colour camera.
+            color_off: Vec::new(),
             modes: ModeSupport {
                 // Real drivers map their vendor modes onto this vocabulary (see
                 // `scancraft_driver::modes`). `Availability::Available` means "this build can

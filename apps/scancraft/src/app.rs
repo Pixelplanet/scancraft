@@ -2003,6 +2003,7 @@ impl ScanCraftApp {
             point_pitch_mm: self.scan_config.accuracy.point_pitch_mm(),
             imu_to_sensor: self.connection.as_ref().and_then(|c| c.info.imu_to_sensor),
             laser_metro: None,
+            live_mask_off: None,
         }
     }
 
@@ -2077,6 +2078,10 @@ impl ScanCraftApp {
                     self.capture = Capture::Running;
                     self.budget_reached = false;
                     let mut config = self.worker_config();
+                    // A scan the live AI mask cannot work in (no colour frames, no depth image to
+                    // cut) is captured unmasked; the scanner and the pipeline say so before frames come.
+                    config.live_mask_off = crate::live_ai::mask_off_reason(self.connection.as_ref().map(|c| &c.capabilities), &scan_config);
+                    let live_mask_off = config.live_mask_off.clone();
                     // The scanner's factory laser model rides in the calibration the driver reports
                     // at start; the laser depth source uses it when SCANCRAFT_LASER_PAIRING asks
                     // for a metro mode (the default `planes` ignores it).
@@ -2220,11 +2225,13 @@ impl ScanCraftApp {
                         // `ended` drops here: the registry entry goes and the app is told.
                     });
                     let hidden = hid_others.unwrap_or("");
+                    let mask_note = live_mask_off.filter(|_| self.live_ai.is_enabled()).map(|why| format!(" · live mask off for this pass · {why}")).unwrap_or_default();
+                    let tone = if mask_note.is_empty() { Tone::Normal } else { Tone::Warning };
                     match &start.not_recorded {
                         _ if self.marker_maps.capturing() => self.say(Tone::Normal, "Capturing a marker map · move around the work area so every marker is seen from several sides"),
-                        Some(why) => self.say(Tone::Warning, format!("{verb} pass {id} · raw streams not recorded: {why}{hidden}")),
-                        None if start.target.is_some() => self.say(Tone::Normal, format!("{verb} pass {id} · recording the raw stream{hidden}")),
-                        None => self.say(Tone::Normal, format!("{verb} pass {id}{hidden}")),
+                        Some(why) => self.say(Tone::Warning, format!("{verb} pass {id} · raw streams not recorded: {why}{mask_note}{hidden}")),
+                        None if start.target.is_some() => self.say(tone, format!("{verb} pass {id} · recording the raw stream{mask_note}{hidden}")),
+                        None => self.say(tone, format!("{verb} pass {id}{mask_note}{hidden}")),
                     }
                 }
                 DeviceEvent::ScanFailed(e) => {
@@ -3842,7 +3849,18 @@ impl ScanCraftApp {
 
     /// A click, exclusion or box on the live colour view.
     pub fn trigger_live_ai(&mut self, action: crate::live_ai::LiveAction) {
+        // A pass captured without the mask takes no clicks: one kept for later would replace the
+        // lock the next pass inherits, on a picture the user may no longer see.
+        if matches!(self.capture, Capture::Running | Capture::Paused) && matches!(self.live_ai.hud().phase, crate::live_ai::LivePhase::PassOff(_)) {
+            return;
+        }
         self.live_ai.act_on_frame(action, self.live_color_frame_index);
+    }
+
+    /// Why the live AI mask cannot work in a scan with the chosen settings, if it cannot
+    /// (`live_ai::mask_off_reason`): such a pass is captured unmasked.
+    pub fn live_mask_off_reason(&self) -> Option<String> {
+        crate::live_ai::mask_off_reason(self.connection.as_ref().map(|c| &c.capabilities), &self.scan_config)
     }
 
     /// Whether a stream (Live Preview or a capture) is running that the live mask reports on.
@@ -3855,7 +3873,12 @@ impl ScanCraftApp {
         if !self.live_stream_running() || !self.live_ai.is_enabled() {
             return None;
         }
-        self.live_ai.hud().phase.message()
+        // A pass captured without the mask asks nothing of the user: the pill shows the tracking
+        // (the Scan card and the status line say why the mask is off).
+        match self.live_ai.hud().phase {
+            crate::live_ai::LivePhase::PassOff(_) => None,
+            phase => phase.message(),
+        }
     }
 
     /// Forgets the locked object (Reset mask): nothing is recorded until the next click.
@@ -4878,13 +4901,17 @@ impl ScanCraftApp {
             Some(c) => (Some(c.info.clone()), Some(c.capabilities.clone())),
             None => (None, None),
         };
-        let live_ai = self.live_ai.enabled.load(Ordering::Relaxed);
+        // A pass the mask cannot work in is captured unmasked: its record must not say masked (the
+        // replay would then look for a mask that was never made).
+        let live_ai_setting = self.live_ai.enabled.load(Ordering::Relaxed);
+        let live_ai = live_ai_setting && worker.live_mask_off.is_none();
         let settings = serde_json::json!({
             "min_mm": worker.min_mm,
             "max_mm": worker.max_mm,
             "point_pitch_mm": worker.point_pitch_mm,
             "point_budget": self.settings.point_budget,
-            "live_ai_segment": live_ai,
+            "live_ai_segment": live_ai_setting,
+            "live_mask_off": worker.live_mask_off.as_deref().filter(|_| live_ai_setting),
         });
         let pass = self.passes.iter_mut().find(|p| p.id == id)?;
         let tracker = format!("{:?}", project::tracker_config(scan_config, pass.meta.device.as_ref()));
@@ -12193,6 +12220,50 @@ mod tests {
         assert_eq!((r.rows.len(), r.missing), (live_rows, 0));
         assert!(c.max_translation_mm < 0.05 && c.max_rotation_deg < 0.01 && c.state_differs == 0, "{c:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_scan_with_the_live_mask_on_and_no_colour_frames_tracks_and_fuses_instead_of_hanging() {
+        // The scanner says this mode scans without colour on its link (as the POP 4 does for
+        // Cross Lines + Marker over USB): with the mask on, the pass used to hold every frame on
+        // "Click the object in the colour view to start". It is captured whole now, the user is
+        // told why before and at the start, and the setting stays on.
+        let why = "Full-field HD + Feature over this link sends no colour";
+        let mut app = app();
+        let device = scancraft_driver::MockDevice::new(DeviceTransport::Virtual { name: "simulated_scanner_0".into() })
+            .with_motion(scancraft_driver::mock::MockMotion { period_ms: 40, ..Default::default() })
+            .with_color_off(scancraft_driver::LightSource::FullFieldHd, scancraft_driver::TrackingMode::Feature, why);
+        simulator_device(&mut app, device);
+        app.live_ai = Arc::new(crate::worker::LiveAiState::with_backend(crate::live_ai::fake::FakeBackend::new([0.3, 0.3, 0.7, 0.7])));
+        app.live_ai.set_lockstep(true);
+        app.settings.live_ai_segment = true;
+        app.sync_live_ai_setting();
+        app.scan_config.color_texture = true;
+        app.stage = Stage::Scan;
+        app.ai_status = ai_ready();
+        let ctx = egui::Context::default();
+        scancraft_ui::fonts::install(&ctx);
+        let text = live_ai_texts(&mut app, &ctx);
+        assert!(text.contains(&format!("Live mask off for the next pass · {why}")), "said before Start: {text}");
+        app.start_scan();
+        pump(&mut app, Duration::from_secs(60), "capture running", &|a| a.capture == Capture::Running);
+        assert!(app.status.contains(&format!("live mask off for this pass · {why}")), "said at the start: {}", app.status);
+        let id = app.active_pass.unwrap();
+        pump(&mut app, Duration::from_secs(120), "frames to be tracked", &|a| logged(a, id) >= 8);
+        assert_eq!(app.live_ai.hud().phase, crate::live_ai::LivePhase::PassOff(why.into()));
+        assert_eq!(app.live_ai_message(), None, "the pill shows the tracking, not a request to click");
+        app.stop_scan();
+        pump(&mut app, Duration::from_secs(60), "capture stopped", &|a| a.capture == Capture::Idle);
+        settle_capture(&mut app, id);
+        let pass = app.passes.iter().find(|p| p.id == id).unwrap();
+        assert!(!pass.layer.cloud.points.is_empty(), "the pass fused points");
+        let capture = capture_of(&app, id);
+        let log = capture.lock().unwrap();
+        let session = &log.record.captures[0];
+        assert!(!session.live_ai, "an unmasked pass is not recorded as masked");
+        assert_eq!(session.frames.ai_held, 0, "no frame was held");
+        drop(log);
+        assert!(app.settings.live_ai_segment && app.live_ai.is_enabled(), "the setting stays on for the next pass");
     }
 
     #[test]

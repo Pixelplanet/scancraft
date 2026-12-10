@@ -190,6 +190,9 @@ pub enum LivePhase {
     NoDepth,
     /// The AI cannot run (models or runtime missing, a failed frame).
     Unavailable(String),
+    /// The running pass cannot be masked (no colour frames, no depth image to cut) and is captured
+    /// whole; the setting stays on for the next pass. The text says why (it follows a "·").
+    PassOff(String),
 }
 
 impl LivePhase {
@@ -209,6 +212,7 @@ impl LivePhase {
             Self::NoColour => "No colour image for the live AI mask · nothing is captured".to_string(),
             Self::NoDepth => "Live AI mask needs the scanner's own depth in this mode · nothing is captured".to_string(),
             Self::Unavailable(e) => format!("Live AI mask unavailable · nothing is captured ({e})"),
+            Self::PassOff(why) => format!("Live mask off for this pass · {why}"),
         })
     }
 }
@@ -413,6 +417,12 @@ impl LiveAiState {
     /// The newest report of the worker.
     pub fn hud(&self) -> LiveHud {
         lock(&self.hud).clone()
+    }
+
+    /// The running pass is captured without the mask (`LivePhase::PassOff`): the worker says so
+    /// once. The lock stays (`memo`, `lock_prompts`) for the next pass that can use it.
+    pub fn publish_pass_off(&self, why: &str) {
+        self.set_hud(|h| *h = LiveHud { phase: LivePhase::PassOff(why.to_string()), ..LiveHud::default() });
     }
 
     /// Tests: publishes a phase as a running worker would.
@@ -1094,8 +1104,13 @@ impl LiveAiRunner {
         let warped = rel_sensor_m_from_t.is_some();
         let basis = self.basis;
 
+        let has_colour = color.and_then(|c| c.camera.as_deref()).is_some();
         let (phase, masked) = match self.hold_reason(frame_index, frame_ts_ms) {
-            None if !cuts_depth => (LivePhase::NoDepth, None),
+            // What the stream lacks comes before the mask's own state: a frame without a depth
+            // image to cut or without a colour image cannot be masked whatever the AI says, and
+            // "click the object" would ask for a click in a colour view that gets no frames.
+            _ if !cuts_depth => (LivePhase::NoDepth, None),
+            _ if !has_colour => (LivePhase::NoColour, None),
             Some(p) => {
                 // A mask that was good once (lost, or too old) still tells where the object is:
                 // enough for the tracker, never for fusion. Before the first lock, while locking
@@ -1168,7 +1183,7 @@ impl LiveAiRunner {
                     LivePhase::NoColour => self.stats.held_by_reason.no_colour += 1,
                     LivePhase::NoDepth => self.stats.held_by_reason.no_depth += 1,
                     LivePhase::Unavailable(_) => self.stats.held_by_reason.unavailable += 1,
-                    LivePhase::Off | LivePhase::Tracking => {}
+                    LivePhase::Off | LivePhase::Tracking | LivePhase::PassOff(_) => {}
                 }
             }
         }
@@ -1333,6 +1348,18 @@ impl LiveAiRunner {
             h.erode_px = 0;
         });
     }
+}
+
+/// Why the live AI mask cannot work in a scan with `config` on a scanner with `caps` (`None`: it
+/// can), decided before the start: the scanner says whether the scan delivers colour frames
+/// (`ScannerCapabilities::scan_color_refusal`), the pipeline whether the mode has a depth image to
+/// cut (`scancraft_pipeline::live_mask_can_cut`). Such a pass is captured unmasked
+/// (`LivePhase::PassOff`) instead of holding every frame; the text follows a "·".
+pub fn mask_off_reason(caps: Option<&scancraft_driver::ScannerCapabilities>, config: &scancraft_driver::ScanConfig) -> Option<String> {
+    if let Some(why) = caps.and_then(|c| c.scan_color_refusal(config)) {
+        return Some(why);
+    }
+    (!scancraft_pipeline::live_mask_can_cut(config)).then(|| format!("{} gives no depth image to cut", config.light.label()))
 }
 
 fn is_lagging(frame_index: u64, frame_ts_ms: u64, ai_index: u64, ai_ts_ms: u64) -> bool {
@@ -1939,6 +1966,47 @@ mod tests {
         assert!(matches!(runner.gate(frame.depth.as_ref(), frame.color.as_ref(), 1, frame.timestamp_ms, false, None, None), Gate::Hold));
         assert_eq!(runner.state.hud().phase, LivePhase::NoDepth);
         assert!(matches!(runner.gate(frame.depth.as_ref(), frame.color.as_ref(), 1, frame.timestamp_ms, true, None, None), Gate::Masked(_)));
+    }
+
+    #[test]
+    fn a_frame_without_colour_or_cuttable_depth_never_asks_for_a_click() {
+        // Before any mask a frame without colour used to say "click the object", in a colour view
+        // that got no frames: what the stream lacks is named instead.
+        use scancraft_driver::mock::{MockDevice, MockMotion};
+        let plain = MockDevice::scan_frame(&scancraft_driver::ScanConfig::default(), &MockMotion::default(), 1);
+        assert!(plain.color.is_none() && plain.depth.is_some());
+        let state = Arc::new(LiveAiState::with_backend(fake::FakeBackend::new([0.3, 0.3, 0.7, 0.7])));
+        state.set_enabled(true);
+        let mut runner = LiveAiRunner::new(state);
+        assert!(matches!(runner.gate(plain.depth.as_ref(), None, 1, plain.timestamp_ms, true, None, None), Gate::Hold));
+        assert_eq!(runner.state.hud().phase, LivePhase::NoColour);
+        assert!(matches!(runner.gate(None, None, 2, plain.timestamp_ms, false, None, None), Gate::Hold));
+        assert_eq!(runner.state.hud().phase, LivePhase::NoDepth);
+        // With colour and no mask yet, the click is what is missing.
+        let coloured = MockDevice::scan_frame(&scancraft_driver::ScanConfig { color_texture: true, ..Default::default() }, &MockMotion::default(), 3);
+        assert!(matches!(runner.gate(coloured.depth.as_ref(), coloured.color.as_ref(), 3, coloured.timestamp_ms, true, None, None), Gate::Hold));
+        assert_eq!(runner.state.hud().phase, LivePhase::NeedsClick);
+    }
+
+    #[test]
+    fn a_scan_without_colour_or_a_depth_image_is_known_unmaskable_before_it_starts() {
+        use scancraft_driver::{LightSource, ScanConfig, TrackingMode};
+        let colour = ScanConfig { color_texture: true, ..ScanConfig::default() };
+        let device = scancraft_driver::mock::MockDevice::new(scancraft_driver::DeviceTransport::Virtual { name: "m".into() });
+        use scancraft_driver::ScannerDevice;
+        assert_eq!(mask_off_reason(Some(device.capabilities()), &colour), None, "Full-field HD with colour can be masked");
+        // A link that sends no colour in the chosen mode (the scanner says so).
+        let usb = device.with_color_off(LightSource::FullFieldHd, TrackingMode::Feature, "Full-field HD + Feature over USB sends no colour");
+        assert_eq!(mask_off_reason(Some(usb.capabilities()), &colour).as_deref(), Some("Full-field HD + Feature over USB sends no colour"));
+        // Laser lines make their geometry on this PC: no depth image to cut, colour or not.
+        let lines = ScanConfig { light: LightSource::CrossLines, tracking: TrackingMode::Color, color_texture: true, ..ScanConfig::default() };
+        let mock_caps = scancraft_driver::ScannerCapabilities { has_rgb_camera: true, ..Default::default() };
+        assert_eq!(mask_off_reason(Some(&mock_caps), &lines).as_deref(), Some("Cross Lines gives no depth image to cut"));
+        assert_eq!(
+            LivePhase::PassOff("Cross Lines gives no depth image to cut".into()).message().as_deref(),
+            Some("Live mask off for this pass · Cross Lines gives no depth image to cut")
+        );
+        assert!(!LivePhase::PassOff(String::new()).is_recording());
     }
 
     #[test]

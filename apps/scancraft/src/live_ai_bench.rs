@@ -220,6 +220,7 @@ fn run_simulator_scenario(
         max_mm: 600.0,
         imu_to_sensor: None,
         laser_metro: None,
+        live_mask_off: None,
     };
     let tracker = new_tracker(&worker_cfg);
     let paused = Arc::new(AtomicBool::new(false));

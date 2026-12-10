@@ -499,7 +499,7 @@ pub fn scan_live_ai_controls(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
         // frame with no way back.
         let toggle = ui.add_enabled(has_rgb || enabled, egui::Checkbox::new(&mut enabled, "Capture only the locked object"));
         let toggle = if has_rgb || enabled {
-            toggle.on_hover_text("Cuts every depth frame to the object you click in the colour view. Nothing is captured until the object is locked, or while it is lost.")
+            toggle.on_hover_text("Cuts every depth frame to the object you click in the colour view. Nothing is captured until the object is locked, or while it is lost. Works in passes with colour and the scanner's own depth image (Full-field HD); other passes are captured whole.")
         } else if app.connection.is_none() {
             toggle.on_disabled_hover_text("Connect a scanner with a colour camera to use the AI mask")
         } else {
@@ -515,9 +515,13 @@ pub fn scan_live_ai_controls(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
         }
         let hud = app.live_ai.hud();
         let warming = app.ai_engine.is_live_warming_up();
-        if !has_rgb {
-            let why = if app.connection.is_none() { "No scanner with a colour camera is connected" } else { "This scanner has no colour camera" };
-            kit::status_line(ui, &format!("{why}, so nothing is captured. Untick the box to capture everything."), t.warning);
+        let capturing = matches!(app.capture, Capture::Running | Capture::Paused);
+        let pass_off = capturing && matches!(hud.phase, crate::live_ai::LivePhase::PassOff(_));
+        if app.connection.is_none() {
+            kit::status_line(ui, "No scanner with a colour camera is connected, so nothing is captured. Untick the box to capture everything.", t.warning);
+        } else if !has_rgb {
+            // Such a scan is captured whole (`live_ai::mask_off_reason`): nothing is held.
+            kit::status_line(ui, "This scanner has no colour camera, so the live mask is off · every surface is captured", t.warning);
         } else if warming && !app.live_stream_running() {
             kit::status_line(ui, "Warming up AI mask…", t.agent_busy);
         } else if app.live_stream_running() {
@@ -533,6 +537,14 @@ pub fn scan_live_ai_controls(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
             };
         } else {
             kit::status_line(ui, "Start Live Preview, then click the object to lock it", t.text_dim);
+        }
+        if has_rgb {
+            if pass_off {
+                kit::note(ui, "The locked object is kept for the next pass that can use the mask.");
+            } else if let Some(why) = (!capturing).then(|| app.live_mask_off_reason()).flatten() {
+                // Said before Start: the chosen mode cannot be masked, so its pass is captured whole.
+                kit::status_line(ui, &format!("Live mask off for the next pass · {why}"), t.warning);
+            }
         }
         if let Some(iou) = hud.iou {
             kit::row(ui, "SAM 2.1", |ui| {

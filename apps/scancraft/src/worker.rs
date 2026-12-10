@@ -177,7 +177,17 @@ pub struct WorkerConfig {
     /// The scanner's factory laser model (`metroExtra.bin`, parsed from the calibration the
     /// driver reported at start), for `SCANCRAFT_LASER_PAIRING=metro|metro+planes`.
     pub laser_metro: Option<scancraft_laser::metro::MetroModel>,
+    /// Why the live AI mask cannot work in this scan (`live_ai::mask_off_reason`, decided by the
+    /// app before the start): the pass is then captured unmasked.
+    pub live_mask_off: Option<String>,
 }
+
+/// A pass with the live AI mask on goes on unmasked after this many frames in a row that cannot
+/// be masked (no colour image, no depth image), or after [`MASK_STARVED_TIME`] of them (at least
+/// [`MASK_STARVED_MIN_FRAMES`]): holding them would capture nothing, for ever.
+const MASK_STARVED_FRAMES: u32 = 24;
+const MASK_STARVED_MIN_FRAMES: u32 = 5;
+const MASK_STARVED_TIME: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// Grey preview of an 8-bit IR (or RGB) image, at most `max_w` wide.
 pub fn ir_preview(img: &RgbImage, max_w: usize) -> Option<ColorImage> {
@@ -439,7 +449,19 @@ pub async fn scan_worker_in(
     let map_capture = markers.step == scancraft_pipeline::GlobalMarkerStep::CaptureMap && scan_config.tracking == scancraft_driver::TrackingMode::GlobalMarker;
     // A marker map capture fuses no surface: the live AI mask has nothing to cut and must not hold
     // frames or send them to surface tracking.
-    let ai_enabled = || live_ai.is_enabled() && !map_capture;
+    // Nor can the mask work in every scan: without colour frames there is nothing to segment, and
+    // without the scanner's own depth image nothing to cut (laser lines, host stereo). Such a pass
+    // is captured unmasked instead of holding every frame; the setting stays on, and the lock
+    // (kept in `LiveAiState`) waits for the next pass that can use it.
+    let cuts_depth = scancraft_pipeline::live_mask_can_cut(&scan_config);
+    let mut mask_off: Option<String> = config
+        .live_mask_off
+        .clone()
+        .or_else(|| (!cuts_depth).then(|| format!("{} gives no depth image to cut", scan_config.light.label())));
+    // Whether the HUD says so (again after the mask was turned off and on), and whether the record does.
+    let (mut mask_off_said, mut mask_off_recorded) = (false, false);
+    // The run of frames in a row that could not be masked: since when, how many, and why.
+    let mut starved: Option<(std::time::Instant, u32, &'static str)> = None;
     let options = scancraft_pipeline::PipelineOptions { global_markers: markers.step, laser_metro: config.laser_metro.clone(), ..Default::default() };
     let mut pipeline = match scancraft_pipeline::pipeline_with(&scan_config, config.min_mm, config.max_mm, &options) {
         Ok(p) => p,
@@ -455,8 +477,6 @@ pub async fn scan_worker_in(
     let mut history = PoseHistory::new();
     let mut depth_history: VecDeque<(u64, DepthMap)> = VecDeque::with_capacity(24);
     let mut last_overlay_key: Option<(u64, u64)> = None;
-    let cuts_depth = pipeline.depth.name() == "on-device depth"
-        || (pipeline.depth.name() == "turntable" && scan_config.light == scancraft_driver::LightSource::FullFieldHd);
     // What the tracker registers while the mask is on (`scene_basis.rs`). A source that cannot make
     // points from a cut of the depth image (the turntable filter, host stereo) always registers
     // the cut.
@@ -497,7 +517,7 @@ pub async fn scan_worker_in(
     // on a thread pool ahead of this sequential stage. Not with the live AI mask on at the start:
     // the mask rewrites a frame's depth before this stage sees it (the loop below ignores prepared
     // work while the mask is on).
-    let mut feed = FrameFeed::new((!map_capture && !live_ai.is_enabled()).then(|| frame_pool(&pipeline)).flatten());
+    let mut feed = FrameFeed::new((!map_capture && (!live_ai.is_enabled() || mask_off.is_some())).then(|| frame_pool(&pipeline)).flatten());
     let reason = loop {
         let Some(FeedFrame { mut frame, prepared, host_ms, received }) = feed.next(&mut frames, capture.as_ref()).await else {
             break WorkerEndReason::StreamEnded;
@@ -507,6 +527,48 @@ pub async fn scan_worker_in(
         }
         processed.tick(std::time::Instant::now());
 
+        // Safety net: a scan whose frames cannot be masked (no colour image or calibration, no
+        // depth image) would hold every frame for ever. After a short run of them the pass goes
+        // on unmasked and says why.
+        if live_ai.is_enabled() && !map_capture && mask_off.is_none() {
+            let missing = match (frame.color.as_ref(), frame.depth.as_ref()) {
+                (None, _) => Some("no colour images arrive"),
+                (Some(c), _) if c.camera.is_none() => Some("the colour images have no calibration"),
+                (_, None) => Some("no depth images arrive"),
+                _ => None,
+            };
+            starved = missing.map(|why| match starved {
+                Some((since, n, _)) => (since, n + 1, why),
+                None => (std::time::Instant::now(), 1, why),
+            });
+            if let Some((since, n, why)) = starved {
+                if n >= MASK_STARVED_FRAMES || (n >= MASK_STARVED_MIN_FRAMES && since.elapsed() >= MASK_STARVED_TIME) {
+                    log::warn!("scan worker: live AI mask off for this pass after {n} frames: {why}");
+                    mask_off = Some(why.to_string());
+                    starved = None;
+                }
+            }
+        }
+        let ai_on = live_ai.is_enabled() && !map_capture && mask_off.is_none();
+        match mask_off.as_deref() {
+            Some(why) if live_ai.is_enabled() && !map_capture => {
+                if !mask_off_said {
+                    mask_off_said = true;
+                    live_ai.publish_pass_off(why);
+                }
+                if !mask_off_recorded {
+                    mask_off_recorded = true;
+                    if let Some((c, _)) = capture.as_ref() {
+                        if let Ok(mut log) = c.lock() {
+                            log.event(format!("live AI mask off for this pass: {why}"));
+                        }
+                    }
+                }
+            }
+            // Turned off: the HUD says "off" now; turned on again it says why the pass is unmasked.
+            _ => mask_off_said = false,
+        }
+
         // Live AI mask: while it is on, a frame is fused only when its depth could be cut to the
         // locked object. Before the first click, while the object is lost, or when the AI cannot
         // run, the frame is held: previewed, not processed, nothing fused (`live_ai.rs`).
@@ -515,14 +577,14 @@ pub async fn scan_worker_in(
         let mut rel_pose: Option<glam::Mat4> = None;
         // Scene basis: the depth cut to the object, fused while the tracker registers the whole frame.
         let mut fuse_depth: Option<DepthMap> = None;
-        let raw_depth = if ai_enabled() { frame.depth.clone() } else { None };
+        let raw_depth = if ai_on { frame.depth.clone() } else { None };
         if let Some(d) = raw_depth.as_ref() {
             if depth_history.len() == 24 {
                 depth_history.pop_front();
             }
             depth_history.push_back((frame.frame_index, d.clone()));
         }
-        if ai_enabled() {
+        if ai_on {
             ai.step(frame.frame_index, frame.timestamp_ms, frame.color.as_ref().map(|c| &c.image));
             let automatic = live_ai.scene_choice() == SceneChoice::Automatic;
             let wanted = match live_ai.scene_choice() {
@@ -611,7 +673,7 @@ pub async fn scan_worker_in(
         let color_frame_index = frame.color.as_ref().map(|_| frame.frame_index);
         let mut overlay_ms_to_record: Option<f32> = None;
         let (ai_mask_overlay, ai_status) = match (ai.latest(), frame.color.as_ref()) {
-            (Some(m), Some(col)) if ai_enabled() => {
+            (Some(m), Some(col)) if ai_on => {
                 let key = (frame.frame_index, m.device_index);
                 let overlay = if last_overlay_key != Some(key) {
                     last_overlay_key = Some(key);
@@ -631,7 +693,7 @@ pub async fn scan_worker_in(
                 };
                 (overlay, Some((m.iou, m.provider.clone())))
             }
-            (Some(m), None) if ai_enabled() => (None, Some((m.iou, m.provider.clone()))),
+            (Some(m), None) if ai_on => (None, Some((m.iou, m.provider.clone()))),
             _ => {
                 last_overlay_key = None;
                 (None, None)
@@ -675,7 +737,7 @@ pub async fn scan_worker_in(
                     Some(cut) => pipeline.process_split(&frame, cut, &mut tracker),
                     // The live AI mask rewrites the frame's depth before this stage: work prepared
                     // from the whole frame (dense depth) would be wrong, so it is not used then.
-                    None if !ai_enabled() => match prepared {
+                    None if !ai_on => match prepared {
                         Some(prepared) => pipeline.process_prepared(&frame, prepared, &mut tracker),
                         None => pipeline.process(&frame, &mut tracker),
                     },
@@ -1212,7 +1274,7 @@ mod tests {
     }
 
     fn worker_config() -> WorkerConfig {
-        WorkerConfig { min_mm: 150.0, max_mm: 420.0, point_pitch_mm: 1.0, imu_to_sensor: None, laser_metro: None }
+        WorkerConfig { min_mm: 150.0, max_mm: 420.0, point_pitch_mm: 1.0, imu_to_sensor: None, laser_metro: None, live_mask_off: None }
     }
 
     impl Harness {
@@ -1556,6 +1618,74 @@ mod tests {
         });
         assert!(u.tracking.is_some(), "the capture continues the preview's lock");
         assert!(!tracker.lock().unwrap().fused_points().is_empty());
+    }
+
+    #[test]
+    fn a_pass_without_colour_frames_goes_on_unmasked_after_a_short_wait() {
+        // The mask is on, but the scan sends no colour (a link that turns it off in this mode,
+        // without the app having been told): the worker must not hold every frame for ever.
+        let mut h = Harness::with_config(FakeBackend::new(OBJECT), true, scancraft_driver::ScanConfig { color_texture: false, ..Default::default() });
+        let first = h.feed();
+        assert!(first.tracking.is_none(), "the first frames wait for colour");
+        assert_eq!(h.live.hud().phase, LivePhase::NoColour, "no colour view to click in: not \"click the object\"");
+        let mut held = 1;
+        let mut tracked = 0;
+        for _ in 0..MASK_STARVED_FRAMES + 4 {
+            if h.feed().tracking.is_some() {
+                tracked += 1;
+            } else if tracked == 0 {
+                held += 1;
+            }
+        }
+        assert!(held < MASK_STARVED_FRAMES, "{held} frames held");
+        assert!(tracked >= 4, "only {tracked} frames tracked after the wait");
+        assert!(h.fused() > 0, "the unmasked pass fuses");
+        let phase = h.live.hud().phase;
+        assert_eq!(phase, LivePhase::PassOff("no colour images arrive".into()));
+        assert_eq!(phase.message().as_deref(), Some("Live mask off for this pass · no colour images arrive"));
+        assert!(h.live.is_enabled(), "the setting stays on for the next pass");
+    }
+
+    #[test]
+    fn a_pass_known_unmaskable_is_captured_whole_and_the_preview_lock_waits_for_the_next() {
+        let backend = FakeBackend::new(OBJECT);
+        let live = Arc::new(LiveAiState::with_backend(backend));
+        live.set_lockstep(true);
+        live.set_enabled(true);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let colour = scancraft_driver::ScanConfig { color_texture: true, ..Default::default() };
+        let motion = MockMotion::default();
+        let run = |cfg: &scancraft_driver::ScanConfig, worker: WorkerConfig, frames: u64| {
+            let tracker = new_tracker(&worker);
+            let (ftx, frx) = mpsc::channel(4);
+            let (utx, mut urx) = mpsc::channel(16);
+            rt.spawn(scan_worker(frx, utx, worker, cfg.clone(), tracker.clone(), Arc::new(AtomicBool::new(false)), live.clone(), None, MarkerPlan::default()));
+            let tracked: Vec<bool> = rt.block_on(async {
+                let mut out = Vec::new();
+                for i in 1..=frames {
+                    ftx.send(MockDevice::scan_frame(cfg, &motion, i)).await.unwrap();
+                    out.push(urx.recv().await.unwrap().tracking.is_some());
+                }
+                out
+            });
+            (tracked, tracker)
+        };
+        // A pass with colour locks on the object.
+        live.act(LiveAction::Include { nx: 0.5, ny: 0.5 });
+        let (tracked, _) = run(&colour, worker_config(), 2);
+        assert!(tracked[0], "the click locks");
+        // The app was told before the start that this pass has no colour (Cross Lines + Marker
+        // over USB): every frame is tracked and fused from the first, and the HUD says why.
+        let why = "Cross Lines + Marker over USB sends no colour";
+        let off = WorkerConfig { live_mask_off: Some(why.into()), ..worker_config() };
+        let (tracked, tracker) = run(&scancraft_driver::ScanConfig { color_texture: false, ..Default::default() }, off, 3);
+        assert_eq!(tracked, vec![true; 3], "an unmaskable pass is captured whole");
+        assert!(!tracker.lock().unwrap().fused_points().is_empty());
+        assert_eq!(live.hud().phase, LivePhase::PassOff(why.into()));
+        // The next pass that can use the mask follows the lock made before, without a new click.
+        let (tracked, _) = run(&colour, worker_config(), 1);
+        assert!(tracked[0], "the lock was kept through the unmasked pass");
+        assert_eq!(live.hud().phase, LivePhase::Tracking);
     }
 
     #[test]
