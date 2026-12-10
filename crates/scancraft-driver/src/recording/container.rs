@@ -212,9 +212,10 @@ impl<R: Read> Read for RecordReader<R> {
                         return Ok(0);
                     }
                     let (codec, payload_len, record_len) = parse_header(&head)?;
+                    // Grown as the bytes arrive, so a damaged length cannot allocate a gigabyte.
                     payload.clear();
-                    payload.resize(payload_len, 0);
-                    if read_up_to(&mut self.inner, payload)? < payload_len {
+                    (&mut self.inner).take(payload_len as u64).read_to_end(payload)?;
+                    if payload.len() < payload_len {
                         log::warn!("raw recording ends inside a chunk ({payload_len} bytes expected): the recording was cut off");
                         return Ok(0);
                     }

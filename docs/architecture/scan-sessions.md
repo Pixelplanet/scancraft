@@ -291,7 +291,7 @@ Tools that read a recording as bytes use `recording::read_file`.
 
 **Appending (a continued pass).** The form of an existing file is kept: a chunked file continues
 with chunks (a half-written last chunk from a crash is cut off first, a warning in the log); a
-plain file gets plain bytes again, never a header in the middle. A new or empty file is chunked.
+plain file gets plain bytes again, never a header in the middle. A new or empty file is chunked; the file header is written with the first record, so a recording that never got a record is an empty file (0 bytes, `records_written` 0). A record over 1 GiB (the chunk limit) is dropped and counted.
 Session byte ranges in `capture.json` stay file offsets: `start_offset` is the file size when the
 session began and `start_offset + bytes_written` where it ended (a new file's 8 header bytes are
 part of its first session), so a session's span starts and ends on a chunk boundary and the replay

@@ -306,10 +306,8 @@ impl RawRecorder {
         let mut start_offset = offset;
         // The form of the file, and with it what the compression threads do.
         let (chunked, compress) = if offset == 0 {
-            if options.compress {
-                file.write_all(&container::MAGIC)?;
-                stats.bytes_written.fetch_add(container::MAGIC.len() as u64, Ordering::Relaxed);
-            }
+            // The file header is written with the first record (`write_loop`), so a recording
+            // that never gets a record stays an empty file.
             (options.compress, options.compress)
         } else {
             // Appending: read the head of the file.
@@ -364,7 +362,8 @@ impl RawRecorder {
         }
         let (writer_shared, writer_stats) = (shared.clone(), stats.clone());
         let writer_name = name.clone();
-        let spawn = std::thread::Builder::new().name("raw-recorder".into()).spawn(move || write_loop(file, writer_shared, writer_stats, writer_name));
+        let header_pending = chunked && offset == 0;
+        let spawn = std::thread::Builder::new().name("raw-recorder".into()).spawn(move || write_loop(file, writer_shared, writer_stats, writer_name, header_pending));
         if let Err(e) = spawn {
             // Let the compression threads end.
             if let Ok(mut st) = shared.state.lock() {
@@ -394,7 +393,9 @@ impl RawRecorder {
     /// fit into the queue, or comes after a write error or a stop request, is dropped and counted.
     pub fn push(&self, record: Vec<u8>) {
         let len = record.len();
-        let stopped = self.stats.stop.load(Ordering::Relaxed) || self.stats.error.lock().map(|e| e.is_some()).unwrap_or(true);
+        // A chunk stores its length in a `u32` and readers refuse more than `MAX_RECORD`.
+        let too_big = len > container::MAX_RECORD && self.stats.chunked.load(Ordering::Relaxed);
+        let stopped = too_big || self.stats.stop.load(Ordering::Relaxed) || self.stats.error.lock().map(|e| e.is_some()).unwrap_or(true);
         let Ok(mut q) = self.shared.state.lock() else { return };
         if stopped || q.bytes + len > self.limit {
             drop(q);
@@ -475,7 +476,7 @@ fn encode_loop(shared: Arc<Shared>, stats: Arc<RecordStats>, chunked: bool, comp
     }
 }
 
-fn write_loop(file: File, shared: Arc<Shared>, stats: Arc<RecordStats>, name: String) {
+fn write_loop(file: File, shared: Arc<Shared>, stats: Arc<RecordStats>, name: String, mut header_pending: bool) {
     enum Next {
         Item(Item),
         /// Nothing ready: time to flush (and maybe sync) what was written.
@@ -544,7 +545,7 @@ fn write_loop(file: File, shared: Arc<Shared>, stats: Arc<RecordStats>, name: St
         let len = item.record_len() as u64;
         let stop = stats.stop.load(Ordering::Relaxed);
         match (out.as_mut(), &item) {
-            (Some(w), Item::Chunk(e)) if !stop => match w.write_all(&e.header()).and_then(|_| w.write_all(&e.payload)) {
+            (Some(w), Item::Chunk(e)) if !stop => match write_header_once(w, &mut header_pending, &stats).and_then(|_| w.write_all(&e.header())).and_then(|_| w.write_all(&e.payload)) {
                 Ok(()) => {
                     stats.bytes_written.fetch_add(e.file_len(), Ordering::Relaxed);
                     stats.bytes_in.fetch_add(len, Ordering::Relaxed);
@@ -590,6 +591,16 @@ fn write_loop(file: File, shared: Arc<Shared>, stats: Arc<RecordStats>, name: St
         }
     }
     stats.finished.store(true, Ordering::SeqCst);
+}
+
+/// Writes the file header of a new chunked file before its first chunk.
+fn write_header_once(w: &mut BufWriter<File>, pending: &mut bool, stats: &RecordStats) -> std::io::Result<()> {
+    if *pending {
+        w.write_all(&container::MAGIC)?;
+        *pending = false;
+        stats.bytes_written.fetch_add(container::MAGIC.len() as u64, Ordering::Relaxed);
+    }
+    Ok(())
 }
 
 fn write_failed(stats: &RecordStats, name: &str, e: &std::io::Error, len: u64) {
@@ -707,6 +718,53 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         true
+    }
+
+    /// A recorder that never gets a record leaves an empty file (the header comes with the first
+    /// chunk), counts no bytes, and the file can be replaced or appended to later.
+    #[test]
+    fn an_empty_recording_stays_an_empty_file() {
+        let dir = temp("empty");
+        let path = dir.join("raw.bin");
+        let stats = RecordStats::new();
+        let rec = RawRecorder::open(&path, false, stats.clone(), 1 << 20).unwrap();
+        finish(rec, &stats);
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
+        assert_eq!(stats.bytes_written.load(Ordering::Relaxed), 0);
+        assert_eq!(stats.records_written.load(Ordering::Relaxed), 0);
+        // Recorded again without append: the empty file is replaced, header and record follow.
+        let stats = RecordStats::new();
+        let rec = RawRecorder::open(&path, false, stats.clone(), 1 << 20).unwrap();
+        rec.push(vec![7u8; 1000]);
+        finish(rec, &stats);
+        assert_eq!(stats.start_offset.load(Ordering::Relaxed), 0);
+        assert_eq!(&std::fs::read(&path).unwrap()[..8], &container::MAGIC);
+        assert_eq!(decoded(&path), vec![7u8; 1000]);
+        // Appending to an empty file also writes the header once.
+        let path2 = dir.join("raw2.bin");
+        std::fs::write(&path2, b"").unwrap();
+        let stats = RecordStats::new();
+        let rec = RawRecorder::open(&path2, true, stats.clone(), 1 << 20).unwrap();
+        rec.push(vec![1u8; 100]);
+        finish(rec, &stats);
+        assert_eq!(decoded(&path2), vec![1u8; 100]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A record the chunk format cannot hold is dropped and counted, not written unreadable.
+    #[test]
+    fn a_record_over_the_chunk_limit_is_dropped() {
+        let dir = temp("toobig");
+        let path = dir.join("raw.bin");
+        let stats = RecordStats::new();
+        let rec = RawRecorder::open_with(&path, false, stats.clone(), (container::MAX_RECORD + (64 << 20)) as usize, RecorderOptions { compress: true, threads: 1 }).unwrap();
+        rec.push(vec![0u8; container::MAX_RECORD + 1]);
+        rec.push(vec![5u8; 10]);
+        finish(rec, &stats);
+        assert_eq!(stats.records_dropped.load(Ordering::Relaxed), 1);
+        assert_eq!(stats.records_written.load(Ordering::Relaxed), 1);
+        assert_eq!(decoded(&path), vec![5u8; 10]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
