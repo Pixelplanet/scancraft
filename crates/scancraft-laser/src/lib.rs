@@ -89,6 +89,13 @@ pub const METRO_MIN_FRACTION: f32 = 0.75;
 /// millimetres of depth, so its share on one 0.6 mm band stays far below this.
 pub const PARTIAL_PLANE_MIN_FRACTION: f32 = 0.35;
 
+/// [`PARTIAL_PLANE_MIN_FRACTION`], or `SCANCRAFT_LASER_PARTIAL` (diagnostic; 0.85 = the old
+/// whole-candidate rule).
+fn partial_plane_min_fraction() -> f32 {
+    static F: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *F.get_or_init(|| std::env::var("SCANCRAFT_LASER_PARTIAL").ok().and_then(|v| v.parse().ok()).unwrap_or(PARTIAL_PLANE_MIN_FRACTION))
+}
+
 /// A right chain split by a break of at most this many rows is joined to its continuation when
 /// the continuation starts within [`RIGHT_JOIN_MAX_OFFSET_PX`] of the first part's direction and
 /// the slopes agree within [`RIGHT_JOIN_MAX_SLOPE_DIFF`] (a relief edge cuts the line; without
@@ -609,7 +616,8 @@ fn extract_lines_with(frame: &SensorFrame, params: &LaserParams, pattern: Patter
     let rc = chains::link(&rp, w, h, cam_r, p.link_px, p.min_chain);
     // A relief edge or a shadow breaks a line for a few rows; pair each left chain with the whole
     // right line, not with its halves (which the pairing would drop as two equal partners).
-    let (rc, right_chains_joined) = chains::join_collinear(rc, RIGHT_JOIN_MAX_GAP_ROWS, RIGHT_JOIN_MAX_OFFSET_PX, RIGHT_JOIN_MAX_SLOPE_DIFF);
+    // `SCANCRAFT_LASER_JOIN=0` (diagnostic) leaves split right chains apart.
+    let (rc, right_chains_joined) = if std::env::var("SCANCRAFT_LASER_JOIN").is_ok_and(|v| v == "0") { (rc, 0) } else { chains::join_collinear(rc, RIGHT_JOIN_MAX_GAP_ROWS, RIGHT_JOIN_MAX_OFFSET_PX, RIGHT_JOIN_MAX_SLOPE_DIFF) };
     let t2 = std::time::Instant::now();
     let geo = Rectified::from_rig(rig);
     let (cands, rejects) = stereo::candidates_with_rejects(&lc, &rc, &geo, p.z_min, p.z_max, p.min_chain / 2, pattern == Pattern::Cross);
@@ -1089,7 +1097,7 @@ impl LaserLineDepth {
             let (plane, frac, rms) = set.best_fit_where(family, &c.points, tolerance, keep)?;
             // A chain crossing a relief edge keeps its in-plane part: the whole chain is only
             // dropped when too little of it lies on any plane (a wrong pairing).
-            let floor = min_fraction.min(PARTIAL_PLANE_MIN_FRACTION);
+            let floor = min_fraction.min(partial_plane_min_fraction());
             (frac >= floor).then_some(Fit::Plane { plane, frac, rms })
         };
         let mut per_left: Vec<Vec<(usize, Fit)>> = vec![Vec::new(); left.len()];

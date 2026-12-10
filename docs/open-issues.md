@@ -1177,7 +1177,7 @@ steps `4fa5cfa`.
     rows past a break, a joined break wider than 3 rows is no longer bridged by `Chain::u_at`,
     normals
     are grouped per light line and a PCA normal within 25 deg of the sheet is vetoed, a trace
-    >= 5 mm with a marker pose is fused, laser frames keep their samples, and the driver's lost
+    >= 10 mm (5 mm at first, see below) with a marker pose is fused, laser frames keep their samples, and the driver's lost
     frames (full app queue, replaced newest-frame slot) are written to `capture.json`
     (`frames.device_unsent`, `frames.latest_replaced`) and the log. Synthetic 0.25 mm step:
     joined trace 139 points (63 + 64 on the two levels), median step 0.245 mm, 2 ramped points;
@@ -1186,6 +1186,23 @@ steps `4fa5cfa`.
     **To check on the user's PC:** replay the Single Line pass with `laser_frame_stats`
     (`RAW_PLY=1`): G depth and edge width in `raw_world.ply` and `surface.ply`, chains dropped
     per frame (`ambiguous_chains`), and that a short-trace pass now fuses.
+  - **2026-12-10, checked on the user's recordings (local replay, data outside the repo):**
+    - The G logo on the part's foot is sunk 0.16-0.17 mm. It is in every frame's raw points and
+      in the fused surfels with that depth; the edge is ~1 mm wide already in the raw points.
+      Reconstruct at 0.7 mm / 4 smoothing steps widened it to 1.6-1.8 mm; High Detail laser
+      passes now start at 0.35 mm / 2 steps (`mesh_detail_defaults`).
+    - **Detail limit = marker pose jitter.** On the plain foot one frame's line points scatter
+      0.016 mm about their own fit, but whole frames sit 0.07 mm (Single Line), 0.09 mm (Cross
+      Lines, 28 fps) and 0.15 mm (Cross Lines, 79 fps with `SCANCRAFT_LASER_FRAME_US=11000`)
+      apart. Not related to scanner speed; consecutive frames jump 0.055 mm (white noise), a
+      little less with more markers in view. Next: smooth the pose over neighbouring frames
+      and/or refine each frame's pose against the model.
+    - Frame rate over USB: 0x910 16000 gave ~55 fps, 11000 ~75 fps sent / 64 processed, no
+      wedge. Revo uses 7000 (~104 fps).
+    - The short-trace rule at 5 mm raised loose pieces in the output from 1.6 % to 4.0 % on the
+      79 fps pass; 10 mm keeps it at 1.6 %. Diagnostic switches for replays:
+      `SCANCRAFT_LASER_MIN_TRACE_MM`, `SCANCRAFT_LASER_THIN=1`, `SCANCRAFT_LASER_PARTIAL`,
+      `SCANCRAFT_LASER_JOIN=0`.
 
 ### 4.4 AI agent tool catalogue (MCP) (2026-12-02) — design, not built
 

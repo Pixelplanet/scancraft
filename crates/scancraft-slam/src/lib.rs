@@ -395,7 +395,21 @@ const MIN_FIXED_SURFELS: usize = 10;
 /// trace over a small part (5–10 mm is what the scan pattern gives there) is real geometry, and
 /// its pose comes from markers, so the voxel count only measured how much of the line happened
 /// to fall in view. Dense depth sources never reach this rule (they are not pose-led).
-pub const MIN_POSE_LED_TRACE_MM: f32 = 5.0;
+// 10 mm, not 5: on a 79 fps Cross Lines recording (2026-12-10) 5 mm let short stray traces in
+// (loose pieces 1.6 % -> 4.0 % of the output points).
+pub const MIN_POSE_LED_TRACE_MM: f32 = 10.0;
+
+/// Diagnostic overrides for laser (pose-led) fusion, read once: `SCANCRAFT_LASER_MIN_TRACE_MM`
+/// (a large value turns the short-trace rule off) and `SCANCRAFT_LASER_THIN=1` (thin laser frames
+/// to the fusion voxel like dense frames).
+fn laser_fusion_overrides() -> (f32, bool) {
+    static O: std::sync::OnceLock<(f32, bool)> = std::sync::OnceLock::new();
+    *O.get_or_init(|| {
+        let trace = std::env::var("SCANCRAFT_LASER_MIN_TRACE_MM").ok().and_then(|v| v.parse().ok()).unwrap_or(MIN_POSE_LED_TRACE_MM);
+        let thin = std::env::var("SCANCRAFT_LASER_THIN").is_ok_and(|v| v == "1");
+        (trace, thin)
+    })
+}
 
 /// Longest extent of a set of points (bounding-box diagonal), mm: how much surface a line trace
 /// spans. Zero for an empty set.
@@ -858,7 +872,7 @@ impl Tracker {
             let fixed = matches!(self.hint, Some(PoseHint { kind: HintKind::Fixed, .. }));
             // A pose-led frame's pose comes from markers: what matters is that the trace covers
             // some surface, not that 10 voxels of it are filled.
-            let long_trace = self.pose_led && trace_length(&oriented) >= MIN_POSE_LED_TRACE_MM;
+            let long_trace = self.pose_led && trace_length(&oriented) >= laser_fusion_overrides().0;
             if fixed && (source.len() >= MIN_FIXED_SURFELS || long_trace) {
                 // A pending seed cannot locate a frame this sparse: count it as a failed attempt,
                 // so the pass gets a frame of its own after `seed_max_frames` (as dense frames
@@ -1272,7 +1286,7 @@ impl Tracker {
         // ~0.2 mm apart at 300 mm): binning it into 0.3 mm cubes in the sensor frame keeps only
         // one point per cube and rounds off a 0.2-0.3 mm relief edge. Those frames keep their
         // samples; dense depth modes keep the thinning that merges repeated views.
-        let fused_points: Vec<(Vec3, Vec3)> = if self.pose_led {
+        let fused_points: Vec<(Vec3, Vec3)> = if self.pose_led && !laser_fusion_overrides().1 {
             dense.to_vec()
         } else {
             VoxelMap::from_points(self.config.fusion_voxel_mm, dense.iter().copied()).surfels().iter().map(|s| (s.position, s.normal)).collect()
@@ -1606,12 +1620,12 @@ mod tests {
         assert!(!t.has_model() && t.fused_points().is_empty() && t.keyframes().is_empty());
     }
 
-    /// A 7 mm laser trace over a small part: 11 points, ~3 registration voxels of 2.5 mm, well
+    /// A 12 mm laser trace over a small part: 16 points, ~5 registration voxels of 2.5 mm, well
     /// under `MIN_FIXED_SURFELS` but a real stretch of surface.
     fn short_trace() -> PointCloud {
         let mut cloud = PointCloud::new();
-        for k in 0..11 {
-            let x = -3.5 + 0.7 * k as f32;
+        for k in 0..16 {
+            let x = -6.0 + 0.8 * k as f32;
             cloud.push(Point3D::new([x, 100.0, 0.0]).with_normal([0.0, -1.0, 0.0]));
         }
         cloud
@@ -1624,7 +1638,7 @@ mod tests {
         assert!(surfels < MIN_FIXED_SURFELS, "{surfels} registration surfels");
         assert!(trace_length(&cloud.points.iter().map(|p| (Vec3::from(p.position), Vec3::from(p.normal))).collect::<Vec<_>>()) >= MIN_POSE_LED_TRACE_MM);
 
-        // Pose-led (laser lines) with a fixed pose: kept, because the trace covers 7 mm.
+        // Pose-led (laser lines) with a fixed pose: kept, because the trace covers 12 mm.
         let mut laser = Tracker::new();
         let s = laser.register_pose_led(&cloud, None, fixed(Transform::default()), true);
         assert_eq!(s.state, TrackingState::Tracking);
