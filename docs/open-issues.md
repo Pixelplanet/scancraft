@@ -1174,7 +1174,8 @@ steps `4fa5cfa`.
     collinear right-chain halves are joined (gap <= 8 rows, continuation within 2 px of the
     chain's slope), same-plane alternatives keep the better half, >= 35 % of a candidate on the
     plane keeps the in-plane part (only that band is kept), the middle-row probe looks up to 8
-    rows past a break, a joined break is no longer bridged by `Chain::u_at`'s 3 rows, normals
+    rows past a break, a joined break wider than 3 rows is no longer bridged by `Chain::u_at`,
+    normals
     are grouped per light line and a PCA normal within 25 deg of the sheet is vetoed, a trace
     >= 5 mm with a marker pose is fused, laser frames keep their samples, and the driver's lost
     frames (full app queue, replaced newest-frame slot) are written to `capture.json`
