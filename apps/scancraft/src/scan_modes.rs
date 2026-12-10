@@ -138,12 +138,21 @@ pub fn options(modes: Option<&ModeSupport>, c: Choice) -> Options {
     // The one change that makes a tile pickable: what picking it would move.
     let fix = |field: Field, c2: Choice| -> Option<String> {
         let r = reconcile_after_change(m, c2, field);
-        (r.choice != c2 && m.can_scan(r.choice.light, r.choice.tracking, r.choice.object)).then(|| fix_label(Some(m), c, r.choice, field))
+        // Only a change that keeps the picked value: when nothing scans with it (a laser mode held
+        // back on this link) there is no fix, only the reason.
+        let kept = match field {
+            Field::Light => r.choice.light == c2.light,
+            Field::Tracking => r.choice.tracking == c2.tracking,
+            Field::Object => r.choice.object == c2.object,
+        };
+        (kept && r.choice != c2 && m.can_scan(r.choice.light, r.choice.tracking, r.choice.object)).then(|| fix_label(Some(m), c, r.choice, field))
     };
     let lights = LIGHTS
         .iter()
         .filter_map(|&value| {
-            let disabled = state(m.light(value))?.or_else(|| {
+            let availability = state(m.light(value))?;
+            let offered = availability.is_none();
+            let disabled = availability.or_else(|| {
                 let fits = OBJECTS.iter().any(|&o| m.can_scan(value, c.tracking, o));
                 (!fits).then(|| {
                     let tracks: Vec<&str> = TRACKING.iter().filter(|&&t| OBJECTS.iter().any(|&o| m.is_valid_combination(value, t, o))).map(|t| t.label()).collect();
@@ -154,7 +163,7 @@ pub fn options(modes: Option<&ModeSupport>, c: Choice) -> Options {
                     }
                 })
             });
-            let fix = disabled.is_some().then(|| fix(Field::Light, Choice { light: value, ..c })).flatten();
+            let fix = (offered && disabled.is_some()).then(|| fix(Field::Light, Choice { light: value, ..c })).flatten();
             Some(OptionState { value, label: value.label().to_string(), disabled, fix })
         })
         .collect();
@@ -171,7 +180,9 @@ pub fn options(modes: Option<&ModeSupport>, c: Choice) -> Options {
     let objects = OBJECTS
         .iter()
         .filter_map(|&value| {
-            let disabled = state(m.object(value))?.or_else(|| {
+            let availability = state(m.object(value))?;
+            let offered = availability.is_none();
+            let disabled = availability.or_else(|| {
                 (!m.is_valid_combination(c.light, c.tracking, value)).then(|| {
                     let offered: Vec<LightSource> = LIGHTS.iter().copied().filter(|&l| TRACKING.iter().any(|&t| m.is_valid_combination(l, t, value))).collect();
                     let name = object_name(Some(m), value);
@@ -187,7 +198,7 @@ pub fn options(modes: Option<&ModeSupport>, c: Choice) -> Options {
                     }
                 })
             });
-            let fix = disabled.is_some().then(|| fix(Field::Object, Choice { object: value, ..c })).flatten();
+            let fix = (offered && disabled.is_some()).then(|| fix(Field::Object, Choice { object: value, ..c })).flatten();
             Some(OptionState { value, label: object_name(Some(m), value), disabled, fix })
         })
         .collect();
@@ -289,7 +300,8 @@ pub fn reconcile_after_change(m: &ModeSupport, c: Choice, changed: Field) -> Rec
     let mut old = Vec::new();
     for field in [Field::Light, Field::Tracking, Field::Object] {
         if field != changed && value_name(Some(m), c, field) != value_name(Some(m), to, field) {
-            moved.push(format!("{} to {}", field.label(), value_name(Some(m), to, field)));
+            let what = if moved.is_empty() { format!("{} changed", field.label()) } else { field.label().to_lowercase() };
+            moved.push(format!("{what} to {}", value_name(Some(m), to, field)));
             old.push(match field {
                 Field::Tracking => format!("{} tracking", value_name(Some(m), c, field)),
                 _ => value_name(Some(m), c, field),
@@ -301,7 +313,7 @@ pub fn reconcile_after_change(m: &ModeSupport, c: Choice, changed: Field) -> Rec
             Field::Tracking => format!("{} tracking", value_name(Some(m), c, changed)),
             _ => value_name(Some(m), c, changed),
         };
-        format!("{} changed: {} does not go with {}.", moved.join(" and "), old.join(" and "), picked)
+        format!("{}: {picked} does not go with {}.", moved.join(" and "), old.join(" and "))
     });
     Reconciled { choice: to, notice }
 }

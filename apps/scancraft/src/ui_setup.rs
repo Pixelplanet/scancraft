@@ -23,7 +23,7 @@ use crate::scan_modes::{self, Choice, Field, OptionState};
 use crate::ui_marker_maps::NO_MAP_LABEL;
 
 /// The narrowest a tile gets before the row wraps to fewer columns.
-pub const TILE_MIN_WIDTH: f32 = 215.0;
+pub const TILE_MIN_WIDTH: f32 = 190.0;
 const TILE_GAP: f32 = 8.0;
 
 // ------------------------------------------------------------------------------------- tiles
@@ -201,8 +201,12 @@ fn paint_tile(ui: &mut egui::Ui, rect: Rect, spec: &TileSpec, layout: &TileLayou
 }
 
 /// How many columns a row of tiles gets in `width`: as many as fit, at most `n`.
+/// The rows are balanced: 6 tiles in room for 5 columns go 3 + 3, not 5 + 1.
 pub fn tile_columns(width: f32, n: usize) -> usize {
-    (((width + TILE_GAP) / (TILE_MIN_WIDTH + TILE_GAP)).floor() as usize).clamp(1, n.max(1))
+    let n = n.max(1);
+    let max = (((width + TILE_GAP) / (TILE_MIN_WIDTH + TILE_GAP)).floor() as usize).clamp(1, n);
+    let rows = n.div_ceil(max);
+    n.div_ceil(rows)
 }
 
 /// The rectangles of `n` tiles of equal width in `cols` columns starting at `origin`, each row as
@@ -375,6 +379,27 @@ fn section_title(ui: &mut egui::Ui, n: u8, title: &str, hint: &str) {
     ui.add_space(t.space_4);
 }
 
+/// `n` equal columns side by side, each its own top-aligned layout (`ui.columns` justifies, which
+/// spreads wrapped text across the column).
+fn columns(ui: &mut egui::Ui, n: usize, weights: &[f32], mut add: impl FnMut(usize, &mut egui::Ui)) {
+    let gap = Tokens::get().space_8;
+    let total: f32 = weights.iter().take(n).sum::<f32>().max(0.001);
+    let room = ui.available_width() - gap * (n as f32 - 1.0);
+    let top = ui.cursor().min;
+    let mut x = top.x;
+    let mut bottom = top.y;
+    for i in 0..n {
+        let w = room * weights.get(i).copied().unwrap_or(1.0) / total;
+        let rect = Rect::from_min_size(pos2(x, top.y), vec2(w, 0.0));
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(rect.min, vec2(w, 10_000.0))).layout(egui::Layout::top_down(egui::Align::Min)));
+        child.set_width(w);
+        add(i, &mut child);
+        bottom = bottom.max(child.min_rect().bottom());
+        x += w + gap;
+    }
+    ui.allocate_rect(Rect::from_min_max(top, pos2(top.x + ui.available_width(), bottom)), Sense::hover());
+}
+
 /// A bordered panel with the dialog's inset.
 fn panel<R>(ui: &mut egui::Ui, accent: Option<Color32>, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     let t = Tokens::get();
@@ -410,17 +435,26 @@ fn caption(ui: &mut egui::Ui, label: &str, text: &str) {
     ui.add(egui::Label::new(job).wrap());
 }
 
-/// Three dots for a 1..=3 scale.
-fn dots(ui: &mut egui::Ui, level: u8, text: &str) {
+/// A labelled three-step scale: "Speed ●●○ About 13 fps".
+fn meter(ui: &mut egui::Ui, label: &str, level: u8, text: &str) {
     let t = Tokens::get();
-    ui.horizontal(|ui| {
-        let (rect, _) = ui.allocate_exact_size(vec2(36.0, 12.0), Sense::hover());
+    let label_g = ui.painter().layout_no_wrap(label.to_string(), fonts::semibold(t.font_small), t.form_dim);
+    let dots_w = 38.0;
+    let left = 54.0;
+    let text_w = (ui.available_width() - left - dots_w).max(40.0);
+    let text_g = (!text.is_empty()).then(|| ui.painter().layout(text.to_string(), egui::FontId::proportional(t.font_small), t.form_ink, text_w));
+    let h = text_g.as_ref().map_or(0.0, |g| g.size().y).max(14.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), h + 2.0), Sense::hover());
+    ui.painter().galley(pos2(rect.left(), rect.top() + 1.0), label_g, t.form_dim);
+    if level > 0 {
         for i in 0..3 {
-            let c = pos2(rect.left() + 6.0 + i as f32 * 12.0, rect.center().y);
+            let c = pos2(rect.left() + left + 6.0 + i as f32 * 12.0, rect.top() + 8.0);
             ui.painter().circle_filled(c, 3.5, if (i as u8) < level { t.form_primary } else { t.control_border });
         }
-        dim(ui, text);
-    });
+    }
+    if let Some(g) = text_g {
+        ui.painter().galley(pos2(rect.left() + left + dots_w, rect.top() + 1.0), g, t.form_ink);
+    }
 }
 
 /// "About this mode": the long fields of the chosen scan mode (R8a).
@@ -433,12 +467,10 @@ fn about_mode(ui: &mut egui::Ui, title: &str, text: &ModeText) {
         let wide = ui.available_width() > 640.0;
         let right = |ui: &mut egui::Ui| {
             if text.speed_level > 0 || !text.speed.is_empty() {
-                caption(ui, "Speed", "");
-                dots(ui, text.speed_level, &text.speed);
+                meter(ui, "Speed", text.speed_level, &text.speed);
             }
             if text.detail_level > 0 || !text.detail.is_empty() {
-                caption(ui, "Detail", "");
-                dots(ui, text.detail_level, &text.detail);
+                meter(ui, "Detail", text.detail_level, &text.detail);
             }
             if let Some((a, b)) = text.distance_mm {
                 caption(ui, "Distance", &format!("{a}–{b} mm"));
@@ -452,10 +484,7 @@ fn about_mode(ui: &mut egui::Ui, title: &str, text: &ModeText) {
             caption(ui, "Status", &text.status);
         };
         if wide {
-            ui.columns(2, |cols| {
-                left(&mut cols[0]);
-                right(&mut cols[1]);
-            });
+            columns(ui, 2, &[1.7, 1.0], |i, ui| if i == 0 { left(ui) } else { right(ui) });
         } else {
             left(ui);
             right(ui);
@@ -528,9 +557,8 @@ fn global_marker_panel(app: &mut ScanCraftApp, ui: &mut egui::Ui, locked: bool) 
         }
     };
     if wide {
-        ui.columns(2, |cols| {
-            panel(&mut cols[0], None, |ui| step1(app, ui));
-            panel(&mut cols[1], None, |ui| step2(app, ui));
+        columns(ui, 2, &[1.0, 1.0], |i, ui| {
+            panel(ui, None, |ui| if i == 0 { step1(app, ui) } else { step2(app, ui) });
         });
     } else {
         panel(ui, None, |ui| step1(app, ui));
@@ -591,10 +619,12 @@ fn detail_and_motion(app: &mut ScanCraftApp, ui: &mut egui::Ui, locked: bool) {
             }
         };
         if wide {
-            ui.columns(3, |cols| {
-                panel(&mut cols[0], None, |ui| detail(app, ui));
-                panel(&mut cols[1], None, |ui| motion(app, ui));
-                panel(&mut cols[2], None, |ui| colour_card(app, ui));
+            columns(ui, 3, &[1.0, 1.15, 1.0], |i, ui| {
+                panel(ui, None, |ui| match i {
+                    0 => detail(app, ui),
+                    1 => motion(app, ui),
+                    _ => colour_card(app, ui),
+                });
             });
         } else {
             panel(ui, None, |ui| detail(app, ui));
@@ -609,7 +639,7 @@ fn detail_and_motion(app: &mut ScanCraftApp, ui: &mut egui::Ui, locked: bool) {
 /// Extras: where the camera, the AI mask and the density live, with their state.
 fn extras(app: &mut ScanCraftApp, ui: &mut egui::Ui, locked: bool) {
     let t = Tokens::get();
-    kit::section(ui, "setup_extras", "Extras", false, |ui| {
+    kit::section(ui, "setup_extras", "Camera, AI Mask, Density", false, |ui| {
         kit::row(ui, "Camera", |ui| kit::value_text(ui, &camera_summary(app), true));
         dim(ui, "Exposure, gain, laser power and the depth window are set in the camera view while you aim.");
         let ai = if app.live_ai.is_enabled() { "On" } else { "Off" };
@@ -659,7 +689,11 @@ pub fn scan_setup_modal(app: &mut ScanCraftApp, ctx: &egui::Context) {
             if setup_header(app, ui) {
                 close = true;
             }
-            egui::ScrollArea::vertical().id_salt("scan_setup_scroll").max_height(body_max).auto_shrink([false, true]).show(ui, |ui| {
+            let mut area = egui::ScrollArea::vertical().id_salt("scan_setup_scroll").max_height(body_max).auto_shrink([false, true]);
+            if let Some(y) = app.setup_scroll.take() {
+                area = area.vertical_scroll_offset(y);
+            }
+            area.show(ui, |ui| {
                 egui::Frame::NONE.inner_margin(egui::Margin { left: 12, right: 12, top: 4, bottom: 10 }).show(ui, |ui| kit::scope(ui, |ui| setup_body(app, ui, locked)));
             });
         });
@@ -763,17 +797,24 @@ fn setup_body(app: &mut ScanCraftApp, ui: &mut egui::Ui, locked: bool) {
     if let Some(r) = m.and_then(|m| m.info.recommended.clone()) {
         let current = Choice { light: r.light, tracking: r.tracking, object: r.object } == choice;
         panel(ui, Some(t.form_primary), |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(egui::RichText::new("RECOMMENDED START").font(fonts::semibold(t.font_small)).color(t.form_primary));
-                ui.label(egui::RichText::new(format!("{} · {} · {}", r.tracking.label(), r.light.label(), scan_modes::object_name(m, r.object))).font(fonts::semibold(t.font_label)).color(t.form_ink));
-            });
-            ui.horizontal_wrapped(|ui| {
-                dim(ui, &r.why);
-                let b = kit::button(ui, if current { "Selected" } else { "Use Recommended" }, Button::Normal, !current && !locked);
-                if b.clicked() {
-                    next = Choice { light: r.light, tracking: r.tracking, object: r.object };
-                    changed = Some(Field::Tracking);
-                }
+            ui.horizontal(|ui| {
+                let button_w = kit::button_width(ui, "Use Recommended");
+                let text_w = (ui.available_width() - button_w - t.space_12).max(100.0);
+                ui.allocate_ui_with_layout(vec2(text_w, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                    ui.set_width(text_w);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(egui::RichText::new("RECOMMENDED START").font(fonts::semibold(t.font_small)).color(t.form_primary));
+                        ui.label(egui::RichText::new(format!("{} · {} · {}", r.tracking.label(), r.light.label(), scan_modes::object_name(m, r.object))).font(fonts::semibold(t.font_label)).color(t.form_ink));
+                    });
+                    dim(ui, &r.why);
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let b = kit::button(ui, if current { "Selected" } else { "Use Recommended" }, Button::Normal, !current && !locked);
+                    if b.clicked() {
+                        next = Choice { light: r.light, tracking: r.tracking, object: r.object };
+                        changed = Some(Field::Tracking);
+                    }
+                });
             });
         });
         ui.add_space(t.space_4);

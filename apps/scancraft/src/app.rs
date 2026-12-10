@@ -885,6 +885,8 @@ pub struct ScanCraftApp {
     pub setup_notice: Option<SetupNotice>,
     /// The Scan Setup dialog is open.
     pub setup_open: bool,
+    /// Scripted runs: scroll the dialog's body to this offset (points) on the next frame.
+    pub setup_scroll: Option<f32>,
     /// The setup the user has seen (opened the dialog, captured a pass, opened a project with
     /// passes): until then the first capture of a session shows it (R15a).
     pub setup_seen: bool,
@@ -1145,6 +1147,7 @@ impl ScanCraftApp {
             continue_pass: None,
             setup_notice: None,
             setup_open: false,
+            setup_scroll: None,
             setup_seen: false,
             last_capture: None,
             hidden_for_capture: None,
