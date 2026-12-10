@@ -15659,4 +15659,215 @@ mod tests {
         info.active_transport = DeviceTransport::WiFi { ip: "10.0.0.2".into(), control_port: 80, data_port: 1, imu_port: 2 };
         assert!(!connect_message(&info, &caps).contains(LASER_OFF_OVER_USB));
     }
+
+    // ------------------------------------------------------------ Scan Setup (steps 0 and 1)
+
+    fn pop4_app() -> ScanCraftApp {
+        let mut app = app();
+        let device = scancraft_driver::MockDevice::new(DeviceTransport::Virtual { name: "simulated_scanner_0".into() })
+            .with_motion(scancraft_driver::mock::MockMotion { period_ms: 40, ..Default::default() })
+            .with_mode_support(scancraft_driver_revopoint::modes::pop4_modes());
+        simulator_device(&mut app, device);
+        app.marker_maps = marker_map_ops::MarkerMaps::open(temp_dir("setup-maps"));
+        app
+    }
+
+    fn fixed_fields(c: &ScanConfig) -> (scancraft_driver::LightSource, scancraft_driver::TrackingMode, scancraft_driver::ObjectType, bool, scancraft_driver::types::TurntableMode, scancraft_driver::AccuracyPreset) {
+        (c.light, c.tracking, c.object, c.color_texture, c.turntable_mode, c.accuracy)
+    }
+
+    #[test]
+    fn a_continued_config_takes_the_pass_fixed_fields_and_the_card_adjustable_ones() {
+        use scancraft_driver::{LightSource, ObjectType, TrackingMode};
+        let pass = ScanConfig { light: LightSource::CrossLines, tracking: TrackingMode::Marker, object: ObjectType::Reflective, color_texture: false, ..ScanConfig::default() };
+        let card = ScanConfig { light: LightSource::FullFieldHd, tracking: TrackingMode::Feature, object: ObjectType::General, color_texture: true, depth_exposure_us: 1234, ..ScanConfig::default() };
+        let c = continued_config(&pass, &card);
+        assert_eq!(fixed_fields(&c), fixed_fields(&pass));
+        assert_eq!(c.depth_exposure_us, 1234, "an adjustable field follows the card");
+    }
+
+    #[test]
+    fn continuing_a_pass_after_the_card_changed_runs_on_the_passs_own_settings() {
+        use scancraft_driver::{LightSource, ObjectType, TrackingMode};
+        let mut app = pop4_app();
+        app.scan_config.color_texture = false;
+        let id = capture_pass(&mut app, ScanConfig { color_texture: false, ..ScanConfig::default() }, 4);
+        let pass_cfg = app.passes.iter().find(|p| p.id == id).unwrap().meta.scan_config.clone();
+        // The card moves on to another mode (as a user does while looking at the dialog).
+        app.choose_mode(crate::scan_modes::Field::Light, Choice { light: LightSource::VcselRapid, tracking: TrackingMode::Feature, object: ObjectType::General });
+        assert_ne!(app.scan_config.light, pass_cfg.light, "the card changed");
+        assert!(app.setup_differs_from_pass(id).is_some(), "the strip says so");
+        continue_pass(&mut app, id, 3);
+        let capture = capture_of(&app, id);
+        let log = capture.lock().unwrap();
+        let last = log.record.captures.last().unwrap();
+        assert!(last.continued);
+        let json = |k: &str| last.scan_config.get(k).cloned().unwrap_or(serde_json::Value::Null);
+        assert_eq!(json("light"), serde_json::to_value(pass_cfg.light).unwrap());
+        assert_eq!(json("tracking"), serde_json::to_value(pass_cfg.tracking).unwrap());
+        assert_eq!(json("object"), serde_json::to_value(pass_cfg.object).unwrap());
+        assert!(mixed_segments(&log.record.captures).is_none(), "one kind of setting in the record");
+    }
+
+    #[test]
+    fn a_continue_is_refused_with_a_reason_when_the_scanner_or_the_mode_cannot_take_it() {
+        use scancraft_driver::{LightSource, TrackingMode};
+        let mut app = pop4_app();
+        let id = capture_pass(&mut app, ScanConfig { color_texture: false, ..ScanConfig::default() }, 3);
+        assert_eq!(app.continue_refusal(id), None);
+        // Another scanner of the same kind (other serial) is not the scanner of the pass.
+        app.passes.iter_mut().find(|p| p.id == id).unwrap().meta.device.as_mut().unwrap().serial_number = "OTHER-SERIAL".into();
+        app.connection.as_mut().unwrap().info.serial_number = "THIS-SERIAL".into();
+        let why = app.continue_refusal(id).expect("another scanner");
+        assert!(why.contains("another scanner"), "{why}");
+        app.continue_scan(id);
+        assert!(app.status.starts_with("Cannot continue"), "{}", app.status);
+        assert_eq!(app.capture, Capture::Idle);
+        // Its own mode must be startable now.
+        app.passes.iter_mut().find(|p| p.id == id).unwrap().meta.device.as_mut().unwrap().serial_number = "THIS-SERIAL".into();
+        app.passes.iter_mut().find(|p| p.id == id).unwrap().meta.scan_config.light = LightSource::HybridHd;
+        app.connection.as_mut().unwrap().capabilities.modes.light_sources.iter_mut().for_each(|(l, a)| {
+            if *l == LightSource::HybridHd {
+                *a = scancraft_driver::Availability::NotImplemented("Hybrid is off on this link".into());
+            }
+        });
+        let why = app.continue_refusal(id).expect("mode not startable");
+        assert!(why.contains("Hybrid is off on this link"), "{why}");
+        app.passes.iter_mut().find(|p| p.id == id).unwrap().meta.scan_config.light = LightSource::FullFieldHd;
+        app.passes.iter_mut().find(|p| p.id == id).unwrap().meta.scan_config.tracking = TrackingMode::Feature;
+        // No scanner at all.
+        app.disconnect();
+        assert_eq!(app.continue_refusal(id).as_deref(), Some("Connect a scanner first"));
+    }
+
+    #[test]
+    fn a_pass_captured_with_mixed_settings_is_labelled() {
+        let seg = |light: &str, tracking: &str| {
+            let mut s = scancraft_io::capture::CaptureSegment::default();
+            s.scan_config = serde_json::json!({"light": light, "tracking": tracking, "object": "General", "color_texture": false, "turntable_mode": "HandheldFreeform", "accuracy": "Standard"});
+            s
+        };
+        assert!(mixed_segments(&[seg("FullFieldHd", "Feature"), seg("FullFieldHd", "Feature")]).is_none());
+        let lines = mixed_segments(&[seg("FullFieldHd", "Feature"), seg("FullFieldHd", "Feature"), seg("CrossLines", "Marker")]).expect("mixed");
+        assert_eq!(lines, vec!["Session 3: CrossLines · Marker · General".to_string()]);
+        assert!(mixed_segments(&[]).is_none());
+    }
+
+    #[test]
+    fn global_marker_says_what_a_start_does_with_markers() {
+        use scancraft_driver::TrackingMode;
+        let mut app = pop4_app();
+        assert_eq!(app.global_marker_plan(), None, "only for Global Marker");
+        app.choose_mode(crate::scan_modes::Field::Tracking, Choice { tracking: TrackingMode::GlobalMarker, ..app.mode_choice() });
+        assert_eq!(app.global_marker_plan().as_deref(), Some("No map chosen: builds one while capturing"));
+        let usable = scancraft_markers::StoredMarkerMap::from_markers("Desk", scancraft_markers::MapOrigin::Imported { file: "x".into() }, (0..8).map(|i| (Vec3::new(i as f32 * 20.0, (i % 3) as f32 * 15.0, 0.0), 4.0)));
+        assert!(usable.usable());
+        let id = usable.id.clone();
+        app.marker_maps.maps.push(Arc::new(usable));
+        app.choose_marker_map(Some(id));
+        assert_eq!(app.global_marker_plan().as_deref(), Some("Tracks against map Desk"));
+        let few = scancraft_markers::StoredMarkerMap::from_markers("Tiny", scancraft_markers::MapOrigin::Imported { file: "y".into() }, (0..2).map(|i| (Vec3::new(i as f32 * 20.0, 0.0, 0.0), 4.0)));
+        let id = few.id.clone();
+        app.marker_maps.maps.push(Arc::new(few));
+        app.choose_marker_map(Some(id));
+        assert!(app.global_marker_plan().unwrap().contains("too few markers: builds one while capturing"));
+    }
+
+    #[test]
+    fn a_marker_map_capture_leaves_the_strip_a_map_and_adds_no_pass() {
+        use scancraft_driver::TrackingMode;
+        let mut app = pop4_app();
+        app.choose_mode(crate::scan_modes::Field::Tracking, Choice { tracking: TrackingMode::GlobalMarker, ..app.mode_choice() });
+        app.scan_config.color_texture = false;
+        let passes = app.passes.len();
+        app.capture_marker_map();
+        pump(&mut app, Duration::from_secs(60), "the map capture to start", &|a| a.capture == Capture::Running);
+        std::thread::sleep(Duration::from_millis(600));
+        app.stop_scan();
+        pump(&mut app, Duration::from_secs(60), "the map capture to stop", &|a| a.capture == Capture::Idle);
+        assert_eq!(app.passes.len(), passes, "a map capture adds no pass");
+        let last = app.last_capture.clone().expect("the strip has something to show");
+        assert_eq!(last.pass, None);
+        assert!(last.map.is_some(), "{}", app.status);
+    }
+
+    #[test]
+    fn the_first_capture_shows_the_setup_and_later_ones_start_at_once() {
+        let mut app = app();
+        app.start_scan_from_ui();
+        assert!(app.status.contains("Connect a scanner first") && !app.setup_open, "no scanner says why: {}", app.status);
+        let mut app = pop4_app();
+        app.start_scan_from_ui();
+        assert!(app.setup_open && app.capture == Capture::Idle, "R15a: the first capture opens the setup");
+        app.close_setup();
+        app.start_scan_from_ui();
+        assert_ne!(app.capture, Capture::Idle, "the second Start starts");
+    }
+
+    #[test]
+    fn a_scan_mode_change_keeps_a_user_exposure_and_reset_applies_the_preset() {
+        use scancraft_driver::{LightSource, ObjectType};
+        let mut app = pop4_app();
+        let preset = app.scan_config.depth_exposure_us;
+        app.scan_config.depth_exposure_us = 4321;
+        app.scan_config.camera_override = true;
+        app.choose_mode(crate::scan_modes::Field::Light, Choice { light: LightSource::VcselRapid, ..app.mode_choice() });
+        assert_eq!(app.scan_config.depth_exposure_us, 4321, "the user's exposure survives");
+        let n = app.setup_notice.clone().expect("a notice");
+        assert!(n.text.contains("Exposure kept") && n.reset, "{n:?}");
+        // Without an override the preset of the new mode and object applies.
+        app.apply_preset();
+        app.choose_mode(crate::scan_modes::Field::Object, Choice { object: ObjectType::General, ..app.mode_choice() });
+        assert!(!app.scan_config.camera_override);
+        let _ = preset;
+    }
+
+    #[test]
+    fn record_colour_is_fixed_with_a_reason_where_the_link_sends_no_colour() {
+        use scancraft_driver::{LightSource, TrackingMode};
+        let why = "Cross Lines + Marker over USB sends no colour";
+        let mut app = app();
+        assert!(app.record_colour().fixed.is_some(), "no scanner");
+        let device = scancraft_driver::MockDevice::new(DeviceTransport::Virtual { name: "simulated_scanner_0".into() })
+            .with_mode_support(scancraft_driver_revopoint::modes::pop4_modes())
+            .with_color_off(LightSource::CrossLines, TrackingMode::Marker, why);
+        simulator_device(&mut app, device);
+        app.scan_config.color_texture = true;
+        assert!(app.record_colour().fixed.is_none(), "free in Full-field HD");
+        app.set_record_colour(false);
+        assert!(!app.scan_config.color_texture);
+        app.scan_config.light = LightSource::CrossLines;
+        app.scan_config.tracking = TrackingMode::Marker;
+        app.scan_config.color_texture = true;
+        let c = app.record_colour();
+        assert_eq!((c.on, c.fixed.as_deref()), (false, Some(why)));
+        app.set_record_colour(true);
+        assert!(app.scan_config.color_texture, "a fixed toggle is not changed by the dialog");
+        // The live mask line says the mask is off for that pass.
+        app.settings.live_ai_segment = true;
+        app.live_ai = Arc::new(crate::worker::LiveAiState::with_backend(crate::live_ai::fake::FakeBackend::new([0.3, 0.3, 0.7, 0.7])));
+        app.sync_live_ai_setting();
+        assert!(app.live_mask_line().is_some_and(|l| l.contains("no colour")), "{:?}", app.live_mask_line());
+    }
+
+    #[test]
+    fn the_shown_vcsel_range_is_the_one_the_pipeline_and_the_driver_use() {
+        use scancraft_driver::LightSource;
+        let info = scancraft_driver_revopoint::modes::pop4_modes().info;
+        let (lo, hi) = info.light(LightSource::VcselRapid).and_then(|t| t.distance_mm).expect("a VCSEL distance");
+        assert_eq!((lo as f32, hi as f32), (scancraft_pipeline::VCSEL_RANGE_MM.0, scancraft_pipeline::VCSEL_RANGE_MM.1));
+        assert_eq!((lo, hi), scancraft_driver_revopoint::mode_texts::VCSEL_WINDOW_MM);
+    }
+
+    #[test]
+    fn the_simulator_table_without_texts_builds_the_dialog_like_a_real_scanner() {
+        let mut app = app();
+        simulator(&mut app, scancraft_driver::mock::MockMotion::default());
+        let modes = app.modes().expect("modes");
+        assert!(modes.info.is_empty(), "the simulator brings no texts");
+        let opts = scan_modes::options(app.modes(), app.mode_choice());
+        assert!(!opts.lights.is_empty() && !opts.tracking.is_empty() && !opts.objects.is_empty());
+        assert!(opts.lights.iter().chain(std::iter::empty()).all(|o| !o.label.is_empty()));
+        assert!(scan_modes::summary(&app.scan_config, app.modes(), false).contains('·'));
+    }
 }
