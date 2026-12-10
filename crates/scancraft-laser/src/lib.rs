@@ -83,6 +83,22 @@ pub const METRO_TOLERANCE_PX: f32 = 1.5;
 /// prediction (a ragged chain whose median passes can still be two lines' fragments).
 pub const METRO_MIN_FRACTION: f32 = 0.75;
 
+/// Smallest share of a candidate's points that must lie within the plane band for a *partial*
+/// pairing. A line crossing a relief edge loses a stretch to a wrong right match; keeping the
+/// in-plane part beats dropping the whole chain. A wrong pairing scatters points over several
+/// millimetres of depth, so its share on one 0.6 mm band stays far below this.
+pub const PARTIAL_PLANE_MIN_FRACTION: f32 = 0.35;
+
+/// A right chain split by a break of at most this many rows is joined to its continuation when
+/// the continuation starts within [`RIGHT_JOIN_MAX_OFFSET_PX`] of the first part's direction and
+/// the slopes agree within [`RIGHT_JOIN_MAX_SLOPE_DIFF`] (a relief edge cuts the line; without
+/// this the left chain gets two partners and is dropped as ambiguous). A shadow at a 0.25 mm
+/// step blanks ~6 rows (measured on the synthetic pair), and `Chain::u_at` used to bridge only
+/// 3 rows, which is what ramped the depth across the edge.
+pub const RIGHT_JOIN_MAX_GAP_ROWS: f32 = 8.0;
+pub const RIGHT_JOIN_MAX_OFFSET_PX: f32 = 2.0;
+pub const RIGHT_JOIN_MAX_SLOPE_DIFF: f32 = 0.2;
+
 /// Fewest samples a model-line test needs.
 pub const METRO_MIN_SAMPLES: usize = 8;
 
@@ -322,6 +338,16 @@ pub struct FrameStats {
     pub candidates: usize,
     pub matched_chains: usize,
     pub ambiguous_chains: usize,
+    /// Candidates dropped because they fit two model lines (cross lines, metro modes).
+    pub ambiguous_candidates: usize,
+    /// Chosen pairings that only part of their points lie on their light plane with (a line
+    /// crossing a relief edge, kept instead of dropping the whole chain).
+    pub partial_chains: usize,
+    /// Left chains that had two equally good partners on the same light plane (a split right
+    /// line): the better half was kept.
+    pub same_plane_alternatives: usize,
+    /// Collinear right-chain stretches joined before pairing (a line split at a relief edge).
+    pub right_chains_joined: usize,
     pub points: usize,
     /// Left chains with a positive / negative image slope (the two cross-line families).
     pub left_chains_by_family: [usize; 2],
@@ -425,6 +451,12 @@ pub struct FramePairing {
     pub unmatched_chains: usize,
     /// Chosen pairings made by the factory model.
     pub model_chains: usize,
+    /// Chosen pairings that only part of their points lie on the plane with (a line crossing a
+    /// relief edge; the off-plane stretch is dropped by the plane band, the chain is kept).
+    pub partial_chains: usize,
+    /// Left chains with two equally good partners on the same light plane (a split right line
+    /// the joining did not catch): the better half was kept instead of dropping the chain.
+    pub same_plane_alternatives: usize,
     /// Matched chains per plane (index into the plane set; empty without planes).
     pub plane_hits: Vec<u32>,
 }
@@ -572,6 +604,9 @@ fn extract_lines_with(frame: &SensorFrame, params: &LaserParams, pattern: Patter
     let t1 = std::time::Instant::now();
     let lc = chains::link(&lp, w, h, cam_l, p.link_px, p.min_chain);
     let rc = chains::link(&rp, w, h, cam_r, p.link_px, p.min_chain);
+    // A relief edge or a shadow breaks a line for a few rows; pair each left chain with the whole
+    // right line, not with its halves (which the pairing would drop as two equal partners).
+    let (rc, right_chains_joined) = chains::join_collinear(rc, RIGHT_JOIN_MAX_GAP_ROWS, RIGHT_JOIN_MAX_OFFSET_PX, RIGHT_JOIN_MAX_SLOPE_DIFF);
     let t2 = std::time::Instant::now();
     let geo = Rectified::from_rig(rig);
     let (cands, rejects) = stereo::candidates_with_rejects(&lc, &rc, &geo, p.z_min, p.z_max, p.min_chain / 2, pattern == Pattern::Cross);
@@ -593,6 +628,7 @@ fn extract_lines_with(frame: &SensorFrame, params: &LaserParams, pattern: Patter
         left_chains: lc.len(),
         right_chains: rc.len(),
         candidates: cands.len(),
+        right_chains_joined,
         left_chains_by_family: [lc.iter().filter(|c| c.slope > 0.0).count(), lc.iter().filter(|c| c.slope <= 0.0).count()],
         left_chains_paired: cands.iter().map(|c| c.left).collect::<std::collections::BTreeSet<_>>().len(),
         rejects,
@@ -1048,7 +1084,10 @@ impl LaserLineDepth {
             // not explain (it would re-test the pairing the model just rejected).
             let keep = |_: usize, p: &planes::LaserPlane| !model_planes.iter().any(|m| m.family == p.family && planes_near(p, m));
             let (plane, frac, rms) = set.best_fit_where(family, &c.points, tolerance, keep)?;
-            (frac >= min_fraction).then_some(Fit::Plane { plane, frac, rms })
+            // A chain crossing a relief edge keeps its in-plane part: the whole chain is only
+            // dropped when too little of it lies on any plane (a wrong pairing).
+            let floor = min_fraction.min(PARTIAL_PLANE_MIN_FRACTION);
+            (frac >= floor).then_some(Fit::Plane { plane, frac, rms })
         };
         let mut per_left: Vec<Vec<(usize, Fit)>> = vec![Vec::new(); left.len()];
         let mut out = FramePairing { plane_hits: planes.map_or(Vec::new(), |p| vec![0; p.planes.len()]), ..Default::default() };
@@ -1080,14 +1119,22 @@ impl LaserLineDepth {
                 continue;
             }
             if mode == PairingMode::Planes {
-                // The old rule: the best-fitting plane, unless the runner-up fits almost as much
-                // and about as well (a line two planes explain is ambiguous).
+                // The best-fitting plane, unless the runner-up fits almost as much and about as
+                // well. Two partners on *different* planes are a real ambiguity (which light
+                // line?): the chain is dropped. Two partners on the *same* plane are one split
+                // right line; the better half is kept rather than the whole chain lost.
                 options.sort_by(|a, b| b.1.frac().total_cmp(&a.1.frac()).then(a.1.rms().total_cmp(&b.1.rms())));
                 if options.len() > 1 && options[1].1.frac() >= options[0].1.frac() - 0.05 && options[1].1.rms() < options[0].1.rms() * 2.0 {
-                    out.ambiguous_chains += 1;
-                    continue;
+                    if options[0].1.plane() != options[1].1.plane() {
+                        out.ambiguous_chains += 1;
+                        continue;
+                    }
+                    out.same_plane_alternatives += 1;
                 }
                 let (ci, fit) = options[0];
+                if fit.frac() < min_fraction {
+                    out.partial_chains += 1;
+                }
                 out.plane_hits[fit.plane().expect("plane fit")] += 1;
                 out.chosen.push(ChosenPairing { candidate: ci, model_line: None, plane: fit.plane() });
             } else if options.len() > 1 {
@@ -1291,6 +1338,9 @@ impl LaserLineDepth {
 
         let pairing = self.pair_candidates(&lc, &rc, &cands, &families, &geometry);
         stats.ambiguous_chains = pairing.ambiguous_chains;
+        stats.ambiguous_candidates = pairing.ambiguous_candidates;
+        stats.partial_chains = pairing.partial_chains;
+        stats.same_plane_alternatives = pairing.same_plane_alternatives;
         stats.no_plane_chains = pairing.unmatched_chains;
         stats.plane_hits = pairing.plane_hits.clone();
         stats.metro_chains = pairing.model_chains;
@@ -1310,9 +1360,19 @@ impl LaserLineDepth {
                 .collect();
         }
 
+        // Normals are estimated across *neighbouring lines*, so the id given to each point is the
+        // light line it lies on (plane index, or model line + direction), not the candidate: a
+        // line split into two candidates is still one line, and the single line is one line for
+        // every point (its normals come from the sensor direction, never from a sheet of samples
+        // that only split pairings made).
         let mut pts: Vec<(Vec3, usize)> = Vec::new();
         let model = self.metro.as_ref();
         let planes = self.planes.as_ref();
+        let plane_count = planes.map_or(0, |p| p.planes.len());
+        // Light-sheet normals per line id, for the veto in the normal estimate.
+        let mut line_normals: Vec<(usize, Vec3)> = planes
+            .map(|p| p.planes.iter().enumerate().map(|(i, pl)| (i, Vec3::from(pl.normal).normalize_or_zero())).collect())
+            .unwrap_or_default();
         for ch in &pairing.chosen {
             let cand = &cands[ch.candidate];
             if let Some(line) = ch.model_line {
@@ -1321,21 +1381,29 @@ impl LaserLineDepth {
                 let observed = Self::observed_columns(cand, &rc[cand.right]);
                 let errors = Self::column_errors(block, cand, &observed);
                 let limit = METRO_TOLERANCE_PX * METRO_KEEP_FACTOR;
+                let id = plane_count + direction.unwrap_or(0) * metro::LINES_PER_DIRECTION + line;
+                if !line_normals.iter().any(|(i, _)| *i == id) {
+                    if let Some(pl) = direction.and_then(|d| model.and_then(|m| m.line_plane(&geometry, d, line))) {
+                        line_normals.push((id, Vec3::from(pl.normal).normalize_or_zero()));
+                    }
+                }
                 for (k, p) in cand.points.iter().enumerate() {
                     if errors.get(k).is_some_and(|e| *e <= limit) {
-                        pts.push((*p, ch.candidate));
+                        pts.push((*p, id));
                     }
                 }
             } else if let Some(plane) = ch.plane {
                 let pl = &planes.expect("a plane pairing without the plane set").planes[plane];
                 for p in &cand.points {
                     if pl.distance(*p).abs() < self.params.plane_tolerance_mm * 2.0 {
-                        pts.push((*p, ch.candidate));
+                        pts.push((*p, plane));
                     }
                 }
             }
         }
-        let normals = normals::estimate(&pts, self.params.normal_radius_mm);
+        // Veto the light sheet's own normal: when only one line's samples are pooled (a split
+        // pairing, a single line) PCA can return it, up to ~90 deg off the surface.
+        let normals = normals::estimate_with_planes(&pts, self.params.normal_radius_mm, &line_normals);
         let mut cloud = PointCloud::new();
         for ((p, _), n) in pts.iter().zip(normals) {
             // Optical frame (x right, y down, z forward) -> scanner frame (x right, y forward, z up).

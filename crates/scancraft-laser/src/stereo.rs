@@ -88,9 +88,17 @@ pub fn candidates_with_rejects(left: &[Chain], right: &[Chain], geo: &Rectified,
                 rej.no_overlap += 1;
                 continue;
             }
-            // Quick depth check at the middle of the overlap before triangulating everything.
+            // Quick depth check near the middle of the overlap before triangulating everything.
+            // A line break (a shadow at a relief edge) can sit exactly on the middle row: look
+            // a few rows either way for a row both chains have samples on, instead of rejecting
+            // the pair for a gap the points loop below simply skips.
             let vm = 0.5 * (r0.max(l0) + r1.min(l1));
-            let (Some(ul), Some(ur)) = (lc.u_at(vm, 6.0), rc.u_at(vm, 6.0)) else {
+            let mid = (0..=8).find_map(|d| {
+                [vm + d as f32, vm - d as f32].into_iter().find_map(|v| {
+                    lc.u_at(v, 3.0).zip(rc.u_at(v, 3.0))
+                })
+            });
+            let Some((ul, ur)) = mid else {
                 rej.no_mid_sample += 1;
                 continue;
             };
