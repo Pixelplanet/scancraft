@@ -31,5 +31,5 @@ pub use map::{align_marker_sets, MapMarker, MarkerMap, MarkerSet, MarkerSetAlign
 pub use stereo::{estimate_right_cx_offset, match_stereo, Marker3D, StereoConfig, StereoGeometry};
 pub use tracker::{
     DotState, FrameDetection, FrameObservation, FrameReport, MapMode, MarkerDetection, MarkerFrameState, MarkerTracker, MarkerTrackerConfig,
-    SharedObservations, NEW_MARKER_SIGHTINGS,
+    SharedObservations, NEW_MARKER_SIGHTINGS, SEED_OBSERVATIONS,
 };

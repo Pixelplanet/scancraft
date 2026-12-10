@@ -317,12 +317,20 @@ pub fn new_tracker(config: &WorkerConfig) -> SharedTracker {
 /// tracking), for the app to refine and store when a marker map capture ends.
 pub type MarkerSlot = Arc<Mutex<Option<(scancraft_markers::SharedMarkerMap, scancraft_markers::SharedObservations)>>>;
 
-/// The Global Marker side of a scan worker: which step of the workflow it runs, and where it
-/// leaves its marker tracker's handles.
+/// The marker side of a scan worker: which step of the Global Marker workflow it runs, where it
+/// leaves its marker tracker's handles, the markers it locates against, and whether the pass's
+/// tracker must first find its place in the model it holds.
 #[derive(Default)]
 pub struct MarkerPlan {
     pub step: scancraft_pipeline::GlobalMarkerStep,
     pub slot: Option<MarkerSlot>,
+    /// Marker tracking / Global Marker without a stored map: the set-up's markers so far, in the
+    /// tracker's frame (`scancraft_pipeline::PipelineOptions::marker_seed`).
+    pub seed: Option<scancraft_markers::MarkerMap>,
+    /// Continue Pass: the tracker locates the scanner in its model before it fuses anything
+    /// (`scancraft_slam::Tracker::begin_locating`). A Same Position pass's tracker is seeded and
+    /// locates anyway.
+    pub locate: bool,
 }
 
 /// Process scan frames until the channel closes or the UI drops its receiver, and say why it
@@ -560,7 +568,9 @@ pub async fn scan_worker_in(
     // time stamp), how many, and why; and whether any frame of this pass could be masked.
     let mut starved: Option<(std::time::Instant, u64, u32, &'static str)> = None;
     let mut maskable_seen = false;
-    let options = scancraft_pipeline::PipelineOptions { global_markers: markers.step, laser_metro: config.laser_metro.clone(), ..Default::default() };
+    let seed_markers: Vec<[f32; 4]> =
+        markers.seed.as_ref().map(|m| m.markers.iter().map(|mm| [mm.position[0], mm.position[1], mm.position[2], mm.diameter_mm]).collect()).unwrap_or_default();
+    let options = scancraft_pipeline::PipelineOptions { global_markers: markers.step, laser_metro: config.laser_metro.clone(), marker_seed: markers.seed, ..Default::default() };
     let mut pipeline = match scancraft_pipeline::pipeline_with(&scan_config, config.min_mm, config.max_mm, &options) {
         Ok(p) => p,
         Err(e) => {
@@ -570,6 +580,21 @@ pub async fn scan_worker_in(
     };
     if let Some(slot) = &markers.slot {
         *slot.lock().unwrap_or_else(|e| e.into_inner()) = pipeline.marker_handles();
+    }
+    // Continue Pass / Same Position: the object has not moved, the scanner has. The tracker finds
+    // its place in the model before anything is fused (`TrackingStatus::locating`).
+    {
+        let Ok(mut t) = tracker.lock() else { return WorkerEndReason::Failed };
+        if markers.locate && !map_capture {
+            t.begin_locating();
+        }
+        pipeline.start_locating(&t);
+        if let Some((c, seg)) = capture.as_ref() {
+            if let Some(s) = c.lock().ok().as_mut().and_then(|l| l.record.captures.get_mut(*seg)) {
+                s.locating = t.is_locating();
+                s.seed_markers = seed_markers;
+            }
+        }
     }
     let mut ai = LiveAiRunner::new(Arc::clone(&live_ai));
     let mut history = PoseHistory::new();
@@ -987,7 +1012,7 @@ fn log_frame(
         frame: frame.frame_index,
         device_ms: frame.timestamp_ms,
         host_ms,
-        state: status.map_or("no_geometry", |s| crate::capture::state_name(s.state)).to_string(),
+        state: status.map_or("no_geometry", crate::capture::status_name).to_string(),
         relocalized: status.is_some_and(|s| s.relocalized),
         inliers: status.map_or(0, |s| s.inliers as u64),
         rmse_mm: status.map_or(0.0, |s| s.rmse_mm),
@@ -1002,7 +1027,12 @@ fn log_frame(
         color: scancraft_io::capture::ColorPairing::of(frame.color.as_ref().map(|c| c.timestamp_ms)),
     };
     log.rows.push(row);
-    let Some(f) = log.record.captures.get_mut(segment).map(|s| &mut s.frames) else { return };
+    let Some(session) = log.record.captures.get_mut(segment) else { return };
+    // The frame the session found its place at.
+    if session.locating && session.located_frame.is_none() && status.is_some_and(|s| !s.locating && matches!(s.state, scancraft_slam::TrackingState::Tracking | scancraft_slam::TrackingState::Slow)) {
+        session.located_frame = Some(frame.frame_index);
+    }
+    let f = &mut session.frames;
     f.processed += 1;
     f.fused_points += new_points as u64;
     match status {
@@ -1479,6 +1509,7 @@ mod tests {
             laser_calibrating: false,
             laser_faint: false,
             laser_progress: None,
+            locating: false,
         }
     }
 
@@ -2044,7 +2075,7 @@ mod tests {
         let tracker = new_tracker(&worker_config());
         let (ftx, frx) = mpsc::channel(4);
         let (utx, mut urx) = mpsc::channel(16);
-        let plan = MarkerPlan { step: scancraft_pipeline::GlobalMarkerStep::CaptureMap, slot: None };
+        let plan = MarkerPlan { step: scancraft_pipeline::GlobalMarkerStep::CaptureMap, slot: None, ..Default::default() };
         rt.spawn(scan_worker(frx, utx, worker_config(), cfg.clone(), tracker.clone(), Arc::new(AtomicBool::new(false)), live.clone(), None, plan));
         let tracked = rt.block_on(async {
             let mut tracked = 0;

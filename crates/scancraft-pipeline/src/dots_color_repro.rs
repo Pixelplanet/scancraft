@@ -408,6 +408,8 @@ fn run_instrumented(scene: &Scene, v: &Variant, verbose: bool) -> Counts {
         pose: Some(Box::new(DotsTap { dots, row, rows: rows.clone() })),
         color: Some(scancraft_color::ColorRecorder::default()),
         exported_rgb_keyframes: 0,
+        withhold_pose: false,
+        pose_leads: false,
     };
     let mut tracker = Tracker::new();
     let mut c = Counts::default();

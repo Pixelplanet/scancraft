@@ -1643,6 +1643,10 @@ fn scan_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     ui.add_space(t.space_8);
 }
 
+/// Hover text of Continue Pass: it is for an object that has not moved.
+pub(crate) const CONTINUE_HELP: &str =
+    "Capture more into this pass. Only if the object has not moved: the scanner first finds its place on the scanned part (nothing is added until it does). If you moved the object, start a new pass with Object moved.";
+
 /// Start / Stop Capture: pinned under the Scan Settings card's scroll area, so it never scrolls out.
 fn capture_button(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     let connected = app.connection.is_some();
@@ -2248,7 +2252,7 @@ fn selection_section(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
             if !p.is_fixed() {
                 let refusal = app.continue_refusal(id);
                 let (can_continue, why) = (refusal.is_none(), refusal.as_deref());
-                if kit::wide_button(ui, "Continue Pass", Button::Normal, can_continue).on_hover_text(why.unwrap_or("Capture more into this pass, carrying on from its last kept frame")).clicked() {
+                if kit::wide_button(ui, "Continue Pass", Button::Normal, can_continue).on_hover_text(why.unwrap_or(CONTINUE_HELP)).clicked() {
                     continue_pass = Some(id);
                 }
             }

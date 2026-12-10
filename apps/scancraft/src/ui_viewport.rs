@@ -314,7 +314,7 @@ pub fn central(app: &mut ScanCraftApp, root: &mut egui::Ui) {
                 Some((t.agent_busy, "Re-locating…".to_string()))
             }
             (None, Capture::Running) if ai_pill.is_some() => ai_pill.map(|m| (t.warning, m)),
-            (None, Capture::Running) => match tracking_pill(app.tracking.as_ref(), &app.scan_config) {
+            (None, Capture::Running) => match tracking_pill_locating(app.tracking.as_ref(), &app.scan_config, app.locate_by_markers) {
                 Some((Tone::Error, text)) => Some((t.error, with_calibration_progress(text, app.tracking.as_ref()))),
                 Some((_, text)) => Some((t.warning, with_calibration_progress(text, app.tracking.as_ref()))),
                 None => Some((t.error, format!("Recording · {}", app.active_pass.map(|i| format!("Pass {i}")).unwrap_or_default()))),
@@ -1434,7 +1434,7 @@ fn marker_map_layer(app: &ScanCraftApp, t: &Tokens) -> Option<(u64, Arc<Vec<scan
 
 /// True if the scan mode's pose comes only from its pose estimator (laser lines are too sparse to
 /// align on their own): until the first pose the pass waits, and a frame without a pose is lost.
-fn pose_led(config: &scancraft_driver::ScanConfig) -> bool {
+pub(crate) fn pose_led(config: &scancraft_driver::ScanConfig) -> bool {
     matches!(config.light, scancraft_driver::LightSource::CrossLines | scancraft_driver::LightSource::SingleLine)
 }
 
@@ -1484,16 +1484,31 @@ pub(crate) fn waiting_for(config: &scancraft_driver::ScanConfig, pose_without_po
     })
 }
 
+/// The pill while a continued or Same Position pass looks for its place (marker modes / others).
+pub(crate) const LOCATING_MARKERS: &str = "Locating · aim at the markers already scanned";
+pub(crate) const LOCATING_SURFACE: &str = "Locating · aim at the scanned area";
+
 /// The recording pill's tracking message, `None` for the plain "Recording · Pass N" line.
 /// Laser modes report `Idle` until the first pose (STATUS B2: they used to say nothing, and the
 /// status bar kept "Tracking" while no pose came); a frame that has a pose but no line points to
 /// start the model asks for the lines instead.
+#[cfg(test)]
 pub(crate) fn tracking_pill(status: Option<&scancraft_slam::TrackingStatus>, config: &scancraft_driver::ScanConfig) -> Option<(Tone, &'static str)> {
+    use scancraft_driver::TrackingMode;
+    tracking_pill_locating(status, config, matches!(config.tracking, TrackingMode::Marker | TrackingMode::GlobalMarker))
+}
+
+/// [`tracking_pill`] with how the capture locates: `locate_by_markers` only when it has markers
+/// to locate against (a Marker pass with fewer than 4 markers locates by its surface).
+pub(crate) fn tracking_pill_locating(status: Option<&scancraft_slam::TrackingStatus>, config: &scancraft_driver::ScanConfig, locate_by_markers: bool) -> Option<(Tone, &'static str)> {
     use scancraft_driver::TrackingMode;
     use scancraft_slam::TrackingState;
     let markers = matches!(config.tracking, TrackingMode::Marker | TrackingMode::GlobalMarker);
     let status = status?;
     match status.state {
+        // Continue Pass / Same Position: nothing is fused until the scanner has found its place.
+        TrackingState::Lost | TrackingState::Idle if status.locating && locate_by_markers => Some((Tone::Warning, LOCATING_MARKERS)),
+        TrackingState::Lost | TrackingState::Idle if status.locating => Some((Tone::Warning, LOCATING_SURFACE)),
         // Too faint to calibrate: waiting and sweeping does not help, a brighter preset does.
         TrackingState::Idle | TrackingState::Tracking | TrackingState::Slow if pose_led(config) && status.laser_calibrating && status.laser_faint => {
             Some((Tone::Error, FAINT_LINES))
@@ -1522,6 +1537,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_locating_pass_says_where_to_aim() {
+        use scancraft_driver::{LightSource, ScanConfig, TrackingMode};
+        use scancraft_slam::{TrackingState, TrackingStatus};
+        let status = |state| TrackingStatus {
+            state,
+            current_pose: Default::default(),
+            inliers: 0,
+            rmse_mm: 0.0,
+            total_points_fused: 0,
+            visibility_conflict: 0.0,
+            keyframe: None,
+            relocalized: false,
+            pose_without_points: false,
+            laser_calibrating: false,
+            laser_faint: false,
+            laser_progress: None,
+            locating: true,
+        };
+        let cross_marker = ScanConfig { light: LightSource::CrossLines, tracking: TrackingMode::Marker, ..ScanConfig::default() };
+        let full = ScanConfig::default();
+        for state in [TrackingState::Lost, TrackingState::Idle] {
+            assert_eq!(tracking_pill(Some(&status(state)), &cross_marker), Some((Tone::Warning, LOCATING_MARKERS)));
+            assert_eq!(tracking_pill(Some(&status(state)), &full), Some((Tone::Warning, LOCATING_SURFACE)));
+            // A Marker pass without markers to locate against locates by its surface.
+            assert_eq!(tracking_pill_locating(Some(&status(state)), &cross_marker, false), Some((Tone::Warning, LOCATING_SURFACE)));
+        }
+        let located = TrackingStatus { locating: false, ..status(TrackingState::Tracking) };
+        assert_eq!(tracking_pill(Some(&located), &full), None);
+    }
+
+    #[test]
     fn laser_modes_say_when_they_wait_for_a_pose() {
         use scancraft_driver::{LightSource, ScanConfig, TrackingMode};
         use scancraft_slam::{TrackingState, TrackingStatus};
@@ -1539,6 +1585,7 @@ mod tests {
             laser_calibrating: false,
             laser_faint: false,
             laser_progress: None,
+            locating: false,
         };
         let pill = |state, config: &ScanConfig| tracking_pill(Some(&st(state)), config);
         let cross_marker = mode(LightSource::CrossLines, TrackingMode::Marker);
@@ -1577,6 +1624,7 @@ mod tests {
             laser_calibrating: false,
             laser_faint: false,
             laser_progress: None,
+            locating: false,
         };
         for tracking in [TrackingMode::Marker, TrackingMode::GlobalMarker, TrackingMode::Color] {
             let config = ScanConfig { light: LightSource::CrossLines, tracking, ..ScanConfig::default() };
@@ -1604,6 +1652,7 @@ mod tests {
             laser_calibrating: true,
             laser_faint: false,
             laser_progress: None,
+            locating: false,
         };
         let marker = ScanConfig { light: LightSource::CrossLines, tracking: TrackingMode::Marker, ..ScanConfig::default() };
         let color = ScanConfig { light: LightSource::CrossLines, tracking: TrackingMode::Color, ..ScanConfig::default() };

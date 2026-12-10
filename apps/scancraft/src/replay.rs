@@ -203,6 +203,9 @@ pub struct PassReplay {
     /// frame (logged) and frames paired by the driver's rule because the pass did not log it.
     pub color_logged: usize,
     pub color_by_rule: usize,
+    /// Stored frames (`Tracker::keyframes`) the tracker held at the end of each session: the
+    /// frames of session `n` are `session_frames[n - 1]..session_frames[n]`.
+    pub session_frames: Vec<usize>,
 }
 
 /// A recording's file, relative to the pass folder or absolute.
@@ -385,6 +388,15 @@ pub fn replay_pass(dir: &std::path::Path, id: u32, which: ReplayFrames) -> Resul
         .iter()
         .find(|(n, _)| n == "camparam_blue/metroExtra.bin")
         .and_then(|(_, bytes)| scancraft_laser::metro::MetroModel::parse(bytes).ok());
+    // The marker map the previous session ended with: what a continued session of a record from
+    // before the seed was recorded (`CaptureSegment::seed_markers`) locates against, as the live
+    // pass's marker list holds it.
+    let mut previous_map: Option<scancraft_markers::MarkerMap> = None;
+    // A pass that began with Same Position was seeded live with the placed passes and lives in
+    // the project frame; the replay has no placed passes to seed with, so its tracker starts in
+    // a frame of its own and the recorded seed markers (project frame) are not used.
+    let seeded_pass = record.captures.first().is_some_and(|c| c.seeded);
+    let mut session_frames: Vec<usize> = Vec::new();
     for (seg, (main_span, rgb_span)) in spans.iter().enumerate() {
         let s = record.captures.get(seg);
         let all_masks = masks_by_session.get(&seg);
@@ -395,10 +407,11 @@ pub fn replay_pass(dir: &std::path::Path, id: u32, which: ReplayFrames) -> Resul
         // The live frames of this session, in order, by device time stamp.
         let logged: Vec<u64> = log.rows.iter().filter(|r| r.segment as usize == seg).map(|r| r.device_ms).collect();
         let Some((main, start, end)) = main_span else {
-            // Not recorded: its frames cannot be replayed.
+            // Not recorded: its frames cannot be replayed (it stored nothing here).
             if which == ReplayFrames::Logged {
                 missing += logged.len();
             }
+            session_frames.push(tracker.keyframes().len());
             continue;
         };
         let config: ScanConfig = s.and_then(|s| serde_json::from_value(s.scan_config.clone()).ok()).unwrap_or_else(|| first_config.clone());
@@ -408,8 +421,15 @@ pub fn replay_pass(dir: &std::path::Path, id: u32, which: ReplayFrames) -> Resul
             Ok(map) if config.tracking == scancraft_driver::TrackingMode::GlobalMarker => scancraft_pipeline::GlobalMarkerStep::Track(map.map),
             _ => scancraft_pipeline::GlobalMarkerStep::Build,
         };
-        let options = scancraft_pipeline::PipelineOptions { laser: laser_choice(s, &log.calibration), laser_metro: metro.clone(), global_markers, ..Default::default() };
+        let marker_seed = session_marker_seed(s, previous_map.as_ref(), seeded_pass);
+        let options = scancraft_pipeline::PipelineOptions { laser: laser_choice(s, &log.calibration), laser_metro: metro.clone(), global_markers, marker_seed, ..Default::default() };
         let mut pipeline = scancraft_pipeline::pipeline_with(&config, min_mm, max_mm, &options)?;
+        // A continued session first finds its place in the pass's model, as live (records from
+        // before the fix of 2026-12-10 did not: replayed now, they show what the fix does).
+        if s.is_some_and(|s| s.continued) {
+            tracker.begin_locating();
+        }
+        pipeline.start_locating(&tracker);
         // The colour frame each depth frame had live (device time stamp -> pick): the processed
         // frames' rows and the track-only frames of the live AI mask. What was not logged is
         // paired by the driver's rule.
@@ -553,7 +573,7 @@ pub fn replay_pass(dir: &std::path::Path, id: u32, which: ReplayFrames) -> Resul
                 frame: frame.frame_index,
                 device_ms: frame.timestamp_ms,
                 host_ms: t0.elapsed().as_millis() as u64,
-                state: status.as_ref().map_or("no_geometry", |s| crate::capture::state_name(s.state)).to_string(),
+                state: status.as_ref().map_or("no_geometry", crate::capture::status_name).to_string(),
                 relocalized: status.as_ref().is_some_and(|s| s.relocalized),
                 inliers: status.as_ref().map_or(0, |s| s.inliers as u64),
                 rmse_mm: status.as_ref().map_or(0.0, |s| s.rmse_mm),
@@ -589,6 +609,10 @@ pub fn replay_pass(dir: &std::path::Path, id: u32, which: ReplayFrames) -> Resul
         }
         // Same ending as the live pass; a replay's `Given` / `Online` planes never write.
         pipeline.finish();
+        if let Some((map, _)) = pipeline.marker_handles() {
+            previous_map = Some(map.lock().unwrap_or_else(|e| e.into_inner()).clone());
+        }
+        session_frames.push(tracker.keyframes().len());
         if which == ReplayFrames::Logged {
             missing += logged.len().saturating_sub(next);
         }
@@ -601,7 +625,37 @@ pub fn replay_pass(dir: &std::path::Path, id: u32, which: ReplayFrames) -> Resul
         .filter(|(seg, c)| c.live_ai && !masks_by_session.contains_key(seg) && spans.get(*seg).is_some_and(|(m, _)| m.is_some()))
         .map(|(seg, _)| seg)
         .collect();
-    Ok(PassReplay { rows, tracker, decoded, missing, comparison, ai_masked_sessions, color_logged, color_by_rule })
+    session_frames.resize(spans.len(), tracker.keyframes().len());
+    Ok(PassReplay { rows, tracker, decoded, missing, comparison, ai_masked_sessions, color_logged, color_by_rule, session_frames })
+}
+
+/// The marker map a replayed session's marker tracker starts with: the seed the live session
+/// recorded (`CaptureSegment::seed_markers`; a session that recorded `locating` without one had
+/// none), or for a continued session of an older record, the map the previous session ended with.
+///
+/// `seeded_pass`: the pass began with Same Position. Its recorded seeds are in the project frame,
+/// which the replay (no placed passes to seed its tracker with) does not have: the first session
+/// starts unseeded in a frame of its own, a continued one locates against the map the replay's
+/// previous session ended with. A project-frame seed there would place the marker poses in one
+/// frame and the replayed model in another (2026-12-10 review).
+pub(crate) fn session_marker_seed(s: Option<&scancraft_io::capture::CaptureSegment>, previous: Option<&scancraft_markers::MarkerMap>, seeded_pass: bool) -> Option<scancraft_markers::MarkerMap> {
+    let s = s?;
+    let from_previous = || previous.filter(|m| m.len() >= crate::app::marker_map_ops::LOCATE_MIN_MARKERS).cloned();
+    if seeded_pass {
+        // A live session that located without a marker seed had too few markers: so does this.
+        return (s.continued && !(s.locating && s.seed_markers.is_empty())).then(from_previous).flatten();
+    }
+    if !s.seed_markers.is_empty() {
+        let mut map = scancraft_markers::MarkerMap::new();
+        for m in &s.seed_markers {
+            map.add(glam::Vec3::new(m[0], m[1], m[2]), m[3]);
+        }
+        return Some(map);
+    }
+    if s.locating || !s.continued {
+        return None;
+    }
+    from_previous()
 }
 
 /// The replayed poses against the live ones, frame by frame (by session and device time stamp).
@@ -678,12 +732,13 @@ pub fn replay_pass_cli(project: &std::path::Path, id: u32, all: bool, out: Optio
     };
     let count = |s: &str| r.rows.iter().filter(|row| row.state == s).count();
     println!(
-        "pass {id}: {} frames decoded, {} processed ({} tracking, {} slow, {} lost, {} without geometry), {} keyframes, {} points, {:.1} s",
+        "pass {id}: {} frames decoded, {} processed ({} tracking, {} slow, {} lost, {} locating, {} without geometry), {} keyframes, {} points, {:.1} s",
         r.decoded,
         r.rows.len(),
         count("tracking"),
         count("slow"),
         count("lost"),
+        count("locating"),
         count("no_geometry"),
         r.tracker.keyframes().len(),
         r.tracker.fused_points().len(),
@@ -730,9 +785,116 @@ pub fn replay_pass_cli(project: &std::path::Path, id: u32, all: bool, out: Optio
     0
 }
 
+/// Distance from each of `points` to the nearest of `to` within `reach` mm (grid search);
+/// points with nothing that close are left out. Returns (distances sorted, points left out).
+#[cfg(test)]
+pub(crate) fn nearest_distances(points: &[glam::Vec3], to: &[glam::Vec3], reach: f32) -> (Vec<f32>, usize) {
+    let cell = reach.max(0.1);
+    let key = |p: glam::Vec3| ((p.x / cell).floor() as i64, (p.y / cell).floor() as i64, (p.z / cell).floor() as i64);
+    let mut grid: std::collections::HashMap<(i64, i64, i64), Vec<glam::Vec3>> = std::collections::HashMap::new();
+    for q in to {
+        grid.entry(key(*q)).or_default().push(*q);
+    }
+    let (mut out, mut far) = (Vec::new(), 0usize);
+    for p in points {
+        let (x, y, z) = key(*p);
+        let mut best = f32::INFINITY;
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    for q in grid.get(&(x + dx, y + dy, z + dz)).into_iter().flatten() {
+                        best = best.min(p.distance(*q));
+                    }
+                }
+            }
+        }
+        if best <= reach {
+            out.push(best);
+        } else {
+            far += 1;
+        }
+    }
+    out.sort_by(f32::total_cmp);
+    (out, far)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The two real continued passes of 2026-12-10 (Cross Lines + Marker over USB; private
+    /// recordings, never in the repository): `SCANCRAFT_CONTINUE_DIR` is the folder holding
+    /// `pass-1` and `pass-2`. Live, the continued session fused from its first frame at the pose
+    /// the first session had ended at. Replayed with the fix it must locate first: `locating`
+    /// rows with nothing fused until a marker pose, and its surface on the first session's.
+    #[test]
+    #[ignore = "needs the private recordings (SCANCRAFT_CONTINUE_DIR)"]
+    fn real_continued_passes_locate_before_they_fuse() {
+        let Some(dir) = std::env::var_os("SCANCRAFT_CONTINUE_DIR").map(PathBuf::from) else { return };
+        for id in [1u32, 2] {
+            let live = crate::capture::read(&dir, id).expect("capture record");
+            let stale = live.rows.iter().rev().find(|r| r.segment == 0 && r.has_pose()).map(|r| glam::Vec3::from(r.translation)).unwrap();
+            let r = replay_pass(&dir, id, ReplayFrames::Logged).expect("replay");
+            let seg1: Vec<&TrackRow> = r.rows.iter().filter(|row| row.segment == 1).collect();
+            let lock = seg1.iter().position(|row| row.state == "tracking" || row.state == "slow").expect("session 1 locates");
+            let states: std::collections::BTreeMap<&str, usize> = seg1[..lock].iter().fold(Default::default(), |mut m, row| {
+                *m.entry(row.state.as_str()).or_default() += 1;
+                m
+            });
+            let fused_before: u64 = seg1[..lock].iter().map(|row| row.new_points).sum();
+            let at = glam::Vec3::from(seg1[lock].translation);
+            let kf = r.tracker.keyframes();
+            let n0 = r.session_frames[0];
+            let world = |k: &[scancraft_slam::Keyframe]| -> Vec<glam::Vec3> { k.iter().filter(|k| !k.discarded).flat_map(|k| k.world_points()).map(|p| glam::Vec3::from(p.position)).collect() };
+            let (a, b) = (world(&kf[..n0]), world(&kf[n0..]));
+            let (d, far) = nearest_distances(&b, &a, 3.0);
+            let q = |f: f32| d.get(((d.len() as f32 * f) as usize).min(d.len().saturating_sub(1))).copied().unwrap_or(f32::NAN);
+            eprintln!(
+                "pass {id}: session 1 {} rows, locked at row {lock} (device frame {}) {:.1} mm from where session 0 ended; before the lock {states:?}, {fused_before} points fused",
+                seg1.len(),
+                seg1[lock].frame,
+                at.distance(stale)
+            );
+            eprintln!(
+                "  session 1 surface ({} points) to session 0 ({} points): median {:.3} mm, 90 % {:.3} mm, {} of them farther than 3 mm (no overlap); stored frames {} + {}; live/replay {:?}",
+                b.len(),
+                a.len(),
+                q(0.5),
+                q(0.9),
+                far,
+                n0,
+                kf.len() - n0,
+                r.comparison
+            );
+            assert!(seg1[..lock].iter().all(|row| row.state == "locating" || row.state == "no_geometry"), "pass {id}: {states:?}");
+            assert_eq!(fused_before, 0, "pass {id}: nothing fused before the lock");
+            assert!(!b.is_empty() && q(0.5) < 0.5, "pass {id}: session 1 lies on session 0: median {:.3} mm", q(0.5));
+        }
+    }
+
+    #[test]
+    fn a_same_position_pass_replays_without_its_project_frame_seed() {
+        // 2026-12-10 review: the replay handed a Same Position session's project-frame seed
+        // markers to the marker tracker while the tracker (no placed passes to seed it with)
+        // started in a frame of its own: two frames in one replayed model.
+        use scancraft_io::capture::CaptureSegment;
+        let seed = vec![[0.0, 0.0, 0.0, 6.0], [40.0, 0.0, 0.0, 6.0], [0.0, 40.0, 0.0, 6.0], [40.0, 40.0, 5.0, 6.0]];
+        let mut previous = scancraft_markers::MarkerMap::new();
+        for (i, m) in seed.iter().enumerate() {
+            previous.add(glam::Vec3::new(m[0] + 100.0, m[1], m[2] + i as f32), m[3]);
+        }
+        let first = CaptureSegment { seeded: true, locating: true, seed_markers: seed.clone(), ..Default::default() };
+        let continued = CaptureSegment { continued: true, locating: true, seed_markers: seed.clone(), ..Default::default() };
+        // A Same Position pass: no project-frame seed; a continued session takes the replay's own map.
+        assert!(session_marker_seed(Some(&first), None, true).is_none());
+        let own = session_marker_seed(Some(&continued), Some(&previous), true).expect("the replay's own map");
+        assert_eq!(own.positions(), previous.positions());
+        let unseeded = CaptureSegment { continued: true, locating: true, ..Default::default() };
+        assert!(session_marker_seed(Some(&unseeded), Some(&previous), true).is_none(), "live located without markers");
+        // Any other pass: the recorded seed, in the pass's own frame.
+        let kept = session_marker_seed(Some(&continued), Some(&previous), false).expect("the recorded seed");
+        assert_eq!(kept.positions()[0], glam::Vec3::ZERO);
+    }
 
     #[test]
     fn sessions_that_recorded_nothing_take_no_bytes_of_the_recording() {

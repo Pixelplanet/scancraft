@@ -1001,7 +1001,7 @@ pub fn next_pass_row(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
         ui,
         match app.next_start {
             PassStart::Moved => "The object was flipped or moved: the new pass is aligned afterwards on the Align tab.",
-            PassStart::SamePosition => "The object was not touched: the new pass places itself in the project as it starts (e.g. another mode for a detail).",
+            PassStart::SamePosition => "Only if the object was not touched: the pass first finds its place on the scanned passes. Moved it? Choose Object moved.",
         },
     );
     ui.add_space(t.space_6);
@@ -1067,7 +1067,7 @@ pub fn pass_strip(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
         let r = kit::wide_button(ui, "Continue This Pass", Button::Normal, continue_why.is_none() && !busy);
         let r = match &continue_why {
             Some(why) => r.on_disabled_hover_text(why.as_str()),
-            None => r.on_hover_text("Capture more into this pass with its own settings, carrying on from its last kept frame"),
+            None => r.on_hover_text(crate::ui_panels::CONTINUE_HELP),
         };
         if r.clicked() {
             app.continue_last();

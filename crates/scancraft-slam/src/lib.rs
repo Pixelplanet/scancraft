@@ -63,6 +63,9 @@ pub struct TrackingStatus {
     pub laser_faint: bool,
     /// Progress of the light-plane calibration from markers, 0..=1 (set by the pipeline).
     pub laser_progress: Option<f32>,
+    /// The tracker is still finding its place in a model it holds or was seeded with
+    /// ([`Tracker::is_locating`]): nothing is fused until it has.
+    pub locating: bool,
 }
 
 /// A pose for the next frame from another source (marker or colour tracking).
@@ -261,6 +264,16 @@ pub enum SeedState {
     Abandoned,
 }
 
+/// One locating frame's result ([`Tracker::locate_step`]): `(fit, visibility conflict)`.
+enum Located {
+    /// Confirmed from an independent start: the lock.
+    Lock(point_to_plane::AlignResult, f32),
+    /// Acceptable, now waiting for the next frame to confirm it.
+    Candidate(point_to_plane::AlignResult, f32),
+    /// Nothing acceptable (the fit with the most inliers, for the status).
+    Nothing(Option<(point_to_plane::AlignResult, f32)>),
+}
+
 struct Seed {
     points: Vec<(Vec3, Vec3)>,
     views: Vec<SeedView>,
@@ -300,8 +313,13 @@ pub struct TrackerConfig {
     pub imu_to_sensor: Option<Quat>,
     /// Quaternion convention of the IMU: `true` if it maps body to world (the usual one).
     pub imu_body_to_world: bool,
-    /// A seeded tracker gives up locating itself in the seed after this many frames (about three
-    /// seconds at 15 fps) and continues in a frame of its own.
+    /// A seeded tracker gives up locating itself in the seed after this many frames and continues
+    /// in a frame of its own ([`SeedState::Abandoned`]). Never by default: a seeded pass (Same
+    /// Position) means the object has not moved, so a pass that cannot find its place keeps
+    /// locating and fuses nothing; the user stops it and starts an "Object moved" pass instead.
+    /// It used to be 45 frames, after which the pass silently became a pass of its own drawn over
+    /// the others (2026-12-10: Same Position with Cross Lines + Marker, whose sparse frames can
+    /// never be located in a surface seed).
     pub seed_max_frames: usize,
     pub noise: NoiseConfig,
 }
@@ -365,7 +383,7 @@ impl Default for TrackerConfig {
             relocalize_max_rotation_error_rad: 0.17,
             imu_to_sensor: None,
             imu_body_to_world: true,
-            seed_max_frames: 45,
+            seed_max_frames: usize::MAX,
             noise: NoiseConfig::default(),
         }
     }
@@ -460,6 +478,18 @@ pub struct Tracker {
     /// Median depth (mm) of `fusion_points`, for the point spacing of a model that fuses only a
     /// cut of the frame (the registered depth image also holds the desk and the wall).
     fusion_depth_mm: Option<f32>,
+    /// Set by [`begin_locating`](Self::begin_locating): the tracker holds a model but does not
+    /// know where the scanner is (a continued pass). Cleared on the first confirmed lock.
+    locating: bool,
+    /// While locating (or locating in a seed): a pose that passed the strict gates on the last
+    /// frame and waits for the next frame to confirm it. Nothing is fused before.
+    locate_candidate: Option<Transform>,
+    /// The independent starting pose (a keyframe or seed view, a prior hint) the candidate was
+    /// first reached from: tried again on the next frame, so a still scanner can confirm it
+    /// without the candidate confirming itself.
+    locate_origin: Option<Transform>,
+    /// Frames tried while locating, to try a different handful of keyframes on each.
+    locate_attempts: usize,
 }
 
 impl Default for Tracker {
@@ -494,6 +524,10 @@ impl Tracker {
             pose_led: false,
             fusion_points: None,
             fusion_depth_mm: None,
+            locating: false,
+            locate_candidate: None,
+            locate_origin: None,
+            locate_attempts: 0,
         }
     }
 
@@ -540,8 +574,80 @@ impl Tracker {
         true
     }
 
+    /// Gives up a seed that never located (a Same Position capture stopped while locating): the
+    /// tracker is as if never seeded but [`SeedState::Abandoned`], so a later capture into it
+    /// starts in a frame of its own, as the same pass does after a reopen. Nothing happens once
+    /// a frame is stored.
+    pub fn drop_seed(&mut self) {
+        if !matches!(self.seed_state, SeedState::Pending { .. }) || !self.keyframes.is_empty() {
+            return;
+        }
+        self.seed = None;
+        self.seed_state = SeedState::Abandoned;
+        self.registration_model.clear();
+        self.locate_candidate = None;
+        self.locate_origin = None;
+        self.current_pose = Transform::default();
+        self.state = TrackingState::Idle;
+    }
+
     pub fn seed_state(&self) -> SeedState {
         self.seed_state
+    }
+
+    /// Makes the tracker find the scanner in the model it holds before it tracks or fuses
+    /// anything again: for a pass that is continued (Continue Pass, also of a reopened project).
+    /// The scanner has been put down and picked up since the last frame, so the last pose is no
+    /// guess to trust: until a frame is located with the strict re-location gates and the next
+    /// frame confirms it, frames are `Lost` and nothing is stored or fused
+    /// ([`TrackingStatus::locating`]). A fixed pose hint is taken as the lock: the caller passes
+    /// only hints in this tracker's frame (`scancraft-pipeline` withholds the others while the
+    /// tracker locates). Pose-led (laser-line) frames are located only by such a hint.
+    ///
+    /// Continue Pass means the object has not moved, only the scanner. Before, a continued pass
+    /// went on from the last pose: a marker pass fused its first frames where the previous
+    /// session had ended, ten minutes and a moved scanner later (2026-12-10).
+    ///
+    /// Returns false (and does nothing) without a model to locate against.
+    pub fn begin_locating(&mut self) -> bool {
+        if self.registration_model.is_empty() {
+            return false;
+        }
+        // Surface the previous session merged in the background is in `fused_points` already
+        // (the pass took it from there when it stopped): it is not this session's.
+        self.fused.flush();
+        let _ = self.fused.take_new();
+        self.locating = true;
+        self.locate_candidate = None;
+        self.locate_origin = None;
+        self.locate_attempts = 0;
+        self.unconfirmed = None;
+        self.velocity = Transform::default();
+        self.lost_frames = 0;
+        self.state = TrackingState::Lost;
+        true
+    }
+
+    /// True while the tracker is finding its place in its model ([`begin_locating`](Self::begin_locating))
+    /// or in a seed ([`seed_model`](Self::seed_model), [`SeedState::Pending`]).
+    pub fn is_locating(&self) -> bool {
+        self.locating || matches!(self.seed_state, SeedState::Pending { .. })
+    }
+
+    /// The registration model (world frame, with normals): what a pose estimator with a model of
+    /// its own (the dot tracker of Cross Lines + Color) is seeded with to locate in this frame.
+    pub fn model_points(&self) -> Vec<(Vec3, Vec3)> {
+        self.registration_model.surfels().iter().map(|s| (s.position, s.normal)).collect()
+    }
+
+    /// Stored views of the model (kept keyframes and the seed's views), for the same purpose.
+    pub fn model_views(&self) -> Vec<SeedView> {
+        let mut views: Vec<SeedView> =
+            self.keyframes.iter().filter(|k| !k.discarded && k.keyframe).map(|k| SeedView { pose: k.pose, imu: k.imu, centroid: k.centroid }).collect();
+        if let Some(seed) = &self.seed {
+            views.extend(seed.views.iter().copied());
+        }
+        views
     }
 
     /// Stored frames in capture order (discarded ones included, flagged).
@@ -768,8 +874,7 @@ impl Tracker {
     /// trusted for them) but whose motion the tracker should still see, so the pose chain does
     /// not break. Without a model, or while a seed is still being located, it does nothing.
     pub fn register_track_only(&mut self, frame: &PointCloud, depth: Option<&DepthMap>, hint: Option<PoseHint>) -> TrackingStatus {
-        let waiting_for_seed = matches!(self.seed_state, SeedState::Pending { .. });
-        if self.registration_model.is_empty() || waiting_for_seed {
+        if self.registration_model.is_empty() || self.is_locating() {
             return self.status(0, 0.0, 0.0, None, false);
         }
         self.track_only = true;
@@ -867,6 +972,12 @@ impl Tracker {
         let source: Vec<(Vec3, Vec3)> = sample.surfels().iter().map(|s| (s.position, s.normal)).collect();
         drop(_s);
 
+        // A fixed pose while locating is the lock: the caller hands over only fixed poses in this
+        // tracker's frame (a seeded or stored marker map, a dot tracker located in the model).
+        if matches!(self.hint, Some(PoseHint { kind: HintKind::Fixed, .. })) && self.is_locating() {
+            self.end_locating();
+        }
+
         if source.len() < MIN_ALIGN_SURFELS {
             // Too sparse to align, but a fixed pose (dot pattern, markers) needs no alignment:
             // laser-line frames are this sparse by design. Before, such a frame was dropped
@@ -877,25 +988,21 @@ impl Tracker {
             // some surface, not that 10 voxels of it are filled.
             let long_trace = self.pose_led && trace_length(&oriented) >= laser_fusion_overrides().0;
             if fixed && (source.len() >= MIN_FIXED_SURFELS || long_trace) {
-                // A pending seed cannot locate a frame this sparse: count it as a failed attempt,
-                // so the pass gets a frame of its own after `seed_max_frames` (as dense frames
-                // that do not fit the seed do) instead of staying Locating for good.
-                if let SeedState::Pending { attempts } = self.seed_state {
-                    if self.keyframes.iter().all(|k| k.discarded) && !self.seed_attempt_failed(attempts) {
-                        return self.status(0, f32::INFINITY, 0.0, None, false);
-                    }
-                }
                 if self.registration_model.is_empty() {
                     return self.start_world(&oriented, &source, depth);
                 }
                 return self.apply_fixed_pose(&oriented, &source, depth, true);
             }
             // Fewer points still: the pose is known, so follow it, but keep nothing.
-            if fixed && !self.registration_model.is_empty() && !matches!(self.seed_state, SeedState::Pending { .. }) {
+            if fixed && !self.registration_model.is_empty() {
                 return self.apply_fixed_pose(&oriented, &source, depth, false);
             }
             if self.pose_led && !fixed {
                 return self.skip_frame_as_lost();
+            }
+            if self.is_locating() {
+                // Too sparse to locate: still locating.
+                return self.lost_while_locating(0, f32::INFINITY, 0.0);
             }
             if fixed && self.registration_model.is_empty() {
                 // Placed, but nothing to start the model with: waiting for points, not for a pose
@@ -925,6 +1032,10 @@ impl Tracker {
         // last pose. If none aligns, re-locate against stored keyframes.
         if matches!(self.hint, Some(PoseHint { kind: HintKind::Fixed, .. })) {
             return self.apply_fixed_pose(&oriented, &source, depth, true);
+        }
+
+        if self.locating {
+            return self.locate_frame(&oriented, &source, depth, &target);
         }
 
         let mut guesses = Vec::with_capacity(4);
@@ -1075,45 +1186,200 @@ impl Tracker {
         if !self.keyframes.iter().all(|k| k.discarded) {
             return None;
         }
+        // A laser trace is no surface to locate on: only a fixed pose places a pose-led frame.
+        if self.pose_led {
+            return Some(self.lost_while_locating(0, f32::INFINITY, 0.0));
+        }
         let target = PlaneTarget::new(
             self.registration_model.surfels().iter().map(|s| s.position).collect(),
             self.registration_model.surfels().iter().map(|s| s.normal).collect(),
         );
-        let mut guesses: Vec<Transform> = self.hint.map(|h| h.pose).into_iter().collect();
-        guesses.extend(self.seed_guesses(source, attempts));
-        // Try every guess and keep the best acceptable fit: an early guess can settle in a
-        // nearby wrong minimum (sliding along flat faces) that still passes the thresholds.
+        // The pose waiting for confirmation and the start it was reached from first; then the
+        // hint and the seed's views.
+        let mut guesses: Vec<(Transform, bool)> = self.locate_candidate.map(|p| (p, false)).into_iter().collect();
+        guesses.extend(self.hint.map(|h| (h.pose, true)));
+        guesses.extend(self.locate_origin.map(|p| (p, true)));
+        guesses.extend(self.seed_guesses(source, attempts).into_iter().map(|p| (p, true)));
+        match self.locate_step(source, &target, depth, guesses) {
+            Located::Lock(r, c) => {
+                self.current_pose = r.pose;
+                self.velocity = Transform::default();
+                self.imu_at_pose = self.latest_imu.map(|s| s.orientation.normalize());
+                self.lost_frames = 0;
+                self.state = TrackingState::Tracking;
+                self.seed_state = SeedState::Registered;
+                let id = self.store_keyframe(oriented, source, r.rmse_mm, c, depth.map(|(d, _)| d));
+                return Some(self.status(r.inliers, r.rmse_mm, c, Some(id), false));
+            }
+            Located::Candidate(r, c) => {
+                self.current_pose = r.pose;
+                self.state = TrackingState::Lost;
+                self.seed_state = SeedState::Pending { attempts: attempts + 1 };
+                return Some(self.status(r.inliers, r.rmse_mm, c, None, true));
+            }
+            Located::Nothing(best) => {
+                if self.seed_attempt_failed(attempts) {
+                    return None;
+                }
+                let (inliers, rmse, conflict) = best.map_or((0, f32::INFINITY, 0.0), |(r, c)| (r.inliers, r.rmse_mm, c));
+                Some(self.status(inliers, rmse, conflict, None, false))
+            }
+        }
+    }
+
+    /// Ends locating (a fixed pose in this tracker's frame arrived): a pending seed is registered.
+    fn end_locating(&mut self) {
+        self.locating = false;
+        self.locate_candidate = None;
+        self.locate_origin = None;
+        if matches!(self.seed_state, SeedState::Pending { .. }) && self.keyframes.iter().all(|k| k.discarded) {
+            self.seed_state = SeedState::Registered;
+        }
+    }
+
+    /// A frame that did not lock while locating: `Lost`, nothing fused, no velocity.
+    fn lost_while_locating(&mut self, inliers: usize, rmse_mm: f32, conflict: f32) -> TrackingStatus {
+        self.lost_frames += 1;
+        self.state = TrackingState::Lost;
+        self.velocity = Transform::default();
+        self.status(inliers, rmse_mm, conflict, None, false)
+    }
+
+    /// Whether a located pose agrees with the one the frame before was located at (within one
+    /// frame's motion at the speed that still counts as tracked).
+    fn confirms(&self, pose: &Transform, candidate: &Transform) -> bool {
+        let step = compose(pose, &candidate.inverse());
+        step.translation.length() <= self.config.slow_translation_mm && step.rotation.angle_between(Quat::IDENTITY) <= self.config.slow_rotation_rad
+    }
+
+    /// One dense frame while locating in the tracker's own model ([`begin_locating`](Self::begin_locating)):
+    /// aligned from the pose waiting for confirmation, a prior hint, the last pose and a handful
+    /// of stored keyframes (another handful on each frame), accepted only with the re-location
+    /// gates (inlier ratio, visibility conflict), the best acceptable fit kept. The first such
+    /// pose waits for the next frame to confirm it from an independent start
+    /// ([`locate_step`](Self::locate_step)); nothing is stored or fused before.
+    fn locate_frame(
+        &mut self,
+        oriented: &[(Vec3, Vec3)],
+        source: &[(Vec3, Vec3)],
+        depth: Option<(&DepthMap, PinholeIntrinsics)>,
+        target: &PlaneTarget,
+    ) -> TrackingStatus {
+        if self.pose_led {
+            return self.lost_while_locating(0, f32::INFINITY, 0.0);
+        }
+        // The pose waiting for confirmation and the last pose (stale after a pause: never
+        // evidence on their own), the start the candidate was reached from, a prior hint and a
+        // handful of stored keyframes (another handful on each frame).
+        let mut guesses: Vec<(Transform, bool)> = self.locate_candidate.map(|p| (p, false)).into_iter().collect();
+        if let Some(PoseHint { pose, kind: HintKind::Prior }) = self.hint {
+            guesses.push((pose, true));
+        }
+        guesses.extend(self.locate_origin.map(|p| (p, true)));
+        guesses.push((self.current_pose, false));
+        guesses.extend(self.keyframe_guesses(source, self.locate_attempts).into_iter().map(|p| (p, true)));
+        self.locate_attempts += 1;
+        let (r, c) = match self.locate_step(source, target, depth, guesses) {
+            Located::Lock(r, c) => (r, c),
+            Located::Candidate(r, c) => {
+                self.current_pose = r.pose;
+                self.imu_at_pose = self.latest_imu.map(|s| s.orientation.normalize());
+                self.velocity = Transform::default();
+                self.state = TrackingState::Lost;
+                return self.status(r.inliers, r.rmse_mm, c, None, true);
+            }
+            Located::Nothing(best) => {
+                let (inliers, rmse, conflict) = best.map_or((0, f32::INFINITY, 0.0), |(r, c)| (r.inliers, r.rmse_mm, c));
+                return self.lost_while_locating(inliers, rmse, conflict);
+            }
+        };
+        // Locked: from here on the pass goes on as usual.
+        self.locating = false;
+        self.current_pose = r.pose;
+        self.imu_at_pose = self.latest_imu.map(|s| s.orientation.normalize());
+        self.velocity = Transform::default();
+        self.lost_frames = 0;
+        self.state = TrackingState::Tracking;
+        let is_keyframe = !self.track_only && self.is_new_keyframe();
+        let stored = (!self.track_only && is_keyframe).then(|| self.store_frame(oriented, source, r.rmse_mm, c, depth.map(|(d, _)| d), true));
+        self.status(r.inliers, r.rmse_mm, c, stored, false)
+    }
+
+    /// One locating frame's fits from `guesses` (`(start, independent)`), accepted only with the
+    /// re-location gates (inlier ratio, RMSE, visibility conflict).
+    ///
+    /// A lock needs a fit from an *independent* start (a keyframe or seed view, a prior hint, the
+    /// start the candidate was first reached from) that lands next to the candidate of the frame
+    /// before. A fit started from the candidate itself or from the stale last pose stays in the
+    /// minimum it started in when the scanner is held still, so it would confirm a slide along a
+    /// flat face or a turn about a revolved part's axis by itself (2026-12-10 review). Without a
+    /// lock the best acceptable fit becomes the candidate. Updates `locate_candidate` /
+    /// `locate_origin`.
+    fn locate_step(&mut self, source: &[(Vec3, Vec3)], target: &PlaneTarget, depth: Option<(&DepthMap, PinholeIntrinsics)>, guesses: Vec<(Transform, bool)>) -> Located {
+        let candidate = self.locate_candidate;
+        let better = |r: &point_to_plane::AlignResult, a: &point_to_plane::AlignResult| r.inliers > a.inliers || (r.inliers == a.inliers && r.rmse_mm < a.rmse_mm);
         let mut best: Option<(point_to_plane::AlignResult, f32)> = None;
-        let mut accepted: Option<(point_to_plane::AlignResult, f32)> = None;
-        for guess in guesses {
-            let r = align(source, &target, guess, &self.config.gates_mm, self.config.iterations_per_gate);
+        let mut accepted: Option<(point_to_plane::AlignResult, f32, Transform, bool)> = None;
+        let mut confirming: Option<(point_to_plane::AlignResult, f32)> = None;
+        for (guess, independent) in guesses {
+            let r = align(source, target, guess, &self.config.gates_mm, self.config.iterations_per_gate);
             let c = depth.map_or(0.0, |(d, k)| self.visibility_conflict(&r.pose, d, k));
-            if r.inlier_ratio >= self.config.relocalize_min_inlier_ratio
-                && r.rmse_mm <= self.config.max_rmse_mm
-                && c <= self.config.relocalize_max_visibility_conflict
-                && accepted.as_ref().is_none_or(|(a, _)| r.inliers > a.inliers || (r.inliers == a.inliers && r.rmse_mm < a.rmse_mm))
-            {
-                accepted = Some((r, c));
+            if r.inlier_ratio >= self.config.relocalize_min_inlier_ratio && r.rmse_mm <= self.config.max_rmse_mm && c <= self.config.relocalize_max_visibility_conflict {
+                if independent && candidate.is_some_and(|p| self.confirms(&r.pose, &p)) && confirming.as_ref().is_none_or(|(a, _)| better(&r, a)) {
+                    confirming = Some((r, c));
+                }
+                if accepted.as_ref().is_none_or(|(a, ..)| better(&r, a)) {
+                    accepted = Some((r, c, guess, independent));
+                }
             }
             if best.as_ref().is_none_or(|(b, _)| r.inliers > b.inliers) {
                 best = Some((r, c));
             }
         }
-        if let Some((r, c)) = accepted {
-            self.current_pose = r.pose;
-            self.velocity = Transform::default();
-            self.imu_at_pose = self.latest_imu.map(|s| s.orientation.normalize());
-            self.lost_frames = 0;
-            self.state = TrackingState::Tracking;
-            self.seed_state = SeedState::Registered;
-            let id = self.store_keyframe(oriented, source, r.rmse_mm, c, depth.map(|(d, _)| d));
-            return Some(self.status(r.inliers, r.rmse_mm, c, Some(id), false));
+        if let Some((r, c)) = confirming {
+            self.locate_candidate = None;
+            self.locate_origin = None;
+            return Located::Lock(r, c);
         }
-        if self.seed_attempt_failed(attempts) {
-            return None;
+        if let Some((r, c, start, independent)) = accepted {
+            // The start to try again next frame: this fit's own if independent, else the one the
+            // candidate it follows was reached from.
+            let follows = candidate.is_some_and(|p| self.confirms(&r.pose, &p));
+            self.locate_origin = if independent { Some(start) } else if follows { self.locate_origin } else { None };
+            self.locate_candidate = Some(r.pose);
+            return Located::Candidate(r, c);
         }
-        let (inliers, rmse, conflict) = best.map_or((0, f32::INFINITY, 0.0), |(r, c)| (r.inliers, r.rmse_mm, c));
-        Some(self.status(inliers, rmse, conflict, None, false))
+        self.locate_candidate = None;
+        self.locate_origin = None;
+        Located::Nothing(best)
+    }
+
+    /// Starting poses from the stored keyframes for a frame located from nowhere: the first
+    /// keyframe and a spread of the others (15 mm apart), a different handful on each attempt,
+    /// each placed by matching the frame's centroid to the keyframe's.
+    fn keyframe_guesses(&self, source: &[(Vec3, Vec3)], attempt: usize) -> Vec<Transform> {
+        let kept: Vec<&Keyframe> = self.keyframes.iter().filter(|k| !k.discarded && k.keyframe).collect();
+        if kept.is_empty() || source.is_empty() {
+            return Vec::new();
+        }
+        let centroid = source.iter().map(|(p, _)| *p).sum::<Vec3>() / source.len() as f32;
+        let mut spread: Vec<&Keyframe> = Vec::new();
+        for kf in kept {
+            if spread.iter().any(|c| (c.pose.translation - kf.pose.translation).length() < 15.0) {
+                continue;
+            }
+            spread.push(kf);
+        }
+        let per_frame = self.config.relocalize_candidates.max(1).min(spread.len());
+        let start = (attempt * per_frame) % spread.len();
+        (0..per_frame)
+            .map(|i| {
+                let kf = spread[(start + i) % spread.len()];
+                let rotation = kf.pose.rotation;
+                let translation = kf.pose.transform_point3(kf.centroid) - rotation * centroid;
+                Transform { rotation, translation, scale: Vec3::ONE }
+            })
+            .collect()
     }
 
     /// Counts a frame that could not be located in the seed. After `seed_max_frames` of them the
@@ -1390,6 +1656,7 @@ impl Tracker {
             laser_calibrating: false,
             laser_faint: false,
             laser_progress: None,
+            locating: self.is_locating(),
         }
     }
 
@@ -2141,24 +2408,149 @@ mod tests {
     }
 
     #[test]
-    fn a_seeded_laser_pass_falls_back_to_its_own_frame() {
-        // Sparse laser frames cannot be located in a seed; they used to keep the pass Locating
-        // (Idle) for good. They now count as failed attempts like dense frames that do not fit.
+    fn a_seeded_laser_pass_is_located_only_by_a_fixed_pose_and_never_gives_up() {
+        // Sparse laser frames cannot be located in a surface seed. They used to count as failed
+        // attempts until the seed was dropped and the pass started a frame of its own, drawn over
+        // the placed passes (2026-12-10, Same Position with Cross Lines + Marker). Now they keep
+        // the pass locating, fusing nothing, until a fixed pose in the seed's frame (a marker map
+        // seeded with the placed passes' markers) places them.
         let scene = scene();
         let (points, views) = earlier_pass(&scene, &Transform::default());
-        let config = TrackerConfig { seed_max_frames: 3, ..TrackerConfig::default() };
-        let mut tracker = Tracker::with_config(config);
+        let mut tracker = Tracker::new();
         assert!(tracker.seed_model(&points, &views));
         let cloud = sparse_cross(Vec3::ZERO);
-        let pose = Transform { translation: Vec3::new(3.0, 0.0, 0.0), ..Transform::default() };
-        for _ in 0..2 {
-            assert_eq!(tracker.register_with(&cloud, None, fixed(pose)).state, TrackingState::Lost);
-            assert!(tracker.fused_points().is_empty());
+        for _ in 0..100 {
+            let status = tracker.register_pose_led(&cloud, None, None, true);
+            assert_eq!(status.state, TrackingState::Lost);
+            assert!(status.locating);
         }
-        let status = tracker.register_with(&cloud, None, fixed(pose));
-        assert_eq!(tracker.seed_state(), SeedState::Abandoned);
-        assert_eq!(status.state, TrackingState::Tracking, "the frame starts a frame of its own");
+        assert!(matches!(tracker.seed_state(), SeedState::Pending { .. }));
+        assert!(tracker.fused_points().is_empty() && tracker.keyframes().is_empty());
+        let pose = Transform { translation: Vec3::new(3.0, 0.0, 0.0), ..Transform::default() };
+        let status = tracker.register_pose_led(&cloud, None, fixed(pose), true);
+        assert_eq!(tracker.seed_state(), SeedState::Registered);
+        assert_eq!((status.state, status.locating), (TrackingState::Tracking, false));
+        assert_eq!(status.current_pose, pose, "the fixed pose is in the seed's frame");
         assert_eq!(tracker.keyframes().len(), 1);
+    }
+
+    /// A tracker that scanned frames 0..30 of the scene, as a pass that is then continued.
+    fn scanned_pass(scene: &[(Vec3, Vec3)]) -> Tracker {
+        let mut tracker = Tracker::new();
+        for k in 0..30 {
+            tracker.register_frame(&observe(scene, &pose_at(k), k as u32 + 1));
+        }
+        tracker.flush();
+        tracker
+    }
+
+    #[test]
+    fn a_continued_pass_locates_the_moved_scanner_before_it_fuses_anything() {
+        let scene = scene();
+        let mut tracker = scanned_pass(&scene);
+        let kept = tracker.keyframes().len();
+        let fused = tracker.fused_points().len();
+        assert!(tracker.begin_locating());
+        assert!(tracker.take_new_points().is_empty(), "the previous session's surface is not handed out again");
+        // Put down after frame 29, picked up near frame 4's pose: 38 mm and 17 deg off the last pose.
+        let turn = Transform { rotation: Quat::from_rotation_y(0.2), ..Transform::default() };
+        let truth = |k: usize| compose(&pose_at(4 + k), &turn);
+        let mut locked_at = None;
+        for k in 0..6 {
+            let status = tracker.register_frame(&observe(&scene, &truth(k), 300 + k as u32));
+            if locked_at.is_none() && !status.locating {
+                locked_at = Some(k);
+                assert_ne!(status.state, TrackingState::Lost);
+            }
+            if locked_at.is_none() {
+                assert_eq!(status.state, TrackingState::Lost, "frame {k}");
+                assert_eq!(tracker.keyframes().len(), kept, "frame {k}: nothing stored before the lock");
+                tracker.flush();
+                assert!(tracker.take_new_points().is_empty(), "frame {k}: nothing fused before the lock");
+            } else {
+                let err = (status.current_pose.translation - truth(k).translation).length();
+                assert!(err < 0.8, "frame {k}: {err:.3} mm off the truth after the lock");
+            }
+        }
+        assert_eq!(locked_at, Some(1), "located on the first frame, confirmed by the second");
+        assert!(tracker.fused_points().len() >= fused);
+    }
+
+    #[test]
+    fn a_locating_candidate_never_confirms_itself() {
+        // 2026-12-10 review: the frame after a candidate started its fit from the candidate (and
+        // the stale last pose), so with the scanner held still a wrong minimum that passes the
+        // gates (a slide, a turn about a revolved part's axis) "confirmed" itself. Here the only
+        // starts are the candidate and the last pose (no keyframe may be tried): nothing locks,
+        // however well they fit. With the keyframes back, an independent start confirms it.
+        let scene = scene();
+        let mut tracker = scanned_pass(&scene);
+        let kept = tracker.keyframes().len();
+        assert!(tracker.begin_locating());
+        let flags: Vec<bool> = tracker.keyframes.iter().map(|k| k.keyframe).collect();
+        for k in tracker.keyframes.iter_mut() {
+            k.keyframe = false;
+        }
+        // The scanner still where the last session ended: the stale pose fits perfectly.
+        let pose = pose_at(29);
+        for k in 0..6 {
+            let status = tracker.register_frame(&observe(&scene, &pose, 400 + k));
+            assert_eq!((status.state, status.locating, status.keyframe), (TrackingState::Lost, true, None), "frame {k}");
+        }
+        assert_eq!(tracker.keyframes().len(), kept, "nothing stored without an independent confirmation");
+        for (k, f) in tracker.keyframes.iter_mut().zip(flags) {
+            k.keyframe = f;
+        }
+        let mut locked_at = None;
+        for k in 0..4 {
+            let status = tracker.register_frame(&observe(&scene, &pose, 500 + k));
+            if !status.locating {
+                locked_at.get_or_insert(k);
+                assert!((status.current_pose.translation - pose.translation).length() < 0.8);
+            }
+        }
+        assert!(locked_at.is_some_and(|k| k <= 1), "confirmed from a keyframe start: {locked_at:?}");
+    }
+
+    #[test]
+    fn a_continued_pass_that_finds_no_place_keeps_locating_and_fuses_nothing() {
+        let scene = scene();
+        let mut tracker = scanned_pass(&scene);
+        let kept = tracker.keyframes().len();
+        let fused = tracker.fused_points().len();
+        let last = tracker.current_pose;
+        assert!(tracker.begin_locating());
+        let mut wall = PointCloud::new();
+        for i in 0..80 {
+            for j in 0..80 {
+                wall.push(Point3D::new([i as f32 - 40.0, 380.0 + (i * j % 7) as f32, j as f32 - 40.0]).with_normal([0.0, -1.0, 0.0]));
+            }
+        }
+        for k in 0..60 {
+            let status = tracker.register_frame(&wall);
+            assert_eq!((status.state, status.locating, status.keyframe), (TrackingState::Lost, true, None), "frame {k}");
+        }
+        assert_eq!(tracker.keyframes().len(), kept);
+        assert_eq!(tracker.fused_points().len(), fused);
+        assert!((tracker.current_pose.translation - last.translation).length() < 1e-3, "the pose stays where the pass ended");
+        // A fixed pose in the pass frame (a seeded marker map) is the lock.
+        let pose = pose_at(10);
+        let status = tracker.register_with(&observe(&scene, &pose, 9), None, fixed(pose));
+        assert_eq!((status.state, status.locating), (TrackingState::Tracking, false));
+    }
+
+    #[test]
+    fn a_dropped_seed_leaves_nothing_to_locate_against() {
+        let scene = scene();
+        let (points, views) = earlier_pass(&scene, &Transform::default());
+        let mut tracker = Tracker::new();
+        assert!(tracker.seed_model(&points, &views));
+        tracker.drop_seed();
+        assert_eq!(tracker.seed_state(), SeedState::Abandoned);
+        assert!(!tracker.is_locating() && !tracker.begin_locating(), "no model left to locate in");
+        let status = tracker.register_frame(&observe(&scene, &pose_at(3), 1));
+        assert_eq!(status.state, TrackingState::Tracking, "a frame of its own");
+        assert!(status.current_pose.translation.length() < 1e-6);
     }
 
     #[test]

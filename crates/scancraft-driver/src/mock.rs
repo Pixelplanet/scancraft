@@ -897,6 +897,14 @@ impl MockDevice {
         self
     }
 
+    /// Tests: [`with_continuing_orbit`](Self::with_continuing_orbit) with the frame counter held
+    /// by the test, which can move it between captures (the scanner put down and picked up
+    /// somewhere else on its orbit).
+    pub fn with_orbit_counter(mut self, counter: Arc<std::sync::atomic::AtomicU64>) -> Self {
+        self.orbit_frames = Some(counter);
+        self
+    }
+
     /// Tests: `probe` is set while a scan stream is open: `start_scan` sets it and `stop_scan` /
     /// `disconnect` clear it. A stream that ends by itself (frame limit) does not clear it —
     /// the probe reports what the device was told, not whether frames still arrive. It is how a

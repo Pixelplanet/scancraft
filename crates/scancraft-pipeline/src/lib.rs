@@ -291,6 +291,23 @@ pub trait PoseEstimator: Send {
     fn marker_tracker(&self) -> Option<&scancraft_markers::MarkerTracker> {
         None
     }
+    /// The tracker must first find its place in a model it holds or was seeded with
+    /// (`Tracker::is_locating`; [`PassPipeline::start_locating`]). Returns whether this
+    /// estimator's poses are in the tracker's frame from now on, so a fixed one may serve as the
+    /// lock. The default (colour features) keeps no model across frames before the tracker
+    /// accepts one, so it says yes. An estimator that says no sees no frame until the tracker
+    /// has located itself, then [`restart`](Self::restart) is called.
+    fn locate_in(&mut self, _tracker: &Tracker) -> bool {
+        true
+    }
+    /// The tracker located itself without this estimator: drop whatever was built in a frame of
+    /// its own and start over in the tracker's frame.
+    fn restart(&mut self) {}
+    /// While the tracker locates and [`locate_in`](Self::locate_in) said yes: only this
+    /// estimator's fixed pose may place the scanner (markers), frames without one wait.
+    fn leads_locating(&self) -> bool {
+        false
+    }
     /// A stateless preparer for the image work of this estimator (marker detection), run on a
     /// worker thread ([`FramePreparer`]). `None` (the default) keeps the estimator sequential.
     /// `split_sides`: see [`DepthSource::preparer`].
@@ -345,6 +362,24 @@ impl PoseEstimator for scancraft_markers::MarkerTracker {
 
     fn marker_tracker(&self) -> Option<&scancraft_markers::MarkerTracker> {
         Some(self)
+    }
+
+    /// A fixed map (Global Marker step 2) or a map seeded with the set-up's markers
+    /// (`PipelineOptions::marker_seed`) is in the tracker's frame. A fresh growing map would be
+    /// anchored at the tracker's last pose, which is stale while it locates.
+    fn locate_in(&mut self, _tracker: &Tracker) -> bool {
+        self.mode() == scancraft_markers::MapMode::Fixed || self.is_seeded()
+    }
+
+    fn restart(&mut self) {
+        self.restart_map();
+    }
+
+    /// Marker passes find their place by the markers: a surface fit of the partial view a moved
+    /// scanner has of the model locked 0.9 deg off on the simulator, where the markers located
+    /// the next frame within the map's own accuracy.
+    fn leads_locating(&self) -> bool {
+        self.mode() == scancraft_markers::MapMode::Fixed || self.is_seeded()
     }
 
     fn preparer(&self, split_sides: bool) -> Option<Box<dyn PosePreparer>> {
@@ -550,9 +585,40 @@ pub struct PassPipeline {
     /// Colour recording (colour passes and Color tracking): RGB keyframes + vertex colours.
     pub color: Option<scancraft_color::ColorRecorder>,
     exported_rgb_keyframes: usize,
+    /// The tracker is locating ([`start_locating`](Self::start_locating)) and the pose estimator's
+    /// poses are not in its frame: the estimator sees no frame until the tracker has located
+    /// itself by its own geometry, then it starts over ([`PoseEstimator::restart`]).
+    withhold_pose: bool,
+    /// The tracker is locating and the pose estimator places it ([`PoseEstimator::leads_locating`]):
+    /// frames without a fixed pose wait (nothing is aligned by geometry until it comes).
+    pose_leads: bool,
 }
 
 impl PassPipeline {
+    /// Call once before the first frame when `tracker` must first find its place in a model it
+    /// holds or was seeded with (`Tracker::is_locating`: Continue Pass, a Same Position pass).
+    /// The pose estimator is told ([`PoseEstimator::locate_in`]); one whose poses cannot be in the
+    /// tracker's frame yet sees no frame until the tracker has located itself. Nothing to do for a
+    /// tracker that is not locating.
+    pub fn start_locating(&mut self, tracker: &Tracker) {
+        if !tracker.is_locating() {
+            return;
+        }
+        if let Some(p) = self.pose.as_mut() {
+            self.withhold_pose = !p.locate_in(tracker);
+            self.pose_leads = !self.withhold_pose && p.leads_locating();
+            if self.withhold_pose {
+                log::info!("pipeline: the {} pose estimator waits until the tracker has located itself", p.name());
+            }
+        }
+    }
+
+    /// True while the pose estimator waits for the tracker to locate itself
+    /// ([`start_locating`](Self::start_locating)).
+    pub fn pose_withheld(&self) -> bool {
+        self.withhold_pose
+    }
+
     /// Runs one frame through depth source, pose estimator and tracker. Returns the tracking
     /// status, or `None` if the frame had no usable geometry.
     pub fn process(&mut self, frame: &SensorFrame, tracker: &mut Tracker) -> Option<TrackingStatus> {
@@ -637,7 +703,9 @@ impl PassPipeline {
             tracker.update_imu(imu);
         }
         let prepared_pose = prepared.as_ref().and_then(|pf| pf.pose.as_ref());
-        if self.pose.as_ref().is_some_and(|p| p.repeats_previous_prepared(frame, prepared_pose)) {
+        // Withheld while the tracker locates without the estimator (see `start_locating`).
+        let withheld = self.withhold_pose && tracker.is_locating();
+        if !withheld && self.pose.as_ref().is_some_and(|p| p.repeats_previous_prepared(frame, prepared_pose)) {
             return None;
         }
         let pose_led = self.depth.pose_led();
@@ -657,13 +725,13 @@ impl PassPipeline {
             None => return None,
         };
         let _s = scancraft_core::prof::span("pl.pose");
-        let hint = self.pose.as_mut().and_then(|p| {
+        let hint = self.pose.as_mut().filter(|_| !withheld).and_then(|p| {
             let pose_prepared = prepared.as_mut().and_then(|pf| pf.pose.take());
             p.estimate_prepared(frame, &geometry, &tracker.current_pose, pose_prepared)
         });
         drop(_s);
         let _s = scancraft_core::prof::span("pl.observe_markers");
-        if let Some(p) = self.pose.as_ref() {
+        if let Some(p) = self.pose.as_ref().filter(|_| !withheld) {
             let markers = p.marker_hints();
             if !markers.is_empty() {
                 self.depth.observe_markers(&markers);
@@ -674,10 +742,16 @@ impl PassPipeline {
         // Tracking against a stored marker map (Global Marker, step 2): the pass's world is the
         // map's frame, so the model starts only on a pose the map fixes. A prior (a far pose not
         // confirmed yet) or a frame without markers would start a world of its own.
-        let waits_for_map = self.tracks_marker_map() && !tracker.has_model() && !hint.is_some_and(|h| h.kind == HintKind::Fixed);
+        let fixed = hint.is_some_and(|h| h.kind == HintKind::Fixed);
+        let waits_for_map = self.tracks_marker_map() && !tracker.has_model() && !fixed;
+        // Locating by markers (Continue Pass, Same Position with the set-up's markers): only a
+        // fixed marker pose places the scanner, never a surface fit of a partial view.
+        let waits_for_map = waits_for_map || (self.pose_leads && tracker.is_locating() && !fixed);
         let status = if waits_for_map {
             tracker.skip_frame_as_lost()
-        } else if hint.is_none() && self.pose.as_ref().is_some_and(|p| p.pose_required()) {
+        } else if hint.is_none() && self.pose.as_ref().is_some_and(|p| if withheld { pose_led } else { p.pose_required() }) {
+            // (A withheld estimator of a dense pass leaves the frame to the tracker's own locating;
+            // a pose-led frame has no pose then.)
             tracker.skip_frame_as_lost()
         } else if pose_led {
             tracker.register_pose_led(&geometry.cloud, geometry.depth.as_ref(), hint, fuse)
@@ -694,7 +768,13 @@ impl PassPipeline {
         status.laser_calibrating = self.depth.calibrating();
         status.laser_faint = self.depth.too_faint();
         status.laser_progress = self.depth.calibration_progress();
-        if let Some(p) = self.pose.as_mut() {
+        if withheld && !tracker.is_locating() {
+            // Located by the tracker's own geometry: the estimator starts over in its frame.
+            self.withhold_pose = false;
+            if let Some(p) = self.pose.as_mut() {
+                p.restart();
+            }
+        } else if let Some(p) = self.pose.as_mut().filter(|_| !withheld) {
             p.observe(frame, &status);
         }
         if let Some(c) = self.color.as_mut().filter(|_| fuse && matches!(status.state, TrackingState::Tracking | TrackingState::Slow)) {
@@ -795,6 +875,12 @@ pub struct PipelineOptions {
     pub laser_pairing: Option<scancraft_laser::PairingMode>,
     /// Global Marker tracking: which step of the workflow this pass is.
     pub global_markers: GlobalMarkerStep,
+    /// Marker tracking and Global Marker without a stored map (`GlobalMarkerStep::Build`): the
+    /// markers the set-up was captured with so far, in the tracker's frame (the pass's own map for
+    /// Continue Pass, the placed passes' markers in the project frame for a Same Position pass).
+    /// The marker tracker locates the scanner against them before it gives a fixed pose
+    /// (`scancraft_markers::MarkerTracker::seed_map`).
+    pub marker_seed: Option<scancraft_markers::MarkerMap>,
 }
 
 /// The step of the Global Marker workflow a pass with Global Marker tracking runs
@@ -881,16 +967,25 @@ pub fn pipeline_with(config: &ScanConfig, min_mm: f32, max_mm: f32, options: &Pi
         }
         TrackingMode::Feature => None,
         // Marker tracking; Global Marker runs the step `options.global_markers` names.
-        TrackingMode::Marker => Some(Box::new(scancraft_markers::MarkerTracker::new(marker_config(config.light)))),
+        TrackingMode::Marker => Some(Box::new(seeded(scancraft_markers::MarkerTracker::new(marker_config(config.light)), &options.marker_seed))),
         TrackingMode::GlobalMarker => Some(Box::new(match &options.global_markers {
-            GlobalMarkerStep::Build | GlobalMarkerStep::CaptureMap => scancraft_markers::GlobalMarkerSession::phase1(marker_config(config.light)),
+            GlobalMarkerStep::Build => seeded(scancraft_markers::GlobalMarkerSession::phase1(marker_config(config.light)), &options.marker_seed),
+            GlobalMarkerStep::CaptureMap => scancraft_markers::GlobalMarkerSession::phase1(marker_config(config.light)),
             GlobalMarkerStep::Track(map) => scancraft_markers::GlobalMarkerSession::phase2_with(marker_config(config.light), map.clone()),
         })),
         TrackingMode::Color => Some(Box::new(color::ColorPoseEstimator::new(min_mm, max_mm))),
     };
     // Color tracking implies colour recording (docs/architecture/scan-sessions.md section 4).
     let color = (config.color_texture || config.tracking == TrackingMode::Color).then(scancraft_color::ColorRecorder::default);
-    Ok(PassPipeline { depth, pose, color, exported_rgb_keyframes: 0 })
+    Ok(PassPipeline { depth, pose, color, exported_rgb_keyframes: 0, withhold_pose: false, pose_leads: false })
+}
+
+/// `tracker` with its map seeded (`PipelineOptions::marker_seed`), if there is a seed.
+fn seeded(mut tracker: scancraft_markers::MarkerTracker, seed: &Option<scancraft_markers::MarkerMap>) -> scancraft_markers::MarkerTracker {
+    if let Some(map) = seed.as_ref().filter(|m| !m.is_empty()) {
+        tracker.seed_map(map.clone());
+    }
+    tracker
 }
 
 /// Marker tracker settings for a light source: Single Line lights the markers dimly (see
@@ -1013,6 +1108,64 @@ mod tests {
             assert_eq!(p.depth.name(), "turntable");
             assert!(p.depth.sensor_static());
         }
+    }
+
+    /// A pose estimator whose poses are in a frame of its own (a fresh marker map): counts the
+    /// frames it sees and the restarts.
+    struct OwnFrame {
+        seen: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        restarts: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl PoseEstimator for OwnFrame {
+        fn name(&self) -> &'static str {
+            "own frame"
+        }
+        fn estimate(&mut self, _frame: &SensorFrame, _geometry: &FrameGeometry, _last_pose: &Transform) -> Option<PoseHint> {
+            self.seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // Fixed, and far from anything: taken as is, it would move the pass.
+            Some(PoseHint { pose: Transform::from_translation(glam::Vec3::new(500.0, 0.0, 0.0)), kind: HintKind::Fixed })
+        }
+        fn locate_in(&mut self, _tracker: &Tracker) -> bool {
+            false
+        }
+        fn restart(&mut self) {
+            self.restarts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn an_estimator_in_a_frame_of_its_own_waits_until_the_tracker_has_located_itself() {
+        let k = PinholeIntrinsics { fx: 80.0, fy: 80.0, cx: 32.0, cy: 24.0 };
+        let mut data = vec![30000u16; 64 * 48];
+        for v in 10..30 {
+            for u in 20..44 {
+                data[v * 64 + u] = 27000 - (u as u16) * 40; // a slanted box in front of a wall
+            }
+        }
+        let mut frame = SensorFrame::new(1, 0);
+        frame.depth = Some(DepthMap::new(64, 48, 0.01, data).with_intrinsics(k));
+        let mut tracker = Tracker::new();
+        let mut first = pipeline_for(&ScanConfig::default(), 150.0, 400.0).unwrap();
+        first.process(&frame, &mut tracker).unwrap();
+        // Continued: the tracker must find its place before the estimator may help.
+        assert!(tracker.begin_locating());
+        let seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let restarts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut pipeline = pipeline_for(&ScanConfig::default(), 150.0, 400.0).unwrap();
+        pipeline.pose = Some(Box::new(OwnFrame { seen: seen.clone(), restarts: restarts.clone() }));
+        pipeline.start_locating(&tracker);
+        assert!(pipeline.pose_withheld());
+        let a = pipeline.process(&frame, &mut tracker).unwrap();
+        assert!(a.locating && a.state == scancraft_slam::TrackingState::Lost, "first frame: a candidate only");
+        let b = pipeline.process(&frame, &mut tracker).unwrap();
+        assert!(!b.locating, "second frame confirms the lock");
+        assert!(b.current_pose.translation.length() < 1.0, "located by geometry, not at the estimator's pose: {:?}", b.current_pose);
+        assert_eq!(seen.load(std::sync::atomic::Ordering::Relaxed), 0, "the estimator saw no frame while the tracker located");
+        assert_eq!(restarts.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert!(!pipeline.pose_withheld());
+        pipeline.process(&frame, &mut tracker).unwrap();
+        assert_eq!(seen.load(std::sync::atomic::Ordering::Relaxed), 1, "and every frame after it");
     }
 
     #[test]
