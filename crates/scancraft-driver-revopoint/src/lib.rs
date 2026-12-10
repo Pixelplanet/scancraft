@@ -7,6 +7,7 @@ pub mod driver;
 pub mod framing;
 pub mod imu;
 pub mod media;
+pub mod mode_texts;
 pub mod modes;
 pub mod offline;
 pub mod protocol;

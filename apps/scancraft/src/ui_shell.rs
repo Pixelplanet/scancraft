@@ -667,6 +667,14 @@ pub(crate) fn ribbon_groups(app: &ScanCraftApp) -> Vec<RibbonGroup<'static>> {
                 label: "Capture",
                 buttons: vec![
                     rb(
+                        "setup",
+                        "list",
+                        "Scan Setup",
+                        if !idle { Some("Stop the capture first") } else { None },
+                        app.setup_open,
+                        "Choose how the next pass is captured: tracking, scan mode, what you scan, detail and motion",
+                    ),
+                    rb(
                         "start",
                         "play",
                         "Start",
@@ -933,7 +941,8 @@ pub fn ribbon(app: &mut ScanCraftApp, ui: &mut egui::Ui, rect: Rect) {
         "ip" => app.open_tool(Tool::ConnectIp),
         "disconnect" => app.disconnect(),
         "mock" => app.connect_mock(),
-        "start" => app.start_scan(),
+        "setup" => app.open_setup(),
+        "start" => app.start_scan_from_ui(),
         "pause" => app.toggle_pause(),
         "stop" => app.stop_scan(),
         "preview" => {

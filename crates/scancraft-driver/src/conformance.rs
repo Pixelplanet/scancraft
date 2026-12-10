@@ -454,6 +454,44 @@ async fn check_capabilities(device: &mut dyn ScannerDevice, _options: &Conforman
         bad.push("Feature tracking is available but supports_feature_tracking is false".into());
     }
 
+    // Texts for the Scan Setup dialog are optional. When a driver gives some: they name listed
+    // options only, the "use for" line is never empty, and the recommended start can be started.
+    let texts = &caps.modes.info;
+    for (light, t) in &texts.lights {
+        if !caps.modes.light_sources.iter().any(|(x, _)| x == light) {
+            bad.push(format!("mode text for unlisted light source {}", light.label()));
+        } else if t.use_for.trim().is_empty() {
+            bad.push(format!("the text of light source {} has no use_for line", light.label()));
+        }
+    }
+    for (tracking, t) in &texts.tracking {
+        if !caps.modes.tracking_modes.iter().any(|(x, _)| x == tracking) {
+            bad.push(format!("mode text for unlisted tracking mode {}", tracking.label()));
+        } else if t.use_for.trim().is_empty() {
+            bad.push(format!("the text of tracking mode {} has no use_for line", tracking.label()));
+        }
+    }
+    for (object, t) in &texts.objects {
+        if !caps.modes.object_types.iter().any(|(x, _)| x == object) {
+            bad.push(format!("mode text for unlisted object preset {}", object.label()));
+        } else if t.use_for.trim().is_empty() {
+            bad.push(format!("the text of object preset {} has no use_for line", object.label()));
+        }
+    }
+    // A text that states a status, a speed or a distance names the document it comes from.
+    let texts_all = texts.lights.iter().map(|(l, t)| (l.label().to_string(), t)).chain(texts.tracking.iter().map(|(x, t)| (x.label().to_string(), t))).chain(texts.objects.iter().map(|(o, t)| (o.label().to_string(), t)));
+    for (name, t) in texts_all {
+        let claims = !t.status.trim().is_empty() || !t.speed.trim().is_empty() || t.distance_mm.is_some();
+        if claims && t.source.trim().is_empty() {
+            bad.push(format!("the text of {name} states a status, speed or distance but names no source"));
+        }
+    }
+    if let Some(r) = &texts.recommended {
+        if !caps.modes.can_scan(r.light, r.tracking, r.object) {
+            bad.push(format!("the recommended start ({} / {} / {}) cannot be started", r.light.label(), r.tracking.label(), r.object.label()));
+        }
+    }
+
     if bad.is_empty() {
         Step::Pass(format!(
             "{} light source(s), {} tracking mode(s), {} object preset(s); transports {:?}",
@@ -1393,6 +1431,13 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_mode_text_with_a_status_but_no_source_is_caught() {
+        let mut device = FlawedDevice::new(Flaw::StatusWithoutSource);
+        let step = check_capabilities(&mut device, &fast_options()).await;
+        assert!(matches!(&step, Step::Fail(m) if m.contains("names no source")), "{step:?}");
+    }
+
+    #[tokio::test]
     async fn a_preview_that_does_not_stop_is_caught() {
         let report = run_device(&mut FlawedDevice::new(Flaw::PreviewStopIgnored), &fast_options()).await;
         assert_eq!(outcome(&report, "preview_start_stop").outcome, CheckOutcome::Fail, "{report}");
@@ -1494,6 +1539,7 @@ mod tests {
         VirtualTransportName,
         ImuChannelWhileOff,
         AdvertiseVcsel,
+        StatusWithoutSource,
         PreviewStopIgnored,
         DepthDoubleScale,
         DepthNoIntrinsics,
@@ -1531,6 +1577,10 @@ mod tests {
                 Flaw::NoTransports => capabilities.supported_transports.clear(),
                 Flaw::VirtualTransportName => capabilities.supported_transports = vec!["Recording".to_string()],
                 Flaw::ImuChannelWhileOff => capabilities.has_imu = false,
+                Flaw::StatusWithoutSource => capabilities.modes.info.lights.push((
+                    LightSource::FullFieldHd,
+                    crate::mode_info::ModeText { use_for: "x".into(), status: "Works".into(), ..Default::default() },
+                )),
                 Flaw::AdvertiseVcsel => capabilities
                     .modes
                     .light_sources

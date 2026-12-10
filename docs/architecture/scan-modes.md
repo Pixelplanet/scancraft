@@ -21,6 +21,22 @@ model `0E1`) defines the valid pairs, and `pop4_modes()` in
 One pass uses one combination (see `scan-sessions.md`); a project can hold passes made with
 different combinations and align them afterwards.
 
+### Where the modes are chosen (2026-12-10)
+
+The **Scan Setup** dialog (`apps/scancraft/src/ui_setup.rs`) lays the choices out as rows of
+tiles: 1 Tracking, 2 Scan mode (the light source), 3 What you scan (the object preset: Everyday
+object, Dark / black, Shiny / metal), then Detail and Motion, then Extras. A tile greyed out gives
+its reason and the one fix ("Switch to Marker tracking"); picking a fitting tile moves the other
+two choices to a combination the scanner can scan, and a notice says what moved
+(`scan_modes::reconcile_after_change`: keep the changed field, then as many others as possible,
+then tracking, scan mode, object in that order). The texts on the tiles come from the driver
+(`ModeInfo`, `scancraft-driver/src/mode_info.rs`; the POP 4's in `mode_texts.rs`), not from the app.
+**Shiny / metal is selectable** for Cross Lines and Single Line with Marker or Global Marker (and
+Cross Lines with Color), because `pop4_modes()` marks `Reflective` available and the combination
+table restricts it; Full-field HD, VCSEL and Hybrid refuse it with a reason. Laser-line tiles
+print no frame rate (it is being raised, `SCANCRAFT_LASER_FRAME_US`). Modes not scanned with a
+moving scanner yet carry a "Handheld untested" badge.
+
 ## 2. Light sources
 
 | Light source | Runs on its own? | Depth computed | Stream (fmt / type, media) | What it is for |

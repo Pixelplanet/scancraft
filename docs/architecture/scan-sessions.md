@@ -32,6 +32,31 @@ Status: adopted 2026-11-01 after review. This is the model the scan-mode work bu
 4. **Alignment happens between passes, never inside one.** Inside a pass, tracking (+ keyframe discard) is responsible for consistency.
 5. **Outputs never destroy inputs.** Merge, mesh, texture and splat are derived; passes, keyframes and alignments stay editable.
 
+### 2.1 Scan Setup, the pass strip and Continue (2026-12-10)
+
+The settings of a capture are chosen in the **Scan Setup** dialog (ribbon Capture > Scan Setup, or
+Scan Setup… / Change Setup… in the Scan card); the card only shows their summary.
+
+- **Fixed per pass** (rule 1): scan mode, tracking, object preset, colour, motion and detail
+  (point pitch). **Adjustable inside a pass** (rule 2): exposure, gain, depth window, laser power,
+  density.
+- **Continue This Pass** (strip, browser, pass card) always runs on the *pass's own* fixed fields
+  (`continued_config`), combined with the card's adjustable ones. It never mixes modes into a
+  pass. If the card shows other settings, the strip says so and offers **New Pass, Other Settings…**.
+  It is refused, with the reason, for an imported or cleaned pass, another scanner (serial; the
+  model for a reopened project, whose serial is blanked), a capture or job running, no scanner, or
+  a pass mode the connected scanner cannot start now (`continue_refusal`).
+- A pass captured before this rule can hold sessions of different settings: the pass card shows
+  **Mixed settings** (`mixed_segments` over the capture record) and its tooltip lists them.
+- **New Pass, Same Settings** starts a pass from the last pass's setup (user decision Q3);
+  **New Pass, Other Settings…** opens the dialog.
+- **First capture** of a session with no pass and no setup shown yet opens Scan Setup first (R15a),
+  also for `Space`; later starts go straight to capture. Without a scanner Start says "Connect a
+  scanner first".
+- **Global Marker**: a start without a chosen map builds one while capturing; the dialog footer and
+  the start message say so ("No map chosen: builds one while capturing"). A map capture adds no pass:
+  the strip shows the map (markers, refine RMS) with **Scan the Object** / **Capture Again**.
+
 ## 3. Alignment workflow (Align stage)
 
 - The first pass is the **reference** (identity in the project frame); the user can choose another.

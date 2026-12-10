@@ -1,15 +1,24 @@
-//! Scan mode, tracking mode and object type as the Scan settings offer them: which options a
-//! device shows, which it can use now, and why the others are disabled (`docs/protocol/modes.md`).
+//! Scan mode, tracking mode and object type as the Scan Setup offers them: which options a
+//! device shows, which it can use now, why the others cannot be picked, the one change that would
+//! fix that, and how a change of one choice moves the other two (`docs/protocol/modes.md`,
+//! `docs/design/scan-setup/requirements.md` R1-R3).
+//!
+//! The texts of the options come from the driver (`ModeSupport::info`); this module keeps only
+//! the generic wording for ScanCraft's own four trackers, used when a driver describes none.
 
-use scancraft_driver::{Availability, LightSource, ModeSupport, ObjectType, TrackingMode};
+use scancraft_driver::{Availability, LightSource, ModeSupport, ObjectType, ScanConfig, TrackingMode, TurntableMode};
 
 /// One option as the settings show it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct OptionState<T> {
     pub value: T,
-    pub label: &'static str,
+    /// The name on its tile: the driver's title for a preset, else the enum's label.
+    pub label: String,
     /// `Some(reason)` when it cannot be picked now.
     pub disabled: Option<String>,
+    /// The change that makes it pickable ("Switch tracking to Marker"), when there is one. Picking
+    /// the option does exactly that (`reconcile_after_change`).
+    pub fix: Option<String>,
 }
 
 impl<T> OptionState<T> {
@@ -61,6 +70,45 @@ pub struct Choice {
     pub object: ObjectType,
 }
 
+/// Which of the three the user changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Field {
+    Tracking,
+    Light,
+    Object,
+}
+
+impl Field {
+    /// The row's name in the dialog.
+    pub fn label(self) -> &'static str {
+        match self {
+            Field::Tracking => "Tracking",
+            Field::Light => "Scan mode",
+            Field::Object => "Object",
+        }
+    }
+}
+
+/// The name of a scan mode as a tile shows it.
+pub fn light_name(l: LightSource) -> String {
+    l.label().to_string()
+}
+
+/// The name of an object preset as a tile shows it: the driver's title ("Everyday object"), else
+/// the label.
+pub fn object_name(modes: Option<&ModeSupport>, o: ObjectType) -> String {
+    modes.map(|m| m.info.object_title(o)).unwrap_or_else(|| o.label().to_string())
+}
+
+/// What a choice calls the value of `field`.
+pub fn value_name(modes: Option<&ModeSupport>, c: Choice, field: Field) -> String {
+    match field {
+        Field::Tracking => c.tracking.label().to_string(),
+        Field::Light => light_name(c.light),
+        Field::Object => object_name(modes, c.object),
+    }
+}
+
 /// The states of every option of the device (`None` when no scanner is connected: every option
 /// is shown and none is judged).
 pub struct Options {
@@ -69,12 +117,15 @@ pub struct Options {
     pub objects: Vec<OptionState<ObjectType>>,
 }
 
+/// The states of the options for the choice `c`, in the order of the dialog's rows: tracking
+/// first (only its availability is judged: picking one moves the other two when they do not
+/// fit), then the scan modes that fit the tracking, then the presets that fit both.
 pub fn options(modes: Option<&ModeSupport>, c: Choice) -> Options {
     let Some(m) = modes else {
         return Options {
-            lights: LIGHTS.iter().map(|&value| OptionState { value, label: value.label(), disabled: None }).collect(),
-            tracking: TRACKING.iter().map(|&value| OptionState { value, label: value.label(), disabled: None }).collect(),
-            objects: OBJECTS.iter().map(|&value| OptionState { value, label: value.label(), disabled: None }).collect(),
+            lights: LIGHTS.iter().map(|&value| OptionState { value, label: value.label().to_string(), disabled: None, fix: None }).collect(),
+            tracking: TRACKING.iter().map(|&value| OptionState { value, label: value.label().to_string(), disabled: None, fix: None }).collect(),
+            objects: OBJECTS.iter().map(|&value| OptionState { value, label: value.label().to_string(), disabled: None, fix: None }).collect(),
         };
     };
     let state = |availability: Availability| -> Option<Option<String>> {
@@ -84,56 +135,94 @@ pub fn options(modes: Option<&ModeSupport>, c: Choice) -> Options {
             Availability::Available => Some(None),
         }
     };
+    // The one change that makes a tile pickable: what picking it would move.
+    let fix = |field: Field, c2: Choice| -> Option<String> {
+        let r = reconcile_after_change(m, c2, field);
+        // Only a change that keeps the picked value: when nothing scans with it (a laser mode held
+        // back on this link) there is no fix, only the reason.
+        let kept = match field {
+            Field::Light => r.choice.light == c2.light,
+            Field::Tracking => r.choice.tracking == c2.tracking,
+            Field::Object => r.choice.object == c2.object,
+        };
+        (kept && r.choice != c2 && m.can_scan(r.choice.light, r.choice.tracking, r.choice.object)).then(|| fix_label(Some(m), c, r.choice, field))
+    };
     let lights = LIGHTS
         .iter()
         .filter_map(|&value| {
-            let disabled = state(m.light(value))?.or_else(|| {
-                (!m.is_valid_combination(value, c.tracking, c.object)).then(|| {
-                    let tracks: Vec<&str> = TRACKING.iter().filter(|&&t| m.is_valid_combination(value, t, c.object)).map(|t| t.label()).collect();
-                    if !tracks.is_empty() {
-                        format!("{} needs {} tracking", value.label(), join_or(&tracks))
+            let availability = state(m.light(value))?;
+            let offered = availability.is_none();
+            let disabled = availability.or_else(|| {
+                let fits = OBJECTS.iter().any(|&o| m.can_scan(value, c.tracking, o));
+                (!fits).then(|| {
+                    let tracks: Vec<&str> = TRACKING.iter().filter(|&&t| OBJECTS.iter().any(|&o| m.is_valid_combination(value, t, o))).map(|t| t.label()).collect();
+                    if tracks.is_empty() {
+                        format!("{} is not offered here", value.label())
                     } else {
-                        let objects: Vec<&str> = OBJECTS.iter().filter(|&&o| m.is_valid_combination(value, c.tracking, o)).map(|o| o.label()).collect();
-                        format!("{} is not offered with {} objects{}", value.label(), c.object.label(), if objects.is_empty() { String::new() } else { format!("; use {}", join_or(&objects)) })
+                        format!("{} needs {} tracking", value.label(), join_or(&tracks))
                     }
                 })
             });
-            Some(OptionState { value, label: value.label(), disabled })
+            let fix = (offered && disabled.is_some()).then(|| fix(Field::Light, Choice { light: value, ..c })).flatten();
+            Some(OptionState { value, label: value.label().to_string(), disabled, fix })
         })
         .collect();
     let tracking = TRACKING
         .iter()
         .filter_map(|&value| {
             let disabled = state(m.tracking(value))?.or_else(|| {
-                (!m.is_valid_combination(c.light, value, c.object)).then(|| {
-                    let lights: Vec<&str> = LIGHTS.iter().filter(|&&l| m.is_valid_combination(l, value, c.object)).map(|l| l.label()).collect();
-                    if lights.is_empty() {
-                        format!("{} tracking is not offered for {} objects", value.label(), c.object.label())
-                    } else {
-                        format!("{} tracking needs {}", value.label(), join_or(&lights))
-                    }
-                })
+                let fits = LIGHTS.iter().any(|&l| OBJECTS.iter().any(|&o| m.is_valid_combination(l, value, o)));
+                (!fits).then(|| format!("{} tracking is not offered by this scanner", value.label()))
             });
-            Some(OptionState { value, label: value.label(), disabled })
+            Some(OptionState { value, label: value.label().to_string(), disabled, fix: None })
         })
         .collect();
     let objects = OBJECTS
         .iter()
         .filter_map(|&value| {
-            let disabled = state(m.object(value))?.or_else(|| {
+            let availability = state(m.object(value))?;
+            let offered = availability.is_none();
+            let disabled = availability.or_else(|| {
                 (!m.is_valid_combination(c.light, c.tracking, value)).then(|| {
-                    let lights: Vec<&str> = LIGHTS.iter().filter(|&&l| m.is_valid_combination(l, c.tracking, value)).map(|l| l.label()).collect();
-                    if lights.is_empty() {
-                        format!("Not offered with {} tracking", c.tracking.label())
+                    let offered: Vec<LightSource> = LIGHTS.iter().copied().filter(|&l| TRACKING.iter().any(|&t| m.is_valid_combination(l, t, value))).collect();
+                    let name = object_name(Some(m), value);
+                    if offered.is_empty() {
+                        format!("{name} is not offered by this scanner")
+                    } else if offered.contains(&c.light) {
+                        // The scan mode has it, the tracking does not.
+                        let tracks: Vec<&str> = TRACKING.iter().filter(|&&t| m.is_valid_combination(c.light, t, value)).map(|t| t.label()).collect();
+                        format!("Needs {} tracking with {}", join_or(&tracks), c.light.label())
                     } else {
-                        format!("Needs {}", join_or(&lights))
+                        let labels: Vec<&str> = offered.iter().map(|l| l.label()).collect();
+                        format!("Needs {}", join_or(&labels))
                     }
                 })
             });
-            Some(OptionState { value, label: value.label(), disabled })
+            let fix = (offered && disabled.is_some()).then(|| fix(Field::Object, Choice { object: value, ..c })).flatten();
+            Some(OptionState { value, label: object_name(Some(m), value), disabled, fix })
         })
         .collect();
     Options { lights, tracking, objects }
+}
+
+/// "Switch tracking to Marker" / "Switch scan mode to Cross Lines and tracking to Marker": what
+/// moving from `from` to `to` changes besides the field the user picked.
+fn fix_label(m: Option<&ModeSupport>, from: Choice, to: Choice, picked: Field) -> String {
+    let mut parts = Vec::new();
+    for field in [Field::Light, Field::Tracking, Field::Object] {
+        if field != picked && value_name(m, from, field) != value_name(m, to, field) {
+            let what = match field {
+                Field::Light => "scan mode",
+                Field::Tracking => "tracking",
+                Field::Object => "preset",
+            };
+            parts.push(format!("{what} to {}", value_name(m, to, field)));
+        }
+    }
+    if parts.is_empty() {
+        return "Switch".to_string();
+    }
+    format!("Switch {}", parts.join(" and "))
 }
 
 /// The first combination the device can scan with, preferring the current choice's parts.
@@ -159,41 +248,104 @@ pub fn reconcile(m: &ModeSupport, c: Choice) -> Choice {
     best.map(|(_, c)| c).unwrap_or(c)
 }
 
-/// One line on what a light source does (Revo Scan's help, `modes.md` section 2).
-pub fn light_help(l: LightSource) -> &'static str {
-    match l {
-        LightSource::FullFieldHd => "Fine structured-light pattern; depth is computed on the scanner. Markerless on objects with shape features.",
-        LightSource::VcselRapid => "Dense infrared dot pattern with a longer range; depth comes from stereo matching on the computer.",
-        LightSource::HybridHd => "Both projectors together for more detail; depth comes from stereo matching on the computer.",
-        LightSource::CrossLines => "Blue laser cross lines for shiny metal and dark objects; used with Marker or Color tracking.",
-        LightSource::SingleLine => "One blue laser line for deep holes and grooves; used with Marker tracking.",
-        LightSource::ParallelLines => "Invisible parallel infrared laser lines.",
-        LightSource::Turntable => "Full-field scanning driven by the automatic turntable.",
-    }
+/// What a change did to the other choices.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Reconciled {
+    pub choice: Choice,
+    /// One line when the change moved other fields ("Object changed to Everyday object: ...").
+    pub notice: Option<String>,
 }
 
-/// One line on what a tracking mode does (`modes.md` section 3).
-pub fn tracking_help(t: TrackingMode) -> &'static str {
+/// `c` has just had `changed` set by the user: the nearest combination the device can scan.
+/// Keep the field the user just changed; keep as many of the other two as possible; among ties
+/// keep the tracking, then the scan mode, and move the object first; then the list order of
+/// Revo Scan's table. Pitch, motion and the extras are not part of the choice and never move.
+pub fn reconcile_after_change(m: &ModeSupport, c: Choice, changed: Field) -> Reconciled {
+    if m.can_scan(c.light, c.tracking, c.object) {
+        return Reconciled { choice: c, notice: None };
+    }
+    let mut best: Option<((usize, bool, bool), Choice)> = None;
+    for &light in &LIGHTS {
+        for &tracking in &TRACKING {
+            for &object in &OBJECTS {
+                let candidate = Choice { light, tracking, object };
+                let keeps_changed = match changed {
+                    Field::Light => light == c.light,
+                    Field::Tracking => tracking == c.tracking,
+                    Field::Object => object == c.object,
+                };
+                if !keeps_changed || !m.can_scan(light, tracking, object) {
+                    continue;
+                }
+                let (kl, kt, ko) = (light == c.light, tracking == c.tracking, object == c.object);
+                let kept = match changed {
+                    Field::Light => kt as usize + ko as usize,
+                    Field::Tracking => kl as usize + ko as usize,
+                    Field::Object => kl as usize + kt as usize,
+                };
+                let key = (kept, kt, kl);
+                if best.is_none_or(|(k, _)| key > k) {
+                    best = Some((key, candidate));
+                }
+            }
+        }
+    }
+    let Some((_, to)) = best else {
+        // Nothing scans with the changed value (it is not startable on this scanner): the
+        // nearest scannable combination of all, so the choice never stays unscannable.
+        let to = reconcile(m, c);
+        return Reconciled { choice: to, notice: (to != c).then(|| format!("Setup changed to {}.", summary_of_choice(Some(m), to))) };
+    };
+    let mut moved = Vec::new();
+    let mut old = Vec::new();
+    for field in [Field::Light, Field::Tracking, Field::Object] {
+        if field != changed && value_name(Some(m), c, field) != value_name(Some(m), to, field) {
+            let what = if moved.is_empty() { format!("{} changed", field.label()) } else { field.label().to_lowercase() };
+            moved.push(format!("{what} to {}", value_name(Some(m), to, field)));
+            old.push(match field {
+                Field::Tracking => format!("{} tracking", value_name(Some(m), c, field)),
+                _ => value_name(Some(m), c, field),
+            });
+        }
+    }
+    let notice = (!moved.is_empty()).then(|| {
+        let picked = match changed {
+            Field::Tracking => format!("{} tracking", value_name(Some(m), c, changed)),
+            _ => value_name(Some(m), c, changed),
+        };
+        format!("{}: {picked} does not go with {}.", moved.join(" and "), old.join(" and "))
+    });
+    Reconciled { choice: to, notice }
+}
+
+fn summary_of_choice(m: Option<&ModeSupport>, c: Choice) -> String {
+    format!("{} · {} tracking · {}", light_name(c.light), c.tracking.label(), object_name(m, c.object))
+}
+
+/// The one-line summary of a setup (R6): "Cross Lines · Marker tracking · Dark / black · 0.3 mm ·
+/// handheld · colour". Also the text of a pass's tooltip (R19).
+pub fn summary(config: &ScanConfig, modes: Option<&ModeSupport>, colour: bool) -> String {
+    let motion = match config.turntable_mode {
+        TurntableMode::HandheldFreeform => "handheld",
+        TurntableMode::TurntableContinuous => "turntable (continuous)",
+        TurntableMode::TurntableStep => "turntable (step)",
+    };
+    let c = Choice { light: config.light, tracking: config.tracking, object: config.object };
+    let mut s = format!("{} · {:.1} mm · {motion}", summary_of_choice(modes, c), config.accuracy.point_pitch_mm());
+    if colour {
+        s.push_str(" · colour");
+    }
+    s
+}
+
+/// The generic wording for ScanCraft's own trackers, used where the driver gives no text of its
+/// own (`modes.md` section 3): what the tracker is, not what a scanner makes of it.
+pub fn tracking_generic(t: TrackingMode) -> &'static str {
     match t {
-        TrackingMode::Feature => "Aligns frames by their geometry. Not for flat objects or plain revolving bodies.",
-        TrackingMode::Marker => "Aligns frames by marker dots placed on or around the object: mechanical parts, planes, cylinders.",
-        TrackingMode::GlobalMarker => "For large objects, in two steps: scan the markers into a marker frame, then the object against it.",
-        TrackingMode::Color => "Aligns frames by image texture and colour from the RGB camera, for objects with distinct patterns.",
-    }
-}
-
-/// One line on what an object preset is for (`modes.md` section 5).
-pub fn object_help(o: ObjectType) -> &'static str {
-    match o {
-        ObjectType::General => "Everyday objects.",
-        ObjectType::Dark => "Dark or black surfaces: longer exposure, more gain and multi-frame fusion.",
-        ObjectType::Reflective => "Shiny or metallic surfaces; used with the blue laser lines.",
-        ObjectType::Face => "People's faces, with settings suited to skin.",
-        ObjectType::Outdoor => "Scanning in daylight; used with VCSEL Rapid or the laser lines and the outdoor filter.",
-        ObjectType::Head => "Heads and hair.",
-        ObjectType::Body => "Whole bodies.",
-        ObjectType::BodyLarge => "Whole bodies at 18 frames per second.",
-        ObjectType::Large => "Large objects.",
+        TrackingMode::Feature => "Joins frames by the shape of the surface.",
+        TrackingMode::Marker => "Joins frames by round marker stickers on or around the object.",
+        TrackingMode::GlobalMarker => "Tracks against a marker map, so passes share one frame.",
+        TrackingMode::Color => "Joins frames by surface colour and pattern.",
     }
 }
 
@@ -231,10 +383,11 @@ mod tests {
         assert!(find(&o.tracking, TrackingMode::Color).unwrap().enabled());
         assert!(find(&o.tracking, TrackingMode::Marker).unwrap().enabled());
         // Revo's order.
-        let labels: Vec<_> = o.lights.iter().map(|l| l.label).collect();
+        let labels: Vec<_> = o.lights.iter().map(|l| l.label.as_str()).collect();
         assert_eq!(labels, ["Full-field HD", "VCSEL Rapid", "Hybrid HD", "Cross Lines", "Single Line", "Auto Turntable"]);
-        let objects: Vec<_> = o.objects.iter().map(|l| l.label).collect();
-        assert_eq!(objects, ["Normal", "Dark / Black", "Shiny / Metallic", "Face", "Outdoor"]);
+        // The presets carry the driver's names.
+        let objects: Vec<_> = o.objects.iter().map(|l| l.label.as_str()).collect();
+        assert_eq!(objects, ["Everyday object", "Dark / black", "Shiny / metal", "Face", "Outdoor"]);
     }
 
     #[test]
@@ -262,6 +415,130 @@ mod tests {
         let c = reconcile(&m, bad);
         assert!(m.can_scan(c.light, c.tracking, c.object));
         assert_eq!(c.object, ObjectType::Dark, "keeps what it can");
+    }
+
+    fn ch(light: LightSource, tracking: TrackingMode, object: ObjectType) -> Choice {
+        Choice { light, tracking, object }
+    }
+
+    /// Step 0, R2: a tracking change keeps the scan mode and moves the object, and says so.
+    #[test]
+    fn a_tracking_change_moves_the_object_before_the_scan_mode_and_names_what_moved() {
+        let m = pop4_modes();
+        let before = ch(LightSource::FullFieldHd, TrackingMode::Feature, ObjectType::Dark);
+        let r = reconcile_after_change(&m, Choice { tracking: TrackingMode::Marker, ..before }, Field::Tracking);
+        assert_eq!(r.choice, ch(LightSource::FullFieldHd, TrackingMode::Marker, ObjectType::General));
+        let notice = r.notice.expect("a notice");
+        assert!(notice.contains("Object changed to Everyday object") && notice.contains("Dark / black"), "{notice}");
+        // Nothing moved: no notice.
+        let same = reconcile_after_change(&m, ch(LightSource::FullFieldHd, TrackingMode::Color, ObjectType::Dark), Field::Tracking);
+        assert_eq!(same.choice.object, ObjectType::Dark);
+        assert_eq!(same.notice, None);
+    }
+
+    #[test]
+    fn picking_shiny_moves_the_scan_mode_to_the_laser_lines_and_keeps_the_tracking() {
+        let m = pop4_modes();
+        // Marker tracking already: only the scan mode has to move.
+        let r = reconcile_after_change(&m, ch(LightSource::FullFieldHd, TrackingMode::Marker, ObjectType::Reflective), Field::Object);
+        assert_eq!(r.choice, ch(LightSource::CrossLines, TrackingMode::Marker, ObjectType::Reflective));
+        assert!(r.notice.unwrap().starts_with("Scan mode changed to Cross Lines"));
+        // Feature tracking: both move (laser lines do not run with it).
+        let r = reconcile_after_change(&m, ch(LightSource::FullFieldHd, TrackingMode::Feature, ObjectType::Reflective), Field::Object);
+        assert_eq!(r.choice, ch(LightSource::CrossLines, TrackingMode::Marker, ObjectType::Reflective));
+        // Colour tracking is kept when the laser lines run with it.
+        let r = reconcile_after_change(&m, ch(LightSource::FullFieldHd, TrackingMode::Color, ObjectType::Reflective), Field::Object);
+        assert_eq!(r.choice, ch(LightSource::CrossLines, TrackingMode::Color, ObjectType::Reflective));
+        assert!(m.can_scan(r.choice.light, r.choice.tracking, r.choice.object));
+    }
+
+    /// Step 0, F10 / R4: Shiny is selectable where the lasers are, greyed elsewhere with the rule.
+    #[test]
+    fn shiny_is_offered_with_the_laser_lines_only() {
+        let m = pop4_modes();
+        let with_laser = options(Some(&m), ch(LightSource::CrossLines, TrackingMode::Marker, ObjectType::General));
+        assert!(find(&with_laser.objects, ObjectType::Reflective).unwrap().enabled());
+        assert!(m.can_scan(LightSource::CrossLines, TrackingMode::Marker, ObjectType::Reflective));
+        let with_full = options(Some(&m), ch(LightSource::FullFieldHd, TrackingMode::Feature, ObjectType::General));
+        let shiny = find(&with_full.objects, ObjectType::Reflective).unwrap();
+        assert_eq!(shiny.disabled.as_deref(), Some("Needs Cross Lines or Single Line"));
+        assert_eq!(shiny.fix.as_deref(), Some("Switch scan mode to Cross Lines and tracking to Marker"));
+    }
+
+    /// R1 / R3: tracking tiles are judged by availability; scan modes by the tracking; presets by
+    /// both. Every greyed tile has a reason, and the fix it offers, applied, makes it pickable.
+    #[test]
+    fn every_greyed_tile_says_why_and_its_fix_makes_it_pickable() {
+        for m in [pop4_modes(), scancraft_driver_revopoint::modes::pop4_modes_usb_for(false)] {
+            for light in LIGHTS {
+                for tracking in TRACKING {
+                    for object in OBJECTS {
+                        let c = ch(light, tracking, object);
+                        if !m.can_scan(light, tracking, object) {
+                            continue;
+                        }
+                        let o = options(Some(&m), c);
+                        assert!(o.tracking.iter().all(|t| t.enabled()), "tracking is judged by availability only");
+                        for l in &o.lights {
+                            match &l.disabled {
+                                Some(why) => {
+                                    assert!(!why.is_empty(), "{c:?} {:?}", l.value);
+                                    if l.fix.is_some() {
+                                        let r = reconcile_after_change(&m, Choice { light: l.value, ..c }, Field::Light);
+                                        assert_eq!(r.choice.light, l.value);
+                                        assert!(m.can_scan(r.choice.light, r.choice.tracking, r.choice.object), "{c:?} fix for {:?}", l.value);
+                                        assert!(find(&options(Some(&m), r.choice).lights, l.value).unwrap().enabled());
+                                    }
+                                }
+                                None => assert!(OBJECTS.iter().any(|&o| m.can_scan(l.value, tracking, o)), "{c:?} {:?}", l.value),
+                            }
+                        }
+                        for ob in &o.objects {
+                            match &ob.disabled {
+                                Some(why) => {
+                                    assert!(!why.is_empty());
+                                    if ob.fix.is_some() {
+                                        let r = reconcile_after_change(&m, Choice { object: ob.value, ..c }, Field::Object);
+                                        assert!(find(&options(Some(&m), r.choice).objects, ob.value).unwrap().enabled(), "{c:?} fix for {:?}", ob.value);
+                                    }
+                                }
+                                None => assert!(m.can_scan(light, tracking, ob.value)),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // The laser lines without the HID route are NotImplemented with the driver's reason, no fix.
+        let m = scancraft_driver_revopoint::modes::pop4_modes_usb_for(false);
+        let o = options(Some(&m), ch(LightSource::FullFieldHd, TrackingMode::Feature, ObjectType::General));
+        let cross = find(&o.lights, LightSource::CrossLines).unwrap();
+        assert!(cross.disabled.as_ref().unwrap().contains("HID"), "{:?}", cross.disabled);
+        assert_eq!(cross.fix, None);
+    }
+
+    #[test]
+    fn no_scanner_judges_nothing() {
+        let o = options(None, ch(LightSource::FullFieldHd, TrackingMode::Feature, ObjectType::General));
+        assert!(o.lights.iter().all(|l| l.enabled()) && o.tracking.iter().all(|l| l.enabled()) && o.objects.iter().all(|l| l.enabled()));
+    }
+
+    #[test]
+    fn the_summary_reads_as_one_line() {
+        let m = pop4_modes();
+        let c = ScanConfig {
+            light: LightSource::CrossLines,
+            tracking: TrackingMode::Marker,
+            object: ObjectType::Reflective,
+            accuracy: scancraft_driver::AccuracyPreset::HighDetail,
+            ..ScanConfig::default()
+        };
+        assert_eq!(summary(&c, Some(&m), false), "Cross Lines · Marker tracking · Shiny / metal · 0.3 mm · handheld");
+        assert_eq!(summary(&c, Some(&m), true), "Cross Lines · Marker tracking · Shiny / metal · 0.3 mm · handheld · colour");
+        // Without a scanner's table the enum's own label.
+        assert!(summary(&c, None, false).contains("Shiny / Metallic"));
+        let t = ScanConfig { turntable_mode: TurntableMode::TurntableContinuous, ..ScanConfig::default() };
+        assert_eq!(summary(&t, Some(&m), false), "Full-field HD · Feature tracking · Everyday object · 0.5 mm · turntable (continuous)");
     }
 
     #[test]

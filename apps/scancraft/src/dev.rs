@@ -45,7 +45,15 @@
 //!   (the next map's name), `markermap:capture` (Capture Marker Map; `stop` ends it, refines and
 //!   saves), `markermap:use:<n|none>` (the map to track against: n-th in the list, from 1),
 //!   `markermap:import:<mkf file>` (Import Revo Markers), `markermap:delete` (asks to delete the
-//!   chosen map), `markermap:reload` (reads the library folder again).
+//!   chosen map), `markermap:reload` (reads the library folder again);
+//!   Scan Setup (`ui_setup.rs`): `scansetup` (opens the dialog), `closesetup`, `setupscroll:<px>`,
+//!   `setuptile:<tracking|light|object>:<name>` (as a click on the tile: the choice is reconciled
+//!   and the notice shown; a greyed tile is refused), `setupfix:<row>:<name>` (the same through the
+//!   fix a greyed tile offers), `setupdetail:<0.3|0.5|1.0>`, `setupmotion:<handheld|turntable|step>`,
+//!   `setupcolour:<on|off>`, `setupreset` (the notice's Reset), `setupstart` (the dialog's Start
+//!   Capture), `space` (the Space key: the first capture opens the setup), `strip:<continue|same|other>`
+//!   (the Scan card's pass strip buttons). `mode:<light>,<tracking>,<object>` still sets the three
+//!   choices as they are.
 
 use std::collections::VecDeque;
 use std::path::Path;
@@ -60,6 +68,7 @@ use scancraft_slam::{KeyframeData, VoxelMap};
 
 use crate::app::{Capture, ClosePrompt, ScanCraftApp};
 use crate::model::{Node, Stage, Tool};
+use crate::scan_modes::Choice;
 use crate::project::{self, AlignState, PassMeta, PassStart, StoredPass, StoredProject};
 
 fn demo_rgb_keyframes(object_pose: &Transform, views: &[Transform]) -> Vec<RgbKeyframe> {
@@ -552,6 +561,63 @@ impl Script {
                 app.set_mode_choice(choice);
                 eprintln!("auto: mode {:?} {:?} {:?}", choice.light, choice.tracking, choice.object);
             }
+            // The Scan Setup dialog (`ui_setup.rs`): `scansetup` opens it, `closesetup` closes it,
+            // `setuptile:<tracking|light|object>:<name>` picks a tile as a click does (a greyed
+            // tile does nothing), `setupfix:<tracking|light|object>:<name>` takes the fix a greyed
+            // tile offers, `setupdetail:<0.3|0.5|1.0>`, `setupmotion:<handheld|turntable|step>`,
+            // `setupcolour:<on|off>`, `setupreset` (the notice's Reset), `setupstart` (the
+            // dialog's Start Capture), `space` (what Space does), and the pass strip:
+            // `strip:<continue|same|other>`.
+            "scansetup" => {
+                app.stage = Stage::Scan;
+                app.open_setup();
+            }
+            "closesetup" => app.close_setup(),
+            "setupscroll" => app.setup_scroll = arg.parse().ok(),
+            "setuptile" | "setupfix" => {
+                let (field, name) = arg.split_once(':').unwrap_or((arg, ""));
+                if let Err(e) = setup_tile(app, cmd == "setupfix", field, name) {
+                    eprintln!("auto: {cmd}: {e}");
+                }
+            }
+            "setupdetail" => {
+                use scancraft_driver::AccuracyPreset::*;
+                match arg {
+                    "0.3" => app.scan_config.accuracy = HighDetail,
+                    "0.5" => app.scan_config.accuracy = Standard,
+                    "1.0" | "1" => app.scan_config.accuracy = FastPreview,
+                    other => eprintln!("auto: setupdetail {other}?"),
+                }
+            }
+            "setupmotion" => {
+                use scancraft_driver::TurntableMode::*;
+                match arg {
+                    "handheld" => app.scan_config.turntable_mode = HandheldFreeform,
+                    "turntable" | "continuous" => app.scan_config.turntable_mode = TurntableContinuous,
+                    "step" => app.scan_config.turntable_mode = TurntableStep,
+                    other => eprintln!("auto: setupmotion {other}?"),
+                }
+            }
+            "setupcolour" | "setupcolor" => app.set_record_colour(arg == "on"),
+            "setupreset" => {
+                app.apply_preset();
+                app.setup_notice = None;
+            }
+            "setupstart" => {
+                app.close_setup();
+                app.stage = Stage::Scan;
+                app.start_scan();
+            }
+            "space" => {
+                app.stage = Stage::Scan;
+                app.start_scan_from_ui();
+            }
+            "strip" => match arg {
+                "continue" => app.continue_last(),
+                "same" => app.new_pass_same_settings(),
+                "other" => app.new_pass_other_settings(),
+                other => eprintln!("auto: strip {other}?"),
+            },
             // Real scanners (hardware checks): search, connect to the first one found (a USB
             // scanner is listed before Wi-Fi), preview on / off, disconnect.
             "discover" => app.discover(),
@@ -719,15 +785,47 @@ impl Script {
     }
 }
 
+/// `setuptile` / `setupfix`: pick the option of the Scan Setup named `name` (an enum name, any
+/// case) in row `field`, as a click on its tile does. A greyed tile is refused unless `fix`
+/// (the "→ Switch ..." link of the tile), which needs the tile to offer one.
+fn setup_tile(app: &mut ScanCraftApp, fix: bool, field: &str, name: &str) -> Result<(), String> {
+    use crate::scan_modes::{self, Field};
+    fn find<T: Copy + std::fmt::Debug>(list: &[crate::scan_modes::OptionState<T>], name: &str) -> Option<crate::scan_modes::OptionState<T>> {
+        list.iter().find(|o| format!("{:?}", o.value).eq_ignore_ascii_case(name.trim())).cloned()
+    }
+    let c = app.mode_choice();
+    let opts = scan_modes::options(app.modes(), c);
+    let (f, next, ok) = match field {
+        "tracking" => {
+            let o = find(&opts.tracking, name).ok_or("no such tracking mode here")?;
+            (Field::Tracking, Choice { tracking: o.value, ..c }, o.enabled() || (fix && o.fix.is_some()))
+        }
+        "light" | "scan" => {
+            let o = find(&opts.lights, name).ok_or("no such scan mode here")?;
+            (Field::Light, Choice { light: o.value, ..c }, o.enabled() || (fix && o.fix.is_some()))
+        }
+        "object" => {
+            let o = find(&opts.objects, name).ok_or("no such object preset here")?;
+            (Field::Object, Choice { object: o.value, ..c }, o.enabled() || (fix && o.fix.is_some()))
+        }
+        other => return Err(format!("unknown row {other}")),
+    };
+    if !ok {
+        return Err(format!("{name} is greyed out{}", if fix { " and offers no fix" } else { "" }));
+    }
+    app.choose_mode(f, next);
+    Ok(())
+}
+
 /// Whether the next script step must wait: input pending, a job, a proposal, a capture (only
-/// `wait` / `shot` / `stop` / `drag` / live mask actions run then), or discovery / connect /
+/// `wait` / `shot` / `stop` / `drag` / live mask actions and opening / closing the Scan Setup run then), or discovery / connect /
 /// preview start.
 fn step_gate_holds(app: &mut ScanCraftApp, input_pending: bool, capturing: bool, next: &str) -> bool {
     input_pending
         || app.busy.is_some()
         || app.proposal_pending()
         || app.device_op_pending()
-        || (capturing && !matches!(next, "wait" | "shot" | "stop" | "drag" | "liveai" | "liveclick" | "liveexclude" | "livebox" | "livereset"))
+        || (capturing && !matches!(next, "wait" | "shot" | "stop" | "drag" | "liveai" | "liveclick" | "liveexclude" | "livebox" | "livereset" | "scansetup" | "closesetup" | "setupscroll" | "hover"))
 }
 
 #[cfg(test)]

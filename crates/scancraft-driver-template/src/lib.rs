@@ -156,6 +156,16 @@ impl TemplateDevice {
                 ],
                 object_types: vec![(ObjectType::General, Availability::Available)],
                 combinations: Vec::new(),
+                // Optional texts for the Scan Setup dialog: what each option is for. Leave a
+                // mode out and the dialog shows its name only. Every number or claim needs a
+                // source (`ModeText::source`); see docs/guides/adding-a-scanner.md.
+                info: scancraft_driver::ModeInfo {
+                    lights: vec![(
+                        LightSource::FullFieldHd,
+                        scancraft_driver::ModeText { use_for: "Replace with what this mode is for.".to_string(), ..Default::default() },
+                    )],
+                    ..Default::default()
+                },
             },
         };
         Self {

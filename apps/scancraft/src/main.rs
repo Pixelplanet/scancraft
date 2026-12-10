@@ -49,6 +49,7 @@ mod ui_history;
 mod ui_marker_maps;
 mod ui_orient;
 mod ui_panels;
+mod ui_setup;
 mod ui_shell;
 mod ui_viewport;
 mod worker;
@@ -414,11 +415,18 @@ impl ScanCraft {
         if redo {
             app.redo();
         }
+        // The Scan Setup dialog is a modal: Space never starts a capture behind it.
+        if space && app.setup_open {
+            return;
+        }
+        if space && app.connection.is_none() {
+            app.say(app::Tone::Warning, "Connect a scanner first");
+        }
         if space && app.connection.is_some() {
             match app.capture {
                 Capture::Idle => {
                     app.stage = Stage::Scan;
-                    app.start_scan();
+                    app.start_scan_from_ui();
                 }
                 Capture::Running | Capture::Paused | Capture::Starting => app.stop_scan(),
                 Capture::Stopping => {}
@@ -523,6 +531,7 @@ impl eframe::App for ScanCraft {
         ui_marker_maps::delete_prompt(&mut self.app, &ctx);
         ui_shell::close_prompt(&mut self.app, &ctx);
         ui_panels::save_project_modal(&mut self.app, &ctx);
+        ui_setup::scan_setup_modal(&mut self.app, &ctx);
         // Save All on quit has saved everything: close, once a capture (if any) has ended through
         // its normal stop.
         if std::mem::take(&mut self.app.close_window) {

@@ -213,6 +213,18 @@ Each entry carries an `Availability`:
 `combinations` lists valid `(light, tracking, object)` triples; leave it empty when every
 combination of the listed available modes is valid.
 
+**Texts for the Scan Setup dialog (optional).** `ModeSupport::info` is a `ModeInfo`: per light
+source, tracking mode and object preset a `ModeText` (a title the dialog shows, what it is for,
+what it needs, when to avoid it, speed and detail levels 0-5, the working distance in mm, a
+one-line status, the source document, and an optional badge such as "Handheld untested"), plus an
+optional `RecommendedSetup` the dialog offers as a start. Leave it `ModeInfo::default()` and the
+dialog builds from `ModeSupport` alone, with the library's generic names; a driver that fills it
+gets the tiles' texts and tooltips. Rules: name only options the table offers (the conformance kit
+checks it, and that a recommended start is startable), keep vendor wire words out of user texts, give
+no speed or accuracy number you did not measure (the POP 4 laser modes print none), and derive
+"needs" from `combinations` rather than writing it twice. The POP 4's texts are
+`crates/scancraft-driver-revopoint/src/mode_texts.rs` (`describe`).
+
 **Honesty rule:** never declare `Available` for something that does not work, never fake data, and
 return `DriverError::InvalidParameter` for a `set_parameter` the device cannot honour. The
 conformance kit checks all three, and the app shows a broken promise to the user.
