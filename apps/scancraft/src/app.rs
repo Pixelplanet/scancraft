@@ -123,6 +123,9 @@ pub struct Settings {
     pub mc_cell_mm: f32,
     pub mesh_smoothness: f32,
     pub mesh_auto_smooth: usize,
+    /// The user moved Triangle size or Then smooth: they no longer follow the scans
+    /// ([`mesh_detail_defaults`]).
+    pub mesh_detail_chosen: bool,
     /// Reconstruct: drop laser-line strays and points off the surface first, and cut the passes'
     /// listed marker stickers out and fill them from the surface around them
     /// (`scancraft_mesh::prepare_points`).
@@ -194,6 +197,7 @@ impl Default for Settings {
             mc_cell_mm: 0.7,
             mesh_smoothness: 3.0,
             mesh_auto_smooth: 4,
+            mesh_detail_chosen: false,
             mesh_suppress_artefacts: true,
             mesh_remove_markers: true,
             smooth_iterations: 4,
@@ -220,6 +224,37 @@ impl Default for Settings {
             live_ai_segment: false,
             live_ai_erode: true,
         }
+    }
+}
+
+/// Reconstruct's triangle size (mm) and "Then smooth" steps for these passes. High Detail laser-line
+/// passes get 0.35 mm and 2 steps: on a 0.2 mm deep logo scanned with the POP 4 (2026-12-10) the
+/// generic 0.7 mm / 4 widened its edge from 1.3 to 1.8 mm (Single Line) and 1.0 to 1.6 mm (Cross
+/// Lines); 0.35 / 2 keeps 1.4 / 1.1 mm at about 3x the triangles. Everything else, or a mix, keeps
+/// 0.7 mm / 4.
+pub(crate) fn mesh_detail_defaults<'a>(configs: impl IntoIterator<Item = &'a ScanConfig>) -> (f32, usize) {
+    let (mut any, mut all) = (false, true);
+    for c in configs {
+        any = true;
+        all &= matches!(c.light, scancraft_driver::LightSource::CrossLines | scancraft_driver::LightSource::SingleLine) && c.accuracy == scancraft_driver::AccuracyPreset::HighDetail;
+    }
+    if any && all {
+        (0.35, 2)
+    } else {
+        (0.7, 4)
+    }
+}
+
+impl ScanCraftApp {
+    /// Until the user moves them, Reconstruct's triangle size and smoothing follow the passes
+    /// ([`mesh_detail_defaults`]).
+    pub(crate) fn follow_mesh_detail_defaults(&mut self) {
+        if self.settings.mesh_detail_chosen {
+            return;
+        }
+        let (cell, smooth) = mesh_detail_defaults(self.passes.iter().map(|p| &p.meta.scan_config));
+        self.settings.mc_cell_mm = cell;
+        self.settings.mesh_auto_smooth = smooth;
     }
 }
 
@@ -5041,6 +5076,28 @@ mod tests {
     fn app() -> ScanCraftApp {
         let rt = Arc::new(Runtime::new().unwrap());
         ScanCraftApp::new(rt, StartConnection::None, None)
+    }
+
+    #[test]
+    fn high_detail_laser_passes_mesh_finer_until_the_user_chooses() {
+        use scancraft_driver::{AccuracyPreset, LightSource};
+        let laser = |light, accuracy| ScanConfig { light, accuracy, ..ScanConfig::default() };
+        let fine = laser(LightSource::SingleLine, AccuracyPreset::HighDetail);
+        let cross = laser(LightSource::CrossLines, AccuracyPreset::HighDetail);
+        assert_eq!(mesh_detail_defaults([&fine, &cross]), (0.35, 2));
+        assert_eq!(mesh_detail_defaults([&laser(LightSource::CrossLines, AccuracyPreset::Standard)]), (0.7, 4), "Standard laser passes keep the generic mesh");
+        assert_eq!(mesh_detail_defaults([&fine, &laser(LightSource::FullFieldHd, AccuracyPreset::HighDetail)]), (0.7, 4), "a mix keeps the generic mesh");
+        assert_eq!(mesh_detail_defaults([&ScanConfig::default()]), (0.7, 4), "imported scans");
+        assert_eq!(mesh_detail_defaults(std::iter::empty::<&ScanConfig>()), (0.7, 4));
+
+        let mut app = app();
+        app.settings.mc_cell_mm = 1.5;
+        app.follow_mesh_detail_defaults();
+        assert_eq!((app.settings.mc_cell_mm, app.settings.mesh_auto_smooth), (0.7, 4), "follows the passes while not chosen");
+        app.settings.mc_cell_mm = 1.5;
+        app.settings.mesh_detail_chosen = true;
+        app.follow_mesh_detail_defaults();
+        assert_eq!(app.settings.mc_cell_mm, 1.5, "a value the user chose is kept");
     }
 
     fn found(model: &str, transport: DeviceTransport) -> DiscoveredDevice {

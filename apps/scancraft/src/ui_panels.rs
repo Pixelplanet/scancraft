@@ -776,6 +776,9 @@ fn tool_body(app: &mut ScanCraftApp, ui: &mut egui::Ui, tool: Tool) {
     let input = thousands(app.working_len());
     let source = app.working_source();
     let marker_count = matches!(tool, Tool::Reconstruct).then(|| app.solid_marker_count());
+    if matches!(tool, Tool::Reconstruct) {
+        app.follow_mesh_detail_defaults();
+    }
     if let Some(reason) = app.tool_blocked(tool) {
         kit::status_line(ui, reason, t.warning);
         ui.add_space(t.space_6);
@@ -845,11 +848,15 @@ fn tool_body(app: &mut ScanCraftApp, ui: &mut egui::Ui, tool: Tool) {
         }
         Tool::Reconstruct => {
             kit::row(ui, "Input", |ui| kit::value_field(ui, &format!("{source} · {input} points"), true));
-            kit::slider_row(ui, "Triangle size", &mut s.mc_cell_mm, 0.3..=3.0, 1, "mm").on_hover_text("Smaller keeps finer detail, takes longer and makes a bigger file.");
+            if kit::slider_row(ui, "Triangle size", &mut s.mc_cell_mm, 0.3..=3.0, 1, "mm").on_hover_text("Smaller keeps finer detail, takes longer and makes a bigger file. Starts at 0.35 mm for High Detail laser passes, else 0.7 mm.").changed() {
+                s.mesh_detail_chosen = true;
+            }
             kit::slider_row(ui, "Smoothness", &mut s.mesh_smoothness, 2.0..=6.0, 1, "").on_hover_text(
                 "How far the surface averages over neighbouring points, in point spacings. More hides noise and small misalignment between passes; less keeps fine detail.",
             );
-            kit::slider_row(ui, "Then smooth", &mut s.mesh_auto_smooth, 0..=10, 0, "").on_hover_text("Edge-preserving smoothing steps right after reconstruction (0 = off).");
+            if kit::slider_row(ui, "Then smooth", &mut s.mesh_auto_smooth, 0..=10, 0, "").on_hover_text("Edge-preserving smoothing steps right after reconstruction (0 = off). Starts at 2 for High Detail laser passes, else 4.").changed() {
+                s.mesh_detail_chosen = true;
+            }
             kit::slider_row(ui, "Keep edges", &mut s.smooth_keep_edges, 0.0..=1.0, 2, "").on_hover_text("High keeps edges and ribs sharp; low rounds everything like a plain smoothing filter.");
             kit::checkbox(ui, "Suppress scan artefacts", &mut s.mesh_suppress_artefacts).on_hover_text(
                 "Drops stray points before meshing: the line patterns a cross-line laser leaves just behind a thin wall, and single points off the surface. Turn off for parts with engraving finer than about a millimetre.",
