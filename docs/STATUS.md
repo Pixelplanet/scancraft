@@ -84,6 +84,11 @@ pass on `revo-shell-v1`), live SAM 2.1, synthetic-scene sweeps.
   (serial blanked); `--replay-pass` reproduces the live poses to < 0.0001 mm; crash leftovers are
   offered at the next start. [open-issues.md](open-issues.md) §4.2,
   [scan-sessions.md](architecture/scan-sessions.md) §8.
+- Raw recordings are compressed (branch `agent/j-20261210-153546-9e81`, not merged yet): chunked
+  file, zstd level 1 only where smaller, 2-4 worker threads, old plain files still read. Measured
+  on synthetic laser frames only (ratio 2.5-5, 2 threads >= 580 MB/s in); **open:** a real 100 fps
+  laser scan to see the real ratio and that no record is dropped, an MSVC build with `zstd-sys`.
+  [scan-sessions.md](architecture/scan-sessions.md) §8 "Compressed raw recordings".
 
 ### 1.5 Projects and files
 

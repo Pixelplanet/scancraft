@@ -110,5 +110,5 @@ fn yuy2(y: &[f32], chroma_sigma: f32, rng: &mut Rng) -> Vec<u8> {
 /// A small record for tests: `len` bytes of a repeating pattern with noise, compressible.
 pub fn small_record(len: usize, seed: u64) -> Vec<u8> {
     let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
-    (0..len).map(|i| if rng.next() % 16 == 0 { (rng.next() >> 33) as u8 } else { (i % 7) as u8 }).collect()
+    (0..len).map(|i| if rng.next().is_multiple_of(16) { (rng.next() >> 33) as u8 } else { (i % 7) as u8 }).collect()
 }

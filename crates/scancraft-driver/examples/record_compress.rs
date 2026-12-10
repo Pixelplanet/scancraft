@@ -10,6 +10,9 @@
 //!    once without compression, written to `<folder>`, including the final `sync_data`. MB/s is
 //!    input (record) bytes per second.
 //!
+//! 3. Paced like the laser scan over USB: 104 frames per second (270 MB/s of input) for 10 s with the
+//!    default options (`PACED_SECS` to change): records dropped and the most bytes ever queued.
+//!
 //! Output is a table in the markdown form the docs use. The files are deleted afterwards.
 
 use scancraft_driver::recording::container::{self, RecordReader};
@@ -99,5 +102,41 @@ fn main() {
             let _ = std::fs::remove_file(&path);
         }
     }
-}
 
+    let secs: f64 = std::env::var("PACED_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(10.0);
+    println!("\nPaced at 104 fps ({:.0} MB/s in) for {secs} s, default options:\n", 104.0 * FRAME_BYTES as f64 / 1e6);
+    println!("| frames | compress | dropped | max queued MB | ratio | MB/s written |");
+    println!("| --- | --- | ---: | ---: | ---: | ---: |");
+    for (name, set) in pool.iter().filter(|(n, _)| n.starts_with("laser, noise 1.5") || n.starts_with("laser, noise 6")) {
+        for compress in [false, true] {
+            let path = dir.join("record_compress_paced.bin");
+            let _ = std::fs::remove_file(&path);
+            let stats = RecordStats::new();
+            let rec = RawRecorder::open_with(&path, false, stats.clone(), scancraft_driver::recording::DEFAULT_QUEUE_BYTES, RecorderOptions { compress, ..RecorderOptions::default() }).unwrap();
+            let interval = Duration::from_secs_f64(1.0 / 104.0);
+            let t0 = Instant::now();
+            let mut next = t0;
+            let mut i = 0;
+            while t0.elapsed().as_secs_f64() < secs {
+                rec.push(set[i % set.len()].clone());
+                i += 1;
+                next += interval;
+                if let Some(wait) = next.checked_duration_since(Instant::now()) {
+                    std::thread::sleep(wait);
+                }
+            }
+            drop(rec);
+            assert!(wait_finished(&[stats.clone()], Duration::from_secs(600)));
+            let s = stats.snapshot();
+            println!(
+                "| {name} | {} | {} | {:.0} | {:.2} | {:.0} |",
+                if compress { "zstd" } else { "off" },
+                s.records_dropped,
+                s.max_queued_bytes as f64 / 1e6,
+                s.compression_ratio.unwrap_or(1.0),
+                s.bytes_written as f64 / 1e6 / t0.elapsed().as_secs_f64()
+            );
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}

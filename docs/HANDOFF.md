@@ -378,6 +378,17 @@ needed. Other switches: `SCANCRAFT_EXPERIMENTAL_MODES=1` (start modes marked not
 `SCANCRAFT_LASER_PLANES=<file>` (use / write this plane file), `SCANCRAFT_FMT_FIRST=1` (the old,
 wrong format order; only to reproduce the Hybrid hang).
 
+**Compressed recordings (2026-12-10).** New recordings (also the `SCANCRAFT_RECORD_DIR` ones) are a
+chunked file with each record zstd-compressed when that is smaller, because a laser scan over USB
+(104 fps, 2.6 MB YUY2 frames, about 280 MB/s raw) outran a laptop SSD. Everything in the repo that
+reads a recording takes both forms (`scancraft_driver::recording::{open_span, open_file,
+read_file}`, `container::RecordReader`; `decode_recording*` do it themselves); an external tool
+that opens `raw.bin` as bytes must do the same or run with `SCANCRAFT_RECORD_COMPRESS=0`
+(plain form). `capture.json`'s `recording` block gains `bytes_in`, `records_compressed`,
+`compression_ratio`, `container`; `bytes_written` is still the file bytes. Format, numbers and
+what is unverified (real sensor noise, MSVC build, a real disk at 100 fps):
+`docs/architecture/scan-sessions.md` §8.
+
 ### Real-scan test data
 
 The three Revo Scan scans of the shell part that the alignment, Clean and meshing notes measure
