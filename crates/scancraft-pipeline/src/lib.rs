@@ -558,7 +558,14 @@ pub struct PassPipeline {
 struct PoseLag {
     smoother: PoseSmoother,
     pending: std::collections::VecDeque<BufferedFrame>,
+    /// Device time of the last frame that went into the smoother: a longer jump (a paused
+    /// capture, a stretch of frames the tracker did not process) ends the segment.
+    last_device_ms: Option<u64>,
 }
+
+/// A device-time jump longer than this ends the smoothing segment: a capture paused for a
+/// moment (or a long run of frames without a pose) must not be averaged across.
+const POSE_GAP_MS: u64 = 1000;
 
 struct BufferedFrame {
     sample: PoseSample,
@@ -650,7 +657,13 @@ impl PassPipeline {
     /// at the end), and the history is dropped so the next frames are not averaged across the
     /// gap, relocalisation or non-fixed pose that ended it.
     fn end_pose_segment(&mut self, tracker: &mut Tracker) {
-        let emitted = self.pose_lag.as_mut().map(|l| l.smoother.reset()).unwrap_or_default();
+        let emitted = match self.pose_lag.as_mut() {
+            Some(lag) => {
+                lag.last_device_ms = None;
+                lag.smoother.reset()
+            }
+            None => Vec::new(),
+        };
         for e in emitted {
             self.fuse_emitted(e, tracker);
         }
@@ -679,12 +692,16 @@ impl PassPipeline {
         if relocalized {
             // A jump: the held frames belong to the old segment, this frame starts a new one.
             self.end_pose_segment(tracker);
+        } else if self.pose_lag.as_ref().and_then(|l| l.last_device_ms).is_some_and(|prev| frame.timestamp_ms.saturating_sub(prev) > POSE_GAP_MS) {
+            // A pause or a long run of unprocessed frames: no averaging across it either.
+            self.end_pose_segment(tracker);
         }
         let sample = PoseSample { frame_index: frame.frame_index, device_ms: frame.timestamp_ms, pose: hint.pose, quality };
         if !tracker.has_model() {
             let status = tracker.register_pose_led(&geometry.cloud, geometry.depth.as_ref(), Some(hint), true);
             if tracker.has_model() {
                 if let Some(lag) = self.pose_lag.as_mut() {
+                    lag.last_device_ms = Some(sample.device_ms);
                     lag.smoother.seed(sample);
                 }
                 self.smoothed.push(SmoothedPose {
@@ -703,6 +720,7 @@ impl PassPipeline {
         status.rmse_mm = quality.map_or(0.0, |q| q.rms_mm);
         status.relocalized = relocalized;
         let emitted = self.pose_lag.as_mut().and_then(|lag| {
+            lag.last_device_ms = Some(sample.device_ms);
             lag.pending.push_back(BufferedFrame { sample, cloud: geometry.cloud.clone(), depth: geometry.depth.clone() });
             lag.smoother.push(sample)
         });
@@ -991,7 +1009,7 @@ pub fn pipeline_with(config: &ScanConfig, min_mm: f32, max_mm: f32, options: &Pi
     // Fixed-lag pose smoothing of pose-led passes: created for every pipeline, used only by a
     // pose-led one whose pose comes as a fixed hint.
     let smoothing = options.pose_smoothing.unwrap_or_else(PoseSmoothingConfig::from_env);
-    let pose_lag = (smoothing.lag > 0).then(|| PoseLag { smoother: PoseSmoother::new(smoothing.lag), pending: Default::default() });
+    let pose_lag = (smoothing.lag > 0).then(|| PoseLag { smoother: PoseSmoother::new(smoothing.lag), pending: Default::default(), last_device_ms: None });
     Ok(PassPipeline { depth, pose, color, exported_rgb_keyframes: 0, pose_lag, smoothed: Vec::new() })
 }
 
@@ -1286,7 +1304,7 @@ mod pose_smoothing_tests {
             pose: Some(Box::new(NoisyMarkers { truth: truth.clone(), rng: Lcg(7), sigma_mm: 0.06, handed: handed.clone() })),
             color: None,
             exported_rgb_keyframes: 0,
-            pose_lag: Some(PoseLag { smoother: PoseSmoother::new(lag), pending: Default::default() }),
+            pose_lag: Some(PoseLag { smoother: PoseSmoother::new(lag), pending: Default::default(), last_device_ms: None }),
             smoothed: Vec::new(),
         };
         let mut tracker = Tracker::new();
@@ -1323,5 +1341,45 @@ mod pose_smoothing_tests {
         assert_eq!(smoothed[0].window, 1, "the frame that started the world is fused at its own pose");
         tracker.flush();
         assert_eq!(tracker.keyframes().len(), frames as usize, "every frame reached the model");
+    }
+
+    #[test]
+    fn a_pause_ends_the_smoothing_segment() {
+        // A paused capture leaves a device-time gap with no processed frames, and the scanner may
+        // be somewhere else when it resumes. A fixed hint after a 3 s pause must start a new
+        // segment (the same rule as a tracking gap), not be averaged with the poses before it.
+        let lag = 5;
+        let truth_gap: Truth = std::sync::Arc::new(|i: u64| {
+            let base = i as f32 * 0.15;
+            // 100 mm away after the pause.
+            Transform::from_translation(Vec3::new(if i >= 20 { base + 100.0 } else { base }, 0.0, 0.0))
+        });
+        let handed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut pipeline = PassPipeline {
+            depth: Box::new(PlaneLines { truth: truth_gap.clone() }),
+            pose: Some(Box::new(NoisyMarkers { truth: truth_gap.clone(), rng: Lcg(11), sigma_mm: 0.06, handed: handed.clone() })),
+            color: None,
+            exported_rgb_keyframes: 0,
+            pose_lag: Some(PoseLag { smoother: PoseSmoother::new(lag), pending: Default::default(), last_device_ms: None }),
+            smoothed: Vec::new(),
+        };
+        let mut tracker = Tracker::new();
+        let mut smoothed: Vec<SmoothedPose> = Vec::new();
+        for i in 0..30u64 {
+            // 3 s of nothing between frames 19 and 20.
+            let t = i * 12 + if i >= 20 { 3000 } else { 0 };
+            let frame = SensorFrame::new(i, t);
+            pipeline.process(&frame, &mut tracker).expect("status");
+            smoothed.extend(pipeline.take_smoothed_poses());
+        }
+        pipeline.finish(&mut tracker);
+        smoothed.extend(pipeline.take_smoothed_poses());
+        assert_eq!(smoothed.len(), 30);
+        let after = smoothed.iter().find(|e| e.frame_index == 20).expect("frame 20 was fused");
+        let truth20 = (truth_gap)(20).translation;
+        let err = (after.pose.translation - truth20).length();
+        assert!(err < 1.0, "the first frame after the pause was smoothed across it: {err:.2} mm off");
+        // Its window has no past side: the frames before the pause were flushed on their own.
+        assert!(after.window <= lag + 1, "window {} after the pause", after.window);
     }
 }

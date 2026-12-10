@@ -88,7 +88,6 @@ fn main() {
     // pose the smoother fused the frame at, so the same points can be shown at both.
     let mut raw_pose: std::collections::HashMap<u64, scancraft_core::Transform> = std::collections::HashMap::new();
     let mut smoothed_pose: std::collections::HashMap<u64, scancraft_core::Transform> = std::collections::HashMap::new();
-    let mut emitted_frames: Vec<u64> = Vec::new();
     let mut last_frame_index = 0u64;
     let (mut n, mut with) = (0usize, 0usize);
     let main = std::fs::File::open(pass.join("raw.bin")).unwrap();
@@ -111,7 +110,6 @@ fn main() {
         // fused now belong to the frame it emitted (empty when smoothing is off).
         let emitted = pipe.take_smoothed_poses();
         let fused_tag = emitted.first().map_or(frame.frame_index, |e| e.frame_index) as u32;
-        emitted_frames.extend(emitted.iter().map(|e| e.frame_index));
         for e in &emitted {
             smoothed_pose.insert(e.frame_index, e.pose);
         }
@@ -155,7 +153,6 @@ fn main() {
     for p in &tail {
         fused.push((p.position, tail_tag));
     }
-    emitted_frames.push(tail_tag as u64);
     let mut ply = std::io::BufWriter::new(std::fs::File::create(out.join("fused_by_frame.ply")).unwrap());
     writeln!(ply, "ply\nformat ascii 1.0\nelement vertex {}\nproperty float x\nproperty float y\nproperty float z\nproperty uchar red\nproperty uchar green\nproperty uchar blue\nend_header", fused.len()).unwrap();
     let tag_max = fused.iter().map(|(_, f)| *f).max().unwrap_or(1).max(1) as f32;
