@@ -818,14 +818,14 @@ fn setup_tile(app: &mut ScanCraftApp, fix: bool, field: &str, name: &str) -> Res
 }
 
 /// Whether the next script step must wait: input pending, a job, a proposal, a capture (only
-/// `wait` / `shot` / `stop` / `drag` / live mask actions run then), or discovery / connect /
+/// `wait` / `shot` / `stop` / `drag` / live mask actions and opening / closing the Scan Setup run then), or discovery / connect /
 /// preview start.
 fn step_gate_holds(app: &mut ScanCraftApp, input_pending: bool, capturing: bool, next: &str) -> bool {
     input_pending
         || app.busy.is_some()
         || app.proposal_pending()
         || app.device_op_pending()
-        || (capturing && !matches!(next, "wait" | "shot" | "stop" | "drag" | "liveai" | "liveclick" | "liveexclude" | "livebox" | "livereset"))
+        || (capturing && !matches!(next, "wait" | "shot" | "stop" | "drag" | "liveai" | "liveclick" | "liveexclude" | "livebox" | "livereset" | "scansetup" | "closesetup" | "setupscroll" | "hover"))
 }
 
 #[cfg(test)]
