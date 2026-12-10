@@ -133,6 +133,23 @@ pub fn map_summary(map: &StoredMarkerMap) -> String {
 }
 
 impl ScanCraftApp {
+    /// What a Start Capture with the current settings does about markers, in words (R13): which
+    /// of "tracks against a chosen map", "builds one while capturing" and "captures a marker map"
+    /// it is. `None` when the tracking is not Global Marker.
+    pub fn global_marker_plan(&self) -> Option<String> {
+        if self.scan_config.tracking != TrackingMode::GlobalMarker {
+            return None;
+        }
+        if self.marker_maps.capturing() {
+            return Some("Capturing a marker map".to_string());
+        }
+        Some(match self.marker_maps.chosen_map() {
+            Some(m) if m.usable() => format!("Tracks against map {}", m.name),
+            Some(m) => format!("Map {} has too few markers: builds one while capturing", m.name),
+            None => "No map chosen: builds one while capturing".to_string(),
+        })
+    }
+
     /// Capture Marker Map: starts a capture that keeps only the markers (Global Marker step 1).
     /// The map is refined and stored when the capture stops.
     pub fn capture_marker_map(&mut self) {
@@ -194,6 +211,10 @@ impl ScanCraftApp {
         let (stored, report) = StoredMarkerMap::captured(name, &map, &observations);
         log::info!("marker map capture: {} markers, refine {:.3} -> {:.3} mm, {} outliers, {} pruned", stored.len(), report.rms_before_mm, report.rms_after_mm, report.outliers, report.pruned);
         if !stored.usable() {
+            self.last_capture = Some(super::LastCapture {
+                pass: None,
+                map: Some(super::MapResult { name: stored.name.clone(), markers: stored.len(), rms_mm: None, usable: false }),
+            });
             self.marker_maps.next_name = stored.name.clone();
             self.say(
                 Tone::Warning,
@@ -203,6 +224,10 @@ impl ScanCraftApp {
         }
         let saved = stored.save_in(&self.marker_maps.dir);
         let (name, n, rms) = (stored.name.clone(), stored.len(), report.rms_after_mm);
+        self.last_capture = Some(super::LastCapture {
+            pass: None,
+            map: Some(super::MapResult { name: name.clone(), markers: n, rms_mm: Some((report.rms_before_mm, report.rms_after_mm)), usable: true }),
+        });
         self.marker_maps.add(Arc::new(stored));
         match saved {
             Ok(_) => self.say(Tone::Success, format!("{name} saved · {n} markers, {rms:.2} mm RMS · Global Marker captures now track against it")),

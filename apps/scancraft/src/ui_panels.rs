@@ -1,14 +1,14 @@
 //! The floating browser card (left) and the properties card (right).
 
 use eframe::egui::{self, Margin, Rect, pos2, vec2};
-use scancraft_driver::{AccuracyPreset, CameraControl, DeviceParam, LightSource, TurntableMode};
+use scancraft_driver::{CameraControl, DeviceParam, LightSource};
 use scancraft_ui::kit::{self, Button, Mark, Row, Surface};
 use scancraft_ui::Tokens;
 
 use crate::alignment::{self, EdgeKind};
 use crate::app::{Capture, Proposal, ScanCraftApp};
-use crate::project::{AlignState, PassStart};
-use crate::scan_modes::{self, OptionState};
+use crate::project::{AlignState};
+use crate::scan_modes;
 use crate::file_picker::PickPurpose;
 use crate::model::{AlignCheck, ExportFormat, Node, Quality, Stage, Tool, thousands};
 
@@ -1611,40 +1611,18 @@ fn scan_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get();
     let live = app.capture != Capture::Idle;
 
-    // Scan mode, tracking and object, in Revo Scan's order, as the device offers them.
-    let choice = app.mode_choice();
-    let opts = scan_modes::options(app.modes(), choice);
-    let mut next = choice;
-    let live_reason = live.then_some("Stop the capture first");
-    mode_row(ui, "Scan mode", "scan_mode", &opts.lights, choice.light, live_reason, &mut next.light, scan_modes::light_help(choice.light));
-    mode_row(ui, "Tracking", "tracking_mode", &opts.tracking, choice.tracking, live_reason, &mut next.tracking, scan_modes::tracking_help(choice.tracking));
-    mode_row(ui, "Object", "object_type", &opts.objects, choice.object, live_reason, &mut next.object, scan_modes::object_help(choice.object));
-    if next != choice {
-        app.set_mode_choice(next);
-    }
-    crate::ui_marker_maps::marker_map_section(app, ui);
+    // What the last Stop left (the pass strip), the setup in one summary with the button that
+    // opens the Scan Setup dialog, and the extras that stay in the card.
+    crate::ui_setup::pass_strip(app, ui);
+    crate::ui_setup::next_pass_row(app, ui);
+    crate::ui_setup::summary_block(app, ui);
+    crate::ui_marker_maps::marker_map_status(app, ui);
     if app.connection.is_none() {
         kit::note(ui, "Connect a scanner to see what it offers and to capture.");
     } else if let Some(reason) = app.mode_blocked() {
         kit::status_line(ui, &reason, t.warning);
     }
     ui.add_space(t.space_4);
-    ui.add_enabled_ui(!live, |ui| {
-        let accuracies = [AccuracyPreset::HighDetail, AccuracyPreset::Standard, AccuracyPreset::FastPreview];
-        let mut accuracy = accuracies.iter().position(|a| *a == app.scan_config.accuracy).unwrap_or(1);
-        kit::row(ui, "Point pitch", |ui| {
-            if kit::segmented(ui, &mut accuracy, &["0.3 mm", "0.5 mm", "1.0 mm"], &[], &[]) {
-                app.scan_config.accuracy = accuracies[accuracy];
-            }
-        });
-        let motions = [TurntableMode::HandheldFreeform, TurntableMode::TurntableContinuous, TurntableMode::TurntableStep];
-        let mut motion = motions.iter().position(|m| *m == app.scan_config.turntable_mode).unwrap_or(0);
-        kit::row(ui, "Motion", |ui| {
-            if kit::dropdown(ui, "motion", &mut motion, &["Handheld", "Turntable, continuous", "Turntable, step"], &[]) {
-                app.scan_config.turntable_mode = motions[motion];
-            }
-        });
-    });
 
     // Exposure, gain and depth range live in the camera view, next to the image they change.
     kit::section(ui, "camera_summary", "Camera", true, |ui| {
@@ -1672,23 +1650,6 @@ fn scan_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
         });
     });
     ui.add_space(t.space_8);
-    // How the next pass relates to the ones before (docs/architecture/scan-sessions.md, 2.3).
-    if app.passes.iter().any(|p| p.meta.alignment.is_placed()) {
-        ui.add_enabled_ui(!live, |ui| {
-            let mut start = if app.next_start == PassStart::SamePosition { 1 } else { 0 };
-            kit::row(ui, "Next pass", |ui| {
-                if kit::segmented(ui, &mut start, &["Object moved", "Same position"], &[], &[]) {
-                    app.next_start = if start == 1 { PassStart::SamePosition } else { PassStart::Moved };
-                }
-            });
-        });
-        let help = match app.next_start {
-            PassStart::Moved => "The object was flipped or moved: the new pass is aligned afterwards on the Align tab.",
-            PassStart::SamePosition => "The object was not touched: the new pass places itself in the project as it starts (e.g. another mode for a detail).",
-        };
-        kit::note(ui, help);
-        ui.add_space(t.space_6);
-    }
 }
 
 /// Start / Stop Capture: pinned under the Scan Settings card's scroll area, so it never scrolls out.
@@ -1696,10 +1657,20 @@ fn capture_button(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     let connected = app.connection.is_some();
     match app.capture {
         Capture::Idle => {
+            let blocked = app.start_blocked();
+            if connected {
+                let text = match &blocked {
+                    Some(why) => why.clone(),
+                    None => "Space starts a new pass with the setup above.".to_string(),
+                };
+                let t = Tokens::get();
+                ui.add(egui::Label::new(egui::RichText::new(text).size(t.font_small).color(if blocked.is_some() { t.warning } else { t.form_dim })).wrap());
+                ui.add_space(t.space_4);
+            }
             let r = kit::wide_button(ui, "Start Capture", Button::Primary, connected);
             let r = if connected { r } else { r.on_hover_text("Connect a scanner first") };
             if r.clicked() {
-                app.start_scan();
+                app.start_scan_from_ui();
             }
         }
         Capture::Running | Capture::Paused | Capture::Starting => {
@@ -1711,32 +1682,6 @@ fn capture_button(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
             kit::wide_button(ui, "Stopping…", Button::Normal, false);
         }
     }
-}
-
-/// One mode choice: a dropdown whose disabled options give their reason, and a line on what the
-/// chosen option does.
-#[allow(clippy::too_many_arguments)]
-fn mode_row<T: Copy + PartialEq>(ui: &mut egui::Ui, label: &str, id: &str, options: &[OptionState<T>], current: T, live: Option<&str>, out: &mut T, help: &str) {
-    let labels: Vec<&str> = options.iter().map(|o| o.label).collect();
-    let enabled: Vec<bool> = options.iter().map(|o| o.enabled() && live.is_none()).collect();
-    let reasons: Vec<Option<&str>> = options.iter().map(|o| o.disabled.as_deref().or(live)).collect();
-    let mut index = options.iter().position(|o| o.value == current).unwrap_or(0);
-    kit::row(ui, label, |ui| {
-        ui.add_enabled_ui(live.is_none(), |ui| {
-            if kit::dropdown_with_reasons(ui, id, &mut index, &labels, &enabled, &reasons) {
-                if let Some(o) = options.get(index) {
-                    *out = o.value;
-                }
-            }
-        });
-    });
-    // The description sits under the control column.
-    let t = Tokens::get();
-    let indent = t.form_label_width + t.space_8;
-    let galley = ui.painter().layout(help.to_string(), egui::FontId::proportional(t.font_small), t.text_dim, (ui.available_width() - indent).max(40.0));
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), galley.size().y), egui::Sense::hover());
-    ui.painter().galley(pos2(rect.left() + indent, rect.top()), galley, t.text_dim);
-    ui.add_space(t.space_4);
 }
 
 /// The name of pass `id`, for reports.

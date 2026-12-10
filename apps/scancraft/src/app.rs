@@ -881,6 +881,16 @@ pub struct ScanCraftApp {
     paused_flag: Arc<AtomicBool>,
     /// The pass the next capture continues, if any.
     continue_pass: Option<u32>,
+    /// What the last change of the Scan Setup moved ("Object changed to Everyday object: ...").
+    pub setup_notice: Option<SetupNotice>,
+    /// The Scan Setup dialog is open.
+    pub setup_open: bool,
+    /// The setup the user has seen (opened the dialog, captured a pass, opened a project with
+    /// passes): until then the first capture of a session shows it (R15a).
+    pub setup_seen: bool,
+    /// The pass the Scan card's strip talks about: the last one captured, until a new capture
+    /// starts (R16).
+    pub last_capture: Option<LastCapture>,
     /// What the running capture's start hid so only its new pass shows (`hide_for_new_pass`):
     /// shown again only when the capture ends without keeping its pass.
     hidden_for_capture: Option<HiddenForCapture>,
@@ -1133,6 +1143,10 @@ impl ScanCraftApp {
             camera_from_preset: false,
             paused_flag: Arc::new(AtomicBool::new(false)),
             continue_pass: None,
+            setup_notice: None,
+            setup_open: false,
+            setup_seen: false,
+            last_capture: None,
             hidden_for_capture: None,
             capture_markers: Vec::new(),
             marker_maps: marker_map_ops::MarkerMaps::open(marker_map_ops::default_dir()),
@@ -1583,16 +1597,71 @@ impl ScanCraftApp {
         Choice { light: self.scan_config.light, tracking: self.scan_config.tracking, object: self.scan_config.object }
     }
 
-    /// Change scan mode, tracking or object; the camera settings follow the preset of the new
-    /// light source and object.
+    /// Set the three choices as they are (scripts, connecting): the camera settings follow the
+    /// preset of the new scan mode and object unless the user changed exposure or gain
+    /// (`camera_override`), and the depth window follows the scan mode's working distance when it
+    /// no longer fits. Use [`ScanCraftApp::choose_mode`] for a change the user made: it also
+    /// moves the other two choices to a combination the scanner can scan.
     pub fn set_mode_choice(&mut self, c: Choice) {
         let preset_changed = c.light != self.scan_config.light || c.object != self.scan_config.object;
+        let light_changed = c.light != self.scan_config.light;
         self.scan_config.light = c.light;
         self.scan_config.tracking = c.tracking;
         self.scan_config.object = c.object;
         if preset_changed {
-            self.apply_preset();
+            if self.scan_config.camera_override {
+                // Exposure and gain are the user's: they stay, and the dialog says how to go back.
+                self.note_setup("Exposure kept; Reset applies the preset.", true);
+            } else {
+                self.apply_preset();
+            }
         }
+        if light_changed {
+            self.fit_depth_window_to_mode();
+        }
+    }
+
+    /// A scan mode without a camera preset: the depth window moves to the mode's working
+    /// distance (driver text) when the current one does not lie inside it. The window of a mode
+    /// with a preset comes from [`ScanCraftApp::apply_preset`].
+    fn fit_depth_window_to_mode(&mut self) {
+        if scan_modes::preset(self.scan_config.light, self.scan_config.object).is_some() {
+            return;
+        }
+        let Some((lo, hi)) = self.modes().and_then(|m| m.info.light(self.scan_config.light)).and_then(|t| t.distance_mm) else { return };
+        let (lo, hi) = (lo as f32, hi as f32);
+        if self.settings.min_mm >= lo && self.settings.max_mm <= hi {
+            return;
+        }
+        self.settings.min_mm = lo;
+        self.settings.max_mm = hi;
+        self.note_setup(&format!("Depth window set to {lo:.0}–{hi:.0} mm for {}.", self.scan_config.light.label()), true);
+    }
+
+    /// The user picked `value` of `field` in the Scan Setup (`c` is the choice with it set): the
+    /// other two choices move to the nearest combination the scanner can scan, and a notice says
+    /// what moved (R2). Without a scanner nothing is judged and the pick is taken as it is.
+    pub fn choose_mode(&mut self, field: scan_modes::Field, c: Choice) {
+        self.setup_notice = None;
+        let reconciled = match self.modes() {
+            Some(m) => scan_modes::reconcile_after_change(m, c, field),
+            None => scan_modes::Reconciled { choice: c, notice: None },
+        };
+        self.set_mode_choice(reconciled.choice);
+        if let Some(text) = reconciled.notice {
+            // The notice of the preset / window follows the one for the fields that moved.
+            let extra = self.setup_notice.take();
+            self.setup_notice = Some(SetupNotice { text: match &extra { Some(e) => format!("{text} {}", e.text), None => text }, reset: extra.is_some_and(|e| e.reset) });
+        }
+    }
+
+    /// One line the Scan Setup shows after a change moved something (`reset`: offer Reset, which
+    /// applies the preset of the choice).
+    fn note_setup(&mut self, text: &str, reset: bool) {
+        self.setup_notice = Some(match self.setup_notice.take() {
+            Some(old) => SetupNotice { text: format!("{} {text}", old.text), reset: old.reset || reset },
+            None => SetupNotice { text: text.to_string(), reset },
+        });
     }
 
     /// Exposure, gain and depth window from the preset of the chosen light source and object
@@ -1611,21 +1680,212 @@ impl ScanCraftApp {
 
     /// Why the current choice cannot be scanned, if it cannot.
     pub fn mode_blocked(&self) -> Option<String> {
+        self.mode_blocked_for(&self.scan_config)
+    }
+
+    /// Why a capture with `config` cannot start on the connected scanner (and its link), if it
+    /// cannot: the reason of the option the scanner does not offer, else of the combination.
+    pub fn mode_blocked_for(&self, config: &ScanConfig) -> Option<String> {
         let m = self.modes()?;
-        let c = self.mode_choice();
+        let c = Choice { light: config.light, tracking: config.tracking, object: config.object };
         if m.can_scan(c.light, c.tracking, c.object) {
             return None;
         }
-        let o = scan_modes::options(Some(m), c);
-        let reason = o
-            .lights
-            .iter()
-            .filter(|x| x.value == c.light)
-            .filter_map(|x| x.disabled.clone())
-            .chain(o.tracking.iter().filter(|x| x.value == c.tracking).filter_map(|x| x.disabled.clone()))
-            .chain(o.objects.iter().filter(|x| x.value == c.object).filter_map(|x| x.disabled.clone()))
-            .next();
-        Some(reason.unwrap_or_else(|| format!("{} with {} tracking is not available on this scanner", c.light.label(), c.tracking.label())))
+        let name = |a: scancraft_driver::Availability| match a {
+            scancraft_driver::Availability::NotImplemented(why) => Some(format!("Not available yet: {why}")),
+            scancraft_driver::Availability::Unsupported => Some("this scanner does not have it".to_string()),
+            scancraft_driver::Availability::Available => None,
+        };
+        let reason = name(m.light(c.light))
+            .map(|w| format!("{}: {w}", c.light.label()))
+            .or_else(|| name(m.tracking(c.tracking)).map(|w| format!("{} tracking: {w}", c.tracking.label())))
+            .or_else(|| name(m.object(c.object)).map(|w| format!("{}: {w}", scan_modes::object_name(Some(m), c.object))));
+        Some(reason.unwrap_or_else(|| format!("{} with {} tracking is not available for {} on this scanner", c.light.label(), c.tracking.label(), scan_modes::object_name(Some(m), c.object))))
+    }
+
+    /// Why pass `id` cannot be continued now, if it cannot (R16, R18): the pass, the scanner and
+    /// its link must all allow it. A continue runs with the pass's own settings, so *its* mode
+    /// must be startable on the connected scanner.
+    pub fn continue_refusal(&self, id: u32) -> Option<String> {
+        let Some(pass) = self.passes.iter().find(|p| p.id == id) else { return Some("This pass is gone".into()) };
+        if pass.is_fixed() {
+            return Some("An imported pass cannot be continued".into());
+        }
+        if pass.is_cleaned() {
+            return Some("A cleaned pass cannot be continued: reset its cleaning first".into());
+        }
+        let Some(conn) = &self.connection else { return Some("Connect a scanner first".into()) };
+        if self.capture != Capture::Idle {
+            return Some("Stop the capture first".into());
+        }
+        if self.busy.is_some() {
+            return Some("Another operation is running".into());
+        }
+        // The same scanner: calibration and laser planes belong to one device. A saved project
+        // keeps no serial number (it is blanked), so the model decides there.
+        if let (Some(then), now) = (pass.meta.device.as_ref(), &conn.info) {
+            let serials_differ = !then.serial_number.is_empty() && !now.serial_number.is_empty() && then.serial_number != now.serial_number;
+            if serials_differ || then.model != now.model {
+                return Some(format!("Pass {id} was captured with another scanner ({}): continue it with that one", then.model));
+            }
+        }
+        if let Some(why) = self.mode_blocked_for(&pass.meta.scan_config) {
+            return Some(format!("The pass's own settings cannot start now: {why}"));
+        }
+        None
+    }
+
+    /// The settings a capture starts with: the card's, or for a pass that is continued the pass's
+    /// own fixed fields (scan mode, tracking, object, colour, motion, pitch) with the card's
+    /// adjustable ones (exposure, gain, laser power, ...). A continue never mixes modes.
+    pub fn capture_config(&self) -> ScanConfig {
+        match self.continue_pass.and_then(|id| self.passes.iter().find(|p| p.id == id)) {
+            Some(p) => continued_config(&p.meta.scan_config, &self.scan_config),
+            None => self.scan_config.clone(),
+        }
+    }
+
+    /// The Scan Setup dialog opens (the setup counts as seen).
+    pub fn open_setup(&mut self) {
+        self.setup_open = true;
+        self.setup_seen = true;
+        self.setup_notice = None;
+    }
+
+    pub fn close_setup(&mut self) {
+        self.setup_open = false;
+    }
+
+    /// Start Capture from a button or `Space`: the first capture of a session with no pass shows
+    /// the setup first (R15a), later ones start at once. Without a scanner it says why nothing
+    /// starts.
+    pub fn start_scan_from_ui(&mut self) {
+        if self.connection.is_none() {
+            self.say(Tone::Warning, "Connect a scanner first");
+            return;
+        }
+        if self.capture == Capture::Idle && !self.setup_seen && self.passes.is_empty() {
+            self.open_setup();
+            return;
+        }
+        self.start_scan();
+    }
+
+    /// Why Start Capture cannot start with the setup as it is, if it cannot.
+    pub fn start_blocked(&self) -> Option<String> {
+        if self.connection.is_none() {
+            return Some("Connect a scanner first".to_string());
+        }
+        match self.capture {
+            Capture::Idle => {}
+            Capture::Stopping => return Some("Wait for the capture to stop".to_string()),
+            _ => return Some("A capture is running".to_string()),
+        }
+        self.mode_blocked()
+    }
+
+    /// Whether Record colour is on, and when the toggle is fixed, why (R11). Colour recording
+    /// changes nothing else; Color tracking needs it; a scanner without a colour camera, or a
+    /// mode that sends no colour on this link, cannot have it.
+    pub fn record_colour(&self) -> ColourState {
+        let c = &self.scan_config;
+        let Some(conn) = &self.connection else {
+            return ColourState { on: c.color_texture, fixed: Some("Connect a scanner to see whether it records colour".into()) };
+        };
+        let caps = &conn.capabilities;
+        if !caps.has_rgb_camera {
+            return ColourState { on: false, fixed: Some("This scanner has no colour camera".into()) };
+        }
+        if let Some(why) = caps.color_off_reason(c.light, c.tracking) {
+            return ColourState { on: false, fixed: Some(why.to_string()) };
+        }
+        if c.tracking == scancraft_driver::TrackingMode::Color {
+            return ColourState { on: true, fixed: Some("Color tracking joins frames by the colour image".into()) };
+        }
+        ColourState { on: c.color_texture, fixed: None }
+    }
+
+    pub fn set_record_colour(&mut self, on: bool) {
+        if self.record_colour().fixed.is_none() {
+            self.scan_config.color_texture = on;
+        }
+    }
+
+    /// What the setup says about the live AI mask: `Some(reason)` when the mask will be off for a
+    /// pass with these settings although the user turned it on.
+    pub fn live_mask_line(&self) -> Option<String> {
+        if !self.live_ai.is_enabled() {
+            return None;
+        }
+        self.live_mask_off_reason()
+    }
+
+    /// The pass strip's pass: the last one captured, if it still exists.
+    pub fn strip_pass(&self) -> Option<&ScanPass> {
+        let id = self.last_capture.as_ref()?.pass?;
+        self.passes.iter().find(|p| p.id == id)
+    }
+
+    /// Whether the card's setup differs from pass `id` in a field the pass fixes (scan mode,
+    /// tracking, object, motion, pitch, colour): then "Continue This Pass" runs on the pass's
+    /// own settings and says so (R18).
+    pub fn setup_differs_from_pass(&self, id: u32) -> Option<String> {
+        let p = self.passes.iter().find(|p| p.id == id)?;
+        let (a, b) = (&p.meta.scan_config, &self.scan_config);
+                let differs = a.light != b.light || a.tracking != b.tracking || a.object != b.object || a.turntable_mode != b.turntable_mode || a.accuracy != b.accuracy || a.color_texture != b.color_texture;
+        differs.then(|| {
+            let m = self.modes();
+            format!("{} · {} tracking", a.light.label(), a.tracking.label()) + &format!(" · {}", scan_modes::object_name(m, a.object))
+        })
+    }
+
+    /// The segments of a pass's capture record whose fixed settings disagree: a pass captured
+    /// before settings were fixed per pass (2026-12) can mix modes. `None` for a pass of one
+    /// kind of setting.
+    pub fn mixed_settings(&self, id: u32) -> Option<Vec<String>> {
+        let p = self.passes.iter().find(|p| p.id == id)?;
+        let log = p.meta.capture.as_ref()?.lock().ok()?;
+        mixed_segments(&log.record.captures)
+    }
+
+    /// Why a new pass with pass `id`'s settings cannot start now, if it cannot.
+    pub fn start_blocked_for_new_pass(&self, id: u32) -> Option<String> {
+        if self.connection.is_none() {
+            return Some("Connect a scanner first".to_string());
+        }
+        if self.capture != Capture::Idle {
+            return Some("Stop the capture first".to_string());
+        }
+        let p = self.passes.iter().find(|p| p.id == id)?;
+        self.mode_blocked_for(&p.meta.scan_config)
+    }
+
+    /// Continue the pass the strip shows.
+    pub fn continue_last(&mut self) {
+        if let Some(id) = self.strip_pass().map(|p| p.id) {
+            self.stage = Stage::Scan;
+            self.continue_scan(id);
+        }
+    }
+
+    /// New Pass, Same Settings: the setup of the pass just captured (it already is the card's
+    /// unless the user changed it since), a new pass.
+    pub fn new_pass_same_settings(&mut self) {
+        if let Some(p) = self.strip_pass() {
+            let c = p.meta.scan_config.clone();
+            self.scan_config = ScanConfig { light: c.light, tracking: c.tracking, object: c.object, color_texture: c.color_texture, turntable_mode: c.turntable_mode, accuracy: c.accuracy, ..self.scan_config.clone() };
+        }
+        self.stage = Stage::Scan;
+        self.start_scan();
+    }
+
+    /// New Pass, Other Settings…: the dialog, starting from the pass just captured.
+    pub fn new_pass_other_settings(&mut self) {
+        if let Some(p) = self.strip_pass() {
+            let c = p.meta.scan_config.clone();
+            self.scan_config = ScanConfig { light: c.light, tracking: c.tracking, object: c.object, color_texture: c.color_texture, turntable_mode: c.turntable_mode, accuracy: c.accuracy, ..self.scan_config.clone() };
+        }
+        self.open_setup();
     }
 
     pub fn start_scan(&mut self) {
@@ -1637,6 +1897,11 @@ impl ScanCraftApp {
     /// pass's last kept frame.
     pub fn continue_scan(&mut self, pass: u32) {
         if !self.passes.iter().any(|p| p.id == pass && !p.is_fixed() && !p.is_cleaned()) {
+            return;
+        }
+        // The pass's own mode must be startable now (same scanner, a link that offers it).
+        if let Some(why) = self.continue_refusal(pass).filter(|_| self.connection.is_some() && self.capture == Capture::Idle) {
+            self.say(Tone::Error, format!("Cannot continue: {why}"));
             return;
         }
         self.continue_pass = Some(pass);
@@ -1662,14 +1927,21 @@ impl ScanCraftApp {
         // SCANCRAFT_EXPERIMENTAL_MODES (live checks of modes not offered yet): the driver's own
         // capability check decides, opened by the same switch.
         let experimental = std::env::var_os("SCANCRAFT_EXPERIMENTAL_MODES").is_some();
-        if let Some(reason) = self.mode_blocked().filter(|_| !experimental) {
+        // A continued pass is judged on its own settings, not the card's (F3).
+        let config = self.capture_config();
+        if let Some(reason) = self.mode_blocked_for(&config).filter(|_| !experimental) {
             self.say(Tone::Error, format!("Cannot start: {reason}"));
             return;
         }
         self.stop_preview();
         self.capture = Capture::Starting;
-        self.say(Tone::Normal, "Starting capture…");
-        let config = self.scan_config.clone();
+        self.last_capture = None;
+        // Global Marker: say which of the three starts this is (a chosen map, a map built while
+        // capturing, a marker map capture), never silently (R13).
+        match (self.global_marker_plan(), self.continue_pass) {
+            (Some(plan), None) => self.say(Tone::Normal, format!("Starting capture… Global Marker: {}", plan.to_lowercase_first())),
+            _ => self.say(Tone::Normal, "Starting capture…"),
+        }
         let tx = self.dev_tx.clone();
         // The pass this capture fills, and where its raw streams are recorded.
         let pass = match self.continue_pass {
@@ -1996,11 +2268,11 @@ impl ScanCraftApp {
         });
     }
 
-    fn worker_config(&self) -> WorkerConfig {
+    fn worker_config(&self, pitch_mm: f32) -> WorkerConfig {
         WorkerConfig {
             min_mm: self.settings.min_mm,
             max_mm: self.settings.max_mm,
-            point_pitch_mm: self.scan_config.accuracy.point_pitch_mm(),
+            point_pitch_mm: pitch_mm,
             imu_to_sensor: self.connection.as_ref().and_then(|c| c.info.imu_to_sensor),
             laser_metro: None,
             live_mask_off: None,
@@ -2077,7 +2349,7 @@ impl ScanCraftApp {
                     }
                     self.capture = Capture::Running;
                     self.budget_reached = false;
-                    let mut config = self.worker_config();
+                    let mut config = self.worker_config(scan_config.accuracy.point_pitch_mm());
                     // A scan the live AI mask cannot work in (no colour frames, no depth image to
                     // cut) is captured unmasked; the scanner and the pipeline say so before frames come.
                     config.live_mask_off = crate::live_ai::mask_off_reason(self.connection.as_ref().map(|c| &c.capabilities), &scan_config);
@@ -2245,7 +2517,11 @@ impl ScanCraftApp {
                 }
                 DeviceEvent::ScanStopped => {
                     let map_capture = self.marker_maps.end_capture();
+                    let stopped = self.active_pass;
                     let (points, kept_empty) = self.finish_capture();
+                    if map_capture.is_none() {
+                        self.last_capture = stopped.filter(|id| self.passes.iter().any(|p| p.id == *id)).map(|id| LastCapture { pass: Some(id), map: None });
+                    }
                     if let Some(slot) = map_capture {
                         self.store_captured_marker_map(&slot);
                     } else if kept_empty {
@@ -2266,7 +2542,11 @@ impl ScanCraftApp {
                     self.refresh_pending_final(Some(pass));
                     if self.active_pass == Some(pass) && self.active_segment == Some(segment) && matches!(self.capture, Capture::Running | Capture::Paused) {
                         let map_capture = self.marker_maps.end_capture();
+                        let stopped = self.active_pass;
                         let (points, kept_empty) = self.finish_capture();
+                        if map_capture.is_none() {
+                            self.last_capture = stopped.filter(|id| self.passes.iter().any(|p| p.id == *id)).map(|id| LastCapture { pass: Some(id), map: None });
+                        }
                         if let Some(slot) = map_capture {
                             // What was seen until the stream ended is still a marker map.
                             self.store_captured_marker_map(&slot);
@@ -5091,6 +5371,92 @@ impl ScanCraftApp {
         self.next_generation += 1;
         self.fit_view();
         (points, kept_empty)
+    }
+}
+
+/// Record colour as the Scan Setup shows it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ColourState {
+    pub on: bool,
+    /// Why the toggle cannot be changed (the reason is shown on it), if it cannot.
+    pub fixed: Option<String>,
+}
+
+/// The segments of a capture record whose fixed settings (scan mode, tracking, object, colour,
+/// motion, pitch) disagree with the first segment's: one line per differing segment. `None` when
+/// they all agree (or there is only one).
+pub fn mixed_segments(segments: &[scancraft_io::capture::CaptureSegment]) -> Option<Vec<String>> {
+    let fixed = |v: &serde_json::Value| -> Vec<serde_json::Value> {
+        ["light", "tracking", "object", "color_texture", "turntable_mode", "accuracy"].iter().map(|k| v.get(*k).cloned().unwrap_or(serde_json::Value::Null)).collect()
+    };
+    let first = fixed(&segments.first()?.scan_config);
+    let lines: Vec<String> = segments
+        .iter()
+        .enumerate()
+        .skip(1)
+        .filter(|(_, s)| fixed(&s.scan_config) != first)
+        .map(|(i, s)| {
+            let name = |k: &str| s.scan_config.get(k).and_then(|v| v.as_str()).unwrap_or("?").to_string();
+            format!("Session {}: {} · {} · {}", i + 1, name("light"), name("tracking"), name("object"))
+        })
+        .collect();
+    (!lines.is_empty()).then_some(lines)
+}
+
+trait LowercaseFirst {
+    fn to_lowercase_first(&self) -> String;
+}
+
+impl LowercaseFirst for str {
+    fn to_lowercase_first(&self) -> String {
+        let mut chars = self.chars();
+        chars.next().map(|c| c.to_lowercase().collect::<String>() + chars.as_str()).unwrap_or_default()
+    }
+}
+
+impl LowercaseFirst for String {
+    fn to_lowercase_first(&self) -> String {
+        self.as_str().to_lowercase_first()
+    }
+}
+
+/// A line the Scan Setup shows after a change moved something.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SetupNotice {
+    pub text: String,
+    /// Offer Reset (back to the preset's exposure and gain).
+    pub reset: bool,
+}
+
+/// What a Stop leaves for the Scan card's strip (R16): the pass just captured, or the marker map
+/// a map capture stored (it adds no pass).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LastCapture {
+    pub pass: Option<u32>,
+    pub map: Option<MapResult>,
+}
+
+/// A stored marker map, as the strip shows it after a map capture (R13).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MapResult {
+    pub name: String,
+    pub markers: usize,
+    /// Refine RMS before and after, mm (`None` for a map that was not refined).
+    pub rms_mm: Option<(f32, f32)>,
+    pub usable: bool,
+}
+
+/// The settings a continued pass is captured with: its own fixed fields (scan mode, tracking,
+/// object, colour, motion, pitch), the current adjustable ones (exposure, gain, laser power).
+pub fn continued_config(pass: &ScanConfig, current: &ScanConfig) -> ScanConfig {
+    ScanConfig {
+        light: pass.light,
+        tracking: pass.tracking,
+        object: pass.object,
+        color_texture: pass.color_texture,
+        turntable_mode: pass.turntable_mode,
+        accuracy: pass.accuracy,
+        ..current.clone()
     }
 }
 
