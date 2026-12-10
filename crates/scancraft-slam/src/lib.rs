@@ -390,6 +390,24 @@ pub const POSE_LED_MIN_VIEW_SPREAD_MM: f32 = 4.0;
 /// Fewest registration surfels a frame with a fixed pose (dot pattern, markers) needs to be
 /// fused: laser-line frames have a few dozen.
 const MIN_FIXED_SURFELS: usize = 10;
+/// Along its line, a pose-led (laser-line) frame with a fixed pose is kept even below
+/// [`MIN_FIXED_SURFELS`] registration voxels when it covers at least this much surface: a short
+/// trace over a small part (5–10 mm is what the scan pattern gives there) is real geometry, and
+/// its pose comes from markers, so the voxel count only measured how much of the line happened
+/// to fall in view. Dense depth sources never reach this rule (they are not pose-led).
+pub const MIN_POSE_LED_TRACE_MM: f32 = 5.0;
+
+/// Longest extent of a set of points (bounding-box diagonal), mm: how much surface a line trace
+/// spans. Zero for an empty set.
+fn trace_length(points: &[(Vec3, Vec3)]) -> f32 {
+    let Some(&(first, _)) = points.first() else { return 0.0 };
+    let (mut lo, mut hi) = (first, first);
+    for (p, _) in points {
+        lo = lo.min(*p);
+        hi = hi.max(*p);
+    }
+    (hi - lo).length()
+}
 
 pub struct Tracker {
     pub config: TrackerConfig,
@@ -838,7 +856,10 @@ impl Tracker {
             // without a state change, so the lines were never fused and one frame without a pose
             // left the pass Lost for good (2026-12-04, Cross Lines + Color over USB).
             let fixed = matches!(self.hint, Some(PoseHint { kind: HintKind::Fixed, .. }));
-            if fixed && source.len() >= MIN_FIXED_SURFELS {
+            // A pose-led frame's pose comes from markers: what matters is that the trace covers
+            // some surface, not that 10 voxels of it are filled.
+            let long_trace = self.pose_led && trace_length(&oriented) >= MIN_POSE_LED_TRACE_MM;
+            if fixed && (source.len() >= MIN_FIXED_SURFELS || long_trace) {
                 // A pending seed cannot locate a frame this sparse: count it as a failed attempt,
                 // so the pass gets a frame of its own after `seed_max_frames` (as dense frames
                 // that do not fit the seed do) instead of staying Locating for good.
@@ -1247,10 +1268,18 @@ impl Tracker {
         let pose = self.current_pose;
         let dense = self.fusion_points.as_deref().unwrap_or(dense);
         let view = if self.config.noise.carve { depth.and_then(|d| FreeSpaceView::from_depth(d, self.config.noise.carve_block_px)) } else { None };
-        let thinned = VoxelMap::from_points(self.config.fusion_voxel_mm, dense.iter().copied());
+        // A pose-led (laser) frame is already sparse along its line (one sample per image row,
+        // ~0.2 mm apart at 300 mm): binning it into 0.3 mm cubes in the sensor frame keeps only
+        // one point per cube and rounds off a 0.2-0.3 mm relief edge. Those frames keep their
+        // samples; dense depth modes keep the thinning that merges repeated views.
+        let fused_points: Vec<(Vec3, Vec3)> = if self.pose_led {
+            dense.to_vec()
+        } else {
+            VoxelMap::from_points(self.config.fusion_voxel_mm, dense.iter().copied()).surfels().iter().map(|s| (s.position, s.normal)).collect()
+        };
         // Quantise normals before both live fusion and storage so a rebuilt model gets the exact
         // same inputs (confidence and borderline surface decisions cannot drift on reload).
-        let packed: Vec<PackedPoint> = thinned.surfels().iter().map(|s| PackedPoint::new(s.position, s.normal)).collect();
+        let packed: Vec<PackedPoint> = fused_points.iter().map(|&(p, n)| PackedPoint::new(p, n)).collect();
         let points: Vec<(Vec3, Vec3)> = packed.iter().map(PackedPoint::unpack).collect();
         let packed_reg: Vec<PackedPoint> = sample.iter().map(|&(p, n)| PackedPoint::new(p, n)).collect();
         let reg_points: Vec<(Vec3, Vec3)> = packed_reg.iter().map(PackedPoint::unpack).collect();
@@ -1575,6 +1604,68 @@ mod tests {
         assert_eq!((s.state, s.current_pose), (TrackingState::Lost, a), "a prior does not move the pose");
         assert_eq!(t.follow_pose(None).state, TrackingState::Lost);
         assert!(!t.has_model() && t.fused_points().is_empty() && t.keyframes().is_empty());
+    }
+
+    /// A 7 mm laser trace over a small part: 11 points, ~3 registration voxels of 2.5 mm, well
+    /// under `MIN_FIXED_SURFELS` but a real stretch of surface.
+    fn short_trace() -> PointCloud {
+        let mut cloud = PointCloud::new();
+        for k in 0..11 {
+            let x = -3.5 + 0.7 * k as f32;
+            cloud.push(Point3D::new([x, 100.0, 0.0]).with_normal([0.0, -1.0, 0.0]));
+        }
+        cloud
+    }
+
+    #[test]
+    fn a_short_pose_led_trace_fuses_when_the_pose_comes_from_markers() {
+        let cloud = short_trace();
+        let surfels = VoxelMap::from_points(TrackerConfig::default().registration_voxel_mm, cloud.points.iter().map(|p| (Vec3::from(p.position), Vec3::from(p.normal)))).surfels().len();
+        assert!(surfels < MIN_FIXED_SURFELS, "{surfels} registration surfels");
+        assert!(trace_length(&cloud.points.iter().map(|p| (Vec3::from(p.position), Vec3::from(p.normal))).collect::<Vec<_>>()) >= MIN_POSE_LED_TRACE_MM);
+
+        // Pose-led (laser lines) with a fixed pose: kept, because the trace covers 7 mm.
+        let mut laser = Tracker::new();
+        let s = laser.register_pose_led(&cloud, None, fixed(Transform::default()), true);
+        assert_eq!(s.state, TrackingState::Tracking);
+        assert!(s.keyframe.is_some(), "the first frame starts the world");
+        assert_eq!(laser.keyframes().len(), 1, "the short trace was fused");
+
+        // Dense depth with the same sparse cloud is unchanged: no pose-led rule applies, and a
+        // frame this sparse is not stored.
+        let mut depth = Tracker::new();
+        depth.register_with(&cloud, None, fixed(Transform::default()));
+        assert!(depth.keyframes().is_empty(), "a dense frame this sparse is still not stored");
+    }
+
+    /// A laser line over a 0.25 mm step, sampled every 0.2 mm: the step falls inside one 0.3 mm
+    /// fusion voxel, so thinning in the sensor frame would average the two levels there.
+    fn relief_line() -> PointCloud {
+        let mut cloud = PointCloud::new();
+        for k in 0..51 {
+            let x = -5.0 + 0.2 * k as f32;
+            let y = if x < -0.21 { 100.0 } else { 100.25 };
+            cloud.push(Point3D::new([x, y, 0.0]).with_normal([0.0, -1.0, 0.0]));
+        }
+        cloud
+    }
+
+    #[test]
+    fn a_laser_frame_keeps_its_relief_step_through_fusion() {
+        // What the old 0.3 mm sensor-frame thinning did to the same line, for the report.
+        let cloud = relief_line();
+        let thinned = VoxelMap::from_points(0.3, cloud.points.iter().map(|p| (Vec3::from(p.position), Vec3::from(p.normal))));
+        let inter = thinned.surfels().iter().filter(|s| s.position.y > 100.06 && s.position.y < 100.19).count();
+        println!("0.3 mm thinning: {} of {} samples kept, {inter} averaged across the step", thinned.len(), cloud.points.len());
+        let mut laser = Tracker::new();
+        laser.register_pose_led(&cloud, None, fixed(Transform::default()), true);
+        let pts = laser.keyframes()[0].sensor_points();
+        assert!(pts.len() >= 45, "kept {} of 51 samples", pts.len());
+        let levels = |lo: f32, hi: f32| pts.iter().filter(|(p, _)| (lo..=hi).contains(&p.y)).count();
+        assert!(levels(99.95, 100.05) >= 10, "the lower level survives");
+        assert!(levels(100.20, 100.30) >= 10, "the raised level survives");
+        let intermediate = pts.iter().filter(|(p, _)| p.y > 100.06 && p.y < 100.19).count();
+        assert_eq!(intermediate, 0, "{intermediate} points averaged across the 0.25 mm step");
     }
 
     #[test]
