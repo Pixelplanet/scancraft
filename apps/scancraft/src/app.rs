@@ -738,6 +738,9 @@ pub struct ScanCraftApp {
     /// changes: that choice covers what the capture adds, so the quit is confirmed once the
     /// capture has stopped ([`ScanCraftApp::capture_stopped_for_quit`]) instead of asking again.
     quit_after_stop: bool,
+    /// The preview was started by the app (on connect, after a capture stopped), not by the user:
+    /// it starts without its "Live preview" message, which would hide what just happened.
+    preview_auto: bool,
     /// Save All on quit: the tabs still to save, in order; quits when the last save worked.
     save_all_queue: Option<std::collections::VecDeque<usize>>,
     /// Set when the app should close the window (Save All finished).
@@ -1055,6 +1058,7 @@ impl ScanCraftApp {
             awaiting_save_as: false,
             quit_confirmed: false,
             quit_after_stop: false,
+            preview_auto: false,
             save_all_queue: None,
             close_window: false,
             show_history: false,
@@ -1540,6 +1544,17 @@ impl ScanCraftApp {
                 }
             }
         });
+    }
+
+    /// Starts the live preview on its own, so the camera views and the live AI mask show the
+    /// scanner working without a click: after connecting and after a capture stopped. Not while
+    /// the window is closing (a stop on the way to quitting).
+    pub(crate) fn auto_start_preview(&mut self) {
+        if self.close_window {
+            return;
+        }
+        self.start_preview();
+        self.preview_auto = self.preview_starting;
     }
 
     pub fn stop_preview(&mut self) {
@@ -2029,6 +2044,7 @@ impl ScanCraftApp {
                     if self.stage == Stage::Connect {
                         self.stage = Stage::Scan;
                     }
+                    self.auto_start_preview();
                 }
                 DeviceEvent::ConnectFailed(e) => {
                     self.connecting = false;
@@ -2036,6 +2052,7 @@ impl ScanCraftApp {
                 }
                 DeviceEvent::PreviewStarted(rx) => {
                     self.preview_starting = false;
+                    let auto = std::mem::take(&mut self.preview_auto);
                     if self.connection.is_none() || self.capture != Capture::Idle {
                         continue;
                     }
@@ -2044,10 +2061,13 @@ impl ScanCraftApp {
                     self.updates = Some(urx);
                     self.fps.clear();
                     self.rt.spawn(worker::preview_worker(rx, tx, Arc::clone(&self.live_ai)));
-                    self.say(Tone::Normal, "Live preview");
+                    if !auto {
+                        self.say(Tone::Normal, "Live preview");
+                    }
                 }
                 DeviceEvent::PreviewFailed(e) => {
                     self.preview_starting = false;
+                    self.preview_auto = false;
                     self.say(Tone::Error, format!("Preview failed: {e}"));
                 }
                 DeviceEvent::ScanStarted(rx, scan_config, start) => {
@@ -2226,6 +2246,7 @@ impl ScanCraftApp {
                     } else {
                         self.say(Tone::Normal, format!("Capture stopped · {}", point_count(points)));
                     }
+                    self.auto_start_preview();
                 }
                 DeviceEvent::ScanWorkerEnded { pass, segment, reason } => {
                     // Every worker ends after a stop (that is how a stop ends it); one that ends
@@ -4710,19 +4731,35 @@ impl ScanCraftApp {
 
     /// Hardware safety: stop the device on exit, bounded so a wedged device cannot hang exit.
     pub fn shutdown(&mut self) {
-        // Every tab is closed: locks released, bundles' working folders removed (the user saved
-        // or chose to quit without saving).
+        if let Some(task) = self.begin_shutdown(Arc::default()) {
+            let _ = self.rt.block_on(async { tokio::time::timeout(SHUTDOWN_WAIT + REMOVE_WAIT, task).await });
+        }
+    }
+
+    /// Starts what quitting has to do and may take seconds: every tab is closed (locks released
+    /// at once), then in the background the scanner is stopped and let go (bounded by
+    /// [`SHUTDOWN_WAIT`], so a wedged device cannot hang the quit) and the working folders are
+    /// removed (the user saved or chose to quit without saving). `step` says what it is doing,
+    /// for the window shown meanwhile. `None`: nothing to wait for.
+    pub fn begin_shutdown(&mut self, step: Arc<std::sync::Mutex<&'static str>>) -> Option<tokio::task::JoinHandle<()>> {
+        let mut staging = Vec::new();
         std::mem::take(&mut self.project.store).close();
-        remove_staging(self.project.staging.take());
+        staging.extend(self.project.staging.take());
         for tab in &mut self.tabs {
             std::mem::take(&mut tab.project.store).close();
-            remove_staging(tab.project.staging.take());
+            staging.extend(tab.project.staging.take());
         }
         // Disconnects started earlier (`disconnect()`) are waited for too, inside the same bound.
         let pending = std::mem::take(&mut self.disconnecting);
         let conn = self.connection.take();
-        if conn.is_some() || pending.iter().any(|h| !h.is_finished()) {
-            self.rt.block_on(async move {
+        let scanner = conn.is_some() || pending.iter().any(|h| !h.is_finished());
+        if !scanner && staging.is_empty() {
+            return None;
+        }
+        let say = move |s: &'static str| *step.lock().unwrap() = s;
+        Some(self.rt.spawn(async move {
+            if scanner {
+                say("Stopping the scanner and closing the connection");
                 let stop = async move {
                     for h in pending {
                         let _ = h.await;
@@ -4737,10 +4774,17 @@ impl ScanCraftApp {
                 if tokio::time::timeout(SHUTDOWN_WAIT, stop).await.is_err() {
                     log::warn!("Scanner shutdown timed out; the device may still be streaming");
                 }
-            });
-        }
+            }
+            if !staging.is_empty() {
+                say("Removing the working files");
+                let _ = tokio::task::spawn_blocking(move || staging.into_iter().for_each(|d| remove_staging(Some(d)))).await;
+            }
+        }))
     }
 }
+
+/// How long quitting waits for the working folders to be removed after the scanner stop.
+pub(crate) const REMOVE_WAIT: Duration = Duration::from_secs(30);
 
 /// How long quitting waits for the scanner's stop sequence (emitters off, streams closed): the USB
 /// stop alone may wait up to 6 s for its reader threads, plus a few shell round trips.
@@ -10058,6 +10102,37 @@ mod tests {
         assert!(app.tool.is_none() && app.object_picking.is_none());
         app.undo();
         assert!(!app.passes[1].is_cleaned() && app.passes[1].layer.len() == total);
+    }
+
+    #[test]
+    fn connecting_and_stopping_a_capture_start_the_live_preview_on_their_own() {
+        // The camera views and the live AI mask show the scanner working without a click.
+        let mut app = app();
+        app.connect_mock();
+        let pump = |app: &mut ScanCraftApp, what: &str, done: &dyn Fn(&ScanCraftApp) -> bool| {
+            let t0 = Instant::now();
+            while !done(app) {
+                assert!(t0.elapsed() < Duration::from_secs(60), "waited for {what}: {}", app.status);
+                app.poll_device_events();
+                app.poll_updates(&egui::Context::default());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        pump(&mut app, "the preview after connecting", &|a| a.previewing);
+        assert!(!app.status.contains("Live preview"), "the connect message stays: {}", app.status);
+        app.start_scan();
+        pump(&mut app, "the capture", &|a| a.capture == Capture::Running && !a.previewing);
+        app.stop_scan();
+        pump(&mut app, "the preview after the stop", &|a| a.capture == Capture::Idle && a.previewing);
+        assert!(app.status.contains("Capture stopped"), "{}", app.status);
+        app.close_window = true;
+        app.stop_preview();
+        app.start_scan();
+        pump(&mut app, "the second capture", &|a| a.capture == Capture::Running);
+        app.stop_scan();
+        pump(&mut app, "the second stop", &|a| a.capture == Capture::Idle);
+        app.poll_device_events();
+        assert!(!app.previewing && !app.preview_starting, "no preview on the way to quitting");
     }
 
     #[test]

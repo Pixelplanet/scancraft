@@ -565,18 +565,33 @@ impl ScannerDevice for RevopointDevice {
         let object = if crate::modes::full_field_preset(self.last_config.object).is_some() { self.last_config.object } else { ObjectType::General };
         let mode = Box::new(streams::FullField::new(object, self.calibration.clone())?);
         self.stream_light = LightSource::FullFieldHd;
-        self.start_stream(mode, None, move |frame| {
+        // The colour camera runs in the preview too whenever the connection has one, so the
+        // colour view and the live AI mask get frames before a scan (they waited forever when
+        // only scans opened the RGB stream).
+        let color_sync = (self.capabilities.has_rgb_camera && self.calibration.color.is_some()).then(|| Arc::new(crate::color_stream::ColorSync::default()));
+        let frame_sync = color_sync.clone();
+        self.start_stream(mode, None, move |mut frame| {
+            let color = match &frame_sync {
+                Some(sync) => sync.take_match(frame.timestamp_ms, Duration::from_millis(120)),
+                None => frame.color.take(),
+            };
             let preview = PreviewFrame {
                 frame_index: frame.frame_index,
                 timestamp_ms: frame.timestamp_ms,
                 average_distance_mm: centre_distance_mm(&frame),
                 imu: frame.imu.or_else(|| latest(&mut imu_rx)),
                 ir_image: frame.ir.map(|ir| ir.left),
-                rgb_image: frame.color.map(|c| c.image),
+                rgb_image: color.map(|c| c.image),
             };
             !matches!(tx.try_send(preview), Err(mpsc::error::TrySendError::Closed(_)))
         })
         .await?;
+        if let Some(sync) = color_sync {
+            // The depth preview keeps running if the RGB setup fails; it then shows no colour.
+            if let Err(e) = self.start_color_stream(sync, None).await {
+                log::warn!("RGB stream not started for the preview: {e}");
+            }
+        }
         Ok(rx)
     }
 
