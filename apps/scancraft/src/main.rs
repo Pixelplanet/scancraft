@@ -487,6 +487,7 @@ impl eframe::App for ScanCraft {
         self.app.poll_jobs();
         self.app.poll_device_events();
         self.app.poll_updates(&ctx);
+        self.app.step_view_ease(std::time::Instant::now());
         if let Some(script) = self.script.as_mut().filter(|s| s.active()) {
             script.tick(&mut self.app, &ctx);
         }

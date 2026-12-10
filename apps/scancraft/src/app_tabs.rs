@@ -139,6 +139,8 @@ impl ScanCraftApp {
         swap(&mut self.tool, &mut tab.tool);
         swap(&mut self.camera, &mut tab.camera);
         swap(&mut self.framed_radius, &mut tab.framed_radius);
+        // An eased reframe belongs to the view it started from.
+        self.view_follow = super::ViewFollow::default();
         swap(&mut self.settings.project_path, &mut tab.project_path);
         // A stopped pass waiting for its worker belongs to the project it was captured in.
         self.pending_final.clear();

@@ -32,6 +32,9 @@ pub(crate) mod project_ops;
 mod tab_ops;
 #[path = "app_marker_maps.rs"]
 pub(crate) mod marker_map_ops;
+#[path = "app_view.rs"]
+mod view_ops;
+pub use view_ops::ViewFollow;
 pub use orient_ops::{DatumKind, DatumPicking, OrientPreview, ScalePicking};
 pub use project_ops::MarkerUse;
 pub use tab_ops::{ClosePrompt, ProjectTab};
@@ -858,6 +861,8 @@ pub struct ScanCraftApp {
     pub display_menu: bool,
     /// Radius of the geometry when the view was last framed automatically (0: not yet).
     framed_radius: f32,
+    /// The automatic framing during a capture and its eased moves (`app_view.rs`).
+    pub view_follow: ViewFollow,
     pub status: String,
     /// A note shown with the next status message (appended to it, as a warning): which options
     /// of a later start were not used. It is kept while a job runs, whose result would replace
@@ -1124,6 +1129,7 @@ impl ScanCraftApp {
             point_size: 2.0,
             display_menu: false,
             framed_radius: 0.0,
+            view_follow: ViewFollow::default(),
             status: "Ready".to_string(),
             carried_note: None,
             session_note: None,
@@ -2183,6 +2189,7 @@ impl ScanCraftApp {
                         self.show_toast(format!("{name}: the accepted object is taken back, because new frames are coming in. Accept it again, or isolate the object, after the scan."));
                     }
                     self.active_pass = Some(id);
+                    self.begin_view_follow(verb == "Continuing");
                     self.selection = Some(Node::Pass(id));
                     self.paused_flag = Arc::new(AtomicBool::new(false));
                     self.live_ai_status = None;
@@ -2409,13 +2416,9 @@ impl ScanCraftApp {
                 pass.frames += 1;
                 pass.layer.append(project::place(u.new_points, &pass.meta.transform));
             }
-            // Frame the first points, and again whenever the scan has grown well past the view.
-            if let Some(b) = self.data_bbox().filter(|_| self.total_points() >= 500) {
-                if self.framed_radius == 0.0 || b.radius() > self.framed_radius * 1.6 {
-                    self.camera.fit_bounding_box(&b);
-                    self.framed_radius = b.radius().max(1.0);
-                }
-            }
+            // Frame the first points, and again whenever the scan has grown well past the view
+            // (robustly, eased, never once the user has moved the view: `app_view.rs`).
+            self.auto_frame(Instant::now());
         }
     }
 
@@ -4749,7 +4752,7 @@ impl ScanCraftApp {
 
     /// Keep the frame loop running while something is live.
     pub fn needs_repaint(&self) -> bool {
-        self.capture != Capture::Idle || self.previewing || self.preview_starting || self.connecting || self.discovering || self.busy.is_some()
+        self.capture != Capture::Idle || self.previewing || self.preview_starting || self.connecting || self.discovering || self.busy.is_some() || self.view_follow.easing()
     }
 
     /// Hardware safety: stop the device on exit, bounded so a wedged device cannot hang exit.
@@ -5089,7 +5092,8 @@ impl ScanCraftApp {
         }
         // A capture changes the project (also one that caught no point).
         self.next_generation += 1;
-        self.fit_view();
+        // Frames the result, unless the user moved the view during the capture.
+        self.view_after_capture();
         (points, kept_empty)
     }
 }
@@ -14484,6 +14488,176 @@ mod tests {
         assert_eq!(app.camera.eye, view(200.0).eye);
         app.jump_to_step(2);
         assert_eq!(app.camera.eye, view(300.0).eye);
+    }
+
+    // ------------------------------------------------------------ view during a capture
+
+    /// An evenly filled cube of `n` points: a stand-in for the object being scanned.
+    fn cube_points(n: usize, centre: Vec3, half: f32) -> Vec<Point3D> {
+        let side = (n as f32).cbrt().ceil() as usize;
+        let f = |v: usize| -half + 2.0 * half * (v as f32 + 0.5) / side as f32;
+        (0..side * side * side).take(n).map(|i| Point3D::new((centre + Vec3::new(f(i / (side * side)), f((i / side) % side), f(i % side))).to_array())).collect()
+    }
+
+    fn scan_update(points: Vec<Point3D>) -> ScanUpdate {
+        ScanUpdate {
+            ir_image: None,
+            depth_image: None,
+            color_image: None,
+            distance_mm: None,
+            tracking: None,
+            new_points: points,
+            keyframes: Vec::new(),
+            rgb_keyframes: Vec::new(),
+            ai_mask_overlay: None,
+            ai_status: None,
+            color_frame_index: None,
+            seed: None,
+            overlay: None,
+            rates: None,
+            track_basis: None,
+        }
+    }
+
+    /// A running capture of a new, empty pass `id` (the others hidden as at a real start),
+    /// fed through the scan update channel like the scan worker does.
+    fn start_view_capture(app: &mut ScanCraftApp, id: u32) -> mpsc::Sender<ScanUpdate> {
+        for p in &mut app.passes {
+            p.layer.visible = false;
+        }
+        add_fixed_pass(app, id, Vec::new(), Transform::default());
+        app.passes.last_mut().unwrap().meta.alignment = AlignState::Unaligned;
+        app.active_pass = Some(id);
+        app.capture = Capture::Running;
+        app.begin_view_follow(false);
+        let (tx, rx) = mpsc::channel(16);
+        app.updates = Some(rx);
+        tx
+    }
+
+    fn feed(app: &mut ScanCraftApp, tx: &mpsc::Sender<ScanUpdate>, points: Vec<Point3D>) {
+        tx.try_send(scan_update(points)).unwrap();
+        app.poll_updates(&egui::Context::default());
+    }
+
+    /// Lets an eased reframe run to its end.
+    fn settle_view(app: &mut ScanCraftApp) {
+        app.step_view_ease(Instant::now() + view_ops_ease() * 2);
+        assert!(!app.view_follow.easing());
+    }
+
+    fn view_ops_ease() -> Duration {
+        view_ops::EASE
+    }
+
+    fn distance(c: &Camera) -> f32 {
+        (c.eye - c.target).length()
+    }
+
+    #[test]
+    fn the_first_points_of_a_capture_are_framed_eased_in() {
+        let mut app = app();
+        let tx = start_view_capture(&mut app, 1);
+        let before = app.camera.clone();
+        let centre = Vec3::new(400.0, -150.0, 30.0);
+        feed(&mut app, &tx, cube_points(1000, centre, 40.0));
+        assert!(app.view_follow.easing(), "the first points start a reframe");
+        // Half way the camera is between the old view and the new one: no jump.
+        app.step_view_ease(Instant::now() + view_ops_ease() / 2);
+        let mid = app.camera.target;
+        assert!(mid.distance(before.target) > 5.0 && mid.distance(centre) > 5.0, "eased, not jumped: {mid:?}");
+        settle_view(&mut app);
+        assert!(app.camera.target.distance(centre) < 1.0, "framed on the points: {:?}", app.camera.target);
+        let dir = |c: &Camera| (c.eye - c.target).normalize();
+        assert!(dir(&app.camera).dot(dir(&before)) > 0.9999, "the view direction is kept");
+        assert!(distance(&app.camera) < distance(&before), "zoomed in on a 80 mm object");
+    }
+
+    #[test]
+    fn a_far_stray_or_a_misplaced_frame_does_not_reframe_the_view() {
+        let mut app = app();
+        let tx = start_view_capture(&mut app, 1);
+        let centre = Vec3::new(0.0, 0.0, 50.0);
+        feed(&mut app, &tx, cube_points(5000, centre, 50.0));
+        settle_view(&mut app);
+        let framed = app.camera.clone();
+        // 50 strays a metre away.
+        feed(&mut app, &tx, cube_points(50, centre + Vec3::new(1000.0, 0.0, 0.0), 5.0));
+        feed(&mut app, &tx, cube_points(1000, centre, 50.0));
+        settle_view(&mut app);
+        assert_eq!((app.camera.eye, app.camera.target), (framed.eye, framed.target), "strays move nothing");
+        // The scan grows to 100 000 points, then one misplaced frame of 3000 points lands 400 mm off.
+        for _ in 0..19 {
+            feed(&mut app, &tx, cube_points(5000, centre, 50.0));
+        }
+        settle_view(&mut app);
+        let framed = app.camera.clone();
+        feed(&mut app, &tx, cube_points(3000, centre + Vec3::new(0.0, 400.0, 0.0), 30.0));
+        settle_view(&mut app);
+        assert!(app.camera.target.distance(framed.target) < 1.0 && (distance(&app.camera) - distance(&framed)).abs() < 1.0, "a misplaced frame moves nothing: {:?} vs {:?}", app.camera.target, framed.target);
+        // A scan that really grows is followed.
+        feed(&mut app, &tx, cube_points(100_000, centre + Vec3::new(150.0, 0.0, 0.0), 200.0));
+        settle_view(&mut app);
+        assert!(distance(&app.camera) > distance(&framed) * 1.5, "the grown scan is framed again");
+    }
+
+    #[test]
+    fn a_view_the_user_moved_is_never_reframed_during_the_capture_nor_at_its_stop() {
+        let mut app = app();
+        let tx = start_view_capture(&mut app, 1);
+        let centre = Vec3::new(0.0, 0.0, 50.0);
+        feed(&mut app, &tx, cube_points(1000, centre, 40.0));
+        // The user orbits half way through the first reframe: the ease stops where it is.
+        app.step_view_ease(Instant::now() + view_ops_ease() / 2);
+        app.camera.orbit(0.4, 0.1);
+        app.step_view_ease(Instant::now() + view_ops_ease() / 2);
+        assert!(!app.view_follow.easing() && app.view_follow.touched, "camera input ends the ease");
+        let mine = app.camera.clone();
+        // The scan grows far past the view: still the user's view.
+        feed(&mut app, &tx, cube_points(20_000, centre, 300.0));
+        settle_view(&mut app);
+        assert_eq!((app.camera.eye, app.camera.target, app.camera.up), (mine.eye, mine.target, mine.up));
+        // A zoom, a preset or Fit count the same.
+        let mut app2 = ScanCraftApp::new(app.rt.clone(), StartConnection::None, None);
+        let tx2 = start_view_capture(&mut app2, 1);
+        feed(&mut app2, &tx2, cube_points(1000, centre, 40.0));
+        settle_view(&mut app2);
+        app2.camera.set_view_preset(CameraPreset::Top);
+        feed(&mut app2, &tx2, cube_points(20_000, centre, 300.0));
+        settle_view(&mut app2);
+        assert!(app2.view_follow.touched && app2.camera.eye.z > app2.camera.target.z && distance(&app2.camera) < 400.0, "the preset view stays");
+        // Stop leaves the user's view as it is.
+        app.finish_capture();
+        settle_view(&mut app);
+        assert_eq!((app.camera.eye, app.camera.target), (mine.eye, mine.target), "Stop does not reframe a view the user moved");
+    }
+
+    #[test]
+    fn stop_frames_an_untouched_scan_without_its_strays() {
+        let mut app = app();
+        let tx = start_view_capture(&mut app, 1);
+        let centre = Vec3::new(-200.0, 100.0, 40.0);
+        feed(&mut app, &tx, cube_points(20_000, centre, 50.0));
+        feed(&mut app, &tx, cube_points(100, centre + Vec3::new(0.0, 0.0, 900.0), 5.0));
+        app.finish_capture();
+        settle_view(&mut app);
+        assert!(app.camera.target.distance(centre) < 5.0, "framed on the object, not its strays: {:?}", app.camera.target);
+        assert!(distance(&app.camera) < 400.0, "{}", distance(&app.camera));
+    }
+
+    #[test]
+    fn each_capture_frames_its_own_first_points() {
+        let mut app = app();
+        let tx = start_view_capture(&mut app, 1);
+        feed(&mut app, &tx, cube_points(20_000, Vec3::new(0.0, 0.0, 50.0), 100.0));
+        app.finish_capture();
+        settle_view(&mut app);
+        // Pass 2 in its own frame, far from pass 1, which is hidden at its start.
+        let tx = start_view_capture(&mut app, 2);
+        let centre = Vec3::new(-800.0, 300.0, 0.0);
+        feed(&mut app, &tx, cube_points(729, centre, 20.0));
+        settle_view(&mut app);
+        assert!(app.camera.target.distance(centre) < 1.0, "pass 2 is framed at its start: {:?}", app.camera.target);
     }
 
     #[test]
