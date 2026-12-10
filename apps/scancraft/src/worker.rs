@@ -783,11 +783,24 @@ pub async fn scan_worker_in(
     // The pass is over: the pose smoother fuses the frames it still holds (one-sided fits, so no
     // frame is lost) and laser lines write the marker-verified pairings they collected since the
     // last save (and apply a refinement still running), so nothing collected is lost.
-    if let Ok(mut t) = tracker.lock() {
+    let tail_fused = if let Ok(mut t) = tracker.lock() {
         pipeline.finish(&mut t);
-    }
+        // These points are the held tail's; count them in the capture record like any other
+        // fused point (the surface itself is read from the tracker when the pass is taken).
+        t.flush();
+        t.take_new_points().len()
+    } else {
+        0
+    };
     if let Some((c, seg)) = capture.as_ref() {
         record_smoothed_poses(c, *seg, &pipeline.take_smoothed_poses());
+        if tail_fused > 0 {
+            if let Ok(mut log) = c.lock() {
+                if let Some(s) = log.record.captures.get_mut(*seg) {
+                    s.frames.fused_points += tail_fused as u64;
+                }
+            }
+        }
     }
     if let Some((c, seg)) = capture.as_ref() {
         if let Ok(mut log) = c.lock() {
@@ -868,6 +881,7 @@ fn record_smoothed_poses(capture: &crate::capture::SharedCapture, segment: usize
         return;
     }
     let Ok(mut log) = capture.lock() else { return };
+    let mut new_keyframes = 0u64;
     for p in poses {
         if let Some(row) = log.rows.iter_mut().rev().find(|r| r.segment == segment as u32 && r.frame == p.frame_index) {
             row.smoothed_rotation = Some(p.pose.rotation.to_array());
@@ -875,8 +889,17 @@ fn record_smoothed_poses(capture: &crate::capture::SharedCapture, segment: usize
             row.smoothed_window = p.window as u32;
             row.smoothed_outliers = p.outliers as u32;
             if let Some(id) = p.keyframe {
+                if row.keyframe.is_none() {
+                    new_keyframes += 1;
+                }
                 row.keyframe = Some(id);
             }
+        }
+    }
+    // The delayed frames' keyframes were not known when their rows were written.
+    if new_keyframes > 0 {
+        if let Some(s) = log.record.captures.get_mut(segment) {
+            s.frames.keyframes += new_keyframes;
         }
     }
 }

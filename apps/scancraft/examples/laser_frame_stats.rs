@@ -7,6 +7,10 @@
 //! `cargo run --release -p scancraft --example laser_frame_stats -- <pass dir> <out dir> [--online]`
 //!   `--online` calibrates the laser planes from the recording instead of using the planes the
 //!   session started with.
+//!   `NOISE_SPLIT=1` (with `REGIONS`, `PLANE_TOL`, `MIN_FRAME_POINTS`) finds the largest flat
+//!   regions of the fused surface and prints, per region, the scatter inside one frame and the
+//!   frame-to-frame offset std: the raw frames at their raw pose, at the smoothed pose (pose
+//!   smoothing on) and the fused surface.
 
 use std::io::Write;
 use std::path::PathBuf;
