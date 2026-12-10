@@ -240,6 +240,40 @@ fn a_candidate_is_kept_partly_when_only_part_of_it_lies_on_the_plane() {
     assert_eq!(pairing.unmatched_chains, 1);
 }
 
+#[test]
+fn a_partial_pairing_keeps_only_the_plane_band() {
+    // 30 points on the light plane and 10 points 0.9 mm off it: inside the old 2x keep band
+    // (1.2 mm) but outside the 0.6 mm band the pairing was judged on. A partial pairing keeps
+    // only the in-plane part, so 30 points come out, not 40.
+    let plane = light_plane();
+    let n = Vec3::from(plane.normal).normalize_or_zero();
+    let (d, nx, ny, nz) = (plane.offset, n.x, n.y, n.z);
+    let mut points = Vec::new();
+    for k in 0..30 {
+        let y = -15.0 + 30.0 * k as f32 / 29.0;
+        let x = (d - ny * y - nz * Z0) / nx;
+        points.push(Vec3::new(x, y, Z0));
+    }
+    for k in 0..10 {
+        let y = -15.0 + 30.0 * k as f32 / 9.0;
+        let x = (d - ny * y - nz * Z0) / nx;
+        points.push(Vec3::new(x, y, Z0) + n * 0.9);
+    }
+    let cand = scancraft_laser::stereo::Candidate { left: 0, right: 0, pixels: vec![(0.0, 0.0); 40], points };
+    let chain = scancraft_laser::chains::Chain { points: vec![(0.0, 0.0), (10.0, 20.0)], slope: 0.6, raw: Vec::new() };
+    let lines = scancraft_laser::FrameLines {
+        left: vec![chain.clone()],
+        right: vec![chain],
+        candidates: vec![cand],
+        geometry: geo(),
+        stats: Default::default(),
+    };
+    let mut depth = LaserLineDepth::with_planes(Pattern::Single, LaserPlaneSet { planes: vec![plane] });
+    let out = depth.process_prepared(&SensorFrame::new(7, 0), lines).expect("a frame");
+    assert_eq!(out.stats.partial_chains, 1);
+    assert_eq!(out.cloud.points.len(), 30, "only the 0.6 mm band is kept");
+}
+
 fn geo() -> scancraft_laser::stereo::Rectified {
     scancraft_laser::stereo::Rectified { f: F, cx_left: CX, cx_right: CX, cy: CY, baseline_mm: BASELINE }
 }
