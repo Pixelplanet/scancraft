@@ -714,10 +714,10 @@ pub(crate) fn ribbon_groups(app: &ScanCraftApp) -> Vec<RibbonGroup<'static>> {
                     rb(
                         "inset",
                         "inspect",
-                        "Camera Inset",
+                        "Camera View",
                         (!connected).then_some("Connect a scanner first"),
                         app.show_inset,
-                        "Show the camera image over the view while live",
+                        "Show the camera image and its settings over the 3D view",
                     ),
                 ],
             },

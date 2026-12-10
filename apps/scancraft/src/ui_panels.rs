@@ -1655,7 +1655,7 @@ fn scan_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
         };
         kit::row(ui, "Exposure", |ui| kit::value_text(ui, &exposure, true));
         kit::row(ui, "Depth", |ui| kit::value_text(ui, &format!("{:.0}–{:.0} mm", app.settings.min_mm, app.settings.max_mm), true));
-        let note = if app.connection.is_some() { "Set these in the camera view at the bottom left." } else { "Set these in the camera view once a scanner is connected." };
+        let note = if app.connection.is_some() { "Set these in the Camera View at the bottom left." } else { "Set these in the Camera View once a scanner is connected." };
         kit::note(ui, note);
         if app.connection.is_some() && !app.show_inset && kit::wide_button(ui, "Show Camera View", Button::Normal, true).clicked() {
             app.show_inset = true;
@@ -2357,8 +2357,28 @@ fn selection_section(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     }
 }
 
+/// The camera settings in one line, for the camera view when its settings are folded:
+/// "2.00 ms · gain 4 · 150–400 mm" (or automatic / preset exposure; the laser power in laser modes).
+pub fn camera_summary(app: &ScanCraftApp) -> String {
+    let control = app.camera_control();
+    let preset_only = matches!(control, CameraControl::Preset { .. });
+    let manual = app.connection.as_ref().is_none_or(|c| c.capabilities.manual_exposure) && !preset_only;
+    let mut parts = vec![if manual {
+        format!("{:.2} ms · gain {}", app.scan_config.depth_exposure_us as f32 / 1000.0, app.scan_config.depth_gain.clamp(1, 10))
+    } else if preset_only {
+        "Preset exposure".to_string()
+    } else {
+        "Automatic exposure".to_string()
+    }];
+    if matches!(app.scan_config.light, LightSource::CrossLines | LightSource::SingleLine) {
+        parts.push(format!("laser {}", app.scan_config.laser_power));
+    }
+    parts.push(format!("{:.0}–{:.0} mm", app.settings.min_mm, app.settings.max_mm));
+    parts.join(" · ")
+}
+
 /// Exposure, gain (laser power for the laser lines) and depth range, as the camera view shows
-/// them under the image. Scanners that expose automatically get a read-only line instead of
+/// them above the image. Scanners that expose automatically get a read-only line instead of
 /// sliders that would do nothing.
 pub fn camera_controls(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get();

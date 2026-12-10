@@ -1,5 +1,5 @@
 //! The full-bleed 3D view and everything floating over it: the ribbon cards, the navigation bar,
-//! the axis triad, the camera inset and the status pill (SolidCraft's floating layout).
+//! the axis triad, the camera view and the status pill (SolidCraft's floating layout).
 
 use std::sync::Arc;
 
@@ -12,17 +12,23 @@ use crate::app::{Capture, NavTool, ScanCraftApp, Tone};
 use crate::ui_panels;
 
 const TRIAD_RADIUS: f32 = 44.0;
-/// Default width of the camera view's image, points (1.6 x the first version's).
-pub const INSET_DEFAULT_W: f32 = 410.0;
-const INSET_MIN_W: f32 = 240.0;
+/// Default width of the camera view's image, points (5:4 like the IR and colour images). The
+/// view is one column: header, settings, image, legend.
+pub const INSET_DEFAULT_W: f32 = 288.0;
+pub(crate) const INSET_MIN_W: f32 = 220.0;
+pub(crate) const INSET_MAX_W: f32 = 400.0;
 const GAUGE_W: f32 = 26.0;
-/// Width of the controls column beside the image (wide layout).
-const INSET_CONTROLS_W: f32 = 250.0;
-/// Height the camera view adds to its image: header + legend (wide), + controls (stacked).
-const INSET_EXTRA_WIDE: f32 = 60.0;
-const INSET_EXTRA_STACKED: f32 = 205.0;
+/// Height of the camera view's header row.
+const INSET_HEADER_H: f32 = 26.0;
+/// Settings block height assumed before it was first drawn, and that of its one-line summary.
+const INSET_CONTROLS_H_GUESS: f32 = 200.0;
+const INSET_SUMMARY_H: f32 = 40.0;
+/// Inner margin left and right of the settings block.
+const INSET_SETTINGS_MARGIN: f32 = 6.0;
 /// Height of the marker legend under the camera image.
 const MARKER_LEGEND_H: f32 = 22.0;
+/// The camera view takes at most this share of the height under the ribbon.
+const INSET_HEIGHT_SHARE: f32 = 0.62;
 
 fn rgba(c: egui::Color32, a: u8) -> [u8; 4] {
     [c.r(), c.g(), c.b(), a]
@@ -344,14 +350,8 @@ pub fn central(app: &mut ScanCraftApp, root: &mut egui::Ui) {
         let inset_shown = app.show_inset && app.connection.is_some();
         let content_top = cards.bottom;
         let content_bottom = view.bottom() - kit::SHELL_GAP;
-        // Controls beside the image when the window is wide enough, else under it. The view may
-        // take at most 62 % of the height under the ribbon (the browser keeps the rest above it)
-        // and must leave the settings card its width.
-        let room_w = view.width() - ui_panels::PROPERTIES_WIDTH - 4.0 * kit::SHELL_GAP - GAUGE_W - 4.0 * kit::CARD_INSET;
-        let wide = room_w >= INSET_MIN_W + INSET_CONTROLS_W + 12.0;
-        let (side_w, extra_h) = if wide { (INSET_CONTROLS_W + 12.0, INSET_EXTRA_WIDE) } else { (0.0, INSET_EXTRA_STACKED) };
-        let max_w = (room_w - side_w).max(INSET_MIN_W).min(((content_bottom - content_top) * 0.62 - extra_h).max(INSET_MIN_W * 0.8) / 0.8);
-        app.inset_width = app.inset_width.clamp(INSET_MIN_W, max_w.max(INSET_MIN_W));
+        let (max_w, collapse_settings) = inset_size_limits(app, view.width(), content_bottom - content_top);
+        app.inset_width = app.inset_width.clamp(INSET_MIN_W, max_w);
         let inset_top = app.inset_rect.filter(|_| inset_shown).map(|r| r.top());
         let browser_bottom = inset_top.map_or(content_bottom, |top| top - kit::SHELL_GAP).max(content_top + 120.0);
         let browser_bounds = Rect::from_min_max(pos2(view.left() + kit::SHELL_GAP, content_top), pos2(view.left() + kit::SHELL_GAP + ui_panels::BROWSER_WIDTH, browser_bottom));
@@ -360,7 +360,7 @@ pub fn central(app: &mut ScanCraftApp, root: &mut egui::Ui) {
         let props_bounds = Rect::from_min_max(pos2(view.right() - kit::SHELL_GAP - ui_panels::PROPERTIES_WIDTH, props_top), pos2(view.right() - kit::SHELL_GAP, bar.top() - kit::SHELL_GAP - 30.0));
         ui_panels::properties(app, ctx, props_bounds);
         if inset_shown {
-            app.inset_rect = Some(camera_inset(app, ctx, pos2(view.left() + kit::SHELL_GAP, content_bottom), max_w, wide));
+            app.inset_rect = Some(camera_inset(app, ctx, pos2(view.left() + kit::SHELL_GAP, content_bottom), max_w, collapse_settings).card);
         } else {
             app.inset_rect = None;
         }
@@ -1093,20 +1093,69 @@ fn display_menu(app: &mut ScanCraftApp, ctx: &egui::Context, bar: Rect) {
     });
 }
 
-/// The camera view, anchored at its bottom-left corner `pos`: header with the IR / Depth switch,
-/// the image with marker rings and the distance gauge, the marker legend, then exposure / gain /
-/// depth range. The grip at the top right resizes it. Returns where it was drawn.
-fn camera_inset(app: &mut ScanCraftApp, ctx: &egui::Context, pos: egui::Pos2, max_w: f32, wide: bool) -> Rect {
+/// The largest image width the camera view may take in a view `view_w` wide with `content_h`
+/// under the ribbon, and whether its settings must fold to a summary line this frame because not
+/// even the smallest image fits with them. The card stays within [`INSET_HEIGHT_SHARE`] of the
+/// height (the browser keeps the rest above it) and leaves the settings card its width.
+pub(crate) fn inset_size_limits(app: &ScanCraftApp, view_w: f32, content_h: f32) -> (f32, bool) {
+    let room_w = view_w - ui_panels::PROPERTIES_WIDTH - 4.0 * kit::SHELL_GAP - GAUGE_W - 4.0 - 4.0 * kit::CARD_INSET;
+    // Header, the gaps round the image, the legend and the card's margins.
+    let fixed_h = INSET_HEADER_H + 2.0 + 4.0 + MARKER_LEGEND_H + 2.0 * kit::CARD_INSET;
+    let budget_h = content_h * INSET_HEIGHT_SHARE;
+    let controls_h = if app.inset_controls_h > 0.0 { app.inset_controls_h } else { INSET_CONTROLS_H_GUESS };
+    let fit_w = |extra: f32| ((budget_h - fixed_h - extra) / 0.8).min(room_w).min(INSET_MAX_W);
+    let collapse = fit_w(controls_h) < INSET_MIN_W;
+    let max_w = fit_w(if collapse { INSET_SUMMARY_H } else { controls_h }).max(INSET_MIN_W);
+    (max_w, collapse)
+}
+
+/// Where the parts of the camera view were drawn (the card for the layout; the rest for tests).
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct InsetLayout {
+    pub card: Rect,
+    /// The settings block (section header and controls, or the summary line).
+    pub settings: Rect,
+    /// The image area and the texture's fitted rectangle inside it (when an image is shown).
+    pub image: Rect,
+    pub fitted: Option<Rect>,
+    pub legend: Option<LegendLayout>,
+    /// The live AI mask's caption over the colour image, where it was drawn.
+    pub caption: Option<Rect>,
+    /// What a click or drag on the colour image asked of the live AI mask this frame.
+    pub live_action: Option<crate::live_ai::LiveAction>,
+}
+
+/// The marker legend's row and the right end of what it drew.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LegendLayout {
+    pub row: Rect,
+    pub ink_right: f32,
+}
+
+/// The camera view, anchored at its bottom-left corner `pos`, one column: header with the
+/// IR / Depth / Colour switch, the settings (exposure, gain, laser, depth range; a folding
+/// section, a summary line when folded), the image with marker rings and the distance gauge,
+/// then the marker legend. The grip at the top right resizes it.
+fn camera_inset(app: &mut ScanCraftApp, ctx: &egui::Context, pos: egui::Pos2, max_w: f32, collapse_settings: bool) -> InsetLayout {
     let t = Tokens::get();
     let w = app.inset_width;
     let h = w * 0.8;
+    let card_w = w + 4.0 + GAUGE_W;
     let live = app.capture != Capture::Idle || app.previewing;
+    let mut settings = Rect::NOTHING;
+    let mut image = Rect::NOTHING;
+    let mut fitted = None;
+    let mut legend = None;
+    let mut caption = None;
+    let mut live_action = None;
     let shown = egui::Area::new(egui::Id::new("camera_inset")).pivot(egui::Align2::LEFT_BOTTOM).fixed_pos(pos).order(egui::Order::Middle).show(ctx, |ui| {
         kit::frame(Surface::Panel).inner_margin(Margin::same(kit::CARD_INSET as i8)).show(ui, |ui| {
-            ui.set_width(w + GAUGE_W + 4.0 + if wide { INSET_CONTROLS_W + 12.0 } else { 0.0 });
+            ui.set_width(card_w);
             ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
             // Header: title and the IR / Depth / Colour switch (the grip sits in the top-right corner).
-            let (head, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
+            let (head, _) = ui.allocate_exact_size(vec2(ui.available_width(), INSET_HEADER_H), Sense::hover());
             ui.painter().text(pos2(head.left() + t.space_6, head.center().y), egui::Align2::LEFT_CENTER, "Camera", fonts::semibold(t.font_label), t.text);
             let has_depth = app.capture != Capture::Idle;
             let has_rgb = app.connection.as_ref().is_some_and(|c| c.capabilities.has_rgb_camera);
@@ -1129,10 +1178,29 @@ fn camera_inset(app: &mut ScanCraftApp, ctx: &egui::Context, pos: egui::Pos2, ma
                     };
                 }
             });
-            ui.add_space(2.0);
+            // Settings above the image, so the image (and the 3D view round the card) loses
+            // nothing to them at the side.
+            let top = ui.cursor().top();
+            let m = INSET_SETTINGS_MARGIN as i8;
+            egui::Frame::NONE.inner_margin(Margin { left: m, right: m, top: 0, bottom: 2 }).show(ui, |ui| {
+                kit::scope(ui, |ui| {
+                    let summary = |app: &ScanCraftApp, ui: &mut egui::Ui| kit::note(ui, &crate::ui_panels::camera_summary(app));
+                    if collapse_settings {
+                        summary(app, ui).on_hover_text("The window is too small for the camera settings beside the image: make it taller to change them here");
+                    } else if kit::section(ui, "camera_view_settings", "Settings", true, |ui| crate::ui_panels::camera_controls(app, ui)).is_none() {
+                        let _ = summary(app, ui);
+                    }
+                });
+            });
+            settings = Rect::from_min_max(pos2(ui.min_rect().left(), top), pos2(ui.min_rect().right(), ui.cursor().top()));
+            if !collapse_settings {
+                app.inset_controls_h = settings.height();
+            }
+            ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 let (img_rect, img_resp) = ui.allocate_exact_size(vec2(w, h), Sense::click_and_drag());
+                image = img_rect;
                 ui.painter().rect_filled(img_rect, t.radius_sm, t.control_fill);
                 let active_view = match app.inset_view {
                     crate::app::InsetView::Depth if has_depth => crate::app::InsetView::Depth,
@@ -1149,19 +1217,22 @@ fn camera_inset(app: &mut ScanCraftApp, ctx: &egui::Context, pos: egui::Pos2, ma
                         let size = tex.size_vec2();
                         let scale = (img_rect.width() / size.x).min(img_rect.height() / size.y);
                         let r = Rect::from_center_size(img_rect.center(), size * scale);
+                        fitted = Some(r);
                         ui.painter().image(tex.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), egui::Color32::WHITE);
                         if active_view == crate::app::InsetView::Ir {
                             if let Some(o) = &app.overlay {
                                 paint_marker_dots(ui.painter(), r, o);
                             }
                         } else if active_view == crate::app::InsetView::Color && app.settings.live_ai_segment {
-                            live_mask_gestures(app, ui, &img_resp, r);
-                            live_mask_caption(app, ui, r);
+                            live_action = live_mask_gestures(app, ui, &img_resp, r);
+                            caption = live_mask_caption(app, ui, r);
                         }
                     }
                     None => {
                         let text = if live { "Waiting for frames…" } else { "Start Live Preview or a capture to see the camera" };
-                        ui.painter().text(img_rect.center(), egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(t.font_body), t.text_dim);
+                        let galley = ui.painter().layout(text.to_string(), egui::FontId::proportional(t.font_body), t.text_dim, img_rect.width() - 16.0);
+                        let at = img_rect.center() - galley.size() * 0.5;
+                        ui.painter().galley(at, galley, t.text_dim);
                     }
                 }
                 let (gauge, _) = ui.allocate_exact_size(vec2(GAUGE_W, h), Sense::hover());
@@ -1171,27 +1242,14 @@ fn camera_inset(app: &mut ScanCraftApp, ctx: &egui::Context, pos: egui::Pos2, ma
                 };
                 let distance = app.distance_mm.filter(|_| live);
                 kit::distance_gauge(ui, gauge, distance, range, rec).on_hover_text("Distance to the surface; the green band is the scanner's recommended range, the track the depth range");
-                if wide {
-                    ui.add_space(8.0);
-                    ui.allocate_ui_with_layout(vec2(INSET_CONTROLS_W, h), egui::Layout::top_down(egui::Align::Min), |ui| {
-                        ui.set_width(INSET_CONTROLS_W);
-                        crate::ui_panels::camera_controls(app, ui);
-                    });
-                }
             });
             if let Some(o) = app.overlay.as_ref().filter(|_| live) {
-                ui.allocate_ui_with_layout(vec2(w + GAUGE_W + 4.0, MARKER_LEGEND_H), egui::Layout::top_down(egui::Align::Min), |ui| {
-                    ui.set_width(w + GAUGE_W + 4.0);
-                    marker_legend(ui, o);
+                ui.allocate_ui_with_layout(vec2(card_w, MARKER_LEGEND_H), egui::Layout::top_down(egui::Align::Min), |ui| {
+                    ui.set_width(card_w);
+                    legend = Some(marker_legend(ui, o));
                 });
-            } else if wide {
+            } else {
                 ui.add_space(4.0);
-            }
-            if !wide {
-                ui.add_space(t.space_4);
-                egui::Frame::NONE.inner_margin(Margin { left: 6, right: 6, top: 0, bottom: 2 }).show(ui, |ui| {
-                    crate::ui_panels::camera_controls(app, ui);
-                });
             }
         });
     });
@@ -1215,7 +1273,16 @@ fn camera_inset(app: &mut ScanCraftApp, ctx: &egui::Context, pos: egui::Pos2, ma
         }
         response.on_hover_text("Drag to resize the camera view");
     });
-    rect
+    InsetLayout { card: rect, settings, image, fitted, legend, caption, live_action }
+}
+
+/// The camera view drawn headless for layout tests, as [`central`] places it in a view
+/// `view_w` x `content_h` (under the ribbon): width clamped, settings folded when they must be.
+#[cfg(test)]
+pub(crate) fn camera_inset_for_test(app: &mut ScanCraftApp, ctx: &egui::Context, view_w: f32, content_h: f32) -> InsetLayout {
+    let (max_w, collapse) = inset_size_limits(app, view_w, content_h);
+    app.inset_width = app.inset_width.clamp(INSET_MIN_W, max_w);
+    camera_inset(app, ctx, pos2(kit::SHELL_GAP, content_h), max_w, collapse)
 }
 
 /// Marker colours: tracking (used for the pose), triangulated (3D, not used), detected only.
@@ -1263,8 +1330,9 @@ fn paint_marker_dots(painter: &egui::Painter, r: Rect, o: &scancraft_pipeline::I
     }
 }
 
-/// "Markers  ● 6 tracking  ● 3 in 3D  ○ 11 seen" under the camera image.
-fn marker_legend(ui: &mut egui::Ui, o: &scancraft_pipeline::ImageOverlay) {
+/// "Markers  ● 6 tracking  ● 3 in 3D, unused  ○ 11 seen" under the camera image; in a narrow
+/// camera view "● 6 tracking  ● 3 unused  ○ 11 seen" (the tooltip says the rest).
+fn marker_legend(ui: &mut egui::Ui, o: &scancraft_pipeline::ImageOverlay) -> LegendLayout {
     use scancraft_pipeline::OverlayKind;
     let t = Tokens::get();
     let (green, amber, grey) = marker_colours(&t);
@@ -1272,19 +1340,30 @@ fn marker_legend(ui: &mut egui::Ui, o: &scancraft_pipeline::ImageOverlay) {
     let painter = ui.painter();
     let font = egui::FontId::proportional(t.font_small);
     let cy = rect.center().y + 1.0;
-    let mut x = rect.left() + t.space_6;
-    let title = painter.text(pos2(x, cy), egui::Align2::LEFT_CENTER, "Markers", fonts::semibold(t.font_small), t.text);
-    x = title.right() + t.space_10;
     let tracking = o.count(OverlayKind::Tracking);
     let triangulated = o.count(OverlayKind::Triangulated);
     let seen = o.points.len();
-    for (n, label, colour, filled) in [(tracking, "tracking", green, true), (triangulated, "in 3D, unused", amber, false), (seen, "seen", grey, false)] {
+    let text_w = |s: String, f: egui::FontId| painter.layout_no_wrap(s, f, t.text).size().x;
+    let items_w = |unused: &str| -> f32 {
+        [format!("{tracking} tracking"), format!("{triangulated} {unused}"), format!("{seen} seen")].into_iter().map(|s| 12.0 + text_w(s, font.clone()) + t.space_10).sum()
+    };
+    let full_w = t.space_6 + text_w("Markers".into(), fonts::semibold(t.font_small)) + t.space_10 + items_w("in 3D, unused");
+    let compact = full_w > rect.width();
+    let mut x = rect.left() + t.space_6;
+    if !compact {
+        let title = painter.text(pos2(x, cy), egui::Align2::LEFT_CENTER, "Markers", fonts::semibold(t.font_small), t.text);
+        x = title.right() + t.space_10;
+    }
+    let unused = if compact { "unused" } else { "in 3D, unused" };
+    let mut ink_right = x;
+    for (n, label, colour, filled) in [(tracking, "tracking", green, true), (triangulated, unused, amber, false), (seen, "seen", grey, false)] {
         if filled {
             painter.circle_stroke(pos2(x + 4.0, cy), 4.0, egui::Stroke::new(2.0, colour));
         } else {
             painter.circle_stroke(pos2(x + 4.0, cy), 4.0, egui::Stroke::new(1.5, colour));
         }
         let r = painter.text(pos2(x + 12.0, cy), egui::Align2::LEFT_CENTER, format!("{n} {label}"), font.clone(), t.text_dim);
+        ink_right = r.right();
         x = r.right() + t.space_10;
     }
     let map_size = o.map.len();
@@ -1296,6 +1375,7 @@ fn marker_legend(ui: &mut egui::Ui, o: &scancraft_pipeline::ImageOverlay) {
         tip.push_str("\nThe scanner repeated the previous IR image: no new marker observation this frame.");
     }
     response.on_hover_text(tip);
+    LegendLayout { row: rect, ink_right }
 }
 
 /// GPU points for the marker map of the pass being captured (matched markers green) or of the
@@ -1619,7 +1699,7 @@ mod tests {
 
 /// Clicks on the live colour view while the AI mask is on: left click locks the object, Shift or
 /// right click marks background, a drag draws a box round the object.
-fn live_mask_gestures(app: &mut ScanCraftApp, ui: &egui::Ui, resp: &egui::Response, image: Rect) {
+fn live_mask_gestures(app: &mut ScanCraftApp, ui: &egui::Ui, resp: &egui::Response, image: Rect) -> Option<crate::live_ai::LiveAction> {
     use crate::live_ai::action_from_gesture;
     let shift = ui.input(|i| i.modifiers.shift);
     let id = resp.id.with("live-mask-drag");
@@ -1646,18 +1726,26 @@ fn live_mask_gestures(app: &mut ScanCraftApp, ui: &egui::Ui, resp: &egui::Respon
         app.trigger_live_ai(a);
     }
     resp.clone().on_hover_text("Click the object to lock the live AI mask · Shift or right click: this is background · drag: box round the object");
+    action
 }
 
-/// What the live mask needs from the user, over the colour image.
-fn live_mask_caption(app: &ScanCraftApp, ui: &egui::Ui, image: Rect) {
+/// What the live mask needs from the user, over the colour image: wrapped to the image's width
+/// and kept inside it. Returns where it was drawn.
+fn live_mask_caption(app: &ScanCraftApp, ui: &egui::Ui, image: Rect) -> Option<Rect> {
     let t = Tokens::get();
     let phase = app.live_ai.hud().phase;
     let text = match phase.message() {
         Some(m) => m,
         None if app.live_ai.is_enabled() => "Mask follows the object".to_string(),
-        None => return,
+        None => return None,
     };
     let colour = if phase.is_recording() { t.agent_ok } else { t.warning };
-    let pos = image.left_bottom() + vec2(6.0, -6.0);
-    ui.painter().text(pos, egui::Align2::LEFT_BOTTOM, text, egui::FontId::proportional(t.font_body), colour);
+    let galley = ui.painter().layout(text, egui::FontId::proportional(t.font_body), colour, (image.width() - 12.0).max(10.0));
+    let at = pos2(image.left() + 6.0, image.bottom() - 6.0 - galley.size().y);
+    let drawn = Rect::from_min_size(at, galley.size());
+    // A dark backing keeps the words readable on a bright frame.
+    let painter = ui.painter().with_clip_rect(image);
+    painter.rect_filled(drawn.expand(3.0), t.radius_sm, egui::Color32::from_black_alpha(140));
+    painter.galley(at, galley, colour);
+    Some(drawn)
 }

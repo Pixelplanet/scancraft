@@ -905,8 +905,12 @@ pub struct ScanCraftApp {
     pub overlay: Option<scancraft_pipeline::ImageOverlay>,
     /// Frame rates reported by the scan worker while capturing.
     pub rates: Option<FrameRates>,
-    /// Width of the camera view's image, points (the user resizes it; kept for the session).
+    /// Width of the camera view's image, points (the user resizes it; kept for the session,
+    /// clamped to the camera view's range every frame).
     pub inset_width: f32,
+    /// Height of the camera view's settings block last frame (0: not drawn yet), so the image is
+    /// sized to leave it room.
+    pub inset_controls_h: f32,
     /// Where the camera view was drawn last frame (the browser makes room for it).
     pub inset_rect: Option<egui::Rect>,
     /// Development and tests: record the simulator's streams into the project too (real
@@ -1148,6 +1152,7 @@ impl ScanCraftApp {
             overlay: None,
             rates: None,
             inset_width: crate::ui_viewport::INSET_DEFAULT_W,
+            inset_controls_h: 0.0,
             inset_rect: None,
             record_simulator: false,
             reserved_pass: None,
@@ -5730,9 +5735,10 @@ mod tests {
         let ctx = egui::Context::default();
         scancraft_ui::fonts::install(&ctx);
         let t = scancraft_ui::Tokens::get();
-        let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(250.0, 2000.0))), ..Default::default() };
+        // The settings column of the Camera View at its default width (image + gauge less margins).
+        let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(306.0, 2000.0))), ..Default::default() };
         let out = crate::test_frame::run_ui(&ctx, input, |ui| {
-            ui.set_width(250.0);
+            ui.set_width(306.0);
             scancraft_ui::kit::scope(ui, |ui| crate::ui_panels::camera_controls(&mut app, ui));
         });
         let mut widths: Vec<f32> = Vec::new();
@@ -5751,6 +5757,191 @@ mod tests {
         for w in &widths {
             assert!((w - first).abs() < 0.5, "one track length for the card's sliders: {widths:?}");
         }
+    }
+
+    // ------------------------------------------------------------ the Camera View card
+
+    /// One frame of the Camera View as `central` places it in a `view_w` x `content_h` view.
+    fn camera_view_frame(app: &mut ScanCraftApp, ctx: &egui::Context, events: Vec<egui::Event>, view_w: f32, content_h: f32) -> (crate::ui_viewport::InsetLayout, egui::FullOutput) {
+        let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(view_w, content_h + 20.0))), events, ..Default::default() };
+        let mut layout = None;
+        let out = crate::test_frame::run_ui(ctx, input, |_ui| {
+            layout = Some(crate::ui_viewport::camera_inset_for_test(app, ctx, view_w, content_h));
+        });
+        (layout.unwrap(), out)
+    }
+
+    /// Slider tracks drawn in a frame (thin rule-coloured bars).
+    fn slider_tracks(out: &egui::FullOutput) -> Vec<egui::Rect> {
+        let t = scancraft_ui::Tokens::get();
+        fn walk(shape: &egui::Shape, t: &scancraft_ui::Tokens, out: &mut Vec<egui::Rect>) {
+            match shape {
+                egui::Shape::Rect(r) if r.fill == t.dialog_rule && r.rect.height() <= 6.0 => out.push(r.rect),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, t, out)),
+                _ => {}
+            }
+        }
+        let mut rects = Vec::new();
+        for clipped in &out.shapes {
+            walk(&clipped.shape, &t, &mut rects);
+        }
+        rects
+    }
+
+    fn marker_overlay(n: usize) -> scancraft_pipeline::ImageOverlay {
+        use scancraft_pipeline::{OverlayKind, OverlayPoint};
+        let kinds = [OverlayKind::Tracking, OverlayKind::Triangulated, OverlayKind::Detected];
+        let points = (0..n).map(|i| OverlayPoint { x: 20.0 + 5.0 * i as f32, y: 100.0, radius: 3.0, kind: kinds[i % 3] }).collect();
+        scancraft_pipeline::ImageOverlay { width: 640, height: 512, points, map: Vec::new(), stale: false }
+    }
+
+    fn camera_view_app() -> (ScanCraftApp, egui::Context) {
+        let mut app = app();
+        simulator(&mut app, scancraft_driver::mock::MockMotion::default());
+        app.capture = Capture::Idle;
+        let ctx = egui::Context::default();
+        scancraft_ui::fonts::install(&ctx);
+        // No fade-in of the card: its colours are compared.
+        ctx.all_styles_mut(|s| s.animation_time = 0.0);
+        (app, ctx)
+    }
+
+    #[test]
+    fn camera_view_settings_sit_above_the_image_and_the_legend_below_it() {
+        let (mut app, ctx) = camera_view_app();
+        app.previewing = true;
+        app.overlay = Some(marker_overlay(12));
+        let mut last = None;
+        for _ in 0..3 {
+            last = Some(camera_view_frame(&mut app, &ctx, Vec::new(), 1600.0, 860.0));
+        }
+        let (l, out) = last.unwrap();
+        let tracks = slider_tracks(&out);
+        assert!(tracks.len() >= 4, "exposure, gain, near and far: {tracks:?}");
+        for r in &tracks {
+            assert!(r.bottom() <= l.image.top() && r.top() >= l.card.top(), "a slider above the image: {r:?} vs image {:?}", l.image);
+            assert!(r.left() >= l.card.left() && r.right() <= l.card.right(), "inside the card: {r:?} vs {:?}", l.card);
+        }
+        assert!(l.settings.bottom() <= l.image.top() + 0.5, "settings {:?} above image {:?}", l.settings, l.image);
+        let legend = l.legend.expect("a legend with markers");
+        assert!(legend.row.top() >= l.image.bottom() - 0.5 && legend.row.bottom() <= l.card.bottom() + 0.5, "legend under the image: {:?}", legend.row);
+        app.previewing = false;
+    }
+
+    #[test]
+    fn camera_view_default_footprint_is_small() {
+        let (mut app, ctx) = camera_view_app();
+        let content_h = 860.0;
+        let mut l = None;
+        for _ in 0..3 {
+            l = Some(camera_view_frame(&mut app, &ctx, Vec::new(), 1600.0, content_h).0);
+        }
+        let l = l.unwrap();
+        assert_eq!(app.inset_width, crate::ui_viewport::INSET_DEFAULT_W);
+        assert!(l.card.width() <= 330.0, "one column, about 326 pt wide: {:?}", l.card);
+        assert!(l.card.height() <= content_h * 0.62 + 1.0, "within 62 % of the height: {:?}", l.card);
+        assert!((l.image.width() / l.image.height() - 1.25).abs() < 0.01, "5:4 image: {:?}", l.image);
+        // Today's view was about 710 x 386 pt: less than 60 % of its area.
+        assert!(l.card.area() < 0.6 * 710.0 * 386.0, "{:?}", l.card);
+    }
+
+    #[test]
+    fn camera_view_width_is_clamped_to_its_range_and_settings_fold_in_a_small_window() {
+        let (mut app, ctx) = camera_view_app();
+        app.inset_width = 545.0; // a width the old, larger view allowed
+        let l = camera_view_frame(&mut app, &ctx, Vec::new(), 1900.0, 1400.0).0;
+        assert_eq!(app.inset_width, crate::ui_viewport::INSET_MAX_W);
+        assert!((l.image.width() - crate::ui_viewport::INSET_MAX_W).abs() < 0.5);
+        app.inset_width = 100.0;
+        camera_view_frame(&mut app, &ctx, Vec::new(), 1600.0, 860.0);
+        assert_eq!(app.inset_width, crate::ui_viewport::INSET_MIN_W);
+        // A short window: the settings fold to their summary rather than overflow.
+        let content_h = 520.0;
+        let (l, out) = camera_view_frame(&mut app, &ctx, Vec::new(), 1600.0, content_h);
+        assert!(slider_tracks(&out).is_empty(), "no sliders when folded");
+        assert!(l.settings.height() < 45.0, "one summary line: {:?}", l.settings);
+        assert!(l.card.height() <= content_h * 0.62 + 1.0, "{:?}", l.card);
+    }
+
+    #[test]
+    fn closed_camera_settings_show_a_summary_and_no_sliders() {
+        let (mut app, ctx) = camera_view_app();
+        app.scan_config.depth_exposure_us = 2000;
+        app.scan_config.depth_gain = 4;
+        app.settings.min_mm = 150.0;
+        app.settings.max_mm = 400.0;
+        camera_view_frame(&mut app, &ctx, Vec::new(), 1600.0, 860.0);
+        let (l, _) = camera_view_frame(&mut app, &ctx, Vec::new(), 1600.0, 860.0);
+        // Click the section's header ("Settings") to fold it.
+        let at = egui::pos2(l.settings.left() + 40.0, l.settings.top() + 12.0);
+        camera_view_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at), egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() }], 1600.0, 860.0);
+        camera_view_frame(&mut app, &ctx, vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }], 1600.0, 860.0);
+        let (closed, out) = camera_view_frame(&mut app, &ctx, Vec::new(), 1600.0, 860.0);
+        assert!(slider_tracks(&out).is_empty(), "folded: no sliders");
+        assert!(closed.settings.height() < l.settings.height() - 60.0, "{:?} vs {:?}", closed.settings, l.settings);
+        assert!(closed.card.height() < l.card.height() - 60.0 && (closed.image.bottom() - l.image.bottom()).abs() < 0.5, "the card gets shorter, the image stays at the bottom");
+        let summary = crate::ui_panels::camera_summary(&app);
+        assert_eq!(summary, "2.00 ms · gain 4 · 150–400 mm");
+        // The summary line is drawn.
+        fn texts(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| texts(s, out)),
+                _ => {}
+            }
+        }
+        let mut all = Vec::new();
+        for c in &out.shapes {
+            texts(&c.shape, &mut all);
+        }
+        assert!(all.iter().any(|t| t == &summary), "{all:?}");
+    }
+
+    #[test]
+    fn the_live_mask_caption_wraps_inside_the_image_and_the_legend_fits_at_the_minimum_width() {
+        let (mut app, ctx) = camera_view_app();
+        app.connection.as_mut().unwrap().capabilities.has_rgb_camera = true;
+        app.inset_width = crate::ui_viewport::INSET_MIN_W;
+        app.previewing = true;
+        app.settings.live_ai_segment = true;
+        app.inset_view = InsetView::Color;
+        app.color_texture = Some(ctx.load_texture("test_colour", egui::ColorImage::from_rgba_unmultiplied([1280, 1024], &vec![128u8; 1280 * 1024 * 4]), TextureOptions::LINEAR));
+        app.live_ai.publish_pass_off("Live AI mask needs the scanner's own depth in this mode and nothing is captured");
+        let (l, _) = camera_view_frame(&mut app, &ctx, Vec::new(), 1600.0, 860.0);
+        let image = l.fitted.expect("the colour frame");
+        let caption = l.caption.expect("the caption");
+        assert!(image.expand(0.5).contains_rect(caption), "caption {caption:?} inside image {image:?}");
+        assert!(caption.height() > 20.0, "a long message wraps to more lines: {caption:?}");
+        // The marker legend at the minimum width.
+        app.inset_view = InsetView::Ir;
+        app.overlay = Some(marker_overlay(120));
+        let (l, _) = camera_view_frame(&mut app, &ctx, Vec::new(), 1600.0, 860.0);
+        let legend = l.legend.expect("a legend");
+        assert!(legend.ink_right <= legend.row.right(), "legend fits: {legend:?}");
+        app.previewing = false;
+    }
+
+    #[test]
+    fn a_click_on_the_colour_image_gives_the_point_under_it() {
+        let (mut app, ctx) = camera_view_app();
+        app.connection.as_mut().unwrap().capabilities.has_rgb_camera = true;
+        app.previewing = true;
+        app.settings.live_ai_segment = true;
+        app.inset_view = InsetView::Color;
+        app.color_texture = Some(ctx.load_texture("test_colour", egui::ColorImage::from_rgba_unmultiplied([1280, 1024], &vec![128u8; 1280 * 1024 * 4]), TextureOptions::LINEAR));
+        camera_view_frame(&mut app, &ctx, Vec::new(), 1600.0, 860.0);
+        for (fx, fy) in [(0.5, 0.5), (0.25, 0.75)] {
+            let (l, _) = camera_view_frame(&mut app, &ctx, Vec::new(), 1600.0, 860.0);
+            let r = l.fitted.expect("the colour frame");
+            let at = egui::pos2(r.left() + fx * r.width(), r.top() + fy * r.height());
+            camera_view_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at), egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() }], 1600.0, 860.0);
+            let (l, _) = camera_view_frame(&mut app, &ctx, vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }], 1600.0, 860.0);
+            match l.live_action {
+                Some(crate::live_ai::LiveAction::Include { nx, ny }) => assert!((nx - fx).abs() < 1e-3 && (ny - fy).abs() < 1e-3, "({nx}, {ny}) for ({fx}, {fy})"),
+                other => panic!("a click locks the object: {other:?}"),
+            }
+        }
+        app.previewing = false;
     }
 
     #[test]
@@ -14669,7 +14860,7 @@ mod tests {
                 .into_iter()
                 .flat_map(|g| g.buttons)
                 .find(|b| b.id == "inset")
-                .expect("the Camera Inset button")
+                .expect("the Camera View button")
         };
         let b = inset(&app);
         assert!(!b.enabled, "no scanner, nothing to show");
