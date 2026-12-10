@@ -13,7 +13,7 @@ use std::time::Instant;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let capture = std::fs::read(&args[1]).expect("recording");
+    let capture = scancraft_driver::recording::read_file(&args[1]).expect("recording");
     let yaml = std::fs::read_to_string(&args[2]).expect("camparam.yaml");
     let tracking = match args.get(3).map(String::as_str) {
         Some("marker") => TrackingMode::Marker,

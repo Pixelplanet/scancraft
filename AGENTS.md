@@ -840,3 +840,11 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   live AI mask (test), a marker check that drops stored planes marks them online, and
   `laser_cross_classify CALIBRATE_TO` calibrates like the app. Workspace tests pass (app 491); the
   scraper replay is unchanged (median 0.21 mm from Revo's cloud). Live scanner checks still open.
+- 2026-12-10 (agent pool, branch `agent/j-20261210-153546-9e81`) — **Compressed raw recordings**
+  (`scan-sessions.md` §8): a USB laser scan at 104 fps wrote ~280 MB/s and a laptop SSD dropped 92
+  records. `RawRecorder` now compresses each record with zstd level 1 on 2-4 worker threads (only
+  when smaller; order kept) into a chunked file (8-byte header, 10-byte chunk headers); readers
+  (`recording::{open_span, open_file, read_file}`, `container::RecordReader`, `decode_recording*`,
+  the replay) take old plain files too, appending keeps a file's form, new optional counters
+  `bytes_in`, `records_compressed`, `compression_ratio`, `container` in capture.json. Synthetic laser
+  frames: ratio 2.5-5, 2 threads >= 580 MB/s in. Real sensor ratio and an MSVC build not checked.

@@ -12303,7 +12303,15 @@ mod tests {
         assert_eq!((raw_main.as_deref(), raw_rgb.as_deref()), (Some("raw.bin"), Some("raw_rgb.bin")));
         assert_eq!(counts.processed as usize, rows);
         assert!(counts.tracking > 20 && counts.received >= counts.processed, "{counts:?}");
-        assert!(bytes > 10 << 20, "raw bytes {bytes}");
+        // The recording is compressed: its file size is what raw_bytes() counts, the records' own
+        // size is `bytes_in`.
+        let (bytes_in, ratio) = {
+            let log = capture.lock().unwrap();
+            let main = &log.record.captures[0].recording;
+            (main.get("bytes_in").and_then(|b| b.as_u64()).unwrap_or(0), main.get("compression_ratio").and_then(|b| b.as_f64()).unwrap_or(0.0))
+        };
+        assert!(bytes_in > 10 << 20, "record bytes {bytes_in}");
+        assert!(bytes > 1 << 20 && bytes < bytes_in && ratio > 1.0, "file bytes {bytes}, ratio {ratio}");
         assert_eq!(app.passes[0].meta.raw_recording.as_deref(), Some("pass-1/raw.bin"));
         // Unsaved: recorded into the staging folder under the working-folder root.
         let staging = app.project.staging.clone().expect("a staging folder");

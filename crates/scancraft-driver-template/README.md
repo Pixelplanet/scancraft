@@ -16,7 +16,8 @@ the short version.
   265 mm, plus an IR image and a device millisecond timestamp. Depth intrinsics come from
   `render_frame`.
 - `set_recording` + `start_scan` write the frames it sends to `pass-<id>/raw.bin` in a small
-  self-describing format (`TMPL`, `u32` length, payload) through `RawRecorder`, and
+  self-describing format (`TMPL`, `u32` length, payload) through `RawRecorder` (the file is the compressed chunked form: read it with
+  `scancraft_driver::recording::open_file`), and
   `recording_info` describes the format, the calibration and the files for `capture.json`.
 - `stop_scan` / `disconnect` end the stream task; the frame channel closes. Pause stops frames,
   resume continues them.

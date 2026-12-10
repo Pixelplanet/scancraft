@@ -14,7 +14,7 @@ use std::path::PathBuf;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let rec = std::fs::read(&args[1]).expect("recording");
+    let rec = scancraft_driver::recording::read_file(&args[1]).expect("recording");
     let calib = PathBuf::from(&args[2]);
     let out = PathBuf::from(&args[3]);
     let first: usize = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(0);

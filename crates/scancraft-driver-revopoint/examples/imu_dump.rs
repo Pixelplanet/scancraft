@@ -5,7 +5,7 @@
 use scancraft_driver_revopoint::{FrameDecoder, FrameLayout, PacketParser};
 
 fn main() {
-    let capture = std::fs::read(std::env::args().nth(1).expect("capture")).unwrap();
+    let capture = scancraft_driver::recording::read_file(std::env::args().nth(1).expect("capture")).unwrap();
     let mut parser = PacketParser::default();
     parser.push(&capture);
     let mut decoder = FrameDecoder::new(FrameLayout::DepthIrPair, 640, 512);

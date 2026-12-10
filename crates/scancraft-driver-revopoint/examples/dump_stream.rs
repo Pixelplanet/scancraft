@@ -21,7 +21,7 @@ fn main() {
     let dump_frame: usize = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(0);
     std::fs::create_dir_all(&out_dir).unwrap();
 
-    let data = std::fs::read(input).unwrap();
+    let data = scancraft_driver::recording::read_file(input).unwrap();
     let mut dec = QuickLzDecompressor::new();
     let mut buf = vec![0u8; 8 * 1024 * 1024];
     let mut pos = 0usize;

@@ -185,7 +185,9 @@ Project folder (form A): `<name>.scancraft`, the project file (JSON: passes, mod
 
 ```text
 pass-<id>/raw.bin          main wire stream (POP 4: the media packets as received, framing
-                           u32 0x11223344, u32 length, packet; simulator: its own records)
+                           u32 0x11223344, u32 length, packet; simulator: its own records);
+                           since 2026-12-10 a chunked, compressed file, see below (older
+                           plain files read as before)
 pass-<id>/raw_rgb.bin      colour wire stream (POP 4: JPEG + u32 time stamp per packet)
 pass-<id>/capture.json     capture record: app (version, git commit, dirty, profile, target),
                            device (vendor, model, firmware, transport kind, resolutions, IMU
@@ -238,7 +240,7 @@ for it and the interface does not stay "capturing". A Stop pressed while a captu
 starting also stops the stream that start opens: the stop task can reach the device before the
 start task, and one `ScanStopped` follows either way.
 
-The raw files are recorded while scanning (writer thread, queue bounded at 192 MB; a full queue
+The raw files are recorded while scanning (compression threads and one writer thread, queue bounded at 192 MB of input; a full queue
 drops records and counts them, it never blocks the stream: HANDOFF §3). They go into the project
 folder, a bundle's working folder, or for a project not saved yet a staging folder under the
 working-folder root that the first save moves into the project. They belong to the bundle item
@@ -249,6 +251,115 @@ processing parameters, the processing history (the steps of each session, oldest
 build that saved it. Every addition is optional: older projects open as before, and the previous
 build opens these projects (it keeps `notes` as an unknown field and ignores the new files; it
 does not copy them when saving elsewhere). Replay: HANDOFF §4 "Replaying a pass".
+
+### Compressed raw recordings (2026-12-10)
+
+**Why.** A POP 4 laser scan over USB runs at about 104 fps (device frame time 7000 µs) and each
+frame is a YUY2 1280x1024 image of 2.6 MB: the raw recording came to about 280 MB/s, 13.4 GB in
+48 s, and a laptop SSD dropped 92 of 5189 records. A laser frame is almost black (a few thin
+bright lines, marker dots, sensor noise), so it compresses well.
+
+**What is written.** `RawRecorder` (`crates/scancraft-driver/src/recording/`) compresses each
+record with zstd level 1 on worker threads (default: half the logical processors, 2 to 4;
+`SCANCRAFT_RECORD_THREADS=<n>`), puts the results back in order and writes them on the one writer
+thread. The stream thread only queues a record, as before. A record is stored compressed **only
+when that is smaller**; Wi-Fi QuickLZ / JPEG packets and the MJPG colour stream are stored as they
+are (10 bytes of chunk header each, no compression time on the reading side). A new file is:
+
+```text
+8 bytes   8E 'S' 'C' 'R' 'A' 'W' 'Z' 01        file header (last byte: container version)
+then one chunk per pushed record:
+  u8   codec        0 = stored (payload is the record), 1 = zstd
+  u8   flags        0
+  u32  payload_len  little endian
+  u32  record_len   the record's length once decoded
+  ..   payload
+```
+
+The first byte is not ASCII and no wire stream starts with it (POP 4 packets start `44 33 22 11`),
+so a reader tells the forms apart from the first 8 bytes. `SCANCRAFT_RECORD_COMPRESS=0` writes the
+old plain form again. The code is `recording/container.rs`.
+
+**Reading.** `container::RecordReader` (any `Read`) gives the plain byte stream of the driver's
+records for both forms, bit-identical to what was pushed; a chunked file whose last chunk was cut
+off (a crash) reads up to the last whole chunk; a damaged chunk header or a newer container version
+is an error. `recording::open_span(path, start, len)` / `open_file` / `read_file` open a file or a
+session's part of it. The replay (`apps/scancraft/src/replay.rs`), `offline::decode_recording*` (so
+every analysis tool that passes a file or slice) and the simulator's decoder
+(`mock::decode_recording`) all go through it, so old recordings on users' disks keep replaying.
+Tools that read a recording as bytes use `recording::read_file`.
+
+**Appending (a continued pass).** The form of an existing file is kept: a chunked file continues
+with chunks (a half-written last chunk from a crash is cut off first, a warning in the log); a
+plain file gets plain bytes again, never a header in the middle. A new or empty file is chunked; the file header is written with the first record, so a recording that never got a record is an empty file (0 bytes, `records_written` 0). A record over 1 GiB (the chunk limit) is dropped and counted.
+Session byte ranges in `capture.json` stay file offsets: `start_offset` is the file size when the
+session began and `start_offset + bytes_written` where it ended (a new file's 8 header bytes are
+part of its first session), so a session's span starts and ends on a chunk boundary and the replay
+needs no change in how it finds it.
+
+**Counters.** `bytes_written` is, as before, the bytes written to the file (now compressed, headers
+included: that is what the Save card shows as the recording's size and what the spans use). New
+optional fields in `RecordStats` / the capture record's `recording` block: `bytes_in` (record
+bytes of the written records), `records_compressed`, `compression_ratio` (`bytes_in /
+bytes_written`) and `container` (`"chunked-1"` or `"plain"`). `bytes_dropped` and
+`max_queued_bytes` count input (record) bytes, and the queue limit (192 MB) is on input bytes
+that were pushed and not yet written, so a slow disk still drops records instead of blocking, but
+only after the compression has had its say. Records written before this change have none of the
+new fields and read as plain.
+
+**Codec choice.** Measured here (6 logical processors, one thread, in memory, 12 synthetic
+2.6 MB frames per row; `lz4_flex` 0.14 and `zstd` 0.14 from a scratch crate, not in the repo):
+
+| frames | lz4_flex ratio | lz4 compress / decompress MB/s | zstd 1 ratio | zstd 1 compress / decompress MB/s |
+| --- | ---: | ---: | ---: | ---: |
+| laser, noise 0.7 | 2.32 | 470 / 1550 | 5.03 | 425 / 892 |
+| laser, noise 1.5 | 2.08 | 635 / 1980 | 3.96 | 294 / 1126 |
+| laser, noise 3 | 1.90 | 467 / 1830 | 2.97 | 285 / 1206 |
+| all noise | 1.00 | 1590 / 4390 | 1.00 | 1980 / 4840 |
+| bright full-field-like | 1.00 | 1350 / 4470 | 1.41 | 924 / 1258 |
+
+lz4 is a plain LZ coder: it cannot use the sensor noise's skewed byte distribution, which is
+most of what is left in a dark frame, so it stops near 2x where zstd's entropy stage gets 3-5x.
+At the same CPU per byte that is half the disk traffic, which is the point (the disk is the
+bottleneck). zstd (C library, builds with `cc`; the workspace already builds `libsqlite3-sys` the
+same way for Windows, and it built on Linux here; **not built on MSVC in this sandbox**) was
+chosen over the pure-Rust `lz4_flex`; the codec byte of a chunk leaves room for another codec.
+
+**Throughput of the recorder** (`cargo run --release -p scancraft-driver --example record_compress
+-- <folder> [frames]`, 60 frames per run, flat out, written to a tmpfs-like folder with a final
+`sync_data`, so the disk was not the limit; MB/s is record bytes per second in):
+
+| frames | ratio | 1 thread | 2 threads | 3 threads | 4 threads | 6 threads |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| laser, noise 0.7 | 5.01 | 475 | 925 | 1179 | 1503 | 1809 |
+| laser, noise 1.5 | 3.94 | 441 | 772 | 1107 | 1509 | 1609 |
+| laser, noise 3 | 2.96 | 327 | 580 | 886 | 1043 | 1201 |
+| laser, noise 6 | 2.50 | 338 | 595 | 776 | 953 | 990 |
+| all noise (worst case) | 1.00 | 1133 | 1105 | 1229 | 1215 | 1133 |
+| bright full-field-like | 1.41 | 901 | 1416 | 1771 | 1384 | 1389 |
+
+Paced like the USB laser scan (104 frames/s = 273 MB/s of input for 10 s, default threads = 3 on
+this machine, same example):
+
+| frames | compression | records dropped | most queued | ratio | MB/s written |
+| --- | --- | ---: | ---: | ---: | ---: |
+| laser, noise 1.5 | off | 0 | 3 MB | 1.00 | 257 |
+| laser, noise 1.5 | zstd | 0 | 10 MB | 3.94 | 67 |
+| laser, noise 6 | off | 0 | 13 MB | 1.00 | 257 |
+| laser, noise 6 | zstd | 0 | 16 MB | 2.50 | 105 |
+
+(The drive here keeps up with 257 MB/s, so the "off" rows show no drops either; on the user's
+laptop SSD they did. What the table shows is that compression keeps up with the stream and
+writes 2.4-4x less.)
+
+So 2 threads reach 400 MB/s of input on every laser-like case and 280 MB/s (the 104 fps stream)
+needs a bit under one core at noise 1.5; the written rate at that stream is then about 70 MB/s
+(ratio 4) instead of 280 MB/s. The noise level of the real sensor decides the ratio and is the
+unknown: the synthetic frames are a model (`recording/synth.rs`), not a capture, so check
+`compression_ratio` in the next real recording's `capture.json`. Decompression is 700-1000 MB/s
+per thread, so a replay is not slowed noticeably. Compression threads compete with the tracker for
+processors on a laptop; the default of 2-4 keeps that to what the stream needs (idle threads cost
+nothing).
 
 Bundle (form B): `<name>.scancraftz`, a plain ZIP64 of the same layout, entries stored, the project file first and a manifest (`scancraft-bundle.json`: contents, size and SHA-256 per entry) last. Which items go in is a setting (`scancraft_io::bundle::BundleContents`, table in [open-issues.md](../open-issues.md) 4.1). A bundle is opened into a working folder (`scancraft_io::workdir`, a temporary form A under a configurable root) and saved back with unchanged entries copied raw from the old bundle. Lock files (`.scancraft.lock` in a project folder, `<bundle>.lock` beside a bundle) keep two apps from saving over each other. Code: `crates/scancraft-io/src/{project,bundle,workdir,lock,fsutil}.rs`.
 

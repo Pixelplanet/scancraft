@@ -110,7 +110,7 @@ fn main() {
 }
 
 fn load_frames(path: &str, layout: FrameLayout, mode: &mut dyn ModeStream) -> Vec<SensorFrame> {
-    let data = std::fs::read(path).unwrap();
+    let data = scancraft_driver::recording::read_file(path).unwrap();
     let spec = mode.spec();
     let mut parser = PacketParser::default();
     parser.push(&data);

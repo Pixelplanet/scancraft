@@ -1164,7 +1164,9 @@ async fn check_recording(device: &mut dyn ScannerDevice, options: &ConformanceOp
         bad.push("the recording writer did not finish after stop_scan".into());
     }
     let bytes = stats.bytes_written.load(Ordering::Relaxed);
-    if bytes == 0 {
+    // File bytes alone say nothing: a recorder that was opened writes no bytes until a record
+    // arrives, but a header-only file must never count as a recording either.
+    if stats.records_written.load(Ordering::Relaxed) == 0 {
         bad.push("the recording is empty".into());
     }
     let info = device.recording_info(&config);
@@ -1454,6 +1456,16 @@ mod tests {
         assert!(outcome(&report, "recording").detail.contains("recording"), "{report}");
     }
 
+    /// An opened recorder that never gets a record writes nothing: no bytes, and the check says so.
+    #[tokio::test]
+    async fn an_open_but_silent_recorder_is_caught() {
+        let mut options = fast_options();
+        options.check_recording = true;
+        let report = run_device(&mut FlawedDevice::new(Flaw::RecordingSilent), &options).await;
+        assert_eq!(outcome(&report, "recording").outcome, CheckOutcome::Fail, "{report}");
+        assert!(outcome(&report, "recording").detail.contains("the recording is empty"), "{report}");
+    }
+
     #[tokio::test]
     async fn a_disconnect_that_leaves_the_stream_open_is_caught() {
         let report = run_device(&mut FlawedDevice::new(Flaw::DisconnectIgnored), &fast_options()).await;
@@ -1491,6 +1503,8 @@ mod tests {
         StopIgnored,
         ParameterAlwaysOk,
         RecordingLost,
+        /// Opens the recorder but never pushes a record.
+        RecordingSilent,
         DisconnectIgnored,
     }
 
@@ -1500,6 +1514,8 @@ mod tests {
         flaw: Flaw,
         info: DeviceInfo,
         capabilities: ScannerCapabilities,
+        /// The recorder `Flaw::RecordingSilent` opens and never feeds.
+        silent: Option<crate::recording::RawRecorder>,
     }
 
     impl FlawedDevice {
@@ -1521,7 +1537,7 @@ mod tests {
                     .push((LightSource::VcselRapid, Availability::Available)),
                 _ => {}
             }
-            Self { inner, flaw, info, capabilities }
+            Self { inner, flaw, info, capabilities, silent: None }
         }
     }
 
@@ -1633,6 +1649,17 @@ mod tests {
         fn set_recording(&mut self, target: Option<RecordingTarget>) -> bool {
             if self.flaw == Flaw::RecordingLost {
                 target.is_some()
+            } else if self.flaw == Flaw::RecordingSilent {
+                match target {
+                    Some(t) => {
+                        self.silent = crate::recording::RawRecorder::open(&t.main, t.append, t.main_stats.clone(), t.queue_bytes).ok();
+                        self.silent.is_some()
+                    }
+                    None => {
+                        self.silent = None;
+                        true
+                    }
+                }
             } else {
                 self.inner.set_recording(target)
             }

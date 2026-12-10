@@ -110,7 +110,7 @@ Read these files before writing code — they are short and are the real specifi
 - `crates/scancraft-driver/src/modes.rs` — the scan / tracking / object vocabulary
 - `crates/scancraft-core/src/frame.rs` — `DepthMap`, `PinholeIntrinsics`, `SensorFrame`, `PreviewFrame`, colour, IR, stereo
 - `crates/scancraft-core/src/imu.rs` — `ImuSample`
-- `crates/scancraft-driver/src/recording.rs` — `RecordingTarget`, `RawRecorder`, `RecordingInfo`
+- `crates/scancraft-driver/src/recording/mod.rs` — `RecordingTarget`, `RawRecorder`, `RecordingInfo`
 - `crates/scancraft-pipeline/src/lib.rs` — `pipeline_for`, `DepthSource`, `PassPipeline`
 - `crates/scancraft-slam/src/` — the tracker that consumes the points
 
@@ -347,7 +347,7 @@ that works.
 ### 3.8 Recording and replay
 
 A real driver should record what it receives so a pass can be decoded and processed again offline
-(`--replay-pass`). The contract is in `crates/scancraft-driver/src/recording.rs`:
+(`--replay-pass`). The contract is in `crates/scancraft-driver/src/recording/mod.rs`:
 
 - `set_recording(Some(target))` is called before `start_scan`; the target names `pass-<id>/raw.bin`
   and `raw_rgb.bin` (or the tool's `SCANCRAFT_RECORD_DIR` files). Return `false` only if the
@@ -355,6 +355,11 @@ A real driver should record what it receives so a pass can be decoded and proces
 - In `start_scan`, open a `RawRecorder` for the target and `push` each record. It writes on a
   background thread and drops records when the disk cannot keep up; it never slows the stream.
   Push the **bytes the device sent** if you can; re-encoding a decoded frame is second best.
+  The recorder compresses each record (zstd, only when it shrinks) into a chunked file, so
+  **read your recording back through `scancraft_driver::recording::container::RecordReader`** (or
+  `recording::{open_span, open_file, read_file}`), never as raw file bytes; it also reads files
+  written before the compression. A record is one `push`: keep it a unit your decoder can parse
+  from the plain stream. `scan-sessions.md` §8 has the format.
 - `recording_info(config)` describes the stream layout, the setup commands and the calibration
   files, and lists the files written. The app saves it as `capture.json` beside the recording.
 - Replaying a pass needs a decoder for your `stream.format` in
