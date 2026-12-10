@@ -52,6 +52,8 @@ mod ui_panels;
 mod ui_shell;
 mod ui_viewport;
 mod worker;
+#[cfg(test)]
+mod worker_speed;
 
 use std::sync::Arc;
 
