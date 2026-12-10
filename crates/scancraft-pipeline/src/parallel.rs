@@ -86,6 +86,14 @@ impl ParallelFrames {
     /// `window` is the most frames in flight (submitted and not yet returned); at least 1.
     /// `thread_name` is the prefix of the worker thread names, for profiling.
     pub fn new(preparer: Box<dyn FramePreparer>, workers: usize, window: usize, thread_name: &str) -> Self {
+        Self::with_wakeup(preparer, workers, window, thread_name, None)
+    }
+
+    /// [`new`](Self::new) with a callback every worker runs after it has handed a result back, so
+    /// an async caller can wait for "a frame is ready" next to "a device frame arrived" instead of
+    /// blocking in [`next`](Self::next) (`tokio::sync::Notify::notify_one` is what the app passes).
+    /// It runs on the worker thread: keep it short and never block in it.
+    pub fn with_wakeup(preparer: Box<dyn FramePreparer>, workers: usize, window: usize, thread_name: &str, wakeup: Option<Arc<dyn Fn() + Send + Sync>>) -> Self {
         let queue = Arc::new(Queue { jobs: Mutex::new(VecDeque::new()), ready: Condvar::new(), stop: AtomicBool::new(false) });
         let (done_tx, done) = mpsc::channel::<Done>();
         let preparer: Arc<dyn FramePreparer> = Arc::from(preparer);
@@ -95,6 +103,7 @@ impl ParallelFrames {
                 let queue = Arc::clone(&queue);
                 let preparer = Arc::clone(&preparer);
                 let done_tx = done_tx.clone();
+                let wakeup = wakeup.clone();
                 std::thread::Builder::new()
                     .name(format!("{thread_name}-{i}"))
                     .spawn(move || {
@@ -102,6 +111,9 @@ impl ParallelFrames {
                             let prepared = preparer.prepare(&job.frame);
                             if done_tx.send(Done { seq: job.seq, frame: job.frame, prepared }).is_err() {
                                 break;
+                            }
+                            if let Some(wake) = &wakeup {
+                                wake();
                             }
                         }
                     })

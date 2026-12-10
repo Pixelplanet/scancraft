@@ -48,6 +48,9 @@ pub struct PreparedFrame {
 pub enum PreparedGeometry {
     /// Laser lines: both images extracted, linked and triangulated into candidates.
     Lines(scancraft_laser::FrameLines),
+    /// Laser lines paired with the scanner's factory model (`PairingMode::Metro`) and turned into
+    /// points on the worker thread; only the depth source's bookkeeping is left to do.
+    Paired(scancraft_laser::PairedFrame),
     /// Dense depth back-projected to a point cloud.
     Cloud(PointCloud),
 }
@@ -263,6 +266,12 @@ pub trait PoseEstimator: Send {
     fn repeats_previous(&self, _frame: &SensorFrame) -> bool {
         false
     }
+    /// [`repeats_previous`](Self::repeats_previous) for a frame the preparer ran on: what it
+    /// found may already say so (the marker tracker's preparer fingerprints the IR pair, which
+    /// costs ~1 ms on a laser pair and is done on the worker thread, not here).
+    fn repeats_previous_prepared(&self, frame: &SensorFrame, _prepared: Option<&PreparedPose>) -> bool {
+        self.repeats_previous(frame)
+    }
     /// What the last frame looked like to the estimator, for the camera view. `None` if it has
     /// nothing to show.
     fn overlay(&self) -> Option<ImageOverlay> {
@@ -316,6 +325,13 @@ impl PoseEstimator for scancraft_markers::MarkerTracker {
     /// Tracking/Lost on every other frame (replay of a real scan, 2026-11-01).
     fn repeats_previous(&self, frame: &SensorFrame) -> bool {
         self.is_repeated_ir(frame)
+    }
+
+    fn repeats_previous_prepared(&self, frame: &SensorFrame, prepared: Option<&PreparedPose>) -> bool {
+        match prepared {
+            Some(PreparedPose::Markers(detection)) => self.is_repeated_fingerprint(detection.fingerprint),
+            None => self.is_repeated_ir(frame),
+        }
     }
 
     fn overlay(&self) -> Option<ImageOverlay> {
@@ -466,12 +482,15 @@ impl DepthSource for LaserLines {
     }
 
     fn preparer(&self, split_sides: bool) -> Option<Box<dyn GeometryPreparer>> {
-        Some(Box::new(LaserPreparer { params: self.0.params.clone(), pattern: self.0.pattern(), split_sides }))
+        Some(Box::new(LaserPreparer { params: self.0.params, pattern: self.0.pattern(), split_sides, pairer: self.0.metro_pairer() }))
     }
 
     fn process_prepared(&mut self, frame: &SensorFrame, prepared: PreparedGeometry) -> Option<FrameGeometry> {
-        let PreparedGeometry::Lines(lines) = prepared else { return self.process(frame) };
-        let result = self.0.process_prepared(frame, lines)?;
+        let result = match prepared {
+            PreparedGeometry::Lines(lines) => self.0.process_prepared(frame, lines)?,
+            PreparedGeometry::Paired(paired) => self.0.process_paired(frame, paired)?,
+            PreparedGeometry::Cloud(_) => return self.process(frame),
+        };
         (!result.cloud.is_empty()).then_some(FrameGeometry { cloud: result.cloud, depth: None })
     }
 }
@@ -482,6 +501,9 @@ struct LaserPreparer {
     params: scancraft_laser::LaserParams,
     pattern: scancraft_laser::Pattern,
     split_sides: bool,
+    /// Pairing by the factory model, when that is the whole pairing ([`scancraft_laser::PairingMode::Metro`]):
+    /// stateless, so it runs here too.
+    pairer: Option<scancraft_laser::MetroPairer>,
 }
 
 impl GeometryPreparer for LaserPreparer {
@@ -491,7 +513,11 @@ impl GeometryPreparer for LaserPreparer {
         } else {
             scancraft_laser::extract_lines(frame, &self.params, self.pattern)
         };
-        lines.map(PreparedGeometry::Lines)
+        let lines = lines?;
+        Some(match &self.pairer {
+            Some(pairer) if frame.ir.is_some() && pairer.applies_to(frame) => PreparedGeometry::Paired(pairer.pair(lines)),
+            _ => PreparedGeometry::Lines(lines),
+        })
     }
 }
 
@@ -606,36 +632,45 @@ impl PassPipeline {
         fuse_depth: Option<&DepthMap>,
         prepared: Option<PreparedFrame>,
     ) -> Option<TrackingStatus> {
+        let _run = scancraft_core::prof::span("pl.run");
         if let Some(imu) = frame.imu.filter(|_| !self.depth.sensor_static()) {
             tracker.update_imu(imu);
         }
-        if self.pose.as_ref().is_some_and(|p| p.repeats_previous(frame)) {
+        let prepared_pose = prepared.as_ref().and_then(|pf| pf.pose.as_ref());
+        if self.pose.as_ref().is_some_and(|p| p.repeats_previous_prepared(frame, prepared_pose)) {
             return None;
         }
         let pose_led = self.depth.pose_led();
         let mut prepared = prepared;
+        let _s = scancraft_core::prof::span("pl.geometry");
         let geometry = match prepared.as_mut() {
             // The depth source's preparer ran; `None` means the frame carries nothing to track
             // (no IR pair / depth).
             Some(p) if p.geometry_prepared => p.geometry.take().and_then(|g| self.depth.process_prepared(frame, g)),
             _ => self.depth.process(frame),
         };
+        drop(_s);
         let geometry = match geometry {
             Some(g) => g,
             // No points, but the estimator must still see the frame (`DepthSource::pose_led`).
             None if pose_led && self.pose.is_some() => FrameGeometry::default(),
             None => return None,
         };
+        let _s = scancraft_core::prof::span("pl.pose");
         let hint = self.pose.as_mut().and_then(|p| {
             let pose_prepared = prepared.as_mut().and_then(|pf| pf.pose.take());
             p.estimate_prepared(frame, &geometry, &tracker.current_pose, pose_prepared)
         });
+        drop(_s);
+        let _s = scancraft_core::prof::span("pl.observe_markers");
         if let Some(p) = self.pose.as_ref() {
             let markers = p.marker_hints();
             if !markers.is_empty() {
                 self.depth.observe_markers(&markers);
             }
         }
+        drop(_s);
+        let _s = scancraft_core::prof::span("pl.register");
         // Tracking against a stored marker map (Global Marker, step 2): the pass's world is the
         // map's frame, so the model starts only on a pose the map fixes. A prior (a far pose not
         // confirmed yet) or a frame without markers would start a world of its own.
@@ -653,7 +688,9 @@ impl PassPipeline {
         } else {
             tracker.register_track_only(&geometry.cloud, geometry.depth.as_ref(), hint)
         };
+        drop(_s);
         let mut status = status;
+        let _s = scancraft_core::prof::span("pl.after");
         status.laser_calibrating = self.depth.calibrating();
         status.laser_faint = self.depth.too_faint();
         status.laser_progress = self.depth.calibration_progress();

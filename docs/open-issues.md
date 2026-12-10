@@ -1210,6 +1210,15 @@ steps `4fa5cfa`.
       `SCANCRAFT_LASER_MIN_TRACE_MM`, `SCANCRAFT_LASER_THIN=1`, `SCANCRAFT_LASER_PARTIAL`,
       `SCANCRAFT_LASER_JOIN=0`.
 
+  - **Serial step at 100 fps (2026-12-10, branch `agent/j-20261210-153552-b636`).** The user's
+    104 fps Cross Lines + Marker scan was processed at 58 % because the sequential part took
+    9.6 ms a frame. Now 0.19 ms median in the pipeline and 0.56 ms for the whole worker loop on the
+    recorded pass; the frame pool (~55 ms a frame of marker detection and line extraction, ~5.5
+    cores at 100 fps) is the limit. Report with the per-stage table and what is open:
+    [reports/2026-12-10-serial-step.md](reports/2026-12-10-serial-step.md). **To check on the
+    user's PC:** a 100 fps scan, then `frames.skipped_for_newer` in `capture.json` and the
+    `incoming` / `processed` rates in the Scan card.
+
 ### 4.4 AI agent tool catalogue (MCP) (2026-12-02) — design, not built
 
 [architecture/ai-agent-tools.md](architecture/ai-agent-tools.md) and

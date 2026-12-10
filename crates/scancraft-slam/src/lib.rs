@@ -855,6 +855,8 @@ impl Tracker {
     }
 
     fn register(&mut self, frame: &PointCloud, depth: Option<(&DepthMap, PinholeIntrinsics)>) -> TrackingStatus {
+        let _reg = scancraft_core::prof::span("slam.register");
+        let _s = scancraft_core::prof::span("slam.from_points");
         let oriented: Vec<(Vec3, Vec3)> = frame
             .points
             .iter()
@@ -863,6 +865,7 @@ impl Tracker {
             .collect();
         let sample = VoxelMap::from_points(self.config.registration_voxel_mm, oriented.iter().copied());
         let source: Vec<(Vec3, Vec3)> = sample.surfels().iter().map(|s| (s.position, s.normal)).collect();
+        drop(_s);
 
         if source.len() < MIN_ALIGN_SURFELS {
             // Too sparse to align, but a fixed pose (dot pattern, markers) needs no alignment:
@@ -1049,6 +1052,7 @@ impl Tracker {
     /// has moved.
     fn apply_fixed_pose(&mut self, oriented: &[(Vec3, Vec3)], source: &[(Vec3, Vec3)], depth: Option<(&DepthMap, PinholeIntrinsics)>, keep: bool) -> TrackingStatus {
         let Some(PoseHint { pose, .. }) = self.hint else { return self.status(0, 0.0, 0.0, None, false) };
+        let _s = scancraft_core::prof::span("slam.apply_fixed_pose");
         let conflict = depth.map_or(0.0, |(d, k)| self.visibility_conflict(&pose, d, k));
         let step = compose(&pose, &self.current_pose.inverse());
         self.velocity = step;
@@ -1279,6 +1283,7 @@ impl Tracker {
         depth: Option<&DepthMap>,
         keyframe: bool,
     ) -> u64 {
+        let _store = scancraft_core::prof::span("slam.store_frame");
         let pose = self.current_pose;
         let dense = self.fusion_points.as_deref().unwrap_or(dense);
         let view = if self.config.noise.carve { depth.and_then(|d| FreeSpaceView::from_depth(d, self.config.noise.carve_block_px)) } else { None };
@@ -1300,7 +1305,9 @@ impl Tracker {
         // Tracking needs the registration model now; the fine surface is merged in the background.
         // The new-point count is estimated from the coarse model (new registration voxels scaled
         // to the fusion pitch) so it is known immediately.
+        let _s = scancraft_core::prof::span("slam.registration_add");
         let new_coarse = self.registration_model_add(&pose, &reg_points, view.as_ref());
+        drop(_s);
         let ratio = self.config.registration_voxel_mm / self.config.fusion_voxel_mm.max(1e-3);
         // With a cut fused apart from the registered frame, the share of the registration sample
         // that is new says how much of the cut is.
@@ -1309,7 +1316,9 @@ impl Tracker {
         } else {
             (new_coarse as f32 * ratio * ratio) as usize
         };
+        let _s = scancraft_core::prof::span("slam.fuse_submit");
         self.fused.submit(self.fuse_job(&pose, &points, view.clone()));
+        drop(_s);
         let id = self.next_keyframe_id;
         self.next_keyframe_id += 1;
         let centroid = reg_points.iter().map(|(p, _)| *p).sum::<Vec3>() / reg_points.len().max(1) as f32;

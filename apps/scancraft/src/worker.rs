@@ -205,6 +205,27 @@ pub fn ir_preview(img: &RgbImage, max_w: usize) -> Option<ColorImage> {
     let (pw, ph) = (w / step, h / step);
     let ch = img.channels.max(1) as usize;
     let mut out = Vec::with_capacity(pw * ph * 4);
+    if ch == 1 {
+        // The IR images: the `step` source rows of a row of cells are folded into one row of
+        // maxima first (a plain element-wise maximum over contiguous bytes, which vectorises),
+        // then each run of `step` maxima into one grey value. The general loop below indexes every
+        // pixel of every cell (~5 ms for a 1280x1024 image).
+        let span = pw * step;
+        let mut folded = vec![0u8; span];
+        for py in 0..ph {
+            folded.fill(0);
+            for y in py * step..(py * step + step).min(h) {
+                for (m, &v) in folded.iter_mut().zip(&img.data[y * w..y * w + span]) {
+                    *m = (*m).max(v);
+                }
+            }
+            for cell in folded.chunks_exact(step) {
+                let v = cell.iter().copied().max().unwrap_or(0);
+                out.extend_from_slice(&[v, v, v, 255]);
+            }
+        }
+        return Some(ColorImage::from_rgba_unmultiplied([pw, ph], &out));
+    }
     for py in 0..ph {
         for px in 0..pw {
             let (x0, y0) = (px * step, py * step);
@@ -322,10 +343,20 @@ struct FeedFrame {
 /// frames on worker threads while the sequential stage works on earlier ones.
 struct FrameFeed {
     pool: Option<scancraft_pipeline::ParallelFrames>,
+    /// Woken by the pool's workers when a frame is ready (the pool was made with a wake-up
+    /// calling it). Without one, `next` blocks in the pool while frames are in flight.
+    ready: Option<Arc<tokio::sync::Notify>>,
     /// `host_ms` of submitted frames, in submission order (results come back in that order).
     hosts: VecDeque<Option<u64>>,
     /// Frames dropped for the newest-frame policy since the last returned frame.
     pending_skipped: u64,
+    /// A device frame that arrived while `next` waited, not yet submitted (not yet counted).
+    stash: Option<SensorFrame>,
+    /// The newest frame that found the window full: kept (already counted as received) for the
+    /// first free worker, and replaced by a newer one that finds the window still full.
+    held: Option<SensorFrame>,
+    /// The device channel has ended.
+    device_closed: bool,
 }
 
 /// Adds `received` frames to the capture record, `skipped` of them dropped for a newer one, and
@@ -341,70 +372,128 @@ fn record_arrival(capture: Option<&(crate::capture::SharedCapture, usize)>, rece
 }
 
 impl FrameFeed {
-    fn new(pool: Option<scancraft_pipeline::ParallelFrames>) -> Self {
-        Self { pool, hosts: VecDeque::new(), pending_skipped: 0 }
+    fn new(pool: Option<scancraft_pipeline::ParallelFrames>, ready: Option<Arc<tokio::sync::Notify>>) -> Self {
+        Self { pool, ready, hosts: VecDeque::new(), pending_skipped: 0, stash: None, held: None, device_closed: false }
     }
 
-    /// The next frame to process, waiting for the device if nothing is in flight. `None` when the
-    /// device channel has ended.
+    /// The next frame to process, in arrival order. `None` when the device channel has ended and
+    /// every frame in flight was returned.
+    ///
+    /// With a pool, device frames are handed to its workers *as they arrive*, also while the
+    /// frame the sequential stage will take next is still being prepared (a loop that waited in
+    /// the pool for that frame left the other workers idle until it was back, and the frames that
+    /// arrived meanwhile were submitted late, in a batch, or dropped). A frame is dropped for a
+    /// newer one only when the pool's window is full, i.e. the workers cannot keep up.
     async fn next(&mut self, frames: &mut mpsc::Receiver<SensorFrame>, capture: Option<&(crate::capture::SharedCapture, usize)>) -> Option<FeedFrame> {
+        if self.pool.is_none() {
+            // Sequential: always work on the newest frame.
+            let mut frame = match self.stash.take() {
+                Some(f) => f,
+                None => frames.recv().await?,
+            };
+            let mut skipped = 0u64;
+            while let Ok(newer) = frames.try_recv() {
+                frame = newer;
+                skipped += 1;
+            }
+            let host_ms = record_arrival(capture, skipped + 1, skipped);
+            return Some(FeedFrame { frame, prepared: None, host_ms, received: skipped + 1 });
+        }
         loop {
-            if let Some(pool) = self.pool.as_mut() {
-                // Take what the device has waiting without blocking. When more arrived than the
-                // window has room for, keep the newest (the live worker has always worked on the
-                // newest frame; the older ones are dropped and counted).
-                let mut waiting: Vec<SensorFrame> = Vec::new();
-                while let Ok(frame) = frames.try_recv() {
-                    waiting.push(frame);
+            let pool = self.pool.as_mut()?;
+            // Take what the device has waiting without blocking. When more arrived than the
+            // window has room for, keep the newest (the live worker has always worked on the
+            // newest frame; the older ones are dropped and counted).
+            let mut waiting: Vec<SensorFrame> = self.stash.take().into_iter().collect();
+            if !self.device_closed {
+                loop {
+                    match frames.try_recv() {
+                        Ok(frame) => waiting.push(frame),
+                        Err(mpsc::error::TryRecvError::Empty) => break,
+                        Err(mpsc::error::TryRecvError::Disconnected) => {
+                            self.device_closed = true;
+                            break;
+                        }
+                    }
                 }
+            }
+            let arrived = waiting.len() as u64;
+            // A frame held back from an earlier round is the oldest one waiting.
+            if let Some(held) = self.held.take() {
+                waiting.insert(0, held);
+            }
+            if !waiting.is_empty() {
                 let total = waiting.len();
                 let room = pool.window().saturating_sub(pool.inflight());
-                let kept = if total > room { waiting.split_off(total - room) } else { waiting };
-                let dropped = (total - kept.len()) as u64;
+                // Window full: the newest frame waits for the first free worker (older ones are
+                // dropped for it), so the stream processed never falls behind the device by more
+                // than the window. Otherwise the newest `room` frames go to the workers.
+                let kept = if room == 0 {
+                    self.held = waiting.pop();
+                    Vec::new()
+                } else if total > room {
+                    waiting.split_off(total - room)
+                } else {
+                    waiting
+                };
+                let dropped = (total - kept.len() - self.held.iter().len()) as u64;
                 self.pending_skipped += dropped;
-                let now = record_arrival(capture, total as u64, dropped);
+                let now = record_arrival(capture, arrived, dropped);
                 for frame in kept {
                     self.hosts.push_back(now);
                     if pool.try_submit(frame).is_none() {
                         self.hosts.pop_back();
                     }
                 }
-                if pool.inflight() > 0 {
-                    let input = pool.next()?;
-                    let host_ms = self.hosts.pop_front().flatten();
-                    let skipped = std::mem::take(&mut self.pending_skipped);
-                    return Some(FeedFrame { frame: input.frame, prepared: input.prepared, host_ms, received: 1 + skipped });
-                }
             }
-            // Nothing in flight: take the next device frame, waiting if needed.
-            let Some(frame) = frames.recv().await else { return None };
-            match self.pool.as_mut() {
-                Some(pool) => {
-                    self.hosts.push_back(record_arrival(capture, 1, 0));
-                    if pool.try_submit(frame).is_none() {
-                        self.hosts.pop_back();
+            if let Some(input) = pool.try_next() {
+                return Some(self.returned(input));
+            }
+            if pool.inflight() == 0 {
+                if self.device_closed {
+                    return None;
+                }
+                // Nothing in flight: wait for the next device frame.
+                match frames.recv().await {
+                    Some(frame) => self.stash = Some(frame),
+                    None => self.device_closed = true,
+                }
+                continue;
+            }
+            match (&self.ready, self.device_closed) {
+                // Frames in flight, none ready: wait for the next one to finish or for a device
+                // frame to arrive, whichever is first.
+                (Some(ready), false) => {
+                    let ready = Arc::clone(ready);
+                    tokio::select! {
+                        frame = frames.recv() => match frame {
+                            Some(frame) => self.stash = Some(frame),
+                            None => self.device_closed = true,
+                        },
+                        _ = ready.notified() => {}
                     }
                 }
-                None => {
-                    // Sequential: always work on the newest frame.
-                    let mut frame = frame;
-                    let mut skipped = 0u64;
-                    while let Ok(newer) = frames.try_recv() {
-                        frame = newer;
-                        skipped += 1;
-                    }
-                    let host_ms = record_arrival(capture, skipped + 1, skipped);
-                    return Some(FeedFrame { frame, prepared: None, host_ms, received: skipped + 1 });
+                (Some(ready), true) => ready.notified().await,
+                // No wake-up from the pool: wait in it for the next frame in order.
+                (None, _) => {
+                    let input = pool.next()?;
+                    return Some(self.returned(input));
                 }
             }
         }
+    }
+
+    fn returned(&mut self, input: scancraft_pipeline::PreparedInput) -> FeedFrame {
+        let host_ms = self.hosts.pop_front().flatten();
+        let skipped = std::mem::take(&mut self.pending_skipped);
+        FeedFrame { frame: input.frame, prepared: input.prepared, host_ms, received: 1 + skipped }
     }
 }
 
 /// The frame pool for a pipeline, sized from this machine's cores (test switches
 /// `SCANCRAFT_FRAME_WORKERS`, `SCANCRAFT_FRAME_WINDOW`). `None` for a pipeline with nothing to
 /// prepare (turntable filter, host stereo, dots).
-fn frame_pool(pipeline: &scancraft_pipeline::PassPipeline) -> Option<scancraft_pipeline::ParallelFrames> {
+fn frame_pool(pipeline: &scancraft_pipeline::PassPipeline, ready: &Arc<tokio::sync::Notify>) -> Option<scancraft_pipeline::ParallelFrames> {
     let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
     // The laser modes spend most of a frame in line extraction and marker detection and get the
     // whole machine; dense depth only has the back-projection, which a few threads already hide.
@@ -417,7 +506,8 @@ fn frame_pool(pipeline: &scancraft_pipeline::PassPipeline) -> Option<scancraft_p
     let window = std::env::var("SCANCRAFT_FRAME_WINDOW").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(workers + 2).max(1);
     let preparer = pipeline.preparer(split_sides)?;
     log::info!("scan worker: frame pool: {workers} threads, window {window}, split images {split_sides}");
-    Some(scancraft_pipeline::ParallelFrames::new(preparer, workers, window, "scancraft-frame"))
+    let wake = Arc::clone(ready);
+    Some(scancraft_pipeline::ParallelFrames::with_wakeup(preparer, workers, window, "scancraft-frame", Some(Arc::new(move || wake.notify_one()))))
 }
 
 pub async fn scan_worker(
@@ -525,11 +615,15 @@ pub async fn scan_worker_in(
     // on a thread pool ahead of this sequential stage. Not with the live AI mask on at the start:
     // the mask rewrites a frame's depth before this stage sees it (the loop below ignores prepared
     // work while the mask is on).
-    let mut feed = FrameFeed::new((!map_capture && (!live_ai.is_enabled() || mask_off.is_some())).then(|| frame_pool(&pipeline)).flatten());
+    let ready = Arc::new(tokio::sync::Notify::new());
+    let mut feed = FrameFeed::new((!map_capture && (!live_ai.is_enabled() || mask_off.is_some())).then(|| frame_pool(&pipeline, &ready)).flatten(), Some(ready));
     let reason = loop {
+        let waited = scancraft_core::prof::span("worker.wait_for_frame");
         let Some(FeedFrame { mut frame, prepared, host_ms, received }) = feed.next(&mut frames, capture.as_ref()).await else {
             break WorkerEndReason::StreamEnded;
         };
+        drop(waited);
+        let _iteration = scancraft_core::prof::span("worker.iteration");
         for _ in 0..received {
             incoming.tick(std::time::Instant::now());
         }
@@ -683,16 +777,23 @@ pub async fn scan_worker_in(
             ai.step(frame.frame_index, frame.timestamp_ms, None);
         }
 
+        let previews = scancraft_core::prof::span("worker.previews");
+        // Previews are for the interface, which takes one update in a few at 100 fps: while its
+        // queue is full this frame's update is dropped (its points are carried on), and so would be
+        // the images. Not making them then saves several milliseconds a frame.
+        let ui_has_room = ui.capacity() > 0;
         let (depth_image, distance) = match frame.depth.as_ref() {
-            Some(d) => {
+            Some(d) if ui_has_room => {
                 let (img, dist) = depth_preview(d, config.min_mm, config.max_mm, 320);
                 (Some(img), dist)
             }
-            None => (None, None),
+            _ => (None, None),
         };
-        let ir_image = frame.ir.as_ref().and_then(|ir| ir_preview(&ir.left, 320));
-        let color_image = frame.color.as_ref().and_then(|c| rgb_preview(&c.image, 320));
-        let color_frame_index = frame.color.as_ref().map(|_| frame.frame_index);
+        let ir_image = frame.ir.as_ref().filter(|_| ui_has_room).and_then(|ir| ir_preview(&ir.left, 320));
+        let color_image = frame.color.as_ref().filter(|_| ui_has_room).and_then(|c| rgb_preview(&c.image, 320));
+        // The frame the colour image (and the mask drawn on it) belongs to, so a click maps back to it.
+        let color_frame_index = frame.color.as_ref().filter(|_| ui_has_room).map(|_| frame.frame_index);
+        drop(previews);
         let mut overlay_ms_to_record: Option<f32> = None;
         let (ai_mask_overlay, ai_status) = match (ai.latest(), frame.color.as_ref()) {
             (Some(m), Some(col)) if ai_on => {
@@ -767,6 +868,7 @@ pub async fn scan_worker_in(
                 }
             };
             let proc_ms = t0.elapsed().as_secs_f32() * 1000.0;
+            let _after = scancraft_core::prof::span("worker.after_process");
             history.observe(frame.frame_index, status.as_ref());
             if let Some(status) = status {
                 new_points = tracker.take_new_points();
@@ -806,6 +908,7 @@ pub async fn scan_worker_in(
                 }
             }
         }
+        let _update = scancraft_core::prof::span("worker.update");
         let now = std::time::Instant::now();
         // Count a marker update only for frames the pipeline actually processed (repeated IR
         // pairs are skipped and leave the previous overlay in place).
@@ -1167,7 +1270,7 @@ mod tests {
     fn the_feed_per_frame_keeps_only_the_newest_frame_like_the_old_loop() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let mut frames = feed_frames(6);
-        let mut feed = FrameFeed::new(None);
+        let mut feed = FrameFeed::new(None, None);
         let first = rt.block_on(feed.next(&mut frames, None)).expect("a frame");
         assert_eq!(first.frame.frame_index, 5, "the newest waiting frame");
         assert_eq!(first.received, 6, "all six arrived for this one");
@@ -1179,7 +1282,7 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let mut frames = feed_frames(8);
         let pool = scancraft_pipeline::ParallelFrames::new(Box::new(Nothing), 2, 3, "test-feed");
-        let mut feed = FrameFeed::new(Some(pool));
+        let mut feed = FrameFeed::new(Some(pool), None);
         // Eight arrived, the window holds three: the newest three are kept, in order.
         let mut seen = Vec::new();
         let mut received = 0;
@@ -1189,6 +1292,164 @@ mod tests {
         }
         assert_eq!(seen, vec![5, 6, 7], "the newest three, oldest first");
         assert_eq!(received, 8, "every arrival is counted once");
+    }
+
+    #[test]
+    fn a_full_window_keeps_the_newest_frame_for_the_first_free_worker() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        // One worker, window one: frame 0 is in flight, frames 1-4 find the window full.
+        let (mut feed, starts, capture) = slow_feed(80, 1, 1);
+        let (tx, mut frames) = mpsc::channel(16);
+        tx.try_send(SensorFrame::new(0, 0)).unwrap();
+        let first = rt.block_on(async {
+            // Frame 0 goes to the worker; frames 1-4 arrive while it is busy.
+            let sender = tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                for i in 1..5u64 {
+                    tx.send(SensorFrame::new(i, i)).await.unwrap();
+                }
+            });
+            let first = feed.next(&mut frames, Some(&capture)).await;
+            let _ = sender.await;
+            first
+        });
+        let first = first.expect("frame 0");
+        assert_eq!(first.frame.frame_index, 0);
+        let (mut seen, mut received) = (vec![0u64], first.received);
+        while let Some(f) = rt.block_on(feed.next(&mut frames, Some(&capture))) {
+            received += f.received;
+            seen.push(f.frame.frame_index);
+        }
+        // The newest frame (4) is the one processed after 0; 1-3 were dropped for it.
+        assert_eq!(seen, vec![0, 4], "{:?}", starts.lock().unwrap());
+        assert_eq!(received, 5, "every arrival is counted once");
+        let counts = capture.0.lock().unwrap().record.captures[0].frames.clone();
+        assert_eq!((counts.received, counts.skipped_for_newer), (5, 3));
+    }
+
+    /// A preparer that takes `ms` per frame and writes down when each frame started.
+    struct Slow {
+        ms: u64,
+        starts: Arc<Mutex<Vec<(u64, std::time::Instant)>>>,
+    }
+    impl scancraft_pipeline::FramePreparer for Slow {
+        fn prepare(&self, frame: &SensorFrame) -> Option<scancraft_pipeline::PreparedFrame> {
+            self.starts.lock().unwrap().push((frame.frame_index, std::time::Instant::now()));
+            std::thread::sleep(std::time::Duration::from_millis(self.ms));
+            None
+        }
+    }
+
+    /// A feed over a pool of `workers` slow preparers, woken the way the app's is, and a capture
+    /// record to count arrivals in.
+    fn slow_feed(ms: u64, workers: usize, window: usize) -> (FrameFeed, Arc<Mutex<Vec<(u64, std::time::Instant)>>>, (crate::capture::SharedCapture, usize)) {
+        let starts = Arc::new(Mutex::new(Vec::new()));
+        let ready = Arc::new(tokio::sync::Notify::new());
+        let wake = Arc::clone(&ready);
+        let pool = scancraft_pipeline::ParallelFrames::with_wakeup(Box::new(Slow { ms, starts: Arc::clone(&starts) }), workers, window, "test-feed", Some(Arc::new(move || wake.notify_one())));
+        let capture = crate::capture::CaptureLog::shared();
+        capture.lock().unwrap().begin(crate::capture::SessionStart {
+            scan_config: &scancraft_driver::ScanConfig::default(),
+            device: None,
+            capabilities: None,
+            settings: serde_json::json!({}),
+            tracker: serde_json::json!({}),
+            info: None,
+            target: None,
+            pass_dir: None,
+            continued: false,
+            seeded: false,
+            live_ai: false,
+            not_recorded: Some("test".into()),
+        });
+        (FrameFeed::new(Some(pool), Some(ready)), starts, (capture, 0))
+    }
+
+    /// Sends `n` frames, one every `every_ms`, then ends the stream.
+    fn send_paced(rt: &tokio::runtime::Runtime, n: u64, every_ms: u64) -> mpsc::Receiver<SensorFrame> {
+        let (tx, rx) = mpsc::channel(64);
+        rt.spawn(async move {
+            for i in 0..n {
+                if tx.send(SensorFrame::new(i, i * every_ms)).await.is_err() {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(every_ms)).await;
+            }
+        });
+        rx
+    }
+
+    /// Takes frames from the feed until the stream ends: the frame indices in order, the sum of
+    /// `received`, and the capture record's counts.
+    fn drain_feed(rt: &tokio::runtime::Runtime, feed: &mut FrameFeed, frames: &mut mpsc::Receiver<SensorFrame>, capture: &(crate::capture::SharedCapture, usize)) -> (Vec<u64>, u64, (u64, u64)) {
+        let (mut seen, mut received) = (Vec::new(), 0);
+        while let Some(f) = rt.block_on(feed.next(frames, Some(capture))) {
+            received += f.received;
+            seen.push(f.frame.frame_index);
+        }
+        let counts = capture.0.lock().unwrap().record.captures[0].frames.clone();
+        (seen, received, (counts.received, counts.skipped_for_newer))
+    }
+
+    #[test]
+    fn a_device_frame_goes_to_an_idle_worker_while_an_earlier_frame_is_still_prepared() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (mut feed, starts, capture) = slow_feed(300, 4, 6);
+        let mut frames = send_paced(&rt, 4, 15);
+        let begun = std::time::Instant::now();
+        let first = rt.block_on(feed.next(&mut frames, Some(&capture))).expect("frame 0");
+        assert_eq!(first.frame.frame_index, 0);
+        let done_after = begun.elapsed();
+        // Frames 1-3 arrived 15, 30 and 45 ms in; each must have been handed to a worker then, not
+        // when frame 0 came back 300 ms in (the feed used to wait for frame 0 in the pool).
+        let starts = starts.lock().unwrap().clone();
+        assert_eq!(starts.len(), 4, "{starts:?}: all four started within the first frame's time");
+        for (index, at) in &starts {
+            let late = at.duration_since(begun);
+            assert!(late < done_after - std::time::Duration::from_millis(150), "frame {index} started {late:?} in, frame 0 was back after {done_after:?}");
+        }
+    }
+
+    #[test]
+    fn no_frame_is_skipped_while_the_workers_keep_up_and_all_arrive_in_order() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        // 6 workers x 5 ms = 1200 fps of capacity against 100 fps. The window (24 frames, 240 ms of
+        // arrivals) is far wider than a scheduler stall on a loaded test machine, so nothing is
+        // dropped for a newer frame.
+        let (mut feed, _, capture) = slow_feed(5, 6, 24);
+        let mut frames = send_paced(&rt, 40, 10);
+        let (seen, received, (arrived, skipped)) = drain_feed(&rt, &mut feed, &mut frames, &capture);
+        assert_eq!(seen, (0..40).collect::<Vec<_>>());
+        assert_eq!((arrived, skipped, received), (40, 0, 40));
+    }
+
+    #[test]
+    fn frames_dropped_for_newer_ones_are_counted_once_when_the_workers_cannot_keep_up() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        // One worker, 40 ms a frame, a window of two, a frame every 5 ms: most are dropped.
+        let (mut feed, _, capture) = slow_feed(40, 1, 2);
+        let mut frames = send_paced(&rt, 60, 5);
+        let (seen, received, (arrived, skipped)) = drain_feed(&rt, &mut feed, &mut frames, &capture);
+        assert_eq!(arrived, 60, "every arrival is counted");
+        assert!(skipped > 20, "the window must have dropped frames, dropped {skipped}");
+        assert_eq!(seen.len() as u64 + skipped, 60, "processed + dropped = arrived");
+        assert!(seen.windows(2).all(|w| w[0] < w[1]), "in order: {seen:?}");
+        assert_eq!(received, 60, "the returned frames' `received` add up to the arrivals");
+        assert!(*seen.last().unwrap() >= 50, "the processed frames follow the stream to its end: {seen:?}");
+    }
+
+    #[test]
+    fn frames_in_flight_when_the_device_ends_are_all_returned() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (mut feed, _, capture) = slow_feed(60, 3, 6);
+        let (tx, mut frames) = mpsc::channel(8);
+        for i in 0..5 {
+            tx.try_send(SensorFrame::new(i, i)).unwrap();
+        }
+        drop(tx);
+        let (seen, received, (arrived, skipped)) = drain_feed(&rt, &mut feed, &mut frames, &capture);
+        assert_eq!(seen, vec![0, 1, 2, 3, 4]);
+        assert_eq!((arrived, skipped, received), (5, 0, 5));
     }
 
     #[test]
@@ -1962,6 +2223,47 @@ mod tests {
         // Old events fall out of the window.
         let later = t0 + std::time::Duration::from_secs(5);
         assert_eq!(w.rate(later), 0.0);
+    }
+
+    /// The preview as it was made before the grey fast path: every pixel of every cell, indexed.
+    fn ir_preview_reference(img: &RgbImage, max_w: usize) -> ColorImage {
+        let (w, h) = (img.width as usize, img.height as usize);
+        let step = (w / max_w.max(1)).max(1);
+        let (pw, ph) = (w / step, h / step);
+        let mut out = Vec::new();
+        for py in 0..ph {
+            for px in 0..pw {
+                let mut v = 0u8;
+                for y in py * step..(py * step + step).min(h) {
+                    for x in px * step..(px * step + step).min(w) {
+                        v = v.max(img.data[y * w + x]);
+                    }
+                }
+                out.extend_from_slice(&[v, v, v, 255]);
+            }
+        }
+        ColorImage::from_rgba_unmultiplied([pw, ph], &out)
+    }
+
+    #[test]
+    fn the_grey_ir_preview_is_the_cell_maximum_for_any_size() {
+        // Sizes that are no multiple of the step (the right and bottom edge are not shown), a step
+        // of 1 (image narrower than the preview), and the POP 4's 1280x1024.
+        for (w, h, max_w) in [(1280u32, 1024u32, 320usize), (1283, 1027, 320), (641, 513, 320), (200, 100, 320), (1000, 7, 320), (4, 4, 1), (3, 5, 2)] {
+            let mut state = 0x2545f4914f6cdd1du64;
+            let data: Vec<u8> = (0..w * h)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    (state >> 32) as u8
+                })
+                .collect();
+            let img = RgbImage { width: w, height: h, channels: 1, data };
+            let got = ir_preview(&img, max_w).expect("a preview");
+            let want = ir_preview_reference(&img, max_w);
+            assert_eq!((got.size, got.pixels), (want.size, want.pixels), "{w}x{h} at {max_w}");
+        }
     }
 
     #[test]

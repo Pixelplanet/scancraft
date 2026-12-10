@@ -88,6 +88,10 @@ project                       passes, alignments, outputs
   stay on one thread and see frames in arrival order, so results are identical to a sequential
   run. The live worker drops the oldest waiting frames when the window is full (newest-frame
   policy). Design, numbers and limits: `docs/reports/2026-12-10-parallel-frames.md`.
+  The serial step itself is short (0.2 ms for Cross Lines + Marker, the whole worker loop 0.5 ms
+  instead of 8-9 ms): the fingerprint of the IR pair and the Metro pairing run in the preparers, the
+  feed hands each device frame to a worker as it arrives, previews are only made while the UI queue
+  has room (`docs/reports/2026-12-10-serial-step.md`).
 - Driver work per mode: device setup sequence, stream format, decoding into `SensorFrame`. Host work: the depth source / tracker.
 - **Raw recordings** are kept per pass (`pass-<id>/raw.bin`, section 8) so a pass can be re-processed with improved algorithms; `SCANCRAFT_RECORD_DIR` still records elsewhere when the project's recording is off.
 

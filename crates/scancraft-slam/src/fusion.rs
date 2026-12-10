@@ -105,6 +105,7 @@ impl Fusion {
                 .name("scancraft-fusion".into())
                 .spawn(move || {
                     while let Ok(job) = rx.recv() {
+                        let _s = scancraft_core::prof::span("fusion.job");
                         let mut bounds = (job.pose.translation, job.pose.translation);
                         for chunk in job.points.chunks(CHUNK) {
                             insert_points(&mut model.lock().unwrap(), &job.pose, chunk, &mut bounds);
