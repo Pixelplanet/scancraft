@@ -403,12 +403,11 @@ fn run_instrumented(scene: &Scene, v: &Variant, verbose: bool) -> Counts {
     let rows = Arc::new(Mutex::new(Vec::new()));
     let mut dots = DotsPose::new(lo, hi, true);
     dots.inner.pose = Some(Box::new(ColorTap { est: ColorPoseEstimator::new(lo, hi), row: row.clone() }));
-    let mut p = PassPipeline {
-        depth: Box::new(LinePoints::new(v.line_spacing_px)),
-        pose: Some(Box::new(DotsTap { dots, row, rows: rows.clone() })),
-        color: Some(scancraft_color::ColorRecorder::default()),
-        exported_rgb_keyframes: 0,
-    };
+    let mut p = PassPipeline::with_parts(
+        Box::new(LinePoints::new(v.line_spacing_px)),
+        Some(Box::new(DotsTap { dots, row, rows: rows.clone() })),
+        Some(scancraft_color::ColorRecorder::default()),
+    );
     let mut tracker = Tracker::new();
     let mut c = Counts::default();
     if verbose {

@@ -470,12 +470,11 @@ mod tests {
 
     #[test]
     fn turntable_mode_tracks_the_object_not_the_background() {
-        let mut pipeline = crate::PassPipeline {
-            depth: Box::new(TurntableFilter::new(Box::new(OnDeviceDepth::new(150.0, 600.0)), TurntableConfig::default())),
-            pose: None,
-            color: None,
-            exported_rgb_keyframes: 0,
-        };
+        let mut pipeline = crate::PassPipeline::with_parts(
+            Box::new(TurntableFilter::new(Box::new(OnDeviceDepth::new(150.0, 600.0)), TurntableConfig::default())),
+            None,
+            None,
+        );
         let mut tracker = Tracker::new();
         let mut first: Option<(usize, Transform)> = None;
         for i in 0..22usize {
@@ -497,7 +496,7 @@ mod tests {
 
     #[test]
     fn without_turntable_mode_the_background_wins() {
-        let mut pipeline = crate::PassPipeline { depth: Box::new(OnDeviceDepth::new(150.0, 600.0)), pose: None, color: None, exported_rgb_keyframes: 0 };
+        let mut pipeline = crate::PassPipeline::with_parts(Box::new(OnDeviceDepth::new(150.0, 600.0)), None, None);
         let mut tracker = Tracker::new();
         let mut poses = Vec::new();
         for i in 0..12usize {

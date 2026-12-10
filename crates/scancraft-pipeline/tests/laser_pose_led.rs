@@ -166,3 +166,32 @@ fn a_placed_laser_frame_without_line_points_waits_for_points_not_for_a_pose() {
     assert_eq!(s.state, TrackingState::Idle, "{s:?}");
     assert!(!s.pose_without_points, "no markers: no pose: {s:?}");
 }
+
+#[test]
+fn every_posed_frame_is_fused_after_the_pass_end_and_gets_a_smoothed_pose() {
+    // Fixed-lag smoothing holds frames back: the pass end must fuse the last ones (one-sided
+    // fits), so no frame is lost, and each frame that was tracked gets its smoothed pose (for
+    // tracking.csv) even though the live pose stays the raw marker pose.
+    let (render, motion) = scene(2.0);
+    let mut p = pipeline(&[]);
+    let lag = p.pose_smoothing_lag();
+    assert!(lag > 0, "the default pipeline smooths pose-led passes");
+    let mut tracker = Tracker::new();
+    let mut posed = 0usize;
+    for i in 1..=24u64 {
+        let frame = MockDevice::scan_frame(&render, &motion, i);
+        if let Some(s) = p.process(&frame, &mut tracker) {
+            assert_eq!(s.state, TrackingState::Tracking, "frame {i}: {s:?}");
+            assert!(s.inliers > 0, "frame {i}: the marker quality of the raw pose is reported");
+            posed += 1;
+        }
+    }
+    p.finish(&mut tracker);
+    let smoothed = p.take_smoothed_poses();
+    assert_eq!(smoothed.len(), posed, "every tracked frame got a smoothed pose");
+    assert!(smoothed.iter().any(|e| e.window == 2 * lag + 1), "middle frames use the whole window: {:?}", smoothed.iter().map(|e| e.window).collect::<Vec<_>>());
+    assert!(smoothed[0].window <= lag + 1, "the first frame is one-sided");
+    tracker.flush();
+    // Pose-led passes store every fused frame; with the flush at the end none is missing.
+    assert_eq!(tracker.keyframes().len(), posed, "the held frames were fused at the pass end");
+}

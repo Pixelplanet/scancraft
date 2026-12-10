@@ -188,6 +188,9 @@ fn the_parallel_pipeline_computes_what_the_sequential_one_does() {
                 }
             }
         }
+        // The same ending as the app's pass: the pose smoother fuses the frames it still holds
+        // (one-sided fits), then the fusion threads are drained.
+        pipeline.finish(&mut tracker);
         tracker.flush();
         // Everything still queued is delivered now, so the total does not depend on timing.
         delivered += tracker.take_new_points().len();

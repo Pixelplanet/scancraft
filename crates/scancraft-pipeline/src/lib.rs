@@ -10,10 +10,14 @@
 pub mod color;
 pub mod dots;
 pub mod hybrid;
+pub mod laser_noise;
 pub mod parallel;
 pub mod turntable;
 
+pub mod smoothing;
+
 pub use parallel::{ParallelFrames, PreparedInput};
+pub use smoothing::{PoseQuality, PoseSample, PoseSmoothingConfig, PoseSmoother, SmoothedPose};
 
 use scancraft_core::{BackProjection, DepthMap, EdgeFilter, Point3D, PointCloud, SensorFrame, Transform};
 use scancraft_driver::{LightSource, ScanConfig, TrackingMode, TurntableMode};
@@ -278,6 +282,16 @@ pub trait PoseEstimator: Send {
     fn marker_hints(&self) -> Vec<scancraft_laser::MarkerHint> {
         Vec::new()
     }
+    /// The quality of the pose the estimator last gave (marker inliers and Kabsch RMS), for the
+    /// fixed-lag smoother's weighting ([`PoseSmoother`]). `None` if it does not know one.
+    fn pose_quality(&self) -> Option<PoseQuality> {
+        None
+    }
+    /// The estimator placed the last frame by re-locating (a jump far from its prediction). The
+    /// smoother must not average across it: the poses before the jump belong to another segment.
+    fn pose_relocalized(&self) -> bool {
+        false
+    }
     /// The marker tracker behind this estimator, if it is one (Marker / Global Marker tracking).
     fn marker_tracker(&self) -> Option<&scancraft_markers::MarkerTracker> {
         None
@@ -325,6 +339,15 @@ impl PoseEstimator for scancraft_markers::MarkerTracker {
     fn marker_hints(&self) -> Vec<scancraft_laser::MarkerHint> {
         // Sensor frame: +Y forward = optical z.
         self.last_markers().iter().map(|m| scancraft_laser::MarkerHint { u: m.left.x, v: m.left.y, depth_mm: m.position.y }).collect()
+    }
+
+    fn pose_quality(&self) -> Option<PoseQuality> {
+        let report = self.report();
+        (report.inliers > 0).then_some(PoseQuality { inliers: report.inliers, rms_mm: report.rms_mm })
+    }
+
+    fn pose_relocalized(&self) -> bool {
+        self.report().relocalized
     }
 
     fn marker_tracker(&self) -> Option<&scancraft_markers::MarkerTracker> {
@@ -524,9 +547,38 @@ pub struct PassPipeline {
     /// Colour recording (colour passes and Color tracking): RGB keyframes + vertex colours.
     pub color: Option<scancraft_color::ColorRecorder>,
     exported_rgb_keyframes: usize,
+    /// Fixed-lag pose smoothing of a pose-led pass (`None`: off). The geometry of the last `lag`
+    /// frames is held here until their poses can be fitted (`smoothing`).
+    pose_lag: Option<PoseLag>,
+    /// Poses frames were fused at, drained by [`take_smoothed_poses`](Self::take_smoothed_poses).
+    smoothed: Vec<SmoothedPose>,
+}
+
+/// Held-back geometry of a pose-led pass, in step with its smoother's pending samples.
+struct PoseLag {
+    smoother: PoseSmoother,
+    pending: std::collections::VecDeque<BufferedFrame>,
+}
+
+struct BufferedFrame {
+    sample: PoseSample,
+    cloud: PointCloud,
+    depth: Option<DepthMap>,
 }
 
 impl PassPipeline {
+    /// A pipeline with neither colour recording nor pose smoothing (the dot pattern's inner
+    /// pipeline, which tracks dense dot depth).
+    pub(crate) fn bare(depth: Box<dyn DepthSource>, pose: Option<Box<dyn PoseEstimator>>) -> Self {
+        Self::with_parts(depth, pose, None)
+    }
+
+    /// A pipeline from its parts, without pose smoothing (tests and the dot pattern's inner
+    /// pipeline).
+    pub(crate) fn with_parts(depth: Box<dyn DepthSource>, pose: Option<Box<dyn PoseEstimator>>, color: Option<scancraft_color::ColorRecorder>) -> Self {
+        Self { depth, pose, color, exported_rgb_keyframes: 0, pose_lag: None, smoothed: Vec::new() }
+    }
+
     /// Runs one frame through depth source, pose estimator and tracker. Returns the tracking
     /// status, or `None` if the frame had no usable geometry.
     pub fn process(&mut self, frame: &SensorFrame, tracker: &mut Tracker) -> Option<TrackingStatus> {
@@ -573,11 +625,91 @@ impl PassPipeline {
         self.depth.selects_volume()
     }
 
-    /// Ends the pass: lets the depth source write what it keeps between passes (laser lines: the
-    /// marker-verified pairings, [`scancraft_laser::LaserLineDepth::finish`]). Called when the
-    /// frames stop, live; a replay uses `Given` / `Online` planes, which never write.
-    pub fn finish(&mut self) {
+    /// Ends the pass: fuses the frames still held by the pose smoother (the last `lag` frames get
+    /// a one-sided fit: no frame is lost), then lets the depth source write what it keeps between
+    /// passes (laser lines: the marker-verified pairings,
+    /// [`scancraft_laser::LaserLineDepth::finish`]). Called when the frames stop, live; a replay
+    /// uses `Given` / `Online` planes, which never write.
+    pub fn finish(&mut self, tracker: &mut Tracker) {
+        self.end_pose_segment(tracker);
         self.depth.finish();
+    }
+
+    /// Smoothed poses assigned to frames since the last call (pose-led passes), for the capture
+    /// log's smoothed-pose columns. A frame absent here was fused at its raw pose (or not at all).
+    pub fn take_smoothed_poses(&mut self) -> Vec<SmoothedPose> {
+        std::mem::take(&mut self.smoothed)
+    }
+
+    /// The fixed-lag smoothing lag in frames, 0 when off.
+    pub fn pose_smoothing_lag(&self) -> usize {
+        self.pose_lag.as_ref().map_or(0, |l| l.smoother.lag())
+    }
+
+    /// Ends the smoothing segment: every held frame is fused now with the fit it has (one-sided
+    /// at the end), and the history is dropped so the next frames are not averaged across the
+    /// gap, relocalisation or non-fixed pose that ended it.
+    fn end_pose_segment(&mut self, tracker: &mut Tracker) {
+        let emitted = self.pose_lag.as_mut().map(|l| l.smoother.reset()).unwrap_or_default();
+        for e in emitted {
+            self.fuse_emitted(e, tracker);
+        }
+    }
+
+    /// Fuses the oldest held frame at its smoothed pose. The tracker's own pose (`current_pose`,
+    /// the live view and the pose chain) is left where the newest frame put it.
+    fn fuse_emitted(&mut self, emitted: SmoothedPose, tracker: &mut Tracker) {
+        let held = self.pose_lag.as_mut().and_then(|l| l.pending.pop_front());
+        let mut emitted = emitted;
+        if let Some(held) = held {
+            debug_assert_eq!(held.sample.frame_index, emitted.frame_index, "the smoother and the held frames stay in step");
+            let status = tracker.fuse_pose_led_at(&held.cloud, held.depth.as_ref(), emitted.pose);
+            emitted.keyframe = status.keyframe;
+        }
+        self.smoothed.push(emitted);
+    }
+
+    /// A pose-led frame whose pose is fixed (the marker constellation placed it): its pose moves
+    /// the live view and the pose chain now, its points are fused `lag` frames later at the
+    /// smoothed pose. The frame that starts the world is fused at its own pose: with one sample
+    /// there is nothing to smooth.
+    fn run_smoothed(&mut self, frame: &SensorFrame, tracker: &mut Tracker, geometry: &FrameGeometry, hint: PoseHint) -> TrackingStatus {
+        let quality = self.pose.as_ref().and_then(|p| p.pose_quality());
+        let relocalized = self.pose.as_ref().is_some_and(|p| p.pose_relocalized());
+        if relocalized {
+            // A jump: the held frames belong to the old segment, this frame starts a new one.
+            self.end_pose_segment(tracker);
+        }
+        let sample = PoseSample { frame_index: frame.frame_index, device_ms: frame.timestamp_ms, pose: hint.pose, quality };
+        if !tracker.has_model() {
+            let status = tracker.register_pose_led(&geometry.cloud, geometry.depth.as_ref(), Some(hint), true);
+            if tracker.has_model() {
+                if let Some(lag) = self.pose_lag.as_mut() {
+                    lag.smoother.seed(sample);
+                }
+                self.smoothed.push(SmoothedPose {
+                    frame_index: sample.frame_index,
+                    device_ms: sample.device_ms,
+                    pose: hint.pose,
+                    window: 1,
+                    outliers: 0,
+                    keyframe: status.keyframe,
+                });
+            }
+            return status;
+        }
+        let mut status = tracker.follow_pose(Some(hint));
+        status.inliers = quality.map_or(0, |q| q.inliers);
+        status.rmse_mm = quality.map_or(0.0, |q| q.rms_mm);
+        status.relocalized = relocalized;
+        let emitted = self.pose_lag.as_mut().and_then(|lag| {
+            lag.pending.push_back(BufferedFrame { sample, cloud: geometry.cloud.clone(), depth: geometry.depth.clone() });
+            lag.smoother.push(sample)
+        });
+        if let Some(e) = emitted {
+            self.fuse_emitted(e, tracker);
+        }
+        status
     }
 
     /// Like [`process`](Self::process), but the pose is found on `frame` as it is (the whole
@@ -640,10 +772,18 @@ impl PassPipeline {
         // map's frame, so the model starts only on a pose the map fixes. A prior (a far pose not
         // confirmed yet) or a frame without markers would start a world of its own.
         let waits_for_map = self.tracks_marker_map() && !tracker.has_model() && !hint.is_some_and(|h| h.kind == HintKind::Fixed);
+        // Fixed-lag pose smoothing: only a pose-led pass whose pose comes from the pose source
+        // (a fixed marker pose) can be smoothed; anything else ends the segment first.
+        let smoothing = self.pose_lag.is_some() && pose_led && fuse && !waits_for_map && hint.is_some_and(|h| h.kind == HintKind::Fixed);
+        if !smoothing {
+            self.end_pose_segment(tracker);
+        }
         let status = if waits_for_map {
             tracker.skip_frame_as_lost()
         } else if hint.is_none() && self.pose.as_ref().is_some_and(|p| p.pose_required()) {
             tracker.skip_frame_as_lost()
+        } else if smoothing {
+            self.run_smoothed(frame, tracker, &geometry, hint.expect("a fixed hint"))
         } else if pose_led {
             tracker.register_pose_led(&geometry.cloud, geometry.depth.as_ref(), hint, fuse)
         } else if let Some(cloud) = fuse.then(|| fuse_depth.and_then(|d| self.depth.cloud_of_depth(d))).flatten() {
@@ -758,6 +898,10 @@ pub struct PipelineOptions {
     pub laser_pairing: Option<scancraft_laser::PairingMode>,
     /// Global Marker tracking: which step of the workflow this pass is.
     pub global_markers: GlobalMarkerStep,
+    /// Fixed-lag pose smoothing for pose-led (laser) passes. `None` reads the environment
+    /// (`SCANCRAFT_POSE_SMOOTH=0` off, `SCANCRAFT_POSE_SMOOTH_K=<n>` the lag in frames,
+    /// [`PoseSmoothingConfig::from_env`]); `lag: 0` turns it off.
+    pub pose_smoothing: Option<PoseSmoothingConfig>,
 }
 
 /// The step of the Global Marker workflow a pass with Global Marker tracking runs
@@ -844,7 +988,11 @@ pub fn pipeline_with(config: &ScanConfig, min_mm: f32, max_mm: f32, options: &Pi
     };
     // Color tracking implies colour recording (docs/architecture/scan-sessions.md section 4).
     let color = (config.color_texture || config.tracking == TrackingMode::Color).then(scancraft_color::ColorRecorder::default);
-    Ok(PassPipeline { depth, pose, color, exported_rgb_keyframes: 0 })
+    // Fixed-lag pose smoothing of pose-led passes: created for every pipeline, used only by a
+    // pose-led one whose pose comes as a fixed hint.
+    let smoothing = options.pose_smoothing.unwrap_or_else(PoseSmoothingConfig::from_env);
+    let pose_lag = (smoothing.lag > 0).then(|| PoseLag { smoother: PoseSmoother::new(smoothing.lag), pending: Default::default() });
+    Ok(PassPipeline { depth, pose, color, exported_rgb_keyframes: 0, pose_lag, smoothed: Vec::new() })
 }
 
 /// Marker tracker settings for a light source: Single Line lights the markers dimly (see

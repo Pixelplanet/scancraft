@@ -793,6 +793,24 @@ impl Tracker {
         status
     }
 
+    /// Fuses a pose-led frame at an explicit pose without moving the tracker's own pose: the
+    /// fixed-lag smoother (scancraft-pipeline, `smoothing`) fuses a frame a few frames after it
+    /// was tracked, at the pose fitted through its neighbours. `current_pose`, `state`, the
+    /// velocity and the lost-frame count stay those of the newest frame, so the live view and the
+    /// pose chain are unaffected; the frame is added to the model and stored like any other
+    /// (pose-led passes store every fused frame).
+    pub fn fuse_pose_led_at(&mut self, frame: &PointCloud, depth: Option<&DepthMap>, pose: Transform) -> TrackingStatus {
+        if self.registration_model.is_empty() {
+            // No model to add to (the seed was given up after every stored frame was discarded,
+            // say): starting a world from a delayed frame would put it out of order. Skip it.
+            return self.status(0, 0.0, 0.0, None, false);
+        }
+        let saved = (self.current_pose, self.velocity, self.state, self.lost_frames, self.imu_at_pose, self.unconfirmed);
+        let status = self.register_pose_led(frame, depth, Some(PoseHint { pose, kind: HintKind::Fixed }), true);
+        (self.current_pose, self.velocity, self.state, self.lost_frames, self.imu_at_pose, self.unconfirmed) = saved;
+        status
+    }
+
     /// A pose-led pass outputs only surface whose own observations came from spread-out
     /// viewpoints ([`POSE_LED_MIN_VIEW_SPREAD_MM`]). Done once per pass, also for a tracker
     /// rebuilt from saved keyframes (its model is re-evaluated); dense depth sources never come

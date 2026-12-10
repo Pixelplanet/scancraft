@@ -69,7 +69,7 @@ impl DotsPose {
         let pose: Option<Box<dyn PoseEstimator>> = if color { Some(Box::new(crate::color::ColorPoseEstimator::new(min_mm, max_mm))) } else { None };
         let min_points = Arc::new(AtomicUsize::new(MIN_DOT_POINTS_TO_START));
         let depth = Box::new(DotsDepth::gated(min_mm, max_mm, min_points.clone()));
-        Self { inner: PassPipeline { depth, pose, color: None, exported_rgb_keyframes: 0 }, tracker: Tracker::new(), min_points, last_state: None }
+        Self { inner: PassPipeline::bare(depth, pose), tracker: Tracker::new(), min_points, last_state: None }
     }
 }
 
@@ -199,7 +199,7 @@ mod tests {
         let mut dots = DotsPose::new(200.0, 600.0, true);
         dots.inner.depth = Box::new(DensePatch);
         dots.inner.pose = Some(Box::new(TruePose));
-        let mut p = PassPipeline { depth: Box::new(Lines), pose: Some(Box::new(dots)), color: Some(scancraft_color::ColorRecorder::default()), exported_rgb_keyframes: 0 };
+        let mut p = PassPipeline::with_parts(Box::new(Lines), Some(Box::new(dots)), Some(scancraft_color::ColorRecorder::default()));
         let mut tracker = Tracker::new();
         let mut worst = 0.0f32;
         for i in 1..=8u64 {
