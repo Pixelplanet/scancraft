@@ -365,15 +365,15 @@ async fn setup_step(ctl: &Control, cmd: &str) -> Result<(), DriverError> {
     Ok(())
 }
 
-/// Laser frame time (`0x910`), µs. Over Wi-Fi Revo's 11000 (~80 fps). Over USB 7000 (~104 fps)
-/// since 2026-12-10: the user's Cross Lines + Marker sessions at 9000-12000 µs (~79 fps) and 7000 µs
-/// (~104 fps, 5018 frames in 48 s) ran without a stall, and since the serial step moved into the
-/// frame pool the app keeps 95-98 % of those frames (was 58 %); raw records are compressed so the
-/// disk keeps up. History: 33000 (~30 fps) was the USB value after two of three app runs of Cross
-/// Lines + Marker at 11000 on 2026-12-06 stalled right where the setup ends and the extension unit
-/// went dead until a power cycle (`docs/protocol/captures/2026-12-04-usb-modes.md` §10); those runs
-/// predate the setup-order and stream fixes since. If a USB laser start stalls again, set
-/// `SCANCRAFT_LASER_FRAME_US=33000` (test switch, any value).
+/// Laser frame time (`0x910`), µs. Over Wi-Fi Revo's 11000 (~80 fps). Over USB 33000 (~30 fps).
+/// Faster USB rates hang the scanner on a later start: on 2026-12-06 two of three app runs of Cross
+/// Lines + Marker at 11000 stalled right where the setup ends, and on 2026-12-10 the second laser
+/// start of an app session at 7000 (~104 fps; the first ran 35 s cleanly) stalled 10 s into its
+/// setup, then the HID control channel stopped answering until a power cycle (log
+/// 2026-12-10-19-13). Every USB session at 33000 (up to 7 laser starts, continues included) ran
+/// healthy. Single starts at 7000 work (5018 frames in 48 s) and the app keeps 95-98 % of them, so
+/// `SCANCRAFT_LASER_FRAME_US=7000` stays a test switch for one capture per scanner power-up until the
+/// cause is found (`docs/protocol/captures/2026-12-04-usb-modes.md` §10).
 pub(crate) fn laser_frame_us(safe_during_stream: bool) -> u32 {
     env_u32("SCANCRAFT_LASER_FRAME_US").unwrap_or(if safe_during_stream { FRAME_US_WIFI } else { FRAME_US_USB })
 }
@@ -382,7 +382,7 @@ pub(crate) fn laser_frame_us(safe_during_stream: bool) -> u32 {
 pub const FRAME_US_WIFI: u32 = 11_000;
 
 /// Laser frame time over USB, see [`laser_frame_us`].
-pub const FRAME_US_USB: u32 = 7_000;
+pub const FRAME_US_USB: u32 = 33_000;
 
 /// Test switch `SCANCRAFT_LASER_AUTO_EXPOSURE=0` turns the laser auto-exposure (`0xb08` every
 /// 0.4 s during the stream) off.
@@ -450,11 +450,11 @@ mod tests {
 #[cfg(test)]
 mod frame_time_tests {
     #[test]
-    fn laser_modes_run_at_7000_over_usb_and_at_revos_rate_over_wifi() {
+    fn laser_modes_run_at_33000_over_usb_and_at_revos_rate_over_wifi() {
         if std::env::var_os("SCANCRAFT_LASER_FRAME_US").is_some() {
             return;
         }
-        assert_eq!(super::laser_frame_us(false), 7_000);
+        assert_eq!(super::laser_frame_us(false), 33_000);
         assert_eq!(super::laser_frame_us(true), 11_000);
     }
 }
