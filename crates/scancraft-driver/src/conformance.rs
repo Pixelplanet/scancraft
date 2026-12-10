@@ -478,6 +478,14 @@ async fn check_capabilities(device: &mut dyn ScannerDevice, _options: &Conforman
             bad.push(format!("the text of object preset {} has no use_for line", object.label()));
         }
     }
+    // A text that states a status, a speed or a distance names the document it comes from.
+    let texts_all = texts.lights.iter().map(|(l, t)| (l.label().to_string(), t)).chain(texts.tracking.iter().map(|(x, t)| (x.label().to_string(), t))).chain(texts.objects.iter().map(|(o, t)| (o.label().to_string(), t)));
+    for (name, t) in texts_all {
+        let claims = !t.status.trim().is_empty() || !t.speed.trim().is_empty() || t.distance_mm.is_some();
+        if claims && t.source.trim().is_empty() {
+            bad.push(format!("the text of {name} states a status, speed or distance but names no source"));
+        }
+    }
     if let Some(r) = &texts.recommended {
         if !caps.modes.can_scan(r.light, r.tracking, r.object) {
             bad.push(format!("the recommended start ({} / {} / {}) cannot be started", r.light.label(), r.tracking.label(), r.object.label()));
@@ -1421,6 +1429,13 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_mode_text_with_a_status_but_no_source_is_caught() {
+        let mut device = FlawedDevice::new(Flaw::StatusWithoutSource);
+        let step = check_capabilities(&mut device, &fast_options()).await;
+        assert!(matches!(&step, Step::Fail(m) if m.contains("names no source")), "{step:?}");
+    }
+
+    #[tokio::test]
     async fn a_preview_that_does_not_stop_is_caught() {
         let report = run_device(&mut FlawedDevice::new(Flaw::PreviewStopIgnored), &fast_options()).await;
         assert_eq!(outcome(&report, "preview_start_stop").outcome, CheckOutcome::Fail, "{report}");
@@ -1512,6 +1527,7 @@ mod tests {
         VirtualTransportName,
         ImuChannelWhileOff,
         AdvertiseVcsel,
+        StatusWithoutSource,
         PreviewStopIgnored,
         DepthDoubleScale,
         DepthNoIntrinsics,
@@ -1545,6 +1561,10 @@ mod tests {
                 Flaw::NoTransports => capabilities.supported_transports.clear(),
                 Flaw::VirtualTransportName => capabilities.supported_transports = vec!["Recording".to_string()],
                 Flaw::ImuChannelWhileOff => capabilities.has_imu = false,
+                Flaw::StatusWithoutSource => capabilities.modes.info.lights.push((
+                    LightSource::FullFieldHd,
+                    crate::mode_info::ModeText { use_for: "x".into(), status: "Works".into(), ..Default::default() },
+                )),
                 Flaw::AdvertiseVcsel => capabilities
                     .modes
                     .light_sources

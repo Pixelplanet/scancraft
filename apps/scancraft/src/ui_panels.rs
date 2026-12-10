@@ -249,7 +249,7 @@ fn tree(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                 format!(
                     "{} · {}{left_out}{}\n{} frames captured · {} keyframes stored{}",
                     p.meta.alignment.label(),
-                    crate::scan_modes::summary(&p.meta.scan_config, app.modes(), p.meta.scan_config.color_texture),
+                    crate::scan_modes::summary(&p.meta.scan_config, app.modes(), app.pass_has_colour(&p.meta.scan_config)),
                     if imported { format!("\n{}", p.meta.origin.label()) } else { String::new() },
                     p.frames,
                     p.shown_frames().count(),
@@ -2180,7 +2180,7 @@ fn selection_section(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                 let kept = p.kept_keyframes();
                 let stored = p.shown_frames().count();
                 kit::row(ui, "Keyframes", |ui| kit::value_text(ui, &if kept == stored { thousands(stored) } else { format!("{} of {} kept", thousands(kept), thousands(stored)) }, false));
-                let setup = crate::scan_modes::summary(&p.meta.scan_config, app.modes(), p.meta.scan_config.color_texture);
+                let setup = crate::scan_modes::summary(&p.meta.scan_config, app.modes(), app.pass_has_colour(&p.meta.scan_config));
                 kit::row(ui, "Setup", |ui| kit::value_text(ui, &setup, false)).on_hover_text("The settings this pass was captured with");
                 if let Some(lines) = app.mixed_settings(p.id) {
                     kit::row(ui, "Mixed settings", |ui| kit::value_text(ui, &format!("{} sessions differ", lines.len()), false)).on_hover_text(lines.join("\n"));

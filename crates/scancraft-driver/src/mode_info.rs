@@ -8,7 +8,7 @@
 //! vendor-defined modes is a later step.
 //!
 //! Every long text may be empty. A text that states a measured fact names its source document in
-//! [`ModeText::source`] (the driver's tests check that no claim is made without one).
+//! [`ModeText::source`] (the conformance kit checks that a status, speed or distance has one).
 
 use serde::{Deserialize, Serialize};
 

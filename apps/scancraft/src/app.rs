@@ -1613,8 +1613,11 @@ impl ScanCraftApp {
         self.scan_config.object = c.object;
         if preset_changed {
             if self.scan_config.camera_override {
-                // Exposure and gain are the user's: they stay, and the dialog says how to go back.
-                self.note_setup("Exposure kept; Reset applies the preset.", true);
+                // Exposure and gain are the user's: they stay, and the dialog says how to go back
+                // (only where the new choice has a preset to go back to).
+                if scan_modes::preset(c.light, c.object).is_some() {
+                    self.note_setup("Exposure kept; Reset applies the preset.", true);
+                }
             } else {
                 self.apply_preset();
             }
@@ -1638,7 +1641,8 @@ impl ScanCraftApp {
         }
         self.settings.min_mm = lo;
         self.settings.max_mm = hi;
-        self.note_setup(&format!("Depth window set to {lo:.0}–{hi:.0} mm for {}.", self.scan_config.light.label()), true);
+        // No Reset: the window follows the mode's distance, there is no earlier value to go back to.
+        self.note_setup(&format!("Depth window set to {lo:.0}–{hi:.0} mm for {}.", self.scan_config.light.label()), false);
     }
 
     /// The user picked `value` of `field` in the Scan Setup (`c` is the choice with it set): the
@@ -1808,6 +1812,16 @@ impl ScanCraftApp {
             return ColourState { on: true, fixed: Some("Color tracking joins frames by the colour image".into()) };
         }
         ColourState { on: c.color_texture, fixed: None }
+    }
+
+    /// Whether a pass captured with `config` recorded colour, for its summary: the setting, but
+    /// not where the connected scanner's link sends no colour for that mode (`color_off`), and
+    /// always for Color tracking, which needs the colour image.
+    pub fn pass_has_colour(&self, config: &ScanConfig) -> bool {
+        if config.tracking == scancraft_driver::TrackingMode::Color {
+            return true;
+        }
+        config.color_texture && !self.connection.as_ref().is_some_and(|c| c.capabilities.color_off_reason(config.light, config.tracking).is_some())
     }
 
     pub fn set_record_colour(&mut self, on: bool) {
@@ -3276,6 +3290,7 @@ impl ScanCraftApp {
         self.record(self.snapshot("Clear Session"));
         self.passes.clear();
         self.pending_final.clear();
+        self.last_capture = None;
         self.clear_previews();
         self.picking = None;
         self.object_picking = None;
@@ -15798,6 +15813,56 @@ mod tests {
     }
 
     #[test]
+    fn the_pass_strip_does_not_follow_a_tab_switch_or_a_cleared_session() {
+        let mut app = pop4_app();
+        let id = capture_pass(&mut app, ScanConfig { color_texture: false, ..ScanConfig::default() }, 3);
+        app.last_capture = Some(LastCapture { pass: Some(id), map: None });
+        assert!(app.strip_pass().is_some());
+        // Another project with a pass of the same id must not show the strip of the first one.
+        app.new_tab();
+        assert_eq!(app.tabs.len(), 2, "{}", app.status);
+        assert!(app.last_capture.is_none() && app.strip_pass().is_none(), "the strip belongs to the project it was captured in");
+        app.switch_tab(0);
+        assert!(app.last_capture.is_none());
+        // Clear Session drops it too.
+        app.last_capture = Some(LastCapture { pass: Some(id), map: None });
+        app.clear_session();
+        assert!(app.last_capture.is_none());
+    }
+
+    #[test]
+    fn a_pass_summary_names_colour_only_where_it_was_recorded() {
+        use scancraft_driver::{LightSource, TrackingMode};
+        let mut app = app();
+        let device = scancraft_driver::MockDevice::new(DeviceTransport::Virtual { name: "simulated_scanner_0".into() })
+            .with_mode_support(scancraft_driver_revopoint::modes::pop4_modes())
+            .with_color_off(LightSource::CrossLines, TrackingMode::Marker, "Cross Lines + Marker over USB sends no colour");
+        simulator_device(&mut app, device);
+        let lines = ScanConfig { light: LightSource::CrossLines, tracking: TrackingMode::Marker, color_texture: true, ..ScanConfig::default() };
+        assert!(!app.pass_has_colour(&lines), "the link sent no colour for this mode");
+        assert!(app.pass_has_colour(&ScanConfig { light: LightSource::FullFieldHd, tracking: TrackingMode::Feature, color_texture: true, ..ScanConfig::default() }));
+        assert!(!app.pass_has_colour(&ScanConfig { light: LightSource::FullFieldHd, tracking: TrackingMode::Feature, color_texture: false, ..ScanConfig::default() }));
+        assert!(app.pass_has_colour(&ScanConfig { light: LightSource::FullFieldHd, tracking: TrackingMode::Color, color_texture: false, ..ScanConfig::default() }), "Color tracking records colour");
+    }
+
+    #[test]
+    fn a_notice_offers_reset_only_where_reset_changes_something() {
+        use scancraft_driver::LightSource;
+        let mut app = pop4_app();
+        // A user exposure with a mode that has no preset: nothing to go back to, no notice.
+        app.scan_config.camera_override = true;
+        app.choose_mode(crate::scan_modes::Field::Light, Choice { light: LightSource::CrossLines, ..app.mode_choice() });
+        assert!(app.setup_notice.as_ref().map_or(true, |n| !n.reset), "{:?}", app.setup_notice);
+        // The depth window follows the mode's distance; there is no earlier value to reset to.
+        app.settings.min_mm = 1.0;
+        app.settings.max_mm = 5000.0;
+        app.set_mode_choice(Choice { light: LightSource::SingleLine, ..app.mode_choice() });
+        if let Some(n) = &app.setup_notice {
+            assert!(!n.reset, "{n:?}");
+        }
+    }
+
+    #[test]
     fn the_first_capture_shows_the_setup_and_later_ones_start_at_once() {
         let mut app = app();
         app.start_scan_from_ui();
@@ -15812,12 +15877,12 @@ mod tests {
 
     #[test]
     fn a_scan_mode_change_keeps_a_user_exposure_and_reset_applies_the_preset() {
-        use scancraft_driver::{LightSource, ObjectType};
+        use scancraft_driver::ObjectType;
         let mut app = pop4_app();
         let preset = app.scan_config.depth_exposure_us;
         app.scan_config.depth_exposure_us = 4321;
         app.scan_config.camera_override = true;
-        app.choose_mode(crate::scan_modes::Field::Light, Choice { light: LightSource::VcselRapid, ..app.mode_choice() });
+        app.choose_mode(crate::scan_modes::Field::Object, Choice { object: ObjectType::Dark, ..app.mode_choice() });
         assert_eq!(app.scan_config.depth_exposure_us, 4321, "the user's exposure survives");
         let n = app.setup_notice.clone().expect("a notice");
         assert!(n.text.contains("Exposure kept") && n.reset, "{n:?}");

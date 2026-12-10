@@ -142,6 +142,9 @@ impl ScanCraftApp {
         swap(&mut self.settings.project_path, &mut tab.project_path);
         // A stopped pass waiting for its worker belongs to the project it was captured in.
         self.pending_final.clear();
+        // The pass strip shows the last capture of the project it was made in; pass ids repeat
+        // between projects, so it must not follow a tab switch.
+        self.last_capture = None;
         // The removal preview was made for the other project's passes: computed again.
         self.proposal = None;
         self.proposal_job = None;

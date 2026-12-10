@@ -548,10 +548,11 @@ fn global_marker_panel(app: &mut ScanCraftApp, ui: &mut egui::Ui, locked: bool) 
         };
         for m in &maps {
             let usable = m.usable();
-            let note = if usable { format!("{} · two-step: tracks against this saved map (tested on the simulator only)", crate::app::marker_map_ops::map_summary(m)) } else { format!("Fewer than {} markers: cannot be used", scancraft_markers::MIN_MAP_MARKERS) };
+            let note = if usable { format!("{} · two-step: tracks against this saved map", crate::app::marker_map_ops::map_summary(m)) } else { format!("Fewer than {} markers: cannot be used", scancraft_markers::MIN_MAP_MARKERS) };
             entry(ui, Some(&m.id), &m.name, &note, usable);
         }
-        entry(ui, None, NO_MAP_LABEL, "One-step: the map grows while you scan, as Revo Scan does. Every live Global Marker run so far used this; the two-step flow is simulator-tested only.", true);
+        entry(ui, None, NO_MAP_LABEL, "One-step: the map grows while you scan.", true);
+        // What has been verified is the driver's to say; the tile's About panel above shows it.
         if let Some(p) = pick {
             app.choose_marker_map(p);
         }
@@ -641,7 +642,7 @@ fn extras(app: &mut ScanCraftApp, ui: &mut egui::Ui, locked: bool) {
     let t = Tokens::get();
     kit::section(ui, "setup_extras", "Camera, AI Mask, Density", false, |ui| {
         kit::row(ui, "Camera", |ui| kit::value_text(ui, &camera_summary(app), true));
-        dim(ui, "Exposure, gain, laser power and the depth window are set in the camera view while you aim.");
+        dim(ui, "Exposure, gain and the depth window are set in the camera view while you aim.");
         let ai = if app.live_ai.is_enabled() { "On" } else { "Off" };
         kit::row(ui, "AI Mask", |ui| kit::value_text(ui, ai, true));
         if let Some(why) = app.live_mask_line() {
@@ -1041,7 +1042,8 @@ pub fn pass_strip(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                 ui.label(egui::RichText::new(&placement).size(t.font_small).color(if placement.starts_with("Not placed") { t.warning } else { t.form_success }));
             });
         });
-        let summary = scan_modes::summary(&app.passes.iter().find(|p| p.id == id).map(|p| p.meta.scan_config.clone()).unwrap_or_default(), app.modes(), app.passes.iter().find(|p| p.id == id).is_some_and(|p| p.meta.scan_config.color_texture));
+        let pass_config = app.passes.iter().find(|p| p.id == id).map(|p| p.meta.scan_config.clone()).unwrap_or_default();
+        let summary = scan_modes::summary(&pass_config, app.modes(), app.pass_has_colour(&pass_config));
         dim(ui, &summary);
         ui.horizontal(|ui| {
             stat(ui, "FRAMES", &thousands(frames as usize), &lost.filter(|(l, _)| *l > 0).map(|(l, n)| format!("{l} lost ({:.1}%)", 100.0 * l as f32 / n.max(1) as f32)).unwrap_or_else(|| "none lost".into()));
