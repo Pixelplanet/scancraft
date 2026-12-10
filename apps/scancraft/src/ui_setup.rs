@@ -1004,6 +1004,13 @@ pub fn next_pass_row(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
             PassStart::SamePosition => "Only if the object was not touched: the pass first finds its place on the scanned passes. Moved it? Choose Object moved.",
         },
     );
+    // Same position cannot always start (an unaligned Object-moved set-up, too few markers for a
+    // marker-placed mode): say why here, not only in a toast after Start.
+    if app.next_start == PassStart::SamePosition {
+        if let Some(why) = app.locate_blocked(None) {
+            ui.label(egui::RichText::new(why).size(t.font_small).color(t.warning));
+        }
+    }
     ui.add_space(t.space_6);
 }
 

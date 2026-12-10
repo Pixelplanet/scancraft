@@ -1762,7 +1762,9 @@ impl ScanCraftApp {
         if let Some(why) = self.mode_blocked_for(&pass.meta.scan_config) {
             return Some(format!("The pass's own settings cannot start now: {why}"));
         }
-        None
+        // The start would be refused anyway when the scanner cannot find its place again (laser
+        // lines placed by markers on a pass with too few): grey the button with the reason.
+        self.locate_blocked(Some(id))
     }
 
     /// The settings a capture starts with: the card's, or for a pass that is continued the pass's
@@ -1811,7 +1813,7 @@ impl ScanCraftApp {
             Capture::Stopping => return Some("Wait for the capture to stop".to_string()),
             _ => return Some("A capture is running".to_string()),
         }
-        self.mode_blocked()
+        self.mode_blocked().or_else(|| self.locate_blocked(None))
     }
 
     /// Whether Record colour is on, and when the toggle is fixed, why (R11). Colour recording
@@ -1897,7 +1899,8 @@ impl ScanCraftApp {
             return Some("Stop the capture first".to_string());
         }
         let p = self.passes.iter().find(|p| p.id == id)?;
-        self.mode_blocked_for(&p.meta.scan_config)
+        let config = continued_config(&p.meta.scan_config, &self.scan_config);
+        self.mode_blocked_for(&p.meta.scan_config).or_else(|| self.locate_blocked_with(&config, None))
     }
 
     /// Continue the pass the strip shows.
@@ -1912,8 +1915,7 @@ impl ScanCraftApp {
     /// unless the user changed it since), a new pass.
     pub fn new_pass_same_settings(&mut self) {
         if let Some(p) = self.strip_pass() {
-            let c = p.meta.scan_config.clone();
-            self.scan_config = ScanConfig { light: c.light, tracking: c.tracking, object: c.object, color_texture: c.color_texture, turntable_mode: c.turntable_mode, accuracy: c.accuracy, ..self.scan_config.clone() };
+            self.scan_config = continued_config(&p.meta.scan_config, &self.scan_config);
         }
         self.stage = Stage::Scan;
         self.start_scan();
@@ -1922,8 +1924,7 @@ impl ScanCraftApp {
     /// New Pass, Other Settings…: the dialog, starting from the pass just captured.
     pub fn new_pass_other_settings(&mut self) {
         if let Some(p) = self.strip_pass() {
-            let c = p.meta.scan_config.clone();
-            self.scan_config = ScanConfig { light: c.light, tracking: c.tracking, object: c.object, color_texture: c.color_texture, turntable_mode: c.turntable_mode, accuracy: c.accuracy, ..self.scan_config.clone() };
+            self.scan_config = continued_config(&p.meta.scan_config, &self.scan_config);
         }
         self.open_setup();
     }
@@ -16567,6 +16568,50 @@ mod tests {
         // No scanner at all.
         app.disconnect();
         assert_eq!(app.continue_refusal(id).as_deref(), Some("Connect a scanner first"));
+    }
+
+    /// Integration review 2026-12-10: a continue runs on the pass's own settings
+    /// (`continued_config`), so whether it can find its place is judged on those, not the card's,
+    /// and the Continue / Start buttons grey out with the reason instead of a toast after the click.
+    #[test]
+    fn locating_is_judged_on_the_settings_the_capture_runs_with() {
+        use scancraft_driver::{LightSource, TrackingMode};
+        let mut app = pop4_app();
+        let id = capture_pass(&mut app, ScanConfig { color_texture: false, ..ScanConfig::default() }, 3);
+        let grid = |n: usize| (0..n).map(|i| project::PassMarker::tracked([20.0 * i as f32, 0.0, 0.0], false)).collect::<Vec<_>>();
+        let set_pass = |app: &mut ScanCraftApp, light, tracking, markers: usize| {
+            let p = app.passes.iter_mut().find(|p| p.id == id).unwrap();
+            p.meta.scan_config.light = light;
+            p.meta.scan_config.tracking = tracking;
+            p.markers = grid(markers);
+        };
+        // A laser pass placed by markers with too few of them, while the card shows Full-field.
+        set_pass(&mut app, LightSource::CrossLines, TrackingMode::Marker, 2);
+        app.scan_config.light = LightSource::FullFieldHd;
+        app.scan_config.tracking = TrackingMode::Feature;
+        let why = app.locate_blocked(Some(id)).expect("the pass's laser Marker mode needs markers");
+        assert!(why.contains("has 2 markers"), "{why}");
+        let why = app.continue_refusal(id).expect("the button greys out");
+        assert!(why.contains("has 2 markers"), "{why}");
+        app.continue_scan(id);
+        assert!(app.status.starts_with("Cannot continue") && app.status.contains("has 2 markers"), "{}", app.status);
+        assert_eq!(app.capture, Capture::Idle);
+        assert_eq!(app.continue_pass, None);
+        // The reverse: a surface pass without markers, the card on laser + Marker.
+        set_pass(&mut app, LightSource::FullFieldHd, TrackingMode::Feature, 0);
+        app.scan_config.light = LightSource::CrossLines;
+        app.scan_config.tracking = TrackingMode::Marker;
+        assert_eq!(app.locate_blocked(Some(id)), None, "Feature tracking locates on the surface");
+        assert_eq!(app.continue_refusal(id), None);
+        // A new pass at the same position with the card's laser Marker mode and no markers on the
+        // placed pass: Start greys out; New Pass, Same Settings (Full-field) does not.
+        assert!(app.passes.iter().find(|p| p.id == id).unwrap().meta.alignment.is_placed());
+        app.next_start = PassStart::SamePosition;
+        let why = app.start_blocked().expect("Same position cannot locate by markers");
+        assert!(why.starts_with("Same position cannot be used"), "{why}");
+        assert_eq!(app.start_blocked_for_new_pass(id), None, "judged on the pass's own settings");
+        app.next_start = PassStart::Moved;
+        assert_eq!(app.start_blocked(), None);
     }
 
     #[test]

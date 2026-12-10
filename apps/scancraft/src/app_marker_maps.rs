@@ -317,11 +317,9 @@ impl ScanCraftApp {
 /// needs to locate against: a fixed marker pose takes four (`MarkerTrackerConfig::fixed_min_inliers`).
 pub(crate) const LOCATE_MIN_MARKERS: usize = MIN_MAP_MARKERS;
 
-/// A marker map to seed a capture's marker tracker with (`PipelineOptions::marker_seed`): the
-/// markers' centres and diameters (twice the radius where known, else Revo's 6 mm stickers),
-/// markers within `project::SAME_MARKER_MM` of an earlier one left out. `None` with fewer than
-/// [`LOCATE_MIN_MARKERS`].
-pub(crate) fn marker_seed(markers: impl IntoIterator<Item = (Vec3, Option<f32>)>) -> Option<scancraft_markers::MarkerMap> {
+/// The distinct markers of a list (centres closer than `SAME_MARKER_MM` count once) with their
+/// diameters (6 mm when unknown): what a seed is made of, and what a refusal counts.
+fn distinct_markers(markers: impl IntoIterator<Item = (Vec3, Option<f32>)>) -> Vec<(Vec3, f32)> {
     let near = crate::project::SAME_MARKER_MM;
     let mut kept: Vec<(Vec3, f32)> = Vec::new();
     for (c, radius) in markers {
@@ -329,6 +327,15 @@ pub(crate) fn marker_seed(markers: impl IntoIterator<Item = (Vec3, Option<f32>)>
             kept.push((c, radius.filter(|r| *r > 0.0).map_or(6.0, |r| 2.0 * r)));
         }
     }
+    kept
+}
+
+/// A marker map to seed a capture's marker tracker with (`PipelineOptions::marker_seed`): the
+/// markers' centres and diameters (twice the radius where known, else Revo's 6 mm stickers),
+/// markers within `project::SAME_MARKER_MM` of an earlier one left out. `None` with fewer than
+/// [`LOCATE_MIN_MARKERS`].
+pub(crate) fn marker_seed(markers: impl IntoIterator<Item = (Vec3, Option<f32>)>) -> Option<scancraft_markers::MarkerMap> {
+    let kept = distinct_markers(markers);
     if kept.len() < LOCATE_MIN_MARKERS {
         return None;
     }
@@ -380,10 +387,20 @@ impl ScanCraftApp {
 
     /// Whether a capture that has to find its place by markers lacks the markers to do it:
     /// laser lines with Marker tracking (or Global Marker without a stored map) are placed by
-    /// markers only. `continue_pass`: the pass to continue; `None`: a new pass, which locates
-    /// only when started with Same Position on placed passes.
-    pub(super) fn locate_blocked(&self, continue_pass: Option<u32>) -> Option<String> {
-        let config = &self.scan_config;
+    /// markers only. `continue_pass`: the pass to continue, judged on the settings it is captured
+    /// with (`continued_config`: the pass's own scan mode and tracking, not the card's); `None`: a
+    /// new pass with the card's settings, which locates only when started with Same Position on
+    /// placed passes.
+    pub(crate) fn locate_blocked(&self, continue_pass: Option<u32>) -> Option<String> {
+        let config = match continue_pass {
+            Some(id) => super::continued_config(&self.passes.iter().find(|p| p.id == id)?.meta.scan_config, &self.scan_config),
+            None => self.scan_config.clone(),
+        };
+        self.locate_blocked_with(&config, continue_pass)
+    }
+
+    /// `locate_blocked` for a capture that starts with `config`.
+    pub(crate) fn locate_blocked_with(&self, config: &ScanConfig, continue_pass: Option<u32>) -> Option<String> {
         let stored_map = match continue_pass {
             Some(id) => self.passes.iter().find(|p| p.id == id).is_some_and(|p| p.meta.marker_map.is_some()),
             None => self.marker_map_for_capture(config).is_some(),
@@ -401,9 +418,9 @@ impl ScanCraftApp {
         match continue_pass {
             Some(id) => {
                 let p = self.passes.iter().find(|p| p.id == id)?;
-                let n = marker_seed(p.markers.iter().map(|m| (m.centre, m.radius_mm))).map_or(0, |m| m.len());
+                let n = distinct_markers(p.markers.iter().map(|m| (m.centre, m.radius_mm))).len();
                 (n < LOCATE_MIN_MARKERS).then(|| {
-                    format!("{} cannot be continued: it has {n} markers, the scanner needs {LOCATE_MIN_MARKERS} to find its place again. Start a new pass instead.", p.name)
+                    format!("{} has {n} markers, the scanner needs {LOCATE_MIN_MARKERS} to find its place again: start a new pass instead.", p.name)
                 })
             }
             None => {
@@ -411,7 +428,7 @@ impl ScanCraftApp {
                 if !same {
                     return None;
                 }
-                let n = marker_seed(self.same_setup_markers()).map_or(0, |m| m.len());
+                let n = distinct_markers(self.same_setup_markers()).len();
                 (n < LOCATE_MIN_MARKERS).then(|| {
                     format!("Same position cannot be used: the passes before have {n} markers, the scanner needs {LOCATE_MIN_MARKERS} to find its place. Choose Object moved (the pass is aligned afterwards).")
                 })

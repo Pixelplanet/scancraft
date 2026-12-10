@@ -232,7 +232,6 @@ fn tree(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
         }
         let limits = scancraft_slam::TrackerConfig::default();
         let can_frames = app.can_edit_frames();
-        let can_continue = app.connection.is_some() && app.capture == Capture::Idle && app.busy.is_none();
         let mut actions: Vec<BrowserAction> = Vec::new();
         for p in &app.passes {
             let imported = p.meta.origin.is_imported();
@@ -2251,8 +2250,12 @@ fn selection_section(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
             ui.add_space(Tokens::get().space_4);
             if !p.is_fixed() {
                 let refusal = app.continue_refusal(id);
-                let (can_continue, why) = (refusal.is_none(), refusal.as_deref());
-                if kit::wide_button(ui, "Continue Pass", Button::Normal, can_continue).on_hover_text(why.unwrap_or(CONTINUE_HELP)).clicked() {
+                // A continue runs on the pass's own settings: say so when the card shows others.
+                let hover = refusal.clone().unwrap_or_else(|| match app.setup_differs_from_pass(id) {
+                    Some(own) => format!("{CONTINUE_HELP}\n\nRuns on this pass's own settings ({own}), not the setup's."),
+                    None => CONTINUE_HELP.to_string(),
+                });
+                if kit::wide_button(ui, "Continue Pass", Button::Normal, refusal.is_none()).on_hover_text(hover).clicked() {
                     continue_pass = Some(id);
                 }
             }
