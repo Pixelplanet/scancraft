@@ -26,8 +26,15 @@ const INSET_CONTROLS_H_GUESS: f32 = 140.0;
 const INSET_SETTINGS_MARGIN: f32 = 6.0;
 /// Height of the marker legend under the camera image.
 const MARKER_LEGEND_H: f32 = 22.0;
-/// The camera view takes at most this share of the height under the ribbon.
-const INSET_HEIGHT_SHARE: f32 = 0.62;
+/// The pass list keeps at least this height (its header and four rows) under the Camera View; the
+/// camera takes the rest, so the list's size never decides the camera's.
+pub(crate) const LIST_FLOOR_H: f32 = 150.0;
+
+/// Whether the Camera View belongs on the current stage: Connect and Scan, and any stage while a
+/// capture runs. On Clean, Align, Mesh and Export the pass list takes the whole column.
+pub(crate) fn camera_view_wanted(app: &ScanCraftApp) -> bool {
+    app.show_inset && app.connection.is_some() && (matches!(app.stage, crate::model::Stage::Connect | crate::model::Stage::Scan) || app.capture != Capture::Idle)
+}
 
 fn rgba(c: egui::Color32, a: u8) -> [u8; 4] {
     [c.r(), c.g(), c.b(), a]
@@ -277,13 +284,12 @@ pub fn central(app: &mut ScanCraftApp, root: &mut egui::Ui) {
             NavButton { id: "grid", icon: "grid", label: "Ground grid", kind: NavKind::Toggle, selected: app.show_grid, enabled: true },
             NavButton { id: "display", icon: "display", label: "Display options", kind: NavKind::Toggle, selected: app.display_menu, enabled: true },
         ];
-        // Centred in the free space right of the camera view (last frame's place), so the two
-        // never overlap.
+        // Centred in the free space right of the left column (last frame's place), so the two
+        // never overlap. A tool card at the top right does not move it.
         let mut nav_area = view;
-        if let Some(inset) = app.inset_rect.filter(|_| app.show_inset && app.connection.is_some()) {
-            nav_area.min.x = (inset.right() + kit::SHELL_GAP).min(view.right() - 100.0);
-            nav_area.max.x = (view.right() - ui_panels::PROPERTIES_WIDTH - kit::SHELL_GAP).max(nav_area.min.x + 100.0);
-        }
+        let column_right = app.inset_rect.map_or(view.left() + kit::SHELL_GAP + ui_panels::BROWSER_WIDTH, |r| r.right().max(view.left() + kit::SHELL_GAP + ui_panels::BROWSER_WIDTH));
+        nav_area.min.x = (column_right + kit::SHELL_GAP).min(view.right() - 100.0);
+        nav_area.max.x = (view.right() - kit::SHELL_GAP).max(nav_area.min.x + 100.0);
         let (bar, clicked) = kit::nav_bar(ui, nav_area, &nav);
         match clicked {
             Some("orbit") => app.nav_tool = NavTool::Orbit,
@@ -332,10 +338,9 @@ pub fn central(app: &mut ScanCraftApp, root: &mut egui::Ui) {
         // take several seconds and must not look like a hang.
         match (&app.busy, &app.stream_start) {
             (None, Some(start)) => {
-                // Centred over the bar, between the browser (or the camera view) and the
-                // properties card: it wraps rather than run under them.
+                // Centred over the bar, right of the left column: it wraps rather than run under it.
                 let left = (view.left() + ui_panels::BROWSER_WIDTH + 2.0 * kit::SHELL_GAP).max(nav_area.min.x);
-                let right = view.right() - ui_panels::PROPERTIES_WIDTH - 2.0 * kit::SHELL_GAP;
+                let right = view.right() - 2.0 * kit::SHELL_GAP;
                 let max_width = 2.0 * (bar.center().x - left).min(right - bar.center().x);
                 kit::viewport_progress(ui.painter(), pos2(bar.center().x, bar.top() - 8.0), t.agent_busy, &start.line(), ctx.input(|i| i.time), max_width);
                 ctx.request_repaint_after(std::time::Duration::from_millis(50));
@@ -362,23 +367,28 @@ pub fn central(app: &mut ScanCraftApp, root: &mut egui::Ui) {
         // Floating cards (their own layers, so they own the pointer over them).
         // The camera view shows whenever a scanner is connected: its controls (exposure, depth
         // range) are needed before the first preview too.
-        let inset_shown = app.show_inset && app.connection.is_some();
+        let inset_shown = camera_view_wanted(app);
         let content_top = cards.bottom;
         let content_bottom = view.bottom() - kit::SHELL_GAP;
         let max_w = inset_size_limits(app, view.width(), content_bottom - content_top);
         app.inset_width = app.inset_width.clamp(INSET_MIN_W, max_w);
-        let inset_top = app.inset_rect.filter(|_| inset_shown).map(|r| r.top());
-        let browser_bottom = inset_top.map_or(content_bottom, |top| top - kit::SHELL_GAP).max(content_top + 120.0);
-        let browser_bounds = Rect::from_min_max(pos2(view.left() + kit::SHELL_GAP, content_top), pos2(view.left() + kit::SHELL_GAP + ui_panels::BROWSER_WIDTH, browser_bottom));
+        if app.capture != Capture::Idle {
+            app.strip_dismissed = false;
+        }
+        // The Camera View first (anchored to the bottom of the column, its size from the window
+        // and its settings only), then the pass list in what is left above it: the same frame, so
+        // the list never follows a stale camera, and the camera never follows the list.
+        let camera_rect = if inset_shown { Some(camera_inset(app, ctx, pos2(view.left() + kit::SHELL_GAP, content_bottom), max_w).card) } else { None };
+        app.inset_rect = camera_rect;
+        let column_w = camera_rect.map_or(ui_panels::BROWSER_WIDTH, |r| r.width().max(ui_panels::BROWSER_WIDTH));
+        let browser_bottom = camera_rect.map_or(content_bottom, |r| r.top() - kit::SHELL_GAP).max(content_top + 120.0);
+        let browser_bounds = Rect::from_min_max(pos2(view.left() + kit::SHELL_GAP, content_top), pos2(view.left() + kit::SHELL_GAP + column_w, browser_bottom));
         ui_panels::browser(app, ctx, browser_bounds);
+        let inspector_bounds = Rect::from_min_max(pos2(view.left() + 2.0 * kit::SHELL_GAP + column_w, content_top), pos2(view.left() + 2.0 * kit::SHELL_GAP + column_w + ui_panels::INSPECTOR_WIDTH, bar.top() - kit::SHELL_GAP - 30.0));
+        ui_panels::inspector(app, ctx, inspector_bounds);
         let props_top = triad_center.y + TRIAD_RADIUS + kit::SHELL_GAP + 4.0;
         let props_bounds = Rect::from_min_max(pos2(view.right() - kit::SHELL_GAP - ui_panels::PROPERTIES_WIDTH, props_top), pos2(view.right() - kit::SHELL_GAP, bar.top() - kit::SHELL_GAP - 30.0));
         ui_panels::properties(app, ctx, props_bounds);
-        if inset_shown {
-            app.inset_rect = Some(camera_inset(app, ctx, pos2(view.left() + kit::SHELL_GAP, content_bottom), max_w).card);
-        } else {
-            app.inset_rect = None;
-        }
     });
 }
 
@@ -1109,14 +1119,15 @@ fn display_menu(app: &mut ScanCraftApp, ctx: &egui::Context, bar: Rect) {
 }
 
 /// The largest image width the camera view may take in a view `view_w` wide with `content_h`
-/// under the ribbon. The card stays within [`INSET_HEIGHT_SHARE`] of the height (the browser
-/// keeps the rest above it) and leaves the settings card its width; its settings are always
-/// shown, so where not even the smallest image fits with them the card grows past its share.
+/// under the ribbon. The pass list keeps [`LIST_FLOOR_H`] of the column; the camera gets the
+/// rest, so the image is the elastic part and its settings are never folded: where not even the
+/// smallest image fits with them the card grows past the budget. Nothing here depends on how
+/// many passes there are.
 pub(crate) fn inset_size_limits(app: &ScanCraftApp, view_w: f32, content_h: f32) -> f32 {
-    let room_w = view_w - ui_panels::PROPERTIES_WIDTH - 4.0 * kit::SHELL_GAP - GAUGE_W - 4.0 - 4.0 * kit::CARD_INSET;
+    let room_w = view_w - 4.0 * kit::SHELL_GAP - GAUGE_W - 4.0 - 4.0 * kit::CARD_INSET;
     // Header, the gaps round the image, the legend and the card's margins.
     let fixed_h = INSET_HEADER_H + 2.0 + 4.0 + MARKER_LEGEND_H + 2.0 * kit::CARD_INSET;
-    let budget_h = content_h * INSET_HEIGHT_SHARE;
+    let budget_h = (content_h - LIST_FLOOR_H - kit::SHELL_GAP).max(0.0);
     let controls_h = if app.inset_controls_h > 0.0 { app.inset_controls_h } else { INSET_CONTROLS_H_GUESS };
     let fit_w = |extra: f32| ((budget_h - fixed_h - extra) / 0.8).min(room_w).min(INSET_MAX_W);
     fit_w(controls_h).max(INSET_MIN_W)

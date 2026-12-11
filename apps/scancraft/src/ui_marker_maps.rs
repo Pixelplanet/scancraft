@@ -13,17 +13,6 @@ use crate::file_picker::PickPurpose;
 /// The label of "no stored map" in the map list.
 pub const NO_MAP_LABEL: &str = "None · build one while capturing";
 
-/// The Scan card's line about a marker map capture in progress (the controls are in the Scan
-/// Setup dialog, `ui_setup.rs`).
-pub fn marker_map_status(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
-    if app.marker_maps.capturing() {
-        let t = Tokens::get();
-        let n = app.overlay.as_ref().map_or(0, |o| o.map.len());
-        let frames = app.marker_maps.captured_frames();
-        kit::status_line(ui, &format!("Capturing the marker map · {n} markers in {frames} frames · Stop Capture refines and saves it"), t.accent);
-    }
-}
-
 /// The marker map controls as one card section. Superseded by the Scan Setup dialog's Global
 /// Marker part; kept for the layout tests of the controls.
 #[allow(dead_code)]

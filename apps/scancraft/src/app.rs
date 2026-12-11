@@ -923,6 +923,17 @@ pub struct ScanCraftApp {
     pub setup_notice: Option<SetupNotice>,
     /// The Scan Setup dialog is open.
     pub setup_open: bool,
+    /// The inspector card (Selected pass / Merged model / Frame) next to the left column.
+    pub inspector_open: bool,
+    /// The selection the inspector was last opened for by itself (a pass with a problem on the
+    /// Align stage): closing it keeps it closed for that selection.
+    pub inspector_auto_for: Option<Node>,
+    /// The Connect stage's scanner card while a scanner is connected (facts, Wi-Fi, Disconnect).
+    pub scanner_card_open: bool,
+    /// The Scan stage's AI Mask card (the live mask's controls) is open.
+    pub ai_mask_open: bool,
+    /// The Pass finished card was closed with its ×.
+    pub strip_dismissed: bool,
     /// Whether the Scan Setup dialog's "More settings" drawer is expanded.
     pub setup_more_open: bool,
     /// Whether the Scan Setup dialog's selected mode details panel is expanded.
@@ -1222,6 +1233,11 @@ impl ScanCraftApp {
             capture_mode: None,
             setup_notice: None,
             setup_open: false,
+            inspector_open: false,
+            inspector_auto_for: None,
+            scanner_card_open: false,
+            ai_mask_open: false,
+            strip_dismissed: false,
             setup_more_open: false,
             setup_details_open: false,
             setup_adjusted_fields: [false; 3],
@@ -6686,6 +6702,150 @@ mod tests {
         let bars = mark_bars(&out, &t);
         assert_eq!(bars.len(), 1);
         assert!(bars[0].top() <= tracks[1].top() && bars[0].bottom() >= tracks[1].bottom(), "M moved the mark to Gain: {:?} vs {:?}", bars[0], tracks[1]);
+    }
+
+    // ------------------------------------------------------------ the main-window layout
+
+    /// One frame of the whole `central` layout in a `w` x `h` window.
+    fn central_frame(app: &mut ScanCraftApp, ctx: &egui::Context, w: f32, h: f32) {
+        let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, h))), ..Default::default() };
+        let _ = crate::test_frame::run_ui(ctx, input, |ui| crate::ui_viewport::central(app, ui));
+    }
+
+    fn area_rect(ctx: &egui::Context, name: &str) -> Option<egui::Rect> {
+        ctx.memory(|m| m.area_rect(egui::Id::new(name)))
+    }
+
+    #[test]
+    fn the_camera_view_does_not_depend_on_the_pass_count() {
+        // The product owner's finding: the more passes, the smaller the preview. The Camera View's
+        // size comes from the window and its settings only; the pass list is what is left above it.
+        for (w, h) in [(1440.0, 900.0), (1280.0, 720.0), (1100.0, 680.0)] {
+            let mut cameras = Vec::new();
+            for n in [0_u32, 2, 20] {
+                let (mut app, ctx) = camera_view_app();
+                app.stage = Stage::Scan;
+                app.show_inset = true;
+                for id in 1..=n {
+                    add_pass(&mut app, id, AlignState::Unaligned);
+                }
+                for _ in 0..4 {
+                    central_frame(&mut app, &ctx, w, h);
+                }
+                let cam = app.inset_rect.expect("the Camera View is shown on the Scan stage");
+                let list = area_rect(&ctx, "browser_card").expect("the pass list");
+                assert!(list.bottom() <= cam.top() + 0.5, "{n} passes at {w}x{h}: the list {list:?} stays above the camera {cam:?}");
+                assert!((list.left() - cam.left()).abs() < 0.5, "one column, one left edge: {list:?} {cam:?}");
+                if n == 20 {
+                    assert!(list.height() >= 120.0, "{w}x{h}, 20 passes: the list keeps rows: {list:?}");
+                }
+                cameras.push(cam);
+            }
+            assert!(cameras.iter().all(|c| (c.min - cameras[0].min).abs().max_elem() < 0.5 && (c.size() - cameras[0].size()).abs().max_elem() < 0.5), "{w}x{h}: the Camera View is the same with 0, 2 and 20 passes: {cameras:?}");
+        }
+    }
+
+    #[test]
+    fn the_camera_view_belongs_to_connect_and_scan_and_to_a_running_capture() {
+        let (mut app, _ctx) = camera_view_app();
+        app.show_inset = true;
+        for (stage, wanted) in [(Stage::Connect, true), (Stage::Scan, true), (Stage::Clean, false), (Stage::Align, false), (Stage::Mesh, false), (Stage::Export, false)] {
+            app.stage = stage;
+            assert_eq!(crate::ui_viewport::camera_view_wanted(&app), wanted, "{stage:?}");
+        }
+        app.stage = Stage::Clean;
+        app.capture = Capture::Running;
+        assert!(crate::ui_viewport::camera_view_wanted(&app), "a running capture keeps its camera on every stage");
+        app.capture = Capture::Idle;
+        app.stage = Stage::Scan;
+        app.show_inset = false;
+        assert!(!crate::ui_viewport::camera_view_wanted(&app), "the ribbon's Camera View button hides it");
+    }
+
+    #[test]
+    fn the_right_card_exists_only_while_it_has_something_to_say() {
+        let (mut app, ctx) = camera_view_app();
+        let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0));
+        let card = |app: &mut ScanCraftApp| {
+            let cell = std::cell::Cell::new(egui::Rect::NOTHING);
+            for _ in 0..2 {
+                let _ = crate::test_frame::run_ui(&ctx, egui::RawInput { screen_rect: Some(bounds), ..Default::default() }, |_ui| cell.set(crate::ui_panels::properties(app, &ctx, bounds)));
+            }
+            cell.get()
+        };
+        for stage in [Stage::Scan, Stage::Clean, Stage::Align, Stage::Mesh, Stage::Export, Stage::Connect] {
+            app.stage = stage;
+            assert_eq!(card(&mut app), egui::Rect::NOTHING, "{stage:?} with a scanner connected and no tool: no card");
+        }
+        app.stage = Stage::Connect;
+        app.scanner_card_open = true;
+        assert_ne!(card(&mut app), egui::Rect::NOTHING, "the scanner card on request");
+        app.scanner_card_open = false;
+        app.disconnect();
+        assert_ne!(card(&mut app), egui::Rect::NOTHING, "Connect without a scanner lists the found scanners");
+        app.stage = Stage::Clean;
+        assert_eq!(card(&mut app), egui::Rect::NOTHING);
+        app.tool = Some(Tool::Outliers);
+        assert_ne!(card(&mut app), egui::Rect::NOTHING, "a tool opens its card");
+        app.tool = None;
+        app.stage = Stage::Scan;
+        app.ai_mask_open = true;
+        assert_ne!(card(&mut app), egui::Rect::NOTHING, "the AI Mask button opens its card");
+    }
+
+    #[test]
+    fn the_dock_says_why_start_is_blocked_and_what_comes_next() {
+        let (mut app, ctx) = camera_view_app();
+        let dock_texts = |app: &mut ScanCraftApp| {
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 200.0));
+            let room = egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(700.0, 80.0));
+            let out = crate::test_frame::run_ui(&ctx, egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(room));
+                crate::ui_dock::dock(app, &mut child, room);
+            });
+            shape_texts(&out).join(" | ")
+        };
+        app.stage = Stage::Scan;
+        let ready = dock_texts(&mut app);
+        assert!(ready.contains("Next: Start (Space) captures a new pass with this setup."), "{ready}");
+        assert!(ready.contains("Recording raw:"), "{ready}");
+        app.disconnect();
+        let blocked = dock_texts(&mut app);
+        assert!(blocked.contains("Connect a scanner first"), "the reason is in the dock, not only in a tooltip: {blocked}");
+        app.stage = Stage::Align;
+        add_pass(&mut app, 1, AlignState::Reference);
+        add_pass(&mut app, 2, AlignState::Unaligned);
+        let align = dock_texts(&mut app);
+        assert!(align.contains("Aligned 1 of 2") && align.contains("Next: Align All"), "{align}");
+        app.stage = Stage::Clean;
+        let clean = dock_texts(&mut app);
+        assert!(clean.contains("Works on") && clean.contains("Cleaned 0 of 2 passes"), "{clean}");
+        app.stage = Stage::Mesh;
+        assert!(dock_texts(&mut app).contains("No mesh yet"));
+        app.stage = Stage::Export;
+        assert!(dock_texts(&mut app).contains("Saves to"));
+    }
+
+    #[test]
+    fn each_stage_marks_one_next_step_and_the_ribbon_has_no_placeholders() {
+        let (mut app, _ctx) = camera_view_app();
+        for stage in [Stage::Connect, Stage::Scan, Stage::Clean, Stage::Align, Stage::Mesh, Stage::Export] {
+            app.stage = stage;
+            let groups = crate::ui_shell::ribbon_groups(&app);
+            let ids: Vec<&str> = groups.iter().flat_map(|g| g.buttons.iter().map(|b| b.id)).collect();
+            assert!(!ids.contains(&"align_markers") && !ids.contains(&"deviation"), "{stage:?}: no always-disabled placeholder: {ids:?}");
+            let primary: Vec<&str> = groups.iter().flat_map(|g| g.buttons.iter()).filter(|b| b.primary).map(|b| b.id).collect();
+            assert!(primary.len() <= 1, "{stage:?}: at most one next step: {primary:?}");
+            if let Some(id) = crate::ui_shell::primary_id(&app) {
+                assert!(ids.contains(&id), "{stage:?}: the marked step {id} is a button of the stage");
+                assert_eq!(primary, vec![id], "{stage:?}");
+            }
+        }
+        app.stage = Stage::Align;
+        add_pass(&mut app, 1, AlignState::Reference);
+        assert_eq!(crate::ui_shell::primary_id(&app), Some("merge"), "one pass: nothing to align, Merge is next");
+        add_pass(&mut app, 2, AlignState::Unaligned);
+        assert_eq!(crate::ui_shell::primary_id(&app), Some("align_all"));
     }
 
     fn shape_texts(out: &egui::FullOutput) -> Vec<String> {

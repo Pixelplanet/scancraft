@@ -50,6 +50,7 @@ mod single_instance;
 mod storage;
 mod stream_status;
 mod ui_ai;
+mod ui_dock;
 mod ui_history;
 mod ui_marker_maps;
 mod ui_orient;
@@ -443,6 +444,8 @@ impl ScanCraft {
         if esc {
             if app.display_menu {
                 app.display_menu = false;
+            } else if app.tool.is_none() && app.inspector_open {
+                app.inspector_open = false;
             } else {
                 app.close_tool();
             }
