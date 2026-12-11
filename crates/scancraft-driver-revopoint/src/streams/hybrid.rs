@@ -48,19 +48,60 @@ pub fn preset(object: ObjectType) -> Option<HybridPreset> {
 /// (`sdk.log_back`): trigger mode, depth window, `0x48d 80`, gain, frame time 7000 µs, exposure,
 /// speckle-stripe projector luminance `0xb1b 65` (`getSpeckleStripeLaserLuminance(POP4)`),
 /// `0xb1c 18000`, `0xb04 1`. Revo Scan 6 (capture 2026-11-01 19:34:13) also sends auto exposure
-/// `0x488 0`, `0xb11 11000` and white LED off `0xb03 0`, which are included here.
+/// `0x488 0`, `0xb11` (11000 there; we send 6000, the value the Wi-Fi start was measured with)
+/// and white LED off `0xb03 0`, which are included here.
+pub fn wifi_sequence(p: &HybridPreset) -> Vec<String> {
+    vec![
+        format!("0x707 {} {}", p.z_range_mm.0, p.z_range_mm.1),
+        "0x48d 80".into(),
+        "0x488 0".into(),
+        format!("0x911 {}", p.exposure_us),
+        format!("0x903 {:#x}", p.gain as u32 * 0x10),
+        "0xb1b 65".into(),
+        "0xb11 6000".into(),
+        "0x910 7000".into(),
+        "0xb1c 18000".into(),
+        "0xb03 0".into(),
+        "0xb04 1".into(),
+    ]
+}
+
+/// Test switch `SCANCRAFT_USB_HYBRID_REVO=1`: over USB, start Hybrid HD with Revo's USB sequence
+/// ([`usb_sequence`]) instead of the Wi-Fi one. Off until a live check over USB (report
+/// `docs/reports/2026-12-11-usb-missing-modes.md`, item 4).
+pub fn usb_revo_switch() -> bool {
+    std::env::var_os("SCANCRAFT_USB_HYBRID_REVO").is_some_and(|v| v == "1")
+}
+
+/// The Hybrid setup: [`usb_sequence`] on a USB link (`!ctl.safe_during_stream()`) with
+/// [`usb_revo_switch`], else [`wifi_sequence`] (also over USB by default: the sequence the
+/// 2026-12-04 USB runs used).
 pub async fn configure_device(ctl: &Control, p: &HybridPreset) -> Result<(), DriverError> {
-    ctl.preisp(&format!("0x707 {} {}", p.z_range_mm.0, p.z_range_mm.1)).await?;
-    ctl.preisp("0x48d 80").await?;
-    ctl.preisp("0x488 0").await?;
-    ctl.preisp(&format!("0x911 {}", p.exposure_us)).await?;
-    ctl.preisp(&format!("0x903 {:#x}", p.gain as u32 * 0x10)).await?;
-    ctl.preisp("0xb1b 65").await?;
-    ctl.preisp("0xb11 6000").await?;
-    ctl.preisp("0x910 7000").await?;
-    ctl.preisp("0xb1c 18000").await?;
-    ctl.preisp("0xb03 0").await?;
-    ctl.preisp("0xb04 1").await
+    let messages = if !ctl.safe_during_stream() && usb_revo_switch() { usb_sequence(p) } else { wifi_sequence(p) };
+    for m in messages {
+        ctl.preisp(&m).await?;
+    }
+    Ok(())
+}
+
+/// Revo Scan 6's Hybrid HD start over USB HID on this POP 4 (sdk.log 2026-12-08 18:35:46..48,
+/// General preset, 21.2 fps from 18:36:06): `0x48d 80`, `0x488 0`, `0x911 3000`, `0xb1b 65`,
+/// `0xb11 11000`, `0x910 7000`, `0x911 3000`, `0xb1b 65`, `0xb1c 18000`, `0xb04 1`, `0xb03 0`,
+/// `0xb04 1`. No gain message for General; ours sends `0x903` only for the other presets (gain
+/// above 1), where Revo's value is not logged over USB [I]. The depth window comes first as in our
+/// Wi-Fi start (Revo sends its generic `0x707 200 600` before the colour stream and none after).
+/// Differences to the Wi-Fi sequence: `0xb11 11000` instead of 6000, no `0x903 0x10` for
+/// General, Revo's order and repeats. Whether this is what halves our USB rate (10.6 against
+/// Revo's 21.2 fps) is open: report `docs/reports/2026-12-11-usb-missing-modes.md` item 4.
+pub fn usb_sequence(p: &HybridPreset) -> Vec<String> {
+    let mut m = vec![format!("0x707 {} {}", p.z_range_mm.0, p.z_range_mm.1), "0x48d 80".into(), "0x488 0".into(), format!("0x911 {}", p.exposure_us)];
+    if p.gain > 1 {
+        m.push(format!("0x903 {:#x}", p.gain as u32 * 0x10));
+    }
+    m.extend(
+        ["0xb1b 65", "0xb11 11000", "0x910 7000"].map(String::from).into_iter().chain([format!("0x911 {}", p.exposure_us)]).chain(["0xb1b 65", "0xb1c 18000", "0xb04 1", "0xb03 0", "0xb04 1"].map(String::from)),
+    );
+    m
 }
 
 /// Mean fringe modulation below which the stripe projector is considered off. The stream
@@ -138,4 +179,40 @@ fn fringe_modulation(images: &[RgbImage]) -> f32 {
         n += 1;
     }
     sum / n.max(1) as f32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::streams::test_link::logged;
+
+    fn strs(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// Revo's USB Hybrid start (behind `SCANCRAFT_USB_HYBRID_REVO`) and the measured one, which
+    /// both links send by default.
+    #[tokio::test]
+    async fn revos_usb_hybrid_start_and_the_default_one() {
+        let general = preset(ObjectType::General).unwrap();
+        assert_eq!(
+            usb_sequence(&general),
+            strs(&["0x707 250 500", "0x48d 80", "0x488 0", "0x911 3000", "0xb1b 65", "0xb11 11000", "0x910 7000", "0x911 3000", "0xb1b 65", "0xb1c 18000", "0xb04 1", "0xb03 0", "0xb04 1"])
+        );
+        let measured = strs(&["0x707 250 500", "0x48d 80", "0x488 0", "0x911 3000", "0x903 0x10", "0xb1b 65", "0xb11 6000", "0x910 7000", "0xb1c 18000", "0xb03 0", "0xb04 1"]);
+        assert_eq!(wifi_sequence(&general), measured);
+        if !usb_revo_switch() {
+            for usb in [false, true] {
+                let (ctl, log) = logged(usb);
+                configure_device(&ctl, &general).await.unwrap();
+                assert_eq!(*log.lock().unwrap(), measured, "usb {usb}: the default start is unchanged");
+            }
+        }
+        // Dark keeps its gain over USB, and every preset's exposure fits the 7 ms frame time.
+        let dark = usb_sequence(&preset(ObjectType::Dark).unwrap());
+        assert!(dark.contains(&"0x903 0x40".to_string()) && dark.contains(&"0x911 5400".to_string()), "{dark:?}");
+        for object in [ObjectType::General, ObjectType::Dark, ObjectType::Face] {
+            assert!(preset(object).unwrap().exposure_us < 7000, "{object:?}");
+        }
+    }
 }

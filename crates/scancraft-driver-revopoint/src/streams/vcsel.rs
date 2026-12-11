@@ -112,6 +112,11 @@ impl ModeStream for Vcsel {
     }
 
     fn to_sensor_frame(&mut self, decoded: DecodedFrame, frame_index: u64) -> Option<SensorFrame> {
+        // No right image: the USB pair format gave one camera twice or a dark plane
+        // (`usb::frames::vcsel_pair_from_uvc`); no stereo from it.
+        if decoded.ir_right.data.is_empty() {
+            return None;
+        }
         let rig = self.calibration.red_rig(WIDTH, HEIGHT);
         let mut frame = SensorFrame::new(frame_index, decoded.device_counter as u64);
         // The lit slots are raw camera images, except over USB after the first frame, where the

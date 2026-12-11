@@ -338,6 +338,10 @@ These are not style preferences; breaking them hangs the scanner's media server.
   USB scan for the next start (Full-field HD only), the laser auto exposure is off over USB, a new
   start sends the stop sequence before it drops a running stream, and a USB connect and the USB
   shell tools take the scanner lock (a second client is refused while one streams). Details: [protocol/captures/2026-12-04-usb-modes.md](protocol/captures/2026-12-04-usb-modes.md) §6a.
+  Test switch (2026-12-11, not yet run live): `SCANCRAFT_USB_LIVE_EXPOSURE=1` lets only Revo's
+  Full-field exposure / gain writes (`0x488`, `0x911`, `0x903`, `0xb07 0`) into a running
+  Full-field stream over HID, as Revo's own USB log shows them; first use per the live plan in
+  [reports/2026-12-11-usb-missing-modes.md](reports/2026-12-11-usb-missing-modes.md).
 - **USB: shell commands go over HID (2026-12-07).** Revo Scan sends every shell command to a POP 4
   as a `TRANS_CMD` report on the HID interface, never over extension-unit selector 7; the driver
   does the same, and the laser-start wedges stopped. Only those reports go to the HID interface

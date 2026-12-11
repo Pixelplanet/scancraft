@@ -320,6 +320,9 @@ pub struct ReplayTuning<'a> {
     pub tracker: Option<&'a dyn Fn(&mut scancraft_slam::TrackerConfig)>,
     /// Applied to each session's pipeline options before the pipeline is made.
     pub pipeline: Option<&'a dyn Fn(&mut scancraft_pipeline::PipelineOptions)>,
+    /// Called with each session's pipeline once it is made (e.g. to keep its marker map handles,
+    /// as the app does for a marker map capture).
+    pub pipeline_made: Option<&'a dyn Fn(&scancraft_pipeline::PassPipeline)>,
 }
 
 /// [`replay_pass`] with changed settings: for measurements of other settings on a recording
@@ -453,6 +456,9 @@ pub fn replay_pass_tuned(dir: &std::path::Path, id: u32, which: ReplayFrames, tu
             tune(&mut options);
         }
         let mut pipeline = scancraft_pipeline::pipeline_with(&config, min_mm, max_mm, &options)?;
+        if let Some(made) = tuning.pipeline_made {
+            made(&pipeline);
+        }
         // A continued session first finds its place in the pass's model, as live (records from
         // before the fix of 2026-12-10 did not: replayed now, they show what the fix does).
         if s.is_some_and(|s| s.continued) {
@@ -1042,6 +1048,81 @@ mod tests {
     /// moving scene and host stereo. On Windows the marker passes replay within 0.0001 mm and VCSEL
     /// within 0.01 mm / 0.003 deg (host stereo); the limits
     /// leave room for another platform's floating point.
+    /// A scratch project with pass 1 = the pass folder `src` (its recordings referenced, not
+    /// copied), its tracking set to `tracking` in every place the replay reads it.
+    fn scratch_project(src: &std::path::Path, root: &std::path::Path, name: &str, tracking: &str) -> PathBuf {
+        let project = root.join(name);
+        let pass = project.join(scancraft_io::project::pass_dir(1));
+        std::fs::create_dir_all(pass.join("calibration")).unwrap();
+        for entry in std::fs::read_dir(src.join("calibration")).unwrap() {
+            let entry = entry.unwrap();
+            if entry.path().is_file() {
+                std::fs::copy(entry.path(), pass.join("calibration").join(entry.file_name())).unwrap();
+            }
+        }
+        std::fs::copy(src.join("tracking.csv"), pass.join("tracking.csv")).unwrap();
+        let mut record: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(src.join("capture.json")).unwrap()).unwrap();
+        record["raw_main"] = serde_json::Value::String(src.join("raw.bin").to_string_lossy().into_owned());
+        record["raw_rgb"] = serde_json::Value::String(src.join("raw_rgb.bin").to_string_lossy().into_owned());
+        record["scan_config"]["tracking"] = serde_json::Value::String(tracking.into());
+        for c in record["captures"].as_array_mut().unwrap() {
+            c["scan_config"]["tracking"] = serde_json::Value::String(tracking.into());
+        }
+        std::fs::write(pass.join("capture.json"), serde_json::to_string_pretty(&record).unwrap()).unwrap();
+        project
+    }
+
+    fn tracked(rows: &[TrackRow]) -> usize {
+        rows.iter().filter(|r| matches!(r.state.as_str(), "tracking" | "slow")).count()
+    }
+
+    /// Global Marker over USB, offline (report `docs/reports/2026-12-11-usb-missing-modes.md`
+    /// item 2): the driver side is the Full-field + Marker stream, so a recorded Full-field +
+    /// Marker USB pass replays through both host steps. Step 1 = a marker map capture
+    /// (`GlobalMarkerStep::CaptureMap`, markers only, refined and stored as the app does); step 2
+    /// = the same recording tracked against that stored map (`Track`, picked by the replay from
+    /// `pass-1/marker_map.json`). Also the plain Global Marker pass without a map (`Build`).
+    /// `SCANCRAFT_FF_MARKER_PASS` = a pass folder (raw.bin, capture.json, tracking.csv,
+    /// calibration/), e.g. the 2026-12-11 USB pass; nothing of it is changed.
+    #[test]
+    #[ignore = "needs a Full-field + Marker USB pass: SCANCRAFT_FF_MARKER_PASS"]
+    fn global_marker_steps_replay_on_a_usb_full_field_marker_pass() {
+        let Some(src) = std::env::var_os("SCANCRAFT_FF_MARKER_PASS").map(PathBuf::from) else {
+            eprintln!("SCANCRAFT_FF_MARKER_PASS is not set: skipped");
+            return;
+        };
+        let root = std::env::temp_dir().join(format!("scancraft-global-marker-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        // As recorded: Marker tracking.
+        let marker = replay_pass(&scratch_project(&src, &root, "marker", "Marker"), 1, ReplayFrames::Logged).unwrap();
+        // Global Marker without a stored map: the growing map (`Build`), surface fused.
+        let build = replay_pass(&scratch_project(&src, &root, "build", "GlobalMarker"), 1, ReplayFrames::Logged).unwrap();
+        // Step 1: the marker map capture.
+        let handles = std::sync::Mutex::new(None);
+        let to_capture = |o: &mut scancraft_pipeline::PipelineOptions| o.global_markers = scancraft_pipeline::GlobalMarkerStep::CaptureMap;
+        let keep = |p: &scancraft_pipeline::PassPipeline| *handles.lock().unwrap() = p.marker_handles();
+        let capture_tuning = ReplayTuning { pipeline: Some(&to_capture), pipeline_made: Some(&keep), ..Default::default() };
+        let capture = replay_pass_tuned(&scratch_project(&src, &root, "capture", "GlobalMarker"), 1, ReplayFrames::Logged, &capture_tuning).unwrap();
+        let (map, observations) = handles.lock().unwrap().take().expect("the capture's marker tracker");
+        let (stored, report) = scancraft_markers::StoredMarkerMap::captured("usb ff map", &map, &observations);
+        println!("step 1: {} markers, refine {:.3} -> {:.3} mm, {} outliers, {} pruned, usable {}", stored.len(), report.rms_before_mm, report.rms_after_mm, report.outliers, report.pruned, stored.usable());
+        assert!(stored.usable(), "the captured map has too few markers: {}", stored.len());
+        // Step 2: the same recording tracked against the stored map.
+        let track_project = scratch_project(&src, &root, "track", "GlobalMarker");
+        std::fs::write(track_project.join(crate::project::marker_map_path(1)), serde_json::to_string_pretty(&stored).unwrap()).unwrap();
+        let track = replay_pass(&track_project, 1, ReplayFrames::Logged).unwrap();
+        let n = marker.rows.len().max(1) as f32;
+        for (name, r) in [("marker", &marker), ("build", &build), ("capture", &capture), ("track", &track)] {
+            r.tracker.flush();
+            println!("{name}: rows {} tracked {} ({:.1} %), fused points {}", r.rows.len(), tracked(&r.rows), 100.0 * tracked(&r.rows) as f32 / n, r.tracker.fused_points().len());
+        }
+        let vs_marker = compare(&marker.rows, &track.rows);
+        println!("step 2 against the Marker replay: {vs_marker:?}");
+        assert!(tracked(&track.rows) as f32 >= 0.9 * tracked(&marker.rows) as f32, "step 2 tracks clearly fewer frames than Marker");
+        assert!(tracked(&build.rows) as f32 >= 0.9 * tracked(&marker.rows) as f32, "Build tracks clearly fewer frames than Marker");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     #[ignore = "needs the usb-pop4-v1 test set: SCANCRAFT_USB_DATA"]
     fn usb_recordings_replay_to_the_live_poses() {

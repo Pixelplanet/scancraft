@@ -91,8 +91,12 @@ separated; what changed is the route, and the route is Revo's.
   `docs/architecture/usb-transport.md` §5).
 - `SCANCRAFT_USB_COMMANDS=xu` puts the commands back on selector 7 (for comparison only). If the HID
   interface cannot be opened the link logs a warning and uses selector 7.
-- The USB rule (`2026-12-04-usb-modes.md` §6a) is unchanged: no control traffic during a stream
-  beyond the start and stop sequences, whatever the route.
+- The USB rule (`2026-12-04-usb-modes.md` §6a) is unchanged by default: no control traffic during
+  a stream beyond the start and stop sequences, whatever the route. One exception exists behind the
+  test switch `SCANCRAFT_USB_LIVE_EXPOSURE=1` (2026-12-11, not yet run live): over HID only, the
+  Full-field exposure / gain writes Revo sends into its own USB Full-field stream (§9.1:
+  `0x488 0|1`, `0x911 <us>`, `0x903 <code>`, `0xb07 0`; `control::full_field_camera_write`).
+  Everything else, `0xb08` and queries included, stays refused.
 
 ## 6. Full-field after VCSEL: no depth until the projector type is selected [C]
 
@@ -172,3 +176,74 @@ All 14 passes of §7 replayed headless with the release build (output outside th
   *arrived* within the tolerance (`ColorSync`); the replay has the whole colour recording and can
   pair one live did not have yet. `tracking.csv` does not log the colour time stamp used, so these
   passes cannot replay exactly (open; not USB-specific).
+
+## 9. Revo's own USB session of 2026-12-08 (sdk.log), read 2026-12-11 [C]
+
+Revo Scan 6's `%LOCALAPPDATA%/Revopoint/RevoScan6/logs/sdk.log` (read only; the device serial in
+it is replaced by `<SERIAL>` in every quote) holds a full USB HID session of this POP 4 on
+2026-12-08 18:29-18:50 local time. Every DSP message goes through `hidExecuteCommandImpl` (the HID
+route of §1). Times are the log's.
+
+### 9.1 Full-field HD: exposure changes during the running stream, no wedge
+
+- 18:36:34 `enter start stream(depth) width:640,height:512,fps:15,format:3` (Z16Y8Y8 = our Y16
+  640x1024), RGB at 18:36:40. Setup: `0x707 200 600` (generic, before RGB), `0x488 0`,
+  `0x911 3000`, `0xb07 0`, `0xb11 11000`, `0x910 7000`, `0x911 3000`, `0xb07 0`, `0xb03 0`,
+  `0x707 250 500`, `0x705 10`, `0xa04 0`, `0xb04 1`. **No `0x903`** for General and no
+  `0x3001` (ours sends `0x3001 6` first, §6, and `0x903 0x10`).
+- During the stream, as the user moved the exposure slider: 18:36:46 `0x488 1` / `0x911 4600` /
+  `0xb07 0`; 18:36:57 `0x488 0` / `0x911 3000` / `0xb07 0`; 18:37:20 `0x488 1` / `0x911 5100` /
+  `0xb07 0`; 18:37:22 `0x911 4600`; 18:37:25 back to `0x488 0` / `0x911 3000`. The stream kept
+  running; stop at 18:37:30 (`0x483`), `0x481 1`, then the streams were closed.
+- Rate: sensor `-3` and RGB `-1` 11.0 fps (18:36:50, the 10 s with the 4.6 ms exposure), then
+  12.3-12.5 fps. So **about 12.5 fps is the device's own Full-field rate over USB**; ours is
+  12.4-12.6 (device counter of the 2026-12-11 passes). Half of the frames repeat the previous IR
+  images (`examples/frame_intervals.rs`: 372 of 745 on the 2026-12-11 evening pass), as on Wi-Fi.
+- Revo also queries over HID during streams (`getPropertyExtension Type=0B08` -> `HID get
+  InternalData Type = 14`), which we never do.
+
+### 9.2 Hybrid HD: Revo's USB start, 21.2 fps
+
+- 18:35:39 `format:267` (S64Y8Y8 = our Y16 640x2560) at 15 fps nominal; setup 18:35:46-48:
+  `0x48d 80`, `0x488 0`, `0x911 3000`, `0xb1b 65`, `0xb11 11000`, `0x910 7000`, `0x911 3000`,
+  `0xb1b 65`, `0xb1c 18000`, `0xb04 1`, `0xb03 0`, `0xb04 1` (no `0x903`, no `0x707 250 500`).
+- 17.9 fps in the first 10 s, then 21.2 fps (sensor `-267` and RGB `-1`, 18:36:06).
+- Our 2026-12-04 Hybrid recording (`usb-probes/rec-hybrid`, 105 frames) has device-counter
+  steps of 47 ms in 79 of 104 cases (`examples/frame_intervals.rs`): the scanner delivered
+  ~21 fps to us too. The 10.6 fps and "~94 ms interval" of `2026-12-04-usb-modes.md` §2 are the
+  frames the host processed (93 ms per frame of host stereo and tracking in `mode_check`; the
+  newest-frame hand-off skips every other one).
+
+### 9.3 VCSEL Rapid: the `PAIR` format at 640x512, ~19-21 fps
+
+- 18:34:57 (and 2026-11-17 18:56:53): `enter start stream(depth) width:640,height:512,fps:15,
+  format:4`. Format 4 is `PAIR` in the SDK's list; at 640x512 it is UVC YUY2 640x512 (memory
+  pool block 655361 bytes = 640x512x2: two y8 planes). We open Y16 640x1024 (four slots), where
+  the device sends a new image only every 1.1 s.
+- Setup (18:35:02-04): `0x3001 12`, `0x48d 80`, `0x488 1`, `0x911 666`, `0xb08 1366`,
+  `0xb11 11000`, `0x910 50000`, `0x911 666`, `0x48d 100`, `0xb08 1366`, `0xb04 1`, `0xb03 0`,
+  `0xb04 1` (the 2026-11-17 session also `0x903 0x20`). During the stream `0x910` steps
+  45000-90000 as its auto exposure.
+- Rate: 21.5 fps (sensor `-4`) and 20.2 fps RGB at 18:35:12, 21.4 at 18:35:22; the 2026-11-17
+  session 19 fps. Driver: `usb::frames::vcsel_pair_from_uvc` behind `SCANCRAFT_USB_VCSEL_PAIR=1`
+  (not run live, VCSEL stays off over USB).
+
+### 9.4 Laser lines: pause and resume on the open stream, 104.5 fps, no RGB
+
+- 18:37:44 `format:4` at 1280x1024 (our YUY2 raw pair). Setup 18:37:49-51: `0x707 200 600`,
+  `0x3001 7`, `0xb03 0`, `0x488 0`, `0xb07 38`, `0xb03 0`, `0xb13 0`, `0xb01 1`, `0xb04 1`,
+  `0xb01 1`, `0x910 7000`, `0x911 500`, `0x48d 255`, `0xb08 951`, `0xb07 38`, `0xb04 1`. Ours
+  (`streams/laser.rs`) differs in `0x903 0x10` (Revo sends none), fill LED 120 (Revo 38), and
+  Revo's repeats (`0xb03 0`, `0xb01 1` after the gate, `0xb07` at the end).
+- 104.4-104.6 fps for minutes (sensor `-4`), with `0xb04 0` / `0xb04 1` toggled over HID many
+  times during the stream (18:34:00-18:34:43) and no wedge.
+- **Pause / resume without closing the stream:** 18:39:44 `0x483`; 18:40:30-34 the whole setup
+  again (twice), then `0x701 1`; 104.6 fps again 10 s later. The same at 18:42:02 / 18:43:30.
+  While paused frames kept coming slowly (484 frames in the 55 s around the pause). Our Stop
+  closes the stream (`close_stream_all`) and every start reopens it with display / format CGI.
+  Design and pure plan: `streams/laser.rs::usb_restart` (not wired, report 2026-12-11 item 7).
+- No `start stream( rgb)` after the laser starts of 2026-12-05 16:59:54 and 2026-12-08
+  18:37:44: over USB Revo's laser marker scans have no colour stream either (ours is off there
+  too, `device.rs::laser_texture_off_over_usb`). Its VCSEL, Hybrid and Full-field starts each
+  open RGB.
+

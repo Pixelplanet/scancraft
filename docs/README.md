@@ -34,6 +34,7 @@ documents disagree, the one higher in this list wins.
 | 2026-12-04 reports: [docs-refresh](reports/2026-12-04-docs-refresh.md) | Status documents refreshed after the 2026-12-03 merges, with its review fixes |
 | [reports/2026-12-09-global-marker-workflow.md](reports/2026-12-09-global-marker-workflow.md) | Global Marker two-step workflow: marker map capture, library, Revo import, passes in the map's frame (simulator) |
 | [reports/2026-12-11-wifi-from-usb.md](reports/2026-12-11-wifi-from-usb.md) | What the USB work changed for Wi-Fi: packet drops counted, keys read from every packet (also paused), JPEG end-marker fix, 30 s Wi-Fi watchdog with hints, VCSEL USB rule limited to USB, auto preview after non-Full-field stops off over Wi-Fi (switch); live Wi-Fi checks for the next session |
+| [reports/2026-12-11-usb-missing-modes.md](reports/2026-12-11-usb-missing-modes.md) | Every POP 4 combination that Wi-Fi or Revo has and USB lacks or runs worse, what was done offline (live Full-field exposure over HID and the other Revo-derived paths behind test switches, Full-field exposure analysis of the user's passes, Global Marker replay, VCSEL `PAIR` decoder, laser pause / resume design) and the ordered live plan for the next scanner session. Revo's USB sdk.log of 2026-12-08: `captures/2026-12-07-usb-hid-commands.md` §9 |
 | [reports/](reports/) | Dated task reports: what was measured, on which commit, and what stayed open. Current at their date; the status documents above are the merged summary |
 
 ## Per-mode notebooks (current at the end, history above)

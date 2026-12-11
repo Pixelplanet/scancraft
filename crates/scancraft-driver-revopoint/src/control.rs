@@ -46,6 +46,14 @@ pub trait ControlTransport: Send + Sync {
         true
     }
 
+    /// Whether the DSP message `args` may go out while a stream runs, on a link where
+    /// [`Self::safe_during_stream`] is false in general. The default allows exactly what
+    /// [`Self::safe_during_stream`] allows. The USB link narrows it to Revo's Full-field exposure
+    /// writes over HID ([`full_field_camera_write`]) when that is switched on.
+    fn preisp_during_stream(&self, _args: &str) -> bool {
+        self.safe_during_stream()
+    }
+
     /// Sends one DSP message (`echo s <args> > /dev/rk_preisp`) the shortest way the link has, or
     /// `None` to send it as a CGI `system_cmd` query. Over USB a query is a script written in
     /// pieces plus polled reads of the answer file (~20 extension-unit transfers, ~0.4 s); the
@@ -182,6 +190,17 @@ impl Control {
     /// See [`ControlTransport::safe_during_stream`].
     pub fn safe_during_stream(&self) -> bool {
         self.transport.safe_during_stream()
+    }
+
+    /// See [`ControlTransport::preisp_during_stream`].
+    pub fn preisp_during_stream(&self, args: &str) -> bool {
+        self.transport.preisp_during_stream(args)
+    }
+
+    /// Whether the Full-field exposure / gain writes ([`full_field_camera_write`]) may go into a
+    /// running stream on this link (Wi-Fi: always; USB: only over HID with the switch on).
+    pub fn full_field_camera_live(&self) -> bool {
+        ["0x488 1", "0x911 3000", "0x903 0x10", "0xb07 0"].iter().all(|m| self.preisp_during_stream(m))
     }
 
     /// Starts keeping every control query sent from now on (a running transcript is restarted).
@@ -370,6 +389,27 @@ impl Control {
     pub async fn reboot_now(&self) {
         let _ = self.cgi_once(&RevopointCgiEndpoints::system_cmd_query("sync")).await;
         let _ = tokio::time::timeout(Duration::from_secs(3), self.cgi_once(&RevopointCgiEndpoints::system_cmd_query("reboot"))).await;
+    }
+}
+
+/// The DSP messages Revo Scan sends into a running Full-field HD stream over USB HID when the user
+/// moves the exposure slider (sdk.log 2026-12-08 18:36:46 .. 18:37:25: `0x488 1` / `0x911 4600` /
+/// `0xb07 0`, `0x488 0` / `0x911 3000` / `0xb07 0`, `0x911 5100`, with no wedge): return-scan
+/// control `0x488 0|1`, exposure `0x911 <us>`, gain `0x903 <code>`, IR fill LED off `0xb07 0`.
+/// Exactly one or two words, digits only (hex allowed for the gain code); anything else (the laser
+/// exposure `0xb08`, frame time `0x910`, queries, other values) is refused.
+pub fn full_field_camera_write(args: &str) -> bool {
+    let words: Vec<&str> = args.split_whitespace().collect();
+    let number = |w: &str| match w.strip_prefix("0x") {
+        Some(hex) => !hex.is_empty() && hex.len() <= 4 && hex.chars().all(|c| c.is_ascii_hexdigit()),
+        None => !w.is_empty() && w.len() <= 5 && w.chars().all(|c| c.is_ascii_digit()),
+    };
+    match words.as_slice() {
+        ["0x488", v] => matches!(*v, "0" | "1"),
+        ["0x911", v] => !v.starts_with("0x") && number(v),
+        ["0x903", v] => number(v),
+        ["0xb07", "0"] => true,
+        _ => false,
     }
 }
 

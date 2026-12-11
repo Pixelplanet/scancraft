@@ -111,7 +111,7 @@ fn replay_into(project: &Path, id: u32, out: &Path, name: &str, choice: Option<&
             c.dense_marker = None;
         }
     };
-    let tuning = ReplayTuning { tracker: Some(&tune_tracker), pipeline: Some(&tune_pipeline) };
+    let tuning = ReplayTuning { tracker: Some(&tune_tracker), pipeline: Some(&tune_pipeline), ..Default::default() };
     let r = replay_pass_tuned(project, id, ReplayFrames::Logged, &tuning).unwrap();
     r.tracker.flush();
     let pts = r.tracker.fused_points();

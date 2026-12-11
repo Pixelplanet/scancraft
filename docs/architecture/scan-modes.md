@@ -121,7 +121,7 @@ geometry on this scene. **2026-12-08:** that 5-plane set was collapsed (really 2
 most lines wrongly; it is now rejected and marker passes recalibrate the full fan
 ([report](../reports/2026-12-08-laser-planes-usb.md)). The Wi-Fi share has not been measured again.
 
-### Over USB (state 2026-12-07)
+### Over USB (state 2026-12-11)
 
 What `pop4_modes_usb()` offers over the USB link and what was measured there
 (`docs/protocol/captures/2026-12-04-usb-modes.md`, section in brackets; `mode_check` live,
@@ -137,15 +137,27 @@ the USB transport opens (`modes::usb_refusal`). UVC format per stream: `usb/fram
 | Full-field + Feature | yes | Y16 640x1024, 12.2-12.6 fps, tracked (§1, §2) |
 | Full-field + Color | yes | 14.6 fps, colour 23/30, 30/30 tracked (§3) |
 | Full-field + Marker | yes | 12.6 fps, 0 lost (phase 3, `2026-12-03-usb-phase3.md`); handheld 2026-12-11: depth lags the marker pose by ~16 ms and the plain fusion stacked frames into a 1 mm band, fixed by placing depth at IR + 16 ms and averaging along the normal (median to the laser surface 0.92 -> 0.32 mm, [report](../reports/2026-12-11-ff-marker-quality.md)) |
-| Full-field + Global Marker | yes | not run |
-| Hybrid + Feature | yes | Y16 640x2560, 10.6 fps, 40/40 tracked (§2) |
+| Full-field + Global Marker | yes | not run live; offline 2026-12-11 the USB Full-field + Marker pass replays through both host steps: map capture 83 markers (refine 0.17 -> 0.10 mm), step 2 tracks the same frames as Marker (403 of 806, the other half are repeated-IR frames), median 0.12 mm / max 4.6 mm from the Marker poses (`replay.rs` test `global_marker_steps_replay_on_a_usb_full_field_marker_pass`) |
+| Hybrid + Feature | yes | Y16 640x2560, 10.6 fps processed, 40/40 tracked (§2); the device itself delivers ~21 fps over USB (47 ms counter steps in the 2026-12-04 recording, as Revo's 21.2 fps, HID §9.2): the 10.6 fps is host time per frame. Revo's USB start sequence behind `SCANCRAFT_USB_HYBRID_REVO=1` (not run) |
 | Hybrid + Color | yes | 9.8 fps, colour 25/30, 30/30 tracked (§3) |
-| VCSEL + Feature / Color | **no** | Live in the app over HID (HID §7): ~1.9 fps, stereo geometry in every frame (25-31k points in `mode_check`); too slow for a moving scene. After a VCSEL run Full-field needs `0x3001 6` (sent since, HID §6). Earlier: Y16 640x1024; after the first frame an empty plane pair, then the lit pair rectified by the device (§2). Decoded since 2026-12-06 (`media::slot_pairs`, no second rectification): the 2026-12-04 recording (60 frames) replayed with `examples/vcsel_replay.rs` gives geometry in **60/60** frames (~16k points, all tracked; the old decoding 1/60). But the device sends a new image only every 1.1 s, each twice (34 different images in 28 s; counter steps 400 / 700 ms), so it stays off until a live run and a faster format. VCSEL + Color never run |
+| VCSEL + Feature / Color | **no** | Revo opens VCSEL over USB as `PAIR` 640x512 = UVC YUY2 640x512 and gets 19-21.5 fps (HID §9.3); decoder with stereo / one-camera check behind `SCANCRAFT_USB_VCSEL_PAIR=1` (2026-12-11, not run live). Live in the app over HID (HID §7) on the slot format: ~1.9 fps, stereo geometry in every frame (25-31k points in `mode_check`); too slow for a moving scene. After a VCSEL run Full-field needs `0x3001 6` (sent since, HID §6). Earlier: Y16 640x1024; after the first frame an empty plane pair, then the lit pair rectified by the device (§2). Decoded since 2026-12-06 (`media::slot_pairs`, no second rectification): the 2026-12-04 recording (60 frames) replayed with `examples/vcsel_replay.rs` gives geometry in **60/60** frames (~16k points, all tracked; the old decoding 1/60). But the device sends a new image only every 1.1 s, each twice (34 different images in 28 s; counter steps 400 / 700 ms), so it stays off until a live run and a faster format. VCSEL + Color never run |
 | Cross Lines + Marker | yes | YUY2 1280x1024 (raw pair), 16.1 fps, 294/300 tracked, 4 Idle at fill LED 120 (§8); app, rotating turntable: 99 % / 98 % tracked, pose turns with the table (HID §7); 12/12 repeated starts clean over HID (HID §3). **Line geometry was wrong until 2026-12-08** (collapsed plane cache, tracking-only checks); fixed, replay median 0.21 mm from Revo ([report](../reports/2026-12-08-laser-planes-usb.md)); live check open |; **2026-12-10:** 7000 µs (~104 fps) runs a single capture cleanly, but the second laser start of a session at 7000 hung the scanner (HID dead until a power cycle), so the USB default stays 33000 and `SCANCRAFT_LASER_FRAME_US=7000` is a test switch for one capture per power-up (`streams/laser.rs::laser_frame_us`)
 | Cross Lines + Global Marker | yes | app, rotating turntable: 98 % tracked both passes (HID §7; phase 1 only, as over Wi-Fi) |
 | Cross Lines + Color | yes | app over HID: ~14 fps, 100 % "tracked" but against the static desk (HID §7); earlier Y16 2560x1024 (lines + dots); live 297/300 tracked at `0x910 10000` (§7); the USB default is now 33000 (70 ms frame time, healthy, replay 233/302 tracked, §6-§7), see `streams/lines_dots.rs::FRAME_US_USB` |
 | Single Line + Marker | yes | app, rotating turntable: 98 % / 97 % tracked (HID §7); earlier: line geometry in 270/300 frames live at fill LED 38; live tracking stayed Idle under the old start rule, replay with the pose guard 674 fixed poses, max 1.1 mm (§8, §8a) |
 | Single Line + Global Marker | yes | app, rotating turntable: 97 % tracked both passes (HID §7) |
+
+Full-field HD over USB (2026-12-11, report `docs/reports/2026-12-11-usb-missing-modes.md`): about
+12.5 fps is the device's own rate over USB (Revo 11-12.5 fps, HID §9.1), half of those frames
+repeat the IR images. Exposure: by default the preset's `0x911 3000` / gain 1 holds the whole pass
+and the sliders apply at the next start. Revo sends its exposure writes into the running USB
+stream over HID with no wedge (HID §9.1); ours do the same behind `SCANCRAFT_USB_LIVE_EXPOSURE=1`
+(not run live). On the user's 2026-12-11 passes the depth coverage rose with the IR brightness in
+the morning (correlation +0.62, IR mean 18) and fell with it in the evening with the room lights
+on (-0.68, IR mean 19-45), with < 0.5 % saturated pixels: the room light washes the pattern out,
+so a coming auto exposure steers by depth coverage (`streams/ff_exposure.rs`, draft, not wired).
+For a dim room the Dark preset (Feature / Color only; Revo has no Dark with Marker) is the first
+thing to try: over Wi-Fi it gave twice the points per frame on a dim scene at 12.2-12.5 fps.
 
 Over USB the laser exposure stays at the preset (auto exposure off: a control query during a
 laser stream wedged the scanner, §6). Not measured over USB: Dark / Reflective / Outdoor presets

@@ -572,3 +572,106 @@ mod frame_time_tests {
         assert_eq!(super::laser_frame_us(true), 11_000);
     }
 }
+
+/// Revo Scan's pause of a laser scan over USB HID, on the open stream (sdk.log 2026-12-08
+/// 18:39:44 and 18:42:02): the trigger stop, then the laser gate closed. Frames keep coming
+/// slowly while paused (484 frames in the 55 s around the pause); the UVC stream is not closed.
+pub const USB_PAUSE: [&str; 2] = ["0x483", "0xb04 0"];
+
+/// Revo's resume after [`USB_PAUSE`] (sdk.log 2026-12-08 18:40:30..34): the mode's whole laser
+/// setup again (`setup`, as [`LaserLines`]'s `configure` sends it), then `0x701 1`; no
+/// `close_stream_all`, no display or format CGI. The rate was back at 104.6 fps 10 s later.
+pub fn usb_resume(setup: &[String]) -> Vec<String> {
+    setup.iter().cloned().chain(std::iter::once("0x701 1".to_string())).collect()
+}
+
+/// How a USB laser Stop followed by Continue (or the next pass in the same mode) would go.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UsbRestart {
+    /// Keep the UVC stream open: [`USB_PAUSE`] at Stop, [`usb_resume`] at the next start.
+    KeepOpen,
+    /// The full stop and start the driver does today (emitters off, `close_stream_all`, the
+    /// stream closed; display + format CGI and a new stream at the next start), and why.
+    Full(&'static str),
+}
+
+/// Test switch `SCANCRAFT_USB_LASER_KEEP_OPEN=1` for [`usb_restart`]. Not wired into the device
+/// yet (design only, report `docs/reports/2026-12-11-usb-missing-modes.md` item 7).
+pub fn usb_keep_open_switch() -> bool {
+    std::env::var_os("SCANCRAFT_USB_LASER_KEEP_OPEN").is_some_and(|v| v == "1")
+}
+
+/// Whether the next start may resume the open laser stream as Revo does ([`UsbRestart::KeepOpen`])
+/// instead of closing and reopening it: only on USB (`!safe_during_stream`), with the switch, for
+/// the same plain laser stream (Cross Lines / Single Line with Marker, Global Marker or Feature
+/// tracking: the lines + dots stream of Cross Lines + Color is another format) with the same
+/// stream spec. Revo also switches Cross -> Single on the open stream (`0x3001 9`, 18:4x); that
+/// is left out until the plain resume has run live.
+pub fn usb_restart(
+    safe_during_stream: bool,
+    switch: bool,
+    open: Option<(LightSource, scancraft_driver::TrackingMode, &StreamSpec)>,
+    next: (LightSource, scancraft_driver::TrackingMode, &StreamSpec),
+) -> UsbRestart {
+    use scancraft_driver::TrackingMode;
+    if safe_during_stream {
+        return UsbRestart::Full("Wi-Fi: the HTTP stream is reopened as before");
+    }
+    if !switch {
+        return UsbRestart::Full("SCANCRAFT_USB_LASER_KEEP_OPEN is off");
+    }
+    let Some((light, tracking, spec)) = open else { return UsbRestart::Full("no stream is open") };
+    let plain = |l: LightSource, t: TrackingMode| matches!(l, LightSource::CrossLines | LightSource::SingleLine) && t != TrackingMode::Color;
+    if !plain(light, tracking) || !plain(next.0, next.1) {
+        return UsbRestart::Full("not the plain laser stream");
+    }
+    if light != next.0 {
+        return UsbRestart::Full("another line pattern");
+    }
+    if (spec.output_fmt, spec.display_type, spec.width, spec.height, spec.layout) != (next.2.output_fmt, next.2.display_type, next.2.width, next.2.height, next.2.layout) {
+        return UsbRestart::Full("another stream format");
+    }
+    UsbRestart::KeepOpen
+}
+
+#[cfg(test)]
+mod usb_restart_tests {
+    use super::*;
+    use crate::streams::test_link::{calibration, logged};
+    use scancraft_driver::TrackingMode;
+
+    fn spec(light: LightSource) -> StreamSpec {
+        LaserLines::new(light, ObjectType::General, &calibration(), None).unwrap().spec()
+    }
+
+    #[test]
+    fn only_the_same_plain_laser_stream_over_usb_with_the_switch_stays_open() {
+        let (cross, single) = (spec(LightSource::CrossLines), spec(LightSource::SingleLine));
+        let open = Some((LightSource::CrossLines, TrackingMode::Marker, &cross));
+        assert_eq!(usb_restart(false, true, open, (LightSource::CrossLines, TrackingMode::Marker, &cross)), UsbRestart::KeepOpen);
+        assert_eq!(usb_restart(false, true, open, (LightSource::CrossLines, TrackingMode::GlobalMarker, &cross)), UsbRestart::KeepOpen);
+        assert!(matches!(usb_restart(false, false, open, (LightSource::CrossLines, TrackingMode::Marker, &cross)), UsbRestart::Full(_)), "switch off");
+        assert!(matches!(usb_restart(true, true, open, (LightSource::CrossLines, TrackingMode::Marker, &cross)), UsbRestart::Full(_)), "Wi-Fi");
+        assert!(matches!(usb_restart(false, true, None, (LightSource::CrossLines, TrackingMode::Marker, &cross)), UsbRestart::Full(_)));
+        assert!(matches!(usb_restart(false, true, open, (LightSource::SingleLine, TrackingMode::Marker, &single)), UsbRestart::Full(_)), "pattern change");
+        assert!(matches!(usb_restart(false, true, open, (LightSource::CrossLines, TrackingMode::Color, &cross)), UsbRestart::Full(_)), "lines + dots");
+        let ff = StreamSpec { width: 640, height: 512, ..cross.clone() };
+        assert!(matches!(usb_restart(false, true, open, (LightSource::CrossLines, TrackingMode::Marker, &ff)), UsbRestart::Full(_)), "format change");
+    }
+
+    /// The resume is the mode's own setup again plus `0x701 1`, with no stream close and no
+    /// display / format CGI; the pause is Revo's two messages.
+    #[tokio::test]
+    async fn resume_is_the_setup_again_then_0x701_and_pause_is_trigger_stop_and_gate() {
+        let (ctl, log) = logged(true);
+        LaserLines::new(LightSource::CrossLines, ObjectType::General, &calibration(), None).unwrap().configure(&ctl).await.unwrap();
+        let setup: Vec<String> = log.lock().unwrap().iter().filter(|m| !m.starts_with("cgi ")).cloned().collect();
+        let resume = usb_resume(&setup);
+        assert_eq!(resume.last().map(String::as_str), Some("0x701 1"));
+        assert_eq!(&resume[..resume.len() - 1], &setup[..]);
+        assert!(resume.iter().all(|m| !m.contains("close_stream_all") && !m.contains("set_display") && !m.contains("set_depth_output_fmt")), "{resume:?}");
+        assert_eq!(resume.iter().filter(|m| *m == "0xb04 1").count(), 2, "the gate opens as in the start: {resume:?}");
+        assert!(resume.iter().any(|m| m.starts_with("0x910 ")), "the frame time is sent again: {resume:?}");
+        assert_eq!(USB_PAUSE, ["0x483", "0xb04 0"]);
+    }
+}
