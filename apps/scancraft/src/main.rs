@@ -44,6 +44,7 @@ mod scanner_wifi;
 mod session_close;
 mod single_instance;
 mod storage;
+mod stream_status;
 mod ui_ai;
 mod ui_history;
 mod ui_marker_maps;

@@ -110,6 +110,8 @@ pub struct MockDevice {
     orbit_frames: Option<Arc<std::sync::atomic::AtomicU64>>,
     /// Where the stages of stream starts go (`set_progress`).
     progress: crate::events::Progress,
+    /// Tests: the scanner buttons, when a test asked for them (`with_keys`); the simulator has none.
+    keys: Option<broadcast::Sender<crate::events::ScannerKey>>,
 }
 
 /// One rendered synthetic multi-object view from [`MockDevice::render_synthetic_frame`].
@@ -875,6 +877,7 @@ impl MockDevice {
             stream_probe: None,
             orbit_frames: None,
             progress: crate::events::Progress::default(),
+            keys: None,
         }
     }
 
@@ -930,6 +933,14 @@ impl MockDevice {
     pub fn with_stream_probe(mut self, probe: Arc<AtomicBool>) -> Self {
         self.stream_probe = Some(probe);
         self
+    }
+
+    /// Tests: gives the simulator scanner buttons. A key sent on the returned sender reaches every
+    /// [`ScannerDevice::key_events`] receiver, as a press in a real scanner's frames does.
+    pub fn with_keys(mut self) -> (Self, broadcast::Sender<crate::events::ScannerKey>) {
+        let (tx, _) = broadcast::channel(16);
+        self.keys = Some(tx.clone());
+        (self, tx)
     }
 
     fn render_depth_ir(rig: &CameraRig) -> (DepthMap, RgbImage) {
@@ -1330,6 +1341,10 @@ impl ScannerDevice for MockDevice {
     }
 
     async fn start_preview(&mut self) -> Result<mpsc::Receiver<PreviewFrame>, DriverError> {
+        // A real scanner's preview start goes through the same stages as a scan's.
+        self.progress.report(crate::events::StartStage::OpeningStream);
+        self.progress.report(crate::events::StartStage::WaitingForFirstFrame);
+        self.progress.report(crate::events::StartStage::Ready);
         let (tx, rx) = mpsc::channel(16);
         let streaming = self.streaming.clone();
         streaming.store(true, Ordering::SeqCst);
@@ -1480,6 +1495,10 @@ impl ScannerDevice for MockDevice {
 
     fn set_progress(&mut self, progress: Option<crate::events::ProgressSink>) {
         self.progress = crate::events::Progress::new(progress);
+    }
+
+    fn key_events(&self) -> Option<broadcast::Receiver<crate::events::ScannerKey>> {
+        self.keys.as_ref().map(|k| k.subscribe())
     }
 
     fn imu_stream(&mut self) -> Option<broadcast::Receiver<ImuSample>> {
@@ -1730,6 +1749,12 @@ mod progress_tests {
     fn the_simulator_reports_no_keys() {
         let device = MockDevice::new(DeviceTransport::Virtual { name: "keys".into() });
         assert!(device.key_events().is_none());
+        // Tests can give it buttons.
+        let (device, keys) = MockDevice::new(DeviceTransport::Virtual { name: "keys".into() }).with_keys();
+        let mut rx = device.key_events().expect("key channel");
+        let key = crate::events::ScannerKey { code: 0x72, raw: [0x72, 0, 0, 0, 0, 0, 0, 0], device_ms: 1 };
+        keys.send(key).unwrap();
+        assert_eq!(rx.try_recv().unwrap(), key);
     }
 }
 

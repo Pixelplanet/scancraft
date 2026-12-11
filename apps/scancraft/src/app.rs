@@ -21,6 +21,7 @@ use crate::isolation::{self, ObjectPicking};
 use crate::model::*;
 use crate::project::{self, AlignMethod, AlignState, PassMeta, PassSource, PassStart, ProjectInfo};
 use crate::scan_modes::{self, Choice};
+use crate::stream_status::{StreamNote, StreamOp, StreamStart};
 use crate::worker::{self, WorkerConfig};
 
 #[path = "app_orient.rs"]
@@ -695,6 +696,21 @@ pub struct ScanCraftApp {
     pub capture: Capture,
     pub previewing: bool,
     pub preview_starting: bool,
+    /// The stream start the user waits for (connect, live preview, capture, Continue), with the
+    /// step it is at: shown over the view with a spinner (`stream_status.rs`).
+    pub stream_start: Option<crate::stream_status::StreamStart>,
+    stream_token: u64,
+    /// The driver's start stages, the start tasks' "holds the scanner" and the scanner's buttons.
+    pub(crate) notes_tx: std::sync::mpsc::Sender<crate::stream_status::StreamNote>,
+    notes_rx: std::sync::mpsc::Receiver<crate::stream_status::StreamNote>,
+    /// The status line a stream start said last: a step replaces it only while it is still shown.
+    stream_said: Option<String>,
+    /// `SCANCRAFT_NO_AUTO_PREVIEW=1` (session plan P3): no live preview of its own after a
+    /// capture stopped.
+    pub no_auto_preview: bool,
+    /// Tests: every stream start that ended, with its steps.
+    #[cfg(test)]
+    pub ended_streams: Vec<StreamStart>,
 
     // Live read-outs.
     pub ir_texture: Option<TextureHandle>,
@@ -1031,6 +1047,7 @@ impl ScanCraftApp {
             });
         }
         let (dev_tx, dev_rx) = mpsc::channel(32);
+        let (notes_tx, notes_rx) = std::sync::mpsc::channel();
         let (job_tx, job_rx) = mpsc::channel(8);
         let scan_config = ScanConfig::default();
         let ai_engine = Arc::new(crate::ai_pack::SharedAiEngine::default());
@@ -1061,6 +1078,14 @@ impl ScanCraftApp {
             capture: Capture::Idle,
             previewing: false,
             preview_starting: false,
+            stream_start: None,
+            stream_token: 0,
+            notes_tx,
+            notes_rx,
+            stream_said: None,
+            no_auto_preview: crate::stream_status::no_auto_preview_from_env(),
+            #[cfg(test)]
+            ended_streams: Vec::new(),
             ir_texture: None,
             depth_texture: None,
             color_texture: None,
@@ -1437,11 +1462,17 @@ impl ScanCraftApp {
         }
         self.connecting = true;
         self.say(Tone::Normal, format!("Connecting to {label}…"));
+        self.begin_stream(StreamOp::Connect, &format!("Connecting to {label}"), true, true);
         let registry = self.registry.clone();
         let tx = self.dev_tx.clone();
+        let notes = self.notes_tx.clone();
+        let sink = crate::stream_status::progress_sink(notes.clone());
         self.rt.spawn(async move {
-            match registry.connect(&driver_id, &transport).await {
-                Ok(device) => {
+            match registry.connect_with_progress(&driver_id, &transport, Some(sink)).await {
+                Ok(mut device) => {
+                    // The device keeps the progress sink for its stream starts; its buttons
+                    // come through the same channel.
+                    crate::stream_status::watch_device(device.as_mut(), &notes, false);
                     let info = device.info().clone();
                     let capabilities = device.capabilities().clone();
                     let device = Arc::new(tokio::sync::Mutex::new(device));
@@ -1491,6 +1522,71 @@ impl ScanCraftApp {
         self.discovering || self.connecting || self.preview_starting || self.scanner_wifi.busy
     }
 
+    /// Shows `op` as the stream start the user waits for, at `first_step`; returns its token
+    /// (the start task's [`StreamNote::Locked`] names it). `locked`: the driver's stages belong to
+    /// it from the start (a connect holds no scanner lock). `status_follows`: the status line shows
+    /// its steps too, while nothing else has said something since.
+    fn begin_stream(&mut self, op: StreamOp, first_step: &str, locked: bool, status_follows: bool) -> u64 {
+        if let Some(old) = self.stream_start.take() {
+            old.finish("replaced by a new start");
+        }
+        self.stream_token += 1;
+        self.stream_start = Some(StreamStart::new(op, self.stream_token, first_step, locked));
+        self.stream_said = status_follows.then(|| self.status.clone());
+        self.stream_token
+    }
+
+    /// Ends the shown stream start when `is_it` says it is the one that ended, and logs how long it took.
+    fn end_stream(&mut self, is_it: impl Fn(&StreamOp) -> bool, outcome: &str) {
+        if self.stream_start.as_ref().is_some_and(|s| is_it(&s.op)) {
+            if let Some(s) = self.stream_start.take() {
+                s.finish(outcome);
+                #[cfg(test)]
+                self.ended_streams.push(s);
+            }
+            self.stream_said = None;
+        }
+    }
+
+    /// Takes the driver's start stages, the start tasks' "holds the scanner" notes and the
+    /// scanner's button presses.
+    pub fn poll_stream_notes(&mut self) {
+        while let Ok(note) = self.notes_rx.try_recv() {
+            let changed = match (note, self.stream_start.as_mut()) {
+                (StreamNote::Key(key), _) => {
+                    self.on_scanner_key(key);
+                    false
+                }
+                (StreamNote::Stage(stage), Some(s)) => s.on_stage(&stage),
+                (StreamNote::Locked { token, waited }, Some(s)) => s.on_locked(token, waited),
+                _ => false,
+            };
+            if changed {
+                self.say_stream_step();
+            }
+        }
+    }
+
+    /// The status line follows the stream start's step while it still shows what the start said.
+    fn say_stream_step(&mut self) {
+        let Some(s) = &self.stream_start else { return };
+        let line = s.step_line();
+        if self.stream_said.as_ref().is_some_and(|said| *said == self.status) {
+            self.say(Tone::Normal, line);
+            self.stream_said = Some(self.status.clone());
+        }
+    }
+
+    /// A press of one of the scanner's own buttons: logged and shown. No button does anything
+    /// yet: what Play, M and + / − do is decided after the 2026-12-11 test session, which finds
+    /// out what the scanner reports for each press (docs/protocol/frame-header.md).
+    fn on_scanner_key(&mut self, key: scancraft_driver::ScannerKey) {
+        let name = crate::stream_status::button_name(&key);
+        let raw: Vec<String> = key.raw.iter().map(|b| format!("{b:02x}")).collect();
+        log::info!("scanner button: {name} (code 0x{:02x}, field {}, device {} ms); no action yet", key.code, raw.join(" "), key.device_ms);
+        self.show_toast(format!("Scanner button: {name}"));
+    }
+
     /// Connect a recorded marker scan as the scanner (development, `--replay`).
     pub fn connect_replay(&mut self, recording: std::path::PathBuf, camparam: std::path::PathBuf) {
         match crate::replay::ReplayDevice::open(recording, camparam) {
@@ -1504,7 +1600,11 @@ impl ScanCraftApp {
     }
 
     /// Connects an already opened device (a recording, or a simulator set up by a test).
-    pub fn connect_device(&mut self, device: Box<dyn scancraft_driver::ScannerDevice>, driver_id: &str) {
+    pub fn connect_device(&mut self, mut device: Box<dyn scancraft_driver::ScannerDevice>, driver_id: &str) {
+        {
+            let _rt = self.rt.enter();
+            crate::stream_status::watch_device(device.as_mut(), &self.notes_tx, true);
+        }
         let info = device.info().clone();
         let capabilities = device.capabilities().clone();
         let device = Arc::new(tokio::sync::Mutex::new(device));
@@ -1535,6 +1635,7 @@ impl ScanCraftApp {
     }
 
     pub fn disconnect(&mut self) {
+        self.end_stream(|_| true, "given up (disconnect)");
         self.overlay = None;
         self.rates = None;
         self.stop_preview();
@@ -1564,15 +1665,23 @@ impl ScanCraftApp {
         if self.engine_replacement_blocks_stream() {
             return;
         }
-        let Some(conn) = &self.connection else { return };
+        if self.connection.is_none() {
+            return;
+        }
         self.preview_starting = true;
+        log::info!("live preview: start asked");
+        let token = self.begin_stream(StreamOp::Preview, crate::stream_status::STEP_WAITING, false, false);
+        let notes = self.notes_tx.clone();
+        let Some(conn) = &self.connection else { return };
         if self.settings.live_ai_segment && self.ai_status.ready && self.ai_status.models_dir.is_dir() && self.ai_status.runtime_dir.is_dir() {
             self.ai_engine.warm_up_live();
         }
         let device = conn.device.clone();
         let tx = self.dev_tx.clone();
         self.rt.spawn(async move {
+            let asked = std::time::Instant::now();
             let mut dev = device.lock().await;
+            let _ = notes.send(StreamNote::Locked { token, waited: asked.elapsed() });
             match dev.start_preview().await {
                 Ok(rx) => {
                     let _ = tx.send(DeviceEvent::PreviewStarted(rx)).await;
@@ -1591,6 +1700,7 @@ impl ScanCraftApp {
         if self.close_window {
             return;
         }
+        log::info!("live preview: starts on its own");
         self.start_preview();
         self.preview_auto = self.preview_starting;
     }
@@ -1599,6 +1709,8 @@ impl ScanCraftApp {
         if !self.previewing && !self.preview_starting {
             return;
         }
+        log::info!("live preview: stop asked (it was {})", if self.previewing { "running" } else { "starting" });
+        self.end_stream(|op| *op == StreamOp::Preview, "live preview start given up");
         self.previewing = false;
         self.preview_starting = false;
         self.updates = None;
@@ -1607,7 +1719,11 @@ impl ScanCraftApp {
         if let Some(conn) = &self.connection {
             let device = conn.device.clone();
             self.rt.spawn(async move {
-                let _ = device.lock().await.stop_preview().await;
+                let asked = std::time::Instant::now();
+                let mut dev = device.lock().await;
+                let locked = asked.elapsed();
+                let _ = dev.stop_preview().await;
+                log::info!("live preview: stopped {} ms after the stop was asked (waited {} ms for the scanner)", asked.elapsed().as_millis(), locked.as_millis());
             });
         }
     }
@@ -1986,6 +2102,13 @@ impl ScanCraftApp {
             self.say(Tone::Warning, why);
             return;
         }
+        // What the user waits for, step by step, and in the log with its time since the click.
+        let preview_was_on = self.previewing || self.preview_starting;
+        let op = match self.continue_pass {
+            Some(id) => StreamOp::Continue(self.pass_name(id)),
+            None => StreamOp::Capture,
+        };
+        log::info!("click: {} ({} · {} tracking · {}; live preview {})", op.heading(), config.light.label(), config.tracking.label(), config.object.label(), if preview_was_on { "on" } else { "off" });
         self.stop_preview();
         self.capture = Capture::Starting;
         self.last_capture = None;
@@ -1995,6 +2118,11 @@ impl ScanCraftApp {
             (Some(plan), None) => self.say(Tone::Normal, format!("Starting capture… Global Marker: {}", plan.to_lowercase_first())),
             _ => self.say(Tone::Normal, "Starting capture…"),
         }
+        // A Global Marker start keeps its message in the status line (R13); the pill shows the steps.
+        let status_follows = self.global_marker_plan().is_none() || self.continue_pass.is_some();
+        let first_step = if preview_was_on { crate::stream_status::STEP_STOPPING_PREVIEW } else { crate::stream_status::STEP_WAITING };
+        let token = self.begin_stream(op, first_step, false, status_follows);
+        let notes = self.notes_tx.clone();
         let tx = self.dev_tx.clone();
         // The pass this capture fills, and where its raw streams are recorded.
         let pass = match self.continue_pass {
@@ -2030,7 +2158,10 @@ impl ScanCraftApp {
             if let Some(d) = start_delay {
                 tokio::time::sleep(d).await;
             }
+            let asked = std::time::Instant::now();
             let mut dev = device.lock().await;
+            let locked_at = std::time::Instant::now();
+            let _ = notes.send(StreamNote::Locked { token, waited: asked.elapsed() });
             let mut target = target;
             if let Some(t) = target.clone() {
                 if !dev.set_recording(Some(t)) {
@@ -2038,7 +2169,14 @@ impl ScanCraftApp {
                     not_recorded = Some("this scanner has no raw stream to record".into());
                 }
             }
-            match dev.start_scan(&config).await {
+            let started = dev.start_scan(&config).await;
+            log::info!(
+                "start_scan {} after {} ms with the scanner ({} ms after the start task asked for it)",
+                if started.is_ok() { "returned" } else { "failed" },
+                locked_at.elapsed().as_millis(),
+                asked.elapsed().as_millis()
+            );
+            match started {
                 Ok(rx) => {
                     // Stopped while starting: the stop reached the scanner first. Stop the
                     // stream now (the stop task sends ScanStopped either way), unless a newer
@@ -2268,7 +2406,9 @@ impl ScanCraftApp {
             if let Some(flag) = &self.scan_stop_early {
                 flag.store(true, Ordering::SeqCst);
             }
+            self.end_stream(|op| matches!(op, StreamOp::Capture | StreamOp::Continue(_)), "capture start stopped");
         }
+        log::info!("click: Stop Capture");
         self.capture = Capture::Stopping;
         self.updates = None;
         if let Some(conn) = &self.connection {
@@ -2333,6 +2473,7 @@ impl ScanCraftApp {
     }
 
     pub fn poll_device_events(&mut self) {
+        self.poll_stream_notes();
         if !self.pending_final.is_empty() {
             self.refresh_pending_final(None);
         }
@@ -2351,6 +2492,7 @@ impl ScanCraftApp {
                 }
                 DeviceEvent::Connected { device, info, capabilities, driver_id } => {
                     self.connecting = false;
+                    self.end_stream(|op| *op == StreamOp::Connect, "connected");
                     let message = connect_message(&info, &capabilities);
                     let tone = if message.contains(LASER_OFF_OVER_USB) { Tone::Warning } else { Tone::Success };
                     let conn = Connection { device, info, capabilities, driver_id };
@@ -2374,9 +2516,11 @@ impl ScanCraftApp {
                 }
                 DeviceEvent::ConnectFailed(e) => {
                     self.connecting = false;
+                    self.end_stream(|op| *op == StreamOp::Connect, "connect failed");
                     self.say(Tone::Error, format!("Connection failed: {e}"));
                 }
                 DeviceEvent::PreviewStarted(rx) => {
+                    self.end_stream(|op| *op == StreamOp::Preview, "live preview running");
                     self.preview_starting = false;
                     let auto = std::mem::take(&mut self.preview_auto);
                     if self.connection.is_none() || self.capture != Capture::Idle {
@@ -2392,6 +2536,7 @@ impl ScanCraftApp {
                     }
                 }
                 DeviceEvent::PreviewFailed(e) => {
+                    self.end_stream(|op| *op == StreamOp::Preview, "live preview failed");
                     self.preview_starting = false;
                     self.preview_auto = false;
                     self.say(Tone::Error, format!("Preview failed: {e}"));
@@ -2400,6 +2545,7 @@ impl ScanCraftApp {
                     if self.capture != Capture::Starting {
                         continue;
                     }
+                    self.end_stream(|op| matches!(op, StreamOp::Capture | StreamOp::Continue(_)), "capture running (first frame in)");
                     self.capture = Capture::Running;
                     self.budget_reached = false;
                     let mut config = self.worker_config(scan_config.accuracy.point_pitch_mm());
@@ -2572,6 +2718,7 @@ impl ScanCraftApp {
                     }
                 }
                 DeviceEvent::ScanFailed(e) => {
+                    self.end_stream(|op| matches!(op, StreamOp::Capture | StreamOp::Continue(_)), "capture failed");
                     if self.capture == Capture::Starting {
                         self.capture = Capture::Idle;
                         self.continue_pass = None;
@@ -2599,7 +2746,11 @@ impl ScanCraftApp {
                     } else {
                         self.say(Tone::Normal, format!("Capture stopped · {}", point_count(points)));
                     }
-                    self.auto_start_preview();
+                    if self.no_auto_preview {
+                        log::info!("SCANCRAFT_NO_AUTO_PREVIEW: no live preview after the capture stop");
+                    } else {
+                        self.auto_start_preview();
+                    }
                 }
                 DeviceEvent::ScanWorkerEnded { pass, segment, reason } => {
                     // Every worker ends after a stop (that is how a stop ends it); one that ends
@@ -5126,7 +5277,7 @@ impl ScanCraftApp {
 
     /// Keep the frame loop running while something is live.
     pub fn needs_repaint(&self) -> bool {
-        self.capture != Capture::Idle || self.previewing || self.preview_starting || self.connecting || self.discovering || self.busy.is_some() || self.view_follow.easing()
+        self.stream_start.is_some() || self.capture != Capture::Idle || self.previewing || self.preview_starting || self.connecting || self.discovering || self.busy.is_some() || self.view_follow.easing()
     }
 
     /// Hardware safety: stop the device on exit, bounded so a wedged device cannot hang exit.
@@ -10831,6 +10982,125 @@ mod tests {
         pump(&mut app, "the second stop", &|a| a.capture == Capture::Idle);
         app.poll_device_events();
         assert!(!app.previewing && !app.preview_starting, "no preview on the way to quitting");
+    }
+
+    /// What the user sees while a stream starts: the connect, the live preview and a capture each
+    /// show the step the scanner is at, driven by the simulator's start stages, and a capture
+    /// started over a running preview first says that it stops the preview. Each start ends when
+    /// its stream runs.
+    #[test]
+    fn stream_starts_show_what_the_scanner_is_being_prepared_for() {
+        use crate::stream_status::{StreamOp, STEP_STARTING, STEP_STOPPING_PREVIEW, STEP_WAITING};
+        let mut app = app();
+        app.connect_mock();
+        assert_eq!(app.stream_start.as_ref().map(|s| s.line()).as_deref(), Some("Connecting to the simulator…"));
+        let ctx = egui::Context::default();
+        let pump = |app: &mut ScanCraftApp, what: &str, done: &dyn Fn(&ScanCraftApp) -> bool| {
+            let t0 = Instant::now();
+            while !done(app) {
+                assert!(t0.elapsed() < Duration::from_secs(60), "waited for {what}: {}", app.status);
+                app.poll_device_events();
+                app.poll_updates(&ctx);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        pump(&mut app, "the preview after connecting", &|a| a.previewing);
+        assert!(app.stream_start.is_none(), "the preview runs: nothing to wait for");
+        let steps = |app: &ScanCraftApp, op: &StreamOp| app.ended_streams.iter().rev().find(|s| s.op == *op).map(|s| s.steps.clone()).unwrap_or_default();
+        assert_eq!(steps(&app, &StreamOp::Connect), vec!["Connecting to the simulator", "Connecting to the scanner over the simulator"]);
+        assert_eq!(steps(&app, &StreamOp::Preview), vec![STEP_WAITING, STEP_STARTING, "Opening the camera stream", "Waiting for the first frame"]);
+        // The connect message stays in the status line (an automatic preview's steps only show over the view).
+        assert!(!app.status.contains("Starting the live preview"), "{}", app.status);
+
+        app.start_scan();
+        let shown = app.stream_start.as_ref().map(|s| s.line()).unwrap_or_default();
+        assert_eq!(shown, "Starting the capture · Stopping the preview…");
+        pump(&mut app, "the capture", &|a| a.capture == Capture::Running);
+        assert!(app.stream_start.is_none());
+        let capture = steps(&app, &StreamOp::Capture);
+        let mode = app.scan_config.light.label();
+        assert_eq!(capture.first().map(String::as_str), Some(STEP_STOPPING_PREVIEW), "{capture:?}");
+        let tail: Vec<&str> = capture.iter().map(String::as_str).skip_while(|s| *s != STEP_STARTING).collect();
+        let preparing = format!("Preparing the scanner for {mode}");
+        assert_eq!(tail, vec![STEP_STARTING, preparing.as_str(), "Opening the camera stream", "Waiting for the first frame"], "{capture:?}");
+
+        // Continue names the pass.
+        app.no_auto_preview = true;
+        pump(&mut app, "the pass", &|a| a.passes.first().is_some_and(|p| p.layer.len() > 0));
+        app.stop_scan();
+        pump(&mut app, "the stop", &|a| a.capture == Capture::Idle);
+        let id = app.passes[0].id;
+        app.continue_scan(id);
+        let name = app.pass_name(id);
+        assert_eq!(app.stream_start.as_ref().map(|s| s.line()), Some(format!("Continuing {name} · {STEP_WAITING}…")));
+        pump(&mut app, "the continued capture", &|a| a.capture == Capture::Running);
+        let cont = steps(&app, &StreamOp::Continue(name));
+        assert_eq!(cont.last().map(String::as_str), Some("Waiting for the first frame"), "{cont:?}");
+        app.stop_scan();
+        pump(&mut app, "the second stop", &|a| a.capture == Capture::Idle);
+    }
+
+    /// SCANCRAFT_NO_AUTO_PREVIEW (session plan P3): no live preview of its own after a capture
+    /// stopped; connecting still starts one, and Live Preview still works.
+    #[test]
+    fn no_auto_preview_leaves_the_scanner_idle_after_a_capture() {
+        let mut app = app();
+        assert!(!app.no_auto_preview || std::env::var_os("SCANCRAFT_NO_AUTO_PREVIEW").is_some(), "off by default");
+        app.no_auto_preview = true;
+        app.connect_mock();
+        let ctx = egui::Context::default();
+        let pump = |app: &mut ScanCraftApp, what: &str, done: &dyn Fn(&ScanCraftApp) -> bool| {
+            let t0 = Instant::now();
+            while !done(app) {
+                assert!(t0.elapsed() < Duration::from_secs(60), "waited for {what}: {}", app.status);
+                app.poll_device_events();
+                app.poll_updates(&ctx);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        pump(&mut app, "the preview after connecting", &|a| a.previewing);
+        app.start_scan();
+        pump(&mut app, "the capture", &|a| a.capture == Capture::Running);
+        app.stop_scan();
+        pump(&mut app, "the stop", &|a| a.capture == Capture::Idle);
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_millis(300) {
+            app.poll_device_events();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!app.previewing && !app.preview_starting && app.stream_start.is_none(), "no preview after the stop");
+        assert!(app.status.contains("Capture stopped"), "{}", app.status);
+        app.start_preview();
+        pump(&mut app, "Live Preview", &|a| a.previewing);
+        app.stop_preview();
+    }
+
+    /// The scanner's buttons: each press the driver reports is named in a toast (and the log);
+    /// nothing else happens yet.
+    #[test]
+    fn scanner_buttons_show_a_toast_and_do_nothing_else() {
+        let mut app = app();
+        let (device, keys) = scancraft_driver::MockDevice::new(DeviceTransport::Virtual { name: "buttons".into() }).with_keys();
+        app.connect_device(Box::new(device), "mock");
+        let ctx = egui::Context::default();
+        let pump = |app: &mut ScanCraftApp, what: &str, done: &dyn Fn(&ScanCraftApp) -> bool| {
+            let t0 = Instant::now();
+            while !done(app) {
+                assert!(t0.elapsed() < Duration::from_secs(60), "waited for {what}: {}", app.status);
+                app.poll_device_events();
+                app.poll_updates(&ctx);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        pump(&mut app, "the preview", &|a| a.previewing);
+        let press = |code: u8| scancraft_driver::ScannerKey { code, raw: [code, 0, 0, 0, 0x61, 0x70, 0xd5, 0xbd], device_ms: 1000 };
+        let toast = |app: &ScanCraftApp| app.toast.as_ref().map(|(m, _)| m.clone()).unwrap_or_default();
+        for (code, text) in [(0x72, "Scanner button: Play"), (0x9E, "Scanner button: M"), (0x73, "Scanner button: + or − (code 0x73)"), (0x5A, "Scanner button: unknown (code 0x5A)")] {
+            keys.send(press(code)).unwrap();
+            pump(&mut app, text, &|a| toast(a) == text);
+        }
+        assert!(app.previewing && app.capture == Capture::Idle, "a press starts nothing");
+        app.stop_preview();
     }
 
     #[test]

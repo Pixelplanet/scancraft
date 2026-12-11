@@ -329,8 +329,19 @@ pub fn central(app: &mut ScanCraftApp, root: &mut egui::Ui) {
             (None, Capture::Idle) if app.tool.is_none() => app.auto_isolation_pill().map(|(text, unsure)| (if unsure { t.warning } else { t.error }, text)),
             _ => None,
         };
-        if let Some((dot, text)) = pill {
-            kit::viewport_status(ui.painter(), pos2(bar.center().x, bar.top() - 8.0), Some(dot), &text);
+        // A stream start (connect, live preview, capture, Continue) says what the scanner is
+        // being prepared for, with a spinner and the seconds since the click: a mode switch can
+        // take several seconds and must not look like a hang.
+        match (&app.busy, &app.stream_start) {
+            (None, Some(start)) => {
+                kit::viewport_progress(ui.painter(), pos2(bar.center().x, bar.top() - 8.0), t.agent_busy, &start.line(), ctx.input(|i| i.time));
+                ctx.request_repaint_after(std::time::Duration::from_millis(50));
+            }
+            _ => {
+                if let Some((dot, text)) = pill {
+                    kit::viewport_status(ui.painter(), pos2(bar.center().x, bar.top() - 8.0), Some(dot), &text);
+                }
+            }
         }
         toast(app, ctx, pos2(view.center().x, cards.bottom + kit::SHELL_GAP));
 
@@ -1236,8 +1247,12 @@ fn camera_inset(app: &mut ScanCraftApp, ctx: &egui::Context, pos: egui::Pos2, ma
                         }
                     }
                     None => {
-                        let text = if live { "Waiting for frames…" } else { "Start Live Preview or a capture to see the camera" };
-                        let galley = ui.painter().layout(text.to_string(), egui::FontId::proportional(t.font_body), t.text_dim, img_rect.width() - 16.0);
+                        let text = match &app.stream_start {
+                            Some(start) if start.op != crate::stream_status::StreamOp::Connect => start.line(),
+                            _ if live => "Waiting for frames…".to_string(),
+                            _ => "Start Live Preview or a capture to see the camera".to_string(),
+                        };
+                        let galley = ui.painter().layout(text, egui::FontId::proportional(t.font_body), t.text_dim, img_rect.width() - 16.0);
                         let at = img_rect.center() - galley.size() * 0.5;
                         ui.painter().galley(at, galley, t.text_dim);
                     }

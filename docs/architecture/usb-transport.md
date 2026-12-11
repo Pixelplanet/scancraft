@@ -267,3 +267,26 @@ CheckingImu, Connected; start: StoppingPreviousStream (only when one runs), Swit
 reloads, ~6 s over USB), OpeningStream, WaitingForFirstFrame, ReopeningStream (a reopen before the
 first frame), SettingUp ("the lasers", "the projector", ...), StartingColor, Ready; stop: Stopping,
 Stopped. `StartStage::text()` is the user's status line.
+
+App side (`apps/scancraft/src/stream_status.rs`, `app.rs`):
+
+- **`SCANCRAFT_NO_AUTO_PREVIEW=1`** (P3, off unless 1 / true / yes / on): after a capture stops
+  the app does not start the live preview on its own (the Full-field preview round trip, two DSP
+  reloads, before the next Continue). Connecting still starts the preview; Live Preview still works.
+- **Timing logs** (P2, app half), each with the ms since the click: `click: Starting the capture
+  (<mode> · <tracking> · <object>; live preview on|off)` / `click: Continuing <pass>` / `click: Stop
+  Capture`, `<op>: got the scanner N ms after the click (waited M ms for it)` (the start task holds
+  the device lock), every step shown to the user (`<op>: <step> (N ms after the click)`),
+  `start_scan returned after N ms with the scanner`, `<op>: capture running (first frame in) N ms
+  after the click`; the live preview's start / stop asks and `live preview: stopped N ms after the
+  stop was asked (waited M ms for the scanner)`.
+- **Status while a stream starts:** the driver's stages go through the progress sink to a channel;
+  the view shows the current step with a spinner and the seconds since the click
+  (`kit::viewport_progress`): "Starting the capture · Switching the scanner to Cross Lines (the
+  scanner reloads, about 6 s)… · 4 s". Before the start task holds the scanner the app's own step
+  shows ("Stopping the preview" when a preview ran, else "Waiting until the scanner is free"),
+  then "Starting the scanner"; driver stages reported before that belong to the operation still
+  running and are not shown.
+- **Scanner buttons:** each `ScannerKey` is logged (`scanner button: Play (code 0x72, field ..,
+  device .. ms); no action yet`) and shown as a toast "Scanner button: Play". No button does
+  anything yet; that is decided after the session.

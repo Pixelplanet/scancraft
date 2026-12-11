@@ -74,6 +74,24 @@ impl DriverRegistry {
             ))),
         }
     }
+
+    /// [`Self::connect`] that reports the connect's stages to `progress`, which the device keeps
+    /// for its stream starts ([`ScannerDriver::connect_with_progress`]).
+    pub async fn connect_with_progress(
+        &self,
+        driver_id: &str,
+        transport: &DeviceTransport,
+        progress: Option<crate::events::ProgressSink>,
+    ) -> Result<Box<dyn ScannerDevice>, DriverError> {
+        let driver = {
+            let map = self.drivers.read().await;
+            map.get(driver_id).cloned()
+        };
+        match driver {
+            Some(d) => d.connect_with_progress(transport, progress).await,
+            None => Err(DriverError::DeviceNotFound(format!("No registered driver with ID '{}'", driver_id))),
+        }
+    }
 }
 
 #[cfg(test)]

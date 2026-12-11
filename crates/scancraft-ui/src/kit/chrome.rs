@@ -259,6 +259,30 @@ pub fn viewport_status(painter: &Painter, center_bottom: Pos2, dot: Option<Color
     rect
 }
 
+/// [`viewport_status`] for something the user waits for: a turning arc in place of the dot
+/// ("Starting the capture · Opening the camera stream… · 3 s"). `time` is the frame time in
+/// seconds (`ctx.input(|i| i.time)`); the caller keeps repainting while it shows.
+pub fn viewport_progress(painter: &Painter, center_bottom: Pos2, color: Color32, text: &str, time: f64) -> Rect {
+    let t = Tokens::get();
+    let galley = painter.layout_no_wrap(text.to_string(), fonts::medium(t.font_body), t.text);
+    let spin_w = t.space_12 + t.space_6;
+    let size = vec2(galley.size().x + spin_w + 2.0 * t.space_12, t.control_height);
+    let rect = Rect::from_min_size(pos2(center_bottom.x - size.x / 2.0, center_bottom.y - size.y), size);
+    paint_frame(painter, Surface::ViewportStatus, rect);
+    let center = pos2(rect.left() + t.space_12 + t.space_6, rect.center().y);
+    let radius = t.space_6;
+    let start = (time * 4.0) as f32;
+    let points: Vec<Pos2> = (0..=24)
+        .map(|i| {
+            let a = start + i as f32 / 24.0 * std::f32::consts::TAU * 0.75;
+            center + vec2(a.cos(), a.sin()) * radius
+        })
+        .collect();
+    painter.add(egui::Shape::line(points, egui::Stroke::new(2.0, color)));
+    painter.galley(pos2(rect.left() + t.space_12 + spin_w, rect.center().y - galley.size().y / 2.0), galley, t.text);
+    rect
+}
+
 /// Status bar item helper: a dot (optional), a label, right-aligned against `right`; returns the
 /// item's left edge. A rule separates it from the item on its right (`status_bar::paint`).
 pub fn status_item(painter: &Painter, bar: Rect, right: f32, dot: Option<Color32>, text: &str, color: Color32, rule: bool) -> f32 {
