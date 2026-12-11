@@ -180,6 +180,9 @@ pub struct WorkerConfig {
     /// Why the live AI mask cannot work in this scan (`live_ai::mask_off_reason`, decided by the
     /// app before the start): the pass is then captured unmasked.
     pub live_mask_off: Option<String>,
+    /// How the scanner is connected (decides the depth timing of Full-field HD + Marker,
+    /// `scancraft_pipeline::marker_depth_defaults`); `None` if unknown.
+    pub transport: Option<scancraft_driver::DeviceTransport>,
 }
 
 /// A pass with the live AI mask on whose frames cannot be masked from its start (no colour image
@@ -570,7 +573,13 @@ pub async fn scan_worker_in(
     let mut maskable_seen = false;
     let seed_markers: Vec<[f32; 4]> =
         markers.seed.as_ref().map(|m| m.markers.iter().map(|mm| [mm.position[0], mm.position[1], mm.position[2], mm.diameter_mm]).collect()).unwrap_or_default();
-    let options = scancraft_pipeline::PipelineOptions { global_markers: markers.step, laser_metro: config.laser_metro.clone(), marker_seed: markers.seed, ..Default::default() };
+    let options = scancraft_pipeline::PipelineOptions {
+        global_markers: markers.step,
+        laser_metro: config.laser_metro.clone(),
+        marker_seed: markers.seed,
+        transport: config.transport.clone(),
+        ..Default::default()
+    };
     let mut pipeline = match scancraft_pipeline::pipeline_with(&scan_config, config.min_mm, config.max_mm, &options) {
         Ok(p) => p,
         Err(e) => {
@@ -904,6 +913,10 @@ pub async fn scan_worker_in(
             }
             if let Some((c, seg)) = capture.as_ref() {
                 log_frame(c, *seg, &frame, tracking.as_ref(), new_points.len(), &tracker.current_pose, host_ms.unwrap_or(0), proc_ms);
+            }
+            // Marker-placed depth fused one frame late: its keyframe goes on its own frame's row.
+            carried_keyframes.extend(log_late_keyframes(&mut pipeline, &tracker, capture.as_ref()));
+            if let Some((c, seg)) = capture.as_ref() {
                 // Laser lines: where the planes came from (known after the first frame).
                 if !planes_logged {
                     if let Some((origin, start)) = pipeline.depth.laser_planes().filter(|(o, _)| **o != scancraft_laser::PlanesOrigin::Unknown) {
@@ -924,12 +937,23 @@ pub async fn scan_worker_in(
             }
             overlay = pipeline.overlay();
             carried_rgb_keyframes.extend(pipeline.take_new_rgb_keyframes());
-        } else if let Some((c, seg)) = capture.as_ref() {
-            if let Some(s) = c.lock().ok().as_mut().and_then(|l| l.record.captures.get_mut(*seg)) {
-                if paused.load(Ordering::Relaxed) {
-                    s.frames.paused += 1;
-                } else {
-                    s.frames.ai_held += 1;
+        } else {
+            if paused.load(Ordering::Relaxed) {
+                // Paused: a frame still waiting for its marker pose is fused now (placed by the
+                // motion before the pause), so it is a frame the user can see and discard while
+                // paused instead of one fused after the frames were discarded.
+                let Ok(mut tracker) = tracker.lock() else { break WorkerEndReason::Failed };
+                let (points, keyframes) = flush_late_fusion(&mut pipeline, &mut tracker, capture.as_ref());
+                new_points = points;
+                carried_keyframes.extend(keyframes);
+            }
+            if let Some((c, seg)) = capture.as_ref() {
+                if let Some(s) = c.lock().ok().as_mut().and_then(|l| l.record.captures.get_mut(*seg)) {
+                    if paused.load(Ordering::Relaxed) {
+                        s.frames.paused += 1;
+                    } else {
+                        s.frames.ai_held += 1;
+                    }
                 }
             }
         }
@@ -975,8 +999,15 @@ pub async fn scan_worker_in(
             Err(mpsc::error::TrySendError::Closed(_)) => break WorkerEndReason::Failed,
         }
     };
-    // The pass is over: laser lines write the marker-verified pairings they collected since the
-    // last save (and apply a refinement still running), so nothing collected is lost.
+    // The pass is over: marker-placed depth still waiting for the next marker pose is fused
+    // (`scancraft_pipeline::depth_timing`), and laser lines write the marker-verified pairings
+    // they collected since the last save (and apply a refinement still running), so nothing
+    // collected is lost.
+    if let Ok(mut t) = tracker.lock() {
+        // (The app takes the pass's points and keyframes from the tracker at the end; the capture
+        // record counts them here.)
+        flush_late_fusion(&mut pipeline, &mut t, capture.as_ref());
+    }
     pipeline.finish();
     if let Some((c, seg)) = capture.as_ref() {
         if let Ok(mut log) = c.lock() {
@@ -991,6 +1022,57 @@ pub async fn scan_worker_in(
         }
     }
     reason
+}
+
+/// The keyframes that frames waiting for a marker pose became when they were fused
+/// (`PassPipeline::take_deferred_keyframes`): onto their own frames' rows of the tracking log and
+/// into the session's keyframe count. Returns them for the interface.
+fn log_late_keyframes(
+    pipeline: &mut scancraft_pipeline::PassPipeline,
+    tracker: &scancraft_slam::Tracker,
+    capture: Option<&(crate::capture::SharedCapture, usize)>,
+) -> Vec<KeyframeInfo> {
+    let late = pipeline.take_deferred_keyframes();
+    if late.is_empty() {
+        return Vec::new();
+    }
+    if let Some((c, seg)) = capture {
+        if let Ok(mut log) = c.lock() {
+            let put = crate::capture::put_late_keyframes(&mut log.rows, *seg as u32, &late);
+            if let Some(s) = log.record.captures.get_mut(*seg) {
+                s.frames.keyframes += put;
+            }
+        }
+    }
+    late.iter().filter_map(|&(_, id)| tracker.keyframes().iter().find(|k| k.id == id)).map(KeyframeInfo::of).collect()
+}
+
+/// Fuses marker-placed depth still waiting for the next marker pose (`PassPipeline::flush_deferred`,
+/// at a pause and at the end) and counts it in the capture record: its new points in the session's
+/// fused points and on the session's last row, its keyframe on its own row. Returns the new points
+/// (coloured) and keyframes for the interface.
+fn flush_late_fusion(
+    pipeline: &mut scancraft_pipeline::PassPipeline,
+    tracker: &mut scancraft_slam::Tracker,
+    capture: Option<&(crate::capture::SharedCapture, usize)>,
+) -> (Vec<scancraft_core::Point3D>, Vec<KeyframeInfo>) {
+    if !pipeline.flush_deferred(tracker) {
+        return (Vec::new(), Vec::new());
+    }
+    let mut points = tracker.take_new_points();
+    pipeline.colorize(&mut points);
+    if let Some((c, seg)) = capture {
+        if let Ok(mut log) = c.lock() {
+            if let Some(row) = log.rows.iter_mut().rev().find(|r| r.segment == *seg as u32) {
+                row.new_points += points.len() as u64;
+            }
+            if let Some(s) = log.record.captures.get_mut(*seg) {
+                s.frames.fused_points += points.len() as u64;
+            }
+        }
+    }
+    let keyframes = log_late_keyframes(pipeline, tracker, capture);
+    (points, keyframes)
 }
 
 /// One processed frame into the pass's tracking log and frame counts.
@@ -1588,7 +1670,7 @@ mod tests {
     }
 
     fn worker_config() -> WorkerConfig {
-        WorkerConfig { min_mm: 150.0, max_mm: 420.0, point_pitch_mm: 1.0, imu_to_sensor: None, laser_metro: None, live_mask_off: None }
+        WorkerConfig { min_mm: 150.0, max_mm: 420.0, point_pitch_mm: 1.0, imu_to_sensor: None, laser_metro: None, live_mask_off: None, transport: None }
     }
 
     impl Harness {

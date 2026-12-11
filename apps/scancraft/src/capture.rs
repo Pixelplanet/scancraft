@@ -439,6 +439,20 @@ pub fn read(dir: &Path, id: u32) -> Option<CaptureLog> {
     })
 }
 
+/// Puts keyframes made after their frame's row was written (`PassPipeline::take_deferred_keyframes`:
+/// marker-placed depth fused when the next marker pose came) on that frame's row of `segment`;
+/// returns how many rows got one. Rows are searched from the end (the frame is recent).
+pub fn put_late_keyframes(rows: &mut [TrackRow], segment: u32, keyframes: &[(u64, u64)]) -> u64 {
+    let mut put = 0;
+    for &(frame, id) in keyframes {
+        if let Some(row) = rows.iter_mut().rev().take_while(|r| r.segment == segment).find(|r| r.frame == frame) {
+            row.keyframe = Some(id);
+            put += 1;
+        }
+    }
+    put
+}
+
 /// The state name of a tracking status in the tracking log.
 /// The tracking-log state of a frame: [`state_name`], or `locating` for a frame that is lost
 /// because the session is still finding its place in the model (Continue Pass, Same Position).

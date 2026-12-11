@@ -69,7 +69,7 @@ pub fn run(
     loops: usize,
     fps: f64,
 ) -> SpeedReport {
-    let worker_cfg = WorkerConfig { point_pitch_mm: config.accuracy.point_pitch_mm(), min_mm: 150.0, max_mm: 450.0, imu_to_sensor: None, laser_metro: metro, live_mask_off: None };
+    let worker_cfg = WorkerConfig { point_pitch_mm: config.accuracy.point_pitch_mm(), min_mm: 150.0, max_mm: 450.0, imu_to_sensor: None, laser_metro: metro, live_mask_off: None, transport: None };
     let tracker = new_tracker(&worker_cfg);
     let capture = CaptureLog::shared();
     capture.lock().unwrap().begin(SessionStart {

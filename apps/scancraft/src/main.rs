@@ -38,6 +38,8 @@ mod plane_cut;
 mod removal;
 mod project;
 mod replay;
+#[cfg(test)]
+mod ff_vs_laser;
 mod scan_modes;
 mod scene_basis;
 mod scanner_buttons;
