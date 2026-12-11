@@ -144,6 +144,10 @@ impl DepthSource for TurntableFilter {
         self.inner.too_faint()
     }
 
+    fn room_light(&self) -> bool {
+        self.inner.room_light()
+    }
+
     fn calibration_progress(&self) -> Option<f32> {
         self.inner.calibration_progress()
     }

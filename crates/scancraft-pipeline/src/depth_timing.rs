@@ -50,9 +50,12 @@ pub struct DepthTiming {
 impl DepthTiming {
     /// POP 4 Full-field HD over USB (measured on the recording of 2026-12-11). Repeat packets
     /// stay dropped: placed at their best instant (their packet + 19 ms) they still sat 0.54 mm
-    /// (median) from the laser surface against 0.34 mm for the IR pairs' own depth.
+    /// (median) from the laser surface against 0.34 mm for the IR pairs' own depth. Fusion limit
+    /// 120 mm/s (was 200): on that recording the fused cloud's median distance to the laser
+    /// surface 0.325 -> 0.307 mm for 0.1 point less laser completeness; on the afternoon
+    /// recording it costs 2.4 points of coverage (docs/reports/2026-12-11-ff-few-points.md).
     pub fn pop4_usb() -> Self {
-        Self { offset_ms: 16.0, repeat_offset_ms: None, max_gap_ms: 400.0, slow_mm_s: 80.0, max_fusion_mm_s: 200.0 }
+        Self { offset_ms: 16.0, repeat_offset_ms: None, max_gap_ms: 400.0, slow_mm_s: 80.0, max_fusion_mm_s: 120.0 }
     }
 }
 
@@ -229,10 +232,18 @@ mod tests {
         fn pose_40(t: u64) -> Transform {
             slide(t as f64, 40.0)
         }
+        fn pose_150(t: u64) -> Transform {
+            slide(t as f64, 150.0)
+        }
         fn pose_300(t: u64) -> Transform {
             slide(t as f64, 300.0)
         }
-        let truth: fn(u64) -> Transform = if speed == 40.0 { pose_40 } else { pose_300 };
+        let truth: fn(u64) -> Transform = match speed as u32 {
+            40 => pose_40,
+            150 => pose_150,
+            300 => pose_300,
+            _ => panic!("no truth for {speed} mm/s"),
+        };
         let (stored, last, _) = run_truth(truth, &|t| render(&slide(t + lag_ms, speed)), timing);
         (stored, last)
     }
@@ -342,11 +353,16 @@ mod tests {
 
     #[test]
     fn frames_taken_too_fast_are_followed_but_not_fused_and_the_state_says_slow() {
-        // 300 mm/s: above the fusion limit (200) and the Slow limit (80).
-        let (stored, last) = run(300.0, 16.0, Some(DepthTiming::pop4_usb()));
-        assert!(stored.is_empty(), "nothing smeared is fused: {stored:?}");
-        let last = last.expect("a status");
-        assert!((last.current_pose.translation.x - 300.0 * 2.12).abs() < 1e-2, "the pose is still followed");
+        // 300 and 150 mm/s: above the fusion limit (120) and the Slow limit (80).
+        for v in [300.0, 150.0] {
+            let (stored, last) = run(v, 16.0, Some(DepthTiming::pop4_usb()));
+            assert!(stored.is_empty(), "nothing smeared is fused at {v} mm/s: {stored:?}");
+            let last = last.expect("a status");
+            assert!((last.current_pose.translation.x - v * 2.12).abs() < 1e-2, "the pose is still followed");
+        }
+        // With the limit back at 200 mm/s, 150 mm/s is fused (the limit is what keeps it out).
+        let (stored, _) = run(150.0, 16.0, Some(DepthTiming { max_fusion_mm_s: 200.0, ..DepthTiming::pop4_usb() }));
+        assert!(!stored.is_empty());
         // At 40 mm/s the state is Tracking.
         let (_, slow) = run(40.0, 16.0, Some(DepthTiming::pop4_usb()));
         assert_eq!(slow.unwrap().state, scancraft_slam::TrackingState::Tracking);

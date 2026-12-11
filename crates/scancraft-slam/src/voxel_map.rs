@@ -19,11 +19,17 @@ pub struct VoxelMap {
     /// Per surfel: how often a later view saw through it (see [`carve`](Self::carve)). Shorter
     /// than `surfels` when the newest surfels have never been carved at.
     misses: Vec<u32>,
+    /// Per surfel: how many views added to it, and the last view that did (see
+    /// [`begin_view`](Self::begin_view)).
+    views: Vec<(u32, u32)>,
+    /// The current view, 0 before the first [`begin_view`](Self::begin_view): then every
+    /// observation counts as a view of its own.
+    view: u32,
 }
 
 impl VoxelMap {
     pub fn new(voxel_mm: f32) -> Self {
-        Self { voxel_mm: voxel_mm.max(1e-3), cells: HashMap::new(), surfels: Vec::new(), misses: Vec::new() }
+        Self { voxel_mm: voxel_mm.max(1e-3), cells: HashMap::new(), surfels: Vec::new(), misses: Vec::new(), views: Vec::new(), view: 0 }
     }
 
     pub fn voxel_mm(&self) -> f32 {
@@ -46,6 +52,43 @@ impl VoxelMap {
         self.cells.clear();
         self.surfels.clear();
         self.misses.clear();
+        self.views.clear();
+        self.view = 0;
+    }
+
+    /// Starts a new view (one frame's observations): until the next call, observations of the
+    /// same surfel count as one view in [`views`](Self::views).
+    pub fn begin_view(&mut self) {
+        self.view = self.view.wrapping_add(1).max(1);
+    }
+
+    /// How many views added to surfel `i` (observations before the first
+    /// [`begin_view`](Self::begin_view) count one view each).
+    pub fn views(&self, i: usize) -> u32 {
+        self.views[i].0
+    }
+
+    /// Raises surfel `i`'s view count to at least `views` (surface known from elsewhere, such
+    /// as a seed from an earlier pass).
+    pub fn set_min_views(&mut self, i: usize, views: u32) {
+        let v = &mut self.views[i].0;
+        *v = (*v).max(views);
+    }
+
+    fn count_view(&mut self, i: usize) {
+        let (n, last) = &mut self.views[i];
+        if self.view == 0 || *last != self.view {
+            *n += 1;
+            *last = self.view;
+        }
+    }
+
+    fn push(&mut self, key: [i32; 3], position: Vec3, normal: Vec3) -> usize {
+        let i = self.surfels.len();
+        self.cells.insert(key, i);
+        self.surfels.push(Surfel { position, normal, count: 1 });
+        self.views.push((1, self.view));
+        i
     }
 
     fn key(&self, p: Vec3) -> [i32; 3] {
@@ -61,12 +104,7 @@ impl VoxelMap {
                 self.merge(i, position, normal);
                 None
             }
-            None => {
-                let i = self.surfels.len();
-                self.cells.insert(key, i);
-                self.surfels.push(Surfel { position, normal, count: 1 });
-                Some(i)
-            }
+            None => Some(self.push(key, position, normal)),
         }
     }
 
@@ -100,15 +138,13 @@ impl VoxelMap {
                     self.merge(i, position, normal);
                     return None;
                 }
-                let i = self.surfels.len();
-                self.cells.insert(key, i);
-                self.surfels.push(Surfel { position, normal, count: 1 });
-                Some(i)
+                Some(self.push(key, position, normal))
             }
         }
     }
 
     fn merge(&mut self, i: usize, position: Vec3, normal: Vec3) {
+        self.count_view(i);
         let s = &mut self.surfels[i];
         s.count += 1;
         let w = 1.0 / s.count as f32;
@@ -122,11 +158,17 @@ impl VoxelMap {
     /// are removed, so a well-observed surface survives an occasional contradiction while a
     /// one-off noise point does not. Surfel indices change when anything is removed. Returns the
     /// number of surfels removed.
-    pub fn carve(&mut self, mut seen_through: impl FnMut(Vec3) -> bool) -> usize {
+    pub fn carve(&mut self, seen_through: impl FnMut(Vec3) -> bool) -> usize {
+        self.carve_below_views(u32::MAX, seen_through)
+    }
+
+    /// [`carve`](Self::carve) of only the surfels fewer than `views` views saw
+    /// ([`views`](Self::views)).
+    pub fn carve_below_views(&mut self, views: u32, mut seen_through: impl FnMut(Vec3) -> bool) -> usize {
         self.misses.resize(self.surfels.len(), 0);
         let mut removed = 0;
-        for (s, m) in self.surfels.iter().zip(self.misses.iter_mut()) {
-            if seen_through(s.position) {
+        for ((s, m), v) in self.surfels.iter().zip(self.misses.iter_mut()).zip(&self.views) {
+            if v.0 < views && seen_through(s.position) {
                 *m += 1;
                 if *m >= s.count {
                     removed += 1;
@@ -134,10 +176,13 @@ impl VoxelMap {
             }
         }
         if removed > 0 {
-            let (surfels, misses): (Vec<Surfel>, Vec<u32>) =
-                self.surfels.iter().zip(&self.misses).filter(|(s, &m)| m < s.count).map(|(s, &m)| (*s, m)).unzip();
-            self.surfels = surfels;
-            self.misses = misses;
+            let keep: Vec<bool> = self.surfels.iter().zip(&self.misses).map(|(s, &m)| m < s.count).collect();
+            let mut flags = keep.iter();
+            self.surfels.retain(|_| *flags.next().unwrap());
+            let mut flags = keep.iter();
+            self.misses.retain(|_| *flags.next().unwrap());
+            let mut flags = keep.iter();
+            self.views.retain(|_| *flags.next().unwrap());
             self.cells.clear();
             for i in 0..self.surfels.len() {
                 let key = self.key(self.surfels[i].position);
@@ -191,6 +236,36 @@ mod tests {
         assert!(map.is_empty());
         // Carved voxels can be observed again.
         assert!(map.insert(Vec3::new(0.5, 0.5, 0.5), Vec3::Z).is_some());
+    }
+
+    #[test]
+    fn views_count_frames_not_points_and_only_unconfirmed_surfels_are_carved_below_views() {
+        let mut map = VoxelMap::new(1.0);
+        // One view with three points in one voxel, then two more views of it.
+        map.begin_view();
+        for _ in 0..3 {
+            map.insert(Vec3::new(0.5, 0.5, 0.5), Vec3::Z);
+        }
+        map.insert(Vec3::new(5.5, 0.5, 0.5), Vec3::Z);
+        assert_eq!((map.views(0), map.surfels()[0].count), (1, 3));
+        for _ in 0..2 {
+            map.begin_view();
+            map.insert(Vec3::new(0.5, 0.5, 0.5), Vec3::Z);
+        }
+        assert_eq!((map.views(0), map.views(1)), (3, 1));
+        // Carving below 3 views leaves the surfel three views saw alone, however often.
+        for _ in 0..10 {
+            map.carve_below_views(3, |_| true);
+        }
+        assert_eq!(map.len(), 1);
+        assert_eq!(map.views(0), 3, "views follow the surfels through the removal");
+        // Untagged observations count one view each; a seed can be marked as confirmed.
+        let mut plain = VoxelMap::new(1.0);
+        plain.insert(Vec3::ZERO, Vec3::Z);
+        plain.insert(Vec3::ZERO, Vec3::Z);
+        assert_eq!(plain.views(0), 2);
+        plain.set_min_views(0, 1000);
+        assert_eq!(plain.views(0), 1000);
     }
 
     #[test]

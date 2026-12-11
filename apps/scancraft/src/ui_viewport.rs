@@ -1445,6 +1445,11 @@ pub(crate) fn pose_led(config: &scancraft_driver::ScanConfig) -> bool {
 /// (`TrackingStatus::laser_faint`).
 pub(crate) const FAINT_LINES: &str = "Laser lines too faint to calibrate · use the Dark preset or a lighter surface";
 
+/// Full-field HD with thin depth under a bright IR image (`TrackingStatus::room_light`): the
+/// scanner's own pattern drowns in room light; exposure does not help (it had no measurable
+/// effect on Full-field depth), less light does.
+pub(crate) const ROOM_LIGHT: &str = "Too much room light · little depth · dim the lights or shade the part";
+
 const CALIBRATING: &str = "Calibrating the laser lines";
 
 const TOO_FAINT: &str = "Laser lines too faint to calibrate";
@@ -1523,6 +1528,7 @@ pub(crate) fn tracking_pill_locating(status: Option<&scancraft_slam::TrackingSta
         TrackingState::Idle | TrackingState::Tracking | TrackingState::Slow if pose_led(config) && status.laser_calibrating => Some((Tone::Warning, "Calibrating the laser lines")),
         TrackingState::Lost if pose_led(config) && markers => Some((Tone::Error, "Tracking lost · aim back at the markers")),
         TrackingState::Lost => Some((Tone::Error, "Tracking lost · aim back at the scanned area")),
+        TrackingState::Idle | TrackingState::Tracking | TrackingState::Slow if status.room_light => Some((Tone::Warning, ROOM_LIGHT)),
         TrackingState::Slow => Some((Tone::Warning, "Slow down · moving too fast")),
         TrackingState::Idle if pose_led(config) && status.pose_without_points => {
             Some((Tone::Warning, "No laser line points yet · aim the lines at the object"))
@@ -1556,6 +1562,7 @@ mod tests {
             laser_calibrating: false,
             laser_faint: false,
             laser_progress: None,
+            room_light: false,
             locating: true,
         };
         let cross_marker = ScanConfig { light: LightSource::CrossLines, tracking: TrackingMode::Marker, ..ScanConfig::default() };
@@ -1588,6 +1595,7 @@ mod tests {
             laser_calibrating: false,
             laser_faint: false,
             laser_progress: None,
+            room_light: false,
             locating: false,
         };
         let pill = |state, config: &ScanConfig| tracking_pill(Some(&st(state)), config);
@@ -1627,6 +1635,7 @@ mod tests {
             laser_calibrating: false,
             laser_faint: false,
             laser_progress: None,
+            room_light: false,
             locating: false,
         };
         for tracking in [TrackingMode::Marker, TrackingMode::GlobalMarker, TrackingMode::Color] {
@@ -1655,6 +1664,7 @@ mod tests {
             laser_calibrating: true,
             laser_faint: false,
             laser_progress: None,
+            room_light: false,
             locating: false,
         };
         let marker = ScanConfig { light: LightSource::CrossLines, tracking: TrackingMode::Marker, ..ScanConfig::default() };
@@ -1682,6 +1692,39 @@ mod tests {
         // Single Line calibrates its one plane without markers: no request to sweep over them.
         let single = ScanConfig { light: LightSource::SingleLine, tracking: TrackingMode::Marker, ..ScanConfig::default() };
         assert_eq!(tracking_pill(Some(&status(TrackingState::Idle)), &single), Some((Tone::Warning, "Calibrating the laser lines")));
+    }
+
+    #[test]
+    fn full_field_under_room_light_asks_to_dim_the_lights() {
+        use scancraft_driver::{LightSource, ScanConfig, TrackingMode};
+        use scancraft_slam::{TrackingState, TrackingStatus};
+        let status = |state, room_light| TrackingStatus {
+            state,
+            current_pose: Default::default(),
+            inliers: 0,
+            rmse_mm: 0.0,
+            total_points_fused: 0,
+            visibility_conflict: 0.0,
+            keyframe: None,
+            relocalized: false,
+            pose_without_points: false,
+            laser_calibrating: false,
+            laser_faint: false,
+            laser_progress: None,
+            room_light,
+            locating: false,
+        };
+        for tracking in [TrackingMode::Marker, TrackingMode::Feature] {
+            let full = ScanConfig { light: LightSource::FullFieldHd, tracking, ..ScanConfig::default() };
+            // Over "Slow down" too: the frames that do come give little depth either way.
+            for state in [TrackingState::Tracking, TrackingState::Slow] {
+                assert_eq!(tracking_pill(Some(&status(state, true)), &full), Some((Tone::Warning, ROOM_LIGHT)), "{tracking:?} {state:?}");
+            }
+            assert_eq!(tracking_pill(Some(&status(TrackingState::Tracking, false)), &full), None);
+            assert_eq!(tracking_pill(Some(&status(TrackingState::Slow, false)), &full), Some((Tone::Warning, "Slow down · moving too fast")));
+            // Lost still says where to aim.
+            assert_eq!(tracking_pill(Some(&status(TrackingState::Lost, true)), &full), Some((Tone::Error, "Tracking lost · aim back at the scanned area")));
+        }
     }
 
     fn view() -> Rect {
