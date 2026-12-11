@@ -341,7 +341,7 @@ pub fn replay_pass_tuned(dir: &std::path::Path, id: u32, which: ReplayFrames, tu
         (get("min_mm", 150.0), get("max_mm", 450.0))
     };
     let first_config: ScanConfig = serde_json::from_value(record.scan_config.clone()).map_err(|e| format!("the scan settings of pass {id}: {e}"))?;
-    let mut tracker_settings = crate::project::tracker_config(&first_config, device.as_ref());
+    let mut tracker_settings = crate::project::tracker_config(&first_config, device.as_ref(), true);
     if let Some(tune) = tuning.tracker {
         tune(&mut tracker_settings);
     }
@@ -616,6 +616,8 @@ pub fn replay_pass_tuned(dir: &std::path::Path, id: u32, which: ReplayFrames, tu
                 proc_ms: started.elapsed().as_secs_f32() * 1000.0,
                 color: ColorPairing::of(frame.color.as_ref().map(|c| c.timestamp_ms)),
             });
+            // As live: a keyframe made one frame late goes on its own frame's row.
+            crate::capture::put_late_keyframes(&mut rows, seg as u32, &pipeline.take_deferred_keyframes());
             true
         };
         let main_reader = segment_reader(main, *start, end - start)?;
@@ -636,8 +638,15 @@ pub fn replay_pass_tuned(dir: &std::path::Path, id: u32, which: ReplayFrames, tu
             }
             other => return Err(format!("pass {id}: recorded stream format {other} is not known to this version")),
         }
-        // Same ending as the live pass; a replay's `Given` / `Online` planes never write.
-        pipeline.flush_deferred(&mut tracker);
+        // Same ending as the live pass (`worker::flush_late_fusion`); a replay's `Given` / `Online`
+        // planes never write.
+        if pipeline.flush_deferred(&mut tracker) {
+            let late = tracker.take_new_points().len() as u64;
+            if let Some(row) = rows.iter_mut().rev().find(|r| r.segment == seg as u32) {
+                row.new_points += late;
+            }
+            crate::capture::put_late_keyframes(&mut rows, seg as u32, &pipeline.take_deferred_keyframes());
+        }
         pipeline.finish();
         if let Some((map, _)) = pipeline.marker_handles() {
             previous_map = Some(map.lock().unwrap_or_else(|e| e.into_inner()).clone());

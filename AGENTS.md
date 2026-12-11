@@ -852,8 +852,11 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   against a laser pass of the same scene; `docs/reports/2026-12-11-ff-marker-quality.md`). Depth
   is ~16 ms later than the IR pair whose marker pose places it: over USB each frame now waits for
   the next marker pose and is fused at the interpolated pose (`scancraft-pipeline/src/depth_timing.rs`),
-  frames above 200 mm/s are not fused and the state says Slow above 80 mm/s. Marker-placed dense
+  frames whose surface moves above 200 mm/s (sliding or turning) are not fused and the state says
+  Slow above 80 mm/s. Marker-placed dense
   depth fuses by `scancraft_slam::DenseMarkerFusion` (merge along the normal, 3 observations,
   1 mm carve, conflict gate). Replay of the private recordings: median to the laser surface
   0.915 -> 0.324 mm, within 0.5 mm 31 -> 63 %, patch std 0.365/0.335 -> 0.256/0.208 mm (target 0.18 needs the
-  pose refinement, kept off); laser, Feature and VCSEL replays unchanged.
+  pose refinement, kept off); laser, Feature and VCSEL replays unchanged. Review fixes (report §7):
+  speed gates by surface speed, pass flag `dense_marker_fusion` (0.3.0 passes keep their fusion),
+  waiting frame fused at Pause, late keyframes on their own tracking.csv rows.

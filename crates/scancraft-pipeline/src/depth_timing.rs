@@ -15,7 +15,10 @@
 //! Frames the scanner smeared by moving fast are not fused ([`DepthTiming::max_fusion_mm_s`]),
 //! and the state says `Slow` earlier ([`DepthTiming::slow_mm_s`]): the phase-shift patterns of
 //! one Full-field depth image are taken one after the other, and the per-frame spread against
-//! the laser surface rose from 0.38 mm (below 25 mm/s) to 0.78 mm (above 200 mm/s).
+//! the laser surface rose from 0.38 mm (below 25 mm/s) to 0.78 mm (above 200 mm/s). Smear comes
+//! from how fast the measured surface moves against the scanner, so the speed is the surface's
+//! ([`surface_speed`]): turning the scanner counts as well as sliding it (a 40 deg/s wrist turn
+//! sweeps a surface 300 mm away at about 210 mm/s while the scanner itself moves little).
 //!
 //! [`HintKind::Fixed`]: scancraft_slam::HintKind::Fixed
 //! [`PoseEstimator::repeats_previous`]: crate::PoseEstimator::repeats_previous
@@ -37,9 +40,10 @@ pub struct DepthTiming {
     /// (markers lost, a pause) the frame is placed by extrapolating the last motion, or at its
     /// own IR pose when there is none.
     pub max_gap_ms: f32,
-    /// Scanner speed (from the marker poses, mm/s) from which the state says `Slow`.
+    /// Surface speed ([`surface_speed`] between two marker poses, mm/s) from which the state
+    /// says `Slow`.
     pub slow_mm_s: f32,
-    /// Scanner speed above which a frame is not fused (its pose is still followed).
+    /// Surface speed above which a frame is not fused (its pose is still followed).
     pub max_fusion_mm_s: f32,
 }
 
@@ -89,22 +93,24 @@ pub(crate) struct PendingDepth {
     pub at_ms: f64,
     /// It came with its own IR pair (not a packet repeating the previous one).
     pub fresh: bool,
+    /// Its frame index (the keyframe it becomes belongs to this frame's row).
+    pub frame: u64,
 }
 
 /// Where `p` goes: interpolated towards `next` (the next marker pose and its time), else
-/// extrapolated from the motion before its IR pair, else its IR pose. Also the scanner speed
-/// (mm/s) over the interval used, `None` without one.
+/// extrapolated from the motion before its IR pair, else its IR pose. Also the surface speed
+/// ([`surface_speed`], mm/s) over the interval used, `None` without one.
 pub(crate) fn place(p: &PendingDepth, next: Option<(Transform, u64)>, max_gap_ms: f32) -> (Transform, Option<f32>) {
     let gap_ok = |a: u64, b: u64| b > a && (b - a) as f32 <= max_gap_ms;
     if let Some((pose, t)) = next.filter(|&(_, t)| gap_ok(p.ir_ms, t)) {
         let dt = (t - p.ir_ms) as f64;
         let s = ((p.at_ms - p.ir_ms as f64) / dt) as f32;
-        return (blend(&p.ir_pose, &pose, s), Some(speed(&p.ir_pose, &pose, dt)));
+        return (blend(&p.ir_pose, &pose, s), Some(surface_speed(&p.ir_pose, &pose, &p.cloud, dt)));
     }
     if let Some((pose, t)) = p.previous.filter(|&(_, t)| gap_ok(t, p.ir_ms)) {
         let dt = (p.ir_ms - t) as f64;
         let s = 1.0 + ((p.at_ms - p.ir_ms as f64) / dt) as f32;
-        return (blend(&pose, &p.ir_pose, s), Some(speed(&pose, &p.ir_pose, dt)));
+        return (blend(&pose, &p.ir_pose, s), Some(surface_speed(&pose, &p.ir_pose, &p.cloud, dt)));
     }
     (p.ir_pose, None)
 }
@@ -121,8 +127,30 @@ pub(crate) fn blend(a: &Transform, b: &Transform, s: f32) -> Transform {
     Transform::from_rotation_translation(rotation, a.translation.lerp(b.translation, s))
 }
 
-fn speed(a: &Transform, b: &Transform, dt_ms: f64) -> f32 {
-    ((b.translation - a.translation).length() as f64 / (dt_ms / 1000.0).max(1e-3)) as f32
+/// How fast the surface `cloud` (sensor frame) moves against the scanner between poses `a` and
+/// `b` taken `dt_ms` apart, mm/s: the median displacement of up to 64 of its points, so a turn
+/// counts by how far it sweeps the surface. Without points, the speed of the sensor origin.
+pub(crate) fn surface_speed(a: &Transform, b: &Transform, cloud: &PointCloud, dt_ms: f64) -> f32 {
+    const SAMPLES: usize = 64;
+    let dt_s = (dt_ms / 1000.0).max(1e-3);
+    let n = cloud.points.len();
+    if n == 0 {
+        return ((b.translation - a.translation).length() as f64 / dt_s) as f32;
+    }
+    let step = n.div_ceil(SAMPLES).max(1);
+    let (ma, mb) = (a.to_mat4(), b.to_mat4());
+    let mut moved: Vec<f32> = cloud
+        .points
+        .iter()
+        .step_by(step)
+        .map(|p| {
+            let p = glam::Vec3::from_array(p.position);
+            (mb.transform_point3(p) - ma.transform_point3(p)).length()
+        })
+        .collect();
+    let mid = moved.len() / 2;
+    let (_, median, _) = moved.select_nth_unstable_by(mid, f32::total_cmp);
+    (*median as f64 / dt_s) as f32
 }
 
 #[cfg(test)]
@@ -135,7 +163,7 @@ mod tests {
     }
 
     fn pending(ir: Transform, ir_ms: u64, at_ms: f64, previous: Option<(Transform, u64)>) -> PendingDepth {
-        PendingDepth { cloud: PointCloud::default(), depth: None, ir_pose: ir, ir_ms, previous, at_ms, fresh: true }
+        PendingDepth { cloud: PointCloud::default(), depth: None, ir_pose: ir, ir_ms, previous, at_ms, fresh: true, frame: 0 }
     }
 
     #[test]
@@ -205,6 +233,18 @@ mod tests {
             slide(t as f64, 300.0)
         }
         let truth: fn(u64) -> Transform = if speed == 40.0 { pose_40 } else { pose_300 };
+        let (stored, last, _) = run_truth(truth, &|t| render(&slide(t + lag_ms, speed)), timing);
+        (stored, last)
+    }
+
+    /// [`run`] with the scanner's pose `truth` and each frame's depth image `depth(t)`; also
+    /// returns the keyframes the waiting frames became (frame index, keyframe id).
+    #[allow(clippy::type_complexity)]
+    fn run_truth(
+        truth: fn(u64) -> Transform,
+        depth: &dyn Fn(f64) -> DepthMap,
+        timing: Option<DepthTiming>,
+    ) -> (Vec<(f32, f64)>, Option<scancraft_slam::TrackingStatus>, Vec<(u64, u64)>) {
         let mut pipeline = crate::PassPipeline {
             depth: Box::new(crate::OnDeviceDepth::new(150.0, 600.0)),
             pose: Some(Box::new(TruePose(truth))),
@@ -217,19 +257,65 @@ mod tests {
             pending: Vec::new(),
             last_fixed: None,
             previous_fixed: None,
+            deferred_keyframes: Vec::new(),
         };
-        let mut tracker = scancraft_slam::Tracker::new();
+        // Every frame fused is stored (a slow turn moves less than the default keyframe step).
+        let config = scancraft_slam::TrackerConfig { keyframe_translation_mm: 0.01, keyframe_rotation_rad: 1e-4, ..Default::default() };
+        let mut tracker = scancraft_slam::Tracker::with_config(config);
         let mut last = None;
         for i in 0..8u64 {
             let t = 1000 + i * 160;
             let mut frame = scancraft_core::SensorFrame::new(i, t);
-            frame.depth = Some(render(&slide(t as f64 + lag_ms, speed)));
+            frame.depth = Some(depth(t as f64));
             last = pipeline.process(&frame, &mut tracker);
+            if pipeline.timing.is_some() {
+                assert!(last.as_ref().is_none_or(|s| s.keyframe.is_none()), "frame {i}: a waiting frame's status names no keyframe");
+            }
         }
         pipeline.flush_deferred(&mut tracker);
         tracker.flush();
         let stored = tracker.keyframes().iter().map(|k| (k.pose.translation.x, 0.0)).collect();
-        (stored, last)
+        (stored, last, pipeline.take_deferred_keyframes())
+    }
+
+    #[test]
+    fn the_speed_gates_count_a_turn_by_how_fast_it_sweeps_the_surface() {
+        // Points 300 mm in front (sensor +Y), the scanner turns 8 deg about Z in 200 ms (40 deg/s)
+        // and its origin does not move: the surface sweeps about 210 mm/s.
+        let cloud = PointCloud::from_points((0..100).map(|i| scancraft_core::Point3D::new([i as f32 - 50.0, 300.0, 0.0])).collect());
+        let v = surface_speed(&pose(0.0, 0.0), &pose(0.0, 8.0), &cloud, 200.0);
+        assert!((v - 210.0).abs() < 5.0, "{v}");
+        // A slide moves every point by the slide; without points the origin's speed is all there is.
+        assert!((surface_speed(&pose(0.0, 0.0), &pose(16.0, 0.0), &cloud, 160.0) - 100.0).abs() < 1e-2);
+        assert!(surface_speed(&pose(0.0, 0.0), &pose(0.0, 8.0), &PointCloud::default(), 200.0) < 1e-3);
+    }
+
+    #[test]
+    fn frames_taken_while_turning_fast_are_not_fused_and_the_state_says_slow() {
+        // Turning at 5 deg/s (~26 mm/s at a surface 300 mm away) until 1480 ms, then at 60 deg/s
+        // (~315 mm/s), the scanner itself moving 10 mm/s: the frames whose interval is slow are
+        // fused, the rest not, although the scanner's own speed stays far below both limits.
+        fn turn(t: u64) -> Transform {
+            let t = t as f32;
+            let deg = if t <= 1480.0 { 5.0 * (t - 1000.0) / 1000.0 } else { 2.4 + 60.0 * (t - 1480.0) / 1000.0 };
+            // (A little sliding too: the same flat image from every angle trips the k-d tree.)
+            pose(10.0 * (t - 1000.0) / 1000.0, deg)
+        }
+        let (stored, last, kfs) = run_truth(turn, &|t| render(&slide(t - 1000.0, 10.0)), Some(DepthTiming::pop4_usb()));
+        assert_eq!(stored.len(), 3, "frames 0-2 fused, nothing turned fast: {stored:?}");
+        assert_eq!(kfs.iter().map(|&(f, _)| f).collect::<Vec<_>>(), vec![0, 1, 2]);
+        assert_eq!(last.unwrap().state, scancraft_slam::TrackingState::Slow);
+    }
+
+    #[test]
+    fn a_keyframe_made_from_a_waiting_frame_is_reported_for_that_frame() {
+        fn pose_40(t: u64) -> Transform {
+            slide(t as f64, 40.0)
+        }
+        let (stored, _, kfs) = run_truth(pose_40, &|t| render(&slide(t + 16.0, 40.0)), Some(DepthTiming::pop4_usb()));
+        // Every frame became a keyframe, frame i the i-th, the last one at the flush.
+        assert_eq!(stored.len(), 8);
+        assert_eq!(kfs.iter().map(|&(f, _)| f).collect::<Vec<_>>(), (0..8).collect::<Vec<_>>(), "{kfs:?}");
     }
 
     #[test]

@@ -5295,7 +5295,7 @@ impl ScanCraftApp {
             "live_mask_off": worker.live_mask_off.as_deref().filter(|_| live_ai_setting),
         });
         let pass = self.passes.iter_mut().find(|p| p.id == id)?;
-        let tracker = format!("{:?}", project::tracker_config(scan_config, pass.meta.device.as_ref()));
+        let tracker = format!("{:?}", project::tracker_config(scan_config, pass.meta.device.as_ref(), pass.meta.dense_marker_fusion));
         let seeded = pass.meta.alignment == AlignState::Locating;
         let capture = pass.meta.capture.get_or_insert_with(crate::capture::CaptureLog::shared).clone();
         let mut log = capture.lock().ok()?;
@@ -9173,7 +9173,7 @@ mod tests {
         for k in data.iter_mut().skip(1) {
             k.keyframe = false;
         }
-        let config = crate::project::tracker_config(&app.passes[0].meta.scan_config, app.passes[0].meta.device.as_ref());
+        let config = crate::project::tracker_config(&app.passes[0].meta.scan_config, app.passes[0].meta.device.as_ref(), app.passes[0].meta.dense_marker_fusion);
         let rebuilt = scancraft_slam::Tracker::from_keyframes(config, data.into_iter().map(scancraft_slam::Keyframe::from_data).collect());
         app.passes[0].tracker = Arc::new(std::sync::Mutex::new(rebuilt));
         app.take_tracker_state(id);

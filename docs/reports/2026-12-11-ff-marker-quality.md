@@ -138,5 +138,31 @@ more of it.
 - A static test with the scanner: depth coverage and plane RMS with the fill LED at 0 and 34 in
   Full-field + Marker (coverage was 7 % of the pixels on this scan).
 - A handheld rescan of the scene with the new build, slower than 80 mm/s, to confirm on screen.
-- Passes fused before this change and opened again are rebuilt with the new rules (their
-  keyframes only, so surface seen by fewer than three keyframes is no longer shown).
+
+## 7. Review fixes
+
+- **Speed gates count turning.** Slow (80 mm/s) and the fusion limit (200 mm/s) used only the
+  speed of the scanner's origin, so a wrist turn (40 deg/s sweeps a surface 300 mm away at about
+  210 mm/s while the origin moves little) was fused. The speed is now the surface's: the median
+  displacement of up to 64 of the frame's own points between the two marker poses
+  (`depth_timing::surface_speed`; the origin's speed when a frame has no points). Replay of the
+  same recording, app defaults, before -> after: Slow rows 93 -> 122, stored frames 381 -> 372,
+  fused points 319 783 -> 321 220, median within 10 mm 0.324 -> 0.322 mm, within 0.5 mm
+  62.9 -> 63.0 %, where the laser covers median 0.238 -> 0.236 mm / p90 0.862 -> 0.857 mm,
+  patch std table / object 0.256 / 0.208 -> 0.248 / 0.211 mm, p5-p95 0.71 / 0.58 -> 0.69 / 0.59,
+  stored frames' own points median 0.319 -> 0.316 mm / p90 1.106 -> 1.096 mm, completeness
+  85.1 -> 85.1 %. A small gain: few frames of this recording turn fast without also sliding fast.
+  The laser pass replays as before (2807 rows, states identical to live, 101 865 points).
+- **Passes from before the rules keep their fusion.** The pass flag `dense_marker_fusion`
+  (`PassMeta`, saved as an optional pass field) is set for new Full-field + Marker / Global Marker
+  passes; `project::tracker_config` applies the rules only to passes that have it. A pass saved
+  by 0.3.0 is rebuilt, and continued, with the plain fusion it was captured with (before, the
+  rebuild applied the rules to it, so the continue guard never kept the old fusion).
+- **Pause.** A frame still waiting for its marker pose is fused at the first frame after Pause
+  (placed by the motion before it), so it is a frame the user can see and discard while paused
+  instead of one fused into the model after frames were discarded.
+- **Capture record.** The keyframe a waiting frame becomes is written on that frame's own row of
+  `tracking.csv` and of the replay rows (`PassPipeline::take_deferred_keyframes`,
+  `capture::put_late_keyframes`); the waiting frame's own status names none. The points fused at
+  the end of a pass (and at a pause) are added to `fused_points` and to the session's last row,
+  live and in the replay alike.

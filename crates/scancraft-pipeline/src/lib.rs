@@ -603,6 +603,9 @@ pub struct PassPipeline {
     /// The last fixed marker pose and its time stamp, and the one before it.
     last_fixed: Option<(Transform, u64)>,
     previous_fixed: Option<(Transform, u64)>,
+    /// Keyframes that waiting frames became when they were fused: (frame index, keyframe id)
+    /// ([`take_deferred_keyframes`](Self::take_deferred_keyframes)).
+    deferred_keyframes: Vec<(u64, u64)>,
 }
 
 impl PassPipeline {
@@ -749,6 +752,7 @@ impl PassPipeline {
                     previous: self.previous_fixed,
                     at_ms: frame.timestamp_ms as f64 + offset as f64,
                     fresh: false,
+                    frame: frame.frame_index,
                 });
             }
             return None;
@@ -832,7 +836,8 @@ impl PassPipeline {
     /// A fused frame with a fixed marker pose in a pass with [`DepthTiming`]: the frames waiting
     /// for this pose are placed at their own instants and fused, then this frame's pose is
     /// followed (reported at once) and its depth waits for the next marker pose. The status is
-    /// this frame's, with the keyframe the waiting fresh frame became.
+    /// this frame's and names no keyframe (its depth is not fused yet): the keyframes the waiting
+    /// frames became come from [`take_deferred_keyframes`](Self::take_deferred_keyframes).
     fn register_deferred(&mut self, frame: &SensorFrame, geometry: FrameGeometry, hint: PoseHint, tracker: &mut Tracker) -> TrackingStatus {
         let timing = self.timing.clone().expect("deferred placement needs its timing");
         let now = (hint.pose, frame.timestamp_ms);
@@ -840,11 +845,11 @@ impl PassPipeline {
         let speed = self
             .last_fixed
             .filter(|&(_, t)| frame.timestamp_ms > t && (frame.timestamp_ms - t) as f32 <= timing.max_gap_ms)
-            .map(|(p, t)| (hint.pose.translation - p.translation).length() / ((frame.timestamp_ms - t) as f32 / 1000.0));
+            .map(|(p, t)| depth_timing::surface_speed(&p, &hint.pose, &geometry.cloud, (frame.timestamp_ms - t) as f64));
         let mut status = tracker.register_track_only(&geometry.cloud, geometry.depth.as_ref(), Some(hint));
         if tracker.has_model() || stored.is_some() {
             // Before the model starts (the first frame waits), `register_track_only` did nothing.
-            status = TrackingStatus { keyframe: stored.and_then(|s| s.keyframe), ..status };
+            status = TrackingStatus { keyframe: None, ..status };
         }
         if !tracker.has_model() {
             // The first frame waits for the next pose too: nothing tracked yet, the pose is known.
@@ -862,6 +867,7 @@ impl PassPipeline {
             previous: self.last_fixed,
             at_ms: frame.timestamp_ms as f64 + timing.offset_ms as f64,
             fresh: true,
+            frame: frame.frame_index,
         });
         self.previous_fixed = self.last_fixed;
         self.last_fixed = Some(now);
@@ -878,8 +884,11 @@ impl PassPipeline {
             if speed.is_some_and(|v| v > timing.max_fusion_mm_s) {
                 continue;
             }
-            let fresh = p.fresh;
+            let (fresh, index) = (p.fresh, p.frame);
             let status = tracker.register_with(&p.cloud, p.depth.as_ref(), Some(PoseHint { pose, kind: HintKind::Fixed }));
+            if let Some(id) = status.keyframe {
+                self.deferred_keyframes.push((index, id));
+            }
             if fresh {
                 fresh_status = Some(status);
             }
@@ -888,8 +897,9 @@ impl PassPipeline {
     }
 
     /// Fuses the frames still waiting for a marker pose ([`DepthTiming`]), placed by the last
-    /// motion. Call when the frames stop (end of a pass), before [`finish`](Self::finish); a
-    /// frame without a marker pose does it by itself. Afterwards the tracker's pose is put back
+    /// motion. Call when the frames stop (end of a pass, a pause: frames discarded while paused
+    /// must not leave a waiting frame to be fused afterwards), before [`finish`](Self::finish);
+    /// a frame without a marker pose does it by itself. Afterwards the tracker's pose is put back
     /// to the last frame's. Returns whether anything waited.
     pub fn flush_deferred(&mut self, tracker: &mut Tracker) -> bool {
         if self.pending.is_empty() {
@@ -902,6 +912,14 @@ impl PassPipeline {
             tracker.current_pose = back_to;
         }
         true
+    }
+
+    /// The keyframes that frames waiting for a marker pose ([`DepthTiming`]) became when they
+    /// were fused since the last call, as (frame index, keyframe id). Such a frame's own status
+    /// names no keyframe (it was reported before its depth was fused), so a log of the frames
+    /// puts the keyframe on that frame's row with these.
+    pub fn take_deferred_keyframes(&mut self) -> Vec<(u64, u64)> {
+        std::mem::take(&mut self.deferred_keyframes)
     }
 
     /// Marker map capture (Global Marker, step 1): only the marker tracker sees the frame; its
@@ -1120,6 +1138,7 @@ pub fn pipeline_with(config: &ScanConfig, min_mm: f32, max_mm: f32, options: &Pi
         pending: Vec::new(),
         last_fixed: None,
         previous_fixed: None,
+        deferred_keyframes: Vec::new(),
     })
 }
 

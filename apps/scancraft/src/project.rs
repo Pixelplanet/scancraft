@@ -260,6 +260,13 @@ pub struct PassMeta {
     /// the map's frame). Saved with the pass as `pass-<id>/marker_map.json`, so the project
     /// keeps the map even when the library loses it.
     pub marker_map: Option<Arc<scancraft_markers::StoredMarkerMap>>,
+    /// The pass's tracker fuses by the Full-field HD + Marker rules
+    /// (`scancraft_slam::DenseMarkerFusion`): set for such passes when they are made, and saved
+    /// as the optional pass field `dense_marker_fusion`. A pass from before the rules has none and
+    /// is rebuilt (and continued) with the plain fusion it was captured with: rebuilt with the
+    /// rules, its keyframes (stored every few mm) would lose the surface fewer than three of them
+    /// saw ([`tracker_config`]).
+    pub dense_marker_fusion: bool,
 }
 
 impl PassMeta {
@@ -285,7 +292,6 @@ impl PassMeta {
     pub fn new(scan_config: ScanConfig, device: Option<DeviceInfo>, start: PassStart) -> Self {
         PassMeta {
             weight: default_weight(scan_config.light),
-            scan_config,
             device,
             transform: Transform::default(),
             alignment: AlignState::Unaligned,
@@ -298,12 +304,14 @@ impl PassMeta {
             object_set: false,
             track_basis: None,
             marker_map: None,
+            dense_marker_fusion: scancraft_pipeline::marker_depth_defaults(&scan_config, None).1.is_some(),
+            scan_config,
         }
     }
 
     /// A pass read from the scan file `source` (unaligned, default merge weight).
     pub fn imported(source: String) -> Self {
-        PassMeta { raw_recording: None, origin: PassOrigin::File { source }, ..PassMeta::new(ScanConfig::default(), None, PassStart::Moved) }
+        PassMeta { raw_recording: None, origin: PassOrigin::File { source }, dense_marker_fusion: false, ..PassMeta::new(ScanConfig::default(), None, PassStart::Moved) }
     }
 }
 
@@ -388,7 +396,7 @@ pub fn default_weight(light: LightSource) -> f32 {
 }
 
 /// The tracker settings of a pass captured with `scan_config` on `device`.
-pub fn tracker_config(scan_config: &ScanConfig, device: Option<&DeviceInfo>) -> TrackerConfig {
+pub fn tracker_config(scan_config: &ScanConfig, device: Option<&DeviceInfo>, dense_marker_fusion: bool) -> TrackerConfig {
     // Pose-led (laser-line) passes output only surface confirmed from spread-out scanner
     // positions; a rebuilt tracker (an opened or replayed pass) must start with the same rule.
     // Live passes set it at their first pose-led frame (`Tracker::register_pose_led`).
@@ -406,8 +414,11 @@ pub fn tracker_config(scan_config: &ScanConfig, device: Option<&DeviceInfo>) -> 
         ..TrackerConfig::default()
     };
     // Full-field HD placed by markers fuses by its own rules; the live pipeline hands them over
-    // at its first frame (`Tracker::use_dense_marker_fusion`), a rebuilt tracker starts with them.
-    if let Some(rules) = scancraft_pipeline::marker_depth_defaults(scan_config, device.map(|d| &d.active_transport)).1 {
+    // at its first frame (`Tracker::use_dense_marker_fusion`), a rebuilt tracker starts with them
+    // when the pass was fused with them ([`PassMeta::dense_marker_fusion`]). A pass from before
+    // the rules keeps its plain fusion, also when it is continued (the pipeline leaves a tracker
+    // that has a model without the rules as it is).
+    if let Some(rules) = scancraft_pipeline::marker_depth_defaults(scan_config, device.map(|d| &d.active_transport)).1.filter(|_| dense_marker_fusion) {
         rules.apply(&mut config);
     }
     config
@@ -974,6 +985,11 @@ pub fn save_carrying(dir: &Path, project: &StoredProject, previous: Option<&Path
                 let mut other = object_set_fields(p.meta.object_set, p.edit.as_deref(), &whole_pass_basis(p.frames, p.keyframes.iter().filter(|k| !k.discarded).count(), p.surface.as_ref().map_or(0, |s| s.points.len())));
                 other.insert(PLACEMENT_DOUBT_FIELD.to_string(), placement_doubt_value(p.meta.alignment, &p.meta.transform));
                 other.insert(ALIGN_CHECK_FIELD.to_string(), align_check_value(p.meta.alignment, &p.meta.transform));
+                if p.meta.dense_marker_fusion {
+                    other.insert(DENSE_MARKER_FUSION_FIELD.to_string(), serde_json::Value::Bool(true));
+                } else {
+                    other.remove(DENSE_MARKER_FUSION_FIELD);
+                }
                 match p.meta.track_basis.and_then(track_basis_name) {
                     Some(name) => {
                         other.insert(TRACK_BASIS_FIELD.to_string(), serde_json::Value::String(name.into()));
@@ -1122,6 +1138,7 @@ pub fn load(path: &Path) -> Result<StoredProject, String> {
                 // surface) stays set while the pass has none: it cannot have been cleaned by a
                 // version that does not know the flag.
                 track_basis: record.other.get(TRACK_BASIS_FIELD).and_then(|v| v.as_str()).and_then(track_basis_from_name),
+                dense_marker_fusion: record.other.get(DENSE_MARKER_FUSION_FIELD).and_then(|v| v.as_bool()).unwrap_or(false),
                 object_set: record.other.get(OBJECT_SET_FIELD).and_then(|v| v.as_bool()).unwrap_or(false)
                     && match edit.as_deref() {
                         Some(e) => record.other.get(OBJECT_SET_SURFACE_FIELD).and_then(|v| v.as_str()) == Some(surface_fingerprint(e).as_str()),
@@ -1205,6 +1222,10 @@ pub const OBJECT_SET_SURFACE_FIELD: &str = "object_set_surface";
 /// a project file carries a field the new record lacks over from the old file
 /// (`carry_unknown_fields`), which would bring back a doubt the user has since resolved.
 pub const PLACEMENT_DOUBT_FIELD: &str = "placement_doubt";
+
+/// The pass field that says the pass was fused by the Full-field HD + Marker rules
+/// ([`PassMeta::dense_marker_fusion`]): `true`. Optional; passes from before the rules have none.
+pub const DENSE_MARKER_FUSION_FIELD: &str = "dense_marker_fusion";
 
 /// The pass field that holds what the live mask's tracker model was made on
 /// ([`PassMeta::track_basis`]): `"scene"` or `"object"`. Optional; older files have none.
@@ -1409,7 +1430,7 @@ pub struct LoadedPass {
 /// Rebuilds a stored pass's tracker (the expensive part of opening a project). An imported pass
 /// gets an empty tracker and its fixed surface.
 pub fn rebuild(mut stored: StoredPass) -> LoadedPass {
-    let config = tracker_config(&stored.meta.scan_config, stored.meta.device.as_ref());
+    let config = tracker_config(&stored.meta.scan_config, stored.meta.device.as_ref(), stored.meta.dense_marker_fusion);
     let kfs = std::mem::take(&mut stored.keyframes).into_iter().map(Keyframe::from_data).collect();
     let tracker = Tracker::from_keyframes(config, kfs);
     let own = match (&stored.edit, &stored.surface) {
@@ -1435,11 +1456,18 @@ mod tests {
         use scancraft_driver::TrackingMode;
         for tracking in [TrackingMode::Marker, TrackingMode::GlobalMarker] {
             let config = ScanConfig { light: LightSource::FullFieldHd, tracking, ..ScanConfig::default() };
-            let t = tracker_config(&config, None);
+            let t = tracker_config(&config, None, true);
             assert_eq!(t.dense_marker, Some(scancraft_slam::DenseMarkerFusion::default()), "{tracking:?}");
             assert_eq!(t.noise.surface.min_observations, scancraft_slam::DenseMarkerFusion::default().min_observations);
             assert_eq!(t.noise.carve_margin_mm, scancraft_slam::DenseMarkerFusion::default().carve_margin_mm);
         }
+        // A pass fused before the rules (no flag) is rebuilt, and so continued, with its plain fusion.
+        let ff_marker = ScanConfig { light: LightSource::FullFieldHd, tracking: TrackingMode::Marker, ..ScanConfig::default() };
+        let old = tracker_config(&ff_marker, None, false);
+        assert_eq!(old.dense_marker, None);
+        assert_eq!(old.noise.surface.min_observations, 0);
+        assert!(PassMeta::new(ff_marker.clone(), None, PassStart::Moved).dense_marker_fusion, "a new pass is fused with the rules");
+        assert!(!PassMeta::new(ScanConfig { tracking: TrackingMode::Feature, ..ff_marker }, None, PassStart::Moved).dense_marker_fusion);
         // Feature tracking (ICP) and laser lines (pose-led) keep their fusion exactly.
         for (light, tracking) in [
             (LightSource::FullFieldHd, TrackingMode::Feature),
@@ -1448,7 +1476,7 @@ mod tests {
             (LightSource::VcselRapid, TrackingMode::Feature),
         ] {
             let config = ScanConfig { light, tracking, ..ScanConfig::default() };
-            let t = tracker_config(&config, None);
+            let t = tracker_config(&config, None, true);
             assert_eq!(t.dense_marker, None, "{light:?} + {tracking:?}");
             assert_eq!(t.noise.carve_margin_mm, NoiseConfig::default().carve_margin_mm);
             assert_eq!(t.noise.surface.merge_along_normal_mm, 0.0);
@@ -1462,14 +1490,14 @@ mod tests {
         for light in [LightSource::CrossLines, LightSource::SingleLine] {
             let config = ScanConfig { light, ..ScanConfig::default() };
             assert_eq!(
-                tracker_config(&config, None).noise.surface.min_view_spread_mm,
+                tracker_config(&config, None, true).noise.surface.min_view_spread_mm,
                 POSE_LED_MIN_VIEW_SPREAD_MM,
                 "{light:?} is pose-led"
             );
         }
         for light in [LightSource::FullFieldHd, LightSource::VcselRapid, LightSource::HybridHd] {
             let config = ScanConfig { light, ..ScanConfig::default() };
-            assert_eq!(tracker_config(&config, None).noise.surface.min_view_spread_mm, 0.0, "{light:?} is dense depth");
+            assert_eq!(tracker_config(&config, None, true).noise.surface.min_view_spread_mm, 0.0, "{light:?} is dense depth");
         }
     }
 
@@ -1741,6 +1769,42 @@ mod tests {
         let json: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
         assert!(json["passes"][1][PLACEMENT_DOUBT_FIELD].is_null(), "{}", json["passes"][1]);
         assert_eq!(load(&dir).unwrap().passes[1].meta.alignment.doubt(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_dense_marker_fusion_flag_is_saved_and_old_files_have_none() {
+        let dir = std::env::temp_dir().join(format!("scancraft-app-dense-marker-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let s = surface();
+        let pass = |id: u32, flag: bool| {
+            let mut meta = PassMeta::imported(format!("{id}.ply"));
+            meta.dense_marker_fusion = flag;
+            StoredPass { id, name: format!("p{id}"), frames: 0, visible: true, meta, keyframes: Vec::new(), surface: Some(Arc::clone(&s)), edit: None, rgb_keyframes: Vec::new(), mask: None, markers: Vec::new() }
+        };
+        let project = StoredProject {
+            name: "Dense".into(),
+            reference: Some(1),
+            next_pass_id: 3,
+            passes: vec![pass(1, true), pass(2, false)],
+            merged: None,
+            merged_table_cut: None,
+            cleaned: None,
+            mesh: None,
+            settings: serde_json::json!({}),
+            notes: String::new(),
+        };
+        save(&dir, &project).unwrap();
+        let flags: Vec<_> = load(&dir).unwrap().passes.iter().map(|p| p.meta.dense_marker_fusion).collect();
+        assert_eq!(flags, vec![true, false]);
+        let file = files::locate(&dir).unwrap().file;
+        let mut json: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert!(json["passes"][1].get(DENSE_MARKER_FUSION_FIELD).is_none(), "written only when set");
+        for p in json["passes"].as_array_mut().unwrap() {
+            p.as_object_mut().unwrap().remove(DENSE_MARKER_FUSION_FIELD);
+        }
+        std::fs::write(&file, serde_json::to_vec_pretty(&json).unwrap()).unwrap();
+        assert!(load(&dir).unwrap().passes.iter().all(|p| !p.meta.dense_marker_fusion), "an older file: plain fusion");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
