@@ -9,7 +9,7 @@ Rules for every text and action button in the app (`apps/scancraft`). The shared
 | --- | --- | --- |
 | A card or modal that asks for a decision (tool cards, alignment proposals, close / quit) | `kit::dialog_footer` (cards), `kit::confirm_modal` (modals) | Primary action at the bottom right, Cancel directly to its left, a destructive action apart at the left |
 | The same decision inside a panel body | `kit::action_row` | Same order as the footer |
-| A command on a stage panel that starts something (Start Capture, Align All, Export) | `kit::wide_button` | Full width, one per row; primary style for the next step |
+| A command on a stage panel that starts something (Align All, Export; Start is the ribbon's primary button) | `kit::wide_button` | Full width, one per row; primary style for the next step |
 | Destructive command (Delete Pass, Discard Changes) | `Button::Danger` | Red ink and border; last in its group, apart from the others |
 | Context menu | `kit::menu_item` | Destructive entries last, after a separator; a disabled entry says why on hover |
 
@@ -30,7 +30,7 @@ A disabled button, ribbon button or menu entry always says why in its tooltip.
 | --- | --- | --- |
 | **Pass** | One item under "Scan passes" in the browser: one continuous capture, or one imported scan file. Tools, alignment and Merge work on passes. | "scan" for the same thing |
 | **Scan** | The activity and the Scan stage; the scanner; a scan *file* from outside ("Import Scan… adds a scan file as a new pass"). | |
-| **Capture** | Recording frames into a pass: Start Capture, Stop Capture, "Stop the capture first". | "scanning", "recording" |
+| **Capture** | Recording frames into a pass: the ribbon's **Start** / **Stop**, "Stop the capture first". | "scanning", "recording" |
 | **Frame** | One stored keyframe of a pass. | |
 | **Merged model** | The point cloud Merge makes from the included passes. | "merge result", "project model" (that is what a pass is aligned onto) |
 | **Mesh** | The triangle surface from Reconstruct or Make Solid. | "model", "surface" as a noun for the result |
@@ -47,7 +47,7 @@ A disabled button, ribbon button or menu entry always says why in its tooltip.
 | **Marker map** (Global Marker) | The markers around a work area, captured on their own (**Capture Marker Map**, Global Marker step 1) or imported from Revo Scan (**Import Revo Markers…**), refined and kept in the user's marker map library. Global Marker captures **track against** the chosen map, so their passes share its frame ("aligned by Marker map"). | "marker frame" (a frame is a keyframe), "global marker file", "record" |
 | **Camera View** | The card at the bottom of the left column (under the pass list) on the Connect and Scan stages, and on any stage while a capture runs, once a scanner is connected: the IR / Depth / Colour image with the distance gauge, its settings above the image (exposure, gain, the laser while lasers capture — **Laser** is the laser exposure in ms, **Laser power** a power level —, depth range; always shown, no fold since 2026-12-11; the row the scanner's + / − change has a highlight with an accent bar) and the marker legend. The ribbon's **Camera View** button (Scan stage) shows and hides it; in notes it is "the Camera View". | "camera inset", "camera preview" in the interface |
 | **Tunnel** (Make Solid) | A handle through the solid where the scan has no data, which the program cannot tell from an opening of the part. The checkbox "Close tunnels where the scan has no data" closes them; what is left is counted as "tunnels or openings". | "through-hole", "real hole", "handle" in the interface |
-| **Scan Setup** | The modal dialog (ribbon button **Scan Setup**, Scan card button **Scan Setup…** / **Change Setup…**) where the capture settings are chosen: **Scan mode** (primary), **Tracking**, **What you scan**, **Motion**, and **More settings** (folded: Detail, Record colour, Density). The ribbon's **context dock** keeps a **summary** of the setup ("Cross Lines · Marker tracking · Shiny / metal · 0.3 mm · handheld"). | "Scan Settings", "Scan modes" for the whole dialog, "mode" for the dialog |
+| **Scan Setup** | The modal dialog (the ribbon button **Scan Setup**; no button on a card) where the capture settings are chosen: **Scan mode** (primary), **Tracking**, **What you scan**, **Motion**, and **More settings** (folded: Detail, Record colour, Density). The ribbon's **context dock** keeps a **summary** of the setup ("Cross Lines · Marker tracking · Shiny / metal · 0.3 mm · handheld"). | "Scan Settings", "Scan modes" for the whole dialog, "mode" for the dialog |
 | **Tracking** | How the scanner's position is followed: Feature, Marker, Global Marker, Color. | "tracking mode" in titles |
 | **Scan mode** | The light the scanner scans with (Full-field HD, Cross Lines, VCSEL Rapid, ...), previously "Light source". | "light source", "mode" alone |
 | **What you scan** | The object preset: **Everyday object**, **Dark / black**, **Shiny / metal**, **Face**, **Outdoor** (the driver gives the names; the saved values are still General / Dark / Reflective / Face / Outdoor). | "Normal", "Reflective", "Surface" in the interface |

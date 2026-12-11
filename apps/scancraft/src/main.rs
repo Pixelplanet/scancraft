@@ -446,6 +446,10 @@ impl ScanCraft {
                 app.display_menu = false;
             } else if app.tool.is_none() && app.inspector_open {
                 app.inspector_open = false;
+            } else if app.tool.is_none() && app.stage == Stage::Scan && (app.ai_mask_open || ui_panels::scan_strip_visible(app)) {
+                ui_panels::close_scan_card(app);
+            } else if app.tool.is_none() && app.stage == Stage::Connect && app.scanner_card_open {
+                app.scanner_card_open = false;
             } else {
                 app.close_tool();
             }

@@ -3,7 +3,7 @@
 Status: **proposal, 2026-12-11; implemented in a reduced form the same day (§9–§11).** The
 design in §0–§8 is the original proposal; §9 lists which points of the UX review were taken,
 §10 the points not taken with reasons, §11 what the implementation does and what is left.
-The "before" screenshots `01`–`16` show the old window; the "after" screenshots are `a-*.png`. Written from the code at `6af626f` and from
+The "before" screenshots `01`–`16` show the old window; the "after" screenshots are `after-*.png`. Written from the code at `6af626f` and from
 screenshots of that build (`scancraft --mock --mock-modes pop4 --auto …` under Xvfb, software
 rendering; the 16 PNGs in this folder, produced with the steps listed in §8).
 The Scan Setup dialog (`docs/reports/scan-setup-redesign/`) stays exactly as it is.
@@ -520,11 +520,11 @@ in the implementation:
 
 | Point | What was done |
 | --- | --- |
-| **H1** the settings fold undoes an owner decision | **Taken, the ladder is gone.** The Camera View's settings are never folded. The image is the elastic part (`inset_size_limits`: window height minus a list floor of 150 pt, image width 220–400, continuous, no thresholds). §3.3 step 2 (gear popover) is withdrawn. |
+| **H1** the settings fold undoes an owner decision | **Taken, the ladder is gone.** The Camera View's settings are never folded. The image is the elastic part (`inset_size_limits`: window height minus a list floor of 150 pt, image width 220–400, continuous, no thresholds). Where even the smallest image (220 pt) and its settings leave less than 150 pt, as in a 1100 × 680 window (about 125 pt there), the list keeps a hard minimum of 120 pt and scrolls; the image is not made smaller than 220 pt. §3.3 step 2 (gear popover) is withdrawn. |
 | **H2** the cause of the shrinking preview is not established | **Taken.** Step 1 no longer claims to fix it. A test (`the_camera_view_does_not_depend_on_the_pass_count`) renders the whole `central` layout at 1440×900, 1280×720 and 1100×680 with 0, 2 and 20 passes and compares the Camera View rectangle; the list is checked to stay above it. Open question 1 stays open. One real cause was found and removed: the pass list was placed from the Camera View's rectangle of the *previous* frame (one-frame lag); the camera is now placed first. |
 | **H3** the camera exception for a running preview | **Taken, variant (b).** The Camera View is wanted on Connect and Scan and on any stage while a *capture* runs (`camera_view_wanted`); a preview alone does not keep it on Clean / Align / Mesh / Export. The ribbon's *Camera View* button keeps its meaning on Scan. No per-stage hidden flag. |
 | **H4** no primary action | **Taken, partly.** `RibbonButton::primary` (accent outline, only while enabled); `primary_id` names one next step per stage (Find Scanners / Connect, Start, Align All then Merge, Plane Cut, Reconstruct, the chosen export format). The dock's second line says what comes next ("Next: …", the old note texts). Not taken: opening the Export card by default; merging the four export buttons (§10). |
-| **H5** the dock is a new widget, `ribbon_card` drops groups silently | **Taken.** `ribbon_card_with_dock` reserves the dock's least width first (`DOCK_MIN_WIDTH` = 420 pt); groups that do not fit go to a *More* menu (disabled entries keep their reason) instead of being dropped; the dock draws in a child `Ui`. Kit test `the_dock_keeps_its_least_width_and_the_buttons_give_way_to_a_more_menu`. The mock-ups are real egui output (`a-*.png`), not ASCII. |
+| **H5** the dock is a new widget, `ribbon_card` drops groups silently | **Taken.** `ribbon_card_with_dock` reserves the dock's least width first (`DOCK_MIN_WIDTH` = 420 pt); groups that do not fit go to a *More* menu (disabled entries keep their reason) instead of being dropped; the dock draws in a child `Ui`. Kit test `the_dock_keeps_its_least_width_and_the_buttons_give_way_to_a_more_menu`. The mock-ups are real egui output (`after-*.png`), not ASCII. |
 | **M1** the scan summary loses state | **Taken.** The dock's first line is the setup summary, the second always shows the depth window, *Recording raw: on / off*, the laser setting and the Global Marker plan; everything is also in the tooltip. |
 | **M2** the reason Start is blocked must not be cut | **Taken.** Reasons and warnings wrap and are never ellipsised (`reason()`), the setup line is the one that is cut. |
 | **M3** Next pass loses its explanation | **Taken.** A few words stay next to the control ("→ aligned afterwards on the Align tab" / "→ finds its place on the scanned passes"), the full sentence is the tooltip. |
@@ -550,7 +550,7 @@ in the implementation:
 | **L2** put the tool card right under the ribbon (triad moves) | The triad's corner is part of the view navigation (click targets, tests); the card keeps its place under the triad. |
 | **L4** Copy button for the serial and firmware | Small, but a clipboard call from the card; not needed now. |
 | **H2** "ask the owner before step 1" | The question stays open in §7; the left-column change is independent of the answer (it removes the competition either way) and has a test. |
-| **H5** mock-ups at 1100 for Align and Clean before building | The dock was built directly and checked on real screenshots (`a-*.png`). |
+| **H5** mock-ups at 1100 for Align and Clean before building | The dock was built directly and checked on real screenshots (`after-*.png`). |
 
 ## 11. Implementation (this branch)
 
@@ -571,3 +571,29 @@ in the implementation:
 `cargo test -p scancraft --bins`: 606 passed, 0 failed, 24 ignored. `cargo test -p scancraft-ui`: 21 passed.
 Known limit: at 1100x680 the pass list shows about 1.5-3 rows (Camera View minimum image 220 pt plus the
 always-shown settings); the list scrolls and the Camera View no longer depends on the pass count.
+
+## 12. Second review round (14 findings: 5 medium, 9 low)
+
+An independent code review of the first implementation found no lost function but fourteen
+problems. What was done:
+
+| # | Finding | Result |
+| --- | --- | --- |
+| 1 | A live AI mask left on was visible only in the closed AI Mask card | **Fixed.** The dock says "Live AI mask is on…" / "…models are not installed: nothing is captured…" / the off-reason, on the Scan stage idle and while capturing; the ribbon's AI Mask button is pressed while the mask is on (not only while its card is open); the card's section is always open. |
+| 2 | The setup notice and "Colour off: …" were shown nowhere after the dialog closed | **Fixed.** Both are lines of the Scan dock. |
+| 3 | × of the Scan card closed Pass finished and AI Mask together; wrong title | **Fixed.** Title is "Pass finished" while that strip shows, × closes one part per press, the one the title names (`close_scan_card`, test). |
+| 4 | The dock could cut its reasons at 420 pt | **Fixed as a fallback, not by more room.** The reason comes first; whatever does not fit the fixed height scrolls (thin bar) instead of being cut. The test checks that every line is laid out at 420 × 81 pt; it cannot see a clip, so the scroll bar was checked on a screenshot only for the idle case. |
+| 5 | List below 150 pt at 1100 × 680 | **Stated, not changed.** The smallest image (220 pt) with all its settings leaves about 125 pt there; the hard minimum is 120 pt and the test pins both numbers. Making the image smaller than 220 pt would cramp the settings the owner wants unfolded. |
+| 6 | Dead code | **Removed:** `mesh_body` (its offsets test now calls `offsets_section`), `marker_map_section`, the `frame` and `scan_footer` plumbing of `properties`. |
+| 7 | Raw egui buttons / checkbox / slider in the dock | **Fixed:** `kit::button`, `kit::checkbox`, `kit::slider_row`, `kit::note`; Accept is the primary button again. |
+| 8 | Popover button ids shifted with the lines before them | **Fixed:** `push_id` per popover. |
+| 9 | Capture status only on the Scan stage | **Fixed:** while a capture runs, every stage's dock shows its state and Pause / Resume / Stop. |
+| 10 | Compact Scan dock dropped the info line | **Partly:** the info line is the summary's tooltip when the dock is compact and Start is blocked; the live-mask line shows in both forms. |
+| 11 | Inspector open state sticky | **Fixed** for a selection with no inspector (it ends the request). Esc also closes the Scan card (one part per press) and the scanner card. |
+| 12 | Camera View width never grew back | **Fixed:** `fit_inset_width` remembers the width a small window cut. **Not done:** the one-frame lag of the nav bar after a stage change. |
+| 13 | Docs | **Fixed:** wording table, screenshot names, §9 H1. `scanner_buttons.rs` has "Scan card" only in comments. |
+| 14 | Test gaps | New tests: dock at 420 pt with the long set of lines, live mask in dock and button, capture on another stage, close order, inspector, Camera View grows back. **Still without a test:** a click in the More menu, the Esc order, popover state across a dock change. |
+
+Screenshots refreshed after this round: `after-04` to `after-11` and `after-14` (rebuilt with the changes), new `after-21-scan-live-mask-on-card-closed.png` (a mask left on is in the dock while the card is closed). `after-01`–`03`, `12`, `13`, `15`–`20` were not re-taken; only small details differ there (the Scanner details button and the Clean *Accept* now use the kit buttons). A capture seen from another stage (finding 9) was not screenshotted: capturing in the Xvfb software renderer runs at a crawl; a test covers it.
+
+Test run of this round: `cargo test -p scancraft --bins` 612 tests: 611 passed on the full run, 1 load-flaky simulator capture test failed (`locating_is_judged_on_the_settings_the_capture_runs_with`) and passed alone; `cargo test -p scancraft-ui` 21 passed.

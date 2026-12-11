@@ -978,6 +978,10 @@ pub struct ScanCraftApp {
     /// Width of the camera view's image, points (the user resizes it; kept for the session,
     /// clamped to the camera view's range every frame).
     pub inset_width: f32,
+    /// The width the user chose while a smaller window forced `inset_width` down: the image
+    /// grows back to it when the window does. `None` when nothing was cut.
+    /// `(width it was cut to, width wanted)`; ignored once `inset_width` is no longer the first.
+    pub inset_wanted: Option<(f32, f32)>,
     /// Height of the camera view's settings block last frame (0: not drawn yet), so the image is
     /// sized to leave it room.
     pub inset_controls_h: f32,
@@ -1256,6 +1260,7 @@ impl ScanCraftApp {
             overlay: None,
             rates: None,
             inset_width: crate::ui_viewport::INSET_DEFAULT_W,
+            inset_wanted: None,
             inset_controls_h: 0.0,
             inset_rect: None,
             record_simulator: false,
@@ -2074,6 +2079,16 @@ impl ScanCraftApp {
             return None;
         }
         self.live_mask_off_reason()
+    }
+
+    /// Fits the Camera View's width to `max_w` (the window's room), remembering a width the
+    /// window cut so that it comes back when there is room again.
+    pub fn fit_inset_width(&mut self, max_w: f32) {
+        use crate::ui_viewport::INSET_MIN_W;
+        let base = self.inset_wanted.filter(|(cut, _)| *cut == self.inset_width).map_or(self.inset_width, |(_, wanted)| wanted);
+        let fitted = base.clamp(INSET_MIN_W, max_w.max(INSET_MIN_W));
+        self.inset_wanted = (base > fitted).then_some((fitted, base));
+        self.inset_width = fitted;
     }
 
     /// The pass strip's pass: the last one captured, if it still exists.
@@ -6720,7 +6735,9 @@ mod tests {
     fn the_camera_view_does_not_depend_on_the_pass_count() {
         // The product owner's finding: the more passes, the smaller the preview. The Camera View's
         // size comes from the window and its settings only; the pass list is what is left above it.
-        for (w, h) in [(1440.0, 900.0), (1280.0, 720.0), (1100.0, 680.0)] {
+        // The last size is about the 1100x680 window's room under the app bar, ribbon and status bar:
+        // there the smallest image and all its settings leave the list its hard minimum (120 pt).
+        for (w, h, floor) in [(1440.0, 900.0, crate::ui_viewport::LIST_FLOOR_H), (1280.0, 720.0, crate::ui_viewport::LIST_FLOOR_H), (1100.0, 680.0, crate::ui_viewport::LIST_FLOOR_H), (1100.0, 620.0, 120.0)] {
             let mut cameras = Vec::new();
             for n in [0_u32, 2, 20] {
                 let (mut app, ctx) = camera_view_app();
@@ -6737,7 +6754,7 @@ mod tests {
                 assert!(list.bottom() <= cam.top() + 0.5, "{n} passes at {w}x{h}: the list {list:?} stays above the camera {cam:?}");
                 assert!((list.left() - cam.left()).abs() < 0.5, "one column, one left edge: {list:?} {cam:?}");
                 if n == 20 {
-                    assert!(list.height() >= 120.0, "{w}x{h}, 20 passes: the list keeps rows: {list:?}");
+                    assert!(list.height() >= floor - 0.5, "{w}x{h}, 20 passes: the list keeps rows: {list:?}");
                 }
                 cameras.push(cam);
             }
@@ -6824,6 +6841,114 @@ mod tests {
         assert!(dock_texts(&mut app).contains("No mesh yet"));
         app.stage = Stage::Export;
         assert!(dock_texts(&mut app).contains("Saves to"));
+    }
+
+    fn dock_text_in(app: &mut ScanCraftApp, ctx: &egui::Context, width: f32, height: f32) -> String {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width + 40.0, height + 40.0));
+        let room = egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(width, height));
+        let out = crate::test_frame::run_ui(ctx, egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(room));
+            crate::ui_dock::dock(app, &mut child, room);
+        });
+        shape_texts(&out).join(" | ")
+    }
+
+    #[test]
+    fn the_dock_keeps_every_reason_reachable_at_its_least_width() {
+        // Review finding: the dock clips at its fixed height. Everything it has to say is laid
+        // out (and scrolls) instead of being dropped, in both dock forms.
+        let (mut app, ctx) = camera_view_app();
+        app.stage = Stage::Scan;
+        app.settings.live_ai_segment = true;
+        app.setup_notice = Some(SetupNotice { text: "Scan mode changed to Cross Lines and tracking to Marker: the laser needs markers.".into(), reset: false });
+        app.disconnect();
+        for pass_placed in [false, true] {
+            if pass_placed {
+                add_pass(&mut app, 1, AlignState::Reference);
+            }
+            let text = dock_text_in(&mut app, &ctx, crate::ui_dock::DOCK_MIN_WIDTH, 81.0);
+            for want in ["Connect a scanner first", "live AI mask is on", "Scan mode changed to Cross Lines"] {
+                assert!(text.contains(want), "placed={pass_placed}: the dock lacks {want:?}: {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_live_mask_left_on_is_in_the_dock_and_on_the_ribbon_button() {
+        let (mut app, ctx) = camera_view_app();
+        app.stage = Stage::Scan;
+        app.ai_mask_open = false;
+        app.settings.live_ai_segment = true;
+        let text = dock_text_in(&mut app, &ctx, 700.0, 81.0);
+        assert!(text.contains("AI models are not installed") && text.contains("turn it off"), "{text}");
+        let pressed = |app: &ScanCraftApp| crate::ui_shell::ribbon_groups(app).iter().flat_map(|g| g.buttons.iter()).find(|b| b.id == "ai_mask").map(|b| b.pressed).unwrap();
+        assert!(pressed(&app), "the button shows the mask is on while its card is closed");
+        app.settings.live_ai_segment = false;
+        assert!(!pressed(&app));
+        assert!(!dock_text_in(&mut app, &ctx, 700.0, 81.0).contains("AI mask"));
+    }
+
+    #[test]
+    fn a_capture_on_another_stage_keeps_its_state_and_controls_in_the_dock() {
+        let (mut app, ctx) = camera_view_app();
+        app.stage = Stage::Align;
+        app.capture = Capture::Running;
+        let text = dock_text_in(&mut app, &ctx, 700.0, 81.0);
+        assert!(text.contains("Recording") && text.contains("Pause") && text.contains("Stop"), "{text}");
+    }
+
+    #[test]
+    fn closing_the_scan_card_takes_one_part_per_press() {
+        let (mut app, _ctx) = camera_view_app();
+        app.stage = Stage::Scan;
+        add_pass(&mut app, 1, AlignState::Reference);
+        app.last_capture = Some(LastCapture { pass: Some(1), map: None });
+        app.ai_mask_open = true;
+        assert!(crate::ui_panels::scan_strip_visible(&app));
+        crate::ui_panels::close_scan_card(&mut app);
+        assert!(app.strip_dismissed && app.ai_mask_open, "the first press closes what the title names, the strip");
+        crate::ui_panels::close_scan_card(&mut app);
+        assert!(!app.ai_mask_open && app.strip_dismissed);
+    }
+
+    #[test]
+    fn the_inspector_does_not_come_back_by_itself_after_a_selection_without_one() {
+        let (mut app, ctx) = camera_view_app();
+        add_pass(&mut app, 1, AlignState::Reference);
+        add_pass(&mut app, 2, AlignState::Unaligned);
+        let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0));
+        let draw = |app: &mut ScanCraftApp| {
+            let _ = crate::test_frame::run_ui(&ctx, egui::RawInput { screen_rect: Some(bounds), ..Default::default() }, |_ui| {
+                crate::ui_panels::inspector(app, &ctx, bounds);
+            });
+        };
+        app.selection = Some(Node::Pass(1));
+        app.inspector_open = true;
+        draw(&mut app);
+        assert!(app.inspector_open);
+        app.selection = Some(Node::Mesh);
+        draw(&mut app);
+        assert!(!app.inspector_open, "a selection with no inspector ends the request");
+        app.selection = Some(Node::Pass(2));
+        draw(&mut app);
+        assert!(!app.inspector_open, "the next pass does not open it");
+    }
+
+    #[test]
+    fn the_camera_view_grows_back_when_the_window_does() {
+        let (mut app, _ctx) = camera_view_app();
+        app.inset_width = 380.0;
+        app.fit_inset_width(260.0);
+        assert_eq!(app.inset_width, 260.0);
+        app.fit_inset_width(300.0);
+        assert_eq!(app.inset_width, 300.0, "the width the user had is not lost");
+        app.fit_inset_width(500.0);
+        assert_eq!(app.inset_width, 380.0);
+        // A width set by the user (the grip) after a cut is the new wish.
+        app.fit_inset_width(260.0);
+        app.inset_width = 240.0;
+        app.fit_inset_width(500.0);
+        assert_eq!(app.inset_width, 240.0);
     }
 
     #[test]
@@ -9804,7 +9929,7 @@ mod tests {
     }
 
     #[test]
-    fn the_mesh_card_lists_make_solids_offsets_one_line_each() {
+    fn the_offsets_section_lists_make_solids_offsets_one_line_each() {
         let mut app = app();
         let line = |label: &str, text: &str, tip: Option<&str>| SolidOffsetLine { label: label.into(), text: text.into(), tip: tip.map(Into::into), problem: tip.is_some() };
         app.solid_offsets = Some(vec![
@@ -9818,7 +9943,7 @@ mod tests {
             let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(340.0, 3000.0))), ..Default::default() };
             let out = crate::test_frame::run_ui(&ctx, input, |ui| {
                 ui.set_width(300.0);
-                scancraft_ui::kit::scope(ui, |ui| crate::ui_panels::mesh_card_for_test(app, ui));
+                scancraft_ui::kit::scope(ui, |ui| crate::ui_panels::offsets_card_for_test(app, ui));
             });
             let mut texts = Vec::new();
             for clipped in &out.shapes {
@@ -9828,7 +9953,7 @@ mod tests {
         };
         let text = shown(&mut app).join(" | ");
         for want in ["OFFSETS", "correction refused", "moved 0.15 mm along its surface", "S2–S3 0.17 → 0.10 mm RMS"] {
-            assert!(text.contains(want), "the Mesh card lacks {want:?}: {text}");
+            assert!(text.contains(want), "the offsets section lacks {want:?}: {text}");
         }
         app.solid_offsets = None;
         assert!(!shown(&mut app).join(" | ").contains("OFFSETS"), "no summary, no section");
@@ -17519,38 +17644,13 @@ mod tests {
     #[test]
     fn the_scan_stages_live_ai_mask_offers_installing_the_models() {
         // The experimental live AI mask on the Scan stage shows the same offer as the Clean tool.
-        // Its section folds by default, so the test opens it with a click first.
+        // Its section is open from the start (a closed one cost the user a second click).
         let mut app = app();
         app.ai_status = ai_not_installed();
         let ctx = egui::Context::default();
         scancraft_ui::fonts::install(&ctx);
-        ctx.enable_accesskit();
-        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(340.0, 900.0));
-        let run = |app: &mut ScanCraftApp, events: Vec<egui::Event>| {
-            let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
-            crate::test_frame::run_ui(&ctx, input, |ui| {
-                ui.set_width(300.0);
-                scancraft_ui::kit::scope(ui, |ui| crate::ui_ai::scan_live_ai_controls(app, ui));
-            })
-        };
-        let out = run(&mut app, vec![]);
-        let update = out.platform_output.accesskit_update.expect("AccessKit is on");
-        let bounds = update
-            .nodes
-            .iter()
-            .find(|(_, n)| n.label() == Some("AI Mask (Experimental)"))
-            .and_then(|(_, n)| n.bounds())
-            .unwrap_or_else(|| panic!("no AI Mask section: {:?}", update.nodes.iter().filter_map(|(_, n)| n.label()).collect::<Vec<_>>()));
-        let at = egui::pos2(((bounds.x0 + bounds.x1) / 2.0) as f32, ((bounds.y0 + bounds.y1) / 2.0) as f32);
-        run(&mut app, vec![egui::Event::PointerMoved(at), egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() }]);
-        run(&mut app, vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }]);
-        let out = run(&mut app, vec![]);
-        let mut texts = Vec::new();
-        for clipped in &out.shapes {
-            collect_shape_text(&clipped.shape, &mut texts);
-        }
-        let text = texts.join(" | ");
-        assert!(text.contains("Install AI Models…"), "the section offers the install: {text}");
+        let text = live_ai_texts(&mut app, &ctx);
+        assert!(text.contains("Install AI Models…"), "the section offers the install without a click: {text}");
         assert!(text.contains("pick the object to keep with one click"), "and says what the models are for: {text}");
     }
 

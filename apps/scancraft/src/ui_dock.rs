@@ -43,14 +43,39 @@ pub fn dock(app: &mut ScanCraftApp, ui: &mut egui::Ui, room: Rect) {
     ui.spacing_mut().item_spacing = vec2(6.0, 2.0);
     ui.set_max_height(room.height());
     ui.set_clip_rect(room.intersect(ui.clip_rect()));
-    match app.stage {
-        Stage::Connect => connect(app, ui),
-        Stage::Scan => scan(app, ui, room),
-        Stage::Align => align(app, ui, room),
-        Stage::Clean => clean(app, ui),
-        Stage::Mesh => mesh(app, ui),
-        Stage::Export => export(app, ui),
-    }
+    // What does not fit the fixed height scrolls (a thin bar) instead of being cut off: the
+    // reasons and warnings of the dock must stay reachable at any window size.
+    egui::ScrollArea::vertical().id_salt("dock_scroll").auto_shrink([false, false]).max_height(room.height()).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded).show(ui, |ui| {
+        ui.set_width(room.width());
+        if app.capture != Capture::Idle && app.stage != Stage::Scan {
+            // A capture keeps running when the stage tab is changed: its state and controls follow.
+            scan_live(app, ui);
+            capture_controls(app, ui);
+            return;
+        }
+        match app.stage {
+            Stage::Connect => connect(app, ui),
+            Stage::Scan => scan(app, ui, room),
+            Stage::Align => align(app, ui, room),
+            Stage::Clean => clean(app, ui),
+            Stage::Mesh => mesh(app, ui),
+            Stage::Export => export(app, ui),
+        }
+    });
+}
+
+/// Pause / Resume and Stop for a capture seen from another stage's dock (the Scan ribbon has them too).
+fn capture_controls(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
+    ui.horizontal(|ui| {
+        let paused = app.capture == Capture::Paused;
+        let can = matches!(app.capture, Capture::Running | Capture::Paused);
+        if kit::button(ui, if paused { "Resume" } else { "Pause" }, kit::Button::Normal, can).clicked() {
+            app.toggle_pause();
+        }
+        if kit::button(ui, "Stop", kit::Button::Normal, can).on_hover_text("End the pass (Space)").clicked() {
+            app.stop_scan();
+        }
+    });
 }
 
 // ------------------------------------------------------------------------------------ Connect
@@ -69,7 +94,7 @@ fn connect(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
             line(ui, detail, t.text_dim, false);
             ui.horizontal(|ui| {
                 let open = app.scanner_card_open;
-                if ui.selectable_label(open, "Scanner details…").on_hover_text("Model, serial number, firmware, capabilities, the scanner's Wi-Fi settings and Disconnect").clicked() {
+                if kit::button(ui, "Scanner details…", kit::Button::Normal, true).on_hover_text("Model, serial number, firmware, capabilities, the scanner's Wi-Fi settings and Disconnect").clicked() {
                     app.scanner_card_open = !open;
                 }
             });
@@ -106,7 +131,6 @@ fn scan(app: &mut ScanCraftApp, ui: &mut egui::Ui, room: Rect) {
     ui.horizontal_top(|ui| {
         ui.allocate_ui_with_layout(vec2(left_w, room.height()), egui::Layout::top_down(egui::Align::Min), |ui| {
             ui.set_width(left_w);
-            line(ui, summary.clone(), t.text, true);
             let mut info = format!("Depth {:.0}–{:.0} mm · Recording raw: {}", app.settings.min_mm, app.settings.max_mm, if app.prefs.record_raw { "on" } else { "off" });
             if let Some(laser) = crate::ui_panels::laser_summary(app) {
                 info = format!("{info} · laser {laser}");
@@ -115,19 +139,31 @@ fn scan(app: &mut ScanCraftApp, ui: &mut egui::Ui, room: Rect) {
                 info = format!("{info} · {plan}");
             }
             let compact = !wide && next_pass;
-            match &blocked {
-                // The reason comes first and is never cut; in the compact dock it takes the info line's place.
-                Some(why) if compact => reason(ui, why, t.warning),
-                _ => line(ui, info.clone(), t.text_dim, false),
+            // In the compact dock the info line gives way to the reason; it stays in the summary's tooltip.
+            let tip = if compact { format!("{summary}\n{info}") } else { summary.clone() };
+            ui.add(egui::Label::new(RichText::new(summary.clone()).font(fonts::semibold(t.font_body)).color(t.text)).truncate()).on_hover_text(tip);
+            // The reason comes first and is never cut (the dock scrolls before it hides one).
+            if let Some(why) = &blocked {
+                reason(ui, why, t.warning);
             }
-            if !compact {
-                match &blocked {
-                    Some(why) => reason(ui, why, t.warning),
-                    None => line(ui, "Next: Start (Space) captures a new pass with this setup.", t.text_dim, false),
+            if !compact || blocked.is_none() {
+                line(ui, info.clone(), t.text_dim, false);
+            }
+            if blocked.is_none() && !compact {
+                line(ui, "Next: Start (Space) captures a new pass with this setup.", t.text_dim, false);
+            }
+            if let Some((text, color)) = live_mask_state(app) {
+                reason(ui, &text, if color { t.warning } else { t.text_dim });
+            }
+            // What the Scan Setup dialog moved by itself (it used to show on the Scan card).
+            if let Some(note) = app.setup_notice.as_ref().filter(|_| !app.setup_open).map(|n| n.text.clone()) {
+                reason(ui, &note, t.text_dim);
+            }
+            let colour = app.record_colour();
+            if !colour.on {
+                if let Some(why) = colour.fixed.as_ref().filter(|_| app.connection.is_some()) {
+                    reason(ui, &format!("Colour off: {why}"), t.text_dim);
                 }
-            }
-            if let Some(why) = app.live_mask_line().filter(|_| !compact) {
-                reason(ui, &format!("Live AI mask will be off for this pass: {why}"), t.warning);
             }
             if compact {
                 next_pass_inline(app, ui);
@@ -140,6 +176,21 @@ fn scan(app: &mut ScanCraftApp, ui: &mut egui::Ui, room: Rect) {
             });
         }
     });
+}
+
+/// What the live AI mask means for the next pass: the setting persists, so a mask left on says
+/// so here even with the AI Mask card closed. The bool is true for a warning.
+fn live_mask_state(app: &ScanCraftApp) -> Option<(String, bool)> {
+    if !app.settings.live_ai_segment {
+        return None;
+    }
+    if !app.ai_status.ready {
+        return Some(("The live AI mask is on, but the AI models are not installed: nothing is captured. Open AI Mask to turn it off or install them.".into(), true));
+    }
+    match app.live_mask_line() {
+        Some(why) => Some((format!("Live AI mask will be off for this pass: {why}"), true)),
+        None => Some(("Live AI mask is on: nothing is captured until you click the object in the colour view (AI Mask in the ribbon).".into(), false)),
+    }
 }
 
 fn scan_live(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
@@ -165,6 +216,9 @@ fn scan_live(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     }
     if let Some(s) = &app.tracking {
         line(ui, format!("Tracking {:?} · {:.2} mm RMS", s.state, s.rmse_mm), t.text_dim, false);
+    }
+    if let Some((text, warn)) = live_mask_state(app) {
+        reason(ui, &text, if warn { t.warning } else { t.text_dim });
     }
     line(ui, "Setup locked while capturing · Stop (Space) ends the pass.", t.text_dim, false);
 }
@@ -253,22 +307,29 @@ fn align(app: &mut ScanCraftApp, ui: &mut egui::Ui, room: Rect) {
         reason(ui, &format!("Placed by a guess: {} · check before Merge", guesses.join(", ")), t.warning);
     }
     let _ = room;
-    ui.horizontal(|ui| {
-        let whole = app.settings.whole_scene;
-        let default = !whole && app.settings.merge_outliers;
-        let label = format!("Settings · {}{}", if whole { "whole scene" } else { "object only" }, if default { "" } else { " ●" });
-        let resp = ui.button(label).on_hover_text("What Align and Merge use (object only or the whole scene) and Merge's outlier removal. A dot: not the defaults.");
-        egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
-            ui.set_min_width(260.0);
-            let mut whole = app.settings.whole_scene;
-            if ui.checkbox(&mut whole, "Use whole scene").on_hover_text("Turn on if the object itself is cut off. When off, no fit may push one pass below another's table.").changed() {
-                app.settings.whole_scene = whole;
-            }
-            ui.label(RichText::new(if whole { "Alignment and Merge use everything the passes saw, the table included." } else { "Alignment and Merge use the object only, without the table and loose fragments." }).size(Tokens::get().font_small).weak());
-            ui.separator();
-            ui.checkbox(&mut app.settings.merge_outliers, "Merge: remove outliers");
-            ui.add_enabled(app.settings.merge_outliers, egui::Slider::new(&mut app.settings.merge_sigma, 1.0..=5.0).text("σ threshold"));
-            ui.label(RichText::new("Where passes overlap, the more accurate one wins (Laser > Full-field HD > VCSEL).").size(Tokens::get().font_small).weak());
+    // Fixed ids: the lines above come and go, and a positional id would close the open popover.
+    ui.push_id("dock_align_settings", |ui| {
+        ui.horizontal(|ui| {
+            let whole = app.settings.whole_scene;
+            let default = !whole && app.settings.merge_outliers;
+            let label = format!("Settings · {}{}", if whole { "whole scene" } else { "object only" }, if default { "" } else { " ●" });
+            let resp = kit::button(ui, &label, kit::Button::Normal, true).on_hover_text("What Align and Merge use (object only or the whole scene) and Merge's outlier removal. A dot: not the defaults.");
+            egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+                ui.set_min_width(260.0);
+                kit::scope(ui, |ui| {
+                    let mut whole = app.settings.whole_scene;
+                    if kit::checkbox(ui, "Use whole scene", &mut whole).on_hover_text("Turn on if the object itself is cut off. When off, no fit may push one pass below another's table.").changed() {
+                        app.settings.whole_scene = whole;
+                    }
+                    kit::note(ui, if whole { "Alignment and Merge use everything the passes saw, the table included." } else { "Alignment and Merge use the object only, without the table and loose fragments." });
+                    ui.add_space(Tokens::get().space_4);
+                    kit::checkbox(ui, "Merge: remove outliers", &mut app.settings.merge_outliers);
+                    ui.add_enabled_ui(app.settings.merge_outliers, |ui| {
+                        kit::slider_row(ui, "σ threshold", &mut app.settings.merge_sigma, 1.0..=5.0, 1, "");
+                    });
+                    kit::note(ui, "Where passes overlap, the more accurate one wins (Laser > Full-field HD > VCSEL).");
+                });
+            });
         });
     });
 }
@@ -288,10 +349,10 @@ fn clean(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
         }
         let why = app.edit_blocked();
         ui.horizontal(|ui| {
-            if ui.add_enabled(why.is_none(), egui::Button::new("Accept")).on_hover_text(why.unwrap_or("Make the automatic choice this pass's object: Merge takes exactly the points kept")).clicked() {
+            if kit::button(ui, "Accept", kit::Button::Primary, why.is_none()).on_hover_text(why.unwrap_or("Make the automatic choice this pass's object: Merge takes exactly the points kept")).clicked() {
                 app.accept_auto_isolation(id);
             }
-            if ui.add_enabled(why.is_none(), egui::Button::new("Keep Whole Pass")).on_hover_text(why.unwrap_or("The pass holds only the object: Merge takes every point")).clicked() {
+            if kit::button(ui, "Keep Whole Pass", kit::Button::Normal, why.is_none()).on_hover_text(why.unwrap_or("The pass holds only the object: Merge takes every point")).clicked() {
                 app.keep_whole_pass(id);
             }
         });
@@ -330,15 +391,17 @@ fn mesh(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     }
     if let Some(lines) = app.solid_offsets.clone() {
         let problems = lines.iter().filter(|l| l.problem).count();
-        let resp = ui.button(format!("Offsets ({}){}", lines.len(), if problems > 0 { " ●" } else { "" })).on_hover_text("The small moves Make Solid fitted to the passes");
-        egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
-            ui.set_min_width(300.0);
-            for l in &lines {
-                let r = ui.label(RichText::new(format!("{}: {}", l.label, l.text)).color(if l.problem { Tokens::get().warning } else { Tokens::get().text }));
-                if let Some(tip) = &l.tip {
-                    r.on_hover_text(tip);
+        ui.push_id("dock_mesh_offsets", |ui| {
+            let resp = kit::button(ui, &format!("Offsets ({}){}", lines.len(), if problems > 0 { " ●" } else { "" }), kit::Button::Normal, true).on_hover_text("The small moves Make Solid fitted to the passes");
+            egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+                ui.set_min_width(300.0);
+                for l in &lines {
+                    let r = ui.label(RichText::new(format!("{}: {}", l.label, l.text)).color(if l.problem { Tokens::get().warning } else { Tokens::get().text }));
+                    if let Some(tip) = &l.tip {
+                        r.on_hover_text(tip);
+                    }
                 }
-            }
+            });
         });
     }
 }

@@ -371,7 +371,7 @@ pub fn central(app: &mut ScanCraftApp, root: &mut egui::Ui) {
         let content_top = cards.bottom;
         let content_bottom = view.bottom() - kit::SHELL_GAP;
         let max_w = inset_size_limits(app, view.width(), content_bottom - content_top);
-        app.inset_width = app.inset_width.clamp(INSET_MIN_W, max_w);
+        app.fit_inset_width(max_w);
         if app.capture != Capture::Idle {
             app.strip_dismissed = false;
         }
@@ -1302,7 +1302,7 @@ fn camera_inset(app: &mut ScanCraftApp, ctx: &egui::Context, pos: egui::Pos2, ma
 #[cfg(test)]
 pub(crate) fn camera_inset_for_test(app: &mut ScanCraftApp, ctx: &egui::Context, view_w: f32, content_h: f32) -> InsetLayout {
     let max_w = inset_size_limits(app, view_w, content_h);
-    app.inset_width = app.inset_width.clamp(INSET_MIN_W, max_w);
+    app.fit_inset_width(max_w);
     camera_inset(app, ctx, pos2(kit::SHELL_GAP, content_h), max_w)
 }
 

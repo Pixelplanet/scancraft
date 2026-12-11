@@ -781,7 +781,7 @@ fn ribbon_groups_plain(app: &ScanCraftApp) -> Vec<RibbonGroup<'static>> {
                         "filter",
                         "AI Mask",
                         None,
-                        app.ai_mask_open,
+                        app.ai_mask_open || app.settings.live_ai_segment,
                         "Live AI mask (experimental): capture only the object you click in the colour view; the AI models are installed from here",
                     ),
                 ],
