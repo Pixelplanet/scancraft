@@ -60,7 +60,7 @@ Revo's cross-line sequence (log 2026-07-05 18:38:13–16), reproduced by `stream
 | `0x3001 7` / `0x3001 9` | cross lines / single line | [C] live: 9 gives one line (`single1`) |
 | `0xb04` | **emitter gate: 1 = ON, 0 = OFF** | [C] live twice (`probe2`, `probe3`): lasers appear after `0xb08`/`0x48d` with `0xb04 1`, vanish within one frame of `0xb04 0`, return with `0xb04 1`. Older notes (`lasers_and_markers.md`) had it inverted. Revo's "led 2 ctrl 3" → `0xb04 0`, "ctrl 2" → `0xb04 1` |
 | `0x48d v` | laser luminance; Revo sends `specialLaserLum` (cross 255, single 155) | [I] value match with `deviceScanParam.json` |
-| `0xb08 µs` | laser exposure; Revo starts at 950 and nudges it (923…994) during the scan | [C] log; ScanCraft adjusts it from saturation statistics (Wi-Fi); since 2026-12-11 also the user's Laser setting (Camera View, scanner + / −; `DeviceParam::LaserExposure`, 200-4000 µs, which stops the automatic one; over USB at the next start) |
+| `0xb08 µs` | laser exposure; Revo starts at 950 and nudges it (923…994) during the scan | [C] log; ScanCraft adjusts it from saturation statistics (Wi-Fi); since 2026-12-11 also the user's Laser setting (Camera View, scanner + / −; `DeviceParam::LaserExposure`, 200-4000 µs, which stops the automatic one; over USB, and in the Cross Lines + Color lines + dots stream on every link, at the next start) |
 | `0xb07 v` | IR fill LED (marker illumination), from `brightnessGainMap.json` | [C] |
 | `0x903 g·0x10` | gain index 1..5 per object (cross 1/3/1/1, single 1/2/1/1 for general/dark/reflect/outdoor) | [I] value pattern in log |
 | `0x701 1`, `0x483` | sent by Revo when leaving the laser mode (18:42:25) | [C] log; [I] re-enables the on-device depth engine |

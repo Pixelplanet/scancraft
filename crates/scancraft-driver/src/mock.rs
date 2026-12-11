@@ -854,10 +854,11 @@ impl MockDevice {
                 camera_control: Vec::new(),
                 color_off: Vec::new(),
                 // The simulator takes a laser power in the laser modes (when a test offers them).
-                laser_settings: vec![
-                    (crate::modes::LightSource::CrossLines, crate::LaserSetting::Power, crate::CameraControl::Live),
-                    (crate::modes::LightSource::SingleLine, crate::LaserSetting::Power, crate::CameraControl::Live),
-                ],
+                laser_settings: [crate::modes::LightSource::CrossLines, crate::modes::LightSource::SingleLine]
+                    .into_iter()
+                    .flat_map(|l| crate::modes::TrackingMode::ALL.map(|t| (l, t, crate::LaserSetting::Power, crate::CameraControl::Live)))
+                    .collect(),
+                laser_exposure_auto: Vec::new(),
                 modes: crate::modes::ModeSupport {
                     light_sources: vec![(crate::modes::LightSource::FullFieldHd, crate::modes::Availability::Available)],
                     // Marker and Global Marker tracking: the stickers on the turntable, seen by a

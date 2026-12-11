@@ -115,8 +115,11 @@ impl ModeStream for LinesWithDots {
         ctl.preisp("0xb04 1").await
     }
 
+    /// None: a `DeviceParam::LaserExposure` during this stream is kept for the next start, never
+    /// sent into it (a runtime `0xb08` in the lines + dots stream was never seen from Revo [I];
+    /// confirmed only for the plain laser stream, laser.md §3 [C]).
     fn laser_exposure(&self) -> Option<super::laser::LaserExposure> {
-        Some(self.exposure.clone())
+        None
     }
 
     fn to_sensor_frame(&mut self, decoded: DecodedFrame, frame_index: u64) -> Option<SensorFrame> {

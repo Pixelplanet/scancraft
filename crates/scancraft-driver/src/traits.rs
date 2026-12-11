@@ -71,6 +71,13 @@ pub trait ScannerDevice: Send + Sync {
     /// Gracefully disconnect and release device handles
     async fn disconnect(&mut self) -> Result<(), DriverError>;
 
+    /// The laser exposure (µs) the running scan holds now, where the stream adjusts it itself
+    /// ([`crate::ScannerCapabilities::laser_exposure_auto`]): the app shows it and steps from it.
+    /// `None` without such a stream. Must not block or talk to the device.
+    fn laser_exposure_now(&self) -> Option<u32> {
+        None
+    }
+
     /// Records the raw stream(s) of the next `start_scan` into `target` (taken by that call;
     /// `None` cancels). Returns `false` if this device has no stream to record. Recording must
     /// never slow the stream down: see [`crate::recording`].

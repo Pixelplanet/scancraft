@@ -22,7 +22,7 @@
 
 use crate::app::{Capture, ScanCraftApp};
 use crate::model::Stage;
-use scancraft_driver::{CameraControl, DeviceParam, LaserSetting, LightSource, ScannerButton, ScannerKey};
+use scancraft_driver::{CameraControl, DeviceParam, LaserSetting, LightSource, ScannerButton, ScannerKey, TrackingMode};
 use std::time::{Duration, Instant};
 
 /// A second Play within this time (scanner press times) is ignored.
@@ -212,10 +212,23 @@ impl ScanCraftApp {
         None
     }
 
-    /// The light source the camera settings are for: the capture's own during a capture
-    /// (Continue This Pass runs on the pass's light), else the chosen one.
+    /// The scan mode (light source, tracking) the camera settings are for: the capture's own
+    /// during a capture (Continue This Pass runs on the pass's mode, which the card may not show;
+    /// kept from the start in `capture_mode`, since the continue choice is used up when the
+    /// capture runs), else the chosen one.
+    pub(crate) fn settings_mode(&self) -> (LightSource, TrackingMode) {
+        if self.capture == Capture::Idle {
+            return (self.scan_config.light, self.scan_config.tracking);
+        }
+        self.capture_mode.unwrap_or_else(|| {
+            let c = self.capture_config();
+            (c.light, c.tracking)
+        })
+    }
+
+    /// The light source of [`Self::settings_mode`].
     pub(crate) fn settings_light(&self) -> LightSource {
-        if self.capture == Capture::Idle { self.scan_config.light } else { self.capture_config().light }
+        self.settings_mode().0
     }
 
     /// Whether the camera's exposure and gain change anything in this mode on this link (the
@@ -225,9 +238,10 @@ impl ScanCraftApp {
         manual && !matches!(self.camera_control(), CameraControl::Preset { .. })
     }
 
-    /// The laser settings the driver offers for the light source that runs, with when they apply.
+    /// The laser settings the driver offers for the scan mode that runs, with when they apply.
     pub(crate) fn laser_settings(&self) -> Vec<(LaserSetting, CameraControl)> {
-        self.connection.as_ref().map_or_else(Vec::new, |c| c.capabilities.laser_settings(self.settings_light()))
+        let (light, tracking) = self.settings_mode();
+        self.connection.as_ref().map_or_else(Vec::new, |c| c.capabilities.laser_settings(light, tracking))
     }
 
     /// When a change of `target` reaches the scanner; `None` where it changes nothing in this mode.
@@ -268,11 +282,11 @@ impl ScanCraftApp {
         preferred.or_else(|| targets.first().copied())
     }
 
-    /// What + and − change now: M's choice while it holds (same light source, still offered),
+    /// What + and − change now: M's choice while it holds (same scan mode, still offered),
     /// else the default.
     pub(crate) fn step_target(&self) -> Option<StepTarget> {
         match self.step_choice {
-            Some((t, light)) if light == self.settings_light() && self.step_targets().contains(&t) => Some(t),
+            Some((t, mode)) if mode == self.settings_mode() && self.step_targets().contains(&t) => Some(t),
             _ => self.default_step_target(),
         }
     }
@@ -285,19 +299,45 @@ impl ScanCraftApp {
         })
     }
 
-    /// The laser exposure the Camera View shows: the user's, else the preset's start value (the
-    /// POP 4's line presets), else Revo's 950 µs, inside the scanner's range.
+    /// The laser exposure the Camera View shows: the user's; else, while the automatic laser
+    /// exposure runs in a capture, the value the stream holds now (`laser_exposure_now`); else the
+    /// preset's start value (the POP 4's line presets), else Revo's 950 µs, inside the scanner's
+    /// range.
     pub(crate) fn laser_exposure_shown(&self) -> u32 {
         let preset = crate::scan_modes::laser_exposure_preset(self.settings_light(), self.scan_config.object);
-        let us = self.scan_config.laser_exposure_us.or(preset).unwrap_or(950);
+        let us = self.scan_config.laser_exposure_us.or_else(|| self.laser_exposure_now()).or(preset).unwrap_or(950);
         self.laser_exposure_range().map_or(us, |(min, max)| us.clamp(min, max))
     }
 
+    /// The laser exposure the running capture's automatic laser exposure holds now, read from the
+    /// driver without waiting (`None` when the device is busy for a moment, or none runs).
+    fn laser_exposure_now(&self) -> Option<u32> {
+        if self.capture == Capture::Idle || !self.laser_exposure_automatic() {
+            return None;
+        }
+        let conn = self.connection.as_ref()?;
+        conn.device.try_lock().ok()?.laser_exposure_now()
+    }
+
     /// Whether the laser exposure is still the mode's own (no value of the user's) and moved by
-    /// the scanner's automatic laser exposure during the capture (where the link takes changes
-    /// live: the POP 4 over Wi-Fi).
+    /// the stream's automatic laser exposure during the capture: only where the driver says the
+    /// stream has one (`ScannerCapabilities::laser_exposure_auto`: the POP 4's plain laser stream
+    /// over Wi-Fi, not Cross Lines + Color).
     pub(crate) fn laser_exposure_automatic(&self) -> bool {
-        self.scan_config.laser_exposure_us.is_none() && self.step_control(StepTarget::LaserExposure) == Some(CameraControl::Live)
+        let (light, tracking) = self.settings_mode();
+        self.scan_config.laser_exposure_us.is_none()
+            && self.step_control(StepTarget::LaserExposure).is_some()
+            && self.connection.as_ref().is_some_and(|c| c.capabilities.laser_exposure_automatic(light, tracking))
+    }
+
+    /// Why Reset cannot put the laser exposure back now, if it cannot: during a capture on a link
+    /// that took the user's value live, the stream's automatic laser exposure is off for the rest
+    /// of the capture and the scanner keeps that value, so a Reset would only make the panel
+    /// disagree with the scanner.
+    pub(crate) fn laser_reset_blocked(&self) -> Option<&'static str> {
+        let live = self.capture != Capture::Idle && self.step_control(StepTarget::LaserExposure) == Some(CameraControl::Live);
+        (live && self.scan_config.laser_exposure_us.is_some())
+            .then_some("The scanner keeps the laser exposure you set until this capture ends; Reset works when it has stopped.")
     }
 
     /// `target`'s value as the Camera View shows it: "4.00 ms", "4", "6", "0.95 ms".
@@ -379,7 +419,7 @@ impl ScanCraftApp {
         };
         let at = targets.iter().position(|t| *t == current).unwrap_or(0);
         let next = targets[(at + 1) % targets.len()];
-        self.step_choice = Some((next, self.settings_light()));
+        self.step_choice = Some((next, self.settings_mode()));
         let only = if targets.len() == 1 { " · the only setting in this mode" } else { "" };
         self.key_toast(format!("Scanner button M · +/− now change: {} ({}){only}", next.label(), self.step_value_text(next)));
     }

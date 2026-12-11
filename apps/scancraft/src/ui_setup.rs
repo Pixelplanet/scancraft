@@ -792,7 +792,7 @@ fn setup_body(app: &mut ScanCraftApp, ui: &mut egui::Ui, locked: bool) {
         reset_camera = reset;
     }
     if reset_camera {
-        app.apply_preset();
+        app.reset_to_preset();
         app.setup_notice = None;
     }
 

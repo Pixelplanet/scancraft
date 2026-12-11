@@ -2369,12 +2369,24 @@ pub fn camera_controls(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
         });
         let camera_changed = app.camera_adjustable() && !app.camera_from_preset && scan_modes::preset(app.scan_config.light, app.scan_config.object).is_some();
         let laser_changed = laser_light && app.scan_config.laser_exposure_us.is_some();
+        // During a capture that took the laser exposure live the scanner keeps it to the end:
+        // Reset leaves it (and says so) instead of showing a value the scanner does not hold.
+        let laser_kept = if laser_changed { app.laser_reset_blocked() } else { None };
         if camera_changed || laser_changed {
             ui.horizontal(|ui| {
                 kit::note(ui, "Changed from the preset.");
-                let tip = if laser_changed && !camera_changed { "Back to the preset's laser exposure" } else { "Back to the preset's exposure, gain, laser exposure and depth range" };
+                if let (false, Some(why)) = (camera_changed, laser_kept) {
+                    ui.add_enabled(false, egui::Button::new("Reset").small()).on_disabled_hover_text(why);
+                    return;
+                }
+                let tip = match (camera_changed, laser_changed && laser_kept.is_none()) {
+                    (false, _) => "Back to the preset's laser exposure",
+                    (true, true) => "Back to the preset's exposure, gain, laser exposure and depth range",
+                    (true, false) if laser_kept.is_some() => "Back to the preset's exposure, gain and depth range; the laser exposure stays until this capture ends",
+                    (true, false) => "Back to the preset's exposure, gain and depth range",
+                };
                 if ui.small_button("Reset").on_hover_text(tip).clicked() {
-                    app.apply_preset();
+                    app.reset_to_preset();
                 }
             });
         }
@@ -2435,7 +2447,7 @@ fn laser_rows(app: &mut ScanCraftApp, ui: &mut egui::Ui, target: Option<StepTarg
         kit::note_with_tip(
             ui,
             "The laser setting applies when the next scan starts.",
-            "Over USB the scanner takes no settings while it streams: a change during a scan can stop the scanner.",
+            "In this mode the scanner takes the laser setting only when a scan starts (over USB a change during a scan can stop the scanner).",
         );
     }
 }

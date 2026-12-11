@@ -141,11 +141,19 @@ change of any of bytes 8..15 as a press.
     - POP 4 laser settings, from laser.md §3, device-internals.md §4, modes.md and
       `streams/laser.rs` / `lines_dots.rs`: only the laser exposure `0xb08` [C] is offered
       (`DeviceParam::LaserExposure`, `ScanConfig::laser_exposure_us`, `LaserSetting::Exposure`
-      200-4000 µs, the auto-exposure's range). Wi-Fi: live (Revo and our laser auto-exposure send
-      it during a stream [C]; Cross Lines + Color's lines + dots stream [I], same message and
-      projector family); a value of the user's stops the automatic laser exposure. USB: at the
-      next start, whose setup sends it anyway (a runtime `0xb08` stopped a USB stream on
-      2026-12-04). Not offered: a laser power (`DeviceParam::LaserPower` is still an error on the
+      200-4000 µs, the auto-exposure's range; per light source and tracking,
+      `ScannerCapabilities::laser_settings`). Wi-Fi, plain laser stream (Cross Lines / Single
+      Line with Feature or Marker tracking): live (Revo and our laser auto-exposure send it during
+      a stream [C]); a value of the user's stops the automatic laser exposure for the rest of the
+      capture, so Reset leaves it until the capture ends (disabled with the reason where it would
+      only reset the laser). Cross Lines + Color (lines + dots stream): at the next start on both
+      links, since a runtime `0xb08` in that stream was never seen from Revo [I]; that stream sets
+      it once at its setup and has no automatic laser exposure, so it is never shown as
+      "automatic" (only modes in `ScannerCapabilities::laser_exposure_auto` are: the plain laser
+      stream on Wi-Fi, not with `SCANCRAFT_LASER_AUTO_EXPOSURE=0`). While the automatic one runs,
+      the Camera View shows and + / − step from the value the stream holds now
+      (`ScannerDevice::laser_exposure_now`). USB: at the next start, whose setup sends it anyway
+      (a runtime `0xb08` stopped a USB stream on 2026-12-04). Not offered: a laser power (`DeviceParam::LaserPower` is still an error on the
       POP 4): `0x48d` (laser luminance) is known by value match only [I], already 255 in Cross
       Lines, and its effect on the lines was never measured; `0xb07` is the IR fill LED for the
       markers, not the lines; `0x910` is the frame time, which the laser modes set per link.
@@ -156,7 +164,9 @@ change of any of bytes 8..15 as a press.
     Camera View, in its order (Exposure → Gain → laser settings → back), only settings + / −
     can really change; toast "Scanner button M · +/− now change: Laser exposure (0.95 ms)" ("·
     the only setting in this mode" when there is one, "(automatic)" while the POP 4's Wi-Fi laser
-    auto-exposure still owns it). The Camera View (settings always shown, no fold) marks the row
+    auto-exposure still owns it: plain laser stream only, not Cross Lines + Color). During a
+    capture the mode is the capture's own (Continue This Pass: the pass's, kept from the start),
+    not the card's. The Camera View (settings always shown, no fold) marks the row
     with a highlight and an accent bar (`kit::marked`). No zoom.
 - A press between two streams is not reported (the next stream starts with it latched). A
   repeated press of the same button is reported: level and time change with every press [C].

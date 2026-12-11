@@ -111,12 +111,18 @@ pub struct ScannerCapabilities {
     /// anything that needs colour (the live AI mask) can work, instead of waiting for frames.
     #[serde(default)]
     pub color_off: Vec<(crate::modes::LightSource, crate::modes::TrackingMode, String)>,
-    /// The laser settings each laser light source offers on this link, with when a change
-    /// takes effect (a [`CameraControl::Preset`] entry is shown read-only with its reason). A
-    /// light source not listed has no laser setting. Read it with
+    /// The laser settings each laser light source offers with each tracking mode on this link
+    /// (the stream may differ by tracking: the POP 4's Cross Lines + Color runs the lines + dots
+    /// stream), with when a change takes effect (a [`CameraControl::Preset`] entry is shown
+    /// read-only with its reason). A pair not listed has no laser setting. Read it with
     /// [`ScannerCapabilities::laser_settings`].
     #[serde(default)]
-    pub laser_settings: Vec<(crate::modes::LightSource, LaserSetting, CameraControl)>,
+    pub laser_settings: Vec<(crate::modes::LightSource, crate::modes::TrackingMode, LaserSetting, CameraControl)>,
+    /// Light source + tracking pairs whose stream adjusts the laser exposure itself during a
+    /// scan until a value is set (`ScanConfig::laser_exposure_us`, `DeviceParam::LaserExposure`).
+    /// Read it with [`ScannerCapabilities::laser_exposure_automatic`].
+    #[serde(default)]
+    pub laser_exposure_auto: Vec<(crate::modes::LightSource, crate::modes::TrackingMode)>,
 }
 
 impl ScannerCapabilities {
@@ -125,9 +131,16 @@ impl ScannerCapabilities {
         self.camera_control.iter().find(|(l, _)| *l == light).map_or(CameraControl::Live, |(_, c)| c.clone())
     }
 
-    /// The laser settings `light` offers on this link, in the order the app shows them.
-    pub fn laser_settings(&self, light: crate::modes::LightSource) -> Vec<(LaserSetting, CameraControl)> {
-        self.laser_settings.iter().filter(|(l, _, _)| *l == light).map(|(_, s, c)| (*s, c.clone())).collect()
+    /// The laser settings `light` with `tracking` offers on this link, in the order the app
+    /// shows them.
+    pub fn laser_settings(&self, light: crate::modes::LightSource, tracking: crate::modes::TrackingMode) -> Vec<(LaserSetting, CameraControl)> {
+        self.laser_settings.iter().filter(|(l, t, _, _)| *l == light && *t == tracking).map(|(_, _, s, c)| (*s, c.clone())).collect()
+    }
+
+    /// Whether a scan in `light` with `tracking` adjusts the laser exposure itself while no value
+    /// is set (`laser_exposure_auto`).
+    pub fn laser_exposure_automatic(&self, light: crate::modes::LightSource, tracking: crate::modes::TrackingMode) -> bool {
+        self.laser_exposure_auto.contains(&(light, tracking))
     }
 
     /// Why `light` with `tracking` scans without colour frames on this link (`color_off`), if it does.

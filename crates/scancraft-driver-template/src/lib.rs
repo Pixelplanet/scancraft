@@ -143,6 +143,7 @@ impl TemplateDevice {
             color_off: Vec::new(),
             // Laser settings per laser light source (power, exposure) and when they apply.
             laser_settings: Vec::new(),
+            laser_exposure_auto: Vec::new(),
             modes: ModeSupport {
                 // Real drivers map their vendor modes onto this vocabulary (see
                 // `scancraft_driver::modes`). `Availability::Available` means "this build can

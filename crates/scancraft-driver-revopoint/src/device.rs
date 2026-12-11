@@ -152,18 +152,48 @@ fn camera_control(control_safe_during_stream: bool) -> Vec<(LightSource, scancra
 }
 
 /// The laser settings of the laser-line modes (`ScannerCapabilities::laser_settings`): the laser
-/// exposure `0xb08` only. Wi-Fi takes it during a stream (Revo's laser auto-exposure and ours
-/// send it there, laser.md §3 [C]; the lines + dots stream of Cross Lines + Color uses the same
-/// message in the same projector family [I]); over USB nothing goes out during a stream (a
-/// runtime `0xb08` stopped the stream on 2026-12-04), so it applies at the next start, whose
-/// setup sends it anyway. Not offered: a laser power. `0x48d` (laser luminance, [I] by value
-/// match only) is at its highest (255) in Cross Lines already and its effect on the lines was
-/// never measured; the IR fill LED `0xb07` lights the markers, not the lines.
-fn laser_settings(control_safe_during_stream: bool) -> Vec<(LightSource, scancraft_driver::LaserSetting, scancraft_driver::CameraControl)> {
+/// exposure `0xb08` only. Wi-Fi takes it during the plain laser stream (Cross Lines / Single Line
+/// with Feature or Marker tracking: Revo's laser auto-exposure and ours send it there, laser.md
+/// §3 [C]). The lines + dots stream of Cross Lines + Color sends it once at its setup; a `0xb08`
+/// into that running stream was never seen from Revo [I], so there it applies at the next start
+/// on every link (the Wi-Fi media server has wedged on unusual traffic mid-stream before). Over
+/// USB nothing goes out during a stream (a runtime `0xb08` stopped the stream on 2026-12-04), so
+/// it applies at the next start, whose setup sends it anyway. Not offered: a laser power. `0x48d`
+/// (laser luminance, [I] by value match only) is at its highest (255) in Cross Lines already and
+/// its effect on the lines was never measured; the IR fill LED `0xb07` lights the markers, not
+/// the lines.
+fn laser_settings(control_safe_during_stream: bool) -> Vec<(LightSource, TrackingMode, scancraft_driver::LaserSetting, scancraft_driver::CameraControl)> {
     use scancraft_driver::{CameraControl, LaserSetting};
     let (min_us, max_us) = streams::laser::LASER_EXPOSURE_RANGE_US;
-    let when = if control_safe_during_stream { CameraControl::Live } else { CameraControl::NextStart };
-    [LightSource::CrossLines, LightSource::SingleLine].into_iter().map(|light| (light, LaserSetting::Exposure { min_us, max_us }, when.clone())).collect()
+    let mut out = Vec::new();
+    for light in [LightSource::CrossLines, LightSource::SingleLine] {
+        for tracking in TrackingMode::ALL {
+            let when = if control_safe_during_stream && !lines_with_dots(light, tracking) { CameraControl::Live } else { CameraControl::NextStart };
+            out.push((light, tracking, LaserSetting::Exposure { min_us, max_us }, when));
+        }
+    }
+    out
+}
+
+/// The laser modes whose stream moves the laser exposure itself until the user sets one
+/// (`ScannerCapabilities::laser_exposure_auto`): the plain laser stream's auto-exposure, which
+/// runs only where control queries are safe during a stream (Wi-Fi) and not with the test switch
+/// `SCANCRAFT_LASER_AUTO_EXPOSURE=0` (the probe switch turns it on over USB too). The lines + dots
+/// stream has none.
+fn laser_exposure_auto(control_safe_during_stream: bool) -> Vec<(LightSource, TrackingMode)> {
+    if !streams::laser::auto_exposure_runs(control_safe_during_stream) {
+        return Vec::new();
+    }
+    [LightSource::CrossLines, LightSource::SingleLine]
+        .into_iter()
+        .flat_map(|light| TrackingMode::ALL.map(|tracking| (light, tracking)))
+        .filter(|(light, tracking)| !lines_with_dots(*light, *tracking))
+        .collect()
+}
+
+/// Cross Lines + Color: the lines + dots stream (`streams::kind`), not the plain laser stream.
+fn lines_with_dots(light: LightSource, tracking: TrackingMode) -> bool {
+    light == LightSource::CrossLines && tracking == TrackingMode::Color
 }
 
 /// Whether `light` is one of the laser-line modes.
@@ -374,6 +404,7 @@ impl RevopointDevice {
             camera_control: camera_control(ctl.safe_during_stream()),
             color_off: color_off(ctl.safe_during_stream()),
             laser_settings: laser_settings(ctl.safe_during_stream()),
+            laser_exposure_auto: laser_exposure_auto(ctl.safe_during_stream()),
         };
 
         Ok(Self {
@@ -903,6 +934,11 @@ impl ScannerDevice for RevopointDevice {
         Some(self.imu_tx.subscribe())
     }
 
+    fn laser_exposure_now(&self) -> Option<u32> {
+        // Only while the laser stream runs and its auto-exposure may move the value.
+        self.laser_exposure.as_ref().filter(|e| self.stream_task.is_some() && !e.is_manual()).map(|e| e.us())
+    }
+
     async fn set_parameter(&mut self, param: DeviceParam) -> Result<(), DriverError> {
         // Over USB no control query goes out while a stream runs (the USB rule, HANDOFF §3): the
         // value is kept and used when the next scan starts.
@@ -1362,7 +1398,9 @@ pR: !!opencv-matrix
         dev.stream_light = LightSource::CrossLines;
         let exposure = crate::streams::laser::LaserExposure::for_lines(950, None);
         dev.laser_exposure = Some(exposure.clone());
+        assert_eq!(dev.laser_exposure_now(), Some(950), "the automatic value the stream holds");
         dev.set_parameter(DeviceParam::LaserExposure(1200)).await.unwrap();
+        assert_eq!(dev.laser_exposure_now(), None, "set by the user: no automatic value any more");
         dev.set_parameter(DeviceParam::LaserExposure(9000)).await.unwrap();
         // The camera's exposure is not sent into a laser stream.
         dev.set_parameter(DeviceParam::DepthExposure(8000)).await.unwrap();
@@ -1371,6 +1409,17 @@ pR: !!opencv-matrix
         assert!(!q.iter().any(|c| c.contains("0x911") || c.contains("0x488")), "{q:?}");
         assert!(exposure.is_manual() && exposure.us() == 4000);
         assert!(dev.held_laser_exposure.is_none());
+        dev.stream_task.take().unwrap().abort();
+
+        // Wi-Fi, Cross Lines + Color (the lines + dots stream shares no laser exposure with the
+        // device, `LinesWithDots::laser_exposure`): nothing goes out mid-stream, kept for the next start.
+        let queries = streaming_on(&mut dev, true);
+        dev.stream_light = LightSource::CrossLines;
+        dev.laser_exposure = None;
+        dev.set_parameter(DeviceParam::LaserExposure(1500)).await.unwrap();
+        assert!(queries.lock().unwrap().is_empty(), "0xb08 sent into the lines + dots stream: {:?}", queries.lock().unwrap());
+        assert_eq!(dev.held_laser_exposure.take(), Some(1500));
+        assert_eq!(dev.laser_exposure_now(), None);
         dev.stream_task.take().unwrap().abort();
 
         // USB, a laser stream: nothing goes out; kept for the next laser start.
@@ -1395,14 +1444,22 @@ pR: !!opencv-matrix
     fn laser_modes_offer_the_laser_exposure_live_on_wifi_and_at_the_next_start_over_usb() {
         use scancraft_driver::{CameraControl, LaserSetting};
         let range = LaserSetting::Exposure { min_us: 200, max_us: 4000 };
-        let wifi = ScannerCapabilities { laser_settings: laser_settings(true), ..Default::default() };
-        let usb = ScannerCapabilities { laser_settings: laser_settings(false), ..Default::default() };
+        let wifi = ScannerCapabilities { laser_settings: laser_settings(true), laser_exposure_auto: laser_exposure_auto(true), ..Default::default() };
+        let usb = ScannerCapabilities { laser_settings: laser_settings(false), laser_exposure_auto: laser_exposure_auto(false), ..Default::default() };
         for light in [LightSource::CrossLines, LightSource::SingleLine] {
-            assert_eq!(wifi.laser_settings(light), vec![(range, CameraControl::Live)], "{light:?}");
-            assert_eq!(usb.laser_settings(light), vec![(range, CameraControl::NextStart)], "{light:?}");
+            for tracking in [TrackingMode::Feature, TrackingMode::Marker] {
+                assert_eq!(wifi.laser_settings(light, tracking), vec![(range, CameraControl::Live)], "{light:?} {tracking:?}");
+                assert_eq!(usb.laser_settings(light, tracking), vec![(range, CameraControl::NextStart)], "{light:?} {tracking:?}");
+                assert_eq!(wifi.laser_exposure_automatic(light, tracking), std::env::var("SCANCRAFT_LASER_AUTO_EXPOSURE").map_or(true, |v| v.trim() != "0"), "{light:?} {tracking:?}");
+                assert!(!usb.laser_exposure_automatic(light, tracking) || std::env::var("SCANCRAFT_LASER_AE_PROBE").is_ok());
+            }
         }
+        // Cross Lines + Color (the lines + dots stream): no live 0xb08 and no auto-exposure there.
+        assert_eq!(wifi.laser_settings(LightSource::CrossLines, TrackingMode::Color), vec![(range, CameraControl::NextStart)]);
+        assert!(!wifi.laser_exposure_automatic(LightSource::CrossLines, TrackingMode::Color));
         for light in [LightSource::FullFieldHd, LightSource::VcselRapid, LightSource::HybridHd] {
-            assert!(wifi.laser_settings(light).is_empty() && usb.laser_settings(light).is_empty(), "{light:?}");
+            assert!(wifi.laser_settings(light, TrackingMode::Feature).is_empty() && usb.laser_settings(light, TrackingMode::Feature).is_empty(), "{light:?}");
+            assert!(!wifi.laser_exposure_automatic(light, TrackingMode::Feature));
         }
     }
 

@@ -401,7 +401,7 @@ impl ModeStream for LaserLines {
         // unless the probe switch asks for it.
         // The user's laser exposure turns it off as well.
         let manual = self.exposure.is_manual();
-        let auto = laser_auto_exposure() && !manual && (ctl.safe_during_stream() || laser_ae_probe());
+        let auto = !manual && auto_exposure_runs(ctl.safe_during_stream());
         if manual {
             log::info!("laser exposure {exposure} us set by the user: no automatic laser exposure");
         } else if !auto && laser_auto_exposure() {
@@ -477,6 +477,14 @@ pub const FRAME_US_WIFI: u32 = 11_000;
 
 /// Laser frame time over USB, see [`laser_frame_us`].
 pub const FRAME_US_USB: u32 = 33_000;
+
+/// Whether the plain laser stream runs its automatic laser exposure (while the user has set no
+/// value) on a link where control queries are `safe_during_stream` or not: on Wi-Fi, not over
+/// USB (the probe switch forces it), never with `SCANCRAFT_LASER_AUTO_EXPOSURE=0`. The device's
+/// capabilities report the same (`ScannerCapabilities::laser_exposure_auto`).
+pub(crate) fn auto_exposure_runs(safe_during_stream: bool) -> bool {
+    laser_auto_exposure() && (safe_during_stream || laser_ae_probe())
+}
 
 /// Test switch `SCANCRAFT_LASER_AUTO_EXPOSURE=0` turns the laser auto-exposure (`0xb08` every
 /// 0.4 s during the stream) off.

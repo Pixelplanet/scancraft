@@ -600,7 +600,7 @@ impl Script {
             }
             "setupcolour" | "setupcolor" => app.set_record_colour(arg == "on"),
             "setupreset" => {
-                app.apply_preset();
+                app.reset_to_preset();
                 app.setup_notice = None;
             }
             "setupstart" => {

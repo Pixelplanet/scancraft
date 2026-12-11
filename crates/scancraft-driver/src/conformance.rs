@@ -1110,7 +1110,7 @@ async fn check_set_parameter(device: &mut dyn ScannerDevice, options: &Conforman
             DeviceParam::LaserMode("scancraft-conformance-unknown".into()),
         ));
     }
-    if !caps.laser_settings.iter().any(|(_, s, _)| matches!(s, crate::LaserSetting::Exposure { .. })) {
+    if !caps.laser_settings.iter().any(|(_, _, s, _)| matches!(s, crate::LaserSetting::Exposure { .. })) {
         unsupported.push(("LaserExposure without a laser exposure setting".into(), DeviceParam::LaserExposure(1000)));
     }
     unsupported.extend(options.extra_unsupported_params.iter().cloned());

@@ -711,10 +711,10 @@ pub struct ScanCraftApp {
     /// The scanner's press time of the last Play press (ms on its clock), for the double-press
     /// guard (`scanner_buttons.rs`).
     pub(crate) last_play_key_ms: Option<u32>,
-    /// What the scanner's + / − change, as M chose it, with the light source it was chosen in
-    /// (`scanner_buttons.rs`): `None`, another light source, or a setting the mode no longer
+    /// What the scanner's + / − change, as M chose it, with the scan mode it was chosen in
+    /// (`scanner_buttons.rs`): `None`, another scan mode, or a setting the mode no longer
     /// offers means the default (what captures the points). Cleared at every stream start.
-    pub(crate) step_choice: Option<(crate::scanner_buttons::StepTarget, scancraft_driver::LightSource)>,
+    pub(crate) step_choice: Option<(crate::scanner_buttons::StepTarget, (scancraft_driver::LightSource, scancraft_driver::TrackingMode))>,
     /// `SCANCRAFT_NO_AUTO_PREVIEW=1` (session plan P3): no live preview of its own after a
     /// capture stopped.
     pub no_auto_preview: bool,
@@ -912,6 +912,10 @@ pub struct ScanCraftApp {
     paused_flag: Arc<AtomicBool>,
     /// The pass the next capture continues, if any.
     continue_pass: Option<u32>,
+    /// The scan mode (light source, tracking) of the capture that starts or runs, kept from its
+    /// start: `continue_pass` is used up once the capture runs, and the card may show another
+    /// mode (`settings_mode`). `None` while no capture runs.
+    pub(crate) capture_mode: Option<(scancraft_driver::LightSource, scancraft_driver::TrackingMode)>,
     /// What the last change of the Scan Setup moved ("Object changed to Everyday object: ...").
     pub setup_notice: Option<SetupNotice>,
     /// The Scan Setup dialog is open.
@@ -1200,6 +1204,7 @@ impl ScanCraftApp {
             camera_from_preset: false,
             paused_flag: Arc::new(AtomicBool::new(false)),
             continue_pass: None,
+            capture_mode: None,
             setup_notice: None,
             setup_open: false,
             setup_scroll: None,
@@ -1748,6 +1753,7 @@ impl ScanCraftApp {
     pub fn set_mode_choice(&mut self, c: Choice) {
         let preset_changed = c.light != self.scan_config.light || c.object != self.scan_config.object;
         let light_changed = c.light != self.scan_config.light;
+        let tracking_changed = c.tracking != self.scan_config.tracking;
         self.scan_config.light = c.light;
         self.scan_config.tracking = c.tracking;
         self.scan_config.object = c.object;
@@ -1764,8 +1770,10 @@ impl ScanCraftApp {
         }
         if light_changed {
             self.fit_depth_window_to_mode();
+        }
+        if light_changed || tracking_changed {
             // + / − change the new mode's own setting (what captures its points), not M's
-            // choice from before.
+            // choice from before (the tracking can change the stream: Cross Lines + Color).
             self.step_choice = None;
         }
     }
@@ -1826,6 +1834,16 @@ impl ScanCraftApp {
             self.settings.min_mm = near;
             self.settings.max_mm = far;
             self.camera_from_preset = true;
+        }
+    }
+
+    /// The Camera View's Reset: [`Self::apply_preset`], but a laser exposure the running capture
+    /// already took live stays (`laser_reset_blocked`: the scanner keeps it until the capture ends).
+    pub fn reset_to_preset(&mut self) {
+        let kept = self.laser_reset_blocked().and(self.scan_config.laser_exposure_us);
+        self.apply_preset();
+        if kept.is_some() {
+            self.scan_config.laser_exposure_us = kept;
         }
     }
 
@@ -2118,6 +2136,7 @@ impl ScanCraftApp {
         log::info!("click: {} ({} · {} tracking · {}; live preview {})", op.heading(), config.light.label(), config.tracking.label(), config.object.label(), if preview_was_on { "on" } else { "off" });
         self.stop_preview();
         self.capture = Capture::Starting;
+        self.capture_mode = Some((config.light, config.tracking));
         self.last_capture = None;
         // Global Marker: say which of the three starts this is (a chosen map, a map built while
         // capturing, a marker map capture), never silently (R13).
@@ -2427,6 +2446,7 @@ impl ScanCraftApp {
             });
         } else {
             self.capture = Capture::Idle;
+            self.capture_mode = None;
         }
     }
 
@@ -2580,6 +2600,8 @@ impl ScanCraftApp {
                     }
                     self.end_stream(|op| matches!(op, StreamOp::Capture | StreamOp::Continue(_)), "capture running (first frame in)");
                     self.capture = Capture::Running;
+                    // The mode that really started (a continued pass's own, not the card's).
+                    self.capture_mode = Some((scan_config.light, scan_config.tracking));
                     self.step_choice = None;
                     self.budget_reached = false;
                     let mut config = self.worker_config(scan_config.accuracy.point_pitch_mm());
@@ -2755,6 +2777,7 @@ impl ScanCraftApp {
                     self.end_stream(|op| matches!(op, StreamOp::Capture | StreamOp::Continue(_)), "capture failed");
                     if self.capture == Capture::Starting {
                         self.capture = Capture::Idle;
+                        self.capture_mode = None;
                         self.continue_pass = None;
                         self.reserved_pass = None;
                         self.marker_maps.end_capture();
@@ -5599,6 +5622,7 @@ impl ScanCraftApp {
     /// recording; the caller says what happened.
     fn finish_capture(&mut self) -> (usize, bool) {
         self.capture = Capture::Idle;
+        self.capture_mode = None;
         self.updates = None;
         self.overlay = None;
         self.rates = None;
@@ -11194,15 +11218,25 @@ mod tests {
     }
 
     /// The POP 4's laser setting (laser exposure 0.2-4 ms; `control`: Live on Wi-Fi, NextStart
-    /// over USB) and its laser modes' camera exposure kept at the preset.
+    /// over USB; Cross Lines + Color always NextStart) with its automatic laser exposure where it
+    /// is Live (the plain laser stream on Wi-Fi), and its laser modes' camera exposure kept at
+    /// the preset.
     fn pop4_lasers(app: &mut ScanCraftApp, control: scancraft_driver::CameraControl) {
-        use scancraft_driver::{CameraControl, LaserSetting, LightSource};
+        use scancraft_driver::{CameraControl, LaserSetting, LightSource, TrackingMode};
         let caps = &mut app.connection.as_mut().unwrap().capabilities;
         let why = "In the laser modes the laser exposure counts; the camera's exposure and gain stay at the preset.";
         caps.laser_settings.clear();
+        caps.laser_exposure_auto.clear();
         for light in [LightSource::CrossLines, LightSource::SingleLine] {
             caps.camera_control.push((light, CameraControl::Preset { why: why.into() }));
-            caps.laser_settings.push((light, LaserSetting::Exposure { min_us: 200, max_us: 4000 }, control.clone()));
+            for tracking in TrackingMode::ALL {
+                let dots = light == LightSource::CrossLines && tracking == TrackingMode::Color;
+                let when = if dots { CameraControl::NextStart } else { control.clone() };
+                if when == CameraControl::Live {
+                    caps.laser_exposure_auto.push((light, tracking));
+                }
+                caps.laser_settings.push((light, tracking, LaserSetting::Exposure { min_us: 200, max_us: 4000 }, when));
+            }
         }
     }
 
@@ -11232,7 +11266,7 @@ mod tests {
         assert_eq!(app.step_targets(), vec![StepTarget::Exposure, StepTarget::Gain, StepTarget::LaserPower]);
         assert_eq!(app.step_target(), Some(StepTarget::LaserPower));
         // A laser that keeps its preset: the first setting that can change.
-        app.connection.as_mut().unwrap().capabilities.laser_settings = vec![(LightSource::CrossLines, LaserSetting::Power, CameraControl::Preset { why: "fixed".into() })];
+        app.connection.as_mut().unwrap().capabilities.laser_settings = vec![(LightSource::CrossLines, app.scan_config.tracking, LaserSetting::Power, CameraControl::Preset { why: "fixed".into() })];
         assert_eq!(app.step_target(), Some(StepTarget::Exposure));
         // Neither: nothing, and + says why.
         app.connection.as_mut().unwrap().capabilities.camera_control.push((LightSource::CrossLines, CameraControl::Preset { why: "Preset here.".into() }));
@@ -11663,19 +11697,179 @@ mod tests {
         app.connection.as_mut().unwrap().capabilities.camera_control.push((scancraft_driver::LightSource::VcselRapid, scancraft_driver::CameraControl::Preset { why: why.into() }));
         add_pass(&mut app, 1, AlignState::Reference);
         app.passes[0].meta.scan_config.light = scancraft_driver::LightSource::FullFieldHd;
-        // The card shows VCSEL; the capture continues the Full-field pass.
+        // The card shows VCSEL; the capture continues the Full-field pass (its mode kept from
+        // the start, as `ScanStarted` keeps it: the continue choice is used up by then).
         app.scan_config.light = scancraft_driver::LightSource::VcselRapid;
-        app.continue_pass = Some(1);
+        app.capture_mode = Some((scancraft_driver::LightSource::FullFieldHd, app.scan_config.tracking));
         app.scan_config.depth_exposure_us = 3000;
         app.on_scanner_key(button(PLUS, true, 1_000));
         assert_eq!(app.scan_config.depth_exposure_us, 4000);
         assert_eq!(toast_text(&app), "Scanner button +: Exposure 4.00 ms · applies when the next scan starts");
         // In the preview the card's light counts.
         app.capture = Capture::Idle;
-        app.continue_pass = None;
+        app.capture_mode = None;
         app.on_scanner_key(button(PLUS, true, 3_000));
         assert_eq!(app.scan_config.depth_exposure_us, 4000);
         assert_eq!(toast_text(&app), format!("Scanner button + does nothing in this mode: {why}"));
+    }
+
+    /// The real Continue This Pass flow: once the capture runs (the continue choice used up by
+    /// `ScanStarted`), + / −, M and the Camera View still go by the pass's mode, not the card's.
+    #[test]
+    fn continued_capture_keeps_the_pass_mode_for_the_scanner_buttons_once_it_runs() {
+        use crate::scanner_buttons::StepTarget;
+        use scancraft_driver::LightSource;
+        let mut app = app();
+        simulator(&mut app, scancraft_driver::mock::MockMotion::default());
+        let config = ScanConfig { turntable_mode: scancraft_driver::TurntableMode::HandheldFreeform, tracking: scancraft_driver::TrackingMode::Feature, color_texture: false, ..ScanConfig::default() };
+        let id = capture_pass(&mut app, config, 5);
+        assert_eq!(app.passes.iter().find(|p| p.id == id).unwrap().meta.scan_config.light, LightSource::FullFieldHd);
+        // The card moves to Cross Lines (the simulator offers a laser power there).
+        app.scan_config.light = LightSource::CrossLines;
+        app.continue_scan(id);
+        pump(&mut app, Duration::from_secs(60), "Continue Pass", &|a| a.capture == Capture::Running);
+        assert!(app.continue_pass.is_none(), "used up by the start, as in the real flow");
+        assert_eq!(app.settings_light(), LightSource::FullFieldHd);
+        assert_eq!(app.step_targets(), vec![StepTarget::Exposure, StepTarget::Gain], "no laser setting in a Full-field capture");
+        assert_eq!(app.step_target(), Some(StepTarget::Exposure));
+        assert!(crate::ui_panels::laser_summary(&app).is_none());
+        app.scan_config.depth_exposure_us = 3000;
+        app.on_scanner_key(button(PLUS, true, 1_000));
+        assert_eq!(app.scan_config.depth_exposure_us, 4000);
+        assert_eq!(app.scan_config.laser_power, 5, "the card's laser was not stepped");
+        app.stop_scan();
+        pump(&mut app, Duration::from_secs(60), "the capture to stop", &|a| a.capture == Capture::Idle);
+        settle_capture(&mut app, id);
+        assert!(app.capture_mode.is_none());
+        assert_eq!(app.settings_light(), LightSource::CrossLines, "idle: the card's mode again");
+    }
+
+    /// Cross Lines + Color (the POP 4's lines + dots stream) on Wi-Fi: the laser exposure is not
+    /// sent into the running stream (it applies at the next start) and is never called automatic
+    /// (that stream has no automatic laser exposure); Cross Lines + Marker on Wi-Fi is.
+    #[test]
+    fn cross_lines_with_color_keeps_the_laser_exposure_for_the_next_start_and_is_not_automatic() {
+        use crate::scanner_buttons::StepTarget;
+        use scancraft_driver::{CameraControl, LightSource, TrackingMode};
+        let (mut app, sent) = capturing_with(CameraControl::Live);
+        pop4_lasers(&mut app, CameraControl::Live);
+        app.scan_config.light = LightSource::CrossLines;
+        app.scan_config.tracking = TrackingMode::Color;
+        assert!(!app.laser_exposure_automatic());
+        assert_eq!(app.step_value_text(StepTarget::LaserExposure), "0.95 ms", "the preset value, not \"automatic\"");
+        assert_eq!(crate::ui_panels::laser_summary(&app).as_deref(), Some("0.95 ms"));
+        assert!(!camera_control_texts(&mut app).iter().any(|t| t.contains("Adjusted by the scanner")));
+        app.on_scanner_key(button(M_KEY, true, 900));
+        assert_eq!(toast_text(&app), "Scanner button M · +/− now change: Laser exposure (0.95 ms) · the only setting in this mode");
+        app.on_scanner_key(button(PLUS, true, 1_000));
+        assert_eq!(app.scan_config.laser_exposure_us, Some(1200));
+        assert_eq!(toast_text(&app), "Scanner button +: Laser exposure 1.20 ms · applies when the next scan starts");
+        settle(&app);
+        assert!(sent.lock().unwrap().is_empty(), "sent into the lines + dots stream: {:?}", sent.lock().unwrap());
+        // Cross Lines + Marker on Wi-Fi: the plain laser stream adjusts it and takes it live.
+        app.scan_config.laser_exposure_us = None;
+        app.scan_config.tracking = TrackingMode::Marker;
+        assert!(app.laser_exposure_automatic());
+        assert_eq!(app.step_value_text(StepTarget::LaserExposure), "automatic");
+    }
+
+    /// While the automatic laser exposure runs, the Camera View shows and + / − step from the
+    /// value the stream holds now (the driver's `laser_exposure_now`), not the preset's 950 µs.
+    #[test]
+    fn plus_minus_step_the_automatic_laser_exposure_from_the_value_the_scanner_holds() {
+        use scancraft_driver::{CameraControl, LightSource, TrackingMode};
+        let (mut app, _) = capturing_with(CameraControl::Live);
+        pop4_lasers(&mut app, CameraControl::Live);
+        app.scan_config.light = LightSource::CrossLines;
+        app.scan_config.tracking = TrackingMode::Marker;
+        *app.connection.as_ref().unwrap().device.try_lock().unwrap() = Box::new(LaserNow(1300));
+        assert_eq!(app.laser_exposure_shown(), 1300);
+        app.on_scanner_key(button(PLUS, true, 1_000));
+        assert_eq!(app.scan_config.laser_exposure_us, Some(1500), "up from 1.3 ms, not from the preset's 0.95 ms");
+        // In the preview there is no running value: the preset's.
+        app.capture = Capture::Idle;
+        app.scan_config.laser_exposure_us = None;
+        assert_eq!(app.laser_exposure_shown(), 950);
+    }
+
+    /// A device whose running laser stream holds the given µs (automatic laser exposure); only
+    /// `laser_exposure_now` and the quick calls are used.
+    struct LaserNow(u32);
+
+    #[async_trait::async_trait]
+    impl scancraft_driver::ScannerDevice for LaserNow {
+        fn info(&self) -> &scancraft_driver::DeviceInfo {
+            unimplemented!()
+        }
+        fn capabilities(&self) -> &scancraft_driver::ScannerCapabilities {
+            unimplemented!()
+        }
+        async fn start_preview(&mut self) -> Result<tokio::sync::mpsc::Receiver<scancraft_core::PreviewFrame>, scancraft_driver::DriverError> {
+            unimplemented!()
+        }
+        async fn stop_preview(&mut self) -> Result<(), scancraft_driver::DriverError> {
+            Ok(())
+        }
+        async fn start_scan(&mut self, _: &ScanConfig) -> Result<tokio::sync::mpsc::Receiver<scancraft_core::SensorFrame>, scancraft_driver::DriverError> {
+            unimplemented!()
+        }
+        async fn pause_scan(&mut self) -> Result<(), scancraft_driver::DriverError> {
+            Ok(())
+        }
+        async fn resume_scan(&mut self) -> Result<(), scancraft_driver::DriverError> {
+            Ok(())
+        }
+        async fn stop_scan(&mut self) -> Result<(), scancraft_driver::DriverError> {
+            Ok(())
+        }
+        fn imu_stream(&mut self) -> Option<tokio::sync::broadcast::Receiver<scancraft_core::ImuSample>> {
+            None
+        }
+        async fn set_parameter(&mut self, _: scancraft_driver::DeviceParam) -> Result<(), scancraft_driver::DriverError> {
+            Ok(())
+        }
+        async fn disconnect(&mut self) -> Result<(), scancraft_driver::DriverError> {
+            Ok(())
+        }
+        fn laser_exposure_now(&self) -> Option<u32> {
+            Some(self.0)
+        }
+    }
+
+    /// Reset during a Wi-Fi laser capture that took the user's laser exposure live: the scanner
+    /// keeps that value (its automatic laser exposure is off to the end of the capture), so Reset
+    /// leaves it, is disabled where it would only reset the laser, and the panel never says
+    /// "automatic" again during that capture. Over USB and while idle Reset goes back as before.
+    #[test]
+    fn reset_during_a_wifi_laser_capture_keeps_the_laser_exposure_the_scanner_holds() {
+        use crate::scanner_buttons::StepTarget;
+        use scancraft_driver::{CameraControl, LightSource, TrackingMode};
+        let (mut app, _) = capturing_with(CameraControl::Live);
+        pop4_lasers(&mut app, CameraControl::Live);
+        app.scan_config.light = LightSource::CrossLines;
+        app.scan_config.tracking = TrackingMode::Marker;
+        app.on_scanner_key(button(PLUS, true, 1_000));
+        assert_eq!(app.scan_config.laser_exposure_us, Some(1200));
+        assert!(app.laser_reset_blocked().is_some());
+        let shown = camera_control_texts(&mut app);
+        assert!(shown.iter().any(|t| t == "Changed from the preset."), "{shown:?}");
+        app.reset_to_preset();
+        assert_eq!(app.scan_config.laser_exposure_us, Some(1200), "the scanner still holds it");
+        assert!(!app.laser_exposure_automatic());
+        assert_eq!(app.step_value_text(StepTarget::LaserExposure), "1.20 ms");
+        // Idle: Reset goes back to the preset (and the automatic laser exposure of the next capture).
+        app.capture = Capture::Idle;
+        assert!(app.laser_reset_blocked().is_none());
+        app.reset_to_preset();
+        assert_eq!(app.scan_config.laser_exposure_us, None);
+        // Over USB nothing went out live: Reset during the capture only changes the next start.
+        let (mut app, _) = capturing_with(CameraControl::NextStart);
+        pop4_lasers(&mut app, CameraControl::NextStart);
+        app.scan_config.light = LightSource::CrossLines;
+        app.scan_config.laser_exposure_us = Some(1200);
+        assert!(app.laser_reset_blocked().is_none());
+        app.reset_to_preset();
+        assert_eq!(app.scan_config.laser_exposure_us, None);
     }
 
     #[test]
