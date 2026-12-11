@@ -66,6 +66,10 @@ pub struct TrackingStatus {
     /// Full-field HD: the depth over the last frames is thin while the IR image is bright, room
     /// light drowns the projected pattern (set by the pipeline).
     pub room_light: bool,
+    /// Marker-placed depth moved faster than the fusion limit (`DepthTiming::max_fusion_mm_s`
+    /// in the pipeline): the pose is followed but the frame adds no points (set by the
+    /// pipeline; the state is `Slow`, or `Idle` while nothing has been fused yet).
+    pub too_fast_to_fuse: bool,
     /// The tracker is still finding its place in a model it holds or was seeded with
     /// ([`Tracker::is_locating`]): nothing is fused until it has.
     pub locating: bool,
@@ -359,7 +363,7 @@ pub struct DenseMarkerFusion {
     /// (it fuses nothing and leaves confirmed surface alone). Before, a refused frame carved
     /// nothing, so strays one or two frames left (frames with little depth, such as under bright
     /// room light) refused every later frame that saw through them, for good: on the 2026-12-11
-    /// afternoon recording 117 of 324 frames, the last 18 s of the pass
+    /// afternoon recording all 113 frames after the lamp went off, the last 18 s of the pass
     /// (docs/reports/2026-12-11-ff-few-points.md).
     pub confirmed_views: u32,
 }
@@ -1755,8 +1759,12 @@ impl Tracker {
     /// saw (the carve rule needs as many misses as observations). Strays of frames with little
     /// depth (bright room light) would otherwise stay in the model and refuse every later frame
     /// that sees through them: on the 2026-12-11 afternoon recording the last 18 s of the pass.
-    /// Surface several frames confirmed is never touched by a refused frame.
+    /// Surface several frames confirmed is never touched by a refused frame. Nothing is carved
+    /// when carving is off ([`NoiseConfig::carve`]), as for fused frames.
     fn carve_unconfirmed(&mut self, pose: &Transform, depth: Option<(&DepthMap, PinholeIntrinsics)>) {
+        if !self.config.noise.carve {
+            return;
+        }
         let Some(rules) = self.config.dense_marker.as_ref() else { return };
         let Some(view) = depth.and_then(|(d, _)| FreeSpaceView::from_depth(d, self.config.noise.carve_block_px)) else { return };
         let to_sensor = pose.inverse();
@@ -1803,6 +1811,7 @@ impl Tracker {
             laser_faint: false,
             laser_progress: None,
             room_light: false,
+            too_fast_to_fuse: false,
             locating: self.is_locating(),
         }
     }
@@ -3055,6 +3064,28 @@ mod tests {
         assert_eq!(statuses[0].state, TrackingState::Tracking);
         assert!(statuses[1].visibility_conflict < 0.05, "the stray is carved by the refused frame: {}", statuses[1].visibility_conflict);
         assert_eq!(tracker.keyframes().len(), 3, "the box frame, then the frames after the refused one are fused");
+    }
+
+    #[test]
+    fn a_refused_frame_carves_nothing_when_carving_is_off() {
+        // The carving switch holds for refused frames as for fused ones: the stray one frame
+        // left stays, and the frames that see through it stay refused.
+        let rules = DenseMarkerFusion { refine: None, ..DenseMarkerFusion::default() };
+        let mut tracker = Tracker::new();
+        tracker.use_dense_marker_fusion(&rules);
+        tracker.config.noise.carve = false;
+        let cloud = |d: &DepthMap| d.to_point_cloud_with(&BackProjection::filtered(150.0, 400.0));
+        let with_box = sloped_wall_depth(true);
+        tracker.register_with(&cloud(&with_box), Some(&with_box), fixed(Transform::default()));
+        let before = tracker.registration_model.len();
+        let gone = sloped_wall_depth(false);
+        let moved = Transform { translation: Vec3::new(6.0, 0.0, 0.0), ..Transform::default() };
+        for i in 0..3 {
+            let s = tracker.register_with(&cloud(&gone), Some(&gone), fixed(moved));
+            assert!(s.visibility_conflict > 0.12, "frame {i}: conflict {}", s.visibility_conflict);
+        }
+        assert_eq!(tracker.registration_model.len(), before, "nothing carved");
+        assert_eq!(tracker.keyframes().len(), 1);
     }
 
     #[test]

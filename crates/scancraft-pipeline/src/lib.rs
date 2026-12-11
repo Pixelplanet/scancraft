@@ -874,6 +874,9 @@ impl PassPipeline {
         if speed.is_some_and(|v| v > timing.slow_mm_s) && status.state == TrackingState::Tracking {
             status.state = TrackingState::Slow;
         }
+        // Moving this fast, the frame is followed but will not be fused (`place_pending`): say so
+        // (also before the model starts, when the state is still `Idle`).
+        status.too_fast_to_fuse = status.state != TrackingState::Lost && speed.is_some_and(|v| v > timing.max_fusion_mm_s);
         self.pending.push(depth_timing::PendingDepth {
             cloud: geometry.cloud,
             depth: geometry.depth,

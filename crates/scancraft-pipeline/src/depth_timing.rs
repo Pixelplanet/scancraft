@@ -359,13 +359,19 @@ mod tests {
             assert!(stored.is_empty(), "nothing smeared is fused at {v} mm/s: {stored:?}");
             let last = last.expect("a status");
             assert!((last.current_pose.translation.x - v * 2.12).abs() < 1e-2, "the pose is still followed");
+            assert!(last.too_fast_to_fuse, "the status says nothing is added at {v} mm/s: {last:?}");
         }
-        // With the limit back at 200 mm/s, 150 mm/s is fused (the limit is what keeps it out).
-        let (stored, _) = run(150.0, 16.0, Some(DepthTiming { max_fusion_mm_s: 200.0, ..DepthTiming::pop4_usb() }));
+        // With the limit back at 200 mm/s, 150 mm/s is fused (the limit is what keeps it out): Slow
+        // (above 80 mm/s), and the status does not say "too fast to add points".
+        let (stored, last) = run(150.0, 16.0, Some(DepthTiming { max_fusion_mm_s: 200.0, ..DepthTiming::pop4_usb() }));
+        let last = last.expect("a status");
         assert!(!stored.is_empty());
+        assert!(last.state == scancraft_slam::TrackingState::Slow && !last.too_fast_to_fuse);
         // At 40 mm/s the state is Tracking.
         let (_, slow) = run(40.0, 16.0, Some(DepthTiming::pop4_usb()));
-        assert_eq!(slow.unwrap().state, scancraft_slam::TrackingState::Tracking);
+        let slow = slow.unwrap();
+        assert_eq!(slow.state, scancraft_slam::TrackingState::Tracking);
+        assert!(!slow.too_fast_to_fuse);
     }
 
     #[test]

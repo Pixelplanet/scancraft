@@ -1592,6 +1592,7 @@ mod tests {
             laser_faint: false,
             laser_progress: None,
             room_light: false,
+            too_fast_to_fuse: false,
             locating: false,
         }
     }

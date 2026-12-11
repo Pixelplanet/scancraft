@@ -60,17 +60,27 @@ processed, 44 of them in the first 4 s after the start; average 5.8 Hz instead o
   0.307 mm; on the new recording it costs 2.4 points of coverage. Swept: 150 mm/s gave 0.320 mm
   and 69.5 %.
 - **Room-light hint** (`scancraft_pipeline::room_light::RoomLight`, `DepthSource::room_light`,
-  `TrackingStatus::room_light`): Full-field HD (on-device depth) watches the last 12 frames;
-  when the median IR 99th percentile is >= 64 and the median depth coverage < 8 %, the viewport
-  pill says "Too much room light · little depth · dim the lights or shade the part" and the
-  status bar "Tracking (too much room light)". On the recordings (frames decoded offline, same
-  rule): on for 95 % of the lamp-lit frames, from 0.8 s; off 0.3 s after the lamp went off
-  (2 % of the dark frames, all in that 0.3 s); never on the morning pass. The hint names the
+  `TrackingStatus::room_light`): Full-field HD (on-device depth) watches the last second of
+  device time (at least 4 frames); when the median IR 99th percentile is >= 64 and the median
+  depth coverage < 8 %, the viewport pill says "Too much room light · little depth · dim the
+  lights or shade the part" and the status bar "Tracking (too much room light)". The speed
+  messages win over it (see the integration review fixes below). On the recordings (frames
+  decoded offline, same rule, with every packet or only the new IR pairs): on for 95 % of the
+  lamp-lit frames; off 0.3 s after the lamp went off (2 % of the dark frames, all in that
+  0.3 s); never on the morning pass. The first version counted 12 frames, which is 1 s when
+  repeat packets reach the depth source (Feature) and 2 s when they do not (Marker); a 2 s
+  window kept the hint 0.8 s after the lamp went off. The hint names the
   light, not the exposure: exposure had no measurable effect on Full-field depth
   (2026-11-02), and no recording at another exposure exists.
 - Unchanged: `min_observations` 3 (2 gives 79.5 % coverage on the new recording but the morning
   median rises to 0.369 mm and the points more than 3 mm off where the laser covers from 0.6 to
   1.1 %), the merge along the normal, the Slow limit, the depth timing.
+
+- **Integration review fixes** (branch `agent/integ-1211`): a refused frame carves only when
+  carving is on (`NoiseConfig::carve`), like a fused one; above the fusion limit the status says
+  so (`TrackingStatus::too_fast_to_fuse`: pill "Slow down · too fast to add points", status bar
+  "Tracking (too fast to add points)"), and both speed messages take precedence over the
+  room-light hint, which shows once the speed is fine.
 
 ## 4. Numbers
 

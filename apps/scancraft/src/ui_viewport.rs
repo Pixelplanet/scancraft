@@ -1450,6 +1450,10 @@ pub(crate) const FAINT_LINES: &str = "Laser lines too faint to calibrate · use 
 /// effect on Full-field depth), less light does.
 pub(crate) const ROOM_LIGHT: &str = "Too much room light · little depth · dim the lights or shade the part";
 
+/// Marker-placed depth faster than the fusion limit (`TrackingStatus::too_fast_to_fuse`): the
+/// pose is followed, the frames add no points.
+pub(crate) const TOO_FAST_TO_FUSE: &str = "Slow down · too fast to add points";
+
 const CALIBRATING: &str = "Calibrating the laser lines";
 
 const TOO_FAINT: &str = "Laser lines too faint to calibrate";
@@ -1528,8 +1532,11 @@ pub(crate) fn tracking_pill_locating(status: Option<&scancraft_slam::TrackingSta
         TrackingState::Idle | TrackingState::Tracking | TrackingState::Slow if pose_led(config) && status.laser_calibrating => Some((Tone::Warning, "Calibrating the laser lines")),
         TrackingState::Lost if pose_led(config) && markers => Some((Tone::Error, "Tracking lost · aim back at the markers")),
         TrackingState::Lost => Some((Tone::Error, "Tracking lost · aim back at the scanned area")),
-        TrackingState::Idle | TrackingState::Tracking | TrackingState::Slow if status.room_light => Some((Tone::Warning, ROOM_LIGHT)),
+        // Speed first: slowing down is what the user can do at once, and above the fusion limit
+        // nothing is added at all. The room-light hint shows once the speed is fine.
+        TrackingState::Idle | TrackingState::Slow if status.too_fast_to_fuse => Some((Tone::Warning, TOO_FAST_TO_FUSE)),
         TrackingState::Slow => Some((Tone::Warning, "Slow down · moving too fast")),
+        TrackingState::Idle | TrackingState::Tracking if status.room_light => Some((Tone::Warning, ROOM_LIGHT)),
         TrackingState::Idle if pose_led(config) && status.pose_without_points => {
             Some((Tone::Warning, "No laser line points yet · aim the lines at the object"))
         }
@@ -1563,6 +1570,7 @@ mod tests {
             laser_faint: false,
             laser_progress: None,
             room_light: false,
+            too_fast_to_fuse: false,
             locating: true,
         };
         let cross_marker = ScanConfig { light: LightSource::CrossLines, tracking: TrackingMode::Marker, ..ScanConfig::default() };
@@ -1596,6 +1604,7 @@ mod tests {
             laser_faint: false,
             laser_progress: None,
             room_light: false,
+            too_fast_to_fuse: false,
             locating: false,
         };
         let pill = |state, config: &ScanConfig| tracking_pill(Some(&st(state)), config);
@@ -1636,6 +1645,7 @@ mod tests {
             laser_faint: false,
             laser_progress: None,
             room_light: false,
+            too_fast_to_fuse: false,
             locating: false,
         };
         for tracking in [TrackingMode::Marker, TrackingMode::GlobalMarker, TrackingMode::Color] {
@@ -1665,6 +1675,7 @@ mod tests {
             laser_faint: false,
             laser_progress: None,
             room_light: false,
+            too_fast_to_fuse: false,
             locating: false,
         };
         let marker = ScanConfig { light: LightSource::CrossLines, tracking: TrackingMode::Marker, ..ScanConfig::default() };
@@ -1698,7 +1709,7 @@ mod tests {
     fn full_field_under_room_light_asks_to_dim_the_lights() {
         use scancraft_driver::{LightSource, ScanConfig, TrackingMode};
         use scancraft_slam::{TrackingState, TrackingStatus};
-        let status = |state, room_light| TrackingStatus {
+        let status = |state, room_light, too_fast_to_fuse| TrackingStatus {
             state,
             current_pose: Default::default(),
             inliers: 0,
@@ -1712,18 +1723,24 @@ mod tests {
             laser_faint: false,
             laser_progress: None,
             room_light,
+            too_fast_to_fuse,
             locating: false,
         };
         for tracking in [TrackingMode::Marker, TrackingMode::Feature] {
             let full = ScanConfig { light: LightSource::FullFieldHd, tracking, ..ScanConfig::default() };
-            // Over "Slow down" too: the frames that do come give little depth either way.
-            for state in [TrackingState::Tracking, TrackingState::Slow] {
-                assert_eq!(tracking_pill(Some(&status(state, true)), &full), Some((Tone::Warning, ROOM_LIGHT)), "{tracking:?} {state:?}");
+            assert_eq!(tracking_pill(Some(&status(TrackingState::Tracking, true, false)), &full), Some((Tone::Warning, ROOM_LIGHT)), "{tracking:?}");
+            assert_eq!(tracking_pill(Some(&status(TrackingState::Idle, true, false)), &full), Some((Tone::Warning, ROOM_LIGHT)), "{tracking:?}");
+            assert_eq!(tracking_pill(Some(&status(TrackingState::Tracking, false, false)), &full), None);
+            // The speed wins over the room light: slowing down helps at once, and above the
+            // fusion limit the frames add nothing.
+            for room_light in [false, true] {
+                assert_eq!(tracking_pill(Some(&status(TrackingState::Slow, room_light, false)), &full), Some((Tone::Warning, "Slow down · moving too fast")), "{tracking:?}");
+                assert_eq!(tracking_pill(Some(&status(TrackingState::Slow, room_light, true)), &full), Some((Tone::Warning, TOO_FAST_TO_FUSE)), "{tracking:?}");
             }
-            assert_eq!(tracking_pill(Some(&status(TrackingState::Tracking, false)), &full), None);
-            assert_eq!(tracking_pill(Some(&status(TrackingState::Slow, false)), &full), Some((Tone::Warning, "Slow down · moving too fast")));
+            // Before anything is fused (Idle) too.
+            assert_eq!(tracking_pill(Some(&status(TrackingState::Idle, true, true)), &full), Some((Tone::Warning, TOO_FAST_TO_FUSE)), "{tracking:?}");
             // Lost still says where to aim.
-            assert_eq!(tracking_pill(Some(&status(TrackingState::Lost, true)), &full), Some((Tone::Error, "Tracking lost · aim back at the scanned area")));
+            assert_eq!(tracking_pill(Some(&status(TrackingState::Lost, true, true)), &full), Some((Tone::Error, "Tracking lost · aim back at the scanned area")));
         }
     }
 

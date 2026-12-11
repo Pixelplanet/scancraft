@@ -530,9 +530,10 @@ pub fn status_bar(app: &mut ScanCraftApp, root: &mut egui::Ui) {
                 (t.error, crate::ui_viewport::with_calibration_progress("Laser lines too faint to calibrate", Some(s)))
             }
             scancraft_slam::TrackingState::Tracking | scancraft_slam::TrackingState::Slow if s.laser_calibrating => (t.warning, crate::ui_viewport::with_calibration_progress("Calibrating the laser lines", Some(s))),
-            scancraft_slam::TrackingState::Tracking | scancraft_slam::TrackingState::Slow if s.room_light => (t.warning, "Tracking (too much room light)".to_string()),
-            scancraft_slam::TrackingState::Tracking => (t.agent_ok, "Tracking".to_string()),
+            scancraft_slam::TrackingState::Idle | scancraft_slam::TrackingState::Slow if s.too_fast_to_fuse => (t.warning, "Tracking (too fast to add points)".to_string()),
             scancraft_slam::TrackingState::Slow => (t.warning, "Tracking (slow down)".to_string()),
+            scancraft_slam::TrackingState::Tracking if s.room_light => (t.warning, "Tracking (too much room light)".to_string()),
+            scancraft_slam::TrackingState::Tracking => (t.agent_ok, "Tracking".to_string()),
             scancraft_slam::TrackingState::Lost => (t.error, "Tracking lost".to_string()),
             // Laser modes wait for their first pose (markers, the dot pattern) and say for what.
             scancraft_slam::TrackingState::Idle => match crate::ui_viewport::waiting_for(&app.scan_config, s.pose_without_points, s.laser_calibrating) {
