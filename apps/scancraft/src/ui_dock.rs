@@ -114,16 +114,23 @@ fn scan(app: &mut ScanCraftApp, ui: &mut egui::Ui, room: Rect) {
             if let Some(plan) = app.global_marker_plan() {
                 info = format!("{info} · {plan}");
             }
-            line(ui, info, t.text_dim, false);
+            let compact = !wide && next_pass;
             match &blocked {
-                Some(why) => reason(ui, why, t.warning),
-                None => line(ui, "Next: Start (Space) captures a new pass with this setup.", t.text_dim, false),
+                // The reason comes first and is never cut; in the compact dock it takes the info line's place.
+                Some(why) if compact => reason(ui, why, t.warning),
+                _ => line(ui, info.clone(), t.text_dim, false),
             }
-            if let Some(why) = app.live_mask_line() {
+            if !compact {
+                match &blocked {
+                    Some(why) => reason(ui, why, t.warning),
+                    None => line(ui, "Next: Start (Space) captures a new pass with this setup.", t.text_dim, false),
+                }
+            }
+            if let Some(why) = app.live_mask_line().filter(|_| !compact) {
                 reason(ui, &format!("Live AI mask will be off for this pass: {why}"), t.warning);
             }
-            if !wide && next_pass {
-                next_pass_control(app, ui, false);
+            if compact {
+                next_pass_inline(app, ui);
             }
         });
         if next_pass && wide {
@@ -160,6 +167,31 @@ fn scan_live(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
         line(ui, format!("Tracking {:?} · {:.2} mm RMS", s.state, s.rmse_mm), t.text_dim, false);
     }
     line(ui, "Setup locked while capturing · Stop (Space) ends the pass.", t.text_dim, false);
+}
+
+/// The compact form of the Next pass control: label and choice on one row, the consequence in the tooltip.
+fn next_pass_inline(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
+    let t = Tokens::get();
+    let map_frame = app.scan_config.tracking == TrackingMode::GlobalMarker && app.marker_maps.chosen_map().is_some();
+    if map_frame {
+        line(ui, "Next pass: the marker map is the frame, no answer needed.", t.text_dim, false);
+        return;
+    }
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Next pass").font(fonts::semibold(t.font_small)).color(t.text));
+        ui.add_enabled_ui(app.capture == Capture::Idle, |ui| {
+            let mut start = if app.next_start == PassStart::SamePosition { 1 } else { 0 };
+            let changed = kit::scope(ui, |ui| kit::segmented(ui, &mut start, &["Object moved", "Same position"], &[], &[]));
+            if changed {
+                app.next_start = if start == 1 { PassStart::SamePosition } else { PassStart::Moved };
+            }
+        })
+        .response
+        .on_hover_text(match app.next_start {
+            PassStart::Moved => "The object was flipped or moved: the new pass is aligned afterwards on the Align tab.",
+            PassStart::SamePosition => "Only if the object was not touched: the pass first finds its place on the scanned passes. Moved it? Choose Object moved.",
+        });
+    });
 }
 
 /// "Next pass: where is the object?" with its consequence in a few words.

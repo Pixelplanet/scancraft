@@ -1,6 +1,9 @@
 # Main-window layout: the right sidebar moves into the top bar
 
-Status: **proposal, no product code** (2026-12-11). Written from the code at `6af626f` and from
+Status: **proposal, 2026-12-11; implemented in a reduced form the same day (§9–§11).** The
+design in §0–§8 is the original proposal; §9 lists which points of the UX review were taken,
+§10 the points not taken with reasons, §11 what the implementation does and what is left.
+The "before" screenshots `01`–`16` show the old window; the "after" screenshots are `a-*.png`. Written from the code at `6af626f` and from
 screenshots of that build (`scancraft --mock --mock-modes pop4 --auto …` under Xvfb, software
 rendering; the 16 PNGs in this folder, produced with the steps listed in §8).
 The Scan Setup dialog (`docs/reports/scan-setup-redesign/`) stays exactly as it is.
@@ -509,3 +512,56 @@ unset, `target/release/scancraft --mock --mock-modes pop4 [--open <demo project>
 
 The simulator names itself "Virtual Pro 3D"; no serial number or personal data is on screen
 (the Connect card shows the simulator's placeholder serial).
+
+## 9. UX review: points taken
+
+A UX reviewer read §0–§8 (20 findings: 5 high, 9 medium, 5 low). What changed in the proposal and
+in the implementation:
+
+| Point | What was done |
+| --- | --- |
+| **H1** the settings fold undoes an owner decision | **Taken, the ladder is gone.** The Camera View's settings are never folded. The image is the elastic part (`inset_size_limits`: window height minus a list floor of 150 pt, image width 220–400, continuous, no thresholds). §3.3 step 2 (gear popover) is withdrawn. |
+| **H2** the cause of the shrinking preview is not established | **Taken.** Step 1 no longer claims to fix it. A test (`the_camera_view_does_not_depend_on_the_pass_count`) renders the whole `central` layout at 1440×900, 1280×720 and 1100×680 with 0, 2 and 20 passes and compares the Camera View rectangle; the list is checked to stay above it. Open question 1 stays open. One real cause was found and removed: the pass list was placed from the Camera View's rectangle of the *previous* frame (one-frame lag); the camera is now placed first. |
+| **H3** the camera exception for a running preview | **Taken, variant (b).** The Camera View is wanted on Connect and Scan and on any stage while a *capture* runs (`camera_view_wanted`); a preview alone does not keep it on Clean / Align / Mesh / Export. The ribbon's *Camera View* button keeps its meaning on Scan. No per-stage hidden flag. |
+| **H4** no primary action | **Taken, partly.** `RibbonButton::primary` (accent outline, only while enabled); `primary_id` names one next step per stage (Find Scanners / Connect, Start, Align All then Merge, Plane Cut, Reconstruct, the chosen export format). The dock's second line says what comes next ("Next: …", the old note texts). Not taken: opening the Export card by default; merging the four export buttons (§10). |
+| **H5** the dock is a new widget, `ribbon_card` drops groups silently | **Taken.** `ribbon_card_with_dock` reserves the dock's least width first (`DOCK_MIN_WIDTH` = 420 pt); groups that do not fit go to a *More* menu (disabled entries keep their reason) instead of being dropped; the dock draws in a child `Ui`. Kit test `the_dock_keeps_its_least_width_and_the_buttons_give_way_to_a_more_menu`. The mock-ups are real egui output (`a-*.png`), not ASCII. |
+| **M1** the scan summary loses state | **Taken.** The dock's first line is the setup summary, the second always shows the depth window, *Recording raw: on / off*, the laser setting and the Global Marker plan; everything is also in the tooltip. |
+| **M2** the reason Start is blocked must not be cut | **Taken.** Reasons and warnings wrap and are never ellipsised (`reason()`), the setup line is the one that is cut. |
+| **M3** Next pass loses its explanation | **Taken.** A few words stay next to the control ("→ aligned afterwards on the Align tab" / "→ finds its place on the scanned passes"), the full sentence is the tooltip. |
+| **M4** Pass finished card covers the model | **Taken.** It is not centred over the navigation bar: it uses the right-hand card slot (Scan has no tool there), with × to close; it comes back after the next Stop. |
+| **M5** the navigation bar must not jump | **Taken.** The navigation bar and the stream-start pill are centred between the left column and the window edge and ignore the tool card. Only the split views (Point Pairs, AI Segment) reserve the card, and only while their tool is open. The orbit-centre shift is not done (§11). |
+| **M6** the inspector is a sidebar again | **Taken.** It opens on request (*Details…* in the pass and Merged-model context menus, double-click on the Merged model, a selected keyframe) and by itself only on the Align stage for a pass with a problem (placed by a guess, weakly held), once per selection; never over a tool card. |
+| **M7** a dropdown for scanners | **Taken, as a card.** On Connect with no scanner the found-scanner list is the card at the right (the stage's whole job); connected, the dock shows the facts and *Scanner details…* opens the card (facts, capabilities, Wi-Fi, Disconnect). |
+| **M8** Start/Pause/Stop shift | **Taken, simpler than proposed.** The three buttons stay (disabled when they do not apply); nothing appears or disappears. |
+| **M9** moves that hide functions | **Taken.** *Add Passes*, *Clear All*, *Delete Mesh* and *Pass Colours* stay where they were. Align's settings are a labelled *Settings · object only / whole scene* button with a dot when they differ from the defaults. |
+| **L1** keyboard | Esc closes, in order: display menu, tool, inspector (popups close themselves). Space is unchanged. A test for Space after a dock click and a Tab-order check were **not** done. |
+| **L3** teaching text | **Taken** through the dock's "Next: …" line per stage. |
+| **L5** names | Q6 agreed: *Markers* and *Deviation* are removed. The dock has no caption. |
+| Tests / `--auto` | Old step names keep working (`strip:`, `setupstart`, `tool:` … call app methods). Tests for the new structure are listed in §11. |
+
+## 10. UX review: points not taken, with reasons
+
+| Point | Why not |
+| --- | --- |
+| **H4** open the Export card when the Export stage opens; **§3.4** merge the four export buttons into *Export…* | An open card hides the view the moment the stage opens, and the review itself notes that one button hides STL and OBJ. The four format buttons stay; the chosen format is the stage's primary button and the dock names the file. |
+| **M9** *File ▾* menu with *Clear Project…*, moving *Clear All* / *Delete Mesh* into menus | Needs a new menu and a confirmation flow; that is a separate change with its own tests. Both buttons stay in the ribbon, as the review's fallback says. |
+| **§3.4** merge Connect / Disconnect and the workspace card with the connection pill | Both pairs are cheap duplicates, but merging them touches the Connect tests and the pill's click behaviour; not needed for the sidebar's removal. Left for a later clean-up (the dock now shows the connection facts as well). |
+| **M5** shift the orbit centre to the free area | A camera change (`app_view.rs`, fit / home view, tests of both). Left as a follow-up; the scene is drawn full window as before. |
+| **L2** put the tool card right under the ribbon (triad moves) | The triad's corner is part of the view navigation (click targets, tests); the card keeps its place under the triad. |
+| **L4** Copy button for the serial and firmware | Small, but a clipboard call from the card; not needed now. |
+| **H2** "ask the owner before step 1" | The question stays open in §7; the left-column change is independent of the answer (it removes the competition either way) and has a test. |
+| **H5** mock-ups at 1100 for Align and Clean before building | The dock was built directly and checked on real screenshots (`a-*.png`). |
+
+## 11. Implementation (this branch)
+
+**What changed in the app**
+- `ui_dock.rs` (new): the context dock per stage (Connect, Scan idle / capturing, Align, Clean, Mesh, Export), with the Align *Settings* popover, the Mesh *Offsets* popover, Next pass control and the Clean *Accept / Keep Whole Pass* banner.
+- `kit/ribbon.rs`: `primary`, `ribbon_card_with_dock`, *More* menu.
+- `ui_panels.rs`: `properties()` returns nothing unless a tool, an Align / orient proposal, the Scan stage's *Pass finished* / *AI Mask* card or the Connect scanner card has something to show; `inspector()` (Selected pass / Merged model / Frame); the stage bodies for Scan (Camera summary, Density, Start Capture footer), Align (rows, Align All button, Object / Merge sections), Clean and Mesh moved or deleted (Camera summary and Density were duplicates; Start Capture is the ribbon's Start; the rest is in the dock).
+- `ui_viewport.rs`: Camera View placed first and sized from the window only, list in the remainder, one column width, `camera_view_wanted`, navigation bar / progress pill independent of the tool card.
+- `ui_shell.rs`: *AI Mask* button in *Aim*, placeholders removed, `primary_id`.
+- Browser: passes are collapsed by default (the *Frames (n)* row is one click away), *Details…* entries.
+
+**Tests**: see `result.md` of the run for counts. New: Camera View independent of the pass count (3 window sizes × 0 / 2 / 20 passes), Camera View per stage, right card only when needed, dock texts (Start's reason, Align next step, Clean, Mesh, Export), one next step per stage and no placeholders, dock least width and *More* menu (kit). One test was removed because its subject was deleted: `camera_section_collapses_when_inset_shown_and_expands_when_hidden` tested the Scan card's *Camera* summary section (a duplicate of the Camera View, removed on purpose).
+
+**Not done**: §10, the orbit-centre shift, a Tab-order / Space-after-dock-click test, a Windows window and real scanner check, Laser-mode check of the Camera View (settings rows), a one-line dock mode below 1000 pt (the dock has its least width of 420 pt and the buttons go to *More* instead), `docs/architecture/ui-wording.md` was updated for the Camera View, summary, pass strip and the new dock / tool card / inspector words.

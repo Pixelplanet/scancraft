@@ -254,7 +254,7 @@ pub fn ribbon_card_with_dock<'a>(
         if resp.hovered() {
             painter.rect_filled(r, t.radius_sm, t.hover);
         }
-        centred_text(&painter, pos2(r.center().x, r.top() + 22.0), "\u{22EF}", FontId::proportional(t.font_heading), t.text);
+        centred_text(&painter, pos2(r.center().x, r.top() + 22.0), "\u{2026}", FontId::proportional(t.font_heading), t.text);
         centred_text(&painter, pos2(r.center().x, r.top() + 42.0), "More", FontId::proportional(t.font_body), t.text);
         px += OVERFLOW_WIDTH;
         let resp = resp.on_hover_text("More commands");

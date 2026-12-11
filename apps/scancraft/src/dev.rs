@@ -46,6 +46,8 @@
 //!   saves), `markermap:use:<n|none>` (the map to track against: n-th in the list, from 1),
 //!   `markermap:import:<mkf file>` (Import Revo Markers), `markermap:delete` (asks to delete the
 //!   chosen map), `markermap:reload` (reads the library folder again);
+//!   Layout cards: `inspector[:off]` (the selected pass's inspector), `aimask[:off]` (the Scan
+//!   stage's AI Mask card), `scannerdetails[:off]` (the Connect stage's scanner card);
 //!   Scan Setup (`ui_setup.rs`): `scansetup` (opens the dialog), `closesetup`, `setupscroll:<px>`,
 //!   `setuptile:<tracking|light|object>:<name>` (as a click on the tile: the choice is reconciled
 //!   and the notice shown; a greyed tile is refused), `setupfix:<row>:<name>` (the same through the
@@ -674,6 +676,11 @@ impl Script {
                 }
             }
             "history" => app.show_history = !app.show_history,
+            // The inspector card for the selected pass / Merged model / frame (`inspector:off`
+            // closes it); the Scan stage's AI Mask card; the Connect stage's scanner details.
+            "inspector" => app.inspector_open = arg != "off",
+            "aimask" => app.ai_mask_open = arg != "off",
+            "scannerdetails" => app.scanner_card_open = arg != "off",
             "undo" => app.undo(),
             "removeplane" => {
                 app.stage = Stage::Clean;
