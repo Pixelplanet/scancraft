@@ -3,7 +3,7 @@ use crate::control::Control;
 use crate::imu::{parse_imu_packet, IMU_PACKET_SIZE};
 use crate::media::DecodedFrame;
 use crate::streams::{self, ModeStream};
-use crate::transport::{latest_slot_counted, HttpMedia, MediaTransport};
+use crate::transport::{latest_slot_counted, FrameSender, HttpMedia, MediaTransport};
 use async_trait::async_trait;
 use glam::{Mat3, Quat, Vec3};
 use scancraft_core::{ImuSample, PinholeIntrinsics, PreviewFrame, SensorFrame};
@@ -11,7 +11,7 @@ use scancraft_driver::{
     Availability, DeviceInfo, DeviceParam, DeviceTransport, DriverError, LightSource, ObjectType, Progress, ProgressSink, ScanConfig,
     ScannerCapabilities, ScannerDevice, ScannerKey, StartStage, TrackingMode,
 };
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
@@ -31,10 +31,6 @@ pub struct RevopointDevice {
     /// RGB stream running next to the depth stream (colour scans, Color tracking).
     color_task: Option<JoinHandle<()>>,
     paused: Arc<AtomicBool>,
-    /// Counts the resumes after a pause. The transports drop every packet while paused, so the
-    /// button field of the first frame after a resume holds whatever was pressed meanwhile: the
-    /// decode thread starts the button watch's baseline again when this changes.
-    resumes: Arc<AtomicU32>,
     /// Scan configuration of the last scan; preview reuses its object preset.
     last_config: ScanConfig,
     /// Held while streaming so no other process reconfigures the scanner under us.
@@ -418,7 +414,6 @@ impl RevopointDevice {
             stream_task: None,
             color_task: None,
             paused: Arc::new(AtomicBool::new(false)),
-            resumes: Arc::new(AtomicU32::new(0)),
             last_config: ScanConfig::default(),
             lock: None,
             calibration_files,
@@ -507,10 +502,9 @@ impl RevopointDevice {
         let mode = Arc::new(tokio::sync::Mutex::new(mode));
         let decode_mode = mode.clone();
         let stream_name = format!("fmt {}/type {} {:?} {}x{}", spec.output_fmt, spec.display_type, spec.layout, spec.width, spec.height);
-        let mut keys = crate::keys::KeyWatch::new(stream_name);
-        let key_tx = self.key_tx.clone();
-        let resumes = self.resumes.clone();
-        let mut resumes_seen = resumes.load(Ordering::SeqCst);
+        // The transport reads the button field of every frame as it arrives (before any
+        // newest-frame hand-off and while paused: a short press lasts only a few frames).
+        let keys = Arc::new(crate::keys::KeyTap::new(stream_name, self.key_tx.clone()));
         // Signalled when the first frame arrives (Revo's SDK configures only after that).
         let first_packet = Arc::new(tokio::sync::Notify::new());
         self.paused.store(false, Ordering::SeqCst);
@@ -521,21 +515,11 @@ impl RevopointDevice {
         // consumer always gets the latest frame (an older one would also have lost its colour
         // partner by then).
         self.frame_drops.reset();
-        let (frame_tx, frame_rx) = latest_slot_counted::<DecodedFrame>(Some(Arc::clone(&self.frame_drops)));
+        let (frame_slot, frame_rx) = latest_slot_counted::<DecodedFrame>(Some(Arc::clone(&self.frame_drops)));
+        let frame_tx = FrameSender::new(frame_slot, Some(keys), Some(Arc::clone(&self.frame_drops)));
         std::thread::spawn(move || {
             let mut index = 0u64;
             while let Some(decoded) = frame_rx.take() {
-                // The button field, before the frame goes to the mode (information only). After
-                // a resume the field may hold a press made during the pause (no frame came
-                // through then): it is a new starting value, not a press.
-                let r = resumes.load(Ordering::SeqCst);
-                if r != resumes_seen {
-                    resumes_seen = r;
-                    keys.restart_baseline("resumed after a pause");
-                }
-                for key in keys.observe(decoded.key, decoded.device_counter) {
-                    let _ = key_tx.send(key);
-                }
                 let Some(frame) = decode_mode.blocking_lock().to_sensor_frame(decoded, index + 1) else { continue };
                 index += 1;
                 if !on_frame(frame) {
@@ -916,11 +900,6 @@ impl ScannerDevice for RevopointDevice {
     }
 
     async fn resume_scan(&mut self) -> Result<(), DriverError> {
-        // First the count, then the flag: every frame let through after the resume finds the
-        // new count (the button watch restarts its baseline on it).
-        if self.paused.load(Ordering::SeqCst) {
-            self.resumes.fetch_add(1, Ordering::SeqCst);
-        }
         self.paused.store(false, Ordering::SeqCst);
         Ok(())
     }

@@ -889,6 +889,9 @@ impl Session {
                         self.last_touch = Instant::now();
                     }
                     self.first_packet.notify_one();
+                    // The button field of every frame, paused or not (the in-band header heads
+                    // the first plane of every USB layout).
+                    self.sink.observe_key(crate::media::parse_header(&frame).as_ref());
                     if self.paused.load(Ordering::Relaxed) {
                         continue;
                     }

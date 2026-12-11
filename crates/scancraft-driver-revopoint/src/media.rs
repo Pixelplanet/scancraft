@@ -194,6 +194,9 @@ impl FrameDecoder {
         if self.layout == FrameLayout::IrSlotPairs && packet.starts_with(&[0xff, 0xd8]) {
             return decode_jpeg_slot_pairs(packet, self.width, self.height);
         }
+        // A block stored without compression is a raw USB frame (the recorder wraps each UVC
+        // buffer that way, `usb::windows::stored_packet`); a live Wi-Fi packet is compressed.
+        let raw_usb = packet.first().is_some_and(|flags| flags & 1 == 0);
         let n = self.qlz.decompress(packet, &mut self.scratch).map_err(str::to_string)?;
         if n != self.scratch.len() {
             return Err(format!(
@@ -204,8 +207,20 @@ impl FrameDecoder {
                 self.height
             ));
         }
-        decode_planes(self.layout, self.width, self.height, &self.scratch)
+        decode_planes_as(self.layout, self.width, self.height, &self.scratch, raw_usb)
     }
+}
+
+/// Where a JPEG-coded packet's end marker (`FF D9`) starts. The in-band header after it is binary
+/// (frame counter, device time, the latched press time of the button field, IMU floats) and may
+/// hold `FF D9` itself, so the end marker followed by the header magic `abcd` is looked for first;
+/// a packet without that header falls back to the last `FF D9`. Inside JPEG entropy data `FF D9`
+/// cannot occur (a data byte `FF` is written as `FF 00`), so the first match is the real end.
+pub(crate) fn jpeg_end(packet: &[u8]) -> Option<usize> {
+    packet
+        .windows(6)
+        .rposition(|w| w == [0xff, 0xd9, b'a', b'b', b'c', b'd'])
+        .or_else(|| packet.windows(2).rposition(|w| w == [0xff, 0xd9]))
 }
 
 /// Luma plane of a JPEG-coded packet (the in-band header after the end marker is ignored):
@@ -218,7 +233,7 @@ pub fn decode_jpeg_luma(packet: &[u8]) -> Result<(usize, usize, Vec<u8>), String
     if packet.len() < 4 || packet[..2] != [0xff, 0xd8] {
         return Err("packet is not a JPEG".into());
     }
-    let eoi = packet.windows(2).rposition(|w| w == [0xff, 0xd9]).ok_or("JPEG without EOI")?;
+    let eoi = jpeg_end(packet).ok_or("JPEG without EOI")?;
     let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::Luma);
     let mut decoder = zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(&packet[..eoi + 2]), options);
     let luma = decoder.decode().map_err(|e| format!("JPEG: {e:?}"))?;
@@ -235,7 +250,7 @@ pub fn decode_jpeg_pair(packet: &[u8], width: usize, height: usize) -> Result<De
     if packet.len() < 4 || packet[..2] != [0xff, 0xd8] {
         return Err("packet is not a JPEG".into());
     }
-    let eoi = packet.windows(2).rposition(|w| w == [0xff, 0xd9]).ok_or("JPEG without EOI")?;
+    let eoi = jpeg_end(packet).ok_or("JPEG without EOI")?;
     let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::Luma);
     let mut decoder = zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(&packet[..eoi + 2]), options);
     let luma = decoder.decode().map_err(|e| format!("JPEG: {e:?}"))?;
@@ -275,13 +290,17 @@ pub fn decode_jpeg_pair(packet: &[u8], width: usize, height: usize) -> Result<De
 /// per camera there picked an empty left image (a tie of two black slots), so stereo found
 /// geometry in 1 of 40 frames. Such a frame is recognised by its two empty first slots and gives
 /// the last two as the pair, marked [`DecodedFrame::slots_rectified`], with no ambient planes.
-fn slot_pairs(slots: &[u8], width: usize, height: usize, header: Option<FrameHeader>) -> DecodedFrame {
+///
+/// That rule applies only to raw USB frames (`usb_layout`): over Wi-Fi every frame has the
+/// two-exposures layout, and a frame whose left camera saw only black would otherwise be taken
+/// for the USB one, giving two images of the right camera as an already rectified pair.
+fn slot_pairs(slots: &[u8], width: usize, height: usize, header: Option<FrameHeader>, usb_layout: bool) -> DecodedFrame {
     let px = width * height;
     let gray = |i: usize| RgbImage { width: width as u32, height: height as u32, channels: 1, data: slots[i * px..(i + 1) * px].to_vec() };
     // Every 16th pixel is plenty to tell a lit exposure from an ambient one.
     let level = |i: usize| slots[i * px..(i + 1) * px].iter().step_by(16).map(|&v| v as u32).sum::<u32>();
     let samples = px.div_ceil(16) as u32;
-    if is_empty_slot(level(0), samples) && is_empty_slot(level(1), samples) && !(is_empty_slot(level(2), samples) && is_empty_slot(level(3), samples)) {
+    if usb_layout && is_empty_slot(level(0), samples) && is_empty_slot(level(1), samples) && !(is_empty_slot(level(2), samples) && is_empty_slot(level(3), samples)) {
         return DecodedFrame {
             device_counter: header.map_or(0, |h| h.counter),
             depth: None,
@@ -321,9 +340,9 @@ pub fn decode_jpeg_slot_pairs(packet: &[u8], width: usize, height: usize) -> Res
     if (w, h) != (width, 4 * height) || luma.len() != 4 * width * height {
         return Err(format!("JPEG slot pairs are {w}x{h}, expected {width}x{}", 4 * height));
     }
-    let eoi = packet.windows(2).rposition(|w| w == [0xff, 0xd9]).ok_or("JPEG without EOI")?;
+    let eoi = jpeg_end(packet).ok_or("JPEG without EOI")?;
     let header = packet.get(eoi + 2..).filter(|t| t.len() >= 80).and_then(parse_header);
-    Ok(slot_pairs(&luma, width, height, header))
+    Ok(slot_pairs(&luma, width, height, header, false))
 }
 
 /// Decodes a `DotsAndLines` packet: luma of a `width` x `4*height` JPEG.
@@ -332,7 +351,7 @@ pub fn decode_dots_and_lines(packet: &[u8], width: usize, height: usize) -> Resu
     if (w, h) != (width, 4 * height) || luma.len() != 4 * width * height {
         return Err(format!("dots + lines JPEG is {w}x{h}, expected {width}x{}", 4 * height));
     }
-    let eoi = packet.windows(2).rposition(|w| w == [0xff, 0xd9]).ok_or("JPEG without EOI")?;
+    let eoi = jpeg_end(packet).ok_or("JPEG without EOI")?;
     let header = packet.get(eoi + 2..).filter(|t| t.len() >= 80).and_then(parse_header);
     Ok(dots_and_lines_frame(&luma, width, height, header))
 }
@@ -367,8 +386,14 @@ fn dots_and_lines_frame(luma: &[u8], width: usize, height: usize, header: Option
     }
 }
 
-/// Splits an already-decompressed frame into planes.
+/// Splits a raw (USB) frame into planes: what the USB reader delivers.
 pub fn decode_planes(layout: FrameLayout, width: usize, height: usize, frame: &[u8]) -> Result<DecodedFrame, String> {
+    decode_planes_as(layout, width, height, frame, true)
+}
+
+/// Splits an already-decompressed frame into planes; `raw_usb`: the frame came uncompressed from
+/// the USB camera (or its recording), which only matters for the USB VCSEL layout ([`slot_pairs`]).
+fn decode_planes_as(layout: FrameLayout, width: usize, height: usize, frame: &[u8], raw_usb: bool) -> Result<DecodedFrame, String> {
     let px = width * height;
     if frame.len() != px * layout.bytes_per_pixel() || frame.len() < FRAME_HEADER_LEN {
         return Err(format!("frame is {} bytes, expected {}", frame.len(), px * layout.bytes_per_pixel()));
@@ -408,7 +433,7 @@ pub fn decode_planes(layout: FrameLayout, width: usize, height: usize, frame: &[
         FrameLayout::IrSlotPairs => {
             let mut slots = frame.to_vec();
             slots[..FRAME_HEADER_LEN].fill(0);
-            return Ok(slot_pairs(&slots, width, height, header));
+            return Ok(slot_pairs(&slots, width, height, header, raw_usb));
         }
     };
 
@@ -430,13 +455,7 @@ pub fn decode_stripe_speckle(packet: &[u8], width: usize, height: usize) -> Resu
     if packet.len() < 4 || packet[..3] != JPEG_SOI {
         return Err("Hybrid HD packet is not a JPEG".into());
     }
-    // The trailer holds binary IMU floats that may contain FF D9 themselves, so look for the
-    // end marker followed by the header magic first.
-    let eoi = packet
-        .windows(6)
-        .rposition(|w| w == [0xff, 0xd9, b'a', b'b', b'c', b'd'])
-        .or_else(|| packet.windows(2).rposition(|w| w == [0xff, 0xd9]))
-        .ok_or("JPEG end marker missing")?;
+    let eoi = jpeg_end(packet).ok_or("JPEG end marker missing")?;
     let luma = image::load_from_memory_with_format(&packet[..eoi + 2], image::ImageFormat::Jpeg)
         .map_err(|e| format!("JPEG: {e}"))?
         .into_luma8();
@@ -464,6 +483,19 @@ fn stripe_speckle_frame(data: &[u8], width: usize, height: usize, header: Option
         extra_planes: [0, 1, 2, 3, 5, 6, 7, 8].into_iter().map(plane).collect(),
         slots_rectified: false,
     }
+}
+
+/// The in-band header of a Wi-Fi packet without decoding its image: the JPEG trailer after the
+/// end marker, or the first [`FRAME_HEADER_LEN`] bytes of a QuickLZ block. The transport reads the
+/// button field of every packet with it before a packet can be replaced by a newer one (a short
+/// press lasts only a few frames). `None`: no header.
+pub(crate) fn peek_header(packet: &[u8], qlz: &mut QuickLzDecompressor) -> Option<FrameHeader> {
+    if packet.starts_with(&[0xff, 0xd8]) {
+        let eoi = jpeg_end(packet)?;
+        return packet.get(eoi + 2..).filter(|t| t.len() >= 76).and_then(parse_header);
+    }
+    let head = qlz.decompress_prefix(packet, FRAME_HEADER_LEN).ok()?;
+    parse_header(&head)
 }
 
 /// What the in-band header says (`docs/protocol/frame-header.md`).
@@ -558,7 +590,7 @@ mod tests {
 
     /// Four slots with the given grey levels (slot 0 carries the in-band header), as the device
     /// sends them in one 640x1024 buffer.
-    fn slots(levels: [u8; 4]) -> Vec<u8> {
+    pub(super) fn slots(levels: [u8; 4]) -> Vec<u8> {
         let (w, h) = (64usize, 16usize);
         let mut frame: Vec<u8> = levels.iter().flat_map(|&l| std::iter::repeat_n(l, w * h)).collect();
         frame[..FRAME_HEADER_LEN].copy_from_slice(&header());
@@ -633,6 +665,7 @@ mod tests {
 #[cfg(test)]
 mod hybrid_tests {
     use super::*;
+    use super::tests::slots;
 
     /// Builds a Hybrid HD packet payload: ten planes with distinct grey levels, JPEG-coded, plus
     /// the header trailer.
@@ -675,6 +708,100 @@ mod hybrid_tests {
         let mut parser = PacketParser::default();
         parser.push(&stream);
         assert_eq!(parser.next_packet().map(|p| p.len()), Some(payload.len()));
+    }
+
+    /// A JPEG of `planes` stacked `w` x `h` grey planes at the given levels, followed by an
+    /// in-band header whose button field is `key` (device time 4242).
+    fn jpeg_packet(w: u32, h: u32, levels: &[u8], key: [u8; 8]) -> Vec<u8> {
+        let mut img = image::GrayImage::new(w, h * levels.len() as u32);
+        for (_, y, p) in img.enumerate_pixels_mut() {
+            p.0 = [levels[(y / h) as usize]];
+        }
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 95).encode_image(&img).unwrap();
+        let mut header = vec![0u8; 102];
+        header[..4].copy_from_slice(b"abcd");
+        header[8..16].copy_from_slice(&key);
+        header[20..24].copy_from_slice(&4242u32.to_le_bytes());
+        jpeg.extend_from_slice(&header);
+        jpeg
+    }
+
+    /// The latched press time in trailer bytes 12..15 may hold `FF D9`: every JPEG decoder still
+    /// finds the real end marker and keeps the header (device time and button field), which the
+    /// last `FF D9` of the packet lost for the rest of the stream.
+    #[test]
+    fn an_end_marker_inside_the_trailer_keeps_the_header() {
+        let key = [0x72, 1, 0, 0, 0xff, 0xd9, 0x10, 0x20];
+        for (layout, w, h, levels) in [
+            (FrameLayout::JpegIrPair, 64u32, 16u32, vec![40u8, 80]),
+            (FrameLayout::IrSlotPairs, 64, 16, vec![20, 52, 47, 19]),
+            (FrameLayout::DotsAndLines, 64, 16, vec![20, 52, 47, 19]),
+            (FrameLayout::StripeSpeckle, 64, 16, vec![20, 40, 60, 80, 100, 120, 140, 160, 180, 200]),
+        ] {
+            let packet = jpeg_packet(w, h, &levels, key);
+            let trailer_at = packet.len() - 102;
+            assert_eq!(jpeg_end(&packet), Some(trailer_at - 2), "{layout:?}: the real end marker");
+            assert_eq!(packet.windows(2).rposition(|w| w == [0xff, 0xd9]), Some(trailer_at + 12), "the old search stopped in the trailer");
+            let f = FrameDecoder::new(layout, w, h).decode(&packet).unwrap_or_else(|e| panic!("{layout:?}: {e}"));
+            assert_eq!((f.device_counter, f.key), (4242, Some(key)), "{layout:?}");
+        }
+        // Without a header the last end marker is still found.
+        let mut bare = jpeg_packet(64, 16, &[40, 80], key);
+        bare.truncate(bare.len() - 102);
+        assert_eq!(jpeg_end(&bare), Some(bare.len() - 2));
+        assert_eq!(decode_jpeg_luma(&bare).map(|(w, h, _)| (w, h)), Ok((64, 32)));
+    }
+
+    /// The header read straight from a packet is the one the full decode finds, for QuickLZ and
+    /// JPEG packets.
+    #[test]
+    fn the_header_of_a_packet_is_read_without_decoding_it() {
+        let key = [0x9e, 1, 0, 0, 0xff, 0xd9, 3, 4];
+        let mut qlz = QuickLzDecompressor::new();
+        let jpeg = jpeg_packet(64, 16, &[40, 80], key);
+        let h = peek_header(&jpeg, &mut qlz).expect("JPEG trailer");
+        assert_eq!((h.counter, h.key), (4242, key));
+        let mut raw = slots([20, 52, 47, 19]);
+        raw[8..16].copy_from_slice(&key);
+        let compressed = ::quicklz::compress(&raw, ::quicklz::CompressionLevel::Lvl1);
+        let h = peek_header(&compressed, &mut qlz).expect("QuickLZ header");
+        let full = FrameDecoder::new(FrameLayout::IrSlotPairs, 64, 16).decode(&compressed).unwrap();
+        assert_eq!((h.counter, Some(h.key)), (full.device_counter, full.key));
+        assert_eq!(h.key, key);
+        assert_eq!(peek_header(&[0x47, 1, 2], &mut qlz), None, "a broken packet has no header");
+    }
+
+    /// Over Wi-Fi (QuickLZ- or JPEG-coded) a frame whose left camera saw only black keeps the
+    /// two-exposures layout: never the USB rule that takes the right camera's two slots as an
+    /// already rectified pair. The raw (stored uncompressed) USB frame still gets that rule.
+    #[test]
+    fn a_dark_left_camera_over_wifi_is_not_the_usb_vcsel_layout() {
+        let (w, h) = (64u32, 16u32);
+        let check = |f: DecodedFrame, what: &str| {
+            assert!(!f.slots_rectified, "{what}: not a rectified pair");
+            assert_eq!(f.ir_right.data[200], 49, "{what}: the right image is the right camera's lit slot");
+            assert_eq!(f.ir_left.data[200], 0, "{what}: the left image is the left camera's (dark) slot");
+            assert_eq!(f.extra_planes.len(), 2, "{what}: ambient planes kept");
+        };
+        // JPEG-coded (camera_id=33): right camera ambient 20, lit 49.
+        let jpeg = jpeg_packet(w, h, &[0, 0, 20, 49], [0; 8]);
+        let f = FrameDecoder::new(FrameLayout::IrSlotPairs, w, h).decode(&jpeg).unwrap();
+        // JPEG coding moves levels by a grey value or so.
+        assert!(!f.slots_rectified && f.ir_right.data[200].abs_diff(49) <= 2 && f.ir_left.data[200] <= 2, "JPEG");
+        // QuickLZ-coded (camera_id=21).
+        let raw = slots([0, 0, 20, 49]);
+        let compressed = ::quicklz::compress(&raw, ::quicklz::CompressionLevel::Lvl1);
+        assert_eq!(compressed[0] & 1, 1, "the test packet is compressed");
+        check(FrameDecoder::new(FrameLayout::IrSlotPairs, w, h).decode(&compressed).unwrap(), "QuickLZ");
+        // The same frame as a USB recording stores it (uncompressed block): the USB rule.
+        let mut stored = vec![0x02];
+        stored.extend_from_slice(&((9 + raw.len()) as u32).to_le_bytes());
+        stored.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+        stored.extend_from_slice(&raw);
+        let f = FrameDecoder::new(FrameLayout::IrSlotPairs, w, h).decode(&stored).unwrap();
+        assert!(f.slots_rectified, "a raw USB frame keeps the USB layout");
+        assert_eq!((f.ir_left.data[200], f.ir_right.data[200]), (20, 49));
     }
 }
 

@@ -157,9 +157,14 @@ change of any of bytes 8..15 as a press.
       POP 4): `0x48d` (laser luminance) is known by value match only [I], already 255 in Cross
       Lines, and its effect on the lines was never measured; `0xb07` is the IR fill LED for the
       markers, not the lines; `0x910` is the frame time, which the laser modes set per link.
-  - A press made while the capture is paused arrives with the first frames after Resume (the
-    transports drop every packet during a pause); the driver takes those frames as a new
-    starting value (`KeyWatch::restart_baseline`), so the press does nothing.
+  - A press made while the capture is paused is reported when it is made: the transports read
+    the button field of every frame as it arrives, before the pause check and before any
+    newest-frame slot (`KeyTap`, agent/wifi). Play then stops the paused capture, as Stop Capture
+    would. (Before that merge the press arrived with the first frames after Resume and the driver
+    took those as a new starting value.)
+  - One rule for a release whose press no frame showed (lost frames, a press shorter than a
+    frame): the driver's `KeyWatch` reports the press first, then the release; the app acts on
+    every down once and ignores releases.
   - **M** (user's decision of 2026-12-11): + / − change the next setting the mode offers in the
     Camera View, in its order (Exposure → Gain → laser settings → back), only settings + / −
     can really change; toast "Scanner button M · +/− now change: Laser exposure (0.95 ms)" ("·

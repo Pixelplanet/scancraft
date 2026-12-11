@@ -247,12 +247,14 @@ impl CaptureLog {
         if let Some(s) = self.record.captures.get_mut(segment) {
             s.frames.device_unsent = d.device_unsent;
             s.frames.latest_replaced = d.latest_replaced;
+            s.frames.packet_replaced = d.packet_replaced;
         }
-        if d.device_unsent + d.latest_replaced > 0 {
+        if d.device_unsent + d.latest_replaced + d.packet_replaced > 0 {
             log::warn!(
-                "frames dropped in the driver: {} not handed to the app (queue full), {} replaced in the newest-frame slot before they were processed",
+                "frames dropped in the driver: {} not handed to the app (queue full), {} replaced in the newest-frame slot before they were processed, {} packets replaced before they were decoded",
                 d.device_unsent,
-                d.latest_replaced
+                d.latest_replaced,
+                d.packet_replaced
             );
         }
     }
@@ -488,12 +490,13 @@ mod sanitize_tests {
         counters.count_unsent();
         counters.count_latest_replaced();
         counters.count_latest_replaced();
+        counters.count_packet_replaced();
         let mut log = CaptureLog::default();
         log.record.captures.push(Default::default());
         log.drops = Some(counters);
         log.record_driver_drops(0);
         let f = &log.record.captures[0].frames;
-        assert_eq!((f.device_unsent, f.latest_replaced), (1, 2));
+        assert_eq!((f.device_unsent, f.latest_replaced, f.packet_replaced), (1, 2, 1));
         // A session without a driver counter (simulator, replay) writes nothing.
         let mut plain = CaptureLog::default();
         plain.record.captures.push(Default::default());

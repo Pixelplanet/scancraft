@@ -21,6 +21,47 @@ impl QuickLzDecompressor {
     /// Decompress QuickLZ level 1 data into dst buffer.
     /// Returns the number of bytes decompressed.
     pub fn decompress(&mut self, src: &[u8], dst: &mut [u8]) -> Result<usize, &'static str> {
+        let d_len = Self::decompressed_len(src)?;
+        if dst.len() < d_len {
+            return Err("Destination buffer too small");
+        }
+        self.run(src, dst, d_len)
+    }
+
+    /// The first `want` bytes of the decompressed data (fewer if the block is shorter), without
+    /// decompressing the rest: the in-band frame header of a packet, read before the packet waits
+    /// for the decode thread. Bit-for-bit the start of what [`Self::decompress`] gives.
+    pub fn decompress_prefix(&mut self, src: &[u8], want: usize) -> Result<Vec<u8>, &'static str> {
+        let d_len = Self::decompressed_len(src)?;
+        let stop = want.min(d_len);
+        // A match copies at most 255 bytes and a literal run 4 past `stop`; the plain-literal tail
+        // starts 11 bytes before the end, so a block that ends close to `stop` is done whole.
+        let room = if stop + 512 >= d_len { d_len } else { stop + 512 };
+        let mut dst = vec![0u8; room];
+        self.run(src, &mut dst, stop)?;
+        dst.truncate(stop);
+        Ok(dst)
+    }
+
+    fn decompressed_len(src: &[u8]) -> Result<usize, &'static str> {
+        if src.is_empty() {
+            return Err("Empty input");
+        }
+        let hdr_len = if (src[0] & 2) != 0 { 9 } else { 3 };
+        if src.len() < hdr_len {
+            return Err("Input smaller than header");
+        }
+        Ok(if hdr_len == 9 {
+            u32::from_le_bytes([src[5], src[6], src[7], src[8]]) as usize
+        } else {
+            // Short header: flags, compressed length, decompressed length, one byte each.
+            src[2] as usize
+        })
+    }
+
+    /// Decompresses until at least `stop` bytes (all of them when `stop` is the full length)
+    /// are in `dst`. Returns the full decompressed length.
+    fn run(&mut self, src: &[u8], dst: &mut [u8], stop: usize) -> Result<usize, &'static str> {
         if src.is_empty() {
             return Err("Empty input");
         }
@@ -30,22 +71,15 @@ impl QuickLzDecompressor {
             return Err("Input smaller than header");
         }
 
-        let d_len = if hdr_len == 9 {
-            u32::from_le_bytes([src[5], src[6], src[7], src[8]]) as usize
-        } else {
-            u16::from_le_bytes([src[3], src[4]]) as usize
-        };
-
-        if dst.len() < d_len {
-            return Err("Destination buffer too small");
-        }
+        let d_len = Self::decompressed_len(src)?;
 
         // Bit 0 = 0 means uncompressed
         if (flags & 1) == 0 {
-            if src.len() < hdr_len + d_len {
+            let n = stop.min(d_len);
+            if src.len() < hdr_len + n {
                 return Err("Truncated uncompressed payload");
             }
-            dst[..d_len].copy_from_slice(&src[hdr_len..hdr_len + d_len]);
+            dst[..n].copy_from_slice(&src[hdr_len..hdr_len + n]);
             return Ok(d_len);
         }
 
@@ -59,7 +93,7 @@ impl QuickLzDecompressor {
         let last_matchstart = d_len.saturating_sub(11);
         let mut last_hashed: isize = -1;
 
-        while dst_pos < d_len {
+        while dst_pos < stop {
             if cword_val == 1 {
                 if src_pos + 4 > src.len() {
                     return Err("Unexpected end of compressed stream (cword)");
@@ -101,7 +135,7 @@ impl QuickLzDecompressor {
                     m
                 };
 
-                if dst_pos + matchlen > d_len {
+                if dst_pos + matchlen > d_len || dst_pos + matchlen > dst.len() {
                     return Err("Match exceeds destination buffer");
                 }
 
@@ -230,6 +264,36 @@ mod tests {
             let n = decompress_quicklz_level1(&comp, &mut out).unwrap_or_else(|e| panic!("len {len}: {e}"));
             assert_eq!(&out[..n], &data[..], "len {len}");
         }
+    }
+
+    /// The prefix decoder gives exactly the start of the full result, for compressed blocks of
+    /// any length (also shorter than the prefix) and for stored ones.
+    #[test]
+    fn a_prefix_is_the_start_of_the_whole() {
+        let mut seed = 7u32;
+        for len in [5usize, 60, 128, 139, 200, 700, 5000, 70_000] {
+            let data: Vec<u8> = (0..len)
+                .map(|i| {
+                    seed = seed.wrapping_mul(1103515245).wrapping_add(12345);
+                    if i % 50 < 30 { (i % 7) as u8 } else { (seed >> 24) as u8 }
+                })
+                .collect();
+            let comp = ::quicklz::compress(&data, ::quicklz::CompressionLevel::Lvl1);
+            let mut dec = QuickLzDecompressor::new();
+            for want in [0usize, 1, 76, 128, 4096] {
+                let got = dec.decompress_prefix(&comp, want).unwrap_or_else(|e| panic!("len {len} want {want}: {e}"));
+                assert_eq!(got, &data[..want.min(len)], "len {len} want {want}");
+            }
+            // The full decoder still works after prefix runs on the same instance.
+            let mut out = vec![0u8; len];
+            assert_eq!(dec.decompress(&comp, &mut out), Ok(len));
+            assert_eq!(out, data);
+        }
+        let mut stored = vec![0x02];
+        stored.extend_from_slice(&(9u32 + 300).to_le_bytes());
+        stored.extend_from_slice(&300u32.to_le_bytes());
+        stored.extend((0..300).map(|i| i as u8));
+        assert_eq!(QuickLzDecompressor::new().decompress_prefix(&stored, 128).unwrap(), (0..128).map(|i| i as u8).collect::<Vec<_>>());
     }
 
     #[test]
