@@ -1616,7 +1616,12 @@ fn scan_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     ui.add_space(t.space_4);
 
     // Exposure, gain and depth range live in the camera view, next to the image they change.
-    kit::section(ui, "camera_summary", "Camera", true, |ui| {
+    // Collapse the duplicate summary whenever Camera View is actually visible (`show_inset` with a
+    // connected scanner), and re-expand it when Camera View is hidden so "Show Camera View" is
+    // reachable (M6). Manual clicks on the section header still work until `inset_shown` changes.
+    let inset_shown = app.show_inset && app.connection.is_some();
+    sync_camera_section_open(ui, inset_shown);
+    kit::section(ui, "camera_summary", "Camera", !inset_shown, |ui| {
         let exposure = match app.connection.as_ref().map(|c| c.capabilities.manual_exposure) {
             Some(false) => "automatic".to_string(),
             _ if matches!(app.camera_control(), CameraControl::Preset { .. }) => "preset".to_string(),
@@ -1627,6 +1632,13 @@ fn scan_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
             kit::row(ui, "Laser", |ui| kit::value_text(ui, &laser, true));
         }
         kit::row(ui, "Depth", |ui| kit::value_text(ui, &format!("{:.0}–{:.0} mm", app.settings.min_mm, app.settings.max_mm), true));
+        if app.connection.is_some() {
+            let buttons = match app.step_target() {
+                Some(target) => format!("Scanner + / − change: {}", target.label()),
+                None => "Scanner + / −: none in this mode".to_string(),
+            };
+            kit::note(ui, &buttons);
+        }
         let note = if app.connection.is_some() { "Set these in the Camera View at the bottom left." } else { "Set these in the Camera View once a scanner is connected." };
         kit::note(ui, note);
         if app.connection.is_some() && !app.show_inset && kit::wide_button(ui, "Show Camera View", Button::Normal, true).clicked() {
@@ -1644,6 +1656,20 @@ fn scan_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
         });
     });
     ui.add_space(t.space_8);
+}
+
+/// Syncs the persisted open state of the Scan card's `Camera` section whenever `inset_shown`
+/// changes (including on first render of a session, so an old persisted `true` does not override
+/// M6). Between transitions the user's manual clicks on the section header are preserved.
+fn sync_camera_section_open(ui: &egui::Ui, inset_shown: bool) {
+    let section_id = ui.make_persistent_id("camera_summary");
+    let last_id = ui.make_persistent_id("camera_summary_last_inset");
+    ui.ctx().data_mut(|data| {
+        if data.get_temp::<bool>(last_id) != Some(inset_shown) {
+            data.insert_temp(last_id, inset_shown);
+            data.insert_persisted(section_id, !inset_shown);
+        }
+    });
 }
 
 /// Hover text of Continue Pass: it is for an object that has not moved.
@@ -2540,5 +2566,32 @@ mod tests {
         assert_eq!(short, None, "a short name needs no tooltip");
         assert_eq!(narrow.as_deref(), Some(long), "a path wider than the field shows all of it on hover");
         assert_eq!(roomy, None, "a field that fits the path needs no tooltip");
+    }
+
+    #[test]
+    fn camera_section_collapses_when_inset_shown_and_expands_when_hidden() {
+        let ctx = egui::Context::default();
+        scancraft_ui::fonts::install(&ctx);
+        let run = |inset_shown: bool, manual_override: Option<bool>| -> bool {
+            let mut open = false;
+            let _ = crate::test_frame::run_ui(&ctx, egui::RawInput::default(), |ui| {
+                let id = ui.make_persistent_id("camera_summary");
+                if let Some(v) = manual_override {
+                    ui.ctx().data_mut(|d| d.insert_persisted(id, v));
+                }
+                sync_camera_section_open(ui, inset_shown);
+                open = ui.ctx().data_mut(|d| d.get_persisted::<bool>(id)).unwrap_or(!inset_shown);
+            });
+            open
+        };
+        // Even if an older session persisted "camera_summary" = true, opening with Camera View
+        // visible collapses it (M6).
+        assert!(!run(true, Some(true)));
+        // A manual click opening it stays open while Camera View remains visible.
+        assert!(run(true, Some(true)));
+        // Hiding Camera View expands the section so "Show Camera View" is reachable.
+        assert!(run(false, None));
+        // Showing Camera View again collapses it.
+        assert!(!run(true, None));
     }
 }

@@ -599,6 +599,8 @@ impl Script {
                 }
             }
             "setupcolour" | "setupcolor" => app.set_record_colour(arg == "on"),
+            "setupmore" => app.setup_more_open = arg == "open" || arg == "on",
+            "setupdetails" => app.setup_details_open = arg == "open" || arg == "on",
             "setupreset" => {
                 app.reset_to_preset();
                 app.setup_notice = None;
@@ -794,7 +796,7 @@ fn setup_tile(app: &mut ScanCraftApp, fix: bool, field: &str, name: &str) -> Res
         list.iter().find(|o| format!("{:?}", o.value).eq_ignore_ascii_case(name.trim())).cloned()
     }
     let c = app.mode_choice();
-    let opts = scan_modes::options(app.modes(), c);
+    let opts = scan_modes::options_scan_first(app.modes(), c);
     let (f, next, ok) = match field {
         "tracking" => {
             let o = find(&opts.tracking, name).ok_or("no such tracking mode here")?;
