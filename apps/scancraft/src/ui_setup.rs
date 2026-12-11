@@ -353,7 +353,7 @@ fn short_needs(s: &str) -> String {
         }
     }
     let cleaned = out.split_whitespace().collect::<Vec<_>>().join(" ");
-    if cleaned.len() > 54 {
+    if cleaned.chars().count() > 54 {
         format!("{}…", cleaned.chars().take(53).collect::<String>().trim_end())
     } else {
         cleaned
@@ -417,7 +417,7 @@ pub fn light_tiles(m: Option<&ModeSupport>, opts: &[OptionState<LightSource>], c
         .collect()
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn object_tiles(m: Option<&ModeSupport>, opts: &[OptionState<ObjectType>], current: ObjectType, locked: bool) -> Vec<TileSpec> {
     opts.iter()
         .map(|o| {
@@ -441,11 +441,12 @@ pub fn object_tiles(m: Option<&ModeSupport>, opts: &[OptionState<ObjectType>], c
 
 // ----------------------------------------------------------------------------------- the dialog
 
-/// Primary section heading (Scan mode).
+/// Primary section heading (Scan mode). Fixed minimum height so toggling `Adjusted` causes zero shift (H3).
 fn primary_heading(ui: &mut egui::Ui, title: &str, adjusted: bool) {
     let t = Tokens::get();
     ui.add_space(t.space_4);
     ui.horizontal(|ui| {
+        ui.set_min_height(t.font_heading + 6.0);
         ui.label(egui::RichText::new(title).font(fonts::semibold(t.font_heading)).color(t.form_ink));
         if adjusted {
             adjusted_tag(ui);
@@ -455,10 +456,12 @@ fn primary_heading(ui: &mut egui::Ui, title: &str, adjusted: bool) {
 }
 
 /// Secondary ("adjust if needed") section heading: quieter than Scan mode, with a short hint.
+/// Fixed minimum height so toggling `Adjusted` causes zero vertical shift (H3).
 fn secondary_heading(ui: &mut egui::Ui, title: &str, hint: &str, adjusted: bool) {
     let t = Tokens::get();
     ui.add_space(t.space_8);
     ui.horizontal_wrapped(|ui| {
+        ui.set_min_height(t.font_label + 6.0);
         ui.label(egui::RichText::new(title).font(fonts::semibold(t.font_label)).color(t.form_ink));
         if adjusted {
             adjusted_tag(ui);
@@ -574,19 +577,19 @@ fn mode_details_bar(ui: &mut egui::Ui, title: &str, text: &ModeText, open: &mut 
         parts.push(format!("Avoid: {first}"));
     }
     let line = parts.join(" · ");
-    let resp = ui.horizontal(|ui| {
-        let (icon_rect, icon_resp) = ui.allocate_exact_size(vec2(12.0, 14.0), Sense::click());
+    let row_resp = ui.horizontal(|ui| {
+        let (icon_rect, _) = ui.allocate_exact_size(vec2(12.0, 16.0), Sense::hover());
         kit::disclosure(ui.painter(), icon_rect.center(), *open, t.form_dim);
-        let text_resp = ui.add(
-            egui::Label::new(egui::RichText::new(&line).size(t.font_small).color(t.form_dim))
-                .wrap()
-                .sense(Sense::click()),
-        );
-        icon_resp.union(text_resp)
-    }).inner;
+        // Single-line truncated summary keeps row height invariant across modes (H3).
+        ui.add(egui::Label::new(egui::RichText::new(&line).size(t.font_small).color(t.form_dim)).truncate());
+    }).response;
+    let bar_rect = Rect::from_min_max(row_resp.rect.min, pos2(ui.max_rect().right().max(row_resp.rect.right()), row_resp.rect.bottom()));
+    let resp = ui.interact(bar_rect, egui::Id::new("setup_mode_details_toggle"), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::CollapsingHeader, true, *open, &line));
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
+    resp.clone().on_hover_text(&line);
     if resp.clicked() {
         *open = !*open;
     }
@@ -651,9 +654,10 @@ fn unavailable_modes_strip(ui: &mut egui::Ui, unavailable: &[&OptionState<LightS
     }
     ui.add_space(t.space_3);
     for (names, full_reason) in groups {
-        let line = format!("Unavailable: {} — {}", names.join(", "), short_reason(full_reason));
+        let short = short_reason(full_reason);
+        let line = format!("Unavailable: {} — {}", names.join(", "), short);
         let r = ui.add(egui::Label::new(egui::RichText::new(line).size(t.font_small).color(t.form_dim)).wrap());
-        if full_reason.chars().count() > 84 {
+        if short != full_reason {
             r.on_hover_text(full_reason);
         }
     }
@@ -702,6 +706,8 @@ fn object_chips(ui: &mut egui::Ui, m: Option<&ModeSupport>, opts: &[OptionState<
             if hovered {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
+            let chip_label = o.label.clone();
+            response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, enabled, selected, &chip_label));
             let tip = tip_of(text, o.disabled.as_deref(), o.fix.as_deref());
             if !tip.is_empty() {
                 response.clone().on_hover_text(tip);
@@ -713,8 +719,12 @@ fn object_chips(ui: &mut egui::Ui, m: Option<&ModeSupport>, opts: &[OptionState<
     });
     // One compact derived line explaining excluded presets (H2, H4: never hard-coded).
     let mut groups: Vec<(Vec<&str>, &str)> = Vec::new();
+    let mut any_fixable = false;
     for o in opts {
         if let Some(why) = o.disabled.as_deref() {
+            if o.fix.is_some() {
+                any_fixable = true;
+            }
             if let Some((names, _)) = groups.iter_mut().find(|(_, r)| *r == why) {
                 names.push(&o.label);
             } else {
@@ -735,7 +745,8 @@ fn object_chips(ui: &mut egui::Ui, m: Option<&ModeSupport>, opts: &[OptionState<
             .map(|(names, why)| format!("{}: {}", names.join(", "), lower_first(why)))
             .collect();
         ui.add_space(t.space_2);
-        dim(ui, &format!("{} (click a preset to switch).", summary.join(" · ")));
+        let suffix = if any_fixable { " (click a preset to switch)." } else { "." };
+        dim(ui, &format!("{}{}", summary.join(" · "), suffix));
     }
     picked
 }
@@ -816,7 +827,10 @@ fn global_marker_panel(app: &mut ScanCraftApp, ui: &mut egui::Ui, locked: bool) 
 }
 
 /// Inline Motion row (M2): always visible because Turntable changes tracking & table removal.
-fn motion_row(app: &mut ScanCraftApp, ui: &mut egui::Ui, locked: bool) {
+/// Stacks cleanly on narrow dialogs (<= 640 pt) and hosts the single quiet "Handheld use is not
+/// tested with this mode." caption (M1) below all selection rows so switching modes never shifts
+/// tiles above (H3).
+fn motion_row(app: &mut ScanCraftApp, ui: &mut egui::Ui, locked: bool, handheld_untested: bool) {
     let t = Tokens::get();
     let motions = [TurntableMode::HandheldFreeform, TurntableMode::TurntableContinuous, TurntableMode::TurntableStep];
     ui.add_space(t.space_8);
@@ -825,21 +839,33 @@ fn motion_row(app: &mut ScanCraftApp, ui: &mut egui::Ui, locked: bool) {
         _ => "Object turns in front of a fixed scanner; table and background are removed (manual turntable).",
     };
     let tip = "Turntable modes remove the table and background before tracking and follow the object. Put marker stickers on the turntable. This is a manual turntable, not the scanner's own Bluetooth Auto Turntable mode.";
+    let wide = ui.available_width() > 640.0;
     ui.add_enabled_ui(!locked, |ui| {
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("Motion").font(fonts::semibold(t.font_label)).color(t.form_ink)).on_hover_text(tip);
             ui.add_space(t.space_6);
             let mut i = motions.iter().position(|m| *m == app.scan_config.turntable_mode).unwrap_or(0);
-            ui.allocate_ui_with_layout(vec2(310.0, t.control_height), egui::Layout::top_down(egui::Align::Min), |ui| {
-                ui.set_width(310.0);
+            let seg_w = if wide { 310.0 } else { ui.available_width().min(310.0).max(200.0) };
+            ui.allocate_ui_with_layout(vec2(seg_w, t.control_height), egui::Layout::top_down(egui::Align::Min), |ui| {
+                ui.set_width(seg_w);
                 if kit::segmented(ui, &mut i, &["Handheld", "Turntable, cont.", "Turntable, step"], &[], &[]) {
                     app.scan_config.turntable_mode = motions[i];
                 }
             });
-            ui.add_space(t.space_6);
-            ui.add(egui::Label::new(egui::RichText::new(note).size(t.font_small).color(t.form_dim)).wrap()).on_hover_text(tip);
+            if wide {
+                ui.add_space(t.space_6);
+                ui.add(egui::Label::new(egui::RichText::new(note).size(t.font_small).color(t.form_dim)).wrap()).on_hover_text(tip);
+            }
         });
+        if !wide {
+            ui.add_space(t.space_2);
+            ui.add(egui::Label::new(egui::RichText::new(note).size(t.font_small).color(t.form_dim)).wrap()).on_hover_text(tip);
+        }
     });
+    if handheld_untested && app.scan_config.turntable_mode == TurntableMode::HandheldFreeform {
+        ui.add_space(t.space_2);
+        dim(ui, "Handheld use is not tested with this mode.");
+    }
 }
 
 /// Collapsible "More settings" bar (M2): Detail (point pitch), Record colour, and Density.
@@ -879,7 +905,9 @@ fn more_settings_drawer(app: &mut ScanCraftApp, ui: &mut egui::Ui, locked: bool)
                 ui.label(egui::RichText::new(format!("Live AI mask off: {why}")).size(t.font_small).color(t.warning));
             }
         }).response;
-        let toggle = ui.interact(header_resp.rect, egui::Id::new("setup_more_toggle"), Sense::click());
+        let bar_rect = Rect::from_min_max(header_resp.rect.min, pos2(ui.max_rect().right().max(header_resp.rect.right()), header_resp.rect.bottom()));
+        let toggle = ui.interact(bar_rect, egui::Id::new("setup_more_toggle"), Sense::click());
+        toggle.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::CollapsingHeader, true, app.setup_more_open, "More settings"));
         if toggle.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
@@ -951,7 +979,7 @@ fn more_settings_drawer(app: &mut ScanCraftApp, ui: &mut egui::Ui, locked: bool)
 
 /// "3.00 ms, gain 1 · depth 200–350 mm" (with "· laser 0.95 ms" while lasers capture), the
 /// camera values at a glance, in the Scan card's words.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn camera_summary(app: &ScanCraftApp) -> String {
     let exposure = match app.connection.as_ref().map(|c| c.capabilities.manual_exposure) {
         Some(false) => "automatic".to_string(),
@@ -975,11 +1003,17 @@ pub fn scan_setup_modal(app: &mut ScanCraftApp, ctx: &egui::Context) {
     let mut start = false;
     let mut close = false;
     let mut reset_defaults = false;
-    let modal = egui::Modal::new(egui::Id::new("scan_setup_modal")).frame(egui::Frame::NONE.fill(t.dialog_footer).corner_radius(t.radius_xl)).show(ctx, |ui| {
+    // Anchor at CENTER_TOP with a top offset derived solely from window height (H3):
+    // when the footer-attached Adjusted strip or collapsible sections appear, the dialog grows
+    // downward only and never re-centres or shifts tiles under the user's pointer.
+    let top_offset = ((window.height() - 760.0) * 0.5).clamp(20.0, 64.0);
+    let modal_id = egui::Id::new("scan_setup_modal");
+    let area = egui::Modal::default_area(modal_id).anchor(egui::Align2::CENTER_TOP, vec2(0.0, top_offset));
+    let modal = egui::Modal::new(modal_id).area(area).frame(egui::Frame::NONE.fill(t.dialog_footer).corner_radius(t.radius_xl)).show(ctx, |ui| {
         ui.set_width(width);
-        let notice_reserve = if app.setup_notice.is_some() { 42.0 } else { 0.0 };
-        let footer_reserve = 2.0 * t.form_footer_height + notice_reserve;
-        let body_max = (window.height() - 2.0 * 24.0 - t.form_header_height - footer_reserve).max(160.0);
+        let notice_reserve = if app.setup_notice.is_some() { 38.0 } else { 0.0 };
+        let footer_reserve = if width >= 760.0 { t.form_footer_height + 12.0 } else { t.form_footer_height + 42.0 } + notice_reserve;
+        let body_max = (window.height() - top_offset - 20.0 - t.form_header_height - footer_reserve).max(160.0);
         egui::Frame::NONE.fill(t.dialog_bg).corner_radius(egui::CornerRadius { nw: t.radius_xl, ne: t.radius_xl, sw: 0, se: 0 }).show(ui, |ui| {
             if setup_header(app, ui) {
                 close = true;
@@ -1009,6 +1043,7 @@ pub fn scan_setup_modal(app: &mut ScanCraftApp, ctx: &egui::Context) {
         if let Some(r) = app.modes().and_then(|m| m.info.recommended.clone()) {
             app.choose_mode(Field::Light, Choice { light: r.light, tracking: r.tracking, object: r.object });
             app.setup_adjusted_fields = [false; 3];
+            app.setup_notice = None;
         }
     }
     if start {
@@ -1063,12 +1098,11 @@ fn setup_notice_strip(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     let Some(n) = app.setup_notice.clone() else { return };
     let t = Tokens::get();
     let mut reset = false;
-    egui::Frame::NONE
+    let frame_resp = egui::Frame::NONE
         .fill(t.form_primary.gamma_multiply(0.10))
         .inner_margin(egui::Margin::symmetric(12, 6))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            t.secondary_hline(ui.painter(), ui.max_rect().x_range(), ui.max_rect().top() - 6.0, t.form_primary.gamma_multiply(0.35));
             ui.horizontal_wrapped(|ui| {
                 ui.label(egui::RichText::new("Adjusted").font(fonts::semibold(t.font_small)).color(t.form_primary));
                 ui.label(egui::RichText::new(&n.text).size(t.font_small).color(t.form_ink));
@@ -1077,6 +1111,7 @@ fn setup_notice_strip(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                 }
             });
         });
+    t.secondary_hline(ui.painter(), frame_resp.response.rect.x_range(), frame_resp.response.rect.top(), t.form_primary.gamma_multiply(0.35));
     if reset {
         app.reset_to_preset();
         app.setup_notice = None;
@@ -1125,13 +1160,6 @@ fn setup_body(app: &mut ScanCraftApp, ui: &mut egui::Ui, locked: bool) {
         ui.add_space(t.space_4);
         mode_details_bar(ui, choice.light.label(), text, &mut app.setup_details_open);
     }
-    // Single quiet caption when handheld motion is selected on an untested mode (M1).
-    let selected_untested = is_handheld_untested(m.and_then(|m| m.info.light(choice.light)))
-        || is_handheld_untested(m.and_then(|m| m.info.tracking(choice.tracking)));
-    if selected_untested && app.scan_config.turntable_mode == TurntableMode::HandheldFreeform {
-        ui.add_space(t.space_2);
-        dim(ui, "Handheld use is not tested with this mode.");
-    }
     unavailable_modes_strip(ui, &unavailable_lights);
 
     // 2. Tracking (quieter secondary row, fixed slots, dimmed cards reconcile on click).
@@ -1158,8 +1186,10 @@ fn setup_body(app: &mut ScanCraftApp, ui: &mut egui::Ui, locked: bool) {
         changed = Some(Field::Object);
     }
 
-    // 4. Motion (inline row, M2).
-    motion_row(app, ui, locked);
+    // 4. Motion (inline row, M2) + single quiet handheld-untested caption (M1, below selection rows for H3).
+    let selected_untested = is_handheld_untested(m.and_then(|m| m.info.light(choice.light)))
+        || is_handheld_untested(m.and_then(|m| m.info.tracking(choice.tracking)));
+    motion_row(app, ui, locked, selected_untested);
 
     // 5. More settings (collapsed drawer with labelled summary: Detail, Record colour, Density).
     more_settings_drawer(app, ui, locked);
@@ -1178,11 +1208,13 @@ enum FooterAction {
     ResetDefaults,
 }
 
-/// The footer: the summary (and Global Marker plan / block reason) on top, Reset to Defaults on
-/// the left, Close and Start Capture on the right (H1, M6).
+/// The footer: single-row on wide dialogs (`>= 760` pt: Reset to Defaults · SETUP summary · Close /
+/// Start Capture), and stacked on narrow dialogs (`< 760` pt: full-width summary on top, button
+/// row below) so buttons and summary never overlap even at the 520 pt minimum width (H1, M6).
 fn setup_footer(app: &ScanCraftApp, ui: &mut egui::Ui, can_start: bool, why_not: Option<&str>, locked: bool) -> FooterAction {
     let t = Tokens::get();
     let width = ui.available_width();
+    let stacked = width < 760.0;
     let actions = kit::Actions {
         primary: Some(("Start Capture", can_start)),
         primary_tip: Some(why_not.unwrap_or("Close this window and start a new pass with this setup (Space)")),
@@ -1192,7 +1224,11 @@ fn setup_footer(app: &ScanCraftApp, ui: &mut egui::Ui, can_start: bool, why_not:
     let buttons_w = 240.0;
     let rec = app.modes().and_then(|m| m.info.recommended.as_ref());
     let reset_w = if rec.is_some() { kit::button_width(ui, "Reset to Defaults") + t.space_8 } else { 0.0 };
-    let text_w = (width - buttons_w - reset_w - 3.0 * t.space_12).max(120.0);
+    let text_w = if stacked {
+        (width - 2.0 * t.space_12).max(120.0)
+    } else {
+        (width - buttons_w - reset_w - 3.0 * t.space_12).max(120.0)
+    };
     let m = app.modes();
     let summary = scan_modes::summary(&app.scan_config, m, app.record_colour().on);
     let plan = app.global_marker_plan();
@@ -1203,7 +1239,12 @@ fn setup_footer(app: &ScanCraftApp, ui: &mut egui::Ui, can_start: bool, why_not:
     job.append(&summary, 0.0, egui::TextFormat::simple(fonts::semibold(t.font_body), t.form_ink));
     let galley = ui.painter().layout_job(job);
     let status_g = status.as_ref().map(|s| ui.painter().layout(s.clone(), egui::FontId::proportional(t.font_small), if why_not.is_some() { t.warning } else { t.form_primary }, text_w));
-    let h = (t.space_8 * 2.0 + galley.size().y + status_g.as_ref().map_or(0.0, |g| g.size().y + t.space_2)).max(t.form_footer_height);
+    let text_h = galley.size().y + status_g.as_ref().map_or(0.0, |g| g.size().y + t.space_2);
+    let h = if stacked {
+        t.space_8 + text_h + t.space_4 + t.form_footer_height
+    } else {
+        (t.space_8 * 2.0 + text_h).max(t.form_footer_height)
+    };
     let (rect, summary_resp) = ui.allocate_exact_size(vec2(width, h), Sense::hover());
     if app.connection.is_some() {
         let buttons = match app.step_target() {
@@ -1216,10 +1257,15 @@ fn setup_footer(app: &ScanCraftApp, ui: &mut egui::Ui, can_start: bool, why_not:
     t.secondary_hline(ui.painter(), rect.x_range(), rect.top(), t.dialog_rule);
 
     let mut out = FooterAction::None;
-    let mut left_x = rect.left() + t.space_12;
+    let btn_row_center_y = if stacked {
+        rect.bottom() - t.form_footer_height / 2.0
+    } else {
+        rect.center().y
+    };
+    let mut text_x = rect.left() + t.space_12;
     if let Some(r) = rec {
         let at_default = app.mode_choice() == Choice { light: r.light, tracking: r.tracking, object: r.object };
-        let btn_rect = Rect::from_min_size(pos2(left_x, rect.center().y - t.form_button_height / 2.0), vec2(reset_w - t.space_8, t.form_button_height));
+        let btn_rect = Rect::from_min_size(pos2(rect.left() + t.space_12, btn_row_center_y - t.form_button_height / 2.0), vec2(reset_w - t.space_8, t.form_button_height));
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(btn_rect));
         let btn = kit::button(&mut child, "Reset to Defaults", Button::Ghost, !at_default && !locked);
         let btn = if locked {
@@ -1232,17 +1278,19 @@ fn setup_footer(app: &ScanCraftApp, ui: &mut egui::Ui, can_start: bool, why_not:
         if btn.clicked() {
             out = FooterAction::ResetDefaults;
         }
-        left_x += reset_w;
+        if !stacked {
+            text_x += reset_w;
+        }
     }
 
     let mut y = rect.top() + t.space_8;
     let gh = galley.size().y;
-    ui.painter().galley(pos2(left_x, y), galley, t.form_ink);
+    ui.painter().galley(pos2(text_x, y), galley, t.form_ink);
     y += gh + t.space_2;
     if let Some(g) = status_g {
-        ui.painter().galley(pos2(left_x, y), g, t.form_primary);
+        ui.painter().galley(pos2(text_x, y), g, t.form_primary);
     }
-    let button_rect = Rect::from_min_size(pos2(rect.right() - buttons_w - t.space_12, rect.center().y - t.form_footer_height / 2.0), vec2(buttons_w, t.form_footer_height));
+    let button_rect = Rect::from_min_size(pos2(rect.right() - buttons_w - t.space_12, btn_row_center_y - t.form_footer_height / 2.0), vec2(buttons_w, t.form_footer_height));
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(button_rect));
     match kit::action_row(&mut child, &actions).choice {
         Some(kit::Choice::Primary) => out = FooterAction::Start,
@@ -1606,5 +1654,65 @@ mod tests {
         assert_eq!(gm.badge.as_ref().map(|(t, _)| t.as_str()), Some("Simulator only"));
         let face = object_tiles(Some(&m), &o.objects, ObjectType::General, false).into_iter().find(|t| t.id == "object:Face").unwrap();
         assert_eq!(face.badge.as_ref().map(|(t, _)| t.as_str()), Some("Unverified"));
+    }
+
+    fn connected_pop4_app() -> ScanCraftApp {
+        let rt = Arc::new(tokio::runtime::Runtime::new().unwrap());
+        let mut app = ScanCraftApp::new(rt, crate::app::StartConnection::Mock, Some(pop4_modes()));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.connection.is_none() && std::time::Instant::now() < deadline {
+            app.poll_device_events();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(app.connection.is_some(), "mock POP 4 scanner did not connect");
+        app
+    }
+
+    #[test]
+    fn modal_top_does_not_shift_when_adjusted_strip_appears() {
+        let mut app = connected_pop4_app();
+        app.open_setup();
+        let ctx = ctx();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1440.0, 900.0));
+        let render = |app: &mut ScanCraftApp| -> Rect {
+            for _ in 0..2 {
+                crate::test_frame::run_ui(&ctx, egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    scan_setup_modal(app, ui.ctx());
+                });
+            }
+            ctx.memory(|m| m.area_rect(egui::Id::new("scan_setup_modal"))).expect("modal area rect")
+        };
+        let before = render(&mut app);
+        assert!(app.setup_notice.is_none());
+        // Switching to Cross Lines triggers reconciliation (Feature -> Marker), setup_notice,
+        // Adjusted heading tag, and handheld-untested caption.
+        app.choose_mode(Field::Light, Choice { light: LightSource::CrossLines, tracking: TrackingMode::Feature, object: ObjectType::General });
+        assert!(app.setup_notice.is_some());
+        let after = render(&mut app);
+        assert!(
+            (before.top() - after.top()).abs() < 0.5,
+            "modal top shifted when Adjusted strip appeared: before={} after={}",
+            before.top(),
+            after.top()
+        );
+        app.disconnect();
+    }
+
+    #[test]
+    fn narrow_dialog_renders_motion_and_stacked_footer_inside_viewport() {
+        let mut app = connected_pop4_app();
+        app.open_setup();
+        app.choose_mode(Field::Light, Choice { light: LightSource::CrossLines, tracking: TrackingMode::Feature, object: ObjectType::General });
+        let ctx = ctx();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 680.0));
+        for _ in 0..2 {
+            crate::test_frame::run_ui(&ctx, egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                scan_setup_modal(&mut app, ui.ctx());
+            });
+        }
+        let rect = ctx.memory(|m| m.area_rect(egui::Id::new("scan_setup_modal"))).expect("modal area rect");
+        assert!(rect.width() <= 600.0 + 1.0, "narrow modal wider than viewport: {rect:?}");
+        assert!(rect.bottom() <= 680.0 + 1.0, "narrow modal taller than viewport: {rect:?}");
+        app.disconnect();
     }
 }

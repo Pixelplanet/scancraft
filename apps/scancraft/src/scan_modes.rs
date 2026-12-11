@@ -120,7 +120,7 @@ pub struct Options {
 /// The states of the options for the choice `c`, in the order of the dialog's rows: tracking
 /// first (only its availability is judged: picking one moves the other two when they do not
 /// fit), then the scan modes that fit the tracking, then the presets that fit both.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn options(modes: Option<&ModeSupport>, c: Choice) -> Options {
     let Some(m) = modes else {
         return Options {
