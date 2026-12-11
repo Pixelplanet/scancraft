@@ -2474,6 +2474,9 @@ impl ScanCraftApp {
             self.end_stream(|op| matches!(op, StreamOp::Capture | StreamOp::Continue(_)), "capture start stopped");
         }
         log::info!("click: Stop Capture");
+        // Live exposure / gain / laser values still waiting for their interval are dropped: sent
+        // after the stop they would be idle writes the capture never made (`param_sender.rs`).
+        self.param_sender.clear();
         self.capture = Capture::Stopping;
         self.updates = None;
         if let Some(conn) = &self.connection {
@@ -2864,6 +2867,7 @@ impl ScanCraftApp {
                             // What was seen until the stream ended is still a marker map.
                             self.store_captured_marker_map(&slot);
                         }
+                        self.param_sender.clear();
                         if let Some(conn) = &self.connection {
                             let device = conn.device.clone();
                             self.rt.spawn(async move {
@@ -6079,6 +6083,26 @@ mod tests {
         assert_eq!(got.iter().filter(|p| matches!(p, DeviceParam::DepthGain(2))).count(), 1, "{got:?}");
         let gain_at = got.iter().position(|p| matches!(p, DeviceParam::DepthGain(_))).unwrap();
         assert!(gain_at <= 1, "the gain does not wait for the exposure's interval: {got:?}");
+    }
+
+    /// A value held back by the send interval when the capture stops is dropped: it would reach
+    /// the idle scanner after Stop as a write the capture never made (over USB with live exposure,
+    /// the idle path's `0x488 1` / `0x911`).
+    #[test]
+    fn a_camera_value_waiting_at_stop_is_not_sent_afterwards() {
+        use scancraft_driver::DeviceParam;
+        let (mut app, sent) = capturing_with(scancraft_driver::CameraControl::Live);
+        app.change_camera(DeviceParam::DepthExposure(4000));
+        settle(&app);
+        // Within the interval: this one waits.
+        app.change_camera(DeviceParam::DepthExposure(4500));
+        app.stop_scan();
+        app.rt.block_on(async { tokio::time::sleep(crate::param_sender::MIN_INTERVAL * 2).await });
+        let got = sent.lock().unwrap().clone();
+        assert_eq!(got.len(), 1, "only the value sent during the capture: {got:?}");
+        assert!(matches!(got[0], DeviceParam::DepthExposure(4000)), "{got:?}");
+        // Kept for the next start.
+        assert_eq!(app.scan_config.depth_exposure_us, 4500);
     }
 
     #[test]

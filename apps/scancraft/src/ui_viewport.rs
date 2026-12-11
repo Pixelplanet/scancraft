@@ -1450,6 +1450,20 @@ pub(crate) const FAINT_LINES: &str = "Laser lines too faint to calibrate · use 
 /// effect on Full-field depth), less light does.
 pub(crate) const ROOM_LIGHT: &str = "Too much room light · little depth · dim the lights or shade the part";
 
+/// Exposure x gain at which the room-light test was measured (General preset, 3000 us / gain 1;
+/// `scancraft_pipeline::room_light`).
+const ROOM_LIGHT_CAMERA: f32 = 3000.0;
+
+/// Whether the room-light hint (`TrackingStatus::room_light`) may be shown with these camera
+/// settings. The test is an absolute IR brightness measured at 3000 us / gain 1: a raised
+/// exposure or gain (the slider, the scanner's + / −, the Dark or Face preset) brightens the IR
+/// image by itself, so a dark room would read as room light while the thin depth comes from the
+/// exposure. Above the measured level (with a little room) the hint stays off; below it the
+/// test is only stricter.
+pub(crate) fn room_light_hint(status: &scancraft_slam::TrackingStatus, config: &scancraft_driver::ScanConfig) -> bool {
+    status.room_light && (config.depth_exposure_us as f32 * config.depth_gain.max(1) as f32) <= ROOM_LIGHT_CAMERA * 1.25
+}
+
 /// Marker-placed depth faster than the fusion limit (`TrackingStatus::too_fast_to_fuse`): the
 /// pose is followed, the frames add no points.
 pub(crate) const TOO_FAST_TO_FUSE: &str = "Slow down · too fast to add points";
@@ -1536,7 +1550,7 @@ pub(crate) fn tracking_pill_locating(status: Option<&scancraft_slam::TrackingSta
         // nothing is added at all. The room-light hint shows once the speed is fine.
         TrackingState::Idle | TrackingState::Slow if status.too_fast_to_fuse => Some((Tone::Warning, TOO_FAST_TO_FUSE)),
         TrackingState::Slow => Some((Tone::Warning, "Slow down · moving too fast")),
-        TrackingState::Idle | TrackingState::Tracking if status.room_light => Some((Tone::Warning, ROOM_LIGHT)),
+        TrackingState::Idle | TrackingState::Tracking if room_light_hint(status, config) => Some((Tone::Warning, ROOM_LIGHT)),
         TrackingState::Idle if pose_led(config) && status.pose_without_points => {
             Some((Tone::Warning, "No laser line points yet · aim the lines at the object"))
         }
@@ -1727,8 +1741,17 @@ mod tests {
             locating: false,
         };
         for tracking in [TrackingMode::Marker, TrackingMode::Feature] {
-            let full = ScanConfig { light: LightSource::FullFieldHd, tracking, ..ScanConfig::default() };
+            // The General preset's camera, where the room-light test was measured.
+            let full = ScanConfig { light: LightSource::FullFieldHd, tracking, depth_exposure_us: 3000, depth_gain: 1, ..ScanConfig::default() };
             assert_eq!(tracking_pill(Some(&status(TrackingState::Tracking, true, false)), &full), Some((Tone::Warning, ROOM_LIGHT)), "{tracking:?}");
+            // A raised exposure or gain brightens the IR image by itself: no room-light hint.
+            for (us, gain) in [(5100, 1), (3000, 2), (5400, 4), (42000, 1)] {
+                let raised = ScanConfig { depth_exposure_us: us, depth_gain: gain, ..full.clone() };
+                assert_eq!(tracking_pill(Some(&status(TrackingState::Tracking, true, false)), &raised), None, "{us} us / gain {gain}");
+                assert!(!room_light_hint(&status(TrackingState::Tracking, true, false), &raised));
+            }
+            let lower = ScanConfig { depth_exposure_us: 2000, depth_gain: 1, ..full.clone() };
+            assert_eq!(tracking_pill(Some(&status(TrackingState::Tracking, true, false)), &lower), Some((Tone::Warning, ROOM_LIGHT)));
             assert_eq!(tracking_pill(Some(&status(TrackingState::Idle, true, false)), &full), Some((Tone::Warning, ROOM_LIGHT)), "{tracking:?}");
             assert_eq!(tracking_pill(Some(&status(TrackingState::Tracking, false, false)), &full), None);
             // The speed wins over the room light: slowing down helps at once, and above the

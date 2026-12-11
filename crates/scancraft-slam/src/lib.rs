@@ -1278,7 +1278,11 @@ impl Tracker {
         let conflict = depth.map_or(0.0, |(d, k)| self.visibility_conflict(&pose, d, k));
         // Dense marker-placed depth: a pose that sees through the model is followed, not fused.
         let refused = keep && !self.pose_led && self.config.dense_marker.as_ref().is_some_and(|r| conflict > r.max_conflict);
-        if refused {
+        // A track-only frame takes nothing from the model either: no carving. In a pass with
+        // `DepthTiming` the same depth is registered again where it is placed (one carve per
+        // frame, as `carve_unconfirmed` counts misses), and frames too fast to fuse or kept out
+        // by the live AI mask must not carve at all.
+        if refused && !self.track_only {
             self.carve_unconfirmed(&pose, depth);
         }
         let keep = keep && !refused;
@@ -3086,6 +3090,33 @@ mod tests {
         }
         assert_eq!(tracker.registration_model.len(), before, "nothing carved");
         assert_eq!(tracker.keyframes().len(), 1);
+    }
+
+    #[test]
+    fn a_refused_track_only_frame_carves_nothing() {
+        // `register_track_only` promises to take nothing from the model: a refused frame there
+        // (the IR-instant registration of a `DepthTiming` pass, a frame too fast to fuse, one the
+        // live AI mask keeps out) must not carve, or a placed frame carves twice.
+        let rules = DenseMarkerFusion { refine: None, ..DenseMarkerFusion::default() };
+        let mut tracker = Tracker::new();
+        tracker.use_dense_marker_fusion(&rules);
+        let cloud = |d: &DepthMap| d.to_point_cloud_with(&BackProjection::filtered(150.0, 400.0));
+        let with_box = sloped_wall_depth(true);
+        tracker.register_with(&cloud(&with_box), Some(&with_box), fixed(Transform::default()));
+        let before = tracker.registration_model.len();
+        let gone = sloped_wall_depth(false);
+        let moved = Transform { translation: Vec3::new(6.0, 0.0, 0.0), ..Transform::default() };
+        for i in 0..3 {
+            let s = tracker.register_track_only(&cloud(&gone), Some(&gone), fixed(moved));
+            assert!(s.visibility_conflict > 0.12, "frame {i}: conflict {}", s.visibility_conflict);
+            assert_eq!(s.current_pose.translation, moved.translation, "the pose is still followed");
+        }
+        assert_eq!(tracker.registration_model.len(), before, "nothing carved");
+        assert_eq!(tracker.keyframes().len(), 1);
+        // The same frame registered to be fused carves the one-frame stray as before.
+        tracker.register_with(&cloud(&gone), Some(&gone), fixed(moved));
+        let s = tracker.register_with(&cloud(&gone), Some(&gone), fixed(moved));
+        assert!(s.visibility_conflict < 0.05, "carved by the fused registration: {}", s.visibility_conflict);
     }
 
     #[test]

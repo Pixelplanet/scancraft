@@ -9,6 +9,11 @@
 //! HID notes §9.1). Here one task sends at a time, in order; per parameter kind only the newest
 //! value waits, and a kind goes out at most once per [`MIN_INTERVAL`]. Different kinds (exposure
 //! and gain set together) do not wait for each other. The newest value is always sent last.
+//!
+//! Values are pushed only during a capture (the scanner takes them live there; otherwise the
+//! next start sends them from the scan settings). When the capture ends, [`ParamSender::clear`]
+//! drops what still waits, so a value held back by the interval does not reach an idle scanner
+//! after Stop as a write the capture never made.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -32,6 +37,9 @@ struct State {
     last_sent: Vec<(Kind, Instant)>,
     /// A send task runs (it ends when nothing is pending).
     running: bool,
+    /// Counts [`ParamSender::clear`] calls: a value taken for sending before a clear is not sent
+    /// once the device lock is had after it.
+    generation: u64,
 }
 
 /// See the module documentation. Cheap to clone; clones share the queue.
@@ -41,6 +49,15 @@ pub struct ParamSender {
 }
 
 impl ParamSender {
+    /// Drops every value that waits, also one already taken for sending that has not reached the
+    /// scanner yet (the capture ended: the next start sends the scan settings).
+    pub fn clear(&self) {
+        if let Ok(mut s) = self.state.lock() {
+            s.pending.clear();
+            s.generation += 1;
+        }
+    }
+
     /// Queues `param` for `device`: replaces an unsent value of the same kind, and starts the send
     /// task when none runs. A failed send is reported as [`DeviceEvent::ParameterFailed`].
     pub fn push(&self, rt: &Runtime, device: SharedDevice, param: DeviceParam, events: mpsc::Sender<DeviceEvent>) {
@@ -59,7 +76,7 @@ impl ParamSender {
         let state = Arc::clone(&self.state);
         rt.spawn(async move {
             loop {
-                let (due, wait) = {
+                let (due, wait, generation) = {
                     let Ok(mut s) = state.lock() else { return };
                     if s.pending.is_empty() {
                         s.running = false;
@@ -87,10 +104,15 @@ impl ParamSender {
                         s.last_sent.retain(|(x, _)| *x != k);
                         s.last_sent.push((k, now));
                     }
-                    (due, wait)
+                    (due, wait, s.generation)
                 };
                 for (device, param) in due {
-                    if let Err(e) = device.lock().await.set_parameter(param).await {
+                    let mut device = device.lock().await;
+                    // Cleared while waiting for the device (Stop holds it): not sent.
+                    if state.lock().map_or(true, |s| s.generation != generation) {
+                        continue;
+                    }
+                    if let Err(e) = device.set_parameter(param).await {
                         let _ = events.send(DeviceEvent::ParameterFailed(e.to_string())).await;
                     }
                 }

@@ -81,6 +81,12 @@ processed, 44 of them in the first 4 s after the start; average 5.8 Hz instead o
   so (`TrackingStatus::too_fast_to_fuse`: pill "Slow down · too fast to add points", status bar
   "Tracking (too fast to add points)"), and both speed messages take precedence over the
   room-light hint, which shows once the speed is fine.
+- **Second integration review:** a track-only registration carves nothing (it carved before:
+  in a pass with depth timing every refused frame carved twice, once at its IR instant and once
+  where it was placed, and frames too fast to fuse or kept out by the live AI mask carved too;
+  test `a_refused_track_only_frame_carves_nothing`). The room-light hint stays off while the
+  camera is brighter than the measured 3000 us x gain 1 (+25 %): a raised exposure or gain, or
+  the Dark / Face preset, brightens the IR image by itself (`ui_viewport::room_light_hint`).
 
 ## 4. Numbers
 
@@ -134,8 +140,12 @@ pose is now `lost` (it aligns by ICP against a slightly different model); before
 ## 7. Open
 
 - The start-up loss: 44 frames not processed in the first 4 s (this morning 0.3-1.0 s).
-- A refused frame (conflict gate) still shows "Tracking" with no message; with the lock-up gone
-  refusals are single frames, so no pill was added.
+- A refused frame (conflict gate) still shows "Tracking" with no message. The lock-up is not
+  gone for good: a stray that 3 frames saw (`confirmed_views`, e.g. the scanner held still for
+  about 0.5 s with a repeating room-light stray in one 2.5 mm voxel) counts as confirmed, no
+  refused frame carves it, and every later frame that sees through it is refused for the rest of
+  the pass. By the rule, not a code error; a pill for long refusal runs (or a decay of the view
+  count of surfels that later frames keep seeing through) would close it.
 - Rebuilds (discard, reload) do not repeat the carving of refused frames (they are not stored):
   the registration model after a rebuild can hold the strays again. The fused output is the same;
   only later conflict decisions of a continued pass can differ.
