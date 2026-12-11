@@ -108,7 +108,15 @@ change of any of bytes 8..15 as a press.
     (`is_down()` = byte 9, `key_time_ms()` = bytes 12..15). A press gives two events: down, up.
   - a release whose press was not seen (the press frame was replaced in the newest-frame slot
     before `KeyWatch` looked at it) is reported as a press (level forced to 1, the release's time)
-    followed by the release, with a log line saying so.
+    followed by the release, with a log line saying so. "Seen" means the frame before held a down
+    of the same code at most 30 s earlier on the scanner's clock (`RELEASE_WITHIN_MS`, agent/wifi's
+    limit, kept in the driver since the integration): a later release is a new press whose down
+    and the earlier release were both lost.
+  - Buttons reach the app only while a stream runs (the field is in the frame headers). Over
+    Wi-Fi the live preview does not restart on its own after a laser, VCSEL or Hybrid capture
+    (`stream_status::auto_preview_after_stop`), so after such a capture Play on the scanner does
+    nothing until Live Preview is clicked (or with `SCANCRAFT_WIFI_AUTO_PREVIEW=1`); the app says
+    so in a toast at the stop.
 - The driver sends nothing to the scanner and acts on no key. The app
   (`apps/scancraft/src/scanner_buttons.rs`, user's decision of 2026-12-11) acts on the press
   only, never on the release, and shows each action in a toast:
@@ -117,7 +125,8 @@ change of any of bytes 8..15 as a press.
     is open, or for the first capture of a session (Start Capture then opens Scan Setup) it starts
     nothing and the toast gives the reason. During a capture: Stop Capture. While a capture starts
     or stops, or the preview starts: ignored with a toast. A Play less than 1 s after the last
-    one by the scanner's key time is ignored (the double ▶ of 2026-12-11: 670 ms press to press).
+    one that started or stopped a capture, by the scanner's key time, is ignored (the double ▶ of
+    2026-12-11: 670 ms press to press); an ignored or refused Play opens no such window.
     Behind any dialog or question (close / quit, Save Project, project lock, save conflict,
     recovery, unsaved recordings, AI models, Delete Marker Map), an open file dialog or another
     running operation it starts nothing ("answer the question on the screen first"); a refusal

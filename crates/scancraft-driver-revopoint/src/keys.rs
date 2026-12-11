@@ -9,6 +9,17 @@ use scancraft_driver::ScannerKey;
 /// (rvcore 0x180113840) stores the value of the first two frames of a stream without acting on it.
 const BASELINE_FRAMES: u32 = 2;
 
+/// The longest hold a release is taken as the end of: a release of the code whose down the
+/// frame before showed more than this earlier (scanner clock) ends a hold no one makes (the
+/// longest seen at the scanner was 3.4 s), so both the earlier release and this press's down were
+/// lost, and it is reported as a new press (agent/wifi's rule, kept in the driver).
+const RELEASE_WITHIN_MS: u32 = 30_000;
+
+/// The scanner's press time in bytes 12..15 of the field (ms, little-endian).
+fn key_time(key: &[u8; 8]) -> u32 {
+    u32::from_le_bytes([key[4], key[5], key[6], key[7]])
+}
+
 /// Watches one stream's button field.
 pub(crate) struct KeyWatch {
     /// What the log calls the stream ("fmt 3/type 4 DepthIrPair 640x512").
@@ -27,7 +38,8 @@ impl KeyWatch {
     /// report: a field different from the frame before, after the first [`BASELINE_FRAMES`] frames
     /// (the value a stream starts with is the press before it: the field holds the last press).
     ///
-    /// A release (level 0) whose press was not seen first is reported as the press, then the
+    /// A release (level 0) whose press was not seen first (the frame before was not a down of the
+    /// same code at most [`RELEASE_WITHIN_MS`] earlier) is reported as the press, then the
     /// release. The transport shows this watch every frame as it arrives ([`KeyTap`]), so this is
     /// only the fallback for a down state no frame that reached the host carried (frames the
     /// scanner could not send, packets lost on the link, a press shorter than a frame). Before the
@@ -55,7 +67,7 @@ impl KeyWatch {
             previous.map_or_else(|| "-".to_string(), |p| hex(&p))
         );
         let report = ScannerKey { code: key[0], raw: key, device_ms: device_ms as u64 };
-        let press_seen = previous.is_some_and(|p| p[0] == key[0] && p[1] == 1);
+        let press_seen = previous.is_some_and(|p| p[0] == key[0] && p[1] == 1 && key_time(&key).wrapping_sub(key_time(&p)) <= RELEASE_WITHIN_MS);
         if key[0] != 0 && key[1] == 0 && !press_seen {
             let mut down = key;
             down[1] = 1;
@@ -155,6 +167,27 @@ mod tests {
         let plus_up = [0x73, 0, 0, 0, 2, 0, 0, 0];
         assert_eq!(w.observe(Some(plus_down), 5).len(), 1);
         assert_eq!(w.observe(Some(plus_up), 6).len(), 1);
+    }
+
+    /// A release more than 30 s (scanner clock) after the down of the same code the frame before
+    /// showed is a new press whose down was missed (and the earlier release too): press, then
+    /// release. Within 30 s it ends that hold.
+    #[test]
+    fn a_release_long_after_the_same_down_is_a_new_press() {
+        let mut w = KeyWatch::new("test".into());
+        w.observe(Some([0; 8]), 1);
+        w.observe(Some([0; 8]), 2);
+        let t = |ms: u32| ms.to_le_bytes();
+        let field = |level: u8, ms: u32| { let b = t(ms); [0x72, level, 0, 0, b[0], b[1], b[2], b[3]] };
+        assert_eq!(w.observe(Some(field(1, 10_000)), 3).len(), 1);
+        assert_eq!(w.observe(Some(field(0, 40_000)), 4).len(), 1, "a 30 s hold still ends its press");
+        assert_eq!(w.observe(Some(field(1, 50_000)), 5).len(), 1);
+        let k = w.observe(Some(field(0, 80_001)), 6);
+        assert_eq!(k.len(), 2, "{k:?}");
+        assert!(k[0].is_down() && k[0].key_time_ms() == 80_001 && !k[1].is_down());
+        // Across the wrap of the scanner clock the hold is measured as well.
+        assert_eq!(w.observe(Some(field(1, u32::MAX - 100)), 7).len(), 1);
+        assert_eq!(w.observe(Some(field(0, 200)), 8).len(), 1, "301 ms across the wrap");
     }
 
     /// The tap sends every report of its watch: a release without its press reaches the channel

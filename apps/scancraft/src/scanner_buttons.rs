@@ -5,7 +5,8 @@
 //!   next-pass choice); when Start Capture would not start or would first ask for the setup, it
 //!   starts nothing and the toast gives the reason. During a capture it is Stop Capture. While a
 //!   stream starts or stops it is ignored. A second Play within [`PLAY_DEBOUNCE_MS`] of the last
-//!   one (by the scanner's own press time) is ignored, so a double press does not start and stop.
+//!   one that started or stopped a capture (by the scanner's own press time) is ignored, so a
+//!   double press does not start and stop; an ignored or refused Play starts no such window.
 //! - **+ / −**: one step up / down of the setting they change now ([`StepTarget`]), through the
 //!   same path as that setting's slider in the Camera View ([`ScanCraftApp::change_camera`],
 //!   [`ScanCraftApp::change_laser`]): live where the link takes it during a capture, else at the
@@ -18,7 +19,9 @@
 //!   the others; where that cannot change, the first setting that can (decided 2026-12-11).
 //!
 //! Only the press (button down) acts; the release only goes to the log. Buttons arrive only while
-//! a stream (preview or capture) runs.
+//! a stream (preview or capture) runs: over Wi-Fi the live preview does not restart on its own
+//! after a laser, VCSEL or Hybrid capture, so Play does nothing until Live Preview is clicked
+//! (the app says so in a toast at the stop, [`ScanCraftApp::preview_after_stop`]).
 
 use crate::app::{Capture, ScanCraftApp};
 use crate::model::Stage;
@@ -134,9 +137,11 @@ impl ScanCraftApp {
             log::info!("scanner button: Play ignored ({} ms after the last Play)", at.wrapping_sub(self.last_play_key_ms.unwrap_or(at)));
             return;
         }
-        self.last_play_key_ms = Some(at);
+        // The guard starts only at a Play that starts or stops a capture: a Play that was ignored
+        // or refused (still starting, a question open) must not swallow the retry a moment later.
         match self.capture {
             Capture::Running | Capture::Paused => {
+                self.last_play_key_ms = Some(at);
                 self.stop_scan();
                 self.key_toast("Scanner button: Play · stopping the capture".into());
             }
@@ -155,6 +160,7 @@ impl ScanCraftApp {
                     let status_before = self.status.clone();
                     self.start_scan_from_ui();
                     if self.capture == Capture::Starting {
+                        self.last_play_key_ms = Some(at);
                         self.key_toast("Scanner button: Play · starting the capture".into());
                     } else if self.capture == Capture::Idle {
                         // A refusal of the start itself (an AI model job replacing the engines,

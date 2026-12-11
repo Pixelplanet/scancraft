@@ -1023,6 +1023,10 @@ impl Drop for TestWorkRoot {
 }
 
 /// Marks the connect message that says the laser modes are off over this USB link.
+/// The toast when the live preview stays off after a capture over Wi-Fi
+/// ([`ScanCraftApp::preview_after_stop`]).
+pub(crate) const WIFI_PREVIEW_OFF_HINT: &str = "Live preview stays off over Wi-Fi after this capture · click Live Preview: the scanner's Play button works only while it runs";
+
 const LASER_OFF_OVER_USB: &str = "Cross Lines and Single Line are not available";
 
 /// "Connected to POP 4 (USB)", with the reason when the link leaves out the laser modes the
@@ -1711,6 +1715,27 @@ impl ScanCraftApp {
         log::info!("live preview: starts on its own");
         self.start_preview();
         self.preview_auto = self.preview_starting;
+    }
+
+    /// After a capture stopped: the live preview starts on its own
+    /// ([`crate::stream_status::auto_preview_after_stop`]), except with
+    /// `SCANCRAFT_NO_AUTO_PREVIEW` and over Wi-Fi after a capture in another light source than
+    /// Full-field HD. Then a toast says so: the scanner's Play button starts a capture only from
+    /// the live preview, and with no stream running the scanner's buttons do not even reach the
+    /// app (they are read from the frame headers), so a Play there does nothing at all.
+    pub(crate) fn preview_after_stop(&mut self, light: scancraft_driver::LightSource) {
+        let transport = self.connection.as_ref().map(|c| c.info.active_transport.clone());
+        let wifi_switch = crate::stream_status::wifi_auto_preview_from_env();
+        if self.no_auto_preview {
+            log::info!("SCANCRAFT_NO_AUTO_PREVIEW: no live preview after the capture stop");
+        } else if transport.as_ref().is_some_and(|t| !crate::stream_status::auto_preview_after_stop(false, t, light, wifi_switch)) {
+            log::info!("live preview: not started on its own after a {light:?} capture over Wi-Fi (SCANCRAFT_WIFI_AUTO_PREVIEW=1 starts it)");
+            if self.toast_action.is_none() || self.current_toast().is_none() {
+                self.show_toast(WIFI_PREVIEW_OFF_HINT);
+            }
+        } else {
+            self.auto_start_preview();
+        }
     }
 
     pub fn stop_preview(&mut self) {
@@ -2796,6 +2821,9 @@ impl ScanCraftApp {
                     self.say(Tone::Error, format!("Capture failed: {e}"));
                 }
                 DeviceEvent::ScanStopped => {
+                    // The capture's own light source (a continued pass runs on its own), read
+                    // before `finish_capture` forgets it.
+                    let stopped_light = self.settings_light();
                     let map_capture = self.marker_maps.end_capture();
                     let stopped = self.active_pass;
                     // Still looking for its place: nothing of this capture was fused.
@@ -2814,15 +2842,7 @@ impl ScanCraftApp {
                     } else {
                         self.say(Tone::Normal, format!("Capture stopped · {}", point_count(points)));
                     }
-                    let transport = self.connection.as_ref().map(|c| c.info.active_transport.clone());
-                    let wifi_switch = crate::stream_status::wifi_auto_preview_from_env();
-                    if self.no_auto_preview {
-                        log::info!("SCANCRAFT_NO_AUTO_PREVIEW: no live preview after the capture stop");
-                    } else if transport.as_ref().is_some_and(|t| !crate::stream_status::auto_preview_after_stop(false, t, self.scan_config.light, wifi_switch)) {
-                        log::info!("live preview: not started on its own after a {:?} capture over Wi-Fi (SCANCRAFT_WIFI_AUTO_PREVIEW=1 starts it)", self.scan_config.light);
-                    } else {
-                        self.auto_start_preview();
-                    }
+                    self.preview_after_stop(stopped_light);
                 }
                 DeviceEvent::ScanWorkerEnded { pass, segment, reason } => {
                     // Every worker ends after a stop (that is how a stop ends it); one that ends
@@ -11712,6 +11732,59 @@ mod tests {
         app.on_scanner_key(button(PLAY, true, 3_000));
         assert_eq!(app.capture, Capture::Idle);
         assert_eq!(toast_text(&app), "Scanner button: Play ignored: the live preview is not running");
+    }
+
+    /// A Play that was ignored (the preview still starting) does not start the double-press
+    /// window: the retry 500 ms later, once the preview runs, starts the capture.
+    #[test]
+    fn scanner_button_play_retry_after_an_ignored_press_acts() {
+        let (mut app, _keys) = previewing_with_buttons();
+        app.setup_seen = true;
+        app.previewing = false;
+        app.preview_starting = true;
+        app.on_scanner_key(button(PLAY, true, 1_000));
+        assert_eq!(toast_text(&app), "Scanner button: Play ignored: the live preview is still starting");
+        app.preview_starting = false;
+        app.previewing = true;
+        app.on_scanner_key(button(PLAY, true, 1_500));
+        assert_eq!(app.capture, Capture::Starting, "the retry is a new press");
+        assert_eq!(toast_text(&app), "Scanner button: Play · starting the capture");
+        // Inside the window of the press that started it a Play is dropped as a double press, and
+        // a dropped press does not move the window.
+        pump_until(&mut app, "the capture", &|a| a.capture == Capture::Running);
+        app.on_scanner_key(button(PLAY, true, 2_400));
+        assert_eq!(app.capture, Capture::Running, "within 1 s of the press that started it");
+        app.on_scanner_key(button(PLAY, true, 2_600));
+        assert_eq!(app.capture, Capture::Stopping, "1.1 s after the start: the stop");
+        pump_until(&mut app, "the stop", &|a| a.capture == Capture::Idle);
+        pump_until(&mut app, "the preview again", &|a| a.previewing);
+        app.stop_preview();
+    }
+
+    /// Over Wi-Fi the preview stays off after a capture in another light source than Full-field
+    /// HD, and the toast says the scanner's Play needs it (no stream: no button reaches the app).
+    #[test]
+    fn no_preview_after_a_wifi_laser_capture_says_play_needs_it() {
+        use scancraft_driver::LightSource;
+        let (mut app, _keys) = previewing_with_buttons();
+        app.no_auto_preview = false;
+        app.stop_preview();
+        app.connection.as_mut().unwrap().info.active_transport = DeviceTransport::WiFi { ip: "10.0.0.2".into(), control_port: 80, data_port: 1, imu_port: 2 };
+        app.toast = None;
+        if !crate::stream_status::wifi_auto_preview_from_env() {
+            for light in [LightSource::CrossLines, LightSource::SingleLine, LightSource::VcselRapid, LightSource::HybridHd] {
+                app.toast = None;
+                app.preview_after_stop(light);
+                assert!(!app.preview_starting && !app.previewing, "{light:?}: no preview over Wi-Fi");
+                assert_eq!(toast_text(&app), WIFI_PREVIEW_OFF_HINT, "{light:?}");
+            }
+        }
+        app.toast = None;
+        app.preview_after_stop(LightSource::FullFieldHd);
+        assert!(app.preview_starting || app.previewing, "after Full-field HD the preview starts");
+        assert_ne!(toast_text(&app), WIFI_PREVIEW_OFF_HINT);
+        pump_until(&mut app, "the preview", &|a| a.previewing);
+        app.stop_preview();
     }
 
     /// During a capture + / − go by the light source that runs: Continue This Pass runs on the
