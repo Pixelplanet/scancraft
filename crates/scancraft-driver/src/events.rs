@@ -53,7 +53,30 @@ impl ScannerKey {
     pub fn key_time_ms(&self) -> u32 {
         u32::from_le_bytes([self.raw[4], self.raw[5], self.raw[6], self.raw[7]])
     }
+
+    /// Whether this change is a press, given the change reported before it (`None`: none yet).
+    /// A down is a press. A release is the end of the press before it when that was a down of the
+    /// same button at most [`RELEASE_WITHIN_MS`] earlier on the scanner's clock; any other release
+    /// is a press whose down state no frame that reached the driver showed (the down lasts only
+    /// 110-320 ms, a few frames), so it counts as the press. Code 0 (no press since the scanner
+    /// started) is never a press.
+    pub fn is_press_after(&self, previous: Option<&ScannerKey>) -> bool {
+        if self.code == 0 {
+            return false;
+        }
+        if self.is_down() {
+            return true;
+        }
+        let releases_previous = previous.is_some_and(|p| {
+            p.is_down() && p.code == self.code && self.key_time_ms().wrapping_sub(p.key_time_ms()) <= RELEASE_WITHIN_MS
+        });
+        !releases_previous
+    }
 }
+
+/// The longest hold [`ScannerKey::is_press_after`] takes a release for the end of the press
+/// reported before it (the longest hold seen at the scanner was 3.4 s).
+pub const RELEASE_WITHIN_MS: u32 = 30_000;
 
 /// Revo Scan's key map (raw code -> button), see [`ScannerButton`].
 pub fn button_for_code(code: u8) -> Option<ScannerButton> {
@@ -184,6 +207,25 @@ mod tests {
         assert_eq!(button_for_code(0), None);
         let key = ScannerKey { code: 0x9E, raw: [0x9E, 0, 0, 0, 0x61, 0x70, 0xd5, 0xbd], device_ms: 5 };
         assert_eq!(key.button(), Some(ScannerButton::M));
+    }
+
+    /// A release without its down (the down's frames never reached the driver) is the press;
+    /// the release of a press that was seen is not a second one.
+    #[test]
+    fn a_release_without_its_down_is_the_press() {
+        let key = |code: u8, level: u8, t: u32| {
+            let b = t.to_le_bytes();
+            ScannerKey { code, raw: [code, level, 0, 0, b[0], b[1], b[2], b[3]], device_ms: t as u64 }
+        };
+        let down = key(0x73, 1, 1_000);
+        assert!(down.is_press_after(None));
+        assert!(!key(0x73, 0, 4_419).is_press_after(Some(&down)), "its release");
+        assert!(key(0x73, 0, 4_419).is_press_after(None), "a release with nothing before it");
+        assert!(key(0x72, 0, 1_200).is_press_after(Some(&down)), "the release of another button");
+        assert!(key(0x73, 0, 900_000).is_press_after(Some(&down)), "a release long after: a new press whose down was missed");
+        assert!(key(0x73, 0, 5_000).is_press_after(Some(&key(0x73, 0, 4_419))), "a second release in a row");
+        assert!(!key(0x73, 0, 10).is_press_after(Some(&key(0x73, 1, u32::MAX - 5))), "the scanner clock wraps");
+        assert!(!key(0, 0, 5).is_press_after(None) && !key(0, 1, 5).is_press_after(None), "code 0 is no press");
     }
 
     #[test]

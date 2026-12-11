@@ -263,6 +263,7 @@ pub enum DeviceParam {
 pub struct FrameDropCounters {
     device_unsent: std::sync::atomic::AtomicU64,
     latest_replaced: std::sync::atomic::AtomicU64,
+    packet_replaced: std::sync::atomic::AtomicU64,
 }
 
 /// A [`FrameDropCounters`] reading.
@@ -275,14 +276,19 @@ pub struct FrameDrops {
     /// Decoded frames replaced in the newest-frame slot before the frame thread took them (only
     /// the newest frame is turned into a sensor frame; an older one is dropped here).
     pub latest_replaced: u64,
+    /// Received packets replaced in the packet slot before the decode thread took them (links
+    /// that decode on a thread of their own after the read, POP 4 over Wi-Fi; 0 elsewhere). Such
+    /// a packet is in the raw recording but was never decoded.
+    pub packet_replaced: u64,
 }
 
 impl FrameDropCounters {
-    /// Zeroes both counters (a new stream start starts a new session).
+    /// Zeroes every counter (a new stream start starts a new session).
     pub fn reset(&self) {
         use std::sync::atomic::Ordering::Relaxed;
         self.device_unsent.store(0, Relaxed);
         self.latest_replaced.store(0, Relaxed);
+        self.packet_replaced.store(0, Relaxed);
     }
 
     /// One frame could not be sent to the app (queue full).
@@ -295,11 +301,17 @@ impl FrameDropCounters {
         self.latest_replaced.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// One received packet was replaced before it was decoded.
+    pub fn count_packet_replaced(&self) {
+        self.packet_replaced.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
     pub fn snapshot(&self) -> FrameDrops {
         use std::sync::atomic::Ordering::Relaxed;
         FrameDrops {
             device_unsent: self.device_unsent.load(Relaxed),
             latest_replaced: self.latest_replaced.load(Relaxed),
+            packet_replaced: self.packet_replaced.load(Relaxed),
         }
     }
 }

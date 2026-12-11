@@ -50,6 +50,29 @@ impl KeyWatch {
     }
 }
 
+/// A stream's [`KeyWatch`] with the channel its changes go to. The media transport calls
+/// [`KeyTap::observe`] for every frame as it arrives, before the frame waits in a newest-frame
+/// slot (or a packet slot) where a newer one may replace it, and also while the stream is paused:
+/// a short press holds the down state for only 110-320 ms, a few frames.
+pub(crate) struct KeyTap {
+    watch: std::sync::Mutex<KeyWatch>,
+    tx: tokio::sync::broadcast::Sender<ScannerKey>,
+}
+
+impl KeyTap {
+    pub(crate) fn new(stream: String, tx: tokio::sync::broadcast::Sender<ScannerKey>) -> Self {
+        Self { watch: std::sync::Mutex::new(KeyWatch::new(stream)), tx }
+    }
+
+    /// One frame's button field (`None`: the frame had no header).
+    pub(crate) fn observe(&self, key: Option<[u8; 8]>, device_ms: u32) {
+        let change = self.watch.lock().ok().and_then(|mut w| w.observe(key, device_ms));
+        if let Some(change) = change {
+            let _ = self.tx.send(change);
+        }
+    }
+}
+
 /// `b8=0x9e b9=0x00 b10..11=00 00 b12..15=61 70 d5 bd button=M`.
 pub(crate) fn describe(key: &[u8; 8]) -> String {
     let button = scancraft_driver::button_for_code(key[0]).map_or_else(|| "-".to_string(), |b| format!("{b:?}"));

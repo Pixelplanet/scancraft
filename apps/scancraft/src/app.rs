@@ -707,6 +707,9 @@ pub struct ScanCraftApp {
     stream_said: Option<String>,
     /// When the last scanner-button toast was shown (at most one a second).
     pub(crate) key_toast_at: Option<Instant>,
+    /// The scanner button change reported before (a release is a press only when its down was
+    /// missed, [`scancraft_driver::ScannerKey::is_press_after`]).
+    last_scanner_key: Option<scancraft_driver::ScannerKey>,
     /// `SCANCRAFT_NO_AUTO_PREVIEW=1` (session plan P3): no live preview of its own after a
     /// capture stopped.
     pub no_auto_preview: bool,
@@ -1086,6 +1089,7 @@ impl ScanCraftApp {
             notes_rx,
             stream_said: None,
             key_toast_at: None,
+            last_scanner_key: None,
             no_auto_preview: crate::stream_status::no_auto_preview_from_env(),
             #[cfg(test)]
             ended_streams: Vec::new(),
@@ -1589,11 +1593,17 @@ impl ScanCraftApp {
     fn on_scanner_key(&mut self, key: scancraft_driver::ScannerKey) {
         let name = crate::stream_status::button_name(&key);
         let raw: Vec<String> = key.raw.iter().map(|b| format!("{b:02x}")).collect();
-        let level = if key.is_down() { "down" } else { "up" };
+        let press = key.is_press_after(self.last_scanner_key.as_ref());
+        self.last_scanner_key = Some(key);
+        let level = match (key.is_down(), press) {
+            (true, _) => "down",
+            (false, true) => "up without its down (counted as the press)",
+            (false, false) => "up",
+        };
         log::info!("scanner button: {name} {level} (code 0x{:02x}, field {}, key time {} ms, device {} ms); no action yet", key.code, raw.join(" "), key.key_time_ms(), key.device_ms);
         let choice_shown = self.toast_action.is_some() && self.current_toast().is_some();
         let too_soon = self.key_toast_at.is_some_and(|at| at.elapsed() < Duration::from_secs(1));
-        if key.code == 0 || !key.is_down() || choice_shown || too_soon {
+        if !press || choice_shown || too_soon {
             return;
         }
         self.key_toast_at = Some(Instant::now());
@@ -2759,8 +2769,12 @@ impl ScanCraftApp {
                     } else {
                         self.say(Tone::Normal, format!("Capture stopped · {}", point_count(points)));
                     }
+                    let transport = self.connection.as_ref().map(|c| c.info.active_transport.clone());
+                    let wifi_switch = crate::stream_status::wifi_auto_preview_from_env();
                     if self.no_auto_preview {
                         log::info!("SCANCRAFT_NO_AUTO_PREVIEW: no live preview after the capture stop");
+                    } else if transport.as_ref().is_some_and(|t| !crate::stream_status::auto_preview_after_stop(false, t, self.scan_config.light, wifi_switch)) {
+                        log::info!("live preview: not started on its own after a {:?} capture over Wi-Fi (SCANCRAFT_WIFI_AUTO_PREVIEW=1 starts it)", self.scan_config.light);
                     } else {
                         self.auto_start_preview();
                     }
@@ -11124,9 +11138,16 @@ mod tests {
         app.show_toast("before");
         app.on_scanner_key(press(0));
         assert_eq!(toast(&app), "before");
-        // A release only goes to the log.
+        // The release of a press that was seen only goes to the log.
+        app.on_scanner_key(press(0x72));
+        app.show_toast("before");
+        app.key_toast_at = None;
         app.on_scanner_key(scancraft_driver::ScannerKey { code: 0x72, raw: [0x72, 0, 0, 0, 0x62, 0x70, 0xd5, 0xbd], device_ms: 1100 });
         assert_eq!(toast(&app), "before");
+        // A release whose down never arrived (lost frames, a press shorter than a frame) is the press.
+        app.on_scanner_key(scancraft_driver::ScannerKey { code: 0x9E, raw: [0x9E, 0, 0, 0, 0x90, 0x70, 0xd5, 0xbd], device_ms: 1300 });
+        assert_eq!(toast(&app), "Scanner button: M (no action yet)");
+        app.key_toast_at = None;
         // A toast that offers a choice keeps its choice.
         app.show_choice_toast("Choose Object", ToastAction::ChooseObject(CleanTarget::Pass(1)));
         app.on_scanner_key(press(0x72));

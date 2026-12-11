@@ -172,6 +172,9 @@ pub struct FrameCounts {
     pub device_unsent: u64,
     /// Decoded frames replaced in the driver's newest-frame slot before they were taken (lost).
     pub latest_replaced: u64,
+    /// Received packets replaced before the driver decoded them (POP 4 over Wi-Fi; lost, but in
+    /// the raw recording).
+    pub packet_replaced: u64,
     /// Frames received while paused (shown, not tracked).
     pub paused: u64,
     /// Frames held back from fusion by the live AI mask (no object locked, object lost, ...).
@@ -371,6 +374,7 @@ impl CaptureRecord {
             t.skipped_for_newer += f.skipped_for_newer;
             t.device_unsent += f.device_unsent;
             t.latest_replaced += f.latest_replaced;
+            t.packet_replaced += f.packet_replaced;
             t.paused += f.paused;
             t.ai_held += f.ai_held;
             t.processed += f.processed;

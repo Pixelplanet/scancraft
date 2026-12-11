@@ -190,6 +190,31 @@ pub fn no_auto_preview_from_env() -> bool {
     flag_on(std::env::var("SCANCRAFT_NO_AUTO_PREVIEW").ok().as_deref())
 }
 
+/// `SCANCRAFT_WIFI_AUTO_PREVIEW=1`: the automatic live preview after a capture stop also over
+/// Wi-Fi when the capture used another light source than Full-field HD
+/// ([`auto_preview_after_stop`]). Off unless set.
+pub fn wifi_auto_preview_from_env() -> bool {
+    flag_on(std::env::var("SCANCRAFT_WIFI_AUTO_PREVIEW").ok().as_deref())
+}
+
+/// Whether a capture that stopped starts the live preview on its own. Never with
+/// `SCANCRAFT_NO_AUTO_PREVIEW`. Over Wi-Fi only after a Full-field HD capture (or with
+/// `wifi_switch`, `SCANCRAFT_WIFI_AUTO_PREVIEW`): the preview is Full-field HD with the colour
+/// stream, so after a laser, VCSEL or Hybrid capture it adds a format switch (the scanner reloads
+/// its DSP), a depth and an RGB stream start, and the switch back at the next capture, on the
+/// link where stream starts and stops wedged the media server before (HANDOFF §3). The automatic
+/// preview was tested over USB only (`docs/reports/2026-12-11-wifi-from-usb.md`, item 6); before it,
+/// Wi-Fi started the preview on a click, which it still does.
+pub fn auto_preview_after_stop(no_auto: bool, transport: &scancraft_driver::DeviceTransport, light: scancraft_driver::LightSource, wifi_switch: bool) -> bool {
+    if no_auto {
+        return false;
+    }
+    match transport {
+        scancraft_driver::DeviceTransport::WiFi { .. } => light == scancraft_driver::LightSource::FullFieldHd || wifi_switch,
+        _ => true,
+    }
+}
+
 pub fn flag_on(value: Option<&str>) -> bool {
     value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
 }
@@ -197,6 +222,23 @@ pub fn flag_on(value: Option<&str>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// After a stop the preview starts on its own over USB and the simulator, over Wi-Fi only
+    /// after a Full-field HD capture or with the switch; never with SCANCRAFT_NO_AUTO_PREVIEW.
+    #[test]
+    fn the_preview_after_a_stop_depends_on_link_and_light() {
+        use scancraft_driver::{DeviceTransport, LightSource};
+        let wifi = DeviceTransport::WiFi { ip: "10.0.0.2".into(), control_port: 80, data_port: 1, imu_port: 2 };
+        let usb = DeviceTransport::Usb { vid: 0x2b7e, pid: 1, serial: None, control_interface: 0, stream_endpoint: 0 };
+        let sim = DeviceTransport::Virtual { name: "sim".into() };
+        for light in [LightSource::FullFieldHd, LightSource::CrossLines, LightSource::VcselRapid, LightSource::HybridHd] {
+            assert!(auto_preview_after_stop(false, &usb, light, false), "{light:?} over USB");
+            assert!(auto_preview_after_stop(false, &sim, light, false), "{light:?} simulator");
+            assert!(auto_preview_after_stop(false, &wifi, light, true), "{light:?} over Wi-Fi with the switch");
+            assert_eq!(auto_preview_after_stop(false, &wifi, light, false), light == LightSource::FullFieldHd, "{light:?} over Wi-Fi");
+            assert!(!auto_preview_after_stop(true, &usb, light, true) && !auto_preview_after_stop(true, &wifi, light, true), "{light:?} off");
+        }
+    }
 
     #[test]
     fn steps_before_the_lock_belong_to_someone_else() {
