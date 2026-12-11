@@ -705,8 +705,12 @@ pub struct ScanCraftApp {
     notes_rx: std::sync::mpsc::Receiver<crate::stream_status::StreamNote>,
     /// The status line a stream start said last: a step replaces it only while it is still shown.
     stream_said: Option<String>,
-    /// When the last scanner-button toast was shown (at most one a second).
+    /// When the last scanner-button toast was shown (a button without an action: at most one a
+    /// second).
     pub(crate) key_toast_at: Option<Instant>,
+    /// The scanner's press time of the last Play press (ms on its clock), for the double-press
+    /// guard (`scanner_buttons.rs`).
+    pub(crate) last_play_key_ms: Option<u32>,
     /// `SCANCRAFT_NO_AUTO_PREVIEW=1` (session plan P3): no live preview of its own after a
     /// capture stopped.
     pub no_auto_preview: bool,
@@ -1086,6 +1090,7 @@ impl ScanCraftApp {
             notes_rx,
             stream_said: None,
             key_toast_at: None,
+            last_play_key_ms: None,
             no_auto_preview: crate::stream_status::no_auto_preview_from_env(),
             #[cfg(test)]
             ended_streams: Vec::new(),
@@ -1578,26 +1583,6 @@ impl ScanCraftApp {
             self.say(Tone::Normal, line);
             self.stream_said = Some(self.status.clone());
         }
-    }
-
-    /// A press of one of the scanner's own buttons: logged, and shown as a toast. No button does
-    /// anything yet: what Play, M and + / − do is decided after the 2026-12-11 test session, which
-    /// finds out what the scanner reports for each press (docs/protocol/frame-header.md). The
-    /// toast is left out for code 0 (no press), for a release (each press reports its down and its
-    /// up), more than once a second, and while a toast offers a choice (it would take the choice
-    /// away); the log line is always written.
-    fn on_scanner_key(&mut self, key: scancraft_driver::ScannerKey) {
-        let name = crate::stream_status::button_name(&key);
-        let raw: Vec<String> = key.raw.iter().map(|b| format!("{b:02x}")).collect();
-        let level = if key.is_down() { "down" } else { "up" };
-        log::info!("scanner button: {name} {level} (code 0x{:02x}, field {}, key time {} ms, device {} ms); no action yet", key.code, raw.join(" "), key.key_time_ms(), key.device_ms);
-        let choice_shown = self.toast_action.is_some() && self.current_toast().is_some();
-        let too_soon = self.key_toast_at.is_some_and(|at| at.elapsed() < Duration::from_secs(1));
-        if key.code == 0 || !key.is_down() || choice_shown || too_soon {
-            return;
-        }
-        self.key_toast_at = Some(Instant::now());
-        self.show_toast(format!("Scanner button: {name} (no action yet)"));
     }
 
     /// Connect a recorded marker scan as the scanner (development, `--replay`).
@@ -11088,51 +11073,240 @@ mod tests {
         app.stop_preview();
     }
 
-    /// The scanner's buttons: each press the driver reports is named in a toast (and the log);
-    /// nothing else happens yet.
-    #[test]
-    fn scanner_buttons_show_a_toast_and_do_nothing_else() {
+    /// A scanner button report: `code`, pressed (`down`) or released, at scanner time `ms`.
+    fn button(code: u8, down: bool, ms: u32) -> scancraft_driver::ScannerKey {
+        let t = ms.to_le_bytes();
+        scancraft_driver::ScannerKey { code, raw: [code, down as u8, 0, 0, t[0], t[1], t[2], t[3]], device_ms: ms as u64 }
+    }
+
+    const PLAY: u8 = 0x72;
+    const PLUS: u8 = 0x73;
+    const MINUS: u8 = 0x8B;
+    const M_KEY: u8 = 0x9E;
+
+    fn toast_text(app: &ScanCraftApp) -> String {
+        app.toast.as_ref().map(|(m, _)| m.clone()).unwrap_or_default()
+    }
+
+    /// Polls the app until `done` (at most 60 s).
+    fn pump_until(app: &mut ScanCraftApp, what: &str, done: &dyn Fn(&ScanCraftApp) -> bool) {
+        let ctx = egui::Context::default();
+        let t0 = Instant::now();
+        while !done(app) {
+            assert!(t0.elapsed() < Duration::from_secs(60), "waited for {what}: {}", app.status);
+            app.poll_device_events();
+            app.poll_updates(&ctx);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// An app connected to the simulator with buttons, its live preview running.
+    fn previewing_with_buttons() -> (ScanCraftApp, tokio::sync::broadcast::Sender<scancraft_driver::ScannerKey>) {
         let mut app = app();
         let (device, keys) = scancraft_driver::MockDevice::new(DeviceTransport::Virtual { name: "buttons".into() }).with_keys();
         app.connect_device(Box::new(device), "mock");
-        let ctx = egui::Context::default();
-        let pump = |app: &mut ScanCraftApp, what: &str, done: &dyn Fn(&ScanCraftApp) -> bool| {
-            let t0 = Instant::now();
-            while !done(app) {
-                assert!(t0.elapsed() < Duration::from_secs(60), "waited for {what}: {}", app.status);
-                app.poll_device_events();
-                app.poll_updates(&ctx);
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        };
-        pump(&mut app, "the preview", &|a| a.previewing);
-        let press = |code: u8| scancraft_driver::ScannerKey { code, raw: [code, 1, 0, 0, 0x61, 0x70, 0xd5, 0xbd], device_ms: 1000 };
-        let toast = |app: &ScanCraftApp| app.toast.as_ref().map(|(m, _)| m.clone()).unwrap_or_default();
-        for (code, text) in [(0x72, "Scanner button: Play (no action yet)"), (0x9E, "Scanner button: M (no action yet)"), (0x73, "Scanner button: + (no action yet)"), (0x8B, "Scanner button: − (no action yet)"), (0x5A, "Scanner button: unknown (no action yet)")] {
+        pump_until(&mut app, "the preview", &|a| a.previewing);
+        (app, keys)
+    }
+
+    /// The scanner's buttons arrive from the driver's key channel and M (not decided yet) and an
+    /// unknown code only show a toast, at most one a second; code 0 and a release show nothing.
+    #[test]
+    fn scanner_button_m_shows_a_toast_and_does_nothing_else() {
+        let (mut app, keys) = previewing_with_buttons();
+        for (code, text) in [(M_KEY, "Scanner button: M (no action yet)"), (0x5A, "Scanner button: unknown (no action yet)")] {
             app.key_toast_at = None;
-            keys.send(press(code)).unwrap();
-            pump(&mut app, text, &|a| toast(a) == text);
+            keys.send(button(code, true, 1000)).unwrap();
+            pump_until(&mut app, text, &|a| toast_text(a) == text);
         }
-        assert!(app.previewing && app.capture == Capture::Idle, "a press starts nothing");
-        // At most one toast a second: a second press right after the first only goes to the log.
+        assert!(app.previewing && app.capture == Capture::Idle, "M starts nothing");
+        // At most one such toast a second.
         app.key_toast_at = None;
-        app.on_scanner_key(press(0x72));
-        app.on_scanner_key(press(0x9E));
-        assert_eq!(toast(&app), "Scanner button: Play (no action yet)");
-        // Code 0 (no press) shows nothing.
+        app.on_scanner_key(button(M_KEY, true, 2000));
+        app.on_scanner_key(button(0x5A, true, 2100));
+        assert_eq!(toast_text(&app), "Scanner button: M (no action yet)");
+        // Code 0 (no press) and a release show nothing.
         app.key_toast_at = None;
         app.show_toast("before");
-        app.on_scanner_key(press(0));
-        assert_eq!(toast(&app), "before");
-        // A release only goes to the log.
-        app.on_scanner_key(scancraft_driver::ScannerKey { code: 0x72, raw: [0x72, 0, 0, 0, 0x62, 0x70, 0xd5, 0xbd], device_ms: 1100 });
-        assert_eq!(toast(&app), "before");
-        // A toast that offers a choice keeps its choice.
-        app.show_choice_toast("Choose Object", ToastAction::ChooseObject(CleanTarget::Pass(1)));
-        app.on_scanner_key(press(0x72));
-        assert_eq!(toast(&app), "Choose Object");
-        assert_eq!(app.toast_action, Some(ToastAction::ChooseObject(CleanTarget::Pass(1))));
+        app.on_scanner_key(button(0, true, 3000));
+        app.on_scanner_key(button(M_KEY, false, 3100));
+        assert_eq!(toast_text(&app), "before");
         app.stop_preview();
+    }
+
+    /// A release of Play does nothing (only the press acts).
+    #[test]
+    fn scanner_button_release_is_ignored() {
+        let (mut app, _keys) = previewing_with_buttons();
+        app.setup_seen = true;
+        let exposure = app.scan_config.depth_exposure_us;
+        app.show_toast("before");
+        app.on_scanner_key(button(PLAY, false, 1000));
+        app.on_scanner_key(button(PLUS, false, 1100));
+        assert_eq!(app.capture, Capture::Idle);
+        assert_eq!(toast_text(&app), "before");
+        assert_eq!(app.scan_config.depth_exposure_us, exposure);
+        app.stop_preview();
+    }
+
+    /// Play during the live preview starts a capture as Start Capture does; while the capture
+    /// starts a Play is ignored; once it runs Play stops it.
+    #[test]
+    fn scanner_button_play_starts_and_stops_a_capture() {
+        let (mut app, keys) = previewing_with_buttons();
+        app.setup_seen = true;
+        keys.send(button(PLAY, true, 10_000)).unwrap();
+        pump_until(&mut app, "the start", &|a| a.capture != Capture::Idle);
+        assert_eq!(app.capture, Capture::Starting);
+        assert_eq!(toast_text(&app), "Scanner button: Play · starting the capture");
+        assert!(app.continue_pass.is_none(), "a new pass, as Start Capture");
+        // Pressed again while the stream starts (after the double-press guard): ignored.
+        app.on_scanner_key(button(PLAY, false, 10_100));
+        app.on_scanner_key(button(PLAY, true, 12_000));
+        assert_eq!(app.capture, Capture::Starting);
+        assert_eq!(toast_text(&app), "Scanner button: Play ignored: the capture is still starting");
+        pump_until(&mut app, "the capture", &|a| a.capture == Capture::Running);
+        // Play during the capture: Stop Capture.
+        app.on_scanner_key(button(PLAY, true, 20_000));
+        assert_eq!(app.capture, Capture::Stopping);
+        assert_eq!(toast_text(&app), "Scanner button: Play · stopping the capture");
+        // While it stops: ignored.
+        app.on_scanner_key(button(PLAY, true, 22_000));
+        assert_eq!(toast_text(&app), "Scanner button: Play ignored: the capture is still stopping");
+        pump_until(&mut app, "the stop", &|a| a.capture == Capture::Idle);
+        // The preview restarts on its own; a Play while it starts is ignored.
+        if app.preview_starting {
+            app.on_scanner_key(button(PLAY, true, 24_000));
+            assert_eq!(toast_text(&app), "Scanner button: Play ignored: the live preview is still starting");
+            assert_eq!(app.capture, Capture::Idle);
+        }
+        pump_until(&mut app, "the preview again", &|a| a.previewing);
+        app.stop_preview();
+    }
+
+    /// A second Play within a second of the first (scanner press times) is ignored: a double
+    /// press does not start and stop at once. The guard goes by the scanner's clock.
+    #[test]
+    fn scanner_button_play_double_press_is_one_press() {
+        let (mut app, _keys) = previewing_with_buttons();
+        app.setup_seen = true;
+        app.on_scanner_key(button(PLAY, true, 5_000));
+        assert_eq!(app.capture, Capture::Starting);
+        app.on_scanner_key(button(PLAY, false, 5_100));
+        app.on_scanner_key(button(PLAY, true, 5_670));
+        assert_eq!(toast_text(&app), "Scanner button: Play · starting the capture", "the second press of a double press is not even a toast");
+        pump_until(&mut app, "the capture", &|a| a.capture == Capture::Running);
+        app.on_scanner_key(button(PLAY, true, 5_900));
+        assert_eq!(app.capture, Capture::Running, "still inside the second after the first press");
+        // The scanner clock wraps: a press after the wrap is a new press.
+        app.last_play_key_ms = Some(u32::MAX - 100);
+        app.on_scanner_key(button(PLAY, true, 2_000));
+        assert_eq!(app.capture, Capture::Stopping);
+        pump_until(&mut app, "the stop", &|a| a.capture == Capture::Idle);
+        pump_until(&mut app, "the preview again", &|a| a.previewing);
+        app.stop_preview();
+    }
+
+    /// When Start Capture would not start (or would open Scan Setup first), Play starts nothing
+    /// and the toast gives the reason the Scan card shows.
+    #[test]
+    fn scanner_button_play_refused_says_why() {
+        let (mut app, _keys) = previewing_with_buttons();
+        // The first capture of a session: Start Capture opens Scan Setup; Play does not.
+        app.on_scanner_key(button(PLAY, true, 1_000));
+        assert_eq!(app.capture, Capture::Idle);
+        assert!(!app.setup_open, "Play opens no dialog");
+        assert_eq!(toast_text(&app), "Scanner button: Play starts nothing: choose the setup first (Start Capture opens Scan Setup)");
+        // A setup the scanner cannot start: the card's reason.
+        app.setup_seen = true;
+        app.scan_config.tracking = scancraft_driver::TrackingMode::Color;
+        let why = app.start_blocked().expect("the simulator has no Color tracking");
+        app.on_scanner_key(button(PLAY, true, 3_000));
+        assert_eq!(app.capture, Capture::Idle);
+        assert_eq!(toast_text(&app), format!("Scanner button: Play starts nothing: {why}"));
+        // Scan Setup open: Space does nothing behind it, nor does Play.
+        app.scan_config.tracking = scancraft_driver::TrackingMode::Marker;
+        app.open_setup();
+        app.on_scanner_key(button(PLAY, true, 5_000));
+        assert_eq!(app.capture, Capture::Idle);
+        assert_eq!(toast_text(&app), "Scanner button: Play starts nothing: Scan Setup is open; start from there");
+        app.stop_preview();
+    }
+
+    /// + and − step the exposure as the Camera View's slider does: sent at once where the link
+    /// takes it, kept for the next start over USB, and they stop at the ends of the steps.
+    #[test]
+    fn scanner_buttons_plus_and_minus_step_the_exposure_and_stop_at_the_ends() {
+        use scancraft_driver::DeviceParam;
+        let (mut app, sent) = capturing_with(scancraft_driver::CameraControl::Live);
+        app.scan_config.depth_exposure_us = 3000;
+        app.on_scanner_key(button(PLUS, true, 1_000));
+        assert_eq!(app.scan_config.depth_exposure_us, 4000);
+        assert_eq!(toast_text(&app), "Scanner button +: Exposure 4.00 ms");
+        assert!(app.scan_config.camera_override && !app.camera_from_preset, "as the slider: the user's value");
+        app.on_scanner_key(button(MINUS, true, 1_200));
+        app.on_scanner_key(button(MINUS, true, 1_400));
+        assert_eq!(app.scan_config.depth_exposure_us, 2000);
+        assert_eq!(toast_text(&app), "Scanner button −: Exposure 2.00 ms");
+        settle(&app);
+        // Each value goes out on its own task (as the slider's), so the order is not fixed here.
+        let mut got: Vec<u32> = sent.lock().unwrap().iter().filter_map(|p| if let DeviceParam::DepthExposure(us) = p { Some(*us) } else { None }).collect();
+        got.sort();
+        assert_eq!(got, vec![2000, 3000, 4000]);
+        // Held: one step (the release does nothing).
+        app.on_scanner_key(button(MINUS, false, 4_400));
+        assert_eq!(app.scan_config.depth_exposure_us, 2000);
+        // The ends.
+        app.scan_config.depth_exposure_us = 20_000;
+        app.on_scanner_key(button(PLUS, true, 5_000));
+        assert_eq!(app.scan_config.depth_exposure_us, 20_000);
+        assert_eq!(toast_text(&app), "Scanner button +: Exposure 20.00 ms, the highest");
+        app.scan_config.depth_exposure_us = 100;
+        app.on_scanner_key(button(MINUS, true, 5_200));
+        assert_eq!(app.scan_config.depth_exposure_us, 100);
+        assert_eq!(toast_text(&app), "Scanner button −: Exposure 0.10 ms, the lowest");
+        settle(&app);
+        assert_eq!(sent.lock().unwrap().len(), 3, "nothing sent at the ends");
+        // A toast that offers a choice keeps it; the step still happens.
+        app.scan_config.depth_exposure_us = 3000;
+        app.show_choice_toast("Choose Object", ToastAction::ChooseObject(CleanTarget::Pass(1)));
+        app.on_scanner_key(button(PLUS, true, 6_000));
+        assert_eq!(app.scan_config.depth_exposure_us, 4000);
+        assert_eq!(toast_text(&app), "Choose Object");
+        assert_eq!(app.toast_action, Some(ToastAction::ChooseObject(CleanTarget::Pass(1))));
+
+        // Over USB (exposure at the next start): kept, not sent, and the toast says when.
+        let (mut app, sent) = capturing_with(scancraft_driver::CameraControl::NextStart);
+        app.scan_config.depth_exposure_us = 3000;
+        app.on_scanner_key(button(PLUS, true, 1_000));
+        assert_eq!(app.scan_config.depth_exposure_us, 4000);
+        assert_eq!(toast_text(&app), "Scanner button +: Exposure 4.00 ms · applies when the next scan starts");
+        settle(&app);
+        assert!(sent.lock().unwrap().is_empty());
+        // During the preview the value is for the capture's start.
+        app.capture = Capture::Idle;
+        app.on_scanner_key(button(MINUS, true, 2_000));
+        assert_eq!(toast_text(&app), "Scanner button −: Exposure 3.00 ms · applies when the capture starts");
+    }
+
+    /// In a mode that keeps its preset exposure, or where the scanner exposes itself, + and − do
+    /// nothing and say so.
+    #[test]
+    fn scanner_buttons_plus_and_minus_do_nothing_in_a_mode_without_exposure_control() {
+        let why = "Over USB, VCSEL keeps its preset exposure and gain.";
+        let (mut app, sent) = capturing_with(scancraft_driver::CameraControl::Preset { why: why.into() });
+        app.scan_config.depth_exposure_us = 3000;
+        app.on_scanner_key(button(MINUS, true, 1_000));
+        assert_eq!(app.scan_config.depth_exposure_us, 3000);
+        assert_eq!(toast_text(&app), format!("Scanner button − does nothing in this mode: {why}"));
+        let (mut app, _) = capturing_with(scancraft_driver::CameraControl::Live);
+        app.connection.as_mut().unwrap().capabilities.manual_exposure = false;
+        app.scan_config.depth_exposure_us = 3000;
+        app.on_scanner_key(button(PLUS, true, 1_000));
+        assert_eq!(app.scan_config.depth_exposure_us, 3000);
+        assert_eq!(toast_text(&app), "Scanner button + does nothing in this mode: the scanner sets the exposure itself");
+        settle(&app);
+        assert!(sent.lock().unwrap().is_empty());
     }
 
     #[test]

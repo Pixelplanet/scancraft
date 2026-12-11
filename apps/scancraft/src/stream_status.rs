@@ -6,8 +6,8 @@
 //! the seconds since the click (`ui_viewport.rs`). The same steps go to the log with their time
 //! since the click, so a slow start shows where it spent its time (session plan 2026-12-11, P2).
 //!
-//! The scanner's own buttons ([`ScannerKey`]) come through the same channel. They are only
-//! logged and shown for now; what a button does is decided after the 2026-12-11 test session.
+//! The scanner's own buttons ([`ScannerKey`]) come through the same channel; what they do is in
+//! `scanner_buttons.rs`.
 
 use std::sync::mpsc;
 use std::time::{Duration, Instant};

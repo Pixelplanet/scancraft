@@ -40,6 +40,7 @@ mod project;
 mod replay;
 mod scan_modes;
 mod scene_basis;
+mod scanner_buttons;
 mod scanner_wifi;
 mod session_close;
 mod single_instance;

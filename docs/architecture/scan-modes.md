@@ -182,6 +182,10 @@ scanned handheld, on firmware v5.3.94), and the Face / Outdoor presets.
    not built.
 6. **Handheld tests** of VCSEL, Hybrid and Color tracking.
 
+The scanner's **+ / −** buttons step the exposure in every mode whose exposure the Camera View
+can change (Full-field HD over USB at the next start, every mode on Wi-Fi during a capture); in
+the modes that keep their preset they only say so (`docs/protocol/frame-header.md` §4).
+
 ## 5. How a mode is started (all modes, driver `device.rs::start_stream`)
 
 close streams → display geometry → output format → open media stream → `set_trigger_mode=0` →

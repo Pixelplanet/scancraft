@@ -287,6 +287,7 @@ App side (`apps/scancraft/src/stream_status.rs`, `app.rs`):
   shows ("Stopping the preview" when a preview ran, else "Waiting until the scanner is free"),
   then "Starting the scanner"; driver stages reported before that belong to the operation still
   running and are not shown.
-- **Scanner buttons:** each `ScannerKey` is logged (`scanner button: Play (code 0x72, field ..,
-  device .. ms); no action yet`) and shown as a toast "Scanner button: Play". No button does
-  anything yet; that is decided after the session.
+- **Scanner buttons:** each `ScannerKey` is logged (`scanner button: Play down (code 0x72, field
+  .., key time .. ms, device .. ms)`). Since 2026-12-11 a press acts (`scanner_buttons.rs`): Play
+  starts / stops a capture, + / − step the exposure, M has no action yet;
+  `docs/protocol/frame-header.md` §4.

@@ -52,9 +52,35 @@ From Revo Scan 6's `rvcore.dll` (research of 2026-12-11, key map at 0x1805f3b00,
 All four confirmed at the scanner on 2026-12-11 [C] (Full-field HD over USB, firmware
 v5.3.99.20261010): the presses + − M ▶ ▶ (+ held) + − gave the codes `73 8b 9e 72 72 73 73 8b`
 in that order, each as a down (`b9=01`) and an up (`b9=00`) change; ▶ pressed twice quickly gave
-two down/up pairs 0.5 s apart. The first ▶ of the sequence is missing [?]: the user pressed it
-after the capture was running, yet frames 1-244 of the recording (19.8 s) all carry `00`. Open
-question for the next session: is the first press after a stream start (or the first ▶) lost? As decimal the four codes are 114 / 115 /
+two down/up pairs 0.5 s apart. The first ▶ of the sequence is missing: the user pressed it
+after the capture said it was running (`Ready` 13:32:04.5 in the app log), yet the scanner never
+reported it. Checked offline on 2026-12-11 (`examples/frame_header_keys.rs --stats --all` on the
+pass's `raw.bin`, which the transport records before any frame is dropped, and the app log):
+
+- [C] All 808 frames carry the header; frames 1-244 (dev_ms 255 342-275 095, 13:32:00.26 to about
+  13:32:20.0) have bytes 8..19 all zero, and no other header byte (4..7, 20..27) behaves
+  differently there than in the rest of the pass. The first change of any key byte is the + down
+  at frame 245.
+- [C] No frame is missing there: dev_ms steps 56 / 102-115 ms in the POP 4's frame pairs from frame
+  6 to 244; the only longer gaps are 509 ms at frame 5 (during the mode setup, before `Ready`) and
+  215 / 477 ms at frames 504-505 (after the double ▶).
+- [C] The field was zero at the start of the preview at 13:28:28 (dev_ms 43 613, the scanner had
+  started about 44 s before) and at the start of the capture: the + at 13:32:20 is the first press
+  the scanner reported since it started. The key time (bytes 12..15) runs with dev_ms (41 004 ms
+  of dev_ms against 40 980 ms of key time between the first and the last press of the pass).
+- [C] Our side cannot have swallowed it: the field is latched, so even a press whose frames our
+  decode thread skipped would have left its code in every later frame of `raw.bin`, and the
+  `KeyWatch` baseline covers only the first two frames (13:32:00.26-.31, before `Ready`).
+- Hence the scanner did not put that press into its frames [C]. Why is not known [?]; one
+  candidate is that the first press after the scanner starts is not reported (it was the first
+  press since power-on). Test at the next session: right after a scanner restart, press + once
+  during the preview and see whether it shows up.
+
+A separate weakness of our own was found on the way and fixed: `KeyWatch` sees only the frames
+the decode thread takes from the newest-frame slot (34 of the 808 frames of this pass were
+replaced there unseen), so the down frame of a short press could be skipped and only the release
+reported; with the app acting on the press that press would be lost. A release whose press was
+not seen is now reported as press + release (§4). As decimal the four codes are 114 / 115 /
 139 / 158, the Linux key codes `KEY_VOLUMEDOWN` / `KEY_VOLUMEUP` / `KEY_MENU` / `KEY_BACK`: the
 scanner probably passes its `input_event` codes through [H]. The device-side check is session
 block C (`usb_shell_ro keys`, `docs/guides/scanner-session-tools.md`).
@@ -69,7 +95,7 @@ record directly onto header bytes 8..19 does not fit our data (byte 12 = `61` wo
 not 1), so the getter translates the header somehow [?]. Until that is known the driver treats a
 change of any of bytes 8..15 as a press.
 
-## 4. What the driver does (information only)
+## 4. What the driver and the app do
 
 - `keys.rs::KeyWatch`, run on every decoded frame of a stream in `device.rs::start_stream`
   (every format and both links go through `DecodedFrame::key`):
@@ -79,8 +105,25 @@ change of any of bytes 8..15 as a press.
     `scanner key: b8=0x9e b9=0x00 b10..11=00 00 b12..15=61 70 d5 bd button=M dev_ms=... fmt 3/type 4 DepthIrPair 640x512 (was ...)`
     and one `ScannerKey { code, raw, device_ms }` on `ScannerDevice::key_events()`
     (`is_down()` = byte 9, `key_time_ms()` = bytes 12..15). A press gives two events: down, up.
-- Nothing is sent to the scanner and nothing is done on a key; the app decides later (session
-  plan: Play -> Start/Stop capture, + / − -> laser brightness or exposure, M -> which of the two).
+  - a release whose press was not seen (the press frame was replaced in the newest-frame slot
+    before `KeyWatch` looked at it) is reported as a press (level forced to 1, the release's time)
+    followed by the release, with a log line saying so.
+- The driver sends nothing to the scanner and acts on no key. The app
+  (`apps/scancraft/src/scanner_buttons.rs`, user's decision of 2026-12-11) acts on the press
+  only, never on the release, and shows each action in a toast:
+  - **Play**: during the live preview it does what Start Capture / Space do (the current setup
+    and next-pass choice); when Start Capture would not start (`start_blocked`), when Scan Setup
+    is open, or for the first capture of a session (Start Capture then opens Scan Setup) it starts
+    nothing and the toast gives the reason. During a capture: Stop Capture. While a capture starts
+    or stops, or the preview starts: ignored with a toast. A Play less than 1 s after the last
+    one by the scanner's key time is ignored (the double ▶ of 2026-12-11 came 670 ms apart).
+  - **+ / −**: one exposure step up / down (0.1-20 ms in 17 steps) through the Camera View's
+    exposure path (`change_camera`): live where the link takes it (Wi-Fi during a capture), at
+    the next start over USB (Full-field HD), nothing where the mode keeps its preset (USB: VCSEL,
+    Hybrid, the laser modes) or the scanner exposes itself; clamped at the ends; holding the
+    button is one step. Gain and the Laser slider are not stepped (the POP 4 driver has no
+    laser power message).
+  - **M**: not decided; toast "Scanner button: M (no action yet)" (`scanner_m` is the place).
 - A press between two streams is not reported (the next stream starts with it latched). A
   repeated press of the same button is reported: level and time change with every press [C].
 - Buttons work only while a stream (preview or capture) runs; while a stream starts they are lost.

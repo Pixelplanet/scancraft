@@ -451,7 +451,7 @@ impl RevopointDevice {
             let mut index = 0u64;
             while let Some(decoded) = frame_rx.take() {
                 // The button field, before the frame goes to the mode (information only).
-                if let Some(key) = keys.observe(decoded.key, decoded.device_counter) {
+                for key in keys.observe(decoded.key, decoded.device_counter) {
                     let _ = key_tx.send(key);
                 }
                 let Some(frame) = decode_mode.blocking_lock().to_sensor_frame(decoded, index + 1) else { continue };
@@ -1426,12 +1426,13 @@ pR: !!opencv-matrix
     }
 
     /// One Full-field frame as the media stream sends it (a stored QuickLZ block), with the
-    /// button field M up to frame 5 (the latched press from before the stream) and Play after.
+    /// button field M (released) up to frame 5 (the latched press from before the stream) and Play
+    /// held down after.
     fn full_field_packet(index: u64) -> Vec<u8> {
         let (w, h) = (crate::streams::full_field::WIDTH as usize, crate::streams::full_field::HEIGHT as usize);
         let mut frame = vec![0u8; w * h * 4];
         frame[..4].copy_from_slice(b"abcd");
-        let key: [u8; 8] = if index < 5 { [0x9e, 0, 0, 0, 0x61, 0x70, 0xd5, 0xbd] } else { [0x72, 0, 0, 0, 1, 2, 3, 4] };
+        let key: [u8; 8] = if index < 5 { [0x9e, 0, 0, 0, 0x61, 0x70, 0xd5, 0xbd] } else { [0x72, 1, 0, 0, 1, 2, 3, 4] };
         frame[8..16].copy_from_slice(&key);
         frame[20..24].copy_from_slice(&(1000 + 33 * index as u32).to_le_bytes());
         let mut packet = vec![0x02];
@@ -1453,7 +1454,8 @@ pR: !!opencv-matrix
         let key = tokio::time::timeout(Duration::from_secs(10), keys.recv()).await.expect("no key within 10 s").expect("key channel open");
         assert_eq!(key.code, 0x72);
         assert_eq!(key.button(), Some(scancraft_driver::ScannerButton::Play));
-        assert_eq!(key.raw, [0x72, 0, 0, 0, 1, 2, 3, 4]);
+        assert_eq!(key.raw, [0x72, 1, 0, 0, 1, 2, 3, 4]);
+        assert!(key.is_down());
         assert!(key.device_ms >= 1000 + 33 * 5, "{}", key.device_ms);
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert!(keys.try_recv().is_err(), "an unchanged field is reported once");

@@ -1,7 +1,7 @@
 //! The scanner's buttons as they arrive in the frame header (P1 of the 2026-12-11 session plan):
 //! header bytes 8..15 ([`crate::media::FrameHeader::key`]), byte 8 the code of the last press.
 //! One log line per change, and the change as a [`ScannerKey`] for the app. Nothing is sent to the
-//! scanner and nothing is done on a press. Layout and evidence: `docs/protocol/frame-header.md`.
+//! scanner and the driver does nothing on a press (the app decides, `apps/scancraft/src/scanner_buttons.rs`). Layout and evidence: `docs/protocol/frame-header.md`.
 
 use scancraft_driver::ScannerKey;
 
@@ -23,11 +23,16 @@ impl KeyWatch {
         Self { stream, last: None, frames: 0 }
     }
 
-    /// Looks at one frame's button field (`None`: the frame had no header). Returns the change to
+    /// Looks at one frame's button field (`None`: the frame had no header). Returns the changes to
     /// report: a field different from the frame before, after the first [`BASELINE_FRAMES`] frames
     /// (the value a stream starts with is the press before it: the field holds the last press).
-    pub(crate) fn observe(&mut self, key: Option<[u8; 8]>, device_ms: u32) -> Option<ScannerKey> {
-        let key = key?;
+    ///
+    /// A release (level 0) whose press was not seen first is reported as the press, then the
+    /// release: this watch sees only the frames the decode thread takes from the newest-frame
+    /// slot, so the frame of a short press can be replaced before it is looked at (34 of 808
+    /// frames of the 2026-12-11 button pass were). The press then carries the release's time.
+    pub(crate) fn observe(&mut self, key: Option<[u8; 8]>, device_ms: u32) -> Vec<ScannerKey> {
+        let Some(key) = key else { return Vec::new() };
         self.frames = self.frames.saturating_add(1);
         let changed = self.last != Some(key);
         let previous = self.last.replace(key);
@@ -35,10 +40,10 @@ impl KeyWatch {
             if changed {
                 log::info!("scanner key field at stream start (an earlier press, not reported): {} dev_ms={device_ms} {}", describe(&key), self.stream);
             }
-            return None;
+            return Vec::new();
         }
         if !changed {
-            return None;
+            return Vec::new();
         }
         log::info!(
             "scanner key: {} dev_ms={device_ms} {} (was {})",
@@ -46,7 +51,15 @@ impl KeyWatch {
             self.stream,
             previous.map_or_else(|| "-".to_string(), |p| hex(&p))
         );
-        Some(ScannerKey { code: key[0], raw: key, device_ms: device_ms as u64 })
+        let report = ScannerKey { code: key[0], raw: key, device_ms: device_ms as u64 };
+        let press_seen = previous.is_some_and(|p| p[0] == key[0] && p[1] == 1);
+        if key[0] != 0 && key[1] == 0 && !press_seen {
+            let mut down = key;
+            down[1] = 1;
+            log::info!("scanner key: the press of this release was not seen (its frame was replaced or lost); reported before the release");
+            return vec![ScannerKey { code: key[0], raw: down, device_ms: device_ms as u64 }, report];
+        }
+        vec![report]
     }
 }
 
@@ -77,26 +90,57 @@ mod tests {
     fn the_starting_value_is_not_a_press_and_a_change_is() {
         let mut w = KeyWatch::new("test".into());
         // The latched press from before the stream, over the baseline frames.
-        assert_eq!(w.observe(Some(M), 100), None);
-        assert_eq!(w.observe(Some(M), 133), None);
-        assert_eq!(w.observe(Some(M), 166), None, "an unchanged field is no press");
-        assert_eq!(w.observe(None, 180), None, "a frame without a header changes nothing");
-        let play = [0x72, 0, 0, 0, 1, 2, 3, 4];
-        let k = w.observe(Some(play), 200).expect("a change is a press");
-        assert_eq!((k.code, k.raw, k.device_ms, k.button()), (0x72, play, 200, Some(ScannerButton::Play)));
-        assert_eq!(w.observe(Some(play), 233), None);
-        // The same code with other bytes 9..15 counts as a change (a repeated press, if those
-        // bytes turn out to be a press counter or time).
-        let again = [0x72, 0, 0, 0, 1, 2, 3, 5];
-        assert!(w.observe(Some(again), 266).is_some());
+        assert_eq!(w.observe(Some(M), 100), vec![]);
+        assert_eq!(w.observe(Some(M), 133), vec![]);
+        assert_eq!(w.observe(Some(M), 166), vec![], "an unchanged field is no press");
+        assert_eq!(w.observe(None, 180), vec![], "a frame without a header changes nothing");
+        let play = [0x72, 1, 0, 0, 1, 2, 3, 4];
+        let k = w.observe(Some(play), 200);
+        assert_eq!(k.len(), 1, "a change is one report");
+        assert_eq!((k[0].code, k[0].raw, k[0].device_ms, k[0].button(), k[0].is_down()), (0x72, play, 200, Some(ScannerButton::Play), true));
+        assert_eq!(w.observe(Some(play), 233), vec![]);
+        // Its release: one report, the press was seen.
+        let up = [0x72, 0, 0, 0, 9, 2, 3, 4];
+        let k = w.observe(Some(up), 266);
+        assert_eq!(k.len(), 1);
+        assert!(!k[0].is_down());
+        // The same code and level with another time counts as a change (a repeated press).
+        let again = [0x72, 1, 0, 0, 1, 2, 3, 5];
+        assert_eq!(w.observe(Some(again), 300).len(), 1);
+    }
+
+    /// The frame of a short press was replaced in the newest-frame slot: the next frame the watch
+    /// sees already holds the release. The press is reported first, then the release.
+    #[test]
+    fn a_release_without_its_press_reports_the_press_first() {
+        let mut w = KeyWatch::new("test".into());
+        w.observe(Some([0; 8]), 1);
+        w.observe(Some([0; 8]), 2);
+        let up = [0x72, 0, 0, 0, 0x82, 0x21, 0xd6, 0xbd];
+        let k = w.observe(Some(up), 3);
+        assert_eq!(k.len(), 2, "{k:?}");
+        assert!(k[0].is_down() && k[0].code == 0x72 && k[0].key_time_ms() == up_time(&up));
+        assert_eq!(k[1].raw, up);
+        // A release after another button's release (the press of this one missed) as well.
+        let minus_up = [0x8b, 0, 0, 0, 0x90, 0x72, 0xd6, 0xbd];
+        assert_eq!(w.observe(Some(minus_up), 4).len(), 2);
+        // A release after its own press: only the release.
+        let plus_down = [0x73, 1, 0, 0, 1, 0, 0, 0];
+        let plus_up = [0x73, 0, 0, 0, 2, 0, 0, 0];
+        assert_eq!(w.observe(Some(plus_down), 5).len(), 1);
+        assert_eq!(w.observe(Some(plus_up), 6).len(), 1);
+    }
+
+    fn up_time(k: &[u8; 8]) -> u32 {
+        u32::from_le_bytes([k[4], k[5], k[6], k[7]])
     }
 
     #[test]
     fn a_change_inside_the_baseline_frames_only_moves_the_baseline() {
         let mut w = KeyWatch::new("test".into());
-        assert_eq!(w.observe(Some([0; 8]), 1), None);
-        assert_eq!(w.observe(Some(M), 2), None);
-        assert_eq!(w.observe(Some(M), 3), None);
+        assert_eq!(w.observe(Some([0; 8]), 1), vec![]);
+        assert_eq!(w.observe(Some(M), 2), vec![]);
+        assert_eq!(w.observe(Some(M), 3), vec![]);
     }
 
     #[test]
