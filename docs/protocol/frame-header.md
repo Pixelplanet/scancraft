@@ -52,8 +52,9 @@ From Revo Scan 6's `rvcore.dll` (research of 2026-12-11, key map at 0x1805f3b00,
 All four confirmed at the scanner on 2026-12-11 [C] (Full-field HD over USB, firmware
 v5.3.99.20261010): the presses + − M ▶ ▶ (+ held) + − gave the codes `73 8b 9e 72 72 73 73 8b`
 in that order, each as a down (`b9=01`) and an up (`b9=00`) change; ▶ pressed twice quickly gave
-two down/up pairs 0.5 s apart. The first ▶ of the sequence is missing from the log: it was most
-likely pressed while the capture was starting (no stream for ~4 s, so no header carried it). As decimal the four codes are 114 / 115 /
+two down/up pairs 0.5 s apart. The first ▶ of the sequence is missing [?]: the user pressed it
+after the capture was running, yet frames 1-244 of the recording (19.8 s) all carry `00`. Open
+question for the next session: is the first press after a stream start (or the first ▶) lost? As decimal the four codes are 114 / 115 /
 139 / 158, the Linux key codes `KEY_VOLUMEDOWN` / `KEY_VOLUMEUP` / `KEY_MENU` / `KEY_BACK`: the
 scanner probably passes its `input_event` codes through [H]. The device-side check is session
 block C (`usb_shell_ro keys`, `docs/guides/scanner-session-tools.md`).
