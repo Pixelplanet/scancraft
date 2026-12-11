@@ -1751,6 +1751,16 @@ impl ScanCraftApp {
         }
     }
 
+    /// The live preview's frames stopped by themselves (`poll_updates`): say so instead of
+    /// leaving a frozen view, and send the scanner the stop (one client at a time; the RGB task
+    /// would otherwise keep reconnecting, and a media session closed only on the host side is how
+    /// the media server wedges). Live Preview starts it again.
+    fn preview_ended(&mut self) {
+        log::warn!("live preview: the frame stream ended without a stop; stopping the scanner");
+        self.stop_preview();
+        self.say(Tone::Error, "Live preview ended: the scanner stopped sending frames");
+    }
+
     /// The connected scanner's modes, or `None` when nothing is connected.
     pub fn modes(&self) -> Option<&ModeSupport> {
         self.connection.as_ref().map(|c| &c.capabilities.modes)
@@ -2870,8 +2880,19 @@ impl ScanCraftApp {
         self.watch_recording();
         let Some(rx) = self.updates.as_mut() else { return };
         let mut updates = Vec::new();
-        while let Ok(u) = rx.try_recv() {
-            updates.push(u);
+        let ended = loop {
+            match rx.try_recv() {
+                Ok(u) => updates.push(u),
+                Err(mpsc::error::TryRecvError::Empty) => break false,
+                Err(mpsc::error::TryRecvError::Disconnected) => break true,
+            }
+        };
+        if ended && self.previewing && self.capture == Capture::Idle {
+            // The preview worker left although nobody stopped the preview: its frame channel
+            // closed (the driver gave up on a stream with no packet for 30 s, or the stream task
+            // failed). A capture has `ScanWorkerEnded` for this; the preview is handled here.
+            self.preview_ended();
+            return;
         }
         for u in updates {
             self.fps.tick();
@@ -13059,6 +13080,83 @@ mod tests {
         let device = scancraft_driver::MockDevice::new(DeviceTransport::Virtual { name: "simulated_scanner_0".into() }).with_motion(motion);
         app.connect_device(Box::new(device), "mock");
         pump(app, Duration::from_secs(60), "the simulator", &|a| a.connection.is_some());
+    }
+
+    /// A simulator whose preview stream ends by itself after a few frames (as the Wi-Fi
+    /// watchdog ends one with no packet for 30 s) and that counts the stops it is sent.
+    struct EndingPreview {
+        inner: scancraft_driver::MockDevice,
+        stops: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl scancraft_driver::ScannerDevice for EndingPreview {
+        fn info(&self) -> &scancraft_driver::DeviceInfo {
+            self.inner.info()
+        }
+        fn capabilities(&self) -> &scancraft_driver::ScannerCapabilities {
+            self.inner.capabilities()
+        }
+        async fn start_preview(&mut self) -> Result<tokio::sync::mpsc::Receiver<scancraft_core::PreviewFrame>, scancraft_driver::DriverError> {
+            let mut frames = self.inner.start_preview().await?;
+            let (tx, rx) = tokio::sync::mpsc::channel(4);
+            tokio::spawn(async move {
+                for _ in 0..3 {
+                    let Some(f) = frames.recv().await else { break };
+                    if tx.send(f).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            Ok(rx)
+        }
+        async fn stop_preview(&mut self) -> Result<(), scancraft_driver::DriverError> {
+            self.stops.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.stop_preview().await
+        }
+        async fn start_scan(&mut self, c: &ScanConfig) -> Result<tokio::sync::mpsc::Receiver<scancraft_core::SensorFrame>, scancraft_driver::DriverError> {
+            self.inner.start_scan(c).await
+        }
+        async fn pause_scan(&mut self) -> Result<(), scancraft_driver::DriverError> {
+            self.inner.pause_scan().await
+        }
+        async fn resume_scan(&mut self) -> Result<(), scancraft_driver::DriverError> {
+            self.inner.resume_scan().await
+        }
+        async fn stop_scan(&mut self) -> Result<(), scancraft_driver::DriverError> {
+            self.inner.stop_scan().await
+        }
+        fn imu_stream(&mut self) -> Option<tokio::sync::broadcast::Receiver<scancraft_core::ImuSample>> {
+            self.inner.imu_stream()
+        }
+        async fn set_parameter(&mut self, p: scancraft_driver::DeviceParam) -> Result<(), scancraft_driver::DriverError> {
+            self.inner.set_parameter(p).await
+        }
+        async fn disconnect(&mut self) -> Result<(), scancraft_driver::DriverError> {
+            self.inner.disconnect().await
+        }
+    }
+
+    /// A preview whose frames stop without a stop from the app (the Wi-Fi watchdog after 30 s
+    /// without a packet) ends with a message and a stop to the scanner, instead of a frozen view
+    /// that still says "Live preview". Live Preview starts it again.
+    #[test]
+    fn a_preview_whose_stream_ends_by_itself_is_stopped_and_said() {
+        let mut app = app();
+        let stops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let inner = scancraft_driver::MockDevice::new(DeviceTransport::Virtual { name: "simulated_scanner_0".into() });
+        app.connect_device(Box::new(EndingPreview { inner, stops: stops.clone() }), "mock");
+        pump(&mut app, Duration::from_secs(60), "the preview after connecting", &|a| a.previewing);
+        pump(&mut app, Duration::from_secs(60), "the end of the preview", &|a| !a.previewing);
+        assert!(app.status.contains("Live preview ended"), "{}", app.status);
+        assert!(app.updates.is_none() && !app.preview_starting && app.capture == Capture::Idle);
+        let t0 = Instant::now();
+        while stops.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            assert!(t0.elapsed() < Duration::from_secs(30), "the scanner was never told to stop");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        app.start_preview();
+        pump(&mut app, Duration::from_secs(60), "Live Preview again", &|a| a.previewing);
     }
 
     fn capture_of(app: &ScanCraftApp, id: u32) -> crate::capture::SharedCapture {
