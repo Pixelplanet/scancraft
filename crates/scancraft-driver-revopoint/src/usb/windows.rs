@@ -771,7 +771,8 @@ struct Session {
     stalls_before_first: u32,
     /// `SCANCRAFT_USB_FIRST_FRAME_WAIT`: hold the watchdog until the first frame, this long.
     first_wait: Option<Duration>,
-    /// The first-frame wait is over (one reopen done): the default watchdog applies again.
+    /// The first-frame wait is over (its one reopen done): the reopened source is held until the
+    /// start gives up ([`super::first_frame_hold`]).
     first_wait_spent: bool,
     progress: scancraft_driver::Progress,
 }
@@ -817,8 +818,13 @@ impl Session {
         let got_frame = Arc::new(AtomicBool::new(false));
         let (stalled, finished) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
         // SCANCRAFT_USB_FIRST_FRAME_WAIT: before this start's first frame the watchdog waits until
-        // this moment instead of READ_STALL.
-        let hold_until = (self.frames == 0 && !self.first_wait_spent).then_some(self.first_wait).flatten().map(|w| self.stream_start + w);
+        // this moment instead of READ_STALL: the wait (one reopen after it), then, on the reopened
+        // source, until after the start itself has given up (no second stop and reopen).
+        let reopened = self.first_wait_spent;
+        let hold_until = (self.frames == 0)
+            .then_some(self.first_wait)
+            .flatten()
+            .map(|w| self.stream_start + super::first_frame_hold(w, started.saturating_duration_since(self.stream_start), reopened, READ_STALL));
         let watchdog = {
             let (last_ms, stalled, finished, source, got_frame) = (last_ms.clone(), stalled.clone(), finished.clone(), Shared(source.clone()), got_frame.clone());
             std::thread::spawn(move || {
@@ -832,7 +838,11 @@ impl Session {
                     };
                     if silent && !finished.load(Ordering::SeqCst) {
                         if hold_until.is_some() && !got_frame.load(Ordering::SeqCst) {
-                            log::warn!("USB depth stream: no first frame within SCANCRAFT_USB_FIRST_FRAME_WAIT, opening the camera once more");
+                            if reopened {
+                                log::warn!("USB depth stream: no first frame after the SCANCRAFT_USB_FIRST_FRAME_WAIT reopen either, and the start did not stop the stream; stopping the camera");
+                            } else {
+                                log::warn!("USB depth stream: no first frame within SCANCRAFT_USB_FIRST_FRAME_WAIT, opening the camera once more");
+                            }
                         } else {
                             log::warn!("USB depth stream: no frame for {} s, opening the camera again", READ_STALL.as_secs());
                         }
@@ -910,7 +920,8 @@ impl Session {
         if matches!(ended, Ended::Stalled) && self.frames == 0 {
             self.stalls_before_first += 1;
             if hold_until.is_some() {
-                // The one reopen after the first-frame wait; the default watchdog from here on.
+                // The one reopen after the first-frame wait: its source is held until the start
+                // gives up, and the default watchdog applies after the first frame.
                 self.first_wait_spent = true;
             }
         }
@@ -1035,8 +1046,9 @@ impl MediaTransport for UsbMedia {
             if let Some(w) = first_wait {
                 log::info!("SCANCRAFT_USB_FIRST_FRAME_WAIT: no watchdog reopen before the first frame for {:.1} s, then one", w.as_secs_f64());
             }
-            // The stream is not given up before the first-frame wait and one default stall after it.
-            let give_up = first_wait.map_or(GIVE_UP, |w| GIVE_UP.max(w + 2 * READ_STALL));
+            // With the first-frame wait the stream ends once the reopened source's hold is over
+            // (the start has given up by then, so its stop normally comes first).
+            let give_up = first_wait.map_or(GIVE_UP, |w| GIVE_UP.max(super::first_frame_timeout(Some(w)) + READ_STALL));
             let mut session = Session {
                 format,
                 paused,

@@ -70,10 +70,37 @@ pub trait CommandSink: Send + Sync {
 
 /// Test switch `SCANCRAFT_USB_FIRST_FRAME_WAIT=<s>` (session plan 2026-12-11, P4): until the first
 /// frame of a stream start the USB reader neither stops nor reopens a silent camera (the default
-/// reopens after 8 s); after `<s>` without a frame it opens the camera once more, and from then
-/// on (and after the first frame) the default watchdog applies. Off when unset or 0; at most 60 s.
+/// reopens after 8 s); after `<s>` without a frame it opens the camera once more and holds that
+/// source too until the start has given up ([`first_frame_hold`]: exactly one reopen). After the
+/// first frame the default watchdog applies. Off when unset or 0; at most 60 s.
 pub fn first_frame_wait() -> Option<std::time::Duration> {
     parse_first_frame_wait(std::env::var("SCANCRAFT_USB_FIRST_FRAME_WAIT").ok().as_deref())
+}
+
+/// How long a stream start waits for the first frame: Revo's SDK waits 20 s. With
+/// `SCANCRAFT_USB_FIRST_FRAME_WAIT=<s>` the USB reader opens the camera again only after `<s>`
+/// without a first frame ([`first_frame_wait`]), so the start waits that long plus 10 s for the
+/// frame of the one reopen.
+pub(crate) fn first_frame_timeout(usb_first_wait: Option<std::time::Duration>) -> std::time::Duration {
+    let base = std::time::Duration::from_secs(20);
+    usb_first_wait.map_or(base, |w| base.max(w + std::time::Duration::from_secs(10)))
+}
+
+/// `SCANCRAFT_USB_FIRST_FRAME_WAIT` (P4): until when, counted from the stream start, the watchdog
+/// holds a silent source before the start's first frame. `opened` is when the source opened (from
+/// the stream start), `reopened` whether the one reopen after the wait has happened.
+/// - Before the reopen: the wait, but never less than `read_stall` after the source opened (a
+///   source that opened late, after failed opens, gets a full stall time, not one watchdog tick).
+/// - After the reopen: held until the start has given up ([`first_frame_timeout`]) and
+///   `read_stall` more, so the start's own stop ends the stream and there is no second watchdog
+///   stop and reopen just before the stop sequence.
+pub(crate) fn first_frame_hold(wait: std::time::Duration, opened: std::time::Duration, reopened: bool, read_stall: std::time::Duration) -> std::time::Duration {
+    let fresh = opened + read_stall;
+    if reopened {
+        (first_frame_timeout(Some(wait)) + read_stall).max(fresh)
+    } else {
+        wait.max(fresh)
+    }
 }
 
 /// The value of `SCANCRAFT_USB_FIRST_FRAME_WAIT` (whole or decimal seconds) as a wait.
@@ -111,6 +138,27 @@ mod switch_tests {
         assert_eq!(parse_first_frame_wait(Some("20")), Some(Duration::from_secs(20)));
         assert_eq!(parse_first_frame_wait(Some(" 12.5 ")), Some(Duration::from_millis(12_500)));
         assert_eq!(parse_first_frame_wait(Some("600")), Some(Duration::from_secs(60)), "capped");
+    }
+
+    #[test]
+    fn the_first_frame_hold_gives_one_reopen_and_no_second_stop_before_the_start_gives_up() {
+        let stall = Duration::from_secs(8);
+        let s = Duration::from_secs;
+        assert_eq!(first_frame_timeout(None), s(20));
+        assert_eq!(first_frame_timeout(Some(s(5))), s(20));
+        assert_eq!(first_frame_timeout(Some(s(20))), s(30));
+        // The first source is held for the wait.
+        assert_eq!(first_frame_hold(s(20), Duration::from_millis(300), false, stall), s(20));
+        // A source that opened after the deadline (failed opens before it) gets a full stall time.
+        assert_eq!(first_frame_hold(s(3), Duration::from_millis(3400), false, stall), Duration::from_millis(11_400));
+        // After the one reopen the source is held past the start's own timeout (counted from the
+        // trigger mode, later than the stream start), whatever the wait.
+        for w in [1, 3, 5, 10, 20, 60] {
+            let opened = s(w) + s(2);
+            let hold = first_frame_hold(s(w), opened, true, stall);
+            assert!(hold >= first_frame_timeout(Some(s(w))) + stall, "wait {w} s: held {hold:?}");
+            assert!(hold >= opened + stall);
+        }
     }
 }
 

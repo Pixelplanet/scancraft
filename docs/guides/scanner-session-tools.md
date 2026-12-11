@@ -67,7 +67,8 @@ cargo run --release -p scancraft-driver-revopoint --example usb_scdiag -- delete
 
 `sync` every 15 s; the log rotates at 2 MB into `diag.log.1` (about 4 MB at most); the loop stops
 by itself after 2 h, below 8 MB free, or when `stop` removes its run flag (it is never killed). Its
-script lives in `/tmp`, so it does not come back after a reboot. The loop may run while the app
+script and its run flag live in `/tmp`, so neither comes back after a reboot (the power cycle of a
+hang leaves no flag behind that would block `delete` or the next `start`). The loop may run while the app
 scans (it sends nothing over USB); only the tool's own calls need the idle scanner.
 
 After a hang (Block E): Stop / Disconnect, close ScanCraft, power cycle, then `get` (copies the

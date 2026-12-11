@@ -13,7 +13,9 @@
 //! most), stops by itself after 2 h or when `/data` gets below 8 MB free, and only starts with at
 //! least 32 MB free. `stop` removes the run flag (the loop ends within a few seconds; nothing is
 //! killed). `get` copies the log to the PC, `delete` removes `/data/scdiag` when the loop has
-//! ended. The loop itself survives no reboot (its script lives in `/tmp`).
+//! ended. The loop itself survives no reboot: its script and its run flag (`/tmp/scdiag/run`) live
+//! in `/tmp`, so after the power cycle of a hang nothing is left that `delete` or the next `start`
+//! would take for a running logger.
 //!
 //! Every subcommand opens the scanner: run it only with ScanCraft and Revo Scan closed and the
 //! scanner idle (one client at a time, docs/HANDOFF.md section 3). The tool refuses otherwise and
@@ -113,7 +115,8 @@ fn main() -> std::process::ExitCode {
 }
 
 /// The loop on the scanner (busybox ash). Writes only under /data/scdiag (the log, its rotation,
-/// the pid file) and /tmp/scdiag (the previous thread list and the last kernel time stamp).
+/// the pid file) and /tmp/scdiag (the run flag, the previous thread list and the last kernel time
+/// stamp). The run flag is in /tmp so that a power cycle removes it together with the loop.
 #[cfg(windows)]
 const LOOP_SCRIPT: &str = r#"D=/data/scdiag
 T=/tmp/scdiag
@@ -129,7 +132,7 @@ zsz=0
 [ $zsz -lt 0 ] && zsz=0
 echo "@@ start $(date) uptime=$t0 pid=$$ (kernel lines from now on, zxmain.log from 2 KB back)" >> $L
 i=0
-while [ -f $D/run ]; do
+while [ -f $T/run ]; do
   up=$(cut -d. -f1 /proc/uptime)
   if [ $((up - t0)) -ge 7200 ]; then echo "@@ self-stop after 2 h" >> $L; break; fi
   if [ $((i % 20)) -eq 0 ]; then
@@ -183,7 +186,7 @@ while [ -f $D/run ]; do
   [ $((i % 5)) -eq 0 ] && sync
   sleep 3
 done
-rm -f $D/run $D/pid
+rm -f $T/run $D/pid
 echo "@@ stopped $(date)" >> $L
 sync
 "#;
@@ -192,7 +195,7 @@ sync
 #[cfg(windows)]
 const STATUS_SCRIPT: &str = r#"D=/data/scdiag
 echo free_kb=$(df -k /data | tail -n 1 | awk '{print $(NF-2)}')
-[ -f $D/run ] && echo run_flag=1 || echo run_flag=0
+[ -f /tmp/scdiag/run ] && echo run_flag=1 || echo run_flag=0
 p=$(cat $D/pid 2>/dev/null)
 if [ -n "$p" ] && grep -q scdiag /proc/$p/cmdline 2>/dev/null; then echo running=1; else echo running=0; fi
 echo dsplog=$(grep -l '[d]splog.sh' /proc/[0-9]*/cmdline 2>/dev/null | wc -l)
@@ -235,7 +238,7 @@ fn run(cmd: Cmd) -> Result<(), String> {
             ro_shell::write_checked(&shell, "/tmp/scdiag.sh", LOOP_SCRIPT)?;
             // Run flag first, then the loop fully detached (no terminal, no shared output), at the
             // lowest priority when `nice` exists.
-            let launch = "mkdir -p /data/scdiag && : > /data/scdiag/run || exit 1\n\
+            let launch = "mkdir -p /data/scdiag /tmp/scdiag && : > /tmp/scdiag/run || exit 1\n\
                           if command -v nice >/dev/null 2>&1; then nice -n 19 sh /tmp/scdiag.sh </dev/null >/dev/null 2>&1 &\n\
                           else sh /tmp/scdiag.sh </dev/null >/dev/null 2>&1 & fi\n\
                           sleep 2\necho pid=$(cat /data/scdiag/pid 2>/dev/null)";
@@ -246,7 +249,7 @@ fn run(cmd: Cmd) -> Result<(), String> {
             }
         }
         Cmd::Stop => {
-            ro_shell::short(&shell, "rm -f /data/scdiag/run")?;
+            ro_shell::short(&shell, "rm -f /tmp/scdiag/run")?;
             let t = Instant::now();
             loop {
                 std::thread::sleep(Duration::from_secs(2));

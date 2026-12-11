@@ -334,7 +334,12 @@ pub fn central(app: &mut ScanCraftApp, root: &mut egui::Ui) {
         // take several seconds and must not look like a hang.
         match (&app.busy, &app.stream_start) {
             (None, Some(start)) => {
-                kit::viewport_progress(ui.painter(), pos2(bar.center().x, bar.top() - 8.0), t.agent_busy, &start.line(), ctx.input(|i| i.time));
+                // Centred over the bar, between the browser (or the camera view) and the
+                // properties card: it wraps rather than run under them.
+                let left = (view.left() + ui_panels::BROWSER_WIDTH + 2.0 * kit::SHELL_GAP).max(nav_area.min.x);
+                let right = view.right() - ui_panels::PROPERTIES_WIDTH - 2.0 * kit::SHELL_GAP;
+                let max_width = 2.0 * (bar.center().x - left).min(right - bar.center().x);
+                kit::viewport_progress(ui.painter(), pos2(bar.center().x, bar.top() - 8.0), t.agent_busy, &start.line(), ctx.input(|i| i.time), max_width);
                 ctx.request_repaint_after(std::time::Duration::from_millis(50));
             }
             _ => {

@@ -262,11 +262,14 @@ pub fn viewport_status(painter: &Painter, center_bottom: Pos2, dot: Option<Color
 /// [`viewport_status`] for something the user waits for: a turning arc in place of the dot
 /// ("Starting the capture · Opening the camera stream… · 3 s"). `time` is the frame time in
 /// seconds (`ctx.input(|i| i.time)`); the caller keeps repainting while it shows.
-pub fn viewport_progress(painter: &Painter, center_bottom: Pos2, color: Color32, text: &str, time: f64) -> Rect {
+/// The text wraps to stay within `max_width` (a long step or pass name must not run under the
+/// cards); the pill then grows upwards.
+pub fn viewport_progress(painter: &Painter, center_bottom: Pos2, color: Color32, text: &str, time: f64, max_width: f32) -> Rect {
     let t = Tokens::get();
-    let galley = painter.layout_no_wrap(text.to_string(), fonts::medium(t.font_body), t.text);
     let spin_w = t.space_12 + t.space_6;
-    let size = vec2(galley.size().x + spin_w + 2.0 * t.space_12, t.control_height);
+    let wrap = (max_width - spin_w - 2.0 * t.space_12).max(120.0);
+    let galley = painter.layout(text.to_string(), fonts::medium(t.font_body), t.text, wrap);
+    let size = vec2(galley.size().x + spin_w + 2.0 * t.space_12, t.control_height.max(galley.size().y + 2.0 * t.space_6));
     let rect = Rect::from_min_size(pos2(center_bottom.x - size.x / 2.0, center_bottom.y - size.y), size);
     paint_frame(painter, Surface::ViewportStatus, rect);
     let center = pos2(rect.left() + t.space_12 + t.space_6, rect.center().y);

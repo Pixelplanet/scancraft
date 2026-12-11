@@ -705,6 +705,8 @@ pub struct ScanCraftApp {
     notes_rx: std::sync::mpsc::Receiver<crate::stream_status::StreamNote>,
     /// The status line a stream start said last: a step replaces it only while it is still shown.
     stream_said: Option<String>,
+    /// When the last scanner-button toast was shown (at most one a second).
+    pub(crate) key_toast_at: Option<Instant>,
     /// `SCANCRAFT_NO_AUTO_PREVIEW=1` (session plan P3): no live preview of its own after a
     /// capture stopped.
     pub no_auto_preview: bool,
@@ -1083,6 +1085,7 @@ impl ScanCraftApp {
             notes_tx,
             notes_rx,
             stream_said: None,
+            key_toast_at: None,
             no_auto_preview: crate::stream_status::no_auto_preview_from_env(),
             #[cfg(test)]
             ended_streams: Vec::new(),
@@ -1577,14 +1580,23 @@ impl ScanCraftApp {
         }
     }
 
-    /// A press of one of the scanner's own buttons: logged and shown. No button does anything
-    /// yet: what Play, M and + / − do is decided after the 2026-12-11 test session, which finds
-    /// out what the scanner reports for each press (docs/protocol/frame-header.md).
+    /// A press of one of the scanner's own buttons: logged, and shown as a toast. No button does
+    /// anything yet: what Play, M and + / − do is decided after the 2026-12-11 test session, which
+    /// finds out what the scanner reports for each press (docs/protocol/frame-header.md). The
+    /// toast is left out for code 0 (no press), more than once a second (a field that changes on
+    /// every frame), and while a toast offers a choice (it would take the choice away); the log
+    /// line is always written.
     fn on_scanner_key(&mut self, key: scancraft_driver::ScannerKey) {
         let name = crate::stream_status::button_name(&key);
         let raw: Vec<String> = key.raw.iter().map(|b| format!("{b:02x}")).collect();
         log::info!("scanner button: {name} (code 0x{:02x}, field {}, device {} ms); no action yet", key.code, raw.join(" "), key.device_ms);
-        self.show_toast(format!("Scanner button: {name}"));
+        let choice_shown = self.toast_action.is_some() && self.current_toast().is_some();
+        let too_soon = self.key_toast_at.is_some_and(|at| at.elapsed() < Duration::from_secs(1));
+        if key.code == 0 || choice_shown || too_soon {
+            return;
+        }
+        self.key_toast_at = Some(Instant::now());
+        self.show_toast(format!("Scanner button: {name} (no action yet)"));
     }
 
     /// Connect a recorded marker scan as the scanner (development, `--replay`).
@@ -11007,7 +11019,7 @@ mod tests {
         pump(&mut app, "the preview after connecting", &|a| a.previewing);
         assert!(app.stream_start.is_none(), "the preview runs: nothing to wait for");
         let steps = |app: &ScanCraftApp, op: &StreamOp| app.ended_streams.iter().rev().find(|s| s.op == *op).map(|s| s.steps.clone()).unwrap_or_default();
-        assert_eq!(steps(&app, &StreamOp::Connect), vec!["Connecting to the simulator", "Connecting to the scanner over the simulator"]);
+        assert_eq!(steps(&app, &StreamOp::Connect), vec!["Connecting to the simulator", "Connecting to the scanner over a simulated link"]);
         assert_eq!(steps(&app, &StreamOp::Preview), vec![STEP_WAITING, STEP_STARTING, "Opening the camera stream", "Waiting for the first frame"]);
         // The connect message stays in the status line (an automatic preview's steps only show over the view).
         assert!(!app.status.contains("Starting the live preview"), "{}", app.status);
@@ -11095,11 +11107,27 @@ mod tests {
         pump(&mut app, "the preview", &|a| a.previewing);
         let press = |code: u8| scancraft_driver::ScannerKey { code, raw: [code, 0, 0, 0, 0x61, 0x70, 0xd5, 0xbd], device_ms: 1000 };
         let toast = |app: &ScanCraftApp| app.toast.as_ref().map(|(m, _)| m.clone()).unwrap_or_default();
-        for (code, text) in [(0x72, "Scanner button: Play"), (0x9E, "Scanner button: M"), (0x73, "Scanner button: + or − (code 0x73)"), (0x5A, "Scanner button: unknown (code 0x5A)")] {
+        for (code, text) in [(0x72, "Scanner button: Play (no action yet)"), (0x9E, "Scanner button: M (no action yet)"), (0x73, "Scanner button: + or − (no action yet)"), (0x5A, "Scanner button: unknown (no action yet)")] {
+            app.key_toast_at = None;
             keys.send(press(code)).unwrap();
             pump(&mut app, text, &|a| toast(a) == text);
         }
         assert!(app.previewing && app.capture == Capture::Idle, "a press starts nothing");
+        // At most one toast a second: a second press right after the first only goes to the log.
+        app.key_toast_at = None;
+        app.on_scanner_key(press(0x72));
+        app.on_scanner_key(press(0x9E));
+        assert_eq!(toast(&app), "Scanner button: Play (no action yet)");
+        // Code 0 (no press) shows nothing.
+        app.key_toast_at = None;
+        app.show_toast("before");
+        app.on_scanner_key(press(0));
+        assert_eq!(toast(&app), "before");
+        // A toast that offers a choice keeps its choice.
+        app.show_choice_toast("Choose Object", ToastAction::ChooseObject(CleanTarget::Pass(1)));
+        app.on_scanner_key(press(0x72));
+        assert_eq!(toast(&app), "Choose Object");
+        assert_eq!(app.toast_action, Some(ToastAction::ChooseObject(CleanTarget::Pass(1))));
         app.stop_preview();
     }
 

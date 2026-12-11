@@ -78,14 +78,7 @@ fn env_flag(value: Option<&str>) -> bool {
     value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
 }
 
-/// How long a start waits for the first frame: Revo's SDK waits 20 s. With the USB test switch
-/// `SCANCRAFT_USB_FIRST_FRAME_WAIT=<s>` the USB reader opens the camera again only after `<s>`
-/// without a first frame ([`crate::usb::first_frame_wait`]), so the start waits that long plus 10 s
-/// for the frame of the one reopen.
-fn first_frame_timeout(usb_first_wait: Option<Duration>) -> Duration {
-    let base = Duration::from_secs(20);
-    usb_first_wait.map_or(base, |w| base.max(w + Duration::from_secs(10)))
-}
+use crate::usb::first_frame_timeout;
 
 /// Exposure / gain the user set during a USB stream, not sent then (a control query during a USB
 /// stream can wedge the scanner, `docs/protocol/captures/2026-12-04-usb-modes.md` §6) and applied
@@ -478,17 +471,25 @@ impl RevopointDevice {
         // From here on every failure ends the stream cleanly (emitters off, streams closed, lock
         // released): a stream task left running would go on recording into a pass that does not
         // exist, with nobody watching the disk.
+        // The stream task signals every packet and a signal nobody waits for is kept, so a packet
+        // that came before the trigger mode would make the wait below return at once: look first,
+        // so the log line says when the first frame really came (P2 of the 2026-12-11 plan).
+        let before_trigger = tokio::time::timeout(Duration::ZERO, first_packet.notified()).await.is_ok();
+        let trigger_at = std::time::Instant::now();
         if let Err(e) = self.ctl.cgi_ok("cam_type=mipi&set_trigger_mode=0").await {
             self.shut_down_stream().await;
             return Err(e);
         }
+        let trigger_took = trigger_at.elapsed();
+        let during_trigger = !before_trigger && tokio::time::timeout(Duration::ZERO, first_packet.notified()).await.is_ok();
         // Revo's SDK waits up to 20 s for the first frame (the stream task reconnects meanwhile:
         // the first stream after a boot often delivers nothing).
         self.progress.report(StartStage::WaitingForFirstFrame);
         let usb_first_wait = matches!(self.info.active_transport, DeviceTransport::Usb { .. }).then(crate::usb::first_frame_wait).flatten();
         let wait = first_frame_timeout(usb_first_wait);
         let waiting = std::time::Instant::now();
-        if tokio::time::timeout(wait, first_packet.notified()).await.is_err() {
+        let early = before_trigger || during_trigger;
+        if !early && tokio::time::timeout(wait, first_packet.notified()).await.is_err() {
             let hint = self.media.no_frame_hint();
             self.shut_down_stream().await;
             let s = wait.as_secs();
@@ -497,7 +498,13 @@ impl RevopointDevice {
                 None => format!("the scanner delivered no frame within {s} s; if this repeats, restart the scanner (its media server hangs after a failed stream)"),
             }));
         }
-        log::info!("first frame {} ms after the trigger mode was set", waiting.elapsed().as_millis());
+        if before_trigger {
+            log::info!("first frame before the trigger mode was sent (within the 600 ms after the stream request); the trigger mode took {} ms", trigger_took.as_millis());
+        } else if during_trigger {
+            log::info!("first frame while the trigger mode was being set (the call took {} ms)", trigger_took.as_millis());
+        } else {
+            log::info!("first frame {} ms after the trigger mode was set (the call took {} ms)", waiting.elapsed().as_millis(), trigger_took.as_millis());
+        }
         let what = mode.lock().await.setup_label();
         self.progress.report(StartStage::SettingUp { what: what.to_string() });
         let configured = mode.lock().await.configure(&self.ctl).await;

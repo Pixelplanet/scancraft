@@ -82,7 +82,7 @@ impl ScannerDriver for MockDriver {
         progress: Option<crate::events::ProgressSink>,
     ) -> Result<Box<dyn ScannerDevice>, DriverError> {
         let report = crate::events::Progress::new(progress.clone());
-        report.report(crate::events::StartStage::Connecting { link: "the simulator".into() });
+        report.report(crate::events::StartStage::Connecting { link: "a simulated link".into() });
         let mut device = self.connect(transport).await?;
         device.set_progress(progress);
         report.report(crate::events::StartStage::Connected);
@@ -1712,7 +1712,7 @@ mod progress_tests {
         let (sink, seen) = collector();
         let transport = DeviceTransport::Virtual { name: "progress".into() };
         let mut device = MockDriver::new().connect_with_progress(&transport, Some(sink)).await.unwrap();
-        assert_eq!(*seen.lock().unwrap(), vec![StartStage::Connecting { link: "the simulator".into() }, StartStage::Connected]);
+        assert_eq!(*seen.lock().unwrap(), vec![StartStage::Connecting { link: "a simulated link".into() }, StartStage::Connected]);
         seen.lock().unwrap().clear();
 
         let config = ScanConfig::default();

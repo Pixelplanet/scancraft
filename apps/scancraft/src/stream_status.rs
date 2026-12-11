@@ -174,13 +174,13 @@ fn spawn_key_forwarder(mut keys: tokio::sync::broadcast::Receiver<ScannerKey>, t
 }
 
 /// The button's name as the user knows it. Which of the two adjust keys is "+" and which is "-"
-/// is not known yet (frame-header.md §5), so both say "+ or −".
+/// is not known yet (frame-header.md §5), so both say "+ or −". The code goes only to the log.
 pub fn button_name(key: &ScannerKey) -> String {
     match key.button() {
         Some(ScannerButton::Play) => "Play".into(),
         Some(ScannerButton::M) => "M".into(),
-        Some(ScannerButton::Adjust3) | Some(ScannerButton::Adjust4) => format!("+ or − (code 0x{:02X})", key.code),
-        None => format!("unknown (code 0x{:02X})", key.code),
+        Some(ScannerButton::Adjust3) | Some(ScannerButton::Adjust4) => "+ or −".into(),
+        None => "unknown".into(),
     }
 }
 
@@ -216,9 +216,9 @@ mod tests {
         let key = |code| ScannerKey { code, raw: [code, 0, 0, 0, 0, 0, 0, 0], device_ms: 0 };
         assert_eq!(button_name(&key(0x72)), "Play");
         assert_eq!(button_name(&key(0x9E)), "M");
-        assert_eq!(button_name(&key(0x73)), "+ or − (code 0x73)");
-        assert_eq!(button_name(&key(0x8B)), "+ or − (code 0x8B)");
-        assert_eq!(button_name(&key(0x5A)), "unknown (code 0x5A)");
+        assert_eq!(button_name(&key(0x73)), "+ or −");
+        assert_eq!(button_name(&key(0x8B)), "+ or −");
+        assert_eq!(button_name(&key(0x5A)), "unknown");
     }
 
     #[test]
