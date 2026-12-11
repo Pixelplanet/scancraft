@@ -97,9 +97,16 @@ impl ScanCraftApp {
                 } else {
                     // What Start Capture and Space do.
                     self.stage = Stage::Scan;
+                    let status_before = self.status.clone();
                     self.start_scan_from_ui();
                     if self.capture == Capture::Starting {
                         self.key_toast("Scanner button: Play · starting the capture".into());
+                    } else if self.capture == Capture::Idle {
+                        // A refusal of the start itself (an AI model job replacing the engines,
+                        // a mode the start path refuses): its reason is only in the status line,
+                        // which someone at the scanner may not see.
+                        let why = if self.status != status_before && !self.status.is_empty() { self.status.clone() } else { "the capture did not start (see the status line)".to_string() };
+                        self.key_toast(format!("Scanner button: Play starts nothing: {why}"));
                     }
                 }
             }
@@ -113,11 +120,39 @@ impl ScanCraftApp {
         if self.setup_open {
             return Some("Scan Setup is open; start from there".to_string());
         }
+        // Behind any other dialog or question the mouse cannot reach Start Capture either; a
+        // capture started there could run into a project the answer then closes.
+        if let Some(why) = self.question_open() {
+            return Some(why.to_string());
+        }
         if let Some(why) = self.start_blocked() {
             return Some(why);
         }
         if !self.setup_seen && self.passes.is_empty() {
             return Some("choose the setup first (Start Capture opens Scan Setup)".to_string());
+        }
+        None
+    }
+
+    /// The open dialog or question that holds the window (the egui modals block Start Capture
+    /// for the mouse), or another operation that holds the tabs.
+    fn question_open(&self) -> Option<&'static str> {
+        let question = self.close_prompt.is_some()
+            || self.lock_prompt.is_some()
+            || self.save_conflict.is_some()
+            || self.recovery.is_some()
+            || !self.orphan_captures.is_empty()
+            || self.ai_pack_modal
+            || self.marker_maps.confirm_delete.is_some()
+            || self.tool == Some(crate::model::Tool::SaveProject);
+        if question {
+            return Some("answer the question on the screen first");
+        }
+        if self.picker.is_open() {
+            return Some("close the file dialog first");
+        }
+        if self.busy.is_some() {
+            return Some("another operation is running");
         }
         None
     }

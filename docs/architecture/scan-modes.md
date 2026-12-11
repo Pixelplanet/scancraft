@@ -183,8 +183,10 @@ scanned handheld, on firmware v5.3.94), and the Face / Outdoor presets.
 6. **Handheld tests** of VCSEL, Hybrid and Color tracking.
 
 The scanner's **+ / −** buttons step the exposure in every mode whose exposure the Camera View
-can change (Full-field HD over USB at the next start, every mode on Wi-Fi during a capture); in
-the modes that keep their preset they only say so (`docs/protocol/frame-header.md` §4).
+can change (Full-field HD over USB at the next start; Full-field HD, VCSEL and Hybrid HD on Wi-Fi
+during a capture, measured only in Full-field HD); in the modes that keep their preset (over USB
+VCSEL and Hybrid, on both links the laser modes, whose exposure the laser auto-exposure sets)
+they only say so (`docs/protocol/frame-header.md` §4).
 
 ## 5. How a mode is started (all modes, driver `device.rs::start_stream`)
 

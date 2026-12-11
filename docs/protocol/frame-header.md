@@ -52,7 +52,8 @@ From Revo Scan 6's `rvcore.dll` (research of 2026-12-11, key map at 0x1805f3b00,
 All four confirmed at the scanner on 2026-12-11 [C] (Full-field HD over USB, firmware
 v5.3.99.20261010): the presses + − M ▶ ▶ (+ held) + − gave the codes `73 8b 9e 72 72 73 73 8b`
 in that order, each as a down (`b9=01`) and an up (`b9=00`) change; ▶ pressed twice quickly gave
-two down/up pairs 0.5 s apart. The first ▶ of the sequence is missing: the user pressed it
+two down/up pairs: 670 ms from press to press (the interval the 1 s Play guard works on), 450 ms
+from the first release to the second press. The first ▶ of the sequence is missing: the user pressed it
 after the capture said it was running (`Ready` 13:32:04.5 in the app log), yet the scanner never
 reported it. Checked offline on 2026-12-11 (`examples/frame_header_keys.rs --stats --all` on the
 pass's `raw.bin`, which the transport records before any frame is dropped, and the app log):
@@ -116,13 +117,23 @@ change of any of bytes 8..15 as a press.
     is open, or for the first capture of a session (Start Capture then opens Scan Setup) it starts
     nothing and the toast gives the reason. During a capture: Stop Capture. While a capture starts
     or stops, or the preview starts: ignored with a toast. A Play less than 1 s after the last
-    one by the scanner's key time is ignored (the double ▶ of 2026-12-11 came 670 ms apart).
+    one by the scanner's key time is ignored (the double ▶ of 2026-12-11: 670 ms press to press).
+    Behind any dialog or question (close / quit, Save Project, project lock, save conflict,
+    recovery, unsaved recordings, AI models, Delete Marker Map), an open file dialog or another
+    running operation it starts nothing ("answer the question on the screen first"); a refusal
+    of the start itself (an AI model job) is toasted as well.
   - **+ / −**: one exposure step up / down (0.1-20 ms in 17 steps) through the Camera View's
-    exposure path (`change_camera`): live where the link takes it (Wi-Fi during a capture), at
-    the next start over USB (Full-field HD), nothing where the mode keeps its preset (USB: VCSEL,
-    Hybrid, the laser modes) or the scanner exposes itself; clamped at the ends; holding the
-    button is one step. Gain and the Laser slider are not stepped (the POP 4 driver has no
-    laser power message).
+    exposure path (`change_camera`), judged by the light source that runs (a continued pass's
+    own): live where the link takes it (Wi-Fi during a capture: Full-field HD [C], VCSEL and
+    Hybrid HD [?] — they start with `0x488 0`, and `0x488 1` / `0x911` mid-stream is measured
+    only in Full-field HD), at the next start over USB (Full-field HD), nothing where the mode
+    keeps its preset (USB: VCSEL, Hybrid; the laser modes on both links, whose exposure is
+    `0xb08`, moved by the laser auto-exposure on Wi-Fi, not the slider's `0x911`) or the scanner
+    exposes itself; clamped at the ends; holding the button is one step. Gain and the Laser
+    slider are not stepped (the POP 4 driver has no laser power message).
+  - A press made while the capture is paused arrives with the first frames after Resume (the
+    transports drop every packet during a pause); the driver takes those frames as a new
+    starting value (`KeyWatch::restart_baseline`), so the press does nothing.
   - **M**: not decided; toast "Scanner button: M (no action yet)" (`scanner_m` is the place).
 - A press between two streams is not reported (the next stream starts with it latched). A
   repeated press of the same button is reported: level and time change with every press [C].

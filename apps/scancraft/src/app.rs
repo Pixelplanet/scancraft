@@ -2421,9 +2421,12 @@ impl ScanCraftApp {
         }
     }
 
-    /// How exposure / gain changes reach the scanner in the chosen light source on this link.
+    /// How exposure / gain changes reach the scanner on this link, in the light source that runs:
+    /// the capture's own (Continue This Pass runs on the pass's light, which the card may not
+    /// show) during a capture, else the chosen one.
     pub fn camera_control(&self) -> scancraft_driver::CameraControl {
-        self.connection.as_ref().map_or(scancraft_driver::CameraControl::Live, |c| c.capabilities.camera_control(self.scan_config.light))
+        let light = if self.capture == Capture::Idle { self.scan_config.light } else { self.capture_config().light };
+        self.connection.as_ref().map_or(scancraft_driver::CameraControl::Live, |c| c.capabilities.camera_control(light))
     }
 
     /// The user changed exposure or gain: the value goes into the scan settings (used when a scan
@@ -11174,7 +11177,9 @@ mod tests {
         app.on_scanner_key(button(PLAY, true, 22_000));
         assert_eq!(toast_text(&app), "Scanner button: Play ignored: the capture is still stopping");
         pump_until(&mut app, "the stop", &|a| a.capture == Capture::Idle);
-        // The preview restarts on its own; a Play while it starts is ignored.
+        // The preview restarts on its own; a Play while it starts is ignored (timing decides
+        // whether it is still starting here: `scanner_button_play_without_a_running_preview_says_why`
+        // checks that toast directly).
         if app.preview_starting {
             app.on_scanner_key(button(PLAY, true, 24_000));
             assert_eq!(toast_text(&app), "Scanner button: Play ignored: the live preview is still starting");
@@ -11307,6 +11312,87 @@ mod tests {
         assert_eq!(toast_text(&app), "Scanner button + does nothing in this mode: the scanner sets the exposure itself");
         settle(&app);
         assert!(sent.lock().unwrap().is_empty());
+    }
+
+    /// Behind a dialog or question (the close question, Save Project, a file dialog, another
+    /// operation) Play starts nothing: the mouse cannot reach Start Capture there either, and a
+    /// capture started behind Close Project would run into a project the answer then closes.
+    #[test]
+    fn scanner_button_play_starts_nothing_behind_a_question() {
+        let (mut app, _keys) = previewing_with_buttons();
+        app.setup_seen = true;
+        let mut at = 1_000;
+        let mut press = |app: &mut ScanCraftApp| {
+            at += 2_000;
+            app.on_scanner_key(button(PLAY, true, at));
+            assert_eq!(app.capture, Capture::Idle);
+            toast_text(app)
+        };
+        app.close_prompt = Some(ClosePrompt::Tab);
+        assert_eq!(press(&mut app), "Scanner button: Play starts nothing: answer the question on the screen first");
+        app.close_prompt = None;
+        app.tool = Some(Tool::SaveProject);
+        assert_eq!(press(&mut app), "Scanner button: Play starts nothing: answer the question on the screen first");
+        app.tool = None;
+        app.ai_pack_modal = true;
+        assert_eq!(press(&mut app), "Scanner button: Play starts nothing: answer the question on the screen first");
+        app.ai_pack_modal = false;
+        app.marker_maps.confirm_delete = Some("map".into());
+        assert_eq!(press(&mut app), "Scanner button: Play starts nothing: answer the question on the screen first");
+        app.marker_maps.confirm_delete = None;
+        app.orphan_captures.push((std::path::PathBuf::from("x"), 1));
+        assert_eq!(press(&mut app), "Scanner button: Play starts nothing: answer the question on the screen first");
+        app.orphan_captures.clear();
+        // A refusal of the start itself (an AI model job replacing the engines) also gets a toast,
+        // not only the status line.
+        app.engine_replacement_pending = true;
+        let text = press(&mut app);
+        assert_eq!(text, format!("Scanner button: Play starts nothing: {}", app.status));
+        assert!(text.contains("AI model job"), "{text}");
+        app.engine_replacement_pending = false;
+        app.stop_preview();
+    }
+
+    /// Play while the live preview starts, or with no preview at all, starts nothing and says why
+    /// (set directly: whether the auto-preview is still starting after a stop depends on timing).
+    #[test]
+    fn scanner_button_play_without_a_running_preview_says_why() {
+        let (mut app, _) = capturing_with(scancraft_driver::CameraControl::Live);
+        app.capture = Capture::Idle;
+        app.setup_seen = true;
+        app.previewing = false;
+        app.preview_starting = true;
+        app.on_scanner_key(button(PLAY, true, 1_000));
+        assert_eq!(app.capture, Capture::Idle);
+        assert_eq!(toast_text(&app), "Scanner button: Play ignored: the live preview is still starting");
+        app.preview_starting = false;
+        app.on_scanner_key(button(PLAY, true, 3_000));
+        assert_eq!(app.capture, Capture::Idle);
+        assert_eq!(toast_text(&app), "Scanner button: Play ignored: the live preview is not running");
+    }
+
+    /// During a capture + / − go by the light source that runs: Continue This Pass runs on the
+    /// pass's light, not the one the card shows.
+    #[test]
+    fn scanner_buttons_plus_and_minus_follow_the_running_light_source() {
+        let why = "Over USB, VCSEL keeps its preset exposure and gain.";
+        let (mut app, _) = capturing_with(scancraft_driver::CameraControl::NextStart);
+        app.connection.as_mut().unwrap().capabilities.camera_control.push((scancraft_driver::LightSource::VcselRapid, scancraft_driver::CameraControl::Preset { why: why.into() }));
+        add_pass(&mut app, 1, AlignState::Reference);
+        app.passes[0].meta.scan_config.light = scancraft_driver::LightSource::FullFieldHd;
+        // The card shows VCSEL; the capture continues the Full-field pass.
+        app.scan_config.light = scancraft_driver::LightSource::VcselRapid;
+        app.continue_pass = Some(1);
+        app.scan_config.depth_exposure_us = 3000;
+        app.on_scanner_key(button(PLUS, true, 1_000));
+        assert_eq!(app.scan_config.depth_exposure_us, 4000);
+        assert_eq!(toast_text(&app), "Scanner button +: Exposure 4.00 ms · applies when the next scan starts");
+        // In the preview the card's light counts.
+        app.capture = Capture::Idle;
+        app.continue_pass = None;
+        app.on_scanner_key(button(PLUS, true, 3_000));
+        assert_eq!(app.scan_config.depth_exposure_us, 4000);
+        assert_eq!(toast_text(&app), format!("Scanner button + does nothing in this mode: {why}"));
     }
 
     #[test]

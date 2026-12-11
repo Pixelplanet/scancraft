@@ -11,7 +11,7 @@ use scancraft_driver::{
     Availability, DeviceInfo, DeviceParam, DeviceTransport, DriverError, LightSource, ObjectType, Progress, ProgressSink, ScanConfig,
     ScannerCapabilities, ScannerDevice, ScannerKey, StartStage, TrackingMode,
 };
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
@@ -31,6 +31,10 @@ pub struct RevopointDevice {
     /// RGB stream running next to the depth stream (colour scans, Color tracking).
     color_task: Option<JoinHandle<()>>,
     paused: Arc<AtomicBool>,
+    /// Counts the resumes after a pause. The transports drop every packet while paused, so the
+    /// button field of the first frame after a resume holds whatever was pressed meanwhile: the
+    /// decode thread starts the button watch's baseline again when this changes.
+    resumes: Arc<AtomicU32>,
     /// Scan configuration of the last scan; preview reuses its object preset.
     last_config: ScanConfig,
     /// Held while streaming so no other process reconfigures the scanner under us.
@@ -115,15 +119,23 @@ impl HeldCamera {
 }
 
 /// How exposure / gain changes reach the images on a link (`ScannerCapabilities::camera_control`):
-/// live on Wi-Fi; over USB nothing is sent during a stream, Full-field HD takes the values at the
-/// next start ([`crate::streams::for_config`]'s `camera_override`), and the other modes keep their
-/// preset (the laser exposure as well: its auto-exposure is off over USB).
+/// live on Wi-Fi for the structured-light modes; over USB nothing is sent during a stream,
+/// Full-field HD takes the values at the next start ([`crate::streams::for_config`]'s
+/// `camera_override`), and the other modes keep their preset (the laser exposure as well: its
+/// auto-exposure is off over USB).
+///
+/// The laser-line modes never use these values: their exposure is `0xb08`, which the laser setup
+/// sets from the preset and the laser auto-exposure moves during a Wi-Fi stream
+/// (`streams/laser.rs`); `0x911` there is the preset's return-scan exposure with `0x488 0`. Sending
+/// the Exposure slider's `0x488 1` / `0x911` into a laser stream would only switch the scanner to
+/// manual return-scan control (review of 2026-12-11), so they count as preset on Wi-Fi too.
 fn camera_control(control_safe_during_stream: bool) -> Vec<(LightSource, scancraft_driver::CameraControl)> {
     use scancraft_driver::CameraControl;
-    if control_safe_during_stream {
-        return Vec::new();
-    }
     let preset = |why: &str| CameraControl::Preset { why: why.to_string() };
+    if control_safe_during_stream {
+        let laser = "The laser modes set the laser exposure themselves (automatic exposure); this exposure is not used.";
+        return vec![(LightSource::CrossLines, preset(laser)), (LightSource::SingleLine, preset(laser))];
+    }
     vec![
         (LightSource::FullFieldHd, CameraControl::NextStart),
         (LightSource::HybridHd, preset("Over USB, Hybrid HD keeps its preset exposure and gain.")),
@@ -348,6 +360,7 @@ impl RevopointDevice {
             stream_task: None,
             color_task: None,
             paused: Arc::new(AtomicBool::new(false)),
+            resumes: Arc::new(AtomicU32::new(0)),
             last_config: ScanConfig::default(),
             lock: None,
             calibration_files,
@@ -436,6 +449,8 @@ impl RevopointDevice {
         let stream_name = format!("fmt {}/type {} {:?} {}x{}", spec.output_fmt, spec.display_type, spec.layout, spec.width, spec.height);
         let mut keys = crate::keys::KeyWatch::new(stream_name);
         let key_tx = self.key_tx.clone();
+        let resumes = self.resumes.clone();
+        let mut resumes_seen = resumes.load(Ordering::SeqCst);
         // Signalled when the first frame arrives (Revo's SDK configures only after that).
         let first_packet = Arc::new(tokio::sync::Notify::new());
         self.paused.store(false, Ordering::SeqCst);
@@ -450,7 +465,14 @@ impl RevopointDevice {
         std::thread::spawn(move || {
             let mut index = 0u64;
             while let Some(decoded) = frame_rx.take() {
-                // The button field, before the frame goes to the mode (information only).
+                // The button field, before the frame goes to the mode (information only). After
+                // a resume the field may hold a press made during the pause (no frame came
+                // through then): it is a new starting value, not a press.
+                let r = resumes.load(Ordering::SeqCst);
+                if r != resumes_seen {
+                    resumes_seen = r;
+                    keys.restart_baseline("resumed after a pause");
+                }
                 for key in keys.observe(decoded.key, decoded.device_counter) {
                     let _ = key_tx.send(key);
                 }
@@ -826,6 +848,11 @@ impl ScannerDevice for RevopointDevice {
     }
 
     async fn resume_scan(&mut self) -> Result<(), DriverError> {
+        // First the count, then the flag: every frame let through after the resume finds the
+        // new count (the button watch restarts its baseline on it).
+        if self.paused.load(Ordering::SeqCst) {
+            self.resumes.fetch_add(1, Ordering::SeqCst);
+        }
         self.paused.store(false, Ordering::SeqCst);
         Ok(())
     }
@@ -1203,7 +1230,13 @@ pR: !!opencv-matrix
             assert!(matches!(caps.camera_control(light), CameraControl::Preset { .. }), "{light:?}");
         }
         let wifi = ScannerCapabilities { camera_control: camera_control(true), ..Default::default() };
-        assert_eq!(wifi.camera_control(LightSource::CrossLines), CameraControl::Live);
+        for light in [LightSource::FullFieldHd, LightSource::HybridHd, LightSource::VcselRapid] {
+            assert_eq!(wifi.camera_control(light), CameraControl::Live, "{light:?}");
+        }
+        // The laser modes' exposure is 0xb08 (auto-exposure), not the slider's 0x911.
+        for light in [LightSource::CrossLines, LightSource::SingleLine] {
+            assert!(matches!(wifi.camera_control(light), CameraControl::Preset { .. }), "{light:?}");
+        }
     }
 
     async fn wait_for(limit: Duration, f: impl Fn() -> bool) -> bool {

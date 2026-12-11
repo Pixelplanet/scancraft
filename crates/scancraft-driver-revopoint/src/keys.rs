@@ -23,6 +23,14 @@ impl KeyWatch {
         Self { stream, last: None, frames: 0 }
     }
 
+    /// The next [`BASELINE_FRAMES`] frames set the starting value again, as at the stream's start
+    /// (after a pause, during which no frame reached this watch: a press made then, or the
+    /// release of a press before it, is no press of now).
+    pub(crate) fn restart_baseline(&mut self, why: &str) {
+        log::info!("scanner key watch: baseline again ({why}) {}", self.stream);
+        self.frames = 0;
+    }
+
     /// Looks at one frame's button field (`None`: the frame had no header). Returns the changes to
     /// report: a field different from the frame before, after the first [`BASELINE_FRAMES`] frames
     /// (the value a stream starts with is the press before it: the field holds the last press).
@@ -129,6 +137,36 @@ mod tests {
         let plus_up = [0x73, 0, 0, 0, 2, 0, 0, 0];
         assert_eq!(w.observe(Some(plus_down), 5).len(), 1);
         assert_eq!(w.observe(Some(plus_up), 6).len(), 1);
+    }
+
+    /// Play pressed (and released) during a pause: the first frames after the resume carry its
+    /// release. That is a new starting value, not a press (it stopped the capture the user had
+    /// just resumed: review of 2026-12-11). A press after the resume is reported again.
+    #[test]
+    fn a_press_during_a_pause_is_no_press_after_the_resume() {
+        let mut w = KeyWatch::new("test".into());
+        w.observe(Some([0; 8]), 1);
+        w.observe(Some([0; 8]), 2);
+        assert_eq!(w.observe(Some([0; 8]), 3), vec![]);
+        // Paused: no frame comes through. Resumed:
+        w.restart_baseline("test");
+        let play_up = [0x72, 0, 0, 0, 0x82, 0x21, 0xd6, 0xbd];
+        assert_eq!(w.observe(Some(play_up), 50), vec![], "the pause's press is not made up");
+        assert_eq!(w.observe(Some(play_up), 51), vec![]);
+        assert_eq!(w.observe(Some(play_up), 52), vec![]);
+        // A stale frame from before the pause first, then the release: still the baseline.
+        let mut w2 = KeyWatch::new("test".into());
+        w2.observe(Some([0; 8]), 1);
+        w2.observe(Some([0; 8]), 2);
+        w2.restart_baseline("test");
+        assert_eq!(w2.observe(Some([0; 8]), 3), vec![]);
+        assert_eq!(w2.observe(Some(play_up), 4), vec![]);
+        assert_eq!(w2.observe(Some(play_up), 5), vec![]);
+        // A real press after the resume.
+        let plus_down = [0x73, 1, 0, 0, 1, 0, 0, 0];
+        let k = w.observe(Some(plus_down), 60);
+        assert_eq!(k.len(), 1);
+        assert!(k[0].is_down() && k[0].code == 0x73);
     }
 
     fn up_time(k: &[u8; 8]) -> u32 {
