@@ -12,6 +12,7 @@ pub mod depth_timing;
 pub mod dots;
 pub mod hybrid;
 pub mod parallel;
+pub mod room_light;
 pub mod turntable;
 
 pub use depth_timing::{marker_depth_defaults, DepthTiming, MarkerDepthChoice};
@@ -136,6 +137,11 @@ pub trait DepthSource: Send {
     }
     /// Still calibrating, and the light is too faint for it to finish (laser lines).
     fn too_faint(&self) -> bool {
+        false
+    }
+    /// The depth over the last frames is thin while the IR image is bright: room light drowns
+    /// the projected pattern (Full-field HD, [`room_light`]).
+    fn room_light(&self) -> bool {
         false
     }
     /// Progress of a calibration from markers, 0..=1 (laser lines in a marker pass).
@@ -420,12 +426,14 @@ pub struct OnDeviceDepth {
     pub max_mm: f32,
     /// Flying-pixel filter at back-projection (`None` keeps every pixel in range).
     pub edge: Option<EdgeFilter>,
+    /// Depth coverage and IR brightness of the last frames ([`DepthSource::room_light`]).
+    pub light: room_light::RoomLight,
 }
 
 impl OnDeviceDepth {
     /// Depth range with the default flying-pixel filter.
     pub fn new(min_mm: f32, max_mm: f32) -> Self {
-        Self { min_mm, max_mm, edge: Some(EdgeFilter::default()) }
+        Self { min_mm, max_mm, edge: Some(EdgeFilter::default()), light: room_light::RoomLight::default() }
     }
 }
 
@@ -435,9 +443,14 @@ impl DepthSource for OnDeviceDepth {
     }
 
     fn process(&mut self, frame: &SensorFrame) -> Option<FrameGeometry> {
+        self.light.observe(frame);
         let depth = frame.depth.as_ref().filter(|d| d.intrinsics.is_some())?;
         let cloud = depth.to_point_cloud_with(&BackProjection { min_mm: self.min_mm, max_mm: self.max_mm, edge: self.edge });
         (!cloud.is_empty()).then(|| FrameGeometry { cloud, depth: Some(depth.clone()) })
+    }
+
+    fn room_light(&self) -> bool {
+        self.light.too_bright()
     }
 
     fn splits_fusion(&self) -> bool {
@@ -455,6 +468,7 @@ impl DepthSource for OnDeviceDepth {
 
     fn process_prepared(&mut self, frame: &SensorFrame, prepared: PreparedGeometry) -> Option<FrameGeometry> {
         let PreparedGeometry::Cloud(cloud) = prepared else { return self.process(frame) };
+        self.light.observe(frame);
         let depth = frame.depth.as_ref().filter(|d| d.intrinsics.is_some())?;
         (!cloud.is_empty()).then(|| FrameGeometry { cloud, depth: Some(depth.clone()) })
     }
@@ -814,6 +828,7 @@ impl PassPipeline {
         let _s = scancraft_core::prof::span("pl.after");
         status.laser_calibrating = self.depth.calibrating();
         status.laser_faint = self.depth.too_faint();
+        status.room_light = self.depth.room_light();
         status.laser_progress = self.depth.calibration_progress();
         if withheld && !tracker.is_locating() {
             // Located by the tracker's own geometry: the estimator starts over in its frame.

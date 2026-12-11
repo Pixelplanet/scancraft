@@ -63,6 +63,9 @@ pub struct TrackingStatus {
     pub laser_faint: bool,
     /// Progress of the light-plane calibration from markers, 0..=1 (set by the pipeline).
     pub laser_progress: Option<f32>,
+    /// Full-field HD: the depth over the last frames is thin while the IR image is bright, room
+    /// light drowns the projected pattern (set by the pipeline).
+    pub room_light: bool,
     /// The tracker is still finding its place in a model it holds or was seeded with
     /// ([`Tracker::is_locating`]): nothing is fused until it has.
     pub locating: bool,
@@ -351,6 +354,14 @@ pub struct DenseMarkerFusion {
     /// when it converges within this many millimetres / degrees of the marker pose. `None`
     /// takes the marker pose as it is.
     pub refine: Option<(f32, f32)>,
+    /// Registration surfels at least this many frames saw are confirmed. A frame refused for its
+    /// visibility conflict still carves the registration surfels it sees through that are not
+    /// (it fuses nothing and leaves confirmed surface alone). Before, a refused frame carved
+    /// nothing, so strays one or two frames left (frames with little depth, such as under bright
+    /// room light) refused every later frame that saw through them, for good: on the 2026-12-11
+    /// afternoon recording 117 of 324 frames, the last 18 s of the pass
+    /// (docs/reports/2026-12-11-ff-few-points.md).
+    pub confirmed_views: u32,
 }
 
 impl Default for DenseMarkerFusion {
@@ -367,6 +378,7 @@ impl Default for DenseMarkerFusion {
             carve_margin_per_mm: 0.003,
             max_conflict: 0.12,
             refine: None,
+            confirmed_views: 3,
         }
     }
 }
@@ -452,6 +464,8 @@ impl Default for TrackerConfig {
 /// The widest coarse support cell (fusion voxels) a rebuild accepts from stored keyframes (the
 /// default is 4, adapted widths are a few); the project reader limits it the same.
 const MAX_COARSE_VOXELS: i32 = 64;
+/// Views a seed surfel (surface of an earlier pass) counts as in the registration model.
+const SEED_VIEWS: u32 = 1000;
 /// Fewest registration surfels a frame needs to be aligned by ICP.
 const MIN_ALIGN_SURFELS: usize = 50;
 /// Spread (mm) a surfel's own observations must reach before a pose-led (laser-line) pass outputs
@@ -630,7 +644,7 @@ impl Tracker {
         }
         self.registration_model.clear();
         for &(p, n) in &points {
-            self.registration_model.insert(p, n);
+            self.registration_model_insert_seed(p, n);
         }
         self.seed = Some(Seed { points, views: views.to_vec() });
         self.seed_state = SeedState::Pending { attempts: 0 };
@@ -754,10 +768,11 @@ impl Tracker {
     /// model with [`fused_points`](Self::fused_points) (or use [`take_update`](Self::take_update)).
     fn rebuild(&mut self) {
         self.registration_model.clear();
-        if let Some(seed) = &self.seed {
+        if let Some(seed) = self.seed.take() {
             for &(p, n) in &seed.points {
-                self.registration_model.insert(p, n);
+                self.registration_model_insert_seed(p, n);
             }
+            self.seed = Some(seed);
         }
         let jobs: Vec<(Vec<(Vec3, Vec3)>, fusion::FuseJob)> = self
             .keyframes
@@ -1258,7 +1273,11 @@ impl Tracker {
         let _s = scancraft_core::prof::span("slam.apply_fixed_pose");
         let conflict = depth.map_or(0.0, |(d, k)| self.visibility_conflict(&pose, d, k));
         // Dense marker-placed depth: a pose that sees through the model is followed, not fused.
-        let keep = keep && (self.pose_led || self.config.dense_marker.as_ref().is_none_or(|r| conflict <= r.max_conflict));
+        let refused = keep && !self.pose_led && self.config.dense_marker.as_ref().is_some_and(|r| conflict > r.max_conflict);
+        if refused {
+            self.carve_unconfirmed(&pose, depth);
+        }
+        let keep = keep && !refused;
         let step = compose(&pose, &self.current_pose.inverse());
         self.velocity = step;
         self.current_pose = pose;
@@ -1711,6 +1730,8 @@ impl Tracker {
     /// and carves it with the keyframe's free-space view. Returns the number of new voxels.
     fn registration_model_add(&mut self, pose: &Transform, sample: &[(Vec3, Vec3)], view: Option<&FreeSpaceView>) -> usize {
         let mut new_voxels = 0;
+        // One view per frame (`DenseMarkerFusion::confirmed_views`).
+        self.registration_model.begin_view();
         for &(p, n) in sample {
             if self.registration_model.insert(pose.transform_point3(p), pose.rotation * n).is_some() {
                 new_voxels += 1;
@@ -1727,6 +1748,33 @@ impl Tracker {
             });
         }
         new_voxels
+    }
+
+    /// A dense marker frame refused for its visibility conflict still carves the registration
+    /// surfels it sees through that fewer than [`DenseMarkerFusion::confirmed_views`] frames
+    /// saw (the carve rule needs as many misses as observations). Strays of frames with little
+    /// depth (bright room light) would otherwise stay in the model and refuse every later frame
+    /// that sees through them: on the 2026-12-11 afternoon recording the last 18 s of the pass.
+    /// Surface several frames confirmed is never touched by a refused frame.
+    fn carve_unconfirmed(&mut self, pose: &Transform, depth: Option<(&DepthMap, PinholeIntrinsics)>) {
+        let Some(rules) = self.config.dense_marker.as_ref() else { return };
+        let Some(view) = depth.and_then(|(d, _)| FreeSpaceView::from_depth(d, self.config.noise.carve_block_px)) else { return };
+        let to_sensor = pose.inverse();
+        let margin = self.config.noise.carve_margin_mm + self.config.registration_voxel_mm;
+        let per_mm = self.config.noise.carve_margin_per_mm;
+        self.registration_model.carve_below_views(rules.confirmed_views, move |p: Vec3| {
+            let q = to_sensor.transform_point3(p);
+            view.sees_through(q, margin + per_mm * q.y)
+        });
+    }
+
+    /// Adds a seed point (surface of an earlier pass) to the registration model; it counts as
+    /// seen by many views.
+    fn registration_model_insert_seed(&mut self, p: Vec3, n: Vec3) {
+        self.registration_model.begin_view();
+        if let Some(i) = self.registration_model.insert(p, n) {
+            self.registration_model.set_min_views(i, SEED_VIEWS);
+        }
     }
 
     /// The fusion job for a keyframe's fusion-pitch points (sensor frame) at `pose`.
@@ -1754,6 +1802,7 @@ impl Tracker {
             laser_calibrating: false,
             laser_faint: false,
             laser_progress: None,
+            room_light: false,
             locating: self.is_locating(),
         }
     }
@@ -2968,6 +3017,57 @@ mod tests {
         let (_, stored) = run(None);
         assert_eq!(stored, 2, "without the rules a fixed pose is always fused");
     }
+    /// [`wall_depth`] with the wall and the box face sloping slightly (1 mm over the width), so
+    /// no two registration surfels share a depth (kiddo's immutable tree panics on exact ties).
+    fn sloped_wall_depth(with_box: bool) -> DepthMap {
+        let mut d = wall_depth(with_box);
+        for v in 0..48 {
+            for u in 0..64 {
+                d.data[v * 64 + u] += (u * 2 + v) as u16;
+            }
+        }
+        d
+    }
+
+    /// Dense marker rules; frames of [`sloped_wall_depth`]: `box_frames` with the box at the origin,
+    /// then `after` without it at a pose 6 mm along x. Returns each later frame's status.
+    fn box_then_gone(box_frames: usize, after: usize) -> (Vec<TrackingStatus>, Tracker) {
+        let rules = DenseMarkerFusion { refine: None, ..DenseMarkerFusion::default() };
+        let mut tracker = Tracker::new();
+        tracker.use_dense_marker_fusion(&rules);
+        let cloud = |d: &DepthMap| d.to_point_cloud_with(&BackProjection::filtered(150.0, 400.0));
+        let with_box = sloped_wall_depth(true);
+        for _ in 0..box_frames {
+            tracker.register_with(&cloud(&with_box), Some(&with_box), fixed(Transform::default()));
+        }
+        let gone = sloped_wall_depth(false);
+        let moved = Transform { translation: Vec3::new(6.0, 0.0, 0.0), ..Transform::default() };
+        let statuses = (0..after).map(|_| tracker.register_with(&cloud(&gone), Some(&gone), fixed(moved))).collect();
+        (statuses, tracker)
+    }
+
+    #[test]
+    fn a_refused_frame_carves_what_one_frame_saw_so_the_conflict_gate_does_not_lock_up() {
+        // 2026-12-11 afternoon: strays of frames under room light, seen by one or two frames,
+        // refused every later frame for the rest of the pass (a refused frame carved nothing).
+        let (statuses, tracker) = box_then_gone(1, 3);
+        assert!(statuses[0].visibility_conflict > 0.12, "conflict {}", statuses[0].visibility_conflict);
+        assert_eq!(statuses[0].state, TrackingState::Tracking);
+        assert!(statuses[1].visibility_conflict < 0.05, "the stray is carved by the refused frame: {}", statuses[1].visibility_conflict);
+        assert_eq!(tracker.keyframes().len(), 3, "the box frame, then the frames after the refused one are fused");
+    }
+
+    #[test]
+    fn surface_several_frames_saw_is_not_carved_by_refused_frames() {
+        // Three frames saw the box: a pose that sees through it stays refused, frame after frame,
+        // and the box stays in the model.
+        let (statuses, tracker) = box_then_gone(3, 4);
+        for (i, s) in statuses.iter().enumerate() {
+            assert!(s.visibility_conflict > 0.12, "frame {i}: conflict {}", s.visibility_conflict);
+        }
+        assert_eq!(tracker.keyframes().len(), 3, "none of the contradicting frames is fused");
+    }
+
     #[test]
     fn a_model_fused_without_the_dense_marker_rules_keeps_its_fusion_when_continued() {
         // A pass fused one keyframe at a time before the rules (or by Feature tracking): the

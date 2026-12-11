@@ -530,6 +530,7 @@ pub fn status_bar(app: &mut ScanCraftApp, root: &mut egui::Ui) {
                 (t.error, crate::ui_viewport::with_calibration_progress("Laser lines too faint to calibrate", Some(s)))
             }
             scancraft_slam::TrackingState::Tracking | scancraft_slam::TrackingState::Slow if s.laser_calibrating => (t.warning, crate::ui_viewport::with_calibration_progress("Calibrating the laser lines", Some(s))),
+            scancraft_slam::TrackingState::Tracking | scancraft_slam::TrackingState::Slow if s.room_light => (t.warning, "Tracking (too much room light)".to_string()),
             scancraft_slam::TrackingState::Tracking => (t.agent_ok, "Tracking".to_string()),
             scancraft_slam::TrackingState::Slow => (t.warning, "Tracking (slow down)".to_string()),
             scancraft_slam::TrackingState::Lost => (t.error, "Tracking lost".to_string()),

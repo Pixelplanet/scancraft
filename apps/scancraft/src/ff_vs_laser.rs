@@ -10,7 +10,7 @@
 //! FFM_OUT=<output folder>  FFM_STEP=<name of this run>  [FFM_PASS=1]
 //! FFM_TIMING=auto|off|<offset ms>   FFM_REPEAT=<offset ms>   FFM_FUSION=auto|off
 //! FFM_MERGE=<mm> FFM_MINOBS=<n> FFM_CARVE=<mm> FFM_CARVE_PER=<per mm> FFM_CONFLICT=<share>
-//! FFM_MAXSPEED=<mm/s> FFM_REFINE=<mm>,<deg>|off
+//! FFM_MAXSPEED=<mm/s> FFM_REFINE=<mm>,<deg>|off FFM_CONFIRMED_VIEWS=<n>
 //! FFM_WITH_LASER=1 (replay the laser pass too)
 //! cargo test -p scancraft --release ff_vs_laser -- --ignored --nocapture
 //! ```
@@ -49,7 +49,7 @@ fn write_ply(path: &Path, pts: &[([f32; 3], [f32; 3], f32)]) {
 fn marker_depth_choice() -> Option<MarkerDepthChoice> {
     let timing_env = env("FFM_TIMING");
     let fusion_env = env("FFM_FUSION");
-    let knobs = ["FFM_REPEAT", "FFM_MERGE", "FFM_MINOBS", "FFM_CARVE", "FFM_CARVE_PER", "FFM_CONFLICT", "FFM_MAXSPEED", "FFM_REFINE"];
+    let knobs = ["FFM_REPEAT", "FFM_MERGE", "FFM_MINOBS", "FFM_CARVE", "FFM_CARVE_PER", "FFM_CONFLICT", "FFM_MAXSPEED", "FFM_REFINE", "FFM_CONFIRMED_VIEWS"];
     if timing_env.is_none() && fusion_env.is_none() && knobs.iter().all(|k| env(k).is_none()) {
         return None;
     }
@@ -85,6 +85,7 @@ fn marker_depth_choice() -> Option<MarkerDepthChoice> {
                     }
                     None => d.refine,
                 },
+                confirmed_views: env("FFM_CONFIRMED_VIEWS").and_then(|v| v.parse().ok()).unwrap_or(d.confirmed_views),
             })
         }
     };
