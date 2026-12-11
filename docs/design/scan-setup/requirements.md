@@ -1,5 +1,15 @@
 # Scan setup and pass flow: requirements
 
+> **2026-12-11 layout amendment:** The Scan Setup modal layout was simplified in
+> `docs/reports/scan-setup-redesign/proposal.md` to reduce clutter: **R1** (Scan mode first,
+> Tracking / What you scan / Motion as quieter rows), **R2 / R9** (Motion inline; Detail, Record
+> colour, Density folded into `More settings`), **R3 / R4** (fixed-slot dimmed chips/cards with
+> 1-click reconcile and derived reason lines), **R5** (3-column Scan mode grid), **R7** (top
+> `RECOMMENDED START` banner removed; replaced by `Default` tag + `Reset to Defaults`), **R8a**
+> (always-open `About this mode` card replaced by labelled 1-line disclosure + tooltip), and
+> **R12** (read-only Camera / AI Mask / Recording raw removed from the modal; they remain in Camera
+> View, the Scan card, and Save Project).
+
 Status: design only (2026-12-10, no code changed). Written for the user's rework of the Scan
 stage's mode picker and the pass-by-pass scanning flow. Everything marked **[code]** was read in the
 source of branch `agent/metro-check` (not run); **[doc]** comes from the named document;
