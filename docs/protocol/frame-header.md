@@ -74,8 +74,15 @@ pass's `raw.bin`, which the transport records before any frame is dropped, and t
   `KeyWatch` baseline covers only the first two frames (13:32:00.26-.31, before `Ready`).
 - Hence the scanner did not put that press into its frames [C]. Why is not known [?]; one
   candidate is that the first press after the scanner starts is not reported (it was the first
-  press since power-on). Test at the next session: right after a scanner restart, press + once
-  during the preview and see whether it shows up.
+  press since power-on). Tested on 2026-12-11 evening [C]: after a power cycle the first press (+
+  during the preview, key time and dev_ms 54 884 ms after the scanner started) was reported and
+  acted on. So "first press after power-on is dropped" is refuted; why the morning's first Play
+  was missing is still not known [?].
+- [C] A press while no stream runs (between a stop and the next stream start) is not reported
+  as a press: the scanner only latches the field, and the next stream starts with it (logged as
+  "an earlier press, not reported"). Seen on 2026-12-11: the second press of a quick double Play
+  came 440 ms after the first, while the capture was stopping, and so did nothing (which is
+  what the double press should do anyway).
 
 A separate weakness of our own was found on the way and fixed: `KeyWatch` sees only the frames
 the decode thread takes from the newest-frame slot (34 of the 808 frames of this pass were
