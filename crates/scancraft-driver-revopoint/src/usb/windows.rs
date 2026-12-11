@@ -266,6 +266,7 @@ impl UsbLink {
             commands_on_hid: self.commands_on_hid(),
             hint: Hint::default(),
             readers: Readers::default(),
+            progress: Default::default(),
         }
     }
 
@@ -356,8 +357,10 @@ impl XuChannel for KsXu {
         let p = self.prop(selector, KSPROPERTY_TYPE_GET);
         let mut buf = vec![0u8; len];
         let mut returned = 0u32;
-        unsafe { self.ctl.0.KsProperty(&p.Property, std::mem::size_of::<KSP_NODE>() as u32, buf.as_mut_ptr().cast(), len as u32, &mut returned) }
-            .map_err(|e| io_err(&format!("extension unit GET {selector}"), e))?;
+        let started = Instant::now();
+        let r = unsafe { self.ctl.0.KsProperty(&p.Property, std::mem::size_of::<KSP_NODE>() as u32, buf.as_mut_ptr().cast(), len as u32, &mut returned) };
+        super::log_call_time(&format!("extension unit GET {selector} ({len} bytes)"), started);
+        r.map_err(|e| io_err(&format!("extension unit GET {selector}"), e))?;
         buf.truncate(returned as usize);
         Ok(buf)
     }
@@ -374,6 +377,8 @@ impl XuChannel for KsXu {
         // `mode_check` over USB; a minute later the same commands worked). Retry for a while.
         let deadline = std::time::Instant::now() + SET_RETRY;
         let mut tries = 0u32;
+        let started = Instant::now();
+        let _timed = CallTimer { what: format!("extension unit SET {selector} ({} bytes)", data.len()), started };
         loop {
             let mut buf = data.to_vec();
             let mut returned = 0u32;
@@ -395,6 +400,18 @@ impl XuChannel for KsXu {
                 Err(e) => return Err(io_err(&format!("extension unit SET {selector} (after {tries} retries)"), e)),
             }
         }
+    }
+}
+
+/// Logs the time of a blocking call when dropped ([`super::log_call_time`]), whichever way it ends.
+struct CallTimer {
+    what: String,
+    started: Instant,
+}
+
+impl Drop for CallTimer {
+    fn drop(&mut self) {
+        super::log_call_time(&self.what, self.started);
     }
 }
 
@@ -496,6 +513,8 @@ impl CommandSink for HidCommands {
     fn send(&self, cmd: &str) -> io::Result<()> {
         let report = hid::trans_cmd_report(cmd, self.report_len)?;
         let _one = self.mu.lock().map_err(|_| io::Error::other("HID command mutex poisoned"))?;
+        // Timed from here (after the lock): the write itself, including the wait for the device.
+        let _timed = CallTimer { what: format!("HID WriteFile ({} bytes)", report.len()), started: Instant::now() };
         let (handle, event) = (self.handle.0, self.event.0);
         unsafe {
             ResetEvent(event).map_err(|e| io_err("HID write event", e))?;
@@ -568,6 +587,8 @@ pub(crate) struct UsbMedia {
     hint: Hint,
     /// Reader threads still running (a stopped stream's reader ends up to a few seconds later).
     readers: Readers,
+    /// Where a reopen before the first frame is reported.
+    progress: std::sync::Mutex<scancraft_driver::Progress>,
 }
 
 /// A count of running reader threads that a stop can wait on.
@@ -740,6 +761,19 @@ struct Session {
     generation: u64,
     /// When the last frame (or the stream start) was.
     last_frame: Instant,
+    /// When this stream start opened its first source.
+    stream_start: Instant,
+    /// Frames this stream start has received.
+    frames: u64,
+    /// Sources opened so far for this start.
+    sources: u32,
+    /// Sources the watchdog stopped for silence before this start's first frame.
+    stalls_before_first: u32,
+    /// `SCANCRAFT_USB_FIRST_FRAME_WAIT`: hold the watchdog until the first frame, this long.
+    first_wait: Option<Duration>,
+    /// The first-frame wait is over (one reopen done): the default watchdog applies again.
+    first_wait_spent: bool,
+    progress: scancraft_driver::Progress,
 }
 
 impl Session {
@@ -747,8 +781,25 @@ impl Session {
     /// arrived for [`READ_STALL`]. A watchdog thread stops the source on a stall, because a
     /// synchronous read on a quiet camera never returns by itself.
     fn run(&mut self, link: &str, slot: &StreamSlot, stop: &AtomicBool) -> io::Result<Ended> {
-        let source = UsbMedia::stream_source(link)?;
-        let reader = match UsbMedia::reader(&source, self.format) {
+        // Open times are logged for every source: at info for a reopen (the 2026-12-09/10 hangs
+        // followed a reopen), at debug for the first.
+        let reopen = self.sources > 0;
+        self.sources += 1;
+        let log_open = |what: &str, t: Instant| {
+            if reopen {
+                log::info!("USB depth stream reopen: {what} took {} ms", t.elapsed().as_millis());
+            } else {
+                log::debug!("USB depth stream: {what} took {} ms", t.elapsed().as_millis());
+            }
+        };
+        let t = Instant::now();
+        let source = UsbMedia::stream_source(link);
+        log_open("MFCreateDeviceSource", t);
+        let source = source?;
+        let t = Instant::now();
+        let reader = UsbMedia::reader(&source, self.format);
+        log_open("source reader + SetCurrentMediaType", t);
+        let reader = match reader {
             Ok(r) => r,
             Err(e) => {
                 unsafe {
@@ -759,20 +810,32 @@ impl Session {
         };
         *slot.lock().unwrap() = Some(Shared(source.clone()));
         self.hint.set(self.generation, None);
-        log::info!("USB depth stream open: {} {}x{}", fourcc_name(self.format.fourcc), self.format.width, self.format.height);
+        log::info!("USB depth stream open: {} {}x{} (source {} of this start)", fourcc_name(self.format.fourcc), self.format.width, self.format.height, self.sources);
 
         let started = Instant::now();
         let last_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let got_frame = Arc::new(AtomicBool::new(false));
         let (stalled, finished) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        // SCANCRAFT_USB_FIRST_FRAME_WAIT: before this start's first frame the watchdog waits until
+        // this moment instead of READ_STALL.
+        let hold_until = (self.frames == 0 && !self.first_wait_spent).then_some(self.first_wait).flatten().map(|w| self.stream_start + w);
         let watchdog = {
-            let (last_ms, stalled, finished, source) = (last_ms.clone(), stalled.clone(), finished.clone(), Shared(source.clone()));
+            let (last_ms, stalled, finished, source, got_frame) = (last_ms.clone(), stalled.clone(), finished.clone(), Shared(source.clone()), got_frame.clone());
             std::thread::spawn(move || {
                 let source = source;
                 while !finished.load(Ordering::SeqCst) {
                     std::thread::sleep(Duration::from_millis(250));
                     let quiet = started.elapsed().saturating_sub(Duration::from_millis(last_ms.load(Ordering::SeqCst)));
-                    if quiet > READ_STALL && !finished.load(Ordering::SeqCst) {
-                        log::warn!("USB depth stream: no frame for {} s, opening the camera again", READ_STALL.as_secs());
+                    let silent = match hold_until {
+                        Some(until) if !got_frame.load(Ordering::SeqCst) => Instant::now() > until,
+                        _ => quiet > READ_STALL,
+                    };
+                    if silent && !finished.load(Ordering::SeqCst) {
+                        if hold_until.is_some() && !got_frame.load(Ordering::SeqCst) {
+                            log::warn!("USB depth stream: no first frame within SCANCRAFT_USB_FIRST_FRAME_WAIT, opening the camera once more");
+                        } else {
+                            log::warn!("USB depth stream: no frame for {} s, opening the camera again", READ_STALL.as_secs());
+                        }
                         stalled.store(true, Ordering::SeqCst);
                         ensure_com();
                         unsafe {
@@ -797,7 +860,20 @@ impl Session {
                 Ok(None) => {}
                 Ok(Some(frame)) => {
                     last_ms.store(started.elapsed().as_millis() as u64, Ordering::SeqCst);
+                    got_frame.store(true, Ordering::SeqCst);
                     self.last_frame = Instant::now();
+                    if self.frames == 0 {
+                        // P2 of the 2026-12-11 plan: open -> first frame, and whether the
+                        // watchdog had stopped a silent source before it.
+                        log::info!(
+                            "USB depth stream: first frame {} ms after the start's first open, {} ms after this source opened; source {} of this start, {} watchdog stop(s) before it",
+                            self.stream_start.elapsed().as_millis(),
+                            started.elapsed().as_millis(),
+                            self.sources,
+                            self.stalls_before_first
+                        );
+                    }
+                    self.frames += 1;
                     if self.last_touch.elapsed() > Duration::from_secs(60) {
                         crate::scanner_lock::touch();
                         self.last_touch = Instant::now();
@@ -831,6 +907,13 @@ impl Session {
         };
         finished.store(true, Ordering::SeqCst);
         let _ = watchdog.join();
+        if matches!(ended, Ended::Stalled) && self.frames == 0 {
+            self.stalls_before_first += 1;
+            if hold_until.is_some() {
+                // The one reopen after the first-frame wait; the default watchdog from here on.
+                self.first_wait_spent = true;
+            }
+        }
         drop(reader);
         *slot.lock().unwrap() = None;
         unsafe {
@@ -934,6 +1017,7 @@ impl MediaTransport for UsbMedia {
         let link = self.link.clone();
         let hint = self.hint.clone();
         let generation = hint.next();
+        let progress = self.progress.lock().map(|p| p.clone()).unwrap_or_default();
         let slot: StreamSlot = Arc::default();
         let thread_slot = slot.clone();
         let thread_stop = stop.clone();
@@ -947,7 +1031,31 @@ impl MediaTransport for UsbMedia {
                 log::error!("USB: no UVC format for {spec:?}");
                 return;
             };
-            let mut session = Session { format, paused, first_packet, recorder, sink, last_touch: Instant::now(), spec: spec.clone(), hint: hint.clone(), generation, last_frame: Instant::now() };
+            let first_wait = super::first_frame_wait();
+            if let Some(w) = first_wait {
+                log::info!("SCANCRAFT_USB_FIRST_FRAME_WAIT: no watchdog reopen before the first frame for {:.1} s, then one", w.as_secs_f64());
+            }
+            // The stream is not given up before the first-frame wait and one default stall after it.
+            let give_up = first_wait.map_or(GIVE_UP, |w| GIVE_UP.max(w + 2 * READ_STALL));
+            let mut session = Session {
+                format,
+                paused,
+                first_packet,
+                recorder,
+                sink,
+                last_touch: Instant::now(),
+                spec: spec.clone(),
+                hint: hint.clone(),
+                generation,
+                last_frame: Instant::now(),
+                stream_start: Instant::now(),
+                frames: 0,
+                sources: 0,
+                stalls_before_first: 0,
+                first_wait,
+                first_wait_spent: false,
+                progress,
+            };
             // Like the Wi-Fi task's reconnect loop: a source that cannot be opened, fails at once
             // or sends nothing for READ_STALL is replaced by a fresh one until the stream is
             // stopped, or until nothing has worked for GIVE_UP (then the stream ends, and the
@@ -956,13 +1064,18 @@ impl MediaTransport for UsbMedia {
                 let failure = match session.run(&link, &thread_slot, &thread_stop) {
                     Ok(Ended::Stopped) | Ok(Ended::SinkClosed) => break,
                     // The watchdog has waited READ_STALL already: reopen at once.
-                    Ok(Ended::Stalled) => None,
+                    Ok(Ended::Stalled) => {
+                        if session.frames == 0 {
+                            session.progress.report(scancraft_driver::StartStage::ReopeningStream);
+                        }
+                        None
+                    }
                     Ok(Ended::Failed(e)) => Some(e),
                     Err(e) => Some(e.to_string()),
                 };
                 // Silent sources (stalls) count as well as failing ones.
-                if session.last_frame.elapsed() > GIVE_UP {
-                    let why = format!("no frame for {} s; ending the stream (scanner unplugged, restarted or used by another program?)", GIVE_UP.as_secs());
+                if session.last_frame.elapsed() > give_up {
+                    let why = format!("no frame for {} s; ending the stream (scanner unplugged, restarted or used by another program?)", give_up.as_secs());
                     log::error!("USB depth stream: {why}");
                     hint.set(generation, Some(why));
                     break;
@@ -990,6 +1103,12 @@ impl MediaTransport for UsbMedia {
 
     fn no_frame_hint(&self) -> Option<String> {
         self.hint.get()
+    }
+
+    fn set_progress(&self, progress: scancraft_driver::Progress) {
+        if let Ok(mut p) = self.progress.lock() {
+            *p = progress;
+        }
     }
 
     fn wait_idle(&self, limit: Duration) -> bool {

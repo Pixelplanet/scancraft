@@ -50,6 +50,11 @@ pub trait ModeStream: Send + Sync {
     /// the DSP, which forgets everything written earlier.
     async fn configure(&self, ctl: &Control) -> Result<(), DriverError>;
 
+    /// What [`Self::configure`] sets up, for the user's status line ("Setting up the lasers").
+    fn setup_label(&self) -> &'static str {
+        "the projector"
+    }
+
     /// Turns a decoded frame into a `SensorFrame` (attaching intrinsics, stereo rig, ...).
     /// `None` drops the frame (e.g. warm-up frames without data). Runs on the decode thread.
     fn to_sensor_frame(&mut self, decoded: DecodedFrame, frame_index: u64) -> Option<SensorFrame>;

@@ -1,4 +1,5 @@
 pub mod conformance;
+pub mod events;
 pub mod mock;
 pub mod mode_info;
 pub mod modes;
@@ -8,6 +9,7 @@ pub mod registry;
 pub mod traits;
 pub mod types;
 
+pub use events::{button_for_code, Progress, ProgressSink, ScannerButton, ScannerKey, StartStage};
 pub use mock::{MockDevice, MockDriver, SyntheticFrame};
 pub use network::{check_ssid, check_wifi_password, AccessPointSettings, NetworkChange, NetworkSettings, Secret, StationSettings};
 pub use mode_info::{BadgeKind, ModeBadge, ModeInfo, ModeText, RecommendedSetup};

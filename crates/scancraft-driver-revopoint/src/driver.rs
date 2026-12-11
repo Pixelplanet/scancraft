@@ -37,16 +37,24 @@ impl ScannerDriver for RevopointDriver {
     }
 
     async fn connect(&self, transport: &DeviceTransport) -> Result<Box<dyn ScannerDevice>, DriverError> {
+        self.connect_with_progress(transport, None).await
+    }
+
+    async fn connect_with_progress(
+        &self,
+        transport: &DeviceTransport,
+        progress: Option<scancraft_driver::ProgressSink>,
+    ) -> Result<Box<dyn ScannerDevice>, DriverError> {
         match transport {
             DeviceTransport::WiFi { ip, .. } => {
                 let sn = crate::control::Control::new(ip)?.cgi("get_sn").await?;
 
-                let dev = RevopointDevice::new_wifi(ip, sn.trim().to_string()).await?;
+                let dev = RevopointDevice::new_wifi_with(ip, sn.trim().to_string(), progress).await?;
                 Ok(Box::new(dev))
             }
             #[cfg(windows)]
             DeviceTransport::Usb { vid: crate::usb::windows::VID, pid: crate::usb::windows::PID, serial, .. } => {
-                Ok(Box::new(RevopointDevice::new_usb(serial.clone()).await?))
+                Ok(Box::new(RevopointDevice::new_usb_with(serial.clone(), progress).await?))
             }
             DeviceTransport::Usb { vid, pid, .. } => Err(DriverError::Other(if cfg!(windows) {
                 format!("USB device {vid:04X}:{pid:04X}: only the POP 4 (2207:110C) works over USB so far; connect over Wi-Fi")

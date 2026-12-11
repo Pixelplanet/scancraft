@@ -8,8 +8,8 @@ use async_trait::async_trait;
 use glam::{Mat3, Quat, Vec3};
 use scancraft_core::{ImuSample, PinholeIntrinsics, PreviewFrame, SensorFrame};
 use scancraft_driver::{
-    Availability, DeviceInfo, DeviceParam, DeviceTransport, DriverError, LightSource, ObjectType, ScanConfig,
-    ScannerCapabilities, ScannerDevice, TrackingMode,
+    Availability, DeviceInfo, DeviceParam, DeviceTransport, DriverError, LightSource, ObjectType, Progress, ProgressSink, ScanConfig,
+    ScannerCapabilities, ScannerDevice, ScannerKey, StartStage, TrackingMode,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -53,6 +53,38 @@ pub struct RevopointDevice {
     /// Frames lost inside the driver before the app's scan worker (queue full, newest-frame
     /// slot replaced), reset at each stream start and written to the capture record.
     frame_drops: Arc<scancraft_driver::FrameDropCounters>,
+    /// Where the stages of connects, starts and stops go (`set_progress`); they are logged too.
+    progress: Progress,
+    /// Changes of the scanner's button field during a stream ([`crate::keys`]).
+    key_tx: broadcast::Sender<ScannerKey>,
+    /// Stream format (output format, display type, width, rows) this connection selected last;
+    /// a start with another one makes the scanner reload its DSP (the long wait of a mode change).
+    applied_format: Option<(u32, u32, u32, u32)>,
+    /// Light source of the stream that is open now (`None` when none is), for the stop sequence.
+    open_light: Option<LightSource>,
+}
+
+/// Test switch `SCANCRAFT_LASER_RESTORE_RATE=1` (session plan 2026-12-11, P5): the stop sequence of a
+/// laser stream sends `0x910` with the link's default laser frame time (USB 33000 µs) after the
+/// trigger stop and before `close_stream_all`, so a fast rate set with `SCANCRAFT_LASER_FRAME_US`
+/// does not stay on the device into the next start. Off by default.
+fn laser_restore_rate() -> bool {
+    env_flag(std::env::var("SCANCRAFT_LASER_RESTORE_RATE").ok().as_deref())
+}
+
+/// `1` / `true` / `yes` / `on` (any case, spaces ignored) switch a test flag on; anything else,
+/// including no value, leaves it off.
+fn env_flag(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+}
+
+/// How long a start waits for the first frame: Revo's SDK waits 20 s. With the USB test switch
+/// `SCANCRAFT_USB_FIRST_FRAME_WAIT=<s>` the USB reader opens the camera again only after `<s>`
+/// without a first frame ([`crate::usb::first_frame_wait`]), so the start waits that long plus 10 s
+/// for the frame of the one reopen.
+fn first_frame_timeout(usb_first_wait: Option<Duration>) -> Duration {
+    let base = Duration::from_secs(20);
+    usb_first_wait.map_or(base, |w| base.max(w + Duration::from_secs(10)))
 }
 
 /// Exposure / gain the user set during a USB stream, not sent then (a control query during a USB
@@ -117,6 +149,13 @@ fn connect_lock() -> Result<crate::scanner_lock::ScannerLock, DriverError> {
 impl RevopointDevice {
     /// Builds the Wi-Fi link (HTTP control + HTTP media) and the device on top of it.
     pub async fn new_wifi(ip: &str, sn: String) -> Result<Self, DriverError> {
+        Self::new_wifi_with(ip, sn, None).await
+    }
+
+    /// [`Self::new_wifi`] that reports its stages to `progress` (kept for the device's starts).
+    pub async fn new_wifi_with(ip: &str, sn: String, progress: Option<ProgressSink>) -> Result<Self, DriverError> {
+        let progress = Progress::new(progress);
+        progress.report(StartStage::Connecting { link: "Wi-Fi".into() });
         let ctl = Control::new(ip)?;
         let media: Arc<dyn MediaTransport> = Arc::new(HttpMedia::new(ip));
 
@@ -136,8 +175,9 @@ impl RevopointDevice {
         // The IMU listener is started only after the calibration has been downloaded and parsed:
         // if `new` fails, a listener spawned beforehand would be detached (not aborted) and would
         // keep its TCP connection to the scanner's IMU port open.
-        let mut device = Self::new(ctl, media, sn, transport, firmware, algo_version, imu_tx, None).await?;
+        let mut device = Self::new(ctl, media, sn, transport, firmware, algo_version, imu_tx, None, progress).await?;
         device.imu_task = Some(tokio::spawn(imu_listener(ip.to_string(), device.imu_tx.clone())));
+        device.progress.report(StartStage::Connected);
         Ok(device)
     }
 
@@ -146,12 +186,20 @@ impl RevopointDevice {
     /// `None`), and the device on top of it. Windows only.
     #[cfg(windows)]
     pub async fn new_usb(serial: Option<String>) -> Result<Self, DriverError> {
+        Self::new_usb_with(serial, None).await
+    }
+
+    /// [`Self::new_usb`] that reports its stages to `progress` (kept for the device's starts).
+    #[cfg(windows)]
+    pub async fn new_usb_with(serial: Option<String>, progress: Option<ProgressSink>) -> Result<Self, DriverError> {
         use crate::usb::windows as usbwin;
         // Connecting runs shell commands over the extension unit (serial number, calibration
         // downloads, IMU status). During another program's USB stream that is control traffic
         // outside the USB rule (HANDOFF §3), so the connect holds the scanner lock and refuses with
         // the holder's name. The lock is let go once the device is built; a stream takes it again.
         let _connect_lock = connect_lock()?;
+        let progress = Progress::new(progress);
+        progress.report(StartStage::Connecting { link: "USB".into() });
         let wanted = serial.clone();
         let link = tokio::task::spawn_blocking(move || usbwin::open(wanted.as_deref()))
             .await
@@ -170,7 +218,7 @@ impl RevopointDevice {
         let transport = DeviceTransport::Usb { vid: usbwin::VID, pid: usbwin::PID, serial: Some(sn.clone()), control_interface: 0, stream_endpoint: 0 };
         // No IMU over USB (it is off on firmware v5.3.99 anyway; Wi-Fi reads it from TCP 9999).
         let (imu_tx, _) = broadcast::channel(256);
-        let mut device = Self::new(ctl, media, sn, transport, firmware, algo_version, imu_tx, None).await?;
+        let mut device = Self::new(ctl, media, sn, transport, firmware, algo_version, imu_tx, None, progress).await?;
         // The colour camera streams over USB while a depth stream runs (the driver always opens it
         // second; opened alone it sent nothing, 2026-12-01). Without it, or with
         // `SCANCRAFT_USB_NO_COLOR` set, the link reports no RGB camera.
@@ -186,6 +234,7 @@ impl RevopointDevice {
             log::warn!("POP 4 on USB: HID command interface not in use; Cross Lines and Single Line are not offered");
         }
         device.capabilities.modes = crate::modes::pop4_modes_usb_for(commands_on_hid);
+        device.progress.report(StartStage::Connected);
         Ok(device)
     }
 
@@ -204,7 +253,9 @@ impl RevopointDevice {
         algo_version: String,
         imu_tx: broadcast::Sender<ImuSample>,
         imu_task: Option<JoinHandle<()>>,
+        progress: Progress,
     ) -> Result<Self, DriverError> {
+        progress.report(StartStage::ReadingCalibration);
         // Without the device's own calibration every point would be in the wrong place,
         // so a failed download is a connection failure rather than a silent fallback.
         let yaml = ctl
@@ -259,7 +310,18 @@ impl RevopointDevice {
 
         // Firmware v5.3.99 reports IMU status 0 (Revo Scan gets the same), sends no IMU data in
         // the frame header and does not listen on the IMU port; v5.3.94 reported 1 and did both.
-        let has_imu = ctl.cgi_once("cam_type=imu&get_IMUStatus").await.ok().flatten().is_some_and(|r| r.replace(' ', "").contains("\"result\":1"));
+        // Over USB this query has taken the shell's full 10 s timeout at some connects (4 of 20,
+        // session plan 2026-12-11): its time and any error are logged.
+        progress.report(StartStage::CheckingImu);
+        let imu_started = std::time::Instant::now();
+        let imu_reply = ctl.cgi_once("cam_type=imu&get_IMUStatus").await;
+        let imu_ms = imu_started.elapsed().as_millis();
+        match &imu_reply {
+            Ok(Some(r)) => log::info!("get_IMUStatus: {} ms, reply {}", imu_ms, r.trim()),
+            Ok(None) => log::warn!("get_IMUStatus: {imu_ms} ms, the scanner said it is busy"),
+            Err(e) => log::warn!("get_IMUStatus: {imu_ms} ms, failed: {e}"),
+        }
+        let has_imu = imu_reply.ok().flatten().is_some_and(|r| r.replace(' ', "").contains("\"result\":1"));
         if !has_imu {
             log::warn!("POP 4 reports its IMU as off (get_IMUStatus); tracking runs without the motion prior");
         }
@@ -303,6 +365,10 @@ impl RevopointDevice {
             held_camera: HeldCamera::default(),
             stream_light: LightSource::FullFieldHd,
             frame_drops: Arc::new(scancraft_driver::FrameDropCounters::default()),
+            progress,
+            key_tx: broadcast::channel(16).0,
+            applied_format: None,
+            open_light: None,
         })
     }
 
@@ -319,7 +385,7 @@ impl RevopointDevice {
     /// thread and returns `false` to stop. With a `recorder` every received packet is also
     /// recorded in the media wire framing through its writer thread, so a session can be replayed
     /// offline (`offline.rs`, `examples/replay_track.rs`).
-    async fn start_stream<F>(&mut self, mode: Box<dyn ModeStream>, recorder: Option<scancraft_driver::RawRecorder>, mut on_frame: F) -> Result<(), DriverError>
+    async fn start_stream<F>(&mut self, mode: Box<dyn ModeStream>, light: LightSource, recorder: Option<scancraft_driver::RawRecorder>, mut on_frame: F) -> Result<(), DriverError>
     where
         F: FnMut(SensorFrame) -> bool + Send + 'static,
     {
@@ -327,7 +393,8 @@ impl RevopointDevice {
         // `close_stream_all` while the media stream is still held, then the connections
         // (dropping a live stream first is what hangs the media server). The lock stays held.
         if self.stream_task.is_some() || self.color_task.is_some() {
-            self.ctl.turn_off_emitters().await;
+            self.progress.report(StartStage::StoppingPreviousStream);
+            self.stop_sequence().await;
         }
         self.stop_stream().await;
         self.media.supports(&mode.spec()).map_err(DriverError::InvalidParameter)?;
@@ -342,6 +409,10 @@ impl RevopointDevice {
         // Everything sent from here until the mode is configured goes into the capture record.
         self.ctl.start_transcript();
         let spec = mode.spec();
+        let format = (spec.output_fmt, spec.display_type, spec.width, spec.layout.display_rows(spec.height));
+        self.progress.report(StartStage::SwitchingMode { mode: light.label().to_string(), reload: self.applied_format != Some(format) });
+        // Unknown until the switch has worked (a failed one may have left any format).
+        self.applied_format = None;
         let ctl = &self.ctl;
         let setup = async {
             ctl.cgi("close_stream_all").await?;
@@ -352,6 +423,7 @@ impl RevopointDevice {
             self.lock = None;
             return Err(e);
         }
+        self.applied_format = Some(format);
         // Verify the switch took effect (another client reconfiguring the device shows up here).
         let fmt = self.ctl.cgi_once("cam_type=mipi&get_depth_output_fmt").await.ok().flatten().unwrap_or_default();
         let reso = self.ctl.cgi_once("cam_type=mipi&get_display_reso").await.ok().flatten().unwrap_or_default();
@@ -368,6 +440,9 @@ impl RevopointDevice {
         // The decode thread and the configuration after the first frame share the mode.
         let mode = Arc::new(tokio::sync::Mutex::new(mode));
         let decode_mode = mode.clone();
+        let stream_name = format!("fmt {}/type {} {:?} {}x{}", spec.output_fmt, spec.display_type, spec.layout, spec.width, spec.height);
+        let mut keys = crate::keys::KeyWatch::new(stream_name);
+        let key_tx = self.key_tx.clone();
         // Signalled when the first frame arrives (Revo's SDK configures only after that).
         let first_packet = Arc::new(tokio::sync::Notify::new());
         self.paused.store(false, Ordering::SeqCst);
@@ -382,6 +457,10 @@ impl RevopointDevice {
         std::thread::spawn(move || {
             let mut index = 0u64;
             while let Some(decoded) = frame_rx.take() {
+                // The button field, before the frame goes to the mode (information only).
+                if let Some(key) = keys.observe(decoded.key, decoded.device_counter) {
+                    let _ = key_tx.send(key);
+                }
                 let Some(frame) = decode_mode.blocking_lock().to_sensor_frame(decoded, index + 1) else { continue };
                 index += 1;
                 if !on_frame(frame) {
@@ -390,7 +469,10 @@ impl RevopointDevice {
             }
         });
 
+        self.progress.report(StartStage::OpeningStream);
+        self.media.set_progress(self.progress.clone());
         self.stream_task = Some(self.media.open_depth(spec.clone(), self.paused.clone(), first_packet.clone(), recorder, frame_tx));
+        self.open_light = Some(light);
         // Give the stream request time to reach the device first (Revo: ~0.6 s).
         tokio::time::sleep(Duration::from_millis(600)).await;
         // From here on every failure ends the stream cleanly (emitters off, streams closed, lock
@@ -402,14 +484,22 @@ impl RevopointDevice {
         }
         // Revo's SDK waits up to 20 s for the first frame (the stream task reconnects meanwhile:
         // the first stream after a boot often delivers nothing).
-        if tokio::time::timeout(Duration::from_secs(20), first_packet.notified()).await.is_err() {
+        self.progress.report(StartStage::WaitingForFirstFrame);
+        let usb_first_wait = matches!(self.info.active_transport, DeviceTransport::Usb { .. }).then(crate::usb::first_frame_wait).flatten();
+        let wait = first_frame_timeout(usb_first_wait);
+        let waiting = std::time::Instant::now();
+        if tokio::time::timeout(wait, first_packet.notified()).await.is_err() {
             let hint = self.media.no_frame_hint();
             self.shut_down_stream().await;
+            let s = wait.as_secs();
             return Err(DriverError::Protocol(match hint {
-                Some(why) => format!("the scanner delivered no frame within 20 s: {why}"),
-                None => "the scanner delivered no frame within 20 s; if this repeats, restart the scanner (its media server hangs after a failed stream)".into(),
+                Some(why) => format!("the scanner delivered no frame within {s} s: {why}"),
+                None => format!("the scanner delivered no frame within {s} s; if this repeats, restart the scanner (its media server hangs after a failed stream)"),
             }));
         }
+        log::info!("first frame {} ms after the trigger mode was set", waiting.elapsed().as_millis());
+        let what = mode.lock().await.setup_label();
+        self.progress.report(StartStage::SettingUp { what: what.to_string() });
         let configured = mode.lock().await.configure(&self.ctl).await;
         let commands = self.ctl.take_transcript();
         self.last_stream = serde_json::json!({
@@ -431,6 +521,7 @@ impl RevopointDevice {
     /// Starts the RGB stream next to the running depth stream; frames go to `sync`. Must follow
     /// `start_stream` (which closes all streams first).
     async fn start_color_stream(&mut self, sync: Arc<crate::color_stream::ColorSync>, recorder: Option<scancraft_driver::RawRecorder>) -> Result<(), DriverError> {
+        self.progress.report(StartStage::StartingColor);
         self.ctl.start_transcript();
         let configured = crate::color_stream::configure(&self.ctl).await;
         let commands = self.ctl.take_transcript();
@@ -478,10 +569,45 @@ impl RevopointDevice {
     /// held (dropping a live or stalled stream first is what hangs the device's media server),
     /// then the connections, then the scanner lock.
     async fn shut_down_stream(&mut self) {
-        self.ctl.turn_off_emitters().await;
+        self.stop_sequence().await;
         self.stop_stream().await;
         self.lock = None;
     }
+
+    /// The stop sequence (emitters off, streams closed) for the stream that is open, with the
+    /// laser frame time restored first when `SCANCRAFT_LASER_RESTORE_RATE` asks for it.
+    async fn stop_sequence(&mut self) {
+        let light = self.open_light.take();
+        let restore = stop_extras(light, laser_restore_rate(), self.ctl.safe_during_stream());
+        if !restore.is_empty() {
+            log::info!("SCANCRAFT_LASER_RESTORE_RATE: sending {} in the stop sequence before close_stream_all", restore.join(", "));
+        }
+        self.ctl.turn_off_emitters_and(&restore).await;
+    }
+
+    /// `shut_down_stream` with the stop stages reported (Stop, Disconnect).
+    async fn stop_reported(&mut self) {
+        let streaming = self.stream_task.is_some() || self.color_task.is_some();
+        if streaming {
+            self.progress.report(StartStage::Stopping);
+        }
+        self.shut_down_stream().await;
+        if streaming {
+            self.progress.report(StartStage::Stopped);
+        }
+    }
+}
+
+/// DSP messages the stop sequence sends after the trigger stop and the emitters, before
+/// `close_stream_all`: with `restore_rate` (the test switch `SCANCRAFT_LASER_RESTORE_RATE`) and a
+/// laser stream, `0x910` with the link's default laser frame time.
+fn stop_extras(open_light: Option<LightSource>, restore_rate: bool, safe_during_stream: bool) -> Vec<String> {
+    let laser = matches!(open_light, Some(LightSource::CrossLines | LightSource::SingleLine));
+    if !(restore_rate && laser) {
+        return Vec::new();
+    }
+    let us = if safe_during_stream { crate::streams::laser::FRAME_US_WIFI } else { crate::streams::laser::FRAME_US_USB };
+    vec![format!("0x910 {us}")]
 }
 
 /// How long a stop waits for the link's stream readers to end (USB: up to 0.4 s grace, 3 s after
@@ -571,7 +697,7 @@ impl ScannerDevice for RevopointDevice {
         // only scans opened the RGB stream).
         let color_sync = (self.capabilities.has_rgb_camera && self.calibration.color.is_some()).then(|| Arc::new(crate::color_stream::ColorSync::default()));
         let frame_sync = color_sync.clone();
-        self.start_stream(mode, None, move |mut frame| {
+        self.start_stream(mode, LightSource::FullFieldHd, None, move |mut frame| {
             let color = match &frame_sync {
                 Some(sync) => sync.take_match(frame.timestamp_ms, Duration::from_millis(120)),
                 None => frame.color.take(),
@@ -593,11 +719,12 @@ impl ScannerDevice for RevopointDevice {
                 log::warn!("RGB stream not started for the preview: {e}");
             }
         }
+        self.progress.report(StartStage::Ready);
         Ok(rx)
     }
 
     async fn stop_preview(&mut self) -> Result<(), DriverError> {
-        self.shut_down_stream().await;
+        self.stop_reported().await;
         Ok(())
     }
 
@@ -660,7 +787,7 @@ impl ScannerDevice for RevopointDevice {
         let mut imu_rx = self.imu_tx.subscribe();
         self.stream_light = config.light;
         let drops = Arc::clone(&self.frame_drops);
-        self.start_stream(mode, main_rec, move |mut frame| {
+        self.start_stream(mode, config.light, main_rec, move |mut frame| {
             frame.imu = frame.imu.or_else(|| latest(&mut imu_rx));
             if let Some(sync) = &frame_sync {
                 frame.color = sync.take_match(frame.timestamp_ms, Duration::from_millis(120));
@@ -682,6 +809,7 @@ impl ScannerDevice for RevopointDevice {
                 log::warn!("RGB stream not started: {e}");
             }
         }
+        self.progress.report(StartStage::Ready);
         Ok(rx)
     }
 
@@ -696,7 +824,7 @@ impl ScannerDevice for RevopointDevice {
     }
 
     async fn stop_scan(&mut self) -> Result<(), DriverError> {
-        self.shut_down_stream().await;
+        self.stop_reported().await;
         Ok(())
     }
 
@@ -738,7 +866,7 @@ impl ScannerDevice for RevopointDevice {
     }
 
     async fn disconnect(&mut self) -> Result<(), DriverError> {
-        self.shut_down_stream().await;
+        self.stop_reported().await;
         if let Some(task) = self.imu_task.take() {
             task.abort();
         }
@@ -799,6 +927,14 @@ impl ScannerDevice for RevopointDevice {
 
     fn frame_drops(&self) -> Option<Arc<scancraft_driver::FrameDropCounters>> {
         Some(Arc::clone(&self.frame_drops))
+    }
+
+    fn set_progress(&mut self, progress: Option<ProgressSink>) {
+        self.progress = Progress::new(progress);
+    }
+
+    fn key_events(&self) -> Option<broadcast::Receiver<ScannerKey>> {
+        Some(self.key_tx.subscribe())
     }
 }
 
@@ -895,6 +1031,19 @@ pR: !!opencv-matrix
 
     /// [`fake_scanner`] that also logs every control query ([`QueryLog`]).
     async fn fake_scanner_logged(fail: Option<&'static str>) -> (String, Arc<AtomicUsize>, QueryLog) {
+        fake_scanner_streaming(fail, jpeg_like_packet).await
+    }
+
+    /// A JPEG-like packet: plausible to the packet parser, recorded as received, not decodable.
+    fn jpeg_like_packet(_index: u64) -> Vec<u8> {
+        let mut packet = vec![0xff, 0xd8, 0xff];
+        packet.resize(64, 0);
+        packet
+    }
+
+    /// [`fake_scanner_logged`] whose media stream sends `packet(0)`, `packet(1)`, ... (payloads,
+    /// framed here).
+    async fn fake_scanner_streaming(fail: Option<&'static str>, packet: fn(u64) -> Vec<u8>) -> (String, Arc<AtomicUsize>, QueryLog) {
         let log: QueryLog = Arc::default();
         let queries = log.clone();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -918,12 +1067,13 @@ pR: !!opencv-matrix
                     if path.contains("zx_media.cgi") {
                         media.fetch_add(1, Ordering::SeqCst);
                         let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n").await;
-                        // JPEG-like packets: plausible to the packet parser, recorded as received.
-                        let mut packet = crate::media::PACKET_MAGIC.to_vec();
-                        packet.extend_from_slice(&64u32.to_le_bytes());
-                        packet.extend_from_slice(&[0xff, 0xd8, 0xff]);
-                        packet.resize(8 + 64, 0);
-                        while sock.write_all(&packet).await.is_ok() && sock.flush().await.is_ok() {
+                        let mut index = 0u64;
+                        loop {
+                            let wire = crate::media::wire_record(&packet(index));
+                            index += 1;
+                            if sock.write_all(&wire).await.is_err() || sock.flush().await.is_err() {
+                                break;
+                            }
                             tokio::time::sleep(Duration::from_millis(10)).await;
                         }
                         media.fetch_sub(1, Ordering::SeqCst);
@@ -1220,6 +1370,119 @@ pR: !!opencv-matrix
         }
     }
 
+    /// Collects reported stages.
+    fn stage_log() -> (ProgressSink, Arc<std::sync::Mutex<Vec<StartStage>>>) {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let s = seen.clone();
+        (Arc::new(move |stage: &StartStage| s.lock().unwrap().push(stage.clone())), seen)
+    }
+
+    /// The user-facing start text: a connect, a first start (a format switch: the scanner
+    /// reloads), a start of the same mode while it streams (no reload, the old stream stopped
+    /// first) and a stop report their stages in the order the driver runs them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn connect_start_and_stop_report_their_stages_in_order() {
+        let _one_at_a_time = STREAM_TESTS.lock().await;
+        let (addr, _media) = fake_scanner(None).await;
+        let (sink, seen) = stage_log();
+        let mut dev = RevopointDevice::new_wifi_with(&addr, "D00000000B0S00E1B".into(), Some(sink)).await.expect("the fake scanner connects");
+        let take = || std::mem::take(&mut *seen.lock().unwrap());
+        assert_eq!(
+            take(),
+            vec![StartStage::Connecting { link: "Wi-Fi".into() }, StartStage::ReadingCalibration, StartStage::CheckingImu, StartStage::Connected]
+        );
+
+        let config = ScanConfig::default();
+        let mode = config.light.label().to_string();
+        let _frames = dev.start_scan(&config).await.expect("the fake scanner streams");
+        let started = |reload| {
+            vec![
+                StartStage::SwitchingMode { mode: mode.clone(), reload },
+                StartStage::OpeningStream,
+                StartStage::WaitingForFirstFrame,
+                StartStage::SettingUp { what: "the projector".into() },
+                StartStage::Ready,
+            ]
+        };
+        assert_eq!(take(), started(true), "the first start switches the format");
+
+        let _again = dev.start_scan(&config).await.expect("the fake scanner streams");
+        let mut expected = vec![StartStage::StoppingPreviousStream];
+        expected.extend(started(false));
+        assert_eq!(take(), expected, "the same format again: no reload");
+
+        dev.stop_scan().await.unwrap();
+        assert_eq!(take(), vec![StartStage::Stopping, StartStage::Stopped]);
+        dev.stop_scan().await.unwrap();
+        assert!(take().is_empty(), "a stop with nothing streaming reports nothing");
+        let _ = dev.disconnect().await;
+    }
+
+    /// One Full-field frame as the media stream sends it (a stored QuickLZ block), with the
+    /// button field M up to frame 5 (the latched press from before the stream) and Play after.
+    fn full_field_packet(index: u64) -> Vec<u8> {
+        let (w, h) = (crate::streams::full_field::WIDTH as usize, crate::streams::full_field::HEIGHT as usize);
+        let mut frame = vec![0u8; w * h * 4];
+        frame[..4].copy_from_slice(b"abcd");
+        let key: [u8; 8] = if index < 5 { [0x9e, 0, 0, 0, 0x61, 0x70, 0xd5, 0xbd] } else { [0x72, 0, 0, 0, 1, 2, 3, 4] };
+        frame[8..16].copy_from_slice(&key);
+        frame[20..24].copy_from_slice(&(1000 + 33 * index as u32).to_le_bytes());
+        let mut packet = vec![0x02];
+        packet.extend_from_slice(&((9 + frame.len()) as u32).to_le_bytes());
+        packet.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+        packet.extend_from_slice(&frame);
+        packet
+    }
+
+    /// A change of the button field during a stream reaches `key_events` once, with its code and
+    /// device time; the value the stream started with does not.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_button_press_in_the_frame_header_reaches_the_key_channel() {
+        let _one_at_a_time = STREAM_TESTS.lock().await;
+        let (addr, _media, _log) = fake_scanner_streaming(None, full_field_packet).await;
+        let mut dev = RevopointDevice::new_wifi(&addr, "D00000000B0S00E1B".into()).await.expect("the fake scanner connects");
+        let mut keys = dev.key_events().expect("the POP 4 reports keys");
+        let _frames = dev.start_scan(&ScanConfig::default()).await.expect("the fake scanner streams");
+        let key = tokio::time::timeout(Duration::from_secs(10), keys.recv()).await.expect("no key within 10 s").expect("key channel open");
+        assert_eq!(key.code, 0x72);
+        assert_eq!(key.button(), Some(scancraft_driver::ScannerButton::Play));
+        assert_eq!(key.raw, [0x72, 0, 0, 0, 1, 2, 3, 4]);
+        assert!(key.device_ms >= 1000 + 33 * 5, "{}", key.device_ms);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(keys.try_recv().is_err(), "an unchanged field is reported once");
+        let _ = dev.stop_scan().await;
+        let _ = dev.disconnect().await;
+    }
+
+    #[test]
+    fn the_test_switches_are_off_unless_set() {
+        assert!(!env_flag(None) && !env_flag(Some("")) && !env_flag(Some("0")) && !env_flag(Some("no")));
+        assert!(env_flag(Some("1")) && env_flag(Some(" TRUE ")) && env_flag(Some("on")));
+        // P5: only with the switch and only after a laser stream; the link's default rate.
+        assert!(stop_extras(Some(LightSource::CrossLines), false, false).is_empty());
+        assert!(stop_extras(Some(LightSource::FullFieldHd), true, false).is_empty());
+        assert!(stop_extras(None, true, false).is_empty());
+        assert_eq!(stop_extras(Some(LightSource::CrossLines), true, false), vec!["0x910 33000".to_string()]);
+        assert_eq!(stop_extras(Some(LightSource::SingleLine), true, true), vec!["0x910 11000".to_string()]);
+        // P4: the start waits for the first frame at least 20 s, and 10 s past a longer USB wait.
+        assert_eq!(first_frame_timeout(None), Duration::from_secs(20));
+        assert_eq!(first_frame_timeout(Some(Duration::from_secs(5))), Duration::from_secs(20));
+        assert_eq!(first_frame_timeout(Some(Duration::from_secs(20))), Duration::from_secs(30));
+    }
+
+    /// P5 on the wire: the restore goes after the trigger stop and the emitters, before
+    /// `close_stream_all`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_restored_laser_rate_goes_between_the_emitters_and_the_close() {
+        let queries = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let ctl = Control::with_transport(LoggedControl { queries: queries.clone(), safe: false }, "test");
+        ctl.turn_off_emitters_and(&stop_extras(Some(LightSource::CrossLines), true, false)).await;
+        let q = queries.lock().unwrap().clone();
+        let at = |needle: &str| q.iter().position(|x| x.contains(needle)).unwrap_or_else(|| panic!("{needle} not sent: {q:?}"));
+        assert!(at("0x483") < at("0x910%2033000") && at("0xb03%200") < at("0x910%2033000"), "{q:?}");
+        assert!(at("0x910%2033000") < at("close_stream_all"), "{q:?}");
+    }
+
     #[test]
     fn laser_marker_modes_over_usb_scan_without_the_rgb_stream() {
         for light in [LightSource::CrossLines, LightSource::SingleLine] {
@@ -1257,7 +1520,7 @@ pR: !!opencv-matrix
     fn new_usb_takes_the_scanner_lock_before_opening_the_scanner() {
         // Line endings depend on the checkout (CRLF on Windows with autocrlf).
         let src = include_str!("device.rs").replace("\r\n", "\n");
-        let body = &src[src.find("pub async fn new_usb(").unwrap()..];
+        let body = &src[src.find("pub async fn new_usb_with(").unwrap()..];
         let body = &body[..body.find("\n    }\n").unwrap()];
         let lock = body.find("connect_lock()?").expect("new_usb takes no scanner lock");
         for first_use in ["usbwin::open(", ".cgi(", "Self::new("] {

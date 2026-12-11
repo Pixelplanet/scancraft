@@ -38,6 +38,10 @@ pub(crate) trait MediaTransport: Send + Sync {
         true
     }
 
+    /// Where the next streams report a reopen of a silent stream
+    /// ([`scancraft_driver::StartStage::ReopeningStream`]).
+    fn set_progress(&self, _progress: scancraft_driver::Progress) {}
+
     /// Opens the depth stream for `spec` and delivers each decoded frame to `sink` until the
     /// returned task is aborted. The task must signal `first_packet` when the first frame arrives,
     /// skip frames while `paused` is set, and push every received packet (in wire framing) to
@@ -65,11 +69,12 @@ pub(crate) trait MediaTransport: Send + Sync {
 /// [`FrameDecoder`], with the reconnect loop and latest-frame hand-off the driver always used.
 pub(crate) struct HttpMedia {
     ip: String,
+    progress: Mutex<scancraft_driver::Progress>,
 }
 
 impl HttpMedia {
     pub fn new(ip: &str) -> Self {
-        Self { ip: ip.to_string() }
+        Self { ip: ip.to_string(), progress: Mutex::default() }
     }
 }
 
@@ -84,6 +89,7 @@ impl MediaTransport for HttpMedia {
     ) -> JoinHandle<()> {
         let url = format!("http://{}/cgi-bin/zx_media.cgi?{}", self.ip, spec.media_query);
         let (layout, width, height) = (spec.layout, spec.width, spec.height);
+        let progress = self.progress.lock().map(|p| p.clone()).unwrap_or_default();
 
         // Packet hand-off keeps one packet and a newer one replaces it, so a slow consumer always
         // gets the latest frame (an older one would also have lost its colour partner by then).
@@ -105,6 +111,8 @@ impl MediaTransport for HttpMedia {
 
         tokio::spawn(async move {
             let client = reqwest::Client::builder().connect_timeout(Duration::from_secs(4)).tcp_nodelay(true).build().unwrap_or_default();
+            // A reconnect is reported to the user only while the start still waits for its first frame.
+            let mut got_packet = false;
             loop {
                 let resp = match client.get(&url).send().await.and_then(|r| r.error_for_status()) {
                     Ok(r) => r,
@@ -131,6 +139,7 @@ impl MediaTransport for HttpMedia {
                     }
                     parser.push(&chunk);
                     while let Some(packet) = parser.next_packet() {
+                        got_packet = true;
                         first_packet.notify_one();
                         if paused.load(Ordering::Relaxed) {
                             continue;
@@ -145,8 +154,17 @@ impl MediaTransport for HttpMedia {
                     }
                 }
                 log::warn!("media stream stalled, reconnecting");
+                if !got_packet {
+                    progress.report(scancraft_driver::StartStage::ReopeningStream);
+                }
             }
         })
+    }
+
+    fn set_progress(&self, progress: scancraft_driver::Progress) {
+        if let Ok(mut p) = self.progress.lock() {
+            *p = progress;
+        }
     }
 
     fn open_color(

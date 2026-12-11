@@ -329,9 +329,15 @@ impl Control {
     /// (blue lines, VCSEL), `0xb01 0` the IR fill LED, `0xb03 0` the white LED. Revo Scan ends a
     /// scan with `0x483`, `0xb04 0`.
     pub async fn turn_off_emitters(&self) {
-        for args in ["0x483", "0xb04 0", "0xb01 0", "0xb03 0"] {
+        self.turn_off_emitters_and(&[]).await
+    }
+
+    /// [`Self::turn_off_emitters`] with further DSP messages (`<id> <values>`) sent after the
+    /// emitters are off and before `close_stream_all` (test switch `SCANCRAFT_LASER_RESTORE_RATE`).
+    pub async fn turn_off_emitters_and(&self, before_close: &[String]) {
+        for args in ["0x483", "0xb04 0", "0xb01 0", "0xb03 0"].into_iter().chain(before_close.iter().map(String::as_str)) {
             if let Err(e) = self.preisp(args).await {
-                log::warn!("emitter shutoff {args}: {e}");
+                log::warn!("stop sequence {args}: {e}");
             }
         }
         if let Err(e) = self.cgi("close_stream_all").await {

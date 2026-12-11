@@ -87,6 +87,10 @@ impl ModeStream for Vcsel {
     /// Revo Scan 6's VCSEL start, in its order (capture 2026-11-01 19:27:57 and 19:33:12, General
     /// preset): VCSEL selected (`0x3001 12`), luminance 80 then the preset's, manual exposure,
     /// `0xb11 11000`, exposure/gain, strobe `0xb08`, frame time 50 ms, laser gate on, white LED off.
+    fn setup_label(&self) -> &'static str {
+        "the VCSEL projector"
+    }
+
     async fn configure(&self, ctl: &Control) -> Result<(), DriverError> {
         // Revo Scan 6 on firmware v5.3.99 (sdk.log 2026-11-07 15:21:33..35, General preset).
         // 0x3001 12 = projector type ZX_SPECKLE, 0x48d laser-diode level, 0xb08 laser exposure
@@ -166,7 +170,7 @@ mod tests {
             channels: 1,
             data: (0..WIDTH * HEIGHT).map(|i| ((i % WIDTH) * 7 + (i / WIDTH) * 3 + seed) as u8).collect(),
         };
-        DecodedFrame { device_counter: 1, depth: None, ir_left: image(0), ir_right: image(50), imu: None, extra_planes: Vec::new(), slots_rectified }
+        DecodedFrame { device_counter: 1, depth: None, ir_left: image(0), ir_right: image(50), imu: None, extra_planes: Vec::new(), slots_rectified, key: None }
     }
 
     /// The USB stream's lit pair comes rectified (`slots_rectified`) and goes on unchanged; raw

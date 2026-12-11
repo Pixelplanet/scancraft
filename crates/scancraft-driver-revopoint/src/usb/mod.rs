@@ -68,8 +68,51 @@ pub trait CommandSink: Send + Sync {
     fn route(&self) -> &'static str;
 }
 
+/// Test switch `SCANCRAFT_USB_FIRST_FRAME_WAIT=<s>` (session plan 2026-12-11, P4): until the first
+/// frame of a stream start the USB reader neither stops nor reopens a silent camera (the default
+/// reopens after 8 s); after `<s>` without a frame it opens the camera once more, and from then
+/// on (and after the first frame) the default watchdog applies. Off when unset or 0; at most 60 s.
+pub fn first_frame_wait() -> Option<std::time::Duration> {
+    parse_first_frame_wait(std::env::var("SCANCRAFT_USB_FIRST_FRAME_WAIT").ok().as_deref())
+}
+
+/// The value of `SCANCRAFT_USB_FIRST_FRAME_WAIT` (whole or decimal seconds) as a wait.
+pub(crate) fn parse_first_frame_wait(value: Option<&str>) -> Option<std::time::Duration> {
+    let secs: f64 = value?.trim().parse().ok()?;
+    (secs.is_finite() && secs > 0.0).then(|| std::time::Duration::from_secs_f64(secs.min(60.0)))
+}
+
+/// Logs how long one blocking USB call took: at debug level, and as a warning above 1 s (a slow
+/// HID write or extension-unit transfer came before both scanner hangs of 2026-12-09/10).
+pub(crate) fn log_call_time(what: &str, started: std::time::Instant) {
+    let took = started.elapsed();
+    if took > std::time::Duration::from_secs(1) {
+        log::warn!("{what} took {} ms", took.as_millis());
+    } else {
+        log::debug!("{what}: {} ms", took.as_millis());
+    }
+}
+
 #[cfg(test)]
 mod fake;
+
+#[cfg(test)]
+mod switch_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn the_first_frame_wait_switch_parses_seconds_and_stays_off_otherwise() {
+        assert_eq!(parse_first_frame_wait(None), None);
+        assert_eq!(parse_first_frame_wait(Some("")), None);
+        assert_eq!(parse_first_frame_wait(Some("0")), None);
+        assert_eq!(parse_first_frame_wait(Some("-3")), None);
+        assert_eq!(parse_first_frame_wait(Some("yes")), None);
+        assert_eq!(parse_first_frame_wait(Some("20")), Some(Duration::from_secs(20)));
+        assert_eq!(parse_first_frame_wait(Some(" 12.5 ")), Some(Duration::from_millis(12_500)));
+        assert_eq!(parse_first_frame_wait(Some("600")), Some(Duration::from_secs(60)), "capped");
+    }
+}
 
 #[cfg(test)]
 mod tests {

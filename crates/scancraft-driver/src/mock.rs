@@ -74,6 +74,20 @@ impl ScannerDriver for MockDriver {
             None => device,
         }))
     }
+
+    /// The simulator's connect has two stages (nothing to read from a device).
+    async fn connect_with_progress(
+        &self,
+        transport: &DeviceTransport,
+        progress: Option<crate::events::ProgressSink>,
+    ) -> Result<Box<dyn ScannerDevice>, DriverError> {
+        let report = crate::events::Progress::new(progress.clone());
+        report.report(crate::events::StartStage::Connecting { link: "the simulator".into() });
+        let mut device = self.connect(transport).await?;
+        device.set_progress(progress);
+        report.report(crate::events::StartStage::Connected);
+        Ok(device)
+    }
 }
 
 pub struct MockDevice {
@@ -94,6 +108,8 @@ pub struct MockDevice {
     /// Tests: the last frame index sent, carried into the next scan stream
     /// (`with_continuing_orbit`).
     orbit_frames: Option<Arc<std::sync::atomic::AtomicU64>>,
+    /// Where the stages of stream starts go (`set_progress`).
+    progress: crate::events::Progress,
 }
 
 /// One rendered synthetic multi-object view from [`MockDevice::render_synthetic_frame`].
@@ -858,6 +874,7 @@ impl MockDevice {
             fail_after_frames: None,
             stream_probe: None,
             orbit_frames: None,
+            progress: crate::events::Progress::default(),
         }
     }
 
@@ -1367,6 +1384,14 @@ impl ScannerDevice for MockDevice {
                 config.object.label()
             )));
         }
+        use crate::events::StartStage;
+        // The stages a real scanner's start goes through, without its waits.
+        if self.streaming.load(Ordering::SeqCst) {
+            self.progress.report(StartStage::StoppingPreviousStream);
+        }
+        self.progress.report(StartStage::SwitchingMode { mode: config.light.label().to_string(), reload: false });
+        self.progress.report(StartStage::OpeningStream);
+        self.progress.report(StartStage::WaitingForFirstFrame);
         let (tx, rx) = mpsc::channel(16);
         let streaming = Arc::new(AtomicBool::new(true));
         // A new scan ends the previous one's frame loop.
@@ -1429,6 +1454,7 @@ impl ScannerDevice for MockDevice {
             // The recorders close here: the writer threads flush in the background.
         });
 
+        self.progress.report(crate::events::StartStage::Ready);
         Ok(rx)
     }
 
@@ -1443,11 +1469,17 @@ impl ScannerDevice for MockDevice {
     }
 
     async fn stop_scan(&mut self) -> Result<(), DriverError> {
+        self.progress.report(crate::events::StartStage::Stopping);
         self.streaming.store(false, Ordering::SeqCst);
         if let Some(probe) = &self.stream_probe {
             probe.store(false, Ordering::SeqCst);
         }
+        self.progress.report(crate::events::StartStage::Stopped);
         Ok(())
+    }
+
+    fn set_progress(&mut self, progress: Option<crate::events::ProgressSink>) {
+        self.progress = crate::events::Progress::new(progress);
     }
 
     fn imu_stream(&mut self) -> Option<broadcast::Receiver<ImuSample>> {
@@ -1640,6 +1672,64 @@ mod mode_table_tests {
             assert!(f.depth.is_some() && f.color.is_none(), "frame {} carries colour", f.frame_index);
         }
         device.stop_scan().await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod progress_tests {
+    use super::*;
+    use crate::events::{ProgressSink, StartStage};
+
+    fn collector() -> (ProgressSink, Arc<std::sync::Mutex<Vec<StartStage>>>) {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let s = seen.clone();
+        (Arc::new(move |stage: &StartStage| s.lock().unwrap().push(stage.clone())), seen)
+    }
+
+    /// The simulator reports a connect's and a start's stages in a real scanner's order, ending in
+    /// `Connected` / `Ready`, and a start while it streams begins by stopping that stream.
+    #[tokio::test]
+    async fn the_simulator_reports_connect_and_start_stages_in_order() {
+        let (sink, seen) = collector();
+        let transport = DeviceTransport::Virtual { name: "progress".into() };
+        let mut device = MockDriver::new().connect_with_progress(&transport, Some(sink)).await.unwrap();
+        assert_eq!(*seen.lock().unwrap(), vec![StartStage::Connecting { link: "the simulator".into() }, StartStage::Connected]);
+        seen.lock().unwrap().clear();
+
+        let config = ScanConfig::default();
+        let mut frames = device.start_scan(&config).await.unwrap();
+        let mode = config.light.label().to_string();
+        let first = vec![
+            StartStage::SwitchingMode { mode: mode.clone(), reload: false },
+            StartStage::OpeningStream,
+            StartStage::WaitingForFirstFrame,
+            StartStage::Ready,
+        ];
+        assert_eq!(*seen.lock().unwrap(), first);
+        assert!(frames.recv().await.is_some());
+        seen.lock().unwrap().clear();
+
+        let _again = device.start_scan(&config).await.unwrap();
+        let stages = seen.lock().unwrap().clone();
+        assert_eq!(stages.first(), Some(&StartStage::StoppingPreviousStream), "{stages:?}");
+        assert_eq!(stages.last(), Some(&StartStage::Ready));
+        seen.lock().unwrap().clear();
+        device.stop_scan().await.unwrap();
+        assert_eq!(*seen.lock().unwrap(), vec![StartStage::Stopping, StartStage::Stopped]);
+
+        // `None` stops the reporting.
+        device.set_progress(None);
+        seen.lock().unwrap().clear();
+        let _frames = device.start_scan(&config).await.unwrap();
+        assert!(seen.lock().unwrap().is_empty());
+        device.stop_scan().await.unwrap();
+    }
+
+    /// The simulator has no buttons: no key channel.
+    #[test]
+    fn the_simulator_reports_no_keys() {
+        let device = MockDevice::new(DeviceTransport::Virtual { name: "keys".into() });
+        assert!(device.key_events().is_none());
     }
 }
 

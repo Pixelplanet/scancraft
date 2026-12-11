@@ -66,7 +66,7 @@ pub fn depth_frame_from_uvc(width: u32, height: u32, buf: &[u8]) -> Result<Decod
     // over USB as over Wi-Fi (seen in USB recordings, 2026-12-03). Without the counter every USB
     // frame had time stamp 0 and a pass replay could not match its frames to the live run.
     let header = (buf.len() >= FRAME_HEADER_LEN).then(|| parse_header(buf)).flatten();
-    let (device_counter, imu) = header.map_or((0, None), |(c, imu)| (c, imu));
+    let (device_counter, imu, key) = header.map_or((0, None, None), |h| (h.counter, h.imu, Some(h.key)));
     match (width, height) {
         (640, 512) => {
             let px = 640 * 512;
@@ -81,6 +81,7 @@ pub fn depth_frame_from_uvc(width: u32, height: u32, buf: &[u8]) -> Result<Decod
                 imu,
                 extra_planes: Vec::new(),
                 slots_rectified: false,
+                key,
             })
         }
         (640, 1024) => {
@@ -100,6 +101,7 @@ pub fn depth_frame_from_uvc(width: u32, height: u32, buf: &[u8]) -> Result<Decod
                 imu,
                 extra_planes: Vec::new(),
                 slots_rectified: false,
+                key,
             })
         }
         (1920, 512) => {
@@ -117,6 +119,7 @@ pub fn depth_frame_from_uvc(width: u32, height: u32, buf: &[u8]) -> Result<Decod
                 imu,
                 extra_planes: vec![gray(&buf[4 * px..5 * px]), gray(&buf[5 * px..6 * px])],
                 slots_rectified: false,
+                key,
             })
         }
         _ => Err(format!("unknown UVC Y16 size {width}x{height}")),

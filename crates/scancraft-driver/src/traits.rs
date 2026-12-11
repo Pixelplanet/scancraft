@@ -20,6 +20,19 @@ pub trait ScannerDriver: Send + Sync {
 
     /// Connect to a specific device via selected transport (Wi-Fi or USB)
     async fn connect(&self, transport: &DeviceTransport) -> Result<Box<dyn ScannerDevice>, DriverError>;
+
+    /// [`Self::connect`] that reports its stages ([`crate::events::StartStage`]) to `progress`
+    /// while it runs; the device keeps the sink for its stream starts too. The default connects
+    /// without reporting and then hands the sink to the device.
+    async fn connect_with_progress(
+        &self,
+        transport: &DeviceTransport,
+        progress: Option<crate::events::ProgressSink>,
+    ) -> Result<Box<dyn ScannerDevice>, DriverError> {
+        let mut device = self.connect(transport).await?;
+        device.set_progress(progress);
+        Ok(device)
+    }
 }
 
 /// Active connection instance to a physical or virtual 3D scanner
@@ -98,5 +111,17 @@ pub trait ScannerDevice: Send + Sync {
     /// the scanner again (on the network its settings name).
     async fn restart(&mut self) -> Result<(), DriverError> {
         Err(DriverError::InvalidParameter("this scanner cannot be restarted from here".into()))
+    }
+
+    /// Where the stages of later stream starts and stops go ([`crate::events::StartStage`]), so
+    /// the app can say what the scanner is doing while the user waits; `None` stops reporting.
+    /// The default reports nothing.
+    fn set_progress(&mut self, _progress: Option<crate::events::ProgressSink>) {}
+
+    /// Presses of the scanner's own buttons during a stream ([`crate::events::ScannerKey`]),
+    /// `None` when this device cannot report them. Information only: the driver does nothing on
+    /// a press.
+    fn key_events(&self) -> Option<broadcast::Receiver<crate::events::ScannerKey>> {
+        None
     }
 }

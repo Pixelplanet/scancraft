@@ -290,9 +290,22 @@ impl ModeStream for LaserLines {
     /// Revo Scan's cross-line setup as logged on 2026-07-05 18:38:13..16 (`sdk.log_back`), with
     /// the per-object values of `laser_preset`. `0xb04 1` switches the laser diodes on
     /// (measured 2026-11-01, see laser.md — the opposite of what older notes say).
+    fn setup_label(&self) -> &'static str {
+        "the lasers"
+    }
+
     async fn configure(&self, ctl: &Control) -> Result<(), DriverError> {
         let p = &self.preset;
-        let gain_map = ctl.cgi("download=/data/brightnessGainMap.json").await.ok();
+        // Without the gain map the fill LED level falls back to the preset's own table; the
+        // reason is logged (it was dropped silently before 2026-12-11).
+        let gain_map = match ctl.cgi("download=/data/brightnessGainMap.json").await {
+            Ok(map) => Some(map),
+            Err(e) => {
+                log::warn!("laser gain map (brightnessGainMap.json) not read: {e}; fill LED from the preset table");
+                None
+            }
+        };
+        log_laser_frame_us(ctl.safe_during_stream());
         let fill = fill_led_level(gain_map.as_deref(), p.fill_table, p.gain);
         // Raised to `MIN_FILL_LED` for cross lines, `SINGLE_FILL_LED` for the single line (see
         // there); the test switch `SCANCRAFT_LASER_FILL_LED` sets a level instead (Revo's tables
@@ -376,6 +389,22 @@ async fn setup_step(ctl: &Control, cmd: &str) -> Result<(), DriverError> {
 /// cause is found (`docs/protocol/captures/2026-12-04-usb-modes.md` §10).
 pub(crate) fn laser_frame_us(safe_during_stream: bool) -> u32 {
     env_u32("SCANCRAFT_LASER_FRAME_US").unwrap_or(if safe_during_stream { FRAME_US_WIFI } else { FRAME_US_USB })
+}
+
+/// Logs the `0x910` a laser start sends and where the value came from (session plan
+/// 2026-12-11, P2: the rate of the 2026-12-09 hang could not be told from its log).
+pub(crate) fn log_laser_frame_us(safe_during_stream: bool) {
+    let us = laser_frame_us(safe_during_stream);
+    log::info!("laser frame time 0x910 {us} µs ({})", frame_us_source(env_u32("SCANCRAFT_LASER_FRAME_US").is_some(), safe_during_stream));
+}
+
+/// Where a laser frame time came from, for the log.
+pub(crate) fn frame_us_source(overridden: bool, safe_during_stream: bool) -> &'static str {
+    match (overridden, safe_during_stream) {
+        (true, _) => "set by SCANCRAFT_LASER_FRAME_US",
+        (false, true) => "Wi-Fi default",
+        (false, false) => "USB default",
+    }
 }
 
 /// Laser frame time over Wi-Fi (Revo Scan's value).

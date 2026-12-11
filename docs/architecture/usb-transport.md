@@ -239,3 +239,31 @@ Still open:
 - Can the RGB and depth cameras stream at the same time? The scanner needs USB 3.1 or later
   (user, 2026-12-01; here on a USB4 port) and offers formats beyond USB 2.0's bandwidth, so it
   should.
+
+## 7. Session switches, timing logs and start stages (2026-12-11)
+
+For the test session of `eval/2026-12-11-research/session-plan.md` (outside the repo), driver side.
+Defaults are unchanged; both switches are off unless set in the app's environment.
+
+| Switch | Plan item | Effect |
+| --- | --- | --- |
+| `SCANCRAFT_USB_FIRST_FRAME_WAIT=<s>` | P4 | Until the first frame of a stream start the USB reader neither stops nor reopens a silent camera (default: reopen after 8 s); after `<s>` (at most 60) without a frame it opens the camera once more, then the default watchdog applies. The start then waits `max(20, <s> + 10)` s for the first frame and the reader gives up after `max(30, <s> + 16)` s. `usb/mod.rs::first_frame_wait`, `usb/windows.rs::Session` |
+| `SCANCRAFT_LASER_RESTORE_RATE=1` | P5 | The stop sequence of a Cross Lines / Single Line stream sends `0x910` with the link's default laser frame time (USB 33000 µs) after `0x483` and the emitters and before `close_stream_all`. `device.rs::stop_extras` |
+
+Logs added (P2): the `0x910` of every laser start and where it came from
+(`laser frame time 0x910 33000 µs (USB default)` / `set by SCANCRAFT_LASER_FRAME_US`); the
+`get_IMUStatus` time and reply or error at connect; the laser gain-map download error (it was
+dropped silently); per USB stream start the time from the first open to the first frame, from the
+source's open to it, the source number and the watchdog stops before it; `MFCreateDeviceSource`
+and source reader + `SetCurrentMediaType` times (info on a reopen, debug otherwise); every HID
+`WriteFile` and extension-unit GET / SET time at debug level, as a warning above 1 s; the time
+from the trigger mode to the first frame. Button field: `docs/protocol/frame-header.md` §4.
+
+Start stages (`scancraft_driver::StartStage`, logged as `start stage: ...` and handed to the
+sink the app gives with `ScannerDriver::connect_with_progress` or `ScannerDevice::set_progress`),
+in the order `device.rs` runs them: connect: Connecting (USB / Wi-Fi), ReadingCalibration,
+CheckingImu, Connected; start: StoppingPreviousStream (only when one runs), SwitchingMode (with
+`reload` when the stream format differs from the one this connection selected last: the DSP
+reloads, ~6 s over USB), OpeningStream, WaitingForFirstFrame, ReopeningStream (a reopen before the
+first frame), SettingUp ("the lasers", "the projector", ...), StartingColor, Ready; stop: Stopping,
+Stopped. `StartStage::text()` is the user's status line.

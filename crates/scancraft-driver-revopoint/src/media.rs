@@ -153,6 +153,9 @@ pub struct DecodedFrame {
     /// the first frame, see [`slot_pairs`]), so the mode must not rectify it again. False for
     /// every other layout; their mode streams know whether their IR pair is rectified.
     pub slots_rectified: bool,
+    /// Header bytes 8..15, the scanner's button field ([`FrameHeader::key`]); `None` when the
+    /// frame had no header.
+    pub key: Option<[u8; 8]>,
 }
 
 /// Decompresses packets and splits them into planes.
@@ -250,12 +253,13 @@ pub fn decode_jpeg_pair(packet: &[u8], width: usize, height: usize) -> Result<De
     let px = width * height;
     let gray = |bytes: &[u8]| RgbImage { width: width as u32, height: height as u32, channels: 1, data: bytes.to_vec() };
     Ok(DecodedFrame {
-        device_counter: header.map(|h| h.0).unwrap_or(0),
+        device_counter: header.map_or(0, |h| h.counter),
         depth: None,
         ir_left: gray(&luma[..px]),
         ir_right: gray(&luma[px..]),
         extra_planes: Vec::new(),
-        imu: header.and_then(|h| h.1),
+        imu: header.and_then(|h| h.imu),
+        key: header.map(|h| h.key),
         slots_rectified: false,
     })
 }
@@ -271,7 +275,7 @@ pub fn decode_jpeg_pair(packet: &[u8], width: usize, height: usize) -> Result<De
 /// per camera there picked an empty left image (a tie of two black slots), so stereo found
 /// geometry in 1 of 40 frames. Such a frame is recognised by its two empty first slots and gives
 /// the last two as the pair, marked [`DecodedFrame::slots_rectified`], with no ambient planes.
-fn slot_pairs(slots: &[u8], width: usize, height: usize, header: Option<(u32, Option<ImuSample>)>) -> DecodedFrame {
+fn slot_pairs(slots: &[u8], width: usize, height: usize, header: Option<FrameHeader>) -> DecodedFrame {
     let px = width * height;
     let gray = |i: usize| RgbImage { width: width as u32, height: height as u32, channels: 1, data: slots[i * px..(i + 1) * px].to_vec() };
     // Every 16th pixel is plenty to tell a lit exposure from an ambient one.
@@ -279,11 +283,12 @@ fn slot_pairs(slots: &[u8], width: usize, height: usize, header: Option<(u32, Op
     let samples = px.div_ceil(16) as u32;
     if is_empty_slot(level(0), samples) && is_empty_slot(level(1), samples) && !(is_empty_slot(level(2), samples) && is_empty_slot(level(3), samples)) {
         return DecodedFrame {
-            device_counter: header.map(|h| h.0).unwrap_or(0),
+            device_counter: header.map_or(0, |h| h.counter),
             depth: None,
             ir_left: gray(2),
             ir_right: gray(3),
-            imu: header.and_then(|h| h.1),
+            imu: header.and_then(|h| h.imu),
+            key: header.map(|h| h.key),
             extra_planes: Vec::new(),
             slots_rectified: true,
         };
@@ -291,11 +296,12 @@ fn slot_pairs(slots: &[u8], width: usize, height: usize, header: Option<(u32, Op
     let (left_lit, left_ambient) = if level(1) >= level(0) { (1, 0) } else { (0, 1) };
     let (right_lit, right_ambient) = if level(3) >= level(2) { (3, 2) } else { (2, 3) };
     DecodedFrame {
-        device_counter: header.map(|h| h.0).unwrap_or(0),
+        device_counter: header.map_or(0, |h| h.counter),
         depth: None,
         ir_left: gray(left_lit),
         ir_right: gray(right_lit),
-        imu: header.and_then(|h| h.1),
+        imu: header.and_then(|h| h.imu),
+        key: header.map(|h| h.key),
         extra_planes: vec![gray(left_ambient), gray(right_ambient)],
         slots_rectified: false,
     }
@@ -333,7 +339,7 @@ pub fn decode_dots_and_lines(packet: &[u8], width: usize, height: usize) -> Resu
 
 /// The four Cross Lines planes (left dots, left lines, right dots, right lines; `width` x
 /// `height` each, stacked) into a frame.
-fn dots_and_lines_frame(luma: &[u8], width: usize, height: usize, header: Option<(u32, Option<ImuSample>)>) -> DecodedFrame {
+fn dots_and_lines_frame(luma: &[u8], width: usize, height: usize, header: Option<FrameHeader>) -> DecodedFrame {
     let px = width * height;
     let full = |i: usize| RgbImage { width: width as u32, height: height as u32, channels: 1, data: luma[i * px..(i + 1) * px].to_vec() };
     // The dots feed a 640-wide stereo matcher: average 2x2 blocks.
@@ -350,11 +356,12 @@ fn dots_and_lines_frame(luma: &[u8], width: usize, height: usize, header: Option
         RgbImage { width: hw as u32, height: hh as u32, channels: 1, data }
     };
     DecodedFrame {
-        device_counter: header.map(|h| h.0).unwrap_or(0),
+        device_counter: header.map_or(0, |h| h.counter),
         depth: None,
         ir_left: full(1),
         ir_right: full(3),
-        imu: header.and_then(|h| h.1),
+        imu: header.and_then(|h| h.imu),
+        key: header.map(|h| h.key),
         extra_planes: vec![half(0), half(2)],
         slots_rectified: false,
     }
@@ -406,11 +413,12 @@ pub fn decode_planes(layout: FrameLayout, width: usize, height: usize, frame: &[
     };
 
     Ok(DecodedFrame {
-        device_counter: header.map(|h| h.0).unwrap_or(0),
+        device_counter: header.map_or(0, |h| h.counter),
         depth,
         ir_left,
         ir_right,
-        imu: header.and_then(|h| h.1),
+        imu: header.and_then(|h| h.imu),
+        key: header.map(|h| h.key),
         extra_planes: Vec::new(),
         slots_rectified: false,
     })
@@ -443,25 +451,40 @@ pub fn decode_stripe_speckle(packet: &[u8], width: usize, height: usize) -> Resu
 
 /// The ten Hybrid HD planes (`width` x `height` each, stacked) into a frame: speckle pair as the
 /// IR images, the eight stripe images as extra planes.
-fn stripe_speckle_frame(data: &[u8], width: usize, height: usize, header: Option<(u32, Option<ImuSample>)>) -> DecodedFrame {
+fn stripe_speckle_frame(data: &[u8], width: usize, height: usize, header: Option<FrameHeader>) -> DecodedFrame {
     let px = width * height;
     let plane = |i: usize| RgbImage { width: width as u32, height: height as u32, channels: 1, data: data[i * px..(i + 1) * px].to_vec() };
     DecodedFrame {
-        device_counter: header.map(|h| h.0).unwrap_or(0),
+        device_counter: header.map_or(0, |h| h.counter),
         depth: None,
         ir_left: plane(4),
         ir_right: plane(9),
-        imu: header.and_then(|h| h.1),
+        imu: header.and_then(|h| h.imu),
+        key: header.map(|h| h.key),
         extra_planes: [0, 1, 2, 3, 5, 6, 7, 8].into_iter().map(plane).collect(),
         slots_rectified: false,
     }
 }
 
-/// In-band header: `abcd`, 16 bytes of flags, u32 counter @20, then f32 quaternion (w,x,y,z) @24,
-/// gyro @40, accelerometer in g @52, Euler angles @64. The IMU interpretation is consistent with
-/// live data (unit quaternion, |accel| ~ 1 g) but not yet confirmed against 3DCamera.dll.
-pub(crate) fn parse_header(frame: &[u8]) -> Option<(u32, Option<ImuSample>)> {
-    if &frame[..4] != b"abcd" {
+/// What the in-band header says (`docs/protocol/frame-header.md`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FrameHeader {
+    /// u32 @20: device time, ms.
+    pub counter: u32,
+    pub imu: Option<ImuSample>,
+    /// Bytes 8..15: the button field. Byte 8 is the code of the last button pressed (latched:
+    /// every frame repeats it until the next press; 0 before any press). What bytes 9..15 hold is
+    /// not known (in the one recording with a press: `00 00 00` then `61 70 d5 bd`).
+    pub key: [u8; 8],
+}
+
+/// In-band header: `abcd`, 4 bytes that change every frame, the button field @8..16 ([`FrameHeader::key`]),
+/// 4 more bytes, u32 counter @20, then f32 quaternion (w,x,y,z) @24, gyro @40, accelerometer in g
+/// @52, Euler angles @64. The IMU interpretation is consistent with live data (unit quaternion,
+/// |accel| ~ 1 g) but not yet confirmed against 3DCamera.dll. Layout and evidence:
+/// `docs/protocol/frame-header.md`.
+pub(crate) fn parse_header(frame: &[u8]) -> Option<FrameHeader> {
+    if frame.len() < 76 || &frame[..4] != b"abcd" {
         return None;
     }
     let f = |o: usize| f32::from_le_bytes(frame[o..o + 4].try_into().unwrap());
@@ -477,7 +500,8 @@ pub(crate) fn parse_header(frame: &[u8]) -> Option<(u32, Option<ImuSample>)> {
         linear_acceleration: accel,
         euler_degrees: v3(64),
     });
-    Some((counter, imu))
+    let key = frame[8..16].try_into().unwrap();
+    Some(FrameHeader { counter, imu, key })
 }
 
 #[cfg(test)]

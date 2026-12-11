@@ -85,6 +85,10 @@ impl ModeStream for LinesWithDots {
     /// The DSP sets projector type 14 (`ZX_MULTI_CROSS_LINE_ADD_SPECKLE`) itself for this format;
     /// Revo sends it again. `0xb1b` = dot-projector level, `0x48d 255 1` = line level,
     /// `0xb08` = laser exposure, `0xb1c` = minimum trigger interval.
+    fn setup_label(&self) -> &'static str {
+        "the lasers and the dot projector"
+    }
+
     async fn configure(&self, ctl: &Control) -> Result<(), DriverError> {
         let p = &self.preset;
         ctl.preisp("0x707 200 600").await?;
@@ -93,7 +97,12 @@ impl ModeStream for LinesWithDots {
         ctl.preisp(&format!("0x903 {:#x}", p.gain as u32 * 0x10)).await?;
         ctl.preisp("0xb11 6000").await?;
         ctl.preisp("0xb01 0").await?;
-        ctl.preisp(&format!("0x910 {}", frame_us(ctl.safe_during_stream()))).await?;
+        let us = frame_us(ctl.safe_during_stream());
+        log::info!(
+            "laser frame time 0x910 {us} µs ({})",
+            super::laser::frame_us_source(super::laser::env_u32("SCANCRAFT_LASER_FRAME_US").is_some(), ctl.safe_during_stream())
+        );
+        ctl.preisp(&format!("0x910 {us}")).await?;
         ctl.preisp("0x911 300").await?;
         ctl.preisp("0xb1b 170").await?;
         ctl.preisp("0x48d 255 1").await?;
