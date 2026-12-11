@@ -21,11 +21,11 @@
 mod control;
 pub mod frames;
 pub mod hid;
-mod shell;
+pub(crate) mod shell;
 #[cfg(windows)]
 pub mod windows;
 
-pub use control::UsbControl;
+pub use control::{live_exposure_switch, UsbControl};
 pub use frames::{depth_frame_from_uvc, uvc_format, uvc_y16_size, UvcFormat};
 pub use shell::UsbShell;
 

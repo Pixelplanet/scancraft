@@ -50,6 +50,10 @@ pub struct RevopointDevice {
     held_camera: HeldCamera,
     /// Light source of the running (or last) stream: preview is Full-field HD.
     stream_light: LightSource,
+    /// Tracking mode of the running (or last) scan stream; `None` for the preview (a plain
+    /// Full-field stream). Full-field + Marker / Global Marker runs `MarkerStream`, whose setup
+    /// lights the markers with the fill LED (`0xb07 34`, `0xb13 1`, `0xb01 1`).
+    stream_tracking: Option<TrackingMode>,
     /// The laser exposure of the running laser-line stream (`None` for other streams): a
     /// `DeviceParam::LaserExposure` during a Wi-Fi stream goes to it and out as `0xb08`.
     laser_exposure: Option<streams::laser::LaserExposure>,
@@ -131,7 +135,18 @@ impl HeldCamera {
 /// (`streams/laser.rs`); `0x911` there is the preset's return-scan exposure with `0x488 0`. Sending
 /// the Exposure slider's `0x488 1` / `0x911` into a laser stream would only switch the scanner to
 /// manual return-scan control (review of 2026-12-11), so they count as preset on Wi-Fi too.
+#[cfg(test)]
 fn camera_control(control_safe_during_stream: bool) -> Vec<(LightSource, scancraft_driver::CameraControl)> {
+    camera_control_for(control_safe_during_stream, control_safe_during_stream)
+}
+
+/// [`camera_control`] with `full_field_live`: over USB with `SCANCRAFT_USB_LIVE_EXPOSURE` and the
+/// HID route, Full-field HD takes the exposure during the stream as Revo does
+/// ([`Control::full_field_camera_live`]); every other mode stays as on a plain USB link. Known
+/// gap: the capability is per light source, so it also says `Live` for the gain and for
+/// Full-field + Marker / Global Marker, where `set_parameter` keeps the value for the next start
+/// instead (no `0x903` in Revo's USB log; Revo's `0xb07 0` would turn off the marker light).
+fn camera_control_for(control_safe_during_stream: bool, full_field_live: bool) -> Vec<(LightSource, scancraft_driver::CameraControl)> {
     use scancraft_driver::CameraControl;
     let preset = |why: &str| CameraControl::Preset { why: why.to_string() };
     let laser = "In the laser modes the laser exposure counts; the camera's exposure and gain stay at the preset.";
@@ -139,7 +154,7 @@ fn camera_control(control_safe_during_stream: bool) -> Vec<(LightSource, scancra
         return vec![(LightSource::CrossLines, preset(laser)), (LightSource::SingleLine, preset(laser))];
     }
     vec![
-        (LightSource::FullFieldHd, CameraControl::NextStart),
+        (LightSource::FullFieldHd, if full_field_live { CameraControl::Live } else { CameraControl::NextStart }),
         (LightSource::HybridHd, preset("Over USB, Hybrid HD keeps its preset exposure and gain.")),
         (LightSource::VcselRapid, preset("Over USB, VCSEL keeps its preset exposure and gain.")),
         (LightSource::CrossLines, preset(laser)),
@@ -264,7 +279,13 @@ impl RevopointDevice {
             .map_err(|e| DriverError::ConnectionFailed(e.to_string()))?;
         let has_rgb = link.has_rgb();
         let media: Arc<dyn MediaTransport> = Arc::new(link.media());
-        let ctl = Control::with_transport(crate::usb::UsbControl::new(link.shell()), "usb");
+        // Revo's Full-field exposure writes into a running stream over HID: test switch until a
+        // live check (`usb::live_exposure_switch`); without HID they never go.
+        let live_camera = link.commands_on_hid() && crate::usb::live_exposure_switch();
+        if live_camera {
+            log::info!("SCANCRAFT_USB_LIVE_EXPOSURE: Full-field exposure / gain go into the running stream over HID");
+        }
+        let ctl = Control::with_transport(crate::usb::UsbControl::new(link.shell()).with_live_camera(live_camera), "usb");
         let sn = ctl.cgi("get_sn").await.map_err(|e| DriverError::ConnectionFailed(format!("serial number over USB: {e}")))?.trim().to_string();
         // Selector 6 says "<firmware>|<algorithm>", the two versions the Wi-Fi announcement carries.
         let (firmware, algo_version) = match link.firmware.split_once('|') {
@@ -397,7 +418,7 @@ impl RevopointDevice {
             // 0.7 ms, 100 at 6 ms, 162 at 6 ms with gain 5; depth coverage 25 % / 34 % / 14 %.
             // (The 2026-11-01 "no effect" result predates the fix of the register writes.)
             manual_exposure: true,
-            camera_control: camera_control(ctl.safe_during_stream()),
+            camera_control: camera_control_for(ctl.safe_during_stream(), ctl.full_field_camera_live()),
             color_off: color_off(ctl.safe_during_stream()),
             laser_settings: laser_settings(ctl.safe_during_stream()),
             laser_exposure_auto: laser_exposure_auto(ctl.safe_during_stream()),
@@ -423,6 +444,7 @@ impl RevopointDevice {
             last_stream: serde_json::Value::Null,
             held_camera: HeldCamera::default(),
             stream_light: LightSource::FullFieldHd,
+            stream_tracking: None,
             laser_exposure: None,
             held_laser_exposure: None,
             frame_drops: Arc::new(scancraft_driver::FrameDropCounters::default()),
@@ -671,6 +693,29 @@ impl RevopointDevice {
     }
 }
 
+/// The DSP messages a Full-field exposure change sends into a running plain Full-field USB
+/// stream, in Revo's form (sdk.log 2026-12-08 18:36:46: `0x488 1`, `0x911 4600`, `0xb07 0`);
+/// `None` for every other parameter. The exposure is clamped to the range Revo sent live over USB
+/// ([`crate::control::USB_LIVE_EXPOSURE_US`], 3000-5100 µs, inside the 7000 µs frame time);
+/// the value the user set is still kept for the next start. Gain (`0x903`) is not in Revo's USB
+/// log during a stream, so it stays at the next start over USB.
+fn usb_live_camera_messages(param: &DeviceParam) -> Option<Vec<String>> {
+    let range = crate::control::USB_LIVE_EXPOSURE_US;
+    match param {
+        DeviceParam::DepthExposure(us) => Some(vec!["0x488 1".into(), format!("0x911 {}", (*us).clamp(*range.start(), *range.end())), "0xb07 0".into()]),
+        _ => None,
+    }
+}
+
+/// Whether a stream of `light` with `tracking` (`None`: the preview) is the plain Full-field
+/// stream whose own setup has the fill LED off (`0xb07 0`), the only stream Revo's live USB
+/// exposure writes were seen in (HID notes §9.1). Full-field + Marker / Global Marker runs
+/// `MarkerStream`, which lights the markers with `0xb07 34`: Revo's `0xb07 0` would turn that
+/// light off mid-pass, and what Revo sends live in Marker mode is not recorded.
+fn plain_full_field_stream(light: LightSource, tracking: Option<TrackingMode>) -> bool {
+    light == LightSource::FullFieldHd && !matches!(tracking, Some(TrackingMode::Marker | TrackingMode::GlobalMarker))
+}
+
 /// DSP messages the stop sequence sends after the trigger stop and the emitters, before
 /// `close_stream_all`: with `restore_rate` (the test switch `SCANCRAFT_LASER_RESTORE_RATE`) and a
 /// laser stream, `0x910` with the link's default laser frame time.
@@ -765,6 +810,7 @@ impl ScannerDevice for RevopointDevice {
         let object = if crate::modes::full_field_preset(self.last_config.object).is_some() { self.last_config.object } else { ObjectType::General };
         let mode = Box::new(streams::FullField::new(object, self.calibration.clone())?);
         self.stream_light = LightSource::FullFieldHd;
+        self.stream_tracking = None;
         self.laser_exposure = None;
         // The colour camera runs in the preview too whenever the connection has one, so the
         // colour view and the live AI mask get frames before a scan (they waited forever when
@@ -866,6 +912,7 @@ impl ScannerDevice for RevopointDevice {
         let (tx, rx) = mpsc::channel(4);
         let mut imu_rx = self.imu_tx.subscribe();
         self.stream_light = config.light;
+        self.stream_tracking = Some(config.tracking);
         self.laser_exposure = mode.laser_exposure();
         let drops = Arc::clone(&self.frame_drops);
         self.start_stream(mode, config.light, main_rec, move |mut frame| {
@@ -919,8 +966,28 @@ impl ScannerDevice for RevopointDevice {
     }
 
     async fn set_parameter(&mut self, param: DeviceParam) -> Result<(), DriverError> {
-        // Over USB no control query goes out while a stream runs (the USB rule, HANDOFF §3): the
-        // value is kept and used when the next scan starts.
+        // Over USB with the live-exposure switch and the HID route, a plain Full-field stream
+        // takes Revo's exposure writes at once (`0x488 1`, `0x911`, `0xb07 0`, as Revo's sdk.log
+        // of 2026-12-08 shows them during its USB Full-field stream, in Revo's 3000-5100 µs);
+        // the value the user set is also kept, so the next start begins where the user left it.
+        // Not into Full-field + Marker / Global Marker (`0xb07 0` would switch the marker light
+        // off) and not the gain (no `0x903` in Revo's log): those wait for the next start below.
+        if self.stream_task.is_some() && !self.ctl.safe_during_stream() && plain_full_field_stream(self.stream_light, self.stream_tracking) {
+            if let Some(messages) = usb_live_camera_messages(&param) {
+                if messages.iter().all(|m| self.ctl.preisp_during_stream(m)) {
+                    for m in &messages {
+                        self.ctl.preisp(m).await?;
+                    }
+                    if let DeviceParam::DepthExposure(us) = param {
+                        self.held_camera.exposure_us = Some(us);
+                    }
+                    log::info!("{param:?} sent into the running Full-field stream over HID ({})", messages.join(", "));
+                    return Ok(());
+                }
+            }
+        }
+        // Otherwise over USB no control query goes out while a stream runs (the USB rule,
+        // HANDOFF §3): the value is kept and used when the next scan starts.
         if self.stream_task.is_some() && !self.ctl.safe_during_stream() {
             // Only Full-field HD takes exposure / gain at the next start over USB; the other modes
             // report `CameraControl::Preset` ("changes do nothing"), so a value set during their
@@ -1212,6 +1279,8 @@ pR: !!opencv-matrix
     struct LoggedControl {
         queries: Arc<std::sync::Mutex<Vec<String>>>,
         safe: bool,
+        /// The USB link with `SCANCRAFT_USB_LIVE_EXPOSURE` over HID.
+        live_camera: bool,
     }
 
     #[async_trait]
@@ -1226,12 +1295,15 @@ pR: !!opencv-matrix
         fn safe_during_stream(&self) -> bool {
             self.safe
         }
+        fn preisp_during_stream(&self, args: &str) -> bool {
+            self.safe || (self.live_camera && crate::control::full_field_camera_write(args))
+        }
     }
 
     /// Swaps the device's control link for a logging one and pretends a stream runs.
     fn streaming_on(dev: &mut RevopointDevice, safe: bool) -> Arc<std::sync::Mutex<Vec<String>>> {
         let queries = Arc::new(std::sync::Mutex::new(Vec::new()));
-        dev.ctl = Control::with_transport(LoggedControl { queries: queries.clone(), safe }, "test");
+        dev.ctl = Control::with_transport(LoggedControl { queries: queries.clone(), safe, live_camera: false }, "test");
         dev.stream_task = Some(tokio::spawn(std::future::pending::<()>()));
         queries
     }
@@ -1266,6 +1338,80 @@ pR: !!opencv-matrix
         assert!(dev.held_camera.is_empty(), "kept values are used once");
         let _ = dev.stop_scan().await;
         let _ = dev.disconnect().await;
+    }
+
+    /// With the live-exposure switch over HID, a plain Full-field stream takes Revo's exposure
+    /// writes at once, clamped to Revo's live 3000-5100 µs (the user's value is kept for the next
+    /// start). The gain, a Full-field + Marker / Global Marker stream (whose fill LED lights the
+    /// markers) and a laser stream take nothing: the values wait for the next start.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn usb_live_exposure_goes_only_into_a_plain_full_field_stream() {
+        let (addr, _media) = fake_scanner(None).await;
+        let mut dev = RevopointDevice::new_wifi(&addr, "D00000000B0S00E1B".into()).await.expect("the fake scanner connects");
+        let queries = Arc::new(std::sync::Mutex::new(Vec::new()));
+        dev.ctl = Control::with_transport(LoggedControl { queries: queries.clone(), safe: false, live_camera: true }, "test");
+        dev.stream_task = Some(tokio::spawn(std::future::pending::<()>()));
+        let sent = |q: &Arc<std::sync::Mutex<Vec<String>>>| -> Vec<String> {
+            q.lock().unwrap().iter().filter(|x| x.contains("rk_preisp") || x.contains("0x")).cloned().collect()
+        };
+        let has = |q: &[String], needle: &str| q.iter().any(|x| x.contains(needle));
+        for tracking in [None, Some(TrackingMode::Feature), Some(TrackingMode::Color)] {
+            queries.lock().unwrap().clear();
+            dev.held_camera = HeldCamera::default();
+            dev.stream_light = LightSource::FullFieldHd;
+            dev.stream_tracking = tracking;
+            dev.set_parameter(DeviceParam::DepthExposure(5000)).await.unwrap();
+            let q = queries.lock().unwrap().clone();
+            let order = ["0x488%201", "0x911%205000", "0xb07%200"];
+            let got: Vec<&str> = q.iter().filter_map(|x| order.iter().find(|o| x.contains(*o)).copied()).collect();
+            assert_eq!(got, order, "{tracking:?}: {q:?}");
+            // Beyond Revo's live range: the scanner gets the nearest live value, the start the user's.
+            queries.lock().unwrap().clear();
+            dev.set_parameter(DeviceParam::DepthExposure(20_000)).await.unwrap();
+            let q = sent(&queries);
+            assert!(has(&q, "0x911%205100") && !has(&q, "20000"), "{tracking:?}: {q:?}");
+            queries.lock().unwrap().clear();
+            dev.set_parameter(DeviceParam::DepthExposure(1000)).await.unwrap();
+            assert!(has(&sent(&queries), "0x911%203000"), "{tracking:?}: {:?}", sent(&queries));
+            // Gain: no `0x903` into a USB stream, kept for the next start.
+            queries.lock().unwrap().clear();
+            dev.set_parameter(DeviceParam::DepthGain(2)).await.unwrap();
+            assert!(queries.lock().unwrap().is_empty(), "{tracking:?}: {:?}", queries.lock().unwrap());
+            assert_eq!(dev.held_camera, HeldCamera { exposure_us: Some(1000), gain: Some(2) }, "{tracking:?}: kept for the next start");
+        }
+        // Full-field + Marker / Global Marker: Revo's `0xb07 0` would switch the marker light off.
+        for tracking in [TrackingMode::Marker, TrackingMode::GlobalMarker] {
+            queries.lock().unwrap().clear();
+            dev.held_camera = HeldCamera::default();
+            dev.stream_light = LightSource::FullFieldHd;
+            dev.stream_tracking = Some(tracking);
+            dev.set_parameter(DeviceParam::DepthExposure(4000)).await.unwrap();
+            dev.set_parameter(DeviceParam::DepthGain(3)).await.unwrap();
+            assert!(queries.lock().unwrap().is_empty(), "{tracking:?}: {:?}", queries.lock().unwrap());
+            assert_eq!(dev.held_camera, HeldCamera { exposure_us: Some(4000), gain: Some(3) }, "{tracking:?}: kept for the next start");
+        }
+        // A laser stream: nothing goes out, the value waits.
+        queries.lock().unwrap().clear();
+        dev.stream_light = LightSource::CrossLines;
+        dev.stream_tracking = Some(TrackingMode::Marker);
+        dev.set_parameter(DeviceParam::LaserExposure(1200)).await.unwrap();
+        dev.set_parameter(DeviceParam::DepthExposure(4000)).await.unwrap();
+        assert!(queries.lock().unwrap().is_empty(), "{:?}", queries.lock().unwrap());
+        dev.stream_task.take().unwrap().abort();
+        let caps = ScannerCapabilities { camera_control: camera_control_for(false, true), ..Default::default() };
+        assert_eq!(caps.camera_control(LightSource::FullFieldHd), scancraft_driver::CameraControl::Live);
+        assert!(matches!(caps.camera_control(LightSource::HybridHd), scancraft_driver::CameraControl::Preset { .. }));
+    }
+
+    #[test]
+    fn only_the_plain_full_field_stream_counts_for_live_exposure() {
+        assert!(plain_full_field_stream(LightSource::FullFieldHd, None), "preview");
+        assert!(plain_full_field_stream(LightSource::FullFieldHd, Some(TrackingMode::Feature)));
+        assert!(plain_full_field_stream(LightSource::FullFieldHd, Some(TrackingMode::Color)));
+        assert!(!plain_full_field_stream(LightSource::FullFieldHd, Some(TrackingMode::Marker)));
+        assert!(!plain_full_field_stream(LightSource::FullFieldHd, Some(TrackingMode::GlobalMarker)));
+        assert!(!plain_full_field_stream(LightSource::HybridHd, Some(TrackingMode::Feature)));
+        assert!(!plain_full_field_stream(LightSource::CrossLines, None));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1412,7 +1558,7 @@ pR: !!opencv-matrix
         dev.stream_task.take().unwrap().abort();
         // Wi-Fi without a laser stream (preview): kept, nothing sent.
         let queries = Arc::new(std::sync::Mutex::new(Vec::new()));
-        dev.ctl = Control::with_transport(LoggedControl { queries: queries.clone(), safe: true }, "test");
+        dev.ctl = Control::with_transport(LoggedControl { queries: queries.clone(), safe: true, live_camera: false }, "test");
         dev.laser_exposure = None;
         dev.set_parameter(DeviceParam::LaserExposure(700)).await.unwrap();
         assert!(queries.lock().unwrap().is_empty());
@@ -1664,7 +1810,7 @@ pR: !!opencv-matrix
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_restored_laser_rate_goes_between_the_emitters_and_the_close() {
         let queries = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let ctl = Control::with_transport(LoggedControl { queries: queries.clone(), safe: false }, "test");
+        let ctl = Control::with_transport(LoggedControl { queries: queries.clone(), safe: false, live_camera: false }, "test");
         ctl.turn_off_emitters_and(&stop_extras(Some(LightSource::CrossLines), true, false)).await;
         let q = queries.lock().unwrap().clone();
         let at = |needle: &str| q.iter().position(|x| x.contains(needle)).unwrap_or_else(|| panic!("{needle} not sent: {q:?}"));

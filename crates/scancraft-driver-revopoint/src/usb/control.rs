@@ -39,6 +39,17 @@ pub struct UsbControl<C: XuChannel> {
     helper: tokio::sync::OnceCell<()>,
     /// This instance's part of the helper and answer file names ([`super::instance_tag`]).
     tag: String,
+    /// Revo's Full-field exposure writes may go into a running stream ([`Self::with_live_camera`]).
+    live_camera: bool,
+}
+
+/// Test switch `SCANCRAFT_USB_LIVE_EXPOSURE=1`: Full-field HD exposure changes (3000-5100 µs) go
+/// into a running plain Full-field stream over USB, as Revo Scan sends them over HID (only with
+/// the HID command route; [`crate::control::full_field_camera_write`]). Gain and Full-field +
+/// Marker / Global Marker still wait for the next start. Off by default until a live check over USB
+/// (report `docs/reports/2026-12-11-usb-missing-modes.md`, live step 1).
+pub fn live_exposure_switch() -> bool {
+    std::env::var_os("SCANCRAFT_USB_LIVE_EXPOSURE").is_some_and(|v| v == "1")
 }
 
 /// How long the helper script may take to appear on the device after it was written.
@@ -46,7 +57,16 @@ const HELPER_WAIT: Duration = Duration::from_secs(3);
 
 impl<C: XuChannel + 'static> UsbControl<C> {
     pub fn new(shell: UsbShell<C>) -> Self {
-        Self { shell: Arc::new(shell), next: AtomicU64::new(0), helper: tokio::sync::OnceCell::new(), tag: super::instance_tag() }
+        Self { shell: Arc::new(shell), next: AtomicU64::new(0), helper: tokio::sync::OnceCell::new(), tag: super::instance_tag(), live_camera: false }
+    }
+
+    /// Lets Revo's Full-field exposure writes ([`crate::control::full_field_camera_write`])
+    /// go into a running stream, and nothing else. Takes effect only when the shell commands go as
+    /// HID reports (Revo's route): over extension-unit selector 7 every message during a stream
+    /// stays refused (the 2026-12-04 wedges were on selector 7).
+    pub fn with_live_camera(mut self, on: bool) -> Self {
+        self.live_camera = on;
+        self
     }
 
     /// The helper script's path on the device (`/tmp` is a RAM disk, cleared by a reboot).
@@ -123,6 +143,10 @@ impl<C: XuChannel + 'static> UsbControl<C> {
 impl<C: XuChannel + 'static> ControlTransport for UsbControl<C> {
     fn safe_during_stream(&self) -> bool {
         false
+    }
+
+    fn preisp_during_stream(&self, args: &str) -> bool {
+        self.live_camera && self.shell.command_route() == "HID" && crate::control::full_field_camera_write(args)
     }
 
     /// A DSP message as one shell block (`echo s <args> > /dev/rk_preisp`) instead of a CGI round
@@ -214,6 +238,61 @@ mod tests {
         let (ctl, _xu) = usb().await;
         assert!(!ctl.safe_during_stream(), "a query during the USB laser stream wedged the scanner");
         assert!(crate::control::Control::with_transport(ctl, "usb").safe_during_stream() == false);
+    }
+
+    /// Only Revo's Full-field exposure writes may go into a running stream, only over HID and
+    /// only with the switch on; the laser exposure, the frame time, queries and everything else
+    /// stay refused.
+    #[tokio::test]
+    async fn only_revo_full_field_exposure_writes_may_go_into_a_usb_stream_over_hid() {
+        let xu = FakeXu::new();
+        let hid = || UsbShell::with_piece_delay(xu.clone(), Duration::ZERO).with_commands(Arc::new(crate::usb::fake::FakeHid(xu.clone())));
+        let allowed = ["0x488 1", "0x488 0", "0x911 4600", "0x911 3000", "0x911 5100", "0xb07 0"];
+        let refused = [
+            "0xb08 951",
+            "0x910 7000",
+            "0xb04 1",
+            "0xb04 0",
+            "0x483",
+            "0x701 1",
+            "0xb07 38",
+            "0x488 2",
+            "0x911",
+            "0x911 0x1000",
+            "0x911 3000 1",
+            "0x911 3000; reboot",
+            // Gain: not in Revo's USB log during a stream.
+            "0x903 0x20",
+            "0x903 32",
+            // Exposure outside Revo's live 3000-5100 µs (beyond the 7000 µs frame time above).
+            "0x911 2999",
+            "0x911 5101",
+            "0x911 8000",
+            "0x911 20000",
+            "0x911 42000",
+            "0x911 99999",
+            "0x3001 6",
+            "0xa04 1",
+            "",
+        ];
+        let on = UsbControl::new(hid()).with_live_camera(true);
+        assert!(!on.safe_during_stream(), "the general rule stays: nothing during a USB stream");
+        for m in allowed {
+            assert!(on.preisp_during_stream(m), "{m}");
+        }
+        for m in refused {
+            assert!(!on.preisp_during_stream(m), "{m}");
+        }
+        let ctl = crate::control::Control::with_transport(UsbControl::new(hid()).with_live_camera(true), "usb");
+        assert!(ctl.full_field_camera_live());
+        // Switch off (the default), or on selector 7: nothing goes.
+        let off = crate::control::Control::with_transport(UsbControl::new(hid()), "usb");
+        let xu7 = UsbControl::new(UsbShell::with_piece_delay(xu.clone(), Duration::ZERO)).with_live_camera(true);
+        for m in allowed {
+            assert!(!off.preisp_during_stream(m), "{m}: switch off");
+            assert!(!xu7.preisp_during_stream(m), "{m}: selector 7");
+        }
+        assert!(!off.full_field_camera_live());
     }
 
     #[tokio::test]

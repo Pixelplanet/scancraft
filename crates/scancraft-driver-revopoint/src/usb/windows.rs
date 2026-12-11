@@ -960,16 +960,26 @@ impl UsbMedia {
         unsafe {
             let reader = MFCreateSourceReaderFromMediaSource(source, None).map_err(|e| io_err("MFCreateSourceReaderFromMediaSource", e))?;
             let stream = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+            let (mut types, mut natives) = (Vec::new(), Vec::new());
             for i in 0.. {
                 let Ok(mt) = reader.GetNativeMediaType(stream, i) else { break };
                 let sub = mt.GetGUID(&MF_MT_SUBTYPE).map(|g| g.data1).unwrap_or(0);
                 let wh = mt.GetUINT64(&MF_MT_FRAME_SIZE).unwrap_or(0);
-                if sub == fourcc && ((wh >> 32) as u32, wh as u32) == (width, height) {
-                    reader.SetCurrentMediaType(stream, None, &mt).map_err(|e| io_err("SetCurrentMediaType", e))?;
-                    return Ok(reader);
-                }
+                // MF_MT_FRAME_RATE packs numerator (high 32 bits) / denominator (low 32 bits).
+                let rate = mt.GetUINT64(&MF_MT_FRAME_RATE).unwrap_or(0);
+                let fps = match rate as u32 {
+                    0 => 0.0,
+                    den => (rate >> 32) as f32 / den as f32,
+                };
+                natives.push(super::frames::NativeType { fourcc: sub, width: (wh >> 32) as u32, height: wh as u32, fps });
+                types.push(mt);
             }
-            Err(io_err("depth camera", format!("offers no {} {width}x{height} format", fourcc_name(fourcc))))
+            let Some(i) = super::frames::pick_native_type(&natives, format) else {
+                return Err(io_err("depth camera", format!("offers no {} {width}x{height} format", fourcc_name(fourcc))));
+            };
+            log::info!("USB depth camera: {} {width}x{height}, native type {i} at a nominal {:.1} fps", fourcc_name(fourcc), natives[i].fps);
+            reader.SetCurrentMediaType(stream, None, &types[i]).map_err(|e| io_err("SetCurrentMediaType", e))?;
+            Ok(reader)
         }
     }
 }

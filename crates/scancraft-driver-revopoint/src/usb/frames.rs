@@ -34,10 +34,28 @@ pub struct UvcFormat {
     pub height: u32,
 }
 
-/// The UVC format the depth camera must be opened at for `spec` (see [`uvc_y16_size`]).
+/// The UVC format the depth camera must be opened at for `spec` (see [`uvc_y16_size`]); VCSEL
+/// per [`vcsel_pair_switch`].
 pub fn uvc_format(spec: &StreamSpec) -> Option<UvcFormat> {
+    uvc_format_for(spec, vcsel_pair_switch())
+}
+
+/// Test switch `SCANCRAFT_USB_VCSEL_PAIR=1`: open VCSEL Rapid over USB as Revo Scan does, the
+/// `PAIR` format (SDK format 4) at 640x512, which is UVC YUY2 640x512: two 640x512 y8 planes in
+/// 2 bytes per pixel (Revo's memory pool block 655361 bytes; sdk.log 2026-11-17 18:56:53 and
+/// 2026-12-08 18:34:57, 19-21.5 fps). Without it the Y16 640x1024 slot layout (~2 fps).
+/// VCSEL stays off over USB either way until a live run (`modes::pop4_modes_usb_for`); only
+/// `SCANCRAFT_EXPERIMENTAL_MODES` starts it.
+pub fn vcsel_pair_switch() -> bool {
+    std::env::var_os("SCANCRAFT_USB_VCSEL_PAIR").is_some_and(|v| v == "1")
+}
+
+/// [`uvc_format`] with the VCSEL format chosen by `vcsel_pair` (YUY2 640x512 instead of the
+/// Y16 640x1024 slots).
+pub fn uvc_format_for(spec: &StreamSpec, vcsel_pair: bool) -> Option<UvcFormat> {
     let y16 = |width, height| Some(UvcFormat { fourcc: FOURCC_Y16, width, height });
     match (spec.layout, spec.width, spec.height) {
+        (FrameLayout::IrSlotPairs, 640, 512) if vcsel_pair => Some(UvcFormat { fourcc: FOURCC_YUY2, width: 640, height: 512 }),
         (FrameLayout::DepthIrPair, 640, 512) | (FrameLayout::IrSlotPairs, 640, 512) => y16(640, 1024),
         (FrameLayout::StripeSpeckle, 640, 512) => y16(640, 2560),
         (FrameLayout::DotsAndLines, 1280, 1024) => y16(2560, 1024),
@@ -46,10 +64,42 @@ pub fn uvc_format(spec: &StreamSpec) -> Option<UvcFormat> {
     }
 }
 
+/// One native media type of the depth camera as Media Foundation lists it: subtype, frame size
+/// and nominal frame rate (`MF_MT_FRAME_RATE`, fps).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NativeType {
+    pub fourcc: u32,
+    pub width: u32,
+    pub height: u32,
+    pub fps: f32,
+}
+
+/// Which native type to open for `want`: among the types of that subtype and size the one with
+/// the highest nominal rate (the first of equals). The device lists each size at 15, 10 and 5 fps
+/// (probe 2026-12-01), 15 first, so this is the type the driver always took; choosing by rate
+/// keeps it so if the order ever differs (a 10 fps type opened first was one suspect for Hybrid's
+/// 10.6 fps over USB, report `2026-12-11-usb-missing-modes.md` item 4). The nominal rate does not
+/// cap the device: laser streams on types listed at 15 fps or less delivered 30-79 fps, set by
+/// `0x910`.
+pub fn pick_native_type(types: &[NativeType], want: UvcFormat) -> Option<usize> {
+    let mut best: Option<usize> = None;
+    for (i, t) in types.iter().enumerate() {
+        if (t.fourcc, t.width, t.height) != (want.fourcc, want.width, want.height) {
+            continue;
+        }
+        if best.is_none_or(|b| t.fps > types[b].fps) {
+            best = Some(i);
+        }
+    }
+    best
+}
+
 /// Decodes one unframed UVC buffer of the stream `spec` (opened at [`uvc_y16_size`]).
 pub fn decode_uvc(spec: &StreamSpec, buf: &[u8]) -> Result<DecodedFrame, String> {
     match spec.layout {
         FrameLayout::DepthIrPair => depth_frame_from_uvc(640, 1024, buf),
+        // The YUY2 640x512 pair (`SCANCRAFT_USB_VCSEL_PAIR`), told from the slot layout by size.
+        FrameLayout::IrSlotPairs if (spec.width, spec.height) == (640, 512) && buf.len() == 2 * 640 * 512 => Ok(vcsel_pair_from_uvc(buf)),
         layout => crate::media::decode_planes(layout, spec.width as usize, spec.height as usize, buf),
     }
 }
@@ -123,6 +173,109 @@ pub fn depth_frame_from_uvc(width: u32, height: u32, buf: &[u8]) -> Result<Decod
             })
         }
         _ => Err(format!("unknown UVC Y16 size {width}x{height}")),
+    }
+}
+
+/// What the two planes of a VCSEL `PAIR` buffer hold ([`classify_pair`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PairKind {
+    /// Left and right camera; `rectified` when features sit on the same rows.
+    Stereo { rectified: bool },
+    /// One camera twice (e.g. an ambient and a lit exposure): the Wi-Fi 640x512 trap of
+    /// `vcsel.md` §6. No stereo geometry from it.
+    SameCamera,
+    /// A plane without light.
+    Empty,
+}
+
+/// Tells a stereo pair from one camera twice: normalised cross-correlation of the two planes on a
+/// coarse grid over horizontal shifts of up to 256 px. The same viewpoint matches best at no
+/// shift; two cameras match best at their disparity (the POP 4's lit speckle has no repeat at
+/// zero shift). For a stereo pair the rows are then compared a few pixels up and down at that
+/// shift: rectified when the same rows match best.
+pub fn classify_pair(left: &RgbImage, right: &RgbImage) -> PairKind {
+    let (w, h) = (left.width as usize, left.height as usize);
+    if w == 0 || h == 0 || right.width != left.width || right.height != left.height || left.data.len() < w * h || right.data.len() < w * h {
+        return PairKind::Empty;
+    }
+    let mean = |img: &RgbImage| img.data.iter().step_by(16).map(|&v| v as f32).sum::<f32>() / img.data.len().div_ceil(16) as f32;
+    if mean(left) < 1.0 || mean(right) < 1.0 {
+        return PairKind::Empty;
+    }
+    // NCC of left(x, y) with right(x - dx, y + dy) over rows every 8 px, columns every 2 px.
+    let ncc = |dx: i32, dy: i32| -> f32 {
+        let (mut sl, mut sr, mut sll, mut srr, mut slr, mut n) = (0f64, 0f64, 0f64, 0f64, 0f64, 0f64);
+        for y in (16..h.saturating_sub(16)).step_by(8) {
+            let yr = y as i32 + dy;
+            if yr < 0 || yr >= h as i32 {
+                continue;
+            }
+            for x in (0..w).step_by(2) {
+                let xr = x as i32 - dx;
+                if xr < 0 || xr >= w as i32 {
+                    continue;
+                }
+                let a = left.data[y * w + x] as f64;
+                let b = right.data[yr as usize * w + xr as usize] as f64;
+                sl += a;
+                sr += b;
+                sll += a * a;
+                srr += b * b;
+                slr += a * b;
+                n += 1.0;
+            }
+        }
+        if n < 100.0 {
+            return -1.0;
+        }
+        let cov = slr / n - (sl / n) * (sr / n);
+        let var = (sll / n - (sl / n).powi(2)) * (srr / n - (sr / n).powi(2));
+        if var <= 0.0 {
+            return 0.0;
+        }
+        (cov / var.sqrt()) as f32
+    };
+    let (mut best_dx, mut best) = (0i32, f32::MIN);
+    for dx in (-256..=256).step_by(2) {
+        let c = ncc(dx, 0);
+        if c > best {
+            best = c;
+            best_dx = dx;
+        }
+    }
+    if best_dx.abs() <= 2 {
+        return PairKind::SameCamera;
+    }
+    let off_rows = (-6..=6).filter(|&dy| dy != 0).map(|dy| ncc(best_dx, dy)).fold(f32::MIN, f32::max);
+    PairKind::Stereo { rectified: best >= off_rows }
+}
+
+/// Decodes one YUY2 640x512 VCSEL `PAIR` buffer: left plane (with the in-band header at its
+/// start, blanked) then right plane. A buffer that is not a stereo pair ([`classify_pair`]) comes
+/// back with an empty right image, which the VCSEL stream drops (no stereo from it).
+pub fn vcsel_pair_from_uvc(buf: &[u8]) -> DecodedFrame {
+    let px = 640 * 512;
+    let header = (buf.len() >= FRAME_HEADER_LEN).then(|| parse_header(buf)).flatten();
+    let mut left = gray(&buf[..px]);
+    left.data[..FRAME_HEADER_LEN].fill(0);
+    let right = gray(&buf[px..2 * px]);
+    let kind = classify_pair(&left, &right);
+    let (right, rectified) = match kind {
+        PairKind::Stereo { rectified } => (right, rectified),
+        other => {
+            log::debug!("VCSEL pair over USB: {other:?}, frame dropped");
+            (empty(), false)
+        }
+    };
+    DecodedFrame {
+        device_counter: header.map_or(0, |h| h.counter),
+        depth: None,
+        ir_left: left,
+        ir_right: right,
+        imu: header.and_then(|h| h.imu),
+        key: header.map(|h| h.key),
+        extra_planes: Vec::new(),
+        slots_rectified: rectified,
     }
 }
 
@@ -269,5 +422,117 @@ mod tests {
         assert_eq!(f.extra_planes.len(), 2);
         assert!(f.extra_planes[0].data.iter().all(|&b| b == 3));
         assert!(f.extra_planes[1].data.iter().all(|&b| b == 4));
+    }
+}
+
+#[cfg(test)]
+mod native_type_tests {
+    use super::*;
+
+    /// The depth camera's list from the 2026-12-01 probe (each Y16 / YUY2 size at 15, 10, 5 fps).
+    fn probe_list(order: [f32; 3]) -> Vec<NativeType> {
+        let mut v = Vec::new();
+        for (fourcc, w, h) in [(FOURCC_YUY2, 1280, 1024), (FOURCC_YUY2, 640, 512), (FOURCC_Y16, 640, 512), (FOURCC_Y16, 640, 1024), (FOURCC_Y16, 640, 2560), (FOURCC_Y16, 1920, 512), (FOURCC_Y16, 2560, 1024)] {
+            for fps in order {
+                v.push(NativeType { fourcc, width: w, height: h, fps });
+            }
+        }
+        v
+    }
+
+    #[test]
+    fn the_fastest_matching_native_type_is_opened_whatever_the_order() {
+        let hybrid = UvcFormat { fourcc: FOURCC_Y16, width: 640, height: 2560 };
+        for order in [[15.0, 10.0, 5.0], [5.0, 10.0, 15.0], [10.0, 15.0, 5.0]] {
+            let list = probe_list(order);
+            let i = pick_native_type(&list, hybrid).unwrap();
+            assert_eq!((list[i].width, list[i].height, list[i].fps), (640, 2560, 15.0), "{order:?}");
+        }
+        // The listed order (15 first) gives the type the driver always took: the first match.
+        let list = probe_list([15.0, 10.0, 5.0]);
+        let first = list.iter().position(|t| (t.fourcc, t.width, t.height) == (FOURCC_Y16, 640, 2560)).unwrap();
+        assert_eq!(pick_native_type(&list, hybrid), Some(first));
+        // Another subtype of the same size does not count, and a missing format is None.
+        let pair = UvcFormat { fourcc: FOURCC_YUY2, width: 640, height: 512 };
+        assert_eq!(list[pick_native_type(&list, pair).unwrap()].fourcc, FOURCC_YUY2);
+        assert_eq!(pick_native_type(&list, UvcFormat { fourcc: FOURCC_Y16, width: 320, height: 240 }), None);
+    }
+}
+
+#[cfg(test)]
+mod vcsel_pair_tests {
+    use super::*;
+
+    /// A speckle-like texture: pseudo-random dots of 6x6 px (the projector's dots are a few
+    /// pixels wide on the 640x512 images).
+    fn texture(w: usize, h: usize, seed: u32) -> Vec<u8> {
+        let cell = |cx: usize, cy: usize| {
+            let mut x = (cx as u32).wrapping_mul(73856093) ^ (cy as u32).wrapping_mul(19349663) ^ seed.wrapping_mul(2654435761);
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            if x % 5 == 0 { 220u8 } else { 30 + (x % 20) as u8 }
+        };
+        (0..w * h).map(|i| cell((i % w) / 6, (i / w) / 6)).collect()
+    }
+
+    fn img(data: Vec<u8>) -> RgbImage {
+        RgbImage { width: 640, height: 512, channels: 1, data }
+    }
+
+    /// `right(x, y) = scene(x + d, y + dy)`: the same scene seen with disparity `d` and a row offset.
+    fn shifted(scene: &[u8], d: usize, dy: usize) -> Vec<u8> {
+        let (w, h) = (640, 512);
+        let mut out = vec![0u8; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                out[y * w + x] = scene[((y + dy) % h) * w + (x + d) % w];
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn tells_a_stereo_pair_from_one_camera_twice() {
+        let scene = texture(640, 512, 7);
+        // Left sees the scene, right the scene shifted by a disparity of 90 px, same rows.
+        let left = img(shifted(&scene, 90, 0));
+        let right = img(scene.clone());
+        assert_eq!(classify_pair(&left, &right), PairKind::Stereo { rectified: true });
+        // Rows off by 3 px: a stereo pair, not rectified.
+        assert_eq!(classify_pair(&img(shifted(&scene, 90, 3)), &right), PairKind::Stereo { rectified: false });
+        // One camera twice: an ambient copy (dimmer, same viewpoint) of the lit image.
+        let ambient: Vec<u8> = scene.iter().map(|&v| v / 3 + 2).collect();
+        assert_eq!(classify_pair(&img(scene.clone()), &img(ambient)), PairKind::SameCamera);
+        // A black plane.
+        assert_eq!(classify_pair(&img(scene), &img(vec![0; 640 * 512])), PairKind::Empty);
+    }
+
+    #[test]
+    fn a_pair_buffer_decodes_into_the_two_planes_and_drops_non_stereo() {
+        let scene = texture(640, 512, 3);
+        let mut buf = shifted(&scene, 120, 0);
+        buf.extend_from_slice(&scene);
+        let spec = StreamSpec { output_fmt: 1, display_type: 2, width: 640, height: 512, media_query: String::new(), layout: FrameLayout::IrSlotPairs };
+        let f = decode_uvc(&spec, &buf).unwrap();
+        assert_eq!(f.ir_right.data, scene, "right plane second");
+        assert!(f.slots_rectified, "a rectified stereo pair goes on unrectified by the host");
+        assert!(f.ir_left.data[..FRAME_HEADER_LEN].iter().all(|&v| v == 0), "header blanked");
+        // One camera twice: the right image is dropped (no stereo from it).
+        let mut same = scene.clone();
+        same.extend(scene.iter().map(|&v| v / 2));
+        assert!(decode_uvc(&spec, &same).unwrap().ir_right.data.is_empty());
+        // The slot layout still decodes by its size.
+        assert!(decode_uvc(&spec, &vec![0u8; 4 * 640 * 512]).is_ok());
+    }
+
+    #[test]
+    fn the_pair_format_is_yuy2_640x512_only_with_the_switch() {
+        let spec = StreamSpec { output_fmt: 1, display_type: 2, width: 640, height: 512, media_query: String::new(), layout: FrameLayout::IrSlotPairs };
+        assert_eq!(uvc_format_for(&spec, true), Some(UvcFormat { fourcc: FOURCC_YUY2, width: 640, height: 512 }));
+        assert_eq!(uvc_format_for(&spec, false), Some(UvcFormat { fourcc: FOURCC_Y16, width: 640, height: 1024 }));
+        // Full-field is not touched by the switch.
+        let ff = StreamSpec { layout: FrameLayout::DepthIrPair, ..spec };
+        assert_eq!(uvc_format_for(&ff, true), uvc_format_for(&ff, false));
     }
 }
