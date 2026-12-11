@@ -6,7 +6,9 @@
 //! and stays off until live exposure writes over HID (`SCANCRAFT_USB_LIVE_EXPOSURE`) have been
 //! checked live. Limits come from the 2026-12-04 USB exposure table: above about 8 ms the frame
 //! rate halves (15 ms: 6.7 fps) and the image does not get brighter, so the controller never
-//! goes above [`FfAutoExposure::max_us`].
+//! goes above [`FfAutoExposure::max_us`]. Its 1500-8000 µs limits are wider than what may go
+//! into a running USB stream today ([`crate::control::USB_LIVE_EXPOSURE_US`], Revo's live
+//! 3000-5100 µs): wiring it over USB needs a measured live step that widens that range first.
 
 use scancraft_core::{DepthMap, RgbImage};
 

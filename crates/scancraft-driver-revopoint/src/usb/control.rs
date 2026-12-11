@@ -43,9 +43,10 @@ pub struct UsbControl<C: XuChannel> {
     live_camera: bool,
 }
 
-/// Test switch `SCANCRAFT_USB_LIVE_EXPOSURE=1`: the Full-field HD exposure / gain changes go into
-/// the running stream over USB, as Revo Scan sends them over HID (only with the HID command route;
-/// [`crate::control::full_field_camera_write`]). Off by default until a live check over USB
+/// Test switch `SCANCRAFT_USB_LIVE_EXPOSURE=1`: Full-field HD exposure changes (3000-5100 µs) go
+/// into a running plain Full-field stream over USB, as Revo Scan sends them over HID (only with
+/// the HID command route; [`crate::control::full_field_camera_write`]). Gain and Full-field +
+/// Marker / Global Marker still wait for the next start. Off by default until a live check over USB
 /// (report `docs/reports/2026-12-11-usb-missing-modes.md`, live step 1).
 pub fn live_exposure_switch() -> bool {
     std::env::var_os("SCANCRAFT_USB_LIVE_EXPOSURE").is_some_and(|v| v == "1")
@@ -59,7 +60,7 @@ impl<C: XuChannel + 'static> UsbControl<C> {
         Self { shell: Arc::new(shell), next: AtomicU64::new(0), helper: tokio::sync::OnceCell::new(), tag: super::instance_tag(), live_camera: false }
     }
 
-    /// Lets Revo's Full-field exposure / gain writes ([`crate::control::full_field_camera_write`])
+    /// Lets Revo's Full-field exposure writes ([`crate::control::full_field_camera_write`])
     /// go into a running stream, and nothing else. Takes effect only when the shell commands go as
     /// HID reports (Revo's route): over extension-unit selector 7 every message during a stream
     /// stays refused (the 2026-12-04 wedges were on selector 7).
@@ -246,7 +247,7 @@ mod tests {
     async fn only_revo_full_field_exposure_writes_may_go_into_a_usb_stream_over_hid() {
         let xu = FakeXu::new();
         let hid = || UsbShell::with_piece_delay(xu.clone(), Duration::ZERO).with_commands(Arc::new(crate::usb::fake::FakeHid(xu.clone())));
-        let allowed = ["0x488 1", "0x488 0", "0x911 4600", "0x911 3000", "0x903 0x20", "0x903 32", "0xb07 0"];
+        let allowed = ["0x488 1", "0x488 0", "0x911 4600", "0x911 3000", "0x911 5100", "0xb07 0"];
         let refused = [
             "0xb08 951",
             "0x910 7000",
@@ -260,6 +261,16 @@ mod tests {
             "0x911 0x1000",
             "0x911 3000 1",
             "0x911 3000; reboot",
+            // Gain: not in Revo's USB log during a stream.
+            "0x903 0x20",
+            "0x903 32",
+            // Exposure outside Revo's live 3000-5100 µs (beyond the 7000 µs frame time above).
+            "0x911 2999",
+            "0x911 5101",
+            "0x911 8000",
+            "0x911 20000",
+            "0x911 42000",
+            "0x911 99999",
             "0x3001 6",
             "0xa04 1",
             "",

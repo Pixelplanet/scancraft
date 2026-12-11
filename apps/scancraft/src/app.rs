@@ -656,6 +656,9 @@ pub struct ScanCraftApp {
     pub rt: Arc<Runtime>,
     registry: DriverRegistry,
     pub(crate) dev_tx: mpsc::Sender<DeviceEvent>,
+    /// Runtime parameter changes on their way to the scanner, coalesced and rate-limited (a
+    /// dragged slider changes every UI frame; `param_sender.rs`).
+    param_sender: crate::param_sender::ParamSender,
     dev_rx: mpsc::Receiver<DeviceEvent>,
     job_tx: mpsc::Sender<JobResult>,
     job_rx: mpsc::Receiver<JobResult>,
@@ -1075,6 +1078,7 @@ impl ScanCraftApp {
             rt,
             registry,
             dev_tx,
+            param_sender: Default::default(),
             dev_rx,
             job_tx,
             job_rx,
@@ -2531,20 +2535,16 @@ impl ScanCraftApp {
         }
     }
 
-    /// Send a runtime parameter to the device (exposure, gain, laser power).
+    /// Send a runtime parameter to the device (exposure, gain, laser power). Changes are
+    /// coalesced: per kind only the newest unsent value goes, in order, at most about three times
+    /// a second (`param_sender.rs`), so a dragged slider does not flood the link.
     pub fn set_parameter(&mut self, param: DeviceParam) {
         if self.connection.is_none() {
             return;
         }
         self.capture_event(format!("set {param:?}"));
         let Some(conn) = &self.connection else { return };
-        let device = conn.device.clone();
-        let tx = self.dev_tx.clone();
-        self.rt.spawn(async move {
-            if let Err(e) = device.lock().await.set_parameter(param).await {
-                let _ = tx.send(DeviceEvent::ParameterFailed(e.to_string())).await;
-            }
-        });
+        self.param_sender.push(&self.rt, conn.device.clone(), param, self.dev_tx.clone());
     }
 
     fn worker_config(&self, pitch_mm: f32) -> WorkerConfig {
@@ -6051,6 +6051,34 @@ mod tests {
         // Kept for the next start, which sends them in its setup.
         assert_eq!((app.scan_config.depth_exposure_us, app.scan_config.depth_gain), (8000, 4));
         assert!(app.scan_config.camera_override && !app.camera_from_preset);
+    }
+
+    /// A dragged slider changes the exposure every UI frame: only a few writes reach the scanner,
+    /// in order, the newest value last; a gain set in the same frame does not wait for them.
+    #[test]
+    fn a_dragged_slider_sends_few_ordered_writes_ending_with_the_newest_value() {
+        use scancraft_driver::DeviceParam;
+        let (mut app, sent) = capturing_with(scancraft_driver::CameraControl::Live);
+        let start = Instant::now();
+        for i in 0..60u32 {
+            app.change_camera(DeviceParam::DepthExposure(3000 + i * 35));
+            if i == 0 {
+                app.change_camera(DeviceParam::DepthGain(2));
+            }
+            std::thread::sleep(Duration::from_millis(16));
+        }
+        let dragged = start.elapsed();
+        app.rt.block_on(async { tokio::time::sleep(crate::param_sender::MIN_INTERVAL * 2).await });
+        let got = sent.lock().unwrap().clone();
+        let exposures: Vec<u32> = got.iter().filter_map(|p| if let DeviceParam::DepthExposure(us) = p { Some(*us) } else { None }).collect();
+        assert!(exposures.first().is_some_and(|&us| us < 3000 + 10 * 35), "the first change goes (almost) at once: {got:?}");
+        assert_eq!(exposures.last(), Some(&(3000 + 59 * 35)), "the newest value last: {got:?}");
+        assert!(exposures.windows(2).all(|w| w[0] < w[1]), "in order: {exposures:?}");
+        let most = (dragged.as_millis() / crate::param_sender::MIN_INTERVAL.as_millis()) as usize + 2;
+        assert!(exposures.len() <= most, "{} writes for a {dragged:?} drag (at most {most}): {exposures:?}", exposures.len());
+        assert_eq!(got.iter().filter(|p| matches!(p, DeviceParam::DepthGain(2))).count(), 1, "{got:?}");
+        let gain_at = got.iter().position(|p| matches!(p, DeviceParam::DepthGain(_))).unwrap();
+        assert!(gain_at <= 1, "the gain does not wait for the exposure's interval: {got:?}");
     }
 
     #[test]
@@ -11616,11 +11644,12 @@ mod tests {
         app.on_scanner_key(button(MINUS, true, 1_400));
         assert_eq!(app.scan_config.depth_exposure_us, 2000);
         assert_eq!(toast_text(&app), "Scanner button −: Exposure 2.00 ms");
-        settle(&app);
-        // Each value goes out on its own task (as the slider's), so the order is not fixed here.
-        let mut got: Vec<u32> = sent.lock().unwrap().iter().filter_map(|p| if let DeviceParam::DepthExposure(us) = p { Some(*us) } else { None }).collect();
-        got.sort();
-        assert_eq!(got, vec![2000, 3000, 4000]);
+        app.rt.block_on(async { tokio::time::sleep(crate::param_sender::MIN_INTERVAL * 2).await });
+        // Coalesced as the slider's (`param_sender.rs`): in order, quick presses may merge, the
+        // newest value goes last.
+        let got: Vec<u32> = sent.lock().unwrap().iter().filter_map(|p| if let DeviceParam::DepthExposure(us) = p { Some(*us) } else { None }).collect();
+        assert!(got.last() == Some(&2000) && got.len() <= 3 && got.windows(2).all(|w| w[0] > w[1]), "{got:?}");
+        let sent_so_far = sent.lock().unwrap().len();
         // Held: one step (the release does nothing).
         app.on_scanner_key(button(MINUS, false, 4_400));
         assert_eq!(app.scan_config.depth_exposure_us, 2000);
@@ -11634,7 +11663,7 @@ mod tests {
         assert_eq!(app.scan_config.depth_exposure_us, 100);
         assert_eq!(toast_text(&app), "Scanner button −: Exposure 0.10 ms, the lowest");
         settle(&app);
-        assert_eq!(sent.lock().unwrap().len(), 3, "nothing sent at the ends");
+        assert_eq!(sent.lock().unwrap().len(), sent_so_far, "nothing sent at the ends");
         // A toast that offers a choice keeps it; the step still happens.
         app.scan_config.depth_exposure_us = 3000;
         app.show_choice_toast("Choose Object", ToastAction::ChooseObject(CleanTarget::Pass(1)));

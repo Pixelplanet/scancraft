@@ -34,6 +34,7 @@ mod live_ai_bench;
 mod live_ai_truth;
 mod logfile;
 mod model;
+mod param_sender;
 mod plane_cut;
 mod removal;
 mod project;

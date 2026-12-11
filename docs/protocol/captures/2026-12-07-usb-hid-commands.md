@@ -94,9 +94,11 @@ separated; what changed is the route, and the route is Revo's.
 - The USB rule (`2026-12-04-usb-modes.md` §6a) is unchanged by default: no control traffic during
   a stream beyond the start and stop sequences, whatever the route. One exception exists behind the
   test switch `SCANCRAFT_USB_LIVE_EXPOSURE=1` (2026-12-11, not yet run live): over HID only, the
-  Full-field exposure / gain writes Revo sends into its own USB Full-field stream (§9.1:
-  `0x488 0|1`, `0x911 <us>`, `0x903 <code>`, `0xb07 0`; `control::full_field_camera_write`).
-  Everything else, `0xb08` and queries included, stays refused.
+  Full-field exposure writes Revo sends into its own USB Full-field stream (§9.1: `0x488 0|1`,
+  `0x911 <us>` within the 3000-5100 µs Revo sent, `0xb07 0`; `control::full_field_camera_write`),
+  and only into a plain Full-field stream (not Full-field + Marker / Global Marker, whose setup
+  lights the markers with `0xb07 34`). Everything else stays refused: the gain `0x903` (not in
+  Revo's USB log during a stream), `0xb08`, longer exposures and queries.
 
 ## 6. Full-field after VCSEL: no depth until the projector type is selected [C]
 
@@ -197,7 +199,9 @@ route of §1). Times are the log's.
   running; stop at 18:37:30 (`0x483`), `0x481 1`, then the streams were closed.
 - Rate: sensor `-3` and RGB `-1` 11.0 fps (18:36:50, the 10 s with the 4.6 ms exposure), then
   12.3-12.5 fps. So **about 12.5 fps is the device's own Full-field rate over USB**; ours is
-  12.4-12.6 (device counter of the 2026-12-11 passes). Half of the frames repeat the previous IR
+  12.4-12.6 (device counter of the 2026-12-11 passes).
+- What Revo sends live in Full-field + Marker / Global Marker over USB is not in this log (the
+  session above is a plain Full-field stream with `0xb07 0` in its own setup, no `0xb13` / `0xb01`). Half of the frames repeat the previous IR
   images (`examples/frame_intervals.rs`: 372 of 745 on the 2026-12-11 evening pass), as on Wi-Fi.
 - Revo also queries over HID during streams (`getPropertyExtension Type=0B08` -> `HID get
   InternalData Type = 14`), which we never do.
@@ -217,7 +221,14 @@ route of §1). Times are the log's.
 ### 9.3 VCSEL Rapid: the `PAIR` format at 640x512, ~19-21 fps
 
 - 18:34:57 (and 2026-11-17 18:56:53): `enter start stream(depth) width:640,height:512,fps:15,
-  format:4`. Format 4 is `PAIR` in the SDK's list; at 640x512 it is UVC YUY2 640x512 (memory
+  format:4`. Between that line and `startStream ok` (18:34:59.449) Revo sends nothing to the
+  scanner: no display / format CGI and no DSP message. None of Revo's USB starts of 2026-12-08
+  (formats 267, 4 at 1280x1024, 4 at 640x512, 3) sends a display / format CGI; the only
+  `set_display_*` / `set_depth_output_fmt` lines in the whole log are a Wi-Fi session of
+  2026-08-03. Our USB start sends them every time, and with `SCANCRAFT_USB_VCSEL_PAIR=1` it would
+  still send the slot geometry (`set_depth_output_fmt` 1, display type 2, 640 x 1024 rows) while
+  the UVC format is the 640x512 pair: the device may be set up for frames twice the negotiated
+  size. Whether ours works on the PAIR format with that CGI, with 512 rows or without it is open. Format 4 is `PAIR` in the SDK's list; at 640x512 it is UVC YUY2 640x512 (memory
   pool block 655361 bytes = 640x512x2: two y8 planes). We open Y16 640x1024 (four slots), where
   the device sends a new image only every 1.1 s.
 - Setup (18:35:02-04): `0x3001 12`, `0x48d 80`, `0x488 1`, `0x911 666`, `0xb08 1366`,

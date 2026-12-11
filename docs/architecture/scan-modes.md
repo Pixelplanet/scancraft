@@ -152,7 +152,9 @@ Full-field HD over USB (2026-12-11, report `docs/reports/2026-12-11-usb-missing-
 repeat the IR images. Exposure: by default the preset's `0x911 3000` / gain 1 holds the whole pass
 and the sliders apply at the next start. Revo sends its exposure writes into the running USB
 stream over HID with no wedge (HID §9.1); ours do the same behind `SCANCRAFT_USB_LIVE_EXPOSURE=1`
-(not run live). On the user's 2026-12-11 passes the depth coverage rose with the IR brightness in
+(not run live), only in Revo's 3000-5100 µs, only the exposure (gain waits for the next start) and
+only in plain Full-field (Feature / Color; Marker passes wait for the next start, since Revo's
+`0xb07 0` would turn the marker light off). On the user's 2026-12-11 passes the depth coverage rose with the IR brightness in
 the morning (correlation +0.62, IR mean 18) and fell with it in the evening with the room lights
 on (-0.68, IR mean 19-45), with < 0.5 % saturated pixels: the room light washes the pattern out,
 so a coming auto exposure steers by depth coverage (`streams/ff_exposure.rs`, draft, not wired).

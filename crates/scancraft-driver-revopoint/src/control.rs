@@ -197,10 +197,10 @@ impl Control {
         self.transport.preisp_during_stream(args)
     }
 
-    /// Whether the Full-field exposure / gain writes ([`full_field_camera_write`]) may go into a
-    /// running stream on this link (Wi-Fi: always; USB: only over HID with the switch on).
+    /// Whether the Full-field exposure writes ([`full_field_camera_write`]) may go into a running
+    /// stream on this link (Wi-Fi: always; USB: only over HID with the switch on).
     pub fn full_field_camera_live(&self) -> bool {
-        ["0x488 1", "0x911 3000", "0x903 0x10", "0xb07 0"].iter().all(|m| self.preisp_during_stream(m))
+        ["0x488 1", "0x911 3000", "0xb07 0"].iter().all(|m| self.preisp_during_stream(m))
     }
 
     /// Starts keeping every control query sent from now on (a running transcript is restarted).
@@ -392,22 +392,27 @@ impl Control {
     }
 }
 
+/// Exposure range (µs) that may go into a running Full-field stream over USB: the values Revo Scan
+/// sent live over USB HID (sdk.log 2026-12-08 18:36:46 .. 18:37:25: 3000, 4600, 5100), well inside
+/// the 7000 µs frame time (`0x910 7000`). Longer exposures, beyond the frame time, were never sent
+/// into a USB stream by Revo or by us; they wait for the next start until a measured live step
+/// widens this range.
+pub const USB_LIVE_EXPOSURE_US: std::ops::RangeInclusive<u32> = 3000..=5100;
+
 /// The DSP messages Revo Scan sends into a running Full-field HD stream over USB HID when the user
 /// moves the exposure slider (sdk.log 2026-12-08 18:36:46 .. 18:37:25: `0x488 1` / `0x911 4600` /
 /// `0xb07 0`, `0x488 0` / `0x911 3000` / `0xb07 0`, `0x911 5100`, with no wedge): return-scan
-/// control `0x488 0|1`, exposure `0x911 <us>`, gain `0x903 <code>`, IR fill LED off `0xb07 0`.
-/// Exactly one or two words, digits only (hex allowed for the gain code); anything else (the laser
-/// exposure `0xb08`, frame time `0x910`, queries, other values) is refused.
+/// control `0x488 0|1`, exposure `0x911 <us>` within [`USB_LIVE_EXPOSURE_US`], IR fill LED off
+/// `0xb07 0`. Exactly two words, decimal digits; anything else (the gain `0x903`, which Revo's
+/// USB log never shows during a stream, the laser exposure `0xb08`, frame time `0x910`, queries,
+/// other values) is refused.
 pub fn full_field_camera_write(args: &str) -> bool {
     let words: Vec<&str> = args.split_whitespace().collect();
-    let number = |w: &str| match w.strip_prefix("0x") {
-        Some(hex) => !hex.is_empty() && hex.len() <= 4 && hex.chars().all(|c| c.is_ascii_hexdigit()),
-        None => !w.is_empty() && w.len() <= 5 && w.chars().all(|c| c.is_ascii_digit()),
-    };
     match words.as_slice() {
         ["0x488", v] => matches!(*v, "0" | "1"),
-        ["0x911", v] => !v.starts_with("0x") && number(v),
-        ["0x903", v] => number(v),
+        ["0x911", v] => {
+            !v.is_empty() && v.len() <= 5 && v.chars().all(|c| c.is_ascii_digit()) && v.parse::<u32>().is_ok_and(|us| USB_LIVE_EXPOSURE_US.contains(&us))
+        }
         ["0xb07", "0"] => true,
         _ => false,
     }

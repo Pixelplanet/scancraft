@@ -13,7 +13,8 @@
 //!   Env `MODE_CHECK_EXPOSURE_AT=20:5000,40:3000` changes the depth exposure during the stream
 //!   (`set_parameter`, as the Exposure slider) at those frames and prints IR mean, saturation and
 //!   depth coverage per frame. Over USB it reaches the scanner only with
-//!   `SCANCRAFT_USB_LIVE_EXPOSURE=1` (Full-field, HID); otherwise it is kept for the next start.
+//!   `SCANCRAFT_USB_LIVE_EXPOSURE=1` (plain Full-field with Feature / Color tracking, HID, clamped
+//!   to Revo's live 3000-5100 µs); otherwise it is kept for the next start.
 //!   light:    fullfield | vcsel | hybrid | cross | single
 //!   tracking: feature | marker | global | color
 //!   object:   general | dark | face | reflective | outdoor
