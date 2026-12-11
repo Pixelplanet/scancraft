@@ -393,7 +393,7 @@ pub fn tracker_config(scan_config: &ScanConfig, device: Option<&DeviceInfo>) -> 
     // positions; a rebuilt tracker (an opened or replayed pass) must start with the same rule.
     // Live passes set it at their first pose-led frame (`Tracker::register_pose_led`).
     let pose_led = matches!(scan_config.light, LightSource::CrossLines | LightSource::SingleLine);
-    TrackerConfig {
+    let mut config = TrackerConfig {
         fusion_voxel_mm: scan_config.accuracy.point_pitch_mm(),
         imu_to_sensor: device.and_then(|d| d.imu_to_sensor).map(Quat::from_array),
         noise: NoiseConfig {
@@ -404,7 +404,13 @@ pub fn tracker_config(scan_config: &ScanConfig, device: Option<&DeviceInfo>) -> 
             ..NoiseConfig::default()
         },
         ..TrackerConfig::default()
+    };
+    // Full-field HD placed by markers fuses by its own rules; the live pipeline hands them over
+    // at its first frame (`Tracker::use_dense_marker_fusion`), a rebuilt tracker starts with them.
+    if let Some(rules) = scancraft_pipeline::marker_depth_defaults(scan_config, device.map(|d| &d.active_transport)).1 {
+        rules.apply(&mut config);
     }
+    config
 }
 
 /// Name, place on disk and save state of the open project.
@@ -1423,6 +1429,32 @@ mod tests {
     use super::*;
     use scancraft_align::synthetic;
     use scancraft_core::PointCloud;
+
+    #[test]
+    fn a_full_field_marker_pass_tracker_starts_with_the_dense_marker_rules_and_others_do_not() {
+        use scancraft_driver::TrackingMode;
+        for tracking in [TrackingMode::Marker, TrackingMode::GlobalMarker] {
+            let config = ScanConfig { light: LightSource::FullFieldHd, tracking, ..ScanConfig::default() };
+            let t = tracker_config(&config, None);
+            assert_eq!(t.dense_marker, Some(scancraft_slam::DenseMarkerFusion::default()), "{tracking:?}");
+            assert_eq!(t.noise.surface.min_observations, scancraft_slam::DenseMarkerFusion::default().min_observations);
+            assert_eq!(t.noise.carve_margin_mm, scancraft_slam::DenseMarkerFusion::default().carve_margin_mm);
+        }
+        // Feature tracking (ICP) and laser lines (pose-led) keep their fusion exactly.
+        for (light, tracking) in [
+            (LightSource::FullFieldHd, TrackingMode::Feature),
+            (LightSource::CrossLines, TrackingMode::Marker),
+            (LightSource::SingleLine, TrackingMode::Marker),
+            (LightSource::VcselRapid, TrackingMode::Feature),
+        ] {
+            let config = ScanConfig { light, tracking, ..ScanConfig::default() };
+            let t = tracker_config(&config, None);
+            assert_eq!(t.dense_marker, None, "{light:?} + {tracking:?}");
+            assert_eq!(t.noise.carve_margin_mm, NoiseConfig::default().carve_margin_mm);
+            assert_eq!(t.noise.surface.merge_along_normal_mm, 0.0);
+            assert_eq!(t.noise.surface.min_observations, 0);
+        }
+    }
 
     /// A tracker fed with synthetic views of the test object.
     #[test]

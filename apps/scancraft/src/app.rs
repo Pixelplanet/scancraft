@@ -2329,6 +2329,7 @@ impl ScanCraftApp {
             imu_to_sensor: self.connection.as_ref().and_then(|c| c.info.imu_to_sensor),
             laser_metro: None,
             live_mask_off: None,
+            transport: self.connection.as_ref().map(|c| c.info.active_transport.clone()),
         }
     }
 

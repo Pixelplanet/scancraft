@@ -180,6 +180,9 @@ pub struct WorkerConfig {
     /// Why the live AI mask cannot work in this scan (`live_ai::mask_off_reason`, decided by the
     /// app before the start): the pass is then captured unmasked.
     pub live_mask_off: Option<String>,
+    /// How the scanner is connected (decides the depth timing of Full-field HD + Marker,
+    /// `scancraft_pipeline::marker_depth_defaults`); `None` if unknown.
+    pub transport: Option<scancraft_driver::DeviceTransport>,
 }
 
 /// A pass with the live AI mask on whose frames cannot be masked from its start (no colour image
@@ -570,7 +573,13 @@ pub async fn scan_worker_in(
     let mut maskable_seen = false;
     let seed_markers: Vec<[f32; 4]> =
         markers.seed.as_ref().map(|m| m.markers.iter().map(|mm| [mm.position[0], mm.position[1], mm.position[2], mm.diameter_mm]).collect()).unwrap_or_default();
-    let options = scancraft_pipeline::PipelineOptions { global_markers: markers.step, laser_metro: config.laser_metro.clone(), marker_seed: markers.seed, ..Default::default() };
+    let options = scancraft_pipeline::PipelineOptions {
+        global_markers: markers.step,
+        laser_metro: config.laser_metro.clone(),
+        marker_seed: markers.seed,
+        transport: config.transport.clone(),
+        ..Default::default()
+    };
     let mut pipeline = match scancraft_pipeline::pipeline_with(&scan_config, config.min_mm, config.max_mm, &options) {
         Ok(p) => p,
         Err(e) => {
@@ -975,8 +984,13 @@ pub async fn scan_worker_in(
             Err(mpsc::error::TrySendError::Closed(_)) => break WorkerEndReason::Failed,
         }
     };
-    // The pass is over: laser lines write the marker-verified pairings they collected since the
-    // last save (and apply a refinement still running), so nothing collected is lost.
+    // The pass is over: marker-placed depth still waiting for the next marker pose is fused
+    // (`scancraft_pipeline::depth_timing`), and laser lines write the marker-verified pairings
+    // they collected since the last save (and apply a refinement still running), so nothing
+    // collected is lost.
+    if let Ok(mut t) = tracker.lock() {
+        pipeline.flush_deferred(&mut t);
+    }
     pipeline.finish();
     if let Some((c, seg)) = capture.as_ref() {
         if let Ok(mut log) = c.lock() {
@@ -1588,7 +1602,7 @@ mod tests {
     }
 
     fn worker_config() -> WorkerConfig {
-        WorkerConfig { min_mm: 150.0, max_mm: 420.0, point_pitch_mm: 1.0, imu_to_sensor: None, laser_metro: None, live_mask_off: None }
+        WorkerConfig { min_mm: 150.0, max_mm: 420.0, point_pitch_mm: 1.0, imu_to_sensor: None, laser_metro: None, live_mask_off: None, transport: None }
     }
 
     impl Harness {

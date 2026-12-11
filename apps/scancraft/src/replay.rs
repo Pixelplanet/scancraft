@@ -310,6 +310,21 @@ pub(crate) fn laser_choice(segment: Option<&scancraft_io::capture::CaptureSegmen
 /// with that session's settings (a continued pass starts a new one live too). See
 /// `docs/HANDOFF.md` ("Replaying a pass").
 pub fn replay_pass(dir: &std::path::Path, id: u32, which: ReplayFrames) -> Result<PassReplay, String> {
+    replay_pass_tuned(dir, id, which, &ReplayTuning::default())
+}
+
+/// Changes a measurement makes to what a replay would otherwise use (see [`replay_pass_tuned`]).
+#[derive(Default)]
+pub struct ReplayTuning<'a> {
+    /// Applied to the tracker's settings before the first frame.
+    pub tracker: Option<&'a dyn Fn(&mut scancraft_slam::TrackerConfig)>,
+    /// Applied to each session's pipeline options before the pipeline is made.
+    pub pipeline: Option<&'a dyn Fn(&mut scancraft_pipeline::PipelineOptions)>,
+}
+
+/// [`replay_pass`] with changed settings: for measurements of other settings on a recording
+/// (e.g. the Full-field HD + Marker timing and fusion rules), never for the app's own replays.
+pub fn replay_pass_tuned(dir: &std::path::Path, id: u32, which: ReplayFrames, tuning: &ReplayTuning) -> Result<PassReplay, String> {
     let log = crate::capture::read(dir, id).ok_or_else(|| format!("pass {id} has no capture record (pass-{id}/capture.json)"))?;
     let record = &log.record;
     let pass_dir = dir.join(scancraft_io::project::pass_dir(id));
@@ -326,7 +341,11 @@ pub fn replay_pass(dir: &std::path::Path, id: u32, which: ReplayFrames) -> Resul
         (get("min_mm", 150.0), get("max_mm", 450.0))
     };
     let first_config: ScanConfig = serde_json::from_value(record.scan_config.clone()).map_err(|e| format!("the scan settings of pass {id}: {e}"))?;
-    let mut tracker = Tracker::with_config(crate::project::tracker_config(&first_config, device.as_ref()));
+    let mut tracker_settings = crate::project::tracker_config(&first_config, device.as_ref());
+    if let Some(tune) = tuning.tracker {
+        tune(&mut tracker_settings);
+    }
+    let mut tracker = Tracker::with_config(tracker_settings);
     let mut rows: Vec<TrackRow> = Vec::new();
     let (mut decoded, mut missing) = (0usize, 0usize);
     let (mut color_logged, mut color_by_rule) = (0usize, 0usize);
@@ -422,7 +441,17 @@ pub fn replay_pass(dir: &std::path::Path, id: u32, which: ReplayFrames) -> Resul
             _ => scancraft_pipeline::GlobalMarkerStep::Build,
         };
         let marker_seed = session_marker_seed(s, previous_map.as_ref(), seeded_pass);
-        let options = scancraft_pipeline::PipelineOptions { laser: laser_choice(s, &log.calibration), laser_metro: metro.clone(), global_markers, marker_seed, ..Default::default() };
+        let mut options = scancraft_pipeline::PipelineOptions {
+            laser: laser_choice(s, &log.calibration),
+            laser_metro: metro.clone(),
+            global_markers,
+            marker_seed,
+            transport: device.as_ref().map(|d| d.active_transport.clone()),
+            ..Default::default()
+        };
+        if let Some(tune) = tuning.pipeline {
+            tune(&mut options);
+        }
         let mut pipeline = scancraft_pipeline::pipeline_with(&config, min_mm, max_mm, &options)?;
         // A continued session first finds its place in the pass's model, as live (records from
         // before the fix of 2026-12-10 did not: replayed now, they show what the fix does).
@@ -608,6 +637,7 @@ pub fn replay_pass(dir: &std::path::Path, id: u32, which: ReplayFrames) -> Resul
             other => return Err(format!("pass {id}: recorded stream format {other} is not known to this version")),
         }
         // Same ending as the live pass; a replay's `Given` / `Online` planes never write.
+        pipeline.flush_deferred(&mut tracker);
         pipeline.finish();
         if let Some((map, _)) = pipeline.marker_handles() {
             previous_map = Some(map.lock().unwrap_or_else(|e| e.into_inner()).clone());

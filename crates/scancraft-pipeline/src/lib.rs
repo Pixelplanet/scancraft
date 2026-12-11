@@ -8,11 +8,13 @@
 //! return it from [`pipeline_for`].
 
 pub mod color;
+pub mod depth_timing;
 pub mod dots;
 pub mod hybrid;
 pub mod parallel;
 pub mod turntable;
 
+pub use depth_timing::{marker_depth_defaults, DepthTiming, MarkerDepthChoice};
 pub use parallel::{ParallelFrames, PreparedInput};
 
 use scancraft_core::{BackProjection, DepthMap, EdgeFilter, Point3D, PointCloud, SensorFrame, Transform};
@@ -592,6 +594,15 @@ pub struct PassPipeline {
     /// The tracker is locating and the pose estimator places it ([`PoseEstimator::leads_locating`]):
     /// frames without a fixed pose wait (nothing is aligned by geometry until it comes).
     pose_leads: bool,
+    /// Marker-placed dense depth: when each depth image was measured ([`depth_timing`]).
+    timing: Option<DepthTiming>,
+    /// Marker-placed dense depth: the tracker's fusion rules, handed over before the first frame.
+    dense_marker: Option<scancraft_slam::DenseMarkerFusion>,
+    /// Depth frames waiting for the next marker pose ([`depth_timing`]).
+    pending: Vec<depth_timing::PendingDepth>,
+    /// The last fixed marker pose and its time stamp, and the one before it.
+    last_fixed: Option<(Transform, u64)>,
+    previous_fixed: Option<(Transform, u64)>,
 }
 
 impl PassPipeline {
@@ -705,7 +716,14 @@ impl PassPipeline {
         let prepared_pose = prepared.as_ref().and_then(|pf| pf.pose.as_ref());
         // Withheld while the tracker locates without the estimator (see `start_locating`).
         let withheld = self.withhold_pose && tracker.is_locating();
-        if !withheld && self.pose.as_ref().is_some_and(|p| p.repeats_previous_prepared(frame, prepared_pose)) {
+        if let Some(rules) = self.dense_marker.as_ref() {
+            tracker.use_dense_marker_fusion(rules);
+        }
+        // Deferred placement (`depth_timing`): only for plain fused frames of a dense source.
+        let defer = self.timing.is_some() && fuse && fuse_depth.is_none() && !self.depth.pose_led();
+        let repeat = !withheld && self.pose.as_ref().is_some_and(|p| p.repeats_previous_prepared(frame, prepared_pose));
+        let keep_repeat = repeat && defer && !self.pending.is_empty() && self.timing.as_ref().is_some_and(|t| t.repeat_offset_ms.is_some());
+        if repeat && !keep_repeat {
             return None;
         }
         let pose_led = self.depth.pose_led();
@@ -718,6 +736,23 @@ impl PassPipeline {
             _ => self.depth.process(frame),
         };
         drop(_s);
+        if keep_repeat {
+            // A new depth image between two IR pairs: placed with the next marker pose too.
+            if let (Some(g), Some((pose, ir_ms)), Some(offset)) =
+                (geometry, self.last_fixed, self.timing.as_ref().and_then(|t| t.repeat_offset_ms))
+            {
+                self.pending.push(depth_timing::PendingDepth {
+                    cloud: g.cloud,
+                    depth: g.depth,
+                    ir_pose: pose,
+                    ir_ms,
+                    previous: self.previous_fixed,
+                    at_ms: frame.timestamp_ms as f64 + offset as f64,
+                    fresh: false,
+                });
+            }
+            return None;
+        }
         let geometry = match geometry {
             Some(g) => g,
             // No points, but the estimator must still see the frame (`DepthSource::pose_led`).
@@ -747,7 +782,15 @@ impl PassPipeline {
         // Locating by markers (Continue Pass, Same Position with the set-up's markers): only a
         // fixed marker pose places the scanner, never a surface fit of a partial view.
         let waits_for_map = waits_for_map || (self.pose_leads && tracker.is_locating() && !fixed);
-        let status = if waits_for_map {
+        let deferred_fixed = defer && fixed && !waits_for_map;
+        if defer && !deferred_fixed {
+            // No marker pose to place the waiting frames with: they go where the last motion
+            // takes them, before this frame is handled as before.
+            self.flush_deferred(tracker);
+        }
+        let status = if deferred_fixed {
+            self.register_deferred(frame, geometry, hint.expect("a fixed hint"), tracker)
+        } else if waits_for_map {
             tracker.skip_frame_as_lost()
         } else if hint.is_none() && self.pose.as_ref().is_some_and(|p| if withheld { pose_led } else { p.pose_required() }) {
             // (A withheld estimator of a dense pass leaves the frame to the tracker's own locating;
@@ -784,6 +827,81 @@ impl PassPipeline {
             c.observe(frame, &pose);
         }
         Some(status)
+    }
+
+    /// A fused frame with a fixed marker pose in a pass with [`DepthTiming`]: the frames waiting
+    /// for this pose are placed at their own instants and fused, then this frame's pose is
+    /// followed (reported at once) and its depth waits for the next marker pose. The status is
+    /// this frame's, with the keyframe the waiting fresh frame became.
+    fn register_deferred(&mut self, frame: &SensorFrame, geometry: FrameGeometry, hint: PoseHint, tracker: &mut Tracker) -> TrackingStatus {
+        let timing = self.timing.clone().expect("deferred placement needs its timing");
+        let now = (hint.pose, frame.timestamp_ms);
+        let stored = self.place_pending(Some(now), tracker);
+        let speed = self
+            .last_fixed
+            .filter(|&(_, t)| frame.timestamp_ms > t && (frame.timestamp_ms - t) as f32 <= timing.max_gap_ms)
+            .map(|(p, t)| (hint.pose.translation - p.translation).length() / ((frame.timestamp_ms - t) as f32 / 1000.0));
+        let mut status = tracker.register_track_only(&geometry.cloud, geometry.depth.as_ref(), Some(hint));
+        if tracker.has_model() || stored.is_some() {
+            // Before the model starts (the first frame waits), `register_track_only` did nothing.
+            status = TrackingStatus { keyframe: stored.and_then(|s| s.keyframe), ..status };
+        }
+        if !tracker.has_model() {
+            // The first frame waits for the next pose too: nothing tracked yet, the pose is known.
+            status.current_pose = hint.pose;
+            status.pose_without_points = true;
+        }
+        if speed.is_some_and(|v| v > timing.slow_mm_s) && status.state == TrackingState::Tracking {
+            status.state = TrackingState::Slow;
+        }
+        self.pending.push(depth_timing::PendingDepth {
+            cloud: geometry.cloud,
+            depth: geometry.depth,
+            ir_pose: hint.pose,
+            ir_ms: frame.timestamp_ms,
+            previous: self.last_fixed,
+            at_ms: frame.timestamp_ms as f64 + timing.offset_ms as f64,
+            fresh: true,
+        });
+        self.previous_fixed = self.last_fixed;
+        self.last_fixed = Some(now);
+        status
+    }
+
+    /// Places and fuses the waiting frames ([`depth_timing::place`]); returns the status of the
+    /// last fresh (own IR pair) frame among them that was registered.
+    fn place_pending(&mut self, next: Option<(Transform, u64)>, tracker: &mut Tracker) -> Option<TrackingStatus> {
+        let timing = self.timing.clone()?;
+        let mut fresh_status = None;
+        for p in std::mem::take(&mut self.pending) {
+            let (pose, speed) = depth_timing::place(&p, next, timing.max_gap_ms);
+            if speed.is_some_and(|v| v > timing.max_fusion_mm_s) {
+                continue;
+            }
+            let fresh = p.fresh;
+            let status = tracker.register_with(&p.cloud, p.depth.as_ref(), Some(PoseHint { pose, kind: HintKind::Fixed }));
+            if fresh {
+                fresh_status = Some(status);
+            }
+        }
+        fresh_status
+    }
+
+    /// Fuses the frames still waiting for a marker pose ([`DepthTiming`]), placed by the last
+    /// motion. Call when the frames stop (end of a pass), before [`finish`](Self::finish); a
+    /// frame without a marker pose does it by itself. Afterwards the tracker's pose is put back
+    /// to the last frame's. Returns whether anything waited.
+    pub fn flush_deferred(&mut self, tracker: &mut Tracker) -> bool {
+        if self.pending.is_empty() {
+            return false;
+        }
+        let back_to = tracker.current_pose;
+        let had_model = tracker.has_model();
+        self.place_pending(None, tracker);
+        if had_model {
+            tracker.current_pose = back_to;
+        }
+        true
     }
 
     /// Marker map capture (Global Marker, step 1): only the marker tracker sees the frame; its
@@ -881,6 +999,11 @@ pub struct PipelineOptions {
     /// The marker tracker locates the scanner against them before it gives a fixed pose
     /// (`scancraft_markers::MarkerTracker::seed_map`).
     pub marker_seed: Option<scancraft_markers::MarkerMap>,
+    /// How the scanner is connected, if known: decides the depth timing of marker-tracked dense
+    /// depth ([`marker_depth_defaults`]).
+    pub transport: Option<scancraft_driver::DeviceTransport>,
+    /// Placement and fusion of marker-tracked dense depth ([`depth_timing`]).
+    pub marker_depth: MarkerDepthChoice,
 }
 
 /// The step of the Global Marker workflow a pass with Global Marker tracking runs
@@ -977,7 +1100,27 @@ pub fn pipeline_with(config: &ScanConfig, min_mm: f32, max_mm: f32, options: &Pi
     };
     // Color tracking implies colour recording (docs/architecture/scan-sessions.md section 4).
     let color = (config.color_texture || config.tracking == TrackingMode::Color).then(scancraft_color::ColorRecorder::default);
-    Ok(PassPipeline { depth, pose, color, exported_rgb_keyframes: 0, withhold_pose: false, pose_leads: false })
+    // Marker-placed dense depth (not the marker map capture, which fuses nothing).
+    let placed_by_markers = pose.as_ref().is_some_and(|p| p.marker_tracker().is_some()) && options.global_markers != GlobalMarkerStep::CaptureMap;
+    let (timing, dense_marker) = match &options.marker_depth {
+        _ if !placed_by_markers || depth.pose_led() => (None, None),
+        MarkerDepthChoice::Auto => marker_depth_defaults(config, options.transport.as_ref()),
+        MarkerDepthChoice::Off => (None, None),
+        MarkerDepthChoice::Custom { timing, fusion } => (timing.clone(), fusion.clone()),
+    };
+    Ok(PassPipeline {
+        depth,
+        pose,
+        color,
+        exported_rgb_keyframes: 0,
+        withhold_pose: false,
+        pose_leads: false,
+        timing,
+        dense_marker,
+        pending: Vec::new(),
+        last_fixed: None,
+        previous_fixed: None,
+    })
 }
 
 /// `tracker` with its map seeded (`PipelineOptions::marker_seed`), if there is a seed.

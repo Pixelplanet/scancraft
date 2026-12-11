@@ -322,6 +322,65 @@ pub struct TrackerConfig {
     /// never be located in a surface seed).
     pub seed_max_frames: usize,
     pub noise: NoiseConfig,
+    /// Fusion rules for dense depth placed by marker poses ([`DenseMarkerFusion`]), once in use
+    /// ([`Tracker::use_dense_marker_fusion`]). `None`: the plain dense-depth fusion.
+    pub dense_marker: Option<DenseMarkerFusion>,
+}
+
+/// Fusion of dense depth (Full-field HD) whose poses come from markers as they are
+/// ([`HintKind::Fixed`], no ICP). Such frames are not pulled onto the model, so their pose error
+/// (timing, motion blur, marker fit) stays in them: on a handheld Full-field HD + Marker scan of
+/// 2026-12-11 the plain fusion stacked the frames into a band about 1 mm thick (std 0.35 mm in
+/// 1 mm patches), with loose sheets a few millimetres off. These rules average frames along the
+/// normal into one layer, keep only surface several frames saw, carve with a margin matching
+/// the measured noise, and keep frames that contradict the model out of it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DenseMarkerFusion {
+    /// [`SurfaceFilter::merge_along_normal_mm`].
+    pub merge_along_normal_mm: f32,
+    /// [`SurfaceFilter::min_observations`].
+    pub min_observations: u32,
+    /// [`NoiseConfig::carve_margin_mm`] for these passes.
+    pub carve_margin_mm: f32,
+    /// [`NoiseConfig::carve_margin_per_mm`] for these passes.
+    pub carve_margin_per_mm: f32,
+    /// A frame whose fixed pose sees through more than this share of the model
+    /// ([`TrackingStatus::visibility_conflict`]) is followed but not fused.
+    pub max_conflict: f32,
+    /// Refine the marker pose by a short point-to-plane alignment against the model, kept only
+    /// when it converges within this many millimetres / degrees of the marker pose. `None`
+    /// takes the marker pose as it is.
+    pub refine: Option<(f32, f32)>,
+}
+
+impl Default for DenseMarkerFusion {
+    fn default() -> Self {
+        // Measured on the 2026-12-11 recording against the laser scan of the same scene
+        // (docs/reports/2026-12-11-ff-marker-quality.md). The refinement is off: on that
+        // recording (2 mm / 1 deg) it took the patch spread 0.25 -> 0.18 mm and the frames'
+        // median distance 0.33 -> 0.26 mm, but on the simulator it moved continued-pass poses up
+        // to 1.4 mm off the truth where the marker poses were within 0.25 mm.
+        Self {
+            merge_along_normal_mm: 2.0,
+            min_observations: 3,
+            carve_margin_mm: 1.0,
+            carve_margin_per_mm: 0.003,
+            max_conflict: 0.12,
+            refine: None,
+        }
+    }
+}
+
+impl DenseMarkerFusion {
+    /// `config` with these rules in its noise settings (and remembered in
+    /// [`TrackerConfig::dense_marker`]), for a tracker made or rebuilt for such a pass.
+    pub fn apply(&self, config: &mut TrackerConfig) {
+        config.noise.carve_margin_mm = self.carve_margin_mm;
+        config.noise.carve_margin_per_mm = self.carve_margin_per_mm;
+        config.noise.surface.merge_along_normal_mm = self.merge_along_normal_mm;
+        config.noise.surface.min_observations = self.min_observations;
+        config.dense_marker = Some(self.clone());
+    }
 }
 
 /// Noise suppression (docs/architecture/scan-sessions.md section 6).
@@ -385,6 +444,7 @@ impl Default for TrackerConfig {
             imu_body_to_world: true,
             seed_max_frames: usize::MAX,
             noise: NoiseConfig::default(),
+            dense_marker: None,
         }
     }
 }
@@ -405,6 +465,10 @@ const MIN_ALIGN_SURFELS: usize = 50;
 /// from one keyframe, or from two at the minimum spacing, is not confirmed. Pose travel rather
 /// than frame count: a scanner held still repeats the same wrong pairing for any number of frames.
 pub const POSE_LED_MIN_VIEW_SPREAD_MM: f32 = 4.0;
+/// A refined marker pose ([`DenseMarkerFusion::refine`]) is kept only when it lowers the
+/// point-to-plane RMS against the model to this share of the marker pose's: sliding along flat
+/// surface lowers it little, a real offset of the frame a lot.
+const REFINE_MIN_GAIN: f32 = 0.9;
 /// Fewest registration surfels a frame with a fixed pose (dot pattern, markers) needs to be
 /// fused: laser-line frames have a few dozen.
 const MIN_FIXED_SURFELS: usize = 10;
@@ -911,6 +975,21 @@ impl Tracker {
         model.set_min_view_spread_mm(POSE_LED_MIN_VIEW_SPREAD_MM);
     }
 
+    /// Dense depth placed by marker poses: fuse with `rules` ([`DenseMarkerFusion`]) from now on.
+    /// Called by the pipeline before such a pass's frames (once is enough, again changes
+    /// nothing); a tracker rebuilt for one gets the rules from its config
+    /// ([`DenseMarkerFusion::apply`]). A tracker whose model was started without them (a pass
+    /// fused before these rules, continued now) keeps its plain fusion: the observation minimum
+    /// would hide surface that was fused one frame per keyframe.
+    pub fn use_dense_marker_fusion(&mut self, rules: &DenseMarkerFusion) {
+        if self.config.dense_marker.as_ref() == Some(rules) || (self.has_model() && self.config.dense_marker.is_none()) {
+            return;
+        }
+        rules.apply(&mut self.config);
+        let mut model = self.fused.lock();
+        model.set_dense_rules(rules.merge_along_normal_mm, rules.min_observations);
+    }
+
     /// True once the first frame has started the model (the world frame is defined).
     pub fn has_model(&self) -> bool {
         !self.registration_model.is_empty()
@@ -1030,7 +1109,20 @@ impl Tracker {
         // Candidate starting poses, best first: the IMU rotation applied as an orbit around the
         // observed surface (the object stays where it was in view), constant velocity, and the
         // last pose. If none aligns, re-locate against stored keyframes.
-        if matches!(self.hint, Some(PoseHint { kind: HintKind::Fixed, .. })) {
+        if let Some(PoseHint { pose, kind: HintKind::Fixed }) = self.hint {
+            if let Some((max_mm, max_deg)) = self.config.dense_marker.as_ref().and_then(|r| r.refine).filter(|_| !self.pose_led) {
+                // A short alignment from the marker pose: kept when it converges near it.
+                let r = align(&source, &target, pose, &[4.0, 2.0, 1.0], self.config.iterations_per_gate);
+                let at_marker = align(&source, &target, pose, &[1.0], 0);
+                let step = compose(&r.pose, &pose.inverse());
+                if self.accepted(r.inlier_ratio, r.rmse_mm)
+                    && r.rmse_mm <= REFINE_MIN_GAIN * at_marker.rmse_mm
+                    && step.translation.length() <= max_mm
+                    && step.rotation.angle_between(Quat::IDENTITY).to_degrees() <= max_deg
+                {
+                    self.hint = Some(PoseHint { pose: r.pose, kind: HintKind::Fixed });
+                }
+            }
             return self.apply_fixed_pose(&oriented, &source, depth, true);
         }
 
@@ -1165,6 +1257,8 @@ impl Tracker {
         let Some(PoseHint { pose, .. }) = self.hint else { return self.status(0, 0.0, 0.0, None, false) };
         let _s = scancraft_core::prof::span("slam.apply_fixed_pose");
         let conflict = depth.map_or(0.0, |(d, k)| self.visibility_conflict(&pose, d, k));
+        // Dense marker-placed depth: a pose that sees through the model is followed, not fused.
+        let keep = keep && (self.pose_led || self.config.dense_marker.as_ref().is_none_or(|r| conflict <= r.max_conflict));
         let step = compose(&pose, &self.current_pose.inverse());
         self.velocity = step;
         self.current_pose = pose;
@@ -1173,7 +1267,11 @@ impl Tracker {
         self.lost_frames = 0;
         self.state = TrackingState::Tracking;
         let is_keyframe = keep && !self.track_only && self.is_new_keyframe();
-        let stored = (keep && !self.track_only && (is_keyframe || self.pose_led))
+        // Dense marker-placed depth, like pose-led frames, fuses every frame: its surface is
+        // output only once several frames saw it (`DenseMarkerFusion::min_observations`), which
+        // a scanner held still would otherwise never reach between keyframes.
+        let every_frame = self.pose_led || self.config.dense_marker.is_some();
+        let stored = (keep && !self.track_only && (is_keyframe || every_frame))
             .then(|| self.store_frame(oriented, source, 0.0, conflict, depth.map(|(d, _)| d), is_keyframe));
         self.status(source.len(), 0.0, conflict, stored.filter(|_| is_keyframe), false)
     }
@@ -2781,5 +2879,111 @@ mod tests {
         let rebuilt = Tracker::from_keyframes(TrackerConfig::default(), data.into_iter().map(Keyframe::from_data).collect());
         assert_eq!(rebuilt.fused_points().len(), split.fused_points().len());
         assert_eq!(rebuilt.registration_model.len(), split.registration_model.len());
+    }
+
+    /// The height of [`scene`]'s surface at `(x, z)` (world y = 250 - height).
+    fn scene_y(x: f32, z: f32) -> f32 {
+        250.0 - (8.0 * (x * 0.05).sin() * (z * 0.07).cos() + 15.0 * (-((x - 20.0).powi(2) + (z + 10.0).powi(2)) / 400.0).exp() + 0.04 * x)
+    }
+
+    /// Fuses 20 frames of [`scene`] at fixed (marker) poses that are wrong by `offset_mm` along
+    /// world y, alternating in sign (the first `exact` frames exact); returns the median distance
+    /// of the fused points from the true surface and the mean pose error of the stored frames.
+    fn fuse_offset_frames(rules: Option<DenseMarkerFusion>, offset_mm: f32, exact: usize) -> (f32, f32, Tracker) {
+        let scene = scene();
+        let mut tracker = Tracker::new();
+        if let Some(r) = rules.as_ref() {
+            tracker.use_dense_marker_fusion(r);
+        }
+        for k in 0..20 {
+            let truth = pose_at(k);
+            let sign = if k < exact { 0.0 } else if k % 2 == 0 { -1.0 } else { 1.0 };
+            let hint = Transform { translation: truth.translation + Vec3::Y * sign * offset_mm, ..truth };
+            tracker.register_with(&observe(&scene, &truth, k as u32 + 1), None, fixed(hint));
+        }
+        tracker.flush();
+        let mut dev: Vec<f32> = tracker.fused_points().iter().map(|p| (p.position[1] - scene_y(p.position[0], p.position[2])).abs()).collect();
+        let mid = dev.len() / 2;
+        let median = *dev.select_nth_unstable_by(mid, f32::total_cmp).1;
+        let kept: Vec<&Keyframe> = tracker.keyframes().iter().filter(|k| !k.discarded).collect();
+        let pose_err = kept.iter().map(|k| {
+            let i = (0..20).min_by(|&a, &b| (pose_at(a).translation - k.pose.translation).length().total_cmp(&(pose_at(b).translation - k.pose.translation).length())).unwrap();
+            (pose_at(i).translation - k.pose.translation).length()
+        }).sum::<f32>() / kept.len() as f32;
+        (median, pose_err, tracker)
+    }
+
+    #[test]
+    fn marker_placed_frames_with_pose_errors_fuse_into_one_layer_with_the_dense_marker_rules() {
+        // +-0.8 mm pose errors: the plain fusion keeps each frame's layer, the rules average them.
+        let (plain, _, _) = fuse_offset_frames(None, 0.8, 1);
+        let no_refine = DenseMarkerFusion { refine: None, ..DenseMarkerFusion::default() };
+        let (merged, _, _) = fuse_offset_frames(Some(no_refine), 0.8, 1);
+        assert!(plain > 0.55, "plain fusion: median {plain:.3} mm off the surface");
+        assert!(merged < 0.35 && merged < plain * 0.5, "rules: median {merged:.3} mm (plain {plain:.3})");
+    }
+
+    #[test]
+    fn a_marker_pose_is_refined_onto_the_model_within_its_limits_and_a_rebuild_matches() {
+        let no_refine = DenseMarkerFusion { refine: None, ..DenseMarkerFusion::default() };
+        // A model from 8 exact frames, then frames 1.2 mm off either way.
+        let (_, err_marker, _) = fuse_offset_frames(Some(no_refine), 1.2, 8);
+        // The refinement is off by default (see `DenseMarkerFusion::default`): turned on here.
+        let refine = DenseMarkerFusion { refine: Some((2.0, 1.0)), ..DenseMarkerFusion::default() };
+        let (_, err_refined, tracker) = fuse_offset_frames(Some(refine.clone()), 1.2, 8);
+        assert!(err_marker > 0.5, "marker poses as they are: {err_marker:.3} mm");
+        assert!(err_refined < err_marker * 0.6, "refined: {err_refined:.3} mm (marker {err_marker:.3} mm)");
+        // A pose error beyond the limit is not "corrected" (the marker pose stands).
+        let tight = DenseMarkerFusion { refine: Some((0.3, 0.2)), ..DenseMarkerFusion::default() };
+        let (_, err_tight, _) = fuse_offset_frames(Some(tight), 1.2, 8);
+        assert!((err_tight - err_marker).abs() < 0.05, "limit 0.3 mm: {err_tight:.3} mm");
+        // The stored (refined) poses rebuild the same model, with the rules from the config.
+        let mut config = TrackerConfig::default();
+        refine.apply(&mut config);
+        let data: Vec<KeyframeData> = tracker.keyframes().iter().map(|k| k.to_data()).collect();
+        let rebuilt = Tracker::from_keyframes(config, data.into_iter().map(Keyframe::from_data).collect());
+        assert_eq!(rebuilt.fused_points().len(), tracker.fused_points().len());
+    }
+
+    #[test]
+    fn a_marker_pose_that_sees_through_the_model_is_followed_but_not_fused_with_the_dense_marker_rules() {
+        let moved = Transform { translation: Vec3::new(6.0, 0.0, 0.0), ..Transform::default() };
+        let run = |rules: Option<DenseMarkerFusion>| {
+            let mut tracker = Tracker::new();
+            if let Some(r) = rules.as_ref() {
+                tracker.use_dense_marker_fusion(r);
+            }
+            let first = wall_depth(true);
+            tracker.register_with(&first.to_point_cloud_with(&BackProjection::filtered(150.0, 400.0)), Some(&first), fixed(Transform::default()));
+            // The box is gone from this view: the fixed pose contradicts what the model shows.
+            let second = wall_depth(false);
+            let status = tracker.register_with(&second.to_point_cloud_with(&BackProjection::filtered(150.0, 400.0)), Some(&second), fixed(moved));
+            (status, tracker.keyframes().len())
+        };
+        let (status, stored) = run(Some(DenseMarkerFusion { refine: None, ..DenseMarkerFusion::default() }));
+        assert!(status.visibility_conflict > 0.12, "conflict {}", status.visibility_conflict);
+        assert_eq!(status.state, TrackingState::Tracking, "the marker pose is still followed");
+        assert_eq!(status.current_pose.translation, moved.translation);
+        assert_eq!(stored, 1, "but the frame is not fused");
+        let (_, stored) = run(None);
+        assert_eq!(stored, 2, "without the rules a fixed pose is always fused");
+    }
+    #[test]
+    fn a_model_fused_without_the_dense_marker_rules_keeps_its_fusion_when_continued() {
+        // A pass fused one keyframe at a time before the rules (or by Feature tracking): the
+        // observation minimum would hide all of it, so the rules are not taken on.
+        let scene = scene();
+        let mut tracker = Tracker::new();
+        tracker.register_with(&observe(&scene, &pose_at(0), 1), None, fixed(pose_at(0)));
+        tracker.flush();
+        let before = tracker.fused_points().len();
+        assert!(before > 1000, "{before} points");
+        tracker.use_dense_marker_fusion(&DenseMarkerFusion::default());
+        assert_eq!(tracker.config.dense_marker, None);
+        assert_eq!(tracker.fused_points().len(), before);
+        // A new tracker takes them on.
+        let mut fresh = Tracker::new();
+        fresh.use_dense_marker_fusion(&DenseMarkerFusion::default());
+        assert_eq!(fresh.config.dense_marker, Some(DenseMarkerFusion::default()));
     }
 }

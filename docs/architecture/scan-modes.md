@@ -136,7 +136,7 @@ the USB transport opens (`modes::usb_refusal`). UVC format per stream: `usb/fram
 | --- | --- | --- |
 | Full-field + Feature | yes | Y16 640x1024, 12.2-12.6 fps, tracked (§1, §2) |
 | Full-field + Color | yes | 14.6 fps, colour 23/30, 30/30 tracked (§3) |
-| Full-field + Marker | yes | 12.6 fps, 0 lost (phase 3, `2026-12-03-usb-phase3.md`) |
+| Full-field + Marker | yes | 12.6 fps, 0 lost (phase 3, `2026-12-03-usb-phase3.md`); handheld 2026-12-11: depth lags the marker pose by ~16 ms and the plain fusion stacked frames into a 1 mm band, fixed by placing depth at IR + 16 ms and averaging along the normal (median to the laser surface 0.92 -> 0.32 mm, [report](../reports/2026-12-11-ff-marker-quality.md)) |
 | Full-field + Global Marker | yes | not run |
 | Hybrid + Feature | yes | Y16 640x2560, 10.6 fps, 40/40 tracked (§2) |
 | Hybrid + Color | yes | 9.8 fps, colour 25/30, 30/30 tracked (§3) |
