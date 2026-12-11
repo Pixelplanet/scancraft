@@ -1616,7 +1616,7 @@ fn scan_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     ui.add_space(t.space_4);
 
     // Exposure, gain and depth range live in the camera view, next to the image they change.
-    kit::section(ui, "camera_summary", "Camera", true, |ui| {
+    kit::section(ui, "camera_summary", "Camera", !app.show_inset, |ui| {
         let exposure = match app.connection.as_ref().map(|c| c.capabilities.manual_exposure) {
             Some(false) => "automatic".to_string(),
             _ if matches!(app.camera_control(), CameraControl::Preset { .. }) => "preset".to_string(),
@@ -1627,6 +1627,13 @@ fn scan_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
             kit::row(ui, "Laser", |ui| kit::value_text(ui, &laser, true));
         }
         kit::row(ui, "Depth", |ui| kit::value_text(ui, &format!("{:.0}–{:.0} mm", app.settings.min_mm, app.settings.max_mm), true));
+        if app.connection.is_some() {
+            let buttons = match app.step_target() {
+                Some(target) => format!("Scanner + / − change: {}", target.label()),
+                None => "Scanner + / −: none in this mode".to_string(),
+            };
+            kit::note(ui, &buttons);
+        }
         let note = if app.connection.is_some() { "Set these in the Camera View at the bottom left." } else { "Set these in the Camera View once a scanner is connected." };
         kit::note(ui, note);
         if app.connection.is_some() && !app.show_inset && kit::wide_button(ui, "Show Camera View", Button::Normal, true).clicked() {

@@ -120,6 +120,7 @@ pub struct Options {
 /// The states of the options for the choice `c`, in the order of the dialog's rows: tracking
 /// first (only its availability is judged: picking one moves the other two when they do not
 /// fit), then the scan modes that fit the tracking, then the presets that fit both.
+#[allow(dead_code)]
 pub fn options(modes: Option<&ModeSupport>, c: Choice) -> Options {
     let Some(m) = modes else {
         return Options {
@@ -194,6 +195,96 @@ pub fn options(modes: Option<&ModeSupport>, c: Choice) -> Options {
                         format!("Needs {} tracking with {}", join_or(&tracks), c.light.label())
                     } else {
                         let labels: Vec<&str> = offered.iter().map(|l| l.label()).collect();
+                        format!("Needs {}", join_or(&labels))
+                    }
+                })
+            });
+            let fix = (offered && disabled.is_some()).then(|| fix(Field::Object, Choice { object: value, ..c })).flatten();
+            Some(OptionState { value, label: object_name(Some(m), value), disabled, fix })
+        })
+        .collect();
+    Options { lights, tracking, objects }
+}
+
+/// Scan-mode-first option states for the redesigned Scan Setup dialog:
+/// - **Scan mode** (`lights`): judged by availability only (every available light source is
+///   clickable; link-blocked or unbuilt modes carry their reason and `fix: None`).
+/// - **Tracking** (`tracking`): fixed set of offered trackers; any tracker that does not fit
+///   `c.light` stays visible and dimmed with a short reason and a `fix` that reconciles to a
+///   fitting scan mode.
+/// - **What you scan** (`objects`): fixed set of offered presets; any preset that does not fit
+///   `(c.light, c.tracking)` stays visible and dimmed with its derived reason and `fix`.
+pub fn options_scan_first(modes: Option<&ModeSupport>, c: Choice) -> Options {
+    let Some(m) = modes else {
+        return Options {
+            lights: LIGHTS.iter().map(|&value| OptionState { value, label: value.label().to_string(), disabled: None, fix: None }).collect(),
+            tracking: TRACKING.iter().map(|&value| OptionState { value, label: value.label().to_string(), disabled: None, fix: None }).collect(),
+            objects: OBJECTS.iter().map(|&value| OptionState { value, label: value.label().to_string(), disabled: None, fix: None }).collect(),
+        };
+    };
+    let state = |availability: Availability| -> Option<Option<String>> {
+        match availability {
+            Availability::Unsupported => None,
+            Availability::NotImplemented(why) => Some(Some(format!("Not available yet: {why}"))),
+            Availability::Available => Some(None),
+        }
+    };
+    let fix = |field: Field, c2: Choice| -> Option<String> {
+        let r = reconcile_after_change(m, c2, field);
+        let kept = match field {
+            Field::Light => r.choice.light == c2.light,
+            Field::Tracking => r.choice.tracking == c2.tracking,
+            Field::Object => r.choice.object == c2.object,
+        };
+        (kept && r.choice != c2 && m.can_scan(r.choice.light, r.choice.tracking, r.choice.object)).then(|| fix_label(Some(m), c, r.choice, field))
+    };
+    let lights = LIGHTS
+        .iter()
+        .filter_map(|&value| {
+            let availability = state(m.light(value))?;
+            let disabled = availability.or_else(|| {
+                let any_valid = TRACKING.iter().any(|&t| OBJECTS.iter().any(|&o| m.can_scan(value, t, o)));
+                (!any_valid).then(|| format!("{} is not offered here", value.label()))
+            });
+            Some(OptionState { value, label: value.label().to_string(), disabled, fix: None })
+        })
+        .collect();
+    let tracking = TRACKING
+        .iter()
+        .filter_map(|&value| {
+            let availability = state(m.tracking(value))?;
+            let offered = availability.is_none();
+            let disabled = availability.or_else(|| {
+                let fits = OBJECTS.iter().any(|&o| m.can_scan(c.light, value, o));
+                (!fits).then(|| {
+                    let any_light = LIGHTS.iter().any(|&l| OBJECTS.iter().any(|&o| m.can_scan(l, value, o)));
+                    if !any_light {
+                        format!("{} tracking is not offered by this scanner", value.label())
+                    } else {
+                        format!("Not with {}", c.light.label())
+                    }
+                })
+            });
+            let fix = (offered && disabled.is_some()).then(|| fix(Field::Tracking, Choice { tracking: value, ..c })).flatten();
+            Some(OptionState { value, label: value.label().to_string(), disabled, fix })
+        })
+        .collect();
+    let objects = OBJECTS
+        .iter()
+        .filter_map(|&value| {
+            let availability = state(m.object(value))?;
+            let offered = availability.is_none();
+            let disabled = availability.or_else(|| {
+                (!m.is_valid_combination(c.light, c.tracking, value)).then(|| {
+                    let offered_lights: Vec<LightSource> = LIGHTS.iter().copied().filter(|&l| TRACKING.iter().any(|&t| m.is_valid_combination(l, t, value))).collect();
+                    let name = object_name(Some(m), value);
+                    if offered_lights.is_empty() {
+                        format!("{name} is not offered by this scanner")
+                    } else if offered_lights.contains(&c.light) {
+                        let tracks: Vec<&str> = TRACKING.iter().filter(|&&t| m.is_valid_combination(c.light, t, value)).map(|t| t.label()).collect();
+                        format!("Needs {} tracking with {}", join_or(&tracks), c.light.label())
+                    } else {
+                        let labels: Vec<&str> = offered_lights.iter().map(|l| l.label()).collect();
                         format!("Needs {}", join_or(&labels))
                     }
                 })
@@ -558,5 +649,67 @@ mod tests {
         assert_eq!(preset(LightSource::FullFieldHd, ObjectType::General), Some((3000, 1, (250.0, 500.0))));
         assert_eq!(preset(LightSource::FullFieldHd, ObjectType::Dark), Some((5400, 4, (250.0, 500.0))));
         assert_eq!(preset(LightSource::VcselRapid, ObjectType::General), None);
+    }
+
+    #[test]
+    fn scan_first_makes_all_available_lights_clickable_and_dims_incompatible_tracking_with_fixes() {
+        for m in [pop4_modes(), scancraft_driver_revopoint::modes::pop4_modes_usb_for(true), scancraft_driver_revopoint::modes::pop4_modes_usb_for(false)] {
+            // From default Feature + Full-field, every available light is immediately enabled.
+            let c = ch(LightSource::FullFieldHd, TrackingMode::Feature, ObjectType::General);
+            let o = options_scan_first(Some(&m), c);
+            for l in &o.lights {
+                let avail = m.light(l.value).is_available();
+                assert_eq!(l.enabled(), avail, "{:?} should match availability", l.value);
+            }
+            // In Cross Lines (when available), Feature is dimmed with a fix; Marker/GlobalMarker/Color are enabled.
+            if m.light(LightSource::CrossLines).is_available() {
+                let c_laser = ch(LightSource::CrossLines, TrackingMode::Marker, ObjectType::General);
+                let o_laser = options_scan_first(Some(&m), c_laser);
+                let feat = find(&o_laser.tracking, TrackingMode::Feature).unwrap();
+                assert!(!feat.enabled());
+                assert_eq!(feat.disabled.as_deref(), Some("Not with Cross Lines"));
+                assert!(feat.fix.as_deref().is_some_and(|f| f.contains("Full-field HD")), "{:?}", feat.fix);
+                assert!(find(&o_laser.tracking, TrackingMode::Marker).unwrap().enabled());
+                assert!(find(&o_laser.tracking, TrackingMode::GlobalMarker).unwrap().enabled());
+                assert!(find(&o_laser.tracking, TrackingMode::Color).unwrap().enabled());
+                // Shiny / metal is enabled with Cross Lines; Face is dimmed with a fix.
+                assert!(find(&o_laser.objects, ObjectType::Reflective).unwrap().enabled());
+                let face = find(&o_laser.objects, ObjectType::Face).unwrap();
+                assert!(!face.enabled() && face.fix.is_some());
+            }
+            // Every dimmed tracking or object option has a non-empty reason and, when it has a fix,
+            // applying reconcile_after_change lands on a scannable combination that keeps the picked value.
+            for light in LIGHTS {
+                for tracking in TRACKING {
+                    for object in OBJECTS {
+                        let c = ch(light, tracking, object);
+                        if !m.can_scan(light, tracking, object) {
+                            continue;
+                        }
+                        let o = options_scan_first(Some(&m), c);
+                        for tr in &o.tracking {
+                            if let Some(why) = &tr.disabled {
+                                assert!(!why.is_empty());
+                                if tr.fix.is_some() {
+                                    let r = reconcile_after_change(&m, Choice { tracking: tr.value, ..c }, Field::Tracking);
+                                    assert_eq!(r.choice.tracking, tr.value);
+                                    assert!(m.can_scan(r.choice.light, r.choice.tracking, r.choice.object));
+                                }
+                            }
+                        }
+                        for ob in &o.objects {
+                            if let Some(why) = &ob.disabled {
+                                assert!(!why.is_empty());
+                                if ob.fix.is_some() {
+                                    let r = reconcile_after_change(&m, Choice { object: ob.value, ..c }, Field::Object);
+                                    assert_eq!(r.choice.object, ob.value);
+                                    assert!(m.can_scan(r.choice.light, r.choice.tracking, r.choice.object));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

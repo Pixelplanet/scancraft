@@ -923,6 +923,13 @@ pub struct ScanCraftApp {
     pub setup_notice: Option<SetupNotice>,
     /// The Scan Setup dialog is open.
     pub setup_open: bool,
+    /// Whether the Scan Setup dialog's "More settings" drawer is expanded.
+    pub setup_more_open: bool,
+    /// Whether the Scan Setup dialog's selected mode details panel is expanded.
+    pub setup_details_open: bool,
+    /// Which rows `[Light, Tracking, Object]` were auto-moved by the last Scan Setup click
+    /// (cleared on open and updated on each `choose_mode`).
+    pub setup_adjusted_fields: [bool; 3],
     /// Scripted runs: scroll the dialog's body to this offset (points) on the next frame.
     pub setup_scroll: Option<f32>,
     /// The setup the user has seen (opened the dialog, captured a pass, opened a project with
@@ -1215,6 +1222,9 @@ impl ScanCraftApp {
             capture_mode: None,
             setup_notice: None,
             setup_open: false,
+            setup_more_open: false,
+            setup_details_open: false,
+            setup_adjusted_fields: [false; 3],
             setup_scroll: None,
             setup_seen: false,
             last_capture: None,
@@ -1839,12 +1849,19 @@ impl ScanCraftApp {
     /// other two choices move to the nearest combination the scanner can scan, and a notice says
     /// what moved (R2). Without a scanner nothing is judged and the pick is taken as it is.
     pub fn choose_mode(&mut self, field: scan_modes::Field, c: Choice) {
+        let before = self.mode_choice();
         self.setup_notice = None;
         let reconciled = match self.modes() {
             Some(m) => scan_modes::reconcile_after_change(m, c, field),
             None => scan_modes::Reconciled { choice: c, notice: None },
         };
-        self.set_mode_choice(reconciled.choice);
+        let to = reconciled.choice;
+        self.setup_adjusted_fields = [
+            field != scan_modes::Field::Light && to.light != before.light,
+            field != scan_modes::Field::Tracking && to.tracking != before.tracking,
+            field != scan_modes::Field::Object && to.object != before.object,
+        ];
+        self.set_mode_choice(to);
         if let Some(text) = reconciled.notice {
             // The notice of the preset / window follows the one for the fields that moved.
             let extra = self.setup_notice.take();
@@ -1962,6 +1979,7 @@ impl ScanCraftApp {
         self.setup_open = true;
         self.setup_seen = true;
         self.setup_notice = None;
+        self.setup_adjusted_fields = [false; 3];
     }
 
     pub fn close_setup(&mut self) {
