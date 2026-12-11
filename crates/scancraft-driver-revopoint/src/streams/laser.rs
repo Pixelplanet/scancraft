@@ -12,13 +12,63 @@ use crate::media::{DecodedFrame, FrameLayout};
 use async_trait::async_trait;
 use scancraft_core::{IrImages, SensorFrame, StereoRig};
 use scancraft_driver::{DriverError, LightSource, ObjectType};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub const WIDTH: u32 = 1280;
 pub const HEIGHT: u32 = 1024;
-/// Limits of the automatic laser exposure (`0xb08`), µs.
-const LASER_EXPOSURE_RANGE_US: (u32, u32) = (200, 4000);
+/// Limits of the laser exposure (`0xb08`), µs: those of the automatic laser exposure, which
+/// the user's value (`ScanConfig::laser_exposure_us`, `DeviceParam::LaserExposure`) keeps to
+/// as well. Revo sent 720-1366 (laser.md, usb-modes §8, revo-modes capture); 3000 was run over
+/// USB with the test switch without trouble (2026-12-04).
+pub const LASER_EXPOSURE_RANGE_US: (u32, u32) = (200, 4000);
+
+/// A laser exposure kept inside [`LASER_EXPOSURE_RANGE_US`].
+pub fn clamp_laser_exposure(us: u32) -> u32 {
+    us.clamp(LASER_EXPOSURE_RANGE_US.0, LASER_EXPOSURE_RANGE_US.1)
+}
+
+/// The laser exposure of a laser stream, shared between the mode and the device: the value
+/// `0xb08` holds now, and whether the user set it (then the automatic laser exposure leaves it).
+#[derive(Clone, Debug)]
+pub struct LaserExposure {
+    exposure_us: Arc<Mutex<u32>>,
+    manual: Arc<AtomicBool>,
+}
+
+impl LaserExposure {
+    fn new(start_us: u32, manual: bool) -> Self {
+        Self { exposure_us: Arc::new(Mutex::new(start_us)), manual: Arc::new(AtomicBool::new(manual)) }
+    }
+
+    /// The start value of a line stream: the user's (kept in range, manual) or the preset's.
+    pub(crate) fn for_lines(preset_us: u32, user_us: Option<u32>) -> Self {
+        match user_us {
+            Some(us) => Self::new(clamp_laser_exposure(us), true),
+            None => Self::new(preset_us, false),
+        }
+    }
+
+    /// The value `0xb08` holds (or gets at the setup), µs.
+    pub fn us(&self) -> u32 {
+        *self.exposure_us.lock().unwrap()
+    }
+
+    /// Whether the user set it (no automatic adjustment).
+    pub fn is_manual(&self) -> bool {
+        self.manual.load(Ordering::SeqCst)
+    }
+
+    /// The user's value: kept in range, the automatic laser exposure stops moving it. Returns
+    /// the value to send as `0xb08`.
+    pub fn set_manual(&self, us: u32) -> u32 {
+        let us = clamp_laser_exposure(us);
+        self.manual.store(true, Ordering::SeqCst);
+        *self.exposure_us.lock().unwrap() = us;
+        us
+    }
+}
 
 /// Which line pattern.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,16 +172,17 @@ fn line_fill_level(pattern: LinePattern, table_level: u32, overridden: Option<u3
 
 /// Simple automatic laser exposure: keeps the brightest laser pixels below saturation and above
 /// a usable level by nudging `0xb08`, like Revo (which moved it between 923 and 994 µs).
+/// It stops once the user sets the laser exposure ([`LaserExposure::set_manual`]).
 struct AutoExposure {
     ctl: Control,
     runtime: tokio::runtime::Handle,
-    exposure_us: Arc<Mutex<u32>>,
+    exposure: LaserExposure,
     last_change: Instant,
 }
 
 impl AutoExposure {
     fn update(&mut self, left: &[u8]) {
-        if self.last_change.elapsed() < Duration::from_millis(400) {
+        if self.last_change.elapsed() < Duration::from_millis(400) || self.exposure.is_manual() {
             return;
         }
         // Brightness histogram of a subsample; laser pixels are the bright tail.
@@ -145,7 +196,7 @@ impl AutoExposure {
         }
         let saturated: u32 = hist[250..].iter().sum();
         let bright: u32 = hist[160..].iter().sum();
-        let current = *self.exposure_us.lock().unwrap();
+        let current = self.exposure.us();
         let next = if laser_ae_probe() {
             // Test switch: alternate between two exposures every step, whatever the image shows.
             if current % 2 == 0 { current + 51 } else { current - 51 }
@@ -160,7 +211,7 @@ impl AutoExposure {
         if next == current {
             return;
         }
-        *self.exposure_us.lock().unwrap() = next;
+        *self.exposure.exposure_us.lock().unwrap() = next;
         self.last_change = Instant::now();
         let ctl = self.ctl.clone();
         log::info!("laser auto-exposure: {current} -> {next} us");
@@ -177,14 +228,16 @@ pub struct LaserLines {
     preset: LaserPreset,
     rig: Arc<StereoRig>,
     auto_exposure: Mutex<Option<AutoExposure>>,
-    exposure_us: Arc<Mutex<u32>>,
+    exposure: LaserExposure,
 }
 
 impl LaserLines {
     /// The stream layout of this mode (what [`super::layout_for`] reports for it).
     pub const LAYOUT: FrameLayout = FrameLayout::JpegIrPair;
 
-    pub fn new(light: LightSource, object: ObjectType, calibration: &DeviceCalibration) -> Result<Self, DriverError> {
+    /// `user_exposure_us`: the user's laser exposure (`ScanConfig::laser_exposure_us`); with one
+    /// the stream starts with it and the automatic laser exposure stays off.
+    pub fn new(light: LightSource, object: ObjectType, calibration: &DeviceCalibration, user_exposure_us: Option<u32>) -> Result<Self, DriverError> {
         let pattern = match light {
             LightSource::CrossLines => LinePattern::Cross,
             LightSource::SingleLine => LinePattern::Single,
@@ -195,7 +248,11 @@ impl LaserLines {
         let rig = calibration
             .blue_rig()
             .ok_or_else(|| DriverError::Protocol("the scanner's blue (laser) calibration could not be loaded".into()))?;
-        Ok(Self { pattern, preset, rig, auto_exposure: Mutex::new(None), exposure_us: Arc::new(Mutex::new(laser_start_exposure_us(preset.laser_exposure_us))) })
+        let exposure = match user_exposure_us {
+            Some(us) => LaserExposure::new(clamp_laser_exposure(us), true),
+            None => LaserExposure::new(laser_start_exposure_us(preset.laser_exposure_us), false),
+        };
+        Ok(Self { pattern, preset, rig, auto_exposure: Mutex::new(None), exposure })
     }
 
     pub fn pattern(&self) -> LinePattern {
@@ -204,7 +261,7 @@ impl LaserLines {
 
     /// Current laser exposure, µs.
     pub fn laser_exposure_us(&self) -> u32 {
-        *self.exposure_us.lock().unwrap()
+        self.exposure.us()
     }
 }
 
@@ -336,23 +393,31 @@ impl ModeStream for LaserLines {
         // Test switch `SCANCRAFT_LASER_LUMA`: this laser luminance instead of the preset's.
         let luminance = env_u32("SCANCRAFT_LASER_LUMA").map_or(p.laser_luminance, |v| v.min(255));
         setup_step(ctl, &format!("0x48d {luminance}")).await?;
-        let exposure = *self.exposure_us.lock().unwrap();
+        let exposure = self.exposure.us();
         setup_step(ctl, &format!("0xb08 {exposure}")).await?;
         setup_step(ctl, "0xb04 1").await?;
         // The auto-exposure sends `0xb08` during the stream; over USB that stopped the stream and
         // left the scanner unreachable until a power cycle (2026-12-04), so it stays off there
         // unless the probe switch asks for it.
-        let auto = laser_auto_exposure() && (ctl.safe_during_stream() || laser_ae_probe());
-        if !auto && laser_auto_exposure() {
+        // The user's laser exposure turns it off as well.
+        let manual = self.exposure.is_manual();
+        let auto = laser_auto_exposure() && !manual && (ctl.safe_during_stream() || laser_ae_probe());
+        if manual {
+            log::info!("laser exposure {exposure} us set by the user: no automatic laser exposure");
+        } else if !auto && laser_auto_exposure() {
             log::info!("laser auto-exposure off: control queries are not safe during a stream on this transport");
         }
         *self.auto_exposure.lock().unwrap() = auto.then(|| AutoExposure {
             ctl: ctl.clone(),
             runtime: tokio::runtime::Handle::current(),
-            exposure_us: self.exposure_us.clone(),
+            exposure: self.exposure.clone(),
             last_change: Instant::now(),
         });
         Ok(())
+    }
+
+    fn laser_exposure(&self) -> Option<LaserExposure> {
+        Some(self.exposure.clone())
     }
 
     fn to_sensor_frame(&mut self, decoded: DecodedFrame, frame_index: u64) -> Option<SensorFrame> {
@@ -422,7 +487,7 @@ fn laser_auto_exposure() -> bool {
 /// Test switch `SCANCRAFT_LASER_EXPOSURE_US`: the laser exposure (`0xb08`) to start from, so the
 /// auto-exposure has to step (clamped to its range).
 fn laser_start_exposure_us(preset: u32) -> u32 {
-    env_u32("SCANCRAFT_LASER_EXPOSURE_US").map_or(preset, |v| v.clamp(LASER_EXPOSURE_RANGE_US.0, LASER_EXPOSURE_RANGE_US.1))
+    env_u32("SCANCRAFT_LASER_EXPOSURE_US").map_or(preset, clamp_laser_exposure)
 }
 
 /// Test switch `SCANCRAFT_LASER_AE_PROBE=1`: the auto-exposure sends `0xb08` on every step
@@ -448,6 +513,18 @@ mod tests {
         assert_eq!(laser_preset(LinePattern::Single, ObjectType::Reflective).unwrap().laser_luminance, 155);
         assert!(laser_preset(LinePattern::Cross, ObjectType::Face).is_none());
         assert_eq!(LinePattern::Cross.line_mode(), 7);
+    }
+
+    #[test]
+    fn the_users_laser_exposure_is_kept_in_range_and_stops_the_automatic_one() {
+        let preset = LaserExposure::for_lines(950, None);
+        assert_eq!((preset.us(), preset.is_manual()), (950, false));
+        let user = LaserExposure::for_lines(950, Some(50));
+        assert_eq!((user.us(), user.is_manual()), (200, true), "kept in range");
+        assert_eq!(preset.set_manual(1300), 1300);
+        assert!(preset.is_manual());
+        assert_eq!(preset.set_manual(10_000), 4000);
+        assert_eq!(clamp_laser_exposure(950), 950);
     }
 
     #[test]

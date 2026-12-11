@@ -1,7 +1,8 @@
 //! The floating browser card (left) and the properties card (right).
 
 use eframe::egui::{self, Margin, Rect, pos2, vec2};
-use scancraft_driver::{CameraControl, DeviceParam, LightSource};
+use scancraft_driver::{CameraControl, DeviceParam, LaserSetting};
+use crate::scanner_buttons::{self, StepTarget};
 use scancraft_ui::kit::{self, Button, Mark, Row, Surface};
 use scancraft_ui::Tokens;
 
@@ -1622,6 +1623,9 @@ fn scan_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
             _ => format!("{:.2} ms, gain {}", app.scan_config.depth_exposure_us as f32 / 1000.0, app.scan_config.depth_gain),
         };
         kit::row(ui, "Exposure", |ui| kit::value_text(ui, &exposure, true));
+        if let Some(laser) = laser_summary(app) {
+            kit::row(ui, "Laser", |ui| kit::value_text(ui, &laser, true));
+        }
         kit::row(ui, "Depth", |ui| kit::value_text(ui, &format!("{:.0}–{:.0} mm", app.settings.min_mm, app.settings.max_mm), true));
         let note = if app.connection.is_some() { "Set these in the Camera View at the bottom left." } else { "Set these in the Camera View once a scanner is connected." };
         kit::note(ui, note);
@@ -2294,43 +2298,43 @@ fn selection_section(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     }
 }
 
-/// The camera settings in one line, for the camera view when its settings are folded:
-/// "2.00 ms · gain 4 · 150–400 mm" (or automatic / preset exposure; the laser power in laser modes).
-pub fn camera_summary(app: &ScanCraftApp) -> String {
-    let control = app.camera_control();
-    let preset_only = matches!(control, CameraControl::Preset { .. });
-    let manual = app.connection.as_ref().is_none_or(|c| c.capabilities.manual_exposure) && !preset_only;
-    let mut parts = vec![if manual {
-        format!("{:.2} ms · gain {}", app.scan_config.depth_exposure_us as f32 / 1000.0, app.scan_config.depth_gain.clamp(1, 10))
-    } else if preset_only {
-        "Preset exposure".to_string()
-    } else {
-        "Automatic exposure".to_string()
-    }];
-    if matches!(app.scan_config.light, LightSource::CrossLines | LightSource::SingleLine) {
-        parts.push(format!("laser {}", app.scan_config.laser_power));
+/// The laser settings in a few words for the summaries (Scan card, Scan Setup) while lasers
+/// capture: "0.95 ms" (laser exposure), "automatic", "power 6", or "preset" where the scanner
+/// offers no laser setting; `None` in the other modes.
+pub fn laser_summary(app: &ScanCraftApp) -> Option<String> {
+    if !scanner_buttons::is_laser_light(app.settings_light()) {
+        return None;
     }
-    parts.push(format!("{:.0}–{:.0} mm", app.settings.min_mm, app.settings.max_mm));
-    parts.join(" · ")
+    let parts: Vec<String> = app
+        .laser_settings()
+        .into_iter()
+        .map(|(setting, control)| match (setting, control) {
+            (_, CameraControl::Preset { .. }) => "preset".to_string(),
+            (LaserSetting::Power, _) => format!("power {}", app.scan_config.laser_power),
+            (LaserSetting::Exposure { .. }, _) => app.step_value_text(StepTarget::LaserExposure),
+        })
+        .collect();
+    Some(if parts.is_empty() { "preset".to_string() } else { parts.join(", ") })
 }
 
-/// Exposure, gain (laser power for the laser lines) and depth range, as the camera view shows
-/// them above the image. Scanners that expose automatically get a read-only line instead of
-/// sliders that would do nothing.
+/// The camera view's settings, always shown above the image: exposure and gain (or why they do
+/// nothing in this mode), the laser settings while lasers capture, and the depth range. The row
+/// that the scanner's + and − change now is marked ([`kit::marked`]); M moves the mark.
 pub fn camera_controls(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
-    let t = Tokens::get();
     let live = app.capture != Capture::Idle;
     let control = app.camera_control();
-    let preset_only = matches!(control, CameraControl::Preset { .. });
-    let manual = app.connection.as_ref().is_none_or(|c| c.capabilities.manual_exposure) && !preset_only;
+    let laser_light = scanner_buttons::is_laser_light(app.settings_light());
+    let target = app.step_target();
     kit::scope(ui, |ui| {
-        if manual {
+        if app.camera_adjustable() {
             let mut exposure_ms = app.scan_config.depth_exposure_us as f32 / 1000.0;
-            if kit::slider_row(ui, "Exposure", &mut exposure_ms, 0.05..=20.0, 2, "ms").changed() {
+            let (changed, _) = kit::marked(ui, target == Some(StepTarget::Exposure), |ui| kit::slider_row(ui, "Exposure", &mut exposure_ms, 0.05..=20.0, 2, "ms").changed());
+            if changed {
                 app.change_camera(DeviceParam::DepthExposure((exposure_ms * 1000.0).round() as u32));
             }
             let mut gain = app.scan_config.depth_gain.clamp(1, 10);
-            if kit::slider_row(ui, "Gain", &mut gain, 1..=10, 0, "").changed() {
+            let (changed, _) = kit::marked(ui, target == Some(StepTarget::Gain), |ui| kit::slider_row(ui, "Gain", &mut gain, 1..=10, 0, "").changed());
+            if changed {
                 app.change_camera(DeviceParam::DepthGain(gain));
             }
             if live && control == CameraControl::NextStart {
@@ -2341,22 +2345,19 @@ pub fn camera_controls(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                 );
             }
         } else if let CameraControl::Preset { why } = &control {
+            // In the laser modes the laser rows below say what counts; the camera's preset
+            // exposure is only a line there.
             kit::row(ui, "Exposure", |ui| kit::value_field(ui, "Preset", true)).on_hover_text(why.as_str());
-            kit::note(ui, why);
+            if !laser_light {
+                kit::note(ui, why);
+            }
         } else {
             kit::row(ui, "Exposure", |ui| kit::value_field(ui, "Automatic", true))
                 .on_hover_text("This scanner sets exposure and gain itself in this mode; values sent to it have no effect.");
             kit::note(ui, "Exposed automatically by the scanner in this mode.");
         }
-        // Laser power applies to the blue laser lines only.
-        if matches!(app.scan_config.light, LightSource::CrossLines | LightSource::SingleLine) {
-            let mut power = app.scan_config.laser_power;
-            if kit::slider_row(ui, "Laser", &mut power, 1..=10, 0, "").changed() {
-                app.scan_config.laser_power = power;
-                if live {
-                    app.set_parameter(DeviceParam::LaserPower(power));
-                }
-            }
+        if laser_light {
+            laser_rows(app, ui, target);
         }
         ui.add_enabled_ui(!live, |ui| {
             let s = &mut app.settings;
@@ -2366,16 +2367,77 @@ pub fn camera_controls(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                 s.max_mm = s.min_mm + 20.0;
             }
         });
-        if manual && !app.camera_from_preset && scan_modes::preset(app.scan_config.light, app.scan_config.object).is_some() {
+        let camera_changed = app.camera_adjustable() && !app.camera_from_preset && scan_modes::preset(app.scan_config.light, app.scan_config.object).is_some();
+        let laser_changed = laser_light && app.scan_config.laser_exposure_us.is_some();
+        if camera_changed || laser_changed {
             ui.horizontal(|ui| {
                 kit::note(ui, "Changed from the preset.");
-                if ui.small_button("Reset").on_hover_text("Back to the preset's exposure, gain and depth range").clicked() {
+                let tip = if laser_changed && !camera_changed { "Back to the preset's laser exposure" } else { "Back to the preset's exposure, gain, laser exposure and depth range" };
+                if ui.small_button("Reset").on_hover_text(tip).clicked() {
                     app.apply_preset();
                 }
             });
         }
-        let _ = t;
     });
+}
+
+/// The laser rows of the camera view: one per laser setting the scanner offers in this mode
+/// (laser power 1-10, laser exposure in ms), read-only with the reason where it keeps the preset,
+/// and a read-only "Preset" row where the scanner offers none.
+fn laser_rows(app: &mut ScanCraftApp, ui: &mut egui::Ui, target: Option<StepTarget>) {
+    let live = app.capture != Capture::Idle;
+    let settings = app.laser_settings();
+    if settings.is_empty() {
+        kit::row(ui, "Laser", |ui| kit::value_field(ui, "Preset", true)).on_hover_text("This scanner offers no laser setting in this mode: the lasers run at the mode's preset.");
+        return;
+    }
+    let mut next_start = false;
+    for (setting, control) in settings {
+        // "Laser" is the laser exposure (in ms; the tooltip names it); a power gets its own
+        // name so both can share the card.
+        let label = match setting {
+            LaserSetting::Power => "Laser power",
+            LaserSetting::Exposure { .. } => "Laser",
+        };
+        if let CameraControl::Preset { why } = &control {
+            kit::row(ui, label, |ui| kit::value_field(ui, "Preset", true)).on_hover_text(why.as_str());
+            continue;
+        }
+        next_start |= live && control == CameraControl::NextStart;
+        match setting {
+            LaserSetting::Power => {
+                let mut power = app.scan_config.laser_power.clamp(1, 10);
+                let (changed, _) = kit::marked(ui, target == Some(StepTarget::LaserPower), |ui| kit::slider_row(ui, label, &mut power, 1..=10, 0, "").changed());
+                if changed {
+                    app.change_laser(DeviceParam::LaserPower(power));
+                }
+            }
+            LaserSetting::Exposure { min_us, max_us } => {
+                let automatic = app.laser_exposure_automatic();
+                let mut ms = app.laser_exposure_shown() as f32 / 1000.0;
+                let hover = if automatic {
+                    "Laser exposure: how long the laser lines are lit in each frame. The scanner adjusts it during the capture until you change it."
+                } else {
+                    "Laser exposure: how long the laser lines are lit in each frame."
+                };
+                let (changed, _) = kit::marked(ui, target == Some(StepTarget::LaserExposure), |ui| {
+                    kit::slider_row(ui, label, &mut ms, min_us as f32 / 1000.0..=max_us as f32 / 1000.0, 2, "ms").on_hover_text(hover).changed()
+                });
+                if changed {
+                    app.change_laser(DeviceParam::LaserExposure((ms * 1000.0).round() as u32));
+                } else if automatic {
+                    kit::note_with_tip(ui, "Adjusted by the scanner until you change it.", hover);
+                }
+            }
+        }
+    }
+    if next_start {
+        kit::note_with_tip(
+            ui,
+            "The laser setting applies when the next scan starts.",
+            "Over USB the scanner takes no settings while it streams: a change during a scan can stop the scanner.",
+        );
+    }
 }
 
 #[cfg(test)]

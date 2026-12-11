@@ -54,6 +54,12 @@ pub struct RevopointDevice {
     held_camera: HeldCamera,
     /// Light source of the running (or last) stream: preview is Full-field HD.
     stream_light: LightSource,
+    /// The laser exposure of the running laser-line stream (`None` for other streams): a
+    /// `DeviceParam::LaserExposure` during a Wi-Fi stream goes to it and out as `0xb08`.
+    laser_exposure: Option<streams::laser::LaserExposure>,
+    /// A laser exposure set while no laser stream ran, or during a USB stream (not sent then):
+    /// used by the next laser start that brings none of its own.
+    held_laser_exposure: Option<u32>,
     /// Frames lost inside the driver before the app's scan worker (queue full, newest-frame
     /// slot replaced), reset at each stream start and written to the capture record.
     frame_drops: Arc<scancraft_driver::FrameDropCounters>,
@@ -132,17 +138,37 @@ impl HeldCamera {
 fn camera_control(control_safe_during_stream: bool) -> Vec<(LightSource, scancraft_driver::CameraControl)> {
     use scancraft_driver::CameraControl;
     let preset = |why: &str| CameraControl::Preset { why: why.to_string() };
+    let laser = "In the laser modes the laser exposure counts; the camera's exposure and gain stay at the preset.";
     if control_safe_during_stream {
-        let laser = "The laser modes set the laser exposure themselves (automatic exposure); this exposure is not used.";
         return vec![(LightSource::CrossLines, preset(laser)), (LightSource::SingleLine, preset(laser))];
     }
     vec![
         (LightSource::FullFieldHd, CameraControl::NextStart),
         (LightSource::HybridHd, preset("Over USB, Hybrid HD keeps its preset exposure and gain.")),
         (LightSource::VcselRapid, preset("Over USB, VCSEL keeps its preset exposure and gain.")),
-        (LightSource::CrossLines, preset("Over USB, the laser exposure stays at the preset (no automatic exposure).")),
-        (LightSource::SingleLine, preset("Over USB, the laser exposure stays at the preset (no automatic exposure).")),
+        (LightSource::CrossLines, preset(laser)),
+        (LightSource::SingleLine, preset(laser)),
     ]
+}
+
+/// The laser settings of the laser-line modes (`ScannerCapabilities::laser_settings`): the laser
+/// exposure `0xb08` only. Wi-Fi takes it during a stream (Revo's laser auto-exposure and ours
+/// send it there, laser.md §3 [C]; the lines + dots stream of Cross Lines + Color uses the same
+/// message in the same projector family [I]); over USB nothing goes out during a stream (a
+/// runtime `0xb08` stopped the stream on 2026-12-04), so it applies at the next start, whose
+/// setup sends it anyway. Not offered: a laser power. `0x48d` (laser luminance, [I] by value
+/// match only) is at its highest (255) in Cross Lines already and its effect on the lines was
+/// never measured; the IR fill LED `0xb07` lights the markers, not the lines.
+fn laser_settings(control_safe_during_stream: bool) -> Vec<(LightSource, scancraft_driver::LaserSetting, scancraft_driver::CameraControl)> {
+    use scancraft_driver::{CameraControl, LaserSetting};
+    let (min_us, max_us) = streams::laser::LASER_EXPOSURE_RANGE_US;
+    let when = if control_safe_during_stream { CameraControl::Live } else { CameraControl::NextStart };
+    [LightSource::CrossLines, LightSource::SingleLine].into_iter().map(|light| (light, LaserSetting::Exposure { min_us, max_us }, when.clone())).collect()
+}
+
+/// Whether `light` is one of the laser-line modes.
+fn is_laser(light: LightSource) -> bool {
+    matches!(light, LightSource::CrossLines | LightSource::SingleLine)
 }
 
 /// The scanner lock for a USB connect, or the holder's name as the error.
@@ -347,6 +373,7 @@ impl RevopointDevice {
             manual_exposure: true,
             camera_control: camera_control(ctl.safe_during_stream()),
             color_off: color_off(ctl.safe_during_stream()),
+            laser_settings: laser_settings(ctl.safe_during_stream()),
         };
 
         Ok(Self {
@@ -370,6 +397,8 @@ impl RevopointDevice {
             last_stream: serde_json::Value::Null,
             held_camera: HeldCamera::default(),
             stream_light: LightSource::FullFieldHd,
+            laser_exposure: None,
+            held_laser_exposure: None,
             frame_drops: Arc::new(scancraft_driver::FrameDropCounters::default()),
             progress,
             key_tx: broadcast::channel(16).0,
@@ -721,6 +750,7 @@ impl ScannerDevice for RevopointDevice {
         let object = if crate::modes::full_field_preset(self.last_config.object).is_some() { self.last_config.object } else { ObjectType::General };
         let mode = Box::new(streams::FullField::new(object, self.calibration.clone())?);
         self.stream_light = LightSource::FullFieldHd;
+        self.laser_exposure = None;
         // The colour camera runs in the preview too whenever the connection has one, so the
         // colour view and the live AI mask get frames before a scan (they waited forever when
         // only scans opened the RGB stream).
@@ -778,7 +808,13 @@ impl ScannerDevice for RevopointDevice {
             )));
         }
         // Exposure / gain changed during the last USB stream apply now.
-        let config = &std::mem::take(&mut self.held_camera).apply(config);
+        let mut config = std::mem::take(&mut self.held_camera).apply(config);
+        // A laser exposure set while no laser stream ran (or during a USB stream) applies now,
+        // unless the start brings its own.
+        if is_laser(config.light) && config.laser_exposure_us.is_none() {
+            config.laser_exposure_us = self.held_laser_exposure.take();
+        }
+        let config = &config;
         let mode = streams::for_config(config, &self.calibration)?;
         self.last_config = config.clone();
 
@@ -815,6 +851,7 @@ impl ScannerDevice for RevopointDevice {
         let (tx, rx) = mpsc::channel(4);
         let mut imu_rx = self.imu_tx.subscribe();
         self.stream_light = config.light;
+        self.laser_exposure = mode.laser_exposure();
         let drops = Arc::clone(&self.frame_drops);
         self.start_stream(mode, config.light, main_rec, move |mut frame| {
             frame.imu = frame.imu.or_else(|| latest(&mut imu_rx));
@@ -880,12 +917,33 @@ impl ScannerDevice for RevopointDevice {
             match &param {
                 DeviceParam::DepthExposure(us) => self.held_camera.exposure_us = Some(*us),
                 DeviceParam::DepthGain(gain) => self.held_camera.gain = Some(*gain),
+                DeviceParam::LaserExposure(us) => self.held_laser_exposure = Some(streams::laser::clamp_laser_exposure(*us)),
                 other => return Err(DriverError::InvalidParameter(format!("{other:?} is not supported by the POP 4 driver"))),
             }
             log::info!("{param:?} not sent during a USB stream; it applies when the next scan starts");
             return Ok(());
         }
+        // A laser stream's exposure is `0xb08`; the camera's `0x488 1` / `0x911` would only switch
+        // its return-scan exposure to manual (the app shows these as preset there).
+        if self.stream_task.is_some() && is_laser(self.stream_light) && matches!(param, DeviceParam::DepthExposure(_) | DeviceParam::DepthGain(_)) {
+            log::info!("{param:?} ignored: {} uses the laser exposure", self.stream_light.label());
+            return Ok(());
+        }
         match param {
+            // The laser exposure: sent at once into a running laser stream (Wi-Fi here; the USB
+            // case returned above), which also stops the automatic laser exposure; else kept for
+            // the next laser start.
+            DeviceParam::LaserExposure(us) => match self.laser_exposure.as_ref().filter(|_| self.stream_task.is_some()) {
+                Some(exposure) => {
+                    let us = exposure.set_manual(us);
+                    self.ctl.preisp(&format!("0xb08 {us}")).await
+                }
+                None => {
+                    self.held_laser_exposure = Some(streams::laser::clamp_laser_exposure(us));
+                    log::info!("laser exposure {us} us kept for the next laser start");
+                    Ok(())
+                }
+            },
             // Revo's exposure slider: `0x488 1`, then the value (sdk.log 2026-11-01 19:19).
             DeviceParam::DepthExposure(us) => {
                 self.ctl.preisp("0x488 1").await?;
@@ -1293,6 +1351,59 @@ pR: !!opencv-matrix
         assert!(dev.lock.is_some(), "the new stream holds the scanner lock");
         let _ = dev.stop_scan().await;
         let _ = dev.disconnect().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn laser_exposure_goes_into_a_wifi_laser_stream_and_waits_over_usb() {
+        let (addr, _media) = fake_scanner(None).await;
+        let mut dev = RevopointDevice::new_wifi(&addr, "D00000000B0S00E1B".into()).await.expect("the fake scanner connects");
+        // Wi-Fi, Cross Lines streaming: sent at once (in range) and the automatic one stops.
+        let queries = streaming_on(&mut dev, true);
+        dev.stream_light = LightSource::CrossLines;
+        let exposure = crate::streams::laser::LaserExposure::for_lines(950, None);
+        dev.laser_exposure = Some(exposure.clone());
+        dev.set_parameter(DeviceParam::LaserExposure(1200)).await.unwrap();
+        dev.set_parameter(DeviceParam::LaserExposure(9000)).await.unwrap();
+        // The camera's exposure is not sent into a laser stream.
+        dev.set_parameter(DeviceParam::DepthExposure(8000)).await.unwrap();
+        let q = queries.lock().unwrap().clone();
+        assert!(sent(&q, "0xb08", "1200") && sent(&q, "0xb08", "4000"), "{q:?}");
+        assert!(!q.iter().any(|c| c.contains("0x911") || c.contains("0x488")), "{q:?}");
+        assert!(exposure.is_manual() && exposure.us() == 4000);
+        assert!(dev.held_laser_exposure.is_none());
+        dev.stream_task.take().unwrap().abort();
+
+        // USB, a laser stream: nothing goes out; kept for the next laser start.
+        let queries = streaming_on(&mut dev, false);
+        let exposure = crate::streams::laser::LaserExposure::for_lines(950, None);
+        dev.laser_exposure = Some(exposure.clone());
+        dev.set_parameter(DeviceParam::LaserExposure(1500)).await.expect("kept for the next start");
+        assert!(queries.lock().unwrap().is_empty(), "control queries during a USB stream: {:?}", queries.lock().unwrap());
+        assert_eq!(dev.held_laser_exposure, Some(1500));
+        assert!(!exposure.is_manual() && exposure.us() == 950, "the running stream is not touched");
+        dev.stream_task.take().unwrap().abort();
+        // Wi-Fi without a laser stream (preview): kept, nothing sent.
+        let queries = Arc::new(std::sync::Mutex::new(Vec::new()));
+        dev.ctl = Control::with_transport(LoggedControl { queries: queries.clone(), safe: true }, "test");
+        dev.laser_exposure = None;
+        dev.set_parameter(DeviceParam::LaserExposure(700)).await.unwrap();
+        assert!(queries.lock().unwrap().is_empty());
+        assert_eq!(dev.held_laser_exposure, Some(700));
+    }
+
+    #[test]
+    fn laser_modes_offer_the_laser_exposure_live_on_wifi_and_at_the_next_start_over_usb() {
+        use scancraft_driver::{CameraControl, LaserSetting};
+        let range = LaserSetting::Exposure { min_us: 200, max_us: 4000 };
+        let wifi = ScannerCapabilities { laser_settings: laser_settings(true), ..Default::default() };
+        let usb = ScannerCapabilities { laser_settings: laser_settings(false), ..Default::default() };
+        for light in [LightSource::CrossLines, LightSource::SingleLine] {
+            assert_eq!(wifi.laser_settings(light), vec![(range, CameraControl::Live)], "{light:?}");
+            assert_eq!(usb.laser_settings(light), vec![(range, CameraControl::NextStart)], "{light:?}");
+        }
+        for light in [LightSource::FullFieldHd, LightSource::VcselRapid, LightSource::HybridHd] {
+            assert!(wifi.laser_settings(light).is_empty() && usb.laser_settings(light).is_empty(), "{light:?}");
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

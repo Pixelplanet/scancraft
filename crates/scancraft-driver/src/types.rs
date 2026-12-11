@@ -111,12 +111,23 @@ pub struct ScannerCapabilities {
     /// anything that needs colour (the live AI mask) can work, instead of waiting for frames.
     #[serde(default)]
     pub color_off: Vec<(crate::modes::LightSource, crate::modes::TrackingMode, String)>,
+    /// The laser settings each laser light source offers on this link, with when a change
+    /// takes effect (a [`CameraControl::Preset`] entry is shown read-only with its reason). A
+    /// light source not listed has no laser setting. Read it with
+    /// [`ScannerCapabilities::laser_settings`].
+    #[serde(default)]
+    pub laser_settings: Vec<(crate::modes::LightSource, LaserSetting, CameraControl)>,
 }
 
 impl ScannerCapabilities {
     /// When a change of exposure / gain reaches the depth images in `light`.
     pub fn camera_control(&self, light: crate::modes::LightSource) -> CameraControl {
         self.camera_control.iter().find(|(l, _)| *l == light).map_or(CameraControl::Live, |(_, c)| c.clone())
+    }
+
+    /// The laser settings `light` offers on this link, in the order the app shows them.
+    pub fn laser_settings(&self, light: crate::modes::LightSource) -> Vec<(LaserSetting, CameraControl)> {
+        self.laser_settings.iter().filter(|(l, _, _)| *l == light).map(|(_, s, c)| (*s, c.clone())).collect()
     }
 
     /// Why `light` with `tracking` scans without colour frames on this link (`color_off`), if it does.
@@ -138,6 +149,16 @@ impl ScannerCapabilities {
         }
         None
     }
+}
+
+/// A laser setting a driver offers ([`ScannerCapabilities::laser_settings`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LaserSetting {
+    /// `DeviceParam::LaserPower` / `ScanConfig::laser_power`, 1..=10.
+    Power,
+    /// `DeviceParam::LaserExposure` / `ScanConfig::laser_exposure_us`: how long the lasers are lit
+    /// per frame, µs, within `min_us..=max_us`.
+    Exposure { min_us: u32, max_us: u32 },
 }
 
 /// When `DeviceParam::DepthExposure` / `DepthGain` take effect.
@@ -219,6 +240,11 @@ pub struct ScanConfig {
     /// The user changed exposure/gain from the object preset: drivers use `depth_exposure_us`
     /// and `depth_gain` at stream start instead of the preset values.
     pub camera_override: bool,
+    /// The user's laser exposure (µs) for the laser-line modes, where the driver offers
+    /// [`LaserSetting::Exposure`]. `None`: the mode's preset start value, adjusted automatically
+    /// where the mode does that; a value: this one, not adjusted.
+    #[serde(default)]
+    pub laser_exposure_us: Option<u32>,
 }
 
 impl Default for ScanConfig {
@@ -239,6 +265,7 @@ impl Default for ScanConfig {
             rgb_exposure_us: Some(15000),
             rgb_gain: Some(1),
             camera_override: false,
+            laser_exposure_us: None,
         }
     }
 }
@@ -249,6 +276,8 @@ pub enum DeviceParam {
     DepthExposure(u32),
     DepthGain(u8),
     LaserPower(u8),
+    /// Laser exposure, µs ([`LaserSetting::Exposure`]).
+    LaserExposure(u32),
     LaserMode(String),
     RgbExposure(u32),
     RgbGain(u8),

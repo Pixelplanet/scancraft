@@ -141,6 +141,8 @@ impl TemplateDevice {
             camera_control: Vec::new(),
             // Modes that scan without colour frames although the device has a colour camera.
             color_off: Vec::new(),
+            // Laser settings per laser light source (power, exposure) and when they apply.
+            laser_settings: Vec::new(),
             modes: ModeSupport {
                 // Real drivers map their vendor modes onto this vocabulary (see
                 // `scancraft_driver::modes`). `Availability::Available` means "this build can
@@ -390,7 +392,7 @@ impl ScannerDevice for TemplateDevice {
             DeviceParam::RgbExposure(_) | DeviceParam::RgbGain(_) => Err(DriverError::InvalidParameter(
                 "this device has no RGB camera".to_string(),
             )),
-            DeviceParam::LaserPower(_) | DeviceParam::LaserMode(_) => Err(DriverError::InvalidParameter(
+            DeviceParam::LaserPower(_) | DeviceParam::LaserExposure(_) | DeviceParam::LaserMode(_) => Err(DriverError::InvalidParameter(
                 "this device has no lasers".to_string(),
             )),
             DeviceParam::TurntableSpeed(_) | DeviceParam::TurntableRotationAngle(_) => {

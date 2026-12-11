@@ -358,6 +358,18 @@ pub fn preset(light: LightSource, object: ObjectType) -> Option<(u32, u8, (f32, 
     scancraft_driver_revopoint::modes::full_field_preset(object).map(|p| (p.exposure_us, p.gain, (p.z_range_mm.0 as f32, p.z_range_mm.1 as f32)))
 }
 
+/// The laser exposure (µs) a laser-line preset starts from, where it is known (the POP 4's line
+/// presets, mirrored from the driver): what the Camera View shows until the user changes it.
+pub fn laser_exposure_preset(light: LightSource, object: ObjectType) -> Option<u32> {
+    use scancraft_driver_revopoint::streams::laser::{laser_preset, LinePattern};
+    let pattern = match light {
+        LightSource::CrossLines => LinePattern::Cross,
+        LightSource::SingleLine => LinePattern::Single,
+        _ => return None,
+    };
+    laser_preset(pattern, object).map(|p| p.laser_exposure_us)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

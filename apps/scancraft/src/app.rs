@@ -711,6 +711,10 @@ pub struct ScanCraftApp {
     /// The scanner's press time of the last Play press (ms on its clock), for the double-press
     /// guard (`scanner_buttons.rs`).
     pub(crate) last_play_key_ms: Option<u32>,
+    /// What the scanner's + / − change, as M chose it, with the light source it was chosen in
+    /// (`scanner_buttons.rs`): `None`, another light source, or a setting the mode no longer
+    /// offers means the default (what captures the points). Cleared at every stream start.
+    pub(crate) step_choice: Option<(crate::scanner_buttons::StepTarget, scancraft_driver::LightSource)>,
     /// `SCANCRAFT_NO_AUTO_PREVIEW=1` (session plan P3): no live preview of its own after a
     /// capture stopped.
     pub no_auto_preview: bool,
@@ -1091,6 +1095,7 @@ impl ScanCraftApp {
             stream_said: None,
             key_toast_at: None,
             last_play_key_ms: None,
+            step_choice: None,
             no_auto_preview: crate::stream_status::no_auto_preview_from_env(),
             #[cfg(test)]
             ended_streams: Vec::new(),
@@ -1759,6 +1764,9 @@ impl ScanCraftApp {
         }
         if light_changed {
             self.fit_depth_window_to_mode();
+            // + / − change the new mode's own setting (what captures its points), not M's
+            // choice from before.
+            self.step_choice = None;
         }
     }
 
@@ -1811,6 +1819,7 @@ impl ScanCraftApp {
     pub fn apply_preset(&mut self) {
         self.camera_from_preset = false;
         self.scan_config.camera_override = false;
+        self.scan_config.laser_exposure_us = None;
         if let Some((exposure_us, gain, (near, far))) = scan_modes::preset(self.scan_config.light, self.scan_config.object) {
             self.scan_config.depth_exposure_us = exposure_us;
             self.scan_config.depth_gain = gain;
@@ -2425,7 +2434,7 @@ impl ScanCraftApp {
     /// the capture's own (Continue This Pass runs on the pass's light, which the card may not
     /// show) during a capture, else the chosen one.
     pub fn camera_control(&self) -> scancraft_driver::CameraControl {
-        let light = if self.capture == Capture::Idle { self.scan_config.light } else { self.capture_config().light };
+        let light = self.settings_light();
         self.connection.as_ref().map_or(scancraft_driver::CameraControl::Live, |c| c.capabilities.camera_control(light))
     }
 
@@ -2442,6 +2451,27 @@ impl ScanCraftApp {
         self.camera_from_preset = false;
         self.scan_config.camera_override = true;
         if self.capture != Capture::Idle && self.camera_control() == scancraft_driver::CameraControl::Live {
+            self.set_parameter(param);
+        }
+    }
+
+    /// The user changed a laser setting (power, exposure): kept in the scan settings (used when a
+    /// scan starts) and, during a capture, sent at once only where the link takes it while
+    /// streaming (`ScannerCapabilities::laser_settings`); over USB it waits for the next start
+    /// like the camera's exposure (a change during a USB stream can stop the scanner).
+    pub fn change_laser(&mut self, param: DeviceParam) {
+        let kind = match param {
+            DeviceParam::LaserPower(power) => {
+                self.scan_config.laser_power = power;
+                crate::scanner_buttons::StepTarget::LaserPower
+            }
+            DeviceParam::LaserExposure(us) => {
+                self.scan_config.laser_exposure_us = Some(us);
+                crate::scanner_buttons::StepTarget::LaserExposure
+            }
+            _ => return,
+        };
+        if self.capture != Capture::Idle && self.step_control(kind) == Some(scancraft_driver::CameraControl::Live) {
             self.set_parameter(param);
         }
     }
@@ -2508,6 +2538,7 @@ impl ScanCraftApp {
                     self.scan_config.object = choice.object;
                     self.scan_config.color_texture = has_rgb;
                     self.apply_preset();
+                    self.step_choice = None;
                     self.selection = Some(Node::Device);
                     self.say(tone, message);
                     if self.stage == Stage::Connect {
@@ -2528,6 +2559,7 @@ impl ScanCraftApp {
                         continue;
                     }
                     self.previewing = true;
+                    self.step_choice = None;
                     let (tx, urx) = mpsc::channel(4);
                     self.updates = Some(urx);
                     self.fps.clear();
@@ -2548,6 +2580,7 @@ impl ScanCraftApp {
                     }
                     self.end_stream(|op| matches!(op, StreamOp::Capture | StreamOp::Continue(_)), "capture running (first frame in)");
                     self.capture = Capture::Running;
+                    self.step_choice = None;
                     self.budget_reached = false;
                     let mut config = self.worker_config(scan_config.accuracy.point_pitch_mm());
                     // A scan the live AI mask cannot work in (no colour frames, no depth image to
@@ -5705,7 +5738,7 @@ pub struct MapResult {
 }
 
 /// The settings a continued pass is captured with: its own fixed fields (scan mode, tracking,
-/// object, colour, motion, pitch), the current adjustable ones (exposure, gain, laser power).
+/// object, colour, motion, pitch), the current adjustable ones (exposure, gain, laser settings).
 pub fn continued_config(pass: &ScanConfig, current: &ScanConfig) -> ScanConfig {
     ScanConfig {
         light: pass.light,
@@ -6461,56 +6494,61 @@ mod tests {
     }
 
     #[test]
-    fn camera_view_width_is_clamped_to_its_range_and_settings_fold_in_a_small_window() {
+    fn camera_view_width_is_clamped_to_its_range_and_settings_stay_shown_in_a_small_window() {
         let (mut app, ctx) = camera_view_app();
         app.inset_width = 545.0; // a width the old, larger view allowed
         let l = camera_view_frame(&mut app, &ctx, Vec::new(), 1900.0, 1400.0).0;
         assert_eq!(app.inset_width, crate::ui_viewport::INSET_MAX_W);
         assert!((l.image.width() - crate::ui_viewport::INSET_MAX_W).abs() < 0.5);
+        let (big, out) = camera_view_frame(&mut app, &ctx, Vec::new(), 1900.0, 1400.0);
+        assert!(slider_tracks(&out).len() >= 4, "exposure, gain, near and far at the largest size");
+        assert!(big.settings.bottom() <= big.image.top() + 0.5);
         app.inset_width = 100.0;
         camera_view_frame(&mut app, &ctx, Vec::new(), 1600.0, 860.0);
         assert_eq!(app.inset_width, crate::ui_viewport::INSET_MIN_W);
-        // A short window: the settings start folded to their header and summary.
+        // A short window: the image at its smallest, the settings still all there (no fold).
         let content_h = 520.0;
+        for _ in 0..2 {
+            camera_view_frame(&mut app, &ctx, Vec::new(), 1600.0, content_h);
+        }
         let (l, out) = camera_view_frame(&mut app, &ctx, Vec::new(), 1600.0, content_h);
-        assert!(slider_tracks(&out).is_empty(), "no sliders when folded");
-        assert!(l.settings.height() <= crate::ui_viewport::INSET_SUMMARY_H + 0.5, "header and summary line: {:?}", l.settings);
-        assert!(l.card.height() <= content_h * 0.62 + 1.0, "{:?}", l.card);
-        // They can still be opened there (no other place sets exposure, gain, laser or range):
-        // click the header; the card then grows past its share, still inside the view.
-        let at = egui::pos2(l.settings.left() + 40.0, l.settings.top() + 12.0);
-        camera_view_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at), egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() }], 1600.0, content_h);
-        camera_view_frame(&mut app, &ctx, vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }], 1600.0, content_h);
-        let (open, out) = camera_view_frame(&mut app, &ctx, Vec::new(), 1600.0, content_h);
+        assert_eq!(app.inset_width, crate::ui_viewport::INSET_MIN_W);
         let tracks = slider_tracks(&out);
-        assert!(tracks.len() >= 4, "opened in a short window: exposure, gain, near and far: {tracks:?}");
-        assert!(tracks.iter().all(|r| r.bottom() <= open.image.top()), "above the image");
-        assert!(open.card.top() >= 0.0 && open.card.height() <= content_h, "inside the view: {:?}", open.card);
-        // A tall window keeps its own (open) state.
-        let (_, out) = camera_view_frame(&mut app, &ctx, Vec::new(), 1600.0, 1000.0);
-        assert!(slider_tracks(&out).len() >= 4);
+        assert!(tracks.len() >= 4, "exposure, gain, near and far in a short window: {tracks:?}");
+        assert!(tracks.iter().all(|r| r.bottom() <= l.image.top() && r.left() >= l.card.left() && r.right() <= l.card.right()), "above the image, inside the card");
+        assert!(l.card.top() >= 0.0 && l.card.height() <= content_h, "inside the view: {:?}", l.card);
+        // Compact: the four rows take no more than the old open section did (about 160 pt).
+        assert!(l.settings.height() <= 160.0, "{:?}", l.settings);
     }
 
+    /// The settings are always visible (2026-12-11: no fold, no summary line), and the row the
+    /// scanner's + / − change is marked: Exposure by default, Gain after one M.
     #[test]
-    fn closed_camera_settings_show_a_summary_and_no_sliders() {
+    fn camera_settings_are_always_shown_and_mark_the_plus_minus_row() {
         let (mut app, ctx) = camera_view_app();
-        app.scan_config.depth_exposure_us = 2000;
-        app.scan_config.depth_gain = 4;
-        app.settings.min_mm = 150.0;
-        app.settings.max_mm = 400.0;
-        camera_view_frame(&mut app, &ctx, Vec::new(), 1600.0, 860.0);
-        let (l, _) = camera_view_frame(&mut app, &ctx, Vec::new(), 1600.0, 860.0);
-        // Click the section's header ("Settings") to fold it.
-        let at = egui::pos2(l.settings.left() + 40.0, l.settings.top() + 12.0);
-        camera_view_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at), egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() }], 1600.0, 860.0);
-        camera_view_frame(&mut app, &ctx, vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }], 1600.0, 860.0);
-        let (closed, out) = camera_view_frame(&mut app, &ctx, Vec::new(), 1600.0, 860.0);
-        assert!(slider_tracks(&out).is_empty(), "folded: no sliders");
-        assert!(closed.settings.height() < l.settings.height() - 60.0, "{:?} vs {:?}", closed.settings, l.settings);
-        assert!(closed.card.height() < l.card.height() - 60.0 && (closed.image.bottom() - l.image.bottom()).abs() < 0.5, "the card gets shorter, the image stays at the bottom");
-        let summary = crate::ui_panels::camera_summary(&app);
-        assert_eq!(summary, "2.00 ms · gain 4 · 150–400 mm");
-        // The summary line is drawn.
+        let t = scancraft_ui::Tokens::get();
+        let frame = |app: &mut ScanCraftApp| {
+            camera_view_frame(app, &ctx, Vec::new(), 1600.0, 860.0);
+            camera_view_frame(app, &ctx, Vec::new(), 1600.0, 860.0)
+        };
+        let (l, out) = frame(&mut app);
+        let tracks = slider_tracks(&out);
+        assert!(tracks.len() >= 4, "{tracks:?}");
+        let texts = shape_texts(&out);
+        assert!(!texts.iter().any(|x| x == "Settings"), "no folding header: {texts:?}");
+        let bars = mark_bars(&out, &t);
+        assert_eq!(bars.len(), 1, "one marked row: {bars:?}");
+        assert!(bars[0].top() <= tracks[0].top() && bars[0].bottom() >= tracks[0].bottom(), "Exposure (the first slider) is marked: {:?} vs {:?}", bars[0], tracks[0]);
+        assert!(bars[0].left() >= l.card.left(), "the bar stays inside the card: {:?} vs {:?}", bars[0], l.card);
+        app.on_scanner_key(button(M_KEY, true, 1_000));
+        let (_, out) = frame(&mut app);
+        let tracks = slider_tracks(&out);
+        let bars = mark_bars(&out, &t);
+        assert_eq!(bars.len(), 1);
+        assert!(bars[0].top() <= tracks[1].top() && bars[0].bottom() >= tracks[1].bottom(), "M moved the mark to Gain: {:?} vs {:?}", bars[0], tracks[1]);
+    }
+
+    fn shape_texts(out: &egui::FullOutput) -> Vec<String> {
         fn texts(shape: &egui::Shape, out: &mut Vec<String>) {
             match shape {
                 egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
@@ -6522,7 +6560,23 @@ mod tests {
         for c in &out.shapes {
             texts(&c.shape, &mut all);
         }
-        assert!(all.iter().any(|t| t == &summary), "{all:?}");
+        all
+    }
+
+    /// The accent bars `kit::marked` draws at a marked row.
+    fn mark_bars(out: &egui::FullOutput, t: &scancraft_ui::Tokens) -> Vec<egui::Rect> {
+        fn walk(shape: &egui::Shape, t: &scancraft_ui::Tokens, out: &mut Vec<egui::Rect>) {
+            match shape {
+                egui::Shape::Rect(r) if r.fill == t.form_primary && (r.rect.width() - scancraft_ui::kit::MARK_BAR_WIDTH).abs() < 0.01 && r.rect.height() > 20.0 => out.push(r.rect),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, t, out)),
+                _ => {}
+            }
+        }
+        let mut bars = Vec::new();
+        for c in &out.shapes {
+            walk(&c.shape, t, &mut bars);
+        }
+        bars
     }
 
     #[test]
@@ -11112,29 +11166,258 @@ mod tests {
         (app, keys)
     }
 
-    /// The scanner's buttons arrive from the driver's key channel and M (not decided yet) and an
-    /// unknown code only show a toast, at most one a second; code 0 and a release show nothing.
+    /// The scanner's buttons arrive from the driver's key channel; an unknown code only shows a
+    /// toast, at most one a second; code 0 and a release show nothing. M acts (see the M tests).
     #[test]
-    fn scanner_button_m_shows_a_toast_and_does_nothing_else() {
+    fn scanner_button_unknown_shows_a_toast_and_does_nothing_else() {
         let (mut app, keys) = previewing_with_buttons();
-        for (code, text) in [(M_KEY, "Scanner button: M (no action yet)"), (0x5A, "Scanner button: unknown (no action yet)")] {
-            app.key_toast_at = None;
-            keys.send(button(code, true, 1000)).unwrap();
-            pump_until(&mut app, text, &|a| toast_text(a) == text);
-        }
-        assert!(app.previewing && app.capture == Capture::Idle, "M starts nothing");
-        // At most one such toast a second.
+        let text = "Scanner button: unknown (no action yet)";
         app.key_toast_at = None;
-        app.on_scanner_key(button(M_KEY, true, 2000));
-        app.on_scanner_key(button(0x5A, true, 2100));
-        assert_eq!(toast_text(&app), "Scanner button: M (no action yet)");
+        keys.send(button(0x5A, true, 1000)).unwrap();
+        pump_until(&mut app, text, &|a| toast_text(a) == text);
+        // M arrives through the same channel and says what + / − change now.
+        keys.send(button(M_KEY, true, 1500)).unwrap();
+        pump_until(&mut app, "the M toast", &|a| toast_text(a).starts_with("Scanner button M · +/− now change: "));
+        assert!(app.previewing && app.capture == Capture::Idle, "M starts nothing");
+        // At most one unknown toast a second.
+        app.key_toast_at = None;
+        app.on_scanner_key(button(0x5A, true, 2000));
+        app.show_toast("before");
+        app.on_scanner_key(button(0x5B, true, 2100));
+        assert_eq!(toast_text(&app), "before");
         // Code 0 (no press) and a release show nothing.
         app.key_toast_at = None;
-        app.show_toast("before");
         app.on_scanner_key(button(0, true, 3000));
         app.on_scanner_key(button(M_KEY, false, 3100));
         assert_eq!(toast_text(&app), "before");
         app.stop_preview();
+    }
+
+    /// The POP 4's laser setting (laser exposure 0.2-4 ms; `control`: Live on Wi-Fi, NextStart
+    /// over USB) and its laser modes' camera exposure kept at the preset.
+    fn pop4_lasers(app: &mut ScanCraftApp, control: scancraft_driver::CameraControl) {
+        use scancraft_driver::{CameraControl, LaserSetting, LightSource};
+        let caps = &mut app.connection.as_mut().unwrap().capabilities;
+        let why = "In the laser modes the laser exposure counts; the camera's exposure and gain stay at the preset.";
+        caps.laser_settings.clear();
+        for light in [LightSource::CrossLines, LightSource::SingleLine] {
+            caps.camera_control.push((light, CameraControl::Preset { why: why.into() }));
+            caps.laser_settings.push((light, LaserSetting::Exposure { min_us: 200, max_us: 4000 }, control.clone()));
+        }
+    }
+
+    /// + / − change what captures the points unless M chose otherwise: the exposure in the
+    /// structured-light modes, the laser in the laser-line modes; where that cannot change, the
+    /// first setting that can; nothing (and a toast saying why) where none can.
+    #[test]
+    fn plus_minus_default_to_the_setting_of_what_captures_the_points() {
+        use crate::scanner_buttons::StepTarget;
+        use scancraft_driver::{CameraControl, LaserSetting, LightSource};
+        let (mut app, _) = capturing_with(CameraControl::Live);
+        app.capture = Capture::Idle;
+        assert_eq!(app.step_target(), Some(StepTarget::Exposure), "Full-field HD");
+        assert_eq!(app.step_targets(), vec![StepTarget::Exposure, StepTarget::Gain]);
+        // POP 4 laser modes: the laser exposure, the only setting there.
+        pop4_lasers(&mut app, CameraControl::NextStart);
+        for light in [LightSource::CrossLines, LightSource::SingleLine] {
+            app.scan_config.light = light;
+            assert_eq!(app.step_targets(), vec![StepTarget::LaserExposure], "{light:?}");
+            assert_eq!(app.step_target(), Some(StepTarget::LaserExposure), "{light:?}");
+        }
+        // A scanner with a laser power and a camera exposure that also works in laser modes
+        // (the simulator): still the laser by default.
+        let (mut app, _) = capturing_with(CameraControl::Live);
+        app.capture = Capture::Idle;
+        app.scan_config.light = LightSource::CrossLines;
+        assert_eq!(app.step_targets(), vec![StepTarget::Exposure, StepTarget::Gain, StepTarget::LaserPower]);
+        assert_eq!(app.step_target(), Some(StepTarget::LaserPower));
+        // A laser that keeps its preset: the first setting that can change.
+        app.connection.as_mut().unwrap().capabilities.laser_settings = vec![(LightSource::CrossLines, LaserSetting::Power, CameraControl::Preset { why: "fixed".into() })];
+        assert_eq!(app.step_target(), Some(StepTarget::Exposure));
+        // Neither: nothing, and + says why.
+        app.connection.as_mut().unwrap().capabilities.camera_control.push((LightSource::CrossLines, CameraControl::Preset { why: "Preset here.".into() }));
+        assert_eq!(app.step_target(), None);
+        app.on_scanner_key(button(PLUS, true, 1_000));
+        assert_eq!(toast_text(&app), "Scanner button + does nothing in this mode: Preset here.");
+        app.on_scanner_key(button(M_KEY, true, 1_100));
+        assert_eq!(toast_text(&app), "Scanner button M: + / − change nothing in this mode: Preset here.");
+    }
+
+    /// M steps through the settings the mode offers in the Camera View and wraps round; + / −
+    /// then change the chosen one, and the toast says what they change and its value.
+    #[test]
+    fn scanner_button_m_cycles_what_plus_minus_change_and_wraps() {
+        use crate::scanner_buttons::StepTarget;
+        use scancraft_driver::{CameraControl, LightSource};
+        let (mut app, sent) = capturing_with(CameraControl::Live);
+        app.scan_config.depth_gain = 2;
+        app.on_scanner_key(button(M_KEY, true, 1_000));
+        assert_eq!(toast_text(&app), "Scanner button M · +/− now change: Gain (2)");
+        assert_eq!(app.step_target(), Some(StepTarget::Gain));
+        app.on_scanner_key(button(PLUS, true, 1_100));
+        assert_eq!(app.scan_config.depth_gain, 3);
+        assert_eq!(toast_text(&app), "Scanner button +: Gain 3");
+        app.on_scanner_key(button(M_KEY, false, 1_150));
+        assert_eq!(app.step_target(), Some(StepTarget::Gain), "the release does nothing");
+        app.on_scanner_key(button(M_KEY, true, 1_200));
+        assert_eq!(toast_text(&app), format!("Scanner button M · +/− now change: Exposure ({:.2} ms)", app.scan_config.depth_exposure_us as f32 / 1000.0));
+        app.on_scanner_key(button(M_KEY, true, 1_300));
+        assert_eq!(app.step_target(), Some(StepTarget::Gain), "wrapped round");
+        settle(&app);
+        assert!(sent.lock().unwrap().iter().any(|p| matches!(p, scancraft_driver::DeviceParam::DepthGain(3))));
+        // Three settings (simulator in a laser mode): laser power first, then round.
+        app.scan_config.light = LightSource::CrossLines;
+        app.step_choice = None;
+        app.scan_config.laser_power = 6;
+        let mut seen = Vec::new();
+        for i in 0..3 {
+            app.on_scanner_key(button(M_KEY, true, 2_000 + i));
+            seen.push(app.step_target().unwrap());
+        }
+        assert_eq!(seen, vec![StepTarget::Exposure, StepTarget::Gain, StepTarget::LaserPower]);
+        assert_eq!(toast_text(&app), "Scanner button M · +/− now change: Laser power (6)");
+        // One setting only (POP 4 laser mode over USB): M says so and stays on it.
+        let (mut app, _) = capturing_with(CameraControl::Live);
+        pop4_lasers(&mut app, CameraControl::NextStart);
+        app.scan_config.light = LightSource::CrossLines;
+        app.on_scanner_key(button(M_KEY, true, 1_000));
+        assert_eq!(toast_text(&app), "Scanner button M · +/− now change: Laser exposure (0.95 ms) · the only setting in this mode");
+        assert_eq!(app.step_target(), Some(StepTarget::LaserExposure));
+    }
+
+    /// M's choice holds only in its scan mode and until the next stream start: a change of scan
+    /// mode, a new live preview and a capture start all go back to the default.
+    #[test]
+    fn plus_minus_target_goes_back_to_the_default_on_mode_change_and_stream_start() {
+        use crate::scanner_buttons::StepTarget;
+        use scancraft_driver::LightSource;
+        let (mut app, _keys) = previewing_with_buttons();
+        app.setup_seen = true;
+        app.on_scanner_key(button(M_KEY, true, 1_000));
+        assert_eq!(app.step_target(), Some(StepTarget::Gain));
+        // Another scan mode and back: the default again.
+        let mut c = app.mode_choice();
+        c.light = LightSource::VcselRapid;
+        app.set_mode_choice(c);
+        c.light = LightSource::FullFieldHd;
+        app.set_mode_choice(c);
+        assert_eq!(app.step_target(), Some(StepTarget::Exposure), "after a mode change");
+        // A new live preview.
+        app.on_scanner_key(button(M_KEY, true, 2_000));
+        assert_eq!(app.step_target(), Some(StepTarget::Gain));
+        app.stop_preview();
+        pump_until(&mut app, "the preview to stop", &|a| !a.previewing && !a.preview_starting);
+        app.start_preview();
+        pump_until(&mut app, "the preview", &|a| a.previewing);
+        assert_eq!(app.step_target(), Some(StepTarget::Exposure), "after a preview start");
+        // A capture start (Play).
+        app.on_scanner_key(button(M_KEY, true, 3_000));
+        assert_eq!(app.step_target(), Some(StepTarget::Gain));
+        app.on_scanner_key(button(PLAY, true, 10_000));
+        pump_until(&mut app, "the capture", &|a| a.capture == Capture::Running);
+        assert_eq!(app.step_target(), Some(StepTarget::Exposure), "after a capture start");
+        app.on_scanner_key(button(PLAY, true, 20_000));
+        pump_until(&mut app, "the stop", &|a| a.capture == Capture::Idle);
+    }
+
+    /// + / − on a laser setting follow its slider's rule: over USB the value is kept for the next
+    /// start and nothing is sent during the capture; on Wi-Fi it goes out at once; during the
+    /// preview it waits for the capture. Gain over USB likewise.
+    #[test]
+    fn plus_minus_never_send_a_setting_during_a_usb_capture() {
+        use scancraft_driver::{CameraControl, DeviceParam, LightSource};
+        let (mut app, sent) = capturing_with(CameraControl::NextStart);
+        pop4_lasers(&mut app, CameraControl::NextStart);
+        app.scan_config.light = LightSource::CrossLines;
+        assert_eq!(app.laser_exposure_shown(), 950, "the Cross Lines preset's start value");
+        app.on_scanner_key(button(PLUS, true, 1_000));
+        assert_eq!(app.scan_config.laser_exposure_us, Some(1200));
+        assert_eq!(toast_text(&app), "Scanner button +: Laser exposure 1.20 ms · applies when the next scan starts");
+        app.on_scanner_key(button(MINUS, true, 1_200));
+        app.on_scanner_key(button(MINUS, true, 1_400));
+        assert_eq!(app.scan_config.laser_exposure_us, Some(750));
+        // Full-field over USB: gain chosen with M, kept, not sent.
+        app.scan_config.light = LightSource::FullFieldHd;
+        app.scan_config.depth_gain = 2;
+        app.on_scanner_key(button(M_KEY, true, 1_500));
+        app.on_scanner_key(button(PLUS, true, 1_600));
+        assert_eq!(app.scan_config.depth_gain, 3);
+        assert_eq!(toast_text(&app), "Scanner button +: Gain 3 · applies when the next scan starts");
+        settle(&app);
+        assert!(sent.lock().unwrap().is_empty(), "sent during a USB capture: {:?}", sent.lock().unwrap());
+        // The ends of the laser range.
+        app.scan_config.light = LightSource::CrossLines;
+        app.scan_config.laser_exposure_us = Some(4000);
+        app.on_scanner_key(button(PLUS, true, 2_000));
+        assert_eq!(toast_text(&app), "Scanner button +: Laser exposure 4.00 ms, the highest");
+
+        // Wi-Fi: sent at once; during the preview only kept.
+        let (mut app, sent) = capturing_with(CameraControl::Live);
+        pop4_lasers(&mut app, CameraControl::Live);
+        app.scan_config.light = LightSource::CrossLines;
+        assert_eq!(app.step_value_text(crate::scanner_buttons::StepTarget::LaserExposure), "automatic", "the scanner adjusts it until the user does");
+        app.on_scanner_key(button(PLUS, true, 1_000));
+        assert_eq!(toast_text(&app), "Scanner button +: Laser exposure 1.20 ms");
+        settle(&app);
+        assert!(matches!(sent.lock().unwrap()[..], [DeviceParam::LaserExposure(1200)]), "{:?}", sent.lock().unwrap());
+        app.capture = Capture::Idle;
+        app.on_scanner_key(button(MINUS, true, 2_000));
+        assert_eq!(toast_text(&app), "Scanner button −: Laser exposure 0.95 ms · applies when the capture starts");
+        settle(&app);
+        assert_eq!(sent.lock().unwrap().len(), 1, "nothing sent during the preview");
+    }
+
+    /// The Camera View shows the laser rows only while lasers capture: the laser exposure (marked
+    /// as the + / − setting), or a read-only Preset row where the scanner offers none; the
+    /// summaries name the laser too.
+    #[test]
+    fn laser_rows_show_in_laser_modes_only() {
+        use scancraft_driver::{CameraControl, LightSource};
+        let (mut app, _) = capturing_with(CameraControl::NextStart);
+        app.capture = Capture::Idle;
+        pop4_lasers(&mut app, CameraControl::NextStart);
+        let shown = camera_control_texts(&mut app);
+        assert!(!shown.iter().any(|t| t.starts_with("Laser")), "Full-field HD: no laser rows: {shown:?}");
+        assert!(crate::ui_panels::laser_summary(&app).is_none());
+        app.scan_config.light = LightSource::CrossLines;
+        let shown = camera_control_texts(&mut app);
+        assert!(shown.iter().any(|t| t == "Laser"), "{shown:?}");
+        assert!(shown.iter().any(|t| t == "Preset"), "the camera's exposure is preset here: {shown:?}");
+        assert!(!shown.iter().any(|t| t == "Gain"), "{shown:?}");
+        assert_eq!(crate::ui_panels::laser_summary(&app).as_deref(), Some("0.95 ms"));
+        assert!(crate::ui_setup::camera_summary(&app).contains("· laser 0.95 ms ·"), "{}", crate::ui_setup::camera_summary(&app));
+        // The laser row carries the + / − mark.
+        let (out, tracks) = camera_controls_frame(&mut app);
+        let bars = mark_bars(&out, &scancraft_ui::Tokens::get());
+        assert_eq!(bars.len(), 1);
+        assert!(bars[0].top() <= tracks[0].top() && bars[0].bottom() >= tracks[0].bottom(), "the laser row (the first slider) is marked");
+        // A scanner without laser settings: a read-only row.
+        app.connection.as_mut().unwrap().capabilities.laser_settings.clear();
+        let shown = camera_control_texts(&mut app);
+        assert!(shown.iter().any(|t| t == "Laser") && shown.iter().filter(|t| *t == "Preset").count() == 2, "{shown:?}");
+        assert_eq!(crate::ui_panels::laser_summary(&app).as_deref(), Some("preset"));
+        // A laser power (the simulator) next to exposure and gain: its row is "Laser power" and
+        // all the card's sliders keep one track length.
+        let (mut app, _) = capturing_with(CameraControl::Live);
+        app.capture = Capture::Idle;
+        app.scan_config.light = LightSource::CrossLines;
+        let shown = camera_control_texts(&mut app);
+        assert!(shown.iter().any(|t| t == "Laser power"), "{shown:?}");
+        assert_eq!(crate::ui_panels::laser_summary(&app).as_deref(), Some("power 5"));
+        let (_, tracks) = camera_controls_frame(&mut app);
+        assert_eq!(tracks.len(), 5, "exposure, gain, laser power, near, far: {tracks:?}");
+        assert!(tracks.iter().all(|r| (r.width() - tracks[0].width()).abs() < 0.5), "{tracks:?}");
+    }
+
+    /// The camera controls drawn headless at the Camera View's width, and their slider tracks.
+    fn camera_controls_frame(app: &mut ScanCraftApp) -> (egui::FullOutput, Vec<egui::Rect>) {
+        let ctx = egui::Context::default();
+        scancraft_ui::fonts::install(&ctx);
+        let input = || egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(306.0, 800.0))), ..Default::default() };
+        let _ = crate::test_frame::run_ui(&ctx, input(), |ui| crate::ui_panels::camera_controls(app, ui));
+        let out = crate::test_frame::run_ui(&ctx, input(), |ui| crate::ui_panels::camera_controls(app, ui));
+        let tracks = slider_tracks(&out);
+        (out, tracks)
     }
 
     /// A release of Play does nothing (only the press acts).

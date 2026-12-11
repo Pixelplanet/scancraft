@@ -45,8 +45,8 @@ The settings of a capture are chosen in the **Scan Setup** dialog (ribbon Captur
 Scan Setup… / Change Setup… in the Scan card); the card only shows their summary.
 
 - **Fixed per pass** (rule 1): scan mode, tracking, object preset, colour, motion and detail
-  (point pitch). **Adjustable inside a pass** (rule 2): exposure, gain, depth window, laser power,
-  density.
+  (point pitch). **Adjustable inside a pass** (rule 2): exposure, gain, depth window, laser settings
+  (laser exposure / power), density.
 - **Continue This Pass** (strip, browser, pass card) always runs on the *pass's own* fixed fields
   (`continued_config`), combined with the card's adjustable ones. It never mixes modes into a
   pass. If the card shows other settings, the strip says so and offers **New Pass, Other Settings…**.

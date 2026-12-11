@@ -45,13 +45,16 @@ pub struct LinesWithDots {
     calibration: Arc<DeviceCalibration>,
     /// Red (dots) -> blue (lines) frame, see [`DeviceCalibration::red_to_blue`].
     red_to_blue: Option<scancraft_core::Transform>,
+    /// The laser exposure sent as `0xb08` (the preset's or the user's; no automatic one here).
+    exposure: super::laser::LaserExposure,
 }
 
 impl LinesWithDots {
     /// The stream layout of this mode (what [`super::layout_for`] reports for it).
     pub const LAYOUT: FrameLayout = FrameLayout::DotsAndLines;
 
-    pub fn new(object: ObjectType, calibration: Arc<DeviceCalibration>) -> Result<Self, DriverError> {
+    /// `user_exposure_us`: the user's laser exposure (`ScanConfig::laser_exposure_us`).
+    pub fn new(object: ObjectType, calibration: Arc<DeviceCalibration>, user_exposure_us: Option<u32>) -> Result<Self, DriverError> {
         let preset = laser_preset(LinePattern::Cross, object)
             .ok_or_else(|| DriverError::InvalidParameter(format!("{} is not available with Cross Lines", object.label())))?;
         let line_rig = calibration
@@ -64,7 +67,8 @@ impl LinesWithDots {
         if red_to_blue.is_none() {
             log::warn!("Cross Lines + Color: no red-to-blue camera transform (raw camera models missing); the lines take the dot pose as is");
         }
-        Ok(Self { preset, line_rig, calibration, red_to_blue })
+        let exposure = super::laser::LaserExposure::for_lines(preset.laser_exposure_us, user_exposure_us);
+        Ok(Self { preset, line_rig, calibration, red_to_blue, exposure })
     }
 }
 
@@ -106,9 +110,13 @@ impl ModeStream for LinesWithDots {
         ctl.preisp("0x911 300").await?;
         ctl.preisp("0xb1b 170").await?;
         ctl.preisp("0x48d 255 1").await?;
-        ctl.preisp(&format!("0xb08 {}", p.laser_exposure_us)).await?;
+        ctl.preisp(&format!("0xb08 {}", self.exposure.us())).await?;
         ctl.preisp("0xb1c 50000").await?;
         ctl.preisp("0xb04 1").await
+    }
+
+    fn laser_exposure(&self) -> Option<super::laser::LaserExposure> {
+        Some(self.exposure.clone())
     }
 
     fn to_sensor_frame(&mut self, decoded: DecodedFrame, frame_index: u64) -> Option<SensorFrame> {

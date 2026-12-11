@@ -289,5 +289,6 @@ App side (`apps/scancraft/src/stream_status.rs`, `app.rs`):
   running and are not shown.
 - **Scanner buttons:** each `ScannerKey` is logged (`scanner button: Play down (code 0x72, field
   .., key time .. ms, device .. ms)`). Since 2026-12-11 a press acts (`scanner_buttons.rs`): Play
-  starts / stops a capture, + / − step the exposure, M has no action yet;
+  starts / stops a capture, + / − step the chosen setting (exposure, gain or laser exposure; over
+  USB never sent during a stream, applied at the next start), M picks the setting;
   `docs/protocol/frame-header.md` §4.

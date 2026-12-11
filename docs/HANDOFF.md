@@ -12,8 +12,10 @@ The public repository starts from one squashed commit; the commit-by-commit hist
 
 **2026-12-11 (branch `agent/buttons`):** the scanner's buttons act while a stream runs: **Play**
 starts a capture from the live preview (as Start Capture, or says why not) and stops a running
-one, **+ / −** step the exposure (as the Camera View's slider; over USB it applies at the next
-start), **M** has no action yet. Details: `docs/protocol/frame-header.md` §4.
+one, **+ / −** step the setting that captures the points (laser exposure in the laser modes,
+exposure in the others; as the Camera View's slider, over USB at the next start), **M** picks the
+next setting + / − change (marked in the Camera View, whose settings are now always shown).
+Details: `docs/protocol/frame-header.md` §4.
 
 **2026-12-06:** the one-page summary of what is done and what is open is now
 [STATUS.md](STATUS.md); the dated updates below are the history behind it. Merged since the

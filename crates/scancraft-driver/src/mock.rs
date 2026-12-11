@@ -853,6 +853,11 @@ impl MockDevice {
                 manual_exposure: true,
                 camera_control: Vec::new(),
                 color_off: Vec::new(),
+                // The simulator takes a laser power in the laser modes (when a test offers them).
+                laser_settings: vec![
+                    (crate::modes::LightSource::CrossLines, crate::LaserSetting::Power, crate::CameraControl::Live),
+                    (crate::modes::LightSource::SingleLine, crate::LaserSetting::Power, crate::CameraControl::Live),
+                ],
                 modes: crate::modes::ModeSupport {
                     light_sources: vec![(crate::modes::LightSource::FullFieldHd, crate::modes::Availability::Available)],
                     // Marker and Global Marker tracking: the stickers on the turntable, seen by a
@@ -1528,6 +1533,7 @@ impl ScannerDevice for MockDevice {
                     Ok(())
                 }
             }
+            DeviceParam::LaserExposure(_) => unsupported("laser exposure"),
             DeviceParam::LaserMode(mode) => {
                 if caps.supported_laser_modes.iter().any(|m| m == mode) {
                     Ok(())

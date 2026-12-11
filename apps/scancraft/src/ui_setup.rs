@@ -642,7 +642,7 @@ fn extras(app: &mut ScanCraftApp, ui: &mut egui::Ui, locked: bool) {
     let t = Tokens::get();
     kit::section(ui, "setup_extras", "Camera, AI Mask, Density", false, |ui| {
         kit::row(ui, "Camera", |ui| kit::value_text(ui, &camera_summary(app), true));
-        dim(ui, "Exposure, gain and the depth window are set in the camera view while you aim.");
+        dim(ui, "Exposure, gain, the laser and the depth window are set in the Camera View while you aim.");
         let ai = if app.live_ai.is_enabled() { "On" } else { "Off" };
         kit::row(ui, "AI Mask", |ui| kit::value_text(ui, ai, true));
         if let Some(why) = app.live_mask_line() {
@@ -659,14 +659,16 @@ fn extras(app: &mut ScanCraftApp, ui: &mut egui::Ui, locked: bool) {
     });
 }
 
-/// "3.00 ms, gain 1 · Depth 200–350 mm", the camera values at a glance.
+/// "3.00 ms, gain 1 · depth 200–350 mm" (with "· laser 0.95 ms" while lasers capture), the
+/// camera values at a glance, in the Scan card's words.
 pub fn camera_summary(app: &ScanCraftApp) -> String {
     let exposure = match app.connection.as_ref().map(|c| c.capabilities.manual_exposure) {
         Some(false) => "automatic".to_string(),
         _ if matches!(app.camera_control(), scancraft_driver::CameraControl::Preset { .. }) => "preset".to_string(),
         _ => format!("{:.2} ms, gain {}", app.scan_config.depth_exposure_us as f32 / 1000.0, app.scan_config.depth_gain),
     };
-    format!("{exposure} · depth {:.0}–{:.0} mm", app.settings.min_mm, app.settings.max_mm)
+    let laser = crate::ui_panels::laser_summary(app).map(|l| format!(" · laser {l}")).unwrap_or_default();
+    format!("{exposure}{laser} · depth {:.0}–{:.0} mm", app.settings.min_mm, app.settings.max_mm)
 }
 
 /// The Scan Setup dialog. Choices apply as they are clicked; Close keeps them.

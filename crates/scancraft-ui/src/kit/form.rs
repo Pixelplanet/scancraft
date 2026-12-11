@@ -325,6 +325,30 @@ pub fn slider<T: egui::emath::Numeric>(ui: &mut Ui, value: &mut T, range: std::o
     })
 }
 
+/// Form rows that a hardware control acts on now (the scanner's + / − buttons): with `on` they
+/// get a soft highlight with a thin outline and an accent bar at the left edge (in the card's
+/// side margin); without, they are drawn as they are. No tooltip of its own: a hover-only area on
+/// top could take the hover from the row's controls. Returns the rows' rect.
+pub fn marked<R>(ui: &mut Ui, on: bool, add: impl FnOnce(&mut Ui) -> R) -> (R, Rect) {
+    let t = Tokens::get();
+    let background = ui.painter().add(egui::Shape::Noop);
+    let top = ui.cursor().top();
+    let inner = add(ui);
+    let rect = Rect::from_min_max(pos2(ui.max_rect().left(), top), pos2(ui.max_rect().right(), ui.min_rect().bottom()));
+    if on {
+        let band = rect.expand2(vec2(MARK_BAND_OUTSET, 1.0));
+        ui.painter().set(background, egui::Shape::rect_filled(band, t.control_radius, t.selected_bg));
+        // An outline on top as well: a slider covers its own track area with the card colour.
+        ui.painter().rect_stroke(band, t.control_radius, egui::Stroke::new(1.0, t.form_primary.gamma_multiply(0.5)), egui::StrokeKind::Inside);
+        ui.painter().rect_filled(Rect::from_min_max(band.min, pos2(band.left() + MARK_BAR_WIDTH, band.bottom())), 1.0, t.form_primary);
+    }
+    (inner, rect)
+}
+
+/// How far [`marked`]'s highlight reaches past the rows at each side, and its accent bar's width.
+pub const MARK_BAND_OUTSET: f32 = 4.0;
+pub const MARK_BAR_WIDTH: f32 = 2.0;
+
 /// A labelled slider row.
 pub fn slider_row<T: egui::emath::Numeric>(ui: &mut Ui, label: &str, value: &mut T, range: std::ops::RangeInclusive<T>, decimals: usize, suffix: &str) -> Response {
     row(ui, label, |ui| slider(ui, value, range, decimals, suffix))
@@ -672,6 +696,52 @@ mod tests {
             out = Some((row, add(ui)));
         });
         out.unwrap()
+    }
+
+    #[test]
+    fn marked_rows_get_a_band_and_a_bar_behind_them_only_when_on() {
+        let t = Tokens::get();
+        for on in [false, true] {
+            let ctx = egui::Context::default();
+            let mut rows = None;
+            let out = crate::test_frame::run_ui(&ctx, egui::RawInput::default(), |ui| {
+                scope(ui, |ui| {
+                    row(ui, "Before", |ui| value_text(ui, "x", true));
+                    rows = Some(marked(ui, on, |ui| row(ui, "Marked", |ui| value_text(ui, "y", true))).1);
+                    row(ui, "After", |ui| value_text(ui, "z", true));
+                });
+            });
+            let rows = rows.unwrap();
+            assert!((rows.height() - t.control_height).abs() < 0.5, "one row: {rows:?}");
+            let mut bands = Vec::new();
+            let mut bars = Vec::new();
+            fn walk(shape: &egui::Shape, t: &Tokens, bands: &mut Vec<Rect>, bars: &mut Vec<Rect>) {
+                match shape {
+                    egui::Shape::Rect(r) if r.fill == t.selected_bg => bands.push(r.rect),
+                    egui::Shape::Rect(r) if r.fill == t.form_primary && (r.rect.width() - MARK_BAR_WIDTH).abs() < 0.01 => bars.push(r.rect),
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, t, bands, bars)),
+                    _ => {}
+                }
+            }
+            for c in &out.shapes {
+                walk(&c.shape, &t, &mut bands, &mut bars);
+            }
+            if !on {
+                assert!(bands.is_empty() && bars.is_empty(), "{bands:?} {bars:?}");
+                continue;
+            }
+            assert_eq!(bands.len(), 1, "{bands:?}");
+            assert!(bands[0].contains_rect(rows) && bands[0].height() < rows.height() + 3.0, "only the marked row: {:?} vs {rows:?}", bands[0]);
+            assert_eq!(bars.len(), 1);
+            assert!(bars[0].right() <= rows.left(), "the bar sits left of the label: {:?}", bars[0]);
+            // The band is painted behind the row (its label comes later in the list).
+            let order: Vec<bool> = out.shapes.iter().filter_map(|c| match &c.shape {
+                egui::Shape::Rect(r) if r.fill == t.selected_bg => Some(true),
+                egui::Shape::Text(x) if x.galley.text() == "Marked" => Some(false),
+                _ => None,
+            }).collect();
+            assert_eq!(order, vec![true, false], "band first, then the label");
+        }
     }
 
     #[test]

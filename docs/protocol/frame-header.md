@@ -122,19 +122,42 @@ change of any of bytes 8..15 as a press.
     recovery, unsaved recordings, AI models, Delete Marker Map), an open file dialog or another
     running operation it starts nothing ("answer the question on the screen first"); a refusal
     of the start itself (an AI model job) is toasted as well.
-  - **+ / −**: one exposure step up / down (0.1-20 ms in 17 steps) through the Camera View's
-    exposure path (`change_camera`), judged by the light source that runs (a continued pass's
-    own): live where the link takes it (Wi-Fi during a capture: Full-field HD [C], VCSEL and
-    Hybrid HD [?] — they start with `0x488 0`, and `0x488 1` / `0x911` mid-stream is measured
-    only in Full-field HD), at the next start over USB (Full-field HD), nothing where the mode
-    keeps its preset (USB: VCSEL, Hybrid; the laser modes on both links, whose exposure is
-    `0xb08`, moved by the laser auto-exposure on Wi-Fi, not the slider's `0x911`) or the scanner
-    exposes itself; clamped at the ends; holding the button is one step. Gain and the Laser
-    slider are not stepped (the POP 4 driver has no laser power message).
+  - **+ / −** (user's decision of 2026-12-11): one step up / down of the setting they change now
+    (`StepTarget`): **Exposure** (0.1-20 ms in 17 steps), **Gain** (1-10), **Laser power** (1-10,
+    drivers that offer it) or **Laser exposure** (0.2-4 ms in 13 steps, the POP 4 laser modes),
+    each through its Camera View slider's path (`change_camera` / `change_laser`), judged by the
+    light source that runs (a continued pass's own): sent at once only during a capture and only
+    where the link takes it live; over USB the value is kept and applies at the next start
+    (`CameraControl::NextStart`, toast "· applies when the next scan starts"), never sent during
+    the stream; during the preview it is for the capture's start. Clamped at the ends; holding
+    the button is one step. Default, and after every stream start (preview, capture, Continue) or
+    change of scan mode: what captures the points: the laser in Cross Lines / Single Line (also
+    Cross Lines + Color), the exposure in Full-field HD / VCSEL / Hybrid HD; where that cannot
+    change, the first setting that can; where none can, a toast says why (USB VCSEL and Hybrid
+    keep their preset; a scanner that exposes itself).
+    - The camera exposure counts as preset in the laser modes on both links: their exposure is
+      the laser exposure `0xb08`, not the slider's `0x488 1` / `0x911` (the driver also ignores
+      `DepthExposure` / `DepthGain` during a laser stream).
+    - POP 4 laser settings, from laser.md §3, device-internals.md §4, modes.md and
+      `streams/laser.rs` / `lines_dots.rs`: only the laser exposure `0xb08` [C] is offered
+      (`DeviceParam::LaserExposure`, `ScanConfig::laser_exposure_us`, `LaserSetting::Exposure`
+      200-4000 µs, the auto-exposure's range). Wi-Fi: live (Revo and our laser auto-exposure send
+      it during a stream [C]; Cross Lines + Color's lines + dots stream [I], same message and
+      projector family); a value of the user's stops the automatic laser exposure. USB: at the
+      next start, whose setup sends it anyway (a runtime `0xb08` stopped a USB stream on
+      2026-12-04). Not offered: a laser power (`DeviceParam::LaserPower` is still an error on the
+      POP 4): `0x48d` (laser luminance) is known by value match only [I], already 255 in Cross
+      Lines, and its effect on the lines was never measured; `0xb07` is the IR fill LED for the
+      markers, not the lines; `0x910` is the frame time, which the laser modes set per link.
   - A press made while the capture is paused arrives with the first frames after Resume (the
     transports drop every packet during a pause); the driver takes those frames as a new
     starting value (`KeyWatch::restart_baseline`), so the press does nothing.
-  - **M**: not decided; toast "Scanner button: M (no action yet)" (`scanner_m` is the place).
+  - **M** (user's decision of 2026-12-11): + / − change the next setting the mode offers in the
+    Camera View, in its order (Exposure → Gain → laser settings → back), only settings + / −
+    can really change; toast "Scanner button M · +/− now change: Laser exposure (0.95 ms)" ("·
+    the only setting in this mode" when there is one, "(automatic)" while the POP 4's Wi-Fi laser
+    auto-exposure still owns it). The Camera View (settings always shown, no fold) marks the row
+    with a highlight and an accent bar (`kit::marked`). No zoom.
 - A press between two streams is not reported (the next stream starts with it latched). A
   repeated press of the same button is reported: level and time change with every press [C].
 - Buttons work only while a stream (preview or capture) runs; while a stream starts they are lost.

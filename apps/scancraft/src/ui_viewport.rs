@@ -20,10 +20,8 @@ pub(crate) const INSET_MAX_W: f32 = 400.0;
 const GAUGE_W: f32 = 26.0;
 /// Height of the camera view's header row.
 const INSET_HEADER_H: f32 = 26.0;
-/// Settings block height assumed before it was first drawn, and that of the folded section
-/// (its header and the one-line summary).
-const INSET_CONTROLS_H_GUESS: f32 = 200.0;
-pub(crate) const INSET_SUMMARY_H: f32 = 48.0;
+/// Settings block height assumed before it was first drawn.
+const INSET_CONTROLS_H_GUESS: f32 = 140.0;
 /// Inner margin left and right of the settings block.
 const INSET_SETTINGS_MARGIN: f32 = 6.0;
 /// Height of the marker legend under the camera image.
@@ -367,7 +365,7 @@ pub fn central(app: &mut ScanCraftApp, root: &mut egui::Ui) {
         let inset_shown = app.show_inset && app.connection.is_some();
         let content_top = cards.bottom;
         let content_bottom = view.bottom() - kit::SHELL_GAP;
-        let (max_w, collapse_settings) = inset_size_limits(app, view.width(), content_bottom - content_top);
+        let max_w = inset_size_limits(app, view.width(), content_bottom - content_top);
         app.inset_width = app.inset_width.clamp(INSET_MIN_W, max_w);
         let inset_top = app.inset_rect.filter(|_| inset_shown).map(|r| r.top());
         let browser_bottom = inset_top.map_or(content_bottom, |top| top - kit::SHELL_GAP).max(content_top + 120.0);
@@ -377,7 +375,7 @@ pub fn central(app: &mut ScanCraftApp, root: &mut egui::Ui) {
         let props_bounds = Rect::from_min_max(pos2(view.right() - kit::SHELL_GAP - ui_panels::PROPERTIES_WIDTH, props_top), pos2(view.right() - kit::SHELL_GAP, bar.top() - kit::SHELL_GAP - 30.0));
         ui_panels::properties(app, ctx, props_bounds);
         if inset_shown {
-            app.inset_rect = Some(camera_inset(app, ctx, pos2(view.left() + kit::SHELL_GAP, content_bottom), max_w, collapse_settings).card);
+            app.inset_rect = Some(camera_inset(app, ctx, pos2(view.left() + kit::SHELL_GAP, content_bottom), max_w).card);
         } else {
             app.inset_rect = None;
         }
@@ -1111,20 +1109,17 @@ fn display_menu(app: &mut ScanCraftApp, ctx: &egui::Context, bar: Rect) {
 }
 
 /// The largest image width the camera view may take in a view `view_w` wide with `content_h`
-/// under the ribbon, and whether its settings start folded this frame because not even the
-/// smallest image fits with them (the user can still open them; the card then grows past its
-/// share). The card stays within [`INSET_HEIGHT_SHARE`] of the
-/// height (the browser keeps the rest above it) and leaves the settings card its width.
-pub(crate) fn inset_size_limits(app: &ScanCraftApp, view_w: f32, content_h: f32) -> (f32, bool) {
+/// under the ribbon. The card stays within [`INSET_HEIGHT_SHARE`] of the height (the browser
+/// keeps the rest above it) and leaves the settings card its width; its settings are always
+/// shown, so where not even the smallest image fits with them the card grows past its share.
+pub(crate) fn inset_size_limits(app: &ScanCraftApp, view_w: f32, content_h: f32) -> f32 {
     let room_w = view_w - ui_panels::PROPERTIES_WIDTH - 4.0 * kit::SHELL_GAP - GAUGE_W - 4.0 - 4.0 * kit::CARD_INSET;
     // Header, the gaps round the image, the legend and the card's margins.
     let fixed_h = INSET_HEADER_H + 2.0 + 4.0 + MARKER_LEGEND_H + 2.0 * kit::CARD_INSET;
     let budget_h = content_h * INSET_HEIGHT_SHARE;
     let controls_h = if app.inset_controls_h > 0.0 { app.inset_controls_h } else { INSET_CONTROLS_H_GUESS };
     let fit_w = |extra: f32| ((budget_h - fixed_h - extra) / 0.8).min(room_w).min(INSET_MAX_W);
-    let collapse = fit_w(controls_h) < INSET_MIN_W;
-    let max_w = fit_w(if collapse { INSET_SUMMARY_H } else { controls_h }).max(INSET_MIN_W);
-    (max_w, collapse)
+    fit_w(controls_h).max(INSET_MIN_W)
 }
 
 /// Where the parts of the camera view were drawn (the card for the layout; the rest for tests).
@@ -1153,10 +1148,10 @@ pub(crate) struct LegendLayout {
 }
 
 /// The camera view, anchored at its bottom-left corner `pos`, one column: header with the
-/// IR / Depth / Colour switch, the settings (exposure, gain, laser, depth range; a folding
-/// section, a summary line when folded), the image with marker rings and the distance gauge,
-/// then the marker legend. The grip at the top right resizes it.
-fn camera_inset(app: &mut ScanCraftApp, ctx: &egui::Context, pos: egui::Pos2, max_w: f32, collapse_settings: bool) -> InsetLayout {
+/// IR / Depth / Colour switch, the settings (exposure, gain, laser, depth range; always shown,
+/// the row the scanner's + / − change marked), the image with marker rings and the distance
+/// gauge, then the marker legend. The grip at the top right resizes it.
+fn camera_inset(app: &mut ScanCraftApp, ctx: &egui::Context, pos: egui::Pos2, max_w: f32) -> InsetLayout {
     let t = Tokens::get();
     let w = app.inset_width;
     let h = w * 0.8;
@@ -1200,25 +1195,13 @@ fn camera_inset(app: &mut ScanCraftApp, ctx: &egui::Context, pos: egui::Pos2, ma
             // nothing to them at the side.
             let top = ui.cursor().top();
             let m = INSET_SETTINGS_MARGIN as i8;
-            egui::Frame::NONE.inner_margin(Margin { left: m, right: m, top: 0, bottom: 2 }).show(ui, |ui| {
-                kit::scope(ui, |ui| {
-                    let summary = |app: &ScanCraftApp, ui: &mut egui::Ui| kit::note(ui, &crate::ui_panels::camera_summary(app));
-                    // In a short window the settings start folded (their own open state, so
-                    // opening them here does not open them for a tall window and back); opened,
-                    // the card grows over the 3D view rather than hide them.
-                    let (id, open_default) = if collapse_settings { ("camera_view_settings_short", false) } else { ("camera_view_settings", true) };
-                    if kit::section(ui, id, "Settings", open_default, |ui| crate::ui_panels::camera_controls(app, ui)).is_none() {
-                        let line = summary(app, ui);
-                        if collapse_settings {
-                            line.on_hover_text("The window is short, so the settings start folded: open Settings to change them");
-                        }
-                    }
-                });
+            // No fold (user's decision of 2026-12-11): the settings are always visible, with the
+            // row the scanner's + / − change marked.
+            egui::Frame::NONE.inner_margin(Margin { left: m, right: m, top: 2, bottom: 2 }).show(ui, |ui| {
+                crate::ui_panels::camera_controls(app, ui);
             });
             settings = Rect::from_min_max(pos2(ui.min_rect().left(), top), pos2(ui.min_rect().right(), ui.cursor().top()));
-            if !collapse_settings {
-                app.inset_controls_h = settings.height();
-            }
+            app.inset_controls_h = settings.height();
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
@@ -1307,9 +1290,9 @@ fn camera_inset(app: &mut ScanCraftApp, ctx: &egui::Context, pos: egui::Pos2, ma
 /// `view_w` x `content_h` (under the ribbon): width clamped, settings folded when short.
 #[cfg(test)]
 pub(crate) fn camera_inset_for_test(app: &mut ScanCraftApp, ctx: &egui::Context, view_w: f32, content_h: f32) -> InsetLayout {
-    let (max_w, collapse) = inset_size_limits(app, view_w, content_h);
+    let max_w = inset_size_limits(app, view_w, content_h);
     app.inset_width = app.inset_width.clamp(INSET_MIN_W, max_w);
-    camera_inset(app, ctx, pos2(kit::SHELL_GAP, content_h), max_w, collapse)
+    camera_inset(app, ctx, pos2(kit::SHELL_GAP, content_h), max_w)
 }
 
 /// Marker colours: tracking (used for the pose), triangulated (3D, not used), detected only.

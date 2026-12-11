@@ -55,6 +55,12 @@ pub trait ModeStream: Send + Sync {
         "the projector"
     }
 
+    /// The laser exposure of a laser-line stream (shared with the device, which sends the user's
+    /// value during a stream where the link takes it); `None` for modes without lasers.
+    fn laser_exposure(&self) -> Option<laser::LaserExposure> {
+        None
+    }
+
     /// Turns a decoded frame into a `SensorFrame` (attaching intrinsics, stereo rig, ...).
     /// `None` drops the frame (e.g. warm-up frames without data). Runs on the decode thread.
     fn to_sensor_frame(&mut self, decoded: DecodedFrame, frame_index: u64) -> Option<SensorFrame>;
@@ -113,8 +119,8 @@ pub fn for_config(config: &ScanConfig, calibration: &Arc<DeviceCalibration>) -> 
     match kind(config.light, config.tracking) {
         Some(Kind::Marker) => Ok(Box::new(camera(MarkerStream::new(object, calibration.clone())?, config, MarkerStream::with_camera))),
         Some(Kind::FullField) => Ok(Box::new(camera(FullField::new(object, calibration.clone())?, config, FullField::with_camera))),
-        Some(Kind::LinesWithDots) => Ok(Box::new(LinesWithDots::new(object, calibration.clone())?)),
-        Some(Kind::Laser) => Ok(Box::new(LaserLines::new(config.light, object, calibration)?)),
+        Some(Kind::LinesWithDots) => Ok(Box::new(LinesWithDots::new(object, calibration.clone(), config.laser_exposure_us)?)),
+        Some(Kind::Laser) => Ok(Box::new(LaserLines::new(config.light, object, calibration, config.laser_exposure_us)?)),
         Some(Kind::Vcsel) => Ok(Box::new(Vcsel::new(object, calibration.clone())?)),
         Some(Kind::Hybrid) => Ok(Box::new(Hybrid::new(object, calibration.clone())?)),
         None => Err(DriverError::InvalidParameter(format!("{} is not implemented for the POP 4 yet", config.light.label()))),

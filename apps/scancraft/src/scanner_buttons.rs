@@ -6,18 +6,23 @@
 //!   starts nothing and the toast gives the reason. During a capture it is Stop Capture. While a
 //!   stream starts or stops it is ignored. A second Play within [`PLAY_DEBOUNCE_MS`] of the last
 //!   one (by the scanner's own press time) is ignored, so a double press does not start and stop.
-//! - **+ / −**: one exposure step up / down ([`EXPOSURE_STEPS_US`]) through the same path as the
-//!   Camera View's Exposure slider ([`ScanCraftApp::change_camera`]): live where the link takes
-//!   it, else at the next start; nothing where the mode keeps its preset or the scanner exposes
-//!   itself (the toast says so). Holding the button is one step.
-//! - **M**: no action yet ([`ScanCraftApp::scanner_m`] is where it goes).
+//! - **+ / −**: one step up / down of the setting they change now ([`StepTarget`]), through the
+//!   same path as that setting's slider in the Camera View ([`ScanCraftApp::change_camera`],
+//!   [`ScanCraftApp::change_laser`]): live where the link takes it during a capture, else at the
+//!   next start (never sent during a USB stream); nothing in a mode without a setting they can
+//!   change (the toast says why). Holding the button is one step.
+//! - **M**: + and − change the next of the settings the mode offers in the Camera View (Exposure
+//!   → Gain → laser → back), with a toast "+/− now change: Laser exposure (0.95 ms)"; the Camera
+//!   View marks that row. The default, and the setting after every stream start or change of
+//!   scan mode, is what captures the points: the laser in the laser-line modes, the exposure in
+//!   the others; where that cannot change, the first setting that can (decided 2026-12-11).
 //!
 //! Only the press (button down) acts; the release only goes to the log. Buttons arrive only while
 //! a stream (preview or capture) runs.
 
 use crate::app::{Capture, ScanCraftApp};
 use crate::model::Stage;
-use scancraft_driver::{CameraControl, DeviceParam, ScannerButton, ScannerKey};
+use scancraft_driver::{CameraControl, DeviceParam, LaserSetting, LightSource, ScannerButton, ScannerKey};
 use std::time::{Duration, Instant};
 
 /// A second Play within this time (scanner press times) is ignored.
@@ -28,17 +33,67 @@ pub const PLAY_DEBOUNCE_MS: u32 = 1000;
 /// direction.
 pub const EXPOSURE_STEPS_US: [u32; 17] = [100, 200, 300, 500, 750, 1000, 1500, 2000, 3000, 4000, 5000, 6000, 8000, 10000, 12000, 15000, 20000];
 
+/// The laser exposures + and − step through, µs (Revo's start value 950 among them), limited to
+/// the range the driver reports (`LaserSetting::Exposure`).
+pub const LASER_EXPOSURE_STEPS_US: [u32; 13] = [200, 300, 400, 500, 600, 750, 950, 1200, 1500, 1900, 2400, 3000, 4000];
+
 /// The exposure one step up (`up`) or down from `us`; `None` at the end of the steps.
 pub fn exposure_step(us: u32, up: bool) -> Option<u32> {
+    step_in(&EXPOSURE_STEPS_US, us, up)
+}
+
+/// The laser exposure one step up or down from `us` inside `min..=max`; `None` at the ends.
+pub fn laser_exposure_step(us: u32, up: bool, (min, max): (u32, u32)) -> Option<u32> {
+    let steps: Vec<u32> = LASER_EXPOSURE_STEPS_US.iter().copied().filter(|s| (min..=max).contains(s)).collect();
+    step_in(&steps, us, up)
+}
+
+/// A level (gain, laser power, 1..=10) one up or down; `None` at the ends.
+pub fn level_step(level: u8, up: bool) -> Option<u8> {
+    let next = if up { level.checked_add(1)? } else { level.checked_sub(1)? };
+    (1..=10).contains(&next).then_some(next)
+}
+
+fn step_in(steps: &[u32], v: u32, up: bool) -> Option<u32> {
     if up {
-        EXPOSURE_STEPS_US.iter().copied().find(|&s| s > us)
+        steps.iter().copied().find(|&s| s > v)
     } else {
-        EXPOSURE_STEPS_US.iter().rev().copied().find(|&s| s < us)
+        steps.iter().rev().copied().find(|&s| s < v)
+    }
+}
+
+/// The laser-line light sources: there the lasers capture the points.
+pub fn is_laser_light(light: LightSource) -> bool {
+    matches!(light, LightSource::CrossLines | LightSource::SingleLine)
+}
+
+/// What the scanner's + and − change (M steps through the ones the mode offers).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StepTarget {
+    Exposure,
+    Gain,
+    LaserPower,
+    LaserExposure,
+}
+
+impl StepTarget {
+    /// Its name in toasts (the Camera View row says the same, shorter where needed).
+    pub fn label(self) -> &'static str {
+        match self {
+            StepTarget::Exposure => "Exposure",
+            StepTarget::Gain => "Gain",
+            StepTarget::LaserPower => "Laser power",
+            StepTarget::LaserExposure => "Laser exposure",
+        }
+    }
+
+    pub fn is_laser(self) -> bool {
+        matches!(self, StepTarget::LaserPower | StepTarget::LaserExposure)
     }
 }
 
 /// An exposure as the Camera View shows it: "4.00 ms".
-fn exposure_text(us: u32) -> String {
+pub(crate) fn exposure_text(us: u32) -> String {
     format!("{:.2} ms", us as f32 / 1000.0)
 }
 
@@ -55,8 +110,8 @@ impl ScanCraftApp {
         }
         match key.button() {
             Some(ScannerButton::Play) => self.scanner_play(&key),
-            Some(ScannerButton::Plus) => self.scanner_exposure_step(true),
-            Some(ScannerButton::Minus) => self.scanner_exposure_step(false),
+            Some(ScannerButton::Plus) => self.scanner_step(true),
+            Some(ScannerButton::Minus) => self.scanner_step(false),
             Some(ScannerButton::M) => self.scanner_m(),
             None => self.scanner_key_without_action(&name),
         }
@@ -157,39 +212,176 @@ impl ScanCraftApp {
         None
     }
 
-    /// + / −: one exposure step, as the Camera View's Exposure slider sets it.
-    fn scanner_exposure_step(&mut self, up: bool) {
+    /// The light source the camera settings are for: the capture's own during a capture
+    /// (Continue This Pass runs on the pass's light), else the chosen one.
+    pub(crate) fn settings_light(&self) -> LightSource {
+        if self.capture == Capture::Idle { self.scan_config.light } else { self.capture_config().light }
+    }
+
+    /// Whether the camera's exposure and gain change anything in this mode on this link (the
+    /// scanner takes manual exposure and the mode does not keep its preset).
+    pub(crate) fn camera_adjustable(&self) -> bool {
+        let manual = self.connection.as_ref().is_none_or(|c| c.capabilities.manual_exposure);
+        manual && !matches!(self.camera_control(), CameraControl::Preset { .. })
+    }
+
+    /// The laser settings the driver offers for the light source that runs, with when they apply.
+    pub(crate) fn laser_settings(&self) -> Vec<(LaserSetting, CameraControl)> {
+        self.connection.as_ref().map_or_else(Vec::new, |c| c.capabilities.laser_settings(self.settings_light()))
+    }
+
+    /// When a change of `target` reaches the scanner; `None` where it changes nothing in this mode.
+    pub(crate) fn step_control(&self, target: StepTarget) -> Option<CameraControl> {
+        let laser = |want: fn(&LaserSetting) -> bool| {
+            self.laser_settings().into_iter().find(|(s, _)| want(s)).map(|(_, c)| c).filter(|c| !matches!(c, CameraControl::Preset { .. }))
+        };
+        match target {
+            StepTarget::Exposure | StepTarget::Gain => self.camera_adjustable().then(|| self.camera_control()),
+            StepTarget::LaserPower => laser(|s| *s == LaserSetting::Power),
+            StepTarget::LaserExposure => laser(|s| matches!(s, LaserSetting::Exposure { .. })),
+        }
+    }
+
+    /// The settings + and − can change in this mode, in the Camera View's order (exposure, gain,
+    /// then the laser settings as the driver lists them).
+    pub(crate) fn step_targets(&self) -> Vec<StepTarget> {
+        let mut targets: Vec<StepTarget> = [StepTarget::Exposure, StepTarget::Gain].into_iter().filter(|t| self.step_control(*t).is_some()).collect();
+        for (setting, _) in self.laser_settings() {
+            let t = match setting {
+                LaserSetting::Power => StepTarget::LaserPower,
+                LaserSetting::Exposure { .. } => StepTarget::LaserExposure,
+            };
+            if self.step_control(t).is_some() && !targets.contains(&t) {
+                targets.push(t);
+            }
+        }
+        targets
+    }
+
+    /// What + and − change unless M chose otherwise: the setting of whatever captures the points
+    /// (the laser in the laser-line modes, the exposure in the others), else the first that can
+    /// change.
+    pub(crate) fn default_step_target(&self) -> Option<StepTarget> {
+        let targets = self.step_targets();
+        let first_laser = targets.iter().copied().find(|t| t.is_laser());
+        let preferred = if is_laser_light(self.settings_light()) { first_laser } else { targets.contains(&StepTarget::Exposure).then_some(StepTarget::Exposure) };
+        preferred.or_else(|| targets.first().copied())
+    }
+
+    /// What + and − change now: M's choice while it holds (same light source, still offered),
+    /// else the default.
+    pub(crate) fn step_target(&self) -> Option<StepTarget> {
+        match self.step_choice {
+            Some((t, light)) if light == self.settings_light() && self.step_targets().contains(&t) => Some(t),
+            _ => self.default_step_target(),
+        }
+    }
+
+    /// The laser exposure's range on this scanner (`LaserSetting::Exposure`).
+    pub(crate) fn laser_exposure_range(&self) -> Option<(u32, u32)> {
+        self.laser_settings().into_iter().find_map(|(s, _)| match s {
+            LaserSetting::Exposure { min_us, max_us } => Some((min_us, max_us)),
+            LaserSetting::Power => None,
+        })
+    }
+
+    /// The laser exposure the Camera View shows: the user's, else the preset's start value (the
+    /// POP 4's line presets), else Revo's 950 µs, inside the scanner's range.
+    pub(crate) fn laser_exposure_shown(&self) -> u32 {
+        let preset = crate::scan_modes::laser_exposure_preset(self.settings_light(), self.scan_config.object);
+        let us = self.scan_config.laser_exposure_us.or(preset).unwrap_or(950);
+        self.laser_exposure_range().map_or(us, |(min, max)| us.clamp(min, max))
+    }
+
+    /// Whether the laser exposure is still the mode's own (no value of the user's) and moved by
+    /// the scanner's automatic laser exposure during the capture (where the link takes changes
+    /// live: the POP 4 over Wi-Fi).
+    pub(crate) fn laser_exposure_automatic(&self) -> bool {
+        self.scan_config.laser_exposure_us.is_none() && self.step_control(StepTarget::LaserExposure) == Some(CameraControl::Live)
+    }
+
+    /// `target`'s value as the Camera View shows it: "4.00 ms", "4", "6", "0.95 ms".
+    pub(crate) fn step_value_text(&self, target: StepTarget) -> String {
+        match target {
+            StepTarget::Exposure => exposure_text(self.scan_config.depth_exposure_us),
+            StepTarget::Gain => self.scan_config.depth_gain.clamp(1, 10).to_string(),
+            StepTarget::LaserPower => self.scan_config.laser_power.to_string(),
+            StepTarget::LaserExposure if self.laser_exposure_automatic() => "automatic".to_string(),
+            StepTarget::LaserExposure => exposure_text(self.laser_exposure_shown()),
+        }
+    }
+
+    /// Why + and − change nothing in this mode.
+    fn no_step_reason(&self) -> String {
+        if let CameraControl::Preset { why } = self.camera_control() {
+            return why;
+        }
+        if self.connection.as_ref().is_some_and(|c| !c.capabilities.manual_exposure) {
+            return "the scanner sets the exposure itself".to_string();
+        }
+        "this mode has no setting they can change".to_string()
+    }
+
+    /// + / −: one step of the setting they change now, as its slider in the Camera View sets it.
+    fn scanner_step(&mut self, up: bool) {
         let name = if up { "+" } else { "−" };
         if self.connection.is_none() {
             return;
         }
-        let control = self.camera_control();
-        if let CameraControl::Preset { why } = &control {
+        let Some(target) = self.step_target() else {
+            let why = self.no_step_reason();
             self.key_toast(format!("Scanner button {name} does nothing in this mode: {why}"));
             return;
-        }
-        if self.connection.as_ref().is_some_and(|c| !c.capabilities.manual_exposure) {
-            self.key_toast(format!("Scanner button {name} does nothing in this mode: the scanner sets the exposure itself"));
-            return;
-        }
-        let now = self.scan_config.depth_exposure_us;
-        let Some(next) = exposure_step(now, up) else {
-            let end = if up { "the highest" } else { "the lowest" };
-            self.key_toast(format!("Scanner button {name}: Exposure {}, {end}", exposure_text(now)));
-            return;
         };
-        self.change_camera(DeviceParam::DepthExposure(next));
+        let control = self.step_control(target).unwrap_or_default();
+        let next = match target {
+            StepTarget::Exposure => exposure_step(self.scan_config.depth_exposure_us, up).map(DeviceParam::DepthExposure),
+            StepTarget::Gain => level_step(self.scan_config.depth_gain.clamp(1, 10), up).map(DeviceParam::DepthGain),
+            StepTarget::LaserPower => level_step(self.scan_config.laser_power.clamp(1, 10), up).map(DeviceParam::LaserPower),
+            StepTarget::LaserExposure => {
+                let range = self.laser_exposure_range().unwrap_or((LASER_EXPOSURE_STEPS_US[0], LASER_EXPOSURE_STEPS_US[LASER_EXPOSURE_STEPS_US.len() - 1]));
+                laser_exposure_step(self.laser_exposure_shown(), up, range).map(DeviceParam::LaserExposure)
+            }
+        };
+        let stepped = next.is_some();
+        // The sliders' paths: they keep the value and send it only where the link takes it
+        // during a capture (never during a USB stream).
+        match next {
+            Some(p @ (DeviceParam::DepthExposure(_) | DeviceParam::DepthGain(_))) => self.change_camera(p),
+            Some(p) => self.change_laser(p),
+            None => {}
+        }
+        let value = self.step_value_text(target);
+        if !stepped {
+            let end = if up { "the highest" } else { "the lowest" };
+            self.key_toast(format!("Scanner button {name}: {} {value}, {end}", target.label()));
+            return;
+        }
         let when = match (self.capture, control) {
             (Capture::Idle, _) => " · applies when the capture starts",
             (_, CameraControl::NextStart) => " · applies when the next scan starts",
             _ => "",
         };
-        self.key_toast(format!("Scanner button {name}: Exposure {}{when}", exposure_text(next)));
+        self.key_toast(format!("Scanner button {name}: {} {value}{when}", target.label()));
     }
 
-    /// M: not decided yet (2026-12-11). Its action goes here.
+    /// M: + and − change the next setting the mode offers (wrapping round); the toast names it
+    /// with its value and the Camera View marks its row.
     fn scanner_m(&mut self) {
-        self.scanner_key_without_action("M");
+        if self.connection.is_none() {
+            return;
+        }
+        let targets = self.step_targets();
+        let Some(current) = self.step_target() else {
+            let why = self.no_step_reason();
+            self.key_toast(format!("Scanner button M: + / − change nothing in this mode: {why}"));
+            return;
+        };
+        let at = targets.iter().position(|t| *t == current).unwrap_or(0);
+        let next = targets[(at + 1) % targets.len()];
+        self.step_choice = Some((next, self.settings_light()));
+        let only = if targets.len() == 1 { " · the only setting in this mode" } else { "" };
+        self.key_toast(format!("Scanner button M · +/− now change: {} ({}){only}", next.label(), self.step_value_text(next)));
     }
 
     /// A button without an action: a toast, at most one a second.
@@ -219,5 +411,19 @@ mod tests {
         assert_eq!(exposure_step(50, true), Some(100));
         assert!(EXPOSURE_STEPS_US.windows(2).all(|w| w[0] < w[1]));
         assert_eq!(exposure_text(4000), "4.00 ms");
+    }
+
+    #[test]
+    fn laser_exposure_and_level_steps_stay_in_their_range() {
+        assert_eq!(laser_exposure_step(950, true, (200, 4000)), Some(1200));
+        assert_eq!(laser_exposure_step(950, false, (200, 4000)), Some(750));
+        assert_eq!(laser_exposure_step(1000, false, (200, 4000)), Some(950), "between two steps");
+        assert_eq!(laser_exposure_step(4000, true, (200, 4000)), None);
+        assert_eq!(laser_exposure_step(1500, true, (200, 1500)), None, "the scanner's range limits the steps");
+        assert_eq!(laser_exposure_step(200, false, (200, 4000)), None);
+        assert_eq!(level_step(5, true), Some(6));
+        assert_eq!(level_step(10, true), None);
+        assert_eq!(level_step(1, false), None);
+        assert!(LASER_EXPOSURE_STEPS_US.windows(2).all(|w| w[0] < w[1]));
     }
 }
