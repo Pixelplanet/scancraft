@@ -565,3 +565,9 @@ in the implementation:
 **Tests**: see `result.md` of the run for counts. New: Camera View independent of the pass count (3 window sizes × 0 / 2 / 20 passes), Camera View per stage, right card only when needed, dock texts (Start's reason, Align next step, Clean, Mesh, Export), one next step per stage and no placeholders, dock least width and *More* menu (kit). One test was removed because its subject was deleted: `camera_section_collapses_when_inset_shown_and_expands_when_hidden` tested the Scan card's *Camera* summary section (a duplicate of the Camera View, removed on purpose).
 
 **Not done**: §10, the orbit-centre shift, a Tab-order / Space-after-dock-click test, a Windows window and real scanner check, Laser-mode check of the Camera View (settings rows), a one-line dock mode below 1000 pt (the dock has its least width of 420 pt and the buttons go to *More* instead), `docs/architecture/ui-wording.md` was updated for the Camera View, summary, pass strip and the new dock / tool card / inspector words.
+
+### Final test run (this branch)
+
+`cargo test -p scancraft --bins`: 606 passed, 0 failed, 24 ignored. `cargo test -p scancraft-ui`: 21 passed.
+Known limit: at 1100x680 the pass list shows about 1.5-3 rows (Camera View minimum image 220 pt plus the
+always-shown settings); the list scrolls and the Camera View no longer depends on the pass count.
