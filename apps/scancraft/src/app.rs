@@ -1583,16 +1583,17 @@ impl ScanCraftApp {
     /// A press of one of the scanner's own buttons: logged, and shown as a toast. No button does
     /// anything yet: what Play, M and + / − do is decided after the 2026-12-11 test session, which
     /// finds out what the scanner reports for each press (docs/protocol/frame-header.md). The
-    /// toast is left out for code 0 (no press), more than once a second (a field that changes on
-    /// every frame), and while a toast offers a choice (it would take the choice away); the log
-    /// line is always written.
+    /// toast is left out for code 0 (no press), for a release (each press reports its down and its
+    /// up), more than once a second, and while a toast offers a choice (it would take the choice
+    /// away); the log line is always written.
     fn on_scanner_key(&mut self, key: scancraft_driver::ScannerKey) {
         let name = crate::stream_status::button_name(&key);
         let raw: Vec<String> = key.raw.iter().map(|b| format!("{b:02x}")).collect();
-        log::info!("scanner button: {name} (code 0x{:02x}, field {}, device {} ms); no action yet", key.code, raw.join(" "), key.device_ms);
+        let level = if key.is_down() { "down" } else { "up" };
+        log::info!("scanner button: {name} {level} (code 0x{:02x}, field {}, key time {} ms, device {} ms); no action yet", key.code, raw.join(" "), key.key_time_ms(), key.device_ms);
         let choice_shown = self.toast_action.is_some() && self.current_toast().is_some();
         let too_soon = self.key_toast_at.is_some_and(|at| at.elapsed() < Duration::from_secs(1));
-        if key.code == 0 || choice_shown || too_soon {
+        if key.code == 0 || !key.is_down() || choice_shown || too_soon {
             return;
         }
         self.key_toast_at = Some(Instant::now());
@@ -11105,9 +11106,9 @@ mod tests {
             }
         };
         pump(&mut app, "the preview", &|a| a.previewing);
-        let press = |code: u8| scancraft_driver::ScannerKey { code, raw: [code, 0, 0, 0, 0x61, 0x70, 0xd5, 0xbd], device_ms: 1000 };
+        let press = |code: u8| scancraft_driver::ScannerKey { code, raw: [code, 1, 0, 0, 0x61, 0x70, 0xd5, 0xbd], device_ms: 1000 };
         let toast = |app: &ScanCraftApp| app.toast.as_ref().map(|(m, _)| m.clone()).unwrap_or_default();
-        for (code, text) in [(0x72, "Scanner button: Play (no action yet)"), (0x9E, "Scanner button: M (no action yet)"), (0x73, "Scanner button: + or − (no action yet)"), (0x5A, "Scanner button: unknown (no action yet)")] {
+        for (code, text) in [(0x72, "Scanner button: Play (no action yet)"), (0x9E, "Scanner button: M (no action yet)"), (0x73, "Scanner button: + (no action yet)"), (0x8B, "Scanner button: − (no action yet)"), (0x5A, "Scanner button: unknown (no action yet)")] {
             app.key_toast_at = None;
             keys.send(press(code)).unwrap();
             pump(&mut app, text, &|a| toast(a) == text);
@@ -11122,6 +11123,9 @@ mod tests {
         app.key_toast_at = None;
         app.show_toast("before");
         app.on_scanner_key(press(0));
+        assert_eq!(toast(&app), "before");
+        // A release only goes to the log.
+        app.on_scanner_key(scancraft_driver::ScannerKey { code: 0x72, raw: [0x72, 0, 0, 0, 0x62, 0x70, 0xd5, 0xbd], device_ms: 1100 });
         assert_eq!(toast(&app), "before");
         // A toast that offers a choice keeps its choice.
         app.show_choice_toast("Choose Object", ToastAction::ChooseObject(CleanTarget::Pass(1)));

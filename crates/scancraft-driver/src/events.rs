@@ -14,26 +14,26 @@ use std::sync::Arc;
 pub struct ScannerKey {
     /// The key code (POP 4: header byte 8).
     pub code: u8,
-    /// The whole button field as received (POP 4: header bytes 8..15), for logs and analysis:
-    /// what the other bytes mean is not known yet.
+    /// The whole button field as received (POP 4: header bytes 8..15): code, level (1 = down,
+    /// 0 = up), two zero bytes, the time of the press or release in ms (u32 little-endian; the
+    /// scanner's own clock). Confirmed at the scanner on 2026-12-11 (frame-header.md §5).
     pub raw: [u8; 8],
     /// Device time of the frame that carried the change, ms (the frame header's counter).
     pub device_ms: u64,
 }
 
-/// The scanner's buttons, as Revo Scan maps the key codes (rvcore.dll key map, research of
-/// 2026-12-11). Which of [`ScannerButton::Adjust3`] and [`ScannerButton::Adjust4`] is "+" and
-/// which is "-" has not been seen yet.
+/// The scanner's buttons, as Revo Scan maps the key codes (rvcore.dll key map); every code
+/// confirmed with presses at the scanner on 2026-12-11 (0x73 = +, 0x8B = -).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ScannerButton {
     /// ▶ (Revo action 1; code 0x72).
     Play,
     /// M (Revo action 2; code 0x9E).
     M,
-    /// "+" or "-" (Revo action 3; code 0x73, or 0x60).
-    Adjust3,
-    /// The other of "+" / "-" (Revo action 4; code 0x8B, or 0x55).
-    Adjust4,
+    /// + (Revo action 3; code 0x73, or 0x60 in Revo's map).
+    Plus,
+    /// - (Revo action 4; code 0x8B, or 0x55 in Revo's map).
+    Minus,
 }
 
 impl ScannerKey {
@@ -42,6 +42,17 @@ impl ScannerKey {
     pub fn button(&self) -> Option<ScannerButton> {
         button_for_code(self.code)
     }
+
+    /// The button went down (level byte 1); `false` for a release.
+    pub fn is_down(&self) -> bool {
+        self.raw[1] == 1
+    }
+
+    /// When the scanner saw the press or release, ms on its own clock (header bytes 12..15).
+    /// The difference between a press and its release is how long the button was held.
+    pub fn key_time_ms(&self) -> u32 {
+        u32::from_le_bytes([self.raw[4], self.raw[5], self.raw[6], self.raw[7]])
+    }
 }
 
 /// Revo Scan's key map (raw code -> button), see [`ScannerButton`].
@@ -49,8 +60,8 @@ pub fn button_for_code(code: u8) -> Option<ScannerButton> {
     match code {
         0x72 => Some(ScannerButton::Play),
         0x9E => Some(ScannerButton::M),
-        0x73 | 0x60 => Some(ScannerButton::Adjust3),
-        0x8B | 0x55 => Some(ScannerButton::Adjust4),
+        0x73 | 0x60 => Some(ScannerButton::Plus),
+        0x8B | 0x55 => Some(ScannerButton::Minus),
         _ => None,
     }
 }
@@ -161,10 +172,15 @@ mod tests {
     fn revo_key_map() {
         assert_eq!(button_for_code(0x72), Some(ScannerButton::Play));
         assert_eq!(button_for_code(0x9E), Some(ScannerButton::M));
-        assert_eq!(button_for_code(0x73), Some(ScannerButton::Adjust3));
-        assert_eq!(button_for_code(0x60), Some(ScannerButton::Adjust3));
-        assert_eq!(button_for_code(0x8B), Some(ScannerButton::Adjust4));
-        assert_eq!(button_for_code(0x55), Some(ScannerButton::Adjust4));
+        assert_eq!(button_for_code(0x73), Some(ScannerButton::Plus));
+        assert_eq!(button_for_code(0x60), Some(ScannerButton::Plus));
+        assert_eq!(button_for_code(0x8B), Some(ScannerButton::Minus));
+        assert_eq!(button_for_code(0x55), Some(ScannerButton::Minus));
+        // A real press of + and its release at the scanner (2026-12-11 13:32:45 / 49: held 3.4 s).
+        let down = ScannerKey { code: 0x73, raw: [0x73, 1, 0, 0, 0xe7, 0x35, 0xd6, 0xbd], device_ms: 300_682 };
+        let up = ScannerKey { code: 0x73, raw: [0x73, 0, 0, 0, 0x42, 0x43, 0xd6, 0xbd], device_ms: 304_122 };
+        assert!(down.is_down() && !up.is_down());
+        assert_eq!(up.key_time_ms() - down.key_time_ms(), 3_419);
         assert_eq!(button_for_code(0), None);
         let key = ScannerKey { code: 0x9E, raw: [0x9E, 0, 0, 0, 0x61, 0x70, 0xd5, 0xbd], device_ms: 5 };
         assert_eq!(key.button(), Some(ScannerButton::M));
