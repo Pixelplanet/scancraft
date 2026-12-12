@@ -11,8 +11,11 @@
 //! frame). Then the Global Marker workflow: a marker map captured while the turntable turns, and
 //! step 2 against that map and against the true turntable-only map.
 //!
-//! `cargo run --release -p scancraft-pipeline --example turntable_markers [frames] [filter]`
-//! (frames: default 91 = 180 degrees at 2 degrees a frame; filter: a substring of the case name).
+//! `cargo run --release -p scancraft-pipeline --example turntable_markers [frames] [scenarios] [filter]`
+//! (frames: default 91; scenarios: comma separated `tripod|held-<table markers>[-s<frames per
+//! turn step>][-d<degrees a frame>][-usb]`, e.g. `tripod-26-d0.26` (the real turntable over
+//! Wi-Fi, 1.7 deg/s at 6.5 fps; USB 0.14, laser modes 0.06) or `held-13-d0.14-usb` (USB depth
+//! timing); filter: substrings of the case name separated by `|`). `TRACE=1` prints every frame.
 
 use glam::{Quat, Vec3};
 use scancraft_core::{DepthMap, SensorFrame, Transform};
@@ -93,7 +96,8 @@ impl Report for PassPipeline {
     fn marker_tracker_report(&self) -> String {
         let Some(m) = self.pose.as_ref().and_then(|p| p.marker_tracker()) else { return String::new() };
         let r = m.report();
-        format!(" | markers {} inl {} rms {:.2} {:?} far {} map {}", r.triangulated, r.inliers, r.rms_mm, r.hint, r.relocalized, r.map_size)
+        let split = r.split.map_or(String::new(), |s| format!(" | table {} turntable {} scene {} moved {} ({:.1} mm {:.2} deg) relabelled {}", s.static_markers, s.object_markers, s.scene_size, s.scanner_moved, s.scene_shift_mm, s.scene_turn_deg, s.relabelled));
+        format!(" | markers {} inl {} rms {:.2} {:?} far {} map {}{split}", r.triangulated, r.inliers, r.rms_mm, r.hint, r.relocalized, r.map_size)
     }
 }
 
@@ -115,6 +119,9 @@ fn run_pipeline(mut pipeline: PassPipeline, frames: &[SensorFrame], truth: &[Tra
         match status.state {
             TrackingState::Lost => {
                 lost += 1;
+                if std::env::var_os("TRACE").is_some() {
+                    println!("  frame {:>3}: lost{}", frame.frame_index, pipeline.marker_tracker_report());
+                }
                 continue;
             }
             TrackingState::Idle => {
@@ -144,6 +151,13 @@ fn run_pipeline(mut pipeline: PassPipeline, frames: &[SensorFrame], truth: &[Tra
             );
         }
         last = Some((want, got));
+    }
+    if std::env::var_os("TRACE").is_some() {
+        if let Some(r) = pipeline.turntable_region() {
+            // In the turntable frame (truth of the first frame): the disc top is z = 0.
+            let t = MockDevice::scan_truth(&ScanConfig { turntable_mode: TurntableMode::TurntableContinuous, ..ScanConfig::default() }, &MockMotion::default(), 1);
+            println!("  region: normal {:.3?} offset-centre {:.1?} radius {:.0} height {:.0}", t.rotation * r.normal, t.transform_point3(r.center), r.radius_mm, r.height_mm);
+        }
     }
     let Some((t0, p0)) = first else {
         return Outcome { tracked, bad, lost, idle, max_rot: f32::NAN, max_trans: f32::NAN, turn: (0.0, 0.0), points: Vec::new(), map: Vec::new(), region: false };
@@ -221,13 +235,15 @@ fn main() {
     let scenarios = args.get(2).cloned().unwrap_or_else(|| "tripod-0,tripod-13,held-0,held-13".into());
     let filter = args.get(3).cloned().unwrap_or_default();
     let render = ScanConfig { turntable_mode: TurntableMode::TurntableContinuous, tracking: TrackingMode::Marker, color_texture: true, ..ScanConfig::default() };
-    println!("frames {n} at 2 deg a frame; bad = frames more than 1 deg / 5 mm off; map = markers on a true turntable sticker + others; vase = median / 95 % distance of the fused vase side to the truth");
+    println!("frames {n}; bad = frames more than 1 deg / 5 mm off; map = markers on a true turntable sticker + others; vase = median / 95 % distance of the fused vase side to the truth");
     for set in scenarios.split(',') {
         let parts: Vec<&str> = set.split('-').collect();
         let held = parts[0] == "held";
         let table_markers: usize = parts.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
-        let turn_every: u64 = parts.get(2).and_then(|s| s.strip_prefix('s')).and_then(|s| s.parse().ok()).unwrap_or(0);
-        let motion = MockMotion { turntable_step_rad: 2.0f32.to_radians(), table_markers, turn_every, sway: held.then(MockSway::default), ..MockMotion::default() };
+        let turn_every: u64 = parts.iter().skip(2).find_map(|s| s.strip_prefix('s')).and_then(|s| s.parse().ok()).unwrap_or(0);
+        let degrees: f32 = parts.iter().skip(2).find_map(|s| s.strip_prefix('d')).and_then(|s| s.parse().ok()).unwrap_or(2.0);
+        let usb = parts.iter().skip(2).any(|s| *s == "usb");
+        let motion = MockMotion { turntable_step_rad: degrees.to_radians(), table_markers, turn_every, sway: held.then(MockSway::default), ..MockMotion::default() };
         let frames: Vec<SensorFrame> = (1..=n).map(|i| MockDevice::scan_frame(&render, &motion, i)).collect();
         let truth: Vec<Transform> = (1..=n).map(|i| MockDevice::scan_truth(&render, &motion, i)).collect();
         // Which markers the detector triangulates, by the truth: on a turntable sticker or not.
@@ -264,7 +280,7 @@ fn main() {
                     color_texture: false,
                     ..ScanConfig::default()
                 };
-                let options = PipelineOptions::default();
+                let options = PipelineOptions { transport: usb.then(usb_transport), ..PipelineOptions::default() };
                 let mut pipeline = match pipeline_with(&config, MIN_MM, MAX_MM, &options) {
                     Ok(p) => p,
                     Err(e) => {
@@ -288,6 +304,10 @@ fn main() {
             global_marker(set, &frames, &truth);
         }
     }
+}
+
+fn usb_transport() -> scancraft_driver::DeviceTransport {
+    scancraft_driver::DeviceTransport::Usb { vid: 0, pid: 0, serial: None, control_interface: 0, stream_endpoint: 0 }
 }
 
 fn global_marker(set: &str, frames: &[SensorFrame], truth: &[Transform]) {

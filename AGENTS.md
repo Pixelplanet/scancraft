@@ -860,3 +860,14 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   pose refinement, kept off); laser, Feature and VCSEL replays unchanged. Review fixes (report §7):
   speed gates by surface speed, pass flag `dense_marker_fusion` (0.3.0 passes keep their fusion),
   waiting frame fused at Pause, late keyframes on their own tracking.csv rows.
+- 2026-12-12 (branch `agent/turntable-markers`) — **Turntable passes with markers on the
+  turntable and on the table** (`docs/reports/2026-12-12-turntable-markers.md`). The marker tracker
+  built one map, so table stickers mixed in: laser modes stuck (176° off), a Global Marker map
+  captured on the turntable held 1 turntable + 11 table markers, 16° steps stuck. Now turntable
+  Marker / Global Marker passes split the markers (`scancraft-markers/src/split.rs`): a static
+  scene map fitted first, geometry seeds (depth region or two marker layers, judged in the
+  object's world), motion over a long baseline decides, a two-set guard; the depth crop follows
+  the table markers once a held scanner moved; `markers_only` runs the region stage;
+  `StoredMarkerMap::doubtful`. Simulator: every turntable marker case 0.22-0.49° / 1.4-3.3 mm with
+  13 or 26 table stickers, map 15+1; handheld numbers unchanged (it only warns about two groups).
+  App: table markers as blue squares, four pills. No scanner used; live plan in the report §6.
