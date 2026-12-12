@@ -871,3 +871,14 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   `StoredMarkerMap::doubtful`. Simulator: every turntable marker case 0.22-0.49° / 1.4-3.3 mm with
   13 or 26 table stickers, map 15+1; handheld numbers unchanged (it only warns about two groups).
   App: table markers as blue squares, four pills. No scanner used; live plan in the report §6.
+  Review fixes (report §7):
+  - a depth region replaces a region taken from marker layers and sends layer-seeded "table"
+    markers on the turntable top back to the object (box-top stickers); still a limit in laser
+    modes;
+  - the first map takes rim markers (or after 12 frames all but the table's) instead of waiting
+    for good;
+  - a weak turntable group (4-5 markers, same markers 5 checks in a row) takes the pose back;
+  - the scene pose is applied however small, with no scene growth or votes while it is stale and
+    a global re-locate for a moved scanner (held-13-s8 table 5.8 → 0.0 %);
+  - the two-set search is skipped on stored maps and bounded for the handheld hint (was up to
+    50 ms).

@@ -126,6 +126,9 @@ fn run_pipeline(mut pipeline: PassPipeline, frames: &[SensorFrame], truth: &[Tra
             }
             TrackingState::Idle => {
                 idle += 1;
+                if std::env::var_os("TRACE").is_some() {
+                    println!("  frame {:>3}: idle{}", frame.frame_index, pipeline.marker_tracker_report());
+                }
                 continue;
             }
             _ => {}

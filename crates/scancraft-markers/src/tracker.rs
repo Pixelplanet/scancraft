@@ -373,6 +373,33 @@ pub struct MarkerTracker {
     split: Option<SceneSplit>,
     /// One bit per recent frame that showed a second rigid marker group (`FrameReport::two_sets`).
     two_set_bits: u32,
+    /// Turntable passes: frames in a row in which the group carrying the pose kept the table still
+    /// while a weak second group (fewer than `reloc_min_inliers`) of the same map markers moved,
+    /// and the map ids of that group in the last of them.
+    two_set_streak: (u32, Vec<u32>),
+    /// Turntable passes: frames the first map waited for enough markers in the zones it may take.
+    first_frame_waits: u32,
+}
+
+/// Frames in a row a weak second group (at least `fixed_min_inliers`, fewer than
+/// `reloc_min_inliers`) must move away from a pose that keeps the table still before its markers
+/// are taken for the turntable's and the carrying group's for the table's.
+pub const TWO_SET_FRAMES: u32 = 5;
+
+/// Frames the first map of a turntable pass waits for `fixed_min_inliers` markers on the
+/// turntable (or its rim) before it takes every marker not known to be the table's.
+pub const FIRST_FRAME_WAIT: u32 = crate::split::REGION_WAIT_FRAMES;
+
+/// Whether the two-set check ([`second_set`]) runs this frame: every frame of a turntable pass
+/// that builds its map (its result moves markers between the maps); every fourth frame of a
+/// handheld pass (a hint only). Never in a turntable pass on a stored map (Global Marker step 2):
+/// nothing there uses the result, and the search costs a global registration.
+fn two_set_check_due(splits: bool, mode: MapMode, frames_seen: u64) -> bool {
+    if splits {
+        mode == MapMode::Build
+    } else {
+        frames_seen.is_multiple_of(4)
+    }
 }
 
 /// A marker seen in frames that grow the map but not yet added to it: mean world position and
@@ -617,6 +644,8 @@ impl MarkerTracker {
             marker_dots: Vec::new(),
             split: None,
             two_set_bits: 0,
+            two_set_streak: (0, Vec::new()),
+            first_frame_waits: 0,
         }
     }
 
@@ -642,7 +671,7 @@ impl MarkerTracker {
     }
 
     /// Turntable passes: sensor_start <- sensor_now, measured by the static table's markers
-    /// (identity on a tripod); `None` without three of them mapped.
+    /// (about identity on a tripod), from the first frame it was measured on; `None` before.
     pub fn scene_motion(&self) -> Option<Transform> {
         self.split.as_ref().and_then(|s| s.scene_motion())
     }
@@ -907,15 +936,37 @@ impl MarkerTracker {
             }
             None => (markers, None),
         };
-        // The first frame of a turntable pass maps only what lies on the turntable; with too few
-        // of those it waits for a better frame (nothing defined yet).
+        // The first frame of a turntable pass maps only what lies on the turntable: the markers
+        // inside the object's cylinder (or with no region, all but the table's), and the rim's
+        // too when those are fewer than a pose needs (the cylinder is the object's, a small
+        // object on a big turntable leaves most of its stickers outside). With fewer still it
+        // waits for a better frame (nothing is defined yet), at most `FIRST_FRAME_WAIT` frames,
+        // then takes every marker not known to be the table's: motion and the two-set guard
+        // sort them out later. (Before the 2026-12-12 review it waited for good: a pass with
+        // exactly three stickers inside the cylinder never started.)
         let mut markers = markers;
         let fresh = self.frames_seen == 0 && self.mode == MapMode::Build && !self.seeded && self.map.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+        let mut first_keep: Option<Vec<bool>> = None;
         if let (Some(z), true) = (zones.as_ref(), fresh) {
-            let usable = z.iter().filter(|z| matches!(z, Zone::Object | Zone::Unknown)).count();
-            if usable < self.config.fixed_min_inliers {
+            let min = self.config.fixed_min_inliers;
+            let tiers: [fn(&Zone) -> bool; 3] = [
+                |z| matches!(z, Zone::Object | Zone::Unknown),
+                |z| matches!(z, Zone::Object | Zone::Unknown | Zone::Rim),
+                |z| *z != Zone::Static,
+            ];
+            let usable = |tier: fn(&Zone) -> bool| z.iter().filter(|z| tier(z)).count();
+            let tier = if usable(tiers[0]) >= min {
+                tiers[0]
+            } else if usable(tiers[1]) >= min {
+                tiers[1]
+            } else if self.first_frame_waits >= FIRST_FRAME_WAIT && usable(tiers[2]) >= min {
+                log::info!("marker tracking: too few markers on the turntable for the first map; taking all but the table's");
+                tiers[2]
+            } else {
+                self.first_frame_waits += 1;
                 return None;
-            }
+            };
+            first_keep = Some(z.iter().map(tier).collect());
         }
         self.frames_seen += 1;
         let mut map = self.map.lock().unwrap();
@@ -951,8 +1002,7 @@ impl MarkerTracker {
                 // First frame of the pass: it defines the world frame together with the tracker.
                 // (A turntable pass maps only the markers on the turntable; the undecided ones
                 // join once their motion says so.)
-                if let Some(z) = zones.as_ref() {
-                    let keep: Vec<bool> = z.iter().map(|z| matches!(z, Zone::Object | Zone::Unknown)).collect();
+                if let Some(keep) = first_keep.as_ref() {
                     let mut k = keep.iter();
                     markers.retain(|_| *k.next().unwrap());
                     let mut k = keep.iter();
@@ -1026,8 +1076,16 @@ impl MarkerTracker {
         // region); its markers move to the scene map and the other group carries the pose. In a
         // handheld pass it is only noted (`FrameReport::two_sets`).
         let good = |r: &RigidMatch| r.inliers() >= self.config.fixed_min_inliers && r.rms_mm <= self.config.fixed_max_rms_mm;
-        let check_two_sets = good(&m) && !seeking && (self.split.is_some() || self.frames_seen.is_multiple_of(4));
-        let second = if check_two_sets { second_set(&positions, &world, &m, &self.config) } else { None };
+        let check_two_sets = good(&m) && !seeking && two_set_check_due(self.split.is_some(), self.mode, self.frames_seen);
+        let second = if check_two_sets {
+            // A turntable pass's map is the turntable's stickers (tens): searched whole. A
+            // handheld map can hold hundreds, and there the check is only a hint for a turntable
+            // left on Handheld (a small map): bounded, see `TwoSetLimits`.
+            let limits = if self.split.is_some() { TwoSetLimits::TURNTABLE } else { TwoSetLimits::HINT };
+            second_set(&positions, &world, &m, &self.config, limits)
+        } else {
+            None
+        };
         let mut m = m;
         let mut positions = positions;
         match (self.split.as_mut(), second.clone()) {
@@ -1035,10 +1093,30 @@ impl MarkerTracker {
                 let (a_still, b_still) = (split.keeps_table_still(&m.transform, 2.0, 0.7), split.keeps_table_still(&b.transform, 2.0, 0.7));
                 // (static group, its pose, the other group's pose)
                 // The group carrying the pose is taken for the table's only against a strong other
-                // group: on a still turntable a chance match of four markers must not move the
-                // turntable's markers out of the map.
+                // group, or against a weaker one (at least `fixed_min_inliers`) made of the same
+                // map markers for `TWO_SET_FRAMES` frames in a row: on a still turntable a chance
+                // match of four markers must not move the turntable's markers out of the map, but
+                // 4-5 turntable stickers in view must not leave the pass at "no motion" either
+                // (before the 2026-12-12 review they did, with more table markers in view and no
+                // turntable region).
+                let carrying_is_table = matches!((a_still, b_still), (Some(true), Some(false)));
+                let weak_streak = if carrying_is_table && b.inliers() < self.config.reloc_min_inliers {
+                    let ids: Vec<u32> = b.pairs.iter().map(|&(_, t)| map.markers[t].id).collect();
+                    let (count, last) = &self.two_set_streak;
+                    // The same group again: at least three of its map markers were in the last one.
+                    let same = ids.iter().filter(|id| last.contains(id)).count() >= 3;
+                    let count = if same { count + 1 } else { 1 };
+                    self.two_set_streak = (count, ids);
+                    count
+                } else {
+                    self.two_set_streak = (0, Vec::new());
+                    0
+                };
                 let static_group = match (a_still, b_still) {
-                    (Some(true), Some(false)) if b.inliers() >= self.config.reloc_min_inliers => Some((m.clone(), b.transform)),
+                    (Some(true), Some(false)) if b.inliers() >= self.config.reloc_min_inliers || weak_streak >= TWO_SET_FRAMES => {
+                        self.two_set_streak = (0, Vec::new());
+                        Some((m.clone(), b.transform))
+                    }
                     (Some(false), Some(true)) => Some((b.clone(), m.transform)),
                     _ => None,
                 };
@@ -1300,18 +1378,37 @@ impl MarkerTracker {
     }
 }
 
+/// Bounds of the two-set search ([`second_set`]): it registers the unmatched markers globally
+/// against the unmatched map markers, which costs about sources² x targets. Measured (release,
+/// 2026-12-12, `two_set_search_cost`) with sources that have no partner: 299 targets with 6 / 10
+/// / 20 sources 2.6 / 8.5 / 50 ms (the unbounded search before the review, every fourth handheld
+/// frame); 120 targets with 12 / 20 sources 1.6 / 3.8 ms; 60 targets with 6 sources 0.1 ms.
+#[derive(Debug, Clone, Copy)]
+struct TwoSetLimits {
+    max_targets: usize,
+    max_sources: usize,
+}
+
+impl TwoSetLimits {
+    /// Turntable passes building their map, every frame: the map is the turntable's stickers
+    /// (15-30 in the simulator, 0.1 ms).
+    const TURNTABLE: Self = Self { max_targets: 150, max_sources: 16 };
+    /// Handheld passes (a hint every fourth frame): a turntable left on Handheld has a small map;
+    /// a large handheld map is not searched, and a frame with many new markers uses 12 of them.
+    const HINT: Self = Self { max_targets: 120, max_sources: 12 };
+}
+
 /// A second rigid group among the markers the fit `m` left unmatched, against the map markers it
 /// did not use: at least `fixed_min_inliers` (4) of them, fitting as well as a fixed pose, at a
 /// pose clearly apart from `m`'s. Pairs index `positions` and `world`.
-fn second_set(positions: &[Vec3], world: &[Vec3], m: &RigidMatch, config: &MarkerTrackerConfig) -> Option<RigidMatch> {
+fn second_set(positions: &[Vec3], world: &[Vec3], m: &RigidMatch, config: &MarkerTrackerConfig, limits: TwoSetLimits) -> Option<RigidMatch> {
     let min = config.fixed_min_inliers.max(4);
-    let src_idx: Vec<usize> = (0..positions.len()).filter(|s| !m.pairs.iter().any(|&(ps, _)| ps == *s)).collect();
+    let src_idx: Vec<usize> = (0..positions.len()).filter(|s| !m.pairs.iter().any(|&(ps, _)| ps == *s)).take(limits.max_sources).collect();
     if src_idx.len() < min {
         return None;
     }
     let tgt_idx: Vec<usize> = (0..world.len()).filter(|t| !m.pairs.iter().any(|&(_, pt)| pt == *t)).collect();
-    // (A large handheld map is not searched: the check is a hint, not worth a slow frame.)
-    if tgt_idx.len() < min || tgt_idx.len() > 300 {
+    if tgt_idx.len() < min || tgt_idx.len() > limits.max_targets {
         return None;
     }
     let src: Vec<Vec3> = src_idx.iter().map(|&i| positions[i]).collect();
@@ -2153,5 +2250,192 @@ pub(crate) mod tests {
         let hint = tracker.estimate(&render(&world, &next, 2), &at).expect("pose");
         assert_eq!(hint.kind, HintKind::Fixed);
         assert!(hint.pose.translation.distance(next.translation) < 0.5, "{:?}", hint.pose);
+    }
+
+    // --- Turntable passes with two marker sets (review of 2026-12-12) ---
+
+    /// The turntable axis in the sensor frame: the scene faces the sensor (planes y = const),
+    /// the axis runs along Y through x = 60, z = 0.
+    const AXIS: Vec3 = Vec3::new(60.0, 0.0, 0.0);
+
+    /// `n` points on the plane `y` between `r_min` and `r_max` from the axis, inside the IR view
+    /// and at least 15 mm from each other and from `others`.
+    fn ring(seed: u64, n: usize, y: f32, r_min: f32, r_max: f32, others: &[Vec3]) -> Vec<Vec3> {
+        let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        let mut next = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 40) as f32 / (1u64 << 24) as f32
+        };
+        let mut pts: Vec<Vec3> = Vec::new();
+        let mut tries = 0;
+        while pts.len() < n {
+            tries += 1;
+            assert!(tries < 100_000, "no room for {n} points");
+            let (a, r) = (next() * std::f32::consts::TAU, r_min + next() * (r_max - r_min));
+            let p = Vec3::new(AXIS.x + r * a.cos(), y, r * a.sin());
+            let visible = p.x / y > -0.2 && p.x / y < 0.58 && -p.z / y > -0.3 && -p.z / y < 0.32;
+            if visible && pts.iter().chain(others).all(|q| q.distance(p) > 15.0) {
+                pts.push(p);
+            }
+        }
+        pts
+    }
+
+    /// The turntable turned by `deg` about the axis: sensor <- turntable (world at frame 0).
+    fn turned(deg: f32) -> Transform {
+        let r = glam::Quat::from_rotation_y(deg.to_radians());
+        Transform::from_rotation_translation(r, AXIS - r * AXIS)
+    }
+
+    struct TurntableStep {
+        hint: Option<PoseHint>,
+        /// The true object pose (world <- sensor).
+        truth: Transform,
+    }
+
+    /// Runs a still sensor over a turntable turning `deg_per_frame`: `turning` (turntable frame =
+    /// sensor frame of frame 0) and `fixed` markers (the table). `region`: the depth's turntable
+    /// region and the frame from which on it is known.
+    fn turntable_run(tracker: &mut MarkerTracker, turning: &[Vec3], fixed: &[Vec3], frames: u64, deg_per_frame: f32, region: Option<(CarrierRegion, u64)>) -> Vec<TurntableStep> {
+        let mut last = Transform::default();
+        (0..frames)
+            .map(|k| {
+                let t = turned(deg_per_frame * k as f32);
+                let sensor: Vec<Vec3> = turning.iter().map(|p| t.transform_point3(*p)).chain(fixed.iter().copied()).collect();
+                let frame = render(&sensor, &Transform::default(), k);
+                tracker.set_turntable_region(region.filter(|(_, from)| k >= *from).map(|(r, _)| r));
+                let hint = tracker.estimate(&frame, &last);
+                if let Some(h) = hint {
+                    last = h.pose;
+                }
+                // `TRACE=1 cargo test ... -- --nocapture` prints every frame.
+                if std::env::var("TRACE").is_ok() {
+                    let r = tracker.report();
+                    let e = hint.map(|h| (rotation_delta(&h.pose, &t.inverse()).to_degrees(), h.pose.translation.distance(t.inverse().translation)));
+                    eprintln!("{k}: {:?} err {e:?} inl {} map {} split {:?}", hint.map(|h| h.kind), r.inliers, r.map_size, r.split);
+                }
+                TurntableStep { hint, truth: t.inverse() }
+            })
+            .collect()
+    }
+
+    fn split_tracker() -> MarkerTracker {
+        let mut tracker = MarkerTracker::new(MarkerTrackerConfig { right_cx_offset: Some(OFFSET), ..Default::default() });
+        tracker.enable_turntable_split();
+        tracker
+    }
+
+    /// Largest error of the fixed poses of `steps` against the truth (degrees, mm) and how many.
+    /// The world is the sensor frame of the frame that started the map (`origin`, the truth's
+    /// pose there).
+    fn fixed_errors(steps: &[TurntableStep], origin: &Transform) -> (f32, f32, usize) {
+        let mut out = (0.0f32, 0.0f32, 0);
+        for s in steps {
+            if let Some(h) = s.hint.filter(|h| h.kind == HintKind::Fixed) {
+                let want = compose(&origin.inverse(), &s.truth);
+                out.0 = out.0.max(rotation_delta(&h.pose, &want).to_degrees());
+                out.1 = out.1.max(h.pose.translation.distance(want.translation));
+                out.2 += 1;
+            }
+        }
+        out
+    }
+
+    /// The truth at the first frame with a hint (where the map started).
+    fn origin(steps: &[TurntableStep]) -> Transform {
+        steps.iter().find(|s| s.hint.is_some()).expect("a hint").truth
+    }
+
+    #[test]
+    fn stickers_on_a_box_top_do_not_turn_the_turntables_markers_into_table_markers() {
+        // A box top with 5 stickers 50 mm above a turntable with 6 (no table stickers): the
+        // markers' two layers take the box top for the turntable top in the first frames, the
+        // depth's region (the real top, y = 300) comes from frame 3 on, as the turntable filter
+        // gives it. Before the review the 6 turntable stickers stayed table markers for good
+        // (scene map, never the object's) and the scene pose followed the turntable.
+        let turntable = ring(3, 6, 300.0, 35.0, 85.0, &[]);
+        let box_top = ring(4, 5, 250.0, 0.0, 40.0, &turntable);
+        let turning: Vec<Vec3> = box_top.iter().chain(&turntable).copied().collect();
+        let depth = CarrierRegion { normal: -Vec3::Y, offset: -300.0, center: Vec3::new(AXIS.x, 300.0, 0.0), radius_mm: 110.0, height_mm: 90.0, plane_tol_mm: 3.0 };
+        let mut tracker = split_tracker();
+        let steps = turntable_run(&mut tracker, &turning, &[], 45, 2.0, Some((depth, 3)));
+        assert!(steps[0].hint.is_some(), "the box top's stickers start the map at once");
+        let (deg, mm, fixed) = fixed_errors(&steps, &origin(&steps));
+        assert!(fixed >= 40 && deg < 0.5 && mm < 2.0, "{fixed} fixed, {deg:.2} deg / {mm:.2} mm");
+        assert!(tracker.scene_markers().is_empty(), "no turntable sticker in the table's map: {:?}", tracker.scene_markers());
+        assert!(tracker.scene_motion().is_none(), "no scene pose following the turntable");
+        let map = tracker.map().lock().unwrap().positions();
+        let on_turntable = turntable.iter().filter(|p| map.iter().any(|q| q.distance(**p) < 2.0)).count();
+        assert!(on_turntable >= 5, "the turntable's stickers joined the object's map ({on_turntable} of 6, map {})", map.len());
+    }
+
+    #[test]
+    fn a_small_object_with_three_stickers_in_its_cylinder_starts_on_the_rim_markers() {
+        // The depth's capture cylinder (the object's, radius 40 mm) holds 3 turntable stickers,
+        // 4 more sit near the rim, 6 on the table 10 mm lower. Before the review every frame
+        // waited for a fourth marker in the cylinder and the pass never started.
+        let inside = ring(7, 3, 300.0, 5.0, 35.0, &[]);
+        let rim = ring(8, 4, 300.0, 60.0, 90.0, &inside);
+        let table = ring(9, 6, 310.0, 100.0, 125.0, &[inside.clone(), rim.clone()].concat());
+        let region = CarrierRegion { normal: -Vec3::Y, offset: -300.0, center: Vec3::new(AXIS.x, 300.0, 0.0), radius_mm: 40.0, height_mm: 80.0, plane_tol_mm: 3.0 };
+        let turning: Vec<Vec3> = inside.iter().chain(&rim).copied().collect();
+        let mut tracker = split_tracker();
+        let steps = turntable_run(&mut tracker, &turning, &table, 30, 2.0, Some((region, 0)));
+        assert!(steps[0].hint.is_some_and(|h| h.kind == HintKind::Fixed), "the first frame starts the map");
+        let (deg, mm, fixed) = fixed_errors(&steps, &origin(&steps));
+        assert!(fixed >= 28 && deg < 0.5 && mm < 2.0, "{fixed} fixed, {deg:.2} deg / {mm:.2} mm");
+        let map = tracker.map().lock().unwrap().positions();
+        assert!(map.iter().all(|q| turning.iter().any(|p| p.distance(*q) < 2.0)), "only turntable stickers in the map: {map:?}");
+        assert!(tracker.scene_markers().len() >= 5, "the table's stickers are the scene: {}", tracker.scene_markers().len());
+    }
+
+    #[test]
+    fn without_a_region_a_weak_turntable_group_takes_the_pose_back_from_more_table_markers() {
+        // A turntable as thin as a sticker (one marker layer: no region), 5 stickers on it and 8
+        // on the table around it. The first map holds both; the near fit follows the table (no
+        // motion). Before the review only a turntable group of 6 or more moved the table's
+        // markers out, so this pass stayed at "no motion".
+        let turntable = ring(11, 5, 300.0, 35.0, 85.0, &[]);
+        let table = ring(12, 8, 300.0, 100.0, 130.0, &turntable);
+        let mut tracker = split_tracker();
+        let steps = turntable_run(&mut tracker, &turntable, &table, 50, 2.0, None);
+        // From frame 25 on (after the streak and the relabelling) the pose follows the turn.
+        let (deg, mm, fixed) = fixed_errors(&steps[25..], &origin(&steps));
+        assert!(fixed >= 20 && deg < 0.5 && mm < 2.0, "{fixed} fixed from frame 25, {deg:.2} deg / {mm:.2} mm");
+        assert!(tracker.report().split.is_some_and(|r| r.relabelled >= 6), "{:?}", tracker.report().split);
+        let map = tracker.map().lock().unwrap().positions();
+        assert!(map.iter().all(|q| turntable.iter().any(|p| p.distance(*q) < 2.0)), "only turntable stickers left in the map: {} markers", map.len());
+    }
+
+    #[test]
+    fn the_two_set_search_runs_only_where_its_result_is_used() {
+        assert!(two_set_check_due(true, MapMode::Build, 7), "turntable pass building its map: every frame");
+        assert!(!two_set_check_due(true, MapMode::Fixed, 8), "turntable pass on a stored map (GM step 2): never");
+        assert!(two_set_check_due(false, MapMode::Build, 8) && !two_set_check_due(false, MapMode::Build, 9), "handheld: every fourth frame");
+        assert!(two_set_check_due(false, MapMode::Fixed, 8), "handheld GM step 2: the hint, every fourth frame");
+    }
+
+    /// Cost of the two-set search on large maps (`TwoSetLimits`).
+    /// `cargo test --release -p scancraft-markers two_set_search_cost -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn two_set_search_cost() {
+        use std::time::Instant;
+        let cfg = MarkerTrackerConfig::default();
+        for limits in [TwoSetLimits::TURNTABLE, TwoSetLimits::HINT] {
+            for &(n_map, n_src) in &[(60usize, 6usize), (120, 12), (120, 20), (299, 6), (299, 10), (299, 20)] {
+                let world: Vec<Vec3> = constellation(5, n_map).into_iter().map(|p| Vec3::new(p.x * 4.0, p.y, p.z * 4.0)).collect();
+                // The fit used one map marker; the other markers of the frame are new dots with no
+                // partner (no early exit).
+                let m = RigidMatch { transform: Transform::default(), pairs: vec![(0, 0)], rms_mm: 0.1 };
+                let mut positions = vec![world[0]];
+                positions.extend(constellation(77, n_src).into_iter().map(|p| p + Vec3::new(900.0, 0.0, 0.0)));
+                let t0 = Instant::now();
+                for _ in 0..5 {
+                    let _ = second_set(&positions, &world, &m, &cfg, limits);
+                }
+                eprintln!("{limits:?}: map {n_map}, {n_src} unmatched: {:.2} ms", t0.elapsed().as_secs_f64() * 200.0);
+            }
+        }
     }
 }

@@ -89,7 +89,7 @@ pub struct TurntableFilter {
     pool: Vec<Vec3>,
     pooled_frames: usize,
     /// Held scanner: sensor_then <- sensor_now since the region was found
-    /// ([`DepthSource::set_sensor_motion`]); `None`: the sensor has not moved.
+    /// ([`DepthSource::set_sensor_motion`]); `None`: not measured (no table markers).
     motion: Option<scancraft_core::Transform>,
 }
 

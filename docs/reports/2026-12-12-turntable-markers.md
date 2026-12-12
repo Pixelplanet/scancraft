@@ -35,6 +35,8 @@ gave wrong poses in step 2 and passed the old "usable" check.
 
 ## 2. What changed
 
+(Items 2, 4 and 6 were revised after a code review: see §7.)
+
 **Two marker sets in turntable passes** (`crates/scancraft-markers/src/split.rs`, `SceneSplit`).
 This applies only when Motion is Turntable (continuous or step), and only to Marker and Global
 Marker tracking. Handheld passes build the same single map as before.
@@ -113,7 +115,7 @@ costs nothing where no table markers are in view.
 | tripod-0-s8 | 12 tracked, 0.26° / 1.8 mm | 10 tracked, 0.22° / 1.4 mm | 0.17° / 1.1 mm |
 | tripod-13-s8 | same (was **stuck**, 160°) | same (was stuck) | same |
 | tripod-26-s8 | same (was **stuck**, 176°) | same (was stuck) | same |
-| held-13-s8 | 0.25° / 1.7 mm, table **5.8 %** | 0.25° / 1.6 mm, 0.0 % | 0.36° / 2.2 mm |
+| held-13-s8 | 0.25° / 1.7 mm, table **5.8 %** (0.0 % after §7) | 0.25° / 1.6 mm, 0.0 % | 0.36° / 2.2 mm |
 | held-26-s8 | 0.25° / 1.7 mm, 0.0 % | 0.25° / 1.6 mm | 0.36° / 2.2 mm |
 
 ### Real turntable speed (`after\real-speed*.txt`)
@@ -218,9 +220,8 @@ Runs on this branch (release for the simulator crates):
   - The Cross Lines case uses a stand-in depth source, not the real laser triangulation.
   - Laser frame loss at the real turntable speed (42 lost of 150 on tripod-0, same as before the
     change) is a separate issue.
-- **held-13-s8 FF:** 5.8 % of the fused points are table. The crop follows the table markers
-  only once they say "moved" (5 frames). With steps, few new frames come in, so that takes a
-  while.
+- **held-13-s8 FF:** 5.8 % of the fused points were table. Fixed by the review round (§7):
+  the cause was a scene map polluted with copies of the table stickers, not the 3 mm limit.
 
 ## 6. Live test plan (USB first, then Wi-Fi)
 
@@ -269,3 +270,138 @@ What to bring back:
 - The project folders, or only the `capture.json` / `tracking.csv` of each pass.
 - A screenshot of the camera view with blue squares.
 - Anything where desk stickers stayed amber or green, or turntable stickers turned blue.
+
+## 7. Review fixes (2026-12-12, later)
+
+A code review of the change raised seven points. Each is below with its verdict and what was
+done. All new numbers are from the simulator, as before. Result files are in
+`C:\Projects\scancraft-eval\turntable-markers\after-review\`.
+`diff-vs-before-review.txt` there compares every Marker / GM line with `after\`.
+
+1. **A top taken from the marker layers can be a face of the object** (high). **Confirmed.**
+   Example: a box top with 4-5 stickers, 50 mm over a turntable with 6. `marker_layers` took the
+   box top for the turntable top, and the turntable's stickers became scene markers for good.
+   The scene pose then followed the turntable.
+   - **Fixed where the depth gives a region** (Full-field HD, VCSEL, Hybrid, and the Global
+     Marker capture, which now runs the region stage):
+     - The depth's region now replaces a region from the markers. Before, `set_region` only
+       filled an empty one.
+     - Scene markers and candidates seeded from the layers are flagged. Once the depth's region
+       is confirmed, any of them it puts on or above the turntable top leave the scene.
+     - With fewer than 4 scene markers left, the scene pose starts again.
+     - Tests: `layer_seeds_on_a_box_top_leave_the_scene_when_the_depth_region_comes` (split) and
+       `stickers_on_a_box_top_do_not_turn_the_turntables_markers_into_table_markers` (tracker,
+       rendered IR pairs, depth region from frame 3). The tracker test fails on the code
+       before the fix.
+   - **Not fixed without a depth region** (laser lines, where it often fails). From markers
+     alone, two situations look the same. In both, one rigid set of markers moves in the sensor
+     frame:
+     - a tripod over a turning turntable whose top was taken for the table;
+     - a held scanner swaying over a still turntable.
+
+     I first made these seeds soft, so that motion decides. In held laser runs that put 4 table
+     markers into the object map (`held-26-s8` Cross, map 16+4), and the fused points halved.
+     So the seeds stay hard there. This is a known limit: in laser modes, objects with 3 or
+     more stickers on a face parallel to the turntable.
+   - "Prefer the lower layer" is refuted. In the normal case (turntable top over the table) the
+     lower layer is the table. Every turntable sticker would then lie above the "top", and the
+     table's stickers would land on it.
+2. **The first frame waits for good with 3 stickers in the cylinder** (medium). **Confirmed.**
+   Finding 5 is the same issue.
+   - The first map now takes markers in tiers:
+     1. the Object / Unknown markers;
+     2. if those are fewer than 4, also the new zone `Zone::Rim` (level with the confirmed top,
+        outside the object's cylinder);
+     3. after `FIRST_FRAME_WAIT` (12) frames, every marker not known to be the table's.
+   - Test: `a_small_object_with_three_stickers_in_its_cylinder_starts_on_the_rim_markers`.
+     There are 3 stickers inside a 40 mm cylinder, 4 near the rim and 6 on the table. The pass
+     starts on frame 1. 28 of 30 frames are fixed within 0.5° / 2 mm, and the map holds
+     turntable stickers only. It fails before the fix.
+3. **Without a region, a weak turntable group could not take the pose back** (medium).
+   **Confirmed.**
+   - The group that carries the pose is now taken for the table's in either of two cases:
+     - the other group has `reloc_min_inliers` (6) markers, as before;
+     - the other group has 4-5 markers that are the same map markers (at least 3 shared) in
+       `TWO_SET_FRAMES` (5) checks in a row.
+   - Test: `without_a_region_a_weak_turntable_group_takes_the_pose_back_from_more_table_markers`.
+     It uses one marker layer (a thin turntable), 5 turntable and 8 table stickers. Relabelled
+     after 7 frames, then within 0.5° / 2 mm. It fails before the fix: the pass stays at "no
+     motion".
+4. **Scanner motion was compensated only above 3 mm / 1°, and switched off after one quiet
+   frame** (medium). **Confirmed as stated; refuted as the cause of the 5.8 %.**
+   - Fix:
+     - `scene_motion` now returns the measured scene pose from the first frame it is measured
+       (at least 4 markers, RMS 1 mm or less), however small.
+     - The "Scanner moved" flag has hysteresis: in after 5 frames beyond 3 mm / 1°, out after 5
+       frames within 1 mm / 0.3°.
+   - That alone left held-13-s8 at 5.8 %. The trace showed the real cause: while the held
+     scanner moved with fewer than 4 table markers in view, the scene pose was stale.
+     - New table stickers were added to the scene at positions computed with that stale pose
+       (40 scene markers for 13 stickers).
+     - Once the hand had moved beyond the near search's 8 mm gate, the scene fit never found
+       the table again. This showed up after the first fix: with no polluted copies left to
+       fit, held-13 at real speed in Global Marker step 2 went from 0.0 to 3.5 % table.
+   - Two more fixes:
+     - After the scanner moved, a frame with a stale scene pose neither adds scene markers nor
+       gives motion votes (`table_frame_valid`).
+     - A moved scanner whose near scene fit fails is located again in the whole scene map
+       (global registration, at least 4 inliers).
+   - Results: held-13-s8 FF and GM 5.8 → **0.0 %**; held-13-d0.26 GM step 2 stays 0.0 %.
+   - Test: `scene_motion_is_applied_however_small_and_the_moved_flag_has_hysteresis` covers
+     the 2 mm compensation, the hysteresis, no growth with a stale pose, and relocation after
+     a 25 mm jump. The last two asserts fail without their fixes.
+5. **A pass with no table markers could fail to start** (medium). Same as 2. **Confirmed and
+   fixed.**
+6. **A Global Marker capture can drop the turntable's markers when the object has stickers on a
+   flat top** (medium). **Confirmed and fixed by 1.** The capture runs the depth's region stage,
+   so the region is there from frame 3, and it re-judges the layer seeds.
+7. **The two-set search ran every frame in Global Marker step 2, where its result is thrown
+   away** (medium). **Confirmed.**
+   - It now runs every frame only in a turntable pass that builds its map, and never on a
+     stored map (`two_set_check_due`, tested).
+   - Measured the search (`two_set_search_cost`, ignored test, release), with 299 targets and
+     sources that have no partner:
+
+     | Sources | Cost |
+     | --- | --- |
+     | 6 | 2.6 ms |
+     | 10 | 8.5 ms |
+     | 20 | 50 ms |
+
+     The handheld hint did that every fourth frame. It is now bounded (`TwoSetLimits`):
+     - handheld hint: at most 120 targets and 12 sources, 1.5 ms or less;
+     - turntable passes: at most 150 targets and 16 sources, 0.1 ms with the simulator's
+       15-30 markers.
+8. **Checked and fine** (info). Agreed. The pipeline, slam, driver and app suites were re-run
+   (below).
+
+**Measured after the review fixes** (all Marker / GM lines of §3 re-run):
+- Every Turntable line is unchanged in pose error, bad and lost frames and map.
+- The table share changed in two places:
+  - held-13-s8 FF / GM: 5.8 → 0.0 %;
+  - tripod-26 GM step 2: 0.5 → 0.0 %.
+- Held laser runs fuse 6-12 % fewer points, because the crop now follows the table markers in
+  every frame. The vase error is unchanged (held-13-d0.06 Cross: 0.14 / 0.25 mm, was
+  0.14 / 0.28 mm).
+- The Handheld lines are unchanged.
+
+**One existing assertion changed:** in `zones_follow_the_turntable_top_and_the_cylinder`, a
+marker level with the top outside the cylinder is now `Zone::Rim`, not `Zone::Unclear`. A
+marker above the top outside the cylinder stays `Unclear` (new assert).
+
+**Runs on this branch after the fixes:**
+- `scancraft-markers`: 67 passed, 1 ignored (the cost measurement).
+- `scancraft-pipeline`:
+  - 26 unit tests passed, 2 ignored;
+  - integration tests: `global_marker_map` 2 (1 ignored), `laser_metro_prepared` 2,
+    `laser_pose_led` 3, `mock_turntable` 4, `parallel_frames` 1, `turntable_table_markers` 5.
+- `scancraft-slam`: 65 passed.
+- `scancraft-driver --lib -- --skip discovery`: 61 passed.
+- `cargo test -p scancraft --bins`: 601 passed, 24 ignored, 3 failed under load. These were
+  the known simulator capture tests, and each passed when run alone.
+
+**Live test plan addition (§6):** put 4 or more stickers on the top of a box-shaped object.
+- Full-field HD: within the first second the turntable's stickers must stay green, not turn
+  blue.
+- Cross Lines: they may turn blue. That is the known limit above; tracking then runs on the
+  box top alone.
