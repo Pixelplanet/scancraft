@@ -73,6 +73,16 @@ impl Default for SurfaceFilter {
     }
 }
 
+/// Share of the merge distance within which the height of a surfel does not matter when an
+/// observation picks its surfel: inside the band the laterally nearest one wins, so the frames of
+/// one piece of surface average into it. Beyond the band the excess costs `EXCESS_WEIGHT` times
+/// its length against the lateral distance, which keeps layers a millimetre or two apart separate.
+pub const MERGE_BAND_FRACTION: f32 = 0.35;
+/// See [`MERGE_BAND_FRACTION`].
+pub const EXCESS_WEIGHT: f32 = 2.0;
+/// Added to the score of a surfel outside the band, so every surfel inside the band wins first.
+const TIER_OUTSIDE: f32 = 100.0;
+
 /// Working distance (mm) behind the rotation term of the pose-spread rule: a change of the
 /// scanner's viewing direction by `θ` counts as `R * θ` mm of spread. 300 mm is the POP 4's
 /// typical working distance. A wrong pairing's sheet moves with the scanner under rotation, so
@@ -313,23 +323,12 @@ impl SurfaceModel {
     /// behaves exactly like [`insert`](Self::insert) (dense depth sources do not need the rule).
     pub fn insert_observed(&mut self, position: Vec3, normal: Vec3, view_cos: f32, view: Option<View>) -> Option<usize> {
         let key = self.key(position);
-        let [kx, ky, kz] = key;
-        let mut best: Option<(f32, u32)> = None;
-        for dx in -1..=1 {
-            for dy in -1..=1 {
-                for dz in -1..=1 {
-                    if let Some(&i) = self.cells.get(&[kx + dx, ky + dy, kz + dz]) {
-                        let d = self.surfels[i as usize].position.distance_squared(position);
-                        if best.is_none_or(|(bd, _)| d < bd) {
-                            best = Some((d, i));
-                        }
-                    }
-                }
-            }
-        }
-        let target = match best {
-            Some((d, i)) if d <= self.voxel_mm * self.voxel_mm => Some(i),
-            _ => self.merge_along_normal(position, normal).or_else(|| self.cells.get(&key).copied()),
+        let target = if self.filter.merge_along_normal_mm > 0.0 {
+            // Dense marker-placed depth: the column rule decides first, so frames are averaged
+            // instead of being sorted by height (see `merge_along_normal`).
+            self.merge_along_normal(position, normal).or_else(|| self.cells.get(&key).copied())
+        } else {
+            self.nearest_within_voxel(position, key).or_else(|| self.cells.get(&key).copied())
         };
         if let Some(i) = target {
             self.merge(i as usize, position, normal, view_cos, view);
@@ -366,6 +365,25 @@ impl SurfaceModel {
         Some(i)
     }
 
+    /// The nearest surfel within one voxel size (3D) of `position`.
+    fn nearest_within_voxel(&self, position: Vec3, key: [i32; 3]) -> Option<u32> {
+        let [kx, ky, kz] = key;
+        let mut best: Option<(f32, u32)> = None;
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    if let Some(&i) = self.cells.get(&[kx + dx, ky + dy, kz + dz]) {
+                        let d = self.surfels[i as usize].position.distance_squared(position);
+                        if best.is_none_or(|(bd, _)| d < bd) {
+                            best = Some((d, i));
+                        }
+                    }
+                }
+            }
+        }
+        best.filter(|&(d, _)| d <= self.voxel_mm * self.voxel_mm).map(|(_, i)| i)
+    }
+
     /// The surfel an observation belongs to under [`SurfaceFilter::merge_along_normal_mm`]: one
     /// facing the same way (normals within 60 degrees), at most the merge distance from the
     /// observation along its own normal and at most one voxel across it; the closest by
@@ -384,6 +402,7 @@ impl SurfaceModel {
         let steps = (reach / self.voxel_mm).ceil() as i32;
         let across_max = self.voxel_mm * self.voxel_mm;
         let along_scale = self.voxel_mm / reach;
+        let band = MERGE_BAND_FRACTION * reach;
         let mut best: Option<(f32, u32)> = None;
         let consider = |i: u32, best: &mut Option<(f32, u32)>| {
             let s = &self.surfels[i as usize];
@@ -399,29 +418,44 @@ impl SurfaceModel {
             if across > across_max {
                 return;
             }
-            let score = across + (along * along_scale).powi(2);
+            // Inside the band only the lateral distance counts; a surfel inside always beats one
+            // outside, which is then judged by lateral distance plus how far outside it is.
+            let excess = (along.abs() - band).max(0.0);
+            let score = if excess == 0.0 { across } else { TIER_OUTSIDE + across + (EXCESS_WEIGHT * excess).powi(2) + (along * along_scale).powi(2) * 1e-3 };
             if best.is_none_or(|(b, _)| score < b) {
                 *best = Some((score, i));
             }
         };
         const CROSS: [[i32; 3]; 7] = [[0, 0, 0], [1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]];
-        for k in -steps..=steps {
-            let [kx, ky, kz] = self.key(position + n * (k as f32 * self.voxel_mm));
-            if k == 0 {
-                for dx in -1..=1 {
-                    for dy in -1..=1 {
-                        for dz in -1..=1 {
-                            if let Some(&i) = self.cells.get(&[kx + dx, ky + dy, kz + dz]) {
-                                consider(i, &mut best);
-                            }
+        // The voxels around the observation first. The probes further out then follow the normal
+        // of the nearest surfel found there: an observed normal is noisy (about 17 degrees on
+        // Full-field depth), a probe line along it leaves the surface's column a few tenths of a
+        // millimetre off after two voxels, misses the surfel there and starts a layer of its own.
+        let [kx, ky, kz] = self.key(position);
+        let mut nearest: Option<(f32, Vec3)> = None;
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    if let Some(&i) = self.cells.get(&[kx + dx, ky + dy, kz + dz]) {
+                        consider(i, &mut best);
+                        let s = &self.surfels[i as usize];
+                        let d = s.position.distance_squared(position);
+                        if s.normal.dot(n) >= 0.5 && nearest.is_none_or(|(b, _)| d < b) {
+                            nearest = Some((d, s.normal));
                         }
                     }
                 }
-            } else {
-                for [dx, dy, dz] in CROSS {
-                    if let Some(&i) = self.cells.get(&[kx + dx, ky + dy, kz + dz]) {
-                        consider(i, &mut best);
-                    }
+            }
+        }
+        let axis = match nearest {
+            Some((_, sn)) => if sn.dot(n) < 0.0 { -sn } else { sn },
+            None => n,
+        };
+        for k in (-steps..=steps).filter(|&k| k != 0) {
+            let [kx, ky, kz] = self.key(position + axis * (k as f32 * self.voxel_mm));
+            for [dx, dy, dz] in CROSS {
+                if let Some(&i) = self.cells.get(&[kx + dx, ky + dy, kz + dz]) {
+                    consider(i, &mut best);
                 }
             }
         }
