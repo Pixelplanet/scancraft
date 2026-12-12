@@ -88,13 +88,12 @@ is Windows-only. macOS has not been tried.
 integrated graphics is enough. A POP 4 is optional: the simulator and imported scans work without
 one.
 
-**Prebuilt:** on the [Releases page](https://github.com/Pixelplanet/scancraft/releases), take the
-newest entry named *ScanCraft …*. The *Test data* and *AI models* entries are downloads that the
-tests and the app fetch themselves. The current build, the 0.3.0 test build of 2026-12-01,
-connects over **Wi-Fi only** and is far behind this README. It has none of the December work: no
-USB, no scanner buttons, no new Scan Setup. Until the next release,
-[build from source](#build-from-source) for the current state. The program is not code-signed, so
-Windows SmartScreen may ask for confirmation (*More info → Run anyway*).
+**Prebuilt:** there is no current release. The older test builds were withdrawn on 2026-12-12:
+they contained a decoder under a licence that does not fit this project (it has been replaced).
+The next release will appear on the [Releases page](https://github.com/Pixelplanet/scancraft/releases)
+as *ScanCraft …* with an installer and a portable zip. Until then,
+[build from source](#build-from-source). The *Test data* and *AI models* entries on that page are
+downloads that the tests and the app fetch themselves.
 
 **Try it without a scanner:**
 
