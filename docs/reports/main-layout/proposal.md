@@ -687,3 +687,11 @@ Made as in §8 (`mode:CrossLines/Marker` for the laser mode; `addproject:` three
 - The list above the Camera View is as wide as the card (see 13.1).
 - The vertical free part is not measured (the ribbon is outside the viewport; the navigation bar at the bottom is not counted).
 - Comments about "Same Position" remain in the tracker, pipeline, replay and capture-record code and docs that describe the seeded-session support kept for old recordings.
+
+### 13.6 Test run
+
+`cargo test -p scancraft --bins`: 637 tests (24 ignored). Full runs on this 6-core Linux sandbox had
+5-7 load-flaky simulator-capture failures each time (a different set every run: "timed out waiting
+for frames to be tracked", "the scanner stopped sending frames"); every one passed when rerun alone,
+and a run with `--test-threads=3` left 608 passed + 5 of those. `cargo test -p scancraft-ui` 21 passed,
+`cargo test -p scancraft-render` 15 passed (2 new), `cargo check --workspace --all-targets` clean.
