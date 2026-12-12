@@ -89,6 +89,8 @@ pub struct TurntableFilter {
     // Keep the region used for marker classification stable when correcting the fusion crop.
     defer_lines: bool,
     line_region: Option<TurntableRegion>,
+    // Initial cylinder frame <- marker world. A seeded pass need not start at identity.
+    line_anchor: Option<scancraft_core::Transform>,
     pool: Vec<Vec3>,
     pooled_frames: usize,
     /// Held scanner: sensor_then <- sensor_now since the region was found
@@ -98,7 +100,7 @@ pub struct TurntableFilter {
 
 impl TurntableFilter {
     pub fn new(inner: Box<dyn DepthSource>, config: TurntableConfig) -> Self {
-        Self { inner, config, region: None, defer_lines: false, line_region: None, pool: Vec::new(), pooled_frames: 0, motion: None }
+        Self { inner, config, region: None, defer_lines: false, line_region: None, line_anchor: None, pool: Vec::new(), pooled_frames: 0, motion: None }
     }
 
     pub(crate) fn defer_lines(&mut self) {
@@ -139,7 +141,7 @@ impl DepthSource for TurntableFilter {
         self.motion = motion;
     }
 
-    fn crop_lines(&mut self, cloud: &mut PointCloud, markers: &scancraft_markers::MarkerTracker, _pose: scancraft_core::Transform) {
+    fn crop_lines(&mut self, cloud: &mut PointCloud, markers: &scancraft_markers::MarkerTracker, pose: scancraft_core::Transform) {
         if !self.defer_lines {
             return;
         }
@@ -147,8 +149,22 @@ impl DepthSource for TurntableFilter {
         if self.line_region.is_none() && self.motion.is_some() {
             self.line_region = table_correction(initial, &markers.scene_markers(), &self.config);
         }
-        let region = self.line_region.unwrap_or(initial);
-        *cloud = PointCloud::from_points(cloud.points.iter().copied().filter(|p| self.keeps(&region, Vec3::from(p.position))).collect());
+        let mut region = self.line_region.unwrap_or(initial);
+        // A handful of stripes only samples the near side. Allow the same margin
+        // on the unseen side, and do not infer a ceiling from a partial sweep.
+        if self.config.radius_mm.is_none() {
+            region.radius_mm = (region.radius_mm + self.config.auto_margin_mm).min(self.config.max_radius_mm);
+        }
+        if self.config.height_mm.is_none() {
+            region.height_mm = region.height_mm.max(self.config.max_radius_mm);
+        }
+        // The object can move relative to the table even when the scanner is still.
+        // Use the current fixed marker pose, including when table markers go out of view.
+        let anchor = *self.line_anchor.get_or_insert_with(|| crate::compose(&self.motion.unwrap_or_default(), &pose.inverse()));
+        let to_crop = crate::compose(&anchor, &pose);
+        *cloud = PointCloud::from_points(cloud.points.iter().copied()
+            .filter(|p| region.contains(to_crop.transform_point3(Vec3::from(p.position))))
+            .collect());
     }
 
     fn turntable_region(&self) -> Option<TurntableRegion> {
@@ -499,6 +515,27 @@ mod tests {
     }
 
     const STEP: f32 = 0.035; // 2 degrees per frame
+
+    #[test]
+    fn marker_lines_keep_the_same_part_when_scanner_and_platter_both_move() {
+        let region = TurntableRegion { normal: Vec3::Z, offset: -50., center: Vec3::new(0., 300., -50.),
+            radius_mm: 50., height_mm: 80., plane_margin_mm: 3. };
+        let mut filter = TurntableFilter::new(Box::new(OnDeviceDepth::new(150.0, 600.0)), TurntableConfig::default()).with_region(region);
+        filter.defer_lines();
+        let tracker = scancraft_markers::MarkerTracker::new(Default::default());
+        let seed = Transform::from_rotation_translation(Quat::IDENTITY, Vec3::X * 150.);
+        let moved = Transform::from_rotation_translation(Quat::from_rotation_z(0.65), Vec3::X * 110.);
+        for pose in [seed, crate::compose(&seed, &moved)] {
+            let view = crate::compose(&pose.inverse(), &seed);
+            let mut cloud = PointCloud::new();
+            for p in [region.center, region.center + Vec3::Z * 40.] {
+                cloud.push(scancraft_core::Point3D::new(view.transform_point3(p).to_array()));
+            }
+            filter.crop_lines(&mut cloud, &tracker, pose);
+            assert_eq!(cloud.len(), 1);
+            assert!(Vec3::from(cloud.points[0].position).distance(view.transform_point3(region.center + Vec3::Z * 40.)) < 0.01);
+        }
+    }
 
     #[test]
     fn laser_face_cannot_cut_off_the_object_above_stationary_stickers() {

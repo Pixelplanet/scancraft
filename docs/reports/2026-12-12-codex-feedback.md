@@ -31,3 +31,46 @@ After correction, pass 4 finished at 116,049 points with one lost frame. The las
 row added 43 voxels (115,978 running total). Against live, median pose change was
 0 mm, maximum 4.290 mm / 0.981 degrees, with 15 changed states. A table plane is
 a lower bound. Check for inclusion of the rotating support on the actual part.
+
+## 2. Simultaneous scanner motion and rotation
+
+In pass 6 the first stripes produced a 79.6 mm radius and 82.5 mm ceiling.
+Crops 600–799 retained a mean 295 of 2,223 points and 74 were empty. Pass 5
+had a 56.2 mm radius and 72.3 mm ceiling. It also lost 173 frames and saved
+only five map markers. A crop in the table frame can miss a part rotating
+off-centre and can lag a moving scanner as stationary stickers leave the view.
+
+The marker laser path now anchors the crop at the first fixed pose and transforms
+points with the current object pose. This includes seeded maps. Partial stripes
+get a second margin on the unseen side and an automatic height at least as large
+as the configured maximum radius. User dimensions still win. The regression
+moves both the sensor and platter with a nonidentity starting pose.
+
+Slow turning has a separate failure mode. Updating an ambiguous map pulls moving
+stickers toward the table fit before groups separate. With five moving and eight
+stationary stickers at 0.06 degrees/frame the old code had 1.103 degrees maximum
+error in the final 50 frames. Keep the ambiguous baseline and require one degree
+of relative angular travel on a recurring weak group instead of five consecutive
+fits. Three common marker IDs establish continuity across short gaps. The test
+now passes below one degree. A 180-frame handheld orbit over a static set never
+suggests Turntable. The existing per-marker displacement vote in split.rs already
+measures motion from the first sighting. The consecutive-fit gate was in tracker.rs.
+
+| Logged replay | Baseline final points | Final points | Lost before / after | Tracking with zero inliers before / after |
+| --- | ---: | ---: | ---: | ---: |
+| 4 | 11,043 | 116,080 | 13 / 0 | 623 / 0 |
+| 5 | 67,361 | 95,748 | 173 / 20 | 0 / 0 |
+| 6 | 82,271 | 143,146 | 27 / 1 | 172 / 150 |
+
+The final pass 4 row still added 33 voxels. Median pose translation differences
+against live were 5.02, 229.80 and 2.35 mm respectively. Pass 5 took a different
+trajectory. As an independent consistency check, rigidly register each replay to
+pass 6 (proper principal-axis starts, 40 iterations of point ICP trimmed at 78%,
+every 95th source and 10th target, then measure all points). Median nearest
+distances to pass 6 were 0.61 mm for pass 4 and 0.31 mm for pass 5. The reverse
+medians were 0.88 and 0.49 mm. There is no ground truth here. The fast scan still
+has empty frames and coverage is not proven complete. Check the back, base,
+double surfaces and unwanted rotating support on the same part at both speeds.
+
+Release suites passed for markers (69) and pipeline (28 unit, 17 integration),
+including handheld, stepped and stationary-table marker simulations.

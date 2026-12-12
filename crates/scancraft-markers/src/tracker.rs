@@ -373,18 +373,15 @@ pub struct MarkerTracker {
     split: Option<SceneSplit>,
     /// One bit per recent frame that showed a second rigid marker group (`FrameReport::two_sets`).
     two_set_bits: u32,
-    /// Turntable passes: frames in a row in which the group carrying the pose kept the table still
-    /// while a weak second group (fewer than `reloc_min_inliers`) of the same map markers moved,
-    /// and the map ids of that group in the last of them.
-    two_set_streak: (u32, Vec<u32>),
+    /// Last weak secondary fit, identified by stable map ids and the relative rotation
+    /// between the two fits. A brief occlusion need not erase a slow turn.
+    weak_turn: Option<(u64, Vec<u32>, glam::Quat)>,
     /// Turntable passes: frames the first map waited for enough markers in the zones it may take.
     first_frame_waits: u32,
 }
 
-/// Frames in a row a weak second group (at least `fixed_min_inliers`, fewer than
-/// `reloc_min_inliers`) must move away from a pose that keeps the table still before its markers
-/// are taken for the turntable's and the carrying group's for the table's.
-pub const TWO_SET_FRAMES: u32 = 5;
+/// Angular travel between independent fits of the same weak marker group.
+const WEAK_TURN_DEG: f32 = 1.0;
 
 /// Frames the first map of a turntable pass waits for `fixed_min_inliers` markers on the
 /// turntable (or its rim) before it takes every marker not known to be the table's.
@@ -644,7 +641,7 @@ impl MarkerTracker {
             marker_dots: Vec::new(),
             split: None,
             two_set_bits: 0,
-            two_set_streak: (0, Vec::new()),
+            weak_turn: None,
             first_frame_waits: 0,
         }
     }
@@ -1092,29 +1089,27 @@ impl MarkerTracker {
             (Some(split), Some(b)) if self.mode == MapMode::Build => {
                 let (a_still, b_still) = (split.keeps_table_still(&m.transform, 2.0, 0.7), split.keeps_table_still(&b.transform, 2.0, 0.7));
                 // (static group, its pose, the other group's pose)
-                // The group carrying the pose is taken for the table's only against a strong other
-                // group, or against a weaker one (at least `fixed_min_inliers`) made of the same
-                // map markers for `TWO_SET_FRAMES` frames in a row: on a still turntable a chance
-                // match of four markers must not move the turntable's markers out of the map, but
-                // 4-5 turntable stickers in view must not leave the pass at "no motion" either
-                // (before the 2026-12-12 review they did, with more table markers in view and no
-                // turntable region).
+                // Compare rotations in the two maps. Sensor rotation cancels, including
+                // for a handheld scanner. A single chance fit cannot confirm a weak group.
                 let carrying_is_table = matches!((a_still, b_still), (Some(true), Some(false)));
-                let weak_streak = if carrying_is_table && b.inliers() < self.config.reloc_min_inliers {
+                let mut turned = false;
+                if carrying_is_table && b.inliers() < self.config.reloc_min_inliers {
                     let ids: Vec<u32> = b.pairs.iter().map(|&(_, t)| map.markers[t].id).collect();
-                    let (count, last) = &self.two_set_streak;
-                    // The same group again: at least three of its map markers were in the last one.
-                    let same = ids.iter().filter(|id| last.contains(id)).count() >= 3;
-                    let count = if same { count + 1 } else { 1 };
-                    self.two_set_streak = (count, ids);
-                    count
+                    let relative = (b.transform.rotation * m.transform.rotation.conjugate()).normalize();
+                    if let Some((seen, _, start)) = self.weak_turn.as_mut().filter(|(seen, last, _)| {
+                        self.frames_seen.saturating_sub(*seen) <= 30 && ids.iter().filter(|id| last.contains(id)).count() >= 3
+                    }) {
+                        *seen = self.frames_seen;
+                        turned = start.angle_between(relative).abs().to_degrees() >= WEAK_TURN_DEG;
+                    } else {
+                        self.weak_turn = Some((self.frames_seen, ids, relative));
+                    }
                 } else {
-                    self.two_set_streak = (0, Vec::new());
-                    0
-                };
+                    self.weak_turn = None;
+                }
                 let static_group = match (a_still, b_still) {
-                    (Some(true), Some(false)) if b.inliers() >= self.config.reloc_min_inliers || weak_streak >= TWO_SET_FRAMES => {
-                        self.two_set_streak = (0, Vec::new());
+                    (Some(true), Some(false)) if b.inliers() >= self.config.reloc_min_inliers || turned => {
+                        self.weak_turn = None;
                         Some((m.clone(), b.transform))
                     }
                     (Some(false), Some(true)) => Some((b.clone(), m.transform)),
@@ -1279,7 +1274,10 @@ impl MarkerTracker {
             for &(s, t) in &m.pairs {
                 matched[s] = true;
                 obs.push((ids[t], markers[s].position));
-                if self.mode == MapMode::Build {
+                // A mixed map must retain a baseline for slow motion. Averaging the
+                // turning stickers into a still table fit erases part of their travel.
+                let ambiguous = self.split.as_ref().is_some_and(|split| !split.report().region && split.report().relabelled == 0);
+                if self.mode == MapMode::Build && !ambiguous {
                     map.observe(t, m.transform.transform_point3(markers[s].position), markers[s].diameter_mm);
                 }
             }
@@ -2405,6 +2403,30 @@ pub(crate) mod tests {
         assert!(tracker.report().split.is_some_and(|r| r.relabelled >= 6), "{:?}", tracker.report().split);
         let map = tracker.map().lock().unwrap().positions();
         assert!(map.iter().all(|q| turntable.iter().any(|p| p.distance(*q) < 2.0)), "only turntable stickers left in the map: {} markers", map.len());
+    }
+
+    #[test]
+    fn a_slow_turn_separates_even_with_only_five_turning_stickers() {
+        let moving = ring(11, 5, 300.0, 35.0, 85.0, &[]);
+        let fixed = ring(12, 8, 300.0, 100.0, 130.0, &moving);
+        let mut tracker = split_tracker();
+        let steps = turntable_run(&mut tracker, &moving, &fixed, 200, 0.06, None);
+        let (deg, _, n) = fixed_errors(&steps[150..], &origin(&steps));
+        assert!(n >= 40 && deg < 1., "{n} fixed, {deg} degrees");
+    }
+
+    #[test]
+    fn a_handheld_orbit_of_static_stickers_never_suggests_a_turntable() {
+        let scene = ring(12, 16, 300.0, 35.0, 125.0, &[]);
+        let mut tracker = MarkerTracker::new(MarkerTrackerConfig { right_cx_offset: Some(OFFSET), ..Default::default() });
+        let mut last = Transform::default();
+        for k in 0..180 {
+            let frame = render(&scene, &turned(k as f32 * 0.2), k);
+            if let Some(h) = tracker.estimate(&frame, &last) {
+                last = h.pose;
+            }
+            assert!(!tracker.report().two_sets, "false motion at {k}");
+        }
     }
 
     #[test]
