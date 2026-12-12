@@ -1372,7 +1372,7 @@ scanning logic. Inputs: `docs/guides/adding-a-scanner.md`, the conformance kit, 
 `scancraft-driver` capability types. Output: a list of what moves behind the driver interface and
 what stays generic, then the refactor.
 
-### 4.13 Published builds that contain the old GPL-derived QuickLZ decoder (2026-12-12) — user decision open
+### 4.13 Published builds that contain the old GPL-derived QuickLZ decoder (2026-12-12) — releases deleted
 
 Until branch `agent/qlz-replace`, `crates/scancraft-driver-revopoint/src/quicklz.rs` was a close
 translation of the GPL QuickLZ 1.5.0 C decoder, linked into every build under an MIT/Apache-only
@@ -1380,5 +1380,10 @@ notice. Published assets built with it: `v0.1.0-2026-11-17` (`scancraft-0.1.0-wi
 `v0.2.0` (`scancraft-0.2.0-windows-x64.zip`, `ScanCraft-Setup-0.2.0.exe`),
 `test-0.3.0-2026-12-01` (`scancraft-0.3.0-windows-x64.zip`, `ScanCraft-Setup-0.3.0.exe`) and the
 draft `build-fffda02` (Windows zip and setup, `scancraft-0.3.0-linux-x64.tar.gz`), plus any local
-dev builds. The user decides: replace them with rebuilt assets (and delete the drafts), or add a
-GPL notice for QuickLZ 1.5.0 to them. No code change needed.
+dev builds.
+
+**Done 2026-12-12 (user decision):** the four releases and their assets were deleted; their git
+tags stay (they only mark source commits). Still on GitHub: the workflow artifacts of the
+2026-12-01..03 runs on `main` and `dev` (`scancraft-windows-*`, built from the old decoder;
+they expire after 90 days unless deleted). The next release, from `main` with the new decoder,
+replaces them.
