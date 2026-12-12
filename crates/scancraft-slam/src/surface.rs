@@ -936,8 +936,7 @@ mod tests {
                 for j in 0..40 {
                     // a frame-specific lateral sampling of both sheets
                     let (x, z) = (i as f32 * 0.3 + (f % 7) as f32 * 0.043, j as f32 * 0.3 + (f % 5) as f32 * 0.051);
-                    for (layer, y0) in [100.0, 100.0 + gap].into_iter().enumerate() {
-                        let _ = layer;
+                    for y0 in [100.0, 100.0 + gap] {
                         m.insert(Vec3::new(x, y0 + common + gauss() * noise, z), -Vec3::Y, 1.0);
                     }
                 }

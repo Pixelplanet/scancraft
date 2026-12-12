@@ -145,6 +145,10 @@ never merged (normal agreement), covered by the old unit test and the new scene 
 - The real scan was not replayed (private). Expected from the synthetic: depth/noise from about 1.7 to
   about 5-6.5 (the plain mean of the real frames is 9.7); real frames add noise sources the synthetic
   input lacks.
+- **Layers 1-2 mm apart** (the brief's "back of a slot"): both sheets stay (slot floor, the 1.5 mm
+  two-sheet case above), but sheets closer than the merge distance still pull each other by 0.2-0.3 mm
+  at 0.32 mm pixel noise (old rule 0.4-0.5 mm). The merge distance is shared with the frame-offset
+  tolerance, so tightening it needs the real recording to pick a value.
 - Per-surfel noise of young surfels (born late in a gap) stays higher; a per-cell median over 2-3
   surfels is sensitive to them (median 6.3 against mean 6.6).
 
@@ -164,3 +168,14 @@ never merged (normal agreement), covered by the old unit test and the new scene 
   `scancraft-splat` could not be built here (the `train_splat` example's LTO build was killed by the
   sandbox's 13 GB memory limit), and it does not depend on the slam crate either.
 - `tools/eval/run.sh --quick` base vs branch: no number differs (§4).
+
+## 8. Review round (run 2)
+
+The review's result.md did not reach this run (not in the message, the sandbox or on the remote), so
+there were no findings to work from. Instead the diff was read again for correctness and cost. Found
+and changed: only a leftover no-op (`let _ = layer`) in the two-sheet test helper. Noted, not changed:
+a `Vec` is allocated per dense-mode insertion (about 1.5 us per observation in all, measured in §2,
+background thread; a scratch buffer would need `&mut self` in the lookup for a gain below the noise of
+the measurement), and the second probe ring (98 more voxel lookups) runs only for an observation with
+no surfel around it, i.e. when new surface is created. Tests re-run: `fine_relief_fusion`,
+`scancraft-slam`, `scancraft-pipeline` pass. If the review had findings, send its text again.
