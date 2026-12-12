@@ -88,11 +88,14 @@ pub struct TurntableFilter {
     region: Option<TurntableRegion>,
     pool: Vec<Vec3>,
     pooled_frames: usize,
+    /// Held scanner: sensor_then <- sensor_now since the region was found
+    /// ([`DepthSource::set_sensor_motion`]); `None`: not measured (no table markers).
+    motion: Option<scancraft_core::Transform>,
 }
 
 impl TurntableFilter {
     pub fn new(inner: Box<dyn DepthSource>, config: TurntableConfig) -> Self {
-        Self { inner, config, region: None, pool: Vec::new(), pooled_frames: 0 }
+        Self { inner, config, region: None, pool: Vec::new(), pooled_frames: 0, motion: None }
     }
 
     /// Uses a known capture volume instead of estimating one (e.g. adjusted by the user).
@@ -105,6 +108,15 @@ impl TurntableFilter {
     pub fn region(&self) -> Option<&TurntableRegion> {
         self.region.as_ref()
     }
+
+    /// The capture volume in the current sensor frame's terms: `contains` for a point of this
+    /// frame (the region moved by the sensor's motion since it was found).
+    fn keeps(&self, region: &TurntableRegion, p: Vec3) -> bool {
+        match &self.motion {
+            Some(m) => region.contains(m.transform_point3(p)),
+            None => region.contains(p),
+        }
+    }
 }
 
 impl DepthSource for TurntableFilter {
@@ -114,6 +126,10 @@ impl DepthSource for TurntableFilter {
 
     fn sensor_static(&self) -> bool {
         true
+    }
+
+    fn set_sensor_motion(&mut self, motion: Option<scancraft_core::Transform>) {
+        self.motion = motion;
     }
 
     fn turntable_region(&self) -> Option<TurntableRegion> {
@@ -170,7 +186,7 @@ impl DepthSource for TurntableFilter {
         let region = self.region?;
         let cloud = self.inner.cloud_of_depth(depth)?;
         let mut kept = PointCloud::new();
-        for p in cloud.points.iter().filter(|p| region.contains(Vec3::from(p.position))) {
+        for p in cloud.points.iter().filter(|p| self.keeps(&region, Vec3::from(p.position))) {
             kept.push(*p);
         }
         Some(kept)
@@ -204,7 +220,7 @@ impl DepthSource for TurntableFilter {
         }
         let region = self.region?;
         let mut cloud = PointCloud::new();
-        for p in geometry.cloud.points.iter().filter(|p| region.contains(Vec3::from(p.position))) {
+        for p in geometry.cloud.points.iter().filter(|p| self.keeps(&region, Vec3::from(p.position))) {
             cloud.push(*p);
         }
         Some(FrameGeometry { cloud, depth: geometry.depth })

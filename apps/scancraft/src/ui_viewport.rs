@@ -334,7 +334,11 @@ pub fn central(app: &mut ScanCraftApp, root: &mut egui::Ui) {
                 Some((t.agent_busy, "Re-locating…".to_string()))
             }
             (None, Capture::Running) if ai_pill.is_some() => ai_pill.map(|m| (t.warning, m)),
-            (None, Capture::Running) => match tracking_pill_locating(app.tracking.as_ref(), &app.scan_config, app.locate_by_markers) {
+            (None, Capture::Running) => match marker_groups_pill(app.overlay.as_ref(), app.tracking.as_ref(), &app.scan_config, true)
+                .map(|m| (Tone::Warning, m))
+                .or_else(|| tracking_pill_locating(app.tracking.as_ref(), &app.scan_config, app.locate_by_markers))
+                .or_else(|| marker_groups_pill(app.overlay.as_ref(), app.tracking.as_ref(), &app.scan_config, false).map(|m| (Tone::Warning, m)))
+            {
                 Some((Tone::Error, text)) => Some((t.error, with_calibration_progress(text, app.tracking.as_ref()))),
                 Some((_, text)) => Some((t.warning, with_calibration_progress(text, app.tracking.as_ref()))),
                 None => Some((t.error, format!("Recording · {}", app.active_pass.map(|i| format!("Pass {i}")).unwrap_or_default()))),
@@ -1411,6 +1415,11 @@ fn marker_colours(t: &Tokens) -> (egui::Color32, egui::Color32, egui::Color32) {
     (t.agent_ok, t.warning, t.text_dim)
 }
 
+/// Table markers under a turntable (`OverlayKind::Fixed`).
+fn fixed_marker_colour(t: &Tokens) -> egui::Color32 {
+    t.accent
+}
+
 /// The dots of the last frame over the IR image shown in `r`: green rings for markers that
 /// carried the pose, amber for triangulated markers that did not, grey outlines for dots seen in
 /// this image only.
@@ -1428,8 +1437,9 @@ fn paint_marker_dots(painter: &egui::Painter, r: Rect, o: &scancraft_pipeline::I
     let mut points: Vec<_> = o.points.iter().collect();
     points.sort_by_key(|p| match p.kind {
         OverlayKind::Detected => 0,
-        OverlayKind::Triangulated => 1,
-        OverlayKind::Tracking => 2,
+        OverlayKind::Fixed => 1,
+        OverlayKind::Triangulated => 2,
+        OverlayKind::Tracking => 3,
     });
     for p in points {
         let c = pos2(r.left() + p.x * sx, r.top() + p.y * sy);
@@ -1446,6 +1456,12 @@ fn paint_marker_dots(painter: &egui::Painter, r: Rect, o: &scancraft_pipeline::I
             }
             OverlayKind::Detected => {
                 painter.circle_stroke(c, radius, egui::Stroke::new(1.0, grey));
+            }
+            // A table marker under a turntable: recognised, not used for the object (a square,
+            // so it reads apart from the rings without relying on colour).
+            OverlayKind::Fixed => {
+                let half = radius * 0.85;
+                painter.rect_stroke(Rect::from_center_size(c, vec2(2.0 * half, 2.0 * half)), 0.0, egui::Stroke::new(1.5, fixed_marker_colour(&t)), egui::StrokeKind::Middle);
             }
         }
     }
@@ -1464,9 +1480,15 @@ fn marker_legend(ui: &mut egui::Ui, o: &scancraft_pipeline::ImageOverlay) -> Leg
     let tracking = o.count(OverlayKind::Tracking);
     let triangulated = o.count(OverlayKind::Triangulated);
     let seen = o.points.len();
+    // Turntable passes: the table's markers, recognised and left out of the object's pose.
+    let table = o.sets.map(|s| s.table);
     let text_w = |s: String, f: egui::FontId| painter.layout_no_wrap(s, f, t.text).size().x;
     let items_w = |unused: &str| -> f32 {
-        [format!("{tracking} tracking"), format!("{triangulated} {unused}"), format!("{seen} seen")].into_iter().map(|s| 12.0 + text_w(s, font.clone()) + t.space_10).sum()
+        let mut items = vec![format!("{tracking} tracking"), format!("{triangulated} {unused}"), format!("{seen} seen")];
+        if let Some(n) = table {
+            items.insert(1, format!("{n} table"));
+        }
+        items.into_iter().map(|s| 12.0 + text_w(s, font.clone()) + t.space_10).sum()
     };
     let full_w = t.space_6 + text_w("Markers".into(), fonts::semibold(t.font_small)) + t.space_10 + items_w("in 3D, unused");
     let compact = full_w > rect.width();
@@ -1477,11 +1499,22 @@ fn marker_legend(ui: &mut egui::Ui, o: &scancraft_pipeline::ImageOverlay) -> Leg
     }
     let unused = if compact { "unused" } else { "in 3D, unused" };
     let mut ink_right = x;
-    for (n, label, colour, filled) in [(tracking, "tracking", green, true), (triangulated, unused, amber, false), (seen, "seen", grey, false)] {
-        if filled {
-            painter.circle_stroke(pos2(x + 4.0, cy), 4.0, egui::Stroke::new(2.0, colour));
-        } else {
-            painter.circle_stroke(pos2(x + 4.0, cy), 4.0, egui::Stroke::new(1.5, colour));
+    // (count, label, colour, symbol: 0 bold ring, 1 ring, 2 square)
+    let mut items = vec![(tracking, "tracking", green, 0), (triangulated, unused, amber, 1), (seen, "seen", grey, 1)];
+    if let Some(n) = table {
+        items.insert(1, (n, "table", fixed_marker_colour(&t), 2));
+    }
+    for (n, label, colour, symbol) in items {
+        match symbol {
+            0 => {
+                painter.circle_stroke(pos2(x + 4.0, cy), 4.0, egui::Stroke::new(2.0, colour));
+            }
+            1 => {
+                painter.circle_stroke(pos2(x + 4.0, cy), 4.0, egui::Stroke::new(1.5, colour));
+            }
+            _ => {
+                painter.rect_stroke(Rect::from_center_size(pos2(x + 4.0, cy), vec2(7.0, 7.0)), 0.0, egui::Stroke::new(1.5, colour), egui::StrokeKind::Middle);
+            }
         }
         let r = painter.text(pos2(x + 12.0, cy), egui::Align2::LEFT_CENTER, format!("{n} {label}"), font.clone(), t.text_dim);
         ink_right = r.right();
@@ -1492,6 +1525,12 @@ fn marker_legend(ui: &mut egui::Ui, o: &scancraft_pipeline::ImageOverlay) -> Leg
     let mut tip = format!(
         "{tracking} of {seen} dots in the left IR image carry this frame's pose (green).\n{triangulated} more were triangulated but not used (amber); the rest were seen by one camera only (grey).\nMarker map: {map_size} markers, {matched} matched this frame."
     );
+    if let Some(sets) = o.sets {
+        tip.push_str(&format!(
+            "\n{} markers on the table under the turntable (blue squares) are recognised and kept out of the object's pose and map ({} table markers known).",
+            sets.table, sets.table_known
+        ));
+    }
     if o.stale {
         tip.push_str("\nThe scanner repeated the previous IR image: no new marker observation this frame.");
     }
@@ -1621,6 +1660,45 @@ pub(crate) fn waiting_for(config: &scancraft_driver::ScanConfig, pose_without_po
     })
 }
 
+/// Turntable marker passes: the markers in view are only the table's (fewer than four on the
+/// turntable, three or more on the table) while no pose comes.
+pub(crate) const ONLY_TABLE_MARKERS: &str = "Only table markers in view · aim at the turntable's markers";
+/// Turntable marker passes waiting for the turntable to be found in the depth.
+pub(crate) const FINDING_TURNTABLE: &str = "Finding the turntable · keep it and the object in view";
+/// Turntable marker passes: the table's markers moved in the image (a held or knocked scanner).
+pub(crate) const SCANNER_MOVED: &str = "Scanner moved · the turntable area follows the table markers";
+/// Handheld marker passes whose markers move as two rigid groups.
+pub(crate) const TWO_MARKER_GROUPS: &str = "Markers move in two groups · for a turntable set Motion to Turntable";
+
+/// What the marker groups of a marker pass ask of the user (`overlay` from the marker tracker).
+/// `urgent`: messages that come before the tracking pill (no pose without them); otherwise hints
+/// shown only when tracking has nothing to say.
+pub(crate) fn marker_groups_pill(
+    overlay: Option<&scancraft_pipeline::ImageOverlay>,
+    status: Option<&scancraft_slam::TrackingStatus>,
+    config: &scancraft_driver::ScanConfig,
+    urgent: bool,
+) -> Option<&'static str> {
+    use scancraft_driver::{TrackingMode, TurntableMode};
+    use scancraft_slam::TrackingState;
+    if !matches!(config.tracking, TrackingMode::Marker | TrackingMode::GlobalMarker) {
+        return None;
+    }
+    let o = overlay?;
+    if config.turntable_mode == TurntableMode::HandheldFreeform {
+        return (!urgent && o.two_groups).then_some(TWO_MARKER_GROUPS);
+    }
+    let sets = o.sets?;
+    let no_pose = status.is_none_or(|s| matches!(s.state, TrackingState::Lost | TrackingState::Idle));
+    if urgent {
+        if sets.waiting_for_region {
+            return Some(FINDING_TURNTABLE);
+        }
+        return (no_pose && sets.turntable < 4 && sets.table >= 3).then_some(ONLY_TABLE_MARKERS);
+    }
+    sets.scanner_moved.then_some(SCANNER_MOVED)
+}
+
 /// The pill while a continued pass looks for its place (marker modes / others).
 pub(crate) const LOCATING_MARKERS: &str = "Locating · aim at the markers already scanned";
 pub(crate) const LOCATING_SURFACE: &str = "Locating · aim at the scanned area";
@@ -1676,6 +1754,53 @@ pub(crate) fn tracking_pill_locating(status: Option<&scancraft_slam::TrackingSta
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn marker_passes_say_what_the_marker_groups_need() {
+        use scancraft_driver::{ScanConfig, TrackingMode, TurntableMode};
+        use scancraft_pipeline::{ImageOverlay, MarkerSets};
+        use scancraft_slam::{TrackingState, TrackingStatus};
+        let status = |state| TrackingStatus {
+            state,
+            current_pose: Default::default(),
+            inliers: 0,
+            rmse_mm: 0.0,
+            total_points_fused: 0,
+            visibility_conflict: 0.0,
+            keyframe: None,
+            relocalized: false,
+            pose_without_points: false,
+            laser_calibrating: false,
+            laser_faint: false,
+            laser_progress: None,
+            room_light: false,
+            too_fast_to_fuse: false,
+            locating: false,
+        };
+        let overlay = |sets: Option<MarkerSets>, two_groups| ImageOverlay { width: 640, height: 512, points: Vec::new(), map: Vec::new(), stale: false, sets, two_groups };
+        let turntable = ScanConfig { tracking: TrackingMode::Marker, turntable_mode: TurntableMode::TurntableContinuous, ..ScanConfig::default() };
+        let handheld = ScanConfig { tracking: TrackingMode::Marker, turntable_mode: TurntableMode::HandheldFreeform, ..ScanConfig::default() };
+        let (lost, tracking) = (status(TrackingState::Lost), status(TrackingState::Tracking));
+
+        let waiting = overlay(Some(MarkerSets { waiting_for_region: true, ..MarkerSets::default() }), false);
+        assert_eq!(marker_groups_pill(Some(&waiting), Some(&lost), &turntable, true), Some(FINDING_TURNTABLE));
+        // Only the table's markers in view and no pose: aim at the turntable.
+        let table_only = overlay(Some(MarkerSets { turntable: 2, table: 9, table_known: 12, ..MarkerSets::default() }), false);
+        assert_eq!(marker_groups_pill(Some(&table_only), Some(&lost), &turntable, true), Some(ONLY_TABLE_MARKERS));
+        assert_eq!(marker_groups_pill(Some(&table_only), Some(&tracking), &turntable, true), None);
+        // A moved scanner is a hint, after what tracking says.
+        let moved = overlay(Some(MarkerSets { turntable: 9, table: 9, table_known: 12, scanner_moved: true, ..MarkerSets::default() }), false);
+        assert_eq!(marker_groups_pill(Some(&moved), Some(&tracking), &turntable, true), None);
+        assert_eq!(marker_groups_pill(Some(&moved), Some(&tracking), &turntable, false), Some(SCANNER_MOVED));
+        // Handheld: only the two-groups hint, never the turntable ones.
+        let two = overlay(None, true);
+        assert_eq!(marker_groups_pill(Some(&two), Some(&tracking), &handheld, false), Some(TWO_MARKER_GROUPS));
+        assert_eq!(marker_groups_pill(Some(&two), Some(&tracking), &handheld, true), None);
+        assert_eq!(marker_groups_pill(Some(&table_only), Some(&lost), &handheld, true), None);
+        // Not a marker pass: nothing.
+        let feature = ScanConfig { tracking: TrackingMode::Feature, ..turntable.clone() };
+        assert_eq!(marker_groups_pill(Some(&table_only), Some(&lost), &feature, true), None);
+    }
 
     #[test]
     fn a_locating_pass_says_where_to_aim() {

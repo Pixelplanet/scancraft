@@ -229,7 +229,18 @@ impl ScanCraftApp {
             map: Some(super::MapResult { name: name.clone(), markers: n, rms_mm: Some((report.rms_before_mm, report.rms_after_mm)), usable: true }),
         });
         self.marker_maps.add(Arc::new(stored));
+        // Kept, but said: a map that mixed markers moving differently (a turntable turned while
+        // Motion was Handheld, an object moved) gives wrong poses in step 2.
+        let doubt = StoredMarkerMap::doubtful(&report, n).then(|| {
+            format!(
+                " · check it: {} of {} markers were seen only once and the frames agreed to {:.2} mm before refining. If something moved during the capture, capture again (on a turntable with Motion: Turntable).",
+                report.pruned,
+                n + report.pruned,
+                report.rms_before_mm
+            )
+        });
         match saved {
+            Ok(_) if doubt.is_some() => self.say(Tone::Warning, format!("{name} saved · {n} markers{}", doubt.unwrap_or_default())),
             Ok(_) => self.say(Tone::Success, format!("{name} saved · {n} markers, {rms:.2} mm RMS · Global Marker captures now track against it")),
             Err(e) => self.say(Tone::Warning, format!("{name} is used for this session but could not be saved in the library: {e}")),
         }

@@ -6586,7 +6586,7 @@ mod tests {
         use scancraft_pipeline::{OverlayKind, OverlayPoint};
         let kinds = [OverlayKind::Tracking, OverlayKind::Triangulated, OverlayKind::Detected];
         let points = (0..n).map(|i| OverlayPoint { x: 20.0 + 5.0 * i as f32, y: 100.0, radius: 3.0, kind: kinds[i % 3] }).collect();
-        scancraft_pipeline::ImageOverlay { width: 640, height: 512, points, map: Vec::new(), stale: false }
+        scancraft_pipeline::ImageOverlay { width: 640, height: 512, points, map: Vec::new(), stale: false, sets: None, two_groups: false }
     }
 
     fn camera_view_app() -> (ScanCraftApp, egui::Context) {

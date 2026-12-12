@@ -113,6 +113,10 @@ pub trait DepthSource: Send {
     fn turntable_region(&self) -> Option<TurntableRegion> {
         None
     }
+    /// Turntable capture with a held scanner: how far the sensor has moved since the capture
+    /// volume was found (sensor_then <- sensor_now, from the static table's markers), so the
+    /// volume stays on the turntable. Ignored by other sources.
+    fn set_sensor_motion(&mut self, _motion: Option<Transform>) {}
     /// Laser lines: where the planes came from and the planes the session started with (for
     /// the capture record; a replay needs them, see [`LaserPlanesChoice`]).
     fn laser_planes(&self) -> Option<(&scancraft_laser::PlanesOrigin, Option<&scancraft_laser::planes::LaserPlaneSet>)> {
@@ -206,6 +210,9 @@ pub enum OverlayKind {
     Triangulated,
     /// Used for the pose this frame.
     Tracking,
+    /// A marker of the static table under a turntable: recognised and kept out of the object's
+    /// pose (turntable passes).
+    Fixed,
 }
 
 /// A feature in the camera image, px.
@@ -229,6 +236,27 @@ pub struct ImageOverlay {
     pub map: Vec<([f32; 3], bool)>,
     /// Nothing new was observed this frame (the camera repeated the previous image).
     pub stale: bool,
+    /// Turntable passes with marker tracking: the turntable's and the table's markers.
+    pub sets: Option<MarkerSets>,
+    /// Handheld marker passes: the markers moved as two rigid groups in several recent frames
+    /// (a turntable turning while Motion is Handheld).
+    pub two_groups: bool,
+}
+
+/// What a turntable pass's marker tracker made of the markers in view
+/// ([`scancraft_markers::split`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct MarkerSets {
+    /// Markers of this frame that carried the object's pose (on the turntable).
+    pub turntable: usize,
+    /// Markers of this frame recognised as the static table's.
+    pub table: usize,
+    /// Table markers known so far.
+    pub table_known: usize,
+    /// The table markers say the scanner has moved since the start.
+    pub scanner_moved: bool,
+    /// Waiting for the turntable to be found before the markers are used.
+    pub waiting_for_region: bool,
 }
 
 impl ImageOverlay {
@@ -249,6 +277,8 @@ pub fn marker_overlay(tracker: &scancraft_markers::MarkerTracker) -> ImageOverla
             radius: d.radius,
             kind: if d.tracking {
                 OverlayKind::Tracking
+            } else if d.fixed {
+                OverlayKind::Fixed
             } else if d.triangulated {
                 OverlayKind::Triangulated
             } else {
@@ -258,7 +288,15 @@ pub fn marker_overlay(tracker: &scancraft_markers::MarkerTracker) -> ImageOverla
         .collect();
     let map = tracker.map();
     let map = map.lock().map(|m| m.markers.iter().map(|mm| (mm.position, state.matched_map.contains(&mm.id))).collect()).unwrap_or_default();
-    ImageOverlay { width: state.image_size.0, height: state.image_size.1, points, map, stale: state.stale }
+    let report = tracker.report();
+    let sets = report.split.map(|r| MarkerSets {
+        turntable: state.tracking(),
+        table: r.static_markers,
+        table_known: r.scene_size,
+        scanner_moved: r.scanner_moved,
+        waiting_for_region: r.waiting_for_region,
+    });
+    ImageOverlay { width: state.image_size.0, height: state.image_size.1, points, map, stale: state.stale, sets, two_groups: report.two_sets }
 }
 
 /// Estimates the sensor pose from something other than geometry (markers, colour features).
@@ -316,6 +354,15 @@ pub trait PoseEstimator: Send {
     fn leads_locating(&self) -> bool {
         false
     }
+    /// Turntable capture: the capture volume the depth found (sensor frame of the first frames),
+    /// given before every frame. The marker tracker tells the turntable's markers from the
+    /// table's by it ([`scancraft_markers::split`]).
+    fn set_turntable_region(&mut self, _region: Option<&TurntableRegion>) {}
+    /// Turntable capture: sensor_then <- sensor_now measured by markers on the static table
+    /// (`None` if this estimator does not see them).
+    fn scene_motion(&self) -> Option<Transform> {
+        None
+    }
     /// A stateless preparer for the image work of this estimator (marker detection), run on a
     /// worker thread ([`FramePreparer`]). `None` (the default) keeps the estimator sequential.
     /// `split_sides`: see [`DepthSource::preparer`].
@@ -370,6 +417,24 @@ impl PoseEstimator for scancraft_markers::MarkerTracker {
 
     fn marker_tracker(&self) -> Option<&scancraft_markers::MarkerTracker> {
         Some(self)
+    }
+
+    fn set_turntable_region(&mut self, region: Option<&TurntableRegion>) {
+        scancraft_markers::MarkerTracker::set_turntable_region(
+            self,
+            region.map(|r| scancraft_markers::CarrierRegion {
+                normal: r.normal,
+                offset: r.offset,
+                center: r.center,
+                radius_mm: r.radius_mm,
+                height_mm: r.height_mm,
+                plane_tol_mm: r.plane_margin_mm,
+            }),
+        );
+    }
+
+    fn scene_motion(&self) -> Option<Transform> {
+        scancraft_markers::MarkerTracker::scene_motion(self)
     }
 
     /// A fixed map (Global Marker step 2) or a map seeded with the set-up's markers
@@ -778,10 +843,16 @@ impl PassPipeline {
             None => return None,
         };
         let _s = scancraft_core::prof::span("pl.pose");
+        let region = self.depth.turntable_region();
         let hint = self.pose.as_mut().filter(|_| !withheld).and_then(|p| {
+            p.set_turntable_region(region.as_ref());
             let pose_prepared = prepared.as_mut().and_then(|pf| pf.pose.take());
             p.estimate_prepared(frame, &geometry, &tracker.current_pose, pose_prepared)
         });
+        // A held scanner: the capture volume follows the table (for the next frame's depth).
+        if let Some(p) = self.pose.as_ref() {
+            self.depth.set_sensor_motion(p.scene_motion());
+        }
         drop(_s);
         let _s = scancraft_core::prof::span("pl.observe_markers");
         if let Some(p) = self.pose.as_ref().filter(|_| !withheld) {
@@ -949,6 +1020,14 @@ impl PassPipeline {
         if pose.repeats_previous(frame) {
             return None;
         }
+        // Turntable capture: the depth's first frames still find the turntable, so the table's
+        // markers can be told from the turntable's (nothing is fused).
+        if self.depth.selects_volume() && self.depth.turntable_region().is_none() {
+            let _ = self.depth.process(frame);
+        }
+        let region = self.depth.turntable_region();
+        let pose = self.pose.as_mut().expect("checked above");
+        pose.set_turntable_region(region.as_ref());
         let hint = pose.estimate(frame, &FrameGeometry::default(), &tracker.current_pose);
         let status = tracker.follow_pose(hint);
         pose.observe(frame, &status);
@@ -1126,12 +1205,15 @@ pub fn pipeline_with(config: &ScanConfig, min_mm: f32, max_mm: f32, options: &Pi
         }
         TrackingMode::Feature => None,
         // Marker tracking; Global Marker runs the step `options.global_markers` names.
-        TrackingMode::Marker => Some(Box::new(seeded(scancraft_markers::MarkerTracker::new(marker_config(config.light)), &options.marker_seed))),
-        TrackingMode::GlobalMarker => Some(Box::new(match &options.global_markers {
-            GlobalMarkerStep::Build => seeded(scancraft_markers::GlobalMarkerSession::phase1(marker_config(config.light)), &options.marker_seed),
-            GlobalMarkerStep::CaptureMap => scancraft_markers::GlobalMarkerSession::phase1(marker_config(config.light)),
-            GlobalMarkerStep::Track(map) => scancraft_markers::GlobalMarkerSession::phase2_with(marker_config(config.light), map.clone()),
-        })),
+        TrackingMode::Marker => Some(Box::new(turntable_split(seeded(scancraft_markers::MarkerTracker::new(marker_config(config.light)), &options.marker_seed), config))),
+        TrackingMode::GlobalMarker => Some(Box::new(turntable_split(
+            match &options.global_markers {
+                GlobalMarkerStep::Build => seeded(scancraft_markers::GlobalMarkerSession::phase1(marker_config(config.light)), &options.marker_seed),
+                GlobalMarkerStep::CaptureMap => scancraft_markers::GlobalMarkerSession::phase1(marker_config(config.light)),
+                GlobalMarkerStep::Track(map) => scancraft_markers::GlobalMarkerSession::phase2_with(marker_config(config.light), map.clone()),
+            },
+            config,
+        ))),
         TrackingMode::Color => Some(Box::new(color::ColorPoseEstimator::new(min_mm, max_mm))),
     };
     // Color tracking implies colour recording (docs/architecture/scan-sessions.md section 4).
@@ -1158,6 +1240,15 @@ pub fn pipeline_with(config: &ScanConfig, min_mm: f32, max_mm: f32, options: &Pi
         previous_fixed: None,
         deferred_keyframes: Vec::new(),
     })
+}
+
+/// Turntable passes: the marker tracker keeps the static table's markers out of the object's pose
+/// and map ([`scancraft_markers::split`]). Handheld passes are left as they are.
+fn turntable_split(mut tracker: scancraft_markers::MarkerTracker, config: &ScanConfig) -> scancraft_markers::MarkerTracker {
+    if config.turntable_mode != TurntableMode::HandheldFreeform {
+        tracker.enable_turntable_split();
+    }
+    tracker
 }
 
 /// `tracker` with its map seeded (`PipelineOptions::marker_seed`), if there is a seed.
@@ -1273,6 +1364,8 @@ mod tests {
             ],
             map: vec![],
             stale: false,
+            sets: None,
+            two_groups: false,
         };
         assert_eq!(overlay.count(OverlayKind::Tracking), 2);
         assert_eq!(overlay.count(OverlayKind::Detected), 1);
