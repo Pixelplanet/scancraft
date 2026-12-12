@@ -104,3 +104,36 @@ on a selected pass. Trim input and reject empty or case-insensitive duplicate
 names. New captures avoid exact name collisions. Use existing snapshot and
 project name fields. The validation/undo/redo/save regression passed. Check
 keyboard focus, Cancel, and long labels interactively.
+
+## 5. Connect
+
+The ribbon had a second simulator route and startup with no destination left
+the list empty until Find Scanners. Remove the Simulator group and launch
+the existing asynchronous discovery from desktop startup. Explicit CLI
+destinations retain their previous behavior. The mock-only registry test
+observes discovery in flight and one simulator after completion, with no
+connection attempt and no simulator shortcut. Verify on startup with a real
+device that it appears and stays disconnected until Connect.
+
+## Optional Auto motion
+
+Deferred. A mode switch needs a replayable decision boundary. A candidate design
+keeps incoming marker observations and tentative geometry separate from the
+committed model, with the existing manual modes bypassing detection. Compare
+two independent stable marker sets over angular travel. On confirmation, rebuild
+from the start under Turntable with the same calibration, clock and colour pairs,
+then publish the corrected model atomically. A late turn after a long static
+period needs rollback beyond a bounded in-memory buffer, including when raw
+recording is disabled. A stored marker map or a continued pass must preserve
+the established project frame. Test false positives on stationary objects,
+late starts, intermittent visibility, Stop during rebuild and replay parity
+before making this the default. Manual Motion remains unchanged.
+
+## Verification
+
+Release tests for scancraft, scancraft-pipeline and scancraft-markers passed
+(619 including app end-to-end, 45 including pipeline integrations, 69 marker
+tests). The additional private project colour check passed separately. The
+release workspace check with all targets finished without warnings. No live
+scanner session or interactive GUI run. Replaying a recording for measurement
+does not overwrite or repair an existing saved pass.

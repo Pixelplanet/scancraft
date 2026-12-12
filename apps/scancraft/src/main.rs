@@ -682,6 +682,7 @@ fn main() -> eframe::Result<()> {
             let mock_modes = (cli.mock_modes.as_deref() == Some("pop4"))
                 .then(scancraft_driver_revopoint::modes::pop4_modes);
             let mut app = ScanCraftApp::new(rt, cli.start.clone(), mock_modes);
+            app.search_on_start(&cli.start);
             let prefs_path = storage::Prefs::default_path();
             app.prefs = storage::Prefs::load(&prefs_path);
             app.prefs_path = Some(prefs_path);

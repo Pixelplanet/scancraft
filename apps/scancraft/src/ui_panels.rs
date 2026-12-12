@@ -1688,7 +1688,7 @@ fn connect_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     kit::section_heading(ui, "Found scanners");
     ui.add_space(t.space_4);
     if app.discovered.is_empty() {
-        let text = if app.discovering { "Searching…" } else { "None yet. Use Find Scanners, Connect by IP, or the simulated scanner." };
+        let text = if app.discovering { "Searching…" } else { "None yet. Use Find Scanners or Connect by IP." };
         kit::note(ui, text);
     } else {
         let mut pick = None;

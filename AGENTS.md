@@ -904,3 +904,7 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
     a global re-locate for a moved scanner (held-13-s8 table 5.8 → 0.0 %);
   - the two-set search is skipped on stored maps and bounded for the handheld hint (was up to
     50 ms).
+- 2026-12-12 (agent/codex-feedback-1212) — Marker laser crops follow the part and check the
+  support plane against stationary markers. Slow weak groups use angular travel. Restored RGB
+  on pass rebuild, separated Browser width, added Rename Pass and startup discovery. Offline
+  replay, tests and remaining live checks in docs/reports/2026-12-12-codex-feedback.md.

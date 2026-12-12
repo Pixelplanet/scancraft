@@ -699,17 +699,6 @@ fn ribbon_groups_plain(app: &ScanCraftApp) -> Vec<RibbonGroup<'static>> {
                     rb("disconnect", "cut", "Disconnect", (!connected).then_some("Connect a scanner first"), false, "Stop streaming and release the scanner"),
                 ],
             },
-            RibbonGroup {
-                label: "Simulator",
-                buttons: vec![rb(
-                    "mock",
-                    "box",
-                    "Simulated Scanner",
-                    if connected { Some("Disconnect first") } else if app.connecting { Some("Connecting…") } else { None },
-                    false,
-                    "Connect the built-in simulator: synthetic depth and IR frames for trying the workflow",
-                )],
-            },
         ],
         Stage::Scan => vec![
             RibbonGroup {
@@ -996,7 +985,6 @@ pub fn ribbon(app: &mut ScanCraftApp, ui: &mut egui::Ui, rect: Rect) {
         "connect" => app.connect_discovered(),
         "ip" => app.open_tool(Tool::ConnectIp),
         "disconnect" => app.disconnect(),
-        "mock" => app.connect_mock(),
         "setup" => app.open_setup(),
         "start" => app.start_scan_from_ui(),
         "pause" => app.toggle_pause(),

@@ -105,7 +105,7 @@ fn connect(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                 format!("{} scanner{} found", app.discovered.len(), if app.discovered.len() == 1 { "" } else { "s" })
             };
             line(ui, text, t.text, true);
-            reason(ui, "Next: Find Scanners, pick one in the list on the right and Connect (or Connect by IP, or the simulated scanner).", t.text_dim);
+            reason(ui, "Choose a scanner or the simulator from the list and click Connect. You can also connect by IP.", t.text_dim);
         }
     }
 }

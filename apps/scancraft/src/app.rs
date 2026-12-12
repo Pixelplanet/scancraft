@@ -1514,6 +1514,14 @@ impl ScanCraftApp {
         self.point_shading
     }
 
+    /// Only the desktop startup path initiates discovery. Explicit CLI connections
+    /// already have a destination, and offline tools never enter this path.
+    pub fn search_on_start(&mut self, start: &StartConnection) {
+        if matches!(start, StartConnection::None) {
+            self.discover();
+        }
+    }
+
     pub fn discover(&mut self) {
         if self.discovering {
             return;
@@ -5980,6 +5988,27 @@ mod tests {
             available_transports: vec![transport.clone()],
             selected_transport: transport,
         }
+    }
+
+    #[test]
+    fn desktop_discovery_lists_the_simulator_without_connecting() {
+        let mut a = app();
+        a.registry = DriverRegistry::new();
+        a.rt.block_on(a.registry.register(Arc::new(MockDriver::new())));
+        a.search_on_start(&StartConnection::Mock);
+        assert!(!a.discovering);
+        a.search_on_start(&StartConnection::None);
+        assert!(a.discovering);
+        let start = Instant::now();
+        while a.discovering && start.elapsed() < Duration::from_secs(5) {
+            a.poll_device_events();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!a.discovering && !a.connecting && a.connection.is_none());
+        assert_eq!(a.discovered.len(), 1);
+        assert_eq!(a.discovered[0].driver_id, "mock");
+        a.stage = Stage::Connect;
+        assert!(!crate::ui_shell::ribbon_groups(&a).iter().flat_map(|g| &g.buttons).any(|b| b.id == "mock"));
     }
 
     #[test]
