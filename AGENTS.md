@@ -911,3 +911,7 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
 - 2026-12-12 (agent/codex-feedback-1212) — Auto motion defaults on marker modes. Repeated
   two-group evidence rolls back the current capture and switches to Turntable. Saved switch
   timing, simulator tests and six offline replays documented in the feedback report above.
+
+- 2026-12-12 (agent/codex-feedback-1212) Reviewed continued colour capture, Auto Stop and Continue,
+  marker map pruning and laser crops. See docs/reports/2026-12-12-codex-feedback.md for both
+  six-pass replays, outstanding low findings and live scanner checks.
