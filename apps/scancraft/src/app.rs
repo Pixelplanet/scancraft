@@ -2147,7 +2147,7 @@ impl ScanCraftApp {
     pub fn setup_differs_from_pass(&self, id: u32) -> Option<String> {
         let p = self.passes.iter().find(|p| p.id == id)?;
         let (a, b) = (&p.meta.scan_config, &self.scan_config);
-                let differs = a.light != b.light || a.tracking != b.tracking || a.object != b.object || a.turntable_mode != b.turntable_mode || a.accuracy != b.accuracy || a.color_texture != b.color_texture;
+                let differs = a.light != b.light || a.tracking != b.tracking || a.object != b.object || (a.turntable_mode != b.turntable_mode && b.turntable_mode != scancraft_driver::TurntableMode::Auto) || a.accuracy != b.accuracy || a.color_texture != b.color_texture;
         differs.then(|| {
             let m = self.modes();
             format!("{} · {} tracking", a.light.label(), a.tracking.label()) + &format!(" · {}", scan_modes::object_name(m, a.object))
@@ -3037,7 +3037,9 @@ impl ScanCraftApp {
         }
         self.overlay = None;
         self.tracking = None;
-        self.show_toast("Turntable detected. This capture restarted without the handheld points.".to_owned());
+        if self.capture == Capture::Running {
+            self.show_toast("Turntable detected. This capture restarted without the handheld points.".to_owned());
+        }
     }
 
     pub fn poll_updates(&mut self, ctx: &egui::Context) {
@@ -5828,6 +5830,12 @@ impl ScanCraftApp {
         // (the one it had queued): the pass is refreshed again when it ends.
         if let Some(id) = finished {
             self.take_tracker_state(id);
+            if let Some(pass) = self.passes.iter_mut().find(|p| p.id == id) {
+                use scancraft_driver::TurntableMode;
+                if pass.meta.scan_config.turntable_mode == TurntableMode::Auto {
+                    pass.meta.scan_config.turntable_mode = TurntableMode::HandheldFreeform;
+                }
+            }
         }
         let points = finished.and_then(|id| self.passes.iter().find(|p| p.id == id)).map(|p| p.layer.len()).unwrap_or(0);
         // A pass that caught nothing is not kept, unless it recorded its raw streams: that
@@ -5894,12 +5902,23 @@ pub fn mixed_segments(segments: &[scancraft_io::capture::CaptureSegment]) -> Opt
     let fixed = |v: &serde_json::Value| -> Vec<serde_json::Value> {
         ["light", "tracking", "object", "color_texture", "turntable_mode", "accuracy"].iter().map(|k| v.get(*k).cloned().unwrap_or(serde_json::Value::Null)).collect()
     };
-    let first = fixed(&segments.first()?.scan_config);
+    let session = |s: &scancraft_io::capture::CaptureSegment| {
+        let mut config = s.scan_config.clone();
+        if config.get("turntable_mode").and_then(|v| v.as_str()) == Some("Auto") {
+            config["turntable_mode"] = if s.settings.get("auto_turntable_ms").is_some_and(|m| m.is_u64()) {
+                "TurntableContinuous".into()
+            } else {
+                "HandheldFreeform".into()
+            };
+        }
+        fixed(&config)
+    };
+    let first = session(segments.first()?);
     let lines: Vec<String> = segments
         .iter()
         .enumerate()
         .skip(1)
-        .filter(|(_, s)| fixed(&s.scan_config) != first)
+        .filter(|(_, s)| session(s) != first)
         .map(|(i, s)| {
             let name = |k: &str| s.scan_config.get(k).and_then(|v| v.as_str()).unwrap_or("?").to_string();
             format!("Session {}: {} · {} · {}", i + 1, name("light"), name("tracking"), name("object"))
@@ -5959,7 +5978,11 @@ pub fn continued_config(pass: &ScanConfig, current: &ScanConfig) -> ScanConfig {
         tracking: pass.tracking,
         object: pass.object,
         color_texture: pass.color_texture,
-        turntable_mode: pass.turntable_mode,
+        // Legacy unswitched Auto passes already have scene-frame geometry.
+        turntable_mode: match pass.turntable_mode {
+            scancraft_driver::TurntableMode::Auto => scancraft_driver::TurntableMode::HandheldFreeform,
+            resolved => resolved,
+        },
         accuracy: pass.accuracy,
         ..current.clone()
     }

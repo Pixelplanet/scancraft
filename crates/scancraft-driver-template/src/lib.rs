@@ -28,7 +28,7 @@ use scancraft_core::{DepthMap, PinholeIntrinsics, PreviewFrame, RgbImage, Sensor
 use scancraft_driver::{
     Availability, DeviceInfo, DeviceParam, DeviceTransport, DiscoveredDevice, DriverError,
     LightSource, ModeSupport, ObjectType, RawRecorder, RecordingInfo, RecordingTarget, ScanConfig,
-    ScannerCapabilities, ScannerDevice, ScannerDriver, TrackingMode, TurntableMode,
+    ScannerCapabilities, ScannerDevice, ScannerDriver, TrackingMode,
 };
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -294,7 +294,7 @@ impl ScannerDevice for TemplateDevice {
                 config.object.label()
             )));
         }
-        if config.turntable_mode != TurntableMode::HandheldFreeform && !self.capabilities.has_hardware_turntable_control {
+        if config.turntable_mode.is_turntable() && !self.capabilities.has_hardware_turntable_control {
             return Err(DriverError::InvalidParameter("this device has no turntable".to_string()));
         }
         // Take the recording target. A real driver writes the bytes it receives; here the frames

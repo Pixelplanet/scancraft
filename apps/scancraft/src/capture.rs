@@ -129,12 +129,19 @@ impl CaptureLog {
         if let Some(name) = crate::logfile::path().and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string())) {
             r.app_log = Some(name);
         }
-        let config_json = serde_json::to_value(s.scan_config).unwrap_or_default();
+        let mut config_json = serde_json::to_value(s.scan_config).unwrap_or_default();
+        // Pin a no-switch decision even for replay with extra frames. Store the
+        // resolved mode in the old schema and keep the request in session settings.
+        let mut settings = s.settings;
+        if s.scan_config.turntable_mode == scancraft_driver::TurntableMode::Auto {
+            config_json["turntable_mode"] = "HandheldFreeform".into();
+            settings["auto_motion"] = true.into();
+        }
         if first {
             r.scan_config = config_json.clone();
             r.device = s.device.map(|d| serde_json::to_value(sanitized_device(d)).unwrap_or_default()).unwrap_or_default();
             r.capabilities = s.capabilities.map(|c| serde_json::to_value(c).unwrap_or_default()).unwrap_or_default();
-            r.settings = s.settings.clone();
+            r.settings = settings.clone();
             r.tracker = s.tracker;
             r.tracking_log = Some("tracking.csv".into());
             r.turntable = turntable_json(s.scan_config, None);
@@ -178,7 +185,7 @@ impl CaptureLog {
             stream: s.info.map(|i| i.stream.clone()).unwrap_or_default(),
             recorded: Some(main_file.is_some()),
             rgb_recorded: Some(rgb_file.is_some()),
-            settings: s.settings,
+            settings,
             ..Default::default()
         };
         // The first recorded file is the pass's; a session in another file names its own.

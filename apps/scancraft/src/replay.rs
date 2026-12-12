@@ -437,7 +437,7 @@ pub fn replay_pass_tuned(dir: &std::path::Path, id: u32, which: ReplayFrames, tu
             session_frames.push(tracker.keyframes().len());
             continue;
         };
-        let config: ScanConfig = s.and_then(|s| serde_json::from_value(s.scan_config.clone()).ok()).unwrap_or_else(|| first_config.clone());
+        let mut config: ScanConfig = s.and_then(|s| serde_json::from_value(s.scan_config.clone()).ok()).unwrap_or_else(|| first_config.clone());
         let (min_mm, max_mm) = window(s.map(|s| &s.settings).filter(|v| !v.is_null()).unwrap_or(&record.settings));
         // A pass tracked against a stored marker map (Global Marker step 2) replays against it.
         let global_markers = match scancraft_markers::StoredMarkerMap::load(&dir.join(crate::project::marker_map_path(id))) {
@@ -455,6 +455,9 @@ pub fn replay_pass_tuned(dir: &std::path::Path, id: u32, which: ReplayFrames, tu
         };
         if let Some(tune) = tuning.pipeline {
             tune(&mut options);
+        }
+        if s.and_then(|s| s.settings.get("auto_turntable_ms")).is_some_and(|ms| ms.is_u64()) {
+            config.turntable_mode = scancraft_driver::TurntableMode::Auto;
         }
         let mut pipeline = scancraft_pipeline::pipeline_with(&config, min_mm, max_mm, &options)?;
         if let Some(ms) = s.and_then(|s| s.settings.get("auto_turntable_ms")).and_then(serde_json::Value::as_u64) {

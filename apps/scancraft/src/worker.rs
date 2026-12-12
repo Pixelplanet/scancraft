@@ -588,6 +588,8 @@ pub async fn scan_worker_in(
             return WorkerEndReason::Failed;
         }
     };
+    let updates = ui.clone();
+    pipeline.cancel_auto_when(move || updates.is_closed());
     if let Some(slot) = &markers.slot {
         *slot.lock().unwrap_or_else(|e| e.into_inner()) = pipeline.marker_handles();
     }
@@ -910,13 +912,18 @@ pub async fn scan_worker_in(
                 carried_basis = model_basis;
                 if let Some((capture, segment)) = &capture {
                     if let Ok(mut log) = capture.lock() {
+                        if *segment == 0 {
+                            log.record.scan_config["turntable_mode"] = "TurntableContinuous".into();
+                        }
                         log.event("Auto motion detected a turntable. Discarded provisional handheld fusion.");
                         for row in log.rows.iter_mut().filter(|r| r.segment == *segment as u32) {
                             row.keyframe = None;
                         }
                         if let Some(s) = log.record.captures.get_mut(*segment) {
+                            s.scan_config["turntable_mode"] = "TurntableContinuous".into();
                             s.settings["auto_turntable_ms"] = serde_json::json!(frame.timestamp_ms);
                             s.frames.fused_points = 0;
+                            s.frames.keyframes = 0;
                             s.located_frame = None;
                         }
                     }

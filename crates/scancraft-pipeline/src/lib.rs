@@ -700,6 +700,7 @@ pub struct PassPipeline {
 }
 
 struct AutoMotion {
+    cancelled: Option<Box<dyn Fn() -> bool + Send>>,
     probe: scancraft_markers::tracker::MotionProbe,
     recorded_ms: Option<u64>,
     start: Option<usize>,
@@ -708,6 +709,14 @@ struct AutoMotion {
 }
 
 impl PassPipeline {
+    /// Stop closes the live update receiver before the device drains its frames.
+    /// Check it at the decision boundary, including in the markers-only path.
+    pub fn cancel_auto_when(&mut self, cancelled: impl Fn() -> bool + Send + 'static) {
+        if let Some(auto) = &mut self.auto {
+            auto.cancelled = Some(Box::new(cancelled));
+        }
+    }
+
     /// Replay the same decision even when extra raw frames are being processed.
     pub fn replay_turntable_at(&mut self, device_ms: u64) {
         if let Some(auto) = &mut self.auto {
@@ -722,6 +731,10 @@ impl PassPipeline {
         let Some(markers) = self.pose.as_mut().and_then(|p| p.marker_tracker_mut()) else { return false };
         let start = *auto.start.get_or_insert_with(|| tracker.keyframes().len());
         if !auto.recorded_ms.map_or_else(|| auto.probe.observe(markers), |ms| device_ms >= ms) {
+            return false;
+        }
+        if auto.cancelled.as_ref().is_some_and(|stop| stop()) {
+            self.auto = None;
             return false;
         }
         let auto = self.auto.take().unwrap();
@@ -849,6 +862,9 @@ impl PassPipeline {
         prepared: Option<PreparedFrame>,
     ) -> Option<TrackingStatus> {
         let _run = scancraft_core::prof::span("pl.run");
+        if let Some(auto) = &mut self.auto {
+            auto.start.get_or_insert_with(|| tracker.keyframes().len());
+        }
         if let Some(imu) = frame.imu.filter(|_| !self.depth.sensor_static()) {
             tracker.update_imu(imu);
         }
@@ -1305,6 +1321,7 @@ pub fn pipeline_with(config: &ScanConfig, min_mm: f32, max_mm: f32, options: &Pi
     };
     let auto = (config.turntable_mode == TurntableMode::Auto && matches!(config.tracking, TrackingMode::Marker | TrackingMode::GlobalMarker))
         .then(|| Box::new(AutoMotion {
+            cancelled: None,
             probe: Default::default(),
             recorded_ms: None,
             start: None,

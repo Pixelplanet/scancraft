@@ -1688,7 +1688,7 @@ pub(crate) fn marker_groups_pill(
         return None;
     }
     let o = overlay?;
-    if config.turntable_mode == TurntableMode::HandheldFreeform {
+    if !config.turntable_mode.is_turntable() && o.sets.is_none() {
         return (!urgent && o.two_groups).then_some(TWO_MARKER_GROUPS);
     }
     let sets = o.sets?;
