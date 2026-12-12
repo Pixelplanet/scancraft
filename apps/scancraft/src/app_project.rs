@@ -321,7 +321,13 @@ fn read_opened(dir: &std::path::Path) -> Result<OpenedProject, String> {
     let stored = project::load(dir)?;
     let passes: Vec<LoadedPass> = {
         use rayon::prelude::*;
-        stored.passes.into_par_iter().map(project::rebuild).collect()
+        // A colour pass parallelises over views internally. Avoid multiplying
+        // its per-view projection buffers by the number of open passes.
+        if stored.passes.iter().any(|p| !p.rgb_keyframes.is_empty()) {
+            stored.passes.into_iter().map(project::rebuild).collect()
+        } else {
+            stored.passes.into_par_iter().map(project::rebuild).collect()
+        }
     };
     let mesh = stored.mesh.map(|m| {
         let a = Mesher::analyze(&m);

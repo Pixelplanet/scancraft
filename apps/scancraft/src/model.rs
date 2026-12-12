@@ -201,6 +201,10 @@ pub enum CleanTarget {
 /// undo snapshots keep every layer that did not change without copying it.
 #[derive(Clone)]
 pub struct CloudLayer {
+    // Layer-local completion follows snapshots and tabs. Replacing the layer
+    // automatically invalidates stale work, even if a pass id is reused.
+    pub pending_colour: Option<Arc<std::sync::OnceLock<CloudLayer>>>,
+    pub colour_upload: bool,
     pub cloud: Arc<PointCloud>,
     pub gpu: Arc<Vec<GpuPoint>>,
     pub generation: u64,
@@ -210,10 +214,53 @@ pub struct CloudLayer {
 impl CloudLayer {
     pub fn new(cloud: PointCloud, generation: u64) -> Self {
         let gpu = Arc::new(scancraft_render::gpu_points(&cloud));
-        CloudLayer { cloud: Arc::new(cloud), gpu, generation, visible: true }
+        CloudLayer { cloud: Arc::new(cloud), gpu, generation, visible: true, pending_colour: None, colour_upload: false }
+    }
+
+    pub fn from_capture(points: Vec<Point3D>, rgb: &[scancraft_color::RgbKeyframe], pose: scancraft_core::Transform, generation: u64) -> Self {
+        if rgb.is_empty() || points.is_empty() {
+            return Self::new(PointCloud::from_points(crate::project::place(points, &pose)), generation);
+        }
+        let mut layer = Self::new(PointCloud::from_points(crate::project::place(points.clone(), &pose)), generation);
+        let slot = Arc::new(std::sync::OnceLock::new());
+        let target = Arc::downgrade(&slot);
+        layer.pending_colour = Some(slot);
+        let views = rgb.to_vec();
+        // One projection job at a time across passes. Rayon handles the views
+        // inside each batch. No tracker or UI lock is held during projection.
+        type Job = Box<dyn FnOnce() + Send>;
+        static QUEUE: std::sync::LazyLock<std::sync::mpsc::Sender<Job>> = std::sync::LazyLock::new(|| {
+            let (tx, rx) = std::sync::mpsc::channel::<Job>();
+            std::thread::spawn(move || {
+                for job in rx { job(); }
+            });
+            tx
+        });
+        let job = move || {
+            if target.strong_count() == 0 { return; }
+            let coloured = crate::project::display_points(points, &views, &pose);
+            if let Some(slot) = target.upgrade() {
+                let mut ready = CloudLayer::new(PointCloud::from_points(coloured), generation);
+                ready.colour_upload = true;
+                let _ = slot.set(ready);
+            }
+        };
+        if QUEUE.send(Box::new(job)).is_err() {
+            layer.pending_colour = None;
+        }
+        layer
+    }
+
+    pub fn poll_colour(&mut self) {
+        if let Some(ready) = self.pending_colour.as_ref().and_then(|slot| slot.get()) {
+            let visible = self.visible;
+            *self = ready.clone();
+            self.visible = visible;
+        }
     }
 
     pub fn append(&mut self, points: Vec<Point3D>) {
+        self.pending_colour = None;
         // Copies only if an undo snapshot still shares the points.
         let gpu = Arc::make_mut(&mut self.gpu);
         let cloud = Arc::make_mut(&mut self.cloud);

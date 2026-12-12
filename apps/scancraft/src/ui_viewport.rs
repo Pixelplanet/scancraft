@@ -153,7 +153,7 @@ pub fn central(app: &mut ScanCraftApp, root: &mut egui::Ui) {
             // Plane Cut on passes that share no frame works on one: the others stay out of the view.
             let plane_scope = (app.tool == Some(crate::model::Tool::PlaneCut)).then(|| app.plane_targets());
             for p in app.passes.iter().filter(|p| p.layer.visible && p.layer.len() > 0 && !previewed.contains(&p.id) && plane_scope.as_ref().is_none_or(|s| s.contains(&crate::model::CleanTarget::Pass(p.id)))) {
-                let (generation, points) = app.proposal_layer(crate::model::CleanTarget::Pass(p.id), p.layer.generation).unwrap_or_else(|| (p.layer.generation, Arc::clone(&p.layer.gpu)));
+                let (generation, points) = app.proposal_layer(crate::model::CleanTarget::Pass(p.id), p.layer.generation).unwrap_or_else(|| (p.layer.generation | ((p.layer.colour_upload as u64) << 59), Arc::clone(&p.layer.gpu)));
                 frame.points.push(PointLayer { generation, points, overlay: false });
             }
         }

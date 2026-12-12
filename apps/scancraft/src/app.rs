@@ -1513,7 +1513,7 @@ impl ScanCraftApp {
         if !self.manual_point_shading && self.point_shading == PointShading::Lit
             && self.capture == Capture::Idle && self.object_picking.is_none() && self.shown_proposal().is_none() {
             let mut shown = self.passes.iter().filter(|p| p.layer.visible && p.layer.len() > 0);
-            if shown.next().is_some_and(|p| !p.rgb_keyframes.is_empty()) && shown.next().is_none() {
+            if shown.next().is_some_and(|p| !p.rgb_keyframes.is_empty() && p.layer.pending_colour.is_none()) && shown.next().is_none() {
                 return PointShading::Vertex;
             }
         }
@@ -2663,6 +2663,9 @@ impl ScanCraftApp {
     }
 
     pub fn poll_device_events(&mut self) {
+        for p in &mut self.passes {
+            p.layer.poll_colour();
+        }
         self.poll_stream_notes();
         if !self.pending_final.is_empty() {
             self.refresh_pending_final(None);
@@ -4024,7 +4027,7 @@ impl ScanCraftApp {
             let g = self.generation();
             let Some(p) = self.passes.iter_mut().find(|p| p.id == id) else { continue };
             let visible = p.layer.visible;
-            p.layer = CloudLayer::new(PointCloud::from_points(project::display_points(own.points.clone(), &p.rgb_keyframes, &p.meta.transform)), g);
+            p.layer = CloudLayer::from_capture(own.points.clone(), &p.rgb_keyframes, p.meta.transform, g);
             p.layer.visible = visible;
             p.edit = Some(Arc::new(own));
             // Object isolation and the tinted copy were made from the old surface; a Plane Cut
@@ -4175,7 +4178,7 @@ impl ScanCraftApp {
             let g = self.generation();
             let p = &mut self.passes[i];
             let visible = p.layer.visible;
-            p.layer = CloudLayer::new(PointCloud::from_points(project::display_points(own, &p.rgb_keyframes, &p.meta.transform)), g);
+            p.layer = CloudLayer::from_capture(own, &p.rgb_keyframes, p.meta.transform, g);
             p.layer.visible = visible;
             p.mask = isolation::new_cache();
             p.tinted = None;
@@ -5379,9 +5382,8 @@ impl ScanCraftApp {
                         // Object isolation and the tinted copy were made from the old surface; a Plane Cut
                         // still holds (what it removed stays removed), and so does an object the user set.
                         if p.edit.is_none() {
-                            let points = project::display_points(points, &p.rgb_keyframes, &p.meta.transform);
                             let visible = p.layer.visible;
-                            p.layer = CloudLayer::new(PointCloud::from_points(points), g);
+                            p.layer = CloudLayer::from_capture(points, &p.rgb_keyframes, p.meta.transform, g);
                             p.layer.visible = visible;
                             let pitch = p.meta.scan_config.accuracy.point_pitch_mm();
                             let kf_key = p.tracker.try_lock().ok().filter(|t| !t.keyframes().is_empty()).map(|t| isolation::tracker_identity(&t, p.meta.table_cut.as_ref(), pitch));
@@ -5534,7 +5536,7 @@ impl ScanCraftApp {
 
     /// Keep the frame loop running while something is live.
     pub fn needs_repaint(&self) -> bool {
-        self.stream_start.is_some() || self.capture != Capture::Idle || self.previewing || self.preview_starting || self.connecting || self.discovering || self.busy.is_some() || self.view_follow.easing()
+        self.passes.iter().any(|p| p.layer.pending_colour.is_some()) || self.stream_start.is_some() || self.capture != Capture::Idle || self.previewing || self.preview_starting || self.connecting || self.discovering || self.busy.is_some() || self.view_follow.easing()
     }
 
     /// Hardware safety: stop the device on exit, bounded so a wedged device cannot hang exit.
@@ -5772,9 +5774,11 @@ impl ScanCraftApp {
                 isolation::set_pass_keys(&pass.mask, kf_key, None, pitch);
             }
             drop(tracker);
-            let points = project::display_points(points, &pass.rgb_keyframes, &pass.meta.transform);
             let visible = pass.layer.visible;
-            pass.layer = CloudLayer::new(PointCloud::from_points(points), visible_gen);
+            // While the worker drains, publish geometry only. Its final refresh
+            // owns the single projection of the stopped surface.
+            let views = if self.scan_workers.running(id) == 0 { pass.rgb_keyframes.as_slice() } else { &[] };
+            pass.layer = CloudLayer::from_capture(points, views, pass.meta.transform, visible_gen);
             pass.layer.visible = visible;
             self.next_generation = visible_gen;
         }
@@ -15311,7 +15315,7 @@ mod tests {
     /// files match the log (the app's own stop write may have come first).
     fn settle_capture(app: &mut ScanCraftApp, id: u32) {
         let t0 = Instant::now();
-        while (app.scan_workers.running(id) > 0 || app.pending_final.contains(&id)) && t0.elapsed() < Duration::from_secs(120) {
+        while (app.scan_workers.running(id) > 0 || app.pending_final.contains(&id) || app.passes.iter().any(|p| p.id == id && p.layer.pending_colour.is_some())) && t0.elapsed() < Duration::from_secs(120) {
             app.poll_device_events();
             std::thread::sleep(Duration::from_millis(2));
         }

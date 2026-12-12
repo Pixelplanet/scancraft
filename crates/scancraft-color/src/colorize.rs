@@ -64,33 +64,35 @@ pub fn colorize_points(points: &mut [Point3D], keyframes: &[RgbKeyframe], config
     let positions: Vec<Vec3> = points.iter().map(|p| Vec3::from(p.position)).collect();
     let normals: Vec<Vec3> = points.iter().map(|p| Vec3::from(p.normal)).collect();
 
-    // Per keyframe: (point index, weight, colour) contributions. Keyframes are processed in
-    // parallel; memory stays bounded by the visible points per view.
-    let contributions: Vec<Vec<(u32, f32, [f32; 3])>> = keyframes
-        .par_iter()
-        .map(|kf| {
-            let Some(image) = decode_jpeg(&kf.jpeg) else { return Vec::new() };
-            let camera = if (kf.camera.width, kf.camera.height) == (image.width, image.height) {
-                (*kf.camera).clone()
-            } else {
-                kf.camera.scaled(image.width, image.height)
-            };
-            let sharpness_weight = (kf.sharpness / max_sharpness).clamp(0.05, 1.0);
-            view_contributions(&positions, &normals, &image, &camera, &kf.camera_pose, sharpness_weight, config)
-        })
-        .collect();
-
+    // Bound scratch storage independently of capture duration. Accumulate in
+    // recording order, including across batch boundaries, for stable colours.
     let mut sum = vec![[0f32; 4]; points.len()];
-    for view in &contributions {
-        if !view.is_empty() {
-            stats.keyframes_used += 1;
-        }
-        for &(i, w, c) in view {
-            let s = &mut sum[i as usize];
-            s[0] += w * c[0];
-            s[1] += w * c[1];
-            s[2] += w * c[2];
-            s[3] += w;
+    for batch in keyframes.chunks(4) {
+        let contributions: Vec<Vec<(u32, f32, [f32; 3])>> = batch
+            .par_iter()
+            .map(|kf| {
+                let Some(image) = decode_jpeg(&kf.jpeg) else { return Vec::new() };
+                let camera = if (kf.camera.width, kf.camera.height) == (image.width, image.height) {
+                    (*kf.camera).clone()
+                } else {
+                    kf.camera.scaled(image.width, image.height)
+                };
+                let sharpness_weight = (kf.sharpness / max_sharpness).clamp(0.05, 1.0);
+                view_contributions(&positions, &normals, &image, &camera, &kf.camera_pose, sharpness_weight, config)
+            })
+            .collect();
+
+        for view in &contributions {
+            if !view.is_empty() {
+                stats.keyframes_used += 1;
+            }
+            for &(i, w, c) in view {
+                let s = &mut sum[i as usize];
+                s[0] += w * c[0];
+                s[1] += w * c[1];
+                s[2] += w * c[2];
+                s[3] += w;
+            }
         }
     }
     for (p, s) in points.iter_mut().zip(&sum) {
