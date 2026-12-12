@@ -103,7 +103,17 @@ fn run_pipeline(mut pipeline: PassPipeline, scene: &Scene) -> Run {
     let mut first: Option<(Transform, Transform)> = None;
     let mut last = None;
     for (frame, t) in scene.frames.iter().zip(&scene.truth) {
-        let Some(status) = pipeline.process(frame, &mut tracker) else { continue };
+        let was_turntable = pipeline.selects_volume();
+        let status = pipeline.process(frame, &mut tracker);
+        if !was_turntable && pipeline.selects_volume() {
+            assert!(run.tracked > 0, "started handheld");
+            assert!(tracker.keyframes().is_empty() && tracker.fused_points().is_empty(), "handheld data survived");
+            assert!(pipeline.marker_handles().unwrap().0.lock().unwrap().is_empty());
+            first = None;
+            last = None;
+            run = Run::default();
+        }
+        let Some(status) = status else { continue };
         if let Some(o) = pipeline.overlay().filter(|o| o.sets.is_some() || o.two_groups) {
             run.overlay = Some(o);
         }
@@ -153,7 +163,7 @@ fn pass(scene: &Scene, tracking: TrackingMode, laser: bool, motion: TurntableMod
     let mut pipeline = pipeline_with(&config, MIN_MM, MAX_MM, &options).unwrap();
     if laser {
         pipeline.depth = match motion {
-            TurntableMode::HandheldFreeform => Box::new(CrossStandIn),
+            TurntableMode::HandheldFreeform | TurntableMode::Auto => Box::new(CrossStandIn),
             _ => Box::new(TurntableFilter::new(Box::new(CrossStandIn), options.turntable.clone())),
         };
     }
@@ -192,6 +202,54 @@ fn assert_follows_from(name: &str, r: &Run, deg: f32, mm: f32, max_lost: usize, 
     assert!(r.max_rot_deg <= deg && r.max_trans_mm <= mm, "{name}: pose error {:.2} deg / {:.1} mm", r.max_rot_deg, r.max_trans_mm);
     assert!((r.turn.0 - r.turn.1).abs() <= deg, "{name}: turned {:.1} deg of {:.1}", r.turn.0, r.turn.1);
     assert!(r.map.0 >= 8 && r.map.1 <= 1, "{name}: map {}+{} (turntable stickers + others)", r.map.0, r.map.1);
+}
+
+#[test]
+fn auto_restarts_from_a_clean_model_and_follows_the_part() {
+    let s = scene(MockMotion { turntable_step_rad: 1.0f32.to_radians(), table_markers: MOCK_TABLE_MARKERS.len(), ..Default::default() }, 56);
+    for (mode, laser) in [(TrackingMode::Marker, false), (TrackingMode::GlobalMarker, true)] {
+        let run = pass(&s, mode, laser, TurntableMode::Auto);
+        assert!(run.overlay.as_ref().is_some_and(|o| o.sets.is_some()), "never switched");
+        assert_follows("automatic", &run, 1., 5., 2);
+    }
+    let hand = pass(&s, TrackingMode::Marker, false, TurntableMode::HandheldFreeform);
+    assert!(hand.overlay.is_some_and(|o| o.sets.is_none()));
+}
+
+#[test]
+fn replay_uses_the_recorded_switch_even_when_the_probe_would_switch_earlier() {
+    let s = scene(MockMotion { turntable_step_rad: 1.5f32.to_radians(), table_markers: MOCK_TABLE_MARKERS.len(), ..Default::default() }, 36);
+    let config = ScanConfig { tracking: TrackingMode::Marker, turntable_mode: TurntableMode::Auto, ..Default::default() };
+    let mut p = pipeline_with(&config, MIN_MM, MAX_MM, &PipelineOptions::default()).unwrap();
+    let mut t = tracker();
+    let boundary = s.frames[30].timestamp_ms;
+    p.replay_turntable_at(boundary);
+    for frame in &s.frames {
+        let _ = p.process(frame, &mut t);
+        assert_eq!(p.selects_volume(), frame.timestamp_ms >= boundary);
+    }
+}
+
+#[test]
+fn auto_map_capture_keeps_the_shared_handles_and_only_observations_after_the_switch() {
+    let s = scene(MockMotion { turntable_step_rad: 1.5f32.to_radians(), table_markers: MOCK_TABLE_MARKERS.len(), ..Default::default() }, 48);
+    let config = ScanConfig { tracking: TrackingMode::GlobalMarker, turntable_mode: TurntableMode::Auto, ..Default::default() };
+    let options = PipelineOptions { global_markers: GlobalMarkerStep::CaptureMap, ..Default::default() };
+    let mut p = pipeline_with(&config, MIN_MM, MAX_MM, &options).unwrap();
+    let (map, observations) = p.marker_handles().unwrap();
+    let mut t = tracker();
+    let mut switched = None;
+    for frame in &s.frames {
+        p.markers_only(frame, &mut t);
+        if p.selects_volume() && switched.is_none() {
+            assert!(observations.lock().unwrap().is_empty());
+            switched = Some(frame.frame_index);
+        }
+    }
+    let boundary = switched.expect("two groups");
+    assert!(!map.lock().unwrap().is_empty());
+    let obs = observations.lock().unwrap();
+    assert!(!obs.is_empty() && obs.iter().all(|o| o.frame_index > boundary));
 }
 
 #[test]

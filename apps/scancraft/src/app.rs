@@ -696,6 +696,9 @@ pub struct ScanCraftApp {
     /// Scanner Wi-Fi form of the Connect stage (`scanner_wifi.rs`).
     pub scanner_wifi: crate::scanner_wifi::ScannerWifi,
     pub scan_config: ScanConfig,
+    motion_override: Option<scancraft_driver::TurntableMode>,
+    // Pass-local checkpoint, shared with the layer until the first live append.
+    auto_start: Option<(u32, CloudLayer, usize, usize)>,
     pub capture: Capture,
     pub previewing: bool,
     pub preview_starting: bool,
@@ -1122,6 +1125,8 @@ impl ScanCraftApp {
             disconnecting: Vec::new(),
             scanner_wifi: Default::default(),
             scan_config,
+            motion_override: None,
+            auto_start: None,
             capture: Capture::Idle,
             previewing: false,
             preview_starting: false,
@@ -1838,6 +1843,21 @@ impl ScanCraftApp {
         Choice { light: self.scan_config.light, tracking: self.scan_config.tracking, object: self.scan_config.object }
     }
 
+    pub fn set_motion(&mut self, mode: scancraft_driver::TurntableMode) {
+        self.motion_override = Some(mode);
+        self.update_motion();
+    }
+
+    fn update_motion(&mut self) {
+        use scancraft_driver::{TrackingMode, TurntableMode};
+        let marker = matches!(self.scan_config.tracking, TrackingMode::Marker | TrackingMode::GlobalMarker);
+        self.scan_config.turntable_mode = match self.motion_override {
+            Some(m) if m != TurntableMode::Auto => m,
+            _ if marker => TurntableMode::Auto,
+            _ => TurntableMode::HandheldFreeform,
+        };
+    }
+
     /// Set the three choices as they are (scripts, connecting): the camera settings follow the
     /// preset of the new scan mode and object unless the user changed exposure or gain
     /// (`camera_override`), and the depth window follows the scan mode's working distance when it
@@ -1849,6 +1869,7 @@ impl ScanCraftApp {
         let tracking_changed = c.tracking != self.scan_config.tracking;
         self.scan_config.light = c.light;
         self.scan_config.tracking = c.tracking;
+        self.update_motion();
         self.scan_config.object = c.object;
         if preset_changed {
             if self.scan_config.camera_override {
@@ -2666,6 +2687,7 @@ impl ScanCraftApp {
                     self.connection = Some(conn);
                     self.scan_config.light = choice.light;
                     self.scan_config.tracking = choice.tracking;
+                    self.update_motion();
                     self.scan_config.object = choice.object;
                     self.scan_config.color_texture = has_rgb;
                     self.apply_preset();
@@ -2821,6 +2843,8 @@ impl ScanCraftApp {
                         self.show_toast(format!("{name}: the accepted object is taken back, because new frames are coming in. Accept it again, or isolate the object, after the scan."));
                     }
                     self.active_pass = Some(id);
+                    self.auto_start = self.passes.iter().find(|p| p.id == id && scan_config.turntable_mode == scancraft_driver::TurntableMode::Auto)
+                        .map(|p| (id, p.layer.clone(), p.keyframes.len(), p.rgb_keyframes.len()));
                     self.begin_view_follow();
                     self.selection = Some(Node::Pass(id));
                     self.paused_flag = Arc::new(AtomicBool::new(false));
@@ -2995,6 +3019,27 @@ impl ScanCraftApp {
         }
     }
 
+    fn accept_auto_turntable(&mut self, id: u32) {
+        if self.auto_start.as_ref().is_none_or(|s| s.0 != id) {
+            return;
+        }
+        let (_, layer, keys, views) = self.auto_start.take().unwrap();
+        let g = self.generation();
+        if let Some(p) = self.passes.iter_mut().find(|p| p.id == id) {
+            p.layer = layer;
+            p.layer.generation = g;
+            p.keyframes.truncate(keys);
+            p.rgb_keyframes.truncate(views);
+            p.markers.clone_from(&self.capture_markers);
+            p.tinted = None;
+            p.meta.scan_config.turntable_mode = scancraft_driver::TurntableMode::TurntableContinuous;
+            p.meta.track_basis = Some(scancraft_io::live_mask::TrackBasis::Object);
+        }
+        self.overlay = None;
+        self.tracking = None;
+        self.show_toast("Turntable detected. This capture restarted without the handheld points.".to_owned());
+    }
+
     pub fn poll_updates(&mut self, ctx: &egui::Context) {
         self.watch_recording();
         let Some(rx) = self.updates.as_mut() else { return };
@@ -3048,6 +3093,11 @@ impl ScanCraftApp {
             }
             if u.color_frame_index.is_some() {
                 self.live_color_frame_index = u.color_frame_index;
+            }
+            if u.auto_turntable {
+                if let Some(id) = self.active_pass {
+                    self.accept_auto_turntable(id);
+                }
             }
             if !u.rgb_keyframes.is_empty() {
                 if let Some(pass) = self.active_pass.and_then(|id| self.passes.iter_mut().find(|p| p.id == id)) {
@@ -5684,6 +5734,15 @@ impl ScanCraftApp {
     /// (what the scan worker has processed so far).
     /// Returns false when the tracker was busy (a job holds it) and the points were not taken.
     fn take_tracker_state(&mut self, id: u32) -> bool {
+        // Stop can drop the worker's last queued update. The session record survives.
+        if self.auto_start.as_ref().is_some_and(|s| s.0 == id) {
+            let switched = self.passes.iter().find(|p| p.id == id)
+                .and_then(|p| p.meta.capture.as_ref()).and_then(|c| c.lock().ok())
+                .is_some_and(|l| l.record.captures.last().is_some_and(|s| s.settings.get("auto_turntable_ms").is_some()));
+            if switched {
+                self.accept_auto_turntable(id);
+            }
+        }
         let mut locked = false;
         let visible_gen = self.next_generation + 1;
         let Some(pass) = self.passes.iter_mut().find(|p| p.id == id) else { return true };
@@ -5730,6 +5789,9 @@ impl ScanCraftApp {
     fn refresh_finished_pass(&mut self, id: u32) -> bool {
         let before = self.passes.iter().find(|p| p.id == id).map(|p| p.layer.len());
         let taken = self.take_tracker_state(id);
+        if taken && self.auto_start.as_ref().is_some_and(|s| s.0 == id) {
+            self.auto_start = None;
+        }
         let after = self.passes.iter().find(|p| p.id == id).map(|p| p.layer.len());
         self.next_generation += 1;
         if let (Some(b), Some(a)) = (before, after) {
@@ -5806,6 +5868,8 @@ impl ScanCraftApp {
         // points that the merge ignores and nothing placed.
         if let Some(id) = finished.filter(|id| !kept_empty && self.scan_workers.running(*id) > 0 && self.passes.iter().any(|p| p.id == *id)) {
             self.pending_final.insert(id);
+        } else {
+            self.auto_start = None;
         }
         // A capture changes the project (also one that caught no point).
         self.next_generation += 1;
@@ -5988,6 +6052,45 @@ mod tests {
             available_transports: vec![transport.clone()],
             selected_transport: transport,
         }
+    }
+
+    #[test]
+    fn auto_is_the_marker_default_and_manual_motion_survives_mode_changes() {
+        use scancraft_driver::{TurntableMode, TrackingMode};
+        let mut a = app();
+        for (tracking, expected) in [(TrackingMode::Marker, TurntableMode::Auto),
+            (TrackingMode::Feature, TurntableMode::HandheldFreeform), (TrackingMode::GlobalMarker, TurntableMode::Auto)] {
+            a.set_mode_choice(Choice { tracking, ..a.mode_choice() });
+            assert_eq!(a.scan_config.turntable_mode, expected);
+        }
+        for mode in [TurntableMode::TurntableStep, TurntableMode::TurntableContinuous, TurntableMode::HandheldFreeform] {
+            a.set_motion(mode);
+            a.set_mode_choice(Choice { tracking: TrackingMode::Marker, ..a.mode_choice() });
+            assert_eq!(a.scan_config.turntable_mode, mode);
+        }
+    }
+
+    #[test]
+    fn auto_switch_replaces_provisional_display_and_applies_deltas_only_once() {
+        let mut a = app();
+        add_pass(&mut a, 1, AlignState::Reference);
+        let p = &mut a.passes[0];
+        let count = p.layer.len();
+        a.auto_start = Some((1, p.layer.clone(), 0, 0));
+        p.layer.append(vec![Point3D::new([900., 0., 0.])]);
+        a.active_pass = Some(1);
+        a.capture = Capture::Running;
+        let (tx, rx) = mpsc::channel(2);
+        a.updates = Some(rx);
+        let mut u = scan_update(vec![Point3D::new([901., 0., 0.])]);
+        u.auto_turntable = true;
+        tx.try_send(u).unwrap();
+        a.poll_updates(&egui::Context::default());
+        let p = &a.passes[0];
+        assert_eq!(p.layer.len(), count + 1);
+        assert_eq!(p.layer.cloud.points.last().unwrap().position[0], 901.);
+        assert!(p.meta.scan_config.turntable_mode.is_turntable());
+        assert!(a.auto_start.is_none());
     }
 
     #[test]
@@ -17215,6 +17318,7 @@ mod tests {
 
     fn scan_update(points: Vec<Point3D>) -> ScanUpdate {
         ScanUpdate {
+            auto_turntable: false,
             ir_image: None,
             depth_image: None,
             color_image: None,

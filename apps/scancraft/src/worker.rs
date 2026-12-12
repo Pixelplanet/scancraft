@@ -614,11 +614,8 @@ pub async fn scan_worker_in(
     // points from a cut of the depth image (the turntable filter, host stereo) always registers
     // the cut.
     let can_split = pipeline.can_split();
-    // The turntable filter finds the table and the object in the whole frame: it always gets the
-    // whole depth image, and the mask only narrows what is fused. Registering "the scene" is no
-    // option there (the table and the wall do not move).
-    let volume = pipeline.selects_volume();
-    let can_scene = can_split && !volume;
+    // A full UI queue must never lose a restart while keeping later deltas.
+    let mut carried_switch = false;
     // What the tracker's model was made on: the basis of the first frame fused, or of the pass's
     // earlier captures. A model made from the cut alone holds no background, so a whole-frame
     // registration (an inlier ratio of about the object's share of the frame) would fail against
@@ -633,7 +630,7 @@ pub async fn scan_worker_in(
     let mut reported_basis: Option<TrackBasis> = model_basis;
     let mut carried_basis: Option<TrackBasis> = None;
     let mut detector = SceneDetector::new(
-        if scan_config.turntable_mode == scancraft_driver::TurntableMode::HandheldFreeform { TrackBasis::Scene } else { TrackBasis::Object },
+        if !scan_config.turntable_mode.is_turntable() { TrackBasis::Scene } else { TrackBasis::Object },
         config.min_mm,
         config.max_mm,
     );
@@ -726,6 +723,9 @@ pub async fn scan_worker_in(
         let mut hold_for_ai = false;
         let mut track_only = false;
         let mut rel_pose: Option<glam::Mat4> = None;
+        // Auto can change the volume during capture. Re-evaluate the mask basis on each frame.
+        let volume = pipeline.selects_volume();
+        let can_scene = can_split && !volume;
         // Scene basis: the depth cut to the object, fused while the tracker registers the whole frame.
         let mut fuse_depth: Option<DepthMap> = None;
         let raw_depth = if ai_on { frame.depth.clone() } else { None };
@@ -898,6 +898,30 @@ pub async fn scan_worker_in(
                     None => pipeline.process(&frame, &mut tracker),
                 }
             };
+            if !volume && pipeline.selects_volume() {
+                carried_switch = true;
+                carried_points.clear();
+                carried_keyframes.clear();
+                carried_rgb_keyframes.clear();
+                history = PoseHistory::new();
+                depth_history.clear();
+                model_basis = Some(TrackBasis::Object);
+                reported_basis = model_basis;
+                carried_basis = model_basis;
+                if let Some((capture, segment)) = &capture {
+                    if let Ok(mut log) = capture.lock() {
+                        log.event("Auto motion detected a turntable. Discarded provisional handheld fusion.");
+                        for row in log.rows.iter_mut().filter(|r| r.segment == *segment as u32) {
+                            row.keyframe = None;
+                        }
+                        if let Some(s) = log.record.captures.get_mut(*segment) {
+                            s.settings["auto_turntable_ms"] = serde_json::json!(frame.timestamp_ms);
+                            s.frames.fused_points = 0;
+                            s.located_frame = None;
+                        }
+                    }
+                }
+            }
             let proc_ms = t0.elapsed().as_secs_f32() * 1000.0;
             let _after = scancraft_core::prof::span("worker.after_process");
             history.observe(frame.frame_index, status.as_ref());
@@ -968,6 +992,7 @@ pub async fn scan_worker_in(
         carried_points.extend(new_points);
         carried_keyframes.extend(keyframe);
         let update = ScanUpdate {
+            auto_turntable: std::mem::take(&mut carried_switch),
             ir_image,
             depth_image,
             color_image,
@@ -986,6 +1011,7 @@ pub async fn scan_worker_in(
         match ui.try_send(update) {
             Ok(()) => {}
             Err(mpsc::error::TrySendError::Full(update)) => {
+                carried_switch = update.auto_turntable;
                 carried_basis = update.track_basis;
                 carried_points = update.new_points;
                 carried_keyframes = update.keyframes;
@@ -1326,6 +1352,7 @@ pub async fn preview_worker(mut frames: mpsc::Receiver<PreviewFrame>, ui: mpsc::
         let ir_image = frame.ir_image.as_ref().or(frame.rgb_image.as_ref()).and_then(|img| ir_preview(img, 320));
         let color_image = frame.rgb_image.as_ref().and_then(|img| rgb_preview(img, 320));
         let update = ScanUpdate {
+            auto_turntable: false,
             ir_image,
             depth_image: None,
             color_image,
@@ -1705,6 +1732,33 @@ mod tests {
         fn fused(&self) -> usize {
             self.tracker.lock().unwrap().fused_points().len()
         }
+    }
+
+    #[test]
+    fn auto_motion_signals_one_clean_restart_even_without_recording() {
+        use scancraft_driver::{TrackingMode, TurntableMode};
+        let config = scancraft_driver::ScanConfig {
+            tracking: TrackingMode::Marker,
+            turntable_mode: TurntableMode::Auto,
+            color_texture: true,
+            ..Default::default()
+        };
+        let mut h = Harness::with_config(FakeBackend::new(OBJECT), false, config);
+        // Render a turning scene independently of the processing mode.
+        h.config.turntable_mode = TurntableMode::TurntableContinuous;
+        h.motion.table_markers = scancraft_driver::mock::MOCK_TABLE_MARKERS.len();
+        h.motion.turntable_step_rad = 1.0f32.to_radians();
+        let mut switches = 0;
+        for _ in 0..45 {
+            let update = h.feed();
+            if update.auto_turntable {
+                switches += 1;
+                assert!(update.new_points.is_empty() && update.keyframes.is_empty() && update.rgb_keyframes.is_empty());
+                assert_eq!(h.fused(), 0);
+            }
+        }
+        assert_eq!(switches, 1);
+        assert!(h.fused() > 0);
     }
 
     /// Whether a world point of this frame lies inside `OBJECT` of its colour image (with a few

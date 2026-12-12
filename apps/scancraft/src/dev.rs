@@ -594,9 +594,10 @@ impl Script {
             "setupmotion" => {
                 use scancraft_driver::TurntableMode::*;
                 match arg {
-                    "handheld" => app.scan_config.turntable_mode = HandheldFreeform,
-                    "turntable" | "continuous" => app.scan_config.turntable_mode = TurntableContinuous,
-                    "step" => app.scan_config.turntable_mode = TurntableStep,
+                    "auto" => app.set_motion(Auto),
+                    "handheld" => app.set_motion(HandheldFreeform),
+                    "turntable" | "continuous" => app.set_motion(TurntableContinuous),
+                    "step" => app.set_motion(TurntableStep),
                     other => eprintln!("auto: setupmotion {other}?"),
                 }
             }

@@ -831,13 +831,18 @@ fn global_marker_panel(app: &mut ScanCraftApp, ui: &mut egui::Ui, locked: bool) 
 /// tiles above (H3).
 fn motion_row(app: &mut ScanCraftApp, ui: &mut egui::Ui, locked: bool, handheld_untested: bool) {
     let t = Tokens::get();
-    let motions = [TurntableMode::HandheldFreeform, TurntableMode::TurntableContinuous, TurntableMode::TurntableStep];
+    let marker = matches!(app.scan_config.tracking, TrackingMode::Marker | TrackingMode::GlobalMarker);
+    let modes = [TurntableMode::Auto, TurntableMode::HandheldFreeform, TurntableMode::TurntableContinuous, TurntableMode::TurntableStep];
+    let labels = ["Auto", "Handheld", "Turntable", "Step"];
+    let start = usize::from(!marker);
+    let motions = &modes[start..];
     ui.add_space(t.space_8);
     let note = match app.scan_config.turntable_mode {
+        TurntableMode::Auto => "Starts handheld. When markers turn relative to the table, this capture restarts in Turntable mode.",
         TurntableMode::HandheldFreeform => "Move the scanner around the object.",
-        _ => "Object turns in front of a fixed scanner; table and background are removed (manual turntable).",
+        _ => "Follow the rotating object and remove the table and background.",
     };
-    let tip = "Turntable modes remove the table and background before tracking and follow the object. Put marker stickers on the turntable top, in an irregular pattern. Markers on the table around it may stay: they are recognised as fixed and kept out of the object's pose (shown as blue squares in the camera view). This is a manual turntable, not the scanner's own Bluetooth Auto Turntable mode.";
+    let tip = "Auto looks for separate stickers on the rotating object and the stationary table. When detected, it drops the handheld points from this capture. Use Turntable from the start if only the object has stickers. Turntable modes remove the table and background before tracking and follow the object. Put marker stickers on the turntable top, in an irregular pattern. Markers on the table around it may stay: they are recognised as fixed and kept out of the object's pose (shown as blue squares in the camera view). This is a manual turntable, not the scanner's own Bluetooth Auto Turntable mode.";
     let wide = ui.available_width() > 640.0;
     ui.add_enabled_ui(!locked, |ui| {
         ui.horizontal(|ui| {
@@ -847,8 +852,8 @@ fn motion_row(app: &mut ScanCraftApp, ui: &mut egui::Ui, locked: bool, handheld_
             let seg_w = if wide { 310.0 } else { ui.available_width().min(310.0).max(200.0) };
             ui.allocate_ui_with_layout(vec2(seg_w, t.control_height), egui::Layout::top_down(egui::Align::Min), |ui| {
                 ui.set_width(seg_w);
-                if kit::segmented(ui, &mut i, &["Handheld", "Turntable, cont.", "Turntable, step"], &[], &[]) {
-                    app.scan_config.turntable_mode = motions[i];
+                if kit::segmented(ui, &mut i, &labels[start..], &[], &[]) {
+                    app.set_motion(motions[i]);
                 }
             });
             if wide {

@@ -457,6 +457,9 @@ pub fn replay_pass_tuned(dir: &std::path::Path, id: u32, which: ReplayFrames, tu
             tune(&mut options);
         }
         let mut pipeline = scancraft_pipeline::pipeline_with(&config, min_mm, max_mm, &options)?;
+        if let Some(ms) = s.and_then(|s| s.settings.get("auto_turntable_ms")).and_then(serde_json::Value::as_u64) {
+            pipeline.replay_turntable_at(ms);
+        }
         if let Some(made) = tuning.pipeline_made {
             made(&pipeline);
         }
@@ -597,11 +600,19 @@ pub fn replay_pass_tuned(dir: &std::path::Path, id: u32, which: ReplayFrames, tu
                 return true;
             }
             let started = std::time::Instant::now();
+            let was_volume = pipeline.selects_volume();
             let status = match fuse_depth.as_ref() {
                 Some(cut) => pipeline.process_split(&frame, cut, &mut tracker),
                 None => pipeline.process(&frame, &mut tracker),
             };
             history.observe(frame.frame_index, status.as_ref());
+            if !was_volume && pipeline.selects_volume() {
+                history = crate::worker::PoseHistory::new();
+                depth_history.clear();
+                for row in rows.iter_mut().filter(|r| r.segment == seg as u32) {
+                    row.keyframe = None;
+                }
+            }
             let new_points = tracker.take_new_points().len();
             let pose = status.as_ref().map_or(tracker.current_pose, |s| s.current_pose);
             rows.push(TrackRow {

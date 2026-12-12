@@ -417,6 +417,7 @@ fn summary_of_choice(m: Option<&ModeSupport>, c: Choice) -> String {
 /// handheld · colour". Also the text of a pass's tooltip (R19).
 pub fn summary(config: &ScanConfig, modes: Option<&ModeSupport>, colour: bool) -> String {
     let motion = match config.turntable_mode {
+        TurntableMode::Auto => "auto motion",
         TurntableMode::HandheldFreeform => "handheld",
         TurntableMode::TurntableContinuous => "turntable (continuous)",
         TurntableMode::TurntableStep => "turntable (step)",

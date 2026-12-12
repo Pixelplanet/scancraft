@@ -1164,7 +1164,7 @@ impl MockDevice {
     /// turntable from a fixed place, with the turntable turning and a static table around it.
     fn scan_view(config: &ScanConfig, motion: &MockMotion, frame_index: u64) -> (CameraRig, SceneState, bool) {
         let step = frame_index.saturating_sub(1) as f32;
-        let (mut rig, scene, turntable) = if config.turntable_mode == crate::types::TurntableMode::HandheldFreeform {
+        let (mut rig, scene, turntable) = if !config.turntable_mode.is_turntable() {
             match motion.hand_turn {
                 Some((from, to)) => {
                     // Every frame after the first is a step of the scanner or, in the window, of the hand.
@@ -1689,7 +1689,7 @@ impl ScannerDevice for MockDevice {
                 "rgb": "records 'SCMC' u32 length, payload: version u8, timestamp ms u64, width u32, height u32, channels u8, pixels",
                 "width": 640,
                 "height": 512,
-                "turntable": config.turntable_mode != crate::types::TurntableMode::HandheldFreeform,
+                "turntable": config.turntable_mode.is_turntable(),
                 "stereo_ir": matches!(config.tracking, crate::modes::TrackingMode::Marker | crate::modes::TrackingMode::GlobalMarker),
                 "motion": { "orbit_step_rad": self.motion.orbit_step_rad, "turntable_step_rad": self.motion.turntable_step_rad, "period_ms": self.motion.period_ms, "table_markers": self.motion.table_markers, "turn_every": self.motion.turn_every, "sway": self.motion.sway.is_some() },
                 "commands": [],

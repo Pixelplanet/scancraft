@@ -908,3 +908,6 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   support plane against stationary markers. Slow weak groups use angular travel. Restored RGB
   on pass rebuild, separated Browser width, added Rename Pass and startup discovery. Offline
   replay, tests and remaining live checks in docs/reports/2026-12-12-codex-feedback.md.
+- 2026-12-12 (agent/codex-feedback-1212) — Auto motion defaults on marker modes. Repeated
+  two-group evidence rolls back the current capture and switches to Turntable. Saved switch
+  timing, simulator tests and six offline replays documented in the feedback report above.

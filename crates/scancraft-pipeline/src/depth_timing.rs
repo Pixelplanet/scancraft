@@ -260,7 +260,7 @@ mod tests {
             depth: Box::new(crate::OnDeviceDepth::new(150.0, 600.0)),
             pose: Some(Box::new(TruePose(truth))),
             color: None,
-            exported_rgb_keyframes: 0,
+            auto: None, exported_rgb_keyframes: 0,
             withhold_pose: false,
             pose_leads: false,
             timing,

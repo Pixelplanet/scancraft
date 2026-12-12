@@ -647,6 +647,8 @@ pub struct CaptureStart {
 
 /// One processed frame from the scan worker.
 pub struct ScanUpdate {
+    /// Discard this session's provisional handheld layer before applying the deltas.
+    pub auto_turntable: bool,
     pub ir_image: Option<ColorImage>,
     pub depth_image: Option<ColorImage>,
     pub color_image: Option<ColorImage>,

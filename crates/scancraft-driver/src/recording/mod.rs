@@ -825,9 +825,12 @@ mod tests {
         let stats = RecordStats::new();
         let rec = RawRecorder::open(&path, false, stats.clone(), 1 << 20).unwrap();
         // 16 MB at once into a 1 MB queue: what does not fit is dropped, nothing waits.
+        // Generate the burst first. Otherwise a fast writer can drain the queue
+        // while the producer is still creating the next synthetic record.
+        let burst: Vec<_> = (0..64).map(|i| synth::small_record(256 << 10, i)).collect();
         let t0 = std::time::Instant::now();
-        for i in 0..64 {
-            rec.push(synth::small_record(256 << 10, i));
+        for record in burst {
+            rec.push(record);
         }
         assert!(t0.elapsed() < std::time::Duration::from_secs(2), "push never waits for the disk");
         finish(rec, &stats);

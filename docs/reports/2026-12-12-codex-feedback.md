@@ -115,21 +115,7 @@ observes discovery in flight and one simulator after completion, with no
 connection attempt and no simulator shortcut. Verify on startup with a real
 device that it appears and stays disconnected until Connect.
 
-## Optional Auto motion
-
-Deferred. A mode switch needs a replayable decision boundary. A candidate design
-keeps incoming marker observations and tentative geometry separate from the
-committed model, with the existing manual modes bypassing detection. Compare
-two independent stable marker sets over angular travel. On confirmation, rebuild
-from the start under Turntable with the same calibration, clock and colour pairs,
-then publish the corrected model atomically. A late turn after a long static
-period needs rollback beyond a bounded in-memory buffer, including when raw
-recording is disabled. A stored marker map or a continued pass must preserve
-the established project frame. Test false positives on stationary objects,
-late starts, intermittent visibility, Stop during rebuild and replay parity
-before making this the default. Manual Motion remains unchanged.
-
-## Verification
+## Verification for items 1–5
 
 Release tests for scancraft, scancraft-pipeline and scancraft-markers passed
 (619 including app end-to-end, 45 including pipeline integrations, 69 marker
@@ -137,3 +123,79 @@ tests). The additional private project colour check passed separately. The
 release workspace check with all targets finished without warnings. No live
 scanner session or interactive GUI run. Replaying a recording for measurement
 does not overwrite or repair an existing saved pass.
+
+## 6. Auto implementation design (follow-up, before implementation)
+
+Use the discard option. Start with the normal handheld path and observe calibrated
+marker constellations. Require repeated evidence of two independent fits moving
+relative to one another. On confirmation, roll back only the current capture
+to its starting keyframe count. Drop provisional colour, pending depth, overlay
+and marker observations, preserve the calibration, prior sessions and any
+original seed or fixed map, then start the normal turntable filter and splitter.
+Keep the switch one-way. No raw recording or parallel fusion required. Save
+the decision with the session, keep the old tracking rows for diagnostics,
+and use the resolved motion for continuing the pass. Manual selections bypass
+detection. No Bluetooth turntable commands.
+
+
+### Detection and evidence
+
+Handheld tracking can lock onto stationary stickers while the part turns.
+Scan Setup now defaults to Auto for Marker and Global Marker. Manual Handheld,
+Turntable and Step bypass detection. Every fourth fresh IR pair is sampled
+against up to two views of at most 24 stickers. Both rigid fits need at least
+four matches. Three observations must agree on at least three stickers per
+group with at least 3 mm of relative displacement and 1–120 degrees of
+relative rotation. A matching reference stays available for slow starts.
+The switch drops the deciding frame and the provisional model. The next
+frame enters turntable processing. The segment records the device timestamp
+for replay. Continue uses Turntable once detection has succeeded.
+
+Offline replay on a private copy with Motion changed to Auto gave these
+results. Frame numbers refer to the live log, matched by device time.
+
+| Pass | Switch frame | Elapsed ms | Lost frames | Final points |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | none | — | 52 | 117,252 |
+| 2 | none | — | 8 | 263,663 |
+| 3 | 41 | 1,144 | 20 | 44,938 |
+| 4 | 41 | 1,122 | 4 | 131,059 |
+| 5 | 41 | 1,127 | 8 | 97,801 |
+| 6 | 26 | 588 | 0 | 100,955 |
+
+Passes 1 and 2 matched all comparable live poses and tracking states.
+These measurements preceded the change to retain an aligned reference
+beyond 160 frames for very slow motion. All four switches came before that
+change can affect the decision. Both simulated 40-degree turns followed
+the part with no losses or table points after restart. On fast pass 6 Auto
+retained fewer points than manual Turntable (143,146). Check coverage
+visually. A low loss count alone cannot establish surface completeness.
+
+### Regression checks
+
+The delayed-motion test holds still for 180 frames and then turns at 0.01
+degrees per frame with a moving sensor. Initially the noisy combined fit
+expired the baseline before separate fits emerged. Retaining correspondences
+through that interval while rejecting noisy votes produced a switch at
+frame index 604 (4.24 degrees). Tests also cover replay at a saved boundary,
+the recording-disabled worker, prior-session rollback, Global Marker map
+handles, UI replacement and manual overrides.
+
+The generic driver queue test failed repeatedly because generating test data
+between pushes let the writer drain the queue. Prepare the same 16 MiB burst
+before timing the pushes. Assertions and production recording code are unchanged.
+
+Release run across scancraft, scancraft-driver, scancraft-markers,
+scancraft-pipeline and scancraft-slam passed (869 passed, 29 ignored).
+The release workspace check with all targets completed without warnings.
+
+### Scanner checks
+
+Start still with four or more irregularly placed stickers visible on each
+of the platter and stationary table. Turn slowly, then repeat at speed.
+Expect one restart and no stationary points carried over. Stop, reopen and
+continue the pass, checking colour, alignment and the base. Also try a
+handheld orbit over a static part. Use Turntable explicitly when only the
+part has stickers or the two groups are seldom visible together. A late
+switch discards more work. Live hardware and the interactive UI remain
+untested.

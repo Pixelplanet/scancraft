@@ -193,14 +193,21 @@ pub enum TurntableMode {
     TurntableContinuous,
     TurntableStep,
     HandheldFreeform,
+    /// Start handheld and discard provisional fusion if independent marker motion is confirmed.
+    Auto,
 }
 
 impl TurntableMode {
+    pub fn is_turntable(self) -> bool {
+        matches!(self, Self::TurntableContinuous | Self::TurntableStep)
+    }
+
     pub fn label(&self) -> &'static str {
         match self {
             TurntableMode::TurntableContinuous => "Turntable (Continuous 360°)",
             TurntableMode::TurntableStep => "Turntable (Step-by-Step)",
             TurntableMode::HandheldFreeform => "Handheld (Freeform)",
+            TurntableMode::Auto => "Auto",
         }
     }
 }

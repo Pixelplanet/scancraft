@@ -335,6 +335,9 @@ pub trait PoseEstimator: Send {
     fn marker_hints(&self) -> Vec<scancraft_laser::MarkerHint> {
         Vec::new()
     }
+    fn marker_tracker_mut(&mut self) -> Option<&mut scancraft_markers::MarkerTracker> {
+        None
+    }
     /// The marker tracker behind this estimator, if it is one (Marker / Global Marker tracking).
     fn marker_tracker(&self) -> Option<&scancraft_markers::MarkerTracker> {
         None
@@ -415,6 +418,10 @@ impl PoseEstimator for scancraft_markers::MarkerTracker {
     fn marker_hints(&self) -> Vec<scancraft_laser::MarkerHint> {
         // Sensor frame: +Y forward = optical z.
         self.last_markers().iter().map(|m| scancraft_laser::MarkerHint { u: m.left.x, v: m.left.y, depth_mm: m.position.y }).collect()
+    }
+
+    fn marker_tracker_mut(&mut self) -> Option<&mut scancraft_markers::MarkerTracker> {
+        Some(self)
     }
 
     fn marker_tracker(&self) -> Option<&scancraft_markers::MarkerTracker> {
@@ -668,6 +675,7 @@ pub struct PassPipeline {
     /// Colour recording (colour passes and Color tracking): RGB keyframes + vertex colours.
     pub color: Option<scancraft_color::ColorRecorder>,
     exported_rgb_keyframes: usize,
+    auto: Option<Box<AutoMotion>>,
     /// The tracker is locating ([`start_locating`](Self::start_locating)) and the pose estimator's
     /// poses are not in its frame: the estimator sees no frame until the tracker has located
     /// itself by its own geometry, then it starts over ([`PoseEstimator::restart`]).
@@ -689,7 +697,52 @@ pub struct PassPipeline {
     deferred_keyframes: Vec<(u64, u64)>,
 }
 
+struct AutoMotion {
+    probe: scancraft_markers::tracker::MotionProbe,
+    recorded_ms: Option<u64>,
+    start: Option<usize>,
+    config: TurntableConfig,
+    seed: Option<scancraft_markers::MarkerMap>,
+}
+
 impl PassPipeline {
+    /// Replay the same decision even when extra raw frames are being processed.
+    pub fn replay_turntable_at(&mut self, device_ms: u64) {
+        if let Some(auto) = &mut self.auto {
+            auto.recorded_ms = Some(device_ms);
+        }
+    }
+
+    /// Check before registration, so the deciding frame cannot add handheld points.
+    /// The next fresh frame starts the ordinary turntable path.
+    fn resolve_motion(&mut self, tracker: &mut Tracker, device_ms: u64) -> bool {
+        let Some(auto) = self.auto.as_mut() else { return false };
+        let Some(markers) = self.pose.as_mut().and_then(|p| p.marker_tracker_mut()) else { return false };
+        let start = *auto.start.get_or_insert_with(|| tracker.keyframes().len());
+        if !auto.recorded_ms.map_or_else(|| auto.probe.observe(markers), |ms| device_ms >= ms) {
+            return false;
+        }
+        let auto = self.auto.take().unwrap();
+        markers.restart_on_turntable(auto.seed);
+        // Keep the calibrated source (including online laser planes). The wrapper
+        // also accepts work already queued by the handheld frame preparer.
+        let inner = std::mem::replace(&mut self.depth, Box::new(OnDeviceDepth::new(0.0, 0.0)));
+        let mut filter = TurntableFilter::new(inner, auto.config);
+        if filter.pose_led() {
+            filter.defer_lines();
+        }
+        self.depth = Box::new(filter);
+        self.pending.clear();
+        self.deferred_keyframes.clear();
+        self.last_fixed = None;
+        self.previous_fixed = None;
+        self.color = self.color.take().map(|_| Default::default());
+        self.exported_rgb_keyframes = 0;
+        tracker.rollback_capture(start);
+        self.start_locating(tracker);
+        true
+    }
+
     /// Call once before the first frame when `tracker` must first find its place in a model it
     /// holds or was seeded with (`Tracker::is_locating`: Continue Pass, a replayed Same Position pass).
     /// The pose estimator is told ([`PoseEstimator::locate_in`]); one whose poses cannot be in the
@@ -851,6 +904,9 @@ impl PassPipeline {
             let pose_prepared = prepared.as_mut().and_then(|pf| pf.pose.take());
             p.estimate_prepared(frame, &geometry, &tracker.current_pose, pose_prepared)
         });
+        if fuse && !withheld && self.resolve_motion(tracker, frame.timestamp_ms) {
+            return None;
+        }
         // A held scanner: the capture volume follows the table (for the next frame's depth).
         if let Some(p) = self.pose.as_ref() {
             self.depth.set_sensor_motion(p.scene_motion());
@@ -1036,8 +1092,11 @@ impl PassPipeline {
         let pose = self.pose.as_mut().expect("checked above");
         pose.set_turntable_region(region.as_ref());
         let hint = pose.estimate(frame, &FrameGeometry::default(), &tracker.current_pose);
+        if self.resolve_motion(tracker, frame.timestamp_ms) {
+            return None;
+        }
         let status = tracker.follow_pose(hint);
-        pose.observe(frame, &status);
+        self.pose.as_mut().unwrap().observe(frame, &status);
         Some(status)
     }
 
@@ -1197,7 +1256,7 @@ pub fn pipeline_with(config: &ScanConfig, min_mm: f32, max_mm: f32, options: &Pi
     }
     // Turntable capture: only the object on the turntable is tracked and fused.
     let depth: Box<dyn DepthSource> = match config.turntable_mode {
-        TurntableMode::HandheldFreeform => depth,
+        TurntableMode::HandheldFreeform | TurntableMode::Auto => depth,
         TurntableMode::TurntableContinuous | TurntableMode::TurntableStep => {
             let mut filter = TurntableFilter::new(depth, options.turntable.clone());
             if matches!(config.tracking, TrackingMode::Marker | TrackingMode::GlobalMarker) && filter.pose_led() {
@@ -1237,7 +1296,16 @@ pub fn pipeline_with(config: &ScanConfig, min_mm: f32, max_mm: f32, options: &Pi
         MarkerDepthChoice::Off => (None, None),
         MarkerDepthChoice::Custom { timing, fusion } => (timing.clone(), fusion.clone()),
     };
+    let auto = (config.turntable_mode == TurntableMode::Auto && matches!(config.tracking, TrackingMode::Marker | TrackingMode::GlobalMarker))
+        .then(|| Box::new(AutoMotion {
+            probe: Default::default(),
+            recorded_ms: None,
+            start: None,
+            config: options.turntable.clone(),
+            seed: options.marker_seed.clone(),
+        }));
     Ok(PassPipeline {
+        auto,
         depth,
         pose,
         color,
@@ -1256,7 +1324,7 @@ pub fn pipeline_with(config: &ScanConfig, min_mm: f32, max_mm: f32, options: &Pi
 /// Turntable passes: the marker tracker keeps the static table's markers out of the object's pose
 /// and map ([`scancraft_markers::split`]). Handheld passes are left as they are.
 fn turntable_split(mut tracker: scancraft_markers::MarkerTracker, config: &ScanConfig) -> scancraft_markers::MarkerTracker {
-    if config.turntable_mode != TurntableMode::HandheldFreeform {
+    if config.turntable_mode.is_turntable() {
         tracker.enable_turntable_split();
     }
     tracker

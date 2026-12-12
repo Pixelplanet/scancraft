@@ -767,6 +767,21 @@ impl Tracker {
         self.rebuild();
     }
 
+    /// Drop only the provisional suffix of an Auto capture. Keep earlier sessions,
+    /// the registration seed and monotonically increasing IDs for the tracking log.
+    pub fn rollback_capture(&mut self, start: usize) {
+        self.keyframes.truncate(start);
+        self.fused.flush();
+        let _ = self.fused.take_new();
+        self.rebuild();
+        self.velocity = Transform::default();
+        self.lost_frames = 0;
+        self.latest_imu = None;
+        self.imu_at_pose = None;
+        self.locating = false;
+        self.begin_locating();
+    }
+
     /// Re-fuses all kept keyframes at their stored poses. Pending new points are dropped and
     /// [`model_revision`](Self::model_revision) increases; callers should replace their copy of the
     /// model with [`fused_points`](Self::fused_points) (or use [`take_update`](Self::take_update)).
@@ -2429,6 +2444,25 @@ mod tests {
         assert_ne!(status.state, TrackingState::Lost, "should re-locate against stored keyframes");
         let err = (status.current_pose.translation - pose_at(1).translation).length();
         assert!(err < 0.8, "relocalized pose error {err:.3} mm");
+    }
+
+    #[test]
+    fn rolling_back_auto_motion_preserves_earlier_sessions_and_relocates() {
+        let mut t = Tracker::new();
+        let first = Transform::default();
+        t.register_with(&plane_seen_from(first.translation), None, fixed(first));
+        t.flush();
+        let start = t.keyframes().len();
+        let count = t.fused_points().len();
+        assert!(start > 0 && count > 0);
+        let moved = Transform::from_rotation_translation(Quat::IDENTITY, Vec3::X * 50.);
+        t.register_with(&plane_seen_from(moved.translation), None, fixed(moved));
+        assert!(t.keyframes().len() > start);
+        t.rollback_capture(start);
+        assert_eq!(t.keyframes().len(), start);
+        assert_eq!(t.fused_points().len(), count);
+        assert!(t.is_locating());
+        assert!(t.take_new_points().is_empty());
     }
 
     #[test]

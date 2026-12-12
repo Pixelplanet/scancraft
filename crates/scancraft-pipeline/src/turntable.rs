@@ -229,6 +229,17 @@ impl DepthSource for TurntableFilter {
 
     fn process(&mut self, frame: &SensorFrame) -> Option<FrameGeometry> {
         let geometry = self.inner.process(frame)?;
+        self.filter_geometry(geometry)
+    }
+
+    fn process_prepared(&mut self, frame: &SensorFrame, work: crate::PreparedGeometry) -> Option<FrameGeometry> {
+        let geometry = self.inner.process_prepared(frame, work)?;
+        self.filter_geometry(geometry)
+    }
+}
+
+impl TurntableFilter {
+    fn filter_geometry(&mut self, geometry: FrameGeometry) -> Option<FrameGeometry> {
         if self.region.is_none() {
             let step = (geometry.cloud.len() / 6000).max(1);
             self.pool.extend(geometry.cloud.points.iter().step_by(step).map(|p| Vec3::from(p.position)));
@@ -597,7 +608,7 @@ mod tests {
             depth: Box::new(TurntableFilter::new(Box::new(OnDeviceDepth::new(150.0, 600.0)), TurntableConfig::default())),
             pose: None,
             color: None,
-            exported_rgb_keyframes: 0,
+            auto: None, exported_rgb_keyframes: 0,
             withhold_pose: false,
             pose_leads: false,
             timing: None, dense_marker: None, pending: Vec::new(), last_fixed: None, previous_fixed: None, deferred_keyframes: Vec::new(),
@@ -623,7 +634,7 @@ mod tests {
 
     #[test]
     fn without_turntable_mode_the_background_wins() {
-        let mut pipeline = crate::PassPipeline { depth: Box::new(OnDeviceDepth::new(150.0, 600.0)), pose: None, color: None, exported_rgb_keyframes: 0, withhold_pose: false, pose_leads: false, timing: None, dense_marker: None, pending: Vec::new(), last_fixed: None, previous_fixed: None, deferred_keyframes: Vec::new() };
+        let mut pipeline = crate::PassPipeline { depth: Box::new(OnDeviceDepth::new(150.0, 600.0)), pose: None, color: None, auto: None, exported_rgb_keyframes: 0, withhold_pose: false, pose_leads: false, timing: None, dense_marker: None, pending: Vec::new(), last_fixed: None, previous_fixed: None, deferred_keyframes: Vec::new() };
         let mut tracker = Tracker::new();
         let mut poses = Vec::new();
         for i in 0..12usize {

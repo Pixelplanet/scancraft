@@ -654,6 +654,24 @@ impl MarkerTracker {
         }
     }
 
+    /// Discard this session's provisional map while retaining the handles held by
+    /// the Global Marker recorder, the stereo offset and any original map.
+    pub fn restart_on_turntable(&mut self, seed: Option<MarkerMap>) {
+        let mut next = Self::with_map(self.config.clone(), MarkerMap::new(), self.mode);
+        next.right_cx_offset = self.right_cx_offset;
+        next.map = self.map.clone();
+        next.observations = self.observations.clone();
+        next.observations.lock().unwrap().clear();
+        if self.mode == MapMode::Build {
+            *next.map.lock().unwrap() = MarkerMap::new();
+            if let Some(map) = seed.filter(|m| !m.is_empty()) {
+                next.seed_map(map);
+            }
+        }
+        next.enable_turntable_split();
+        *self = next;
+    }
+
     /// True in a turntable pass ([`enable_turntable_split`](Self::enable_turntable_split)).
     pub fn splits_scene(&self) -> bool {
         self.split.is_some()
@@ -1419,6 +1437,88 @@ fn second_set(positions: &[Vec3], world: &[Vec3], m: &RigidMatch, config: &Marke
         return None;
     }
     Some(RigidMatch { transform: b.transform, pairs: b.pairs.iter().map(|&(s, t)| (src_idx[s], tgt_idx[t])).collect(), rms_mm: b.rms_mm })
+}
+
+/// Auto motion compares raw observations against fixed references, independent of
+/// the growing (or stored) marker map. A reference never averages away a slow turn.
+#[derive(Default)]
+pub struct MotionProbe {
+    frames: u64,
+    references: Vec<MotionReference>,
+}
+
+struct MotionReference {
+    points: Vec<Vec3>,
+    groups: [Vec<usize>; 2],
+    last: u64,
+    aligned: u64,
+    votes: u8,
+}
+
+impl MotionProbe {
+    /// Called once per fresh IR pair. Bound both the search and history. Keep two
+    /// overlapping baselines so a moving scanner can acquire a different view.
+    pub fn observe(&mut self, tracker: &MarkerTracker) -> bool {
+        if tracker.report.stale_ir {
+            return false;
+        }
+        self.frames += 1;
+        if tracker.last_markers.len() < 8 || (self.frames % 4 != 1 && !self.references.is_empty()) {
+            return false;
+        }
+        let points: Vec<_> = tracker.last_markers.iter().take(24).map(|p| p.position).collect();
+        for r in &mut self.references {
+            if r.confirm(&points, &tracker.config, self.frames) {
+                return true;
+            }
+        }
+        if self.references.is_empty() || self.frames % 80 == 1 || self.references.last().is_some_and(|r| points.len() >= r.points.len() + 4) {
+            if self.references.len() == 2 {
+                // Keep a long baseline as long as it still matches. A slow platter
+                // can take longer than either refresh interval to travel 3 mm.
+                let keep_first = self.frames - self.references[0].aligned <= 24;
+                self.references.remove(usize::from(keep_first));
+            }
+            self.references.push(MotionReference { points, groups: Default::default(), last: 0, aligned: self.frames, votes: 0 });
+        }
+        false
+    }
+}
+
+impl MotionReference {
+    fn confirm(&mut self, points: &[Vec3], config: &MarkerTrackerConfig, frame: u64) -> bool {
+        let Some(a) = register_global(points, &self.points, &config.matching) else { return false };
+        if a.inliers() < config.fixed_min_inliers.max(4) {
+            return false;
+        }
+        // A mixed fit gets noisy before the groups separate. Keep its baseline
+        // while correspondences exist, but never count that fit as evidence.
+        self.aligned = frame;
+        if a.rms_mm > config.fixed_max_rms_mm {
+            return false;
+        }
+        let Some(b) = second_set(points, &self.points, &a, config, TwoSetLimits::TURNTABLE) else { return false };
+        // Require motion at the stickers themselves. Rotation noise about a distant
+        // origin can give a large translation even in a completely rigid scene.
+        let angle = rotation_delta(&a.transform, &b.transform).to_degrees();
+        if !(1.0..=120.0).contains(&angle) {
+            return false;
+        }
+        let ids = |fit: &RigidMatch| fit.pairs.iter().filter_map(|&(s, t)| {
+            let p = points[s];
+            (a.transform.transform_point3(p).distance(b.transform.transform_point3(p)) >= crate::split::DECIDE_BASELINE_MM).then_some(t)
+        }).collect::<Vec<_>>();
+        let groups = [ids(&a), ids(&b)];
+        if groups.iter().any(|g| g.len() < 3) {
+            return false;
+        }
+        // Either group can win the larger fit as the scanner moves.
+        let same = (0..2).any(|swap| (0..2).all(|i| groups[i].iter().filter(|id| self.groups[i ^ swap].contains(id)).count() >= 3));
+        self.votes = if same && frame - self.last <= 24 { self.votes.saturating_add(1) } else { 1 };
+        self.groups = groups;
+        self.last = frame;
+        self.votes >= 3
+    }
 }
 
 #[cfg(test)]
@@ -2416,16 +2516,37 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn auto_detects_a_late_slow_turn_without_a_rate_threshold() {
+        let moving = ring(11, 5, 300.0, 35.0, 85.0, &[]);
+        let fixed = ring(12, 8, 300.0, 100.0, 130.0, &moving);
+        let mut tracker = MarkerTracker::new(MarkerTrackerConfig { right_cx_offset: Some(OFFSET), ..Default::default() });
+        let mut probe = MotionProbe::default();
+        for k in 0..800u64 {
+            let turn = turned(k.saturating_sub(180) as f32 * 0.01);
+            let world: Vec<_> = moving.iter().map(|p| turn.transform_point3(*p)).chain(fixed.iter().copied()).collect();
+            let frame = render(&world, &turned(k as f32 * 0.018), k);
+            tracker.estimate(&frame, &Transform::default());
+            if probe.observe(&tracker) {
+                assert!(k > 180);
+                return;
+            }
+        }
+        panic!("no switch after six degrees");
+    }
+
+    #[test]
     fn a_handheld_orbit_of_static_stickers_never_suggests_a_turntable() {
         let scene = ring(12, 16, 300.0, 35.0, 125.0, &[]);
         let mut tracker = MarkerTracker::new(MarkerTrackerConfig { right_cx_offset: Some(OFFSET), ..Default::default() });
         let mut last = Transform::default();
+        let mut probe = MotionProbe::default();
         for k in 0..180 {
             let frame = render(&scene, &turned(k as f32 * 0.2), k);
             if let Some(h) = tracker.estimate(&frame, &last) {
                 last = h.pose;
             }
             assert!(!tracker.report().two_sets, "false motion at {k}");
+            assert!(!probe.observe(&tracker), "false Auto switch at {k}");
         }
     }
 

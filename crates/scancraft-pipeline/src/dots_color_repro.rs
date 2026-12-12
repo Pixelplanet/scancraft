@@ -407,7 +407,7 @@ fn run_instrumented(scene: &Scene, v: &Variant, verbose: bool) -> Counts {
         depth: Box::new(LinePoints::new(v.line_spacing_px)),
         pose: Some(Box::new(DotsTap { dots, row, rows: rows.clone() })),
         color: Some(scancraft_color::ColorRecorder::default()),
-        exported_rgb_keyframes: 0,
+        auto: None, exported_rgb_keyframes: 0,
         withhold_pose: false,
         pose_leads: false,
         timing: None, dense_marker: None, pending: Vec::new(), last_fixed: None, previous_fixed: None, deferred_keyframes: Vec::new(),

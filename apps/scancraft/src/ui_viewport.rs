@@ -1699,6 +1699,9 @@ pub(crate) fn marker_groups_pill(
         }
         return (no_pose && sets.turntable < 4 && sets.table >= 3).then_some(ONLY_TABLE_MARKERS);
     }
+    if config.turntable_mode == TurntableMode::Auto && !sets.scanner_moved {
+        return Some("Auto · Turntable detected");
+    }
     sets.scanner_moved.then_some(SCANNER_MOVED)
 }
 
