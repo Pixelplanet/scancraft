@@ -68,7 +68,7 @@ pub fn central(app: &mut ScanCraftApp, root: &mut egui::Ui) {
         // The 3D scene.
         let mut frame = SceneFrame::new(&app.camera, [view.width() * ppp, view.height() * ppp]);
         frame.point_size_px = app.point_size * ppp;
-        frame.point_shading = app.point_shading;
+        frame.point_shading = app.display_shading();
         // Align stage: each pass in its colour (light baked in, so drawn in colour mode).
         let colour_passes = app.stage == crate::model::Stage::Align && app.colour_passes;
         if colour_passes {
@@ -1152,10 +1152,11 @@ fn display_menu(app: &mut ScanCraftApp, ctx: &egui::Context, bar: Rect) {
             kit::scope(ui, |ui| {
                 kit::section_heading(ui, "Points");
                 let shadings = [PointShading::Lit, PointShading::Height, PointShading::Normals, PointShading::Vertex];
-                let mut i = shadings.iter().position(|s| *s == app.point_shading).unwrap_or(0);
+                let mut i = shadings.iter().position(|s| *s == app.display_shading()).unwrap_or(0);
                 kit::row(ui, "Colour", |ui| {
                     if kit::dropdown(ui, "point_shading", &mut i, &["Shaded", "Height", "Normals", "Scanner colour"], &[]) {
                         app.point_shading = shadings[i];
+                        app.manual_point_shading = true;
                     }
                 });
                 kit::slider_row(ui, "Size", &mut app.point_size, 1.0..=6.0, 1, "px");

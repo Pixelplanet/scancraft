@@ -881,6 +881,7 @@ pub struct ScanCraftApp {
     pub camera: Camera,
     pub nav_tool: NavTool,
     pub point_shading: PointShading,
+    pub manual_point_shading: bool,
     pub mesh_shading: MeshShading,
     pub show_grid: bool,
     pub show_edges: bool,
@@ -1218,6 +1219,7 @@ impl ScanCraftApp {
             camera: Camera::default(),
             nav_tool: NavTool::Orbit,
             point_shading: PointShading::Lit,
+            manual_point_shading: false,
             mesh_shading: MeshShading::Lit,
             show_grid: true,
             show_edges: false,
@@ -1499,6 +1501,16 @@ impl ScanCraftApp {
     }
 
     // ------------------------------------------------------------------ device
+
+    pub fn display_shading(&self) -> PointShading {
+        if !self.manual_point_shading && self.point_shading == PointShading::Lit {
+            let mut shown = self.passes.iter().filter(|p| p.layer.visible && p.layer.len() > 0);
+            if shown.next().is_some_and(|p| !p.rgb_keyframes.is_empty()) && shown.next().is_none() {
+                return PointShading::Vertex;
+            }
+        }
+        self.point_shading
+    }
 
     pub fn discover(&mut self) {
         if self.discovering {
@@ -3907,7 +3919,7 @@ impl ScanCraftApp {
             let g = self.generation();
             let Some(p) = self.passes.iter_mut().find(|p| p.id == id) else { continue };
             let visible = p.layer.visible;
-            p.layer = CloudLayer::new(PointCloud::from_points(project::place(own.points.clone(), &p.meta.transform)), g);
+            p.layer = CloudLayer::new(PointCloud::from_points(project::display_points(own.points.clone(), &p.rgb_keyframes, &p.meta.transform)), g);
             p.layer.visible = visible;
             p.edit = Some(Arc::new(own));
             // Object isolation and the tinted copy were made from the old surface; a Plane Cut
@@ -4058,7 +4070,7 @@ impl ScanCraftApp {
             let g = self.generation();
             let p = &mut self.passes[i];
             let visible = p.layer.visible;
-            p.layer = CloudLayer::new(PointCloud::from_points(project::place(own, &p.meta.transform)), g);
+            p.layer = CloudLayer::new(PointCloud::from_points(project::display_points(own, &p.rgb_keyframes, &p.meta.transform)), g);
             p.layer.visible = visible;
             p.mask = isolation::new_cache();
             p.tinted = None;
@@ -5262,7 +5274,7 @@ impl ScanCraftApp {
                         // Object isolation and the tinted copy were made from the old surface; a Plane Cut
                         // still holds (what it removed stays removed), and so does an object the user set.
                         if p.edit.is_none() {
-                            let points = project::place(points, &p.meta.transform);
+                            let points = project::display_points(points, &p.rgb_keyframes, &p.meta.transform);
                             let visible = p.layer.visible;
                             p.layer = CloudLayer::new(PointCloud::from_points(points), g);
                             p.layer.visible = visible;
@@ -5638,7 +5650,7 @@ impl ScanCraftApp {
         let Some(pass) = self.passes.iter_mut().find(|p| p.id == id) else { return true };
         if let Ok(tracker) = pass.tracker.try_lock() {
             locked = true;
-            let points = project::place(tracker.fused_points(), &pass.meta.transform);
+            let points = tracker.fused_points();
             pass.keyframes = KeyframeInfo::list(&tracker);
             if !pass.is_fixed() && pass.edit.is_none() {
                 let pitch = pass.meta.scan_config.accuracy.point_pitch_mm();
@@ -5646,6 +5658,7 @@ impl ScanCraftApp {
                 isolation::set_pass_keys(&pass.mask, kf_key, None, pitch);
             }
             drop(tracker);
+            let points = project::display_points(points, &pass.rgb_keyframes, &pass.meta.transform);
             let visible = pass.layer.visible;
             pass.layer = CloudLayer::new(PointCloud::from_points(points), visible_gen);
             pass.layer.visible = visible;
@@ -14788,6 +14801,47 @@ mod tests {
         let paired_late = old_replay.rows.iter().zip(&live).filter(|(a, b)| b.color == ColorPairing::None && matches!(a.color, ColorPairing::Frame(_))).count();
         assert!(paired_late > 0, "the old pairing gives frames a colour frame they did not have live");
         assert_eq!(old_replay.comparison.unwrap().color_differs, 0, "an unlogged pairing is not compared");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "requires a local project with recorded RGB and a coloured subject"]
+    fn stored_colour_project_rebuilds_with_chromatic_points() {
+        let path = std::path::PathBuf::from(std::env::var("SCANCRAFT_COLOUR_PROJECT").unwrap());
+        let project = crate::project::load(&path).unwrap();
+        let pass = project.passes.into_iter().find(|p| !p.rgb_keyframes.is_empty()).unwrap();
+        let loaded = crate::project::rebuild(pass);
+        let chromatic = loaded.points.iter().filter(|p| p.color.r.abs_diff(p.color.b) > 40).count();
+        println!("{chromatic} of {} points with red-blue difference above 40", loaded.points.len());
+        assert!(chromatic > 0);
+    }
+
+    #[test]
+    fn scanner_colour_survives_stop_save_reopen_and_pass_selection() {
+        let dir = temp_dir("colour-reopen");
+        let mut live = app();
+        live.prefs.work_root = Some(dir.join("work"));
+        simulator(&mut live, scancraft_driver::mock::MockMotion { period_ms: 40, ..Default::default() });
+        let id = capture_pass(&mut live, ScanConfig { color_texture: true, ..Default::default() }, 12);
+        let check = |app: &ScanCraftApp| {
+            let layer = &app.passes.iter().find(|p| p.id == id).unwrap().layer;
+            assert!(layer.cloud.points.iter().any(|p| p.color.r.abs_diff(p.color.b) > 40));
+            assert_eq!(app.display_shading(), PointShading::Vertex);
+        };
+        check(&live);
+        let folder = dir.join("Colour");
+        live.save_project(folder.clone());
+        wait_for_jobs(&mut live, Duration::from_secs(60));
+        release(&mut live);
+        let mut opened = app();
+        opened.prefs.work_root = Some(dir.join("work"));
+        opened.open_project(folder);
+        wait_for_jobs(&mut opened, Duration::from_secs(60));
+        opened.selection = Some(Node::Pass(id));
+        check(&opened);
+        opened.manual_point_shading = true;
+        assert_eq!(opened.display_shading(), PointShading::Lit);
+        release(&mut opened);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

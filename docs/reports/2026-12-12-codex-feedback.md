@@ -74,3 +74,19 @@ double surfaces and unwanted rotating support on the same part at both speeds.
 
 Release suites passed for markers (69) and pipeline (28 unit, 17 integration),
 including handheld, stepped and stationary-table marker simulations.
+
+## 3. Colour after Stop and reopen
+
+Pass 2 has 90 saved calibrated views and the manifest references them. A grey
+surface.ply alongside this recording is unused. project::load only takes that
+file for an imported pass. The worker colours live increments, then Stop
+(take_tracker_state) and project::rebuild replace them with tracker geometry.
+The default Lit shader also replaces vertex RGB with the body colour.
+
+Reproject the saved views in pass coordinates before project placement, including
+rebuilds and clean/reset. One visible RGB pass defaults to Scanner colour. A
+manual shading choice and the Align comparison colours still take priority.
+Projection adds work when a layer is rebuilt. The simulator stop/save/reopen/
+selection test passes. The ignored stored_colour_project test on the copied
+project found 31,546 of 263,663 points with |red − blue| above 40. Check the
+single visible pass after reopening, then switch to Shaded and back.

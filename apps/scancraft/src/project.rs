@@ -456,6 +456,13 @@ fn is_identity(t: &Transform) -> bool {
     t.translation.length_squared() < 1e-12 && t.rotation.angle_between(Quat::IDENTITY) < 1e-7
 }
 
+/// Reconstruct display colours from the calibrated views before placement.
+pub fn display_points(mut points: Vec<Point3D>, rgb: &[scancraft_color::RgbKeyframe], t: &Transform) -> Vec<Point3D> {
+    // RGB camera poses are pass-local, even after the pass is aligned.
+    scancraft_color::colorize_points(&mut points, rgb, &Default::default());
+    place(points, t)
+}
+
 /// Points of a pass's own frame placed in the project frame.
 pub fn place(points: Vec<Point3D>, t: &Transform) -> Vec<Point3D> {
     if is_identity(t) {
@@ -1417,7 +1424,7 @@ pub fn rebuild(mut stored: StoredPass) -> LoadedPass {
         (None, Some(surface)) => surface.points.clone(),
         (None, None) => tracker.fused_points(),
     };
-    let points = place(own, &stored.meta.transform);
+    let points = display_points(own, &stored.rgb_keyframes, &stored.meta.transform);
     // The browser's frame list shows keyframes; a pose-led pass also stores every fused frame
     // (its points are needed for the rebuild) and those are not listed.
     let keyframes = KeyframeInfo::list(&tracker);
