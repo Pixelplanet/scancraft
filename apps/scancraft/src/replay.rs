@@ -205,6 +205,7 @@ pub struct PassReplay {
     pub color_by_rule: usize,
     /// Stored frames (`Tracker::keyframes`) the tracker held at the end of each session: the
     /// frames of session `n` are `session_frames[n - 1]..session_frames[n]`.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub session_frames: Vec<usize>,
 }
 

@@ -521,6 +521,7 @@ fn frame_pool(pipeline: &scancraft_pipeline::PassPipeline, ready: &Arc<tokio::sy
     Some(scancraft_pipeline::ParallelFrames::with_wakeup(preparer, workers, window, "scancraft-frame", Some(Arc::new(move || wake.notify_one()))))
 }
 
+#[cfg_attr(not(test), allow(dead_code))] // the app starts passes with scan_worker_in; tests and benches use this
 pub async fn scan_worker(
     frames: mpsc::Receiver<SensorFrame>,
     ui: mpsc::Sender<ScanUpdate>,

@@ -109,6 +109,7 @@ impl SceneDetector {
     }
 
     /// How many comparisons were made.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn comparisons(&self) -> u32 {
         self.compared
     }
