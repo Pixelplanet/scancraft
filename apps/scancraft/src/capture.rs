@@ -389,9 +389,12 @@ fn turntable_json(config: &ScanConfig, region: Option<scancraft_pipeline::Turnta
 }
 
 /// Writes a pass's capture files into the project folder `dir`.
+///
+/// Data files (`tracking.csv`, live masks, calibration) are written before `capture.json` so
+/// that `capture.json` (which carries `ended_utc`) acts as a commit marker: once a reader sees
+/// the updated `capture.json`, the matching `tracking.csv` is already on disk.
 pub fn write(dir: &Path, id: u32, log: &mut CaptureLog) -> Result<(), String> {
     log.refresh();
-    files::write_capture(&dir.join(files::capture_path(id)), &log.record).map_err(|e| e.to_string())?;
     files::write_tracking_log(&dir.join(files::tracking_log_path(id)), &log.rows).map_err(|e| e.to_string())?;
     if !log.live_masks.is_empty() {
         scancraft_io::live_mask::write_live_masks(&dir.join(scancraft_io::project::live_mask_path(id)), &log.live_masks)
@@ -400,6 +403,7 @@ pub fn write(dir: &Path, id: u32, log: &mut CaptureLog) -> Result<(), String> {
     if !log.calibration.is_empty() {
         files::write_calibration(&dir.join(files::calibration_dir(id)), &log.calibration).map_err(|e| e.to_string())?;
     }
+    files::write_capture(&dir.join(files::capture_path(id)), &log.record).map_err(|e| e.to_string())?;
     Ok(())
 }
 

@@ -43,7 +43,7 @@ pub struct MarkerMaps {
     /// The name the next captured or imported map gets (empty: "Marker map <n>").
     pub next_name: String,
     /// A running marker map capture: where its worker leaves the tracker's map.
-    capture: Option<MarkerSlot>,
+    pub(super) capture: Option<MarkerSlot>,
     /// Delete Marker Map asks first: the map in question.
     pub confirm_delete: Option<String>,
 }

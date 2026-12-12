@@ -94,6 +94,9 @@ pub struct MockDevice {
     info: DeviceInfo,
     capabilities: ScannerCapabilities,
     streaming: Arc<AtomicBool>,
+    /// Signals the active preview or scan frame loop to exit immediately (even while blocked on
+    /// `tx.send(...).await` or `ticker.tick().await`) so recorders flush without deadlocking.
+    stop_tx: Option<tokio::sync::watch::Sender<bool>>,
     paused: Arc<AtomicBool>,
     imu_tx: broadcast::Sender<ImuSample>,
     /// Where the next scan is recorded (`set_recording`), and what the running one records to.
@@ -874,6 +877,7 @@ impl MockDevice {
                 },
             },
             streaming: Arc::new(AtomicBool::new(false)),
+            stop_tx: None,
             paused: Arc::new(AtomicBool::new(false)),
             imu_tx,
             recording: None,
@@ -1352,15 +1356,23 @@ impl ScannerDevice for MockDevice {
         self.progress.report(crate::events::StartStage::WaitingForFirstFrame);
         self.progress.report(crate::events::StartStage::Ready);
         let (tx, rx) = mpsc::channel(16);
-        let streaming = self.streaming.clone();
-        streaming.store(true, Ordering::SeqCst);
+        let streaming = Arc::new(AtomicBool::new(true));
+        std::mem::replace(&mut self.streaming, streaming.clone()).store(false, Ordering::SeqCst);
+        let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+        if let Some(prev) = self.stop_tx.replace(stop_tx) {
+            let _ = prev.send(true);
+        }
 
         tokio::spawn(async move {
             let mut ticker = interval(Duration::from_millis(66)); // ~15 FPS
             let mut frame_idx = 0u64;
 
             while streaming.load(Ordering::Relaxed) {
-                ticker.tick().await;
+                tokio::select! {
+                    biased;
+                    _ = stop_rx.wait_for(|&stopped| stopped) => break,
+                    _ = ticker.tick() => {}
+                }
                 frame_idx += 1;
                 let yaw = (frame_idx.saturating_sub(1) as f32) * ORBIT_STEP_RAD;
                 let ts = frame_idx * 66;
@@ -1379,8 +1391,14 @@ impl ScannerDevice for MockDevice {
                     }),
                 };
 
-                if tx.send(preview).await.is_err() {
-                    break;
+                tokio::select! {
+                    biased;
+                    _ = stop_rx.wait_for(|&stopped| stopped) => break,
+                    res = tx.send(preview) => {
+                        if res.is_err() {
+                            break;
+                        }
+                    }
                 }
             }
         });
@@ -1390,6 +1408,9 @@ impl ScannerDevice for MockDevice {
 
     async fn stop_preview(&mut self) -> Result<(), DriverError> {
         self.streaming.store(false, Ordering::SeqCst);
+        if let Some(tx) = self.stop_tx.take() {
+            let _ = tx.send(true);
+        }
         Ok(())
     }
 
@@ -1417,6 +1438,10 @@ impl ScannerDevice for MockDevice {
         let streaming = Arc::new(AtomicBool::new(true));
         // A new scan ends the previous one's frame loop.
         std::mem::replace(&mut self.streaming, streaming.clone()).store(false, Ordering::SeqCst);
+        let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+        if let Some(prev) = self.stop_tx.replace(stop_tx) {
+            let _ = prev.send(true);
+        }
         if let Some(probe) = &self.stream_probe {
             probe.store(true, Ordering::SeqCst);
         }
@@ -1443,7 +1468,11 @@ impl ScannerDevice for MockDevice {
             let first = orbit.as_ref().map_or(0, |o| o.load(Ordering::SeqCst));
             let mut frame_idx = first;
             while streaming.load(Ordering::Relaxed) {
-                ticker.tick().await;
+                tokio::select! {
+                    biased;
+                    _ = stop_rx.wait_for(|&stopped| stopped) => break,
+                    _ = ticker.tick() => {}
+                }
                 frame_idx += 1;
                 if let Some(o) = &orbit {
                     o.store(frame_idx, Ordering::SeqCst);
@@ -1458,6 +1487,9 @@ impl ScannerDevice for MockDevice {
                 }
                 let cfg = config.clone();
                 let Ok(raw_frame) = tokio::task::spawn_blocking(move || Self::scan_frame(&cfg, &motion, frame_idx)).await else { break };
+                if !streaming.load(Ordering::Relaxed) || *stop_rx.borrow() {
+                    break;
+                }
                 if let Some(rec) = &main {
                     rec.push(encode_main_record(&raw_frame));
                 }
@@ -1468,8 +1500,14 @@ impl ScannerDevice for MockDevice {
                 if motion.late_color_every.is_some_and(|n| n > 0 && frame_idx % n == 0) {
                     raw_frame.color = None;
                 }
-                if tx.send(raw_frame).await.is_err() {
-                    break;
+                tokio::select! {
+                    biased;
+                    _ = stop_rx.wait_for(|&stopped| stopped) => break,
+                    res = tx.send(raw_frame) => {
+                        if res.is_err() {
+                            break;
+                        }
+                    }
                 }
             }
             // The recorders close here: the writer threads flush in the background.
@@ -1492,6 +1530,9 @@ impl ScannerDevice for MockDevice {
     async fn stop_scan(&mut self) -> Result<(), DriverError> {
         self.progress.report(crate::events::StartStage::Stopping);
         self.streaming.store(false, Ordering::SeqCst);
+        if let Some(tx) = self.stop_tx.take() {
+            let _ = tx.send(true);
+        }
         if let Some(probe) = &self.stream_probe {
             probe.store(false, Ordering::SeqCst);
         }
@@ -1547,6 +1588,9 @@ impl ScannerDevice for MockDevice {
 
     async fn disconnect(&mut self) -> Result<(), DriverError> {
         self.streaming.store(false, Ordering::SeqCst);
+        if let Some(tx) = self.stop_tx.take() {
+            let _ = tx.send(true);
+        }
         if let Some(probe) = &self.stream_probe {
             probe.store(false, Ordering::SeqCst);
         }

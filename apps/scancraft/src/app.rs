@@ -680,6 +680,13 @@ pub struct ScanCraftApp {
     /// The start requests so far: an early-stopped start does not stop the stream of a capture
     /// that was started after it (a newer request has the device).
     scan_serial: Arc<std::sync::atomic::AtomicU64>,
+    /// Preview start / stop requests so far: a superseded preview task returns once it gets the
+    /// device lock instead of racing a newer preview or capture start.
+    preview_serial: Arc<std::sync::atomic::AtomicU64>,
+    /// A preview was running or starting and still needs `dev.stop_preview()` on the scanner.
+    /// Cleared by whichever task runs `stop_preview()` first (standalone `stop_preview`, or
+    /// `start_scan` right before `dev.start_scan()`).
+    preview_stop_pending: Arc<std::sync::atomic::AtomicBool>,
     /// Tests: delays the start task before it takes the device lock, so a test can press Stop
     /// while the start is still waiting (the stop reaches the scanner first).
     #[cfg(test)]
@@ -1094,6 +1101,8 @@ impl ScanCraftApp {
             pending_final: Default::default(),
             scan_stop_early: None,
             scan_serial: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            preview_serial: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            preview_stop_pending: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(test)]
             start_delay: None,
             discovered: Vec::new(),
@@ -1704,9 +1713,17 @@ impl ScanCraftApp {
         }
         let device = conn.device.clone();
         let tx = self.dev_tx.clone();
+        let serial = self.preview_serial.fetch_add(1, Ordering::SeqCst) + 1;
+        let preview_serials = Arc::clone(&self.preview_serial);
+        let scan_gen = self.scan_serial.load(Ordering::SeqCst);
+        let scan_serials = Arc::clone(&self.scan_serial);
+        self.preview_stop_pending.store(false, Ordering::SeqCst);
         self.rt.spawn(async move {
             let asked = std::time::Instant::now();
             let mut dev = device.lock().await;
+            if preview_serials.load(Ordering::SeqCst) != serial || scan_serials.load(Ordering::SeqCst) != scan_gen {
+                return;
+            }
             let _ = notes.send(StreamNote::Locked { token, waited: asked.elapsed() });
             match dev.start_preview().await {
                 Ok(rx) => {
@@ -1752,9 +1769,11 @@ impl ScanCraftApp {
         }
     }
 
-    pub fn stop_preview(&mut self) {
+    /// Clears the UI preview state, cancels any queued preview start, and marks the scanner as
+    /// needing `dev.stop_preview()`. Returns the new `preview_serial` when a preview was active.
+    fn clear_preview_state(&mut self) -> Option<u64> {
         if !self.previewing && !self.preview_starting {
-            return;
+            return None;
         }
         log::info!("live preview: stop asked (it was {})", if self.previewing { "running" } else { "starting" });
         self.end_stream(|op| *op == StreamOp::Preview, "live preview start given up");
@@ -1763,13 +1782,30 @@ impl ScanCraftApp {
         self.updates = None;
         self.live_color_frame_index = None;
         self.fps.clear();
+        self.preview_stop_pending.store(true, Ordering::SeqCst);
+        Some(self.preview_serial.fetch_add(1, Ordering::SeqCst) + 1)
+    }
+
+    pub fn stop_preview(&mut self) {
+        let Some(serial) = self.clear_preview_state() else {
+            return;
+        };
         if let Some(conn) = &self.connection {
             let device = conn.device.clone();
+            let preview_serials = Arc::clone(&self.preview_serial);
+            let scan_gen = self.scan_serial.load(Ordering::SeqCst);
+            let scan_serials = Arc::clone(&self.scan_serial);
+            let stop_pending = Arc::clone(&self.preview_stop_pending);
             self.rt.spawn(async move {
                 let asked = std::time::Instant::now();
                 let mut dev = device.lock().await;
+                if preview_serials.load(Ordering::SeqCst) != serial || scan_serials.load(Ordering::SeqCst) != scan_gen {
+                    return;
+                }
                 let locked = asked.elapsed();
-                let _ = dev.stop_preview().await;
+                if stop_pending.swap(false, Ordering::SeqCst) {
+                    let _ = dev.stop_preview().await;
+                }
                 log::info!("live preview: stopped {} ms after the stop was asked (waited {} ms for the scanner)", asked.elapsed().as_millis(), locked.as_millis());
             });
         }
@@ -2191,7 +2227,9 @@ impl ScanCraftApp {
             None => StreamOp::Capture,
         };
         log::info!("click: {} ({} · {} tracking · {}; live preview {})", op.heading(), config.light.label(), config.tracking.label(), config.object.label(), if preview_was_on { "on" } else { "off" });
-        self.stop_preview();
+        // Clear preview state without spawning a separate stop task: stopping the preview inside
+        // the capture start task below guarantees `stop_preview` runs strictly before `start_scan`.
+        self.clear_preview_state();
         self.capture = Capture::Starting;
         self.capture_mode = Some((config.light, config.tracking));
         self.last_capture = None;
@@ -2234,6 +2272,7 @@ impl ScanCraftApp {
         // the start task's "no newer start since" test is `load() == serial`).
         let serial = self.scan_serial.fetch_add(1, Ordering::SeqCst) + 1;
         let serials = Arc::clone(&self.scan_serial);
+        let stop_pending = Arc::clone(&self.preview_stop_pending);
         #[cfg(test)]
         let start_delay = self.start_delay;
         self.rt.spawn(async move {
@@ -2243,6 +2282,9 @@ impl ScanCraftApp {
             }
             let asked = std::time::Instant::now();
             let mut dev = device.lock().await;
+            if stop_pending.swap(false, Ordering::SeqCst) {
+                let _ = dev.stop_preview().await;
+            }
             let locked_at = std::time::Instant::now();
             let _ = notes.send(StreamNote::Locked { token, waited: asked.elapsed() });
             let mut target = target;
@@ -2586,6 +2628,9 @@ impl ScanCraftApp {
             self.refresh_pending_final(None);
         }
         while let Ok(event) = self.dev_rx.try_recv() {
+            // Drain notes sent before this event (e.g. Locked / Stage before PreviewStarted or
+            // ScanStarted) so end_stream never closes a StreamStart before its steps are recorded.
+            self.poll_stream_notes();
             match event {
                 DeviceEvent::DiscoveryFinished(devices) => {
                     self.discovering = false;
@@ -2630,9 +2675,9 @@ impl ScanCraftApp {
                 }
                 DeviceEvent::PreviewStarted(rx) => {
                     self.end_stream(|op| *op == StreamOp::Preview, "live preview running");
-                    self.preview_starting = false;
+                    let was_starting = std::mem::take(&mut self.preview_starting);
                     let auto = std::mem::take(&mut self.preview_auto);
-                    if self.connection.is_none() || self.capture != Capture::Idle {
+                    if !was_starting || self.connection.is_none() || self.capture != Capture::Idle {
                         continue;
                     }
                     self.previewing = true;
@@ -2845,11 +2890,11 @@ impl ScanCraftApp {
                     // The capture's own light source (a continued pass runs on its own), read
                     // before `finish_capture` forgets it.
                     let stopped_light = self.settings_light();
-                    let map_capture = self.marker_maps.end_capture();
                     let stopped = self.active_pass;
                     // Still looking for its place: nothing of this capture was fused.
                     let unlocated = self.locating_since.take().is_some();
                     let (points, kept_empty) = self.finish_capture();
+                    let map_capture = self.marker_maps.end_capture();
                     if map_capture.is_none() {
                         self.last_capture = stopped.filter(|id| self.passes.iter().any(|p| p.id == *id)).map(|id| LastCapture { pass: Some(id), map: None });
                     }
@@ -2875,9 +2920,9 @@ impl ScanCraftApp {
                     // event still in the queue) is not the running one.
                     self.refresh_pending_final(Some(pass));
                     if self.active_pass == Some(pass) && self.active_segment == Some(segment) && matches!(self.capture, Capture::Running | Capture::Paused) {
-                        let map_capture = self.marker_maps.end_capture();
                         let stopped = self.active_pass;
                         let (points, kept_empty) = self.finish_capture();
+                        let map_capture = self.marker_maps.end_capture();
                         if map_capture.is_none() {
                             self.last_capture = stopped.filter(|id| self.passes.iter().any(|p| p.id == *id)).map(|id| LastCapture { pass: Some(id), map: None });
                         }
@@ -5706,23 +5751,26 @@ impl ScanCraftApp {
         // Updates still in flight were dropped with the channel: take the pass's model and frame
         // list from its tracker so the two agree. A worker that still runs logs one more frame
         // (the one it had queued): the pass is refreshed again when it ends.
-        if let Some(id) = finished {
-            self.take_tracker_state(id);
-        }
+        let tracker_taken = finished.map_or(true, |id| self.take_tracker_state(id));
+        let tracker_busy = !tracker_taken && !self.marker_maps.capturing();
         let points = finished.and_then(|id| self.passes.iter().find(|p| p.id == id)).map(|p| p.layer.len()).unwrap_or(0);
         // A pass that caught nothing is not kept, unless it recorded its raw streams: that
         // recording is what re-running the tracking offline needs. It stays as an unplaced pass,
         // out of the merge, so the next pass can be the reference.
+        // If `take_tracker_state` could not lock the tracker yet (the scan worker is still holding
+        // it), do not drop the pass as empty before `refresh_finished_pass` reads its points.
         let recorded = |p: &ScanPass| p.meta.capture.as_ref().and_then(|c| c.lock().ok().map(|l| l.has_raw() && (l.raw_bytes() > 0 || l.recording_stats().iter().any(|s| s.max_queued_bytes.load(Ordering::Relaxed) > 0)))).unwrap_or(false);
         let mut kept_empty = false;
-        if let Some(pass) = finished.and_then(|id| self.passes.iter_mut().find(|p| p.id == id)).filter(|p| p.layer.len() == 0) {
-            if recorded(pass) {
-                kept_empty = true;
-                pass.meta.alignment = AlignState::Unaligned;
-                pass.meta.included = false;
+        if !tracker_busy {
+            if let Some(pass) = finished.and_then(|id| self.passes.iter_mut().find(|p| p.id == id)).filter(|p| p.layer.len() == 0) {
+                if recorded(pass) {
+                    kept_empty = true;
+                    pass.meta.alignment = AlignState::Unaligned;
+                    pass.meta.included = false;
+                }
             }
         }
-        self.passes.retain(|p| p.layer.len() > 0 || Some(p.id) != finished || kept_empty);
+        self.passes.retain(|p| p.layer.len() > 0 || Some(p.id) != finished || kept_empty || tracker_busy);
         // What the start hid for the new pass stays hidden (the user shows it again when wanted),
         // unless the pass is gone or kept without points for its raw recording: then the view is
         // as it was before the capture (an empty pass alone would leave the view empty).
@@ -5746,7 +5794,7 @@ impl ScanCraftApp {
         self.reveal_something(false);
         // A pass set aside as empty (or dropped) takes no late frame: it would be a pass with
         // points that the merge ignores and nothing placed.
-        if let Some(id) = finished.filter(|id| !kept_empty && self.scan_workers.running(*id) > 0 && self.passes.iter().any(|p| p.id == *id)) {
+        if let Some(id) = finished.filter(|id| !kept_empty && (tracker_busy || self.scan_workers.running(*id) > 0) && self.passes.iter().any(|p| p.id == *id)) {
             self.pending_final.insert(id);
         }
         // A capture changes the project (also one that caught no point).
@@ -16104,6 +16152,7 @@ mod tests {
         while !ended(&record) && t0.elapsed() < Duration::from_secs(30) {
             std::thread::sleep(Duration::from_millis(10));
         }
+        assert!(ended(&record), "capture.json was not written with ended_utc within 30 s");
         let at_stop = capture_csv_rows(&app, id);
         assert_eq!(at_stop, logged(&app, id), "the stop wrote the row early");
         drop(held);
@@ -17412,6 +17461,7 @@ mod tests {
     fn the_live_ai_mask_card_is_open_with_the_models_installed_and_offers_reset_and_the_gestures() {
         let mut app = app();
         simulator(&mut app, scancraft_driver::mock::MockMotion::default());
+        app.stop_preview();
         app.stage = Stage::Scan;
         app.ai_status = ai_ready();
         let ctx = egui::Context::default();
@@ -17942,7 +17992,7 @@ mod tests {
         let passes = app.passes.len();
         app.capture_marker_map();
         pump(&mut app, Duration::from_secs(60), "the map capture to start", &|a| a.capture == Capture::Running);
-        std::thread::sleep(Duration::from_millis(600));
+        pump(&mut app, Duration::from_secs(60), "a marker map frame", &|a| a.marker_maps.capture.as_ref().is_some_and(|s| s.lock().unwrap().is_some()));
         app.stop_scan();
         pump(&mut app, Duration::from_secs(60), "the map capture to stop", &|a| a.capture == Capture::Idle);
         assert_eq!(app.passes.len(), passes, "a map capture adds no pass");

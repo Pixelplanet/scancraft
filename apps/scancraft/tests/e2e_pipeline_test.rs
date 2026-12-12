@@ -152,7 +152,8 @@ fn test_end_to_end_pipeline() {
     assert!(decimated_analysis.triangle_count <= initial_analysis.triangle_count);
 
     // 6. Multi-Format I/O Export & Round-Trip Validation
-    let temp_dir = std::env::temp_dir();
+    let temp_dir = std::env::temp_dir().join(format!("scancraft-e2e-{}", std::process::id()));
+    std::fs::create_dir_all(&temp_dir).expect("Failed to create temp dir");
     let ply_path = temp_dir.join("scancraft_test.ply");
     let obj_path = temp_dir.join("scancraft_test.obj");
     let stl_path = temp_dir.join("scancraft_test.stl");
@@ -187,7 +188,5 @@ fn test_end_to_end_pipeline() {
     );
 
     // Clean up temporary files
-    let _ = std::fs::remove_file(ply_path);
-    let _ = std::fs::remove_file(obj_path);
-    let _ = std::fs::remove_file(stl_path);
+    let _ = std::fs::remove_dir_all(&temp_dir);
 }
