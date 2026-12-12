@@ -400,11 +400,13 @@ pub fn central(app: &mut ScanCraftApp, root: &mut egui::Ui) {
         // the list never follows a stale camera, and the camera never follows the list.
         let camera_rect = if inset_shown { Some(camera_inset(app, ctx, pos2(view.left() + kit::SHELL_GAP, content_bottom), max_w, inset_side_by_side(view.width())).card) } else { None };
         app.inset_rect = camera_rect;
-        let column_w = camera_rect.map_or(ui_panels::BROWSER_WIDTH, |r| r.width().max(ui_panels::BROWSER_WIDTH));
+        let column_w = ui_panels::BROWSER_WIDTH;
         let browser_bottom = camera_rect.map_or(content_bottom, |r| r.top() - kit::SHELL_GAP).max(content_top + 120.0);
         let browser_bounds = Rect::from_min_max(pos2(view.left() + kit::SHELL_GAP, content_top), pos2(view.left() + kit::SHELL_GAP + column_w, browser_bottom));
         ui_panels::browser(app, ctx, browser_bounds);
-        let inspector_bounds = Rect::from_min_max(pos2(view.left() + 2.0 * kit::SHELL_GAP + column_w, content_top), pos2(view.left() + 2.0 * kit::SHELL_GAP + column_w + ui_panels::INSPECTOR_WIDTH, bar.top() - kit::SHELL_GAP - 30.0));
+        // Only the inspector can extend over a wide preview.
+        let inspector_bottom = if camera_rect.is_some_and(|r| r.width() > column_w) { browser_bottom } else { bar.top() - kit::SHELL_GAP - 30.0 };
+        let inspector_bounds = Rect::from_min_max(pos2(view.left() + 2.0 * kit::SHELL_GAP + column_w, content_top), pos2(view.left() + 2.0 * kit::SHELL_GAP + column_w + ui_panels::INSPECTOR_WIDTH, inspector_bottom));
         let inspector_rect = ui_panels::inspector(app, ctx, inspector_bounds);
         let props_top = triad_center.y + TRIAD_RADIUS + kit::SHELL_GAP + 4.0;
         let props_bounds = Rect::from_min_max(pos2(view.right() - kit::SHELL_GAP - ui_panels::PROPERTIES_WIDTH, props_top), pos2(view.right() - kit::SHELL_GAP, bar.top() - kit::SHELL_GAP - 30.0));

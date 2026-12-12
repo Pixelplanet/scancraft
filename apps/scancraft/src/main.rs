@@ -402,7 +402,13 @@ impl ScanCraft {
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
         let app = &mut self.app;
-        if ctx.egui_wants_keyboard_input() {
+        if app.pass_rename.is_some() || ctx.egui_wants_keyboard_input() {
+            return;
+        }
+        if !app.setup_open && ctx.input(|i| i.key_pressed(egui::Key::F2)) {
+            if let Some(crate::model::Node::Pass(id)) = app.selection {
+                app.begin_pass_rename(id);
+            }
             return;
         }
         let (undo, redo, space, fit, esc) = ctx.input(|i| {
@@ -543,6 +549,7 @@ impl eframe::App for ScanCraft {
         ui_marker_maps::delete_prompt(&mut self.app, &ctx);
         ui_shell::close_prompt(&mut self.app, &ctx);
         ui_panels::save_project_modal(&mut self.app, &ctx);
+        ui_panels::rename_pass_modal(&mut self.app, &ctx);
         ui_setup::scan_setup_modal(&mut self.app, &ctx);
         // Save All on quit has saved everything: close, once a capture (if any) has ended through
         // its normal stop.

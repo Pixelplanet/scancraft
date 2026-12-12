@@ -111,6 +111,7 @@ pub struct TabLabel {
 impl ScanCraftApp {
     /// Swaps the active project's state with `tab`'s.
     pub(crate) fn swap_project(&mut self, tab: &mut ProjectTab) {
+        self.pass_rename = None;
         use std::mem::swap;
         swap(&mut self.passes, &mut tab.passes);
         swap(&mut self.next_pass_id, &mut tab.next_pass_id);

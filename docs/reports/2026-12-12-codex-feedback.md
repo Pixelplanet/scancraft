@@ -90,3 +90,17 @@ Projection adds work when a layer is rebuilt. The simulator stop/save/reopen/
 selection test passes. The ignored stored_colour_project test on the copied
 project found 31,546 of 263,663 points with |red − blue| above 40. Check the
 single visible pass after reopening, then switch to Shaded and back.
+
+## 4. Browser and Rename Pass
+
+The viewport used max(camera width, 248) for the Browser and the free-view
+calculation. It now uses the Browser's 248 pt width and limits the inspector
+above a wider preview. The 1440 × 900 layout test checks the actual Browser
+rectangle, the wider preview and the free-view centre.
+
+The pass row previously folded on double-click. Use its arrow to fold. The row
+now opens Rename Pass on double-click, the context menu offers it, and F2 acts
+on a selected pass. Trim input and reject empty or case-insensitive duplicate
+names. New captures avoid exact name collisions. Use existing snapshot and
+project name fields. The validation/undo/redo/save regression passed. Check
+keyboard focus, Cancel, and long labels interactively.

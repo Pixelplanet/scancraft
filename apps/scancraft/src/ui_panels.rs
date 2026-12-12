@@ -280,11 +280,17 @@ fn tree(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
             if r.eye {
                 actions.push(BrowserAction::TogglePass(p.id));
             }
-            if r.fold || r.double {
+            if r.double {
+                actions.push(BrowserAction::Rename(p.id));
+            }
+            if r.fold {
                 actions.push(BrowserAction::Fold(pass_key.clone(), !pass_open));
             }
             if let Some(resp) = r.response {
                 resp.context_menu(|ui| {
+                    if kit::menu_item(ui, "Rename Pass", Button::Normal, app.can_edit(), app.edit_blocked().unwrap_or("")) {
+                        actions.push(BrowserAction::Rename(p.id));
+                    }
                     let refusal = app.continue_refusal(p.id);
                     if kit::menu_item(ui, "Continue Pass", Button::Normal, refusal.is_none(), refusal.as_deref().unwrap_or("")) {
                         actions.push(BrowserAction::Continue(p.id));
@@ -423,6 +429,7 @@ fn tree(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
         }
         for action in actions {
             match action {
+                BrowserAction::Rename(id) => app.begin_pass_rename(id),
                 BrowserAction::Select(node) => {
                     if matches!(node, Node::Frame(..)) {
                         app.inspector_open = true;
@@ -573,6 +580,7 @@ fn tree(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
 
 /// What a click in the browser asked for, applied after the rows are drawn.
 enum BrowserAction {
+    Rename(u32),
     Select(Node),
     TogglePass(u32),
     Fold(String, bool),
@@ -1207,6 +1215,38 @@ pub fn save_project_modal(app: &mut ScanCraftApp, ctx: &egui::Context) {
     match choice {
         Some(kit::Choice::Primary) => app.run_tool(Tool::SaveProject),
         Some(kit::Choice::Cancel) => app.close_tool(),
+        _ => {}
+    }
+}
+
+pub fn rename_pass_modal(app: &mut ScanCraftApp, ctx: &egui::Context) {
+    let Some((id, mut name, focus)) = app.pass_rename.take() else { return };
+    let t = Tokens::get();
+    let mut choice = None;
+    let modal = egui::Modal::new(egui::Id::new("rename_pass")).show(ctx, |ui| {
+        ui.set_width(320.0);
+        if kit::dialog_header(ui, "capture", "Rename Pass", true) {
+            choice = Some(kit::Choice::Cancel);
+        }
+        let field = ui.add(egui::TextEdit::singleline(&mut name).desired_width(f32::INFINITY));
+        if focus {
+            field.request_focus();
+        }
+        let blocked = app.rename_blocked(id, &name);
+        if let Some(reason) = blocked {
+            ui.colored_label(t.error, reason);
+        }
+        if blocked.is_none() && field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            choice = Some(kit::Choice::Primary);
+        }
+        let actions = kit::Actions { primary: Some(("Rename", blocked.is_none())), primary_tip: blocked, cancel: Some("Cancel"), ..Default::default() };
+        if let Some(c) = kit::dialog_footer(ui, &actions).choice {
+            choice = Some(c);
+        }
+    });
+    match choice {
+        Some(kit::Choice::Primary) => app.rename_pass(id, &name),
+        None if !modal.should_close() => app.pass_rename = Some((id, name, false)),
         _ => {}
     }
 }

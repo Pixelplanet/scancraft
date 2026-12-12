@@ -877,6 +877,7 @@ pub struct ScanCraftApp {
     pub stage: Stage,
     pub tool: Option<Tool>,
     pub selection: Option<Node>,
+    pub pass_rename: Option<(u32, String, bool)>,
     pub folds: HashMap<String, bool>,
     pub camera: Camera,
     pub nav_tool: NavTool,
@@ -1215,6 +1216,7 @@ impl ScanCraftApp {
             stage: Stage::Connect,
             tool: None,
             selection: None,
+            pass_rename: None,
             folds: HashMap::new(),
             camera: Camera::default(),
             nav_tool: NavTool::Orbit,
@@ -2783,7 +2785,9 @@ impl ScanCraftApp {
                             if !self.marker_maps.capturing() && self.hide_for_new_pass(lines_up) {
                                 hid_others = Some(if lines_up { UNPLACED_HIDDEN_WHILE_SCANNING } else { HIDDEN_WHILE_SCANNING });
                             }
-                            let name = if self.marker_maps.capturing() { "Marker map capture".to_string() } else { format!("Pass {id}") };
+                            let name = if self.marker_maps.capturing() { "Marker map capture".to_string() } else {
+                                crate::imports::unique_name(&format!("Pass {id}"), &self.passes.iter().map(|p| p.name.clone()).collect::<Vec<_>>())
+                            };
                             self.passes.push(ScanPass {
                                 id,
                                 name,
@@ -3611,6 +3615,33 @@ impl ScanCraftApp {
             if redone.len() == 1 { format!("Redid {}", redone[0]) } else { format!("Redid {} steps (up to {})", redone.len(), redone.last().copied().unwrap_or_default()) }
         };
         self.say(Tone::Normal, message);
+    }
+
+    pub fn begin_pass_rename(&mut self, id: u32) {
+        if self.can_edit() && self.passes.iter().any(|p| p.id == id) {
+            self.pass_rename = Some((id, self.pass_name(id), true));
+        }
+    }
+
+    pub fn rename_blocked(&self, id: u32, name: &str) -> Option<&'static str> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Some("Enter a pass name");
+        }
+        if self.passes.iter().any(|p| p.id != id && p.name.trim().to_lowercase() == name.to_lowercase()) {
+            return Some("Another pass already has this name");
+        }
+        self.edit_blocked()
+    }
+
+    pub fn rename_pass(&mut self, id: u32, name: &str) {
+        let name = name.trim();
+        if self.rename_blocked(id, name).is_some() {
+            return;
+        }
+        let Some(i) = self.passes.iter().position(|p| p.id == id && p.name != name) else { return };
+        self.record_step("Rename Pass");
+        self.passes[i].name = name.to_owned();
     }
 
     pub fn delete_pass(&mut self, id: u32) {
@@ -6828,7 +6859,10 @@ mod tests {
         for _ in 0..4 {
             central_frame(&mut app, &ctx, w, h);
         }
-        let column = app.inset_rect.expect("the Camera View is shown").right();
+        let browser = area_rect(&ctx, "browser_card").unwrap();
+        assert!((browser.width() - crate::ui_panels::BROWSER_WIDTH).abs() < 2.);
+        assert!(browser.width() < app.inset_rect.unwrap().width());
+        let column = browser.right();
         let free = app.free_view;
         assert!(free.centre.x > 0.15 && free.half.x < 0.85, "the left column leaves a narrower, off-centre part: {free:?}");
         assert!(app.camera.free.centre.x > 0.15, "the camera is drawn with it: {:?}", app.camera.free);
@@ -8058,6 +8092,29 @@ mod tests {
         app.tool = Some(Tool::IsolateObject);
         app.invalidate_derived("Pass 2 was aligned");
         assert!(app.object_picking.is_none() && app.tool.is_none(), "the tool worked on the old cloud");
+    }
+
+    #[test]
+    fn pass_rename_validates_and_round_trips_through_history_and_disk() {
+        let mut a = app();
+        add_pass(&mut a, 1, AlignState::Reference);
+        add_pass(&mut a, 2, AlignState::Unaligned);
+        a.rename_pass(2, " ");
+        a.rename_pass(2, " pass 1 ");
+        assert_eq!(a.passes[1].name, "Pass 2");
+        a.rename_pass(2, " Inside ");
+        assert_eq!(a.passes[1].name, "Inside");
+        a.undo();
+        assert_eq!(a.passes[1].name, "Pass 2");
+        a.redo();
+        assert_eq!(a.passes[1].name, "Inside");
+        let dir = temp_dir("rename-pass");
+        let folder = dir.join("Renamed");
+        a.save_project(folder.clone());
+        wait_for_jobs(&mut a, Duration::from_secs(60));
+        assert_eq!(scancraft_io::project::load_project(&folder).unwrap().0.passes[1].name, "Inside");
+        release(&mut a);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
