@@ -86,6 +86,9 @@ pub struct TurntableFilter {
     inner: Box<dyn DepthSource>,
     config: TurntableConfig,
     region: Option<TurntableRegion>,
+    // Keep the region used for marker classification stable when correcting the fusion crop.
+    defer_lines: bool,
+    line_region: Option<TurntableRegion>,
     pool: Vec<Vec3>,
     pooled_frames: usize,
     /// Held scanner: sensor_then <- sensor_now since the region was found
@@ -95,7 +98,11 @@ pub struct TurntableFilter {
 
 impl TurntableFilter {
     pub fn new(inner: Box<dyn DepthSource>, config: TurntableConfig) -> Self {
-        Self { inner, config, region: None, pool: Vec::new(), pooled_frames: 0, motion: None }
+        Self { inner, config, region: None, defer_lines: false, line_region: None, pool: Vec::new(), pooled_frames: 0, motion: None }
+    }
+
+    pub(crate) fn defer_lines(&mut self) {
+        self.defer_lines = true;
     }
 
     /// Uses a known capture volume instead of estimating one (e.g. adjusted by the user).
@@ -130,6 +137,18 @@ impl DepthSource for TurntableFilter {
 
     fn set_sensor_motion(&mut self, motion: Option<scancraft_core::Transform>) {
         self.motion = motion;
+    }
+
+    fn crop_lines(&mut self, cloud: &mut PointCloud, markers: &scancraft_markers::MarkerTracker, _pose: scancraft_core::Transform) {
+        if !self.defer_lines {
+            return;
+        }
+        let Some(initial) = self.region else { return };
+        if self.line_region.is_none() && self.motion.is_some() {
+            self.line_region = table_correction(initial, &markers.scene_markers(), &self.config);
+        }
+        let region = self.line_region.unwrap_or(initial);
+        *cloud = PointCloud::from_points(cloud.points.iter().copied().filter(|p| self.keeps(&region, Vec3::from(p.position))).collect());
     }
 
     fn turntable_region(&self) -> Option<TurntableRegion> {
@@ -217,6 +236,9 @@ impl DepthSource for TurntableFilter {
                     return None;
                 }
             }
+        }
+        if self.defer_lines {
+            return Some(geometry);
         }
         let region = self.region?;
         let mut cloud = PointCloud::new();
@@ -345,6 +367,35 @@ pub fn estimate_region(points: &[Vec3], config: &TurntableConfig) -> Option<Turn
     Some(TurntableRegion { normal, offset, center, radius_mm: radius, height_mm: height, plane_margin_mm: margin })
 }
 
+// Sparse laser stripes can fit a face of the part instead of the support. A consensus
+// of static table stickers gives a lower bound even when the platter itself is invisible.
+fn table_correction(mut r: TurntableRegion, scene: &[Vec3], cfg: &TurntableConfig) -> Option<TurntableRegion> {
+    if scene.len() < 4 {
+        return None;
+    }
+    let search = PlaneSearch {
+        iterations: 64,
+        inlier_mm: 1.0,
+        orientation: NormalOrientation::TowardsPoint(Vec3::ZERO),
+        ..Default::default()
+    };
+    let fit = ransac_plane(scene, None, &search)?;
+    if fit.inliers < 4 || fit.inliers * 3 < scene.len() * 2 {
+        return None;
+    }
+    let plane = refine_plane(scene, fit.plane, &[1.0])?;
+    if plane.normal.z < cfg.min_up || plane.normal.dot(r.normal) > 30f32.to_radians().cos() {
+        return None;
+    }
+    r.normal = plane.normal;
+    r.offset = -plane.d;
+    r.center -= r.normal * r.height_of(r.center);
+    // Extents measured relative to the rejected plane have no meaning in this frame.
+    r.radius_mm = cfg.radius_mm.unwrap_or(cfg.max_radius_mm);
+    r.height_mm = cfg.height_mm.unwrap_or(cfg.max_radius_mm);
+    Some(r)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -448,6 +499,21 @@ mod tests {
     }
 
     const STEP: f32 = 0.035; // 2 degrees per frame
+
+    #[test]
+    fn laser_face_cannot_cut_off_the_object_above_stationary_stickers() {
+        let face = TurntableRegion { normal: -Vec3::Y, offset: -200., center: Vec3::new(0., 200., 0.),
+            radius_mm: 59., height_mm: 29., plane_margin_mm: 3. };
+        let scene = [(-80., 180.), (70., 220.), (80., 350.), (-90., 320.)].map(|(x,y)| Vec3::new(x,y,-50.));
+        let part = Vec3::new(40., 290., 50.);
+        assert!(!face.contains(part));
+        let cfg = TurntableConfig::default();
+        assert!(table_correction(face, &scene[..3], &cfg).is_none());
+        let corrected = table_correction(face, &scene, &cfg).unwrap();
+        assert!(corrected.contains(part));
+        assert!(!corrected.contains(scene[0]));
+        assert!(table_correction(corrected, &scene, &cfg).is_none());
+    }
 
     #[test]
     fn region_keeps_only_the_object() {

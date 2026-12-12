@@ -117,6 +117,8 @@ pub trait DepthSource: Send {
     /// volume was found (sensor_then <- sensor_now, from the static table's markers), so the
     /// volume stays on the turntable. Ignored by other sources.
     fn set_sensor_motion(&mut self, _motion: Option<Transform>) {}
+    /// Marker-led laser passes wait for this frame's marker fit before cutting the lines.
+    fn crop_lines(&mut self, _cloud: &mut PointCloud, _markers: &scancraft_markers::MarkerTracker, _pose: Transform) {}
     /// Laser lines: where the planes came from and the planes the session started with (for
     /// the capture record; a replay needs them, see [`LaserPlanesChoice`]).
     fn laser_planes(&self) -> Option<(&scancraft_laser::PlanesOrigin, Option<&scancraft_laser::planes::LaserPlaneSet>)> {
@@ -836,7 +838,7 @@ impl PassPipeline {
             }
             return None;
         }
-        let geometry = match geometry {
+        let mut geometry = match geometry {
             Some(g) => g,
             // No points, but the estimator must still see the frame (`DepthSource::pose_led`).
             None if pose_led && self.pose.is_some() => FrameGeometry::default(),
@@ -852,6 +854,11 @@ impl PassPipeline {
         // A held scanner: the capture volume follows the table (for the next frame's depth).
         if let Some(p) = self.pose.as_ref() {
             self.depth.set_sensor_motion(p.scene_motion());
+            if pose_led && region.is_some() {
+                if let (Some(markers), Some(h)) = (p.marker_tracker(), hint.filter(|h| h.kind == HintKind::Fixed)) {
+                    self.depth.crop_lines(&mut geometry.cloud, markers, h.pose);
+                }
+            }
         }
         drop(_s);
         let _s = scancraft_core::prof::span("pl.observe_markers");
@@ -1192,7 +1199,11 @@ pub fn pipeline_with(config: &ScanConfig, min_mm: f32, max_mm: f32, options: &Pi
     let depth: Box<dyn DepthSource> = match config.turntable_mode {
         TurntableMode::HandheldFreeform => depth,
         TurntableMode::TurntableContinuous | TurntableMode::TurntableStep => {
-            Box::new(TurntableFilter::new(depth, options.turntable.clone()))
+            let mut filter = TurntableFilter::new(depth, options.turntable.clone());
+            if matches!(config.tracking, TrackingMode::Marker | TrackingMode::GlobalMarker) && filter.pose_led() {
+                filter.defer_lines();
+            }
+            Box::new(filter)
         }
     };
     let pose: Option<Box<dyn PoseEstimator>> = match config.tracking {
