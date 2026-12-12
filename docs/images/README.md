@@ -45,9 +45,10 @@ $S --mock --mock-modes pop4 --auto "size:1600,1000,wait:40,stage:scan,start,wait
 $S --mock --mock-modes pop4 --auto "size:1440,900,wait:40,stage:scan,scansetup,wait:40,shot:/tmp/shots/scan-setup.png,quit"
 ```
 
-(Full-field HD / Feature / Everyday are the dialog's defaults; `setuptile:tracking:feature` and
-`setuptile:object:everydayobject`-style steps pick a tile explicitly, the names are the enum names
-of `scan_modes`, see `setup_tile` in `apps/scancraft/src/dev.rs`.)
+(Full-field HD / Feature / Everyday object are the dialog's defaults, so no tile step is needed.
+To pick tiles explicitly use `setuptile:light:fullfieldhd`, `setuptile:tracking:feature`,
+`setuptile:object:general` (the enum names of `scancraft_driver::modes`, case ignored; "Everyday
+object" is `General`).)
 
 **The project for align.png and mesh-solid.png** (about 3 min for Align All; saved so the next
 two runs start from it):
