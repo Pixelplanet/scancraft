@@ -8,7 +8,7 @@ use scancraft_core::{BoundingBox, Mesh, Point3D, PointCloud, SensorFrame};
 use scancraft_driver::{DeviceInfo, DiscoveredDevice, ScanConfig, ScannerCapabilities, ScannerDevice};
 use scancraft_mesh::MeshAnalysis;
 use scancraft_render::{GpuMesh, GpuPoint};
-use scancraft_slam::{SeedState, TrackingStatus};
+use scancraft_slam::TrackingStatus;
 use tokio::sync::mpsc;
 
 use crate::alignment::{AlignAllOutcome, RefineOutcome};
@@ -663,8 +663,6 @@ pub struct ScanUpdate {
     pub ai_status: Option<(f32, String)>,
     /// Device index of `color_image` / `ai_mask_overlay`, so clicks map back to that frame.
     pub color_frame_index: Option<u64>,
-    /// For a pass started inside the project model: whether it has located itself yet.
-    pub seed: Option<SeedState>,
     /// Markers (or other features) of this frame, for the camera view and the 3D view.
     pub overlay: Option<scancraft_pipeline::ImageOverlay>,
     /// How many frames arrive and how many carry new information, per second.

@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use eframe::egui::{self, Margin, Rect, Sense, pos2, vec2};
-use scancraft_render::{CameraPreset, CutView, GridSpec, MeshLayer as GpuMeshLayer, MeshShading, PointLayer, PointShading, SceneFrame};
+use scancraft_render::{CameraPreset, CutView, FreeView, GridSpec, MeshLayer as GpuMeshLayer, MeshShading, PointLayer, PointShading, SceneFrame};
 use scancraft_ui::kit::{self, Cards, NavButton, NavKind, Surface, TriadPick};
 use scancraft_ui::{Tokens, fonts};
 
@@ -26,8 +26,27 @@ const INSET_CONTROLS_H_GUESS: f32 = 140.0;
 const INSET_SETTINGS_MARGIN: f32 = 6.0;
 /// Height of the marker legend under the camera image.
 const MARKER_LEGEND_H: f32 = 22.0;
-/// The camera view takes at most this share of the height under the ribbon.
-const INSET_HEIGHT_SHARE: f32 = 0.62;
+/// Width of the settings column to the right of the camera image (side-by-side layout), including
+/// its inner margin. Narrow enough that every row of the laser modes still has a slider.
+pub(crate) const SIDE_SETTINGS_W: f32 = 270.0;
+/// Gap between the image column and the settings column.
+const SIDE_GAP: f32 = 8.0;
+/// Windows at least this wide put the camera settings to the right of the image (wide and short,
+/// so the pass list above gets the height); narrower ones stack them above the image as before.
+pub(crate) const SIDE_BY_SIDE_MIN_VIEW_W: f32 = 1000.0;
+/// The image of the side-by-side card is cut so the card takes at most this share of the view's
+/// width; the smallest image ([`INSET_MIN_W`]) is kept even where that overshoots it a little
+/// (about 53 % at the 1000 pt threshold).
+const SIDE_MAX_SHARE: f32 = 0.5;
+/// The pass list keeps at least this height (its header and four rows) under the Camera View; the
+/// camera takes the rest, so the list's size never decides the camera's.
+pub(crate) const LIST_FLOOR_H: f32 = 150.0;
+
+/// Whether the Camera View belongs on the current stage: Connect and Scan, and any stage while a
+/// capture runs. On Clean, Align, Mesh and Export the pass list takes the whole column.
+pub(crate) fn camera_view_wanted(app: &ScanCraftApp) -> bool {
+    app.show_inset && app.connection.is_some() && (matches!(app.stage, crate::model::Stage::Connect | crate::model::Stage::Scan) || app.capture != Capture::Idle)
+}
 
 fn rgba(c: egui::Color32, a: u8) -> [u8; 4] {
     [c.r(), c.g(), c.b(), a]
@@ -41,6 +60,10 @@ pub fn central(app: &mut ScanCraftApp, root: &mut egui::Ui) {
         let response = ui.interact(view, ui.id().with("viewport"), Sense::click_and_drag());
         let ppp = ctx.pixels_per_point();
         app.camera.aspect_ratio = (view.width() / view.height().max(1.0)).max(0.1);
+        // The scene is centred in the part of the viewport the cards leave free (measured at the
+        // end of the last frame); the split views draw the camera in panes of their own.
+        let split_view = (app.picking.is_some() && matches!(app.tool, Some(crate::model::Tool::PointPairs(_)))) || (app.tool == Some(crate::model::Tool::AiSegment) && app.ai_picking.is_some());
+        app.camera.free = if split_view { FreeView::default() } else { eased_free_view(app, ctx) };
 
         // The 3D scene.
         let mut frame = SceneFrame::new(&app.camera, [view.width() * ppp, view.height() * ppp]);
@@ -277,13 +300,12 @@ pub fn central(app: &mut ScanCraftApp, root: &mut egui::Ui) {
             NavButton { id: "grid", icon: "grid", label: "Ground grid", kind: NavKind::Toggle, selected: app.show_grid, enabled: true },
             NavButton { id: "display", icon: "display", label: "Display options", kind: NavKind::Toggle, selected: app.display_menu, enabled: true },
         ];
-        // Centred in the free space right of the camera view (last frame's place), so the two
-        // never overlap.
+        // Centred in the free space right of the left column (last frame's place), so the two
+        // never overlap. A tool card at the top right does not move it.
         let mut nav_area = view;
-        if let Some(inset) = app.inset_rect.filter(|_| app.show_inset && app.connection.is_some()) {
-            nav_area.min.x = (inset.right() + kit::SHELL_GAP).min(view.right() - 100.0);
-            nav_area.max.x = (view.right() - ui_panels::PROPERTIES_WIDTH - kit::SHELL_GAP).max(nav_area.min.x + 100.0);
-        }
+        let column_right = app.inset_rect.map_or(view.left() + kit::SHELL_GAP + ui_panels::BROWSER_WIDTH, |r| r.right().max(view.left() + kit::SHELL_GAP + ui_panels::BROWSER_WIDTH));
+        nav_area.min.x = (column_right + kit::SHELL_GAP).min(view.right() - 100.0);
+        nav_area.max.x = (view.right() - kit::SHELL_GAP).max(nav_area.min.x + 100.0);
         let (bar, clicked) = kit::nav_bar(ui, nav_area, &nav);
         match clicked {
             Some("orbit") => app.nav_tool = NavTool::Orbit,
@@ -332,10 +354,9 @@ pub fn central(app: &mut ScanCraftApp, root: &mut egui::Ui) {
         // take several seconds and must not look like a hang.
         match (&app.busy, &app.stream_start) {
             (None, Some(start)) => {
-                // Centred over the bar, between the browser (or the camera view) and the
-                // properties card: it wraps rather than run under them.
+                // Centred over the bar, right of the left column: it wraps rather than run under it.
                 let left = (view.left() + ui_panels::BROWSER_WIDTH + 2.0 * kit::SHELL_GAP).max(nav_area.min.x);
-                let right = view.right() - ui_panels::PROPERTIES_WIDTH - 2.0 * kit::SHELL_GAP;
+                let right = view.right() - 2.0 * kit::SHELL_GAP;
                 let max_width = 2.0 * (bar.center().x - left).min(right - bar.center().x);
                 kit::viewport_progress(ui.painter(), pos2(bar.center().x, bar.top() - 8.0), t.agent_busy, &start.line(), ctx.input(|i| i.time), max_width);
                 ctx.request_repaint_after(std::time::Duration::from_millis(50));
@@ -362,24 +383,66 @@ pub fn central(app: &mut ScanCraftApp, root: &mut egui::Ui) {
         // Floating cards (their own layers, so they own the pointer over them).
         // The camera view shows whenever a scanner is connected: its controls (exposure, depth
         // range) are needed before the first preview too.
-        let inset_shown = app.show_inset && app.connection.is_some();
+        let inset_shown = camera_view_wanted(app);
         let content_top = cards.bottom;
         let content_bottom = view.bottom() - kit::SHELL_GAP;
         let max_w = inset_size_limits(app, view.width(), content_bottom - content_top);
-        app.inset_width = app.inset_width.clamp(INSET_MIN_W, max_w);
-        let inset_top = app.inset_rect.filter(|_| inset_shown).map(|r| r.top());
-        let browser_bottom = inset_top.map_or(content_bottom, |top| top - kit::SHELL_GAP).max(content_top + 120.0);
-        let browser_bounds = Rect::from_min_max(pos2(view.left() + kit::SHELL_GAP, content_top), pos2(view.left() + kit::SHELL_GAP + ui_panels::BROWSER_WIDTH, browser_bottom));
+        app.fit_inset_width(max_w);
+        if app.capture != Capture::Idle {
+            app.strip_dismissed = false;
+        }
+        // The Camera View first (anchored to the bottom of the column, its size from the window
+        // and its settings only), then the pass list in what is left above it: the same frame, so
+        // the list never follows a stale camera, and the camera never follows the list.
+        let camera_rect = if inset_shown { Some(camera_inset(app, ctx, pos2(view.left() + kit::SHELL_GAP, content_bottom), max_w, inset_side_by_side(view.width())).card) } else { None };
+        app.inset_rect = camera_rect;
+        let column_w = camera_rect.map_or(ui_panels::BROWSER_WIDTH, |r| r.width().max(ui_panels::BROWSER_WIDTH));
+        let browser_bottom = camera_rect.map_or(content_bottom, |r| r.top() - kit::SHELL_GAP).max(content_top + 120.0);
+        let browser_bounds = Rect::from_min_max(pos2(view.left() + kit::SHELL_GAP, content_top), pos2(view.left() + kit::SHELL_GAP + column_w, browser_bottom));
         ui_panels::browser(app, ctx, browser_bounds);
+        let inspector_bounds = Rect::from_min_max(pos2(view.left() + 2.0 * kit::SHELL_GAP + column_w, content_top), pos2(view.left() + 2.0 * kit::SHELL_GAP + column_w + ui_panels::INSPECTOR_WIDTH, bar.top() - kit::SHELL_GAP - 30.0));
+        let inspector_rect = ui_panels::inspector(app, ctx, inspector_bounds);
         let props_top = triad_center.y + TRIAD_RADIUS + kit::SHELL_GAP + 4.0;
         let props_bounds = Rect::from_min_max(pos2(view.right() - kit::SHELL_GAP - ui_panels::PROPERTIES_WIDTH, props_top), pos2(view.right() - kit::SHELL_GAP, bar.top() - kit::SHELL_GAP - 30.0));
-        ui_panels::properties(app, ctx, props_bounds);
-        if inset_shown {
-            app.inset_rect = Some(camera_inset(app, ctx, pos2(view.left() + kit::SHELL_GAP, content_bottom), max_w).card);
-        } else {
-            app.inset_rect = None;
-        }
+        let props_rect = ui_panels::properties(app, ctx, props_bounds);
+        app.free_view = free_view_of(view, browser_bounds.right(), inspector_rect, props_rect);
     });
+}
+
+/// The part of `view` the cards leave free, as a [`FreeView`]: from the right edge of the left
+/// column (and the inspector, when it is open) to the left edge of the tool card (when there is
+/// one). The whole view when the free part would be narrower than [`MIN_FREE_SHARE`] of it (a
+/// sliver is no place to centre anything).
+pub(crate) fn free_view_of(view: Rect, column_right: f32, inspector: Rect, props: Rect) -> FreeView {
+    let open = |r: Rect| r.is_positive();
+    let mut left = column_right + kit::SHELL_GAP;
+    if open(inspector) {
+        left = left.max(inspector.right() + kit::SHELL_GAP);
+    }
+    let mut right = view.right();
+    if open(props) {
+        right = right.min(props.left() - kit::SHELL_GAP);
+    }
+    let width = right - left;
+    if width < MIN_FREE_SHARE * view.width() {
+        return FreeView::default();
+    }
+    let half_w = view.width() * 0.5;
+    FreeView { centre: glam::Vec2::new((0.5 * (left + right) - view.center().x) / half_w, 0.0), half: glam::Vec2::new(width / view.width(), 1.0) }
+}
+
+/// The free part must be at least this share of the viewport's width, else the whole viewport.
+/// Low on purpose: the Camera View column plus a right-hand card leave about a quarter of a
+/// 1100 pt window, and the part belongs in that quarter, not behind the cards.
+const MIN_FREE_SHARE: f32 = 0.15;
+
+/// The free view the scene is drawn with: centre and width both eased, so a card opening or
+/// closing slides the scene instead of jumping it (the width only sizes Fit and the offset).
+fn eased_free_view(app: &ScanCraftApp, ctx: &egui::Context) -> FreeView {
+    let target = app.free_view;
+    let time = ctx.global_style().animation_time * 2.0;
+    let ease = |id: &str, to: f32| ctx.animate_value_with_time(egui::Id::new(("free_view", id)), to, time);
+    FreeView { centre: glam::Vec2::new(ease("x", target.centre.x), ease("y", target.centre.y)), half: glam::Vec2::new(ease("hx", target.half.x), ease("hy", target.half.y)) }
 }
 
 fn camera_input(app: &mut ScanCraftApp, ui: &egui::Ui, response: &egui::Response, view: Rect) {
@@ -952,11 +1015,10 @@ fn crop_box_handles(app: &mut ScanCraftApp, ui: &egui::Ui, response: &egui::Resp
     false
 }
 
-/// Projects `p` into `rect` with `vp`; returns the screen position and view depth.
 /// Where the cursor ray through `pos` meets the plane through `q` with normal `n` (the camera's
 /// `view_projection` inverse); `None` when the cursor is outside the view or the plane is seen
 /// edge-on.
-fn ray_plane(camera: &scancraft_render::Camera, rect: Rect, pos: egui::Pos2, q: glam::Vec3, n: glam::Vec3) -> Option<glam::Vec3> {
+pub(crate) fn ray_plane(camera: &scancraft_render::Camera, rect: Rect, pos: egui::Pos2, q: glam::Vec3, n: glam::Vec3) -> Option<glam::Vec3> {
     let ndc = glam::Vec3::new((pos.x - rect.left()) / rect.width().max(1.0) * 2.0 - 1.0, 1.0 - (pos.y - rect.top()) / rect.height().max(1.0) * 2.0, 0.0);
     let inv = camera.view_projection().inverse();
     let (a, b) = (inv * glam::Vec4::new(ndc.x, ndc.y, -1.0, 1.0), inv * glam::Vec4::new(ndc.x, ndc.y, 1.0, 1.0));
@@ -972,7 +1034,8 @@ fn ray_plane(camera: &scancraft_render::Camera, rect: Rect, pos: egui::Pos2, q: 
     Some(a + d * ((q - a).dot(n) / denom))
 }
 
-fn project(vp: &glam::Mat4, rect: Rect, p: glam::Vec3) -> Option<(egui::Pos2, f32)> {
+/// Projects `p` into `rect` with `vp`; returns the screen position and view depth.
+pub(crate) fn project(vp: &glam::Mat4, rect: Rect, p: glam::Vec3) -> Option<(egui::Pos2, f32)> {
     let c = *vp * p.extend(1.0);
     if c.w <= 1e-3 {
         return None;
@@ -1109,17 +1172,32 @@ fn display_menu(app: &mut ScanCraftApp, ctx: &egui::Context, bar: Rect) {
 }
 
 /// The largest image width the camera view may take in a view `view_w` wide with `content_h`
-/// under the ribbon. The card stays within [`INSET_HEIGHT_SHARE`] of the height (the browser
-/// keeps the rest above it) and leaves the settings card its width; its settings are always
-/// shown, so where not even the smallest image fits with them the card grows past its share.
+/// under the ribbon. The pass list keeps [`LIST_FLOOR_H`] of the column; the camera gets the
+/// rest, so the image is the elastic part and its settings are never folded: where not even the
+/// smallest image fits with them the card grows past the budget. Nothing here depends on how
+/// many passes there are.
 pub(crate) fn inset_size_limits(app: &ScanCraftApp, view_w: f32, content_h: f32) -> f32 {
-    let room_w = view_w - ui_panels::PROPERTIES_WIDTH - 4.0 * kit::SHELL_GAP - GAUGE_W - 4.0 - 4.0 * kit::CARD_INSET;
+    let controls_h = if app.inset_controls_h > 0.0 { app.inset_controls_h } else { INSET_CONTROLS_H_GUESS };
+    let budget_h = (content_h - LIST_FLOOR_H - kit::SHELL_GAP).max(0.0);
+    if inset_side_by_side(view_w) {
+        // Image and gauge at the left, the settings at the right: the card is as high as the
+        // taller column. The image column is header + image + legend; the settings column is
+        // elastic (its height is what it is), so only the image is cut to the budget.
+        let room_w = view_w * SIDE_MAX_SHARE - GAUGE_W - 4.0 - SIDE_GAP - SIDE_SETTINGS_W - 2.0 * kit::CARD_INSET;
+        let fixed_h = INSET_HEADER_H + 2.0 + 4.0 + MARKER_LEGEND_H + 2.0 * kit::CARD_INSET;
+        let fit = ((budget_h - fixed_h) / 0.8).min(room_w).min(INSET_MAX_W);
+        return fit.max(INSET_MIN_W);
+    }
+    let room_w = view_w - 4.0 * kit::SHELL_GAP - GAUGE_W - 4.0 - 4.0 * kit::CARD_INSET;
     // Header, the gaps round the image, the legend and the card's margins.
     let fixed_h = INSET_HEADER_H + 2.0 + 4.0 + MARKER_LEGEND_H + 2.0 * kit::CARD_INSET;
-    let budget_h = content_h * INSET_HEIGHT_SHARE;
-    let controls_h = if app.inset_controls_h > 0.0 { app.inset_controls_h } else { INSET_CONTROLS_H_GUESS };
     let fit_w = |extra: f32| ((budget_h - fixed_h - extra) / 0.8).min(room_w).min(INSET_MAX_W);
     fit_w(controls_h).max(INSET_MIN_W)
+}
+
+/// Whether the camera settings sit to the right of the image in a view `view_w` wide.
+pub(crate) fn inset_side_by_side(view_w: f32) -> bool {
+    view_w >= SIDE_BY_SIDE_MIN_VIEW_W
 }
 
 /// Where the parts of the camera view were drawn (the card for the layout; the rest for tests).
@@ -1147,15 +1225,19 @@ pub(crate) struct LegendLayout {
     pub ink_right: f32,
 }
 
-/// The camera view, anchored at its bottom-left corner `pos`, one column: header with the
-/// IR / Depth / Colour switch, the settings (exposure, gain, laser, depth range; always shown,
-/// the row the scanner's + / − change marked), the image with marker rings and the distance
-/// gauge, then the marker legend. The grip at the top right resizes it.
-fn camera_inset(app: &mut ScanCraftApp, ctx: &egui::Context, pos: egui::Pos2, max_w: f32) -> InsetLayout {
+/// The camera view, anchored at its bottom-left corner `pos`: a header with the IR / Depth /
+/// Colour switch, the image with marker rings and the distance gauge (marker legend under it) and
+/// the settings (exposure, gain, laser, depth range; always shown, the row the scanner's + / −
+/// change marked). With `side` the settings are a column to the right of the image (wide and
+/// short, which leaves the pass list above the card its height); otherwise they sit above the
+/// image (one narrow column, for windows under [`SIDE_BY_SIDE_MIN_VIEW_W`]). The grip at the top
+/// right resizes it.
+fn camera_inset(app: &mut ScanCraftApp, ctx: &egui::Context, pos: egui::Pos2, max_w: f32, side: bool) -> InsetLayout {
     let t = Tokens::get();
     let w = app.inset_width;
     let h = w * 0.8;
-    let card_w = w + 4.0 + GAUGE_W;
+    let image_col_w = w + 4.0 + GAUGE_W;
+    let card_w = if side { image_col_w + SIDE_GAP + SIDE_SETTINGS_W } else { image_col_w };
     let live = app.capture != Capture::Idle || app.previewing;
     let mut settings = Rect::NOTHING;
     let mut image = Rect::NOTHING;
@@ -1172,7 +1254,9 @@ fn camera_inset(app: &mut ScanCraftApp, ctx: &egui::Context, pos: egui::Pos2, ma
             ui.painter().text(pos2(head.left() + t.space_6, head.center().y), egui::Align2::LEFT_CENTER, "Camera", fonts::semibold(t.font_label), t.text);
             let has_depth = app.capture != Capture::Idle;
             let has_rgb = app.connection.as_ref().is_some_and(|c| c.capabilities.has_rgb_camera);
-            let seg = Rect::from_min_max(pos2(head.right() - 184.0, head.top() + 2.0), pos2(head.right() - 20.0, head.bottom() - 2.0));
+            // Side by side the switch sits over the image column it switches, not over the settings.
+            let seg_right = if side { head.left() + image_col_w } else { head.right() - 20.0 };
+            let seg = Rect::from_min_max(pos2(seg_right - 164.0, head.top() + 2.0), pos2(seg_right, head.bottom() - 2.0));
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(seg));
             child.spacing_mut().interact_size.y = seg.height();
             let mut index = match app.inset_view {
@@ -1191,18 +1275,19 @@ fn camera_inset(app: &mut ScanCraftApp, ctx: &egui::Context, pos: egui::Pos2, ma
                     };
                 }
             });
-            // Settings above the image, so the image (and the 3D view round the card) loses
-            // nothing to them at the side.
-            let top = ui.cursor().top();
-            let m = INSET_SETTINGS_MARGIN as i8;
-            // No fold (user's decision of 2026-12-11): the settings are always visible, with the
-            // row the scanner's + / − change marked.
-            egui::Frame::NONE.inner_margin(Margin { left: m, right: m, top: 2, bottom: 2 }).show(ui, |ui| {
-                crate::ui_panels::camera_controls(app, ui);
-            });
-            settings = Rect::from_min_max(pos2(ui.min_rect().left(), top), pos2(ui.min_rect().right(), ui.cursor().top()));
-            app.inset_controls_h = settings.height();
-            ui.add_space(4.0);
+            // The settings: above the image, or (side by side) in a column at its right. No fold
+            // (user's decision of 2026-12-11): they are always visible, with the row the scanner's
+            // + / − change marked.
+            let mut settings_block = |app: &mut ScanCraftApp, ui: &mut egui::Ui| {
+                let top = ui.cursor().top();
+                let m = INSET_SETTINGS_MARGIN as i8;
+                egui::Frame::NONE.inner_margin(Margin { left: m, right: m, top: 2, bottom: 2 }).show(ui, |ui| {
+                    crate::ui_panels::camera_controls(app, ui);
+                });
+                settings = Rect::from_min_max(pos2(ui.min_rect().left(), top), pos2(ui.min_rect().right(), ui.cursor().top()));
+                app.inset_controls_h = settings.height();
+            };
+            let mut image_block = |app: &mut ScanCraftApp, ui: &mut egui::Ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 let (img_rect, img_resp) = ui.allocate_exact_size(vec2(w, h), Sense::click_and_drag());
@@ -1253,13 +1338,39 @@ fn camera_inset(app: &mut ScanCraftApp, ctx: &egui::Context, pos: egui::Pos2, ma
                 let distance = app.distance_mm.filter(|_| live);
                 kit::distance_gauge(ui, gauge, distance, range, rec).on_hover_text("Distance to the surface; the green band is the scanner's recommended range, the track the depth range");
             });
-            if let Some(o) = app.overlay.as_ref().filter(|_| live) {
-                ui.allocate_ui_with_layout(vec2(card_w, MARKER_LEGEND_H), egui::Layout::top_down(egui::Align::Min), |ui| {
-                    ui.set_width(card_w);
-                    legend = Some(marker_legend(ui, o));
+            };
+            let mut legend_block = |app: &ScanCraftApp, ui: &mut egui::Ui| {
+                if let Some(o) = app.overlay.as_ref().filter(|_| live) {
+                    ui.allocate_ui_with_layout(vec2(image_col_w, MARKER_LEGEND_H), egui::Layout::top_down(egui::Align::Min), |ui| {
+                        ui.set_width(image_col_w);
+                        legend = Some(marker_legend(ui, o));
+                    });
+                } else {
+                    ui.add_space(4.0);
+                }
+            };
+            if side {
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                        ui.set_width(image_col_w);
+                        ui.add_space(4.0);
+                        image_block(app, ui);
+                        legend_block(app, ui);
+                    });
+                    ui.add_space(SIDE_GAP);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                        ui.set_width(SIDE_SETTINGS_W);
+                        settings_block(app, ui);
+                    });
                 });
             } else {
+                settings_block(app, ui);
                 ui.add_space(4.0);
+                image_block(app, ui);
+                legend_block(app, ui);
             }
         });
     });
@@ -1291,8 +1402,8 @@ fn camera_inset(app: &mut ScanCraftApp, ctx: &egui::Context, pos: egui::Pos2, ma
 #[cfg(test)]
 pub(crate) fn camera_inset_for_test(app: &mut ScanCraftApp, ctx: &egui::Context, view_w: f32, content_h: f32) -> InsetLayout {
     let max_w = inset_size_limits(app, view_w, content_h);
-    app.inset_width = app.inset_width.clamp(INSET_MIN_W, max_w);
-    camera_inset(app, ctx, pos2(kit::SHELL_GAP, content_h), max_w)
+    app.fit_inset_width(max_w);
+    camera_inset(app, ctx, pos2(kit::SHELL_GAP, content_h), max_w, inset_side_by_side(view_w))
 }
 
 /// Marker colours: tracking (used for the pose), triangulated (3D, not used), detected only.
@@ -1510,7 +1621,7 @@ pub(crate) fn waiting_for(config: &scancraft_driver::ScanConfig, pose_without_po
     })
 }
 
-/// The pill while a continued or Same Position pass looks for its place (marker modes / others).
+/// The pill while a continued pass looks for its place (marker modes / others).
 pub(crate) const LOCATING_MARKERS: &str = "Locating · aim at the markers already scanned";
 pub(crate) const LOCATING_SURFACE: &str = "Locating · aim at the scanned area";
 
@@ -1532,7 +1643,7 @@ pub(crate) fn tracking_pill_locating(status: Option<&scancraft_slam::TrackingSta
     let markers = matches!(config.tracking, TrackingMode::Marker | TrackingMode::GlobalMarker);
     let status = status?;
     match status.state {
-        // Continue Pass / Same Position: nothing is fused until the scanner has found its place.
+        // Continue Pass: nothing is fused until the scanner has found its place.
         TrackingState::Lost | TrackingState::Idle if status.locating && locate_by_markers => Some((Tone::Warning, LOCATING_MARKERS)),
         TrackingState::Lost | TrackingState::Idle if status.locating => Some((Tone::Warning, LOCATING_SURFACE)),
         // Too faint to calibrate: waiting and sweeping does not help, a brighter preset does.

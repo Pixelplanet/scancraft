@@ -455,7 +455,7 @@ pub fn put_late_keyframes(rows: &mut [TrackRow], segment: u32, keyframes: &[(u64
 
 /// The state name of a tracking status in the tracking log.
 /// The tracking-log state of a frame: [`state_name`], or `locating` for a frame that is lost
-/// because the session is still finding its place in the model (Continue Pass, Same Position).
+/// because the session is still finding its place in the model (Continue Pass; old Same Position records).
 pub fn status_name(status: &scancraft_slam::TrackingStatus) -> &'static str {
     if status.locating && matches!(status.state, scancraft_slam::TrackingState::Lost | scancraft_slam::TrackingState::Idle) {
         "locating"

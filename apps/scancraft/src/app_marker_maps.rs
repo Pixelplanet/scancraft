@@ -313,7 +313,7 @@ impl ScanCraftApp {
 
 // ------------------------------------------------------------------ locating by markers
 
-/// Fewest markers a capture that must find its place by markers (Continue Pass, Same Position)
+/// Fewest markers a capture that must find its place by markers (Continue Pass)
 /// needs to locate against: a fixed marker pose takes four (`MarkerTrackerConfig::fixed_min_inliers`).
 pub(crate) const LOCATE_MIN_MARKERS: usize = MIN_MAP_MARKERS;
 
@@ -347,50 +347,11 @@ pub(crate) fn marker_seed(markers: impl IntoIterator<Item = (Vec3, Option<f32>)>
 }
 
 impl ScanCraftApp {
-    /// The markers a new Same Position pass locates against, in the project frame: those of the
-    /// passes captured in the same set-up, i.e. the placed passes from the newest back to the
-    /// last one started with "Object moved" (that one included). Markers on the table or on
-    /// blocks are only where they were relative to the object within one set-up; an earlier
-    /// set-up's markers moved into the project frame would be false markers there. Empty when
-    /// the set-up's first pass is not placed ([`same_setup_unplaced`](Self::same_setup_unplaced)).
-    pub(super) fn same_setup_markers(&self) -> Vec<(Vec3, Option<f32>)> {
-        let mut out = Vec::new();
-        for p in self.passes.iter().rev() {
-            // An imported scan is no set-up of this capture session.
-            if matches!(p.meta.origin, crate::project::PassOrigin::File { .. }) {
-                continue;
-            }
-            let begins_setup = p.meta.start == crate::project::PassStart::Moved;
-            if p.meta.alignment.is_placed() {
-                let t = p.meta.transform;
-                out.extend(p.markers.iter().map(|m| (t.transform_point3(m.centre), m.radius_mm)));
-            } else if begins_setup {
-                // The set-up's first pass is in a frame of its own: what lies before it is
-                // another set-up, never this one's markers.
-                return Vec::new();
-            }
-            if begins_setup {
-                break;
-            }
-        }
-        out
-    }
-
-    /// The captured pass that began the current set-up ("Object moved") when it is not placed
-    /// yet: a Same Position pass would then locate on the set-up before it, where the object no
-    /// longer is (2026-12-10 review: table markers that stayed put matched, and the pass was
-    /// fused over the earlier set-up). `None` when the set-up is placed.
-    pub(super) fn same_setup_unplaced(&self) -> Option<String> {
-        let first = self.passes.iter().rev().filter(|p| !matches!(p.meta.origin, crate::project::PassOrigin::File { .. })).find(|p| p.meta.start == crate::project::PassStart::Moved)?;
-        (!first.meta.alignment.is_placed()).then(|| first.name.clone())
-    }
-
     /// Whether a capture that has to find its place by markers lacks the markers to do it:
     /// laser lines with Marker tracking (or Global Marker without a stored map) are placed by
     /// markers only. `continue_pass`: the pass to continue, judged on the settings it is captured
     /// with (`continued_config`: the pass's own scan mode and tracking, not the card's); `None`: a
-    /// new pass with the card's settings, which locates only when started with Same Position on
-    /// placed passes.
+    /// new pass with the card's settings (a new pass is a fresh scan: it never has to locate).
     pub(crate) fn locate_blocked(&self, continue_pass: Option<u32>) -> Option<String> {
         let config = match continue_pass {
             Some(id) => super::continued_config(&self.passes.iter().find(|p| p.id == id)?.meta.scan_config, &self.scan_config),
@@ -405,12 +366,6 @@ impl ScanCraftApp {
             Some(id) => self.passes.iter().find(|p| p.id == id).is_some_and(|p| p.meta.marker_map.is_some()),
             None => self.marker_map_for_capture(config).is_some(),
         };
-        // Same Position only follows a set-up whose first pass is placed, in every mode.
-        if continue_pass.is_none() && self.next_start == crate::project::PassStart::SamePosition && !self.marker_maps.capturing() && self.marker_map_for_capture(config).is_none() && self.passes.iter().any(|p| p.meta.alignment.is_placed()) {
-            if let Some(name) = self.same_setup_unplaced() {
-                return Some(format!("Same position cannot be used: {name} (Object moved) is not aligned yet, and the passes before it show the object where it was. Align {name} first, or choose Object moved."));
-            }
-        }
         let by_markers = config.tracking == TrackingMode::Marker || (config.tracking == TrackingMode::GlobalMarker && !stored_map);
         if !crate::ui_viewport::pose_led(config) || !by_markers || self.marker_maps.capturing() {
             return None;
@@ -423,16 +378,7 @@ impl ScanCraftApp {
                     format!("{} has {n} markers, the scanner needs {LOCATE_MIN_MARKERS} to find its place again: start a new pass instead.", p.name)
                 })
             }
-            None => {
-                let same = self.next_start == crate::project::PassStart::SamePosition && self.passes.iter().any(|p| p.meta.alignment.is_placed());
-                if !same {
-                    return None;
-                }
-                let n = distinct_markers(self.same_setup_markers()).len();
-                (n < LOCATE_MIN_MARKERS).then(|| {
-                    format!("Same position cannot be used: the passes before have {n} markers, the scanner needs {LOCATE_MIN_MARKERS} to find its place. Choose Object moved (the pass is aligned afterwards).")
-                })
-            }
+            None => None,
         }
     }
 }

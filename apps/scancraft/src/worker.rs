@@ -331,8 +331,8 @@ pub struct MarkerPlan {
     /// tracker's frame (`scancraft_pipeline::PipelineOptions::marker_seed`).
     pub seed: Option<scancraft_markers::MarkerMap>,
     /// Continue Pass: the tracker locates the scanner in its model before it fuses anything
-    /// (`scancraft_slam::Tracker::begin_locating`). A Same Position pass's tracker is seeded and
-    /// locates anyway.
+    /// (`scancraft_slam::Tracker::begin_locating`). (Old Same Position sessions, replayed, arrive
+    /// seeded and locate anyway.)
     pub locate: bool,
 }
 
@@ -590,7 +590,7 @@ pub async fn scan_worker_in(
     if let Some(slot) = &markers.slot {
         *slot.lock().unwrap_or_else(|e| e.into_inner()) = pipeline.marker_handles();
     }
-    // Continue Pass / Same Position: the object has not moved, the scanner has. The tracker finds
+    // Continue Pass (and a replayed Same Position session): the object has not moved, the scanner has. The tracker finds
     // its place in the model before anything is fused (`TrackingStatus::locating`).
     {
         let Ok(mut t) = tracker.lock() else { return WorkerEndReason::Failed };
@@ -865,7 +865,6 @@ pub async fn scan_worker_in(
         let mut new_points = Vec::new();
         let mut tracking = None;
         let mut keyframe = None;
-        let mut seed = None;
         let mut overlay = None;
         if !paused.load(Ordering::Relaxed) && track_only {
             // The mask is not trusted for this frame: follow the scanner's motion, fuse nothing.
@@ -873,9 +872,6 @@ pub async fn scan_worker_in(
             // A frame the tracker could not use at all (no model, an empty mask) is no update.
             tracking = pipeline.track_only(&frame, &mut tracker).filter(|s| s.state == scancraft_slam::TrackingState::Lost || s.inliers > 0);
             history.observe(frame.frame_index, tracking.as_ref());
-            if tracking.is_some() {
-                seed = Some(tracker.seed_state()).filter(|s| *s != scancraft_slam::SeedState::None);
-            }
             drop(tracker);
             if let Some((c, seg)) = capture.as_ref() {
                 if let Some(s) = c.lock().ok().as_mut().and_then(|l| l.record.captures.get_mut(*seg)) {
@@ -909,7 +905,6 @@ pub async fn scan_worker_in(
                 pipeline.colorize(&mut new_points);
                 keyframe = status.keyframe.and_then(|id| tracker.keyframes().iter().find(|k| k.id == id)).map(KeyframeInfo::of);
                 tracking = Some(status);
-                seed = Some(tracker.seed_state()).filter(|s| *s != scancraft_slam::SeedState::None);
             }
             if let Some((c, seg)) = capture.as_ref() {
                 log_frame(c, *seg, &frame, tracking.as_ref(), new_points.len(), &tracker.current_pose, host_ms.unwrap_or(0), proc_ms);
@@ -983,7 +978,6 @@ pub async fn scan_worker_in(
             ai_mask_overlay,
             ai_status,
             color_frame_index,
-            seed,
             overlay,
             rates,
             track_basis: carried_basis.take(),
@@ -1342,7 +1336,6 @@ pub async fn preview_worker(mut frames: mpsc::Receiver<PreviewFrame>, ui: mpsc::
             ai_mask_overlay,
             ai_status,
             color_frame_index,
-            seed: None,
             overlay: None,
             rates: None,
             track_basis: None,

@@ -1,4 +1,4 @@
-use glam::{Mat4, Vec3};
+use glam::{Mat4, Vec2, Vec3};
 use scancraft_core::BoundingBox;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -12,11 +12,28 @@ pub enum CameraPreset {
     Isometric,
 }
 
+/// The part of the viewport the scene is meant to be seen in, in normalised device coordinates
+/// (x right, y up, the whole viewport is -1..1 on both axes). Where cards cover the viewport's
+/// sides the free part is narrower and off-centre: the orbit target is drawn at its centre and
+/// the fit keeps the geometry inside it. The whole viewport is the default.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FreeView {
+    pub centre: Vec2,
+    pub half: Vec2,
+}
+
+impl Default for FreeView {
+    fn default() -> Self {
+        Self { centre: Vec2::ZERO, half: Vec2::ONE }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Camera {
     pub eye: Vec3,
     pub target: Vec3,
     pub up: Vec3,
+    pub free: FreeView,
     pub aspect_ratio: f32,
     pub fov_y_rad: f32,
     pub z_near: f32,
@@ -30,6 +47,7 @@ impl Default for Camera {
             eye: Vec3::new(220.0, -340.0, 180.0),
             target: Vec3::new(0.0, 0.0, 20.0),
             up: Vec3::Z,
+            free: FreeView::default(),
             aspect_ratio: 16.0 / 9.0,
             fov_y_rad: 45.0f32.to_radians(),
             z_near: 5.0,
@@ -43,8 +61,15 @@ impl Camera {
         Mat4::look_at_rh(self.eye, self.target, self.up)
     }
 
+    /// The perspective projection with the principal point moved to the centre of the free part
+    /// of the viewport ([`FreeView`]): a point on the view axis (the orbit target) lands there.
+    /// Everything that projects or unprojects (drawing, picking, the triad) goes through this.
     pub fn projection_matrix(&self) -> Mat4 {
-        Mat4::perspective_rh(self.fov_y_rad, self.aspect_ratio, self.z_near, self.z_far)
+        let mut m = Mat4::perspective_rh(self.fov_y_rad, self.aspect_ratio, self.z_near, self.z_far);
+        // clip.w = -z_view, so adding -offset * z_view to clip.x / clip.y moves NDC by the offset.
+        m.z_axis.x -= self.free.centre.x;
+        m.z_axis.y -= self.free.centre.y;
+        m
     }
 
     pub fn view_projection(&self) -> Mat4 {
@@ -138,8 +163,11 @@ impl Camera {
         }
         self.target = bbox.center();
         let radius = bbox.radius().max(20.0);
-        // The bounding sphere fills about 80 % of the view height.
-        let dist = radius / (self.fov_y_rad * 0.5).sin() * 1.25;
+        // The bounding sphere fills about 80 % of the free part's smaller side (the whole view's
+        // height unless cards cover its sides so far that the free part is narrower than tall).
+        let tan_v = (self.fov_y_rad * 0.5).tan() * self.free.half.y.max(0.05);
+        let tan_h = (self.fov_y_rad * 0.5).tan() * self.aspect_ratio * self.free.half.x.max(0.05);
+        let dist = radius / tan_v.min(tan_h).atan().sin() * 1.25;
         let mut dir = self.eye - self.target;
         if dir.length_squared() < 1e-4 {
             dir = Vec3::new(0.0, -1.0, 0.4);
@@ -214,5 +242,45 @@ mod tests {
             top,
             bottom
         );
+    }
+
+    /// The principal point moves with the free part of the viewport: the target is drawn at its
+    /// centre, the picking ray through that pixel passes the target, and the default is unchanged.
+    #[test]
+    fn free_view_moves_the_target_and_keeps_unprojection_exact() {
+        let mut cam = Camera::default();
+        let plain = cam.view_projection();
+        cam.free = FreeView { centre: Vec2::new(0.4, -0.1), half: Vec2::new(0.6, 0.9) };
+        let vp = cam.view_projection();
+        let ndc = vp.project_point3(cam.target);
+        assert!((ndc.x - 0.4).abs() < 1e-4 && (ndc.y + 0.1).abs() < 1e-4, "{ndc:?}");
+        // Unprojecting that pixel at the target's depth gives the target back.
+        let back = vp.inverse().project_point3(ndc);
+        assert!(back.distance(cam.target) < 0.05, "{back:?} vs {:?}", cam.target);
+        // A point to the right of the target stays to the right of the free centre.
+        let right = cam.view_matrix().inverse().transform_vector3(Vec3::X);
+        let off = vp.project_point3(cam.target + right * 30.0);
+        assert!(off.x > ndc.x && (off.y - ndc.y).abs() < 1e-3, "{off:?}");
+        // Default free view: identical to the plain projection.
+        cam.free = FreeView::default();
+        assert_eq!(cam.view_projection(), plain);
+    }
+
+    /// Fit keeps the geometry inside a free part that is narrower than tall.
+    #[test]
+    fn fit_keeps_the_geometry_inside_a_narrow_free_part() {
+        let mut cam = Camera { aspect_ratio: 1.6, ..Camera::default() };
+        cam.free = FreeView { centre: Vec2::new(0.5, 0.0), half: Vec2::new(0.4, 1.0) };
+        let bbox = BoundingBox::from_arrays([-50.0, -50.0, -50.0], [50.0, 50.0, 50.0]);
+        cam.fit_bounding_box(&bbox);
+        let vp = cam.view_projection();
+        for x in [-50.0, 50.0] {
+            for y in [-50.0, 50.0] {
+                for z in [-50.0, 50.0] {
+                    let n = vp.project_point3(Vec3::new(x, y, z));
+                    assert!(n.x >= 0.5 - 0.4 - 1e-3 && n.x <= 0.5 + 0.4 + 1e-3 && n.y.abs() <= 1.0, "{n:?}");
+                }
+            }
+        }
     }
 }

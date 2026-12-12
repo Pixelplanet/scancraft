@@ -22,7 +22,6 @@ pub(crate) fn align_colour(state: AlignState, t: &Tokens) -> egui::Color32 {
         AlignState::Aligned { quality: Some(q), .. } if q.weak => t.warning,
         AlignState::Aligned { .. } => t.agent_ok,
         AlignState::Unaligned => t.warning,
-        AlignState::Locating => t.agent_busy,
     }
 }
 
@@ -34,7 +33,6 @@ pub(crate) fn align_dot_tip(state: AlignState) -> &'static str {
         AlignState::Aligned { quality: Some(q), .. } if q.weak => "Aligned, but the overlap holds the pass weakly: check it before Merge",
         AlignState::Aligned { .. } => "Aligned: placed relative to the other passes",
         AlignState::Unaligned => "Not aligned yet: Align Pass or Align All places it",
-        AlignState::Locating => "Locating the pass in the project…",
     }
 }
 
@@ -141,9 +139,10 @@ pub(crate) fn other_way_note(e: &alignment::EdgeReport) -> Option<String> {
 
 /// The browser: session tree of scanner, passes and results (`browser::browser`).
 pub fn browser(app: &mut ScanCraftApp, ctx: &egui::Context, bounds: Rect) -> Rect {
+    let width = bounds.width().max(BROWSER_WIDTH);
     let t = Tokens::get();
     let frame = kit::frame(Surface::Panel).inner_margin(kit::CARD_INSET as i8);
-    let inner_w = BROWSER_WIDTH - 2.0 * (kit::CARD_INSET + 1.0);
+    let inner_w = width - 2.0 * (kit::CARD_INSET + 1.0);
     let max_h = (bounds.height() - 2.0 * (kit::CARD_INSET + 1.0)).max(60.0);
     let resp = egui::Area::new(egui::Id::new("browser_card")).fixed_pos(bounds.min).order(egui::Order::Middle).show(ctx, |ui| {
         frame.show(ui, |ui| {
@@ -241,7 +240,7 @@ fn tree(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
             let recording = app.active_pass == Some(p.id) && app.capture == Capture::Running;
             let pass_key = format!("pass:{}", p.id);
             // A fixed surface has no frames to list.
-            let pass_open = !p.is_fixed() && app.folded(&pass_key, true);
+            let pass_open = !p.is_fixed() && app.folded(&pass_key, false);
             let left_out = format!("{}{}", if p.is_cleaned() { " · cleaned" } else { "" }, if p.meta.included { "" } else { " · left out of Merge" });
             let tip = if p.is_fixed() {
                 format!("{} · {}{left_out}\n{} points · a fixed surface: no frames, not continued", p.meta.alignment.label(), p.meta.origin.label(), thousands(p.layer.len()))
@@ -314,6 +313,9 @@ fn tree(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                     }
                     if kit::menu_item(ui, "Reset Alignment", Button::Normal, app.can_edit() && aligned, reset_why) {
                         actions.push(BrowserAction::ResetAlign(p.id));
+                    }
+                    if kit::menu_item(ui, "Details…", Button::Normal, true, "") {
+                        actions.push(BrowserAction::Details(Node::Pass(p.id)));
                     }
                     let include = if p.meta.included { "Leave Out of Merge" } else { "Include in Merge" };
                     if kit::menu_item(ui, include, Button::Normal, true, "") {
@@ -421,7 +423,12 @@ fn tree(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
         }
         for action in actions {
             match action {
-                BrowserAction::Select(node) => app.selection = Some(node),
+                BrowserAction::Select(node) => {
+                    if matches!(node, Node::Frame(..)) {
+                        app.inspector_open = true;
+                    }
+                    app.selection = Some(node);
+                }
                 BrowserAction::TogglePass(id) => {
                     if let Some(p) = app.passes.iter_mut().find(|p| p.id == id) {
                         p.layer.visible = !p.layer.visible;
@@ -456,6 +463,10 @@ fn tree(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                 BrowserAction::Reference(id) => app.set_reference(id),
                 BrowserAction::ResetAlign(id) => app.reset_alignment(id),
                 BrowserAction::Include(id, on) => app.set_included(id, on),
+                BrowserAction::Details(node) => {
+                    app.selection = Some(node);
+                    app.inspector_open = true;
+                }
             }
         }
     }
@@ -495,6 +506,10 @@ fn tree(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
             if r.clicked {
                 app.selection = Some(Node::Merged);
             }
+            if r.double {
+                app.selection = Some(Node::Merged);
+                app.inspector_open = true;
+            }
             if r.eye {
                 if let Some(m) = &mut app.merged {
                     m.layer.visible = !m.layer.visible;
@@ -503,6 +518,10 @@ fn tree(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
             let mut discard = false;
             if let Some(resp) = r.response {
                 resp.context_menu(|ui| {
+                    if kit::menu_item(ui, "Details…", Button::Normal, true, "") {
+                        app.selection = Some(Node::Merged);
+                        app.inspector_open = true;
+                    }
                     if kit::menu_item(ui, "Delete Merged Model", Button::Danger, app.can_edit(), app.edit_blocked().unwrap_or("")) {
                         discard = true;
                     }
@@ -567,6 +586,7 @@ enum BrowserAction {
     Reference(u32),
     ResetAlign(u32),
     Include(u32, bool),
+    Details(Node),
 }
 
 fn empty_row(ui: &mut egui::Ui, text: &str) {
@@ -592,16 +612,22 @@ pub fn properties(app: &mut ScanCraftApp, ctx: &egui::Context, bounds: Rect) -> 
     let x = bounds.right() - PROPERTIES_WIDTH;
     let max_h = bounds.height().max(80.0);
     let tool = app.tool;
-    let frame = match (tool, app.selection) {
-        (None, Some(Node::Frame(pass, frame))) => Some((pass, frame)),
-        _ => None,
-    };
-    let (icon, title) = match (tool, frame) {
-        (Some(tool), _) => (tool.icon(), tool.title().to_string()),
-        (None, Some((_, id))) => ("point", format!("Frame {id}")),
-        (None, None) => match app.stage {
+    // The card exists only while it has something to say: a tool, a proposal waiting for a
+    // decision, the Scan stage's Pass finished / AI Mask card, the Connect stage's scanner card.
+    // (A selected pass or frame is the inspector's, `inspector`.)
+    let pending = app.align_preview.is_some() || app.poses_preview.is_some() || app.orient_preview.is_some();
+    let scan_card = tool.is_none() && app.stage == Stage::Scan && (app.ai_mask_open || scan_strip_visible(app));
+    let connect_card = tool.is_none() && app.stage == Stage::Connect && (app.connection.is_none() || app.scanner_card_open);
+    let decision_card = tool.is_none() && app.stage == Stage::Align && pending;
+    if tool.is_none() && !scan_card && !connect_card && !decision_card {
+        return Rect::NOTHING;
+    }
+    let (icon, title) = match tool {
+        Some(tool) => (tool.icon(), tool.title().to_string()),
+        None => match app.stage {
             Stage::Connect => ("drive", "Scanner".to_string()),
-            Stage::Scan => ("capture", "Scan Settings".to_string()),
+            // The strip comes first in the card, so its title; × dismisses that part first, then the AI Mask.
+            Stage::Scan => ("capture", if app.ai_mask_open && !scan_strip_visible(app) { "AI Mask".to_string() } else { "Pass finished".to_string() }),
             Stage::Align => ("align", "Alignment".to_string()),
             Stage::Clean => ("filter", "Cleaning".to_string()),
             Stage::Mesh => ("mesh_body", "Mesh".to_string()),
@@ -613,33 +639,28 @@ pub fn properties(app: &mut ScanCraftApp, ctx: &egui::Context, bounds: Rect) -> 
             ui.set_width(PROPERTIES_WIDTH - 2.0);
             ui.set_max_height(max_h);
             ui.spacing_mut().item_spacing.y = 0.0;
-            if kit::dialog_header(ui, icon, &title, tool.is_some() || frame.is_some()) {
+            if kit::dialog_header(ui, icon, &title, tool.is_some() || scan_card || (connect_card && app.connection.is_some())) {
                 if tool.is_some() {
                     app.close_tool();
-                } else if let Some((pass, _)) = frame {
-                    app.selection = Some(Node::Pass(pass));
+                } else if scan_card {
+                    close_scan_card(app);
+                } else if connect_card {
+                    app.scanner_card_open = false;
                 }
             }
             // A pending alignment decision gets the footer too (the Accept/Reject rule).
             let decision = tool.is_none() && app.stage == Stage::Align && (app.poses_preview.is_some() || app.align_preview.is_some() || app.orient_preview.is_some());
-            let scan_footer = tool.is_none() && frame.is_none() && app.stage == Stage::Scan;
-            let footer_h = if tool.is_some() || decision || scan_footer { t.form_footer_height } else { 0.0 };
+            let footer_h = if tool.is_some() || decision { t.form_footer_height } else { 0.0 };
             // A short card shrinks to its content (footer and all); a body taller than the room
             // left scrolls, which keeps the footer and the card's edge in the window.
             egui::ScrollArea::vertical().auto_shrink([false, true]).max_height((max_h - t.form_header_height - footer_h - 2.0).max(40.0)).show(ui, |ui| {
                 egui::Frame::NONE.inner_margin(Margin { left: 12, right: 12, top: 8, bottom: 10 }).show(ui, |ui| {
-                    kit::scope(ui, |ui| match (tool, frame) {
-                        (Some(tool), _) => tool_body(app, ui, tool),
-                        (None, Some((pass, id))) => frame_body(app, ui, pass, id),
-                        (None, None) => stage_body(app, ui),
+                    kit::scope(ui, |ui| match tool {
+                        Some(tool) => tool_body(app, ui, tool),
+                        None => stage_body(app, ui),
                     });
                 });
             });
-            if scan_footer {
-                let rule = ui.cursor().top();
-                t.secondary_hline(ui.painter(), ui.max_rect().x_range(), rule, t.dialog_rule);
-                egui::Frame::NONE.fill(t.dialog_footer).corner_radius(egui::CornerRadius { nw: 0, ne: 0, sw: t.radius_xl, se: t.radius_xl }).inner_margin(Margin { left: 12, right: 12, top: 8, bottom: 8 }).show(ui, |ui| capture_button(app, ui));
-            }
             if tool.is_some() || decision {
                 let pairs_err = if matches!(tool, Some(Tool::PointPairs(_))) && app.picked_pairs().len() >= 3 {
                     scancraft_align::fit_pairs(&app.picked_pairs()).err().map(|e| e.to_string())
@@ -711,6 +732,83 @@ pub fn properties(app: &mut ScanCraftApp, ctx: &egui::Context, bounds: Rect) -> 
                     _ => {}
                 }
             }
+        });
+    });
+    resp.response.rect
+}
+
+/// The × of the Scan stage's right card: one part per press, the one the title names. Closing
+/// the AI Mask must not drop the Pass finished choices (Continue, New Pass), and the other way
+/// round; the mask itself is a setting and stays on (the dock says so).
+pub(crate) fn close_scan_card(app: &mut ScanCraftApp) {
+    if scan_strip_visible(app) {
+        app.strip_dismissed = true;
+    } else {
+        app.ai_mask_open = false;
+    }
+}
+
+/// Whether the Scan stage's Pass finished card has a strip to show (the pass just captured, or
+/// the marker map just recorded) and was not closed.
+pub(crate) fn scan_strip_visible(app: &ScanCraftApp) -> bool {
+    if app.strip_dismissed || app.capture != Capture::Idle {
+        return false;
+    }
+    let Some(last) = &app.last_capture else { return false };
+    last.map.is_some() || last.pass.is_some_and(|id| app.passes.iter().any(|p| p.id == id))
+}
+
+/// Width of the inspector card.
+pub const INSPECTOR_WIDTH: f32 = 280.0;
+
+/// The inspector card: the selected pass, the merged model or a selected keyframe, floating next
+/// to the left column. It opens on request (Details… in the browser, a frame row) and by itself
+/// only on the Align stage for a pass with a problem (a guess, weakly held); never over a tool.
+pub fn inspector(app: &mut ScanCraftApp, ctx: &egui::Context, bounds: Rect) -> Rect {
+    if app.stage == Stage::Align && app.tool.is_none() && app.inspector_auto_for != app.selection {
+        if let Some(Node::Pass(id)) = app.selection {
+            let problem = app.passes.iter().find(|p| p.id == id).is_some_and(|p| p.meta.alignment.doubt().is_some() || p.meta.alignment.quality().is_some_and(|q| q.weak));
+            if problem {
+                app.inspector_open = true;
+                app.inspector_auto_for = app.selection;
+            }
+        }
+    }
+    let node = match app.selection {
+        Some(n @ (Node::Pass(_) | Node::Merged | Node::Frame(..))) => n,
+        _ => {
+            // A selection with no inspector (results, mesh, device) ends the request: the card must
+            // not come back by itself for the next pass that is selected.
+            app.inspector_open = false;
+            return Rect::NOTHING;
+        }
+    };
+    if !app.inspector_open || app.tool.is_some() {
+        return Rect::NOTHING;
+    }
+    let t = Tokens::get();
+    let max_h = bounds.height().max(80.0);
+    let (icon, title) = match node {
+        Node::Frame(_, id) => ("point", format!("Frame {id}")),
+        Node::Merged => ("combine", "Merged model".to_string()),
+        _ => ("capture", "Selected pass".to_string()),
+    };
+    let resp = egui::Area::new(egui::Id::new("inspector_card")).fixed_pos(bounds.min).order(egui::Order::Middle).show(ctx, |ui| {
+        kit::frame(Surface::Feature).show(ui, |ui| {
+            ui.set_width(INSPECTOR_WIDTH - 2.0);
+            ui.set_max_height(max_h);
+            ui.spacing_mut().item_spacing.y = 0.0;
+            if kit::dialog_header(ui, icon, &title, true) {
+                app.inspector_open = false;
+            }
+            egui::ScrollArea::vertical().auto_shrink([false, true]).max_height((max_h - t.form_header_height - 2.0).max(40.0)).show(ui, |ui| {
+                egui::Frame::NONE.inner_margin(Margin { left: 12, right: 12, top: 8, bottom: 10 }).show(ui, |ui| {
+                    kit::scope(ui, |ui| match node {
+                        Node::Frame(pass, id) => frame_body(app, ui, pass, id),
+                        _ => selection_section(app, ui),
+                    });
+                });
+            });
         });
     });
     resp.response.rect
@@ -1504,27 +1602,21 @@ fn export_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     kit::note(ui, &format!("Saves to {}", app.export_target().display()));
 }
 
+/// The tool card's body when no tool is open: the Connect stage's scanner card, the Scan stage's
+/// Pass finished card (and the AI Mask section when its ribbon button is on), or an Align
+/// proposal waiting for a decision. Everything else the stage says is in the context dock.
 fn stage_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     match app.stage {
         Stage::Connect => connect_body(app, ui),
-        Stage::Scan => scan_body(app, ui),
-        Stage::Align => align_body(app, ui),
-        Stage::Clean => clean_body(app, ui),
-        Stage::Mesh => mesh_body(app, ui),
-        Stage::Export => {
-            export_form(app, ui);
-            ui.add_space(Tokens::get().space_8);
-            let format = app.settings.export_format;
-            let blocked = app.tool_blocked(Tool::Export(format));
-            if kit::wide_button(ui, "Export", Button::Primary, blocked.is_none()).on_hover_text(blocked.unwrap_or("Export as the chosen format")).clicked() {
-                app.run_tool(Tool::Export(format));
-            }
-            if let Some(reason) = blocked {
-                kit::note(ui, reason);
+        Stage::Scan => {
+            crate::ui_setup::pass_strip(app, ui);
+            if app.ai_mask_open {
+                crate::ui_ai::scan_live_ai_controls(app, ui);
             }
         }
+        Stage::Align => align_body(app, ui),
+        Stage::Clean | Stage::Mesh | Stage::Export => {}
     }
-    selection_section(app, ui);
 }
 
 fn connect_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
@@ -1598,115 +1690,9 @@ fn connect_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     }
 }
 
-fn scan_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
-    let t = Tokens::get();
-    let live = app.capture != Capture::Idle;
-
-    // What the last Stop left (the pass strip), the setup in one summary with the button that
-    // opens the Scan Setup dialog, and the extras that stay in the card.
-    crate::ui_setup::pass_strip(app, ui);
-    crate::ui_setup::next_pass_row(app, ui);
-    crate::ui_setup::summary_block(app, ui);
-    crate::ui_marker_maps::marker_map_status(app, ui);
-    if app.connection.is_none() {
-        kit::note(ui, "Connect a scanner to see what it offers and to capture.");
-    } else if let Some(reason) = app.mode_blocked() {
-        kit::status_line(ui, &reason, t.warning);
-    }
-    ui.add_space(t.space_4);
-
-    // Exposure, gain and depth range live in the camera view, next to the image they change.
-    // Collapse the duplicate summary whenever Camera View is actually visible (`show_inset` with a
-    // connected scanner), and re-expand it when Camera View is hidden so "Show Camera View" is
-    // reachable (M6). Manual clicks on the section header still work until `inset_shown` changes.
-    let inset_shown = app.show_inset && app.connection.is_some();
-    sync_camera_section_open(ui, inset_shown);
-    kit::section(ui, "camera_summary", "Camera", !inset_shown, |ui| {
-        let exposure = match app.connection.as_ref().map(|c| c.capabilities.manual_exposure) {
-            Some(false) => "automatic".to_string(),
-            _ if matches!(app.camera_control(), CameraControl::Preset { .. }) => "preset".to_string(),
-            _ => format!("{:.2} ms, gain {}", app.scan_config.depth_exposure_us as f32 / 1000.0, app.scan_config.depth_gain),
-        };
-        kit::row(ui, "Exposure", |ui| kit::value_text(ui, &exposure, true));
-        if let Some(laser) = laser_summary(app) {
-            kit::row(ui, "Laser", |ui| kit::value_text(ui, &laser, true));
-        }
-        kit::row(ui, "Depth", |ui| kit::value_text(ui, &format!("{:.0}–{:.0} mm", app.settings.min_mm, app.settings.max_mm), true));
-        if app.connection.is_some() {
-            let buttons = match app.step_target() {
-                Some(target) => format!("Scanner + / − change: {}", target.label()),
-                None => "Scanner + / −: none in this mode".to_string(),
-            };
-            kit::note(ui, &buttons);
-        }
-        let note = if app.connection.is_some() { "Set these in the Camera View at the bottom left." } else { "Set these in the Camera View once a scanner is connected." };
-        kit::note(ui, note);
-        if app.connection.is_some() && !app.show_inset && kit::wide_button(ui, "Show Camera View", Button::Normal, true).clicked() {
-            app.show_inset = true;
-        }
-    });
-    crate::ui_ai::scan_live_ai_controls(app, ui);
-    kit::section(ui, "density", "Density", false, |ui| {
-        ui.add_enabled_ui(!live, |ui| {
-            let s = &mut app.settings;
-            let mut budget_m = s.point_budget as f32 / 1e6;
-            if kit::slider_row(ui, "Budget", &mut budget_m, 0.5..=10.0, 1, "M pts").changed() {
-                s.point_budget = (budget_m * 1e6) as usize;
-            }
-        });
-    });
-    ui.add_space(t.space_8);
-}
-
-/// Syncs the persisted open state of the Scan card's `Camera` section whenever `inset_shown`
-/// changes (including on first render of a session, so an old persisted `true` does not override
-/// M6). Between transitions the user's manual clicks on the section header are preserved.
-fn sync_camera_section_open(ui: &egui::Ui, inset_shown: bool) {
-    let section_id = ui.make_persistent_id("camera_summary");
-    let last_id = ui.make_persistent_id("camera_summary_last_inset");
-    ui.ctx().data_mut(|data| {
-        if data.get_temp::<bool>(last_id) != Some(inset_shown) {
-            data.insert_temp(last_id, inset_shown);
-            data.insert_persisted(section_id, !inset_shown);
-        }
-    });
-}
-
 /// Hover text of Continue Pass: it is for an object that has not moved.
 pub(crate) const CONTINUE_HELP: &str =
-    "Capture more into this pass. Only if the object has not moved: the scanner first finds its place on the scanned part (nothing is added until it does). If you moved the object, start a new pass with Object moved.";
-
-/// Start / Stop Capture: pinned under the Scan Settings card's scroll area, so it never scrolls out.
-fn capture_button(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
-    let connected = app.connection.is_some();
-    match app.capture {
-        Capture::Idle => {
-            let blocked = app.start_blocked();
-            if connected {
-                let text = match &blocked {
-                    Some(why) => why.clone(),
-                    None => "Space starts a new pass with the setup above.".to_string(),
-                };
-                let t = Tokens::get();
-                ui.add(egui::Label::new(egui::RichText::new(text).size(t.font_small).color(if blocked.is_some() { t.warning } else { t.form_dim })).wrap());
-                ui.add_space(t.space_4);
-            }
-            let r = kit::wide_button(ui, "Start Capture", Button::Primary, connected);
-            let r = if connected { r } else { r.on_hover_text("Connect a scanner first") };
-            if r.clicked() {
-                app.start_scan_from_ui();
-            }
-        }
-        Capture::Running | Capture::Paused | Capture::Starting => {
-            if kit::wide_button(ui, "Stop Capture", Button::Normal, true).clicked() {
-                app.stop_scan();
-            }
-        }
-        Capture::Stopping => {
-            kit::wide_button(ui, "Stopping…", Button::Normal, false);
-        }
-    }
-}
+    "Capture more into this pass. Only if the object has not moved: the scanner first finds its place on the scanned part (nothing is added until it does). If you moved the object, start a new pass: it is a fresh scan.";
 
 /// The name of pass `id`, for reports.
 fn pass_name(app: &ScanCraftApp, id: u32) -> String {
@@ -2012,120 +1998,6 @@ fn align_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
         }
         return;
     }
-    let placed = app.passes.iter().filter(|p| p.meta.alignment.is_placed()).count();
-    let unaligned: Vec<String> = app.passes.iter().filter(|p| p.meta.alignment == AlignState::Unaligned).map(|p| p.name.clone()).collect();
-    let reference = app.reference_pass().and_then(|id| app.passes.iter().find(|p| p.id == id)).map(|p| p.name.clone());
-    kit::row_with_response(ui, "Reference", |ui| kit::value_text(ui, &dash(reference), false)).1.on_hover_text(
-        "The pass that defines the project frame: the other passes are placed relative to it. Make Reference in a pass's context menu changes it.",
-    );
-    kit::row(ui, "Aligned", |ui| kit::value_text(ui, &format!("{placed} of {}", app.passes.len()), false));
-    if !unaligned.is_empty() {
-        kit::row(ui, "To align", |ui| kit::value_text(ui, &unaligned.join(", "), false));
-    }
-    let guesses: Vec<String> = app.passes.iter().filter(|p| p.meta.alignment.doubt().is_some()).map(|p| p.name.clone()).collect();
-    if !guesses.is_empty() {
-        let (passes, it) = if guesses.len() == 1 { ("this pass", "it") } else { ("these passes", "them") };
-        ui.scope(|ui| kit::status_line(ui, &format!("Placed by a guess: {} · check {it} before Merge", guesses.join(", ")), t.warning))
-            .response
-            .on_hover_text(format!("Another placement fits almost as well for {passes}, or an alternative placement was accepted. Select a pass for details; Point Pairs or a clear Align Pass result decides it."));
-    }
-    ui.add_space(t.space_4);
-    if app.passes.len() < 2 {
-        kit::note(ui, "Capture another pass (flip the object, or keep it in place and choose Same position) to align it here.");
-    } else if !unaligned.is_empty() {
-        kit::note_with_tip(
-            ui,
-            "Align All places every pass at once. Each result is previewed before it is accepted.",
-            "Also works for inside and outside scans of a shell. Align Pass places the selected pass; use Point Pairs when the automatic result is wrong.",
-        );
-    } else {
-        kit::note(ui, "All passes are aligned. Refine All spreads the remaining errors; Merge fuses the included passes into one model.");
-    }
-    ui.add_space(t.space_6);
-    let blocked = app.align_all_blocked();
-    if kit::wide_button(ui, "Align All", if unaligned.is_empty() { Button::Normal } else { Button::Primary }, blocked.is_none()).on_hover_text(blocked.unwrap_or("Align every pass against every other and place them all from the reference")).clicked() {
-        app.align_all();
-    }
-    kit::section(ui, "isolation_settings", "Object", true, |ui| {
-        let mut whole = app.settings.whole_scene;
-        if kit::checkbox(ui, "Use whole scene", &mut whole).on_hover_text("Turn on if the object itself is cut off. When off, no fit may push one pass below another's table.").changed() {
-            app.settings.whole_scene = whole;
-        }
-        let note = if whole {
-            "Alignment and Merge use everything the passes saw, the table included."
-        } else {
-            "Alignment and Merge use the object only, without the table and loose fragments."
-        };
-        kit::note(ui, note);
-    });
-    kit::section(ui, "merge_settings", "Merge", true, |ui| {
-        kit::checkbox(ui, "Remove outliers", &mut app.settings.merge_outliers);
-        ui.add_enabled_ui(app.settings.merge_outliers, |ui| {
-            kit::slider_row(ui, "Threshold", &mut app.settings.merge_sigma, 1.0..=5.0, 1, "σ");
-        });
-        kit::note_with_tip(
-            ui,
-            "Where passes overlap, the more accurate one wins.",
-            "Laser > Full-field HD > VCSEL; set a pass's Merge weight in its properties. Single observations without surface around them are dropped.",
-        );
-    });
-    if let Some(s) = app.tracking.as_ref().filter(|_| app.capture != Capture::Idle) {
-        kit::section(ui, "live_tracking", "Live tracking", false, |ui| {
-            kit::row(ui, "State", |ui| kit::value_text(ui, &format!("{:?}", s.state), false));
-            kit::row(ui, "RMS error", |ui| kit::value_text(ui, &format!("{:.2} mm", s.rmse_mm), false));
-        });
-    }
-}
-
-fn clean_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
-    let t = Tokens::get();
-    let targets = app.clean_targets();
-    let label = app.clean_targets_label();
-    kit::row(ui, "Works on", |ui| kit::value_text(ui, &label, targets.is_empty()));
-    kit::row(ui, "Points", |ui| kit::value_text(ui, &thousands(app.clean_len()), targets.is_empty()));
-    let cleaned = app.passes.iter().filter(|p| p.is_cleaned()).count();
-    kit::row(ui, "Cleaned", |ui| kit::value_text(ui, &format!("{cleaned} of {} passes", app.passes.len()), false));
-    ui.add_space(t.space_6);
-    kit::note_with_tip(
-        ui,
-        "Tools work on each shown pass separately; hidden passes are left alone.",
-        "Hide the others (eye in the browser) to work on one pass. Isolate Object needs exactly one shown pass and keeps the object, dropping the table, marker blocks and loose fragments. Clean each pass, then align them.",
-    );
-    // The automatic object choice is previewed (red points Merge leaves out): make it this
-    // pass's object, or keep the whole pass, instead of leaving only the preview to read.
-    if let Some(id) = app.auto_isolation_pass() {
-        let name = app.pass_name(id);
-        ui.add_space(t.space_6);
-        kit::section_heading(ui, "Object");
-        kit::row(ui, "Pass", |ui| kit::value_text(ui, &name, false));
-        kit::note(ui, "Merge uses the automatic choice if nothing is pressed.");
-        // A doubtful choice is not painted red (the wording cannot call it an error), so the card
-        // says why the view shows no red.
-        if app.shown_proposal().and_then(|p| p.part(crate::model::CleanTarget::Pass(id))).is_some_and(|part| part.unsure) {
-            kit::note(ui, "Not sure what the object is here, so its points keep the normal colours. Accept the choice, or keep the whole pass.");
-        }
-        let why = app.edit_blocked();
-        let mut accept = false;
-        let mut keep = false;
-        if kit::wide_button(ui, "Accept", Button::Primary, why.is_none())
-            .on_hover_text(why.unwrap_or("Make the automatic choice this pass's object: Merge takes exactly the points kept"))
-            .clicked()
-        {
-            accept = true;
-        }
-        if kit::wide_button(ui, "Keep Whole Pass", Button::Normal, why.is_none())
-            .on_hover_text(why.unwrap_or("The pass holds only the object: Merge takes every point"))
-            .clicked()
-        {
-            keep = true;
-        }
-        if accept {
-            app.accept_auto_isolation(id);
-        }
-        if keep {
-            app.keep_whole_pass(id);
-        }
-    }
 }
 
 /// Make Solid's offset summary, one short line per item with the full reason in a tooltip (the
@@ -2141,24 +2013,6 @@ pub(crate) fn offsets_section(app: &ScanCraftApp, ui: &mut egui::Ui) {
             row.on_hover_text(tip);
         }
     }
-}
-
-fn mesh_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
-    let t = Tokens::get();
-    let a = app.mesh.as_ref().map(|m| m.analysis.clone());
-    kit::row(ui, "Vertices", |ui| kit::value_text(ui, &dash(a.as_ref().map(|a| thousands(a.vertex_count))), a.is_none()));
-    kit::row(ui, "Triangles", |ui| kit::value_text(ui, &dash(a.as_ref().map(|a| thousands(a.triangle_count))), a.is_none()));
-    kit::row(ui, "Area", |ui| kit::value_text(ui, &dash(a.as_ref().map(|a| format!("{:.1} cm²", a.surface_area_mm2 / 100.0))), a.is_none()));
-    kit::row(ui, "Volume", |ui| kit::value_text(ui, &dash(a.as_ref().filter(|a| a.is_watertight).map(|a| format!("{:.1} cm³", a.volume_mm3 / 1000.0))), a.as_ref().is_none_or(|a| !a.is_watertight)));
-    kit::row(ui, "Watertight", |ui| kit::value_text(ui, &dash(a.as_ref().map(|a| if a.is_watertight { "Yes".into() } else { format!("No · {} open edges", thousands(a.open_edges)) })), a.is_none()));
-    ui.add_space(t.space_6);
-    if a.as_ref().is_some_and(|a| !a.is_watertight && a.open_edges > 0) {
-        kit::note_with_tip(ui, "Open edges include the border of the scan.", "The outer edge of an open scan counts as open edges. Fill Holes keeps the largest opening (the border) unless you turn that off; Make Solid closes the part.");
-    }
-    if a.is_none() {
-        kit::note(ui, "Reconstruct builds a surface from the merged model when it is shown, else from the shown passes.");
-    }
-    offsets_section(app, ui);
 }
 
 /// Facts about the browser selection, below the stage settings.
@@ -2479,8 +2333,8 @@ fn laser_rows(app: &mut ScanCraftApp, ui: &mut egui::Ui, target: Option<StepTarg
 }
 
 #[cfg(test)]
-pub(crate) fn mesh_card_for_test(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
-    mesh_body(app, ui);
+pub(crate) fn offsets_card_for_test(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
+    offsets_section(app, ui);
 }
 
 /// A tool's form, drawn headless for layout tests.
@@ -2566,32 +2420,5 @@ mod tests {
         assert_eq!(short, None, "a short name needs no tooltip");
         assert_eq!(narrow.as_deref(), Some(long), "a path wider than the field shows all of it on hover");
         assert_eq!(roomy, None, "a field that fits the path needs no tooltip");
-    }
-
-    #[test]
-    fn camera_section_collapses_when_inset_shown_and_expands_when_hidden() {
-        let ctx = egui::Context::default();
-        scancraft_ui::fonts::install(&ctx);
-        let run = |inset_shown: bool, manual_override: Option<bool>| -> bool {
-            let mut open = false;
-            let _ = crate::test_frame::run_ui(&ctx, egui::RawInput::default(), |ui| {
-                let id = ui.make_persistent_id("camera_summary");
-                if let Some(v) = manual_override {
-                    ui.ctx().data_mut(|d| d.insert_persisted(id, v));
-                }
-                sync_camera_section_open(ui, inset_shown);
-                open = ui.ctx().data_mut(|d| d.get_persisted::<bool>(id)).unwrap_or(!inset_shown);
-            });
-            open
-        };
-        // Even if an older session persisted "camera_summary" = true, opening with Camera View
-        // visible collapses it (M6).
-        assert!(!run(true, Some(true)));
-        // A manual click opening it stays open while Camera View remains visible.
-        assert!(run(true, Some(true)));
-        // Hiding Camera View expands the section so "Show Camera View" is reachable.
-        assert!(run(false, None));
-        // Showing Camera View again collapses it.
-        assert!(!run(true, None));
     }
 }

@@ -68,7 +68,7 @@ What the app does with an imported file (`apps/scancraft/src/imports.rs`, `scanc
 4. Reads `marker_framework.mkf` from the same folder, if present, as the pass's marker map
    (Revopoint's format; only useful if the export came with it). A broken marker file only warns.
 5. Makes the file one *pass*. Several exported files become several passes you can align: Align
-   All for a moving scanner, Same Position for a turntable scan, or Point Pairs / datums for
+   All for a moving scanner, Align Pass for a turntable scan, or Point Pairs / datums for
    scans without overlap.
 
 How to find the export that works best:

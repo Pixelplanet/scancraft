@@ -50,6 +50,7 @@ mod single_instance;
 mod storage;
 mod stream_status;
 mod ui_ai;
+mod ui_dock;
 mod ui_history;
 mod ui_marker_maps;
 mod ui_orient;
@@ -443,6 +444,12 @@ impl ScanCraft {
         if esc {
             if app.display_menu {
                 app.display_menu = false;
+            } else if app.tool.is_none() && app.inspector_open {
+                app.inspector_open = false;
+            } else if app.tool.is_none() && app.stage == Stage::Scan && (app.ai_mask_open || ui_panels::scan_strip_visible(app)) {
+                ui_panels::close_scan_card(app);
+            } else if app.tool.is_none() && app.stage == Stage::Connect && app.scanner_card_open {
+                app.scanner_card_open = false;
             } else {
                 app.close_tool();
             }

@@ -109,7 +109,7 @@ impl ScanCraftApp {
     /// A capture starts (a new pass or Continue; call it after the start hid what does not line
     /// up): the view is the app's to frame until the user moves it. When nothing is shown (a new
     /// pass in its own frame) it is framed on its first points. When something is (Continue, a
-    /// Same Position pass on the placed passes, a Global Marker pass on a shared map) the view
+    /// Global Marker pass on a shared map) the view
     /// the user had is kept and only reframed once the scan grows well past what is shown now,
     /// so the start itself never moves the view.
     pub(crate) fn begin_view_follow(&mut self) {

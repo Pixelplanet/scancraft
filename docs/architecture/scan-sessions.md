@@ -18,24 +18,20 @@ Status: adopted 2026-11-01 after review. This is the model the scan-mode work bu
 1. **One pass = one scan mode.** Changing light source, tracking mode, object preset or colour on/off ends the pass. Reasons: the device needs ~2 s to switch stream formats; modes differ in resolution, noise, calibration set (laser modes use the *blue* calibration, the others *red*), and tracking method (laser lines cannot track by geometry on the POP 4). Revo Scan also fixes the mode per scan.
 2. **Exposure, gain, depth window** may change inside a pass (they don't change what the data is).
    **Pause / continue** keeps the pass (same mode, same tracker). **Continue Pass** after Stop is
-   only for an object that has not moved (if it moved, start a new pass with Object moved): the
+   only for an object that has not moved (if it moved, start a new pass): the
    capture first *locates* the scanner on the pass's data (its markers in Marker modes, its
    surface in Feature / Color, confirmed by a second fit from an independent start) and fuses
    nothing until it has; it never carries on from the last pose.
-3. **A new pass starts in one of two ways:**
-   - **Object moved** (flipped, repositioned): the pass gets its own frame; it is *unaligned* until the user aligns it.
-   - **Same position** (object untouched): the new pass first locates itself in the project
-     frame, then captures there. This is how a user "switches mode" for a detail without an alignment step. How it
-     registers depends on the new pass's tracking mode:
-     - geometry (Feature) with dense depth: re-locate against the project model;
-     - Marker / Global Marker: match observed markers against the project's marker map;
-     - laser lines are too sparse for geometric re-location and need markers;
-     - the seed is the current set-up: the placed passes back to the newest Object moved pass.
-       Same position is refused while that pass is not aligned yet (the passes before it show
-       the object where it was), and in laser modes when the set-up has fewer than 4 markers;
-     - until it locates, nothing is fused and after 5 s the status line says where to aim (or to
-       use Object moved). It never falls back to a frame of its own; Stop leaves an empty
-       unaligned pass (kept for its recording).
+3. **A new pass is always a fresh scan** (product owner, 2026-12-12; before, the Scan dock offered
+   *Object moved* / *Same position*). It gets its own frame and is *unaligned* until the user
+   places it on the Align stage (or, with Global Marker on a stored map, is in that map's frame).
+   Nothing is located on the earlier passes and the question "was the object moved?" is gone.
+   Only Continue Pass (rule 2) assumes the object has not moved. The old "Same position" start
+   (seeded tracker, the `Locating` alignment state, the set-up's markers) was removed from the
+   app; a project saved with `start: "same_position"` or alignment method `same_position` still
+   opens (the start is kept as `PassStart::SamePosition` and written back on save, but nothing
+   acts on it; the alignment method is shown as before), and the replay still understands
+   recordings of seeded sessions.
 4. **Alignment happens between passes, never inside one.** Inside a pass, tracking (+ keyframe discard) is responsible for consistency.
 5. **Outputs never destroy inputs.** Merge, mesh, texture and splat are derived; passes, keyframes and alignments stay editable.
 

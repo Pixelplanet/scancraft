@@ -61,6 +61,8 @@ pub struct RibbonButton<'a> {
     pub pressed: bool,
     /// Hover text; for a disabled button, why it is disabled.
     pub tip: &'a str,
+    /// The stage's next step: an accent outline and a semibold label while it can run.
+    pub primary: bool,
 }
 
 /// A labelled panel of buttons.
@@ -148,8 +150,35 @@ fn button_galley(painter: &Painter, label: &str, width: f32, color: Color32) -> 
     painter.layout_job(job)
 }
 
+/// What the ribbon card hands to its dock: the room it may draw in.
+pub type DockFn<'d> = &'d mut dyn FnMut(&mut Ui, Rect);
+
+/// Width the overflow button ("More") takes when buttons do not fit.
+const OVERFLOW_WIDTH: f32 = 60.0;
+
 /// The ribbon card: tab row, then the active tab's panels. Returns the clicked button's id.
 pub fn ribbon_card<'a>(ui: &mut Ui, card: Rect, tabs: &[&str], active: &mut usize, groups: &[RibbonGroup<'a>]) -> Option<&'a str> {
+    ribbon_card_with_dock(ui, card, tabs, active, groups, 0.0, None)
+}
+
+/// The room the buttons may use in a ribbon card `card_width` wide that keeps `dock_min` for its
+/// dock (the buttons yield first; what does not fit goes to the overflow menu).
+pub fn buttons_room(card_width: f32, dock_min: f32) -> f32 {
+    (card_width - dock_min).max(0.0)
+}
+
+/// [`ribbon_card`] with a dock: the free right end of the card, at least `dock_min` wide, drawn by
+/// `dock` in a child `Ui` of that room. A group that does not fit in front of the dock is never
+/// dropped silently: its buttons move into a "More" menu (disabled ones keep their reason).
+pub fn ribbon_card_with_dock<'a>(
+    ui: &mut Ui,
+    card: Rect,
+    tabs: &[&str],
+    active: &mut usize,
+    groups: &[RibbonGroup<'a>],
+    dock_min: f32,
+    dock: Option<DockFn<'_>>,
+) -> Option<&'a str> {
     let t = Tokens::get();
     paint_frame(ui.painter(), Surface::Panel, card);
     // Blank card space owns clicks so they never reach the viewport under it.
@@ -160,10 +189,20 @@ pub fn ribbon_card<'a>(ui: &mut Ui, card: Rect, tabs: &[&str], active: &mut usiz
     let mut clicked = None;
     let top = card.top() + TAB_ROW_HEIGHT;
     let mut px = card.left();
-    for group in groups {
+    let mut limit = if dock.is_some() { card.right() - dock_min } else { card.right() };
+    // Does everything fit in front of the dock? If not, the "More" button takes its room first.
+    let total: f32 = groups.iter().map(|g| panel_width(&g.buttons.iter().map(|b| button_width(&painter, b.label)).collect::<Vec<_>>()) + PANEL_GAP).sum();
+    if card.left() + total > limit {
+        limit -= OVERFLOW_WIDTH;
+    }
+    let mut overflow: Vec<&RibbonButton<'a>> = Vec::new();
+    for (gi, group) in groups.iter().enumerate() {
         let widths: Vec<f32> = group.buttons.iter().map(|b| button_width(&painter, b.label)).collect();
         let width = panel_width(&widths);
-        if px + width > card.right() {
+        if px + width > limit {
+            for g in &groups[gi..] {
+                overflow.extend(g.buttons.iter());
+            }
             break;
         }
         let buttons_width = widths.iter().sum::<f32>() + widths.len().saturating_sub(1) as f32 * BUTTON_GAP;
@@ -175,6 +214,9 @@ pub fn ribbon_card<'a>(ui: &mut Ui, card: Rect, tabs: &[&str], active: &mut usiz
             let resp = ui.interact(whole, ui.id().with(("ribbon_cmd", b.id)), if b.enabled { Sense::click() } else { Sense::hover() });
             if b.enabled && (resp.is_pointer_button_down_on() || b.pressed) {
                 painter.rect(whole, t.radius_sm, t.accent_soft, Stroke::new(1.0, t.accent), egui::StrokeKind::Inside);
+            } else if b.enabled && b.primary {
+                let fill = if resp.hovered() { t.hover } else { Color32::TRANSPARENT };
+                painter.rect(whole, t.radius_sm, fill, Stroke::new(1.5, t.accent), egui::StrokeKind::Inside);
             } else if resp.hovered() && b.enabled {
                 painter.rect_filled(whole, t.radius_sm, t.hover);
             }
@@ -205,6 +247,35 @@ pub fn ribbon_card<'a>(ui: &mut Ui, card: Rect, tabs: &[&str], active: &mut usiz
         // The separator after each panel.
         painter.vline(px, (top + 6.0)..=(top + GROUP_HEIGHT - 6.0), t.control_border_stroke(t.border.lerp_to_gamma(t.toolbar, 0.25)));
         px += PANEL_GAP;
+    }
+    if !overflow.is_empty() {
+        let r = Rect::from_min_size(pos2(px + 2.0, top + 2.0), vec2(OVERFLOW_WIDTH - 6.0, BUTTON_HEIGHT));
+        let resp = ui.interact(r, ui.id().with("ribbon_overflow"), Sense::click());
+        if resp.hovered() {
+            painter.rect_filled(r, t.radius_sm, t.hover);
+        }
+        centred_text(&painter, pos2(r.center().x, r.top() + 22.0), "\u{2026}", FontId::proportional(t.font_heading), t.text);
+        centred_text(&painter, pos2(r.center().x, r.top() + 42.0), "More", FontId::proportional(t.font_body), t.text);
+        px += OVERFLOW_WIDTH;
+        let resp = resp.on_hover_text("More commands");
+        egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClick).show(|ui| {
+            for b in &overflow {
+                let item = ui.add_enabled(b.enabled, egui::Button::new(b.label));
+                let item = item.on_hover_text(if b.tip.is_empty() { b.label } else { b.tip });
+                let item = if b.enabled { item } else { item.on_disabled_hover_text(b.tip) };
+                if item.clicked() {
+                    clicked = Some(b.id);
+                }
+            }
+        });
+    }
+    if let Some(dock) = dock {
+        let room = Rect::from_min_max(pos2(px + 6.0, top + 2.0), pos2(card.right() - 6.0, card.bottom() - 4.0));
+        if room.width() > 40.0 {
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(room).layout(egui::Layout::top_down(egui::Align::Min)));
+            child.set_clip_rect(room.intersect(ui.clip_rect()));
+            dock(&mut child, room);
+        }
     }
     clicked
 }
@@ -252,6 +323,43 @@ mod tests {
         assert_eq!(cards.ribbon.left(), cards.workspace.right() + SHELL_GAP);
         assert_eq!(cards.ribbon.right(), 1200.0 - SHELL_GAP);
         assert_eq!(cards.ribbon.height(), RIBBON_HEIGHT);
+    }
+
+    fn button(id: &'static str, label: &'static str) -> RibbonButton<'static> {
+        RibbonButton { id, icon: "box", label, enabled: true, pressed: false, tip: "", primary: false }
+    }
+
+    /// The dock's room and whether the "More" button was drawn, for a card `width` wide.
+    fn dock_room(width: f32, dock_min: f32) -> (f32, bool) {
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx);
+        let groups: Vec<RibbonGroup> = (0..4)
+            .map(|g| RibbonGroup { label: "Group", buttons: vec![button(["a", "b", "c", "d"][g], "Alpha"), button(["e", "f", "g", "h"][g], "Beta")] })
+            .collect();
+        let tabs = ["One", "Two"];
+        let mut room = Rect::NOTHING;
+        let mut active = 0;
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(width + 20.0, 200.0));
+        let out = crate::test_frame::run_ui(&ctx, egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let card = Rect::from_min_size(pos2(10.0, 10.0), vec2(width, RIBBON_HEIGHT));
+            let mut dock = |_ui: &mut Ui, r: Rect| room = r;
+            ribbon_card_with_dock(ui, card, &tabs, &mut active, &groups, dock_min, Some(&mut dock));
+        });
+        let more = out.shapes.iter().any(|c| format!("{:?}", c.shape).contains("More"));
+        (room.width(), more)
+    }
+
+    #[test]
+    fn the_dock_keeps_its_least_width_and_the_buttons_give_way_to_a_more_menu() {
+        // Wide card: every button fits in front of the dock, no More button.
+        let (w, more) = dock_room(1400.0, 300.0);
+        assert!(w >= 300.0, "{w}");
+        assert!(!more, "everything fits");
+        // Narrow card: the dock still has its least width; the buttons that do not fit are
+        // reachable through More, never dropped.
+        let (w, more) = dock_room(640.0, 300.0);
+        assert!(w >= 300.0 - 70.0, "the dock keeps (almost) its least width: {w}");
+        assert!(more, "buttons that do not fit go to More");
     }
 
     #[test]

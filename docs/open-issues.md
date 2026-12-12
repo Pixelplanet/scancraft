@@ -90,7 +90,7 @@ both and Undo restores them; Reset Cleaning keeps a hidden pass hidden. Tests:
 
 ### 1.2 A cleaned pass is ignored when the next pass starts at "Same Position" (medium)
 
-**Done 2026-11-25.** `seed_tracker` has an `Edited` arm (the cleaned surface as points, the kept
+**Done 2026-11-25; moot since 2026-12-12** (the Same Position start was removed from the app: every new pass is a fresh scan, see `docs/reports/main-layout/proposal.md` §13). `seed_tracker` had an `Edited` arm (the cleaned surface as points, the kept
 keyframes as views); a failed seed now says the pass starts unaligned. Test
 `a_cleaned_pass_seeds_a_same_position_pass`.
 

@@ -474,9 +474,9 @@ pub fn ai_segment_form(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
 /// needs a click before anything is captured.
 pub fn scan_live_ai_controls(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get();
-    // Open when the models are installed, and while a mask is left on without them (its way out).
-    let open = app.ai_status.ready || app.settings.live_ai_segment;
-    kit::section(ui, "live_ai", "AI Mask (Experimental)", open, |ui| {
+    // The card holds nothing else of the AI mask, so its section is always open (without the
+    // models it is the way to install them, or to turn a mask left on off).
+    kit::section(ui, "live_ai", "AI Mask (Experimental)", true, |ui| {
         if !app.ai_status.ready {
             kit::note(ui, &format!("The AI models are not installed. {PURPOSE_SENTENCE} {DOWNLOAD_SENTENCE}"));
             // A mask left on cannot run without the models, and every frame is held then: the
