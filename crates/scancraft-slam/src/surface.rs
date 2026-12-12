@@ -52,6 +52,15 @@ pub struct SurfaceFilter {
     /// the plain merge stacked them as separate layers, a band about 1 mm thick
     /// (`Tracker::use_dense_marker_fusion`). Averaging along the normal makes one layer whose
     /// noise falls with every frame, like a TSDF does.
+    ///
+    /// With it on, the observation joins the surfel that is **laterally nearest** among those
+    /// whose height is within a band of it ([`MERGE_BAND_FRACTION`] of this distance, widened to
+    /// [`MERGE_SLACK_MM`] beyond the surfel nearest in height), *before* any nearest-in-3D rule.
+    /// The 3D rule first sorted observations by height into surfels a fraction of a millimetre
+    /// apart (each new observation joins the surfel its own noise put it nearest to), so the
+    /// surfels kept a scatter of 0.1 mm however many frames they had seen (2026-12-12:
+    /// `tests/fine_relief_fusion.rs`, 0.16 mm relief, depth/noise 1.4 against 11 for the plain mean
+    /// of the same points; now about 6).
     pub merge_along_normal_mm: f32,
     /// A surfel is output only once this many observations merged into it (`0` or `1`: off),
     /// *in addition to* confidence or support. Dense marker-placed depth sets it so that a
@@ -310,7 +319,8 @@ impl SurfaceModel {
     }
 
     /// Adds one observation (world frame); `view_cos` is |cos| of the angle between the observed
-    /// normal and the viewing ray. Merges into the nearest surfel within one voxel size. Returns
+    /// normal and the viewing ray. Merges into the nearest surfel within one voxel size (with
+    /// [`SurfaceFilter::merge_along_normal_mm`] on: into the surfel its column rule picks). Returns
     /// the index of a newly created surfel.
     pub fn insert(&mut self, position: Vec3, normal: Vec3, view_cos: f32) -> Option<usize> {
         self.insert_observed(position, normal, view_cos, None)
@@ -384,10 +394,16 @@ impl SurfaceModel {
 
     /// The surfel an observation belongs to under [`SurfaceFilter::merge_along_normal_mm`]: one
     /// facing the same way (normals within 60 degrees), at most the merge distance from the
-    /// observation along its own normal and at most one voxel across it; the closest by
-    /// `across^2 + (along * voxel / distance)^2`. `None` with the rule off or nothing in reach.
-    /// Searches the 3 x 3 x 3 voxels around the observation and the 7-voxel crosses around the
-    /// points one voxel apart along the observed normal, out to the merge distance.
+    /// observation along the surfel's normal and at most one voxel across it. Among those, the
+    /// one **laterally** nearest wins when its height is within the band (a share of the merge
+    /// distance, [`MERGE_BAND_FRACTION`], or [`MERGE_SLACK_MM`] beyond the candidate nearest in
+    /// height); surfels beyond that are other layers and are only used when nothing is in the
+    /// band. `None` with the rule off or nothing in reach.
+    ///
+    /// Searches the 3 x 3 x 3 voxels around the observation (a second ring if they hold no
+    /// surfel), then the 7-voxel crosses around the points one voxel apart along the normal of the
+    /// nearest surfel found there (the observed normal only when there is none: it is noisy),
+    /// first out to the band, and on to the merge distance only when nothing is inside it.
     fn merge_along_normal(&self, position: Vec3, normal: Vec3) -> Option<u32> {
         let reach = self.filter.merge_along_normal_mm;
         if reach <= 0.0 {
@@ -949,6 +965,30 @@ mod tests {
             assert!(n_low > 1000 && n_high > 1000, "gap {gap}: both sheets stay ({n_low}, {n_high})");
             assert!((n_low as f32 / n_high as f32 - 1.0).abs() < 0.25, "gap {gap}: {n_low} vs {n_high}");
         }
+    }
+
+    #[test]
+    fn surface_placed_wrongly_is_still_carved_with_the_dense_rules() {
+        // The real plane, seen five times; a wrong sheet 4 mm in front of it (a frame with a bad
+        // pose), seen three times. Later views see through the wrong sheet but not through the
+        // plane: the sheet goes after as many views as it has confidence, the plane stays.
+        let mut m = SurfaceModel::new(0.5, dense_rules(2.0, 3));
+        for _ in 0..5 {
+            patch(&mut m, Vec3::new(0.0, 100.0, 0.0), 30, 0.6);
+        }
+        for _ in 0..3 {
+            patch(&mut m, Vec3::new(0.0, 96.0, 0.0), 30, 0.6);
+        }
+        m.refresh();
+        assert_eq!(m.len(), 1800, "both sheets are output before the carve");
+        let mut removed = 0;
+        for _ in 0..3 {
+            removed += m.carve(|p| p.y < 98.0);
+            m.refresh();
+        }
+        assert_eq!(removed, 900, "the wrong sheet is carved");
+        assert_eq!(m.len(), 900, "the plane stays");
+        assert!(m.points().iter().all(|p| p.position[1] > 99.0));
     }
 
     #[test]

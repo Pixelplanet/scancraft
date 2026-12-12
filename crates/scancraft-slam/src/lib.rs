@@ -2975,6 +2975,128 @@ mod tests {
         (median, pose_err, tracker)
     }
 
+    /// Measurement (2026-12-12): does the marker-pose refinement ([`DenseMarkerFusion::refine`],
+    /// off by default) help or hurt fine relief once the fusion averages along the normal? A flat
+    /// face with a 0.16 mm deep groove, 120 frames with Full-field-like noise (0.2 mm per pixel)
+    /// from a scanner that creeps 3 mm, each frame's marker pose wrong by a random translation
+    /// (0.2 mm along the normal, 0.35 mm across) and a small random rotation (`rot_deg`). Prints the
+    /// depth/noise of the fused surface (0.5 mm cells, mean of the points in a cell) and the mean
+    /// translation error of the stored poses against the truth, with and without the refinement.
+    /// `cargo test --release -p scancraft-slam --lib refinement_on_fine_relief -- --ignored --nocapture`
+    #[test]
+    #[ignore = "measurement"]
+    fn refinement_on_fine_relief() {
+        struct Rng(u64);
+        impl Rng {
+            fn u(&mut self) -> f32 {
+                self.0 ^= self.0 << 13;
+                self.0 ^= self.0 >> 7;
+                self.0 ^= self.0 << 17;
+                ((self.0 >> 11) as f64 / (1u64 << 53) as f64) as f32
+            }
+            fn n(&mut self) -> f32 {
+                let (a, b) = (self.u().max(1e-9), self.u());
+                (-2.0 * a.ln()).sqrt() * (std::f32::consts::TAU * b).cos()
+            }
+        }
+        println!("refine | pose error rot (deg) | depth/noise | cell std (mm) | groove depth (mm) | mean pose error (mm) | worst pose error (mm) | kept points");
+        for rot_deg in [0.0f32, 0.1, 0.3] {
+            for refine in [None, Some((2.0, 1.0)), Some((1.0, 0.5))] {
+                let mut results = Vec::new();
+                for seed in 0..3u64 {
+                    let mut rng = Rng(0x9E3779B97F4A7C15 ^ (seed + 1) * 7919);
+                    let rules = DenseMarkerFusion { refine, ..DenseMarkerFusion::default() };
+                    let mut tracker = Tracker::new();
+                    tracker.use_dense_marker_fusion(&rules);
+                    let mut truths = Vec::new();
+                    let mut errors = Vec::new();
+                    for k in 0..120usize {
+                        let truth = Transform { translation: Vec3::new(k as f32 * 0.025, 0.0, -(k as f32) * 0.015), rotation: Quat::IDENTITY, scale: Vec3::ONE };
+                        let inv = truth.inverse();
+                        let th = rng.u() * std::f32::consts::TAU;
+                        let (c, s) = (th.cos(), th.sin());
+                        let (px, py) = (rng.u() * 0.4, rng.u() * 0.4);
+                        let mut cloud = PointCloud::new();
+                        for i in -36..=36 {
+                            for j in -36..=36 {
+                                let (a, b) = (i as f32 * 0.4 + px, j as f32 * 0.4 + py);
+                                let (x, z) = (c * a - s * b, s * a + c * b);
+                                if x.abs() > 10.0 || z.abs() > 10.0 {
+                                    continue;
+                                }
+                                // the face y = 100 (the sensor looks along +y), groove 0.16 mm deeper
+                                let y = 100.0 + if x.abs() < 1.25 { 0.16 } else { 0.0 } + rng.n() * 0.2;
+                                let q = inv.transform_point3(Vec3::new(x, y, z));
+                                let tilt = 8.0f32.to_radians();
+                                let normal = Vec3::new(rng.n() * tilt, -1.0, rng.n() * tilt).normalize();
+                                cloud.push(Point3D::new(q.to_array()).with_normal(normal.to_array()));
+                            }
+                        }
+                        let err_t = Vec3::new(rng.n() * 0.35, rng.n() * 0.2, rng.n() * 0.35);
+                        let err_r = Quat::from_scaled_axis(Vec3::new(rng.n(), rng.n(), rng.n()) * rot_deg.to_radians() / 1.7);
+                        let hint = Transform { translation: truth.translation + err_t, rotation: (truth.rotation * err_r).normalize(), scale: Vec3::ONE };
+                        truths.push(truth);
+                        errors.push(err_t.length());
+                        tracker.register_with(&cloud, None, fixed(hint));
+                    }
+                    tracker.flush();
+                    // per-cell mean of the fused points, relief height = y
+                    let pts = tracker.fused_points();
+                    let cells = 40usize;
+                    let mut sum = vec![0f64; cells * cells];
+                    let mut cnt = vec![0f64; cells * cells];
+                    for p in &pts {
+                        let (ix, iy) = (((p.position[0] + 10.0) / 0.5).floor() as isize, ((p.position[2] + 10.0) / 0.5).floor() as isize);
+                        if ix >= 0 && iy >= 0 && (ix as usize) < cells && (iy as usize) < cells {
+                            sum[iy as usize * cells + ix as usize] += p.position[1] as f64;
+                            cnt[iy as usize * cells + ix as usize] += 1.0;
+                        }
+                    }
+                    let (mut flat, mut groove) = (Vec::new(), Vec::new());
+                    for iy in 4..36 {
+                        for ix in 4..36 {
+                            let i = iy * cells + ix;
+                            if cnt[i] == 0.0 {
+                                continue;
+                            }
+                            let v = (sum[i] / cnt[i]) as f32;
+                            let x = (ix as f32 + 0.5) * 0.5 - 10.0;
+                            if x.abs() > 2.5 {
+                                flat.push(v);
+                            } else if x.abs() < 0.75 {
+                                groove.push(v);
+                            }
+                        }
+                    }
+                    let med = |v: &mut Vec<f32>| {
+                        v.sort_by(f32::total_cmp);
+                        if v.is_empty() { f32::NAN } else { v[v.len() / 2] }
+                    };
+                    let fm = med(&mut flat.clone());
+                    let sd = (flat.iter().map(|v| (v - fm).powi(2)).sum::<f32>() / flat.len().max(1) as f32).sqrt();
+                    let depth = med(&mut groove) - fm;
+                    // stored pose error against the truth, by frame order
+                    let kept: Vec<&Keyframe> = tracker.keyframes().iter().filter(|k| !k.discarded).collect();
+                    let pose_errs: Vec<f32> = kept
+                        .iter()
+                        .map(|k| (0..truths.len()).map(|i| (truths[i].translation - k.pose.translation).length()).fold(f32::INFINITY, f32::min))
+                        .collect();
+                    let mean_err = pose_errs.iter().sum::<f32>() / pose_errs.len().max(1) as f32;
+                    let worst = pose_errs.iter().cloned().fold(0.0, f32::max);
+                    results.push((depth / sd, sd, depth, mean_err, worst, pts.len()));
+                }
+                let k = results.len() as f32;
+                let avg = |f: &dyn Fn(&(f32, f32, f32, f32, f32, usize)) -> f32| results.iter().map(f).sum::<f32>() / k;
+                println!(
+                    "{} | {} | {:.2} | {:.4} | {:.3} | {:.3} | {:.3} | {:.0}",
+                    match refine { None => "off".to_string(), Some((m, d)) => format!("{m} mm / {d} deg") },
+                    rot_deg,
+                    avg(&|r| r.0), avg(&|r| r.1), avg(&|r| r.2), avg(&|r| r.3), avg(&|r| r.4), avg(&|r| r.5 as f32)
+                );
+            }
+        }
+    }
+
     #[test]
     fn marker_placed_frames_with_pose_errors_fuse_into_one_layer_with_the_dense_marker_rules() {
         // +-0.8 mm pose errors: the plain fusion keeps each frame's layer, the rules average them.
