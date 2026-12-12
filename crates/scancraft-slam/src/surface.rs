@@ -75,13 +75,11 @@ impl Default for SurfaceFilter {
 
 /// Share of the merge distance within which the height of a surfel does not matter when an
 /// observation picks its surfel: inside the band the laterally nearest one wins, so the frames of
-/// one piece of surface average into it. Beyond the band the excess costs `EXCESS_WEIGHT` times
-/// its length against the lateral distance, which keeps layers a millimetre or two apart separate.
+/// one piece of surface average into it, instead of being sorted by height into stacked surfels.
 pub const MERGE_BAND_FRACTION: f32 = 0.35;
-/// See [`MERGE_BAND_FRACTION`].
-pub const EXCESS_WEIGHT: f32 = 2.0;
-/// Added to the score of a surfel outside the band, so every surfel inside the band wins first.
-const TIER_OUTSIDE: f32 = 100.0;
+/// An observation further from every surfel than the band still joins the sheet it belongs to:
+/// all surfels within this much (mm) of the one nearest in height compete laterally.
+pub const MERGE_SLACK_MM: f32 = 0.4;
 
 /// Working distance (mm) behind the rotation term of the pose-spread rule: a change of the
 /// scanner's viewing direction by `θ` counts as `R * θ` mm of spread. 300 mm is the POP 4's
@@ -401,10 +399,9 @@ impl SurfaceModel {
         }
         let steps = (reach / self.voxel_mm).ceil() as i32;
         let across_max = self.voxel_mm * self.voxel_mm;
-        let along_scale = self.voxel_mm / reach;
         let band = MERGE_BAND_FRACTION * reach;
-        let mut best: Option<(f32, u32)> = None;
-        let consider = |i: u32, best: &mut Option<(f32, u32)>| {
+        let mut found: Vec<(f32, f32, u32)> = Vec::new(); // (across^2, |along|, surfel)
+        let mut consider = |i: u32, found: &mut Vec<(f32, f32, u32)>| {
             let s = &self.surfels[i as usize];
             if s.normal.dot(n) < 0.5 {
                 return;
@@ -418,12 +415,8 @@ impl SurfaceModel {
             if across > across_max {
                 return;
             }
-            // Inside the band only the lateral distance counts; a surfel inside always beats one
-            // outside, which is then judged by lateral distance plus how far outside it is.
-            let excess = (along.abs() - band).max(0.0);
-            let score = if excess == 0.0 { across } else { TIER_OUTSIDE + across + (EXCESS_WEIGHT * excess).powi(2) + (along * along_scale).powi(2) * 1e-3 };
-            if best.is_none_or(|(b, _)| score < b) {
-                *best = Some((score, i));
+            if !found.iter().any(|f| f.2 == i) {
+                found.push((across, along.abs(), i));
             }
         };
         const CROSS: [[i32; 3]; 7] = [[0, 0, 0], [1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]];
@@ -437,7 +430,7 @@ impl SurfaceModel {
             for dy in -1..=1 {
                 for dz in -1..=1 {
                     if let Some(&i) = self.cells.get(&[kx + dx, ky + dy, kz + dz]) {
-                        consider(i, &mut best);
+                        consider(i, &mut found);
                         let s = &self.surfels[i as usize];
                         let d = s.position.distance_squared(position);
                         if s.normal.dot(n) >= 0.5 && nearest.is_none_or(|(b, _)| d < b) {
@@ -455,11 +448,16 @@ impl SurfaceModel {
             let [kx, ky, kz] = self.key(position + axis * (k as f32 * self.voxel_mm));
             for [dx, dy, dz] in CROSS {
                 if let Some(&i) = self.cells.get(&[kx + dx, ky + dy, kz + dz]) {
-                    consider(i, &mut best);
+                    consider(i, &mut found);
                 }
             }
         }
-        best.map(|(_, i)| i)
+        // Inside the band (or within `MERGE_SLACK_MM` of the surfel nearest in height, when the
+        // whole sheet lies off the observation) only the lateral distance counts, so the frames
+        // of one piece of surface average into it. Surfels further off in height are other layers.
+        let nearest_height = found.iter().map(|f| f.1).fold(f32::INFINITY, f32::min);
+        let limit = band.max(nearest_height + MERGE_SLACK_MM);
+        found.iter().filter(|f| f.1 <= limit).min_by(|a, b| a.0.total_cmp(&b.0)).map(|f| f.2)
     }
 
     fn merge(&mut self, i: usize, position: Vec3, normal: Vec3, view_cos: f32, view: Option<View>) {
@@ -882,6 +880,59 @@ mod tests {
         patch(&mut far, Vec3::new(0.0, 102.6, 0.0), 30, 0.6);
         far.refresh();
         assert_eq!(far.len(), 1800);
+    }
+
+    /// Frames of two same-facing sheets `gap` mm apart, each pixel with `noise` mm of height
+    /// scatter and each frame with `offset` mm of common height error (cheap xorshift noise).
+    /// Returns the output surfels' (mean height, count) of the lower and the upper sheet.
+    fn two_noisy_sheets(merge_mm: f32, gap: f32, noise: f32, offset: f32, frames: usize) -> [(f32, usize); 2] {
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        let mut gauss = move || {
+            let mut u = || {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                ((state >> 11) as f64 / (1u64 << 53) as f64) as f32
+            };
+            let (a, b) = (u().max(1e-9), u());
+            (-2.0 * a.ln()).sqrt() * (std::f32::consts::TAU * b).cos()
+        };
+        let mut m = SurfaceModel::new(0.3, dense_rules(merge_mm, 3));
+        for f in 0..frames {
+            let common = gauss() * offset;
+            for i in 0..40 {
+                for j in 0..40 {
+                    // a frame-specific lateral sampling of both sheets
+                    let (x, z) = (i as f32 * 0.3 + (f % 7) as f32 * 0.043, j as f32 * 0.3 + (f % 5) as f32 * 0.051);
+                    for (layer, y0) in [100.0, 100.0 + gap].into_iter().enumerate() {
+                        let _ = layer;
+                        m.insert(Vec3::new(x, y0 + common + gauss() * noise, z), -Vec3::Y, 1.0);
+                    }
+                }
+            }
+        }
+        m.refresh();
+        let out = m.output_surfels();
+        let mid = 100.0 + gap / 2.0;
+        let stat = |upper: bool| {
+            let v: Vec<f32> = out.iter().filter(|s| (s.position.y > mid) == upper).map(|s| s.position.y).collect();
+            (v.iter().sum::<f32>() / v.len().max(1) as f32, v.len())
+        };
+        [stat(false), stat(true)]
+    }
+
+    #[test]
+    fn noisy_frames_average_and_layers_beyond_the_merge_distance_stay_apart() {
+        // Pixel scatter 0.25 mm, frame pose error 0.2 mm: the measured Full-field figures. (Layers
+        // closer than the merge distance (2 mm) are one layer by design, as before: frames of one
+        // surface may be a millimetre off each other.)
+        for gap in [2.6f32, 3.5] {
+            let [(low, n_low), (high, n_high)] = two_noisy_sheets(2.0, gap, 0.25, 0.2, 40);
+            assert!((low - 100.0).abs() < 0.08, "gap {gap}: lower sheet at {low}");
+            assert!((high - (100.0 + gap)).abs() < 0.08, "gap {gap}: upper sheet at {high}");
+            assert!(n_low > 1000 && n_high > 1000, "gap {gap}: both sheets stay ({n_low}, {n_high})");
+            assert!((n_low as f32 / n_high as f32 - 1.0).abs() < 0.25, "gap {gap}: {n_low} vs {n_high}");
+        }
     }
 
     #[test]
