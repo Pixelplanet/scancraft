@@ -1,0 +1,61 @@
+name: Scan report
+description: How a scan went with a supported scanner (it worked, or it did not)
+labels: ["scan report"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you! Reports that say "it worked" help as much as problem reports.
+        Please do not paste whole log files here: they contain the scanner's serial number, its network address
+        and folder paths with your user name. Leave the scanner details panel (it shows the serial) out of screenshots.
+  - type: input
+    id: version
+    attributes:
+      label: ScanCraft build
+      description: The release you installed (e.g. "ScanCraft 0.3.0 test build 2026-12-01") or, if you built it yourself, the commit (git rev-parse --short HEAD). A pass's capture details show it under Software.
+    validations:
+      required: true
+  - type: input
+    id: scanner
+    attributes:
+      label: Scanner and firmware
+      description: e.g. "POP 4, v5.3.99.20261010" (Connect stage, scanner details). Leave empty for the simulator or an imported scan.
+    validations:
+      required: false
+  - type: dropdown
+    id: link
+    attributes:
+      label: Connection
+      options: ["USB", "Wi-Fi", "Simulator (--mock)", "Imported scan, no scanner"]
+    validations:
+      required: true
+  - type: input
+    id: mode
+    attributes:
+      label: Scan mode, tracking and object preset
+      description: e.g. "Cross Lines + Marker, Everyday object". Leave empty for an imported scan.
+    validations:
+      required: false
+  - type: dropdown
+    id: motion
+    attributes:
+      label: How the scan moved
+      options: ["Handheld scanner", "Turntable", "Object turned by hand", "Static"]
+  - type: textarea
+    id: object
+    attributes:
+      label: Object and room
+      description: What you scanned (size, surface, colour, a photo helps), the light in the room, markers used
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you expected and what you saw (tracking lost, few points, wrong shape, a hang...). Screenshots welcome.
+    validations:
+      required: true
+  - type: dropdown
+    id: recording
+    attributes:
+      label: Do you still have the project with its recording?
+      description: By default every pass keeps its raw recording, and we can replay it exactly. Do not attach it here; we will agree on a way to share it.
+      options: ["Yes", "No"]

@@ -1,0 +1,32 @@
+name: New scanner
+description: Support for another scanner (importing its exports, or a live driver)
+labels: ["new scanner"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Start with [the guide to adding a scanner](https://github.com/Pixelplanet/scancraft/blob/dev/docs/guides/adding-a-scanner.md). Only analyse hardware and software you own or may examine,
+        and never post vendor binaries, firmware or captures with personal data.
+  - type: input
+    id: scanner
+    attributes:
+      label: Scanner model
+    validations:
+      required: true
+  - type: textarea
+    id: hardware
+    attributes:
+      label: What the scanner has
+      description: Connections (USB, Wi-Fi), light sources (structured light, laser lines, IR dots), cameras (IR, colour), motion sensor, buttons, as far as you know
+  - type: dropdown
+    id: level
+    attributes:
+      label: What you want to do
+      options: ["Use its exported scans in ScanCraft (Import Scan)", "Write a live driver myself", "Help someone write a driver"]
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: What you know so far
+      description: Export formats, how the vendor software talks to the scanner, links to public documentation

@@ -1,0 +1,25 @@
+name: Bug report
+description: Something in ScanCraft is broken or confusing (not about a scan's quality)
+labels: ["bug"]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: ScanCraft build and system
+      description: The release (e.g. "0.3.0 test build 2026-12-01") or the commit you built, Windows version, graphics card
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Which stage, which button, what project. Does it happen with the simulator (scancraft --mock) too?
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened and what you expected
+      description: Screenshots welcome. If you add lines from a log file, first remove the scanner's serial number, its network address and your user name in folder paths. Leave the scanner details panel (it shows the serial) out of screenshots.
+    validations:
+      required: true
