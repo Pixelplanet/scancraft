@@ -401,7 +401,7 @@ impl SurfaceModel {
         let across_max = self.voxel_mm * self.voxel_mm;
         let band = MERGE_BAND_FRACTION * reach;
         let mut found: Vec<(f32, f32, u32)> = Vec::new(); // (across^2, |along|, surfel)
-        let mut consider = |i: u32, found: &mut Vec<(f32, f32, u32)>| {
+        let consider = |i: u32, found: &mut Vec<(f32, f32, u32)>| {
             let s = &self.surfels[i as usize];
             if s.normal.dot(n) < 0.5 {
                 return;
@@ -426,29 +426,45 @@ impl SurfaceModel {
         // millimetre off after two voxels, misses the surfel there and starts a layer of its own.
         let [kx, ky, kz] = self.key(position);
         let mut nearest: Option<(f32, Vec3)> = None;
-        for dx in -1..=1 {
-            for dy in -1..=1 {
-                for dz in -1..=1 {
-                    if let Some(&i) = self.cells.get(&[kx + dx, ky + dy, kz + dz]) {
-                        consider(i, &mut found);
-                        let s = &self.surfels[i as usize];
-                        let d = s.position.distance_squared(position);
-                        if s.normal.dot(n) >= 0.5 && nearest.is_none_or(|(b, _)| d < b) {
-                            nearest = Some((d, s.normal));
+        for ring in 1..=2i32 {
+            for dx in -ring..=ring {
+                for dy in -ring..=ring {
+                    for dz in -ring..=ring {
+                        if ring == 2 && dx.abs() < 2 && dy.abs() < 2 && dz.abs() < 2 {
+                            continue;
+                        }
+                        if let Some(&i) = self.cells.get(&[kx + dx, ky + dy, kz + dz]) {
+                            consider(i, &mut found);
+                            let s = &self.surfels[i as usize];
+                            let d = s.position.distance_squared(position);
+                            if s.normal.dot(n) >= 0.5 && nearest.is_none_or(|(b, _)| d < b) {
+                                nearest = Some((d, s.normal));
+                            }
                         }
                     }
                 }
+            }
+            if nearest.is_some() {
+                break; // the second ring only when the first held nothing to steer by
             }
         }
         let axis = match nearest {
             Some((_, sn)) => if sn.dot(n) < 0.0 { -sn } else { sn },
             None => n,
         };
-        for k in (-steps..=steps).filter(|&k| k != 0) {
-            let [kx, ky, kz] = self.key(position + axis * (k as f32 * self.voxel_mm));
-            for [dx, dy, dz] in CROSS {
-                if let Some(&i) = self.cells.get(&[kx + dx, ky + dy, kz + dz]) {
-                    consider(i, &mut found);
+        // Out to the band and the slack first: a surfel inside the band settles the choice
+        // (nothing further out can beat it), which is almost always the case.
+        let near_steps = (((band + MERGE_SLACK_MM) / self.voxel_mm).ceil() as i32).min(steps);
+        for k in 1..=steps {
+            if k == near_steps + 1 && found.iter().any(|f| f.1 <= band) {
+                break;
+            }
+            for sign in [-1, 1] {
+                let [kx, ky, kz] = self.key(position + axis * ((sign * k) as f32 * self.voxel_mm));
+                for [dx, dy, dz] in CROSS {
+                    if let Some(&i) = self.cells.get(&[kx + dx, ky + dy, kz + dz]) {
+                        consider(i, &mut found);
+                    }
                 }
             }
         }

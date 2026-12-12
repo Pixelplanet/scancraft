@@ -76,6 +76,7 @@ fn run(case: &Case, seed: u64) -> Outcome {
     let mut m = SurfaceModel::new(case.voxel_mm, filter);
     let mut sum = vec![0f64; N_CELLS * N_CELLS];
     let mut cnt = vec![0f64; N_CELLS * N_CELLS];
+    let (mut inserted, mut insert_time) = (0usize, std::time::Duration::ZERO);
     for _ in 0..case.frames {
         let (ox, oy, oz) = (rng.n() * case.lateral, rng.n() * case.lateral, rng.n() * case.frame_offset);
         let th = rng.u() * std::f32::consts::TAU;
@@ -99,9 +100,12 @@ fn run(case: &Case, seed: u64) -> Outcome {
         }
         // per-frame thinning at the fusion voxel, as Tracker::store_frame does
         let vm = scancraft_slam::VoxelMap::from_points(case.voxel_mm, pts.iter().copied());
+        let t0 = std::time::Instant::now();
         for sfl in vm.surfels() {
             m.insert(sfl.position, sfl.normal, 1.0);
+            inserted += 1;
         }
+        insert_time += t0.elapsed();
         for (p, _) in &pts {
             let (ix, iy) = (((p.x + 10.0) / 0.5) as isize, ((p.y + 10.0) / 0.5) as isize);
             if ix >= 0 && iy >= 0 && (ix as usize) < N_CELLS && (iy as usize) < N_CELLS {
@@ -109,6 +113,9 @@ fn run(case: &Case, seed: u64) -> Outcome {
                 cnt[iy as usize * N_CELLS + ix as usize] += 1.0;
             }
         }
+    }
+    if std::env::var("TIMING").is_ok() {
+        eprintln!("{}: {:.2} us per inserted observation ({inserted} observations)", case.name, insert_time.as_secs_f64() * 1e6 / inserted as f64);
     }
     m.refresh();
     let out = m.output_surfels();
@@ -197,7 +204,7 @@ fn fine_relief_keeps_depth_over_noise() {
     let ff = average(&FF_TODAY, 3, 4);
     // Before the fusion averaged along the normal this was 1.3 (the plain mean of the same points
     // gives 11).
-    assert!(ff.depth_over_noise >= 4.0 && ff.mean_depth_over_noise >= 4.0, "Full-field: {ff:?}");
+    assert!(ff.depth_over_noise >= 5.0 && ff.mean_depth_over_noise >= 5.0, "Full-field: {ff:?}");
     assert!((0.14..=0.175).contains(&ff.groove_depth), "the 0.16 mm groove keeps its depth: {ff:?}");
     let laser = average(&LASER_LIKE, 1, 7);
     assert!(laser.depth_over_noise >= 30.0, "laser-like input stays as good as it was (34): {laser:?}");
