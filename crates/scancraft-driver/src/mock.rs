@@ -131,6 +131,8 @@ enum SceneMaterial {
     Block,
     /// The static table the turntable stands on (turntable scene only).
     Table,
+    /// The static table's top with marker stickers on it ([`MockMotion::table_markers`]).
+    MarkedTable,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -256,6 +258,9 @@ struct SceneState {
     /// Turntable angle about the world z axis, radians.
     angle: f32,
     static_table: bool,
+    /// Marker stickers on the static table top too: the first this many of
+    /// [`MOCK_TABLE_MARKERS`].
+    table_markers: usize,
 }
 
 impl SceneState {
@@ -301,6 +306,66 @@ pub const MOCK_MARKERS: [[f32; 2]; 16] = [
 ];
 const MARKER_DOT_MM: f32 = 3.0;
 const MARKER_RING_MM: f32 = 4.5;
+
+/// Marker stickers on the static table around the turntable (world frame, on the table top at
+/// z = -8 mm), placed only with [`MockMotion::table_markers`] (the first that many): beside and
+/// behind the turntable, where the fixed turntable view sees the table (the near side is cut off
+/// by the image's lower edge). They do not turn with the object: a second rigid marker set in
+/// view. The first 13 are a sparse ring ([`MOCK_TABLE_MARKERS_SPARSE`], about 4-6 in view, fewer
+/// than the turntable's 8-12), all 26 a dense one (more in view than on the turntable).
+pub const MOCK_TABLE_MARKERS_SPARSE: usize = 13;
+pub const MOCK_TABLE_MARKERS: [[f32; 2]; 26] = [
+    [-150.0, -60.0],
+    [-128.0, -20.0],
+    [-141.0, 35.0],
+    [-121.0, 80.0],
+    [-95.0, 130.0],
+    [-40.0, 145.0],
+    [10.0, 128.0],
+    [55.0, 148.0],
+    [100.0, 125.0],
+    [131.0, 70.0],
+    [146.0, 10.0],
+    [122.0, -45.0],
+    [151.0, -86.0],
+    [-182.0, 95.0],
+    [-150.0, 110.0],
+    [-135.0, 150.0],
+    [-68.0, 118.0],
+    [-15.0, 150.0],
+    [30.0, 112.0],
+    [78.0, 140.0],
+    [125.0, 150.0],
+    [165.0, 110.0],
+    [160.0, 40.0],
+    [118.0, 15.0],
+    [175.0, -40.0],
+    [-170.0, 0.0],
+];
+
+/// Like [`marker_at`] for the first `n` of the static table's stickers (`p`: world frame, on the
+/// table top).
+fn table_marker_at(p: Vec3, n: usize) -> i8 {
+    for m in MOCK_TABLE_MARKERS.iter().take(n) {
+        let d2 = (p.x - m[0]).powi(2) + (p.y - m[1]).powi(2);
+        if d2 <= MARKER_DOT_MM * MARKER_DOT_MM {
+            return 1;
+        }
+        if d2 <= MARKER_RING_MM * MARKER_RING_MM {
+            return -1;
+        }
+    }
+    0
+}
+
+/// The sticker (1 dot, -1 ring, 0 none) at a hit, on the turntable or on a marked table.
+fn sticker_at(h: &RayHit, scene: &SceneState) -> i8 {
+    match h.material {
+        SceneMaterial::Turntable => marker_at(h.pos),
+        SceneMaterial::MarkedTable => table_marker_at(h.pos, scene.table_markers),
+        _ => 0,
+    }
+}
 
 /// 0 outside every sticker, 1 on a white dot, -1 on its black ring (`p`: turntable frame).
 fn marker_at(p: Vec3) -> i8 {
@@ -572,7 +637,8 @@ fn trace_scene_at(orig: Vec3, dir: Vec3, scene: &SceneState) -> Option<RayHit> {
         let t = (-8.0 - orig.z) / dir.z;
         let pos = orig + dir * t;
         if t > 1e-3 && pos.x.abs() < 400.0 && pos.y.abs() < 400.0 && best.is_none_or(|b| t < b.t) {
-            best = Some(RayHit { t, pos, normal: Vec3::Z, material: SceneMaterial::Table });
+            let material = if scene.table_markers > 0 { SceneMaterial::MarkedTable } else { SceneMaterial::Table };
+            best = Some(RayHit { t, pos, normal: Vec3::Z, material });
         }
     }
     // A static wall behind the turntable (in range of the depth window above the objects).
@@ -589,7 +655,7 @@ fn trace_scene_at(orig: Vec3, dir: Vec3, scene: &SceneState) -> Option<RayHit> {
 /// The static wall of the turntable scene: the plane y = 160 mm (world) behind the turntable.
 const STATIC_WALL_Y: f32 = 160.0;
 
-fn shade_rgb(hit: Option<RayHit>, y: u32, height: u32) -> [u8; 3] {
+fn shade_rgb(hit: Option<RayHit>, y: u32, height: u32, scene: &SceneState) -> [u8; 3] {
     let Some(h) = hit else {
         // Cool grey-blue studio backdrop gradient (B > R).
         let t = y as f32 / height.max(1) as f32;
@@ -635,14 +701,14 @@ fn shade_rgb(hit: Option<RayHit>, y: u32, height: u32) -> [u8; 3] {
             }
         }
         SceneMaterial::Block => Vec3::new(68.0, 174.0, 98.0),
-        SceneMaterial::Table => {
+        SceneMaterial::Table | SceneMaterial::MarkedTable => {
             let grain = ((h.pos.x * 0.07).sin() * (h.pos.y * 0.05).cos()) * 0.06 + 1.0;
             Vec3::new(120.0, 96.0, 74.0) * grain
         }
     };
-    let base = match (h.material, marker_at(h.pos)) {
-        (SceneMaterial::Turntable, 1) => Vec3::splat(235.0),
-        (SceneMaterial::Turntable, -1) => Vec3::splat(14.0),
+    let base = match sticker_at(&h, scene) {
+        1 => Vec3::splat(235.0),
+        -1 => Vec3::splat(14.0),
         _ => base,
     };
 
@@ -654,23 +720,24 @@ fn shade_rgb(hit: Option<RayHit>, y: u32, height: u32) -> [u8; 3] {
     ]
 }
 
-fn shade_ir(hit: Option<RayHit>) -> u8 {
+fn shade_ir(hit: Option<RayHit>, scene: &SceneState) -> u8 {
     let Some(h) = hit else {
         return 16;
     };
     let n = h.normal.normalize_or_zero();
     let key = n.dot(Vec3::new(0.30, -0.78, 0.55).normalize()).max(0.0);
+    match sticker_at(&h, scene) {
+        // Retro-reflective dot (bright whatever the light) in a black ring.
+        1 => return 250,
+        -1 => return 12,
+        _ => {}
+    }
     let albedo = match h.material {
-        SceneMaterial::Turntable => match marker_at(h.pos) {
-            // Retro-reflective dot (bright whatever the light) in a black ring.
-            1 => return 250,
-            -1 => return 12,
-            _ => 145.0,
-        },
+        SceneMaterial::Turntable => 145.0,
         SceneMaterial::Vase => 195.0,
         SceneMaterial::Canister => 165.0,
         SceneMaterial::Block => 175.0,
-        SceneMaterial::Table => 120.0,
+        SceneMaterial::Table | SceneMaterial::MarkedTable => 120.0,
     };
     (albedo * (0.30 + 0.70 * key)).clamp(24.0, 255.0) as u8
 }
@@ -678,19 +745,20 @@ fn shade_ir(hit: Option<RayHit>) -> u8 {
 /// IR grey level of pixel (x, y), with marker stickers anti-aliased (3 x 3 samples) so their
 /// centres are found with sub-pixel accuracy.
 fn ir_pixel(rig: &CameraRig, origin: Vec3, x: u32, y: u32, cx_offset: f32, scene: &SceneState, hit: Option<RayHit>) -> u8 {
-    let near_marker = hit.is_some_and(|h| {
-        h.material == SceneMaterial::Turntable
-            && h.pos.z > -0.5
-            && MOCK_MARKERS.iter().any(|m| (h.pos.x - m[0]).powi(2) + (h.pos.y - m[1]).powi(2) < (MARKER_RING_MM + 2.0).powi(2))
+    let near = |list: &[[f32; 2]], p: Vec3| list.iter().any(|m| (p.x - m[0]).powi(2) + (p.y - m[1]).powi(2) < (MARKER_RING_MM + 2.0).powi(2));
+    let near_marker = hit.is_some_and(|h| match h.material {
+        SceneMaterial::Turntable => h.pos.z > -0.5 && near(&MOCK_MARKERS, h.pos),
+        SceneMaterial::MarkedTable => near(&MOCK_TABLE_MARKERS[..scene.table_markers.min(MOCK_TABLE_MARKERS.len())], h.pos),
+        _ => false,
     });
     if !near_marker {
-        return shade_ir(hit);
+        return shade_ir(hit, scene);
     }
     let mut sum = 0u32;
     for sy in [-1.0f32 / 3.0, 0.0, 1.0 / 3.0] {
         for sx in [-1.0f32 / 3.0, 0.0, 1.0 / 3.0] {
             let dir = rig.ray_dir_f(x as f32 + sx, y as f32 + sy, cx_offset);
-            sum += shade_ir(trace_scene_at(origin, dir, scene)) as u32;
+            sum += shade_ir(trace_scene_at(origin, dir, scene), scene) as u32;
         }
     }
     (sum / 9) as u8
@@ -716,7 +784,7 @@ impl MockObject {
             SceneMaterial::Vase => Self::Vase,
             SceneMaterial::Canister => Self::Canister,
             SceneMaterial::Block => Self::Block,
-            SceneMaterial::Table => Self::Table,
+            SceneMaterial::Table | SceneMaterial::MarkedTable => Self::Table,
         }
     }
 
@@ -793,12 +861,58 @@ pub struct MockMotion {
     /// orbits as usual. The scene has the static table and wall of the turntable scenes, so there
     /// is a background that does not move with the object.
     pub hand_turn: Option<(u64, u64)>,
+    /// Turntable scenes (turntable passes, and handheld passes with `hand_turn`): marker stickers
+    /// on the static table too, the first this many of [`MOCK_TABLE_MARKERS`] (13: a sparse ring,
+    /// 26: a dense one), a second rigid marker set that does not turn with the object. 0 (none)
+    /// by default.
+    pub table_markers: usize,
+    /// Turntable passes turned in steps (`TurntableMode::TurntableStep` used as meant): the
+    /// turntable stands still and every this many frames jumps by that many
+    /// `turntable_step_rad` at once. 0 or 1: it turns a little every frame (default).
+    pub turn_every: u64,
+    /// Turntable passes: the scanner is held instead of standing on a tripod and sways while the
+    /// turntable turns ([`MockSway`]). `None`: the scanner stands still (default).
+    pub sway: Option<MockSway>,
+}
+
+/// A held scanner's motion in a turntable pass: smooth swings of the view direction about the
+/// turntable's centre (yaw and elevation) and of the distance, each a sine over its own period.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MockSway {
+    /// Yaw swing about the turntable axis, degrees either side of the start view.
+    pub yaw_deg: f32,
+    /// Elevation swing, degrees either side of the turntable view's elevation.
+    pub elevation_deg: f32,
+    /// Distance swing, mm either side of the turntable view's distance.
+    pub distance_mm: f32,
+    /// Frames per yaw swing (elevation and distance use 1.7x and 2.3x this period).
+    pub period_frames: f32,
+}
+
+impl Default for MockSway {
+    fn default() -> Self {
+        // A hand drifting about 1 degree a frame at most.
+        Self { yaw_deg: 15.0, elevation_deg: 6.0, distance_mm: 20.0, period_frames: 90.0 }
+    }
+}
+
+impl MockSway {
+    /// (yaw rad, elevation deg, distance mm) of the held scanner at `step` frames after the first.
+    fn view(&self, step: f32) -> (f32, f32, f32) {
+        let tau = std::f32::consts::TAU;
+        let p = self.period_frames.max(1.0);
+        (
+            (self.yaw_deg * (tau * step / p).sin()).to_radians(),
+            TURNTABLE_ELEVATION_DEG + self.elevation_deg * (tau * step / (1.7 * p)).sin(),
+            TURNTABLE_DISTANCE_MM + self.distance_mm * (tau * step / (2.3 * p)).sin(),
+        )
+    }
 }
 
 impl Default for MockMotion {
     fn default() -> Self {
         // A manual turntable turned by hand: ~18 degrees a second (a turn in 20 s) at 15 fps.
-        Self { orbit_step_rad: ORBIT_STEP_RAD, turntable_step_rad: 1.2f32.to_radians(), period_ms: 66, disturb_frames: None, late_color_every: None, hand_turn: None }
+        Self { orbit_step_rad: ORBIT_STEP_RAD, turntable_step_rad: 1.2f32.to_radians(), period_ms: 66, disturb_frames: None, late_color_every: None, hand_turn: None, table_markers: 0, turn_every: 0, sway: None }
     }
 }
 
@@ -1003,7 +1117,7 @@ impl MockDevice {
             for x in 0..w {
                 let dir = rig.ray_dir(x, y);
                 let hit = trace_scene_at(orig, dir, scene);
-                let px = shade_rgb(hit, y, h);
+                let px = shade_rgb(hit, y, h, scene);
                 let off = ((y * w + x) * 3) as usize;
                 rgb_data[off] = px[0];
                 rgb_data[off + 1] = px[1];
@@ -1055,14 +1169,17 @@ impl MockDevice {
                 Some((from, to)) => {
                     // Every frame after the first is a step of the scanner or, in the window, of the hand.
                     let turned = (2..=frame_index).filter(|f| (from..=to).contains(f)).count() as f32;
-                    let scene = SceneState { angle: turned * motion.turntable_step_rad, static_table: true };
+                    let scene = SceneState { angle: turned * motion.turntable_step_rad, static_table: true, table_markers: motion.table_markers };
                     (CameraRig::new(640, 512, (step - turned) * motion.orbit_step_rad), scene, false)
                 }
                 None => (CameraRig::new(640, 512, step * motion.orbit_step_rad), SceneState::default(), false),
             }
         } else {
-            let scene = SceneState { angle: step * motion.turntable_step_rad, static_table: true };
-            (CameraRig::looking(640, 512, 0.0, TURNTABLE_ELEVATION_DEG, TURNTABLE_DISTANCE_MM), scene, true)
+            let every = motion.turn_every.max(1) as f32;
+            let turned = (step / every).floor() * every;
+            let scene = SceneState { angle: turned * motion.turntable_step_rad, static_table: true, table_markers: motion.table_markers };
+            let (yaw, elevation, distance) = motion.sway.map_or((0.0, TURNTABLE_ELEVATION_DEG, TURNTABLE_DISTANCE_MM), |s| s.view(step));
+            (CameraRig::looking(640, 512, yaw, elevation, distance), scene, true)
         };
         if motion.disturb_frames.is_some_and(|(a, b)| (a..=b).contains(&frame_index)) {
             rig.sensor_pose.translation.x += 90.0;
@@ -1087,8 +1204,13 @@ impl MockDevice {
         let emit_color = config.color_texture || config.tracking == crate::modes::TrackingMode::Color;
         let (depth, ir, right) = Self::render_depth_ir_at(&rig, &scene, stereo);
         let color = emit_color.then(|| Self::render_color_at(&rig, &scene, ts));
-        // The IMU measures the scanner: it turns with an orbit and stands still on a turntable.
-        let (rate, yaw) = if turntable { (0.0, 0.0) } else { (motion.orbit_step_rad * 1000.0 / motion.period_ms as f32, step_angle(frame_index, motion.orbit_step_rad)) };
+        // The IMU measures the scanner: it turns with an orbit and stands still on a turntable
+        // (unless held: `MockMotion::sway`).
+        let (rate, yaw) = if let (true, Some(sway)) = (turntable, motion.sway) {
+            let step = frame_index.saturating_sub(1) as f32;
+            let (y0, y1) = (sway.view(step).0, sway.view(step + 1.0).0);
+            ((y1 - y0) * 1000.0 / motion.period_ms as f32, y0)
+        } else if turntable { (0.0, 0.0) } else { (motion.orbit_step_rad * 1000.0 / motion.period_ms as f32, step_angle(frame_index, motion.orbit_step_rad)) };
         let imu_sample = ImuSample {
             timestamp_ms: ts,
             orientation: rig.sensor_pose.rotation,
@@ -1569,7 +1691,7 @@ impl ScannerDevice for MockDevice {
                 "height": 512,
                 "turntable": config.turntable_mode != crate::types::TurntableMode::HandheldFreeform,
                 "stereo_ir": matches!(config.tracking, crate::modes::TrackingMode::Marker | crate::modes::TrackingMode::GlobalMarker),
-                "motion": { "orbit_step_rad": self.motion.orbit_step_rad, "turntable_step_rad": self.motion.turntable_step_rad, "period_ms": self.motion.period_ms },
+                "motion": { "orbit_step_rad": self.motion.orbit_step_rad, "turntable_step_rad": self.motion.turntable_step_rad, "period_ms": self.motion.period_ms, "table_markers": self.motion.table_markers, "turn_every": self.motion.turn_every, "sway": self.motion.sway.is_some() },
                 "commands": [],
             }),
             calibration: vec![(MOCK_CALIBRATION_FILE.to_string(), calibration)],
@@ -1886,6 +2008,43 @@ mod recording_tests {
         let hand = MockDevice::scan_frame(&ScanConfig::default(), &motion, 31);
         assert!(hand.imu.unwrap().angular_velocity.z > 0.0);
         assert!(hand.ir.as_ref().unwrap().right.is_none(), "an IR pair only for marker tracking");
+    }
+
+    #[test]
+    fn table_markers_stay_on_the_static_table_and_a_held_scanner_moves() {
+        let config = ScanConfig { turntable_mode: TurntableMode::TurntableContinuous, ..ScanConfig::default() };
+        let plain = MockMotion::default();
+        let marked = MockMotion { table_markers: MOCK_TABLE_MARKERS.len(), ..plain };
+        let bright = |f: &SensorFrame| f.ir.as_ref().unwrap().left.data.iter().filter(|&&v| v >= 240).count();
+        let (a, b) = (MockDevice::scan_frame(&config, &plain, 1), MockDevice::scan_frame(&config, &marked, 1));
+        // Same depth (stickers are flat), more bright sticker pixels, all of them on the table.
+        assert_eq!(a.depth.as_ref().unwrap().data, b.depth.as_ref().unwrap().data);
+        assert!(bright(&b) > bright(&a) + 100, "{} vs {} sticker pixels", bright(&b), bright(&a));
+        // The table stickers do not turn: 30 frames later the same table pixels are bright.
+        let later = MockDevice::scan_frame(&config, &marked, 31);
+        let objects = MockDevice::scan_object_image(&config, &marked, 1);
+        let on_table = |f: &SensorFrame| {
+            let ir = &f.ir.as_ref().unwrap().left;
+            (0..ir.data.len()).filter(|&i| ir.data[i] >= 240 && objects.at(i as u32 % ir.width, i as u32 / ir.width) == Some(MockObject::Table)).collect::<Vec<_>>()
+        };
+        let (first, last) = (on_table(&b), on_table(&later));
+        assert!(first.len() > 100, "{} table sticker pixels", first.len());
+        let kept = first.iter().filter(|i| last.contains(i)).count();
+        // (Some are hidden by the objects, which turned in front of them.)
+        assert!(kept * 10 >= first.len() * 7, "{kept} of {} table sticker pixels stayed", first.len());
+        // Off by default: the existing scenes are unchanged.
+        assert_eq!(plain.table_markers, 0);
+        assert!(plain.sway.is_none() && plain.turn_every == 0);
+        // A held scanner moves and the IMU says so; the truth follows it.
+        let held = MockMotion { sway: Some(MockSway::default()), ..plain };
+        let (h1, h10) = (MockDevice::scan_frame(&config, &held, 1), MockDevice::scan_frame(&config, &held, 10));
+        assert_ne!(h1.imu.unwrap().orientation, h10.imu.unwrap().orientation);
+        let (t1, t10) = (MockDevice::scan_truth(&config, &held, 1), MockDevice::scan_truth(&config, &plain, 1));
+        assert!(t1.translation.distance(t10.translation) < 1e-3, "the sway starts at the tripod view");
+        // Turned in steps: still between the steps, then a jump.
+        let steps = MockMotion { turn_every: 8, ..plain };
+        let angle = |i| MockDevice::scan_truth(&config, &steps, i).rotation.angle_between(MockDevice::scan_truth(&config, &steps, 1).rotation).to_degrees();
+        assert!(angle(8) < 1e-3 && (angle(9) - 8.0 * plain.turntable_step_rad.to_degrees()).abs() < 1e-3, "{} {}", angle(8), angle(9));
     }
 
     #[test]
