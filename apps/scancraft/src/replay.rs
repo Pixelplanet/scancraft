@@ -610,6 +610,7 @@ pub fn replay_pass_tuned(dir: &std::path::Path, id: u32, which: ReplayFrames, tu
             };
             history.observe(frame.frame_index, status.as_ref());
             if !was_volume && pipeline.selects_volume() {
+                eprintln!("Auto selected Turntable at device time {} ms", frame.timestamp_ms);
                 history = crate::worker::PoseHistory::new();
                 depth_history.clear();
                 for row in rows.iter_mut().filter(|r| r.segment == seg as u32) {
@@ -1156,4 +1157,13 @@ mod tests {
             assert!(c.max_translation_mm < 0.1 && c.max_rotation_deg < 0.05, "{name}: {c:?}");
         }
     }
+}
+
+#[test]
+#[ignore = "requires a private recording and a separate output directory"]
+fn replay_local_recording() {
+    let dir = std::path::PathBuf::from(std::env::var("SCANCRAFT_REPLAY_PROJECT").unwrap());
+    let out = std::path::PathBuf::from(std::env::var("SCANCRAFT_REPLAY_OUT").unwrap());
+    let id = std::env::var("SCANCRAFT_REPLAY_ID").unwrap().parse().unwrap();
+    assert_eq!(replay_pass_cli(&dir, id, false, Some(&out)), 0);
 }
