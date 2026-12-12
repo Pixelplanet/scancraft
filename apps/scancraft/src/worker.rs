@@ -331,8 +331,8 @@ pub struct MarkerPlan {
     /// tracker's frame (`scancraft_pipeline::PipelineOptions::marker_seed`).
     pub seed: Option<scancraft_markers::MarkerMap>,
     /// Continue Pass: the tracker locates the scanner in its model before it fuses anything
-    /// (`scancraft_slam::Tracker::begin_locating`). A Same Position pass's tracker is seeded and
-    /// locates anyway.
+    /// (`scancraft_slam::Tracker::begin_locating`). (Old Same Position sessions, replayed, arrive
+    /// seeded and locate anyway.)
     pub locate: bool,
 }
 
@@ -590,7 +590,7 @@ pub async fn scan_worker_in(
     if let Some(slot) = &markers.slot {
         *slot.lock().unwrap_or_else(|e| e.into_inner()) = pipeline.marker_handles();
     }
-    // Continue Pass / Same Position: the object has not moved, the scanner has. The tracker finds
+    // Continue Pass (and a replayed Same Position session): the object has not moved, the scanner has. The tracker finds
     // its place in the model before anything is fused (`TrackingStatus::locating`).
     {
         let Ok(mut t) = tracker.lock() else { return WorkerEndReason::Failed };

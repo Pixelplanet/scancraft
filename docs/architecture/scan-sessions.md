@@ -27,10 +27,11 @@ Status: adopted 2026-11-01 after review. This is the model the scan-mode work bu
    places it on the Align stage (or, with Global Marker on a stored map, is in that map's frame).
    Nothing is located on the earlier passes and the question "was the object moved?" is gone.
    Only Continue Pass (rule 2) assumes the object has not moved. The old "Same position" start
-   (seeded tracker, `AlignState::Locating`, the set-up's markers) was removed from the app; a
-   project saved with `start: "same_position"` or alignment method `same_position` still opens
-   (the start is read and ignored, the alignment method is shown as before), and the replay
-   still understands recordings of seeded sessions.
+   (seeded tracker, the `Locating` alignment state, the set-up's markers) was removed from the
+   app; a project saved with `start: "same_position"` or alignment method `same_position` still
+   opens (the start is kept as `PassStart::SamePosition` and written back on save, but nothing
+   acts on it; the alignment method is shown as before), and the replay still understands
+   recordings of seeded sessions.
 4. **Alignment happens between passes, never inside one.** Inside a pass, tracking (+ keyframe discard) is responsible for consistency.
 5. **Outputs never destroy inputs.** Merge, mesh, texture and splat are derived; passes, keyframes and alignments stay editable.
 

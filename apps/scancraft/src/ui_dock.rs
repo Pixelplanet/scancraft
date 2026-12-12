@@ -50,8 +50,8 @@ pub fn dock(app: &mut ScanCraftApp, ui: &mut egui::Ui, room: Rect) {
         }
         match app.stage {
             Stage::Connect => connect(app, ui),
-            Stage::Scan => scan(app, ui, room),
-            Stage::Align => align(app, ui, room),
+            Stage::Scan => scan(app, ui),
+            Stage::Align => align(app, ui),
             Stage::Clean => clean(app, ui),
             Stage::Mesh => mesh(app, ui),
             Stage::Export => export(app, ui),
@@ -112,7 +112,7 @@ fn connect(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
 
 // ---------------------------------------------------------------------------------------- Scan
 
-fn scan(app: &mut ScanCraftApp, ui: &mut egui::Ui, room: Rect) {
+fn scan(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get();
     if app.capture != Capture::Idle {
         scan_live(app, ui);
@@ -120,7 +120,6 @@ fn scan(app: &mut ScanCraftApp, ui: &mut egui::Ui, room: Rect) {
     }
     let summary = scan_modes::summary(&app.scan_config, app.modes(), app.record_colour().on);
     let blocked = app.start_blocked();
-    let _ = room;
     let mut info = format!("Depth {:.0}–{:.0} mm · Recording raw: {}", app.settings.min_mm, app.settings.max_mm, if app.prefs.record_raw { "on" } else { "off" });
     if let Some(laser) = crate::ui_panels::laser_summary(app) {
         info = format!("{info} · laser {laser}");
@@ -205,7 +204,7 @@ fn scan_live(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
 
 // --------------------------------------------------------------------------------------- Align
 
-fn align(app: &mut ScanCraftApp, ui: &mut egui::Ui, room: Rect) {
+fn align(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get();
     if app.align_preview.is_some() || app.poses_preview.is_some() || app.orient_preview.is_some() {
         line(ui, "A proposal is waiting for your decision", t.text, true);
@@ -230,7 +229,6 @@ fn align(app: &mut ScanCraftApp, ui: &mut egui::Ui, room: Rect) {
     if !guesses.is_empty() {
         reason(ui, &format!("Placed by a guess: {} · check before Merge", guesses.join(", ")), t.warning);
     }
-    let _ = room;
     // Fixed ids: the lines above come and go, and a positional id would close the open popover.
     ui.push_id("dock_align_settings", |ui| {
         ui.horizontal(|ui| {

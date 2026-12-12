@@ -5586,7 +5586,6 @@ impl ScanCraftApp {
         });
         let pass = self.passes.iter_mut().find(|p| p.id == id)?;
         let tracker = format!("{:?}", project::tracker_config(scan_config, pass.meta.device.as_ref(), pass.meta.dense_marker_fusion));
-        let seeded = pass.meta.alignment == AlignState::Locating;
         let capture = pass.meta.capture.get_or_insert_with(crate::capture::CaptureLog::shared).clone();
         let mut log = capture.lock().ok()?;
         let segment = log.begin(crate::capture::SessionStart {
@@ -5599,7 +5598,8 @@ impl ScanCraftApp {
             target: start.target.as_ref(),
             pass_dir: start.pass_dir.as_deref(),
             continued,
-            seeded,
+            // No start seeds the tracker with the project any more (old records still say true).
+            seeded: false,
             live_ai,
             not_recorded: start.not_recorded.clone(),
         });
@@ -5636,13 +5636,8 @@ impl ScanCraftApp {
         let mut locked = false;
         let visible_gen = self.next_generation + 1;
         let Some(pass) = self.passes.iter_mut().find(|p| p.id == id) else { return true };
-        if let Ok(mut tracker) = pass.tracker.try_lock() {
+        if let Ok(tracker) = pass.tracker.try_lock() {
             locked = true;
-            // Stopped while locating in the project: the pass stays unaligned in a frame of its
-            // own, so a Continue of it must not register into the project seed.
-            if pass.meta.alignment == AlignState::Locating {
-                tracker.drop_seed();
-            }
             let points = project::place(tracker.fused_points(), &pass.meta.transform);
             pass.keyframes = KeyframeInfo::list(&tracker);
             if !pass.is_fixed() && pass.edit.is_none() {
@@ -5660,10 +5655,6 @@ impl ScanCraftApp {
         // updates that carried new points.
         if let Some(n) = pass.meta.capture.as_ref().and_then(|c| c.lock().ok().map(|l| l.record.total_frames().processed)).filter(|n| *n > pass.frames as u64) {
             pass.frames = n as _;
-        }
-        // Stopped before it found itself in the project model.
-        if pass.meta.alignment == AlignState::Locating {
-            pass.meta.alignment = AlignState::Unaligned;
         }
         locked
     }
@@ -6846,9 +6837,29 @@ mod tests {
             central_frame(&mut app, &ctx, w, h);
         }
         assert!(app.free_view.half.x < before.half.x && app.free_view.centre.x < before.centre.x, "{:?} -> {:?}", before, app.free_view);
-        // Too little room: the whole viewport again.
-        let tiny = crate::ui_viewport::free_view_of(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1000.0, 600.0)), 800.0, egui::Rect::NOTHING, egui::Rect::NOTHING);
+        // Too little room (under 15 % of the view): the whole viewport again.
+        let view = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1000.0, 600.0));
+        let tiny = crate::ui_viewport::free_view_of(view, 900.0, egui::Rect::NOTHING, egui::Rect::NOTHING);
         assert_eq!(tiny, scancraft_render::FreeView::default());
+        // A Camera View column plus a right-hand card at 1100 pt leave about a fifth: used, and
+        // centred between the two.
+        let view = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1100.0, 680.0));
+        let props = egui::Rect::from_min_size(egui::pos2(812.0, 100.0), egui::vec2(280.0, 300.0));
+        let narrow = crate::ui_viewport::free_view_of(view, 557.0, egui::Rect::NOTHING, props);
+        assert_ne!(narrow, scancraft_render::FreeView::default(), "a fifth of the view is still a place for the part");
+        assert!((narrow.centre.x - ((0.5 * (565.0 + 804.0) - 550.0) / 550.0)).abs() < 1e-4, "{narrow:?}");
+        // The cursor path: the pixel the target is drawn at, run through the picking ray, meets
+        // the plane through the target again; panning-free orbit keeps the target on that pixel.
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(w, h));
+        let vp = app.camera.view_projection();
+        let (px, _) = crate::ui_viewport::project(&vp, rect, app.camera.target).expect("the target is on screen");
+        let forward = (app.camera.target - app.camera.eye).normalize();
+        let hit = crate::ui_viewport::ray_plane(&app.camera, rect, px, app.camera.target, forward).expect("the plane faces the camera");
+        assert!(hit.distance(app.camera.target) < 0.5, "{hit:?}");
+        let mut orbited = app.camera.clone();
+        orbited.orbit(0.7, 0.25);
+        let (px2, _) = crate::ui_viewport::project(&orbited.view_projection(), rect, orbited.target).unwrap();
+        assert!((px - px2).length() < 0.5, "orbiting turns about the target, which stays at {px:?} (now {px2:?})");
     }
 
     #[test]
@@ -16037,6 +16048,7 @@ mod tests {
         let pass = app.passes.iter().find(|p| p.id == b).unwrap();
         assert_eq!(pass.meta.alignment, AlignState::Unaligned);
         assert_eq!(pass.meta.transform, Transform::default());
+        assert!(pass.frames >= 1 && pass.layer.len() > 1000, "the fresh scan tracked and fused on its own: {} frames, {} points", pass.frames, pass.layer.len());
         let log = pass.meta.capture.as_ref().unwrap().lock().unwrap().clone();
         let session = &log.record.captures[0];
         assert!(!session.seeded && !session.locating, "a fresh scan starts neither seeded nor locating: {session:?}");

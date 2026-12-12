@@ -111,8 +111,6 @@ pub enum AlignState {
     Aligned { method: AlignMethod, quality: Option<Quality>, doubt: Option<PlacementDoubt>, check: Option<AlignCheck> },
     /// In its own frame; needs aligning.
     Unaligned,
-    /// A same-position pass still locating itself in the project model while capturing.
-    Locating,
 }
 
 impl AlignState {
@@ -175,7 +173,6 @@ impl AlignState {
             AlignState::Aligned { method, doubt: Some(d), .. } => format!("Aligned · {} · {}", method.label().to_lowercase(), d.label()),
             AlignState::Aligned { method, .. } => format!("Aligned · {}", method.label().to_lowercase()),
             AlignState::Unaligned => "Not aligned".into(),
-            AlignState::Locating => "Locating in the project…".into(),
         }
     }
 }
@@ -713,7 +710,7 @@ fn alignment_record(a: AlignState) -> AlignmentRecord {
             }
             r
         }
-        AlignState::Unaligned | AlignState::Locating => AlignmentRecord { status: "unaligned".into(), ..Default::default() },
+        AlignState::Unaligned => AlignmentRecord { status: "unaligned".into(), ..Default::default() },
     }
 }
 

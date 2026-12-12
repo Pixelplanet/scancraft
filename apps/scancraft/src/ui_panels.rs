@@ -22,7 +22,6 @@ pub(crate) fn align_colour(state: AlignState, t: &Tokens) -> egui::Color32 {
         AlignState::Aligned { quality: Some(q), .. } if q.weak => t.warning,
         AlignState::Aligned { .. } => t.agent_ok,
         AlignState::Unaligned => t.warning,
-        AlignState::Locating => t.agent_busy,
     }
 }
 
@@ -34,7 +33,6 @@ pub(crate) fn align_dot_tip(state: AlignState) -> &'static str {
         AlignState::Aligned { quality: Some(q), .. } if q.weak => "Aligned, but the overlap holds the pass weakly: check it before Merge",
         AlignState::Aligned { .. } => "Aligned: placed relative to the other passes",
         AlignState::Unaligned => "Not aligned yet: Align Pass or Align All places it",
-        AlignState::Locating => "Locating the pass in the project…",
     }
 }
 

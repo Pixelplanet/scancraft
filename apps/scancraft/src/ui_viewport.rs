@@ -34,7 +34,9 @@ const SIDE_GAP: f32 = 8.0;
 /// Windows at least this wide put the camera settings to the right of the image (wide and short,
 /// so the pass list above gets the height); narrower ones stack them above the image as before.
 pub(crate) const SIDE_BY_SIDE_MIN_VIEW_W: f32 = 1000.0;
-/// The side-by-side card never takes more than this share of the window's width.
+/// The image of the side-by-side card is cut so the card takes at most this share of the view's
+/// width; the smallest image ([`INSET_MIN_W`]) is kept even where that overshoots it a little
+/// (about 53 % at the 1000 pt threshold).
 const SIDE_MAX_SHARE: f32 = 0.5;
 /// The pass list keeps at least this height (its header and four rows) under the Camera View; the
 /// camera takes the rest, so the list's size never decides the camera's.
@@ -409,7 +411,8 @@ pub fn central(app: &mut ScanCraftApp, root: &mut egui::Ui) {
 
 /// The part of `view` the cards leave free, as a [`FreeView`]: from the right edge of the left
 /// column (and the inspector, when it is open) to the left edge of the tool card (when there is
-/// one). The whole view when the free part would be narrower than [`MIN_FREE_SHARE`] of it.
+/// one). The whole view when the free part would be narrower than [`MIN_FREE_SHARE`] of it (a
+/// sliver is no place to centre anything).
 pub(crate) fn free_view_of(view: Rect, column_right: f32, inspector: Rect, props: Rect) -> FreeView {
     let open = |r: Rect| r.is_positive();
     let mut left = column_right + kit::SHELL_GAP;
@@ -429,15 +432,17 @@ pub(crate) fn free_view_of(view: Rect, column_right: f32, inspector: Rect, props
 }
 
 /// The free part must be at least this share of the viewport's width, else the whole viewport.
-const MIN_FREE_SHARE: f32 = 0.3;
+/// Low on purpose: the Camera View column plus a right-hand card leave about a quarter of a
+/// 1100 pt window, and the part belongs in that quarter, not behind the cards.
+const MIN_FREE_SHARE: f32 = 0.15;
 
-/// The free view the scene is drawn with: its width at once (it only sizes Fit), its centre eased
-/// so a card opening or closing slides the scene instead of jumping it.
+/// The free view the scene is drawn with: centre and width both eased, so a card opening or
+/// closing slides the scene instead of jumping it (the width only sizes Fit and the offset).
 fn eased_free_view(app: &ScanCraftApp, ctx: &egui::Context) -> FreeView {
     let target = app.free_view;
     let time = ctx.global_style().animation_time * 2.0;
     let ease = |id: &str, to: f32| ctx.animate_value_with_time(egui::Id::new(("free_view", id)), to, time);
-    FreeView { centre: glam::Vec2::new(ease("x", target.centre.x), ease("y", target.centre.y)), half: target.half }
+    FreeView { centre: glam::Vec2::new(ease("x", target.centre.x), ease("y", target.centre.y)), half: glam::Vec2::new(ease("hx", target.half.x), ease("hy", target.half.y)) }
 }
 
 fn camera_input(app: &mut ScanCraftApp, ui: &egui::Ui, response: &egui::Response, view: Rect) {
@@ -1010,11 +1015,10 @@ fn crop_box_handles(app: &mut ScanCraftApp, ui: &egui::Ui, response: &egui::Resp
     false
 }
 
-/// Projects `p` into `rect` with `vp`; returns the screen position and view depth.
 /// Where the cursor ray through `pos` meets the plane through `q` with normal `n` (the camera's
 /// `view_projection` inverse); `None` when the cursor is outside the view or the plane is seen
 /// edge-on.
-fn ray_plane(camera: &scancraft_render::Camera, rect: Rect, pos: egui::Pos2, q: glam::Vec3, n: glam::Vec3) -> Option<glam::Vec3> {
+pub(crate) fn ray_plane(camera: &scancraft_render::Camera, rect: Rect, pos: egui::Pos2, q: glam::Vec3, n: glam::Vec3) -> Option<glam::Vec3> {
     let ndc = glam::Vec3::new((pos.x - rect.left()) / rect.width().max(1.0) * 2.0 - 1.0, 1.0 - (pos.y - rect.top()) / rect.height().max(1.0) * 2.0, 0.0);
     let inv = camera.view_projection().inverse();
     let (a, b) = (inv * glam::Vec4::new(ndc.x, ndc.y, -1.0, 1.0), inv * glam::Vec4::new(ndc.x, ndc.y, 1.0, 1.0));
@@ -1030,7 +1034,8 @@ fn ray_plane(camera: &scancraft_render::Camera, rect: Rect, pos: egui::Pos2, q: 
     Some(a + d * ((q - a).dot(n) / denom))
 }
 
-fn project(vp: &glam::Mat4, rect: Rect, p: glam::Vec3) -> Option<(egui::Pos2, f32)> {
+/// Projects `p` into `rect` with `vp`; returns the screen position and view depth.
+pub(crate) fn project(vp: &glam::Mat4, rect: Rect, p: glam::Vec3) -> Option<(egui::Pos2, f32)> {
     let c = *vp * p.extend(1.0);
     if c.w <= 1e-3 {
         return None;
@@ -1249,7 +1254,9 @@ fn camera_inset(app: &mut ScanCraftApp, ctx: &egui::Context, pos: egui::Pos2, ma
             ui.painter().text(pos2(head.left() + t.space_6, head.center().y), egui::Align2::LEFT_CENTER, "Camera", fonts::semibold(t.font_label), t.text);
             let has_depth = app.capture != Capture::Idle;
             let has_rgb = app.connection.as_ref().is_some_and(|c| c.capabilities.has_rgb_camera);
-            let seg = Rect::from_min_max(pos2(head.right() - 184.0, head.top() + 2.0), pos2(head.right() - 20.0, head.bottom() - 2.0));
+            // Side by side the switch sits over the image column it switches, not over the settings.
+            let seg_right = if side { head.left() + image_col_w } else { head.right() - 20.0 };
+            let seg = Rect::from_min_max(pos2(seg_right - 164.0, head.top() + 2.0), pos2(seg_right, head.bottom() - 2.0));
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(seg));
             child.spacing_mut().interact_size.y = seg.height();
             let mut index = match app.inset_view {

@@ -624,7 +624,7 @@ pub struct PassPipeline {
 
 impl PassPipeline {
     /// Call once before the first frame when `tracker` must first find its place in a model it
-    /// holds or was seeded with (`Tracker::is_locating`: Continue Pass, a Same Position pass).
+    /// holds or was seeded with (`Tracker::is_locating`: Continue Pass, a replayed Same Position pass).
     /// The pose estimator is told ([`PoseEstimator::locate_in`]); one whose poses cannot be in the
     /// tracker's frame yet sees no frame until the tracker has located itself. Nothing to do for a
     /// tracker that is not locating.

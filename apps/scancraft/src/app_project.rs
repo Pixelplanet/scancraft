@@ -1,5 +1,5 @@
 //! Project-level actions of the app: alignment (auto, point pairs, Align All, global
-//! refinement) with a preview before accepting, merging, the reference pass, same-position
+//! refinement) with a preview before accepting, merging, the reference pass, old same-position
 //! seeding, and saving / opening the project folder. A child module of `app`, so it shares the
 //! app's private state.
 //!

@@ -636,9 +636,13 @@ pass is treated as a completely fresh scan anyway. All three are done.
 - `ui_viewport.rs::central`: the free part is the viewport between the right edge of the left
   column (and the inspector when open) and the left edge of the tool card (when open); it is
   measured at the end of each frame (`app.free_view`, `free_view_of`) and applied at the start of
-  the next one. The centre is eased over about 0.17 s, so a card opening slides the scene; the
-  width is applied at once (it only sizes Fit). When the free part would be narrower than 30 % of the
-  window the whole viewport is used. The Point Pairs and AI Segment split views draw the camera in
+  the next one. Centre and width are eased over about 0.17 s, so a card opening slides the scene
+  instead of jumping it. When the free part would be narrower than 15 % of the window the whole
+  viewport is used (was 30 %, which dropped the centring exactly where it matters: at 1100x680 the
+  Camera View column plus a 280 pt right card leave about 22 %). Known limit: Fit uses the free part
+  of the previous frame, so the very first Fit after opening a project (nothing measured yet) frames
+  for the whole viewport, and a card that opens later (the Pass finished card after Stop) does not
+  trigger a refit: press F / Home to frame again. The Point Pairs and AI Segment split views draw the camera in
   panes of their own and use the plain camera.
 - Home / F / the fit after a step / the auto-framing of a capture all go through
   `fit_bounding_box`, so they centre in the free part without a change of their own.
@@ -677,13 +681,14 @@ pass is treated as a completely fresh scan anyway. All three are done.
 | `round2-06/07-scan-laser-mode-*.png` | Cross Lines + Marker (Laser power row) at 1280 × 720 and 1100 × 680 |
 | `round2-08-clean-plane-cut-card.png` | Clean with the Plane Cut card: the part is centred between the browser and the card |
 | `round2-09-scan-narrow-stacked-900x640.png` | the stacked fallback below 1000 pt |
+| `round2-10-scan-pass-finished-1100x680.png` | Scan at 1100 × 680 after Stop: the Pass finished card at the right leaves about a fifth of the view; the part is centred in it (review finding 1) |
 
 Made as in §8 (`mode:CrossLines/Marker` for the laser mode; `addproject:` three times for 8 passes).
 
 ### 13.5 Not done / limits
 
 - No real window or scanner check on Windows (Linux Xvfb with software rendering only; no scanner).
-- Below 1000 pt wide the Camera View is stacked as in round 1 and the pass list is short again (900 × 640: about one row).
+- Below 1000 pt wide the Camera View is stacked as in round 1 and the pass list is short again (900 × 640: the list shows no pass row, only its header).
 - The list above the Camera View is as wide as the card (see 13.1).
 - The vertical free part is not measured (the ribbon is outside the viewport; the navigation bar at the bottom is not counted).
 - Comments about "Same Position" remain in the tracker, pipeline, replay and capture-record code and docs that describe the seeded-session support kept for old recordings.
@@ -695,3 +700,17 @@ Made as in §8 (`mode:CrossLines/Marker` for the laser mode; `addproject:` three
 for frames to be tracked", "the scanner stopped sending frames"); every one passed when rerun alone,
 and a run with `--test-threads=3` left 608 passed + 5 of those. `cargo test -p scancraft-ui` 21 passed,
 `cargo test -p scancraft-render` 15 passed (2 new), `cargo check --workspace --all-targets` clean.
+
+### 13.6 Review of round 2 (2026-12-12) and what was done
+
+Fixed: the 30 % floor of the free part (now 15 %, width eased too; round2-10), the IR / Depth /
+Colour switch sits over the image column in the side layout (not over the settings), the
+`SIDE_MAX_SHARE` comment states the real overshoot (about 53 % at 1000 pt with the smallest image),
+the `Locating` alignment state and its Stop-time branches removed (nothing sets it any more), the
+unused `room` parameters, stale comments, the fresh-scan test checks points and frames, the app test
+goes through the cursor ray and an orbit and covers a 1100 pt card case. Not changed: Fit's use of
+the previous frame's free part (limit written in §13.2); the AI-Mask / Pass-finished card opening
+after Stop does not refit; the 270 pt settings column keeps the laser sliders short (about 60 pt) at
+1100 x 680 — usable, and widening it costs the pass list height again; "No table found" under
+Deletes in Plane Cut (round2-08) is scrolled by the card, as before this round. `PassStart`,
+`Tracker::seed_model` / `drop_seed` and `SeedView` stay for old recordings and replays.

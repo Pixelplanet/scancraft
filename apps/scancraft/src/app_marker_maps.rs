@@ -351,8 +351,7 @@ impl ScanCraftApp {
     /// laser lines with Marker tracking (or Global Marker without a stored map) are placed by
     /// markers only. `continue_pass`: the pass to continue, judged on the settings it is captured
     /// with (`continued_config`: the pass's own scan mode and tracking, not the card's); `None`: a
-    /// new pass with the card's settings, which locates only when started with Same Position on
-    /// placed passes.
+    /// new pass with the card's settings (a new pass is a fresh scan: it never has to locate).
     pub(crate) fn locate_blocked(&self, continue_pass: Option<u32>) -> Option<String> {
         let config = match continue_pass {
             Some(id) => super::continued_config(&self.passes.iter().find(|p| p.id == id)?.meta.scan_config, &self.scan_config),
