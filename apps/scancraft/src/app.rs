@@ -6960,6 +6960,8 @@ mod tests {
         let (mut app, ctx) = camera_view_app();
         app.stage = Stage::Scan;
         app.settings.live_ai_segment = true;
+        // The "not installed" message, whatever this PC has installed.
+        app.ai_status.ready = false;
         app.setup_notice = Some(SetupNotice { text: "Scan mode changed to Cross Lines and tracking to Marker: the laser needs markers.".into(), reset: false });
         app.disconnect();
         for pass_placed in [false, true] {
@@ -6979,6 +6981,8 @@ mod tests {
         app.stage = Stage::Scan;
         app.ai_mask_open = false;
         app.settings.live_ai_segment = true;
+        // The "not installed" message, whatever this PC has installed.
+        app.ai_status.ready = false;
         let text = dock_text_in(&mut app, &ctx, 700.0, 81.0);
         assert!(text.contains("AI models are not installed") && text.contains("turn it off"), "{text}");
         let pressed = |app: &ScanCraftApp| crate::ui_shell::ribbon_groups(app).iter().flat_map(|g| g.buttons.iter()).find(|b| b.id == "ai_mask").map(|b| b.pressed).unwrap();
