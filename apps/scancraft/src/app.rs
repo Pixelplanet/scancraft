@@ -3113,7 +3113,10 @@ impl ScanCraftApp {
             }
             if !u.rgb_keyframes.is_empty() {
                 if let Some(pass) = self.active_pass.and_then(|id| self.passes.iter_mut().find(|p| p.id == id)) {
-                    pass.rgb_keyframes.extend(u.rgb_keyframes);
+                    for mut view in u.rgb_keyframes {
+                        view.id = pass.rgb_keyframes.len() as _;
+                        pass.rgb_keyframes.push(view);
+                    }
                 }
             }
             if let Some(t) = &u.tracking {

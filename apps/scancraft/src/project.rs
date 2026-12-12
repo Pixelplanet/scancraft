@@ -822,8 +822,9 @@ fn write_rgb_keyframes(dir: &Path, id: u32, kfs: &[scancraft_color::RgbKeyframe]
     }
     std::fs::create_dir_all(&rgb_dir).map_err(|e| e.to_string())?;
     let mut entries = Vec::with_capacity(kfs.len());
-    for kf in kfs {
-        let jpeg_file = format!("kf-{:06}.jpg", kf.id);
+    // Recorder ids restart at zero on Continue. The manifest index is pass-wide.
+    for (index, kf) in kfs.iter().enumerate() {
+        let jpeg_file = format!("view-{index:06}.jpg");
         std::fs::write(rgb_dir.join(&jpeg_file), &*kf.jpeg).map_err(|e| e.to_string())?;
         entries.push(RgbKeyframeManifestEntry {
             id: kf.id,
@@ -848,7 +849,14 @@ fn read_rgb_keyframes(dir: &Path, manifest_rel: &str) -> Result<Vec<scancraft_co
     let json = std::fs::read_to_string(&manifest_path).map_err(|e| format!("{}: {e}", manifest_path.display()))?;
     let entries: Vec<RgbKeyframeManifestEntry> = serde_json::from_str(&json).map_err(|e| format!("{}: {e}", manifest_path.display()))?;
     let mut out = Vec::with_capacity(entries.len());
-    for e in entries {
+    // A previous writer reused filenames. Only the last pose can belong
+    // to the JPEG left on disk. Keep the geometry usable without ghost views.
+    let mut seen = std::collections::HashSet::new();
+    for e in entries.into_iter().rev() {
+        if !seen.insert(e.jpeg_file.clone()) {
+            log::warn!("Duplicate RGB file in a continued pass. Skipping an overwritten view.");
+            continue;
+        }
         // (Inside the pass's colour folder, as the manifest itself.)
         let jpeg_path = files::resolve(rgb_dir, &e.jpeg_file).map_err(|e| e.to_string())?;
         let jpeg = std::fs::read(&jpeg_path).map_err(|err| format!("{}: {err}", jpeg_path.display()))?;
@@ -865,6 +873,7 @@ fn read_rgb_keyframes(dir: &Path, manifest_rel: &str) -> Result<Vec<scancraft_co
             depth_frame_index: e.depth_frame_index,
         });
     }
+    out.reverse();
     Ok(out)
 }
 
