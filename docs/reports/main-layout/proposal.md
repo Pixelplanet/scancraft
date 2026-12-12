@@ -1,6 +1,6 @@
 # Main-window layout: the right sidebar moves into the top bar
 
-Status: **proposal, 2026-12-11; implemented in a reduced form the same day (§9–§11).** The
+Status: **proposal, 2026-12-11; implemented in a reduced form the same day (§9–§11); second round after the product owner's feedback on 2026-12-12 (§13).** The
 design in §0–§8 is the original proposal; §9 lists which points of the UX review were taken,
 §10 the points not taken with reasons, §11 what the implementation does and what is left.
 The "before" screenshots `01`–`16` show the old window; the "after" screenshots are `after-*.png`. Written from the code at `6af626f` and from
@@ -597,3 +597,93 @@ problems. What was done:
 Screenshots refreshed after this round: `after-04` to `after-11` and `after-14` (rebuilt with the changes), new `after-21-scan-live-mask-on-card-closed.png` (a mask left on is in the dock while the card is closed). `after-01`–`03`, `12`, `13`, `15`–`20` were not re-taken; only small details differ there (the Scanner details button and the Clean *Accept* now use the kit buttons). A capture seen from another stage (finding 9) was not screenshotted: capturing in the Xvfb software renderer runs at a crawl; a test covers it.
 
 Test run of this round: `cargo test -p scancraft --bins` 612 tests: 611 passed on the full run, 1 load-flaky simulator capture test failed (`locating_is_judged_on_the_settings_the_capture_runs_with`) and passed alone; `cargo test -p scancraft-ui` 21 passed.
+
+## 13. Round 2 (product owner's feedback, 2026-12-12)
+
+The owner, after seeing the first round: the sidebar is gone, so the camera settings can sit to
+the right of the camera image again (more height for the pass list); the 3D view should be centred
+in the free space; and the "Object moved / Same position" choice is not needed, because every new
+pass is treated as a completely fresh scan anyway. All three are done.
+
+### 13.1 Camera View: settings right of the image
+
+- `ui_viewport.rs::camera_inset(…, side)`: in windows at least `SIDE_BY_SIDE_MIN_VIEW_W` = 1000 pt wide the card is
+  header (title + IR / Depth / Colour) over two columns: left the image with its distance gauge and the
+  marker legend under it, right the settings (`SIDE_SETTINGS_W` = 270 pt: Exposure, Gain, the laser
+  rows, Near / Far, the *Changed from the preset* line; the scanner-button row stays marked with
+  `kit::marked`). Below 1000 pt the old stacked layout (settings above the image) is the fallback.
+- Sizes: the image keeps 5:4 and 220-400 pt wide (default 288); the card takes at most half the
+  window's width (`SIDE_MAX_SHARE`) and is cut by height so the pass list keeps `LIST_FLOOR_H`
+  (150 pt, hard minimum 120). Nothing depends on the pass count (the existing test over 0 / 2 / 20
+  passes at four window sizes passes unchanged).
+- Measured (Xvfb, 8 passes, screenshots `round2-03` to `round2-07`): the card is 275 pt high at
+  1280 × 720 (it was about 350 pt stacked in `after-09`) and the pass list shows 6 rows there and at
+  1100 × 680 (round 1: 3 rows at 1280 × 720, 1.5-3 at 1100 × 680). The laser mode (Cross Lines +
+  Marker adds *Laser power*) fits in the same card; a test checks the card, the settings and the list
+  floor at the three window sizes.
+- The pass list above the card has the card's width (one column). That is wider than its rows need
+  (the list is 248 pt wide on stages without a Camera View); the alternative, a narrower list with a
+  ragged left column, was not built. A wide column costs 3D-view width, which the next point gives
+  back by centring.
+
+### 13.2 3D view centred in the free space
+
+- `scancraft_render::Camera` has `free: FreeView { centre, half }` (NDC): `projection_matrix`
+  moves the principal point to the free centre (`z_axis.x/y -= centre`), so everything that
+  projects or unprojects (drawing, picking, the triad, Plane Cut and Crop Box handles) stays
+  consistent without a change; `fit_bounding_box` frames the bounding sphere inside the free
+  part's smaller side. Orbit and pan still turn about `target`, which is now drawn at the free centre.
+- `ui_viewport.rs::central`: the free part is the viewport between the right edge of the left
+  column (and the inspector when open) and the left edge of the tool card (when open); it is
+  measured at the end of each frame (`app.free_view`, `free_view_of`) and applied at the start of
+  the next one. The centre is eased over about 0.17 s, so a card opening slides the scene; the
+  width is applied at once (it only sizes Fit). When the free part would be narrower than 30 % of the
+  window the whole viewport is used. The Point Pairs and AI Segment split views draw the camera in
+  panes of their own and use the plain camera.
+- Home / F / the fit after a step / the auto-framing of a capture all go through
+  `fit_bounding_box`, so they centre in the free part without a change of their own.
+- Tests: render crate (principal point, unprojection, fit in a narrow free part); app
+  (`the_scene_is_centred_in_the_free_part_of_the_viewport`: free part from the column's edge, target
+  at the free centre, pick round trip, a tool card narrows it).
+
+### 13.3 "Object moved / Same position" removed
+
+- The dock control (wide and compact forms), the Scan card / setup mentions, the `--auto` steps
+  `same` and `moved` and the wording are gone. The dock's idle line says "Next: Start (Space)
+  captures a new pass with this setup, placed afterwards on the Align tab." once passes are placed.
+- Behaviour: a **new pass is always a fresh scan** (`PassStart::Moved`, own frame, unaligned or
+  Reference, or in the stored marker map's frame for Global Marker). **Continue Pass** is unchanged: it
+  assumes the object has not moved and locates on the pass's own data before it fuses.
+- Removed code (cleanly separable): `ScanCraftApp::next_start`, the seeded-tracker start of a
+  new pass (`seed_tracker`, `seed_progress`, `project::seed_from` / `seed_views`, the set-up marker
+  helpers `same_setup_markers` / `same_setup_unplaced`, the "Same position cannot be used" start
+  blocks, `ScanUpdate::seed`). Kept on purpose: `PassStart::SamePosition` and
+  `AlignMethod::SamePosition` (an older project that has them still opens: the start is read and
+  ignored for behaviour, the alignment method shows as before), `AlignState::Locating`, and the tracker / pipeline / replay support for seeded sessions
+  (old recordings replay; no longer started by the app).
+- Tests: the Same Position tests were replaced where the behaviour still exists: a new pass after a
+  placed pass is a fresh scan (own frame, not seeded, no `locating` rows, not blocked for lack of
+  markers: `a_new_pass_is_a_fresh_scan_in_a_frame_of_its_own`, `a_new_pass_is_never_blocked_by_the_passes_before_it`,
+  the hide-earlier-passes test). Deleted with their subject: the Same Position locate, the
+  unaligned-set-up refusal and the cleaned-pass-seeds-a-Same-Position-pass tests.
+
+### 13.4 Screenshots (Xvfb, simulator; `round2-*.png`)
+
+| File | State |
+| --- | --- |
+| `round2-01-scan-idle.png` | Scan, ready, 1440 × 900, 2 passes |
+| `round2-02-scan-capturing.png` | Scan, capturing |
+| `round2-03/04/05-scan-8passes-*.png` | Scan, 8 passes at 1440 × 900, 1280 × 720, 1100 × 680 |
+| `round2-06/07-scan-laser-mode-*.png` | Cross Lines + Marker (Laser power row) at 1280 × 720 and 1100 × 680 |
+| `round2-08-clean-plane-cut-card.png` | Clean with the Plane Cut card: the part is centred between the browser and the card |
+| `round2-09-scan-narrow-stacked-900x640.png` | the stacked fallback below 1000 pt |
+
+Made as in §8 (`mode:CrossLines/Marker` for the laser mode; `addproject:` three times for 8 passes).
+
+### 13.5 Not done / limits
+
+- No real window or scanner check on Windows (Linux Xvfb with software rendering only; no scanner).
+- Below 1000 pt wide the Camera View is stacked as in round 1 and the pass list is short again (900 × 640: about one row).
+- The list above the Camera View is as wide as the card (see 13.1).
+- The vertical free part is not measured (the ribbon is outside the viewport; the navigation bar at the bottom is not counted).
+- Comments about "Same Position" remain in the tracker, pipeline, replay and capture-record code and docs that describe the seeded-session support kept for old recordings.

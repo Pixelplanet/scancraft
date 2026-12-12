@@ -28,7 +28,7 @@ const INSET_SETTINGS_MARGIN: f32 = 6.0;
 const MARKER_LEGEND_H: f32 = 22.0;
 /// Width of the settings column to the right of the camera image (side-by-side layout), including
 /// its inner margin. Narrow enough that every row of the laser modes still has a slider.
-pub(crate) const SIDE_SETTINGS_W: f32 = 250.0;
+pub(crate) const SIDE_SETTINGS_W: f32 = 270.0;
 /// Gap between the image column and the settings column.
 const SIDE_GAP: f32 = 8.0;
 /// Windows at least this wide put the camera settings to the right of the image (wide and short,
