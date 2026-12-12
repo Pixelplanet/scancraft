@@ -1338,3 +1338,36 @@ placement without Align. Report: `docs/reports/2026-12-09-global-marker-workflow
   loop-closing merge of near-duplicate markers before refining;
 - Revo's Global Markers Library entries (format unknown, the library on this PC is empty); export
   to Revo; renaming a library map.
+
+### 4.11 Every scan mode done, then fine-tuned; test objects per tracking mode (user, 2026-12-12) — planned
+
+The user's order: handheld scanning works (many tests with Full-field HD and the lasers + Marker
+over USB). Next, turntable scanning with markers on the turntable **and** on the table it stands on
+(two marker groups: the table's group gives the scanner's motion, the turntable's group the
+object's; either or both may move, as long as each group has enough markers; branch
+`agent/turntable-markers`). Then the remaining USB modes (live plan in
+`docs/reports/2026-12-11-usb-missing-modes.md`), so that every mode works and can be fine-tuned.
+Turning the object by hand with Feature / Color tracking plus AI segmentation comes after that.
+
+Test objects to settle (proposal, to be agreed with the user):
+- **Feature tracking:** objects with lots of distinct 3D shape and no symmetry, 10-30 cm: a shoe, a
+  figurine or toy, a gnarled piece of wood or a rock, a crumpled-paper object, a power tool. Hard
+  cases on purpose: a plain bowl or cylinder (should fail or warn), a flat plate (slides).
+- **Color tracking:** objects whose shape alone is ambiguous but whose surface carries a busy
+  print: a printed cereal box, a book with a cover, a mug or bottle with a label, a printed
+  cylinder; hard cases: a single-colour box (should fail or warn), a glossy print (reflections).
+- One object for both, scanned with every mode, as the shared reference (a laser + marker scan as
+  ground truth, as done for the Google device on 2026-12-11).
+
+### 4.12 Reuse across scanners: what is generic and what is POP-4-specific (user, 2026-12-12) — planned, after 4.11
+
+Once every POP 4 mode works, go through the findings and code (tracking, fusion, depth timing,
+marker grouping, room-light hint, scanner buttons, start/stop sequences, safety rules, the
+evaluation tools) and sort them into: generic logic every scanner with the same hardware gets
+(marker tracking, feature/colour tracking, fusion, turntable, AI segmentation, evaluation), and
+scanner-specific facts a driver supplies (streams and their timing, depth-to-IR lag, exposure
+ranges and steps, button codes, presets, which modes exist on which link). The aim: a new scanner
+needs only its driver and a capability description, not a second copy of the tracking and
+scanning logic. Inputs: `docs/guides/adding-a-scanner.md`, the conformance kit, the
+`scancraft-driver` capability types. Output: a list of what moves behind the driver interface and
+what stays generic, then the refactor.
