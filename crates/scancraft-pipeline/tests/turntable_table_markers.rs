@@ -164,7 +164,11 @@ fn pass(scene: &Scene, tracking: TrackingMode, laser: bool, motion: TurntableMod
     if laser {
         pipeline.depth = match motion {
             TurntableMode::HandheldFreeform | TurntableMode::Auto => Box::new(CrossStandIn),
-            _ => Box::new(TurntableFilter::new(Box::new(CrossStandIn), options.turntable.clone())),
+            _ => {
+                let mut filter = TurntableFilter::new(Box::new(CrossStandIn), options.turntable.clone());
+                filter.defer_lines();
+                Box::new(filter)
+            }
         };
     }
     run_pipeline(pipeline, scene)
@@ -202,6 +206,34 @@ fn assert_follows_from(name: &str, r: &Run, deg: f32, mm: f32, max_lost: usize, 
     assert!(r.max_rot_deg <= deg && r.max_trans_mm <= mm, "{name}: pose error {:.2} deg / {:.1} mm", r.max_rot_deg, r.max_trans_mm);
     assert!((r.turn.0 - r.turn.1).abs() <= deg, "{name}: turned {:.1} deg of {:.1}", r.turn.0, r.turn.1);
     assert!(r.map.0 >= 8 && r.map.1 <= 1, "{name}: map {}+{} (turntable stickers + others)", r.map.0, r.map.1);
+}
+
+#[test]
+fn review_non_fixed_lines_cannot_start_the_object_model() {
+    use scancraft_slam::{PoseHint, HintKind};
+    struct Uncertain(bool);
+    impl scancraft_pipeline::PoseEstimator for Uncertain {
+        fn name(&self) -> &'static str { "uncertain" }
+        fn estimate(&mut self, _: &SensorFrame, _: &FrameGeometry, _: &Transform) -> Option<PoseHint> {
+            self.0.then_some(PoseHint { kind: HintKind::Prior, pose: Transform::default() })
+        }
+    }
+    let s = scene(Default::default(), 2);
+    for prior in [true, false] {
+        let config = ScanConfig { tracking: TrackingMode::Marker, turntable_mode: TurntableMode::TurntableContinuous, ..Default::default() };
+        let mut p = pipeline_with(&config, MIN_MM, MAX_MM, &PipelineOptions::default()).unwrap();
+        let mut filter = TurntableFilter::new(Box::new(CrossStandIn), Default::default()).with_region(scancraft_pipeline::TurntableRegion {
+            normal: Vec3::Z, offset: 1000., center: Vec3::Z * 1000., radius_mm: 80., height_mm: 100., plane_margin_mm: 3.,
+        });
+        filter.defer_lines();
+        p.depth = Box::new(filter);
+        p.pose = Some(Box::new(Uncertain(prior)));
+        let mut t = tracker();
+        assert!(CrossStandIn.process(&s.frames[0]).unwrap().cloud.len() > 50);
+        for f in &s.frames { let _ = p.process(f, &mut t); }
+        t.flush();
+        assert!(t.keyframes().is_empty() && t.fused_points().is_empty(), "prior={prior}");
+    }
 }
 
 #[test]

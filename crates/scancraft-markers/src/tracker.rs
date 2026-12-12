@@ -375,13 +375,45 @@ pub struct MarkerTracker {
     two_set_bits: u32,
     /// Last weak secondary fit, identified by stable map ids and the relative rotation
     /// between the two fits. A brief occlusion need not erase a slow turn.
-    weak_turn: Option<(u64, Vec<u32>, glam::Quat)>,
+    weak_turn: Option<WeakTurn>,
     /// Turntable passes: frames the first map waited for enough markers in the zones it may take.
     first_frame_waits: u32,
 }
 
 /// Angular travel between independent fits of the same weak marker group.
 const WEAK_TURN_DEG: f32 = 1.0;
+
+#[derive(Clone, Debug)]
+struct WeakTurn {
+    frame: u64,
+    ids: Vec<u32>,
+    first: Vec3,
+    last: Vec3,
+    samples: u32,
+}
+
+// The two poses share their original map frame. For a real turn the relative
+// rotations have a common axis, even as the sensor moves. Allow sub-degree noise
+// and short gaps, but restart on a different group, reversal or implausible jump.
+fn weak_fit(history: &mut Option<WeakTurn>, frame: u64, ids: Vec<u32>, relative: glam::Quat) -> bool {
+    let v = relative.to_scaled_axis() * (180.0 / std::f32::consts::PI);
+    if let Some(h) = history {
+        let gap = frame.saturating_sub(h.frame);
+        let axis = h.first.normalize_or_zero();
+        let same = ids.iter().filter(|id| h.ids.contains(id)).count() >= 3;
+        let aligned = axis.dot(v) > 0. && axis.cross(v).length() <= 0.8 + v.length() * 0.12;
+        if same && (1..=30).contains(&gap) && aligned && v.distance(h.last) <= 3. * gap as f32 + 0.8
+            && axis.dot(v - h.last) >= -0.5 {
+            h.frame = frame;
+            h.ids = ids;
+            h.last = v;
+            h.samples += 1;
+            return h.samples >= 3 && axis.dot(v - h.first) >= WEAK_TURN_DEG;
+        }
+    }
+    *history = Some(WeakTurn { frame, ids, first: v, last: v, samples: 1 });
+    false
+}
 
 /// Frames the first map of a turntable pass waits for `fixed_min_inliers` markers on the
 /// turntable (or its rim) before it takes every marker not known to be the table's.
@@ -1114,14 +1146,7 @@ impl MarkerTracker {
                 if carrying_is_table && b.inliers() < self.config.reloc_min_inliers {
                     let ids: Vec<u32> = b.pairs.iter().map(|&(_, t)| map.markers[t].id).collect();
                     let relative = (b.transform.rotation * m.transform.rotation.conjugate()).normalize();
-                    if let Some((seen, _, start)) = self.weak_turn.as_mut().filter(|(seen, last, _)| {
-                        self.frames_seen.saturating_sub(*seen) <= 30 && ids.iter().filter(|id| last.contains(id)).count() >= 3
-                    }) {
-                        *seen = self.frames_seen;
-                        turned = start.angle_between(relative).abs().to_degrees() >= WEAK_TURN_DEG;
-                    } else {
-                        self.weak_turn = Some((self.frames_seen, ids, relative));
-                    }
+                    turned = weak_fit(&mut self.weak_turn, self.frames_seen, ids, relative);
                 } else {
                     self.weak_turn = None;
                 }
@@ -1295,7 +1320,11 @@ impl MarkerTracker {
                 // A mixed map must retain a baseline for slow motion. Averaging the
                 // turning stickers into a still table fit erases part of their travel.
                 let ambiguous = self.split.as_ref().is_some_and(|split| !split.report().region && split.report().relabelled == 0);
-                if self.mode == MapMode::Build && !ambiguous {
+                if self.mode == MapMode::Build && ambiguous {
+                    // Preserve the baseline, but phase-one pruning still needs the sightings.
+                    let marker = &mut map.markers[t];
+                    marker.observations = marker.observations.saturating_add(1);
+                } else if self.mode == MapMode::Build {
                     map.observe(t, m.transform.transform_point3(markers[s].position), markers[s].diameter_mm);
                 }
             }
@@ -2503,6 +2532,28 @@ pub(crate) mod tests {
         assert!(tracker.report().split.is_some_and(|r| r.relabelled >= 6), "{:?}", tracker.report().split);
         let map = tracker.map().lock().unwrap().positions();
         assert!(map.iter().all(|q| turntable.iter().any(|p| p.distance(*q) < 2.0)), "only turntable stickers left in the map: {} markers", map.len());
+    }
+
+    #[test]
+    fn review_weak_matches_need_consistent_rotation() {
+        let mut history = None;
+        for (i, axis) in [Vec3::Y, Vec3::X, Vec3::Z, Vec3::X].into_iter().enumerate() {
+            let q = glam::Quat::from_axis_angle(axis, (4.0 + i as f32).to_radians());
+            assert!(!weak_fit(&mut history, i as u64, vec![1,2,3,4], q), "chance fit {i}");
+        }
+    }
+
+    #[test]
+    fn review_one_marker_layer_survives_global_phase_one() {
+        let mut t = crate::GlobalMarkerSession::phase1(MarkerTrackerConfig { right_cx_offset: Some(OFFSET), ..Default::default() });
+        t.enable_turntable_split();
+        let dots = ring(11, 9, 300.0, 35.0, 85.0, &[]);
+        turntable_run(&mut t, &dots, &[], 20, 0.3, None);
+        let map = t.map();
+        let ids: Vec<_> = map.lock().unwrap().markers.iter().map(|m| m.id).collect();
+        assert!(ids.len() >= 6);
+        let (stored, _) = crate::StoredMarkerMap::captured("single layer", &map, &t.observations());
+        assert!(ids.iter().all(|id| stored.map.markers.iter().any(|m| m.id == *id && m.observations >= 2)));
     }
 
     #[test]

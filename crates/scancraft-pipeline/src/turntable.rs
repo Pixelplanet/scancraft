@@ -103,7 +103,7 @@ impl TurntableFilter {
         Self { inner, config, region: None, defer_lines: false, line_region: None, line_anchor: None, pool: Vec::new(), pooled_frames: 0, motion: None }
     }
 
-    pub(crate) fn defer_lines(&mut self) {
+    pub fn defer_lines(&mut self) {
         self.defer_lines = true;
     }
 
@@ -140,6 +140,8 @@ impl DepthSource for TurntableFilter {
     fn set_sensor_motion(&mut self, motion: Option<scancraft_core::Transform>) {
         self.motion = motion;
     }
+
+    fn needs_line_crop(&self) -> bool { self.defer_lines }
 
     fn crop_lines(&mut self, cloud: &mut PointCloud, markers: &scancraft_markers::MarkerTracker, pose: scancraft_core::Transform) {
         if !self.defer_lines {
@@ -414,6 +416,14 @@ fn table_correction(mut r: TurntableRegion, scene: &[Vec3], cfg: &TurntableConfi
     if plane.normal.z < cfg.min_up || plane.normal.dot(r.normal) > 30f32.to_radians().cos() {
         return None;
     }
+    // A row of stickers constrains a line, not a plane. Require inliers
+    // spanning at least 10 mm transverse to a long chord of the layout.
+    let inliers: Vec<_> = scene.iter().copied().filter(|p| (plane.normal.dot(*p) + plane.d).abs() <= 1.).collect();
+    let origin = *inliers.first()?;
+    let chord = inliers.iter().map(|p| *p - origin).max_by(|a,b| a.length_squared().total_cmp(&b.length_squared()))?.normalize_or_zero();
+    if !inliers.iter().any(|p| chord.cross(*p - origin).length() >= 10.) {
+        return None;
+    }
     r.normal = plane.normal;
     r.offset = -plane.d;
     r.center -= r.normal * r.height_of(r.center);
@@ -557,6 +567,8 @@ mod tests {
         assert!(!face.contains(part));
         let cfg = TurntableConfig::default();
         assert!(table_correction(face, &scene[..3], &cfg).is_none());
+        let row = [(-80., 0.), (-10., 0.1), (10., -0.1), (80., 0.)].map(|(x,y)| Vec3::new(x,200.+y,-50.));
+        assert!(table_correction(face, &row, &cfg).is_none());
         let corrected = table_correction(face, &scene, &cfg).unwrap();
         assert!(corrected.contains(part));
         assert!(!corrected.contains(scene[0]));
