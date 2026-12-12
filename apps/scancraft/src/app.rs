@@ -6994,7 +6994,7 @@ mod tests {
         let browser = area_rect(&ctx, "browser_card").unwrap();
         assert!((browser.width() - crate::ui_panels::BROWSER_WIDTH).abs() < 2.);
         assert!(browser.width() < app.inset_rect.unwrap().width());
-        let column = browser.right();
+        let column = browser.right().max(app.inset_rect.unwrap().right());
         let free = app.free_view;
         assert!(free.centre.x > 0.15 && free.half.x < 0.85, "the left column leaves a narrower, off-centre part: {free:?}");
         assert!(app.camera.free.centre.x > 0.15, "the camera is drawn with it: {:?}", app.camera.free);
@@ -8234,7 +8234,9 @@ mod tests {
         a.rename_pass(2, " ");
         a.rename_pass(2, " pass 1 ");
         assert_eq!(a.passes[1].name, "Pass 2");
+        a.project.saved_generation = a.next_generation;
         a.rename_pass(2, " Inside ");
+        assert!(a.dirty());
         assert_eq!(a.passes[1].name, "Inside");
         a.undo();
         assert_eq!(a.passes[1].name, "Pass 2");
@@ -15003,6 +15005,75 @@ mod tests {
         let chromatic = loaded.points.iter().filter(|p| p.color.r.abs_diff(p.color.b) > 40).count();
         println!("{chromatic} of {} points with red-blue difference above 40", loaded.points.len());
         assert!(chromatic > 0);
+    }
+
+    #[test]
+    fn review_continued_colour_preserves_each_image_and_pose() {
+        let dir = temp_dir("continued-rgb");
+        let mut live = app();
+        live.prefs.work_root = Some(dir.join("work"));
+        simulator(&mut live, scancraft_driver::mock::MockMotion { period_ms: 40, ..Default::default() });
+        let id = capture_pass(&mut live, ScanConfig { color_texture: true, ..Default::default() }, 15);
+        let first = live.passes[0].rgb_keyframes.len();
+        continue_pass(&mut live, id, 18);
+        let views = live.passes[0].rgb_keyframes.clone();
+        assert!(first > 0 && views.len() > first);
+        let folder = dir.join("Colour");
+        live.save_project(folder.clone());
+        wait_for_jobs(&mut live, Duration::from_secs(60));
+        release(&mut live);
+        let pass = project::load(&folder).unwrap().passes.remove(0);
+        assert_eq!(pass.rgb_keyframes.len(), views.len());
+        for (saved, original) in pass.rgb_keyframes.iter().zip(&views) {
+            assert!(saved.jpeg == original.jpeg, "overwritten view {}", original.id);
+            assert_eq!(saved.camera_pose.translation, original.camera_pose.translation);
+            assert_eq!(saved.camera_pose.rotation, original.camera_pose.rotation);
+        }
+        let rebuilt = project::rebuild(pass);
+        let mut expected = rebuilt.points.clone();
+        for session in [&views[..first], &views[first..]] {
+            let stats = scancraft_color::colorize_points(&mut expected, session, &Default::default());
+            assert!(stats.keyframes_used > 0);
+        }
+        scancraft_color::colorize_points(&mut expected, &views, &Default::default());
+        assert!(rebuilt.points.iter().zip(expected).all(|(p,q)| p.color == q.color));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn review_unswitched_auto_continues_as_handheld() {
+        use scancraft_driver::{TrackingMode, TurntableMode};
+        let mut live = app();
+        simulator(&mut live, Default::default());
+        let id = capture_pass(&mut live, ScanConfig { tracking: TrackingMode::Marker, turntable_mode: TurntableMode::Auto, ..Default::default() }, 10);
+        let cfg = &live.passes[0].meta.scan_config;
+        assert_eq!(cfg.turntable_mode, TurntableMode::HandheldFreeform);
+        assert_eq!(continued_config(cfg, &live.scan_config).turntable_mode, TurntableMode::HandheldFreeform);
+        continue_pass(&mut live, id, 10);
+        let log = live.passes[0].meta.capture.as_ref().unwrap().lock().unwrap();
+        assert!(mixed_segments(&log.record.captures).is_none());
+    }
+
+    #[test]
+    fn review_clean_preview_has_relief() {
+        let mut live = app();
+        simulator(&mut live, Default::default());
+        capture_pass(&mut live, ScanConfig { color_texture: true, ..Default::default() }, 12);
+        assert_eq!(live.display_shading(), PointShading::Vertex);
+        open_and_count(&mut live, Tool::Outliers);
+        assert_eq!(live.display_shading(), PointShading::Lit);
+    }
+
+    #[test]
+    fn review_no_reprojection_on_ui() {
+        let mut live = app();
+        simulator(&mut live, Default::default());
+        project::COLOUR_CALLS.with(|n| n.set(0));
+        let id = capture_pass(&mut live, ScanConfig { color_texture: true, ..Default::default() }, 12);
+        assert!(!live.passes[0].rgb_keyframes.is_empty());
+        let own = live.passes[0].tracker.lock().unwrap().fused_points();
+        live.apply_cleaned(vec![(id, PointCloud::from_points(own))], None);
+        assert_eq!(project::COLOUR_CALLS.with(|n| n.get()), 0);
     }
 
     #[test]

@@ -456,8 +456,13 @@ fn is_identity(t: &Transform) -> bool {
     t.translation.length_squared() < 1e-12 && t.rotation.angle_between(Quat::IDENTITY) < 1e-7
 }
 
+#[cfg(test)]
+thread_local! { pub static COLOUR_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
 /// Reconstruct display colours from the calibrated views before placement.
 pub fn display_points(mut points: Vec<Point3D>, rgb: &[scancraft_color::RgbKeyframe], t: &Transform) -> Vec<Point3D> {
+    #[cfg(test)]
+    if !rgb.is_empty() { COLOUR_CALLS.with(|n| n.set(n.get() + 1)); }
     // RGB camera poses are pass-local, even after the pass is aligned.
     scancraft_color::colorize_points(&mut points, rgb, &Default::default());
     place(points, t)

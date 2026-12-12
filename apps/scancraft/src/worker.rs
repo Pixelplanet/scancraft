@@ -1735,6 +1735,34 @@ mod tests {
     }
 
     #[test]
+    fn review_auto_cannot_restart_after_stop() {
+        use scancraft_driver::{TrackingMode, TurntableMode};
+        let make = || {
+            let config = scancraft_driver::ScanConfig { tracking: TrackingMode::Marker, turntable_mode: TurntableMode::Auto, ..Default::default() };
+            let mut h = Harness::with_config(FakeBackend::new(OBJECT), false, config);
+            h.config.turntable_mode = TurntableMode::TurntableContinuous;
+            h.motion.table_markers = scancraft_driver::mock::MOCK_TABLE_MARKERS.len();
+            h.motion.turntable_step_rad = 1.0f32.to_radians();
+            h
+        };
+        let mut control = make();
+        let boundary = (1..=45).find(|_| control.feed().auto_turntable).unwrap();
+        let mut h = make();
+        for _ in 1..boundary { h.feed(); }
+        let before = h.fused();
+        assert!(before > 0);
+        h.updates.close();
+        h.frames.blocking_send(MockDevice::scan_frame(&h.config, &h.motion, h.next)).unwrap();
+        drop(h.frames);
+        h.rt.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                while Arc::strong_count(&h.tracker) > 1 { tokio::time::sleep(std::time::Duration::from_millis(10)).await; }
+            }).await.unwrap();
+        });
+        assert!(h.tracker.lock().unwrap().fused_points().len() >= before);
+    }
+
+    #[test]
     fn auto_motion_signals_one_clean_restart_even_without_recording() {
         use scancraft_driver::{TrackingMode, TurntableMode};
         let config = scancraft_driver::ScanConfig {
