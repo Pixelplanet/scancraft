@@ -19,7 +19,6 @@ use scancraft_ui::theme::Tokens;
 
 use crate::app::{Capture, ScanCraftApp};
 use crate::file_picker::PickPurpose;
-use crate::project::PassStart;
 use crate::scan_modes::{self, Choice, Field, OptionState};
 use crate::ui_marker_maps::NO_MAP_LABEL;
 
@@ -1321,11 +1320,9 @@ pub fn pass_strip(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
         let f = l.record.total_frames();
         (f.lost, f.processed)
     });
-    let placement = match (p.meta.alignment.label(), p.meta.start) {
-        (label, _) if label.starts_with("Reference") => "Reference".to_string(),
-        (label, PassStart::SamePosition) if label.starts_with("Unaligned") => "Not placed: Align it".to_string(),
-        (_, PassStart::SamePosition) => "Same position".to_string(),
-        (label, _) => label.to_string(),
+    let placement = match p.meta.alignment.label() {
+        label if label.starts_with("Reference") => "Reference".to_string(),
+        label => label.to_string(),
     };
     let own = app.setup_differs_from_pass(id);
     let refusal = app.continue_refusal(id);

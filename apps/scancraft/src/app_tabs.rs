@@ -15,7 +15,7 @@ use super::{AlignPreview, DatumPicking, Highlight, OrientPreview, PairPicking, P
 use crate::ai_segment::AiPicking;
 use crate::isolation::ObjectPicking;
 use crate::model::*;
-use crate::project::{PassStart, ProjectInfo};
+use crate::project::ProjectInfo;
 
 /// A project that is open but not active: everything that belongs to one project.
 pub struct ProjectTab {
@@ -28,7 +28,6 @@ pub struct ProjectTab {
     solid_keep: Vec<crate::model::SolidKeepSite>,
     history: History,
     pub project: ProjectInfo,
-    next_start: PassStart,
     align_preview: Option<AlignPreview>,
     poses_preview: Option<PosesPreview>,
     orient_preview: Option<OrientPreview>,
@@ -66,7 +65,6 @@ impl ProjectTab {
             solid_keep: Vec::new(),
             history: History::default(),
             project: ProjectInfo { name, ..ProjectInfo::default() },
-            next_start: PassStart::Moved,
             align_preview: None,
             poses_preview: None,
             orient_preview: None,
@@ -123,7 +121,6 @@ impl ScanCraftApp {
         swap(&mut self.solid_keep, &mut tab.solid_keep);
         swap(&mut self.history, &mut tab.history);
         swap(&mut self.project, &mut tab.project);
-        swap(&mut self.next_start, &mut tab.next_start);
         swap(&mut self.align_preview, &mut tab.align_preview);
         swap(&mut self.poses_preview, &mut tab.poses_preview);
         swap(&mut self.orient_preview, &mut tab.orient_preview);

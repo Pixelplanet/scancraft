@@ -808,8 +808,6 @@ pub struct ScanCraftApp {
     pub history: History,
     pub settings: Settings,
     pub project: ProjectInfo,
-    /// How the next new pass starts (object moved, or not touched).
-    pub next_start: PassStart,
     pub align_preview: Option<AlignPreview>,
     /// Align All or Refine All waiting for Accept / Reject.
     pub poses_preview: Option<PosesPreview>,
@@ -964,7 +962,7 @@ pub struct ScanCraftApp {
     pub highlight: Option<Highlight>,
     /// When the tracker last reported a re-location.
     pub relocated_at: Option<Instant>,
-    /// Since when the capture has been locating (Continue Pass, Same Position), and whether the
+    /// Since when the capture has been locating (Continue Pass), and whether the
     /// status line has said what to do after it took long.
     locating_since: Option<Instant>,
     locating_hint_said: bool,
@@ -987,6 +985,9 @@ pub struct ScanCraftApp {
     pub inset_controls_h: f32,
     /// Where the camera view was drawn last frame (the browser makes room for it).
     pub inset_rect: Option<egui::Rect>,
+    /// The part of the 3D viewport the cards leave free, as the last frame measured it: the
+    /// scene is centred in it and Fit / Home frame the geometry inside it (`central`).
+    pub free_view: scancraft_render::FreeView,
     /// Development and tests: record the simulator's streams into the project too (real
     /// scanners are recorded whenever `prefs.record_raw` is on).
     pub record_simulator: bool,
@@ -1178,7 +1179,6 @@ impl ScanCraftApp {
             history: History::default(),
             settings: Settings::default(),
             project: ProjectInfo::default(),
-            next_start: PassStart::Moved,
             align_preview: None,
             poses_preview: None,
             orient_preview: None,
@@ -1263,6 +1263,7 @@ impl ScanCraftApp {
             inset_wanted: None,
             inset_controls_h: 0.0,
             inset_rect: None,
+            free_view: scancraft_render::FreeView::default(),
             record_simulator: false,
             reserved_pass: None,
             recording_check: None,
@@ -2164,7 +2165,7 @@ impl ScanCraftApp {
     }
 
     /// Start capturing into an existing pass, with its tracker. Continue Pass is for an object that
-    /// has not moved (a moved object gets a new pass, "Object moved", aligned afterwards): only
+    /// has not moved (every new pass is a fresh scan in a frame of its own, aligned afterwards): only
     /// the scanner was put down and picked up, so the capture first finds the scanner's place on
     /// the pass's model, by its markers in the marker modes (`MarkerPlan::seed`) or by its surface,
     /// and fuses nothing until it has (`Tracker::begin_locating`). It no longer carries on from
@@ -2208,7 +2209,7 @@ impl ScanCraftApp {
             self.say(Tone::Error, format!("Cannot start: {reason}"));
             return;
         }
-        // Continue Pass and Same Position find their place before they fuse anything; in the
+        // Continue Pass finds its place before it fuses anything; in the
         // laser modes only markers can place a frame.
         if let Some(why) = self.locate_blocked(self.continue_pass) {
             self.continue_pass = None;
@@ -2706,13 +2707,12 @@ impl ScanCraftApp {
                             Err(e) => log::warn!("factory laser model metroExtra.bin could not be parsed: {e}"),
                         }
                     }
-                    let same_setup = self.same_setup_markers();
                     let continued = self.continue_pass.take().and_then(|id| self.passes.iter_mut().find(|p| p.id == id));
                     let mut dropped_choice: Option<String> = None;
                     let mut model_basis = None;
                     let mut hid_others: Option<&'static str> = None;
                     // The markers this capture locates against (Continue Pass: the pass's own, in
-                    // its frame; Same Position: the set-up's, in the project frame).
+                    // its frame; a new pass has none: it is a fresh scan).
                     let mut marker_seed: Option<scancraft_markers::MarkerMap> = None;
                     self.hidden_for_capture = None;
                     self.locating_since = None;
@@ -2751,32 +2751,23 @@ impl ScanCraftApp {
                             // so it shares the placement of every pass tracked against that map.
                             let marker_map = self.marker_map_for_capture(&scan_config);
                             let same_map = marker_map.as_ref().and_then(|m| self.placed_pass_on_map(&m.id));
-                            let mut meta = PassMeta::new(scan_config.clone(), device, if first || marker_map.is_some() { PassStart::Moved } else { self.next_start });
+                            let mut meta = PassMeta::new(scan_config.clone(), device, PassStart::Moved);
                             meta.marker_map = marker_map;
                             meta.alignment = if let Some(transform) = same_map {
                                 meta.transform = transform;
                                 AlignState::aligned(project::AlignMethod::MarkerMap, None)
                             } else if first {
                                 AlignState::Reference
-                            } else if meta.start == PassStart::SamePosition {
-                                if self.seed_tracker(&tracker) {
-                                    marker_seed = marker_map_ops::marker_seed(same_setup.iter().copied());
-                                    AlignState::Locating
-                                } else {
-                                    self.show_toast("Same Position: the placed passes could not be loaded as a starting model; this pass starts unaligned (Align All places it afterwards)");
-                                    AlignState::Unaligned
-                                }
                             } else {
                                 AlignState::Unaligned
                             };
                             // A pass in its own frame does not line up with the others until it
-                            // is aligned: only it is shown while it is scanned. A Same Position
-                            // pass that starts on the placed passes, and a Global Marker pass on
-                            // a map other placed passes share, are in the project frame: the
-                            // placed passes, the merged model and the mesh stay, only passes not
-                            // placed (in frames of their own) are hidden. A marker map capture
-                            // keeps no pass.
-                            let lines_up = same_map.is_some() || meta.alignment == AlignState::Locating;
+                            // is aligned: only it is shown while it is scanned. A Global Marker
+                            // pass on a map other placed passes share is in the project frame:
+                            // the placed passes, the merged model and the mesh stay, only passes
+                            // not placed (in frames of their own) are hidden. A marker map
+                            // capture keeps no pass.
+                            let lines_up = same_map.is_some();
                             if !self.marker_maps.capturing() && self.hide_for_new_pass(lines_up) {
                                 hid_others = Some(if lines_up { UNPLACED_HIDDEN_WHILE_SCANNING } else { HIDDEN_WHILE_SCANNING });
                             }
@@ -2949,7 +2940,7 @@ impl ScanCraftApp {
 
     /// The running capture's marker tracker map (pass frame), merged into the markers its pass had
     /// when the capture started (see [`project::PassMarker::merged`]).
-    /// Continue Pass / Same Position: says when the capture found its place, and what to do when
+    /// Continue Pass: says when the capture found its place, and what to do when
     /// it takes long (nothing is fused meanwhile).
     fn locating_progress(&mut self, locating: bool, state: scancraft_slam::TrackingState) {
         let name = self.active_pass.map(|id| self.pass_name(id)).unwrap_or_default();
@@ -2962,16 +2953,12 @@ impl ScanCraftApp {
                 } else {
                     "the area scanned before"
                 };
-                self.say(Tone::Warning, format!("{name} has not found its place yet: aim at {aim}. Nothing is added until it does. If the object was moved, stop and start a new pass with Object moved."));
+                self.say(Tone::Warning, format!("{name} has not found its place yet: aim at {aim}. Nothing is added until it does. If the object was moved, stop and start a new pass."));
             }
             return;
         }
         if self.locating_since.take().is_some() && matches!(state, scancraft_slam::TrackingState::Tracking | scancraft_slam::TrackingState::Slow) {
-            let same_position = self.active_pass.and_then(|id| self.passes.iter().find(|p| p.id == id)).is_some_and(|p| p.meta.alignment == AlignState::Locating);
-            // A Same Position pass says so when its seed registers (`seed_progress`).
-            if !same_position {
-                self.say(Tone::Success, format!("{name} found its place again; capturing on the scanned part"));
-            }
+            self.say(Tone::Success, format!("{name} found its place again; capturing on the scanned part"));
         }
     }
 
@@ -3063,9 +3050,6 @@ impl ScanCraftApp {
                 if let Some(pass) = self.active_pass.and_then(|id| self.passes.iter_mut().find(|p| p.id == id)) {
                     pass.keyframes.extend(u.keyframes);
                 }
-            }
-            if let Some(seed) = u.seed {
-                self.seed_progress(seed);
             }
             if let Some(basis) = u.track_basis {
                 if let Some(pass) = self.active_pass.and_then(|id| self.passes.iter_mut().find(|p| p.id == id)) {
@@ -6626,7 +6610,7 @@ mod tests {
     }
 
     #[test]
-    fn camera_view_settings_sit_above_the_image_and_the_legend_below_it() {
+    fn camera_view_settings_sit_right_of_the_image_and_the_legend_below_it() {
         let (mut app, ctx) = camera_view_app();
         app.previewing = true;
         app.overlay = Some(marker_overlay(12));
@@ -6638,17 +6622,44 @@ mod tests {
         let tracks = slider_tracks(&out);
         assert!(tracks.len() >= 4, "exposure, gain, near and far: {tracks:?}");
         for r in &tracks {
+            // Owner, 2026-12-12: the settings are a column to the right of the image (and its
+            // distance gauge), inside the card, level with the image.
+            assert!(r.left() >= l.image.right() + 20.0, "a slider right of the image and its gauge: {r:?} vs image {:?}", l.image);
+            assert!(r.top() >= l.card.top() && r.bottom() <= l.card.bottom(), "inside the card: {r:?} vs {:?}", l.card);
+            assert!(r.right() <= l.card.right(), "inside the card: {r:?} vs {:?}", l.card);
+        }
+        assert!(l.settings.left() >= l.image.right() + 20.0 && l.settings.right() <= l.card.right() + 0.5, "settings {:?} beside image {:?}", l.settings, l.image);
+        assert!(l.settings.top() < l.image.bottom() && l.settings.bottom() > l.image.top(), "settings level with the image: {:?} {:?}", l.settings, l.image);
+        let legend = l.legend.expect("a legend with markers");
+        assert!(legend.row.top() >= l.image.bottom() - 0.5 && legend.row.bottom() <= l.card.bottom() + 0.5, "legend under the image: {:?}", legend.row);
+        assert!(legend.row.right() <= l.settings.left() + 0.5, "the legend stays in the image column: {:?} {:?}", legend.row, l.settings);
+        app.previewing = false;
+    }
+
+    /// Under 1000 pt of view width the card does not have the room for a second column: the
+    /// settings are stacked above the image, as before the owner's 2026-12-12 request.
+    #[test]
+    fn camera_view_stacks_its_settings_above_the_image_in_a_narrow_window() {
+        let (mut app, ctx) = camera_view_app();
+        app.previewing = true;
+        app.overlay = Some(marker_overlay(12));
+        let mut last = None;
+        for _ in 0..3 {
+            last = Some(camera_view_frame(&mut app, &ctx, Vec::new(), 900.0, 560.0));
+        }
+        let (l, out) = last.unwrap();
+        let tracks = slider_tracks(&out);
+        assert!(tracks.len() >= 4, "exposure, gain, near and far: {tracks:?}");
+        for r in &tracks {
             assert!(r.bottom() <= l.image.top() && r.top() >= l.card.top(), "a slider above the image: {r:?} vs image {:?}", l.image);
             assert!(r.left() >= l.card.left() && r.right() <= l.card.right(), "inside the card: {r:?} vs {:?}", l.card);
         }
-        assert!(l.settings.bottom() <= l.image.top() + 0.5, "settings {:?} above image {:?}", l.settings, l.image);
-        let legend = l.legend.expect("a legend with markers");
-        assert!(legend.row.top() >= l.image.bottom() - 0.5 && legend.row.bottom() <= l.card.bottom() + 0.5, "legend under the image: {:?}", legend.row);
+        assert!(l.card.width() <= 340.0, "one narrow column: {:?}", l.card);
         app.previewing = false;
     }
 
     #[test]
-    fn camera_view_default_footprint_is_small() {
+    fn camera_view_default_footprint_is_wide_and_short() {
         let (mut app, ctx) = camera_view_app();
         let content_h = 860.0;
         let mut l = None;
@@ -6657,11 +6668,17 @@ mod tests {
         }
         let l = l.unwrap();
         assert_eq!(app.inset_width, crate::ui_viewport::INSET_DEFAULT_W);
-        assert!(l.card.width() <= 330.0, "one column, about 326 pt wide: {:?}", l.card);
-        assert!(l.card.height() <= content_h * 0.62 + 1.0, "within 62 % of the height: {:?}", l.card);
         assert!((l.image.width() / l.image.height() - 1.25).abs() < 0.01, "5:4 image: {:?}", l.image);
-        // Today's view was about 710 x 386 pt: less than 60 % of its area.
-        assert!(l.card.area() < 0.6 * 710.0 * 386.0, "{:?}", l.card);
+        assert!(l.card.width() <= 0.4 * 1600.0, "no more than 40 % of the window's width: {:?}", l.card);
+        assert!(l.card.height() <= 300.0, "short: {:?}", l.card);
+        // The stacked card of the same window (the layout before 2026-12-12) was far taller.
+        let (mut stacked, ctx) = camera_view_app();
+        let mut st = None;
+        for _ in 0..3 {
+            st = Some(camera_view_frame(&mut stacked, &ctx, Vec::new(), 900.0, content_h).0);
+        }
+        let st = st.unwrap();
+        assert!(l.card.height() + 100.0 < st.card.height(), "side by side {:?} vs stacked {:?}", l.card, st.card);
     }
 
     #[test]
@@ -6673,7 +6690,7 @@ mod tests {
         assert!((l.image.width() - crate::ui_viewport::INSET_MAX_W).abs() < 0.5);
         let (big, out) = camera_view_frame(&mut app, &ctx, Vec::new(), 1900.0, 1400.0);
         assert!(slider_tracks(&out).len() >= 4, "exposure, gain, near and far at the largest size");
-        assert!(big.settings.bottom() <= big.image.top() + 0.5);
+        assert!(big.settings.left() >= big.image.right());
         app.inset_width = 100.0;
         camera_view_frame(&mut app, &ctx, Vec::new(), 1600.0, 860.0);
         assert_eq!(app.inset_width, crate::ui_viewport::INSET_MIN_W);
@@ -6686,7 +6703,7 @@ mod tests {
         assert_eq!(app.inset_width, crate::ui_viewport::INSET_MIN_W);
         let tracks = slider_tracks(&out);
         assert!(tracks.len() >= 4, "exposure, gain, near and far in a short window: {tracks:?}");
-        assert!(tracks.iter().all(|r| r.bottom() <= l.image.top() && r.left() >= l.card.left() && r.right() <= l.card.right()), "above the image, inside the card");
+        assert!(tracks.iter().all(|r| r.left() >= l.image.right() && r.left() >= l.card.left() && r.right() <= l.card.right()), "right of the image, inside the card");
         assert!(l.card.top() >= 0.0 && l.card.height() <= content_h, "inside the view: {:?}", l.card);
         // Compact: the four rows take no more than the old open section did (about 160 pt).
         assert!(l.settings.height() <= 160.0, "{:?}", l.settings);
@@ -6760,6 +6777,78 @@ mod tests {
             }
             assert!(cameras.iter().all(|c| (c.min - cameras[0].min).abs().max_elem() < 0.5 && (c.size() - cameras[0].size()).abs().max_elem() < 0.5), "{w}x{h}: the Camera View is the same with 0, 2 and 20 passes: {cameras:?}");
         }
+    }
+
+    /// The laser modes add rows (laser power, laser exposure, notes): the side column holds them
+    /// inside the card, the card inside the view and the pass list keeps its height, at the
+    /// window sizes of the proposal.
+    #[test]
+    fn the_laser_rows_fit_beside_the_image_at_the_small_window_sizes() {
+        for (w, h) in [(1440.0, 900.0), (1280.0, 720.0), (1100.0, 680.0)] {
+            let (mut app, ctx) = camera_view_app();
+            app.stage = Stage::Scan;
+            app.show_inset = true;
+            app.scan_config.light = scancraft_driver::LightSource::CrossLines;
+            app.scan_config.tracking = scancraft_driver::TrackingMode::Marker;
+            let rows = app.laser_settings();
+            assert!(!rows.is_empty(), "the simulator offers laser settings in Cross Lines + Marker");
+            for id in 1..=8 {
+                add_pass(&mut app, id, AlignState::Unaligned);
+            }
+            for _ in 0..4 {
+                central_frame(&mut app, &ctx, w, h);
+            }
+            let cam = app.inset_rect.expect("the Camera View is shown");
+            let list = area_rect(&ctx, "browser_card").expect("the pass list");
+            let content = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(w, h));
+            assert!(content.contains_rect(cam), "{w}x{h}: the card {cam:?} stays in the window");
+            assert!(list.bottom() <= cam.top() + 0.5 && list.height() >= 120.0 - 0.5, "{w}x{h}: the list {list:?} above the camera {cam:?}");
+            // Every row of the card is inside it: draw it again and read the settings block.
+            let l = camera_view_frame(&mut app, &ctx, Vec::new(), w, h - 130.0).0;
+            assert!(l.settings.left() >= l.image.right() && l.settings.right() <= l.card.right() + 0.5 && l.settings.bottom() <= l.card.bottom() + 0.5, "{w}x{h}: settings {:?} in card {:?}", l.settings, l.card);
+        }
+    }
+
+    /// Owner, 2026-12-12: the geometry is centred in the free part of the viewport, not behind
+    /// the left column or a tool card. The target is drawn at the free centre, Fit frames the
+    /// geometry inside the free part, a pick at that pixel unprojects to the target, and the
+    /// split views (own panes) use the plain camera.
+    #[test]
+    fn the_scene_is_centred_in_the_free_part_of_the_viewport() {
+        let (mut app, ctx) = camera_view_app();
+        ctx.all_styles_mut(|s| s.animation_time = 0.0);
+        app.stage = Stage::Scan;
+        app.show_inset = true;
+        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
+        let (w, h) = (1440.0, 900.0);
+        for _ in 0..4 {
+            central_frame(&mut app, &ctx, w, h);
+        }
+        let column = app.inset_rect.expect("the Camera View is shown").right();
+        let free = app.free_view;
+        assert!(free.centre.x > 0.15 && free.half.x < 0.85, "the left column leaves a narrower, off-centre part: {free:?}");
+        assert!(app.camera.free.centre.x > 0.15, "the camera is drawn with it: {:?}", app.camera.free);
+        // The free part runs from the column to the window's right edge.
+        let left_px = (free.centre.x - free.half.x) * 0.5 * w + w * 0.5;
+        assert!((left_px - column).abs() < 20.0, "free part starts right of the column ({left_px} vs {column})");
+        // Fit: the geometry's centre is drawn at the free centre, inside the free part.
+        app.fit_view();
+        let vp = app.camera.view_projection();
+        let ndc = vp.project_point3(app.camera.target);
+        assert!((ndc.x - app.camera.free.centre.x).abs() < 1e-3 && ndc.y.abs() < 1e-3, "{ndc:?}");
+        // Picking: the pixel the target is drawn at unprojects to the target.
+        let back = vp.inverse().project_point3(ndc);
+        assert!(back.distance(app.camera.target) < 0.5, "{back:?}");
+        // A tool card at the right narrows the free part from that side and moves its centre back.
+        let before = app.free_view;
+        app.tool = Some(Tool::Outliers);
+        for _ in 0..4 {
+            central_frame(&mut app, &ctx, w, h);
+        }
+        assert!(app.free_view.half.x < before.half.x && app.free_view.centre.x < before.centre.x, "{:?} -> {:?}", before, app.free_view);
+        // Too little room: the whole viewport again.
+        let tiny = crate::ui_viewport::free_view_of(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1000.0, 600.0)), 800.0, egui::Rect::NOTHING, egui::Rect::NOTHING);
+        assert_eq!(tiny, scancraft_render::FreeView::default());
     }
 
     #[test]
@@ -8383,17 +8472,6 @@ mod tests {
     }
 
     #[test]
-    fn a_cleaned_pass_seeds_a_same_position_pass() {
-        let mut app = app();
-        add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
-        // Cleaned: only the block is left.
-        let block: Vec<Point3D> = table_and_block().into_iter().filter(|p| p.position[2] > 0.5).collect();
-        app.passes[0].edit = Some(Arc::new(PointCloud::from_points(block)));
-        let tracker: SharedTracker = Arc::new(std::sync::Mutex::new(scancraft_slam::Tracker::new()));
-        assert!(app.seed_tracker(&tracker), "a cleaned pass gave no starting model");
-    }
-
-    #[test]
     fn new_project_opens_a_tab_and_keeps_the_open_one() {
         let mut app = app();
         add_fixed_pass(&mut app, 1, table_and_block(), Transform::default());
@@ -9753,7 +9831,6 @@ mod tests {
         assert_eq!(pass_state(&app, first), AlignState::Reference);
         assert_eq!(dot(&app, first), t.accent, "the first pass defines the frame");
         assert!(!crate::ui_panels::align_dot_tip(pass_state(&app, first)).is_empty());
-        app.next_start = crate::project::PassStart::Moved;
         let second = capture_pass(&mut app, ScanConfig { color_texture: false, ..Default::default() }, 8);
         let state = pass_state(&app, second);
         assert_eq!(state, AlignState::Unaligned, "a pass scanned after the object moved needs aligning");
@@ -14774,7 +14851,6 @@ mod tests {
         let turntable = |tracking| ScanConfig { turntable_mode: scancraft_driver::TurntableMode::TurntableContinuous, tracking, color_texture: false, ..ScanConfig::default() };
         let mut ids = Vec::new();
         for tracking in [scancraft_driver::TrackingMode::Feature, scancraft_driver::TrackingMode::Marker] {
-            app.next_start = crate::project::PassStart::Moved;
             let id = capture_pass(&mut app, turntable(tracking), 50);
             let log = capture_of(&app, id);
             let log = log.lock().unwrap();
@@ -14793,7 +14869,6 @@ mod tests {
             ids.push(id);
         }
         // A handheld pass of the same scene in the same project (the simulator orbits it).
-        app.next_start = crate::project::PassStart::Moved;
         simulator_reconnect(&mut app, scancraft_driver::mock::MockMotion { period_ms: 90, ..Default::default() });
         let hand = capture_pass(&mut app, ScanConfig { color_texture: false, ..ScanConfig::default() }, 60);
         let folder = dir.join("Turntable");
@@ -15930,11 +16005,11 @@ mod tests {
         assert!(pass.markers.len() >= markers0 && pass.markers.len() <= truth.len(), "{} markers", pass.markers.len());
     }
 
-    /// A Same Position pass (the object not touched) started with the scanner elsewhere on its
-    /// orbit: it finds its place on the placed pass's markers before it fuses anything and lands
-    /// on it, in the project frame. On 2026-12-10 a Same Position pass landed in another place.
+    /// Product owner, 2026-12-12: every new pass is a completely fresh scan, whatever came
+    /// before. Started with the scanner elsewhere on its orbit after a placed pass, it gets a frame
+    /// of its own (no seed, no locating phase, not placed), and is aligned on the Align stage.
     #[test]
-    fn same_position_locates_on_the_placed_passes_before_it_fuses() {
+    fn a_new_pass_is_a_fresh_scan_in_a_frame_of_its_own() {
         use scancraft_driver::mock::MockMotion;
         let mut app = app();
         let motion = MockMotion::default();
@@ -15942,88 +16017,51 @@ mod tests {
         simulator_device(&mut app, scancraft_driver::MockDevice::new(DeviceTransport::Virtual { name: "simulated_scanner_0".into() }).with_motion(motion).with_orbit_counter(orbit.clone()));
         let config = ScanConfig { turntable_mode: scancraft_driver::TurntableMode::HandheldFreeform, tracking: scancraft_driver::TrackingMode::Marker, color_texture: false, ..ScanConfig::default() };
         let a = capture_pass(&mut app, config.clone(), 40);
-        let w = scancraft_align::compose(&app.passes.iter().find(|p| p.id == a).unwrap().meta.transform, &pass_from_desk(&app, a, &config, &motion));
-        let markers_a = app.passes.iter().find(|p| p.id == a).unwrap().markers.len();
+        assert_eq!(app.passes.iter().find(|p| p.id == a).unwrap().meta.alignment, AlignState::Reference);
         orbit.fetch_add(70, std::sync::atomic::Ordering::SeqCst);
-        app.next_start = PassStart::SamePosition;
+        assert_eq!(app.locate_blocked(None), None, "a new pass locates nothing, so nothing can be missing");
         app.start_scan();
-        pump(&mut app, Duration::from_secs(60), "the Same Position capture", &|a| a.capture == Capture::Running);
+        pump(&mut app, Duration::from_secs(60), "the new pass's capture", &|a| a.capture == Capture::Running);
         let b = app.active_pass.unwrap();
-        assert_eq!(app.passes.iter().find(|p| p.id == b).unwrap().meta.alignment, AlignState::Locating);
-        let placed = |app: &ScanCraftApp| {
-            let p = app.passes.iter().find(|p| p.id == b).unwrap();
-            let log = p.meta.capture.as_ref().unwrap().lock().unwrap();
-            p.meta.alignment.is_placed() && log.record.captures[0].located_frame.is_some_and(|f| log.rows.iter().filter(|r| r.frame > f).count() >= 20)
-        };
-        pump(&mut app, Duration::from_secs(180), "the pass to find its place and track", &placed);
+        assert_ne!(a, b);
+        {
+            let pass = app.passes.iter().find(|p| p.id == b).unwrap();
+            assert_eq!(pass.meta.start, PassStart::Moved);
+            assert_eq!(pass.meta.alignment, AlignState::Unaligned, "its own frame, placed on the Align stage");
+        }
+        let tracked = |app: &ScanCraftApp| app.passes.iter().find(|p| p.id == b).unwrap().frames >= 10 || app.passes.iter().find(|p| p.id == b).unwrap().layer.len() > 0;
+        pump(&mut app, Duration::from_secs(120), "the new pass to capture", &tracked);
         app.stop_scan();
         pump(&mut app, Duration::from_secs(60), "the capture to stop", &|a| a.capture == Capture::Idle);
         settle_capture(&mut app, b);
         let pass = app.passes.iter().find(|p| p.id == b).unwrap();
-        assert_eq!(pass.meta.alignment, AlignState::aligned(project::AlignMethod::SamePosition, None));
-        assert_eq!(pass.meta.transform, Transform::default(), "the pass is in the project frame");
+        assert_eq!(pass.meta.alignment, AlignState::Unaligned);
+        assert_eq!(pass.meta.transform, Transform::default());
         let log = pass.meta.capture.as_ref().unwrap().lock().unwrap().clone();
         let session = &log.record.captures[0];
-        assert!(session.seeded && session.locating, "{session:?}");
-        assert_eq!(session.seed_markers.len(), markers_a, "located against the placed pass's markers");
-        let lock = session.located_frame.unwrap();
-        let before: Vec<_> = log.rows.iter().filter(|r| r.frame < lock).collect();
-        println!("same position: {} rows before the lock at frame {lock}", before.len());
-        assert!(before.iter().all(|r| r.state == "locating" && r.new_points == 0 && r.keyframe.is_none()));
-        let (mut rot, mut trans, mut n) = (0.0f32, 0.0f32, 0usize);
-        for r in log.rows.iter().filter(|r| r.frame >= lock && (r.state == "tracking" || r.state == "slow")) {
-            let got = Transform::from_rotation_translation(glam::Quat::from_array(r.rotation), Vec3::from(r.translation));
-            let want = scancraft_align::compose(&w, &scancraft_driver::MockDevice::scan_truth(&config, &motion, r.frame));
-            rot = rot.max(want.rotation.angle_between(got.rotation).to_degrees());
-            trans = trans.max(want.translation.distance(got.translation));
-            n += 1;
-        }
-        println!("same position: {n} tracked frames, pose error max {rot:.3} deg / {trans:.3} mm in the project frame");
-        assert!(n >= 20 && rot < 1.0 && trans < 3.0, "{n} frames, {rot} deg / {trans} mm");
-        let points = |id: u32| app.passes.iter().find(|p| p.id == id).unwrap().layer.cloud.points.iter().map(|p| Vec3::from(p.position)).collect::<Vec<_>>();
-        let (d, _) = crate::replay::nearest_distances(&points(b), &points(a), 3.0);
-        let median = d.get(d.len() / 2).copied().unwrap_or(f32::NAN);
-        println!("same position surface: {} points within 3 mm of the placed pass, median {median:.3} mm", d.len());
-        assert!(d.len() > 1000 && median < 0.5, "{} points, median {median} mm", d.len());
+        assert!(!session.seeded && !session.locating, "a fresh scan starts neither seeded nor locating: {session:?}");
+        assert!(session.seed_markers.is_empty(), "{session:?}");
+        assert!(log.rows.iter().all(|r| r.state != "locating"), "no locating rows");
     }
 
-    /// 2026-12-10 review: Same Position after an "Object moved" pass that is not aligned yet
-    /// walked past it and located on the set-up before (markers on the table that stayed put
-    /// while the object was flipped matched), fusing the new pass over the old set-up. It is
-    /// refused until that pass is placed; then only its set-up's markers are the seed.
+    /// A new pass is never refused for lack of markers to locate by, whatever the passes before
+    /// it are (only Continue Pass locates).
     #[test]
-    fn same_position_after_an_unaligned_object_moved_pass_is_refused() {
-        let dir = temp_dir("same-setup-unplaced").join("Demo");
+    fn a_new_pass_is_never_blocked_by_the_passes_before_it() {
+        let dir = temp_dir("fresh-after-unplaced").join("Demo");
         crate::dev::write_demo_project(&dir).unwrap();
         let mut app = app();
         app.open_project(dir.clone());
         finish_job(&mut app);
         assert_eq!(app.passes.len(), 2, "{}", app.status);
-        let grid = |x0: f32| (0..6).map(|i| project::PassMarker::tracked([x0 + 20.0 * i as f32, 0.0, 0.0], false)).collect::<Vec<_>>();
-        app.passes[0].markers = grid(0.0);
-        app.passes[1].markers = grid(500.0);
-        assert!(app.passes[0].meta.alignment.is_placed() && app.passes[1].meta.start == PassStart::Moved && !app.passes[1].meta.alignment.is_placed());
-        app.next_start = PassStart::SamePosition;
-        assert!(app.same_setup_markers().is_empty(), "never the set-up before the unaligned pass");
-        assert_eq!(app.same_setup_unplaced().as_deref(), Some("Pass 2 (flipped)"));
+        assert!(app.passes[0].meta.alignment.is_placed() && !app.passes[1].meta.alignment.is_placed());
         for tracking in [scancraft_driver::TrackingMode::Feature, scancraft_driver::TrackingMode::Marker] {
             app.scan_config.tracking = tracking;
-            let why = app.locate_blocked(None).unwrap_or_default();
-            assert!(why.contains("Pass 2 (flipped)") && why.contains("not aligned"), "{tracking:?}: {why}");
+            assert_eq!(app.locate_blocked(None), None, "{tracking:?}");
         }
-        // Continue Pass and Object moved are not concerned.
+        // Continue Pass still needs its markers: Feature locates on the surface, so it is fine.
         app.scan_config.tracking = scancraft_driver::TrackingMode::Feature;
         assert_eq!(app.locate_blocked(Some(app.passes[1].id)), None);
-        app.next_start = PassStart::Moved;
-        assert_eq!(app.locate_blocked(None), None);
-        // Placed, the set-up is that pass alone.
-        app.next_start = PassStart::SamePosition;
-        app.passes[1].meta.alignment = AlignState::aligned(project::AlignMethod::Auto, None);
-        assert_eq!(app.same_setup_unplaced(), None);
-        assert_eq!(app.locate_blocked(None), None);
-        let seed = app.same_setup_markers();
-        assert_eq!(seed.len(), 6);
-        assert!(seed.iter().all(|(c, _)| c.x >= 499.0), "only the newest set-up's markers: {seed:?}");
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 
@@ -16109,7 +16147,7 @@ mod tests {
         app.continue_scan(id);
         pump(&mut app, Duration::from_secs(60), "Continue Pass", &|a| a.capture == Capture::Running);
         pump(&mut app, Duration::from_secs(120), "the hint to aim at the scanned markers", &|a| a.status.contains("has not found its place yet"));
-        assert!(app.status.contains("Object moved"), "{}", app.status);
+        assert!(app.status.contains("start a new pass"), "{}", app.status);
         assert_eq!(app.tracking.as_ref().map(|t| t.locating), Some(true));
         app.stop_scan();
         pump(&mut app, Duration::from_secs(60), "the capture to stop", &|a| a.capture == Capture::Idle);
@@ -16560,11 +16598,9 @@ mod tests {
 
     /// A new pass in its own frame (Moved) is scanned alone: the earlier passes are hidden at its
     /// start, once said in the status line, without a history step, and stay hidden after the
-    /// stop. Continuing a pass hides nothing, and a Same Position pass (it starts on the placed
-    /// passes, so it lines up with them) keeps the placed passes shown and hides only unaligned
-    /// ones.
+    /// stop. Continuing a pass hides nothing.
     #[test]
-    fn a_new_pass_hides_the_earlier_ones_but_continuing_and_same_position_do_not() {
+    fn a_new_pass_hides_the_earlier_ones_but_continuing_does_not() {
         let mut app = app();
         simulator(&mut app, scancraft_driver::mock::MockMotion { period_ms: 60, ..Default::default() });
         let first = start_running(&mut app, None);
@@ -16572,8 +16608,7 @@ mod tests {
         stop_after(&mut app, first, 6);
         assert!(shown(&app, first));
 
-        // A second pass, the object moved: only the live pass shows.
-        app.next_start = crate::project::PassStart::Moved;
+        // A second pass, always a fresh scan in its own frame: only the live pass shows.
         let steps = app.history.timeline().len();
         let second = start_running(&mut app, None);
         assert_ne!(second, first);
@@ -16589,25 +16624,6 @@ mod tests {
         assert!(shown(&app, first) && shown(&app, second), "Continue hides nothing");
         assert!(!app.status.contains("earlier passes hidden"), "{}", app.status);
         stop_after(&mut app, second, 4);
-
-        // Same Position right after an Object moved pass that is not aligned is refused (its
-        // set-up's first pass is in a frame of its own; 2026-12-10 review).
-        assert_eq!(app.passes.iter().find(|p| p.id == second).unwrap().meta.alignment, AlignState::Unaligned);
-        app.next_start = crate::project::PassStart::SamePosition;
-        assert!(app.locate_blocked(None).is_some_and(|why| why.contains("not aligned yet")));
-        // A Same Position pass registers into the project frame: the placed first pass stays
-        // shown; an unaligned pass in a frame of its own (here the second as a Same Position
-        // pass stopped before it located) is hidden.
-        app.passes.iter_mut().find(|p| p.id == second).unwrap().meta.start = crate::project::PassStart::SamePosition;
-        let third = start_running(&mut app, None);
-        let meta = &app.passes.iter().find(|p| p.id == third).unwrap().meta;
-        assert_eq!(meta.start, crate::project::PassStart::SamePosition);
-        assert!(matches!(meta.alignment, AlignState::Locating | AlignState::Aligned { .. }), "{:?}", meta.alignment);
-        assert!(shown(&app, first) && shown(&app, third), "a Same Position pass lines up with the placed passes");
-        assert!(!shown(&app, second), "an unaligned pass does not line up and is hidden");
-        assert!(app.status.contains("unaligned passes hidden while scanning") && !app.status.contains("earlier passes hidden"), "{}", app.status);
-        stop_after(&mut app, third, 4);
-        assert!(shown(&app, first) && shown(&app, third) && !shown(&app, second));
     }
 
     /// The start hides the merged model and the mesh too; a capture that keeps no pass (nothing
@@ -16639,7 +16655,7 @@ mod tests {
         assert!(!app.hide_for_new_pass(false));
     }
 
-    /// A pass that starts in the project frame (Same Position, Global Marker on a shared map)
+    /// A pass that starts in the project frame (Global Marker on a shared map)
     /// hides only the passes that are not placed: the placed ones, the merged model and the mesh
     /// line up with it and stay.
     #[test]
@@ -16728,10 +16744,8 @@ mod tests {
     fn several_passes_with_different_settings_are_kept_apart() {
         let dir = temp_dir("pass-settings");
         let mut app = recording_app(&dir);
-        app.next_start = crate::project::PassStart::Moved;
         let feature = capture_pass(&mut app, ScanConfig { color_texture: false, ..ScanConfig::default() }, 8);
         let colour = capture_pass(&mut app, ScanConfig { color_texture: true, ..ScanConfig::default() }, 8);
-        app.next_start = crate::project::PassStart::Moved;
         let marker = capture_pass(
             &mut app,
             ScanConfig { turntable_mode: scancraft_driver::TurntableMode::TurntableContinuous, tracking: scancraft_driver::TrackingMode::Marker, color_texture: false, ..ScanConfig::default() },
@@ -17056,7 +17070,6 @@ mod tests {
             ai_mask_overlay: None,
             ai_status: None,
             color_frame_index: None,
-            seed: None,
             overlay: None,
             rates: None,
             track_basis: None,
@@ -17211,7 +17224,7 @@ mod tests {
     #[test]
     fn a_pass_started_on_the_shown_project_keeps_the_view_the_user_set_before_start() {
         let mut app = app();
-        // A placed pass of 200 000 points stays shown (Same Position / shared marker map).
+        // A placed pass of 200 000 points stays shown (shared marker map).
         let centre = Vec3::new(0.0, 0.0, 50.0);
         add_fixed_pass(&mut app, 1, cube_points(200_000, centre, 150.0), Transform::default());
         app.fit_view();
@@ -18149,15 +18162,11 @@ mod tests {
         app.scan_config.tracking = TrackingMode::Marker;
         assert_eq!(app.locate_blocked(Some(id)), None, "Feature tracking locates on the surface");
         assert_eq!(app.continue_refusal(id), None);
-        // A new pass at the same position with the card's laser Marker mode and no markers on the
-        // placed pass: Start greys out; New Pass, Same Settings (Full-field) does not.
+        // A new pass with the card's laser Marker mode and no markers on the placed pass is a
+        // fresh scan: it locates nothing, so Start does not grey out.
         assert!(app.passes.iter().find(|p| p.id == id).unwrap().meta.alignment.is_placed());
-        app.next_start = PassStart::SamePosition;
-        let why = app.start_blocked().expect("Same position cannot locate by markers");
-        assert!(why.starts_with("Same position cannot be used"), "{why}");
-        assert_eq!(app.start_blocked_for_new_pass(id), None, "judged on the pass's own settings");
-        app.next_start = PassStart::Moved;
         assert_eq!(app.start_blocked(), None);
+        assert_eq!(app.start_blocked_for_new_pass(id), None, "judged on the pass's own settings");
     }
 
     #[test]

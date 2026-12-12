@@ -634,8 +634,6 @@ impl Script {
                 app.scanner_wifi.open_request = true;
                 app.read_scanner_wifi();
             }
-            "same" => app.next_start = PassStart::SamePosition,
-            "moved" => app.next_start = PassStart::Moved,
             "save" => app.save_project(std::path::PathBuf::from(arg)),
             "import" => app.import_scan(std::path::PathBuf::from(arg)),
             "addproject" => app.add_project(std::path::PathBuf::from(arg)),

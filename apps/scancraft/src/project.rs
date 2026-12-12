@@ -9,7 +9,7 @@ use scancraft_align::{PassCloud, Quality, View};
 use scancraft_core::{Mesh, Point3D, PointCloud, Transform};
 use scancraft_driver::{DeviceInfo, LightSource, ScanConfig};
 use scancraft_io::project::{self as files, AlignmentRecord, KeyframeRecord, MarkerRecord, OutputRecord, PassRecord, ProjectFile};
-use scancraft_slam::{Keyframe, KeyframeData, NoiseConfig, SeedView, SurfaceFilter, Tracker, TrackerConfig, POSE_LED_MIN_VIEW_SPREAD_MM};
+use scancraft_slam::{Keyframe, KeyframeData, NoiseConfig, SurfaceFilter, Tracker, TrackerConfig, POSE_LED_MIN_VIEW_SPREAD_MM};
 
 use crate::model::{AlignCheck, KeyframeInfo, SharedTracker};
 
@@ -580,24 +580,6 @@ impl PassSource {
             PassSource::Edited { surface, .. } => Ok((**surface).clone()),
         }
     }
-}
-
-/// The model of placed passes as a seed for a same-position pass: surface points and keyframe
-/// views, in the project frame.
-pub fn seed_from(passes: &[(Transform, &Tracker)]) -> (Vec<(Vec3, Vec3)>, Vec<SeedView>) {
-    let mut points = Vec::new();
-    let mut views = Vec::new();
-    for (t, tracker) in passes {
-        let m = t.to_mat4();
-        points.extend(tracker.fused_surfels().iter().map(|s| (m.transform_point3(s.position), t.rotation * s.normal)));
-        views.extend(seed_views(t, tracker));
-    }
-    (points, views)
-}
-
-/// A pass's kept keyframes as seed views in the project frame.
-pub fn seed_views(t: &Transform, tracker: &Tracker) -> Vec<SeedView> {
-    tracker.keyframes().iter().filter(|k| !k.discarded && k.is_keyframe()).map(|k| SeedView { pose: scancraft_align::compose(t, &k.pose), imu: k.imu(), centroid: k.centroid() }).collect()
 }
 
 // ---------------------------------------------------------------------- persistence
@@ -1565,36 +1547,6 @@ mod tests {
         let expected = place(tracker.fused_points(), &aligned.transform);
         assert!((Vec3::from(rebuilt.points[0].position) - Vec3::from(expected[0].position)).length() < 1e-3);
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn seed_lets_a_same_position_pass_register_into_the_project_frame() {
-        let views = synthetic::ring(Vec3::ZERO, 0.6, 0.0, 0.6, 13, 260.0);
-        let earlier = tracker_for(&views);
-        // The earlier pass sits in the project frame at some transform.
-        let t = scancraft_align::rigid(Quat::from_rotation_z(0.4), Vec3::new(25.0, -10.0, 5.0));
-        let (points, seeds) = seed_from(&[(t, &earlier)]);
-        let mut next = Tracker::new();
-        assert!(next.seed_model(&points, &seeds));
-        let obj = synthetic::object(1.0);
-        let mut rng = scancraft_align::cloud::Rng::new(9);
-        let view = views[5];
-        let frame = |rng: &mut scancraft_align::cloud::Rng| {
-            let seen = synthetic::observe(&obj, &view, 0.1, rng);
-            PointCloud::from_points(seen.iter().map(|(p, n)| Point3D::new(p.to_array()).with_normal(n.to_array())).collect())
-        };
-        // The first fit is only a candidate: nothing is fused until the next frame confirms it.
-        next.register_frame(&frame(&mut rng));
-        assert!(matches!(next.seed_state(), scancraft_slam::SeedState::Pending { .. }));
-        assert!(next.take_new_points().is_empty(), "nothing fused before the lock");
-        let status = next.register_frame(&frame(&mut rng));
-        assert_eq!(next.seed_state(), scancraft_slam::SeedState::Registered);
-        // The earlier tracker's world is its first view's sensor frame; the project frame is
-        // that world moved by `t`.
-        let truth = scancraft_align::compose(&t, &scancraft_align::compose(&views[0].inverse(), &view));
-        let err = (status.current_pose.translation - truth.translation).length();
-        // The earlier pass itself tracked to ~0.5 mm (scanner pose, 260 mm from the object).
-        assert!(err < 2.0, "pose error {err:.3} mm");
     }
 
     /// A small coloured patch with normals, as an imported scan.

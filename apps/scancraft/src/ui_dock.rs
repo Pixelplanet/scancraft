@@ -1,7 +1,7 @@
 //! The context dock: the free right end of the ribbon card. It carries what the permanent right
 //! sidebar used to say about the current stage (the setup summary and the reason Start is blocked,
 //! the Align / Clean / Mesh summaries, the scanner's facts) in two or three short lines, plus the
-//! few controls that belong with them (Next pass, Settings, Accept / Keep Whole Pass). Forms
+//! few controls that belong with them (Settings, Accept / Keep Whole Pass). Forms
 //! stay in the tool card (`ui_panels::properties`), the selected pass in the inspector.
 //!
 //! The dock has a fixed height and never changes size when its content changes: warnings and the
@@ -13,16 +13,11 @@ use scancraft_ui::{Tokens, fonts, kit};
 
 use crate::app::{Capture, ScanCraftApp};
 use crate::model::{Stage, thousands};
-use crate::project::{AlignState, PassStart};
+use crate::project::AlignState;
 use crate::scan_modes;
-use scancraft_driver::TrackingMode;
 
 /// The least width the dock keeps; the ribbon's buttons give way (to the More menu) before it.
 pub const DOCK_MIN_WIDTH: f32 = 420.0;
-/// Width of the Next pass control column beside the setup lines (wide docks only).
-const NEXT_COLUMN_W: f32 = 270.0;
-/// Below this dock width the Next pass control moves under the setup lines.
-const WIDE: f32 = 640.0;
 
 /// One line, cut with an ellipsis; the whole text is its tooltip.
 fn line(ui: &mut egui::Ui, text: impl Into<String>, color: egui::Color32, strong: bool) {
@@ -124,58 +119,43 @@ fn scan(app: &mut ScanCraftApp, ui: &mut egui::Ui, room: Rect) {
         return;
     }
     let summary = scan_modes::summary(&app.scan_config, app.modes(), app.record_colour().on);
-    let next_pass = app.passes.iter().any(|p| p.meta.alignment.is_placed());
-    let wide = room.width() >= WIDE;
     let blocked = app.start_blocked();
-    let left_w = if next_pass && wide { room.width() - NEXT_COLUMN_W - 8.0 } else { room.width() };
-    ui.horizontal_top(|ui| {
-        ui.allocate_ui_with_layout(vec2(left_w, room.height()), egui::Layout::top_down(egui::Align::Min), |ui| {
-            ui.set_width(left_w);
-            let mut info = format!("Depth {:.0}–{:.0} mm · Recording raw: {}", app.settings.min_mm, app.settings.max_mm, if app.prefs.record_raw { "on" } else { "off" });
-            if let Some(laser) = crate::ui_panels::laser_summary(app) {
-                info = format!("{info} · laser {laser}");
-            }
-            if let Some(plan) = app.global_marker_plan() {
-                info = format!("{info} · {plan}");
-            }
-            let compact = !wide && next_pass;
-            // In the compact dock the info line gives way to the reason; it stays in the summary's tooltip.
-            let tip = if compact { format!("{summary}\n{info}") } else { summary.clone() };
-            ui.add(egui::Label::new(RichText::new(summary.clone()).font(fonts::semibold(t.font_body)).color(t.text)).truncate()).on_hover_text(tip);
-            // The reason comes first and is never cut (the dock scrolls before it hides one).
-            if let Some(why) = &blocked {
-                reason(ui, why, t.warning);
-            }
-            if !compact || blocked.is_none() {
-                line(ui, info.clone(), t.text_dim, false);
-            }
-            if blocked.is_none() && !compact {
-                line(ui, "Next: Start (Space) captures a new pass with this setup.", t.text_dim, false);
-            }
-            if let Some((text, color)) = live_mask_state(app) {
-                reason(ui, &text, if color { t.warning } else { t.text_dim });
-            }
-            // What the Scan Setup dialog moved by itself (it used to show on the Scan card).
-            if let Some(note) = app.setup_notice.as_ref().filter(|_| !app.setup_open).map(|n| n.text.clone()) {
-                reason(ui, &note, t.text_dim);
-            }
-            let colour = app.record_colour();
-            if !colour.on {
-                if let Some(why) = colour.fixed.as_ref().filter(|_| app.connection.is_some()) {
-                    reason(ui, &format!("Colour off: {why}"), t.text_dim);
-                }
-            }
-            if compact {
-                next_pass_inline(app, ui);
-            }
-        });
-        if next_pass && wide {
-            ui.allocate_ui_with_layout(vec2(NEXT_COLUMN_W, room.height()), egui::Layout::top_down(egui::Align::Min), |ui| {
-                ui.set_width(NEXT_COLUMN_W);
-                next_pass_control(app, ui, true);
-            });
+    let _ = room;
+    let mut info = format!("Depth {:.0}–{:.0} mm · Recording raw: {}", app.settings.min_mm, app.settings.max_mm, if app.prefs.record_raw { "on" } else { "off" });
+    if let Some(laser) = crate::ui_panels::laser_summary(app) {
+        info = format!("{info} · laser {laser}");
+    }
+    if let Some(plan) = app.global_marker_plan() {
+        info = format!("{info} · {plan}");
+    }
+    ui.add(egui::Label::new(RichText::new(summary.clone()).font(fonts::semibold(t.font_body)).color(t.text)).truncate()).on_hover_text(summary);
+    // The reason comes first and is never cut (the dock scrolls before it hides one).
+    if let Some(why) = &blocked {
+        reason(ui, why, t.warning);
+    }
+    line(ui, info, t.text_dim, false);
+    if blocked.is_none() {
+        // Every new pass is a fresh scan: no question about the object's position.
+        let next = if app.passes.iter().any(|p| p.meta.alignment.is_placed()) {
+            "Next: Start (Space) captures a new pass with this setup, placed afterwards on the Align tab."
+        } else {
+            "Next: Start (Space) captures a new pass with this setup."
+        };
+        line(ui, next, t.text_dim, false);
+    }
+    if let Some((text, color)) = live_mask_state(app) {
+        reason(ui, &text, if color { t.warning } else { t.text_dim });
+    }
+    // What the Scan Setup dialog moved by itself (it used to show on the Scan card).
+    if let Some(note) = app.setup_notice.as_ref().filter(|_| !app.setup_open).map(|n| n.text.clone()) {
+        reason(ui, &note, t.text_dim);
+    }
+    let colour = app.record_colour();
+    if !colour.on {
+        if let Some(why) = colour.fixed.as_ref().filter(|_| app.connection.is_some()) {
+            reason(ui, &format!("Colour off: {why}"), t.text_dim);
         }
-    });
+    }
 }
 
 /// What the live AI mask means for the next pass: the setting persists, so a mask left on says
@@ -223,62 +203,6 @@ fn scan_live(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     line(ui, "Setup locked while capturing · Stop (Space) ends the pass.", t.text_dim, false);
 }
 
-/// The compact form of the Next pass control: label and choice on one row, the consequence in the tooltip.
-fn next_pass_inline(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
-    let t = Tokens::get();
-    let map_frame = app.scan_config.tracking == TrackingMode::GlobalMarker && app.marker_maps.chosen_map().is_some();
-    if map_frame {
-        line(ui, "Next pass: the marker map is the frame, no answer needed.", t.text_dim, false);
-        return;
-    }
-    ui.horizontal(|ui| {
-        ui.label(RichText::new("Next pass").font(fonts::semibold(t.font_small)).color(t.text));
-        ui.add_enabled_ui(app.capture == Capture::Idle, |ui| {
-            let mut start = if app.next_start == PassStart::SamePosition { 1 } else { 0 };
-            let changed = kit::scope(ui, |ui| kit::segmented(ui, &mut start, &["Object moved", "Same position"], &[], &[]));
-            if changed {
-                app.next_start = if start == 1 { PassStart::SamePosition } else { PassStart::Moved };
-            }
-        })
-        .response
-        .on_hover_text(match app.next_start {
-            PassStart::Moved => "The object was flipped or moved: the new pass is aligned afterwards on the Align tab.",
-            PassStart::SamePosition => "Only if the object was not touched: the pass first finds its place on the scanned passes. Moved it? Choose Object moved.",
-        });
-    });
-}
-
-/// "Next pass: where is the object?" with its consequence in a few words.
-fn next_pass_control(app: &mut ScanCraftApp, ui: &mut egui::Ui, column: bool) {
-    let t = Tokens::get();
-    let map_frame = app.scan_config.tracking == TrackingMode::GlobalMarker && app.marker_maps.chosen_map().is_some();
-    ui.horizontal(|ui| {
-        ui.label(RichText::new("Next pass").font(fonts::semibold(t.font_small)).color(t.text));
-        if map_frame {
-            ui.label(RichText::new("The marker map is the frame: no answer needed.").size(t.font_small).color(t.text_dim));
-        }
-    });
-    if map_frame {
-        return;
-    }
-    ui.add_enabled_ui(app.capture == Capture::Idle, |ui| {
-        let mut start = if app.next_start == PassStart::SamePosition { 1 } else { 0 };
-        let changed = kit::scope(ui, |ui| kit::segmented(ui, &mut start, &["Object moved", "Same position"], &[], &[]));
-        if changed {
-            app.next_start = if start == 1 { PassStart::SamePosition } else { PassStart::Moved };
-        }
-    });
-    let (hint, tip) = match app.next_start {
-        PassStart::Moved => ("→ aligned afterwards on the Align tab", "The object was flipped or moved: the new pass is aligned afterwards on the Align tab."),
-        PassStart::SamePosition => ("→ finds its place on the scanned passes", "Only if the object was not touched: the pass first finds its place on the scanned passes. Moved it? Choose Object moved."),
-    };
-    if column {
-        ui.add(egui::Label::new(RichText::new(hint).size(t.font_small).color(t.text_dim)).truncate()).on_hover_text(tip);
-    } else {
-        ui.label(RichText::new(hint).size(t.font_small).color(t.text_dim)).on_hover_text(tip);
-    }
-}
-
 // --------------------------------------------------------------------------------------- Align
 
 fn align(app: &mut ScanCraftApp, ui: &mut egui::Ui, room: Rect) {
@@ -293,7 +217,7 @@ fn align(app: &mut ScanCraftApp, ui: &mut egui::Ui, room: Rect) {
     let unaligned: Vec<String> = app.passes.iter().filter(|p| p.meta.alignment == AlignState::Unaligned).map(|p| p.name.clone()).collect();
     line(ui, format!("Reference {} · Aligned {placed} of {}", reference.unwrap_or_else(|| "—".into()), app.passes.len()), t.text, true);
     let next = if app.passes.len() < 2 {
-        "Next: capture another pass (flip the object, or keep it in place and choose Same position).".to_string()
+        "Next: capture another pass (flip or move the object as needed; every pass is aligned here afterwards).".to_string()
     } else if !unaligned.is_empty() {
         format!("To align: {} · Next: Align All previews every result before it is accepted.", unaligned.join(", "))
     } else if app.merged.is_none() {

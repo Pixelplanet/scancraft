@@ -865,7 +865,6 @@ pub async fn scan_worker_in(
         let mut new_points = Vec::new();
         let mut tracking = None;
         let mut keyframe = None;
-        let mut seed = None;
         let mut overlay = None;
         if !paused.load(Ordering::Relaxed) && track_only {
             // The mask is not trusted for this frame: follow the scanner's motion, fuse nothing.
@@ -873,9 +872,6 @@ pub async fn scan_worker_in(
             // A frame the tracker could not use at all (no model, an empty mask) is no update.
             tracking = pipeline.track_only(&frame, &mut tracker).filter(|s| s.state == scancraft_slam::TrackingState::Lost || s.inliers > 0);
             history.observe(frame.frame_index, tracking.as_ref());
-            if tracking.is_some() {
-                seed = Some(tracker.seed_state()).filter(|s| *s != scancraft_slam::SeedState::None);
-            }
             drop(tracker);
             if let Some((c, seg)) = capture.as_ref() {
                 if let Some(s) = c.lock().ok().as_mut().and_then(|l| l.record.captures.get_mut(*seg)) {
@@ -909,7 +905,6 @@ pub async fn scan_worker_in(
                 pipeline.colorize(&mut new_points);
                 keyframe = status.keyframe.and_then(|id| tracker.keyframes().iter().find(|k| k.id == id)).map(KeyframeInfo::of);
                 tracking = Some(status);
-                seed = Some(tracker.seed_state()).filter(|s| *s != scancraft_slam::SeedState::None);
             }
             if let Some((c, seg)) = capture.as_ref() {
                 log_frame(c, *seg, &frame, tracking.as_ref(), new_points.len(), &tracker.current_pose, host_ms.unwrap_or(0), proc_ms);
@@ -983,7 +978,6 @@ pub async fn scan_worker_in(
             ai_mask_overlay,
             ai_status,
             color_frame_index,
-            seed,
             overlay,
             rates,
             track_basis: carried_basis.take(),
@@ -1342,7 +1336,6 @@ pub async fn preview_worker(mut frames: mpsc::Receiver<PreviewFrame>, ui: mpsc::
             ai_mask_overlay,
             ai_status,
             color_frame_index,
-            seed: None,
             overlay: None,
             rates: None,
             track_basis: None,

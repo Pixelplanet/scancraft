@@ -1694,7 +1694,7 @@ fn connect_body(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
 
 /// Hover text of Continue Pass: it is for an object that has not moved.
 pub(crate) const CONTINUE_HELP: &str =
-    "Capture more into this pass. Only if the object has not moved: the scanner first finds its place on the scanned part (nothing is added until it does). If you moved the object, start a new pass with Object moved.";
+    "Capture more into this pass. Only if the object has not moved: the scanner first finds its place on the scanned part (nothing is added until it does). If you moved the object, start a new pass: it is a fresh scan.";
 
 /// The name of pass `id`, for reports.
 fn pass_name(app: &ScanCraftApp, id: u32) -> String {
