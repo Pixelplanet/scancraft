@@ -1510,7 +1510,8 @@ impl ScanCraftApp {
     // ------------------------------------------------------------------ device
 
     pub fn display_shading(&self) -> PointShading {
-        if !self.manual_point_shading && self.point_shading == PointShading::Lit {
+        if !self.manual_point_shading && self.point_shading == PointShading::Lit
+            && self.capture == Capture::Idle && self.object_picking.is_none() && self.shown_proposal().is_none() {
             let mut shown = self.passes.iter().filter(|p| p.layer.visible && p.layer.len() > 0);
             if shown.next().is_some_and(|p| !p.rgb_keyframes.is_empty()) && shown.next().is_none() {
                 return PointShading::Vertex;
@@ -1523,16 +1524,22 @@ impl ScanCraftApp {
     /// already have a destination, and offline tools never enter this path.
     pub fn search_on_start(&mut self, start: &StartConnection) {
         if matches!(start, StartConnection::None) {
-            self.discover();
+            self.begin_discovery(true);
         }
     }
 
     pub fn discover(&mut self) {
+        self.begin_discovery(false);
+    }
+
+    fn begin_discovery(&mut self, quiet: bool) {
         if self.discovering {
             return;
         }
         self.discovering = true;
-        self.say(Tone::Normal, "Searching for scanners…");
+        if !quiet {
+            self.say(Tone::Normal, "Searching for scanners…");
+        }
         let registry = self.registry.clone();
         let tx = self.dev_tx.clone();
         self.rt.spawn(async move {
@@ -2665,8 +2672,11 @@ impl ScanCraftApp {
                 DeviceEvent::DiscoveryFinished(devices) => {
                     self.discovering = false;
                     self.selected_discovered = 0;
-                    let n = devices.len();
+                    let n = devices.iter().filter(|d| d.driver_id != "mock").count();
                     self.discovered = devices;
+                    if self.status != "Searching for scanners…" {
+                        continue;
+                    }
                     if n == 0 {
                         self.say(Tone::Warning, "No scanners found");
                     } else {
@@ -3702,6 +3712,7 @@ impl ScanCraftApp {
         let Some(i) = self.passes.iter().position(|p| p.id == id && p.name != name) else { return };
         self.record_step("Rename Pass");
         self.passes[i].name = name.to_owned();
+        let _ = self.generation();
     }
 
     pub fn delete_pass(&mut self, id: u32) {
@@ -6123,6 +6134,7 @@ mod tests {
         a.rt.block_on(a.registry.register(Arc::new(MockDriver::new())));
         a.search_on_start(&StartConnection::Mock);
         assert!(!a.discovering);
+        a.say(Tone::Error, "Project unavailable");
         a.search_on_start(&StartConnection::None);
         assert!(a.discovering);
         let start = Instant::now();
@@ -6131,6 +6143,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(!a.discovering && !a.connecting && a.connection.is_none());
+        assert_eq!(a.status, "Project unavailable");
         assert_eq!(a.discovered.len(), 1);
         assert_eq!(a.discovered[0].driver_id, "mock");
         a.stage = Stage::Connect;

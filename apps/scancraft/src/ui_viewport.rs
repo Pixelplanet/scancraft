@@ -341,7 +341,7 @@ pub fn central(app: &mut ScanCraftApp, root: &mut egui::Ui) {
             {
                 Some((Tone::Error, text)) => Some((t.error, with_calibration_progress(text, app.tracking.as_ref()))),
                 Some((_, text)) => Some((t.warning, with_calibration_progress(text, app.tracking.as_ref()))),
-                None => Some((t.error, format!("Recording · {}", app.active_pass.map(|i| format!("Pass {i}")).unwrap_or_default()))),
+                None => Some((t.error, format!("Recording · {}", app.active_pass.map(|i| app.pass_name(i)).unwrap_or_default()))),
             },
             (None, Capture::Paused) => Some((t.warning, "Paused".to_string())),
             (None, Capture::Starting) => Some((t.agent_busy, "Starting capture…".to_string())),
@@ -411,7 +411,7 @@ pub fn central(app: &mut ScanCraftApp, root: &mut egui::Ui) {
         let props_top = triad_center.y + TRIAD_RADIUS + kit::SHELL_GAP + 4.0;
         let props_bounds = Rect::from_min_max(pos2(view.right() - kit::SHELL_GAP - ui_panels::PROPERTIES_WIDTH, props_top), pos2(view.right() - kit::SHELL_GAP, bar.top() - kit::SHELL_GAP - 30.0));
         let props_rect = ui_panels::properties(app, ctx, props_bounds);
-        app.free_view = free_view_of(view, browser_bounds.right(), inspector_rect, props_rect);
+        app.free_view = free_view_of(view, camera_rect.map_or(browser_bounds.right(), |r| r.right().max(browser_bounds.right())), inspector_rect, props_rect);
     });
 }
 
