@@ -1688,7 +1688,7 @@ pub(crate) fn marker_groups_pill(
         return None;
     }
     let o = overlay?;
-    if !config.turntable_mode.is_turntable() && o.sets.is_none() {
+    if config.turntable_mode == TurntableMode::HandheldFreeform || (config.turntable_mode == TurntableMode::Auto && o.sets.is_none()) {
         return (!urgent && o.two_groups).then_some(TWO_MARKER_GROUPS);
     }
     let sets = o.sets?;
@@ -1800,6 +1800,8 @@ mod tests {
         assert_eq!(marker_groups_pill(Some(&moved), Some(&tracking), &turntable, false), Some(SCANNER_MOVED));
         // Handheld: only the two-groups hint, never the turntable ones.
         let two = overlay(None, true);
+        let auto = ScanConfig { turntable_mode: TurntableMode::Auto, ..handheld.clone() };
+        assert_eq!(marker_groups_pill(Some(&two), Some(&tracking), &auto, false), Some(TWO_MARKER_GROUPS));
         assert_eq!(marker_groups_pill(Some(&two), Some(&tracking), &handheld, false), Some(TWO_MARKER_GROUPS));
         assert_eq!(marker_groups_pill(Some(&two), Some(&tracking), &handheld, true), None);
         assert_eq!(marker_groups_pill(Some(&table_only), Some(&lost), &handheld, true), None);

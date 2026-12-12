@@ -762,7 +762,14 @@ impl ScanCraftApp {
         let Some(p) = self.passes.iter_mut().find(|p| p.id == id) else { return };
         let delta = scancraft_align::compose(&transform, &p.meta.transform.inverse());
         let visible = p.layer.visible;
-        p.layer = CloudLayer::new(PointCloud::from_points(project::place(p.layer.cloud.points.clone(), &delta)), g);
+        p.layer = if p.layer.pending_colour.is_some() {
+            // Moving a pass replaces its layer. Reissue pending colour in the new
+            // placement so a fast alignment cannot strand it in grey.
+            let own = project::place(p.layer.cloud.points.clone(), &p.meta.transform.inverse());
+            CloudLayer::from_capture(own, &p.rgb_keyframes, transform, g)
+        } else {
+            CloudLayer::new(PointCloud::from_points(project::place(p.layer.cloud.points.clone(), &delta)), g)
+        };
         p.layer.visible = visible;
         p.meta.transform = transform;
         p.meta.alignment = alignment;

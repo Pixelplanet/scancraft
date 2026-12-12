@@ -5751,7 +5751,7 @@ impl ScanCraftApp {
     /// The pass takes its points, keyframes and frame count from its tracker and capture record
     /// (what the scan worker has processed so far).
     /// Returns false when the tracker was busy (a job holds it) and the points were not taken.
-    fn take_tracker_state(&mut self, id: u32) -> bool {
+    fn take_tracker_state(&mut self, id: u32, final_snapshot: bool) -> bool {
         // Stop can drop the worker's last queued update. The session record survives.
         if self.auto_start.as_ref().is_some_and(|s| s.0 == id) {
             let switched = self.passes.iter().find(|p| p.id == id)
@@ -5777,7 +5777,7 @@ impl ScanCraftApp {
             let visible = pass.layer.visible;
             // While the worker drains, publish geometry only. Its final refresh
             // owns the single projection of the stopped surface.
-            let views = if self.scan_workers.running(id) == 0 { pass.rgb_keyframes.as_slice() } else { &[] };
+            let views = if final_snapshot { pass.rgb_keyframes.as_slice() } else { &[] };
             pass.layer = CloudLayer::from_capture(points, views, pass.meta.transform, visible_gen);
             pass.layer.visible = visible;
             self.next_generation = visible_gen;
@@ -5808,11 +5808,19 @@ impl ScanCraftApp {
     /// (Stop snapshots the tracker before that frame is in), and the status line says so.
     fn refresh_finished_pass(&mut self, id: u32) -> bool {
         let before = self.passes.iter().find(|p| p.id == id).map(|p| p.layer.len());
-        let taken = self.take_tracker_state(id);
+        let taken = self.take_tracker_state(id, true);
         if taken && self.auto_start.as_ref().is_some_and(|s| s.0 == id) {
             self.auto_start = None;
         }
         let after = self.passes.iter().find(|p| p.id == id).map(|p| p.layer.len());
+        // A switch committed just before Stop can be discovered only after the
+        // tracker lock is released. Never leave an empty reference in the merge.
+        if taken && after == Some(0) && before.is_some_and(|n| n > 0) {
+            if let Some(p) = self.passes.iter_mut().find(|p| p.id == id) {
+                p.meta.alignment = AlignState::Unaligned;
+                p.meta.included = false;
+            }
+        }
         self.next_generation += 1;
         if let (Some(b), Some(a)) = (before, after) {
             if a != b && self.status.starts_with("Capture stopped · ") {
@@ -5846,8 +5854,11 @@ impl ScanCraftApp {
         // Updates still in flight were dropped with the channel: take the pass's model and frame
         // list from its tracker so the two agree. A worker that still runs logs one more frame
         // (the one it had queued): the pass is refreshed again when it ends.
+        // Use the same decision to schedule both the projection and the refresh.
+        // The worker can exit during this snapshot.
+        let draining = finished.is_some_and(|id| self.scan_workers.running(id) > 0);
         if let Some(id) = finished {
-            self.take_tracker_state(id);
+            self.take_tracker_state(id, !draining);
             if let Some(pass) = self.passes.iter_mut().find(|p| p.id == id) {
                 use scancraft_driver::TurntableMode;
                 if pass.meta.scan_config.turntable_mode == TurntableMode::Auto {
@@ -5892,7 +5903,7 @@ impl ScanCraftApp {
         self.reveal_something(false);
         // A pass set aside as empty (or dropped) takes no late frame: it would be a pass with
         // points that the merge ignores and nothing placed.
-        if let Some(id) = finished.filter(|id| !kept_empty && self.scan_workers.running(*id) > 0 && self.passes.iter().any(|p| p.id == *id)) {
+        if let Some(id) = finished.filter(|id| !kept_empty && draining && self.passes.iter().any(|p| p.id == *id)) {
             self.pending_final.insert(id);
         } else {
             self.auto_start = None;
@@ -10145,7 +10156,7 @@ mod tests {
         let config = crate::project::tracker_config(&app.passes[0].meta.scan_config, app.passes[0].meta.device.as_ref(), app.passes[0].meta.dense_marker_fusion);
         let rebuilt = scancraft_slam::Tracker::from_keyframes(config, data.into_iter().map(scancraft_slam::Keyframe::from_data).collect());
         app.passes[0].tracker = Arc::new(std::sync::Mutex::new(rebuilt));
-        app.take_tracker_state(id);
+        app.take_tracker_state(id, true);
         assert_eq!(app.passes[0].shown_frames().count(), 1, "the browser lists the keyframe only");
         assert_eq!(app.passes[0].keyframes.len(), stored, "every stored frame is in the app's copy");
 
@@ -15084,6 +15095,15 @@ mod tests {
     }
 
     #[test]
+    fn late_empty_snapshot_cannot_remain_the_reference() {
+        let mut live = app();
+        add_pass(&mut live, 1, AlignState::Reference);
+        assert!(live.refresh_finished_pass(1));
+        assert_eq!(live.reference_pass(), None);
+        assert!(!live.passes[0].meta.included);
+    }
+
+    #[test]
     fn review_unswitched_auto_continues_as_handheld() {
         use scancraft_driver::{TrackingMode, TurntableMode};
         let mut live = app();
@@ -15095,6 +15115,10 @@ mod tests {
         continue_pass(&mut live, id, 10);
         let log = live.passes[0].meta.capture.as_ref().unwrap().lock().unwrap();
         assert!(mixed_segments(&log.record.captures).is_none());
+        assert_eq!(log.record.captures[0].settings["auto_motion"], true);
+        for session in &log.record.captures {
+            assert_eq!(session.scan_config["turntable_mode"], "HandheldFreeform");
+        }
     }
 
     #[test]
@@ -15117,6 +15141,9 @@ mod tests {
         let own = live.passes[0].tracker.lock().unwrap().fused_points();
         live.apply_cleaned(vec![(id, PointCloud::from_points(own))], None);
         assert_eq!(project::COLOUR_CALLS.with(|n| n.get()), 0);
+        assert!(live.passes[0].layer.pending_colour.is_some());
+        settle_capture(&mut live, id);
+        assert!(live.passes[0].layer.cloud.points.iter().any(|p| p.color.r.abs_diff(p.color.b) > 40));
     }
 
     #[test]
