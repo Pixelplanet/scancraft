@@ -16,7 +16,6 @@ serde_json.workspace = true
 thiserror.workspace = true
 log.workspace = true
 byteorder = "1.5"
-quicklz = "0.3.1"
 image.workspace = true
 # Luma-only decoding of the laser modes' JPEG IR pairs (already a dependency of `image`).
 zune-jpeg = "0.5"
@@ -25,6 +24,11 @@ futures.workspace = true
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
 
 [dev-dependencies]
+# The reference QuickLZ coder: the tests make blocks with it and compare against its decoder
+# (src/quicklz.rs is derived from it; it is not linked into the driver).
+quicklz = "0.3.1"
+# Pins the decoded recorded depth frames in the quicklz tests.
+sha2 = "0.10"
 # `metro_extra` reads Revo's 8-bit BMP calibration images.
 image = { workspace = true, features = ["bmp"] }
 # `test-util` enables `#[tokio::test(start_paused = true)]` so the USB timeout tests do not wait

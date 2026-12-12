@@ -47,6 +47,15 @@ permissive allow-list with `cargo deny`.
 | `flate2` with `miniz_oxide` | MIT OR Apache-2.0 | Reading entries that another ZIP program re-packed with deflate. |
 | `windows-sys` (Windows), `libc` (elsewhere) | MIT OR Apache-2.0 | Lock files (is the owning process still running?) and the free-space check. |
 
+## Code derived from other projects
+
+Used under the MIT licence; its text (identical to `LICENSE-MIT` apart from its title line and copyright line)
+applies to these portions with the upstream copyright line given below.
+
+| ScanCraft | Source | Licence | What was taken |
+| --- | --- | --- | --- |
+| `crates/scancraft-driver-revopoint/src/quicklz.rs` | `quicklz` crate 0.3.1 (<https://github.com/ReSpeak/quicklz>, tag `v0.3.1`, commit `d905415a88aed6dae685bae500025ccc81de3822`; its LICENSE-MIT: "Copyright (c) 2015 Sebastian Neubauer") | MIT OR Apache-2.0, used under MIT | The level-1 part of its `decompress` (control word, `next_hashed`, `update_hashtable`, `copy_buffer_bytes`, the plain tail) and its format description `Format.md` (same commit), rewritten for slices, a prefix-only decode, stored blocks with any level bits and runs of literals. The crate itself is only a dev-dependency (reference coder for the tests); it is not linked into ScanCraft. |
+
 ## Assets
 
 - `crates/scancraft-ui/assets/icons/` — SolidCraft UI icon masters from

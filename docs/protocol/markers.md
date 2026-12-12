@@ -170,10 +170,15 @@ only ended *near* the start.
 
 ## 6. QuickLZ fix found on the way
 
-`quicklz.rs` used `last_matchstart = d_len - 14`; QuickLZ 1.5.0 uses `last_byte - 6 - 4 =
-d_len - 11`. Frames whose encoder placed a match in the last 11..14 bytes failed with "End of
-stream in end-literals": 7 of 25 frames in the first type-6 recording [C], 0 after the fix.
+In a QuickLZ 1.5.0 level-1 block the last 10 bytes are always stored as literals, but a
+reference that starts before them may end inside them: the decoder switches to the plain tail
+at the first literal bit once at least `dec_size - 10` bytes are out. The old `quicklz.rs`
+switched to the tail once `dec_size - 14` bytes were out (4 bytes too soon), so a reference that
+started in the last 14 bytes after a literal was read as tail literals and the frame failed with
+"End of stream in end-literals": 7 of 25 frames in the first type-6 recording [C], 0 after the fix.
 Regression test `quicklz::tests::decodes_matches_close_to_the_end` (fails with the old value).
+(The decoder of that time was replaced on 2026-12-12 by one derived from the MIT/Apache
+`quicklz` crate; the rule is the same.)
 
 ## 7. Open
 
