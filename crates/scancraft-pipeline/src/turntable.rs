@@ -91,6 +91,9 @@ pub struct TurntableFilter {
     line_region: Option<TurntableRegion>,
     // Initial cylinder frame <- marker world. A seeded pass need not start at identity.
     line_anchor: Option<scancraft_core::Transform>,
+    // Last fixed crop <- table. During a marker gap keep the platter angle
+    // and still compensate sensor motion measured from the table stickers.
+    crop_from_table: Option<scancraft_core::Transform>,
     pool: Vec<Vec3>,
     pooled_frames: usize,
     /// Held scanner: sensor_then <- sensor_now since the region was found
@@ -100,11 +103,24 @@ pub struct TurntableFilter {
 
 impl TurntableFilter {
     pub fn new(inner: Box<dyn DepthSource>, config: TurntableConfig) -> Self {
-        Self { inner, config, region: None, defer_lines: false, line_region: None, line_anchor: None, pool: Vec::new(), pooled_frames: 0, motion: None }
+        Self { inner, config, region: None, defer_lines: false, line_region: None, line_anchor: None, crop_from_table: None, pool: Vec::new(), pooled_frames: 0, motion: None }
     }
 
     pub fn defer_lines(&mut self) {
         self.defer_lines = true;
+    }
+
+    fn line_volume(&self, initial: TurntableRegion) -> TurntableRegion {
+        let mut region = self.line_region.unwrap_or(initial);
+        // A handful of stripes only samples the near side. Allow the same margin
+        // on the unseen side, and do not infer a ceiling from a partial sweep.
+        if self.config.radius_mm.is_none() {
+            region.radius_mm = (region.radius_mm + self.config.auto_margin_mm).min(self.config.max_radius_mm);
+        }
+        if self.config.height_mm.is_none() {
+            region.height_mm = region.height_mm.max(self.config.max_radius_mm);
+        }
+        region
     }
 
     /// Uses a known capture volume instead of estimating one (e.g. adjusted by the user).
@@ -143,27 +159,37 @@ impl DepthSource for TurntableFilter {
 
     fn needs_line_crop(&self) -> bool { self.defer_lines }
 
-    fn crop_lines(&mut self, cloud: &mut PointCloud, markers: &scancraft_markers::MarkerTracker, pose: scancraft_core::Transform) {
+    fn crop_unplaced_lines(&self, cloud: &PointCloud) -> PointCloud {
+        let Some(region) = self.region else { return PointCloud::new() };
+        if !self.defer_lines {
+            return PointCloud::from_points(cloud.points.iter().copied()
+                .filter(|p| self.keeps(&region, Vec3::from(p.position))).collect());
+        }
+        let region = self.line_volume(region);
+        let to_crop = crate::compose(&self.crop_from_table.unwrap_or_default(), &self.motion.unwrap_or_default());
+        PointCloud::from_points(cloud.points.iter().copied()
+            .filter(|p| region.contains(to_crop.transform_point3(Vec3::from(p.position)))).collect())
+    }
+
+    fn observe_line_support(&mut self, markers: &scancraft_markers::MarkerTracker) {
+        if self.line_region.is_none() && self.motion.is_some() {
+            if let Some(initial) = self.region {
+                self.line_region = table_correction(initial, &markers.scene_markers(), &self.config);
+            }
+        }
+    }
+
+    fn crop_lines(&mut self, cloud: &mut PointCloud, _markers: &scancraft_markers::MarkerTracker, pose: scancraft_core::Transform) {
         if !self.defer_lines {
             return;
         }
         let Some(initial) = self.region else { return };
-        if self.line_region.is_none() && self.motion.is_some() {
-            self.line_region = table_correction(initial, &markers.scene_markers(), &self.config);
-        }
-        let mut region = self.line_region.unwrap_or(initial);
-        // A handful of stripes only samples the near side. Allow the same margin
-        // on the unseen side, and do not infer a ceiling from a partial sweep.
-        if self.config.radius_mm.is_none() {
-            region.radius_mm = (region.radius_mm + self.config.auto_margin_mm).min(self.config.max_radius_mm);
-        }
-        if self.config.height_mm.is_none() {
-            region.height_mm = region.height_mm.max(self.config.max_radius_mm);
-        }
+        let region = self.line_volume(initial);
         // The object can move relative to the table even when the scanner is still.
         // Use the current fixed marker pose, including when table markers go out of view.
         let anchor = *self.line_anchor.get_or_insert_with(|| crate::compose(&self.motion.unwrap_or_default(), &pose.inverse()));
         let to_crop = crate::compose(&anchor, &pose);
+        self.crop_from_table = Some(crate::compose(&to_crop, &self.motion.unwrap_or_default().inverse()));
         *cloud = PointCloud::from_points(cloud.points.iter().copied()
             .filter(|p| region.contains(to_crop.transform_point3(Vec3::from(p.position))))
             .collect());
@@ -269,12 +295,7 @@ impl TurntableFilter {
         if self.defer_lines {
             return Some(geometry);
         }
-        let region = self.region?;
-        let mut cloud = PointCloud::new();
-        for p in geometry.cloud.points.iter().filter(|p| self.keeps(&region, Vec3::from(p.position))) {
-            cloud.push(*p);
-        }
-        Some(FrameGeometry { cloud, depth: geometry.depth })
+        Some(FrameGeometry { cloud: self.crop_unplaced_lines(&geometry.cloud), depth: geometry.depth })
     }
 }
 
@@ -409,11 +430,17 @@ fn table_correction(mut r: TurntableRegion, scene: &[Vec3], cfg: &TurntableConfi
         ..Default::default()
     };
     let fit = ransac_plane(scene, None, &search)?;
-    if fit.inliers < 4 || fit.inliers * 3 < scene.len() * 2 {
+    if fit.inliers < 4 || fit.inliers * 2 <= scene.len() {
         return None;
     }
     let plane = refine_plane(scene, fit.plane, &[1.0])?;
-    if plane.normal.z < cfg.min_up || plane.normal.dot(r.normal) > 30f32.to_radians().cos() {
+    // A broad face can be almost parallel to the table. Accept a lower
+    // support only with a majority of at least six stickers, no competing
+    // layer below it and a substantial gap to the depth cylinder's base.
+    let lower = fit.inliers >= 6 && plane.normal.dot(r.center) + plane.d > 10.
+        && scene.iter().all(|p| plane.normal.dot(*p) + plane.d >= -2.);
+    let tilted = fit.inliers * 3 >= scene.len() * 2 && plane.normal.dot(r.normal) <= 30f32.to_radians().cos();
+    if plane.normal.z < cfg.min_up || !(lower || tilted) {
         return None;
     }
     // A row of stickers constrains a line, not a plane. Require inliers
@@ -552,10 +579,26 @@ mod tests {
             for p in [region.center, region.center + Vec3::Z * 40.] {
                 cloud.push(scancraft_core::Point3D::new(view.transform_point3(p).to_array()));
             }
+            let raw = cloud.clone();
             filter.crop_lines(&mut cloud, &tracker, pose);
+            let fallback = filter.crop_unplaced_lines(&raw);
+            assert_eq!(fallback.len(), 1);
+            assert_eq!(fallback.points[0].position, cloud.points[0].position);
             assert_eq!(cloud.len(), 1);
             assert!(Vec3::from(cloud.points[0].position).distance(view.transform_point3(region.center + Vec3::Z * 40.)) < 0.01);
         }
+    }
+
+    #[test]
+    fn parallel_part_face_does_not_hide_the_lower_surface() {
+        let face = TurntableRegion { normal: Vec3::Z, offset: -50., center: Vec3::new(0., 300., -50.),
+            radius_mm: 80., height_mm: 80., plane_margin_mm: 3. };
+        let mut scene: Vec<_> = (0..8).map(|i| Vec3::new((i%4) as f32 * 40., 200. + (i/4) as f32 * 150., -100.)).collect();
+        let lower = table_correction(face, &scene, &Default::default()).unwrap();
+        assert!(lower.contains(Vec3::new(10., 300., -70.)));
+        assert!(!lower.contains(scene[0]));
+        scene.push(Vec3::new(0., 300., -130.));
+        assert!(table_correction(face, &scene, &Default::default()).is_none());
     }
 
     #[test]

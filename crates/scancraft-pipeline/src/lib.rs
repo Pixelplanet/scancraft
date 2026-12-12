@@ -117,8 +117,11 @@ pub trait DepthSource: Send {
     /// volume was found (sensor_then <- sensor_now, from the static table's markers), so the
     /// volume stays on the turntable. Ignored by other sources.
     fn set_sensor_motion(&mut self, _motion: Option<Transform>) {}
-    /// Raw stripes must never reach registration without a fixed object pose.
+    /// Deferred stripes must pass either the fixed object crop or the
+    /// sensor-motion-compensated volume before registration.
     fn needs_line_crop(&self) -> bool { false }
+    fn observe_line_support(&mut self, _markers: &scancraft_markers::MarkerTracker) {}
+    fn crop_unplaced_lines(&self, _cloud: &PointCloud) -> PointCloud { PointCloud::new() }
     /// Marker-led laser passes wait for this frame's marker fit before cutting the lines.
     fn crop_lines(&mut self, _cloud: &mut PointCloud, _markers: &scancraft_markers::MarkerTracker, _pose: Transform) {}
     /// Laser lines: where the planes came from and the planes the session started with (for
@@ -931,12 +934,15 @@ impl PassPipeline {
         }
         if self.depth.needs_line_crop() {
             let markers = self.pose.as_ref().and_then(|p| p.marker_tracker());
+            if let Some(markers) = markers {
+                self.depth.observe_line_support(markers);
+            }
             if let (Some(_), Some(markers), Some(h)) = (region, markers, hint.filter(|h| h.kind == HintKind::Fixed)) {
                 self.depth.crop_lines(&mut geometry.cloud, markers, h.pose);
             } else {
-                // Prior/absent hints cannot place the object crop. Keep tracking
-                // markers, but give neither ICP nor fusion any scene geometry.
-                geometry = FrameGeometry::default();
+                // ICP may recover a weak pose from the part, never from the
+                // uncropped scene. No region means no geometry at all.
+                geometry = FrameGeometry { cloud: self.depth.crop_unplaced_lines(&geometry.cloud), depth: None };
             }
         }
         drop(_s);
