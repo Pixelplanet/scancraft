@@ -56,7 +56,7 @@ fn header_of(packet: &[u8], scratch: &mut Vec<u8>) -> Result<(Vec<u8>, String), 
     let (data, kind): (&[u8], &str) = if flags & 1 == 0 {
         (&packet[hdr..], "stored")
     } else {
-        let len = if hdr == 9 { u32::from_le_bytes(packet[5..9].try_into().unwrap()) as usize } else { u16::from_le_bytes([packet[3], packet[4]]) as usize };
+        let len = if hdr == 9 { u32::from_le_bytes(packet[5..9].try_into().unwrap()) as usize } else { usize::from(packet[2]) };
         scratch.resize(len, 0);
         let n = decompress_quicklz_level1(packet, scratch).map_err(|e| format!("QuickLZ: {e}"))?;
         (&scratch[..n], "quicklz")

@@ -95,7 +95,7 @@ When connected via Wi-Fi (AP mode `192.168.179.1` or client mode DHCP) or Ethern
 
 1. **Depth Stream**:
    - Compressed using **QuickLZ** (`cs::DecoderDepthQuicklz`, `src\networking\decoder-depth-quicklz.cpp`).
-   - Decompressed via `qlz_decompress`.
+   - Decompressed with a QuickLZ 1.5.0 decoder.
 2. **Video / Color Stream**:
    - Compressed using **H.264** (`cs::DecoderH264` via FFmpeg `avcodec`) or **MJPEG** (`cs::DecoderMpeg`).
 3. **POP 4 Specific Chunking**:

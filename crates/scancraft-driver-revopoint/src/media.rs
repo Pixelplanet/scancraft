@@ -62,7 +62,7 @@ impl PacketParser {
             // SOI; anything else is a false match.
             let plausible = (9..=MAX_PACKET_LEN).contains(&len)
                 && (self.buf.len() < 17
-                    || qlz_compressed_len(&self.buf[8..17]) == Some(len)
+                    || quicklz_compressed_len(&self.buf[8..17]) == Some(len)
                     || self.buf[8..11] == [0xff, 0xd8, 0xff]);
             if !plausible {
                 self.buf.drain(..4);
@@ -80,7 +80,7 @@ impl PacketParser {
 
 const JPEG_SOI: [u8; 3] = [0xff, 0xd8, 0xff];
 
-fn qlz_compressed_len(header: &[u8]) -> Option<usize> {
+fn quicklz_compressed_len(header: &[u8]) -> Option<usize> {
     (header[0] & 2 != 0).then(|| u32::from_le_bytes(header[1..5].try_into().unwrap()) as usize)
 }
 

@@ -66,20 +66,27 @@ Dispatched by `cs::logDeviceDataPacketEvent` (`deviceUpEventDispatch.cpp`):
 
 Disassembled from `cs::DecoderDepthQuicklz::decoderAFrame` (`0x1812f5344`) and `0x181397850`:
 
-Depth frames delivered over network streams (e.g. `/cgi-bin/zx_media.cgi?camera_id=21`) are compressed using **standard QuickLZ Level 1 Stream Mode** (hash table size = 4096 entries, 32 KB decompressor state).
+Depth frames delivered over network streams (e.g. `/cgi-bin/zx_media.cgi?camera_id=21`) are compressed with **QuickLZ 1.5.0 level 1**; every packet is a self-contained block, no streaming buffer (flags bits 4-5 = 0; the decoder's 4096-entry hash table starts empty for each block) [C: every recorded frame decodes this way]. The addresses above are where 3DCamera.dll decodes.
 
 ### 5.1 QuickLZ Header Layout
 
 The QuickLZ compressed chunk begins with a 3-byte or 9-byte header:
 
 - **Byte 0 (Flags)**:
-  - `Bit 0`: `1` if compressed, `0` if raw uncompressed data.
-  - `Bit 1 / 2`: Header format selector.
-    - If `(flags & 2) == 0`: **3-byte header** (used when compressed size $\le 65535$).
-      - `source[1..2]`: 16-bit compressed size.
+  - `Bit 0`: `1` if compressed, `0` if stored (the data follows the header as is).
+  - `Bit 1`: Header format selector.
+    - If `(flags & 2) == 0`: **3-byte header** (QuickLZ uses it for data shorter than 216 bytes).
+      - `source[1]`: compressed size, one byte (header included).
+      - `source[2]`: decompressed size, one byte.
     - If `(flags & 2) == 2`: **9-byte header** (used for full depth frames, e.g. $640 \times 512$):
-      - `source[1..4]`: 32-bit unsigned integer = compressed stream size.
-      - `source[5..8]`: 32-bit unsigned integer = uncompressed output size ($640 \times 512 \times 2 = 655,360\text{ bytes}$).
+      - `source[1..5]`: u32 LE = compressed size (header included).
+      - `source[5..9]`: u32 LE = decompressed size ($640 \times 512 \times 2 = 655,360\text{ bytes}$).
+  - `Bits 2-3`: compression level; the POP 4's compressed packets are level 1 (`0x47` = compressed,
+    9-byte header, level 1, bit 6 always set). ScanCraft's decoder (`quicklz.rs`) decodes level 1
+    only and accepts a stored block whatever its level bits (the USB recorder writes stored
+    frames with flags `0x02`).
+  - `Bits 4-5`: streaming buffer, 0 on the POP 4 (each packet is an independent block).
+    `quicklz.rs` refuses a compressed block with these bits set.
 
 ### 5.2 Depth Scaling & Unpacking
 

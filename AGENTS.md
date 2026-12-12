@@ -860,3 +860,25 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   pose refinement, kept off); laser, Feature and VCSEL replays unchanged. Review fixes (report §7):
   speed gates by surface speed, pass flag `dense_marker_fusion` (0.3.0 passes keep their fusion),
   waiting frame fused at Pause, late keyframes on their own tracking.csv rows.
+- 2026-12-12 (branch `agent/qlz-replace`) — **QuickLZ decoder replaced for licence reasons.** The old
+  `crates/scancraft-driver-revopoint/src/quicklz.rs` turned out to be a close translation of the
+  GPL QuickLZ 1.5.0 C decoder, which cannot stay in this MIT/Apache project. It is superseded by a
+  slice-based level-1 decoder derived from the MIT/Apache `quicklz` crate 0.3.1 (ReSpeak/quicklz,
+  Flakebi; `apps/scancraft/ATTRIBUTION.md`), same public API; the old file stays in git history
+  only (`d742048`, `783bcf2`). The crate is now a dev-dependency (reference coder for the tests).
+  Stored blocks are accepted whatever their level bits (USB recorder flags `0x02`), compressed
+  level 3 is refused, corrupt or truncated blocks return an error. New tests: differential against
+  the crate (every length 0-1999 plus 4 KiB, 64 KiB and 700 KiB in five data flavours, also every
+  prefix), stored `0x02`, level 3, every truncation, random byte flips. Depth frame
+  (`tests/fixtures/pop4_depth_frame.bin`, 655 360 B out, `bench_depth_frame`): 1.5-2.0 ms per frame
+  depending on machine load (old decoder 1.8 ms, crate 2.7-3.6 ms in the same runs); prefix of
+  128 B 0.3 µs. `docs/protocol/framing.md` §5.1 corrected (short header: one byte per size).
+  Review fixes: the two recorded POP 4 frames (the scanner's own encoder) are now checked byte for
+  byte against the crate and a pinned SHA-256; compressed blocks with streaming-buffer bits (flags
+  bits 4-5) are refused; `copy_buffer_bytes` checked against a byte loop for distances 1-20; the
+  "Stream Mode" claim in framing.md / developer_handoff.md corrected (each packet is a
+  self-contained block). Tests: `cargo test --release -p scancraft-driver-revopoint --lib -- --skip
+  discovery`, **and the quicklz tests also without `--release`**
+  (`cargo test -p scancraft-driver-revopoint --lib quicklz`; only there do overflows panic).
+  Published builds up to 0.3.0 contain the old decoder: the user decides what to do with them
+  (`docs/open-issues.md` 4.13).

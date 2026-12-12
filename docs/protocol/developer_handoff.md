@@ -19,7 +19,7 @@
 | **Preview Stream** | HTTP GET `/cgi-bin/zx_media.cgi?camera_id=50&type_id=20` | MJPEG preview |
 | **IMU Telemetry** | Raw TCP socket on port `9999` (60-byte binary packets at ~138 Hz) | `client/imu.py`, live verified |
 | **Binary Framing** | Magic `0xAA55AA55`, 24-byte header, XOR checksum | `client/framing.py`, `0x181249450` |
-| **Depth Compression** | **QuickLZ Level 1** Stream Mode (4096 hash entries, 32KB state) | `3DCamera.dll:0x181397850` |
+| **Depth Compression** | **QuickLZ 1.5.0 level 1**; every packet is a self-contained block (the decoder's 4096-entry hash table starts empty for each block) [C: every recorded frame decodes this way] | `3DCamera.dll:0x181397850` |
 | **Depth Resolution** | $640 \times 512$, 16-bit unsigned integer (`uint16_t` little-endian) | `zx_cmd.cgi?cam_type=mipi&get_depth_reso` |
 | **Depth Scale** | **`0.01 mm`** ($10\ \mu\text{m}$ per LSB, e.g. `20000` = $200.0\text{ mm}$) | `3DCamera.dll:0x1812b0bf1`, constant `0x3c23d70a` |
 | **Operating Range** | $150\text{ mm} \le Z \le 400\text{ mm}$ (raw: $15,000 \le d \le 40,000$) | Revo Scan 6 depth scan config |
