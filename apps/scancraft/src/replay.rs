@@ -619,6 +619,19 @@ pub fn replay_pass_tuned(dir: &std::path::Path, id: u32, which: ReplayFrames, tu
             }
             let new_points = tracker.take_new_points().len();
             let pose = status.as_ref().map_or(tracker.current_pose, |s| s.current_pose);
+            // Optional offline measurement of the rotation axis. Pair the two
+            // poses by device time, including on held-scanner recordings.
+            #[cfg(test)]
+            if std::env::var_os("SCANCRAFT_REPLAY_TABLE").is_some() && pipeline.selects_volume() {
+                if let Some(markers) = pipeline.pose.as_ref().and_then(|p| p.marker_tracker()) {
+                    if let Some(motion) = markers.scene_motion() {
+                        eprintln!("table {} {:?} {:?}", frame.timestamp_ms, motion.rotation.to_array(), motion.translation.to_array());
+                        if rows.len() % 50 == 10 {
+                            eprintln!("stickers {} {:?}", frame.timestamp_ms, markers.scene_markers());
+                        }
+                    }
+                }
+            }
             rows.push(TrackRow {
                 segment: seg as u32,
                 frame: frame.frame_index,
