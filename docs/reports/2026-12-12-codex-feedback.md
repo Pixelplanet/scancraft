@@ -484,16 +484,20 @@ passes are unchanged.
 1. **One hard cut: the table plane.** The plane is fitted from the stationary table stickers
    (`table_correction`: RANSAC, at least 4 inliers and a majority, at least 10 mm transverse
    spread, normal.z >= 0.3, no sticker more than 2 mm below it; refit whenever the number of
-   table stickers changes). Stripe points below plane + 3 mm are dropped. Without a trusted
-   plane there is no plane cut. Nothing is derived from the moving sticker ring.
-2. **Safety bounds only.** Radius 250 mm (from the axis once known, else the region centre) and
-   height 250 mm, replaced by the user's radius / height when set (those always win).
+   table stickers changed). Stripe points below plane + 3 mm are dropped. Without a trusted
+   plane there is no plane cut. Since review 1 the plane is also refused (fitted one dropped, the
+   estimate from the stripes ignored) when a turning marker lies more than 3 mm below it:
+   the part's own markers prove it is not the table (a shelf or box top above the platter). Nothing is derived from the moving sticker ring.
+2. **Safety bounds only.** Radius 250 mm (from the axis once known; a radius before the axis is
+   known only when the user set one) and height 600 mm, replaced by the user's radius / height when set (those always win).
 3. **Motion test.** Every stripe point is moved into the table frame (the sensor frame at region
    time, through the table stickers' motion) and put into a hash grid of 4 mm voxels; each voxel
    keeps a 36-bit mask of the turn angles (10 degree bins) at which it was seen. A point rotating
    with the platter lands in a different voxel after a turn; a static one stays. A point is static
    when its voxel (and the 2x2x2 nearest voxels) is seen in at least 3 bins, one of them at
-   least 4 bins (30 degrees) away from the point's own bin, and its radius `r` from the rotation
+   least 4 bins (30 degrees) away from the point's own bin, **and the voxel was seen at 60 % of
+   all the bins the turn has visited and at 7 bins at least; nothing is judged before 9 bins
+   (80 degrees) were visited**, and its radius `r` from the rotation
    axis gives a sweep `r * (bins - 1) * 10 degrees >= 8 mm`. Undecided points
    are kept. Points near the axis never collect that evidence and are kept. The axis (direction
    and fixed point) comes from the rotation `A_t * A_0^-1` between frames (axis weighted by
@@ -501,7 +505,8 @@ passes are unchanged.
 4. **Exemption circle.** Points closer to the axis than the farthest moving marker + 15 mm are
    never called static (they could be the platter top, a surface of revolution or the part's own
    face inside the marker extent; only the keeping side).
-5. **Delay buffer.** A frame is held until the platter has turned 40 degrees since it (or 600
+5. **Delay buffer.** A frame is held until the platter has turned 40 degrees since it and nine
+   angles (80 degrees) have been seen (or 600
    frames / 800 000 points are held), then judged with all evidence collected so far and fused
    **at the frame's own pose** (`HeldLines`, `fuse_held_lines`). Fusing at the current pose
    destroyed the viewpoint spread of the pose-led tracker and cost 3 to 13 % coverage. Stop and
@@ -523,7 +528,7 @@ rule R9, which disappears with it), the raised-platter ceiling logic, `crop_from
 
 New `MockPart` variants and a static `SCENERY_BOX` in `scancraft-driver/src/mock.rs`. Each test
 runs the same laser scene with and without the crop and asserts: cropped coverage >= uncropped
-coverage (minus 0.5 point), zero fused points off the turning surface (`off_part_share`).
+coverage (minus 0.5 point, absolute; first version: 2 % relative), zero fused points off the turning surface (`off_part_share`).
 
 | Scene | coverage no crop | coverage cropped | off-surface cropped | old code (cropped) |
 | --- | --- | --- | --- | --- |
@@ -535,8 +540,8 @@ coverage (minus 0.5 point), zero fused points off the turning surface (`off_part
 
 (Coverage is of the whole part's surface including faces the sensor never sees from the orbit,
 so the absolute values are low; the comparison is what counts.) Existing turntable, handheld and
-Auto tests pass. The Auto scene was lengthened to 100 frames and the steps-laser `min_tracked`
-lowered 8 to 5, because the model now starts after about 40 degrees of turn.
+Auto tests pass. The Auto scene was lengthened (100 frames here, 230 after review 1) and the steps-laser `min_tracked`
+lowered 8 to 5, because the model now starts after 40 (review 1: 80) degrees of turn.
 
 Cost: `judging_a_frame_costs_little` (release) measures **0.12 ms per frame of 2000 stripe
 points** (insert into the grid, test, hold), so far below the 70-80 ms frame time of a 12-14 fps
@@ -571,7 +576,7 @@ compare the spans with round 2/3 (103.3 / 65.5 / 56.5 mm for the long passes).
   cylinder) cannot be told from static by motion alone and is dropped if it is also more than
   8 mm of sweep from the axis; static scenery inside marker radius + 15 mm is kept (Clean removes
   it). Both are the price of never cutting the part.
-- The pose-led model starts about 40 degrees of turn late (the UI shows "pose without points"
+- The pose-led model starts about 80 degrees of turn late (the UI shows "pose without points"
   until then); a turntable that turns very slowly releases by the frame / point caps and may
   keep some scenery.
 - A mask or table that is detected only late leaves earlier frames judged with less evidence
@@ -579,3 +584,46 @@ compare the spans with round 2/3 (103.3 / 65.5 / 56.5 mm for the long passes).
 - The projection-panic path (R7) has no direct test. No scanner and no private recording was used.
 - Linux-only dead-code warnings in `scancraft-driver-revopoint` (`connect_lock`,
   `first_frame_hold`, `log_call_time`) predate this work.
+
+### Review of round 4 (run 2): findings and fixes
+
+An independent review of the motion test found five things; each was checked.
+
+1. **HIGH, held: a turning part that looks like itself after a turn was called static.** The
+   voxel rule (3 bins, one 30 degrees away) is satisfied by the other end of a bar after 180
+   degrees, by a square box after 90 and by a wide flat face. Reproduced with the simulator:
+   `MockPart::Long`, 181 frames of 2 degrees, cropped coverage 55.1 % against 57.8 % uncropped.
+   Fix: scenery is there at every angle the stripe looks at it, a part at a few. A point is static
+   only if its voxel was seen at **60 % of the visited angles and at 7 angles at least** (an
+   unoccluded wall: all of them) and **at least 9 angles (80 degrees) were visited**; before that
+   nothing is judged (kept), and the delay buffer holds the first frames until nine angles are
+   seen. Tuning (simulator and unit scenes): with 5-8 visited angles and a share of 50-70 % a wide
+   plate (80 mm, 100-180 mm out) looked static in the first frames (about 2 % of its early points
+   lost); the share alone at 75 % was safe for the plate but let 0.2-0.5 % of the static scene
+   through in the laser tests, 60 % with the absolute 7 angles keeps both: 0.0 % of a dense
+   plate lost at unit level, 0.0 % static fused in every laser scene. Now: Long 360 degrees 57.7 % against 57.8 %, overhang
+   64.9 % against 64.9 %, stickers on a face 87.3 % against 87.2 %, static box 0 % off-surface.
+   Price: the first frames of a pass are fused 80 degrees late instead of 40; the Auto, steps,
+   raised-platter and laser-stand-in tests got longer scenes (230, 161, 121 and 121 frames), and
+   the long laser runs lose up to 3 marker frames (limit 4; 0-2 before, the uncropped run loses 1).
+2. **MEDIUM, held: a plane of stationary stickers above the platter was taken for the table.**
+   `crop_lines` now checks every plane (fitted and estimated) against the turning markers
+   (`TABLE_MARKER_SLACK_MM` = 3 mm): one marker clearly below it drops the fitted plane and, if the
+   estimate from the stripes fails too, `no_table` removes the plane cut altogether (safety bounds
+   stay). Unit test `a_surface_above_the_turning_markers_is_not_the_table` (shelf 40 mm above:
+   part 100 % kept, before 12.5 %).
+3. **MEDIUM, held: the tests did not measure the rule.** Added 360 degree runs of `Long`,
+   `Overhang`, `TopStickers`, the static box, and a new `MockPart::Plate` (arm plus an 80 mm wide
+   plate 110-190 mm out), unit tests of a 2-fold bar and a wide plate through a full turn, and the
+   criterion is now `cropped >= uncropped - 0.5 point`. Limit: in the Plate scene the marker split
+   reports junk table stickers (random heights), so no table plane is found and the table (4.6 %
+   of the fused points) stays in the model; that test therefore allows 8 % off-surface and
+   checks the surface only (cropped 34.4 % against 35.1 % uncropped). The case where the table stickers cannot be placed at all is not
+   fixed here.
+4. **LOW, fixed:** the default height bound is 600 mm (was 250), and the radius bound before the
+   axis is known is used only for a radius the user set.
+5. **LOW, fixed:** clearing the evidence at 1.5 M cells is logged (`warn`). Evicting the oldest
+   bins instead was not done.
+
+Not changed: the review confirmed live cost (about 0.12 ms per 2000 points, held memory at most
+about 45 MB) and the thread-safety / app changes.

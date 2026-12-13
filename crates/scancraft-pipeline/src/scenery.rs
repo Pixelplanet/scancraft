@@ -6,8 +6,10 @@
 //! smears into rings and ghost layers. [`Watch`] keeps, for every voxel of the table frame, the
 //! turntable angles (bins of 10 degrees) at which stripe points fell into it. A point is static when
 //!
-//! * its voxel was hit at three or more angles, one of them at least 40 degrees away from the
-//!   point's own (a part passing through a voxel stays a few degrees only), and
+//! * its voxel was hit at three or more angles, one of them at least 30 degrees away from the
+//!   point's own (a part passing through a voxel stays a few degrees only), and at 60 % of all the
+//!   angles the turn has visited (and at seven at least; nine, 80 degrees, must have been seen): scenery is there whenever the stripe looks at it,
+//!   while a copy of a symmetric or wide part arrives in the voxel at a few angles only, and
 //! * the turn, seen at the point's distance from the axis, moved it at least 8 mm (a point at the
 //!   axis sweeps nothing, there is no evidence), and
 //! * it lies outside the circle that holds the turning markers (the platter and the part are
@@ -15,7 +17,7 @@
 //!   by motion and is kept).
 //!
 //! Nothing here cuts by the position of the markers: that circle only ever exempts. Points are
-//! held back (a turn of 40 degrees, at most [`HOLD_MAX_FRAMES`] frames) so that the first frames
+//! held back (a turn of 40 degrees, and at least nine angles seen; at most [`HOLD_MAX_FRAMES`] frames) so that the first frames
 //! meet the evidence of the later ones before they are fused; undecided points are kept.
 
 use scancraft_core::{Point3D, PointCloud, Transform};
@@ -30,6 +32,17 @@ const VOXEL_MM: f32 = 4.0;
 const FAR_BINS: u32 = 4;
 const MIN_BINS: u32 = 3;
 const MIN_SWEEP_MM: f32 = 8.0;
+/// Scenery is there whenever the stripe looks at it, at every angle the turn has visited (a wall
+/// the part hides for a while still passes); a part, or a copy of it that arrives after a half or
+/// quarter turn (a bar, a box, a wide flat face), is in a voxel at a few angles only. The voxel must
+/// have been hit at this share of the visited angles (an unoccluded wall: all of them) ...
+const MIN_SHARE: f32 = 0.6;
+/// ... and at this many angles at least (70 degrees: a flat face 80 mm wide at 100 mm from the
+/// axis stays in a voxel over 6 angles; with the share alone it looked static while few angles had
+/// been visited), ...
+const MIN_HITS: u32 = 7;
+/// ... and nothing is judged before this many angles (80 degrees) were visited.
+const MIN_VISITED: usize = 9;
 /// Stickers sit inside the surface they are on: this much further out is still the platter or the part.
 const EXEMPT_MARGIN_MM: f32 = 15.0;
 /// A frame is held until the turntable has turned this much since it (radians, more than the evidence's
@@ -191,6 +204,11 @@ impl Watch {
         self.axis.map(|_| self.radial_of(t))
     }
 
+    /// Distinct turntable angles (bins) seen so far.
+    fn visited(&self) -> usize {
+        self.bin_poses.iter().flatten().count()
+    }
+
     pub(crate) fn bin(&self) -> u32 {
         self.bin
     }
@@ -201,6 +219,7 @@ impl Watch {
 
     pub(crate) fn insert(&mut self, t: Vec3, bin: u32) {
         if self.cells.len() >= MAX_CELLS {
+            log::warn!("scenery evidence: {MAX_CELLS} cells reached, the evidence starts again");
             self.cells.clear();
         }
         *self.cells.entry(key(Self::cell(t))).or_default() |= 1 << bin;
@@ -228,7 +247,9 @@ impl Watch {
             return false;
         }
         let mask = self.mask_near(t);
-        if mask.count_ones() < MIN_BINS {
+        let visited = self.visited();
+        let hits = mask.count_ones();
+        if hits < MIN_BINS.max(MIN_HITS) || visited < MIN_VISITED || (hits as f32) < MIN_SHARE * visited as f32 {
             return false;
         }
         let far = (0..BINS).filter(|b| mask >> b & 1 == 1).map(|b| {
@@ -262,7 +283,9 @@ impl Watch {
     pub(crate) fn release(&mut self, all: bool, keep: impl Fn(Vec3, Option<f32>) -> bool) -> Vec<HeldLines> {
         let mut out = Vec::new();
         while let Some(front) = self.held.front() {
-            let waited = wrap(self.phi - front.phi).abs() >= HOLD_TURN_RAD || self.held.len() > HOLD_MAX_FRAMES || self.held_points > HOLD_MAX_POINTS;
+            // Held until the turn since the frame is long enough and the evidence spans enough angles
+            // to judge at all (the first frames of a pass wait longer), or the limits are reached.
+            let waited = (wrap(self.phi - front.phi).abs() >= HOLD_TURN_RAD && self.visited() >= MIN_VISITED) || self.held.len() > HOLD_MAX_FRAMES || self.held_points > HOLD_MAX_POINTS;
             if !(all || waited) {
                 break;
             }

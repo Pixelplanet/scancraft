@@ -268,6 +268,9 @@ pub enum MockPart {
     Long,
     /// A box whose flat top carries the stickers; use with `platter_markers: false`.
     TopStickers,
+    /// An arm 150 mm long ending in a flat plate 80 mm wide (110-190 mm from the axis): a wide
+    /// flat face beyond the stickers' ring that returns to its own place only after a full turn.
+    Plate,
 }
 
 /// Oriented boxes of a part (turntable frame): centre, half extents, yaw in degrees.
@@ -281,8 +284,13 @@ fn part_boxes(part: MockPart) -> &'static [(Vec3, Vec3, f32)] {
         (Vec3::new(20.0, 0.0, 45.0), Vec3::new(12.0, 12.0, 15.0), 0.0),
     ];
     const TOP: [(Vec3, Vec3, f32); 1] = [(Vec3::new(0.0, 0.0, 30.0), Vec3::new(45.0, 35.0, 30.0), 0.0)];
+    const PLATE: [(Vec3, Vec3, f32); 2] = [
+        (Vec3::new(75.0, 0.0, 15.0), Vec3::new(75.0, 10.0, 15.0), 0.0),
+        (Vec3::new(150.0, 0.0, 15.0), Vec3::new(40.0, 40.0, 15.0), 0.0),
+    ];
     match part {
         MockPart::Standard => &[],
+        MockPart::Plate => &PLATE,
         MockPart::Overhang => &OVERHANG,
         MockPart::Long => &LONG,
         MockPart::TopStickers => &TOP,

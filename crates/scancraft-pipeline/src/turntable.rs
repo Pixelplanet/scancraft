@@ -33,7 +33,7 @@ pub struct TurntableConfig {
     /// placed by markers: the configured maximum, a safety bound only).
     pub radius_mm: Option<f32>,
     /// Cylinder height above the plane; `None`: estimated from the object (laser lines placed by
-    /// markers: the configured maximum).
+    /// markers: a 600 mm safety bound).
     pub height_mm: Option<f32>,
     /// Estimated radius = object extent around its centre * `radius_factor` + `auto_margin_mm`
     /// (the object shows other sides as it turns, and its centre is not exactly on the axis).
@@ -113,6 +113,9 @@ pub struct TurntableFilter {
     /// Stripe points were passed on at a fixed pose: the model exists. Before that a frame
     /// without a marker pose passes nothing, it could only start the model at a guessed pose.
     started: bool,
+    /// The plane estimated from the stripes has a turning marker clearly below it, and no table
+    /// stickers gave another: no plane cut, only the safety bounds.
+    no_table: bool,
     /// Number of table stickers `line_region` was last fitted from.
     table_stickers: usize,
     pool: Vec<Vec3>,
@@ -124,7 +127,7 @@ pub struct TurntableFilter {
 
 impl TurntableFilter {
     pub fn new(inner: Box<dyn DepthSource>, config: TurntableConfig) -> Self {
-        Self { inner, config, region: None, defer_lines: false, line_region: None, watch: None, ready: Vec::new(), started: false, table_stickers: 0, pool: Vec::new(), pooled_frames: 0, motion: None }
+        Self { inner, config, region: None, defer_lines: false, line_region: None, watch: None, ready: Vec::new(), started: false, no_table: false, table_stickers: 0, pool: Vec::new(), pooled_frames: 0, motion: None }
     }
 
     pub fn defer_lines(&mut self) {
@@ -137,15 +140,17 @@ impl TurntableFilter {
     fn line_keeps(&self, plane: &TurntableRegion, t: Vec3, radial: Option<f32>) -> bool {
         // A plane that does not look up is a wall or a part's face, not the table: it cuts nothing
         // and measures no height.
-        let table = plane.normal.z >= self.config.min_up;
+        let table = !self.no_table && plane.normal.z >= self.config.min_up;
         if table {
             let h = plane.height_of(t);
-            if h <= self.config.plane_margin_mm || h > self.config.height_mm.unwrap_or(self.config.max_radius_mm) {
+            if h <= self.config.plane_margin_mm || h > self.config.height_mm.unwrap_or(LINE_MAX_HEIGHT_MM) {
                 return false;
             }
         }
+        // Before the turn measured the axis the radius is only a guess about the estimated centre:
+        // used for a radius the user set, never for the safety bound.
         let radial = radial.or_else(|| {
-            table.then(|| {
+            (table && self.config.radius_mm.is_some()).then(|| {
                 let d = t - plane.center;
                 (d - plane.normal * d.dot(plane.normal)).length()
             })
@@ -235,16 +240,26 @@ impl DepthSource for TurntableFilter {
             return;
         }
         let Some(initial) = self.region else { return };
-        let plane = self.line_region.unwrap_or(initial);
         let motion = self.motion.unwrap_or_default();
         // Table <- object frame now; the first one anchors the turn.
         let to_table = crate::compose(&motion, &pose.inverse());
-        let mut watch = self.watch.take().unwrap_or_else(|| Watch::new(to_table, plane.normal));
-        {
+        let turning: Vec<Vec3> = {
             let map = markers.map();
             let map = map.lock().unwrap_or_else(|e| e.into_inner());
-            watch.begin_frame(&to_table, map.markers.iter().map(|m| m.pos()));
+            map.markers.iter().map(|m| m.pos()).collect()
+        };
+        // A "table" that a turning marker lies clearly below is a surface above the platter (a box
+        // top, a shelf) or a tilted guess: the part's own markers prove it is not the table. A
+        // fitted one is dropped (a later change in the stickers fits again and is checked again);
+        // when the estimate from the stripes fails the same test no plane cuts at all.
+        let refused = |r: &TurntableRegion| turning.iter().any(|m| r.height_of(to_table.transform_point3(*m)) < -TABLE_MARKER_SLACK_MM);
+        if self.line_region.is_some_and(|r| refused(&r)) {
+            self.line_region = None;
         }
+        self.no_table = self.line_region.is_none() && refused(&initial);
+        let plane = self.line_region.unwrap_or(initial);
+        let mut watch = self.watch.take().unwrap_or_else(|| Watch::new(to_table, plane.normal));
+        watch.begin_frame(&to_table, turning.iter().copied());
         let table: Vec<Vec3> = cloud.points.iter().map(|p| motion.transform_point3(Vec3::from(p.position))).collect();
         if fuse {
             // The frame waits for the evidence of the next ones; the pipeline fuses it when it is
@@ -503,6 +518,13 @@ pub fn estimate_region(points: &[Vec3], config: &TurntableConfig) -> Option<Turn
     Some(TurntableRegion { normal, offset, center, radius_mm: radius, height_mm: height, plane_margin_mm: margin })
 }
 
+/// Safety bound of the laser lines' height above the table when none is set (the depth window
+/// limits the range anyway; a 30 cm vase must not lose its top).
+const LINE_MAX_HEIGHT_MM: f32 = 600.0;
+
+/// A turning marker may lie this far under a fitted table plane (sticker thickness, fit noise).
+const TABLE_MARKER_SLACK_MM: f32 = 3.0;
+
 // The stationary table plane for the laser crop. Sparse stripes can fit a face of the part
 // instead of the support, and a platter hides the table; a consensus of static table stickers
 // is the table itself. Only the plane of `r` is replaced.
@@ -733,6 +755,65 @@ mod tests {
         cloud.push(Point3D::new([0., 460., 20.]));
         open.crop_lines(&mut cloud, &tracker, pose_at(0.), true, 0);
         assert_eq!(cloud.len(), 1);
+    }
+
+    #[test]
+    fn a_surface_above_the_turning_markers_is_not_the_table() {
+        // Stickers on a static shelf 40 mm over the platter fit a plane; the part's own markers
+        // lie under it, so it is no table and cuts nothing of the part (review of round 4, finding 2).
+        let tracker = tracker_with_ring(60.);
+        let mut filter = laser_filter(TurntableConfig::default());
+        filter.line_region = Some(TurntableRegion { offset: 40., ..line_region() });
+        let (part, wall, sent) = run_scene(&mut filter, &tracker, 80, true);
+        assert_eq!(part, sent, "part points lost to a plane above the markers");
+        assert_eq!(wall, 0);
+        assert!(filter.line_region.is_none(), "the shelf plane stayed");
+    }
+
+    /// Turns `points` (sensor frame at the start) through `frames` frames of 2 degrees and returns how
+    /// many of every frame's points are fused.
+    fn fused_share(points: &[Vec3], frames: usize) -> f32 {
+        let tracker = tracker_with_ring(60.);
+        let mut filter = laser_filter(TurntableConfig::default());
+        let mut got = 0;
+        for k in 0..frames {
+            let phi = k as f32 * STEP;
+            let mut cloud = PointCloud::new();
+            for o in points {
+                cloud.push(Point3D::new(turned(*o, phi).to_array()));
+            }
+            filter.crop_lines(&mut cloud, &tracker, pose_at(phi), true, k as u64);
+            got += filter.take_ready_lines().iter().map(|h| h.cloud.len()).sum::<usize>();
+        }
+        got += filter.drain_lines().iter().map(|h| h.cloud.len()).sum::<usize>();
+        got as f32 / (points.len() * frames) as f32
+    }
+
+    #[test]
+    fn a_two_fold_part_and_a_wide_face_are_kept_through_a_full_turn() {
+        // A bar 140 mm either side of the axis meets its other end in every voxel after a half
+        // turn; a flat plate 100-180 mm out and 80 mm wide passes through voxels twice. Neither is
+        // static: scenery is there at every angle, a part at a few (review of round 4, finding 1).
+        let bar: Vec<Vec3> = (0..60).map(|i| AXIS + Vec3::new(-140. + 280. * i as f32 / 59., (i % 3) as f32 * 3., 8.)).collect();
+        assert!(fused_share(&bar, 180) > 0.999, "bar");
+        let plate: Vec<Vec3> = (0..400).map(|i| AXIS + Vec3::new(100. + 4.5 * (i % 20) as f32, -40. + 4.2 * (i / 20) as f32, 8.)).collect();
+        let share = fused_share(&plate, 180);
+        assert!(share > 0.999, "plate {share}");
+        // The control: the same points left standing are scenery.
+        let wall: Vec<Vec3> = (0..60).map(|i| AXIS + Vec3::new(-40. + 2. * i as f32, 160., 5.)).collect();
+        let mut filter = laser_filter(TurntableConfig::default());
+        let tracker = tracker_with_ring(60.);
+        let mut got = 0;
+        for k in 0..180 {
+            let mut cloud = PointCloud::new();
+            for w in &wall {
+                cloud.push(Point3D::new(w.to_array()));
+            }
+            filter.crop_lines(&mut cloud, &tracker, pose_at(k as f32 * STEP), true, k);
+            got += filter.take_ready_lines().iter().map(|h| h.cloud.len()).sum::<usize>();
+        }
+        got += filter.drain_lines().iter().map(|h| h.cloud.len()).sum::<usize>();
+        assert_eq!(got, 0);
     }
 
     #[test]
