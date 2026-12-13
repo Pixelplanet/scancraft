@@ -924,3 +924,9 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   kept and counted (capture record `scenery`), chunked end-of-pass flush, new simulator parts. Unmet: a centred
   flange wider than the sticker ring loses 3 points of coverage (ignored test). See the round 5 section of
   docs/reports/2026-12-12-codex-feedback.md.
+- 2026-12-13 (agent pool, branch `agent/j-20261213-154135-cb84`, run 2) Review of round 5: a hiding witness
+  (a point is static only when something nearer hid it at 2 angles), parked undecided points, fragment fusion,
+  pose followed before the region is known, chunked flush with `line_pose`, evidence rebuild at the cell cap,
+  pause drain, app note on undecided stripe points. Default keeps what nothing hides
+  (`drop_unhidden_scenery` for the stronger crop). See "Review of round 5" in
+  docs/reports/2026-12-12-codex-feedback.md.

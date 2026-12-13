@@ -812,3 +812,82 @@ wall behind the far end of the plate is seen for few angles). The part is kept (
   26 passed, 1 ignored), `scancraft-markers` 73, `scancraft-slam` 66, `scancraft-io` 80,
   `scancraft-driver` 62 + 1, `scancraft-driver-revopoint --lib -- --skip discovery` 167, app
   `--bin scancraft`: 626-628 of 657 in the full parallel run, the failing ones pass alone.
+
+## Review of round 5
+
+Two independent reviews (7 and 12 findings) were checked one by one. All of the high and medium
+ones held in some form; one held only in part (loosened tests). Summary of what changed, then a
+row per finding.
+
+### The main change: a hiding witness and parking
+
+The core problem the reviews pointed at is real: **a fixed stripe cannot tell a static plane wall
+from a surface of revolution** (a can or flange wall, a disc top): both give the same table
+voxels, never empty, a ring hit in two places. Round 5 judged such points static and lost the part
+(flange: 3.2 points of coverage). New rules in `scenery.rs`:
+
+* Beyond the markers' reach a point is `Static` only when it was **hidden** by a nearer return on
+  the same camera ray at 2 or more angles (`MIN_OCCLUDED_BINS`; `carve()` marches behind each
+  carved return and marks existing voxels `occ`). A surface of revolution is never hidden by
+  something that stays where it is, a wall behind a turning part is. Without that witness the
+  point is `Undecided(Revolution)`: kept and counted.
+* Free space ignores the bins where the voxel was hit itself (`free & !hit`), so a grazed static
+  edge is not "not persistent".
+* Far-angle evidence needs 40 degrees (`BEYOND_FAR_BINS` 4), a frame is released after 40 degrees
+  of turn once 60 degrees were seen (`FRONT_REACH_BINS`, replaces `MIN_FAR_BINS` 12).
+* Released points that are still undecided are **parked** (up to 150k points, 400 degrees of
+  turn) and judged again on every call (budget 6000 points) until decided, until the turn is
+  over, or at stop / pause. Nothing is dropped without a verdict. Pieces that were parked or
+  split off are fused as fragments (`Tracker::register_pose_led_fragment`): the tracker used to
+  drop tiny fixed-pose frames silently, which had cost 2 points of coverage in the overhang and
+  wide-plate scenes (not a verdict problem, verified by a never-static experiment).
+* **Default policy: keep what nothing hides** (`TurntableConfig::drop_unhidden_scenery` false).
+  The stronger crop (true) is the round-5-first behaviour with its numbers and its flange loss.
+  This means more scenery stays in the pass in the default mode (see the table), counted in the
+  capture record (`scenery`), the app log, the replay line, and now **shown in the app** (below).
+
+### Findings
+
+| Finding | Held? | What was done |
+| --- | --- | --- |
+| R1-1 / R2-2 surface of revolution dropped | yes | hiding witness, `drop_unhidden_scenery`, flange test un-ignored (88.0 / 88.0 %), stronger crop loses more than 1 point (asserted) |
+| R1-2 hold caps at 100 fps | yes | parking; unit test with a 100 fps stream: early wall fused 2195 of 78 278 (2.8 %) |
+| R1-3 / R2-3 wall judged / released too early | yes | `BEYOND_FAR_BINS` 4, `FRONT_REACH_BINS` 6, parked until judged |
+| R1-4 counts only in a log | yes | `scenery_text`: a warning note appended to "Capture stopped" when at least 2000 stripe points and 5 % are undecided (Plane Cut / Crop Box named) |
+| R1-5 / R2-11 / R2-12 loosened tests | partly | the strict "no wall" limits cannot hold in the default mode by the policy above; they are kept for the stronger crop, the classic scenes are back at 91 frames, an accounting assertion (fused off-turntable points <= counted undecided + reach + axis) runs everywhere, the 45 degree test compares observed samples (100 % kept, `bad == 0`, control tracks 20 steps or more) |
+| R1-6 / R2-10 lock hand-over, unbounded drains | yes | `flush_in_chunks` (24 frames, lock released, 2 ms pause); live release bounded to 32 frames per call |
+| R1-7 ring rebuild cost | yes | rebuilt only when the axis moved (2 mm / 0.0005), large maps at most every 25 frames; 600k-voxel test: 25 ms per rebuild, 2.2 ms per frame; a 2000-point frame is judged in 1.7 ms (round 5: 0.9 ms) |
+| R2-1 Global Marker pose before the region is known | yes | `follow_marker_pose` also without a region; test failed before (47 frames tracked) |
+| R2-4 grazed static edge not static | yes | `free & !hit`; test |
+| R2-5 sticker layers and stale plane | yes | a coherent lower sticker layer (3 or more, a fifth of the scene, more than 2.5 mm under the plane) is rejected, a stale plane is cleared, and the cut margin is lowered to the lowest turning marker's clearance minus 0.5 mm (1 mm minimum), so a platter standing clear of the table no longer loses its foot to the plane margin |
+| R2-6 empty pass dropped at stop | yes | `finish_capture` keeps a pass whose tracker is busy; test |
+| R2-7 stale pose after a chunk | yes | `line_pose` restored after each chunk; test (8.3 degrees / 44 mm without it) |
+| R2-8 evidence reset at the cell cap | yes | full rebuild of hits, object map, free / occ, ring and bin poses from the held and parked frames; test |
+| R2-9 pause needs another frame | yes | the worker drains once after 150 ms without frames while paused; worker test (stays alive and takes frames again). No laser turntable pause test. |
+
+### Numbers (simulator, default mode, `turntable_table_markers`, 29 passed)
+
+Part coverage of the cropped pass equals the uncropped one within 0.5 point in every scene.
+Fused points off the turntable per scene (counted: `undecided` is kept on purpose):
+
+* wall scenes: board 45 %, flange 44 %, static box 30 % (360 degrees 40 %), long part 30 %
+  (360 degrees 37 %), overhang 25 % (39 %), raised platter 23 %, wide plate 53 %, no table
+  stickers 57 %, slab 12 %, automatic 35 %, early stop 13 %, moving scanner 9 %;
+* stronger crop on the same scenes: static box 4.3 % (7.0 % at 360 degrees), long part 4.3 %,
+  overhang 3.2 %, raised platter 1.0 %, 45 degree steps 0.5 %, stickers on the part face 1.0 %.
+
+"Off the turntable" includes the table-level scenery and points inside the safety circle, which
+were not new in round 5; the gap between the two modes is the price of the policy "a crop must
+never cost part surface".
+
+### Still open
+
+* In default mode the model holds much more static scenery than the round-5-first version. The
+  user decides whether the stronger crop should be the default, per mode, or an option in the UI
+  (the app has no switch for `drop_unhidden_scenery`; Clean's Plane Cut and Crop Box remove it).
+* The stronger crop still loses 3.2 points on the wide flange.
+* The cut-margin change (R2-5) is measured on the simulator scenes only; the raised-platter scenes
+  keep their limits, but a real platter with a thick pad under the part is untested.
+* Live checks with a scanner (pause on a laser turntable, the note in the app) are not done.
+* App tests: 5 capture tests time out under a 4-thread parallel run (same load flakes as on the
+  base); they pass alone and with 2 threads.

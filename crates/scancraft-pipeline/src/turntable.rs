@@ -127,6 +127,10 @@ pub struct TurntableFilter {
     no_table: bool,
     /// Number of table stickers `line_region` was last fitted from.
     table_stickers: usize,
+    /// Height above the table plane up to which the laser lines are cut: the plane margin, lowered
+    /// to just under the lowest turning marker when the platter stands clear of the table (the
+    /// part's foot is at the markers' height, a few tenths of a millimetre under it).
+    cut_margin: f32,
     /// The capture volume was given ([`Self::with_region`]), not estimated: its plane may cut.
     region_given: bool,
     pool: Vec<Vec3>,
@@ -138,7 +142,8 @@ pub struct TurntableFilter {
 
 impl TurntableFilter {
     pub fn new(inner: Box<dyn DepthSource>, config: TurntableConfig) -> Self {
-        Self { inner, config, region: None, defer_lines: false, line_region: None, watch: None, ready: Vec::new(), started: false, no_table: false, table_stickers: 0, region_given: false, pool: Vec::new(), pooled_frames: 0, motion: None }
+        let config_margin = config.plane_margin_mm;
+        Self { inner, config, region: None, defer_lines: false, line_region: None, watch: None, ready: Vec::new(), started: false, no_table: false, table_stickers: 0, cut_margin: config_margin, region_given: false, pool: Vec::new(), pooled_frames: 0, motion: None }
     }
 
     pub fn defer_lines(&mut self) {
@@ -157,7 +162,7 @@ impl TurntableFilter {
             // Only a plane the table stickers (or the caller) gave cuts below: the stripes'
             // estimate raised to the platter top would take the bottom of every part with it.
             let trusted = self.line_region.is_some() || self.region_given;
-            if (trusted && h <= self.config.plane_margin_mm) || h > self.config.height_mm.unwrap_or(LINE_MAX_HEIGHT_MM) {
+            if (trusted && h <= self.cut_margin) || h > self.config.height_mm.unwrap_or(LINE_MAX_HEIGHT_MM) {
                 return false;
             }
         }
@@ -276,6 +281,14 @@ impl DepthSource for TurntableFilter {
         }
         self.no_table = self.line_region.is_none() && refused(&initial);
         let plane = self.line_region.unwrap_or(initial);
+        // The platter may stand clear of the table the stickers are on: the cut stays under the
+        // lowest turning marker (they sit on the platter or on the part, never under its foot).
+        let clearance = turning.iter().map(|m| plane.height_of(to_table.transform_point3(*m))).fold(f32::INFINITY, f32::min);
+        self.cut_margin = if clearance.is_finite() {
+            (clearance - MARKER_THICKNESS_MM).clamp(MIN_CUT_MARGIN_MM.min(self.config.plane_margin_mm), self.config.plane_margin_mm)
+        } else {
+            self.config.plane_margin_mm
+        };
         let mut watch = self.watch.take().unwrap_or_else(|| Watch::new(to_table, plane.normal, !self.config.drop_unhidden_scenery));
         watch.begin_frame(&to_table, turning.iter().copied());
         let table: Vec<Vec3> = cloud.points.iter().map(|p| motion.transform_point3(Vec3::from(p.position))).collect();
@@ -558,6 +571,13 @@ const LINE_MAX_HEIGHT_MM: f32 = 600.0;
 /// Safety bound of the laser lines' distance from the turntable axis (once the turn measured it)
 /// when the user set none: generous, a long part must keep its ends.
 const LINE_MAX_RADIUS_MM: f32 = 400.0;
+
+/// A sticker's own thickness: the part's foot is this far under the markers that stand on it.
+const MARKER_THICKNESS_MM: f32 = 0.5;
+
+/// The cut over the table plane never goes below this (noise of the plane, a moving scanner's
+/// scatter), whatever the markers say.
+const MIN_CUT_MARGIN_MM: f32 = 1.0;
 
 /// A turning marker may lie this far under a fitted table plane (sticker thickness, fit noise).
 const TABLE_MARKER_SLACK_MM: f32 = 3.0;
