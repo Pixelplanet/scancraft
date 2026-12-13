@@ -120,8 +120,7 @@ impl TurntableFilter {
         let mut region = correction.unwrap_or(initial);
         // Map positions live in the object frame. Anchor them once in the
         // cylinder frame even when the first successful relocalisation was late.
-        if self.platter.len() >= 3 {
-            let mean = self.platter.iter().copied().sum::<Vec3>() / self.platter.len() as f32;
+        if let Some(mean) = self.platter_center(region) {
             region.center = mean - region.normal * region.height_of(mean);
         }
         // A handful of stripes only samples the near side. Allow the same margin
@@ -133,6 +132,31 @@ impl TurntableFilter {
             region.height_mm = region.height_mm.max(self.config.max_radius_mm);
         }
         region
+    }
+
+    fn platter_center(&self, region: TurntableRegion) -> Option<Vec3> {
+        let count = self.platter.len();
+        if count < 3 {
+            return None;
+        }
+        let mean = self.platter.iter().copied().sum::<Vec3>() / count as f32;
+        // A seed can include a remote group from the background. Restrict
+        // the centre vote, never the map, when a strict majority is separated
+        // from the rest by more than a complete crop diameter in the plane.
+        let diameter = 2. * (region.radius_mm + self.config.auto_margin_mm);
+        let flat = |d: Vec3| d - region.normal * d.dot(region.normal);
+        if self.platter.iter().all(|p| flat(*p - mean).length() <= diameter) {
+            return Some(mean);
+        }
+        let mut sum = Vec3::ZERO;
+        let mut votes = 0;
+        for &p in &self.platter {
+            if self.platter.iter().filter(|q| flat(**q - p).length() <= diameter).count() > count / 2 {
+                sum += p;
+                votes += 1;
+            }
+        }
+        Some(if votes >= 3 && votes > count / 2 { sum / votes as f32 } else { mean })
     }
 
     /// A tilted stripe fit tells us nothing about radius. When turning stickers
@@ -675,6 +699,10 @@ mod tests {
             for y in [260., 340.] {
                 map.add(pose.transform_point3(Vec3::new(x, y, -50.)), 6.);
             }
+        }
+        // Two remote stickers must not pull the projected centre away.
+        for x in [220., 245.] {
+            map.add(pose.transform_point3(Vec3::new(x, 550., 100.)), 6.);
         }
         let tracker = scancraft_markers::MarkerTracker::with_fixed_map(Default::default(), map);
         let mut cloud = PointCloud::new();
