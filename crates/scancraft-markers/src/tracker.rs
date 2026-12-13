@@ -1322,8 +1322,7 @@ impl MarkerTracker {
                 let ambiguous = self.split.as_ref().is_some_and(|split| !split.report().region && split.report().relabelled == 0);
                 if self.mode == MapMode::Build && ambiguous {
                     // Preserve the baseline, but phase-one pruning still needs the sightings.
-                    let marker = &mut map.markers[t];
-                    marker.observations = marker.observations.saturating_add(1);
+                    map.hold_position(t);
                 } else if self.mode == MapMode::Build {
                     map.observe(t, m.transform.transform_point3(markers[s].position), markers[s].diameter_mm);
                 }
