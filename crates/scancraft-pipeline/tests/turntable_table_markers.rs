@@ -12,7 +12,7 @@
 
 use glam::{Quat, Vec3};
 use scancraft_core::{DepthMap, SensorFrame, Transform};
-use scancraft_driver::mock::{MockDevice, MockMotion, MockSway, MOCK_MARKERS, MOCK_TABLE_MARKERS};
+use scancraft_driver::mock::{MockDevice, MockMotion, MockPart, MockSway, MOCK_MARKERS, MOCK_TABLE_MARKERS};
 use scancraft_driver::{LightSource, ScanConfig, TrackingMode, TurntableMode};
 use scancraft_markers::StoredMarkerMap;
 use scancraft_pipeline::{pipeline_with, DepthSource, FrameGeometry, GlobalMarkerStep, ImageOverlay, PassPipeline, PipelineOptions, TurntableFilter};
@@ -85,6 +85,8 @@ struct Run {
     table_share: f32,
     /// The last overlay with marker groups.
     overlay: Option<ImageOverlay>,
+    /// Every fused point in the turntable's frame.
+    fused: Vec<Vec3>,
 }
 
 fn tracker() -> Tracker {
@@ -125,6 +127,10 @@ fn run_pipeline(mut pipeline: PassPipeline, scene: &Scene) -> Run {
             TrackingState::Idle => continue,
             _ => {}
         }
+        // A pose without a model: the points that start it are still held back.
+        if status.pose_without_points && !tracker.has_model() {
+            continue;
+        }
         run.tracked += 1;
         let (t0, p0) = *first.get_or_insert((*t, status.current_pose));
         let want = compose(&t0.inverse(), t);
@@ -137,6 +143,7 @@ fn run_pipeline(mut pipeline: PassPipeline, scene: &Scene) -> Run {
         }
         last = Some((want, got));
     }
+    pipeline.flush_deferred(&mut tracker);
     let (t0, p0) = first.expect("tracking started");
     let to_turntable = compose(&t0, &p0.inverse());
     if let Some((want, got)) = last {
@@ -146,6 +153,7 @@ fn run_pipeline(mut pipeline: PassPipeline, scene: &Scene) -> Run {
     let off = points.iter().filter(|p| p.z < -3.0 || p.x.hypot(p.y) > 107.0).count();
     assert!(!points.is_empty(), "expected fused geometry");
     run.table_share = off as f32 / points.len().max(1) as f32;
+    run.fused = points.clone();
     let map: Vec<Vec3> =
         pipeline.marker_handles().map(|(m, _)| m.lock().unwrap().positions().into_iter().map(|p| to_turntable.transform_point3(p)).collect()).unwrap_or_default();
     run.map = map_stats(&map);
@@ -239,7 +247,8 @@ fn review_non_fixed_lines_cannot_start_the_object_model() {
 
 #[test]
 fn auto_restarts_from_a_clean_model_and_follows_the_part() {
-    let s = scene(MockMotion { turntable_step_rad: 1.0f32.to_radians(), table_markers: MOCK_TABLE_MARKERS.len(), ..Default::default() }, 56);
+    // 1 degree a frame: the laser pass fuses nothing until the turn has shown what is static (40 degrees).
+    let s = scene(MockMotion { turntable_step_rad: 1.0f32.to_radians(), table_markers: MOCK_TABLE_MARKERS.len(), ..Default::default() }, 100);
     for (mode, laser) in [(TrackingMode::Marker, false), (TrackingMode::GlobalMarker, true)] {
         let run = pass(&s, mode, laser, TurntableMode::Auto);
         assert!(run.overlay.as_ref().is_some_and(|o| o.sets.is_some()), "never switched");
@@ -341,7 +350,8 @@ fn a_turntable_turned_in_steps_is_followed_past_the_table_markers() {
     assert_follows_from("Marker steps Full-field", &r, 0.8, 5.0, 0, 10);
     assert!(r.turn.1 >= 150.0, "the scene turned {:.0} deg", r.turn.1);
     let r = pass(&s, TrackingMode::Marker, true, TurntableMode::TurntableStep);
-    assert_follows_from("Marker steps Cross Lines stand-in", &r, 0.8, 5.0, 2, 8);
+    // (the first steps are held back until the turn shows what is static)
+    assert_follows_from("Marker steps Cross Lines stand-in", &r, 0.8, 5.0, 2, 5);
     assert!(r.table_share == 0., "static share {}", r.table_share);
 }
 
@@ -402,4 +412,110 @@ fn handheld_marker_passes_say_when_the_markers_move_in_two_groups() {
     let s = scene(MockMotion { turntable_step_rad: 2.0f32.to_radians(), ..MockMotion::default() }, 61);
     let r = pass(&s, TrackingMode::Marker, false, TurntableMode::HandheldFreeform);
     assert!(r.overlay.is_none_or(|o| !o.two_groups), "one rigid group, no warning");
+}
+
+// ---- Part coverage and static scenery (round 4) ------------------------------------------------
+//
+// Cross Lines + Marker on a turntable (laser stand-in), a part of known shape. Every scene runs twice,
+// with the crop and with `TurntableConfig::line_crop = false` (every stripe point is fused), and the
+// fused points are compared with the part's true surface: the crop must keep what the uncropped
+// scene covers, and nothing that does not turn with the platter may be fused.
+
+/// A cropped or uncropped marker laser pass over `scene`.
+fn laser_pass(scene: &Scene, crop: bool) -> Run {
+    let config = ScanConfig {
+        light: LightSource::CrossLines,
+        tracking: TrackingMode::Marker,
+        turntable_mode: TurntableMode::TurntableContinuous,
+        color_texture: false,
+        ..ScanConfig::default()
+    };
+    let options = PipelineOptions::default();
+    let mut pipeline = pipeline_with(&config, MIN_MM, MAX_MM, &options).unwrap();
+    let mut filter = TurntableFilter::new(Box::new(CrossStandIn), scancraft_pipeline::TurntableConfig { line_crop: crop, ..options.turntable.clone() });
+    filter.defer_lines();
+    pipeline.depth = Box::new(filter);
+    run_pipeline(pipeline, scene)
+}
+
+/// Share of `surface` that has a fused point within `reach` mm.
+fn coverage(fused: &[Vec3], surface: &[Vec3], reach: f32) -> f32 {
+    let cell = |p: Vec3| [(p.x / reach).floor() as i32, (p.y / reach).floor() as i32, (p.z / reach).floor() as i32];
+    let mut grid: std::collections::HashMap<[i32; 3], Vec<Vec3>> = std::collections::HashMap::new();
+    for p in fused {
+        grid.entry(cell(*p)).or_default().push(*p);
+    }
+    let hit = |q: Vec3| {
+        let c = cell(q);
+        (-1..=1).any(|dx| (-1..=1).any(|dy| (-1..=1).any(|dz| {
+            grid.get(&[c[0] + dx, c[1] + dy, c[2] + dz]).is_some_and(|v| v.iter().any(|p| p.distance(q) <= reach))
+        })))
+    };
+    surface.iter().filter(|q| hit(**q)).count() as f32 / surface.len().max(1) as f32
+}
+
+/// Share of the fused points more than `limit` mm from every turning surface (static scenery or noise).
+fn off_part_share(fused: &[Vec3], part: MockPart, limit: f32) -> f32 {
+    let off = fused.iter().filter(|p| MockDevice::part_distance(part, **p).is_none_or(|d| d > limit)).count();
+    off as f32 / fused.len().max(1) as f32
+}
+
+/// Runs `motion` cropped and uncropped and checks the round-4 rules: the crop keeps at least 98 %
+/// of the part surface the uncropped pass covers, and only the platter and the part turn into the
+/// fused model (`max_off`: share of fused points off them). `scenery` says that the uncropped pass
+/// must show static scenery (else the scene would prove nothing).
+fn assert_part_kept_and_scenery_out(name: &str, motion: MockMotion, frames: u64, scenery: bool) -> (Run, Run) {
+    let s = scene(motion, frames);
+    let open = laser_pass(&s, false);
+    let cut = laser_pass(&s, true);
+    let surface = MockDevice::part_surface(motion.part, 2.0);
+    let (open_cover, cut_cover) = (coverage(&open.fused, &surface, 2.5), coverage(&cut.fused, &surface, 2.5));
+    let (open_off, cut_off) = (off_part_share(&open.fused, motion.part, 3.0), off_part_share(&cut.fused, motion.part, 3.0));
+    println!("{name}: pose error uncropped {:.2} deg {:.1} mm bad {} lost {}, cropped {:.2} deg {:.1} mm bad {} lost {}, map {:?}", open.max_rot_deg, open.max_trans_mm, open.bad, open.lost, cut.max_rot_deg, cut.max_trans_mm, cut.bad, cut.lost, cut.map);
+    println!(
+        "{name}: tracked {}/{} | part coverage uncropped {:.1} % cropped {:.1} % ({} / {} points) | off the turning surfaces: uncropped {:.2} % cropped {:.3} %",
+        cut.tracked, open.tracked, 100. * open_cover, 100. * cut_cover, cut.fused.len(), open.fused.len(), 100. * open_off, 100. * cut_off
+    );
+    assert!(open.tracked >= (frames as usize) / 2 && cut.tracked >= (frames as usize) / 2, "{name}: tracked {} / {} of {frames}", cut.tracked, open.tracked);
+    assert!(cut.max_rot_deg < 1.0 && cut.max_trans_mm < 5.0, "{name}: pose error {:.2} deg {:.1} mm", cut.max_rot_deg, cut.max_trans_mm);
+    assert!(open_cover > 0.15, "{name}: the scene shows too little of the part ({open_cover:.2})");
+    assert!(cut_cover >= 0.98 * open_cover, "{name}: the crop lost part surface: {cut_cover:.3} against {open_cover:.3}");
+    assert!(cut_off < 0.002, "{name}: {:.2} % of the fused points are not on a turning surface", 100. * cut_off);
+    if scenery {
+        assert!(open_off > 0.03, "{name}: the uncropped scene has no scenery in it ({:.2} %)", 100. * open_off);
+    }
+    (open, cut)
+}
+
+fn bar_motion(part: MockPart) -> MockMotion {
+    MockMotion { part, turntable_step_rad: 2f32.to_radians(), table_markers: MOCK_TABLE_MARKERS.len(), ..Default::default() }
+}
+
+#[test]
+fn a_part_overhanging_the_platter_is_kept_whole() {
+    assert_part_kept_and_scenery_out("overhang", bar_motion(MockPart::Overhang), 91, true);
+}
+
+#[test]
+fn a_part_longer_than_the_sticker_ring_is_kept_whole() {
+    assert_part_kept_and_scenery_out("long part", bar_motion(MockPart::Long), 91, true);
+}
+
+#[test]
+fn stickers_on_a_part_face_with_a_bare_platter_do_not_cut_the_part() {
+    let motion = MockMotion { platter_markers: false, ..bar_motion(MockPart::TopStickers) };
+    assert_part_kept_and_scenery_out("stickers on the part face", motion, 91, true);
+}
+
+#[test]
+fn a_static_box_beside_the_turntable_is_not_fused() {
+    // The long part makes the old estimate a 250 mm cylinder: the box (110-140 mm) is inside it.
+    let motion = MockMotion { scenery_box: true, ..bar_motion(MockPart::Long) };
+    assert_part_kept_and_scenery_out("static box", motion, 91, true);
+}
+
+#[test]
+fn a_platter_raised_over_the_table_keeps_the_part_and_drops_the_scenery() {
+    let motion = MockMotion { platter_height_mm: 30., scenery_box: true, ..bar_motion(MockPart::Overhang) };
+    assert_part_kept_and_scenery_out("raised platter", motion, 91, true);
 }

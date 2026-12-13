@@ -4,7 +4,7 @@ use crate::types::{
     ScannerCapabilities,
 };
 use async_trait::async_trait;
-use glam::{Mat3, Quat, Vec3};
+use glam::{Mat3, Quat, Vec2, Vec3};
 use scancraft_core::{
     ColorCamera, ColorFrame, DepthMap, ImuSample, IrImages, PinholeIntrinsics, PreviewFrame,
     RgbImage, SensorFrame, Transform,
@@ -133,6 +133,10 @@ enum SceneMaterial {
     Table,
     /// The static table's top with marker stickers on it ([`MockMotion::table_markers`]).
     MarkedTable,
+    /// A test part of [`MockPart`] (turns with the turntable).
+    Part,
+    /// A static box beside the turntable ([`MockMotion::scenery_box`]).
+    Scenery,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -251,6 +255,80 @@ impl CameraRig {
     }
 }
 
+/// The part on the turntable in the crop tests (`MockMotion::part`). `Standard` is the vase, canister
+/// and block; the others replace them by boxes of known size ([`MockDevice::part_distance`] is their
+/// truth), shaped for the cases a crop of the turntable must never cut.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MockPart {
+    #[default]
+    Standard,
+    /// A box reaching 125 mm from the axis over the platter's edge (radius 105 mm) and a small block.
+    Overhang,
+    /// A bar 300 mm long (150 mm either side of the axis), longer than the stickers' ring (100 mm) plus 30 mm.
+    Long,
+    /// A box whose flat top carries the stickers; use with `platter_markers: false`.
+    TopStickers,
+}
+
+/// Oriented boxes of a part (turntable frame): centre, half extents, yaw in degrees.
+fn part_boxes(part: MockPart) -> &'static [(Vec3, Vec3, f32)] {
+    const OVERHANG: [(Vec3, Vec3, f32); 2] = [
+        (Vec3::new(50.0, 0.0, 20.0), Vec3::new(75.0, 20.0, 20.0), 0.0),
+        (Vec3::new(-45.0, 20.0, 12.0), Vec3::new(20.0, 20.0, 12.0), 30.0),
+    ];
+    const LONG: [(Vec3, Vec3, f32); 2] = [
+        (Vec3::new(0.0, 0.0, 15.0), Vec3::new(150.0, 14.0, 15.0), 0.0),
+        (Vec3::new(20.0, 0.0, 45.0), Vec3::new(12.0, 12.0, 15.0), 0.0),
+    ];
+    const TOP: [(Vec3, Vec3, f32); 1] = [(Vec3::new(0.0, 0.0, 30.0), Vec3::new(45.0, 35.0, 30.0), 0.0)];
+    match part {
+        MockPart::Standard => &[],
+        MockPart::Overhang => &OVERHANG,
+        MockPart::Long => &LONG,
+        MockPart::TopStickers => &TOP,
+    }
+}
+
+/// Stickers on the top face of [`MockPart::TopStickers`] (z = 60, turntable frame).
+const PART_MARKERS: [[f32; 2]; 10] = [
+    [-36.0, -24.0],
+    [-30.0, 0.0],
+    [-33.0, 24.0],
+    [-10.0, -27.0],
+    [-4.0, 6.0],
+    [-8.0, 26.0],
+    [16.0, -22.0],
+    [20.0, 4.0],
+    [36.0, -26.0],
+    [35.0, 22.0],
+];
+
+fn part_marker_at(part: MockPart, p: Vec3) -> i8 {
+    if part != MockPart::TopStickers || p.z < 59.5 {
+        return 0;
+    }
+    for m in PART_MARKERS {
+        let d2 = (p.x - m[0]).powi(2) + (p.y - m[1]).powi(2);
+        if d2 <= MARKER_DOT_MM * MARKER_DOT_MM {
+            return 1;
+        }
+        if d2 <= MARKER_RING_MM * MARKER_RING_MM {
+            return -1;
+        }
+    }
+    0
+}
+
+/// The static box beside the turntable ([`MockMotion::scenery_box`]): centre x, half extents, height above the table.
+const SCENERY_BOX: (f32, Vec3, f32) = (135.0, Vec3::new(15.0, 25.0, 35.0), 70.0);
+
+fn box_sdf(p: Vec3, center: Vec3, half: Vec3, yaw_deg: f32) -> f32 {
+    let (s, c) = (-yaw_deg.to_radians()).sin_cos();
+    let rel = p - center;
+    let q = Vec3::new(c * rel.x - s * rel.y, s * rel.x + c * rel.y, rel.z).abs() - half;
+    q.max(Vec3::ZERO).length() + q.max_element().min(0.0)
+}
+
 /// What the simulated scene looks like at one instant: how far the turntable (and everything on
 /// it) has turned, and whether the static table around it is there.
 #[derive(Clone, Copy, Debug, Default)]
@@ -262,6 +340,9 @@ struct SceneState {
     /// [`MOCK_TABLE_MARKERS`].
     table_markers: usize,
     platter_height_mm: f32,
+    part: MockPart,
+    scenery_box: bool,
+    bare_platter: bool,
 }
 
 impl SceneState {
@@ -362,8 +443,10 @@ fn table_marker_at(p: Vec3, n: usize) -> i8 {
 /// The sticker (1 dot, -1 ring, 0 none) at a hit, on the turntable or on a marked table.
 fn sticker_at(h: &RayHit, scene: &SceneState) -> i8 {
     match h.material {
+        SceneMaterial::Turntable if scene.bare_platter => 0,
         SceneMaterial::Turntable => marker_at(h.pos),
         SceneMaterial::MarkedTable => table_marker_at(h.pos, scene.table_markers),
+        SceneMaterial::Part => part_marker_at(scene.part, h.pos),
         _ => 0,
     }
 }
@@ -459,6 +542,44 @@ fn intersect_cylinder_finite(
     }
 
     best
+}
+
+/// Nearest hit of an oriented box (yaw about z), as [`intersect_block`] does for its fixed box.
+fn intersect_box(orig: Vec3, dir: Vec3, center: Vec3, half: Vec3, yaw_deg: f32, material: SceneMaterial) -> Option<RayHit> {
+    let (s, c) = (-yaw_deg.to_radians()).sin_cos();
+    let rel = orig - center;
+    let lo = Vec3::new(c * rel.x - s * rel.y, s * rel.x + c * rel.y, rel.z);
+    let ld = Vec3::new(c * dir.x - s * dir.y, s * dir.x + c * dir.y, dir.z);
+    let (mut t_min, mut t_max) = (1e-3f32, f32::INFINITY);
+    let mut normal_local = Vec3::ZERO;
+    for (o, d, h, axis) in [(lo.x, ld.x, half.x, Vec3::X), (lo.y, ld.y, half.y, Vec3::Y), (lo.z, ld.z, half.z, Vec3::Z)] {
+        if d.abs() < 1e-7 {
+            if o.abs() > h {
+                return None;
+            }
+            continue;
+        }
+        let inv = 1.0 / d;
+        let (mut t1, mut t2, mut n) = ((-h - o) * inv, (h - o) * inv, -axis);
+        if t1 > t2 {
+            std::mem::swap(&mut t1, &mut t2);
+            n = axis;
+        }
+        if t1 > t_min {
+            t_min = t1;
+            normal_local = n;
+        }
+        t_max = t_max.min(t2);
+        if t_min > t_max {
+            return None;
+        }
+    }
+    if normal_local == Vec3::ZERO {
+        return None;
+    }
+    let (sw, cw) = yaw_deg.to_radians().sin_cos();
+    let normal = Vec3::new(cw * normal_local.x - sw * normal_local.y, sw * normal_local.x + cw * normal_local.y, normal_local.z);
+    Some(RayHit { t: t_min, pos: orig + dir * t_min, normal, material })
 }
 
 fn intersect_vase(orig: Vec3, dir: Vec3) -> Option<RayHit> {
@@ -621,12 +742,17 @@ fn intersect_block(orig: Vec3, dir: Vec3) -> Option<RayHit> {
 fn trace_scene_at(orig: Vec3, dir: Vec3, scene: &SceneState) -> Option<RayHit> {
     let (o, d) = (scene.to_turntable(orig), scene.to_turntable(dir));
     let mut best: Option<RayHit> = None;
-    let candidates = [
-        intersect_cylinder_finite(o, d, 0.0, 0.0, 105.0, -8.0, 0.0, SceneMaterial::Turntable),
-        intersect_vase(o, d),
-        intersect_cylinder_finite(o, d, 66.0, 14.0, 21.0, 0.0, 76.0, SceneMaterial::Canister),
-        intersect_block(o, d),
-    ];
+    let mut candidates = vec![intersect_cylinder_finite(o, d, 0.0, 0.0, 105.0, -8.0, 0.0, SceneMaterial::Turntable)];
+    if scene.part == MockPart::Standard {
+        candidates.extend([
+            intersect_vase(o, d),
+            intersect_cylinder_finite(o, d, 66.0, 14.0, 21.0, 0.0, 76.0, SceneMaterial::Canister),
+            intersect_block(o, d),
+        ]);
+    }
+    for &(c, h, yaw) in part_boxes(scene.part) {
+        candidates.push(intersect_box(o, d, c, h, yaw, SceneMaterial::Part));
+    }
     for hit in candidates.into_iter().flatten() {
         if best.is_none_or(|b| hit.t < b.t) {
             best = Some(hit);
@@ -640,6 +766,15 @@ fn trace_scene_at(orig: Vec3, dir: Vec3, scene: &SceneState) -> Option<RayHit> {
         if t > 1e-3 && pos.x.abs() < 400.0 && pos.y.abs() < 400.0 && best.is_none_or(|b| t < b.t) {
             let material = if scene.table_markers > 0 { SceneMaterial::MarkedTable } else { SceneMaterial::Table };
             best = Some(RayHit { t, pos, normal: Vec3::Z, material });
+        }
+    }
+    if scene.static_table && scene.scenery_box {
+        let (x, half, height) = SCENERY_BOX;
+        let center = Vec3::new(x, 0.0, -scene.platter_height_mm + height * 0.5);
+        if let Some(hit) = intersect_box(orig, dir, center, Vec3::new(half.x, half.y, height * 0.5), 0.0, SceneMaterial::Scenery) {
+            if best.is_none_or(|b| hit.t < b.t) {
+                best = Some(hit);
+            }
         }
     }
     // A static wall behind the turntable (in range of the depth window above the objects).
@@ -702,6 +837,8 @@ fn shade_rgb(hit: Option<RayHit>, y: u32, height: u32, scene: &SceneState) -> [u
             }
         }
         SceneMaterial::Block => Vec3::new(68.0, 174.0, 98.0),
+        SceneMaterial::Part => Vec3::new(190.0, 150.0, 70.0),
+        SceneMaterial::Scenery => Vec3::new(90.0, 110.0, 160.0),
         SceneMaterial::Table | SceneMaterial::MarkedTable => {
             let grain = ((h.pos.x * 0.07).sin() * (h.pos.y * 0.05).cos()) * 0.06 + 1.0;
             Vec3::new(120.0, 96.0, 74.0) * grain
@@ -738,6 +875,8 @@ fn shade_ir(hit: Option<RayHit>, scene: &SceneState) -> u8 {
         SceneMaterial::Vase => 195.0,
         SceneMaterial::Canister => 165.0,
         SceneMaterial::Block => 175.0,
+        SceneMaterial::Part => 180.0,
+        SceneMaterial::Scenery => 150.0,
         SceneMaterial::Table | SceneMaterial::MarkedTable => 120.0,
     };
     (albedo * (0.30 + 0.70 * key)).clamp(24.0, 255.0) as u8
@@ -748,7 +887,8 @@ fn shade_ir(hit: Option<RayHit>, scene: &SceneState) -> u8 {
 fn ir_pixel(rig: &CameraRig, origin: Vec3, x: u32, y: u32, cx_offset: f32, scene: &SceneState, hit: Option<RayHit>) -> u8 {
     let near = |list: &[[f32; 2]], p: Vec3| list.iter().any(|m| (p.x - m[0]).powi(2) + (p.y - m[1]).powi(2) < (MARKER_RING_MM + 2.0).powi(2));
     let near_marker = hit.is_some_and(|h| match h.material {
-        SceneMaterial::Turntable => h.pos.z > -0.5 && near(&MOCK_MARKERS, h.pos),
+        SceneMaterial::Turntable => !scene.bare_platter && h.pos.z > -0.5 && near(&MOCK_MARKERS, h.pos),
+        SceneMaterial::Part => scene.part == MockPart::TopStickers && h.pos.z > 59.5 && near(&PART_MARKERS, h.pos),
         SceneMaterial::MarkedTable => near(&MOCK_TABLE_MARKERS[..scene.table_markers.min(MOCK_TABLE_MARKERS.len())], h.pos),
         _ => false,
     });
@@ -776,6 +916,8 @@ pub enum MockObject {
     Block = 4,
     /// The static table and wall of the turntable scene.
     Table = 5,
+    /// A test part ([`MockPart`]).
+    Part = 6,
 }
 
 impl MockObject {
@@ -785,12 +927,13 @@ impl MockObject {
             SceneMaterial::Vase => Self::Vase,
             SceneMaterial::Canister => Self::Canister,
             SceneMaterial::Block => Self::Block,
-            SceneMaterial::Table | SceneMaterial::MarkedTable => Self::Table,
+            SceneMaterial::Table | SceneMaterial::MarkedTable | SceneMaterial::Scenery => Self::Table,
+            SceneMaterial::Part => Self::Part,
         }
     }
 
     fn from_id(id: u8) -> Option<Self> {
-        [Self::Turntable, Self::Vase, Self::Canister, Self::Block, Self::Table].into_iter().find(|o| *o as u8 == id)
+        [Self::Turntable, Self::Vase, Self::Canister, Self::Block, Self::Table, Self::Part].into_iter().find(|o| *o as u8 == id)
     }
 }
 
@@ -876,6 +1019,13 @@ pub struct MockMotion {
     /// Turntable passes: the scanner is held instead of standing on a tripod and sways while the
     /// turntable turns ([`MockSway`]). `None`: the scanner stands still (default).
     pub sway: Option<MockSway>,
+    /// Turntable passes: the part on the platter ([`MockPart`]).
+    pub part: MockPart,
+    /// Turntable passes: a static box beside the platter (120-150 mm from the axis, 70 mm above the
+    /// table): scenery inside the volume a crop around the part would take.
+    pub scenery_box: bool,
+    /// Turntable passes: stickers on the platter top (default); `false` leaves the platter bare.
+    pub platter_markers: bool,
 }
 
 /// A held scanner's motion in a turntable pass: smooth swings of the view direction about the
@@ -915,7 +1065,7 @@ impl MockSway {
 impl Default for MockMotion {
     fn default() -> Self {
         // A manual turntable turned by hand: ~18 degrees a second (a turn in 20 s) at 15 fps.
-        Self { orbit_step_rad: ORBIT_STEP_RAD, turntable_step_rad: 1.2f32.to_radians(), period_ms: 66, disturb_frames: None, late_color_every: None, hand_turn: None, table_markers: 0, platter_height_mm: 8., turn_every: 0, sway: None }
+        Self { orbit_step_rad: ORBIT_STEP_RAD, turntable_step_rad: 1.2f32.to_radians(), period_ms: 66, disturb_frames: None, late_color_every: None, hand_turn: None, table_markers: 0, platter_height_mm: 8., turn_every: 0, sway: None, part: MockPart::Standard, scenery_box: false, platter_markers: true }
     }
 }
 
@@ -1172,7 +1322,7 @@ impl MockDevice {
                 Some((from, to)) => {
                     // Every frame after the first is a step of the scanner or, in the window, of the hand.
                     let turned = (2..=frame_index).filter(|f| (from..=to).contains(f)).count() as f32;
-                    let scene = SceneState { angle: turned * motion.turntable_step_rad, static_table: true, table_markers: motion.table_markers, platter_height_mm: motion.platter_height_mm };
+                    let scene = SceneState { angle: turned * motion.turntable_step_rad, static_table: true, table_markers: motion.table_markers, platter_height_mm: motion.platter_height_mm, part: motion.part, scenery_box: motion.scenery_box, bare_platter: !motion.platter_markers };
                     (CameraRig::new(640, 512, (step - turned) * motion.orbit_step_rad), scene, false)
                 }
                 None => (CameraRig::new(640, 512, step * motion.orbit_step_rad), SceneState::default(), false),
@@ -1180,7 +1330,7 @@ impl MockDevice {
         } else {
             let every = motion.turn_every.max(1) as f32;
             let turned = (step / every).floor() * every;
-            let scene = SceneState { angle: turned * motion.turntable_step_rad, static_table: true, table_markers: motion.table_markers, platter_height_mm: motion.platter_height_mm };
+            let scene = SceneState { angle: turned * motion.turntable_step_rad, static_table: true, table_markers: motion.table_markers, platter_height_mm: motion.platter_height_mm, part: motion.part, scenery_box: motion.scenery_box, bare_platter: !motion.platter_markers };
             let (yaw, elevation, distance) = motion.sway.map_or((0.0, TURNTABLE_ELEVATION_DEG, TURNTABLE_DISTANCE_MM), |s| s.view(step));
             (CameraRig::looking(640, 512, yaw, elevation, distance), scene, true)
         };
@@ -1243,6 +1393,50 @@ impl MockDevice {
             }
         }
         ObjectImage { width: w, height: h, ids }
+    }
+
+    /// Distance of `p` (turntable frame) to the nearest turning surface of a test part's scene: the
+    /// platter (a cylinder of radius 105 mm, z -8..0) and the part's boxes. `None` for
+    /// [`MockPart::Standard`], which has no such truth.
+    pub fn part_distance(part: MockPart, p: Vec3) -> Option<f32> {
+        if part == MockPart::Standard {
+            return None;
+        }
+        let radial = p.truncate().length() - 105.0;
+        let dz = (p.z + 4.0).abs() - 4.0;
+        let platter = Vec2::new(radial.max(0.0), dz.max(0.0)).length() + radial.max(dz).min(0.0);
+        Some(part_boxes(part).iter().map(|&(c, h, yaw)| box_sdf(p, c, h, yaw)).fold(platter, f32::min))
+    }
+
+    /// Points on the faces of a test part's boxes (turntable frame), `spacing` mm apart: what a
+    /// scan could cover.
+    pub fn part_surface(part: MockPart, spacing: f32) -> Vec<Vec3> {
+        let mut out = Vec::new();
+        let boxes = part_boxes(part);
+        for (k, &(c, h, yaw)) in boxes.iter().enumerate() {
+            let (s, co) = yaw.to_radians().sin_cos();
+            let n = |half: f32| ((2.0 * half / spacing).round() as i32).max(1);
+            for axis in 0..3 {
+                let (a, b) = ((axis + 1) % 3, (axis + 2) % 3);
+                for side in [-1.0f32, 1.0] {
+                    for i in 0..=n(h[a]) {
+                        for j in 0..=n(h[b]) {
+                            let mut l = Vec3::ZERO;
+                            l[axis] = side * h[axis];
+                            l[a] = -h[a] + 2.0 * h[a] * i as f32 / n(h[a]) as f32;
+                            l[b] = -h[b] + 2.0 * h[b] * j as f32 / n(h[b]) as f32;
+                            let q = c + Vec3::new(co * l.x - s * l.y, s * l.x + co * l.y, l.z);
+                            // Faces on the platter or inside another box are no surface.
+                            let buried = boxes.iter().enumerate().any(|(m, &(c2, h2, y2))| m != k && box_sdf(q, c2, h2, y2) < -0.5);
+                            if q.z > 0.5 && !buried {
+                                out.push(q);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// The calibration a recording of this simulator needs ([`decode_recording`]).

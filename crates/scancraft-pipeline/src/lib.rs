@@ -13,6 +13,7 @@ pub mod dots;
 pub mod hybrid;
 pub mod parallel;
 pub mod room_light;
+pub(crate) mod scenery;
 pub mod turntable;
 
 pub use depth_timing::{marker_depth_defaults, DepthTiming, MarkerDepthChoice};
@@ -122,8 +123,17 @@ pub trait DepthSource: Send {
     fn needs_line_crop(&self) -> bool { false }
     fn observe_line_support(&mut self, _markers: &scancraft_markers::MarkerTracker) {}
     fn crop_unplaced_lines(&self, _cloud: &PointCloud) -> PointCloud { PointCloud::new() }
-    /// Marker-led laser passes wait for this frame's marker fit before cutting the lines.
-    fn crop_lines(&mut self, _cloud: &mut PointCloud, _markers: &scancraft_markers::MarkerTracker, _pose: Transform) {}
+    /// Marker-led laser passes wait for this frame's marker fit before cutting the lines. A
+    /// source that holds frames back (a turntable pass judging static scenery by motion) takes
+    /// this frame's points out of `cloud` (sensor frame of the frame `frame`, marker pose `pose`)
+    /// and hands frames over later ([`take_ready_lines`](Self::take_ready_lines)); `fuse`:
+    /// the points will be fused (else they are judged at once and stay in `cloud`).
+    fn crop_lines(&mut self, _cloud: &mut PointCloud, _markers: &scancraft_markers::MarkerTracker, _pose: Transform, _fuse: bool, _frame: u64) {}
+    /// Frames held back by [`crop_lines`](Self::crop_lines) that are judged now: fused at their own
+    /// poses before the current frame.
+    fn take_ready_lines(&mut self) -> Vec<turntable::HeldLines> { Vec::new() }
+    /// Every frame still held back, judged by the evidence so far (the pass ends or pauses).
+    fn drain_lines(&mut self) -> Vec<turntable::HeldLines> { Vec::new() }
     /// Laser lines: where the planes came from and the planes the session started with (for
     /// the capture record; a replay needs them, see [`LaserPlanesChoice`]).
     fn laser_planes(&self) -> Option<(&scancraft_laser::PlanesOrigin, Option<&scancraft_laser::planes::LaserPlaneSet>)> {
@@ -938,7 +948,9 @@ impl PassPipeline {
                 self.depth.observe_line_support(markers);
             }
             if let (Some(_), Some(markers), Some(h)) = (region, markers, hint.filter(|h| h.kind == HintKind::Fixed)) {
-                self.depth.crop_lines(&mut geometry.cloud, markers, h.pose);
+                self.depth.crop_lines(&mut geometry.cloud, markers, h.pose, fuse, frame.frame_index);
+                let ready = self.depth.take_ready_lines();
+                self.fuse_held_lines(ready, tracker);
             } else {
                 // ICP may recover a weak pose from the part, never from the
                 // uncropped scene. No region means no geometry at all.
@@ -1083,16 +1095,31 @@ impl PassPipeline {
     /// a frame without a marker pose does it by itself. Afterwards the tracker's pose is put back
     /// to the last frame's. Returns whether anything waited.
     pub fn flush_deferred(&mut self, tracker: &mut Tracker) -> bool {
-        if self.pending.is_empty() {
-            return false;
-        }
         let back_to = tracker.current_pose;
         let had_model = tracker.has_model();
-        self.place_pending(None, tracker);
-        if had_model {
+        let mut waited = false;
+        if !self.pending.is_empty() {
+            self.place_pending(None, tracker);
+            waited = true;
+        }
+        // Stripe points of a turntable pass held back to see whether they are static scenery.
+        let held = self.depth.drain_lines();
+        waited |= !held.is_empty();
+        self.fuse_held_lines(held, tracker);
+        if waited && had_model {
             tracker.current_pose = back_to;
         }
-        true
+        waited
+    }
+
+    /// Fuses frames of stripes a turntable pass held back, each at the pose of its own frame.
+    fn fuse_held_lines(&mut self, lines: Vec<turntable::HeldLines>, tracker: &mut Tracker) {
+        for held in lines {
+            let status = tracker.register_pose_led(&held.cloud, None, Some(PoseHint { pose: held.pose, kind: HintKind::Fixed }), true);
+            if let Some(id) = status.keyframe {
+                self.deferred_keyframes.push((held.frame, id));
+            }
+        }
     }
 
     /// The keyframes that frames waiting for a marker pose ([`DepthTiming`]) became when they
