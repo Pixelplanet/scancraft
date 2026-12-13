@@ -773,7 +773,7 @@ mod tests {
     fn a_wall_that_stays_in_the_table_frame_is_dropped_and_the_turning_part_is_kept() {
         let tracker = tracker_with_ring(60.);
         let mut filter = laser_filter(TurntableConfig::default());
-        let (part, wall, sent) = run_scene(&mut filter, &tracker, 80, true);
+        let (part, wall, sent) = run_scene(&mut filter, &tracker, 200, true);
         assert_eq!(wall, 0, "static wall points were passed on");
         assert_eq!(part, sent, "part points lost");
         // The control: nothing cropped lets the wall through.
@@ -791,7 +791,7 @@ mod tests {
         let tracker = tracker_with_ring(60.);
         let mut filter = laser_filter(TurntableConfig::default());
         filter.line_region = Some(TurntableRegion { offset: 40., ..line_region() });
-        let (part, wall, sent) = run_scene(&mut filter, &tracker, 80, true);
+        let (part, wall, sent) = run_scene(&mut filter, &tracker, 200, true);
         assert_eq!(part, sent, "part points lost to a plane above the markers");
         assert_eq!(wall, 0);
         assert!(filter.line_region.is_none(), "the shelf plane stayed");
@@ -822,7 +822,8 @@ mod tests {
         // turn; a flat plate 100-180 mm out and 80 mm wide passes through voxels twice. Neither is
         // static: scenery is there at every angle, a part at a few (review of round 4, finding 1).
         let bar: Vec<Vec3> = (0..60).map(|i| AXIS + Vec3::new(-140. + 280. * i as f32 / 59., (i % 3) as f32 * 3., 8.)).collect();
-        assert!(fused_share(&bar, 180) > 0.999, "bar");
+        let bar_share = fused_share(&bar, 180);
+        assert!(bar_share > 0.999, "bar {bar_share}");
         let plate: Vec<Vec3> = (0..400).map(|i| AXIS + Vec3::new(100. + 4.5 * (i % 20) as f32, -40. + 4.2 * (i / 20) as f32, 8.)).collect();
         let share = fused_share(&plate, 180);
         assert!(share > 0.999, "plate {share}");
@@ -894,7 +895,7 @@ mod tests {
         let tracker = scancraft_markers::MarkerTracker::with_fixed_map(Default::default(), scancraft_markers::MarkerMap::new());
         let mut filter = laser_filter(TurntableConfig::default());
         let (mut near, mut far) = (0, 0);
-        for k in 0..80 {
+        for k in 0..200 {
             let mut cloud = PointCloud::new();
             cloud.push(Point3D::new((AXIS + Vec3::new(2., 1., 20.)).to_array()));
             cloud.push(Point3D::new((AXIS + Vec3::new(100., 0., 20.)).to_array()));
@@ -908,7 +909,7 @@ mod tests {
             near += h.cloud.points.iter().filter(|p| p.position[0] < 50.).count();
             far += h.cloud.points.iter().filter(|p| p.position[0] > 50.).count();
         }
-        assert_eq!(near, 80);
+        assert_eq!(near, 200);
         assert_eq!(far, 0);
     }
 
@@ -939,16 +940,29 @@ mod tests {
     fn a_frame_without_a_marker_pose_passes_nothing_until_the_model_started() {
         let tracker = tracker_with_ring(60.);
         let mut filter = laser_filter(TurntableConfig::default());
+        // A point of the part, 100 mm out, in the stripe for 4 frames of every 12.
+        let part = AXIS + Vec3::new(100., 0., 20.);
         let mut cloud = PointCloud::new();
-        cloud.push(Point3D::new([0., 300., 20.]));
+        cloud.push(Point3D::new(part.to_array()));
         assert!(filter.crop_unplaced_lines(&cloud).is_empty());
-        for k in 0..80 {
-            let mut c = cloud.clone();
-            filter.crop_lines(&mut c, &tracker, pose_at(k as f32 * 0.035), true, k);
+        for k in 0..200 {
+            let phi = k as f32 * 0.035;
+            let mut c = PointCloud::new();
+            if k % 12 < 4 {
+                c.push(Point3D::new(turned(part, phi).to_array()));
+            }
+            filter.crop_lines(&mut c, &tracker, pose_at(phi), true, k);
             filter.take_ready_lines();
         }
-        // Started now: a weak frame keeps what is not static.
-        assert_eq!(filter.crop_unplaced_lines(&cloud).len(), 1);
+        // Started now: a weak frame (no pose of its own, so no object-frame evidence) keeps only
+        // what was seen empty at other angles, a part that comes and goes; a point that was only
+        // judged by the safety circle, at the axis, or never seen is left out (a disc cannot fix a
+        // turn, and scenery least of all must not find it).
+        let phi = 199. * 0.035;
+        let mut seen = PointCloud::new();
+        seen.push(Point3D::new(turned(part, phi).to_array()));
+        assert!(filter.crop_unplaced_lines(&seen).is_empty(), "no free-space evidence: not proved");
+        assert!(filter.crop_unplaced_lines(&cloud).is_empty(), "nothing was ever seen there");
         let mut outside = PointCloud::new();
         outside.push(Point3D::new([0., 300., 1.]));
         assert!(filter.crop_unplaced_lines(&outside).is_empty(), "below the plane");

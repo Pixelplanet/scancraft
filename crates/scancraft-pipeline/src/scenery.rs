@@ -66,6 +66,9 @@ const MIN_SWEEP_MM: f32 = 8.0;
 /// angles (a wall's mirror image in the object frame is one more, never two), 40 degrees apart.
 const OBJECT_FAR_BINS: u32 = 4;
 const OBJECT_MIN_RUNS: u32 = 3;
+/// ... or a point that stays in one object-frame voxel over this many consecutive angles (a plane
+/// wall crosses a voxel of the object frame in a few degrees, never in 90).
+const OBJECT_LONG_RUN: u32 = 9;
 /// A voxel is persistent if it was seen empty at no more than 1 / `FREE_RATIO` as many angles as it
 /// was hit.
 const FREE_RATIO: u32 = 4;
@@ -178,6 +181,22 @@ fn runs(mask: u64, n: u32) -> u32 {
     // A run starts at every set bit whose predecessor (round the circle) is clear.
     let prev = (mask << 1 | mask >> (n - 1)) & full;
     (mask & !prev).count_ones()
+}
+
+/// Length of the longest run of consecutive set bits in the `n` low bits of `mask`, round the circle.
+fn longest_run(mask: u64, n: u32) -> u32 {
+    let full = if n >= 64 { u64::MAX } else { (1u64 << n) - 1 };
+    let mut m = mask & full;
+    if m == full {
+        return n;
+    }
+    let mut best = 0;
+    while m != 0 {
+        // Erode until nothing is left: the number of rounds is the longest run.
+        m &= (m << 1 | m >> (n - 1)) & full;
+        best += 1;
+    }
+    best
 }
 
 fn cell_of(t: Vec3) -> [i32; 3] {
@@ -534,7 +553,7 @@ impl Watch {
         }
         if let Some(o) = o {
             let mo = self.obj_mask_near(o);
-            if runs(mo, BINS) >= OBJECT_MIN_RUNS && far_of(mo, bin) >= OBJECT_FAR_BINS {
+            if (runs(mo, BINS) >= OBJECT_MIN_RUNS || longest_run(mo, BINS) >= OBJECT_LONG_RUN) && far_of(mo, bin) >= OBJECT_FAR_BINS {
                 return Verdict::Keep(KeepWhy::ObjectFrame);
             }
         }
