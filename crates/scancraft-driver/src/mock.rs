@@ -271,6 +271,16 @@ pub enum MockPart {
     /// An arm 150 mm long ending in a flat plate 80 mm wide (110-190 mm from the axis): a wide
     /// flat face beyond the stickers' ring that returns to its own place only after a full turn.
     Plate,
+    /// A disc 125 mm in radius and 12 mm thick, centred on the axis (a flange: a surface of
+    /// revolution wider than the platter), a small block on it; the stickers are on the disc's
+    /// top (use with `platter_markers: false`).
+    Flange,
+    /// A centred board 300 x 120 mm and 12 mm thick, wider than the stickers' ring, stickers on top
+    /// (use with `platter_markers: false`).
+    Board,
+    /// A tall, wide slab (30 x 100 x 220 mm) at 60 mm from the axis: it hides the static wall
+    /// behind it for a large part of a turn. The stickers are on the platter.
+    Wall,
 }
 
 /// Oriented boxes of a part (turntable frame): centre, half extents, yaw in degrees.
@@ -284,6 +294,9 @@ fn part_boxes(part: MockPart) -> &'static [(Vec3, Vec3, f32)] {
         (Vec3::new(20.0, 0.0, 45.0), Vec3::new(12.0, 12.0, 15.0), 0.0),
     ];
     const TOP: [(Vec3, Vec3, f32); 1] = [(Vec3::new(0.0, 0.0, 30.0), Vec3::new(45.0, 35.0, 30.0), 0.0)];
+    const FLANGE: [(Vec3, Vec3, f32); 1] = [(Vec3::new(75.0, 0.0, 26.0), Vec3::new(10.0, 10.0, 14.0), 0.0)];
+    const BOARD: [(Vec3, Vec3, f32); 1] = [(Vec3::new(0.0, 0.0, 6.0), Vec3::new(150.0, 60.0, 6.0), 0.0)];
+    const WALL: [(Vec3, Vec3, f32); 1] = [(Vec3::new(60.0, 0.0, 110.0), Vec3::new(15.0, 50.0, 110.0), 0.0)];
     const PLATE: [(Vec3, Vec3, f32); 2] = [
         (Vec3::new(75.0, 0.0, 15.0), Vec3::new(75.0, 10.0, 15.0), 0.0),
         (Vec3::new(150.0, 0.0, 15.0), Vec3::new(40.0, 40.0, 15.0), 0.0),
@@ -294,6 +307,27 @@ fn part_boxes(part: MockPart) -> &'static [(Vec3, Vec3, f32)] {
         MockPart::Overhang => &OVERHANG,
         MockPart::Long => &LONG,
         MockPart::TopStickers => &TOP,
+        MockPart::Flange => &FLANGE,
+        MockPart::Board => &BOARD,
+        MockPart::Wall => &WALL,
+    }
+}
+
+/// Cylinders of a part (turntable frame): centre x, y, radius, z range.
+fn part_cylinders(part: MockPart) -> &'static [(f32, f32, f32, f32, f32)] {
+    const FLANGE: [(f32, f32, f32, f32, f32); 1] = [(0.0, 0.0, 125.0, 0.0, 12.0)];
+    match part {
+        MockPart::Flange => &FLANGE,
+        _ => &[],
+    }
+}
+
+/// Height of the top face that carries the stickers of a part (turntable frame), if it has them.
+fn part_marker_top(part: MockPart) -> Option<f32> {
+    match part {
+        MockPart::TopStickers => Some(60.0),
+        MockPart::Flange | MockPart::Board => Some(12.0),
+        _ => None,
     }
 }
 
@@ -312,7 +346,8 @@ const PART_MARKERS: [[f32; 2]; 10] = [
 ];
 
 fn part_marker_at(part: MockPart, p: Vec3) -> i8 {
-    if part != MockPart::TopStickers || p.z < 59.5 {
+    let Some(top) = part_marker_top(part) else { return 0 };
+    if p.z < top - 0.5 {
         return 0;
     }
     for m in PART_MARKERS {
@@ -761,6 +796,9 @@ fn trace_scene_at(orig: Vec3, dir: Vec3, scene: &SceneState) -> Option<RayHit> {
     for &(c, h, yaw) in part_boxes(scene.part) {
         candidates.push(intersect_box(o, d, c, h, yaw, SceneMaterial::Part));
     }
+    for &(cx, cy, r, z0, z1) in part_cylinders(scene.part) {
+        candidates.push(intersect_cylinder_finite(o, d, cx, cy, r, z0, z1, SceneMaterial::Part));
+    }
     for hit in candidates.into_iter().flatten() {
         if best.is_none_or(|b| hit.t < b.t) {
             best = Some(hit);
@@ -896,7 +934,7 @@ fn ir_pixel(rig: &CameraRig, origin: Vec3, x: u32, y: u32, cx_offset: f32, scene
     let near = |list: &[[f32; 2]], p: Vec3| list.iter().any(|m| (p.x - m[0]).powi(2) + (p.y - m[1]).powi(2) < (MARKER_RING_MM + 2.0).powi(2));
     let near_marker = hit.is_some_and(|h| match h.material {
         SceneMaterial::Turntable => !scene.bare_platter && h.pos.z > -0.5 && near(&MOCK_MARKERS, h.pos),
-        SceneMaterial::Part => scene.part == MockPart::TopStickers && h.pos.z > 59.5 && near(&PART_MARKERS, h.pos),
+        SceneMaterial::Part => part_marker_top(scene.part).is_some_and(|top| h.pos.z > top - 0.5) && near(&PART_MARKERS, h.pos),
         SceneMaterial::MarkedTable => near(&MOCK_TABLE_MARKERS[..scene.table_markers.min(MOCK_TABLE_MARKERS.len())], h.pos),
         _ => false,
     });
@@ -1413,7 +1451,12 @@ impl MockDevice {
         let radial = p.truncate().length() - 105.0;
         let dz = (p.z + 4.0).abs() - 4.0;
         let platter = Vec2::new(radial.max(0.0), dz.max(0.0)).length() + radial.max(dz).min(0.0);
-        Some(part_boxes(part).iter().map(|&(c, h, yaw)| box_sdf(p, c, h, yaw)).fold(platter, f32::min))
+        let cylinders = part_cylinders(part).iter().map(|&(cx, cy, r, z0, z1)| {
+            let radial = (p.truncate() - Vec2::new(cx, cy)).length() - r;
+            let dz = (p.z - 0.5 * (z0 + z1)).abs() - 0.5 * (z1 - z0);
+            Vec2::new(radial.max(0.0), dz.max(0.0)).length() + radial.max(dz).min(0.0)
+        });
+        Some(part_boxes(part).iter().map(|&(c, h, yaw)| box_sdf(p, c, h, yaw)).chain(cylinders).fold(platter, f32::min))
     }
 
     /// Points on the faces of a test part's boxes (turntable frame), `spacing` mm apart: what a
@@ -1440,6 +1483,32 @@ impl MockDevice {
                                 out.push(q);
                             }
                         }
+                    }
+                }
+            }
+        }
+        for &(cx, cy, r, z0, z1) in part_cylinders(part) {
+            let rings = (r / spacing).round() as i32;
+            for i in 0..=rings {
+                let rr = r * i as f32 / rings as f32;
+                let n = ((std::f32::consts::TAU * rr / spacing).round() as i32).max(1);
+                for k in 0..n {
+                    let a = std::f32::consts::TAU * k as f32 / n as f32;
+                    let q = Vec3::new(cx + rr * a.cos(), cy + rr * a.sin(), z1);
+                    // Under a block standing on the disc is no surface.
+                    if !boxes.iter().any(|&(c2, h2, y2)| box_sdf(q, c2, h2, y2) < 0.5) {
+                        out.push(q);
+                    }
+                }
+            }
+            let n = ((std::f32::consts::TAU * r / spacing).round() as i32).max(1);
+            let rows = (((z1 - z0) / spacing).round() as i32).max(1);
+            for k in 0..n {
+                let a = std::f32::consts::TAU * k as f32 / n as f32;
+                for j in 0..=rows {
+                    let z = z0 + (z1 - z0) * j as f32 / rows as f32;
+                    if z > 0.5 {
+                        out.push(Vec3::new(cx + r * a.cos(), cy + r * a.sin(), z));
                     }
                 }
             }

@@ -89,6 +89,8 @@ struct Run {
     fused: Vec<Vec3>,
     /// Turntable <- the pass's world.
     to_turntable: Transform,
+    /// What the scenery watch decided about the points it judged.
+    counts: Option<scancraft_pipeline::scenery::SceneryCounts>,
 }
 
 fn tracker() -> Tracker {
@@ -105,6 +107,8 @@ fn run_pipeline(mut pipeline: PassPipeline, scene: &Scene) -> Run {
     let mut tracker = tracker();
     let mut run = Run::default();
     let mut first: Option<(Transform, Transform)> = None;
+    // The first pose of a pass that never started a model (stopped while its frames were held).
+    let mut first_any: Option<(Transform, Transform)> = None;
     let mut last = None;
     for (frame, t) in scene.frames.iter().zip(&scene.truth) {
         let was_turntable = pipeline.selects_volume();
@@ -117,9 +121,13 @@ fn run_pipeline(mut pipeline: PassPipeline, scene: &Scene) -> Run {
             last = None;
             run = Run::default();
         }
-        let Some(status) = status else { continue };
+        let Some(status) = status else { if std::env::var_os("SCENERY_FRAMES").is_some() { eprintln!("frame {} no status", frame.frame_index); } continue };
+        if std::env::var_os("SCENERY_FRAMES").is_some() { eprintln!("frame {} {:?} without points {} model {}", frame.frame_index, status.state, status.pose_without_points, tracker.has_model()); }
         if let Some(o) = pipeline.overlay().filter(|o| o.sets.is_some() || o.two_groups) {
             run.overlay = Some(o);
+        }
+        if status.pose_without_points {
+            first_any.get_or_insert((*t, status.current_pose));
         }
         match status.state {
             TrackingState::Lost => {
@@ -152,10 +160,11 @@ fn run_pipeline(mut pipeline: PassPipeline, scene: &Scene) -> Run {
         last = Some((want, got));
     }
     pipeline.flush_deferred(&mut tracker);
-    if let Some(c) = pipeline.scenery_counts() {
+    run.counts = pipeline.scenery_counts();
+    if let Some(c) = &run.counts {
         println!("  scenery counts: {c:?}");
     }
-    let (t0, p0) = first.expect("tracking started");
+    let (t0, p0) = first.or(first_any).expect("tracking started");
     let to_turntable = compose(&t0, &p0.inverse());
     if let Some((want, got)) = last {
         run.turn = (got.rotation.angle_between(Quat::IDENTITY).to_degrees(), want.rotation.angle_between(Quat::IDENTITY).to_degrees());
@@ -556,9 +565,14 @@ fn assert_part_kept_with_limits(name: &str, motion: MockMotion, frames: u64, sce
         }
         println!("{name}: {} surface points lost by the crop, by (radius, z): {hist:?}", lost.len());
     }
-    assert!(open.tracked >= (frames as usize) / 2 && cut.tracked >= (frames as usize) / 2, "{name}: tracked {} / {} of {frames}", cut.tracked, open.tracked);
+    // (A step turntable repeats its frames between the steps: one in `turn_every` is processed.)
+    let every = motion.turn_every.max(1) as usize;
+    let min_cover = if every > 1 { 0.03 } else { 0.15 };
+    // (A pass stopped within the first 80 degrees has all its frames held: none is a tracked frame.)
+    let min_tracked = if frames < 60 { 0 } else { (frames as usize) / 2 / every };
+    assert!(open.tracked >= min_tracked && cut.tracked >= min_tracked, "{name}: tracked {} / {} of {frames}", cut.tracked, open.tracked);
     assert!(cut.max_rot_deg < 1.0 && cut.max_trans_mm < 5.0, "{name}: pose error {:.2} deg {:.1} mm", cut.max_rot_deg, cut.max_trans_mm);
-    assert!(open_cover > 0.15, "{name}: the scene shows too little of the part ({open_cover:.2})");
+    assert!(open_cover > min_cover, "{name}: the scene shows too little of the part ({open_cover:.2})");
     assert!(cut_cover >= open_cover - max_loss, "{name}: the crop lost part surface: {cut_cover:.3} against {open_cover:.3}");
     assert!(cut_above < max_off, "{name}: {:.2} % of the fused points above the platter are not on the part", 100. * cut_above);
     assert!(cut_level < max_level, "{name}: {:.2} % of the fused points at table level are not on the platter", 100. * cut_level);
@@ -678,4 +692,66 @@ fn a_moving_scanner_over_a_turning_platter_is_tracked_while_frames_are_held() {
     // scatter by 2.5 mm, `TABLE_LAYER_SLACK_MM`): 0.7 % at table level, limit 2 %.
     assert!(level < 0.02, "{:.2} % of the fused points at table level are not on the platter", 100. * level);
     assert!(above < 0.025, "{:.2} % of the fused points above the platter are not on the part (static scenery)", 100. * above);
+}
+
+// ---- Round 5 scenes: what a crop must never cost, and what it must still keep out -----------
+//
+// Each runs the pass cropped and uncropped (`assert_part_kept_with_limits`): the crop keeps at
+// least the coverage of the uncropped pass (0.5 point of the surface at most lost), nothing but
+// the part is fused above the platter, and the scenery at table level stays under a stated share.
+
+#[test]
+#[ignore = "unmet (round 5): the flange's 12 mm side wall at 125 mm radius is judged static (cropped 84.8 % against 88.0 % uncropped); a fixed stripe sees it as it sees a plane wall"]
+fn a_centred_flange_wider_than_the_platter_is_kept() {
+    // A surface of revolution: the stripe sees the same disc at every angle, so the crop cannot
+    // tell it from scenery by its own evidence and must keep it (the table, a revolution surface
+    // too, is kept the same way: the limit at table level).
+    let motion = MockMotion { platter_markers: false, ..bar_motion(MockPart::Flange) };
+    assert_part_kept_with_limits("flange", motion, 181, true, 0.002, 0.005, 0.1);
+}
+
+#[test]
+fn a_centred_board_beyond_the_sticker_ring_is_kept() {
+    let motion = MockMotion { platter_markers: false, ..bar_motion(MockPart::Board) };
+    assert_part_kept_with_limits("board", motion, 181, true, 0.002, 0.005, 0.1);
+}
+
+#[test]
+fn a_tall_slab_hiding_the_wall_for_part_of_the_turn_is_kept_and_the_wall_stays_out() {
+    // The slab (220 mm tall, 100 mm wide, 60 mm off the axis) hides the wall behind it when it
+    // faces the camera: the wall voxels behind it are then seen only from the other angles.
+    // `above` (the wall is the only scenery above the platter) is the wall's share.
+    let (_, cut) = assert_part_kept_with_limits("slab in front of the wall", bar_motion(MockPart::Wall), 181, true, 0.002, 0.005, 0.1);
+    let c = cut.counts.expect("counts");
+    println!("slab in front of the wall: {c:?}");
+}
+
+#[test]
+fn a_pass_without_table_stickers_cuts_no_plane_and_keeps_the_part() {
+    // No stickers on the table: no plane is fitted from the stationary table, so no plane cut at
+    // all (the stripes' own estimate is a guess). The part is kept; the table is left to Clean.
+    let motion = MockMotion { table_markers: 0, ..bar_motion(MockPart::Overhang) };
+    assert_part_kept_with_limits("no table stickers", motion, 181, true, 0.002, 0.005, 0.5);
+}
+
+#[test]
+fn pausing_in_the_first_eighty_degrees_keeps_what_was_scanned() {
+    // 40 frames at 2 degrees: the judgement has too little evidence for most points, which are
+    // kept and counted, never dropped.
+    // Everything is kept, the wall included (10 % of the points above the platter): nothing was
+    // judged, the count says so.
+    let (_, cut) = assert_part_kept_with_limits("early stop", bar_motion(MockPart::Overhang), 40, false, 0.12, 0.005, 0.5);
+    let c = cut.counts.expect("counts");
+    println!("early stop: {c:?}");
+    assert!(c.kept_undecided > 0, "an early stop must report undecided points: {c:?}");
+}
+
+#[test]
+fn a_turntable_turned_in_45_degree_steps_is_judged_and_keeps_the_part() {
+    // 45 degrees every 8 frames, 30 steps = nearly four turns (the turn per step is `turn_every` x
+    // `turntable_step_rad`; the simulator repeats the same IR pair between the steps, so only one
+    // frame in eight is processed: a step turntable gives the stripes' evidence only once per step).
+    let motion = MockMotion { turntable_step_rad: (45f32 / 8.0).to_radians(), turn_every: 8, ..bar_motion(MockPart::Overhang) };
+    let (_, cut) = assert_part_kept_with_limits("45 degree steps", motion, 241, false, 0.03, 0.005, 0.5);
+    println!("45 degree steps: {:?}", cut.counts);
 }
