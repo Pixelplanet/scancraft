@@ -7,7 +7,7 @@
 //! <project>/pass-<id>/surface.ply    an imported pass's surface (app)
 //! <project>/pass-<id>/cleaned.ply    a cleaned pass's surface (+ cleaned_observations.bin) (app)
 //! <project>/pass-<id>/object.bin     the pass's object labels (app)
-//! <project>/pass-<id>/rgb/           colour keyframes: kf-<id>.jpg + keyframes.json (app)
+//! <project>/pass-<id>/rgb/           colour keyframes: view-<index>.jpg + keyframes.json (app)
 //! <project>/pass-<id>/raw.bin        optional raw recording (referenced, not written here)
 //! <project>/pass-<id>/markers.json   optional marker map (pass frame, mm)
 //! <project>/outputs/*.ply            derived results (re-computable)
@@ -285,7 +285,7 @@ pub fn object_labels_path(id: u32) -> String {
     format!("{}/object.bin", pass_dir(id))
 }
 
-/// The folder of a pass's colour keyframes (`kf-<id>.jpg` and the manifest), relative to the
+/// The folder of a pass's colour keyframes (`view-<index>.jpg` and the manifest), relative to the
 /// project folder.
 pub fn rgb_dir(id: u32) -> String {
     format!("{}/rgb", pass_dir(id))

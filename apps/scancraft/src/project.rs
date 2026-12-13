@@ -840,7 +840,19 @@ fn write_rgb_keyframes(dir: &Path, id: u32, kfs: &[scancraft_color::RgbKeyframe]
         });
     }
     let json = serde_json::to_string_pretty(&entries).map_err(|e| e.to_string())?;
-    std::fs::write(dir.join(rgb_manifest_rel(id)), json).map_err(|e| e.to_string())
+    std::fs::write(dir.join(rgb_manifest_rel(id)), json).map_err(|e| e.to_string())?;
+    // Only retire recorder-owned names after the replacement manifest exists.
+    let active: std::collections::HashSet<_> = entries.iter().map(|e| e.jpeg_file.as_str()).collect();
+    for file in std::fs::read_dir(&rgb_dir).map_err(|e| e.to_string())? {
+        let file = file.map_err(|e| e.to_string())?;
+        let name = file.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let number = name.strip_prefix("kf-").or_else(|| name.strip_prefix("view-")).and_then(|s| s.strip_suffix(".jpg"));
+        if number.is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())) && !active.contains(name) {
+            std::fs::remove_file(file.path()).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
 }
 
 fn read_rgb_keyframes(dir: &Path, manifest_rel: &str) -> Result<Vec<scancraft_color::RgbKeyframe>, String> {
@@ -2070,6 +2082,14 @@ mod tests {
         };
         save(&dir, &project).unwrap();
         assert!(dir.join(rgb_manifest_rel(1)).is_file());
+        let rgb = dir.join(rgb_dir_rel(1));
+        for file in ["kf-000003.jpg", "view-000002.jpg", "reference.jpg"] {
+            std::fs::write(rgb.join(file), b"unused").unwrap();
+        }
+        save(&dir, &project).unwrap();
+        assert!(!rgb.join("kf-000003.jpg").exists());
+        assert!(!rgb.join("view-000002.jpg").exists());
+        assert!(rgb.join("reference.jpg").exists());
         let loaded = load(&dir).unwrap();
         assert_eq!(loaded.passes[0].rgb_keyframes.len(), 1);
         let back = &loaded.passes[0].rgb_keyframes[0];
