@@ -682,6 +682,10 @@ pub fn replay_pass_tuned(dir: &std::path::Path, id: u32, which: ReplayFrames, tu
             }
             crate::capture::put_late_keyframes(&mut rows, seg as u32, &pipeline.take_deferred_keyframes());
         }
+        #[cfg(test)]
+        if std::env::var_os("SCANCRAFT_REPLAY_TABLE").is_some() {
+            print_scene_measurement(id, seg, &pipeline, &tracker, &rows);
+        }
         pipeline.finish();
         if let Some((map, _)) = pipeline.marker_handles() {
             previous_map = Some(map.lock().unwrap_or_else(|e| e.into_inner()).clone());
@@ -1170,6 +1174,87 @@ mod tests {
             assert!(c.max_translation_mm < 0.1 && c.max_rotation_deg < 0.05, "{name}: {c:?}");
         }
     }
+}
+
+/// Principal-axis spans (1st to 99th percentile, descending variance) of `points`, mm.
+#[cfg(test)]
+fn principal_spans(points: &[glam::Vec3]) -> [f32; 3] {
+    if points.len() < 10 {
+        return [0.0; 3];
+    }
+    let n = points.len() as f64;
+    let mean = points.iter().fold(glam::DVec3::ZERO, |a, p| a + p.as_dvec3()) / n;
+    let mut c = [[0.0f64; 3]; 3];
+    for p in points {
+        let d = (p.as_dvec3() - mean).to_array();
+        for i in 0..3 {
+            for j in 0..3 {
+                c[i][j] += d[i] * d[j] / n;
+            }
+        }
+    }
+    // Jacobi eigenvectors of the symmetric covariance.
+    let mut v = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    for _ in 0..40 {
+        let (mut p, mut q, mut big) = (0, 1, 0.0f64);
+        for (i, j) in [(0, 1), (0, 2), (1, 2)] {
+            if c[i][j].abs() > big {
+                (p, q, big) = (i, j, c[i][j].abs());
+            }
+        }
+        if big < 1e-12 {
+            break;
+        }
+        let theta = 0.5 * (2.0 * c[p][q]).atan2(c[q][q] - c[p][p]);
+        let (s, co) = theta.sin_cos();
+        for k in 0..3 {
+            let (a, b) = (c[k][p], c[k][q]);
+            c[k][p] = co * a - s * b;
+            c[k][q] = s * a + co * b;
+        }
+        for k in 0..3 {
+            let (a, b) = (c[p][k], c[q][k]);
+            c[p][k] = co * a - s * b;
+            c[q][k] = s * a + co * b;
+        }
+        for row in &mut v {
+            let (a, b) = (row[p], row[q]);
+            row[p] = co * a - s * b;
+            row[q] = s * a + co * b;
+        }
+    }
+    let mut axes: Vec<(f64, glam::DVec3)> = (0..3).map(|k| (c[k][k], glam::DVec3::new(v[0][k], v[1][k], v[2][k]))).collect();
+    axes.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut out = [0.0f32; 3];
+    for (k, (_, axis)) in axes.iter().enumerate() {
+        let mut t: Vec<f32> = points.iter().map(|p| p.as_dvec3().dot(*axis) as f32).collect();
+        t.sort_by(f32::total_cmp);
+        out[k] = t[(t.len() - 1) * 99 / 100] - t[(t.len() - 1) / 100];
+    }
+    out
+}
+
+/// `SCANCRAFT_REPLAY_TABLE=1` on `replay_local_recording`: what a replayed session of a pass holds,
+/// printed once per session (the last line of a pass is the pass's own): fused points, lost frames,
+/// the spans of the scan along its principal axes (1st to 99th percentile, mm), the points under the
+/// table plane and the points that lie where something static was seen at some turntable angle (a
+/// turntable laser pass; `-` when the pass has no such evidence).
+#[cfg(test)]
+fn print_scene_measurement(pass: u32, session: usize, pipeline: &scancraft_pipeline::PassPipeline, tracker: &scancraft_slam::Tracker, rows: &[TrackRow]) {
+    let points: Vec<glam::Vec3> = tracker.fused_points().iter().map(|p| glam::Vec3::from(p.position)).collect();
+    let lost = rows.iter().filter(|r| r.segment == session as u32 && r.state == "lost").count();
+    let spans = principal_spans(&points);
+    let scene = match pipeline.scenery_report(&points) {
+        Some(r) => format!("below table plane {} | static in table frame {} | turned {:.0} deg over {} angles{}", r.below_table, r.static_in_table_frame, r.turn_deg, r.angles_seen, if r.axis_known { "" } else { " (axis unknown)" }),
+        None => "below table plane - | static in table frame - (no turntable laser evidence)".into(),
+    };
+    eprintln!(
+        "scene pass {pass} session {session}: points {} | lost frames {lost} | spans {:.1} / {:.1} / {:.1} mm | {scene}",
+        points.len(),
+        spans[0],
+        spans[1],
+        spans[2]
+    );
 }
 
 #[test]

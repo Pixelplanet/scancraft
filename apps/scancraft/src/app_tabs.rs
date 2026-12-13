@@ -44,6 +44,8 @@ pub struct ProjectTab {
     camera: Camera,
     framed_radius: f32,
     project_path: String,
+    /// Stopped passes of this project still waiting for their scan worker (`ScanCraftApp::pending_final`).
+    pending_final: std::collections::HashMap<u32, super::HiddenForCapture>,
     /// Unsaved changes when it was parked (the active tab's are computed live).
     pub dirty: bool,
 }
@@ -81,6 +83,7 @@ impl ProjectTab {
             camera,
             framed_radius: 0.0,
             project_path: String::new(),
+            pending_final: Default::default(),
             dirty: false,
         }
     }
@@ -140,8 +143,10 @@ impl ScanCraftApp {
         // An eased reframe belongs to the view it started from.
         self.view_follow = super::ViewFollow::default();
         swap(&mut self.settings.project_path, &mut tab.project_path);
-        // A stopped pass waiting for its worker belongs to the project it was captured in.
-        self.pending_final.clear();
+        // A stopped pass waiting for its worker belongs to the project it was captured in: it goes
+        // with that tab and is refreshed when the tab is shown again (its colour would never be
+        // projected otherwise, and the pass would export grey).
+        swap(&mut self.pending_final, &mut tab.pending_final);
         // The pass strip shows the last capture of the project it was made in; pass ids repeat
         // between projects, so it must not follow a tab switch.
         self.last_capture = None;

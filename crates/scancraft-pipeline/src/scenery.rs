@@ -114,6 +114,9 @@ pub(crate) struct Watch {
     axis_weight: f32,
     /// Largest distance of a turning marker from the axis, plus a margin.
     exempt: f32,
+    /// Table <- object frame at the first frame seen at each turntable angle (a measurement).
+    bin_poses: [Option<Transform>; BINS as usize],
+    anchor: Transform,
     held: VecDeque<Held>,
 }
 
@@ -131,6 +134,8 @@ impl Watch {
             axis: None,
             axis_weight: 0.0,
             exempt: 0.0,
+            bin_poses: [None; BINS as usize],
+            anchor,
             held: VecDeque::new(),
         }
     }
@@ -152,6 +157,7 @@ impl Watch {
         let theta = wrap(2.0 * f32::atan2(vec.dot(self.normal), q.w));
         self.phi = theta;
         self.bin = ((theta.rem_euclid(std::f32::consts::TAU) / BIN_RAD) as u32).min(BINS - 1);
+        self.bin_poses[self.bin as usize].get_or_insert(*to_table);
         // A point of the axis: the fixed point of the turn, (I - R) x = t across the axis.
         let (s, c) = theta.sin_cos();
         let det = 2.0 - 2.0 * c;
@@ -263,4 +269,41 @@ impl Watch {
         out
     }
 
+    /// A measurement of fused object-frame points (see [`SceneryReport`]); `plane` is the table
+    /// plane (normal, offset) in the table frame.
+    pub(crate) fn report(&self, points: &[Vec3], plane: (Vec3, f32)) -> SceneryReport {
+        // Height above the table plane in the object frame: n . (A0 q) - offset.
+        let n = plane.0;
+        let n_o = self.anchor.rotation.inverse() * n;
+        let base = n.dot(self.anchor.translation) - plane.1;
+        let below = points.iter().filter(|q| n_o.dot(**q) + base < 0.0).count();
+        let poses: Vec<(u32, Transform)> = self.bin_poses.iter().enumerate().filter_map(|(b, p)| p.map(|p| (b as u32, p))).collect();
+        let is_static = |q: Vec3| poses.iter().any(|(bin, a)| self.is_static(a.transform_point3(q), *bin));
+        SceneryReport {
+            points: points.len(),
+            below_table: below,
+            static_in_table_frame: points.iter().filter(|q| is_static(**q)).count(),
+            turn_deg: self.phi.to_degrees(),
+            angles_seen: poses.len(),
+            axis_known: self.axis.is_some(),
+        }
+    }
+}
+
+/// What a finished (or replayed) turntable laser pass holds that it should not
+/// ([`crate::PassPipeline::scenery_report`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SceneryReport {
+    /// Points measured.
+    pub points: usize,
+    /// Points under the table plane (no margin).
+    pub below_table: usize,
+    /// Points that, at some turntable angle of the pass, lie where the evidence says something
+    /// static is (what the crop would have dropped there): scenery fused into the object frame.
+    pub static_in_table_frame: usize,
+    /// The last turn angle measured, degrees.
+    pub turn_deg: f32,
+    /// Distinct 10-degree turntable angles the pass visited.
+    pub angles_seen: usize,
+    pub axis_known: bool,
 }

@@ -1855,14 +1855,20 @@ impl ScanCraftApp {
         self.update_motion();
     }
 
-    fn update_motion(&mut self) {
+    /// The motion the card asks for with `tracking`: the user's choice, else Auto for the marker
+    /// modes and handheld for the rest.
+    fn motion_for(&self, tracking: scancraft_driver::TrackingMode) -> scancraft_driver::TurntableMode {
         use scancraft_driver::{TrackingMode, TurntableMode};
-        let marker = matches!(self.scan_config.tracking, TrackingMode::Marker | TrackingMode::GlobalMarker);
-        self.scan_config.turntable_mode = match self.motion_override {
+        let marker = matches!(tracking, TrackingMode::Marker | TrackingMode::GlobalMarker);
+        match self.motion_override {
             Some(m) if m != TurntableMode::Auto => m,
             _ if marker => TurntableMode::Auto,
             _ => TurntableMode::HandheldFreeform,
-        };
+        }
+    }
+
+    fn update_motion(&mut self) {
+        self.scan_config.turntable_mode = self.motion_for(self.scan_config.tracking);
     }
 
     /// Set the three choices as they are (scripts, connecting): the camera settings follow the
@@ -2175,8 +2181,11 @@ impl ScanCraftApp {
 
     // A previous pass fixes its motion only for Continue. A new pass starts
     // with the card's request, including Auto after either detection outcome.
+    // The motion follows the restored tracking by the card's rule (`update_motion`): the card's own
+    // value belongs to the card's tracking, which the pass's setup replaces.
     fn new_pass_config(&self, pass: &ScanPass) -> ScanConfig {
-        ScanConfig { turntable_mode: self.scan_config.turntable_mode, ..continued_config(&pass.meta.scan_config, &self.scan_config) }
+        let config = continued_config(&pass.meta.scan_config, &self.scan_config);
+        ScanConfig { turntable_mode: self.motion_for(config.tracking), ..config }
     }
 
     /// Why a new pass with pass `id`'s settings cannot start now, if it cannot.
@@ -5779,7 +5788,14 @@ impl ScanCraftApp {
         let mut locked = false;
         let visible_gen = self.next_generation + 1;
         let Some(pass) = self.passes.iter_mut().find(|p| p.id == id) else { return true };
-        if let Ok(tracker) = pass.tracker.try_lock() {
+        // A worker that panicked poisoned the lock; its tracker still holds what it had fused, and a
+        // pass that waits for its final refresh must not wait for it forever.
+        let guard = match pass.tracker.try_lock() {
+            Ok(g) => Some(g),
+            Err(std::sync::TryLockError::Poisoned(p)) => Some(p.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        };
+        if let Some(tracker) = guard {
             locked = true;
             let points = tracker.fused_points();
             pass.keyframes = KeyframeInfo::list(&tracker);
@@ -7415,6 +7431,60 @@ mod tests {
             }
         }
         app.previewing = false;
+    }
+
+    #[test]
+    fn a_pass_with_a_poisoned_tracker_still_gets_its_final_refresh() {
+        // A worker that panicked while it held the tracker must not leave the pass waiting for its
+        // colour (Reconstruct, Make Solid and the PLY export are blocked meanwhile).
+        let mut app = app();
+        add_pass(&mut app, 1, AlignState::Reference);
+        app.pending_final.insert(1, Default::default());
+        let tracker = app.passes[0].tracker.clone();
+        let held = tracker.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = held.lock().unwrap();
+            panic!("the scan worker died");
+        })
+        .join();
+        assert!(tracker.is_poisoned());
+        app.refresh_pending_final(None);
+        assert!(app.pending_final.is_empty(), "taken from the poisoned tracker");
+    }
+
+    #[test]
+    fn a_stopped_pass_waiting_for_its_final_refresh_goes_with_its_tab() {
+        let mut app = app();
+        add_pass(&mut app, 1, AlignState::Reference);
+        app.pending_final.insert(1, Default::default());
+        app.new_tab();
+        assert!(app.pending_final.is_empty(), "the other project has no such pass");
+        app.switch_tab(0);
+        assert!(app.pending_final.contains_key(&1), "its final colour refresh is still due");
+    }
+
+    #[test]
+    fn new_pass_motion_follows_the_card_rule_for_the_tracking_the_pass_restores() {
+        use scancraft_driver::{TrackingMode, TurntableMode};
+        let mut live = app();
+        add_pass(&mut live, 1, AlignState::Reference);
+        // A marker pass switched to the turntable; the card has been moved to Feature tracking.
+        live.passes[0].meta.scan_config = ScanConfig { tracking: TrackingMode::Marker, turntable_mode: TurntableMode::TurntableContinuous, ..Default::default() };
+        live.scan_config.tracking = TrackingMode::Feature;
+        live.update_motion();
+        assert_eq!(live.scan_config.turntable_mode, TurntableMode::HandheldFreeform);
+        let config = live.new_pass_config(&live.passes[0]);
+        assert_eq!((config.tracking, config.turntable_mode), (TrackingMode::Marker, TurntableMode::Auto));
+        // A Feature pass with the card on Marker: handheld, not Auto.
+        live.passes[0].meta.scan_config = ScanConfig { tracking: TrackingMode::Feature, ..Default::default() };
+        live.scan_config.tracking = TrackingMode::Marker;
+        live.update_motion();
+        let config = live.new_pass_config(&live.passes[0]);
+        assert_eq!((config.tracking, config.turntable_mode), (TrackingMode::Feature, TurntableMode::HandheldFreeform));
+        // The user's own choice is kept for the marker modes.
+        live.passes[0].meta.scan_config.tracking = TrackingMode::Marker;
+        live.set_motion(TurntableMode::TurntableStep);
+        assert_eq!(live.new_pass_config(&live.passes[0]).turntable_mode, TurntableMode::TurntableStep);
     }
 
     #[test]

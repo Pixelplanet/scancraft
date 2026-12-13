@@ -13,7 +13,7 @@ pub mod dots;
 pub mod hybrid;
 pub mod parallel;
 pub mod room_light;
-pub(crate) mod scenery;
+pub mod scenery;
 pub mod turntable;
 
 pub use depth_timing::{marker_depth_defaults, DepthTiming, MarkerDepthChoice};
@@ -132,6 +132,9 @@ pub trait DepthSource: Send {
     /// Frames held back by [`crop_lines`](Self::crop_lines) that are judged now: fused at their own
     /// poses before the current frame.
     fn take_ready_lines(&mut self) -> Vec<turntable::HeldLines> { Vec::new() }
+    /// Measurement of fused object-frame points against what this source learned about the
+    /// scene (static scenery, the table plane); `None` for a source that learns none.
+    fn scenery_report(&self, _points: &[glam::Vec3]) -> Option<scenery::SceneryReport> { None }
     /// Every frame still held back, judged by the evidence so far (the pass ends or pauses).
     fn drain_lines(&mut self) -> Vec<turntable::HeldLines> { Vec::new() }
     /// Laser lines: where the planes came from and the planes the session started with (for
@@ -1110,6 +1113,13 @@ impl PassPipeline {
             tracker.current_pose = back_to;
         }
         waited
+    }
+
+    /// What a turntable laser pass fused that it should not (`points`: fused points in the
+    /// marker frame): points under the table plane, and points lying where something static
+    /// was seen. `None` unless the pass is a turntable pass with deferred laser lines that turned.
+    pub fn scenery_report(&self, points: &[glam::Vec3]) -> Option<scenery::SceneryReport> {
+        self.depth.scenery_report(points)
     }
 
     /// Fuses frames of stripes a turntable pass held back, each at the pose of its own frame.

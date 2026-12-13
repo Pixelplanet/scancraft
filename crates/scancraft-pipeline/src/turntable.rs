@@ -263,6 +263,11 @@ impl DepthSource for TurntableFilter {
         self.watch = Some(watch);
     }
 
+    fn scenery_report(&self, points: &[Vec3]) -> Option<crate::scenery::SceneryReport> {
+        let plane = self.line_plane()?;
+        Some(self.watch.as_ref()?.report(points, (plane.normal, plane.offset)))
+    }
+
     fn take_ready_lines(&mut self) -> Vec<HeldLines> {
         std::mem::take(&mut self.ready)
     }

@@ -236,12 +236,25 @@ impl CloudLayer {
             });
             tx
         });
+        // The slot always resolves: a projection that panics leaves the uncoloured points in it, so
+        // nothing that waits for the colour (Reconstruct, Make Solid, the PLY export) waits forever,
+        // and the queue's thread survives for the jobs behind it.
+        let plain = (layer.cloud.clone(), layer.gpu.clone());
         let job = move || {
             if target.strong_count() == 0 { return; }
-            let coloured = crate::project::display_points(points, &views, &pose);
+            let coloured = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::project::display_points(points, &views, &pose)));
             if let Some(slot) = target.upgrade() {
-                let mut ready = CloudLayer::new(PointCloud::from_points(coloured), generation);
-                ready.colour_upload = true;
+                let ready = match coloured {
+                    Ok(coloured) => {
+                        let mut ready = CloudLayer::new(PointCloud::from_points(coloured), generation);
+                        ready.colour_upload = true;
+                        ready
+                    }
+                    Err(_) => {
+                        log::error!("the colour projection of a pass failed; its points stay without colour");
+                        CloudLayer { cloud: plain.0, gpu: plain.1, generation, visible: true, pending_colour: None, colour_upload: false }
+                    }
+                };
                 let _ = slot.set(ready);
             }
         };

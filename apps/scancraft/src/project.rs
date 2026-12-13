@@ -841,15 +841,30 @@ fn write_rgb_keyframes(dir: &Path, id: u32, kfs: &[scancraft_color::RgbKeyframe]
     }
     let json = serde_json::to_string_pretty(&entries).map_err(|e| e.to_string())?;
     std::fs::write(dir.join(rgb_manifest_rel(id)), json).map_err(|e| e.to_string())?;
-    // Only retire recorder-owned names after the replacement manifest exists.
+    // Only retire recorder-owned names after the replacement manifest exists. Best effort: the
+    // manifest names the valid files, so a file that cannot be removed now (a thumbnailer, a virus
+    // scan or a sync client holds it, or it is read-only) is no reason to fail the save; the next
+    // save tries again.
     let active: std::collections::HashSet<_> = entries.iter().map(|e| e.jpeg_file.as_str()).collect();
-    for file in std::fs::read_dir(&rgb_dir).map_err(|e| e.to_string())? {
-        let file = file.map_err(|e| e.to_string())?;
+    let Ok(files) = std::fs::read_dir(&rgb_dir) else { return Ok(()) };
+    for file in files.flatten() {
         let name = file.file_name();
         let Some(name) = name.to_str() else { continue };
         let number = name.strip_prefix("kf-").or_else(|| name.strip_prefix("view-")).and_then(|s| s.strip_suffix(".jpg"));
         if number.is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())) && !active.contains(name) {
-            std::fs::remove_file(file.path()).map_err(|e| e.to_string())?;
+            let path = file.path();
+            if std::fs::remove_file(&path).is_err() {
+                // A read-only copy (a legacy folder copied from a share) can still be retired.
+                if let Ok(meta) = std::fs::metadata(&path) {
+                    let mut perms = meta.permissions();
+                    #[allow(clippy::permissions_set_readonly_false)]
+                    perms.set_readonly(false);
+                    let _ = std::fs::set_permissions(&path, perms);
+                }
+                if let Err(e) = std::fs::remove_file(&path) {
+                    log::warn!("could not remove the obsolete {}: {e}", path.display());
+                }
+            }
         }
     }
     Ok(())
@@ -2090,6 +2105,12 @@ mod tests {
         assert!(!rgb.join("kf-000003.jpg").exists());
         assert!(!rgb.join("view-000002.jpg").exists());
         assert!(rgb.join("reference.jpg").exists());
+        // A file that cannot be retired (here a directory under an obsolete name; in life a file a
+        // sync client or a thumbnailer holds) is no reason to fail the save.
+        std::fs::create_dir(rgb.join("kf-000009.jpg")).unwrap();
+        save(&dir, &project).unwrap();
+        assert!(rgb.join("kf-000009.jpg").exists());
+        std::fs::remove_dir(rgb.join("kf-000009.jpg")).unwrap();
         let loaded = load(&dir).unwrap();
         assert_eq!(loaded.passes[0].rgb_keyframes.len(), 1);
         let back = &loaded.passes[0].rgb_keyframes[0];
