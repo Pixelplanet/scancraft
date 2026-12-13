@@ -1841,6 +1841,42 @@ mod tests {
     }
 
     #[test]
+    fn a_paused_worker_with_no_frames_coming_waits_and_takes_frames_again_when_resumed() {
+        // The driver drops the frames of a paused stream, so the worker gets none: it looks at
+        // the held stripe frames by itself after `PAUSE_DRAIN_AFTER` and goes on waiting (a frame
+        // that is cancelled in the wait must not be lost).
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let live = Arc::new(LiveAiState::with_backend(FakeBackend::new(OBJECT)));
+        let tracker = new_tracker(&worker_config());
+        let (frames, rx) = mpsc::channel(4);
+        let (tx, mut updates) = mpsc::channel(64);
+        let paused = Arc::new(AtomicBool::new(false));
+        let config = scancraft_driver::ScanConfig { color_texture: true, ..Default::default() };
+        let handle = rt.spawn(scan_worker(rx, tx, worker_config(), config.clone(), tracker.clone(), paused.clone(), live, None, MarkerPlan::default()));
+        let motion = MockMotion::default();
+        let mut next = 1;
+        let mut feed = |n: usize| {
+            for _ in 0..n {
+                let frame = MockDevice::scan_frame(&config, &motion, next);
+                next += 1;
+                rt.block_on(async {
+                    frames.send(frame).await.unwrap();
+                    tokio::time::timeout(std::time::Duration::from_secs(60), updates.recv()).await.expect("the worker answers").expect("the worker lives");
+                });
+            }
+        };
+        feed(3);
+        let before = tracker.lock().unwrap().fused_points().len();
+        assert!(before > 0);
+        paused.store(true, Ordering::Relaxed);
+        std::thread::sleep(PAUSE_DRAIN_AFTER * 4);
+        assert!(!handle.is_finished(), "the worker ended while paused");
+        paused.store(false, Ordering::Relaxed);
+        feed(3);
+        assert!(tracker.lock().unwrap().fused_points().len() >= before, "frames after the resume were lost");
+    }
+
+    #[test]
     fn review_auto_cannot_restart_after_stop() {
         use scancraft_driver::{TrackingMode, TurntableMode};
         let make = || {

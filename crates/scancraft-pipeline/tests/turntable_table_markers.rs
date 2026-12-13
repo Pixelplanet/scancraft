@@ -760,8 +760,28 @@ fn a_turntable_turned_in_45_degree_steps_is_judged_and_keeps_the_part() {
     // `turntable_step_rad`; the simulator repeats the same IR pair between the steps, so only one
     // frame in eight is processed: a step turntable gives the stripes' evidence only once per step).
     let motion = MockMotion { turntable_step_rad: (45f32 / 8.0).to_radians(), turn_every: 8, ..bar_motion(MockPart::Overhang) };
-    let (_, cut) = assert_part_kept_with_limits("45 degree steps", motion, 241, false, 0.1, 0.005, 0.5, false);
+    let (open, cut) = assert_part_kept_with_limits("45 degree steps", motion, 241, false, 0.1, 0.005, 0.5, false);
     println!("45 degree steps: {:?}", cut.counts);
+    // One frame in eight is processed, so the share of the true surface is tiny: compare with what
+    // the uncropped control run observed of the part instead (every observed sample of the part
+    // has a fused point in the cropped run), and require that both runs tracked the same steps.
+    let observed: Vec<Vec3> = open.fused.iter().copied().filter(|p| MockDevice::part_distance(motion.part, *p).is_some_and(|d| d <= 1.5)).collect();
+    let kept = coverage(&cut.fused, &observed, 1.5);
+    println!("45 degree steps: {} observed samples of the part, {:.2} % kept by the crop, poses: control bad {} lost {}, crop bad {} lost {}", observed.len(), 100. * kept, open.bad, open.lost, cut.bad, cut.lost);
+    assert!(observed.len() > 100, "the control observed {} samples of the part", observed.len());
+    assert!(kept >= 0.99, "the crop kept {:.1} % of what the control observed of the part", 100. * kept);
+    assert_eq!((open.bad, cut.bad), (0, 0), "bad poses");
+    // The control is valid (it tracked the steps) and the judgement decided: with three steps of
+    // evidence the points inside the markers' circle are kept as judged, none are dropped.
+    let c = cut.counts.expect("counts");
+    assert!(open.tracked >= 20 && cut.tracked >= 20, "tracked {} / {}", cut.tracked, open.tracked);
+    assert!(c.kept_judged > 0 && c.dropped_static == 0, "{c:?}");
+    // The stronger crop (`drop_unhidden_scenery`) rejects the wall that the part hides at some
+    // steps, and still keeps the part.
+    let (_, strong) = assert_part_kept_with_limits("45 degree steps (stronger crop)", motion, 241, false, 0.1, 0.005, 0.5, true);
+    let sc = strong.counts.expect("counts");
+    println!("45 degree steps, stronger crop: {sc:?}");
+    assert!(sc.dropped_static > 0, "no wall point was rejected: {sc:?}");
 }
 
 // ---- Review of round 5 --------------------------------------------------------------------------

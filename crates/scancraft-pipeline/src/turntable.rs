@@ -1120,6 +1120,236 @@ mod tests {
 
 
     #[test]
+    fn a_coherent_lower_layer_of_stickers_is_no_table_but_a_scattered_one_is_the_scatter_of_the_scanner() {
+        let face = TurntableRegion { offset: 0., ..line_region() };
+        // Eight stickers on a raised board 1.5 mm under the platter top and four on the real table
+        // 5 mm under it: the plane of the board would cut the foot of the part by 3 mm + 3.5.
+        let board: Vec<Vec3> = (0..8).map(|i| Vec3::new((i % 4) as f32 * 50. - 75., 200. + (i / 4) as f32 * 150., -1.5)).collect();
+        let table: Vec<Vec3> = (0..4).map(|i| Vec3::new(i as f32 * 40. - 60., 300., -5.)).collect();
+        let layered: Vec<Vec3> = board.iter().chain(&table).copied().collect();
+        assert!(table_correction(face, &layered, &Default::default()).is_none(), "two layers gave a plane");
+        // One sticker 3 mm lower (the 2.5 mm scatter of a moving scanner's marker poses): the plane stays.
+        let mut scattered = board.clone();
+        scattered[3].z -= 3.0;
+        assert!(table_correction(face, &scattered, &Default::default()).is_some());
+    }
+
+    #[test]
+    fn a_fit_that_fails_later_leaves_no_stale_plane() {
+        // The stickers seen change (a second layer comes into view): the earlier plane was fitted
+        // from fewer of them and must not stay.
+        let mut filter = laser_filter(TurntableConfig::default());
+        filter.line_region = Some(line_region());
+        filter.table_stickers = 8;
+        filter.motion = Some(Transform::default());
+        let tracker = scancraft_markers::MarkerTracker::with_fixed_map(Default::default(), scancraft_markers::MarkerMap::new());
+        // (no scene markers: the count changes from 8 to 0 and the fit fails)
+        filter.observe_line_support(&tracker);
+        assert!(filter.line_region.is_none(), "the stale plane stayed");
+    }
+
+    #[test]
+    fn a_static_edge_grazed_by_background_rays_is_not_seen_empty() {
+        // The camera is at the origin, the turntable axis 300 mm ahead. Every frame a static edge
+        // (1, 462, 21) and the background behind it (3, 522, 24) are returned: the background ray
+        // passes through the edge's voxel at the angles where the edge is hit itself. That is no
+        // free space; it made the edge "not persistent" and a candidate for the weak-pose ICP.
+        let tracker = tracker_with_ring(60.);
+        let mut filter = laser_filter(TurntableConfig::default());
+        for k in 0..181u64 {
+            let mut cloud = PointCloud::new();
+            for p in [[1., 462., 21.], [3., 522., 24.], [1.5, 463., 21.], [2., 492., 22.5]] {
+                cloud.push(Point3D::new(p));
+            }
+            filter.crop_lines(&mut cloud, &tracker, pose_at(k as f32 * STEP), true, k);
+            filter.take_ready_lines();
+        }
+        let watch = filter.watch.as_ref().expect("a watch");
+        let bin = watch.bin();
+        let edge = Vec3::new(1., 462., 21.);
+        assert!(!watch.is_turning(edge, Some(edge), bin), "{:?}", watch.verdict(edge, Some(edge), bin));
+        assert!(!matches!(watch.verdict(edge, Some(edge), bin), crate::scenery::Verdict::Keep(crate::scenery::KeepWhy::NotPersistent)));
+    }
+
+    #[test]
+    fn a_fast_stream_does_not_fuse_scenery_before_its_evidence_is_in() {
+        // 100 stripe frames a second on a turntable of 3.4 degrees a second (0.057 degrees a frame):
+        // the 600-frame cap releases frames long before the turn has shown 40 degrees. What is
+        // beyond the markers and lacks the evidence is parked, not fused: the wall (hidden by the
+        // panel most of the turn) is out also in the first third of the pass, the part is kept.
+        let tracker = tracker_with_ring(60.);
+        let mut filter = laser_filter(TurntableConfig::default());
+        let mut part: Vec<Vec3> = (0..20).map(|i| {
+            let a = i as f32 * 0.37;
+            AXIS + Vec3::new(a.cos() * (20. + (i % 5) as f32 * 5.), a.sin() * (20. + (i % 5) as f32 * 5.), 5. + (i % 7) as f32 * 4.)
+        }).collect();
+        part.extend(panel_points().into_iter().step_by(2));
+        let wall_pts: Vec<Vec3> = wall_points().into_iter().step_by(2).collect();
+        let frames = 6000u64;
+        let (mut wall_early, mut wall_late, mut part_got, mut part_sent) = (0usize, 0usize, 0usize, 0usize);
+        let mut sent_wall_early = 0usize;
+        let mut take = |lines: Vec<HeldLines>| {
+            for h in lines {
+                for p in &h.cloud.points {
+                    let o = h.pose.transform_point3(Vec3::from(p.position));
+                    if (o - AXIS).truncate().length() > 100. {
+                        if h.frame < frames / 3 { wall_early += 1 } else { wall_late += 1 }
+                    } else {
+                        part_got += 1;
+                    }
+                }
+            }
+        };
+        for k in 0..frames {
+            let phi = k as f32 * 0.001;
+            let mut cloud = PointCloud::new();
+            let turning: Vec<Vec3> = part.iter().map(|o| turned(*o, phi)).collect();
+            for t in &turning {
+                cloud.push(Point3D::new(t.to_array()));
+            }
+            part_sent += turning.len();
+            for w in wall_pts.iter().filter(|w| !hidden_by(**w, &turning)) {
+                cloud.push(Point3D::new(w.to_array()));
+                if k < frames / 3 {
+                    sent_wall_early += 1;
+                }
+            }
+            filter.crop_lines(&mut cloud, &tracker, pose_at(phi), true, k);
+            take(filter.take_ready_lines());
+        }
+        take(filter.drain_lines(usize::MAX).0);
+        let counts = filter.scenery_counts().expect("counts");
+        println!("fast stream: wall fused early {wall_early} of {sent_wall_early} sent, late {wall_late}, part {part_got} of {part_sent}; {counts:?}");
+        assert!(sent_wall_early > 1000, "the scene shows the wall too little ({sent_wall_early})");
+        assert!(wall_early * 20 < sent_wall_early, "{wall_early} of {sent_wall_early} early wall points were fused");
+        assert_eq!(part_got, part_sent, "part points lost");
+    }
+
+    #[test]
+    fn every_stripe_point_is_fused_or_counted_as_dropped() {
+        // Nothing disappears silently, whatever was parked, released by a cap or drained at the end.
+        let tracker = tracker_with_ring(60.);
+        let mut filter = laser_filter(TurntableConfig::default());
+        let (part, wall, sent) = run_scene(&mut filter, &tracker, 200, true);
+        let counts = filter.scenery_counts().expect("counts");
+        let wall_sent = sent_wall_in_scene(200);
+        assert_eq!(part + wall + counts.dropped_static as usize, sent + wall_sent, "{counts:?}");
+        assert_eq!(filter.watch.as_ref().expect("watch").held(), (0, 0), "frames or parked points left");
+    }
+
+    /// The wall points `run_scene` sends over `frames` frames (those no turning point hides).
+    fn sent_wall_in_scene(frames: usize) -> usize {
+        let mut part: Vec<Vec3> = (0..40).map(|i| {
+            let a = i as f32 * 0.37;
+            AXIS + Vec3::new(a.cos() * (20. + (i % 5) as f32 * 5.), a.sin() * (20. + (i % 5) as f32 * 5.), 5. + (i % 7) as f32 * 4.)
+        }).collect();
+        part.extend(panel_points());
+        let wall = wall_points();
+        (0..frames).map(|k| {
+            let turning: Vec<Vec3> = part.iter().map(|o| turned(*o, k as f32 * 0.035)).collect();
+            wall.iter().filter(|w| !hidden_by(**w, &turning)).count()
+        }).sum()
+    }
+
+    #[test]
+    fn a_stationary_turntable_that_starts_to_turn_releases_a_bounded_number_of_frames_at_a_time() {
+        let tracker = tracker_with_ring(60.);
+        let mut filter = laser_filter(TurntableConfig::default());
+        let mut most = 0;
+        for k in 0..600u64 {
+            let phi = if k < 266 { 0.0 } else { (k - 266) as f32 * 0.0175 };
+            let mut cloud = PointCloud::new();
+            for x in [-30., 0., 30., 60.] {
+                cloud.push(Point3D::new(turned(AXIS + Vec3::new(x, 10., 20.), phi).to_array()));
+            }
+            filter.crop_lines(&mut cloud, &tracker, pose_at(phi), true, k);
+            most = most.max(filter.take_ready_lines().len());
+        }
+        assert!(most <= LIVE_RELEASE_FRAMES, "{most} frames released at once");
+    }
+
+    #[test]
+    fn the_evidence_is_rebuilt_from_the_held_frames_when_a_map_is_full() {
+        let tracker = tracker_with_ring(60.);
+        let mut filter = laser_filter(TurntableConfig::default());
+        let (mut part, mut sent) = (0usize, 0usize);
+        for k in 0..260u64 {
+            let phi = k as f32 * 0.035;
+            if k == 120 {
+                // The evidence maps are full: the next frame resets them.
+                let watch = filter.watch.as_mut().expect("a watch");
+                watch.fill_cells_for_test(1_000_000);
+            }
+            let mut cloud = PointCloud::new();
+            let turning: Vec<Vec3> = (0..40).map(|i| turned(AXIS + Vec3::new(((i % 8) as f32 - 4.) * 8., ((i / 8) as f32 - 2.) * 8., 10. + (i % 3) as f32 * 10.), phi)).collect();
+            for t in &turning {
+                cloud.push(Point3D::new(t.to_array()));
+            }
+            sent += turning.len();
+            for w in wall_points().iter().step_by(4).filter(|w| !hidden_by(**w, &turning)) {
+                cloud.push(Point3D::new(w.to_array()));
+            }
+            filter.crop_lines(&mut cloud, &tracker, pose_at(phi), true, k);
+            for h in filter.take_ready_lines() {
+                part += h.cloud.points.iter().filter(|p| (h.pose.transform_point3(Vec3::from(p.position)) - AXIS).truncate().length() < 100.).count();
+            }
+        }
+        for h in filter.drain_lines(usize::MAX).0 {
+            part += h.cloud.points.iter().filter(|p| (h.pose.transform_point3(Vec3::from(p.position)) - AXIS).truncate().length() < 100.).count();
+        }
+        let counts = filter.scenery_counts().expect("counts");
+        assert_eq!(counts.evidence_resets, 1, "{counts:?}");
+        assert_eq!(part, sent, "part points lost across the reset: {counts:?}");
+        let watch = filter.watch.as_ref().expect("a watch");
+        assert!(watch.rebuilt_state_for_test(), "the ring or the angle poses were not rebuilt");
+    }
+
+    #[test]
+    fn a_large_map_is_not_rebuilt_every_frame_and_a_frame_stays_cheap() {
+        // 600 000 voxels (a long pass): the ring index is kept up to date by `insert` and rebuilt
+        // only when the axis estimate moved, at most every 25 frames; judging a frame (2000 points
+        // over the part and a wall) stays within the budget of a 100 frames a second stream.
+        let tracker = tracker_with_ring(60.);
+        let mut filter = laser_filter(TurntableConfig::default());
+        let part: Vec<Vec3> = (0..1400).map(|i| AXIS + Vec3::new((i as f32 * 0.31).cos(), (i as f32 * 0.31).sin(), 0.) * (10. + (i % 60) as f32) + Vec3::Z * (4. + (i % 37) as f32)).collect();
+        let wall: Vec<Vec3> = (0..600).map(|i| AXIS + Vec3::new(-90. + 0.3 * i as f32, 170., 4. + (i % 53) as f32)).collect();
+        let mut frame = |filter: &mut TurntableFilter, k: u64| {
+            let phi = k as f32 * 0.025;
+            let mut cloud = PointCloud::new();
+            for o in &part {
+                cloud.push(Point3D::new(turned(*o, phi).to_array()));
+            }
+            for w in &wall {
+                cloud.push(Point3D::new(w.to_array()));
+            }
+            filter.crop_lines(&mut cloud, &tracker, pose_at(phi), true, k);
+            filter.take_ready_lines();
+        };
+        for k in 0..80 {
+            frame(&mut filter, k);
+        }
+        filter.watch.as_mut().expect("watch").fill_cells_for_test(600_000);
+        let started = std::time::Instant::now();
+        let rebuilt = filter.watch.as_mut().expect("watch").rebuild_ring_for_test();
+        let rebuild_ms = started.elapsed().as_secs_f32() * 1000.;
+        let ring_frame = filter.watch.as_ref().expect("watch").ring_frame_for_test();
+        let started = std::time::Instant::now();
+        let frames = 100;
+        for k in 80..80 + frames {
+            frame(&mut filter, k);
+        }
+        let ms = started.elapsed().as_secs_f32() * 1000. / frames as f32;
+        let after = filter.watch.as_ref().expect("watch").ring_frame_for_test();
+        println!("large map: a ring rebuild over 600 000 voxels {rebuild_ms:.0} ms (last one {rebuilt} frames before), {ms:.2} ms a frame of 2000 points, last rebuild at frame {ring_frame}, then {after}");
+        if !cfg!(debug_assertions) {
+            assert!(ms < 8., "{ms:.2} ms a frame with a large map");
+            assert!(rebuild_ms < 500., "a rebuild took {rebuild_ms:.0} ms");
+        }
+        // The axis is steady by now: not one rebuild in 100 frames (it was one every 25 frames).
+        assert_eq!(after, ring_frame, "the ring index was rebuilt although the axis stood still");
+    }
+
+    #[test]
     fn region_keeps_only_the_object() {
         let mut filter = TurntableFilter::new(Box::new(OnDeviceDepth::new(150.0, 600.0)), TurntableConfig::default());
         for i in 0..2 {

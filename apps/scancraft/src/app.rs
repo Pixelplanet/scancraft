@@ -5847,15 +5847,7 @@ impl ScanCraftApp {
     fn scenery_note(&self, id: u32) -> Option<String> {
         let pass = self.passes.iter().find(|p| p.id == id)?;
         let capture = pass.meta.capture.as_ref()?.lock().ok()?;
-        let s = capture.record.captures.last()?.scenery.as_ref()?;
-        let total = s.kept_undecided + s.kept_judged + s.dropped_static;
-        (total >= 2_000 && s.kept_undecided * 20 >= total).then(|| {
-            format!(
-                "{} of {} stripe points could not be told from the part, static scenery may be in the model (Clean: Plane Cut or Crop Box)",
-                thousands(s.kept_undecided as usize),
-                thousands(total as usize)
-            )
-        })
+        scenery_text(capture.record.captures.last()?.scenery.as_ref()?)
     }
 
     fn recorded(p: &ScanPass) -> bool {
@@ -6002,6 +5994,20 @@ impl ScanCraftApp {
         self.view_after_capture();
         (points, kept_empty)
     }
+}
+
+/// What a turntable laser pass says about the stripe points it could not judge (`None` when they
+/// are a small share): the points lie beyond the ring of markers, where a fixed stripe sees a wall
+/// and the wall of a wide can alike, and the crop never drops what might be part of the object.
+pub(crate) fn scenery_text(s: &scancraft_io::capture::SceneryRecord) -> Option<String> {
+    let total = s.kept_undecided + s.kept_judged + s.dropped_static;
+    (total >= 2_000 && s.kept_undecided * 20 >= total).then(|| {
+        format!(
+            "{} of {} stripe points could not be told from the part, static scenery may be in the model (Clean: Plane Cut or Crop Box)",
+            thousands(s.kept_undecided as usize),
+            thousands(total as usize)
+        )
+    })
 }
 
 /// Record colour as the Scan Setup shows it.
@@ -17280,6 +17286,43 @@ mod tests {
         assert!(app.passes.iter().any(|p| p.id == 3), "the empty pass is kept for its recording");
         assert!(app.mesh.as_ref().unwrap().visible && shown(&app, 1), "what was shown before is shown again");
         assert!(!shown(&app, 2), "what was hidden before stays hidden");
+    }
+
+    /// The worker still fuses the stripe frames it held back, in chunks, and the app's snapshot of
+    /// the tracker fails while it holds the lock: an empty pass is not decided then, the final
+    /// refresh does (it was dropped as empty at the stop, with everything the worker then fused).
+    #[test]
+    fn a_pass_whose_tracker_is_busy_at_the_stop_is_not_dropped_as_empty() {
+        let mut app = with_results();
+        add_pass(&mut app, 3, AlignState::Unaligned);
+        app.passes[2].layer = CloudLayer::new(PointCloud::new(), app.generation());
+        app.active_pass = Some(3);
+        app.capture = Capture::Running;
+        app.scan_workers.begin(3);
+        let tracker = app.passes[2].tracker.clone();
+        let busy = tracker.lock().unwrap();
+        let (points, kept_empty) = app.finish_capture();
+        drop(busy);
+        assert_eq!((points, kept_empty), (0, false));
+        assert!(app.passes.iter().any(|p| p.id == 3), "dropped as empty while the worker still fused");
+        assert!(app.pending_final.contains_key(&3), "its final refresh is due");
+        // The worker ends with nothing fused: the final refresh drops the pass after all.
+        app.scan_workers.end(3);
+        app.refresh_pending_final(None);
+        assert!(!app.passes.iter().any(|p| p.id == 3), "an empty pass was kept");
+        assert!(app.pending_final.is_empty());
+    }
+
+    #[test]
+    fn the_note_on_undecided_stripe_points_appears_only_when_they_are_many() {
+        use scancraft_io::capture::SceneryRecord;
+        let few = SceneryRecord { kept_undecided: 100, kept_judged: 50_000, ..Default::default() };
+        assert!(scenery_text(&few).is_none());
+        let small_pass = SceneryRecord { kept_undecided: 900, kept_judged: 500, ..Default::default() };
+        assert!(scenery_text(&small_pass).is_none(), "too few points to say anything");
+        let many = SceneryRecord { kept_undecided: 30_000, kept_judged: 60_000, dropped_static: 10_000, ..Default::default() };
+        let text = scenery_text(&many).expect("a note");
+        assert!(text.contains("30,000 of 100,000") && text.contains("Plane Cut"), "{text}");
     }
 
     /// The view test of `reveal_something` counts only layers with points: an empty pass alone

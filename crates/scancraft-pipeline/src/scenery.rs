@@ -54,8 +54,9 @@
 //! reaches [`FRONT_REACH_BINS`] (60 degrees) from their angle (or [`HOLD_MAX_FRAMES`] / [`HOLD_MAX_POINTS`] are
 //! held: the caps judge by the evidence there is, they do not skip the judgement), then judged by
 //! all the evidence collected so far and fused at their own pose. The points of such a frame that
-//! lack the evidence (beyond the safety circle only) are **parked** and judged again as the
-//! evidence grows; what is still undecided after a turn of [`PARK_TURN_RAD`], when the parked
+//! are still undecided (beyond the safety circle only: too little evidence, or not yet hidden by
+//! anything, which a wall seen from the first angles is not) are **parked** and judged again as
+//! the evidence grows; what is still undecided after a turn of [`PARK_TURN_RAD`], when the parked
 //! points would exceed [`PARK_MAX_POINTS`], or when the pass ends is kept and counted. A stop or
 //! pause drains the rest the same way, in chunks. The maps are bounded ([`MAX_CELLS`] voxels; at
 //! the limit all of them, the ring index and the angle poses are rebuilt from the held frames).
@@ -368,7 +369,7 @@ pub(crate) struct Watch {
     anchor: Transform,
     held: VecDeque<Held>,
     held_points: usize,
-    /// Points of released frames that lack the evidence to be judged (beyond the safety circle),
+    /// Points of released frames that are still undecided (beyond the safety circle),
     /// waiting for it; only the points that wait are in `points` / `table`.
     parked: VecDeque<Held>,
     parked_points: usize,
@@ -746,7 +747,7 @@ impl Watch {
                 let v = self.verdict(*t, Some(h.pose.transform_point3(Vec3::from(p.position))), h.bin);
                 match v {
                     Verdict::Static => self.counts.dropped_static += 1,
-                    Verdict::Undecided(UndecidedWhy::Evidence) if may_park => {
+                    Verdict::Undecided(_) if may_park => {
                         park_points.push(*p);
                         park_table.push(*t);
                     }
@@ -789,7 +790,7 @@ impl Watch {
                 let v = self.verdict(*t, Some(h.pose.transform_point3(Vec3::from(p.position))), h.bin);
                 match v {
                     Verdict::Static => self.counts.dropped_static += 1,
-                    Verdict::Undecided(UndecidedWhy::Evidence) if !expired => {
+                    Verdict::Undecided(_) if !expired => {
                         park_points.push(*p);
                         park_table.push(*t);
                     }
@@ -816,6 +817,35 @@ impl Watch {
             }
             out.push(HeldLines { cloud: PointCloud::from_points(h.points), pose: h.pose, frame: h.frame, fragment: true });
         }
+    }
+
+    /// Test hook: puts `n` far-away dummy cells into both maps (a full map).
+    #[cfg(test)]
+    pub(crate) fn fill_cells_for_test(&mut self, n: usize) {
+        for i in 0..n as i32 {
+            self.cells.insert(key([100_000 + i % 1000, i / 1000, 5_000]), Cell { hit: 1, ..Cell::default() });
+            self.obj.insert(key([100_000 + i % 1000, i / 1000, 5_000]), 0);
+        }
+    }
+
+    /// Test hook: rebuilds the ring index now and says how many frames ago it was last rebuilt.
+    #[cfg(test)]
+    pub(crate) fn rebuild_ring_for_test(&mut self) -> u64 {
+        let ago = self.frames - self.ring_frame;
+        self.rebuild_ring();
+        ago
+    }
+
+    /// Test hook: frame count at the last ring rebuild.
+    #[cfg(test)]
+    pub(crate) fn ring_frame_for_test(&self) -> u64 {
+        self.ring_frame
+    }
+
+    /// Test hook: the ring index and the angle poses exist and the current angle has its pose.
+    #[cfg(test)]
+    pub(crate) fn rebuilt_state_for_test(&self) -> bool {
+        !self.ring.is_empty() && self.ring_axis.is_some() && self.bin_poses[self.bin as usize].is_some()
     }
 
     /// A measurement of fused object-frame points (see [`SceneryReport`]); `plane` is the table
