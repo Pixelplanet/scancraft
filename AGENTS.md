@@ -915,3 +915,6 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
 - 2026-12-12 (agent/codex-feedback-1212) Reviewed continued colour capture, Auto Stop and Continue,
   marker map pruning and laser crops. See docs/reports/2026-12-12-codex-feedback.md for both
   six-pass replays, outstanding low findings and live scanner checks.
+- 2026-12-13 (agent/codex-feedback-1212) Second review covers raised platters, centring after
+  a delayed fix and retaining requested motion on new passes. See the round 2 section of
+  docs/reports/2026-12-12-codex-feedback.md for the 125 mm platter measurements.
