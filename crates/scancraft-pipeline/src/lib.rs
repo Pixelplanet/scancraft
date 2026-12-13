@@ -135,8 +135,11 @@ pub trait DepthSource: Send {
     /// Measurement of fused object-frame points against what this source learned about the
     /// scene (static scenery, the table plane); `None` for a source that learns none.
     fn scenery_report(&self, _points: &[glam::Vec3]) -> Option<scenery::SceneryReport> { None }
-    /// Every frame still held back, judged by the evidence so far (the pass ends or pauses).
-    fn drain_lines(&mut self) -> Vec<turntable::HeldLines> { Vec::new() }
+    /// Frames still held back, judged by the evidence so far (the pass ends or pauses): at most
+    /// `max_frames` of them, and whether more are left.
+    fn drain_lines(&mut self, _max_frames: usize) -> (Vec<turntable::HeldLines>, bool) { (Vec::new(), false) }
+    /// How the stripe points were judged so far (static scenery dropped, kept, undecided).
+    fn scenery_counts(&self) -> Option<scenery::SceneryCounts> { None }
     /// Laser lines: where the planes came from and the planes the session started with (for
     /// the capture record; a replay needs them, see [`LaserPlanesChoice`]).
     fn laser_planes(&self) -> Option<(&scancraft_laser::PlanesOrigin, Option<&scancraft_laser::planes::LaserPlaneSet>)> {
@@ -954,10 +957,11 @@ impl PassPipeline {
                 self.depth.crop_lines(&mut geometry.cloud, markers, h.pose, fuse, frame.frame_index);
                 let ready = self.depth.take_ready_lines();
                 self.fuse_held_lines(ready, tracker);
-                // The first frames wait for the evidence (the model starts at the first released
-                // frame): the tracker's pose follows the markers meanwhile. The estimator takes
-                // it as `last_pose`; a stale one never matched a moving scanner again.
-                tracker.note_pose_before_model(h.pose);
+                // The frames waiting for their evidence (and the model, until the first one is
+                // released) leave the tracker's pose behind, or where an old frame was fused: it
+                // follows this frame's marker pose, which the estimator takes as `last_pose` for
+                // the next one (a stale one never matched a moving scanner again).
+                tracker.note_pose(h.pose);
             } else {
                 // ICP may recover a weak pose from the part, never from the
                 // uncropped scene. No region means no geometry at all.
@@ -1102,21 +1106,43 @@ impl PassPipeline {
     /// a frame without a marker pose does it by itself. Afterwards the tracker's pose is put back
     /// to the last frame's. Returns whether anything waited.
     pub fn flush_deferred(&mut self, tracker: &mut Tracker) -> bool {
-        let back_to = tracker.current_pose;
-        let had_model = tracker.has_model();
         let mut waited = false;
-        if !self.pending.is_empty() {
-            self.place_pending(None, tracker);
-            waited = true;
-        }
-        // Stripe points of a turntable pass held back to see whether they are static scenery.
-        let held = self.depth.drain_lines();
-        waited |= !held.is_empty();
-        self.fuse_held_lines(held, tracker);
-        if waited && had_model {
-            tracker.current_pose = back_to;
+        while let Some(more) = self.flush_deferred_chunk(tracker, usize::MAX, &mut waited) {
+            if !more {
+                break;
+            }
         }
         waited
+    }
+
+    /// [`flush_deferred`](Self::flush_deferred) in steps: fuses at most `max_frames` of the held
+    /// stripe frames and returns whether more are left (a caller that holds the tracker's lock
+    /// lets go of it between the steps, so a stop with hundreds of frames held does not block the
+    /// interface in one burst). `waited` is set when anything was fused.
+    pub fn flush_deferred_chunk(&mut self, tracker: &mut Tracker, max_frames: usize, waited: &mut bool) -> Option<bool> {
+        let back_to = tracker.current_pose;
+        let had_model = tracker.has_model();
+        let mut did = false;
+        if !self.pending.is_empty() {
+            self.place_pending(None, tracker);
+            did = true;
+        }
+        // Stripe points of a turntable pass held back to see whether they are static scenery.
+        let (held, more) = self.depth.drain_lines(max_frames);
+        did |= !held.is_empty();
+        self.fuse_held_lines(held, tracker);
+        if did && had_model {
+            tracker.current_pose = back_to;
+        }
+        *waited |= did;
+        Some(more)
+    }
+
+    /// How the stripe points of a turntable pass were judged so far: scenery dropped, points kept
+    /// undecided (nothing proved them part of the object; a stop early in the turn, a limit, a
+    /// surface scenery and a surface of revolution share). `None` for other passes.
+    pub fn scenery_counts(&self) -> Option<scenery::SceneryCounts> {
+        self.depth.scenery_counts()
     }
 
     /// What a turntable laser pass fused that it should not (`points`: fused points in the

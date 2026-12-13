@@ -1029,12 +1029,14 @@ impl Tracker {
         !self.registration_model.is_empty()
     }
 
-    /// A fixed pose seen before the model exists (a pose-led pass that holds its frames back to
-    /// judge them): the tracker's pose follows it, so the pose estimator is given the scanner's
-    /// real last pose, not the first frame's, while the first frames wait. Nothing else changes:
-    /// no state, no model. Does nothing once the model exists (its frames move the pose).
-    pub fn note_pose_before_model(&mut self, pose: Transform) {
-        if self.registration_model.is_empty() && !self.is_locating() {
+    /// Puts the tracker's pose on a fixed pose from another source (markers) without touching
+    /// anything else: no state, no model, no velocity. A pose-led pass that holds its frames back
+    /// to judge them fuses old frames at their own poses, which leaves the tracker's pose where
+    /// they were (up to a turn behind) and, before the model starts, never moves it at all; the
+    /// pose estimator takes this pose as `last_pose` for the next frame, so the pipeline puts it
+    /// back on the marker pose of the frame it is handling. Does nothing while a seed is located.
+    pub fn note_pose(&mut self, pose: Transform) {
+        if !self.is_locating() {
             self.current_pose = pose;
         }
     }

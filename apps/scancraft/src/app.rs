@@ -5792,7 +5792,12 @@ impl ScanCraftApp {
         // pass that waits for its final refresh must not wait for it forever.
         let guard = match pass.tracker.try_lock() {
             Ok(g) => Some(g),
-            Err(std::sync::TryLockError::Poisoned(p)) => Some(p.into_inner()),
+            Err(std::sync::TryLockError::Poisoned(p)) => {
+                // Recovered here for good: later `lock()` calls (the next save, the final refresh)
+                // work again instead of failing on a flag nobody clears.
+                pass.tracker.clear_poison();
+                Some(p.into_inner())
+            }
             Err(std::sync::TryLockError::WouldBlock) => None,
         };
         if let Some(tracker) = guard {
@@ -7450,6 +7455,8 @@ mod tests {
         assert!(tracker.is_poisoned());
         app.refresh_pending_final(None);
         assert!(app.pending_final.is_empty(), "taken from the poisoned tracker");
+        assert!(!tracker.is_poisoned(), "recovered for good: the next lock() works");
+        assert!(tracker.lock().is_ok());
     }
 
     #[test]

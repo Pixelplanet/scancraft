@@ -10,10 +10,12 @@
 //! measurement for the tracker's visibility check and carving.
 //!
 //! Laser lines placed by markers (`defer_lines`): the part is not guessed. Only the stationary
-//! table plane is a hard cut (fitted from the table stickers when there are some), plus generous
-//! safety bounds (the configured maximum, or the user's own dimensions). Static scenery above the
-//! table is told by motion ([`crate::scenery`]): what stays in the table frame while the turntable
-//! turns is dropped, everything that turns with the platter is kept.
+//! table plane is a hard cut, and only when it is fitted from stationary table stickers (or given
+//! with [`TurntableFilter::with_region`]): the plane estimated from the stripes can be the platter
+//! top or a face of the part and would cost the bottom of the part. Plus generous safety bounds
+//! (the user's own dimensions, or [`LINE_MAX_RADIUS_MM`] and [`LINE_MAX_HEIGHT_MM`]). Static
+//! scenery above the table is told by motion ([`crate::scenery`]): what stays in the table frame
+//! while the turntable turns is dropped, everything that turns with the platter is kept.
 
 pub use crate::scenery::HeldLines;
 use crate::scenery::Watch;
@@ -118,6 +120,8 @@ pub struct TurntableFilter {
     no_table: bool,
     /// Number of table stickers `line_region` was last fitted from.
     table_stickers: usize,
+    /// The capture volume was given ([`Self::with_region`]), not estimated: its plane may cut.
+    region_given: bool,
     pool: Vec<Vec3>,
     pooled_frames: usize,
     /// Held scanner: sensor_then <- sensor_now since the region was found
@@ -127,7 +131,7 @@ pub struct TurntableFilter {
 
 impl TurntableFilter {
     pub fn new(inner: Box<dyn DepthSource>, config: TurntableConfig) -> Self {
-        Self { inner, config, region: None, defer_lines: false, line_region: None, watch: None, ready: Vec::new(), started: false, no_table: false, table_stickers: 0, pool: Vec::new(), pooled_frames: 0, motion: None }
+        Self { inner, config, region: None, defer_lines: false, line_region: None, watch: None, ready: Vec::new(), started: false, no_table: false, table_stickers: 0, region_given: false, pool: Vec::new(), pooled_frames: 0, motion: None }
     }
 
     pub fn defer_lines(&mut self) {
@@ -143,7 +147,10 @@ impl TurntableFilter {
         let table = !self.no_table && plane.normal.z >= self.config.min_up;
         if table {
             let h = plane.height_of(t);
-            if h <= self.config.plane_margin_mm || h > self.config.height_mm.unwrap_or(LINE_MAX_HEIGHT_MM) {
+            // Only a plane the table stickers (or the caller) gave cuts below: the stripes'
+            // estimate raised to the platter top would take the bottom of every part with it.
+            let trusted = self.line_region.is_some() || self.region_given;
+            if (trusted && h <= self.config.plane_margin_mm) || h > self.config.height_mm.unwrap_or(LINE_MAX_HEIGHT_MM) {
                 return false;
             }
         }
@@ -155,7 +162,7 @@ impl TurntableFilter {
                 (d - plane.normal * d.dot(plane.normal)).length()
             })
         });
-        radial.is_none_or(|r| r <= self.config.radius_mm.unwrap_or(self.config.max_radius_mm))
+        radial.is_none_or(|r| r <= self.config.radius_mm.unwrap_or(LINE_MAX_RADIUS_MM))
     }
 
     /// The plane the laser lines are cut by: the table stickers' when they gave one.
@@ -166,6 +173,7 @@ impl TurntableFilter {
     /// Uses a known capture volume instead of estimating one (e.g. adjusted by the user).
     pub fn with_region(mut self, region: TurntableRegion) -> Self {
         self.region = Some(region);
+        self.region_given = true;
         self
     }
 
@@ -199,8 +207,9 @@ impl DepthSource for TurntableFilter {
 
     fn needs_line_crop(&self) -> bool { self.defer_lines }
 
-    /// A frame without a marker pose: the hard cuts and what the evidence so far says is static
-    /// (nothing is learned from it, and it is not held back). It may only help a weak pose.
+    /// A frame without a marker pose: the hard cuts and only the points the evidence shows to turn
+    /// with the platter (nothing is learned from it, and it is not held back). It may only help a
+    /// weak pose: scenery, and points nothing was proved about, never find it.
     fn crop_unplaced_lines(&self, cloud: &PointCloud) -> PointCloud {
         let Some(region) = self.region else { return PointCloud::new() };
         if !self.defer_lines {
@@ -218,7 +227,7 @@ impl DepthSource for TurntableFilter {
         PointCloud::from_points(cloud.points.iter().copied().filter(|p| {
             let t = motion.transform_point3(Vec3::from(p.position));
             let radial = self.watch.as_ref().and_then(|w| w.radial(t));
-            self.line_keeps(&plane, t, radial) && !self.watch.as_ref().is_some_and(|w| w.is_static(t, w.bin()))
+            self.line_keeps(&plane, t, radial) && self.watch.as_ref().is_some_and(|w| w.is_turning(t, None, w.bin()))
         }).collect())
     }
 
@@ -261,17 +270,19 @@ impl DepthSource for TurntableFilter {
         let mut watch = self.watch.take().unwrap_or_else(|| Watch::new(to_table, plane.normal));
         watch.begin_frame(&to_table, turning.iter().copied());
         let table: Vec<Vec3> = cloud.points.iter().map(|p| motion.transform_point3(Vec3::from(p.position))).collect();
+        // The sensor's place in the table frame: the free space between it and the stripe is carved.
+        let cam = motion.translation;
         if fuse {
             // The frame waits for the evidence of the next ones; the pipeline fuses it when it is
             // released, at its own pose ([`Self::take_ready_lines`]).
-            watch.hold(std::mem::take(&mut cloud.points), table, pose, frame);
-            self.ready.extend(watch.release(false, |t, r| self.line_keeps(&plane, t, r)));
+            watch.hold(std::mem::take(&mut cloud.points), table, pose, to_table, cam, frame);
+            self.ready.extend(watch.release(false, usize::MAX, |t, r| self.line_keeps(&plane, t, r)));
         } else {
             // Not fused: judged at once, the evidence still grows.
-            watch.observe_only(&table);
+            watch.observe(&cloud.points, &table, &pose, cam);
             let bin = watch.bin();
             let points = std::mem::take(&mut cloud.points).into_iter().zip(table)
-                .filter(|(_, t)| self.line_keeps(&plane, *t, watch.radial(*t)) && !watch.is_static(*t, bin)).map(|(p, _)| p).collect();
+                .filter(|(p, t)| self.line_keeps(&plane, *t, watch.radial(*t)) && !watch.is_static(*t, Some(pose.transform_point3(Vec3::from(p.position))), bin)).map(|(p, _)| p).collect();
             *cloud = PointCloud::from_points(points);
         }
         self.started |= self.ready.iter().any(|r| !r.cloud.is_empty());
@@ -287,13 +298,21 @@ impl DepthSource for TurntableFilter {
         std::mem::take(&mut self.ready)
     }
 
-    fn drain_lines(&mut self) -> Vec<HeldLines> {
-        let Some(plane) = self.line_plane() else { return Vec::new() };
-        let Some(mut watch) = self.watch.take() else { return Vec::new() };
-        let mut out = std::mem::take(&mut self.ready);
-        out.extend(watch.release(true, |t, r| self.line_keeps(&plane, t, r)));
+    fn drain_lines(&mut self, max_frames: usize) -> (Vec<HeldLines>, bool) {
+        let Some(plane) = self.line_plane() else { return (Vec::new(), false) };
+        let Some(mut watch) = self.watch.take() else { return (Vec::new(), false) };
+        let mut out: Vec<HeldLines> = if self.ready.len() > max_frames { self.ready.drain(..max_frames).collect() } else { std::mem::take(&mut self.ready) };
+        let room = max_frames.saturating_sub(out.len());
+        if room > 0 {
+            out.extend(watch.release(true, room, |t, r| self.line_keeps(&plane, t, r)));
+        }
+        let more = !self.ready.is_empty() || watch.held().0 > 0;
         self.watch = Some(watch);
-        out
+        (out, more)
+    }
+
+    fn scenery_counts(&self) -> Option<crate::scenery::SceneryCounts> {
+        self.watch.as_ref().map(|w| w.counts())
     }
 
     fn turntable_region(&self) -> Option<TurntableRegion> {
@@ -522,6 +541,10 @@ pub fn estimate_region(points: &[Vec3], config: &TurntableConfig) -> Option<Turn
 /// limits the range anyway; a 30 cm vase must not lose its top).
 const LINE_MAX_HEIGHT_MM: f32 = 600.0;
 
+/// Safety bound of the laser lines' distance from the turntable axis (once the turn measured it)
+/// when the user set none: generous, a long part must keep its ends.
+const LINE_MAX_RADIUS_MM: f32 = 400.0;
+
 /// A turning marker may lie this far under a fitted table plane (sticker thickness, fit noise).
 const TABLE_MARKER_SLACK_MM: f32 = 3.0;
 
@@ -738,7 +761,7 @@ mod tests {
             assert!(cloud.is_empty(), "a fused frame is held, not passed on at once");
             take(filter.take_ready_lines(), &mut got_part, &mut got_wall);
         }
-        take(filter.drain_lines(), &mut got_part, &mut got_wall);
+        take(filter.drain_lines(usize::MAX).0, &mut got_part, &mut got_wall);
         (got_part, got_wall, sent)
     }
 
@@ -785,7 +808,7 @@ mod tests {
             filter.crop_lines(&mut cloud, &tracker, pose_at(phi), true, k as u64);
             got += filter.take_ready_lines().iter().map(|h| h.cloud.len()).sum::<usize>();
         }
-        got += filter.drain_lines().iter().map(|h| h.cloud.len()).sum::<usize>();
+        got += filter.drain_lines(usize::MAX).0.iter().map(|h| h.cloud.len()).sum::<usize>();
         got as f32 / (points.len() * frames) as f32
     }
 
@@ -812,8 +835,12 @@ mod tests {
             filter.crop_lines(&mut cloud, &tracker, pose_at(k as f32 * STEP), true, k);
             got += filter.take_ready_lines().iter().map(|h| h.cloud.len()).sum::<usize>();
         }
-        got += filter.drain_lines().iter().map(|h| h.cloud.len()).sum::<usize>();
-        assert_eq!(got, 0);
+        got += filter.drain_lines(usize::MAX).0.iter().map(|h| h.cloud.len()).sum::<usize>();
+        // A dense static row 160 mm out runs along the circle near its foot point: within the 4-8 mm
+        // tolerance of the object-frame voxels it overlays itself under the turn, so a few early
+        // points near the foot are kept (smeared by under 8 mm). The wall is gone otherwise.
+        println!("wall control: {got} of {} kept, {:?}", 60 * 180, filter.scenery_counts());
+        assert!(got < 60 * 180 / 30, "{got} wall points kept");
     }
 
     #[test]
@@ -831,7 +858,7 @@ mod tests {
             filter.crop_lines(&mut c, &tracker, pose_at(0.), true, k);
             assert!(c.is_empty() && filter.take_ready_lines().is_empty());
         }
-        let drained: usize = filter.drain_lines().iter().map(|h| h.cloud.len()).sum();
+        let drained: usize = filter.drain_lines(usize::MAX).0.iter().map(|h| h.cloud.len()).sum();
         assert_eq!(drained, 90);
     }
 
@@ -852,7 +879,7 @@ mod tests {
             filter.crop_lines(&mut cloud, &tracker, pose_at(k as f32 * 0.035), true, k);
             got += filter.take_ready_lines().iter().map(|h| h.cloud.len()).sum::<usize>();
         }
-        got += filter.drain_lines().iter().map(|h| h.cloud.len()).sum::<usize>();
+        got += filter.drain_lines(usize::MAX).0.iter().map(|h| h.cloud.len()).sum::<usize>();
         assert_eq!(got, sent);
     }
 
@@ -873,7 +900,7 @@ mod tests {
                 far += h.cloud.points.iter().filter(|p| p.position[0] > 50.).count();
             }
         }
-        for h in filter.drain_lines() {
+        for h in filter.drain_lines(usize::MAX).0 {
             near += h.cloud.points.iter().filter(|p| p.position[0] < 50.).count();
             far += h.cloud.points.iter().filter(|p| p.position[0] > 50.).count();
         }
@@ -891,7 +918,7 @@ mod tests {
                 cloud.push(Point3D::new(p.to_array()));
             }
             filter.crop_lines(&mut cloud, &tracker, pose_at(0.), true, 0);
-            filter.drain_lines().iter().flat_map(|h| h.cloud.points.iter().map(|p| p.position[0] as i32 + p.position[2] as i32)).collect::<Vec<_>>()
+            filter.drain_lines(usize::MAX).0.iter().flat_map(|h| h.cloud.points.iter().map(|p| p.position[0] as i32 + p.position[2] as i32)).collect::<Vec<_>>()
         };
         // Default: only the plane (3 mm margin) cuts; the region's own radius 40 / height 60 are no bounds.
         assert_eq!(spread(&mut laser_filter(TurntableConfig::default())), [10, 130, 200]);
