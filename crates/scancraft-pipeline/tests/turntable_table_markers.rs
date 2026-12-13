@@ -144,6 +144,7 @@ fn run_pipeline(mut pipeline: PassPipeline, scene: &Scene) -> Run {
     }
     let points: Vec<Vec3> = tracker.fused_points().iter().map(|p| to_turntable.transform_point3(Vec3::from(p.position))).collect();
     let off = points.iter().filter(|p| p.z < -3.0 || p.x.hypot(p.y) > 107.0).count();
+    assert!(!points.is_empty(), "expected fused geometry");
     run.table_share = off as f32 / points.len().max(1) as f32;
     let map: Vec<Vec3> =
         pipeline.marker_handles().map(|(m, _)| m.lock().unwrap().positions().into_iter().map(|p| to_turntable.transform_point3(p)).collect()).unwrap_or_default();
@@ -243,6 +244,7 @@ fn auto_restarts_from_a_clean_model_and_follows_the_part() {
         let run = pass(&s, mode, laser, TurntableMode::Auto);
         assert!(run.overlay.as_ref().is_some_and(|o| o.sets.is_some()), "never switched");
         assert_follows("automatic", &run, 1., 5., 2);
+        assert!(run.table_share == 0., "static share {}", run.table_share);
     }
     let hand = pass(&s, TrackingMode::Marker, false, TurntableMode::HandheldFreeform);
     assert!(hand.overlay.is_some_and(|o| o.sets.is_none()));
@@ -301,6 +303,33 @@ fn marker_tracking_follows_the_turntable_with_more_table_markers_than_turntable_
     // Laser lines are pose-led: the markers alone carry the pose.
     let r = pass(&s, TrackingMode::Marker, true, TurntableMode::TurntableContinuous);
     assert_follows("Marker Cross Lines stand-in", &r, 0.8, 5.0, 2);
+    assert!(r.table_share == 0., "static share {}", r.table_share);
+}
+
+#[test]
+fn raised_platter_keeps_static_stripes_out() {
+    let s = scene(MockMotion { platter_height_mm: 30., turntable_step_rad: 2f32.to_radians(),
+        table_markers: MOCK_TABLE_MARKERS.len(), ..Default::default() }, 61);
+    let r = pass(&s, TrackingMode::Marker, true, TurntableMode::TurntableContinuous);
+    assert_follows("raised platter laser", &r, 0.8, 5., 2);
+    assert!(r.overlay.unwrap().sets.unwrap().table_known >= 6);
+    assert_eq!(r.table_share, 0.);
+
+    // Exercise a known correct top as well as the estimated stripe plane.
+    let config = ScanConfig { light: LightSource::CrossLines, tracking: TrackingMode::Marker,
+        turntable_mode: TurntableMode::TurntableContinuous, ..Default::default() };
+    let mut pipeline = pipeline_with(&config, MIN_MM, MAX_MM, &Default::default()).unwrap();
+    let sensor = s.truth[0].inverse();
+    let normal = sensor.rotation * Vec3::Z;
+    let center = sensor.translation;
+    let top = scancraft_pipeline::TurntableRegion { center, normal, offset: normal.dot(center),
+        radius_mm: 100., height_mm: 130., plane_margin_mm: 3. };
+    let mut filter = TurntableFilter::new(Box::new(CrossStandIn), Default::default()).with_region(top);
+    filter.defer_lines();
+    pipeline.depth = Box::new(filter);
+    let known = run_pipeline(pipeline, &s);
+    assert_follows("known raised top", &known, 0.8, 5., 2);
+    assert_eq!(known.table_share, 0.);
 }
 
 #[test]
@@ -313,6 +342,7 @@ fn a_turntable_turned_in_steps_is_followed_past_the_table_markers() {
     assert!(r.turn.1 >= 150.0, "the scene turned {:.0} deg", r.turn.1);
     let r = pass(&s, TrackingMode::Marker, true, TurntableMode::TurntableStep);
     assert_follows_from("Marker steps Cross Lines stand-in", &r, 0.8, 5.0, 2, 8);
+    assert!(r.table_share == 0., "static share {}", r.table_share);
 }
 
 #[test]

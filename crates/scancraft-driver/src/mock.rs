@@ -261,6 +261,7 @@ struct SceneState {
     /// Marker stickers on the static table top too: the first this many of
     /// [`MOCK_TABLE_MARKERS`].
     table_markers: usize,
+    platter_height_mm: f32,
 }
 
 impl SceneState {
@@ -308,7 +309,7 @@ const MARKER_DOT_MM: f32 = 3.0;
 const MARKER_RING_MM: f32 = 4.5;
 
 /// Marker stickers on the static table around the turntable (world frame, on the table top at
-/// z = -8 mm), placed only with [`MockMotion::table_markers`] (the first that many): beside and
+/// z = -8 mm by default), placed only with [`MockMotion::table_markers`] (the first that many): beside and
 /// behind the turntable, where the fixed turntable view sees the table (the near side is cut off
 /// by the image's lower edge). They do not turn with the object: a second rigid marker set in
 /// view. The first 13 are a sparse ring ([`MOCK_TABLE_MARKERS_SPARSE`], about 4-6 in view, fewer
@@ -634,7 +635,7 @@ fn trace_scene_at(orig: Vec3, dir: Vec3, scene: &SceneState) -> Option<RayHit> {
     // (The ray parameter is the same in both frames: the rotation keeps lengths.)
     let mut best = best.map(|h| RayHit { normal: scene.to_world(h.normal), ..h });
     if scene.static_table && dir.z < -1e-6 {
-        let t = (-8.0 - orig.z) / dir.z;
+        let t = (-scene.platter_height_mm - orig.z) / dir.z;
         let pos = orig + dir * t;
         if t > 1e-3 && pos.x.abs() < 400.0 && pos.y.abs() < 400.0 && best.is_none_or(|b| t < b.t) {
             let material = if scene.table_markers > 0 { SceneMaterial::MarkedTable } else { SceneMaterial::Table };
@@ -645,7 +646,7 @@ fn trace_scene_at(orig: Vec3, dir: Vec3, scene: &SceneState) -> Option<RayHit> {
     if scene.static_table && dir.y > 1e-6 {
         let t = (STATIC_WALL_Y - orig.y) / dir.y;
         let pos = orig + dir * t;
-        if t > 1e-3 && pos.x.abs() < 400.0 && (-8.0..400.0).contains(&pos.z) && best.is_none_or(|b| t < b.t) {
+        if t > 1e-3 && pos.x.abs() < 400.0 && (-scene.platter_height_mm..400.0).contains(&pos.z) && best.is_none_or(|b| t < b.t) {
             best = Some(RayHit { t, pos, normal: -Vec3::Y, material: SceneMaterial::Table });
         }
     }
@@ -866,6 +867,8 @@ pub struct MockMotion {
     /// 26: a dense one), a second rigid marker set that does not turn with the object. 0 (none)
     /// by default.
     pub table_markers: usize,
+    /// Distance from the static table to the platter top.
+    pub platter_height_mm: f32,
     /// Turntable passes turned in steps (`TurntableMode::TurntableStep` used as meant): the
     /// turntable stands still and every this many frames jumps by that many
     /// `turntable_step_rad` at once. 0 or 1: it turns a little every frame (default).
@@ -912,7 +915,7 @@ impl MockSway {
 impl Default for MockMotion {
     fn default() -> Self {
         // A manual turntable turned by hand: ~18 degrees a second (a turn in 20 s) at 15 fps.
-        Self { orbit_step_rad: ORBIT_STEP_RAD, turntable_step_rad: 1.2f32.to_radians(), period_ms: 66, disturb_frames: None, late_color_every: None, hand_turn: None, table_markers: 0, turn_every: 0, sway: None }
+        Self { orbit_step_rad: ORBIT_STEP_RAD, turntable_step_rad: 1.2f32.to_radians(), period_ms: 66, disturb_frames: None, late_color_every: None, hand_turn: None, table_markers: 0, platter_height_mm: 8., turn_every: 0, sway: None }
     }
 }
 
@@ -1169,7 +1172,7 @@ impl MockDevice {
                 Some((from, to)) => {
                     // Every frame after the first is a step of the scanner or, in the window, of the hand.
                     let turned = (2..=frame_index).filter(|f| (from..=to).contains(f)).count() as f32;
-                    let scene = SceneState { angle: turned * motion.turntable_step_rad, static_table: true, table_markers: motion.table_markers };
+                    let scene = SceneState { angle: turned * motion.turntable_step_rad, static_table: true, table_markers: motion.table_markers, platter_height_mm: motion.platter_height_mm };
                     (CameraRig::new(640, 512, (step - turned) * motion.orbit_step_rad), scene, false)
                 }
                 None => (CameraRig::new(640, 512, step * motion.orbit_step_rad), SceneState::default(), false),
@@ -1177,7 +1180,7 @@ impl MockDevice {
         } else {
             let every = motion.turn_every.max(1) as f32;
             let turned = (step / every).floor() * every;
-            let scene = SceneState { angle: turned * motion.turntable_step_rad, static_table: true, table_markers: motion.table_markers };
+            let scene = SceneState { angle: turned * motion.turntable_step_rad, static_table: true, table_markers: motion.table_markers, platter_height_mm: motion.platter_height_mm };
             let (yaw, elevation, distance) = motion.sway.map_or((0.0, TURNTABLE_ELEVATION_DEG, TURNTABLE_DISTANCE_MM), |s| s.view(step));
             (CameraRig::looking(640, 512, yaw, elevation, distance), scene, true)
         };
