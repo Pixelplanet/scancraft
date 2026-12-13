@@ -16,43 +16,49 @@
 //!
 //! A point is **static** only if all of these hold (checked in this order, [`Watch::verdict`]):
 //!
-//! 1. its table voxel was hit at three or more angles, one at least [`MIN_FAR_BINS`] (120 degrees)
-//!    from the point's own: less is **undecided** (too little evidence: an early stop, a step
-//!    turntable before its third step, a pass that has not turned far);
-//! 2. it is not at the axis (30 mm, or swept less than 8 mm over the evidence: no evidence either
-//!    way) and not inside the **safety circle** (the turning markers' farthest distance from the
-//!    axis + 15 mm). The circle is kept, not designed: without it a round box part lost 5 points
-//!    of coverage and the platter top (which a fixed stripe sees as static) was cut; it costs only
+//! 1. it is **beyond the safety circle**: the turning markers' farthest distance from the axis +
+//!    15 mm, and not at the axis (30 mm). Inside, nothing is judged static: a part round about the
+//!    axis (a box, a ring of pegs, a disc) fills a voxel for most of the turn and one stripe cannot
+//!    confirm it; the platter top (which a fixed stripe sees as static) is in it. It costs only
 //!    scenery inside the ring of stickers, which the Clean tools remove;
+//! 2. its table voxel was hit at three or more angles, one at least [`BEYOND_FAR_BINS`] (40
+//!    degrees) from the point's own: less is **undecided** (too little evidence: an early stop, a
+//!    step turntable before its third step, a pass that has not turned far). Such a point is
+//!    **parked**, not fused, until the evidence is there or the pass ends ([`PARK_TURN_RAD`]);
 //! 3. it is **not consistent in the object frame**: its object voxel was hit at three or more
 //!    separate runs of angles, or in one run of nine bins (90 degrees) or more (a part seen again
 //!    after turns, or all along; a plane wall's mirror image in the object frame gives two runs
 //!    and a few degrees at most);
-//! 4. it is **persistent**: the voxel was seen empty (a ray went through it) at no more than a
-//!    quarter as many angles as it was hit. A part that turns through the voxel leaves it empty
-//!    again, scenery never does (this replaces the 60 % share of all visited angles of round 4: a
-//!    wall the part hides for most of the turn is persistent too, it is just not seen);
-//! 5. **the surface is not confirmed to be one of revolution**: a disc, a flange, a cylinder wall,
-//!    the platter and the table top are surfaces of revolution about the axis: fused into the
-//!    object frame they come out right, and one stripe cannot tell them from a wall. The ring a
-//!    point sweeps (same distance from the axis and height, 4 mm buckets) is looked at: hits on it
-//!    in [`RING_MIN_RUNS`] or more separate places (12 degree sectors) say the surface goes round, and
-//!    the point is kept as **undecided**. A plane wall meets a ring in two places at most.
+//! 4. it is **persistent**: the voxel was seen empty (a ray went through it to something farther,
+//!    at an angle where the voxel was not hit itself) at no more than a quarter as many angles as
+//!    it was hit. A part that turns through the voxel leaves it empty again, scenery never does;
+//! 5. it was **hidden** at [`MIN_OCCLUDED_BINS`] angles or more by a nearer return on the same ray
+//!    (the part, or anything else that turns, standing in front of it). This is the second
+//!    witness: a fixed stripe meets a plane wall and the wall of a can or flange (a surface of
+//!    revolution) in one place alike, and only the first is ever hidden. Without it the point is
+//!    kept as **undecided** (counted, fused: the Clean tools remove what is not the part);
+//! 6. **the surface is not confirmed to be one of revolution**: hits on the point's ring (same
+//!    distance from the axis and height, 4 mm buckets) in [`RING_MIN_RUNS`] or more separate
+//!    places (12 degree sectors) say the surface goes round: **undecided**.
 //!
-//! What no rule can do (measured, the report's round 5): a surface of revolution that a thin fixed
-//! stripe meets in one or two places only (the 12 mm side wall of a flange wider than the
-//! sticker ring) looks like a wall, and is judged static.
+//! Rule 5 means static scenery that nothing ever hides (a wall beside a small part, the table far
+//! from the part) is kept, not dropped, and so is a static wall seen by one stripe only: the price
+//! of "a crop never costs part surface", measured in the report's round 5 review. The plane cut
+//! (table stickers) and the Clean tools take the table.
 //!
 //! Everything else is kept; undecided points are kept and counted ([`SceneryCounts`]), never
 //! dropped. `is_turning` (a frame without a marker pose, which may help a weak pose) accepts only
 //! what the free-space or object-frame evidence proves turning.
 //!
 //! Frames are held back until the turntable has turned [`HOLD_TURN_RAD`] since them and the evidence
-//! reaches [`MIN_FAR_BINS`] from their angle (or [`HOLD_MAX_FRAMES`] / [`HOLD_MAX_POINTS`] are
+//! reaches [`FRONT_REACH_BINS`] (60 degrees) from their angle (or [`HOLD_MAX_FRAMES`] / [`HOLD_MAX_POINTS`] are
 //! held: the caps judge by the evidence there is, they do not skip the judgement), then judged by
-//! all the evidence collected so far and fused at their own pose. A stop or pause drains the rest
-//! the same way, in chunks. The maps are bounded ([`MAX_CELLS`] voxels; at the limit all of them,
-//! the ring index and the angle poses are reset and refilled from the held frames).
+//! all the evidence collected so far and fused at their own pose. The points of such a frame that
+//! lack the evidence (beyond the safety circle only) are **parked** and judged again as the
+//! evidence grows; what is still undecided after a turn of [`PARK_TURN_RAD`], when the parked
+//! points would exceed [`PARK_MAX_POINTS`], or when the pass ends is kept and counted. A stop or
+//! pause drains the rest the same way, in chunks. The maps are bounded ([`MAX_CELLS`] voxels; at
+//! the limit all of them, the ring index and the angle poses are rebuilt from the held frames).
 
 use glam::{Vec2, Vec3};
 use scancraft_core::{Point3D, PointCloud, Transform};
@@ -63,15 +69,25 @@ const BINS: u32 = 36;
 const BIN_RAD: f32 = std::f32::consts::TAU / BINS as f32;
 const VOXEL_MM: f32 = 4.0;
 const MIN_BINS: u32 = 3;
-/// Evidence must reach this many bins (120 degrees) from the point's own angle to judge it: a part
-/// that is wide near the axis stays in a voxel for 80 degrees and more, and until it has left, the
-/// voxel looks as persistent as scenery.
-const MIN_FAR_BINS: u32 = 12;
+/// A held frame is released once the angles seen reach this far from its own (60 degrees): what
+/// lacks the evidence beyond the safety circle is parked, what is inside it is kept at once, so
+/// the model starts after about 60 degrees of turn (it needed 120 before the parking).
+const FRONT_REACH_BINS: u32 = 6;
+/// Beyond the markers' reach a part rarely stays in one voxel for long (a chord of width W at
+/// radius r takes W / r of the turn), and a wall the part hides for most of the turn is seen over
+/// a window of angles only: 40 degrees of spread suffice there, because beyond the reach a point
+/// is dropped only if a nearer return hid it at some angle as well ([`MIN_OCCLUDED_BINS`]).
+const BEYOND_FAR_BINS: u32 = 4;
+/// A static point beyond the markers' reach must have been **hidden** at this many angles by a
+/// nearer return on the same ray (the part standing in front of a wall or box). A surface of
+/// revolution (a flange or can wall wider than the sticker ring, a disc top) is never hidden by
+/// itself, and a fixed stripe sees it exactly as a plane wall: without this second witness it is
+/// kept, never dropped (the user's rule: a crop must never cost part surface).
+const MIN_OCCLUDED_BINS: u32 = 2;
 /// Points this close to the axis are never judged: they sweep little, the top of a part standing
 /// on the axis is a small disc a fixed stripe cannot confirm, and the object frame cannot tell them
 /// from the part either.
 const AXIS_KEEP_MM: f32 = 30.0;
-const MIN_SWEEP_MM: f32 = 8.0;
 /// Object-frame evidence that makes a point part of the object: hits at three separate runs of
 /// angles (a wall's mirror image in the object frame is one more, never two), 40 degrees apart.
 const OBJECT_FAR_BINS: u32 = 4;
@@ -82,6 +98,12 @@ const OBJECT_LONG_RUN: u32 = 9;
 /// A voxel is persistent if it was seen empty at no more than 1 / `FREE_RATIO` as many angles as it
 /// was hit.
 const FREE_RATIO: u32 = 4;
+/// The voxels behind a return, from this far behind it on the ray (a surface seen at 20 degrees or
+/// more is clear of the ray's voxels by then), over this length, are marked hidden.
+const OCC_MARGIN_MM: f32 = 12.0;
+const OCC_LEN_MM: f32 = 250.0;
+/// ... for every this many carved points (the shadow of a part is wide).
+const OCC_EVERY: usize = 2;
 /// Free space is carved along the ray from the camera, not nearer than this to the hit (a surface
 /// seen at 20 degrees or more is clear of the ray's voxels by then; nearer the hit, voxels of the
 /// surface itself would be marked empty; a part low over the platter has air only this close to it): ...
@@ -90,6 +112,13 @@ const CARVE_MARGIN_MM: f32 = 12.0;
 const CARVE_LEN_MM: f32 = 160.0;
 /// ... for every third point of a frame (neighbours share their voxels).
 const CARVE_EVERY: usize = 3;
+/// Points parked for lack of evidence wait for it at most this long: one turn and a bit.
+const PARK_TURN_RAD: f32 = 400.0 * std::f32::consts::PI / 180.0;
+/// Most points parked at once (a point is 48 bytes with its table position); more are kept
+/// undecided, oldest first.
+const PARK_MAX_POINTS: usize = 150_000;
+/// Parked points judged again per processed frame (the rest wait for the next one).
+const PARK_JUDGE_POINTS: usize = 6_000;
 /// Azimuth sectors of the ring index (12 degrees each).
 const RING_SECTORS: usize = 30;
 /// A ring is one of revolution when hits on it (one bucket each way) lie in this many separate
@@ -100,6 +129,8 @@ const RING_MIN_SECTORS: u32 = 3;
 /// The ring index is rebuilt from the voxel map every this many frames (the axis moves while the
 /// turn is short).
 const RING_REBUILD_FRAMES: u64 = 25;
+/// A map of at most this many voxels has its ring index rebuilt whenever the axis moves.
+const RING_SMALL_MAP: usize = 20_000;
 /// Safety circle: nothing inside the turning markers' farthest distance from the axis plus this
 /// margin is judged static. A part that is round about the axis (a box, a ring of pegs) is in a
 /// voxel for most of the turn, is seen empty only where the surface behind it is within a few
@@ -111,8 +142,9 @@ const EXEMPT_MARGIN_MM: f32 = 15.0;
 /// A frame is held until the turntable has turned this much since it (radians), ...
 const HOLD_TURN_RAD: f32 = 40.0 * std::f32::consts::PI / 180.0;
 /// ... or this many frames or points are held (a turntable that stands still or turns very slowly;
-/// a USB laser pass runs at 100 frames a second, so the limit is generous, 800 000 points are 38 MB).
-/// Frames released by a limit are judged by the evidence there is, not skipped.
+/// 800 000 points are 38 MB). Frames released by a limit are judged by the evidence there is, not
+/// skipped; what lacks it beyond the safety circle is parked ([`PARK_MAX_POINTS`]), so a fast
+/// stream (100 frames a second) does not fuse scenery before its evidence is in.
 pub(crate) const HOLD_MAX_FRAMES: usize = 600;
 const HOLD_MAX_POINTS: usize = 800_000;
 /// Evidence cells kept at most in each of the two maps (about 25 MB each); more start the evidence
@@ -144,11 +176,13 @@ impl Hasher for CellHasher {
     }
 }
 
-/// Angles at which a table voxel was hit and at which it was seen empty.
+/// Angles at which a table voxel was hit, seen empty and hidden behind a nearer return.
 #[derive(Clone, Copy, Default)]
 struct Cell {
     hit: u64,
     free: u64,
+    /// Angles at which a return nearer than the voxel lay on a camera ray through it.
+    occ: u64,
 }
 
 type Cells = HashMap<u64, Cell, BuildHasherDefault<CellHasher>>;
@@ -261,6 +295,9 @@ pub struct HeldLines {
     pub pose: Transform,
     /// The frame's index.
     pub frame: u64,
+    /// Part of a frame whose other points were released at another time (points parked for lack
+    /// of evidence): fused even when it is tiny.
+    pub fragment: bool,
 }
 
 /// How the stripe points of a pass were judged ([`crate::PassPipeline::scenery_counts`]).
@@ -300,6 +337,10 @@ struct Held {
     frame: u64,
     bin: u32,
     phi: f32,
+    /// Unwrapped turn (radians) when the frame was taken.
+    turn: f32,
+    /// The sensor's place in the table frame.
+    cam: Vec3,
 }
 
 pub(crate) struct Watch {
@@ -327,14 +368,25 @@ pub(crate) struct Watch {
     anchor: Transform,
     held: VecDeque<Held>,
     held_points: usize,
+    /// Points of released frames that lack the evidence to be judged (beyond the safety circle),
+    /// waiting for it; only the points that wait are in `points` / `table`.
+    parked: VecDeque<Held>,
+    parked_points: usize,
+    /// Unwrapped turn since the first frame (radians, signed).
+    turn: f32,
+    /// Table <- object frame of the latest frame.
+    to_table_now: Transform,
     counts: SceneryCounts,
+    /// Static needs the second witness (rule 5): the point was hidden by a nearer return at some
+    /// angles ([`TurntableConfig::drop_unhidden_scenery`] `false`).
+    require_hiding: bool,
     /// How far from the axis the turning markers reach, plus the margin.
     marker_reach: f32,
 }
 
 impl Watch {
     /// `anchor`: table <- object frame at the first fixed frame; `normal`: the turntable's axis.
-    pub(crate) fn new(anchor: Transform, normal: Vec3) -> Self {
+    pub(crate) fn new(anchor: Transform, normal: Vec3, require_hiding: bool) -> Self {
         let normal = normal.normalize_or(Vec3::Z);
         Self {
             cells: Cells::default(),
@@ -354,7 +406,12 @@ impl Watch {
             anchor,
             held: VecDeque::new(),
             held_points: 0,
+            parked: VecDeque::new(),
+            parked_points: 0,
+            turn: 0.0,
+            to_table_now: anchor,
             counts: SceneryCounts::default(),
+            require_hiding,
             marker_reach: 0.0,
         }
     }
@@ -374,7 +431,9 @@ impl Watch {
             self.normal = self.dir_sum.normalize();
         }
         let theta = wrap(2.0 * f32::atan2(vec.dot(self.normal), q.w));
+        self.turn += wrap(theta - self.phi);
         self.phi = theta;
+        self.to_table_now = *to_table;
         self.bin = ((theta.rem_euclid(std::f32::consts::TAU) / BIN_RAD) as u32).min(BINS - 1);
         self.bin_poses[self.bin as usize].get_or_insert(*to_table);
         // A point of the axis: the fixed point of the turn, (I - R) x = t across the axis.
@@ -416,9 +475,9 @@ impl Watch {
         self.counts
     }
 
-    /// Frames waiting for their evidence, and their points.
+    /// Frames waiting for their evidence (and parked ones), and their points.
     pub(crate) fn held(&self) -> (usize, usize) {
-        (self.held.len(), self.held_points)
+        (self.held.len() + self.parked.len(), self.held_points + self.parked_points)
     }
 
     fn ring_bucket(&self, t: Vec3) -> (i32, i32) {
@@ -434,14 +493,21 @@ impl Watch {
         ((a / std::f32::consts::TAU * RING_SECTORS as f32) as usize).min(RING_SECTORS - 1) as u32
     }
 
-    /// Rebuilds the ring index from the voxel map now and then: the axis estimate moves while the
-    /// turn is short.
+    /// Rebuilds the ring index from the voxel map when the axis estimate has moved (it moves while
+    /// the turn is short). [`insert`](Self::insert) keeps it up to date otherwise; a map of more than
+    /// [`RING_SMALL_MAP`] cells is rebuilt at most every [`RING_REBUILD_FRAMES`] frames (a pass over
+    /// every cell).
     fn refresh_ring(&mut self) {
         let Some(axis) = self.axis else { return };
         let moved = self.ring_axis.is_none_or(|(a, n)| a.distance(axis) > 2.0 || n.dot(self.normal) < 0.9995);
-        if !moved && self.frames - self.ring_frame < RING_REBUILD_FRAMES {
+        if !moved || (self.cells.len() > RING_SMALL_MAP && self.frames - self.ring_frame < RING_REBUILD_FRAMES) {
             return;
         }
+        self.rebuild_ring();
+    }
+
+    fn rebuild_ring(&mut self) {
+        let Some(axis) = self.axis else { return };
         self.ring_axis = Some((axis, self.normal));
         self.ring_frame = self.frames;
         let mut ring = std::mem::take(&mut self.ring);
@@ -471,10 +537,6 @@ impl Watch {
         runs(mask as u64, RING_SECTORS as u32) >= RING_MIN_RUNS && mask.count_ones() >= RING_MIN_SECTORS
     }
 
-    fn mask_near(&self, t: Vec3) -> u64 {
-        near_cells(t).iter().filter_map(|c| self.cells.get(&key(*c))).fold(0, |m, c| m | c.hit)
-    }
-
     fn obj_mask_near(&self, o: Vec3) -> u64 {
         near_cells(o).iter().filter_map(|c| self.obj.get(&key(*c))).fold(0, |m, c| m | c)
     }
@@ -488,12 +550,13 @@ impl Watch {
         }
     }
 
-    /// Marks the voxels between the camera `cam` and the hits as seen empty at `bin`. Only voxels
-    /// that exist (that were hit) are touched, so the map does not grow.
+    /// Marks the voxels between the camera `cam` and the hits as seen empty at `bin`, and the
+    /// voxels behind the hits as hidden. Only voxels that exist (that were hit) are touched, so
+    /// the map does not grow.
     fn carve(&mut self, table: &[Vec3], cam: Vec3, bin: u32) {
         let bit = 1u64 << bin;
         let step = VOXEL_MM * 0.75;
-        for t in table.iter().step_by(CARVE_EVERY) {
+        for (i, t) in table.iter().step_by(CARVE_EVERY).enumerate() {
             let d = cam - *t;
             let len = d.length();
             if len <= CARVE_MARGIN_MM + VOXEL_MM {
@@ -508,22 +571,35 @@ impl Watch {
                 }
                 s += step;
             }
+            if i % OCC_EVERY != 0 {
+                continue;
+            }
+            let mut s = OCC_MARGIN_MM;
+            while s < OCC_LEN_MM {
+                if let Some(c) = self.cells.get_mut(&key(cell_of(*t - dir * s))) {
+                    c.occ |= bit;
+                }
+                s += step;
+            }
         }
     }
 
-    /// The evidence starts again when a map is full: from the frames that are held (their own
-    /// angles), so nothing that depends on the old evidence (the poses per angle, the ring index)
-    /// outlives it.
+    /// The evidence starts again when a map is full: from the frames that are held and parked
+    /// (their own angles, hits, free space and hidden voxels), the ring index from the result, and
+    /// the angle poses from those frames and the current one, so nothing that depends on the old
+    /// evidence outlives it and nothing is judged against a half-empty map.
     fn reset_evidence(&mut self) {
-        log::warn!("scenery evidence: {MAX_CELLS} cells reached, the evidence starts again from the {} frames held", self.held.len());
+        log::warn!("scenery evidence: {MAX_CELLS} cells reached, the evidence starts again from the {} frames held", self.held.len() + self.parked.len());
         self.counts.evidence_resets += 1;
         self.cells.clear();
         self.obj.clear();
         self.ring.clear();
         self.ring_axis = None;
         self.bin_poses = [None; BINS as usize];
+        self.bin_poses[self.bin as usize] = Some(self.to_table_now);
         let held = std::mem::take(&mut self.held);
-        for h in &held {
+        let parked = std::mem::take(&mut self.parked);
+        for h in parked.iter().chain(&held) {
             self.bin_poses[h.bin as usize].get_or_insert(h.to_table);
             for (p, t) in h.points.iter().zip(&h.table) {
                 let o = h.pose.transform_point3(Vec3::from(p.position));
@@ -531,25 +607,34 @@ impl Watch {
                 *self.obj.entry(key(cell_of(o))).or_default() |= 1 << h.bin;
             }
         }
+        for h in parked.iter().chain(&held) {
+            self.carve(&h.table, h.cam, h.bin);
+        }
         self.held = held;
+        self.parked = parked;
+        self.rebuild_ring();
     }
 
     /// The verdict on the point `t` of the table frame (`o` in the object frame when its pose is
     /// known) hit at turntable angle `bin` (see the module docs).
     pub(crate) fn verdict(&self, t: Vec3, o: Option<Vec3>, bin: u32) -> Verdict {
         let Some(r) = self.radial(t) else { return Verdict::Undecided(UndecidedWhy::Evidence) };
-        let mask = self.mask_near(t);
-        let far = far_of(mask, bin);
-        let hits = mask.count_ones();
-        if hits < MIN_BINS || far < MIN_FAR_BINS {
-            return Verdict::Undecided(UndecidedWhy::Evidence);
-        }
-        // A point at the axis sweeps nothing: there is no evidence either way.
-        if r < AXIS_KEEP_MM || r * (far - 1) as f32 * BIN_RAD < MIN_SWEEP_MM {
+        // A point at the axis sweeps nothing, one inside the markers' reach is never judged static.
+        if r < AXIS_KEEP_MM {
             return Verdict::Keep(KeepWhy::AtAxis);
         }
         if r <= self.marker_reach {
             return Verdict::Keep(KeepWhy::MarkerReach);
+        }
+        let (mut mask, mut hidden) = (0u64, 0u64);
+        for c in near_cells(t).iter().filter_map(|c| self.cells.get(&key(*c))) {
+            mask |= c.hit;
+            hidden |= c.occ & !c.hit;
+        }
+        let far = far_of(mask, bin);
+        let hits = mask.count_ones();
+        if hits < MIN_BINS || far < BEYOND_FAR_BINS {
+            return Verdict::Undecided(UndecidedWhy::Evidence);
         }
         if let Some(o) = o {
             let mo = self.obj_mask_near(o);
@@ -557,11 +642,17 @@ impl Watch {
                 return Verdict::Keep(KeepWhy::ObjectFrame);
             }
         }
-        let free = self.cells.get(&key(cell_of(t))).map_or(0, |c| c.free.count_ones());
+        // Seen empty only at angles where the voxel was not hit itself: a ray that grazes the
+        // voxel of a static edge and goes on to the background is not "empty".
+        let free = self.cells.get(&key(cell_of(t))).map_or(0, |c| (c.free & !c.hit).count_ones());
         if free * FREE_RATIO > hits {
             return Verdict::Keep(KeepWhy::NotPersistent);
         }
-        if self.ring_goes_round(t) { Verdict::Undecided(UndecidedWhy::Revolution) } else { Verdict::Static }
+        let hiding_missing = self.require_hiding && hidden.count_ones() < MIN_OCCLUDED_BINS;
+        if hiding_missing || self.ring_goes_round(t) {
+            return Verdict::Undecided(UndecidedWhy::Revolution);
+        }
+        Verdict::Static
     }
 
     /// True if the evidence shows the point is part of what turns, and not of a surface that goes
@@ -583,7 +674,7 @@ impl Watch {
     pub(crate) fn hold(&mut self, points: Vec<Point3D>, table: Vec<Vec3>, pose: Transform, to_table: Transform, cam: Vec3, frame: u64) {
         self.observe(&points, &table, &pose, cam);
         self.held_points += points.len();
-        self.held.push_back(Held { points, table, pose, to_table, frame, bin: self.bin, phi: self.phi });
+        self.held.push_back(Held { points, table, pose, to_table, frame, bin: self.bin, phi: self.phi, turn: self.turn, cam });
     }
 
     /// Takes the evidence of a frame without holding it (a frame that will not be fused).
@@ -605,14 +696,39 @@ impl Watch {
             let d = b.abs_diff(front.bin);
             d.min(BINS - d)
         }).max().unwrap_or(0);
-        wrap(self.phi - front.phi).abs() >= HOLD_TURN_RAD && reach >= MIN_FAR_BINS
+        wrap(self.phi - front.phi).abs() >= HOLD_TURN_RAD && reach >= FRONT_REACH_BINS
+    }
+
+    /// Counts a kept point by its verdict.
+    fn count_kept(&mut self, v: Verdict) {
+        match v {
+            Verdict::Static => {}
+            Verdict::Undecided(why) => {
+                self.counts.kept_undecided += 1;
+                match why {
+                    UndecidedWhy::Evidence => self.counts.undecided_evidence += 1,
+                    UndecidedWhy::Revolution => self.counts.undecided_revolution += 1,
+                }
+            }
+            Verdict::Keep(why) => {
+                self.counts.kept_judged += 1;
+                match why {
+                    KeepWhy::AtAxis => self.counts.kept_at_axis += 1,
+                    KeepWhy::ObjectFrame => self.counts.kept_object += 1,
+                    KeepWhy::MarkerReach => self.counts.kept_marker_reach += 1,
+                    KeepWhy::NotPersistent => self.counts.kept_not_persistent += 1,
+                }
+            }
+        }
     }
 
     /// The held frames that have waited long enough (all of them with `all`, at most `max` frames),
     /// cut by `keep` (the plane and safety bounds) and by the motion test. Frames released by a
-    /// limit or `all` are judged by the evidence there is.
+    /// limit or `all` are judged by the evidence there is; the points that lack it beyond the
+    /// safety circle are parked and judged again later (`all` fuses them undecided).
     pub(crate) fn release(&mut self, all: bool, max: usize, keep: impl Fn(Vec3, Option<f32>) -> bool) -> Vec<HeldLines> {
         let mut out = Vec::new();
+        self.settle_parked(all, max, &keep, &mut out);
         while out.len() < max {
             let waited = self.front_ready() || self.held.len() > HOLD_MAX_FRAMES || self.held_points > HOLD_MAX_POINTS;
             if self.held.is_empty() || !(all || waited) {
@@ -620,7 +736,9 @@ impl Watch {
             }
             let h = self.held.pop_front().expect("checked");
             self.held_points -= h.points.len();
+            let may_park = !all && self.axis.is_some();
             let mut points = Vec::with_capacity(h.points.len());
+            let (mut park_points, mut park_table) = (Vec::new(), Vec::new());
             for (p, t) in h.points.iter().zip(&h.table) {
                 if !keep(*t, self.radial(*t)) {
                     continue;
@@ -628,29 +746,76 @@ impl Watch {
                 let v = self.verdict(*t, Some(h.pose.transform_point3(Vec3::from(p.position))), h.bin);
                 match v {
                     Verdict::Static => self.counts.dropped_static += 1,
-                    Verdict::Undecided(why) => {
-                        self.counts.kept_undecided += 1;
-                        match why {
-                            UndecidedWhy::Evidence => self.counts.undecided_evidence += 1,
-                            UndecidedWhy::Revolution => self.counts.undecided_revolution += 1,
-                        }
-                        points.push(*p);
+                    Verdict::Undecided(UndecidedWhy::Evidence) if may_park => {
+                        park_points.push(*p);
+                        park_table.push(*t);
                     }
-                    Verdict::Keep(why) => {
-                        self.counts.kept_judged += 1;
-                        match why {
-                            KeepWhy::AtAxis => self.counts.kept_at_axis += 1,
-                            KeepWhy::ObjectFrame => self.counts.kept_object += 1,
-                            KeepWhy::MarkerReach => self.counts.kept_marker_reach += 1,
-                            KeepWhy::NotPersistent => self.counts.kept_not_persistent += 1,
-                        }
+                    v => {
+                        self.count_kept(v);
                         points.push(*p);
                     }
                 }
             }
-            out.push(HeldLines { cloud: PointCloud::from_points(points), pose: h.pose, frame: h.frame });
+            let split = !park_points.is_empty();
+            if split {
+                self.parked_points += park_points.len();
+                self.parked.push_back(Held { points: park_points, table: park_table, pose: h.pose, to_table: h.to_table, frame: h.frame, bin: h.bin, phi: h.phi, turn: h.turn, cam: h.cam });
+            }
+            out.push(HeldLines { cloud: PointCloud::from_points(points), pose: h.pose, frame: h.frame, fragment: split });
         }
         out
+    }
+
+    /// Judges parked points again (a share of them per call, all with `all`): decided ones are
+    /// fused (or dropped), the rest wait until the turn since their frame reaches
+    /// [`PARK_TURN_RAD`], the parked points exceed [`PARK_MAX_POINTS`], or the pass ends, and are
+    /// then kept undecided.
+    fn settle_parked(&mut self, all: bool, max: usize, keep: &impl Fn(Vec3, Option<f32>) -> bool, out: &mut Vec<HeldLines>) {
+        let mut budget = if all { usize::MAX } else { PARK_JUDGE_POINTS };
+        for _ in 0..self.parked.len() {
+            if out.len() >= max || budget == 0 {
+                break;
+            }
+            let h = self.parked.pop_front().expect("counted");
+            self.parked_points -= h.points.len();
+            budget = budget.saturating_sub(h.points.len());
+            let expired = all || (self.turn - h.turn).abs() >= PARK_TURN_RAD;
+            let mut points = Vec::with_capacity(h.points.len());
+            let (mut park_points, mut park_table) = (Vec::new(), Vec::new());
+            for (p, t) in h.points.iter().zip(&h.table) {
+                if !keep(*t, self.radial(*t)) {
+                    continue;
+                }
+                let v = self.verdict(*t, Some(h.pose.transform_point3(Vec3::from(p.position))), h.bin);
+                match v {
+                    Verdict::Static => self.counts.dropped_static += 1,
+                    Verdict::Undecided(UndecidedWhy::Evidence) if !expired => {
+                        park_points.push(*p);
+                        park_table.push(*t);
+                    }
+                    v => {
+                        self.count_kept(v);
+                        points.push(*p);
+                    }
+                }
+            }
+            if !park_points.is_empty() {
+                self.parked_points += park_points.len();
+                self.parked.push_back(Held { points: park_points, table: park_table, ..h });
+            }
+            if !points.is_empty() {
+                out.push(HeldLines { cloud: PointCloud::from_points(points), pose: h.pose, frame: h.frame, fragment: true });
+            }
+        }
+        // Over the budget: the oldest wait no longer.
+        while self.parked_points > PARK_MAX_POINTS && out.len() < max {
+            let Some(h) = self.parked.pop_front() else { break };
+            self.parked_points -= h.points.len();
+            for _ in 0..h.points.len() {
+                self.count_kept(Verdict::Undecided(UndecidedWhy::Evidence));
+            }
+            out.push(HeldLines { cloud: PointCloud::from_points(h.points), pose: h.pose, frame: h.frame, fragment: true });
+        }
     }
 
     /// A measurement of fused object-frame points (see [`SceneryReport`]); `plane` is the table

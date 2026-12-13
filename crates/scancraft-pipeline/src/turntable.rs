@@ -50,6 +50,12 @@ pub struct TurntableConfig {
     /// Deferred laser lines: crop them (table plane, safety bounds, static scenery). `false` passes
     /// every stripe point on, for measurements that compare a crop with the uncropped scene.
     pub line_crop: bool,
+    /// Deferred laser lines: drop a persistent static-looking point beyond the markers' reach also
+    /// when nothing ever hid it ([`crate::scenery`] rule 5). Off (the default): such a point is
+    /// kept as undecided, because a fixed stripe sees the wall of a can or flange wider than the
+    /// sticker ring exactly as it sees a plane wall, and a crop must never cost part surface. On
+    /// is the round 5 first behaviour: more scenery out, a wide surface of revolution lost.
+    pub drop_unhidden_scenery: bool,
 }
 
 impl Default for TurntableConfig {
@@ -64,6 +70,7 @@ impl Default for TurntableConfig {
             max_radius_mm: 250.0,
             min_up: 0.3,
             line_crop: true,
+            drop_unhidden_scenery: false,
         }
     }
 }
@@ -238,7 +245,9 @@ impl DepthSource for TurntableFilter {
                 let scene = markers.scene_markers();
                 if scene.len() != self.table_stickers {
                     self.table_stickers = scene.len();
-                    self.line_region = table_correction(initial, &scene, &self.config).or(self.line_region);
+                    // A fit that fails now (a second layer of stickers came into view) leaves no
+                    // plane: the earlier fit was of fewer stickers and is stale.
+                    self.line_region = table_correction(initial, &scene, &self.config);
                 }
             }
         }
@@ -267,7 +276,7 @@ impl DepthSource for TurntableFilter {
         }
         self.no_table = self.line_region.is_none() && refused(&initial);
         let plane = self.line_region.unwrap_or(initial);
-        let mut watch = self.watch.take().unwrap_or_else(|| Watch::new(to_table, plane.normal));
+        let mut watch = self.watch.take().unwrap_or_else(|| Watch::new(to_table, plane.normal, !self.config.drop_unhidden_scenery));
         watch.begin_frame(&to_table, turning.iter().copied());
         let table: Vec<Vec3> = cloud.points.iter().map(|p| motion.transform_point3(Vec3::from(p.position))).collect();
         // The sensor's place in the table frame: the free space between it and the stripe is carved.
@@ -276,7 +285,9 @@ impl DepthSource for TurntableFilter {
             // The frame waits for the evidence of the next ones; the pipeline fuses it when it is
             // released, at its own pose ([`Self::take_ready_lines`]).
             watch.hold(std::mem::take(&mut cloud.points), table, pose, to_table, cam, frame);
-            self.ready.extend(watch.release(false, usize::MAX, |t, r| self.line_keeps(&plane, t, r)));
+            // At most so many frames per call: a stationary turntable that starts to turn releases
+            // hundreds of frames at once, and the tracker's lock is held while they are judged.
+            self.ready.extend(watch.release(false, LIVE_RELEASE_FRAMES, |t, r| self.line_keeps(&plane, t, r)));
         } else {
             // Not fused: judged at once, the evidence still grows.
             watch.observe(&cloud.points, &table, &pose, cam);
@@ -537,6 +548,9 @@ pub fn estimate_region(points: &[Vec3], config: &TurntableConfig) -> Option<Turn
     Some(TurntableRegion { normal, offset, center, radius_mm: radius, height_mm: height, plane_margin_mm: margin })
 }
 
+/// Held stripe frames judged and released per processed frame at most.
+const LIVE_RELEASE_FRAMES: usize = 32;
+
 /// Safety bound of the laser lines' height above the table when none is set (the depth window
 /// limits the range anyway; a 30 cm vase must not lose its top).
 const LINE_MAX_HEIGHT_MM: f32 = 600.0;
@@ -547,6 +561,11 @@ const LINE_MAX_RADIUS_MM: f32 = 400.0;
 
 /// A turning marker may lie this far under a fitted table plane (sticker thickness, fit noise).
 const TABLE_MARKER_SLACK_MM: f32 = 3.0;
+
+/// Three stickers or more this far under the fitted plane, level with one another, are a second
+/// layer (a platter or board round which the table lies lower); the scatter of a moving scanner's
+/// marker poses stays below it for single stickers.
+const TABLE_SECOND_LAYER_MM: f32 = 2.5;
 
 /// A sticker this far under the fitted plane is a second layer; closer is the scatter of a moving
 /// scanner's marker poses (2.5 mm seen with a 25 mm sway).
@@ -574,6 +593,16 @@ fn table_correction(mut r: TurntableRegion, scene: &[Vec3], cfg: &TurntableConfi
     // normal that looks up.
     if plane.normal.z < cfg.min_up || !scene.iter().all(|p| plane.normal.dot(*p) + plane.d >= -TABLE_LAYER_SLACK_MM) {
         return None;
+    }
+    // A coherent layer a little lower (three or more stickers, as many as the upper layer's fifth)
+    // is the real table under a raised one: the plane of the upper layer would cut a few
+    // millimetres of the part's foot. A lone sticker or two is the scatter of a moving scanner.
+    let lower: Vec<f32> = scene.iter().map(|p| plane.normal.dot(*p) + plane.d).filter(|h| *h < -TABLE_SECOND_LAYER_MM).collect();
+    if lower.len() >= 3 && lower.len() * 5 >= scene.len() {
+        let mean = lower.iter().sum::<f32>() / lower.len() as f32;
+        if lower.iter().all(|h| (h - mean).abs() <= 1.5) {
+            return None;
+        }
     }
     // A row of stickers constrains a line, not a plane. Require inliers
     // spanning at least 10 mm transverse to a long chord of the layout.
@@ -730,14 +759,43 @@ mod tests {
         filter
     }
 
-    /// Part (a ring of pegs 20-45 mm from the axis, turning) and a static wall 160 mm from the axis;
-    /// frames of 2 degrees. Returns (part points, wall points) fused after `frames` frames and a drain.
+    /// A dense wall 160 mm behind the axis, 80 mm wide and 40 mm high, as seen from the sensor at the origin.
+    fn wall_points() -> Vec<Vec3> {
+        (0..40).flat_map(|i| (0..11).map(move |j| AXIS + Vec3::new(-40. + 2. * i as f32, 160., 5. + 4. * j as f32))).collect()
+    }
+
+    /// A panel through the axis, 90 mm wide and 40 mm high: a part that hides the wall as it turns.
+    fn panel_points() -> Vec<Vec3> {
+        (0..=30).flat_map(|i| (0..11).map(move |j| AXIS + Vec3::new(-45. + 3. * i as f32, 0., 5. + 4. * j as f32))).collect()
+    }
+
+    /// True if a stripe point of the wall lies behind one of `blockers` as seen from the sensor
+    /// (the origin): a part standing in front of it hides it.
+    fn hidden_by(w: Vec3, blockers: &[Vec3]) -> bool {
+        let d = w.normalize();
+        blockers.iter().any(|b| {
+            let along = b.dot(d);
+            along < w.length() - 10. && (*b - d * along).length() < 3.0
+        })
+    }
+
+    /// Part (a ring of pegs 20-45 mm from the axis, turning, and with `panel` a panel that hides
+    /// the wall) and a static wall 160 mm from the axis, seen only where nothing stands in front;
+    /// frames of 2 degrees. Returns (part points, wall points, points sent) fused after `frames`
+    /// frames and a drain.
     fn run_scene(filter: &mut TurntableFilter, tracker: &scancraft_markers::MarkerTracker, frames: usize, wall: bool) -> (usize, usize, usize) {
-        let part: Vec<Vec3> = (0..40).map(|i| {
+        run_scene_with(filter, tracker, frames, wall, true)
+    }
+
+    fn run_scene_with(filter: &mut TurntableFilter, tracker: &scancraft_markers::MarkerTracker, frames: usize, wall: bool, panel: bool) -> (usize, usize, usize) {
+        let mut part: Vec<Vec3> = (0..40).map(|i| {
             let a = i as f32 * 0.37;
             AXIS + Vec3::new(a.cos() * (20. + (i % 5) as f32 * 5.), a.sin() * (20. + (i % 5) as f32 * 5.), 5. + (i % 7) as f32 * 4.)
         }).collect();
-        let wall_pts: Vec<Vec3> = (0..40).map(|i| AXIS + Vec3::new(-40. + 2. * i as f32, 160., 5. + (i % 6) as f32 * 8.)).collect();
+        if panel {
+            part.extend(panel_points());
+        }
+        let wall_pts = wall_points();
         let (mut got_part, mut got_wall, mut sent) = (0, 0, 0);
         let take = |lines: Vec<HeldLines>, got_part: &mut usize, got_wall: &mut usize| {
             for held in lines {
@@ -752,11 +810,12 @@ mod tests {
         for k in 0..frames {
             let phi = k as f32 * 0.035;
             let mut cloud = PointCloud::new();
-            for o in &part {
-                cloud.push(Point3D::new(turned(*o, phi).to_array()));
+            let turning: Vec<Vec3> = part.iter().map(|o| turned(*o, phi)).collect();
+            for t in &turning {
+                cloud.push(Point3D::new(t.to_array()));
             }
             if wall {
-                for w in &wall_pts {
+                for w in wall_pts.iter().filter(|w| !hidden_by(**w, &turning)) {
                     cloud.push(Point3D::new(w.to_array()));
                 }
             }
@@ -774,7 +833,7 @@ mod tests {
         let tracker = tracker_with_ring(60.);
         let mut filter = laser_filter(TurntableConfig::default());
         let (part, wall, sent) = run_scene(&mut filter, &tracker, 200, true);
-        assert_eq!(wall, 0, "static wall points were passed on");
+        assert!(wall < 440 * 200 / 50, "static wall points were passed on: {wall} of {}", 440 * 200);
         assert_eq!(part, sent, "part points lost");
         // The control: nothing cropped lets the wall through.
         let mut open = laser_filter(TurntableConfig { line_crop: false, ..Default::default() });
@@ -793,7 +852,7 @@ mod tests {
         filter.line_region = Some(TurntableRegion { offset: 40., ..line_region() });
         let (part, wall, sent) = run_scene(&mut filter, &tracker, 200, true);
         assert_eq!(part, sent, "part points lost to a plane above the markers");
-        assert_eq!(wall, 0);
+        assert!(wall < 440 * 200 / 50, "{wall} wall points");
         assert!(filter.line_region.is_none(), "the shelf plane stayed");
     }
 
@@ -841,11 +900,11 @@ mod tests {
             got += filter.take_ready_lines().iter().map(|h| h.cloud.len()).sum::<usize>();
         }
         got += filter.drain_lines(usize::MAX).0.iter().map(|h| h.cloud.len()).sum::<usize>();
-        // A dense static row 160 mm out runs along the circle near its foot point: within the 4-8 mm
-        // tolerance of the object-frame voxels it overlays itself under the turn, so a few early
-        // points near the foot are kept (smeared by under 8 mm). The wall is gone otherwise.
-        println!("wall control: {got} of {} kept, {:?}", 60 * 180, filter.scenery_counts());
-        assert!(got < 60 * 180 / 30, "{got} wall points kept");
+        // Nothing turns in front of this row: a fixed stripe sees it as it sees the wall of a can
+        // wider than the ring of stickers, so it is kept (counted as undecided), not dropped.
+        let counts = filter.scenery_counts().expect("counts");
+        assert_eq!((got, counts.dropped_static), (60 * 180, 0), "{counts:?}");
+        assert_eq!(counts.undecided_revolution, 60 * 180, "{counts:?}");
     }
 
     #[test]
@@ -912,8 +971,8 @@ mod tests {
 
     #[test]
     fn points_at_the_axis_sweep_nothing_and_are_kept_without_markers() {
-        // No markers: the exempt circle is the 15 mm margin. A static pole at the axis is kept, one
-        // 100 mm away is not.
+        // No markers: the exempt circle is the 15 mm margin. A static pole at the axis is kept; one
+        // 100 mm away is kept too (nothing hides it), but counted as undecided.
         let tracker = scancraft_markers::MarkerTracker::with_fixed_map(Default::default(), scancraft_markers::MarkerMap::new());
         let mut filter = laser_filter(TurntableConfig::default());
         let (mut near, mut far) = (0, 0);
@@ -932,7 +991,9 @@ mod tests {
             far += h.cloud.points.iter().filter(|p| p.position[0] > 50.).count();
         }
         assert_eq!(near, 200);
-        assert_eq!(far, 0);
+        assert_eq!(far, 200);
+        let counts = filter.scenery_counts().expect("counts");
+        assert_eq!((counts.dropped_static, counts.undecided_revolution), (0, 200), "{counts:?}");
     }
 
     #[test]
@@ -1106,7 +1167,7 @@ mod tests {
             auto: None, exported_rgb_keyframes: 0,
             withhold_pose: false,
             pose_leads: false,
-            timing: None, dense_marker: None, pending: Vec::new(), last_fixed: None, previous_fixed: None, deferred_keyframes: Vec::new(),
+            timing: None, dense_marker: None, pending: Vec::new(), last_fixed: None, previous_fixed: None, line_pose: None, deferred_keyframes: Vec::new(),
         };
         let mut tracker = Tracker::new();
         let mut first: Option<(usize, Transform)> = None;
@@ -1129,7 +1190,7 @@ mod tests {
 
     #[test]
     fn without_turntable_mode_the_background_wins() {
-        let mut pipeline = crate::PassPipeline { depth: Box::new(OnDeviceDepth::new(150.0, 600.0)), pose: None, color: None, auto: None, exported_rgb_keyframes: 0, withhold_pose: false, pose_leads: false, timing: None, dense_marker: None, pending: Vec::new(), last_fixed: None, previous_fixed: None, deferred_keyframes: Vec::new() };
+        let mut pipeline = crate::PassPipeline { depth: Box::new(OnDeviceDepth::new(150.0, 600.0)), pose: None, color: None, auto: None, exported_rgb_keyframes: 0, withhold_pose: false, pose_leads: false, timing: None, dense_marker: None, pending: Vec::new(), last_fixed: None, previous_fixed: None, line_pose: None, deferred_keyframes: Vec::new() };
         let mut tracker = Tracker::new();
         let mut poses = Vec::new();
         for i in 0..12usize {

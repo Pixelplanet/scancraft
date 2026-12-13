@@ -553,6 +553,9 @@ pub struct Tracker {
     /// too sparse to align that has no fixed pose is counted as a frame without a pose instead of
     /// leaving the state as it was.
     pose_led: bool,
+    /// Set while a fragment of a frame is registered ([`Tracker::register_pose_led_fragment`]): a
+    /// fixed pose fuses it however few points it has.
+    small_fixed_ok: bool,
     /// Set while a frame is registered by `register_with_fusion`: the points that are fused (and
     /// kept as the keyframe's display points) when the frame becomes a keyframe, instead of the
     /// registered ones.
@@ -604,6 +607,7 @@ impl Tracker {
             seed_state: SeedState::None,
             track_only: false,
             pose_led: false,
+            small_fixed_ok: false,
             fusion_points: None,
             fusion_depth_mm: None,
             locating: false,
@@ -996,6 +1000,17 @@ impl Tracker {
         status
     }
 
+    /// [`register_pose_led`](Self::register_pose_led) for a part of a frame that was split (held
+    /// back for judgement, the rest released later): placed by a fixed marker pose, fused even
+    /// when it has under [`MIN_FIXED_SURFELS`] registration voxels and covers no long trace,
+    /// otherwise a frame cut in two would lose its small half silently.
+    pub fn register_pose_led_fragment(&mut self, frame: &PointCloud, hint: Option<PoseHint>) -> TrackingStatus {
+        self.small_fixed_ok = true;
+        let status = self.register_pose_led(frame, None, hint, true);
+        self.small_fixed_ok = false;
+        status
+    }
+
     /// A pose-led pass outputs only surface whose own observations came from spread-out
     /// viewpoints ([`POSE_LED_MIN_VIEW_SPREAD_MM`]). Done once per pass, also for a tracker
     /// rebuilt from saved keyframes (its model is re-evaluated); dense depth sources never come
@@ -1112,7 +1127,7 @@ impl Tracker {
             // A pose-led frame's pose comes from markers: what matters is that the trace covers
             // some surface, not that 10 voxels of it are filled.
             let long_trace = self.pose_led && trace_length(&oriented) >= laser_fusion_overrides().0;
-            if fixed && (source.len() >= MIN_FIXED_SURFELS || long_trace) {
+            if fixed && (source.len() >= MIN_FIXED_SURFELS || long_trace || (self.small_fixed_ok && !source.is_empty())) {
                 if self.registration_model.is_empty() {
                     return self.start_world(&oriented, &source, depth);
                 }

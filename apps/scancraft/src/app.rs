@@ -5840,6 +5840,24 @@ impl ScanCraftApp {
         }
     }
 
+    /// A turntable laser pass that kept many stripe points without being able to tell them from the
+    /// part (static scenery beyond the ring of markers looks like a surface of revolution to a fixed
+    /// stripe, and a stop early in the turn has too little evidence): the note says so, once the
+    /// capture record has the counts.
+    fn scenery_note(&self, id: u32) -> Option<String> {
+        let pass = self.passes.iter().find(|p| p.id == id)?;
+        let capture = pass.meta.capture.as_ref()?.lock().ok()?;
+        let s = capture.record.captures.last()?.scenery.as_ref()?;
+        let total = s.kept_undecided + s.kept_judged + s.dropped_static;
+        (total >= 2_000 && s.kept_undecided * 20 >= total).then(|| {
+            format!(
+                "{} of {} stripe points could not be told from the part, static scenery may be in the model (Clean: Plane Cut or Crop Box)",
+                thousands(s.kept_undecided as usize),
+                thousands(total as usize)
+            )
+        })
+    }
+
     fn recorded(p: &ScanPass) -> bool {
         p.meta.capture.as_ref().and_then(|c| c.lock().ok().map(|l| l.has_raw() && (l.raw_bytes() > 0 || l.recording_stats().iter().any(|s| s.max_queued_bytes.load(Ordering::Relaxed) > 0)))).unwrap_or(false)
     }
@@ -5885,11 +5903,26 @@ impl ScanCraftApp {
                 self.reveal_something(false);
             }
         }
+        // A pass that was empty when the capture stopped (its snapshot failed because the worker was
+        // still fusing, so it was kept for the final refresh) and still is, caught nothing.
+        if taken && before == Some(0) && after == Some(0) {
+            if let Some(p) = self.passes.iter().find(|p| p.id == id).filter(|p| !Self::recorded(p)) {
+                let pass = p.id;
+                self.passes.retain(|p| p.id != pass);
+                if let Some(hidden) = self.pending_final.remove(&id) {
+                    self.restore_hidden(&hidden);
+                }
+                self.reveal_something(false);
+            }
+        }
         self.next_generation += 1;
         if let (Some(b), Some(a)) = (before, after) {
             if a != b && self.status.starts_with("Capture stopped · ") {
                 self.say(Tone::Normal, format!("Capture stopped · {}", point_count(a)));
             }
+        }
+        if let Some(note) = self.scenery_note(id).filter(|_| self.status.starts_with("Capture stopped · ")) {
+            self.say(Tone::Warning, format!("{} · {note}", self.status));
         }
         taken
     }
@@ -5921,8 +5954,11 @@ impl ScanCraftApp {
         // Use the same decision to schedule both the projection and the refresh.
         // The worker can exit during this snapshot.
         let draining = finished.is_some_and(|id| self.scan_workers.running(id) > 0);
+        // The snapshot can fail while the worker holds the tracker (it fuses the frames it held
+        // back for judgement in chunks): an empty pass is then not known to be empty.
+        let mut snapshot = true;
         if let Some(id) = finished {
-            self.take_tracker_state(id, !draining);
+            snapshot = self.take_tracker_state(id, !draining);
             if let Some(pass) = self.passes.iter_mut().find(|p| p.id == id) {
                 use scancraft_driver::TurntableMode;
                 if pass.meta.scan_config.turntable_mode == TurntableMode::Auto {
@@ -5942,7 +5978,9 @@ impl ScanCraftApp {
                 pass.meta.included = false;
             }
         }
-        self.passes.retain(|p| p.layer.len() > 0 || Some(p.id) != finished || kept_empty);
+        // (Not decided while the worker still runs and the snapshot failed: the final refresh does.)
+        let undecided_empty = draining && !snapshot;
+        self.passes.retain(|p| p.layer.len() > 0 || Some(p.id) != finished || kept_empty || undecided_empty);
         // What the start hid for the new pass stays hidden (the user shows it again when wanted),
         // unless the pass is gone or kept without points for its raw recording: then the view is
         // as it was before the capture (an empty pass alone would leave the view empty).

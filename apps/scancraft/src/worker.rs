@@ -651,9 +651,56 @@ pub async fn scan_worker_in(
     // work while the mask is on).
     let ready = Arc::new(tokio::sync::Notify::new());
     let mut feed = FrameFeed::new((!map_capture && (!live_ai.is_enabled() || mask_off.is_some())).then(|| frame_pool(&pipeline, &ready)).flatten(), Some(ready));
+    // Frames held for judgement (a turntable laser pass) are fused once when the pass is paused,
+    // also when no frame comes any more (the driver drops the frames of a paused stream).
+    let mut pause_drained = false;
     let reason = loop {
         let waited = scancraft_core::prof::span("worker.wait_for_frame");
-        let Some(FeedFrame { mut frame, prepared, host_ms, received }) = feed.next(&mut frames, capture.as_ref()).await else {
+        if !paused.load(Ordering::Relaxed) {
+            pause_drained = false;
+        }
+        let next = if paused.load(Ordering::Relaxed) && !pause_drained {
+            tokio::select! {
+                next = feed.next(&mut frames, capture.as_ref()) => next,
+                _ = tokio::time::sleep(PAUSE_DRAIN_AFTER) => {
+                    pause_drained = true;
+                    if let Some((points, keyframes)) = flush_in_chunks(&mut pipeline, &tracker, capture.as_ref()).await {
+                        carried_points.extend(points);
+                        carried_keyframes.extend(keyframes);
+                        if !carried_points.is_empty() || !carried_keyframes.is_empty() {
+                            let update = ScanUpdate {
+                                auto_turntable: std::mem::take(&mut carried_switch),
+                                ir_image: None,
+                                depth_image: None,
+                                color_image: None,
+                                distance_mm: None,
+                                tracking: None,
+                                new_points: std::mem::take(&mut carried_points),
+                                keyframes: std::mem::take(&mut carried_keyframes),
+                                rgb_keyframes: std::mem::take(&mut carried_rgb_keyframes),
+                                ai_mask_overlay: None,
+                                ai_status: None,
+                                color_frame_index: None,
+                                overlay: None,
+                                rates: None,
+                                track_basis: carried_basis.take(),
+                            };
+                            if let Err(mpsc::error::TrySendError::Full(update)) = ui.try_send(update) {
+                                carried_switch = update.auto_turntable;
+                                carried_basis = update.track_basis;
+                                carried_points = update.new_points;
+                                carried_keyframes = update.keyframes;
+                                carried_rgb_keyframes = update.rgb_keyframes;
+                            }
+                        }
+                    }
+                    continue;
+                }
+            }
+        } else {
+            feed.next(&mut frames, capture.as_ref()).await
+        };
+        let Some(FeedFrame { mut frame, prepared, host_ms, received }) = next else {
             break WorkerEndReason::StreamEnded;
         };
         drop(waited);
@@ -970,8 +1017,7 @@ pub async fn scan_worker_in(
                 // Paused: a frame still waiting for its marker pose is fused now (placed by the
                 // motion before the pause), so it is a frame the user can see and discard while
                 // paused instead of one fused after the frames were discarded.
-                let Ok(mut tracker) = tracker.lock() else { break WorkerEndReason::Failed };
-                let (points, keyframes) = flush_late_fusion(&mut pipeline, &mut tracker, capture.as_ref());
+                let Some((points, keyframes)) = flush_in_chunks(&mut pipeline, &tracker, capture.as_ref()).await else { break WorkerEndReason::Failed };
                 new_points = points;
                 carried_keyframes.extend(keyframes);
             }
@@ -1036,16 +1082,7 @@ pub async fn scan_worker_in(
     // record counts them here.) A turntable laser pass can hold hundreds of stripe frames: they
     // are fused in chunks, the tracker's lock let go between them, so a stop never blocks the
     // interface (the tracker's state readers) for the whole burst.
-    loop {
-        let more = {
-            let Ok(mut t) = tracker.lock() else { break };
-            flush_late_fusion_chunk(&mut pipeline, &mut t, capture.as_ref(), FLUSH_CHUNK_FRAMES).2
-        };
-        if !more {
-            break;
-        }
-        std::thread::yield_now();
-    }
+    flush_in_chunks(&mut pipeline, &tracker, capture.as_ref()).await;
     if let (Some((c, seg)), Some(counts)) = (capture.as_ref(), pipeline.scenery_counts()) {
         if let Ok(mut log) = c.lock() {
             if let Some(s) = log.record.captures.get_mut(*seg) {
@@ -1102,28 +1139,39 @@ fn log_late_keyframes(
     late.iter().filter_map(|&(_, id)| tracker.keyframes().iter().find(|k| k.id == id)).map(KeyframeInfo::of).collect()
 }
 
-/// Fuses marker-placed depth still waiting for the next marker pose (`PassPipeline::flush_deferred`,
-/// at a pause and at the end) and counts it in the capture record: its new points in the session's
-/// fused points and on the session's last row, its keyframe on its own row. Returns the new points
-/// (coloured) and keyframes for the interface.
-fn flush_late_fusion(
-    pipeline: &mut scancraft_pipeline::PassPipeline,
-    tracker: &mut scancraft_slam::Tracker,
-    capture: Option<&(crate::capture::SharedCapture, usize)>,
-) -> (Vec<scancraft_core::Point3D>, Vec<KeyframeInfo>) {
-    let mut out = (Vec::new(), Vec::new());
-    loop {
-        let (points, keyframes, more) = flush_late_fusion_chunk(pipeline, tracker, capture, usize::MAX);
-        out.0.extend(points);
-        out.1.extend(keyframes);
-        if !more {
-            return out;
-        }
-    }
-}
-
 /// Stripe frames fused per step of the pass's end (about 20 ms each at 2000 points).
 const FLUSH_CHUNK_FRAMES: usize = 24;
+
+/// Between two chunks the worker waits this long with the tracker's lock let go: a std mutex does
+/// not hand over to a waiting thread on `yield_now`, so the interface's `lock()` (a stop, a save)
+/// would wait through the whole burst.
+const FLUSH_CHUNK_PAUSE: std::time::Duration = std::time::Duration::from_millis(2);
+
+/// A paused pass with no frame arriving fuses the frames it holds after this long.
+const PAUSE_DRAIN_AFTER: std::time::Duration = std::time::Duration::from_millis(150);
+
+/// [`flush_late_fusion_chunk`] until nothing is left, the tracker's lock taken for one chunk at a
+/// time. `None` if the tracker's lock is poisoned.
+async fn flush_in_chunks(
+    pipeline: &mut scancraft_pipeline::PassPipeline,
+    tracker: &SharedTracker,
+    capture: Option<&(crate::capture::SharedCapture, usize)>,
+) -> Option<(Vec<scancraft_core::Point3D>, Vec<KeyframeInfo>)> {
+    let mut out = (Vec::new(), Vec::new());
+    loop {
+        let more = {
+            let mut t = tracker.lock().ok()?;
+            let (points, keyframes, more) = flush_late_fusion_chunk(pipeline, &mut t, capture, FLUSH_CHUNK_FRAMES);
+            out.0.extend(points);
+            out.1.extend(keyframes);
+            more
+        };
+        if !more {
+            return Some(out);
+        }
+        tokio::time::sleep(FLUSH_CHUNK_PAUSE).await;
+    }
+}
 
 /// [`flush_late_fusion`] for at most `max_frames` held stripe frames; the last value says whether
 /// more are left.

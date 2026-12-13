@@ -713,6 +713,9 @@ pub struct PassPipeline {
     /// The last fixed marker pose and its time stamp, and the one before it.
     last_fixed: Option<(Transform, u64)>,
     previous_fixed: Option<(Transform, u64)>,
+    /// The latest fixed marker pose of a stripe pass that holds its frames back (the tracker's
+    /// pose is put back on it after old frames were fused).
+    line_pose: Option<Transform>,
     /// Keyframes that waiting frames became when they were fused: (frame index, keyframe id)
     /// ([`take_deferred_keyframes`](Self::take_deferred_keyframes)).
     deferred_keyframes: Vec<(u64, u64)>,
@@ -953,7 +956,8 @@ impl PassPipeline {
             if let Some(markers) = markers {
                 self.depth.observe_line_support(markers);
             }
-            if let (Some(_), Some(markers), Some(h)) = (region, markers, hint.filter(|h| h.kind == HintKind::Fixed)) {
+            let fixed = hint.filter(|h| h.kind == HintKind::Fixed);
+            if let (Some(_), Some(markers), Some(h)) = (region, markers, fixed) {
                 self.depth.crop_lines(&mut geometry.cloud, markers, h.pose, fuse, frame.frame_index);
                 let ready = self.depth.take_ready_lines();
                 self.fuse_held_lines(ready, tracker);
@@ -961,8 +965,15 @@ impl PassPipeline {
                 // released) leave the tracker's pose behind, or where an old frame was fused: it
                 // follows this frame's marker pose, which the estimator takes as `last_pose` for
                 // the next one (a stale one never matched a moving scanner again).
-                tracker.note_pose(h.pose);
+                self.follow_marker_pose(tracker, h.pose);
             } else {
+                // Before the capture volume is known nothing is cropped or held, but the fixed
+                // marker pose is still followed (the next estimate takes it as `last_pose`: with
+                // the pose left at the origin a moving scanner and a fixed marker map never matched
+                // again and the pass fused nothing).
+                if let Some(h) = fixed {
+                    self.follow_marker_pose(tracker, h.pose);
+                }
                 // ICP may recover a weak pose from the part, never from the
                 // uncropped scene. No region means no geometry at all.
                 geometry = FrameGeometry { cloud: self.depth.crop_unplaced_lines(&geometry.cloud), depth: None };
@@ -1078,6 +1089,12 @@ impl PassPipeline {
         status
     }
 
+    /// The tracker's pose follows a fixed marker pose of a stripe pass that holds its frames back.
+    fn follow_marker_pose(&mut self, tracker: &mut Tracker, pose: Transform) {
+        tracker.note_pose(pose);
+        self.line_pose = Some(pose);
+    }
+
     /// Places and fuses the waiting frames ([`depth_timing::place`]); returns the status of the
     /// last fresh (own IR pair) frame among them that was registered.
     fn place_pending(&mut self, next: Option<(Transform, u64)>, tracker: &mut Tracker) -> Option<TrackingStatus> {
@@ -1120,8 +1137,11 @@ impl PassPipeline {
     /// lets go of it between the steps, so a stop with hundreds of frames held does not block the
     /// interface in one burst). `waited` is set when anything was fused.
     pub fn flush_deferred_chunk(&mut self, tracker: &mut Tracker, max_frames: usize, waited: &mut bool) -> Option<bool> {
-        let back_to = tracker.current_pose;
-        let had_model = tracker.has_model();
+        // A stripe pass: the pose is put back on the latest marker pose, not on where the tracker
+        // was (it may be a frame fused by the previous chunk: the first one of an early stop starts
+        // the model at an old pose, and a later chunk would restore that).
+        let back_to = self.line_pose.unwrap_or(tracker.current_pose);
+        let had_model = tracker.has_model() || self.line_pose.is_some();
         let mut did = false;
         if !self.pending.is_empty() {
             self.place_pending(None, tracker);
@@ -1155,7 +1175,12 @@ impl PassPipeline {
     /// Fuses frames of stripes a turntable pass held back, each at the pose of its own frame.
     fn fuse_held_lines(&mut self, lines: Vec<turntable::HeldLines>, tracker: &mut Tracker) {
         for held in lines {
-            let status = tracker.register_pose_led(&held.cloud, None, Some(PoseHint { pose: held.pose, kind: HintKind::Fixed }), true);
+            let hint = Some(PoseHint { pose: held.pose, kind: HintKind::Fixed });
+            let status = if held.fragment && !held.cloud.is_empty() {
+                tracker.register_pose_led_fragment(&held.cloud, hint)
+            } else {
+                tracker.register_pose_led(&held.cloud, None, hint, true)
+            };
             if let Some(id) = status.keyframe {
                 self.deferred_keyframes.push((held.frame, id));
             }
@@ -1414,6 +1439,7 @@ pub fn pipeline_with(config: &ScanConfig, min_mm: f32, max_mm: f32, options: &Pi
         pending: Vec::new(),
         last_fixed: None,
         previous_fixed: None,
+        line_pose: None,
         deferred_keyframes: Vec::new(),
     })
 }
