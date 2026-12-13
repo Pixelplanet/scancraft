@@ -1245,7 +1245,7 @@ fn print_scene_measurement(pass: u32, session: usize, pipeline: &scancraft_pipel
     let lost = rows.iter().filter(|r| r.segment == session as u32 && r.state == "lost").count();
     let spans = principal_spans(&points);
     let scene = match pipeline.scenery_report(&points) {
-        Some(r) => format!("below table plane {} | static in table frame {} | turned {:.0} deg over {} angles{}", r.below_table, r.static_in_table_frame, r.turn_deg, r.angles_seen, if r.axis_known { "" } else { " (axis unknown)" }),
+        Some(r) => format!("below table plane {} | static in table frame {} | turned {:.0} deg over {} angles{} | judged: dropped {} kept {} undecided {} (evidence {}, revolution {})", r.below_table, r.static_in_table_frame, r.turn_deg, r.angles_seen, if r.axis_known { "" } else { " (axis unknown)" }, r.counts.dropped_static, r.counts.kept_judged, r.counts.kept_undecided, r.counts.undecided_evidence, r.counts.undecided_revolution),
         None => "below table plane - | static in table frame - (no turntable laser evidence)".into(),
     };
     eprintln!(

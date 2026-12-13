@@ -193,6 +193,24 @@ pub struct FrameCounts {
     pub fused_points: u64,
 }
 
+/// How the stripe points of a turntable laser pass were judged against static scenery
+/// (`scancraft_pipeline::scenery::SceneryCounts`): points dropped as static, points kept without a
+/// decision (a stop early in the turn, a limit, a surface of revolution), points kept on evidence.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SceneryRecord {
+    pub dropped_static: u64,
+    /// Kept although nothing proved them part of the object: the sum of the next two.
+    pub kept_undecided: u64,
+    /// ... too little evidence (few angles seen, an early stop, a step turntable).
+    pub undecided_evidence: u64,
+    /// ... a surface round the axis a fixed stripe cannot tell from scenery.
+    pub undecided_revolution: u64,
+    pub kept_judged: u64,
+    /// Times the evidence maps were reset at their size limit.
+    pub evidence_resets: u64,
+}
+
 /// Frames held back by the live AI mask, grouped by reason.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -295,6 +313,9 @@ pub struct CaptureSegment {
     pub frames: FrameCounts,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub live_ai_summary: Option<LiveAiSummary>,
+    /// How a turntable laser pass judged its stripe points (`None`: other passes).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scenery: Option<SceneryRecord>,
     pub events: Vec<CaptureEvent>,
     /// Live AI masking: frames that moved the tracker without being fused have no row in the
     /// tracking log; this is their colour pairing, `(device time stamp, colour frame time stamp

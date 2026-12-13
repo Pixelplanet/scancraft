@@ -1032,10 +1032,36 @@ pub async fn scan_worker_in(
     // (`scancraft_pipeline::depth_timing`), and laser lines write the marker-verified pairings
     // they collected since the last save (and apply a refinement still running), so nothing
     // collected is lost.
-    if let Ok(mut t) = tracker.lock() {
-        // (The app takes the pass's points and keyframes from the tracker at the end; the capture
-        // record counts them here.)
-        flush_late_fusion(&mut pipeline, &mut t, capture.as_ref());
+    // (The app takes the pass's points and keyframes from the tracker at the end; the capture
+    // record counts them here.) A turntable laser pass can hold hundreds of stripe frames: they
+    // are fused in chunks, the tracker's lock let go between them, so a stop never blocks the
+    // interface (the tracker's state readers) for the whole burst.
+    loop {
+        let more = {
+            let Ok(mut t) = tracker.lock() else { break };
+            flush_late_fusion_chunk(&mut pipeline, &mut t, capture.as_ref(), FLUSH_CHUNK_FRAMES).2
+        };
+        if !more {
+            break;
+        }
+        std::thread::yield_now();
+    }
+    if let (Some((c, seg)), Some(counts)) = (capture.as_ref(), pipeline.scenery_counts()) {
+        if let Ok(mut log) = c.lock() {
+            if let Some(s) = log.record.captures.get_mut(*seg) {
+                s.scenery = Some(scancraft_io::capture::SceneryRecord {
+                    dropped_static: counts.dropped_static,
+                    kept_undecided: counts.kept_undecided,
+                    undecided_evidence: counts.undecided_evidence,
+                    undecided_revolution: counts.undecided_revolution,
+                    kept_judged: counts.kept_judged,
+                    evidence_resets: counts.evidence_resets as u64,
+                });
+            }
+        }
+        if counts.kept_undecided > 0 {
+            log::info!("turntable laser pass: {} stripe points kept without a decision ({} too little evidence, {} on a surface round the axis), {} dropped as static", counts.kept_undecided, counts.undecided_evidence, counts.undecided_revolution, counts.dropped_static);
+        }
     }
     pipeline.finish();
     if let Some((c, seg)) = capture.as_ref() {
@@ -1085,8 +1111,32 @@ fn flush_late_fusion(
     tracker: &mut scancraft_slam::Tracker,
     capture: Option<&(crate::capture::SharedCapture, usize)>,
 ) -> (Vec<scancraft_core::Point3D>, Vec<KeyframeInfo>) {
-    if !pipeline.flush_deferred(tracker) {
-        return (Vec::new(), Vec::new());
+    let mut out = (Vec::new(), Vec::new());
+    loop {
+        let (points, keyframes, more) = flush_late_fusion_chunk(pipeline, tracker, capture, usize::MAX);
+        out.0.extend(points);
+        out.1.extend(keyframes);
+        if !more {
+            return out;
+        }
+    }
+}
+
+/// Stripe frames fused per step of the pass's end (about 20 ms each at 2000 points).
+const FLUSH_CHUNK_FRAMES: usize = 24;
+
+/// [`flush_late_fusion`] for at most `max_frames` held stripe frames; the last value says whether
+/// more are left.
+fn flush_late_fusion_chunk(
+    pipeline: &mut scancraft_pipeline::PassPipeline,
+    tracker: &mut scancraft_slam::Tracker,
+    capture: Option<&(crate::capture::SharedCapture, usize)>,
+    max_frames: usize,
+) -> (Vec<scancraft_core::Point3D>, Vec<KeyframeInfo>, bool) {
+    let mut waited = false;
+    let more = pipeline.flush_deferred_chunk(tracker, max_frames, &mut waited).unwrap_or(false);
+    if !waited {
+        return (Vec::new(), Vec::new(), more);
     }
     let mut points = tracker.take_new_points();
     pipeline.colorize(&mut points);
@@ -1101,7 +1151,7 @@ fn flush_late_fusion(
         }
     }
     let keyframes = log_late_keyframes(pipeline, tracker, capture);
-    (points, keyframes)
+    (points, keyframes, more)
 }
 
 /// One processed frame into the pass's tracking log and frame counts.
