@@ -121,8 +121,7 @@ fn run_pipeline(mut pipeline: PassPipeline, scene: &Scene) -> Run {
             last = None;
             run = Run::default();
         }
-        let Some(status) = status else { if std::env::var_os("SCENERY_FRAMES").is_some() { eprintln!("frame {} no status", frame.frame_index); } continue };
-        if std::env::var_os("SCENERY_FRAMES").is_some() { eprintln!("frame {} {:?} without points {} model {}", frame.frame_index, status.state, status.pose_without_points, tracker.has_model()); }
+        let Some(status) = status else { continue };
         if let Some(o) = pipeline.overlay().filter(|o| o.sets.is_some() || o.two_groups) {
             run.overlay = Some(o);
         }
@@ -142,9 +141,6 @@ fn run_pipeline(mut pipeline: PassPipeline, scene: &Scene) -> Run {
             continue;
         }
         run.tracked += 1;
-        if std::env::var_os("SCENERY_FRAMES").is_some() {
-            eprintln!("frame {} state {:?} kf {:?} model {} fused {}", frame.frame_index, status.state, status.keyframe, tracker.has_model(), tracker.fused_points().len());
-        }
         let (t0, p0) = *first.get_or_insert((*t, status.current_pose));
         let want = compose(&t0.inverse(), t);
         let got = compose(&p0.inverse(), &status.current_pose);
@@ -152,9 +148,6 @@ fn run_pipeline(mut pipeline: PassPipeline, scene: &Scene) -> Run {
         run.max_rot_deg = run.max_rot_deg.max(rot);
         run.max_trans_mm = run.max_trans_mm.max(trans);
         if rot > 1.0 || trans > 5.0 {
-            if std::env::var_os("SCENERY_DEBUG").is_some() {
-                eprintln!("bad pose at frame {}: {rot:.1} deg {trans:.1} mm, state {:?}, without points {}, model {}", frame.frame_index, status.state, status.pose_without_points, tracker.has_model());
-            }
             run.bad += 1;
         }
         last = Some((want, got));
@@ -506,7 +499,6 @@ const TABLE_LEVEL_LIMIT: f32 = 0.05;
 fn assert_part_kept_with_limits(name: &str, motion: MockMotion, frames: u64, scenery: bool, max_off: f32, max_loss: f32, max_level: f32) -> (Run, Run) {
     let s = scene(motion, frames);
     let open = laser_pass(&s, false);
-    scancraft_pipeline::scenery::DEBUG_STATIC.lock().unwrap().clear();
     let cut = laser_pass(&s, true);
     let surface = MockDevice::part_surface(motion.part, 2.0);
     let (open_cover, cut_cover) = (coverage(&open.fused, &surface, 2.5), coverage(&cut.fused, &surface, 2.5));
@@ -522,49 +514,6 @@ fn assert_part_kept_with_limits(name: &str, motion: MockMotion, frames: u64, sce
         "{name}: tracked {}/{} | part coverage uncropped {:.1} % cropped {:.1} % ({} / {} points) | off the turning surfaces: uncropped {:.2} % cropped {:.3} %",
         cut.tracked, open.tracked, 100. * open_cover, 100. * cut_cover, cut.fused.len(), open.fused.len(), 100. * open_off, 100. * cut_off
     );
-    {
-        let off: Vec<&Vec3> = cut.fused.iter().filter(|p| MockDevice::part_distance(motion.part, **p).is_none_or(|d| d > 3.0)).collect();
-        let low = off.iter().filter(|p| p.z < -3.0).count();
-        let outside = off.iter().filter(|p| p.truncate().length() > 140.0).count();
-        println!("{name}: off-surface cropped {} points: {low} below z -3, {outside} beyond 140 mm from the axis, {} others", off.len(), off.len() - low);
-        if std::env::var_os("SCENERY_DEBUG").is_some() {
-            let mut hist = std::collections::BTreeMap::new();
-            for p in &off {
-                *hist.entry(((p.truncate().length() / 20.0) as i32 * 20, (p.z / 5.0).floor() as i32 * 5)).or_insert(0) += 1;
-            }
-            println!("{name}: off-surface by (radius, z): {hist:?}");
-        }
-    }
-    if std::env::var_os("SCENERY_DEBUG").is_some() {
-        // Static verdicts on the part: needs the object frame = turntable frame of frame 1 (the first fused pose).
-        let dbg = scancraft_pipeline::scenery::DEBUG_STATIC.lock().unwrap();
-        let mut hist = std::collections::BTreeMap::new();
-        for (o, bin, hits, far, free) in dbg.iter() {
-            let q = cut.to_turntable.transform_point3(*o);
-            if MockDevice::part_distance(motion.part, q).is_some_and(|d| d <= 3.0) {
-                *hist.entry(((q.truncate().length() / 20.0) as i32 * 20, (q.z / 10.0) as i32 * 10, *far, *hits, *free)).or_insert(0) += 1;
-            }
-        }
-        println!("{name}: part points judged static by (radius, z, far, hits, free): {hist:?} of {} static verdicts", dbg.len());
-        let grid = |fused: &[Vec3]| {
-            let mut g: std::collections::HashSet<[i32; 3]> = std::collections::HashSet::new();
-            for p in fused {
-                g.insert([(p.x / 2.5).floor() as i32, (p.y / 2.5).floor() as i32, (p.z / 2.5).floor() as i32]);
-            }
-            g
-        };
-        let (go, gc) = (grid(&open.fused), grid(&cut.fused));
-        let near = |g: &std::collections::HashSet<[i32; 3]>, q: Vec3| {
-            let c = [(q.x / 2.5).floor() as i32, (q.y / 2.5).floor() as i32, (q.z / 2.5).floor() as i32];
-            (-1..=1).any(|a| (-1..=1).any(|b| (-1..=1).any(|d| g.contains(&[c[0] + a, c[1] + b, c[2] + d]))))
-        };
-        let lost: Vec<&Vec3> = surface.iter().filter(|q| near(&go, **q) && !near(&gc, **q)).collect();
-        let mut hist = std::collections::BTreeMap::new();
-        for q in &lost {
-            *hist.entry(((q.truncate().length() / 20.0) as i32 * 20, (q.z / 10.0) as i32 * 10)).or_insert(0) += 1;
-        }
-        println!("{name}: {} surface points lost by the crop, by (radius, z): {hist:?}", lost.len());
-    }
     // (A step turntable repeats its frames between the steps: one in `turn_every` is processed.)
     let every = motion.turn_every.max(1) as usize;
     let min_cover = if every > 1 { 0.03 } else { 0.15 };

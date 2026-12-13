@@ -14,40 +14,50 @@
 //!   hit angles. A point of the part lands in the same object voxel whenever it is seen again (a
 //!   moving scanner sees it from many angles), a static point lands in a new one each time.
 //!
-//! A point is **static** only if all of these hold:
+//! A point is **static** only if all of these hold (checked in this order, [`Watch::verdict`]):
 //!
-//! 1. its table voxel was hit at three or more angles, one at least [`MIN_FAR_BINS`] (80 degrees)
-//!    from the point's own, and the turn moved it at least 8 mm (`r * (far - 1) * 10 degrees`: points
-//!    at the axis sweep nothing and are kept);
-//! 2. it is **not consistent in the object frame**: its object voxel was not hit at three or more
-//!    angles spread over 40 degrees or more (a part seen from several sides, a surface of
-//!    revolution seen by a moving stripe);
-//! 3. it is **persistent**: the voxel was seen empty (a ray went through it) at no more than a
+//! 1. its table voxel was hit at three or more angles, one at least [`MIN_FAR_BINS`] (120 degrees)
+//!    from the point's own: less is **undecided** (too little evidence: an early stop, a step
+//!    turntable before its third step, a pass that has not turned far);
+//! 2. it is not at the axis (30 mm, or swept less than 8 mm over the evidence: no evidence either
+//!    way) and not inside the **safety circle** (the turning markers' farthest distance from the
+//!    axis + 15 mm). The circle is kept, not designed: without it a round box part lost 5 points
+//!    of coverage and the platter top (which a fixed stripe sees as static) was cut; it costs only
+//!    scenery inside the ring of stickers, which the Clean tools remove;
+//! 3. it is **not consistent in the object frame**: its object voxel was hit at three or more
+//!    separate runs of angles, or in one run of nine bins (90 degrees) or more (a part seen again
+//!    after turns, or all along; a plane wall's mirror image in the object frame gives two runs
+//!    and a few degrees at most);
+//! 4. it is **persistent**: the voxel was seen empty (a ray went through it) at no more than a
 //!    quarter as many angles as it was hit. A part that turns through the voxel leaves it empty
 //!    again, scenery never does (this replaces the 60 % share of all visited angles of round 4: a
 //!    wall the part hides for most of the turn is persistent too, it is just not seen);
-//! 4. **the surface is not confirmed to be one of revolution**: a disc, a flange, a cylinder wall,
+//! 5. **the surface is not confirmed to be one of revolution**: a disc, a flange, a cylinder wall,
 //!    the platter and the table top are surfaces of revolution about the axis: fused into the
 //!    object frame they come out right, and one stripe cannot tell them from a wall. The ring a
 //!    point sweeps (same distance from the axis and height, 4 mm buckets) is looked at: hits on it
 //!    in [`RING_MIN_RUNS`] or more separate places (12 degree sectors) say the surface goes round, and
-//!    the point is kept. A plane wall meets a ring in two places at most (a mirror pair).
+//!    the point is kept as **undecided**. A plane wall meets a ring in two places at most.
 //!
-//! Everything else is kept; points with too little evidence (fewer than three angles, or none
-//! 80 degrees away) or that scenery and a surface of revolution share are **undecided**: kept and
-//! counted ([`SceneryCounts`]), never dropped.
+//! What no rule can do (measured, the report's round 5): a surface of revolution that a thin fixed
+//! stripe meets in one or two places only (the 12 mm side wall of a flange wider than the
+//! sticker ring) looks like a wall, and is judged static.
+//!
+//! Everything else is kept; undecided points are kept and counted ([`SceneryCounts`]), never
+//! dropped. `is_turning` (a frame without a marker pose, which may help a weak pose) accepts only
+//! what the free-space or object-frame evidence proves turning.
 //!
 //! Frames are held back until the turntable has turned [`HOLD_TURN_RAD`] since them and the evidence
 //! reaches [`MIN_FAR_BINS`] from their angle (or [`HOLD_MAX_FRAMES`] / [`HOLD_MAX_POINTS`] are
-//! held), then judged by all the evidence collected so far and fused at their own pose.
+//! held: the caps judge by the evidence there is, they do not skip the judgement), then judged by
+//! all the evidence collected so far and fused at their own pose. A stop or pause drains the rest
+//! the same way, in chunks. The maps are bounded ([`MAX_CELLS`] voxels; at the limit all of them,
+//! the ring index and the angle poses are reset and refilled from the held frames).
 
 use glam::{Vec2, Vec3};
 use scancraft_core::{Point3D, PointCloud, Transform};
 use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
-
-#[doc(hidden)]
-pub static DEBUG_STATIC: std::sync::Mutex<Vec<(Vec3, u32, u32, u32, u32)>> = std::sync::Mutex::new(Vec::new());
 
 const BINS: u32 = 36;
 const BIN_RAD: f32 = std::f32::consts::TAU / BINS as f32;
@@ -236,7 +246,7 @@ pub(crate) enum KeepWhy {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum UndecidedWhy {
-    /// Axis unknown, fewer than three angles, or none 80 degrees away.
+    /// Axis unknown, fewer than three angles, or none 120 degrees away.
     Evidence,
     /// Persistent and static-looking, but the ring says it may be a surface of revolution.
     Revolution,
@@ -320,15 +330,6 @@ pub(crate) struct Watch {
     counts: SceneryCounts,
     /// How far from the axis the turning markers reach, plus the margin.
     marker_reach: f32,
-    dbg: [u64; 8],
-}
-
-impl Drop for Watch {
-    fn drop(&mut self) {
-        if std::env::var_os("SCENERY_DEBUG").is_some() {
-            eprintln!("  outer points (r>140): static {} | evidence {} revolution {} | axis {} object {} notpersist {} | other {}", self.dbg[0], self.dbg[1], self.dbg[2], self.dbg[3], self.dbg[4], self.dbg[5], self.dbg[6]);
-        }
-    }
 }
 
 impl Watch {
@@ -355,7 +356,6 @@ impl Watch {
             held_points: 0,
             counts: SceneryCounts::default(),
             marker_reach: 0.0,
-            dbg: [0; 8],
         }
     }
 
@@ -626,15 +626,6 @@ impl Watch {
                     continue;
                 }
                 let v = self.verdict(*t, Some(h.pose.transform_point3(Vec3::from(p.position))), h.bin);
-                if self.radial(*t).is_some_and(|r| r > 140.0) {
-                    let i = match v { Verdict::Static => 0, Verdict::Undecided(UndecidedWhy::Evidence) => 1, Verdict::Undecided(UndecidedWhy::Revolution) => 2, Verdict::Keep(KeepWhy::AtAxis) => 3, Verdict::Keep(KeepWhy::ObjectFrame) => 4, Verdict::Keep(KeepWhy::NotPersistent) => 5, Verdict::Keep(KeepWhy::MarkerReach) => 6 };
-                    self.dbg[i] += 1;
-                }
-                if v == Verdict::Static && std::env::var_os("SCENERY_DEBUG").is_some() {
-                    let o = h.pose.transform_point3(Vec3::from(p.position));
-                    let mask = self.mask_near(*t);
-                    DEBUG_STATIC.lock().unwrap().push((o, h.bin, mask.count_ones(), far_of(mask, h.bin), self.cells.get(&key(cell_of(*t))).map_or(0, |c| c.free.count_ones())));
-                }
                 match v {
                     Verdict::Static => self.counts.dropped_static += 1,
                     Verdict::Undecided(why) => {

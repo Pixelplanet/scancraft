@@ -868,6 +868,28 @@ mod tests {
     }
 
     #[test]
+    fn the_frame_cap_judges_the_oldest_frames_and_counts_what_it_could_not_decide() {
+        // A turntable that does not turn: the cap releases frames, judged by the evidence there
+        // is (none), so every point is kept and counted as undecided, none dropped silently.
+        let tracker = tracker_with_ring(60.);
+        let mut filter = laser_filter(TurntableConfig::default());
+        let (mut released, frames) = (0usize, crate::scenery::HOLD_MAX_FRAMES + 100);
+        for k in 0..frames {
+            let mut c = PointCloud::new();
+            for x in [-30., 0., 30.] {
+                c.push(Point3D::new([x, 460., 20.]));
+            }
+            filter.crop_lines(&mut c, &tracker, pose_at(0.), true, k as u64);
+            released += filter.take_ready_lines().iter().map(|h| h.cloud.len()).sum::<usize>();
+        }
+        assert!(released >= 3 * 99, "the cap released only {released} points");
+        let counts = filter.scenery_counts().expect("counts");
+        assert_eq!((counts.dropped_static, counts.kept_undecided as usize), (0, released), "{counts:?}");
+        let rest: usize = filter.drain_lines(usize::MAX).0.iter().map(|h| h.cloud.len()).sum();
+        assert_eq!(released + rest, 3 * frames);
+    }
+
+    #[test]
     fn what_is_inside_the_ring_of_turning_markers_is_never_judged_static() {
         // A static disc of points 30 mm from the axis looks like a surface of revolution: kept.
         let tracker = tracker_with_ring(60.);
@@ -934,6 +956,24 @@ mod tests {
         let mut wall = laser_filter(TurntableConfig::default());
         wall.region = Some(TurntableRegion { normal: -Vec3::Y, offset: -600., ..line_region() });
         assert_eq!(spread(&mut wall).len(), 4);
+    }
+
+    #[test]
+    fn the_safety_radius_is_generous_and_a_plane_not_from_table_stickers_cuts_nothing() {
+        // A long part (350 mm from the axis) is within the default bound, 450 mm is not.
+        let filter = laser_filter(TurntableConfig::default());
+        let plane = line_region();
+        let up = AXIS + Vec3::Z * 20.;
+        assert!(filter.line_keeps(&plane, up, Some(350.)));
+        assert!(!filter.line_keeps(&plane, up, Some(450.)));
+        // The given plane (`with_region`) is trusted; the stripes' own estimate is not: a point
+        // under it passes.
+        assert!(!filter.line_keeps(&plane, AXIS - Vec3::Z * 10., Some(100.)));
+        let mut estimated = TurntableFilter::new(Box::new(OnDeviceDepth::new(150., 600.)), TurntableConfig::default());
+        estimated.region = Some(plane);
+        estimated.defer_lines();
+        assert!(estimated.line_keeps(&plane, AXIS - Vec3::Z * 10., Some(100.)), "an estimated plane cuts nothing");
+        assert!(!estimated.line_keeps(&plane, AXIS + Vec3::Z * 1000., Some(100.)), "the height bound still holds");
     }
 
     #[test]
