@@ -671,7 +671,7 @@ pub struct ScanCraftApp {
     pub(crate) scan_workers: Arc<crate::worker::ScanWorkers>,
     /// Passes whose capture was stopped while their scan worker still ran: the worker's last
     /// frame is taken into the pass when it ends (`refresh_finished_pass`).
-    pub(crate) pending_final: std::collections::HashSet<u32>,
+    pub(crate) pending_final: std::collections::HashMap<u32, HiddenForCapture>,
     /// Set when Stop is pressed while the capture is still starting. The stop can reach the
     /// scanner before the start does (both wait for the device lock, in no fixed order); the
     /// start task stops the stream it just started when the flag is set, so a stop always
@@ -1513,7 +1513,7 @@ impl ScanCraftApp {
         if !self.manual_point_shading && self.point_shading == PointShading::Lit
             && self.capture == Capture::Idle && self.object_picking.is_none() && self.shown_proposal().is_none() {
             let mut shown = self.passes.iter().filter(|p| p.layer.visible && p.layer.len() > 0);
-            if shown.next().is_some_and(|p| !p.rgb_keyframes.is_empty() && p.layer.pending_colour.is_none()) && shown.next().is_none() {
+            if shown.next().is_some_and(|p| !p.rgb_keyframes.is_empty() && !self.pending_final.contains_key(&p.id) && p.layer.pending_colour.is_none()) && shown.next().is_none() {
                 return PointShading::Vertex;
             }
         }
@@ -3824,6 +3824,12 @@ impl ScanCraftApp {
                     None
                 }
             }
+            Tool::Reconstruct | Tool::MakeSolid | Tool::Export(ExportFormat::PlyCloud)
+                if !self.working_is_merged() && self.input_passes().any(|p| p.layer.pending_colour.is_some()
+                    || (!p.rgb_keyframes.is_empty() && self.pending_final.contains_key(&p.id))) =>
+            {
+                Some("Waiting for scanner colour")
+            }
             Tool::Reconstruct | Tool::MakeSolid => (self.working_len() == 0).then_some("No points to work on: scan first"),
             Tool::IsolateObject => {
                 if let Some(why) = self.isolate_blocked() {
@@ -5802,7 +5808,7 @@ impl ScanCraftApp {
     /// Refreshes the stopped passes whose scan worker has ended (`only` limits it to one). A pass
     /// whose tracker is busy stays listed and is tried again on the next call.
     fn refresh_pending_final(&mut self, only: Option<u32>) {
-        let ids: Vec<u32> = self.pending_final.iter().copied().filter(|id| only.map_or(true, |o| o == *id)).collect();
+        let ids: Vec<u32> = self.pending_final.keys().copied().filter(|id| only.map_or(true, |o| o == *id)).collect();
         for id in ids {
             if self.active_pass == Some(id) {
                 // Continued meanwhile: the new capture owns the pass.
@@ -5813,10 +5819,31 @@ impl ScanCraftApp {
         }
     }
 
+    fn recorded(p: &ScanPass) -> bool {
+        p.meta.capture.as_ref().and_then(|c| c.lock().ok().map(|l| l.has_raw() && (l.raw_bytes() > 0 || l.recording_stats().iter().any(|s| s.max_queued_bytes.load(Ordering::Relaxed) > 0)))).unwrap_or(false)
+    }
+
+    fn restore_hidden(&mut self, hidden: &HiddenForCapture) {
+        if hidden.merged {
+            if let Some(m) = &mut self.merged {
+                m.layer.visible = true;
+            }
+        }
+        if hidden.mesh {
+            if let Some(m) = &mut self.mesh {
+                m.visible = true;
+            }
+        }
+        for p in self.passes.iter_mut().filter(|p| hidden.passes.contains(&p.id)) {
+            p.layer.visible = true;
+        }
+    }
+
     /// The scan worker of a stopped capture has ended: the pass takes the last frame it processed
     /// (Stop snapshots the tracker before that frame is in), and the status line says so.
     fn refresh_finished_pass(&mut self, id: u32) -> bool {
         let before = self.passes.iter().find(|p| p.id == id).map(|p| p.layer.len());
+        let provisional = self.auto_start.as_ref().is_some_and(|s| s.0 == id);
         let taken = self.take_tracker_state(id, true);
         if taken && self.auto_start.as_ref().is_some_and(|s| s.0 == id) {
             self.auto_start = None;
@@ -5828,6 +5855,13 @@ impl ScanCraftApp {
             if let Some(p) = self.passes.iter_mut().find(|p| p.id == id) {
                 p.meta.alignment = AlignState::Unaligned;
                 p.meta.included = false;
+            }
+            if provisional {
+                self.passes.retain(|p| p.id != id || Self::recorded(p));
+                if let Some(hidden) = self.pending_final.remove(&id) {
+                    self.restore_hidden(&hidden);
+                }
+                self.reveal_something(false);
             }
         }
         self.next_generation += 1;
@@ -5879,10 +5913,9 @@ impl ScanCraftApp {
         // A pass that caught nothing is not kept, unless it recorded its raw streams: that
         // recording is what re-running the tracking offline needs. It stays as an unplaced pass,
         // out of the merge, so the next pass can be the reference.
-        let recorded = |p: &ScanPass| p.meta.capture.as_ref().and_then(|c| c.lock().ok().map(|l| l.has_raw() && (l.raw_bytes() > 0 || l.recording_stats().iter().any(|s| s.max_queued_bytes.load(Ordering::Relaxed) > 0)))).unwrap_or(false);
         let mut kept_empty = false;
         if let Some(pass) = finished.and_then(|id| self.passes.iter_mut().find(|p| p.id == id)).filter(|p| p.layer.len() == 0) {
-            if recorded(pass) {
+            if Self::recorded(pass) {
                 kept_empty = true;
                 pass.meta.alignment = AlignState::Unaligned;
                 pass.meta.included = false;
@@ -5892,28 +5925,15 @@ impl ScanCraftApp {
         // What the start hid for the new pass stays hidden (the user shows it again when wanted),
         // unless the pass is gone or kept without points for its raw recording: then the view is
         // as it was before the capture (an empty pass alone would leave the view empty).
-        if let Some(hidden) = self.hidden_for_capture.take() {
-            if kept_empty || !finished.is_some_and(|id| self.passes.iter().any(|p| p.id == id)) {
-                if hidden.merged {
-                    if let Some(m) = &mut self.merged {
-                        m.layer.visible = true;
-                    }
-                }
-                if hidden.mesh {
-                    if let Some(m) = &mut self.mesh {
-                        m.visible = true;
-                    }
-                }
-                for p in self.passes.iter_mut().filter(|p| hidden.passes.contains(&p.id)) {
-                    p.layer.visible = true;
-                }
-            }
+        let hidden = self.hidden_for_capture.take().unwrap_or_default();
+        if points == 0 {
+            self.restore_hidden(&hidden);
         }
         self.reveal_something(false);
         // A pass set aside as empty (or dropped) takes no late frame: it would be a pass with
         // points that the merge ignores and nothing placed.
         if let Some(id) = finished.filter(|id| !kept_empty && draining && self.passes.iter().any(|p| p.id == *id)) {
-            self.pending_final.insert(id);
+            self.pending_final.insert(id, hidden);
         } else {
             self.auto_start = None;
         }
@@ -6034,7 +6054,7 @@ const UNPLACED_HIDDEN_WHILE_SCANNING: &str = " · unaligned passes hidden while 
 
 /// What a capture's start hid so its new pass is seen alone.
 #[derive(Clone, Debug, Default)]
-struct HiddenForCapture {
+pub(crate) struct HiddenForCapture {
     merged: bool,
     mesh: bool,
     passes: Vec<u32>,
@@ -7402,18 +7422,18 @@ mod tests {
         let mut app = app();
         add_pass(&mut app, 1, AlignState::Reference);
         app.passes[0].frames = 40;
-        app.pending_final.insert(1);
+        app.pending_final.insert(1, Default::default());
         let tracker = app.passes[0].tracker.clone();
         {
             let _busy = tracker.lock().unwrap();
             app.refresh_pending_final(None);
-            assert!(app.pending_final.contains(&1), "a busy tracker is tried again");
+            assert!(app.pending_final.contains_key(&1), "a busy tracker is tried again");
         }
         app.refresh_pending_final(None);
         assert!(app.pending_final.is_empty(), "taken once the tracker is free");
         assert_eq!(app.passes[0].frames, 40, "an empty record does not lower the count");
         // A capture that continues the pass owns it: nothing is taken.
-        app.pending_final.insert(1);
+        app.pending_final.insert(1, Default::default());
         app.active_pass = Some(1);
         app.refresh_pending_final(None);
         assert!(app.pending_final.is_empty());
@@ -7422,7 +7442,7 @@ mod tests {
     #[test]
     fn switching_the_project_forgets_stopped_passes_waiting_for_their_worker() {
         let mut app = app();
-        app.pending_final.insert(1);
+        app.pending_final.insert(1, Default::default());
         let mut tab = ProjectTab::empty(String::new());
         app.swap_project(&mut tab);
         assert!(app.pending_final.is_empty());
@@ -15104,6 +15124,19 @@ mod tests {
     }
 
     #[test]
+    fn late_empty_auto_pass_restores_hidden_passes() {
+        let mut live = app();
+        add_pass(&mut live, 1, AlignState::Reference);
+        add_pass(&mut live, 2, AlignState::Unaligned);
+        live.passes[0].layer.visible = false;
+        live.auto_start = Some((2, live.passes[1].layer.clone(), 0, 0));
+        live.pending_final.insert(2, HiddenForCapture { passes: vec![1], ..Default::default() });
+        live.refresh_pending_final(None);
+        assert_eq!(live.passes.len(), 1);
+        assert!(live.passes[0].layer.visible);
+    }
+
+    #[test]
     fn late_empty_snapshot_cannot_remain_the_reference() {
         let mut live = app();
         add_pass(&mut live, 1, AlignState::Reference);
@@ -15120,6 +15153,11 @@ mod tests {
         let id = capture_pass(&mut live, ScanConfig { tracking: TrackingMode::Marker, turntable_mode: TurntableMode::Auto, ..Default::default() }, 10);
         assert_eq!(live.strip_pass().unwrap().id, id);
         assert_eq!(live.strip_pass().unwrap().meta.scan_config.turntable_mode, TurntableMode::HandheldFreeform);
+        live.passes[0].meta.scan_config.turntable_mode = TurntableMode::Auto;
+        live.scan_config.turntable_mode = TurntableMode::HandheldFreeform;
+        assert!(live.setup_differs_from_pass(id).is_none());
+        live.scan_config.turntable_mode = TurntableMode::Auto;
+        live.passes[0].meta.scan_config.turntable_mode = TurntableMode::HandheldFreeform;
         live.new_pass_other_settings();
         assert_eq!(live.capture_config().turntable_mode, TurntableMode::Auto);
         live.close_setup();
@@ -15170,7 +15208,12 @@ mod tests {
         live.apply_cleaned(vec![(id, PointCloud::from_points(own))], None);
         assert_eq!(project::COLOUR_CALLS.with(|n| n.get()), 0);
         assert!(live.passes[0].layer.pending_colour.is_some());
+        assert!(live.tool_blocked(Tool::Export(ExportFormat::PlyCloud)).is_some());
         settle_capture(&mut live, id);
+        assert!(live.tool_blocked(Tool::Export(ExportFormat::PlyCloud)).is_none());
+        live.pending_final.insert(id, Default::default());
+        assert_eq!(live.display_shading(), PointShading::Lit);
+        live.pending_final.remove(&id);
         assert!(live.passes[0].layer.cloud.points.iter().any(|p| p.color.r.abs_diff(p.color.b) > 40));
     }
 
@@ -15370,7 +15413,7 @@ mod tests {
     /// files match the log (the app's own stop write may have come first).
     fn settle_capture(app: &mut ScanCraftApp, id: u32) {
         let t0 = Instant::now();
-        while (app.scan_workers.running(id) > 0 || app.pending_final.contains(&id) || app.passes.iter().any(|p| p.id == id && p.layer.pending_colour.is_some())) && t0.elapsed() < Duration::from_secs(120) {
+        while (app.scan_workers.running(id) > 0 || app.pending_final.contains_key(&id) || app.passes.iter().any(|p| p.id == id && p.layer.pending_colour.is_some())) && t0.elapsed() < Duration::from_secs(120) {
             app.poll_device_events();
             std::thread::sleep(Duration::from_millis(2));
         }

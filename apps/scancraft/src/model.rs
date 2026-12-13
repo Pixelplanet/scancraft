@@ -938,6 +938,14 @@ impl Snapshot {
         let mut out = Vec::new();
         for p in &self.passes {
             out.push((Arc::as_ptr(&p.layer.cloud) as usize, p.layer.bytes()));
+            if let Some(slot) = &p.layer.pending_colour {
+                // Reserve the second layer while the worker is still projecting.
+                if let Some(ready) = slot.get() {
+                    out.push((Arc::as_ptr(&ready.cloud) as usize, ready.bytes()));
+                } else {
+                    out.push((Arc::as_ptr(slot) as usize, p.layer.bytes()));
+                }
+            }
             if let Some(e) = &p.edit {
                 out.push((Arc::as_ptr(e) as usize, e.len() * std::mem::size_of::<Point3D>()));
             }
