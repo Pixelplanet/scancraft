@@ -672,10 +672,10 @@ fn a_moving_scanner_over_a_turning_platter_is_tracked_while_frames_are_held() {
     assert!(open_cover > 0.15, "the control run shows too little of the part ({open_cover:.2})");
     assert!(cut_cover >= open_cover - 0.005, "the crop lost part surface: {cut_cover:.3} against {open_cover:.3}");
     assert_eq!(below, 0, "points below the table were fused");
-    // The table stickers' map of a moving scanner holds 60 scattered stickers for 26 true ones and
-    // gives no plane (`table_correction`), so there is no plane cut and the table, a surface of
-    // revolution that a sweeping stripe does not revisit often enough to judge, stays in the model
-    // (`level`: measured, no limit; Clean removes it). The wall behind the part is the static scenery
-    // that a revolution surface cannot hide: it must stay a small share.
-    assert!(above < 0.03, "{:.2} % of the fused points above the platter are not on the part (static scenery)", 100. * above);
+    // The wall behind the part and a stripe that sweeps with the scanner leave a share of points
+    // that cannot be judged in the first 120 degrees (kept, counted as undecided): measured 1.8 %,
+    // limit 2.5 %. The table is cut by the plane of the table stickers (a scanner's marker poses
+    // scatter by 2.5 mm, `TABLE_LAYER_SLACK_MM`): 0.7 % at table level, limit 2 %.
+    assert!(level < 0.02, "{:.2} % of the fused points at table level are not on the platter", 100. * level);
+    assert!(above < 0.025, "{:.2} % of the fused points above the platter are not on the part (static scenery)", 100. * above);
 }

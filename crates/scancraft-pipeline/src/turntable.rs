@@ -267,9 +267,6 @@ impl DepthSource for TurntableFilter {
         }
         self.no_table = self.line_region.is_none() && refused(&initial);
         let plane = self.line_region.unwrap_or(initial);
-        if std::env::var_os("SCENERY_DEBUG").is_some() && frame % 20 == 0 {
-            eprintln!("frame {frame}: table plane fitted {} stickers {} motion {} no_table {}", self.line_region.is_some(), self.table_stickers, self.motion.is_some(), self.no_table);
-        }
         let mut watch = self.watch.take().unwrap_or_else(|| Watch::new(to_table, plane.normal));
         watch.begin_frame(&to_table, turning.iter().copied());
         let table: Vec<Vec3> = cloud.points.iter().map(|p| motion.transform_point3(Vec3::from(p.position))).collect();
@@ -551,6 +548,10 @@ const LINE_MAX_RADIUS_MM: f32 = 400.0;
 /// A turning marker may lie this far under a fitted table plane (sticker thickness, fit noise).
 const TABLE_MARKER_SLACK_MM: f32 = 3.0;
 
+/// A sticker this far under the fitted plane is a second layer; closer is the scatter of a moving
+/// scanner's marker poses (2.5 mm seen with a 25 mm sway).
+const TABLE_LAYER_SLACK_MM: f32 = 4.0;
+
 // The stationary table plane for the laser crop. Sparse stripes can fit a face of the part
 // instead of the support, and a platter hides the table; a consensus of static table stickers
 // is the table itself. Only the plane of `r` is replaced.
@@ -571,7 +572,7 @@ fn table_correction(mut r: TurntableRegion, scene: &[Vec3], cfg: &TurntableConfi
     let plane = refine_plane(scene, fit.plane, &[1.0])?;
     // No competing layer below it (stickers on two heights say nothing about the table), and a
     // normal that looks up.
-    if plane.normal.z < cfg.min_up || !scene.iter().all(|p| plane.normal.dot(*p) + plane.d >= -2.) {
+    if plane.normal.z < cfg.min_up || !scene.iter().all(|p| plane.normal.dot(*p) + plane.d >= -TABLE_LAYER_SLACK_MM) {
         return None;
     }
     // A row of stickers constrains a line, not a plane. Require inliers
