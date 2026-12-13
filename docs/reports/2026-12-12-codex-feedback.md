@@ -465,3 +465,117 @@ without warnings. All twelve private replays passed separately and all
 18 comparison rows were checked against the measurements. The device
 discovery test was excluded. Live hardware and the interactive UI remain
 untested.
+
+## Round 4: motion-based scenery rejection
+
+Rule from the user: a crop must never cost part surface. Capturing things that are not the part
+is fine (the Clean tools remove them), a missing part surface is not. Rotating support (the
+platter) is fine too. Static scenery (table, housing, walls, boxes beside the turntable) must not
+be fused into the rotating object frame or serve ICP there. Rounds 2 and 3 cut by guesses from
+the sticker ring (rim limit, N1 veto, lowered support plane, projection of inclined faces,
+re-centring on the platter); every new scene (part overhanging the platter, part longer than the
+ring, stickers on a part face) found another way to lose surface. Round 4 replaces all of them.
+
+### Design (`scancraft-pipeline/src/scenery.rs`, `turntable.rs`)
+
+Only deferred laser lines (pose-led) are affected. Full-field (non-deferred) depth and handheld
+passes are unchanged.
+
+1. **One hard cut: the table plane.** The plane is fitted from the stationary table stickers
+   (`table_correction`: RANSAC, at least 4 inliers and a majority, at least 10 mm transverse
+   spread, normal.z >= 0.3, no sticker more than 2 mm below it; refit whenever the number of
+   table stickers changes). Stripe points below plane + 3 mm are dropped. Without a trusted
+   plane there is no plane cut. Nothing is derived from the moving sticker ring.
+2. **Safety bounds only.** Radius 250 mm (from the axis once known, else the region centre) and
+   height 250 mm, replaced by the user's radius / height when set (those always win).
+3. **Motion test.** Every stripe point is moved into the table frame (the sensor frame at region
+   time, through the table stickers' motion) and put into a hash grid of 4 mm voxels; each voxel
+   keeps a 36-bit mask of the turn angles (10 degree bins) at which it was seen. A point rotating
+   with the platter lands in a different voxel after a turn; a static one stays. A point is static
+   when its voxel (and the 2x2x2 nearest voxels) is seen in at least 3 bins, one of them at
+   least 4 bins (30 degrees) away from the point's own bin, and its radius `r` from the rotation
+   axis gives a sweep `r * (bins - 1) * 10 degrees >= 8 mm`. Undecided points
+   are kept. Points near the axis never collect that evidence and are kept. The axis (direction
+   and fixed point) comes from the rotation `A_t * A_0^-1` between frames (axis weighted by
+   sin^2 of the turn), not from the table plane or stickers.
+4. **Exemption circle.** Points closer to the axis than the farthest moving marker + 15 mm are
+   never called static (they could be the platter top, a surface of revolution or the part's own
+   face inside the marker extent; only the keeping side).
+5. **Delay buffer.** A frame is held until the platter has turned 40 degrees since it (or 600
+   frames / 800 000 points are held), then judged with all evidence collected so far and fused
+   **at the frame's own pose** (`HeldLines`, `fuse_held_lines`). Fusing at the current pose
+   destroyed the viewpoint spread of the pose-led tracker and cost 3 to 13 % coverage. Stop and
+   Pause release everything (`flush_deferred`). Frames without a fixed marker pose pass nothing
+   until the model has started, then only the hard cuts plus the read-only static test, so the
+   model never starts at a guessed pose.
+6. `TurntableConfig::line_crop` (default true); false passes every stripe point, used as the
+   control run for the coverage tests.
+
+### Removed
+
+`rim_limit`, the N1 veto and its confirmation, the lower-support / tilted-plane radius and
+height edits and the inclined-face projection in `table_correction` (the old gap > 10 mm / >= 6
+stickers gating), `platter` / `line_volume` / `platter_center` (re-centring and the remote-cluster
+rule R9, which disappears with it), the raised-platter ceiling logic, `crop_from_table`,
+`line_anchor`. `table_correction` now only replaces the plane.
+
+### Tests (simulator, coverage = share of the part's true surface, `turntable_table_markers.rs`)
+
+New `MockPart` variants and a static `SCENERY_BOX` in `scancraft-driver/src/mock.rs`. Each test
+runs the same laser scene with and without the crop and asserts: cropped coverage >= uncropped
+coverage (minus 0.5 point), zero fused points off the turning surface (`off_part_share`).
+
+| Scene | coverage no crop | coverage cropped | off-surface cropped | old code (cropped) |
+| --- | --- | --- | --- | --- |
+| (a) part overhanging the platter | 46.0 % | 45.9 % | 0.000 % | 45.7 %, glitch |
+| (b) part longer than ring + 30 mm | 30.7 % | 30.6 % | 0.000 % | 29.8 % (below uncropped) |
+| (c) stickers on a part face, bare platter | 57.4 % | 57.5 % | 0.000 % | 25.0 % off-surface |
+| (d) static box beside the turntable (long part) | 30.7 % | 30.7 % | 0.000 % (uncropped 42.7 %) | 29.8 % |
+| (e) platter raised 30 mm, 6+ table stickers (+ box) | 46.7 % | 46.7 % | 0.000 % (uncropped 32.8 %) | 47.0 % |
+
+(Coverage is of the whole part's surface including faces the sensor never sees from the orbit,
+so the absolute values are low; the comparison is what counts.) Existing turntable, handheld and
+Auto tests pass. The Auto scene was lengthened to 100 frames and the steps-laser `min_tracked`
+lowered 8 to 5, because the model now starts after about 40 degrees of turn.
+
+Cost: `judging_a_frame_costs_little` (release) measures **0.12 ms per frame of 2000 stripe
+points** (insert into the grid, test, hold), so far below the 70-80 ms frame time of a 12-14 fps
+laser pass.
+
+### Review items
+
+- R6 `new_pass_config` takes the motion default from the same rule as the card (`motion_for`
+  of the tracking the new pass restores); test added.
+- R7/N9 "Waiting for scanner colour": a panic in the colour projection job resolves the slot
+  with the uncoloured layer (`catch_unwind`), a poisoned tracker still gives its final refresh,
+  and `pending_final` is kept per tab (`ProjectTab`), swapped with the tab and cleared when its
+  tab closes. Tests added.
+- R8 obsolete-JPEG cleanup in `write_rgb_keyframes` is best effort: it never fails a save
+  (read-only attribute cleared and retried, errors logged); test with an undeletable file.
+- R9 gone with `platter_center`.
+
+### Replay measurement
+
+`replay_local_recording` (ignored, `apps/scancraft/src/replay.rs`) with `SCANCRAFT_REPLAY_TABLE=1`
+prints for every pass and session:
+`scene pass N session S: points | lost frames | spans a / b / c mm (principal axes, 1st-99th
+percentile) | below table plane | static in table frame | turned deg over angles`. Run with
+`SCANCRAFT_REPLAY_PROJECT=<project> SCANCRAFT_REPLAY_TABLE=1 cargo test --release -p scancraft
+--bin scancraft replay_local_recording -- --ignored --nocapture`. The private recordings were not
+available in this run, so no numbers from them are given here; the maintainer should run it and
+compare the spans with round 2/3 (103.3 / 65.5 / 56.5 mm for the long passes).
+
+### Open
+
+- A surface of revolution beyond the marker circle + 15 mm (a horizontal top face or a centred
+  cylinder) cannot be told from static by motion alone and is dropped if it is also more than
+  8 mm of sweep from the axis; static scenery inside marker radius + 15 mm is kept (Clean removes
+  it). Both are the price of never cutting the part.
+- The pose-led model starts about 40 degrees of turn late (the UI shows "pose without points"
+  until then); a turntable that turns very slowly releases by the frame / point caps and may
+  keep some scenery.
+- A mask or table that is detected only late leaves earlier frames judged with less evidence
+  (they are kept, never cut).
+- The projection-panic path (R7) has no direct test. No scanner and no private recording was used.
+- Linux-only dead-code warnings in `scancraft-driver-revopoint` (`connect_lock`,
+  `first_frame_hold`, `log_call_time`) predate this work.

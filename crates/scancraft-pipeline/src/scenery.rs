@@ -35,8 +35,10 @@ const EXEMPT_MARGIN_MM: f32 = 15.0;
 /// A frame is held until the turntable has turned this much since it (radians, more than the evidence's
 /// 30 degrees), ...
 const HOLD_TURN_RAD: f32 = 40.0 * std::f32::consts::PI / 180.0;
-/// ... or this many frames passed (a turntable that stands still or turns very slowly).
-pub(crate) const HOLD_MAX_FRAMES: usize = 120;
+/// ... or this many frames or points are held (a turntable that stands still or turns very slowly;
+/// a USB laser pass runs at 100 frames a second, so the limit is generous, 800 000 points are 38 MB).
+pub(crate) const HOLD_MAX_FRAMES: usize = 600;
+const HOLD_MAX_POINTS: usize = 800_000;
 /// Evidence cells kept at most (about 40 MB); more start the evidence again.
 const MAX_CELLS: usize = 1_500_000;
 
@@ -118,6 +120,7 @@ pub(crate) struct Watch {
     bin_poses: [Option<Transform>; BINS as usize],
     anchor: Transform,
     held: VecDeque<Held>,
+    held_points: usize,
 }
 
 impl Watch {
@@ -137,6 +140,7 @@ impl Watch {
             bin_poses: [None; BINS as usize],
             anchor,
             held: VecDeque::new(),
+            held_points: 0,
         }
     }
 
@@ -241,6 +245,7 @@ impl Watch {
         for t in &table {
             self.insert(*t, bin);
         }
+        self.held_points += points.len();
         self.held.push_back(Held { points, table, pose, frame, bin, phi: self.phi });
     }
 
@@ -257,11 +262,12 @@ impl Watch {
     pub(crate) fn release(&mut self, all: bool, keep: impl Fn(Vec3, Option<f32>) -> bool) -> Vec<HeldLines> {
         let mut out = Vec::new();
         while let Some(front) = self.held.front() {
-            let waited = wrap(self.phi - front.phi).abs() >= HOLD_TURN_RAD || self.held.len() > HOLD_MAX_FRAMES;
+            let waited = wrap(self.phi - front.phi).abs() >= HOLD_TURN_RAD || self.held.len() > HOLD_MAX_FRAMES || self.held_points > HOLD_MAX_POINTS;
             if !(all || waited) {
                 break;
             }
             let h = self.held.pop_front().expect("checked");
+            self.held_points -= h.points.len();
             let points: Vec<Point3D> = h.points.iter().zip(&h.table)
                 .filter(|(_, t)| keep(**t, self.radial(**t)) && !self.is_static(**t, h.bin)).map(|(p, _)| *p).collect();
             out.push(HeldLines { cloud: PointCloud::from_points(points), pose: h.pose, frame: h.frame });
