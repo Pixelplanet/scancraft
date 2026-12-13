@@ -954,6 +954,10 @@ impl PassPipeline {
                 self.depth.crop_lines(&mut geometry.cloud, markers, h.pose, fuse, frame.frame_index);
                 let ready = self.depth.take_ready_lines();
                 self.fuse_held_lines(ready, tracker);
+                // The first frames wait for the evidence (the model starts at the first released
+                // frame): the tracker's pose follows the markers meanwhile. The estimator takes
+                // it as `last_pose`; a stale one never matched a moving scanner again.
+                tracker.note_pose_before_model(h.pose);
             } else {
                 // ICP may recover a weak pose from the part, never from the
                 // uncropped scene. No region means no geometry at all.

@@ -565,3 +565,37 @@ fn a_static_box_beside_a_part_turned_a_full_circle_is_not_fused() {
     let motion = MockMotion { scenery_box: true, ..bar_motion(MockPart::Long) };
     assert_part_kept_and_scenery_out("static box, 360 deg", motion, 181, true);
 }
+
+// ---- A moving scanner over a turning platter (round 5) ----------------------------------------
+//
+// Real passes 5 and 6: the scanner is held in the hand while the platter turns. The model of a
+// deferred-lines pass starts only when the first frame is released (after 80 degrees); until then
+// the tracker's own pose must follow every fixed marker pose, else the marker estimator is given
+// a pose from the first frame as `last_pose` and never matches again.
+
+#[test]
+fn a_moving_scanner_over_a_turning_platter_is_tracked_while_frames_are_held() {
+    let motion = MockMotion {
+        sway: Some(MockSway { yaw_deg: 28.0, elevation_deg: 7.0, distance_mm: 25.0, period_frames: 55.0 }),
+        ..bar_motion(MockPart::Overhang)
+    };
+    let frames = 181;
+    let s = scene(motion, frames);
+    let open = laser_pass(&s, false);
+    let cut = laser_pass(&s, true);
+    let surface = MockDevice::part_surface(motion.part, 2.0);
+    let (open_cover, cut_cover) = (coverage(&open.fused, &surface, 2.5), coverage(&cut.fused, &surface, 2.5));
+    let below = cut.fused.iter().filter(|p| p.z < -3.0 - 8.0).count();
+    println!(
+        "moving scanner: tracked {} / {} lost {} / {} bad {} / {} | coverage uncropped {:.1} % cropped {:.1} % | below the table {below} of {} | off the turning surfaces {:.2} %",
+        cut.tracked, open.tracked, cut.lost, open.lost, cut.bad, open.bad, 100. * open_cover, 100. * cut_cover, cut.fused.len(),
+        100. * off_part_share(&cut.fused, motion.part, 3.0)
+    );
+    assert!(open.tracked as u64 >= frames / 2, "the uncropped control run tracked {} of {frames}", open.tracked);
+    assert!(cut.tracked as u64 >= frames * 6 / 10, "only {} of {frames} frames tracked while frames were held", cut.tracked);
+    assert!(cut.max_rot_deg < 1.0 && cut.max_trans_mm < 5.0, "pose error {:.2} deg {:.1} mm", cut.max_rot_deg, cut.max_trans_mm);
+    assert!(open_cover > 0.15, "the control run shows too little of the part ({open_cover:.2})");
+    assert!(cut_cover >= open_cover - 0.005, "the crop lost part surface: {cut_cover:.3} against {open_cover:.3}");
+    assert_eq!(below, 0, "points below the table were fused");
+    assert!(off_part_share(&cut.fused, motion.part, 3.0) < 0.002);
+}

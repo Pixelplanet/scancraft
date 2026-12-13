@@ -1029,6 +1029,16 @@ impl Tracker {
         !self.registration_model.is_empty()
     }
 
+    /// A fixed pose seen before the model exists (a pose-led pass that holds its frames back to
+    /// judge them): the tracker's pose follows it, so the pose estimator is given the scanner's
+    /// real last pose, not the first frame's, while the first frames wait. Nothing else changes:
+    /// no state, no model. Does nothing once the model exists (its frames move the pose).
+    pub fn note_pose_before_model(&mut self, pose: Transform) {
+        if self.registration_model.is_empty() && !self.is_locating() {
+            self.current_pose = pose;
+        }
+    }
+
     /// Follows a pose from another source without any geometry: nothing is aligned, fused or
     /// stored. For captures that only want the scanner's path (the marker map capture of the
     /// Global Marker workflow, which keeps markers and no surface). A fixed hint moves the pose
