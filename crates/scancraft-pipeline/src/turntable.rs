@@ -267,6 +267,9 @@ impl DepthSource for TurntableFilter {
         }
         self.no_table = self.line_region.is_none() && refused(&initial);
         let plane = self.line_region.unwrap_or(initial);
+        if std::env::var_os("SCENERY_DEBUG").is_some() && frame % 20 == 0 {
+            eprintln!("frame {frame}: table plane fitted {} stickers {} motion {} no_table {}", self.line_region.is_some(), self.table_stickers, self.motion.is_some(), self.no_table);
+        }
         let mut watch = self.watch.take().unwrap_or_else(|| Watch::new(to_table, plane.normal));
         watch.begin_frame(&to_table, turning.iter().copied());
         let table: Vec<Vec3> = cloud.points.iter().map(|p| motion.transform_point3(Vec3::from(p.position))).collect();
