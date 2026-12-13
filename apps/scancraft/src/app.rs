@@ -2154,7 +2154,10 @@ impl ScanCraftApp {
     pub fn setup_differs_from_pass(&self, id: u32) -> Option<String> {
         let p = self.passes.iter().find(|p| p.id == id)?;
         let (a, b) = (&p.meta.scan_config, &self.scan_config);
-                let differs = a.light != b.light || a.tracking != b.tracking || a.object != b.object || (a.turntable_mode != b.turntable_mode && b.turntable_mode != scancraft_driver::TurntableMode::Auto) || a.accuracy != b.accuracy || a.color_texture != b.color_texture;
+        let motion = continued_config(a, b).turntable_mode;
+        let differs = a.light != b.light || a.tracking != b.tracking || a.object != b.object
+            || (motion != b.turntable_mode && b.turntable_mode != scancraft_driver::TurntableMode::Auto)
+            || a.accuracy != b.accuracy || a.color_texture != b.color_texture;
         differs.then(|| {
             let m = self.modes();
             format!("{} · {} tracking", a.light.label(), a.tracking.label()) + &format!(" · {}", scan_modes::object_name(m, a.object))
@@ -2170,6 +2173,12 @@ impl ScanCraftApp {
         mixed_segments(&log.record.captures)
     }
 
+    // A previous pass fixes its motion only for Continue. A new pass starts
+    // with the card's request, including Auto after either detection outcome.
+    fn new_pass_config(&self, pass: &ScanPass) -> ScanConfig {
+        ScanConfig { turntable_mode: self.scan_config.turntable_mode, ..continued_config(&pass.meta.scan_config, &self.scan_config) }
+    }
+
     /// Why a new pass with pass `id`'s settings cannot start now, if it cannot.
     pub fn start_blocked_for_new_pass(&self, id: u32) -> Option<String> {
         if self.connection.is_none() {
@@ -2179,8 +2188,8 @@ impl ScanCraftApp {
             return Some("Stop the capture first".to_string());
         }
         let p = self.passes.iter().find(|p| p.id == id)?;
-        let config = continued_config(&p.meta.scan_config, &self.scan_config);
-        self.mode_blocked_for(&p.meta.scan_config).or_else(|| self.locate_blocked_with(&config, None))
+        let config = self.new_pass_config(p);
+        self.mode_blocked_for(&config).or_else(|| self.locate_blocked_with(&config, None))
     }
 
     /// Continue the pass the strip shows.
@@ -2195,7 +2204,7 @@ impl ScanCraftApp {
     /// unless the user changed it since), a new pass.
     pub fn new_pass_same_settings(&mut self) {
         if let Some(p) = self.strip_pass() {
-            self.scan_config = continued_config(&p.meta.scan_config, &self.scan_config);
+            self.scan_config = self.new_pass_config(p);
         }
         self.stage = Stage::Scan;
         self.start_scan();
@@ -2204,7 +2213,7 @@ impl ScanCraftApp {
     /// New Pass, Other Settings…: the dialog, starting from the pass just captured.
     pub fn new_pass_other_settings(&mut self) {
         if let Some(p) = self.strip_pass() {
-            self.scan_config = continued_config(&p.meta.scan_config, &self.scan_config);
+            self.scan_config = self.new_pass_config(p);
         }
         self.open_setup();
     }
@@ -15104,6 +15113,24 @@ mod tests {
     }
 
     #[test]
+    fn new_pass_keeps_auto_after_handheld_resolution() {
+        use scancraft_driver::{TrackingMode, TurntableMode};
+        let mut live = app();
+        simulator(&mut live, Default::default());
+        let id = capture_pass(&mut live, ScanConfig { tracking: TrackingMode::Marker, turntable_mode: TurntableMode::Auto, ..Default::default() }, 10);
+        assert_eq!(live.strip_pass().unwrap().id, id);
+        assert_eq!(live.strip_pass().unwrap().meta.scan_config.turntable_mode, TurntableMode::HandheldFreeform);
+        live.new_pass_other_settings();
+        assert_eq!(live.capture_config().turntable_mode, TurntableMode::Auto);
+        live.close_setup();
+        live.new_pass_same_settings();
+        assert_eq!(live.capture_config().turntable_mode, TurntableMode::Auto);
+        pump(&mut live, Duration::from_secs(60), "second capture", &|a| a.capture == Capture::Running);
+        live.stop_scan();
+        pump(&mut live, Duration::from_secs(60), "second stop", &|a| a.capture == Capture::Idle);
+    }
+
+    #[test]
     fn review_unswitched_auto_continues_as_handheld() {
         use scancraft_driver::{TrackingMode, TurntableMode};
         let mut live = app();
@@ -15116,6 +15143,7 @@ mod tests {
         let log = live.passes[0].meta.capture.as_ref().unwrap().lock().unwrap();
         assert!(mixed_segments(&log.record.captures).is_none());
         assert_eq!(log.record.captures[0].settings["auto_motion"], true);
+        assert!(log.record.turntable.is_null());
         for session in &log.record.captures {
             assert_eq!(session.scan_config["turntable_mode"], "HandheldFreeform");
         }

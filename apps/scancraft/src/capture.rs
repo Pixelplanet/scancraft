@@ -144,7 +144,7 @@ impl CaptureLog {
             r.settings = settings.clone();
             r.tracker = s.tracker;
             r.tracking_log = Some("tracking.csv".into());
-            r.turntable = turntable_json(s.scan_config, None);
+            r.turntable = if s.scan_config.turntable_mode == scancraft_driver::TurntableMode::Auto { serde_json::Value::Null } else { turntable_json(s.scan_config, None) };
         }
         if let Some(info) = s.info {
             // The device's files are merged in, not swapped in: earlier sessions' own files
@@ -295,7 +295,11 @@ impl CaptureLog {
 
     /// The turntable capture volume, once the pipeline found it.
     pub fn set_turntable_region(&mut self, config: &ScanConfig, region: Option<scancraft_pipeline::TurntableRegion>) {
-        self.record.turntable = turntable_json(config, region);
+        let mut resolved = config.clone();
+        if resolved.turntable_mode == scancraft_driver::TurntableMode::Auto {
+            resolved.turntable_mode = scancraft_driver::TurntableMode::TurntableContinuous;
+        }
+        self.record.turntable = turntable_json(&resolved, region);
     }
 
     /// Copies the live recording counters into the record.

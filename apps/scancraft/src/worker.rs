@@ -914,6 +914,7 @@ pub async fn scan_worker_in(
                     if let Ok(mut log) = capture.lock() {
                         if *segment == 0 {
                             log.record.scan_config["turntable_mode"] = "TurntableContinuous".into();
+                            log.set_turntable_region(&scan_config, None);
                         }
                         log.event("Auto motion detected a turntable. Discarded provisional handheld fusion.");
                         for row in log.rows.iter_mut().filter(|r| r.segment == *segment as u32) {
