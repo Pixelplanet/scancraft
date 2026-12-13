@@ -918,3 +918,9 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
 - 2026-12-13 (agent/codex-feedback-1212) Second review covers raised platters, centring after
   a delayed fix and retaining requested motion on new passes. See the round 2 section of
   docs/reports/2026-12-12-codex-feedback.md for the 125 mm platter measurements.
+- 2026-12-13 (agent pool, branch `agent/j-20261213-154135-cb84`) Turntable laser crop round 5: the tracker pose
+  follows fixed marker poses while stripe frames are held (blocker), scenery judged per point in the table and
+  object frames with carved free space (`scenery.rs`), the plane cut only from table stickers, unjudged releases
+  kept and counted (capture record `scenery`), chunked end-of-pass flush, new simulator parts. Unmet: a centred
+  flange wider than the sticker ring loses 3 points of coverage (ignored test). See the round 5 section of
+  docs/reports/2026-12-12-codex-feedback.md.
