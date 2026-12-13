@@ -510,6 +510,7 @@ fn table_correction(mut r: TurntableRegion, scene: &[Vec3], cfg: &TurntableConfi
         return None;
     }
     let gap = plane.normal.dot(r.center) + plane.d;
+    let inclination = plane.normal.angle_between(r.normal);
     r.normal = plane.normal;
     r.offset = -plane.d;
     r.center -= r.normal * r.height_of(r.center);
@@ -518,6 +519,15 @@ fn table_correction(mut r: TurntableRegion, scene: &[Vec3], cfg: &TurntableConfi
         r.radius_mm = cfg.radius_mm.unwrap_or(cfg.max_radius_mm);
         r.height_mm = cfg.height_mm.unwrap_or(cfg.max_radius_mm);
     } else {
+        // A moderately inclined face with only a bare majority of table
+        // stickers does not justify the full wall fallback. Preserve the
+        // horizontal projection of the estimated cylinder instead. Its top
+        // projects sideways by height * sin(angle). Near-parallel supports
+        // and explicit radii keep their original footprint.
+        if cfg.radius_mm.is_none() && inclination > 15f32.to_radians() {
+            let extent = r.height_mm * inclination.sin() + r.radius_mm * inclination.cos();
+            r.radius_mm = r.radius_mm.max(extent).min(cfg.max_radius_mm);
+        }
         r.height_mm += gap;
     }
     Some(r)
@@ -698,6 +708,11 @@ mod tests {
         assert!((lower.height_mm - 130.).abs() < 0.01);
         assert!(lower.contains(Vec3::new(10., 300., -70.)));
         assert!(!lower.contains(scene[0]));
+        let inclined = TurntableRegion { normal: Quat::from_rotation_x(28f32.to_radians()) * Vec3::Z, ..face };
+        let projected = table_correction(inclined, &scene, &Default::default()).unwrap();
+        assert!(projected.radius_mm > 105. && projected.radius_mm < 110.);
+        let manual = TurntableConfig { radius_mm: Some(face.radius_mm), ..Default::default() };
+        assert_eq!(table_correction(inclined, &scene, &manual).unwrap().radius_mm, face.radius_mm);
         scene.push(Vec3::new(0., 300., -130.));
         assert!(table_correction(face, &scene, &Default::default()).is_none());
     }
