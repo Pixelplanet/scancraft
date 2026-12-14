@@ -131,6 +131,18 @@ pub trait DepthSource: Send {
     /// predicted pose widens or drops the crop while lost, so re-location still sees the
     /// object. Ignored by other sources.
     fn set_tracker_lost(&mut self, _lost_frames: usize) {}
+    /// The tracker re-located on the previous frame and this frame must confirm it
+    /// (`Tracker::has_unconfirmed`): a cropping source uses the (re-located) predicted pose
+    /// as-is and keeps its crop widened instead of dead-reckoning or dropping it, so a
+    /// confirming frame is always cropped before it can be fused. Ignored by other sources.
+    fn set_tracker_unconfirmed(&mut self, _unconfirmed: bool) {}
+    /// True if this frame's crop was dropped (tracker lost too long, not unconfirmed):
+    /// the frame may track/re-locate but must not fuse. The pipeline discards a keyframe
+    /// stored from such a frame, so an uncropped frame with the static desk never becomes
+    /// a keyframe even when the tracker accepts it directly (no re-location intermediate).
+    fn crop_skipped_now(&self) -> bool {
+        false
+    }
     /// Turntable capture: the capture volume in the tracker (object) frame plus the predicted
     /// pose for this frame, so a pose estimator can keep only features on the object. `None`
     /// before the volume is found, while locating, and for other sources.
@@ -917,6 +929,7 @@ impl PassPipeline {
         // The turntable filter crops with the predicted pose (object frame); while the tracker
         // locates in an existing model that pose is not in the model's frame yet.
         self.depth.set_tracker_lost(tracker.lost_frames());
+        self.depth.set_tracker_unconfirmed(tracker.has_unconfirmed());
         self.depth.set_predicted_pose(if tracker.is_locating() { None } else { Some(tracker.predicted_pose()) });
         let mut prepared = prepared;
         let _s = scancraft_core::prof::span("pl.geometry");
@@ -998,6 +1011,12 @@ impl PassPipeline {
         // fixed marker pose places the scanner, never a surface fit of a partial view.
         let waits_for_map = waits_for_map || (self.pose_leads && tracker.is_locating() && !fixed);
         let deferred_fixed = defer && fixed && !waits_for_map;
+        // Turntable capture (a capture volume is in force for this frame): a strong fixed
+        // pose — colour above all — must pass the tracker's visibility-conflict check
+        // before it is fused, so a pose taken from the static background cannot enter the
+        // model as "no motion". Handheld frames have no volume and stay ungated.
+        tracker.set_fixed_conflict_gate(self.depth.turntable_object_volume().is_some());
+        let crop_skipped = self.depth.crop_skipped_now();
         if defer && !deferred_fixed {
             // No marker pose to place the waiting frames with: they go where the last motion
             // takes them, before this frame is handled as before.
@@ -1022,6 +1041,16 @@ impl PassPipeline {
         };
         drop(_s);
         let mut status = status;
+        // M2 backstop: a frame whose crop was dropped (lost too long) may re-locate the
+        // tracker but must never fuse — discard a keyframe stored from it (the accepted
+        // pose stands; the next, cropped frame fuses normally). The unconfirmed path
+        // already crops its confirming frame; this covers direct acceptance after a loss.
+        if crop_skipped {
+            if let Some(id) = status.keyframe {
+                tracker.discard_from(id);
+                status.keyframe = None;
+            }
+        }
         let _s = scancraft_core::prof::span("pl.after");
         status.laser_calibrating = self.depth.calibrating();
         status.laser_faint = self.depth.too_faint();
@@ -1150,6 +1179,7 @@ cloud: geometry.cloud,
         // markers can be told from the turntable's (nothing is fused).
         if self.depth.selects_volume() && self.depth.turntable_region().is_none() {
             self.depth.set_tracker_lost(tracker.lost_frames());
+            self.depth.set_tracker_unconfirmed(tracker.has_unconfirmed());
             self.depth.set_predicted_pose(if tracker.is_locating() { None } else { Some(tracker.predicted_pose()) });
             let _ = self.depth.process(frame);
         }
