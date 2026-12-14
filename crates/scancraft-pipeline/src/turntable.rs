@@ -2779,7 +2779,8 @@ mod tests {
         use scancraft_driver::mock::MockDevice;
 
         // Supply the known disc before the held scanner starts moving. The
-        // rest of the pass uses the real pipeline, predicted poses and fusion.
+        // rest of the pass uses the real pipeline, predicted poses and fusion
+        // without calibrated scanner orientation, as on current POP 4 firmware.
         let (config, motion, region) = stepping_wall_scene();
         let origin = MockDevice::scan_truth(&config, &motion, 1);
         let region = region_in_frame(region, &origin.inverse());
@@ -2789,7 +2790,6 @@ mod tests {
         pipeline.depth = Box::new(filter);
         let mut tracker = Tracker::with_config(scancraft_slam::TrackerConfig {
             fusion_voxel_mm: 0.8,
-            imu_to_sensor: Some(Quat::IDENTITY),
             ..scancraft_slam::TrackerConfig::default()
         });
         let mut tracked = 0;
