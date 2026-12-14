@@ -17,6 +17,46 @@ use scancraft_color::{ColorTracker, ColorTrackerConfig};
 use scancraft_core::{SensorFrame, Transform};
 use scancraft_slam::{HintKind, PoseHint, TrackingState, TrackingStatus};
 
+/// What the colour estimator did, for tests and diagnostics: how many estimates it produced,
+/// how many it handed to the tracker (as fixed or as priors) and how many it withheld.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ColourEstimatorStats {
+    pub estimates: usize,
+    pub handed_fixed: usize,
+    pub handed_prior: usize,
+    pub withheld: usize,
+    /// Inliers of the most recent estimate.
+    pub last_inliers: usize,
+    /// Most inliers any estimate reached.
+    pub max_inliers: usize,
+}
+
+/// Turntable gate for a weak colour pose: how far it may sit from the tracker's predicted
+/// pose (the constant-velocity guess registration starts from). A weak pose inside this
+/// neighbourhood may nudge ICP (handed over as a prior); one outside it is withheld, so a
+/// pose that slid tangentially along a revolving surface — or followed the static desk —
+/// cannot seed ICP into the slide. A strong pose is handed over as fixed ungated (below).
+const TURNTABLE_MAX_ROT_DEV_DEG: f32 = 3.0;
+const TURNTABLE_MAX_TRANS_DEV_MM: f32 = 25.0;
+/// A colour step larger than this must turn about the turntable axis (the object's frame
+/// `normal`); smaller steps carry no axis information.
+const TURNTABLE_AXIS_MIN_STEP_DEG: f32 = 1.0;
+const TURNTABLE_AXIS_MIN_COS: f32 = 0.5;
+
+/// Whether `pose` may be handed to the tracker as a prior in turntable capture: close to
+/// the predicted pose, and its step from `last_pose` turning about the capture volume's
+/// axis. `predicted` is the same prediction the crop used for this frame.
+pub fn turntable_colour_gate(pose: &Transform, predicted: &Transform, last_pose: &Transform, region: &crate::TurntableRegion) -> bool {
+    let rot_dev = pose.rotation.angle_between(predicted.rotation).to_degrees();
+    let trans_dev = (pose.translation - predicted.translation).length();
+    if rot_dev > TURNTABLE_MAX_ROT_DEV_DEG || trans_dev > TURNTABLE_MAX_TRANS_DEV_MM {
+        return false;
+    }
+    let step = crate::compose(pose, &last_pose.inverse());
+    let (axis, angle) = step.rotation.to_axis_angle();
+    angle.to_degrees() < TURNTABLE_AXIS_MIN_STEP_DEG || axis.dot(region.normal).abs() >= TURNTABLE_AXIS_MIN_COS
+}
+
 pub struct ColorPoseEstimator {
     pub tracker: ColorTracker,
     /// Estimates with at least this many inliers ...
@@ -27,6 +67,7 @@ pub struct ColorPoseEstimator {
     /// Turntable capture volume in the tracker (object) frame with this frame's predicted
     /// pose, set before every estimate; `None` outside turntable capture.
     volume: Option<(crate::TurntableRegion, Transform)>,
+    pub stats: ColourEstimatorStats,
 }
 
 impl ColorPoseEstimator {
@@ -37,6 +78,7 @@ impl ColorPoseEstimator {
             fixed_min_inliers: 100,
             fixed_max_rms_px: 1.8,
             volume: None,
+            stats: ColourEstimatorStats::default(),
         }
     }
 }
@@ -54,12 +96,13 @@ impl PoseEstimator for ColorPoseEstimator {
         let color = frame.color.as_ref()?;
         let depth = geometry.depth.as_ref().or(frame.depth.as_ref());
         // Turntable: cut the depth to the capture volume at the predicted pose, so features
-        // off the object get no 3D point and cannot enter a keyframe either. (The dense
-        // depth source already masks its image; the dot pattern's inner pipeline does not
-        // come through the turntable filter, and a mask cut by the live AI mask may not.)
+        // off the object get no 3D point and cannot enter a keyframe either — unless the
+        // depth source already cropped its depth to this volume (`depth_cropped`: the
+        // turntable filter and the dot depth both do), in which case masking again would
+        // only repeat the same per-pixel pass for every frame.
         let masked;
         let depth = match (depth, self.volume.as_ref()) {
-            (Some(d), Some((region, predicted))) => {
+            (Some(d), Some((region, predicted))) if !geometry.depth_cropped => {
                 masked = crate::turntable::mask_depth_to_volume(d, region, predicted);
                 Some(&masked)
             }
@@ -68,20 +111,39 @@ impl PoseEstimator for ColorPoseEstimator {
         let pose = self.tracker.estimate(color, depth, last_pose)?;
         let s = self.tracker.last_stats;
         log::trace!("colour tracking: {s:?}");
+        self.stats.estimates += 1;
+        self.stats.last_inliers = s.inliers;
+        self.stats.max_inliers = self.stats.max_inliers.max(s.inliers);
         let kind = if s.inliers >= self.fixed_min_inliers && s.rms_px <= self.fixed_max_rms_px { HintKind::Fixed } else { HintKind::Prior };
-        // Turntable: weak poses are not handed over at all. On the simulator they slide
-        // tangentially (~1 deg/frame once a revolving surface's features start matching
-        // shading edges instead of material points) and, tried first by the geometric
-        // tracker, they seed ICP into the same slide — measured 2.7 deg / 15 mm against
-        // 0.5 deg / 2 mm for geometry alone on the same cropped cloud. Strong poses are
-        // still handed over as fixed. The colour tracker is unaffected internally: its
-        // estimate succeeded, so `observe` still keyframes this frame at the tracker's
-        // pose and the next estimate matches against correctly placed points.
-        if self.volume.is_some() && kind == HintKind::Prior {
-            log::debug!("colour tracking (turntable): weak pose withheld, {s:?}");
-            return None;
+        // Turntable: a weak pose is handed over as a prior only inside the gate around the
+        // prediction (`turntable_colour_gate`). Ungated, weak poses on the simulator slid
+        // tangentially (~1 deg/frame once a revolving surface's features match shading
+        // edges instead of material points) and seeded ICP into the same slide — measured
+        // 2.7 deg / 15 mm against 0.5 deg / 2 mm for geometry alone; blanket withholding
+        // instead threw colour away exactly where geometry is blind (a rotationally
+        // symmetric but textured part: ICP cannot see the turn, a gated colour step can
+        // carry it, and the tracker keeps the prior because point-to-plane ICP has no
+        // gradient against it). Strong poses are handed over as fixed ungated. The colour
+        // tracker is unaffected internally: its estimate succeeded, so `observe` still
+        // keyframes this frame at the tracker's pose and the next estimate matches against
+        // correctly placed points.
+        if kind == HintKind::Prior {
+            if let Some((region, predicted)) = &self.volume {
+                if !turntable_colour_gate(&pose, predicted, last_pose, region) {
+                    self.stats.withheld += 1;
+                    log::debug!("colour tracking (turntable): weak pose withheld by gate, {s:?}");
+                    return None;
+                }
+            }
+            self.stats.handed_prior += 1;
+        } else {
+            self.stats.handed_fixed += 1;
         }
         Some(PoseHint { pose, kind })
+    }
+
+    fn colour_stats(&self) -> Option<ColourEstimatorStats> {
+        Some(self.stats)
     }
 
     fn observe(&mut self, _frame: &SensorFrame, status: &TrackingStatus) {
@@ -90,5 +152,43 @@ impl PoseEstimator for ColorPoseEstimator {
         } else {
             self.tracker.reject();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glam::{Quat, Vec3};
+
+    fn region() -> crate::TurntableRegion {
+        crate::TurntableRegion { normal: Vec3::Z, offset: 0.0, center: Vec3::ZERO, radius_mm: 100.0, height_mm: 100.0, plane_margin_mm: 3.0 }
+    }
+
+    fn rz(deg: f32) -> Transform {
+        Transform::from_rotation_translation(Quat::from_rotation_z(deg.to_radians()), Vec3::ZERO)
+    }
+
+    #[test]
+    fn the_gate_accepts_a_step_about_the_axis_close_to_the_prediction() {
+        let last = Transform::default();
+        let predicted = rz(2.0);
+        // The material-texture case: colour sees the 2 deg turn geometry also predicted.
+        assert!(turntable_colour_gate(&rz(2.5), &predicted, &last, &region()));
+        // No step at all: nothing to check an axis against.
+        assert!(turntable_colour_gate(&last, &last, &last, &region()));
+    }
+
+    #[test]
+    fn the_gate_rejects_slides_and_off_axis_steps() {
+        let last = Transform::default();
+        let predicted = rz(2.0);
+        // Tangential slide: 10 deg on from the prediction.
+        assert!(!turntable_colour_gate(&rz(12.0), &predicted, &last, &region()));
+        // Close to the prediction but the step itself turns about a side axis.
+        let side = Transform::from_rotation_translation(Quat::from_rotation_x(2.0f32.to_radians()), Vec3::ZERO);
+        assert!(!turntable_colour_gate(&side, &predicted, &last, &region()));
+        // Far translation.
+        let far = Transform::from_rotation_translation(Quat::from_rotation_z(2.0f32.to_radians()), Vec3::new(200.0, 0.0, 0.0));
+        assert!(!turntable_colour_gate(&far, &predicted, &last, &region()));
     }
 }

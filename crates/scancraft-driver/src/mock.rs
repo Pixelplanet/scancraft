@@ -262,6 +262,10 @@ struct SceneState {
     /// [`MOCK_TABLE_MARKERS`].
     table_markers: usize,
     platter_height_mm: f32,
+    /// Only a rotationally symmetric vase (no flutes, no canister/block) with a material
+    /// texture that turns with it: geometry cannot see its turn about the axis, colour can
+    /// ([`MockMotion::smooth_textured_vase`]).
+    smooth_textured_vase: bool,
 }
 
 impl SceneState {
@@ -386,25 +390,25 @@ fn marker_at(p: Vec3) -> i8 {
 }
 
 #[inline]
-fn vase_radius(z: f32, angle: f32) -> f32 {
+fn vase_radius(z: f32, angle: f32, smooth: bool) -> f32 {
     let dz = z - 55.0;
     let contour = 32.0 + 9.0 * (dz * 0.055).cos() - (dz * 0.015).powi(2) * 8.0;
-    let flutes = 2.5 * (6.0 * angle).sin();
+    let flutes = if smooth { 0.0 } else { 2.5 * (6.0 * angle).sin() };
     (contour + flutes).max(14.0)
 }
 
 #[inline]
-fn vase_sdf_eval(p: Vec3) -> f32 {
+fn vase_sdf_eval(p: Vec3, smooth: bool) -> f32 {
     let angle = p.y.atan2(p.x);
     let r = (p.x * p.x + p.y * p.y).sqrt();
-    r - vase_radius(p.z, angle)
+    r - vase_radius(p.z, angle, smooth)
 }
 
-fn vase_normal(p: Vec3) -> Vec3 {
+fn vase_normal(p: Vec3, smooth: bool) -> Vec3 {
     let eps = 0.25f32;
-    let gx = vase_sdf_eval(p + Vec3::X * eps) - vase_sdf_eval(p - Vec3::X * eps);
-    let gy = vase_sdf_eval(p + Vec3::Y * eps) - vase_sdf_eval(p - Vec3::Y * eps);
-    let gz = vase_sdf_eval(p + Vec3::Z * eps) - vase_sdf_eval(p - Vec3::Z * eps);
+    let gx = vase_sdf_eval(p + Vec3::X * eps, smooth) - vase_sdf_eval(p - Vec3::X * eps, smooth);
+    let gy = vase_sdf_eval(p + Vec3::Y * eps, smooth) - vase_sdf_eval(p - Vec3::Y * eps, smooth);
+    let gz = vase_sdf_eval(p + Vec3::Z * eps, smooth) - vase_sdf_eval(p - Vec3::Z * eps, smooth);
     Vec3::new(gx, gy, gz).normalize_or_zero()
 }
 
@@ -461,7 +465,7 @@ fn intersect_cylinder_finite(
     best
 }
 
-fn intersect_vase(orig: Vec3, dir: Vec3) -> Option<RayHit> {
+fn intersect_vase(orig: Vec3, dir: Vec3, smooth: bool) -> Option<RayHit> {
     const MAX_R: f32 = 46.0;
     const Z_MAX: f32 = 115.0;
 
@@ -505,7 +509,7 @@ fn intersect_vase(orig: Vec3, dir: Vec3) -> Option<RayHit> {
         let t_top = (Z_MAX - orig.z) / dir.z;
         if t_top >= t_enter - 1e-3 && t_top <= t_exit + 1e-3 {
             let p_top = orig + dir * t_top;
-            if vase_sdf_eval(p_top) <= 0.0 {
+            if vase_sdf_eval(p_top, smooth) <= 0.0 {
                 return Some(RayHit {
                     t: t_top,
                     pos: p_top,
@@ -519,20 +523,20 @@ fn intersect_vase(orig: Vec3, dir: Vec3) -> Option<RayHit> {
     const STEPS: usize = 16;
     let dt = (t_exit - t_enter) / STEPS as f32;
     let mut prev_t = t_enter;
-    let mut prev_f = vase_sdf_eval(orig + dir * prev_t);
+    let mut prev_f = vase_sdf_eval(orig + dir * prev_t, smooth);
     if prev_f <= 0.0 {
         let pos = orig + dir * prev_t;
-        return Some(RayHit { t: prev_t, pos, normal: vase_normal(pos), material: SceneMaterial::Vase });
+        return Some(RayHit { t: prev_t, pos, normal: vase_normal(pos, smooth), material: SceneMaterial::Vase });
     }
 
     for step in 1..=STEPS {
         let curr_t = t_enter + dt * step as f32;
-        let curr_f = vase_sdf_eval(orig + dir * curr_t);
+        let curr_f = vase_sdf_eval(orig + dir * curr_t, smooth);
         if curr_f <= 0.0 {
             let (mut lo, mut hi) = (prev_t, curr_t);
             for _ in 0..5 {
                 let mid = 0.5 * (lo + hi);
-                if vase_sdf_eval(orig + dir * mid) <= 0.0 {
+                if vase_sdf_eval(orig + dir * mid, smooth) <= 0.0 {
                     hi = mid;
                 } else {
                     lo = mid;
@@ -543,7 +547,7 @@ fn intersect_vase(orig: Vec3, dir: Vec3) -> Option<RayHit> {
             return Some(RayHit {
                 t,
                 pos,
-                normal: vase_normal(pos),
+                normal: vase_normal(pos, smooth),
                 material: SceneMaterial::Vase,
             });
         }
@@ -623,9 +627,11 @@ fn trace_scene_at(orig: Vec3, dir: Vec3, scene: &SceneState) -> Option<RayHit> {
     let mut best: Option<RayHit> = None;
     let candidates = [
         intersect_cylinder_finite(o, d, 0.0, 0.0, 105.0, -8.0, 0.0, SceneMaterial::Turntable),
-        intersect_vase(o, d),
-        intersect_cylinder_finite(o, d, 66.0, 14.0, 21.0, 0.0, 76.0, SceneMaterial::Canister),
-        intersect_block(o, d),
+        intersect_vase(o, d, scene.smooth_textured_vase),
+        // The smooth scene has the vase alone: the canister and block would give geometry
+        // their absolute angle as they turn.
+        if scene.smooth_textured_vase { None } else { intersect_cylinder_finite(o, d, 66.0, 14.0, 21.0, 0.0, 76.0, SceneMaterial::Canister) },
+        if scene.smooth_textured_vase { None } else { intersect_block(o, d) },
     ];
     for hit in candidates.into_iter().flatten() {
         if best.is_none_or(|b| hit.t < b.t) {
@@ -692,7 +698,23 @@ fn shade_rgb(hit: Option<RayHit>, y: u32, height: u32, scene: &SceneState) -> [u
         }
         SceneMaterial::Vase => {
             let glaze = (h.pos.z * 0.14).sin() * 0.5 + 0.5;
-            Vec3::new(196.0 + 28.0 * glaze, 92.0 + 24.0 * (1.0 - glaze), 60.0 + 16.0 * glaze)
+            let mut base = Vec3::new(196.0 + 28.0 * glaze, 92.0 + 24.0 * (1.0 - glaze), 60.0 + 16.0 * glaze);
+            if scene.smooth_textured_vase {
+                // Material texture in the turntable frame (`h.pos`): a checker of 10-degree
+                // sectors by 9 mm bands with a hashed shade, some cells near-black. Its
+                // corners turn with the part — they are what colour features can track the
+                // turn by when the surface itself is rotationally symmetric.
+                let angle = h.pos.y.atan2(h.pos.x);
+                let sector = (((angle + std::f32::consts::PI) / (2.0 * std::f32::consts::PI)) * 36.0).floor() as i64;
+                let band = (h.pos.z / 9.0).floor() as i64;
+                let mut hash = (sector as u64).wrapping_mul(0x9E37_79B9) ^ (band as u64).wrapping_mul(0x85EB_CA6B);
+                hash ^= hash >> 13;
+                hash = hash.wrapping_mul(0xC2B2_AE35);
+                hash ^= hash >> 16;
+                let shade = 0.35 + 0.75 * ((hash % 1000) as f32 / 1000.0);
+                base *= shade;
+            }
+            base
         }
         SceneMaterial::Canister => {
             if n.z > 0.8 {
@@ -876,6 +898,10 @@ pub struct MockMotion {
     /// Turntable passes: the scanner is held instead of standing on a tripod and sways while the
     /// turntable turns ([`MockSway`]). `None`: the scanner stands still (default).
     pub sway: Option<MockSway>,
+    /// Tests: the turntable scene is a single rotationally symmetric vase (no flutes, no
+    /// other objects) carrying a material texture that turns with it, so only colour
+    /// features can see its turn. Default false (the usual three-object scene).
+    pub smooth_textured_vase: bool,
 }
 
 /// A held scanner's motion in a turntable pass: smooth swings of the view direction about the
@@ -915,7 +941,7 @@ impl MockSway {
 impl Default for MockMotion {
     fn default() -> Self {
         // A manual turntable turned by hand: ~18 degrees a second (a turn in 20 s) at 15 fps.
-        Self { orbit_step_rad: ORBIT_STEP_RAD, turntable_step_rad: 1.2f32.to_radians(), period_ms: 66, disturb_frames: None, late_color_every: None, hand_turn: None, table_markers: 0, platter_height_mm: 8., turn_every: 0, sway: None }
+        Self { orbit_step_rad: ORBIT_STEP_RAD, turntable_step_rad: 1.2f32.to_radians(), period_ms: 66, disturb_frames: None, late_color_every: None, hand_turn: None, table_markers: 0, platter_height_mm: 8., turn_every: 0, sway: None, smooth_textured_vase: false }
     }
 }
 
@@ -1172,7 +1198,7 @@ impl MockDevice {
                 Some((from, to)) => {
                     // Every frame after the first is a step of the scanner or, in the window, of the hand.
                     let turned = (2..=frame_index).filter(|f| (from..=to).contains(f)).count() as f32;
-                    let scene = SceneState { angle: turned * motion.turntable_step_rad, static_table: true, table_markers: motion.table_markers, platter_height_mm: motion.platter_height_mm };
+                    let scene = SceneState { angle: turned * motion.turntable_step_rad, static_table: true, table_markers: motion.table_markers, platter_height_mm: motion.platter_height_mm, smooth_textured_vase: motion.smooth_textured_vase };
                     (CameraRig::new(640, 512, (step - turned) * motion.orbit_step_rad), scene, false)
                 }
                 None => (CameraRig::new(640, 512, step * motion.orbit_step_rad), SceneState::default(), false),
@@ -1180,7 +1206,7 @@ impl MockDevice {
         } else {
             let every = motion.turn_every.max(1) as f32;
             let turned = (step / every).floor() * every;
-            let scene = SceneState { angle: turned * motion.turntable_step_rad, static_table: true, table_markers: motion.table_markers, platter_height_mm: motion.platter_height_mm };
+            let scene = SceneState { angle: turned * motion.turntable_step_rad, static_table: true, table_markers: motion.table_markers, platter_height_mm: motion.platter_height_mm, smooth_textured_vase: motion.smooth_textured_vase };
             let (yaw, elevation, distance) = motion.sway.map_or((0.0, TURNTABLE_ELEVATION_DEG, TURNTABLE_DISTANCE_MM), |s| s.view(step));
             (CameraRig::looking(640, 512, yaw, elevation, distance), scene, true)
         };

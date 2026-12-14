@@ -31,6 +31,9 @@ pub struct FrameGeometry {
     /// The dense depth image the points came from, with intrinsics, if there is one. Enables the
     /// tracker's visibility check.
     pub depth: Option<DepthMap>,
+    /// `depth` was already cut to the turntable capture volume by the source that made it, so
+    /// consumers handed the same volume (colour features) must not mask it again.
+    pub depth_cropped: bool,
 }
 
 /// One frame's expensive, stateless work, done ahead of the sequential stage on a worker thread
@@ -123,6 +126,11 @@ pub trait DepthSource: Send {
     /// scanner. `None` while the tracker is locating in an existing model: its pose is not yet
     /// in that model's frame, so no predicted crop is trusted then.
     fn set_predicted_pose(&mut self, _pose: Option<Transform>) {}
+    /// How many frames the tracker has been lost for (0 while tracking), given before
+    /// [`process`](Self::process) with the predicted pose. A source that crops at the
+    /// predicted pose widens or drops the crop while lost, so re-location still sees the
+    /// object. Ignored by other sources.
+    fn set_tracker_lost(&mut self, _lost_frames: usize) {}
     /// Turntable capture: the capture volume in the tracker (object) frame plus the predicted
     /// pose for this frame, so a pose estimator can keep only features on the object. `None`
     /// before the volume is found, while locating, and for other sources.
@@ -384,6 +392,11 @@ pub trait PoseEstimator: Send {
     /// predicted pose, given before [`estimate`](Self::estimate) so the estimator can restrict
     /// its features to the object (colour features, the dot pattern). The default ignores it.
     fn set_turntable_volume(&mut self, _volume: Option<(TurntableRegion, Transform)>) {}
+    /// Colour estimator counters (estimates produced / handed over / withheld), for tests
+    /// that assert colour actually carried a pass. `None` for other estimators.
+    fn colour_stats(&self) -> Option<color::ColourEstimatorStats> {
+        None
+    }
     /// Turntable capture: sensor_then <- sensor_now measured by markers on the static table
     /// (`None` if this estimator does not see them).
     fn scene_motion(&self) -> Option<Transform> {
@@ -541,7 +554,7 @@ impl DepthSource for OnDeviceDepth {
         self.light.observe(frame);
         let depth = frame.depth.as_ref().filter(|d| d.intrinsics.is_some())?;
         let cloud = depth.to_point_cloud_with(&BackProjection { min_mm: self.min_mm, max_mm: self.max_mm, edge: self.edge });
-        (!cloud.is_empty()).then(|| FrameGeometry { cloud, depth: Some(depth.clone()) })
+        (!cloud.is_empty()).then(|| FrameGeometry { cloud, depth: Some(depth.clone()), depth_cropped: false })
     }
 
     fn room_light(&self) -> bool {
@@ -565,7 +578,7 @@ impl DepthSource for OnDeviceDepth {
         let PreparedGeometry::Cloud(cloud) = prepared else { return self.process(frame) };
         self.light.observe(frame);
         let depth = frame.depth.as_ref().filter(|d| d.intrinsics.is_some())?;
-        (!cloud.is_empty()).then(|| FrameGeometry { cloud, depth: Some(depth.clone()) })
+        (!cloud.is_empty()).then(|| FrameGeometry { cloud, depth: Some(depth.clone()), depth_cropped: false })
     }
 }
 
@@ -592,7 +605,7 @@ impl DepthSource for LaserLines {
 
     fn process(&mut self, frame: &SensorFrame) -> Option<FrameGeometry> {
         let result = self.0.process(frame)?;
-        (!result.cloud.is_empty()).then_some(FrameGeometry { cloud: result.cloud, depth: None })
+        (!result.cloud.is_empty()).then_some(FrameGeometry { cloud: result.cloud, depth: None, depth_cropped: false })
     }
 
     fn finish(&mut self) {
@@ -637,7 +650,7 @@ impl DepthSource for LaserLines {
             PreparedGeometry::Paired(paired) => self.0.process_paired(frame, paired)?,
             PreparedGeometry::Cloud(_) => return self.process(frame),
         };
-        (!result.cloud.is_empty()).then_some(FrameGeometry { cloud: result.cloud, depth: None })
+        (!result.cloud.is_empty()).then_some(FrameGeometry { cloud: result.cloud, depth: None, depth_cropped: false })
     }
 }
 
@@ -686,7 +699,7 @@ impl DepthSource for StereoMatchDepth {
     fn process(&mut self, frame: &SensorFrame) -> Option<FrameGeometry> {
         let depth = self.stereo.compute(frame.ir.as_ref()?)?;
         let cloud = depth.to_point_cloud(self.stereo.config.min_mm, self.stereo.config.max_mm);
-        (!cloud.is_empty()).then(|| FrameGeometry { cloud, depth: Some(depth) })
+        (!cloud.is_empty()).then(|| FrameGeometry { cloud, depth: Some(depth), depth_cropped: false })
     }
 }
 
@@ -903,6 +916,7 @@ impl PassPipeline {
         let pose_led = self.depth.pose_led();
         // The turntable filter crops with the predicted pose (object frame); while the tracker
         // locates in an existing model that pose is not in the model's frame yet.
+        self.depth.set_tracker_lost(tracker.lost_frames());
         self.depth.set_predicted_pose(if tracker.is_locating() { None } else { Some(tracker.predicted_pose()) });
         let mut prepared = prepared;
         let _s = scancraft_core::prof::span("pl.geometry");
@@ -962,7 +976,7 @@ impl PassPipeline {
             } else {
                 // ICP may recover a weak pose from the part, never from the
                 // uncropped scene. No region means no geometry at all.
-                geometry = FrameGeometry { cloud: self.depth.crop_unplaced_lines(&geometry.cloud), depth: None };
+                geometry = FrameGeometry { cloud: self.depth.crop_unplaced_lines(&geometry.cloud), depth: None, depth_cropped: false };
             }
         }
         drop(_s);
@@ -1061,7 +1075,7 @@ impl PassPipeline {
         // (also before the model starts, when the state is still `Idle`).
         status.too_fast_to_fuse = status.state != TrackingState::Lost && speed.is_some_and(|v| v > timing.max_fusion_mm_s);
         self.pending.push(depth_timing::PendingDepth {
-            cloud: geometry.cloud,
+cloud: geometry.cloud,
             depth: geometry.depth,
             ir_pose: hint.pose,
             ir_ms: frame.timestamp_ms,
@@ -1135,6 +1149,7 @@ impl PassPipeline {
         // Turntable capture: the depth's first frames still find the turntable, so the table's
         // markers can be told from the turntable's (nothing is fused).
         if self.depth.selects_volume() && self.depth.turntable_region().is_none() {
+            self.depth.set_tracker_lost(tracker.lost_frames());
             self.depth.set_predicted_pose(if tracker.is_locating() { None } else { Some(tracker.predicted_pose()) });
             let _ = self.depth.process(frame);
         }
@@ -1167,6 +1182,11 @@ impl PassPipeline {
         if let Some(c) = &self.color {
             c.colorize_new_points(points);
         }
+    }
+
+    /// Colour estimator counters of this pass's pose estimator (`None` if it is not colour).
+    pub fn colour_estimator_stats(&self) -> Option<color::ColourEstimatorStats> {
+        self.pose.as_ref().and_then(|p| p.colour_stats())
     }
 
     /// Turntable capture: the capture volume found in the first frames (`None` before that and

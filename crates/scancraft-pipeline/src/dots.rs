@@ -21,10 +21,45 @@ use scancraft_slam::{HintKind, PoseHint, Tracker, TrackingState};
 /// any frame is used, so a small object or a narrow depth window is not refused.
 pub const MIN_DOT_POINTS_TO_START: usize = 1500;
 
-/// Turntable capture volume for the dot depth: the region in the inner tracker's frame (the
-/// sensor frame the outer filter found it in — the inner world starts there) with this
-/// frame's predicted pose. Shared between [`DotsPose`] and [`DotsDepth`].
+/// Turntable capture volume for the dot depth: the region in the inner tracker's frame with
+/// this frame's predicted pose. Shared between [`DotsPose`] and [`DotsDepth`].
 type DotVolume = Arc<std::sync::Mutex<Option<(crate::TurntableRegion, Transform)>>>;
+
+/// The outer filter's capture volume (found in the `ir` pair's sensor frame) in the inner
+/// tracker's frame: first into the dot pair's frame with the inverse of
+/// [`SensorFrame::dots_to_ir`] (`p_dots = dots_to_ir^-1 * p_ir` — the two pairs are rectified
+/// with different calibrations, a real rotation/translation, not a detail), then rigidly by
+/// `anchor` (inner world <- dots sensor at anchor time: the inner tracker's predicted pose
+/// when the region was found, or identity if the inner world starts on that frame).
+fn anchor_dots_region(sensor_region: crate::TurntableRegion, dots_to_ir: Option<Transform>, anchor: &Transform) -> crate::TurntableRegion {
+    let in_dots = dots_to_ir.map_or(sensor_region, |t| crate::turntable::region_in_frame(sensor_region, &t.inverse()));
+    crate::turntable::region_in_frame(in_dots, anchor)
+}
+
+/// The start gate (`min_points`, see [`MIN_DOT_POINTS_TO_START`]) applies to the whole frame,
+/// then the turntable crop cuts cloud and depth: a small object with sparse dots (few points
+/// inside the volume) must still start the inner tracker. `None` when the uncropped cloud is
+/// below the gate, or the crop leaves nothing.
+fn gate_and_crop(cloud: scancraft_core::PointCloud, depth: scancraft_core::DepthMap, min_points: usize, volume: Option<(crate::TurntableRegion, Transform)>) -> Option<FrameGeometry> {
+    if cloud.is_empty() || cloud.len() < min_points {
+        return None;
+    }
+    let (cloud, depth, depth_cropped) = match volume {
+        Some((region, predicted)) => {
+            let cloud = scancraft_core::PointCloud::from_points(
+                cloud
+                    .points
+                    .iter()
+                    .copied()
+                    .filter(|p| region.contains(predicted.transform_point3(glam::Vec3::from(p.position))))
+                    .collect(),
+            );
+            (cloud, crate::turntable::mask_depth_to_volume(&depth, &region, &predicted), true)
+        }
+        None => (cloud, depth, false),
+    };
+    (!cloud.is_empty()).then(|| FrameGeometry { cloud, depth: Some(depth), depth_cropped })
+}
 
 /// Dense depth from the frame's dot pair (host stereo, as VCSEL Rapid).
 pub struct DotsDepth {
@@ -34,6 +69,9 @@ pub struct DotsDepth {
     min_points: Arc<AtomicUsize>,
     /// Turntable crop (see [`DotVolume`]); `None` outside turntable capture.
     volume: DotVolume,
+    /// Frames the inner tracker has been lost for: the crop widens with it and is dropped
+    /// past 30, as in the turntable filter, so the inner tracker can re-locate.
+    lost_frames: usize,
 }
 
 impl DotsDepth {
@@ -44,7 +82,7 @@ impl DotsDepth {
 
     fn gated(min_mm: f32, max_mm: f32, min_points: Arc<AtomicUsize>) -> (Self, DotVolume) {
         let volume: DotVolume = Arc::new(std::sync::Mutex::new(None));
-        (Self { stereo: scancraft_stereo::StereoDepth::new(scancraft_stereo::StereoDepthConfig::new(min_mm, max_mm)), min_points, volume: volume.clone() }, volume)
+        (Self { stereo: scancraft_stereo::StereoDepth::new(scancraft_stereo::StereoDepthConfig::new(min_mm, max_mm)), min_points, volume: volume.clone(), lost_frames: 0 }, volume)
     }
 }
 
@@ -63,8 +101,22 @@ impl DepthSource for DotsDepth {
         }
     }
 
+    fn set_tracker_lost(&mut self, lost_frames: usize) {
+        self.lost_frames = lost_frames;
+    }
+
     fn turntable_object_volume(&self) -> Option<(crate::TurntableRegion, Transform)> {
-        self.volume.lock().ok().and_then(|v| *v)
+        if self.lost_frames >= 30 {
+            return None;
+        }
+        self.volume.lock().ok().and_then(|v| *v).map(|(mut region, pose)| {
+            if self.lost_frames > 0 {
+                let w = (self.lost_frames as f32 * 10.0).min(150.0);
+                region.radius_mm += w;
+                region.height_mm += w;
+            }
+            (region, pose)
+        })
     }
 
     fn process(&mut self, frame: &SensorFrame) -> Option<FrameGeometry> {
@@ -72,24 +124,12 @@ impl DepthSource for DotsDepth {
         let cloud = depth.to_point_cloud(self.stereo.config.min_mm, self.stereo.config.max_mm);
         // Turntable: the inner tracker (and the colour features inside it) must follow the
         // object, not the static desk the dot pair sees. Cut cloud and depth to the volume
-        // at the predicted pose; the inner colour estimator is handed the same volume by
-        // the inner pipeline (`turntable_object_volume` above) and masks again, harmlessly.
-        let volume = self.volume.lock().ok().and_then(|v| *v);
-        let (cloud, depth) = match volume {
-            Some((region, predicted)) => {
-                let cloud = scancraft_core::PointCloud::from_points(
-                    cloud
-                        .points
-                        .iter()
-                        .copied()
-                        .filter(|p| region.contains(predicted.transform_point3(glam::Vec3::from(p.position))))
-                        .collect(),
-                );
-                (cloud, crate::turntable::mask_depth_to_volume(&depth, &region, &predicted))
-            }
-            None => (cloud, depth),
-        };
-        (!cloud.is_empty() && cloud.len() >= self.min_points.load(Ordering::Relaxed)).then(|| FrameGeometry { cloud, depth: Some(depth) })
+        // at the predicted pose (widened while the inner tracker is lost, dropped past 30
+        // lost frames); the inner colour estimator is handed the same volume by the inner
+        // pipeline (`turntable_object_volume` above). The start gate counts the uncropped
+        // cloud (`gate_and_crop`).
+        let volume = self.turntable_object_volume();
+        gate_and_crop(cloud, depth, self.min_points.load(Ordering::Relaxed), volume)
     }
 }
 
@@ -102,9 +142,15 @@ pub struct DotsPose {
     min_points: Arc<AtomicUsize>,
     /// State of the inner tracker for the last frame (for diagnostics).
     pub last_state: Option<TrackingState>,
-    /// Turntable capture volume in the sensor frame the outer filter found it in (the inner
-    /// tracker's world starts in that frame); `None` outside turntable capture.
+    /// Turntable capture volume in the `ir` sensor frame the outer filter found it in;
+    /// `None` outside turntable capture.
     sensor_region: Option<crate::TurntableRegion>,
+    /// That volume anchored in the inner tracker's frame (see `anchor_dots_region`), once
+    /// the inner tracker has a pose to anchor it with.
+    inner_region: Option<crate::TurntableRegion>,
+    /// Whether a sensor region was already present last frame (the frame it appears is the
+    /// frame it was found in).
+    region_seen: bool,
     /// The crop handed to the inner depth source each frame (shared with it).
     volume: DotVolume,
 }
@@ -115,7 +161,7 @@ impl DotsPose {
         let pose: Option<Box<dyn PoseEstimator>> = if color { Some(Box::new(crate::color::ColorPoseEstimator::new(min_mm, max_mm))) } else { None };
         let min_points = Arc::new(AtomicUsize::new(MIN_DOT_POINTS_TO_START));
         let (depth, volume) = DotsDepth::gated(min_mm, max_mm, min_points.clone());
-        Self { inner: PassPipeline { depth: Box::new(depth), pose, color: None, auto: None, exported_rgb_keyframes: 0, withhold_pose: false, pose_leads: false, timing: None, dense_marker: None, pending: Vec::new(), last_fixed: None, previous_fixed: None, deferred_keyframes: Vec::new() }, tracker: Tracker::new(), min_points, last_state: None, sensor_region: None, volume }
+        Self { inner: PassPipeline { depth: Box::new(depth), pose, color: None, auto: None, exported_rgb_keyframes: 0, withhold_pose: false, pose_leads: false, timing: None, dense_marker: None, pending: Vec::new(), last_fixed: None, previous_fixed: None, deferred_keyframes: Vec::new() }, tracker: Tracker::new(), min_points, last_state: None, sensor_region: None, inner_region: None, region_seen: false, volume }
     }
 }
 
@@ -128,12 +174,38 @@ impl PoseEstimator for DotsPose {
         self.sensor_region = region.copied();
     }
 
+    fn colour_stats(&self) -> Option<crate::color::ColourEstimatorStats> {
+        self.inner.colour_estimator_stats()
+    }
+
+    fn restart(&mut self) {
+        self.inner_region = None;
+        self.region_seen = false;
+    }
+
     fn estimate(&mut self, frame: &SensorFrame, _geometry: &FrameGeometry, _last_pose: &Transform) -> Option<PoseHint> {
         // Turntable: crop the inner dot depth to the object volume (in the inner tracker's
         // frame, at its predicted pose) so neither its geometry nor its colour features
-        // follow the static desk. While the inner tracker locates in a seeded model its
-        // poses are not in that frame, so no crop is trusted then.
-        let crop = if self.tracker.is_locating() { None } else { self.sensor_region.map(|r| (r, self.tracker.predicted_pose())) };
+        // follow the static desk. The volume arrives in the `ir` frame and on the frame it
+        // was found; anchor it into the inner frame (`anchor_dots_region`) with the inner
+        // tracker's predicted pose that frame — or, if the inner tracker has no model yet,
+        // on the frame the region appears, when the inner world starting there makes the
+        // anchor the identity. A held scanner between region-find and inner start is the
+        // remaining error, as with the sensor-frame crop it replaces. While the inner
+        // tracker locates in a seeded model its poses are not in that frame, so no crop is
+        // trusted then.
+        let just_found = self.sensor_region.is_some() && !self.region_seen;
+        self.region_seen = self.sensor_region.is_some();
+        if self.inner_region.is_none() && !self.tracker.is_locating() {
+            if let Some(region) = self.sensor_region {
+                let started = self.tracker.keyframes().iter().any(|k| !k.discarded);
+                if started || just_found {
+                    let anchor = if started { self.tracker.predicted_pose() } else { Transform::default() };
+                    self.inner_region = Some(anchor_dots_region(region, frame.dots_to_ir, &anchor));
+                }
+            }
+        }
+        let crop = if self.tracker.is_locating() { None } else { self.inner_region.map(|r| (r, self.tracker.predicted_pose())) };
         if let Ok(mut v) = self.volume.lock() {
             *v = crop;
         }
@@ -230,7 +302,7 @@ mod tests {
                     cloud.push(Point3D::new([i as f32 * 2.0 - 80.0, 300.0, j as f32 * 2.0 - 80.0]).with_normal([0.0, -1.0, 0.0]));
                 }
             }
-            Some(FrameGeometry { cloud, depth: None })
+            Some(FrameGeometry { cloud, depth: None, depth_cropped: false })
         }
     }
 
@@ -246,7 +318,7 @@ mod tests {
             for p in world_points() {
                 cloud.push(Point3D::new(ir_from_world.transform_point3(p).to_array()).with_normal([0.0, -1.0, 0.0]));
             }
-            Some(FrameGeometry { cloud, depth: None })
+            Some(FrameGeometry { cloud, depth: None, depth_cropped: false })
         }
         fn pose_led(&self) -> bool {
             true
@@ -302,6 +374,55 @@ mod tests {
         // The same frames without the transform (as before): the lines are millimetres off.
         let (worst, _) = run(false);
         assert!(worst > 3.0, "the test scene must show a missing transform: {worst:.3} mm");
+    }
+
+    fn test_region() -> crate::TurntableRegion {
+        crate::TurntableRegion { normal: Vec3::Z, offset: 0.0, center: Vec3::new(0.0, 300.0, 0.0), radius_mm: 50.0, height_mm: 100.0, plane_margin_mm: 3.0 }
+    }
+
+    /// The start gate counts the whole (uncropped) frame: a cloud of 2000 points with only
+    /// 10 inside the volume passes a 1500 gate and is cropped to those 10; a cloud of 1000
+    /// uncropped points is refused even though all of them are inside.
+    #[test]
+    fn the_start_gate_counts_the_uncropped_cloud() {
+        let mut cloud = PointCloud::new();
+        for i in 0..10 {
+            cloud.push(Point3D::new([i as f32, 310.0, 5.0]));
+        }
+        for _ in 10..2000 {
+            cloud.push(Point3D::new([500.0, 310.0, 5.0]));
+        }
+        let depth = scancraft_core::DepthMap::new(2, 1, 0.1, vec![3000, 3000]);
+        // Axis along +Y through (0,300,5): the points sit 10 mm above the plane (past the
+        // 3 mm margin) at radial distances |x| from the axis.
+        let mut region = test_region();
+        region.center = Vec3::new(0.0, 300.0, 5.0);
+        region.normal = Vec3::Y;
+        region.offset = 300.0;
+        let volume = Some((region, Transform::default()));
+        let got = gate_and_crop(cloud.clone(), depth.clone(), 1500, volume).expect("2000 uncropped pass a 1500 gate");
+        assert_eq!(got.cloud.len(), 10, "only the in-volume points remain");
+        let mut small = cloud.clone();
+        small.points.truncate(1000);
+        assert!(gate_and_crop(small, depth, 1500, volume).is_none(), "1000 uncropped must not pass a 1500 gate");
+    }
+
+    /// The anchored dots volume is the `ir` volume moved by `dots_to_ir^-1` and then by the
+    /// anchor pose: a point inside in the `ir` frame lands inside in the inner frame.
+    #[test]
+    fn the_anchored_dots_region_is_the_ir_region_in_the_inner_frame() {
+        let dots_to_ir = Transform::from_rotation_translation(Quat::from_rotation_z(0.2), Vec3::new(10.0, -5.0, 2.0));
+        let anchor = Transform::from_rotation_translation(Quat::from_rotation_x(-0.1), Vec3::new(3.0, 4.0, 5.0));
+        let anchored = anchor_dots_region(test_region(), Some(dots_to_ir), &anchor);
+        let inside_ir = Vec3::new(10.0, 300.0, 50.0);
+        let inside_inner = anchor.transform_point3(dots_to_ir.inverse().transform_point3(inside_ir));
+        assert!(anchored.contains(inside_inner));
+        let outside_ir = Vec3::new(200.0, 300.0, 50.0);
+        let outside_inner = anchor.transform_point3(dots_to_ir.inverse().transform_point3(outside_ir));
+        assert!(!anchored.contains(outside_inner));
+        // Without a transform the region is only anchored.
+        let plain = anchor_dots_region(test_region(), None, &anchor);
+        assert!(plain.contains(anchor.transform_point3(inside_ir)));
     }
 }
 

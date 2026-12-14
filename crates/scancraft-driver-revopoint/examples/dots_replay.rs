@@ -62,7 +62,7 @@ fn main() {
     let mut geometry_only = DotsPose::new(lo, hi, false);
     // Ungated: the raw dot-depth point count of every frame.
     let mut dots = DotsDepth::new(lo, hi);
-    let empty = FrameGeometry { cloud: PointCloud::new(), depth: None };
+    let empty = FrameGeometry { cloud: PointCloud::new(), depth: None, depth_cropped: false };
     let mut tally: BTreeMap<String, usize> = BTreeMap::new();
     let mut n = 0usize;
     scancraft_driver_revopoint::offline::decode_recording(&config, Arc::new(calibration), main, rgb, |frame| {

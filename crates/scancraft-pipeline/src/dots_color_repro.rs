@@ -227,7 +227,7 @@ impl DepthSource for LinePoints {
     }
 
     fn process(&mut self, _frame: &SensorFrame) -> Option<FrameGeometry> {
-        Some(FrameGeometry { cloud: self.0.clone(), depth: None })
+        Some(FrameGeometry { cloud: self.0.clone(), depth: None, depth_cropped: false })
     }
 }
 

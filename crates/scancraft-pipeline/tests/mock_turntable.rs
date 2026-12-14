@@ -25,12 +25,17 @@ struct Run {
     final_turn_deg: f32,
     points: Vec<Vec3>,
     region_radius: f32,
+    colour: Option<scancraft_pipeline::color::ColourEstimatorStats>,
 }
 
 /// One turntable pass of `frames` frames; errors are of the tracker's relative pose against the
 /// simulator's ground truth (sensor in the turntable frame) from the first tracked frame on.
 fn run(tracking: TrackingMode, frames: u64, motion: MockMotion) -> Run {
-    let config = ScanConfig { turntable_mode: TurntableMode::TurntableContinuous, tracking, color_texture: false, ..ScanConfig::default() };
+    run_mode(tracking, frames, motion, TurntableMode::TurntableContinuous)
+}
+
+fn run_mode(tracking: TrackingMode, frames: u64, motion: MockMotion, turntable_mode: TurntableMode) -> Run {
+    let config = ScanConfig { turntable_mode, tracking, color_texture: false, ..ScanConfig::default() };
     let mut pipeline = scancraft_pipeline::pipeline_for(&config, 150.0, 450.0).unwrap();
     assert!(pipeline.depth.sensor_static(), "turntable capture keeps the IMU out of tracking");
     // The simulator's IMU reports the scanner's orientation in the world (identity mounting): a
@@ -67,7 +72,8 @@ fn run(tracking: TrackingMode, frames: u64, motion: MockMotion) -> Run {
     let points = tracker.fused_points().iter().map(|p| to_turntable.transform_point3(Vec3::from(p.position))).collect();
     let final_turn_deg = last.rotation.angle_between(Quat::IDENTITY).to_degrees();
     let region_radius = pipeline.turntable_region().map_or(0.0, |r| r.radius_mm);
-    Run { tracked, lost, skipped, max_rot_err_deg: max_rot, max_trans_err_mm: max_trans, final_turn_deg, points, region_radius }
+    let colour = pipeline.colour_estimator_stats();
+    Run { tracked, lost, skipped, max_rot_err_deg: max_rot, max_trans_err_mm: max_trans, final_turn_deg, points, region_radius, colour }
 }
 
 /// The simulator's vase radius at height `z` and angle `angle` (turntable frame; `mock.rs`).
@@ -179,6 +185,63 @@ fn color_tracking_follows_the_object_with_a_held_scanner() {
     let r = run(TrackingMode::Color, frames, motion);
     check("color+held", &r, frames, &motion);
     check_coverage("color+held", &r);
+}
+
+/// Fast sway (about 3.7 deg of yaw a frame at peak, plus turntable turn): the tracker loses
+/// frames and must re-locate on the widened/dead-reckoned crop — tracked frames stay at true
+/// poses (bounded max error) and no static table is fused at wrong poses.
+fn fast_sway() -> MockMotion {
+    MockMotion { turntable_step_rad: 2.0f32.to_radians(), sway: Some(MockSway { yaw_deg: 30.0, elevation_deg: 10.0, distance_mm: 40.0, period_frames: 45.0 }), ..MockMotion::default() }
+}
+
+#[test]
+fn feature_tracking_recovers_from_a_fast_sway() {
+    let motion = fast_sway();
+    let frames = 121;
+    let r = run(TrackingMode::Feature, frames, motion);
+    check("feature+fast-sway", &r, frames, &motion);
+}
+
+#[test]
+fn color_tracking_recovers_from_a_fast_sway() {
+    let motion = fast_sway();
+    let frames = 121;
+    let r = run(TrackingMode::Color, frames, motion);
+    check("color+fast-sway", &r, frames, &motion);
+    let colour = r.colour.expect("colour estimator stats");
+    println!("color+fast-sway colour stats: {colour:?}");
+    assert!(colour.handed_prior + colour.handed_fixed > 20, "colour poses were handed to the tracker: {colour:?}");
+}
+
+/// Step mode: the turntable stands still and jumps 10 degrees every 5 frames. Rotation about
+/// the platter axis leaves the capture cylinder unchanged, so the object-frame crop needs no
+/// prediction to be exact in that direction.
+#[test]
+fn feature_tracking_follows_a_stepping_turntable() {
+    let motion = MockMotion { turntable_step_rad: 2.0f32.to_radians(), turn_every: 5, ..MockMotion::default() };
+    let frames = 181;
+    let r = run_mode(TrackingMode::Feature, frames, motion, TurntableMode::TurntableStep);
+    check("feature+step", &r, frames, &motion);
+}
+
+/// The case colour tracking exists for: a rotationally symmetric part (no flutes, nothing
+/// else on the turntable) whose material texture turns with it. Geometry cannot see the turn
+/// about the axis; colour poses must carry it, and the stats must show they were handed over.
+#[test]
+fn color_tracking_carries_a_symmetric_textured_object() {
+    let motion = MockMotion { turntable_step_rad: 1.0f32.to_radians(), smooth_textured_vase: true, ..MockMotion::default() };
+    let frames = 181;
+    let r = run(TrackingMode::Color, frames, motion);
+    println!("smooth: {} tracked, {} lost, error {:.2} deg / {:.2} mm, colour {:?}", r.tracked, r.lost, r.max_rot_err_deg, r.max_trans_err_mm, r.colour);
+    assert!(r.skipped <= 3, "only the table-finding frames carry no geometry ({})", r.skipped);
+    assert!(r.lost * 20 <= frames as usize, "{} of {frames} frames lost", r.lost);
+    assert!(r.max_rot_err_deg < 2.5, "rotation error {:.2} deg", r.max_rot_err_deg);
+    assert!(r.max_trans_err_mm < 8.0, "translation error {:.2} mm", r.max_trans_err_mm);
+    let table = r.points.iter().filter(|p| on_static_table(**p)).count();
+    assert!(table * 200 < r.points.len(), "{table} of {} fused points lie on the static table", r.points.len());
+    let colour = r.colour.expect("colour estimator stats");
+    assert!(colour.estimates >= 80, "colour produced poses: {colour:?}");
+    assert!(colour.handed_prior + colour.handed_fixed >= 80, "colour poses carried the pass: {colour:?}");
 }
 
 #[test]

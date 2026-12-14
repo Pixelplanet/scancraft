@@ -108,12 +108,31 @@ pub struct TurntableFilter {
     object_region: Option<TurntableRegion>,
     /// This frame's predicted pose (world <- sensor) from the tracker
     /// ([`DepthSource::set_predicted_pose`]); `None` while locating or before it is given.
+    /// While the tracker is lost this is dead-reckoned (see `last_step`), because the
+    /// tracker's own prediction freezes at the last accepted pose.
     predicted_pose: Option<scancraft_core::Transform>,
+    /// Frames the tracker has been lost for, fed before every frame
+    /// ([`DepthSource::set_tracker_lost`]): the crop widens with it and is dropped entirely
+    /// past [`LOST_SKIP_FRAMES`], so re-location keeps seeing the object.
+    lost_frames: usize,
+    /// The tracker's last tracking step (predicted <- previous predicted), kept for dead
+    /// reckoning while lost.
+    last_step: Option<scancraft_core::Transform>,
+    /// The last predicted pose given while tracking (the step's other end).
+    prev_predicted: Option<scancraft_core::Transform>,
+    /// Whether `last_step` may no longer be refreshed from `prev_predicted` (a lost spell
+    /// intervened): the step across the spell is several frames of motion, not one step.
+    step_stale: bool,
+    /// Region found while no predicted pose was trusted (locating): anchor it in the
+    /// tracker frame at the first predicted pose after the lock (the sensor-then frame the
+    /// region stands in is then the pose at the lock, as the sensor-motion fallback already
+    /// assumes the scanner stood still between finding and locking).
+    pending_anchor: bool,
 }
 
 impl TurntableFilter {
     pub fn new(inner: Box<dyn DepthSource>, config: TurntableConfig) -> Self {
-        Self { inner, config, region: None, defer_lines: false, line_region: None, platter: Vec::new(), line_anchor: None, crop_from_table: None, pool: Vec::new(), pooled_frames: 0, motion: None, object_region: None, predicted_pose: None }
+        Self { inner, config, region: None, defer_lines: false, line_region: None, platter: Vec::new(), line_anchor: None, crop_from_table: None, pool: Vec::new(), pooled_frames: 0, motion: None, object_region: None, predicted_pose: None, lost_frames: 0, last_step: None, prev_predicted: None, step_stale: true, pending_anchor: false }
     }
 
     pub fn defer_lines(&mut self) {
@@ -218,6 +237,7 @@ impl TurntableFilter {
         // No tracker pose is known for a preset region: it stands in the sensor frame it was
         // given in, which callers that crop with a pose of their own keep using.
         self.object_region = None;
+        self.pending_anchor = false;
         self
     }
 
@@ -226,26 +246,69 @@ impl TurntableFilter {
         self.region.as_ref()
     }
 
+    /// Past this many lost frames no crop at all is trusted (see `lost_frames`).
+    const LOST_SKIP_FRAMES: usize = 30;
+
+    /// The object-frame volume, widened while the tracker is lost: the predicted pose (even
+    /// dead-reckoned) drifts from the truth the longer the loss lasts.
+    fn effective_object_region(&self) -> Option<TurntableRegion> {
+        self.object_region.map(|r| self.widened(r))
+    }
+
+    fn widened(&self, mut region: TurntableRegion) -> TurntableRegion {
+        if self.lost_frames > 0 {
+            let w = (self.lost_frames as f32 * 10.0).min(150.0);
+            region.radius_mm += w;
+            region.height_mm += w;
+        }
+        region
+    }
+
+    fn crop_skipped(&self) -> bool {
+        self.lost_frames >= Self::LOST_SKIP_FRAMES
+    }
+
     /// The capture volume in the current sensor frame's terms: `contains` for a point of this
-    /// frame (the region moved by the sensor's motion since it was found).
+    /// frame (the region moved by the sensor's motion since it was found). Past
+    /// [`LOST_SKIP_FRAMES`](Self::LOST_SKIP_FRAMES) lost frames nothing is cropped.
     fn keeps(&self, region: &TurntableRegion, p: Vec3) -> bool {
-        // Object frame first: the volume is fixed in the tracker frame, this frame's points
-        // reach it through the predicted pose (the guess registration starts from). The volume
-        // is generous (radius/height margins), and the turntable axis does not move in the
-        // object frame, so a one-step prediction error costs a few mm of margin, not the part.
-        if let (Some(obj), Some(pred)) = (self.object_region, self.predicted_pose) {
-            return obj.contains(pred.transform_point3(p));
+        if self.crop_skipped() {
+            return true;
         }
-        match &self.motion {
-            Some(m) => region.contains(m.transform_point3(p)),
-            None => region.contains(p),
+        // Measured table-marker motion first: it is this pass's own measurement of a held
+        // scanner (the sensor-motion crop marker passes always had), not a one-frame
+        // constant-velocity guess, and it is in the sensor frame these points are in — the
+        // object-frame test below would misplace a depth image of a different frame (deferred
+        // placement) or a marker-gap frame. The object frame is for the passes with no such
+        // measurement (Feature, Color tracking).
+        if let Some(m) = &self.motion {
+            return self.widened(*region).contains(m.transform_point3(p));
         }
+        // Object frame: the volume is fixed in the tracker frame, this frame's points reach
+        // it through the predicted pose (the guess registration starts from, dead-reckoned
+        // while lost). The volume is generous (radius/height margins), and the turntable axis
+        // does not move in the object frame, so a one-step prediction error costs a few mm
+        // of margin, not the part. Never for deferred line crops (`defer_lines`): those are
+        // cut by `crop_lines` at the marker pose of their own frame.
+        if !self.defer_lines {
+            if let (Some(obj), Some(pred)) = (self.effective_object_region(), self.predicted_pose) {
+                return obj.contains(pred.transform_point3(p));
+            }
+        }
+        self.widened(*region).contains(p)
     }
 
     /// The volume in the object frame plus this frame's predicted pose, for pose estimators
     /// that must keep their features on the object (colour, dots).
     fn object_volume(&self) -> Option<(TurntableRegion, scancraft_core::Transform)> {
-        Some((self.object_region?, self.predicted_pose?))
+        // Not while the crop is skipped (lost too long: re-location needs the whole scene),
+        // and not for pose-led (laser) sources: their points are cut at their own frame's
+        // marker pose (`crop_lines`), and a colour estimator of such a pass (Cross Lines +
+        // Color) gets its volume in the dot pair's frame through `DotsPose` instead.
+        if self.crop_skipped() || self.defer_lines || self.inner.pose_led() {
+            return None;
+        }
+        Some((self.effective_object_region()?, self.predicted_pose?))
     }
 }
 
@@ -262,8 +325,48 @@ impl DepthSource for TurntableFilter {
         self.motion = motion;
     }
 
+    fn set_tracker_lost(&mut self, lost_frames: usize) {
+        self.lost_frames = lost_frames;
+        if lost_frames > 0 {
+            self.step_stale = true;
+        }
+    }
+
     fn set_predicted_pose(&mut self, pose: Option<scancraft_core::Transform>) {
-        self.predicted_pose = pose;
+        let Some(pose) = pose else {
+            // Locating (or a fresh tracker): a pose anchored in the previous tracker frame
+            // must not be applied in another one. Re-anchor after the lock instead.
+            self.predicted_pose = None;
+            self.object_region = None;
+            self.pending_anchor = self.region.is_some();
+            return;
+        };
+        if self.lost_frames == 0 {
+            if !self.step_stale {
+                if let Some(prev) = self.prev_predicted {
+                    self.last_step = Some(crate::compose(&pose, &prev.inverse()));
+                }
+            }
+            self.step_stale = false;
+            self.prev_predicted = Some(pose);
+            self.predicted_pose = Some(pose);
+            if self.pending_anchor {
+                if let Some(r) = self.region {
+                    self.object_region = Some(region_in_frame(r, &pose));
+                }
+                self.pending_anchor = false;
+            }
+        } else {
+            // Lost: the tracker's prediction is frozen at the last accepted pose. Dead-reckon
+            // with the last tracking step so the volume stays on the (turning, scanned-by-a-
+            // moving-scanner) object instead of the place the scanner has since left; the
+            // widening in `effective_object_region` covers the drift.
+            let base = self.predicted_pose.unwrap_or(pose);
+            self.predicted_pose = Some(match self.last_step {
+                Some(step) => crate::compose(&step, &base),
+                None => pose,
+            });
+        }
     }
 
     fn turntable_object_volume(&self) -> Option<(TurntableRegion, scancraft_core::Transform)> {
@@ -405,9 +508,15 @@ impl TurntableFilter {
                     // Anchor the volume in the object (tracker) frame once, with the pose
                     // predicted for the frame that found it. A fresh tracker stands at
                     // identity here, so it is the pooled sensor frame; while locating no
-                    // pose is trusted (`predicted_pose: None`), there is no anchor and
-                    // `keeps` falls back to the sensor-motion crop as before.
-                    self.object_region = self.predicted_pose.map(|p| region_in_frame(*r, &p));
+                    // pose is trusted (`predicted_pose: None`), there is no anchor yet and
+                    // `keeps` falls back to the sensor-motion crop until the lock, when
+                    // `set_predicted_pose` anchors it (`pending_anchor`).
+                    if self.lost_frames == 0 {
+                        self.object_region = self.predicted_pose.map(|p| region_in_frame(*r, &p));
+                        self.pending_anchor = self.object_region.is_none();
+                    } else {
+                        self.pending_anchor = true;
+                    }
                 }
                 None => {
                     log::warn!("turntable: no table plane with an object on it found yet");
@@ -415,17 +524,25 @@ impl TurntableFilter {
                 }
             }
         }
-        if self.defer_lines {
+        if self.defer_lines || self.crop_skipped() {
+            // Deferred lines are cut at their own marker pose; a long-lost tracker gets the
+            // whole frame back so re-location can find the object again (nothing is fused
+            // from a lost frame, and an unconfirmed re-location fuses nothing either). The
+            // lost crop up to that point is widened and dead-reckoned (`keeps`).
             return Some(geometry);
         }
         let cloud = self.crop_unplaced_lines(&geometry.cloud);
         // The depth image feeds the tracker's visibility check and colour features: cut it to
         // the same volume, so neither sees the static desk/wall as free space or features.
-        let depth = geometry.depth.map(|d| match self.object_volume() {
-            Some((region, pred)) => mask_depth_to_volume(&d, &region, &pred),
-            None => d,
-        });
-        Some(FrameGeometry { cloud, depth })
+        let was_cropped = geometry.depth_cropped;
+        let (depth, depth_cropped) = match geometry.depth {
+            Some(d) => match self.object_volume() {
+                Some((region, pred)) => (Some(mask_depth_to_volume(&d, &region, &pred)), true),
+                None => (Some(d), was_cropped),
+            },
+            None => (None, false),
+        };
+        Some(FrameGeometry { cloud, depth, depth_cropped })
     }
 }
 
@@ -446,9 +563,12 @@ pub fn region_in_frame(region: TurntableRegion, pose: &scancraft_core::Transform
 
 /// A copy of `depth` with every pixel outside `region` zeroed: the pixel's sensor-frame point
 /// (from its intrinsics) is taken to the object frame with `pose` and tested against the
-/// volume. Pixels without intrinsics or depth pass through unchanged (there is nothing to
-/// test them with). Used for the tracker's visibility check and for colour features, so
-/// neither follows the static background on a turntable.
+/// volume. A depth without intrinsics passes through unchanged (there is nothing to test
+/// pixels with) — harmless: every consumer of the masked depth needs intrinsics to use it
+/// (the tracker's visibility check and carving pair depth with them, the colour tracker
+/// needs them for feature depths), so such a depth is no measurement either way. Used for
+/// the tracker's visibility check and for colour features, so neither follows the static
+/// background on a turntable.
 pub fn mask_depth_to_volume(depth: &scancraft_core::DepthMap, region: &TurntableRegion, pose: &scancraft_core::Transform) -> scancraft_core::DepthMap {
     let Some(k) = depth.intrinsics else { return depth.clone() };
     let (w, h) = (depth.width as usize, depth.height as usize);
@@ -869,6 +989,111 @@ mod tests {
     }
 
     const STEP: f32 = 0.035; // 2 degrees per frame
+
+    fn simple_region() -> TurntableRegion {
+        TurntableRegion { normal: Vec3::Z, offset: -50., center: Vec3::new(0., 300., -50.),
+            radius_mm: 50., height_mm: 80., plane_margin_mm: 3. }
+    }
+
+    fn plain_filter(region: TurntableRegion) -> TurntableFilter {
+        TurntableFilter::new(Box::new(OnDeviceDepth::new(150.0, 600.0)), TurntableConfig::default()).with_region(region)
+    }
+
+    /// Measured table-marker motion beats the object-frame guess in `keeps`: marker passes
+    /// keep the sensor-motion crop they always had, and a point the object volume (anchored
+    /// 1000 mm away here) would refuse is kept by the motion-compensated sensor volume.
+    #[test]
+    fn measured_motion_beats_the_object_frame_guess() {
+        let region = simple_region();
+        let mut filter = plain_filter(region);
+        let shifted = Transform::from_rotation_translation(Quat::IDENTITY, Vec3::X * 1000.);
+        filter.object_region = Some(region_in_frame(region, &shifted));
+        filter.set_tracker_lost(0);
+        filter.set_predicted_pose(Some(Transform::default()));
+        let p = region.center + Vec3::Z * 40.;
+        assert!(!filter.object_region.unwrap().contains(p), "the object volume is somewhere else");
+        filter.set_sensor_motion(Some(Transform::default()));
+        assert!(filter.keeps(&region, p), "measured motion (identity) keeps the sensor-frame point");
+        filter.set_sensor_motion(None);
+        assert!(!filter.keeps(&region, p), "without motion the object-frame test applies");
+        assert!(filter.object_volume().is_some());
+        // Deferred (pose-led laser) filters never hand out an object volume.
+        filter.defer_lines();
+        assert!(filter.keeps(&region, p), "deferred lines fall back to the sensor volume, not the object guess (which refuses p)");
+        filter.set_sensor_motion(Some(Transform::default()));
+        assert!(filter.keeps(&region, p));
+        assert!(filter.object_volume().is_none());
+    }
+
+    /// While lost the crop widens (and dead-reckons), and past 30 lost frames it is skipped.
+    #[test]
+    fn lost_frames_widen_then_skip_the_crop_and_dead_reckon() {
+        let region = simple_region();
+        let mut filter = plain_filter(region);
+        filter.object_region = Some(region);
+        let rz = |deg: f32| Transform::from_rotation_translation(Quat::from_rotation_z(deg.to_radians()), Vec3::ZERO);
+        filter.set_tracker_lost(0);
+        filter.set_predicted_pose(Some(rz(2.0)));
+        filter.set_predicted_pose(Some(rz(4.0)));
+        // A point 80 mm off-axis: outside the 50 mm radius, inside the widened one.
+        let p = region.center + Vec3::X * 80. + Vec3::Z * 40.;
+        assert!(!filter.keeps(&region, p));
+        filter.set_tracker_lost(5);
+        filter.set_predicted_pose(Some(rz(4.0))); // frozen tracker prediction while lost
+        let angle = filter.predicted_pose.unwrap().rotation.to_axis_angle().1.to_degrees();
+        assert!((angle - 6.0).abs() < 0.01, "dead-reckoned one more 2 deg step, got {angle}");
+        assert!(filter.keeps(&region, p), "radius widened by 5 lost frames");
+        filter.set_tracker_lost(40);
+        assert!(filter.keeps(&region, Vec3::new(9999.0, 9999.0, 9999.0)), "crop skipped when lost too long");
+        assert!(filter.object_volume().is_none());
+    }
+
+    /// A volume found while locating gets its object anchor at the lock, and an anchor is
+    /// dropped when the predicted pose goes away (a new tracker frame must not inherit it).
+    #[test]
+    fn a_pending_anchor_is_taken_at_the_lock_and_dropped_without_a_pose() {
+        let region = simple_region();
+        let mut filter = TurntableFilter::new(Box::new(OnDeviceDepth::new(150.0, 600.0)), TurntableConfig::default());
+        filter.region = Some(region);
+        filter.set_predicted_pose(None);
+        assert!(filter.object_region.is_none() && filter.pending_anchor);
+        let lock = Transform::from_rotation_translation(Quat::from_rotation_z(0.3), Vec3::new(10.0, 20.0, 30.0));
+        filter.set_tracker_lost(0);
+        filter.set_predicted_pose(Some(lock));
+        let anchored = filter.object_region.expect("anchored at the lock");
+        assert!(anchored.center.distance(lock.transform_point3(region.center)) < 0.01);
+        assert!(!filter.pending_anchor);
+        filter.set_predicted_pose(None);
+        assert!(filter.object_region.is_none(), "stale anchor dropped with the pose");
+    }
+
+    #[test]
+    fn the_disc_rim_fit_centres_on_the_disc_not_the_centroid() {
+        let centre = Vec2::new(12.0, -7.0);
+        let mut layer = Vec::new();
+        for ix in -40..=40 {
+            for iy in -40..=40 {
+                let q = Vec2::new(ix as f32 * 3.0, iy as f32 * 3.0);
+                if q.distance(centre) <= 100.0 {
+                    layer.push(q);
+                }
+            }
+        }
+        let near = Vec2::ZERO; // the object centroid, ~14 mm off the axis
+        let fit = disc_circle_center(&layer, near).expect("a full disc rim fits");
+        assert!(fit.distance(centre) < 2.0, "centre {fit:?} vs {centre:?}");
+        // A short arc cannot fix a centre.
+        let arc: Vec<Vec2> = layer.iter().copied().filter(|q| {
+            let a = (*q - centre).y.atan2(q.x - centre.x).to_degrees();
+            (-40.0..=40.0).contains(&a)
+        }).collect();
+        assert!(disc_circle_center(&arc, near).is_none(), "an 80-degree arc is refused");
+        // A disc whose centre is beyond the 60 mm guard is refused, not fitted.
+        let far: Vec<Vec2> = layer.iter().map(|q| *q + Vec2::new(68.0, 7.0)).collect();
+        assert!(disc_circle_center(&far, near).is_none(), "centre 80 mm from the centroid is refused");
+        // Too few points altogether.
+        assert!(disc_circle_center(&layer[..100], near).is_none());
+    }
 
     #[test]
     fn marker_lines_keep_the_same_part_when_scanner_and_platter_both_move() {
