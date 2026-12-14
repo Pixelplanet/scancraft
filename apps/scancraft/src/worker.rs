@@ -1092,6 +1092,7 @@ pub async fn scan_worker_in(
                     undecided_evidence: counts.undecided_evidence,
                     undecided_revolution: counts.undecided_revolution,
                     kept_judged: counts.kept_judged,
+                    kept_capture_volume: counts.kept_capture_volume,
                     evidence_resets: counts.evidence_resets as u64,
                 });
             }

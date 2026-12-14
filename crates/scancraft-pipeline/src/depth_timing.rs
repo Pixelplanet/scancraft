@@ -267,7 +267,7 @@ mod tests {
             dense_marker: None,
             pending: Vec::new(),
             last_fixed: None,
-            previous_fixed: None, line_pose: None,
+            previous_fixed: None, line_pose: None, frames_without_fixed: 0, placed_frame: None,
             deferred_keyframes: Vec::new(),
         };
         // Every frame fused is stored (a slow turn moves less than the default keyframe step).

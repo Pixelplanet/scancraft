@@ -324,6 +324,10 @@ pub struct SceneryCounts {
     /// ... inside the turning markers' reach (the safety circle).
     pub kept_marker_reach: u64,
     pub kept_at_axis: u64,
+    /// Points fused at once without a verdict because they lie inside the capture volume
+    /// estimated at the start (the part's cylinder above the turntable top): they start the model
+    /// and carry ICP through frames the markers cannot place.
+    pub kept_capture_volume: u64,
     /// Times the evidence was started again at its size limit.
     pub evidence_resets: u32,
 }
@@ -470,6 +474,11 @@ impl Watch {
 
     pub(crate) fn bin(&self) -> u32 {
         self.bin
+    }
+
+    /// Counts points fused at once inside the capture volume ([`SceneryCounts::kept_capture_volume`]).
+    pub(crate) fn count_capture_volume(&mut self, n: usize) {
+        self.counts.kept_capture_volume += n as u64;
     }
 
     pub(crate) fn counts(&self) -> SceneryCounts {
@@ -662,6 +671,12 @@ impl Watch {
     /// nothing was proved about (undecided), scenery least of all, never finds it.
     pub(crate) fn is_turning(&self, t: Vec3, o: Option<Vec3>, bin: u32) -> bool {
         matches!(self.verdict(t, o, bin), Verdict::Keep(KeepWhy::ObjectFrame | KeepWhy::NotPersistent))
+    }
+
+    /// True if the point lies on a surface that goes round the axis (the platter top, a disc): it
+    /// cannot fix the turn, so ICP of a frame without a marker pose leaves it out.
+    pub(crate) fn goes_round(&self, t: Vec3) -> bool {
+        self.radial(t).is_some() && self.ring_goes_round(t)
     }
 
     /// True if the point is static (see [`verdict`](Self::verdict)).

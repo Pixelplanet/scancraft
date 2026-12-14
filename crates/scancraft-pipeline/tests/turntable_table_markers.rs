@@ -230,8 +230,8 @@ fn print(name: &str, r: &Run) {
 /// What is not in these counts would be fused without the judgement knowing.
 fn assert_off_points_counted(name: &str, r: &Run) {
     let c = r.counts.expect("a laser turntable pass counts what it judged");
-    let accounted = (c.kept_undecided + c.kept_marker_reach + c.kept_at_axis) as usize;
-    println!("  {name}: {} fused points off the turntable ({:.1} %), counted: undecided {} + inside the circle {}", r.off_points, 100.0 * r.table_share, c.kept_undecided, c.kept_marker_reach + c.kept_at_axis);
+    let accounted = (c.kept_undecided + c.kept_marker_reach + c.kept_at_axis + c.kept_capture_volume) as usize;
+    println!("  {name}: {} fused points off the turntable ({:.1} %), counted: undecided {} + inside the circle {} + capture volume {}", r.off_points, 100.0 * r.table_share, c.kept_undecided, c.kept_marker_reach + c.kept_at_axis, c.kept_capture_volume);
     assert!(r.off_points <= accounted, "{name}: {} points off the turntable were fused, only {accounted} are counted as kept without a decision", r.off_points);
 }
 

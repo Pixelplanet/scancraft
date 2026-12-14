@@ -207,6 +207,8 @@ pub struct SceneryRecord {
     /// ... a surface round the axis a fixed stripe cannot tell from scenery.
     pub undecided_revolution: u64,
     pub kept_judged: u64,
+    /// Kept at once without a judgement: inside the capture volume estimated at the start.
+    pub kept_capture_volume: u64,
     /// Times the evidence maps were reset at their size limit.
     pub evidence_resets: u64,
 }

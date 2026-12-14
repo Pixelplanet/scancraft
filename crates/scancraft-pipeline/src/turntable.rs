@@ -106,6 +106,10 @@ impl TurntableRegion {
     }
 }
 
+/// Proven-turning stripe points a frame without a marker pose needs before ICP tracks on them
+/// alone ([`TurntableFilter::unplaced_split`]).
+const MIN_PROVEN_ICP_POINTS: usize = 30;
+
 /// Depth source wrapper for turntable capture (see the module docs).
 pub struct TurntableFilter {
     inner: Box<dyn DepthSource>,
@@ -177,6 +181,45 @@ impl TurntableFilter {
         radial.is_none_or(|r| r <= self.config.radius_mm.unwrap_or(LINE_MAX_RADIUS_MM))
     }
 
+    /// A stripe point (sensor frame) of a frame without a marker pose that ICP may track on and
+    /// the model may take at once: inside the capture volume and the hard cuts, and not on a
+    /// surface round the axis. The rest of such
+    /// a frame waits for the motion test at the pose ICP finds ([`DepthSource::take_unplaced_rest`]).
+    fn unplaced_now(&self, region: &TurntableRegion, plane: &TurntableRegion, p: Vec3) -> bool {
+        let t = self.motion.map_or(p, |m| m.transform_point3(p));
+        region.contains(t)
+            && self.line_keeps(plane, t, self.watch.as_ref().and_then(|w| w.radial(t)))
+            // A disc (a raised platter top) holds ICP at "no turn"; it waits with the rest.
+            && !self.watch.as_ref().is_some_and(|w| w.goes_round(t))
+    }
+
+    /// A frame without a marker pose in a deferred-lines pass, split into what ICP may track on
+    /// (and the model take at once) and the rest (held for the motion test at the pose ICP finds;
+    /// empty unless `geometry_led`). What the evidence proved turning is the safer ICP input (the
+    /// symmetric platter and scenery are not in it); when there is too little of it (early in a
+    /// pass the markers cannot carry, before the turn is known) and the markers have been missing
+    /// for a while (`geometry_led`), the part inside the capture volume carries ICP instead.
+    fn unplaced_split(&self, cloud: &PointCloud, geometry_led: bool) -> (PointCloud, PointCloud) {
+        let Some(region) = self.region else { return (PointCloud::new(), PointCloud::new()) };
+        let plane = self.line_plane().unwrap_or(region);
+        let motion = self.motion.unwrap_or_default();
+        let proven: Vec<bool> = cloud.points.iter().map(|p| {
+            let t = motion.transform_point3(Vec3::from(p.position));
+            let radial = self.watch.as_ref().and_then(|w| w.radial(t));
+            self.line_keeps(&plane, t, radial) && self.watch.as_ref().is_some_and(|w| w.is_turning(t, None, w.bin()))
+        }).collect();
+        let mask = if !geometry_led || proven.iter().filter(|b| **b).count() >= MIN_PROVEN_ICP_POINTS {
+            proven
+        } else {
+            cloud.points.iter().map(|p| self.unplaced_now(&region, &plane, Vec3::from(p.position))).collect()
+        };
+        let (mut now, mut rest) = (PointCloud::new(), PointCloud::new());
+        for (p, m) in cloud.points.iter().zip(&mask) {
+            if *m { now.push(*p) } else if geometry_led { rest.push(*p) }
+        }
+        (now, rest)
+    }
+
     /// The plane the laser lines are cut by: the table stickers' when they gave one.
     fn line_plane(&self) -> Option<TurntableRegion> {
         self.line_region.or(self.region)
@@ -222,7 +265,7 @@ impl DepthSource for TurntableFilter {
     /// A frame without a marker pose: the hard cuts and only the points the evidence shows to turn
     /// with the platter (nothing is learned from it, and it is not held back). It may only help a
     /// weak pose: scenery, and points nothing was proved about, never find it.
-    fn crop_unplaced_lines(&self, cloud: &PointCloud) -> PointCloud {
+    fn crop_unplaced_lines(&self, cloud: &PointCloud, geometry_led: bool) -> PointCloud {
         let Some(region) = self.region else { return PointCloud::new() };
         if !self.defer_lines {
             return PointCloud::from_points(cloud.points.iter().copied()
@@ -234,13 +277,14 @@ impl DepthSource for TurntableFilter {
         if !self.started {
             return PointCloud::new();
         }
-        let plane = self.line_plane().unwrap_or(region);
-        let motion = self.motion.unwrap_or_default();
-        PointCloud::from_points(cloud.points.iter().copied().filter(|p| {
-            let t = motion.transform_point3(Vec3::from(p.position));
-            let radial = self.watch.as_ref().and_then(|w| w.radial(t));
-            self.line_keeps(&plane, t, radial) && self.watch.as_ref().is_some_and(|w| w.is_turning(t, None, w.bin()))
-        }).collect())
+        self.unplaced_split(cloud, geometry_led).0
+    }
+
+    fn take_unplaced_rest(&self, cloud: &PointCloud) -> PointCloud {
+        if !(self.region.is_some() && self.defer_lines && self.config.line_crop && self.started) {
+            return PointCloud::new();
+        }
+        self.unplaced_split(cloud, true).1
     }
 
     fn observe_line_support(&mut self, markers: &scancraft_markers::MarkerTracker) {
@@ -295,9 +339,29 @@ impl DepthSource for TurntableFilter {
         // The sensor's place in the table frame: the free space between it and the stripe is carved.
         let cam = motion.translation;
         if fuse {
-            // The frame waits for the evidence of the next ones; the pipeline fuses it when it is
-            // released, at its own pose ([`Self::take_ready_lines`]).
-            watch.hold(std::mem::take(&mut cloud.points), table, pose, to_table, cam, frame);
+            // Inside the capture volume estimated at the start (the part's cylinder above the
+            // turntable top) the points go on at once: they start the model at the first marker
+            // pose and give ICP something to track a frame the markers cannot place (few turning
+            // stickers in view: a real pass of 1,064 frames had a marker pose for one). They still
+            // count as evidence. Everything else waits for the evidence of the next frames; the
+            // pipeline fuses it when it is released, at its own pose ([`Self::take_ready_lines`]).
+            let (mut now_pts, mut now_t, mut wait_pts, mut wait_t) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            for (p, t) in std::mem::take(&mut cloud.points).into_iter().zip(table) {
+                if initial.contains(t) && self.line_keeps(&plane, t, watch.radial(t)) {
+                    now_pts.push(p);
+                    now_t.push(t);
+                } else {
+                    wait_pts.push(p);
+                    wait_t.push(t);
+                }
+            }
+            if !now_pts.is_empty() {
+                watch.observe(&now_pts, &now_t, &pose, cam);
+                watch.count_capture_volume(now_pts.len());
+            }
+            watch.hold(wait_pts, wait_t, pose, to_table, cam, frame);
+            self.started |= !now_pts.is_empty();
+            *cloud = PointCloud::from_points(now_pts);
             // At most so many frames per call: a stationary turntable that starts to turn releases
             // hundreds of frames at once, and the tracker's lock is held while they are judged.
             self.ready.extend(watch.release(false, LIVE_RELEASE_FRAMES, |t, r| self.line_keeps(&plane, t, r)));
@@ -439,7 +503,7 @@ impl TurntableFilter {
         if self.defer_lines {
             return Some(geometry);
         }
-        Some(FrameGeometry { cloud: self.crop_unplaced_lines(&geometry.cloud), depth: geometry.depth })
+        Some(FrameGeometry { cloud: self.crop_unplaced_lines(&geometry.cloud, false), depth: geometry.depth })
     }
 }
 
@@ -641,6 +705,18 @@ fn table_correction(mut r: TurntableRegion, scene: &[Vec3], cfg: &TurntableConfi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl TurntableFilter {
+        /// `crop_lines` for the unit tests of the motion judgement: the points fused at once
+        /// (inside the capture volume) are handed over with the released frames, at the frame's pose.
+        fn crop_lines_t(&mut self, cloud: &mut PointCloud, markers: &scancraft_markers::MarkerTracker, pose: scancraft_core::Transform, fuse: bool, frame: u64) {
+            self.crop_lines(cloud, markers, pose, fuse, frame);
+            if fuse && !cloud.is_empty() && self.defer_lines && self.config.line_crop {
+                self.ready.push(HeldLines { cloud: std::mem::take(cloud), pose, frame, fragment: true });
+            }
+        }
+    }
+
     use crate::OnDeviceDepth;
     use glam::{Mat3, Quat};
     use scancraft_core::{DepthMap, PinholeIntrinsics, Transform};
@@ -840,7 +916,7 @@ mod tests {
                 }
             }
             sent += part.len();
-            filter.crop_lines(&mut cloud, tracker, pose_at(phi), true, k as u64);
+            filter.crop_lines_t(&mut cloud, tracker, pose_at(phi), true, k as u64);
             assert!(cloud.is_empty(), "a fused frame is held, not passed on at once");
             take(filter.take_ready_lines(), &mut got_part, &mut got_wall);
         }
@@ -888,7 +964,7 @@ mod tests {
             for o in points {
                 cloud.push(Point3D::new(turned(*o, phi).to_array()));
             }
-            filter.crop_lines(&mut cloud, &tracker, pose_at(phi), true, k as u64);
+            filter.crop_lines_t(&mut cloud, &tracker, pose_at(phi), true, k as u64);
             got += filter.take_ready_lines().iter().map(|h| h.cloud.len()).sum::<usize>();
         }
         got += filter.drain_lines(usize::MAX).0.iter().map(|h| h.cloud.len()).sum::<usize>();
@@ -916,7 +992,7 @@ mod tests {
             for w in &wall {
                 cloud.push(Point3D::new(w.to_array()));
             }
-            filter.crop_lines(&mut cloud, &tracker, pose_at(k as f32 * STEP), true, k);
+            filter.crop_lines_t(&mut cloud, &tracker, pose_at(k as f32 * STEP), true, k);
             got += filter.take_ready_lines().iter().map(|h| h.cloud.len()).sum::<usize>();
         }
         got += filter.drain_lines(usize::MAX).0.iter().map(|h| h.cloud.len()).sum::<usize>();
@@ -939,7 +1015,7 @@ mod tests {
         }
         for k in 0..30 {
             let mut c = cloud.clone();
-            filter.crop_lines(&mut c, &tracker, pose_at(0.), true, k);
+            filter.crop_lines_t(&mut c, &tracker, pose_at(0.), true, k);
             assert!(c.is_empty() && filter.take_ready_lines().is_empty());
         }
         let drained: usize = filter.drain_lines(usize::MAX).0.iter().map(|h| h.cloud.len()).sum();
@@ -958,7 +1034,7 @@ mod tests {
             for x in [-30., 0., 30.] {
                 c.push(Point3D::new([x, 460., 20.]));
             }
-            filter.crop_lines(&mut c, &tracker, pose_at(0.), true, k as u64);
+            filter.crop_lines_t(&mut c, &tracker, pose_at(0.), true, k as u64);
             released += filter.take_ready_lines().iter().map(|h| h.cloud.len()).sum::<usize>();
         }
         assert!(released >= 3 * 99, "the cap released only {released} points");
@@ -982,7 +1058,7 @@ mod tests {
                 cloud.push(Point3D::new(p.to_array()));
             }
             sent += disc.len();
-            filter.crop_lines(&mut cloud, &tracker, pose_at(k as f32 * 0.035), true, k);
+            filter.crop_lines_t(&mut cloud, &tracker, pose_at(k as f32 * 0.035), true, k);
             got += filter.take_ready_lines().iter().map(|h| h.cloud.len()).sum::<usize>();
         }
         got += filter.drain_lines(usize::MAX).0.iter().map(|h| h.cloud.len()).sum::<usize>();
@@ -1000,7 +1076,7 @@ mod tests {
             let mut cloud = PointCloud::new();
             cloud.push(Point3D::new((AXIS + Vec3::new(2., 1., 20.)).to_array()));
             cloud.push(Point3D::new((AXIS + Vec3::new(100., 0., 20.)).to_array()));
-            filter.crop_lines(&mut cloud, &tracker, pose_at(k as f32 * 0.035), true, k);
+            filter.crop_lines_t(&mut cloud, &tracker, pose_at(k as f32 * 0.035), true, k);
             for h in filter.take_ready_lines() {
                 near += h.cloud.points.iter().filter(|p| p.position[0] < 50.).count();
                 far += h.cloud.points.iter().filter(|p| p.position[0] > 50.).count();
@@ -1025,7 +1101,7 @@ mod tests {
             for p in [Vec3::new(0., 300., 1.), Vec3::new(0., 300., 10.), Vec3::new(120., 300., 10.), Vec3::new(0., 300., 200.)] {
                 cloud.push(Point3D::new(p.to_array()));
             }
-            filter.crop_lines(&mut cloud, &tracker, pose_at(0.), true, 0);
+            filter.crop_lines_t(&mut cloud, &tracker, pose_at(0.), true, 0);
             filter.drain_lines(usize::MAX).0.iter().flat_map(|h| h.cloud.points.iter().map(|p| p.position[0] as i32 + p.position[2] as i32)).collect::<Vec<_>>()
         };
         // Default: only the plane (3 mm margin) cuts; the region's own radius 40 / height 60 are no bounds.
@@ -1065,14 +1141,14 @@ mod tests {
         let part = AXIS + Vec3::new(100., 0., 20.);
         let mut cloud = PointCloud::new();
         cloud.push(Point3D::new(part.to_array()));
-        assert!(filter.crop_unplaced_lines(&cloud).is_empty());
+        assert!(filter.crop_unplaced_lines(&cloud, false).is_empty());
         for k in 0..200 {
             let phi = k as f32 * 0.035;
             let mut c = PointCloud::new();
             if k % 12 < 4 {
                 c.push(Point3D::new(turned(part, phi).to_array()));
             }
-            filter.crop_lines(&mut c, &tracker, pose_at(phi), true, k);
+            filter.crop_lines_t(&mut c, &tracker, pose_at(phi), true, k);
             filter.take_ready_lines();
         }
         // Started now: a weak frame (no pose of its own, so no object-frame evidence) keeps only
@@ -1082,11 +1158,11 @@ mod tests {
         let phi = 199. * 0.035;
         let mut seen = PointCloud::new();
         seen.push(Point3D::new(turned(part, phi).to_array()));
-        assert!(filter.crop_unplaced_lines(&seen).is_empty(), "no free-space evidence: not proved");
-        assert!(filter.crop_unplaced_lines(&cloud).is_empty(), "nothing was ever seen there");
+        assert!(filter.crop_unplaced_lines(&seen, false).is_empty(), "no free-space evidence: not proved");
+        assert!(filter.crop_unplaced_lines(&cloud, false).is_empty(), "nothing was ever seen there");
         let mut outside = PointCloud::new();
         outside.push(Point3D::new([0., 300., 1.]));
-        assert!(filter.crop_unplaced_lines(&outside).is_empty(), "below the plane");
+        assert!(filter.crop_unplaced_lines(&outside, false).is_empty(), "below the plane");
     }
 
     #[test]
@@ -1128,7 +1204,7 @@ mod tests {
             for w in &wall {
                 cloud.push(Point3D::new(w.to_array()));
             }
-            filter.crop_lines(&mut cloud, &tracker, pose_at(phi), true, k);
+            filter.crop_lines_t(&mut cloud, &tracker, pose_at(phi), true, k);
             filter.take_ready_lines();
         }
         let ms = started.elapsed().as_secs_f32() * 1000. / frames as f32;
@@ -1181,7 +1257,7 @@ mod tests {
             for p in [[1., 462., 21.], [3., 522., 24.], [1.5, 463., 21.], [2., 492., 22.5]] {
                 cloud.push(Point3D::new(p));
             }
-            filter.crop_lines(&mut cloud, &tracker, pose_at(k as f32 * STEP), true, k);
+            filter.crop_lines_t(&mut cloud, &tracker, pose_at(k as f32 * STEP), true, k);
             filter.take_ready_lines();
         }
         let watch = filter.watch.as_ref().expect("a watch");
@@ -1234,7 +1310,7 @@ mod tests {
                     sent_wall_early += 1;
                 }
             }
-            filter.crop_lines(&mut cloud, &tracker, pose_at(phi), true, k);
+            filter.crop_lines_t(&mut cloud, &tracker, pose_at(phi), true, k);
             take(filter.take_ready_lines());
         }
         take(filter.drain_lines(usize::MAX).0);
@@ -1309,7 +1385,7 @@ mod tests {
             for w in wall_points().iter().step_by(4).filter(|w| !hidden_by(**w, &turning)) {
                 cloud.push(Point3D::new(w.to_array()));
             }
-            filter.crop_lines(&mut cloud, &tracker, pose_at(phi), true, k);
+            filter.crop_lines_t(&mut cloud, &tracker, pose_at(phi), true, k);
             for h in filter.take_ready_lines() {
                 part += h.cloud.points.iter().filter(|p| (h.pose.transform_point3(Vec3::from(p.position)) - AXIS).truncate().length() < 100.).count();
             }
@@ -1342,7 +1418,7 @@ mod tests {
             for w in &wall {
                 cloud.push(Point3D::new(w.to_array()));
             }
-            filter.crop_lines(&mut cloud, &tracker, pose_at(phi), true, k);
+            filter.crop_lines_t(&mut cloud, &tracker, pose_at(phi), true, k);
             filter.take_ready_lines();
         };
         for k in 0..80 {
@@ -1417,7 +1493,7 @@ mod tests {
             auto: None, exported_rgb_keyframes: 0,
             withhold_pose: false,
             pose_leads: false,
-            timing: None, dense_marker: None, pending: Vec::new(), last_fixed: None, previous_fixed: None, line_pose: None, deferred_keyframes: Vec::new(),
+            timing: None, dense_marker: None, pending: Vec::new(), last_fixed: None, previous_fixed: None, line_pose: None, frames_without_fixed: 0, placed_frame: None, deferred_keyframes: Vec::new(),
         };
         let mut tracker = Tracker::new();
         let mut first: Option<(usize, Transform)> = None;
@@ -1440,7 +1516,7 @@ mod tests {
 
     #[test]
     fn without_turntable_mode_the_background_wins() {
-        let mut pipeline = crate::PassPipeline { depth: Box::new(OnDeviceDepth::new(150.0, 600.0)), pose: None, color: None, auto: None, exported_rgb_keyframes: 0, withhold_pose: false, pose_leads: false, timing: None, dense_marker: None, pending: Vec::new(), last_fixed: None, previous_fixed: None, line_pose: None, deferred_keyframes: Vec::new() };
+        let mut pipeline = crate::PassPipeline { depth: Box::new(OnDeviceDepth::new(150.0, 600.0)), pose: None, color: None, auto: None, exported_rgb_keyframes: 0, withhold_pose: false, pose_leads: false, timing: None, dense_marker: None, pending: Vec::new(), last_fixed: None, previous_fixed: None, line_pose: None, frames_without_fixed: 0, placed_frame: None, deferred_keyframes: Vec::new() };
         let mut tracker = Tracker::new();
         let mut poses = Vec::new();
         for i in 0..12usize {

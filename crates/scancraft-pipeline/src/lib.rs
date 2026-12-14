@@ -97,6 +97,26 @@ impl FramePreparer for PipelinePreparer {
     }
 }
 
+/// A frame of a turntable laser pass without a fixed marker pose is tracked by ICP, on what the
+/// evidence proved turning or else on the part inside the capture volume (as before round 4), once
+/// the markers missed this many frames in a row: a real hand-held pass with few turning stickers in
+/// view got a marker pose for 1 of 1,064 frames, another one missed a few frames at a time all
+/// through the pass.
+const GEOMETRY_LED_AFTER_FRAMES: usize = 1;
+/// ICP of such a frame that moved less than this while the markers' weak estimate moved at least
+/// `GEOMETRY_LED_STUCK_PRIOR_MM` is stuck.
+const GEOMETRY_LED_STUCK_MM: f32 = 0.5;
+const GEOMETRY_LED_STUCK_PRIOR_MM: f32 = 2.0;
+/// How far ICP of such a frame may land from the markers' weak estimate, when there is one.
+const GEOMETRY_LED_PRIOR_MM: f32 = 8.0;
+const GEOMETRY_LED_PRIOR_DEG: f32 = 4.0;
+/// The largest step (per frame since the last placed one, up to `GEOMETRY_LED_MAX_GAP_FRAMES`)
+/// an ICP pose of such a frame may make: a turntable at 2 degrees per frame moves a point 100 mm
+/// out by 3.5 mm, a hand-held scanner at 12 fps a few millimetres more.
+const GEOMETRY_LED_STEP_MM: f32 = 12.0;
+const GEOMETRY_LED_STEP_DEG: f32 = 5.0;
+const GEOMETRY_LED_MAX_GAP_FRAMES: u64 = 4;
+
 /// Turns sensor frames into geometry: on-device depth, host stereo, laser-line triangulation.
 pub trait DepthSource: Send {
     fn name(&self) -> &'static str;
@@ -122,7 +142,14 @@ pub trait DepthSource: Send {
     /// sensor-motion-compensated volume before registration.
     fn needs_line_crop(&self) -> bool { false }
     fn observe_line_support(&mut self, _markers: &scancraft_markers::MarkerTracker) {}
-    fn crop_unplaced_lines(&self, _cloud: &PointCloud) -> PointCloud { PointCloud::new() }
+    /// `geometry_led`: the markers have placed no frame for a while (few turning stickers in
+    /// view), so ICP carries the pass on the part inside the capture volume; otherwise only what
+    /// the evidence proved turning may help an odd weak frame.
+    fn crop_unplaced_lines(&self, _cloud: &PointCloud, _geometry_led: bool) -> PointCloud { PointCloud::new() }
+    /// The stripe points of a frame without a marker pose that [`crop_unplaced_lines`](Self::crop_unplaced_lines)
+    /// did not pass on: once ICP placed the frame they go to [`crop_lines`](Self::crop_lines) at
+    /// that pose (held and judged like a marker-placed frame's).
+    fn take_unplaced_rest(&self, _cloud: &PointCloud) -> PointCloud { PointCloud::new() }
     /// Marker-led laser passes wait for this frame's marker fit before cutting the lines. A
     /// source that holds frames back (a turntable pass judging static scenery by motion) takes
     /// this frame's points out of `cloud` (sensor frame of the frame `frame`, marker pose `pose`)
@@ -716,6 +743,10 @@ pub struct PassPipeline {
     /// The latest fixed marker pose of a stripe pass that holds its frames back (the tracker's
     /// pose is put back on it after old frames were fused).
     line_pose: Option<Transform>,
+    /// Frames since the last fixed marker pose (turntable laser passes, [`GEOMETRY_LED_AFTER_FRAMES`]).
+    frames_without_fixed: usize,
+    /// The last frame whose pose a marker fixed or a checked ICP step accepted.
+    placed_frame: Option<u64>,
     /// Keyframes that waiting frames became when they were fused: (frame index, keyframe id)
     /// ([`take_deferred_keyframes`](Self::take_deferred_keyframes)).
     deferred_keyframes: Vec<(u64, u64)>,
@@ -951,12 +982,15 @@ impl PassPipeline {
         if let Some(p) = self.pose.as_ref() {
             self.depth.set_sensor_motion(p.scene_motion());
         }
+        let mut unplaced_rest: Option<PointCloud> = None;
+        let mut geometry_led_frame = false;
         if self.depth.needs_line_crop() {
             let markers = self.pose.as_ref().and_then(|p| p.marker_tracker());
             if let Some(markers) = markers {
                 self.depth.observe_line_support(markers);
             }
             let fixed = hint.filter(|h| h.kind == HintKind::Fixed);
+            self.frames_without_fixed = if fixed.is_some() { 0 } else { self.frames_without_fixed.saturating_add(1) };
             if let (Some(_), Some(markers), Some(h)) = (region, markers, fixed) {
                 self.depth.crop_lines(&mut geometry.cloud, markers, h.pose, fuse, frame.frame_index);
                 let ready = self.depth.take_ready_lines();
@@ -966,6 +1000,7 @@ impl PassPipeline {
                 // follows this frame's marker pose, which the estimator takes as `last_pose` for
                 // the next one (a stale one never matched a moving scanner again).
                 self.follow_marker_pose(tracker, h.pose);
+                self.placed_frame = Some(frame.frame_index);
             } else {
                 // Before the capture volume is known nothing is cropped or held, but the fixed
                 // marker pose is still followed (the next estimate takes it as `last_pose`: with
@@ -975,8 +1010,14 @@ impl PassPipeline {
                     self.follow_marker_pose(tracker, h.pose);
                 }
                 // ICP may recover a weak pose from the part, never from the
-                // uncropped scene. No region means no geometry at all.
-                geometry = FrameGeometry { cloud: self.depth.crop_unplaced_lines(&geometry.cloud), depth: None };
+                // uncropped scene. No region means no geometry at all. The rest of the frame waits
+                // for the pose ICP finds (see below).
+                let geometry_led = self.frames_without_fixed >= GEOMETRY_LED_AFTER_FRAMES;
+                if fuse && geometry_led && tracker.has_model() {
+                    unplaced_rest = Some(self.depth.take_unplaced_rest(&geometry.cloud)).filter(|c| !c.is_empty());
+                    geometry_led_frame = true;
+                }
+                geometry = FrameGeometry { cloud: self.depth.crop_unplaced_lines(&geometry.cloud, geometry_led), depth: None };
             }
         }
         drop(_s);
@@ -1011,6 +1052,8 @@ impl PassPipeline {
             // (A withheld estimator of a dense pass leaves the frame to the tracker's own locating;
             // a pose-led frame has no pose then.)
             tracker.skip_frame_as_lost()
+        } else if geometry_led_frame {
+            self.register_geometry_led(&geometry.cloud, geometry.depth.as_ref(), hint, tracker, frame.frame_index)
         } else if pose_led {
             tracker.register_pose_led(&geometry.cloud, geometry.depth.as_ref(), hint, fuse)
         } else if let Some(cloud) = fuse.then(|| fuse_depth.and_then(|d| self.depth.cloud_of_depth(d))).flatten() {
@@ -1022,6 +1065,17 @@ impl PassPipeline {
         };
         drop(_s);
         let mut status = status;
+        // A frame the markers could not place that ICP tracked on the part: the rest of its
+        // stripes is held and judged at that pose like a marker-placed frame's.
+        if let Some(mut rest) = unplaced_rest.filter(|_| matches!(status.state, TrackingState::Tracking | TrackingState::Slow) && !status.pose_without_points) {
+            if let Some(markers) = self.pose.as_ref().and_then(|p| p.marker_tracker()) {
+                let pose = status.current_pose;
+                self.depth.crop_lines(&mut rest, markers, pose, true, frame.frame_index);
+                let ready = self.depth.take_ready_lines();
+                self.fuse_held_lines(ready, tracker);
+                self.follow_marker_pose(tracker, pose);
+            }
+        }
         let _s = scancraft_core::prof::span("pl.after");
         status.laser_calibrating = self.depth.calibrating();
         status.laser_faint = self.depth.too_faint();
@@ -1170,6 +1224,41 @@ impl PassPipeline {
     /// was seen. `None` unless the pass is a turntable pass with deferred laser lines that turned.
     pub fn scenery_report(&self, points: &[glam::Vec3]) -> Option<scenery::SceneryReport> {
         self.depth.scenery_report(points)
+    }
+
+    /// A turntable laser frame without a marker pose, carried by ICP on the part inside the capture
+    /// volume: tracked first without fusing, and fused at that pose only when the step from the
+    /// last placed frame is one a turntable and a hand-held scanner make. ICP of a few hundred
+    /// stripe points accepted jumps of 14 and 30 mm in one frame in a simulated pass.
+    fn register_geometry_led(&mut self, cloud: &PointCloud, depth: Option<&DepthMap>, hint: Option<PoseHint>, tracker: &mut Tracker, frame: u64) -> TrackingStatus {
+        let before = tracker.current_pose;
+        let mut status = tracker.register_pose_led(cloud, depth, hint, false);
+        if !matches!(status.state, TrackingState::Tracking | TrackingState::Slow) || status.pose_without_points {
+            return status;
+        }
+        let gap = self.placed_frame.map_or(1, |f| frame.saturating_sub(f)).clamp(1, GEOMETRY_LED_MAX_GAP_FRAMES) as f32;
+        let step_mm = (status.current_pose.translation - before.translation).length();
+        let step_deg = before.rotation.angle_between(status.current_pose.rotation).to_degrees();
+        // A turning platter never stands still between frames: ICP that did not move while the
+        // markers' weak estimate did is stuck on something round or static (it held a simulated
+        // pass's second frame 2 deg / 10 mm off).
+        let stuck = hint.is_some_and(|h| h.kind == HintKind::Prior && (h.pose.translation - before.translation).length() >= GEOMETRY_LED_STUCK_PRIOR_MM)
+            && step_mm < GEOMETRY_LED_STUCK_MM;
+        // The markers' weak estimate (a pose from too few stickers) is no fix, but ICP that lands far
+        // from it slid (22 mm in two frames in a simulated pass, 13.6 mm from the estimate).
+        let off_prior = hint.is_some_and(|h| h.kind == HintKind::Prior
+            && ((h.pose.translation - status.current_pose.translation).length() > GEOMETRY_LED_PRIOR_MM
+                || h.pose.rotation.angle_between(status.current_pose.rotation).to_degrees() > GEOMETRY_LED_PRIOR_DEG));
+        if stuck || off_prior || step_mm > GEOMETRY_LED_STEP_MM * gap || step_deg > GEOMETRY_LED_STEP_DEG * gap {
+            tracker.note_pose(before);
+            status.state = TrackingState::Lost;
+            status.current_pose = before;
+            return status;
+        }
+        let pose = status.current_pose;
+        let fused = tracker.register_pose_led(cloud, None, Some(PoseHint { pose, kind: HintKind::Fixed }), true);
+        self.placed_frame = Some(frame);
+        TrackingStatus { state: status.state, ..fused }
     }
 
     /// Fuses frames of stripes a turntable pass held back, each at the pose of its own frame.
@@ -1440,6 +1529,8 @@ pub fn pipeline_with(config: &ScanConfig, min_mm: f32, max_mm: f32, options: &Pi
         last_fixed: None,
         previous_fixed: None,
         line_pose: None,
+        frames_without_fixed: 0,
+        placed_frame: None,
         deferred_keyframes: Vec::new(),
     })
 }
