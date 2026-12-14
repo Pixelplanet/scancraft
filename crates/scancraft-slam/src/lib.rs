@@ -572,6 +572,11 @@ pub struct Tracker {
     locate_origin: Option<Transform>,
     /// Frames tried while locating, to try a different handful of keyframes on each.
     locate_attempts: usize,
+    /// When set (turntable capture with a colour estimator), a fixed pose whose depth
+    /// visibility conflict exceeds `config.max_visibility_conflict` is followed but not
+    /// fused: a strong colour pose taken from the static background must never enter the
+    /// model as "no motion". `None` (the default) leaves fixed poses ungated, as before.
+    fixed_conflict_limit: Option<f32>,
 }
 
 impl Default for Tracker {
@@ -610,6 +615,7 @@ impl Tracker {
             locate_candidate: None,
             locate_origin: None,
             locate_attempts: 0,
+            fixed_conflict_limit: None,
         }
     }
 
@@ -723,6 +729,23 @@ impl Tracker {
     /// re-location.
     pub fn lost_frames(&self) -> usize {
         self.lost_frames
+    }
+
+    /// True while the last frame re-located the tracker but the next frame has not confirmed
+    /// it yet: `current_pose` (and therefore [`predicted_pose`](Self::predicted_pose)) is the
+    /// re-location, `lost_frames` is not reset yet, and nothing has been fused from it. A
+    /// depth source that crops at the predicted pose must use that pose (not dead reckoning
+    /// from before the loss) and keep the crop widened, not dropped, for this frame.
+    pub fn has_unconfirmed(&self) -> bool {
+        self.unconfirmed.is_some()
+    }
+
+    /// Turntable colour hand-over gate: while `on`, a fixed pose with a visibility conflict
+    /// above `max_visibility_conflict` is followed but never fused (see the field). The
+    /// pipeline sets this per frame from whether a turntable capture volume is in force;
+    /// handheld passes leave it off.
+    pub fn set_fixed_conflict_gate(&mut self, on: bool) {
+        self.fixed_conflict_limit = on.then_some(self.config.max_visibility_conflict);
     }
 
     /// True while the tracker is finding its place in its model ([`begin_locating`](Self::begin_locating))
@@ -1307,12 +1330,18 @@ impl Tracker {
         let _s = scancraft_core::prof::span("slam.apply_fixed_pose");
         let conflict = depth.map_or(0.0, |(d, k)| self.visibility_conflict(&pose, d, k));
         // Dense marker-placed depth: a pose that sees through the model is followed, not fused.
-        let refused = keep && !self.pose_led && self.config.dense_marker.as_ref().is_some_and(|r| conflict > r.max_conflict);
+        // The turntable colour gate (`fixed_conflict_limit`) applies the same refusal to
+        // strong colour poses: one taken from the static desk would otherwise be fused as
+        // "no motion" and poison the model the tracker then locks onto.
+        let refused_dense = keep && !self.pose_led && self.config.dense_marker.as_ref().is_some_and(|r| conflict > r.max_conflict);
+        let refused = refused_dense || (keep && !self.pose_led && self.fixed_conflict_limit.is_some_and(|m| conflict > m));
         // A track-only frame takes nothing from the model either: no carving. In a pass with
         // `DepthTiming` the same depth is registered again where it is placed (one carve per
         // frame, as `carve_unconfirmed` counts misses), and frames too fast to fuse or kept out
         // by the live AI mask must not carve at all.
-        if refused && !self.track_only {
+        // Only the dense-marker refusal carves; a colour pose refused by the gate is simply
+        // not fused (carving at its pose could eat model surfels).
+        if refused_dense && !self.track_only {
             self.carve_unconfirmed(&pose, depth);
         }
         let keep = keep && !refused;
@@ -2424,6 +2453,58 @@ mod tests {
         let status = tracker.register_depth(&wall_depth(true), 150.0, 400.0);
         assert_ne!(status.state, TrackingState::Lost);
         assert!(status.visibility_conflict < 0.05, "conflict {}", status.visibility_conflict);
+    }
+
+    /// M3 (slam side): with the fixed-conflict gate on (turntable colour hand-over), a
+    /// strong fixed pose whose depth contradicts the model (the box is not in the plain-wall
+    /// depth) is followed but not fused; with the gate off the same pose is stored.
+    #[test]
+    fn fixed_pose_behind_a_visibility_conflict_is_not_fused_when_the_gate_is_on() {
+        let run = |gate: bool| {
+            let mut tracker = Tracker::new();
+            tracker.register_depth(&wall_depth(true), 150.0, 400.0);
+            let plain = wall_depth(false);
+            let cloud = plain.to_point_cloud_with(&BackProjection::filtered(150.0, 400.0));
+            let pose = Transform::from_rotation_translation(Quat::from_axis_angle(Vec3::X, 0.05), Vec3::new(15.0, 0.0, 0.0));
+            tracker.set_fixed_conflict_gate(gate);
+            let status = tracker.register_with(&cloud, Some(&plain), Some(PoseHint { pose, kind: HintKind::Fixed }));
+            (status, tracker.keyframes().len())
+        };
+        let (gated, gated_kf) = run(true);
+        assert!(gated.visibility_conflict > 0.12, "conflict {}", gated.visibility_conflict);
+        assert_eq!(gated.state, TrackingState::Tracking, "the pose is followed");
+        assert!(gated.keyframe.is_none() && gated_kf == 1, "but nothing is fused: keyframe {:?}, {gated_kf} keyframes", gated.keyframe);
+        let (ungated, ungated_kf) = run(false);
+        assert!(ungated.keyframe.is_some() && ungated_kf == 2, "without the gate the same fixed pose is stored");
+    }
+
+    /// M2 (slam side): a re-location leaves the tracker unconfirmed (pose taken, nothing
+    /// fused, lost count not reset) until the next frame confirms it; the pipeline reads
+    /// exactly that state to crop the confirming frame at the re-located pose.
+    #[test]
+    fn a_relocation_is_exposed_as_unconfirmed_until_confirmed() {
+        let scene = scene();
+        let mut tracker = Tracker::new();
+        for k in 0..30 {
+            assert_ne!(tracker.register_frame(&observe(&scene, &pose_at(k), k as u32 + 1)).state, TrackingState::Lost);
+        }
+        let mut wall = PointCloud::new();
+        for i in 0..80 {
+            for j in 0..80 {
+                wall.push(Point3D::new([i as f32 - 40.0, 380.0 + (i * j % 7) as f32, j as f32 - 40.0]).with_normal([0.0, -1.0, 0.0]));
+            }
+        }
+        assert_eq!(tracker.register_frame(&wall).state, TrackingState::Lost);
+        // Move the current pose far away with a fixed pose, so the guess loop cannot bridge
+        // back and only re-location against the keyframes can place the returning frame.
+        let far = Transform::from_rotation_translation(Quat::IDENTITY, Vec3::new(500.0, 0.0, 0.0));
+        tracker.register_with(&wall, None, Some(PoseHint { pose: far, kind: HintKind::Fixed }));
+        let status = tracker.register_frame(&observe(&scene, &pose_at(1), 99));
+        assert!(status.relocalized, "the returning frame re-locates against keyframes: {status:?}");
+        assert!(tracker.has_unconfirmed(), "re-location is exposed as unconfirmed");
+        assert_eq!(tracker.predicted_pose().translation, tracker.current_pose.translation, "predicted pose is the re-located pose (velocity zeroed)");
+        tracker.register_frame(&observe(&scene, &pose_at(2), 100));
+        assert!(!tracker.has_unconfirmed(), "the confirming frame clears the unconfirmed state");
     }
 
     #[test]
