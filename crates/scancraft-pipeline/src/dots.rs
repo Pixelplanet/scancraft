@@ -69,9 +69,12 @@ pub struct DotsDepth {
     min_points: Arc<AtomicUsize>,
     /// Turntable crop (see [`DotVolume`]); `None` outside turntable capture.
     volume: DotVolume,
-    /// Frames the inner tracker has been lost for: the crop widens with it and is dropped
-    /// past 30, as in the turntable filter, so the inner tracker can re-locate.
-    lost_frames: usize,
+    /// The inner tracker's lost/unconfirmed state and the pose to crop with, dead-reckoned
+    /// while the inner tracker is lost (its prediction freezes at the last accepted pose):
+    /// the shared [`crate::turntable::DeadReckonedPose`], as in the turntable filter. The
+    /// crop widens while lost (never dropped, as in the filter: a dropped crop would make
+    /// the inner tracker's acceptance gates unreachable), so it can re-locate.
+    reckon: crate::turntable::DeadReckonedPose,
 }
 
 impl DotsDepth {
@@ -82,7 +85,7 @@ impl DotsDepth {
 
     fn gated(min_mm: f32, max_mm: f32, min_points: Arc<AtomicUsize>) -> (Self, DotVolume) {
         let volume: DotVolume = Arc::new(std::sync::Mutex::new(None));
-        (Self { stereo: scancraft_stereo::StereoDepth::new(scancraft_stereo::StereoDepthConfig::new(min_mm, max_mm)), min_points, volume: volume.clone(), lost_frames: 0 }, volume)
+        (Self { stereo: scancraft_stereo::StereoDepth::new(scancraft_stereo::StereoDepthConfig::new(min_mm, max_mm)), min_points, volume: volume.clone(), reckon: crate::turntable::DeadReckonedPose::new() }, volume)
     }
 }
 
@@ -92,7 +95,10 @@ impl DepthSource for DotsDepth {
     }
 
     fn set_predicted_pose(&mut self, pose: Option<Transform>) {
-        if let Some(pose) = pose {
+        // Dead-reckon while the inner tracker is lost (its prediction is frozen), and use
+        // the re-located pose while unconfirmed — the shared reckoning the turntable
+        // filter uses, so the crop does not stay behind a moving scanner.
+        if let Some(pose) = self.reckon.set_predicted(pose) {
             if let Ok(mut v) = self.volume.lock() {
                 if let Some((_, p)) = v.as_mut() {
                     *p = pose;
@@ -102,19 +108,34 @@ impl DepthSource for DotsDepth {
     }
 
     fn set_tracker_lost(&mut self, lost_frames: usize) {
-        self.lost_frames = lost_frames;
+        self.reckon.set_lost(lost_frames);
+    }
+
+    fn set_tracker_unconfirmed(&mut self, unconfirmed: bool) {
+        self.reckon.set_unconfirmed(unconfirmed);
+    }
+
+    fn crop_skipped_now(&self) -> bool {
+        false // never dropped (see the `reckon` field)
     }
 
     fn turntable_object_volume(&self) -> Option<(crate::TurntableRegion, Transform)> {
-        if self.lost_frames >= 30 {
-            return None;
-        }
+        // Never dropped while lost (see the `reckon` field): widened instead.
         self.volume.lock().ok().and_then(|v| *v).map(|(mut region, pose)| {
-            if self.lost_frames > 0 {
-                let w = (self.lost_frames as f32 * 10.0).min(150.0);
-                region.radius_mm += w;
-                region.height_mm += w;
-            }
+            let pose = self.reckon.current().unwrap_or(pose);
+            // Staged widening as in the turntable filter (`widened`): grow early for
+            // completeness, tighten late for re-location purity.
+            let w = if self.reckon.unconfirmed {
+                crate::turntable::UNCONFIRMED_WIDEN_MM
+            } else if self.reckon.lost >= 30 {
+                30.0
+            } else if self.reckon.lost > 0 {
+                (self.reckon.lost as f32 * 10.0).min(60.0)
+            } else {
+                0.0
+            };
+            region.radius_mm += w;
+            region.height_mm += w;
             (region, pose)
         })
     }
@@ -124,8 +145,7 @@ impl DepthSource for DotsDepth {
         let cloud = depth.to_point_cloud(self.stereo.config.min_mm, self.stereo.config.max_mm);
         // Turntable: the inner tracker (and the colour features inside it) must follow the
         // object, not the static desk the dot pair sees. Cut cloud and depth to the volume
-        // at the predicted pose (widened while the inner tracker is lost, dropped past 30
-        // lost frames); the inner colour estimator is handed the same volume by the inner
+        // at the predicted pose (widened while the inner tracker is lost); the inner colour estimator is handed the same volume by the inner
         // pipeline (`turntable_object_volume` above). The start gate counts the uncropped
         // cloud (`gate_and_crop`).
         let volume = self.turntable_object_volume();
@@ -423,6 +443,30 @@ mod tests {
         // Without a transform the region is only anchored.
         let plain = anchor_dots_region(test_region(), None, &anchor);
         assert!(plain.contains(anchor.transform_point3(inside_ir)));
+    }
+
+    /// M5: while the inner tracker is lost its predicted pose freezes at the last accepted
+    /// pose; the dot crop must dead-reckon with the last step (shared with the turntable
+    /// filter) instead of staying behind a moving scanner.
+    #[test]
+    fn dot_crop_dead_reckons_while_the_inner_tracker_is_lost() {
+        let mut depth = DotsDepth::new(200.0, 600.0);
+        *depth.volume.lock().unwrap() = Some((test_region(), Transform::default()));
+        let rz = |deg: f32| Transform::from_rotation_translation(Quat::from_rotation_z(deg.to_radians()), Vec3::ZERO);
+        let angle = |d: &DotsDepth| {
+            let (_, p) = d.turntable_object_volume().expect("volume while lost (widened)");
+            p.rotation.to_axis_angle().1.to_degrees()
+        };
+        depth.set_tracker_lost(0);
+        depth.set_predicted_pose(Some(rz(2.0)));
+        depth.set_predicted_pose(Some(rz(4.0)));
+        assert!((angle(&depth) - 4.0).abs() < 0.01, "tracking pose");
+        for lost in 1..=3usize {
+            depth.set_tracker_lost(lost);
+            depth.set_predicted_pose(Some(rz(4.0))); // frozen tracker prediction
+            let want = 4.0 + 2.0 * lost as f32;
+            assert!((angle(&depth) - want).abs() < 0.01, "lost {lost}: crop pose at {} deg, want {want}", angle(&depth));
+        }
     }
 }
 

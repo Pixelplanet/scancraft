@@ -40,11 +40,13 @@ pub struct ColourEstimatorStats {
 /// keeps geometry's accuracy (0.6 deg / 2.5 mm) while still handing consistent weak poses
 /// over. A strong pose is handed over as fixed ungated (below).
 const TURNTABLE_MAX_ROT_DEV_DEG: f32 = 1.0;
-/// When the prediction itself carries no step (velocity zero: start, geometry-blind steady
-/// state, or just after a loss), a colour step about the axis may be this far from the
-/// prediction — otherwise a symmetric part turning faster than the gate could never teach
-/// the velocity its spin, because every weak pose that carries the spin is withheld for
-/// deviating by exactly that spin. Once one is accepted the velocity learns it and the
+/// On the first accepted step after a start/reset only (`allow_first_step`, still carrying
+/// no step), a colour step about the axis may be this far from the prediction — otherwise
+/// a symmetric part turning faster than the gate could never teach the velocity its spin,
+/// because every weak pose that carries the spin is withheld for deviating by exactly that
+/// spin. It must not apply whenever the prediction merely happens to be still (between
+/// Step-mode jumps, after a loss): there a weak pose could slide about the axis by up to
+/// this much every frame and teach the velocity the slide. Once one step is accepted the
 /// tight bound above applies again.
 const TURNTABLE_FIRST_ROT_DEV_DEG: f32 = 2.5;
 const TURNTABLE_MAX_TRANS_DEV_MM: f32 = 6.0;
@@ -56,11 +58,11 @@ const TURNTABLE_AXIS_MIN_COS: f32 = 0.9;
 /// Whether `pose` may be handed to the tracker as a prior in turntable capture: close to
 /// the predicted pose, and its step from `last_pose` turning about the capture volume's
 /// axis. `predicted` is the same prediction the crop used for this frame.
-pub fn turntable_colour_gate(pose: &Transform, predicted: &Transform, last_pose: &Transform, region: &crate::TurntableRegion) -> bool {
+pub fn turntable_colour_gate(pose: &Transform, predicted: &Transform, last_pose: &Transform, region: &crate::TurntableRegion, allow_first_step: bool) -> bool {
     let rot_dev = pose.rotation.angle_between(predicted.rotation).to_degrees();
     let trans_dev = (pose.translation - predicted.translation).length();
     let predicted_step = predicted.rotation.angle_between(last_pose.rotation).to_degrees();
-    let rot_limit = if predicted_step < 0.3 { TURNTABLE_FIRST_ROT_DEV_DEG } else { TURNTABLE_MAX_ROT_DEV_DEG };
+    let rot_limit = if allow_first_step && predicted_step < 0.3 { TURNTABLE_FIRST_ROT_DEV_DEG } else { TURNTABLE_MAX_ROT_DEV_DEG };
     if rot_dev > rot_limit || trans_dev > TURNTABLE_MAX_TRANS_DEV_MM {
         return false;
     }
@@ -80,6 +82,10 @@ pub struct ColorPoseEstimator {
     /// pose, set before every estimate; `None` outside turntable capture.
     volume: Option<(crate::TurntableRegion, Transform)>,
     pub stats: ColourEstimatorStats,
+    /// The first-step allowance (`TURNTABLE_FIRST_ROT_DEV_DEG`) is armed from construction
+    /// or [`restart`](PoseEstimator::restart) until the tracker accepts a step
+    /// (`observe` with Tracking/Slow) — not whenever the prediction happens to be still.
+    first_step: bool,
 }
 
 impl ColorPoseEstimator {
@@ -91,6 +97,7 @@ impl ColorPoseEstimator {
             fixed_max_rms_px: 1.8,
             volume: None,
             stats: ColourEstimatorStats::default(),
+            first_step: true,
         }
     }
 }
@@ -141,7 +148,7 @@ impl PoseEstimator for ColorPoseEstimator {
         // correctly placed points.
         if kind == HintKind::Prior {
             if let Some((region, predicted)) = &self.volume {
-                if !turntable_colour_gate(&pose, predicted, last_pose, region) {
+                if !turntable_colour_gate(&pose, predicted, last_pose, region, self.first_step) {
                     self.stats.withheld += 1;
                     log::debug!("colour tracking (turntable): weak pose withheld by gate, {s:?}");
                     return None;
@@ -161,9 +168,15 @@ impl PoseEstimator for ColorPoseEstimator {
     fn observe(&mut self, _frame: &SensorFrame, status: &TrackingStatus) {
         if matches!(status.state, TrackingState::Tracking | TrackingState::Slow) {
             self.tracker.accept(&status.current_pose);
+            // The first accepted step spends the first-step allowance (see the field).
+            self.first_step = false;
         } else {
             self.tracker.reject();
         }
+    }
+
+    fn restart(&mut self) {
+        self.first_step = true;
     }
 }
 
@@ -185,22 +198,32 @@ mod tests {
         let last = Transform::default();
         let predicted = rz(2.0);
         // The material-texture case: colour sees the 2 deg turn geometry also predicted.
-        assert!(turntable_colour_gate(&rz(2.5), &predicted, &last, &region()));
+        assert!(turntable_colour_gate(&rz(2.5), &predicted, &last, &region(), false));
         // No step at all: nothing to check an axis against.
-        assert!(turntable_colour_gate(&last, &last, &last, &region()));
+        assert!(turntable_colour_gate(&last, &last, &last, &region(), false));
     }
 
     #[test]
     fn the_gate_lets_a_first_axial_step_through_when_the_prediction_is_still() {
         let last = Transform::default();
-        // Prediction carries no step (geometry blind so far): a 2 deg step about the axis
-        // is the turn colour exists to teach the velocity.
-        assert!(turntable_colour_gate(&rz(2.0), &last, &last, &region()));
+        // First accepted step after a start/reset, prediction still: a 2 deg step about
+        // the axis is the turn colour exists to teach the velocity.
+        assert!(turntable_colour_gate(&rz(2.0), &last, &last, &region(), true));
         // The same deviation against a prediction that already steps is withheld.
-        assert!(!turntable_colour_gate(&rz(4.5), &rz(2.0), &last, &region()));
+        assert!(!turntable_colour_gate(&rz(4.5), &rz(2.0), &last, &region(), true));
         // And a still prediction does not admit an off-axis step.
         let side = Transform::from_rotation_translation(Quat::from_rotation_x(2.0f32.to_radians()), Vec3::ZERO);
-        assert!(!turntable_colour_gate(&side, &last, &last, &region()));
+        assert!(!turntable_colour_gate(&side, &last, &last, &region(), true));
+    }
+
+    /// M3: the first-step allowance must not fire merely because the prediction is still
+    /// (between Step-mode jumps, after a loss, at rest): with the allowance spent, a 2 deg
+    /// axial slide against a still prediction is withheld by the tight bound.
+    #[test]
+    fn a_still_prediction_without_first_step_does_not_admit_an_axial_slide() {
+        let last = Transform::default();
+        assert!(!turntable_colour_gate(&rz(2.0), &last, &last, &region(), false));
+        assert!(turntable_colour_gate(&rz(0.5), &last, &last, &region(), false));
     }
 
     #[test]
@@ -208,12 +231,12 @@ mod tests {
         let last = Transform::default();
         let predicted = rz(2.0);
         // Tangential slide: 10 deg on from the prediction.
-        assert!(!turntable_colour_gate(&rz(12.0), &predicted, &last, &region()));
+        assert!(!turntable_colour_gate(&rz(12.0), &predicted, &last, &region(), false));
         // Close to the prediction but the step itself turns about a side axis.
         let side = Transform::from_rotation_translation(Quat::from_rotation_x(2.0f32.to_radians()), Vec3::ZERO);
-        assert!(!turntable_colour_gate(&side, &predicted, &last, &region()));
+        assert!(!turntable_colour_gate(&side, &predicted, &last, &region(), false));
         // Far translation.
         let far = Transform::from_rotation_translation(Quat::from_rotation_z(2.0f32.to_radians()), Vec3::new(200.0, 0.0, 0.0));
-        assert!(!turntable_colour_gate(&far, &predicted, &last, &region()));
+        assert!(!turntable_colour_gate(&far, &predicted, &last, &region(), false));
     }
 }
