@@ -513,3 +513,138 @@ delivery gap. Every fused frame met the 2.5° / 8 mm bounds. The two
 recovery. The symmetric textured object test still placed 103 of 46,668
 fused points on the static table (0.22%, below the 0.5% limit). Verification
 was on Linux with simulated input. Live POP 4 and Windows checks remain open.
+
+## Fix round 4
+
+Base `1f646fa`, branch `agent/j-20261214-190727-b15b`. All five findings
+held. The before results come from running the added tests against the
+base implementation. Pipeline paths below are relative to
+`crates/scancraft-pipeline`.
+
+1. **High 1 — static shelves grew the radius.** The 60°/100°/180°/360°
+   fixtures started at 50 mm. The held-scanner fixture on the base grew
+   to about 175/185/185/185 mm. The dense fixed-scanner fixture grew to
+   about 134/195/195/195 mm. Both now stay at 50 mm for all four arcs
+   (`held_scanner_static_shelf_arcs_do_not_grow_the_radius`,
+   `dense_static_shelf_arcs_do_not_grow_the_radius`). Growth uses 10 mm
+   object-frame cells and tests static occupancy in table coordinates by
+   undoing the accumulated turn about the platter axis. The table
+   buckets use 5 mm radial/height cells and 7.5° sectors. A persistent
+   table bucket excludes its points from the growth evidence. All input
+   points contribute to the spatial buckets, so earlier scanlines
+   gaining or losing points cannot change which portion of the scene
+   supplies evidence (`src/turntable.rs:1013`). The existing
+   `a_feature_hidden_at_the_start_is_kept_when_it_turns_into_view` passes
+   before and after, as do the opposite-handle and late-handle cases.
+2. **High 2 — depthless frames hid delivery gaps.**
+   `depthless_stretch_withholds_the_first_usable_frame` and
+   `depthless_frame_cannot_consume_a_transport_gap` fused frame 69 on
+   the base at 7.52° / 39.11 mm error. On the fix, frame 69 is
+   track-only, fusion resumes at 70, and every fused pose meets the
+   existing 2.5° / 8 mm limits. Both ordinary and prepared depth now
+   commit timing only after geometry survives the crop
+   (`src/turntable.rs:965`). The prepared-cloud regression
+   `geometry_outside_the_crop_cannot_consume_a_delivery_gap` shows
+   that an empty crop leaves the next usable frame in recovery.
+   `capture_sequence_detects_a_drop_at_normal_timestamp_spacing`
+   catches a skipped capture at an ordinary timestamp interval.
+   The mock supplies the optional `SensorFrame::capture_sequence` on
+   capture and replay (`crates/scancraft-core/src/frame.rs:324`,
+   `crates/scancraft-driver/src/mock.rs:1257` and `:1428`). POP 4
+   streams use their device timestamps because their frame indices
+   are assigned on the receiver.
+3. **Medium 3 — a dropped frame could raise the cadence threshold.**
+   The steady and POP 4 regressions failed at 132 ms and 566 ms on the
+   base. Both now enter recovery, as do the subsequent 198 ms and
+   622 ms intervals in those tests
+   (`a_dropped_steady_frame_cannot_raise_the_gap_threshold`,
+   `a_dropped_pop4_pair_cannot_raise_the_gap_threshold`). After
+   warm-up, the timestamp fallback uses 1.75× the upper accepted
+   cadence. A higher interval must recur before it can raise that
+   upper bound (`src/turntable.rs:916`). The steady regression also
+   checks that an isolated 110 ms interval at a 66 ms cadence leaves
+   the next 132 ms drop detectable. The existing paired-cadence and
+   rate-change checks still pass.
+4. **Medium 4 — a refused fixed colour pose advanced the pose and
+   colour references.** The multi-frame
+   `conflicted_fixed_colour_pose_cannot_move_or_record_the_pass`
+   changed both the current pose and its prediction on the base and
+   added one colour reference and one RGB recording keyframe. The
+   visibility gate now reports loss before changing the accepted pose
+   or velocity (`crates/scancraft-slam/src/lib.rs:1349`). The
+   estimator drops the pending observation on loss
+   (`src/color.rs:172`) and the recorder only takes tracked frames
+   (`src/lib.rs:1096`). The test checks that all four remain intact
+   on refusal and that frame 4 can seed both colour paths.
+5. **Low 5 — backfill included unconfirmed clutter.**
+   `backfill_excludes_probe_points_without_confirmed_growth` found
+   clutter in the base backfill. The fix keeps earlier samples in
+   2 mm spatial buckets, then offers them only from confirmed growth
+   cells and their immediate neighbours (`src/turntable.rs:766`).
+   The part still backfills, including when its first offer does not
+   become a keyframe. The existing early-probe and delayed-keyframe
+   tests pass.
+
+### Round 4 verification
+
+`cargo test --release --no-fail-fast -p scancraft-pipeline -p scancraft-driver -p scancraft-slam -p scancraft-color -- --skip discovery`
+
+```text
+scancraft-color
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.64s
+
+scancraft-driver
+test result: ok. 61 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 8.58s
+
+scancraft-pipeline
+test result: ok. 82 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 5.62s
+
+global_marker_map
+test result: ok. 2 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 36.47s
+
+laser_metro_prepared
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+
+laser_pose_led
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.06s
+
+mock_turntable
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 108.46s
+
+parallel_frames
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.60s
+
+turntable_table_markers
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 32.04s
+
+scancraft-slam
+test result: ok. 69 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.59s
+
+scancraft-color doctests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+scancraft-driver doctests
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+scancraft-pipeline doctests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+scancraft-slam doctests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+```
+
+All ten new regressions failed on the base and passed on the fix. The
+release run passed 257 tests with three ignored and discovery filtered
+out. Existing pose-error, lost-frame and table-point limits were kept.
+The handheld simulator also passed. Release Clippy with `--no-deps
+--tests` on the same packages completed with existing warnings, and
+`git diff --check` passed.
+
+### Round 4 open issues
+
+Live POP 4 and Windows verification remain open. The timestamp fallback
+needs an established cadence and can confuse repeated drops with a
+sustained cadence change. The table-frame comparison estimates the
+turn from the object pose, so sustained scanner yaw and nearly
+axisymmetric overhangs still need live validation. Long-loss
+re-location during reversing sway remains open.
