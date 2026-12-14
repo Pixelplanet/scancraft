@@ -115,20 +115,17 @@ impl DepthSource for DotsDepth {
         self.reckon.set_unconfirmed(unconfirmed);
     }
 
-    fn crop_skipped_now(&self) -> bool {
-        false // never dropped (see the `reckon` field)
-    }
-
     fn turntable_object_volume(&self) -> Option<(crate::TurntableRegion, Transform)> {
         // Never dropped while lost (see the `reckon` field): widened instead.
         self.volume.lock().ok().and_then(|v| *v).map(|(mut region, pose)| {
             let pose = self.reckon.current().unwrap_or(pose);
             // Staged widening as in the turntable filter (`widened`): grow early for
-            // completeness, tighten late for re-location purity.
+            // completeness, tighten late for re-location purity — but grow again
+            // with the reckoned step past 30 lost frames (review M4, run 2).
             let w = if self.reckon.unconfirmed {
                 crate::turntable::UNCONFIRMED_WIDEN_MM
             } else if self.reckon.lost >= 30 {
-                30.0
+                30.0 + (self.reckon.step_drift_mm() * (self.reckon.lost - 30) as f32 * 0.15).min(120.0)
             } else if self.reckon.lost > 0 {
                 (self.reckon.lost as f32 * 10.0).min(60.0)
             } else {
@@ -188,6 +185,10 @@ impl DotsPose {
 impl PoseEstimator for DotsPose {
     fn name(&self) -> &'static str {
         "dot pattern"
+    }
+
+    fn is_colour(&self) -> bool {
+        self.inner.pose.is_some()
     }
 
     fn set_turntable_region(&mut self, region: Option<&crate::TurntableRegion>) {

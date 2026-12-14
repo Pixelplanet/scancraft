@@ -107,6 +107,10 @@ impl PoseEstimator for ColorPoseEstimator {
         "colour features"
     }
 
+    fn is_colour(&self) -> bool {
+        true
+    }
+
     fn set_turntable_volume(&mut self, volume: Option<(crate::TurntableRegion, Transform)>) {
         self.volume = volume;
     }

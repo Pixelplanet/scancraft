@@ -136,11 +136,20 @@ pub trait DepthSource: Send {
     /// as-is and keeps its crop widened instead of dead-reckoning or dropping it, so a
     /// confirming frame is always cropped before it can be fused. Ignored by other sources.
     fn set_tracker_unconfirmed(&mut self, _unconfirmed: bool) {}
-    /// True if this frame's crop was dropped (tracker lost too long, not unconfirmed):
-    /// the frame may track/re-locate but must not fuse. The pipeline discards a keyframe
-    /// stored from such a frame, so an uncropped frame with the static desk never becomes
-    /// a keyframe even when the tracker accepts it directly (no re-location intermediate).
-    fn crop_skipped_now(&self) -> bool {
+    /// True if this frame followed a delivery gap (dropped frames between the
+    /// previous fed frame and this one, read from timestamps): the predicted pose
+    /// lags the truth by the gap's motion. Turntable capture uses it to mark the
+    /// frame uncertain; the pipeline discards a keyframe fused on such a frame
+    /// after a long gap (see the long-loss gate in `run_with`).
+    fn delivery_gap_now(&self) -> bool {
+        false
+    }
+    /// Turntable capture with measured table-marker motion: the crop decision is
+    /// then exact (sensor frame), so a strong fixed pose's visibility conflict is
+    /// meaningful and the pipeline gates its fusion on it. Without measured
+    /// motion the crop is the tracker's own one-step guess and a marker fixed
+    /// pose must not be refused for disagreeing with it (review L10, run 2).
+    fn fixed_conflict_gate_enabled(&self) -> bool {
         false
     }
     /// Turntable capture: the capture volume in the tracker (object) frame plus the predicted
@@ -365,6 +374,12 @@ pub trait PoseEstimator: Send {
     /// True if a frame without a pose from this estimator must not be aligned by its geometry
     /// alone (sparse laser lines): it is then counted as lost.
     fn pose_required(&self) -> bool {
+        false
+    }
+    /// True if this estimator's strong poses come from colour features (which can
+    /// lock onto the static background): turntable capture gates such fixed poses
+    /// on the tracker's visibility conflict before fusion (review L10, run 2).
+    fn is_colour(&self) -> bool {
         false
     }
     /// Markers found in the frame last passed to `estimate`: centre in the rectified left image
@@ -1011,12 +1026,21 @@ impl PassPipeline {
         // fixed marker pose places the scanner, never a surface fit of a partial view.
         let waits_for_map = waits_for_map || (self.pose_leads && tracker.is_locating() && !fixed);
         let deferred_fixed = defer && fixed && !waits_for_map;
-        // Turntable capture (a capture volume is in force for this frame): a strong fixed
-        // pose — colour above all — must pass the tracker's visibility-conflict check
-        // before it is fused, so a pose taken from the static background cannot enter the
-        // model as "no motion". Handheld frames have no volume and stay ungated.
-        tracker.set_fixed_conflict_gate(self.depth.turntable_object_volume().is_some());
-        let crop_skipped = self.depth.crop_skipped_now();
+        // Turntable capture: a strong fixed pose from colour features must pass the
+        // tracker's visibility-conflict check before it is fused, so a pose taken
+        // from the static background cannot enter the model as "no motion". Marker
+        // fixed poses are gated only with measured table-marker motion (the crop
+        // decision is then exact); without it they must not be refused for
+        // disagreeing with the tracker's own one-step crop guess (review L10).
+        let in_turntable = self.depth.turntable_object_volume().is_some();
+        let gate = in_turntable && (self.pose.as_ref().is_some_and(|p| p.is_colour()) || self.depth.fixed_conflict_gate_enabled());
+        tracker.set_fixed_conflict_gate(gate);
+        // First frame back after a long loss/gap (review M6, run 2): its pose may
+        // still be catching up from a stale guess, so it may track but must not
+        // fuse — a keyframe stored from it is discarded below (the accepted pose
+        // stands; the next frame fuses at the settled pose). Captured before this
+        // frame is registered: `lost_before` is the tracker's count coming in.
+        let lost_before = tracker.lost_frames();
         if defer && !deferred_fixed {
             // No marker pose to place the waiting frames with: they go where the last motion
             // takes them, before this frame is handled as before.
@@ -1041,11 +1065,15 @@ impl PassPipeline {
         };
         drop(_s);
         let mut status = status;
-        // M2 backstop: a frame whose crop was dropped (lost too long) may re-locate the
-        // tracker but must never fuse — discard a keyframe stored from it (the accepted
-        // pose stands; the next, cropped frame fuses normally). The unconfirmed path
-        // already crops its confirming frame; this covers direct acceptance after a loss.
-        if crop_skipped {
+        // Long-loss gate (review M6, run 2): the first frame back after a long
+        // loss in turntable capture may track/re-locate but must not fuse —
+        // discard a keyframe stored from it (the accepted pose stands; the next
+        // frame fuses normally at the settled pose). A confirming frame after
+        // re-location and a direct acceptance after a delivery gap keep their
+        // keyframe: it is the bridge the tracker converges along frame by frame,
+        // and discarding it strands the next frame against the pre-loss model
+        // (measured on the blanked-stretch recovery, run 2).
+        if in_turntable && lost_before >= 15 {
             if let Some(id) = status.keyframe {
                 tracker.discard_from(id);
                 status.keyframe = None;

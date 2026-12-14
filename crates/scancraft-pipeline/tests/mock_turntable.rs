@@ -318,23 +318,19 @@ fn color_tracking_carries_a_symmetric_textured_object() {
     assert!(f.final_rot_err_deg > 45.0, "geometry alone must lose the turn (final {:.2} deg)", f.final_rot_err_deg);
 }
 
-/// L1/M2: for 36 frames the depth image is present but unusable (per-pixel hash noise in
-/// the depth window: plenty of points inside the crop, nothing the tracker can align), so
-/// it reports Lost and `lost_frames` passes 30 — the widening and dead-reckoning path.
-/// When real frames return, recovery must re-locate, confirm and fuse only cropped
-/// frames. The fused model is snapshotted a few tracked frames after recovery (later
-/// keyframes carve a polluted model clean again, so an end-of-pass check would miss an
-/// uncropped confirming frame): settled pose error within the usual limits and no static
-/// table in the model at the snapshot.
-#[test]
-fn feature_tracking_recovers_from_a_lost_stretch_with_depth_present() {
+/// L1/M2: for 36 frames the depth image is present but unusable (a flat plane at
+/// 400 mm filling the window: plenty of points inside the crop, nothing the tracker
+/// can align), so it reports Lost and `lost_frames` passes 30 — the widening and
+/// dead-reckoning path. When real frames return, recovery must re-locate, confirm
+/// and fuse only cropped frames. The fused model is snapshotted a few tracked
+/// frames after recovery (later keyframes carve a polluted model clean again, so
+/// an end-of-pass check would miss an uncropped confirming frame): settled pose
+/// error within the usual limits and no static table in the model at the snapshot.
+/// Returns (max lost_frames, lost statuses, settled rotation/translation error,
+/// snapshot (fused table, model table, fused total)).
+fn run_lost_stretch(motion: MockMotion, settle_frames: usize) -> (usize, usize, f32, f32, (usize, usize, usize)) {
     let stretch_start = 30u64;
     let stretch_end = stretch_start + 36;
-    // Fixed scanner at 0.5 deg/frame: dead reckoning is then the exact turntable
-    // rotation, and re-location seeds (keyframes up to the stretch) land within a few
-    // degrees of the truth — inside the correct flute basin (the vase flutes repeat
-    // every 60 deg, so a seed >30 deg out can lock a period off).
-    let motion = MockMotion { turntable_step_rad: 0.5f32.to_radians(), ..MockMotion::default() };
     let config = ScanConfig { turntable_mode: TurntableMode::TurntableContinuous, tracking: TrackingMode::Feature, color_texture: false, ..ScanConfig::default() };
     let mut pipeline = scancraft_pipeline::pipeline_for(&config, 150.0, 450.0).unwrap();
     let mut tracker = Tracker::with_config(TrackerConfig { fusion_voxel_mm: 0.8, imu_to_sensor: Some(Quat::IDENTITY), ..TrackerConfig::default() });
@@ -370,9 +366,25 @@ fn feature_tracking_recovers_from_a_lost_stretch_with_depth_present() {
         pose_trans = (want.translation - got.translation).length();
         if i > stretch_end {
             recovered += 1;
-            if recovered == 8 {
-                // Let the background fusion merge land, then snapshot the model as it stands.
-                std::thread::sleep(std::time::Duration::from_millis(300));
+            if recovered == settle_frames {
+                // Wait until the background fusion merges land (the fused count stops
+                // changing), then snapshot the model as it stands. Condition-based,
+                // not a fixed sleep (review L9, run 2).
+                let mut last_len = usize::MAX;
+                let mut stable = 0;
+                for _ in 0..100 {
+                    let len = tracker.fused_points().len();
+                    if len == last_len && len > 0 {
+                        stable += 1;
+                        if stable >= 3 {
+                            break;
+                        }
+                    } else {
+                        stable = 0;
+                        last_len = len;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
                 let to_turntable = compose(&t0, &p0.inverse());
                 let points: Vec<Vec3> = tracker.fused_points().iter().map(|p| to_turntable.transform_point3(Vec3::from(p.position))).collect();
                 let model: Vec<Vec3> = tracker.model_points().iter().map(|(p, _)| to_turntable.transform_point3(*p)).collect();
@@ -386,12 +398,40 @@ fn feature_tracking_recovers_from_a_lost_stretch_with_depth_present() {
         }
     }
     println!("lost-stretch: max lost_frames {max_lost}, lost statuses {lost_statuses}, pose {pose_rot:.2} deg / {pose_trans:.2} mm, snapshot (fused table, model table, fused) {snapshot:?}");
-    assert!(max_lost >= 30, "the lost path past 30 frames must be reached, got {max_lost}");
-    assert!(lost_statuses >= 30, "tracker reported Lost for the stretch: {lost_statuses}");
-    assert!(pose_rot < 2.5 && pose_trans < 8.0, "settled pose error {pose_rot:.2} deg / {pose_trans:.2} mm");
-    let (fused_table, model_table, fused_total) = snapshot.expect("recovered and snapshotted");
-    assert!(fused_total > 5_000, "recovered pass fused the object: {fused_total}");
-    assert!(fused_table < 20 && model_table < 20, "uncropped confirming frame fused the static scene: fused {fused_table}, model {model_table} of {fused_total}");
+    (max_lost, lost_statuses, pose_rot, pose_trans, snapshot.expect("recovered and snapshotted"))
+}
+
+fn check_lost_stretch(name: &str, r: (usize, usize, f32, f32, (usize, usize, usize))) {
+    let (max_lost, lost_statuses, pose_rot, pose_trans, (fused_table, model_table, fused_total)) = r;
+    assert!(max_lost >= 30, "{name}: the lost path past 30 frames must be reached, got {max_lost}");
+    assert!(lost_statuses >= 30, "{name}: tracker reported Lost for the stretch: {lost_statuses}");
+    assert!(pose_rot < 2.5 && pose_trans < 8.0, "{name}: settled pose error {pose_rot:.2} deg / {pose_trans:.2} mm");
+    assert!(fused_total > 5_000, "{name}: recovered pass fused the object: {fused_total}");
+    assert!(fused_table < 20 && model_table < 20, "{name}: uncropped confirming frame fused the static scene: fused {fused_table}, model {model_table} of {fused_total}");
+}
+
+#[test]
+fn feature_tracking_recovers_from_a_lost_stretch_with_depth_present() {
+    // Fixed scanner at 0.5 deg/frame: dead reckoning is then the exact turntable
+    // rotation, and re-location seeds (keyframes up to the stretch) land within a few
+    // degrees of the truth — inside the correct flute basin (the vase flutes repeat
+    // every 60 deg, so a seed >30 deg out can lock a period off).
+    let motion = MockMotion { turntable_step_rad: 0.5f32.to_radians(), ..MockMotion::default() };
+    check_lost_stretch("lost-stretch", run_lost_stretch(motion, 8));
+}
+
+/// Review M4 (run 2): the same long loss with a moving (swaying, held) scanner —
+/// dead reckoning is no longer exact, so the late-loss crop must widen with the
+/// reckoned step instead of tightening to a fixed +30 mm, and recovery must still
+/// re-locate and fuse only cropped frames.
+#[test]
+fn feature_tracking_recovers_from_a_lost_stretch_with_a_moving_scanner() {
+    // A scanner orbiting at a constant ~0.3 deg/frame (sway period stretched so the
+    // sine is effectively linear over the pass, amplitude in degrees = velocity x
+    // period / 360): dead reckoning of the crop is then exact for the orbit, but
+    // only if the crop follows the reckoned pose and widens with the step.
+    let motion = MockMotion { turntable_step_rad: 0.5f32.to_radians(), sway: Some(MockSway { yaw_deg: 172.0, elevation_deg: 0.0, distance_mm: 0.0, period_frames: 3600.0 }), ..MockMotion::default() };
+    check_lost_stretch("moving-lost-stretch", run_lost_stretch(motion, 12));
 }
 
 #[test]
