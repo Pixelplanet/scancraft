@@ -8,7 +8,7 @@
 
 use glam::{Quat, Vec3};
 use scancraft_core::Transform;
-use scancraft_driver::mock::{MockDevice, MockMotion};
+use scancraft_driver::mock::{MockDevice, MockMotion, MockSway};
 use scancraft_driver::{ScanConfig, TrackingMode, TurntableMode};
 use scancraft_slam::{Tracker, TrackerConfig, TrackingState};
 
@@ -128,6 +128,57 @@ fn a_full_turn_is_tracked_and_fused_with_feature_tracking() {
     let frames = 181; // 360 degrees
     let r = run(TrackingMode::Feature, frames, motion);
     check("feature", &r, frames, &motion);
+}
+
+/// Azimuthal coverage of the vase side: share of 5-degree azimuth bins (over the full turn)
+/// that have a fused point. Needs a point in most bins all round.
+fn vase_coverage(r: &Run) -> f32 {
+    let mut bins = [false; 72];
+    for p in &r.points {
+        if (15.0..105.0).contains(&p.z) && (p.x * p.x + p.y * p.y).sqrt() < 47.0 && !near_other_object(*p) {
+            let a = p.y.atan2(p.x).to_degrees().rem_euclid(360.0);
+            bins[(a / 5.0) as usize % 72] = true;
+        }
+    }
+    bins.iter().filter(|b| **b).count() as f32 / 72.0
+}
+
+fn check_coverage(name: &str, r: &Run) {
+    let cov = vase_coverage(r);
+    println!("{name}: vase azimuthal coverage {:.1} %", cov * 100.0);
+    assert!(cov > 0.85, "{name}: vase coverage {cov:.2}");
+}
+
+/// Case (b): the turntable turns AND the scanner is held and sways (no markers). Feature
+/// tracking must still follow the object, not the static desk/wall.
+#[test]
+fn feature_tracking_follows_the_object_with_a_held_scanner() {
+    let motion = MockMotion { turntable_step_rad: 2.0f32.to_radians(), sway: Some(MockSway::default()), ..MockMotion::default() };
+    let frames = 181;
+    let r = run(TrackingMode::Feature, frames, motion);
+    check("feature+held", &r, frames, &motion);
+    check_coverage("feature+held", &r);
+}
+
+/// Case (a): fixed scanner, turning turntable, Color tracking. Colour features must come
+/// from the object, not the static desk that fills most of the image.
+#[test]
+fn color_tracking_follows_the_object_with_a_fixed_scanner() {
+    let motion = MockMotion { turntable_step_rad: 2.0f32.to_radians(), ..MockMotion::default() };
+    let frames = 181;
+    let r = run(TrackingMode::Color, frames, motion);
+    check("color", &r, frames, &motion);
+    check_coverage("color", &r);
+}
+
+/// Case (b) with Color tracking: held, swaying scanner and turning turntable.
+#[test]
+fn color_tracking_follows_the_object_with_a_held_scanner() {
+    let motion = MockMotion { turntable_step_rad: 2.0f32.to_radians(), sway: Some(MockSway::default()), ..MockMotion::default() };
+    let frames = 181;
+    let r = run(TrackingMode::Color, frames, motion);
+    check("color+held", &r, frames, &motion);
+    check_coverage("color+held", &r);
 }
 
 #[test]
