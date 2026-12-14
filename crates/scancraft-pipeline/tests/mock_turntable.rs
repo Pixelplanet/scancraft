@@ -50,7 +50,6 @@ fn run_missing(tracking: TrackingMode, frames: u64, motion: MockMotion, turntabl
     let config = ScanConfig { turntable_mode, tracking, color_texture: false, ..ScanConfig::default() };
     let mut pipeline = scancraft_pipeline::pipeline_for(&config, 150.0, 450.0).unwrap();
     let timestamp_only = blank.is_some() && depthless.is_some();
-    let preparer = timestamp_only.then(|| pipeline.preparer(false).expect("depth preparer"));
     assert!(pipeline.depth.sensor_static(), "turntable capture keeps the IMU out of tracking");
     // The simulator's IMU reports the scanner's orientation in the world (identity mounting): a
     // prior from it would hold the pose still while the object turns.
@@ -82,11 +81,7 @@ fn run_missing(tracking: TrackingMode, frames: u64, motion: MockMotion, turntabl
             packet.imu = frame.imu;
             frame = packet;
         }
-        let status = match preparer.as_ref().and_then(|p| p.prepare(&frame)) {
-            Some(prepared) => pipeline.process_prepared(&frame, prepared, &mut tracker),
-            None => pipeline.process(&frame, &mut tracker),
-        };
-        let Some(status) = status else {
+        let Some(status) = pipeline.process(&frame, &mut tracker) else {
             skipped += 1;
             continue;
         };
