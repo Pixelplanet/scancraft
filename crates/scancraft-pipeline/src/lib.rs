@@ -140,6 +140,10 @@ pub trait DepthSource: Send {
     fn turntable_recovery_only(&self) -> bool {
         false
     }
+    /// Previously observed surface made eligible by turntable radius growth.
+    fn append_turntable_backfill(&self, _cloud: &mut PointCloud) {}
+    /// The frame carrying the pending growth surface became a keyframe.
+    fn commit_turntable_backfill(&mut self) {}
     /// Turntable capture: the capture volume in the tracker (object) frame plus the predicted
     /// pose for this frame, so a pose estimator can keep only features on the object. `None`
     /// before the volume is found, while locating, and for other sources.
@@ -343,6 +347,11 @@ pub trait PoseEstimator: Send {
     /// The tracker's verdict on the frame last passed to `estimate` (e.g. to keep it as a
     /// reference once its pose is final).
     fn observe(&mut self, _frame: &SensorFrame, _status: &TrackingStatus) {}
+    /// Reports a pose followed for turntable recovery without accepting it as a
+    /// colour reference. Estimators with other pose sources can still use the verdict.
+    fn observe_recovery(&mut self, frame: &SensorFrame, status: &TrackingStatus) {
+        self.observe(frame, status);
+    }
     /// True if the frame adds nothing for this estimator and should be skipped entirely (e.g. a
     /// repeated IR pair in marker tracking). Skipped frames are neither registered nor fused.
     fn repeats_previous(&self, _frame: &SensorFrame) -> bool {
@@ -1022,13 +1031,21 @@ impl PassPipeline {
         // from the static background cannot enter the model as "no motion".
         let gate = self.depth.turntable_object_volume().is_some() && self.pose.as_ref().is_some_and(|p| p.is_colour());
         tracker.set_fixed_conflict_gate(gate);
-        let fuse = fuse && !recovery_only && !self.depth.turntable_recovery_only();
+        let recovery_only = recovery_only || self.depth.turntable_recovery_only();
+        let fuse = fuse && !recovery_only;
         let deferred_fixed = defer && fixed && !waits_for_map && fuse;
         if defer && !deferred_fixed {
             // No marker pose to place the waiting frames with: they go where the last motion
             // takes them, before this frame is handled as before.
             self.flush_deferred(tracker);
         }
+        // The split cloud has an explicit per-frame mask. Historical points have
+        // not passed that mask, so only an unmasked keyframe may consume them.
+        let mut backfill = PointCloud::new();
+        if fuse && fuse_depth.is_none() && !deferred_fixed && !pose_led {
+            self.depth.append_turntable_backfill(&mut backfill);
+        }
+        let carries_backfill = !backfill.is_empty();
         let status = if deferred_fixed {
             self.register_deferred(frame, geometry, hint.expect("a fixed hint"), tracker)
         } else if waits_for_map {
@@ -1041,11 +1058,21 @@ impl PassPipeline {
             tracker.register_pose_led(&geometry.cloud, geometry.depth.as_ref(), hint, fuse)
         } else if let Some(cloud) = fuse.then(|| fuse_depth.and_then(|d| self.depth.cloud_of_depth(d))).flatten() {
             tracker.register_with_fusion(&geometry.cloud, geometry.depth.as_ref(), hint, &cloud)
+        } else if carries_backfill {
+            for &point in &geometry.cloud.points {
+                backfill.push(point);
+            }
+            tracker.register_with_fusion(&geometry.cloud, geometry.depth.as_ref(), hint, &backfill)
         } else if fuse {
             tracker.register_with(&geometry.cloud, geometry.depth.as_ref(), hint)
+        } else if recovery_only {
+            tracker.register_recovery(&geometry.cloud, geometry.depth.as_ref(), hint)
         } else {
             tracker.register_track_only(&geometry.cloud, geometry.depth.as_ref(), hint)
         };
+        if carries_backfill && status.keyframe.is_some() {
+            self.depth.commit_turntable_backfill();
+        }
         drop(_s);
         let mut status = status;
         let _s = scancraft_core::prof::span("pl.after");
@@ -1060,7 +1087,11 @@ impl PassPipeline {
                 p.restart();
             }
         } else if let Some(p) = self.pose.as_mut().filter(|_| !withheld) {
-            p.observe(frame, &status);
+            if recovery_only {
+                p.observe_recovery(frame, &status);
+            } else {
+                p.observe(frame, &status);
+            }
         }
         if let Some(c) = self.color.as_mut().filter(|_| fuse && matches!(status.state, TrackingState::Tracking | TrackingState::Slow)) {
             // The colour camera is calibrated against the dot pair's frame, the pose is the `ir`

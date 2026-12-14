@@ -11,7 +11,7 @@ use crate::{DepthSource, FrameGeometry};
 use glam::{Vec2, Vec3};
 use scancraft_core::{PointCloud, SensorFrame};
 use scancraft_fusion::{cell_components, ransac_plane, refine_plane, CellComponents, NormalOrientation, Plane, PlaneSearch};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct TurntableConfig {
@@ -134,11 +134,24 @@ pub(crate) struct DeadReckonedPose {
     /// the step to this frame span exactly one frame and may be learned. A step
     /// after a lost spell spans the spell (review L7, run 2).
     prev_clean: bool,
+    /// The first prediction after recovery has no velocity. Skip its difference
+    /// to the next extrapolated prediction, which includes the return of velocity.
+    rebase_prediction: bool,
 }
 
 impl DeadReckonedPose {
     pub(crate) fn new() -> Self {
-        Self { current: None, last_step: None, prev_predicted: None, step_stale: true, lost: 0, unconfirmed: false, step_drift_mm: 0.0, prev_clean: false }
+        Self {
+            current: None,
+            last_step: None,
+            prev_predicted: None,
+            step_stale: true,
+            lost: 0,
+            unconfirmed: false,
+            step_drift_mm: 0.0,
+            prev_clean: false,
+            rebase_prediction: false,
+        }
     }
 
     pub(crate) fn step_drift_mm(&self) -> f32 {
@@ -153,7 +166,7 @@ impl DeadReckonedPose {
     pub(crate) fn set_lost(&mut self, lost: usize) {
         self.lost = lost;
         if lost > 0 {
-            self.step_stale = true;
+            self.invalidate_step();
         }
     }
 
@@ -166,6 +179,13 @@ impl DeadReckonedPose {
         self.prev_predicted = None;
         self.step_stale = true;
         self.prev_clean = false;
+        self.rebase_prediction = false;
+    }
+
+    fn invalidate_step(&mut self) {
+        self.step_stale = true;
+        self.prev_clean = false;
+        self.rebase_prediction = true;
     }
 
     pub(crate) fn current(&self) -> Option<scancraft_core::Transform> {
@@ -184,16 +204,15 @@ impl DeadReckonedPose {
             // (never dead-reckon across it from the pre-loss prediction).
             self.current = Some(pose);
             self.prev_predicted = Some(pose);
-            self.step_stale = true;
-            self.prev_clean = false;
+            self.invalidate_step();
         } else if self.lost == 0 {
             // Learn the step only when it spans exactly one frame. A step spanning a
             // delivery gap (dropped frames: the tracker was never fed, so no loss was
             // reported) or a lost spell is several frames of motion, not one step:
             // learning it would make dead reckoning overshoot by that many frames per
             // lost frame. Such a step keeps the last sane step and leaves `step_stale`
-            // set for this frame (prediction uncertain: the rim guard widens); the next
-            // frame's step is one frame again and clears it. Per-frame steps in
+            // set until consecutive predictions use ordinary one-frame velocity again.
+            // Per-frame steps in
             // turntable capture are a few degrees / a few tens of mm (the fast-sway
             // stress case peaks near 4 deg and ~25 mm a frame).
             match self.prev_predicted {
@@ -216,7 +235,7 @@ impl DeadReckonedPose {
             }
             self.prev_predicted = Some(pose);
             self.current = Some(pose);
-            self.prev_clean = true;
+            self.prev_clean = !std::mem::take(&mut self.rebase_prediction);
         } else {
             self.prev_clean = false;
             let base = self.current.unwrap_or(pose);
@@ -239,8 +258,12 @@ struct GrowthVoxel {
     last_frame: usize,
     hits: usize,
     max_radius: f32,
-    /// Largest accumulated arc of a (radius, height) ring that hit this voxel.
-    max_ring_coverage_deg: f32,
+}
+
+struct ProbeOccupancy {
+    first_frame: usize,
+    last_frame: usize,
+    first_turn: f32,
 }
 
 #[derive(Clone, Copy)]
@@ -303,8 +326,8 @@ pub struct TurntableFilter {
     /// Object-frame voxels just outside the current radius, for radius growth (see
     /// [`observe_growth`](Self::observe_growth)).
     growth: HashMap<[i32; 3], GrowthVoxel>,
-    /// Occupied 5-degree sectors of each probe ring in the object frame.
-    growth_rings: HashMap<[i32; 2], u128>,
+    /// Continuous occupancy in the sensor frame, for rejecting stationary probe points.
+    stationary_probe: HashMap<[i32; 3], ProbeOccupancy>,
     /// Frames fed to the growth observation since the region was found.
     growth_frame: usize,
     /// Cumulative signed rotation of the predicted pose about the capture axis (degrees of
@@ -318,11 +341,14 @@ pub struct TurntableFilter {
     /// timestamps, not frame indices (review M3, run 2): the driver numbers packets,
     /// and dropped duplicates/pairing skips jump the index with no lost time.
     last_ts_ms: Option<u64>,
-    frame_period_ms: Option<f32>,
+    recent_intervals: VecDeque<u64>,
+    /// Suspected longer cadence and whether one short interval may still follow it.
+    long_interval: Option<(u64, bool)>,
     gap_uncertain: bool,
-    /// Probe-band points held for backfill on growth confirmation (review L8,
-    /// run 2): (growth frame, object-frame points) for recent frames.
-    pending_probe: std::collections::VecDeque<(usize, Vec<scancraft_core::Point3D>)>,
+    /// Confirmed radius through which a keyframe can collect held probe points.
+    backfill_radius_mm: Option<f32>,
+    /// Object-frame probe points, grouped by the frame that observed them.
+    pending_probe: VecDeque<Vec<scancraft_core::Point3D>>,
     /// Region found while no predicted pose was trusted (locating): anchor it in the
     /// tracker frame at the first predicted pose after the lock (the sensor-then frame the
     /// region stands in is then the pose at the lock, as the sensor-motion fallback already
@@ -330,9 +356,44 @@ pub struct TurntableFilter {
     pending_anchor: bool,
 }
 
+fn probe_radius(region: TurntableRegion, point: &scancraft_core::Point3D) -> f32 {
+    let d = Vec3::from(point.position) - region.center;
+    (d - region.normal * d.dot(region.normal)).length()
+}
+
 impl TurntableFilter {
     pub fn new(inner: Box<dyn DepthSource>, config: TurntableConfig) -> Self {
-        Self { inner, config, region: None, defer_lines: false, line_region: None, platter: Vec::new(), line_anchor: None, crop_from_table: None, pool: Vec::new(), pooled_frames: 0, motion: None, object_region: None, reckon: DeadReckonedPose::new(), radius_floor_mm: None, disc_radius_mm: None, measured_disc: None, tight_radius_mm: None, growth: HashMap::new(), growth_rings: HashMap::new(), growth_frame: 0, turn_deg: 0.0, turn_prev: None, last_ts_ms: None, frame_period_ms: None, gap_uncertain: false, pending_probe: std::collections::VecDeque::new(), pending_anchor: false }
+        Self {
+            inner,
+            config,
+            region: None,
+            defer_lines: false,
+            line_region: None,
+            platter: Vec::new(),
+            line_anchor: None,
+            crop_from_table: None,
+            pool: Vec::new(),
+            pooled_frames: 0,
+            motion: None,
+            object_region: None,
+            reckon: DeadReckonedPose::new(),
+            radius_floor_mm: None,
+            disc_radius_mm: None,
+            measured_disc: None,
+            tight_radius_mm: None,
+            growth: HashMap::new(),
+            stationary_probe: HashMap::new(),
+            growth_frame: 0,
+            turn_deg: 0.0,
+            turn_prev: None,
+            last_ts_ms: None,
+            recent_intervals: VecDeque::new(),
+            long_interval: None,
+            gap_uncertain: false,
+            backfill_radius_mm: None,
+            pending_probe: VecDeque::new(),
+            pending_anchor: false,
+        }
     }
 
     pub fn defer_lines(&mut self) {
@@ -651,8 +712,9 @@ impl DepthSource for TurntableFilter {
             self.reckon.clear();
             self.turn_prev = None;
             self.growth.clear();
-            self.growth_rings.clear();
+            self.stationary_probe.clear();
             self.pending_probe.clear();
+            self.backfill_radius_mm = None;
             self.object_region = None;
             self.pending_anchor = self.region.is_some();
             return;
@@ -696,6 +758,37 @@ impl DepthSource for TurntableFilter {
             && !self.inner.pose_led()
             && self.motion.is_none()
             && (self.gap_uncertain || self.reckon.lost > 0 || self.reckon.unconfirmed)
+    }
+
+    fn append_turntable_backfill(&self, cloud: &mut PointCloud) {
+        if self.reckon.uncertain() || self.motion.is_some() {
+            return;
+        }
+        let (Some(radius), Some(obj), Some(region), Some(pred)) =
+            (self.backfill_radius_mm, self.object_region, self.region, self.reckon.current())
+        else { return };
+        let inv = pred.inverse();
+        for points in &self.pending_probe {
+            for p in points.iter().filter(|p| probe_radius(obj, p) <= radius) {
+                let mut back = *p;
+                let sensor = inv.transform_point3(Vec3::from(p.position));
+                if !self.keeps(&region, sensor) || self.measured_disc.is_some_and(|disc| disc.contains(sensor)) {
+                    continue;
+                }
+                back.position = sensor.to_array();
+                back.normal = (inv.rotation * Vec3::from(p.normal)).to_array();
+                cloud.push(back);
+            }
+        }
+    }
+
+    fn commit_turntable_backfill(&mut self) {
+        let (Some(radius), Some(obj)) = (self.backfill_radius_mm.take(), self.object_region)
+        else { return };
+        self.pending_probe.retain_mut(|points| {
+            points.retain(|p| probe_radius(obj, p) > radius);
+            !points.is_empty()
+        });
     }
 
     fn needs_line_crop(&self) -> bool { self.defer_lines }
@@ -815,31 +908,38 @@ impl DepthSource for TurntableFilter {
 }
 
 impl TurntableFilter {
-    /// Records this frame's timestamp: a spacing of more than ~1.5 frame periods
-    /// over the previous fed frame means frames were dropped in between, so the
-    /// predicted pose lags the truth by the gap's motion. Frame indices are not
-    /// used (review M3, run 2): they count driver packets, and streams that drop
-    /// duplicate copies/pairing skips jump the index at normal timestamp spacing.
+    /// Learn the upper end of the recent cadence, including both intervals of a
+    /// paired stream. Packet indices can skip even when frames arrive on schedule.
     fn note_frame_timing(&mut self, _index: u64, ts_ms: u64) {
         self.gap_uncertain = false;
-        if let Some(last) = self.last_ts_ms {
-            if ts_ms > last {
-                let delta = (ts_ms - last) as f32;
-                match self.frame_period_ms {
-                    Some(p) => {
-                        self.gap_uncertain = delta > 1.5 * p;
-                        if !self.gap_uncertain {
-                            self.frame_period_ms = Some(p * 0.8 + delta * 0.2);
-                        }
-                    }
-                    None => self.frame_period_ms = Some(delta),
+        if let Some(delta) = self.last_ts_ms.and_then(|last| ts_ms.checked_sub(last)).filter(|&dt| dt > 0) {
+            let upper = self.recent_intervals.iter().copied().max().unwrap_or(delta);
+            let gap_threshold = upper.saturating_mul(2).saturating_add(upper / 2);
+            let long = self.recent_intervals.len() >= 2 && delta > gap_threshold;
+            // Two similarly long intervals indicate a rate change, even with one
+            // short interval in between (a paired stream). An isolated gap should
+            // not raise the baseline and hide a subsequent delivery gap.
+            let new_rate = long && self.long_interval.is_some_and(|(prev, _)| {
+                prev.abs_diff(delta) <= prev.min(delta) / 4
+            });
+            self.gap_uncertain = long && !new_rate;
+            self.long_interval = if self.gap_uncertain {
+                Some((delta, true))
+            } else if long {
+                None
+            } else {
+                self.long_interval.filter(|&(_, allow_short)| allow_short).map(|(prev, _)| (prev, false))
+            };
+            if !self.gap_uncertain {
+                if self.recent_intervals.len() == 6 {
+                    self.recent_intervals.pop_front();
                 }
+                self.recent_intervals.push_back(delta);
             }
         }
         self.last_ts_ms = Some(ts_ms);
         if self.gap_uncertain {
-            self.reckon.step_stale = true;
-            self.reckon.prev_clean = false;
+            self.reckon.invalidate_step();
         }
     }
 
@@ -849,16 +949,12 @@ impl TurntableFilter {
     /// radius (probe band) are binned into object-frame voxels; a voxel hit by frames at
     /// least [`GROWTH_MIN_FRAME_SPAN`] frames and [`GROWTH_MIN_TURN_DEG`] degrees of turn
     /// apart is part surface — it stays put in the object frame while the turntable turns.
-    /// Static background sweeps through the object frame and passes a 10 mm voxel within a
-    /// few degrees of turn, so it never confirms; and a static surface of revolution (a
-    /// shelf above the disc) sweeps a broad arc in its (radius, height) ring. Accumulate
-    /// coverage so a shelf partially hidden in each frame still cannot confirm from
-    /// dwell alone. A local part feature occupies the same sector as it turns into view.
-    /// Only in the object-frame crop (no measured
-    /// table-marker motion): there the sensor-frame volume is static-background-weighted
-    /// differently, and the disc-fitted initial radius plus the pre-merge floor already
-    /// cover the platter there (review H1, run 2). Returns the new radius when it grew,
-    /// so the caller can backfill the held probe points (review L8, run 2).
+    /// Static points cross individual object voxels quickly. Broad static surfaces
+    /// can keep an object voxel occupied by successive points, so also reject hits
+    /// in probe cells that stay occupied in the sensor frame as the part turns.
+    /// This runs for the object-frame crop. Passes with measured table-marker motion
+    /// have their own crop and use the disc-fitted radius with the existing floor.
+    /// Returns the new radius so a later keyframe can backfill the newly eligible points.
     fn observe_growth(&mut self, points: &[scancraft_core::Point3D]) -> Option<f32> {
         if self.reckon.uncertain() || self.gap_uncertain || self.motion.is_some() || self.config.radius_mm.is_some() {
             return None;
@@ -869,13 +965,19 @@ impl TurntableFilter {
         let (n, u) = (obj.normal, obj.normal.any_orthonormal_vector());
         let v = n.cross(u);
         let current = obj.radius_mm;
-        let probe = (current + 80.0).min(self.config.max_radius_mm.max(current));
+        let probe = (current + 80.0).min(self.config.max_radius_mm);
+        if probe <= current {
+            return None;
+        }
         let step = (points.len() / 2000).max(1);
         let mut grown = current;
-        let mut hits: Vec<([i32; 3], [i32; 2])> = Vec::new();
+        self.stationary_probe.retain(|_, cell| frame - cell.last_frame <= 2);
+        // An old episode must not contribute if the voxel is revisited later.
+        self.growth.retain(|_, voxel| frame - voxel.last_frame <= GROWTH_EPISODE_GAP_FRAMES);
         let mut probe_points: Vec<scancraft_core::Point3D> = Vec::new();
         for p in points.iter().step_by(step) {
-            let q = pred.transform_point3(Vec3::from(p.position));
+            let sensor = Vec3::from(p.position);
+            let q = pred.transform_point3(sensor);
             let h = obj.height_of(q);
             if h <= obj.plane_margin_mm || h > obj.height_mm + 80.0 {
                 continue;
@@ -885,70 +987,49 @@ impl TurntableFilter {
             if radial <= current || radial > probe {
                 continue;
             }
+            // A 5 mm cell is traversed in only a few degrees by the rotating
+            // surface at probe radius. Allow one missed sample of a static cell.
+            let sensor_key = (sensor / 5.0).floor().as_ivec3().to_array();
+            let occupancy = self.stationary_probe.entry(sensor_key).or_insert(ProbeOccupancy {
+                first_frame: frame,
+                last_frame: frame,
+                first_turn: self.turn_deg,
+            });
+            occupancy.last_frame = frame;
+            if frame - occupancy.first_frame >= 4 && (self.turn_deg - occupancy.first_turn).abs() >= 18.0 {
+                continue;
+            }
             let key = [(u.dot(d) / GROWTH_CELL_MM).floor() as i32, (v.dot(d) / GROWTH_CELL_MM).floor() as i32,
                 (h / GROWTH_CELL_MM).floor() as i32];
-            let e = self.growth.entry(key).or_insert(GrowthVoxel { first_turn: self.turn_deg, last_turn: self.turn_deg, first_frame: frame, last_frame: frame, hits: 0, max_radius: radial, max_ring_coverage_deg: 0.0 });
-            if frame - e.last_frame > GROWTH_EPISODE_GAP_FRAMES {
-                // A revisit after an absence (a wall plane passing again half a turn
-                // later) must not inherit the earlier episode's span.
-                e.first_turn = self.turn_deg;
-                e.first_frame = frame;
-                e.hits = 0;
-                e.max_radius = radial;
-                e.max_ring_coverage_deg = 0.0;
-            }
+            let e = self.growth.entry(key).or_insert(GrowthVoxel { first_turn: self.turn_deg, last_turn: self.turn_deg, first_frame: frame, last_frame: frame, hits: 0, max_radius: radial });
             e.last_turn = self.turn_deg;
             e.last_frame = frame;
             e.hits += 1;
             e.max_radius = e.max_radius.max(radial);
-            let azimuth = v.dot(d).atan2(u.dot(d));
-            let ring = [(radial / GROWTH_CELL_MM).floor() as i32, (h / GROWTH_CELL_MM).floor() as i32];
-            let sector = (azimuth.to_degrees().rem_euclid(360.0) / 5.0) as u32 % 72;
-            *self.growth_rings.entry(ring).or_default() |= 1 << sector;
-            hits.push((key, ring));
             let normal = pred.rotation * Vec3::from(p.normal);
             let mut probe = *p;
             probe.position = q.to_array();
             probe.normal = normal.to_array();
             probe_points.push(probe);
         }
-        if !hits.is_empty() {
-            let mut coverage = HashMap::new();
-            for (key, ring) in hits {
-                let arc = *coverage.entry(ring).or_insert_with(|| {
-                    let sectors = self.growth_rings[&ring];
-                    let mut previous = sectors.trailing_zeros();
-                    let first = previous;
-                    let mut largest_gap = 0;
-                    let mut rest = sectors & (sectors - 1);
-                    while rest != 0 {
-                        let next = rest.trailing_zeros();
-                        largest_gap = largest_gap.max(next - previous);
-                        previous = next;
-                        rest &= rest - 1;
-                    }
-                    5.0 * (72 - largest_gap.max(first + 72 - previous)) as f32
-                });
-                let voxel = self.growth.get_mut(&key).expect("hit voxel");
-                voxel.max_ring_coverage_deg = voxel.max_ring_coverage_deg.max(arc);
-            }
+        if !probe_points.is_empty() {
             // Hold this frame's probe points for backfill (bounded: last 120 frames).
-            self.pending_probe.push_back((frame, probe_points));
+            self.pending_probe.push_back(probe_points);
             while self.pending_probe.len() > 120 {
                 self.pending_probe.pop_front();
             }
         }
         for e in self.growth.values() {
-            if e.last_frame - e.first_frame >= GROWTH_MIN_FRAME_SPAN
+            if e.last_frame == frame
+                && e.last_frame - e.first_frame >= GROWTH_MIN_FRAME_SPAN
                 && (e.last_turn - e.first_turn).abs() >= GROWTH_MIN_TURN_DEG
                 && e.hits >= 5
-                && e.max_ring_coverage_deg < 150.0
             {
                 grown = grown.max(e.max_radius + 5.0);
             }
         }
+        let grown = grown.min(self.config.max_radius_mm);
         if grown > current {
-            let grown = grown.min(self.config.max_radius_mm);
             log::info!("turntable: capture radius grows {current:.0} -> {grown:.0} mm (confirmed part surface outside it)");
             if let Some(o) = &mut self.object_region {
                 o.radius_mm = grown;
@@ -960,38 +1041,6 @@ impl TurntableFilter {
         } else {
             None
         }
-    }
-
-    /// Backfill (review L8, run 2): the held probe points of recent frames, taken to
-    /// this frame's sensor frame with the inverse predicted pose, for those now
-    /// inside the grown radius. Points still outside it stay held for a later growth.
-    fn take_backfill(&mut self, grown_radius: f32) -> Vec<scancraft_core::Point3D> {
-        let (Some(obj), Some(pred)) = (self.object_region, self.reckon.current()) else { return Vec::new() };
-        let inv = pred.inverse();
-        let n = obj.normal;
-        let mut out = Vec::new();
-        let mut held = std::collections::VecDeque::new();
-        while let Some((frame, pts)) = self.pending_probe.pop_front() {
-            let mut keep = Vec::new();
-            for p in pts {
-                let q = Vec3::from(p.position);
-                let d = q - obj.center;
-                let radial = (d - n * d.dot(n)).length();
-                if radial <= grown_radius {
-                    let mut back = p;
-                    back.position = inv.transform_point3(q).to_array();
-                    back.normal = (inv.rotation * Vec3::from(p.normal)).to_array();
-                    out.push(back);
-                } else {
-                    keep.push(p);
-                }
-            }
-            if !keep.is_empty() {
-                held.push_back((frame, keep));
-            }
-        }
-        self.pending_probe = held;
-        out
     }
 
     /// Reobserve the platter top and rim independently of the object pose.
@@ -1045,7 +1094,7 @@ impl TurntableFilter {
         Some(MeasuredDisc { plane, center, radius_mm })
     }
 
-    fn filter_geometry(&mut self, mut geometry: FrameGeometry) -> Option<FrameGeometry> {
+    fn filter_geometry(&mut self, geometry: FrameGeometry) -> Option<FrameGeometry> {
         self.measured_disc = None;
         if self.region.is_none() {
             let step = (geometry.cloud.len() / 6000).max(1);
@@ -1097,14 +1146,10 @@ impl TurntableFilter {
             // widened, so whatever is fused after a long loss was cropped.
             return Some(geometry);
         }
-        // Radius growth observes the raw frame before the crop cuts it. On growth,
-        // backfill the held probe points of recent frames (the surface seen in the
-        // first degrees of its visibility, before confirmation, review L8): they are
-        // rigid in the object frame, so at this frame's pose they fuse where they belong.
+        // Growth needs the raw geometry. Held points are offered later, just before
+        // registration, and removed only once a keyframe consumes them.
         if let Some(grown) = self.observe_growth(&geometry.cloud.points) {
-            for p in self.take_backfill(grown) {
-                geometry.cloud.push(p);
-            }
+            self.backfill_radius_mm = Some(grown);
         }
         self.measured_disc = self.measure_disc(&geometry.cloud);
         let mut cloud = self.crop_unplaced_lines(&geometry.cloud);
@@ -2417,6 +2462,35 @@ mod tests {
         assert!(region.radius_mm >= 155.0, "radius {} below the pre-merge floor for extent 90 (1.5*90+25=160)", region.radius_mm);
     }
 
+    #[test]
+    fn measured_disc_follows_the_observed_platter_and_rejects_recovery_frames() {
+        let region = simple_region();
+        let mut filter = plain_filter(region);
+        filter.object_region = Some(region);
+        filter.disc_radius_mm = Some(100.0);
+        let pose = Transform::default();
+        filter.set_predicted_pose(Some(pose));
+        filter.set_predicted_pose(Some(pose));
+        let center = region.center + Vec3::new(12.0, -6.0, 5.0);
+        let mut cloud = PointCloud::new();
+        for x in -34..=34 {
+            for y in -34..=34 {
+                let d = Vec3::new(3.0 * x as f32, 3.0 * y as f32, 0.0);
+                if d.length() <= 100.0 {
+                    cloud.push(scancraft_core::Point3D::new((center + d).to_array()));
+                }
+            }
+        }
+        let disc = filter.measure_disc(&cloud).expect("enough platter plane and rim support");
+        assert!(disc.center.distance(center) < 2.0);
+        assert!((disc.radius_mm - 100.0).abs() < 3.0);
+        assert!(disc.contains(center + Vec3::X * 88.0));
+        assert!(!disc.contains(center + Vec3::new(88.0, 0.0, 4.0)));
+        assert!(!disc.contains(center + Vec3::X * 110.0));
+        filter.gap_uncertain = true;
+        assert!(filter.measure_disc(&cloud).is_none());
+    }
+
     /// Review M2 (run 2): a static shelf (surface of revolution) above the disc plane
     /// occupies the same object-frame ring at every azimuth, episode after episode, so
     /// its voxels span the whole turn and would confirm growth. It must not.
@@ -2430,6 +2504,48 @@ mod tests {
         for arc in [100, 120, 140] {
             check_static_shelf(arc);
         }
+    }
+
+    #[test]
+    fn narrow_static_shelf_arcs_do_not_grow_the_radius() {
+        for arc in (55..=85).step_by(5) {
+            check_static_shelf(arc);
+        }
+    }
+
+    #[test]
+    fn opposite_handles_in_one_ring_can_grow_the_radius() {
+        check_handle_growth(false);
+    }
+
+    #[test]
+    fn a_late_handle_can_grow_after_static_clutter_crosses_its_ring() {
+        check_handle_growth(true);
+    }
+
+    fn check_handle_growth(late: bool) {
+        let region = simple_region();
+        let mut filter = plain_filter(region);
+        filter.object_region = Some(region);
+        let axis = region.center;
+        for i in 0..135 {
+            let rotation = Quat::from_rotation_z((i as f32 * 2.0).to_radians());
+            let pose = Transform::from_rotation_translation(rotation, axis - rotation * axis);
+            filter.set_predicted_pose(Some(pose));
+            let mut cloud = PointCloud::new();
+            if late {
+                cloud.push(scancraft_core::Point3D::new((axis + Vec3::new(0.0, 83.0, 34.0)).to_array()));
+            }
+            if !late || i >= 81 {
+                for x in if late { &[-83.0][..] } else { &[-83.0, 83.0][..] } {
+                    let handle = axis + Vec3::new(*x, 0.0, 34.0);
+                    cloud.push(scancraft_core::Point3D::new(pose.inverse().transform_point3(handle).to_array()));
+                }
+            }
+            filter.observe_growth(&cloud.points);
+        }
+        let radius = filter.object_region.unwrap().radius_mm;
+        assert!((87.0..89.0).contains(&radius), "the handle should grow the radius, got {radius}");
     }
 
     fn check_static_shelf(arc_deg: usize) {
@@ -2480,6 +2596,53 @@ mod tests {
         assert!(!filter.gap_uncertain);
         feed(&mut filter, 14, 1400); // ~4 periods of silence
         assert!(filter.gap_uncertain, "timestamp jump is a delivery gap");
+    }
+
+    #[test]
+    fn pop4_paired_cadence_keeps_fusion_and_prediction_clean_in_both_phases() {
+        for (short, long) in [(56, 110), (56, 255)] {
+            for intervals in [[short, long], [long, short]] {
+                check_normal_cadence(intervals.into_iter().cycle().take(100));
+            }
+        }
+    }
+
+    #[test]
+    fn steady_rate_drop_does_not_latch_recovery() {
+        check_normal_cadence([66].into_iter().cycle().take(12).chain([110].into_iter().cycle().take(40)));
+    }
+
+    #[test]
+    fn cadence_recognises_pairs_that_begin_after_a_short_run() {
+        let mut filter = plain_filter(simple_region());
+        let mut ts = 1000;
+        filter.note_frame_timing(0, ts);
+        for (i, dt) in [56, 56, 56, 255, 56, 255, 56, 255].into_iter().enumerate() {
+            ts += dt;
+            filter.note_frame_timing(i as u64 + 1, ts);
+            assert_eq!(filter.gap_uncertain, i == 3, "interval {dt} at {i}");
+        }
+    }
+
+    fn check_normal_cadence(intervals: impl IntoIterator<Item = u64>) {
+        let region = simple_region();
+        let mut filter = plain_filter(region);
+        filter.object_region = Some(region);
+        let mut ts = 1000;
+        filter.note_frame_timing(0, ts);
+        filter.set_predicted_pose(Some(Transform::default()));
+        for (idx, dt) in intervals.into_iter().enumerate() {
+            filter.set_predicted_pose(Some(Transform::from_translation(Vec3::X * (idx + 1) as f32)));
+            ts += dt;
+            filter.note_frame_timing(idx as u64 + 1, ts);
+            assert!(!filter.turntable_recovery_only(), "normal interval {dt} ms at index {idx}");
+            if idx >= 1 {
+                assert!(!filter.reckon.step_stale, "normal cadence invalidated the step at {idx}");
+            }
+        }
+        filter.note_frame_timing(101, ts + 1500);
+        assert!(filter.turntable_recovery_only());
+        assert!(filter.reckon.step_stale);
     }
 
     /// Review M4 (run 2): with a moving scanner the dead-reckoned pose drifts far
@@ -2545,15 +2708,20 @@ mod tests {
     /// before confirmation (60 deg of turn) is not lost for the pass.
     #[test]
     fn growth_backfills_points_seen_before_confirmation() {
-        assert!(backfills_early_probe(false), "early point from a clean frame was dropped");
+        assert!(backfills_early_probe(false, false), "early point from a clean frame was dropped");
     }
 
     #[test]
     fn growth_does_not_backfill_points_from_a_delivery_gap() {
-        assert!(!backfills_early_probe(true), "early point from a gap frame was backfilled");
+        assert!(!backfills_early_probe(true, false), "early point from a gap frame was backfilled");
     }
 
-    fn backfills_early_probe(gap: bool) -> bool {
+    #[test]
+    fn early_probe_survives_frames_that_do_not_become_keyframes() {
+        assert!(backfills_early_probe(false, true));
+    }
+
+    fn backfills_early_probe(gap: bool, skip_first_offer: bool) -> bool {
         use crate::FrameGeometry;
         let region = simple_region();
         let mut filter = plain_filter(region);
@@ -2571,7 +2739,8 @@ mod tests {
         }).collect();
         // A marker point in the azimuth-0 voxel, present only in the first 10 frames.
         let marker_q = Vec3::new(axis.x + 83.0, axis.y, axis.z + 30.0);
-        let mut backfilled_at: Option<usize> = None;
+        let mut first_offer = None;
+        let mut backfilled = false;
         for frame in 0..45u64 {
             filter.gap_uncertain = gap && (2..10).contains(&frame);
             let pred = rz_about_axis(frame as f32 * 2.0);
@@ -2584,15 +2753,24 @@ mod tests {
             if (2..10).contains(&frame) {
                 cloud.push(scancraft_core::Point3D::new(pred.inverse().transform_point3(marker_q).to_array()));
             }
-            let geometry = filter.filter_geometry(FrameGeometry { cloud, depth: None, depth_cropped: false }).expect("geometry");
+            let mut geometry = filter.filter_geometry(FrameGeometry { cloud, depth: None, depth_cropped: false }).expect("geometry");
+            filter.append_turntable_backfill(&mut geometry.cloud);
             let want_sensor = pred.inverse().transform_point3(marker_q);
             if geometry.cloud.points.iter().any(|p| Vec3::from(p.position).distance(want_sensor) < 1.0) {
-                backfilled_at = Some(frame as usize);
+                let first = *first_offer.get_or_insert(frame);
+                if skip_first_offer && frame == first {
+                    continue;
+                }
+                backfilled = true;
+                filter.commit_turntable_backfill();
+                let mut next = PointCloud::new();
+                filter.append_turntable_backfill(&mut next);
+                assert!(next.is_empty(), "a consumed keyframe must not receive the points again");
                 break;
             }
         }
         assert!(filter.object_region.unwrap().radius_mm >= 84.0, "radius grew past the marker (83 mm)");
-        backfilled_at.is_some()
+        backfilled
     }
 
     /// Review L7 (run 2): a step learned right after a lost spell spans several
@@ -2614,6 +2792,40 @@ mod tests {
         let lost_pose = reckon.set_predicted(Some(rz(18.0))).unwrap();
         let angle = lost_pose.rotation.to_axis_angle().1.to_degrees();
         assert!((angle - 20.0).abs() < 0.5, "dead reckoning uses the last sane 2 deg step, got {angle} deg");
+    }
+
+    #[test]
+    fn dead_reckoning_ignores_the_first_prediction_correction_after_recovery() {
+        let region = simple_region();
+        for gap in [false, true] {
+            let mut filter = plain_filter(region);
+            let at = |x| Transform::from_translation(Vec3::X * x);
+            for (i, x) in [0.0, 2.0, 4.0].into_iter().enumerate() {
+                filter.set_predicted_pose(Some(at(x)));
+                filter.note_frame_timing(i as u64, 1000 + 60 * i as u64);
+            }
+            if gap {
+                filter.set_predicted_pose(Some(at(6.0)));
+                filter.note_frame_timing(6, 1360);
+            } else {
+                for i in 3..=6 {
+                    filter.set_tracker_lost(i as usize - 2);
+                    filter.set_predicted_pose(Some(at(4.0)));
+                    filter.note_frame_timing(i, 1000 + 60 * i);
+                }
+                filter.set_tracker_lost(0);
+            }
+            filter.set_predicted_pose(Some(at(22.0)));
+            filter.note_frame_timing(7, 1420);
+            // The recovery pose was offset. The clean frame corrects it and starts
+            // extrapolating again, so this backward change is not the next step.
+            filter.set_predicted_pose(Some(at(18.0)));
+            assert!(filter.reckon.step_stale);
+            assert!(filter.reckon.last_step.unwrap().translation.distance(Vec3::X * 2.0) < 0.001);
+            filter.set_predicted_pose(Some(at(20.0)));
+            assert!(!filter.reckon.step_stale);
+            assert!(filter.reckon.last_step.unwrap().translation.distance(Vec3::X * 2.0) < 0.001);
+        }
     }
 
     /// M1: with measured table-marker motion, the depth mask must follow the same decision

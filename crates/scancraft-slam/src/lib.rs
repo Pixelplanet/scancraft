@@ -549,6 +549,8 @@ pub struct Tracker {
     /// Set while a frame is registered only to follow the pose (`register_track_only`): nothing
     /// is stored as a keyframe, fused or used to start the model.
     track_only: bool,
+    /// Turntable recovery explicitly registers a frame whose prediction may span a gap.
+    recovery_only: bool,
     /// Set while a frame of a pose-led depth source is registered (`register_pose_led`): a frame
     /// too sparse to align that has no fixed pose is counted as a frame without a pose instead of
     /// leaving the state as it was.
@@ -608,6 +610,7 @@ impl Tracker {
             seed: None,
             seed_state: SeedState::None,
             track_only: false,
+            recovery_only: false,
             pose_led: false,
             fusion_points: None,
             fusion_depth_mm: None,
@@ -1019,6 +1022,15 @@ impl Tracker {
         status
     }
 
+    /// Follows a turntable recovery pose with more iterations for the stale initial
+    /// guess. The accepted jump cannot be used as the next frame's velocity.
+    pub fn register_recovery(&mut self, frame: &PointCloud, depth: Option<&DepthMap>, hint: Option<PoseHint>) -> TrackingStatus {
+        self.recovery_only = true;
+        let status = self.register_track_only(frame, depth, hint);
+        self.recovery_only = false;
+        status
+    }
+
     /// Registration for depth sources whose frames are usually too sparse to align on their own
     /// (laser lines): as [`register_with`](Self::register_with) (`fuse`) or
     /// [`register_track_only`](Self::register_track_only), but a frame that is too sparse to align
@@ -1202,6 +1214,11 @@ impl Tracker {
             return self.locate_frame(&oriented, &source, depth, &target);
         }
 
+        let iterations = if self.recovery_only {
+            self.config.iterations_per_gate.saturating_mul(2)
+        } else {
+            self.config.iterations_per_gate
+        };
         let mut guesses = Vec::with_capacity(4);
         if let Some(PoseHint { pose, kind: HintKind::Prior }) = self.hint {
             guesses.push(pose);
@@ -1225,7 +1242,7 @@ impl Tracker {
         };
         let mut accepted: Option<(point_to_plane::AlignResult, f32, bool)> = None;
         for guess in guesses {
-            let r = align(&source, &target, guess, &self.config.gates_mm, self.config.iterations_per_gate);
+            let r = align(&source, &target, guess, &self.config.gates_mm, iterations);
             let c = depth.map_or(0.0, |(d, k)| self.visibility_conflict(&r.pose, d, k));
             if self.accepted(r.inlier_ratio, r.rmse_mm) && c <= self.config.max_visibility_conflict && self.imu_consistent(&r.pose) {
                 accepted = Some((r, c, false));
@@ -1279,7 +1296,12 @@ impl Tracker {
         }
 
         let step = compose(&result.pose, &self.current_pose.inverse());
-        self.velocity = if self.unconfirmed.take().is_some() { Transform::default() } else { step };
+        let confirming = self.unconfirmed.take().is_some();
+        self.velocity = if confirming || self.recovery_only || self.lost_frames > 0 {
+            Transform::default()
+        } else {
+            step
+        };
         self.current_pose = result.pose;
         self.imu_at_pose = self.latest_imu.map(|s| s.orientation.normalize());
         self.lost_frames = 0;
@@ -1346,7 +1368,11 @@ impl Tracker {
         }
         let keep = keep && !refused;
         let step = compose(&pose, &self.current_pose.inverse());
-        self.velocity = step;
+        self.velocity = if self.recovery_only || self.lost_frames > 0 || self.unconfirmed.is_some() {
+            Transform::default()
+        } else {
+            step
+        };
         self.current_pose = pose;
         self.imu_at_pose = self.latest_imu.map(|s| s.orientation.normalize());
         self.unconfirmed = None;
@@ -2357,6 +2383,37 @@ mod tests {
         let status = tracker.register_frame(&observe(&scene, &pose_at(10), 11));
         assert!(!status.relocalized && status.state != TrackingState::Lost);
         assert!((status.current_pose.translation - pose_at(10).translation).length() < 0.6);
+    }
+
+    #[test]
+    fn direct_recovery_does_not_extrapolate_the_whole_jump() {
+        let scene = scene();
+        for (delivery_gap, fixed) in [(true, false), (false, false), (true, true), (false, true)] {
+            let mut tracker = Tracker::new();
+            for k in 0..5 {
+                tracker.register_frame(&observe(&scene, &pose_at(k), k as u32 + 1));
+            }
+            if !delivery_gap {
+                for _ in 0..3 {
+                    tracker.skip_frame_as_lost();
+                }
+            }
+            let pose = pose_at(8);
+            let cloud = observe(&scene, &pose, 9);
+            let hint = fixed.then_some(PoseHint { pose, kind: HintKind::Fixed });
+            let status = if delivery_gap {
+                tracker.register_recovery(&cloud, None, hint)
+            } else {
+                tracker.register_with(&cloud, None, hint)
+            };
+            assert_ne!(status.state, TrackingState::Lost);
+            assert!(!status.relocalized);
+            assert!(status.current_pose.translation.distance(pose.translation) < 0.6);
+            let next = tracker.predicted_pose();
+            assert!(next.translation.distance(status.current_pose.translation) < 0.01,
+                "jump became velocity (delivery_gap={delivery_gap}, fixed={fixed})");
+            assert!(next.rotation.angle_between(status.current_pose.rotation) < 0.001);
+        }
     }
 
     #[test]

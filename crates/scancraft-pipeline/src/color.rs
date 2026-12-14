@@ -179,6 +179,10 @@ impl PoseEstimator for ColorPoseEstimator {
         }
     }
 
+    fn observe_recovery(&mut self, _frame: &SensorFrame, _status: &TrackingStatus) {
+        self.tracker.reject();
+    }
+
     fn restart(&mut self) {
         self.first_step = true;
     }
@@ -195,6 +199,37 @@ mod tests {
 
     fn rz(deg: f32) -> Transform {
         Transform::from_rotation_translation(Quat::from_rotation_z(deg.to_radians()), Vec3::ZERO)
+    }
+
+    #[test]
+    fn recovery_pose_cannot_seed_the_colour_map_or_spend_the_first_step() {
+        use scancraft_driver::mock::{MockDevice, MockMotion};
+        use scancraft_driver::{ScanConfig, TrackingMode, TurntableMode};
+
+        let config = ScanConfig {
+            tracking: TrackingMode::Color,
+            turntable_mode: TurntableMode::TurntableContinuous,
+            ..ScanConfig::default()
+        };
+        let frame = MockDevice::scan_frame(&config, &MockMotion::default(), 10);
+        let mut estimator = ColorPoseEstimator::new(150.0, 600.0);
+        let mut tracker = scancraft_slam::Tracker::new();
+        let shifted = Transform::from_translation(Vec3::X * 45.0);
+        let mut status = tracker.follow_pose(Some(PoseHint { pose: shifted, kind: HintKind::Fixed }));
+        status.state = TrackingState::Slow;
+        let geometry = FrameGeometry::default();
+
+        estimator.estimate(&frame, &geometry, &Transform::default());
+        estimator.observe_recovery(&frame, &status);
+        assert_eq!(estimator.tracker.keyframe_count(), 0);
+        assert!(estimator.first_step);
+        estimator.tracker.accept(&shifted);
+        assert_eq!(estimator.tracker.keyframe_count(), 0, "recovery must drop the pending observation");
+
+        estimator.estimate(&frame, &geometry, &Transform::default());
+        let trusted = tracker.follow_pose(Some(PoseHint { pose: Transform::default(), kind: HintKind::Fixed }));
+        estimator.observe(&frame, &trusted);
+        assert_eq!(estimator.tracker.keyframe_count(), 1, "fixture supplies a usable colour observation");
     }
 
     #[test]

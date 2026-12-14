@@ -284,6 +284,16 @@ fn feature_tracking_recovers_from_a_blanked_stretch() {
     check_recovery("feature+blanked", &r, frames, 10.0, 45.0);
 }
 
+#[test]
+fn color_tracking_recovers_from_a_blanked_stretch() {
+    let motion = MockMotion { turntable_step_rad: 2.0f32.to_radians(), sway: Some(MockSway::default()), ..MockMotion::default() };
+    let frames = 100;
+    let r = run_blank(TrackingMode::Color, frames, motion, TurntableMode::TurntableContinuous, Some((60, 68)));
+    check_recovery("color+blanked", &r, frames, 10.0, 45.0);
+    let colour = r.colour.unwrap();
+    assert!(colour.handed_fixed + colour.handed_prior > 10, "{colour:?}");
+}
+
 /// Step mode: the turntable stands still and jumps 2.5 degrees every 5 frames. Rotation about
 /// the platter axis leaves the capture cylinder unchanged, so the object-frame crop needs no
 /// prediction to be exact in that direction. The jump frames themselves carry the ICP
@@ -380,6 +390,10 @@ fn run_lost_stretch(motion: MockMotion, settle_frames: usize) -> (usize, usize, 
         pose_rot = want.rotation.angle_between(got.rotation).to_degrees();
         pose_trans = (want.translation - got.translation).length();
         if i > stretch_end {
+            if status.keyframe.is_some() {
+                assert!(pose_rot < 2.5 && pose_trans < 8.0,
+                    "fused recovery frame {i}: {pose_rot:.2} deg / {pose_trans:.2} mm");
+            }
             recovered += 1;
             if recovered == settle_frames {
                 // Wait until the background fusion merges land (the fused count stops
