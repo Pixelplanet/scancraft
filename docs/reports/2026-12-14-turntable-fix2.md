@@ -434,3 +434,82 @@ falls back to the existing cylinder when the fit is ambiguous. A late
 feature still needs enough clean observations to expand the cylinder, and
 clean-frame backfill can inherit small prediction errors. Deferred laser
 placement and measured table-marker crops keep their own pose/crop rules.
+
+## Review of round 3
+
+1. **High — cadence latch held.** On `0e5cf15`, a 110 ms interval after a
+   56 ms one entered recovery, as did each 110 ms interval after a stable
+   66 ms stream slowed down. `note_frame_timing` now compares the delivery
+   interval to 2.5 times the upper end of six recent intervals. Similar
+   long intervals on consecutive deliveries or with one short interval
+   between them are treated as a cadence change. An isolated gap still
+   withholds fusion and invalidates the dead-reckoning step. Tests cover
+   56/110 ms and 56/255 ms in both phases, pairs arriving after a short
+   uniform run, a 66-to-110 ms slowdown, and an isolated gap.
+2. **High — static shelf growth and permanent ring veto both held.**
+   The baseline accepted a stationary 55° shelf and grew from 50 to
+   115 mm. Both the opposite-handle case and the late handle sharing a
+   ring with static clutter stayed at 50 mm. The probe now combines
+   continuous occupancy of a 10 mm object-frame voxel with a sensor-frame
+   check that rejects points in persistent 5 mm cells during the turn.
+   Evidence expires when its local episode ends. The 55°–85° shelf sweep
+   and both handle cases pass, along with the existing wider shelf tests.
+3. **Medium — colour reference contamination held.** The baseline test
+   anchored a pending observation at a shifted recovery pose.
+   `PassPipeline` reports recovery separately to `ColorPoseEstimator`,
+   which drops the pending observation and preserves its first-step
+   allowance. The test verifies an empty colour map after the shifted
+   `Slow` pose and verifies that the fixture seeds a keyframe on acceptance
+   of a clean pose.
+4. **Medium — recovery velocity and backward correction held.**
+   The baseline extrapolated the full jump and accepted a backward
+   prediction correction as a motion step. Direct recovery from loss,
+   confirmation of a re-location, and turntable recovery now clear the
+   extrapolated velocity on both ICP and fixed-pose paths. Turntable
+   recovery gives ICP twice its ordinary iteration budget so a stale
+   guess can settle without the jump helping the next alignment.
+   `DeadReckonedPose` skips the difference between the first prediction
+   after recovery and the next extrapolated prediction. Tests cover
+   direct loss and delivery-gap recovery with fixed hints and ICP, and
+   the backward correction after either type of recovery.
+5. **Low — backfill loss and the test gaps held.** A growth frame with no
+   keyframe consumed early probe samples on the baseline. The pipeline
+   now offers eligible held points to dense fusion and retires them after
+   a keyframe receives them. Alignment uses the current frame. The
+   delayed-keyframe regression checks retention and one-time consumption.
+   The long-loss simulator checks 2.5° / 8 mm on each fused frame after
+   recovery. This asserts against a baseline frame 68 at 2.07° / 10.02 mm.
+   A Color blanked-stretch test exercises the same fusion limits, and a
+   focused platter test checks the observed centre and rim, clearance
+   above the top, and the recovery gate. The platter behaviour already
+   passed the focused check on round 3.
+
+Split fusion uses its explicit depth mask. A split keyframe does not
+consume historic probe points, which have no historic mask coverage
+recorded. The sensor-frame probe check targets stationary fixtures in
+the sensor view and needs hardware validation with a held scanner.
+Very short delivery gaps can fall within the normal cadence envelope.
+
+### Review verification
+
+`cargo test --release --no-fail-fast -p scancraft-pipeline -p scancraft-driver -p scancraft-slam -p scancraft-color` passed on `b9b1fdd` with 248 passed, zero failed, and three ignored. Discovery ran.
+
+| Suite | Passed | Ignored |
+| --- | ---: | ---: |
+| scancraft-pipeline unit tests | 74 | 2 |
+| global_marker_map | 2 | 1 |
+| laser_metro_prepared | 2 | 0 |
+| laser_pose_led | 3 | 0 |
+| mock_turntable | 15 | 0 |
+| parallel_frames | 1 | 0 |
+| turntable_table_markers | 10 | 0 |
+| scancraft-driver unit tests and doctests | 63 | 0 |
+| scancraft-slam | 69 | 0 |
+| scancraft-color | 9 | 0 |
+
+Feature and Color both resumed fusion on frame 70 after the simulated
+delivery gap. Every fused frame met the 2.5° / 8 mm bounds. The two
+36-frame loss tests also met those bounds on each fused frame after
+recovery. The symmetric textured object test still placed 103 of 46,668
+fused points on the static table (0.22%, below the 0.5% limit). Verification
+was on Linux with simulated input. Live POP 4 and Windows checks remain open.
