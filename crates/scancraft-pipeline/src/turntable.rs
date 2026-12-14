@@ -383,6 +383,9 @@ pub struct TurntableFilter {
     backfill_radius_mm: Option<f32>,
     /// Object-frame probe points, grouped by the frame that observed them.
     pending_probe: VecDeque<Vec<HeldProbe>>,
+    /// Reused to deduplicate and order this frame's samples before holding them.
+    held_probe_scratch: HashMap<[i32; 3], HeldProbe>,
+    sorted_probe_scratch: Vec<([i32; 3], HeldProbe)>,
     /// Region found while no predicted pose was trusted (locating): anchor it in the
     /// tracker frame at the first predicted pose after the lock (the sensor-then frame the
     /// region stands in is then the pose at the lock, as the sensor-motion fallback already
@@ -426,6 +429,8 @@ impl TurntableFilter {
             gap_uncertain: false,
             backfill_radius_mm: None,
             pending_probe: VecDeque::new(),
+            held_probe_scratch: HashMap::new(),
+            sorted_probe_scratch: Vec::new(),
             pending_anchor: false,
         }
     }
@@ -1141,7 +1146,6 @@ impl TurntableFilter {
         self.table_probe.retain(|_, cell| frame - cell.last_frame <= GROWTH_EPISODE_GAP_FRAMES);
         // An old episode must not contribute if the voxel is revisited later.
         self.growth.retain(|_, voxel| frame - voxel.last_frame <= GROWTH_EPISODE_GAP_FRAMES);
-        let mut held = HashMap::<[i32; 3], HeldProbe>::new();
         let to_object = pred.to_mat4();
         let min_radial_sq = current * current;
         let max_radial_sq = probe * probe;
@@ -1188,18 +1192,22 @@ impl TurntableFilter {
             // Hold one actual sample per fine spatial cell. Choosing the highest
             // radius (then lexicographic position) avoids depending on scanline order.
             let cell = (Vec3::new(x, y, h) / BACKFILL_CELL_MM).floor().as_ivec3().to_array();
-            let mut point = *p;
-            point.position = q.to_array();
-            point.normal = (pred.rotation * Vec3::from(p.normal)).to_array();
-            let sample = HeldProbe { object_cell, point, radial_mm: radial };
-            let old = held.entry(cell).or_insert(sample);
-            if radial > old.radial_mm || (radial == old.radial_mm && point.position < old.point.position) {
-                *old = sample;
-            }
+            let position = q.to_array();
+            let make_sample = || {
+                let mut point = *p;
+                point.position = position;
+                point.normal = (pred.rotation * Vec3::from(p.normal)).to_array();
+                HeldProbe { object_cell, point, radial_mm: radial }
+            };
+            self.held_probe_scratch.entry(cell).and_modify(|old| {
+                if radial > old.radial_mm || (radial == old.radial_mm && position < old.point.position) {
+                    *old = make_sample();
+                }
+            }).or_insert_with(make_sample);
         }
-        let mut held: Vec<_> = held.into_iter().collect();
-        held.sort_unstable_by_key(|(cell, _)| *cell);
-        self.pending_probe.push_back(held.into_iter().map(|(_, p)| p).collect());
+        self.sorted_probe_scratch.extend(self.held_probe_scratch.drain());
+        self.sorted_probe_scratch.sort_unstable_by_key(|(cell, _)| *cell);
+        self.pending_probe.push_back(self.sorted_probe_scratch.drain(..).map(|(_, p)| p).collect());
         if self.pending_probe.len() > 120 {
             self.pending_probe.pop_front();
         }
