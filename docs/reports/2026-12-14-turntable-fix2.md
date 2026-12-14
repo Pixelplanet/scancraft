@@ -224,3 +224,96 @@ pinned (`lost_frames_widen_then_skip...`, now never-skip; see M2).
   wall; 60 deg/25 frames since) and the rim-guard heights were measured on the
   simulator's wall/disc geometry; a live check with a real handle/spout part and a
   held scanner is still worthwhile.
+
+## Review (run 2: the 2026-12-14 re-review, findings 1-10)
+
+The re-review's base (`19e2d42..571dbe3`) was checked finding by finding; each
+fix below has a test that failed on the base as written (recorded per finding)
+and passes now. No test limits were relaxed.
+
+1. **HIGH, radius floor (held).** The sensor-frame region now keeps the
+   pre-merge floor (`1.5*extent + 25`) at disc-fitted extents too, so the
+   Marker split zone and Marker-pass crop are no smaller than at `0944380`
+   (extent 90/disc 100: 115 -> 160 mm). The object-frame Feature/Color crop
+   keeps the tight disc radius instead: at the floored radius the wall enters
+   the crop and both simulator recoveries fail (measured, then split). Test
+   `sensor_region_keeps_the_pre_merge_floor_for_large_extents` (base: 114.5 mm).
+2. **MEDIUM, shelf-fed growth (held).** Growth voxels carry their
+   (radius, height) ring's single-frame azimuthal coverage; a voxel whose ring
+   filled >= 150 deg in any frame (a static surface of revolution — a shelf
+   fed growth to 145 mm in the scratch measurement, 144.99 mm in ours) never
+   confirms. Test `a_static_shelf_does_not_grow_the_radius`.
+3. **MEDIUM, frame-index gap flag (held).** The delivery-gap flag now reads
+   timestamp spacing (> 1.5x the running frame period), not frame indices,
+   which count driver packets (dropped duplicates jump the index at normal
+   spacing). Test `delivery_gap_is_read_from_timestamps_not_frame_indices`.
+4. **MEDIUM, long-loss crop with a moving scanner (held in the unit sense).**
+   Late widening now grows with the reckoned per-frame step past 30 lost
+   frames (30 mm + 0.15 x step x frames past 30, capped +120; the factor was
+   measured down from 0.5, which admitted the wall). Unit test
+   `late_loss_widening_grows_with_the_reckoned_step` (base: +30 mm at 40 lost
+   frames of 40 mm steps). End to end, a constant-orbit scanner (~0.3 deg/frame)
+   with a 36-frame flat-plane loss now recovers (`..._with_a_moving_scanner`,
+   settled 0.04 deg / 0.28 mm); a reversing sine sway over the same blank does
+   not re-locate even gently — that is the re-location seed basin, not the
+   crop, and is left open below.
+5. **MEDIUM, rim guard cuts low overhang (held, with a measured refinement).**
+   The guard is 20 mm on uncertain frames and 10 mm on certain frames, but
+   growth-confirmed voxels are exempt on certain frames, so a confirmed flange
+   is never cut and the backfill (item 8) restores its early surface; the
+   depth mask carries the same guard and exemption, and guarded points are
+   excluded from growth. A purely uncertain-only guard was tried first and
+   failed the colour simulator pass (colour poses drift without looking
+   stale: 333 static-table points fused), hence the certain-frame guard with
+   the exemption. Tests `rim_guard_exempts_confirmed_part_surface` (base: cut
+   on every frame), `depth_mask_carries_the_rim_guard`.
+6. **MEDIUM, blanked transient margin (held; mitigation partial).** The first
+   frame back after >= 15 fed lost frames in turntable capture now tracks but
+   does not fuse (its keyframe is discarded; the accepted pose stands).
+   Extending the discard to gap/unconfirmed frames was tried and measured to
+   strand the tracker (the discarded keyframe is the bridge it converges
+   along), so it stays scoped to long fed losses. The blanked-stretch
+   transient is unchanged at 8.71 deg / 44.93 mm inside its existing 10/45
+   bounds — the margin bump that costs it is also what makes the return
+   alignment accept (removing it for stale/gap frames breaks that recovery,
+   measured), so the spent margin is reported, not hidden.
+7. **LOW, step learned across a loss (held).** A step is learned only when the
+   previous fed frame was clean tracking, so a multi-frame recovery step is
+   marked stale instead of becoming the one-frame velocity (up to 6x too
+   large). Test `a_step_spanning_a_lost_spell_is_not_learned`.
+8. **LOW, pre-confirmation surface lost (held).** Probe-band points are held
+   (last 120 frames, object frame) and backfilled into the confirming frame
+   at the grown radius, so the first ~60 deg of a feature's visibility is
+   fused retroactively. Test `growth_backfills_points_seen_before_confirmation`.
+9. **LOW, dead code and test hygiene (held).** `disc_circle_center` removed
+   (its test now uses `disc_circle_fit`, centre and radius); the lost-stretch
+   doc comment corrected (flat plane, not hash noise); the snapshot waits on
+   a stable fused count instead of a fixed 300 ms sleep.
+10. **LOW, fixed-pose gate scope and dead backstop (held).** The visibility
+    gate now applies to colour fixed poses in turntable capture, and to
+    marker fixed poses only with measured table-marker motion
+    (`PoseEstimator::is_colour`, `DepthSource::fixed_conflict_gate_enabled`);
+    marker poses in fixed-scanner turntable passes are no longer refused for
+    disagreeing with the crop guess. The always-false `crop_skipped_now`
+    backstop is removed (trait, filter, dots clone); the pipeline's long-loss
+    gate (item 6) replaces it. Tests
+    `fixed_conflict_gate_follows_measured_motion` plus the existing slam gate
+    test.
+
+Verification (run 2): `cargo test --release -p scancraft-pipeline
+-p scancraft-driver -p scancraft-slam -p scancraft-color` — all suites pass
+(color 9, driver 62 + 1 doc, pipeline 62 lib + 2/2/3/14/1/10 integration,
+slam 68), no compiler warnings. The six new run-2 unit tests failed on the
+base as written (floor 114.5 mm, shelf growth to 145.0 mm, gap flag from the
+index jump, +30 mm late widening, flange cut, recovery step learned); the
+new-API tests (timestamp-gap feeding is behavioural and base-compilable; the
+depth-mask guard and the gate flags are new signatures) — the depth-mask test
+compares against the old unguarded mask, which keeps the crescent pixel.
+
+Left open from run 2: re-location after a long loss under a reversing sway
+(item 4 — seeds land outside the flute basin; the crop is not the binding
+constraint there); growth still does not run with measured table-marker
+motion (the floored initial radius covers Marker passes, item 1); the
+certain-frame rim guard still cuts an overhanging flange's surface until its
+voxel confirms (~60 deg of turn, backfilled after), so a flange seen only
+briefly at the rim can still lose its lowest slice on certain frames.
