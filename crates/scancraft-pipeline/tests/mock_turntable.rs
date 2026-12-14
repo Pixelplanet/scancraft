@@ -321,6 +321,7 @@ fn color_tracking_carries_a_symmetric_textured_object() {
     assert!(r.max_rot_err_deg < 10.0, "rotation error {:.2} deg", r.max_rot_err_deg);
     assert!(r.max_trans_err_mm < 60.0, "translation error {:.2} mm", r.max_trans_err_mm);
     let table = r.points.iter().filter(|p| on_static_table(**p)).count();
+    println!("smooth: {table} of {} fused points on the static table", r.points.len());
     assert!(table * 200 < r.points.len(), "{table} of {} fused points lie on the static table", r.points.len());
     let colour = r.colour.expect("colour estimator stats");
     assert!(colour.estimates >= 80, "colour produced poses: {colour:?}");

@@ -253,7 +253,7 @@ struct MeasuredDisc {
 impl MeasuredDisc {
     fn contains(self, point: Vec3) -> bool {
         self.plane.abs_distance(point) <= 1.5
-            && point.distance_squared(self.center) <= self.radius_mm * self.radius_mm
+            && point.distance_squared(self.center) <= (self.radius_mm + 1.5).powi(2)
     }
 }
 
@@ -885,9 +885,6 @@ impl TurntableFilter {
             if radial <= current || radial > probe {
                 continue;
             }
-            if self.beyond_rim_below_guard(&obj, q) {
-                continue;
-            }
             let key = [(u.dot(d) / GROWTH_CELL_MM).floor() as i32, (v.dot(d) / GROWTH_CELL_MM).floor() as i32,
                 (h / GROWTH_CELL_MM).floor() as i32];
             let e = self.growth.entry(key).or_insert(GrowthVoxel { first_turn: self.turn_deg, last_turn: self.turn_deg, first_frame: frame, last_frame: frame, hits: 0, max_radius: radial, max_ring_coverage_deg: 0.0 });
@@ -1100,10 +1097,6 @@ impl TurntableFilter {
             // widened, so whatever is fused after a long loss was cropped.
             return Some(geometry);
         }
-        self.measured_disc = self.measure_disc(&geometry.cloud);
-        if let Some(disc) = self.measured_disc {
-            geometry.cloud.points.retain(|p| !disc.contains(Vec3::from(p.position)));
-        }
         // Radius growth observes the raw frame before the crop cuts it. On growth,
         // backfill the held probe points of recent frames (the surface seen in the
         // first degrees of its visibility, before confirmation, review L8): they are
@@ -1113,7 +1106,11 @@ impl TurntableFilter {
                 geometry.cloud.push(p);
             }
         }
-        let cloud = self.crop_unplaced_lines(&geometry.cloud);
+        self.measured_disc = self.measure_disc(&geometry.cloud);
+        let mut cloud = self.crop_unplaced_lines(&geometry.cloud);
+        if let Some(disc) = self.measured_disc {
+            cloud.points.retain(|p| !disc.contains(Vec3::from(p.position)));
+        }
         // The depth image feeds the tracker's visibility check and colour features: cut it to
         // the same volume, so neither sees the static desk/wall as free space or features.
         // The depth mask carries the same rim guard as the cloud (review M5, run 2), so
@@ -1122,10 +1119,7 @@ impl TurntableFilter {
         let guard = if self.turntable_recovery_only() { DISC_RIM_GUARD_HEIGHT_UNCERTAIN_MM } else { 0.0 };
         let (depth, depth_cropped) = match geometry.depth {
             Some(d) => match self.object_volume() {
-                Some((region, pred)) => {
-                    let masked = mask_depth(&d, &region, &pred, self.disc_radius_mm, guard, self.measured_disc);
-                    (Some(masked), true)
-                }
+                Some((region, pred)) => (Some(mask_depth_to_volume_guarded(&d, &region, &pred, self.disc_radius_mm, guard)), true),
                 None => (Some(d), was_cropped),
             },
             None => (None, false),
@@ -1193,17 +1187,6 @@ pub fn mask_depth_to_volume(depth: &scancraft_core::DepthMap, region: &Turntable
 /// the cloud refuses it (`guard_height_mm` 0 disables the guard). The visibility
 /// check then sees no crescent the cloud refused (review M5, run 2).
 pub fn mask_depth_to_volume_guarded(depth: &scancraft_core::DepthMap, region: &TurntableRegion, pose: &scancraft_core::Transform, disc_radius_mm: Option<f32>, guard_height_mm: f32) -> scancraft_core::DepthMap {
-    mask_depth(depth, region, pose, disc_radius_mm, guard_height_mm, None)
-}
-
-fn mask_depth(
-    depth: &scancraft_core::DepthMap,
-    region: &TurntableRegion,
-    pose: &scancraft_core::Transform,
-    disc_radius_mm: Option<f32>,
-    guard_height_mm: f32,
-    measured_disc: Option<MeasuredDisc>,
-) -> scancraft_core::DepthMap {
     let Some(k) = depth.intrinsics else { return depth.clone() };
     let (w, h) = (depth.width as usize, depth.height as usize);
     let mut out = depth.clone();
@@ -1222,7 +1205,7 @@ fn mask_depth(
                     && region.height_of(q) < guard_height_mm
                     && (q - region.center - region.normal * (q - region.center).dot(region.normal)).length() > disc_r + DISC_RIM_GUARD_SLACK_MM
             });
-            if guarded || !region.contains(q) || measured_disc.is_some_and(|disc| disc.contains(p)) {
+            if guarded || !region.contains(q) {
                 out.data[i] = 0;
             }
         }
