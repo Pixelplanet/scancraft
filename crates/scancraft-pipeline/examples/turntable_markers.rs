@@ -56,7 +56,7 @@ impl DepthSource for CrossStandIn {
         let mut lines = DepthMap::new(d.width, d.height, d.scale_mm, data);
         lines.intrinsics = d.intrinsics;
         let cloud = lines.to_point_cloud(MIN_MM, MAX_MM);
-        Some(FrameGeometry { cloud, depth: None })
+        Some(FrameGeometry { cloud, depth: None, depth_cropped: false })
     }
 
     fn pose_led(&self) -> bool {

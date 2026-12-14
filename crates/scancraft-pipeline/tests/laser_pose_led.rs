@@ -41,7 +41,7 @@ impl DepthSource for SparseLines {
         for p in all.points.iter().step_by((all.len() / 30).max(1)) {
             cloud.push(p.clone());
         }
-        Some(FrameGeometry { cloud, depth: None })
+        Some(FrameGeometry { cloud, depth: None, depth_cropped: false })
     }
 
     fn pose_led(&self) -> bool {

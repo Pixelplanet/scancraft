@@ -710,6 +710,21 @@ impl Tracker {
         true
     }
 
+    /// The pose the next frame is expected at: the last accepted pose moved by the last step
+    /// (the constant-velocity guess registration starts from). While lost the velocity is zero.
+    pub fn predicted_pose(&self) -> Transform {
+        compose(&self.velocity, &self.current_pose)
+    }
+
+    /// Frames since the last accepted pose (0 while tracking). A depth source that crops to a
+    /// volume at the predicted pose (turntable capture) must widen or drop that crop while
+    /// this grows: the predicted pose is frozen at the last accepted one while lost, so the
+    /// volume would otherwise stay behind a moving scanner and hide the object from
+    /// re-location.
+    pub fn lost_frames(&self) -> usize {
+        self.lost_frames
+    }
+
     /// True while the tracker is finding its place in its model ([`begin_locating`](Self::begin_locating))
     /// or in a seed ([`seed_model`](Self::seed_model), [`SeedState::Pending`]).
     pub fn is_locating(&self) -> bool {
