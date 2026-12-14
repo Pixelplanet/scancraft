@@ -278,8 +278,8 @@ mod tests {
         let status = pipeline.process(&frame(3), &mut tracker).unwrap();
         assert!(status.visibility_conflict > 0.12, "{status:?}");
         assert!(status.keyframe.is_none());
-        let bad_pose = tracker.current_pose.translation != pose.translation;
-        let bad_velocity = tracker.predicted_pose().translation != predicted.translation;
+        let bad_pose = tracker.current_pose != pose;
+        let bad_velocity = tracker.predicted_pose() != predicted;
         let bad_reference = estimator.lock().unwrap().tracker.keyframe_count();
         let bad_recording = pipeline.color.as_ref().unwrap().keyframes().len();
         assert_eq!((bad_pose, bad_velocity, bad_reference, bad_recording), (false, false, 0, 0));

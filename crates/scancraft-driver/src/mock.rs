@@ -1254,6 +1254,7 @@ impl MockDevice {
             euler_degrees: Vec3::new(0.0, 0.0, yaw.to_degrees()),
         };
         let mut frame = SensorFrame::new(frame_index, ts);
+        frame.capture_sequence = Some(frame_index);
         frame.depth = Some(depth);
         frame.color = color;
         frame.ir = Some(IrImages { left: ir, right, rectified: true, rig: Some(Arc::new(rig.stereo_rig())) });
@@ -1424,6 +1425,7 @@ fn decode_main(payload: &[u8], cal: &MockCalibration) -> Option<SensorFrame> {
         None
     };
     let mut frame = SensorFrame::new(index, ts);
+    frame.capture_sequence = Some(index);
     frame.depth = Some(DepthMap::new(w, h, scale, depth).with_intrinsics(cal.depth_intrinsics));
     frame.ir = left.map(|left| IrImages { left, right, rectified: true, rig: Some(Arc::new(cal.stereo.clone())) });
     frame.imu = imu;

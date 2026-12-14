@@ -318,6 +318,10 @@ pub struct ColorFrame {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SensorFrame {
     pub frame_index: u64,
+    /// Source sequence that advances by one per measurement, including captures
+    /// that never reach the consumer. Absent for receiver-side indices and clocks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_sequence: Option<u64>,
     /// Device clock, ms.
     pub timestamp_ms: u64,
     pub depth: Option<DepthMap>,
@@ -344,6 +348,6 @@ pub struct SensorFrame {
 
 impl SensorFrame {
     pub fn new(frame_index: u64, timestamp_ms: u64) -> Self {
-        Self { frame_index, timestamp_ms, depth: None, ir: None, color: None, imu: None, fringes: None, dots: None, dots_to_ir: None }
+        Self { frame_index, capture_sequence: None, timestamp_ms, depth: None, ir: None, color: None, imu: None, fringes: None, dots: None, dots_to_ir: None }
     }
 }

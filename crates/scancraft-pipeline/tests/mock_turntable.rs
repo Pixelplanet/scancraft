@@ -42,12 +42,15 @@ fn run(tracking: TrackingMode, frames: u64, motion: MockMotion) -> Run {
 }
 
 fn run_mode(tracking: TrackingMode, frames: u64, motion: MockMotion, turntable_mode: TurntableMode) -> Run {
-    run_blank(tracking, frames, motion, turntable_mode, None)
+    run_missing(tracking, frames, motion, turntable_mode, None, None)
 }
 
-fn run_blank(tracking: TrackingMode, frames: u64, motion: MockMotion, turntable_mode: TurntableMode, blank: Option<(u64, u64)>) -> Run {
+fn run_missing(tracking: TrackingMode, frames: u64, motion: MockMotion, turntable_mode: TurntableMode, blank: Option<(u64, u64)>, depthless: Option<(u64, u64)>) -> Run {
+    let last_missing = blank.into_iter().chain(depthless).map(|(_, end)| end).max();
     let config = ScanConfig { turntable_mode, tracking, color_texture: false, ..ScanConfig::default() };
     let mut pipeline = scancraft_pipeline::pipeline_for(&config, 150.0, 450.0).unwrap();
+    let timestamp_only = blank.is_some() && depthless.is_some();
+    let preparer = timestamp_only.then(|| pipeline.preparer(false).expect("depth preparer"));
     assert!(pipeline.depth.sensor_static(), "turntable capture keeps the IMU out of tracking");
     // The simulator's IMU reports the scanner's orientation in the world (identity mounting): a
     // prior from it would hold the pose still while the object turns.
@@ -66,9 +69,24 @@ fn run_blank(tracking: TrackingMode, frames: u64, motion: MockMotion, turntable_
         if blank.is_some_and(|(a, b)| (a..=b).contains(&i)) {
             continue; // dropped frames never reach the pipeline
         }
-        let frame = MockDevice::scan_frame(&config, &motion, i);
+        let mut frame = MockDevice::scan_frame(&config, &motion, i);
+        if depthless.is_some_and(|(a, b)| (a..=b).contains(&i)) {
+            frame.depth = None;
+        }
         assert!(frame.imu.is_some());
-        let Some(status) = pipeline.process(&frame, &mut tracker) else {
+        if timestamp_only {
+            // A POP 4-style stream has a device clock and a receiver-assigned index.
+            let mut packet = scancraft_core::SensorFrame::new(i, frame.timestamp_ms);
+            packet.depth = frame.depth;
+            packet.ir = frame.ir;
+            packet.imu = frame.imu;
+            frame = packet;
+        }
+        let status = match preparer.as_ref().and_then(|p| p.prepare(&frame)) {
+            Some(prepared) => pipeline.process_prepared(&frame, prepared, &mut tracker),
+            None => pipeline.process(&frame, &mut tracker),
+        };
+        let Some(status) = status else {
             skipped += 1;
             continue;
         };
@@ -96,18 +114,18 @@ fn run_blank(tracking: TrackingMode, frames: u64, motion: MockMotion, turntable_
         prev_want = Some(want);
         final_rot = want.rotation.angle_between(got.rotation).to_degrees();
         final_trans = (want.translation - got.translation).length();
-        if blank.is_some() && status.keyframe.is_some() {
+        if last_missing.is_some() && status.keyframe.is_some() {
             if final_rot >= 2.5 || final_trans >= 8.0 {
                 bad_fused.push((i, final_rot, final_trans));
             }
-            if blank.is_some_and(|(_, end)| i > end) {
+            if last_missing.is_some_and(|end| i > end) {
                 first_fused_after_gap.get_or_insert(i);
             }
         }
         last = got;
     }
     assert!(bad_fused.is_empty(), "fused frames exceed 2.5 deg / 8 mm: {bad_fused:?}");
-    if let Some((_, end)) = blank {
+    if let Some(end) = last_missing {
         assert_eq!(first_fused_after_gap, Some(end + 2), "fusion resumes on the next good frame");
     }
     // Fused points in the turntable frame.
@@ -280,15 +298,31 @@ fn color_tracking_recovers_from_a_fast_sway() {
 fn feature_tracking_recovers_from_a_blanked_stretch() {
     let motion = MockMotion { turntable_step_rad: 2.0f32.to_radians(), sway: Some(MockSway::default()), ..MockMotion::default() };
     let frames = 121;
-    let r = run_blank(TrackingMode::Feature, frames, motion, TurntableMode::TurntableContinuous, Some((60, 68)));
+    let r = run_missing(TrackingMode::Feature, frames, motion, TurntableMode::TurntableContinuous, Some((60, 68)), None);
     check_recovery("feature+blanked", &r, frames, 10.0, 45.0);
+}
+
+#[test]
+fn depthless_stretch_withholds_the_first_usable_frame() {
+    check_missing_depth(None, (60, 68));
+}
+
+#[test]
+fn depthless_frame_cannot_consume_a_transport_gap() {
+    check_missing_depth(Some((60, 67)), (68, 68));
+}
+
+fn check_missing_depth(transport: Option<(u64, u64)>, depthless: (u64, u64)) {
+    let motion = MockMotion { turntable_step_rad: 2.0f32.to_radians(), sway: Some(MockSway::default()), ..MockMotion::default() };
+    let run = run_missing(TrackingMode::Feature, 95, motion, TurntableMode::TurntableContinuous, transport, Some(depthless));
+    assert_eq!(run.lost, 0);
 }
 
 #[test]
 fn color_tracking_recovers_from_a_blanked_stretch() {
     let motion = MockMotion { turntable_step_rad: 2.0f32.to_radians(), sway: Some(MockSway::default()), ..MockMotion::default() };
     let frames = 100;
-    let r = run_blank(TrackingMode::Color, frames, motion, TurntableMode::TurntableContinuous, Some((60, 68)));
+    let r = run_missing(TrackingMode::Color, frames, motion, TurntableMode::TurntableContinuous, Some((60, 68)), None);
     check_recovery("color+blanked", &r, frames, 10.0, 45.0);
     let colour = r.colour.unwrap();
     assert!(colour.handed_fixed + colour.handed_prior > 10, "{colour:?}");
