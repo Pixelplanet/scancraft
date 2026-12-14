@@ -648,3 +648,79 @@ sustained cadence change. The table-frame comparison estimates the
 turn from the object pose, so sustained scanner yaw and nearly
 axisymmetric overhangs still need live validation. Long-loss
 re-location during reversing sway remains open.
+
+## Review of round 4
+
+Reviewed the five findings against `36cf29d`.
+
+1. **Static background growth held.** A predicted object pose includes scanner
+   yaw. Radius growth now removes that component when a calibrated IMU is
+   available. Without an IMU, a change in scanner height or platter normal, or a
+   reversal of the estimated turn, starts a new growth episode. Static and
+   object-frame probe cells now use the same three-frame maximum interval
+   between hits. The
+   fast-sway shelf and sustained-orbit fixtures grew to about 155 mm on round 4
+   and stay at 50 mm now. The intermittent shelf also stays at 50 mm. The
+   rendered stepping-and-sway wall test uses the known disc crop and exact
+   tracker poses. Round 4 grew from 115 to 176.4 mm at frame 36, and the fix
+   holds 115 mm through the pass with the wall outside the crop. A second
+   rendered regression uses the real tracker and fusion with the known disc
+   and no calibrated IMU. Round 4 grew to 171.4 mm at frame 73. The fix holds
+   115 mm and fuses the object with zero wall points. The existing hidden-tab
+   test still verifies that part surface can grow the radius and be fused.
+   [Growth](../../crates/scancraft-pipeline/src/turntable.rs#L1086)
+   [Rendered fusion regression](../../crates/scancraft-pipeline/src/turntable.rs#L2778)
+2. **Pose changes on unusable frames held.** The filter stages the predicted
+   pose, lost status and turn until a frame has points after cropping. A gap
+   invalidates the velocity estimate before the predicted pose can replace the
+   last good step. Regression tests cover depthless input and an empty prepared
+   crop before loss, and depthless input after recovery. Round 4 lost the
+   learned 2 mm step and spent the recovery rebase. The tests now preserve both.
+   [Frame staging](../../crates/scancraft-pipeline/src/turntable.rs#L1014)
+3. **Repeated and early timestamp gaps held.** The timestamp fallback treats
+   intervals above 400 ms as gaps even during warm-up, and excludes them from
+   cadence learning. An explicit capture sequence still takes precedence.
+   Tests cover repeated 660 ms and 566 ms stalls, and a 660 ms stall after one
+   warm-up interval. The existing 56/255 ms paired-cadence tests still pass.
+   [Cadence implementation](../../crates/scancraft-pipeline/src/turntable.rs#L926)
+4. **Mock timestamp-only coverage held.** The fixture now removes only the
+   capture sequence, preserving RGB and the other payloads. Both the colour
+   blanked-stretch test and the depthless-stretch test exercise timestamp-only
+   delivery. The colour test with the round 4 packet copy handed zero colour
+   poses to the tracker. Both tests now withhold frame 69 and resume fusion on
+   frame 70, within the existing 2.5° and 8 mm limits.
+   [Mock delivery tests](../../crates/scancraft-pipeline/tests/mock_turntable.rs#L297)
+5. **Extra work in the dense growth loop held.** The probe now builds the pose
+   matrix once per frame and rejects points using squared radii before the square root,
+   azimuth calculation, or map lookups. The frame's deduplication map and
+   sorting buffer are reused. The probe still examines every point, preserving
+   coverage when the number of valid pixels per scanline changes.
+   Seven runs of the release dense-shelf test per revision gave a median user
+   CPU time of 3.13 s on round 4 and 2.91 s after the fix. In three runs of
+   the same release Feature full-turn test per revision, median wall time
+   was 12.51 s on round 3, 13.14 s on round 4, and 12.92 s after the fix.
+   The matched full-turn test measured a 5% increase from round 3 to round 4.
+   [Growth loop](../../crates/scancraft-pipeline/src/turntable.rs#L1130)
+
+Calibrated IMU compensation assumes the sample describes the scanner orientation
+near the depth frame. Sustained pure yaw without an independent orientation
+measurement remains ambiguous. Timestamp-only streams can still confuse smaller
+repeated drops with a cadence change. A separate trial with automatic region
+initialization during fast sway lost 30 of 95 frames. Both passing wall
+regressions start with a known region. Live POP 4 and Windows verification
+remain open.
+
+
+### Verification after review
+
+The requested release command passed 267 tests with three ignored and zero
+failures, including discovery, the mock turntable suite and the table-marker
+suite. The two rendered wall regressions also passed in a focused rerun with
+calibrated IMU input disabled for the full tracker and fusion case.
+
+```sh
+cargo test --release --no-fail-fast -p scancraft-pipeline -p scancraft-driver -p scancraft-slam -p scancraft-color
+cargo clippy --release -p scancraft-pipeline -p scancraft-driver -p scancraft-slam -p scancraft-color --tests --no-deps
+```
+
+Release Clippy completed with warnings and `git diff --check` passed.
