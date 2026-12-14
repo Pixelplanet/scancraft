@@ -112,23 +112,35 @@ impl TurntableFilter {
     }
 
     fn line_volume(&self, initial: TurntableRegion, fixed: bool) -> TurntableRegion {
-        // Vote with the same millimetre tolerance as the support fit. Keep
-        // the depth plane if the rotating markers already confirm that top.
-        let on_top = self.platter.iter().filter(|p| initial.height_of(**p).abs() <= 1.).count();
-        let confirmed = on_top >= 3 && on_top * 2 >= self.platter.len();
-        let correction = self.line_region.filter(|_| !confirmed);
-        let mut region = correction.unwrap_or(initial);
+        // Whenever a table correction exists, its base (the table stickers' plane) wins.
+        // Markers on the estimated plane must not veto it: they may sit on a broad
+        // horizontal face of the part that the stripes took for the support, and keeping
+        // that base would cut the part body below the face for the whole pass. On a real
+        // raised platter the lower base only admits the rotationally symmetric housing.
+        let mut region = self.line_region.unwrap_or(initial);
         // Map positions live in the object frame. Anchor them once in the
         // cylinder frame even when the first successful relocalisation was late.
-        if let Some(mean) = self.platter_center(region) {
-            region.center = mean - region.normal * region.height_of(mean);
+        // Re-centre only on evidence that surrounds the centre: the circle fit of a
+        // rim, or a centroid whose markers cover at least 270 degrees around it. A
+        // one-sided set would shift the crop towards the scanner and cut the far side.
+        if let Some(rim) = self.rim_limit(region) {
+            region.center = rim.center - region.normal * region.height_of(rim.center);
+        } else if let Some(mean) = self.platter_center(region) {
+            let candidate = mean - region.normal * region.height_of(mean);
+            if angular_coverage_deg(&self.platter, candidate, region.normal, region.radius_mm + self.config.auto_margin_mm) >= 270. - 0.01 {
+                region.center = candidate;
+            }
         }
         // A handful of stripes only samples the near side. Allow the same margin
         // on the unseen side, and do not infer a ceiling from a partial sweep.
         if self.config.radius_mm.is_none() {
             region.radius_mm = (region.radius_mm + self.config.auto_margin_mm).min(self.config.max_radius_mm);
         }
-        if fixed && correction.is_none() && !confirmed && self.config.height_mm.is_none() {
+        // Fixed frames always get the raised ceiling (unless the user set a height):
+        // the estimated height comes from a few frames of sparse stripes and misses
+        // tall thin features. Non-fixed frames keep the estimated height (plus the
+        // gap when the base was lowered, already in the correction).
+        if fixed && self.config.height_mm.is_none() {
             region.height_mm = region.height_mm.max(self.config.max_radius_mm);
         }
         region
@@ -197,9 +209,19 @@ impl TurntableFilter {
 
     fn cropped(&self, cloud: &PointCloud, region: TurntableRegion, to_crop: scancraft_core::Transform) -> PointCloud {
         let rim = self.rim_limit(region);
+        // The rim limit only cuts where the static housing and table lie: at or below
+        // the platter top + 5 mm. Above that the region radius alone applies, so a
+        // part longer than the platter keeps its ends in every frame.
+        let rim_top = rim.and_then(|_| self.platter.first().map(|p| region.height_of(*p) + 5.));
         PointCloud::from_points(cloud.points.iter().copied().filter(|p| {
             let q = to_crop.transform_point3(Vec3::from(p.position));
-            region.contains(q) && rim.is_none_or(|r| r.contains(q))
+            if !region.contains(q) {
+                return false;
+            }
+            match (rim, rim_top) {
+                (Some(r), Some(top)) if region.height_of(q) <= top => r.contains(q),
+                _ => true,
+            }
         }).collect())
     }
 
@@ -381,6 +403,33 @@ impl TurntableFilter {
     }
 }
 
+/// Angular coverage (degrees, 0..=360) of `points` around `center` in the plane with this
+/// normal: 360 minus the largest empty sector. Points farther than `within_mm` from the centre
+/// (a remote group excluded from the centroid) and points essentially on it do not vote.
+fn angular_coverage_deg(points: &[Vec3], center: Vec3, normal: Vec3, within_mm: f32) -> f32 {
+    let u = normal.any_orthonormal_vector();
+    let v = normal.cross(u);
+    let mut angles: Vec<f32> = points.iter()
+        .map(|p| {
+            let d = *p - center;
+            let d = d - normal * d.dot(normal);
+            (d.length(), v.dot(d).atan2(u.dot(d)))
+        })
+        .filter(|(len, _)| *len > 1. && *len <= within_mm)
+        .map(|(_, a)| a)
+        .collect();
+    if angles.len() < 3 {
+        return 0.;
+    }
+    angles.sort_by(f32::total_cmp);
+    let mut max_gap: f32 = 0.;
+    for w in angles.windows(2) {
+        max_gap = max_gap.max(w[1] - w[0]);
+    }
+    max_gap = max_gap.max(angles[0] + std::f32::consts::TAU - angles[angles.len() - 1]);
+    360. - max_gap.to_degrees()
+}
+
 fn median(values: &mut [f32]) -> f32 {
     if values.is_empty() {
         return f32::MAX;
@@ -548,11 +597,15 @@ fn table_correction(mut r: TurntableRegion, scene: &[Vec3], cfg: &TurntableConfi
         // horizontal projection of the estimated cylinder instead. Its top
         // projects sideways by height * sin(angle). Near-parallel supports
         // and explicit radii keep their original footprint.
+        let old_height = r.height_mm;
+        let old_radius = r.radius_mm;
         if cfg.radius_mm.is_none() && inclination > 15f32.to_radians() {
-            let extent = r.height_mm * inclination.sin() + r.radius_mm * inclination.cos();
-            r.radius_mm = r.radius_mm.max(extent).min(cfg.max_radius_mm);
+            let extent = old_height * inclination.sin() + old_radius * inclination.cos();
+            r.radius_mm = old_radius.max(extent).min(cfg.max_radius_mm);
         }
-        r.height_mm += gap;
+        // The ceiling must reach the uphill side of the old cylinder, which stands
+        // h*cos(t) + r_old*sin(t) above the new base beside the gap — not just gap + h.
+        r.height_mm = gap + old_height.max(old_height * inclination.cos() + old_radius * inclination.sin());
     }
     Some(r)
 }
@@ -727,11 +780,14 @@ mod tests {
         let mut filter = TurntableFilter::new(Box::new(OnDeviceDepth::new(150., 600.)), Default::default()).with_region(face);
         filter.line_region = Some(lower);
         filter.platter = scene.iter().map(|p| *p + Vec3::Z * 50.).collect();
-        for fixed in [false, true] {
-            let guarded = filter.line_volume(face, fixed);
-            assert_eq!(guarded.offset, face.offset);
-            assert_eq!(guarded.height_mm, face.height_mm);
-        }
+        // Markers on the face no longer veto the lowering (R2), and fixed frames get the
+        // raised ceiling (R3); non-fixed frames keep the lowered height.
+        let volume = filter.line_volume(face, false);
+        assert_eq!(volume.offset, lower.offset);
+        assert_eq!(volume.height_mm, lower.height_mm);
+        let volume = filter.line_volume(face, true);
+        assert_eq!(volume.offset, lower.offset);
+        assert_eq!(volume.height_mm, TurntableConfig::default().max_radius_mm);
         assert_eq!(lower.radius_mm, face.radius_mm);
         assert!((lower.height_mm - 130.).abs() < 0.01);
         assert!(lower.contains(Vec3::new(10., 300., -70.)));
@@ -760,6 +816,170 @@ mod tests {
         assert!(corrected.contains(part));
         assert!(!corrected.contains(scene[0]));
         assert!(table_correction(corrected, &scene, &cfg).is_none());
+    }
+
+    /// A fixed marker map holding `points` (identity pose: map points are crop-frame points).
+    fn fixed_tracker(points: &[Vec3]) -> scancraft_markers::MarkerTracker {
+        let mut map = scancraft_markers::MarkerMap::new();
+        for p in points {
+            map.add(*p, 6.);
+        }
+        scancraft_markers::MarkerTracker::with_fixed_map(Default::default(), map)
+    }
+
+    fn cloud_of(points: &[Vec3]) -> PointCloud {
+        let mut cloud = PointCloud::new();
+        for p in points {
+            cloud.push(scancraft_core::Point3D::new(p.to_array()));
+        }
+        cloud
+    }
+
+    fn kept(cloud: &PointCloud) -> Vec<Vec3> {
+        cloud.points.iter().map(|p| Vec3::from(p.position)).collect()
+    }
+
+    /// R1: the rim limit (sticker ring + 30 mm) must only cut at heights at or below the platter
+    /// top + 5 mm. A part reaching past the ring keeps its surface above the platter; static
+    /// housing beyond the rim below that height is still cut.
+    #[test]
+    fn rim_limit_does_not_cut_part_above_the_platter_top() {
+        let region = TurntableRegion { normal: Vec3::Z, offset: 0., center: Vec3::ZERO,
+            radius_mm: 180., height_mm: 150., plane_margin_mm: 3. };
+        let mut filter = TurntableFilter::new(Box::new(OnDeviceDepth::new(150.0, 600.0)), TurntableConfig::default()).with_region(region);
+        filter.defer_lines();
+        // Sticker ring: radius 100 mm on the platter top (z = 8).
+        let ring: Vec<Vec3> = (0..8).map(|i| {
+            let a = i as f32 * std::f32::consts::FRAC_PI_4;
+            Vec3::new(100. * a.cos(), 100. * a.sin(), 8.)
+        }).collect();
+        let tracker = fixed_tracker(&ring);
+        // Part surface past the ring (radius 170 > 100 + 30), above the platter top + 5 mm.
+        let part = [Vec3::new(170., 0., 50.), Vec3::new(-170., 0., 50.), Vec3::new(0., 170., 60.), Vec3::new(170., 0., 14.)];
+        // Static housing / disc beyond the rim at or below platter top + 5 mm: still cut.
+        let housing_cut = [Vec3::new(170., 0., 5.), Vec3::new(170., 0., 13.)];
+        // Housing inside the rim below the platter top: kept.
+        let housing_kept = [Vec3::new(120., 0., 5.), Vec3::new(50., 0., 8.)];
+        let mut cloud = cloud_of(&[part.as_slice(), &housing_cut, &housing_kept].concat());
+        filter.crop_lines(&mut cloud, &tracker, Transform::default());
+        let got = kept(&cloud);
+        for p in &part {
+            assert!(got.contains(p), "part point {p:?} was cut; kept {got:?}");
+        }
+        for p in &housing_cut {
+            assert!(!got.contains(p), "housing point {p:?} beyond the rim was kept");
+        }
+        for p in &housing_kept {
+            assert!(got.contains(p), "housing point {p:?} inside the rim was cut");
+        }
+        assert_eq!(got.len(), part.len() + housing_kept.len(), "part coverage 100 %, housing unchanged: {got:?}");
+    }
+
+    /// R2: markers on a broad horizontal part face must not veto lowering the base to the table
+    /// stickers' plane; the part body below that face belongs to the pass.
+    #[test]
+    fn lowered_table_base_is_not_vetoed_by_markers_on_a_part_face() {
+        // Stripes took the part's top face (z = -50) for the support.
+        let face = TurntableRegion { normal: Vec3::Z, offset: -50., center: Vec3::new(0., 300., -50.),
+            radius_mm: 100., height_mm: 80., plane_margin_mm: 3. };
+        // Table stickers on the real table (z = -100), 50 mm below the face.
+        let scene: Vec<Vec3> = [(-80., 220.), (80., 220.), (-80., 380.), (80., 380.), (-120., 300.), (120., 300.), (0., 180.), (0., 420.)]
+            .iter().map(|(x, y)| Vec3::new(*x, *y, -100.)).collect();
+        let lowered = table_correction(face, &scene, &Default::default()).unwrap();
+        assert_eq!(lowered.offset, -100.);
+        assert!((lowered.height_mm - 130.).abs() < 0.01, "{}", lowered.height_mm);
+        // Moving markers sit on the part face (z = -50): the old `confirmed` veto kept the face base.
+        let face_markers: Vec<Vec3> = [(-60., 240.), (60., 240.), (-60., 360.), (60., 360.)].iter().map(|(x, y)| Vec3::new(*x, *y, -50.)).collect();
+        let mut filter = TurntableFilter::new(Box::new(OnDeviceDepth::new(150.0, 600.0)), TurntableConfig::default()).with_region(face);
+        filter.defer_lines();
+        filter.line_region = Some(lowered);
+        filter.platter = face_markers.clone();
+        let volume = filter.line_volume(face, false);
+        assert_eq!(volume.offset, -100., "base lowered to the table plane");
+        assert!((volume.height_mm - 130.).abs() < 0.01, "non-fixed keeps the lowered height: {}", volume.height_mm);
+        // Coverage: the part body below the face (z = -90..-66) is fused, not cut.
+        let tracker = fixed_tracker(&face_markers);
+        let body = [Vec3::new(0., 300., -90.), Vec3::new(40., 300., -80.), Vec3::new(-40., 300., -66.), Vec3::new(0., 300., 0.)];
+        let mut cloud = cloud_of(&body);
+        filter.crop_lines(&mut cloud, &tracker, Transform::default());
+        assert_eq!(kept(&cloud).len(), body.len(), "part coverage below the face: kept {:?}", kept(&cloud));
+    }
+
+    /// R3: fixed frames always get the raised ceiling (unless the user set a height), even with a
+    /// table correction or markers confirming the estimated plane. Non-fixed frames keep the
+    /// estimated height (plus the lowering gap).
+    #[test]
+    fn fixed_frames_always_get_the_raised_ceiling() {
+        let face = TurntableRegion { normal: Vec3::Z, offset: 35., center: Vec3::new(0., 0., 35.),
+            radius_mm: 100., height_mm: 80., plane_margin_mm: 3. };
+        let lowered = TurntableRegion { offset: 0., height_mm: 115., ..face };
+        let mut filter = TurntableFilter::new(Box::new(OnDeviceDepth::new(150.0, 600.0)), TurntableConfig::default()).with_region(face);
+        filter.defer_lines();
+        filter.line_region = Some(lowered);
+        let fixed = filter.line_volume(face, true);
+        assert_eq!(fixed.offset, 0.);
+        assert_eq!(fixed.height_mm, TurntableConfig::default().max_radius_mm, "fixed frames get the raised ceiling");
+        let unfixed = filter.line_volume(face, false);
+        assert!((unfixed.height_mm - 115.).abs() < 0.01, "non-fixed keeps the lowered height: {}", unfixed.height_mm);
+        // A userconfigured height wins.
+        let mut manual = TurntableFilter::new(Box::new(OnDeviceDepth::new(150.0, 600.0)),
+            TurntableConfig { height_mm: Some(90.), ..Default::default() }).with_region(face);
+        manual.defer_lines();
+        manual.line_region = Some(TurntableRegion { offset: 0., height_mm: 90., ..face });
+        assert_eq!(manual.line_volume(face, true).height_mm, 90.);
+        // Coverage: a tall thin feature far above the lowered ceiling (115) survives a fixed frame.
+        let tracker = fixed_tracker(&[]);
+        let feature = [Vec3::new(0., 0., 100.), Vec3::new(10., 0., 230.)];
+        let mut cloud = cloud_of(&feature);
+        filter.crop_lines(&mut cloud, &tracker, Transform::default());
+        assert_eq!(kept(&cloud).len(), feature.len(), "tall feature kept: {:?}", kept(&cloud));
+    }
+
+    /// R4: markers on one side only must not pull the region centre towards the scanner; the
+    /// estimated centre stays. Markers surrounding the candidate centre do re-centre it.
+    #[test]
+    fn one_sided_markers_do_not_pull_the_centre() {
+        let region = TurntableRegion { normal: Vec3::Z, offset: 0., center: Vec3::ZERO,
+            radius_mm: 100., height_mm: 120., plane_margin_mm: 3. };
+        let arc: Vec<Vec3> = [-45f32, -15., 15., 45.].iter().map(|d| {
+            let a = d.to_radians();
+            Vec3::new(90. * a.cos(), 90. * a.sin(), 8.)
+        }).collect();
+        let mut filter = TurntableFilter::new(Box::new(OnDeviceDepth::new(150.0, 600.0)), TurntableConfig::default()).with_region(region);
+        filter.defer_lines();
+        filter.platter = arc.clone();
+        let volume = filter.line_volume(region, false);
+        assert_eq!(volume.center, Vec3::ZERO, "one-sided markers must not shift the centre: {:?}", volume.center);
+        // Coverage: the far side of the part (opposite the markers) stays in the crop.
+        let tracker = fixed_tracker(&arc);
+        let part = [Vec3::new(-110., 0., 50.), Vec3::new(110., 0., 50.), Vec3::new(-110., 0., 20.)];
+        let mut cloud = cloud_of(&part);
+        filter.crop_lines(&mut cloud, &tracker, Transform::default());
+        assert_eq!(kept(&cloud).len(), part.len(), "far-side part kept: {:?}", kept(&cloud));
+        // Control: markers surrounding the candidate centre do re-centre an offset estimate.
+        let around: Vec<Vec3> = [(-60., -60.), (60., -60.), (-60., 60.), (60., 60.)].iter().map(|(x, y)| Vec3::new(*x, *y, 8.)).collect();
+        let offset_region = TurntableRegion { center: Vec3::new(30., 0., 0.), ..region };
+        let mut filter = TurntableFilter::new(Box::new(OnDeviceDepth::new(150.0, 600.0)), TurntableConfig::default()).with_region(offset_region);
+        filter.defer_lines();
+        filter.platter = around;
+        assert_eq!(filter.line_volume(offset_region, false).center, Vec3::ZERO);
+    }
+
+    /// R5: on an inclined face the corrected ceiling must reach the uphill side of the old
+    /// cylinder: gap + max(h, h*cos(t) + r_old*sin(t)), radius before projection.
+    #[test]
+    fn inclined_correction_preserves_the_uphill_ceiling() {
+        let face = TurntableRegion { normal: Vec3::Z, offset: -50., center: Vec3::new(0., 300., -50.),
+            radius_mm: 80., height_mm: 80., plane_margin_mm: 3. };
+        let scene: Vec<Vec3> = (0..8).map(|i| Vec3::new((i % 4) as f32 * 40., 200. + (i / 4) as f32 * 150., -100.)).collect();
+        for tilt in [10f32, 28.] {
+            let inclined = TurntableRegion { normal: Quat::from_rotation_x(tilt.to_radians()) * Vec3::Z, ..face };
+            let corrected = table_correction(inclined, &scene, &Default::default()).unwrap();
+            let t = tilt.to_radians();
+            let expected = 50. + 80f32.max(80. * t.cos() + 80. * t.sin());
+            assert!((corrected.height_mm - expected).abs() < 0.1,
+                "tilt {tilt}: ceiling {} vs uphill {expected} (gap + h alone would be 130)", corrected.height_mm);
+        }
     }
 
     #[test]

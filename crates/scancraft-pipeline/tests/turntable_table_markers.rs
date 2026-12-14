@@ -83,6 +83,8 @@ struct Run {
     map: (usize, usize),
     /// Fused points off the turntable (on the static table or outside the disc), share.
     table_share: f32,
+    /// All fused points in the turntable frame (for coverage / share breakdowns).
+    points: Vec<Vec3>,
     /// The last overlay with marker groups.
     overlay: Option<ImageOverlay>,
 }
@@ -146,10 +148,50 @@ fn run_pipeline(mut pipeline: PassPipeline, scene: &Scene) -> Run {
     let off = points.iter().filter(|p| p.z < -3.0 || p.x.hypot(p.y) > 107.0).count();
     assert!(!points.is_empty(), "expected fused geometry");
     run.table_share = off as f32 / points.len().max(1) as f32;
+    run.points = points;
     let map: Vec<Vec3> =
         pipeline.marker_handles().map(|(m, _)| m.lock().unwrap().positions().into_iter().map(|p| to_turntable.transform_point3(p)).collect()).unwrap_or_default();
     run.map = map_stats(&map);
     run
+}
+
+/// Breakdown of the off-turntable share (turntable frame): disc side surface (radius ~105,
+/// z -8..0), other points below the disc top, and points beyond the disc radius — with the
+/// last split into on the static table (z within 1.5 mm of it) and elsewhere (e.g. the wall).
+fn off_breakdown(r: &Run, table_z: f32) -> (usize, usize, usize, usize) {
+    let (mut side, mut below, mut on_table, mut beyond) = (0, 0, 0, 0);
+    for p in &r.points {
+        let rad = p.x.hypot(p.y);
+        if (100.0..=107.0).contains(&rad) && (-8.5..=-2.5).contains(&p.z) {
+            side += 1;
+        } else if rad > 107.0 {
+            if (p.z - table_z).abs() <= 1.5 {
+                on_table += 1;
+            } else {
+                beyond += 1;
+            }
+        } else if p.z < -3.0 {
+            below += 1;
+        }
+    }
+    (side, below, on_table, beyond)
+}
+
+/// The simulator vase's radius at height `z` and angle `angle` (turntable frame; `mock.rs`).
+fn vase_radius(z: f32, angle: f32) -> f32 {
+    let dz = z - 55.0;
+    let contour = 32.0 + 9.0 * (dz * 0.055).cos() - (dz * 0.015).powi(2) * 8.0;
+    (contour + 2.5 * (6.0 * angle).sin()).max(14.0)
+}
+
+/// Fused points lying on the vase surface (within 2 mm) with `z` in `band` (turntable frame):
+/// the part-coverage count for that height band.
+fn vase_points(r: &Run, band: std::ops::Range<f32>) -> usize {
+    r.points.iter().filter(|p| {
+        band.contains(&p.z)
+            && p.x.hypot(p.y) < 47.0
+            && ((p.x.hypot(p.y) - vase_radius(p.z, p.y.atan2(p.x))).abs() < 2.0)
+    }).count()
 }
 
 fn pass(scene: &Scene, tracking: TrackingMode, laser: bool, motion: TurntableMode) -> Run {
@@ -303,17 +345,33 @@ fn marker_tracking_follows_the_turntable_with_more_table_markers_than_turntable_
     // Laser lines are pose-led: the markers alone carry the pose.
     let r = pass(&s, TrackingMode::Marker, true, TurntableMode::TurntableContinuous);
     assert_follows("Marker Cross Lines stand-in", &r, 0.8, 5.0, 2);
-    assert!(r.table_share == 0., "static share {}", r.table_share);
+    // Keep-more policy (2026-12-14): the lowered table base and the raised fixed-frame
+    // ceiling admit the back wall beyond the disc (8.7 % measured, all of it beyond the
+    // disc radius, none on the static table); the user removes surroundings later.
+    let (side, below, on_table, beyond) = off_breakdown(&r, -8.);
+    println!("laser continuous off-disc (side, below, on_table, beyond): {:?} of {} points", (side, below, on_table, beyond), r.points.len());
+    assert_eq!(on_table, 0, "points on the static table stay out (plane margin)");
+    assert!(r.table_share < 0.15, "off-disc share {:.1} % (side {side}, below {below}, beyond {beyond})", 100.0 * r.table_share);
 }
 
 #[test]
-fn raised_platter_keeps_static_stripes_out() {
+fn raised_platter_lowers_to_the_table_and_keeps_the_part_whole() {
     let s = scene(MockMotion { platter_height_mm: 30., turntable_step_rad: 2f32.to_radians(),
         table_markers: MOCK_TABLE_MARKERS.len(), ..Default::default() }, 61);
     let r = pass(&s, TrackingMode::Marker, true, TurntableMode::TurntableContinuous);
     assert_follows("raised platter laser", &r, 0.8, 5., 2);
-    assert!(r.overlay.unwrap().sets.unwrap().table_known >= 6);
-    assert_eq!(r.table_share, 0.);
+    assert!(r.overlay.as_ref().unwrap().sets.unwrap().table_known >= 6);
+    // Keep-more policy (2026-12-14): with the base lowered to the table stickers' plane
+    // (30 mm below the disc top) the crop admits the back wall beyond the disc — measured
+    // 10.7 % of the fused points, all beyond the disc radius and none on the static table
+    // (the disc side itself contributes none at these line densities). The part stays
+    // covered over its whole height: fused vase-surface points below and above z = 35.
+    let (side, below, on_table, beyond) = off_breakdown(&r, -30.);
+    let (vase_low, vase_high) = (vase_points(&r, 0.0..35.0), vase_points(&r, 35.0..115.0));
+    println!("raised off-disc (side, below, on_table, beyond): {:?} of {} points; vase z<35: {vase_low}, z>=35: {vase_high}", (side, below, on_table, beyond), r.points.len());
+    assert_eq!(on_table, 0, "points on the static table stay out (plane margin)");
+    assert!(r.table_share < 0.15, "off-disc share {:.1} % (side {side}, below {below}, beyond {beyond})", 100.0 * r.table_share);
+    assert!(vase_low > 40 && vase_high > 900, "part coverage below {vase_low} / above {vase_high} vase-surface points");
 
     // Exercise a known correct top as well as the estimated stripe plane.
     let config = ScanConfig { light: LightSource::CrossLines, tracking: TrackingMode::Marker,
@@ -342,7 +400,12 @@ fn a_turntable_turned_in_steps_is_followed_past_the_table_markers() {
     assert!(r.turn.1 >= 150.0, "the scene turned {:.0} deg", r.turn.1);
     let r = pass(&s, TrackingMode::Marker, true, TurntableMode::TurntableStep);
     assert_follows_from("Marker steps Cross Lines stand-in", &r, 0.8, 5.0, 2, 8);
-    assert!(r.table_share == 0., "static share {}", r.table_share);
+    // Keep-more policy (2026-12-14): beyond-disc points are the back wall admitted by the
+    // height-limited rim and the raised fixed-frame ceiling; none lie on the static table.
+    let (side, below, on_table, beyond) = off_breakdown(&r, -8.);
+    println!("laser steps off-disc (side, below, on_table, beyond): {:?} of {} points", (side, below, on_table, beyond), r.points.len());
+    assert_eq!(on_table, 0, "points on the static table stay out (plane margin)");
+    assert!(r.table_share < 0.15, "off-disc share {:.1} % (side {side}, below {below}, beyond {beyond})", 100.0 * r.table_share);
 }
 
 #[test]
