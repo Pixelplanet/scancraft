@@ -2,7 +2,7 @@
 
 2026-12-14, branch `agent/j-20261214-142702-e979` on `agent/turntable-merge` (HEAD `19e2d42`).
 Findings from the independent review of the merge (H1, M1–M5, L1, L2; L3 out of scope).
-Each finding was reproduced with a test on the base branch before fixing.
+The first sections describe the historical fixes. Fix round 3 below records verification against the actual round-2 head and supersedes its crop and fusion behaviour.
 
 ## Per finding
 
@@ -79,10 +79,8 @@ to zero under a shifted object volume despite motion; after: volume None, depth 
   predicted plane otherwise admits ~1000 disc-top surfels into the source and costs the
   recovery alignment its inlier ratio (measured at the blanked-stretch return frame:
   ratio 0.394 vs the 0.4 gate, source 4814 vs 3344 with the bump; accepted at 0.467).
-- Backstop for direct acceptance after a long loss (no re-location intermediate):
-  `DepthSource::crop_skipped_now()`; the pipeline discards a keyframe stored from a
-  crop-skipped frame (`Tracker::discard_from`). With the never-skip crop this is
-  currently dormant (kept as the guard if a skip is ever reintroduced).
+- The crop-skip backstop from this iteration was dormant and removed in
+  round 2. Round 3 registers recovery crops for tracking only.
 
 Tests:
 - `unconfirmed_relocation_crops_at_the_relocated_pose` (filter): base dead-reckoned to
@@ -257,16 +255,13 @@ and passes now. No test limits were relaxed.
    settled 0.04 deg / 0.28 mm); a reversing sine sway over the same blank does
    not re-locate even gently — that is the re-location seed basin, not the
    crop, and is left open below.
-5. **MEDIUM, rim guard cuts low overhang (held, with a measured refinement).**
-   The guard is 20 mm on uncertain frames and 10 mm on certain frames, but
-   growth-confirmed voxels are exempt on certain frames, so a confirmed flange
-   is never cut and the backfill (item 8) restores its early surface; the
-   depth mask carries the same guard and exemption, and guarded points are
-   excluded from growth. A purely uncertain-only guard was tried first and
-   failed the colour simulator pass (colour poses drift without looking
-   stale: 333 static-table points fused), hence the certain-frame guard with
-   the exemption. Tests `rim_guard_exempts_confirmed_part_surface` (base: cut
-   on every frame), `depth_mask_carries_the_rim_guard`.
+5. **MEDIUM, rim guard cuts low overhang (partial at round 2).** The shipped
+   guard was 20 mm on uncertain frames and disabled on certain frames
+   (`rim_guard_only_cuts_on_uncertain_frames`). The depth mask carried the
+   same guard (`depth_mask_carries_the_rim_guard`). No certain-frame guard
+   or growth-voxel exemption shipped. The uncertain-only guard left 333
+   static points in the colour simulator, and it could cut part surface on
+   recovery frames that still fused. Both defects are addressed below.
 6. **MEDIUM, blanked transient margin (held; mitigation partial).** The first
    frame back after >= 15 fed lost frames in turntable capture now tracks but
    does not fuse (its keyframe is discarded; the accepted pose stands).
@@ -289,31 +284,153 @@ and passes now. No test limits were relaxed.
    (its test now uses `disc_circle_fit`, centre and radius); the lost-stretch
    doc comment corrected (flat plane, not hash noise); the snapshot waits on
    a stable fused count instead of a fixed 300 ms sleep.
-10. **LOW, fixed-pose gate scope and dead backstop (held).** The visibility
-    gate now applies to colour fixed poses in turntable capture, and to
-    marker fixed poses only with measured table-marker motion
-    (`PoseEstimator::is_colour`, `DepthSource::fixed_conflict_gate_enabled`);
-    marker poses in fixed-scanner turntable passes are no longer refused for
-    disagreeing with the crop guess. The always-false `crop_skipped_now`
-    backstop is removed (trait, filter, dots clone); the pipeline's long-loss
-    gate (item 6) replaces it. Tests
-    `fixed_conflict_gate_follows_measured_motion` plus the existing slam gate
-    test.
+10. **LOW, fixed-pose gate and dead backstop (partial at round 2).** The
+    gate applied to colour fixed poses when an object-frame volume was in
+    force. The attempted Marker branch could never fire because measured
+    table motion disables that volume. The dormant crop-skip backstop was
+    removed and the long-loss discard took its place.
 
-Verification (run 2): `cargo test --release -p scancraft-pipeline
--p scancraft-driver -p scancraft-slam -p scancraft-color` — all suites pass
-(color 9, driver 62 + 1 doc, pipeline 62 lib + 2/2/3/14/1/10 integration,
-slam 68), no compiler warnings. The six new run-2 unit tests failed on the
-base as written (floor 114.5 mm, shelf growth to 145.0 mm, gap flag from the
-index jump, +30 mm late widening, flange cut, recovery step learned); the
-new-API tests (timestamp-gap feeding is behavioural and base-compilable; the
-depth-mask guard and the gate flags are new signatures) — the depth-mask test
-compares against the old unguarded mask, which keeps the crescent pixel.
+The independent run against `1a7de42` disproved the earlier claim that the
+round-2 suite was green. The checked-in colour simulator failed deterministically
+at 333 of 54,889 static points. The verification below gives results for the
+corrected branch.
 
 Left open from run 2: re-location after a long loss under a reversing sway
-(item 4 — seeds land outside the flute basin; the crop is not the binding
-constraint there); growth still does not run with measured table-marker
-motion (the floored initial radius covers Marker passes, item 1); the
-certain-frame rim guard still cuts an overhanging flange's surface until its
-voxel confirms (~60 deg of turn, backfilled after), so a flange seen only
-briefly at the rim can still lose its lowest slice on certain frames.
+(seed basin), growth with measured table-marker motion, and the low crop on
+recovery frames still eligible for fusion. The last of these is addressed below.
+
+## Fix round 3
+
+Base `1a7de42`, branch `agent/j-20261214-175426-2b2a`. Source references
+below are relative to `crates/scancraft-pipeline` unless noted.
+
+1. **High 1 held.** `color_tracking_carries_a_symmetric_textured_object`
+   counted 333 of 54,889 points as static on the base. It now counts
+   103 of 46,668 (0.22%), within the same 0.5% limit. Re-fitting the supporting table plane alone left the
+   count at 333. The crop now reobserves the platter top and validates
+   its rim against the initial disc fit in the current sensor frame
+   (`src/turntable.rs:1000`). It removes only samples close to that
+   observed top and within the fitted footprint (1.5 mm fit tolerance)
+   from the regular and split-fusion point clouds. Applying that extra
+   filter to feature depth as well changed the colour correspondences and
+   failed the same simulator, so depth retains its volume mask. Insufficient
+   fit evidence leaves the ordinary crop in force.
+2. **High 2 held.** In
+   `feature_tracking_recovers_from_a_blanked_stretch` the base fused frame
+   69 at 8.71° / 44.93 mm. The same test now checks all fused frames
+   against 2.5° / 8 mm and requires fusion to resume at frame 70
+   (`tests/mock_turntable.rs:99`). The gap frame goes through
+   `register_track_only` so it updates the pose without creating a
+   keyframe, adding surface, or carving (`src/lib.rs:946`,
+   `src/lib.rs:1025`). The existing tracked-pose bounds remain in force.
+   `delivery_gap_is_read_from_timestamps_not_frame_indices` passes
+   before and after. The return frame still tracks at 8.71° / 44.93 mm,
+   with zero lost frames and a final error of 0.25° / 0.91 mm.
+3. **Medium 3 held.** The 100°, 120° and 140° static shelf arcs each grew
+   the 50 mm radius to 135 mm on the base. All three now leave it at 50 mm
+   in `partial_static_shelf_arcs_do_not_grow_the_radius`. The growth
+   veto accumulates occupied 5° sectors for each object-frame radius/height
+   ring and measures its span across frames (`src/turntable.rs:862`).
+   `a_static_shelf_does_not_grow_the_radius` and
+   `a_feature_hidden_at_the_start_is_kept_when_it_turns_into_view` still
+   pass in the base and final runs.
+4. **Medium 4 held.** `the_first_fused_frame_keeps_a_low_foot_overhanging_the_disc`
+   gave zero foot points on the base and now fuses more than 20. The +10 mm
+   recovery plane margin and 20 mm rim guard now share the track-only
+   predicate for gap, lost and unconfirmed object-frame crops. A stale
+   step at startup alone does not trigger either cut
+   (`src/turntable.rs:527`, `src/turntable.rs:692`). The two
+   existing guard tests `rim_guard_only_cuts_on_uncertain_frames` and
+   `depth_mask_carries_the_rim_guard` pass before and after.
+5. **Low 5 held.** On the base, measured Marker motion set the gate
+   flag and simultaneously disabled the volume that the pipeline
+   required. The unreachable branch and its flag are removed. The check
+   at `src/lib.rs:1023` retains the colour gate. Marker fixed-pose behaviour
+   stays as before, and
+   `a_full_turn_is_tracked_and_fused_with_markers_on_the_turntable` passes
+   before and after.
+6. **Low 6 held.** The base trace shows frame 67 entering with 36 lost
+   frames, reporting `Slow`, then discarding keyframe 14 in the
+   fixed-scanner run and keyframe 8 in the moving-scanner run. Recovery now follows that pose or
+   confirms re-location through the track-only API and never creates that
+   keyframe. The next eligible frame can fuse. Removed the uncalled
+   `delivery_gap_now` method. Both
+   `feature_tracking_recovers_from_a_lost_stretch_with_depth_present`
+   and `feature_tracking_recovers_from_a_lost_stretch_with_a_moving_scanner`
+   pass before and after.
+7. **Low 7 held.** The base backfilled a probe seen only on a delivery-gap
+   frame. `growth_does_not_backfill_points_from_a_delivery_gap` now passes,
+   and `growth_backfills_points_seen_before_confirmation` still backfills
+   clean observations. The growth path only samples and emits backfill
+   with a clean one-frame prediction. Gap, lost, unconfirmed and stale-step
+   frames supply no probes or backfill (`src/turntable.rs:862`,
+   `src/turntable.rs:968`). Clean backfill still uses the predicted pose.
+8. **Low 8 held and accepted.** A layer above 40 mm or an unsuccessful rim
+   fit keeps the lower table plane, preserving more points
+   (`src/turntable.rs:1448`). `a_part_shoulder_must_not_become_the_disc_layer`
+   passes before and after. The fallback can admit platter and background.
+
+### Round 3 verification
+
+`cargo test --release -p scancraft-pipeline -p scancraft-driver -p scancraft-slam -p scancraft-color --no-fail-fast -- --skip discovery --nocapture`
+
+```text
+scancraft-color
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.99s
+
+scancraft-driver
+test result: ok. 61 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 7.20s
+
+scancraft-pipeline
+test result: ok. 64 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 3.42s
+
+global_marker_map
+test result: ok. 2 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 24.53s
+
+laser_metro_prepared
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+laser_pose_led
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.07s
+
+mock_turntable
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 51.29s
+
+parallel_frames
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.57s
+
+turntable_table_markers
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 22.00s
+
+scancraft-slam
+test result: ok. 68 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.12s
+
+scancraft-color doctests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+scancraft-driver doctests
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+scancraft-pipeline doctests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+scancraft-slam doctests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+```
+
+The focused base reproductions used only the test changes and, for the
+long-loss check, a trace at the old discard call. No existing pose-error,
+lost-frame or table-point limit was relaxed.
+`without_turntable_mode_the_static_table_holds_the_pose_still` passes
+before and after. The release build emits three pre-existing Linux
+dead-code warnings from the Revopoint driver.
+
+### Round 3 open issues
+
+No live scanner or Windows verification. Long-loss re-location during
+reversing sway still needs work. Coverage from a partially visible fixture
+and timestamp cadence should be checked on the scanner. Disc filtering
+falls back to the existing cylinder when the fit is ambiguous. A late
+feature still needs enough clean observations to expand the cylinder, and
+clean-frame backfill can inherit small prediction errors. Deferred laser
+placement and measured table-marker crops keep their own pose/crop rules.
