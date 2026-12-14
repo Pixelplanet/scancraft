@@ -2732,9 +2732,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn rendered_stepping_turntable_keeps_the_static_wall_outside_the_crop() {
-        use scancraft_driver::mock::{MockDevice, MockMotion, MockSway};
+    fn stepping_wall_scene() -> (scancraft_driver::ScanConfig, scancraft_driver::mock::MockMotion, TurntableRegion) {
+        use scancraft_driver::mock::{MockMotion, MockSway};
         use scancraft_driver::{ScanConfig, TurntableMode};
 
         let config = ScanConfig { turntable_mode: TurntableMode::TurntableStep, ..ScanConfig::default() };
@@ -2744,8 +2743,6 @@ mod tests {
             sway: Some(MockSway { yaw_deg: 30.0, elevation_deg: 10.0, distance_mm: 40.0, period_frames: 45.0 }),
             ..MockMotion::default()
         };
-        // Use the known disc crop and exact tracker poses so this test isolates
-        // radius growth from region estimation and tracker error under fast sway.
         let region = TurntableRegion {
             center: Vec3::Z * motion.platter_height_mm,
             offset: motion.platter_height_mm,
@@ -2753,6 +2750,15 @@ mod tests {
             height_mm: 140.0,
             ..simple_region()
         };
+        (config, motion, region)
+    }
+
+    #[test]
+    fn rendered_stepping_turntable_keeps_the_static_wall_outside_the_crop() {
+        use scancraft_driver::mock::MockDevice;
+
+        // Exact poses isolate growth from any tracker error under fast sway.
+        let (config, motion, region) = stepping_wall_scene();
         let mut filter = plain_filter(region);
         filter.object_region = Some(region);
         for i in 1..=90 {
@@ -2766,6 +2772,43 @@ mod tests {
                 pose.transform_point3(Vec3::from(p.position)).truncate().length() < 155.0
             }), "frame {i}: rendered wall entered the crop");
         }
+    }
+
+    #[test]
+    fn rendered_stepping_turntable_fuses_without_the_wall() {
+        use scancraft_driver::mock::MockDevice;
+
+        // Supply the known disc before the held scanner starts moving. The
+        // rest of the pass uses the real pipeline, predicted poses and fusion.
+        let (config, motion, region) = stepping_wall_scene();
+        let origin = MockDevice::scan_truth(&config, &motion, 1);
+        let region = region_in_frame(region, &origin.inverse());
+        let mut filter = plain_filter(region);
+        filter.object_region = Some(region);
+        let mut pipeline = crate::pipeline_for(&config, 150.0, 600.0).unwrap();
+        pipeline.depth = Box::new(filter);
+        let mut tracker = Tracker::with_config(scancraft_slam::TrackerConfig {
+            fusion_voxel_mm: 0.8,
+            imu_to_sensor: Some(Quat::IDENTITY),
+            ..scancraft_slam::TrackerConfig::default()
+        });
+        let mut tracked = 0;
+        for i in 1..=90 {
+            let frame = MockDevice::scan_frame(&config, &motion, i);
+            if let Some(status) = pipeline.process(&frame, &mut tracker) {
+                if status.state != TrackingState::Lost {
+                    tracked += 1;
+                }
+            }
+            assert_eq!(pipeline.turntable_region().unwrap().radius_mm, 115.0, "frame {i}");
+        }
+        tracker.flush();
+        assert!(tracked >= 80, "tracked {tracked} frames");
+        let points = tracker.fused_points();
+        assert!(points.len() > 5_000, "fused {} points", points.len());
+        assert!(points.iter().all(|p| {
+            origin.transform_point3(Vec3::from(p.position)).truncate().length() < 155.0
+        }), "rendered wall entered the fused model");
     }
 
     #[test]
