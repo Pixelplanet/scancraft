@@ -8,7 +8,7 @@
 //! for the visibility check and carving.
 
 use crate::{DepthSource, FrameGeometry};
-use glam::{Vec2, Vec3};
+use glam::{Quat, Vec2, Vec3};
 use scancraft_core::{Point3D, PointCloud, SensorFrame};
 use scancraft_fusion::{cell_components, ransac_plane, refine_plane, CellComponents, NormalOrientation, Plane, PlaneSearch};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -115,6 +115,14 @@ const GROWTH_EPISODE_GAP_FRAMES: usize = 3;
 const TABLE_PROBE_SECTOR_DEG: f32 = 7.5;
 const TABLE_PROBE_CELL_MM: f32 = 5.0;
 const TABLE_PROBE_MIN_TURN_DEG: f32 = 18.0;
+/// Without a measured scanner orientation, start fresh when the view changes
+/// substantially or the predicted turn reverses within a growth episode.
+const GROWTH_VIEW_HEIGHT_MM: f32 = 8.0;
+const GROWTH_VIEW_NORMAL_DOT: f32 = 0.9994; // about 2 degrees
+const GROWTH_TURN_REVERSAL_DEG: f32 = 5.0;
+/// Timestamp-only streams can start with either phase of the POP 4 pair
+/// (56/255 ms). Intervals beyond this ceiling are gaps even during warm-up.
+const MAX_CADENCE_INTERVAL_MS: u64 = 400;
 const BACKFILL_CELL_MM: f32 = 2.0;
 /// While the tracker confirms a re-location the crop stays widened by this much (the
 /// re-located pose is accurate; this covers the confirming frame's own step).
@@ -266,6 +274,14 @@ struct GrowthVoxel {
     max_radius: f32,
 }
 
+struct GrowthView {
+    height_mm: f32,
+    normal: Vec3,
+    first_turn: f32,
+    min_turn: f32,
+    max_turn: f32,
+}
+
 struct ProbeOccupancy {
     first_frame: usize,
     last_frame: usize,
@@ -325,6 +341,11 @@ pub struct TurntableFilter {
     /// dropped: see the staged widening in `widened`), so re-location keeps seeing an object-dominated
     /// frame.
     reckon: DeadReckonedPose,
+    /// Prediction received for the next processing call. A queued `None` means locating.
+    pending_prediction: Option<Option<scancraft_core::Transform>>,
+    pending_orientation: Option<Quat>,
+    pending_lost: Option<usize>,
+    pending_unconfirmed: Option<bool>,
     /// Pre-merge laser floor for the radius (extent x factor + margin, from
     /// [`estimate_region_detailed`]): `line_volume` never goes below it (see there).
     radius_floor_mm: Option<f32>,
@@ -350,6 +371,11 @@ pub struct TurntableFilter {
     turn_deg: f32,
     /// Previous predicted pose given while tracking (the turn step's other end).
     turn_prev: Option<scancraft_core::Transform>,
+    /// Sensor-to-world orientation paired with the previous usable prediction.
+    turn_prev_orientation: Option<Quat>,
+    /// With no calibrated IMU, the scanner height and platter normal at the
+    /// start of the episode, and the range of turns observed since then.
+    growth_view: Option<GrowthView>,
     /// Timing of frames that supplied usable tracking geometry.
     timing: FrameTiming,
     gap_uncertain: bool,
@@ -380,6 +406,10 @@ impl TurntableFilter {
             motion: None,
             object_region: None,
             reckon: DeadReckonedPose::new(),
+            pending_prediction: None,
+            pending_orientation: None,
+            pending_lost: None,
+            pending_unconfirmed: None,
             radius_floor_mm: None,
             disc_radius_mm: None,
             measured_disc: None,
@@ -390,6 +420,8 @@ impl TurntableFilter {
             growth_frame: 0,
             turn_deg: 0.0,
             turn_prev: None,
+            turn_prev_orientation: None,
+            growth_view: None,
             timing: FrameTiming::default(),
             gap_uncertain: false,
             backfill_radius_mm: None,
@@ -700,54 +732,19 @@ impl DepthSource for TurntableFilter {
     }
 
     fn set_tracker_lost(&mut self, lost_frames: usize) {
-        self.reckon.set_lost(lost_frames);
+        self.pending_lost = Some(lost_frames);
     }
 
     fn set_tracker_unconfirmed(&mut self, unconfirmed: bool) {
-        self.reckon.set_unconfirmed(unconfirmed);
+        self.pending_unconfirmed = Some(unconfirmed);
     }
 
     fn set_predicted_pose(&mut self, pose: Option<scancraft_core::Transform>) {
-        let Some(pose) = pose else {
-            // Locating (or a fresh tracker): a pose anchored in the previous tracker frame
-            // must not be applied in another one. Re-anchor after the lock instead.
-            self.reckon.clear();
-            self.turn_prev = None;
-            self.growth.clear();
-            self.table_probe.clear();
-            self.backfill_cells.clear();
-            self.pending_probe.clear();
-            self.backfill_radius_mm = None;
-            self.object_region = None;
-            self.pending_anchor = self.region.is_some();
-            return;
-        };
-        // Cumulative turn about the capture axis (for radius growth), from clean tracking
-        // steps only; a jump (loss, re-location, reset) re-syncs without accumulating.
-        if self.reckon.lost == 0 && !self.reckon.unconfirmed {
-            if let Some(prev) = self.turn_prev {
-                if !self.reckon.step_stale {
-                    let normal = self.object_region.map(|r| r.normal)
-                        .or_else(|| self.region.map(|r| (pose.rotation * r.normal).normalize()))
-                        .unwrap_or(Vec3::Z);
-                    let step = crate::compose(&pose, &prev.inverse());
-                    // Canonicalise the quaternion sign first: q and -q are the same
-                    // rotation, but to_axis_angle reads w<0 as a ~360-degree turn, which
-                    // would inflate the accumulated turn by a full turn in one step.
-                    let q = if step.rotation.w < 0.0 { -step.rotation } else { step.rotation };
-                    let (axis, angle) = q.to_axis_angle();
-                    self.turn_deg += axis.dot(normal) * angle.to_degrees();
-                }
-            }
-        }
-        self.turn_prev = Some(pose);
-        self.reckon.set_predicted(Some(pose));
-        if self.reckon.lost == 0 && self.pending_anchor {
-            if let Some(r) = self.region {
-                self.object_region = Some(self.anchor_object_region(r, &pose));
-            }
-            self.pending_anchor = false;
-        }
+        self.pending_prediction = Some(pose);
+    }
+
+    fn set_sensor_orientation(&mut self, orientation: Option<Quat>) {
+        self.pending_orientation = orientation;
     }
 
     fn turntable_object_volume(&self) -> Option<(TurntableRegion, scancraft_core::Transform)> {
@@ -902,12 +899,12 @@ impl DepthSource for TurntableFilter {
     }
 
     fn process(&mut self, frame: &SensorFrame) -> Option<FrameGeometry> {
-        let geometry = self.inner.process(frame)?;
+        let geometry = self.inner.process(frame);
         self.filter_frame_geometry(frame, geometry)
     }
 
     fn process_prepared(&mut self, frame: &SensorFrame, work: crate::PreparedGeometry) -> Option<FrameGeometry> {
-        let geometry = self.inner.process_prepared(frame, work)?;
+        let geometry = self.inner.process_prepared(frame, work);
         self.filter_frame_geometry(frame, geometry)
     }
 }
@@ -936,6 +933,10 @@ impl FrameTiming {
         let Some(delta) = timestamp_ms.checked_sub(prev_ms).filter(|&dt| dt > 0) else {
             return false;
         };
+        if delta > MAX_CADENCE_INTERVAL_MS {
+            self.longer = None;
+            return sequence_gap.unwrap_or(true);
+        }
         let upper = self.recent.iter().copied().max().unwrap_or(0);
         let learning = self.recent[1] == 0;
         let threshold = upper.saturating_add(upper / 2).saturating_add(upper / 4);
@@ -962,26 +963,103 @@ impl FrameTiming {
 }
 
 impl TurntableFilter {
-    fn filter_frame_geometry(&mut self, frame: &SensorFrame, geometry: FrameGeometry) -> Option<FrameGeometry> {
+    #[cfg(test)]
+    fn apply_prediction(&mut self, pose: Option<scancraft_core::Transform>) {
+        self.advance_prediction(pose, None);
+    }
+
+    fn advance_prediction(&mut self, pose: Option<scancraft_core::Transform>, orientation: Option<Quat>) {
+        let Some(pose) = pose else {
+            // Locating (or a fresh tracker): a pose anchored in the previous tracker frame
+            // must not be applied in another one. Re-anchor after the lock instead.
+            self.reckon.clear();
+            self.turn_prev = None;
+            self.turn_prev_orientation = None;
+            self.object_region = None;
+            self.pending_anchor = self.region.is_some();
+            return;
+        };
+        // A predicted pose is object <- sensor. With calibrated orientations,
+        // insert sensor_now <- sensor_prev to cancel scanner motion before
+        // measuring the change in the object frame about the platter normal.
+        if self.reckon.lost == 0 && !self.reckon.unconfirmed && !self.reckon.step_stale {
+            if let Some(prev) = self.turn_prev {
+                let normal = self.object_region.map(|r| r.normal)
+                    .or_else(|| self.region.map(|r| (pose.rotation * r.normal).normalize()))
+                    .unwrap_or(Vec3::Z);
+                let undo_scanner = orientation.zip(self.turn_prev_orientation)
+                    .map_or(Quat::IDENTITY, |(now, then)| now.inverse() * then);
+                let rotation = (pose.rotation * undo_scanner * prev.rotation.inverse()).normalize();
+                let rotation = if rotation.w < 0.0 { -rotation } else { rotation };
+                let (axis, angle) = rotation.to_axis_angle();
+                self.turn_deg += axis.dot(normal) * angle.to_degrees();
+            }
+        }
+        self.turn_prev = Some(pose);
+        self.turn_prev_orientation = orientation;
+        self.reckon.set_predicted(Some(pose));
+        if self.reckon.lost == 0 && self.pending_anchor {
+            if let Some(r) = self.region {
+                self.object_region = Some(self.anchor_object_region(r, &pose));
+            }
+            self.pending_anchor = false;
+        }
+    }
+
+    fn filter_frame_geometry(&mut self, frame: &SensorFrame, geometry: Option<FrameGeometry>) -> Option<FrameGeometry> {
+        let prediction = self.pending_prediction.take();
+        let orientation = self.pending_orientation.take();
+        let lost = self.pending_lost.take();
+        let unconfirmed = self.pending_unconfirmed.take();
+        let geometry = geometry?;
         if geometry.cloud.is_empty() && !self.inner.pose_led() {
             return None;
         }
-        // Decide the recovery crop before applying it, then commit timing only
-        // if the frame has geometry after cropping.
         let mut timing = self.timing;
         let gap = timing.observe(frame.capture_sequence, frame.timestamp_ms);
         let previous_gap = std::mem::replace(&mut self.gap_uncertain, gap);
+        let previous_reckon = self.reckon.clone();
+        let previous_turn = (self.turn_prev, self.turn_prev_orientation, self.turn_deg);
+        let previous_anchor = (self.object_region, self.pending_anchor);
+        let had_region = self.region.is_some();
+        if let Some(lost) = lost {
+            self.reckon.set_lost(lost);
+        }
+        if let Some(unconfirmed) = unconfirmed {
+            self.reckon.set_unconfirmed(unconfirmed);
+        }
+        if gap {
+            // The delta to this prediction spans a gap. Keep the last learned step
+            // for dead reckoning and rebase velocity after recovery.
+            self.reckon.invalidate_step();
+        }
+        if let Some(pose) = prediction {
+            self.advance_prediction(pose, orientation);
+        }
         let geometry = self.filter_geometry(geometry)
             .filter(|g| !g.cloud.is_empty() || self.inner.pose_led());
         if geometry.as_ref().is_some_and(|g| !g.cloud.is_empty()) {
             self.timing = timing;
             if gap {
                 self.reckon.invalidate_step();
-                self.growth.clear();
-                self.table_probe.clear();
+            }
+            let locating = matches!(prediction, Some(None));
+            if gap || locating || self.reckon.lost > 0 || self.reckon.unconfirmed {
+                self.clear_growth_episode();
+            }
+            if locating {
+                self.backfill_cells.clear();
+                self.pending_probe.clear();
+                self.backfill_radius_mm = None;
             }
         } else {
             self.gap_uncertain = previous_gap;
+            self.reckon = previous_reckon;
+            (self.turn_prev, self.turn_prev_orientation, self.turn_deg) = previous_turn;
+            (self.object_region, self.pending_anchor) = previous_anchor;
+            if !had_region && self.region.is_some() {
+                self.pending_anchor = true;
+            }
         }
         geometry
     }
@@ -992,6 +1070,39 @@ impl TurntableFilter {
         if self.gap_uncertain {
             self.reckon.invalidate_step();
         }
+    }
+
+    fn clear_growth_episode(&mut self) {
+        self.growth.clear();
+        self.table_probe.clear();
+        self.growth_view = None;
+    }
+
+    fn check_growth_view(&mut self, region: TurntableRegion, pose: scancraft_core::Transform) {
+        if self.turn_prev_orientation.is_some() {
+            if self.growth_view.is_some() {
+                self.clear_growth_episode();
+            }
+            return;
+        }
+        let height_mm = region.height_of(pose.translation);
+        let normal = pose.rotation.inverse() * region.normal;
+        let turn = self.turn_deg;
+        if let Some(view) = &mut self.growth_view {
+            let reversed = (view.max_turn - view.first_turn > GROWTH_TURN_REVERSAL_DEG
+                    && view.max_turn - turn > GROWTH_TURN_REVERSAL_DEG)
+                || (view.first_turn - view.min_turn > GROWTH_TURN_REVERSAL_DEG
+                    && turn - view.min_turn > GROWTH_TURN_REVERSAL_DEG);
+            if !reversed && (height_mm - view.height_mm).abs() <= GROWTH_VIEW_HEIGHT_MM
+                && normal.dot(view.normal) >= GROWTH_VIEW_NORMAL_DOT
+            {
+                view.min_turn = view.min_turn.min(turn);
+                view.max_turn = view.max_turn.max(turn);
+                return;
+            }
+        }
+        self.clear_growth_episode();
+        self.growth_view = Some(GrowthView { height_mm, normal, first_turn: turn, min_turn: turn, max_turn: turn });
     }
 
     /// Radius growth from evidence (H1): the radius estimated from the first frames covers
@@ -1005,8 +1116,9 @@ impl TurntableFilter {
     /// in probe cells that stay occupied in the table frame as the part turns.
     /// The predicted pose places observations in the object frame, including any
     /// scanner translation and tilt. Undo its accumulated turn about the platter
-    /// axis to compare against the static table. Scanner yaw about that axis can
-    /// enter the turn estimate, so bucket by radius, height and azimuth.
+    /// axis to compare against the static table, using the IMU to remove scanner
+    /// yaw when available. With no calibrated IMU, persist evidence only while
+    /// the geometry suggests a stable view and the estimated turn stays monotonic.
     /// This runs for the object-frame crop. Passes with measured table-marker motion
     /// have their own crop and use the disc-fitted radius with the existing floor.
     /// Returns the new radius so a later keyframe can backfill the newly eligible points.
@@ -1015,6 +1127,7 @@ impl TurntableFilter {
             return None;
         }
         let (Some(obj), Some(pred)) = (self.object_region, self.reckon.current()) else { return None };
+        self.check_growth_view(obj, pred);
         self.growth_frame += 1;
         let frame = self.growth_frame;
         let (n, u) = (obj.normal, obj.normal.any_orthonormal_vector());
@@ -1025,23 +1138,26 @@ impl TurntableFilter {
             return None;
         }
         let mut grown = current;
-        self.table_probe.retain(|_, cell| frame - cell.last_frame <= 2);
+        self.table_probe.retain(|_, cell| frame - cell.last_frame <= GROWTH_EPISODE_GAP_FRAMES);
         // An old episode must not contribute if the voxel is revisited later.
         self.growth.retain(|_, voxel| frame - voxel.last_frame <= GROWTH_EPISODE_GAP_FRAMES);
         let mut held = HashMap::<[i32; 3], HeldProbe>::new();
+        let to_object = pred.to_mat4();
+        let min_radial_sq = current * current;
+        let max_radial_sq = probe * probe;
         for p in points {
-            let q = pred.transform_point3(Vec3::from(p.position));
+            let q = to_object.transform_point3(Vec3::from(p.position));
             let h = obj.height_of(q);
             if h <= obj.plane_margin_mm || h > obj.height_mm + 80.0 {
                 continue;
             }
             let d = q - obj.center;
-            let x = u.dot(d);
-            let y = v.dot(d);
-            let radial = x.hypot(y);
-            if radial <= current || radial > probe {
+            let (x, y) = (u.dot(d), v.dot(d));
+            let radial_sq = x * x + y * y;
+            if radial_sq <= min_radial_sq || radial_sq > max_radial_sq {
                 continue;
             }
+            let radial = radial_sq.sqrt();
             let azimuth = (y.atan2(x).to_degrees() - self.turn_deg).rem_euclid(360.0);
             let table_cell = [
                 (radial / TABLE_PROBE_CELL_MM).round() as i32,
@@ -1222,15 +1338,22 @@ impl TurntableFilter {
             // widened, so whatever is fused after a long loss was cropped.
             return Some(geometry);
         }
-        // Growth needs the raw geometry. Held points are offered later, just before
-        // registration, and removed only once a keyframe consumes them.
-        if let Some(grown) = self.observe_growth(&geometry.cloud.points) {
-            self.backfill_radius_mm = Some(grown);
-        }
         self.measured_disc = self.measure_disc(&geometry.cloud);
-        let mut cloud = self.crop_unplaced_lines(&geometry.cloud);
-        if let Some(disc) = self.measured_disc {
-            cloud.points.retain(|p| !disc.contains(Vec3::from(p.position)));
+        let crop = |filter: &Self| {
+            let mut cloud = filter.crop_unplaced_lines(&geometry.cloud);
+            if let Some(disc) = filter.measured_disc {
+                cloud.points.retain(|p| !disc.contains(Vec3::from(p.position)));
+            }
+            cloud
+        };
+        let mut cloud = crop(self);
+        // Only a usable frame can contribute growth. Probe the raw geometry
+        // and re-crop when the evidence confirms a larger radius.
+        if !cloud.is_empty() {
+            if let Some(grown) = self.observe_growth(&geometry.cloud.points) {
+                self.backfill_radius_mm = Some(grown);
+                cloud = crop(self);
+            }
         }
         // The depth image feeds the tracker's visibility check and colour features: cut it to
         // the same volume, so neither sees the static desk/wall as free space or features.
@@ -1839,8 +1962,8 @@ mod tests {
         let mut filter = plain_filter(region);
         let shifted = Transform::from_rotation_translation(Quat::IDENTITY, Vec3::X * 1000.);
         filter.object_region = Some(region_in_frame(region, &shifted));
-        filter.set_tracker_lost(0);
-        filter.set_predicted_pose(Some(Transform::default()));
+        filter.reckon.set_lost(0);
+        filter.apply_prediction(Some(Transform::default()));
         let p = region.center + Vec3::Z * 40.;
         assert!(!filter.object_region.unwrap().contains(p), "the object volume is somewhere else");
         filter.set_sensor_motion(Some(Transform::default()));
@@ -1865,18 +1988,18 @@ mod tests {
         let mut filter = plain_filter(region);
         filter.object_region = Some(region);
         let rz = |deg: f32| Transform::from_rotation_translation(Quat::from_rotation_z(deg.to_radians()), Vec3::ZERO);
-        filter.set_tracker_lost(0);
-        filter.set_predicted_pose(Some(rz(2.0)));
-        filter.set_predicted_pose(Some(rz(4.0)));
+        filter.reckon.set_lost(0);
+        filter.apply_prediction(Some(rz(2.0)));
+        filter.apply_prediction(Some(rz(4.0)));
         // A point 80 mm off-axis: outside the 50 mm radius, inside the widened one.
         let p = region.center + Vec3::X * 80. + Vec3::Z * 40.;
         assert!(!filter.keeps(&region, p));
-        filter.set_tracker_lost(5);
-        filter.set_predicted_pose(Some(rz(4.0))); // frozen tracker prediction while lost
+        filter.reckon.set_lost(5);
+        filter.apply_prediction(Some(rz(4.0))); // frozen tracker prediction while lost
         let angle = filter.reckon.current().unwrap().rotation.to_axis_angle().1.to_degrees();
         assert!((angle - 6.0).abs() < 0.01, "dead-reckoned one more 2 deg step, got {angle}");
         assert!(filter.keeps(&region, p), "radius widened by 5 lost frames");
-        filter.set_tracker_lost(40);
+        filter.reckon.set_lost(40);
         assert!(!filter.keeps(&region, Vec3::new(9999.0, 9999.0, 9999.0)), "crop never dropped, however long the loss");
         let (volume, _) = filter.object_volume().expect("volume while lost (widened)");
         assert!(volume.radius_mm >= region.radius_mm + 30.0 && volume.radius_mm < region.radius_mm + 60.0, "late-loss widening starts at 30 mm and grows with the reckoned step: {}", volume.radius_mm);
@@ -1891,13 +2014,13 @@ mod tests {
         let mut filter = plain_filter(region);
         filter.object_region = Some(region);
         let rz = |deg: f32| Transform::from_rotation_translation(Quat::from_rotation_z(deg.to_radians()), Vec3::ZERO);
-        filter.set_tracker_lost(0);
-        filter.set_predicted_pose(Some(rz(2.0)));
-        filter.set_predicted_pose(Some(rz(4.0)));
+        filter.reckon.set_lost(0);
+        filter.apply_prediction(Some(rz(2.0)));
+        filter.apply_prediction(Some(rz(4.0)));
         // Long loss: dead reckoning would put the pose near 6 deg.
-        filter.set_tracker_lost(40);
-        filter.set_tracker_unconfirmed(true);
-        filter.set_predicted_pose(Some(rz(70.0))); // the re-located pose
+        filter.reckon.set_lost(40);
+        filter.reckon.set_unconfirmed(true);
+        filter.apply_prediction(Some(rz(70.0))); // the re-located pose
         let angle = filter.reckon.current().unwrap().rotation.to_axis_angle().1.to_degrees();
         assert!((angle - 70.0).abs() < 0.01, "crop follows the re-located pose, got {angle}");
         let (volume, _) = filter.object_volume().expect("volume while unconfirmed");
@@ -1908,8 +2031,8 @@ mod tests {
         assert!(filter.keeps(&region, sensor_pt), "object point kept at the re-located pose");
         assert!(!filter.keeps(&region, Vec3::new(9999.0, 0.0, 9999.0)), "static far point still cropped");
         // Confirmation lost again without a lock: back to lost widening (never skipped).
-        filter.set_tracker_unconfirmed(false);
-        filter.set_tracker_lost(41);
+        filter.reckon.set_unconfirmed(false);
+        filter.reckon.set_lost(41);
         assert!(!filter.keeps(&region, Vec3::new(9999.0, 0.0, 9999.0)), "still cropped while lost");
     }
 
@@ -1920,15 +2043,15 @@ mod tests {
         let region = simple_region();
         let mut filter = TurntableFilter::new(Box::new(OnDeviceDepth::new(150.0, 600.0)), TurntableConfig::default());
         filter.region = Some(region);
-        filter.set_predicted_pose(None);
+        filter.apply_prediction(None);
         assert!(filter.object_region.is_none() && filter.pending_anchor);
         let lock = Transform::from_rotation_translation(Quat::from_rotation_z(0.3), Vec3::new(10.0, 20.0, 30.0));
-        filter.set_tracker_lost(0);
-        filter.set_predicted_pose(Some(lock));
+        filter.reckon.set_lost(0);
+        filter.apply_prediction(Some(lock));
         let anchored = filter.object_region.expect("anchored at the lock");
         assert!(anchored.center.distance(lock.transform_point3(region.center)) < 0.01);
         assert!(!filter.pending_anchor);
-        filter.set_predicted_pose(None);
+        filter.apply_prediction(None);
         assert!(filter.object_region.is_none(), "stale anchor dropped with the pose");
     }
 
@@ -2482,9 +2605,10 @@ mod tests {
         }).collect();
         for frame in 0..45u64 {
             let pred = rz_about_axis(frame as f32 * 2.0);
-            filter.set_tracker_lost(0);
-            filter.set_predicted_pose(Some(pred));
+            filter.reckon.set_lost(0);
+            filter.apply_prediction(Some(pred));
             let mut cloud = PointCloud::new();
+            cloud.push(Point3D::new(pred.inverse().transform_point3(axis + Vec3::Z * 40.0).to_array()));
             // Part points arrive where the predicted pose puts the object-frame surface;
             // wall points are fixed in the sensor frame.
             for &q in &part {
@@ -2545,8 +2669,8 @@ mod tests {
         filter.object_region = Some(region);
         filter.disc_radius_mm = Some(100.0);
         let pose = Transform::default();
-        filter.set_predicted_pose(Some(pose));
-        filter.set_predicted_pose(Some(pose));
+        filter.apply_prediction(Some(pose));
+        filter.apply_prediction(Some(pose));
         let center = region.center + Vec3::new(12.0, -6.0, 5.0);
         let mut cloud = PointCloud::new();
         for x in -34..=34 {
@@ -2590,6 +2714,114 @@ mod tests {
     }
 
     #[test]
+    fn fast_sway_static_shelves_do_not_grow_the_radius() {
+        for arc in [60, 100, 180] {
+            for dense in [false, true] {
+                for imu in [false, true] {
+                    check_static_shelf_with_motion(arc, dense, false, imu, false);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rendered_stepping_turntable_keeps_the_static_wall_outside_the_crop() {
+        use scancraft_driver::mock::{MockDevice, MockMotion, MockSway};
+        use scancraft_driver::{ScanConfig, TurntableMode};
+
+        let config = ScanConfig { turntable_mode: TurntableMode::TurntableStep, ..ScanConfig::default() };
+        let motion = MockMotion {
+            turntable_step_rad: 0.5f32.to_radians(),
+            turn_every: 5,
+            sway: Some(MockSway { yaw_deg: 30.0, elevation_deg: 10.0, distance_mm: 40.0, period_frames: 45.0 }),
+            ..MockMotion::default()
+        };
+        // Use the known disc crop and exact tracker poses so this test isolates
+        // radius growth from region estimation and tracker error under fast sway.
+        let region = TurntableRegion {
+            center: Vec3::Z * motion.platter_height_mm,
+            offset: motion.platter_height_mm,
+            radius_mm: 115.0,
+            height_mm: 140.0,
+            ..simple_region()
+        };
+        let mut filter = plain_filter(region);
+        filter.object_region = Some(region);
+        for i in 1..=90 {
+            let frame = MockDevice::scan_frame(&config, &motion, i);
+            let pose = MockDevice::scan_truth(&config, &motion, i);
+            filter.set_predicted_pose(Some(pose));
+            filter.set_sensor_orientation(frame.imu.as_ref().map(|sample| sample.orientation));
+            let geometry = filter.process(&frame).expect("the rendered object supplies points");
+            assert_eq!(filter.object_region.unwrap().radius_mm, 115.0, "frame {i}");
+            assert!(geometry.cloud.points.iter().all(|p| {
+                pose.transform_point3(Vec3::from(p.position)).truncate().length() < 155.0
+            }), "frame {i}: rendered wall entered the crop");
+        }
+    }
+
+    #[test]
+    fn scanner_orbit_does_not_count_as_turntable_rotation_for_growth() {
+        check_static_shelf_with_motion(100, true, false, true, true);
+    }
+
+    #[test]
+    fn static_shelf_seen_every_third_frame_does_not_grow_the_radius() {
+        check_static_shelf_with_motion(180, true, true, false, false);
+    }
+
+    fn check_static_shelf_with_motion(arc: usize, dense: bool, intermittent: bool, imu: bool, orbit: bool) {
+        use scancraft_driver::mock::{MockDevice, MockMotion, MockSway};
+        use scancraft_driver::{ScanConfig, TurntableMode};
+
+        let config = ScanConfig { turntable_mode: TurntableMode::TurntableContinuous, ..ScanConfig::default() };
+        let sway = if orbit {
+            // Nearly linear 2 degrees/frame of scanner yaw, with no tilt or range
+            // changes that would otherwise reveal that the scanner moved.
+            MockSway { yaw_deg: 3200.0, elevation_deg: 0.0, distance_mm: 0.0, period_frames: 5760.0 }
+        } else {
+            MockSway { yaw_deg: 30.0, elevation_deg: 10.0, distance_mm: 40.0, period_frames: 45.0 }
+        };
+        let motion = MockMotion {
+            turntable_step_rad: if orbit { 0.5f32 } else { 2.0 }.to_radians(),
+            sway: (!intermittent).then_some(sway),
+            ..MockMotion::default()
+        };
+        let region = TurntableRegion { center: Vec3::ZERO, offset: 0.0, ..simple_region() };
+        let mut filter = plain_filter(region);
+        filter.object_region = Some(region);
+        let mut shelf = Vec::new();
+        let stride = if dense { 1 } else { 5 };
+        for r in (70..=150).step_by(stride) {
+            for a in (0..=arc).step_by(stride) {
+                let (y, x) = (a as f32).to_radians().sin_cos();
+                shelf.push(Vec3::new(r as f32 * x, r as f32 * y, 40.0));
+            }
+        }
+        let frames = 90;
+        for i in 1..=frames {
+            let pose = MockDevice::scan_truth(&config, &motion, i);
+            let world_to_object = Quat::from_rotation_z(-motion.turntable_step_rad * (i - 1) as f32);
+            let world_to_sensor = crate::compose(&pose.inverse(), &Transform::from_rotation_translation(world_to_object, Vec3::ZERO));
+            let orientation = imu.then(|| world_to_object.inverse() * pose.rotation);
+            filter.advance_prediction(Some(pose), orientation);
+            let points = if !intermittent || i % 3 == 0 {
+                shelf.iter().map(|&q| Point3D::new(world_to_sensor.transform_point3(q).to_array())).collect()
+            } else {
+                Vec::new()
+            };
+            filter.observe_growth(&points);
+        }
+        assert_eq!(filter.object_region.unwrap().radius_mm, 50.0,
+            "arc {arc}, dense {dense}, intermittent {intermittent}, IMU {imu}, orbit {orbit}");
+        if imu {
+            let expected = -motion.turntable_step_rad.to_degrees() * (frames - 2) as f32;
+            assert!((filter.turn_deg - expected).abs() < 3.0,
+                "expected {expected} degrees of table turn, measured {}", filter.turn_deg);
+        }
+    }
+
+    #[test]
     fn held_scanner_static_shelf_arcs_do_not_grow_the_radius() {
         let radii = [60, 100, 180, 360].map(|arc| shelf_radius_with_sampling(arc, true));
         assert_eq!(radii, [50.0; 4], "held scanner, arcs 60°/100°/180°/360°");
@@ -2627,7 +2859,7 @@ mod tests {
             let pose = MockDevice::scan_truth(&config, &motion, frame);
             let world_to_sensor = crate::compose(&pose.inverse(), &Transform::from_rotation_translation(
                 Quat::from_rotation_z(-motion.turntable_step_rad * (frame - 1) as f32), Vec3::ZERO));
-            filter.set_predicted_pose(Some(pose));
+            filter.apply_prediction(Some(pose));
             // Earlier scanlines gain and lose valid pixels as the part turns.
             let prefix = scancraft_core::Point3D::new(pose.inverse().transform_point3(Vec3::Z * 40.0).to_array());
             let mut points = vec![prefix; if held { 0 } else { (frame as usize * 97) % 512 }];
@@ -2655,7 +2887,7 @@ mod tests {
         for i in 0..135 {
             let rotation = Quat::from_rotation_z((i as f32 * 2.0).to_radians());
             let pose = Transform::from_rotation_translation(rotation, axis - rotation * axis);
-            filter.set_predicted_pose(Some(pose));
+            filter.apply_prediction(Some(pose));
             let mut cloud = PointCloud::new();
             if late {
                 cloud.push(scancraft_core::Point3D::new((axis + Vec3::new(0.0, 83.0, 34.0)).to_array()));
@@ -2691,9 +2923,10 @@ mod tests {
         }).collect();
         for frame in 0..60u64 {
             let pred = rz_about_axis(frame as f32 * 2.0);
-            filter.set_tracker_lost(0);
-            filter.set_predicted_pose(Some(pred));
+            filter.reckon.set_lost(0);
+            filter.apply_prediction(Some(pred));
             let mut cloud = PointCloud::new();
+            cloud.push(Point3D::new(pred.inverse().transform_point3(axis + Vec3::Z * 40.0).to_array()));
             for &w in &shelf {
                 cloud.push(scancraft_core::Point3D::new(w.to_array()));
             }
@@ -2751,6 +2984,59 @@ mod tests {
     }
 
     #[test]
+    fn unusable_geometry_preserves_the_last_motion_step_before_loss() {
+        for prepared in [false, true] {
+            let mut filter = filter_with_learned_step();
+            let pose = Transform::from_translation(Vec3::X * 4.0);
+            for i in 4..=5 {
+                filter.set_predicted_pose(Some(pose));
+                if prepared {
+                    let outside = Point3D::new([2_000.0, 300.0, 1_000.0]);
+                    let work = crate::PreparedGeometry::Cloud(PointCloud::from_points(vec![outside]));
+                    assert!(filter.process_prepared(&frame(i, 0.0), work).is_none());
+                } else {
+                    assert!(filter.process(&SensorFrame::new(i, i * 66)).is_none());
+                }
+            }
+            filter.set_tracker_lost(1);
+            filter.set_predicted_pose(Some(pose));
+            let geometry = filter.process(&frame(6, 0.0)).unwrap();
+            assert!(!geometry.cloud.is_empty());
+            assert_eq!(filter.reckon.current().unwrap().translation, Vec3::X * 6.0);
+            assert!(filter.reckon.step_drift_mm() > 0.0);
+            filter.set_tracker_lost(2);
+            filter.set_predicted_pose(Some(pose));
+            assert!(filter.process(&SensorFrame::new(7, 7 * 66)).is_none());
+            assert_eq!(filter.reckon.lost, 1);
+            assert_eq!(filter.reckon.current().unwrap().translation, Vec3::X * 6.0);
+        }
+    }
+
+    #[test]
+    fn a_depthless_frame_cannot_consume_the_prediction_rebase_after_recovery() {
+        let mut filter = filter_with_learned_step();
+        filter.set_predicted_pose(Some(Transform::from_translation(Vec3::X * 22.0)));
+        assert!(filter.process(&frame(8, 0.0)).is_some());
+        assert!(filter.reckon.rebase_prediction);
+        filter.set_predicted_pose(Some(Transform::from_translation(Vec3::X * 18.0)));
+        assert!(filter.process(&SensorFrame::new(9, 9 * 66)).is_none());
+        assert!(filter.reckon.rebase_prediction);
+        assert_eq!(filter.reckon.current().unwrap().translation, Vec3::X * 22.0);
+        assert_eq!(filter.turn_prev.unwrap().translation, Vec3::X * 22.0);
+    }
+
+    fn filter_with_learned_step() -> TurntableFilter {
+        let config = TurntableConfig { init_frames: 1, ..TurntableConfig::default() };
+        let mut filter = TurntableFilter::new(Box::new(OnDeviceDepth::new(150.0, 600.0)), config);
+        for i in 1..=3 {
+            filter.set_predicted_pose(Some(Transform::from_translation(Vec3::X * ((i - 1) * 2) as f32)));
+            assert!(!filter.process(&frame(i, 0.0)).unwrap().cloud.is_empty());
+        }
+        assert_eq!(filter.reckon.last_step.unwrap().translation, Vec3::X * 2.0);
+        filter
+    }
+
+    #[test]
     fn pop4_paired_cadence_keeps_fusion_and_prediction_clean_in_both_phases() {
         for (short, long) in [(56, 110), (56, 255)] {
             for intervals in [[short, long], [long, short]] {
@@ -2791,6 +3077,32 @@ mod tests {
     }
 
     #[test]
+    fn repeated_large_stalls_cannot_become_a_timestamp_cadence() {
+        for (normal, stall) in [([66, 66], 660), ([56, 255], 566)] {
+            let mut timing = FrameTiming::default();
+            let mut timestamp = 1000;
+            timing.observe(None, timestamp);
+            for dt in normal.into_iter().cycle().take(8) {
+                timestamp += dt;
+                assert!(!timing.observe(None, timestamp));
+            }
+            for (dt, gap) in [(stall, true), (normal[0], false), (stall, true), (normal[1], false), (stall, true)] {
+                timestamp += dt;
+                assert_eq!(timing.observe(None, timestamp), gap, "interval {dt} ms");
+                assert!(timing.recent.iter().all(|&dt| dt < stall));
+            }
+        }
+    }
+
+    #[test]
+    fn an_early_timestamp_stall_cannot_teach_the_cadence() {
+        let mut timing = FrameTiming::default();
+        for (timestamp, gap) in [(1000, false), (1066, false), (1726, true), (1792, false), (1858, false)] {
+            assert_eq!(timing.observe(None, timestamp), gap, "timestamp {timestamp}");
+        }
+    }
+
+    #[test]
     fn a_dropped_pop4_pair_cannot_raise_the_gap_threshold() {
         check_dropped_intervals([56, 255], 566, 622);
     }
@@ -2813,9 +3125,9 @@ mod tests {
         filter.object_region = Some(region);
         let mut ts = 1000;
         filter.note_frame_timing(0, ts);
-        filter.set_predicted_pose(Some(Transform::default()));
+        filter.apply_prediction(Some(Transform::default()));
         for (idx, dt) in intervals.into_iter().enumerate() {
-            filter.set_predicted_pose(Some(Transform::from_translation(Vec3::X * (idx + 1) as f32)));
+            filter.apply_prediction(Some(Transform::from_translation(Vec3::X * (idx + 1) as f32)));
             ts += dt;
             filter.note_frame_timing(idx as u64 + 1, ts);
             assert!(!filter.turntable_recovery_only(), "normal interval {dt} ms at index {idx}");
@@ -2837,12 +3149,12 @@ mod tests {
         let mut filter = plain_filter(region);
         filter.object_region = Some(region);
         let step = |i: f32| Transform::from_translation(Vec3::X * 40.0 * i);
-        filter.set_tracker_lost(0);
+        filter.reckon.set_lost(0);
         for i in 0..4 {
-            filter.set_predicted_pose(Some(step(i as f32)));
+            filter.apply_prediction(Some(step(i as f32)));
         }
-        filter.set_tracker_lost(40);
-        filter.set_predicted_pose(Some(step(3.0)));
+        filter.reckon.set_lost(40);
+        filter.apply_prediction(Some(step(3.0)));
         let (volume, _) = filter.object_volume().expect("volume while lost");
         assert!(volume.radius_mm >= region.radius_mm + 80.0, "moving-scanner late widening {} (region {})", volume.radius_mm, region.radius_mm);
     }
@@ -2858,14 +3170,14 @@ mod tests {
         filter.object_region = Some(region);
         filter.disc_radius_mm = Some(100.0);
         let rz = |deg: f32| Transform::from_rotation_translation(Quat::from_rotation_z(deg.to_radians()), Vec3::ZERO);
-        filter.set_tracker_lost(0);
-        filter.set_predicted_pose(Some(rz(2.0)));
-        filter.set_predicted_pose(Some(rz(4.0))); // clean one-frame step learned: certain
+        filter.reckon.set_lost(0);
+        filter.apply_prediction(Some(rz(2.0)));
+        filter.apply_prediction(Some(rz(4.0))); // clean one-frame step learned: certain
         let flange = region.center + Vec3::X * 120.0 + Vec3::Z * 5.0;
         let sensor_pt = rz(4.0).inverse().transform_point3(flange);
         assert!(filter.keeps(&region, sensor_pt), "low flange beyond the rim kept on a certain frame");
-        filter.set_tracker_lost(3);
-        filter.set_predicted_pose(Some(rz(4.0)));
+        filter.reckon.set_lost(3);
+        filter.apply_prediction(Some(rz(4.0)));
         assert!(!filter.keeps(&region, sensor_pt), "disc crescent beyond the rim still cut while lost");
     }
 
@@ -2914,7 +3226,7 @@ mod tests {
         for frame in 0..45 {
             let rotation = Quat::from_rotation_z((frame as f32 * 2.0).to_radians());
             let pose = Transform::from_rotation_translation(rotation, region.center - rotation * region.center);
-            filter.set_predicted_pose(Some(pose));
+            filter.apply_prediction(Some(pose));
             let mut points = vec![Point3D::new(pose.inverse().transform_point3(part).to_array()).with_normal([1.0, 0.0, 0.0])];
             if frame < 5 {
                 points.push(scancraft_core::Point3D::new(clutter.to_array()).with_normal([0.0, 0.0, 1.0]));
@@ -2954,9 +3266,10 @@ mod tests {
         for frame in 0..45u64 {
             filter.gap_uncertain = gap && (2..10).contains(&frame);
             let pred = rz_about_axis(frame as f32 * 2.0);
-            filter.set_tracker_lost(0);
-            filter.set_predicted_pose(Some(pred));
+            filter.reckon.set_lost(0);
+            filter.apply_prediction(Some(pred));
             let mut cloud = PointCloud::new();
+            cloud.push(Point3D::new(pred.inverse().transform_point3(axis + Vec3::Z * 40.0).to_array()));
             for &q in &arc {
                 cloud.push(scancraft_core::Point3D::new(pred.inverse().transform_point3(q).to_array()));
             }
@@ -3011,28 +3324,28 @@ mod tests {
             let mut filter = plain_filter(region);
             let at = |x| Transform::from_translation(Vec3::X * x);
             for (i, x) in [0.0, 2.0, 4.0].into_iter().enumerate() {
-                filter.set_predicted_pose(Some(at(x)));
+                filter.apply_prediction(Some(at(x)));
                 filter.note_frame_timing(i as u64, 1000 + 60 * i as u64);
             }
             if gap {
-                filter.set_predicted_pose(Some(at(6.0)));
+                filter.apply_prediction(Some(at(6.0)));
                 filter.note_frame_timing(6, 1360);
             } else {
                 for i in 3..=6 {
-                    filter.set_tracker_lost(i as usize - 2);
-                    filter.set_predicted_pose(Some(at(4.0)));
+                    filter.reckon.set_lost(i as usize - 2);
+                    filter.apply_prediction(Some(at(4.0)));
                     filter.note_frame_timing(i, 1000 + 60 * i);
                 }
-                filter.set_tracker_lost(0);
+                filter.reckon.set_lost(0);
             }
-            filter.set_predicted_pose(Some(at(22.0)));
+            filter.apply_prediction(Some(at(22.0)));
             filter.note_frame_timing(7, 1420);
             // The recovery pose was offset. The clean frame corrects it and starts
             // extrapolating again, so this backward change is not the next step.
-            filter.set_predicted_pose(Some(at(18.0)));
+            filter.apply_prediction(Some(at(18.0)));
             assert!(filter.reckon.step_stale);
             assert!(filter.reckon.last_step.unwrap().translation.distance(Vec3::X * 2.0) < 0.001);
-            filter.set_predicted_pose(Some(at(20.0)));
+            filter.apply_prediction(Some(at(20.0)));
             assert!(!filter.reckon.step_stale);
             assert!(filter.reckon.last_step.unwrap().translation.distance(Vec3::X * 2.0) < 0.001);
         }
@@ -3047,8 +3360,8 @@ mod tests {
         let mut filter = plain_filter(region);
         let shifted = Transform::from_rotation_translation(Quat::IDENTITY, Vec3::X * 1000.);
         filter.object_region = Some(region_in_frame(region, &shifted));
-        filter.set_tracker_lost(0);
-        filter.set_predicted_pose(Some(Transform::default()));
+        filter.reckon.set_lost(0);
+        filter.apply_prediction(Some(Transform::default()));
         filter.set_sensor_motion(Some(Transform::default()));
         assert!(filter.object_volume().is_none(), "motion present: no object-frame volume for the depth mask");
         let k = PinholeIntrinsics { fx: 100.0, fy: 100.0, cx: 1.5, cy: 0.5 };

@@ -126,6 +126,10 @@ pub trait DepthSource: Send {
     /// scanner. `None` while the tracker is locating in an existing model: its pose is not yet
     /// in that model's frame, so no predicted crop is trusted then.
     fn set_predicted_pose(&mut self, _pose: Option<Transform>) {}
+    /// The scanner's independently measured orientation. Turntable growth can
+    /// remove scanner yaw from the predicted object motion without using it as a pose prior.
+    fn set_sensor_orientation(&mut self, _orientation: Option<glam::Quat>) {}
+
     /// How many frames the tracker has been lost for (0 while tracking), given before
     /// [`process`](Self::process) with the predicted pose. A source that crops at the
     /// predicted pose widens or drops the crop while lost, so re-location still sees the
@@ -943,6 +947,9 @@ impl PassPipeline {
         self.depth.set_tracker_lost(tracker.lost_frames());
         self.depth.set_tracker_unconfirmed(tracker.has_unconfirmed());
         self.depth.set_predicted_pose(if tracker.is_locating() { None } else { Some(tracker.predicted_pose()) });
+        if self.depth.sensor_static() {
+            self.depth.set_sensor_orientation(frame.imu.as_ref().and_then(|imu| tracker.sensor_orientation(imu)));
+        }
         let mut prepared = prepared;
         let _s = scancraft_core::prof::span("pl.geometry");
         let geometry = match prepared.as_mut() {

@@ -895,6 +895,19 @@ impl Tracker {
         }
     }
 
+    /// Scanner axes in the IMU's world frame, using the configured mounting and
+    /// orientation convention. This does not update the tracking prior.
+    pub fn sensor_orientation(&self, sample: &ImuSample) -> Option<Quat> {
+        let imu_to_sensor = self.config.imu_to_sensor?;
+        let rotation = sample.orientation;
+        if !rotation.is_finite() || (rotation.length() - 1.0).abs() >= 0.1 {
+            return None;
+        }
+        let rotation = rotation.normalize();
+        let body_to_world = if self.config.imu_body_to_world { rotation } else { rotation.inverse() };
+        Some((body_to_world * imu_to_sensor.inverse()).normalize())
+    }
+
     /// Sensor-frame rotation since the last accepted frame, according to the IMU.
     fn imu_rotation_since_pose(&self) -> Option<Quat> {
         let x = self.config.imu_to_sensor?;

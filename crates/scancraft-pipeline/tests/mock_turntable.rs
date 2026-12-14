@@ -42,14 +42,13 @@ fn run(tracking: TrackingMode, frames: u64, motion: MockMotion) -> Run {
 }
 
 fn run_mode(tracking: TrackingMode, frames: u64, motion: MockMotion, turntable_mode: TurntableMode) -> Run {
-    run_missing(tracking, frames, motion, turntable_mode, None, None)
+    run_missing(tracking, frames, motion, turntable_mode, None, None, false)
 }
 
-fn run_missing(tracking: TrackingMode, frames: u64, motion: MockMotion, turntable_mode: TurntableMode, blank: Option<(u64, u64)>, depthless: Option<(u64, u64)>) -> Run {
+fn run_missing(tracking: TrackingMode, frames: u64, motion: MockMotion, turntable_mode: TurntableMode, blank: Option<(u64, u64)>, depthless: Option<(u64, u64)>, timestamp_only: bool) -> Run {
     let last_missing = blank.into_iter().chain(depthless).map(|(_, end)| end).max();
     let config = ScanConfig { turntable_mode, tracking, color_texture: false, ..ScanConfig::default() };
     let mut pipeline = scancraft_pipeline::pipeline_for(&config, 150.0, 450.0).unwrap();
-    let timestamp_only = blank.is_some() && depthless.is_some();
     assert!(pipeline.depth.sensor_static(), "turntable capture keeps the IMU out of tracking");
     // The simulator's IMU reports the scanner's orientation in the world (identity mounting): a
     // prior from it would hold the pose still while the object turns.
@@ -74,12 +73,9 @@ fn run_missing(tracking: TrackingMode, frames: u64, motion: MockMotion, turntabl
         }
         assert!(frame.imu.is_some());
         if timestamp_only {
-            // A POP 4-style stream has a device clock and a receiver-assigned index.
-            let mut packet = scancraft_core::SensorFrame::new(i, frame.timestamp_ms);
-            packet.depth = frame.depth;
-            packet.ir = frame.ir;
-            packet.imu = frame.imu;
-            frame = packet;
+            // POP 4 has a device clock, but no capture sequence. Removing the
+            // sequence preserves the RGB, IR and IMU payloads.
+            frame.capture_sequence = None;
         }
         let Some(status) = pipeline.process(&frame, &mut tracker) else {
             skipped += 1;
@@ -293,7 +289,7 @@ fn color_tracking_recovers_from_a_fast_sway() {
 fn feature_tracking_recovers_from_a_blanked_stretch() {
     let motion = MockMotion { turntable_step_rad: 2.0f32.to_radians(), sway: Some(MockSway::default()), ..MockMotion::default() };
     let frames = 121;
-    let r = run_missing(TrackingMode::Feature, frames, motion, TurntableMode::TurntableContinuous, Some((60, 68)), None);
+    let r = run_missing(TrackingMode::Feature, frames, motion, TurntableMode::TurntableContinuous, Some((60, 68)), None, false);
     check_recovery("feature+blanked", &r, frames, 10.0, 45.0);
 }
 
@@ -309,7 +305,7 @@ fn depthless_frame_cannot_consume_a_transport_gap() {
 
 fn check_missing_depth(transport: Option<(u64, u64)>, depthless: (u64, u64)) {
     let motion = MockMotion { turntable_step_rad: 2.0f32.to_radians(), sway: Some(MockSway::default()), ..MockMotion::default() };
-    let run = run_missing(TrackingMode::Feature, 95, motion, TurntableMode::TurntableContinuous, transport, Some(depthless));
+    let run = run_missing(TrackingMode::Feature, 95, motion, TurntableMode::TurntableContinuous, transport, Some(depthless), true);
     assert_eq!(run.lost, 0);
 }
 
@@ -317,7 +313,7 @@ fn check_missing_depth(transport: Option<(u64, u64)>, depthless: (u64, u64)) {
 fn color_tracking_recovers_from_a_blanked_stretch() {
     let motion = MockMotion { turntable_step_rad: 2.0f32.to_radians(), sway: Some(MockSway::default()), ..MockMotion::default() };
     let frames = 100;
-    let r = run_missing(TrackingMode::Color, frames, motion, TurntableMode::TurntableContinuous, Some((60, 68)), None);
+    let r = run_missing(TrackingMode::Color, frames, motion, TurntableMode::TurntableContinuous, Some((60, 68)), None, true);
     check_recovery("color+blanked", &r, frames, 10.0, 45.0);
     let colour = r.colour.unwrap();
     assert!(colour.handed_fixed + colour.handed_prior > 10, "{colour:?}");
