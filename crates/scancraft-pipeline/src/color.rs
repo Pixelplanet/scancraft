@@ -35,13 +35,23 @@ pub struct ColourEstimatorStats {
 /// pose (the constant-velocity guess registration starts from). A weak pose inside this
 /// neighbourhood may nudge ICP (handed over as a prior); one outside it is withheld, so a
 /// pose that slid tangentially along a revolving surface — or followed the static desk —
-/// cannot seed ICP into the slide. A strong pose is handed over as fixed ungated (below).
-const TURNTABLE_MAX_ROT_DEV_DEG: f32 = 3.0;
-const TURNTABLE_MAX_TRANS_DEV_MM: f32 = 25.0;
+/// cannot seed ICP into the slide. The bounds are tight on purpose: measured on the
+/// simulator's vase, a 3 deg bound admitted the sliding poses (2.7 deg / 15 mm), this one
+/// keeps geometry's accuracy (0.6 deg / 2.5 mm) while still handing consistent weak poses
+/// over. A strong pose is handed over as fixed ungated (below).
+const TURNTABLE_MAX_ROT_DEV_DEG: f32 = 1.0;
+/// When the prediction itself carries no step (velocity zero: start, geometry-blind steady
+/// state, or just after a loss), a colour step about the axis may be this far from the
+/// prediction — otherwise a symmetric part turning faster than the gate could never teach
+/// the velocity its spin, because every weak pose that carries the spin is withheld for
+/// deviating by exactly that spin. Once one is accepted the velocity learns it and the
+/// tight bound above applies again.
+const TURNTABLE_FIRST_ROT_DEV_DEG: f32 = 2.5;
+const TURNTABLE_MAX_TRANS_DEV_MM: f32 = 6.0;
 /// A colour step larger than this must turn about the turntable axis (the object's frame
 /// `normal`); smaller steps carry no axis information.
 const TURNTABLE_AXIS_MIN_STEP_DEG: f32 = 1.0;
-const TURNTABLE_AXIS_MIN_COS: f32 = 0.5;
+const TURNTABLE_AXIS_MIN_COS: f32 = 0.9;
 
 /// Whether `pose` may be handed to the tracker as a prior in turntable capture: close to
 /// the predicted pose, and its step from `last_pose` turning about the capture volume's
@@ -49,7 +59,9 @@ const TURNTABLE_AXIS_MIN_COS: f32 = 0.5;
 pub fn turntable_colour_gate(pose: &Transform, predicted: &Transform, last_pose: &Transform, region: &crate::TurntableRegion) -> bool {
     let rot_dev = pose.rotation.angle_between(predicted.rotation).to_degrees();
     let trans_dev = (pose.translation - predicted.translation).length();
-    if rot_dev > TURNTABLE_MAX_ROT_DEV_DEG || trans_dev > TURNTABLE_MAX_TRANS_DEV_MM {
+    let predicted_step = predicted.rotation.angle_between(last_pose.rotation).to_degrees();
+    let rot_limit = if predicted_step < 0.3 { TURNTABLE_FIRST_ROT_DEV_DEG } else { TURNTABLE_MAX_ROT_DEV_DEG };
+    if rot_dev > rot_limit || trans_dev > TURNTABLE_MAX_TRANS_DEV_MM {
         return false;
     }
     let step = crate::compose(pose, &last_pose.inverse());
@@ -176,6 +188,19 @@ mod tests {
         assert!(turntable_colour_gate(&rz(2.5), &predicted, &last, &region()));
         // No step at all: nothing to check an axis against.
         assert!(turntable_colour_gate(&last, &last, &last, &region()));
+    }
+
+    #[test]
+    fn the_gate_lets_a_first_axial_step_through_when_the_prediction_is_still() {
+        let last = Transform::default();
+        // Prediction carries no step (geometry blind so far): a 2 deg step about the axis
+        // is the turn colour exists to teach the velocity.
+        assert!(turntable_colour_gate(&rz(2.0), &last, &last, &region()));
+        // The same deviation against a prediction that already steps is withheld.
+        assert!(!turntable_colour_gate(&rz(4.5), &rz(2.0), &last, &region()));
+        // And a still prediction does not admit an off-axis step.
+        let side = Transform::from_rotation_translation(Quat::from_rotation_x(2.0f32.to_radians()), Vec3::ZERO);
+        assert!(!turntable_colour_gate(&side, &last, &last, &region()));
     }
 
     #[test]

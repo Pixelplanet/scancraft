@@ -778,7 +778,13 @@ pub fn estimate_region(points: &[Vec3], config: &TurntableConfig) -> Option<Turn
     heights.sort_by(f32::total_cmp);
     let median = heights[heights.len() / 2];
     let mut bins: HashMap<i32, usize> = HashMap::new();
-    for h in heights.iter().filter(|h| **h < median) {
+    // `<= median`, not `<`: when the disc top dominates the cluster (a single small object
+    // on a large disc) its layer sits exactly at the median height, and the strict
+    // inequality missed it — the plane stayed on the table below the disc, the cylinder
+    // grew to the disc's extent and fused the disc top and a band of wall (simulator
+    // single-vase scene: radius 199 mm instead of ~90). The guards below (peak share,
+    // layer share, enough standing above) still require a dominant thin layer.
+    for h in heights.iter().filter(|h| **h <= median) {
         *bins.entry(h.floor() as i32).or_default() += 1;
     }
     let mut raised_to_disc = false;
@@ -788,7 +794,10 @@ pub fn estimate_region(points: &[Vec3], config: &TurntableConfig) -> Option<Turn
         let top = layer.iter().sum::<f32>() / layer.len() as f32;
         let standing = heights.iter().filter(|h| **h > top + margin).count();
         let n = heights.len();
-        if peak * 10 >= n && layer.len() * 4 >= n && standing * 10 >= n * 3 {
+        // Standing share 25%, not 30%: a single small object on a large disc stands at
+        // ~28% of the cluster (simulator single-vase scene) and was refused, leaving the
+        // plane on the table under the disc.
+        if peak * 10 >= n && layer.len() * 4 >= n && standing * 4 >= n {
             offset += top;
             raised_to_disc = true;
             object = object.into_iter().map(|(p, h)| (p, h - top)).filter(|(_, h)| *h > margin).collect();
@@ -803,6 +812,7 @@ pub fn estimate_region(points: &[Vec3], config: &TurntableConfig) -> Option<Turn
     //    keeps exactly the points the sensor-frame crop kept (height and radius from the
     //    axis are rotation invariants), and still follows the object when the scanner moves.
     let centroid_2d = object.iter().map(|(p, _)| flat(*p)).sum::<Vec2>() / object.len() as f32;
+    let mut centred_on_disc = false;
     let centre_2d = if raised_to_disc {
         let rim: Vec<Vec2> = points
             .iter()
@@ -810,7 +820,13 @@ pub fn estimate_region(points: &[Vec3], config: &TurntableConfig) -> Option<Turn
             .filter(|(_, h)| h.abs() <= 2.0)
             .map(|(p, _)| flat(p))
             .collect();
-        disc_circle_center(&rim, centroid_2d).unwrap_or(centroid_2d)
+        match disc_circle_center(&rim, centroid_2d) {
+            Some(c) => {
+                centred_on_disc = true;
+                c
+            }
+            None => centroid_2d,
+        }
     } else {
         centroid_2d
     };
@@ -820,9 +836,21 @@ pub fn estimate_region(points: &[Vec3], config: &TurntableConfig) -> Option<Turn
     let mut tops: Vec<f32> = object.iter().map(|(_, h)| *h).collect();
     tops.sort_by(f32::total_cmp);
     let top = tops[(tops.len() * 98 / 100).min(tops.len() - 1)];
-    let radius = config
-        .radius_mm
-        .unwrap_or_else(|| (extent * config.radius_factor + config.auto_margin_mm).min(config.max_radius_mm));
+    // On the disc's true axis the object's radial extent is rotation-invariant, so a tight
+    // factor suffices — and it matters: the generous factor's cylinder (extent 115 mm →
+    // 198 mm radius in the simulator scene) sweeps the static wall behind the turntable
+    // into the crop, whose points then anchor ICP to the static scene and lag the turn
+    // until tracking diverges at fast sway (measured: 30°/45-frame sway lost at frame 63
+    // with radius 172 mm, tracked throughout at ~123 mm, the wall at 160 mm excluded).
+    // Around an unfitted centroid the generous factor still covers the centre offset and
+    // the unseen side.
+    let radius = config.radius_mm.unwrap_or_else(|| {
+        if centred_on_disc {
+            (extent * 1.15 + 10.0).min(config.max_radius_mm)
+        } else {
+            (extent * config.radius_factor + config.auto_margin_mm).min(config.max_radius_mm)
+        }
+    });
     let height = config.height_mm.unwrap_or(top + config.auto_margin_mm);
     let center = u_axis * centre_2d.x + v_axis * centre_2d.y + normal * offset;
     Some(TurntableRegion { normal, offset, center, radius_mm: radius, height_mm: height, plane_margin_mm: margin })

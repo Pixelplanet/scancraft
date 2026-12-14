@@ -700,19 +700,25 @@ fn shade_rgb(hit: Option<RayHit>, y: u32, height: u32, scene: &SceneState) -> [u
             let glaze = (h.pos.z * 0.14).sin() * 0.5 + 0.5;
             let mut base = Vec3::new(196.0 + 28.0 * glaze, 92.0 + 24.0 * (1.0 - glaze), 60.0 + 16.0 * glaze);
             if scene.smooth_textured_vase {
-                // Material texture in the turntable frame (`h.pos`): a checker of 10-degree
-                // sectors by 9 mm bands with a hashed shade, some cells near-black. Its
-                // corners turn with the part — they are what colour features can track the
-                // turn by when the surface itself is rotationally symmetric.
+                // Material texture in the turntable frame (`h.pos`): dark speckle dots on a
+                // 7 mm (arc × height) grid, centres jittered per cell by hash. The dots turn
+                // with the part — they are what colour features can track the turn by when
+                // the surface itself is rotationally symmetric.
                 let angle = h.pos.y.atan2(h.pos.x);
-                let sector = (((angle + std::f32::consts::PI) / (2.0 * std::f32::consts::PI)) * 36.0).floor() as i64;
-                let band = (h.pos.z / 9.0).floor() as i64;
-                let mut hash = (sector as u64).wrapping_mul(0x9E37_79B9) ^ (band as u64).wrapping_mul(0x85EB_CA6B);
+                let u = angle * 38.0;
+                let cell_u = (u / 7.0).floor() as i64;
+                let cell_z = (h.pos.z / 7.0).floor() as i64;
+                let mut hash = (cell_u as u64).wrapping_mul(0x9E37_79B9) ^ (cell_z as u64).wrapping_mul(0x85EB_CA6B);
                 hash ^= hash >> 13;
                 hash = hash.wrapping_mul(0xC2B2_AE35);
                 hash ^= hash >> 16;
-                let shade = 0.35 + 0.75 * ((hash % 1000) as f32 / 1000.0);
-                base *= shade;
+                if hash % 4 != 0 {
+                    let cu = cell_u as f32 * 7.0 + ((hash % 1000) as f32 / 1000.0) * 7.0;
+                    let cz = cell_z as f32 * 7.0 + (((hash / 1000) % 1000) as f32 / 1000.0) * 7.0;
+                    if (u - cu).powi(2) + (h.pos.z - cz).powi(2) < 2.4f32.powi(2) {
+                        base *= 0.22;
+                    }
+                }
             }
             base
         }
