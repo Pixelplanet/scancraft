@@ -60,6 +60,8 @@ fn run_blank(tracking: TrackingMode, frames: u64, motion: MockMotion, turntable_
     let mut recovering = 0usize;
     let mut last = Transform::default();
     let (mut final_rot, mut final_trans) = (0.0f32, 0.0f32);
+    let mut bad_fused = Vec::new();
+    let mut first_fused_after_gap = None;
     for i in 1..=frames {
         if blank.is_some_and(|(a, b)| (a..=b).contains(&i)) {
             continue; // dropped frames never reach the pipeline
@@ -94,7 +96,19 @@ fn run_blank(tracking: TrackingMode, frames: u64, motion: MockMotion, turntable_
         prev_want = Some(want);
         final_rot = want.rotation.angle_between(got.rotation).to_degrees();
         final_trans = (want.translation - got.translation).length();
+        if blank.is_some() && status.keyframe.is_some() {
+            if final_rot >= 2.5 || final_trans >= 8.0 {
+                bad_fused.push((i, final_rot, final_trans));
+            }
+            if blank.is_some_and(|(_, end)| i > end) {
+                first_fused_after_gap.get_or_insert(i);
+            }
+        }
         last = got;
+    }
+    assert!(bad_fused.is_empty(), "fused frames exceed 2.5 deg / 8 mm: {bad_fused:?}");
+    if let Some((_, end)) = blank {
+        assert_eq!(first_fused_after_gap, Some(end + 2), "fusion resumes on the next good frame");
     }
     // Fused points in the turntable frame.
     let (t0, p0) = first.expect("tracking started");

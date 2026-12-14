@@ -133,23 +133,11 @@ pub trait DepthSource: Send {
     fn set_tracker_lost(&mut self, _lost_frames: usize) {}
     /// The tracker re-located on the previous frame and this frame must confirm it
     /// (`Tracker::has_unconfirmed`): a cropping source uses the (re-located) predicted pose
-    /// as-is and keeps its crop widened instead of dead-reckoning or dropping it, so a
-    /// confirming frame is always cropped before it can be fused. Ignored by other sources.
+    /// as-is so the confirming frame can align against the model. Ignored by other sources.
     fn set_tracker_unconfirmed(&mut self, _unconfirmed: bool) {}
-    /// True if this frame followed a delivery gap (dropped frames between the
-    /// previous fed frame and this one, read from timestamps): the predicted pose
-    /// lags the truth by the gap's motion. Turntable capture uses it to mark the
-    /// frame uncertain; the pipeline discards a keyframe fused on such a frame
-    /// after a long gap (see the long-loss gate in `run_with`).
-    fn delivery_gap_now(&self) -> bool {
-        false
-    }
-    /// Turntable capture with measured table-marker motion: the crop decision is
-    /// then exact (sensor frame), so a strong fixed pose's visibility conflict is
-    /// meaningful and the pipeline gates its fusion on it. Without measured
-    /// motion the crop is the tracker's own one-step guess and a marker fixed
-    /// pose must not be refused for disagreeing with it (review L10, run 2).
-    fn fixed_conflict_gate_enabled(&self) -> bool {
+    /// The current geometry used the tighter turntable recovery crop. Register
+    /// it for motion only, even when the pose is accepted.
+    fn turntable_recovery_only(&self) -> bool {
         false
     }
     /// Turntable capture: the capture volume in the tracker (object) frame plus the predicted
@@ -955,7 +943,11 @@ impl PassPipeline {
             _ => self.depth.process(frame),
         };
         drop(_s);
+        let recovery_only = self.depth.turntable_recovery_only();
         if keep_repeat {
+            if recovery_only {
+                return None;
+            }
             // A new depth image between two IR pairs: placed with the next marker pose too.
             if let (Some(g), Some((pose, ir_ms)), Some(offset)) =
                 (geometry, self.last_fixed, self.timing.as_ref().and_then(|t| t.repeat_offset_ms))
@@ -1025,22 +1017,13 @@ impl PassPipeline {
         // Locating by markers (Continue Pass, Same Position with the set-up's markers): only a
         // fixed marker pose places the scanner, never a surface fit of a partial view.
         let waits_for_map = waits_for_map || (self.pose_leads && tracker.is_locating() && !fixed);
-        let deferred_fixed = defer && fixed && !waits_for_map;
         // Turntable capture: a strong fixed pose from colour features must pass the
         // tracker's visibility-conflict check before it is fused, so a pose taken
-        // from the static background cannot enter the model as "no motion". Marker
-        // fixed poses are gated only with measured table-marker motion (the crop
-        // decision is then exact); without it they must not be refused for
-        // disagreeing with the tracker's own one-step crop guess (review L10).
-        let in_turntable = self.depth.turntable_object_volume().is_some();
-        let gate = in_turntable && (self.pose.as_ref().is_some_and(|p| p.is_colour()) || self.depth.fixed_conflict_gate_enabled());
+        // from the static background cannot enter the model as "no motion".
+        let gate = self.depth.turntable_object_volume().is_some() && self.pose.as_ref().is_some_and(|p| p.is_colour());
         tracker.set_fixed_conflict_gate(gate);
-        // First frame back after a long loss/gap (review M6, run 2): its pose may
-        // still be catching up from a stale guess, so it may track but must not
-        // fuse — a keyframe stored from it is discarded below (the accepted pose
-        // stands; the next frame fuses at the settled pose). Captured before this
-        // frame is registered: `lost_before` is the tracker's count coming in.
-        let lost_before = tracker.lost_frames();
+        let fuse = fuse && !recovery_only && !self.depth.turntable_recovery_only();
+        let deferred_fixed = defer && fixed && !waits_for_map && fuse;
         if defer && !deferred_fixed {
             // No marker pose to place the waiting frames with: they go where the last motion
             // takes them, before this frame is handled as before.
@@ -1065,20 +1048,6 @@ impl PassPipeline {
         };
         drop(_s);
         let mut status = status;
-        // Long-loss gate (review M6, run 2): the first frame back after a long
-        // loss in turntable capture may track/re-locate but must not fuse —
-        // discard a keyframe stored from it (the accepted pose stands; the next
-        // frame fuses normally at the settled pose). A confirming frame after
-        // re-location and a direct acceptance after a delivery gap keep their
-        // keyframe: it is the bridge the tracker converges along frame by frame,
-        // and discarding it strands the next frame against the pre-loss model
-        // (measured on the blanked-stretch recovery, run 2).
-        if in_turntable && lost_before >= 15 {
-            if let Some(id) = status.keyframe {
-                tracker.discard_from(id);
-                status.keyframe = None;
-            }
-        }
         let _s = scancraft_core::prof::span("pl.after");
         status.laser_calibrating = self.depth.calibrating();
         status.laser_faint = self.depth.too_faint();
