@@ -192,6 +192,10 @@ impl PoseEstimator for ColorPoseEstimator {
 mod tests {
     use super::*;
     use glam::{Quat, Vec3};
+    use crate::{pipeline_for, DepthSource, OnDeviceDepth, TurntableRegion};
+    use scancraft_core::{DepthMap, PinholeIntrinsics};
+    use scancraft_driver::{ScanConfig, TrackingMode};
+    use scancraft_slam::Tracker;
 
     fn region() -> crate::TurntableRegion {
         crate::TurntableRegion { normal: Vec3::Z, offset: 0.0, center: Vec3::ZERO, radius_mm: 100.0, height_mm: 100.0, plane_margin_mm: 3.0 }
@@ -199,6 +203,91 @@ mod tests {
 
     fn rz(deg: f32) -> Transform {
         Transform::from_rotation_translation(Quat::from_rotation_z(deg.to_radians()), Vec3::ZERO)
+    }
+
+    #[test]
+    fn conflicted_fixed_colour_pose_cannot_move_or_record_the_pass() {
+        use scancraft_driver::mock::{MockDevice, MockMotion};
+        use std::sync::{Arc, Mutex};
+
+        struct VolumeDepth(OnDeviceDepth);
+        impl DepthSource for VolumeDepth {
+            fn name(&self) -> &'static str { "test depth" }
+            fn process(&mut self, frame: &SensorFrame) -> Option<FrameGeometry> {
+                self.0.process(frame)
+            }
+            fn turntable_object_volume(&self) -> Option<(TurntableRegion, Transform)> {
+                Some((region(), Transform::default()))
+            }
+        }
+
+        // Supply a deterministic strong pose while exercising the real estimator's pending
+        // observation and both of its pipeline verdict paths.
+        struct FixedColour {
+            estimator: Arc<Mutex<ColorPoseEstimator>>,
+            observation: SensorFrame,
+        }
+        impl PoseEstimator for FixedColour {
+            fn name(&self) -> &'static str { "test colour" }
+            fn is_colour(&self) -> bool { true }
+            fn estimate(&mut self, frame: &SensorFrame, _: &FrameGeometry, last: &Transform) -> Option<PoseHint> {
+                if frame.color.is_some() {
+                    self.estimator.lock().unwrap().estimate(&self.observation, &FrameGeometry::default(), last);
+                }
+                let pose = match frame.frame_index {
+                    2 | 4 => Transform::from_translation(Vec3::X * 4.0),
+                    3 => Transform::from_rotation_translation(Quat::from_rotation_x(0.05), Vec3::X * 15.0),
+                    _ => Transform::default(),
+                };
+                Some(PoseHint { pose, kind: HintKind::Fixed })
+            }
+            fn observe(&mut self, frame: &SensorFrame, status: &TrackingStatus) {
+                self.estimator.lock().unwrap().observe(frame, status);
+            }
+            fn observe_recovery(&mut self, frame: &SensorFrame, status: &TrackingStatus) {
+                self.estimator.lock().unwrap().observe_recovery(frame, status);
+            }
+        }
+
+        let config = ScanConfig { tracking: TrackingMode::Color, ..ScanConfig::default() };
+        let mock = MockDevice::scan_frame(&config, &MockMotion::default(), 10);
+        let mut pipeline = pipeline_for(&config, 150.0, 400.0).unwrap();
+        pipeline.depth = Box::new(VolumeDepth(OnDeviceDepth::new(150.0, 400.0)));
+        let estimator = Arc::new(Mutex::new(ColorPoseEstimator::new(150.0, 600.0)));
+        pipeline.pose = Some(Box::new(FixedColour { estimator: estimator.clone(), observation: mock.clone() }));
+        let mut tracker = Tracker::new();
+        let k = PinholeIntrinsics { fx: 80.0, fy: 80.0, cx: 32.0, cy: 24.0 };
+        let frame = |index| {
+            let has_box = index != 3;
+            let data = (0..48).flat_map(|y| (0..64).map(move |x| {
+                if has_box && (15..50).contains(&x) && (10..39).contains(&y) { 27000 } else { 30000 }
+            })).collect();
+            let mut frame = SensorFrame::new(index, index * 66);
+            frame.depth = Some(DepthMap::new(64, 48, 0.01, data).with_intrinsics(k));
+            if index >= 3 {
+                frame.color = mock.color.clone();
+            }
+            frame
+        };
+
+        pipeline.process(&frame(1), &mut tracker).unwrap();
+        pipeline.process(&frame(2), &mut tracker).unwrap();
+        let pose = tracker.current_pose;
+        let predicted = tracker.predicted_pose();
+        assert_ne!(pose.translation, predicted.translation);
+        let status = pipeline.process(&frame(3), &mut tracker).unwrap();
+        assert!(status.visibility_conflict > 0.12, "{status:?}");
+        assert!(status.keyframe.is_none());
+        let bad_pose = tracker.current_pose.translation != pose.translation;
+        let bad_velocity = tracker.predicted_pose().translation != predicted.translation;
+        let bad_reference = estimator.lock().unwrap().tracker.keyframe_count();
+        let bad_recording = pipeline.color.as_ref().unwrap().keyframes().len();
+        assert_eq!((bad_pose, bad_velocity, bad_reference, bad_recording), (false, false, 0, 0));
+        pipeline.process(&frame(4), &mut tracker).unwrap();
+        assert_eq!(estimator.lock().unwrap().tracker.keyframe_count(), 1);
+        let rgb = pipeline.take_new_rgb_keyframes();
+        assert_eq!(rgb.len(), 1);
+        assert_eq!(rgb[0].depth_frame_index, 4);
     }
 
     #[test]

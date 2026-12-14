@@ -575,9 +575,8 @@ pub struct Tracker {
     /// Frames tried while locating, to try a different handful of keyframes on each.
     locate_attempts: usize,
     /// When set (turntable capture with a colour estimator), a fixed pose whose depth
-    /// visibility conflict exceeds `config.max_visibility_conflict` is followed but not
-    /// fused: a strong colour pose taken from the static background must never enter the
-    /// model as "no motion". `None` (the default) leaves fixed poses ungated, as before.
+    /// visibility conflict exceeds `config.max_visibility_conflict` is rejected.
+    /// This keeps strong poses taken from static background out of the model.
     fixed_conflict_limit: Option<f32>,
 }
 
@@ -720,7 +719,8 @@ impl Tracker {
     }
 
     /// The pose the next frame is expected at: the last accepted pose moved by the last step
-    /// (the constant-velocity guess registration starts from). While lost the velocity is zero.
+    /// (the constant-velocity guess registration starts from). Geometric loss clears the
+    /// step. A refused fixed colour pose leaves the last accepted step intact.
     pub fn predicted_pose(&self) -> Transform {
         compose(&self.velocity, &self.current_pose)
     }
@@ -744,9 +744,8 @@ impl Tracker {
     }
 
     /// Turntable colour hand-over gate: while `on`, a fixed pose with a visibility conflict
-    /// above `max_visibility_conflict` is followed but never fused (see the field). The
-    /// pipeline sets this per frame from whether a turntable capture volume is in force;
-    /// handheld passes leave it off.
+    /// above `max_visibility_conflict` is reported as lost. The pipeline enables
+    /// this when it uses a turntable capture volume with a colour estimator.
     pub fn set_fixed_conflict_gate(&mut self, on: bool) {
         self.fixed_conflict_limit = on.then_some(self.config.max_visibility_conflict);
     }
@@ -1351,22 +1350,22 @@ impl Tracker {
         let Some(PoseHint { pose, .. }) = self.hint else { return self.status(0, 0.0, 0.0, None, false) };
         let _s = scancraft_core::prof::span("slam.apply_fixed_pose");
         let conflict = depth.map_or(0.0, |(d, k)| self.visibility_conflict(&pose, d, k));
-        // Dense marker-placed depth: a pose that sees through the model is followed, not fused.
-        // The turntable colour gate (`fixed_conflict_limit`) applies the same refusal to
-        // strong colour poses: one taken from the static desk would otherwise be fused as
-        // "no motion" and poison the model the tracker then locks onto.
+        if !self.pose_led && self.fixed_conflict_limit.is_some_and(|m| conflict > m) {
+            self.lost_frames += 1;
+            self.state = TrackingState::Lost;
+            return self.status(source.len(), f32::INFINITY, conflict, None, false);
+        }
+        // Dense marker-placed depth: a pose that sees through the model is followed
+        // without fusing it.
         let refused_dense = keep && !self.pose_led && self.config.dense_marker.as_ref().is_some_and(|r| conflict > r.max_conflict);
-        let refused = refused_dense || (keep && !self.pose_led && self.fixed_conflict_limit.is_some_and(|m| conflict > m));
         // A track-only frame takes nothing from the model either: no carving. In a pass with
         // `DepthTiming` the same depth is registered again where it is placed (one carve per
         // frame, as `carve_unconfirmed` counts misses), and frames too fast to fuse or kept out
         // by the live AI mask must not carve at all.
-        // Only the dense-marker refusal carves; a colour pose refused by the gate is simply
-        // not fused (carving at its pose could eat model surfels).
         if refused_dense && !self.track_only {
             self.carve_unconfirmed(&pose, depth);
         }
-        let keep = keep && !refused;
+        let keep = keep && !refused_dense;
         let step = compose(&pose, &self.current_pose.inverse());
         self.velocity = if self.recovery_only || self.lost_frames > 0 || self.unconfirmed.is_some() {
             Transform::default()
@@ -2514,7 +2513,7 @@ mod tests {
 
     /// M3 (slam side): with the fixed-conflict gate on (turntable colour hand-over), a
     /// strong fixed pose whose depth contradicts the model (the box is not in the plain-wall
-    /// depth) is followed but not fused; with the gate off the same pose is stored.
+    /// depth) is rejected; with the gate off the same pose is stored.
     #[test]
     fn fixed_pose_behind_a_visibility_conflict_is_not_fused_when_the_gate_is_on() {
         let run = |gate: bool| {
@@ -2529,7 +2528,8 @@ mod tests {
         };
         let (gated, gated_kf) = run(true);
         assert!(gated.visibility_conflict > 0.12, "conflict {}", gated.visibility_conflict);
-        assert_eq!(gated.state, TrackingState::Tracking, "the pose is followed");
+        assert_eq!(gated.state, TrackingState::Lost);
+        assert_eq!(gated.current_pose, Transform::default());
         assert!(gated.keyframe.is_none() && gated_kf == 1, "but nothing is fused: keyframe {:?}, {gated_kf} keyframes", gated.keyframe);
         let (ungated, ungated_kf) = run(false);
         assert!(ungated.keyframe.is_some() && ungated_kf == 2, "without the gate the same fixed pose is stored");
