@@ -21,22 +21,30 @@ use scancraft_slam::{HintKind, PoseHint, Tracker, TrackingState};
 /// any frame is used, so a small object or a narrow depth window is not refused.
 pub const MIN_DOT_POINTS_TO_START: usize = 1500;
 
+/// Turntable capture volume for the dot depth: the region in the inner tracker's frame (the
+/// sensor frame the outer filter found it in — the inner world starts there) with this
+/// frame's predicted pose. Shared between [`DotsPose`] and [`DotsDepth`].
+type DotVolume = Arc<std::sync::Mutex<Option<(crate::TurntableRegion, Transform)>>>;
+
 /// Dense depth from the frame's dot pair (host stereo, as VCSEL Rapid).
 pub struct DotsDepth {
     pub stereo: scancraft_stereo::StereoDepth,
     /// Frames with fewer points give no geometry (0: every frame counts). Shared with
     /// [`DotsPose`], which lowers it once its tracker has a model.
     min_points: Arc<AtomicUsize>,
+    /// Turntable crop (see [`DotVolume`]); `None` outside turntable capture.
+    volume: DotVolume,
 }
 
 impl DotsDepth {
     /// Every frame with dot depth counts.
     pub fn new(min_mm: f32, max_mm: f32) -> Self {
-        Self::gated(min_mm, max_mm, Arc::new(AtomicUsize::new(0)))
+        Self::gated(min_mm, max_mm, Arc::new(AtomicUsize::new(0))).0
     }
 
-    fn gated(min_mm: f32, max_mm: f32, min_points: Arc<AtomicUsize>) -> Self {
-        Self { stereo: scancraft_stereo::StereoDepth::new(scancraft_stereo::StereoDepthConfig::new(min_mm, max_mm)), min_points }
+    fn gated(min_mm: f32, max_mm: f32, min_points: Arc<AtomicUsize>) -> (Self, DotVolume) {
+        let volume: DotVolume = Arc::new(std::sync::Mutex::new(None));
+        (Self { stereo: scancraft_stereo::StereoDepth::new(scancraft_stereo::StereoDepthConfig::new(min_mm, max_mm)), min_points, volume: volume.clone() }, volume)
     }
 }
 
@@ -45,9 +53,42 @@ impl DepthSource for DotsDepth {
         "dot-pattern stereo"
     }
 
+    fn set_predicted_pose(&mut self, pose: Option<Transform>) {
+        if let Some(pose) = pose {
+            if let Ok(mut v) = self.volume.lock() {
+                if let Some((_, p)) = v.as_mut() {
+                    *p = pose;
+                }
+            }
+        }
+    }
+
+    fn turntable_object_volume(&self) -> Option<(crate::TurntableRegion, Transform)> {
+        self.volume.lock().ok().and_then(|v| *v)
+    }
+
     fn process(&mut self, frame: &SensorFrame) -> Option<FrameGeometry> {
         let depth = self.stereo.compute(frame.dots.as_ref()?)?;
         let cloud = depth.to_point_cloud(self.stereo.config.min_mm, self.stereo.config.max_mm);
+        // Turntable: the inner tracker (and the colour features inside it) must follow the
+        // object, not the static desk the dot pair sees. Cut cloud and depth to the volume
+        // at the predicted pose; the inner colour estimator is handed the same volume by
+        // the inner pipeline (`turntable_object_volume` above) and masks again, harmlessly.
+        let volume = self.volume.lock().ok().and_then(|v| *v);
+        let (cloud, depth) = match volume {
+            Some((region, predicted)) => {
+                let cloud = scancraft_core::PointCloud::from_points(
+                    cloud
+                        .points
+                        .iter()
+                        .copied()
+                        .filter(|p| region.contains(predicted.transform_point3(glam::Vec3::from(p.position))))
+                        .collect(),
+                );
+                (cloud, crate::turntable::mask_depth_to_volume(&depth, &region, &predicted))
+            }
+            None => (cloud, depth),
+        };
         (!cloud.is_empty() && cloud.len() >= self.min_points.load(Ordering::Relaxed)).then(|| FrameGeometry { cloud, depth: Some(depth) })
     }
 }
@@ -61,6 +102,11 @@ pub struct DotsPose {
     min_points: Arc<AtomicUsize>,
     /// State of the inner tracker for the last frame (for diagnostics).
     pub last_state: Option<TrackingState>,
+    /// Turntable capture volume in the sensor frame the outer filter found it in (the inner
+    /// tracker's world starts in that frame); `None` outside turntable capture.
+    sensor_region: Option<crate::TurntableRegion>,
+    /// The crop handed to the inner depth source each frame (shared with it).
+    volume: DotVolume,
 }
 
 impl DotsPose {
@@ -68,8 +114,8 @@ impl DotsPose {
     pub fn new(min_mm: f32, max_mm: f32, color: bool) -> Self {
         let pose: Option<Box<dyn PoseEstimator>> = if color { Some(Box::new(crate::color::ColorPoseEstimator::new(min_mm, max_mm))) } else { None };
         let min_points = Arc::new(AtomicUsize::new(MIN_DOT_POINTS_TO_START));
-        let depth = Box::new(DotsDepth::gated(min_mm, max_mm, min_points.clone()));
-        Self { inner: PassPipeline { depth, pose, color: None, auto: None, exported_rgb_keyframes: 0, withhold_pose: false, pose_leads: false, timing: None, dense_marker: None, pending: Vec::new(), last_fixed: None, previous_fixed: None, deferred_keyframes: Vec::new() }, tracker: Tracker::new(), min_points, last_state: None }
+        let (depth, volume) = DotsDepth::gated(min_mm, max_mm, min_points.clone());
+        Self { inner: PassPipeline { depth: Box::new(depth), pose, color: None, auto: None, exported_rgb_keyframes: 0, withhold_pose: false, pose_leads: false, timing: None, dense_marker: None, pending: Vec::new(), last_fixed: None, previous_fixed: None, deferred_keyframes: Vec::new() }, tracker: Tracker::new(), min_points, last_state: None, sensor_region: None, volume }
     }
 }
 
@@ -78,7 +124,19 @@ impl PoseEstimator for DotsPose {
         "dot pattern"
     }
 
+    fn set_turntable_region(&mut self, region: Option<&crate::TurntableRegion>) {
+        self.sensor_region = region.copied();
+    }
+
     fn estimate(&mut self, frame: &SensorFrame, _geometry: &FrameGeometry, _last_pose: &Transform) -> Option<PoseHint> {
+        // Turntable: crop the inner dot depth to the object volume (in the inner tracker's
+        // frame, at its predicted pose) so neither its geometry nor its colour features
+        // follow the static desk. While the inner tracker locates in a seeded model its
+        // poses are not in that frame, so no crop is trusted then.
+        let crop = if self.tracker.is_locating() { None } else { self.sensor_region.map(|r| (r, self.tracker.predicted_pose())) };
+        if let Ok(mut v) = self.volume.lock() {
+            *v = crop;
+        }
         let status = self.inner.process(frame, &mut self.tracker);
         let started = self.tracker.keyframes().iter().any(|k| !k.discarded);
         self.min_points.store(if started { 0 } else { MIN_DOT_POINTS_TO_START }, Ordering::Relaxed);

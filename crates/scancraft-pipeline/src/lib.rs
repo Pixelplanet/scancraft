@@ -117,6 +117,18 @@ pub trait DepthSource: Send {
     /// volume was found (sensor_then <- sensor_now, from the static table's markers), so the
     /// volume stays on the turntable. Ignored by other sources.
     fn set_sensor_motion(&mut self, _motion: Option<Transform>) {}
+    /// The pose the next frame is expected at (tracker world <- sensor, the constant-velocity
+    /// guess registration starts from), given before [`process`](Self::process) so a source that
+    /// selects its own volume (turntable) can crop in the object frame even with a moving
+    /// scanner. `None` while the tracker is locating in an existing model: its pose is not yet
+    /// in that model's frame, so no predicted crop is trusted then.
+    fn set_predicted_pose(&mut self, _pose: Option<Transform>) {}
+    /// Turntable capture: the capture volume in the tracker (object) frame plus the predicted
+    /// pose for this frame, so a pose estimator can keep only features on the object. `None`
+    /// before the volume is found, while locating, and for other sources.
+    fn turntable_object_volume(&self) -> Option<(TurntableRegion, Transform)> {
+        None
+    }
     /// Deferred stripes must pass either the fixed object crop or the
     /// sensor-motion-compensated volume before registration.
     fn needs_line_crop(&self) -> bool { false }
@@ -368,6 +380,10 @@ pub trait PoseEstimator: Send {
     /// given before every frame. The marker tracker tells the turntable's markers from the
     /// table's by it ([`scancraft_markers::split`]).
     fn set_turntable_region(&mut self, _region: Option<&TurntableRegion>) {}
+    /// Turntable capture: the capture volume in the tracker (object) frame plus this frame's
+    /// predicted pose, given before [`estimate`](Self::estimate) so the estimator can restrict
+    /// its features to the object (colour features, the dot pattern). The default ignores it.
+    fn set_turntable_volume(&mut self, _volume: Option<(TurntableRegion, Transform)>) {}
     /// Turntable capture: sensor_then <- sensor_now measured by markers on the static table
     /// (`None` if this estimator does not see them).
     fn scene_motion(&self) -> Option<Transform> {
@@ -885,6 +901,9 @@ impl PassPipeline {
             return None;
         }
         let pose_led = self.depth.pose_led();
+        // The turntable filter crops with the predicted pose (object frame); while the tracker
+        // locates in an existing model that pose is not in the model's frame yet.
+        self.depth.set_predicted_pose(if tracker.is_locating() { None } else { Some(tracker.predicted_pose()) });
         let mut prepared = prepared;
         let _s = scancraft_core::prof::span("pl.geometry");
         let geometry = match prepared.as_mut() {
@@ -922,6 +941,7 @@ impl PassPipeline {
         let region = self.depth.turntable_region();
         let hint = self.pose.as_mut().filter(|_| !withheld).and_then(|p| {
             p.set_turntable_region(region.as_ref());
+            p.set_turntable_volume(self.depth.turntable_object_volume());
             let pose_prepared = prepared.as_mut().and_then(|pf| pf.pose.take());
             p.estimate_prepared(frame, &geometry, &tracker.current_pose, pose_prepared)
         });
@@ -1115,6 +1135,7 @@ impl PassPipeline {
         // Turntable capture: the depth's first frames still find the turntable, so the table's
         // markers can be told from the turntable's (nothing is fused).
         if self.depth.selects_volume() && self.depth.turntable_region().is_none() {
+            self.depth.set_predicted_pose(if tracker.is_locating() { None } else { Some(tracker.predicted_pose()) });
             let _ = self.depth.process(frame);
         }
         let region = self.depth.turntable_region();

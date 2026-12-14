@@ -100,11 +100,20 @@ pub struct TurntableFilter {
     /// Held scanner: sensor_then <- sensor_now since the region was found
     /// ([`DepthSource::set_sensor_motion`]); `None`: not measured (no table markers).
     motion: Option<scancraft_core::Transform>,
+    /// The capture volume in the tracker (object) frame, anchored when the region was found:
+    /// points are tested there with this frame's predicted pose, so the volume stays on the
+    /// turntable when the scanner moves without table markers. `None` if the region was found
+    /// while the tracker was locating (its poses were not in the object frame then): the
+    /// sensor-motion crop above is the fallback, as before.
+    object_region: Option<TurntableRegion>,
+    /// This frame's predicted pose (world <- sensor) from the tracker
+    /// ([`DepthSource::set_predicted_pose`]); `None` while locating or before it is given.
+    predicted_pose: Option<scancraft_core::Transform>,
 }
 
 impl TurntableFilter {
     pub fn new(inner: Box<dyn DepthSource>, config: TurntableConfig) -> Self {
-        Self { inner, config, region: None, defer_lines: false, line_region: None, platter: Vec::new(), line_anchor: None, crop_from_table: None, pool: Vec::new(), pooled_frames: 0, motion: None }
+        Self { inner, config, region: None, defer_lines: false, line_region: None, platter: Vec::new(), line_anchor: None, crop_from_table: None, pool: Vec::new(), pooled_frames: 0, motion: None, object_region: None, predicted_pose: None }
     }
 
     pub fn defer_lines(&mut self) {
@@ -206,6 +215,9 @@ impl TurntableFilter {
     /// Uses a known capture volume instead of estimating one (e.g. adjusted by the user).
     pub fn with_region(mut self, region: TurntableRegion) -> Self {
         self.region = Some(region);
+        // No tracker pose is known for a preset region: it stands in the sensor frame it was
+        // given in, which callers that crop with a pose of their own keep using.
+        self.object_region = None;
         self
     }
 
@@ -217,10 +229,23 @@ impl TurntableFilter {
     /// The capture volume in the current sensor frame's terms: `contains` for a point of this
     /// frame (the region moved by the sensor's motion since it was found).
     fn keeps(&self, region: &TurntableRegion, p: Vec3) -> bool {
+        // Object frame first: the volume is fixed in the tracker frame, this frame's points
+        // reach it through the predicted pose (the guess registration starts from). The volume
+        // is generous (radius/height margins), and the turntable axis does not move in the
+        // object frame, so a one-step prediction error costs a few mm of margin, not the part.
+        if let (Some(obj), Some(pred)) = (self.object_region, self.predicted_pose) {
+            return obj.contains(pred.transform_point3(p));
+        }
         match &self.motion {
             Some(m) => region.contains(m.transform_point3(p)),
             None => region.contains(p),
         }
+    }
+
+    /// The volume in the object frame plus this frame's predicted pose, for pose estimators
+    /// that must keep their features on the object (colour, dots).
+    fn object_volume(&self) -> Option<(TurntableRegion, scancraft_core::Transform)> {
+        Some((self.object_region?, self.predicted_pose?))
     }
 }
 
@@ -235,6 +260,14 @@ impl DepthSource for TurntableFilter {
 
     fn set_sensor_motion(&mut self, motion: Option<scancraft_core::Transform>) {
         self.motion = motion;
+    }
+
+    fn set_predicted_pose(&mut self, pose: Option<scancraft_core::Transform>) {
+        self.predicted_pose = pose;
+    }
+
+    fn turntable_object_volume(&self) -> Option<(TurntableRegion, scancraft_core::Transform)> {
+        self.object_volume()
     }
 
     fn needs_line_crop(&self) -> bool { self.defer_lines }
@@ -361,13 +394,21 @@ impl TurntableFilter {
             self.pool.clear();
             self.pooled_frames = 0;
             match &self.region {
-                Some(r) => log::info!(
-                    "turntable: plane normal {:.2?}, centre {:.1?}, radius {:.0} mm, height {:.0} mm",
-                    r.normal,
-                    r.center,
-                    r.radius_mm,
-                    r.height_mm
-                ),
+                Some(r) => {
+                    log::info!(
+                        "turntable: plane normal {:.2?}, centre {:.1?}, radius {:.0} mm, height {:.0} mm",
+                        r.normal,
+                        r.center,
+                        r.radius_mm,
+                        r.height_mm
+                    );
+                    // Anchor the volume in the object (tracker) frame once, with the pose
+                    // predicted for the frame that found it. A fresh tracker stands at
+                    // identity here, so it is the pooled sensor frame; while locating no
+                    // pose is trusted (`predicted_pose: None`), there is no anchor and
+                    // `keeps` falls back to the sensor-motion crop as before.
+                    self.object_region = self.predicted_pose.map(|p| region_in_frame(*r, &p));
+                }
                 None => {
                     log::warn!("turntable: no table plane with an object on it found yet");
                     return None;
@@ -377,8 +418,56 @@ impl TurntableFilter {
         if self.defer_lines {
             return Some(geometry);
         }
-        Some(FrameGeometry { cloud: self.crop_unplaced_lines(&geometry.cloud), depth: geometry.depth })
+        let cloud = self.crop_unplaced_lines(&geometry.cloud);
+        // The depth image feeds the tracker's visibility check and colour features: cut it to
+        // the same volume, so neither sees the static desk/wall as free space or features.
+        let depth = geometry.depth.map(|d| match self.object_volume() {
+            Some((region, pred)) => mask_depth_to_volume(&d, &region, &pred),
+            None => d,
+        });
+        Some(FrameGeometry { cloud, depth })
     }
+}
+
+/// The capture volume with its plane/axis moved by `pose` (world <- sensor): plane
+/// `n.p = off` becomes `(R n).p = off + (R n).t`, the centre moves rigidly. Radius and
+/// height are unchanged.
+pub fn region_in_frame(region: TurntableRegion, pose: &scancraft_core::Transform) -> TurntableRegion {
+    let normal = (pose.rotation * region.normal).normalize();
+    TurntableRegion {
+        normal,
+        offset: region.offset + normal.dot(pose.translation),
+        center: pose.transform_point3(region.center),
+        radius_mm: region.radius_mm,
+        height_mm: region.height_mm,
+        plane_margin_mm: region.plane_margin_mm,
+    }
+}
+
+/// A copy of `depth` with every pixel outside `region` zeroed: the pixel's sensor-frame point
+/// (from its intrinsics) is taken to the object frame with `pose` and tested against the
+/// volume. Pixels without intrinsics or depth pass through unchanged (there is nothing to
+/// test them with). Used for the tracker's visibility check and for colour features, so
+/// neither follows the static background on a turntable.
+pub fn mask_depth_to_volume(depth: &scancraft_core::DepthMap, region: &TurntableRegion, pose: &scancraft_core::Transform) -> scancraft_core::DepthMap {
+    let Some(k) = depth.intrinsics else { return depth.clone() };
+    let (w, h) = (depth.width as usize, depth.height as usize);
+    let mut out = depth.clone();
+    for v in 0..h {
+        for u in 0..w {
+            let i = v * w + u;
+            let raw = depth.data[i];
+            if raw == 0 {
+                continue;
+            }
+            let z = raw as f32 * depth.scale_mm;
+            let p = Vec3::new((u as f32 - k.cx) * z / k.fx, z, -(v as f32 - k.cy) * z / k.fy);
+            if !region.contains(pose.transform_point3(p)) {
+                out.data[i] = 0;
+            }
+        }
+    }
+    out
 }
 
 fn median(values: &mut [f32]) -> f32 {
@@ -387,6 +476,107 @@ fn median(values: &mut [f32]) -> f32 {
     }
     let mid = values.len() / 2;
     *values.select_nth_unstable_by(mid, f32::total_cmp).1
+}
+
+/// Centre of the turntable disc's rim in plane coordinates: RANSAC over triples of rim-layer
+/// points (the disc top itself is a filled annulus, only its rim lies on the circle), then an
+/// algebraic refit on the inliers. Accepted only with enough rim points spanning most of the
+/// circle, within 60 mm of the object's centroid — a filled plane (no disc found) must not
+/// produce a spurious circle.
+fn disc_circle_center(layer: &[Vec2], near: Vec2) -> Option<Vec2> {
+    if layer.len() < 400 {
+        return None;
+    }
+    // The disc top is a filled disk: only its outermost points per direction lie on the rim
+    // circle. Take those (from the object centroid, itself within ~25 mm of the axis), then
+    // RANSAC a circle over them — directions where an object occludes the rim give outliers.
+    let mut rim: Vec<Vec2> = Vec::new();
+    let mut farthest: [Option<(f32, Vec2)>; 72] = [None; 72];
+    for &q in layer {
+        let d = q - near;
+        let a = d.y.atan2(d.x).to_degrees().rem_euclid(360.0);
+        let bin = &mut farthest[(a / 5.0) as usize % 72];
+        let dist = d.length();
+        if bin.is_none_or(|(b, _)| dist > b) {
+            *bin = Some((dist, q));
+        }
+    }
+    rim.extend(farthest.iter().flatten().map(|(_, q)| *q));
+    if rim.len() < 40 {
+        return None;
+    }
+    let mut state = 0x2545_f491_4f6c_dd1du64;
+    let mut rnd = |n: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % n as u64) as usize
+    };
+    let circle = |a: Vec2, b: Vec2, c: Vec2| -> Option<(Vec2, f32)> {
+        let d = 2.0 * (a.x * (b.y - c.y) + b.x * (c.y - a.y) + c.x * (a.y - b.y));
+        if d.abs() < 1e-6 {
+            return None;
+        }
+        let (a2, b2, c2) = (a.length_squared(), b.length_squared(), c.length_squared());
+        let centre = Vec2::new(
+            (a2 * (b.y - c.y) + b2 * (c.y - a.y) + c2 * (a.y - b.y)) / d,
+            (a2 * (c.x - b.x) + b2 * (a.x - c.x) + c2 * (b.x - a.x)) / d,
+        );
+        Some((centre, centre.distance(a)))
+    };
+    let mut best: Option<(Vec2, Vec<Vec2>)> = None;
+    for _ in 0..400 {
+        let Some((centre, radius)) = circle(rim[rnd(rim.len())], rim[rnd(rim.len())], rim[rnd(rim.len())]) else { continue };
+        if !(40.0..=400.0).contains(&radius) || centre.distance(near) > 60.0 {
+            continue;
+        }
+        let inliers: Vec<Vec2> = rim.iter().copied().filter(|q| (q.distance(centre) - radius).abs() <= 2.5).collect();
+        if best.as_ref().is_none_or(|(_, b)| inliers.len() > b.len()) {
+            best = Some((centre, inliers));
+        }
+    }
+    let (mut centre, inliers) = best?;
+    if inliers.len() < 36 {
+        return None;
+    }
+    // Angular coverage of the rim inliers around the centre (a short arc cannot fix a centre).
+    let mut bins = [false; 72];
+    for q in &inliers {
+        let a = (*q - centre).y.atan2((*q - centre).x).to_degrees().rem_euclid(360.0);
+        bins[(a / 5.0) as usize % 72] = true;
+    }
+    if bins.iter().filter(|b| **b).count() < 36 {
+        return None;
+    }
+    // Geometric refit of the centre on the inliers (radius is their mean distance).
+    for _ in 0..10 {
+        let radius = inliers.iter().map(|q| q.distance(centre)).sum::<f32>() / inliers.len() as f32;
+        let (mut gx, mut gy) = (0f64, 0f64);
+        let (mut h00, mut h01, mut h11) = (0f64, 0f64, 0f64);
+        for q in &inliers {
+            let (dx, dy) = ((q.x - centre.x) as f64, (q.y - centre.y) as f64);
+            let r = (dx * dx + dy * dy).sqrt().max(1e-6);
+            let res = r - radius as f64;
+            let (jx, jy) = (-dx / r, -dy / r);
+            h00 += jx * jx;
+            h01 += jx * jy;
+            h11 += jy * jy;
+            gx += jx * res;
+            gy += jy * res;
+        }
+        let det = h00 * h11 - h01 * h01;
+        if det.abs() < 1e-12 {
+            break;
+        }
+        centre.x += ((-h11 * gx + h01 * gy) / det) as f32;
+        centre.y += ((h01 * gx - h00 * gy) / det) as f32;
+    }
+    if centre.distance(near) > 60.0 {
+        return None;
+    }
+    let radius = inliers.iter().map(|q| q.distance(centre)).sum::<f32>() / inliers.len() as f32;
+    let rms = (inliers.iter().map(|q| (q.distance(centre) - radius).powi(2)).sum::<f32>() / inliers.len() as f32).sqrt();
+    (rms <= 2.0).then_some(centre)
 }
 
 /// Finds the turntable plane and the object on it in pooled sensor-frame points.
@@ -471,6 +661,7 @@ pub fn estimate_region(points: &[Vec3], config: &TurntableConfig) -> Option<Turn
     for h in heights.iter().filter(|h| **h < median) {
         *bins.entry(h.floor() as i32).or_default() += 1;
     }
+    let mut raised_to_disc = false;
     if let Some((&bin, &peak)) = bins.iter().max_by_key(|(b, c)| (**c, -**b)) {
         let centre = bin as f32 + 0.5;
         let layer: Vec<f32> = heights.iter().copied().filter(|h| (h - centre).abs() <= 1.5).collect();
@@ -479,12 +670,30 @@ pub fn estimate_region(points: &[Vec3], config: &TurntableConfig) -> Option<Turn
         let n = heights.len();
         if peak * 10 >= n && layer.len() * 4 >= n && standing * 10 >= n * 3 {
             offset += top;
+            raised_to_disc = true;
             object = object.into_iter().map(|(p, h)| (p, h - top)).filter(|(_, h)| *h > margin).collect();
         }
     }
 
-    // 4. Cylinder around the object.
-    let centre_2d = object.iter().map(|(p, _)| flat(*p)).sum::<Vec2>() / object.len() as f32;
+    // 4. Cylinder around the object. Its axis is the turntable's: when the disc itself was
+    //    found (step 3), fit its rim circle and centre the cylinder there — the object
+    //    centroid can sit 10-25 mm off the axis, and an off-axis cylinder, cropped in the
+    //    object frame as the part turns, sweeps a band of static background (the wall
+    //    behind it) into the volume once per turn. On the true axis the object-frame crop
+    //    keeps exactly the points the sensor-frame crop kept (height and radius from the
+    //    axis are rotation invariants), and still follows the object when the scanner moves.
+    let centroid_2d = object.iter().map(|(p, _)| flat(*p)).sum::<Vec2>() / object.len() as f32;
+    let centre_2d = if raised_to_disc {
+        let rim: Vec<Vec2> = points
+            .iter()
+            .map(|p| (*p, normal.dot(*p) - offset))
+            .filter(|(_, h)| h.abs() <= 2.0)
+            .map(|(p, _)| flat(p))
+            .collect();
+        disc_circle_center(&rim, centroid_2d).unwrap_or(centroid_2d)
+    } else {
+        centroid_2d
+    };
     let mut radii: Vec<f32> = object.iter().map(|(p, _)| (flat(*p) - centre_2d).length()).collect();
     radii.sort_by(f32::total_cmp);
     let extent = radii[(radii.len() * 98 / 100).min(radii.len() - 1)];
