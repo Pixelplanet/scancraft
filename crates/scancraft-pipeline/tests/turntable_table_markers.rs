@@ -157,7 +157,9 @@ fn run_pipeline(mut pipeline: PassPipeline, scene: &Scene) -> Run {
 
 /// Breakdown of the off-turntable share (turntable frame): disc side surface (radius ~105,
 /// z -8..0), other points below the disc top, and points beyond the disc radius — with the
-/// last split into on the static table (z within 1.5 mm of it) and elsewhere (e.g. the wall).
+/// last split into on the static table and elsewhere (e.g. the wall). The table band reaches
+/// 4.5 mm above the table surface, past the crop's 3 mm plane margin, so table clutter that
+/// just clears the margin is still counted as on-table, not hidden in `beyond`.
 fn off_breakdown(r: &Run, table_z: f32) -> (usize, usize, usize, usize) {
     let (mut side, mut below, mut on_table, mut beyond) = (0, 0, 0, 0);
     for p in &r.points {
@@ -165,7 +167,7 @@ fn off_breakdown(r: &Run, table_z: f32) -> (usize, usize, usize, usize) {
         if (100.0..=107.0).contains(&rad) && (-8.5..=-2.5).contains(&p.z) {
             side += 1;
         } else if rad > 107.0 {
-            if (p.z - table_z).abs() <= 1.5 {
+            if (-1.5..=4.5).contains(&(p.z - table_z)) {
                 on_table += 1;
             } else {
                 beyond += 1;
@@ -175,6 +177,16 @@ fn off_breakdown(r: &Run, table_z: f32) -> (usize, usize, usize, usize) {
         }
     }
     (side, below, on_table, beyond)
+}
+
+/// The housing signature must be absent: no disc-side wall, nothing below the disc top,
+/// nothing on the static table (within the widened band). The admitted share is only
+/// `beyond` (the back wall), bounded by the caller.
+fn assert_no_housing(name: &str, side: usize, below: usize, on_table: usize, beyond: usize) {
+    assert_eq!(below, 0, "{name}: points below the disc top (housing under a lowered base)");
+    assert!(side <= 2, "{name}: disc-side points {side} (housing signature)");
+    assert_eq!(on_table, 0, "{name}: points on the static table (band to +4.5 mm)");
+    let _ = beyond;
 }
 
 /// The simulator vase's radius at height `z` and angle `angle` (turntable frame; `mock.rs`).
@@ -350,8 +362,8 @@ fn marker_tracking_follows_the_turntable_with_more_table_markers_than_turntable_
     // disc radius, none on the static table); the user removes surroundings later.
     let (side, below, on_table, beyond) = off_breakdown(&r, -8.);
     println!("laser continuous off-disc (side, below, on_table, beyond): {:?} of {} points", (side, below, on_table, beyond), r.points.len());
-    assert_eq!(on_table, 0, "points on the static table stay out (plane margin)");
-    assert!(r.table_share < 0.15, "off-disc share {:.1} % (side {side}, below {below}, beyond {beyond})", 100.0 * r.table_share);
+    assert_no_housing("laser continuous", side, below, on_table, beyond);
+    assert!(r.table_share < 0.12, "off-disc share {:.1} % (side {side}, below {below}, beyond {beyond})", 100.0 * r.table_share);
 }
 
 #[test]
@@ -369,9 +381,11 @@ fn raised_platter_lowers_to_the_table_and_keeps_the_part_whole() {
     let (side, below, on_table, beyond) = off_breakdown(&r, -30.);
     let (vase_low, vase_high) = (vase_points(&r, 0.0..35.0), vase_points(&r, 35.0..115.0));
     println!("raised off-disc (side, below, on_table, beyond): {:?} of {} points; vase z<35: {vase_low}, z>=35: {vase_high}", (side, below, on_table, beyond), r.points.len());
-    assert_eq!(on_table, 0, "points on the static table stay out (plane margin)");
-    assert!(r.table_share < 0.15, "off-disc share {:.1} % (side {side}, below {below}, beyond {beyond})", 100.0 * r.table_share);
-    assert!(vase_low > 40 && vase_high > 900, "part coverage below {vase_low} / above {vase_high} vase-surface points");
+    assert_no_housing("raised platter", side, below, on_table, beyond);
+    assert!(r.table_share < 0.12, "off-disc share {:.1} % (side {side}, below {below}, beyond {beyond})", 100.0 * r.table_share);
+    // Coverage floor at ~75 % of the measured 81 / 1772: a guard that the part keeps
+    // nearly all of its low and high surface, not a base-branch regression pin.
+    assert!(vase_low > 60 && vase_high > 1400, "part coverage below {vase_low} / above {vase_high} vase-surface points");
 
     // Exercise a known correct top as well as the estimated stripe plane.
     let config = ScanConfig { light: LightSource::CrossLines, tracking: TrackingMode::Marker,
@@ -404,8 +418,8 @@ fn a_turntable_turned_in_steps_is_followed_past_the_table_markers() {
     // height-limited rim and the raised fixed-frame ceiling; none lie on the static table.
     let (side, below, on_table, beyond) = off_breakdown(&r, -8.);
     println!("laser steps off-disc (side, below, on_table, beyond): {:?} of {} points", (side, below, on_table, beyond), r.points.len());
-    assert_eq!(on_table, 0, "points on the static table stay out (plane margin)");
-    assert!(r.table_share < 0.15, "off-disc share {:.1} % (side {side}, below {below}, beyond {beyond})", 100.0 * r.table_share);
+    assert_no_housing("laser steps", side, below, on_table, beyond);
+    assert!(r.table_share < 0.12, "off-disc share {:.1} % (side {side}, below {below}, beyond {beyond})", 100.0 * r.table_share);
 }
 
 #[test]

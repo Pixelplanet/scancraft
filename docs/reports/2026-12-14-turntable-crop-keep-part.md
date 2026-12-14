@@ -139,3 +139,101 @@ reformat touched unrelated files; the change keeps the surrounding style.)
 - App-level tests were not run (scope: pipeline crate + slam + markers per the brief); the
   crop contract (`TurntableRegion`, `crop_lines`, `crop_unplaced_lines`) is unchanged in shape,
   only the volume computation changed.
+
+## Review (independent re-review of the commit above, addressed 2026-12-14)
+
+The reviewer checked R1–R5 against the base and ran scratch tests; no high findings.
+Each finding below was re-checked against the code before fixing.
+
+### Medium 1 — R1/R2 also loosened the unplaced (ICP) path: HELD, fixed
+
+`line_volume(.., false)` and the height-limited rim in `cropped` were shared by
+`crop_unplaced_lines`, so a frame without a Fixed marker pose fed ICP a cloud with
+the base always lowered and static points above rim+5 admitted — against
+`lib.rs`'s "ICP may recover a weak pose from the part, never from the uncropped
+scene". Fixed by scoping the keep-more rules to fixed frames:
+
+- `turntable.rs:128` (`line_volume`): the `confirmed` veto (≥3 markers on the
+  estimated plane, majority) is restored for `fixed == false`; only fixed frames
+  take the table correction unconditionally. This also keeps a tilted
+  correction's max radius/height out of the unplaced path when the plane is
+  confirmed. R3 was already fixed-only; R4's centre guard applies to both.
+- `turntable.rs:239` (`cropped(..., fixed)`): unplaced frames keep the full rim
+  at every height (pre-R1 behaviour); the height-limited rim is fixed-only.
+
+Tests: `parallel_part_face_does_not_hide_the_lower_surface` and
+`lowered_table_base_is_not_vetoed_by_markers_on_a_part_face` now assert the
+unplaced volume keeps the confirmed face plane/height and that
+`crop_unplaced_lines` excludes the below-face body (1 of 4 points reaches ICP);
+`rim_limit_does_not_cut_part_above_the_platter_top` asserts an unplaced point
+past the rim at height 50 is cut while fixed keeps it. All three fail on the
+reviewed commit.
+
+### Medium 2 — R1 rim_top trusted the ring to be the platter top: HELD, fixed
+
+Scratch case (6 stickers on a part face at z=50, body at r=100/z=20,30,54) lost
+0/3 points at/below ring+5 beyond ring+30. Fixed with a trusted-rim gate,
+`rim_is_platter_top` (`turntable.rs:229`): the height-limited rim applies in the
+fixed crop only when a table correction exists **and** the ring height above the
+corrected base is within [−5, gap+5] mm, where gap is the height of the estimated
+support plane above that base — i.e. the ring sits on the plane the correction
+lowered from. Otherwise no rim cut at all in the fixed crop (region radius only).
+The unplaced path keeps the full rim regardless (Medium 1): it only feeds ICP,
+never the fused model.
+
+Residual limit, noted honestly: if the stripes took a part face for the support
+*and* a table correction lowered from that face, a ring on that face passes the
+gate (indistinguishable from a raised disc by height alone). The gate covers the
+reviewer's scratch geometries: no correction, and a correction whose support
+plane is the disc top while the ring is a part face above it.
+
+Tests: new `ring_on_a_part_face_does_not_define_the_rim` (`turntable.rs:929`)
+keeps 3/3 body points in both geometries (fails 0/3 on the reviewed commit);
+the R1 test above now sets up a trusted correction (disc top z=8 lowered to
+table z=0) so the rim still cuts housing below platter top + 5.
+
+### Low 3 — integration tests weaker than claimed: HELD, strengthened
+
+- `off_breakdown`'s on-table band widened from ±1.5 mm to −1.5…+4.5 mm about the
+  table surface (`tests/turntable_table_markers.rs:161`), past the crop's 3 mm
+  plane margin, so just-clearing table clutter counts as on-table.
+- New `assert_no_housing` (`:185`) asserted in all three laser scenes:
+  `below == 0`, `side <= 2`, `on_table == 0` (measured (0,0,0) in all three);
+  off-disc share tightened 15 % → 12 % (measured 7.0 / 8.7 / 10.7 %).
+- Vase coverage raised to `> 60 && > 1400` (measured 81 / 1772, ~75 % floor) and
+  relabelled in the test as a coverage floor, not a base-branch regression pin.
+- R5's unit test is now geometric (Low 5 below): it samples the old cylinder's
+  top rim and side wall and asserts `corrected.contains(...)`, keeping the
+  formula pin as a secondary assert.
+
+### Low 4 — R4 270° threshold edge: HELD (cheap fix taken)
+
+Four evenly spaced markers give ~270° coverage ± jitter, so a legitimate
+surround set could dip under 270° and lose the re-centre (worst with a
+configured radius, where `rim_limit` is off). Threshold lowered to 240°
+(`turntable.rs:141`). Test: `one_sided_markers_do_not_pull_the_centre` adds a
+jittered 4-marker surround (0/95/185/275°, ~265° coverage) that re-centres;
+fails on the reviewed commit. The rim-fit path having no coverage check was
+confirmed by the reviewer's arc scratch (centre error ≤2.6 mm on 60–120° arcs);
+no change there.
+
+### Low 5 — R5 left the ≤15° lateral shift: HELD (cheap fix taken)
+
+`table_correction` only widened the radius above 15° inclination, though the
+top rim shifts by h·sin t at any angle (~21 mm at 15°, h=80). The radius
+projection now applies at every inclination (`turntable.rs:639`); explicit
+(user-configured) radii still keep their footprint. The geometric R5 test
+covers 5°/10°/15°/28° — it fails at 5° on the reviewed commit (radius gate)
+and passes now. Ceiling formula unchanged (reviewer confirmed it correct).
+
+### Verification of this review round
+
+- Hybrid check: the current test module spliced onto the reviewed commit's
+  `turntable.rs` (2102e6f) → 6 turntable tests fail (the three updated
+  unplaced/R1 tests, the new part-face ring test, R4 jitter, geometric R5);
+  with the fixes all pass. (Scratch worktree removed afterwards.)
+- `cargo test --release -p scancraft-pipeline`: lib 36 passed / 2 ignored,
+  global_marker_map 2/1, laser_metro_prepared 2, laser_pose_led 3,
+  mock_turntable 4, parallel_frames 1, turntable_table_markers 10 (breakdowns
+  unchanged: (0,0,0,315) continuous, (0,0,0,12) steps, (0,0,0,399) raised;
+  pose errors unchanged ≤0.39°/≤2.7 mm), doc-tests 0. No failures.

@@ -112,22 +112,33 @@ impl TurntableFilter {
     }
 
     fn line_volume(&self, initial: TurntableRegion, fixed: bool) -> TurntableRegion {
-        // Whenever a table correction exists, its base (the table stickers' plane) wins.
-        // Markers on the estimated plane must not veto it: they may sit on a broad
-        // horizontal face of the part that the stripes took for the support, and keeping
-        // that base would cut the part body below the face for the whole pass. On a real
-        // raised platter the lower base only admits the rotationally symmetric housing.
-        let mut region = self.line_region.unwrap_or(initial);
+        // Fixed frames: whenever a table correction exists, its base (the table
+        // stickers' plane) wins. Markers on the estimated plane must not veto it:
+        // they may sit on a broad horizontal face of the part that the stripes took
+        // for the support, and keeping that base would cut the part body below the
+        // face for the whole pass. On a real raised platter the lower base only
+        // admits the rotationally symmetric housing.
+        // Unplaced frames feed ICP (`lib.rs`: "ICP may recover a weak pose from the
+        // part, never from the uncropped scene"), so they keep the old veto: there
+        // the confirmed estimated plane wins and the lowered base (and a tilted
+        // correction's max radius/height) stays out, else static points above the
+        // rim can win ICP with "no turn" on a symmetric pedestal/housing.
+        let on_top = self.platter.iter().filter(|p| initial.height_of(**p).abs() <= 1.).count();
+        let confirmed = on_top >= 3 && on_top * 2 >= self.platter.len();
+        let correction = if fixed { self.line_region } else { self.line_region.filter(|_| !confirmed) };
+        let mut region = correction.unwrap_or(initial);
         // Map positions live in the object frame. Anchor them once in the
         // cylinder frame even when the first successful relocalisation was late.
         // Re-centre only on evidence that surrounds the centre: the circle fit of a
-        // rim, or a centroid whose markers cover at least 270 degrees around it. A
-        // one-sided set would shift the crop towards the scanner and cut the far side.
+        // rim, or a centroid whose markers cover at least 240 degrees around it
+        // (4 evenly spaced markers give ~270 degrees; jitter must not dip a
+        // legitimate surround set just under the bar). A one-sided set would
+        // shift the crop towards the scanner and cut the far side.
         if let Some(rim) = self.rim_limit(region) {
             region.center = rim.center - region.normal * region.height_of(rim.center);
         } else if let Some(mean) = self.platter_center(region) {
             let candidate = mean - region.normal * region.height_of(mean);
-            if angular_coverage_deg(&self.platter, candidate, region.normal, region.radius_mm + self.config.auto_margin_mm) >= 270. - 0.01 {
+            if angular_coverage_deg(&self.platter, candidate, region.normal, region.radius_mm + self.config.auto_margin_mm) >= 240. - 0.01 {
                 region.center = candidate;
             }
         }
@@ -207,19 +218,42 @@ impl TurntableFilter {
         Some(TurntableRegion { center, radius_mm: radius + 30., ..region })
     }
 
-    fn cropped(&self, cloud: &PointCloud, region: TurntableRegion, to_crop: scancraft_core::Transform) -> PointCloud {
+    /// Is the fitted sticker ring credibly the platter top, so a rim limit may cut
+    /// below it at all? Only with a table correction in hand, and only when the ring
+    /// sits at (within 5 mm of) the height the correction lowered from — the
+    /// estimated support plane above the corrected base. A ring of stickers on a
+    /// part face well above that support (or with no correction at all) is not a
+    /// rim: cutting everything at/below it beyond ring+30 mm would remove the part
+    /// body under the face for the whole pass. Without a trusted rim the fixed
+    /// crop falls back to the region radius alone (keep-more policy).
+    fn rim_is_platter_top(&self, region: TurntableRegion) -> bool {
+        let (Some(first), Some(initial)) = (self.platter.first(), self.region) else { return false };
+        if self.line_region.is_none() {
+            return false;
+        }
+        let gap = region.height_of(initial.center).max(0.);
+        let ring_h = region.height_of(*first);
+        (-5. ..= gap + 5.).contains(&ring_h)
+    }
+
+    fn cropped(&self, cloud: &PointCloud, region: TurntableRegion, to_crop: scancraft_core::Transform, fixed: bool) -> PointCloud {
         let rim = self.rim_limit(region);
-        // The rim limit only cuts where the static housing and table lie: at or below
-        // the platter top + 5 mm. Above that the region radius alone applies, so a
-        // part longer than the platter keeps its ends in every frame.
+        // Fixed frames: the rim limit only cuts where the static housing and table
+        // lie — at or below a trusted platter top + 5 mm (see `rim_is_platter_top`).
+        // Above that the region radius alone applies, so a part longer than the
+        // platter keeps its ends in every frame.
+        // Unplaced frames feed ICP, so they keep the full rim at every height (the
+        // pre-R1 behaviour): static points above the rim must not reach ICP.
         let rim_top = rim.and_then(|_| self.platter.first().map(|p| region.height_of(*p) + 5.));
+        let rim_trusted = fixed && self.rim_is_platter_top(region);
         PointCloud::from_points(cloud.points.iter().copied().filter(|p| {
             let q = to_crop.transform_point3(Vec3::from(p.position));
             if !region.contains(q) {
                 return false;
             }
-            match (rim, rim_top) {
-                (Some(r), Some(top)) if region.height_of(q) <= top => r.contains(q),
+            match rim {
+                Some(r) if !fixed => r.contains(q),
+                Some(r) if rim_trusted => region.height_of(q) > rim_top.unwrap_or(f32::MAX) || r.contains(q),
                 _ => true,
             }
         }).collect())
@@ -269,7 +303,7 @@ impl DepthSource for TurntableFilter {
         }
         let region = self.line_volume(region, false);
         let to_crop = crate::compose(&self.crop_from_table.unwrap_or_default(), &self.motion.unwrap_or_default());
-        self.cropped(cloud, region, to_crop)
+        self.cropped(cloud, region, to_crop, false)
     }
 
     fn observe_line_support(&mut self, markers: &scancraft_markers::MarkerTracker) {
@@ -296,7 +330,7 @@ impl DepthSource for TurntableFilter {
         let region = self.line_volume(initial, true);
         let to_crop = crate::compose(&anchor, &pose);
         self.crop_from_table = Some(crate::compose(&to_crop, &self.motion.unwrap_or_default().inverse()));
-        *cloud = self.cropped(cloud, region, to_crop);
+        *cloud = self.cropped(cloud, region, to_crop, true);
     }
 
     fn turntable_region(&self) -> Option<TurntableRegion> {
@@ -595,11 +629,13 @@ fn table_correction(mut r: TurntableRegion, scene: &[Vec3], cfg: &TurntableConfi
         // A moderately inclined face with only a bare majority of table
         // stickers does not justify the full wall fallback. Preserve the
         // horizontal projection of the estimated cylinder instead. Its top
-        // projects sideways by height * sin(angle). Near-parallel supports
-        // and explicit radii keep their original footprint.
+        // projects sideways by height * sin(angle) at every inclination —
+        // at 15 degrees with an 80 mm height that is already ~21 mm — so
+        // widen at all angles, not only above 15 degrees. Explicit radii
+        // keep their original footprint.
         let old_height = r.height_mm;
         let old_radius = r.radius_mm;
-        if cfg.radius_mm.is_none() && inclination > 15f32.to_radians() {
+        if cfg.radius_mm.is_none() {
             let extent = old_height * inclination.sin() + old_radius * inclination.cos();
             r.radius_mm = old_radius.max(extent).min(cfg.max_radius_mm);
         }
@@ -780,11 +816,12 @@ mod tests {
         let mut filter = TurntableFilter::new(Box::new(OnDeviceDepth::new(150., 600.)), Default::default()).with_region(face);
         filter.line_region = Some(lower);
         filter.platter = scene.iter().map(|p| *p + Vec3::Z * 50.).collect();
-        // Markers on the face no longer veto the lowering (R2), and fixed frames get the
-        // raised ceiling (R3); non-fixed frames keep the lowered height.
+        // Fixed frames: markers on the face no longer veto the lowering (R2), and
+        // they get the raised ceiling (R3). Unplaced frames feed ICP, so the veto
+        // still applies there: the confirmed face plane and its height are kept.
         let volume = filter.line_volume(face, false);
-        assert_eq!(volume.offset, lower.offset);
-        assert_eq!(volume.height_mm, lower.height_mm);
+        assert_eq!(volume.offset, face.offset, "unplaced keeps the confirmed plane for ICP");
+        assert_eq!(volume.height_mm, face.height_mm);
         let volume = filter.line_volume(face, true);
         assert_eq!(volume.offset, lower.offset);
         assert_eq!(volume.height_mm, TurntableConfig::default().max_radius_mm);
@@ -841,13 +878,17 @@ mod tests {
 
     /// R1: the rim limit (sticker ring + 30 mm) must only cut at heights at or below the platter
     /// top + 5 mm. A part reaching past the ring keeps its surface above the platter; static
-    /// housing beyond the rim below that height is still cut.
+    /// housing beyond the rim below that height is still cut. This needs a trusted rim: a table
+    /// correction lowered the base to the table (z = 0) and the ring sits on the estimated
+    /// disc top (z = 8) it lowered from. Unplaced frames keep the full rim at every height.
     #[test]
     fn rim_limit_does_not_cut_part_above_the_platter_top() {
-        let region = TurntableRegion { normal: Vec3::Z, offset: 0., center: Vec3::ZERO,
+        let region = TurntableRegion { normal: Vec3::Z, offset: 8., center: Vec3::new(0., 0., 8.),
             radius_mm: 180., height_mm: 150., plane_margin_mm: 3. };
+        let lowered = TurntableRegion { offset: 0., center: Vec3::ZERO, height_mm: 158., ..region };
         let mut filter = TurntableFilter::new(Box::new(OnDeviceDepth::new(150.0, 600.0)), TurntableConfig::default()).with_region(region);
         filter.defer_lines();
+        filter.line_region = Some(lowered);
         // Sticker ring: radius 100 mm on the platter top (z = 8).
         let ring: Vec<Vec3> = (0..8).map(|i| {
             let a = i as f32 * std::f32::consts::FRAC_PI_4;
@@ -873,6 +914,43 @@ mod tests {
             assert!(got.contains(p), "housing point {p:?} inside the rim was cut");
         }
         assert_eq!(got.len(), part.len() + housing_kept.len(), "part coverage 100 %, housing unchanged: {got:?}");
+        // Unplaced (ICP) path: the full rim applies at every height, so the part
+        // point past the rim at height 50 is cut there even though fixed keeps it;
+        // a point inside the rim above the disc plane still reaches ICP.
+        let unplaced = kept(&filter.crop_unplaced_lines(&cloud_of(&[part[0], Vec3::new(50., 0., 50.)])));
+        assert!(!unplaced.contains(&part[0]), "unplaced must not see past the rim: {unplaced:?}");
+        assert!(unplaced.contains(&Vec3::new(50., 0., 50.)), "unplaced keeps inside-rim part: {unplaced:?}");
+    }
+
+    /// Review finding 2: a sticker ring on a part face is not the platter rim. With no
+    /// table correction (or a ring well above the support the correction lowered from),
+    /// the rim cut must not remove the part body below the ring plane.
+    #[test]
+    fn ring_on_a_part_face_does_not_define_the_rim() {
+        let body = [Vec3::new(100., 0., 20.), Vec3::new(100., 0., 30.), Vec3::new(100., 0., 54.)];
+        let ring: Vec<Vec3> = (0..6).map(|i| {
+            let a = i as f32 * std::f32::consts::FRAC_PI_3;
+            Vec3::new(40. * a.cos(), 40. * a.sin(), 50.)
+        }).collect();
+        let tracker = fixed_tracker(&ring);
+        // No table correction: ring at z = 50 on a part face over a base at z = 0.
+        let region = TurntableRegion { normal: Vec3::Z, offset: 0., center: Vec3::ZERO,
+            radius_mm: 180., height_mm: 150., plane_margin_mm: 3. };
+        let mut filter = TurntableFilter::new(Box::new(OnDeviceDepth::new(150.0, 600.0)), TurntableConfig::default()).with_region(region);
+        filter.defer_lines();
+        let mut cloud = cloud_of(&body);
+        filter.crop_lines(&mut cloud, &tracker, Transform::default());
+        assert_eq!(kept(&cloud).len(), body.len(), "part body below a face ring kept: {:?}", kept(&cloud));
+        // With a correction (disc top z = 8 lowered to table z = 0), a ring at z = 50
+        // is still a part face, not the disc rim: the body is kept again.
+        let disc = TurntableRegion { offset: 8., center: Vec3::new(0., 0., 8.), ..region };
+        let lowered = TurntableRegion { offset: 0., center: Vec3::ZERO, height_mm: 158., ..disc };
+        let mut filter = TurntableFilter::new(Box::new(OnDeviceDepth::new(150.0, 600.0)), TurntableConfig::default()).with_region(disc);
+        filter.defer_lines();
+        filter.line_region = Some(lowered);
+        let mut cloud = cloud_of(&body);
+        filter.crop_lines(&mut cloud, &tracker, Transform::default());
+        assert_eq!(kept(&cloud).len(), body.len(), "part body below a face ring kept with correction: {:?}", kept(&cloud));
     }
 
     /// R2: markers on a broad horizontal part face must not veto lowering the base to the table
@@ -894,15 +972,25 @@ mod tests {
         filter.defer_lines();
         filter.line_region = Some(lowered);
         filter.platter = face_markers.clone();
+        // Fixed frames: no veto, the base is lowered. Unplaced frames (ICP) keep
+        // the veto: markers confirm the face plane, so the estimated base/height
+        // stay and static points below the face never reach ICP.
+        let volume = filter.line_volume(face, true);
+        assert_eq!(volume.offset, -100., "fixed: base lowered to the table plane");
         let volume = filter.line_volume(face, false);
-        assert_eq!(volume.offset, -100., "base lowered to the table plane");
-        assert!((volume.height_mm - 130.).abs() < 0.01, "non-fixed keeps the lowered height: {}", volume.height_mm);
-        // Coverage: the part body below the face (z = -90..-66) is fused, not cut.
+        assert_eq!(volume.offset, -50., "unplaced: confirmed face plane kept for ICP");
+        assert!((volume.height_mm - 80.).abs() < 0.01, "unplaced keeps the face height: {}", volume.height_mm);
+        // Coverage: the part body below the face (z = -90..-66) is fused by fixed
+        // frames, not cut; the unplaced path excludes it (and a static pedestal
+        // point below the face at the same heights).
         let tracker = fixed_tracker(&face_markers);
         let body = [Vec3::new(0., 300., -90.), Vec3::new(40., 300., -80.), Vec3::new(-40., 300., -66.), Vec3::new(0., 300., 0.)];
         let mut cloud = cloud_of(&body);
         filter.crop_lines(&mut cloud, &tracker, Transform::default());
         assert_eq!(kept(&cloud).len(), body.len(), "part coverage below the face: kept {:?}", kept(&cloud));
+        let unplaced = kept(&filter.crop_unplaced_lines(&cloud_of(&body)));
+        assert_eq!(unplaced.len(), 1, "unplaced sees only above the confirmed face: {unplaced:?}");
+        assert_eq!(unplaced[0], body[3]);
     }
 
     /// R3: fixed frames always get the raised ceiling (unless the user set a height), even with a
@@ -963,19 +1051,50 @@ mod tests {
         filter.defer_lines();
         filter.platter = around;
         assert_eq!(filter.line_volume(offset_region, false).center, Vec3::ZERO);
+        // Four markers evenly spaced (~270 degrees of coverage, jittered just under)
+        // still re-centre: the bar is 240 degrees, not 270.
+        let jittered: Vec<Vec3> = [0f32, 95., 185., 275.].iter().map(|d| {
+            let a = d.to_radians();
+            Vec3::new(85. * a.cos(), 85. * a.sin(), 8.)
+        }).collect();
+        let mut filter = TurntableFilter::new(Box::new(OnDeviceDepth::new(150.0, 600.0)), TurntableConfig::default()).with_region(offset_region);
+        filter.defer_lines();
+        filter.platter = jittered;
+        let centre = filter.line_volume(offset_region, false).center;
+        assert!(centre.truncate().length() < 20., "jittered surround still re-centres: {centre:?}");
     }
 
-    /// R5: on an inclined face the corrected ceiling must reach the uphill side of the old
-    /// cylinder: gap + max(h, h*cos(t) + r_old*sin(t)), radius before projection.
+    /// R5: on an inclined face the corrected cylinder must still contain the whole old
+    /// cylinder — geometrically, every point of the old top rim (and the old side wall)
+    /// lies inside the corrected region. This checks the ceiling *and* the lateral
+    /// projection at every inclination, not a re-derivation of the formula.
     #[test]
     fn inclined_correction_preserves_the_uphill_ceiling() {
         let face = TurntableRegion { normal: Vec3::Z, offset: -50., center: Vec3::new(0., 300., -50.),
             radius_mm: 80., height_mm: 80., plane_margin_mm: 3. };
         let scene: Vec<Vec3> = (0..8).map(|i| Vec3::new((i % 4) as f32 * 40., 200. + (i / 4) as f32 * 150., -100.)).collect();
-        for tilt in [10f32, 28.] {
-            let inclined = TurntableRegion { normal: Quat::from_rotation_x(tilt.to_radians()) * Vec3::Z, ..face };
-            let corrected = table_correction(inclined, &scene, &Default::default()).unwrap();
+        for tilt in [5f32, 10., 15., 28.] {
             let t = tilt.to_radians();
+            let n = Quat::from_rotation_x(t) * Vec3::Z;
+            // The old cylinder's centre lies on its (inclined) plane, as `estimate_region`
+            // produces it; sample its top rim and side wall in that frame.
+            let inclined = TurntableRegion { normal: n, offset: n.dot(face.center), ..face };
+            let c = inclined.center;
+            let u = n.any_orthonormal_vector();
+            let v = n.cross(u);
+            let corrected = table_correction(inclined, &scene, &Default::default()).unwrap();
+            for k in 0..24 {
+                let a = k as f32 * std::f32::consts::TAU / 24.;
+                // 0.999: the exact rim point sits on the corrected boundary by
+                // construction (f32 equality there is meaningless).
+                let rim_pt = c + (n * inclined.height_mm + (u * a.cos() + v * a.sin()) * inclined.radius_mm) * 0.999;
+                assert!(corrected.contains(rim_pt),
+                    "tilt {tilt}: old top-rim point {rim_pt:?} outside corrected region (centre {:?} r {} h {}): height {:.1}",
+                    corrected.center, corrected.radius_mm, corrected.height_mm, corrected.height_of(rim_pt));
+                let wall_pt = c + (n * (inclined.height_mm * 0.5) + (u * a.cos() + v * a.sin()) * inclined.radius_mm) * 0.999;
+                assert!(corrected.contains(wall_pt), "tilt {tilt}: old wall point {wall_pt:?} outside corrected region");
+            }
+            // And the ceiling itself: the formula value is retained as a pin.
             let expected = 50. + 80f32.max(80. * t.cos() + 80. * t.sin());
             assert!((corrected.height_mm - expected).abs() < 0.1,
                 "tilt {tilt}: ceiling {} vs uphill {expected} (gap + h alone would be 130)", corrected.height_mm);
