@@ -929,6 +929,15 @@ Status 2026-12-03 after [UI round](reports/2026-12-01-ui-round.md),
   - ScanCraft opens in a normal window; it should start maximised (keep a size the user chose
     later if the window state gets saved).
   - The Camera View width is not saved between sessions (2026-12-10 Camera View change).
+- **Open, from the user's Cross Lines + Marker scan 2026-12-15 (for the Scan stage UI rework):**
+  - The camera view constantly shows grey circles: blobs the marker detector finds in the image
+    but that never become markers (`OverlayKind::Detected`, drawn as grey outlines by
+    `ui_viewport.rs::paint_marker_dots`). On a sprayed part with the laser lines they are mostly
+    not markers at all, so to the user they are only noise. Show only what tracking uses
+    (green) and, if useful, triangulated markers (amber); drop the detected-only circles from the
+    preview, or keep them behind a diagnostics switch. Not urgent; do it with the Scan stage UI
+    rework. Related: false marker-map entries on the part in the same scan (diagnosis running
+    2026-12-15).
 
 ## 4. Planned for later
 
