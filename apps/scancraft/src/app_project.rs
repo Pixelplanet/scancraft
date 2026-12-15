@@ -648,8 +648,18 @@ fn sample(points: &[scancraft_core::Point3D], max: usize, colour: [u8; 3], to_fr
 fn align_all_doubt(o: &AlignAllOutcome, p: &crate::alignment::Placement) -> Option<PlacementDoubt> {
     let alternative = p.moved_from_measured();
     if p.ambiguity.is_none() && !alternative {
-        // Found through a wall on weak evidence: a guess, though nothing else fits as well.
-        let weak_wall = p.through_wall.is_some_and(|w| !w.solid() || p.quality.is_some_and(|q| q.verdict() != scancraft_align::Verdict::Good));
+        // Found through a wall on weak evidence, or hanging from a pass that was: a guess, though
+        // nothing else fits as well. (Like an ambiguity, the doubt is inherited down the tree.)
+        let mut at = Some(p);
+        let mut weak_wall = false;
+        for _ in 0..=o.placements.len() {
+            let Some(q) = at else { break };
+            if q.shown_wall().is_some_and(|w| !w.solid() || q.quality.is_some_and(|x| x.verdict() != scancraft_align::Verdict::Good)) {
+                weak_wall = true;
+                break;
+            }
+            at = q.parent.and_then(|id| o.placements.iter().find(|x| x.id == id));
+        }
         return weak_wall.then_some(PlacementDoubt { ratio: None, alternative: false, weak_wall: true });
     }
     if !alternative {
@@ -1142,7 +1152,7 @@ impl ScanCraftApp {
                 o.moved()
                     .filter_map(|p| {
                         let quality = if p.moved_from_measured() { None } else { p.quality };
-                        p.pose.map(|t| (p.id, t, AlignState::Aligned { method: AlignMethod::AllPasses, quality, doubt: align_all_doubt(o, p), check: None, wall: p.through_wall }))
+                        p.pose.map(|t| (p.id, t, AlignState::Aligned { method: AlignMethod::AllPasses, quality, doubt: align_all_doubt(o, p), check: None, wall: p.shown_wall() }))
                     })
                     .collect(),
             ),

@@ -9975,9 +9975,68 @@ mod tests {
         assert!(doubt.weak_wall && doubt.ratio.is_none());
         assert_eq!(pass_state(&app, 2).verdict(), Some(Verdict::Fair));
         assert_eq!(app.tone, Tone::Warning, "{}", app.status);
-        assert!(app.status.contains("Pass 2 is placed through a wall on weak evidence"), "{}", app.status);
+        assert!(app.status.contains("Pass 2, Pass 3 are placed through a wall on weak evidence"), "{}", app.status);
         assert!(!app.status.contains("another placement fits almost as well"), "{}", app.status);
-        assert_eq!(pass_state(&app, 3).doubt(), None);
+        // Pass 3 hangs from pass 2: its absolute place rests on the weak wall edge above it.
+        assert!(pass_state(&app, 3).doubt().is_some_and(|d| d.weak_wall), "a pass below a weak wall placement is a guess too");
+        assert_eq!(pass_state(&app, 3).wall(), None, "its own pair is no wall");
+        assert_eq!(pass_state(&app, 4).doubt(), None, "pass 4 hangs from the reference");
+    }
+
+    /// A pass below a solid wall placement stays confident; one below a weak one inherits the guess
+    /// (and the doubt is not shown for the reference's other branch).
+    #[test]
+    fn align_all_a_pass_below_a_weak_wall_is_a_guess_and_one_below_a_solid_wall_is_not() {
+        let with_wall = |w: scancraft_align::ThroughWall| {
+            let mut o = ambiguous_outcome();
+            for p in &mut o.placements {
+                p.ambiguity = None;
+                p.rival = None;
+                if p.id == 2 {
+                    p.through_wall = Some(w);
+                }
+            }
+            o
+        };
+        let mut app = app_for_outcome();
+        propose(&mut app, with_wall(wall(3, 0.98)));
+        app.accept_poses();
+        assert_eq!((pass_state(&app, 2).doubt(), pass_state(&app, 3).doubt()), (None, None));
+        let mut app = app_for_outcome();
+        propose(&mut app, with_wall(wall(1, 0.98)));
+        app.accept_poses();
+        assert!(pass_state(&app, 3).doubt().is_some_and(|d| d.weak_wall));
+        assert!(app.status.contains("Pass 3"), "the status names the dependent pass: {}", app.status);
+    }
+
+    /// Switching a pass to its rival placement drops the wall: the rival is an ordinary pose, so
+    /// the saved wall (the best pose's thickness) would be wrong for it.
+    #[test]
+    fn align_all_a_pass_switched_to_its_rival_is_not_saved_as_placed_through_a_wall() {
+        let mut o = outcome_with_a_rival();
+        for p in &mut o.placements {
+            if p.pose.is_some() && !p.reference {
+                p.quality = Some(good_fit());
+            }
+            if p.id == 2 {
+                p.through_wall = Some(wall(3, 0.98));
+            }
+        }
+        assert!(o.switch(2).is_some());
+        let mut app = app_for_outcome();
+        propose(&mut app, o);
+        app.accept_poses();
+        assert_eq!(pass_state(&app, 2).wall(), None, "the rival is no wall placement");
+        assert!(pass_state(&app, 2).doubt().is_some_and(|d| d.alternative && !d.weak_wall));
+        // Switched back it is the wall placement again.
+        let mut o = outcome_with_a_rival();
+        o.placements[1].through_wall = Some(wall(3, 0.98));
+        o.placements[1].quality = Some(good_fit());
+        assert!(o.switch(2).is_some() && o.switch(2).is_some());
+        let mut app = app_for_outcome();
+        propose(&mut app, o);
+        app.accept_poses();
+        assert_eq!(pass_state(&app, 2).wall().map(|w| w.thickness_mm), Some(3.7));
     }
 
     #[test]

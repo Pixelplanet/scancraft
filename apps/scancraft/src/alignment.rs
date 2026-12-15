@@ -392,6 +392,16 @@ impl Placement {
     pub fn moved_from_measured(&self) -> bool {
         self.pose != self.measured_pose
     }
+
+    /// The wall the pass's shown placement was found through: none once its rival is shown (the
+    /// rival is an ordinary pose, the wall belongs to the best placement).
+    pub fn shown_wall(&self) -> Option<scancraft_align::ThroughWall> {
+        if self.rival.is_some_and(|r| r.chosen) {
+            None
+        } else {
+            self.through_wall
+        }
+    }
 }
 
 /// The result of Align All, to preview before it is accepted.
