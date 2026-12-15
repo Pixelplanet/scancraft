@@ -80,6 +80,15 @@ pub struct ThroughWall {
     pub tried: usize,
 }
 
+impl ThroughWall {
+    /// The placement rests on enough evidence to be shown as a measured one: found with at least two
+    /// of the thicknesses tried, and the wall paired over at least half of both passes. Anything
+    /// less is a guess.
+    pub fn solid(&self) -> bool {
+        self.supporting >= 2 && self.fraction.min(self.reverse_fraction) >= 0.5
+    }
+}
+
 /// A pose found for the offset source.
 #[derive(Debug, Clone, Copy)]
 pub struct WallPose {

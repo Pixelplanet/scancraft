@@ -93,6 +93,9 @@ pub struct GraphEdge {
     /// Another placement of the pair that explains the data nearly as well as this one
     /// ([`RobustAlignment::ambiguity`]); the edge is then a guess between them.
     pub ambiguity: Option<Ambiguity>,
+    /// The pair was placed as the two faces of a thin wall that share no surface
+    /// ([`crate::thin_wall`]).
+    pub through_wall: Option<crate::thin_wall::ThroughWall>,
     pub state: EdgeState,
 }
 
@@ -114,6 +117,7 @@ impl GraphEdge {
                 reverse_check: None,
                 consistent: false,
                 ambiguity: None,
+                through_wall: None,
                 state: EdgeState::Rejected(Rejection::Failed(e)),
             },
             Ok(r) => {
@@ -138,6 +142,7 @@ impl GraphEdge {
                     reverse_check: r.reverse_check,
                     consistent: r.consistent,
                     ambiguity: r.ambiguity,
+                    through_wall: r.best.through_wall,
                     state,
                 }
             }
@@ -420,6 +425,7 @@ mod tests {
             reverse_check: None,
             consistent: true,
             ambiguity: None,
+            through_wall: None,
             state: EdgeState::Kept,
         }
     }

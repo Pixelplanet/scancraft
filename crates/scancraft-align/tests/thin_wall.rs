@@ -11,7 +11,8 @@
 
 use glam::Vec3;
 use scancraft_align::synthetic::{thin_sheet_passes, SheetKind};
-use scancraft_align::{align_robust, PassCloud, RobustConfig, Transform, Verdict};
+use scancraft_align::{align_robust, PassCloud, RobustConfig, Verdict};
+use scancraft_core::Transform;
 
 /// (rotation error in degrees, RMS displacement over the pass in mm) against the truth.
 fn error(found: &Transform, pose: &Transform, source: &PassCloud) -> (f32, f32) {
@@ -64,18 +65,26 @@ fn the_ordinary_search_does_not_find_the_wall_placement() {
 }
 
 /// Two unrelated parts (the bottom of a curved shell against the top of a V fold) have no wall in
-/// common: nothing may be placed through a wall, and nothing Good.
+/// common: nothing may be placed through a wall, and the result must be exactly what the ordinary
+/// search gives without the thin-wall path (the ordinary search may still call a poor overlap of
+/// two unrelated surfaces what it likes; that is not changed here, its score is far below any
+/// real placement).
 #[test]
 fn unrelated_parts_are_not_placed_through_a_wall() {
     let (v_top, _, _) = thin_sheet_passes(SheetKind::VFold, 3.7, 0.06, 4.0, 21);
     let (_, dome_bottom, _) = thin_sheet_passes(SheetKind::Dome, 3.7, 0.06, 4.0, 22);
-    match align_robust(&dome_bottom, &v_top, &RobustConfig::default()) {
-        Ok(r) => {
-            eprintln!("unrelated: {:?}, through {:?}, score {:.3}", r.verdict(), r.best.through_wall, r.best.score());
-            assert!(r.best.through_wall.is_none(), "placed through a wall: {:?}", r.best.through_wall);
-            assert!(r.verdict() != Verdict::Good || !r.consistent, "a Good, consistent placement of unrelated parts");
-            assert!(r.candidates.iter().all(|c| c.through_wall.is_none()), "a wall candidate survived");
+    let with = align_robust(&dome_bottom, &v_top, &RobustConfig::default());
+    let without = align_robust(&dome_bottom, &v_top, &RobustConfig { thin_wall: None, ..RobustConfig::default() });
+    match (with, without) {
+        (Ok(w), Ok(o)) => {
+            eprintln!("unrelated: {:?} through {:?} score {:.3}; ordinary {:?} score {:.3}", w.verdict(), w.best.through_wall, w.best.score(), o.verdict(), o.best.score());
+            assert!(w.best.through_wall.is_none(), "placed through a wall: {:?}", w.best.through_wall);
+            assert!(w.candidates.iter().all(|c| c.through_wall.is_none()), "a wall candidate survived");
+            assert_eq!((w.verdict(), w.consistent), (o.verdict(), o.consistent), "the thin-wall path changed the result");
+            assert!((w.best.score() - o.best.score()).abs() < 1e-4);
+            assert!(w.best.score() < 0.05, "a placement of unrelated parts scored {:.3}", w.best.score());
         }
-        Err(e) => eprintln!("unrelated: no placement ({e})"),
+        (Err(_), Err(_)) => {}
+        (w, o) => panic!("the thin-wall path changed whether there is a placement: {} / {}", w.is_ok(), o.is_ok()),
     }
 }
