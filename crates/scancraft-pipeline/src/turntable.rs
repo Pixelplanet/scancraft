@@ -916,6 +916,16 @@ impl DepthSource for TurntableFilter {
         self.filter_geometry(geometry)
     }
 
+    fn preparer(&self, split_sides: bool) -> Option<Box<dyn crate::GeometryPreparer>> {
+        // Feature/Color can prepare dense depth just as handheld does. The
+        // support decision and any crop still run in arrival order.
+        if self.require_support && !self.inner.pose_led() {
+            self.inner.preparer(split_sides)
+        } else {
+            None
+        }
+    }
+
     fn process_prepared(&mut self, frame: &SensorFrame, work: crate::PreparedGeometry) -> Option<FrameGeometry> {
         self.note_frame_timing(frame.frame_index, frame.timestamp_ms);
         let geometry = self.inner.process_prepared(frame, work)?;
