@@ -436,3 +436,55 @@ The pre-fix app test also failed on the missing capture event. App checks used
 | `recorded_hybrid_distance_histogram --ignored` (synthetic fallback) | `test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 659 filtered out; finished in 0.00s` |
 
 The release app build and Clippy completed. Clippy reported existing warnings.
+
+### Camera View footprint and stop snapshot
+
+The Scan-stage histogram shares the pre-existing Camera View image column. The live texture
+fits into the portion beside the histogram with its original aspect ratio. The card keeps
+its width and height budget, with settings beside the image in wide windows and above it in
+narrow windows. The two existing footprint assertions are unchanged. The chart regression
+also checks the fitted texture and outside-window labels at both widths. Long live-mask
+captions wrap within the fitted image, with the full message available on hover if clipped.
+[Camera View](../../apps/scancraft/src/ui_viewport.rs#L1245) ·
+[Layout tests](../../apps/scancraft/src/app.rs#L6970)
+
+The stop test uses simulated Full-field depth, so the histogram samples the depth image
+over a bounded 32×32 grid. Sampling a synthetic 640×512 image took 2.44 µs median in
+1,000 release measurements. The tracker lock still holds the queued frame. The test can observe
+a stale CSV when the capture record publishes its end time first. The writer now replaces
+the tracking CSV and writes the companion files before publishing the capture record.
+A blocked CSV write leaves the previous capture record visible. The worker's final write
+still includes the queued frame.
+[Snapshot write](../../apps/scancraft/src/capture.rs#L403) ·
+[CSV publication regression](../../apps/scancraft/src/app.rs#L16912)
+
+On Linux, the eight Camera View tests at `20ef623` reproduced both footprint failures.
+The CSV-publication regression failed when run against `d09628b`. The final focused run
+passed all 11 tests, including both footprint assertions, the chart and caption checks,
+and the CSV-publication regression.
+
+With the default test concurrency, both original footprint tests and the queued-frame stop test
+passed. Two simulator tests timed out waiting for tracked frames after their streams ended:
+`discarding_or_restoring_a_frame_takes_back_the_object_accepted_for_the_whole_pass` and
+`review_unswitched_auto_continues_as_handheld`.
+The same two tests passed with `--test-threads=2`, while four other simulator captures timed
+out with the same status. The app spawns preview stop and capture start as separate tasks
+that compete for the device mutex. If start acquires it first, the simulator's `stop_preview`
+can clear the active capture flag. This is a plausible cause of the stream endings.
+[Preview stop](../../apps/scancraft/src/app.rs#L1817) ·
+[Capture start](../../apps/scancraft/src/app.rs#L2359) ·
+[Simulator stop](../../crates/scancraft-driver/src/mock.rs#L1549)
+
+```sh
+cargo test --release --no-fail-fast -p scancraft --bin scancraft -- --skip discovery
+```
+
+```text
+test result: FAILED. 631 passed; 2 failed; 27 ignored; 0 measured; 2 filtered out; finished in 255.66s
+```
+
+With `--test-threads=2` appended after `--skip discovery`:
+
+```text
+test result: FAILED. 629 passed; 4 failed; 27 ignored; 0 measured; 2 filtered out; finished in 518.02s
+```
