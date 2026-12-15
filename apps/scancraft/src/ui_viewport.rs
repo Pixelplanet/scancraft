@@ -23,14 +23,14 @@ const INSET_HEADER_H: f32 = 26.0;
 /// Settings block height assumed before it was first drawn.
 const INSET_CONTROLS_H_GUESS: f32 = 140.0;
 /// Inner margin left and right of the settings block.
-const INSET_SETTINGS_MARGIN: f32 = 6.0;
+const INSET_SETTINGS_MARGIN: f32 = 4.0;
 /// Height of the marker legend under the camera image.
 const MARKER_LEGEND_H: f32 = 22.0;
 /// Width of the settings column to the right of the camera image (side-by-side layout), including
 /// its inner margin. Narrow enough that every row of the laser modes still has a slider.
-pub(crate) const SIDE_SETTINGS_W: f32 = 270.0;
+pub(crate) const SIDE_SETTINGS_W: f32 = 234.0;
 /// Gap between the image column and the settings column.
-const SIDE_GAP: f32 = 8.0;
+const SIDE_GAP: f32 = 6.0;
 /// Windows at least this wide put the camera settings to the right of the image (wide and short,
 /// so the pass list above gets the height); narrower ones stack them above the image as before.
 pub(crate) const SIDE_BY_SIDE_MIN_VIEW_W: f32 = 1000.0;
@@ -41,6 +41,24 @@ const SIDE_MAX_SHARE: f32 = 0.5;
 /// The pass list keeps at least this height (its header and four rows) under the Camera View; the
 /// camera takes the rest, so the list's size never decides the camera's.
 pub(crate) const LIST_FLOOR_H: f32 = 150.0;
+
+/// The Browser's hard minimum height in a narrow window (its header and a few rows): where the
+/// stacked Camera View would leave it less, the settings move beside the image instead.
+const BROWSER_HARD_FLOOR_H: f32 = 120.0;
+/// Narrowest window (view width) that has the room for the side-by-side card as a fallback.
+const SIDE_FALLBACK_MIN_VIEW_W: f32 = 800.0;
+
+/// Width of the distance strip right of the camera image: the slim histogram on the Scan stage
+/// (52 pt in the stacked card), the plain gauge elsewhere.
+pub(crate) fn distance_strip_w(app: &ScanCraftApp, side: bool) -> f32 {
+    if app.stage != crate::model::Stage::Scan {
+        GAUGE_W
+    } else if side {
+        crate::distance_histogram::WIDTH
+    } else {
+        crate::distance_histogram::NARROW_WIDTH
+    }
+}
 
 /// Whether the Camera View belongs on the current stage: Connect and Scan, and any stage while a
 /// capture runs. On Clean, Align, Mesh and Export the pass list takes the whole column.
@@ -401,7 +419,7 @@ pub fn central(app: &mut ScanCraftApp, root: &mut egui::Ui) {
         // The Camera View first (anchored to the bottom of the column, its size from the window
         // and its settings only), then the pass list in what is left above it: the same frame, so
         // the list never follows a stale camera, and the camera never follows the list.
-        let camera_rect = if inset_shown { Some(camera_inset(app, ctx, pos2(view.left() + kit::SHELL_GAP, content_bottom), max_w, inset_side_by_side(view.width())).card) } else { None };
+        let camera_rect = if inset_shown { Some(camera_inset(app, ctx, pos2(view.left() + kit::SHELL_GAP, content_bottom), max_w, inset_layout_side(app, view.width(), content_bottom - content_top)).card) } else { None };
         app.inset_rect = camera_rect;
         let column_w = ui_panels::BROWSER_WIDTH;
         let browser_bottom = camera_rect.map_or(content_bottom, |r| r.top() - kit::SHELL_GAP).max(content_top + 120.0);
@@ -1189,16 +1207,18 @@ fn display_menu(app: &mut ScanCraftApp, ctx: &egui::Context, bar: Rect) {
 pub(crate) fn inset_size_limits(app: &ScanCraftApp, view_w: f32, content_h: f32) -> f32 {
     let controls_h = if app.inset_controls_h > 0.0 { app.inset_controls_h } else { INSET_CONTROLS_H_GUESS };
     let budget_h = (content_h - LIST_FLOOR_H - kit::SHELL_GAP).max(0.0);
-    if inset_side_by_side(view_w) {
-        // Image and gauge at the left, the settings at the right: the card is as high as the
-        // taller column. The image column is header + image + legend; the settings column is
+    let side = inset_layout_side(app, view_w, content_h);
+    let strip_w = distance_strip_w(app, side);
+    if side {
+        // Image and distance strip at the left, the settings at the right: the card is as high as
+        // the taller column. The image column is header + image + legend; the settings column is
         // elastic (its height is what it is), so only the image is cut to the budget.
-        let room_w = view_w * SIDE_MAX_SHARE - GAUGE_W - 4.0 - SIDE_GAP - SIDE_SETTINGS_W - 2.0 * kit::CARD_INSET;
+        let room_w = view_w * SIDE_MAX_SHARE - strip_w - 4.0 - SIDE_GAP - SIDE_SETTINGS_W - 2.0 * kit::CARD_INSET;
         let fixed_h = INSET_HEADER_H + 2.0 + 4.0 + MARKER_LEGEND_H + 2.0 * kit::CARD_INSET;
         let fit = ((budget_h - fixed_h) / 0.8).min(room_w).min(INSET_MAX_W);
         return fit.max(INSET_MIN_W);
     }
-    let room_w = view_w - 4.0 * kit::SHELL_GAP - GAUGE_W - 4.0 - 4.0 * kit::CARD_INSET;
+    let room_w = view_w - 4.0 * kit::SHELL_GAP - strip_w - 4.0 - 4.0 * kit::CARD_INSET;
     // Header, the gaps round the image, the legend and the card's margins.
     let fixed_h = INSET_HEADER_H + 2.0 + 4.0 + MARKER_LEGEND_H + 2.0 * kit::CARD_INSET;
     let fit_w = |extra: f32| ((budget_h - fixed_h - extra) / 0.8).min(room_w).min(INSET_MAX_W);
@@ -1208,6 +1228,22 @@ pub(crate) fn inset_size_limits(app: &ScanCraftApp, view_w: f32, content_h: f32)
 /// Whether the camera settings sit to the right of the image in a view `view_w` wide.
 pub(crate) fn inset_side_by_side(view_w: f32) -> bool {
     view_w >= SIDE_BY_SIDE_MIN_VIEW_W
+}
+
+/// The layout of the card in a view `view_w` wide with `content_h` under the ribbon: side by side
+/// from [`SIDE_BY_SIDE_MIN_VIEW_W`] up; narrower, the settings stack above the image, unless the
+/// smallest stacked image and its settings would leave the pass list less than its hard minimum
+/// (a short, narrow window): then the card is wide and short instead of tall.
+pub(crate) fn inset_layout_side(app: &ScanCraftApp, view_w: f32, content_h: f32) -> bool {
+    if inset_side_by_side(view_w) {
+        return true;
+    }
+    if view_w < SIDE_FALLBACK_MIN_VIEW_W {
+        return false;
+    }
+    let controls_h = if app.inset_controls_h > 0.0 { app.inset_controls_h } else { INSET_CONTROLS_H_GUESS };
+    let stacked_h = INSET_HEADER_H + 2.0 + 4.0 + MARKER_LEGEND_H + 2.0 * kit::CARD_INSET + controls_h + 0.8 * INSET_MIN_W;
+    content_h - stacked_h < BROWSER_HARD_FLOOR_H + kit::SHELL_GAP
 }
 
 /// Where the parts of the camera view were drawn (the card for the layout; the rest for tests).
@@ -1220,6 +1256,8 @@ pub(crate) struct InsetLayout {
     /// The image area and the texture's fitted rectangle inside it (when an image is shown).
     pub image: Rect,
     pub fitted: Option<Rect>,
+    /// The distance strip (the slim histogram on the Scan stage, else the gauge), right of the image.
+    pub histogram: Rect,
     pub legend: Option<LegendLayout>,
     /// The live AI mask's caption over the colour image, where it was drawn.
     pub caption: Option<Rect>,
@@ -1246,12 +1284,14 @@ fn camera_inset(app: &mut ScanCraftApp, ctx: &egui::Context, pos: egui::Pos2, ma
     let t = Tokens::get();
     let w = app.inset_width;
     let h = w * 0.8;
-    let image_col_w = w + 4.0 + GAUGE_W;
+    let strip_w = distance_strip_w(app, side);
+    let image_col_w = w + 4.0 + strip_w;
     let card_w = if side { image_col_w + SIDE_GAP + SIDE_SETTINGS_W } else { image_col_w };
     let live = app.capture != Capture::Idle || app.previewing;
     let mut settings = Rect::NOTHING;
     let mut image = Rect::NOTHING;
     let mut fitted = None;
+    let mut histogram_rect = Rect::NOTHING;
     let mut legend = None;
     let mut caption = None;
     let mut live_action = None;
@@ -1300,12 +1340,11 @@ fn camera_inset(app: &mut ScanCraftApp, ctx: &egui::Context, pos: egui::Pos2, ma
             let mut image_block = |app: &mut ScanCraftApp, ui: &mut egui::Ui| {
                 let (row, _) = ui.allocate_exact_size(vec2(image_col_w, h), Sense::hover());
                 let show_histogram = app.stage == crate::model::Stage::Scan;
-                let distance_w = if show_histogram { crate::distance_histogram::WIDTH } else { GAUGE_W };
-                let gauge = Rect::from_min_max(pos2(row.right() - distance_w, row.top()), row.right_bottom());
-                // Keep the 5:4 Camera View slot and share its width with the histogram.
-                // The texture and its input area use the space to the left of the strip.
+                // The 5:4 image slot at the left, the distance strip beside it (never inside it).
+                let gauge = Rect::from_min_max(pos2(row.right() - strip_w, row.top()), row.right_bottom());
+                histogram_rect = gauge;
                 image = Rect::from_min_size(row.min, vec2(w, h));
-                let img_rect = Rect::from_min_max(row.min, pos2(gauge.left() - 4.0, row.bottom()));
+                let img_rect = image;
                 let img_resp = ui.interact(img_rect, ui.id().with("camera_image"), Sense::click_and_drag());
                 ui.painter().rect_filled(img_rect, t.radius_sm, t.control_fill);
                 let active_view = match app.inset_view {
@@ -1414,7 +1453,7 @@ fn camera_inset(app: &mut ScanCraftApp, ctx: &egui::Context, pos: egui::Pos2, ma
         }
         response.on_hover_text("Drag to resize the Camera View");
     });
-    InsetLayout { card: rect, settings, image, fitted, legend, caption, live_action }
+    InsetLayout { card: rect, settings, image, fitted, histogram: histogram_rect, legend, caption, live_action }
 }
 
 /// The camera view drawn headless for layout tests, as [`central`] places it in a view
@@ -1423,7 +1462,8 @@ fn camera_inset(app: &mut ScanCraftApp, ctx: &egui::Context, pos: egui::Pos2, ma
 pub(crate) fn camera_inset_for_test(app: &mut ScanCraftApp, ctx: &egui::Context, view_w: f32, content_h: f32) -> InsetLayout {
     let max_w = inset_size_limits(app, view_w, content_h);
     app.fit_inset_width(max_w);
-    camera_inset(app, ctx, pos2(kit::SHELL_GAP, content_h), max_w, inset_side_by_side(view_w))
+    let side = inset_layout_side(app, view_w, content_h);
+    camera_inset(app, ctx, pos2(kit::SHELL_GAP, content_h), max_w, side)
 }
 
 /// Marker colours: tracking (used for the pose), triangulated (3D, not used), detected only.

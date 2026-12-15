@@ -2,9 +2,10 @@ use egui::{pos2, Align2, Rect, Response, Sense, Ui};
 use scancraft_ui::Tokens;
 
 const BINS: usize = 32;
-const LABELS: [&str; 5] = ["Too near", "Excellent", "Good", "Far", "Too far"];
+pub(crate) const LABELS: [&str; 5] = ["Too near", "Excellent", "Good", "Far", "Too far"];
 
-pub(crate) const WIDTH: f32 = 120.0;
+/// Width of the slim histogram beside the Camera View image.
+pub(crate) const WIDTH: f32 = 56.0;
 
 #[derive(Debug)]
 pub(crate) struct DistanceHistogram {
@@ -57,111 +58,94 @@ impl DistanceHistogram {
     }
 }
 
+/// The slim vertical histogram's width beside a Camera View image (window sizes where the settings
+/// sit right of it), and the widths for the Capture Focus column and the narrow window.
+pub(crate) const FOCUS_WIDTH: f32 = 60.0;
+pub(crate) const NARROW_WIDTH: f32 = 52.0;
+
+/// Width of the mm tick column at the left of the bars.
+const TICK_W: f32 = 22.0;
+/// Height of the two readouts (shares too near / too far) above and below the bars.
+const HEAD_H: f32 = 16.0;
+/// The band the scanner works best in; it gets the subtle highlight.
+const BEST_BAND: usize = 1;
+
+impl DistanceHistogram {
+    /// The hover text: every band with its range in mm, and the shares outside the window.
+    pub(crate) fn tooltip(&self) -> String {
+        if self.valid == 0 {
+            return "No valid distance samples".to_string();
+        }
+        let percent = |count: usize| {
+            let p = self.share(count) * 100.0;
+            if count > 0 && p < 1.0 { "<1%".to_string() } else { format!("{p:.0}%") }
+        };
+        let mut lines = vec![
+            "Distance to the surface (mm), nearest at the top".to_string(),
+            format!("↑ Nearer than {:.0} mm: {} of the samples", self.edges[0], percent(self.near)),
+        ];
+        for (band, edges) in self.edges.windows(2).enumerate() {
+            lines.push(format!("{} {:.0}–{:.0} mm", LABELS[band], edges[0], edges[1]));
+        }
+        lines.push(format!("↓ Farther than {:.0} mm: {} of the samples", self.edges[5], percent(self.far)));
+        lines.join("\n")
+    }
+
+    /// The two readouts: the share nearer than the window (top) and farther (bottom), as drawn.
+    pub(crate) fn readouts(&self) -> Option<[String; 2]> {
+        if !self.has_samples() {
+            return None;
+        }
+        let text = |arrow: &str, count: usize| {
+            let p = self.share(count) * 100.0;
+            if count > 0 && p < 1.0 { format!("{arrow} <1%") } else { format!("{arrow} {p:.0}%") }
+        };
+        Some([text("↑", self.near), text("↓", self.far)])
+    }
+}
+
+/// Draws the slim histogram in `rect` (52-60 pt wide, as high as the camera it belongs to): mm
+/// ticks at the left, five tinted distance bands with the 32 bins across them, the share too near
+/// above and too far below. The band names are in the tooltip.
 pub(crate) fn show(ui: &mut Ui, rect: Rect, hist: &DistanceHistogram) -> Response {
     let t = Tokens::get();
     let painter = ui.painter_at(rect);
     let response = ui.interact(rect, ui.id().with("distance_histogram"), Sense::hover());
     let font = egui::FontId::proportional(10.0);
-    let text_left = rect.left() + 3.0;
-    let label_right = rect.right() - 3.0;
-    let chart = Rect::from_min_max(
-        pos2(rect.left() + 28.0, rect.top() + 21.0),
-        pos2(rect.right() - 3.0, rect.bottom() - 21.0),
-    );
+    let chart = Rect::from_min_max(pos2(rect.left() + TICK_W, rect.top() + HEAD_H), pos2(rect.right() - 2.0, rect.bottom() - HEAD_H));
     let min = hist.edges[0];
     let span = hist.edges[5] - min;
     let y = |mm| chart.top() + (mm - min) / span * chart.height();
-    let colors = [
-        t.warning,
-        t.form_success,
-        t.form_success,
-        t.text_dim,
-        t.warning,
-    ];
+    let colors = [t.warning, t.form_success, t.form_success, t.text_dim, t.warning];
     let peak = hist.bins.iter().copied().max().unwrap_or(0).max(1) as f32;
-    painter.text(
-        pos2(text_left, rect.top() + 7.0),
-        Align2::LEFT_CENTER,
-        "mm",
-        font.clone(),
-        t.text_dim,
-    );
-    if hist.has_samples() {
-        for (count, label, y) in [
-            (hist.near, LABELS[0], rect.top() + 7.0),
-            (hist.far, LABELS[4], rect.bottom() - 7.0),
-        ] {
-            let percent = hist.share(count) * 100.0;
-            let value = if count > 0 && percent < 1.0 {
-                format!("{label} <1%")
-            } else {
-                format!("{label} {percent:.0}%")
-            };
-            painter.text(
-                pos2(label_right, y),
-                Align2::RIGHT_CENTER,
-                value,
-                font.clone(),
-                if count > 0 { t.warning } else { t.text_dim },
-            );
+    match hist.readouts() {
+        Some([near, far]) => {
+            for (text, count, at, align) in [(near, hist.near, rect.top() + HEAD_H * 0.5, Align2::CENTER_CENTER), (far, hist.far, rect.bottom() - HEAD_H * 0.5, Align2::CENTER_CENTER)] {
+                painter.text(pos2(chart.center().x, at), align, text, font.clone(), if count > 0 { t.warning } else { t.text_dim });
+            }
         }
-    } else {
-        painter.text(
-            pos2(label_right, rect.top() + 7.0),
-            Align2::RIGHT_CENTER,
-            "No depth samples",
-            font.clone(),
-            t.text_dim,
-        );
+        None => {
+            painter.text(pos2(chart.center().x, rect.top() + HEAD_H * 0.5), Align2::CENTER_CENTER, "mm", font.clone(), t.text_dim);
+        }
     }
     for (band, edges) in hist.edges.windows(2).enumerate() {
-        let band_rect = Rect::from_min_max(
-            pos2(chart.left(), y(edges[0])),
-            pos2(chart.right(), y(edges[1])),
-        );
-        painter.rect_filled(band_rect, 0.0, colors[band].gamma_multiply(0.13));
+        let band_rect = Rect::from_min_max(pos2(chart.left(), y(edges[0])), pos2(chart.right(), y(edges[1])));
+        let strength = if band == BEST_BAND { 0.26 } else { 0.12 };
+        painter.rect_filled(band_rect, 0.0, colors[band].gamma_multiply(strength));
+        if band == BEST_BAND {
+            painter.rect_filled(Rect::from_min_size(band_rect.min, egui::vec2(2.0, band_rect.height())), 0.0, colors[band]);
+        }
     }
     let bin_h = chart.height() / BINS as f32;
-    for (bin, &count) in hist
-        .bins
-        .iter()
-        .enumerate()
-        .filter(|(_, count)| **count != 0)
-    {
+    for (bin, &count) in hist.bins.iter().enumerate().filter(|(_, count)| **count != 0) {
         let top = chart.top() + bin as f32 * bin_h;
         let width = chart.width() * count as f32 / peak;
-        painter.rect_filled(
-            Rect::from_min_size(pos2(chart.left(), top), egui::vec2(width, bin_h)),
-            0.0,
-            t.text_dim.gamma_multiply(0.55),
-        );
-    }
-    for (band, edges) in hist.edges.windows(2).enumerate() {
-        let yy = (y(edges[0]) + y(edges[1])) * 0.5;
-        painter.text(
-            pos2(label_right - 2.0, yy),
-            Align2::RIGHT_CENTER,
-            LABELS[band],
-            font.clone(),
-            t.text,
-        );
+        painter.rect_filled(Rect::from_min_size(pos2(chart.left(), top), egui::vec2(width, bin_h)), 0.0, t.text_dim.gamma_multiply(0.55));
     }
     for &edge in &hist.edges {
-        painter.text(
-            pos2(chart.left() - 3.0, y(edge)),
-            Align2::RIGHT_CENTER,
-            format!("{edge:.0}"),
-            font.clone(),
-            t.text_dim,
-        );
+        painter.text(pos2(chart.left() - 3.0, y(edge)), Align2::RIGHT_CENTER, format!("{edge:.0}"), font.clone(), t.text_dim);
     }
-    if hist.valid == 0 {
-        response.on_hover_text("No valid distance samples")
-    } else {
-        response.on_hover_text(
-            "Distance distribution. Percentages outside the scale are shares of valid samples.",
-        )
-    }
+    response.on_hover_text(hist.tooltip())
 }
 
 #[cfg(test)]

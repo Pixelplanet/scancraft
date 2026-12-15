@@ -2245,7 +2245,8 @@ pub fn camera_controls(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     let control = app.camera_control();
     let laser_light = scanner_buttons::is_laser_light(app.settings_light());
     let target = app.step_target();
-    kit::scope(ui, |ui| {
+    // Compact rows: the settings column is 228 pt wide and every slider still needs a track.
+    kit::compact(ui, |ui| kit::scope(ui, |ui| {
         if app.camera_adjustable() {
             let mut exposure_ms = app.scan_config.depth_exposure_us as f32 / 1000.0;
             let (changed, _) = kit::marked(ui, target == Some(StepTarget::Exposure), |ui| kit::slider_row(ui, "Exposure", &mut exposure_ms, 0.05..=20.0, 2, "ms").changed());
@@ -2310,7 +2311,7 @@ pub fn camera_controls(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                 }
             });
         }
-    });
+    }));
 }
 
 /// The laser rows of the camera view: one per laser setting the scanner offers in this mode
@@ -2325,10 +2326,11 @@ fn laser_rows(app: &mut ScanCraftApp, ui: &mut egui::Ui, target: Option<StepTarg
     }
     let mut next_start = false;
     for (setting, control) in settings {
-        // "Laser" is the laser exposure (in ms; the tooltip names it); a power gets its own
-        // name so both can share the card.
+        // "Laser" is the laser exposure (in ms; the tooltip names it); the power is "Power" (a
+        // label wider than the compact rows' 54 pt would shorten its slider; the tooltip says
+        // "Laser power").
         let label = match setting {
-            LaserSetting::Power => "Laser power",
+            LaserSetting::Power => "Power",
             LaserSetting::Exposure { .. } => "Laser",
         };
         if let CameraControl::Preset { why } = &control {
@@ -2339,7 +2341,7 @@ fn laser_rows(app: &mut ScanCraftApp, ui: &mut egui::Ui, target: Option<StepTarg
         match setting {
             LaserSetting::Power => {
                 let mut power = app.scan_config.laser_power.clamp(1, 10);
-                let (changed, _) = kit::marked(ui, target == Some(StepTarget::LaserPower), |ui| kit::slider_row(ui, label, &mut power, 1..=10, 0, "").changed());
+                let (changed, _) = kit::marked(ui, target == Some(StepTarget::LaserPower), |ui| kit::slider_row(ui, label, &mut power, 1..=10, 0, "").on_hover_text("Laser power (1-10)").changed());
                 if changed {
                     app.change_laser(DeviceParam::LaserPower(power));
                 }

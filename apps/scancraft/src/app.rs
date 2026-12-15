@@ -6823,10 +6823,11 @@ mod tests {
         let ctx = egui::Context::default();
         scancraft_ui::fonts::install(&ctx);
         let t = scancraft_ui::Tokens::get();
-        // The settings column of the Camera View at its default width (image + gauge less margins).
-        let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(306.0, 2000.0))), ..Default::default() };
+        // The settings column of the Camera View: its width less the block's inner margins.
+        let column = crate::ui_viewport::SIDE_SETTINGS_W - 8.0;
+        let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(column, 2000.0))), ..Default::default() };
         let out = crate::test_frame::run_ui(&ctx, input, |ui| {
-            ui.set_width(306.0);
+            ui.set_width(column);
             scancraft_ui::kit::scope(ui, |ui| crate::ui_panels::camera_controls(&mut app, ui));
         });
         let mut widths: Vec<f32> = Vec::new();
@@ -6845,6 +6846,7 @@ mod tests {
         for w in &widths {
             assert!((w - first).abs() < 0.5, "one track length for the card's sliders: {widths:?}");
         }
+        assert!(first >= 55.0, "the narrower settings column keeps every slider comfortably draggable: {widths:?}");
     }
 
     // ------------------------------------------------------------ the Camera View card
@@ -6897,6 +6899,7 @@ mod tests {
     #[test]
     fn camera_view_settings_sit_right_of_the_image_and_the_legend_below_it() {
         let (mut app, ctx) = camera_view_app();
+        app.stage = Stage::Scan;
         app.previewing = true;
         app.overlay = Some(marker_overlay(12));
         let mut last = None;
@@ -6908,12 +6911,13 @@ mod tests {
         assert!(tracks.len() >= 4, "exposure, gain, near and far: {tracks:?}");
         for r in &tracks {
             // Owner, 2026-12-12: the settings are a column to the right of the image (and its
-            // distance gauge), inside the card, level with the image.
-            assert!(r.left() >= l.image.right() + 20.0, "a slider right of the image and its gauge: {r:?} vs image {:?}", l.image);
+            // distance strip), inside the card, level with the image.
+            assert!(r.left() >= l.histogram.right() + 6.0, "a slider right of the image and the slim histogram: {r:?} vs histogram {:?}", l.histogram);
             assert!(r.top() >= l.card.top() && r.bottom() <= l.card.bottom(), "inside the card: {r:?} vs {:?}", l.card);
             assert!(r.right() <= l.card.right(), "inside the card: {r:?} vs {:?}", l.card);
         }
-        assert!(l.settings.left() >= l.image.right() + 20.0 && l.settings.right() <= l.card.right() + 0.5, "settings {:?} beside image {:?}", l.settings, l.image);
+        assert!(l.settings.left() >= l.histogram.right() + 6.0 && l.settings.right() <= l.card.right() + 0.5, "settings {:?} beside histogram {:?}", l.settings, l.histogram);
+        assert!(l.histogram.left() >= l.image.right() + 3.0, "the histogram is beside the image, not in it: {:?} {:?}", l.histogram, l.image);
         assert!(l.settings.top() < l.image.bottom() && l.settings.bottom() > l.image.top(), "settings level with the image: {:?} {:?}", l.settings, l.image);
         let legend = l.legend.expect("a legend with markers");
         assert!(legend.row.top() >= l.image.bottom() - 0.5 && legend.row.bottom() <= l.card.bottom() + 0.5, "legend under the image: {:?}", legend.row);
@@ -6926,7 +6930,9 @@ mod tests {
     #[test]
     fn camera_view_stacks_its_settings_above_the_image_in_a_narrow_window() {
         let (mut app, ctx) = camera_view_app();
+        app.stage = Stage::Scan;
         app.previewing = true;
+        app.ir_texture = Some(ctx.load_texture("test camera", egui::ColorImage::filled([80, 64], egui::Color32::WHITE), TextureOptions::LINEAR));
         app.overlay = Some(marker_overlay(12));
         let mut last = None;
         for _ in 0..3 {
@@ -6940,12 +6946,19 @@ mod tests {
             assert!(r.left() >= l.card.left() && r.right() <= l.card.right(), "inside the card: {r:?} vs {:?}", l.card);
         }
         assert!(l.card.width() <= 340.0, "one narrow column: {:?}", l.card);
+        // The slim histogram sits beside the image and does not crush it below the minimum.
+        let fitted = l.fitted.expect("the live image");
+        assert!(fitted.width() >= 220.0, "the image keeps its width beside the histogram: {fitted:?}");
+        assert!(l.histogram.left() >= l.image.right() + 3.0 && l.histogram.width() <= 64.0, "{:?} beside {:?}", l.histogram, l.image);
         app.previewing = false;
     }
 
     #[test]
     fn camera_view_default_footprint_is_wide_and_short() {
         let (mut app, ctx) = camera_view_app();
+        app.stage = Stage::Scan;
+        app.previewing = true;
+        app.ir_texture = Some(ctx.load_texture("test camera", egui::ColorImage::filled([80, 64], egui::Color32::WHITE), TextureOptions::LINEAR));
         let content_h = 860.0;
         let mut l = None;
         for _ in 0..3 {
@@ -6956,6 +6969,10 @@ mod tests {
         assert!((l.image.width() / l.image.height() - 1.25).abs() < 0.01, "5:4 image: {:?}", l.image);
         assert!(l.card.width() <= 0.4 * 1600.0, "no more than 40 % of the window's width: {:?}", l.card);
         assert!(l.card.height() <= 300.0, "short: {:?}", l.card);
+        // The histogram no longer shrinks the image: the live image fills its whole slot.
+        assert!(l.fitted.unwrap().width() >= crate::ui_viewport::INSET_DEFAULT_W - 1.0, "the image keeps its full width: {:?}", l.fitted);
+        // Wide card at 1440 x 900: at most 600 pt (the settings column is narrower than it was).
+        assert!(l.card.width() <= 600.0, "{:?}", l.card);
         // The stacked card of the same window (the layout before 2026-12-12) was far taller.
         let (mut stacked, ctx) = camera_view_app();
         let mut st = None;
@@ -6967,8 +6984,8 @@ mod tests {
     }
 
     #[test]
-    fn camera_view_histogram_shares_the_image_slot() {
-        for view_width in [900.0, 1600.0] {
+    fn camera_view_histogram_sits_beside_full_image() {
+        for view_width in [900.0, 1100.0, 1600.0] {
             let (mut app, ctx) = camera_view_app();
             app.stage = Stage::Scan;
             app.previewing = true;
@@ -6981,11 +6998,18 @@ mod tests {
             camera_view_frame(&mut app, &ctx, Vec::new(), view_width, 860.0);
             let (layout, output) = camera_view_frame(&mut app, &ctx, Vec::new(), view_width, 860.0);
             let fitted = layout.fitted.expect("the live image");
-            assert!(fitted.right() < layout.image.right(), "the texture leaves room within the image slot");
+            assert!(layout.histogram.left() >= layout.image.right() + 3.0, "{view_width}: the histogram is outside the image slot: {:?} vs {:?}", layout.histogram, layout.image);
+            assert!(layout.histogram.width() <= 64.0, "{view_width}: slim: {:?}", layout.histogram);
+            assert!((fitted.width() - layout.image.width()).abs() < 1.0, "{view_width}: the 5:4 image fills its slot: {fitted:?} vs {:?}", layout.image);
             assert!((fitted.width() / fitted.height() - 1.25).abs() < 0.01);
+            assert!(layout.card.contains_rect(layout.histogram), "{view_width}: inside the card");
+            // Near the top, far at the bottom, both fully inside the strip (no clipping).
             let texts = shape_texts(&output);
-            assert!(texts.iter().any(|text| text == "Too near 33%"));
-            assert!(texts.iter().any(|text| text == "Too far 33%"));
+            assert!(texts.iter().any(|text| text == "\u{2191} 33%"), "{texts:?}");
+            assert!(texts.iter().any(|text| text == "\u{2193} 33%"), "{texts:?}");
+            assert!(!texts.iter().any(|text| text == "Too near 33%"), "the words are in the tooltip, not in the bar");
+            let tip = app.distance_histogram.as_ref().unwrap().tooltip();
+            assert!(tip.contains("Nearer than 250 mm: 33%") && tip.contains("Excellent 290") && tip.contains("Farther than 500 mm: 33%"), "{tip}");
         }
     }
 
@@ -6999,6 +7023,14 @@ mod tests {
         let (big, out) = camera_view_frame(&mut app, &ctx, Vec::new(), 1900.0, 1400.0);
         assert!(slider_tracks(&out).len() >= 4, "exposure, gain, near and far at the largest size");
         assert!(big.settings.left() >= big.image.right());
+        // On the Scan stage the slim histogram sits between the image and the settings.
+        app.stage = Stage::Scan;
+        let (scan, _) = camera_view_frame(&mut app, &ctx, Vec::new(), 1900.0, 1400.0);
+        assert!(scan.settings.left() >= scan.histogram.right(), "{:?} {:?}", scan.settings, scan.histogram);
+        assert!(scan.histogram.left() >= scan.image.right() + 3.0);
+        app.stage = Stage::Connect;
+        let (connect, _) = camera_view_frame(&mut app, &ctx, Vec::new(), 1900.0, 1400.0);
+        assert!(connect.settings.left() >= connect.image.right() + 26.0, "Connect keeps the plain gauge: {:?} {:?}", connect.settings, connect.image);
         app.inset_width = 100.0;
         camera_view_frame(&mut app, &ctx, Vec::new(), 1600.0, 860.0);
         assert_eq!(app.inset_width, crate::ui_viewport::INSET_MIN_W);
@@ -7062,7 +7094,7 @@ mod tests {
         // size comes from the window and its settings only; the pass list is what is left above it.
         // The last size is about the 1100x680 window's room under the app bar, ribbon and status bar:
         // there the smallest image and all its settings leave the list its hard minimum (120 pt).
-        for (w, h, floor) in [(1440.0, 900.0, crate::ui_viewport::LIST_FLOOR_H), (1280.0, 720.0, crate::ui_viewport::LIST_FLOOR_H), (1100.0, 680.0, crate::ui_viewport::LIST_FLOOR_H), (1100.0, 620.0, 120.0)] {
+        for (w, h, floor) in [(1440.0, 900.0, crate::ui_viewport::LIST_FLOOR_H), (1280.0, 720.0, crate::ui_viewport::LIST_FLOOR_H), (1100.0, 680.0, crate::ui_viewport::LIST_FLOOR_H), (1100.0, 620.0, 120.0), (900.0, 640.0, 120.0)] {
             let mut cameras = Vec::new();
             for n in [0_u32, 2, 20] {
                 let (mut app, ctx) = camera_view_app();
@@ -7078,6 +7110,7 @@ mod tests {
                 let list = area_rect(&ctx, "browser_card").expect("the pass list");
                 assert!(list.bottom() <= cam.top() + 0.5, "{n} passes at {w}x{h}: the list {list:?} stays above the camera {cam:?}");
                 assert!((list.left() - cam.left()).abs() < 0.5, "one column, one left edge: {list:?} {cam:?}");
+                assert!(cam.top() - list.top() >= 120.0 + scancraft_ui::kit::SHELL_GAP - 0.5, "{n} passes at {w}x{h}: the list keeps its 120 pt floor above the camera: {list:?} {cam:?}");
                 if n == 20 {
                     assert!(list.height() >= floor - 0.5, "{w}x{h}, 20 passes: the list keeps rows: {list:?}");
                 }
@@ -7112,8 +7145,12 @@ mod tests {
             assert!(content.contains_rect(cam), "{w}x{h}: the card {cam:?} stays in the window");
             assert!(list.bottom() <= cam.top() + 0.5 && list.height() >= 120.0 - 0.5, "{w}x{h}: the list {list:?} above the camera {cam:?}");
             // Every row of the card is inside it: draw it again and read the settings block.
-            let l = camera_view_frame(&mut app, &ctx, Vec::new(), w, h - 130.0).0;
+            let (l, out) = camera_view_frame(&mut app, &ctx, Vec::new(), w, h - 130.0);
             assert!(l.settings.left() >= l.image.right() && l.settings.right() <= l.card.right() + 0.5 && l.settings.bottom() <= l.card.bottom() + 0.5, "{w}x{h}: settings {:?} in card {:?}", l.settings, l.card);
+            // The narrower settings column still gives every laser slider a track to drag.
+            let tracks = slider_tracks(&out);
+            assert!(tracks.len() >= 5, "{w}x{h}: exposure, gain, laser rows, near and far: {tracks:?}");
+            assert!(tracks.iter().all(|r| r.width() >= 55.0), "{w}x{h}: every track at least 55 pt: {tracks:?}");
         }
     }
 
@@ -12268,13 +12305,13 @@ mod tests {
         let shown = camera_control_texts(&mut app);
         assert!(shown.iter().any(|t| t == "Laser") && shown.iter().filter(|t| *t == "Preset").count() == 2, "{shown:?}");
         assert_eq!(crate::ui_panels::laser_summary(&app).as_deref(), Some("preset"));
-        // A laser power (the simulator) next to exposure and gain: its row is "Laser power" and
+        // A laser power (the simulator) next to exposure and gain: its row is "Power" and
         // all the card's sliders keep one track length.
         let (mut app, _) = capturing_with(CameraControl::Live);
         app.capture = Capture::Idle;
         app.scan_config.light = LightSource::CrossLines;
         let shown = camera_control_texts(&mut app);
-        assert!(shown.iter().any(|t| t == "Laser power"), "{shown:?}");
+        assert!(shown.iter().any(|t| t == "Power"), "{shown:?}");
         assert_eq!(crate::ui_panels::laser_summary(&app).as_deref(), Some("power 5"));
         let (_, tracks) = camera_controls_frame(&mut app);
         assert_eq!(tracks.len(), 5, "exposure, gain, laser power, near, far: {tracks:?}");
