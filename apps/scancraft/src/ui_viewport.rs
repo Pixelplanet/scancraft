@@ -42,6 +42,24 @@ const SIDE_MAX_SHARE: f32 = 0.5;
 /// camera takes the rest, so the list's size never decides the camera's.
 pub(crate) const LIST_FLOOR_H: f32 = 150.0;
 
+/// Tallest the Browser's Peek overlay gets while capturing.
+const PEEK_MAX_H: f32 = 420.0;
+
+/// The primary feed's default for the setup, once per change of setup: Colour when the scanner has
+/// a colour camera and the setup tracks or records with colour, else IR. What the user chose
+/// with the switch (or a script) is kept for the session.
+pub(crate) fn sync_inset_view(app: &mut ScanCraftApp) {
+    let has_rgb = app.connection.as_ref().is_some_and(|c| c.capabilities.has_rgb_camera);
+    let wanted = has_rgb && app.pass_has_colour(&app.scan_config.clone());
+    if app.inset_auto_colour == Some(wanted) {
+        return;
+    }
+    app.inset_auto_colour = Some(wanted);
+    if !app.inset_view_manual {
+        app.inset_view = if wanted { crate::app::InsetView::Color } else { crate::app::InsetView::Ir };
+    }
+}
+
 /// The Browser's hard minimum height in a narrow window (its header and a few rows): where the
 /// stacked Camera View would leave it less, the settings move beside the image instead.
 const BROWSER_HARD_FLOOR_H: f32 = 120.0;
@@ -395,6 +413,7 @@ pub fn central(app: &mut ScanCraftApp, root: &mut egui::Ui) {
         // The camera view shows whenever a scanner is connected: its controls (exposure, depth
         // range) are needed before the first preview too.
         let inset_shown = camera_view_wanted(app);
+        sync_inset_view(app);
         let content_top = cards.bottom;
         let content_bottom = view.bottom() - kit::SHELL_GAP;
         let max_w = inset_size_limits(app, view.width(), content_bottom - content_top);
@@ -402,23 +421,51 @@ pub fn central(app: &mut ScanCraftApp, root: &mut egui::Ui) {
         if app.capture != Capture::Idle {
             app.strip_dismissed = false;
         }
+        // Capture Focus (a capture on the Scan stage): the Browser is a chip, the Camera View one
+        // tall column with the large primary feed, the optional second feed and the histogram.
+        let focus_geom = if inset_shown { focus_geometry(app, view.width(), view.height(), content_bottom - content_top) } else { None };
+        if focus_geom.is_none() {
+            app.browser_peek = false;
+        }
         // The Camera View first (anchored to the bottom of the column, its size from the window
         // and its settings only), then the pass list in what is left above it: the same frame, so
         // the list never follows a stale camera, and the camera never follows the list.
-        let camera_rect = if inset_shown { Some(camera_inset(app, ctx, pos2(view.left() + kit::SHELL_GAP, content_bottom), max_w, inset_layout_side(app, view.width(), content_bottom - content_top)).card) } else { None };
+        let camera_rect = if inset_shown {
+            let at = if focus_geom.is_some() { pos2(view.left() + kit::SHELL_GAP, content_top + BROWSER_CHIP_H + kit::SHELL_GAP) } else { pos2(view.left() + kit::SHELL_GAP, content_bottom) };
+            let layout = camera_inset(app, ctx, at, max_w, inset_layout_side(app, view.width(), content_bottom - content_top), focus_geom);
+            app.inset_layout = Some(layout);
+            Some(layout.card)
+        } else {
+            app.inset_layout = None;
+            app.feeds_shown.set(crate::app::FeedSet::NONE);
+            None
+        };
         app.inset_rect = camera_rect;
         let column_w = ui_panels::BROWSER_WIDTH;
         let browser_bottom = camera_rect.map_or(content_bottom, |r| r.top() - kit::SHELL_GAP).max(content_top + 120.0);
-        let browser_bounds = Rect::from_min_max(pos2(view.left() + kit::SHELL_GAP, content_top), pos2(view.left() + kit::SHELL_GAP + column_w, browser_bottom));
-        ui_panels::browser(app, ctx, browser_bounds);
+        let mut browser_bounds = Rect::from_min_max(pos2(view.left() + kit::SHELL_GAP, content_top), pos2(view.left() + kit::SHELL_GAP + column_w, browser_bottom));
+        if focus_geom.is_some() {
+            // The pass list is one line while capturing; "Peek" opens it over the 3D view, to the
+            // right of the cameras, without resizing them.
+            browser_bounds = ui_panels::browser_chip(app, ctx, browser_bounds.min);
+            if app.browser_peek {
+                let left = camera_rect.map_or(browser_bounds.right(), |r| r.right()).max(browser_bounds.right()) + kit::SHELL_GAP;
+                let bottom = (content_top + PEEK_MAX_H).min(bar.top() - kit::SHELL_GAP - 30.0).max(content_top + 120.0);
+                ui_panels::browser(app, ctx, Rect::from_min_max(pos2(left, content_top), pos2(left + column_w, bottom)));
+            }
+        } else {
+            ui_panels::browser(app, ctx, browser_bounds);
+        }
         // Only the inspector can extend over a wide preview.
+        let column_right = camera_rect.map_or(browser_bounds.right(), |r| r.right().max(browser_bounds.right()));
+        let inspector_left = if focus_geom.is_some() { column_right + kit::SHELL_GAP } else { view.left() + 2.0 * kit::SHELL_GAP + column_w };
         let inspector_bottom = if camera_rect.is_some_and(|r| r.width() > column_w) { browser_bottom } else { bar.top() - kit::SHELL_GAP - 30.0 };
-        let inspector_bounds = Rect::from_min_max(pos2(view.left() + 2.0 * kit::SHELL_GAP + column_w, content_top), pos2(view.left() + 2.0 * kit::SHELL_GAP + column_w + ui_panels::INSPECTOR_WIDTH, inspector_bottom));
+        let inspector_bounds = Rect::from_min_max(pos2(inspector_left, content_top), pos2(inspector_left + ui_panels::INSPECTOR_WIDTH, inspector_bottom));
         let inspector_rect = ui_panels::inspector(app, ctx, inspector_bounds);
         let props_top = triad_center.y + TRIAD_RADIUS + kit::SHELL_GAP + 4.0;
         let props_bounds = Rect::from_min_max(pos2(view.right() - kit::SHELL_GAP - ui_panels::PROPERTIES_WIDTH, props_top), pos2(view.right() - kit::SHELL_GAP, bar.top() - kit::SHELL_GAP - 30.0));
         let props_rect = ui_panels::properties(app, ctx, props_bounds);
-        app.free_view = free_view_of(view, camera_rect.map_or(browser_bounds.right(), |r| r.right().max(browser_bounds.right())), inspector_rect, props_rect);
+        app.free_view = free_view_of(view, column_right, inspector_rect, props_rect);
     });
 }
 
@@ -1325,6 +1372,14 @@ pub(crate) struct InsetLayout {
     pub caption: Option<Rect>,
     /// What a click or drag on the colour image asked of the live AI mask this frame.
     pub live_action: Option<crate::live_ai::LiveAction>,
+    /// Capture Focus: the second feed's slot (IR / Depth beside the primary Colour) and the
+    /// texture's fitted rectangle in it; `NOTHING` / `None` when there is none.
+    pub secondary: Rect,
+    pub secondary_fitted: Option<Rect>,
+    /// Capture Focus: the one line that says the depth window is locked.
+    pub depth_line: Option<Rect>,
+    /// Whether this is the Capture Focus card.
+    pub focus: bool,
 }
 
 /// The marker legend's row and the right end of what it drew.
@@ -1335,20 +1390,281 @@ pub(crate) struct LegendLayout {
     pub ink_right: f32,
 }
 
+/// Height of the Browser chip that replaces the pass list while capturing.
+pub(crate) const BROWSER_CHIP_H: f32 = 30.0;
+/// The second feed appears in a window at least this tall (the view under the app bar and above
+/// the status bar; a window of 800 pt).
+pub(crate) const DUAL_FEED_MIN_VIEW_H: f32 = 742.0;
+/// Height of the second feed's header row (its name and the `IR | Depth | Off` switch).
+const SECONDARY_HEADER_H: f32 = 24.0;
+/// The second feed is at most this share of its width tall (16:9): a compact second look.
+const SECONDARY_MAX_RATIO: f32 = 9.0 / 16.0;
+/// Smallest the primary image is cut to when the second feed takes the room.
+const PRIMARY_MIN_RATIO: f32 = 0.5;
+
+/// What the Capture Focus card is made of for this window and state.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct FocusGeom {
+    /// Width of the images (and of the settings under them).
+    pub image_w: f32,
+    /// Width of the slim histogram beside them.
+    pub strip_w: f32,
+    /// The primary feed's slot height.
+    pub primary_h: f32,
+    /// The second feed and its slot height.
+    pub secondary: Option<(crate::app::InsetView, f32)>,
+}
+
+/// Capture Focus applies on the Scan stage while a capture runs (Starting to Stopping, paused
+/// too) and the Camera View is shown.
+pub(crate) fn focus_wanted(app: &ScanCraftApp) -> bool {
+    app.stage == crate::model::Stage::Scan && app.capture != Capture::Idle && camera_view_wanted(app)
+}
+
+/// The Capture Focus column: 336 pt (its images 320 pt) from a 1200 pt view, 280 pt from 1000,
+/// else 248.
+pub(crate) fn focus_image_w(view_w: f32) -> f32 {
+    if view_w >= 1200.0 {
+        320.0
+    } else if view_w >= SIDE_BY_SIDE_MIN_VIEW_W {
+        264.0
+    } else {
+        232.0
+    }
+}
+
+/// The slim histogram's width in the Capture Focus card.
+pub(crate) fn focus_strip_w(view_w: f32) -> f32 {
+    if view_w >= 1200.0 {
+        crate::distance_histogram::FOCUS_WIDTH
+    } else if view_w >= SIDE_BY_SIDE_MIN_VIEW_W {
+        crate::distance_histogram::WIDTH
+    } else {
+        crate::distance_histogram::NARROW_WIDTH
+    }
+}
+
+/// The texture of a camera view, as the card shows it (the live AI mask over colour).
+fn feed_texture(app: &ScanCraftApp, view: crate::app::InsetView) -> Option<&egui::TextureHandle> {
+    match view {
+        crate::app::InsetView::Ir => app.ir_texture.as_ref(),
+        crate::app::InsetView::Depth => app.depth_texture.as_ref(),
+        crate::app::InsetView::Color => app.ai_mask_texture.as_ref().filter(|_| app.settings.live_ai_segment).or(app.color_texture.as_ref()),
+    }
+}
+
+/// The feed the card shows large: the chosen view where the scanner has it (Depth only while
+/// capturing, Colour only with an RGB camera), else IR.
+pub(crate) fn primary_view(app: &ScanCraftApp) -> crate::app::InsetView {
+    let has_depth = app.capture != Capture::Idle;
+    let has_rgb = app.connection.as_ref().is_some_and(|c| c.capabilities.has_rgb_camera);
+    match app.inset_view {
+        crate::app::InsetView::Depth if has_depth => crate::app::InsetView::Depth,
+        crate::app::InsetView::Color if has_rgb => crate::app::InsetView::Color,
+        _ => crate::app::InsetView::Ir,
+    }
+}
+
+/// The views the second feed can show: the other two (IR, Depth, Colour order) where the scanner
+/// has them.
+pub(crate) fn secondary_candidates(app: &ScanCraftApp) -> Vec<crate::app::InsetView> {
+    use crate::app::InsetView::{Color, Depth, Ir};
+    let has_depth = app.capture != Capture::Idle;
+    let has_rgb = app.connection.as_ref().is_some_and(|c| c.capabilities.has_rgb_camera);
+    let primary = primary_view(app);
+    [Ir, Depth, Color].into_iter().filter(|v| *v != primary && (*v != Depth || has_depth) && (*v != Color || has_rgb)).collect()
+}
+
+/// The view the second feed shows: the user's pick when it is a candidate, else the first
+/// candidate with a picture; `None` when it is off or there is nothing to show.
+pub(crate) fn secondary_view(app: &ScanCraftApp) -> Option<crate::app::InsetView> {
+    if app.inset_secondary_off {
+        return None;
+    }
+    let candidates = secondary_candidates(app);
+    app.inset_secondary.filter(|v| candidates.contains(v)).or_else(|| candidates.iter().copied().find(|v| feed_texture(app, *v).is_some()))
+}
+
+/// The aspect (width / height) of a feed's picture; 5:4 until one arrives.
+fn feed_aspect(app: &ScanCraftApp, view: crate::app::InsetView) -> f32 {
+    feed_texture(app, view).map_or(1.25, |t| {
+        let s = t.size_vec2();
+        (s.x / s.y.max(1.0)).clamp(0.8, 2.4)
+    })
+}
+
+/// Works out the Capture Focus card for a view `view_w` x `view_h` with `content_h` under the
+/// ribbon, or `None` when it does not apply. The primary slot is as high as its picture needs
+/// (5:4 for the IR, 16:9 for the POP 4's colour), at most what is left under the Browser chip
+/// and the settings; the second feed (only in a window 800 pt tall) is a 16:9 strip at most.
+pub(crate) fn focus_geometry(app: &ScanCraftApp, view_w: f32, view_h: f32, content_h: f32) -> Option<FocusGeom> {
+    if !focus_wanted(app) {
+        return None;
+    }
+    let image_w = focus_image_w(view_w);
+    let strip_w = focus_strip_w(view_w);
+    let controls_h = if app.inset_controls_h > 0.0 { app.inset_controls_h } else { INSET_CONTROLS_H_GUESS };
+    let avail = content_h - BROWSER_CHIP_H - kit::SHELL_GAP;
+    let legend_h = if primary_view(app) == crate::app::InsetView::Ir && app.overlay.is_some() { MARKER_LEGEND_H } else { 4.0 };
+    let fixed = 2.0 * kit::CARD_INSET + INSET_HEADER_H + 4.0 + legend_h + controls_h + 2.0;
+    let primary = primary_view(app);
+    let natural_p = image_w / feed_aspect(app, primary);
+    let natural_p = natural_p.clamp(PRIMARY_MIN_RATIO * image_w, 0.8 * image_w);
+    let second = secondary_view(app).filter(|v| view_h >= DUAL_FEED_MIN_VIEW_H && feed_texture(app, *v).is_some());
+    if let Some(v) = second {
+        let natural_s = (image_w / feed_aspect(app, v)).clamp(0.4 * image_w, SECONDARY_MAX_RATIO * image_w);
+        let budget = avail - fixed - SECONDARY_HEADER_H - 4.0;
+        let h_s = natural_s.min(budget - PRIMARY_MIN_RATIO * image_w).max(0.0);
+        if h_s >= 0.3 * image_w {
+            let h_p = natural_p.min(budget - h_s);
+            return Some(FocusGeom { image_w, strip_w, primary_h: h_p.max(PRIMARY_MIN_RATIO * image_w), secondary: Some((v, h_s)) });
+        }
+    }
+    let budget = avail - fixed;
+    Some(FocusGeom { image_w, strip_w, primary_h: natural_p.min(budget).max(PRIMARY_MIN_RATIO * image_w), secondary: None })
+}
+
+/// What one feed slot drew: its picture's fitted rectangle, the live mask's caption and what a
+/// click on it asked of the live AI mask.
+#[derive(Default)]
+struct FeedDrawn {
+    fitted: Option<Rect>,
+    caption: Option<Rect>,
+    live_action: Option<crate::live_ai::LiveAction>,
+}
+
+/// Draws one camera feed in `slot`: the picture letterboxed to its own aspect (5:4 and 16:9 both
+/// fill the slot's width or height exactly), the marker rings over an IR picture, the live AI
+/// mask's gestures over colour, or the reason there is no picture.
+fn draw_feed(app: &mut ScanCraftApp, ui: &mut egui::Ui, slot: Rect, view: crate::app::InsetView, live: bool, id: &'static str) -> FeedDrawn {
+    let t = Tokens::get();
+    let resp = ui.interact(slot, ui.id().with(id), Sense::click_and_drag());
+    ui.painter().rect_filled(slot, t.radius_sm, t.control_fill);
+    let mut out = FeedDrawn::default();
+    let tex = feed_texture(app, view).filter(|_| live).map(|tex| (tex.id(), tex.size_vec2()));
+    match tex {
+        Some((tex_id, size)) => {
+            let scale = (slot.width() / size.x).min(slot.height() / size.y);
+            let r = Rect::from_center_size(slot.center(), size * scale);
+            out.fitted = Some(r);
+            ui.painter().image(tex_id, r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), egui::Color32::WHITE);
+            if view == crate::app::InsetView::Ir {
+                if let Some(o) = &app.overlay {
+                    paint_marker_dots(ui.painter(), r, o);
+                }
+            } else if view == crate::app::InsetView::Color && app.settings.live_ai_segment {
+                out.live_action = live_mask_gestures(app, ui, &resp, r);
+                out.caption = live_mask_caption(app, ui, r);
+            }
+        }
+        None => {
+            let text = match &app.stream_start {
+                Some(start) if start.op != crate::stream_status::StreamOp::Connect => start.line(),
+                _ if live => "Waiting for frames…".to_string(),
+                _ => "Start Live Preview or a capture to see the camera".to_string(),
+            };
+            let galley = ui.painter().layout(text, egui::FontId::proportional(t.font_body), t.text_dim, slot.width() - 16.0);
+            let at = slot.center() - galley.size() * 0.5;
+            ui.painter().galley(at, galley, t.text_dim);
+        }
+    }
+    out
+}
+
+/// The distance strip: the slim histogram on the Scan stage, else the plain gauge.
+fn draw_distance_strip(app: &ScanCraftApp, ui: &mut egui::Ui, strip: Rect, live: bool) {
+    if app.stage == crate::model::Stage::Scan {
+        let range = (app.settings.min_mm, app.settings.max_mm);
+        let empty = crate::distance_histogram::DistanceHistogram::new(&[], range);
+        if let Some(histogram) = app.distance_histogram.as_ref().filter(|_| live).or(empty.as_ref()) {
+            crate::distance_histogram::show(ui, strip, histogram);
+        }
+    } else {
+        let (range, rec) = match &app.connection {
+            Some(c) => ((app.settings.min_mm, app.settings.max_mm), c.info.recommended_distance_range_mm),
+            None => ((app.settings.min_mm, app.settings.max_mm), (app.settings.min_mm, app.settings.max_mm)),
+        };
+        let distance = app.distance_mm.filter(|_| live);
+        kit::distance_gauge(ui, strip, distance, range, rec).on_hover_text("Distance to the surface; the green band is the scanner's recommended range, the track the depth range");
+    }
+}
+
+/// The IR / Depth / Colour switch in `seg`; a click is the user's choice and is kept.
+fn view_switch(app: &mut ScanCraftApp, ui: &mut egui::Ui, seg: Rect, has_depth: bool, has_rgb: bool) {
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(seg));
+    child.spacing_mut().interact_size.y = seg.height();
+    let mut index = match app.inset_view {
+        crate::app::InsetView::Ir => 0,
+        crate::app::InsetView::Depth if has_depth => 1,
+        crate::app::InsetView::Color if has_rgb => 2,
+        _ => 0,
+    };
+    let reasons = [None, Some("Depth is shown while capturing"), Some("No RGB camera on this scanner")];
+    kit::form::scope(&mut child, |ui| {
+        if kit::segmented(ui, &mut index, &["IR", "Depth", "Colour"], &[true, has_depth, has_rgb], &reasons) {
+            app.inset_view = match index {
+                1 => crate::app::InsetView::Depth,
+                2 => crate::app::InsetView::Color,
+                _ => crate::app::InsetView::Ir,
+            };
+            // The user's choice: the setup's own default no longer replaces it this session.
+            app.inset_view_manual = true;
+        }
+    });
+}
+
+fn view_label(v: crate::app::InsetView) -> &'static str {
+    match v {
+        crate::app::InsetView::Ir => "IR",
+        crate::app::InsetView::Depth => "Depth",
+        crate::app::InsetView::Color => "Colour",
+    }
+}
+
+/// The second feed's header: its name at the left and the `<views> | Off` switch at the right.
+fn secondary_header(app: &mut ScanCraftApp, ui: &mut egui::Ui, row: Rect, shown: crate::app::InsetView) {
+    let t = Tokens::get();
+    ui.painter().text(pos2(row.left() + t.space_6, row.center().y), egui::Align2::LEFT_CENTER, "Second view", fonts::medium(t.font_label), t.text_dim);
+    let candidates = secondary_candidates(app);
+    let labels: Vec<&str> = candidates.iter().map(|v| view_label(*v)).chain(std::iter::once("Off")).collect();
+    let enabled = vec![true; labels.len()];
+    let reasons = vec![None; labels.len()];
+    let seg_w = 54.0 * labels.len() as f32;
+    let seg = Rect::from_min_max(pos2(row.right() - seg_w, row.top() + 1.0), pos2(row.right(), row.bottom() - 1.0));
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(seg));
+    child.spacing_mut().interact_size.y = seg.height();
+    let mut index = candidates.iter().position(|v| *v == shown).unwrap_or(0);
+    kit::form::scope(&mut child, |ui| {
+        if kit::segmented(ui, &mut index, &labels, &enabled, &reasons) {
+            match candidates.get(index) {
+                Some(v) => {
+                    app.inset_secondary = Some(*v);
+                    app.inset_secondary_off = false;
+                }
+                None => app.inset_secondary_off = true,
+            }
+        }
+    });
+}
+
 /// The camera view, anchored at its bottom-left corner `pos`: a header with the IR / Depth /
-/// Colour switch, the image with marker rings and the distance gauge (marker legend under it) and
+/// Colour switch, the image with marker rings and the distance strip (marker legend under it) and
 /// the settings (exposure, gain, laser, depth range; always shown, the row the scanner's + / −
 /// change marked). With `side` the settings are a column to the right of the image (wide and
 /// short, which leaves the pass list above the card its height); otherwise they sit above the
 /// image (one narrow column, for windows under [`SIDE_BY_SIDE_MIN_VIEW_W`]). The grip at the top
-/// right resizes it.
-fn camera_inset(app: &mut ScanCraftApp, ctx: &egui::Context, pos: egui::Pos2, max_w: f32, side: bool) -> InsetLayout {
+/// right resizes it. With `focus` (a capture on the Scan stage) the card is one tall column:
+/// the large primary feed, optionally a second feed, the live settings with the depth window as
+/// one locked line, and the slim histogram along its right edge.
+fn camera_inset(app: &mut ScanCraftApp, ctx: &egui::Context, pos: egui::Pos2, max_w: f32, side: bool, focus: Option<FocusGeom>) -> InsetLayout {
+    // The Capture Focus card hangs under the Browser chip; the idle card sits on the bottom edge.
+    let pivot = if focus.is_some() { egui::Align2::LEFT_TOP } else { egui::Align2::LEFT_BOTTOM };
     let t = Tokens::get();
-    let w = app.inset_width;
-    let h = w * 0.8;
-    let strip_w = distance_strip_w(app, side);
+    let w = focus.map_or(app.inset_width, |f| f.image_w);
+    let h = focus.map_or(w * 0.8, |f| f.primary_h);
+    let strip_w = focus.map_or_else(|| distance_strip_w(app, side), |f| f.strip_w);
     let image_col_w = w + 4.0 + strip_w;
-    let card_w = if side { image_col_w + SIDE_GAP + SIDE_SETTINGS_W } else { image_col_w };
+    let card_w = if focus.is_some() { image_col_w } else if side { image_col_w + SIDE_GAP + SIDE_SETTINGS_W } else { image_col_w };
     let live = app.capture != Capture::Idle || app.previewing;
     let mut settings = Rect::NOTHING;
     let mut image = Rect::NOTHING;
@@ -1357,114 +1673,92 @@ fn camera_inset(app: &mut ScanCraftApp, ctx: &egui::Context, pos: egui::Pos2, ma
     let mut legend = None;
     let mut caption = None;
     let mut live_action = None;
-    let shown = egui::Area::new(egui::Id::new("camera_inset")).pivot(egui::Align2::LEFT_BOTTOM).fixed_pos(pos).order(egui::Order::Middle).show(ctx, |ui| {
+    let mut secondary_slot = Rect::NOTHING;
+    let mut secondary_fitted = None;
+    let mut depth_line = None;
+    let has_depth = app.capture != Capture::Idle;
+    let has_rgb = app.connection.as_ref().is_some_and(|c| c.capabilities.has_rgb_camera);
+    let primary = primary_view(app);
+    let mut shown_views = vec![primary];
+    let shown = egui::Area::new(egui::Id::new("camera_inset")).pivot(pivot).fixed_pos(pos).order(egui::Order::Middle).show(ctx, |ui| {
         kit::frame(Surface::Panel).inner_margin(Margin::same(kit::CARD_INSET as i8)).show(ui, |ui| {
             ui.set_width(card_w);
             ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-            // Header: title and the IR / Depth / Colour switch (the grip sits in the top-right corner).
-            let (head, _) = ui.allocate_exact_size(vec2(ui.available_width(), INSET_HEADER_H), Sense::hover());
-            ui.painter().text(pos2(head.left() + t.space_6, head.center().y), egui::Align2::LEFT_CENTER, "Camera", fonts::semibold(t.font_label), t.text);
-            let has_depth = app.capture != Capture::Idle;
-            let has_rgb = app.connection.as_ref().is_some_and(|c| c.capabilities.has_rgb_camera);
-            // Side by side the switch sits over the image column it switches, not over the settings.
-            let seg_right = if side { head.left() + image_col_w } else { head.right() - 20.0 };
-            let seg = Rect::from_min_max(pos2(seg_right - 164.0, head.top() + 2.0), pos2(seg_right, head.bottom() - 2.0));
-            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(seg));
-            child.spacing_mut().interact_size.y = seg.height();
-            let mut index = match app.inset_view {
-                crate::app::InsetView::Ir => 0,
-                crate::app::InsetView::Depth if has_depth => 1,
-                crate::app::InsetView::Color if has_rgb => 2,
-                _ => 0,
-            };
-            let reasons = [None, Some("Depth is shown while capturing"), Some("No RGB camera on this scanner")];
-            kit::form::scope(&mut child, |ui| {
-                if kit::segmented(ui, &mut index, &["IR", "Depth", "Colour"], &[true, has_depth, has_rgb], &reasons) {
-                    app.inset_view = match index {
-                        1 => crate::app::InsetView::Depth,
-                        2 => crate::app::InsetView::Color,
-                        _ => crate::app::InsetView::Ir,
-                    };
-                }
-            });
-            // The settings: above the image, or (side by side) in a column at its right. No fold
+            // The settings: above the image, beside it, or (Capture Focus) under the feeds. No fold
             // (user's decision of 2026-12-11): they are always visible, with the row the scanner's
             // + / − change marked.
-            let mut settings_block = |app: &mut ScanCraftApp, ui: &mut egui::Ui| {
+            let settings_block = |app: &mut ScanCraftApp, ui: &mut egui::Ui, settings: &mut Rect, depth_line: &mut Option<Rect>| {
                 let top = ui.cursor().top();
                 let m = INSET_SETTINGS_MARGIN as i8;
                 egui::Frame::NONE.inner_margin(Margin { left: m, right: m, top: 2, bottom: 2 }).show(ui, |ui| {
-                    crate::ui_panels::camera_controls(app, ui);
+                    *depth_line = crate::ui_panels::camera_controls_with(app, ui, focus.is_some());
                 });
-                settings = Rect::from_min_max(pos2(ui.min_rect().left(), top), pos2(ui.min_rect().right(), ui.cursor().top()));
+                *settings = Rect::from_min_max(pos2(ui.min_rect().left(), top), pos2(ui.min_rect().right(), ui.cursor().top()));
                 app.inset_controls_h = settings.height();
             };
-            let mut image_block = |app: &mut ScanCraftApp, ui: &mut egui::Ui| {
-                let (row, _) = ui.allocate_exact_size(vec2(image_col_w, h), Sense::hover());
-                let show_histogram = app.stage == crate::model::Stage::Scan;
-                // The 5:4 image slot at the left, the distance strip beside it (never inside it).
-                let gauge = Rect::from_min_max(pos2(row.right() - strip_w, row.top()), row.right_bottom());
-                histogram_rect = gauge;
-                image = Rect::from_min_size(row.min, vec2(w, h));
-                let img_rect = image;
-                let img_resp = ui.interact(img_rect, ui.id().with("camera_image"), Sense::click_and_drag());
-                ui.painter().rect_filled(img_rect, t.radius_sm, t.control_fill);
-                let active_view = match app.inset_view {
-                    crate::app::InsetView::Depth if has_depth => crate::app::InsetView::Depth,
-                    crate::app::InsetView::Color if has_rgb => crate::app::InsetView::Color,
-                    _ => crate::app::InsetView::Ir,
-                };
-                let tex = match active_view {
-                    crate::app::InsetView::Ir => app.ir_texture.as_ref(),
-                    crate::app::InsetView::Depth => app.depth_texture.as_ref(),
-                    crate::app::InsetView::Color => app.ai_mask_texture.as_ref().filter(|_| app.settings.live_ai_segment).or(app.color_texture.as_ref()),
-                };
-                match tex.filter(|_| live) {
-                    Some(tex) => {
-                        let size = tex.size_vec2();
-                        let scale = (img_rect.width() / size.x).min(img_rect.height() / size.y);
-                        let r = Rect::from_center_size(img_rect.center(), size * scale);
-                        fitted = Some(r);
-                        ui.painter().image(tex.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), egui::Color32::WHITE);
-                        if active_view == crate::app::InsetView::Ir {
-                            if let Some(o) = &app.overlay {
-                                paint_marker_dots(ui.painter(), r, o);
-                            }
-                        } else if active_view == crate::app::InsetView::Color && app.settings.live_ai_segment {
-                            live_action = live_mask_gestures(app, ui, &img_resp, r);
-                            caption = live_mask_caption(app, ui, r);
+            if let Some(f) = focus {
+                // Capture Focus: [header, primary, legend, second feed, settings] and the strip.
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                    let column = ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                        ui.set_width(f.image_w);
+                        let (head, _) = ui.allocate_exact_size(vec2(f.image_w, INSET_HEADER_H), Sense::hover());
+                        ui.painter().text(pos2(head.left() + t.space_6, head.center().y), egui::Align2::LEFT_CENTER, "Camera", fonts::semibold(t.font_label), t.text);
+                        view_switch(app, ui, Rect::from_min_max(pos2(head.right() - 164.0, head.top() + 2.0), pos2(head.right(), head.bottom() - 2.0)), has_depth, has_rgb);
+                        ui.add_space(4.0);
+                        let (slot, _) = ui.allocate_exact_size(vec2(f.image_w, f.primary_h), Sense::hover());
+                        image = slot;
+                        let drawn = draw_feed(app, ui, slot, primary, live, "camera_image");
+                        (fitted, caption, live_action) = (drawn.fitted, drawn.caption, drawn.live_action);
+                        if let Some(o) = app.overlay.as_ref().filter(|_| live && primary == crate::app::InsetView::Ir) {
+                            ui.allocate_ui_with_layout(vec2(f.image_w, MARKER_LEGEND_H), egui::Layout::top_down(egui::Align::Min), |ui| {
+                                ui.set_width(f.image_w);
+                                legend = Some(marker_legend(ui, o));
+                            });
+                        } else {
+                            ui.add_space(4.0);
                         }
-                    }
-                    None => {
-                        let text = match &app.stream_start {
-                            Some(start) if start.op != crate::stream_status::StreamOp::Connect => start.line(),
-                            _ if live => "Waiting for frames…".to_string(),
-                            _ => "Start Live Preview or a capture to see the camera".to_string(),
-                        };
-                        let galley = ui.painter().layout(text, egui::FontId::proportional(t.font_body), t.text_dim, img_rect.width() - 16.0);
-                        let at = img_rect.center() - galley.size() * 0.5;
-                        ui.painter().galley(at, galley, t.text_dim);
-                    }
-                }
-                let (range, rec) = match &app.connection {
-                    Some(c) => ((app.settings.min_mm, app.settings.max_mm), c.info.recommended_distance_range_mm),
-                    None => ((app.settings.min_mm, app.settings.max_mm), (app.settings.min_mm, app.settings.max_mm)),
-                };
-                if show_histogram {
-                    let empty = crate::distance_histogram::DistanceHistogram::new(&[], range);
-                    if let Some(histogram) = app.distance_histogram.as_ref().filter(|_| live).or(empty.as_ref()) {
-                        crate::distance_histogram::show(ui, gauge, histogram);
-                    }
-                } else {
-                    let distance = app.distance_mm.filter(|_| live);
-                    kit::distance_gauge(ui, gauge, distance, range, rec).on_hover_text("Distance to the surface; the green band is the scanner's recommended range, the track the depth range");
-                }
+                        if let Some((view, sh)) = f.secondary {
+                            let (row, _) = ui.allocate_exact_size(vec2(f.image_w, SECONDARY_HEADER_H), Sense::hover());
+                            secondary_header(app, ui, row, view);
+                            ui.add_space(4.0);
+                            let (slot, _) = ui.allocate_exact_size(vec2(f.image_w, sh), Sense::hover());
+                            secondary_slot = slot;
+                            secondary_fitted = draw_feed(app, ui, slot, view, live, "camera_second_image").fitted;
+                            shown_views.push(view);
+                            ui.add_space(2.0);
+                        }
+                        settings_block(app, ui, &mut settings, &mut depth_line);
+                    });
+                    ui.add_space(4.0);
+                    let (strip, _) = ui.allocate_exact_size(vec2(f.strip_w, column.response.rect.height()), Sense::hover());
+                    histogram_rect = strip;
+                    draw_distance_strip(app, ui, strip, live);
+                });
+                return;
+            }
+            // Header: title and the IR / Depth / Colour switch (the grip sits in the top-right corner).
+            let (head, _) = ui.allocate_exact_size(vec2(ui.available_width(), INSET_HEADER_H), Sense::hover());
+            ui.painter().text(pos2(head.left() + t.space_6, head.center().y), egui::Align2::LEFT_CENTER, "Camera", fonts::semibold(t.font_label), t.text);
+            // Side by side the switch sits over the image column it switches, not over the settings.
+            let seg_right = if side { head.left() + image_col_w } else { head.right() - 20.0 };
+            view_switch(app, ui, Rect::from_min_max(pos2(seg_right - 164.0, head.top() + 2.0), pos2(seg_right, head.bottom() - 2.0)), has_depth, has_rgb);
+            let image_block = |app: &mut ScanCraftApp, ui: &mut egui::Ui, image: &mut Rect, fitted: &mut Option<Rect>, histogram_rect: &mut Rect, caption: &mut Option<Rect>, live_action: &mut Option<crate::live_ai::LiveAction>| {
+                let (row, _) = ui.allocate_exact_size(vec2(image_col_w, h), Sense::hover());
+                // The 5:4 image slot at the left, the distance strip beside it (never inside it).
+                let strip = Rect::from_min_max(pos2(row.right() - strip_w, row.top()), row.right_bottom());
+                *histogram_rect = strip;
+                *image = Rect::from_min_size(row.min, vec2(w, h));
+                let drawn = draw_feed(app, ui, *image, primary, live, "camera_image");
+                (*fitted, *caption, *live_action) = (drawn.fitted, drawn.caption, drawn.live_action);
+                draw_distance_strip(app, ui, strip, live);
             };
-            let mut legend_block = |app: &ScanCraftApp, ui: &mut egui::Ui| {
+            let mut legend_block = |app: &ScanCraftApp, ui: &mut egui::Ui, legend: &mut Option<LegendLayout>| {
                 if let Some(o) = app.overlay.as_ref().filter(|_| live) {
                     ui.allocate_ui_with_layout(vec2(image_col_w, MARKER_LEGEND_H), egui::Layout::top_down(egui::Align::Min), |ui| {
                         ui.set_width(image_col_w);
-                        legend = Some(marker_legend(ui, o));
+                        *legend = Some(marker_legend(ui, o));
                     });
                 } else {
                     ui.add_space(4.0);
@@ -1477,45 +1771,49 @@ fn camera_inset(app: &mut ScanCraftApp, ctx: &egui::Context, pos: egui::Pos2, ma
                         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
                         ui.set_width(image_col_w);
                         ui.add_space(4.0);
-                        image_block(app, ui);
-                        legend_block(app, ui);
+                        image_block(app, ui, &mut image, &mut fitted, &mut histogram_rect, &mut caption, &mut live_action);
+                        legend_block(app, ui, &mut legend);
                     });
                     ui.add_space(SIDE_GAP);
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
                         ui.set_width(SIDE_SETTINGS_W);
-                        settings_block(app, ui);
+                        settings_block(app, ui, &mut settings, &mut depth_line);
                     });
                 });
             } else {
-                settings_block(app, ui);
+                settings_block(app, ui, &mut settings, &mut depth_line);
                 ui.add_space(4.0);
-                image_block(app, ui);
-                legend_block(app, ui);
+                image_block(app, ui, &mut image, &mut fitted, &mut histogram_rect, &mut caption, &mut live_action);
+                legend_block(app, ui, &mut legend);
             }
         });
     });
+    app.feeds_shown.set(crate::app::FeedSet::of(&shown_views));
     let rect = shown.response.rect;
-    // Resize grip in the top-right corner: drag up / right to enlarge.
-    let grip = Rect::from_min_size(pos2(rect.right() - 18.0, rect.top() + 2.0), vec2(16.0, 16.0));
-    egui::Area::new(egui::Id::new("camera_inset_grip_area")).fixed_pos(grip.min).order(egui::Order::Foreground).show(ctx, |ui| {
-        let (r, response) = ui.allocate_exact_size(grip.size(), Sense::drag());
-        let hot = response.hovered() || response.dragged();
-        let ink = if hot { t.text } else { t.text_dim };
-        for i in 0..3 {
-            let o = 4.0 + i as f32 * 4.0;
-            ui.painter().line_segment([pos2(r.left() + 2.0, r.top() + o), pos2(r.left() + o, r.top() + 2.0)].map(|p| pos2(r.right() - (p.x - r.left()), p.y)), egui::Stroke::new(1.2, ink));
-        }
-        if response.dragged() {
-            let d = response.drag_delta();
-            app.inset_width = (app.inset_width + (d.x - d.y / 0.8) * 0.5).clamp(INSET_MIN_W, max_w.max(INSET_MIN_W));
-        }
-        if hot {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeNeSw);
-        }
-        response.on_hover_text("Drag to resize the Camera View");
-    });
-    InsetLayout { card: rect, settings, image, fitted, histogram: histogram_rect, legend, caption, live_action }
+    // Resize grip in the top-right corner: drag up / right to enlarge (not in Capture Focus,
+    // whose size follows the window).
+    if focus.is_none() {
+        let grip = Rect::from_min_size(pos2(rect.right() - 18.0, rect.top() + 2.0), vec2(16.0, 16.0));
+        egui::Area::new(egui::Id::new("camera_inset_grip_area")).fixed_pos(grip.min).order(egui::Order::Foreground).show(ctx, |ui| {
+            let (r, response) = ui.allocate_exact_size(grip.size(), Sense::drag());
+            let hot = response.hovered() || response.dragged();
+            let ink = if hot { t.text } else { t.text_dim };
+            for i in 0..3 {
+                let o = 4.0 + i as f32 * 4.0;
+                ui.painter().line_segment([pos2(r.left() + 2.0, r.top() + o), pos2(r.left() + o, r.top() + 2.0)].map(|p| pos2(r.right() - (p.x - r.left()), p.y)), egui::Stroke::new(1.2, ink));
+            }
+            if response.dragged() {
+                let d = response.drag_delta();
+                app.inset_width = (app.inset_width + (d.x - d.y / 0.8) * 0.5).clamp(INSET_MIN_W, max_w.max(INSET_MIN_W));
+            }
+            if hot {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeNeSw);
+            }
+            response.on_hover_text("Drag to resize the Camera View");
+        });
+    }
+    InsetLayout { card: rect, settings, image, fitted, histogram: histogram_rect, legend, caption, live_action, secondary: secondary_slot, secondary_fitted, depth_line, focus: focus.is_some() }
 }
 
 /// The camera view drawn headless for layout tests, as [`central`] places it in a view
@@ -1525,7 +1823,10 @@ pub(crate) fn camera_inset_for_test(app: &mut ScanCraftApp, ctx: &egui::Context,
     let max_w = inset_size_limits(app, view_w, content_h);
     app.fit_inset_width(max_w);
     let side = inset_layout_side(app, view_w, content_h);
-    camera_inset(app, ctx, pos2(kit::SHELL_GAP, content_h), max_w, side)
+    // The view is the content plus the ribbon (131 pt) and the gap under the card (7 pt).
+    let focus = focus_geometry(app, view_w, content_h + 138.0, content_h);
+    let at = if focus.is_some() { pos2(kit::SHELL_GAP, BROWSER_CHIP_H + kit::SHELL_GAP) } else { pos2(kit::SHELL_GAP, content_h) };
+    camera_inset(app, ctx, at, max_w, side, focus)
 }
 
 /// Marker colours: tracking (used for the pose), triangulated (3D, not used), detected only.

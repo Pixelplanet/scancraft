@@ -76,6 +76,32 @@ pub enum InsetView {
     Color,
 }
 
+/// The camera views the Camera View card shows this frame (set by the card, read before the next
+/// frame's textures are uploaded: only these are uploaded). All three until a card was drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FeedSet {
+    pub ir: bool,
+    pub depth: bool,
+    pub color: bool,
+}
+
+impl FeedSet {
+    pub const ALL: FeedSet = FeedSet { ir: true, depth: true, color: true };
+    pub const NONE: FeedSet = FeedSet { ir: false, depth: false, color: false };
+
+    pub fn of(views: &[InsetView]) -> Self {
+        FeedSet { ir: views.contains(&InsetView::Ir), depth: views.contains(&InsetView::Depth), color: views.contains(&InsetView::Color) }
+    }
+
+    pub fn has(self, v: InsetView) -> bool {
+        match v {
+            InsetView::Ir => self.ir,
+            InsetView::Depth => self.depth,
+            InsetView::Color => self.color,
+        }
+    }
+}
+
 /// Frames per second over a short window.
 #[derive(Default)]
 pub struct FpsMeter {
@@ -734,6 +760,19 @@ pub struct ScanCraftApp {
     pub color_texture: Option<TextureHandle>,
     pub ai_mask_texture: Option<TextureHandle>,
     pub inset_view: InsetView,
+    /// The user (or a script) chose the primary feed: the setup's own default (Colour when the
+    /// setup tracks or records with colour, else IR) no longer replaces it this session.
+    pub inset_view_manual: bool,
+    /// The setup the primary feed's default was last taken for (`None` before the first frame).
+    pub(crate) inset_auto_colour: Option<bool>,
+    /// Capture Focus: the second feed the user chose (`None`: the first view that has a picture)
+    /// and whether they turned it off.
+    pub inset_secondary: Option<InsetView>,
+    pub inset_secondary_off: bool,
+    /// Capture Focus: the Browser is peeked open as an overlay.
+    pub browser_peek: bool,
+    /// The camera views drawn by the last Camera View card.
+    pub feeds_shown: std::cell::Cell<FeedSet>,
     pub show_inset: bool,
     pub distance_mm: Option<f32>,
     pub(crate) distance_histogram: Option<crate::distance_histogram::DistanceHistogram>,
@@ -992,6 +1031,8 @@ pub struct ScanCraftApp {
     pub inset_controls_h: f32,
     /// Where the camera view was drawn last frame (the browser makes room for it).
     pub inset_rect: Option<egui::Rect>,
+    /// Where the parts of the Camera View card were drawn in the last frame (layout tests).
+    pub(crate) inset_layout: Option<crate::ui_viewport::InsetLayout>,
     /// The alert banner and border drawn in the last frame (`ui_viewport`), for the layout tests.
     pub(crate) viewport_alert: Option<crate::ui_viewport::ViewportAlert>,
     /// The part of the 3D viewport the cards leave free, as the last frame measured it: the
@@ -1150,6 +1191,12 @@ impl ScanCraftApp {
             color_texture: None,
             ai_mask_texture: None,
             inset_view: InsetView::Ir,
+            inset_view_manual: false,
+            inset_auto_colour: None,
+            inset_secondary: None,
+            inset_secondary_off: false,
+            browser_peek: false,
+            feeds_shown: std::cell::Cell::new(FeedSet::ALL),
             show_inset: true,
             distance_mm: None,
             distance_histogram: None,
@@ -1278,6 +1325,7 @@ impl ScanCraftApp {
             inset_wanted: None,
             inset_controls_h: 0.0,
             inset_rect: None,
+            inset_layout: None,
             viewport_alert: None,
             free_view: scancraft_render::FreeView::default(),
             record_simulator: false,
@@ -7336,6 +7384,283 @@ mod tests {
         let banner = app.viewport_alert.clone().expect("the banner").rect;
         let toast = area_rect(&ctx, "toast").expect("the toast");
         assert!(toast.top() >= banner.bottom(), "toast {toast:?} under banner {banner:?}");
+    }
+
+    // ------------------------------------------------------------ Capture Focus
+
+    fn texture(ctx: &egui::Context, name: &str, w: usize, h: usize) -> egui::TextureHandle {
+        ctx.load_texture(name, egui::ColorImage::filled([w, h], egui::Color32::from_gray(120)), TextureOptions::LINEAR)
+    }
+
+    /// The Scan stage with an RGB scanner, an IR picture and a colour picture of `colour` size.
+    fn focus_app(colour: [usize; 2]) -> (ScanCraftApp, egui::Context) {
+        let (mut app, ctx) = camera_view_app();
+        app.stage = Stage::Scan;
+        app.show_inset = true;
+        app.connection.as_mut().unwrap().capabilities.has_rgb_camera = true;
+        app.ir_texture = Some(texture(&ctx, "focus ir", 640, 512));
+        app.color_texture = Some(texture(&ctx, "focus colour", colour[0], colour[1]));
+        app.depth_texture = Some(texture(&ctx, "focus depth", 640, 512));
+        app.previewing = true;
+        (app, ctx)
+    }
+
+    fn layout_of(app: &ScanCraftApp) -> crate::ui_viewport::InsetLayout {
+        app.inset_layout.expect("the Camera View was drawn")
+    }
+
+    #[test]
+    fn the_camera_image_grows_while_capturing_and_matches_the_proposal_sizes() {
+        // (window, idle image, capturing image) in points; the 5:4 colour of the simulator.
+        for (w, h, idle_w, focus) in [(1440.0, 900.0, 288.0, (320.0, 256.0)), (1280.0, 720.0, 288.0, (320.0, 256.0)), (1100.0, 680.0, 240.0, (264.0, 211.0)), (900.0, 640.0, 220.0, (232.0, 186.0))] {
+            let (mut app, ctx) = focus_app([640, 512]);
+            app.inset_view = InsetView::Color;
+            app.inset_view_manual = true;
+            alert_frames(&mut app, &ctx, w, h);
+            let idle = layout_of(&app);
+            let idle_fit = idle.fitted.expect("the idle image");
+            assert!(!idle.focus && idle_fit.width() >= idle_w - 3.0, "{w}x{h}: idle image {idle_fit:?}");
+            app.previewing = false;
+            app.capture = Capture::Running;
+            alert_frames(&mut app, &ctx, w, h);
+            let l = layout_of(&app);
+            assert!(l.focus, "{w}x{h}: Capture Focus on the Scan stage while capturing");
+            let fit = l.fitted.expect("the primary image");
+            assert!((fit.width() - focus.0).abs() <= 3.0 && (fit.height() - focus.1).abs() <= 3.0, "{w}x{h}: primary {:?} should be about {focus:?}", fit.size());
+            assert!(fit.width() >= idle_fit.width() - 1.0, "{w}x{h}: capturing never shrinks the image: {fit:?} vs idle {idle_fit:?}");
+            // The slim histogram runs the card's full height, outside the images.
+            assert!(l.histogram.left() >= l.image.right() + 3.0 && l.histogram.width() <= 64.0, "{w}x{h}: {:?}", l.histogram);
+            assert!((l.histogram.height() - (l.card.height() - 2.0 * (scancraft_ui::kit::CARD_INSET + 1.0))).abs() < 4.0, "{w}x{h}: histogram {:?} card {:?}", l.histogram, l.card);
+            if w == 1440.0 {
+                assert!(l.card.width() <= 410.0, "card incl. histogram: {:?}", l.card);
+                assert!(app.free_view.half.x >= 0.68, "the 3D view is wider while capturing: {:?}", app.free_view);
+                assert!(l.card.width() <= 0.3 * w, "at least 70 % of the window stays free");
+            }
+            // Nothing climbs over the chip.
+            let chip = area_rect(&ctx, "browser_chip").expect("the Browser chip");
+            assert!(l.card.top() >= chip.bottom(), "{w}x{h}: card {:?} under chip {chip:?}", l.card);
+        }
+    }
+
+    #[test]
+    fn a_16_9_colour_feed_is_letterboxed_exactly_idle_and_capturing() {
+        let (mut app, ctx) = focus_app([1280, 720]);
+        app.inset_view = InsetView::Color;
+        app.inset_view_manual = true;
+        alert_frames(&mut app, &ctx, 1440.0, 900.0);
+        let l = layout_of(&app);
+        let fit = l.fitted.expect("the idle colour image");
+        assert!((fit.width() / fit.height() - 16.0 / 9.0).abs() < 0.01, "{fit:?}");
+        assert!((fit.width() - l.image.width()).abs() < 1.0 && l.image.contains_rect(fit.shrink(0.5)), "fills the slot's width, centred: {fit:?} in {:?}", l.image);
+        assert!((fit.center() - l.image.center()).length() < 1.0);
+        app.previewing = false;
+        app.capture = Capture::Running;
+        alert_frames(&mut app, &ctx, 1440.0, 900.0);
+        let l = layout_of(&app);
+        let fit = l.fitted.expect("the capture colour image");
+        // 320 x 180 in a slot that is as high as the picture: no dead bars.
+        assert!((fit.width() - 320.0).abs() <= 3.0 && (fit.height() - 180.0).abs() <= 3.0, "{fit:?}");
+        assert!((l.image.height() - fit.height()).abs() < 1.5, "the slot follows the picture: {:?} {fit:?}", l.image);
+    }
+
+    #[test]
+    fn the_second_feed_needs_a_tall_window_and_can_be_turned_off() {
+        for (w, h, dual) in [(1440.0, 900.0, true), (1280.0, 800.0, true), (1280.0, 720.0, false), (1100.0, 680.0, false)] {
+            let (mut app, ctx) = focus_app([640, 512]);
+            app.inset_view = InsetView::Color;
+            app.inset_view_manual = true;
+            app.previewing = false;
+            app.capture = Capture::Running;
+            alert_frames(&mut app, &ctx, w, h);
+            let l = layout_of(&app);
+            assert_eq!(l.secondary_fitted.is_some(), dual, "{w}x{h}: a second feed only in a window of 800 pt or more");
+            if dual {
+                // IR beside the colour: both pictures, the second a compact strip under the first.
+                let s = l.secondary;
+                assert!(s.top() >= l.image.bottom() && (s.width() - l.image.width()).abs() < 0.5, "{s:?} {:?}", l.image);
+                assert!(s.height() <= 0.5625 * s.width() + 1.0, "{s:?}");
+                assert!(l.card.contains_rect(s), "{w}x{h}");
+                assert!(l.settings.top() >= s.bottom(), "the settings are under both feeds");
+                // Off: the primary keeps its size and the second feed's room goes (the card is shorter).
+                let before = l.card.height();
+                app.inset_secondary_off = true;
+                alert_frames(&mut app, &ctx, w, h);
+                let off = layout_of(&app);
+                assert!(off.secondary_fitted.is_none() && off.card.height() < before - 100.0, "{:?} vs {before}", off.card);
+                assert!((off.fitted.unwrap().width() - l.fitted.unwrap().width()).abs() < 1.0);
+            } else {
+                // One image with the switch (IR | Depth | Colour) above it.
+                assert!(l.secondary == egui::Rect::NOTHING);
+            }
+        }
+    }
+
+    #[test]
+    fn the_primary_feed_follows_the_setup_until_the_user_chooses() {
+        use scancraft_driver::{LightSource, TrackingMode};
+        let primary = |light: LightSource, tracking: TrackingMode, colour: bool| {
+            let (mut app, ctx) = focus_app([640, 512]);
+            app.scan_config.light = light;
+            app.scan_config.tracking = tracking;
+            app.scan_config.color_texture = colour;
+            alert_frames(&mut app, &ctx, 1440.0, 900.0);
+            app.inset_view
+        };
+        // Colour when the setup tracks or records with colour.
+        assert_eq!(primary(LightSource::HybridHd, TrackingMode::Color, false), InsetView::Color);
+        assert_eq!(primary(LightSource::FullFieldHd, TrackingMode::Feature, true), InsetView::Color);
+        // IR in depth-only, laser and marker modes.
+        assert_eq!(primary(LightSource::FullFieldHd, TrackingMode::Feature, false), InsetView::Ir);
+        assert_eq!(primary(LightSource::CrossLines, TrackingMode::Marker, false), InsetView::Ir);
+        assert_eq!(primary(LightSource::FullFieldHd, TrackingMode::Marker, false), InsetView::Ir);
+        // A scanner without a colour camera never shows colour.
+        let (mut app, ctx) = focus_app([640, 512]);
+        app.connection.as_mut().unwrap().capabilities.has_rgb_camera = false;
+        app.scan_config.tracking = TrackingMode::Color;
+        alert_frames(&mut app, &ctx, 1440.0, 900.0);
+        assert_eq!(app.inset_view, InsetView::Ir);
+        // The setup's change moves the default, a manual switch is remembered for the session.
+        let (mut app, ctx) = focus_app([640, 512]);
+        app.scan_config.tracking = TrackingMode::Color;
+        alert_frames(&mut app, &ctx, 1440.0, 900.0);
+        assert_eq!(app.inset_view, InsetView::Color);
+        app.scan_config.tracking = TrackingMode::Feature;
+        app.scan_config.color_texture = false;
+        alert_frames(&mut app, &ctx, 1440.0, 900.0);
+        assert_eq!(app.inset_view, InsetView::Ir, "the default follows the setup");
+        // Clicking the switch (IR | Depth | Colour) is the user's choice.
+        let layout = layout_of(&app);
+        let seg_colour = egui::pos2(layout.card.left() + 4.0 + 164.0 * 0.83, layout.card.top() + 4.0 + 13.0);
+        let _ = seg_colour;
+        app.inset_view = InsetView::Color;
+        app.inset_view_manual = true;
+        app.scan_config.tracking = TrackingMode::Feature;
+        app.scan_config.color_texture = true;
+        alert_frames(&mut app, &ctx, 1440.0, 900.0);
+        app.scan_config.color_texture = false;
+        alert_frames(&mut app, &ctx, 1440.0, 900.0);
+        assert_eq!(app.inset_view, InsetView::Color, "a manual choice stays");
+    }
+
+    #[test]
+    fn clicking_the_view_switch_is_a_manual_choice() {
+        let (mut app, ctx) = focus_app([640, 512]);
+        app.scan_config.color_texture = false;
+        app.scan_config.tracking = scancraft_driver::TrackingMode::Feature;
+        app.capture = Capture::Running;
+        app.previewing = false;
+        alert_frames(&mut app, &ctx, 1440.0, 900.0);
+        assert!(!app.inset_view_manual && app.inset_view == InsetView::Ir);
+        let l = layout_of(&app);
+        // The "Colour" segment is the right third of the switch in the card's header.
+        let at = egui::pos2(l.image.right() - 28.0, l.card.top() + 4.0 + 13.0);
+        let click = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        let input = |events: Vec<egui::Event>| egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 900.0))), events, ..Default::default() };
+        let _ = crate::test_frame::run_ui(&ctx, input(vec![egui::Event::PointerMoved(at), click(true)]), |ui| crate::ui_viewport::central(&mut app, ui));
+        let _ = crate::test_frame::run_ui(&ctx, input(vec![click(false)]), |ui| crate::ui_viewport::central(&mut app, ui));
+        assert_eq!(app.inset_view, InsetView::Color);
+        assert!(app.inset_view_manual, "the choice is the user's");
+    }
+
+    fn area_shown(ctx: &egui::Context, name: &str) -> bool {
+        ctx.memory(|m| m.areas().visible_last_frame(&egui::LayerId::new(egui::Order::Middle, egui::Id::new(name))))
+    }
+
+    #[test]
+    fn the_browser_is_a_chip_while_capturing_and_comes_back_on_stop() {
+        for n in [0_u32, 2, 20] {
+            let (mut app, ctx) = focus_app([640, 512]);
+            for id in 1..=n {
+                add_pass(&mut app, id, AlignState::Unaligned);
+            }
+            app.previewing = false;
+            alert_frames(&mut app, &ctx, 1440.0, 900.0);
+            assert!(area_shown(&ctx, "browser_card") && !area_shown(&ctx, "browser_chip"), "{n} passes idle: the list");
+            let idle_list = area_rect(&ctx, "browser_card").unwrap();
+            // Start: the list is one line of at most 34 pt, whatever the pass count.
+            app.capture = Capture::Starting;
+            alert_frames(&mut app, &ctx, 1440.0, 900.0);
+            app.capture = Capture::Running;
+            alert_frames(&mut app, &ctx, 1440.0, 900.0);
+            assert!(area_shown(&ctx, "browser_chip") && !area_shown(&ctx, "browser_card"), "{n} passes capturing: the chip");
+            let chip = area_rect(&ctx, "browser_chip").unwrap();
+            assert!(chip.height() <= 34.0 && chip.height() >= 28.0, "{n}: {chip:?}");
+            assert!((chip.left() - idle_list.left()).abs() < 0.5 && (chip.top() - idle_list.top()).abs() < 0.5, "top left where the list was");
+            let cam = layout_of(&app).card;
+            // Paused, the same; Stopping too.
+            app.capture = Capture::Paused;
+            alert_frames(&mut app, &ctx, 1440.0, 900.0);
+            assert!(area_shown(&ctx, "browser_chip") && !area_shown(&ctx, "browser_card"));
+            assert_eq!(layout_of(&app).card, cam, "{n} passes: the cameras do not depend on the pass count or the pause");
+            // Stop: the full list again.
+            app.capture = Capture::Idle;
+            alert_frames(&mut app, &ctx, 1440.0, 900.0);
+            assert!(area_shown(&ctx, "browser_card") && !area_shown(&ctx, "browser_chip"), "{n} passes after Stop: the list is back");
+        }
+    }
+
+    #[test]
+    fn peek_opens_the_list_over_the_3d_view_without_resizing_the_cameras() {
+        let (mut app, ctx) = focus_app([640, 512]);
+        for id in 1..=3 {
+            add_pass(&mut app, id, AlignState::Unaligned);
+        }
+        app.previewing = false;
+        app.capture = Capture::Running;
+        alert_frames(&mut app, &ctx, 1440.0, 900.0);
+        let before = layout_of(&app);
+        let free_before = app.free_view;
+        // A click on the chip's Peek button opens it.
+        let chip = area_rect(&ctx, "browser_chip").unwrap();
+        let at = egui::pos2(chip.right() - 5.0 - 26.0, chip.center().y);
+        let click = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        let input = |events: Vec<egui::Event>| egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 900.0))), events, ..Default::default() };
+        let _ = crate::test_frame::run_ui(&ctx, input(vec![egui::Event::PointerMoved(at), click(true)]), |ui| crate::ui_viewport::central(&mut app, ui));
+        let _ = crate::test_frame::run_ui(&ctx, input(vec![click(false)]), |ui| crate::ui_viewport::central(&mut app, ui));
+        assert!(app.browser_peek, "the Peek button toggles it");
+        alert_frames(&mut app, &ctx, 1440.0, 900.0);
+        let list = area_rect(&ctx, "browser_card").expect("the overlay list");
+        assert!(area_shown(&ctx, "browser_card"));
+        let after = layout_of(&app);
+        assert_eq!(after.card, before.card, "the cameras keep their size and place");
+        assert_eq!(after.fitted, before.fitted);
+        assert!(!list.intersects(after.card), "the overlay sits beside the cameras: {list:?} vs {:?}", after.card);
+        assert!(list.left() >= after.card.right(), "over the 3D view");
+        assert_eq!(app.free_view, free_before, "the 3D view is not re-centred by the overlay");
+        // Also while paused; and it closes with the capture.
+        app.capture = Capture::Paused;
+        alert_frames(&mut app, &ctx, 1440.0, 900.0);
+        assert!(app.browser_peek && area_shown(&ctx, "browser_card"));
+        app.capture = Capture::Idle;
+        alert_frames(&mut app, &ctx, 1440.0, 900.0);
+        assert!(!app.browser_peek && !area_shown(&ctx, "browser_chip"), "Stop closes the peek");
+    }
+
+    #[test]
+    fn capture_focus_locks_the_depth_window_to_one_line_and_keeps_the_laser_rows() {
+        for (w, h) in [(1440.0, 900.0), (1100.0, 680.0), (900.0, 640.0)] {
+            let (mut app, ctx) = focus_app([640, 512]);
+            app.scan_config.light = scancraft_driver::LightSource::CrossLines;
+            app.scan_config.tracking = scancraft_driver::TrackingMode::Marker;
+            assert!(!app.laser_settings().is_empty());
+            app.previewing = false;
+            app.capture = Capture::Running;
+            let (l, out) = camera_view_frame(&mut app, &ctx, Vec::new(), w, h - 193.0);
+            let (l2, out2) = camera_view_frame(&mut app, &ctx, Vec::new(), w, h - 193.0);
+            let _ = (l, out);
+            let l = l2;
+            assert!(l.focus);
+            let tracks = slider_tracks(&out2);
+            // Exposure, gain and the laser rows stay live sliders; Near and Far are one line.
+            assert!(tracks.len() >= 3 && tracks.len() <= 4, "{w}x{h}: {tracks:?}");
+            let line = l.depth_line.expect("the locked depth window as one line");
+            assert!(shape_texts(&out2).iter().any(|t| t.starts_with("Depth window: ") && t.contains(" mm (locked during capture)")));
+            for r in &tracks {
+                assert!(r.top() >= l.image.bottom() && r.bottom() <= line.top() + 0.5, "{w}x{h}: sliders sit below the camera image(s) and above the depth line: {r:?}");
+                assert!(l.card.contains_rect(*r) && r.width() >= 55.0, "{w}x{h}: inside the card, a draggable track: {r:?}");
+            }
+            assert!(l.card.contains_rect(l.settings) && l.settings.bottom() <= l.card.bottom() + 0.5, "{w}x{h}: all rows in the card: {:?} {:?}", l.settings, l.card);
+        }
     }
 
     #[test]

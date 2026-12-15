@@ -705,6 +705,7 @@ impl Script {
                 self.waiting_for_shot = Some(arg.to_string());
             }
             "cameraview" => {
+                app.inset_view_manual = true;
                 match arg.to_ascii_lowercase().as_str() {
                     "ir" => app.inset_view = crate::app::InsetView::Ir,
                     "depth" => app.inset_view = crate::app::InsetView::Depth,

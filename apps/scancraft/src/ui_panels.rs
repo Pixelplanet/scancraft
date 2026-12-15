@@ -161,6 +161,36 @@ pub fn browser(app: &mut ScanCraftApp, ctx: &egui::Context, bounds: Rect) -> Rec
     resp.response.rect
 }
 
+/// The Browser while a capture runs: one line at the top left, "Browser · N passes" and a Peek
+/// toggle that opens the full list as an overlay (`ScanCraftApp::browser_peek`). The full list
+/// comes back by itself when the capture ends. Returns the chip's rectangle.
+pub fn browser_chip(app: &mut ScanCraftApp, ctx: &egui::Context, pos: egui::Pos2) -> Rect {
+    let t = Tokens::get();
+    let frame = kit::frame(Surface::Panel).inner_margin(kit::CARD_INSET as i8);
+    let inner_w = BROWSER_WIDTH - 2.0 * (kit::CARD_INSET + 1.0);
+    let inner_h = crate::ui_viewport::BROWSER_CHIP_H - 2.0 * (kit::CARD_INSET + 1.0);
+    let count = app.passes.len();
+    let label = format!("Browser · {count} {}", if count == 1 { "pass" } else { "passes" });
+    let tip = format!("{label} · {} points\nThe full list comes back when the capture stops; Peek shows it over the 3D view meanwhile.", thousands(app.total_points()));
+    let resp = egui::Area::new(egui::Id::new("browser_chip")).fixed_pos(pos).order(egui::Order::Middle).show(ctx, |ui| {
+        frame.show(ui, |ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+            let (row, resp) = ui.allocate_exact_size(egui::vec2(inner_w, inner_h), egui::Sense::hover());
+            ui.painter().text(egui::pos2(row.left() + t.space_6, row.center().y), egui::Align2::LEFT_CENTER, label.clone(), scancraft_ui::fonts::semibold(t.font_label), t.text);
+            let peek = Rect::from_min_max(egui::pos2(row.right() - 52.0, row.top()), row.right_bottom());
+            let hit = ui.interact(peek, ui.id().with("browser_peek"), egui::Sense::click());
+            let on = app.browser_peek;
+            ui.painter().rect(peek, t.control_radius, if on { t.selected_bg } else if hit.hovered() { t.hover } else { t.control_fill }, egui::Stroke::new(1.0, t.control_border), egui::StrokeKind::Inside);
+            ui.painter().text(peek.center(), egui::Align2::CENTER_CENTER, if on { "Hide" } else { "Peek" }, scancraft_ui::fonts::medium(t.font_label), if on { t.selected_ink } else { t.text });
+            if hit.on_hover_text(if on { "Hide the pass list" } else { "Show the pass list over the 3D view" }).clicked() {
+                app.browser_peek = !app.browser_peek;
+            }
+            resp.on_hover_text(&tip);
+        });
+    });
+    resp.response.rect
+}
+
 fn tree(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get();
     let sel = app.selection;
@@ -2241,7 +2271,15 @@ pub fn laser_summary(app: &ScanCraftApp) -> Option<String> {
 /// nothing in this mode), the laser settings while lasers capture, and the depth range. The row
 /// that the scanner's + and − change now is marked ([`kit::marked`]); M moves the mark.
 pub fn camera_controls(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
+    camera_controls_with(app, ui, false);
+}
+
+/// [`camera_controls`]; with `lock_line` (Capture Focus) the depth window, which cannot change
+/// while capturing, is one line of text instead of two disabled sliders. Returns that line's
+/// rectangle.
+pub fn camera_controls_with(app: &mut ScanCraftApp, ui: &mut egui::Ui, lock_line: bool) -> Option<Rect> {
     let live = app.capture != Capture::Idle;
+    let mut line = None;
     let control = app.camera_control();
     let laser_light = scanner_buttons::is_laser_light(app.settings_light());
     let target = app.step_target();
@@ -2280,6 +2318,11 @@ pub fn camera_controls(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
         if laser_light {
             laser_rows(app, ui, target);
         }
+        if live && lock_line {
+            let text = format!("Depth window: {:.0}–{:.0} mm (locked during capture)", app.settings.min_mm, app.settings.max_mm);
+            let r = kit::note_with_tip(ui, &text, "The depth window (Near and Far) is set before capturing; stop to change it.");
+            line = Some(r.rect);
+        } else {
         ui.add_enabled_ui(!live, |ui| {
             let s = &mut app.settings;
             kit::slider_row(ui, "Near", &mut s.min_mm, 50.0..=600.0, 0, "mm").on_disabled_hover_text("Set the depth range before capturing");
@@ -2288,6 +2331,7 @@ pub fn camera_controls(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
                 s.max_mm = s.min_mm + 20.0;
             }
         });
+        }
         let camera_changed = app.camera_adjustable() && !app.camera_from_preset && scan_modes::preset(app.scan_config.light, app.scan_config.object).is_some();
         let laser_changed = laser_light && app.scan_config.laser_exposure_us.is_some();
         // During a capture that took the laser exposure live the scanner keeps it to the end:
@@ -2312,6 +2356,7 @@ pub fn camera_controls(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
             });
         }
     }));
+    line
 }
 
 /// The laser rows of the camera view: one per laser setting the scanner offers in this mode
