@@ -33,13 +33,19 @@ pub struct GraphConfig {
     pub max_cycle_rotation_deg: f32,
     /// ...and moves the first pass's points by at most this (RMS), mm.
     pub max_cycle_offset_mm: f32,
+    /// The same limits for an edge found through a wall ([`crate::ThroughWall`]): its pose and
+    /// its thickness are measured together and trade off along a smooth shell, so a loop it does
+    /// not close well shows the pose is off by about that much.
+    pub max_wall_cycle_rotation_deg: f32,
+    /// See [`GraphConfig::max_wall_cycle_rotation_deg`], mm.
+    pub max_wall_cycle_offset_mm: f32,
     /// Sample grid for scoring the composed pairs, mm; 0: not scored.
     pub composed_sample_mm: f32,
 }
 
 impl Default for GraphConfig {
     fn default() -> Self {
-        GraphConfig { robust: RobustConfig::default(), accept_fair: true, require_consistent: true, max_cycle_rotation_deg: 3.0, max_cycle_offset_mm: 5.0, composed_sample_mm: 1.5 }
+        GraphConfig { robust: RobustConfig::default(), accept_fair: true, require_consistent: true, max_cycle_rotation_deg: 3.0, max_cycle_offset_mm: 5.0, max_wall_cycle_rotation_deg: 1.0, max_wall_cycle_offset_mm: 0.5, composed_sample_mm: 1.5 }
     }
 }
 
@@ -160,9 +166,10 @@ impl GraphEdge {
     }
 
     /// Tree order: Good before Uncertain, a clear edge before an ambiguous one of the same
-    /// verdict, then by score.
-    fn priority(&self) -> (u8, u8, f32) {
-        (u8::from(self.verdict == Verdict::Good), u8::from(self.ambiguity.is_none()), self.score)
+    /// verdict, an overlap before a placement found through a wall (it measures the pose and the
+    /// thickness together, so it is the weaker evidence), then by score.
+    fn priority(&self) -> (u8, u8, u8, f32) {
+        (u8::from(self.verdict == Verdict::Good), u8::from(self.ambiguity.is_none()), u8::from(self.through_wall.is_none()), self.score)
     }
 
     /// `other <- pass` along this edge, `pass` being one of its ends.
@@ -347,7 +354,7 @@ pub fn solve_graph(passes: &[PassCloud], reference: usize, mut edges: Vec<GraphE
             }
             let predicted = tree.relative(e.from, e.to);
             let residual = Agreement::between(&e.transform.unwrap_or_default(), &predicted, &probes[e.from]);
-            let closed = residual.within(config.max_cycle_rotation_deg, config.max_cycle_offset_mm);
+            let closed = if e.through_wall.is_some() { residual.within(config.max_wall_cycle_rotation_deg, config.max_wall_cycle_offset_mm) } else { residual.within(config.max_cycle_rotation_deg, config.max_cycle_offset_mm) };
             let (path, on_path) = tree.path(e.from, e.to);
             if !closed {
                 bad_edges.push(on_path.into_iter().chain([k]).collect());
@@ -654,7 +661,7 @@ mod tests {
         eprintln!("align_all: {:?}", t0.elapsed());
         for e in &result.edges {
             eprintln!(
-                "edge {}->{}: {:?}, {:?}, score {:.3}, agreement {:?}, wall {:?}, forward {:?}",
+                "edge {}->{}: {:?}, {:?}, score {:.3}, agreement {:?}, wall {:?}, through {:?}, forward {:?}",
                 e.from,
                 e.to,
                 e.state,
@@ -662,6 +669,7 @@ mod tests {
                 e.score,
                 e.agreement,
                 e.quality.wall().map(|s| s.thickness_mm()),
+                e.through_wall,
                 e.quality
             );
         }
