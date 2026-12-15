@@ -340,39 +340,13 @@ pub fn central(app: &mut ScanCraftApp, root: &mut egui::Ui) {
             display_menu(app, ctx, bar);
         }
 
-        // Status pill above the bar while something runs. With the live AI mask on, what it needs
-        // from the user (click the object, click it again) comes before tracking: while it waits
-        // nothing is recorded.
-        let ai_pill = app.live_ai_message();
-        let pill = match (&app.busy, app.capture) {
-            (Some(b), _) => Some((t.agent_busy, format!("{b}…"))),
-            // While recording, tracking problems take over the pill: nothing is being added while
-            // lost, and the user has to know where to point the scanner.
-            (None, Capture::Running) if app.relocated_at.is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(1500)) => {
-                Some((t.agent_busy, "Re-locating…".to_string()))
-            }
-            (None, Capture::Running) if ai_pill.is_some() => ai_pill.map(|m| (t.warning, m)),
-            (None, Capture::Running) => match marker_groups_pill(app.overlay.as_ref(), app.tracking.as_ref(), &app.scan_config, true)
-                .map(|m| (Tone::Warning, m))
-                .or_else(|| tracking_pill_locating(app.tracking.as_ref(), &app.scan_config, app.locate_by_markers))
-                .or_else(|| marker_groups_pill(app.overlay.as_ref(), app.tracking.as_ref(), &app.scan_config, false).map(|m| (Tone::Warning, m)))
-            {
-                Some((Tone::Error, text)) => Some((t.error, with_calibration_progress(text, app.tracking.as_ref()))),
-                Some((_, text)) => Some((t.warning, with_calibration_progress(text, app.tracking.as_ref()))),
-                None if app.stage == crate::model::Stage::Scan && app.turntable_state == Some(scancraft_pipeline::TurntableState::NoSupport) => {
-                    Some((t.warning, crate::model::TURNTABLE_NO_SUPPORT.to_owned()))
-                }
-                None => Some((t.error, format!("Recording · {}", app.active_pass.map(|i| app.pass_name(i)).unwrap_or_default()))),
-            },
-            (None, Capture::Paused) => Some((t.warning, "Paused".to_string())),
-            (None, Capture::Starting) => Some((t.agent_busy, "Starting capture…".to_string())),
-            (None, Capture::Stopping) => Some((t.agent_busy, "Stopping…".to_string())),
-            (None, Capture::Idle) if app.previewing && ai_pill.is_some() => ai_pill.map(|m| (t.warning, format!("Live preview · {m}"))),
-            (None, Capture::Idle) if app.previewing => Some((t.agent_ok, "Live preview".to_string())),
-            // Clean with no tool open: what the automatic isolation leaves out is red.
-            // A choice that may be wrong says so (Merge would use it as it is).
-            (None, Capture::Idle) if app.tool.is_none() => app.auto_isolation_pill().map(|(text, unsure)| (if unsure { t.warning } else { t.error }, text)),
-            _ => None,
+        // What the viewport says about the capture: an alert (banner at the top centre and a thin
+        // border) for what the user must act on, or the quiet pill above the bar for the rest.
+        let notice = viewport_notice(app, &t);
+        let (alert, pill) = match notice {
+            Some(Notice::Alert(level, text)) => (Some((level, text)), None),
+            Some(Notice::Pill(dot, text)) => (None, Some((dot, text))),
+            None => (None, None),
         };
         // A stream start (connect, live preview, capture, Continue) says what the scanner is
         // being prepared for, with a spinner and the seconds since the click: a mode switch can
@@ -392,7 +366,19 @@ pub fn central(app: &mut ScanCraftApp, root: &mut egui::Ui) {
                 }
             }
         }
-        toast(app, ctx, pos2(view.center().x, cards.bottom + kit::SHELL_GAP));
+        // The alert banner at the top centre of the free part of the 3D view, with a thin border
+        // round that part; a toast moves under the banner.
+        let free = free_rect(view, app.free_view, cards.bottom);
+        app.viewport_alert = None;
+        let mut toast_top = cards.bottom + kit::SHELL_GAP;
+        if let Some((level, text)) = alert {
+            kit::viewport_border(ui.painter(), free, level);
+            let at = alert_banner_at(free, view, cards.bottom);
+            let rect = kit::viewport_alert(ui.painter(), at.0, at.1, level, &text);
+            toast_top = rect.bottom() + 6.0;
+            app.viewport_alert = Some(ViewportAlert { level, text, rect, border: free });
+        }
+        toast(app, ctx, pos2(view.center().x, toast_top));
 
         // Empty view hint.
         if !app.has_geometry() && app.capture == Capture::Idle {
@@ -434,6 +420,82 @@ pub fn central(app: &mut ScanCraftApp, root: &mut egui::Ui) {
         let props_rect = ui_panels::properties(app, ctx, props_bounds);
         app.free_view = free_view_of(view, camera_rect.map_or(browser_bounds.right(), |r| r.right().max(browser_bounds.right())), inspector_rect, props_rect);
     });
+}
+
+/// What the viewport shows about the capture this frame.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Notice {
+    /// Needs the user now: the banner and the border (red = nothing is added, amber = slow down,
+    /// aim, wait for the lasers).
+    Alert(kit::AlertLevel, String),
+    /// Passive: the pill above the navigation bar (colour of its dot, text).
+    Pill(egui::Color32, String),
+}
+
+/// The alert drawn in the last frame (the banner's rectangle and the border's), for tests.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ViewportAlert {
+    pub level: kit::AlertLevel,
+    pub text: String,
+    pub rect: Rect,
+    pub border: Rect,
+}
+
+/// The viewport's notice for the current state. With the live AI mask on, what it needs from the
+/// user (click the object, click it again) comes before tracking: while it waits nothing is
+/// recorded. While recording, tracking problems (and the turntable fallback) are alerts, in
+/// that order; a healthy recording says nothing here (the dock and the status bar show it).
+pub(crate) fn viewport_notice(app: &ScanCraftApp, t: &Tokens) -> Option<Notice> {
+    use kit::AlertLevel;
+    let ai_pill = app.live_ai_message();
+    match (&app.busy, app.capture) {
+        (Some(b), _) => Some(Notice::Pill(t.agent_busy, format!("{b}…"))),
+        (None, Capture::Running) if app.relocated_at.is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(1500)) => Some(Notice::Pill(t.agent_busy, "Re-locating…".to_string())),
+        (None, Capture::Running) if ai_pill.is_some() => ai_pill.map(|m| Notice::Alert(AlertLevel::Warning, m)),
+        (None, Capture::Running) => match marker_groups_pill(app.overlay.as_ref(), app.tracking.as_ref(), &app.scan_config, true)
+            .map(|m| (Tone::Warning, m))
+            .or_else(|| tracking_pill_locating(app.tracking.as_ref(), &app.scan_config, app.locate_by_markers))
+            .or_else(|| marker_groups_pill(app.overlay.as_ref(), app.tracking.as_ref(), &app.scan_config, false).map(|m| (Tone::Warning, m)))
+        {
+            Some((Tone::Error, text)) => Some(Notice::Alert(AlertLevel::Error, with_calibration_progress(text, app.tracking.as_ref()))),
+            Some((_, text)) => Some(Notice::Alert(AlertLevel::Warning, with_calibration_progress(text, app.tracking.as_ref()))),
+            None if app.stage == crate::model::Stage::Scan && app.turntable_state == Some(scancraft_pipeline::TurntableState::NoSupport) => {
+                Some(Notice::Alert(AlertLevel::Warning, crate::model::TURNTABLE_NO_SUPPORT.to_owned()))
+            }
+            None => None,
+        },
+        (None, Capture::Paused) => Some(Notice::Pill(t.warning, "Paused".to_string())),
+        (None, Capture::Starting) => Some(Notice::Pill(t.agent_busy, "Starting capture…".to_string())),
+        (None, Capture::Stopping) => Some(Notice::Pill(t.agent_busy, "Stopping…".to_string())),
+        (None, Capture::Idle) if app.previewing && ai_pill.is_some() => ai_pill.map(|m| Notice::Pill(t.warning, format!("Live preview · {m}"))),
+        (None, Capture::Idle) if app.previewing => Some(Notice::Pill(t.agent_ok, "Live preview".to_string())),
+        // Clean with no tool open: what the automatic isolation leaves out is red.
+        // A choice that may be wrong says so (Merge would use it as it is).
+        (None, Capture::Idle) if app.tool.is_none() => app.auto_isolation_pill().map(|(text, unsure)| Notice::Pill(if unsure { t.warning } else { t.error }, text)),
+        _ => None,
+    }
+}
+
+/// The part of the 3D view the cards leave free, as a rectangle (the inverse of
+/// [`free_view_of`]), from just under the ribbon to the bottom of the view; inside the view's edge
+/// by the border's width.
+pub(crate) fn free_rect(view: Rect, free: FreeView, top: f32) -> Rect {
+    let half_w = view.width() * 0.5;
+    let mid = view.center().x + free.centre.x * half_w;
+    let half = free.half.x * half_w;
+    let inset = kit::VIEWPORT_BORDER_W * 0.5;
+    let left = (mid - half).max(view.left() + inset);
+    let right = (mid + half).min(view.right() - inset);
+    Rect::from_min_max(pos2(left, top), pos2(right.max(left + 1.0), view.bottom() - inset))
+}
+
+/// Where the alert banner goes: its top centre and the widest it may be. Centred on the free part,
+/// under the ribbon, and never wider than lets it clear the axis triad at the right.
+pub(crate) fn alert_banner_at(free: Rect, view: Rect, ribbon_bottom: f32) -> (egui::Pos2, f32) {
+    let centre = free.center().x;
+    let triad_left = view.right() - kit::SHELL_GAP - 2.0 * TRIAD_RADIUS - 8.0;
+    let room = 2.0 * (centre - free.left() - kit::SHELL_GAP).min(triad_left - kit::SHELL_GAP - centre).max(160.0);
+    (pos2(centre, ribbon_bottom + kit::SHELL_GAP), room)
 }
 
 /// The part of `view` the cards leave free, as a [`FreeView`]: from the right edge of the left

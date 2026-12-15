@@ -992,6 +992,8 @@ pub struct ScanCraftApp {
     pub inset_controls_h: f32,
     /// Where the camera view was drawn last frame (the browser makes room for it).
     pub inset_rect: Option<egui::Rect>,
+    /// The alert banner and border drawn in the last frame (`ui_viewport`), for the layout tests.
+    pub(crate) viewport_alert: Option<crate::ui_viewport::ViewportAlert>,
     /// The part of the 3D viewport the cards leave free, as the last frame measured it: the
     /// scene is centred in it and Fit / Home frame the geometry inside it (`central`).
     pub free_view: scancraft_render::FreeView,
@@ -1276,6 +1278,7 @@ impl ScanCraftApp {
             inset_wanted: None,
             inset_controls_h: 0.0,
             inset_rect: None,
+            viewport_alert: None,
             free_view: scancraft_render::FreeView::default(),
             record_simulator: false,
             reserved_pass: None,
@@ -7217,6 +7220,122 @@ mod tests {
         orbited.orbit(0.7, 0.25);
         let (px2, _) = crate::ui_viewport::project(&orbited.view_projection(), rect, orbited.target).unwrap();
         assert!((px - px2).length() < 0.5, "orbiting turns about the target, which stays at {px:?} (now {px2:?})");
+    }
+
+    // ------------------------------------------------------------ the viewport alert
+
+    fn tracking_status(state: scancraft_slam::TrackingState) -> scancraft_slam::TrackingStatus {
+        scancraft_slam::TrackingStatus {
+            state,
+            current_pose: Default::default(),
+            inliers: 0,
+            rmse_mm: 0.0,
+            total_points_fused: 0,
+            visibility_conflict: 0.0,
+            keyframe: None,
+            relocalized: false,
+            pose_without_points: false,
+            laser_calibrating: false,
+            laser_faint: false,
+            laser_progress: None,
+            room_light: false,
+            too_fast_to_fuse: false,
+            locating: false,
+        }
+    }
+
+    /// The Scan stage with a running capture, drawn a few frames at `w` x `h`.
+    fn alert_frames(app: &mut ScanCraftApp, ctx: &egui::Context, w: f32, h: f32) {
+        for _ in 0..4 {
+            central_frame(app, ctx, w, h);
+        }
+    }
+
+    fn capturing_app() -> (ScanCraftApp, egui::Context) {
+        let (mut app, ctx) = camera_view_app();
+        app.stage = Stage::Scan;
+        app.show_inset = true;
+        app.capture = Capture::Running;
+        (app, ctx)
+    }
+
+    #[test]
+    fn tracking_lost_is_a_red_banner_and_border_over_the_free_part_of_the_3d_view() {
+        use scancraft_slam::TrackingState;
+        for (w, h) in [(1440.0, 900.0), (1100.0, 680.0), (900.0, 640.0)] {
+            let (mut app, ctx) = capturing_app();
+            app.tracking = Some(tracking_status(TrackingState::Lost));
+            alert_frames(&mut app, &ctx, w, h);
+            let a = app.viewport_alert.clone().unwrap_or_else(|| panic!("{w}x{h}: an alert"));
+            assert_eq!(a.level, scancraft_ui::kit::AlertLevel::Error);
+            assert!(a.text.starts_with("Tracking lost"), "{}", a.text);
+            let view = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, h));
+            let cam = app.inset_rect.expect("the Camera View");
+            // The border is the free part of the 3D view: right of the left column, inside the view.
+            assert!(a.border.left() >= cam.right() && view.contains_rect(a.border), "{w}x{h}: border {:?} camera {cam:?}", a.border);
+            // The banner: centred on the free part, in it, a banner's height, clear of the triad.
+            assert!(a.border.contains_rect(a.rect), "{w}x{h}: banner {:?} in {:?}", a.rect, a.border);
+            assert!((a.rect.center().x - a.border.center().x).abs() < 1.0, "{w}x{h}: centred on the free view: {:?} {:?}", a.rect, a.border);
+            assert!(a.rect.height() >= scancraft_ui::kit::VIEWPORT_ALERT_H - 0.5);
+            let triad_left = w - scancraft_ui::kit::SHELL_GAP - 2.0 * 44.0 - 8.0;
+            assert!(a.rect.right() <= triad_left, "{w}x{h}: the banner stops short of the triad ({triad_left}): {:?}", a.rect);
+            // Under the ribbon, not over it.
+            assert!(a.rect.top() >= 34.0 + 7.0 + 117.0 - 60.0, "{:?}", a.rect);
+        }
+    }
+
+    #[test]
+    fn slow_down_and_no_table_are_amber_and_the_priority_is_lost_then_slow_then_turntable() {
+        use scancraft_slam::TrackingState;
+        let alert = |state: Option<TrackingState>, table: bool| {
+            let (mut app, ctx) = capturing_app();
+            app.tracking = state.map(tracking_status);
+            app.turntable_state = table.then_some(scancraft_pipeline::TurntableState::NoSupport);
+            alert_frames(&mut app, &ctx, 1440.0, 900.0);
+            app.viewport_alert.clone().map(|a| (a.level, a.text))
+        };
+        let (level, text) = alert(Some(TrackingState::Slow), false).expect("slow down");
+        assert_eq!(level, scancraft_ui::kit::AlertLevel::Warning);
+        assert!(text.starts_with("Slow down"), "{text}");
+        let (level, text) = alert(Some(TrackingState::Tracking), true).expect("no table");
+        assert_eq!(level, scancraft_ui::kit::AlertLevel::Warning);
+        assert_eq!(text, crate::model::TURNTABLE_NO_SUPPORT);
+        // Lost beats a missing table, and slow does too.
+        let (level, text) = alert(Some(TrackingState::Lost), true).unwrap();
+        assert_eq!((level, text.starts_with("Tracking lost")), (scancraft_ui::kit::AlertLevel::Error, true));
+        let (_, text) = alert(Some(TrackingState::Slow), true).unwrap();
+        assert!(text.starts_with("Slow down"), "{text}");
+        // A healthy recording leaves the viewport clean: the dock and the status bar say it.
+        assert_eq!(alert(Some(TrackingState::Tracking), false), None);
+        assert_eq!(alert(None, false), None);
+    }
+
+    #[test]
+    fn passive_states_keep_the_quiet_pill_and_no_banner_or_border() {
+        let t = scancraft_ui::Tokens::get();
+        let (mut app, ctx) = capturing_app();
+        app.capture = Capture::Paused;
+        app.tracking = Some(tracking_status(scancraft_slam::TrackingState::Lost));
+        alert_frames(&mut app, &ctx, 1440.0, 900.0);
+        assert!(app.viewport_alert.is_none(), "a paused capture raises no alert");
+        assert!(matches!(crate::ui_viewport::viewport_notice(&app, &t), Some(crate::ui_viewport::Notice::Pill(_, text)) if text == "Paused"));
+        app.capture = Capture::Idle;
+        app.previewing = true;
+        alert_frames(&mut app, &ctx, 1440.0, 900.0);
+        assert!(app.viewport_alert.is_none());
+        assert!(matches!(crate::ui_viewport::viewport_notice(&app, &t), Some(crate::ui_viewport::Notice::Pill(_, text)) if text == "Live preview"));
+        app.previewing = false;
+    }
+
+    #[test]
+    fn a_toast_sits_under_the_alert_banner() {
+        let (mut app, ctx) = capturing_app();
+        app.tracking = Some(tracking_status(scancraft_slam::TrackingState::Lost));
+        app.show_toast("Scanner button Play pressed".to_owned());
+        alert_frames(&mut app, &ctx, 1440.0, 900.0);
+        let banner = app.viewport_alert.clone().expect("the banner").rect;
+        let toast = area_rect(&ctx, "toast").expect("the toast");
+        assert!(toast.top() >= banner.bottom(), "toast {toast:?} under banner {banner:?}");
     }
 
     #[test]

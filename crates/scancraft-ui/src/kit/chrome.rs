@@ -259,6 +259,64 @@ pub fn viewport_status(painter: &Painter, center_bottom: Pos2, dot: Option<Color
     rect
 }
 
+/// How urgent a viewport alert is: red (the capture adds nothing now) or amber (do something
+/// soon).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AlertLevel {
+    Error,
+    Warning,
+}
+
+impl AlertLevel {
+    /// The level's colour (banner fill, border, dot).
+    pub fn colour(self) -> Color32 {
+        let t = Tokens::get();
+        match self {
+            AlertLevel::Error => t.error,
+            AlertLevel::Warning => t.warning,
+        }
+    }
+
+    /// Text colour readable on [`AlertLevel::colour`].
+    fn ink(self) -> Color32 {
+        match self {
+            AlertLevel::Error => Color32::WHITE,
+            AlertLevel::Warning => Color32::from_rgb(28, 20, 0),
+        }
+    }
+}
+
+/// Height of a one-line [`viewport_alert`].
+pub const VIEWPORT_ALERT_H: f32 = 34.0;
+
+/// The banner over the top centre of the 3D view for what the user must act on now (tracking
+/// lost, slow down, no turntable found): a solid red or amber fill, a dot and the message, which
+/// wraps at `max_width` and then grows downwards. Returns its rectangle.
+pub fn viewport_alert(painter: &Painter, centre_top: Pos2, max_width: f32, level: AlertLevel, text: &str) -> Rect {
+    let t = Tokens::get();
+    let pad = t.space_12;
+    let dot_w = t.space_8 + t.space_6;
+    let wrap = (max_width - dot_w - 2.0 * pad).max(120.0);
+    let galley = painter.layout(text.to_string(), fonts::semibold(t.font_body), level.ink(), wrap);
+    let size = vec2(galley.size().x + dot_w + 2.0 * pad, VIEWPORT_ALERT_H.max(galley.size().y + 2.0 * t.space_8));
+    let rect = Rect::from_min_size(pos2(centre_top.x - size.x / 2.0, centre_top.y), size);
+    let fill = level.colour();
+    painter.rect(rect, t.radius_xl, fill, egui::Stroke::new(1.0, Color32::from_black_alpha(90)), egui::StrokeKind::Inside);
+    painter.circle_filled(pos2(rect.left() + pad + t.space_4, rect.center().y), t.space_4, level.ink());
+    painter.galley(pos2(rect.left() + pad + dot_w, rect.center().y - galley.size().y / 2.0), galley, level.ink());
+    rect
+}
+
+/// The thin frame round the 3D view that goes with a [`viewport_alert`]: 3 pt, one steady colour
+/// (it never flashes), inside `rect`.
+pub fn viewport_border(painter: &Painter, rect: Rect, level: AlertLevel) -> Rect {
+    painter.rect_stroke(rect, 4, egui::Stroke::new(VIEWPORT_BORDER_W, level.colour().gamma_multiply(0.9)), egui::StrokeKind::Inside);
+    rect
+}
+
+/// Width of the [`viewport_border`] stroke.
+pub const VIEWPORT_BORDER_W: f32 = 3.0;
+
 /// [`viewport_status`] for something the user waits for: a turning arc in place of the dot
 /// ("Starting the capture · Opening the camera stream… · 3 s"). `time` is the frame time in
 /// seconds (`ctx.input(|i| i.time)`); the caller keeps repainting while it shows.
