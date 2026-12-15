@@ -6967,6 +6967,29 @@ mod tests {
     }
 
     #[test]
+    fn camera_view_histogram_shares_the_image_slot() {
+        for view_width in [900.0, 1600.0] {
+            let (mut app, ctx) = camera_view_app();
+            app.stage = Stage::Scan;
+            app.previewing = true;
+            app.distance_histogram = crate::distance_histogram::DistanceHistogram::new(
+                &[220.0, 320.0, 510.0], (250.0, 500.0),
+            );
+            app.ir_texture = Some(ctx.load_texture(
+                "test camera", egui::ColorImage::filled([80, 64], egui::Color32::WHITE), TextureOptions::LINEAR,
+            ));
+            camera_view_frame(&mut app, &ctx, Vec::new(), view_width, 860.0);
+            let (layout, output) = camera_view_frame(&mut app, &ctx, Vec::new(), view_width, 860.0);
+            let fitted = layout.fitted.expect("the live image");
+            assert!(fitted.right() < layout.image.right(), "the texture leaves room within the image slot");
+            assert!((fitted.width() / fitted.height() - 1.25).abs() < 0.01);
+            let texts = shape_texts(&output);
+            assert!(texts.iter().any(|text| text == "Too near 33%"));
+            assert!(texts.iter().any(|text| text == "Too far 33%"));
+        }
+    }
+
+    #[test]
     fn camera_view_width_is_clamped_to_its_range_and_settings_stay_shown_in_a_small_window() {
         let (mut app, ctx) = camera_view_app();
         app.inset_width = 545.0; // a width the old, larger view allowed
