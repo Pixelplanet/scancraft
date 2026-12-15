@@ -1907,13 +1907,12 @@ impl ScanCraftApp {
         use scancraft_driver::LightSource::{FullFieldHd, HybridHd};
         let preset = scan_modes::preset(self.scan_config.light, self.scan_config.object);
         let (hybrid_near, hybrid_far) = scancraft_driver_revopoint::streams::hybrid::WINDOW_MM;
-        let leaving_hybrid_default = previous_light == HybridHd && self.scan_config.light == FullFieldHd
-            && (self.settings.min_mm, self.settings.max_mm) == (hybrid_near as f32, hybrid_far as f32);
-        let (lo, hi) = if self.scan_config.light == HybridHd || leaving_hybrid_default {
+        let hybrid_window = (hybrid_near as f32, hybrid_far as f32);
+        let current = (self.settings.min_mm, self.settings.max_mm);
+        let (lo, hi) = if self.scan_config.light == HybridHd {
+            hybrid_window
+        } else if previous_light == HybridHd && self.scan_config.light == FullFieldHd && current == hybrid_window {
             let Some((_, _, range)) = preset else { return };
-            if (self.settings.min_mm, self.settings.max_mm) == range {
-                return;
-            }
             range
         } else {
             if preset.is_some() {
@@ -1921,11 +1920,14 @@ impl ScanCraftApp {
             }
             let Some((lo, hi)) = self.modes().and_then(|m| m.info.light(self.scan_config.light)).and_then(|t| t.distance_mm) else { return };
             let (lo, hi) = (lo as f32, hi as f32);
-            if self.settings.min_mm >= lo && self.settings.max_mm <= hi {
+            if current.0 >= lo && current.1 <= hi {
                 return;
             }
             (lo, hi)
         };
+        if current == (lo, hi) {
+            return;
+        }
         self.settings.min_mm = lo;
         self.settings.max_mm = hi;
         // No Reset: the window follows the mode's distance, there is no earlier value to go back to.
@@ -1977,6 +1979,12 @@ impl ScanCraftApp {
             self.settings.min_mm = near;
             self.settings.max_mm = far;
             self.camera_from_preset = true;
+        } else if self.scan_config.light == scancraft_driver::LightSource::HybridHd {
+            // Hybrid uses the device preset for exposure and gain and exposes only its depth
+            // window here, including on connect and Reset.
+            let (near, far) = scancraft_driver_revopoint::streams::hybrid::WINDOW_MM;
+            self.settings.min_mm = near as f32;
+            self.settings.max_mm = far as f32;
         }
     }
 
