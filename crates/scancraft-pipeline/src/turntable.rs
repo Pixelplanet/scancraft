@@ -31,7 +31,8 @@ pub struct TurntableConfig {
     /// Upper bound of the estimated radius.
     pub max_radius_mm: f32,
     /// The table normal must have at least this component along the sensor's up axis (+Z), so a
-    /// wall facing the scanner is not taken for the table. Lower it for steep top-down views.
+    /// wall facing the scanner is not taken for the table. Automatic crops without marker
+    /// evidence require at least 0.5.
     pub min_up: f32,
 }
 
@@ -1420,11 +1421,14 @@ fn estimate_region_detailed(points: &[Vec3], config: &TurntableConfig, require_s
     // (simulator turntable scene, 2026-11-28); the depth noise of a plane is ~0.25 mm RMS.
     const INLIER_MM: f32 = 1.0;
     let sample: Vec<Vec3> = points.iter().step_by((points.len() / 4000).max(1)).copied().collect();
+    // Marker-assisted modes retain their configurable search. For an automatic
+    // crop without marker evidence, a 22-degree tilted vertical face is too steep.
+    let min_up = if require_support { config.min_up.max(0.5) } else { config.min_up };
     let search = PlaneSearch {
         iterations: 400,
         inlier_mm: INLIER_MM,
         orientation: NormalOrientation::TowardsPoint(Vec3::ZERO),
-        prefer: Some((Vec3::Z, config.min_up)),
+        prefer: Some((Vec3::Z, min_up)),
         seed: 0x9e37_79b9,
         ..PlaneSearch::default()
     };
@@ -1433,7 +1437,7 @@ fn estimate_region_detailed(points: &[Vec3], config: &TurntableConfig, require_s
         return None;
     }
     let plane = refine_plane(points, candidate.plane, &[INLIER_MM; 2])?;
-    if require_support && plane.normal.z < config.min_up {
+    if require_support && plane.normal.z < min_up {
         return None;
     }
     let normal = plane.normal;
@@ -1537,23 +1541,54 @@ fn estimate_region_detailed(points: &[Vec3], config: &TurntableConfig, require_s
     }
 
     if require_support {
-        // The object's foot must approach the support, with a two-dimensional patch of
-        // that support visible around it. A plane fitted through rows on separate walls
-        // can point up and have points above it, without supporting the object.
-        // The lowest visible surface can be above the contact, for example on a
-        // rounded foot seen from above.
-        let base: Vec<_> = object.iter().filter(|(_, h)| *h <= margin + 20.0).map(|(p, _)| flat(*p)).collect();
+        // The low visible part of the object must approach a two-dimensional support
+        // patch. The footprint centre can sit under an opaque part, so check the
+        // distance from exposed low samples to the plane inliers.
+        const CONTACT_MM: f32 = 25.0;
+        let mut base = Vec::new();
+        let mut base_far_y = f32::NEG_INFINITY;
+        for &(p, h) in &object {
+            if h <= margin + 20.0 {
+                base.push(flat(p));
+                base_far_y = base_far_y.max(p.y);
+            }
+        }
         if base.len() < 10 {
             return None;
         }
         let foot = base.iter().sum::<Vec2>() / base.len() as f32;
-        let radius = base.iter().map(|p| p.distance(foot)).fold(0.0, f32::max) + 25.0;
+        let radius = base.iter().map(|p| p.distance(foot)).fold(0.0, f32::max) + CONTACT_MM;
+        let near_footprint = |p: Vec2| p.distance_squared(foot) <= radius * radius;
+
+        // A box top can have a cap or a nearby wall above it, with the box body
+        // clearly below. Compare that nearby foreground with inliers to the original
+        // plane. Allow shallow dips, including a thin platter's skirt.
+        let below = points.iter().filter(|&&p| {
+            p.y <= base_far_y + CONTACT_MM
+                && plane.distance(p) < -(margin + 15.0)
+                && near_footprint(flat(p))
+        }).count();
+        if below >= 50 {
+            let inliers = points.iter().filter(|&&p| {
+                plane.abs_distance(p) <= INLIER_MM && near_footprint(flat(p))
+            }).count();
+            if below * 10 >= inliers {
+                return None;
+            }
+        }
+
         let support: Vec<_> = points.iter()
             .filter(|p| (normal.dot(**p) - offset).abs() <= INLIER_MM)
-            .map(|&p| flat(p) - foot)
-            .filter(|p| p.length_squared() <= radius * radius)
+            .map(|&p| flat(p))
+            .filter(|&p| near_footprint(p))
             .collect();
-        if support.len() < 30 || support.iter().filter(|p| p.length_squared() <= 25.0_f32.powi(2)).take(5).count() < 5 {
+        base.sort_unstable_by(|a, b| a.x.total_cmp(&b.x));
+        let near_base = |p: Vec2| {
+            let start = base.partition_point(|b| b.x < p.x - CONTACT_MM);
+            base[start..].iter().take_while(|b| b.x <= p.x + CONTACT_MM)
+                .any(|b| b.distance_squared(p) <= CONTACT_MM * CONTACT_MM)
+        };
+        if support.len() < 30 || support.iter().filter(|&&p| near_base(p)).take(5).count() < 5 {
             return None;
         }
         let mean = support.iter().sum::<Vec2>() / support.len() as f32;
@@ -2321,6 +2356,131 @@ mod tests {
             assert!(filter.region().is_none(), "tilt {tilt}: {:?}", filter.region());
             assert_eq!(geometry.expect("geometry without a table").cloud.len(), cloud.len());
         }
+    }
+
+    fn ray_box(o: Vec3, d: Vec3, min: Vec3, max: Vec3) -> Option<f32> {
+        let a = (min - o) / d;
+        let b = (max - o) / d;
+        let near = a.min(b).max_element();
+        let far = a.max(b).min_element();
+        (near > 0.0 && near <= far).then_some(near)
+    }
+
+    fn ray_cylinder(o: Vec3, d: Vec3, radius: f32, bottom: f32, top: f32) -> Option<f32> {
+        let (xy, direction) = (o.truncate(), d.truncate());
+        let a = direction.length_squared();
+        let b = xy.dot(direction);
+        let discriminant = b * b - a * (xy.length_squared() - radius * radius);
+        let side = (-b - discriminant.sqrt()) / a;
+        let cap = (top - o.z) / d.z;
+        let hits_side = side > 0.0 && (bottom..=top).contains(&(o.z + side * d.z));
+        let hits_cap = cap > 0.0 && (xy + direction * cap).length_squared() <= radius * radius;
+        [hits_side.then_some(side), hits_cap.then_some(cap)]
+            .into_iter()
+            .flatten()
+            .min_by(f32::total_cmp)
+    }
+
+    fn solid_scene(tilt: f32, target_height: f32, mut hit: impl FnMut(Vec3, Vec3) -> f32) -> DepthMap {
+        let k = intrinsics();
+        let rotation = Quat::from_rotation_x(-tilt.to_radians());
+        let position = Vec3::Z * target_height - rotation * Vec3::Y * 300.0;
+        let mut data = vec![0; W * H];
+        for v in 0..H {
+            for u in 0..W {
+                let ray = rotation * Vec3::new((u as f32 - k.cx) / k.fx, 1.0, -(v as f32 - k.cy) / k.fy);
+                let t = hit(position, ray);
+                if (200.0..=600.0).contains(&t) {
+                    data[v * W + u] = (t * 100.0).round() as u16;
+                }
+            }
+        }
+        DepthMap::new(W as u32, H as u32, 0.01, data).with_intrinsics(k)
+    }
+
+    fn initialize_solid_scene(depth: DepthMap) -> (TurntableFilter, FrameGeometry) {
+        let config = TurntableConfig::default();
+        let source = OnDeviceDepth { edge: None, ..OnDeviceDepth::new(200.0, 600.0) };
+        let mut filter = TurntableFilter::new(Box::new(source), config.clone()).require_visible_support();
+        let mut frame = SensorFrame::new(0, 0);
+        frame.depth = Some(depth);
+        for _ in 1..config.init_frames {
+            assert!(filter.process(&frame).is_none());
+        }
+        let geometry = filter.process(&frame).expect("geometry after initialization");
+        (filter, geometry)
+    }
+
+    fn assert_uncropped_solid_scene(depth: DepthMap) {
+        let (filter, geometry) = initialize_solid_scene(depth.clone());
+        assert!(filter.region().is_none(), "{:?}", filter.region());
+        assert!(filter.uncropped);
+        assert_eq!(geometry.cloud.len(), depth.to_point_cloud(200.0, 600.0).len());
+        assert_eq!(geometry.depth.unwrap().data, depth.data);
+        assert!(!geometry.depth_cropped);
+    }
+
+    #[test]
+    fn box_top_in_front_of_a_wall_is_not_turntable_support() {
+        let depth = solid_scene(30.0, 45.0, |o, d| {
+            let body = ray_box(o, d, Vec3::new(-60.0, -50.0, 0.0), Vec3::new(60.0, 50.0, 80.0));
+            body.unwrap_or((65.0 - o.y) / d.y)
+        });
+        assert_uncropped_solid_scene(depth);
+    }
+
+    #[test]
+    fn capped_box_top_is_not_turntable_support() {
+        let depth = solid_scene(30.0, 40.0, |o, d| {
+            let body = ray_box(o, d, Vec3::new(-60.0, -50.0, 0.0), Vec3::new(60.0, 50.0, 80.0));
+            let lid = ray_box(o, d, Vec3::new(-25.0, -25.0, 80.0), Vec3::new(25.0, 25.0, 100.0));
+            body.unwrap_or(f32::INFINITY).min(lid.unwrap_or(f32::INFINITY))
+        });
+        assert_uncropped_solid_scene(depth);
+    }
+
+    #[test]
+    fn protrusion_on_a_tilted_box_face_is_not_turntable_support() {
+        let depth = solid_scene(-22.0, 40.0, |o, d| {
+            let body = ray_box(o, d, Vec3::new(-60.0, -40.0, 0.0), Vec3::new(60.0, -39.0, 80.0));
+            let lid = ray_box(o, d, Vec3::new(-30.0, -58.0, 20.0), Vec3::new(30.0, -40.0, 60.0));
+            body.unwrap_or(f32::INFINITY).min(lid.unwrap_or(f32::INFINITY))
+        });
+        assert_uncropped_solid_scene(depth);
+    }
+
+    fn opaque_object_has_visible_support(cylinder: bool) {
+        let to_object = Quat::from_rotation_z(-std::f32::consts::FRAC_PI_4);
+        let tilt = 35.0_f32;
+        let target_height = if cylinder { 35.0 } else { 65.0 };
+        let depth = solid_scene(tilt, target_height, |o, d| {
+            let object = if cylinder {
+                ray_cylinder(o, d, 80.0, DISC_TOP, DISC_TOP + 70.0)
+            } else {
+                ray_box(to_object * o, to_object * d, Vec3::new(-55.0, -55.0, DISC_TOP), Vec3::new(55.0, 55.0, DISC_TOP + 70.0))
+            };
+            let platter = ray_cylinder(o, d, DISC_R, 0.0, DISC_TOP);
+            let table = if d.z < 0.0 { -o.z / d.z } else { f32::INFINITY };
+            table.min(platter.unwrap_or(f32::INFINITY)).min(object.unwrap_or(f32::INFINITY))
+        });
+        let (filter, geometry) = initialize_solid_scene(depth.clone());
+        let region = filter.region().expect("visible support around the opaque object");
+        let world_to_sensor = Quat::from_rotation_x(tilt.to_radians());
+        let sensor_at_platter = Vec3::Y * 300.0 + world_to_sensor * (Vec3::Z * (DISC_TOP - target_height));
+        let height = region.height_of(sensor_at_platter);
+        assert!(region.normal.dot(world_to_sensor * Vec3::Z) > 0.999, "{region:?}");
+        assert!(height.abs() < 1.0 || (height - DISC_TOP).abs() < 1.0, "platter height {height}, {region:?}");
+        assert!(geometry.cloud.len() < depth.to_point_cloud(200.0, 600.0).len());
+    }
+
+    #[test]
+    fn visible_support_around_an_opaque_box() {
+        opaque_object_has_visible_support(false);
+    }
+
+    #[test]
+    fn visible_support_around_a_wide_opaque_cylinder() {
+        opaque_object_has_visible_support(true);
     }
 
     #[test]
