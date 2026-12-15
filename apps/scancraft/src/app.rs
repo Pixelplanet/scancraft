@@ -76,6 +76,12 @@ pub enum InsetView {
     Color,
 }
 
+/// The repaint timer of animations and busy states (about 60 Hz).
+pub const ANIMATION_FRAME: Duration = Duration::from_millis(16);
+/// The slowest the window redraws while a capture or preview streams: updates wake it sooner,
+/// this only catches what has no wake (a stream that ended, elapsed-time counters).
+pub const STREAM_WATCHDOG: Duration = Duration::from_millis(250);
+
 /// The camera views the Camera View card shows this frame (set by the card, read before the next
 /// frame's textures are uploaded: only these are uploaded). All three until a card was drawn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -773,6 +779,11 @@ pub struct ScanCraftApp {
     pub browser_peek: bool,
     /// The camera views drawn by the last Camera View card.
     pub feeds_shown: std::cell::Cell<FeedSet>,
+    /// The newest picture of each feed that was not uploaded because no card showed it; uploaded
+    /// when one does.
+    pending_feed_images: [Option<egui::ColorImage>; 3],
+    /// Wakes the window when a worker's update arrives (set by the window; `None` in tests).
+    pub repaint: Option<egui::Context>,
     pub show_inset: bool,
     pub distance_mm: Option<f32>,
     pub(crate) distance_histogram: Option<crate::distance_histogram::DistanceHistogram>,
@@ -1197,6 +1208,8 @@ impl ScanCraftApp {
             inset_secondary_off: false,
             browser_peek: false,
             feeds_shown: std::cell::Cell::new(FeedSet::ALL),
+            pending_feed_images: [None, None, None],
+            repaint: None,
             show_inset: true,
             distance_mm: None,
             distance_histogram: None,
@@ -2815,7 +2828,7 @@ impl ScanCraftApp {
                     }
                     self.previewing = true;
                     self.step_choice = None;
-                    let (tx, urx) = mpsc::channel(4);
+                    let (tx, urx) = self.update_channel();
                     self.updates = Some(urx);
                     self.fps.clear();
                     self.rt.spawn(worker::preview_worker(rx, tx, Arc::clone(&self.live_ai)));
@@ -2964,7 +2977,7 @@ impl ScanCraftApp {
                         write_capture_files(capture.clone(), id, false);
                     }
                     self.capture_files_written = Some(Instant::now());
-                    let (tx, urx) = mpsc::channel(4);
+                    let (tx, urx) = self.update_channel();
                     self.updates = Some(urx);
                     self.fps.clear();
                     let mut markers = self.marker_plan(id, &scan_config);
@@ -3146,9 +3159,87 @@ impl ScanCraftApp {
         }
     }
 
-    pub fn poll_updates(&mut self, ctx: &egui::Context) {
+    /// The channel a worker reports its frames through. With a window to wake (`repaint`) the
+    /// updates pass a small forwarder that requests a repaint as each one arrives, so a capture
+    /// draws when there is something new instead of on a timer ([`repaint_after`](Self::repaint_after)).
+    fn update_channel(&self) -> (mpsc::Sender<ScanUpdate>, mpsc::Receiver<ScanUpdate>) {
+        let Some(ctx) = self.repaint.clone() else { return mpsc::channel(4) };
+        let (tx, mut raw) = mpsc::channel::<ScanUpdate>(4);
+        let (forward, rx) = mpsc::channel::<ScanUpdate>(4);
+        self.rt.spawn(async move {
+            while let Some(update) = raw.recv().await {
+                if forward.send(update).await.is_err() {
+                    break;
+                }
+                ctx.request_repaint();
+            }
+            // The worker ended: the next frame notices (a disconnected channel is the end).
+            ctx.request_repaint();
+        });
+        (tx, rx)
+    }
+
+    /// The size of the newest picture of a feed, uploaded or still waiting to be (`None` before
+    /// the first one). The card decides what to show from this, so a feed that is not shown yet
+    /// (and so not uploaded) can still be offered.
+    pub fn feed_size(&self, view: InsetView) -> Option<[usize; 2]> {
+        let slot = match view {
+            InsetView::Ir => 0,
+            InsetView::Depth => 1,
+            InsetView::Color => 2,
+        };
+        self.pending_feed_images[slot].as_ref().map(|i| i.size).or_else(|| {
+            let t = match view {
+                InsetView::Ir => &self.ir_texture,
+                InsetView::Depth => &self.depth_texture,
+                InsetView::Color => &self.color_texture,
+            };
+            t.as_ref().map(|t| t.size())
+        })
+    }
+
+    /// Uploads the newest picture of every feed the Camera View shows (`feeds_shown`), whether it
+    /// arrived now or earlier; the others wait as pending (one picture each, never uploaded
+    /// unless a card shows them).
+    fn upload_feed_textures(&mut self, ctx: &egui::Context) {
+        let shown = self.feeds_shown.get();
+        for (slot, view, name) in [(0, InsetView::Ir, "ir_preview"), (1, InsetView::Depth, "depth_preview"), (2, InsetView::Color, "color_preview")] {
+            if !shown.has(view) {
+                continue;
+            }
+            let Some(img) = self.pending_feed_images[slot].take() else { continue };
+            let texture = match view {
+                InsetView::Ir => &mut self.ir_texture,
+                InsetView::Depth => &mut self.depth_texture,
+                InsetView::Color => &mut self.color_texture,
+            };
+            match texture {
+                Some(t) => t.set(img, TextureOptions::LINEAR),
+                None => *texture = Some(ctx.load_texture(name, img, TextureOptions::LINEAR)),
+            }
+        }
+    }
+
+    /// How long until the window must draw again, if it must: `None` when nothing moves.
+    /// Animations and busy states keep the 60 Hz timer; a running capture or preview is drawn when
+    /// its updates arrive (they wake the window) and otherwise only by the slow watchdog, which
+    /// catches a stream that ended, the elapsed-time counters and toasts. A frame that took new
+    /// updates needs nothing more: it drew them.
+    pub fn repaint_after(&self) -> Option<Duration> {
+        if self.passes.iter().any(|p| p.layer.pending_colour.is_some()) || self.stream_start.is_some() || self.preview_starting || self.connecting || self.discovering || self.busy.is_some() || self.view_follow.easing() {
+            return Some(ANIMATION_FRAME);
+        }
+        if self.capture != Capture::Idle || self.previewing {
+            return Some(STREAM_WATCHDOG);
+        }
+        None
+    }
+
+    /// Takes what the workers reported; whether any update arrived.
+    pub fn poll_updates(&mut self, ctx: &egui::Context) -> bool {
         self.watch_recording();
-        let Some(rx) = self.updates.as_mut() else { return };
+        self.upload_feed_textures(ctx);
+        let Some(rx) = self.updates.as_mut() else { return false };
         let mut updates = Vec::new();
         let ended = loop {
             match rx.try_recv() {
@@ -3162,8 +3253,9 @@ impl ScanCraftApp {
             // closed (the driver gave up on a stream with no packet for 30 s, or the stream task
             // failed). A capture has `ScanWorkerEnded` for this; the preview is handled here.
             self.preview_ended();
-            return;
+            return false;
         }
+        let fresh = !updates.is_empty();
         for u in updates {
             self.fps.tick();
             self.distance_mm = u.distance_mm;
@@ -3171,23 +3263,15 @@ impl ScanCraftApp {
             self.distance_histogram = crate::distance_histogram::DistanceHistogram::new(
                 &u.distance_samples_mm, u.distance_window_mm.unwrap_or((self.settings.min_mm, self.settings.max_mm)),
             );
+            // The newest picture of each feed; only the feeds a card shows are uploaded (below).
             if let Some(img) = u.ir_image {
-                match &mut self.ir_texture {
-                    Some(t) => t.set(img, TextureOptions::LINEAR),
-                    None => self.ir_texture = Some(ctx.load_texture("ir_preview", img, TextureOptions::LINEAR)),
-                }
+                self.pending_feed_images[0] = Some(img);
             }
             if let Some(img) = u.depth_image {
-                match &mut self.depth_texture {
-                    Some(t) => t.set(img, TextureOptions::LINEAR),
-                    None => self.depth_texture = Some(ctx.load_texture("depth_preview", img, TextureOptions::LINEAR)),
-                }
+                self.pending_feed_images[1] = Some(img);
             }
             if let Some(img) = u.color_image {
-                match &mut self.color_texture {
-                    Some(t) => t.set(img, TextureOptions::LINEAR),
-                    None => self.color_texture = Some(ctx.load_texture("color_preview", img, TextureOptions::LINEAR)),
-                }
+                self.pending_feed_images[2] = Some(img);
             }
             if let Some(img) = u.ai_mask_overlay {
                 let [w, h] = img.size;
@@ -3268,6 +3352,8 @@ impl ScanCraftApp {
             // (robustly, eased, never once the user has moved the view: `app_view.rs`).
             self.auto_frame(Instant::now());
         }
+        self.upload_feed_textures(ctx);
+        fresh
     }
 
     // ------------------------------------------------------------------ geometry
@@ -5636,9 +5722,6 @@ impl ScanCraftApp {
     }
 
     /// Keep the frame loop running while something is live.
-    pub fn needs_repaint(&self) -> bool {
-        self.passes.iter().any(|p| p.layer.pending_colour.is_some()) || self.stream_start.is_some() || self.capture != Capture::Idle || self.previewing || self.preview_starting || self.connecting || self.discovering || self.busy.is_some() || self.view_follow.easing()
-    }
 
     /// Hardware safety: stop the device on exit, bounded so a wedged device cannot hang exit.
     pub fn shutdown(&mut self) {
@@ -7661,6 +7744,170 @@ mod tests {
             }
             assert!(l.card.contains_rect(l.settings) && l.settings.bottom() <= l.card.bottom() + 0.5, "{w}x{h}: all rows in the card: {:?} {:?}", l.settings, l.card);
         }
+    }
+
+    // ------------------------------------------------------------ repaint policy
+
+    #[test]
+    fn a_streaming_frame_without_new_data_asks_for_no_quick_repaint() {
+        let (mut app, _ctx) = camera_view_app();
+        let ctx = egui::Context::default();
+        // What the simulator's connect left running is over.
+        app.stream_start = None;
+        app.preview_starting = false;
+        app.connecting = false;
+        app.discovering = false;
+        app.busy = None;
+        app.previewing = false;
+        app.view_follow = Default::default();
+        assert_eq!(app.repaint_after(), None, "an idle app draws nothing by itself");
+        // A running capture with an empty update channel: nothing new, nothing animating.
+        let (_tx, rx) = mpsc::channel::<ScanUpdate>(4);
+        app.updates = Some(rx);
+        app.capture = Capture::Running;
+        assert!(!app.poll_updates(&ctx), "no new data");
+        let after = app.repaint_after().expect("the watchdog");
+        assert!(after >= STREAM_WATCHDOG && after >= Duration::from_millis(250), "no 60 Hz polling while a 10-14 fps stream streams: {after:?}");
+        // A preview likewise.
+        app.capture = Capture::Idle;
+        app.previewing = true;
+        assert!(app.repaint_after().unwrap() >= STREAM_WATCHDOG);
+        app.previewing = false;
+        // Animations and busy states keep the frame timer.
+        app.capture = Capture::Running;
+        app.busy = Some("Merging".into());
+        assert_eq!(app.repaint_after(), Some(ANIMATION_FRAME));
+        app.busy = None;
+        app.connecting = true;
+        assert_eq!(app.repaint_after(), Some(ANIMATION_FRAME));
+        app.connecting = false;
+        app.capture = Capture::Idle;
+        assert_eq!(app.repaint_after(), None);
+    }
+
+    #[test]
+    fn an_arriving_update_wakes_the_window_and_nothing_else_does() {
+        let (mut app, _ctx) = camera_view_app();
+        let ctx = egui::Context::default();
+        let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = wakes.clone();
+        ctx.set_request_repaint_callback(move |_| {
+            counter.fetch_add(1, Ordering::SeqCst);
+        });
+        app.repaint = Some(ctx.clone());
+        let (tx, rx) = app.update_channel();
+        app.updates = Some(rx);
+        app.capture = Capture::Running;
+        settle(&app);
+        let before = wakes.load(Ordering::SeqCst);
+        settle(&app);
+        assert_eq!(wakes.load(Ordering::SeqCst), before, "no update, no wake");
+        tx.try_send(scan_update(Vec::new())).unwrap();
+        settle(&app);
+        assert!(wakes.load(Ordering::SeqCst) > before, "the update asked for a repaint");
+        assert!(app.poll_updates(&ctx), "and is delivered in order");
+        // Without a window to wake the channel is the plain one.
+        app.repaint = None;
+        let (tx, mut rx) = app.update_channel();
+        tx.try_send(scan_update(Vec::new())).unwrap();
+        assert!(rx.try_recv().is_ok());
+    }
+
+    #[test]
+    fn only_the_feeds_a_card_shows_are_uploaded() {
+        let (mut app, _ctx) = camera_view_app();
+        let ctx = egui::Context::default();
+        let image = |w: usize| egui::ColorImage::filled([w, 8], egui::Color32::GRAY);
+        let (tx, rx) = mpsc::channel(4);
+        app.updates = Some(rx);
+        app.capture = Capture::Running;
+        app.ir_texture = None;
+        app.depth_texture = None;
+        app.color_texture = None;
+        let all_three = || {
+            let mut u = scan_update(Vec::new());
+            u.ir_image = Some(image(4));
+            u.depth_image = Some(image(6));
+            u.color_image = Some(image(8));
+            u
+        };
+        // Only Colour is on screen: the IR and depth pictures are not uploaded.
+        app.feeds_shown.set(FeedSet::of(&[InsetView::Color]));
+        tx.try_send(all_three()).unwrap();
+        assert!(app.poll_updates(&ctx));
+        assert!(app.color_texture.is_some() && app.ir_texture.is_none() && app.depth_texture.is_none());
+        assert_eq!(app.color_texture.as_ref().unwrap().size(), [8, 8]);
+        // Only the newest of several waiting updates is kept.
+        let mut newer = scan_update(Vec::new());
+        newer.ir_image = Some(image(5));
+        tx.try_send(all_three()).unwrap();
+        tx.try_send(newer).unwrap();
+        app.poll_updates(&ctx);
+        assert!(app.ir_texture.is_none());
+        // The IR feed is shown now: the newest IR picture is uploaded at once, no new frame needed.
+        app.feeds_shown.set(FeedSet::of(&[InsetView::Color, InsetView::Ir]));
+        app.poll_updates(&ctx);
+        assert_eq!(app.ir_texture.as_ref().map(|t| t.size()), Some([5, 8]));
+        assert!(app.depth_texture.is_none(), "depth was never shown");
+        // No card at all: nothing is uploaded.
+        app.feeds_shown.set(FeedSet::NONE);
+        let before = app.color_texture.as_ref().unwrap().size();
+        let mut u = scan_update(Vec::new());
+        u.color_image = Some(image(12));
+        tx.try_send(u).unwrap();
+        app.poll_updates(&ctx);
+        assert_eq!(app.color_texture.as_ref().unwrap().size(), before);
+    }
+
+    #[test]
+    fn a_feed_not_shown_yet_is_still_offered_as_the_second_view() {
+        // Only the primary is uploaded: the IR picture waits as pending, and that is enough for the
+        // card to show it as the second view (which then gets it uploaded).
+        let (mut app, ctx) = camera_view_app();
+        app.stage = Stage::Scan;
+        app.show_inset = true;
+        app.connection.as_mut().unwrap().capabilities.has_rgb_camera = true;
+        app.inset_view = InsetView::Color;
+        app.inset_view_manual = true;
+        app.ir_texture = None;
+        app.depth_texture = None;
+        app.color_texture = None;
+        app.capture = Capture::Running;
+        let (tx, rx) = mpsc::channel(4);
+        app.updates = Some(rx);
+        let mut u = scan_update(Vec::new());
+        u.ir_image = Some(egui::ColorImage::filled([640, 512], egui::Color32::GRAY));
+        u.color_image = Some(egui::ColorImage::filled([640, 512], egui::Color32::GRAY));
+        // The first card drawn is the primary alone, as in the first frame of a capture.
+        app.feeds_shown.set(FeedSet::of(&[InsetView::Color]));
+        tx.try_send(u).unwrap();
+        app.poll_updates(&ctx);
+        assert!(app.ir_texture.is_none() && app.feed_size(InsetView::Ir) == Some([640, 512]));
+        for _ in 0..3 {
+            central_frame(&mut app, &ctx, 1440.0, 900.0);
+            app.poll_updates(&ctx);
+        }
+        assert!(layout_of(&app).secondary_fitted.is_some(), "IR appears as the second view");
+        assert!(app.ir_texture.is_some(), "and is uploaded once shown");
+    }
+
+    #[test]
+    fn the_card_reports_which_feeds_it_draws() {
+        let (mut app, ctx) = focus_app([640, 512]);
+        app.inset_view = InsetView::Color;
+        app.inset_view_manual = true;
+        alert_frames(&mut app, &ctx, 1440.0, 900.0);
+        assert_eq!(app.feeds_shown.get(), FeedSet::of(&[InsetView::Color]), "idle: one feed");
+        app.previewing = false;
+        app.capture = Capture::Running;
+        alert_frames(&mut app, &ctx, 1440.0, 900.0);
+        assert_eq!(app.feeds_shown.get(), FeedSet::of(&[InsetView::Color, InsetView::Ir]), "Capture Focus: colour and IR");
+        app.inset_secondary_off = true;
+        alert_frames(&mut app, &ctx, 1440.0, 900.0);
+        assert_eq!(app.feeds_shown.get(), FeedSet::of(&[InsetView::Color]), "the second feed off: no IR upload");
+        app.show_inset = false;
+        alert_frames(&mut app, &ctx, 1440.0, 900.0);
+        assert_eq!(app.feeds_shown.get(), FeedSet::NONE);
     }
 
     #[test]

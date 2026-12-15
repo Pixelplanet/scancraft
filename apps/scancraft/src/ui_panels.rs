@@ -2270,6 +2270,7 @@ pub fn laser_summary(app: &ScanCraftApp) -> Option<String> {
 /// The camera view's settings, always shown above the image: exposure and gain (or why they do
 /// nothing in this mode), the laser settings while lasers capture, and the depth range. The row
 /// that the scanner's + and − change now is marked ([`kit::marked`]); M moves the mark.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn camera_controls(app: &mut ScanCraftApp, ui: &mut egui::Ui) {
     camera_controls_with(app, ui, false);
 }

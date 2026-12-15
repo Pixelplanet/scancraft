@@ -713,6 +713,21 @@ impl Script {
                     other => eprintln!("auto: cameraview {other}?"),
                 }
             }
+            // Capture Focus: `peek` opens the Browser overlay over the 3D view, `peek:off` closes it.
+            "peek" => app.browser_peek = arg != "off",
+            // Capture Focus: the second feed, `second:ir|depth|colour|off`.
+            "second" => match arg.to_ascii_lowercase().as_str() {
+                "off" => app.inset_secondary_off = true,
+                "ir" | "depth" | "color" | "colour" => {
+                    app.inset_secondary_off = false;
+                    app.inset_secondary = Some(match arg.to_ascii_lowercase().as_str() {
+                        "ir" => crate::app::InsetView::Ir,
+                        "depth" => crate::app::InsetView::Depth,
+                        _ => crate::app::InsetView::Color,
+                    });
+                }
+                other => eprintln!("auto: second {other}?"),
+            },
             "tracking" => {
                 match arg.to_ascii_lowercase().as_str() {
                     "lost" => self.tracking_override = Some(scancraft_slam::TrackingState::Lost),
@@ -899,7 +914,7 @@ fn step_gate_holds(app: &mut ScanCraftApp, input_pending: bool, capturing: bool,
         || app.proposal_pending()
         || app.device_op_pending()
         || (next == "shotdistance" && (!(app.previewing || capturing) || !app.distance_histogram.as_ref().is_some_and(|h| h.has_samples())))
-        || (capturing && !matches!(next, "wait" | "shot" | "shotdistance" | "stop" | "drag" | "liveai" | "liveclick" | "liveexclude" | "livebox" | "livereset" | "scansetup" | "closesetup" | "setupscroll" | "hover" | "cameraview" | "tracking" | "turntable"))
+        || (capturing && !matches!(next, "wait" | "shot" | "shotdistance" | "stop" | "drag" | "liveai" | "liveclick" | "liveexclude" | "livebox" | "livereset" | "scansetup" | "closesetup" | "setupscroll" | "hover" | "cameraview" | "tracking" | "turntable" | "peek" | "second"))
 }
 
 #[cfg(test)]
@@ -949,11 +964,11 @@ mod tests {
     #[test]
     fn scan_state_screenshot_steps_work_during_capture() {
         let mut app = crate::app::ScanCraftApp::new(std::sync::Arc::new(tokio::runtime::Runtime::new().unwrap()), crate::app::StartConnection::None, None);
-        for step in ["cameraview", "tracking", "turntable"] {
+        for step in ["cameraview", "tracking", "turntable", "peek", "second"] {
             assert!(!super::step_gate_holds(&mut app, false, true, step), "{step} should run during capture");
         }
         let ctx = eframe::egui::Context::default();
-        let mut script = Script::new("cameraview:color,tracking:lost,turntable:nosupport");
+        let mut script = Script::new("cameraview:color,tracking:lost,turntable:nosupport,peek,second:off");
         while script.active() {
             script.cooldown = 0;
             script.tick(&mut app, &ctx);
@@ -961,5 +976,6 @@ mod tests {
         assert_eq!(app.inset_view, crate::app::InsetView::Color);
         assert_eq!(app.tracking.as_ref().map(|s| s.state), Some(scancraft_slam::TrackingState::Lost));
         assert_eq!(app.turntable_state, Some(scancraft_pipeline::TurntableState::NoSupport));
+        assert!(app.browser_peek && app.inset_secondary_off && app.inset_view_manual);
     }
 }

@@ -1482,15 +1482,12 @@ pub(crate) fn secondary_view(app: &ScanCraftApp) -> Option<crate::app::InsetView
         return None;
     }
     let candidates = secondary_candidates(app);
-    app.inset_secondary.filter(|v| candidates.contains(v)).or_else(|| candidates.iter().copied().find(|v| feed_texture(app, *v).is_some()))
+    app.inset_secondary.filter(|v| candidates.contains(v)).or_else(|| candidates.iter().copied().find(|v| app.feed_size(*v).is_some()))
 }
 
 /// The aspect (width / height) of a feed's picture; 5:4 until one arrives.
 fn feed_aspect(app: &ScanCraftApp, view: crate::app::InsetView) -> f32 {
-    feed_texture(app, view).map_or(1.25, |t| {
-        let s = t.size_vec2();
-        (s.x / s.y.max(1.0)).clamp(0.8, 2.4)
-    })
+    app.feed_size(view).map_or(1.25, |[w, h]| (w as f32 / (h as f32).max(1.0)).clamp(0.8, 2.4))
 }
 
 /// Works out the Capture Focus card for a view `view_w` x `view_h` with `content_h` under the
@@ -1510,7 +1507,7 @@ pub(crate) fn focus_geometry(app: &ScanCraftApp, view_w: f32, view_h: f32, conte
     let primary = primary_view(app);
     let natural_p = image_w / feed_aspect(app, primary);
     let natural_p = natural_p.clamp(PRIMARY_MIN_RATIO * image_w, 0.8 * image_w);
-    let second = secondary_view(app).filter(|v| view_h >= DUAL_FEED_MIN_VIEW_H && feed_texture(app, *v).is_some());
+    let second = secondary_view(app).filter(|v| view_h >= DUAL_FEED_MIN_VIEW_H && app.feed_size(*v).is_some());
     if let Some(v) = second {
         let natural_s = (image_w / feed_aspect(app, v)).clamp(0.4 * image_w, SECONDARY_MAX_RATIO * image_w);
         let budget = avail - fixed - SECONDARY_HEADER_H - 4.0;
@@ -1754,7 +1751,7 @@ fn camera_inset(app: &mut ScanCraftApp, ctx: &egui::Context, pos: egui::Pos2, ma
                 (*fitted, *caption, *live_action) = (drawn.fitted, drawn.caption, drawn.live_action);
                 draw_distance_strip(app, ui, strip, live);
             };
-            let mut legend_block = |app: &ScanCraftApp, ui: &mut egui::Ui, legend: &mut Option<LegendLayout>| {
+            let legend_block = |app: &ScanCraftApp, ui: &mut egui::Ui, legend: &mut Option<LegendLayout>| {
                 if let Some(o) = app.overlay.as_ref().filter(|_| live) {
                     ui.allocate_ui_with_layout(vec2(image_col_w, MARKER_LEGEND_H), egui::Layout::top_down(egui::Align::Min), |ui| {
                         ui.set_width(image_col_w);

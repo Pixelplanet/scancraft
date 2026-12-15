@@ -277,7 +277,15 @@ impl AlertLevel {
         }
     }
 
-    /// Text colour readable on [`AlertLevel::colour`].
+    /// The banner's fill: amber as it is (dark text), red darkened so white text reads well.
+    fn fill(self) -> Color32 {
+        match self {
+            AlertLevel::Error => self.colour().lerp_to_gamma(Color32::BLACK, 0.38),
+            AlertLevel::Warning => self.colour(),
+        }
+    }
+
+    /// Text colour readable on [`AlertLevel::fill`].
     fn ink(self) -> Color32 {
         match self {
             AlertLevel::Error => Color32::WHITE,
@@ -300,8 +308,7 @@ pub fn viewport_alert(painter: &Painter, centre_top: Pos2, max_width: f32, level
     let galley = painter.layout(text.to_string(), fonts::semibold(t.font_body), level.ink(), wrap);
     let size = vec2(galley.size().x + dot_w + 2.0 * pad, VIEWPORT_ALERT_H.max(galley.size().y + 2.0 * t.space_8));
     let rect = Rect::from_min_size(pos2(centre_top.x - size.x / 2.0, centre_top.y), size);
-    let fill = level.colour();
-    painter.rect(rect, t.radius_xl, fill, egui::Stroke::new(1.0, Color32::from_black_alpha(90)), egui::StrokeKind::Inside);
+    painter.rect(rect, t.radius_xl, level.fill(), egui::Stroke::new(1.5, level.colour()), egui::StrokeKind::Inside);
     painter.circle_filled(pos2(rect.left() + pad + t.space_4, rect.center().y), t.space_4, level.ink());
     painter.galley(pos2(rect.left() + pad + dot_w, rect.center().y - galley.size().y / 2.0), galley, level.ink());
     rect
