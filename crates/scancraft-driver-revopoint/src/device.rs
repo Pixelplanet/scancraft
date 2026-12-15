@@ -927,9 +927,9 @@ impl ScannerDevice for RevopointDevice {
             // device lists none (`new_usb`); it streams next to the depth stream otherwise.
             return Err(DriverError::InvalidParameter("this connection has no colour camera (over USB, SCANCRAFT_USB_NO_COLOR turns it off): scan without colour".into()));
         }
-        // Feature tracking uses the projector settings with the white fill disabled even
-        // when an RGB stream is open for recording texture.
-        let illuminate_rgb = wants_color && config.tracking != TrackingMode::Feature;
+        // White fill is part of Color tracking setup. Texture recording in Feature
+        // and marker modes keeps the depth mode's illumination settings.
+        let illuminate_rgb = config.tracking == TrackingMode::Color;
         let start_projector_trigger = config.light == LightSource::HybridHd && config.tracking == TrackingMode::Color;
         let color_sync = wants_color.then(|| Arc::new(crate::color_stream::ColorSync::default()));
         let frame_sync = color_sync.clone();
@@ -1573,10 +1573,14 @@ pR: !!opencv-matrix
             (LightSource::HybridHd, TrackingMode::Feature, false, false),
             (LightSource::HybridHd, TrackingMode::Feature, true, false),
             (LightSource::FullFieldHd, TrackingMode::Color, false, true),
-            (LightSource::FullFieldHd, TrackingMode::Marker, true, true),
+            (LightSource::FullFieldHd, TrackingMode::Marker, true, false),
+            (LightSource::FullFieldHd, TrackingMode::GlobalMarker, true, false),
             (LightSource::VcselRapid, TrackingMode::Color, false, true),
             (LightSource::CrossLines, TrackingMode::Color, false, true),
-            (LightSource::SingleLine, TrackingMode::Marker, true, true),
+            (LightSource::CrossLines, TrackingMode::Marker, true, false),
+            (LightSource::CrossLines, TrackingMode::GlobalMarker, true, false),
+            (LightSource::SingleLine, TrackingMode::Marker, true, false),
+            (LightSource::SingleLine, TrackingMode::GlobalMarker, true, false),
         ] {
             log.lock().unwrap().clear();
             let config = ScanConfig { light, tracking, color_texture, ..Default::default() };
