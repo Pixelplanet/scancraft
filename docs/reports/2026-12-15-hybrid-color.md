@@ -488,3 +488,130 @@ With `--test-threads=2` appended after `--skip discovery`:
 ```text
 test result: FAILED. 629 passed; 4 failed; 27 ignored; 0 measured; 2 filtered out; finished in 518.02s
 ```
+
+## Live test 2026-12-15
+
+Owner's handheld POP 4 USB test of `dev-2026-12-15a` (`dd0e063`, Hybrid HD + Color, General preset,
+200–600 mm) showed three tracking defects when registration collapsed mid-pass (normal frames:
+1,000–2,300 inliers, median ~1,900, RMSE 0.25–0.4 mm): collapsing frames stayed `tracking` and
+stored keyframes down to 0–56 inliers, a 73-inlier relocalisation 474 mm away was confirmed at 75
+inliers and fused as keyframe 135, and no pose-jump safety net blocked sudden jumps.
+
+### Triage of interrupted commit `2746eb3`
+
+| Item | Status on `2746eb3` | Follow-up done on this branch |
+| --- | --- | --- |
+| `new_points` one-row-late attribution | Done (`FuseJob.frame`, `Fusion::frame_counts`, `put_frame_fusion`, end-of-session flush) | Switched `put_frame_fusion` to a reverse segment scan (matching `put_late_keyframes`) and cleared `row.new_points` / `merged_frames` on Auto-turntable rollback. |
+| Defect 1 — support floor (relative + absolute, all modes) | Partly done (`minimum_support`, `skip_frame_as_lost` below `MIN_ALIGN_SURFELS`, geometric gating of strong colour hints) | Fixed three regressions: removed `None -> skip_frame_as_lost` on missing geometry (restoring `no_geometry`); added `Tracker::reset_support_history` when switching from whole-scene to object mask or when a late turntable crop starts; excluded `DotsPose` (`pose_required()`) from outer `colour_pose` so Cross Lines + Color keeps using inner-validated fixed poses. |
+| Defect 2 — relocalisation support, visibility, colour consistency, confirmation, no tentative fusion | Partly done (`relock_ratio`, `relock_conflict`, `registration_limit`, `colour_consistent`, `confirms`) | Allowed large-step recovery fits while `Lost` (with `dt > 200 ms`) that pass all Rule-2 gates to enter tentative relocalisation instead of discarding them, and used `iterations` (2× in `recovery_only`) in relocalisation — fixing `feature_tracking_recovers_from_a_lost_stretch_with_depth_present`. |
+| Defect 3 — pose-jump safety net (> 60 mm or > 25° within 200 ms) | Partly done (`quick_jump` + `large_pose_step`) | Stopped direct ICP fallback to `current_pose` when a prior/fixed colour hint already confirmed a `quick_jump` geometrically (preventing ICP from landing in a false local minimum near the old pose). |
+| Tests (a), (b), (c) failing on `dd0e063` | Partly done (3 `PointCloud` unit tests in `scancraft-slam`, no 640×512 simulator scenes or Color-pipeline coverage) | Added 6 simulator-scene tests in `crates/scancraft-pipeline/tests/tracking_gates.rs` (Feature and Color) and verified all 6 fail on `dd0e063` (`0 passed; 6 failed`). |
+| `SCANCRAFT_TRACKING_PASS` `#[ignore]` replay audit | Done (`recorded_tracking_respects_registration_gates`) | Verified skip when unset and passing runs against all three `usb-pop4-v1` passes. |
+| Report section & Color-tracking explanation | Missing | Added below. |
+
+### Causes and fixes
+
+- **`new_points` attribution (confirmed one row late on `dd0e063`):** `Tracker::store_frame`
+  submits each `FuseJob` to a background thread (`crates/scancraft-slam/src/fusion.rs`). Previously,
+  `worker.rs` and `replay.rs` drained `tracker.take_new_points()` immediately after
+  `pipeline.process`, so a frame's newly visible points landed on whichever row ran after the
+  background merge finished — typically the next row. In the live log, `1070308 lost rel 1 ... new 598`
+  did not fuse a tentative or lost frame: those 598 points belonged to frame `1070214` (keyframe 135,
+  logged as `new 0`), just as `1069978 lost ... new 96` belonged to `1069931` (kf 134) and
+  `1069884 inl 0 ... new 122` belonged to `1069837` (kf 133). `FuseJob` now tags each merge with its
+  originating frame index, and `capture::put_frame_fusion` credits completed merges (and end-of-session
+  flushes) directly to that frame's row.
+  [Fusion job](../../crates/scancraft-slam/src/fusion.rs#L18) ·
+  [Row attribution](../../apps/scancraft/src/capture.rs#L457)
+- **Rule 1 — registration support across modes:** `TrackingStatus::inliers` counts 2.5 mm
+  registration-voxel surfels within the final 2.0 mm ICP gate (`point_to_plane::align`); Color
+  tracking's ORB features do not add to `inliers` (they only decide whether `ColorPoseEstimator`
+  emits a `Prior` or `Fixed` hint). Previously, strong colour hints (`HintKind::Fixed`, ≥ 100 RGB
+  inliers and ≤ 1.8 px RMS) jumped straight to `apply_fixed_pose` without geometric registration,
+  and frames below `MIN_ALIGN_SURFELS` (50) returned `Tracking` at the previous pose (`1069884`
+  with 0 inliers). Now `Tracker::minimum_support` enforces `max(absolute, relative)` — `300` for
+  640×512 depth images (scaled proportionally for smaller depth maps, floor `50`), and `35%` of the
+  median inliers over the last 20 accepted frames once 8 frames are recorded (so a ~1,900-inlier pass
+  requires ≥ 665 inliers, rejecting the entire `564 -> 298 -> 123 -> 76 -> 0 -> 56` collapse). Strong
+  colour hints are scored at 0 iterations against the geometric model and must pass the same support,
+  ratio, RMSE, visibility conflict and motion gates before acceptance (falling back to ICP if the
+  colour pose fails). Marker-fixed and outer `DotsPose` laser-line passes keep their own fixed-pose
+  gates while `DotsPose`'s inner dot+colour tracker applies the full Rule 1–3 gates. Switching from
+  whole-scene tracking to an AI object mask or activating a late turntable crop resets the rolling
+  history while keeping the absolute floor active.
+  [Minimum support](../../crates/scancraft-slam/src/lib.rs#L822) ·
+  [Registration loop](../../crates/scancraft-slam/src/lib.rs#L1392)
+- **Rule 2 — relocalisation and confirmation:** Relocalisation and its confirming frame both require
+  `inliers >= registration_limit`, `inlier_ratio >= max(relocalize_min_inlier_ratio, min_inlier_ratio)`
+  (0.50), `rmse_mm <= max_rmse_mm` (1.0 mm), `visibility_conflict <= min(relocalize_max_visibility_conflict, max_visibility_conflict)`
+  (0.08), and — in Color tracking — agreement with any usable RGB pose estimate (`colour_consistent`,
+  within 25 mm / 0.15 rad; when no recent colour keyframe matches after a long loss, geometric
+  recovery still proceeds). Tentative relocalisations return `Lost` with `relocalized = true` and
+  never store keyframes or fuse; confirmation requires the next frame to pass the same gates within
+  one frame step of the tentative pose. This rejects 73/75-inlier distant relocalisations while still
+  accepting a genuine re-lock such as `1076248` (1,663 inliers) → `1076342` (1,599 inliers).
+  [Relocalisation](../../crates/scancraft-slam/src/lib.rs#L1428) ·
+  [Colour check](../../crates/scancraft-slam/src/lib.rs#L859)
+- **Rule 3 — pose-jump safety net:** Any direct pose step exceeding `60 mm` or `25°` within `200 ms`
+  of the last accepted frame (`quick_jump`) is refused from direct acceptance and cannot fuse on its
+  first frame; when a prior or fixed colour hint already matches geometry across that jump, the
+  tracker skips `current_pose` ICP fallback (avoiding a false local minimum near the old pose) and
+  requires Rule-2 relocalisation + confirmation. Large steps while `Lost` likewise require tentative
+  relocalisation and next-frame confirmation before any fusion.
+  [Pose-jump guard](../../crates/scancraft-slam/src/lib.rs#L480) ·
+  [Direct/relock hand-off](../../crates/scancraft-slam/src/lib.rs#L1411)
+
+### Colour features vs geometry when the part moves on a static table
+
+In `scancraft-color`, `ColorTracker` converts the RGB image to BT.601 luma greyscale (`to_gray`,
+downsampled 2×) and detects up to 1,200 FAST-9/Harris/BRIEF corners uniformly across a 32 px grid
+(`crates/scancraft-color/src/features.rs`, `tracker.rs`): it responds to luminance contrast anywhere
+depth exists, not chroma or colour saturation, so a colourful part is not weighted above a textured
+or high-contrast monochrome table/background. It matches against the last 3 keyframes with 3D–3D
+RANSAC (4 mm) and Huber-weighted PnP (4 px), which locks onto whichever rigid group (the moved part
+or the static table/background) supplies more matched corners with depth. `ColorPoseEstimator`
+(`crates/scancraft-pipeline/src/color.rs`) then hands estimates with `< 100` inliers or `> 1.8 px`
+RMS as a `HintKind::Prior` (only an initial guess; point-to-plane ICP over all depth surfels decides
+the pose) and estimates with `>= 100` inliers and `<= 1.8 px` RMS as `HintKind::Fixed` (now scored
+directly against the geometric model before falling back to ICP). Consequently, on an uncropped
+handheld scan where the part moves slightly on a static table, a weak colour estimate is pulled back
+by ICP over the whole depth frame (dominated by whichever surface has more geometric area and normal
+constraints, or an average between them), and even a strong colour estimate that follows the moved
+part is rejected and handed to ICP (or marked Lost) if the static table's geometric mismatch breaks
+RMSE, inlier ratio, or visibility conflict; reliable part-following requires cropping out the table
+(Turntable mode or Live AI mask on Object basis).
+
+### Verification
+
+Baseline check on `dd0e063` with only the new simulator test file `tracking_gates.rs` copied over:
+all 6 simulator tests reproduced the faults (`test result: FAILED. 0 passed; 6 failed`).
+
+```sh
+SCANCRAFT_TRACKING_PASS=/path/to/pass-N \
+cargo test --release --no-fail-fast -p scancraft recorded_tracking_respects_registration_gates -- --ignored --nocapture --skip discovery
+```
+
+| Suite / check | Release summary |
+| --- | --- |
+| `scancraft-color` | `test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.87s` |
+| `scancraft-driver` | `test result: ok. 61 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 7.18s` |
+| `scancraft-driver-revopoint` | `test result: ok. 171 passed; 0 failed; 2 ignored; 0 measured; 1 filtered out; finished in 61.24s` |
+| `scancraft-pipeline` (lib) | `test result: ok. 84 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 3.43s` |
+| `scancraft-pipeline` (`global_marker_map`, `laser_metro_prepared`, `laser_pose_led`, `parallel_frames`) | `8 passed; 0 failed; 1 ignored` |
+| `scancraft-pipeline` (`mock_turntable`) | `test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 52.58s` |
+| `scancraft-pipeline` (`tracking_gates`) | `test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 10.01s` |
+| `scancraft-pipeline` (`turntable_table_markers`) | `test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 21.15s` |
+| `scancraft-pipeline` (`dots_color_repro --ignored`) | `test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 84 filtered out; finished in 37.66s` |
+| `scancraft-slam` | `test result: ok. 72 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.74s` |
+| `scancraft` (`replay -- --skip discovery --test-threads=1`) | `test result: ok. 14 passed; 0 failed; 6 ignored; 0 measured; 643 filtered out; finished in 140.89s` |
+| `recorded_tracking_respects_registration_gates` (unset) | Skipped cleanly (`ok. 1 passed; 0 failed`) |
+| `recorded_tracking_respects_registration_gates` (`usb-pop4-v1/vcsel-feature/pass-2`) | `20 accepted, 0 refused, 1 fused frames, 3110 total points` (`ok`) |
+| `recorded_tracking_respects_registration_gates` (`usb-pop4-v1/cross-marker/pass-2`) | `119 accepted, 1 refused, 119 fused frames, 8062 total points` (`ok`) |
+| `recorded_tracking_respects_registration_gates` (`usb-pop4-v1/single-marker/pass-2`) | `116 accepted, 1 refused, 116 fused frames, 2044 total points` (`ok`) |
+
+`cargo clippy --release -p scancraft -p scancraft-pipeline -p scancraft-slam --no-deps` exited
+cleanly with only pre-existing warnings, and `git diff --check` passed. Note: when running the app
+`replay` suite with default parallel test threads, `a_continued_pass_replays_each_session_with_its_own_settings_and_skips_unrecorded_ones`
+once hit the pre-existing `stop_preview`/`start_scan` race noted above; it passed in isolation and
+in the full `--test-threads=1` replay run. The owner's private Hybrid HD + Color pass remains to be
+checked on the owner's PC with `SCANCRAFT_TRACKING_PASS`.
