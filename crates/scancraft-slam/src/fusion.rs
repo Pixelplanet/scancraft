@@ -16,6 +16,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 /// One keyframe to merge: points (sensor frame) placed at `pose`, then free-space carving with
 /// the keyframe's view.
 pub(crate) struct FuseJob {
+    pub frame: Option<u64>,
     pub pose: Transform,
     pub points: Vec<(Vec3, Vec3)>,
     pub view: Option<FreeSpaceView>,
@@ -83,6 +84,7 @@ pub(crate) struct Fusion {
     /// thread after each job, so taking it never waits for a merge (the model lock is busy
     /// right after each submit, which is exactly when the tracking thread asks).
     outbox: Arc<Mutex<Vec<Point3D>>>,
+    frame_counts: Arc<Mutex<Vec<(u64, usize)>>>,
     /// Model revision (withdrawals) after the last merged job, and the one the last
     /// `take_update` consumer has seen.
     revision: Arc<AtomicU64>,
@@ -96,11 +98,13 @@ impl Fusion {
         let pending = Arc::new((Mutex::new(0usize), Condvar::new()));
         let visible = Arc::new(AtomicUsize::new(0));
         let outbox = Arc::new(Mutex::new(Vec::new()));
+        let frame_counts = Arc::new(Mutex::new(Vec::new()));
         let revision = Arc::new(AtomicU64::new(model.lock().unwrap().revision()));
         let (tx, rx) = channel::<FuseJob>();
         let thread = {
             let (model, pending, visible) = (model.clone(), pending.clone(), visible.clone());
             let (outbox, revision) = (outbox.clone(), revision.clone());
+            let frame_counts = frame_counts.clone();
             std::thread::Builder::new()
                 .name("scancraft-fusion".into())
                 .spawn(move || {
@@ -116,6 +120,9 @@ impl Fusion {
                             visible.store(m.len(), Ordering::Relaxed);
                             revision.store(m.revision(), Ordering::Relaxed);
                             let new = m.take_new();
+                            if let Some(frame) = job.frame {
+                                frame_counts.lock().unwrap().push((frame, new.len()));
+                            }
                             outbox.lock().unwrap().extend(new);
                         }
                         let (count, cv) = &*pending;
@@ -127,7 +134,7 @@ impl Fusion {
                 .expect("spawn fusion thread")
         };
         let seen_revision = AtomicU64::new(revision.load(Ordering::Relaxed));
-        Self { model, tx: Some(tx), pending, visible, outbox, revision, seen_revision, thread: Some(thread) }
+        Self { model, tx: Some(tx), pending, visible, outbox, frame_counts, revision, seen_revision, thread: Some(thread) }
     }
 
     pub fn submit(&self, job: FuseJob) {
@@ -157,6 +164,10 @@ impl Fusion {
     /// Surface merged since the previous call (never waits for a merge in progress).
     pub fn take_new(&self) -> Vec<Point3D> {
         std::mem::take(&mut *self.outbox.lock().unwrap())
+    }
+
+    pub fn take_frame_counts(&self) -> Vec<(u64, usize)> {
+        std::mem::take(&mut *self.frame_counts.lock().unwrap())
     }
 
     /// Whether points already handed out were withdrawn since the last [`mark_seen`](Self::mark_seen).

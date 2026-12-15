@@ -207,6 +207,11 @@ pub struct PassReplay {
     /// frames of session `n` are `session_frames[n - 1]..session_frames[n]`.
     #[cfg_attr(not(test), allow(dead_code))]
     pub session_frames: Vec<usize>,
+    /// Per-row registration gates and successful second-frame relocations for the audit.
+    #[cfg(test)]
+    registration_audit: Vec<(usize, bool)>,
+    #[cfg(test)]
+    merged_frames: std::collections::HashSet<(u32, u64)>,
 }
 
 /// A recording's file, relative to the pass folder or absolute.
@@ -350,6 +355,11 @@ pub fn replay_pass_tuned(dir: &std::path::Path, id: u32, which: ReplayFrames, tu
         tune(&mut tracker_settings);
     }
     let mut tracker = Tracker::with_config(tracker_settings);
+    tracker.report_fusion_frames(true);
+    #[cfg(test)]
+    let mut registration_audit = Vec::new();
+    #[cfg(test)]
+    let mut merged_frames = std::collections::HashSet::new();
     let mut rows: Vec<TrackRow> = Vec::new();
     let (mut decoded, mut missing) = (0usize, 0usize);
     let (mut color_logged, mut color_by_rule) = (0usize, 0usize);
@@ -617,7 +627,9 @@ pub fn replay_pass_tuned(dir: &std::path::Path, id: u32, which: ReplayFrames, tu
                     row.keyframe = None;
                 }
             }
-            let new_points = tracker.take_new_points().len();
+            let _ = tracker.take_new_points();
+            #[cfg(test)]
+            registration_audit.push(status.as_ref().map_or((0, false), |_| (tracker.registration_limit(), tracker.confirmed_relocation())));
             let pose = status.as_ref().map_or(tracker.current_pose, |s| s.current_pose);
             // Optional offline measurement of the rotation axis. Pair the two
             // poses by device time, including on held-scanner recordings.
@@ -643,7 +655,7 @@ pub fn replay_pass_tuned(dir: &std::path::Path, id: u32, which: ReplayFrames, tu
                 rmse_mm: status.as_ref().map_or(0.0, |s| s.rmse_mm),
                 conflict: status.as_ref().map_or(0.0, |s| s.visibility_conflict),
                 keyframe: status.as_ref().and_then(|s| s.keyframe),
-                new_points: new_points as u64,
+                new_points: 0,
                 total_points: status.as_ref().map_or(0, |s| s.total_points_fused as u64),
                 rotation: pose.rotation.to_array(),
                 translation: pose.translation.to_array(),
@@ -653,6 +665,10 @@ pub fn replay_pass_tuned(dir: &std::path::Path, id: u32, which: ReplayFrames, tu
             });
             // As live: a keyframe made one frame late goes on its own frame's row.
             crate::capture::put_late_keyframes(&mut rows, seg as u32, &pipeline.take_deferred_keyframes());
+            let completed = tracker.take_frame_fusion();
+            #[cfg(test)]
+            merged_frames.extend(completed.iter().map(|&(frame, _)| (seg as u32, frame)));
+            crate::capture::put_frame_fusion(&mut rows, seg as u32, &completed);
             true
         };
         let main_reader = segment_reader(main, *start, end - start)?;
@@ -676,12 +692,14 @@ pub fn replay_pass_tuned(dir: &std::path::Path, id: u32, which: ReplayFrames, tu
         // Same ending as the live pass (`worker::flush_late_fusion`); a replay's `Given` / `Online`
         // planes never write.
         if pipeline.flush_deferred(&mut tracker) {
-            let late = tracker.take_new_points().len() as u64;
-            if let Some(row) = rows.iter_mut().rev().find(|r| r.segment == seg as u32) {
-                row.new_points += late;
-            }
             crate::capture::put_late_keyframes(&mut rows, seg as u32, &pipeline.take_deferred_keyframes());
         }
+        tracker.flush();
+        let completed = tracker.take_frame_fusion();
+        #[cfg(test)]
+        merged_frames.extend(completed.iter().map(|&(frame, _)| (seg as u32, frame)));
+        crate::capture::put_frame_fusion(&mut rows, seg as u32, &completed);
+        let _ = tracker.take_new_points();
         pipeline.finish();
         if let Some((map, _)) = pipeline.marker_handles() {
             previous_map = Some(map.lock().unwrap_or_else(|e| e.into_inner()).clone());
@@ -700,7 +718,13 @@ pub fn replay_pass_tuned(dir: &std::path::Path, id: u32, which: ReplayFrames, tu
         .map(|(seg, _)| seg)
         .collect();
     session_frames.resize(spans.len(), tracker.keyframes().len());
-    Ok(PassReplay { rows, tracker, decoded, missing, comparison, ai_masked_sessions, color_logged, color_by_rule, session_frames })
+    Ok(PassReplay {
+        rows, tracker, decoded, missing, comparison, ai_masked_sessions, color_logged, color_by_rule, session_frames,
+        #[cfg(test)]
+        registration_audit,
+        #[cfg(test)]
+        merged_frames,
+    })
 }
 
 /// The marker map a replayed session's marker tracker starts with: the seed the live session
@@ -1179,4 +1203,71 @@ fn replay_local_recording() {
     let out = std::path::PathBuf::from(std::env::var("SCANCRAFT_REPLAY_OUT").unwrap());
     let id = std::env::var("SCANCRAFT_REPLAY_ID").unwrap().parse().unwrap();
     assert_eq!(replay_pass_cli(&dir, id, false, Some(&out)), 0);
+}
+
+
+#[test]
+#[ignore = "set SCANCRAFT_TRACKING_PASS to the recorded pass-N folder"]
+fn recorded_tracking_respects_registration_gates() {
+    let Some(pass) = std::env::var_os("SCANCRAFT_TRACKING_PASS") else {
+        eprintln!("SCANCRAFT_TRACKING_PASS is unset. Skipping recorded tracking verification.");
+        return;
+    };
+    let pass = std::path::PathBuf::from(pass).canonicalize().expect("recorded pass folder");
+    let id = pass.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_prefix("pass-"))
+        .and_then(|n| n.parse().ok()).expect("expected the recording's pass-N folder");
+    let replay = replay_pass(pass.parent().expect("project folder"), id, ReplayFrames::Logged).expect("replay recorded pass");
+    assert_eq!(replay.missing, 0, "frames from the live log missing in replay");
+    assert!(!replay.rows.is_empty(), "replay produced no tracking rows");
+    assert_eq!(replay.rows.len(), replay.registration_audit.len());
+    let mut previous_accepted = None;
+    let mut previous_fused = None;
+    let mut relocated_since_fusion = false;
+    let mut accepted = 0;
+    let mut refused = 0;
+    let mut fused = 0;
+    let mut previous_segment = None;
+    for (row, &(limit, confirmed)) in replay.rows.iter().zip(&replay.registration_audit) {
+        if previous_segment != Some(row.segment) {
+            previous_segment = Some(row.segment);
+            previous_accepted = None;
+            previous_fused = None;
+            relocated_since_fusion = false;
+        }
+        let placed = matches!(row.state.as_str(), "tracking" | "slow");
+        let merged = row.keyframe.is_some() || replay.merged_frames.contains(&(row.segment, row.frame));
+        if merged {
+            assert!(placed && !row.relocalized, "{}: fusion at an unconfirmed pose", row.device_ms);
+        }
+        if !placed {
+            refused += 1;
+            continue;
+        }
+        accepted += 1;
+        relocated_since_fusion |= confirmed;
+        let pose = scancraft_core::Transform::from_rotation_translation(
+            glam::Quat::from_array(row.rotation),
+            glam::Vec3::from_array(row.translation),
+        );
+        let check_step = |previous: Option<(u64, scancraft_core::Transform)>, allowed: bool| {
+            if let Some((ms, previous_pose)) = previous {
+                if row.device_ms.checked_sub(ms).is_some_and(|dt| dt <= scancraft_slam::MAX_QUICK_STEP_MS) {
+                    assert!(allowed || !scancraft_slam::large_pose_step(&previous_pose, &pose),
+                        "{}: unconfirmed pose jump from {ms}", row.device_ms);
+                }
+            }
+        };
+        check_step(previous_accepted, confirmed);
+        previous_accepted = Some((row.device_ms, pose));
+        if merged {
+            fused += 1;
+            assert!(row.inliers >= limit as u64, "{}: fused with {} inliers, required {limit}", row.device_ms, row.inliers);
+            check_step(previous_fused, relocated_since_fusion);
+            previous_fused = Some((row.device_ms, pose));
+            relocated_since_fusion = false;
+        }
+    }
+    let points = replay.tracker.fused_points().len();
+    println!("{accepted} accepted, {refused} refused, {fused} fused frames, {points} total points");
+    assert!(fused > 0 && points > 0, "replay did not produce a model");
 }

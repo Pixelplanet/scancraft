@@ -452,6 +452,17 @@ pub fn read(dir: &Path, id: u32) -> Option<CaptureLog> {
     })
 }
 
+/// Credits each completed background merge to the row for its input frame. Repeated IR pairs
+/// can place intervening depth frames that have no tracking row, but still count in the session.
+pub fn put_frame_fusion(rows: &mut [scancraft_io::capture::TrackRow], segment: u32, counts: &[(u64, usize)]) -> u64 {
+    for &(frame, count) in counts {
+        if let Ok(index) = rows.binary_search_by_key(&(segment, frame), |r| (r.segment, r.frame)) {
+            rows[index].new_points += count as u64;
+        }
+    }
+    counts.iter().map(|&(_, count)| count as u64).sum()
+}
+
 /// Puts keyframes made after their frame's row was written (`PassPipeline::take_deferred_keyframes`:
 /// marker-placed depth fused when the next marker pose came) on that frame's row of `segment`;
 /// returns how many rows got one. Rows are searched from the end (the frame is recent).

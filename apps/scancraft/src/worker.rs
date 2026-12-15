@@ -645,6 +645,7 @@ pub async fn scan_worker_in(
     // its place in the model before anything is fused (`TrackingStatus::locating`).
     {
         let Ok(mut t) = tracker.lock() else { return WorkerEndReason::Failed };
+        t.report_fusion_frames(capture.is_some());
         if markers.locate && !map_capture {
             t.begin_locating();
         }
@@ -1004,7 +1005,7 @@ pub async fn scan_worker_in(
                 tracking = Some(status);
             }
             if let Some((c, seg)) = capture.as_ref() {
-                log_frame(c, *seg, &frame, tracking.as_ref(), new_points.len(), &tracker.current_pose, host_ms.unwrap_or(0), proc_ms);
+                log_frame(c, *seg, &frame, tracking.as_ref(), &tracker.take_frame_fusion(), &tracker.current_pose, host_ms.unwrap_or(0), proc_ms);
             }
             // Marker-placed depth fused one frame late: its keyframe goes on its own frame's row.
             carried_keyframes.extend(log_late_keyframes(&mut pipeline, &tracker, capture.as_ref()));
@@ -1121,6 +1122,13 @@ pub async fn scan_worker_in(
         // (The app takes the pass's points and keyframes from the tracker at the end; the capture
         // record counts them here.)
         flush_late_fusion(&mut pipeline, &mut t, capture.as_ref());
+        if let Some((c, seg)) = capture.as_ref() {
+            t.flush();
+            if let Ok(mut log) = c.lock() {
+                record_frame_fusion(&mut log, *seg, &t.take_frame_fusion());
+            }
+        }
+        t.report_fusion_frames(false);
     }
     pipeline.finish();
     if let Some((c, seg)) = capture.as_ref() {
@@ -1162,9 +1170,8 @@ fn log_late_keyframes(
 }
 
 /// Fuses marker-placed depth still waiting for the next marker pose (`PassPipeline::flush_deferred`,
-/// at a pause and at the end) and counts it in the capture record: its new points in the session's
-/// fused points and on the session's last row, its keyframe on its own row. Returns the new points
-/// (coloured) and keyframes for the interface.
+/// at a pause and at the end). Returns the available coloured points and keyframes for the
+/// interface. The background merges are credited to their input frames when they complete.
 fn flush_late_fusion(
     pipeline: &mut scancraft_pipeline::PassPipeline,
     tracker: &mut scancraft_slam::Tracker,
@@ -1177,16 +1184,18 @@ fn flush_late_fusion(
     pipeline.colorize(&mut points);
     if let Some((c, seg)) = capture {
         if let Ok(mut log) = c.lock() {
-            if let Some(row) = log.rows.iter_mut().rev().find(|r| r.segment == *seg as u32) {
-                row.new_points += points.len() as u64;
-            }
-            if let Some(s) = log.record.captures.get_mut(*seg) {
-                s.frames.fused_points += points.len() as u64;
-            }
+            record_frame_fusion(&mut log, *seg, &tracker.take_frame_fusion());
         }
     }
     let keyframes = log_late_keyframes(pipeline, tracker, capture);
     (points, keyframes)
+}
+
+fn record_frame_fusion(log: &mut crate::capture::CaptureLog, segment: usize, counts: &[(u64, usize)]) {
+    let count = crate::capture::put_frame_fusion(&mut log.rows, segment as u32, counts);
+    if let Some(session) = log.record.captures.get_mut(segment) {
+        session.frames.fused_points += count;
+    }
 }
 
 /// One processed frame into the pass's tracking log and frame counts.
@@ -1196,7 +1205,7 @@ fn log_frame(
     segment: usize,
     frame: &SensorFrame,
     status: Option<&scancraft_slam::TrackingStatus>,
-    new_points: usize,
+    completed_fusion: &[(u64, usize)],
     current_pose: &scancraft_core::Transform,
     host_ms: u64,
     proc_ms: f32,
@@ -1214,7 +1223,7 @@ fn log_frame(
         rmse_mm: status.map_or(0.0, |s| s.rmse_mm),
         conflict: status.map_or(0.0, |s| s.visibility_conflict),
         keyframe: status.and_then(|s| s.keyframe),
-        new_points: new_points as u64,
+        new_points: 0,
         total_points: status.map_or(0, |s| s.total_points_fused as u64),
         rotation: pose.rotation.to_array(),
         translation: pose.translation.to_array(),
@@ -1223,6 +1232,7 @@ fn log_frame(
         color: scancraft_io::capture::ColorPairing::of(frame.color.as_ref().map(|c| c.timestamp_ms)),
     };
     log.rows.push(row);
+    record_frame_fusion(&mut log, segment, completed_fusion);
     let Some(session) = log.record.captures.get_mut(segment) else { return };
     // The frame the session found its place at.
     if session.locating && session.located_frame.is_none() && status.is_some_and(|s| !s.locating && matches!(s.state, scancraft_slam::TrackingState::Tracking | scancraft_slam::TrackingState::Slow)) {
@@ -1230,7 +1240,6 @@ fn log_frame(
     }
     let f = &mut session.frames;
     f.processed += 1;
-    f.fused_points += new_points as u64;
     match status {
         None => f.no_geometry += 1,
         Some(s) => {

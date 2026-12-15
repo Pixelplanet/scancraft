@@ -50,7 +50,8 @@ pub struct TrackingStatus {
     pub visibility_conflict: f32,
     /// Id of the keyframe this frame was stored as, if it was.
     pub keyframe: Option<u64>,
-    /// The frame was placed by re-locating against stored keyframes after tracking was lost.
+    /// A tentative pose found against stored keyframes. This row cannot be fused; the next
+    /// accepted frame confirms the pose.
     pub relocalized: bool,
     /// The pose source (markers, dot pattern) placed the frame, but it had too few points to
     /// start the model (laser lines: plane calibration still running, the line on a dark patch
@@ -472,6 +473,19 @@ const MAX_COARSE_VOXELS: i32 = 64;
 const SEED_VIEWS: u32 = 1000;
 /// Fewest registration surfels a frame needs to be aligned by ICP.
 const MIN_ALIGN_SURFELS: usize = 50;
+const SUPPORT_HISTORY: usize = 20;
+const MIN_SUPPORT_HISTORY: usize = 8;
+const NATIVE_DEPTH_INLIERS: usize = 300;
+const NATIVE_DEPTH_PIXELS: usize = 640 * 512;
+pub const MAX_QUICK_STEP_MS: u64 = 200;
+pub const MAX_QUICK_STEP_MM: f32 = 60.0;
+pub const MAX_QUICK_STEP_DEG: f32 = 25.0;
+
+/// A large change in sensor origin or orientation between two poses.
+pub fn large_pose_step(previous: &Transform, next: &Transform) -> bool {
+    previous.translation.distance(next.translation) > MAX_QUICK_STEP_MM
+        || previous.rotation.angle_between(next.rotation).to_degrees() > MAX_QUICK_STEP_DEG
+}
 /// Spread (mm) a surfel's own observations must reach before a pose-led (laser-line) pass outputs
 /// it (`SurfaceFilter::min_view_spread_mm`): the farthest scanner position from the first one plus
 /// [`VIEW_ROTATION_MM_PER_RAD`] times the largest viewing-direction change. A wrong line pairing
@@ -579,6 +593,14 @@ pub struct Tracker {
     /// fused: a strong colour pose taken from the static background must never enter the
     /// model as "no motion". `None` (the default) leaves fixed poses ungated, as before.
     fixed_conflict_limit: Option<f32>,
+    support_history: std::collections::VecDeque<usize>,
+    registration_limit: usize,
+    frame_time_ms: Option<u64>,
+    fusion_frame: Option<u64>,
+    report_fusion_frames: bool,
+    last_accepted: Option<(u64, Transform)>,
+    colour_pose: bool,
+    confirmed_relocation: bool,
 }
 
 impl Default for Tracker {
@@ -619,6 +641,14 @@ impl Tracker {
             locate_origin: None,
             locate_attempts: 0,
             fixed_conflict_limit: None,
+            support_history: Default::default(),
+            registration_limit: 0,
+            frame_time_ms: None,
+            fusion_frame: None,
+            report_fusion_frames: false,
+            last_accepted: None,
+            colour_pose: false,
+            confirmed_relocation: false,
         }
     }
 
@@ -712,6 +742,7 @@ impl Tracker {
         self.locate_candidate = None;
         self.locate_origin = None;
         self.locate_attempts = 0;
+        self.last_accepted = None;
         self.unconfirmed = None;
         self.velocity = Transform::default();
         self.lost_frames = 0;
@@ -749,6 +780,77 @@ impl Tracker {
     /// handheld passes leave it off.
     pub fn set_fixed_conflict_gate(&mut self, on: bool) {
         self.fixed_conflict_limit = on.then_some(self.config.max_visibility_conflict);
+    }
+
+    /// Device time and pose source of the frame about to be registered.
+    pub fn set_frame_context(&mut self, frame_index: u64, device_ms: u64, colour_pose: bool) {
+        self.frame_time_ms = Some(device_ms);
+        self.fusion_frame = self.report_fusion_frames.then_some(frame_index);
+        self.colour_pose = colour_pose;
+        self.registration_limit = 0;
+        self.confirmed_relocation = false;
+    }
+
+    /// Report completed merges by input frame, independently of display point delivery.
+    pub fn report_fusion_frames(&mut self, enabled: bool) {
+        self.report_fusion_frames = enabled;
+        self.fusion_frame = None;
+    }
+
+    /// Completed frame merges and their newly visible point counts, including zero-point merges.
+    pub fn take_frame_fusion(&self) -> Vec<(u64, usize)> {
+        self.fused.take_frame_counts()
+    }
+
+    /// The geometric support gate used for this frame. The first view uses its occupied
+    /// registration voxels instead of model matches. Fixed marker poses use their own gate.
+    pub fn registration_limit(&self) -> usize {
+        self.registration_limit
+    }
+
+    pub fn confirmed_relocation(&self) -> bool {
+        self.confirmed_relocation
+    }
+
+    fn minimum_support(&self, depth: Option<&DepthMap>) -> usize {
+        let absolute = depth.map_or(MIN_ALIGN_SURFELS, |d| {
+            d.data.len().saturating_mul(NATIVE_DEPTH_INLIERS).div_ceil(NATIVE_DEPTH_PIXELS).max(MIN_ALIGN_SURFELS)
+        });
+        let mut history = [0; SUPPORT_HISTORY];
+        let count = self.support_history.len();
+        for (out, &n) in history.iter_mut().zip(&self.support_history) {
+            *out = n;
+        }
+        let relative = if count >= MIN_SUPPORT_HISTORY {
+            let median = *history[..count].select_nth_unstable(count / 2).1;
+            (median * 35).div_ceil(100)
+        } else {
+            0
+        };
+        absolute.max(relative)
+    }
+
+    fn record_acceptance(&mut self, support: Option<usize>) {
+        if let Some(inliers) = support {
+            if self.support_history.len() == SUPPORT_HISTORY {
+                self.support_history.pop_front();
+            }
+            self.support_history.push_back(inliers);
+        }
+        if let Some(ms) = self.frame_time_ms {
+            self.last_accepted = Some((ms, self.current_pose));
+        }
+    }
+
+    fn quick_jump(&self, pose: &Transform) -> bool {
+        self.last_accepted.zip(self.frame_time_ms).is_some_and(|((ms, previous), now)| {
+            now.checked_sub(ms).is_some_and(|dt| dt <= MAX_QUICK_STEP_MS) && large_pose_step(&previous, pose)
+        })
+    }
+
+    /// Colour is separate evidence: a usable RGB estimate must agree with geometric recovery.
+    fn colour_consistent(&self, pose: &Transform) -> bool {
+        !self.colour_pose || self.hint.is_none_or(|hint| self.confirms(pose, &hint.pose))
     }
 
     /// True while the tracker is finding its place in its model ([`begin_locating`](Self::begin_locating))
@@ -828,6 +930,8 @@ impl Tracker {
     /// model with [`fused_points`](Self::fused_points) (or use [`take_update`](Self::take_update)).
     fn rebuild(&mut self) {
         self.registration_model.clear();
+        self.support_history.clear();
+        self.last_accepted = None;
         if let Some(seed) = self.seed.take() {
             for &(p, n) in &seed.points {
                 self.registration_model_insert_seed(p, n);
@@ -863,6 +967,7 @@ impl Tracker {
         }
         model.refresh();
         self.fused.mark_seen(&mut model);
+        self.fused.take_frame_counts();
         let visible = model.len();
         drop(model);
         self.fused.set_visible(visible);
@@ -1116,14 +1221,26 @@ impl Tracker {
             self.state = TrackingState::Idle;
             return self.status(0, 0.0, 0.0, None, false);
         }
+        self.reject_registration(0, f32::INFINITY, 0.0)
+    }
+
+    fn reject_registration(&mut self, inliers: usize, rmse: f32, conflict: f32) -> TrackingStatus {
+        self.locate_candidate = None;
+        self.locate_origin = None;
+        if let Some((pose, imu)) = self.unconfirmed.take() {
+            self.current_pose = pose;
+            self.imu_at_pose = imu;
+        }
         self.lost_frames += 1;
         self.state = TrackingState::Lost;
         self.velocity = Transform::default();
-        self.status(0, f32::INFINITY, 0.0, None, false)
+        self.status(inliers, rmse, conflict, None, false)
     }
 
     fn register(&mut self, frame: &PointCloud, depth: Option<(&DepthMap, PinholeIntrinsics)>) -> TrackingStatus {
         let _reg = scancraft_core::prof::span("slam.register");
+        self.registration_limit = 0;
+        self.confirmed_relocation = false;
         let _s = scancraft_core::prof::span("slam.from_points");
         let oriented: Vec<(Vec3, Vec3)> = frame
             .points
@@ -1137,7 +1254,7 @@ impl Tracker {
 
         // A fixed pose while locating is the lock: the caller hands over only fixed poses in this
         // tracker's frame (a seeded or stored marker map, a dot tracker located in the model).
-        if matches!(self.hint, Some(PoseHint { kind: HintKind::Fixed, .. })) && self.is_locating() {
+        if !self.colour_pose && matches!(self.hint, Some(PoseHint { kind: HintKind::Fixed, .. })) && self.is_locating() {
             self.end_locating();
         }
 
@@ -1146,7 +1263,7 @@ impl Tracker {
             // laser-line frames are this sparse by design. Before, such a frame was dropped
             // without a state change, so the lines were never fused and one frame without a pose
             // left the pass Lost for good (2026-12-04, Cross Lines + Color over USB).
-            let fixed = matches!(self.hint, Some(PoseHint { kind: HintKind::Fixed, .. }));
+            let fixed = !self.colour_pose && matches!(self.hint, Some(PoseHint { kind: HintKind::Fixed, .. }));
             // A pose-led frame's pose comes from markers: what matters is that the trace covers
             // some surface, not that 10 voxels of it are filled.
             let long_trace = self.pose_led && trace_length(&oriented) >= laser_fusion_overrides().0;
@@ -1165,7 +1282,7 @@ impl Tracker {
             }
             if self.is_locating() {
                 // Too sparse to locate: still locating.
-                return self.lost_while_locating(0, f32::INFINITY, 0.0);
+                return self.reject_registration(0, f32::INFINITY, 0.0);
             }
             if fixed && self.registration_model.is_empty() {
                 // Placed, but nothing to start the model with: waiting for points, not for a pose
@@ -1174,7 +1291,21 @@ impl Tracker {
                 status.pose_without_points = true;
                 return status;
             }
-            return self.status(0, 0.0, 0.0, None, false);
+            return self.skip_frame_as_lost();
+        }
+
+        let marker_fixed = !self.colour_pose && matches!(self.hint, Some(PoseHint { kind: HintKind::Fixed, .. }));
+        if !marker_fixed {
+            self.registration_limit = self.minimum_support(depth.map(|(d, _)| d));
+            if source.len() < self.registration_limit {
+                if self.registration_model.is_empty() {
+                    return self.status(source.len(), 0.0, 0.0, None, false);
+                }
+                if let SeedState::Pending { attempts } = self.seed_state {
+                    self.seed_attempt_failed(attempts);
+                }
+                return self.reject_registration(0, f32::INFINITY, 0.0);
+            }
         }
 
         if let Some(status) = self.seeded_start(&oriented, &source, depth) {
@@ -1182,6 +1313,7 @@ impl Tracker {
         }
 
         if self.registration_model.is_empty() {
+            self.support_history.clear();
             return self.start_world(&oriented, &source, depth);
         }
 
@@ -1193,13 +1325,14 @@ impl Tracker {
         // Candidate starting poses, best first: the IMU rotation applied as an orbit around the
         // observed surface (the object stays where it was in view), constant velocity, and the
         // last pose. If none aligns, re-locate against stored keyframes.
-        if let Some(PoseHint { pose, kind: HintKind::Fixed }) = self.hint {
+        if let Some(PoseHint { pose, kind: HintKind::Fixed }) = self.hint.filter(|_| marker_fixed) {
             if let Some((max_mm, max_deg)) = self.config.dense_marker.as_ref().and_then(|r| r.refine).filter(|_| !self.pose_led) {
                 // A short alignment from the marker pose: kept when it converges near it.
                 let r = align(&source, &target, pose, &[4.0, 2.0, 1.0], self.config.iterations_per_gate);
                 let at_marker = align(&source, &target, pose, &[1.0], 0);
                 let step = compose(&r.pose, &pose.inverse());
-                if self.accepted(r.inlier_ratio, r.rmse_mm)
+                if r.inliers >= self.minimum_support(depth.map(|(d, _)| d))
+                    && self.accepted(r.inlier_ratio, r.rmse_mm)
                     && r.rmse_mm <= REFINE_MIN_GAIN * at_marker.rmse_mm
                     && step.translation.length() <= max_mm
                     && step.rotation.angle_between(Quat::IDENTITY).to_degrees() <= max_deg
@@ -1220,8 +1353,8 @@ impl Tracker {
             self.config.iterations_per_gate
         };
         let mut guesses = Vec::with_capacity(4);
-        if let Some(PoseHint { pose, kind: HintKind::Prior }) = self.hint {
-            guesses.push(pose);
+        if let Some(hint) = self.hint {
+            guesses.push(hint.pose);
         }
         if let Some(delta) = self.imu_rotation_since_pose() {
             let pivot = source.iter().map(|(p, _)| *p).sum::<Vec3>() / source.len() as f32;
@@ -1241,10 +1374,29 @@ impl Tracker {
             }
         };
         let mut accepted: Option<(point_to_plane::AlignResult, f32, bool)> = None;
-        for guess in guesses {
-            let r = align(&source, &target, guess, &self.config.gates_mm, iterations);
+        let confirming = self.unconfirmed.is_some();
+        let relock_ratio = self.config.relocalize_min_inlier_ratio.max(self.config.min_inlier_ratio);
+        let relock_conflict = self.config.relocalize_max_visibility_conflict.min(self.config.max_visibility_conflict);
+        let (ratio, conflict) = if confirming {
+            (relock_ratio, relock_conflict)
+        } else {
+            (self.config.min_inlier_ratio, self.config.max_visibility_conflict)
+        };
+        let fixed_colour = self.hint.filter(|h| self.colour_pose && h.kind == HintKind::Fixed);
+        // A strong RGB pose can preserve tangential motion ICP cannot see. Score it at that
+        // pose before falling back to ICP, which may use the same estimate as a starting guess.
+        let fixed_fit = fixed_colour.map(|h| align(&source, &target, h.pose, &self.config.gates_mm, 0));
+        for r in fixed_fit.into_iter().chain(guesses.into_iter().map(|g| align(&source, &target, g, &self.config.gates_mm, iterations))) {
             let c = depth.map_or(0.0, |(d, k)| self.visibility_conflict(&r.pose, d, k));
-            if self.accepted(r.inlier_ratio, r.rmse_mm) && c <= self.config.max_visibility_conflict && self.imu_consistent(&r.pose) {
+            let motion_ok = if confirming {
+                self.confirms(&r.pose, &self.current_pose) && self.colour_consistent(&r.pose)
+            } else {
+                !self.quick_jump(&r.pose)
+                    && !(self.state == TrackingState::Lost && self.last_accepted.is_some_and(|(_, p)| large_pose_step(&p, &r.pose)))
+            };
+            if r.inliers >= self.registration_limit && r.inlier_ratio >= ratio && r.rmse_mm <= self.config.max_rmse_mm
+                && c <= conflict && motion_ok && self.imu_consistent(&r.pose)
+            {
                 accepted = Some((r, c, false));
                 break;
             }
@@ -1255,15 +1407,17 @@ impl Tracker {
         // frame interval; while lost, try it on every third frame only so the app keeps up.
         let relocate_now = self.state != TrackingState::Lost || self.lost_frames % 3 == 0;
         if accepted.is_none() && self.unconfirmed.is_none() && relocate_now {
-            for (guess, imu_predicted) in self.relocalization_guesses(&source) {
+            let guesses = fixed_colour.map(|h| (h.pose, false)).into_iter().chain(self.relocalization_guesses(&source));
+            for (guess, imu_predicted) in guesses {
                 let r = align(&source, &target, guess, &self.config.gates_mm, self.config.iterations_per_gate);
                 let c = depth.map_or(0.0, |(d, k)| self.visibility_conflict(&r.pose, d, k));
                 let rotation_ok = !imu_predicted
                     || r.pose.rotation.angle_between(guess.rotation) <= self.config.relocalize_max_rotation_error_rad;
-                if r.inlier_ratio >= self.config.relocalize_min_inlier_ratio
+                if r.inliers >= self.registration_limit
+                    && r.inlier_ratio >= relock_ratio
                     && r.rmse_mm <= self.config.max_rmse_mm
-                    && c <= self.config.relocalize_max_visibility_conflict
-                    && rotation_ok
+                    && c <= relock_conflict
+                    && rotation_ok && self.colour_consistent(&r.pose)
                 {
                     accepted = Some((r, c, true));
                     break;
@@ -1273,16 +1427,8 @@ impl Tracker {
         }
 
         let Some((result, conflict, relocalized)) = accepted else {
-            // An unconfirmed re-location that the next frame cannot follow was probably wrong.
-            if let Some((pose, imu)) = self.unconfirmed.take() {
-                self.current_pose = pose;
-                self.imu_at_pose = imu;
-            }
-            self.lost_frames += 1;
-            self.state = TrackingState::Lost;
-            self.velocity = Transform::default();
             let (inliers, rmse, conflict) = best.map_or((0, f32::INFINITY, 0.0), |(r, c)| (r.inliers, r.rmse_mm, c));
-            return self.status(inliers, rmse, conflict, None, false);
+            return self.reject_registration(inliers, rmse, conflict);
         };
 
         if relocalized {
@@ -1297,6 +1443,7 @@ impl Tracker {
 
         let step = compose(&result.pose, &self.current_pose.inverse());
         let confirming = self.unconfirmed.take().is_some();
+        self.confirmed_relocation = confirming;
         self.velocity = if confirming || self.recovery_only || self.lost_frames > 0 {
             Transform::default()
         } else {
@@ -1312,6 +1459,7 @@ impl Tracker {
         } else {
             TrackingState::Tracking
         };
+        self.record_acceptance(Some(result.inliers));
         // Dense depth: only keyframes are fused. Pose-led (laser lines): every tracked frame is,
         // because each frame shows a new line on the surface; keyframes stay on their old gate.
         let is_keyframe = !self.track_only && self.is_new_keyframe();
@@ -1340,6 +1488,7 @@ impl Tracker {
         self.imu_at_pose = self.latest_imu.map(|s| s.orientation.normalize());
         self.unconfirmed = None;
         self.lost_frames = 0;
+        self.record_acceptance(None);
         let id = self.store_keyframe(oriented, source, 0.0, 0.0, depth.map(|(d, _)| d));
         self.state = TrackingState::Tracking;
         self.status(source.len(), 0.0, 0.0, Some(id), false)
@@ -1350,6 +1499,9 @@ impl Tracker {
     fn apply_fixed_pose(&mut self, oriented: &[(Vec3, Vec3)], source: &[(Vec3, Vec3)], depth: Option<(&DepthMap, PinholeIntrinsics)>, keep: bool) -> TrackingStatus {
         let Some(PoseHint { pose, .. }) = self.hint else { return self.status(0, 0.0, 0.0, None, false) };
         let _s = scancraft_core::prof::span("slam.apply_fixed_pose");
+        if !self.recovery_only && self.quick_jump(&pose) {
+            return self.reject_registration(0, f32::INFINITY, 0.0);
+        }
         let conflict = depth.map_or(0.0, |(d, k)| self.visibility_conflict(&pose, d, k));
         // Dense marker-placed depth: a pose that sees through the model is followed, not fused.
         // The turntable colour gate (`fixed_conflict_limit`) applies the same refusal to
@@ -1378,6 +1530,7 @@ impl Tracker {
         self.unconfirmed = None;
         self.lost_frames = 0;
         self.state = TrackingState::Tracking;
+        self.record_acceptance(None);
         let is_keyframe = keep && !self.track_only && self.is_new_keyframe();
         // Dense marker-placed depth, like pose-led frames, fuses every frame: its surface is
         // output only once several frames saw it (`DenseMarkerFusion::min_observations`), which
@@ -1418,6 +1571,8 @@ impl Tracker {
                 self.lost_frames = 0;
                 self.state = TrackingState::Tracking;
                 self.seed_state = SeedState::Registered;
+                self.confirmed_relocation = true;
+                self.record_acceptance(Some(r.inliers));
                 let id = self.store_keyframe(oriented, source, r.rmse_mm, c, depth.map(|(d, _)| d));
                 return Some(self.status(r.inliers, r.rmse_mm, c, Some(id), false));
             }
@@ -1504,12 +1659,14 @@ impl Tracker {
             }
         };
         // Locked: from here on the pass goes on as usual.
+        self.confirmed_relocation = true;
         self.locating = false;
         self.current_pose = r.pose;
         self.imu_at_pose = self.latest_imu.map(|s| s.orientation.normalize());
         self.velocity = Transform::default();
         self.lost_frames = 0;
         self.state = TrackingState::Tracking;
+        self.record_acceptance(Some(r.inliers));
         let is_keyframe = !self.track_only && self.is_new_keyframe();
         let stored = (!self.track_only && is_keyframe).then(|| self.store_frame(oriented, source, r.rmse_mm, c, depth.map(|(d, _)| d), true));
         self.status(r.inliers, r.rmse_mm, c, stored, false)
@@ -1534,7 +1691,12 @@ impl Tracker {
         for (guess, independent) in guesses {
             let r = align(source, target, guess, &self.config.gates_mm, self.config.iterations_per_gate);
             let c = depth.map_or(0.0, |(d, k)| self.visibility_conflict(&r.pose, d, k));
-            if r.inlier_ratio >= self.config.relocalize_min_inlier_ratio && r.rmse_mm <= self.config.max_rmse_mm && c <= self.config.relocalize_max_visibility_conflict {
+            if r.inliers >= self.registration_limit
+                && r.inlier_ratio >= self.config.relocalize_min_inlier_ratio.max(self.config.min_inlier_ratio)
+                && r.rmse_mm <= self.config.max_rmse_mm
+                && c <= self.config.relocalize_max_visibility_conflict.min(self.config.max_visibility_conflict)
+                && self.colour_consistent(&r.pose)
+            {
                 if independent && candidate.is_some_and(|p| self.confirms(&r.pose, &p)) && confirming.as_ref().is_none_or(|(a, _)| better(&r, a)) {
                     confirming = Some((r, c));
                 }
@@ -1728,7 +1890,9 @@ impl Tracker {
     }
 
     pub fn reset(&mut self) {
+        let report_fusion_frames = self.report_fusion_frames;
         *self = Self::with_config(self.config.clone());
+        self.report_fusion_frames = report_fusion_frames;
     }
 
     fn accepted(&self, inlier_ratio: f32, rmse_mm: f32) -> bool {
@@ -1793,7 +1957,9 @@ impl Tracker {
             (new_coarse as f32 * ratio * ratio) as usize
         };
         let _s = scancraft_core::prof::span("slam.fuse_submit");
-        self.fused.submit(self.fuse_job(&pose, &points, view.clone()));
+        let mut job = self.fuse_job(&pose, &points, view.clone());
+        job.frame = self.fusion_frame;
+        self.fused.submit(job);
         drop(_s);
         let id = self.next_keyframe_id;
         self.next_keyframe_id += 1;
@@ -1877,6 +2043,7 @@ impl Tracker {
     /// The fusion job for a keyframe's fusion-pitch points (sensor frame) at `pose`.
     fn fuse_job(&self, pose: &Transform, points: &[(Vec3, Vec3)], view: Option<FreeSpaceView>) -> fusion::FuseJob {
         fusion::FuseJob {
+            frame: None,
             pose: *pose,
             points: points.to_vec(),
             view,
@@ -2562,6 +2729,93 @@ mod tests {
         assert_eq!(tracker.predicted_pose().translation, tracker.current_pose.translation, "predicted pose is the re-located pose (velocity zeroed)");
         tracker.register_frame(&observe(&scene, &pose_at(2), 100));
         assert!(!tracker.has_unconfirmed(), "the confirming frame clears the unconfirmed state");
+    }
+
+    #[test]
+    fn thinning_view_stops_contributing_to_the_model() {
+        let scene = scene();
+        let mut tracker = Tracker::new();
+        for k in 0..20 {
+            let pose = Transform::from_translation(Vec3::X * (k as f32 * 0.6));
+            let frame = observe(&scene, &pose, k + 1);
+            assert_ne!(tracker.register_frame(&frame).state, TrackingState::Lost);
+        }
+        // Sweep across the edge of the patch. Supply the correct starting pose to isolate
+        // insufficient overlap from an ICP initial-guess failure.
+        for (i, x) in [25.0, 55.0, 78.0, 97.0, 106.0].into_iter().enumerate() {
+            let pose = Transform::from_translation(Vec3::X * x);
+            let frame = observe(&scene, &pose, 21 + i as u32);
+            let stored = tracker.keyframes().len();
+            let status = tracker.register_with(&frame, None, Some(PoseHint { pose, kind: HintKind::Prior }));
+            if i >= 2 {
+                assert_eq!(status.state, TrackingState::Lost, "frame {i}: {status:?}");
+                assert!(status.keyframe.is_none());
+                assert_eq!(tracker.keyframes().len(), stored);
+            } else {
+                assert_ne!(status.state, TrackingState::Lost, "frame {i}: {status:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn sparse_distant_relocation_is_refused_before_a_genuine_return() {
+        let scene = scene();
+        let mut tracker = Tracker::new();
+        for k in 0..20 {
+            let frame = observe(&scene, &pose_at(k), k as u32 + 1);
+            assert_ne!(tracker.register_frame(&frame).state, TrackingState::Lost);
+        }
+        // The current view is far from the model. A sparse subset looks like an old view.
+        tracker.current_pose.translation += Vec3::X * 500.0;
+        tracker.velocity = Transform::default();
+        let full = observe(&scene, &pose_at(1), 99);
+        let mut sparse = PointCloud::new();
+        for point in full.points.iter().step_by(full.points.len().div_ceil(125).max(1)) {
+            sparse.push(*point);
+        }
+        let stored = tracker.keyframes().len();
+        let rejected = tracker.register_frame(&sparse);
+        assert_eq!(rejected.state, TrackingState::Lost);
+        assert!(!rejected.relocalized && !tracker.has_unconfirmed(), "{rejected:?}");
+        assert_eq!(tracker.keyframes().len(), stored);
+
+        // Relocation tries on every third lost frame.
+        tracker.skip_frame_as_lost();
+        tracker.skip_frame_as_lost();
+        let returning = tracker.register_frame(&full);
+        assert_eq!(returning.state, TrackingState::Lost, "{returning:?}");
+        assert!(returning.relocalized && tracker.has_unconfirmed(), "{returning:?}");
+        assert_eq!(tracker.keyframes().len(), stored);
+        let confirmed = tracker.register_frame(&observe(&scene, &pose_at(2), 100));
+        assert_ne!(confirmed.state, TrackingState::Lost, "{confirmed:?}");
+        assert!((confirmed.current_pose.translation - pose_at(2).translation).length() < 0.8, "{confirmed:?}");
+        assert!(confirmed.current_pose.rotation.angle_between(pose_at(2).rotation).to_degrees() < 0.3, "{confirmed:?}");
+    }
+
+    #[test]
+    fn fast_pose_jump_cannot_fuse_on_its_first_frame() {
+        let scene = scene();
+        let mut tracker = Tracker::new();
+        tracker.report_fusion_frames(true);
+        tracker.set_frame_context(1, 1000, false);
+        let start = observe(&scene, &Transform::default(), 1);
+        assert!(tracker.register_frame(&start).keyframe.is_some());
+
+        let far_pose = Transform::from_rotation_translation(Quat::IDENTITY, Vec3::X * 80.0);
+        let moved = observe(&scene, &far_pose, 2);
+        tracker.set_frame_context(2, 1047, false);
+        let status = tracker.register_with(&moved, None, Some(PoseHint { pose: far_pose, kind: HintKind::Prior }));
+        assert_eq!(status.state, TrackingState::Lost, "{status:?}");
+        assert!(status.keyframe.is_none());
+        assert_eq!(tracker.keyframes().len(), 1);
+
+        // Reading the display delta on a later frame does not change its source frame.
+        tracker.flush();
+        assert!(!tracker.take_new_points().is_empty());
+        let merges = tracker.take_frame_fusion();
+        assert_eq!(merges.len(), 1);
+        assert_eq!(merges[0].0, 1);
+        assert!(merges[0].1 > 0);
     }
 
     #[test]

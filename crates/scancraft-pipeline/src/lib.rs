@@ -1015,6 +1015,12 @@ impl PassPipeline {
             Some(g) => g,
             // No points, but the estimator must still see the frame (`DepthSource::pose_led`).
             None if pose_led && self.pose.is_some() => FrameGeometry::default(),
+            None if tracker.has_model() && !defer => {
+                tracker.set_frame_context(frame.frame_index, frame.timestamp_ms, false);
+                let mut status = tracker.skip_frame_as_lost();
+                status.room_light = self.depth.room_light();
+                return Some(status);
+            }
             None => return None,
         };
         let _s = scancraft_core::prof::span("pl.pose");
@@ -1083,6 +1089,7 @@ impl PassPipeline {
             self.depth.append_turntable_backfill(&mut backfill);
         }
         let carries_backfill = !backfill.is_empty();
+        tracker.set_frame_context(frame.frame_index, frame.timestamp_ms, !pose_led && self.pose.as_ref().is_some_and(|p| p.is_colour()));
         let status = if deferred_fixed {
             self.register_deferred(frame, geometry, hint.expect("a fixed hint"), tracker)
         } else if waits_for_map {
@@ -1152,6 +1159,7 @@ impl PassPipeline {
             .last_fixed
             .filter(|&(_, t)| frame.timestamp_ms > t && (frame.timestamp_ms - t) as f32 <= timing.max_gap_ms)
             .map(|(p, t)| depth_timing::surface_speed(&p, &hint.pose, &geometry.cloud, (frame.timestamp_ms - t) as f64));
+        tracker.set_frame_context(frame.frame_index, frame.timestamp_ms, false);
         let mut status = tracker.register_track_only(&geometry.cloud, geometry.depth.as_ref(), Some(hint));
         if tracker.has_model() || stored.is_some() {
             // Before the model starts (the first frame waits), `register_track_only` did nothing.
@@ -1168,8 +1176,11 @@ impl PassPipeline {
         // Moving this fast, the frame is followed but will not be fused (`place_pending`): say so
         // (also before the model starts, when the state is still `Idle`).
         status.too_fast_to_fuse = status.state != TrackingState::Lost && speed.is_some_and(|v| v > timing.max_fusion_mm_s);
+        if status.state == TrackingState::Lost {
+            return status;
+        }
         self.pending.push(depth_timing::PendingDepth {
-cloud: geometry.cloud,
+            cloud: geometry.cloud,
             depth: geometry.depth,
             ir_pose: hint.pose,
             ir_ms: frame.timestamp_ms,
@@ -1194,6 +1205,7 @@ cloud: geometry.cloud,
                 continue;
             }
             let (fresh, index) = (p.fresh, p.frame);
+            tracker.set_frame_context(p.frame, p.ir_ms, false);
             let status = tracker.register_with(&p.cloud, p.depth.as_ref(), Some(PoseHint { pose, kind: HintKind::Fixed }));
             if let Some(id) = status.keyframe {
                 self.deferred_keyframes.push((index, id));
