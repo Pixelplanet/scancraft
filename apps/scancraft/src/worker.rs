@@ -2514,6 +2514,58 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "set SCANCRAFT_HISTOGRAM_PASS to a recorded Hybrid pass folder"]
+    fn recorded_hybrid_distance_histogram() {
+        use scancraft_driver_revopoint::offline;
+        use scancraft_pipeline::DepthSource;
+        let Some(pass) = std::env::var_os("SCANCRAFT_HISTOGRAM_PASS").map(std::path::PathBuf::from) else {
+            eprintln!("SCANCRAFT_HISTOGRAM_PASS is unset. Running the synthetic check.");
+            stereo_distance_preview_measures_outside_the_capture_window();
+            return;
+        };
+        let record = pass.join("capture.json");
+        let record = record.is_file().then(|| scancraft_io::capture::read_capture(&record).expect("capture.json"));
+        let (min, max) = record.as_ref().map_or((200.0, 600.0), |record| {
+            let settings = record.captures.first().map_or(&record.settings, |s| &s.settings);
+            (settings["min_mm"].as_f64().unwrap_or(200.0) as f32, settings["max_mm"].as_f64().unwrap_or(600.0) as f32)
+        });
+        let config = scancraft_driver::ScanConfig {
+            light: scancraft_driver::LightSource::HybridHd,
+            tracking: scancraft_driver::TrackingMode::Color,
+            ..Default::default()
+        };
+        let files = scancraft_io::capture::read_calibration(&pass.join("calibration"), &["camparam.yaml".into()]);
+        let calibration = Arc::new(offline::calibration_from_files(&files).expect("Hybrid calibration"));
+        let path = pass.join("raw.bin");
+        let len = std::fs::metadata(&path).expect("raw.bin").len();
+        let raw = scancraft_driver::recording::open_span(&path, 0, len).expect("recorded depth stream");
+        let limit = std::env::var("SCANCRAFT_HISTOGRAM_FRAMES").ok().and_then(|n| n.parse::<usize>().ok()).unwrap_or(20).max(1);
+        let mut diagnostic = scancraft_stereo::StereoDepth::new(scancraft_stereo::StereoDepthConfig::new(130.0, 1000.0));
+        let mut full = scancraft_pipeline::hybrid::HybridStereoDepth::new(min, max);
+        let median = |values: &mut [f32]| {
+            let middle = values.len() / 2;
+            (!values.is_empty()).then(|| *values.select_nth_unstable_by(middle, f32::total_cmp).1)
+        };
+        let mut count = 0;
+        offline::decode_recording(&config, calibration, raw, None::<std::io::Empty>, |frame| {
+            let started = std::time::Instant::now();
+            let mut samples = range_stereo_depth(&frame, &mut diagnostic).map_or_else(Vec::new, |d| d.distance_samples_mm());
+            let ms = started.elapsed().as_secs_f64() * 1000.0;
+            let share = |n: usize| (!samples.is_empty()).then(|| n as f32 / samples.len() as f32);
+            let near = share(samples.iter().filter(|&&z| z < min).count());
+            let far = share(samples.iter().filter(|&&z| z > max).count());
+            let mut full_depth = full.process(&frame).and_then(|g| g.depth).map_or_else(Vec::new, |depth| {
+                depth.data.into_iter().filter(|&p| p > 0).map(|p| f32::from(p) * depth.scale_mm).collect()
+            });
+            println!("frame {} valid {} median {:?} mm near {:?} far {:?} full median {:?} mm diagnostic {:.2} ms",
+                frame.frame_index, samples.len(), median(&mut samples), near, far, median(&mut full_depth), ms);
+            count += 1;
+            count < limit
+        }).expect("decode Hybrid recording");
+        assert!(count > 0, "the pass had no decoded Hybrid frames");
+    }
+
+    #[test]
     fn stereo_distance_preview_measures_outside_the_capture_window() {
         use scancraft_core::{IrImages, PinholeIntrinsics, StereoRig};
         let (width, height) = (640, 160);
