@@ -16909,6 +16909,30 @@ mod tests {
     }
 
     #[test]
+    fn stopped_capture_metadata_waits_for_the_tracking_csv() {
+        use scancraft_io::capture::{capture_path, read_capture, tracking_log_path};
+
+        let dir = temp_dir("stop-csv-publication");
+        let mut log = crate::capture::CaptureLog::default();
+        log.record.captures.push(Default::default());
+        crate::capture::write(&dir, 1, &mut log).unwrap();
+
+        // Block the CSV's temporary file on every platform without racing another writer.
+        let csv_tmp = scancraft_io::fsutil::tmp_path(&dir.join(tracking_log_path(1)));
+        std::fs::create_dir(&csv_tmp).unwrap();
+        log.end();
+        assert!(crate::capture::write(&dir, 1, &mut log).is_err());
+        let published = read_capture(&dir.join(capture_path(1))).unwrap();
+        assert!(published.captures[0].ended_utc.is_none(), "readers saw the end before the CSV was ready");
+
+        std::fs::remove_dir(&csv_tmp).unwrap();
+        crate::capture::write(&dir, 1, &mut log).unwrap();
+        let published = read_capture(&dir.join(capture_path(1))).unwrap();
+        assert!(published.captures[0].ended_utc.is_some());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn a_stop_keeps_the_frame_the_worker_had_queued_in_the_capture_files() {
         // A Stop ends the capture from the event loop, but the worker can still be holding the
         // frame it had received (at most one): it logs that frame's row after the stop wrote the
