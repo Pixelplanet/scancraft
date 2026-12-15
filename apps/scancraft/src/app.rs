@@ -1872,7 +1872,8 @@ impl ScanCraftApp {
     /// moves the other two choices to a combination the scanner can scan.
     pub fn set_mode_choice(&mut self, c: Choice) {
         let preset_changed = c.light != self.scan_config.light || c.object != self.scan_config.object;
-        let light_changed = c.light != self.scan_config.light;
+        let previous_light = self.scan_config.light;
+        let light_changed = c.light != previous_light;
         let tracking_changed = c.tracking != self.scan_config.tracking;
         self.scan_config.light = c.light;
         self.scan_config.tracking = c.tracking;
@@ -1890,7 +1891,7 @@ impl ScanCraftApp {
             }
         }
         if light_changed {
-            self.fit_depth_window_to_mode();
+            self.fit_depth_window_to_mode(previous_light);
         }
         if light_changed || tracking_changed {
             // + / − change the new mode's own setting (what captures its points), not M's
@@ -1901,9 +1902,14 @@ impl ScanCraftApp {
 
     /// Fit the depth window when entering a light source. Hybrid's stereo window follows the
     /// preset even when the user's camera exposure and gain are carried over from another mode.
-    fn fit_depth_window_to_mode(&mut self) {
+    /// Full-field restores its own window if the outgoing window was the default Hybrid range.
+    fn fit_depth_window_to_mode(&mut self, previous_light: scancraft_driver::LightSource) {
+        use scancraft_driver::LightSource::{FullFieldHd, HybridHd};
         let preset = scan_modes::preset(self.scan_config.light, self.scan_config.object);
-        let (lo, hi) = if self.scan_config.light == scancraft_driver::LightSource::HybridHd {
+        let (hybrid_near, hybrid_far) = scancraft_driver_revopoint::streams::hybrid::WINDOW_MM;
+        let leaving_hybrid_default = previous_light == HybridHd && self.scan_config.light == FullFieldHd
+            && (self.settings.min_mm, self.settings.max_mm) == (hybrid_near as f32, hybrid_far as f32);
+        let (lo, hi) = if self.scan_config.light == HybridHd || leaving_hybrid_default {
             let Some((_, _, range)) = preset else { return };
             if (self.settings.min_mm, self.settings.max_mm) == range {
                 return;
@@ -18825,6 +18831,10 @@ mod tests {
             assert_eq!(app.scan_config.camera_override, camera_override);
             if camera_override {
                 assert_eq!(app.scan_config.depth_exposure_us, 4321);
+                app.choose_mode(crate::scan_modes::Field::Light, Choice { light: LightSource::FullFieldHd, ..app.mode_choice() });
+                assert_eq!((app.settings.min_mm, app.settings.max_mm), (250.0, 500.0));
+                assert_eq!(app.scan_config.depth_exposure_us, 4321);
+                app.choose_mode(crate::scan_modes::Field::Light, Choice { light: LightSource::HybridHd, ..app.mode_choice() });
             }
             app.apply_preset();
             assert_eq!((app.settings.min_mm, app.settings.max_mm), (200.0, 600.0));
