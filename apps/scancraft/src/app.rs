@@ -7375,10 +7375,11 @@ mod tests {
         }
     }
 
-    /// The Scan stage with a running capture, drawn a few frames at `w` x `h`.
+    /// A few frames of the viewport of a `w` x `h` window: the app bar (34 pt) and the status bar
+    /// (24 pt) take their share of the height, as in the real window.
     fn alert_frames(app: &mut ScanCraftApp, ctx: &egui::Context, w: f32, h: f32) {
         for _ in 0..4 {
-            central_frame(app, ctx, w, h);
+            central_frame(app, ctx, w, h - 58.0);
         }
     }
 
@@ -7400,7 +7401,7 @@ mod tests {
             let a = app.viewport_alert.clone().unwrap_or_else(|| panic!("{w}x{h}: an alert"));
             assert_eq!(a.level, scancraft_ui::kit::AlertLevel::Error);
             assert!(a.text.starts_with("Tracking lost"), "{}", a.text);
-            let view = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, h));
+            let view = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, h - 58.0));
             let cam = app.inset_rect.expect("the Camera View");
             // The border is the free part of the 3D view: right of the left column, inside the view.
             assert!(a.border.left() >= cam.right() && view.contains_rect(a.border), "{w}x{h}: border {:?} camera {cam:?}", a.border);
@@ -7564,13 +7565,14 @@ mod tests {
                 assert!(s.height() <= 0.5625 * s.width() + 1.0, "{s:?}");
                 assert!(l.card.contains_rect(s), "{w}x{h}");
                 assert!(l.settings.top() >= s.bottom(), "the settings are under both feeds");
-                // Off: the primary keeps its size and the second feed's room goes (the card is shorter).
+                // Off: the second feed's room goes (the card is shorter); the primary never shrinks
+                // (it may take some of that room back where the window was tight).
                 let before = l.card.height();
                 app.inset_secondary_off = true;
                 alert_frames(&mut app, &ctx, w, h);
                 let off = layout_of(&app);
                 assert!(off.secondary_fitted.is_none() && off.card.height() < before - 100.0, "{:?} vs {before}", off.card);
-                assert!((off.fitted.unwrap().width() - l.fitted.unwrap().width()).abs() < 1.0);
+                assert!(off.fitted.unwrap().width() >= l.fitted.unwrap().width() - 1.0, "{:?} vs {:?}", off.fitted, l.fitted);
             } else {
                 // One image with the switch (IR | Depth | Colour) above it.
                 assert!(l.secondary == egui::Rect::NOTHING);
@@ -7638,7 +7640,7 @@ mod tests {
         // The "Colour" segment is the right third of the switch in the card's header.
         let at = egui::pos2(l.image.right() - 28.0, l.card.top() + 4.0 + 13.0);
         let click = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
-        let input = |events: Vec<egui::Event>| egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 900.0))), events, ..Default::default() };
+        let input = |events: Vec<egui::Event>| egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 842.0))), events, ..Default::default() };
         let _ = crate::test_frame::run_ui(&ctx, input(vec![egui::Event::PointerMoved(at), click(true)]), |ui| crate::ui_viewport::central(&mut app, ui));
         let _ = crate::test_frame::run_ui(&ctx, input(vec![click(false)]), |ui| crate::ui_viewport::central(&mut app, ui));
         assert_eq!(app.inset_view, InsetView::Color);
@@ -7697,7 +7699,7 @@ mod tests {
         let chip = area_rect(&ctx, "browser_chip").unwrap();
         let at = egui::pos2(chip.right() - 5.0 - 26.0, chip.center().y);
         let click = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
-        let input = |events: Vec<egui::Event>| egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 900.0))), events, ..Default::default() };
+        let input = |events: Vec<egui::Event>| egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 842.0))), events, ..Default::default() };
         let _ = crate::test_frame::run_ui(&ctx, input(vec![egui::Event::PointerMoved(at), click(true)]), |ui| crate::ui_viewport::central(&mut app, ui));
         let _ = crate::test_frame::run_ui(&ctx, input(vec![click(false)]), |ui| crate::ui_viewport::central(&mut app, ui));
         assert!(app.browser_peek, "the Peek button toggles it");
@@ -7728,8 +7730,8 @@ mod tests {
             assert!(!app.laser_settings().is_empty());
             app.previewing = false;
             app.capture = Capture::Running;
-            let (l, out) = camera_view_frame(&mut app, &ctx, Vec::new(), w, h - 193.0);
-            let (l2, out2) = camera_view_frame(&mut app, &ctx, Vec::new(), w, h - 193.0);
+            let (l, out) = camera_view_frame(&mut app, &ctx, Vec::new(), w, h - 196.0);
+            let (l2, out2) = camera_view_frame(&mut app, &ctx, Vec::new(), w, h - 196.0);
             let _ = (l, out);
             let l = l2;
             assert!(l.focus);

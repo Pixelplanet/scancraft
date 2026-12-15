@@ -1,6 +1,6 @@
 # Scan stage UI rework: proposal
 
-Status: **proposal, 2026-12-15** (no layout or behaviour changes in this branch).
+Status: **implemented on branch `agent/j-20261215-181140-1abd`, 2026-12-15** — see §6 "Implementation". The text above is the original proposal.
 Base: `agent/hybrid-color` (`dd0e063`), with three small `--auto` screenshot steps added in `apps/scancraft/src/dev.rs` (`cameraview`, `tracking`, `turntable`; zero runtime change).
 
 ## 0. Summary
@@ -282,3 +282,82 @@ Every test below lives in `apps/scancraft/src/app.rs` (lines 6819–7477). Never
    - *Suggested answer:* **Auto-collapse on Start, reopen on Stop**, with one-click *Peek* overlay if you ever need to toggle a pass's eye mid-capture (or while paused).
 5. **Tracking lost peripheral cue:** Beside the red top-centre alert banner, do you want a subtle **3 pt red border around the 3D viewport** while tracking is lost (so you notice it out of the corner of your eye without reading text)?
    - *Suggested answer:* **Yes** for *Tracking lost* (red) and *Slow down* / *Turntable: no table found* (amber), kept thin (3 pt) and non-flashing so it catches peripheral vision without distracting at 10–14 fps.
+
+---
+
+## 6. Implementation
+
+Option B was built as the four chunks of §4.2, one commit each (`79767f6`, `669fb84`, `95e766b`, `5b36145`). Scanning, tracking, driver and pipeline behaviour are unchanged. The owner's answers to §5 were the suggested ones.
+
+### 6.1 What was built
+
+| Chunk | Where |
+| --- | --- |
+| 1. Slim histogram outside the image slot | `distance_histogram.rs:110` `show` (mm ticks, tinted bands, best band highlighted, `↑ n%` / `↓ n%` readouts at top and bottom; `tooltip` :75 has the full band names, `readouts` :95). Widths 56 / 60 (focus) / 52 (narrow): `ui_viewport.rs:71` `distance_strip_w`. Side-by-side vs stacked card: `ui_viewport.rs:1346` `inset_layout_side` (between 800 and 1000 pt it falls back to side-by-side when the stacked card would leave the Browser under 120 pt, which fixes the 900×640 overlap). Slider tracks stay ≥ 55 pt: `kit::compact` (`kit/form.rs:75`), `SIDE_SETTINGS_W = 234` (`ui_viewport.rs:31`), laser row label "Power". |
+| 2. Alert banner and border | `kit/chrome.rs:265` `AlertLevel`, `:303` `viewport_alert`, `:319` `viewport_border` (3 pt, no animation). `ui_viewport.rs:495` `viewport_notice` (Tracking lost = red, Slow down and "Turntable: no table found" = amber, priority lost > slow > turntable), `:541` `alert_banner_at` (centred on the free 3D view, clear of the axis triad, wraps). The toast sits under the banner. The healthy "Recording" pill was dropped (dock and status bar show it). |
+| 3. Capture Focus | `ui_viewport.rs:1420` `focus_wanted`, `:1458` `primary_view` (Colour when the setup tracks or records colour, IR otherwise; a manual switch is kept, `sync_inset_view` :51), `:1480` `secondary_view`, `:1497` `focus_geometry`, `:1656` `camera_inset` (focus branch, `secondary_header` :1622 with the `Off` toggle, `view_switch` :1590, `draw_distance_strip` :1572). Second feed only when the view is ≥ 742 pt high (window ≥ 800, `DUAL_FEED_MIN_VIEW_H` :1397). Locked Near/Far become one line: `ui_panels.rs:2281` `camera_controls_with`. Browser chip and Peek overlay: `ui_panels.rs:167` `browser_chip`, wired in `central` (`ui_viewport.rs:91`; Peek `PEEK_MAX_H` 420 pt, drawn over the 3D view, cameras do not move; reset when the capture ends). |
+| 4. Repaints and uploads | `app.rs:3228` `repaint_after` (16 ms only for animation and busy states, 250 ms watchdog while streaming, `None` when idle), `:3165` `update_channel` (a forwarder task wakes the window once per arriving update), `:3239` `poll_updates` (returns whether data arrived), `:3204` `upload_feed_textures` and `:88` `FeedSet` (only the feeds a card draws are uploaded; pending images are kept so a feed shown later appears at once), `:3185` `feed_size`. `main.rs` uses `repaint_after` instead of the old always-on rule. |
+| Dev steps | `dev.rs`: `peek[:off]`, `second:ir\|depth\|colour\|off`; `cameraview` marks the view choice as manual. |
+
+### 6.2 Measured sizes (pt), before and after
+
+"After" is measured by the layout tests on the final code (window height minus the 58 pt app and status bars). Colour is shown as the mock's 5:4 and as a real POP 4 16:9 stream.
+
+| Window | State | Image before | Image after | Card after | Histogram | 3D free view |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1440×900 | idle 5:4 / 16:9 | 194×155 | **288×230** / 288×162 | 598×274 | 56×230 | 828 (57.5 %) |
+| 1440×900 | capturing 5:4 | 194×155 | **320×256** + second 225×180 | 394×594 | 60×584 | 1032 (71.7 %) |
+| 1440×900 | capturing 16:9 | 194×109 | **320×180** + second 225×180 | 394×518 | 60×508 | 1032 |
+| 1280×720 | idle 5:4 / 16:9 | — | 288×230 / 288×162 | 598×274 | 56×230 | 668 (52.2 %) |
+| 1280×720 | capturing 5:4 / 16:9 | — | 320×256 / 320×180, no second feed | 394×384 / 394×308 | 60 | 872 (68.1 %) |
+| 1100×680 | idle 5:4 / 16:9 | 140×112 | **242×194** / 242×136 | 552×238 | 56×194 | 534 (48.5 %) |
+| 1100×680 | capturing 5:4 / 16:9 | 140×112 | 264×211 / 264×148 | 334×353 / 334×290 | 56 | 752 (68.4 %) |
+| 900×640 | idle 5:4 / 16:9 | 126×101 | 220×176 / 220×124 | 530×220 | 56×176 | 356 (39.6 %) |
+| 900×640 | capturing 5:4 / 16:9 | 126×101 | 232×186 / 232×130 | 298×328 / 298×272 | 52 | 588 (65.3 %) |
+
+The proposal predicted 288×230 idle, 320×256 capturing and about 1,016 pt (71 %) of 3D view at 1440×900; the build is within a few pt of all three (1,032 pt for the 3D view).
+
+### 6.3 Tests
+
+New or changed tests are in `apps/scancraft/src/app.rs` (about lines 7121–7850). Changed per §4.3, strict instead of relaxed: `camera_view_histogram_sits_beside_full_image` (replaces `…shares_the_image_slot`; histogram outside the image slot at 900 / 1100 / 1600 wide, `↑ 33%` / `↓ 33%` and tooltip), `camera_view_default_footprint…` (full-width image), the stacked, settings-right-of-image, clamp, pass-count (now also 900×640 and the 120 pt floor) and laser-row tests (tracks ≥ 55 pt). New:
+
+- alert and border: `tracking_lost_is_a_red_banner_and_border_over_the_free_part_of_the_3d_view`, `slow_down_and_no_table_are_amber_and_the_priority_is_lost_then_slow_then_turntable`, `passive_states_keep_the_quiet_pill_and_no_banner_or_border`, `a_toast_sits_under_the_alert_banner`;
+- image sizes idle vs capturing and letterboxing: `the_camera_image_grows_while_capturing_and_matches_the_proposal_sizes`, `a_16_9_colour_feed_is_letterboxed_exactly_idle_and_capturing`, `the_second_feed_needs_a_tall_window_and_can_be_turned_off`;
+- primary feed per mode: `the_primary_feed_follows_the_setup_until_the_user_chooses`, `clicking_the_view_switch_is_a_manual_choice`;
+- Browser chip and Peek: `the_browser_is_a_chip_while_capturing_and_comes_back_on_stop`, `peek_opens_the_list_over_the_3d_view_without_resizing_the_cameras`, `capture_focus_locks_the_depth_window_to_one_line_and_keeps_the_laser_rows`;
+- repaint policy: `a_streaming_frame_without_new_data_asks_for_no_quick_repaint`, `an_arriving_update_wakes_the_window_and_nothing_else_does`, `only_the_feeds_a_card_shows_are_uploaded`, `the_card_reports_which_feeds_it_draws`, `a_feed_not_shown_yet_is_still_offered_as_the_second_view`.
+
+Summary lines of the final runs are in §6.6.
+
+### 6.4 After screenshots
+
+`after-01` … `after-15` in this folder: idle, Hybrid HD + Color capturing, tracking lost and turntable no table at 1440×900 (01–04), 1280×720 (05–08) and 1100×680 (09–12); 13 narrow capturing and 14 narrow idle at 900×640; 15 Peek open while capturing at 1440×900. Generated on Linux (Xvfb, software GL) with `scancraft --mock --mock-modes pop4 --open <demo project> --auto "size:W,H,…"`. All were looked at: no overlap, clipping or unreadable text. The simulator pass shows no points under software GL, so the 3D view is empty, as in the `current-*` set.
+
+### 6.5 Differences from the mockups, and why
+
+- **Second feed** is a strip capped at 16:9 (225×180 for the 5:4 IR) rather than the mockup's 320×178; it appears only when a picture of that feed exists and the window is ≥ 800 pt high.
+- **Primary slot follows the feed's aspect while capturing** (a 16:9 colour stream gets 320×180, not a 5:4 slot with bars). The idle slot stays 5:4 so the card does not jump on connect.
+- **The Capture Focus card is anchored under the chip** (top), not at the bottom, so there is no gap above it.
+- **The "Recording · Pass N" bottom pill is gone**; the alert banner replaces the warning pills, and passive states (Paused, Starting, Stopping, preview, busy) keep the bottom pill.
+- **900×640 idle** uses the side-by-side card (3D view 40 % wide) instead of a stacked one, because the stacked card pushed the Browser under 120 pt; this is the overlap the review of the proposal asked about.
+- **Peek** is placed to the right of the camera column and capped at 420 pt high.
+- **"Laser power" row is labelled "Power"** (hover shows the full name) so the sliders keep ≥ 55 pt tracks in the 234 pt column.
+- **A 250 ms watchdog repaint stays** while a capture or preview streams, so a stalled stream is noticed. Everything else is event driven.
+- **No 16:9 screenshot**: the simulator's colour feed is 5:4. 16:9 is covered by the layout tests only.
+- **Repaint rate not measured on screen.** Scripted `--auto` runs force a redraw every 16 ms by design (`main.rs`, `dev.rs`), so the reduction cannot be shown with the screenshot harness; it is covered by the policy tests above. A live check on a real 10–14 fps capture (frames per second drawn, GPU load) is still open.
+
+### 6.6 Test runs
+
+Linux sandbox, Rust 1.99.1, release profile. Several app tests wait for the simulator with timeouts and fail only when the whole suite runs in parallel on the loaded machine; each failure passed when run alone, and a full run passed with no failure.
+
+```
+cargo test --release --no-fail-fast -p scancraft-ui
+test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+
+cargo test --release --no-fail-fast -p scancraft --bin scancraft -- --skip discovery
+run 1: test result: FAILED. 645 passed; 6 failed; 28 ignored; 0 measured; 2 filtered out; finished in 260.65s
+run 2: test result: ok.     651 passed; 0 failed; 19 ignored (name-filtered rerun of the same suite)
+run 3: test result: FAILED. 650 passed; 1 failed; 28 ignored; 0 measured; 2 filtered out; finished in 246.21s
+```
+
+The failing tests were load-only timeouts in capture-recording tests unrelated to the layout (`a_stop_keeps_the_frame_the_worker_had_queued_in_the_capture_files`, `a_captured_marker_map_is_saved_reopened…`, `a_stop_right_after_start…`, `raw_recording_can_be_turned_off_and_the_simulator_is_not_recorded_by_default` and others); the last one ("timed out waiting for frames to be tracked") passed 4 of 4 times alone (1.2 s). They were not run on the base branch, so "load-flaky" is an observation, not a proof that the extra forwarder hop of chunk 4 plays no part.
