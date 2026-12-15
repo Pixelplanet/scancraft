@@ -167,10 +167,21 @@ S1 <-> S3 0.094 deg / 0.575 mm, unchanged.
 
 ## 5. Verification
 
-See `/home/agent/job/result.md` for the commands and the pasted summary lines (final run at the
-end of the job). Test additions: 4 in `tests/thin_wall.rs`, 3 unit tests in `thin_wall.rs`, 1
-ignored real-data test (`tests/real_data_wall.rs`), 3 app tests, graph changes covered by
-`connects_inside_and_outside_scans_of_a_shell` and the real-data tests.
+Final code (`ab450ac` library, app unchanged since `3cdc9b1`):
+
+- `SCANCRAFT_ALIGN_DATA=<revo-shell-v1 list> cargo test --release --no-fail-fast -p scancraft-align -- --include-ignored --nocapture`:
+  lib 92 passed (base 89; +3 `thin_wall` unit tests), `real_data` 7 passed, `real_data_trim` 1,
+  `real_data_wall` 1 (new, ignored), `symmetric_plate` 3, `thin_wall` 4 (new), `turned_over_plate` 2; 0 failed.
+- `cargo test --release --no-fail-fast -p scancraft-synth`: lib 34 passed, 2 ignored, 0 failed; the
+  ignored `align_two_face` test (`--ignored`) passes; `synth_align` table in section 4.2.
+- `cargo test --release --no-fail-fast -p scancraft --bin scancraft -- --skip discovery`: 634 passed,
+  3 failed, 28 ignored in the full run; the 3 (`a_stop_keeps_the_frame_the_worker_had_queued_in_the_capture_files`,
+  `review_no_reprojection_on_ui`, `turntable_passes_with_feature_and_marker_tracking_record_...`) timed out
+  waiting for simulator frames while the machine was loaded and **pass alone** (3 passed, 69 s). An earlier
+  full run had one other load failure (`a_continued_pass_replays_each_session...`), also passing alone.
+- Test additions: 4 in `tests/thin_wall.rs`, 3 unit tests in `thin_wall.rs`, 1 ignored real-data
+  test, 3 app tests; graph changes are covered by `connects_inside_and_outside_scans_of_a_shell` and the
+  real-data tests.
 
 ## 6. Limits and open points
 
