@@ -1,0 +1,190 @@
+# Aligning the two faces of a thin wall that share no surface (2026-12-15)
+
+Branch `agent/j-20261215-205250-306a` from `agent/hybrid-color`. Scope: `crates/scancraft-align`
+(the through-wall search, the graph rule, synthetic sheets, tests), `apps/scancraft` (Align Pass /
+Align All state and wording), docs. Marker detection is untouched; the bottom passes' false marker
+detections are not used anywhere.
+
+## 1. The failure and the idea
+
+A thin bent shell (the owner's: a shallow V, about 190 x 165 mm, wall 3.7 mm) is scanned once from
+above and twice from below. The top pass sees only the top face, the bottom passes only the
+bottom face, the rim is barely scanned. Bottom onto bottom is Good, bottom onto top was Fair at
+score 0.004 and ambiguity 0.7: the two passes share no surface, and the ordinary search can only
+find a flank of one lying on a flank of the other.
+
+By hand it works: move the bottom points inwards along their normals by the thickness t
+(`p - t * n`, normal flipped) and run the ordinary search. That is now automatic, in
+`align_robust` and so in Align Pass and Align All.
+
+## 2. What changed (library)
+
+| Where | What |
+| --- | --- |
+| `crates/scancraft-align/src/thin_wall.rs` (new) | `ThinWallConfig`, `ThroughWall` (thickness, spread, both pairing fractions, how many of the thicknesses tried found it, `solid()`), `offset_inwards` (`p - n t`, normals flipped: the pose found for the offset cloud is also the pose of the real source), `find_poses` (feature + RANSAC + ICP per thickness 2 / 4 / 6.5 mm and per direction), `supporters`, `profile_thickness`, `settle_slide` |
+| `src/global.rs` `align_robust` (from the `let ordinary = finish(...)` line, about 680) | the ordinary result is computed as before; the wall path runs only when it is **not** Good, consistent and covering at least 0.6 of the pass, and its result replaces the ordinary one only when it is Good, scores at least 1.5 times the ordinary best, pairs at least 0.2 of both passes (and at least 0.6 when the ordinary result was Good and consistent); `RobustConfig::thin_wall: Option<ThinWallConfig>` (`None` switches it off) and `Candidate::through_wall` |
+| `src/quality.rs` | `match_surfaces` extracted; `weakest_motion` (the way a bent sheet slides along itself) and `contact_fraction`; `Shell::is_wall` takes 0.8-8 mm (`WALL_MIN_MM` / `WALL_MAX_MM`; it was 1-6 and refused a 6 mm wall that measures 6.1) |
+| `src/graph.rs` | `GraphEdge::through_wall`; in the tree an overlap outranks a through-wall edge (`priority`); a through-wall edge has to close its loops within 1 deg / 0.5 mm (`max_wall_cycle_*`, the ordinary limits are 3 deg / 5 mm) |
+| `src/synthetic.rs` | `thin_sheet`, `thin_sheet_passes` (V fold with a rounded crease and a curved shell, any wall thickness, top face only / bottom face only, noise along the line of sight and normals about 4 deg off as in `scancraft-synth`) |
+| `tests/thin_wall.rs`, `tests/real_data_wall.rs` (new) | the checks of section 4 |
+
+### How a wall hypothesis is judged
+
+1. For each start thickness (2 / 4 / 6.5 mm) and each direction: offset the source inwards, flip
+   its normals, run the coarse feature search and ICP against the target, move the pose back to
+   the real source.
+2. Keep the poses whose real faces measure as a wall (`Quality::wall()`: a narrow peak 0.8-8 mm
+   behind the target, no piercing) over at least 0.2 of both passes. `supporting` counts how many
+   of the three start thicknesses found the same pose (within 3 deg / 5 mm).
+3. **Thickness.** On a smooth shell pose and thickness trade off along the surface normal, so the
+   fit is not left to estimate it: `profile_thickness` holds the thickness at 0.8, 1.2, ... 8 mm,
+   fits the pose at each and takes the thickness whose pairs agree best (then 0.1 mm steps).
+4. **Slide.** On a fold the pose also slides along the crease without any pair noticing;
+   `settle_slide` moves along the weakest motion and takes the position where the passes' outlines
+   cover each other best (a narrow sideways window: a pass's edge must have the other face behind
+   it).
+5. **Two measures of the thickness must agree** (the thickness the pose was fitted with and the
+   median gap of the paired faces at the end, within 0.6 mm). This is the check that turned the
+   real S2 -> S1 from a confident wrong placement (6.46 mm wall, 7.9 mm off) into the right one
+   (2.84 mm, section 4.3). A slide that changes the thickness by more than 0.6 mm is refused.
+6. Only a **Good** wall result is offered. (An Uncertain one replaced the correct but weak overlap
+   of `perforated_grille_same_side`, a same-side pair with a regular hole pattern, before this
+   rule.)
+7. Candidates of one slide family are pruned to the best and its closest twin of the other
+   direction, so a slid copy is not reported as a rival, and the result is marked
+   `through_wall` with the measured thickness. The both-directions agreement and the ambiguity
+   ratio work as before.
+
+## 3. What the app shows (`apps/scancraft/src`)
+
+- **Align card (preview)**: the row "Found by: Through the wall" replaces "Runs"; the line "Placed
+  as the other side of a 3.7 mm wall" (`ui_panels.rs::through_wall_line`); the tooltip gives the
+  thickness, spread, the share paired in both directions and how many thicknesses found it and
+  says to check the result in the view / use Point Pairs (`through_wall_tip`). Accepting: "Aligned
+  Scan 2 as the other side of a 3.7 mm wall".
+- **Align All**: the same line in the pass rows, pair rows and the selected-pass card; the message
+  lists "placed as the other side of a wall: Pass (3.7 mm wall)" (`alignment.rs::Placement` /
+  `EdgeReport::through_wall`, `app_project.rs`).
+- **A weak through-wall placement stays a guess** (`PlacementDoubt::weak_wall`, saved as an
+  optional pass field with the wall, only valid while the pass is at the pose it was saved at):
+  found with one of three thicknesses only (`ThroughWall::solid`), or under half of a pass paired,
+  or not a Good fit. It is Fair, never Good, shown in the warning colour: "weak match through a
+  wall" / "Weak match through a wall · not a confident result", and the status says "Pass 2 is
+  placed through a wall on weak evidence · check it before Merge".
+- Wording: `docs/architecture/ui-wording.md`. Tests: `align_pass_through_a_wall_says_so_and_a_weak_one_stays_a_guess`,
+  `align_all_through_a_wall_keeps_the_thickness_and_a_weak_one_stays_a_guess`,
+  `a_through_wall_placement_round_trips_and_only_counts_at_the_pose_it_was_saved_with`.
+
+## 4. Measurements
+
+All numbers from release builds on the agent pool sandbox; the "base" is `agent/hybrid-color`
+(`d79bee9`'s parent) in a separate worktree and build directory.
+
+### 4.1 Synthetic thin sheets (`tests/thin_wall.rs`, analytic generators)
+
+Bottom pass (source) onto the top pass, no rim, 0.06 mm noise, normals about 4 deg off, `align_robust`
+with the default config. Base: the ordinary search is wrong on every one (the control
+`the_ordinary_search_does_not_find_the_wall_placement` runs `thin_wall: None` on the V fold: Good,
+consistent, 180 deg / 155 mm wrong, score 0.30 - flank on flank).
+
+| Scene | Wall | Rotation error | Displacement error | Measured thickness | Verdict | Ambiguous |
+| --- | --- | --- | --- | --- | --- | --- |
+| V fold | 2.0 mm | 0.00 deg | 0.03 mm | 1.97 | Good, consistent | no |
+| V fold | 3.7 mm | 0.00 deg | 0.11 mm | 3.71 | Good, consistent | no |
+| V fold | 6.0 mm | 0.00 deg | 0.33 mm | 6.12 | Good, consistent | no |
+| Dome | 2.0 mm | 0.01 deg | 0.04 mm | 1.98 | Good, consistent | no |
+| Dome | 3.7 mm | 0.02 deg | 0.13 mm | 3.74 | Good, consistent | no |
+| Dome | 6.0 mm | 0.07 deg | 0.27 mm | 6.16 | Good, consistent | no |
+
+Limits 1 deg / 1 mm / 0.3 mm thickness: all within (the 6 mm thickness is read 0.12-0.16 mm too thick
+by the pair median, inside 0.3). Two unrelated parts (dome bottom against the V fold's top):
+`through_wall` stays `None`, and the result is identical to `thin_wall: None` (an ordinary
+"Good" at score 0.008, which is the base's behaviour for that pair and is not changed here).
+The wall path costs 55-95 s per pair on these 58 k-point clouds when the ordinary search cannot
+settle (it adds nothing when the ordinary result is Good and consistent over most of the pass).
+
+### 4.2 `scancraft-synth` alignment scenes (`synth_align`, 15 passes, no truth isolation)
+
+Base against this branch, rotation / displacement error and verdict. Identical rows are listed
+once.
+
+| Scene (pass) | Base | This branch |
+| --- | --- | --- |
+| `shell_two_pass` (2) | 179.8 deg / 63.0 mm, Uncertain, ambiguous | **0.24 deg / 0.18 mm, Good**, ambiguous 0.81 |
+| `shell_three_pass` (3) | 180.0 deg / 89.5 mm, Uncertain | **0.15 deg / 0.13 mm, Good** |
+| `perforated_grille_same_side` | 0.05 deg / 0.11 mm, Uncertain | 0.05 deg / 0.11 mm, Uncertain (an intermediate version, with Uncertain wall results allowed, turned it into 179.9 deg / 40.6 mm: fixed by "only a Good wall result") |
+| `align_no_overlap`, `align_rim_trimmed`, `box_edges`, `flat_two_pass_offset`, `flat_two_pass_tilt`, `flat_vents`, `flat_vents_same_side`, `heldout_faces_a`, `heldout_faces_b`, `perforated_grille`, `plate_screws_bosses_ribs`, `shell_three_pass` (2) | unchanged | identical (same error, verdict and ambiguity) |
+
+Passes more than 5 deg off: 10 of 15 on the base, 8 of 15 now (the remaining ones are the known
+half turns of the plates and `shell_three_pass` 2, which are the same on the base).
+`cargo test --release -p scancraft-synth`: see section 5.
+
+### 4.3 The real Revo shell scans (`revo-shell-v1`)
+
+`real_data` (7 tests) and `real_data_trim` pass with their limits unchanged, and every
+marker-fit number is identical to the base: S1 <-> S3 0.272 deg / 0.632 mm and S2 <-> S3
+0.100 deg / 0.182 mm (reference S2), the trimmed-rim case unchanged (see section 5 for the final
+log). What is new is the S1 <-> S2 edge. S1 (outside) and S2 (inside) touch only along a
+barely scanned rim; on the base `align_robust` gives **Poor** (176 deg / 157 mm off, `Rejected(Poor)`
+in Align All) and S2 is placed through S3.
+
+`tests/real_data_wall.rs` (ignored, needs the set) runs `align_robust` on S2 -> S1 and S3 -> S1 with and
+without the wall path and compares with the built-in verified transform (which itself is
+1.2 deg / 2.7 mm from Revo's marker fit):
+
+| Pair | Wall path | Result | From the verified transform |
+| --- | --- | --- | --- |
+| S2 -> S1 | off (base) | Poor, no placement | 176 deg / 157 mm |
+| S2 -> S1 | on | Good, consistent, **through a 2.84 mm wall** (spread 0.08, pairs 0.84 / 0.86, 2 of 3 thicknesses), 117 s | **1.09 deg / 2.51 mm** (the Align All route through S3 is 1.15 deg / 2.67 mm) |
+| S3 -> S1 | off / on | Good, consistent, no wall path, identical | 0.25 deg / 1.53 mm |
+
+An early version of the path gave S2 -> S1 a Good, "solid" wall of 6.46 mm, 1.64 deg / 7.9 mm off:
+on this part the thickness profile has a broad valley (residual 0.24-0.25 mm from 3.2 to 4.8 mm) and
+the slide search moved the pose along the surface normal. The rule "the fitted and the measured
+thickness agree within 0.6 mm" removes it; the profile contrast (residual at +-1.2 mm over the
+minimum, 1.1-1.3 on every case, correct or not) does not separate the cases and is not used.
+In Align All (all `real_data` references S1, S2, S3, the fused clouds and the whole scene) the
+S1 -> S2 edge is now **Kept, Good, consistent** (score 0.49-0.52, both directions find the same pose
+to 0.001 mm) where the base had `Rejected(Poor)`, and it closes the loop S1-S3-S2 within the
+through-wall limit of 1 deg / 0.5 mm. The tree is unchanged (S1-S3 and S2-S3: an overlap outranks a
+through-wall edge), so every pose and every marker-fit number is identical to the base. The first
+version without these two graph rules put S1 and S2 1.2 deg / 2.3 mm off the marker fit through the
+through-wall edge and failed two `real_data` tests, and it made
+`connects_inside_and_outside_scans_of_a_shell` place pass 1 1.18 mm off through a wall measured
+4.0 mm instead of 3.0 mm; that test is why the loop limit is 0.5 mm.
+
+In `real_data_trim` (S1's rim trimmed, S2 as the reference) the S2 -> S1 edge is Good and consistent
+in both directions but `Rejected(Cycle)`: against the S2-S3-S1 route it is off by more than 1 deg /
+0.5 mm. S1 is placed exactly as on the base (`339.63, -127.02, 800.46`, through S3).
+
+Real-data tests, base against this branch (each passes on both): `real_data` 7 tests (base 541 s,
+now 770-1010 s: S1 <-> S2 now runs the wall search in each Align All, about 100 s each, on a loaded
+machine), `real_data_trim` 1, `symmetric_plate` 3, `turned_over_plate` 2. Marker-fit numbers
+(rotation / offset of the pose from the fit of Revo's shared markers), base = this branch:
+S1 <-> S3 0.272 deg / 0.632 mm (reference S2), 0.199 deg / 0.440 mm (fused clouds), 0.272 / 0.632
+(reference S3 and S1); S2 <-> S3 0.100 deg / 0.182 mm, 0.093 / 0.203 mm; whole-scene case
+S1 <-> S3 0.094 deg / 0.575 mm, unchanged.
+
+## 5. Verification
+
+See `/home/agent/job/result.md` for the commands and the pasted summary lines (final run at the
+end of the job). Test additions: 4 in `tests/thin_wall.rs`, 3 unit tests in `thin_wall.rs`, 1
+ignored real-data test (`tests/real_data_wall.rs`), 3 app tests, graph changes covered by
+`connects_inside_and_outside_scans_of_a_shell` and the real-data tests.
+
+## 6. Limits and open points
+
+- Pose and thickness trade off along the surface normal of a smooth shell. The two-measure
+  agreement and the outlines pin them on the synthetic sheets (which have a cut corner, an
+  off-centre crease or cubic terms to break the dome's and the wedge's symmetries; a perfectly
+  symmetric dome stays ambiguous) and on the real shell, but a sheet with no asymmetry at all and
+  no outline cannot be pinned: such a result would show as ambiguous, a guess in the app.
+- The owner's own data was not available: the tests are analytic sheets modelled on the brief
+  (shallow V, 190 x 165 mm, 3.7 mm) plus the real Revo shell. Please try the owner's three passes.
+- Time: 55-120 s per pair that needs the wall path on 60 k-point passes (parallel, `rayon`), on top
+  of the ordinary search. Nothing is added when the ordinary result is Good, consistent and covers
+  at least 0.6 of the pass.
+- Not done (tool ideas, docs only): AI alignment fallback, AI point placement, user alignment
+  tools (manual placement, flip 180 degrees, "two sides of a wall" pair, point picking) and point
+  cloud repair tools: `docs/open-issues.md` section 4.14 and `docs/architecture/ai-agent-tools.md`
+  section 2.5 (the flip request is also in section 2.10).

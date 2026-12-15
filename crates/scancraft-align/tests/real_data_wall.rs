@@ -61,6 +61,20 @@ fn the_thin_wall_path_on_the_real_shell_scans() {
                         off.offset_mm,
                         start.elapsed().as_secs_f32()
                     );
+                    if with && name == "S2 -> S1" {
+                        // Inside against outside, sharing only a barely scanned rim: the ordinary search
+                        // finds nothing (Poor). Through the wall it must find the part's own wall (3.0-3.2 mm
+                        // between the faces, 2.8 measured) and sit where the verified transform puts S2
+                        // (that one is itself 1.2 deg / 2.7 mm from Revo's markers).
+                        let wall = r.best.through_wall.expect("S2 -> S1 is placed through its wall");
+                        assert!((2.5..=3.5).contains(&wall.thickness_mm), "wall {:.2} mm", wall.thickness_mm);
+                        assert!(off.rotation_deg < 2.0 && off.offset_mm < 4.0, "{:.2} deg / {:.2} mm from the verified transform", off.rotation_deg, off.offset_mm);
+                        assert!(wall.solid());
+                    }
+                    if name == "S3 -> S1" {
+                        // They share a good part of their surface: the wall path leaves it alone.
+                        assert!(r.best.through_wall.is_none() && off.rotation_deg < 1.0 && off.offset_mm < 3.0);
+                    }
                     for c in r.candidates.iter().take(12) {
                         let off = Agreement::between(&c.alignment.transform, &truth, &probe(&source.pass.points, 3000));
                         eprintln!("    candidate: score {:.3}, {:?}, through the wall {:?}, {:.2} deg / {:.2} mm from the verified transform", c.score(), c.alignment.quality.verdict(), c.through_wall.map(|w| (w.thickness_mm, w.supporting)), off.rotation_deg, off.offset_mm);
