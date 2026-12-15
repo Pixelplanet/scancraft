@@ -1387,7 +1387,9 @@ pub fn pipeline_with(config: &ScanConfig, min_mm: f32, max_mm: f32, options: &Pi
         TurntableMode::HandheldFreeform | TurntableMode::Auto => depth,
         TurntableMode::TurntableContinuous | TurntableMode::TurntableStep => {
             let mut filter = TurntableFilter::new(depth, options.turntable.clone());
-            if matches!(config.tracking, TrackingMode::Marker | TrackingMode::GlobalMarker) && filter.pose_led() {
+            if matches!(config.tracking, TrackingMode::Feature | TrackingMode::Color) {
+                filter = filter.require_visible_support();
+            } else if filter.pose_led() {
                 filter.defer_lines();
             }
             Box::new(filter)

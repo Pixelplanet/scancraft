@@ -296,6 +296,11 @@ pub struct TurntableFilter {
     crop_from_table: Option<scancraft_core::Transform>,
     pool: Vec<Vec3>,
     pooled_frames: usize,
+    /// Feature/Color passes need a visible support surface before discarding points.
+    require_support: bool,
+    /// A pass that started without a reliable region keeps the same uncropped geometry
+    /// throughout, including after the tracker has built a model from it.
+    uncropped: bool,
     /// Held scanner: sensor_then <- sensor_now since the region was found
     /// ([`DepthSource::set_sensor_motion`]); `None`: not measured (no table markers).
     motion: Option<scancraft_core::Transform>,
@@ -374,6 +379,8 @@ impl TurntableFilter {
             crop_from_table: None,
             pool: Vec::new(),
             pooled_frames: 0,
+            require_support: false,
+            uncropped: false,
             motion: None,
             object_region: None,
             reckon: DeadReckonedPose::new(),
@@ -394,6 +401,11 @@ impl TurntableFilter {
             pending_probe: VecDeque::new(),
             pending_anchor: false,
         }
+    }
+
+    pub(crate) fn require_visible_support(mut self) -> Self {
+        self.require_support = true;
+        self
     }
 
     pub fn defer_lines(&mut self) {
@@ -879,9 +891,12 @@ impl DepthSource for TurntableFilter {
         self.inner.splits_fusion()
     }
 
-    /// The points of a cut of the depth image that lie in the capture volume (`None` while the
-    /// volume is not estimated yet).
+    /// Back-projects a depth cut into the capture volume once it is estimated. An uncropped
+    /// pass uses the inner depth source directly.
     fn cloud_of_depth(&self, depth: &scancraft_core::DepthMap) -> Option<PointCloud> {
+        if self.uncropped {
+            return self.inner.cloud_of_depth(depth);
+        }
         let region = self.region?;
         let cloud = self.inner.cloud_of_depth(depth)?;
         let mut kept = PointCloud::new();
@@ -1096,6 +1111,9 @@ impl TurntableFilter {
 
     fn filter_geometry(&mut self, geometry: FrameGeometry) -> Option<FrameGeometry> {
         self.measured_disc = None;
+        if self.uncropped {
+            return Some(geometry);
+        }
         if self.region.is_none() {
             let step = (geometry.cloud.len() / 6000).max(1);
             self.pool.extend(geometry.cloud.points.iter().step_by(step).map(|p| Vec3::from(p.position)));
@@ -1103,7 +1121,7 @@ impl TurntableFilter {
             if self.pooled_frames < self.config.init_frames.max(1) {
                 return None;
             }
-            let estimate = estimate_region_detailed(&self.pool, &self.config);
+            let estimate = estimate_region_detailed(&self.pool, &self.config, self.require_support);
             self.radius_floor_mm = estimate.as_ref().filter(|_| self.config.radius_mm.is_none())
                 .map(|e| (e.extent_mm * self.config.radius_factor + self.config.auto_margin_mm).min(self.config.max_radius_mm));
             self.disc_radius_mm = estimate.as_ref().and_then(|e| e.disc_radius_mm);
@@ -1132,6 +1150,11 @@ impl TurntableFilter {
                     } else {
                         self.pending_anchor = true;
                     }
+                }
+                None if self.require_support => {
+                    self.uncropped = true;
+                    log::warn!("turntable: no confident table or platter under the object; capturing without a turntable crop");
+                    return Some(geometry);
                 }
                 None => {
                     log::warn!("turntable: no table plane with an object on it found yet");
@@ -1383,10 +1406,10 @@ struct RegionEstimate {
 
 /// Finds the turntable plane and the object on it in pooled sensor-frame points.
 pub fn estimate_region(points: &[Vec3], config: &TurntableConfig) -> Option<TurntableRegion> {
-    estimate_region_detailed(points, config).map(|e| e.region)
+    estimate_region_detailed(points, config, true).map(|e| e.region)
 }
 
-fn estimate_region_detailed(points: &[Vec3], config: &TurntableConfig) -> Option<RegionEstimate> {
+fn estimate_region_detailed(points: &[Vec3], config: &TurntableConfig, require_support: bool) -> Option<RegionEstimate> {
     if points.len() < 500 {
         return None;
     }
@@ -1405,7 +1428,14 @@ fn estimate_region_detailed(points: &[Vec3], config: &TurntableConfig) -> Option
         seed: 0x9e37_79b9,
         ..PlaneSearch::default()
     };
-    let plane = refine_plane(points, ransac_plane(&sample, None, &search)?.plane, &[INLIER_MM; 2])?;
+    let candidate = ransac_plane(&sample, None, &search)?;
+    if require_support && (!candidate.preferred || candidate.inliers < 50 || candidate.inliers * 10 < sample.len()) {
+        return None;
+    }
+    let plane = refine_plane(points, candidate.plane, &[INLIER_MM; 2])?;
+    if require_support && plane.normal.z < config.min_up {
+        return None;
+    }
     let normal = plane.normal;
     let mut offset = -plane.d;
 
@@ -1506,6 +1536,36 @@ fn estimate_region_detailed(points: &[Vec3], config: &TurntableConfig) -> Option
         }
     }
 
+    if require_support {
+        // The object's foot must approach the support, with a two-dimensional patch of
+        // that support visible around it. A plane fitted through rows on separate walls
+        // can point up and have points above it, without supporting the object.
+        // The lowest visible surface can be above the contact, for example on a
+        // rounded foot seen from above.
+        let base: Vec<_> = object.iter().filter(|(_, h)| *h <= margin + 20.0).map(|(p, _)| flat(*p)).collect();
+        if base.len() < 10 {
+            return None;
+        }
+        let foot = base.iter().sum::<Vec2>() / base.len() as f32;
+        let radius = base.iter().map(|p| p.distance(foot)).fold(0.0, f32::max) + 25.0;
+        let support: Vec<_> = points.iter()
+            .filter(|p| (normal.dot(**p) - offset).abs() <= INLIER_MM)
+            .map(|&p| flat(p) - foot)
+            .filter(|p| p.length_squared() <= radius * radius)
+            .collect();
+        if support.len() < 30 || support.iter().filter(|p| p.length_squared() <= 25.0_f32.powi(2)).take(5).count() < 5 {
+            return None;
+        }
+        let mean = support.iter().sum::<Vec2>() / support.len() as f32;
+        let (xx, yy, xy) = support.iter().map(|p| *p - mean).fold((0.0, 0.0, 0.0), |(xx, yy, xy), p| {
+            (xx + p.x * p.x, yy + p.y * p.y, xy + p.x * p.y)
+        });
+        let minor_variance = (xx + yy - (xx - yy).hypot(2.0 * xy)) / (2.0 * support.len() as f32);
+        if minor_variance < 25.0 {
+            return None;
+        }
+    }
+
     // 4. Cylinder around the object. Its axis is the turntable's: when the disc itself was
     //    found (step 3), fit its rim circle and centre the cylinder there — the object
     //    centroid can sit 10-25 mm off the axis, and an off-axis cylinder, cropped in the
@@ -1522,6 +1582,9 @@ fn estimate_region_detailed(points: &[Vec3], config: &TurntableConfig) -> Option
     let mut tops: Vec<f32> = object.iter().map(|(_, h)| *h).collect();
     tops.sort_by(f32::total_cmp);
     let top = tops[(tops.len() * 98 / 100).min(tops.len() - 1)];
+    if require_support && top <= margin + 5.0 {
+        return None;
+    }
     // On the disc's true axis the object's radial extent is rotation-invariant, so a tight
     // factor suffices — and it matters: the generous factor's cylinder (extent 115 mm →
     // 198 mm radius in the simulator scene) sweeps the static wall behind the turntable
@@ -2237,8 +2300,32 @@ mod tests {
     }
 
     #[test]
+    fn a_box_face_without_a_visible_table_keeps_uncropped_geometry() {
+        let config = TurntableConfig::default();
+        for tilt in [0.0, 22.0_f32.to_radians()] {
+            let rotation = Quat::from_rotation_x(-tilt);
+            let mut cloud = PointCloud::new();
+            for (depth, width, height) in [(230.0, 48, 38), (460.0, 155, 110)] {
+                for x in (-width..=width).step_by(2) {
+                    for z in (-height..=height).step_by(2) {
+                        let p = rotation * Vec3::new(x as f32, depth, z as f32);
+                        cloud.points.push(scancraft_core::Point3D::new(p.to_array()));
+                    }
+                }
+            }
+            let mut filter = TurntableFilter::new(Box::new(OnDeviceDepth::new(200.0, 600.0)), config.clone()).require_visible_support();
+            for _ in 1..config.init_frames {
+                let _ = filter.filter_geometry(FrameGeometry { cloud: cloud.clone(), depth: None, depth_cropped: false });
+            }
+            let geometry = filter.filter_geometry(FrameGeometry { cloud: cloud.clone(), depth: None, depth_cropped: false });
+            assert!(filter.region().is_none(), "tilt {tilt}: {:?}", filter.region());
+            assert_eq!(geometry.expect("geometry without a table").cloud.len(), cloud.len());
+        }
+    }
+
+    #[test]
     fn region_keeps_only_the_object() {
-        let mut filter = TurntableFilter::new(Box::new(OnDeviceDepth::new(150.0, 600.0)), TurntableConfig::default());
+        let mut filter = TurntableFilter::new(Box::new(OnDeviceDepth::new(150.0, 600.0)), TurntableConfig::default()).require_visible_support();
         for i in 0..2 {
             assert!(filter.process(&frame(i, 0.0)).is_none(), "still pooling");
         }
