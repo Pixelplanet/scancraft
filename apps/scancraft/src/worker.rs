@@ -1804,9 +1804,10 @@ mod tests {
         let live = Arc::new(LiveAiState::with_backend(Arc::new(BrokenBackend)));
         let (send, frames) = mpsc::channel(2);
         let (ui, mut updates) = mpsc::channel(2);
-        let tracker = new_tracker(&worker_config());
+        let worker = WorkerConfig { max_mm: 450.0, ..worker_config() };
+        let tracker = new_tracker(&worker);
         rt.spawn(scan_worker(
-            frames, ui, worker_config(), config, tracker, Arc::new(AtomicBool::new(false)),
+            frames, ui, worker, config.clone(), tracker, Arc::new(AtomicBool::new(false)),
             live, Some((capture.clone(), 0)), MarkerPlan::default(),
         ));
         let mut frame = SensorFrame::new(1, 66);
@@ -1818,8 +1819,20 @@ mod tests {
             tokio::time::timeout(std::time::Duration::from_secs(5), updates.recv()).await.unwrap().unwrap()
         });
         assert_eq!(update.turntable_state, Some(scancraft_pipeline::TurntableState::NoSupport));
+        let mut last = update;
+        for i in 2..=6 {
+            let frame = MockDevice::scan_frame(&config, &MockMotion::default(), i);
+            last = rt.block_on(async {
+                send.send(frame).await.unwrap();
+                tokio::time::timeout(std::time::Duration::from_secs(5), updates.recv()).await.unwrap().unwrap()
+            });
+            assert!(!last.auto_turntable, "late support must not discard the tracked pass");
+        }
+        assert_eq!(last.turntable_state, Some(scancraft_pipeline::TurntableState::Cropped));
         let capture = capture.lock().unwrap();
-        assert!(capture.record.captures[0].events.iter().any(|e| e.what == "Turntable: no table found, keeping the whole view"));
+        let events = &capture.record.captures[0].events;
+        assert_eq!(events.iter().filter(|e| e.what == "Turntable: no table found, keeping the whole view").count(), 1);
+        assert!(events.iter().any(|e| e.what == "Turntable: found support, cropping subsequent frames"));
     }
 
     impl Harness {

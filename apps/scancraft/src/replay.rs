@@ -609,7 +609,7 @@ pub fn replay_pass_tuned(dir: &std::path::Path, id: u32, which: ReplayFrames, tu
                 None => pipeline.process(&frame, &mut tracker),
             };
             history.observe(frame.frame_index, status.as_ref());
-            if !was_volume && pipeline.selects_volume() {
+            if config.turntable_mode == scancraft_driver::TurntableMode::Auto && !was_volume && pipeline.selects_volume() {
                 eprintln!("Auto selected Turntable at device time {} ms", frame.timestamp_ms);
                 history = crate::worker::PoseHistory::new();
                 depth_history.clear();
