@@ -237,3 +237,92 @@ accepts the next start. Compare Hybrid Feature with the LED off and check the sa
 both with a visible platter and with the platter outside the frame. Check Color tracking with
 white fill and Marker/Global Marker RGB texture capture with the white LED off on supported
 Wi-Fi and USB paths.
+
+## Follow-up
+
+The owner saw **Scanning Distance 250–500 mm** in Revo Scan 6 while the Hybrid HD + Color DSP log
+sent `0x707 200 600`. ScanCraft keeps its existing 200–600 mm device and host capture window.
+
+The Scan stage now shows a vertical distance histogram beside the live Camera View. It bins up
+to 1,024 distance samples into 32 bins, caches the result for the frame, and shows the shares of
+valid samples below and above the scale. Preview uses the scanner's existing Full-field depth
+stream. Capture samples on-device depth before the live AI mask, or samples triangulated laser
+points before the turntable crop. Hybrid and VCSEL use a separate small rectified stereo image
+with a 130–1000 mm diagnostic search. That search feeds the display and leaves capture and fusion
+at their configured range. The display says “No depth samples” when none are available. Firmware
+and laser matching can discard returns before they reach the app.
+[Histogram](../../apps/scancraft/src/distance_histogram.rs#L60) ·
+[Stereo telemetry](../../apps/scancraft/src/worker.rs#L312) ·
+[Camera View](../../apps/scancraft/src/ui_viewport.rs)
+
+The 250–500 mm scale uses the owner's reference edges at 250, 290, 350, 400, 460 and 500 mm.
+The 200–600 mm scale uses 200, 250, 350, 400, 500 and 600 mm, retaining 350 and 400 mm as
+the internal marks. Other scales use the reference band's proportions.
+
+The owner confirmed that Revo's turntable settings drive the accessory. ScanCraft's Feature and
+Color modes decide on automatic turntable support at the first usable geometry frame.
+An uncropped pass uses the same dense frame preparation, IMU prior, registration and fusion as
+handheld. Marker modes keep their pooled initialization. The simulator regression removes table
+and platter returns, keeps moving objects visible, and supplies the same 12 frames to handheld
+and turntable pipelines. It checks each tracking state, keyframe and pose for Feature and Color.
+On `dd5f560` the serial comparison failed because the turntable pipeline withheld the first frame.
+[Mode setup](../../crates/scancraft-pipeline/src/lib.rs#L1427) ·
+[Simulator regression](../../crates/scancraft-pipeline/tests/mock_turntable.rs#L524)
+
+The five-package release command above passed 426 tests with 5 ignored and 3 filtered.
+
+| Target | Release summary |
+| --- | --- |
+| scancraft-color | `test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.12s` |
+| scancraft-driver | `test result: ok. 61 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 7.26s` |
+| scancraft-driver-revopoint | `test result: ok. 168 passed; 0 failed; 2 ignored; 0 measured; 1 filtered out; finished in 56.01s` |
+| scancraft-pipeline | `test result: ok. 80 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 3.95s` |
+| Pipeline mock turntable | `test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 56.78s` |
+| Pipeline turntable table markers | `test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 25.50s` |
+| scancraft-slam | `test result: ok. 69 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.93s` |
+
+App checks ran with `cargo test --release --no-fail-fast -p scancraft <filter> -- --skip discovery`.
+
+| App filter | Release summary |
+| --- | --- |
+| `hybrid_depth_window` | `test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 657 filtered out; finished in 0.08s` |
+| `preset` | `test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 656 filtered out; finished in 0.03s` |
+| `the_shown_vcsel_range` | `test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 657 filtered out; finished in 0.00s` |
+| `turntable_passes_with_feature_and_marker_tracking` | `test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 657 filtered out; finished in 57.12s` |
+| `distance` | `test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 655 filtered out; finished in 0.00s` |
+| `camera_inset` | `test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 656 filtered out; finished in 0.03s` |
+
+### Simulator stereo timing
+
+The Hybrid simulator rendered a 300 mm plane with a 640×512 speckle pair and four-phase
+fringes. The release timing used four Rayon threads and alternated windows for 20 timed frames
+each after two warm-up frames per window.
+
+| Window | Median ms/frame | Min–max ms/frame |
+| --- | ---: | ---: |
+| 250–500 mm | 77.6 | 71.9–113.2 |
+| 200–600 mm | 85.9 | 76.9–107.1 |
+
+The wider search added 8.3 ms per frame at the median, about 11% on this sandbox. The timing
+covers the full-resolution stereo call. The display estimator runs separately.
+
+```sh
+RAYON_NUM_THREADS=4 cargo test --release --no-fail-fast -p scancraft-hybrid \
+  measure_capture_windows -- --ignored --nocapture
+```
+
+[Timing fixture](../../crates/scancraft-hybrid/src/lib.rs#L290)
+
+### Live display check
+
+The Linux release build and Clippy completed. Clippy reported existing warnings. The separate
+Hybrid and driver-template release run passed 9 tests with 1 ignored timing fixture. A simulator run through the new `shotdistance` step produced screenshots in live
+preview and active capture. On the 250–500 mm scale the preview showed 49% too near, and the
+capture frame showed 45% too near. A second preview with Hybrid HD + Color selected showed
+the 200, 250, 350, 400, 500 and 600 mm marks.
+
+```sh
+scancraft --mock --auto 'size:1400,900,stage:scan,shotdistance:preview.png,start,shotdistance:capture.png,stop,quit'
+```
+
+[Automation step](../../apps/scancraft/src/dev.rs)
