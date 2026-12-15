@@ -29,7 +29,10 @@
 //!   (moves one face as its handle does), `resetcleaning` (the shown passes), `strays` (Remove
 //!   Strays on the shown passes, in one step), `keepwhole:<pass id>` (Keep Whole Pass of an
 //!   automatic isolation that is not sure);
-//!   `shotdistance:<path>` waits for live distance samples and saves a screenshot of the Scan stage.
+//!   `shotdistance:<path>` waits for live distance samples and saves a screenshot of the Scan stage;
+//!   `cameraview:<ir|depth|color>` switches the Camera View tab;
+//!   `tracking:<lost|slow|ok|clear>` overrides the live tracking state for screenshots;
+//!   `turntable:<nosupport|clear>` overrides the turntable support banner for screenshots.
 //!   real scanners: `discover`, `connect[:<text>]` (the first discovered device whose model name or
 //!   transport description contains the text, case-insensitive, e.g. `connect:usb`,
 //!   `connect:simulat`; without text the selected one, real scanners are listed before the
@@ -170,6 +173,9 @@ pub struct Script {
     waiting_for_shot: Option<String>,
     /// Pointer events still to inject, one per frame (`drag`).
     pub pending_input: VecDeque<egui::Event>,
+    /// Script-only overrides applied after `poll_updates` for deterministic UI screenshots.
+    tracking_override: Option<scancraft_slam::TrackingState>,
+    turntable_override: Option<scancraft_pipeline::TurntableState>,
 }
 
 impl Script {
@@ -210,7 +216,7 @@ impl Script {
                 _ => list.push(part),
             }
         }
-        Script { steps: list.into(), cooldown: 60, waiting_for_shot: None, pending_input: VecDeque::new() }
+        Script { steps: list.into(), cooldown: 60, waiting_for_shot: None, pending_input: VecDeque::new(), tracking_override: None, turntable_override: None }
     }
 
     pub fn active(&self) -> bool {
@@ -238,7 +244,38 @@ impl Script {
         self.pending_input.push_back(button(false));
     }
 
+    fn apply_overrides(&self, app: &mut ScanCraftApp) {
+        if let Some(state) = self.tracking_override {
+            match app.tracking.as_mut() {
+                Some(status) => status.state = state,
+                None => {
+                    app.tracking = Some(scancraft_slam::TrackingStatus {
+                        state,
+                        current_pose: Default::default(),
+                        inliers: 0,
+                        rmse_mm: 0.0,
+                        total_points_fused: 0,
+                        visibility_conflict: 0.0,
+                        keyframe: None,
+                        relocalized: false,
+                        pose_without_points: false,
+                        laser_calibrating: false,
+                        laser_faint: false,
+                        laser_progress: None,
+                        room_light: false,
+                        too_fast_to_fuse: false,
+                        locating: false,
+                    });
+                }
+            }
+        }
+        if let Some(state) = self.turntable_override {
+            app.turntable_state = Some(state);
+        }
+    }
+
     pub fn tick(&mut self, app: &mut ScanCraftApp, ctx: &egui::Context) {
+        self.apply_overrides(app);
         if let Some(path) = &self.waiting_for_shot {
             let shot = ctx.input(|i| {
                 i.raw.events.iter().find_map(|e| match e {
@@ -667,6 +704,32 @@ impl Script {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
                 self.waiting_for_shot = Some(arg.to_string());
             }
+            "cameraview" => {
+                match arg.to_ascii_lowercase().as_str() {
+                    "ir" => app.inset_view = crate::app::InsetView::Ir,
+                    "depth" => app.inset_view = crate::app::InsetView::Depth,
+                    "color" | "colour" => app.inset_view = crate::app::InsetView::Color,
+                    other => eprintln!("auto: cameraview {other}?"),
+                }
+            }
+            "tracking" => {
+                match arg.to_ascii_lowercase().as_str() {
+                    "lost" => self.tracking_override = Some(scancraft_slam::TrackingState::Lost),
+                    "slow" => self.tracking_override = Some(scancraft_slam::TrackingState::Slow),
+                    "ok" | "tracking" => self.tracking_override = Some(scancraft_slam::TrackingState::Tracking),
+                    "clear" | "off" | "none" => self.tracking_override = None,
+                    other => eprintln!("auto: tracking {other}?"),
+                }
+                self.apply_overrides(app);
+            }
+            "turntable" => {
+                match arg.to_ascii_lowercase().as_str() {
+                    "nosupport" | "notable" => self.turntable_override = Some(scancraft_pipeline::TurntableState::NoSupport),
+                    "clear" | "off" | "none" => self.turntable_override = None,
+                    other => eprintln!("auto: turntable {other}?"),
+                }
+                self.apply_overrides(app);
+            }
             "newtab" => app.new_tab(),
             "open" => app.open_project(std::path::PathBuf::from(arg)),
             // The open tool's primary button (Apply / Fill / Make Solid …).
@@ -835,7 +898,7 @@ fn step_gate_holds(app: &mut ScanCraftApp, input_pending: bool, capturing: bool,
         || app.proposal_pending()
         || app.device_op_pending()
         || (next == "shotdistance" && (!(app.previewing || capturing) || !app.distance_histogram.as_ref().is_some_and(|h| h.has_samples())))
-        || (capturing && !matches!(next, "wait" | "shot" | "shotdistance" | "stop" | "drag" | "liveai" | "liveclick" | "liveexclude" | "livebox" | "livereset" | "scansetup" | "closesetup" | "setupscroll" | "hover"))
+        || (capturing && !matches!(next, "wait" | "shot" | "shotdistance" | "stop" | "drag" | "liveai" | "liveclick" | "liveexclude" | "livebox" | "livereset" | "scansetup" | "closesetup" | "setupscroll" | "hover" | "cameraview" | "tracking" | "turntable"))
 }
 
 #[cfg(test)]
@@ -880,5 +943,22 @@ mod tests {
         }
         assert!(!app.settings.live_ai_segment);
         assert!(!app.live_ai.is_enabled());
+    }
+
+    #[test]
+    fn scan_state_screenshot_steps_work_during_capture() {
+        let mut app = crate::app::ScanCraftApp::new(std::sync::Arc::new(tokio::runtime::Runtime::new().unwrap()), crate::app::StartConnection::None, None);
+        for step in ["cameraview", "tracking", "turntable"] {
+            assert!(!super::step_gate_holds(&mut app, false, true, step), "{step} should run during capture");
+        }
+        let ctx = eframe::egui::Context::default();
+        let mut script = Script::new("cameraview:color,tracking:lost,turntable:nosupport");
+        while script.active() {
+            script.cooldown = 0;
+            script.tick(&mut app, &ctx);
+        }
+        assert_eq!(app.inset_view, crate::app::InsetView::Color);
+        assert_eq!(app.tracking.as_ref().map(|s| s.state), Some(scancraft_slam::TrackingState::Lost));
+        assert_eq!(app.turntable_state, Some(scancraft_pipeline::TurntableState::NoSupport));
     }
 }
