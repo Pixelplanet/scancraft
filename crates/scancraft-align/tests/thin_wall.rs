@@ -11,7 +11,7 @@
 
 use glam::Vec3;
 use scancraft_align::synthetic::{thin_sheet_passes, SheetKind};
-use scancraft_align::{align_robust, PassCloud, RobustConfig, Verdict};
+use scancraft_align::{align_robust, PassCloud, RobustConfig, ThinWallConfig, Verdict};
 use scancraft_core::Transform;
 
 /// (rotation error in degrees, RMS displacement over the pass in mm) against the truth.
@@ -87,4 +87,71 @@ fn unrelated_parts_are_not_placed_through_a_wall() {
         (Err(_), Err(_)) => {}
         (w, o) => panic!("the thin-wall path changed whether there is a placement: {} / {}", w.is_ok(), o.is_ok()),
     }
+}
+
+/// The expensive refinement runs once per hypothesis, not once per thickness and direction that
+/// found the same placement: the six coarse poses of a V fold (three thicknesses, two directions)
+/// agree within the supporters' limits in each direction, so fewer than six are refined, and the
+/// result is as good as ever.
+#[test]
+fn the_refinement_runs_once_per_distinct_pose() {
+    let (top, bottom, pose) = thin_sheet_passes(SheetKind::VFold, 3.7, 0.06, 4.0, 11);
+    let r = align_robust(&bottom, &top, &RobustConfig::default()).expect("aligned");
+    let search = r.wall_search.as_ref().expect("the wall search ran");
+    eprintln!("poses {} walls {} distinct {} polished {}", search.poses.len(), search.walls, search.distinct, search.polished);
+    assert!(search.walls >= 5, "premise: the thicknesses and directions find a wall {} times", search.walls);
+    assert!(search.polished < search.walls, "{} of {} refined: a pose found again was refined again", search.polished, search.walls);
+    assert_eq!(search.polished, search.distinct.min(ThinWallConfig::default().polish));
+    let (rot, mm) = error(&r.transform(), &pose, &bottom);
+    assert!(rot < 1.0 && mm < 1.0, "{rot:.2} deg {mm:.2} mm");
+    assert!(r.best.through_wall.is_some());
+}
+
+/// The ordinary search finding nothing at all (every feature run fails) is no reason not to try
+/// the wall: a smooth opposite-face pair has no shared surface for the features to find. Here the
+/// ordinary feature grid is made far too coarse to find anything.
+#[test]
+fn a_wall_pair_is_placed_when_the_ordinary_search_finds_nothing() {
+    for kind in [SheetKind::VFold, SheetKind::Dome] {
+        let (top, bottom, pose) = thin_sheet_passes(kind, 3.7, 0.06, 4.0, 11);
+        let coarse = RobustConfig { voxel_factors: vec![40.0], ..RobustConfig::default() };
+        let ordinary = align_robust(&bottom, &top, &RobustConfig { thin_wall: None, ..coarse.clone() });
+        assert!(ordinary.is_err(), "premise: the ordinary search finds nothing, {:?}", ordinary.map(|r| r.verdict()));
+        let r = align_robust(&bottom, &top, &coarse).unwrap_or_else(|e| panic!("{kind:?}: not placed: {e}"));
+        let (rot, mm) = error(&r.transform(), &pose, &bottom);
+        eprintln!("{kind:?}: {rot:.2} deg {mm:.2} mm, {:?}", r.best.through_wall);
+        assert!(rot < 1.0 && mm < 1.0, "{kind:?}: {rot:.2} deg, {mm:.2} mm from the truth");
+        let tw = r.best.through_wall.expect("through the wall");
+        assert!((tw.thickness_mm - 3.7).abs() < 0.3, "{tw:?}");
+        assert_eq!(r.verdict(), Verdict::Good);
+    }
+}
+
+/// Only refined placements are offered: with a single refinement the result list holds nothing
+/// beyond the family of the one that was refined.
+#[test]
+fn only_refined_wall_placements_are_offered() {
+    let (top, bottom, _) = thin_sheet_passes(SheetKind::VFold, 3.7, 0.06, 4.0, 11);
+    let config = RobustConfig { thin_wall: Some(ThinWallConfig { polish: 1, ..ThinWallConfig::default() }), ..RobustConfig::default() };
+    let r = align_robust(&bottom, &top, &config).expect("aligned");
+    let probe: Vec<Vec3> = scancraft_align::probe(&bottom.points, 1000);
+    let best = r.best.alignment.transform;
+    for c in r.candidates.iter().chain(&r.alternatives).filter(|c| c.through_wall.is_some()) {
+        let a = scancraft_align::Agreement::between(&best, &c.alignment.transform, &probe);
+        assert!(a.within(6.0, 10.0), "an unrefined wall placement {a:?} away is offered");
+    }
+}
+
+/// The thicknesses that "support" a placement are counted at the pose it ended at, after the
+/// refinement and the slide, not at the coarse pose it started from.
+#[test]
+fn the_supporters_are_counted_at_the_final_pose() {
+    let (top, bottom, _) = thin_sheet_passes(SheetKind::Dome, 3.7, 0.06, 4.0, 12);
+    let config = RobustConfig::default();
+    let r = align_robust(&bottom, &top, &config).expect("aligned");
+    let search = r.wall_search.as_ref().expect("the wall search ran");
+    let tw = r.best.through_wall.expect("through the wall");
+    let probe: Vec<Vec3> = scancraft_align::probe(&bottom.points, 1000);
+    let recount = scancraft_align::thin_wall::supporters(&r.best.alignment.transform, &search.poses, &probe, &ThinWallConfig::default());
+    assert_eq!(tw.supporting, recount);
 }

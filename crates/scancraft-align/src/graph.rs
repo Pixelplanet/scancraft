@@ -102,6 +102,9 @@ pub struct GraphEdge {
     /// The pair was placed as the two faces of a thin wall that share no surface
     /// ([`crate::thin_wall`]).
     pub through_wall: Option<crate::thin_wall::ThroughWall>,
+    /// The thin-wall search was run for this pair ([`measure_edges`] runs it only where the
+    /// ordinary results leave the pair's passes unconnected).
+    pub wall_search: bool,
     pub state: EdgeState,
 }
 
@@ -124,6 +127,7 @@ impl GraphEdge {
                 consistent: false,
                 ambiguity: None,
                 through_wall: None,
+                wall_search: false,
                 state: EdgeState::Rejected(Rejection::Failed(e)),
             },
             Ok(r) => {
@@ -149,6 +153,7 @@ impl GraphEdge {
                     consistent: r.consistent,
                     ambiguity: r.ambiguity,
                     through_wall: r.best.through_wall,
+                    wall_search: false,
                     state,
                 }
             }
@@ -264,10 +269,86 @@ pub fn align_all(passes: &[PassCloud], reference: usize, config: &GraphConfig) -
 }
 
 /// Every pair `i < j` aligned with [`align_robust`] (`i` moved onto `j`), in parallel.
+///
+/// Two phases. The ordinary search runs for every pair. The thin-wall search ([`crate::thin_wall`],
+/// about as costly as the ordinary one and refined on top) runs only where it is needed to connect
+/// passes: for the pairs between groups of passes that the settled ordinary edges leave apart
+/// ([`wall_search_groups`]), and for each such pair of groups only until one pair is placed Good.
+/// Unrelated or already connected pairs (most of the n(n-1)/2 pairs of a project) never pay for it;
+/// a through-wall edge between passes that are connected anyway is not looked for.
 pub fn measure_edges(passes: &[PassCloud], config: &GraphConfig) -> Vec<GraphEdge> {
     let n = passes.len();
     let pairs: Vec<(usize, usize)> = (0..n).flat_map(|i| (i + 1..n).map(move |j| (i, j))).collect();
-    pairs.par_iter().map(|&(i, j)| GraphEdge::new(i, j, align_robust(&passes[i], &passes[j], &config.robust), config)).collect()
+    let Some(wall) = &config.robust.thin_wall else {
+        return pairs.par_iter().map(|&(i, j)| GraphEdge::new(i, j, align_robust(&passes[i], &passes[j], &config.robust), config)).collect();
+    };
+    let ordinary = RobustConfig { thin_wall: None, ..config.robust.clone() };
+    let mut edges: Vec<GraphEdge> = pairs.par_iter().map(|&(i, j)| GraphEdge::new(i, j, align_robust(&passes[i], &passes[j], &ordinary), config)).collect();
+    let groups = wall_search_groups(&edges, n, wall.settled_contact);
+    let searched: Vec<Vec<(usize, GraphEdge)>> = groups
+        .par_iter()
+        .map(|group| {
+            let mut done = Vec::new();
+            for &k in group {
+                let (i, j) = (edges[k].from, edges[k].to);
+                let mut edge = GraphEdge::new(i, j, align_robust(&passes[i], &passes[j], &config.robust), config);
+                edge.wall_search = true;
+                // The groups of passes are connected by this pair: the others of the group are not needed.
+                let connects = edge.accepted() && edge.verdict == Verdict::Good && edge.consistent;
+                done.push((k, edge));
+                if connects {
+                    break;
+                }
+            }
+            done
+        })
+        .collect();
+    for (k, edge) in searched.into_iter().flatten() {
+        edges[k] = edge;
+    }
+    edges
+}
+
+/// The pairs worth a thin-wall search, grouped by the two groups of passes they would connect
+/// (indices into `edges`, the best ordinary score first within a group).
+///
+/// A pair's ordinary edge is *settled* when it is Good, found the same way both ways and covers at
+/// least `settled_contact` of the moving pass: [`align_robust`] needs no wall search for it. The
+/// settled edges join the passes into groups; a pair inside a group is connected anyway, and only
+/// a pair between two groups can add a connection.
+pub fn wall_search_groups(edges: &[GraphEdge], n: usize, settled_contact: f32) -> Vec<Vec<usize>> {
+    let settled = |e: &GraphEdge| e.transform.is_some() && e.verdict == Verdict::Good && e.consistent && e.quality.contact() >= settled_contact;
+    let mut group: Vec<usize> = (0..n).collect();
+    fn root(group: &mut [usize], mut k: usize) -> usize {
+        while group[k] != k {
+            group[k] = group[group[k]];
+            k = group[k];
+        }
+        k
+    }
+    for e in edges.iter().filter(|e| settled(e)) {
+        let (a, b) = (root(&mut group, e.from), root(&mut group, e.to));
+        group[a.max(b)] = a.min(b);
+    }
+    let mut by_pair: Vec<((usize, usize), Vec<usize>)> = Vec::new();
+    for (k, e) in edges.iter().enumerate().filter(|(_, e)| !settled(e)) {
+        let (a, b) = (root(&mut group, e.from), root(&mut group, e.to));
+        if a == b {
+            continue;
+        }
+        let key = (a.min(b), a.max(b));
+        match by_pair.iter_mut().find(|(g, _)| *g == key) {
+            Some((_, ks)) => ks.push(k),
+            None => by_pair.push((key, vec![k])),
+        }
+    }
+    by_pair
+        .into_iter()
+        .map(|(_, mut ks)| {
+            ks.sort_by(|&a, &b| edges[b].score.total_cmp(&edges[a].score));
+            ks
+        })
+        .collect()
 }
 
 /// Spanning tree over the accepted edges: per pass its (parent, edge) and `reference <- pass`.
@@ -347,6 +428,7 @@ pub fn solve_graph(passes: &[PassCloud], reference: usize, mut edges: Vec<GraphE
         }
         let mut checks = Vec::new();
         let mut bad_edges: Vec<Vec<usize>> = Vec::new();
+        let wall_edge: Vec<bool> = edges.iter().map(|e| e.through_wall.is_some()).collect();
         for (k, e) in edges.iter_mut().enumerate().filter(|(_, e)| e.state == EdgeState::Kept) {
             if tree.poses[e.from].is_none() || tree.poses[e.to].is_none() {
                 e.state = EdgeState::Unreached;
@@ -354,8 +436,11 @@ pub fn solve_graph(passes: &[PassCloud], reference: usize, mut edges: Vec<GraphE
             }
             let predicted = tree.relative(e.from, e.to);
             let residual = Agreement::between(&e.transform.unwrap_or_default(), &predicted, &probes[e.from]);
-            let closed = if e.through_wall.is_some() { residual.within(config.max_wall_cycle_rotation_deg, config.max_wall_cycle_offset_mm) } else { residual.within(config.max_cycle_rotation_deg, config.max_cycle_offset_mm) };
             let (path, on_path) = tree.path(e.from, e.to);
+            // A loop with a placement through a wall anywhere on it (the closing edge or a tree
+            // edge) is only as good as that edge, whose pose and thickness trade off: the tight limits.
+            let through_wall = e.through_wall.is_some() || on_path.iter().any(|&k| wall_edge[k]);
+            let closed = if through_wall { residual.within(config.max_wall_cycle_rotation_deg, config.max_wall_cycle_offset_mm) } else { residual.within(config.max_cycle_rotation_deg, config.max_cycle_offset_mm) };
             if !closed {
                 bad_edges.push(on_path.into_iter().chain([k]).collect());
             }
@@ -433,8 +518,69 @@ mod tests {
             consistent: true,
             ambiguity: None,
             through_wall: None,
+            wall_search: false,
             state: EdgeState::Kept,
         }
+    }
+
+    /// An ordinary edge that covers `contact` of the moving pass, Good or not.
+    fn measured(from: usize, to: usize, score: f32, contact: f32, verdict: Verdict) -> GraphEdge {
+        let mut e = edge(from, to, Transform::default(), score);
+        e.quality = Quality { overlap: contact, ..Quality::NONE };
+        e.verdict = verdict;
+        e
+    }
+
+    /// Passes 0-1-2 are joined by settled edges, 3-4 by another; every other pair is poor. The
+    /// thin-wall search is only worth running for the pairs between the two groups, the pair with
+    /// the best ordinary score first, and never for a pair inside a group (connected anyway:
+    /// pair 0-2 here, or the unrelated pairs of a big project).
+    #[test]
+    fn the_wall_search_is_planned_only_for_pairs_between_groups_of_passes() {
+        let settled = |a, b| measured(a, b, 0.5, 0.7, Verdict::Good);
+        let poor = |a, b, score| measured(a, b, score, 0.05, Verdict::Poor);
+        let edges = vec![settled(0, 1), settled(1, 2), poor(0, 2, 0.4), settled(3, 4), poor(0, 3, 0.1), poor(0, 4, 0.3), poor(1, 3, 0.2), poor(1, 4, 0.05), poor(2, 3, 0.25), poor(2, 4, 0.15)];
+        let groups = wall_search_groups(&edges, 5, 0.6);
+        assert_eq!(groups.len(), 1, "{groups:?}");
+        let pairs: Vec<(usize, usize)> = groups[0].iter().map(|&k| (edges[k].from, edges[k].to)).collect();
+        assert_eq!(pairs, vec![(0, 4), (2, 3), (1, 3), (2, 4), (0, 3), (1, 4)], "best ordinary score first, nothing from inside a group");
+        // Everything settled: nothing to search. A covering of only 0.3 is no settled edge: that
+        // pair is searched (the ordinary placement may be two flanks lying on each other).
+        let all = vec![settled(0, 1), settled(1, 2), measured(0, 2, 0.9, 0.9, Verdict::Poor)];
+        assert!(wall_search_groups(&all, 3, 0.6).is_empty());
+        let weak = vec![measured(0, 1, 0.5, 0.3, Verdict::Good), settled(1, 2)];
+        assert_eq!(wall_search_groups(&weak, 3, 0.6), vec![vec![0]]);
+        // Two pairs of groups are searched independently.
+        let two = vec![settled(0, 1), poor(0, 2, 0.1), poor(1, 2, 0.2), poor(0, 3, 0.1), poor(1, 3, 0.1), settled(2, 3), poor(0, 4, 0.1), poor(2, 4, 0.1)];
+        let groups = wall_search_groups(&two, 5, 0.6);
+        assert_eq!(groups.len(), 3, "{groups:?}");
+    }
+
+    /// A tree edge placed through a wall is only as good as its pose, which trades off with the
+    /// thickness: a loop it is on has to close within the tight limits, whichever edge closes it.
+    #[test]
+    fn a_loop_through_a_wall_tree_edge_closes_within_the_tight_limits() {
+        let cloud = PassCloud { points: synthetic::object(4.0), ..Default::default() };
+        let passes = vec![cloud; 3];
+        let truth: Vec<Transform> = (0..3).map(|k| rigid(Quat::from_rotation_z(0.5 * k as f32), Vec3::new(30.0 * k as f32, -5.0, 2.0 * k as f32))).collect();
+        let rel = |a: usize, b: usize| compose(&truth[b].inverse(), &truth[a]);
+        let off = |t: Transform| compose(&rigid(Quat::IDENTITY, Vec3::new(2.0, 0.0, 0.0)), &t);
+        let wall = crate::thin_wall::ThroughWall { thickness_mm: 3.7, spread_mm: 0.1, fraction: 0.9, reverse_fraction: 0.9, supporting: 3, tried: 3 };
+        let build = |wall_error: bool| {
+            // The wall edge 0-1 (Good, in the tree), the ordinary Good edge 1-2 and an ordinary
+            // Fair edge 0-2 that closes the loop (exact).
+            let mut e01 = edge(0, 1, if wall_error { off(rel(0, 1)) } else { rel(0, 1) }, 0.6);
+            e01.through_wall = Some(wall);
+            let mut e02 = edge(0, 2, rel(0, 2), 0.5);
+            e02.verdict = Verdict::Fair;
+            solve_graph(&passes, 0, vec![e01, edge(1, 2, rel(1, 2), 0.5), e02], &GraphConfig::default())
+        };
+        let exact = build(false);
+        assert_eq!(exact.edge(0, 2).map(|e| e.state.clone()), Some(EdgeState::Kept), "{:?}", exact.cycles);
+        let off_by_2mm = build(true);
+        assert_eq!(off_by_2mm.edge(0, 1).map(|e| e.state.clone()), Some(EdgeState::Tree));
+        let closing = off_by_2mm.edge(0, 2).expect("measured");
+        assert_eq!(closing.state, EdgeState::Rejected(Rejection::Cycle), "a loop through a wall edge 2 mm off must not pass the ordinary 5 mm limit: {:?}", off_by_2mm.cycles);
     }
 
     #[test]
@@ -443,7 +589,7 @@ mod tests {
         assert_eq!(good.verdict(), Verdict::Good);
         let best = crate::global::Candidate { alignment: crate::Alignment { transform: Transform::default(), quality: good }, reverse: good, voxel_mm: 4.0, reversed: false, fine: crate::quality::FineMatch::NONE, reverse_fine: crate::quality::FineMatch::NONE, fine_grazing: crate::quality::FineMatch::NONE, reverse_fine_grazing: crate::quality::FineMatch::NONE, symmetry: None, outline: None, through_wall: None };
         // What align_robust returns when only one direction was run.
-        let found = || Ok(RobustAlignment { best, candidates: vec![best], alternatives: Vec::new(), agreement: None, consistency: Consistency::Unconfirmed, reverse_check: None, consistent: false, agreeing: 1, ambiguity: None });
+        let found = || Ok(RobustAlignment { best, candidates: vec![best], alternatives: Vec::new(), agreement: None, consistency: Consistency::Unconfirmed, reverse_check: None, consistent: false, agreeing: 1, ambiguity: None, wall_search: None });
         let one_way = GraphConfig { robust: RobustConfig { both_directions: false, ..Default::default() }, ..Default::default() };
         assert_eq!(GraphEdge::new(0, 1, found(), &one_way).state, EdgeState::Kept);
         // Both directions run and the other one found nothing: not confirmed.
@@ -457,7 +603,7 @@ mod tests {
         let candidate = |transform| crate::global::Candidate { alignment: crate::Alignment { transform, quality: good }, reverse: good, voxel_mm: 4.0, reversed: false, fine: crate::quality::FineMatch::NONE, reverse_fine: crate::quality::FineMatch::NONE, fine_grazing: crate::quality::FineMatch::NONE, reverse_fine_grazing: crate::quality::FineMatch::NONE, symmetry: None, outline: None, through_wall: None };
         let best = candidate(transform);
         let ambiguity = rival.map(|ratio| crate::global::Ambiguity { rival: candidate(compose(&rigid(Quat::from_rotation_x(std::f32::consts::PI), Vec3::ZERO), &transform)), ratio, agreement: Agreement { rotation_deg: 180.0, offset_mm: 40.0 } });
-        let found = RobustAlignment { best, candidates: vec![best], alternatives: Vec::new(), agreement: None, consistency: Consistency::Unconfirmed, reverse_check: None, consistent: false, agreeing: 1, ambiguity };
+        let found = RobustAlignment { best, candidates: vec![best], alternatives: Vec::new(), agreement: None, consistency: Consistency::Unconfirmed, reverse_check: None, consistent: false, agreeing: 1, ambiguity, wall_search: None };
         Ok(found)
     }
 
@@ -661,9 +807,10 @@ mod tests {
         eprintln!("align_all: {:?}", t0.elapsed());
         for e in &result.edges {
             eprintln!(
-                "edge {}->{}: {:?}, {:?}, score {:.3}, agreement {:?}, wall {:?}, through {:?}, forward {:?}",
+                "edge {}->{} (wall search {}): {:?}, {:?}, score {:.3}, agreement {:?}, wall {:?}, through {:?}, forward {:?}",
                 e.from,
                 e.to,
+                e.wall_search,
                 e.state,
                 e.verdict,
                 e.score,
@@ -680,6 +827,9 @@ mod tests {
             eprintln!("cycle {:?}: {:?}, closed {}", c.passes, c.residual, c.closed);
         }
         assert!(result.connected(), "unconnected {:?}", result.unconnected);
+        // Passes 0-2 and 1-2 are settled edges: the pair 0-1 is connected anyway and never pays
+        // for the thin-wall search.
+        assert!(result.edges.iter().all(|e| !e.wall_search), "a wall search ran for a connected pair");
         for k in 1..3 {
             let truth = object_poses[k].inverse();
             let found = result.poses[k].expect("placed");
