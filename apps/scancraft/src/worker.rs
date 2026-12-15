@@ -797,6 +797,9 @@ pub async fn scan_worker_in(
         let can_scene = can_split && !volume;
         // Scene basis: the depth cut to the object, fused while the tracker registers the whole frame.
         let mut fuse_depth: Option<DepthMap> = None;
+        // What this frame is registered on: `Some(true)` the cut depth (the object only),
+        // `Some(false)` the whole depth, `None` nothing (held for the AI).
+        let mut registers_cut: Option<bool> = Some(false);
         let raw_depth = if ai_on { frame.depth.clone() } else { None };
         if let Some(d) = raw_depth.as_ref() {
             if depth_history.len() == 24 {
@@ -841,12 +844,7 @@ pub async fn scan_worker_in(
                     }
                     model_basis = track_basis_after(model_basis, basis);
                     let replaces = crate::worker::cut_replaces_depth(basis, volume);
-                    if last_cut_replaces == Some(false) && replaces {
-                        if let Ok(mut t) = tracker.lock() {
-                            t.reset_support_history();
-                        }
-                    }
-                    last_cut_replaces = Some(replaces);
+                    registers_cut = Some(replaces);
                     if replaces {
                         frame.depth = Some(cut);
                     } else {
@@ -859,18 +857,15 @@ pub async fn scan_worker_in(
                     // The mask of a track-only frame is old or doubtful: it steers an object-only
                     // track, and says nothing about who moves.
                     let replaces = crate::worker::cut_replaces_depth(basis, volume);
-                    if last_cut_replaces == Some(false) && replaces {
-                        if let Ok(mut t) = tracker.lock() {
-                            t.reset_support_history();
-                        }
-                    }
-                    last_cut_replaces = Some(replaces);
+                    registers_cut = Some(replaces);
                     if replaces {
                         frame.depth = Some(cut);
                     }
                 }
                 Gate::Hold => {
                     hold_for_ai = true;
+                    // Registers nothing: the basis in force is unchanged.
+                    registers_cut = None;
                     if can_scene {
                         detector.forget();
                         if !detector_matters {
@@ -893,6 +888,14 @@ pub async fn scan_worker_in(
             }
         } else {
             ai.step(frame.frame_index, frame.timestamp_ms, None);
+        }
+        // The registration support of an earlier basis says nothing about this one (the object
+        // only against the whole scene): the tracker starts its rolling limit afresh on a change,
+        // also when the mask comes on mid-pass or goes off again.
+        if basis_changed(&mut last_cut_replaces, registers_cut) {
+            if let Ok(mut t) = tracker.lock() {
+                t.reset_support_history();
+            }
         }
 
         let previews = scancraft_core::prof::span("worker.previews");
@@ -1296,6 +1299,18 @@ pub(crate) fn cut_replaces_depth(basis: TrackBasis, selects_volume: bool) -> boo
     }
 }
 
+/// Whether the depth a frame is registered on changed from what the frames before were registered
+/// on (`registers_cut`: `Some(true)` the cut depth, `Some(false)` the whole depth, `None` a frame
+/// that registers nothing, which changes nothing). The tracker's rolling support limit then
+/// starts afresh: the object alone gives far fewer surfels than the scene, and the other way round.
+/// `last` is updated. The first frame of a pass is not a change. Shared by the worker and the replay.
+pub(crate) fn basis_changed(last: &mut Option<bool>, registers_cut: Option<bool>) -> bool {
+    let Some(now) = registers_cut else { return false };
+    let changed = last.is_some_and(|before| before != now);
+    *last = Some(now);
+    changed
+}
+
 /// The poses the tracker found for recent frames, for placing an older live mask on a newer
 /// frame. The worker and the replay both build it through [`PoseHistory::observe`], so a replay
 /// predicts the same warps as the live run did.
@@ -1498,6 +1513,24 @@ pub async fn preview_worker(mut frames: mpsc::Receiver<PreviewFrame>, ui: mpsc::
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_support_baseline_restarts_on_every_change_of_what_is_registered() {
+        use super::basis_changed;
+        let mut last = None;
+        // The first frame of a pass is no change.
+        assert!(!basis_changed(&mut last, Some(false)));
+        assert!(!basis_changed(&mut last, Some(false)));
+        // The mask comes on mid-pass (the cut replaces the depth), from frames that were whole.
+        assert!(basis_changed(&mut last, Some(true)));
+        assert!(!basis_changed(&mut last, Some(true)));
+        // Held frames register nothing and change nothing.
+        assert!(!basis_changed(&mut last, None));
+        assert!(!basis_changed(&mut last, Some(true)));
+        // And back: whole depth again after masked frames (the mask turned off, or a scene basis).
+        assert!(basis_changed(&mut last, Some(false)));
+        assert!(basis_changed(&mut last, Some(true)));
+    }
+
     use super::*;
 
     /// A preparer that does nothing, for the feed's ordering.

@@ -1159,6 +1159,9 @@ impl PassPipeline {
             .filter(|&(_, t)| frame.timestamp_ms > t && (frame.timestamp_ms - t) as f32 <= timing.max_gap_ms)
             .map(|(p, t)| depth_timing::surface_speed(&p, &hint.pose, &geometry.cloud, (frame.timestamp_ms - t) as f64));
         tracker.set_frame_context(frame.frame_index, frame.timestamp_ms, false);
+        // A tracker that is locating registers nothing track-only: the frame waits like any other
+        // and the next marker pose places it, which is what ends locating (`Tracker::register`).
+        let was_locating = tracker.is_locating();
         let mut status = tracker.register_track_only(&geometry.cloud, geometry.depth.as_ref(), Some(hint));
         if tracker.has_model() || stored.is_some() {
             // Before the model starts (the first frame waits), `register_track_only` did nothing.
@@ -1175,7 +1178,9 @@ impl PassPipeline {
         // Moving this fast, the frame is followed but will not be fused (`place_pending`): say so
         // (also before the model starts, when the state is still `Idle`).
         status.too_fast_to_fuse = status.state != TrackingState::Lost && speed.is_some_and(|v| v > timing.max_fusion_mm_s);
-        if status.state == TrackingState::Lost {
+        // A frame the tracker refused (its marker pose jumped, too little support) is not placed
+        // again later; the locating no-op above is no refusal.
+        if status.state == TrackingState::Lost && !was_locating {
             return status;
         }
         self.pending.push(depth_timing::PendingDepth {

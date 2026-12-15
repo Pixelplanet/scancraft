@@ -248,15 +248,9 @@ mod tests {
         (stored, last)
     }
 
-    /// [`run`] with the scanner's pose `truth` and each frame's depth image `depth(t)`; also
-    /// returns the keyframes the waiting frames became (frame index, keyframe id).
-    #[allow(clippy::type_complexity)]
-    fn run_truth(
-        truth: fn(u64) -> Transform,
-        depth: &dyn Fn(f64) -> DepthMap,
-        timing: Option<DepthTiming>,
-    ) -> (Vec<(f32, f64)>, Option<scancraft_slam::TrackingStatus>, Vec<(u64, u64)>) {
-        let mut pipeline = crate::PassPipeline {
+    /// A pass of on-device depth with the scanner's pose `truth` handed out as fixed poses.
+    fn timing_pipeline(truth: fn(u64) -> Transform, timing: Option<DepthTiming>) -> crate::PassPipeline {
+        crate::PassPipeline {
             depth: Box::new(crate::OnDeviceDepth::new(150.0, 600.0)),
             pose: Some(Box::new(TruePose(truth))),
             color: None,
@@ -270,7 +264,18 @@ mod tests {
             previous_fixed: None,
             deferred_keyframes: Vec::new(),
             distance_samples_mm: None,
-        };
+        }
+    }
+
+    /// [`run`] with the scanner's pose `truth` and each frame's depth image `depth(t)`; also
+    /// returns the keyframes the waiting frames became (frame index, keyframe id).
+    #[allow(clippy::type_complexity)]
+    fn run_truth(
+        truth: fn(u64) -> Transform,
+        depth: &dyn Fn(f64) -> DepthMap,
+        timing: Option<DepthTiming>,
+    ) -> (Vec<(f32, f64)>, Option<scancraft_slam::TrackingStatus>, Vec<(u64, u64)>) {
+        let mut pipeline = timing_pipeline(truth, timing);
         // Every frame fused is stored (a slow turn moves less than the default keyframe step).
         let config = scancraft_slam::TrackerConfig { keyframe_translation_mm: 0.01, keyframe_rotation_rad: 1e-4, ..Default::default() };
         let mut tracker = scancraft_slam::Tracker::with_config(config);
@@ -288,6 +293,46 @@ mod tests {
         tracker.flush();
         let stored = tracker.keyframes().iter().map(|k| (k.pose.translation.x, 0.0)).collect();
         (stored, last, pipeline.take_deferred_keyframes())
+    }
+
+    #[test]
+    fn a_locating_tracker_is_placed_by_the_first_marker_pose_with_deferred_depth() {
+        // Continue Pass / Same Position with Full-field HD + Marker over USB: the tracker holds
+        // the model and locates; the marker pose of a frame is the lock. The frame must wait for
+        // the next pose like any other (it used to return at once because the tracker said
+        // Lost while locating, so nothing was ever placed and locating never ended).
+        fn pose_40(t: u64) -> Transform {
+            slide(t as f64, 40.0)
+        }
+        let mut pipeline = timing_pipeline(pose_40, Some(DepthTiming::pop4_usb()));
+        let config = scancraft_slam::TrackerConfig { keyframe_translation_mm: 0.01, keyframe_rotation_rad: 1e-4, ..Default::default() };
+        let mut tracker = scancraft_slam::Tracker::with_config(config);
+        let frame_at = |i: u64| {
+            let t = 1000 + i * 160;
+            let mut frame = scancraft_core::SensorFrame::new(i, t);
+            frame.depth = Some(render(&slide(t as f64 + 16.0, 40.0)));
+            frame
+        };
+        for i in 0..4 {
+            pipeline.process(&frame_at(i), &mut tracker);
+        }
+        pipeline.flush_deferred(&mut tracker);
+        tracker.flush();
+        let before = tracker.keyframes().len();
+        assert!(before >= 3, "{before} keyframes before");
+        assert!(tracker.begin_locating());
+        pipeline.start_locating(&tracker);
+        let mut states = Vec::new();
+        for i in 4..10 {
+            let status = pipeline.process(&frame_at(i), &mut tracker).expect("a status");
+            states.push((status.state, status.locating));
+        }
+        pipeline.flush_deferred(&mut tracker);
+        tracker.flush();
+        assert!(!tracker.is_locating(), "the marker pose located the tracker: {states:?}");
+        assert!(tracker.keyframes().len() > before, "tracking resumed and stored frames: {states:?}");
+        assert_ne!(states.last().unwrap().0, scancraft_slam::TrackingState::Lost, "{states:?}");
+        assert!(pipeline.take_deferred_keyframes().iter().any(|&(frame, _)| frame >= 4), "frames after the lock became keyframes");
     }
 
     #[test]

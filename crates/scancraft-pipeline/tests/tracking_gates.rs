@@ -332,3 +332,30 @@ fn color_relocation_is_refused_when_rgb_pose_contradicts_geometry() {
     tracker.flush();
     assert!(tracker.take_frame_fusion().is_empty());
 }
+
+/// A small part (or a live AI mask on the object, or a turntable crop) leaves a few hundred
+/// valid pixels of the 640 x 512 map: the absolute support floor follows what the frame can give.
+fn check_small_masked_part_starts_and_tracks(tracking: TrackingMode) {
+    let config = handheld_config(tracking);
+    let motion = handheld_motion();
+    let mut pipeline = scancraft_pipeline::pipeline_for(&config, 150.0, 450.0).expect("pipeline");
+    let mut tracker = Tracker::with_config(TrackerConfig { fusion_voxel_mm: 0.8, ..TrackerConfig::default() });
+    tracker.report_fusion_frames(true);
+    let mut limits = Vec::new();
+    for i in 1..=10u64 {
+        let mut frame = MockDevice::scan_frame(&config, &motion, i);
+        frame.color = None;
+        keep_center_patch(&mut frame, 36, 36);
+        let status = pipeline.process(&frame, &mut tracker).expect("masked part status");
+        assert_ne!(status.state, TrackingState::Lost, "{tracking:?} masked frame {i}: {status:?}");
+        assert!(tracker.has_model(), "{tracking:?} masked frame {i}: the small part starts the model");
+        limits.push(tracker.registration_limit());
+    }
+    assert!(tracker.keyframes().len() >= 2, "{tracking:?}: the small part was tracked and keyframed");
+    assert!(limits.iter().all(|&l| l < 300), "{tracking:?}: the floor follows the valid share, not 300: {limits:?}");
+}
+
+#[test]
+fn feature_small_masked_part_starts_the_model_and_tracks() {
+    check_small_masked_part_starts_and_tracks(TrackingMode::Feature);
+}
