@@ -5,6 +5,7 @@ members = [
     "crates/scancraft-driver",
     "crates/scancraft-driver-revopoint",
     "crates/scancraft-driver-template",
+    "crates/scancraft-driver-metrox",
     "crates/scancraft-render",
     "crates/scancraft-ui",
     "crates/scancraft-slam",
@@ -37,6 +38,7 @@ scancraft-core = { path = "crates/scancraft-core" }
 scancraft-driver = { path = "crates/scancraft-driver" }
 scancraft-driver-revopoint = { path = "crates/scancraft-driver-revopoint" }
 scancraft-driver-template = { path = "crates/scancraft-driver-template" }
+scancraft-driver-metrox = { path = "crates/scancraft-driver-metrox" }
 scancraft-render = { path = "crates/scancraft-render" }
 scancraft-ui = { path = "crates/scancraft-ui" }
 scancraft-slam = { path = "crates/scancraft-slam" }
