@@ -548,7 +548,8 @@ fn table_free_feature_and_color_follow_the_same_poses_as_handheld() {
         let mut handheld = scancraft_pipeline::pipeline_for(&config, 150.0, 600.0).unwrap();
         let config = ScanConfig { turntable_mode: TurntableMode::TurntableContinuous, ..config };
         let mut turntable = scancraft_pipeline::pipeline_for(&config, 150.0, 600.0).unwrap();
-        let tracker = || Tracker::with_config(TrackerConfig { imu_to_sensor: Some(Quat::IDENTITY), ..Default::default() });
+        // Match the POP 4 firmware, which supplies no active IMU prior.
+        let tracker = Tracker::new;
         let (mut h, mut t) = (tracker(), tracker());
         let preparer = turntable.preparer(false).expect("on-device depth preparer");
         let mut tracked = 0;

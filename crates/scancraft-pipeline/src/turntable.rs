@@ -51,6 +51,14 @@ impl Default for TurntableConfig {
     }
 }
 
+/// Whether turntable capture has established support for a crop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurntableState {
+    Pending,
+    Cropped,
+    NoSupport,
+}
+
 /// The capture volume, in the (static) sensor frame.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TurntableRegion {
@@ -299,9 +307,11 @@ pub struct TurntableFilter {
     pooled_frames: usize,
     /// Feature/Color passes need a visible support surface before discarding points.
     require_support: bool,
-    /// A pass that started without a reliable region keeps the same uncropped geometry
-    /// throughout, including after the tracker has built a model from it.
+    /// Handheld geometry is passed through while support is unconfirmed.
     uncropped: bool,
+    retry_frames: usize,
+    retry_start_rotation: Option<glam::Quat>,
+    retry_stopped: bool,
     uncropped_distances_mm: Option<Vec<f32>>,
     /// Held scanner: sensor_then <- sensor_now since the region was found
     /// ([`DepthSource::set_sensor_motion`]); `None`: not measured (no table markers).
@@ -383,6 +393,9 @@ impl TurntableFilter {
             pooled_frames: 0,
             require_support: false,
             uncropped: false,
+            retry_frames: 0,
+            retry_start_rotation: None,
+            retry_stopped: false,
             uncropped_distances_mm: None,
             motion: None,
             object_region: None,
@@ -705,7 +718,17 @@ impl DepthSource for TurntableFilter {
     }
 
     fn sensor_static(&self) -> bool {
-        !self.uncropped && (!self.require_support || self.region.is_some())
+        true
+    }
+
+    fn turntable_state(&self) -> Option<TurntableState> {
+        Some(if self.region.is_some() {
+            TurntableState::Cropped
+        } else if self.uncropped {
+            TurntableState::NoSupport
+        } else {
+            TurntableState::Pending
+        })
     }
 
     fn sample_uncropped_distances(&mut self) {
@@ -742,6 +765,10 @@ impl DepthSource for TurntableFilter {
             self.pending_anchor = self.region.is_some();
             return;
         };
+        if self.require_support && self.region.is_none() && self.reckon.lost == 0 && !self.reckon.unconfirmed {
+            let start = *self.retry_start_rotation.get_or_insert(pose.rotation);
+            self.retry_stopped |= start.angle_between(pose.rotation).to_degrees() >= 30.0;
+        }
         // Cumulative turn about the capture axis (for radius growth), from clean tracking
         // steps only; a jump (loss, re-location, reset) re-syncs without accumulating.
         if self.reckon.lost == 0 && !self.reckon.unconfirmed {
@@ -1135,17 +1162,28 @@ impl TurntableFilter {
         if let Some(samples) = &mut self.uncropped_distances_mm {
             *samples = crate::sample_point_distances(&geometry.cloud);
         }
-        if self.uncropped {
-            return Some(geometry);
+        let retrying = self.uncropped;
+        if retrying {
+            if self.retry_stopped {
+                return Some(geometry);
+            }
+            self.retry_frames += 1;
+            if self.retry_frames < 5 {
+                return Some(geometry);
+            }
+            self.retry_frames = 0;
         }
         if self.region.is_none() {
             let step = (geometry.cloud.len() / 6000).max(1);
             self.pool.extend(geometry.cloud.points.iter().step_by(step).map(|p| Vec3::from(p.position)));
             self.pooled_frames += 1;
-            if self.pooled_frames < self.config.init_frames.max(1) {
+            if !retrying && self.pooled_frames < self.config.init_frames.max(1) {
                 return None;
             }
-            let estimate = estimate_region_detailed(&self.pool, &self.config, self.require_support);
+            let estimate = {
+                let _span = scancraft_core::prof::span("turntable.support");
+                estimate_region_detailed(&self.pool, &self.config, self.require_support)
+            };
             self.radius_floor_mm = estimate.as_ref().filter(|_| self.config.radius_mm.is_none())
                 .map(|e| (e.extent_mm * self.config.radius_factor + self.config.auto_margin_mm).min(self.config.max_radius_mm));
             self.disc_radius_mm = estimate.as_ref().and_then(|e| e.disc_radius_mm);
@@ -1155,6 +1193,7 @@ impl TurntableFilter {
             self.pooled_frames = 0;
             match &self.region {
                 Some(r) => {
+                    self.uncropped = false;
                     log::info!(
                         "turntable: plane normal {:.2?}, centre {:.1?}, radius {:.0} mm, height {:.0} mm",
                         r.normal,
@@ -1177,7 +1216,9 @@ impl TurntableFilter {
                 }
                 None if self.require_support => {
                     self.uncropped = true;
-                    log::warn!("turntable: no confident table or platter under the object; capturing without a turntable crop");
+                    if !retrying {
+                        log::warn!("turntable: no confident table or platter under the object; capturing without a turntable crop");
+                    }
                     return Some(geometry);
                 }
                 None => {
@@ -1459,11 +1500,17 @@ fn estimate_region_detailed(points: &[Vec3], config: &TurntableConfig, require_s
     };
     let fit = |samples: &[Vec3], search: &PlaneSearch| {
         let candidate = ransac_plane(samples, None, search)?;
-        if require_support && (!candidate.preferred || candidate.inliers < 50 || candidate.inliers * 10 < sample.len()) {
+        if require_support && (candidate.inliers < 50 || candidate.inliers * 10 < sample.len()) {
             return None;
         }
         let plane = refine_plane(points, candidate.plane, &[REGION_INLIER_MM; 2])?;
-        (!require_support || plane.normal.z >= min_up).then_some(plane)
+        if require_support && plane.normal.z < min_up {
+            if region_on_plane(points, config, true, plane).is_some() {
+                log::info!("turntable: support rejected on tilt alone (up component {:.2}, need {:.2})", plane.normal.z, min_up);
+            }
+            return None;
+        }
+        (!require_support || candidate.preferred).then_some(plane)
     };
     let plane = fit(&sample, &search)?;
     let region = region_on_plane(points, config, require_support, plane);
@@ -1610,17 +1657,34 @@ fn region_on_plane(points: &[Vec3], config: &TurntableConfig, require_support: b
         // A box top can have a cap or a nearby wall above it, with the box body
         // clearly below. Compare that nearby foreground with inliers to the original
         // plane. Allow shallow dips, including a thin platter's skirt.
-        let below = points.iter().filter(|&&p| {
-            p.y <= base_far_y + CONTACT_MM
-                && plane.distance(p) < -(margin + SUPPORT_CLEARANCE_MM)
-                && near_footprint(flat(p))
-        }).count();
-        if below >= 50 {
-            let inliers = points.iter().filter(|&&p| {
-                plane.abs_distance(p) <= REGION_INLIER_MM && near_footprint(flat(p))
-            }).count();
-            if below * 10 >= inliers {
+        let below: Vec<_> = points.iter().filter_map(|&p| {
+            let h = plane.distance(p);
+            if p.y > base_far_y + CONTACT_MM || h >= -(margin + SUPPORT_CLEARANCE_MM) {
                 return None;
+            }
+            let q = flat(p);
+            near_footprint(q).then_some((q, h))
+        }).collect();
+        if below.len() >= 50 {
+            let inliers: Vec<_> = points.iter().filter(|&&p| plane.abs_distance(p) <= REGION_INLIER_MM)
+                .map(|&p| flat(p)).collect();
+            let local_count = inliers.iter().filter(|&&p| near_footprint(p)).count();
+            if below.len() * 10 >= local_count {
+                // A verified circular rim identifies the concentric skirt and the desk
+                // outside it. Foreground inside that rim can still veto the support.
+                let rim = disc_circle_fit(&inliers, foot);
+                let interior = rim.map_or(below.len(), |(center, radius)| {
+                    below.iter().filter(|&&(p, h)| {
+                        let distance = p.distance(center);
+                        distance < radius - 2.5 || (distance <= radius && h < -40.0)
+                    }).count()
+                });
+                if interior >= 50 && interior * 10 >= local_count {
+                    return None;
+                }
+                if disc_fit.is_none() && (offset + plane.d).abs() <= REGION_INLIER_MM {
+                    disc_fit = rim;
+                }
             }
         }
 
@@ -2528,6 +2592,72 @@ mod tests {
     #[test]
     fn visible_support_around_a_wide_opaque_cylinder() {
         opaque_object_has_visible_support(true);
+    }
+
+    #[test]
+    fn support_can_be_acquired_after_an_uncropped_frame() {
+        let config = TurntableConfig { init_frames: 1, ..Default::default() };
+        let mut filter = TurntableFilter::new(Box::new(OnDeviceDepth::new(150.0, 600.0)), config).require_visible_support();
+        let cloud = PointCloud { points: vec![scancraft_core::Point3D::new([0.0, 300.0, 0.0])], ..Default::default() };
+        assert_eq!(filter.filter_geometry(FrameGeometry { cloud, ..Default::default() }).unwrap().cloud.len(), 1);
+        assert_eq!(filter.turntable_state(), Some(TurntableState::NoSupport));
+        for i in 1..5 {
+            filter.process(&frame(i, 0.0)).unwrap();
+        }
+        let visible = frame(5, 0.0);
+        let began = std::time::Instant::now();
+        filter.process(&visible).unwrap();
+        assert!(filter.region().is_some(), "a visible platter after the initial frame gets a crop");
+        assert_eq!(filter.turntable_state(), Some(TurntableState::Cropped));
+        assert!(filter.selects_volume());
+        println!("simulator frame with support retry: {:.2} ms", began.elapsed().as_secs_f64() * 1000.0);
+    }
+
+    #[test]
+    fn support_retries_stop_after_thirty_degrees() {
+        let config = TurntableConfig { init_frames: 1, ..Default::default() };
+        let mut filter = TurntableFilter::new(Box::new(OnDeviceDepth::new(150.0, 600.0)), config).require_visible_support();
+        filter.set_predicted_pose(Some(scancraft_core::Transform::default()));
+        let cloud = PointCloud { points: vec![scancraft_core::Point3D::new([0.0, 300.0, 0.0])], ..Default::default() };
+        filter.filter_geometry(FrameGeometry { cloud, ..Default::default() }).unwrap();
+        filter.set_predicted_pose(Some(scancraft_core::Transform::from_rotation_translation(
+            Quat::from_rotation_z(31.0_f32.to_radians()), Vec3::ZERO,
+        )));
+        for i in 1..=10 {
+            filter.process(&frame(i, 0.0)).unwrap();
+        }
+        assert!(filter.retry_stopped);
+        assert!(filter.region().is_none());
+    }
+
+    #[test]
+    fn uncropped_turntable_still_ignores_the_scanner_imu() {
+        let depth = solid_scene(-22.0, 40.0, |o, d| {
+            ray_box(o, d, Vec3::new(-60.0, -40.0, 0.0), Vec3::new(60.0, -39.0, 80.0)).unwrap_or(f32::INFINITY)
+        });
+        let (filter, _) = initialize_solid_scene(depth);
+        assert!(filter.region().is_none());
+        assert!(filter.sensor_static());
+    }
+
+    #[test]
+    fn wide_box_on_thick_platter_keeps_the_platter_plane() {
+        let top = 30.0;
+        let tilt = 35.0_f32;
+        let aim = 60.0;
+        let depth = solid_scene(tilt, aim, |o, d| {
+            let part = ray_box(o, d, Vec3::new(-65.0, -60.0, top), Vec3::new(65.0, 60.0, top + 70.0));
+            let platter = ray_cylinder(o, d, DISC_R, 0.0, top);
+            let table = if d.z < 0.0 { -o.z / d.z } else { f32::INFINITY };
+            table.min(platter.unwrap_or(f32::INFINITY)).min(part.unwrap_or(f32::INFINITY))
+        });
+        let points: Vec<_> = depth.to_point_cloud(200.0, 600.0).points.iter().map(|p| Vec3::from_array(p.position)).collect();
+        let rotation = Quat::from_rotation_x(tilt.to_radians());
+        let sensor_at_platter = Vec3::Y * 300.0 + rotation * (Vec3::Z * (top - aim));
+        let normal = rotation * Vec3::Z;
+        let plane = Plane { normal, d: -normal.dot(sensor_at_platter) };
+        let result = region_on_plane(&points, &TurntableConfig::default(), true, plane).expect("visible platter and skirt");
+        assert!(result.region.height_of(sensor_at_platter).abs() < 1.0);
     }
 
     #[test]

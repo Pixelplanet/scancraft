@@ -341,6 +341,9 @@ pub fn central(app: &mut ScanCraftApp, root: &mut egui::Ui) {
             {
                 Some((Tone::Error, text)) => Some((t.error, with_calibration_progress(text, app.tracking.as_ref()))),
                 Some((_, text)) => Some((t.warning, with_calibration_progress(text, app.tracking.as_ref()))),
+                None if app.stage == crate::model::Stage::Scan && app.turntable_state == Some(scancraft_pipeline::TurntableState::NoSupport) => {
+                    Some((t.warning, crate::model::TURNTABLE_NO_SUPPORT.to_owned()))
+                }
                 None => Some((t.error, format!("Recording · {}", app.active_pass.map(|i| app.pass_name(i)).unwrap_or_default()))),
             },
             (None, Capture::Paused) => Some((t.warning, "Paused".to_string())),

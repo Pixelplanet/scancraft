@@ -21,7 +21,7 @@ pub use parallel::{ParallelFrames, PreparedInput};
 use scancraft_core::{BackProjection, DepthMap, EdgeFilter, Point3D, PointCloud, SensorFrame, Transform};
 use scancraft_driver::{LightSource, ScanConfig, TrackingMode, TurntableMode};
 use scancraft_slam::{HintKind, PoseHint, Tracker, TrackingState, TrackingStatus};
-pub use turntable::{TurntableConfig, TurntableFilter, TurntableRegion};
+pub use turntable::{TurntableConfig, TurntableFilter, TurntableRegion, TurntableState};
 
 fn sample_point_distances(cloud: &PointCloud) -> Vec<f32> {
     let step = cloud.len().div_ceil(1024).max(1);
@@ -121,6 +121,9 @@ pub trait DepthSource: Send {
     /// then gives the tracker no IMU motion prior: the IMU measures the scanner, not the object.
     fn sensor_static(&self) -> bool {
         false
+    }
+    fn turntable_state(&self) -> Option<TurntableState> {
+        None
     }
     /// Turntable capture: the capture volume, once it was found (for the capture record).
     fn turntable_region(&self) -> Option<TurntableRegion> {
@@ -1283,6 +1286,10 @@ cloud: geometry.cloud,
 
     /// Turntable capture: the capture volume found in the first frames (`None` before that and
     /// for handheld passes).
+    pub fn turntable_state(&self) -> Option<TurntableState> {
+        self.depth.turntable_state()
+    }
+
     pub fn turntable_region(&self) -> Option<TurntableRegion> {
         self.depth.turntable_region()
     }

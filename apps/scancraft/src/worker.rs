@@ -692,6 +692,7 @@ pub async fn scan_worker_in(
     let mut carried_rgb_keyframes: Vec<scancraft_color::RgbKeyframe> = Vec::new();
     let (mut incoming, mut processed, mut marker) = (RateWindow::default(), RateWindow::default(), RateWindow::default());
     let mut region_logged = false;
+    let mut previous_turntable_state = None;
     let mut planes_logged = false;
     // Stateless per-frame work (line extraction, marker detection, depth back-projection) runs
     // on a thread pool ahead of this sequential stage. Not with the live AI mask on at the start:
@@ -963,7 +964,7 @@ pub async fn scan_worker_in(
                     None => pipeline.process(&frame, &mut tracker),
                 }
             };
-            if !volume && pipeline.selects_volume() {
+            if scan_config.turntable_mode == scancraft_driver::TurntableMode::Auto && !volume && pipeline.selects_volume() {
                 carried_switch = true;
                 carried_points.clear();
                 carried_keyframes.clear();
@@ -1048,6 +1049,20 @@ pub async fn scan_worker_in(
                 }
             }
         }
+        let turntable_state = pipeline.turntable_state();
+        if turntable_state != previous_turntable_state {
+            let message = match turntable_state {
+                Some(scancraft_pipeline::TurntableState::NoSupport) => Some(crate::model::TURNTABLE_NO_SUPPORT),
+                Some(scancraft_pipeline::TurntableState::Cropped) => Some("Turntable: found support, cropping subsequent frames"),
+                _ => None,
+            };
+            if let (Some(message), Some((capture, _))) = (message, &capture) {
+                if let Ok(mut log) = capture.lock() {
+                    log.event(message);
+                }
+            }
+            previous_turntable_state = turntable_state;
+        }
         let laser_samples = pipeline.take_distance_samples();
         if ui_has_room && distance_samples_mm.is_empty() {
             distance_samples_mm = laser_samples;
@@ -1074,6 +1089,7 @@ pub async fn scan_worker_in(
             distance_mm: distance,
             distance_samples_mm,
             distance_window_mm: Some((config.min_mm, config.max_mm)),
+            turntable_state,
             tracking,
             new_points: std::mem::take(&mut carried_points),
             keyframes: std::mem::take(&mut carried_keyframes),
@@ -1436,6 +1452,7 @@ pub async fn preview_worker(mut frames: mpsc::Receiver<PreviewFrame>, ui: mpsc::
             distance_mm: frame.average_distance_mm,
             distance_samples_mm: frame.distance_samples_mm,
             distance_window_mm: None,
+            turntable_state: None,
             tracking: None,
             new_points: Vec::new(),
             keyframes: Vec::new(),
@@ -1773,6 +1790,36 @@ mod tests {
 
     fn worker_config() -> WorkerConfig {
         WorkerConfig { min_mm: 150.0, max_mm: 420.0, point_pitch_mm: 1.0, imu_to_sensor: None, laser_metro: None, live_mask_off: None, transport: None }
+    }
+
+    #[test]
+    fn unsupported_turntable_is_reported_to_the_ui_and_capture_log() {
+        let config = scancraft_driver::ScanConfig {
+            turntable_mode: scancraft_driver::TurntableMode::TurntableContinuous,
+            ..Default::default()
+        };
+        let capture = crate::capture::CaptureLog::shared();
+        capture.lock().unwrap().record.captures.push(Default::default());
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let live = Arc::new(LiveAiState::with_backend(Arc::new(BrokenBackend)));
+        let (send, frames) = mpsc::channel(2);
+        let (ui, mut updates) = mpsc::channel(2);
+        let tracker = new_tracker(&worker_config());
+        rt.spawn(scan_worker(
+            frames, ui, worker_config(), config, tracker, Arc::new(AtomicBool::new(false)),
+            live, Some((capture.clone(), 0)), MarkerPlan::default(),
+        ));
+        let mut frame = SensorFrame::new(1, 66);
+        frame.depth = Some(DepthMap::new(16, 16, 0.1, vec![3000; 256]).with_intrinsics(
+            scancraft_core::PinholeIntrinsics { fx: 30.0, fy: 30.0, cx: 8.0, cy: 8.0 },
+        ));
+        let update = rt.block_on(async {
+            send.send(frame).await.unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(5), updates.recv()).await.unwrap().unwrap()
+        });
+        assert_eq!(update.turntable_state, Some(scancraft_pipeline::TurntableState::NoSupport));
+        let capture = capture.lock().unwrap();
+        assert!(capture.record.captures[0].events.iter().any(|e| e.what == "Turntable: no table found, keeping the whole view"));
     }
 
     impl Harness {

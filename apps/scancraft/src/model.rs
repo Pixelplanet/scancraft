@@ -702,6 +702,7 @@ pub struct ScanUpdate {
     pub distance_mm: Option<f32>,
     pub distance_samples_mm: Vec<f32>,
     pub distance_window_mm: Option<(f32, f32)>,
+    pub turntable_state: Option<scancraft_pipeline::TurntableState>,
     pub tracking: Option<TrackingStatus>,
     pub new_points: Vec<Point3D>,
     /// Keyframes stored since the last update the interface received.
@@ -1274,3 +1275,5 @@ mod tests {
         assert_eq!(layer.gpu.len(), 1);
     }
 }
+
+pub(crate) const TURNTABLE_NO_SUPPORT: &str = "Turntable: no table found, keeping the whole view";

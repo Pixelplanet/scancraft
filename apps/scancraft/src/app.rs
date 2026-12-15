@@ -737,6 +737,7 @@ pub struct ScanCraftApp {
     pub show_inset: bool,
     pub distance_mm: Option<f32>,
     pub(crate) distance_histogram: Option<crate::distance_histogram::DistanceHistogram>,
+    pub(crate) turntable_state: Option<scancraft_pipeline::TurntableState>,
     pub tracking: Option<TrackingStatus>,
     pub fps: FpsMeter,
     pub budget_reached: bool,
@@ -1150,6 +1151,7 @@ impl ScanCraftApp {
             show_inset: true,
             distance_mm: None,
             distance_histogram: None,
+            turntable_state: None,
             tracking: None,
             fps: FpsMeter::default(),
             budget_reached: false,
@@ -2783,6 +2785,7 @@ impl ScanCraftApp {
                     self.end_stream(|op| matches!(op, StreamOp::Capture | StreamOp::Continue(_)), "capture running (first frame in)");
                     self.capture = Capture::Running;
                     self.distance_histogram = None;
+                    self.turntable_state = None;
                     // The mode that really started (a continued pass's own, not the card's).
                     self.capture_mode = Some((scan_config.light, scan_config.tracking));
                     self.step_choice = None;
@@ -3113,6 +3116,7 @@ impl ScanCraftApp {
         for u in updates {
             self.fps.tick();
             self.distance_mm = u.distance_mm;
+            self.turntable_state = u.turntable_state;
             self.distance_histogram = crate::distance_histogram::DistanceHistogram::new(
                 &u.distance_samples_mm, u.distance_window_mm.unwrap_or((self.settings.min_mm, self.settings.max_mm)),
             );
@@ -17568,6 +17572,7 @@ mod tests {
             distance_mm: None,
             distance_samples_mm: Vec::new(),
             distance_window_mm: None,
+            turntable_state: None,
             tracking: None,
             new_points: points,
             keyframes: Vec::new(),
