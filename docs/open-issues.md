@@ -858,6 +858,9 @@ style tests once it is understood.
 **Requested with it (user): a manual Flip tool** on the Align stage that turns a pass by 180°
 about a chosen axis (and lets alignment refine from there), for exactly this case.
 
+See also §4.14 (2026-12-15): the same request, with manual placement, a "two sides of a wall" pair
+tool, point picking and an AI fallback, grouped as help for when automatic alignment fails.
+
 ## 3. Found by the user in the app
 
 ### 3.1 New Project throws away the open project without asking
