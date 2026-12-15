@@ -103,14 +103,21 @@ pub fn placements(r: &RobustAlignment, source: &[scancraft_align::Oriented], obj
                 };
                 (consistency, None)
             };
-            let check = AlignCheck { reverse: c.reverse, agreement, consistency, reverse_check, consistent, runs: r.candidates.len(), agreeing, object_only, ambiguity };
+            let check = AlignCheck { reverse: c.reverse, agreement, consistency, reverse_check, consistent, runs: r.candidates.len(), agreeing, object_only, ambiguity, through_wall: c.through_wall };
             AlignOption { alignment: c.alignment, check, score_ratio: c.score() / best_score, symmetry: c.symmetry }
         })
         .collect()
 }
 
 /// A few words on how a placement was found, for the card's tooltip.
-pub fn placement_how(symmetry: Option<scancraft_align::Symmetry>) -> &'static str {
+pub fn placement_how(symmetry: Option<scancraft_align::Symmetry>, through_wall: Option<&scancraft_align::ThroughWall>) -> String {
+    if let Some(w) = through_wall {
+        return format!("found through the wall: the other side of a {:.1} mm wall", w.thickness_mm);
+    }
+    placement_how_symmetry(symmetry).to_string()
+}
+
+fn placement_how_symmetry(symmetry: Option<scancraft_align::Symmetry>) -> &'static str {
     use scancraft_align::Symmetry;
     match symmetry {
         None => "found by matching surface features",
@@ -306,6 +313,8 @@ pub struct EdgeReport {
     /// Another placement of the pair fits almost as well: the pair's own, or for a composed pair
     /// the strongest on the way.
     pub ambiguity: Option<PairAmbiguity>,
+    /// The pair was placed through a wall ([`scancraft_align::ThroughWall`]).
+    pub through_wall: Option<scancraft_align::ThroughWall>,
 }
 
 /// How ambiguous a pair, or the placement of a pass, is.
@@ -350,6 +359,9 @@ pub struct Placement {
     /// moved it this far (mm), over `scancraft_align::SLID_LIMIT_MM`, and fits at least as well.
     /// The pose shown is the re-fit's. Never Good.
     pub weak: Option<f32>,
+    /// The pass was placed as the other face of a thin wall that shares no surface with its
+    /// parent ([`scancraft_align::ThroughWall`], from the pair it was placed through).
+    pub through_wall: Option<scancraft_align::ThroughWall>,
 }
 
 /// The rival placement of a pass against its parent, to step to ([`AlignAllOutcome::switch`]).
@@ -514,7 +526,7 @@ pub fn align_all_passes(inputs: &[PassInput], config: &GraphConfig) -> AlignAllO
     let t0 = std::time::Instant::now();
     let Some(reference) = inputs.iter().position(|p| p.reference) else {
         log::warn!("align all: the reference pass is not among the {} inputs", inputs.len());
-        let placements = inputs.iter().map(|p| Placement { id: p.id, pose: None, quality: None, parent: None, reference: false, ambiguity: None, measured_pose: None, rival: None, weak: None }).collect();
+        let placements = inputs.iter().map(|p| Placement { id: p.id, pose: None, quality: None, parent: None, reference: false, ambiguity: None, measured_pose: None, rival: None, weak: None, through_wall: None }).collect();
         return AlignAllOutcome { placements, edges: Vec::new(), refine: None, seconds: t0.elapsed().as_secs_f32() };
     };
     let clouds: Vec<PassCloud> = inputs.iter().map(|p| p.cloud.clone()).collect();
@@ -565,6 +577,7 @@ pub fn align_all_passes(inputs: &[PassInput], config: &GraphConfig) -> AlignAllO
             }),
             measured_pose: poses[k],
             weak: weak[k],
+            through_wall: graph.parents[k].and_then(|parent| graph.edges.iter().find(|e| e.joins(k, parent) && e.state == EdgeState::Tree)?.through_wall),
             // The rival of the pass's own pair with its parent, as parent <- pass.
             rival: graph.parents[k].and_then(|parent| {
                 let e = graph.edges.iter().find(|e| e.joins(k, parent) && e.state == EdgeState::Tree)?;
@@ -586,7 +599,7 @@ pub fn align_all_passes(inputs: &[PassInput], config: &GraphConfig) -> AlignAllO
             };
             let found = e.transform.is_some();
             let ambiguity = e.ambiguity.map(|a| PairAmbiguity { ratio: a.ratio, agreement: Some(a.agreement), pair: (id(e.from), id(e.to)) });
-            EdgeReport { from: id(e.from), to: id(e.to), kind, quality: found.then_some(e.quality), verdict: found.then_some(e.verdict), agreement: e.agreement, consistency: e.consistency, reverse_check: e.reverse_check, ambiguity }
+            EdgeReport { from: id(e.from), to: id(e.to), kind, quality: found.then_some(e.quality), verdict: found.then_some(e.verdict), agreement: e.agreement, consistency: e.consistency, reverse_check: e.reverse_check, ambiguity, through_wall: e.through_wall }
         })
         .collect();
     for c in &graph.composed {
@@ -605,6 +618,7 @@ pub fn align_all_passes(inputs: &[PassInput], config: &GraphConfig) -> AlignAllO
             consistency: Consistency::NotChecked,
             reverse_check: None,
             ambiguity,
+            through_wall: None,
         };
         // A composed pair replaces the report of its rejected direct measurement.
         match edges.iter_mut().find(|e| (e.from, e.to) == (report.from, report.to) || (e.from, e.to) == (report.to, report.from)) {
@@ -662,6 +676,7 @@ mod tests {
             agreeing: 3,
             object_only: true,
             ambiguity: None,
+            through_wall: None,
         };
         assert_eq!(checked_verdict(&good, None), Verdict::Good);
         assert_eq!(checked_verdict(&good, Some(&check(good, true))), Verdict::Good);
@@ -691,6 +706,7 @@ mod tests {
             reverse_fine_grazing: scancraft_align::FineMatch::NONE,
             symmetry: None,
             outline: None,
+            through_wall: None,
         };
         let agreement = Agreement { rotation_deg: 178.0, offset_mm: 41.3 };
         let reverse_check = Agreement { rotation_deg: 0.34, offset_mm: 2.07 };
@@ -760,6 +776,7 @@ mod tests {
             measured_pose: Some(Transform::default()),
             rival: None,
             weak,
+            through_wall: None,
         };
         assert_eq!(placement(None).shown_verdict(), Some(Verdict::Good));
         // The overlap let the pass slide: the union still fits it, but the surfaces did not hold it.

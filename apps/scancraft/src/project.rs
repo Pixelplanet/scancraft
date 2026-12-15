@@ -82,12 +82,22 @@ pub struct PlacementDoubt {
     pub ratio: Option<f32>,
     /// An alternative to the best placement was accepted.
     pub alternative: bool,
+    /// The placement was found through a wall (the two passes are the two faces of a thin wall
+    /// and share no surface) on weak evidence: few of the thicknesses tried found it, or the wall
+    /// pairs cover little of the passes.
+    pub weak_wall: bool,
 }
 
 impl PlacementDoubt {
     /// A few words for the alignment label.
     pub fn label(self) -> &'static str {
-        if self.alternative { "alternative placement" } else { "ambiguous" }
+        if self.alternative {
+            "alternative placement"
+        } else if self.weak_wall {
+            "weak match through a wall"
+        } else {
+            "ambiguous"
+        }
     }
 
     /// The headline of the "Ambiguous" line.
@@ -95,6 +105,8 @@ impl PlacementDoubt {
         let pct = |r: f32| format!(" ({:.0} %)", r * 100.0);
         if self.alternative {
             format!("Alternative placement{} · not a confident result", self.ratio.map(|r| format!(" ({:.0} % of the best)", r * 100.0)).unwrap_or_default())
+        } else if self.weak_wall {
+            "Weak match through a wall · not a confident result".to_string()
         } else {
             format!("Ambiguous · another placement fits almost as well{}", self.ratio.map(pct).unwrap_or_default())
         }
@@ -108,7 +120,10 @@ pub enum AlignState {
     /// `doubt`: the accepted placement is a guess ([`PlacementDoubt`]); `None` for a confident one.
     /// `check`: how the direction check ("Both ways") came out, kept with the accepted pose so
     /// the card still says it after Accept and after reopening the project.
-    Aligned { method: AlignMethod, quality: Option<Quality>, doubt: Option<PlacementDoubt>, check: Option<AlignCheck> },
+    ///
+    /// `wall`: the pass was placed as the other face of a thin wall that shares no surface with
+    /// the pass it hangs from, with the measured thickness ([`scancraft_align::ThroughWall`]).
+    Aligned { method: AlignMethod, quality: Option<Quality>, doubt: Option<PlacementDoubt>, check: Option<AlignCheck>, wall: Option<scancraft_align::ThroughWall> },
     /// In its own frame; needs aligning.
     Unaligned,
 }
@@ -121,13 +136,21 @@ impl AlignState {
 
     /// Placed with nothing in doubt.
     pub fn aligned(method: AlignMethod, quality: Option<Quality>) -> Self {
-        AlignState::Aligned { method, quality, doubt: None, check: None }
+        AlignState::Aligned { method, quality, doubt: None, check: None, wall: None }
     }
 
     /// The doubt over an aligned pass's placement.
     pub fn doubt(self) -> Option<PlacementDoubt> {
         match self {
             AlignState::Aligned { doubt, .. } => doubt,
+            _ => None,
+        }
+    }
+
+    /// The wall the pass was placed through, if it was.
+    pub fn wall(self) -> Option<scancraft_align::ThroughWall> {
+        match self {
+            AlignState::Aligned { wall, .. } => wall,
             _ => None,
         }
     }
@@ -162,7 +185,7 @@ impl AlignState {
     /// [`label`](Self::label) without the doubt's words, where the doubt has a line of its own.
     pub fn label_without_doubt(self) -> String {
         match self {
-            AlignState::Aligned { method, quality, doubt: Some(_), check } => AlignState::Aligned { method, quality, doubt: None, check }.label(),
+            AlignState::Aligned { method, quality, doubt: Some(_), check, wall } => AlignState::Aligned { method, quality, doubt: None, check, wall }.label(),
             other => other.label(),
         }
     }
@@ -997,6 +1020,7 @@ pub fn save_carrying(dir: &Path, project: &StoredProject, previous: Option<&Path
                 let mut other = object_set_fields(p.meta.object_set, p.edit.as_deref(), &whole_pass_basis(p.frames, p.keyframes.iter().filter(|k| !k.discarded).count(), p.surface.as_ref().map_or(0, |s| s.points.len())));
                 other.insert(PLACEMENT_DOUBT_FIELD.to_string(), placement_doubt_value(p.meta.alignment, &p.meta.transform));
                 other.insert(ALIGN_CHECK_FIELD.to_string(), align_check_value(p.meta.alignment, &p.meta.transform));
+                other.insert(THROUGH_WALL_FIELD.to_string(), through_wall_value(p.meta.alignment, &p.meta.transform));
                 if p.meta.dense_marker_fusion {
                     other.insert(DENSE_MARKER_FUSION_FIELD.to_string(), serde_json::Value::Bool(true));
                 } else {
@@ -1235,6 +1259,12 @@ pub const OBJECT_SET_SURFACE_FIELD: &str = "object_set_surface";
 /// (`carry_unknown_fields`), which would bring back a doubt the user has since resolved.
 pub const PLACEMENT_DOUBT_FIELD: &str = "placement_doubt";
 
+/// The pass field that keeps the wall a pass was placed through ([`AlignState::wall`]):
+/// `{"thickness_mm", "spread_mm", "fraction", "reverse_fraction", "supporting", "tried", "pose":
+/// [...]}` or `null`. Written also as `null` (see [`PLACEMENT_DOUBT_FIELD`]); read only while the
+/// pass is still at the pose it was saved with.
+pub const THROUGH_WALL_FIELD: &str = "through_wall";
+
 /// The pass field that says the pass was fused by the Full-field HD + Marker rules
 /// ([`PassMeta::dense_marker_fusion`]): `true`. Optional; passes from before the rules have none.
 pub const DENSE_MARKER_FUSION_FIELD: &str = "dense_marker_fusion";
@@ -1359,6 +1389,8 @@ fn align_check_from(record: &PassRecord) -> Option<AlignCheck> {
         object_only: c.get("object_only")?.as_bool()?,
         // Not shown after Accept: the pass's own doubt line carries an ambiguity then.
         ambiguity: None,
+        // The pass's own `through_wall` field says it (read with the doubt).
+        through_wall: None,
     })
 }
 
@@ -1366,7 +1398,33 @@ fn align_check_from(record: &PassRecord) -> Option<AlignCheck> {
 fn placement_doubt_value(alignment: AlignState, pose: &Transform) -> serde_json::Value {
     let Some(d) = alignment.doubt() else { return serde_json::Value::Null };
     let (t, q) = (pose.translation, pose.rotation);
-    serde_json::json!({ "ratio": d.ratio, "alternative": d.alternative, "pose": [t.x, t.y, t.z, q.x, q.y, q.z, q.w] })
+    serde_json::json!({ "ratio": d.ratio, "alternative": d.alternative, "weak_wall": d.weak_wall, "pose": [t.x, t.y, t.z, q.x, q.y, q.z, q.w] })
+}
+
+/// The pass field for the wall `alignment` was found through, at `pose` ([`THROUGH_WALL_FIELD`]).
+fn through_wall_value(alignment: AlignState, pose: &Transform) -> serde_json::Value {
+    let Some(w) = alignment.wall() else { return serde_json::Value::Null };
+    let (t, q) = (pose.translation, pose.rotation);
+    serde_json::json!({
+        "thickness_mm": w.thickness_mm,
+        "spread_mm": w.spread_mm,
+        "fraction": w.fraction,
+        "reverse_fraction": w.reverse_fraction,
+        "supporting": w.supporting,
+        "tried": w.tried,
+        "pose": [t.x, t.y, t.z, q.x, q.y, q.z, q.w],
+    })
+}
+
+/// [`through_wall_value`] back.
+fn through_wall_from(record: &PassRecord) -> Option<scancraft_align::ThroughWall> {
+    let v = record.other.get(THROUGH_WALL_FIELD)?;
+    if !saved_at_the_pose(v, record) {
+        return None;
+    }
+    let f = |key: &str| v.get(key).and_then(|x| x.as_f64()).map(|x| x as f32);
+    let n = |key: &str| v.get(key).and_then(|x| x.as_u64()).map(|x| x as usize);
+    Some(scancraft_align::ThroughWall { thickness_mm: f("thickness_mm")?, spread_mm: f("spread_mm")?, fraction: f("fraction")?, reverse_fraction: f("reverse_fraction")?, supporting: n("supporting")?, tried: n("tried")? })
 }
 
 /// `state` with the doubt saved in `record`. An older version keeps the field as it is when it
@@ -1374,14 +1432,15 @@ fn placement_doubt_value(alignment: AlignState, pose: &Transform) -> serde_json:
 /// saved with; anything else (no field, `null`, a broken one) reads as a confident placement.
 fn with_doubt(state: AlignState, record: &PassRecord) -> AlignState {
     let AlignState::Aligned { method, quality, .. } = state else { return state };
+    let wall = through_wall_from(record);
     let doubt = record.other.get(PLACEMENT_DOUBT_FIELD).and_then(|v| {
         if !saved_at_the_pose(v, record) {
             return None;
         }
-        Some(PlacementDoubt { ratio: v.get("ratio").and_then(|r| r.as_f64()).map(|r| r as f32), alternative: v.get("alternative").and_then(|a| a.as_bool()).unwrap_or(false) })
+        Some(PlacementDoubt { ratio: v.get("ratio").and_then(|r| r.as_f64()).map(|r| r as f32), alternative: v.get("alternative").and_then(|a| a.as_bool()).unwrap_or(false), weak_wall: v.get("weak_wall").and_then(|a| a.as_bool()).unwrap_or(false) })
     });
     let check = align_check_from(record);
-    AlignState::Aligned { method, quality, doubt, check }
+    AlignState::Aligned { method, quality, doubt, check, wall }
 }
 
 /// The fingerprint of a cleaned surface's positions, as saved with `object_set`.
@@ -1686,16 +1745,59 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The wall a pass was found through, and the doubt of a weak match, are saved with the pass
+    /// and count only while it is at the pose they were saved with.
+    #[test]
+    fn a_through_wall_placement_round_trips_and_only_counts_at_the_pose_it_was_saved_with() {
+        let dir = std::env::temp_dir().join(format!("scancraft-app-wall-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut reference = PassMeta::imported("a.ply".into());
+        reference.alignment = AlignState::Reference;
+        let wall = scancraft_align::ThroughWall { thickness_mm: 3.7, spread_mm: 0.12, fraction: 0.97, reverse_fraction: 0.93, supporting: 2, tried: 3 };
+        let weak = PlacementDoubt { ratio: None, alternative: false, weak_wall: true };
+        let mut through = PassMeta::imported("b.ply".into());
+        through.transform = Transform { rotation: Quat::from_rotation_x(3.0), translation: Vec3::new(10.0, 20.0, -5.0), scale: Vec3::ONE };
+        through.alignment = AlignState::Aligned { method: AlignMethod::Auto, quality: None, doubt: Some(weak), check: None, wall: Some(wall) };
+        let s = surface();
+        let pass = |id: u32, meta: PassMeta| StoredPass { id, name: format!("p{id}"), frames: 0, visible: true, meta, keyframes: Vec::new(), surface: Some(Arc::clone(&s)), edit: None, rgb_keyframes: Vec::new(), mask: None, markers: Vec::new() };
+        let project = StoredProject {
+            name: "Wall".into(),
+            reference: Some(1),
+            next_pass_id: 3,
+            passes: vec![pass(1, reference), pass(2, through)],
+            merged: None,
+            merged_table_cut: None,
+            cleaned: None,
+            mesh: None,
+            settings: serde_json::json!({}),
+            notes: String::new(),
+        };
+        save(&dir, &project).unwrap();
+        let loaded = load(&dir).unwrap();
+        let state = loaded.passes[1].meta.alignment;
+        assert_eq!(state.wall(), Some(wall), "{state:?}");
+        assert_eq!(state.doubt(), Some(weak), "{state:?}");
+        assert_eq!(state.doubt().map(|d| d.headline()), Some("Weak match through a wall · not a confident result".to_string()));
+        // Moved since (an older version re-aligned the pass): neither counts.
+        let file = files::locate(&dir).unwrap().file;
+        let mut json: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        json["passes"][1]["transform"]["translation"][0] = serde_json::json!(55.0);
+        std::fs::write(&file, serde_json::to_vec_pretty(&json).unwrap()).unwrap();
+        let moved = load(&dir).unwrap().passes[1].meta.alignment;
+        assert_eq!((moved.wall(), moved.doubt()), (None, None), "{moved:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_placement_doubt_round_trips_and_only_counts_at_the_pose_it_was_saved_with() {
         let dir = std::env::temp_dir().join(format!("scancraft-app-doubt-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut reference = PassMeta::imported("a.ply".into());
         reference.alignment = AlignState::Reference;
-        let doubt = PlacementDoubt { ratio: Some(0.84), alternative: true };
+        let doubt = PlacementDoubt { ratio: Some(0.84), alternative: true, weak_wall: false };
         let mut guess = PassMeta::imported("b.ply".into());
         guess.transform = Transform { rotation: Quat::from_rotation_z(2.0), translation: Vec3::new(12.5, -30.25, 4.0), scale: Vec3::ONE };
-        guess.alignment = AlignState::Aligned { method: AlignMethod::AllPasses, quality: None, doubt: Some(doubt), check: None };
+        guess.alignment = AlignState::Aligned { method: AlignMethod::AllPasses, quality: None, doubt: Some(doubt), check: None, wall: None };
         let mut sure = PassMeta::imported("c.ply".into());
         sure.alignment = AlignState::aligned(AlignMethod::Auto, None);
         let s = surface();

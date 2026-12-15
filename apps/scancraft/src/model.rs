@@ -761,6 +761,9 @@ pub struct AlignCheck {
     /// Another placement that fits almost as well as the best one: then this one is a guess
     /// between them, however good it looks (the same value on every [`AlignOption`] of a result).
     pub ambiguity: Option<AlignAmbiguity>,
+    /// The placement was found through a wall: the two passes are the two faces of a thin wall and
+    /// share no surface (`scancraft_align::thin_wall`).
+    pub through_wall: Option<scancraft_align::ThroughWall>,
 }
 
 /// Two checks are the same when what the card shows agrees ([`scancraft_align::Alignment`] has
@@ -780,6 +783,7 @@ impl PartialEq for AlignCheck {
             && self.runs == other.runs
             && self.agreeing == other.agreeing
             && self.object_only == other.object_only
+            && self.through_wall == other.through_wall
             && ambiguity(self.ambiguity, other.ambiguity)
     }
 }
