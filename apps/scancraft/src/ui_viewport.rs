@@ -449,7 +449,7 @@ pub fn central(app: &mut ScanCraftApp, root: &mut egui::Ui) {
             // right of the cameras, without resizing them.
             browser_bounds = ui_panels::browser_chip(app, ctx, browser_bounds.min);
             if app.browser_peek {
-                let left = camera_rect.map_or(browser_bounds.right(), |r| r.right()).max(browser_bounds.right()) + kit::SHELL_GAP;
+                let left = peek_bounds_right(camera_rect, browser_bounds, 0.0) + kit::SHELL_GAP;
                 let bottom = (content_top + PEEK_MAX_H).min(bar.top() - kit::SHELL_GAP - 30.0).max(content_top + 120.0);
                 ui_panels::browser(app, ctx, Rect::from_min_max(pos2(left, content_top), pos2(left + column_w, bottom)));
             }
@@ -458,7 +458,14 @@ pub fn central(app: &mut ScanCraftApp, root: &mut egui::Ui) {
         }
         // Only the inspector can extend over a wide preview.
         let column_right = camera_rect.map_or(browser_bounds.right(), |r| r.right().max(browser_bounds.right()));
-        let inspector_left = if focus_geom.is_some() { column_right + kit::SHELL_GAP } else { view.left() + 2.0 * kit::SHELL_GAP + column_w };
+        // While capturing the inspector sits right of the cameras; with Peek open it moves right
+        // of the pass list, which lies on the same ground.
+        let inspector_left = if focus_geom.is_some() {
+            let peek_right = if app.browser_peek { Some(peek_bounds_right(camera_rect, browser_bounds, column_w)) } else { None };
+            peek_right.unwrap_or(column_right) + kit::SHELL_GAP
+        } else {
+            view.left() + 2.0 * kit::SHELL_GAP + column_w
+        };
         let inspector_bottom = if camera_rect.is_some_and(|r| r.width() > column_w) { browser_bottom } else { bar.top() - kit::SHELL_GAP - 30.0 };
         let inspector_bounds = Rect::from_min_max(pos2(inspector_left, content_top), pos2(inspector_left + ui_panels::INSPECTOR_WIDTH, inspector_bottom));
         let inspector_rect = ui_panels::inspector(app, ctx, inspector_bounds);
@@ -467,6 +474,13 @@ pub fn central(app: &mut ScanCraftApp, root: &mut egui::Ui) {
         let props_rect = ui_panels::properties(app, ctx, props_bounds);
         app.free_view = free_view_of(view, column_right, inspector_rect, props_rect);
     });
+}
+
+/// The right edge of what the cameras and the chip take: the Peek list starts a gap beyond it and
+/// is `list_w` wide (0 for the start itself).
+fn peek_bounds_right(camera_rect: Option<Rect>, chip: Rect, list_w: f32) -> f32 {
+    let column_right = camera_rect.map_or(chip.right(), |r| r.right()).max(chip.right());
+    if list_w > 0.0 { column_right + kit::SHELL_GAP + list_w } else { column_right }
 }
 
 /// What the viewport shows about the capture this frame.
@@ -1502,7 +1516,7 @@ pub(crate) fn focus_geometry(app: &ScanCraftApp, view_w: f32, view_h: f32, conte
     let strip_w = focus_strip_w(view_w);
     let controls_h = if app.inset_controls_h > 0.0 { app.inset_controls_h } else { INSET_CONTROLS_H_GUESS };
     let avail = content_h - BROWSER_CHIP_H - kit::SHELL_GAP;
-    let legend_h = if primary_view(app) == crate::app::InsetView::Ir && app.overlay.is_some() { MARKER_LEGEND_H } else { 4.0 };
+    let legend_h = if app.overlay.is_some() { MARKER_LEGEND_H } else { 4.0 };
     let fixed = 2.0 * kit::CARD_INSET + INSET_HEADER_H + 4.0 + legend_h + controls_h + 2.0;
     let primary = primary_view(app);
     let natural_p = image_w / feed_aspect(app, primary);
@@ -1510,7 +1524,9 @@ pub(crate) fn focus_geometry(app: &ScanCraftApp, view_w: f32, view_h: f32, conte
     let second = secondary_view(app).filter(|v| view_h >= DUAL_FEED_MIN_VIEW_H && app.feed_size(*v).is_some());
     if let Some(v) = second {
         let natural_s = (image_w / feed_aspect(app, v)).clamp(0.4 * image_w, SECONDARY_MAX_RATIO * image_w);
-        let budget = avail - fixed - SECONDARY_HEADER_H - 4.0;
+        // The legend belongs under the IR picture: under a second IR feed it takes the place of
+        // the 2 pt gap after it and the primary keeps a 4 pt gap of its own.
+        let budget = avail - fixed - SECONDARY_HEADER_H - 4.0 - if legend_under_second(app, primary, Some(v)) { 2.0 } else { 0.0 };
         let h_s = natural_s.min(budget - PRIMARY_MIN_RATIO * image_w).max(0.0);
         if h_s >= 0.3 * image_w {
             let h_p = natural_p.min(budget - h_s);
@@ -1519,6 +1535,12 @@ pub(crate) fn focus_geometry(app: &ScanCraftApp, view_w: f32, view_h: f32, conte
     }
     let budget = avail - fixed;
     Some(FocusGeom { image_w, strip_w, primary_h: natural_p.min(budget).max(PRIMARY_MIN_RATIO * image_w), secondary: None })
+}
+
+/// Whether the marker legend goes under the second feed: it sits under the IR picture, which is
+/// the second one when the primary is Colour or Depth.
+fn legend_under_second(app: &ScanCraftApp, primary: crate::app::InsetView, second: Option<crate::app::InsetView>) -> bool {
+    app.overlay.is_some() && primary != crate::app::InsetView::Ir && second == Some(crate::app::InsetView::Ir)
 }
 
 /// What one feed slot drew: its picture's fitted rectangle, the live mask's caption and what a
@@ -1708,13 +1730,19 @@ fn camera_inset(app: &mut ScanCraftApp, ctx: &egui::Context, pos: egui::Pos2, ma
                         image = slot;
                         let drawn = draw_feed(app, ui, slot, primary, live, "camera_image");
                         (fitted, caption, live_action) = (drawn.fitted, drawn.caption, drawn.live_action);
-                        if let Some(o) = app.overlay.as_ref().filter(|_| live && primary == crate::app::InsetView::Ir) {
-                            ui.allocate_ui_with_layout(vec2(f.image_w, MARKER_LEGEND_H), egui::Layout::top_down(egui::Align::Min), |ui| {
-                                ui.set_width(f.image_w);
-                                legend = Some(marker_legend(ui, o));
-                            });
-                        } else {
+                        let under_second = legend_under_second(app, primary, f.secondary.map(|(v, _)| v));
+                        let legend_row = |app: &ScanCraftApp, ui: &mut egui::Ui, legend: &mut Option<LegendLayout>| {
+                            if let Some(o) = app.overlay.as_ref().filter(|_| live) {
+                                ui.allocate_ui_with_layout(vec2(f.image_w, MARKER_LEGEND_H), egui::Layout::top_down(egui::Align::Min), |ui| {
+                                    ui.set_width(f.image_w);
+                                    *legend = Some(marker_legend(ui, o));
+                                });
+                            }
+                        };
+                        if under_second || app.overlay.is_none() || !live {
                             ui.add_space(4.0);
+                        } else {
+                            legend_row(app, ui, &mut legend);
                         }
                         if let Some((view, sh)) = f.secondary {
                             let (row, _) = ui.allocate_exact_size(vec2(f.image_w, SECONDARY_HEADER_H), Sense::hover());
@@ -1724,7 +1752,11 @@ fn camera_inset(app: &mut ScanCraftApp, ctx: &egui::Context, pos: egui::Pos2, ma
                             secondary_slot = slot;
                             secondary_fitted = draw_feed(app, ui, slot, view, live, "camera_second_image").fitted;
                             shown_views.push(view);
-                            ui.add_space(2.0);
+                            if under_second && app.overlay.is_some() && live {
+                                legend_row(app, ui, &mut legend);
+                            } else {
+                                ui.add_space(2.0);
+                            }
                         }
                         settings_block(app, ui, &mut settings, &mut depth_line);
                     });

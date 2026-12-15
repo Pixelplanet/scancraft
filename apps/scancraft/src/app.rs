@@ -3168,6 +3168,9 @@ impl ScanCraftApp {
         let (forward, rx) = mpsc::channel::<ScanUpdate>(4);
         self.rt.spawn(async move {
             while let Some(update) = raw.recv().await {
+                // Wake the window first: when its queue is full the send waits for the window to
+                // take an update, so the wake must not depend on the send.
+                ctx.request_repaint();
                 if forward.send(update).await.is_err() {
                     break;
                 }
@@ -7719,6 +7722,67 @@ mod tests {
         app.capture = Capture::Idle;
         alert_frames(&mut app, &ctx, 1440.0, 900.0);
         assert!(!app.browser_peek && !area_shown(&ctx, "browser_chip"), "Stop closes the peek");
+    }
+
+    #[test]
+    fn peek_and_the_inspector_never_cover_each_other_while_capturing() {
+        for (w, h) in [(1440.0, 900.0), (1280.0, 720.0), (1100.0, 680.0)] {
+            let (mut app, ctx) = focus_app([640, 512]);
+            for id in 1..=3 {
+                add_pass(&mut app, id, AlignState::Unaligned);
+            }
+            app.previewing = false;
+            app.selection = Some(Node::Pass(2));
+            app.inspector_open = true;
+            app.capture = Capture::Running;
+            alert_frames(&mut app, &ctx, w, h);
+            let inspector = area_rect(&ctx, "inspector_card").expect("the inspector stays open when a capture starts");
+            let cam = layout_of(&app).card;
+            assert!(inspector.left() >= cam.right(), "{w}x{h}: the inspector sits right of the cameras: {inspector:?} {cam:?}");
+            // Peek opens the pass list: the inspector moves right of it instead of lying under it.
+            app.browser_peek = true;
+            alert_frames(&mut app, &ctx, w, h);
+            let list = area_rect(&ctx, "browser_card").expect("the overlay list");
+            let inspector = area_rect(&ctx, "inspector_card").expect("the inspector");
+            assert!(!list.intersects(inspector), "{w}x{h}: the Peek list {list:?} and the inspector {inspector:?} must not overlap");
+            assert!(inspector.left() >= list.right(), "{w}x{h}: the inspector is right of the list");
+            assert_eq!(layout_of(&app).card, cam, "{w}x{h}: the cameras do not move");
+            // Closing Peek brings the inspector back next to the cameras.
+            app.browser_peek = false;
+            alert_frames(&mut app, &ctx, w, h);
+            assert!(area_rect(&ctx, "inspector_card").unwrap().left() < list.right() + 1.0 && area_rect(&ctx, "inspector_card").unwrap().left() >= cam.right());
+        }
+    }
+
+    #[test]
+    fn the_marker_legend_stays_while_capturing_whichever_feed_is_primary() {
+        use crate::app::InsetView::{Color, Ir};
+        // 1440x900 shows both feeds; 900x640 and 1100x680 only the primary.
+        for (w, h) in [(1440.0, 900.0), (1100.0, 680.0), (900.0, 640.0)] {
+            for primary in [Color, Ir] {
+                let (mut app, ctx) = focus_app([640, 512]);
+                app.inset_view = primary;
+                app.inset_view_manual = true;
+                app.scan_config.tracking = scancraft_driver::TrackingMode::Marker;
+                app.overlay = Some(marker_overlay(12));
+                app.previewing = false;
+                app.capture = Capture::Running;
+                alert_frames(&mut app, &ctx, w, h);
+                let l = layout_of(&app);
+                assert!(l.focus);
+                let legend = l.legend.unwrap_or_else(|| panic!("{w}x{h} {primary:?}: the legend is drawn while capturing"));
+                // Under the IR picture where one is shown, else under the primary one.
+                let ir_slot = if primary == Ir { l.image } else if l.secondary != egui::Rect::NOTHING { l.secondary } else { l.image };
+                assert!(legend.row.top() >= ir_slot.bottom() - 0.5, "{w}x{h} {primary:?}: legend {:?} under {ir_slot:?}", legend.row);
+                if primary == Color && l.secondary != egui::Rect::NOTHING {
+                    assert!(legend.row.top() < l.settings.top() + 0.5 && legend.row.top() >= l.secondary.bottom() - 0.5, "{w}x{h}: under the IR second feed");
+                }
+                assert!(legend.row.right() <= l.card.right() + 0.5 && l.card.contains_rect(legend.row), "{w}x{h} {primary:?}: legend inside the card");
+                assert!(legend.row.bottom() <= l.settings.top() + 0.5, "{w}x{h} {primary:?}: legend above the settings");
+                assert!(legend.ink_right <= legend.row.right(), "{w}x{h} {primary:?}: legend text fits");
+                assert!(l.card.bottom() <= h - 58.0 + 0.5, "{w}x{h} {primary:?}: the card still fits the window: {:?}", l.card);
+            }
+        }
     }
 
     #[test]

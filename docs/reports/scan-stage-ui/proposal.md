@@ -361,3 +361,30 @@ run 3: test result: FAILED. 650 passed; 1 failed; 28 ignored; 0 measured; 2 filt
 ```
 
 Further full runs of this branch: 648 passed / 3 failed (twice, different tests each time). The base commit (`50a40c2`, the same suite without the new tests) showed the same pattern in the same sandbox: run A 634 passed / 0 failed, run B 630 passed / 4 failed (`the_live_ai_mask_card_is_open_with_the_models_installed…`, `a_captured_marker_map_is_saved_reopened…`, `a_pass_recorded_but_never_saved_keeps_its_id…`, `continuing_a_pass_tracked_on_the_object_keeps_it_on_the_object…`). So these are existing load-flaky capture/recording tests ("timed out waiting for frames to be tracked", "the scanner stopped sending frames"), not caused by this branch; a different set fails in each run, and every one that was rerun alone passed (for example `raw_recording_can_be_turned_off_and_the_simulator_is_not_recorded_by_default` 4 of 4, 1.2 s). The new layout, alert, Peek and repaint tests take 0.02-0.6 s each and passed in every run.
+
+### 6.7 Review
+
+An independent review of §6 found two medium and seven low points. What is in the tree:
+
+- **Peek over the inspector (medium), fixed.** `ui_viewport.rs` (`central`, `peek_bounds_right`): while a capture runs and Peek is open the inspector starts right of the pass list instead of at the cameras' right edge, where the list also sits. Test `peek_and_the_inspector_never_cover_each_other_while_capturing` (1440×900, 1280×720, 1100×680: inspector right of the cameras, list and inspector do not intersect, the cameras do not move, the inspector returns next to the cameras when Peek closes); it failed before (list `[408,131]-[656,352]` against inspector `[408,131]-[688,251]`). Screenshot `after-18-peek-inspector-capturing-1440x900.png`.
+- **Marker legend gone in Capture Focus on a Colour primary (medium), fixed.** `ui_viewport.rs` (`focus_geometry`, `legend_under_second`, the Capture Focus column in `camera_inset`): in marker modes the legend is drawn under the IR picture, which is the second feed when Colour or Depth is primary, else under the primary (IR second feed off, no IR picture, or a window under 800 pt). The height is reserved in `focus_geometry` for either place (2 pt more when it sits under the second feed, whose trailing gap it replaces). Test `the_marker_legend_stays_while_capturing_whichever_feed_is_primary` (Colour and IR primary at 1440×900, 1100×680, 900×640: legend present, under the right slot, inside the card, above the settings, text inside the row, card inside the window); it failed before ("the legend is drawn while capturing"). Screenshots `after-16-marker-capture-1440x900.png` (legend under the IR second feed) and `after-17-marker-capture-1100x680.png` (legend under the Colour primary, no second feed).
+- **Update forwarder (low), fixed.** `app.rs` (`update_channel`): the repaint is requested before the send as well as after, so a full 4-deep queue cannot delay the wake until the watchdog.
+- **Wording (low), changed in the glossary.** `docs/architecture/ui-wording.md`, entry *Camera View*: Capture Focus, the Browser chip and Peek, the second view, the locked depth-window line, and the compact row label "Power" (hover "Laser power") are described.
+- **Not changed, still true:** the second feed is capped at 16:9, so the 5:4 IR picture leaves side bars (finding 3); the locked depth line wraps to two lines at 1100 pt and below and its test checks the text, not the height (5); the banner and border use the previous frame's free view for one frame after Start or a resize (6); a Colour second feed does not forward live-AI clicks or captions (7). The last one only matters with live AI on, IR as the manual primary and Colour as the second view.
+- Screenshots 01–15 are the ones of §6.4: this change does not alter their states (no marker overlay, no inspector open).
+
+Test runs after the review fixes (same sandbox, release):
+
+```
+cargo test --release --no-fail-fast -p scancraft-ui
+test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+
+cargo test --release --no-fail-fast -p scancraft --bin scancraft -- --skip discovery
+test result: FAILED. 649 passed; 4 failed; 28 ignored; 0 measured; 2 filtered out; finished in 276.27s
+  failed under load: a_new_pass_hides_the_earlier_ones_but_continuing_does_not, a_reopened_scanned_pass_shows_the_same_automatic_object_choice,
+  continue_pass_merges_the_capture_map_into_the_pass_marker_list, continuing_a_pass_after_the_card_changed_runs_on_the_passs_own_settings
+rerun of those four together: 3 passed, 1 failed (the reopened-pass test); that test alone: ok. 1 passed (2.67 s)
+```
+
+The failures are capture / replay tests ("the scanner stopped sending frames") of the load-flaky kind described above, none touches the Camera View. Both new tests pass in the full run.
+
