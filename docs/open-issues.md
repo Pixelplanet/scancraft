@@ -1387,3 +1387,40 @@ tags stay (they only mark source commits). Still on GitHub: the workflow artifac
 2026-12-01..03 runs on `main` and `dev` (`scancraft-windows-*`, built from the old decoder;
 they expire after 90 days unless deleted). The next release, from `main` with the new decoder,
 replaces them.
+
+### 4.14 Help for when automatic alignment and cleanup fail (owner, 2026-12-15) — planned, not started
+
+The owner's words, shortened: *"when alignment does not work I want an AI to do it; when cleanup or
+meshing does not work I want tools to fix the points myself."* Four requests, none built. They
+come from the thin bent shell scanned from the top and the bottom (§2.8 / the thin-wall
+alignment, [report](reports/2026-12-15-thin-wall-align.md)), where the built-in alignment found
+nothing and the owner aligned the passes by hand-made offset clouds.
+
+1. **AI alignment fallback.** When the built-in alignment fails (Poor, unconfirmed, ambiguous, or
+   no placement), the AI agent aligns the passes itself: it looks at the passes (renders, sections,
+   offset maps), proposes placements, and checks each with the measures the library already has
+   (`align.report`, `align.compare`, wall thickness, outline check, both directions). It may call
+   `align.pairs` / the manual tools of item 3. Needs the Judge tools of
+   `docs/architecture/ai-agent-tools.md` §2.2 and a safety rule that an agent placement is never
+   shown as Good: it stays a `PlacementDoubt` until the user accepts.
+2. **AI point placement.** A tool for the agent to place points at given coordinates (with
+   normals) to fill gaps in a point cloud. Placed points are marked **synthetic** (a per-point
+   flag saved with the pass), the placement is one undo step, they are drawn in their own colour,
+   and they are **excluded from measurements** (alignment quality, wall thickness, surface
+   deviation, the mesh report) unless the user accepts them. Meshing may use them only after
+   acceptance. Design in `ai-agent-tools.md` §2.5 (`points.add`).
+3. **User alignment tools for when automatic alignment fails.** Manual placement (move / rotate
+   handles, numeric entry), **flip by 180° about a chosen axis** (the request already in §2.10,
+   with ICP refinement from there), **"these are two sides of a wall"** (the user tells the
+   aligner the pass is the other face: it runs the thin-wall search with the thickness range the
+   user gives or the wall pairs they pick, instead of the automatic gate), and point pairs
+   (exists: Point Pairs; make it work between passes with no shared surface by letting the user
+   pick the same feature on the two faces, e.g. a marker block).
+4. **User point cloud repair tools for when automatic cleanup or meshing fails.** Select (brush,
+   box, lasso, connected piece) and then delete, move along the normal, flatten to a fitted plane
+   or cylinder, smooth, fill a selected gap with a fitted patch, and mark a region "keep" or
+   "ignore" for the mesher. Related: §4.7 (brush-painted areas before Make Solid), which is the
+   mesh-side half of the same idea.
+
+All four need the commands to exist as undoable app commands first (`ai-agent-tools.md` §1.2);
+items 3 and 4 are useful without any AI.

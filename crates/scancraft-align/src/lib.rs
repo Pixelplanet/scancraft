@@ -53,6 +53,7 @@ pub mod quality;
 pub mod refine;
 pub mod scale;
 pub mod symmetry;
+pub mod thin_wall;
 pub mod synthetic;
 
 use glam::{Quat, Vec3};
@@ -71,6 +72,7 @@ pub use overlap::{check_overlap, point_offsets, propose_correction, Correction, 
 pub use pairs::align_point_pairs;
 pub use quality::{evaluate, fine_match, pass_qualities, FineMatch, Quality, Shell, Verdict};
 pub use symmetry::Symmetry;
+pub use thin_wall::{ThinWallConfig, ThroughWall};
 pub use refine::{refit_free_passes, refit_free_passes_excluding, refit_weak_placements, refine_global, refine_shell, Refit, RefineConfig, RefineEdge, RefineInput, RefineResult, ShellConfig, ShellFit, WeakInput, SLID_LIMIT_MM, WEAK_REFIT_ROUNDS};
 pub use scale::{scale_from_lengths, ScaleEstimate};
 

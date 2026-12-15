@@ -1,0 +1,81 @@
+//! Two passes on the two faces of a thin bent sheet, sharing no surface: a scan from above sees
+//! the top face only, a scan from below the bottom face only, and the rim is in neither. The
+//! ordinary feature search finds nothing (or a flank of one lying on a flank of the other);
+//! `align_robust` now also tries the passes as the two sides of a wall
+//! (`scancraft_align::thin_wall`) and must place them within 1 degree and 1 mm of the truth with
+//! the thickness within 0.3 mm. Two unrelated parts must not be placed.
+//!
+//! The scenes are `scancraft_align::synthetic::thin_sheet_passes`: a V fold with a rounded crease
+//! and a curved shell, walls 2, 3.7 and 6 mm, 0.06 mm noise along the lines of sight and normals
+//! about 4 degrees off, as a depth-image normal is (`scancraft-synth` README).
+
+use glam::Vec3;
+use scancraft_align::synthetic::{thin_sheet_passes, SheetKind};
+use scancraft_align::{align_robust, PassCloud, RobustConfig, Transform, Verdict};
+
+/// (rotation error in degrees, RMS displacement over the pass in mm) against the truth.
+fn error(found: &Transform, pose: &Transform, source: &PassCloud) -> (f32, f32) {
+    let truth = pose.inverse();
+    let probe: Vec<Vec3> = scancraft_align::probe(&source.points, 3000);
+    (scancraft_align::rotation_angle(found.rotation, truth.rotation).to_degrees(), scancraft_align::rms_displacement_on(found, &truth, &probe))
+}
+
+fn check(kind: SheetKind, wall: f32, seed: u64) {
+    let (top, bottom, pose) = thin_sheet_passes(kind, wall, 0.06, 4.0, seed);
+    let start = std::time::Instant::now();
+    let r = align_robust(&bottom, &top, &RobustConfig::default()).expect("aligned");
+    let (rot, mm) = error(&r.transform(), &pose, &bottom);
+    let through = r.best.through_wall;
+    eprintln!("{kind:?} wall {wall}: {rot:.2} deg {mm:.2} mm, {:?} {:?} consistent {} ambiguous {} ({:.0} s)", r.verdict(), through.map(|t| t.thickness_mm), r.consistent, r.ambiguous(), start.elapsed().as_secs_f32());
+    assert!(rot < 1.0 && mm < 1.0, "{kind:?} wall {wall}: {rot:.2} deg, {mm:.2} mm from the truth");
+    let tw = through.unwrap_or_else(|| panic!("{kind:?} wall {wall}: not found through the wall"));
+    assert!((tw.thickness_mm - wall).abs() < 0.3, "{kind:?} wall {wall}: thickness {:.2} mm", tw.thickness_mm);
+    assert!(tw.fraction > 0.9 && tw.reverse_fraction > 0.9, "{tw:?}");
+    assert_eq!(r.verdict(), Verdict::Good, "{:?}", r.best.alignment.quality);
+    assert!(r.consistent && !r.ambiguous(), "consistent {} ambiguous {}", r.consistent, r.ambiguous());
+}
+
+#[test]
+fn a_v_fold_is_placed_through_its_wall() {
+    for wall in [2.0, 3.7, 6.0] {
+        check(SheetKind::VFold, wall, 11);
+    }
+}
+
+#[test]
+fn a_curved_shell_is_placed_through_its_wall() {
+    for wall in [2.0, 3.7, 6.0] {
+        check(SheetKind::Dome, wall, 12);
+    }
+}
+
+/// Without the thin-wall search the same pair has no usable placement: the flat flanks of the
+/// folded sheet lie on each other's planes, so the search finds a Good-looking result over a third
+/// of the pass that is 140 mm and a half turn from the truth. (The test fails on the base commit,
+/// where this is all `align_robust` does.)
+#[test]
+fn the_ordinary_search_does_not_find_the_wall_placement() {
+    let (top, bottom, pose) = thin_sheet_passes(SheetKind::VFold, 3.7, 0.06, 4.0, 11);
+    let r = align_robust(&bottom, &top, &RobustConfig { thin_wall: None, ..RobustConfig::default() }).expect("aligned");
+    let (rot, mm) = error(&r.transform(), &pose, &bottom);
+    eprintln!("ordinary: {rot:.1} deg {mm:.1} mm, {:?}, contact {:.2}", r.verdict(), r.best.alignment.quality.contact());
+    assert!(rot > 10.0 || mm > 20.0, "the ordinary search placed it: {rot:.2} deg {mm:.2} mm");
+    assert!(r.best.through_wall.is_none());
+}
+
+/// Two unrelated parts (the bottom of a curved shell against the top of a V fold) have no wall in
+/// common: nothing may be placed through a wall, and nothing Good.
+#[test]
+fn unrelated_parts_are_not_placed_through_a_wall() {
+    let (v_top, _, _) = thin_sheet_passes(SheetKind::VFold, 3.7, 0.06, 4.0, 21);
+    let (_, dome_bottom, _) = thin_sheet_passes(SheetKind::Dome, 3.7, 0.06, 4.0, 22);
+    match align_robust(&dome_bottom, &v_top, &RobustConfig::default()) {
+        Ok(r) => {
+            eprintln!("unrelated: {:?}, through {:?}, score {:.3}", r.verdict(), r.best.through_wall, r.best.score());
+            assert!(r.best.through_wall.is_none(), "placed through a wall: {:?}", r.best.through_wall);
+            assert!(r.verdict() != Verdict::Good || !r.consistent, "a Good, consistent placement of unrelated parts");
+            assert!(r.candidates.iter().all(|c| c.through_wall.is_none()), "a wall candidate survived");
+        }
+        Err(e) => eprintln!("unrelated: no placement ({e})"),
+    }
+}
