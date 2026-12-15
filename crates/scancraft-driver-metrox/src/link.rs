@@ -58,6 +58,22 @@ impl ControlRange {
     pub fn contains(&self, value: u32) -> bool {
         (self.min..=self.max).contains(&value)
     }
+
+    /// The range to enforce for `control`: the device's own, unless the device reports an
+    /// impossible one. MetroX firmware v2.2.02 answers GET_MAX = 0 for the exposure (GET_MIN = 1,
+    /// GET_CUR = 5007, GET_RES = 100), which would refuse every value; the measured working range of
+    /// that unit is used instead (1..=15000 us: 5007 is the power-on value, 15000 the dark preset
+    /// Sirgio Datum sets on the same firmware). `fallback_used` tells the caller to log it.
+    pub fn sanitized(self, control: Control) -> (ControlRange, bool) {
+        if self.min <= self.max {
+            return (self, false);
+        }
+        let (min, max) = match control {
+            Control::ExposureUs => (1, 15_000),
+            Control::Gain => (1, 15),
+        };
+        (ControlRange { min, max, current: self.current }, true)
+    }
 }
 
 /// One complete Y16 frame as the scanner sent it (frame header included), and when it arrived.

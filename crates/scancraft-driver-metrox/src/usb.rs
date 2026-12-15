@@ -385,11 +385,17 @@ impl MetroxLink for UsbLink {
 
     fn control_range(&mut self, control: Control) -> io::Result<ControlRange> {
         let (unit, sel, len) = Self::ctl(control);
-        Ok(ControlRange {
+        let raw = ControlRange {
             min: self.get_u32(GET_MIN, unit, sel, len)?,
             max: self.get_u32(GET_MAX, unit, sel, len)?,
             current: self.get_u32(GET_CUR, unit, sel, len)?,
-        })
+        };
+        let (range, fallback) = raw.sanitized(control);
+        if fallback {
+            log::warn!("MetroX: the device reports {} range {}..={}; using {}..={}", control.label(), raw.min, raw.max,
+                       range.min, range.max);
+        }
+        Ok(range)
     }
 
     fn set_control(&mut self, control: Control, value: u32) -> io::Result<u32> {

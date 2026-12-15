@@ -274,3 +274,17 @@ fn a_real_recording_replays_and_decodes() {
     eprintln!("real recording: mode {}, {} frames, median depth {med:.1} mm", m.index, l.len());
     assert!((150.0..450.0).contains(&med), "median depth {med} mm outside the MetroX's range");
 }
+
+/// MetroX firmware v2.2.02 reports the exposure range as 1..=0 (GET_MAX = 0); seen on real hardware
+/// with `metrox_probe`. A broken range must not refuse every value.
+#[test]
+fn a_device_range_with_max_below_min_falls_back_to_the_measured_one() {
+    use scancraft_driver_metrox::link::{Control, ControlRange};
+    let (r, fb) = ControlRange { min: 1, max: 0, current: 5007 }.sanitized(Control::ExposureUs);
+    assert!(fb);
+    assert_eq!((r.min, r.max, r.current), (1, 15_000, 5007));
+    assert!(r.contains(5007) && r.contains(15_000) && !r.contains(15_001));
+    let (g, fb) = ControlRange { min: 1, max: 15, current: 1 }.sanitized(Control::Gain);
+    assert!(!fb);
+    assert_eq!((g.min, g.max), (1, 15));
+}
