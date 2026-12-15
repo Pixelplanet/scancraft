@@ -27,7 +27,7 @@ fn check(kind: SheetKind, wall: f32, seed: u64) {
     let r = align_robust(&bottom, &top, &RobustConfig::default()).expect("aligned");
     let (rot, mm) = error(&r.transform(), &pose, &bottom);
     let through = r.best.through_wall;
-    eprintln!("{kind:?} wall {wall}: {rot:.2} deg {mm:.2} mm, {:?} {:?} consistent {} ambiguous {} ({:.0} s)", r.verdict(), through.map(|t| t.thickness_mm), r.consistent, r.ambiguous(), start.elapsed().as_secs_f32());
+    eprintln!("{kind:?} wall {wall}: {rot:.2} deg {mm:.2} mm, {:?} {:?} consistent {} ambiguous {} ({:.0} s)", r.verdict(), through, r.consistent, r.ambiguous(), start.elapsed().as_secs_f32());
     assert!(rot < 1.0 && mm < 1.0, "{kind:?} wall {wall}: {rot:.2} deg, {mm:.2} mm from the truth");
     let tw = through.unwrap_or_else(|| panic!("{kind:?} wall {wall}: not found through the wall"));
     assert!((tw.thickness_mm - wall).abs() < 0.3, "{kind:?} wall {wall}: thickness {:.2} mm", tw.thickness_mm);

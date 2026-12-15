@@ -708,7 +708,7 @@ pub fn align_robust(source: &PassCloud, target: &PassCloud, config: &RobustConfi
     // Refine each with the thickness estimated together with the pose, then let the outlines place
     // it along any fold it can slide along. Poses that only differed in where they stopped sliding
     // end up as one.
-    let polish = |c: &Candidate| -> Candidate {
+    let polish = |c: &Candidate| -> Option<Candidate> {
         let tw = c.through_wall.expect("set above");
         let again = |pose: Transform, c: &Candidate| -> Option<Candidate> {
             let mut next = make_candidate(pose, c.voxel_mm, c.reversed);
@@ -717,18 +717,27 @@ pub fn align_robust(source: &PassCloud, target: &PassCloud, config: &RobustConfi
             (next.score() >= 0.98 * c.score()).then_some(next)
         };
         let mut best = *c;
-        let (pose, _) = thin_wall::profile_thickness(source, target, best.alignment.transform, tw.thickness_mm, wall_config.range_mm);
+        let (pose, fitted_mm, _) = thin_wall::profile_thickness(source, target, best.alignment.transform, tw.thickness_mm, wall_config.range_mm);
         if let Some(next) = again(pose, &best) {
             best = next;
         }
-        if let Some(next) = again(thin_wall::settle_slide(source, target, best.alignment.transform, 8.0), &best) {
+        // Sliding along a fold leaves the wall as thick as it was; a slide that changes the thickness
+        // by more is the pose drifting along the surface normal, which the data does not pin.
+        if let Some(next) = again(thin_wall::settle_slide(source, target, best.alignment.transform, 8.0), &best).filter(|next| {
+            let (a, b) = (best.through_wall.map_or(0.0, |w| w.thickness_mm), next.through_wall.map_or(0.0, |w| w.thickness_mm));
+            (a - b).abs() <= 0.6
+        }) {
             best = next;
         }
-        best
+        // Two independent measures of the thickness have to agree: the one the pose was fitted
+        // with and the median gap of the paired faces at the end. Where they differ (the pose drifted
+        // along the surface normal) the data does not pin this placement.
+        let measured_mm = best.through_wall.map_or(0.0, |w| w.thickness_mm);
+        ((measured_mm - fitted_mm).abs() <= 0.6).then_some(best)
     };
     let mut polished: Vec<Candidate> = Vec::new();
     for c in walls.iter().take(wall_config.polish) {
-        let c = polish(c);
+        let Some(c) = polish(c) else { continue };
         // One result per pose and direction: the two directions finding the same pose is the evidence
         // that it is right.
         if polished.iter().all(|k| k.reversed != c.reversed || !Agreement::between(&k.alignment.transform, &c.alignment.transform, &wall_probe).within(1.5, 2.0)) {
@@ -749,12 +758,13 @@ pub fn align_robust(source: &PassCloud, target: &PassCloud, config: &RobustConfi
     let mut walls = polished;
     walls.sort_by(|a, b| b.score().total_cmp(&a.score()));
     let floor = wall_config.clearly_better * ordinary.best.score().max(1e-3);
-    // Against a Good, consistent ordinary placement the wall has to be Good too and cover most of both
-    // passes.
+    // A placement through a wall is only offered when it is Good (an Uncertain one would replace a
+    // correct but weak overlap, as on a same-side pair with a regular hole pattern); against a Good,
+    // consistent ordinary placement it also has to cover most of both passes.
     walls.retain(|c| {
         let tw = c.through_wall.expect("set above");
-        let strong = !settled || (c.verdict() == Verdict::Good && tw.fraction.min(tw.reverse_fraction) >= wall_config.settled_contact);
-        c.verdict() != Verdict::Poor && c.score() >= floor && strong
+        let strong = !settled || tw.fraction.min(tw.reverse_fraction) >= wall_config.settled_contact;
+        c.verdict() == Verdict::Good && c.score() >= floor && strong
     });
     if walls.is_empty() {
         return Ok(ordinary);

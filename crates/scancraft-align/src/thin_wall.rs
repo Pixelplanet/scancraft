@@ -146,7 +146,7 @@ pub fn supporters(pose: &Transform, poses: &[WallPose], probe: &[glam::Vec3], co
 /// fit is not left to estimate the thickness: it is held at each of a series of values (coarse,
 /// then finer round the best), the pose fitted at each, and the thickness whose pairs agree best
 /// about it is taken.
-pub fn profile_thickness(source: &PassCloud, target: &PassCloud, pose: Transform, near_mm: f32, range_mm: (f32, f32)) -> (Transform, f32) {
+pub fn profile_thickness(source: &PassCloud, target: &PassCloud, pose: Transform, near_mm: f32, range_mm: (f32, f32)) -> (Transform, f32, f32) {
     let fit = |t: f32| refine_shell(source, target, pose, &ShellConfig { sample_mm: 2.0, max_points: 20_000, thickness_mm: Some(t), fixed_thickness: true, iterations: 5, ..ShellConfig::default() });
     let scan = |ts: Vec<f32>| -> Vec<(f32, f32, usize)> { ts.into_par_iter().map(|t| { let f = fit(t); (t, f.wall_rmse_mm, f.wall_pairs) }).collect() };
     let pick = |rows: &[(f32, f32, usize)]| -> Option<f32> {
@@ -155,11 +155,21 @@ pub fn profile_thickness(source: &PassCloud, target: &PassCloud, pose: Transform
     };
     let (lo, hi) = range_mm;
     let coarse: Vec<f32> = (0..).map(|k| lo + 0.4 * k as f32).take_while(|t| *t <= hi + 1e-3).chain(std::iter::once(near_mm)).collect();
-    let Some(t0) = pick(&scan(coarse)) else { return (pose, near_mm) };
+    let rows = scan(coarse);
+    let Some(t0) = pick(&rows) else { return (pose, near_mm, 1.0) };
     let fine: Vec<f32> = (-4..=4).map(|k| (t0 + 0.1 * k as f32).clamp(lo, hi)).collect();
     let t1 = pick(&scan(fine)).unwrap_or(t0);
     let f = refine_shell(source, target, pose, &ShellConfig { thickness_mm: Some(t1), ..ShellConfig::default() });
-    (f.alignment.transform, f.thickness_mm)
+    // How well the data pins the thickness: the wall residual 1.2 mm either way over the residual at
+    // the best. About 1 when the pose and the thickness trade off freely (a smooth dome).
+    let at = |t: f32| rows.iter().filter(|r| r.1.is_finite() && (r.0 - t).abs() < 0.21).map(|r| r.1).fold(f32::INFINITY, f32::min);
+    let best = at(t0);
+    let sides: Vec<f32> = [t0 - 1.2, t0 + 1.2].into_iter().filter(|t| *t >= lo - 1e-3 && *t <= hi + 1e-3).map(at).filter(|v| v.is_finite()).collect();
+    let sharpness = if sides.is_empty() || !best.is_finite() || best <= 0.0 { 1.0 } else { (sides.iter().sum::<f32>() / sides.len() as f32 / best).max(1.0) };
+    if std::env::var_os("SCANCRAFT_WALL_DEBUG").is_some() {
+        eprintln!("profile: t0 {t0:.2} t1 {t1:.2} best rms {best:.4} sharpness {sharpness:.2}; rows {:?}", rows.iter().map(|r| (r.0, (r.1 * 1000.0).round() / 1000.0)).collect::<Vec<_>>());
+    }
+    (f.alignment.transform, f.thickness_mm, sharpness)
 }
 
 /// Where along its weakest motion (the way a bent sheet slides along its own fold) the two faces
@@ -200,8 +210,6 @@ pub fn settle_slide(source: &PassCloud, target: &PassCloud, transform: Transform
     let step = f64::from(range_mm) / 8.0;
     let (coarse, _) = scan(0.0, f64::from(range_mm), 8);
     let (fine, best) = scan(coarse, step, 8);
-    if false { eprintln!("settle_slide: twist {:?} radius {:.1} here {here:.4} best {best:.4} coarse {coarse:.2} fine {fine:.2}", motion.twist, motion.radius);
-    for k in -8..=8 { let sv = k as f64; eprintln!("   s {sv:5.1}: {:.4}", cover(&at(sv))); } }
     if best >= here + 0.004 {
         at(fine)
     } else {
