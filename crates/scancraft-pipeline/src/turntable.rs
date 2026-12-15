@@ -1410,6 +1410,9 @@ pub fn estimate_region(points: &[Vec3], config: &TurntableConfig) -> Option<Turn
     estimate_region_detailed(points, config, true).map(|e| e.region)
 }
 
+const REGION_INLIER_MM: f32 = 1.0;
+const SUPPORT_CLEARANCE_MM: f32 = 15.0;
+
 fn estimate_region_detailed(points: &[Vec3], config: &TurntableConfig, require_support: bool) -> Option<RegionEstimate> {
     if points.len() < 500 {
         return None;
@@ -1419,27 +1422,48 @@ fn estimate_region_detailed(points: &[Vec3], config: &TurntableConfig, require_s
     // 1 mm, not 2: a turntable disc a few mm above the table, seen at a grazing angle, let a
     // plane tilted by ~2 degrees through both collect more points within 2 mm than either plane
     // (simulator turntable scene, 2026-11-28); the depth noise of a plane is ~0.25 mm RMS.
-    const INLIER_MM: f32 = 1.0;
     let sample: Vec<Vec3> = points.iter().step_by((points.len() / 4000).max(1)).copied().collect();
     // Marker-assisted modes retain their configurable search. For an automatic
     // crop without marker evidence, a 22-degree tilted vertical face is too steep.
     let min_up = if require_support { config.min_up.max(0.5) } else { config.min_up };
     let search = PlaneSearch {
         iterations: 400,
-        inlier_mm: INLIER_MM,
+        inlier_mm: REGION_INLIER_MM,
         orientation: NormalOrientation::TowardsPoint(Vec3::ZERO),
         prefer: Some((Vec3::Z, min_up)),
         seed: 0x9e37_79b9,
         ..PlaneSearch::default()
     };
-    let candidate = ransac_plane(&sample, None, &search)?;
-    if require_support && (!candidate.preferred || candidate.inliers < 50 || candidate.inliers * 10 < sample.len()) {
+    let fit = |samples: &[Vec3], search: &PlaneSearch| {
+        let candidate = ransac_plane(samples, None, search)?;
+        if require_support && (!candidate.preferred || candidate.inliers < 50 || candidate.inliers * 10 < sample.len()) {
+            return None;
+        }
+        let plane = refine_plane(points, candidate.plane, &[REGION_INLIER_MM; 2])?;
+        (!require_support || plane.normal.z >= min_up).then_some(plane)
+    };
+    let plane = fit(&sample, &search)?;
+    let region = region_on_plane(points, config, require_support, plane);
+    if region.is_some() || !require_support {
+        return region;
+    }
+
+    // A broad part top can outvote the visible platter. Try a distinctly lower,
+    // nearly parallel plane with the same inlier threshold against the full sample.
+    let clearance = config.plane_margin_mm + SUPPORT_CLEARANCE_MM;
+    let lower: Vec<_> = sample.iter().copied().filter(|&p| plane.distance(p) < -clearance).collect();
+    if lower.len() < 50 || lower.len() * 10 < sample.len() {
         return None;
     }
-    let plane = refine_plane(points, candidate.plane, &[INLIER_MM; 2])?;
-    if require_support && plane.normal.z < min_up {
+    let parallel = 10.0_f32.to_radians().cos();
+    let lower_plane = fit(&lower, &PlaneSearch { prefer: Some((plane.normal, parallel)), ..search })?;
+    if lower_plane.normal.dot(plane.normal) < parallel {
         return None;
     }
+    region_on_plane(points, config, true, lower_plane)
+}
+
+fn region_on_plane(points: &[Vec3], config: &TurntableConfig, require_support: bool, plane: Plane) -> Option<RegionEstimate> {
     let normal = plane.normal;
     let mut offset = -plane.d;
 
@@ -1565,12 +1589,12 @@ fn estimate_region_detailed(points: &[Vec3], config: &TurntableConfig, require_s
         // plane. Allow shallow dips, including a thin platter's skirt.
         let below = points.iter().filter(|&&p| {
             p.y <= base_far_y + CONTACT_MM
-                && plane.distance(p) < -(margin + 15.0)
+                && plane.distance(p) < -(margin + SUPPORT_CLEARANCE_MM)
                 && near_footprint(flat(p))
         }).count();
         if below >= 50 {
             let inliers = points.iter().filter(|&&p| {
-                plane.abs_distance(p) <= INLIER_MM && near_footprint(flat(p))
+                plane.abs_distance(p) <= REGION_INLIER_MM && near_footprint(flat(p))
             }).count();
             if below * 10 >= inliers {
                 return None;
@@ -1578,7 +1602,7 @@ fn estimate_region_detailed(points: &[Vec3], config: &TurntableConfig, require_s
         }
 
         let support: Vec<_> = points.iter()
-            .filter(|p| (normal.dot(**p) - offset).abs() <= INLIER_MM)
+            .filter(|p| (normal.dot(**p) - offset).abs() <= REGION_INLIER_MM)
             .map(|&p| flat(p))
             .filter(|&p| near_footprint(p))
             .collect();
@@ -2460,7 +2484,7 @@ mod tests {
                 ray_box(to_object * o, to_object * d, Vec3::new(-55.0, -55.0, DISC_TOP), Vec3::new(55.0, 55.0, DISC_TOP + 70.0))
             };
             let platter = ray_cylinder(o, d, DISC_R, 0.0, DISC_TOP);
-            let table = if d.z < 0.0 { -o.z / d.z } else { f32::INFINITY };
+            let table = if !cylinder && d.z < 0.0 { -o.z / d.z } else { f32::INFINITY };
             table.min(platter.unwrap_or(f32::INFINITY)).min(object.unwrap_or(f32::INFINITY))
         });
         let (filter, geometry) = initialize_solid_scene(depth.clone());
@@ -2469,7 +2493,7 @@ mod tests {
         let sensor_at_platter = Vec3::Y * 300.0 + world_to_sensor * (Vec3::Z * (DISC_TOP - target_height));
         let height = region.height_of(sensor_at_platter);
         assert!(region.normal.dot(world_to_sensor * Vec3::Z) > 0.999, "{region:?}");
-        assert!(height.abs() < 1.0 || (height - DISC_TOP).abs() < 1.0, "platter height {height}, {region:?}");
+        assert!(height.abs() < 1.0 || (!cylinder && (height - DISC_TOP).abs() < 1.0), "platter height {height}, {region:?}");
         assert!(geometry.cloud.len() < depth.to_point_cloud(200.0, 600.0).len());
     }
 
