@@ -625,30 +625,29 @@ impl RevopointDevice {
         &mut self,
         sync: Arc<crate::color_stream::ColorSync>,
         recorder: Option<scancraft_driver::RawRecorder>,
-        illuminate_rgb: bool,
-        start_projector_trigger: bool,
+        fill_enabled: bool,
+        usb_hybrid_color: bool,
     ) -> Result<(), DriverError> {
         self.progress.report(StartStage::StartingColor);
         self.ctl.start_transcript();
         let configured = async {
             match crate::color_stream::configure(&self.ctl).await {
                 Ok(()) => {
-                    self.color_task = Some(self.media.open_color(self.calibration.color.clone(), sync, self.paused.clone(), recorder));
-                    if illuminate_rgb {
+                    self.color_task = Some(self.media.open_color(self.calibration.color.clone(), sync.clone(), self.paused.clone(), recorder));
+                    if usb_hybrid_color {
+                        sync.wait_first_frame().await?;
                         crate::color_stream::illuminate(&self.ctl).await?;
+                        self.ctl.preisp("0x481 1").await?;
+                        self.ctl.preisp("0xb04 1").await?;
                     }
                 }
+                Err(e) if usb_hybrid_color => return Err(e),
                 Err(e) => {
-                    // Preserve the depth stream if only the RGB camera setup failed.
                     log::warn!("RGB stream not started: {e}");
-                    if illuminate_rgb {
+                    if fill_enabled {
                         self.ctl.preisp("0xb03 0").await?;
                     }
                 }
-            }
-            if start_projector_trigger {
-                self.ctl.preisp("0x481 1").await?;
-                self.ctl.preisp("0xb04 1").await?;
             }
             Ok(())
         }.await;
@@ -928,10 +927,14 @@ impl ScannerDevice for RevopointDevice {
             // device lists none (`new_usb`); it streams next to the depth stream otherwise.
             return Err(DriverError::InvalidParameter("this connection has no colour camera (over USB, SCANCRAFT_USB_NO_COLOR turns it off): scan without colour".into()));
         }
-        // White fill is part of Color tracking setup. Texture recording in Feature
-        // and marker modes keeps the depth mode's illumination settings.
-        let illuminate_rgb = config.tracking == TrackingMode::Color;
-        let start_projector_trigger = config.light == LightSource::HybridHd && config.tracking == TrackingMode::Color;
+        let wifi = self.ctl.safe_during_stream();
+        let color = config.tracking == TrackingMode::Color;
+        let hybrid_color = color && config.light == LightSource::HybridHd;
+        let usb_hybrid_color = hybrid_color && !wifi;
+        // The Cross Lines LED-on sequence is documented for Wi-Fi. Hybrid Wi-Fi
+        // puts the fill in its projector setup before the gate opens.
+        let setup_fill = usb_hybrid_color || (wifi && color && config.light == LightSource::CrossLines);
+        let fill_enabled = hybrid_color || setup_fill;
         let color_sync = wants_color.then(|| Arc::new(crate::color_stream::ColorSync::default()));
         let frame_sync = color_sync.clone();
 
@@ -951,7 +954,7 @@ impl ScannerDevice for RevopointDevice {
         self.stream_tracking = Some(config.tracking);
         self.laser_exposure = mode.laser_exposure();
         let drops = Arc::clone(&self.frame_drops);
-        self.start_stream(mode, config.light, illuminate_rgb, main_rec, move |mut frame| {
+        self.start_stream(mode, config.light, setup_fill, main_rec, move |mut frame| {
             frame.imu = frame.imu.or_else(|| latest(&mut imu_rx));
             if let Some(sync) = &frame_sync {
                 frame.color = sync.take_match(frame.timestamp_ms, Duration::from_millis(120));
@@ -968,7 +971,7 @@ impl ScannerDevice for RevopointDevice {
         })
         .await?;
         if let Some(sync) = color_sync {
-            if let Err(e) = self.start_color_stream(sync, rgb_rec, illuminate_rgb, start_projector_trigger).await {
+            if let Err(e) = self.start_color_stream(sync, rgb_rec, fill_enabled, usb_hybrid_color).await {
                 // A failed LED or trigger write can leave a partly configured scan. Run
                 // the normal stop while the media readers are still held.
                 self.shut_down_stream().await;
@@ -1573,10 +1576,10 @@ pR: !!opencv-matrix
             (LightSource::HybridHd, TrackingMode::Color, false, true),
             (LightSource::HybridHd, TrackingMode::Feature, false, false),
             (LightSource::HybridHd, TrackingMode::Feature, true, false),
-            (LightSource::FullFieldHd, TrackingMode::Color, false, true),
+            (LightSource::FullFieldHd, TrackingMode::Color, false, false),
             (LightSource::FullFieldHd, TrackingMode::Marker, true, false),
             (LightSource::FullFieldHd, TrackingMode::GlobalMarker, true, false),
-            (LightSource::VcselRapid, TrackingMode::Color, false, true),
+            (LightSource::VcselRapid, TrackingMode::Color, false, false),
             (LightSource::CrossLines, TrackingMode::Color, false, true),
             (LightSource::CrossLines, TrackingMode::Marker, true, false),
             (LightSource::CrossLines, TrackingMode::GlobalMarker, true, false),
@@ -1596,24 +1599,24 @@ pR: !!opencv-matrix
             let manual = locations("0xb02%200");
             let luma = locations("0xb12%20255");
             let trigger = locations("0x481%201");
-            assert_eq!(enable.len(), if light_rgb { 2 } else { 0 }, "{light:?}/{tracking:?}: {start:?}");
+            assert_eq!(enable.len(), usize::from(light_rgb), "{light:?}/{tracking:?}: {start:?}");
             if light_rgb {
                 let rgb_setup = locations("set_whitebalance_mode")[0];
                 assert!(enable[0] < manual[0] && manual[0] < luma[0] && luma[0] < rgb_setup);
-                assert!(rgb_setup < enable[1] && enable[1] < manual[1] && manual[1] < luma[1]);
+                assert!(locations("0xb11%206000").iter().any(|&i| i < enable[0]));
             }
-            assert_eq!(trigger.len(), usize::from(light == LightSource::HybridHd && tracking == TrackingMode::Color), "{start:?}");
+            assert_eq!(trigger.len(), 0, "{start:?}");
             if light == LightSource::HybridHd {
                 assert_eq!(locations("0x707%20200%20600").len(), 1);
                 if tracking == TrackingMode::Color {
                     assert_eq!(locations("0xb11%206000").len(), 1);
-                    assert_eq!(locations("0x911%203000").len(), 2);
-                    assert_eq!(locations("0xb1b%2065").len(), 2);
+                    assert_eq!(locations("0x911%203000").len(), 1);
+                    assert_eq!(locations("0xb1b%2065").len(), 1);
                     let gates = locations("0xb04%201");
-                    assert_eq!(gates.len(), 2);
-                    assert!(gates[0] < enable[0] && luma[1] < trigger[0] && trigger[0] < gates[1], "{start:?}");
+                    assert_eq!(gates.len(), 1);
+                    assert!(luma[0] < gates[0], "{start:?}");
                 } else {
-                    assert_eq!(locations("0xb11%2011000").len(), 1);
+                    assert_eq!(locations("0xb11%206000").len(), 1);
                     assert_eq!(locations("0xb03%200").len(), 1);
                 }
             }
@@ -1623,6 +1626,59 @@ pR: !!opencv-matrix
                 assert!(q.contains(reg) && *readers == expected_streams, "{stop:?}");
             }
             assert!(stop.len() >= 5, "{stop:?}");
+            assert!(wait_for(Duration::from_secs(5), || media.load(Ordering::SeqCst) == 0).await);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn usb_hybrid_post_rgb_commands_wait_for_a_frame() {
+        let (addr, media, _) = fake_scanner_logged(None).await;
+        let mut dev = RevopointDevice::new_wifi(&addr, String::new()).await.unwrap();
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        dev.ctl = Control::with_transport(LoggedControl { queries: log.clone(), safe: false, live_camera: false }, "test");
+        let sync = Arc::new(crate::color_stream::ColorSync::default());
+        let release_rgb = async {
+            assert!(wait_for(Duration::from_secs(2), || media.load(Ordering::SeqCst) == 1).await);
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            assert!(!log.lock().unwrap().iter().any(|q| q.contains("0xb03") || q.contains("0x481")));
+            sync.push(scancraft_core::ColorFrame {
+                image: scancraft_core::RgbImage { width: 1, height: 1, channels: 3, data: vec![0; 3] },
+                jpeg: None, timestamp_ms: 0, camera: None,
+            });
+        };
+        let (result, ()) = tokio::join!(dev.start_color_stream(sync.clone(), None, true, true), release_rgb);
+        result.unwrap();
+        let queries = log.lock().unwrap().clone();
+        assert_eq!(queries.len(), 9);
+        for (q, expected) in queries[4..].iter().zip(["0xb03%201", "0xb02%200", "0xb12%20255", "0x481%201", "0xb04%201"]) {
+            assert!(q.contains(expected), "{queries:?}");
+        }
+        dev.shut_down_stream().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn usb_other_color_modes_open_rgb_without_white_fill_writes() {
+        let _one_at_a_time = STREAM_TESTS.lock().await;
+        let (addr, media, _) = fake_scanner_logged(None).await;
+        let mut dev = RevopointDevice::new_wifi(&addr, String::new()).await.unwrap();
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        dev.ctl = Control::with_transport(LoggedControl { queries: log.clone(), safe: false, live_camera: false }, "test");
+        let mut calibration = Arc::into_inner(streams::test_link::calibration()).unwrap();
+        calibration.color = Some(Arc::new(scancraft_core::ColorCamera {
+            width: 640, height: 480,
+            intrinsics: scancraft_core::PinholeIntrinsics { fx: 600.0, fy: 600.0, cx: 320.0, cy: 240.0 },
+            distortion: [0.0; 5], rotation: glam::Mat3::IDENTITY, translation: glam::Vec3::ZERO,
+        }));
+        dev.calibration = Arc::new(calibration);
+        dev.capabilities.has_rgb_camera = true;
+        for light in [LightSource::FullFieldHd, LightSource::CrossLines] {
+            log.lock().unwrap().clear();
+            let config = ScanConfig { light, tracking: TrackingMode::Color, ..Default::default() };
+            let _frames = dev.start_scan(&config).await.unwrap();
+            assert!(wait_for(Duration::from_secs(5), || media.load(Ordering::SeqCst) == 2).await);
+            let queries = log.lock().unwrap().clone();
+            dev.stop_scan().await.unwrap();
+            assert!(!queries.iter().any(|q| q.contains("0xb03%201") || q.contains("0xb02%200") || q.contains("0xb12%20255") || q.contains("0x481")), "{light:?}: {queries:?}");
             assert!(wait_for(Duration::from_secs(5), || media.load(Ordering::SeqCst) == 0).await);
         }
     }

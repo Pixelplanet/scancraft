@@ -95,6 +95,7 @@ pub fn decode_packet(payload: &[u8], camera: Option<&Arc<ColorCamera>>) -> Resul
 pub struct ColorSync {
     state: Mutex<SyncState>,
     arrived: Condvar,
+    first_frame: tokio::sync::Notify,
 }
 
 #[derive(Default)]
@@ -113,8 +114,17 @@ impl ColorSync {
         while s.frames.len() > Self::CAPACITY {
             s.frames.pop_front();
         }
+        if s.last_arrival.is_none() {
+            self.first_frame.notify_one();
+        }
         s.last_arrival = Some(Instant::now());
         self.arrived.notify_all();
+    }
+
+    /// Wait for a decoded RGB frame without blocking either stream reader.
+    pub(crate) async fn wait_first_frame(&self) -> Result<(), DriverError> {
+        tokio::time::timeout(Duration::from_secs(5), self.first_frame.notified()).await
+            .map_err(|_| DriverError::Protocol("no RGB frame arrived during Hybrid startup".into()))
     }
 
     /// The colour frame taken within [`MATCH_TOLERANCE_MS`] of `timestamp_ms`. Waits up to `wait`
@@ -153,9 +163,11 @@ pub async fn configure(ctl: &Control) -> Result<(), DriverError> {
     ctl.cgi_ok("cam_type=usb&set_whitebalance_mode=1").await
 }
 
+pub(crate) const WHITE_FILL: [&str; 3] = ["0xb03 1", "0xb02 0", "0xb12 255"];
+
 /// Enables manual white fill at Revo Scan 6's scan level (SDK log 2026-12-15).
 pub(crate) async fn illuminate(ctl: &Control) -> Result<(), DriverError> {
-    for command in ["0xb03 1", "0xb02 0", "0xb12 255"] {
+    for command in WHITE_FILL {
         ctl.preisp(command).await?;
     }
     Ok(())

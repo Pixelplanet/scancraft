@@ -96,18 +96,17 @@ scanner's media server delivered no data on any stream (`camera_id=21` included,
   `SCANCRAFT_RECORD_DIR` is set); `device.rs` starts it after the depth stream when
   `ScanConfig::color_texture` is set or tracking is `Color`.
 - **White fill.** The 2026-12-15 USB SDK log [C] shows Revo Scan 6 sending
-  `0xb03 1` (enable), `0xb02 0` (manual control) and `0xb12 255` (white LED level),
-  in that order around the Hybrid HD + Color start and again after streaming starts. Hybrid
-  Feature uses `0xb03 0` and `0xb11 11000`, compared with `0xb11 6000` for Color. ScanCraft
-  applies the fill after depth setup and repeats it when starting the RGB reader for Color
-  tracking. Feature, Marker and Global Marker use the depth mode's illumination settings
-  during optional RGB recording. The 2026-11-10 Cross Lines + Marker DSP log has
-  `0xb03 0`. Preview retains its existing emitter settings. [Laser Marker capture](laser.md#same-day-later-lasers-work-with-revos-marker-mode-sequence)
-- **Trigger and stop.** The same log [C] shows `0x481 1`, then `0xb04 1` at Hybrid HD + Color
-  scan start. ScanCraft sends both during setup. The shared stop already sends `0x483`,
+  `0xb11 6000`, then `0xb03 1` (enable), `0xb02 0` (manual control) and `0xb12 255`
+  (white LED level) around the Hybrid HD + Color start. ScanCraft enables white fill in
+  Hybrid Color and Wi-Fi Cross Lines Color. The latter uses the documented Wi-Fi LED-on
+  settings. Full-field, VCSEL, and texture-only Feature and marker paths keep white fill off.
+  [Laser capture](laser.md#2026-11-10-firmware-v5399)
+- **Trigger and stop.** USB Hybrid Color waits for a decoded RGB frame before repeating the
+  fill and sending `0x481 1 → 0xb04 1`. Wi-Fi Hybrid Color sends the fill once before the
+  projector gate, with no explicit start trigger. The shared stop sends `0x483`,
   `0xb04 0`, `0xb01 0`, `0xb03 0` and then `close_stream_all` with the readers still open.
-  See [DSP register meanings](device-internals.md)
-  and the [command and verification report](../reports/2026-12-15-hybrid-color.md).
+  [DSP register meanings](device-internals.md) ·
+  [Command and verification report](../reports/2026-12-15-hybrid-color.md#review-2)
 - Colour model: `scancraft_core::ColorCamera` (projection, distortion, `world_from_color`).
 - Crate `scancraft-color`:
   - `RgbKeyframe` — the per-pass record for texturing and Gaussian splatting: `jpeg` (bytes as
