@@ -153,6 +153,14 @@ pub async fn configure(ctl: &Control) -> Result<(), DriverError> {
     ctl.cgi_ok("cam_type=usb&set_whitebalance_mode=1").await
 }
 
+/// Enables manual white fill at Revo Scan 6's scan level (SDK log 2026-12-15).
+pub(crate) async fn illuminate(ctl: &Control) -> Result<(), DriverError> {
+    for command in ["0xb03 1", "0xb02 0", "0xb12 255"] {
+        ctl.preisp(command).await?;
+    }
+    Ok(())
+}
+
 /// Downloads and parses the RGB calibration (`/data/camparam/Prgb.bin`, `Distort.bin`,
 /// `LC_RT.bin`; formats in [`crate::calibration::parse_color_calibration`]).
 pub async fn download_calibration(ctl: &Control) -> Result<ColorCamera, DriverError> {

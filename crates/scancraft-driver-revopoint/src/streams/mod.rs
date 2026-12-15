@@ -123,7 +123,7 @@ pub fn for_config(config: &ScanConfig, calibration: &Arc<DeviceCalibration>) -> 
         Some(Kind::LinesWithDots) => Ok(Box::new(LinesWithDots::new(object, calibration.clone(), config.laser_exposure_us)?)),
         Some(Kind::Laser) => Ok(Box::new(LaserLines::new(config.light, object, calibration, config.laser_exposure_us)?)),
         Some(Kind::Vcsel) => Ok(Box::new(Vcsel::new(object, calibration.clone())?)),
-        Some(Kind::Hybrid) => Ok(Box::new(Hybrid::new(object, calibration.clone())?)),
+        Some(Kind::Hybrid) => Ok(Box::new(Hybrid::new(object, calibration.clone())?.with_tracking(config.tracking))),
         None => Err(DriverError::InvalidParameter(format!("{} is not implemented for the POP 4 yet", config.light.label()))),
     }
 }

@@ -1899,18 +1899,27 @@ impl ScanCraftApp {
         }
     }
 
-    /// A scan mode without a camera preset: the depth window moves to the mode's working
-    /// distance (driver text) when the current one does not lie inside it. The window of a mode
-    /// with a preset comes from [`ScanCraftApp::apply_preset`].
+    /// Fit the depth window when entering a light source. Hybrid's stereo window follows the
+    /// preset even when the user's camera exposure and gain are carried over from another mode.
     fn fit_depth_window_to_mode(&mut self) {
-        if scan_modes::preset(self.scan_config.light, self.scan_config.object).is_some() {
-            return;
-        }
-        let Some((lo, hi)) = self.modes().and_then(|m| m.info.light(self.scan_config.light)).and_then(|t| t.distance_mm) else { return };
-        let (lo, hi) = (lo as f32, hi as f32);
-        if self.settings.min_mm >= lo && self.settings.max_mm <= hi {
-            return;
-        }
+        let preset = scan_modes::preset(self.scan_config.light, self.scan_config.object);
+        let (lo, hi) = if self.scan_config.light == scancraft_driver::LightSource::HybridHd {
+            let Some((_, _, range)) = preset else { return };
+            if (self.settings.min_mm, self.settings.max_mm) == range {
+                return;
+            }
+            range
+        } else {
+            if preset.is_some() {
+                return;
+            }
+            let Some((lo, hi)) = self.modes().and_then(|m| m.info.light(self.scan_config.light)).and_then(|t| t.distance_mm) else { return };
+            let (lo, hi) = (lo as f32, hi as f32);
+            if self.settings.min_mm >= lo && self.settings.max_mm <= hi {
+                return;
+            }
+            (lo, hi)
+        };
         self.settings.min_mm = lo;
         self.settings.max_mm = hi;
         // No Reset: the window follows the mode's distance, there is no earlier value to go back to.
@@ -18799,6 +18808,27 @@ mod tests {
         app.live_ai = Arc::new(crate::worker::LiveAiState::with_backend(crate::live_ai::fake::FakeBackend::new([0.3, 0.3, 0.7, 0.7])));
         app.sync_live_ai_setting();
         assert!(app.live_mask_line().is_some_and(|l| l.contains("no colour")), "{:?}", app.live_mask_line());
+    }
+
+    #[test]
+    fn hybrid_depth_window_follows_the_mode_with_or_without_exposure_override() {
+        use scancraft_driver::LightSource;
+        for camera_override in [false, true] {
+            let mut app = pop4_app();
+            app.settings.min_mm = 250.0;
+            app.settings.max_mm = 500.0;
+            app.scan_config.camera_override = camera_override;
+            app.scan_config.depth_exposure_us = 4321;
+            app.choose_mode(crate::scan_modes::Field::Light, Choice { light: LightSource::HybridHd, ..app.mode_choice() });
+            assert_eq!(app.scan_config.light, LightSource::HybridHd);
+            assert_eq!((app.settings.min_mm, app.settings.max_mm), (200.0, 600.0));
+            assert_eq!(app.scan_config.camera_override, camera_override);
+            if camera_override {
+                assert_eq!(app.scan_config.depth_exposure_us, 4321);
+            }
+            app.apply_preset();
+            assert_eq!((app.settings.min_mm, app.settings.max_mm), (200.0, 600.0));
+        }
     }
 
     #[test]

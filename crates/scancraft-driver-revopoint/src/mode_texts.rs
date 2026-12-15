@@ -114,7 +114,7 @@ pub fn describe(m: &ModeSupport) -> ModeInfo {
                 speed_level: 2,
                 detail: "High".into(),
                 detail_level: 3,
-                distance_mm: Some(full_field_range),
+                distance_mm: Some(crate::streams::hybrid::WINDOW_MM),
                 status: "Works over Wi-Fi (about 8 fps) and USB (10-12 fps) on static scenes. Face not verified.".into(),
                 source: format!("{MODES_DOC} §2, §3"),
                 badge: badge_untested(),
