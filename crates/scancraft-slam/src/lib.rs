@@ -802,6 +802,13 @@ impl Tracker {
         self.fused.take_frame_counts()
     }
 
+    /// Clears the rolling inlier-count history when the tracked geometry domain legitimately
+    /// changes size (e.g. switching from whole-scene tracking to an object mask or turntable crop).
+    /// The absolute support floor still applies on every frame while the new baseline forms.
+    pub fn reset_support_history(&mut self) {
+        self.support_history.clear();
+    }
+
     /// The geometric support gate used for this frame. The first view uses its occupied
     /// registration voxels instead of model matches. Fixed marker poses use their own gate.
     pub fn registration_limit(&self) -> usize {
@@ -1386,19 +1393,42 @@ impl Tracker {
         // A strong RGB pose can preserve tangential motion ICP cannot see. Score it at that
         // pose before falling back to ICP, which may use the same estimate as a starting guess.
         let fixed_fit = fixed_colour.map(|h| align(&source, &target, h.pose, &self.config.gates_mm, 0));
+        let mut jump_candidate: Option<(point_to_plane::AlignResult, f32)> = None;
         for r in fixed_fit.into_iter().chain(guesses.into_iter().map(|g| align(&source, &target, g, &self.config.gates_mm, iterations))) {
             let c = depth.map_or(0.0, |(d, k)| self.visibility_conflict(&r.pose, d, k));
+            let quick_jump = self.quick_jump(&r.pose);
+            let large_lost_step = self.state == TrackingState::Lost && self.last_accepted.is_some_and(|(_, p)| large_pose_step(&p, &r.pose));
             let motion_ok = if confirming {
                 self.confirms(&r.pose, &self.current_pose) && self.colour_consistent(&r.pose)
             } else {
-                !self.quick_jump(&r.pose)
-                    && !(self.state == TrackingState::Lost && self.last_accepted.is_some_and(|(_, p)| large_pose_step(&p, &r.pose)))
+                !quick_jump && !large_lost_step
             };
-            if r.inliers >= self.registration_limit && r.inlier_ratio >= ratio && r.rmse_mm <= self.config.max_rmse_mm
-                && c <= conflict && motion_ok && self.imu_consistent(&r.pose)
-            {
+            let geo_ok = r.inliers >= self.registration_limit
+                && r.inlier_ratio >= ratio
+                && r.rmse_mm <= self.config.max_rmse_mm
+                && c <= conflict
+                && self.imu_consistent(&r.pose);
+            if geo_ok && motion_ok {
                 accepted = Some((r, c, false));
                 break;
+            }
+            if !confirming && geo_ok && quick_jump {
+                // Geometry confirmed a pose > 60 mm / 25 deg away within 200 ms: do not fall back
+                // to `current_pose` ICP (which can slip into a false local minimum near the old
+                // pose); require Rule-2 relocalisation and confirmation instead.
+                keep_best(r, c);
+                break;
+            }
+            if !confirming && large_lost_step && !quick_jump
+                && r.inliers >= self.registration_limit
+                && r.inlier_ratio >= relock_ratio
+                && r.rmse_mm <= self.config.max_rmse_mm
+                && c <= relock_conflict
+                && self.colour_consistent(&r.pose)
+                && self.imu_consistent(&r.pose)
+                && jump_candidate.as_ref().is_none_or(|(b, _)| r.inliers > b.inliers)
+            {
+                jump_candidate = Some((r, c));
             }
             keep_best(r, c);
         }
@@ -1406,23 +1436,27 @@ impl Tracker {
         // Re-locating tries several keyframes (each a full alignment) and can take longer than a
         // frame interval; while lost, try it on every third frame only so the app keeps up.
         let relocate_now = self.state != TrackingState::Lost || self.lost_frames % 3 == 0;
-        if accepted.is_none() && self.unconfirmed.is_none() && relocate_now {
-            let guesses = fixed_colour.map(|h| (h.pose, false)).into_iter().chain(self.relocalization_guesses(&source));
-            for (guess, imu_predicted) in guesses {
-                let r = align(&source, &target, guess, &self.config.gates_mm, self.config.iterations_per_gate);
-                let c = depth.map_or(0.0, |(d, k)| self.visibility_conflict(&r.pose, d, k));
-                let rotation_ok = !imu_predicted
-                    || r.pose.rotation.angle_between(guess.rotation) <= self.config.relocalize_max_rotation_error_rad;
-                if r.inliers >= self.registration_limit
-                    && r.inlier_ratio >= relock_ratio
-                    && r.rmse_mm <= self.config.max_rmse_mm
-                    && c <= relock_conflict
-                    && rotation_ok && self.colour_consistent(&r.pose)
-                {
-                    accepted = Some((r, c, true));
-                    break;
+        if accepted.is_none() && self.unconfirmed.is_none() {
+            if let Some((r, c)) = jump_candidate {
+                accepted = Some((r, c, true));
+            } else if relocate_now {
+                let guesses = fixed_colour.map(|h| (h.pose, false)).into_iter().chain(self.relocalization_guesses(&source));
+                for (guess, imu_predicted) in guesses {
+                    let r = align(&source, &target, guess, &self.config.gates_mm, iterations);
+                    let c = depth.map_or(0.0, |(d, k)| self.visibility_conflict(&r.pose, d, k));
+                    let rotation_ok = !imu_predicted
+                        || r.pose.rotation.angle_between(guess.rotation) <= self.config.relocalize_max_rotation_error_rad;
+                    if r.inliers >= self.registration_limit
+                        && r.inlier_ratio >= relock_ratio
+                        && r.rmse_mm <= self.config.max_rmse_mm
+                        && c <= relock_conflict
+                        && rotation_ok && self.colour_consistent(&r.pose)
+                    {
+                        accepted = Some((r, c, true));
+                        break;
+                    }
+                    keep_best(r, c);
                 }
-                keep_best(r, c);
             }
         }
 

@@ -344,6 +344,10 @@ impl PoseEstimator for ColorTap {
         self.est.name()
     }
 
+    fn is_colour(&self) -> bool {
+        self.est.is_colour()
+    }
+
     fn estimate(&mut self, frame: &SensorFrame, geometry: &FrameGeometry, last_pose: &Transform) -> Option<PoseHint> {
         let hint = self.est.estimate(frame, geometry, last_pose);
         let mut r = self.row.lock().unwrap();

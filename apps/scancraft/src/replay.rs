@@ -502,6 +502,7 @@ pub fn replay_pass_tuned(dir: &std::path::Path, id: u32, which: ReplayFrames, tu
         let mut history = crate::worker::PoseHistory::new();
         let mut depth_history: std::collections::VecDeque<(u64, scancraft_core::DepthMap)> = std::collections::VecDeque::with_capacity(24);
         let mut eroded_cache: Option<(u64, u8, std::sync::Arc<scancraft_segment::Mask2D>)> = None;
+        let mut last_cut_replaces: Option<bool> = None;
 
         let mut each = |mut frame: SensorFrame| -> bool {
             use scancraft_io::live_mask::GateDecision;
@@ -601,7 +602,12 @@ pub fn replay_pass_tuned(dir: &std::path::Path, id: u32, which: ReplayFrames, tu
                 // As the worker did: the cut replaces the depth (object basis), or only narrows what is
                 // fused (scene basis, turntable). A track-only frame that keeps the whole frame
                 // never looks at the mask.
-                match (crate::worker::cut_replaces_depth(gate.basis, pipeline.selects_volume()), is_track_only) {
+                let replaces = crate::worker::cut_replaces_depth(gate.basis, pipeline.selects_volume());
+                if last_cut_replaces == Some(false) && replaces {
+                    tracker.reset_support_history();
+                }
+                last_cut_replaces = Some(replaces);
+                match (replaces, is_track_only) {
                     (true, _) => frame.depth = Some(cut),
                     (false, false) => fuse_depth = Some(cut),
                     (false, true) => {}
@@ -625,7 +631,10 @@ pub fn replay_pass_tuned(dir: &std::path::Path, id: u32, which: ReplayFrames, tu
                 depth_history.clear();
                 for row in rows.iter_mut().filter(|r| r.segment == seg as u32) {
                     row.keyframe = None;
+                    row.new_points = 0;
                 }
+                #[cfg(test)]
+                merged_frames.retain(|&(s, _)| s != seg as u32);
             }
             let _ = tracker.take_new_points();
             #[cfg(test)]

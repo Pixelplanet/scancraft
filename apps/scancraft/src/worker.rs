@@ -680,6 +680,7 @@ pub async fn scan_worker_in(
     // The basis to report to the app (once, and again when it changes).
     let mut reported_basis: Option<TrackBasis> = model_basis;
     let mut carried_basis: Option<TrackBasis> = None;
+    let mut last_cut_replaces: Option<bool> = None;
     let mut detector = SceneDetector::new(
         if !scan_config.turntable_mode.is_turntable() { TrackBasis::Scene } else { TrackBasis::Object },
         config.min_mm,
@@ -839,7 +840,14 @@ pub async fn scan_worker_in(
                         }
                     }
                     model_basis = track_basis_after(model_basis, basis);
-                    if crate::worker::cut_replaces_depth(basis, volume) {
+                    let replaces = crate::worker::cut_replaces_depth(basis, volume);
+                    if last_cut_replaces == Some(false) && replaces {
+                        if let Ok(mut t) = tracker.lock() {
+                            t.reset_support_history();
+                        }
+                    }
+                    last_cut_replaces = Some(replaces);
+                    if replaces {
                         frame.depth = Some(cut);
                     } else {
                         fuse_depth = Some(cut);
@@ -850,7 +858,14 @@ pub async fn scan_worker_in(
                     track_only = true;
                     // The mask of a track-only frame is old or doubtful: it steers an object-only
                     // track, and says nothing about who moves.
-                    if crate::worker::cut_replaces_depth(basis, volume) {
+                    let replaces = crate::worker::cut_replaces_depth(basis, volume);
+                    if last_cut_replaces == Some(false) && replaces {
+                        if let Ok(mut t) = tracker.lock() {
+                            t.reset_support_history();
+                        }
+                    }
+                    last_cut_replaces = Some(replaces);
+                    if replaces {
                         frame.depth = Some(cut);
                     }
                 }
@@ -984,6 +999,7 @@ pub async fn scan_worker_in(
                         log.event("Auto motion detected a turntable. Discarded provisional handheld fusion.");
                         for row in log.rows.iter_mut().filter(|r| r.segment == *segment as u32) {
                             row.keyframe = None;
+                            row.new_points = 0;
                         }
                         if let Some(s) = log.record.captures.get_mut(*segment) {
                             s.scan_config["turntable_mode"] = "TurntableContinuous".into();

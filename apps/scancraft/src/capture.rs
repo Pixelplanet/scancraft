@@ -456,8 +456,8 @@ pub fn read(dir: &Path, id: u32) -> Option<CaptureLog> {
 /// can place intervening depth frames that have no tracking row, but still count in the session.
 pub fn put_frame_fusion(rows: &mut [scancraft_io::capture::TrackRow], segment: u32, counts: &[(u64, usize)]) -> u64 {
     for &(frame, count) in counts {
-        if let Ok(index) = rows.binary_search_by_key(&(segment, frame), |r| (r.segment, r.frame)) {
-            rows[index].new_points += count as u64;
+        if let Some(row) = rows.iter_mut().rev().take_while(|r| r.segment == segment).find(|r| r.frame == frame) {
+            row.new_points += count as u64;
         }
     }
     counts.iter().map(|&(_, count)| count as u64).sum()

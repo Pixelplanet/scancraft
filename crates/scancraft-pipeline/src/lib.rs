@@ -974,6 +974,7 @@ impl PassPipeline {
         self.depth.set_tracker_unconfirmed(tracker.has_unconfirmed());
         self.depth.set_predicted_pose(if tracker.is_locating() { None } else { Some(tracker.predicted_pose()) });
         let mut prepared = prepared;
+        let had_turntable_volume = self.depth.turntable_object_volume().is_some();
         let _s = scancraft_core::prof::span("pl.geometry");
         let geometry = match prepared.as_mut() {
             // The depth source's preparer ran; `None` means the frame carries nothing to track
@@ -982,6 +983,9 @@ impl PassPipeline {
             _ => self.depth.process(frame),
         };
         drop(_s);
+        if !had_turntable_volume && self.depth.turntable_object_volume().is_some() {
+            tracker.reset_support_history();
+        }
         // A Feature/Color turntable decides whether the scanner is static before registration.
         update_imu(tracker, self.depth.as_ref());
         if let Some(samples) = &mut self.distance_samples_mm {
@@ -1015,12 +1019,6 @@ impl PassPipeline {
             Some(g) => g,
             // No points, but the estimator must still see the frame (`DepthSource::pose_led`).
             None if pose_led && self.pose.is_some() => FrameGeometry::default(),
-            None if tracker.has_model() && !defer => {
-                tracker.set_frame_context(frame.frame_index, frame.timestamp_ms, false);
-                let mut status = tracker.skip_frame_as_lost();
-                status.room_light = self.depth.room_light();
-                return Some(status);
-            }
             None => return None,
         };
         let _s = scancraft_core::prof::span("pl.pose");
@@ -1089,7 +1087,8 @@ impl PassPipeline {
             self.depth.append_turntable_backfill(&mut backfill);
         }
         let carries_backfill = !backfill.is_empty();
-        tracker.set_frame_context(frame.frame_index, frame.timestamp_ms, !pose_led && self.pose.as_ref().is_some_and(|p| p.is_colour()));
+        let colour_pose = !pose_led && self.pose.as_ref().is_some_and(|p| p.is_colour() && !p.pose_required());
+        tracker.set_frame_context(frame.frame_index, frame.timestamp_ms, colour_pose);
         let status = if deferred_fixed {
             self.register_deferred(frame, geometry, hint.expect("a fixed hint"), tracker)
         } else if waits_for_map {
