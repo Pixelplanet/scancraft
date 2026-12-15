@@ -345,8 +345,8 @@ fn link_thread(
                     let _ = reply.send(r);
                 }
                 Command::Shutdown { reply } => {
-                    preview = None;
-                    scan = None;
+                    drop(preview.take());
+                    drop(scan.take());
                     stop_stream(&mut link, &mut streaming);
                     if changed {
                         // Exposure and gain stay in the scanner until it is power-cycled: put back

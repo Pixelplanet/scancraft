@@ -6,7 +6,7 @@
 //!   the real frames, played back with their recorded timing.
 
 use scancraft_driver::conformance::{connect_and_run, CheckOutcome, ConformanceOptions};
-use scancraft_driver::{DeviceTransport, ScannerDevice, ScannerDriver};
+use scancraft_driver::{DeviceTransport, ScannerDriver};
 use scancraft_driver_metrox::driver::SIM_NAME;
 use scancraft_driver_metrox::MetroxDriver;
 use std::path::Path;
