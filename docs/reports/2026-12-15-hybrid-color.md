@@ -687,3 +687,30 @@ for frames to be tracked: Capture ended: the scanner stopped sending frames"), i
 the simulator capture (it had been running for over 60 s next to the other app tests); rerun alone
 it passes (`1 passed; 0 failed`, 3.28 s). The ignored recorded-tracking audit was not run here (no
 recording in this sandbox).
+
+## Review of the fix round (second review, `a20b84a`)
+
+A further review of `a20b84a` found one high and two medium problems in the colour / jump logic of
+`Tracker::register` (`crates/scancraft-slam/src/lib.rs`); all three held and are fixed. The low
+findings (L1 a pending seed with fewer than `MIN_ALIGN_SURFELS` surfels is never abandoned, L2 the
+first deferred marker frame while locating has no jump reference, L3 the replay audit's fused-step
+ceiling grows with every pause and its expectations match `device_ms` across segments) were not
+touched.
+
+| # | Finding | Fix | Tests (fail on `a20b84a`) |
+| --- | --- | --- | --- |
+| H1 | A colour-only re-location was judged against an unmeasured independent fit on every lost frame but each third, and was then confirmed by a fit from its own pose | (a) `relocate_now` is also true whenever a colour candidate exists, so the starts without colour are always measured first. (b) `unconfirmed_by_colour` remembers that the pending re-location rests on the colour alone; while it is set, starts derived from its pose (the fit from the pose, IMU / velocity steps) only join the colour candidates (same bar: ≥ 2 × limit and ≥ 1.5 × the best independent fit), and the stored-keyframe starts run on the confirming frame too: one that lands where the re-location is confirms it, one that lands elsewhere counts as independent support against it. | `a_colour_pose_is_judged_against_independent_starts_on_every_lost_frame` (1 to 6 lost frames, wrong Fixed pose, also the following frame fuses nothing), `a_colour_only_relocation_is_not_confirmed_by_a_fit_from_its_own_pose` |
+| M1 | A near fit ≥ 90 % as good as a *strong* (Fixed colour) jump was accepted and fused on ambiguous geometry | `jump_fit` records whether the jump started at the strong colour pose; next to such a jump a near fit never decides directly (the comparable shortcut stays for a weak Prior / no hint), the jump goes to re-location. | `a_near_fit_does_not_overrule_a_strong_colour_jump_on_ambiguous_geometry` (a plane model, last pose in the middle, Fixed pose 64 mm back: nothing fused, not Tracking); control `a_near_fit_as_good_as_a_weak_prior_jump_still_tracks` (periodic scene) passes before and after |
+| M2 | `break` on a non-comparable near fit ended the starts and left it out of `independent_best` | The fit is set aside with `continue`: the remaining starts are still tried, and it counts in `independent_best` (not when it started at the colour pose). | `a_near_fit_that_was_set_aside_still_counts_against_a_colour_only_candidate` (no stored start, nothing else measured: the colour pose that fits no better than the near fit is not taken). The "later start would have been accepted" half could not be built: on every simulated scene the velocity and current-pose starts converge to the same fit, so it has no test of its own. |
+
+Verification (release, `--no-fail-fast`): old behaviour: the four new tests copied onto `a20b84a`
+in a scratch worktree, 4 failed, the two controls pass. New behaviour: `scancraft-slam` lib 91
+passed (86 + 5 new), `scancraft-pipeline` lib 85, `tracking_gates` 7, `turntable_table_markers` 10,
+`mock_turntable` 16, `scancraft-color` 9, `scancraft-driver` 61, all other targets ok;
+`scancraft --bin scancraft`: 634 passed, 3 failed under load
+(`the_live_ai_mask_card_is_open_with_the_models_installed_and_offers_reset_and_the_gestures`,
+`a_new_pass_hides_the_earlier_ones_but_continuing_does_not`,
+`a_pass_recorded_but_never_saved_keeps_its_id_and_its_recording_after_a_crash`, each
+`app.rs` simulator / UI waits), all three pass when rerun alone (2.8 s). The live case (collapse
+inliers ≤ 298, the 73-inlier far re-location refused, the 1663-inlier re-lock accepted) is covered by
+the unchanged `tracking_gates` tests. Not run: the ignored recorded-tracking audit (no recording).

@@ -577,6 +577,9 @@ pub struct Tracker {
     /// After a re-location, the last confirmed pose and IMU orientation to fall back to if the
     /// next frame does not confirm it. Nothing is fused while this is set.
     unconfirmed: Option<(Transform, Option<Quat>)>,
+    /// The pending re-location was taken on the strength of the colour estimate alone (read only
+    /// while `unconfirmed` is set): its confirmation then needs separate evidence too.
+    unconfirmed_by_colour: bool,
     /// Pose hint for the frame being registered (set by `register_with`).
     hint: Option<PoseHint>,
     /// Model of earlier passes this pass registers into (see [`seed_model`](Self::seed_model)).
@@ -653,6 +656,7 @@ impl Tracker {
             keyframes: Vec::new(),
             next_keyframe_id: 0,
             unconfirmed: None,
+            unconfirmed_by_colour: false,
             hint: None,
             seed: None,
             seed_state: SeedState::None,
@@ -1496,7 +1500,8 @@ impl Tracker {
         let fixed_fit = colour_hint.map(|h| (align(&source, &target, h.pose, &self.config.gates_mm, 0), true));
         let mut jump_candidate: Option<(point_to_plane::AlignResult, f32)> = None;
         // Support (inliers, RMSE) of the best fit that passed the geometry gates but jumped.
-        let mut jump_fit: Option<(usize, f32)> = None;
+        // The last field: the fit started at a strong colour pose (separate evidence).
+        let mut jump_fit: Option<(usize, f32, bool)> = None;
         // Fits that only the colour estimate vouches for (started or scored at it) and that would
         // confirm or re-lock: taken only with clearly more support than any fit from a start
         // without colour (`colour_alone_accepted`), never because they agree with themselves.
@@ -1504,6 +1509,9 @@ impl Tracker {
         // Most inliers of a fit from a start without colour that passed the geometry gates but was
         // not taken (it disagreed with the colour pose, or was a jump).
         let mut independent_best = 0usize;
+        // The pending re-location rests on the colour estimate alone: every start derived from its
+        // pose (the pose itself, the IMU or velocity step from it) only repeats it.
+        let confirming_colour = confirming && self.unconfirmed_by_colour;
         let fits = fixed_fit
             .into_iter()
             .chain(guesses.into_iter().map(|(g, colour)| (align(&source, &target, g, &self.config.gates_mm, iterations), colour)));
@@ -1523,12 +1531,20 @@ impl Tracker {
                 && c <= conflict
                 && self.imu_consistent(&r.pose);
             if geo_ok && motion_ok {
-                if colour_start && confirming {
+                if (colour_start || confirming_colour) && confirming {
                     colour_candidates.push((r, c, false));
-                } else if jump_fit.is_some_and(|(inliers, rmse)| !self.comparable_to_jump(&r, inliers, rmse)) {
-                    // A start that fell short of a jump's fit (a partial minimum the frame slid
-                    // into) is no proof the frame stayed where it was: re-location decides.
-                    break;
+                } else if jump_fit.is_some_and(|(inliers, rmse, strong)| strong || !self.comparable_to_jump(&r, inliers, rmse)) {
+                    // A fit that stayed near the last pose, next to a jump that carried separate
+                    // evidence (a strong colour pose), or that fell short of the jump's fit (a
+                    // partial minimum the frame slid into): no proof the frame stayed where it
+                    // was, so it does not decide - re-location does. It still counts as support
+                    // that does not agree with a colour-only candidate, and the remaining starts
+                    // are still tried.
+                    if !colour_start {
+                        independent_best = independent_best.max(r.inliers);
+                    }
+                    keep_best(r, c);
+                    continue;
                 } else {
                     accepted = Some((r, c, false));
                     break;
@@ -1541,8 +1557,8 @@ impl Tracker {
                 // last accepted one (a false minimum started from a wrong hint looks like this):
                 // not taken, but the remaining starts may still track the frame. Without one the
                 // frame goes to re-location, which needs a confirming frame.
-                if jump_fit.is_none_or(|(inliers, _)| r.inliers > inliers) {
-                    jump_fit = Some((r.inliers, r.rmse_mm));
+                if jump_fit.is_none_or(|(inliers, ..)| r.inliers > inliers) {
+                    jump_fit = Some((r.inliers, r.rmse_mm, colour_start));
                 }
                 keep_best(r, c);
                 continue;
@@ -1566,8 +1582,11 @@ impl Tracker {
         // Re-location is only tried from a settled state, not to confirm a previous re-location.
         // Re-locating tries several keyframes (each a full alignment) and can take longer than a
         // frame interval; while lost, try it on every third frame only so the app keeps up.
-        let relocate_now = self.state != TrackingState::Lost || self.lost_frames % 3 == 0;
-        if accepted.is_none() && self.unconfirmed.is_none() {
+        // A colour-only candidate is never judged against an unmeasured independent fit: when one
+        // exists the starts without colour run on this frame whatever its turn, and the
+        // confirmation of a colour-only re-location has them run as well.
+        let relocate_now = self.state != TrackingState::Lost || self.lost_frames % 3 == 0 || !colour_candidates.is_empty() || confirming_colour;
+        if accepted.is_none() && (self.unconfirmed.is_none() || confirming_colour) {
             if let Some((r, c)) = jump_candidate {
                 accepted = Some((r, c, true));
             } else if relocate_now {
@@ -1587,9 +1606,14 @@ impl Tracker {
                         && rotation_ok;
                     if geo_ok && colour_start {
                         if self.colour_consistent(&r.pose) {
-                            colour_candidates.push((r, c, true));
+                            colour_candidates.push((r, c, !confirming_colour));
                         }
-                    } else if geo_ok && self.colour_consistent(&r.pose) {
+                    } else if geo_ok && confirming_colour && self.colour_consistent(&r.pose) && self.confirms(&r.pose, &self.current_pose) {
+                        // A start from a stored keyframe, independent of the colour pose, lands
+                        // where the colour re-location is: that confirms it.
+                        accepted = Some((r, c, false));
+                        break;
+                    } else if geo_ok && !confirming_colour && self.colour_consistent(&r.pose) {
                         accepted = Some((r, c, true));
                         break;
                     } else if geo_ok {
@@ -1599,12 +1623,14 @@ impl Tracker {
                 }
             }
         }
+        let mut accepted_by_colour = false;
         if accepted.is_none() {
             // The colour-only candidate with the most support, if it clears the bar.
             let wanted_relock = self.unconfirmed.is_none();
             let candidate = colour_candidates.into_iter().filter(|&(.., relock)| relock == wanted_relock).max_by_key(|(r, ..)| r.inliers);
             if let Some((r, c, relock)) = candidate.filter(|(r, ..)| self.colour_alone_accepted(r.inliers, independent_best)) {
                 accepted = Some((r, c, relock));
+                accepted_by_colour = true;
             }
         }
 
@@ -1616,6 +1642,7 @@ impl Tracker {
         if relocalized {
             // Take the pose, but fuse nothing until the next frame confirms it.
             self.unconfirmed = Some((self.current_pose, self.imu_at_pose));
+            self.unconfirmed_by_colour = accepted_by_colour;
             self.current_pose = result.pose;
             self.imu_at_pose = self.latest_imu.map(|s| s.orientation.normalize());
             self.velocity = Transform::default();
@@ -4079,8 +4106,13 @@ mod tests {
     /// 24 frames along the world plane y = 100: the scanner moves 4 mm along x each frame and sees a
     /// 24 mm patch of it (a plane does not constrain a slide: the pose comes from the hint).
     fn plane_pass(colour: bool) -> Tracker {
+        plane_pass_of(colour, 24)
+    }
+
+    /// [`plane_pass`] over `frames` frames (a longer model).
+    fn plane_pass_of(colour: bool, frames: u64) -> Tracker {
         let mut tracker = Tracker::new();
-        for k in 0..24u64 {
+        for k in 0..frames {
             context(&mut tracker, k, colour);
             let x = k as f32 * 4.0;
             let status = tracker.register_with(
@@ -4169,5 +4201,129 @@ mod tests {
         let status = tracker.register_with(&observe(&scene, &at_x(4.0), 98), None, colour);
         assert!(status.relocalized && status.state == TrackingState::Lost, "tentative until confirmed: {status:?}");
         assert!((status.current_pose.translation - at_x(4.0).translation).length() < 1.0);
+    }
+
+    /// The 2026-12-15 review: the colour-alone check used to be judged against an independent fit
+    /// that had never been measured on three of every four lost frames.
+    #[test]
+    fn a_colour_pose_is_judged_against_independent_starts_on_every_lost_frame() {
+        for lost in 1..=6u64 {
+            let mut tracker = plane_pass(true);
+            for k in 0..lost {
+                context(&mut tracker, 30 + k, true);
+                tracker.skip_frame_as_lost();
+            }
+            tracker.current_pose.translation += Vec3::new(0.0, 0.0, 400.0);
+            // Only the newest keyframe (at x = 92) is a start for re-location.
+            let newest = tracker.keyframes.len() - 1;
+            for kf in &mut tracker.keyframes[..newest] {
+                kf.keyframe = false;
+            }
+            let colour = Some(PoseHint { pose: at_x(20.0), kind: HintKind::Fixed });
+            context(&mut tracker, 40, true);
+            let status = tracker.register_with(&patch_seen_from(Vec3::new(60.0, 0.0, 0.0), 60.0), None, colour);
+            assert_eq!(status.state, TrackingState::Lost, "{lost} lost frames: {status:?}");
+            assert!(!status.relocalized && !tracker.has_unconfirmed() && status.keyframe.is_none(), "{lost} lost frames: {status:?}");
+            // The next frame (the colour estimate unchanged) must not confirm anything either.
+            context(&mut tracker, 41, true);
+            let next = tracker.register_with(&patch_seen_from(Vec3::new(60.0, 0.0, 0.0), 60.0), None, colour);
+            assert!(next.keyframe.is_none() && !next.relocalized, "{lost} lost frames: {next:?}");
+        }
+    }
+
+    /// A re-location taken on the colour alone is confirmed by the next frame only with a start
+    /// that does not come from it: the fit from the tentative pose agrees with it by construction.
+    #[test]
+    fn a_colour_only_relocation_is_not_confirmed_by_a_fit_from_its_own_pose() {
+        let mut tracker = plane_pass(true);
+        for k in 0..3u64 {
+            context(&mut tracker, 30 + k, true);
+            tracker.skip_frame_as_lost();
+        }
+        tracker.current_pose.translation += Vec3::new(0.0, 0.0, 400.0);
+        // No stored start is usable on the frame of the re-location: nothing independent to hear.
+        let newest = tracker.keyframes.len() - 1;
+        let newest_was_a_keyframe = tracker.keyframes[newest].keyframe;
+        for kf in &mut tracker.keyframes {
+            kf.keyframe = false;
+        }
+        let colour = Some(PoseHint { pose: at_x(20.0), kind: HintKind::Fixed });
+        context(&mut tracker, 40, true);
+        let first = tracker.register_with(&patch_seen_from(Vec3::new(60.0, 0.0, 0.0), 60.0), None, colour);
+        assert!(first.relocalized && tracker.has_unconfirmed(), "tentative on the colour alone: {first:?}");
+        // On the next frame the newest keyframe is a start again (the stored views were there all
+        // the time): it lands at x = 92, away from the colour pose, with as much support.
+        assert!(newest_was_a_keyframe);
+        tracker.keyframes[newest].keyframe = true;
+        context(&mut tracker, 41, true);
+        let second = tracker.register_with(&patch_seen_from(Vec3::new(60.0, 0.0, 0.0), 60.0), None, colour);
+        assert!(second.keyframe.is_none(), "a colour pose confirmed itself and was fused: {second:?}");
+        assert_eq!(second.state, TrackingState::Lost, "{second:?}");
+        assert!(!tracker.has_unconfirmed(), "{second:?}");
+    }
+
+    /// A strong colour pose that jumps is separate evidence: a fit that stayed near the last pose
+    /// on ambiguous geometry (a plane fits anywhere) does not replace it just by being as good.
+    #[test]
+    fn a_near_fit_does_not_overrule_a_strong_colour_jump_on_ambiguous_geometry() {
+        let (mut tracker, colour, view) = jump_on_a_plane();
+        let (keyframes, fused) = (tracker.keyframes().len(), tracker.fused_points().len());
+        context(&mut tracker, 60, true);
+        let status = tracker.register_with(&view, None, colour);
+        tracker.flush();
+        // The frame may be left unplaced or taken tentatively at the colour pose; it is never
+        // fused at the near pose (64 mm from where the colour estimate puts it, on a plane that
+        // fits anywhere).
+        assert!(status.keyframe.is_none() && tracker.keyframes().len() == keyframes, "{status:?}");
+        assert_eq!(tracker.fused_points().len(), fused, "a frame was fused at the near pose");
+        assert!(status.state != TrackingState::Tracking, "{status:?}");
+    }
+
+    /// A tracked plane model 240 mm long, the scanner (as last accepted) in the middle of it, and a
+    /// frame whose strong colour pose is 64 mm back (above the speed limit): the colour pose and
+    /// the pose where the scanner stood fit the plane equally well.
+    fn jump_on_a_plane() -> (Tracker, Option<PoseHint>, PointCloud) {
+        let mut tracker = plane_pass_of(true, 60);
+        let (ms, _) = tracker.last_accepted.expect("a tracked pass");
+        let here = at_x(120.0);
+        tracker.current_pose = here;
+        tracker.velocity = Transform::default();
+        tracker.last_accepted = Some((ms, here));
+        let truth = at_x(120.0 - 64.0);
+        let colour = Some(PoseHint { pose: truth, kind: HintKind::Fixed });
+        (tracker, colour, patch_seen_from(Vec3::new(truth.translation.x, 0.0, 0.0), truth.translation.x))
+    }
+
+    /// The near fit also counts as separate support when nothing else is measured: with no stored
+    /// view to start from, a colour pose that fits no better than the fit it jumped away from is
+    /// not taken as a re-location (it used to be, as the near fit ended the search unseen).
+    #[test]
+    fn a_near_fit_that_was_set_aside_still_counts_against_a_colour_only_candidate() {
+        let (mut tracker, colour, view) = jump_on_a_plane();
+        for kf in &mut tracker.keyframes {
+            kf.keyframe = false;
+        }
+        context(&mut tracker, 60, true);
+        let status = tracker.register_with(&view, None, colour);
+        assert!(!status.relocalized && !tracker.has_unconfirmed() && status.keyframe.is_none(), "{status:?}");
+        assert_eq!(status.state, TrackingState::Lost, "{status:?}");
+    }
+
+    /// With a weak (Prior) hint the near fit that is as good as the jump still wins: the hint's
+    /// false minimum on a repeating surface must not move the scanner (the periodic-scene rule).
+    #[test]
+    fn a_near_fit_as_good_as_a_weak_prior_jump_still_tracks() {
+        let scene = periodic_scene();
+        let mut tracker = Tracker::new();
+        for k in 0..30u64 {
+            context(&mut tracker, k, false);
+            tracker.register_frame(&observe(&scene, &at_x(k as f32 * 3.0), k as u32 + 1));
+        }
+        context(&mut tracker, 30, false);
+        let truth = at_x(30.0 * 3.0);
+        let hint = PoseHint { pose: at_x(30.0 * 3.0 + 80.0), kind: HintKind::Prior };
+        let status = tracker.register_with(&observe(&scene, &truth, 78), None, Some(hint));
+        assert_eq!(status.state, TrackingState::Tracking, "{status:?}");
+        assert!((status.current_pose.translation - truth.translation).length() < 1.0, "{status:?}");
     }
 }
