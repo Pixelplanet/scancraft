@@ -56,10 +56,8 @@ impl CamParam {
     /// Parses the file. `pL` (3x4, 12 values) is required; `cameraMatrixL` (3x3) is optional;
     /// `width`/`height` may be quoted or not; when a key appears twice the first one counts.
     pub fn parse(text: &str) -> Result<CamParam, CamParamError> {
-        let mut p_left = None;
-        let mut camera_matrix_left = None;
-        let mut width = DEFAULT_WIDTH;
-        let mut height = DEFAULT_HEIGHT;
+        let mut width = None;
+        let mut height = None;
         let mut device_id = None;
 
         // Parse line by line. OpenCV FileStorage YAML is simple enough for a hand parser.
@@ -78,20 +76,20 @@ impl CamParam {
                 }
             } else if let Some(rest) = trimmed.strip_prefix("width:") {
                 let val_str = rest.trim().trim_matches('"');
-                width = val_str.parse::<u32>().unwrap_or(DEFAULT_WIDTH);
+                width = width.or(val_str.parse::<u32>().ok());
             } else if let Some(rest) = trimmed.strip_prefix("height:") {
                 let val_str = rest.trim().trim_matches('"');
-                height = val_str.parse::<u32>().unwrap_or(DEFAULT_HEIGHT);
+                height = height.or(val_str.parse::<u32>().ok());
             }
         }
 
         // Parse matrices: look for !!opencv-matrix blocks. Data can span lines.
-        p_left = parse_matrix(text, "pL")?;
-        camera_matrix_left = parse_matrix_optional(text, "cameraMatrixL")?;
+        let p_left = parse_matrix(text, "pL")?;
+        let camera_matrix_left = parse_matrix_optional(text, "cameraMatrixL")?;
 
         Ok(CamParam {
-            width,
-            height,
+            width: width.unwrap_or(DEFAULT_WIDTH),
+            height: height.unwrap_or(DEFAULT_HEIGHT),
             p_left: p_left.ok_or(CamParamError::Missing("pL"))?,
             camera_matrix_left,
             device_id,
