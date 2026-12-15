@@ -703,7 +703,7 @@ impl DepthSource for TurntableFilter {
     }
 
     fn sensor_static(&self) -> bool {
-        true
+        !self.uncropped && (!self.require_support || self.region.is_some())
     }
 
     fn set_sensor_motion(&mut self, motion: Option<scancraft_core::Transform>) {
@@ -885,7 +885,7 @@ impl DepthSource for TurntableFilter {
     }
 
     fn selects_volume(&self) -> bool {
-        true
+        !self.uncropped
     }
 
     fn splits_fusion(&self) -> bool {

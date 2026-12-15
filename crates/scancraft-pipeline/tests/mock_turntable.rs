@@ -48,7 +48,6 @@ fn run_mode(tracking: TrackingMode, frames: u64, motion: MockMotion, turntable_m
 fn run_blank(tracking: TrackingMode, frames: u64, motion: MockMotion, turntable_mode: TurntableMode, blank: Option<(u64, u64)>) -> Run {
     let config = ScanConfig { turntable_mode, tracking, color_texture: false, ..ScanConfig::default() };
     let mut pipeline = scancraft_pipeline::pipeline_for(&config, 150.0, 450.0).unwrap();
-    assert!(pipeline.depth.sensor_static(), "turntable capture keeps the IMU out of tracking");
     // The simulator's IMU reports the scanner's orientation in the world (identity mounting): a
     // prior from it would hold the pose still while the object turns.
     let mut tracker = Tracker::with_config(TrackerConfig { fusion_voxel_mm: 0.8, imu_to_sensor: Some(Quat::IDENTITY), ..TrackerConfig::default() });
@@ -72,6 +71,7 @@ fn run_blank(tracking: TrackingMode, frames: u64, motion: MockMotion, turntable_
             skipped += 1;
             continue;
         };
+        assert!(pipeline.depth.sensor_static(), "a confirmed turntable crop keeps the IMU out of tracking");
         if status.state == TrackingState::Lost {
             lost += 1;
             continue;
@@ -517,5 +517,54 @@ fn the_full_field_depth_window_and_larger_steps_measure_the_turn() {
         let truth = (last.0 - i0) as f32 * deg;
         println!("step {deg} voxel {voxel}: turned {turned:.2} of {truth:.2}");
         assert!((turned - truth).abs() < 1.0, "turned {turned:.2} of {truth:.2} deg");
+    }
+}
+
+#[test]
+fn table_free_feature_and_color_follow_the_same_poses_as_handheld() {
+    use scancraft_core::{ImuSample, SensorFrame};
+
+    let frames: Vec<_> = (0..12).map(|i| {
+        let ts = i * 66;
+        let mut view = MockDevice::render_synthetic_frame(320, 256, i as f32 * 0.02, ts);
+        // Keep the simulated objects and remove the table and platter from the depth view.
+        let k = view.depth.intrinsics.unwrap();
+        for (i, raw) in view.depth.data.iter_mut().enumerate() {
+            let z = f32::from(*raw) * view.depth.scale_mm;
+            let (x, y) = (i as u32 % view.depth.width, i as u32 / view.depth.width);
+            let sensor = Vec3::new((x as f32 - k.cx) / k.fx, 1.0, -(y as f32 - k.cy) / k.fy) * z;
+            if view.sensor_pose.transform_point3(sensor).z < 3.0 {
+                *raw = 0;
+            }
+        }
+        let mut frame = SensorFrame::new(i, ts);
+        frame.depth = Some(view.depth);
+        frame.color = Some(view.color);
+        frame.imu = Some(ImuSample { timestamp_ms: ts, orientation: view.sensor_pose.rotation, ..Default::default() });
+        frame
+    }).collect();
+    for tracking in [TrackingMode::Feature, TrackingMode::Color] {
+        let config = ScanConfig { tracking, ..ScanConfig::default() };
+        let mut handheld = scancraft_pipeline::pipeline_for(&config, 150.0, 600.0).unwrap();
+        let config = ScanConfig { turntable_mode: TurntableMode::TurntableContinuous, ..config };
+        let mut turntable = scancraft_pipeline::pipeline_for(&config, 150.0, 600.0).unwrap();
+        let tracker = || Tracker::with_config(TrackerConfig { imu_to_sensor: Some(Quat::IDENTITY), ..Default::default() });
+        let (mut h, mut t) = (tracker(), tracker());
+        let preparer = turntable.preparer(false).expect("on-device depth preparer");
+        let mut tracked = 0;
+        for frame in &frames {
+            let expected = handheld.process(frame, &mut h).expect("handheld frame");
+            let prepared = preparer.prepare(frame).expect("prepared depth");
+            let actual = turntable.process_prepared(frame, prepared, &mut t).expect("turntable fallback from the first frame");
+            assert!(turntable.turntable_region().is_none(), "{tracking:?}, frame {}", frame.frame_index);
+            assert!(!turntable.selects_volume());
+            assert_eq!(actual.state, expected.state, "{tracking:?}, frame {}", frame.frame_index);
+            assert_eq!(actual.keyframe, expected.keyframe);
+            assert!(actual.current_pose.rotation.abs_diff_eq(expected.current_pose.rotation, 1e-6));
+            assert!(actual.current_pose.translation.abs_diff_eq(expected.current_pose.translation, 1e-5));
+            tracked += usize::from(actual.state != TrackingState::Lost);
+        }
+        assert!(tracked >= 8, "{tracking:?}: {tracked} tracked frames");
+        assert!(h.current_pose.translation.length() > 2.0, "{tracking:?}: expected scanner motion");
     }
 }

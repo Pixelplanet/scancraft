@@ -921,9 +921,6 @@ impl PassPipeline {
         if let Some(auto) = &mut self.auto {
             auto.start.get_or_insert_with(|| tracker.keyframes().len());
         }
-        if let Some(imu) = frame.imu.filter(|_| !self.depth.sensor_static()) {
-            tracker.update_imu(imu);
-        }
         let prepared_pose = prepared.as_ref().and_then(|pf| pf.pose.as_ref());
         // Withheld while the tracker locates without the estimator (see `start_locating`).
         let withheld = self.withhold_pose && tracker.is_locating();
@@ -934,7 +931,13 @@ impl PassPipeline {
         let defer = self.timing.is_some() && fuse && fuse_depth.is_none() && !self.depth.pose_led();
         let repeat = !withheld && self.pose.as_ref().is_some_and(|p| p.repeats_previous_prepared(frame, prepared_pose));
         let keep_repeat = repeat && defer && !self.pending.is_empty() && self.timing.as_ref().is_some_and(|t| t.repeat_offset_ms.is_some());
+        let update_imu = |tracker: &mut Tracker, depth: &dyn DepthSource| {
+            if let Some(imu) = frame.imu.filter(|_| !depth.sensor_static()) {
+                tracker.update_imu(imu);
+            }
+        };
         if repeat && !keep_repeat {
+            update_imu(tracker, self.depth.as_ref());
             return None;
         }
         let pose_led = self.depth.pose_led();
@@ -952,6 +955,8 @@ impl PassPipeline {
             _ => self.depth.process(frame),
         };
         drop(_s);
+        // A Feature/Color turntable decides whether the scanner is static before registration.
+        update_imu(tracker, self.depth.as_ref());
         let recovery_only = self.depth.turntable_recovery_only();
         if keep_repeat {
             if recovery_only {
@@ -1386,8 +1391,14 @@ pub fn pipeline_with(config: &ScanConfig, min_mm: f32, max_mm: f32, options: &Pi
     let depth: Box<dyn DepthSource> = match config.turntable_mode {
         TurntableMode::HandheldFreeform | TurntableMode::Auto => depth,
         TurntableMode::TurntableContinuous | TurntableMode::TurntableStep => {
-            let mut filter = TurntableFilter::new(depth, options.turntable.clone());
-            if matches!(config.tracking, TrackingMode::Feature | TrackingMode::Color) {
+            let automatic_support = matches!(config.tracking, TrackingMode::Feature | TrackingMode::Color);
+            let mut turntable = options.turntable.clone();
+            if automatic_support {
+                // Decide before registration so a fallback tracks even the first usable frame.
+                turntable.init_frames = 1;
+            }
+            let mut filter = TurntableFilter::new(depth, turntable);
+            if automatic_support {
                 filter = filter.require_visible_support();
             } else if filter.pose_led() {
                 filter.defer_lines();
@@ -1582,12 +1593,12 @@ mod tests {
     }
 
     #[test]
-    fn turntable_modes_filter_the_depth_source_and_drop_the_imu_prior() {
+    fn marker_turntable_modes_drop_the_imu_prior_from_the_start() {
         let handheld = pipeline_for(&ScanConfig { turntable_mode: TurntableMode::HandheldFreeform, ..ScanConfig::default() }, 150.0, 400.0).unwrap();
         assert_eq!(handheld.depth.name(), "on-device depth");
         assert!(!handheld.depth.sensor_static());
         for mode in [TurntableMode::TurntableContinuous, TurntableMode::TurntableStep] {
-            let p = pipeline_for(&ScanConfig { turntable_mode: mode, ..ScanConfig::default() }, 150.0, 400.0).unwrap();
+            let p = pipeline_for(&ScanConfig { turntable_mode: mode, tracking: TrackingMode::Marker, ..ScanConfig::default() }, 150.0, 400.0).unwrap();
             assert_eq!(p.depth.name(), "turntable");
             assert!(p.depth.sensor_static());
         }
