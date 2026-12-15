@@ -49,17 +49,89 @@ pub struct PayloadAssembler {
 
 impl PayloadAssembler {
     pub fn new(frame_bytes: usize) -> Self {
-        todo!()
+        Self {
+            frame_bytes,
+            buf: Vec::new(),
+            last_fid: None,
+            bad: false,
+            completed: 0,
+            dropped: 0,
+            bad_packets: 0,
+        }
     }
 
     /// Feeds one packet; returns the frames it completed (in order, usually zero or one).
     pub fn push(&mut self, packet: &[u8]) -> Vec<Vec<u8>> {
-        todo!()
+        if packet.len() < 2 {
+            return Vec::new();
+        }
+        let hl = packet[0] as usize;
+        let info = packet[1];
+        if hl < 2 || hl > packet.len() {
+            self.bad_packets += 1;
+            return Vec::new();
+        }
+
+        let mut out = Vec::new();
+        let fid = (info & HEADER_FID) != 0;
+        // FID toggled: finish the frame in progress first.
+        if let Some(last_fid) = self.last_fid {
+            if fid != last_fid {
+                out.extend(self.finish_frame_internal());
+            }
+        }
+        self.last_fid = Some(fid);
+
+        if (info & HEADER_ERR) != 0 {
+            self.bad = true;
+        }
+
+        // Append data after the header.
+        let dl = packet.len() - hl;
+        if dl > 0 {
+            if self.buf.len() + dl <= self.frame_bytes {
+                self.buf.extend_from_slice(&packet[hl..]);
+            } else {
+                self.bad = true;
+            }
+        }
+
+        // EOF ends the frame.
+        if (info & HEADER_EOF) != 0 {
+            let completed_frame = self.finish_frame_internal();
+            self.last_fid = None;
+            if let Some(frame) = completed_frame {
+                out.push(frame);
+            }
+        }
+
+        out
+    }
+
+    // Private helper: finish the current frame and update counters. Returns Some(frame) if completed, None otherwise.
+    fn finish_frame_internal(&mut self) -> Option<Vec<u8>> {
+        if self.buf.is_empty() && !self.bad {
+            return None;
+        }
+        
+        let result = if self.buf.len() == self.frame_bytes && !self.bad {
+            self.completed += 1;
+            Some(std::mem::take(&mut self.buf))
+        } else {
+            self.dropped += 1;
+            std::mem::take(&mut self.buf); // Clear but don't return dropped frames
+            None
+        };
+        
+        self.bad = false;
+        result
     }
 
     /// Forgets the frame in progress (after a stalled transfer ring was cancelled).
     pub fn reset(&mut self) {
-        todo!()
+        self.buf.clear();
+        self.last_fid = None;
+        self.bad = false;
     }
 
     pub fn completed(&self) -> u64 {
@@ -78,13 +150,20 @@ impl PayloadAssembler {
 /// A probe/commit block: `bmHint` = 1 (keep the frame interval), `bFormatIndex`, `bFrameIndex`,
 /// `dwFrameInterval` (little endian, 100 ns units); every other field 0.
 pub fn probe_commit(format_index: u8, frame_index: u8, interval_100ns: u32) -> [u8; PROBE_COMMIT_LEN] {
-    todo!()
+    let mut block = [0u8; PROBE_COMMIT_LEN];
+    block[0] = 1; // bmHint: keep the frame interval
+    block[2] = format_index;
+    block[3] = frame_index;
+    block[4..8].copy_from_slice(&interval_100ns.to_le_bytes());
+    block
 }
 
 /// `dwMaxVideoFrameSize` (bytes 18..22) and `dwMaxPayloadTransferSize` (22..26) of a probe
 /// answer, for logging.
 pub fn probe_sizes(block: &[u8; PROBE_COMMIT_LEN]) -> (u32, u32) {
-    todo!()
+    let frame_size = u32::from_le_bytes([block[18], block[19], block[20], block[21]]);
+    let payload_size = u32::from_le_bytes([block[22], block[23], block[24], block[25]]);
+    (frame_size, payload_size)
 }
 
 /// The Y16 format found in a video-streaming interface's class-specific descriptors.
@@ -105,11 +184,91 @@ pub struct Y16Format {
 /// Returns the first uncompressed format whose GUID is [`GUID_Y16`] with its frames. Stops at a
 /// record with `bLength < 3` or running past the end; never panics on malformed input.
 pub fn find_y16_format(extra: &[u8]) -> Option<Y16Format> {
-    todo!()
+    let mut pos = 0;
+    let mut current_format_index: u8 = 0;
+    let mut frames_for_current_format: Vec<(u8, u16, u16)> = Vec::new();
+
+    while pos < extra.len() {
+        let record_len = extra[pos] as usize;
+        if record_len < 3 || pos + record_len > extra.len() {
+            break;
+        }
+
+        let desc_type = extra[pos + 1];
+        if desc_type == 0x24 {
+            // CS_INTERFACE descriptor
+            let subtype = extra[pos + 2];
+            
+            match subtype {
+                0x04 => {
+                    // VS_FORMAT_UNCOMPRESSED
+                    current_format_index = extra[pos + 3];
+                    
+                    // Check if this is Y16 and collect frames for it
+                    if pos + 5 + 16 <= extra.len() && &extra[pos + 5..pos + 21] == &GUID_Y16[..] {
+                        // Found Y16 format, now collect all its frame descriptors
+                        let mut y16_frames = Vec::new();
+                        
+                        // Continue scanning for frame descriptors belonging to this format
+                        let mut next_pos = pos + record_len;
+                        while next_pos < extra.len() {
+                            let next_record_len = extra[next_pos] as usize;
+                            if next_record_len < 3 || next_pos + next_record_len > extra.len() {
+                                break;
+                            }
+                            
+                            let next_desc_type = extra[next_pos + 1];
+                            if next_desc_type == 0x24 && extra[next_pos + 2] == 0x05 {
+                                // VS_FRAME_UNCOMPRESSED descriptor
+                                if next_pos + 9 <= extra.len() {
+                                    let frame_index = extra[next_pos + 3];
+                                    let width = u16::from_le_bytes([extra[next_pos + 5], extra[next_pos + 6]]);
+                                    let height = u16::from_le_bytes([extra[next_pos + 7], extra[next_pos + 8]]);
+                                    y16_frames.push((frame_index, width, height));
+                                }
+                            } else if next_desc_type == 0x24 && extra[next_pos + 2] == 0x04 {
+                                // Another format descriptor - stop collecting frames for current Y16
+                                break;
+                            }
+                            
+                            next_pos += next_record_len;
+                        }
+                        
+                        return Some(Y16Format {
+                            format_index: current_format_index,
+                            frames: y16_frames,
+                        });
+                    } else {
+                        // Not Y16, reset frames for this format
+                        frames_for_current_format.clear();
+                    }
+                }
+                0x05 => {
+                    // VS_FRAME_UNCOMPRESSED - only if we have a current Y16 format
+                    if !frames_for_current_format.is_empty() || current_format_index != 0 {
+                        if pos + 9 <= extra.len() {
+                            let frame_index = extra[pos + 3];
+                            let width = u16::from_le_bytes([extra[pos + 5], extra[pos + 6]]);
+                            let height = u16::from_le_bytes([extra[pos + 7], extra[pos + 8]]);
+                            
+                            // Only add if this is for the current Y16 format
+                            frames_for_current_format.push((frame_index, width, height));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        pos += record_len;
+    }
+
+    None
 }
 
 /// True when a Y16 format has the MetroX's frame sizes (800x600 and 1600x1200). The POP 4, which
 /// shares VID/PID 2207:110C, offers Y16 640x512 / 640x1024 / 640x2560 / 1920x512 / 2560x1024.
 pub fn is_metrox_y16(format: &Y16Format) -> bool {
-    todo!()
+    // Check if any frame has the MetroX dimensions (800x600 or 1600x1200)
+    format.frames.iter().any(|&(_, w, h)| (w == 800 && h == 600) || (w == 1600 && h == 1200))
 }

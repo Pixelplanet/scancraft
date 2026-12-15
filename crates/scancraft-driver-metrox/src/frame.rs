@@ -46,17 +46,17 @@ pub const STREAM_MODES: [StreamMode; 6] = [
 impl StreamMode {
     /// The mode with UVC frame index `index` (1..=6).
     pub fn from_index(index: u8) -> Option<StreamMode> {
-        todo!("look up STREAM_MODES by index")
+        STREAM_MODES.iter().copied().find(|m| m.index == index)
     }
 
     /// The mode whose Y16 frame is `width` x `height`.
     pub fn from_frame_size(width: u32, height: u32) -> Option<StreamMode> {
-        todo!("look up STREAM_MODES by frame size")
+        STREAM_MODES.iter().copied().find(|m| m.width == width && m.height == height)
     }
 
     /// Bytes of one frame (`width * height * 2`).
     pub fn frame_bytes(&self) -> usize {
-        todo!()
+        (self.width as usize) * (self.height as usize) * 2
     }
 }
 
@@ -82,7 +82,13 @@ pub enum Button {
 
 impl Button {
     pub fn from_code(code: u8) -> Button {
-        todo!()
+        match code {
+            114 => Button::Play,
+            115 => Button::Plus,
+            158 => Button::M,
+            139 => Button::Minus,
+            _ => Button::Other(code),
+        }
     }
 }
 
@@ -98,12 +104,25 @@ pub struct FrameHeader {
 impl FrameHeader {
     /// Parses the header; `None` when `bytes` is shorter than 16 or does not start with `"abcd"`.
     pub fn parse(bytes: &[u8]) -> Option<FrameHeader> {
-        todo!()
+        if bytes.len() < HEADER_LEN || !bytes.starts_with(HEADER_MAGIC) {
+            return None;
+        }
+        
+        let tag = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+        let key_code = bytes[8];
+        let key_pressed = bytes[9] == 1;
+        let key_time_ms = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+        
+        Some(FrameHeader { tag, key_code, key_pressed, key_time_ms })
     }
 
     /// The button of the last key event, `None` when the key code is 0.
     pub fn button(&self) -> Option<Button> {
-        todo!()
+        if self.key_code == 0 {
+            None
+        } else {
+            Some(Button::from_code(self.key_code))
+        }
     }
 }
 
@@ -135,17 +154,96 @@ pub fn decode_frame(
     scale_mm: f32,
     intrinsics: Option<PinholeIntrinsics>,
 ) -> Result<DecodedFrame, FrameError> {
-    todo!()
+    let expected = mode.frame_bytes();
+    if bytes.len() != expected {
+        return Err(FrameError::WrongSize { mode: mode.index, expected, got: bytes.len() });
+    }
+
+    // Parse header (if present) and zero the first 8 depth pixels
+    let header = FrameHeader::parse(bytes);
+    
+    let dw = mode.depth_width as usize;
+    let dh = mode.depth_height as usize;
+    let mut depth_data: Vec<u16> = bytes[..dw * dh * 2]
+        .chunks_exact(2)
+        .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
+        .collect();
+    
+    // Zero the first 8 pixels if header is present
+    if header.is_some() {
+        depth_data[..8].iter_mut().for_each(|d| *d = 0);
+    }
+
+    let mut depth_map = DepthMap::new(mode.depth_width, mode.depth_height, scale_mm, depth_data);
+    if let Some(k) = intrinsics {
+        depth_map.intrinsics = Some(k);
+    }
+
+    // Extract IR images for stacked modes (first pair only)
+    let ir_offset = dw * dh * 2;
+    let ir = if mode.ir_pairs > 0 {
+        let left_start = ir_offset;
+        let right_start = ir_offset + dw * dh;
+        
+        let left_data: Vec<u8> = bytes[left_start..left_start + dw * dh].to_vec();
+        let right_data: Vec<u8> = bytes[right_start..right_start + dw * dh].to_vec();
+        
+        Some(IrImages {
+            left: RgbImage { width: mode.depth_width, height: mode.depth_height, channels: 1, data: left_data },
+            right: Some(RgbImage { width: mode.depth_width, height: mode.depth_height, channels: 1, data: right_data }),
+            rectified: false,
+            rig: None,
+        })
+    } else {
+        None
+    };
+
+    Ok(DecodedFrame { header, depth: depth_map, ir })
 }
 
 /// Median of the measured (non-zero) depth pixels in millimetres; `None` when there are none.
 pub fn median_depth_mm(depth: &DepthMap) -> Option<f32> {
-    todo!()
+    let mut values: Vec<f32> = depth.data.iter()
+        .filter(|&&d| d != 0)
+        .map(|&d| d as f32 * depth.scale_mm)
+        .collect();
+    
+    if values.is_empty() {
+        return None;
+    }
+    
+    values.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let len = values.len();
+    
+    if len % 2 == 0 {
+        Some((values[len / 2 - 1] + values[len / 2]) / 2.0)
+    } else {
+        Some(values[len / 2])
+    }
 }
 
 /// A grayscale picture of a depth map for aiming (the preview has no IR image in mode 1):
 /// `channels: 1`, same size, 0 where there is no measurement or the depth is outside
 /// `near_mm..=far_mm`, otherwise 255 at `near_mm` falling linearly to 32 at `far_mm`.
 pub fn depth_to_gray(depth: &DepthMap, near_mm: f32, far_mm: f32) -> RgbImage {
-    todo!()
+    let w = depth.width as usize;
+    let h = depth.height as usize;
+    let mut data = vec![0u8; w * h];
+
+    for i in 0..depth.data.len() {
+        if depth.data[i] == 0 {
+            continue;
+        }
+        
+        let z_mm = depth.data[i] as f32 * depth.scale_mm;
+        if !(near_mm..=far_mm).contains(&z_mm) {
+            continue;
+        }
+
+        // Linear interpolation: 255 at near, 32 at far
+        let t = (z_mm - near_mm) / (far_mm - near_mm);
+        data[i] = ((1.0 - t) * 255.0 + t * 32.0).round() as u8;
+    }
+
+    RgbImage { width: depth.width, height: depth.height, channels: 1, data }
 }

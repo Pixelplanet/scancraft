@@ -56,12 +56,144 @@ impl CamParam {
     /// Parses the file. `pL` (3x4, 12 values) is required; `cameraMatrixL` (3x3) is optional;
     /// `width`/`height` may be quoted or not; when a key appears twice the first one counts.
     pub fn parse(text: &str) -> Result<CamParam, CamParamError> {
-        todo!()
+        let mut p_left = None;
+        let mut camera_matrix_left = None;
+        let mut width = DEFAULT_WIDTH;
+        let mut height = DEFAULT_HEIGHT;
+        let mut device_id = None;
+
+        // Parse line by line. OpenCV FileStorage YAML is simple enough for a hand parser.
+        for line in text.lines() {
+            let trimmed = line.trim();
+            
+            if trimmed.is_empty() || trimmed.starts_with('%') || trimmed == "---" {
+                continue;
+            }
+
+            // Scalar keys: deviceID, width, height (quoted or not)
+            if let Some(rest) = trimmed.strip_prefix("deviceID:") {
+                if device_id.is_none() {
+                    let val = rest.trim().trim_matches('"');
+                    device_id = Some(val.to_string());
+                }
+            } else if let Some(rest) = trimmed.strip_prefix("width:") {
+                let val_str = rest.trim().trim_matches('"');
+                width = val_str.parse::<u32>().unwrap_or(DEFAULT_WIDTH);
+            } else if let Some(rest) = trimmed.strip_prefix("height:") {
+                let val_str = rest.trim().trim_matches('"');
+                height = val_str.parse::<u32>().unwrap_or(DEFAULT_HEIGHT);
+            }
+        }
+
+        // Parse matrices: look for !!opencv-matrix blocks. Data can span lines.
+        p_left = parse_matrix(text, "pL")?;
+        camera_matrix_left = parse_matrix_optional(text, "cameraMatrixL")?;
+
+        Ok(CamParam {
+            width,
+            height,
+            p_left: p_left.ok_or(CamParamError::Missing("pL"))?,
+            camera_matrix_left,
+            device_id,
+        })
     }
 
     /// The depth camera at a frame size: `pL`'s fx, fy, cx, cy scaled by `width / self.width`
     /// and `height / self.height` (800x600 = half of everything).
     pub fn depth_intrinsics(&self, width: u32, height: u32) -> PinholeIntrinsics {
-        todo!()
+        let sx = width as f32 / self.width as f32;
+        let sy = height as f32 / self.height as f32;
+
+        // pL is row-major 3x4. Row 0 has [fx, 0, cx, tx], row 1 has [0, fy, cy, ty].
+        PinholeIntrinsics {
+            fx: (self.p_left[0] * sx as f64) as f32,
+            fy: (self.p_left[5] * sy as f64) as f32,
+            cx: (self.p_left[2] * sx as f64) as f32,
+            cy: (self.p_left[6] * sy as f64) as f32,
+        }
     }
+}
+
+/// Parse a required matrix (pL). Returns Err(Missing) if not found.
+fn parse_matrix(text: &str, name: &'static str) -> Result<Option<[f64; 12]>, CamParamError> {
+    let result = parse_opencv_matrix_generic::<12>(text, name)?;
+    Ok(result)
+}
+
+/// Parse an optional matrix (cameraMatrixL). Returns Ok(None) if not found.
+fn parse_matrix_optional(text: &str, name: &'static str) -> Result<Option<[f64; 9]>, CamParamError> {
+    let result = parse_opencv_matrix_generic::<9>(text, name)?;
+    Ok(result)
+}
+
+/// Generic matrix parser for fixed-size arrays. Returns None if the key is not present.
+fn parse_opencv_matrix_generic<const N: usize>(text: &str, name: &'static str) -> Result<Option<[f64; N]>, CamParamError> {
+    let mut lines = text.lines().peekable();
+    
+    while let Some(line) = lines.next() {
+        if line.trim_start().starts_with(&format!("{}:", name)) {
+            // Found the matrix header. Now parse rows, cols, dt, data.
+            let mut rows: Option<u32> = None;
+            let mut cols: Option<u32> = None;
+            let mut data_str = String::new();
+
+            while let Some(line) = lines.next() {
+                let trimmed = line.trim_start();
+                
+                if let Some(rest) = trimmed.strip_prefix("rows:") {
+                    rows = rest.trim().parse::<u32>().ok();
+                } else if let Some(rest) = trimmed.strip_prefix("cols:") {
+                    cols = rest.trim().parse::<u32>().ok();
+                } else if trimmed.starts_with("dt:") {
+                    // Skip dt line
+                } else if let Some(rest) = trimmed.strip_prefix("data:") {
+                    data_str.push_str(rest);
+                    
+                    // Data may span multiple lines until we hit ']'
+                    while !data_str.contains(']') {
+                        if let Some(next_line) = lines.next() {
+                            data_str.push_str(next_line.trim());
+                        } else {
+                            break;
+                        }
+                    }
+                    break;
+                } else if trimmed.is_empty() || (!trimmed.starts_with("rows:") && !trimmed.starts_with("cols:") && !trimmed.starts_with("dt:") && !trimmed.starts_with("data:")) {
+                    // We've hit the next key or end of matrix block. Stop looking for this matrix's data.
+                    break;
+                }
+            }
+
+            let rows = rows.ok_or_else(|| CamParamError::Malformed { name, why: "missing rows".to_string() })?;
+            let cols = cols.ok_or_else(|| CamParamError::Malformed { name, why: "missing cols".to_string() })?;
+            
+            // Extract data between [ and ]
+            let start_idx = data_str.find('[').ok_or_else(|| CamParamError::Malformed { name, why: "no opening bracket in data".to_string() })?;
+            let end_idx = data_str.find(']').ok_or_else(|| CamParamError::Malformed { name, why: "no closing bracket in data".to_string() })?;
+            
+            if start_idx >= end_idx {
+                return Err(CamParamError::Malformed { name, why: "invalid data brackets".to_string() });
+            }
+
+            let inner = &data_str[start_idx + 1..end_idx];
+            let values: Vec<f64> = inner.split(',').filter_map(|s| s.trim().parse::<f64>().ok()).collect();
+
+            if (rows * cols) as usize != N {
+                return Err(CamParamError::Malformed { name, why: format!("expected {} elements for {}x{}, got {}", N, rows, cols, values.len()) });
+            }
+
+            if values.len() < N {
+                return Err(CamParamError::Malformed { name, why: format!("only {} values found", values.len()) });
+            }
+
+            let mut arr = [0.0; N];
+            for i in 0..N {
+                arr[i] = values[i];
+            }
+
+            return Ok(Some(arr));
+        }
+    }
+
+    Ok(None)
 }
