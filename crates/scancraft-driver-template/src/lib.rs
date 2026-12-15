@@ -258,13 +258,14 @@ impl ScannerDevice for TemplateDevice {
                     let index = counter.fetch_add(1, Ordering::Relaxed) + 1;
                     (index, index * PERIOD_MS)
                 };
-                let (_, ir) = render_frame(index);
+                let (depth, ir) = render_frame(index);
                 let frame = PreviewFrame {
                     frame_index: index,
                     timestamp_ms,
                     ir_image: Some(ir),
                     rgb_image: None,
                     average_distance_mm: Some(PLANE_MM),
+                    distance_samples_mm: depth.distance_samples_mm(),
                     imu: None,
                 };
                 if sender.send(frame).await.is_err() {

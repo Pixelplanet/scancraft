@@ -29,6 +29,7 @@
 //!   (moves one face as its handle does), `resetcleaning` (the shown passes), `strays` (Remove
 //!   Strays on the shown passes, in one step), `keepwhole:<pass id>` (Keep Whole Pass of an
 //!   automatic isolation that is not sure);
+//!   `shotdistance:<path>` waits for live distance samples and saves a screenshot of the Scan stage.
 //!   real scanners: `discover`, `connect[:<text>]` (the first discovered device whose model name or
 //!   transport description contains the text, case-insensitive, e.g. `connect:usb`,
 //!   `connect:simulat`; without text the selected one, real scanners are listed before the
@@ -662,7 +663,7 @@ impl Script {
                     self.pending_input.push_back(egui::Event::PointerMoved(egui::pos2(x, y)));
                 }
             }
-            "shot" => {
+            "shot" | "shotdistance" => {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
                 self.waiting_for_shot = Some(arg.to_string());
             }
@@ -833,7 +834,8 @@ fn step_gate_holds(app: &mut ScanCraftApp, input_pending: bool, capturing: bool,
         || app.busy.is_some()
         || app.proposal_pending()
         || app.device_op_pending()
-        || (capturing && !matches!(next, "wait" | "shot" | "stop" | "drag" | "liveai" | "liveclick" | "liveexclude" | "livebox" | "livereset" | "scansetup" | "closesetup" | "setupscroll" | "hover"))
+        || (next == "shotdistance" && (!(app.previewing || capturing) || !app.distance_histogram.as_ref().is_some_and(|h| h.has_samples())))
+        || (capturing && !matches!(next, "wait" | "shot" | "shotdistance" | "stop" | "drag" | "liveai" | "liveclick" | "liveexclude" | "livebox" | "livereset" | "scansetup" | "closesetup" | "setupscroll" | "hover"))
 }
 
 #[cfg(test)]

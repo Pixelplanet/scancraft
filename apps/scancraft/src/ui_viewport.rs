@@ -1178,6 +1178,10 @@ fn display_menu(app: &mut ScanCraftApp, ctx: &egui::Context, bar: Rect) {
     });
 }
 
+fn distance_column_width(app: &ScanCraftApp) -> f32 {
+    if app.stage == crate::model::Stage::Scan { crate::distance_histogram::WIDTH } else { GAUGE_W }
+}
+
 /// The largest image width the camera view may take in a view `view_w` wide with `content_h`
 /// under the ribbon. The pass list keeps [`LIST_FLOOR_H`] of the column; the camera gets the
 /// rest, so the image is the elastic part and its settings are never folded: where not even the
@@ -1190,12 +1194,12 @@ pub(crate) fn inset_size_limits(app: &ScanCraftApp, view_w: f32, content_h: f32)
         // Image and gauge at the left, the settings at the right: the card is as high as the
         // taller column. The image column is header + image + legend; the settings column is
         // elastic (its height is what it is), so only the image is cut to the budget.
-        let room_w = view_w * SIDE_MAX_SHARE - GAUGE_W - 4.0 - SIDE_GAP - SIDE_SETTINGS_W - 2.0 * kit::CARD_INSET;
+        let room_w = view_w * SIDE_MAX_SHARE - distance_column_width(app) - 4.0 - SIDE_GAP - SIDE_SETTINGS_W - 2.0 * kit::CARD_INSET;
         let fixed_h = INSET_HEADER_H + 2.0 + 4.0 + MARKER_LEGEND_H + 2.0 * kit::CARD_INSET;
         let fit = ((budget_h - fixed_h) / 0.8).min(room_w).min(INSET_MAX_W);
         return fit.max(INSET_MIN_W);
     }
-    let room_w = view_w - 4.0 * kit::SHELL_GAP - GAUGE_W - 4.0 - 4.0 * kit::CARD_INSET;
+    let room_w = view_w - 4.0 * kit::SHELL_GAP - distance_column_width(app) - 4.0 - 4.0 * kit::CARD_INSET;
     // Header, the gaps round the image, the legend and the card's margins.
     let fixed_h = INSET_HEADER_H + 2.0 + 4.0 + MARKER_LEGEND_H + 2.0 * kit::CARD_INSET;
     let fit_w = |extra: f32| ((budget_h - fixed_h - extra) / 0.8).min(room_w).min(INSET_MAX_W);
@@ -1243,7 +1247,8 @@ fn camera_inset(app: &mut ScanCraftApp, ctx: &egui::Context, pos: egui::Pos2, ma
     let t = Tokens::get();
     let w = app.inset_width;
     let h = w * 0.8;
-    let image_col_w = w + 4.0 + GAUGE_W;
+    let distance_w = distance_column_width(app);
+    let image_col_w = w + 4.0 + distance_w;
     let card_w = if side { image_col_w + SIDE_GAP + SIDE_SETTINGS_W } else { image_col_w };
     let live = app.capture != Capture::Idle || app.previewing;
     let mut settings = Rect::NOTHING;
@@ -1337,13 +1342,20 @@ fn camera_inset(app: &mut ScanCraftApp, ctx: &egui::Context, pos: egui::Pos2, ma
                         ui.painter().galley(at, galley, t.text_dim);
                     }
                 }
-                let (gauge, _) = ui.allocate_exact_size(vec2(GAUGE_W, h), Sense::hover());
+                let (gauge, _) = ui.allocate_exact_size(vec2(distance_w, h), Sense::hover());
                 let (range, rec) = match &app.connection {
                     Some(c) => ((app.settings.min_mm, app.settings.max_mm), c.info.recommended_distance_range_mm),
                     None => ((app.settings.min_mm, app.settings.max_mm), (app.settings.min_mm, app.settings.max_mm)),
                 };
-                let distance = app.distance_mm.filter(|_| live);
-                kit::distance_gauge(ui, gauge, distance, range, rec).on_hover_text("Distance to the surface; the green band is the scanner's recommended range, the track the depth range");
+                if app.stage == crate::model::Stage::Scan {
+                    let empty = crate::distance_histogram::DistanceHistogram::new(&[], range);
+                    if let Some(histogram) = app.distance_histogram.as_ref().filter(|_| live).or(empty.as_ref()) {
+                        crate::distance_histogram::show(ui, gauge, histogram);
+                    }
+                } else {
+                    let distance = app.distance_mm.filter(|_| live);
+                    kit::distance_gauge(ui, gauge, distance, range, rec).on_hover_text("Distance to the surface; the green band is the scanner's recommended range, the track the depth range");
+                }
             });
             };
             let mut legend_block = |app: &ScanCraftApp, ui: &mut egui::Ui| {

@@ -307,6 +307,54 @@ pub fn depth_preview(depth: &DepthMap, min_mm: f32, max_mm: f32, max_w: usize) -
     (ColorImage::from_rgba_unmultiplied([pw, ph], &out), mean)
 }
 
+/// A small, independent stereo image for the range display. Its wider search can see beyond
+/// the capture limits without changing the full-resolution stereo or its fusion window.
+fn range_stereo_depth(frame: &SensorFrame, stereo: &mut scancraft_stereo::StereoDepth) -> Option<DepthMap> {
+    let ir = frame.ir.as_ref().filter(|ir| ir.rectified)?;
+    let source = ir.rig.as_ref()?;
+    let step = source.width.div_ceil(128).max(1);
+    let width = source.width / step;
+    let height = source.height / step;
+    if width < 16 || height < 16 {
+        return None;
+    }
+    let shrink = |image: &RgbImage| {
+        if image.channels != 1 || (image.width, image.height) != (source.width, source.height)
+            || image.data.len() != source.width as usize * source.height as usize
+        {
+            return None;
+        }
+        let mut data = Vec::with_capacity((width * height) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                let mut sum = 0;
+                for row in y * step..(y + 1) * step {
+                    let start = (row * image.width + x * step) as usize;
+                    sum += image.data[start..start + step as usize].iter().map(|&v| u32::from(v)).sum::<u32>();
+                }
+                data.push((sum / (step * step)) as u8);
+            }
+        }
+        Some(RgbImage { width, height, channels: 1, data })
+    };
+    let mut rig = (**source).clone();
+    rig.width = width;
+    rig.height = height;
+    let scale = step as f32;
+    rig.intrinsics.fx /= scale;
+    rig.intrinsics.fy /= scale;
+    rig.intrinsics.cx = (rig.intrinsics.cx + 0.5) / scale - 0.5;
+    rig.intrinsics.cy = (rig.intrinsics.cy + 0.5) / scale - 0.5;
+    rig.disparity_offset_px /= scale;
+    rig.rectification = None;
+    stereo.compute(&scancraft_core::IrImages {
+        left: shrink(&ir.left)?,
+        right: Some(shrink(ir.right.as_ref()?)?),
+        rectified: true,
+        rig: Some(Arc::new(rig)),
+    })
+}
+
 /// A tracker for a new pass.
 pub fn new_tracker(config: &WorkerConfig) -> SharedTracker {
     Arc::new(std::sync::Mutex::new(Tracker::with_config(TrackerConfig {
@@ -503,7 +551,7 @@ impl FrameFeed {
 
 /// The frame pool for a pipeline, sized from this machine's cores (test switches
 /// `SCANCRAFT_FRAME_WORKERS`, `SCANCRAFT_FRAME_WINDOW`). `None` for a pipeline with nothing to
-/// prepare (turntable filter, host stereo, dots).
+/// prepare (marker-led turntable, host stereo, dots).
 fn frame_pool(pipeline: &scancraft_pipeline::PassPipeline, ready: &Arc<tokio::sync::Notify>) -> Option<scancraft_pipeline::ParallelFrames> {
     let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
     // The laser modes spend most of a frame in line extraction and marker detection and get the
@@ -651,6 +699,11 @@ pub async fn scan_worker_in(
     // work while the mask is on).
     let ready = Arc::new(tokio::sync::Notify::new());
     let mut feed = FrameFeed::new((!map_capture && (!live_ai.is_enabled() || mask_off.is_some())).then(|| frame_pool(&pipeline, &ready)).flatten(), Some(ready));
+    let mut range_stereo = matches!(scan_config.light, scancraft_driver::LightSource::HybridHd | scancraft_driver::LightSource::VcselRapid)
+        .then(|| scancraft_stereo::StereoDepth::new(scancraft_stereo::StereoDepthConfig::new(130.0, 1000.0)));
+    if matches!(scan_config.light, scancraft_driver::LightSource::CrossLines | scancraft_driver::LightSource::SingleLine) {
+        pipeline.enable_distance_samples();
+    }
     let reason = loop {
         let waited = scancraft_core::prof::span("worker.wait_for_frame");
         let Some(FeedFrame { mut frame, prepared, host_ms, received }) = feed.next(&mut frames, capture.as_ref()).await else {
@@ -662,6 +715,17 @@ pub async fn scan_worker_in(
             incoming.tick(std::time::Instant::now());
         }
         processed.tick(std::time::Instant::now());
+        let ui_has_room = ui.capacity() > 0;
+        // Sample before a live mask can replace the device's depth image.
+        let mut distance_samples_mm = if ui_has_room {
+            match &frame.depth {
+                Some(depth) => depth.distance_samples_mm(),
+                None => range_stereo.as_mut().and_then(|stereo| range_stereo_depth(&frame, stereo))
+                    .map_or_else(Vec::new, |depth| depth.distance_samples_mm()),
+            }
+        } else {
+            Vec::new()
+        };
 
         // Safety net: a scan whose frames cannot be masked (no colour image or calibration, no
         // depth image) would hold every frame for ever. When that lasts from the start of the pass,
@@ -818,7 +882,6 @@ pub async fn scan_worker_in(
         // Previews are for the interface, which takes one update in a few at 100 fps: while its
         // queue is full this frame's update is dropped (its points are carried on), and so would be
         // the images. Not making them then saves several milliseconds a frame.
-        let ui_has_room = ui.capacity() > 0;
         let (depth_image, distance) = match frame.depth.as_ref() {
             Some(d) if ui_has_room => {
                 let (img, dist) = depth_preview(d, config.min_mm, config.max_mm, 320);
@@ -985,6 +1048,10 @@ pub async fn scan_worker_in(
                 }
             }
         }
+        let laser_samples = pipeline.take_distance_samples();
+        if ui_has_room && distance_samples_mm.is_empty() {
+            distance_samples_mm = laser_samples;
+        }
         let _update = scancraft_core::prof::span("worker.update");
         let now = std::time::Instant::now();
         // Count a marker update only for frames the pipeline actually processed (repeated IR
@@ -1005,6 +1072,8 @@ pub async fn scan_worker_in(
             depth_image,
             color_image,
             distance_mm: distance,
+            distance_samples_mm,
+            distance_window_mm: Some((config.min_mm, config.max_mm)),
             tracking,
             new_points: std::mem::take(&mut carried_points),
             keyframes: std::mem::take(&mut carried_keyframes),
@@ -1365,6 +1434,8 @@ pub async fn preview_worker(mut frames: mpsc::Receiver<PreviewFrame>, ui: mpsc::
             depth_image: None,
             color_image,
             distance_mm: frame.average_distance_mm,
+            distance_samples_mm: frame.distance_samples_mm,
+            distance_window_mm: None,
             tracking: None,
             new_points: Vec::new(),
             keyframes: Vec::new(),
@@ -2078,7 +2149,7 @@ mod tests {
         let motion = MockMotion::default();
         let preview = |i: u64| {
             let f = MockDevice::scan_frame(&cfg, &motion, i);
-            PreviewFrame { frame_index: i, timestamp_ms: f.timestamp_ms, ir_image: f.ir.map(|ir| ir.left), rgb_image: f.color.map(|c| c.image), average_distance_mm: None, imu: None }
+            PreviewFrame { frame_index: i, timestamp_ms: f.timestamp_ms, ir_image: f.ir.map(|ir| ir.left), rgb_image: f.color.map(|c| c.image), average_distance_mm: None, distance_samples_mm: Vec::new(), imu: None }
         };
         rt.block_on(async {
             ptx.send(preview(1)).await.unwrap();
@@ -2275,7 +2346,7 @@ mod tests {
         let motion = MockMotion::default();
         let preview = |i: u64| {
             let f = MockDevice::scan_frame(&cfg, &motion, i);
-            PreviewFrame { frame_index: i, timestamp_ms: f.timestamp_ms, ir_image: f.ir.map(|ir| ir.left), rgb_image: f.color.map(|c| c.image), average_distance_mm: None, imu: None }
+            PreviewFrame { frame_index: i, timestamp_ms: f.timestamp_ms, ir_image: f.ir.map(|ir| ir.left), rgb_image: f.color.map(|c| c.image), average_distance_mm: None, distance_samples_mm: Vec::new(), imu: None }
         };
         rt.block_on(async {
             ptx.send(preview(1)).await.unwrap();
@@ -2393,6 +2464,41 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(30));
         }
         assert!(first_fused.is_some(), "the lock never arrived");
+    }
+
+    #[test]
+    fn stereo_distance_preview_measures_outside_the_capture_window() {
+        use scancraft_core::{IrImages, PinholeIntrinsics, StereoRig};
+        let (width, height) = (640, 160);
+        let rig = Arc::new(StereoRig {
+            width,
+            height,
+            intrinsics: PinholeIntrinsics { fx: 600.0, fy: 600.0, cx: 320.0, cy: 80.0 },
+            baseline_mm: 100.0,
+            disparity_offset_px: 100.0,
+            calibration_set: "distance preview test".into(),
+            rectification: None,
+        });
+        let mut rng = 38u32;
+        let left = RgbImage { width, height, channels: 1, data: (0..width * height).map(|_| {
+            rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+            (rng >> 24) as u8
+        }).collect() };
+        let mut stereo = scancraft_stereo::StereoDepth::new(scancraft_stereo::StereoDepthConfig::new(130.0, 1000.0));
+        for (z, disparity) in [(240.0, 150usize), (600.0, 0)] {
+            let mut right = left.clone();
+            for (out, input) in right.data.chunks_mut(width as usize).zip(left.data.chunks(width as usize)) {
+                let overlap = input.len() - disparity;
+                out[..overlap].copy_from_slice(&input[disparity..]);
+                out[overlap..].fill(0);
+            }
+            let mut frame = SensorFrame::new(0, 0);
+            frame.ir = Some(IrImages { left: left.clone(), right: Some(right), rectified: true, rig: Some(rig.clone()) });
+            let samples = range_stereo_depth(&frame, &mut stereo).unwrap().distance_samples_mm();
+            assert!(samples.len() > 200, "{z}: {} valid samples", samples.len());
+            assert!(samples.iter().filter(|&&sample| (sample - z).abs() < 15.0).count() * 10 > samples.len() * 9,
+                "{z}: the estimator should recover the out-of-window plane");
+        }
     }
 
     #[test]

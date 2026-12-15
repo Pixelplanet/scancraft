@@ -24,6 +24,7 @@ mod app;
 mod app_clean;
 mod cli;
 mod dev;
+mod distance_histogram;
 mod file_picker;
 mod imports;
 mod isolation;

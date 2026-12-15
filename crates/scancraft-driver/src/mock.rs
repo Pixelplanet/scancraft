@@ -1529,6 +1529,7 @@ impl ScannerDevice for MockDevice {
                     ir_image: Some(frame.ir),
                     rgb_image: Some(frame.color.image),
                     average_distance_mm: Some(265.0),
+                    distance_samples_mm: frame.depth.distance_samples_mm(),
                     imu: Some(ImuSample {
                         timestamp_ms: ts,
                         orientation: frame.sensor_pose.rotation,

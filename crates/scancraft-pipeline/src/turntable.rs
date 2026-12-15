@@ -302,6 +302,7 @@ pub struct TurntableFilter {
     /// A pass that started without a reliable region keeps the same uncropped geometry
     /// throughout, including after the tracker has built a model from it.
     uncropped: bool,
+    uncropped_distances_mm: Option<Vec<f32>>,
     /// Held scanner: sensor_then <- sensor_now since the region was found
     /// ([`DepthSource::set_sensor_motion`]); `None`: not measured (no table markers).
     motion: Option<scancraft_core::Transform>,
@@ -382,6 +383,7 @@ impl TurntableFilter {
             pooled_frames: 0,
             require_support: false,
             uncropped: false,
+            uncropped_distances_mm: None,
             motion: None,
             object_region: None,
             reckon: DeadReckonedPose::new(),
@@ -704,6 +706,14 @@ impl DepthSource for TurntableFilter {
 
     fn sensor_static(&self) -> bool {
         !self.uncropped && (!self.require_support || self.region.is_some())
+    }
+
+    fn sample_uncropped_distances(&mut self) {
+        self.uncropped_distances_mm = Some(Vec::new());
+    }
+
+    fn take_uncropped_distances(&mut self) -> Option<Vec<f32>> {
+        self.uncropped_distances_mm.as_mut().map(std::mem::take)
     }
 
     fn set_sensor_motion(&mut self, motion: Option<scancraft_core::Transform>) {
@@ -1122,6 +1132,9 @@ impl TurntableFilter {
 
     fn filter_geometry(&mut self, geometry: FrameGeometry) -> Option<FrameGeometry> {
         self.measured_disc = None;
+        if let Some(samples) = &mut self.uncropped_distances_mm {
+            *samples = crate::sample_point_distances(&geometry.cloud);
+        }
         if self.uncropped {
             return Some(geometry);
         }
@@ -3140,6 +3153,7 @@ mod tests {
             withhold_pose: false,
             pose_leads: false,
             timing: None, dense_marker: None, pending: Vec::new(), last_fixed: None, previous_fixed: None, deferred_keyframes: Vec::new(),
+            distance_samples_mm: None,
         };
         let mut tracker = Tracker::new();
         let mut first: Option<(usize, Transform)> = None;
@@ -3162,7 +3176,7 @@ mod tests {
 
     #[test]
     fn without_turntable_mode_the_background_wins() {
-        let mut pipeline = crate::PassPipeline { depth: Box::new(OnDeviceDepth::new(150.0, 600.0)), pose: None, color: None, auto: None, exported_rgb_keyframes: 0, withhold_pose: false, pose_leads: false, timing: None, dense_marker: None, pending: Vec::new(), last_fixed: None, previous_fixed: None, deferred_keyframes: Vec::new() };
+        let mut pipeline = crate::PassPipeline { depth: Box::new(OnDeviceDepth::new(150.0, 600.0)), pose: None, color: None, auto: None, exported_rgb_keyframes: 0, withhold_pose: false, pose_leads: false, timing: None, dense_marker: None, pending: Vec::new(), last_fixed: None, previous_fixed: None, deferred_keyframes: Vec::new(), distance_samples_mm: None };
         let mut tracker = Tracker::new();
         let mut poses = Vec::new();
         for i in 0..12usize {
@@ -3220,6 +3234,7 @@ mod tests {
             withhold_pose: false,
             pose_leads: false,
             timing: None, dense_marker: None, pending: Vec::new(), last_fixed: None, previous_fixed: None, deferred_keyframes: Vec::new(),
+            distance_samples_mm: None,
         };
         let mut tracker = Tracker::new();
         let mut lost = 0;

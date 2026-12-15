@@ -700,6 +700,8 @@ pub struct ScanUpdate {
     pub depth_image: Option<ColorImage>,
     pub color_image: Option<ColorImage>,
     pub distance_mm: Option<f32>,
+    pub distance_samples_mm: Vec<f32>,
+    pub distance_window_mm: Option<(f32, f32)>,
     pub tracking: Option<TrackingStatus>,
     pub new_points: Vec<Point3D>,
     /// Keyframes stored since the last update the interface received.

@@ -736,6 +736,7 @@ pub struct ScanCraftApp {
     pub inset_view: InsetView,
     pub show_inset: bool,
     pub distance_mm: Option<f32>,
+    pub(crate) distance_histogram: Option<crate::distance_histogram::DistanceHistogram>,
     pub tracking: Option<TrackingStatus>,
     pub fps: FpsMeter,
     pub budget_reached: bool,
@@ -1148,6 +1149,7 @@ impl ScanCraftApp {
             inset_view: InsetView::Ir,
             show_inset: true,
             distance_mm: None,
+            distance_histogram: None,
             tracking: None,
             fps: FpsMeter::default(),
             budget_reached: false,
@@ -1735,6 +1737,7 @@ impl ScanCraftApp {
         }
         self.updates = None;
         self.distance_mm = None;
+        self.distance_histogram = None;
         self.tracking = None;
         self.fps.clear();
         self.say(Tone::Normal, "Disconnected");
@@ -1751,6 +1754,7 @@ impl ScanCraftApp {
             return;
         }
         self.preview_starting = true;
+        self.distance_histogram = None;
         log::info!("live preview: start asked");
         let token = self.begin_stream(StreamOp::Preview, crate::stream_status::STEP_WAITING, false, false);
         let notes = self.notes_tx.clone();
@@ -2778,6 +2782,7 @@ impl ScanCraftApp {
                     }
                     self.end_stream(|op| matches!(op, StreamOp::Capture | StreamOp::Continue(_)), "capture running (first frame in)");
                     self.capture = Capture::Running;
+                    self.distance_histogram = None;
                     // The mode that really started (a continued pass's own, not the card's).
                     self.capture_mode = Some((scan_config.light, scan_config.tracking));
                     self.step_choice = None;
@@ -3108,6 +3113,9 @@ impl ScanCraftApp {
         for u in updates {
             self.fps.tick();
             self.distance_mm = u.distance_mm;
+            self.distance_histogram = crate::distance_histogram::DistanceHistogram::new(
+                &u.distance_samples_mm, u.distance_window_mm.unwrap_or((self.settings.min_mm, self.settings.max_mm)),
+            );
             if let Some(img) = u.ir_image {
                 match &mut self.ir_texture {
                     Some(t) => t.set(img, TextureOptions::LINEAR),
@@ -17558,6 +17566,8 @@ mod tests {
             depth_image: None,
             color_image: None,
             distance_mm: None,
+            distance_samples_mm: Vec::new(),
+            distance_window_mm: None,
             tracking: None,
             new_points: points,
             keyframes: Vec::new(),

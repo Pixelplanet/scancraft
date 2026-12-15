@@ -269,6 +269,7 @@ mod tests {
             last_fixed: None,
             previous_fixed: None,
             deferred_keyframes: Vec::new(),
+            distance_samples_mm: None,
         };
         // Every frame fused is stored (a slow turn moves less than the default keyframe step).
         let config = scancraft_slam::TrackerConfig { keyframe_translation_mm: 0.01, keyframe_rotation_rad: 1e-4, ..Default::default() };

@@ -23,6 +23,11 @@ use scancraft_driver::{LightSource, ScanConfig, TrackingMode, TurntableMode};
 use scancraft_slam::{HintKind, PoseHint, Tracker, TrackingState, TrackingStatus};
 pub use turntable::{TurntableConfig, TurntableFilter, TurntableRegion};
 
+fn sample_point_distances(cloud: &PointCloud) -> Vec<f32> {
+    let step = cloud.len().div_ceil(1024).max(1);
+    cloud.points.chunks(step).map(|p| p[p.len() / 2].position[1]).collect()
+}
+
 /// What a depth source extracts from one frame, in the sensor frame (+X right, +Y forward, +Z up).
 #[derive(Debug, Clone, Default)]
 pub struct FrameGeometry {
@@ -107,6 +112,11 @@ pub trait DepthSource: Send {
     /// Ends the pass: sources that keep state between passes write it here (laser lines keep the
     /// marker-verified pairings; a replay of a pass never writes anything).
     fn finish(&mut self) {}
+    /// Request uncropped range telemetry from a source that crops its inputs.
+    fn sample_uncropped_distances(&mut self) {}
+    fn take_uncropped_distances(&mut self) -> Option<Vec<f32>> {
+        None
+    }
     /// True if the sensor stays still while the object moves (turntable capture). The pipeline
     /// then gives the tracker no IMU motion prior: the IMU measures the scanner, not the object.
     fn sensor_static(&self) -> bool {
@@ -753,6 +763,7 @@ pub struct PassPipeline {
     /// Keyframes that waiting frames became when they were fused: (frame index, keyframe id)
     /// ([`take_deferred_keyframes`](Self::take_deferred_keyframes)).
     deferred_keyframes: Vec<(u64, u64)>,
+    distance_samples_mm: Option<Vec<f32>>,
 }
 
 struct AutoMotion {
@@ -765,6 +776,16 @@ struct AutoMotion {
 }
 
 impl PassPipeline {
+    /// Enables live range telemetry from triangulated samples (there is no depth image for laser lines).
+    pub fn enable_distance_samples(&mut self) {
+        self.distance_samples_mm = Some(Vec::new());
+        self.depth.sample_uncropped_distances();
+    }
+
+    pub fn take_distance_samples(&mut self) -> Vec<f32> {
+        self.distance_samples_mm.as_mut().map_or_else(Vec::new, std::mem::take)
+    }
+
     /// Stop closes the live update receiver before the device drains its frames.
     /// Check it at the decision boundary, including in the markers-only path.
     pub fn cancel_auto_when(&mut self, cancelled: impl Fn() -> bool + Send + 'static) {
@@ -801,6 +822,9 @@ impl PassPipeline {
         let mut filter = TurntableFilter::new(inner, auto.config);
         if filter.pose_led() {
             filter.defer_lines();
+        }
+        if self.distance_samples_mm.is_some() {
+            filter.sample_uncropped_distances();
         }
         self.depth = Box::new(filter);
         self.pending.clear();
@@ -957,6 +981,11 @@ impl PassPipeline {
         drop(_s);
         // A Feature/Color turntable decides whether the scanner is static before registration.
         update_imu(tracker, self.depth.as_ref());
+        if let Some(samples) = &mut self.distance_samples_mm {
+            *samples = self.depth.take_uncropped_distances()
+                .or_else(|| geometry.as_ref().map(|g| sample_point_distances(&g.cloud)))
+                .unwrap_or_default();
+        }
         let recovery_only = self.depth.turntable_recovery_only();
         if keep_repeat {
             if recovery_only {
@@ -1460,6 +1489,7 @@ pub fn pipeline_with(config: &ScanConfig, min_mm: f32, max_mm: f32, options: &Pi
         last_fixed: None,
         previous_fixed: None,
         deferred_keyframes: Vec::new(),
+        distance_samples_mm: None,
     })
 }
 

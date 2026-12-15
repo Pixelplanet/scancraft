@@ -6928,6 +6928,7 @@ dependencies = [
  "scancraft-render",
  "scancraft-segment",
  "scancraft-slam",
+ "scancraft-stereo",
  "scancraft-synth",
  "scancraft-ui",
  "serde",

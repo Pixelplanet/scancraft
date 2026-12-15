@@ -857,6 +857,7 @@ impl ScannerDevice for RevopointDevice {
                 frame_index: frame.frame_index,
                 timestamp_ms: frame.timestamp_ms,
                 average_distance_mm: centre_distance_mm(&frame),
+                distance_samples_mm: frame.depth.as_ref().map_or_else(Vec::new, scancraft_core::DepthMap::distance_samples_mm),
                 imu: frame.imu.or_else(|| latest(&mut imu_rx)),
                 ir_image: frame.ir.map(|ir| ir.left),
                 rgb_image: color.map(|c| c.image),
