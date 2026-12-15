@@ -286,6 +286,38 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "release timing on the simulator"]
+    fn measure_capture_windows() {
+        let rig = StereoRig {
+            width: 640,
+            height: 512,
+            intrinsics: PinholeIntrinsics { fx: 742.28, fy: 742.28, cx: 170.6, cy: 242.6 },
+            ..rig()
+        };
+        let (left, right, fringes) = render(&rig, |_| 300.0);
+        let params = [(250.0, 500.0), (200.0, 600.0)]
+            .map(|(min_mm, max_mm)| HybridParams { min_mm, max_mm, ..Default::default() });
+        let mut times = [Vec::new(), Vec::new()];
+        for frame in 0..44 {
+            let window = frame % 2;
+            let start = std::time::Instant::now();
+            let depth = hybrid_depth(&left, &right, Some(&fringes), &rig, &params[window]);
+            let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+            assert!(depth.valid_pixel_count() > 0);
+            std::hint::black_box(depth);
+            if frame >= 4 {
+                times[window].push(elapsed_ms);
+            }
+        }
+        for (window, samples) in params.iter().zip(&mut times) {
+            samples.sort_by(f64::total_cmp);
+            println!("{:.0}–{:.0} mm: {:.1} ms/frame median, {:.1}–{:.1} ms range",
+                window.min_mm, window.max_mm,
+                (samples[9] + samples[10]) / 2.0, samples[0], samples[19]);
+        }
+    }
+
+    #[test]
     fn hybrid_recovers_slanted_plane() {
         let rig = rig();
         let z = |s: f32| 300.0 + 0.3 * s;
