@@ -2139,7 +2139,19 @@ fn live_mask_caption(app: &ScanCraftApp, ui: &egui::Ui, image: Rect) -> Option<R
         None => return None,
     };
     let colour = if phase.is_recording() { t.agent_ok } else { t.warning };
-    let galley = ui.painter().layout(text, egui::FontId::proportional(t.font_body), colour, (image.width() - 12.0).max(10.0));
+    let font = egui::FontId::proportional(t.font_body);
+    let row_height = ui.fonts_mut(|fonts| fonts.row_height(&font));
+    let rows = ((image.height() - 12.0) / row_height) as usize;
+    if rows == 0 {
+        return None;
+    }
+    let mut job = egui::text::LayoutJob::simple(text.clone(), font, colour, (image.width() - 12.0).max(10.0));
+    job.wrap.max_rows = rows;
+    job.wrap.overflow_character = Some('…');
+    let galley = ui.painter().layout_job(job);
+    if galley.elided {
+        ui.interact(image, ui.id().with("live_mask_caption"), Sense::hover()).on_hover_text(text);
+    }
     let at = pos2(image.left() + 6.0, image.bottom() - 6.0 - galley.size().y);
     let drawn = Rect::from_min_size(at, galley.size());
     // A dark backing keeps the words readable on a bright frame.
