@@ -43,11 +43,17 @@ moving scanner yet carry a "Handheld untested" badge.
 | --- | --- | --- | --- | --- |
 | **Full-field HD** | yes | on the scanner | 3 / 4, `camera_id=21`, 640x512 | default: fine structured light, best detail, 250–500 mm |
 | **VCSEL Rapid** | yes | on the PC (stereo on the dot pattern) | 1 / 2 at 640x1024, `camera_id=33&type_id=20` | fast capture, larger range (200–600 mm, up to 800), dark objects, outdoors |
-| **Hybrid HD** | yes: it *is* the combination of both projectors | on the PC (dots + stripes) | 5 / 10, `camera_id=33&type_id=21` | Full-field detail with the dot projector's robustness |
+| **Hybrid HD** | yes: it *is* the combination of both projectors | on the PC (dots + stripes) | 5 / 10, `camera_id=33&type_id=21` | Full-field detail with the dot projector's robustness, 200–600 mm |
 | **Cross Lines** | needs Marker, Global Marker or Color tracking | on the PC (line triangulation) | with Marker / Global Marker: 1 / 2 at 1280x1024, `camera_id=33&type_id=20` (raw IR pair); only with Color, v5.3.99: 7 / 4 at 1280x1024, `type_id=22` (lines + dots) | shiny metal, dark surfaces |
 | **Single Line** | needs Marker or Global Marker tracking | on the PC | 1 / 2 at 1280x1024 | deep holes, grooves |
 | Parallel Lines | — | — | — | not on the POP 4 |
 | Auto Turntable | — | — | — | Full-field driven by the Bluetooth turntable; not implemented |
+
+Revo Scan 6's 2026-12-15 USB SDK log shows `0x707 200 600` for every Hybrid HD start with
+Feature or Color tracking. ScanCraft uses that window for the Hybrid device presets, Scan Setup
+and the default host stereo search. The prior 250–500 mm window clipped the owner's box at
+210–260 mm. Hybrid HD + Color also uses the white fill sequence observed in the SDK log.
+See the [Hybrid HD capture report](../reports/2026-12-15-hybrid-color.md).
 
 "Combined" light sources are therefore two cases: Hybrid HD (dot projector + stripe projector in
 one frame) and, since firmware v5.3.99, Cross Lines (blue lines + dot projector in one frame, so

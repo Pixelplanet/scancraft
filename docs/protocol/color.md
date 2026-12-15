@@ -1,6 +1,6 @@
 # POP 4 colour camera: stream, timing, calibration, colour tracking
 
-Status 2026-11-01. Evidence tags as in `modes.md`: **[C]** confirmed (capture, log line or
+Stream evidence from 2026-11-01. White fill and trigger evidence updated 2026-12-15. Evidence tags as in `modes.md`: **[C]** confirmed (capture, log line or
 measurement), **[I]** inferred. Recordings used here are kept outside the repo
 (`%LOCALAPPDATA%\scancraft\recordings\color\`, a static desk scene with two mugs and papers).
 
@@ -94,10 +94,19 @@ scanner's media server delivered no data on any stream (`camera_id=21` included,
 - Driver: `crates/scancraft-driver-revopoint/src/color_stream.rs` (parser, JPEG decode, pairing,
   setup, recording to `pop4_<t>_rgb.bin` next to the depth recording when
   `SCANCRAFT_RECORD_DIR` is set); `device.rs` starts it after the depth stream when
-  `ScanConfig::color_texture` is set or tracking is `Color`. Shut-down is the usual
-  `close_stream_all` + emitter shutoff. The RGB LEDs (`0xb12`) are not switched on; Revo's June
-  sessions send `0xb03 1`, `0xb02 0`, `0xb12 255` around colour scans [C sdk.log_back 14:48:26],
-  their role beyond "white LED" is unknown.
+  `ScanConfig::color_texture` is set or tracking is `Color`.
+- **White fill.** The 2026-12-15 USB SDK log [C] shows Revo Scan 6 sending
+  `0xb03 1` (enable), `0xb02 0` (manual control) and `0xb12 255` (white LED level),
+  in that order around the Hybrid HD + Color start and again after streaming starts. Hybrid
+  Feature uses `0xb03 0` and `0xb11 11000`, compared with `0xb11 6000` for Color. ScanCraft
+  applies the fill after depth setup and repeats it when starting the RGB reader for Color
+  tracking and supported marker texture scans. Feature uses ambient light for optional RGB
+  texture. Preview retains its existing emitter settings.
+- **Trigger and stop.** The same log [C] shows `0x481 1`, then `0xb04 1` at Hybrid HD + Color
+  scan start. ScanCraft sends both during setup. The shared stop already sends `0x483`,
+  `0xb04 0`, `0xb01 0`, `0xb03 0` and then `close_stream_all` with the readers still open.
+  See [DSP register meanings](device-internals.md)
+  and the [command and verification report](../reports/2026-12-15-hybrid-color.md).
 - Colour model: `scancraft_core::ColorCamera` (projection, distortion, `world_from_color`).
 - Crate `scancraft-color`:
   - `RgbKeyframe` — the per-pass record for texturing and Gaussian splatting: `jpeg` (bytes as
