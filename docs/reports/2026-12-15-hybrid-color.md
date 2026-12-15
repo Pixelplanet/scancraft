@@ -10,13 +10,14 @@ compared with 400–750 k handheld. The device recommended 150–400 mm. Revo Sc
 
 Feature and Color turntable passes pool their initial depth frames as before. Region estimation
 requires an up-facing plane with enough inliers, object points near the plane, and a nearby
-two-dimensional patch of that plane. Intersections across separated surfaces can look horizontal
-in RANSAC and still fail the support check. Without confident support, the filter logs that it is
-capturing without a crop and forwards the unmodified cloud and depth after initialization, retaining
-the depth-window points for tracking and fusion. The fallback stays in effect for the pass.
+two-dimensional patch of that plane. The support checks use visible low points around the object
+and reject apparently supporting planes with a substantial foreground surface underneath.
+Without confident support, the filter logs that it is capturing without a crop and forwards the
+unmodified cloud and depth after initialization, retaining the depth-window points for tracking
+and fusion. The fallback stays in effect for the pass.
 Marker and Global Marker retain their existing region and marker-assisted acquisition logic.
 [Pipeline selection](../../crates/scancraft-pipeline/src/lib.rs#L1388) ·
-[Region estimation](../../crates/scancraft-pipeline/src/turntable.rs#L1412) ·
+[Region estimation](../../crates/scancraft-pipeline/src/turntable.rs#L1415) ·
 [Filter fallback](../../crates/scancraft-pipeline/src/turntable.rs#L1112)
 
 ## Depth window
@@ -92,16 +93,17 @@ their exposure and gain values. The Revo-order starts emit gain only for these t
 | Hybrid + Color | Explicit off | Enable, set manual control and level 255, repeat at RGB reader start |
 | Hybrid + Feature, including RGB texture | Explicit off | Explicit off |
 | Full-field HD + Color | Explicit off | Same fill sequence as Hybrid Color |
-| Full-field HD + Marker / Global Marker with RGB texture | Explicit off | Same fill sequence when RGB is supported |
+| Full-field HD + Marker / Global Marker with RGB texture | Explicit off | Explicit off |
 | VCSEL Rapid + Color | Explicit off | Same fill sequence |
 | Cross Lines + Color (lines and dots) | No enable | Same fill sequence |
-| Cross Lines / Single Line + Marker / Global Marker with RGB texture | Explicit off | Same fill sequence when RGB is supported. USB laser marker combinations with RGB disabled by the driver keep their depth-only start |
+| Cross Lines / Single Line + Marker / Global Marker with RGB texture | Explicit off | Explicit off |
 | Other Feature scans, depth-only scans and preview | Off | Off |
 
 The RGB start sets RGB resolution, auto exposure, the 9 ms exposure limit and automatic white
-balance before opening its reader. The white fill writes run during startup. Feature uses
-ambient illumination for optional RGB texture. A failed RGB camera setup restores white fill
-to off and allows the depth stream to continue. A failed LED or projector trigger write invokes
+balance before opening its reader. The white fill writes run during Color tracking startup.
+Feature, Marker and Global Marker use the depth mode's illumination settings for optional
+RGB texture. A failed RGB camera setup switches white fill off and allows the depth stream to
+continue. A failed LED or projector trigger write invokes
 normal stream shutdown. [RGB start](../../crates/scancraft-driver-revopoint/src/device.rs#L624) ·
 [White fill writes](../../crates/scancraft-driver-revopoint/src/color_stream.rs#L157)
 
@@ -156,6 +158,75 @@ App filters ran with `cargo test --release -p scancraft <filter> -- --skip disco
 `cargo clippy --release -p scancraft -p scancraft-pipeline -p scancraft-driver-revopoint --no-deps`
 exited successfully with warnings on existing code. `git diff --check` passed.
 
+## Review
+
+- White fill is scoped to Color tracking. Wi-Fi Cross Lines + Marker sends the LED-off command
+  seen in the 2026-11-10 DSP log. The Full-field Marker + colour capture has its own LED and
+  exposure sequence, including `0xb11 6000` and `set_aeMaxExp=4`. The current Full-field marker
+  paths use their existing exposure and keep white fill off, including Global Marker map
+  capture. The fake scanner checks Feature, Marker and Global Marker texture starts with the
+  RGB reader open, as well as Color startup and reader-held stop ordering.
+  [Driver](../../crates/scancraft-driver-revopoint/src/device.rs#L932) ·
+  [Command test](../../crates/scancraft-driver-revopoint/src/device.rs#L1555) ·
+  [Map capture](../../apps/scancraft/src/worker.rs#L557) ·
+  [Laser log](../protocol/laser.md#same-day-later-lasers-work-with-revos-marker-mode-sequence) ·
+  [Full-field capture](../protocol/captures/2026-11-01-revo-modes-capture.md#L56)
+- Automatic Feature and Color crops require an up component of at least 0.5. A substantial
+  nearby foreground surface below the original fit vetoes that fit, even when a protrusion or
+  wall supplies points above it. Ray-cast tests exercise a box near a wall, a capped box and a
+  vertical face tilted 22 degrees in the sensor frame. Each checks that initialization
+  forwards the original depth and cloud without a turntable crop. Fixtures use the same
+  depth-window back-projection as Hybrid, with the flying-pixel filter disabled.
+  [Orientation and plane fit](../../crates/scancraft-pipeline/src/turntable.rs#L1428) ·
+  [Foreground veto](../../crates/scancraft-pipeline/src/turntable.rs#L1587) ·
+  [Ray-cast regressions](../../crates/scancraft-pipeline/src/turntable.rs#L2448)
+- The 25 mm proximity check looks for inliers near the visible low object samples. A wide opaque
+  object can hide the centre of its footprint. The original inlier count and two-dimensional
+  spread requirements still apply to the plane. When the main fit is rejected, the estimator
+  can evaluate one lower plane within 10 degrees of it. The lower plane must pass the same
+  checks, with its inlier count measured against the original sample. A rotated opaque box on
+  a platter over a visible desk and a 160 mm-diameter cylinder on a 200 mm platter with no desk
+  visible exercise the support check during initialization.
+  [Lower plane search](../../crates/scancraft-pipeline/src/turntable.rs#L1451) ·
+  [Proximity check](../../crates/scancraft-pipeline/src/turntable.rs#L1610) ·
+  [Opaque object tests](../../crates/scancraft-pipeline/src/turntable.rs#L2501)
+
+The regression baseline is `288c872`, the tip reviewed in the independent review. With the new
+assertions alone, the fake scanner logged two white LED enables in Full-field Marker instead of
+the expected zero. The three table-free scenes returned crops and the two opaque-object scenes
+returned no region. With the fixes, the table-free scenes forwarded their depth and cloud
+unchanged and the supported-object scenes produced a crop on the visible support.
+
+| Focused comparison | Release summary |
+| --- | --- |
+| Driver on review baseline | `test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 170 filtered out; finished in 14.91s` |
+| Turntable on review baseline | `test result: FAILED. 44 passed; 5 failed; 0 ignored; 0 measured; 33 filtered out; finished in 0.52s` |
+| Turntable with fixes | `test result: ok. 49 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 0.49s` |
+
+The five-package release command above passed 425 tests with 5 ignored and 3 filtered.
+The fake-scanner command test passed in the driver suite.
+
+| Target | Release summary |
+| --- | --- |
+| scancraft-color | `test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.94s` |
+| scancraft-driver | `test result: ok. 61 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 7.22s` |
+| scancraft-driver-revopoint | `test result: ok. 168 passed; 0 failed; 2 ignored; 0 measured; 1 filtered out; finished in 56.21s` |
+| scancraft-pipeline | `test result: ok. 80 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 3.39s` |
+| Pipeline mock turntable | `test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 53.36s` |
+| Pipeline turntable table markers | `test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 22.62s` |
+| scancraft-slam | `test result: ok. 69 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 8.84s` |
+
+App checks ran with `cargo test --release --no-fail-fast -p scancraft <filter> -- --skip discovery`.
+
+| App filter | Release summary |
+| --- | --- |
+| `hybrid_depth_window` | `test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 654 filtered out; finished in 0.05s` |
+| `preset` | `test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 653 filtered out; finished in 0.02s` |
+| `the_shown_vcsel_range` | `test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 654 filtered out; finished in 0.00s` |
+| `turntable_passes_with_feature_and_marker_tracking` | `test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 654 filtered out; finished in 54.35s` |
+
+Release Clippy completed with existing warnings.
+
 ## Hardware checks
 
 On a POP 4 over USB, start Hybrid HD + Color with the box around 210–260 mm. Verify
@@ -163,5 +234,6 @@ On a POP 4 over USB, start Hybrid HD + Color with the box around 210–260 mm. V
 `0x481 1 → 0xb04 1` keeps paired frames flowing. Stop and start another pass to verify
 `0x483` precedes emitter shutoff and close, the white LED goes out, and the media server
 accepts the next start. Compare Hybrid Feature with the LED off and check the same box
-both with a visible platter and with the platter outside the frame. Check Wi-Fi and the
-other supported RGB scan combinations for fill, texture and restart behavior.
+both with a visible platter and with the platter outside the frame. Check Color tracking with
+white fill and Marker/Global Marker RGB texture capture with the white LED off on supported
+Wi-Fi and USB paths.
