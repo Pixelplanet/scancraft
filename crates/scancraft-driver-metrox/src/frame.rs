@@ -165,7 +165,7 @@ pub fn decode_frame(
     let dw = mode.depth_width as usize;
     let dh = mode.depth_height as usize;
     let mut depth_data: Vec<u16> = bytes[..dw * dh * 2]
-        .chunks_exact(2)
+        .as_chunks::<2>().0.iter()
         .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
         .collect();
     
@@ -215,7 +215,7 @@ pub fn median_depth_mm(depth: &DepthMap) -> Option<f32> {
     values.sort_by(|a, b| a.partial_cmp(b).unwrap());
     let len = values.len();
     
-    if len % 2 == 0 {
+    if len.is_multiple_of(2) {
         Some((values[len / 2 - 1] + values[len / 2]) / 2.0)
     } else {
         Some(values[len / 2])

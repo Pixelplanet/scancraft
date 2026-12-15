@@ -90,7 +90,7 @@ impl ReplayLink {
         let camparam_data = std::fs::read(camparam)?;
         
         // Parse cap.log for timestamps (or default to 200ms intervals)
-        let times_ms = parse_cap_log(&dir, frames.len()).unwrap_or_else(|| {
+        let times_ms = parse_cap_log(dir, frames.len()).unwrap_or_else(|| {
             if frames.len() <= 1 {
                 vec![0u64; frames.len()]
             } else {

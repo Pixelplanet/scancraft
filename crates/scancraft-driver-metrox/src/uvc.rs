@@ -205,7 +205,7 @@ pub fn find_y16_format(extra: &[u8]) -> Option<Y16Format> {
                     current_format_index = extra[pos + 3];
                     
                     // Check if this is Y16 and collect frames for it
-                    if pos + 5 + 16 <= extra.len() && &extra[pos + 5..pos + 21] == &GUID_Y16[..] {
+                    if pos + 5 + 16 <= extra.len() && extra[pos + 5..pos + 21] == GUID_Y16[..] {
                         // Found Y16 format, now collect all its frame descriptors
                         let mut y16_frames = Vec::new();
                         
@@ -245,8 +245,8 @@ pub fn find_y16_format(extra: &[u8]) -> Option<Y16Format> {
                 }
                 0x05 => {
                     // VS_FRAME_UNCOMPRESSED - only if we have a current Y16 format
-                    if !frames_for_current_format.is_empty() || current_format_index != 0 {
-                        if pos + 9 <= extra.len() {
+                    if (!frames_for_current_format.is_empty() || current_format_index != 0)
+                        && pos + 9 <= extra.len() {
                             let frame_index = extra[pos + 3];
                             let width = u16::from_le_bytes([extra[pos + 5], extra[pos + 6]]);
                             let height = u16::from_le_bytes([extra[pos + 7], extra[pos + 8]]);
@@ -254,7 +254,6 @@ pub fn find_y16_format(extra: &[u8]) -> Option<Y16Format> {
                             // Only add if this is for the current Y16 format
                             frames_for_current_format.push((frame_index, width, height));
                         }
-                    }
                 }
                 _ => {}
             }

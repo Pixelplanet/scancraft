@@ -74,8 +74,8 @@ impl SimLink {
         // Depth plane (depth_width x depth_height), LE u16, in units of 1/UNITS_PER_MM mm.
         let dw = mode.depth_width as usize;
         let dh = mode.depth_height as usize;
-        let box_mm = BOX_MM as f32 * UNITS_PER_MM as f32;
-        let plane_mm = PLANE_MM as f32 * UNITS_PER_MM as f32;
+        let box_mm = BOX_MM * UNITS_PER_MM as f32;
+        let plane_mm = PLANE_MM * UNITS_PER_MM as f32;
         // Middle third of the image in both directions.
         let x0 = dw / 3;
         let x1 = dw - dw / 3;
@@ -179,7 +179,7 @@ impl MetroxLink for SimLink {
 
         // Due time of frame `sent`: pairs — first at 0, second at gap_ms, then every period_ms.
         let due_ms = |n: u64| -> u64 {
-            if n % 2 == 0 { (n / 2) * self.period_ms } else { (n / 2) * self.period_ms + self.gap_ms }
+            if n.is_multiple_of(2) { (n / 2) * self.period_ms } else { (n / 2) * self.period_ms + self.gap_ms }
         };
 
         let delay = self.first_frame_delay;

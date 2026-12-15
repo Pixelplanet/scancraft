@@ -291,7 +291,7 @@ async fn stream_and_report(device: &mut dyn ScannerDevice, frames_wanted: usize)
         let mut sorted = median_depths.clone();
         sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
         let len = sorted.len();
-        Some(if len % 2 == 0 { (sorted[len / 2 - 1] + sorted[len / 2]) / 2.0 } else { sorted[len / 2] })
+        Some(if len.is_multiple_of(2) { (sorted[len / 2 - 1] + sorted[len / 2]) / 2.0 } else { sorted[len / 2] })
     } else {
         None
     };
