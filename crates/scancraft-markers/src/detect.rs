@@ -80,13 +80,14 @@ pub struct DetectorConfig {
     pub line_peak_ceiling: f32,
     /// Keep a round candidate with a dark ring all round that is at least this many times the
     /// local laser line level (largest of the continuing line arms' peak, the lines under the
-    /// candidate and the image's line level; all measured in the original, the candidate's peak in
-    /// the cleaned image), whatever the other line-piece rules say (`0.0` = off; only active
+    /// candidate and the image's line level, all measured in the original; the candidate's peak is
+    /// the larger of its own and the brightest line-filled pixel inside it, see `rule_peak`), whatever the other line-piece rules say (`0.0` = off; only active
     /// with the other rules). The rules above are blind to shape and take a dim or small sticker
     /// for a line piece when its peak is under `line level + margin`; a round blob well above the
-    /// lines is not a piece of a line. 1.3 is the brief's number (a widened line piece was never
-    /// seen more than ~1.3x its line in the diagnosed recordings' numbers: 56-111 over lines of 65-110);
-    /// the owner tunes it with `marker_line_pieces_replay`.
+    /// lines is not a piece of a line. 1.3 is the number the owner's brief gave, not one measured
+    /// against line levels (the diagnosis gives false pieces of 56-111 and stickers of 162-255,
+    /// not the lines beside them); the owner tunes it on private recordings with
+    /// `examples/marker_line_pieces_replay`.
     #[serde(default)]
     pub round_keep_ratio: f32,
     /// Smallest minor/major semi-axis ratio of a candidate kept by

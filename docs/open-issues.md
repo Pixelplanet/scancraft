@@ -961,38 +961,45 @@ branch `agent/marker-diag`, not pushed):
   along the surface (part surface accuracy unchanged); the other pass 5 frames. Not the cause of
   that pass's lost frames (few real markers in view) and not the cause of the project's
   alignment failure (thin wall, open-issues 4.14 / thin-wall report).
-- **Fix implemented (2026-12-16, branch `agent/j-20261216-145835-7bbc`, [report](reports/2026-12-16-marker-line-pieces.md)):**
-  - Detector-level **short line-piece rule** (`DetectorConfig::{reject_line_pieces, on_line_peak_margin}`,
-    `crates/scancraft-markers/src/detect.rs`): probes 12 px outward from each candidate's ellipse
-    rim in the original image (following gentle curvature for laser arcs, staying strictly outside
-    the candidate's own ellipse) and checks `remove_thin_lines`'s `lines` mask near the border. A
-    candidate attached to a continuing narrow laser ridge (or overlapping `lines`) is rejected
-    unless it exceeds that line's local peak by `on_line_peak_margin` (or is saturated `>= 220` and
-    at least `1.9×` wider than a single crossing line).
-  - Per-preset **image laser-line brightness plausibility** (`DetectorConfig::{line_peak_margin,
-    line_peak_ceiling}`): measures the 75th-percentile ridge intensity of `lines` in the same image
-    and requires `peak >= (line_level + line_peak_margin).min(line_peak_ceiling)`, rejecting
-    disconnected laser-lit blobs (offset glue-lump segments, standalone arcs) while capping below
-    real sticker brightness so bright reflections never drop real stickers. Wired per mode/preset
-    in `MarkerTrackerConfig` and `scancraft_pipeline::marker_config` (`CrossLines + Dark`: margins
-    45/50, cap 150; `CrossLines + General/Reflective`: 35/20, cap 60; `CrossLines + Outdoor` and
-    `SingleLine`: continuation rule on, image-wide floor off; non-laser rectified modes: all off,
-    all new `DetectorConfig` fields `#[serde(default)]`).
-  - Runtime A/B switch **`SCANCRAFT_MARKER_LINE_PIECES=keep`** disables both rules without
-    rebuilding.
-  - Synthetic detector and 16-frame raw stereo Cross Lines + Dark tracker tests prove rim steps,
-    offset glue-lump segments and curved arcs are rejected while every real sticker (3-6 mm,
-    162-255, crossed, edge, 60°/75° foreshortened) is kept with `<= 0.05 px` (0.000 px) centre
-    shift; on the 16-frame synthetic pass false map entries drop `11 -> 7` (4 false -> 0),
-    detections `178/173 -> 112/112`, pose max error `0.274 -> 0.035 mm`.
-- **To check locally by the owner on the 9 private recordings (default vs `SCANCRAFT_MARKER_LINE_PIECES=keep`):**
-  - Confirm the sprayed-shell bottom passes' false map entries (`26 / 13`) and wrong-pose frames
-    (`~97 / 5`) drop as expected (rim comb, glue lumps, curved arcs; check whether the one flat
-    lighter patch remains).
-  - Confirm across all 9 recordings (Dark, General, Single Line) that **no real marker is lost or
-    delayed** (unlike the two-family promotion candidate, which delayed markers up to 329 frames),
-    and check whether `General` preset's conservative `line_peak_ceiling = 60` is safe on any older
-    fill-LED-60 recordings.
+- **Fix implemented (2026-12-16, [report](reports/2026-12-16-marker-line-pieces.md), first build
+  `agent/j-20261216-145835-7bbc`, review round `agent/j-20261216-161942-bc6a`):** rules in the
+  marker detector (`crates/scancraft-markers/src/detect.rs`), **on only for Cross Lines + Dark**
+  (`MarkerTrackerConfig::cross_lines_dark()`, where they were diagnosed). General / Reflective /
+  Outdoor / Single Line / Parallel Lines and every rectified mode detect exactly as before (pinned
+  by `tests/line_pieces_off_pinned.rs` against the detector of commit `99cef95`).
+  - **Line-piece continuation rule (A):** a candidate whose bright region continues outward as a
+    narrow laser ridge (or lies on a found line) is rejected unless it is `on_line_peak_margin`
+    (45) above that line, or saturated and wide.
+  - **Image line level rule (B):** peak >= `min(line level + line_peak_margin (50), line_peak_ceiling (150))`.
+  - **Round-with-dark-ring rescue (never rejects):** a candidate the rules above reject is kept
+    when it is round (minor/major >= 0.7), has a dark ring all round and is >= 1.3x the local line
+    level. All margins are `DetectorConfig` / `MarkerTrackerConfig::raw_*` fields; the numbers are
+    the owner's to tune (below).
+  - **Versioned:** optional pass field `marker_line_pieces` (new Cross Lines + Dark passes have it;
+    older passes do not and continue, rebuild and replay with the old detector), per session in
+    `capture.json` (`settings.marker_line_pieces`: enabled, every parameter, the environment value).
+    `--replay-pass` uses the session's own setting.
+  - **A/B switch `SCANCRAFT_MARKER_LINE_PIECES`** (read once per process): `keep` = rules off for
+    everything, `on` = rules on for Cross Lines + Dark passes captured without them (old
+    recordings), unset = the pass's own setting.
+  - Synthetic tests: rim steps, glue-lump segments and curved arcs rejected; real stickers (3-6 mm,
+    162-255, crossed, at the edge, 60/75 degrees) kept at the same centre; small (1.5-2 mm), blurred
+    and dim (120-165) stickers with soft halos next to lines of 85-160, crossed and not
+    (`small_dim_round_stickers_are_kept_next_to_lines_crossed_or_not`). Limits and numbers in the
+    report (a sticker under ~1.3x the lines cannot be told from a line piece; 1.5-2 mm stickers
+    with a line through them are weak in the old detector too).
+- **To check locally by the owner on the 9 private recordings:** run
+  `cargo run --release -p scancraft --example marker_line_pieces_replay -- <pass dir> --csv out.csv`
+  (per frame: the line level, accepted markers with peak / size / roundness / ring, candidates each
+  rule rejected, round-rule rescues and the old detections the new rules lost) and
+  `marker_map_replay` for the map entries.
+  - The false map entries `26 / 13` and wrong-pose frames `~97 / 5` should drop; check the flat
+    lighter patch.
+  - **No real marker lost or delayed**: look at the `LOST` lines and at the lowest accepted peaks;
+    take the margins from the measured line levels (the summary prints their distribution) and tune
+    with `--line-margin`, `--ceiling`, `--on-line-margin`, `--round-ratio`, `--roundness`, `--ring`.
+  - Whether the General / Single Line recordings need rules of their own (none now) is open until
+    a measured General recording exists.
   - Still open: Make Solid must not flatten real glue geometry if any non-line patch still enters
     a map; grey detected-only preview circles (§3.5).
 

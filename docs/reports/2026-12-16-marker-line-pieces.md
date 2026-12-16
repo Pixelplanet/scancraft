@@ -28,199 +28,226 @@ false entries on the part (~97 / 5 frames placed up to 21 mm wrong, median 4 mm)
 A two-family promotion rule reduced 26 → 5 and 13 → 3 without losing real markers, but delayed real
 markers by up to 329 frames and missed arcs seen by both families; it is not used here.
 
-## 2. Rules & parameters
+## 2. Rules & parameters (state after the review round, §6)
 
-Both rules live in `DetectorConfig` with `#[serde(default)]` (all off in `DetectorConfig::default()`,
-so non-laser rectified modes such as Full-field HD and legacy JSON configs are bit-for-bit
-unchanged) and run as candidate filters without altering `cleaned`, `filled`, or the intensity
-centroid in `measure()` — so every kept real sticker keeps the exact same centre (`0.000 px` shift).
+Everything lives in `DetectorConfig` (all off in `DetectorConfig::default()` and `#[serde(default)]`,
+so old configs and every rectified mode detect as before) and runs as candidate filters: `cleaned`,
+`filled` and the intensity centroid of `measure()` are not touched, so a kept sticker keeps its centre
+exactly (0.000 px in the tests).
 
-### Rule A — Short line-piece continuation & on-line check (`detect.rs:526-795`)
+**On for Cross Lines + Dark only** (`MarkerTrackerConfig::cross_lines_dark()`, where the diagnosis
+was made). `General`, `Reflective`, `Outdoor`, `Single Line`, `Parallel Lines` and the rectified
+modes get `MarkerTrackerConfig::default()` / `single_line()` with every `raw_*` line-piece field off,
+which is the detector as it was before this change (pinned by `tests/line_pieces_off_pinned.rs`, §3).
 
-Enabled by `DetectorConfig::reject_line_pieces` (only when `suppress_lines_px > 0`):
+### Rule A: short line-piece continuation / on-line (`continuing_line_arms`, `local_masked_line_peak`)
 
-1. **Outward narrow-ridge probe (`continuing_line_arms`, `:526-715`):**
-   - Samples 72 evenly spaced angles around the candidate's moment ellipse (`major`, `minor`,
-     `angle`).
-   - Quick rim attachment check immediately outside the rim (`r0 + 1..2 px`, adjusted by
-     `0.5 * smooth_px` when blurred): requires brightness above threshold right at the rim, so an
-     unrelated parallel laser line several pixels beside a real sticker fails at step 0.
-   - Traces 12 px outward in 1 px steps, steering gently along the local bright ridge (allowing up
-     to 60° bend over 12 px to follow curved laser arcs) while enforcing **strict ellipse
-     exteriority** (`(u / (a + pad))² + (v / (b + pad))² > 1`) so rays on elongated oblique markers
-     (up to 4–5:1 aspect ratio) can never enter the marker's own major-axis lobe.
-   - Checks transverse narrowness at every step: both flanks must drop below half-height within
-     `suppress_lines_px + 2` px (`≤ 5 px` each side for `r = 3`), distinguishing a narrow laser
-     line from a bright surface or neighbouring marker.
-   - Clusters contiguous angles with `≥ 8` valid narrow-ridge steps (at most 1 gap step) into
-     distinct arms, recording median ridge peak (`arm_peak`) and discrete FWHM width (`arm_width`).
-2. **Border fallback (`local_masked_line_peak`, `:720-758`):**
-   - If an arm is truncated before 8 px by the image border, checks whether ≥ 3 pixels of
-     `remove_thin_lines`'s `lines` mask fall inside the candidate's ellipse expanded by 2.5 px and
-     measures their 75th-percentile original intensity.
-3. **Keep / reject decision (`keep_laser_candidate`, `:770-810`):**
-   - **0 arms & not on `lines`:** kept.
-   - **1–2 arms:** kept only if `m.peak >= arm_peak + on_line_peak_margin` (real sticker far
-     brighter than the crossing line), **or** `m.peak >= 220.0 && 2 * m.minor >= 1.9 * arm_width`
-     (real saturated sticker crossed by a bright/saturated laser line, clearly wider than the line).
-   - **3+ arms (line crossing):** rejected unless **both** `m.peak >= arm_peak + on_line_peak_margin`
-     and `2 * m.minor >= 1.9 * arm_width` (drops crossings of diffuse, additive, and saturated
-     lines while still sparing a wide bright real sticker that sits on a crossing of diffuse lines).
-   - Runs on both Pass 1 (`cleaned`) and Pass 2 (`filled`, for additions and area replacements).
+Only with `reject_line_pieces`. The candidate's moment ellipse is probed outward (72 angles, 12 px,
+following a gentle curve, strictly outside the ellipse, flanks must fall under half height within
+`suppress_lines_px + 2` px = a narrow ridge); contiguous valid angles form arms with a median ridge
+peak and width. If no arm can be traced (image border), the `lines` mask under the ellipse (+2.5 px)
+gives the local line peak.
+- 1-2 arms (or on a line): kept if `peak >= arm_peak + on_line_peak_margin` (45: a 162 sticker on a
+  111 line clears it by 6) or `peak >= saturated_min_peak` (220) and the minor diameter is
+  `>= saturated_width_ratio` (1.9) x the line width;
+- 3+ arms (a crossing): kept only if brighter by the margin *and* wide enough.
 
-### Rule B — Per-preset image laser-line brightness plausibility (`detect.rs:474-518, 780-789`)
+### Rule B: image laser line level (`laser_line_level`)
 
-Enabled by `DetectorConfig::line_peak_margin > 0.0` (only when `suppress_lines_px > 0`):
+Only with `line_peak_margin > 0`. The 75th percentile of the cross-line ridge pixels of `lines`
+(needs 30 pixels, else the rule is silent). Required: `peak >= min(level + line_peak_margin (50),
+line_peak_ceiling (150))`. The ceiling keeps the dimmest diagnosed sticker (162) 12 grey above the
+requirement however bright the lines are.
 
-- **`laser_line_level(orig, lines, w, h)`:** scans pixels in `lines` that are 1D cross-line local
-  maxima (`v >= left && v >= right && (v > left || v > right)` or vertically) into a 256-bin
-  histogram and takes the **75th percentile** (requires ≥ 30 ridge pixels; returns `None` when
-  lasers are off, leaving detection untouched). Counting only cross-line ridge pixels makes the
-  estimate independent of line width/Gaussian σ and insensitive to bright specular tails.
-- Requires `m.peak >= (line_level + line_peak_margin).min(line_peak_ceiling)` (if
-  `line_peak_ceiling > 0.0`).
-- **Why these margins (from the §3.6 numbers):**
-  - On Cross Lines + Dark (gain 3, 1900 µs, fill LED ≥ 120), false rim/lump/arc pieces measure
-    **56–111 grey** while real stickers measure **162–255 grey** — a 51-grey gap (midpoint 136.5).
-  - With `line_peak_margin = 50.0` and `line_peak_ceiling = 150.0`, any typical sprayed-shell
-    `line_level` of 65–110 produces a threshold of `115–150`, clearing the entire 56–111 false
-    range while `ceiling = 150.0` guarantees ≥ 12 grey headroom for every real 162–255 sticker even
-    if bright surfaces push `line_level` to 255.
-  - With `on_line_peak_margin = 45.0`, a 162 sticker on a 111 line still clears by +6 grey, while
-    any rim piece on a 67–111 line fails.
+### Rule C: round with a dark ring, >= 1.3x the local line level (review M2, never rejects)
 
-### Per-preset table (`tracker.rs:119-248`, `scancraft-pipeline/src/lib.rs:1542-1551`)
+A candidate that A or B would reject is **kept** when (`DetectorConfig::round_keep_*`)
+- it is round: minor/major >= `round_keep_min_roundness` (0.7; a widened line piece is stretched
+  along its line, the synthetic rim pieces are 0.73-0.85 only because they were drawn so);
+- the ring round it is dark: 72 samples 2.5 px outside the moment ellipse all under
+  `background + round_keep_ring_level (0.4) x contrast` (the region itself is cut at 0.5);
+- its peak is `>= round_keep_ratio (1.3)` x the local line level = the largest of the continuing
+  arms' peak, the lines under it and the image's line level.
 
-| Mode / preset | `MarkerTrackerConfig` | `reject_line_pieces` | `on_line_peak_margin` | `line_peak_margin` | `line_peak_ceiling` |
-| --- | --- | --- | --- | --- | --- |
-| Full-field HD / VCSEL / Hybrid (rectified) | `default()` (raw overrides unused) | `false` | `0.0` | `0.0` | `0.0` |
-| Cross Lines + **Dark** (gain 3, 1900 µs, fill ≥ 120) | `cross_lines_dark()` | `true` | `45.0` | `50.0` | `150.0` |
-| Cross Lines + **General / Reflective** (gain 1, 950 µs, fill ≥ 120) | `default()` | `true` | `35.0` | `20.0` | `60.0` |
-| Cross Lines + **Outdoor** (gain 1, 100 µs, fill 149) | `cross_lines_outdoor()` | `true` | `25.0` | `0.0` | `0.0` |
-| Single Line (any preset; fill 38, dim speckled markers) | `single_line()` | `true` | `35.0` | `0.0` | `0.0` |
+The peak A, B and C use is the larger of the candidate's own and the brightest pixel of the
+line-filled image inside its ellipse (`rule_peak`): a sticker about as wide as the 7 px opening (a
+1.5-1.6 mm sticker is 7.4-8 px) is eroded in the opened image and measured ~100 for a real 220, and
+was rejected by rule B before (found in the sweep below). The original image is not used: a line
+piece on a bright line would take the line's peak (a test with 250-grey lines caught that).
 
-`scancraft_pipeline::marker_config(light, object)` selects the preset for `pipeline_with` (live app,
-`--replay-pass`, `laser_frame_stats`, `laser_vs_revo`, `serial_step_bench`) and is also wired into
-`apps/scancraft/examples/marker_map_replay.rs` and `apps/scancraft/examples/marker_vs_revo.rs`.
+A larger region found on the line-filled image at the place of a piece the first pass kept now
+replaces it without being judged again (before: judged, so a rejected oblique sticker stayed a
+cut-down piece: area 49 and peak 45 reported for a sticker of area 83 and peak 130).
 
-### Runtime A/B switch (`detect.rs:109-118`)
+**Where the numbers come from.** Rule A/B margins from the brief's summary (false pieces 56-111,
+stickers 162-255), not from measured line levels of each recording. Rule C's 1.3 is the brief's.
+The owner's recordings must set them (`marker_line_pieces_replay`, §5). Known limits:
+- a sticker under ~1.3x the lines around it is a line piece as far as grey levels go (peak 120
+  next to lines at 100-160; a sticker of 165 crossed by a line of 160);
+- a 1.5-2 mm sticker with a line through its middle loses its core under the line; the old
+  detector gives a piece of grey 40-70 for it, so the rules cannot guarantee it;
+- very oblique stickers (> ~65 degrees, roundness < 0.7) are not rescued by C, they go through A and B
+  (oblique 60 and 75 degree stickers of peak 170-185 on lines of 82-94 are kept: tests).
 
-Setting **`SCANCRAFT_MARKER_LINE_PIECES=keep`** (case-insensitive) turns off both Rule A and Rule B
-at runtime in `detect_markers`, restoring exact pre-change output for local A/B replay comparisons on
-the owner's recordings without rebuilding.
+### Per-preset table
 
-## 3. Synthetic tests & before/after counts
+| Mode / preset | `MarkerTrackerConfig` | A | B margin / ceiling | C |
+| --- | --- | --- | --- | --- |
+| Cross Lines + **Dark** | `cross_lines_dark()` | on, margin 45 | 50 / 150 | 1.3 |
+| Cross Lines + General / Reflective / Outdoor | `default()` | off | off | off |
+| Single Line (any preset) | `single_line()` | off | off | off |
+| Parallel Lines, Full-field HD, VCSEL, Hybrid | `default()` | off | off | off |
 
-Every new test explicitly verifies that the pre-change detector (`keep_line_pieces = true` / rules
-off) fails the assertion, and passes with the rules on:
+`scancraft_pipeline::marker_config(light, object, line_pieces)` makes the choice; `line_pieces` comes
+from the pass (§2.2).
 
-1. `detect::tests::rejects_widened_laser_line_pieces_at_rim_steps` (`detect.rs:1736`): two crossing
-   laser families (peaks 85/92, σ 1.4), four two-sided widened rim-step pieces (peaks 60–110,
-   2.0–3.6 mm at 300 mm), a one-sided shell-edge piece (peak 96), and a widened piece on a dim line
-   below `LINE_MIN_EXCESS` (line 44, piece 72). Before: ≥ 4 false detections; after (both Rule A
-   alone and full Dark preset): **0**.
-2. `detect::tests::rejects_offset_line_segment_on_glue_lump` (`detect.rs:1780`): two crossing
-   families (peaks 88/94) with a broken line and disconnected parallax-offset glue-lump segments
-   (5–6.5 mm, peaks 96 / 108). Before: ≥ 2 false detections; after: **0**.
-3. `detect::tests::rejects_curved_laser_arcs_on_relief` (`detect.rs:1803`): two crossing families
-   plus a curved laser line with widened apex (peak 98) and a standalone curved relief arc (peak
-   92). Before: false detections emitted; after: **0**.
-4. `detect::tests::keeps_all_real_stickers_with_unchanged_centres_among_crossing_lines_and_false_pieces`
-   (`detect.rs:1825`): 1280×1024 scene with crossing families, rim steps, glue lump, curved arc,
-   and **10 real stickers** (3 mm & 6 mm, peaks 162–255: frontal, crossed on-centre and off-centre,
-   at left/bottom image edges, 60° foreshortened 2:1, and 75° foreshortened 4:1). Before: > 10
-   detections (includes false pieces); after: **exactly 10/10 real stickers, 0 false pieces, centre
-   shift ≤ 0.05 px (0.000 px) on every sticker**.
-5. `detect::tests::keeps_real_stickers_when_laser_lines_saturate_on_bright_surfaces`
-   (`detect.rs:1895`): saturated 245–250 laser lines, a 95 rim piece, an uncrossed 162 sticker, and
-   a saturated 250 sticker crossed by a 250 line. Before: ≥ 3 detections (includes rim piece);
-   after: **2/2 real stickers kept (`≤ 0.05 px` centre shift), rim piece dropped**.
-6. `detect::tests::runtime_switch_keep_disables_rules_and_serde_defaults_stay_off`
-   (`detect.rs:1928`): verifies `SCANCRAFT_MARKER_LINE_PIECES=keep` parsing, exact parity between
-   `keep` and rules-off config, and legacy `DetectorConfig` JSON deserialization with all new fields
-   defaulting to off.
-7. `detect::tests::speckled_dim_markers_need_the_blur` (`detect.rs:1338`, updated) &
-   `tracker::tests::single_line_config_lowers_the_contrast_and_blurs_raw_pairs_only`
-   (`tracker.rs:2320`, updated): verifies Single Line's dim speckled blurred markers still pass
-   4/4 with `reject_line_pieces: true` and `line_peak_margin: 0.0`.
-8. `tracker::tests::cross_lines_dark_rejects_rim_comb_and_glue_lump_while_tracking_real_markers`
-   (`tracker.rs:2693`): 16-frame moving-scanner raw 1280×1024 stereo sequence (POP 4 blue
-   geometry), 7 real stickers (4×6 mm + 3×3 mm, peaks 175–250, one crossed by a laser line) and 4
-   false 3D sites on the marker-free part (2 rim steps, 1 glue lump, 1 curved relief arc):
+### 2.1 Switch `SCANCRAFT_MARKER_LINE_PIECES` (read once per process, `OnceLock`)
 
-| Synthetic sequence | Before (`SCANCRAFT_MARKER_LINE_PIECES=keep`) | After (rules on) |
-| --- | --- | --- |
-| `tracker::tests::cross_lines_dark_...` (16 frames, 7 real + 4 false sites) | det L=178 R=173, tri=173, **map=11** (4 false), fixed=16/16, max err 0.274 mm | det L=112 R=112, tri=112, **map=7** (0 false), fixed=16/16, max err **0.035 mm** |
-| `examples/laser_stage_bench` (40 frames, 12+12 crossing lines + 8 discs, General) | frame 0/1/2 dots: 8 / **51** (43 false crossings) / 8; detect split 26.46 ms; 54 fused pts | frame 0/1/2 dots: 7 / **7** (0 false crossings) / 7; detect split **24.71 ms**; 57 fused pts |
-| `tests/parallel_frames` (24 frames, Cross Lines + Marker, General) | seq == par pass | seq == par pass |
-| `tests/laser_pose_led` (3 tests) & `tests/turntable_table_markers` (10 tests) | pass | pass |
-| `scancraft-driver` simulator suite (62 tests) | pass | pass |
+- `keep`: the rules are off for everything (detector and pipeline), also for passes captured with them;
+- `on`: the rules are on for Cross Lines + Dark passes captured without them (old recordings);
+- unset (or any other value): the pass's own setting decides.
 
-(Running `SCANCRAFT_MARKER_LINE_PIECES=keep cargo test --release -p scancraft-markers cross_lines_dark_rejects_rim_comb_and_glue_lump_while_tracking_real_markers` reproduced the exact pre-change counts `det L=178 R=173 tri=173 map=11` and failed the assertion as expected.)
+### 2.2 Versioning (review M3)
 
-## 4. Verification
+- Optional pass field `marker_line_pieces` (`PassMeta::marker_line_pieces`, like
+  `dense_marker_fusion`): new Cross Lines + Dark passes get it (unless `keep` is set), imported and
+  older passes do not, and keep detecting as before when continued, rebuilt or replayed.
+- `capture.json`: every session's `settings.marker_line_pieces` = `{enabled, requested, env,
+  reject_line_pieces, on_line_peak_margin, line_peak_margin, line_peak_ceiling, round_keep_ratio,
+  round_keep_min_roundness, round_keep_ring_level}` (the environment value is the raw string or null).
+- `--replay-pass` and the replay tools use the session's `enabled` (a session without the key = off);
+  the environment switch overrides as in 2.1.
 
-`cargo test --release --no-fail-fast -p scancraft-markers -p scancraft-pipeline -p scancraft-slam`:
+## 3. Tests and numbers
 
-```text
-     Running unittests src/lib.rs (target/release/deps/scancraft_markers-987827b2746e0768)
-test result: ok. 80 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 6.82s
-     Running unittests src/lib.rs (target/release/deps/scancraft_pipeline-86a8bac0006787fb)
-test result: ok. 85 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 3.75s
-     Running tests/global_marker_map.rs (target/release/deps/global_marker_map-41011b7a1d7aa49f)
-test result: ok. 2 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 23.28s
-     Running tests/laser_metro_prepared.rs (target/release/deps/laser_metro_prepared-866a534bb7523c4b)
-test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
-     Running tests/laser_pose_led.rs (target/release/deps/laser_pose_led-b6b3358fcd45a810)
-test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.03s
-     Running tests/mock_turntable.rs (target/release/deps/mock_turntable-fc4945a03c7c161e)
-test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 55.69s
-     Running tests/parallel_frames.rs (target/release/deps/parallel_frames-8633a0d7a44bcba1)
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.55s
-     Running tests/tracking_gates.rs (target/release/deps/tracking_gates-7d06d5d4d0947a58)
-test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 112.13s
-     Running tests/turntable_table_markers.rs (target/release/deps/turntable_table_markers-0fd5d703768d784f)
-test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 21.85s
-     Running unittests src/lib.rs (target/release/deps/scancraft_slam-5c9f12880843196e)
-test result: ok. 100 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 9.33s
-   Doc-tests scancraft_markers
-test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
-   Doc-tests scancraft_pipeline
-test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
-   Doc-tests scancraft_slam
-test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
-```
+**How "fails before" was shown (L3, corrected).** The first build said the pre-change detector fails
+every new test; it was run with the switch, i.e. the new code with the rules turned off, not on the old
+commit. That is the same code path minus the rules, and says nothing about drift in the rest of the
+detector. Now:
+- `tests/line_pieces_off_pinned.rs` pins the detections of 7 synthetic laser scenes x 2 raw-pair
+  detector settings (14 runs; per marker centre, area, axes, peak, contrast) as written by the detector of **commit
+  `99cef95`** (checked out in a separate worktree, the fixture
+  `tests/fixtures/line_pieces_off_detections.txt` written there with
+  `WRITE_LINE_PIECES_FIXTURE=1`). The current code with the rules off reproduces all of it: General
+  and Single Line behaviour is identical (M1). The scenes include a General-like image (lines of 64,
+  stickers of 58 uncrossed and crossed, one of 120, 140) and a Single Line-like one (dim blurred
+  stickers with a crossing line).
+- The rejection tests (rim steps, glue lumps, arcs, sequence) compare the rules on with the rules off
+  of the same code (`rules_off`), plus the pinned old-commit output for the unchanged part. For the
+  new Rule C / `rule_peak` tests, "fails before" was shown by switching the exact piece off: without
+  Rule C the matrix test loses the 8 stickers it keeps now (asserted: at least 6), and with `rule_peak` replaced by the
+  candidate's own peak the 8 px disc of grey 220 is rejected again (checked once by hand, §6).
 
-`cargo test --release -p scancraft-driver`:
+| Test (all in `scancraft-markers` unless noted) | What it proves |
+| --- | --- |
+| `detect::rejects_widened_laser_line_pieces_at_rim_steps`, `rejects_offset_line_segment_on_glue_lump`, `rejects_curved_laser_arcs_on_relief` | rule A (alone for rim steps) and B reject the three diagnosed shapes, Rule C does not rescue them |
+| `detect::keeps_all_real_stickers_with_unchanged_centres_among_crossing_lines_and_false_pieces` | 10 real stickers (3 / 6 mm, 162-255, crossed, edge, 60 / 75 degrees) kept at the old centre (<= 0.05 px), false pieces gone |
+| `detect::keeps_real_stickers_when_laser_lines_saturate_on_bright_surfaces` | saturated 250 lines, rim piece 95 dropped, stickers 162 and 250 (crossed) kept |
+| `detect::small_dim_round_stickers_are_kept_next_to_lines_crossed_or_not` (M2) | 105 cases: 1.5 / 2 / 3 mm, sharp and blurred, grey 120-255, lines 85-160, crossed or not: every old detection of a sticker >= 1.35x the lines is kept at the same centre, no extra ones; 8 of them need Rule C |
+| `detect::a_soft_halo_round_a_sticker_does_not_make_it_a_line_piece` (M2, L1) | stickers with a soft halo (35 % of the contrast at the rim, a fainter skirt beyond), crossed and not |
+| `detect::rule_b_alone_drops_an_isolated_lump_and_keeps_a_bright_sticker` (L1) | Rule B without A and C |
+| `detect::a_small_round_sticker_found_only_on_the_filled_image_is_kept_by_the_round_rule` (L1) | the "added" branch of the filled pass |
+| `detect::an_oblique_sticker_cut_down_by_the_opening_is_replaced_by_its_full_region` (L1) | the replacement branch of the filled pass |
+| `detect::environment_keep_switches_the_rules_off_in_detect_markers` (L1) | the environment path of `detect_markers`, in child processes with the variable unset, `keep`, `KEEP`, `on` |
+| `detect::keep_switch_restores_the_rules_off_detections`, `runtime_switch_values_parse_and_serde_defaults_stay_off` | the switch argument and parsing; old JSON configs read with the rules off |
+| `detect::the_rule_comparison_names_the_old_detections_the_new_rules_lost`, `the_trace_lists_rejected_candidates_with_their_rule` | the measuring API behind the replay example |
+| `tracker::cross_lines_dark_rejects_rim_comb_and_glue_lump_while_tracking_real_markers` | 16-frame raw stereo sequence: before (rules off) det L=178 R=173, map 11 (4 false), max error 0.274 mm; after det 112 / 112, map 7, 0.035 mm |
+| `tracker::only_cross_lines_dark_gives_a_raw_pair_the_line_piece_rules` (M1) | default / Single Line detector settings have no rule field set at 640 and 1280 px, Dark has all; configs saved before the rules read as off |
+| `tracker::single_line_config_lowers_the_contrast_and_blurs_raw_pairs_only` | Single Line unchanged |
+| `scancraft-pipeline` `single_line_gets_the_dim_marker_settings`, `the_line_piece_setting_of_a_pass_is_recorded_and_read_back` | which preset gets the rules; record round trip; a pass without the key = off |
+| `scancraft` `project::the_marker_line_pieces_flag_is_saved_and_old_files_have_none`, `a_new_pass_has_the_line_piece_rules_only_for_cross_lines_dark` | the pass field |
+| `scancraft` `replay::a_session_replays_with_the_line_piece_rules_it_ran_with_and_an_old_one_without` | old session (no key) replays with `cross_lines_dark().without_line_pieces()`, i.e. the old detections |
+
+## 4. Verification (after the review round)
+
+`cargo test --release --no-fail-fast -p scancraft-markers -p scancraft-pipeline -p scancraft-slam`
+(Linux sandbox, 6 cores):
 
 ```text
-     Running unittests src/lib.rs (target/release/deps/scancraft_driver-cba739576ef19576)
-test result: ok. 62 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.23s
-   Doc-tests scancraft_driver
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+scancraft_markers lib:            test result: ok. 90 passed; 0 failed; 2 ignored; finished in 26.11s
+tests/line_pieces_off_pinned.rs:  test result: ok. 1 passed; 0 failed; 0 ignored
+scancraft_pipeline lib:           test result: ok. 86 passed; 0 failed; 2 ignored; finished in 4.19s
+tests/global_marker_map.rs:       ok. 2 passed; 0 failed; 1 ignored
+tests/laser_metro_prepared.rs:    ok. 2 passed
+tests/laser_pose_led.rs:          ok. 3 passed
+tests/mock_turntable.rs:          ok. 16 passed; finished in 66.76s
+tests/parallel_frames.rs:         ok. 1 passed
+tests/tracking_gates.rs:          ok. 9 passed; finished in 140.42s
+tests/turntable_table_markers.rs: ok. 10 passed
+scancraft_slam lib:               test result: ok. 100 passed; 0 failed
+doc-tests (3 crates):             ok. 0 passed
 ```
 
-`cargo test --release -p scancraft --bin scancraft -- --skip discovery`:
+`cargo test --release -p scancraft --bin scancraft -- --skip discovery`: **not clean in this
+sandbox, and not because of this change.** Three full runs gave 670 passed / 2 failed,
+669 / 3 and 667 / 5 (`--test-threads=3`); every failure is `app.rs:15694` "timed out waiting for
+frames to be tracked: Capture ended: the scanner stopped sending frames", a different set each time,
+and each failing test passes alone (e.g. `a_freshly_scanned_pass_never_shows_an_unexplained_status_dot`,
+`review_clean_preview_has_relief`, `several_passes_with_different_settings_are_kept_apart`,
+`staged_recordings_that_could_not_be_moved_are_kept_until_a_save_moves_them`,
+`a_save_then_continue_in_the_same_pass_appends_a_session_and_keeps_every_row`: 1.4-5.5 s). The same
+suite on the previous head `e29b906` (before this round, own build) gave 666 passed / 3 failed with the
+same timeout in `a_freshly_scanned_pass_never_shows_an_unexplained_status_dot`,
+`continue_pass_locates_a_feature_pass_on_its_surface_before_it_fuses` and
+`review_continued_colour_preserves_each_image_and_pose`. The first build's report had 669 / 0 on
+another machine. The tests added here pass in the full run:
+`project::the_marker_line_pieces_flag_is_saved_and_old_files_have_none`,
+`project::a_new_pass_has_the_line_piece_rules_only_for_cross_lines_dark`,
+`replay::a_session_replays_with_the_line_piece_rules_it_ran_with_and_an_old_one_without` (also run
+alone: 3 passed).
 
-```text
-     Running unittests src/main.rs (target/release/deps/scancraft-bf50d15819dd30b9)
-test result: ok. 669 passed; 0 failed; 28 ignored; 0 measured; 2 filtered out; finished in 201.33s
-```
+Numbers moved by the review (M1): `examples/laser_stage_bench` (General, 40 frames) dots per frame
+are 8 / **51** / 8 again (the first build's 8 / 7 / 8 came from rules that now do not run for
+General); the 43 false line crossings of frame 1 are not removed there. That is the price of keeping
+General exactly as before until a measured General recording says which margins are safe.
 
 ## 5. What only the owner's recordings can show
 
-The owner's private recordings are not in this sandbox. Local A/B replay across all 9 recordings
-(default vs `SCANCRAFT_MARKER_LINE_PIECES=keep`) is needed to verify:
+Run `cargo run --release -p scancraft --example marker_line_pieces_replay -- <pass dir> --csv out.csv`
+on each of the 9 recordings (compressed or plain `raw.bin`), then `marker_map_replay` for the map
+entries. Per frame and camera it prints the laser line level and line pixel count, every accepted
+marker under the new rules (peak, size in px and mm at 300 mm, roundness, ring dark or not), every
+candidate a rule rejected with the rule and numbers, the candidates Rule C kept that a rule would have
+dropped (`rescued`), and the old detections the new rules lost (`LOST`); at the end the distribution of
+the line levels and of the peaks of accepted / rejected / rescued / lost candidates. Margins can be
+changed on the command line (`--line-margin`, `--ceiling`, `--on-line-margin`, `--round-ratio`,
+`--roundness`, `--ring`) to tune them without rebuilding. Not run on a recording here (none exists in
+the sandbox); the comparison it prints is the library function `compare_rules`, tested on synthetic
+images, and the example compiles.
 
-1. **False-entry reduction on the sprayed metal shell:** confirm the 26 / 13 false entries on the
-   two bottom Dark-preset passes (rim comb, glue lumps, curved arcs) and the ~97 / 5 wrong-pose
-   frames drop to near zero, and check whether the single flat lighter patch (thin spray / residue)
-   is rejected or still bright enough to survive.
-2. **Zero real-marker loss or delay across all 9 recordings:** confirm every real marker across
-   Dark, General, and Single Line passes is still detected on the same frames without delay (in
-   particular, check General's conservative `line_peak_ceiling = 60.0` if any older fill-LED-60
-   recording is included in the 9-recording set, and check oblique right-camera markers crossed by a
-   bright laser line).
-3. **Grey detected-only circles in Camera View (§3.5) and Make Solid glue-site guard (§3.6):**
-   confirm the preview noise drops alongside the rejected blobs; Make Solid's handling of any
-   remaining non-marker bright patch stays separate.
+1. **False-entry reduction on the sprayed shell:** the 26 / 13 entries and ~97 / 5 wrong-pose frames
+   should drop; the single lighter patch is open.
+2. **No real marker lost or delayed, on all 9:** the `LOST` lines must be false pieces; compare the
+   lowest accepted peak with the line level of the same frames. Real stickers measure 162-255 on
+   Dark per the diagnosis; check that no sticker of the 1.5 mm / 2 mm kind sits near 1.3x the line
+   level, and set the margins from the printed line level distribution.
+3. **General / Outdoor / Single Line:** no rule runs there now. If a General recording shows the
+   same false pieces, its margins have to be measured (the first build's General numbers 20 / 60
+   were invented).
+4. **Grey detected-only circles (§3.5) and Make Solid's glue-site guard (§3.6)** are separate.
+
+## 6. Review (2026-12-16, branch `agent/j-20261216-161942-bc6a`, findings of the independent review)
+
+The review's findings were treated as claims and checked.
+
+| Finding | Verdict | What was done |
+| --- | --- | --- |
+| **M1** invented General thresholds can drop real markers | **True.** `default()` ran rules B (floor 60) and A (35); a General sticker of 58 next to lines of 64 was found before and rejected after. | All raw rules are off by default; only `cross_lines_dark()` turns them on. `cross_lines_outdoor()` removed. Pinned: `tests/line_pieces_off_pinned.rs` (detections written by the detector of `99cef95`, incl. a General-like scene with a 58 sticker next to 64 lines) and `only_cross_lines_dark_gives_a_raw_pair_the_line_piece_rules`. |
+| **M2** fixed ceiling and tight margins drop dim / small stickers | **True**, and worse than the review measured: a sticker of 8 px (1.6 mm) and grey 220 was rejected because the opened image eroded its peak to ~100. | Rule C (round + dark ring + >= 1.3x the local line level keeps whatever A / B say), `rule_peak` (the larger of the opened peak and the line-filled peak inside the ellipse), every margin a config field with a comment on its origin, the tests listed in §3, the replay example. The marginal oblique piece: the filled-image replacement is no longer judged again. |
+| **M3** replay of existing passes changes | **True.** | Pass field `marker_line_pieces`, session record in `capture.json`, `--replay-pass` uses the session setting, env value recorded, see 2.2. |
+| **L1** test gaps | **True** except: the claim that the pass-2 replacement "same centre" holds only for pass 1 was real, an oblique sticker came out as a cut-down piece (area 49, peak 45 for 83 / 130). | Env path test (child processes), Rule B alone, filled-pass added branch, filled-pass replacement (changed as above), soft-halo stickers, Single Line (pinned unchanged; its rules are off, so the 35 margin question disappears). |
+| **L2** env read on every call | True | `OnceLock` (`line_pieces_env`), test seam `detect_markers_inner(.., keep, trace)`. |
+| **L3** stale line references, "fails before" shown with the switch | True | References removed from the report (functions named instead); how it was shown: §3. |
+| **L4** doc says "off for the other modes" | True | Docs and comments corrected: on for Cross Lines + Dark only. |
+
+Found on the way (not in the review): the `rule_peak` erosion above; with the original `orig`-image peak
+as a first fix a 95 rim piece on a 250 line passed, so the line-filled image is used
+(`keeps_real_stickers_when_laser_lines_saturate_on_bright_surfaces` caught it); rule A's two
+constants (`220`, `1.9`) are now fields (`saturated_min_peak`, `saturated_width_ratio`). With
+`rule_peak` replaced by the candidate's own peak, four tests fail (oblique replacement, soft halo,
+rule comparison, the small / dim matrix), which shows the tests bite.
+
+Assumptions: the diagnosis numbers (false pieces 56-111, stickers 162-255) are all there is; the line
+level of Dark recordings is assumed to be 65-110 as in the first build; sticker sizes use 4.94 px/mm
+(POP 4 blue camera at 300 mm). Not done: stereo-level (triangulation, map) comparison in the replay
+example (use `marker_map_replay`), any real-recording run.
