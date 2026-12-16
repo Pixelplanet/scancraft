@@ -927,3 +927,8 @@ scan, save, exact replay); plug/unplug, a moving-scanner scan and the review fin
   fixed; real-data and synth results otherwise unchanged. Align All prefers overlaps and makes
   through-wall edges close loops within 1 deg / 0.5 mm. App: "Placed as the other side of a X mm
   wall", weak ones a guess. Owner's own passes not tried. Tool ideas in open-issues §4.14.
+- 2026-12-16 (agent pool, branch `agent/j-20261215-205250-306a`, review fixes) — Review of the thin-wall
+  alignment fixed (report §7): the wall path also runs when the ordinary search finds nothing, poses
+  that agree are refined once, Align All searches for walls only between groups of passes the
+  settled edges leave apart, loops through a wall tree edge use the tight limits, a weak wall's
+  doubt is inherited by the passes below it, a pass at its rival is not saved as placed through a wall.
