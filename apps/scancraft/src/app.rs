@@ -716,6 +716,9 @@ pub struct ScanCraftApp {
     /// while the start is still waiting (the stop reaches the scanner first).
     #[cfg(test)]
     start_delay: Option<Duration>,
+    /// Tests can join the asynchronous stop snapshot instead of racing its 30 s writer flush.
+    #[cfg(test)]
+    test_stop_capture_write: Option<std::thread::JoinHandle<()>>,
 
     // Device.
     pub discovered: Vec<DiscoveredDevice>,
@@ -1175,6 +1178,8 @@ impl ScanCraftApp {
             scan_serial: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             #[cfg(test)]
             start_delay: None,
+            #[cfg(test)]
+            test_stop_capture_write: None,
             discovered: Vec::new(),
             selected_discovered: 0,
             discovering: false,
@@ -2595,7 +2600,7 @@ impl ScanCraftApp {
         if self.capture_files_written.is_none_or(|t| t.elapsed() >= CAPTURE_FILES_EVERY) {
             self.capture_files_written = Some(Instant::now());
             if let Some(id) = self.active_pass {
-                write_capture_files(capture.clone(), id, false);
+                let _ = write_capture_files(capture.clone(), id, false);
             }
         }
         if let Some(free) = dir.and_then(|d| scancraft_io::fsutil::free_space(&d).ok()) {
@@ -2977,7 +2982,7 @@ impl ScanCraftApp {
                     // The recording describes itself from the start (calibration, stream layout,
                     // offsets): after a crash it can still be decoded.
                     if let Some((capture, _)) = &session {
-                        write_capture_files(capture.clone(), id, false);
+                        let _ = write_capture_files(capture.clone(), id, false);
                     }
                     self.capture_files_written = Some(Instant::now());
                     let (tx, urx) = self.update_channel();
@@ -5843,11 +5848,11 @@ pub fn orphaned_captures(roots: &[std::path::PathBuf]) -> Vec<(std::path::PathBu
 /// Writes a pass's capture files (record, tracking log, calibration) next to its raw recording
 /// (`CaptureLog::record_root`), in the background; with `wait`, once the recorders have written
 /// everything out (a capture that just stopped).
-pub(crate) fn write_capture_files(capture: crate::capture::SharedCapture, id: u32, wait: bool) {
+pub(crate) fn write_capture_files(capture: crate::capture::SharedCapture, id: u32, wait: bool) -> Option<std::thread::JoinHandle<()>> {
     if !capture_files_wanted(&capture) {
-        return;
+        return None;
     }
-    std::thread::spawn(move || write_capture_files_now(&capture, id, wait));
+    Some(std::thread::spawn(move || write_capture_files_now(&capture, id, wait)))
 }
 
 /// Whether the pass's capture files have a folder to go to (it recorded raw streams).
@@ -5946,7 +5951,14 @@ impl ScanCraftApp {
         }
         // In the background: the recorders may still be flushing. The worker writes once more
         // when it has logged the frame it had queued, so no row is lost.
-        write_capture_files(capture, id, true);
+        #[cfg(test)]
+        {
+            self.test_stop_capture_write = write_capture_files(capture, id, true);
+        }
+        #[cfg(not(test))]
+        {
+            let _ = write_capture_files(capture, id, true);
+        }
     }
 
     /// The pass takes its points, keyframes and frame count from its tracker and capture record
@@ -17992,59 +18004,39 @@ mod tests {
         pump(&mut app, Duration::from_secs(60), "the capture to start", &|a| a.capture == Capture::Running && a.active_pass.is_some());
         let id = app.active_pass.unwrap();
         pump(&mut app, Duration::from_secs(120), "a few tracked frames", &|a| logged(a, id) >= 3);
-        // Frames the worker has taken but not finished: it counts a frame as received (minus the
-        // ones it skipped for a newer one) before it reaches the tracker, and as processed when it
-        // logs the row.
-        let in_hand = |app: &ScanCraftApp| {
-            let c = capture_of(app, id);
-            let log = c.lock().unwrap();
-            let f = &log.record.captures[0].frames;
-            f.received - f.skipped_for_newer - f.processed
-        };
-        // Hold the tracker: the worker takes a frame but cannot finish it, so its row is missing
-        // when the stop writes the files. The worker may already hold that frame when the lock is
-        // taken (under load it often does: the received count then never moves again, which is
-        // what this test used to wait for), so wait for the state itself, and for it to last, as a
-        // worker that is not blocked logs its row within milliseconds.
-        let tracker = app.passes.iter().find(|p| p.id == id).unwrap().tracker.clone();
-        let held = tracker.lock().unwrap();
-        let since = std::cell::Cell::new(None::<Instant>);
-        pump(&mut app, Duration::from_secs(60), "a frame in the worker's hands", &|a| {
-            if in_hand(a) == 0 {
-                since.set(None);
-                return false;
-            }
-            let start = *since.get().get_or_insert_with(Instant::now);
-            since.set(Some(start));
-            start.elapsed() >= Duration::from_millis(300)
-        });
+        // Pause at the precise row-publication boundary. The frame has been tracked, but its
+        // row and processed count have not been appended; counter timing cannot establish this
+        // state under load.
+        let barrier = Arc::new(crate::capture::TestFrameLogBarrier::default());
+        capture_of(&app, id).lock().unwrap().test_frame_log_barrier = Some(barrier.clone());
+        assert!(barrier.wait_until_paused(Duration::from_secs(60)), "the worker did not reach the row-publication boundary");
         let root = capture_of(&app, id).lock().unwrap().record_root.clone().unwrap();
         let record = root.join(scancraft_io::capture::capture_path(id));
         app.stop_scan();
         pump(&mut app, Duration::from_secs(60), "the capture to stop", &|a| a.capture == Capture::Idle);
-        // The stop's own write lands while the row is still missing (`end()` is set before the
-        // write, so the file holding an end time means this write has come).
-        let t0 = Instant::now();
+        // Join the stop's own writer. Its raw-stream flush can take the full writer timeout, so
+        // the end marker alone is not a suitable 30-second deadline for this event.
+        let stop_write_result = app.test_stop_capture_write.take().map(|writer| writer.join());
         let ended = |p: &std::path::Path| scancraft_io::capture::read_capture(p).ok().and_then(|r| r.captures.first().and_then(|c| c.ended_utc.clone())).is_some();
-        while !ended(&record) && t0.elapsed() < Duration::from_secs(30) {
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        let stop_published = ended(&record);
         let at_stop = capture_csv_rows(&app, id);
-        assert_eq!(at_stop, logged(&app, id), "the stop wrote the row early");
-        drop(held);
+        let stop_processed = scancraft_io::capture::read_capture(&record).ok().map(|r| r.total_frames().processed as usize);
+        let logged_at_stop = logged(&app, id);
+        barrier.release();
+        stop_write_result.expect("the stop scheduled its capture-file writer").expect("the stop capture-file writer completed");
+        assert!(stop_published, "the stop snapshot did not publish its end marker");
+        assert_eq!(stop_processed, Some(at_stop), "the stop record and CSV describe the same snapshot");
+        assert_eq!(at_stop, logged_at_stop, "the stop wrote the row early");
         // The worker logs its frame, writes the capture files once more and then ends.
         pump(&mut app, Duration::from_secs(60), "the worker's last row", &|a| logged(a, id) > at_stop);
-        let t0 = Instant::now();
-        while app.scan_workers.running(id) > 0 && t0.elapsed() < Duration::from_secs(60) {
-            app.poll_device_events();
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert_eq!(app.scan_workers.running(id), 0, "the worker did not end");
-        let t0 = Instant::now();
-        while capture_csv_rows(&app, id) != logged(&app, id) && t0.elapsed() < Duration::from_secs(10) {
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        assert!(app.scan_workers.wait(id, Duration::from_secs(60)), "the worker did not end");
+        app.poll_device_events();
         assert_eq!(capture_csv_rows(&app, id), logged(&app, id), "the capture files lost the frame the worker had queued");
+        assert_eq!(
+            scancraft_io::capture::read_capture(&record).unwrap().total_frames().processed as usize,
+            logged(&app, id),
+            "the final capture record counts the final tracking rows"
+        );
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -18099,6 +18091,9 @@ mod tests {
         };
         assert_eq!(processed as usize, rows, "the capture record and the tracking log disagree");
         assert_eq!(scancraft_io::capture::read_tracking_log(&folder.join("pass-1/tracking.csv")).unwrap().len(), rows);
+        let reopened = crate::capture::read(&folder, id).expect("the saved capture reopens");
+        assert_eq!(reopened.rows.len(), rows, "the reopened tracking log has every row");
+        assert_eq!(reopened.record.total_frames().processed as usize, rows, "the reopened capture record counts every row");
         release(&mut app);
         let _ = std::fs::remove_dir_all(&dir);
     }

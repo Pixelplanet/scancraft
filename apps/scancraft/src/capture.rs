@@ -88,6 +88,55 @@ pub struct CaptureLog {
     pub drops: Option<Arc<scancraft_driver::FrameDropCounters>>,
     /// When the running session started (host clock), for row and event times.
     session_start: Option<Instant>,
+    /// App tests can hold a processed frame immediately before its tracking row is appended.
+    #[cfg(test)]
+    pub(crate) test_frame_log_barrier: Option<Arc<TestFrameLogBarrier>>,
+}
+
+/// Deterministically pauses the scan worker after tracking and before it publishes a frame row.
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub(crate) struct TestFrameLogBarrier {
+    state: std::sync::Mutex<(bool, bool)>,
+    changed: std::sync::Condvar,
+}
+
+#[cfg(test)]
+impl TestFrameLogBarrier {
+    pub(crate) fn pause_once(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.0 {
+            return;
+        }
+        state.0 = true;
+        self.changed.notify_all();
+        while !state.1 {
+            state = self.changed.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    pub(crate) fn wait_until_paused(&self, limit: std::time::Duration) -> bool {
+        let deadline = Instant::now() + limit;
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while !state.0 {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            let (next, timed_out) = self.changed.wait_timeout(state, left).unwrap_or_else(|e| e.into_inner());
+            state = next;
+            if timed_out.timed_out() && !state.0 {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub(crate) fn release(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.1 = true;
+        self.changed.notify_all();
+    }
 }
 
 /// What a new capture session starts with.
@@ -449,6 +498,8 @@ pub fn read(dir: &Path, id: u32) -> Option<CaptureLog> {
         record_root: None,
         drops: None,
         session_start: None,
+        #[cfg(test)]
+        test_frame_log_barrier: None,
     })
 }
 
