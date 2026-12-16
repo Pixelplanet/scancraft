@@ -343,6 +343,7 @@ pub fn central(app: &mut ScanCraftApp, root: &mut egui::Ui) {
         nav_area.min.x = (column_right + kit::SHELL_GAP).min(view.right() - 100.0);
         nav_area.max.x = (view.right() - kit::SHELL_GAP).max(nav_area.min.x + 100.0);
         let (bar, clicked) = kit::nav_bar(ui, nav_area, &nav);
+        app.nav_rect = bar;
         match clicked {
             Some("orbit") => app.nav_tool = NavTool::Orbit,
             Some("pan") => app.nav_tool = NavTool::Pan,
@@ -466,7 +467,9 @@ pub fn central(app: &mut ScanCraftApp, root: &mut egui::Ui) {
         } else {
             view.left() + 2.0 * kit::SHELL_GAP + column_w
         };
-        let inspector_bottom = if camera_rect.is_some_and(|r| r.width() > column_w) { browser_bottom } else { bar.top() - kit::SHELL_GAP - 30.0 };
+        // In Capture Focus the inspector sits right of the cameras, so nothing above it takes its
+        // height: it goes down to the navigation bar's pill.
+        let inspector_bottom = if focus_geom.is_none() && camera_rect.is_some_and(|r| r.width() > column_w) { browser_bottom } else { bar.top() - kit::SHELL_GAP - 30.0 };
         let inspector_bounds = Rect::from_min_max(pos2(inspector_left, content_top), pos2(inspector_left + ui_panels::INSPECTOR_WIDTH, inspector_bottom));
         let inspector_rect = ui_panels::inspector(app, ctx, inspector_bounds);
         let props_top = triad_center.y + TRIAD_RADIUS + kit::SHELL_GAP + 4.0;
