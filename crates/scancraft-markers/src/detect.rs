@@ -511,6 +511,27 @@ pub fn remove_thin_lines(img: &[u8], w: usize, h: usize, r: usize) -> LineRemova
     LineRemoval { cleaned, filled, lines: line }
 }
 
+/// Two detector settings on one image (for measurements on recordings,
+/// `examples/marker_line_pieces_replay`): what the old (rules off) and the new settings find, the
+/// new settings' trace, and the old detections the new settings lost (no new detection within
+/// 2 px). Does not look at the environment switch.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RuleComparison {
+    pub old: Vec<Marker2D>,
+    pub new: Vec<Marker2D>,
+    pub trace: DetectionTrace,
+    pub lost: Vec<Marker2D>,
+}
+
+/// [`RuleComparison`] of `old` and `new` on `image`.
+pub fn compare_rules(image: &RgbImage, old: &DetectorConfig, new: &DetectorConfig) -> RuleComparison {
+    let old_found = detect_markers_inner(image, old, false, None);
+    let mut trace = DetectionTrace::default();
+    let new_found = detect_markers_inner(image, new, false, Some(&mut trace));
+    let lost = old_found.iter().filter(|o| !new_found.iter().any(|n| (n.x - o.x).hypot(n.y - o.y) < 2.0)).copied().collect();
+    RuleComparison { old: old_found, new: new_found, trace, lost }
+}
+
 /// Detects marker dots in an 8-bit single-channel image.
 pub fn detect_markers(image: &RgbImage, config: &DetectorConfig) -> Vec<Marker2D> {
     detect_markers_inner(image, config, keep_line_pieces_switch(), None)
@@ -2443,6 +2464,22 @@ pub(crate) mod tests {
         assert_eq!(off.len(), 1, "{off:?}");
         assert_eq!(on, off, "replacement is not judged again; trace {trace:?}");
         assert!(on[0].peak >= 120.0 && on[0].area > 70.0, "{:?}", on[0]);
+    }
+
+    #[test]
+    fn the_rule_comparison_names_the_old_detections_the_new_rules_lost() {
+        let mut img = blank(1280, 1024, 16);
+        draw_crossing_families(&mut img, 88.0, 94.0, 1.4);
+        draw_ellipse_max(&mut img, 554.0, 500.0, 14.0, 6.5, 1.5, 96.0);
+        draw_soft_sticker(&mut img, 900.3, 300.2, 7.4, 200.0, false, None);
+        draw_soft_sticker(&mut img, 300.3, 700.2, 4.9, 125.0, true, None);
+        let cmp = compare_rules(&img, &rules_off(&cross_lines_dark_1280()), &cross_lines_dark_1280());
+        assert_eq!(cmp.old.len(), 3, "{:?}", cmp.old);
+        assert_eq!(cmp.new.len(), 2, "{:?}", cmp.new);
+        assert_eq!(cmp.lost.len(), 1);
+        assert!((cmp.lost[0].x - 554.0).abs() < 20.0, "the lump is what is lost: {:?}", cmp.lost);
+        assert!(cmp.trace.rejected.iter().any(|r| r.rule == RejectRule::LineLevel));
+        assert_eq!(cmp.trace.ring_dark, vec![true, true]);
     }
 
     #[test]

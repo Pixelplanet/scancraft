@@ -26,7 +26,7 @@ pub mod tracker;
 
 pub use constellation::{register, MatchConfig, RigidMatch};
 pub use detect::{
-    detect_markers, detect_markers_traced, keep_line_pieces_switch, line_pieces_env, line_pieces_env_value, DetectionTrace, DetectorConfig, LinePiecesEnv, Marker2D, RejectRule, RejectedCandidate,
+    compare_rules, detect_markers, detect_markers_traced, keep_line_pieces_switch, line_pieces_env, line_pieces_env_value, DetectionTrace, DetectorConfig, LinePiecesEnv, Marker2D, RejectRule, RejectedCandidate, RuleComparison,
     LINE_PIECES_ENV,
 };
 pub use global::{refine_map, GlobalMarkerSession, RefineReport};
