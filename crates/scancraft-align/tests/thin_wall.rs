@@ -218,3 +218,26 @@ fn a_good_partial_overlap_of_two_sheets_still_runs_the_wall_search() {
     assert!(r.wall_search.is_some(), "no wall search for two sheets");
     assert!(r.best.through_wall.is_some());
 }
+
+/// Align All on two scans of the top of a sheet and two of the bottom: the same-face pairs are
+/// settled (the ordinary search places them), the cross pairs are the only ones the wall search can
+/// help, and one batch of them is enough. Unrelated pairs and the other cross pairs of a bigger
+/// project are not searched, and the ordinary results are not computed twice.
+#[test]
+fn align_all_runs_the_wall_search_for_one_batch_of_cross_pairs() {
+    use scancraft_align::{align_all, GraphConfig};
+    let (top_a, bottom_a, _) = thin_sheet_passes(SheetKind::VFold, 3.7, 0.06, 4.0, 11);
+    let (top_b, bottom_b, _) = thin_sheet_passes(SheetKind::VFold, 3.7, 0.06, 4.0, 13);
+    let passes = vec![top_a, top_b, bottom_a, bottom_b];
+    let config = GraphConfig::default();
+    let result = align_all(&passes, 0, &config);
+    let searched: Vec<(usize, usize)> = result.edges.iter().filter(|e| e.wall_search).map(|e| (e.from, e.to)).collect();
+    eprintln!("searched {searched:?}; connected {}", result.connected());
+    assert!(!searched.is_empty() && searched.len() <= config.wall_batch, "{searched:?}");
+    assert!(searched.iter().all(|&(a, b)| (a < 2) != (b < 2)), "only pairs between the faces: {searched:?}");
+    assert!(result.connected(), "unconnected {:?}", result.unconnected);
+    // Bounded: one pair at a time, one pair at most.
+    let one = GraphConfig { max_wall_pairs: 1, wall_batch: 1, ..GraphConfig::default() };
+    let edges = scancraft_align::graph::measure_edges(&passes, &one);
+    assert_eq!(edges.iter().filter(|e| e.wall_search).count(), 1);
+}
