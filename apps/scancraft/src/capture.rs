@@ -103,6 +103,10 @@ pub(crate) struct TestFrameLogBarrier {
 
 #[cfg(test)]
 impl TestFrameLogBarrier {
+    pub(crate) fn release_on_drop(self: &Arc<Self>) -> TestFrameLogBarrierGuard {
+        TestFrameLogBarrierGuard(self.clone())
+    }
+
     pub(crate) fn pause_once(&self) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.0 {
@@ -136,6 +140,39 @@ impl TestFrameLogBarrier {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.1 = true;
         self.changed.notify_all();
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct TestFrameLogBarrierGuard(Arc<TestFrameLogBarrier>);
+
+#[cfg(test)]
+impl Drop for TestFrameLogBarrierGuard {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
+#[cfg(test)]
+mod test_frame_log_barrier_tests {
+    use super::TestFrameLogBarrier;
+    use std::{sync::Arc, time::Duration};
+
+    #[test]
+    fn release_guard_unblocks_a_paused_worker_when_scope_unwinds() {
+        let barrier = Arc::new(TestFrameLogBarrier::default());
+        let worker_barrier = barrier.clone();
+        let worker = std::thread::spawn(move || worker_barrier.pause_once());
+        assert!(barrier.wait_until_paused(Duration::from_secs(2)));
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe({
+            let barrier = barrier.clone();
+            move || {
+                let _guard = barrier.release_on_drop();
+                panic!("simulate a test assertion failure while paused");
+            }
+        }));
+        assert!(panic.is_err());
+        worker.join().expect("the barrier guard releases the paused worker");
     }
 }
 

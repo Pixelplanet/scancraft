@@ -17495,6 +17495,19 @@ mod tests {
         app
     }
 
+    fn recording_app_motion_on_runtime(
+        dir: &std::path::Path,
+        motion: scancraft_driver::mock::MockMotion,
+        rt: Arc<Runtime>,
+    ) -> ScanCraftApp {
+        let mut app = ScanCraftApp::new(rt, StartConnection::None, None);
+        app.prefs.work_root = Some(dir.join("work"));
+        app.record_simulator = true;
+        app.min_free_to_record = (200 << 20, 100 << 20);
+        simulator(&mut app, motion);
+        app
+    }
+
     /// world (simulator) <- marker map frame: the map's markers matched to the simulator's true
     /// sticker centres (Kabsch), from `guess`; and the RMS of the matched markers, mm.
     /// pass <- desk scene of a simulator pass, from its first tracked frame.
@@ -17999,7 +18012,23 @@ mod tests {
         // frame it had received (at most one): it logs that frame's row after the stop wrote the
         // capture files. The worker must write them once more when it has logged it.
         let dir = temp_dir("stop-last-frame");
-        let mut app = recording_app_motion(&dir, scancraft_driver::mock::MockMotion { period_ms: 200, ..Default::default() });
+        // log_frame's test barrier blocks a Tokio worker thread. Keep another worker available
+        // for the asynchronous device stop, even on one-CPU test runners.
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(4)
+                .enable_all()
+                .build()
+                .unwrap(),
+        );
+        let mut app = recording_app_motion_on_runtime(
+            &dir,
+            scancraft_driver::mock::MockMotion {
+                period_ms: 200,
+                ..Default::default()
+            },
+            rt,
+        );
         app.start_scan();
         pump(&mut app, Duration::from_secs(60), "the capture to start", &|a| a.capture == Capture::Running && a.active_pass.is_some());
         let id = app.active_pass.unwrap();
@@ -18008,6 +18037,7 @@ mod tests {
         // row and processed count have not been appended; counter timing cannot establish this
         // state under load.
         let barrier = Arc::new(crate::capture::TestFrameLogBarrier::default());
+        let _release_barrier = barrier.release_on_drop();
         capture_of(&app, id).lock().unwrap().test_frame_log_barrier = Some(barrier.clone());
         assert!(barrier.wait_until_paused(Duration::from_secs(60)), "the worker did not reach the row-publication boundary");
         let root = capture_of(&app, id).lock().unwrap().record_root.clone().unwrap();
@@ -18022,7 +18052,7 @@ mod tests {
         let at_stop = capture_csv_rows(&app, id);
         let stop_processed = scancraft_io::capture::read_capture(&record).ok().map(|r| r.total_frames().processed as usize);
         let logged_at_stop = logged(&app, id);
-        barrier.release();
+        drop(_release_barrier);
         stop_write_result.expect("the stop scheduled its capture-file writer").expect("the stop capture-file writer completed");
         assert!(stop_published, "the stop snapshot did not publish its end marker");
         assert_eq!(stop_processed, Some(at_stop), "the stop record and CSV describe the same snapshot");
