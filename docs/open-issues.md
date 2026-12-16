@@ -1412,6 +1412,11 @@ nothing and the owner aligned the passes by hand-made offset clouds.
    and they are **excluded from measurements** (alignment quality, wall thickness, surface
    deviation, the mesh report) unless the user accepts them. Meshing may use them only after
    acceptance. Design in `ai-agent-tools.md` §2.5 (`points.add`).
+   *Review of the thin-wall alignment (report §7):* Align All now looks for a through-wall edge only
+   between groups of passes the ordinary edges leave apart, so a two-face project with several
+   passes per face searches about one pair per pair of groups; an edge between passes that are
+   connected anyway is not looked for. The "two sides of a wall" request below is still the way to
+   force it for one pair.
 3. **User alignment tools for when automatic alignment fails.** Manual placement (move / rotate
    handles, numeric entry), **flip by 180° about a chosen axis** (the request already in §2.10,
    with ICP refinement from there), **"these are two sides of a wall"** (the user tells the

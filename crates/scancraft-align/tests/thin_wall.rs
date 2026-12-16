@@ -52,8 +52,9 @@ fn a_curved_shell_is_placed_through_its_wall() {
 
 /// Without the thin-wall search the same pair has no usable placement: the flat flanks of the
 /// folded sheet lie on each other's planes, so the search finds a Good-looking result over a third
-/// of the pass that is 140 mm and a half turn from the truth. (The test fails on the base commit,
-/// where this is all `align_robust` does.)
+/// of the pass that is 140 mm and a half turn from the truth. This is the control for the tests
+/// above: `thin_wall: None` is the ordinary search alone, as on the base commit (the tests above
+/// cannot be compiled there, they use the new API, so this A/B is what shows the base's failure).
 #[test]
 fn the_ordinary_search_does_not_find_the_wall_placement() {
     let (top, bottom, pose) = thin_sheet_passes(SheetKind::VFold, 3.7, 0.06, 4.0, 11);

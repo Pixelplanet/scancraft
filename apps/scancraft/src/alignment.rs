@@ -730,6 +730,7 @@ mod tests {
             consistent: true,
             agreeing: 1,
             ambiguity: None,
+            wall_search: None,
         };
         let source: Vec<scancraft_align::Oriented> = (0..150).map(|i| (glam::Vec3::new(i as f32, 0.0, 0.0), glam::Vec3::Z)).collect();
         let options = placements(&r, &source, true);

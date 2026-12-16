@@ -24,7 +24,7 @@ By hand it works: move the bottom points inwards along their normals by the thic
 | `crates/scancraft-align/src/thin_wall.rs` (new) | `ThinWallConfig`, `ThroughWall` (thickness, spread, both pairing fractions, how many of the thicknesses tried found it, `solid()`), `offset_inwards` (`p - n t`, normals flipped: the pose found for the offset cloud is also the pose of the real source), `find_poses` (feature + RANSAC + ICP per thickness 2 / 4 / 6.5 mm and per direction), `supporters`, `profile_thickness`, `settle_slide` |
 | `src/global.rs` `align_robust` (from the `let ordinary = finish(...)` line, about 680) | the ordinary result is computed as before; the wall path runs only when it is **not** Good, consistent and covering at least 0.6 of the pass, and its result replaces the ordinary one only when it is Good, scores at least 1.5 times the ordinary best, pairs at least 0.2 of both passes (and at least 0.6 when the ordinary result was Good and consistent); `RobustConfig::thin_wall: Option<ThinWallConfig>` (`None` switches it off) and `Candidate::through_wall` |
 | `src/quality.rs` | `match_surfaces` extracted; `weakest_motion` (the way a bent sheet slides along itself) and `contact_fraction`; `Shell::is_wall` takes 0.8-8 mm (`WALL_MIN_MM` / `WALL_MAX_MM`; it was 1-6 and refused a 6 mm wall that measures 6.1) |
-| `src/graph.rs` | `GraphEdge::through_wall`; in the tree an overlap outranks a through-wall edge (`priority`); a through-wall edge has to close its loops within 1 deg / 0.5 mm (`max_wall_cycle_*`, the ordinary limits are 3 deg / 5 mm) |
+| `src/graph.rs` | `GraphEdge::through_wall`; in the tree an overlap outranks a through-wall edge (`priority`); a loop with a through-wall edge on it (closing or in the tree) has to close within 1 deg / 0.5 mm (`max_wall_cycle_*`, the ordinary limits are 3 deg / 5 mm); `measure_edges` runs the wall search only between groups of passes the settled ordinary edges leave apart (section 7) |
 | `src/synthetic.rs` | `thin_sheet`, `thin_sheet_passes` (V fold with a rounded crease and a curved shell, any wall thickness, top face only / bottom face only, noise along the line of sight and normals about 4 deg off as in `scancraft-synth`) |
 | `tests/thin_wall.rs`, `tests/real_data_wall.rs` (new) | the checks of section 4 |
 
@@ -199,3 +199,34 @@ Final code (`ab450ac` library, app unchanged since `3cdc9b1`):
   tools (manual placement, flip 180 degrees, "two sides of a wall" pair, point picking) and point
   cloud repair tools: `docs/open-issues.md` section 4.14 and `docs/architecture/ai-agent-tools.md`
   section 2.5 (the flip request is also in section 2.10).
+
+## 7. Review (second run)
+
+An independent review of the first run found 10 points (4 medium, 6 low). Each was checked against
+the code; all held in some form. Fixed, with the test that covers it:
+
+| # | Finding | Check and fix | Test |
+| --- | --- | --- | --- |
+| 1 | The expensive refinement (`profile_thickness`, `settle_slide`) ran on every raw wall pose before duplicates were dropped | Checked: the review's premise ("one pose found six times") is not what the sheets show: the six coarse poses of a V fold differ by 2-11 mm along the fold (the thickness / pose trade-off), so a 1.5 deg / 2 mm dedup would merge none. Poses that agree within the supporters' limits (3 deg / 5 mm, per direction) are now one hypothesis, refined once from the best copy; the polished results are still de-duplicated. V fold: 6 poses, 3 refined (was 6) | `tests/thin_wall.rs::the_refinement_runs_once_per_distinct_pose`, `RobustAlignment::wall_search` (`WallSearch`: poses, walls, distinct, polished) |
+| 2 | Align All ran the full wall search for every unsettled pair (most of the n(n-1)/2 pairs of a project) | `measure_edges` is two-phase: the ordinary search for every pair, then the wall search only for pairs *between* groups of passes that the settled ordinary edges (Good, consistent, contact >= 0.6) leave apart, per pair of groups until one pair is placed Good and consistent (`wall_search_groups`, `GraphEdge::wall_search`). Pairs inside a group, and unrelated pairs of a connected project, never pay. Not looked for any more: a through-wall edge between passes that are connected anyway (it only added a loop check) | `graph::tests::the_wall_search_is_planned_only_for_pairs_between_groups_of_passes`; `connects_inside_and_outside_scans_of_a_shell` asserts no wall search ran for its connected 0-1 pair |
+| 3 | `align_robust` returned `Err` before the wall path when every ordinary run failed | The wall path now also runs when the ordinary search found nothing (candidates are the wall results only); `Err` only if that finds nothing too. Old code: `Err` (test panics "not placed") | `tests/thin_wall.rs::a_wall_pair_is_placed_when_the_ordinary_search_finds_nothing` (ordinary feature grid made 40 times too coarse; V fold and dome placed within 0.1 deg / 0.3 mm) |
+| 4 | A pass hanging below a weak-wall pass in Align All showed as confident | The weak-wall doubt is inherited down the tree like an ambiguity (`align_all_doubt` walks the parents); the status names the dependent pass | `app::tests::align_all_a_pass_below_a_weak_wall_is_a_guess_and_one_below_a_solid_wall_is_not` and the changed assertions of `align_all_through_a_wall_keeps_the_thickness_and_a_weak_one_stays_a_guess` (failed before) |
+| 5 | Unrefined wall placements (beyond `polish`) were re-added to the result list | Dropped (the config documentation always said so). Unreachable with the default config, which refines at most 6 | `tests/thin_wall.rs::only_refined_wall_placements_are_offered` (`polish: 1`; **passes on the old code too**: it pins the rule, it does not show a failure) |
+| 6 | The refine step checked only that a wall exists; the 1.5 x score floor compared scores at different fine tolerances | A refinement must still pair >= `min_wall_fraction` of both passes, every offered wall pairs that much, and wall candidates are scored at the shared fine tolerance of the ordinary results (their own when there are none) before the floor test (`Candidate::at_tolerance`) | covered by `thin_wall.rs` and `real_data_wall` (numbers unchanged); no separate failing test |
+| 7 | The tight 1 deg / 0.5 mm loop limit applied only when the closing edge was through-wall | Applied when any edge of the loop is | `graph::tests::a_loop_through_a_wall_tree_edge_closes_within_the_tight_limits` (failed before: a wall tree edge 2 mm off passed the 5 mm limit) |
+| 8 | A pass switched to its rival in Align All was saved as "placed through a wall" with the best pose's thickness | `Placement::shown_wall` is `None` once the rival is chosen; accept uses it | `app::tests::align_all_a_pass_switched_to_its_rival_is_not_saved_as_placed_through_a_wall` (failed before) |
+| 9 | `supporting` counted at the coarse pose, kept after a slide of up to 8 mm | Recounted at the final pose against the coarse poses | `tests/thin_wall.rs::the_supporters_are_counted_at_the_final_pose` (equality with the recount; on the sheets here it held before as well) |
+| 10 | "Fails on the base" was compile-only | Comment corrected: the `thin_wall: None` control is the base's behaviour | wording only |
+
+Cost: the real-data suite (`real_data`, 7 tests) ran 690 s (770-1010 s in section 4.3, base 541 s)
+on the 6-core pool machine. Nothing else in the numbers moved: the real S2 -> S1 is the same
+1.09 deg / 2.51 mm through a 2.84 mm wall with 2 supporting thicknesses, S3 -> S1 and every marker-fit
+number are unchanged, the synthetic sheets are within 0.07 deg / 0.33 mm as before.
+
+Verification (final code): `cargo test --release --no-fail-fast -p scancraft-align -- --include-ignored`
+with `SCANCRAFT_ALIGN_DATA` = `revo-shell-v1`: lib 94 passed (+2 graph tests), `real_data` 7,
+`real_data_trim` 1, `real_data_wall` 1, `symmetric_plate` 3, `thin_wall` 8 (+3 new, one of them the
+refinement count), `turned_over_plate` 2; 0 failed. `-p scancraft-synth`: 34 passed, 2 ignored;
+`align_two_face --ignored` passes. App (`--skip discovery`): 633 passed in the full run, which had 6
+timeouts of simulator capture tests ("scanner stopped sending frames"), all six pass when re-run
+alone; none touches alignment.
