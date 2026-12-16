@@ -14,11 +14,11 @@ The binaries and output packages are under `/tmp/scancraft-target-*` and `/tmp/s
 
 ## Push status
 
-The release implementation and CI check are committed on `agent/j-20261216-153633-56cd`; no PR was opened.
+The release implementation and review fixes are committed on `agent/j-20261216-153633-56cd`. The CI workflow update could not be pushed; no PR was opened.
 
 ## Review
 
-- The Windows workflow in the tree installs pinned `cargo-about` and `cargo-deny` and runs the licence checks before tests. This review claim was stale; the workflow change is present.
 - Fixed the Windows release script to read the epaint font licence files from the locked package source reported by `cargo metadata`, use Windows-target dependency notices, and decode generated HTML as UTF-8.
 - Fixed `scancraft_check_licenses` so its manifest paths resolve from the repository regardless of the caller's working directory.
+- The workflow CI update is not in this pushed tree. GitHub rejected the earlier commit containing `.github/workflows/windows.yml` because the available token lacks `workflow` scope.
 - Verification: Windows PowerShell is unavailable in this sandbox, so the Windows script edits were reviewed statically. `scancraft_check_licenses` passed from `/tmp` for all four release roots. `cargo about generate` completed for the app's `x86_64-pc-windows-msvc` target with `--fail`; ClearlyDefined requests were unavailable, so local licence metadata was used.
