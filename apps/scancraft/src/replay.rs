@@ -555,6 +555,7 @@ pub fn replay_pass_tuned(dir: &std::path::Path, id: u32, which: ReplayFrames, tu
             // The depth cut to the object, when the tracker registers the whole frame and only
             // the cut is fused (`TrackBasis::Scene`).
             let mut fuse_depth: Option<scancraft_core::DepthMap> = None;
+            let mut registers_cut = Some(false);
             if let Some(sm) = session_masks {
                 let gate = match recorded_gate {
                     Some(g) => g,
@@ -603,15 +604,15 @@ pub fn replay_pass_tuned(dir: &std::path::Path, id: u32, which: ReplayFrames, tu
                 // fused (scene basis, turntable). A track-only frame that keeps the whole frame
                 // never looks at the mask.
                 let replaces = crate::worker::cut_replaces_depth(gate.basis, pipeline.selects_volume());
-                if last_cut_replaces == Some(false) && replaces {
-                    tracker.reset_support_history();
-                }
-                last_cut_replaces = Some(replaces);
+                registers_cut = Some(replaces);
                 match (replaces, is_track_only) {
                     (true, _) => frame.depth = Some(cut),
                     (false, false) => fuse_depth = Some(cut),
                     (false, true) => {}
                 }
+            }
+            if crate::worker::basis_changed(&mut last_cut_replaces, registers_cut) {
+                tracker.reset_support_history();
             }
             if is_track_only {
                 let status = pipeline.track_only(&frame, &mut tracker);
@@ -1215,6 +1216,77 @@ fn replay_local_recording() {
 }
 
 
+/// What the owner of a recording knows about single frames, checked by the recorded-tracking audit
+/// independently of the tracker's own limits.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FrameExpectation {
+    /// The frame must not have been fused (stored as a keyframe or merged).
+    NotFused,
+    /// The tracker must have placed the frame (state tracking or slow, not a tentative re-lock).
+    Accepted,
+}
+
+/// Parses the expectations text: one `<device_ms> not_fused` or `<device_ms> accepted` per line,
+/// blank lines and `#` comments allowed.
+#[cfg(test)]
+fn parse_tracking_expectations(text: &str) -> Result<Vec<(u64, FrameExpectation)>, String> {
+    let mut out = Vec::new();
+    for (n, line) in text.lines().enumerate() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let (Some(ms), Some(what), None) = (parts.next(), parts.next(), parts.next()) else {
+            return Err(format!("line {}: expected `<device_ms> not_fused|accepted`, got `{line}`", n + 1));
+        };
+        let ms = ms.parse::<u64>().map_err(|_| format!("line {}: `{ms}` is not a device time in ms", n + 1))?;
+        let what = match what {
+            "not_fused" => FrameExpectation::NotFused,
+            "accepted" => FrameExpectation::Accepted,
+            other => return Err(format!("line {}: unknown expectation `{other}` (not_fused or accepted)", n + 1)),
+        };
+        out.push((ms, what));
+    }
+    Ok(out)
+}
+
+/// The problems the expectations find in `rows` (empty when they all hold). `merged` is the set of
+/// (segment, frame) the tracker finished merging; a keyframe on the row counts as fused too.
+#[cfg(test)]
+fn check_tracking_expectations(
+    rows: &[scancraft_io::capture::TrackRow],
+    merged: &std::collections::HashSet<(u32, u64)>,
+    expectations: &[(u64, FrameExpectation)],
+) -> Vec<String> {
+    let mut problems = Vec::new();
+    for &(ms, what) in expectations {
+        let hits: Vec<_> = rows.iter().filter(|r| r.device_ms == ms).collect();
+        if hits.is_empty() {
+            problems.push(format!("{ms}: no replayed frame has this device time"));
+        }
+        for row in hits {
+            let fused = row.keyframe.is_some() || merged.contains(&(row.segment, row.frame));
+            let placed = matches!(row.state.as_str(), "tracking" | "slow") && !row.relocalized;
+            match what {
+                FrameExpectation::NotFused if fused => problems.push(format!("{ms}: expected not fused, but it was fused (state {})", row.state)),
+                FrameExpectation::Accepted if !placed => problems.push(format!("{ms}: expected accepted, but the state is {} (relocalized {})", row.state, row.relocalized)),
+                _ => {}
+            }
+        }
+    }
+    problems
+}
+
+/// The ceiling for the step between two fused frames, fixed here and not read from the tracker:
+/// 80 mm and 30 degrees for every started 100 ms of device time between them.
+#[cfg(test)]
+fn fused_step_ceiling(dt_ms: u64) -> (f32, f32) {
+    let blocks = dt_ms.div_ceil(100).max(1) as f32;
+    (80.0 * blocks, 30.0 * blocks)
+}
+
 #[test]
 #[ignore = "set SCANCRAFT_TRACKING_PASS to the recorded pass-N folder"]
 fn recorded_tracking_respects_registration_gates() {
@@ -1225,6 +1297,19 @@ fn recorded_tracking_respects_registration_gates() {
     let pass = std::path::PathBuf::from(pass).canonicalize().expect("recorded pass folder");
     let id = pass.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_prefix("pass-"))
         .and_then(|n| n.parse().ok()).expect("expected the recording's pass-N folder");
+    // Single frames the owner of the recording judged: `SCANCRAFT_TRACKING_EXPECT` names the file,
+    // else `tracking_expect.txt` in the pass folder when there is one.
+    let expect_path = std::env::var_os("SCANCRAFT_TRACKING_EXPECT").map(std::path::PathBuf::from).or_else(|| {
+        let beside = pass.join("tracking_expect.txt");
+        beside.is_file().then_some(beside)
+    });
+    let expectations = match &expect_path {
+        Some(path) => {
+            let text = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
+            parse_tracking_expectations(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+        }
+        None => Vec::new(),
+    };
     let replay = replay_pass(pass.parent().expect("project folder"), id, ReplayFrames::Logged).expect("replay recorded pass");
     assert_eq!(replay.missing, 0, "frames from the live log missing in replay");
     assert!(!replay.rows.is_empty(), "replay produced no tracking rows");
@@ -1272,11 +1357,74 @@ fn recorded_tracking_respects_registration_gates() {
             fused += 1;
             assert!(row.inliers >= limit as u64, "{}: fused with {} inliers, required {limit}", row.device_ms, row.inliers);
             check_step(previous_fused, relocated_since_fusion);
+            // Independent of the tracker's own limits and constants: no step between two fused
+            // frames beyond the fixed ceiling, relocation or not.
+            if let Some((ms, previous_pose)) = previous_fused {
+                let (max_mm, max_deg) = fused_step_ceiling(row.device_ms.saturating_sub(ms));
+                let mm = previous_pose.translation.distance(pose.translation);
+                let deg = previous_pose.rotation.angle_between(pose.rotation).to_degrees();
+                assert!(mm <= max_mm && deg <= max_deg,
+                    "{}: fused {mm:.0} mm / {deg:.0} deg from the fused frame at {ms} (ceiling {max_mm:.0} mm / {max_deg:.0} deg)", row.device_ms);
+            }
             previous_fused = Some((row.device_ms, pose));
             relocated_since_fusion = false;
         }
     }
+    let problems = check_tracking_expectations(&replay.rows, &replay.merged_frames, &expectations);
+    assert!(problems.is_empty(), "expectations from {:?} not met:\n{}", expect_path, problems.join("\n"));
     let points = replay.tracker.fused_points().len();
-    println!("{accepted} accepted, {refused} refused, {fused} fused frames, {points} total points");
+    println!("{accepted} accepted, {refused} refused, {fused} fused frames, {points} total points, {} expectations met", expectations.len());
     assert!(fused > 0 && points > 0, "replay did not produce a model");
+}
+
+#[cfg(test)]
+mod expectation_tests {
+    use super::*;
+    use scancraft_io::capture::{ColorPairing, TrackRow};
+
+    fn row(frame: u64, device_ms: u64, state: &str, relocalized: bool, keyframe: Option<u64>) -> TrackRow {
+        TrackRow {
+            segment: 0, frame, device_ms, host_ms: 0, state: state.into(), relocalized, inliers: 0, rmse_mm: 0.0, conflict: 0.0, keyframe,
+            new_points: 0, total_points: 0, rotation: [0.0, 0.0, 0.0, 1.0], translation: [0.0; 3], imu: None, proc_ms: 0.0, color: ColorPairing::default(),
+        }
+    }
+
+    #[test]
+    fn the_expectations_file_is_parsed_with_comments_and_refuses_nonsense() {
+        let text = "# the live collapse\n1070214 not_fused\n\n1076248 accepted  # re-lock\n";
+        assert_eq!(
+            parse_tracking_expectations(text).unwrap(),
+            vec![(1070214, FrameExpectation::NotFused), (1076248, FrameExpectation::Accepted)]
+        );
+        assert!(parse_tracking_expectations("1070214 fused").is_err());
+        assert!(parse_tracking_expectations("abc accepted").is_err());
+        assert!(parse_tracking_expectations("1070214").is_err());
+        assert!(parse_tracking_expectations("1070214 accepted extra").is_err());
+    }
+
+    #[test]
+    fn the_expectations_catch_a_fused_frame_a_missing_frame_and_a_refused_one() {
+        let rows = vec![
+            row(1, 1000, "tracking", false, Some(3)),
+            row(2, 1100, "lost", true, None),
+            row(3, 1200, "tracking", false, None),
+        ];
+        let merged = std::collections::HashSet::from([(0u32, 3u64)]);
+        let ok = [(1100, FrameExpectation::NotFused), (1000, FrameExpectation::Accepted), (1200, FrameExpectation::Accepted)];
+        assert_eq!(check_tracking_expectations(&rows, &merged, &ok), Vec::<String>::new());
+        // A keyframe on the row and a merge noted for the frame both count as fused.
+        assert_eq!(check_tracking_expectations(&rows, &merged, &[(1000, FrameExpectation::NotFused)]).len(), 1);
+        assert_eq!(check_tracking_expectations(&rows, &merged, &[(1200, FrameExpectation::NotFused)]).len(), 1);
+        // A tentative re-lock (lost + relocalized) is not accepted; an unknown time is an error.
+        assert_eq!(check_tracking_expectations(&rows, &merged, &[(1100, FrameExpectation::Accepted)]).len(), 1);
+        assert_eq!(check_tracking_expectations(&rows, &merged, &[(1111, FrameExpectation::NotFused)]).len(), 1);
+    }
+
+    #[test]
+    fn the_fused_step_ceiling_is_fixed_per_started_100_ms() {
+        assert_eq!(fused_step_ceiling(0), (80.0, 30.0));
+        assert_eq!(fused_step_ceiling(100), (80.0, 30.0));
+        assert_eq!(fused_step_ceiling(101), (160.0, 60.0));
+        assert_eq!(fused_step_ceiling(1000), (800.0, 300.0));
+    }
 }
