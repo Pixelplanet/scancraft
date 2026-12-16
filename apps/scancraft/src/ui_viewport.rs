@@ -1320,6 +1320,12 @@ fn display_menu(app: &mut ScanCraftApp, ctx: &egui::Context, bar: Rect) {
                 });
                 kit::checkbox(ui, "Show edges", &mut app.show_edges);
                 kit::checkbox(ui, "Ground grid", &mut app.show_grid);
+                ui.add_space(t.space_4);
+                kit::section_heading(ui, "Camera View");
+                let mut candidates = app.prefs.show_marker_candidates;
+                if kit::checkbox(ui, "Show marker candidates", &mut candidates).on_hover_text("Grey: dots the detector saw but tracking does not use").changed() {
+                    app.set_show_marker_candidates(candidates);
+                }
             });
         });
     });
@@ -1572,7 +1578,7 @@ fn draw_feed(app: &mut ScanCraftApp, ui: &mut egui::Ui, slot: Rect, view: crate:
             ui.painter().image(tex_id, r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), egui::Color32::WHITE);
             if view == crate::app::InsetView::Ir {
                 if let Some(o) = &app.overlay {
-                    paint_marker_dots(ui.painter(), r, o);
+                    paint_marker_dots(ui.painter(), r, o, app.prefs.show_marker_candidates);
                 }
             } else if view == crate::app::InsetView::Color && app.settings.live_ai_segment {
                 out.live_action = live_mask_gestures(app, ui, &resp, r);
@@ -1735,10 +1741,11 @@ fn camera_inset(app: &mut ScanCraftApp, ctx: &egui::Context, pos: egui::Pos2, ma
                         (fitted, caption, live_action) = (drawn.fitted, drawn.caption, drawn.live_action);
                         let under_second = legend_under_second(app, primary, f.secondary.map(|(v, _)| v));
                         let legend_row = |app: &ScanCraftApp, ui: &mut egui::Ui, legend: &mut Option<LegendLayout>| {
+                            let show_candidates = app.prefs.show_marker_candidates;
                             if let Some(o) = app.overlay.as_ref().filter(|_| live) {
                                 ui.allocate_ui_with_layout(vec2(f.image_w, MARKER_LEGEND_H), egui::Layout::top_down(egui::Align::Min), |ui| {
                                     ui.set_width(f.image_w);
-                                    *legend = Some(marker_legend(ui, o));
+                                    *legend = Some(marker_legend(ui, o, show_candidates));
                                 });
                             }
                         };
@@ -1787,10 +1794,11 @@ fn camera_inset(app: &mut ScanCraftApp, ctx: &egui::Context, pos: egui::Pos2, ma
                 draw_distance_strip(app, ui, strip, live);
             };
             let legend_block = |app: &ScanCraftApp, ui: &mut egui::Ui, legend: &mut Option<LegendLayout>| {
+                let show_candidates = app.prefs.show_marker_candidates;
                 if let Some(o) = app.overlay.as_ref().filter(|_| live) {
                     ui.allocate_ui_with_layout(vec2(image_col_w, MARKER_LEGEND_H), egui::Layout::top_down(egui::Align::Min), |ui| {
                         ui.set_width(image_col_w);
-                        *legend = Some(marker_legend(ui, o));
+                        *legend = Some(marker_legend(ui, o, show_candidates));
                     });
                 } else {
                     ui.add_space(4.0);
@@ -1872,9 +1880,10 @@ fn fixed_marker_colour(t: &Tokens) -> egui::Color32 {
 }
 
 /// The dots of the last frame over the IR image shown in `r`: green rings for markers that
-/// carried the pose, amber for triangulated markers that did not, grey outlines for dots seen in
-/// this image only.
-fn paint_marker_dots(painter: &egui::Painter, r: Rect, o: &scancraft_pipeline::ImageOverlay) {
+/// carried the pose, amber for triangulated markers that did not, and, only with
+/// `show_candidates` (the diagnostics switch "Show marker candidates"), grey outlines for dots
+/// seen in this image only.
+fn paint_marker_dots(painter: &egui::Painter, r: Rect, o: &scancraft_pipeline::ImageOverlay, show_candidates: bool) {
     use scancraft_pipeline::OverlayKind;
     if o.width == 0 || o.height == 0 {
         return;
@@ -1885,7 +1894,7 @@ fn paint_marker_dots(painter: &egui::Painter, r: Rect, o: &scancraft_pipeline::I
     let sy = r.height() / o.height as f32;
     let painter = painter.with_clip_rect(r);
     // Detected first, tracking last, so the important ones are on top.
-    let mut points: Vec<_> = o.points.iter().collect();
+    let mut points: Vec<_> = o.points.iter().filter(|p| show_candidates || p.kind != OverlayKind::Detected).collect();
     points.sort_by_key(|p| match p.kind {
         OverlayKind::Detected => 0,
         OverlayKind::Fixed => 1,
@@ -1920,7 +1929,7 @@ fn paint_marker_dots(painter: &egui::Painter, r: Rect, o: &scancraft_pipeline::I
 
 /// "Markers  ● 6 tracking  ● 3 in 3D, unused  ○ 11 seen" under the camera image; in a narrow
 /// camera view "● 6 tracking  ● 3 unused  ○ 11 seen" (the tooltip says the rest).
-fn marker_legend(ui: &mut egui::Ui, o: &scancraft_pipeline::ImageOverlay) -> LegendLayout {
+fn marker_legend(ui: &mut egui::Ui, o: &scancraft_pipeline::ImageOverlay, show_candidates: bool) -> LegendLayout {
     use scancraft_pipeline::OverlayKind;
     let t = Tokens::get();
     let (green, amber, grey) = marker_colours(&t);
@@ -1973,8 +1982,9 @@ fn marker_legend(ui: &mut egui::Ui, o: &scancraft_pipeline::ImageOverlay) -> Leg
     }
     let map_size = o.map.len();
     let matched = o.map.iter().filter(|m| m.1).count();
+    let grey_note = if show_candidates { "" } else { "; not drawn, Display options > Show marker candidates" };
     let mut tip = format!(
-        "{tracking} of {seen} dots in the left IR image carry this frame's pose (green).\n{triangulated} more were triangulated but not used (amber); the rest were seen by one camera only (grey).\nMarker map: {map_size} markers, {matched} matched this frame."
+        "{tracking} of {seen} dots in the left IR image carry this frame's pose (green).\n{triangulated} more were triangulated but not used (amber); the rest were seen by one camera only (grey{grey_note}).\nMarker map: {map_size} markers, {matched} matched this frame."
     );
     if let Some(sets) = o.sets {
         tip.push_str(&format!(
@@ -2208,6 +2218,64 @@ pub(crate) fn tracking_pill_locating(status: Option<&scancraft_slam::TrackingSta
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The colours of the rings `paint_marker_dots` drew for `overlay` (thin coloured strokes;
+    /// the dark halo under each ring is left out), one entry per circle outline.
+    fn dot_rings(overlay: &scancraft_pipeline::ImageOverlay, show_candidates: bool) -> Vec<egui::Color32> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<egui::Color32>) {
+            match shape {
+                egui::Shape::Circle(c) if c.stroke.color.a() == 255 && c.fill == egui::Color32::TRANSPARENT => out.push(c.stroke.color),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                _ => {}
+            }
+        }
+        let ctx = egui::Context::default();
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 700.0))), ..Default::default() };
+        let out = crate::test_frame::run_ui(&ctx, input, |ui| {
+            paint_marker_dots(ui.painter(), Rect::from_min_size(pos2(10.0, 10.0), vec2(640.0, 512.0)), overlay, show_candidates);
+        });
+        let mut rings = Vec::new();
+        for clipped in &out.shapes {
+            walk(&clipped.shape, &mut rings);
+        }
+        rings
+    }
+
+    fn mixed_overlay() -> scancraft_pipeline::ImageOverlay {
+        use scancraft_pipeline::{OverlayKind, OverlayPoint};
+        let at = |x: f32, kind| OverlayPoint { x, y: 100.0, radius: 3.0, kind };
+        let points = vec![at(20.0, OverlayKind::Detected), at(60.0, OverlayKind::Tracking), at(100.0, OverlayKind::Detected), at(140.0, OverlayKind::Triangulated), at(180.0, OverlayKind::Fixed), at(220.0, OverlayKind::Detected)];
+        scancraft_pipeline::ImageOverlay { width: 640, height: 512, points, map: Vec::new(), stale: false, sets: None, two_groups: false }
+    }
+
+    #[test]
+    fn grey_marker_candidates_are_drawn_only_when_the_switch_is_on() {
+        let t = Tokens::get();
+        let (green, amber, grey) = marker_colours(&t);
+        let o = mixed_overlay();
+        let count = |rings: &[egui::Color32], c| rings.iter().filter(|r| **r == c).count();
+        // Off (the default): the three detected-only dots leave no ring.
+        let off = dot_rings(&o, false);
+        assert_eq!(count(&off, grey), 0, "grey circles drawn with the switch off");
+        // On: one grey outline per detected-only dot.
+        let on = dot_rings(&o, true);
+        assert_eq!(count(&on, grey), 3, "grey circles missing with the switch on");
+        // The other kinds are the same either way: a green ring (plus its filled centre dot, not
+        // a ring), an amber ring.
+        for rings in [&off, &on] {
+            assert_eq!(count(rings, green), 1, "tracking marker");
+            assert_eq!(count(rings, amber), 1, "triangulated marker");
+        }
+        assert_eq!(on.len() - off.len(), 3, "only the grey rings differ");
+        // The overlay itself still counts every dot (legend, status lines, capture files).
+        assert_eq!(o.count(scancraft_pipeline::OverlayKind::Detected), 3);
+        assert_eq!(o.points.len(), 6);
+    }
+
+    #[test]
+    fn marker_candidates_are_off_by_default() {
+        assert!(!crate::storage::Prefs::default().show_marker_candidates);
+    }
 
     #[test]
     fn marker_passes_say_what_the_marker_groups_need() {

@@ -31,6 +31,8 @@
 //!   automatic isolation that is not sure);
 //!   `shotdistance:<path>` waits for live distance samples and saves a screenshot of the Scan stage;
 //!   `cameraview:<ir|depth|color>` switches the Camera View tab;
+//!   `candidates[:<on|off>]` shows / hides the grey marker candidate circles in the Camera View
+//!   (Display options > Show marker candidates; off by default; this run only, not saved);
 //!   `tracking:<lost|slow|ok|clear>` overrides the live tracking state for screenshots;
 //!   `turntable:<nosupport|clear>` overrides the turntable support banner for screenshots.
 //!   real scanners: `discover`, `connect[:<text>]` (the first discovered device whose model name or
@@ -704,6 +706,9 @@ impl Script {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
                 self.waiting_for_shot = Some(arg.to_string());
             }
+            // Display options > Show marker candidates (the grey circles), for this run only:
+            // `candidates` or `candidates:on` shows them, `candidates:off` hides them again.
+            "candidates" => app.prefs.show_marker_candidates = !matches!(arg, "off" | "0" | "false"),
             "cameraview" => {
                 app.inset_view_manual = true;
                 match arg.to_ascii_lowercase().as_str() {
@@ -914,7 +919,7 @@ fn step_gate_holds(app: &mut ScanCraftApp, input_pending: bool, capturing: bool,
         || app.proposal_pending()
         || app.device_op_pending()
         || (next == "shotdistance" && (!(app.previewing || capturing) || !app.distance_histogram.as_ref().is_some_and(|h| h.has_samples())))
-        || (capturing && !matches!(next, "wait" | "shot" | "shotdistance" | "stop" | "drag" | "liveai" | "liveclick" | "liveexclude" | "livebox" | "livereset" | "scansetup" | "closesetup" | "setupscroll" | "hover" | "cameraview" | "tracking" | "turntable" | "peek" | "second"))
+        || (capturing && !matches!(next, "wait" | "shot" | "shotdistance" | "stop" | "drag" | "liveai" | "liveclick" | "liveexclude" | "livebox" | "livereset" | "scansetup" | "closesetup" | "setupscroll" | "hover" | "cameraview" | "candidates" | "tracking" | "turntable" | "peek" | "second"))
 }
 
 #[cfg(test)]
@@ -964,11 +969,11 @@ mod tests {
     #[test]
     fn scan_state_screenshot_steps_work_during_capture() {
         let mut app = crate::app::ScanCraftApp::new(std::sync::Arc::new(tokio::runtime::Runtime::new().unwrap()), crate::app::StartConnection::None, None);
-        for step in ["cameraview", "tracking", "turntable", "peek", "second"] {
+        for step in ["cameraview", "candidates", "tracking", "turntable", "peek", "second"] {
             assert!(!super::step_gate_holds(&mut app, false, true, step), "{step} should run during capture");
         }
         let ctx = eframe::egui::Context::default();
-        let mut script = Script::new("cameraview:color,tracking:lost,turntable:nosupport,peek,second:off");
+        let mut script = Script::new("cameraview:color,candidates,tracking:lost,turntable:nosupport,peek,second:off");
         while script.active() {
             script.cooldown = 0;
             script.tick(&mut app, &ctx);
@@ -977,5 +982,12 @@ mod tests {
         assert_eq!(app.tracking.as_ref().map(|s| s.state), Some(scancraft_slam::TrackingState::Lost));
         assert_eq!(app.turntable_state, Some(scancraft_pipeline::TurntableState::NoSupport));
         assert!(app.browser_peek && app.inset_secondary_off && app.inset_view_manual);
+        assert!(app.prefs.show_marker_candidates, "candidates (no argument) shows the grey circles");
+        let mut script = Script::new("candidates:off");
+        while script.active() {
+            script.cooldown = 0;
+            script.tick(&mut app, &ctx);
+        }
+        assert!(!app.prefs.show_marker_candidates);
     }
 }
