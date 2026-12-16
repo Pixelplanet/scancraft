@@ -183,6 +183,9 @@ pub struct WorkerConfig {
     /// How the scanner is connected (decides the depth timing of Full-field HD + Marker,
     /// `scancraft_pipeline::marker_depth_defaults`); `None` if unknown.
     pub transport: Option<scancraft_driver::DeviceTransport>,
+    /// The pass runs the marker detector's short laser-line-piece rules (Cross Lines + Dark; the
+    /// pass's `marker_line_pieces`, see `scancraft_pipeline::PipelineOptions::marker_line_pieces`).
+    pub marker_line_pieces: bool,
 }
 
 /// A pass with the live AI mask on whose frames cannot be masked from its start (no colour image
@@ -627,6 +630,7 @@ pub async fn scan_worker_in(
         laser_metro: config.laser_metro.clone(),
         marker_seed: markers.seed,
         transport: config.transport.clone(),
+        marker_line_pieces: config.marker_line_pieces,
         ..Default::default()
     };
     let mut pipeline = match scancraft_pipeline::pipeline_with(&scan_config, config.min_mm, config.max_mm, &options) {
@@ -1847,7 +1851,7 @@ mod tests {
     }
 
     fn worker_config() -> WorkerConfig {
-        WorkerConfig { min_mm: 150.0, max_mm: 420.0, point_pitch_mm: 1.0, imu_to_sensor: None, laser_metro: None, live_mask_off: None, transport: None }
+        WorkerConfig { min_mm: 150.0, max_mm: 420.0, point_pitch_mm: 1.0, imu_to_sensor: None, laser_metro: None, live_mask_off: None, transport: None, marker_line_pieces: false }
     }
 
     #[test]
