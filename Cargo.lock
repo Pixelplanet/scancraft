@@ -7143,6 +7143,7 @@ dependencies = [
  "scancraft-markers",
  "scancraft-slam",
  "scancraft-stereo",
+ "serde_json",
 ]
 
 [[package]]

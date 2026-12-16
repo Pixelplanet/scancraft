@@ -114,18 +114,30 @@ pub struct MarkerTrackerConfig {
     /// [`DetectorConfig::smooth_px`] for raw pairs (0 here; 2 in [`MarkerTrackerConfig::single_line`]).
     #[serde(default)]
     pub raw_smooth_px: usize,
-    /// [`DetectorConfig::reject_line_pieces`] for raw laser pairs (on by default).
-    #[serde(default = "default_raw_reject_line_pieces")]
+    /// [`DetectorConfig::reject_line_pieces`] for raw laser pairs. Off unless a preset turns it
+    /// on ([`MarkerTrackerConfig::cross_lines_dark`]): the rules were diagnosed on Cross Lines +
+    /// Dark only. All the `raw_*` line-piece fields below are off (0) by default and the detector
+    /// then behaves exactly as before them.
+    #[serde(default)]
     pub raw_reject_line_pieces: bool,
     /// [`DetectorConfig::on_line_peak_margin`] for raw laser pairs.
-    #[serde(default = "default_raw_on_line_peak_margin")]
+    #[serde(default)]
     pub raw_on_line_peak_margin: f32,
     /// [`DetectorConfig::line_peak_margin`] for raw laser pairs.
-    #[serde(default = "default_raw_line_peak_margin")]
+    #[serde(default)]
     pub raw_line_peak_margin: f32,
     /// [`DetectorConfig::line_peak_ceiling`] for raw laser pairs.
-    #[serde(default = "default_raw_line_peak_ceiling")]
+    #[serde(default)]
     pub raw_line_peak_ceiling: f32,
+    /// [`DetectorConfig::round_keep_ratio`] for raw laser pairs.
+    #[serde(default)]
+    pub raw_round_keep_ratio: f32,
+    /// [`DetectorConfig::round_keep_min_roundness`] for raw laser pairs.
+    #[serde(default = "default_raw_round_keep_min_roundness")]
+    pub raw_round_keep_min_roundness: f32,
+    /// [`DetectorConfig::round_keep_ring_level`] for raw laser pairs.
+    #[serde(default = "default_raw_round_keep_ring_level")]
+    pub raw_round_keep_ring_level: f32,
 }
 
 fn default_raw_line_suppress_px() -> usize {
@@ -210,8 +222,6 @@ impl MarkerTrackerConfig {
             raw_min_contrast: 10.0,
             raw_smooth_px: 2,
             fixed_max_rms_mm: 0.3,
-            raw_line_peak_margin: 0.0,
-            raw_line_peak_ceiling: 0.0,
             ..Self::default()
         }
     }
@@ -219,50 +229,114 @@ impl MarkerTrackerConfig {
     /// Cross Lines + Marker, Dark preset (gain 3, 1900 µs laser / 1000 µs camera exposure,
     /// fill LED >= 120): retro-reflective stickers measure 162–255 grey while widened laser-line
     /// pieces on steps, glue lumps and curved relief measure 56–111 (`docs/open-issues.md` §3.6).
-    /// Requires candidates to sit 50 grey above the image's laser line level (capped at 150 so
-    /// bright reflections never drop a real 162+ sticker) and 45 grey above any attached line arm.
+    /// The rules (all of them are `raw_*` fields with the values below):
+    /// - a candidate must sit 50 grey above the image's laser line level, capped at 150 so a
+    ///   bright image never asks more than the dimmest real sticker (162) minus 12 (rule B);
+    /// - a candidate with a line arm must be 45 grey above the arm (rule A; 162 on a 111 line);
+    /// - a round candidate with a dark ring all round that is 1.3x the local line level is kept
+    ///   whatever the rules above say, so a small or dim sticker (peak 120–160) over lines of
+    ///   85–100 is not lost to the absolute ceiling.
+    ///
+    /// The numbers come from the diagnosed recordings' summary (false pieces 56–111, stickers
+    /// 162–255), not from line levels measured on each recording: the owner tunes them with
+    /// `marker_line_pieces_replay` on the private recordings.
     pub fn cross_lines_dark() -> Self {
         Self {
             raw_reject_line_pieces: true,
             raw_on_line_peak_margin: 45.0,
             raw_line_peak_margin: 50.0,
             raw_line_peak_ceiling: 150.0,
+            raw_round_keep_ratio: 1.3,
             ..Self::default()
         }
     }
 
-    /// Cross Lines + Marker, Outdoor preset (100 µs camera exposure, fill LED 149): keeps the
-    /// geometric short line-piece rejection on, with the image-wide peak floor off because short
-    /// exposure can leave real markers dimmer than in General or Dark.
-    pub fn cross_lines_outdoor() -> Self {
+    /// The detector settings this configuration gives an image `width` px wide (`raw`: a raw
+    /// laser pair, which gets the `raw_*` limits). The tracker's own detection and the replay
+    /// tools (`marker_line_pieces_replay`) use this one function.
+    pub fn detector_for(&self, width: u32, raw: bool) -> DetectorConfig {
+        // The detector's size limits are for the 640-wide images; scale them with the image.
+        let scale = (width as f32 / 640.0).max(1.0);
+        let mut detector = if scale > 1.0 {
+            let mut d = self.detector.clone();
+            d.min_area = (d.min_area as f32 * scale * scale) as usize;
+            d.max_area = (d.max_area as f32 * scale * scale) as usize;
+            d.background_radius = (d.background_radius as f32 * scale) as usize;
+            d
+        } else {
+            self.detector.clone()
+        };
+        if raw {
+            if detector.suppress_lines_px == 0 {
+                detector.suppress_lines_px = self.raw_line_suppress_px;
+            }
+            detector.min_peak = detector.min_peak.min(self.raw_min_peak);
+            detector.min_contrast = detector.min_contrast.min(self.raw_min_contrast);
+            detector.max_elongation = detector.max_elongation.max(self.raw_max_elongation);
+            detector.max_bright_ring = detector.max_bright_ring.max(self.raw_max_bright_ring);
+            detector.smooth_px = detector.smooth_px.max(self.raw_smooth_px);
+            detector.reject_line_pieces |= self.raw_reject_line_pieces;
+            if detector.on_line_peak_margin == 0.0 {
+                detector.on_line_peak_margin = self.raw_on_line_peak_margin;
+            }
+            if detector.line_peak_margin == 0.0 {
+                detector.line_peak_margin = self.raw_line_peak_margin;
+            }
+            if detector.line_peak_ceiling == 0.0 {
+                detector.line_peak_ceiling = self.raw_line_peak_ceiling;
+            }
+            if detector.round_keep_ratio == 0.0 && self.raw_round_keep_ratio > 0.0 {
+                detector.round_keep_ratio = self.raw_round_keep_ratio;
+                detector.round_keep_min_roundness = self.raw_round_keep_min_roundness;
+                detector.round_keep_ring_level = self.raw_round_keep_ring_level;
+            }
+        }
+        detector
+    }
+
+    /// This configuration with the line-piece rules off (what passes captured before them, and
+    /// every preset but Cross Lines + Dark, run with).
+    pub fn without_line_pieces(self) -> Self {
         Self {
-            raw_reject_line_pieces: true,
-            raw_on_line_peak_margin: 25.0,
+            raw_reject_line_pieces: false,
+            raw_on_line_peak_margin: 0.0,
             raw_line_peak_margin: 0.0,
             raw_line_peak_ceiling: 0.0,
-            ..Self::default()
+            raw_round_keep_ratio: 0.0,
+            ..self
         }
     }
+
+    /// Whether any line-piece rule is on.
+    pub fn line_pieces_on(&self) -> bool {
+        self.raw_reject_line_pieces || self.raw_line_peak_margin > 0.0 || self.raw_round_keep_ratio > 0.0
+    }
+
+    /// The line-piece parameters as the capture record keeps them (`capture.json`).
+    pub fn line_pieces_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "enabled": self.line_pieces_on(),
+            "reject_line_pieces": self.raw_reject_line_pieces,
+            "on_line_peak_margin": self.raw_on_line_peak_margin,
+            "line_peak_margin": self.raw_line_peak_margin,
+            "line_peak_ceiling": self.raw_line_peak_ceiling,
+            "round_keep_ratio": self.raw_round_keep_ratio,
+            "round_keep_min_roundness": self.raw_round_keep_min_roundness,
+            "round_keep_ring_level": self.raw_round_keep_ring_level,
+        })
+    }
+}
+
+fn default_raw_round_keep_min_roundness() -> f32 {
+    0.7
+}
+
+fn default_raw_round_keep_ring_level() -> f32 {
+    0.4
 }
 
 fn default_raw_max_bright_ring() -> f32 {
     0.1
-}
-
-fn default_raw_reject_line_pieces() -> bool {
-    true
-}
-
-fn default_raw_on_line_peak_margin() -> f32 {
-    35.0
-}
-
-fn default_raw_line_peak_margin() -> f32 {
-    20.0
-}
-
-fn default_raw_line_peak_ceiling() -> f32 {
-    60.0
 }
 
 impl Default for MarkerTrackerConfig {
@@ -295,10 +369,13 @@ impl Default for MarkerTrackerConfig {
             raw_max_depth_mm: default_raw_max_depth_mm(),
             raw_max_diameter_mm: default_raw_max_diameter_mm(),
             raw_smooth_px: 0,
-            raw_reject_line_pieces: default_raw_reject_line_pieces(),
-            raw_on_line_peak_margin: default_raw_on_line_peak_margin(),
-            raw_line_peak_margin: default_raw_line_peak_margin(),
-            raw_line_peak_ceiling: default_raw_line_peak_ceiling(),
+            raw_reject_line_pieces: false,
+            raw_on_line_peak_margin: 0.0,
+            raw_line_peak_margin: 0.0,
+            raw_line_peak_ceiling: 0.0,
+            raw_round_keep_ratio: 0.0,
+            raw_round_keep_min_roundness: default_raw_round_keep_min_roundness(),
+            raw_round_keep_ring_level: default_raw_round_keep_ring_level(),
         }
     }
 }
@@ -621,37 +698,7 @@ fn run_detection(
 ) -> Option<FrameDetection> {
     let right = ir.right.as_ref()?;
     let geo = StereoGeometry::from_rig(rig, right_cx_offset);
-    // The detector's size limits are for the 640-wide images; scale them with the image.
-    let scale = (ir.left.width as f32 / 640.0).max(1.0);
-    let mut detector = if scale > 1.0 {
-        let mut d = config.detector.clone();
-        d.min_area = (d.min_area as f32 * scale * scale) as usize;
-        d.max_area = (d.max_area as f32 * scale * scale) as usize;
-        d.background_radius = (d.background_radius as f32 * scale) as usize;
-        d
-    } else {
-        config.detector.clone()
-    };
-    if raw_cameras.is_some() {
-        if detector.suppress_lines_px == 0 {
-            detector.suppress_lines_px = config.raw_line_suppress_px;
-        }
-        detector.min_peak = detector.min_peak.min(config.raw_min_peak);
-        detector.min_contrast = detector.min_contrast.min(config.raw_min_contrast);
-        detector.max_elongation = detector.max_elongation.max(config.raw_max_elongation);
-        detector.max_bright_ring = detector.max_bright_ring.max(config.raw_max_bright_ring);
-        detector.smooth_px = detector.smooth_px.max(config.raw_smooth_px);
-        detector.reject_line_pieces |= config.raw_reject_line_pieces;
-        if detector.on_line_peak_margin == 0.0 {
-            detector.on_line_peak_margin = config.raw_on_line_peak_margin;
-        }
-        if detector.line_peak_margin == 0.0 {
-            detector.line_peak_margin = config.raw_line_peak_margin;
-        }
-        if detector.line_peak_ceiling == 0.0 {
-            detector.line_peak_ceiling = config.raw_line_peak_ceiling;
-        }
-    }
+    let detector = config.detector_for(ir.left.width, raw_cameras.is_some());
     // Left and right in parallel by default: on the 1280x1024 laser pairs each takes ~10 ms.
     let detect_both = |detector: &DetectorConfig| -> (Vec<crate::detect::Marker2D>, Vec<crate::detect::Marker2D>) {
         if split_sides {
@@ -2317,14 +2364,51 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn only_cross_lines_dark_gives_a_raw_pair_the_line_piece_rules() {
+        // The detector settings a 1280-wide raw pair gets: no rule for the default (General,
+        // Reflective, Outdoor, Parallel Lines) and Single Line configurations, all of them for
+        // Cross Lines + Dark; the rectified images never.
+        let off = |d: &crate::detect::DetectorConfig| {
+            !d.reject_line_pieces && (d.on_line_peak_margin, d.line_peak_margin, d.line_peak_ceiling, d.round_keep_ratio) == (0.0, 0.0, 0.0, 0.0)
+        };
+        for (name, cfg) in [("default", MarkerTrackerConfig::default()), ("single_line", MarkerTrackerConfig::single_line())] {
+            assert!(off(&cfg.detector_for(1280, true)), "{name}");
+            assert!(off(&cfg.detector_for(640, true)), "{name}");
+        }
+        let dark = MarkerTrackerConfig::cross_lines_dark();
+        let d = dark.detector_for(1280, true);
+        assert!(d.reject_line_pieces && d.on_line_peak_margin == 45.0 && d.line_peak_margin == 50.0 && d.line_peak_ceiling == 150.0 && d.round_keep_ratio == 1.3);
+        assert!(off(&dark.detector_for(1280, false)), "rectified images are untouched");
+        // Everything but the rule fields is the same as for the default configuration.
+        let plain = MarkerTrackerConfig::default().detector_for(1280, true);
+        assert_eq!(crate::detect::DetectorConfig { reject_line_pieces: false, on_line_peak_margin: 0.0, line_peak_margin: 0.0, line_peak_ceiling: 0.0, round_keep_ratio: 0.0, ..d }, plain);
+        // A configuration saved before the rules existed reads with them off.
+        let mut json = serde_json::to_value(MarkerTrackerConfig::default()).unwrap();
+        for k in ["raw_reject_line_pieces", "raw_on_line_peak_margin", "raw_line_peak_margin", "raw_line_peak_ceiling", "raw_round_keep_ratio", "raw_round_keep_min_roundness", "raw_round_keep_ring_level"] {
+            json.as_object_mut().unwrap().remove(k);
+        }
+        let old: MarkerTrackerConfig = serde_json::from_value(json).unwrap();
+        assert_eq!(old, MarkerTrackerConfig::default());
+        assert!(!old.line_pieces_on());
+        // The record keeps every parameter.
+        let rec = dark.line_pieces_json();
+        assert_eq!(rec["enabled"], true);
+        assert_eq!((rec["line_peak_margin"].as_f64(), rec["round_keep_ratio"].as_f64()), (Some(50.0), Some(1.3f32 as f64)));
+        assert_eq!(MarkerTrackerConfig::default().line_pieces_json()["enabled"], false);
+    }
+
+    #[test]
     fn single_line_config_lowers_the_contrast_and_blurs_raw_pairs_only() {
         let c = MarkerTrackerConfig::single_line();
         assert!(c.raw_min_contrast < MarkerTrackerConfig::default().raw_min_contrast);
         assert_eq!((c.raw_smooth_px, MarkerTrackerConfig::default().raw_smooth_px), (2, 0));
         assert_eq!((c.raw_line_peak_margin, c.raw_line_peak_ceiling), (0.0, 0.0), "dim Single Line markers must not require peak > laser line");
         assert_eq!(c.detector, MarkerTrackerConfig::default().detector, "lit (rectified) images unchanged");
+        assert!(!c.line_pieces_on(), "Single Line keeps the old detector");
+        assert!(!MarkerTrackerConfig::default().line_pieces_on(), "General / Reflective / Outdoor / Parallel Lines keep the old detector");
         let dark = MarkerTrackerConfig::cross_lines_dark();
-        assert!(dark.raw_reject_line_pieces && dark.raw_line_peak_margin > 0.0 && dark.raw_line_peak_ceiling > 0.0);
+        assert!(dark.raw_reject_line_pieces && dark.raw_line_peak_margin > 0.0 && dark.raw_line_peak_ceiling > 0.0 && dark.raw_round_keep_ratio > 0.0);
+        assert_eq!(dark.clone().without_line_pieces(), MarkerTrackerConfig::default());
         assert_eq!(dark.detector, MarkerTrackerConfig::default().detector, "non-laser rectified images unchanged");
     }
 
@@ -2814,13 +2898,7 @@ pub(crate) mod tests {
             (det_l, det_r, tri, fixed, max_err, map)
         };
 
-        let old_cfg = MarkerTrackerConfig {
-            raw_reject_line_pieces: false,
-            raw_on_line_peak_margin: 0.0,
-            raw_line_peak_margin: 0.0,
-            raw_line_peak_ceiling: 0.0,
-            ..MarkerTrackerConfig::cross_lines_dark()
-        };
+        let old_cfg = MarkerTrackerConfig::cross_lines_dark().without_line_pieces();
         let (bl, br, bt, bf, _berr, bmap) = run(old_cfg);
         let (al, ar, at, af, aerr, amap) = run(MarkerTrackerConfig::cross_lines_dark());
 
