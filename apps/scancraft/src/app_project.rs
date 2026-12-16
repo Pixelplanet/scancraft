@@ -1215,7 +1215,8 @@ impl ScanCraftApp {
         };
         let (ambiguous, alternatives) = (names(false), names(true));
         // Placed through a wall on weak evidence: not a rival either, a thin match.
-        let weak_walls: Vec<String> = self.passes.iter().filter(|p| p.meta.alignment.doubt().is_some_and(|d| d.weak_wall)).map(|p| p.name.clone()).collect();
+        let weak_wall_names = |own: bool| -> Vec<String> { self.passes.iter().filter(|p| p.meta.alignment.doubt().is_some_and(|d| d.weak_wall) && p.meta.alignment.wall().is_some() == own).map(|p| p.name.clone()).collect() };
+        let (weak_walls, below_weak_walls) = (weak_wall_names(true), weak_wall_names(false));
         // A weak hold is not a guess between rivals: the pass has its place, but the surfaces do
         // not pin it. A pass that is both is named under its doubt only.
         let weak: Vec<String> = self
@@ -1236,6 +1237,10 @@ impl ScanCraftApp {
             let is = if weak_walls.len() == 1 { "is" } else { "are" };
             parts.push(format!("{} {is} placed through a wall on weak evidence", weak_walls.join(", ")));
         }
+        if !below_weak_walls.is_empty() {
+            let hang = if below_weak_walls.len() == 1 { "hangs" } else { "hang" };
+            parts.push(format!("{} {hang} on a pass placed through a wall on weak evidence", below_weak_walls.join(", ")));
+        }
         if !weak.is_empty() {
             let is = if weak.len() == 1 { "is" } else { "are" };
             parts.push(format!("{} {is} held only weakly by the overlap", weak.join(", ")));
@@ -1243,7 +1248,7 @@ impl ScanCraftApp {
         if parts.is_empty() {
             return None;
         }
-        let it = if ambiguous.len() + alternatives.len() + weak.len() + weak_walls.len() == 1 { "it" } else { "them" };
+        let it = if ambiguous.len() + alternatives.len() + weak.len() + weak_walls.len() + below_weak_walls.len() == 1 { "it" } else { "them" };
         Some(format!("{} · check {it} before Merge", parts.join("; ")))
     }
 

@@ -10852,7 +10852,8 @@ mod tests {
         assert!(doubt.weak_wall && doubt.ratio.is_none());
         assert_eq!(pass_state(&app, 2).verdict(), Some(Verdict::Fair));
         assert_eq!(app.tone, Tone::Warning, "{}", app.status);
-        assert!(app.status.contains("Pass 2, Pass 3 are placed through a wall on weak evidence"), "{}", app.status);
+        assert!(app.status.contains("Pass 2 is placed through a wall on weak evidence"), "{}", app.status);
+        assert!(app.status.contains("Pass 3 hangs on a pass placed through a wall on weak evidence"), "a pass that only hangs on one is not itself placed through a wall: {}", app.status);
         assert!(!app.status.contains("another placement fits almost as well"), "{}", app.status);
         // Pass 3 hangs from pass 2: its absolute place rests on the weak wall edge above it.
         assert!(pass_state(&app, 3).doubt().is_some_and(|d| d.weak_wall), "a pass below a weak wall placement is a guess too");
@@ -10883,7 +10884,25 @@ mod tests {
         propose(&mut app, with_wall(wall(1, 0.98)));
         app.accept_poses();
         assert!(pass_state(&app, 3).doubt().is_some_and(|d| d.weak_wall));
-        assert!(app.status.contains("Pass 3"), "the status names the dependent pass: {}", app.status);
+        assert!(app.status.contains("Pass 3 hangs on a pass placed through a wall"), "the status names the dependent pass: {}", app.status);
+        // The labels and the headline say it hangs on one; the pass placed through the wall keeps its own words.
+        let (own, below) = (pass_state(&app, 2), pass_state(&app, 3));
+        assert_eq!(own.label(), "Aligned · align all · weak match through a wall");
+        assert!(below.label().ends_with("hangs on a weak wall placement"), "{}", below.label());
+        assert_eq!(below.doubt().map(|d| d.headline_for(below.wall().is_some())), Some("Hangs on a pass placed through a wall on weak evidence · not a confident result".to_string()));
+    }
+
+    /// The Align All card's wall line follows the placement shown: gone once the rival is shown.
+    #[test]
+    fn the_align_all_card_names_a_wall_only_while_the_placement_through_it_is_shown() {
+        let mut o = outcome_with_a_rival();
+        o.placements[1].through_wall = Some(wall(3, 0.98));
+        let line = |o: &alignment::AlignAllOutcome| crate::ui_panels::placement_wall_line(&o.placements[1]);
+        assert_eq!(line(&o), Some("Placed as the other side of a 3.7 mm wall".to_string()));
+        assert!(o.switch(2).is_some());
+        assert_eq!(line(&o), None, "the rival is an ordinary pose");
+        assert!(o.switch(2).is_some());
+        assert!(line(&o).is_some());
     }
 
     /// Switching a pass to its rival placement drops the wall: the rival is an ordinary pose, so

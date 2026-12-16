@@ -316,6 +316,10 @@ pub struct WallSearch {
     pub distinct: usize,
     /// How many were refined (`profile_thickness` and the slide).
     pub polished: usize,
+    /// The poses of the refined placements that were kept (every wall placement offered is one of them).
+    pub refined: Vec<Transform>,
+    /// The points the supporting thicknesses of a placement are counted on ([`thin_wall::supporters`]).
+    pub probe: Vec<Vec3>,
 }
 
 /// The strongest rival of the best result.
@@ -463,7 +467,44 @@ fn better_shared_openings(candidates: &[Candidate], source: &[Oriented], target:
 /// result scored on one shared fine grid both ways and ranked; reports whether the best result
 /// is also found the other way round (or, when that unseeded search fails on a narrow overlap,
 /// whether a reverse fine ICP seeded from the best pose confirms it — [`Consistency`]).
+///
+/// With [`RobustConfig::thin_wall`] set, the result of that search ([`align_walls`]) replaces the
+/// ordinary one where the passes may be the two faces of a thin wall.
 pub fn align_robust(source: &PassCloud, target: &PassCloud, config: &RobustConfig) -> Result<RobustAlignment, AlignError> {
+    let ordinary = align_ordinary(source, target, config);
+    if config.thin_wall.is_none() {
+        return ordinary;
+    }
+    align_walls(source, target, config, ordinary)
+}
+
+/// [`align_robust`] without the thin-wall search, whatever `config.thin_wall` says: the feature
+/// runs of every grid in both directions, the symmetric alternatives and the through-opening
+/// check. [`align_walls`] continues from its result.
+pub fn align_ordinary(source: &PassCloud, target: &PassCloud, config: &RobustConfig) -> Result<RobustAlignment, AlignError> {
+    robust_impl(source, target, config, None)
+}
+
+/// The thin-wall step of [`align_robust`] on the `ordinary` result of the same pair
+/// ([`align_ordinary`]), which it reuses (its candidates, outline checks and fine matches are not
+/// computed again): the passes may be the two faces of a wall and share no surface
+/// ([`crate::thin_wall`]). It returns `ordinary` as it is unless [`thin_wall::wanted`] finds a
+/// reason to look and a Good placement through a wall clearly beats it. An `ordinary` error does
+/// not end it: smooth opposite faces give the feature search nothing to find.
+pub fn align_walls(source: &PassCloud, target: &PassCloud, config: &RobustConfig, ordinary: Result<RobustAlignment, AlignError>) -> Result<RobustAlignment, AlignError> {
+    let Some(wall_config) = &config.thin_wall else { return ordinary };
+    if let Ok(o) = &ordinary {
+        if !thin_wall::wanted(source, target, o, wall_config) {
+            return ordinary;
+        }
+    }
+    robust_impl(source, target, config, Some(ordinary))
+}
+
+/// The search of [`align_ordinary`] (`prior` is `None`) or the thin-wall step of [`align_walls`]
+/// (`prior` is the ordinary result).
+fn robust_impl(source: &PassCloud, target: &PassCloud, config: &RobustConfig, prior: Option<Result<RobustAlignment, AlignError>>) -> Result<RobustAlignment, AlignError> {
+    let walls_mode = prior.is_some();
     if source.points.len() < 100 {
         return Err(AlignError::TooFewPoints("moving pass"));
     }
@@ -475,6 +516,7 @@ pub fn align_robust(source: &PassCloud, target: &PassCloud, config: &RobustConfi
     let jobs: Vec<(f32, bool)> = config.voxel_factors.iter().flat_map(|&f| directions.iter().map(move |&r| (base * f, r))).collect();
     let runs: Vec<(f32, bool, Result<Alignment, AlignError>)> = jobs
         .par_iter()
+        .filter(|_| !walls_mode)
         .map(|&(voxel, reversed)| {
             let global = GlobalConfig { voxel_mm: Some(voxel), ..config.global.clone() };
             let found = if reversed { align_global(target, source, &global).map(|a| Alignment { transform: a.transform.inverse(), ..a }) } else { align_global(source, target, &global) };
@@ -493,9 +535,7 @@ pub fn align_robust(source: &PassCloud, target: &PassCloud, config: &RobustConfi
             }
         })
         .collect();
-    // Nothing found by the ordinary search does not end it when the passes may be the two faces of
-    // a wall: they then share no surface for the feature search to find.
-    if found.is_empty() && config.thin_wall.is_none() {
+    if found.is_empty() && !walls_mode {
         return Err(first_error.unwrap_or(AlignError::NotFound));
     }
 
@@ -513,19 +553,31 @@ pub fn align_robust(source: &PassCloud, target: &PassCloud, config: &RobustConfi
         let (reverse_fine, reverse_fine_grazing) = fine_match_both(&tgt, &src, &src_index, &transform.inverse(), qconfig.gate_mm, src_view);
         Candidate { alignment: Alignment { transform, quality: forward }, reverse, voxel_mm, reversed, fine, reverse_fine, fine_grazing, reverse_fine_grazing, symmetry: None, outline: None, through_wall: None }
     };
-    let mut candidates: Vec<Candidate> = found.par_iter().map(|&(voxel_mm, reversed, transform)| make_candidate(transform, voxel_mm, reversed)).collect();
+    // The thin-wall step starts from the ordinary result's candidates (already settled, with their
+    // outline checks); the ordinary search from its own runs.
+    let (ordinary, first_error) = match prior {
+        Some(Ok(o)) => (Some(o), None),
+        Some(Err(e)) => (None, Some(e)),
+        None => (None, first_error),
+    };
+    let mut candidates: Vec<Candidate> = match &ordinary {
+        Some(o) => o.candidates.iter().chain(&o.alternatives).copied().collect(),
+        None => found.par_iter().map(|&(voxel_mm, reversed, transform)| make_candidate(transform, voxel_mm, reversed)).collect(),
+    };
     // One fine tolerance for all results of this pair (placements that fit worse than the best
     // one show it as conflicts instead of widening their own tolerance), set by the feature
     // results alone so that a lucky alternative over a thin strip cannot tighten it for the rest;
     // then the ranking.
-    let tolerance = FineMatch::shared_tolerance(candidates.iter().map(|c| &c.fine));
+    let tolerance = FineMatch::shared_tolerance(candidates.iter().filter(|c| c.symmetry.is_none()).map(|c| &c.fine));
     let settle = |c: &mut Vec<Candidate>, tolerance: f32| {
         for k in c.iter_mut() {
             *k = k.at_tolerance(tolerance);
         }
         c.sort_by(|a, b| (b.verdict() != Verdict::Poor).cmp(&(a.verdict() != Verdict::Poor)).then(b.score().total_cmp(&a.score())));
     };
-    settle(&mut candidates, tolerance);
+    if !walls_mode {
+        settle(&mut candidates, tolerance);
+    }
 
     // The best result's symmetric alternatives, refined and scored like any other result.
     // Only a result that could be one of several is worth probing: a pass lying (almost) wholly on
@@ -536,7 +588,7 @@ pub fn align_robust(source: &PassCloud, target: &PassCloud, config: &RobustConfi
         let q = &best.alignment.quality;
         best.fine.conflict >= 0.015 || q.overlap >= 0.9 || q.sliding() || best.verdict() != Verdict::Good || candidates.iter().filter(|c| Agreement::between(&best.alignment.transform, &c.alignment.transform, &crate::probe(&src, 500)).within(config.max_rotation_deg, config.max_offset_mm)).count() * 2 < candidates.len()
     };
-    if config.symmetry && suspicious {
+    if config.symmetry && suspicious && !walls_mode {
         // The same placement, as far as a result list is concerned.
         let same = |a: &Transform, b: &Transform, probe: &[Vec3]| Agreement::between(a, b, probe).within(1.5, 2.0);
         let probe = crate::probe(&src, 2000);
@@ -702,19 +754,14 @@ pub fn align_robust(source: &PassCloud, target: &PassCloud, config: &RobustConfi
     RobustAlignment { best, candidates, alternatives, agreement, consistency, reverse_check, consistent, agreeing, ambiguity, wall_search: None }
     };
 
-    let ordinary = (!candidates.is_empty()).then(|| finish(candidates.clone()));
-    let Some(wall_config) = &config.thin_wall else {
-        return ordinary.ok_or_else(|| first_error.unwrap_or(AlignError::NotFound));
-    };
-    // The ordinary placement is Good, found the same way from both sides and explains most of the
-    // moving pass: nothing to look for. (Two bent flanks that lie on each other's planes are also
-    // Good and consistent, over a third of the pass; a wall placement explains all of it.)
-    let settled = ordinary.as_ref().is_some_and(|o| o.verdict() == Verdict::Good && o.consistent);
-    if let Some(o) = &ordinary {
-        if settled && o.best.alignment.quality.contact() >= wall_config.settled_contact {
-            return Ok(ordinary.expect("checked"));
-        }
+    if !walls_mode {
+        return Ok(finish(candidates));
     }
+    let Some(wall_config) = &config.thin_wall else { return ordinary.ok_or_else(|| first_error.unwrap_or(AlignError::NotFound)) };
+    // A Good, consistent ordinary placement: a placement through the wall has to cover most of both
+    // passes to replace it (two bent flanks that lie on each other's planes are also Good and
+    // consistent over a third of the pass; a wall placement explains all of it).
+    let settled = ordinary.as_ref().is_some_and(|o| o.verdict() == Verdict::Good && o.consistent);
     let ordinary_score = ordinary.as_ref().map_or(0.0, |o| o.best.score());
     // The tolerance of the walls' fine match: the ordinary results', else their own.
     let no_ordinary = candidates.is_empty();
@@ -742,7 +789,7 @@ pub fn align_robust(source: &PassCloud, target: &PassCloud, config: &RobustConfi
     }
     walls.sort_by(|a, b| b.score().total_cmp(&a.score()));
     log::debug!("thin wall: {} poses, {} walls, best {:?}", wall_poses.len(), walls.len(), walls.first().map(|c| (c.score(), c.through_wall)));
-    let mut search = WallSearch { poses: wall_poses.clone(), walls: walls.len(), ..WallSearch::default() };
+    let mut search = WallSearch { poses: wall_poses.clone(), walls: walls.len(), probe: wall_probe.clone(), ..WallSearch::default() };
     // The refinement is the expensive step: the thicknesses find one pose several times (the pose
     // and the thickness trade off by a few millimetres along a fold, so the copies are not
     // identical), and the refinement fits the thickness itself, so it ends at the same place from
@@ -796,6 +843,7 @@ pub fn align_robust(source: &PassCloud, target: &PassCloud, config: &RobustConfi
     for c in walls.iter().take(wall_config.polish) {
         search.polished += 1;
         let Some(c) = polish(c) else { continue };
+        search.refined.push(c.alignment.transform);
         polished.push(c);
     }
     // One result per pose and direction: the two directions finding the same pose is the evidence

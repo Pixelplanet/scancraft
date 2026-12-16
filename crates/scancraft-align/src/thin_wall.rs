@@ -26,10 +26,10 @@ use rayon::prelude::*;
 use scancraft_core::Transform;
 
 use crate::cloud::{downsample, downsample_to, Index};
-use crate::global::{align_global, GlobalConfig};
+use crate::global::{align_global, GlobalConfig, RobustAlignment};
 use crate::refine::{refine_shell, ShellConfig};
 use crate::quality::{contact_fraction, weakest_motion, QualityConfig};
-use crate::{Agreement, Oriented, PassCloud};
+use crate::{Agreement, Oriented, PassCloud, Verdict};
 
 /// Settings of the thin-wall search ([`crate::RobustConfig::thin_wall`]).
 #[derive(Debug, Clone)]
@@ -55,11 +55,18 @@ pub struct ThinWallConfig {
     /// Poses of different thicknesses agree when within these limits (degrees, mm RMS).
     pub agree_rotation_deg: f32,
     pub agree_offset_mm: f32,
+    /// A Good, consistent ordinary placement over less than `settled_contact` of the pass is only
+    /// doubted (and the wall search run) when there is a sign of a thin wall: both passes are
+    /// sheet-like ([`sheet_likeness`] at most this), or one of the ordinary results pairs the
+    /// passes as two faces of a wall over at least `evidence_wall_fraction` of both. A partial
+    /// overlap of an ordinary part (a turntable pass 40 % over the last) shows neither.
+    pub sheet_likeness_max: f32,
+    pub evidence_wall_fraction: f32,
 }
 
 impl Default for ThinWallConfig {
     fn default() -> Self {
-        ThinWallConfig { thicknesses_mm: vec![2.0, 4.0, 6.5], range_mm: (0.8, 8.0), voxel_factors: vec![1.0], min_wall_fraction: 0.2, clearly_better: 1.5, settled_contact: 0.6, polish: 6, agree_rotation_deg: 3.0, agree_offset_mm: 5.0 }
+        ThinWallConfig { thicknesses_mm: vec![2.0, 4.0, 6.5], range_mm: (0.8, 8.0), voxel_factors: vec![1.0], min_wall_fraction: 0.2, clearly_better: 1.5, settled_contact: 0.6, polish: 6, agree_rotation_deg: 3.0, agree_offset_mm: 5.0, sheet_likeness_max: 0.3, evidence_wall_fraction: 0.15 }
     }
 }
 
@@ -89,6 +96,28 @@ impl ThroughWall {
     }
 }
 
+/// Whether the wall search is worth running after the `ordinary` result for this pair: the ordinary
+/// result is not Good and consistent (it may be nothing, or two flanks lying on each other), or it
+/// is but covers less than [`ThinWallConfig::settled_contact`] of the pass *and* something points
+/// to a thin wall: see [`ThinWallConfig::sheet_likeness_max`]. A Good, consistent placement that
+/// covers most of the pass, or a partial overlap of two ordinary (not sheet-like) parts, never
+/// pays for the search.
+pub fn wanted(source: &PassCloud, target: &PassCloud, ordinary: &RobustAlignment, config: &ThinWallConfig) -> bool {
+    let best = &ordinary.best;
+    if best.verdict() != Verdict::Good || !ordinary.consistent {
+        return true;
+    }
+    if best.alignment.quality.contact() >= config.settled_contact {
+        return false;
+    }
+    let sheets = sheet_likeness(&source.points) <= config.sheet_likeness_max && sheet_likeness(&target.points) <= config.sheet_likeness_max;
+    let faces = ordinary.candidates.iter().chain(&ordinary.alternatives).any(|c| {
+        let (f, r) = (c.alignment.quality.wall(), c.reverse.wall());
+        f.is_some_and(|w| w.fraction >= config.evidence_wall_fraction) && r.is_some_and(|w| w.fraction >= config.evidence_wall_fraction)
+    });
+    sheets || faces
+}
+
 /// A pose found for the offset source.
 #[derive(Debug, Clone, Copy)]
 pub struct WallPose {
@@ -100,6 +129,34 @@ pub struct WallPose {
     pub voxel_mm: f32,
     /// The thickness this pose was found with, mm.
     pub start_mm: f32,
+}
+
+/// How sheet-like a cloud is: the spread of its points across the thinnest direction over the
+/// spread across the middle one (square roots of the covariance's smallest over its middle
+/// eigenvalue), 0 for a perfectly flat cloud, about 1 for a solid or a bar. A part that can be a
+/// thin wall scanned from one side is flat in this sense (a 190 x 165 mm sheet with a 20 mm fold:
+/// about 0.1); a turntable object is not.
+pub fn sheet_likeness(points: &[Oriented]) -> f32 {
+    let step = (points.len() / 20_000).max(1);
+    let sample: Vec<DVec3> = points.iter().step_by(step).map(|p| p.0.as_dvec3()).collect();
+    if sample.len() < 10 {
+        return 1.0;
+    }
+    let mean = sample.iter().copied().sum::<DVec3>() / sample.len() as f64;
+    let mut c = [[0.0f64; 3]; 3];
+    for p in &sample {
+        let d = (*p - mean).to_array();
+        for (i, row) in c.iter_mut().enumerate() {
+            for (j, cell) in row.iter_mut().enumerate() {
+                *cell += d[i] * d[j];
+            }
+        }
+    }
+    let (values, _) = crate::eigen::eigen3(c);
+    if values[1] <= 0.0 {
+        return 0.0;
+    }
+    (values[0].max(0.0) / values[1]).sqrt() as f32
 }
 
 /// `points` moved `t` mm inwards along their normals, with the normals flipped: the other face of
@@ -256,6 +313,19 @@ mod tests {
         let after = crate::rms_displacement_on(&settled, &truth, &probe);
         eprintln!("slid {before:.2} mm, settled {after:.2} mm");
         assert!(before > 3.0 && after < 1.0, "{before:.2} -> {after:.2} mm");
+    }
+
+    #[test]
+    fn sheets_are_flat_and_solids_are_not() {
+        let (top, _) = crate::synthetic::thin_sheet(SheetKind::VFold, 3.7, 3.0);
+        let dome = crate::synthetic::thin_sheet(SheetKind::Dome, 3.7, 3.0).0;
+        let object = crate::synthetic::object(4.0);
+        let (sheet, round, solid) = (sheet_likeness(&top), sheet_likeness(&dome), sheet_likeness(&object));
+        eprintln!("V fold {sheet:.2}, dome {round:.2}, object {solid:.2}");
+        let limit = ThinWallConfig::default().sheet_likeness_max;
+        assert!(sheet < limit && round < limit, "sheets: {sheet:.2}, {round:.2}");
+        assert!(solid > limit, "a solid part: {solid:.2}");
+        assert_eq!(sheet_likeness(&[]), 1.0);
     }
 
     #[test]
