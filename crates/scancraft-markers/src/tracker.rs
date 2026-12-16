@@ -114,6 +114,18 @@ pub struct MarkerTrackerConfig {
     /// [`DetectorConfig::smooth_px`] for raw pairs (0 here; 2 in [`MarkerTrackerConfig::single_line`]).
     #[serde(default)]
     pub raw_smooth_px: usize,
+    /// [`DetectorConfig::reject_line_pieces`] for raw laser pairs (on by default).
+    #[serde(default = "default_raw_reject_line_pieces")]
+    pub raw_reject_line_pieces: bool,
+    /// [`DetectorConfig::on_line_peak_margin`] for raw laser pairs.
+    #[serde(default = "default_raw_on_line_peak_margin")]
+    pub raw_on_line_peak_margin: f32,
+    /// [`DetectorConfig::line_peak_margin`] for raw laser pairs.
+    #[serde(default = "default_raw_line_peak_margin")]
+    pub raw_line_peak_margin: f32,
+    /// [`DetectorConfig::line_peak_ceiling`] for raw laser pairs.
+    #[serde(default = "default_raw_line_peak_ceiling")]
+    pub raw_line_peak_ceiling: f32,
 }
 
 fn default_raw_line_suppress_px() -> usize {
@@ -194,12 +206,63 @@ impl MarkerTrackerConfig {
     /// (was: 2 markers in 3D, Idle). Not for Cross Lines: there the same limits let in false
     /// markers and wrong poses.
     pub fn single_line() -> Self {
-        Self { raw_min_contrast: 10.0, raw_smooth_px: 2, fixed_max_rms_mm: 0.3, ..Self::default() }
+        Self {
+            raw_min_contrast: 10.0,
+            raw_smooth_px: 2,
+            fixed_max_rms_mm: 0.3,
+            raw_line_peak_margin: 0.0,
+            raw_line_peak_ceiling: 0.0,
+            ..Self::default()
+        }
+    }
+
+    /// Cross Lines + Marker, Dark preset (gain 3, 1900 µs laser / 1000 µs camera exposure,
+    /// fill LED >= 120): retro-reflective stickers measure 162–255 grey while widened laser-line
+    /// pieces on steps, glue lumps and curved relief measure 56–111 (`docs/open-issues.md` §3.6).
+    /// Requires candidates to sit 50 grey above the image's laser line level (capped at 150 so
+    /// bright reflections never drop a real 162+ sticker) and 45 grey above any attached line arm.
+    pub fn cross_lines_dark() -> Self {
+        Self {
+            raw_reject_line_pieces: true,
+            raw_on_line_peak_margin: 45.0,
+            raw_line_peak_margin: 50.0,
+            raw_line_peak_ceiling: 150.0,
+            ..Self::default()
+        }
+    }
+
+    /// Cross Lines + Marker, Outdoor preset (100 µs camera exposure, fill LED 149): keeps the
+    /// geometric short line-piece rejection on, with the image-wide peak floor off because short
+    /// exposure can leave real markers dimmer than in General or Dark.
+    pub fn cross_lines_outdoor() -> Self {
+        Self {
+            raw_reject_line_pieces: true,
+            raw_on_line_peak_margin: 25.0,
+            raw_line_peak_margin: 0.0,
+            raw_line_peak_ceiling: 0.0,
+            ..Self::default()
+        }
     }
 }
 
 fn default_raw_max_bright_ring() -> f32 {
     0.1
+}
+
+fn default_raw_reject_line_pieces() -> bool {
+    true
+}
+
+fn default_raw_on_line_peak_margin() -> f32 {
+    35.0
+}
+
+fn default_raw_line_peak_margin() -> f32 {
+    20.0
+}
+
+fn default_raw_line_peak_ceiling() -> f32 {
+    60.0
 }
 
 impl Default for MarkerTrackerConfig {
@@ -232,6 +295,10 @@ impl Default for MarkerTrackerConfig {
             raw_max_depth_mm: default_raw_max_depth_mm(),
             raw_max_diameter_mm: default_raw_max_diameter_mm(),
             raw_smooth_px: 0,
+            raw_reject_line_pieces: default_raw_reject_line_pieces(),
+            raw_on_line_peak_margin: default_raw_on_line_peak_margin(),
+            raw_line_peak_margin: default_raw_line_peak_margin(),
+            raw_line_peak_ceiling: default_raw_line_peak_ceiling(),
         }
     }
 }
@@ -574,6 +641,16 @@ fn run_detection(
         detector.max_elongation = detector.max_elongation.max(config.raw_max_elongation);
         detector.max_bright_ring = detector.max_bright_ring.max(config.raw_max_bright_ring);
         detector.smooth_px = detector.smooth_px.max(config.raw_smooth_px);
+        detector.reject_line_pieces |= config.raw_reject_line_pieces;
+        if detector.on_line_peak_margin == 0.0 {
+            detector.on_line_peak_margin = config.raw_on_line_peak_margin;
+        }
+        if detector.line_peak_margin == 0.0 {
+            detector.line_peak_margin = config.raw_line_peak_margin;
+        }
+        if detector.line_peak_ceiling == 0.0 {
+            detector.line_peak_ceiling = config.raw_line_peak_ceiling;
+        }
     }
     // Left and right in parallel by default: on the 1280x1024 laser pairs each takes ~10 ms.
     let detect_both = |detector: &DetectorConfig| -> (Vec<crate::detect::Marker2D>, Vec<crate::detect::Marker2D>) {
@@ -2244,7 +2321,11 @@ pub(crate) mod tests {
         let c = MarkerTrackerConfig::single_line();
         assert!(c.raw_min_contrast < MarkerTrackerConfig::default().raw_min_contrast);
         assert_eq!((c.raw_smooth_px, MarkerTrackerConfig::default().raw_smooth_px), (2, 0));
+        assert_eq!((c.raw_line_peak_margin, c.raw_line_peak_ceiling), (0.0, 0.0), "dim Single Line markers must not require peak > laser line");
         assert_eq!(c.detector, MarkerTrackerConfig::default().detector, "lit (rectified) images unchanged");
+        let dark = MarkerTrackerConfig::cross_lines_dark();
+        assert!(dark.raw_reject_line_pieces && dark.raw_line_peak_margin > 0.0 && dark.raw_line_peak_ceiling > 0.0);
+        assert_eq!(dark.detector, MarkerTrackerConfig::default().detector, "non-laser rectified images unchanged");
     }
 
     #[test]
@@ -2606,6 +2687,164 @@ pub(crate) mod tests {
         assert!(!two_set_check_due(true, MapMode::Fixed, 8), "turntable pass on a stored map (GM step 2): never");
         assert!(two_set_check_due(false, MapMode::Build, 8) && !two_set_check_due(false, MapMode::Build, 9), "handheld: every fourth frame");
         assert!(two_set_check_due(false, MapMode::Fixed, 8), "handheld GM step 2: the hint, every fourth frame");
+    }
+
+    #[test]
+    fn cross_lines_dark_rejects_rim_comb_and_glue_lump_while_tracking_real_markers() {
+        use crate::detect::tests::{draw_ellipse_max, draw_gaussian_arc, draw_gaussian_line};
+        use scancraft_core::{RawCamera, StereoRectification};
+
+        // POP 4 blue calibration geometry at 1280x1024 (raw pair triggers the laser-mode rules).
+        const W: u32 = 1280;
+        const H: u32 = 1024;
+        const FX: f64 = 1482.669;
+        const CX_L: f64 = 340.440;
+        const CX_R: f64 = 950.008;
+        const CY: f64 = 485.670;
+        const BASELINE: f32 = 118.63;
+        let raw_cam = |cx: f64| RawCamera {
+            fx: FX,
+            fy: FX,
+            cx,
+            cy: CY,
+            distortion: [0.0; 5],
+            raw_to_rectified: [FX, 0.0, cx, 0.0, FX, CY, 0.0, 0.0, 1.0],
+        };
+        let rig = Arc::new(StereoRig {
+            width: W,
+            height: H,
+            intrinsics: PinholeIntrinsics { fx: FX as f32, fy: FX as f32, cx: CX_L as f32, cy: CY as f32 },
+            baseline_mm: BASELINE,
+            disparity_offset_px: 0.0,
+            calibration_set: "blue".into(),
+            rectification: Some(StereoRectification { left: raw_cam(CX_L), right: raw_cam(CX_R), right_cx: CX_R }),
+        });
+        let geo = StereoGeometry::from_rig(&rig, (CX_R - CX_L) as f32);
+
+        // 7 real stickers on marker blocks around the sprayed part (4×6 mm + 3×3 mm, peaks 175-250).
+        let real_stickers: [(Vec3, f32, f32); 7] = [
+            (Vec3::new(5.0, 290.0, 58.0), 3.0, 250.0),
+            (Vec3::new(65.0, 295.0, 62.0), 3.0, 225.0),
+            (Vec3::new(125.0, 305.0, 50.0), 3.0, 190.0),
+            (Vec3::new(10.0, 300.0, -52.0), 3.0, 240.0),
+            (Vec3::new(72.0, 292.0, -56.0), 1.5, 210.0),
+            (Vec3::new(130.0, 310.0, -44.0), 1.5, 175.0),
+            (Vec3::new(145.0, 298.0, 6.0), 1.5, 235.0),
+        ];
+
+        // False 3D laser-line sites on the marker-free part:
+        // - two widened rim-step pieces (2.8 mm, 3.2 mm; peaks 82, 104),
+        // - one offset glue-lump segment (5.5 mm; peak 96),
+        // - one curved relief arc apex (3.0 mm; peak 88).
+        let false_sites: [(Vec3, f32, f32, f32, bool); 4] = [
+            (Vec3::new(36.0, 285.0, 14.0), 1.5, 1.1, 82.0, true),   // rim step 1 (on line)
+            (Vec3::new(74.0, 286.0, 18.0), 1.7, 1.2, 104.0, true),  // rim step 2 (on line)
+            (Vec3::new(98.0, 282.0, -10.0), 2.8, 1.3, 96.0, false), // disconnected glue lump
+            (Vec3::new(50.0, 288.0, -18.0), 1.6, 1.1, 88.0, true),  // curved relief arc apex
+        ];
+
+        let mut frames = Vec::new();
+        let mut truths = Vec::new();
+        for i in 0..16u64 {
+            let t = i as f32;
+            let truth = pose(0.0, 0.0, 0.008 * t, Vec3::new(2.2 * t, 0.5 * (t * 0.4).sin(), 1.1 * (t * 0.3).sin()));
+            let inv = truth.inverse();
+            let (mut l, mut r) = (blank(W, H, 16), blank(W, H, 16));
+            let line_angle = if i % 2 == 0 { 1.18f32 } else { std::f32::consts::PI - 1.18 };
+            // Background fan of parallel laser lines of the active Cross Lines family.
+            for img in [&mut l, &mut r] {
+                for k in 0..11 {
+                    draw_gaussian_line(img, 90.0 + k as f32 * 115.0 + (i as f32 * 3.0) % 40.0, 512.0, line_angle, 1.4, 88.0);
+                }
+            }
+            // Project false laser-line pieces onto the sprayed part.
+            for &(p, ra_mm, rb_mm, peak, on_line) in &false_sites {
+                let s = inv.transform_point3(p);
+                let Some((pl, pr)) = geo.project(s) else { continue };
+                let (ra, rb) = (ra_mm * geo.fx / s.y, rb_mm * geo.fx / s.y);
+                for (img, pt) in [(&mut l, pl), (&mut r, pr)] {
+                    if on_line {
+                        if (peak - 88.0).abs() < 1.0 {
+                            draw_gaussian_arc(img, pt.x - 40.0, pt.y, 40.0, -1.0, 1.0, 1.5, 86.0);
+                        } else {
+                            draw_gaussian_line(img, pt.x, pt.y, line_angle, 1.4, 88.0);
+                        }
+                    }
+                    draw_ellipse_max(img, pt.x, pt.y, ra, rb, 0.2, peak);
+                }
+            }
+            // Project real retro-reflective stickers (clear a dark ring around uncrossed stickers,
+            // leave sticker 2 crossed by a laser line to verify crossed real stickers stay tracked).
+            for (idx, &(p, rad_mm, peak)) in real_stickers.iter().enumerate() {
+                let s = inv.transform_point3(p);
+                let Some((pl, pr)) = geo.project(s) else { continue };
+                let rad = rad_mm * geo.fx / s.y;
+                for (img, pt) in [(&mut l, pl), (&mut r, pr)] {
+                    draw_ellipse(img, pt.x, pt.y, rad + 9.0, rad + 9.0, 0.0, 16.0);
+                    draw_ellipse(img, pt.x, pt.y, rad, rad, 0.0, peak);
+                    if idx == 2 {
+                        draw_gaussian_line(img, pt.x, pt.y, line_angle, 1.4, 92.0);
+                    }
+                }
+            }
+            let mut f = SensorFrame::new(i, i * 33);
+            f.ir = Some(IrImages { left: l, right: Some(r), rectified: false, rig: Some(rig.clone()) });
+            frames.push(f);
+            truths.push(truth);
+        }
+
+        let run = |cfg: MarkerTrackerConfig| {
+            let mut tracker = MarkerTracker::new(cfg);
+            let mut last = Transform::default();
+            let (mut det_l, mut det_r, mut tri, mut fixed) = (0usize, 0usize, 0usize, 0usize);
+            let mut max_err = 0.0f32;
+            for (f, truth) in frames.iter().zip(&truths) {
+                let hint = tracker.estimate(f, &last);
+                let r = tracker.report();
+                det_l += r.detected_left;
+                det_r += r.detected_right;
+                tri += r.triangulated;
+                if let Some(h) = hint.filter(|h| h.kind == HintKind::Fixed) {
+                    fixed += 1;
+                    max_err = max_err.max(h.pose.translation.distance(truth.translation));
+                    last = h.pose;
+                }
+            }
+            let map = tracker.map().lock().unwrap().clone();
+            (det_l, det_r, tri, fixed, max_err, map)
+        };
+
+        let old_cfg = MarkerTrackerConfig {
+            raw_reject_line_pieces: false,
+            raw_on_line_peak_margin: 0.0,
+            raw_line_peak_margin: 0.0,
+            raw_line_peak_ceiling: 0.0,
+            ..MarkerTrackerConfig::cross_lines_dark()
+        };
+        let (bl, br, bt, bf, _berr, bmap) = run(old_cfg);
+        let (al, ar, at, af, aerr, amap) = run(MarkerTrackerConfig::cross_lines_dark());
+
+        eprintln!(
+            "cross_lines_dark synthetic 16f: BEFORE det L={bl} R={br} tri={bt} map={} fixed={bf} | AFTER det L={al} R={ar} tri={at} map={} fixed={af} max_err={aerr:.3} mm",
+            bmap.len(),
+            amap.len()
+        );
+
+        // Pre-change baseline fails: false rim/lump/arc blobs are detected, triangulated and added to the map.
+        assert!(bmap.len() > real_stickers.len(), "expected false map entries before the fix, got {}", bmap.len());
+        assert!(bt > at, "expected fewer triangulations after dropping false pieces: before {bt} vs after {at}");
+
+        // After fix: zero false map entries, all 7 real stickers mapped, every frame tracked cleanly.
+        assert_eq!(amap.len(), real_stickers.len(), "map must contain only the {} real stickers: {:?}", real_stickers.len(), amap.markers);
+        for m in &amap.markers {
+            let best = real_stickers.iter().map(|(p, _, _)| p.distance(m.pos())).fold(f32::MAX, f32::min);
+            assert!(best < 0.8, "map marker {:?} is {best:.2} mm from any real sticker", m);
+        }
+        assert_eq!(af, frames.len(), "every frame should track with a fixed pose without delay");
+        assert_eq!(al, real_stickers.len() * frames.len(), "exact real-sticker left detections");
+        assert_eq!(ar, real_stickers.len() * frames.len(), "exact real-sticker right detections");
+        assert_eq!(at, real_stickers.len() * frames.len(), "exact real-sticker triangulations");
+        assert!(aerr < 0.5, "pose error {aerr:.3} mm");
     }
 
     /// Cost of the two-set search on large maps (`TwoSetLimits`).

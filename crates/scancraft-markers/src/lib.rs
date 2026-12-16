@@ -25,7 +25,7 @@ pub mod stereo;
 pub mod tracker;
 
 pub use constellation::{register, MatchConfig, RigidMatch};
-pub use detect::{detect_markers, DetectorConfig, Marker2D};
+pub use detect::{detect_markers, keep_line_pieces_switch, DetectorConfig, Marker2D, LINE_PIECES_ENV};
 pub use global::{refine_map, GlobalMarkerSession, RefineReport};
 pub use library::{MapOrigin, StoredMarkerMap, MIN_MAP_MARKERS};
 pub use map::{align_marker_sets, MapMarker, MarkerMap, MarkerSet, MarkerSetAlignment, MarkerTag, SharedMarkerMap, TagFilter};

@@ -1468,12 +1468,12 @@ pub fn pipeline_with(config: &ScanConfig, min_mm: f32, max_mm: f32, options: &Pi
         }
         TrackingMode::Feature => None,
         // Marker tracking; Global Marker runs the step `options.global_markers` names.
-        TrackingMode::Marker => Some(Box::new(turntable_split(seeded(scancraft_markers::MarkerTracker::new(marker_config(config.light)), &options.marker_seed), config))),
+        TrackingMode::Marker => Some(Box::new(turntable_split(seeded(scancraft_markers::MarkerTracker::new(marker_config(config.light, config.object)), &options.marker_seed), config))),
         TrackingMode::GlobalMarker => Some(Box::new(turntable_split(
             match &options.global_markers {
-                GlobalMarkerStep::Build => seeded(scancraft_markers::GlobalMarkerSession::phase1(marker_config(config.light)), &options.marker_seed),
-                GlobalMarkerStep::CaptureMap => scancraft_markers::GlobalMarkerSession::phase1(marker_config(config.light)),
-                GlobalMarkerStep::Track(map) => scancraft_markers::GlobalMarkerSession::phase2_with(marker_config(config.light), map.clone()),
+                GlobalMarkerStep::Build => seeded(scancraft_markers::GlobalMarkerSession::phase1(marker_config(config.light, config.object)), &options.marker_seed),
+                GlobalMarkerStep::CaptureMap => scancraft_markers::GlobalMarkerSession::phase1(marker_config(config.light, config.object)),
+                GlobalMarkerStep::Track(map) => scancraft_markers::GlobalMarkerSession::phase2_with(marker_config(config.light, config.object), map.clone()),
             },
             config,
         ))),
@@ -1533,11 +1533,18 @@ fn seeded(mut tracker: scancraft_markers::MarkerTracker, seed: &Option<scancraft
     tracker
 }
 
-/// Marker tracker settings for a light source: Single Line lights the markers dimly (see
-/// [`scancraft_markers::MarkerTrackerConfig::single_line`]).
-fn marker_config(light: LightSource) -> scancraft_markers::MarkerTrackerConfig {
-    match light {
-        LightSource::SingleLine => scancraft_markers::MarkerTrackerConfig::single_line(),
+/// Marker tracker settings for a light source and object preset:
+/// - Single Line lights the markers dimly (`MarkerTrackerConfig::single_line`);
+/// - Cross Lines + Dark lights stickers far above the laser lines (`MarkerTrackerConfig::cross_lines_dark`);
+/// - Cross Lines + Outdoor uses shorter camera exposure (`MarkerTrackerConfig::cross_lines_outdoor`);
+/// - Cross Lines + General / Reflective and non-laser modes use `MarkerTrackerConfig::default`
+///   (non-laser modes deliver rectified pairs, so the raw laser-pair rules stay off).
+pub fn marker_config(light: LightSource, object: scancraft_driver::ObjectType) -> scancraft_markers::MarkerTrackerConfig {
+    use scancraft_driver::ObjectType;
+    match (light, object) {
+        (LightSource::SingleLine, _) => scancraft_markers::MarkerTrackerConfig::single_line(),
+        (LightSource::CrossLines, ObjectType::Dark) => scancraft_markers::MarkerTrackerConfig::cross_lines_dark(),
+        (LightSource::CrossLines, ObjectType::Outdoor) => scancraft_markers::MarkerTrackerConfig::cross_lines_outdoor(),
         _ => Default::default(),
     }
 }
@@ -1547,9 +1554,14 @@ mod tests {
     #[test]
     fn single_line_gets_the_dim_marker_settings() {
         use super::marker_config;
-        assert_eq!(marker_config(LightSource::SingleLine), scancraft_markers::MarkerTrackerConfig::single_line());
+        use scancraft_driver::ObjectType;
+        for obj in [ObjectType::General, ObjectType::Dark, ObjectType::Reflective, ObjectType::Outdoor] {
+            assert_eq!(marker_config(LightSource::SingleLine, obj), scancraft_markers::MarkerTrackerConfig::single_line(), "{obj:?}");
+        }
+        assert_eq!(marker_config(LightSource::CrossLines, ObjectType::Dark), scancraft_markers::MarkerTrackerConfig::cross_lines_dark());
+        assert_eq!(marker_config(LightSource::CrossLines, ObjectType::Outdoor), scancraft_markers::MarkerTrackerConfig::cross_lines_outdoor());
         for light in [LightSource::CrossLines, LightSource::FullFieldHd, LightSource::ParallelLines, LightSource::VcselRapid] {
-            assert_eq!(marker_config(light), scancraft_markers::MarkerTrackerConfig::default(), "{light:?}");
+            assert_eq!(marker_config(light, ObjectType::General), scancraft_markers::MarkerTrackerConfig::default(), "{light:?}");
         }
     }
 
